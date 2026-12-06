@@ -46,7 +46,7 @@ pub(crate) enum ReachClass {
 
 /// Higher gets memory first; compared field by field (Splash `ClaimRank`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct ClaimRank {
+pub struct ClaimRank {
     pub priority: u8,
     pub decoding: bool,
     pub completed_tokens: u64,
@@ -71,7 +71,7 @@ pub(crate) struct ClaimId(u64);
 /// admission refused inside its scope; `pages` (blocks) is the caller's
 /// in-place part.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Need {
+pub struct Need {
     pub bytes: u64,
     pub host_refused: bool,
     pub pages: u32,
@@ -79,7 +79,7 @@ pub(crate) struct Need {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FreeOutcome {
+pub enum FreeOutcome {
     Met,
     Pending,
     Short,
@@ -87,7 +87,7 @@ pub(crate) enum FreeOutcome {
 
 /// What `free` gave, or what one unit's take gave.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FreeResult {
+pub struct FreeResult {
     pub outcome: FreeOutcome,
     pub now_bytes: u64,
     /// Leaves memory once transfers it started land.
@@ -124,7 +124,7 @@ pub(crate) type Taken = FreeResult;
 /// Splash `MemoryLedger::Order::Stage`. `PassOrConversion` and
 /// `StoreAboveFloor` have no mlx-node units, so they are left out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Stage {
+pub enum Stage {
     FreeNow,
     Rebuild,
     NeedsWrite,
@@ -133,7 +133,7 @@ pub(crate) enum Stage {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum UnitKey {
+pub enum UnitKey {
     Store(EntryId),
     Ladder {
         owner_id: String,
@@ -156,7 +156,7 @@ pub(crate) enum UnitKey {
 /// One unit a source would give up. `bytes` and `pages` may over-count
 /// (Splash `VictimSource::peek` contract), never under-count.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Victim {
+pub struct Victim {
     pub key: UnitKey,
     /// Older first within a stage, across sources: the single cache walk
     /// of Splash, whose states and lanes mlx-node keeps in two sources.
@@ -170,7 +170,7 @@ pub(crate) struct Victim {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum CertainReuse {
+pub enum CertainReuse {
     #[default]
     None,
     ResumePoint,
@@ -178,7 +178,7 @@ pub(crate) enum CertainReuse {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Reserves {
+pub enum Reserves {
     #[default]
     None,
     NextExtent,
@@ -188,7 +188,7 @@ pub(crate) enum Reserves {
 /// What a claim may take (Splash `TakeRights`, restricted to the fields
 /// mlx-node has units for). The default is the narrowest: nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct TakeRights {
+pub struct TakeRights {
     pub units: bool,
     pub waits_for_writes: bool,
     pub waits_for_landings: bool,
@@ -199,7 +199,7 @@ pub(crate) struct TakeRights {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct VictimQuery {
+pub struct VictimQuery {
     pub rights: TakeRights,
     pub need: Need,
 }
@@ -223,7 +223,7 @@ pub(crate) trait VictimSource {
 /// holds within each group: a write goes after every unit that frees now
 /// and after the image features.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct UnitRuns {
+pub struct UnitRuns {
     pub(crate) ahead: Vec<Victim>,
     pub(crate) merged: Vec<Victim>,
     pub(crate) after: Vec<Victim>,

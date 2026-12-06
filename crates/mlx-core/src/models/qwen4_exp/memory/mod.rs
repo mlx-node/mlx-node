@@ -3,17 +3,16 @@
 
 #[cfg(test)]
 mod tests;
-
-pub(super) use crate::utils::host::HostMemory;
+pub use crate::utils::host::HostMemory;
 use napi::{Error, Result};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-pub(super) const FREE_CACHE_BYTES: u64 = 512 << 20;
-pub(super) const WORKING_BYTES: u64 = 4 << 30;
+pub const FREE_CACHE_BYTES: u64 = 512 << 20;
+pub const WORKING_BYTES: u64 = 4 << 30;
 
 #[derive(Clone, Debug)]
-pub(super) struct Plan {
+pub struct Plan {
     pub budget: u64,
     pub hot_bytes: u64,
     pub available_bytes: Option<u64>,
@@ -49,7 +48,7 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    pub(super) fn use_direct_turn_floor(&self) -> bool {
+    pub fn use_direct_turn_floor(&self) -> bool {
         self.direct || self.partial_direct_gate
     }
 }
@@ -57,16 +56,16 @@ impl Plan {
 /// Room the direct-bank decision keeps between its need and physical RAM for
 /// other processes that allocate during a pass. A refusal selects bounded
 /// partial slots instead of allocating the full identity bank set.
-pub(super) const DIRECT_MARGIN: u64 = 4 << 30;
+pub const DIRECT_MARGIN: u64 = 4 << 30;
 /// Minimum free plus file-cache memory during a direct-gated turn. The load
 /// gate owns admission; this floor only refuses growth near the kernel's
 /// critical level.
-pub(super) const DIRECT_TURN_FLOOR: u64 = 2 << 30;
+pub const DIRECT_TURN_FLOOR: u64 = 2 << 30;
 
-#[cfg(test)]
-pub(super) const FIXTURE_HOST_ENV: &str = "MLX_QWEN4_FIXTURE_HOST";
+#[cfg(any(test, feature = "test-hooks"))]
+pub const FIXTURE_HOST_ENV: &str = "MLX_QWEN4_FIXTURE_HOST";
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static TEST_HOST: std::cell::Cell<Option<HostMemory>> =
         const { std::cell::Cell::new(None) };
@@ -74,10 +73,10 @@ thread_local! {
     static TEST_HOST_DRIFT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
-pub(super) struct TestHostGuard(Option<HostMemory>, u64);
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct TestHostGuard(Option<HostMemory>, u64);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl Drop for TestHostGuard {
     fn drop(&mut self) {
         TEST_HOST.with(|host| host.set(self.0));
@@ -86,8 +85,8 @@ impl Drop for TestHostGuard {
 }
 
 /// A constrained host whose tiny direct fixtures fit the unchanged reserves.
-#[cfg(test)]
-pub(super) fn fixture_host() -> HostMemory {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn fixture_host() -> HostMemory {
     HostMemory {
         physical: 16 << 30,
         free: 8 << 30,
@@ -100,27 +99,27 @@ pub(super) fn fixture_host() -> HostMemory {
     }
 }
 
-#[cfg(test)]
-pub(super) fn scoped_test_host(host: HostMemory) -> TestHostGuard {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn scoped_test_host(host: HostMemory) -> TestHostGuard {
     scoped_drifting_test_host(host, 0)
 }
 
 /// A scoped host whose anonymous pages grow by `drift` after every read, so
 /// two reads never agree.
-#[cfg(test)]
-pub(super) fn scoped_drifting_test_host(host: HostMemory, drift: u64) -> TestHostGuard {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn scoped_drifting_test_host(host: HostMemory, drift: u64) -> TestHostGuard {
     TestHostGuard(
         TEST_HOST.with(|current| current.replace(Some(host))),
         TEST_HOST_DRIFT.with(|current| current.replace(drift)),
     )
 }
 
-#[cfg(test)]
-pub(super) fn scoped_fixture_host() -> TestHostGuard {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn scoped_fixture_host() -> TestHostGuard {
     scoped_test_host(fixture_host())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 fn test_host_override() -> Option<HostMemory> {
     TEST_HOST
         .with(|host| {
@@ -139,11 +138,11 @@ fn test_host_override() -> Option<HostMemory> {
 
 /// The device a load plans against; a fixture-host child gets the working set
 /// of [`fixture_host`], not the runner's.
-pub(super) fn live_memory() -> Option<crate::engine::memory_plan::LiveMemory> {
+pub fn live_memory() -> Option<crate::engine::memory_plan::LiveMemory> {
     let live = if let Some(live) = crate::engine::memory_plan::live_memory() {
         live
     } else if !crate::accelerator::host_has_metal() && crate::accelerator::host_has_cuda() {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if crate::engine::memory_plan::LIVE_MEMORY_UNREADABLE.with(std::cell::Cell::get) {
             return None;
         }
@@ -165,7 +164,7 @@ pub(super) fn live_memory() -> Option<crate::engine::memory_plan::LiveMemory> {
     } else {
         return None;
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if std::env::var_os(FIXTURE_HOST_ENV).is_some() {
         return Some(crate::engine::memory_plan::LiveMemory {
             working_set_bytes: fixture_host().physical / 4 * 3,
@@ -177,7 +176,7 @@ pub(super) fn live_memory() -> Option<crate::engine::memory_plan::LiveMemory> {
 
 /// The residency decision as a byte budget for anonymous direct banks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct BankGate {
+pub struct BankGate {
     pub bank_budget: u64,
     pub non_reclaimable: u64,
     pub anonymous_need: u64,
@@ -186,7 +185,7 @@ pub(super) struct BankGate {
 /// Direct banks fit when physical RAM minus the margin, the host's live
 /// non-reclaimable memory and the other anonymous need (dense banks, bounded
 /// auxiliary inventory, LRU room and the KV pool) covers the whole bank set.
-pub(super) fn bank_gate(host: &HostMemory, anonymous_need: u64, margin: u64) -> BankGate {
+pub fn bank_gate(host: &HostMemory, anonymous_need: u64, margin: u64) -> BankGate {
     bank_gate_beside(host, 0, anonymous_need, margin)
 }
 
@@ -196,12 +195,7 @@ pub(super) fn bank_gate(host: &HostMemory, anonymous_need: u64, margin: u64) -> 
 /// pressure, other processes' remaining non-purgeable anonymous pages also
 /// receive Splash's conservative `spare` compression credit (`<= 25%`, `0`
 /// under Warning/Critical or poor compressor ratio).
-pub(super) fn bank_gate_beside(
-    host: &HostMemory,
-    own: u64,
-    anonymous_need: u64,
-    margin: u64,
-) -> BankGate {
+pub fn bank_gate_beside(host: &HostMemory, own: u64, anonymous_need: u64, margin: u64) -> BankGate {
     let raw_non_reclaimable = host.non_reclaimable().saturating_sub(own);
     // Only credit the *other* processes' remaining anonymous pages, never
     // double-crediting `own`.
@@ -224,7 +218,7 @@ pub(super) fn bank_gate_beside(
 
 /// Record the live host in `plan`: the gates that follow read it, never the
 /// plan's sizes. Fixtures and unsupported platforms have no snapshot.
-pub(super) fn host_snapshot(plan: &mut Plan) -> Result<()> {
+pub fn host_snapshot(plan: &mut Plan) -> Result<()> {
     if !cfg!(any(
         target_os = "macos",
         target_os = "linux",
@@ -243,7 +237,7 @@ pub(super) fn host_snapshot(plan: &mut Plan) -> Result<()> {
 /// weights, the draft banks, the row cache and the KV allowance). A
 /// refusal leaves what the host admits in `plan.bank_budget`. Without a host
 /// snapshot the gate admits the banks.
-pub(super) fn direct_gate(plan: &mut Plan, anonymous_need: u64, bank_bytes: u64) -> Result<()> {
+pub fn direct_gate(plan: &mut Plan, anonymous_need: u64, bank_bytes: u64) -> Result<()> {
     direct_gate_beside(plan, 0, anonymous_need, bank_bytes)
 }
 
@@ -317,7 +311,7 @@ pub(super) fn admit(bytes: u64) -> Result<()> {
 /// budget as the full-bank gate. Unlike slot admission, this does not add the
 /// bootstrap system reserve a second time or count banks already allocated by
 /// this process as anonymous need.
-pub(super) fn admit_direct(bytes: u64) -> Result<()> {
+pub fn admit_direct(bytes: u64) -> Result<()> {
     let host = host_memory()?;
     let budget = bank_gate(&host, 0, DIRECT_MARGIN).bank_budget;
     if bytes > budget {
@@ -334,7 +328,7 @@ pub(super) fn admit_direct(bytes: u64) -> Result<()> {
 
 /// Reuse a small bounded allocator freelist instead of destroying every
 /// temporary Metal buffer at every layer. Also called before cold reads.
-fn workspace_cache_bytes(physical: Option<u64>) -> u64 {
+pub fn workspace_cache_bytes(physical: Option<u64>) -> u64 {
     // Spend at most half the separately reserved working allowance on reusable
     // buffers. This is derived from the bootstrap device snapshot, not a
     // 128-GiB-machine assumption. Live cold-read admission can reclaim it.
@@ -360,7 +354,7 @@ pub(super) fn check_growth_headroom(direct_gate: bool) -> Result<()> {
     check_growth_headroom_with(&host_memory()?, direct_gate)
 }
 
-pub(super) fn check_growth_headroom_with(host: &HostMemory, direct_gate: bool) -> Result<()> {
+pub fn check_growth_headroom_with(host: &HostMemory, direct_gate: bool) -> Result<()> {
     let floor = if direct_gate {
         DIRECT_TURN_FLOOR
     } else {
@@ -375,7 +369,7 @@ pub(super) fn check_growth_headroom_with(host: &HostMemory, direct_gate: bool) -
 }
 
 fn physical_memory() -> Result<u64> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(host) = test_host_override() {
         return Ok(host.physical);
     }
@@ -390,11 +384,11 @@ fn physical_memory() -> Result<u64> {
     }
 }
 
-fn system_reserve(physical: u64) -> u64 {
+pub fn system_reserve(physical: u64) -> u64 {
     (physical / 8).clamp(2 << 30, 16 << 30)
 }
 
-fn fits_with_headroom(bytes: u64, available: u64, reserve: u64) -> bool {
+pub fn fits_with_headroom(bytes: u64, available: u64, reserve: u64) -> bool {
     bytes
         .checked_add(reserve)
         .is_some_and(|need| need <= available)
@@ -404,7 +398,7 @@ fn fits_with_headroom(bytes: u64, available: u64, reserve: u64) -> bool {
 /// MLX's active bytes within `ceiling`, the memory plan's ceiling less the
 /// registered KV pools (MLX's active counter does not see them). A freelist
 /// spike is transient; real pressure still refuses after a bounded re-poll.
-pub(super) fn check_active_memory_budget(
+pub fn check_active_memory_budget(
     ceiling: u64,
     mut active: impl FnMut() -> f64,
     mut reclaim: impl FnMut(),
@@ -429,8 +423,8 @@ fn available_memory() -> Result<u64> {
     Ok(host_memory()?.available())
 }
 
-pub(super) fn host_memory() -> Result<HostMemory> {
-    #[cfg(test)]
+pub fn host_memory() -> Result<HostMemory> {
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(host) = test_host_override() {
         return Ok(host);
     }
@@ -448,14 +442,14 @@ pub(super) fn host_memory() -> Result<HostMemory> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static TEST_TILED_CUDA_PREFILL_SCRATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_CUDA_PLANNED_PREFILL_CHUNK: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
-pub(crate) fn with_tiled_cuda_prefill_scratch<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_tiled_cuda_prefill_scratch<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
     struct Guard(bool);
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -471,8 +465,8 @@ pub(crate) fn with_tiled_cuda_prefill_scratch<R>(enabled: bool, f: impl FnOnce()
     f()
 }
 
-#[cfg(test)]
-pub(crate) fn with_cuda_planned_prefill_chunk<R>(chunk: Option<usize>, f: impl FnOnce() -> R) -> R {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_cuda_planned_prefill_chunk<R>(chunk: Option<usize>, f: impl FnOnce() -> R) -> R {
     struct Guard(Option<usize>);
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -490,18 +484,18 @@ pub(crate) fn with_cuda_planned_prefill_chunk<R>(chunk: Option<usize>, f: impl F
 
 #[inline]
 pub(super) fn tiled_cuda_prefill_scratch_active() -> bool {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     {
         TEST_TILED_CUDA_PREFILL_SCRATCH.with(std::cell::Cell::get)
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-hooks")))]
     {
         true
     }
 }
 
 fn env_cuda_prefill_chunk() -> Option<usize> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     {
         if let Some(chunk) = TEST_CUDA_PLANNED_PREFILL_CHUNK.with(std::cell::Cell::get) {
             return Some(chunk);
@@ -510,7 +504,7 @@ fn env_cuda_prefill_chunk() -> Option<usize> {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-hooks")))]
     {
         static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
         *ENV.get_or_init(|| {
@@ -542,7 +536,7 @@ pub(crate) fn cuda_chunk_limit(paged: bool) -> usize {
 /// 8192 flat / `MLX_QWEN4_PREFILL_CHUNK`). Everywhere else (Metal, CPU,
 /// `MLX_QWEN4_CUDA_FAST=0`, Int8 KV, and default Metal-calibrated unit tests)
 /// returns [`super::MAX_PREFILL_CHUNK`] (1024).
-pub(crate) fn planned_prefill_chunk(c: &super::config::Config) -> usize {
+pub fn planned_prefill_chunk(c: &super::config::Config) -> usize {
     if tiled_cuda_prefill_scratch_active()
         && !crate::accelerator::host_has_metal()
         && super::cuda_paged_qsa_sm_supported()
@@ -559,13 +553,13 @@ pub(crate) fn planned_prefill_chunk(c: &super::config::Config) -> usize {
 /// A layer's prompt scratch for a chunk of `tokens` rows of a sequence of up
 /// to `context` tokens, from checkpoint dimensions: the memory plan prices it
 /// as the lane's transient.
-pub(crate) fn prefill_scratch(c: &super::config::Config, tokens: usize, context: usize) -> u64 {
+pub fn prefill_scratch(c: &super::config::Config, tokens: usize, context: usize) -> u64 {
     prefill_scratch_with_tiled(c, tokens, context, true)
 }
 
 /// Like [`prefill_scratch`], allowing runtime callers (e.g. media/MRoPE turns
 /// that bypass tiled CUDA QSA) to price full graph QSA scratch explicitly.
-pub(crate) fn prefill_scratch_with_tiled(
+pub fn prefill_scratch_with_tiled(
     c: &super::config::Config,
     tokens: usize,
     context: usize,
@@ -660,7 +654,7 @@ pub(crate) fn prefill_scratch_with_tiled(
 /// inside a union layer from the first window's attention to the last
 /// window's injection, each window's attention output, MLP input, injection
 /// gate, routes, scores, routed rows and their sum.
-pub(crate) fn group_scratch(c: &super::config::Config, windows: usize, rows: usize) -> u64 {
+pub fn group_scratch(c: &super::config::Config, windows: usize, rows: usize) -> u64 {
     let h = c.hidden_size as u64;
     let hc = c.hc_count as u64;
     let top = c.num_experts_per_tok as u64;
@@ -680,7 +674,7 @@ const STATE_ACTIVATION_BYTES: usize = 2;
 /// the PLE history of `(k - 1) * ngram` rows, and the indexer keys that have
 /// not filled a block yet (Splash `indexerPendingBytes`). Pooled index keys
 /// live in the KV page.
-pub(crate) fn row_state_parts(c: &super::config::Config) -> [u64; 4] {
+pub fn row_state_parts(c: &super::config::Config) -> [u64; 4] {
     let linear = (0..c.num_hidden_layers).filter(|&i| c.linear(i)).count();
     let full = c.num_hidden_layers - linear;
     let qkv = 2 * c.linear_num_key_heads * c.linear_key_head_dim
@@ -701,7 +695,7 @@ pub(crate) fn row_state_parts(c: &super::config::Config) -> [u64; 4] {
     [conv, recurrent, ple, pending_keys].map(|bytes| bytes as u64)
 }
 
-pub(crate) fn row_state_bytes(c: &super::config::Config) -> u64 {
+pub fn row_state_bytes(c: &super::config::Config) -> u64 {
     row_state_parts(c).iter().sum()
 }
 
@@ -712,7 +706,7 @@ pub(crate) fn row_state_bytes(c: &super::config::Config) -> u64 {
 /// state until `commit_mtp` / `commit_tree_metal` replaces it) plus the
 /// per-row GDN/PLE/QSA/tap tape (~10.8 MiB at `rows = 8`, total ~121.1 MiB/lane
 /// vs `8 * row_state_bytes` ~882 MiB/lane).
-pub(crate) fn verify_wave_scratch_bytes(c: &super::config::Config, rows: usize) -> u64 {
+pub fn verify_wave_scratch_bytes(c: &super::config::Config, rows: usize) -> u64 {
     let linear = (0..c.num_hidden_layers).filter(|&i| c.linear(i)).count();
     let full = c.num_hidden_layers.saturating_sub(linear);
     let qkv_width = 2 * c.linear_num_key_heads * c.linear_key_head_dim
@@ -740,24 +734,24 @@ pub(crate) fn verify_wave_scratch_bytes(c: &super::config::Config, rows: usize) 
 }
 
 /// F32 draft-layer K/V per token.
-pub(super) fn draft_kv_bytes_per_token(c: &super::config::Config) -> u64 {
+pub fn draft_kv_bytes_per_token(c: &super::config::Config) -> u64 {
     (c.num_key_value_heads * c.head_dim * 8) as u64
 }
 
 /// Verify snapshots of up to four accepted frontiers plus the draft K/V of
 /// `tokens`: what an owner holds once every token is in its draft cache.
-pub(crate) fn draft_state_bytes(c: &super::config::Config, tokens: u64) -> u64 {
+pub fn draft_state_bytes(c: &super::config::Config, tokens: u64) -> u64 {
     4 * row_state_bytes(c) + tokens * draft_kv_bytes_per_token(c)
 }
 
 /// One BF16 target hidden row (`hc_count x hidden_size`) an MTP owner keeps
 /// until the next first draft pass writes it into the draft cache.
-pub(super) fn draft_hidden_row_bytes(c: &super::config::Config) -> u64 {
+pub fn draft_hidden_row_bytes(c: &super::config::Config) -> u64 {
     (c.hc_count * c.hidden_size * 2) as u64
 }
 
 /// The draft layer's pooled BF16 indexer keys per token.
-pub(super) fn draft_index_bytes_per_token(c: &super::config::Config) -> u64 {
+pub fn draft_index_bytes_per_token(c: &super::config::Config) -> u64 {
     (c.indexer_head_dim * 2 / c.indexer_compress_ratio.max(1)) as u64
 }
 
@@ -779,7 +773,7 @@ pub(super) fn draft_cell_bytes(c: &super::config::Config, row: u64, chunk: u64) 
 
 /// One stored state at `row` of a load whose prefill window is `chunk`, its
 /// draft part with the MTP head.
-pub(super) fn state_bytes(c: &super::config::Config, row: u64, chunk: u64, has_mtp: bool) -> u64 {
+pub fn state_bytes(c: &super::config::Config, row: u64, chunk: u64, has_mtp: bool) -> u64 {
     state_cell_bytes(c)
         + if has_mtp {
             draft_cell_bytes(c, row, chunk)
@@ -792,7 +786,7 @@ pub(super) fn state_bytes(c: &super::config::Config, row: u64, chunk: u64, has_m
 /// its cache, the hidden rows still waiting (trusted rows and the seed), and
 /// the verify snapshots while it is inside an MTP turn. A waiting row has no
 /// K/V yet.
-pub(super) fn draft_owner_bytes(
+pub fn draft_owner_bytes(
     c: &super::config::Config,
     cached_rows: u64,
     hidden_rows: u64,
@@ -812,7 +806,7 @@ pub(super) fn draft_owner_bytes(
 /// with: every physical block the pool holds (it never shrinks; a block is
 /// the whole priced page, index keys included), and, while the pool may
 /// still grow, the one-layer copy a growth makes of it.
-pub(super) struct PoolCharge {
+pub struct PoolCharge {
     pub total_blocks: u64,
     pub max_blocks: u64,
     pub physical_block_bytes: u64,
@@ -820,7 +814,7 @@ pub(super) struct PoolCharge {
 }
 
 impl PoolCharge {
-    pub(super) fn bytes(&self) -> u64 {
+    pub fn bytes(&self) -> u64 {
         let growth = if self.total_blocks < self.max_blocks {
             self.growth_copy_bytes
         } else {
@@ -835,7 +829,7 @@ impl PoolCharge {
 /// What the plan's dynamic budget leaves for scheduled rows and draft state
 /// once one prefill chunk's transient and the pool have their share (Splash
 /// lanes share one dynamic budget).
-pub(super) fn scheduled_state_budget(dynamic: u64, transient: u64, pool: &PoolCharge) -> u64 {
+pub fn scheduled_state_budget(dynamic: u64, transient: u64, pool: &PoolCharge) -> u64 {
     dynamic
         .saturating_sub(transient)
         .saturating_sub(pool.bytes())
@@ -857,7 +851,7 @@ pub(super) fn scheduled_state_budget(dynamic: u64, transient: u64, pool: &PoolCh
 ///   post-shrink charge `(before - R) + (before - R) / L` is strictly `< before`;
 /// - `effective_want` is the release `R >= shortfall` needed to bring the
 ///   post-shrink charge down to `<= before.saturating_sub(shortfall)`.
-pub(super) fn pool_release_requirements(
+pub fn pool_release_requirements(
     pool: &PoolCharge,
     full_layers: usize,
     shortfall: u64,
@@ -887,7 +881,7 @@ pub(super) fn pool_release_requirements(
 /// INT8 codes + BF16 scales (`1.0625 B/elem`) when `linear_key_head_dim` is
 /// a non-zero multiple of `STATE_CODEC_BLOCK` (32) and
 /// `MLX_QWEN4_PREFIX_STATE_FP32` is not set, else FP32 (`4 B/elem`).
-pub(super) fn cached_recurrent_bytes(c: &super::config::Config) -> u64 {
+pub fn cached_recurrent_bytes(c: &super::config::Config) -> u64 {
     let linear = (0..c.num_hidden_layers).filter(|&i| c.linear(i)).count();
     let nh = c.linear_num_value_heads;
     let vd = c.linear_value_head_dim;
@@ -905,7 +899,7 @@ pub(super) fn cached_recurrent_bytes(c: &super::config::Config) -> u64 {
 /// One stored state at a grid line: the cell without indexer keys waiting
 /// for a block (none wait at a multiple of the compress ratio), using
 /// INT8-quantized cached recurrent matrices when `linear_key_head_dim % 32 == 0`.
-pub(super) fn state_cell_bytes(c: &super::config::Config) -> u64 {
+pub fn state_cell_bytes(c: &super::config::Config) -> u64 {
     let [conv, _, ple, _] = row_state_parts(c);
     conv + cached_recurrent_bytes(c) + ple
 }
@@ -916,11 +910,7 @@ const STATE_HEADER_BYTES: u64 = 1 << 16;
 /// One state as the disk tier encodes it for a given prefill `window`: the
 /// cell, the draft's waiting rows and seed with the MTP head (its segments are
 /// objects of their own).
-pub(super) fn encoded_state_bytes_for(
-    c: &super::config::Config,
-    window: usize,
-    has_mtp: bool,
-) -> u64 {
+pub fn encoded_state_bytes_for(c: &super::config::Config, window: usize, has_mtp: bool) -> u64 {
     let waiting = if has_mtp {
         (window.max(1) as u64 + 1) * draft_hidden_row_bytes(c)
     } else {
@@ -931,8 +921,8 @@ pub(super) fn encoded_state_bytes_for(
 
 /// One state as the disk tier encodes it: the cell, the draft's waiting rows
 /// and seed with the MTP head (its segments are objects of their own).
-#[cfg(test)]
-pub(super) fn encoded_state_bytes(c: &super::config::Config, has_mtp: bool) -> u64 {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn encoded_state_bytes(c: &super::config::Config, has_mtp: bool) -> u64 {
     encoded_state_bytes_for(
         c,
         planned_prefill_chunk(c).max(super::prefill_chunk_for(c)),
@@ -945,11 +935,7 @@ pub(super) fn encoded_state_bytes(c: &super::config::Config, has_mtp: bool) -> u
 /// through; one array's host copy while the model thread encodes a state; the
 /// parker's queue of block and segment copies (one copy past its bound), the
 /// writer's queue behind it and the copy the writer encodes.
-pub(super) fn disk_staging_bytes_for(
-    c: &super::config::Config,
-    window: usize,
-    has_mtp: bool,
-) -> u64 {
+pub fn disk_staging_bytes_for(c: &super::config::Config, window: usize, has_mtp: bool) -> u64 {
     let window = window.max(1);
     let window_u64 = window as u64;
     let linear = (0..c.num_hidden_layers).filter(|&i| c.linear(i)).count() as u64;
@@ -970,7 +956,7 @@ pub(super) fn disk_staging_bytes_for(
 }
 
 /// Host bytes the disk tier holds on a load with it on.
-pub(super) fn disk_staging_bytes(c: &super::config::Config, has_mtp: bool) -> u64 {
+pub fn disk_staging_bytes(c: &super::config::Config, has_mtp: bool) -> u64 {
     disk_staging_bytes_for(
         c,
         planned_prefill_chunk(c).max(super::prefill_chunk_for(c)),
@@ -982,7 +968,7 @@ pub(super) fn disk_staging_bytes(c: &super::config::Config, has_mtp: bool) -> u6
 /// and the pool, the pool charged as it is and at its largest, so a state
 /// never takes room the pool can still grow into, less what the lanes'
 /// rows and draft state hold (`held`).
-pub(super) fn state_room(dynamic: u64, transient: u64, pool: &PoolCharge, held: u64) -> u64 {
+pub fn state_room(dynamic: u64, transient: u64, pool: &PoolCharge, held: u64) -> u64 {
     let largest = PoolCharge {
         total_blocks: pool.max_blocks.max(pool.total_blocks),
         max_blocks: pool.max_blocks.max(pool.total_blocks),
@@ -1006,7 +992,7 @@ pub(super) fn state_live_floor(host: &HostMemory, direct_gate: bool) -> u64 {
 /// Whether a state of `bytes` leaves the host the headroom a pass checks
 /// for and keeps MLX's active memory within the SSD read limit: the plan's
 /// room is a ledger, these are the live readings the passes refuse on.
-pub(super) fn state_fits_live(
+pub fn state_fits_live(
     host: &HostMemory,
     active: f64,
     limit: Option<u64>,
@@ -1044,7 +1030,7 @@ pub(super) fn prefill_window_within_mode(
     window
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(super) fn prefill_window_within(
     c: &super::config::Config,
     max_window: usize,
@@ -1060,12 +1046,8 @@ pub(super) fn prefill_window_within(
 /// store whose host gate refused the whole bank set holds its slots beside the
 /// `reserved` scratch that gate priced at the allowance context, so a longer
 /// sequence halves the pass until its scratch fits there.
-#[cfg(test)]
-pub(super) fn prefill_window(
-    c: &super::config::Config,
-    reserved: Option<u64>,
-    context: usize,
-) -> usize {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn prefill_window(c: &super::config::Config, reserved: Option<u64>, context: usize) -> usize {
     let Some(reserved) = reserved else {
         return super::MAX_PREFILL_CHUNK;
     };
@@ -1082,7 +1064,7 @@ pub(super) fn prefill_window(
 ///   when live host memory has headroom for the chunk's scratch +
 ///   `DIRECT_TURN_FLOOR`, falling back cleanly `4096 -> 2048 -> default_chunk`
 ///   and keeping `1024` for Flash-Next (`48L/2560H/512E`).
-fn preferred_prefill_chunk_with(
+pub fn preferred_prefill_chunk_with(
     c: &super::config::Config,
     default_chunk: usize,
     env_override: Option<usize>,
@@ -1142,8 +1124,9 @@ pub(super) fn preferred_prefill_chunk(c: &super::config::Config, default_chunk: 
 }
 
 /// The released Flash Next geometry (Qwen3.8 Flash Next).
-#[cfg(test)]
-pub(crate) fn flash_next_config() -> super::config::Config {
+#[cfg(any(test, feature = "test-hooks"))]
+#[allow(clippy::unwrap_used)]
+pub fn flash_next_config() -> super::config::Config {
     super::config::Config::parse(&serde_json::json!({
         "model_type": "qwen4_exp_text",
         "hidden_size": 2560,

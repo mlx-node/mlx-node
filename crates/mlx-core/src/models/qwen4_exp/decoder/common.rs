@@ -1,11 +1,11 @@
 use super::*;
 
-pub(super) struct AttentionProjections {
+pub struct AttentionProjections {
     pub(super) qg: MxArray,
     pub(super) k: MxArray,
     pub(super) v: MxArray,
-    pub(super) iq: MxArray,
-    pub(super) ik: MxArray,
+    pub iq: MxArray,
+    pub ik: MxArray,
 }
 
 pub(super) struct GdnProjections {
@@ -26,7 +26,7 @@ impl GdnProjections {
     }
 }
 impl AttentionProjections {
-    pub(super) fn row(&self, row: usize) -> Result<Self> {
+    pub fn row(&self, row: usize) -> Result<Self> {
         let slice = |a: &MxArray| a.slice_axis(1, row as i64, row as i64 + 1);
         let iq = if self.iq.shape_at(2)? == 0 {
             MxArray::zeros(&[1, 1, 0], Some(self.iq.dtype()?))?
@@ -61,7 +61,7 @@ impl LayerCache {
         }
     }
     /// Active `[blocks, indexer_head_dim]` view of non-paged `index_keys`.
-    pub(in super::super) fn active_index_keys(&self) -> Result<Option<MxArray>> {
+    pub fn active_index_keys(&self) -> Result<Option<MxArray>> {
         let Some(keys) = &self.index_keys else {
             return Ok(None);
         };
@@ -105,7 +105,7 @@ impl LayerCache {
         Ok(buf)
     }
     /// Active token rows stored in non-paged flat `keys`/`values`.
-    pub(in super::super) fn flat_kv_len(&self) -> Result<usize> {
+    pub fn flat_kv_len(&self) -> Result<usize> {
         if let Some(rows) = self.flat_kv_rows {
             return Ok(rows);
         }
@@ -247,11 +247,7 @@ impl LayerCache {
     }
     /// Write draft K/V rows after this cache's rows. A buffer too small for
     /// them is replaced in this cache only: other holders keep reading theirs.
-    pub(in super::super) fn append_draft_kv(
-        &mut self,
-        k: &MxArray,
-        v: &MxArray,
-    ) -> Result<(MxArray, MxArray)> {
+    pub fn append_draft_kv(&mut self, k: &MxArray, v: &MxArray) -> Result<(MxArray, MxArray)> {
         let rows = self.draft_rows.unwrap_or(0);
         let end = rows + k.shape_at(2)? as usize;
         let capacity = match &self.keys {
@@ -290,15 +286,15 @@ impl LayerCache {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static TEST_CANCEL_AFTER_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
-pub(in super::super) struct CancelAfterChecksGuard(usize);
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct CancelAfterChecksGuard(usize);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl Drop for CancelAfterChecksGuard {
     fn drop(&mut self) {
         TEST_CANCEL_AFTER_CHECKS.with(|cell| cell.set(self.0));
@@ -308,8 +304,8 @@ impl Drop for CancelAfterChecksGuard {
 /// Test-only guard: after `after` passing `check_cancelled` calls on this
 /// thread (with `decode_pass == false`), trips `self.cancelled` to `true` so
 /// the next `check_cancelled` call triggers the real cancellation error path.
-#[cfg(test)]
-pub(in super::super) fn trip_cancel_after_checks(after: usize) -> CancelAfterChecksGuard {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn trip_cancel_after_checks(after: usize) -> CancelAfterChecksGuard {
     let prev = TEST_CANCEL_AFTER_CHECKS.with(|cell| {
         let prev = cell.get();
         cell.set(after);
@@ -378,14 +374,14 @@ impl Decoder {
             self.yarn.as_ref(),
         )
     }
-    #[cfg(test)]
-    pub(in super::super) fn rope_row(&self, x: &MxArray, pos: usize) -> Result<MxArray> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn rope_row(&self, x: &MxArray, pos: usize) -> Result<MxArray> {
         self.rope(x, pos)
     }
     pub(super) fn in_mtp(&self) -> bool {
         !self.scope.is_empty() || self.inline_mtp_active.is_some()
     }
-    pub(super) fn gguf(&self) -> bool {
+    pub fn gguf(&self) -> bool {
         self.weights.gguf && self.scope.is_empty()
     }
     pub(super) fn key(&self, hf: &str, gg: &str) -> String {
@@ -476,7 +472,7 @@ impl Decoder {
         {
             return Err(Error::from_reason("prefill cancelled"));
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(flag) = &self.cancelled {
             TEST_CANCEL_AFTER_CHECKS.with(|cell| {
                 let rem = cell.get();
@@ -826,7 +822,7 @@ impl Decoder {
     }
 
     pub(super) fn submit(&self, arrays: &[&MxArray], context: &str) -> Result<()> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         self.submit_log.borrow_mut().push(context.to_owned());
         if crate::engine::persistence::compiled_forward_backend_available() {
             MxArray::flush_graph_barrier_with_context(arrays, context)
@@ -851,9 +847,9 @@ impl Decoder {
     /// route commit, end, trip, switch and the tail's start, in the order
     /// they ran.
     pub(super) fn note(&self, event: &str) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         self.submit_log.borrow_mut().push(event.to_owned());
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-hooks")))]
         let _ = event;
     }
 
@@ -1019,11 +1015,7 @@ impl Decoder {
         Ok(GdnProjections { qkv, z, a, b })
     }
 
-    pub(super) fn attention_projections(
-        &mut self,
-        x: &MxArray,
-        i: usize,
-    ) -> Result<AttentionProjections> {
+    pub fn attention_projections(&mut self, x: &MxArray, i: usize) -> Result<AttentionProjections> {
         let rows = x.shape_at(1)? as usize;
         // Skip `indexer.q_proj` when non-verification, non-MTP, non-override
         // context fits inside `indexer_budget` (`!sparse`) and paged CUDA
@@ -1054,7 +1046,7 @@ impl Decoder {
         self.attention_projections_with_indexer_q(x, i, need_indexer_q)
     }
 
-    pub(super) fn attention_projections_with_indexer_q(
+    pub fn attention_projections_with_indexer_q(
         &mut self,
         x: &MxArray,
         i: usize,

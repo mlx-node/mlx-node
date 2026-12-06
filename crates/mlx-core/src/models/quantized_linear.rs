@@ -706,7 +706,7 @@ impl LinearProj {
         Ok(None)
     }
 
-    pub(crate) fn forward_logits(&self, x: &MxArray) -> Result<MxArray> {
+    pub fn forward_logits(&self, x: &MxArray) -> Result<MxArray> {
         match self {
             Self::Quantized(q) => {
                 if let Some(logits) = q.try_head_f32(x)? {

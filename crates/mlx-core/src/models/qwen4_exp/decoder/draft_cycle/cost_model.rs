@@ -15,13 +15,13 @@ use std::time::Instant;
 use super::{CONFIDENCE_WEIGHT, DRAFT_VERIFY_ROWS, MINIMUM_SPEEDUP, PROPOSE_COST, VERIFY_COST};
 use crate::engine::verification_budget::choose_verification_lengths;
 
-pub(super) const MAX_LANES: usize = super::super::super::LANES;
-pub(super) const MAX_ROWS_PER_LANE: usize = DRAFT_VERIFY_ROWS;
-pub(super) const MAX_WAVE_ROWS: usize = super::super::VERIFY_LANE_MAX_TOTAL_ROWS;
+pub const MAX_LANES: usize = super::super::super::LANES;
+pub const MAX_ROWS_PER_LANE: usize = DRAFT_VERIFY_ROWS;
+pub const MAX_WAVE_ROWS: usize = super::super::VERIFY_LANE_MAX_TOTAL_ROWS;
 
 /// Default Qwen3.8-Flash-Next MoE routing geometry (512 routed experts, top-10/token).
 /// Live decoders override this via [`WaveCostModel::for_config`] (e.g. Qwen4-35B: 256 / 8).
-const DEFAULT_MOE_NUM_EXPERTS: usize = 512;
+pub const DEFAULT_MOE_NUM_EXPERTS: usize = 512;
 const DEFAULT_MOE_TOP_K: usize = 10;
 
 /// Analytical prior coefficients calibrated against measured `L = 1` timings
@@ -48,24 +48,24 @@ const COMPACT_SLOPE_PER_ROW_MS: f64 = 0.55;
 const MIN_WAVE_SLOPE_SPAN: usize = 3;
 
 /// Online EMA update weight (`alpha = 0.15`).
-const EMA_ALPHA: f64 = 0.15;
+pub const EMA_ALPHA: f64 = 0.15;
 /// Bounds for cross-width host-load propagation relative to each entry's cold
 /// prior (`base_prior(L, T)`): downward floor (`0.20`) lets fast Metal engines
 /// scale all unvisited widths down proportionally without freezing wide widths
 /// above narrow observed widths, while upward cap (`1.35`) bounds transient
 /// host-contention spikes without inflating the unvisited AR baseline arbitrarily.
 const PROPAGATE_MIN_RATIO: f64 = 0.20;
-const PROPAGATE_MAX_RATIO: f64 = 1.35;
+pub const PROPAGATE_MAX_RATIO: f64 = 1.35;
 /// Default solo-tree marginal-cost ratio (`slope / base ≈ 0.073`), matching
 /// `TreeCostModel::QWEN4_MOE_DEFAULT` (`3.5 / 48.0`) for 512-expert Flash-Next
 /// until two distinct widths `>= 4` apart have been directly observed on lane 1.
-const DEFAULT_TREE_SLOPE_RATIO: f64 =
+pub const DEFAULT_TREE_SLOPE_RATIO: f64 =
     crate::models::qwen3_5::verify_tree::TreeCostModel::QWEN4_MOE_DEFAULT.slope_ms
         / crate::models::qwen3_5::verify_tree::TreeCostModel::QWEN4_MOE_DEFAULT.base_ms;
 /// Cold-start solo-tree marginal-cost ratio (`slope / base ≈ 0.026`) for
 /// compact MoE checkpoints (`num_experts <= 256 && top_k <= 8`, e.g. Qwen4-35B-A3B
 /// on Apple Silicon Metal), preventing narrow `T=4..7` starvation before OLS fits.
-const COMPACT_METAL_TREE_SLOPE_RATIO: f64 =
+pub const COMPACT_METAL_TREE_SLOPE_RATIO: f64 =
     crate::models::qwen3_5::verify_tree::TreeCostModel::QWEN4_COMPACT_METAL_DEFAULT.slope_ms
         / crate::models::qwen3_5::verify_tree::TreeCostModel::QWEN4_COMPACT_METAL_DEFAULT.base_ms;
 /// Minimum span (`max_t - min_t`) between observed lane-1 verify widths before
@@ -77,7 +77,7 @@ const MIN_TREE_SLOPE_SPAN: usize = 4;
 /// `>= 2` samples at each endpoint) and transitions cleanly from cold prior to
 /// live OLS on any workload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum TreeExploreHint {
+pub enum TreeExploreHint {
     None,
     /// Widen this early probe cycle to at least `target` nodes (`<= cap`).
     AtLeast(usize),
@@ -91,11 +91,7 @@ const MAX_SAMPLE_MS: f64 = 60_000.0;
 
 /// Expected number of unique routed experts touched by `total_rows` tokens
 /// under uniform `top_k` routing over `num_experts` experts.
-pub(super) fn expected_unique_experts_for(
-    total_rows: usize,
-    num_experts: usize,
-    top_k: usize,
-) -> f64 {
+pub fn expected_unique_experts_for(total_rows: usize, num_experts: usize, top_k: usize) -> f64 {
     if total_rows == 0 || num_experts == 0 || top_k == 0 {
         return 0.0;
     }
@@ -107,8 +103,8 @@ pub(super) fn expected_unique_experts_for(
 
 /// Expected number of unique routed experts touched by `total_rows` tokens
 /// under default Flash-Next top-10 routing over 512 experts.
-#[cfg(test)]
-pub(super) fn expected_unique_experts(total_rows: usize) -> f64 {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn expected_unique_experts(total_rows: usize) -> f64 {
     expected_unique_experts_for(total_rows, DEFAULT_MOE_NUM_EXPERTS, DEFAULT_MOE_TOP_K)
 }
 
@@ -119,7 +115,7 @@ fn is_compact_metal_moe_geometry(num_experts: usize, top_k: usize) -> bool {
 
 /// Cold-start analytical verify cost estimate (ms) for `lanes` concurrent lanes,
 /// `total_rows` total verified tokens, and the given MoE geometry.
-pub(super) fn prior_verify_ms_for(
+pub fn prior_verify_ms_for(
     lanes: usize,
     total_rows: usize,
     num_experts: usize,
@@ -140,8 +136,8 @@ pub(super) fn prior_verify_ms_for(
 
 /// Cold-start analytical verify cost estimate (ms) for `lanes` concurrent lanes
 /// and `total_rows` total verified tokens (Flash-Next default geometry).
-#[cfg(test)]
-pub(super) fn prior_verify_ms(lanes: usize, total_rows: usize) -> f64 {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn prior_verify_ms(lanes: usize, total_rows: usize) -> f64 {
     prior_verify_ms_for(
         lanes,
         total_rows,
@@ -151,7 +147,7 @@ pub(super) fn prior_verify_ms(lanes: usize, total_rows: usize) -> f64 {
 }
 
 /// Cold-start proposal cost estimate (ms) for `lanes` batched DFlash2 lanes.
-pub(super) fn prior_propose_ms(lanes: usize) -> f64 {
+pub fn prior_propose_ms(lanes: usize) -> f64 {
     if lanes == 0 {
         return 0.0;
     }
@@ -182,14 +178,14 @@ pub(super) fn conditional_probs(
 }
 
 /// Per-lane inputs for joint ragged wave row selection.
-pub(super) struct WaveLaneSpec<'a> {
-    pub(super) kept: [f64; DRAFT_VERIFY_ROWS - 1],
-    pub(super) confidence: Option<&'a [f32]>,
+pub struct WaveLaneSpec<'a> {
+    pub kept: [f64; DRAFT_VERIFY_ROWS - 1],
+    pub confidence: Option<&'a [f32]>,
     /// Maximum draft tokens (`0..=DRAFT_VERIFY_ROWS - 1`); max verify rows is `cap + 1`.
-    pub(super) cap: usize,
+    pub cap: usize,
     /// `true` for adaptive depth (`mtp_adaptive_depth`); `false` pins this lane
     /// at its fixed `cap + 1` rows.
-    pub(super) adaptive: bool,
+    pub adaptive: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -202,7 +198,7 @@ struct PendingVerifyWave {
 /// Per-`L` (`L in 1..=4`) verify & proposal wall-time cost model owned by
 /// [`super::DraftSlot`].
 #[derive(Clone, Debug)]
-pub(super) struct WaveCostModel {
+pub struct WaveCostModel {
     num_experts: usize,
     top_k: usize,
     /// `verify_ms[L][T]` for `L in 1..=MAX_LANES`, `T in 1..=MAX_WAVE_ROWS`.
@@ -241,7 +237,7 @@ impl WaveCostModel {
         }
     }
 
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self::with_moe(DEFAULT_MOE_NUM_EXPERTS, DEFAULT_MOE_TOP_K)
     }
 
@@ -249,7 +245,7 @@ impl WaveCostModel {
         Self::with_moe(config.num_experts, config.num_experts_per_tok)
     }
 
-    pub(super) fn with_moe(num_experts: usize, top_k: usize) -> Self {
+    pub fn with_moe(num_experts: usize, top_k: usize) -> Self {
         let num_experts = num_experts.max(1);
         let top_k = top_k.clamp(1, num_experts);
         let is_default_moe = num_experts == DEFAULT_MOE_NUM_EXPERTS && top_k == DEFAULT_MOE_TOP_K;
@@ -295,7 +291,7 @@ impl WaveCostModel {
         }
     }
 
-    fn fit_tree_cost_model(&self) -> crate::models::qwen3_5::verify_tree::TreeCostModel {
+    pub fn fit_tree_cost_model(&self) -> crate::models::qwen3_5::verify_tree::TreeCostModel {
         let p1 = if self.lane1_propose_count > 0 {
             self.lane1_propose_ema_ms
         } else {
@@ -405,7 +401,7 @@ impl WaveCostModel {
     /// have `< 2` observations at one span endpoint (`fit_weight < 1.0`),
     /// nudging a single cycle by `>= MIN_TREE_SLOPE_SPAN` so OLS locks onto
     /// the true live hardware slope instead of staying on the cold prior.
-    pub(super) fn tree_explore_hint(&self, cap: usize) -> TreeExploreHint {
+    pub fn tree_explore_hint(&self, cap: usize) -> TreeExploreHint {
         let cap = cap.min(MAX_WAVE_ROWS);
         if cap < 1 + MIN_TREE_SLOPE_SPAN {
             return TreeExploreHint::None;
@@ -472,8 +468,8 @@ impl WaveCostModel {
         model
     }
 
-    #[cfg(test)]
-    pub(super) fn verify_cost(&self, lanes: usize, total_rows: usize) -> f64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn verify_cost(&self, lanes: usize, total_rows: usize) -> f64 {
         self.verify_ms
             .get(lanes)
             .and_then(|row| row.get(total_rows))
@@ -481,13 +477,13 @@ impl WaveCostModel {
             .unwrap_or(0.0)
     }
 
-    #[cfg(test)]
-    pub(super) fn propose_cost(&self, lanes: usize) -> f64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn propose_cost(&self, lanes: usize) -> f64 {
         self.propose_ms.get(lanes).copied().unwrap_or(0.0)
     }
 
     /// Record an observed proposal wall time (ms) for an `L`-lane wave.
-    pub(super) fn observe_propose(&mut self, lanes: usize, elapsed_ms: f64) {
+    pub fn observe_propose(&mut self, lanes: usize, elapsed_ms: f64) {
         if !(1..=MAX_LANES).contains(&lanes)
             || !elapsed_ms.is_finite()
             || !(MIN_SAMPLE_MS..=MAX_SAMPLE_MS).contains(&elapsed_ms)
@@ -623,8 +619,8 @@ impl WaveCostModel {
         row
     }
 
-    #[cfg(test)]
-    pub(super) fn effective_verify_cost(&self, lanes: usize, total_rows: usize) -> f64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn effective_verify_cost(&self, lanes: usize, total_rows: usize) -> f64 {
         if !(1..=MAX_LANES).contains(&lanes) {
             return 0.0;
         }
@@ -641,7 +637,7 @@ impl WaveCostModel {
     /// `(base, slope)` fit once `L >= 2` widths span `>= MIN_WAVE_SLOPE_SPAN`
     /// (falling back to bounded `load_ratio` scaling before that), and enforce
     /// monotonic `verify_ms[L][T] >= verify_ms[L][T - 1]`.
-    pub(super) fn observe_verify(&mut self, lanes: usize, total_rows: usize, elapsed_ms: f64) {
+    pub fn observe_verify(&mut self, lanes: usize, total_rows: usize, elapsed_ms: f64) {
         if !(1..=MAX_LANES).contains(&lanes)
             || !elapsed_ms.is_finite()
             || !(MIN_SAMPLE_MS..=MAX_SAMPLE_MS).contains(&elapsed_ms)
@@ -702,7 +698,7 @@ impl WaveCostModel {
 
     /// Record the start of a lazy batched proposal wave whose GPU evaluation
     /// completes at the scheduler's `eval_scheduled_draft_arrays` boundary.
-    pub(super) fn start_propose_wave(&mut self, lanes: usize, now: Instant) {
+    pub fn start_propose_wave(&mut self, lanes: usize, now: Instant) {
         if (1..=MAX_LANES).contains(&lanes) {
             self.pending_propose = Some((lanes, now));
         } else {
@@ -711,13 +707,13 @@ impl WaveCostModel {
     }
 
     /// Clear any pending proposal timer (e.g. on eval error, retry, release, or reset).
-    pub(super) fn clear_pending_propose(&mut self) {
+    pub fn clear_pending_propose(&mut self) {
         self.pending_propose = None;
     }
 
     /// Complete the in-flight lazy proposal wave at the scheduler's draft eval
     /// boundary and fold its elapsed wall time into `propose_ms[lanes]`.
-    pub(super) fn complete_propose_wave(&mut self, now: Instant) {
+    pub fn complete_propose_wave(&mut self, now: Instant) {
         let Some((lanes, started_at)) = self.pending_propose.take() else {
             return;
         };
@@ -727,7 +723,7 @@ impl WaveCostModel {
 
     /// Record the start of an actual executed verify wave (`verify_mtp`) with
     /// its true lane count (including anchor-only peers) and total verified rows.
-    pub(super) fn start_verify_wave(
+    pub fn start_verify_wave(
         &mut self,
         actual_lanes: usize,
         actual_total_rows: usize,
@@ -749,7 +745,7 @@ impl WaveCostModel {
     }
 
     /// Clear any pending verify and proposal timers (e.g. on fallback or reset).
-    pub(super) fn clear_pending_verify(&mut self) {
+    pub fn clear_pending_verify(&mut self) {
         self.pending_verify = None;
         self.pending_propose = None;
     }
@@ -757,7 +753,7 @@ impl WaveCostModel {
     /// Complete the in-flight verify wave at the `commit_mtp` host boundary and
     /// fold its elapsed wall time into `verify_ms[actual_lanes][actual_total_rows]`,
     /// independent of how many lanes committed `keep > 0` taps.
-    pub(super) fn complete_verify_wave(&mut self, now: Instant) {
+    pub fn complete_verify_wave(&mut self, now: Instant) {
         let Some(pending) = self.pending_verify.take() else {
             return;
         };
@@ -779,7 +775,7 @@ impl WaveCostModel {
     ///   lanes against the live-fitted verify curve and `propose_ms[L]`,
     ///   holding any fixed-depth (`adaptive == false`) lanes pinned at
     ///   `cap_i + 1` rows.
-    pub(super) fn select_wave_rows(&self, lanes: &[WaveLaneSpec<'_>]) -> Vec<usize> {
+    pub fn select_wave_rows(&self, lanes: &[WaveLaneSpec<'_>]) -> Vec<usize> {
         self.select_wave_rows_with_propose(lanes, false)
     }
 
@@ -787,7 +783,7 @@ impl WaveCostModel {
     /// has already executed: treats `propose_ms = 0.0` (sunk cost!) so already-
     /// computed drafts that beat `L / verify[L][L] * MINIMUM_SPEEDUP` are never
     /// discarded back to `[1; n]`.
-    pub(super) fn select_wave_rows_sunk(&self, lanes: &[WaveLaneSpec<'_>]) -> Vec<usize> {
+    pub fn select_wave_rows_sunk(&self, lanes: &[WaveLaneSpec<'_>]) -> Vec<usize> {
         self.select_wave_rows_with_propose(lanes, true)
     }
 

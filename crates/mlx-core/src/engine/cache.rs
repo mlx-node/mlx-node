@@ -28,7 +28,7 @@ const IMAGE_KV_PREPROCESSING_SEMANTICS_V1: u64 = u64::from_le_bytes(*b"PREPR001"
 /// Persistent paged-prefix keys carry all 256 bits. The compact `u64` image-set
 /// key returned alongside these digests is only for same-process hot lineage.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct ImageCacheDigest([u8; 32]);
+pub struct ImageCacheDigest([u8; 32]);
 
 impl ImageCacheDigest {
     fn as_bytes(&self) -> &[u8; 32] {
@@ -140,9 +140,7 @@ fn hash_image_payloads<T: AsRef<[u8]>>(all_images: &[T]) -> Vec<ImageCacheDigest
 /// image-aware paged-prefix cache keys. The first tuple field combines that same
 /// vector for same-process live-session lineage only. Durable block keys must
 /// use the full per-image digests. Each raw image is hashed exactly once.
-pub(crate) fn compute_image_cache_keys<T: AsRef<[u8]>>(
-    all_images: &[T],
-) -> (u64, Vec<ImageCacheDigest>) {
+pub fn compute_image_cache_keys<T: AsRef<[u8]>>(all_images: &[T]) -> (u64, Vec<ImageCacheDigest>) {
     let per_image_digests = hash_image_payloads(all_images);
     (combine_image_hashes(&per_image_digests), per_image_digests)
 }
@@ -217,7 +215,7 @@ pub(crate) fn collapse_cached_media_placeholder_runs<'a>(
 /// not depend on a Qwen model constant. The mapping rejects ambiguous metadata:
 /// there must be one positive token count per image digest, and the total count
 /// must exactly equal the number of placeholder ids in `expanded_tokens`.
-pub(crate) fn map_expanded_image_token_positions(
+pub fn map_expanded_image_token_positions(
     expanded_tokens: &[u32],
     image_token_id: u32,
     per_image_token_counts: &[usize],

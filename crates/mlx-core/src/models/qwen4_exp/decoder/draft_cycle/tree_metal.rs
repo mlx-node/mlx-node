@@ -47,14 +47,14 @@ use crate::transformer::paged_kv_cache_adapter::SeqId;
 
 /// Zero-clone speculative tree ticket held across `try_verify_scheduled_solo_tree`
 /// -> `commit_scheduled_solo_verify_tree` (or `abort_scheduled_solo_verify_tree`).
-pub(in super::super::super) struct MetalTreeVerifyTicket {
+pub struct MetalTreeVerifyTicket {
     pub(super) base_history_len: usize,
     pub(super) tree_tokens: Vec<u32>,
     pub(super) hidden_rows: Vec<MxArray>,
     pub(super) ple_tapes: Vec<Option<PleVerifyTape>>,
     pub(super) gdn_tapes: Vec<Option<GdnVerifyTape>>,
     pub(super) qsa_tapes: Vec<Option<QsaVerifyTape>>,
-    pub(in super::super) taps: Option<TappedRows>,
+    pub taps: Option<TappedRows>,
     pub(super) logits: MxArray,
 }
 
@@ -83,7 +83,7 @@ impl MetalTreeVerifyTicket {
 }
 
 /// Open uncommitted scheduled solo verify-tree cycle stored on `DraftLane`.
-pub(in super::super) struct OpenMetalSoloTree {
+pub struct OpenMetalSoloTree {
     pub(super) anchor_pos: usize,
     pub(super) tree_len: usize,
     pub(super) ticket: MetalTreeVerifyTicket,
@@ -91,7 +91,7 @@ pub(in super::super) struct OpenMetalSoloTree {
 
 impl Decoder {
     /// Whether this decoder can run the AOT Metal paged verify-tree kernels.
-    pub(in super::super::super) fn metal_tree_capable(&mut self) -> bool {
+    pub fn metal_tree_capable(&mut self) -> bool {
         let c = &self.config;
         let ple_ok = c.ple_layer_ids.is_empty()
             || (c.ple_conv_kernel_size == 4 && c.ngram_size == 3 && c.hc_count == 4);
@@ -150,7 +150,7 @@ impl Decoder {
     /// without mutating `caches[i]`, `metal_pending_gdn[i]`, `history`, or
     /// `last_chunk_hidden`. Only `adapter.record_tokens` + KV pool writes occur;
     /// on any error, `record_tokens` is rolled back cleanly.
-    pub(in super::super::super) fn verify_tree_metal(
+    pub fn verify_tree_metal(
         &mut self,
         seq: SeqId,
         tree: &VerifyTree,
@@ -1248,7 +1248,7 @@ impl Decoder {
     /// 4. Rebuild 12L QSA `index_blocks` + `index_tail` along `keep_nodes` and
     ///    store any completed compressed blocks into the paged index pool.
     /// 5. Advance `self.history` and `self.last_chunk_hidden`.
-    pub(in super::super::super) fn commit_tree_metal(
+    pub fn commit_tree_metal(
         &mut self,
         seq: SeqId,
         ticket: MetalTreeVerifyTicket,
@@ -1551,7 +1551,7 @@ impl Inner {
         let Some(slot) = self.draft.as_ref() else {
             return Ok(None);
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if slot.forced.is_some()
             || slot.drawn.is_some()
             || slot.drawn_once.is_some()
@@ -2240,7 +2240,7 @@ fn gather_plane_blocks(
 /// Returns `(final_selected [t, topk] Int32, eff_ancestors [t] UInt32)` with zero
 /// CPU synchronization.
 #[allow(clippy::too_many_arguments)]
-fn merge_sparse_tree_topk(
+pub fn merge_sparse_tree_topk(
     sel_old: &MxArray,
     scores_old: &MxArray,
     scores_new: &MxArray,

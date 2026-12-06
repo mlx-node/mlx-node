@@ -17,7 +17,7 @@ unsafe impl<T> Sync for SendPtr<T> {}
 
 /// Row order of a packed tensor's destination arrays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OutLayout {
+pub enum OutLayout {
     RowMajor,
     /// `[N/64][cols/unit][64][unit]` (`kquant_tile_rows`).
     Tiled64,

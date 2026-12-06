@@ -108,7 +108,7 @@ impl SoloTreeStats {
 }
 
 pub(super) fn env_qwen4_tree_cost_model() -> TreeCostModel {
-    let mut model = if !cfg!(test)
+    let mut model = if !cfg!(any(test, feature = "test-hooks"))
         && !crate::accelerator::host_has_metal()
         && super::super::super::cuda_qwen4_fast_enabled()
     {
@@ -797,7 +797,7 @@ impl super::super::super::Inner {
         if req.params.mtp_depth < full_depth {
             return None;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if slot.forced.is_some()
             || slot.drawn.is_some()
             || slot.drawn_once.is_some()

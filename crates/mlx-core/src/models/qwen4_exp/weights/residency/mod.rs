@@ -1,7 +1,6 @@
 //! Admitted hot banks use contiguous quantized storage. Partial residency can
 //! assemble fixed projections while experts, PLE/token rows and optional
 //! vision/MTP remain demand loaded. All source reads stay bounded.
-
 #[cfg(test)]
 mod tests;
 
@@ -55,7 +54,7 @@ pub(super) fn is_ple_conv_weight(name: &str) -> bool {
     name.ends_with(".ple_conv1d.weight")
 }
 
-fn is_hot(name: &str) -> bool {
+pub fn is_hot(name: &str) -> bool {
     name != "token_embd.weight"
         && name != "embed_tokens.weight"
         && name != "per_layer_token_embd.weight"
@@ -64,7 +63,7 @@ fn is_hot(name: &str) -> bool {
         && !is_auxiliary(name)
 }
 
-fn is_fixed_projection(name: &str, tensor: &Tensor) -> bool {
+pub fn is_fixed_projection(name: &str, tensor: &Tensor) -> bool {
     is_hot(name)
         && tensor.shape.len() <= 2
         && !name.contains(".experts.")
@@ -75,7 +74,7 @@ fn is_fixed_projection(name: &str, tensor: &Tensor) -> bool {
 ///
 /// Active by default on macOS Metal GPU unless `MLX_QWEN4_TILED64=0` (or
 /// `off`/`false`/`no`). Disabled on CUDA and CPU-only builds.
-pub(in super::super) fn tiled64_enabled() -> bool {
+pub fn tiled64_enabled() -> bool {
     if !cfg!(target_os = "macos")
         || crate::accelerator::cuda_ops_available()
         || !crate::engine::persistence::compiled_forward_backend_available()
@@ -99,7 +98,7 @@ pub(in super::super) fn tiled64_enabled() -> bool {
 /// Excludes `output.weight` / `lm_head.weight` (uses `Qwen4LmHeadQ8Argmax`),
 /// shared experts (`ffn_*_shexp.weight`, read row-major by `Qwen4GroupedMoe`
 /// and `Qwen4PrefillMoe`), demand-fetched tables, and routed experts.
-pub(super) fn is_tiled64_repack_candidate(name: &str, tensor: &Tensor) -> bool {
+pub fn is_tiled64_repack_candidate(name: &str, tensor: &Tensor) -> bool {
     if !tiled64_enabled()
         || !matches!(tensor.encoding, Encoding::Gguf(GgufTensorType::Q8_0))
         || !is_fixed_projection(name, tensor)
@@ -131,7 +130,7 @@ pub(super) fn is_tiled64_repack_candidate(name: &str, tensor: &Tensor) -> bool {
 
 /// Whether `name` / `tensor` is a `Q6_K` vocabulary head (`output.weight` /
 /// `lm_head.weight`) eligible for `q6k@t64` (`OutLayout::Tiled64`) repacking.
-pub(super) fn is_q6k_t64_repack_candidate(name: &str, tensor: &Tensor) -> bool {
+pub fn is_q6k_t64_repack_candidate(name: &str, tensor: &Tensor) -> bool {
     if !tiled64_enabled()
         || (name != "output.weight" && name != "lm_head.weight")
         || !matches!(tensor.encoding, Encoding::Gguf(GgufTensorType::Q6K))
@@ -162,7 +161,7 @@ impl Tensor {
         Ok(self.runtime_bytes()? / 2)
     }
 
-    fn bank_bytes(&self, name: &str) -> Result<u64> {
+    pub fn bank_bytes(&self, name: &str) -> Result<u64> {
         // Quantized `hc_*_inject` (`[4, 4H]`, e.g. split from Q8_0
         // `hc_*_down_inject`) and `ssm_beta_alpha` (`[64, H]`) are dequantized
         // once into BF16 at bank prepare time so Metal `hc_down_inject_fused`
@@ -205,7 +204,7 @@ impl Tensor {
             .ok_or_else(|| err("Resident compute weight size overflow"))
     }
 
-    pub(super) fn runtime_bytes(&self) -> Result<u64> {
+    pub fn runtime_bytes(&self) -> Result<u64> {
         let n = self
             .shape
             .iter()
@@ -257,7 +256,7 @@ impl Tensor {
 }
 
 impl Weight {
-    pub(in super::super) fn tiled_expert_rows(
+    pub fn tiled_expert_rows(
         &self,
         x: &MxArray,
         ids: &MxArray,
@@ -281,11 +280,7 @@ impl Weight {
         )
     }
 
-    pub(in crate::models::qwen4_exp) fn slice_rows(
-        &self,
-        start: usize,
-        rows: usize,
-    ) -> Result<Self> {
+    pub fn slice_rows(&self, start: usize, rows: usize) -> Result<Self> {
         if let Some(t64) = self.tiled64_q8()? {
             if rows == 0 || start.checked_add(rows).is_none_or(|end| end > t64.n) {
                 return Err(err("Tiled64 Q8_0 slice_rows range is out of bounds"));
@@ -388,7 +383,7 @@ impl Weight {
         .with_cached_qlinear())
     }
 
-    pub(in super::super) fn concatenate_rows(weights: &[Arc<Self>]) -> Result<Self> {
+    pub fn concatenate_rows(weights: &[Arc<Self>]) -> Result<Self> {
         let first = weights
             .first()
             .ok_or_else(|| err("Cannot concatenate an empty resident weight list"))?;
@@ -458,7 +453,7 @@ impl Weight {
         .with_cached_qlinear())
     }
 
-    pub(in super::super) fn gather_rows(
+    pub fn gather_rows(
         &self,
         x: &MxArray,
         indices: &MxArray,
@@ -549,7 +544,7 @@ impl Weight {
 }
 
 impl Store {
-    pub(in super::super) fn is_auxiliary(&self, name: &str) -> bool {
+    pub fn is_auxiliary(&self, name: &str) -> bool {
         is_auxiliary_with_mtp(name, self.inline_mtp_block)
     }
 
@@ -564,7 +559,7 @@ impl Store {
             && !name.contains("_exps.")
     }
 
-    pub(in super::super) fn hot_bytes(&self) -> Result<u64> {
+    pub fn hot_bytes(&self) -> Result<u64> {
         self.tensors
             .iter()
             .filter(|(name, _)| self.is_hot(name))
@@ -574,7 +569,7 @@ impl Store {
             })
     }
 
-    pub(in super::super) fn resident_bank(&self, name: &str) -> Option<Arc<Weight>> {
+    pub fn resident_bank(&self, name: &str) -> Option<Arc<Weight>> {
         self.banks.get(name).cloned()
     }
 
@@ -585,7 +580,7 @@ impl Store {
         self.banks.get(name)?.qlinear()
     }
 
-    pub(in super::super) fn prepare_hot(&mut self) -> Result<()> {
+    pub fn prepare_hot(&mut self) -> Result<()> {
         if self.plan.direct || self.slot_bank_budget.is_some() {
             self.prepare_hot_with_policy(&mut super::super::memory::admit_direct)
         } else {
@@ -593,8 +588,8 @@ impl Store {
         }
     }
 
-    #[cfg(test)]
-    pub(in super::super) fn prepare_fixture_hot(&mut self) -> Result<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn prepare_fixture_hot(&mut self) -> Result<()> {
         self.prepare_hot_with_policy(&mut |_| Ok(()))
     }
 
@@ -614,7 +609,7 @@ impl Store {
         Ok(())
     }
 
-    fn prepare_hot_with_admission(
+    pub fn prepare_hot_with_admission(
         &mut self,
         admit: &mut impl FnMut(u64) -> Result<()>,
     ) -> Result<()> {
@@ -678,7 +673,7 @@ impl Store {
         admit(super::super::memory::WORKING_BYTES)
     }
 
-    fn projection_bank_names(&self) -> Result<Vec<String>> {
+    pub fn projection_bank_names(&self) -> Result<Vec<String>> {
         // Compare the checkpoint's actual sizes with the bootstrap budget.
         // Fixed projections get at most a quarter, leaving most RAM for experts.
         let mut names = Vec::new();
@@ -820,7 +815,7 @@ impl Store {
         ))
     }
 
-    pub(super) fn prepare_banks(
+    pub fn prepare_banks(
         &mut self,
         names: Vec<String>,
         admit: &mut impl FnMut(u64) -> Result<()>,
@@ -1829,7 +1824,7 @@ fn cuda_staging_buffer(len: usize) -> Result<(MxArray, MxArray, crate::array::al
     Ok((backing, array, ptr))
 }
 
-const MTP_EXPERT_BANKS: [&str; 2] = [
+pub const MTP_EXPERT_BANKS: [&str; 2] = [
     "mtp.layers.0.mlp.experts.gate_up_proj",
     "mtp.layers.0.mlp.experts.down_proj",
 ];
@@ -1839,7 +1834,7 @@ const MTP_EXPERT_BANKS: [&str; 2] = [
 pub(super) type MtpBankSpec = (String, Tensor, usize, usize, Option<DType>, u64);
 
 impl Weight {
-    fn quantize_q8(values: &MxArray, sides: DType) -> Result<Self> {
+    pub fn quantize_q8(values: &MxArray, sides: DType) -> Result<Self> {
         // Quantize at f16, the GGUF import dtype the affine expert GEMV
         // reads. f32 `sides` hold those same values for a bank it refuses:
         // MLX gather_qmm promotes bf16 x with f16 sides to f32 and would cast
@@ -1894,7 +1889,7 @@ impl Store {
         }
     }
 
-    pub(in super::super) fn mtp_bank_bytes(&self) -> Result<u64> {
+    pub fn mtp_bank_bytes(&self) -> Result<u64> {
         if self.mtp_disabled {
             return Ok(0);
         }
@@ -1970,7 +1965,7 @@ impl Store {
     /// charges beside the dense banks while the MTP head is attached, so the
     /// live-memory gate and the bank admission see the same number. The f32
     /// sides only when the allowance holds them, as in the admission.
-    pub(in super::super) fn mtp_bank_estimate(&self) -> Result<u64> {
+    pub fn mtp_bank_estimate(&self) -> Result<u64> {
         let total = |specs: Vec<MtpBankSpec>| specs.iter().fold(0u64, |n, s| n.saturating_add(s.5));
         let wide = total(self.mtp_bank_specs(true)?);
         if wide <= self.mtp_bank_allowance()? {
@@ -1980,15 +1975,15 @@ impl Store {
         }
     }
 
-    #[cfg(test)]
-    pub(in super::super) fn prepare_mtp_expert_banks(&mut self) -> Result<u64> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn prepare_mtp_expert_banks(&mut self) -> Result<u64> {
         self.prepare_mtp_expert_banks_with(&mut super::super::memory::admit)
     }
 
     /// The draft-bank build without the live host admission: it asks for
     /// `WORKING_BYTES` beside the bank, which a 7 GB CI runner refuses.
-    #[cfg(test)]
-    pub(in super::super) fn prepare_fixture_mtp_expert_banks(&mut self) -> Result<u64> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn prepare_fixture_mtp_expert_banks(&mut self) -> Result<u64> {
         self.prepare_mtp_expert_banks_with(&mut |_| Ok(()))
     }
 
@@ -1997,7 +1992,7 @@ impl Store {
     /// whole aux tensor streams through 64 MiB row chunks. Both banks or
     /// none: nothing is installed or charged until both evaluated, and a
     /// cache that cannot stage them keeps the row-reader draft path.
-    pub(super) fn prepare_mtp_expert_banks_with(
+    pub fn prepare_mtp_expert_banks_with(
         &mut self,
         admit: &mut impl FnMut(u64) -> Result<()>,
     ) -> Result<u64> {
@@ -2041,7 +2036,7 @@ impl Store {
 
     /// The layout the draft banks are built in now: the f32 sides when they
     /// fit, else the f16 ones, else none.
-    pub(super) fn mtp_bank_admission(&self) -> Result<Option<Vec<MtpBankSpec>>> {
+    pub fn mtp_bank_admission(&self) -> Result<Option<Vec<MtpBankSpec>>> {
         if self.mtp_disabled {
             return Ok(None);
         }
@@ -2145,7 +2140,7 @@ impl Store {
     /// Original bank entries become views into that allocation, so persistent
     /// weight bytes do not grow. The reference's shared-expert prefill port
     /// joins only the two 640-row projections with unchanged NAX column tiles.
-    pub(in super::super) fn linear_pair(
+    pub fn linear_pair(
         &mut self,
         x: &MxArray,
         first: &str,
@@ -2371,7 +2366,7 @@ impl Weight {
         !k.is_multiple_of(512)
     }
 
-    pub(in super::super) fn expert_rows(
+    pub fn expert_rows(
         &self,
         x: &MxArray,
         ids: &MxArray,

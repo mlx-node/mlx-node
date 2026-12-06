@@ -50,7 +50,7 @@ impl Decoder {
     /// Every row extends `cache`, submitted asynchronously on Metal (no
     /// blocking GPU drain during prefill).
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(in super::super) fn draft_prefill(
+    pub fn draft_prefill(
         &mut self,
         hidden: &[MxArray],
         tokens: &[u32],

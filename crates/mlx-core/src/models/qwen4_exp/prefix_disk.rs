@@ -5,7 +5,7 @@
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 use std::time::Instant;
 
 use mlx_paged_attn::{ColdCacheFingerprint, ColdCacheKey, ColdGroup};
@@ -22,9 +22,9 @@ use crate::disk_tier::prefix_disk::{
 use crate::disk_tier::store::{EntryId, HybridStateStore};
 use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
 
-pub(super) use crate::disk_tier::prefix_disk::{Closer, QUEUE_BYTES};
-#[cfg(test)]
-pub(super) use crate::disk_tier::prefix_disk::{DELAY, MINIMUM_ROWS};
+pub use crate::disk_tier::prefix_disk::{Closer, QUEUE_BYTES};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use crate::disk_tier::prefix_disk::{DELAY, MINIMUM_ROWS};
 
 /// Payload format of a state and a segment object (v5 adds per-layer 1-byte
 /// `RecurrentCell` tags for per-32 symmetric INT8 + BF16 scale recurrent state).
@@ -40,8 +40,8 @@ const MAX_MEDIA_DIGESTS: usize = 16;
 /// Counters of the stored states and of their disk tier, read by
 /// `residencyInfo`.
 #[derive(Default)]
-pub(super) struct Telemetry {
-    pub(super) states: AtomicU64,
+pub struct Telemetry {
+    pub states: AtomicU64,
     pub(super) state_bytes: AtomicU64,
     /// The store's counters at its last sync.
     counters: Mutex<super::prefix_state::Counters>,
@@ -74,7 +74,7 @@ impl Telemetry {
     }
 
     /// The store's counters at its last sync.
-    pub(super) fn counters(&self) -> super::prefix_state::Counters {
+    pub fn counters(&self) -> super::prefix_state::Counters {
         *self
             .counters
             .lock()
@@ -83,15 +83,15 @@ impl Telemetry {
 
     /// The tier as a turn's row reports it: 0 off, 1 persistent, 2
     /// temporary; off once `tier` takes no write any more.
-    pub(super) fn mode(&self, tier: &crate::disk_tier::TierHandle) -> u64 {
+    pub fn mode(&self, tier: &crate::disk_tier::TierHandle) -> u64 {
         self.disk.mode(tier)
     }
 }
 
 /// The cold keys of the first `blocks` whole blocks of `tokens` in `group`,
 /// block `i` keyed by `keys[i]` (the pass keys).
-#[cfg(test)]
-pub(super) fn chain(
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn chain(
     group: ColdGroup,
     fingerprint: ColdCacheFingerprint,
     tokens: &[u32],
@@ -344,7 +344,7 @@ fn cell_media_header(cell: &Cell) -> MediaHeaderRef<'_> {
 /// state record is one fixed span whatever its row and a reused buffer
 /// carries nothing of the last state. False when they do not fit or a dtype
 /// has no code.
-pub(super) fn encode_cell_into(cell: &Cell, into: &mut [u8]) -> Result<bool> {
+pub fn encode_cell_into(cell: &Cell, into: &mut [u8]) -> Result<bool> {
     let Some((arrays, blocks, tags)) = cell_arrays(cell) else {
         return Ok(false);
     };
@@ -364,8 +364,9 @@ pub(super) fn encode_cell_into(cell: &Cell, into: &mut [u8]) -> Result<bool> {
 }
 
 /// The bytes a state's encoding takes, before any padding.
-#[cfg(test)]
-pub(super) fn encoded_len(cell: &Cell) -> usize {
+#[cfg(any(test, feature = "test-hooks"))]
+#[allow(clippy::unwrap_used)]
+pub fn encoded_len(cell: &Cell) -> usize {
     let (arrays, blocks, tags) = cell_arrays(cell).unwrap();
     encode(
         cell.grid,
@@ -383,7 +384,7 @@ pub(super) fn encoded_len(cell: &Cell) -> usize {
 /// The state of [`encode_cell_into`] with `segments` as its draft passes;
 /// `None` when the bytes are not a state of `layers` layers. Media states
 /// carry no inline MTP draft history even when `lane_has_mtp` is true.
-pub(super) fn decode_cell(
+pub fn decode_cell(
     bytes: &[u8],
     layers: usize,
     lane_has_mtp: bool,
@@ -528,7 +529,7 @@ pub(super) struct LaneShape {
     pub(super) has_mtp: bool,
 }
 
-pub(super) struct Qwen4Codec {
+pub struct Qwen4Codec {
     span: u64,
     layers: usize,
     grid: usize,
@@ -625,7 +626,7 @@ pub(super) enum Read {
     Failed,
 }
 
-pub(super) struct Disk(PrefixDisk<Qwen4Codec>);
+pub struct Disk(PrefixDisk<Qwen4Codec>);
 
 impl Deref for Disk {
     type Target = PrefixDisk<Qwen4Codec>;
@@ -665,12 +666,12 @@ impl Disk {
 
     /// Weak: the waiting states, the queued copies and the tier go with this
     /// disk, not with the napi object, whose memory V8 does not see.
-    pub(super) fn closer(&self) -> Weak<Closer> {
+    pub fn closer(&self) -> Weak<Closer> {
         self.0.closer()
     }
 
     /// The napi object's handle on the tier.
-    pub(super) fn tier_handle(&self) -> crate::disk_tier::TierHandle {
+    pub fn tier_handle(&self) -> crate::disk_tier::TierHandle {
         self.0.tier_handle()
     }
 
@@ -753,7 +754,7 @@ impl Disk {
         self.0.step_now(store, &mut PoolBlocks(adapter));
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn flush_points(
         &mut self,
         store: &mut Store,
@@ -768,7 +769,7 @@ impl Disk {
         self.0.dispose(store, &mut PoolBlocks(adapter));
     }
 
-    pub(super) fn chain_whole(
+    pub fn chain_whole(
         &self,
         tokens: &[u32],
         keys: &[Vec<u64>],
@@ -795,7 +796,7 @@ impl Disk {
     /// Pure in-memory check (zero disk I/O) that `entry` has a landed disk
     /// copy whose state object, full SSD KV block chain, and any required
     /// `HybridDraft` segments are still intact in the cold-cache index.
-    pub(super) fn entry_ssd_intact(&self, entry: &crate::disk_tier::store::Entry<Cell>) -> bool {
+    pub fn entry_ssd_intact(&self, entry: &crate::disk_tier::store::Entry<Cell>) -> bool {
         let Some(copy) = entry.disk().filter(|copy| copy.landed && !copy.chain_owed) else {
             return false;
         };
@@ -829,7 +830,7 @@ impl Disk {
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn adopt(&mut self, store: &mut Store, config: &super::config::Config) -> u64 {
+    pub fn adopt(&mut self, store: &mut Store, config: &super::config::Config) -> u64 {
         self.adopt_with_tokenizer(store, config, None)
     }
 
@@ -932,7 +933,7 @@ impl Disk {
 /// the assistant opening, the draft head, the GPU generation + core count and
 /// this format.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn fingerprint(
+pub fn fingerprint(
     checkpoint: &str,
     auxiliary: Option<&std::path::Path>,
     vision_identity: Option<&str>,
@@ -962,7 +963,7 @@ pub(super) fn fingerprint(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fingerprint_with_gpu_cores(
+pub fn fingerprint_with_gpu_cores(
     checkpoint: &str,
     auxiliary: Option<&std::path::Path>,
     vision_identity: Option<&str>,

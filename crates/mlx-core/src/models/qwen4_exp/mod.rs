@@ -1,30 +1,30 @@
 //! Qwen3.8-Flash-Next with SSD-streamed experts and hashed PLE rows.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-mod auxiliary;
-mod config;
-mod decoder;
-mod gguf;
-mod live;
-mod load_plan;
-mod math;
-mod media;
-mod memory;
-mod mtp;
+pub mod auxiliary;
+pub mod config;
+pub mod decoder;
+pub mod gguf;
+pub mod live;
+pub mod load_plan;
+pub mod math;
+pub mod media;
+pub mod memory;
+pub mod mtp;
+pub mod packed_cache;
+pub mod paged;
+pub mod prefix_disk;
+pub mod prefix_state;
+pub mod route_plan;
 #[cfg(unix)]
-mod packed_cache;
-mod paged;
-mod prefix_disk;
-mod prefix_state;
-mod route_plan;
 #[cfg(test)]
 mod route_replay;
-mod row_fetch;
-mod weights;
+pub mod row_fetch;
+pub mod weights;
 
-const MAX_PREFILL_CHUNK: usize = 1024;
+pub const MAX_PREFILL_CHUNK: usize = 1024;
 /// Sequences the continuous-batching scheduler runs at once.
-const LANES: usize = 4;
+pub const LANES: usize = 4;
 
 /// Preferred prefill chunk size for checkpoint `c`: honours
 /// `MLX_QWEN4_PREFILL_CHUNK` (`256..=4096`, multiple of 32) and defaults to
@@ -32,7 +32,7 @@ const LANES: usize = 4;
 /// checkpoints (`num_hidden_layers <= 48 && hidden_size <= 2048 &&
 /// num_experts <= 256`, e.g. `Qwen4-35B-A3B`) when host memory allows, while
 /// keeping `MAX_PREFILL_CHUNK = 1024` for Flash-Next (`48L/2560H/512E`).
-pub(super) fn prefill_chunk_for(c: &config::Config) -> usize {
+pub fn prefill_chunk_for(c: &config::Config) -> usize {
     let has_env = std::env::var("MLX_QWEN4_PREFILL_CHUNK")
         .ok()
         .is_some_and(|v| !v.trim().is_empty());
@@ -44,25 +44,25 @@ pub(super) fn prefill_chunk_for(c: &config::Config) -> usize {
 
 pub use load_plan::{Qwen4ExpContextEstimate, estimate_qwen4_exp_context_window};
 
-#[cfg(test)]
-pub(crate) use memory::{draft_state_bytes, flash_next_config, prefill_scratch, row_state_bytes};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use memory::{draft_state_bytes, flash_next_config, prefill_scratch, row_state_bytes};
 
 /// MLX's own `MLX_ENABLE_TF32` (default on). The NAX kernels refuse TF32-off
 /// processes in C++; the Rust callers check the same setting first so a
 /// refused window is never entered tentatively.
-fn tf32_enabled() -> bool {
+pub fn tf32_enabled() -> bool {
     std::env::var_os("MLX_ENABLE_TF32").is_none_or(|value| value != "0")
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 std::thread_local! {
     static CUDA_QWEN4_FAST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Temporarily override [`cuda_qwen4_fast_enabled`] on the current test thread
 /// for deterministic in-process A/B parity tests (`MLX_QWEN4_CUDA_FAST=1` vs `0`).
-#[cfg(test)]
-pub(crate) fn with_cuda_qwen4_fast<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_cuda_qwen4_fast<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
     struct Guard(Option<bool>);
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -79,32 +79,32 @@ pub(crate) fn with_cuda_qwen4_fast<T>(enabled: bool, f: impl FnOnce() -> T) -> T
 /// Default on whenever CUDA GPU execution is active; set `MLX_QWEN4_CUDA_FAST=0`
 /// to fall back to the Phase 0 generic MLX path for A/B parity testing.
 #[inline]
-pub(super) fn cuda_qwen4_fast_enabled() -> bool {
+pub fn cuda_qwen4_fast_enabled() -> bool {
     if !crate::accelerator::cuda_ops_available() {
         return false;
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(val) = CUDA_QWEN4_FAST_OVERRIDE.with(|c| c.get()) {
         return val;
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     {
         std::env::var_os("MLX_QWEN4_CUDA_FAST").is_none_or(|v| v != "0")
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-hooks")))]
     {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ENABLED.get_or_init(|| std::env::var_os("MLX_QWEN4_CUDA_FAST").is_none_or(|v| v != "0"))
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static TEST_PAGED_CUDA_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
-pub(super) fn with_paged_cuda_enabled<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_paged_cuda_enabled<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
     let prev = TEST_PAGED_CUDA_OVERRIDE.with(|c| c.replace(Some(enabled)));
     let res = f();
     TEST_PAGED_CUDA_OVERRIDE.with(|c| c.set(prev));
@@ -127,14 +127,14 @@ pub(super) fn paged_cuda_enabled() -> bool {
         }
         Err(_) => true,
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     {
         if let Some(v) = TEST_PAGED_CUDA_OVERRIDE.with(std::cell::Cell::get) {
             return v;
         }
         parse()
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-hooks")))]
     {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ENABLED.get_or_init(parse)
@@ -152,7 +152,7 @@ pub(super) fn paged_config_supported(c: &config::Config) -> bool {
 /// `cp.async` / Tensor Core instructions used by `qwen4_qsa_paged.cu.inc`
 /// (SM 8.0+).
 #[inline]
-pub(super) fn cuda_sm_supports_paged_qsa(sm: Option<(u8, u8)>) -> bool {
+pub fn cuda_sm_supports_paged_qsa(sm: Option<(u8, u8)>) -> bool {
     sm.is_some_and(|(major, _)| major >= 8)
 }
 
@@ -167,7 +167,7 @@ pub(super) fn cuda_paged_qsa_host_supported() -> bool {
 /// Whether the active GPU backend is CUDA on SM 8.0+ (matching
 /// `crate::accelerator::cuda_sym8_available()`).
 #[inline]
-pub(super) fn cuda_paged_qsa_sm_supported() -> bool {
+pub fn cuda_paged_qsa_sm_supported() -> bool {
     crate::accelerator::cuda_ops_available()
         && cuda_sm_supports_paged_qsa(crate::accelerator::caps().cuda_sm)
 }
@@ -177,7 +177,7 @@ pub(super) fn cuda_paged_qsa_sm_supported() -> bool {
 /// back cleanly to flat KV on pre-Ampere GPUs or incompatible geometries such
 /// as `indexer_compress_ratio = 3`).
 #[inline]
-pub(super) fn paged_backend_enabled_for_config(c: &config::Config) -> bool {
+pub fn paged_backend_enabled_for_config(c: &config::Config) -> bool {
     crate::accelerator::host_has_metal()
         || (cuda_paged_qsa_sm_supported() && paged_cuda_enabled() && paged_config_supported(c))
 }
@@ -210,7 +210,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 /// tokenizer that does not encode the reasoning and tool-call tags as one
 /// token each, or the turn end as one token. The finalize reads these tags in
 /// decoded text, so each must also survive a skip-special decode.
-fn check_tokenizer_tags(tokenizer: &Qwen3Tokenizer) -> Result<()> {
+pub fn check_tokenizer_tags(tokenizer: &Qwen3Tokenizer) -> Result<()> {
     for tag in ["<think>", "</think>", "<tool_call>", "</tool_call>"] {
         let ids = tokenizer.encode_sync(tag, Some(false))?;
         let kept = match ids.as_slice() {
@@ -239,7 +239,7 @@ fn check_tokenizer_tags(tokenizer: &Qwen3Tokenizer) -> Result<()> {
 /// `rows[&seq].history`) verbatim; storing only a prefix length avoids cloning
 /// multi-kilobyte `Vec<u32>` buffers on every `activate_row`, `commit_mtp`,
 /// `save_cache_state`, and `save_paged_history`.
-enum SavedHistory {
+pub enum SavedHistory {
     /// First `len` tokens of `self.decoder.history`.
     DecoderPrefix(usize),
     /// First `len` tokens of `self.rows[&seq].history` (after parking a row).
@@ -255,61 +255,61 @@ impl Default for SavedHistory {
     }
 }
 
-struct Inner {
-    decoder: decoder::Decoder,
-    tokenizer: Arc<Qwen3Tokenizer>,
-    defaults: ModelGenerationDefaults,
-    saved_history: SavedHistory,
-    rows: std::collections::HashMap<u32, decoder::DecoderState>,
-    row_access_seq: u64,
-    row_last_used: std::collections::HashMap<u32, u64>,
+pub struct Inner {
+    pub decoder: decoder::Decoder,
+    pub tokenizer: Arc<Qwen3Tokenizer>,
+    pub defaults: ModelGenerationDefaults,
+    pub saved_history: SavedHistory,
+    pub rows: std::collections::HashMap<u32, decoder::DecoderState>,
+    pub row_access_seq: u64,
+    pub row_last_used: std::collections::HashMap<u32, u64>,
     /// Idle victims actually evicted during an exclusive barrier turn once it
     /// reached `prime_prefix_state`/decode/verify (used for deferred draft-lane
     /// cleanup and test observability; evicted owners stay in `owner_sequences`
     /// and `owner_states` as history-only entries).
-    evicted_barrier_seqs: Vec<u32>,
+    pub evicted_barrier_seqs: Vec<u32>,
     /// True while inside `execute_chat_barrier`, authorizing LRU eviction of
     /// idle parked rows on KV-pool and `state_room` pressure.
-    in_chat_barrier: bool,
+    pub in_chat_barrier: bool,
     /// Resolved `cache_salt` of the turn currently passing through
     /// `admit_paged_turn` -> `render_live_continuation`, so
     /// `session_media_matches_payloads` can force cold multimodal replay when
     /// a `SessionContinue` changes `cache_salt` instead of stripping images.
-    pending_turn_salt: std::cell::Cell<Option<u64>>,
-    active_seq: Option<u32>,
-    mtp: mtp::State,
-    has_mtp: bool,
-    vision: media::Vision,
-    media_prefill: Option<media::Prepared>,
+    pub pending_turn_salt: std::cell::Cell<Option<u64>>,
+    pub active_seq: Option<u32>,
+    pub mtp: mtp::State,
+    pub has_mtp: bool,
+    pub vision: media::Vision,
+    pub media_prefill: Option<media::Prepared>,
     /// Per-sequence media identity for scheduled cached-image turns whose image
     /// spans lie strictly inside a covering cached prefix.
-    media_specs: std::collections::HashMap<u32, media::MediaPrefixSpec>,
-    exclusive_draft_armed: bool,
-    _pool_guard: Option<crate::cache_limit::PoolCacheLimitGuard>,
+    pub media_specs: std::collections::HashMap<u32, media::MediaPrefixSpec>,
+    pub exclusive_draft_armed: bool,
+    pub _pool_guard: Option<crate::cache_limit::PoolCacheLimitGuard>,
     /// The memory plan the load settled on: the pool, the window and the
     /// dynamic budget the scheduled state shares with the pool.
-    memory_plan: crate::engine::memory_plan::MemoryPlan,
+    pub memory_plan: crate::engine::memory_plan::MemoryPlan,
     /// `--max-context`: the context every turn may hold.
-    max_context: Option<u32>,
+    pub max_context: Option<u32>,
     /// Scheduled turns admitted and not yet finished; the first to open
     /// after the set emptied starts a live window, every open adds its
     /// turn to the one in progress.
-    open_turns: std::collections::HashSet<u32>,
+    pub open_turns: std::collections::HashSet<u32>,
     /// A whole turn of the exclusive lane is open (its cancel flag is
     /// installed); it is one window of its own.
-    exclusive_turn: bool,
-    wired: Option<Arc<crate::stream::WiredResidency>>,
+    pub exclusive_turn: bool,
+    pub wired: Option<Arc<crate::stream::WiredResidency>>,
     /// Stored states for warm prefix reuse and the running turns' points.
-    prefix_states: prefix_state::States,
+    pub prefix_states: prefix_state::States,
     /// Active layer-sliced resumable prefill runs paused across ~100ms budgets.
-    prefill_runs: std::collections::HashMap<u32, decoder::ResumablePrefill>,
+    pub prefill_runs: std::collections::HashMap<u32, decoder::ResumablePrefill>,
     /// The stored states' disk tier; `None` when it is off.
-    disk: Option<prefix_disk::Disk>,
-    telemetry: Arc<prefix_disk::Telemetry>,
+    pub disk: Option<prefix_disk::Disk>,
+    pub telemetry: Arc<prefix_disk::Telemetry>,
     /// The DFlash2 draft of the load's `draftModelPath`. Its cycle runs
     /// only in a scheduled turn that `draft_turn` admits at the turn's
     /// start.
-    draft: Option<decoder::DraftSlot>,
+    pub draft: Option<decoder::DraftSlot>,
 }
 
 impl Drop for Inner {
@@ -327,7 +327,7 @@ impl Drop for Inner {
 /// `--max-cache-disk 0`; persistent with the switch on and a GGUF identity
 /// the stored objects are bound to, else temporary. The load, the tier's
 /// open and the context estimate all decide through this one function.
-pub(super) fn disk_plan(
+pub fn disk_plan(
     label: &str,
     options: &Qwen4ExpLoadOptions,
     env: Option<&str>,
@@ -348,7 +348,7 @@ impl Inner {
     /// of the checkpoint `identity` and the math the fingerprint binds, where
     /// the switch asks for it and it opens; else temporary. Fails open: the
     /// states stay in memory.
-    fn open_prefix_disk(
+    pub fn open_prefix_disk(
         &mut self,
         options: &crate::disk_tier::DiskTierOptions,
         identity: Option<&str>,
@@ -434,7 +434,10 @@ impl Inner {
         if let Err(error) = self.promote_store(&mut memory::admit_direct) {
             tracing::warn!("qwen4 residency: the partial store stays: {error}");
         }
-        if !cfg!(test) && !crate::accelerator::host_has_metal() && cuda_qwen4_fast_enabled() {
+        if !cfg!(any(test, feature = "test-hooks"))
+            && !crate::accelerator::host_has_metal()
+            && cuda_qwen4_fast_enabled()
+        {
             self.flush_disk_when_idle();
         }
     }
@@ -469,7 +472,7 @@ impl Inner {
     /// [`decoder::Decoder::promote_whole_with`] through the load's host gate.
     /// A load with the MTP head keeps its store: the whole branch also sizes
     /// the draft banks, which no promotion re-plans.
-    fn promote_store(&mut self, admit: &mut impl FnMut(u64) -> Result<()>) -> Result<bool> {
+    pub fn promote_store(&mut self, admit: &mut impl FnMut(u64) -> Result<()>) -> Result<bool> {
         if self.has_mtp {
             return Ok(false);
         }
@@ -478,7 +481,7 @@ impl Inner {
             .promote_whole_with(own, &mut memory::direct_gate_beside, admit)
     }
 }
-struct Step<'a>(&'a mut Inner);
+pub struct Step<'a>(&'a mut Inner);
 impl DecodeStep for Step<'_> {
     fn forward(&mut self, ids: &MxArray) -> Result<(MxArray, bool)> {
         let token = ids.item_at_int32(0)? as u32;
@@ -593,7 +596,10 @@ impl PagedStepModel for Step<'_> {
                 crate::array::clear_cache();
             }
         }
-        if !cfg!(test) && !crate::accelerator::host_has_metal() && cuda_qwen4_fast_enabled() {
+        if !cfg!(any(test, feature = "test-hooks"))
+            && !crate::accelerator::host_has_metal()
+            && cuda_qwen4_fast_enabled()
+        {
             self.0.poll_disk_landings();
         } else {
             self.0.top_up_disk();
@@ -1154,7 +1160,7 @@ pub struct Qwen4ExpResidencyInfo {
 
 impl Qwen4ExpResidencyInfo {
     /// The stored states' counters, each under its `prefix*` name.
-    fn with_prefix_counters(self, c: &prefix_state::Counters) -> Self {
+    pub fn with_prefix_counters(self, c: &prefix_state::Counters) -> Self {
         Self {
             prefix_published: c.published as f64,
             prefix_restored: c.restored as f64,
@@ -1193,7 +1199,7 @@ pub struct Qwen4ExpContextLimits {
 
 impl Qwen4ExpContextLimits {
     /// The window of the memory plan the load settled on, for every turn.
-    fn from_plan(
+    pub fn from_plan(
         config: &config::Config,
         plan: &crate::engine::memory_plan::MemoryPlan,
         cap: u32,
@@ -1215,7 +1221,7 @@ impl Qwen4ExpContextLimits {
 }
 
 /// Outcome of one target planning / residency / pool-setup attempt.
-enum TargetLoadOutcome<T> {
+pub enum TargetLoadOutcome<T> {
     Ready(T),
     /// Target planning or actual residency degraded (`!store.whole` or
     /// `!plan.direct`) while an auto-discovered draft was attached; drop the
@@ -1232,7 +1238,7 @@ enum TargetLoadOutcome<T> {
 ///   target-only (`draft = None`).
 /// - When the draft was explicitly requested (`!auto_draft`), every error is
 ///   propagated strictly without retrying.
-fn load_target_with_auto_draft_fallback<D, T>(
+pub fn load_target_with_auto_draft_fallback<D, T>(
     label: &str,
     mut draft: Option<D>,
     auto_draft: bool,
@@ -1271,26 +1277,41 @@ fn load_target_with_auto_draft_fallback<D, T>(
 /// paged scheduling. Inference and cache mutations run on one owned thread.
 #[napi]
 pub struct Qwen4ExpModel {
-    thread: ModelThread<ModelCommand>,
-    config: config::Config,
-    assets_path: String,
-    has_mtp: bool,
+    #[napi(skip)]
+    pub thread: ModelThread<ModelCommand>,
+    #[napi(skip)]
+    pub config: config::Config,
+    #[napi(skip)]
+    pub assets_path: String,
+    #[napi(skip)]
+    pub has_mtp: bool,
     /// Full direct residency is active and every MTP expert bank is resident in RAM
     /// (e.g. Qwen4-35B-A3B inline `blk.40` on 64–128 GB Macs).
-    mtp_banks_resident: bool,
+    #[napi(skip)]
+    pub mtp_banks_resident: bool,
     /// A DFlash2 draft is attached.
-    has_draft: bool,
+    #[napi(skip)]
+    pub has_draft: bool,
     /// Whether this load owns a Metal block-paged KV pool (`false` on CUDA/CPU
     /// flat BF16 KV execution).
-    has_paged_cache: bool,
-    context_limits: Qwen4ExpContextLimits,
-    residency: memory::Plan,
-    live: Arc<live::Live>,
-    lookup: Arc<weights::LookupStats>,
-    supports_images: bool,
-    prefix: Arc<prefix_disk::Telemetry>,
-    prefix_closer: Option<std::sync::Weak<prefix_disk::Closer>>,
-    state_tier: crate::disk_tier::TierHandle,
+    #[napi(skip)]
+    pub has_paged_cache: bool,
+    #[napi(skip)]
+    pub context_limits: Qwen4ExpContextLimits,
+    #[napi(skip)]
+    pub residency: memory::Plan,
+    #[napi(skip)]
+    pub live: Arc<live::Live>,
+    #[napi(skip)]
+    pub lookup: Arc<weights::LookupStats>,
+    #[napi(skip)]
+    pub supports_images: bool,
+    #[napi(skip)]
+    pub prefix: Arc<prefix_disk::Telemetry>,
+    #[napi(skip)]
+    pub prefix_closer: Option<std::sync::Weak<prefix_disk::Closer>>,
+    #[napi(skip)]
+    pub state_tier: crate::disk_tier::TierHandle,
 }
 #[napi]
 impl Qwen4ExpModel {
@@ -2132,21 +2153,22 @@ crate::models::chat_napi::chat_napi_surface! {
 }
 
 impl Qwen4ExpModel {
-    fn should_auto_enable_mtp(has_draft: bool, _has_mtp: bool, _mtp_banks_resident: bool) -> bool {
+    pub fn should_auto_enable_mtp(
+        has_draft: bool,
+        _has_mtp: bool,
+        _mtp_banks_resident: bool,
+    ) -> bool {
         has_draft
     }
 }
 
-fn scheduler_capacity() -> u32 {
+pub fn scheduler_capacity() -> u32 {
     if crate::engine::hybrid_scheduler::HybridSchedulerState::<Inner>::force_serial() {
         1
     } else {
         crate::engine::hybrid_scheduler::scheduler_max_num_seqs_for(4) as u32
     }
 }
-
-#[cfg(test)]
-mod tests;
 
 #[cfg(test)]
 mod step5c_mtp_auto_tests {
@@ -2304,3 +2326,5 @@ mod step5c_mtp_auto_tests {
         assert!(final_store.mtp_bank_estimate().unwrap() > 0);
     }
 }
+#[cfg(test)]
+mod tests;

@@ -83,7 +83,7 @@ fn sample_selector_index<R: Rng + ?Sized>(probs: &[f64], rng: &mut R) -> usize {
 }
 
 /// The selector's drafted token path.
-pub(crate) enum SelectorPath {
+pub enum SelectorPath {
     /// Host-walked ids — sampled turns need the score rows on CPU anyway, so
     /// the conditional predecessor walk pays the same readback either way.
     Host(Vec<i32>),

@@ -1,7 +1,7 @@
 //! Math primitives, reference fallbacks, and backend dispatch for `qwen4_exp`.
 
 mod cuda;
-mod metal;
+pub mod metal;
 #[cfg(test)]
 mod tests;
 
@@ -10,12 +10,12 @@ use crate::nn::Activations;
 use napi::{Error, Result};
 
 pub(super) use cuda::{cuda_moe_prefill, cuda_moe_routed_shared_few};
-pub(super) use metal::{
+pub use metal::{
     QsaKernel, complete_gdn, dense_sym_nax, expert_tiles, prefill_indirect, qsa_attention,
     route_sort, routed_experts, routed_shared_experts, rows,
 };
-#[cfg(test)]
-pub(super) use metal::{qsa_dispatch, qsa_fail_pipeline_probes, qsa_pipeline_threads};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use metal::{qsa_dispatch, qsa_fail_pipeline_probes, qsa_pipeline_threads};
 
 /// The expert kernel a prompt window runs, chosen from the window's
 /// assignment count and the model's expert count alone. Every slot group of
@@ -23,7 +23,7 @@ pub(super) use metal::{qsa_dispatch, qsa_fail_pipeline_probes, qsa_pipeline_thre
 /// or the group's size, so a window split over slot banks gives the bits of
 /// the whole-bank run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ExpertKernel {
+pub enum ExpertKernel {
     /// Sorted assignments through the fused NAX expert tiles.
     Tiles,
     /// Sorted assignments through MLX's gather matrix-vector kernel.
@@ -33,7 +33,7 @@ pub(super) enum ExpertKernel {
 }
 
 impl ExpertKernel {
-    pub(super) fn for_window(rows: usize, experts: usize) -> Self {
+    pub fn for_window(rows: usize, experts: usize) -> Self {
         if experts > 0 && (256..=65536).contains(&rows) && rows / experts >= 4 {
             Self::Tiles
         } else if rows > 80 {
@@ -44,7 +44,7 @@ impl ExpertKernel {
     }
 }
 
-pub(super) fn combine_expert_rows(
+pub fn combine_expert_rows(
     values: &MxArray,
     scores: &MxArray,
     inverse: Option<&MxArray>,
@@ -70,7 +70,7 @@ pub(super) fn combine_expert_rows(
 
 /// F32 recurrent state is retained across steps and speculative snapshots.
 /// The shared Metal kernel writes a fresh state; it never mutates its input.
-pub(super) fn recurrent_step(
+pub fn recurrent_step(
     q: &MxArray,
     k: &MxArray,
     v: &MxArray,
@@ -112,7 +112,7 @@ pub(super) fn recurrent_step(
     )
 }
 
-pub(super) fn recurrent_step_reference(
+pub fn recurrent_step_reference(
     q: &MxArray,
     k: &MxArray,
     v: &MxArray,
@@ -131,7 +131,7 @@ pub(super) fn recurrent_step_reference(
     Ok((out, state))
 }
 
-pub(super) fn recurrent_sequence(
+pub fn recurrent_sequence(
     q: &MxArray,
     k: &MxArray,
     v: &MxArray,
@@ -171,7 +171,7 @@ pub(super) fn recurrent_sequence(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn gdn_prepare(
+pub fn gdn_prepare(
     qkv: &MxArray,
     a: &MxArray,
     b: &MxArray,
@@ -199,7 +199,7 @@ pub(super) fn gdn_prepare(
     Ok(Some([q, k, v, decay, beta]))
 }
 
-pub(super) fn conv_sequence(
+pub fn conv_sequence(
     x: &MxArray,
     weight: &MxArray,
     state: &mut Option<MxArray>,
@@ -223,7 +223,7 @@ pub(super) fn conv_sequence(
     conv_sequence_reference(x, weight, state, kernel)
 }
 
-fn conv_sequence_reference(
+pub fn conv_sequence_reference(
     x: &MxArray,
     weight: &MxArray,
     state: &mut Option<MxArray>,
@@ -263,7 +263,7 @@ fn conv_sequence_reference(
     Activations::silu(&out)
 }
 
-pub(super) fn gdn_epilogue(
+pub fn gdn_epilogue(
     out: &MxArray,
     z: &MxArray,
     weight: &MxArray,
@@ -320,8 +320,8 @@ impl Yarn {
         }))
     }
 
-    #[cfg(test)]
-    pub(super) fn from_parts(inverse: Vec<f32>, factor: f32) -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn from_parts(inverse: Vec<f32>, factor: f32) -> Self {
         Self {
             inverse: inverse.into(),
             factor,
@@ -616,8 +616,8 @@ pub fn mrope(
     MxArray::concatenate_many(vec![&left, &right, &tail], Some(-1))
 }
 
-#[cfg(test)]
-pub(super) fn rotary_angles_reference(
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn rotary_angles_reference(
     positions: [i64; 3],
     dims: usize,
     theta: f64,
@@ -665,7 +665,7 @@ fn rotary_angles(
 }
 
 #[derive(PartialEq)]
-struct RotaryKey {
+pub struct RotaryKey {
     positions: Vec<[i64; 3]>,
     dims: usize,
     theta: u64,
@@ -677,8 +677,8 @@ struct RotaryKey {
 /// The attention and compressed-indexer tables of the windows one pass
 /// holds: two per window, so a layer-major group of W windows keeps 2W.
 /// These are temporary graph inputs, never part of an owner's persistent state.
-pub(super) struct RotaryWindowCache {
-    tables: Vec<(RotaryKey, MxArray, MxArray)>,
+pub struct RotaryWindowCache {
+    pub tables: Vec<(RotaryKey, MxArray, MxArray)>,
     capacity: usize,
 }
 
@@ -758,7 +758,7 @@ impl RotaryWindowCache {
     }
 }
 
-fn rotary_tables(
+pub fn rotary_tables(
     positions: &[[i64; 3]],
     dims: usize,
     theta: f64,
@@ -956,7 +956,7 @@ fn conv_tap_indices(kernel: usize, dilation: usize) -> Result<MxArray> {
 /// Stateful depthwise causal convolution. Unless `defer_state`, complete the
 /// owned finite history before returning the lazy activation to its caller;
 /// a deferred history must be completed before its frontier is published.
-pub(super) fn conv_with_completion(
+pub fn conv_with_completion(
     x: &MxArray,
     weight: &MxArray,
     state: &mut Option<MxArray>,
@@ -998,7 +998,7 @@ pub(super) fn conv_with_completion(
 /// materializes, so the next window or the route commit completes it
 /// without reading any expert bank, and the token start does not drain
 /// the GPU for a 10 KB copy.
-pub(super) fn conv_window(
+pub fn conv_window(
     x: &MxArray,
     weight: &MxArray,
     state: &mut Option<MxArray>,
@@ -1105,7 +1105,7 @@ pub(super) fn conv_window_stateless(
 /// Tree-aware stateless dilated causal convolution over a `[1, T, W]` PLE
 /// slice against `pre_state` (`[keep, W]`), following arbitrary `parent`
 /// pointers (`parent[0] = -1`, `parent[j] < j`) without mutating `ple_conv`.
-pub(super) fn conv_window_stateless_tree(
+pub fn conv_window_stateless_tree(
     x: &MxArray,
     weight: &MxArray,
     pre_state: Option<&MxArray>,
@@ -1245,21 +1245,21 @@ pub fn hash_ids(
     Ok(ids)
 }
 
-pub(super) fn singleton_routes(logits: &MxArray, top: usize) -> Result<Option<(MxArray, MxArray)>> {
+pub fn singleton_routes(logits: &MxArray, top: usize) -> Result<Option<(MxArray, MxArray)>> {
     if let Some(routes) = cuda::singleton_routes(logits, top)? {
         return Ok(Some(routes));
     }
     metal::singleton_routes(logits, top)
 }
 
-pub(super) fn prefill_routes(logits: &MxArray, top: usize) -> Result<Option<(MxArray, MxArray)>> {
+pub fn prefill_routes(logits: &MxArray, top: usize) -> Result<Option<(MxArray, MxArray)>> {
     if let Some(routes) = cuda::prefill_routes(logits, top)? {
         return Ok(Some(routes));
     }
     metal::prefill_routes(logits, top)
 }
 
-pub(super) fn gdn_gates(
+pub fn gdn_gates(
     a: &MxArray,
     b: &MxArray,
     scale: &MxArray,
@@ -1278,11 +1278,11 @@ pub(super) fn gdn_gates(
     ))
 }
 
-pub(super) fn swiglu(gate: &MxArray, up: &MxArray) -> Result<MxArray> {
+pub fn swiglu(gate: &MxArray, up: &MxArray) -> Result<MxArray> {
     Activations::swiglu_compiled(gate, up)
 }
 
-pub(super) fn attention_output(attention: &MxArray, projection: &MxArray) -> Result<MxArray> {
+pub fn attention_output(attention: &MxArray, projection: &MxArray) -> Result<MxArray> {
     let shape = attention.shape()?;
     let (tokens, heads, width) = (shape[2], shape[1], shape[3]);
     let gate = projection
@@ -1298,7 +1298,7 @@ pub(super) fn attention_output(attention: &MxArray, projection: &MxArray) -> Res
 /// `base..base + t`, from the rotated indexer queries `[1, heads, t, dim]` and
 /// the rotated block keys `[blocks, dim]`. Returns the sorted `[1, t, topk]`
 /// picks (-1 where unused) and the exclusive `[1, t]` query ends.
-pub(super) fn qsa_select(
+pub fn qsa_select(
     query: &MxArray,
     index_keys: &MxArray,
     base: usize,
@@ -1359,7 +1359,7 @@ pub(super) fn qsa_select(
 /// attends to all tokens in its selected complete blocks plus its incomplete
 /// tail `[complete * block_size, query_end)`, matching `attention_projected`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn qsa_attention_flat(
+pub fn qsa_attention_flat(
     q: &MxArray,
     keys: &MxArray,
     values: &MxArray,
@@ -1468,6 +1468,6 @@ pub(super) fn qsa_attention_flat(
     }
 }
 
-pub(super) fn sigmoid_mul(gate: &MxArray, value: &MxArray) -> Result<MxArray> {
+pub fn sigmoid_mul(gate: &MxArray, value: &MxArray) -> Result<MxArray> {
     Activations::sigmoid_mul_compiled(gate, value)
 }

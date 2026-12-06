@@ -10,21 +10,21 @@ use super::*;
 use crate::transformer::paged_kv_cache_adapter::SeqId;
 
 /// The most sequences one lane step takes.
-pub(in super::super) const LANE_ROWS: usize = 4;
+pub const LANE_ROWS: usize = 4;
 
 /// Maximum total rows stacked into one multi-lane `verify_lanes` pass.
-pub(in super::super) const VERIFY_LANE_MAX_TOTAL_ROWS: usize = 16;
+pub const VERIFY_LANE_MAX_TOTAL_ROWS: usize = 16;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static TEST_FAIL_LANE_START_AFTER_RECORD: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
-pub(in super::super) struct LaneStartFailGuard(usize);
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct LaneStartFailGuard(usize);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl Drop for LaneStartFailGuard {
     fn drop(&mut self) {
         TEST_FAIL_LANE_START_AFTER_RECORD.with(|cell| cell.set(self.0));
@@ -34,8 +34,8 @@ impl Drop for LaneStartFailGuard {
 /// Test-only guard: fails the `on_call`-th `lane_verify_start` / `lane_start`
 /// call (1-based) immediately AFTER `adapter.record_tokens(...)` succeeds,
 /// exercising post-record embedding/prefetch rollback cleanup.
-#[cfg(test)]
-pub(in super::super) fn fail_lane_start_after_record(on_call: usize) -> LaneStartFailGuard {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn fail_lane_start_after_record(on_call: usize) -> LaneStartFailGuard {
     let prev = TEST_FAIL_LANE_START_AFTER_RECORD.with(|cell| {
         let prev = cell.get();
         cell.set(on_call);
@@ -44,7 +44,7 @@ pub(in super::super) fn fail_lane_start_after_record(on_call: usize) -> LaneStar
     LaneStartFailGuard(prev)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 fn check_fail_lane_start_after_record() -> Result<()> {
     let should_fail = TEST_FAIL_LANE_START_AFTER_RECORD.with(|cell| {
         let rem = cell.get();
@@ -66,21 +66,21 @@ fn check_fail_lane_start_after_record() -> Result<()> {
 
 /// One sequence's row of a lane step: its next token and its state, out of
 /// the decoder while the step runs.
-pub(in super::super) struct Lane {
-    pub(in super::super) seq: SeqId,
-    pub(in super::super) token: u32,
-    pub(in super::super) state: DecoderState,
+pub struct Lane {
+    pub seq: SeqId,
+    pub token: u32,
+    pub state: DecoderState,
 }
 
 /// One sequence's slice of a batched multi-lane (or solo `L=1`) speculative
 /// verify wave. Carries a zero-clone [`VerifyLaneTicket`] instead of per-row
 /// cloned `DecoderState` snapshots.
-pub(in super::super) struct VerifyLane {
-    pub(in super::super) seq: SeqId,
-    pub(in super::super) tokens: Vec<u32>,
-    pub(in super::super) state: DecoderState,
+pub struct VerifyLane {
+    pub seq: SeqId,
+    pub tokens: Vec<u32>,
+    pub state: DecoderState,
     /// Lightweight per-layer rollback/commit ticket populated by `verify_lanes`.
-    pub(in super::super) ticket: Option<VerifyLaneTicket>,
+    pub ticket: Option<VerifyLaneTicket>,
 }
 
 impl Decoder {
@@ -147,7 +147,7 @@ impl Decoder {
 
     /// [`lanes_step`] with optional per-lane hidden tap capture (used when
     /// 0-draft multi-lane `verify_mtp` dispatches through `lanes_step`).
-    pub(in super::super) fn lanes_step_with_taps(
+    pub fn lanes_step_with_taps(
         &mut self,
         lanes: &mut [Lane],
         capture_taps: bool,
@@ -190,7 +190,7 @@ impl Decoder {
                 .live
                 .lane_steps
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             {
                 self.lane_steps += 1;
             }
@@ -470,7 +470,7 @@ impl Decoder {
     /// DRAM writes), and batched paged QSA (12 dispatches/wave, zero
     /// `gather_window` intermediate copies), returning a zero-clone
     /// [`VerifyLaneTicket`] per lane.
-    pub(in super::super) fn verify_lanes(
+    pub fn verify_lanes(
         &mut self,
         lanes: &mut [VerifyLane],
         capture_taps: bool,
@@ -547,7 +547,7 @@ impl Decoder {
         if result.is_ok() {
             self.observe_pass(total_rows, started.elapsed());
             if lanes.len() >= 2 {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 {
                     self.verify_lane_waves += 1;
                 }
@@ -633,7 +633,7 @@ impl Decoder {
             // Register rollback IMMEDIATELY after `record_tokens` succeeds so a
             // subsequent prefetch or embedding lookup failure rolls back this lane.
             recorded.push((lane.seq, lane.tokens.len()));
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             check_fail_lane_start_after_record()?;
             all_token_rows.extend(lane.tokens.iter().map(|&t| t as usize));
             lane.ticket = Some(VerifyLaneTicket::new(base, lane.tokens.clone(), layers));
@@ -898,7 +898,7 @@ impl Decoder {
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(in super::super) fn verify_lanes_layer(
+    pub fn verify_lanes_layer(
         &mut self,
         x: &MxArray,
         lanes: &mut [VerifyLane],
@@ -1272,7 +1272,7 @@ impl Decoder {
         // Register rollback IMMEDIATELY after `record_tokens` succeeds so a
         // subsequent prefetch or embedding lookup failure rolls back this lane.
         recorded.push((seq, 1));
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         check_fail_lane_start_after_record()?;
         self.prefetch_window_rows(&[token], &[], true)?;
         MxArray::tile(

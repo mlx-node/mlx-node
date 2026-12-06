@@ -16,14 +16,14 @@ use std::collections::{HashMap, VecDeque};
 
 const VISION_CACHE_MAX_ENTRIES: usize = 16;
 
-pub(super) const IMAGE_LIMITS: crate::vision::qwen::prompt::ImageLimits =
+pub const IMAGE_LIMITS: crate::vision::qwen::prompt::ImageLimits =
     crate::vision::qwen::prompt::ImageLimits {
         max_images: 4,
         max_pixels: 16_777_216,
         max_encoded_bytes: 32 << 20,
     };
 
-pub(super) fn image_processor() -> QwenImageProcessor {
+pub fn image_processor() -> QwenImageProcessor {
     QwenImageProcessor::new(Some(crate::vision::processing::ImageProcessorConfig {
         min_pixels: 65536,
         max_pixels: 262144,
@@ -44,7 +44,7 @@ pub struct Vision {
     encoder: Option<QwenVisionEncoder>,
     cache: HashMap<(u64, ImageCacheDigest, [i32; 3]), MxArray>,
     cache_order: VecDeque<(u64, ImageCacheDigest, [i32; 3])>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     encoder_forward_calls: usize,
 }
 pub struct Prepared {
@@ -79,7 +79,7 @@ pub(super) type MediaDigest = [u64; 4];
 /// bridged via pre-encoded `vision.cache` features
 /// (`0 < cached < last_image_end`). Never holds raw encoded image bytes.
 #[derive(Clone)]
-pub(super) struct MediaPrefixSpec {
+pub struct MediaPrefixSpec {
     pub image_runs: Vec<(usize, usize)>,
     pub image_token_positions: Vec<(u32, u64)>,
     pub last_image_end: usize,
@@ -115,7 +115,7 @@ impl MediaPrefixSpec {
 
 /// Header-only validation and placeholder expansion for scheduled cached-media
 /// admission (zero pixel decoding, zero ViT loading).
-pub(super) fn plan_cached_media_prefix(
+pub fn plan_cached_media_prefix(
     tokens: &[u32],
     images: &[Vec<u8>],
 ) -> Result<(Vec<u32>, MediaPrefixSpec)> {
@@ -156,7 +156,7 @@ pub(super) fn plan_cached_media_prefix(
 /// Extract the canonical 256-bit little-endian words for each
 /// [`ImageCacheDigest`] so Qwen4 prefix cells can persist and restore media
 /// identity through `prefix_disk`.
-pub(super) fn digest_words(digests: &[ImageCacheDigest]) -> Option<Vec<MediaDigest>> {
+pub fn digest_words(digests: &[ImageCacheDigest]) -> Option<Vec<MediaDigest>> {
     if digests.is_empty() {
         return Some(Vec::new());
     }
@@ -253,7 +253,7 @@ fn find_image_runs(tokens: &[u32], counts: &[usize]) -> Result<Vec<(usize, usize
 
 /// The vision tower is bounded as a whole, but its merger matrix is larger
 /// than one staging read. Assemble it without relaxing the store's read cap.
-pub(super) fn load_vision_tensor(store: &mut Store, name: &str) -> Result<MxArray> {
+pub fn load_vision_tensor(store: &mut Store, name: &str) -> Result<MxArray> {
     let d = store.descriptor(name)?;
     let rows = d.rows()?;
     let width = d.width()?;
@@ -286,10 +286,10 @@ impl Vision {
     pub fn available(&self) -> bool {
         self.config.is_some()
     }
-    pub(super) fn identity(&self) -> Option<&str> {
+    pub fn identity(&self) -> Option<&str> {
         self.identity.as_deref()
     }
-    pub(super) fn fingerprint(&self) -> u64 {
+    pub fn fingerprint(&self) -> u64 {
         self.fingerprint
     }
     pub(super) fn validate_metadata_entries(
@@ -445,7 +445,7 @@ impl Vision {
                 encoder: None,
                 cache: HashMap::new(),
                 cache_order: VecDeque::new(),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 encoder_forward_calls: 0,
             });
         }
@@ -467,18 +467,18 @@ impl Vision {
             encoder: None,
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             encoder_forward_calls: 0,
         })
     }
-    pub(super) fn clear_cache(&mut self) {
+    pub fn clear_cache(&mut self) {
         self.cache.clear();
         self.cache_order.clear();
     }
     pub(super) fn has_cached(&self, key: &(u64, ImageCacheDigest, [i32; 3])) -> bool {
         self.cache.contains_key(key)
     }
-    pub(super) fn has_cached_digest(&self, cache_salt: u64, digest: &ImageCacheDigest) -> bool {
+    pub fn has_cached_digest(&self, cache_salt: u64, digest: &ImageCacheDigest) -> bool {
         self.cache
             .keys()
             .any(|(salt, d, _)| *salt == cache_salt && d == digest)
@@ -521,25 +521,25 @@ impl Vision {
         self.cache_order.push_back(key);
         self.cache.insert(key, feature);
     }
-    #[cfg(test)]
-    pub(super) fn encoder(&self) -> Option<&QwenVisionEncoder> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn encoder(&self) -> Option<&QwenVisionEncoder> {
         self.encoder.as_ref()
     }
-    #[cfg(test)]
-    pub(super) fn encoder_forward_calls(&self) -> usize {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn encoder_forward_calls(&self) -> usize {
         self.encoder_forward_calls
     }
-    #[cfg(test)]
-    pub(super) fn drop_encoder_for_test(&mut self) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn drop_encoder_for_test(&mut self) {
         self.encoder = None;
     }
-    #[cfg(test)]
-    pub(super) fn drop_encoder_and_cache_for_test(&mut self) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn drop_encoder_and_cache_for_test(&mut self) {
         self.encoder = None;
         self.clear_cache();
     }
-    #[cfg(test)]
-    pub(super) fn load_for_test(&mut self, store: &mut Store) -> Result<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn load_for_test(&mut self, store: &mut Store) -> Result<()> {
         self.load(store)
     }
     fn load(&mut self, store: &mut Store) -> Result<()> {
@@ -586,7 +586,7 @@ impl Vision {
 /// when no image run overlaps `[base .. base + chunk.len())`, so plain text
 /// gaps between images run directly through `decoder.prefill_chunk_ahead` with
 /// `decoder.positions`.
-pub(super) fn splice_cached_media_slice_embeddings(
+pub fn splice_cached_media_slice_embeddings(
     decoder: &mut super::decoder::Decoder,
     chunk: &[u32],
     spec: &MediaPrefixSpec,
@@ -789,7 +789,7 @@ impl Inner {
                 if feature.shape_at(0)? as usize != actual[0] {
                     return Err(Error::from_reason("Qwen4 vision feature count mismatch"));
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 {
                     self.vision.encoder_forward_calls += 1;
                 }

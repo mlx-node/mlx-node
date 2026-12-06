@@ -81,7 +81,7 @@ pub(in super::super) struct VerifyAttnLayerTape {
 
 /// Lightweight per-layer rollback snapshot for a flat CUDA deferred verify
 /// cycle (avoids building 4 full `DecoderState`s with 4×48 `LayerCache`s).
-pub(in super::super) struct DeferredVerifyTicket {
+pub struct DeferredVerifyTicket {
     pub(in super::super) base_history_len: usize,
     pub(in super::super) rows: usize,
     pub(in super::super) gdn_tapes: Vec<Option<VerifyGdnLayerTape>>,
@@ -92,7 +92,7 @@ pub(in super::super) struct DeferredVerifyTicket {
 
 /// Lightweight per-layer commit ticket for a flat CUDA deferred tree verify
 /// cycle (`T in 1..=16`).
-pub(in super::super) struct TreeVerifyTicket {
+pub struct TreeVerifyTicket {
     pub(in super::super) base_history_len: usize,
     pub(in super::super) tree_tokens: Vec<u32>,
     pub(in super::super) gdn_tapes: Vec<Option<VerifyGdnLayerTape>>,
@@ -125,7 +125,7 @@ impl Decoder {
     /// FIRST; only commits `caches[i].recurrent` and clears `cuda_pending_gdn`
     /// once `eval_arrays_with_context` returns `Ok(())`.
     /// Must be called on turn finish, `Drop`, or before any non-deferred step.
-    pub(in super::super) fn settle_cuda_pending_gdn(&mut self) -> Result<()> {
+    pub fn settle_cuda_pending_gdn(&mut self) -> Result<()> {
         if !self.cuda_pending_gdn.iter().any(Option::is_some) {
             return Ok(());
         }
@@ -191,7 +191,7 @@ impl Decoder {
             mlx_sys::mlx_async_eval(handles.as_mut_ptr(), handles.len());
         }
     }
-    pub(in super::super) fn flush_cuda_ar_step(
+    pub fn flush_cuda_ar_step(
         &mut self,
         next_token: &MxArray,
         logits: &MxArray,
@@ -243,7 +243,7 @@ impl Decoder {
         }
         Ok(())
     }
-    pub(in super::super) fn sync_cuda_pending_states(&mut self) -> Result<()> {
+    pub fn sync_cuda_pending_states(&mut self) -> Result<()> {
         let pool_writes = self
             .paged
             .as_ref()

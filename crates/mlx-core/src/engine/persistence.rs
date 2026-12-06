@@ -24,7 +24,7 @@ use crate::utils::safetensors::{checkpoint_safetensors_files, load_safetensors_l
 /// Delegates to [`crate::accelerator::host_has_metal`] (single process-wide
 /// capability source of truth).
 #[inline]
-pub(crate) fn compiled_forward_backend_available() -> bool {
+pub fn compiled_forward_backend_available() -> bool {
     crate::accelerator::host_has_metal()
 }
 

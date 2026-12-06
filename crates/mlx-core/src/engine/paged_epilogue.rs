@@ -131,7 +131,7 @@ pub(crate) fn abort_single_adapter_turn(adapter: &mut PagedKVCacheAdapter) -> Re
 ///     never enters the cache — the saved history drops it ALWAYS and
 ///     `keep_all` is ignored. (lfm2, nemotron_h, qwen3_5, qwen3_5_moe.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FinalTokenPolicy {
+pub enum FinalTokenPolicy {
     KeepAllOnLength,
     AlwaysDrop,
 }

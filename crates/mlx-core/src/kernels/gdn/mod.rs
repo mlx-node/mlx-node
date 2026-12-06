@@ -11,7 +11,7 @@ use crate::array::MxArray;
 /// Fused GDN prepare (`conv1d + SiLU + q/k RMSNorm + decay/beta + next_history`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn prepare(
+pub fn prepare(
     qkv: &MxArray,
     a: &MxArray,
     b: &MxArray,
@@ -560,7 +560,7 @@ pub(crate) fn prefill_chain_gated_cap(
 /// Fused accepted-prefix recurrent state replay for eager-MTP GDN rollback.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn replay(
+pub fn replay(
     k: &MxArray,
     v: &MxArray,
     g: &MxArray,

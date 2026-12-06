@@ -24,20 +24,20 @@ use crate::transformer::paged_kv_cache_adapter::SeqId;
 use std::path::Path;
 use std::time::Instant;
 
-mod cost_model;
+pub mod cost_model;
 mod tree_cuda;
-mod tree_metal;
+pub mod tree_metal;
 
 use cost_model::{WaveCostModel, WaveLaneSpec};
 
 /// Rows one verify takes: the anchor and up to seven proposals (`M = 8`).
-pub(in super::super) const DRAFT_VERIFY_ROWS: usize = 8;
+pub const DRAFT_VERIFY_ROWS: usize = 8;
 
 /// Cost of a verify by its rows (index = rows; one row = the plain step) and
 /// of a proposal with its commit. Only their ratios enter the rule.
 /// `VERIFY_COST[1..=4]` are measured single-lane timings; `[5..=8]` follow the
 /// analytical coupon-collector prior and are refined online by `WaveCostModel`.
-const VERIFY_COST: [f64; DRAFT_VERIFY_ROWS + 1] = [
+pub const VERIFY_COST: [f64; DRAFT_VERIFY_ROWS + 1] = [
     0.0, 19.293, 25.046, 30.894, 37.861, 43.534, 49.287, 54.929, 60.461,
 ];
 const PROPOSE_COST: f64 = 4.593 + 0.446;
@@ -45,14 +45,15 @@ const PROPOSE_COST: f64 = 4.593 + 0.446;
 /// cost (the engine's own margin).
 const MINIMUM_SPEEDUP: f64 = 1.05;
 /// The kept rate of each proposal position a drafted turn starts from.
-const KEPT_PRIOR: [f64; DRAFT_VERIFY_ROWS - 1] = [0.981, 0.952, 0.941, 0.930, 0.920, 0.910, 0.900];
+pub const KEPT_PRIOR: [f64; DRAFT_VERIFY_ROWS - 1] =
+    [0.981, 0.952, 0.941, 0.930, 0.920, 0.910, 0.900];
 const KEPT_ALPHA: f64 = 0.12;
 const CONFIDENCE_WEIGHT: f64 = 0.25;
 /// Number of consecutive unobserved 1-row AR cycles (`offer_count(..., 0)`)
 /// before gently relaxing `kept` back toward [`KEPT_PRIOR`] so a lane that
 /// legitimately dropped to AR during a high-entropy span probes speculation
 /// again once entropy drops.
-const AR_RECOVERY_STREAK: usize = 8;
+pub const AR_RECOVERY_STREAK: usize = 8;
 /// Upward blend weight toward [`KEPT_PRIOR`] when an AR recovery probe fires.
 const AR_RECOVERY_BLEND: f64 = 0.45;
 
@@ -79,14 +80,15 @@ struct Offer {
 /// What a drafted turn's cycles kept: per proposal position, a moving rate
 /// of the target keeping that proposal when it kept the ones before.
 #[derive(Clone, Debug, PartialEq)]
-pub(in super::super) struct DraftRecord {
+pub struct DraftRecord {
     kept: [f64; DRAFT_VERIFY_ROWS - 1],
     last: Option<Offer>,
     zero_draft_streak: usize,
 }
 
 impl DraftRecord {
-    pub(in super::super) fn new() -> Self {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
         Self {
             kept: KEPT_PRIOR,
             last: None,
@@ -94,8 +96,8 @@ impl DraftRecord {
         }
     }
 
-    #[cfg(test)]
-    pub(in super::super) fn with_kept(kept: [f64; DRAFT_VERIFY_ROWS - 1]) -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn with_kept(kept: [f64; DRAFT_VERIFY_ROWS - 1]) -> Self {
         Self {
             kept,
             last: None,
@@ -103,13 +105,13 @@ impl DraftRecord {
         }
     }
 
-    #[cfg(test)]
-    pub(in super::super) fn kept(&self) -> [f64; DRAFT_VERIFY_ROWS - 1] {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn kept(&self) -> [f64; DRAFT_VERIFY_ROWS - 1] {
         self.kept
     }
 
     /// The cycle at `row` proposed `block` after `anchor`.
-    pub(in super::super) fn offer(&mut self, row: usize, anchor: u32, block: &[u32]) {
+    pub fn offer(&mut self, row: usize, anchor: u32, block: &[u32]) {
         self.zero_draft_streak = 0;
         self.last = Some(Offer {
             row,
@@ -128,7 +130,7 @@ impl DraftRecord {
     /// cycles to gently relax depressed `kept` rates toward [`KEPT_PRIOR`]
     /// after [`AR_RECOVERY_STREAK`] cycles so lanes automatically recover
     /// speculation when entropy drops.
-    pub(in super::super) fn offer_count(&mut self, row: usize, anchor: u32, offered_drafts: usize) {
+    pub fn offer_count(&mut self, row: usize, anchor: u32, offered_drafts: usize) {
         let count = offered_drafts.min(self.kept.len());
         if count > 0 {
             self.zero_draft_streak = 0;
@@ -154,7 +156,7 @@ impl DraftRecord {
     /// holds the rows its verify kept and `anchor` is the token the target
     /// picked after them. A proposal equal to the target's pick is kept;
     /// the first one that is not is refused; later ones are unknown.
-    pub(in super::super) fn observe(&mut self, history: &[u32], anchor: u32) {
+    pub fn observe(&mut self, history: &[u32], anchor: u32) {
         let Some(offer) = self.last.take() else {
             return;
         };
@@ -215,11 +217,7 @@ impl DraftRecord {
 /// after the ones before; the engine's rule picks the rows with the most
 /// expected tokens per cost, and more than one row only when it beats the
 /// plain step by [`MINIMUM_SPEEDUP`].
-pub(in super::super) fn next_verify_rows(
-    confidence: Option<&[f32]>,
-    record: &DraftRecord,
-    ceiling: usize,
-) -> usize {
+pub fn next_verify_rows(confidence: Option<&[f32]>, record: &DraftRecord, ceiling: usize) -> usize {
     let positions = ceiling.min(DRAFT_VERIFY_ROWS).saturating_sub(1);
     let conditional: Vec<f32> = record
         .kept
@@ -254,8 +252,8 @@ pub(in super::super) fn next_verify_rows(
 /// The draft's whole block: host ids, on a sampled turn either host sparse rows
 /// or GPU-resident `DeviceSparseRows`, and the draft's confidence in each when
 /// it was asked for and the device walk gave it.
-pub(in super::super) struct Proposed {
-    pub(in super::super) ids: Vec<u32>,
+pub struct Proposed {
+    pub ids: Vec<u32>,
     pub(in super::super) sparse: Vec<SparseDistribution>,
     pub(in super::super) device_sparse: Option<DeviceSparseRows>,
     pub(in super::super) confidence: Option<Vec<f32>>,
@@ -285,16 +283,16 @@ pub(in super::super) fn ring_rows(draft: &DFlash2Model) -> usize {
     draft.config.sliding_window.saturating_sub(1)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static TEST_FAIL_FOLLOW_BATCH: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
-pub(in super::super) struct FollowBatchFailGuard(Option<&'static str>);
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct FollowBatchFailGuard(Option<&'static str>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl Drop for FollowBatchFailGuard {
     fn drop(&mut self) {
         TEST_FAIL_FOLLOW_BATCH.with(|cell| cell.set(self.0));
@@ -304,13 +302,13 @@ impl Drop for FollowBatchFailGuard {
 /// Test-only guard: fails the next `append_batched` / `follow_batch` step in
 /// `propose_draft_batch` so peer-isolation rollback + solo recovery can be
 /// exercised deterministically on every backend (including Metal fused CB).
-#[cfg(test)]
-pub(in super::super) fn fail_follow_batch_once(reason: &'static str) -> FollowBatchFailGuard {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn fail_follow_batch_once(reason: &'static str) -> FollowBatchFailGuard {
     let prev = TEST_FAIL_FOLLOW_BATCH.with(|cell| cell.replace(Some(reason)));
     FollowBatchFailGuard(prev)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 fn check_fail_follow_batch() -> Result<()> {
     if let Some(reason) = TEST_FAIL_FOLLOW_BATCH.with(|cell| cell.take()) {
         return Err(Error::from_reason(reason));
@@ -340,7 +338,7 @@ fn flush_draft_context(context: &DFlash2ContextCache, label: &str) -> Result<()>
 /// context's length. A context whose rows are not `history`'s first rows
 /// starts again from none. Flushes lazily on Metal via checked barrier instead
 /// of blocking CPU on `context.eval()`.
-pub(in super::super) fn follow_history(
+pub fn follow_history(
     draft: &DFlash2Model,
     context: &mut DFlash2ContextCache,
     passes: &[TappedRows],
@@ -386,7 +384,7 @@ pub(in super::super) fn follow_history(
 impl Decoder {
     /// Taps the draft's layers on every pass from here on, the finished
     /// passes bounded to the draft's ring.
-    pub(in super::super) fn draft_taps_on(&mut self, draft: &DFlash2Model) -> Result<()> {
+    pub fn draft_taps_on(&mut self, draft: &DFlash2Model) -> Result<()> {
         let mode = hidden_taps::TapMode::for_config(&self.config);
         if self.hidden_tap_layers() == Some(draft.config.target_layers.as_slice())
             && self.hidden_tap_mode() == Some(mode)
@@ -405,7 +403,7 @@ impl Decoder {
     }
 
     /// [`follow_history`] over the passes finished since the last take.
-    pub(in super::super) fn draft_follow(
+    pub fn draft_follow(
         &mut self,
         draft: &DFlash2Model,
         context: &mut DFlash2ContextCache,
@@ -514,7 +512,7 @@ enum Verified {
 /// Calibration state either borrowed from [`DraftSlot`] (persisting across
 /// turns) or owned by a standalone test [`DraftStepper`].
 pub(super) enum CalibSlot<'a, T> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     Owned(T),
     Borrowed(&'a mut T),
 }
@@ -524,7 +522,7 @@ impl<T> std::ops::Deref for CalibSlot<'_, T> {
 
     fn deref(&self) -> &Self::Target {
         match self {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             Self::Owned(v) => v,
             Self::Borrowed(v) => v,
         }
@@ -534,7 +532,7 @@ impl<T> std::ops::Deref for CalibSlot<'_, T> {
 impl<T> std::ops::DerefMut for CalibSlot<'_, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             Self::Owned(v) => v,
             Self::Borrowed(v) => v,
         }
@@ -544,7 +542,7 @@ impl<T> std::ops::DerefMut for CalibSlot<'_, T> {
 /// One sequence's draft cycle over the decoder's active sequence; the
 /// engine's speculative loop drives it in the order propose, verify,
 /// commit.
-pub(in super::super) struct DraftStepper<'a> {
+pub struct DraftStepper<'a> {
     decoder: &'a mut Decoder,
     draft: &'a DFlash2Model,
     context: &'a mut DFlash2ContextCache,
@@ -583,16 +581,15 @@ pub(in super::super) struct DraftStepper<'a> {
     tree_verify_us: u64,
     /// Tests put their proposals in place of the draft's: (the anchor's
     /// row, the draft's proposals) -> the proposals.
-    #[cfg(test)]
-    pub(in super::super) forced: Option<Box<dyn FnMut(usize, &[u32]) -> Vec<u32> + 'a>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub forced: Option<Box<dyn FnMut(usize, &[u32]) -> Vec<u32> + 'a>>,
     /// Tests put their drawn proposals and the rows they drew them from in
     /// place of the draft's on a sampled turn.
-    #[cfg(test)]
-    pub(in super::super) drawn:
-        Option<Box<dyn FnMut(u32) -> (Vec<u32>, Vec<SparseDistribution>) + 'a>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub drawn: Option<Box<dyn FnMut(u32) -> (Vec<u32>, Vec<SparseDistribution>) + 'a>>,
     /// When true, run and materialize `draft.propose_with` before applying
     /// `drawn` so in-place proposal scratch writes still exercise the context.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(in super::super) run_propose_before_drawn: bool,
 }
 
@@ -611,7 +608,7 @@ impl Drop for DraftStepper<'_> {
 
 /// Shared CUDA VerifyTree kernel eligibility check used by both exclusive
 /// (`DraftStepper`) and scheduled (`scheduled_solo_tree_eligible`) solo trees.
-pub(in super::super) fn cuda_tree_capable(decoder: &Decoder) -> bool {
+pub fn cuda_tree_capable(decoder: &Decoder) -> bool {
     let c = &decoder.config;
     if !super::super::cuda_qwen4_fast_enabled()
         || !c.activation_bf16
@@ -668,8 +665,8 @@ pub(super) fn exclusive_checkpoint_fits_live(decoder: &Decoder, depth: usize) ->
 impl<'a> DraftStepper<'a> {
     /// The stepper over the decoder's history, `rows` rows a verify; the
     /// context first follows the passes finished since the last take.
-    #[cfg(test)]
-    pub(in super::super) fn new(
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn new(
         decoder: &'a mut Decoder,
         draft: &'a DFlash2Model,
         context: &'a mut DFlash2ContextCache,
@@ -755,24 +752,24 @@ impl<'a> DraftStepper<'a> {
             tree_lookup_accepted: 0,
             tree_propose_us: 0,
             tree_verify_us: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             forced: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             drawn: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             run_propose_before_drawn: false,
         })
     }
 
-    #[cfg(test)]
-    pub(in super::super) fn decoder(&self) -> &Decoder {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn decoder(&self) -> &Decoder {
         self.decoder
     }
 
     /// The draft's whole block after `anchor`, the token at the history's
     /// end; its confidence only when `confident` asks for it.
-    #[cfg(test)]
-    pub(in super::super) fn propose_block(
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn propose_block(
         &mut self,
         anchor: u32,
         params: &ChatParams,
@@ -809,7 +806,7 @@ impl<'a> DraftStepper<'a> {
             .temperature
             .unwrap_or(1.0);
         let greedy = is_greedy_temperature(temperature);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if !greedy
             && !confident
             && !self.run_propose_before_drawn
@@ -884,12 +881,12 @@ impl<'a> DraftStepper<'a> {
             Some(values) => Some(values.to_float32()?.to_vec()),
             None => None,
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let ids = match self.forced.as_mut() {
             Some(forced) => forced(position, &ids),
             None => ids,
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let (ids, rows, device_sparse) = match self.drawn.as_mut().filter(|_| !greedy) {
             Some(drawn) => {
                 let (d_ids, d_rows) = drawn(anchor);
@@ -909,11 +906,11 @@ impl<'a> DraftStepper<'a> {
 impl DsparkStepper for DraftStepper<'_> {
     fn device_sampled_rows(&self) -> bool {
         let supported = unsafe { mlx_sys::mlx_dflash2_sampled_rows_supported() };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             supported && self.drawn.is_none()
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-hooks")))]
         {
             supported
         }
@@ -1171,7 +1168,7 @@ impl DsparkStepper for DraftStepper<'_> {
     }
 
     fn supports_tree_verify(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.forced.is_some() || self.drawn.is_some() {
             return false;
         }
@@ -1179,7 +1176,7 @@ impl DsparkStepper for DraftStepper<'_> {
     }
 
     fn supports_sampled_tree_verify(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.forced.is_some() || self.drawn.is_some() {
             return false;
         }
@@ -1211,19 +1208,14 @@ impl DsparkStepper for DraftStepper<'_> {
 /// concurrent turn count fits within `LANES` (4). Per-`SeqId` draft contexts
 /// and batched `verify_lanes` / `propose_draft_batch` let up to `LANES`
 /// concurrent turns draft together without disabling speculation.
-pub(in super::super) fn draft_turn(
-    attached: bool,
-    direct: bool,
-    fill_done: bool,
-    open_turns: usize,
-) -> bool {
+pub fn draft_turn(attached: bool, direct: bool, fill_done: bool, open_turns: usize) -> bool {
     attached && direct && fill_done && open_turns <= super::super::LANES
 }
 
 /// Loads the DFlash2 draft in `dir` for a target of config `c`: its config
 /// is checked against the target before any tensor is read, and the loaded
 /// model again.
-pub(in super::super) fn load_draft(dir: &Path, c: &Config) -> Result<Arc<DFlash2Model>> {
+pub fn load_draft(dir: &Path, c: &Config) -> Result<Arc<DFlash2Model>> {
     let refused = |reason: String| {
         Error::from_reason(format!(
             "Qwen4Exp load: the DFlash2 draft at {} does not serve this model: {reason}",
@@ -1257,8 +1249,8 @@ pub(in super::super) fn load_draft(dir: &Path, c: &Config) -> Result<Arc<DFlash2
     Ok(Arc::new(model))
 }
 
-#[cfg(test)]
-pub(in super::super) type ChosenRows = (
+#[cfg(any(test, feature = "test-hooks"))]
+pub type ChosenRows = (
     SeqId,
     Option<Vec<f32>>,
     [f64; DRAFT_VERIFY_ROWS - 1],
@@ -1414,7 +1406,7 @@ fn empty_proposal() -> DsparkProposal {
 
 /// The draft beside the model's sequences: the model and per-`SeqId` contexts
 /// (bounded by `LANES = 4`), plus a solo context for direct non-scheduled runs.
-pub(in super::super) struct DraftSlot {
+pub struct DraftSlot {
     pub(in super::super) model: Arc<DFlash2Model>,
     lanes: std::collections::HashMap<SeqId, DraftLane>,
     last_seq: Option<SeqId>,
@@ -1452,47 +1444,46 @@ pub(in super::super) struct DraftSlot {
     pub(in super::super) tree_fixed_max_nodes: Option<usize>,
     pub(in super::super) tree_cost_model: TreeCostModel,
     /// Tests put this confidence in place of the draft's.
-    #[cfg(test)]
-    pub(in super::super) confidence: Option<Vec<f32>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub confidence: Option<Vec<f32>>,
     /// Per rows rule call: (sequence, confidence, kept rates, ceiling, rows).
-    #[cfg(test)]
-    pub(in super::super) chosen: Vec<ChosenRows>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub chosen: Vec<ChosenRows>,
     /// Tests put their proposals in place of the draft's, as
     /// [`DraftStepper::forced`].
-    #[cfg(test)]
-    pub(in super::super) forced: Option<Box<dyn FnMut(usize, &[u32]) -> Vec<u32>>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub forced: Option<Box<dyn FnMut(usize, &[u32]) -> Vec<u32>>>,
     /// Per turn start: (sequence, the switch's answer).
-    #[cfg(test)]
-    pub(in super::super) starts: Vec<(SeqId, bool)>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub starts: Vec<(SeqId, bool)>,
     /// Per scheduled proposal: (sequence, anchor row, drafted).
-    #[cfg(test)]
-    pub(in super::super) proposals: Vec<(SeqId, usize, bool)>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub proposals: Vec<(SeqId, usize, bool)>,
     /// Per proposal the draft made: (sequence, anchor row, proposals
     /// handed to the engine).
-    #[cfg(test)]
-    pub(in super::super) offered: Vec<(SeqId, usize, usize)>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub offered: Vec<(SeqId, usize, usize)>,
     /// Tests put their drawn proposals and rows in place of the draft's on
     /// a sampled turn, as [`DraftStepper::drawn`], from the anchor.
-    #[cfg(test)]
-    pub(in super::super) drawn: Option<Box<dyn FnMut(u32) -> (Vec<u32>, Vec<SparseDistribution>)>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub drawn: Option<Box<dyn FnMut(u32) -> (Vec<u32>, Vec<SparseDistribution>)>>,
     /// One-shot variant of [`Self::drawn`]: consumed on the first proposal so
     /// subsequent cycles run the real draft model on the recovered context.
-    #[cfg(test)]
-    pub(in super::super) drawn_once:
-        Option<Box<dyn FnOnce(u32) -> (Vec<u32>, Vec<SparseDistribution>)>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub drawn_once: Option<Box<dyn FnOnce(u32) -> (Vec<u32>, Vec<SparseDistribution>)>>,
     /// When set, each scheduled proposal records a clone of the synced draft
     /// context right before the proposal runs.
-    #[cfg(test)]
-    pub(in super::super) capture_context: bool,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub capture_context: bool,
     /// Synced draft contexts captured when [`Self::capture_context`] is true.
-    #[cfg(test)]
-    pub(in super::super) captured_contexts: Vec<DFlash2ContextCache>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub captured_contexts: Vec<DFlash2ContextCache>,
     /// Tests make the proposal at this many proposals made fail.
-    #[cfg(test)]
-    pub(in super::super) fail_at: Option<usize>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fail_at: Option<usize>,
     /// Number of batched multi-lane `propose_with_batched` waves executed.
-    #[cfg(test)]
-    pub(in super::super) batched_propose_waves: u64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub batched_propose_waves: u64,
 }
 
 impl DraftSlot {
@@ -1500,7 +1491,7 @@ impl DraftSlot {
         self.lanes.values().any(|lane| lane.active_turn)
     }
 
-    pub(in super::super) fn is_drafting(&self, seq: SeqId) -> bool {
+    pub fn is_drafting(&self, seq: SeqId) -> bool {
         self.lanes.get(&seq).is_some_and(|lane| lane.active_turn)
     }
 
@@ -1532,8 +1523,8 @@ impl DraftSlot {
         self.cost_model.clear_pending_propose();
     }
 
-    #[cfg(test)]
-    pub(in super::super) fn propose_cost_for_test(&self, lanes: usize) -> f64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn propose_cost_for_test(&self, lanes: usize) -> f64 {
         self.cost_model.propose_cost(lanes)
     }
 
@@ -1557,7 +1548,7 @@ impl DraftSlot {
 impl super::super::Inner {
     /// Attaches the draft or takes it off. A scheduled turn runs its cycle
     /// only when [`draft_turn`] says so at the turn's start.
-    pub(in super::super) fn set_draft(&mut self, draft: Option<Arc<DFlash2Model>>) -> Result<()> {
+    pub fn set_draft(&mut self, draft: Option<Arc<DFlash2Model>>) -> Result<()> {
         let Some(model) = draft else {
             self.draft = None;
             return self.decoder.set_hidden_taps(None);
@@ -1584,29 +1575,29 @@ impl super::super::Inner {
             tree_fixed_max_nodes: tree_cuda::env_qwen4_tree_fixed_max_nodes(),
             tree_cost_model: tree_cuda::env_qwen4_tree_cost_model(),
             model,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             confidence: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             chosen: Vec::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             forced: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             starts: Vec::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             proposals: Vec::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             offered: Vec::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             drawn: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             drawn_once: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             capture_context: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             captured_contexts: Vec::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             fail_at: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             batched_propose_waves: 0,
         });
         Ok(())
@@ -1614,7 +1605,7 @@ impl super::super::Inner {
 
     /// The bytes the draft holds beside its weights now: every lane's context
     /// ring and pending taps plus the decoder's unread taps.
-    pub(in super::super) fn draft_bytes_held(&self) -> u64 {
+    pub fn draft_bytes_held(&self) -> u64 {
         let Some(slot) = self.draft.as_ref() else {
             return 0;
         };
@@ -1654,7 +1645,7 @@ impl super::super::Inner {
     /// `load_plan::lane_state` (`ring + pass_taps + kept_taps`). `MemoryPlan`
     /// deducts this only when sizing the KV pool, not from `dynamic_budget_bytes`,
     /// so `scheduled_state_capacity` and `state_room` deduct it directly.
-    pub(in super::super) fn reserved_draft_lane_bytes(&self) -> u64 {
+    pub fn reserved_draft_lane_bytes(&self) -> u64 {
         let Some(slot) = self.draft.as_ref() else {
             return 0;
         };
@@ -1663,7 +1654,7 @@ impl super::super::Inner {
 
     /// Per-lane ring + kept-taps budget charged for each concurrent drafted
     /// lane beyond the single lane reserved by [`Self::reserved_draft_lane_bytes`].
-    pub(in super::super) fn extra_draft_lane_budget_bytes(&self) -> u64 {
+    pub fn extra_draft_lane_budget_bytes(&self) -> u64 {
         let Some(slot) = self.draft.as_ref() else {
             return 0;
         };
@@ -1682,7 +1673,7 @@ impl super::super::Inner {
 
     /// Live byte footprint of held draft rings and pending taps beyond the
     /// single DFlash2 lane reserved by [`Self::reserved_draft_lane_bytes`].
-    pub(in super::super) fn extra_draft_state_bytes(&self) -> u64 {
+    pub fn extra_draft_state_bytes(&self) -> u64 {
         self.extra_draft_state_bytes_excluding(&[])
     }
 
@@ -1716,7 +1707,7 @@ impl super::super::Inner {
 
     /// Per-sequence share of [`Self::extra_draft_state_bytes`], so the sum
     /// across all sequences equals `extra_draft_state_bytes()` without double-counting.
-    pub(in super::super) fn extra_draft_lane_held_bytes(&self, seq: SeqId) -> u64 {
+    pub fn extra_draft_lane_held_bytes(&self, seq: SeqId) -> u64 {
         let Some(slot) = self.draft.as_ref() else {
             return 0;
         };
@@ -1918,10 +1909,7 @@ impl super::super::Inner {
 
     /// The draft's stepper over the active sequence, `rows` rows a verify;
     /// `None` without a draft.
-    pub(in super::super) fn draft_stepper(
-        &mut self,
-        rows: usize,
-    ) -> Result<Option<DraftStepper<'_>>> {
+    pub fn draft_stepper(&mut self, rows: usize) -> Result<Option<DraftStepper<'_>>> {
         if let Some(seq) = self.active_seq {
             self.drain_active_taps_to_lane(seq);
         }
@@ -1994,11 +1982,12 @@ impl super::super::Inner {
                 evicted_barrier_seqs: &mut self.evicted_barrier_seqs,
             });
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(forced) = slot.forced.as_mut() {
             stepper.forced = Some(Box::new(move |position, ids: &[u32]| forced(position, ids)));
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
+        #[allow(clippy::unwrap_used)]
         if let Some(drawn) = slot.drawn_once.take() {
             let mut once = Some(drawn);
             stepper.run_propose_before_drawn = true;
@@ -2011,7 +2000,7 @@ impl super::super::Inner {
 
     /// A scheduled turn on `seq` starts: with [`draft_turn`]'s yes its
     /// decode runs the cycle and every pass from here on is tapped.
-    pub(in super::super) fn begin_draft_turn(&mut self, seq: SeqId) -> Result<bool> {
+    pub fn begin_draft_turn(&mut self, seq: SeqId) -> Result<bool> {
         let open = self.draft.as_ref().map_or(1, |slot| {
             1 + slot
                 .open_draft_turns
@@ -2029,7 +2018,7 @@ impl super::super::Inner {
         let Some(slot) = self.draft.as_mut() else {
             return Ok(false);
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         slot.starts.push((seq, on));
         if !on {
             slot.open_draft_turns.remove(&seq);
@@ -2207,7 +2196,7 @@ impl super::super::Inner {
     /// for a turn that does not run the cycle (it verifies its anchor alone).
     /// A request that leaves the rows to the model (`mtp_adaptive_depth`)
     /// gets [`next_verify_rows`]' count; any other gets `cap`.
-    pub(in super::super) fn propose_draft(
+    pub fn propose_draft(
         &mut self,
         seq: SeqId,
         anchor: u32,
@@ -2219,7 +2208,7 @@ impl super::super::Inner {
             .draft
             .as_ref()
             .is_some_and(|slot| slot.is_drafting(seq));
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(slot) = self.draft.as_mut() {
             slot.proposals
                 .push((seq, self.decoder.history.len(), drafting));
@@ -2228,7 +2217,7 @@ impl super::super::Inner {
         if !drafting || cap == 0 {
             return Ok(empty_proposal());
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(slot) = self.draft.as_mut()
             && slot.fail_at == Some(slot.offered.len())
         {
@@ -2250,11 +2239,11 @@ impl super::super::Inner {
                 error.reason
             ))
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let capture_context = self.draft.as_ref().is_some_and(|slot| slot.capture_context);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let keep_device_sparse = self.draft.as_ref().is_some_and(|slot| slot.drawn.is_none());
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-hooks")))]
         let keep_device_sparse = true;
         let limit = (cap > 0 && cap < DFLASH2_DRAFT_PROPOSALS).then_some(cap);
         let (block, captured_ctx) = self
@@ -2262,9 +2251,9 @@ impl super::super::Inner {
             .and_then(|stepper| {
                 let mut stepper = stepper
                     .ok_or_else(|| Error::from_reason("Qwen4 draft proposal without a draft"))?;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 let snap = capture_context.then(|| stepper.context.clone());
-                #[cfg(not(test))]
+                #[cfg(not(any(test, feature = "test-hooks")))]
                 let snap = ();
                 let block = stepper.propose_block_limited(
                     anchor,
@@ -2285,13 +2274,13 @@ impl super::super::Inner {
             .lanes
             .get_mut(&seq)
             .ok_or_else(|| failed(Error::from_reason("the draft lane went away")))?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(ctx) = captured_ctx {
             slot.captured_contexts.push(ctx);
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-hooks")))]
         let () = captured_ctx;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let block = match slot.confidence.clone() {
             Some(confidence) => Proposed {
                 confidence: Some(confidence),
@@ -2301,7 +2290,7 @@ impl super::super::Inner {
         };
         let rows = if rule {
             let rows = next_verify_rows(block.confidence.as_deref(), &lane.record, cap + 1);
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             slot.chosen.push((
                 seq,
                 block.confidence.clone(),
@@ -2334,7 +2323,7 @@ impl super::super::Inner {
                 .draft_one_row_cycles
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(slot) = self.draft.as_mut() {
             slot.offered
                 .push((seq, self.decoder.history.len(), proposal.draft_ids.len()));
@@ -2376,7 +2365,7 @@ impl super::super::Inner {
                 })
                 .collect();
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let has_test_hooks = self.draft.as_ref().is_some_and(|slot| {
             slot.forced.is_some()
                 || slot.drawn.is_some()
@@ -2385,7 +2374,7 @@ impl super::super::Inner {
                 || slot.fail_at.is_some()
                 || slot.confidence.is_some()
         });
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-hooks")))]
         let has_test_hooks = false;
         if has_test_hooks {
             return requests
@@ -2427,7 +2416,7 @@ impl super::super::Inner {
                 .draft
                 .as_ref()
                 .is_some_and(|slot| slot.is_drafting(req.seq_id));
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             if let Some(slot) = self.draft.as_mut() {
                 slot.proposals.push((req.seq_id, hist_len, drafting));
             }
@@ -2569,7 +2558,7 @@ impl super::super::Inner {
                                 })
                                 .collect();
                             DFlash2ContextCache::append_batched(&model, &fused, &mut refs)?;
-                            #[cfg(test)]
+                            #[cfg(any(test, feature = "test-hooks"))]
                             check_fail_follow_batch()?;
                             if !defer_follow_flush {
                                 let mut arrays = Vec::new();
@@ -2876,14 +2865,14 @@ impl super::super::Inner {
                             }
                             lane.pre_propose_rollback = None;
                             lane.context.clear_pre_propose_handles();
-                            #[cfg(test)]
+                            #[cfg(any(test, feature = "test-hooks"))]
                             if rule {
                                 slot.chosen.push((seq, None, lane.record.kept, cap + 1, 1));
                             }
-                            #[cfg(not(test))]
+                            #[cfg(not(any(test, feature = "test-hooks")))]
                             let _ = (cap, rule);
                             lane.record.offer_count(pos, anchor, 0);
-                            #[cfg(test)]
+                            #[cfg(any(test, feature = "test-hooks"))]
                             slot.offered.push((seq, pos, 0));
                             Ok(())
                         })();
@@ -2913,11 +2902,11 @@ impl super::super::Inner {
                     let anchor = requests[idx].anchor;
                     lane.pre_propose_rollback = None;
                     lane.context.clear_pre_propose_handles();
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-hooks"))]
                     if rule && let Some(slot) = self.draft.as_mut() {
                         slot.chosen.push((seq, None, lane.record.kept, cap + 1, 1));
                     }
-                    #[cfg(not(test))]
+                    #[cfg(not(any(test, feature = "test-hooks")))]
                     let _ = (cap, rule);
                     lane.record.offer_count(pos, anchor, 0);
                     self.decoder
@@ -2925,7 +2914,7 @@ impl super::super::Inner {
                         .live
                         .draft_one_row_cycles
                         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-hooks"))]
                     if let Some(slot) = self.draft.as_mut() {
                         slot.offered.push((seq, pos, 0));
                     }
@@ -2980,7 +2969,7 @@ impl super::super::Inner {
             );
             drop(batch_lanes);
             drop(batch_rngs);
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             if let Some(slot) = self.draft.as_mut() {
                 slot.batched_propose_waves += 1;
             }
@@ -3080,7 +3069,7 @@ impl super::super::Inner {
                                 selected_rows.map_or(cap, |r| r.saturating_sub(1).min(cap));
                             let (proposal, draft_len) = match path {
                                 SelectorPath::Device(ids) => {
-                                    #[cfg(test)]
+                                    #[cfg(any(test, feature = "test-hooks"))]
                                     if rule && let Some(slot) = self.draft.as_mut() {
                                         slot.chosen.push((
                                             seq,
@@ -3136,7 +3125,7 @@ impl super::super::Inner {
                                     }
                                 }
                                 SelectorPath::Sampled { ids, rows } => {
-                                    #[cfg(test)]
+                                    #[cfg(any(test, feature = "test-hooks"))]
                                     if rule && let Some(slot) = self.draft.as_mut() {
                                         slot.chosen.push((
                                             seq,
@@ -3203,7 +3192,7 @@ impl super::super::Inner {
                                         let rows = selected_rows.unwrap_or_else(|| {
                                             next_verify_rows(None, &lane.record, cap + 1)
                                         });
-                                        #[cfg(test)]
+                                        #[cfg(any(test, feature = "test-hooks"))]
                                         if let Some(slot) = self.draft.as_mut() {
                                             slot.chosen.push((
                                                 seq,
@@ -3246,7 +3235,7 @@ impl super::super::Inner {
                                     .draft_one_row_cycles
                                     .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                             }
-                            #[cfg(test)]
+                            #[cfg(any(test, feature = "test-hooks"))]
                             if let Some(slot) = self.draft.as_mut() {
                                 slot.offered.push((seq, pos, draft_len));
                             }
@@ -3353,7 +3342,7 @@ impl super::super::Inner {
                                 let ids_u32: Vec<u32> = ids.iter().map(|&id| id as u32).collect();
                                 let rows = if rule {
                                     let rows = next_verify_rows(None, &lane.record, cap + 1);
-                                    #[cfg(test)]
+                                    #[cfg(any(test, feature = "test-hooks"))]
                                     if let Some(slot) = self.draft.as_mut() {
                                         slot.chosen.push((
                                             seq,
@@ -3393,7 +3382,7 @@ impl super::super::Inner {
                                         .draft_one_row_cycles
                                         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                                 }
-                                #[cfg(test)]
+                                #[cfg(any(test, feature = "test-hooks"))]
                                 if let Some(slot) = self.draft.as_mut() {
                                     slot.offered.push((seq, pos, draft_len));
                                 }
@@ -3632,7 +3621,7 @@ impl super::super::Inner {
                                 device_sparse,
                                 confidence,
                             } => {
-                                #[cfg(test)]
+                                #[cfg(any(test, feature = "test-hooks"))]
                                 if let Some(slot) = self.draft.as_mut() {
                                     slot.chosen.push((
                                         item.seq,
@@ -3686,7 +3675,7 @@ impl super::super::Inner {
                                 .draft_one_row_cycles
                                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         }
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-hooks"))]
                         if let Some(slot) = self.draft.as_mut() {
                             slot.offered.push((item.seq, item.pos, draft_len));
                         }
@@ -3706,8 +3695,8 @@ impl super::super::Inner {
     }
 
     /// The draft's model and context, for tests that read them.
-    #[cfg(test)]
-    pub(in super::super) fn draft_parts(&self) -> Option<(&DFlash2Model, &DFlash2ContextCache)> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn draft_parts(&self) -> Option<(&DFlash2Model, &DFlash2ContextCache)> {
         let slot = self.draft.as_ref()?;
         let seq = self.active_seq.or(slot.last_seq);
         let ctx = seq
@@ -3718,8 +3707,8 @@ impl super::super::Inner {
     }
 
     /// Per-sequence draft context, for multi-lane tests.
-    #[cfg(test)]
-    pub(in super::super) fn draft_lane_context(&self, seq: SeqId) -> Option<&DFlash2ContextCache> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn draft_lane_context(&self, seq: SeqId) -> Option<&DFlash2ContextCache> {
         self.draft
             .as_ref()?
             .lanes
@@ -3728,11 +3717,8 @@ impl super::super::Inner {
     }
 
     /// Mutable per-sequence draft context, for multi-lane fault-injection tests.
-    #[cfg(test)]
-    pub(in super::super) fn draft_lane_context_mut(
-        &mut self,
-        seq: SeqId,
-    ) -> Option<&mut DFlash2ContextCache> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn draft_lane_context_mut(&mut self, seq: SeqId) -> Option<&mut DFlash2ContextCache> {
         self.draft
             .as_mut()?
             .lanes
@@ -3741,8 +3727,8 @@ impl super::super::Inner {
     }
 
     /// The attached draft's slot, for tests that set or read its records.
-    #[cfg(test)]
-    pub(in super::super) fn draft_slot(&mut self) -> Option<&mut DraftSlot> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn draft_slot(&mut self) -> Option<&mut DraftSlot> {
         self.draft.as_mut()
     }
 

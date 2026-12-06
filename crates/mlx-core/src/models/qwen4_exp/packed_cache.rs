@@ -10,10 +10,10 @@ use std::time::{Duration, SystemTime};
 
 use tracing::debug;
 
-const MAPPED_DIR_PREFIX: &str = ".mlx-qwen4-mapped-v3-";
-const RETIRED_CHUNK_PREFIX: &str = ".mlx-qwen4-packed-v2-";
-const MAPPED_LOCK: &str = "lock";
-const RETIRED_CHUNK_LOCK: &str = "budget";
+pub const MAPPED_DIR_PREFIX: &str = ".mlx-qwen4-mapped-v3-";
+pub const RETIRED_CHUNK_PREFIX: &str = ".mlx-qwen4-packed-v2-";
+pub const MAPPED_LOCK: &str = "lock";
+pub const RETIRED_CHUNK_LOCK: &str = "budget";
 // Old chunk readers did not always flock. The grace also covers a loader
 // between directory creation and its first lock.
 const RETIRED_SWEEP_MIN_AGE: Duration = Duration::from_secs(3600);
@@ -135,7 +135,7 @@ fn remove_retired(dir: &Path, kind: RetiredPack) {
 /// Remove the two retired on-disk weight formats after one release of direct
 /// residency. No root or marker is created. Symlinks, files, foreign suffixes,
 /// fresh directories, and locked legacy readers are left untouched.
-pub(super) fn sweep_old_packs(root: &Path) {
+pub fn sweep_old_packs(root: &Path) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let Ok(entries) = fs::read_dir(root) else {
             return;

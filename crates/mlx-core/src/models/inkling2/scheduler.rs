@@ -141,7 +141,7 @@ fn scheduled_decode_swa_lookahead<P>(
 }
 
 /// Family-specific commands routed to Inkling-2-Mini's dedicated model thread.
-pub(crate) enum Inkling2FamilyCommand {
+pub enum Inkling2FamilyCommand {
     /// Flush waiting ordinary states (if persistent) and close the SSD cache tier by `deadline_ms`
     /// (milliseconds since Unix epoch on `Date.now()`'s clock).
     CloseCache {
@@ -194,7 +194,7 @@ thread_local! {
 
 /// Per-owner metadata persisted across turns by [`HybridSchedulerState`].
 #[derive(Default)]
-pub(crate) struct Inkling2OwnerState {
+pub struct Inkling2OwnerState {
     pub cached_token_history: Vec<u32>,
     pub cached_image_key: Option<u64>,
     pub cached_paged_image_token_positions: Vec<(u32, u64)>,

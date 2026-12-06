@@ -69,14 +69,14 @@ use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, RestoreUpl
 
 /// Uninhabited restore ticket used by cache managers whose prefix restore is
 /// synchronous on the model thread.
-pub(crate) enum NoRestoreTicket {}
+pub enum NoRestoreTicket {}
 
 /// Model-thread time a drive pass may spend on prefix work (starts,
 /// restore uploads and landings, the state tier's tick) beside a running
 /// lane before it starts no further prefix unit.
 const PREFIX_PASS_MS: f64 = 50.0;
 
-pub(crate) enum ScheduledPrefixAdmission<P, R> {
+pub enum ScheduledPrefixAdmission<P, R> {
     Ready(P),
     Waiting { provisional: P, restore: R },
 }
@@ -84,12 +84,12 @@ pub(crate) enum ScheduledPrefixAdmission<P, R> {
 /// Outcome of preparing a cached-media scheduled turn's prefix: either a normal
 /// scheduled prefix admission, or a zero-loss fallback back to the exclusive
 /// lane (e.g., when a covering media prefix cell was evicted while parked).
-pub(crate) enum CachedMediaPrefixOutcome<P, R> {
+pub enum CachedMediaPrefixOutcome<P, R> {
     Admission(ScheduledPrefixAdmission<P, R>),
     FallbackExclusive,
 }
 
-pub(crate) struct ScheduledRestoreResult<P> {
+pub struct ScheduledRestoreResult<P> {
     pub prefix: P,
     pub bytes_restored: u64,
     pub wait: Duration,
@@ -99,7 +99,7 @@ pub(crate) struct ScheduledRestoreResult<P> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct SchedulerCacheSnapshot {
+pub struct SchedulerCacheSnapshot {
     pub blocks: BlockTelemetry,
     pub max_total_blocks: u32,
     pub bytes_per_block: u64,
@@ -108,13 +108,13 @@ pub(crate) struct SchedulerCacheSnapshot {
 /// Per-sequence state a family keeps outside the paged pool (recurrent rows,
 /// draft snapshots): what it may hold at once and what it holds now.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ScheduledStateCapacity {
+pub struct ScheduledStateCapacity {
     pub budget: u64,
     pub held: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ScheduledStateFit {
+pub enum ScheduledStateFit {
     Fits,
     AfterReclaim,
     Never,
@@ -123,7 +123,7 @@ pub(crate) enum ScheduledStateFit {
 /// `outstanding_bytes` is what queued and running turns reserved but their
 /// sequences do not hold yet; it counts like held state. A candidate above
 /// the whole budget must error, never defer: no reclaim can make room for it.
-pub(crate) fn scheduled_state_fit(
+pub fn scheduled_state_fit(
     capacity: Option<ScheduledStateCapacity>,
     outstanding_bytes: u64,
     candidate_bytes: u64,
@@ -189,14 +189,14 @@ struct CachedMediaReadyCheck<'a> {
     contended: bool,
 }
 
-pub(crate) struct SchedulerOwnerContext<'a, S> {
+pub struct SchedulerOwnerContext<'a, S> {
     pub owner_sequences: &'a mut HashMap<String, SeqId>,
     pub owner_states: &'a mut HashMap<String, S>,
     pub next_seq_id: &'a mut SeqId,
 }
 
 /// Per-lane request for [`HybridSchedulerBackend::propose_scheduled_batch`].
-pub(crate) struct ScheduledProposalRequest<'a> {
+pub struct ScheduledProposalRequest<'a> {
     pub seq_id: SeqId,
     pub anchor: u32,
     pub max_drafts: usize,
@@ -207,20 +207,20 @@ pub(crate) struct ScheduledProposalRequest<'a> {
 
 /// Host scheduling metadata for one contiguous verifier slice. Proposed tokens
 /// are not visible in committed history until the matching batch commit.
-pub(crate) struct ScheduledVerifyRow {
+pub struct ScheduledVerifyRow {
     pub seq_id: SeqId,
     pub first_position: u32,
     pub tokens: Vec<u32>,
     pub speculative: bool,
 }
 
-pub(crate) struct ScheduledVerifyCommit {
+pub struct ScheduledVerifyCommit {
     pub seq_id: SeqId,
     pub keep: usize,
 }
 
 /// Per-step request for [`HybridSchedulerBackend::try_verify_scheduled_solo_tree`].
-pub(crate) struct ScheduledSoloTreeVerifyRequest<'a> {
+pub struct ScheduledSoloTreeVerifyRequest<'a> {
     pub seq_id: SeqId,
     pub anchor: u32,
     pub first_position: u32,
@@ -234,7 +234,7 @@ pub(crate) struct ScheduledSoloTreeVerifyRequest<'a> {
 }
 
 /// Output of [`HybridSchedulerBackend::try_verify_scheduled_solo_tree`].
-pub(crate) struct ScheduledSoloTreeVerifyResult {
+pub struct ScheduledSoloTreeVerifyResult {
     pub tree: engine::backend::DsparkTreeGreedyResult,
     /// Deferred empty-row error when a non-root child node matched by the last
     /// emitted token returned the `-1` sentinel (`SAMPLED_TREE_NO_DRAW`). Ignored
@@ -277,7 +277,7 @@ pub(in crate::engine::hybrid_scheduler) fn set_test_validate_scheduled_verify_ro
 }
 
 /// What one prefill pass of a unit left.
-pub(crate) enum ScheduledPrefillPass {
+pub enum ScheduledPrefillPass {
     /// The unit stopped between its layers; its rows are not computed yet.
     Paused,
     /// The unit ran to its end; the logits of its last row, for a family
@@ -290,7 +290,7 @@ pub(crate) enum ScheduledPrefillPass {
 /// This mirrors vLLM's scheduler/cache-manager boundary: the engine owns
 /// request state and policy, while a model runner supplies cache access and
 /// executes the planned prefill/decode work.
-pub(crate) trait HybridSchedulerBackend: PagedBackend + Sized {
+pub trait HybridSchedulerBackend: PagedBackend + Sized {
     type FamilyCommand: FamilyCommand<Self>;
     type RestoreTicket;
     type OwnerState: Default;
@@ -1536,7 +1536,7 @@ fn scheduler_long_prefill_tokens() -> u32 {
 /// ascending order without repeats. Each slice's attention and K/V round per
 /// slice, so a whole-turn lane that must give the scheduled lane's bits walks
 /// the same ends.
-pub(crate) fn prefill_slice_ends(
+pub fn prefill_slice_ends(
     start: u32,
     target: u32,
     slice_tokens: u32,
@@ -1623,7 +1623,7 @@ pub(crate) fn pool_tokens_after_recurrent(
 /// Whether a reservation plus one row of recurrent state can ever fit in an
 /// empty pool. If not, admission must error — not defer — or the row wedges
 /// `prepared_waiting` forever.
-pub(crate) fn reservation_fits_empty_pool(
+pub fn reservation_fits_empty_pool(
     reservation_blocks: u32,
     total_blocks: u32,
     bytes_per_block: u64,
@@ -1743,7 +1743,7 @@ fn scheduler_watermark_fraction() -> f64 {
 /// payloads so over-count or oversized turns skip SHA-256 and route straight
 /// to exclusive validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CachedMediaDigestLimits {
+pub struct CachedMediaDigestLimits {
     pub max_images: usize,
     pub max_bytes_per_image: usize,
     pub max_total_bytes: usize,
@@ -2003,15 +2003,15 @@ impl ScheduledReply {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// The base seed of this thread's speculative lanes: a lane's rng is then
     /// a function of it and the owner id.
-    pub(crate) static TEST_LANE_SEED: std::cell::Cell<Option<u64>> =
+    pub static TEST_LANE_SEED: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
 }
 
-pub(crate) struct ScheduledTurn<P> {
+pub struct ScheduledTurn<P> {
     pub(crate) owner_id: String,
     pub(crate) scheduled_speculation: Option<rand::rngs::StdRng>,
     pub(crate) pending_token_emitted: bool,
@@ -2020,13 +2020,13 @@ pub(crate) struct ScheduledTurn<P> {
     pub(crate) config: ChatConfig,
     pub(crate) params: engine::params::ChatParams,
     pub(crate) thinking: ThinkingSetup,
-    pub(crate) prompt_tokens: Vec<u32>,
+    pub prompt_tokens: Vec<u32>,
     pub(crate) prefix_breakpoints: Vec<u32>,
     pub(crate) prefix: P,
     pub(crate) is_delta: bool,
     pub(crate) reuse_cache: bool,
     pub(crate) response: ScheduledReply,
-    pub(crate) generated_tokens: Vec<u32>,
+    pub generated_tokens: Vec<u32>,
     pub(crate) finish_reason: String,
     pub(crate) reasoning_tracker: engine::penalties::ReasoningTracker,
     pub(crate) extra_eos_ids: Vec<u32>,
@@ -2048,7 +2048,7 @@ pub(crate) struct ScheduledTurn<P> {
     /// generated (Splash `Engine::stop` → `settle` → `finish(Stop)`).
     pub(crate) vacated_stop: bool,
     pub(crate) allocation_failed: bool,
-    pub(crate) preemption_replay: Option<PreemptionReplay>,
+    pub preemption_replay: Option<PreemptionReplay>,
     /// Token bound the off-pool state reservation was sized for. An
     /// on-demand block reservation covers fewer tokens, so a resume must
     /// not derive the bound from it.
@@ -2107,7 +2107,7 @@ pub(crate) struct Queued<C> {
     /// Lazily cached validated per-image SHA-256 digests so a waiting image
     /// turn at full scheduled lanes never re-hashes PNG payloads across passes.
     image_digests: std::cell::OnceCell<Option<Vec<crate::engine::cache::ImageCacheDigest>>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     image_digest_computes: std::cell::Cell<usize>,
 }
 
@@ -2118,7 +2118,7 @@ impl<C> Queued<C> {
             arrival,
             forced_exclusive,
             image_digests: std::cell::OnceCell::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             image_digest_computes: std::cell::Cell::new(0),
         }
     }
@@ -2135,12 +2135,12 @@ impl<C> Queued<C> {
         &self,
         messages: &[crate::tokenizer::ChatMessage],
         limits: CachedMediaDigestLimits,
-        #[cfg(test)] total_computes: &std::cell::Cell<usize>,
+        #[cfg(any(test, feature = "test-hooks"))] total_computes: &std::cell::Cell<usize>,
     ) -> Option<&[crate::engine::cache::ImageCacheDigest]> {
         self.image_digests
             .get_or_init(|| {
                 let image_slices = collect_chat_image_slices(messages, limits)?;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 {
                     self.image_digest_computes
                         .set(self.image_digest_computes.get() + 1);
@@ -2425,7 +2425,7 @@ enum DeferredCleanupProgress {
     OwnerReleaseProcessed,
 }
 
-pub(crate) struct HybridStepExecutor<'a, B: HybridSchedulerBackend> {
+pub struct HybridStepExecutor<'a, B: HybridSchedulerBackend> {
     inner: &'a mut B,
 }
 
@@ -3369,7 +3369,7 @@ impl<B: HybridSchedulerBackend> StepExecutor<ScheduledTurn<B::PrefixState>>
 
 /// A step's claims: each plan row's grant, and the bytes admitted for the
 /// lazy allocations its eval makes, held until the step has run.
-pub(crate) struct StepClaims {
+pub struct StepClaims {
     pub(crate) grants: Vec<RowGrant>,
     reservations: Vec<Reservation<'static>>,
 }
@@ -3609,8 +3609,8 @@ type Action<B> = SchedulerAction<
     ModelCommand<<B as HybridSchedulerBackend>::FamilyCommand>,
 >;
 
-pub(crate) struct HybridSchedulerState<B: HybridSchedulerBackend> {
-    pub(crate) inner: B,
+pub struct HybridSchedulerState<B: HybridSchedulerBackend> {
+    pub inner: B,
     enabled: bool,
     scheduler: Scheduler<
         ScheduledTurn<B::PrefixState>,
@@ -3623,8 +3623,8 @@ pub(crate) struct HybridSchedulerState<B: HybridSchedulerBackend> {
     /// `queue`), in submission order: they hold back nothing.
     held: VecDeque<Box<PreparedTurn>>,
     pending_restores: HashMap<SeqId, B::RestoreTicket>,
-    pub(crate) owner_sequences: HashMap<String, SeqId>,
-    pub(crate) owner_states: HashMap<String, B::OwnerState>,
+    pub owner_sequences: HashMap<String, SeqId>,
+    pub owner_states: HashMap<String, B::OwnerState>,
     /// Turn-end stamp of each idle owner's kept table, on the model's one
     /// cache clock.
     owner_last_used: HashMap<SeqId, u64>,
@@ -3679,11 +3679,11 @@ pub(crate) struct HybridSchedulerState<B: HybridSchedulerBackend> {
     #[cfg(test)]
     contended_prepares: u32,
     /// Total queued-image SHA-256 digest computations performed by barrier routing.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     image_digest_computes: std::cell::Cell<usize>,
     /// Synthetic ms added to `prefix_spent_ms` whenever `admit_pending` computes
     /// queued image digests alongside a running lane.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     prefix_digest_charge_override_ms: Option<f64>,
     /// What held the requests that have no claim and no row yet.
     timeline: Timeline,
@@ -3804,8 +3804,8 @@ fn plan_prefill_breaks<B: HybridSchedulerBackend>(
 /// The pinned prefill ends of one prompt and whether the family runs each
 /// slice as one step outside the budget: the family's own ends when it fixes
 /// them, else the slice grid (for a whole prompt the one end `prompt`).
-#[cfg(test)]
-pub(crate) fn prefill_breaks<B: HybridSchedulerBackend>(
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn prefill_breaks<B: HybridSchedulerBackend>(
     inner: &B,
     seq_id: SeqId,
     cached_prefix: u32,
@@ -3898,7 +3898,7 @@ pub(crate) fn repin_whole_prefills<'a, B: HybridSchedulerBackend, P: 'a>(
 }
 
 impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
-    pub(crate) fn new(inner: B) -> Result<Self> {
+    pub fn new(inner: B) -> Result<Self> {
         Self::resume(inner, 1)
     }
 
@@ -3979,9 +3979,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             restore_uploads: RestoreUploadBudget::per_pass(),
             #[cfg(test)]
             contended_prepares: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             image_digest_computes: std::cell::Cell::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             prefix_digest_charge_override_ms: None,
             timeline: Timeline::default(),
             accounts_due: 0.0,
@@ -3991,7 +3991,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         })
     }
 
-    pub(crate) fn force_serial() -> bool {
+    pub fn force_serial() -> bool {
         std::env::var("MLX_SERVE_FORCE_SERIAL").is_ok_and(|value| {
             matches!(
                 value.trim().to_ascii_lowercase().as_str(),
@@ -4230,7 +4230,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                             Some(queued) => queued.cached_image_digests(
                                 messages,
                                 limits,
-                                #[cfg(test)]
+                                #[cfg(any(test, feature = "test-hooks"))]
                                 &self.image_digest_computes,
                             ),
                             None => {
@@ -4975,8 +4975,8 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         self.reclaim_one_idle_scheduled_with(seq_id, B::release_scheduled_cache)
     }
 
-    #[cfg(test)]
-    pub(crate) fn enable_continuous_batching(&mut self) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn enable_continuous_batching(&mut self) {
         self.enabled = true;
     }
 
@@ -4992,26 +4992,26 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         self.scheduler.stats()
     }
 
-    #[cfg(test)]
-    pub(crate) fn live_turns(&self) -> usize {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn live_turns(&self) -> usize {
         self.scheduler.waiting_len() + self.scheduler.running_len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_prepared_waiting(&self) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn has_prepared_waiting(&self) -> bool {
         self.prepared_waiting.is_some()
     }
 
-    #[cfg(test)]
-    pub(crate) fn turn_mut(
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn turn_mut(
         &mut self,
         seq_id: SeqId,
     ) -> Option<&mut TurnState<ScheduledTurn<B::PrefixState>>> {
         self.scheduler.turn_mut(seq_id)
     }
 
-    #[cfg(test)]
-    pub(crate) fn preempt_running(&mut self, seq_id: SeqId) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn preempt_running(&mut self, seq_id: SeqId) -> bool {
         let Some(turn) = self.scheduler.preempt_running(seq_id) else {
             return false;
         };
@@ -5034,15 +5034,15 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         self.step_failure = Some(reason);
     }
 
-    #[cfg(test)]
-    pub(crate) fn resume_preempted(&mut self) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn resume_preempted(&mut self) {
         self.try_resume_preempted();
     }
 
     /// Runs one scheduler step whose rows execute after `before_execute`,
     /// i.e. after the step's cancel snapshot, and settles it.
-    #[cfg(test)]
-    pub(crate) fn step_after_snapshot(&mut self, before_execute: impl FnMut()) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn step_after_snapshot(&mut self, before_execute: impl FnMut()) -> bool {
         struct Hooked<'a, B: HybridSchedulerBackend, F> {
             executor: HybridStepExecutor<'a, B>,
             before_execute: F,
@@ -8477,7 +8477,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         });
         let reuse_cache = admitted.plan.is_delta || admitted.params.reuse_cache;
         let extra_eos_ids = admitted.params.extra_eos_ids.clone();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let lane_seed = TEST_LANE_SEED.with(|seed| seed.get()).map(|seed| {
             owner_id.bytes().fold(seed, |state, byte| {
                 state.wrapping_mul(0x100_0000_01B3) ^ u64::from(byte)
@@ -8495,7 +8495,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             )
             .then(|| {
                 use rand::SeedableRng;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 if let Some(seed) = lane_seed {
                     return rand::rngs::StdRng::seed_from_u64(seed);
                 }
@@ -9911,7 +9911,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                         may_hash_images && command.has_computed_image_digests();
                     if computed_image_digests {
                         self.charge_prefix(hash_started);
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-hooks"))]
                         if hash_started.is_some()
                             && let Some(ms) = self.prefix_digest_charge_override_ms
                         {
@@ -10133,7 +10133,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         wait
     }
 
-    pub(crate) fn drive(
+    pub fn drive(
         &mut self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<ModelCommand<B::FamilyCommand>>,
     ) -> LoopControl {
@@ -10381,8 +10381,8 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         stats.preemptions_recompute + stats.preemptions_ssd
     }
 
-    #[cfg(test)]
-    pub(crate) fn park_prepared_in_held_for_test(&mut self, command: ChatCmd) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn park_prepared_in_held_for_test(&mut self, command: ChatCmd) -> bool {
         let arrival = Arrival {
             at: Instant::now(),
             mark: self.timeline,
@@ -10397,41 +10397,41 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_enabled_for_test(&mut self, enabled: bool) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_enabled_for_test(&mut self, enabled: bool) {
         self.enabled = enabled;
     }
 
-    #[cfg(test)]
-    pub(crate) fn running_len_for_test(&self) -> usize {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn running_len_for_test(&self) -> usize {
         self.scheduler.running_len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn pending_image_digest_computes_for_test(&self) -> Vec<usize> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn pending_image_digest_computes_for_test(&self) -> Vec<usize> {
         self.pending
             .iter()
             .map(|queued| queued.image_digest_computes.get())
             .collect()
     }
 
-    #[cfg(test)]
-    pub(crate) fn image_digest_computes_for_test(&self) -> usize {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn image_digest_computes_for_test(&self) -> usize {
         self.image_digest_computes.get()
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_prefix_digest_charge_override_ms_for_test(&mut self, ms: Option<f64>) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_prefix_digest_charge_override_ms_for_test(&mut self, ms: Option<f64>) {
         self.prefix_digest_charge_override_ms = ms;
     }
 
-    #[cfg(test)]
-    pub(crate) fn prefix_spent_ms_for_test(&self) -> f64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn prefix_spent_ms_for_test(&self) -> f64 {
         self.prefix_spent_ms
     }
 
-    #[cfg(test)]
-    pub(crate) fn enqueue_forced_exclusive_for_test(&mut self, command: ChatCmd) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn enqueue_forced_exclusive_for_test(&mut self, command: ChatCmd) {
         self.pending.push_back(Queued::new(
             ModelCommand::from_chat(command),
             Arrival {
@@ -10442,8 +10442,8 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         ));
     }
 
-    #[cfg(test)]
-    pub(crate) fn media_keep_live_blocks_for_test(
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn media_keep_live_blocks_for_test(
         &self,
         seq_id: SeqId,
         tokens: &[u32],
@@ -10459,18 +10459,13 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         reusable_keep_live_blocks(self.inner.paged_adapter(), seq_id, tokens, reuse)
     }
 
-    #[cfg(test)]
-    pub(crate) fn raw_keep_live_blocks_for_test(
-        &self,
-        seq_id: SeqId,
-        tokens: &[u32],
-        reuse: bool,
-    ) -> u32 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn raw_keep_live_blocks_for_test(&self, seq_id: SeqId, tokens: &[u32], reuse: bool) -> u32 {
         reusable_keep_live_blocks(self.inner.paged_adapter(), seq_id, tokens, reuse)
     }
 
-    #[cfg(test)]
-    pub(crate) fn project_own_stale_for_test(
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn project_own_stale_for_test(
         &self,
         seq_id: SeqId,
         snapshot: SchedulerCacheSnapshot,
@@ -10489,13 +10484,13 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn max_batch_occupancy_for_test(&self) -> usize {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn max_batch_occupancy_for_test(&self) -> usize {
         self.scheduler.stats().max_batch_occupancy
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_decode_share_for_test(&mut self, decode_share: f64) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_decode_share_for_test(&mut self, decode_share: f64) {
         self.scheduler.set_decode_share_for_test(decode_share);
     }
 

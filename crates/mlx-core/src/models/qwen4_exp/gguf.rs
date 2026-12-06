@@ -296,11 +296,7 @@ fn build_mmproj_vision_json(
 /// patch shape, and `Vision::metadata` geometry BEFORE ranking dtype tiers; any
 /// truncated or invalid optional candidate is skipped with a warning so valid
 /// lower-tier fallbacks win or text-only loads succeed cleanly (`Ok(Value::Null)`).
-pub(crate) fn attach_mmproj(
-    weights: &mut Store,
-    config: &Config,
-    model_path: &Path,
-) -> Result<Value> {
+pub fn attach_mmproj(weights: &mut Store, config: &Config, model_path: &Path) -> Result<Value> {
     let canonical_model = model_path
         .canonicalize()
         .map_err(|e| Error::from_reason(e.to_string()))?;
@@ -398,7 +394,7 @@ pub fn assets(first: &Path, store: &Store, c: &Config) -> Result<PathBuf> {
     assets_in(first, store, c, &native_gguf_cache_root()?)
 }
 
-fn assets_in(first: &Path, store: &Store, c: &Config, root: &Path) -> Result<PathBuf> {
+pub fn assets_in(first: &Path, store: &Store, c: &Config, root: &Path) -> Result<PathBuf> {
     acquire_leased_gguf_assets_sidecar(first, root, |temp| {
         if !write_embedded_gpt2_tokenizer(&store.metadata, temp)? {
             return Err(Error::from_reason(

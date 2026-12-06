@@ -9,7 +9,7 @@
 
 pub(crate) mod common;
 pub(crate) mod cuda;
-pub(crate) mod metal;
+pub mod metal;
 
 #[cfg(test)]
 mod metal_tests;
@@ -17,7 +17,7 @@ mod metal_tests;
 mod tests;
 
 pub(crate) use common::*;
-pub(crate) use cuda::*;
+pub use cuda::*;
 #[allow(unused_imports)]
 pub(crate) use metal::GdnVerifyBatchOutputs;
 

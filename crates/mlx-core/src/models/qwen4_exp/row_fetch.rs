@@ -14,9 +14,9 @@ use std::thread::JoinHandle;
 use crate::utils::gguf_read::ReadAt;
 
 /// `(tensor name, row)`.
-pub(super) type Key = (String, usize);
+pub type Key = (String, usize);
 
-pub(super) struct Job {
+pub struct Job {
     pub key: Key,
     pub file: Arc<File>,
     /// Optional checkpoint path so Windows worker threads can open per-thread
@@ -60,7 +60,7 @@ struct Shared {
     done_cv: Condvar,
 }
 
-pub(super) struct Fetcher {
+pub struct Fetcher {
     shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
     /// Rows queued, being read by a worker, or being read by the taker:
@@ -125,7 +125,7 @@ fn read_worker(
 }
 
 impl Fetcher {
-    pub(super) fn new(workers: usize, pending: Arc<AtomicUsize>) -> std::io::Result<Self> {
+    pub fn new(workers: usize, pending: Arc<AtomicUsize>) -> std::io::Result<Self> {
         Self::start(workers, pending, |builder, body| builder.spawn(body))
     }
 
@@ -133,7 +133,7 @@ impl Fetcher {
     /// `Drop` stops and joins the workers already running. Handles held in a
     /// bare `Vec` would be detached by the `?`, parked on the condvar with
     /// `stop` false for the life of the process.
-    fn start(
+    pub fn start(
         workers: usize,
         pending: Arc<AtomicUsize>,
         mut spawn: impl FnMut(
@@ -173,7 +173,7 @@ impl Fetcher {
 
     /// Queue `jobs` behind whatever is still pending, in order; a key that is
     /// already queued, running or ready is not queued again.
-    pub(super) fn request(&self, jobs: Vec<Job>) {
+    pub fn request(&self, jobs: Vec<Job>) {
         let mut state = self
             .shared
             .state
@@ -206,7 +206,7 @@ impl Fetcher {
 
     /// The bytes of a requested row and whether the model thread had to
     /// read or wait for them; `None` when the row was never requested.
-    pub(super) fn take(&self, key: &Key) -> Option<(std::io::Result<Vec<u8>>, bool)> {
+    pub fn take(&self, key: &Key) -> Option<(std::io::Result<Vec<u8>>, bool)> {
         let mut state = self
             .shared
             .state
@@ -242,7 +242,7 @@ impl Fetcher {
     /// ready rows are drained in one lock; when workers exist, remaining keys
     /// are registered in `state.batch` so workers deposit completions directly
     /// in O(1) and signal `done_cv` once when the entire batch lands.
-    pub(super) fn take_many(&self, keys: &[Key]) -> Vec<Option<(std::io::Result<Vec<u8>>, bool)>> {
+    pub fn take_many(&self, keys: &[Key]) -> Vec<Option<(std::io::Result<Vec<u8>>, bool)>> {
         let mut out: Vec<Option<(std::io::Result<Vec<u8>>, bool)>> =
             (0..keys.len()).map(|_| None).collect();
         let mut stolen: Vec<(usize, Job)> = Vec::new();
@@ -331,8 +331,8 @@ impl Fetcher {
     }
 
     /// Block until no job is queued or running (needs at least one worker).
-    #[cfg(test)]
-    pub(super) fn wait_idle(&self) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn wait_idle(&self) {
         let mut state = self
             .shared
             .state
@@ -353,7 +353,7 @@ impl Fetcher {
 impl Fetcher {
     /// Stop the reader threads and keep every queued and ready row: a row
     /// requested after this is read on the model thread, late.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn pause(&mut self) {
         self.stop_workers();
     }

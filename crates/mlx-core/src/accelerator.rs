@@ -63,7 +63,7 @@ pub fn get_runtime_capabilities() -> RuntimeCapabilities {
 
 /// Static GPU backend compiled into and detected on this host (constant per process).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HostGpuBackend {
+pub enum HostGpuBackend {
     Metal,
     Cuda,
     None,
@@ -80,7 +80,7 @@ pub(crate) enum ActiveBackend {
 /// Static device capabilities cached once lazily on first query.
 #[derive(Debug, Clone, Copy)]
 #[allow(dead_code)]
-pub(crate) struct BackendCaps {
+pub struct BackendCaps {
     pub host_gpu: HostGpuBackend,
     pub total_device_bytes: u64,
     pub is_unified_memory: bool,
@@ -159,7 +159,7 @@ fn probe_caps() -> BackendCaps {
 
 /// Cached static host capabilities (probed lazily once per process).
 #[inline]
-pub(crate) fn caps() -> &'static BackendCaps {
+pub fn caps() -> &'static BackendCaps {
     CAPS.get_or_init(probe_caps)
 }
 
@@ -211,25 +211,25 @@ pub(crate) fn active_backend() -> ActiveBackend {
 
 /// Whether Metal is available on this host (constant per process).
 #[inline]
-pub(crate) fn host_has_metal() -> bool {
+pub fn host_has_metal() -> bool {
     caps().host_gpu == HostGpuBackend::Metal
 }
 
 /// Whether CUDA is compiled in and has at least one visible GPU (constant per process).
 #[inline]
-pub(crate) fn host_has_cuda() -> bool {
+pub fn host_has_cuda() -> bool {
     caps().host_gpu == HostGpuBackend::Cuda
 }
 
 /// Whether Metal GPU kernels may run right now (Metal host AND active device is GPU).
 #[inline]
-pub(crate) fn metal_ops_available() -> bool {
+pub fn metal_ops_available() -> bool {
     active_backend() == ActiveBackend::MetalGpu
 }
 
 /// Whether mlx-node CUDA kernels may run right now (CUDA host AND active device is GPU).
 #[inline]
-pub(crate) fn cuda_ops_available() -> bool {
+pub fn cuda_ops_available() -> bool {
     active_backend() == ActiveBackend::CudaGpu
 }
 
@@ -243,7 +243,7 @@ pub(crate) fn cuda_sym8_available() -> bool {
 /// Whether async eval overlap across streams is safe (Metal only; MLX-CUDA segfaults
 /// in `cu::AtomicEvent::wait` on cross-stream async eval).
 #[inline]
-pub(crate) fn supports_async_overlap() -> bool {
+pub fn supports_async_overlap() -> bool {
     host_has_metal()
 }
 

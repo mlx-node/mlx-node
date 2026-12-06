@@ -58,7 +58,7 @@ fn dense_sym_nax_worthwhile(n: i64, rows: i64) -> bool {
 }
 
 impl Weight {
-    pub(in crate::models::qwen4_exp) fn with_cached_qlinear(mut self) -> Self {
+    pub fn with_cached_qlinear(mut self) -> Self {
         let cache_on_metal = crate::accelerator::host_has_metal() && self.mode != "affine";
         if (crate::accelerator::host_has_cuda() || cache_on_metal)
             && !self.is_tiled64_q8()
@@ -88,10 +88,7 @@ impl Weight {
     /// `col_m2`), which share identical K-split partitioning and per-row FP32
     /// reduction order so every output row matches single-row `M = 1`
     /// `Weight::linear` bit-for-bit.
-    pub(in crate::models::qwen4_exp) fn tiled64_col_exact_rows(
-        &self,
-        x: &MxArray,
-    ) -> Result<MxArray> {
+    pub fn tiled64_col_exact_rows(&self, x: &MxArray) -> Result<MxArray> {
         let rows = x.shape_at(1)?;
         if !crate::accelerator::cuda_ops_available()
             && x.dtype()? == DType::BFloat16
@@ -204,7 +201,7 @@ impl Weight {
         }
     }
 
-    pub(in crate::models::qwen4_exp) fn bf16_matrix(&self) -> Result<Option<&MxArray>> {
+    pub fn bf16_matrix(&self) -> Result<Option<&MxArray>> {
         if self.scales.is_some() {
             return Ok(None);
         }
@@ -236,7 +233,7 @@ impl Weight {
         Ok(None)
     }
 
-    pub(in crate::models::qwen4_exp) fn linear_int8_quantized(
+    pub fn linear_int8_quantized(
         &self,
         q: &QuantizedPrefillInput,
         aux: Option<&MxArray>,
@@ -325,7 +322,7 @@ impl Weight {
         }
     }
 
-    pub(in crate::models::qwen4_exp) fn mixer_act(&self, x: &MxArray) -> Result<Option<MxArray>> {
+    pub fn mixer_act(&self, x: &MxArray) -> Result<Option<MxArray>> {
         if !crate::accelerator::cuda_ops_available()
             && crate::engine::persistence::compiled_forward_backend_available()
             && x.dtype()? == DType::BFloat16
@@ -380,11 +377,7 @@ impl Weight {
         crate::kernels::qwen4::metal::prefill_mixer_act(x, &self.values, scales, biases)
     }
 
-    pub(in crate::models::qwen4_exp) fn hyper_up(
-        &self,
-        x: &MxArray,
-        normed: &MxArray,
-    ) -> Result<Option<MxArray>> {
+    pub fn hyper_up(&self, x: &MxArray, normed: &MxArray) -> Result<Option<MxArray>> {
         if !crate::accelerator::cuda_ops_available()
             && crate::engine::persistence::compiled_forward_backend_available()
             && x.dtype()? == DType::BFloat16
@@ -751,7 +744,7 @@ impl Store {
             return Err(err(format!("Projection shape mismatch: {name}")));
         }
         let count = x.size()? as i64 / width;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let dense_row_calls = std::cell::Cell::new(0u64);
         let project = |w: &Weight| -> Result<MxArray> {
             if !vectors || count == 1 {
@@ -769,7 +762,7 @@ impl Store {
                 for start in (0..count).step_by(step as usize) {
                     let rows = window.slice_axis(1, start, (start + step).min(count))?;
                     parts.push(w.tiled64_col_exact_rows(&rows)?);
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-hooks"))]
                     dense_row_calls.set(dense_row_calls.get() + 1);
                 }
                 return MxArray::concatenate_many(parts.iter().collect(), Some(1))?
@@ -783,7 +776,7 @@ impl Store {
                     None if parts.is_empty() => break,
                     None => return Err(err("Qwen4 row kernel refused part of a vector window")),
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 dense_row_calls.set(dense_row_calls.get() + 1);
             }
             if !parts.is_empty() {
@@ -850,7 +843,7 @@ impl Store {
                 MxArray::concatenate_many(outputs.iter().collect(), Some(-1))
             }
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if vectors {
             self.vector_windows.push((count, dense_row_calls.get()));
         }
@@ -861,11 +854,7 @@ impl Store {
     /// `linear` applied to row `j` alone: an admitted Q8 bank streams once
     /// through the row-batched kernel, every other weight runs its single-row
     /// projection per row.
-    pub(in crate::models::qwen4_exp) fn linear_rows(
-        &mut self,
-        name: &str,
-        x: &MxArray,
-    ) -> Result<MxArray> {
+    pub fn linear_rows(&mut self, name: &str, x: &MxArray) -> Result<MxArray> {
         let count = x.shape_at(1)?;
         if count == 1 {
             return self.linear(name, x);
@@ -877,7 +866,7 @@ impl Store {
             return Err(err(format!("Projection shape mismatch: {name}")));
         }
         let chunk = (MAX_READ_BYTES as usize / (width * 4)).clamp(1, 4096);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let single_rows = std::cell::Cell::new(0u64);
         let project = |w: &Weight| -> Result<MxArray> {
             if !crate::accelerator::cuda_ops_available()
@@ -954,7 +943,7 @@ impl Store {
             {
                 return w.linear(x);
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             single_rows.set(single_rows.get() + count as u64);
             let parts = (0..count)
                 .map(|j| w.linear(&x.slice_axis(1, j, j + 1)?))
@@ -975,7 +964,7 @@ impl Store {
                 MxArray::concatenate_many(outputs.iter().collect(), Some(-1))?
             }
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             self.single_row_projections += single_rows.get();
         }
@@ -985,7 +974,7 @@ impl Store {
     /// `linear_pair` for a `[1, R, K]` window: the paired bank prepared by
     /// single-row decoding streams once, otherwise each projection runs
     /// through `linear_rows`.
-    pub(in crate::models::qwen4_exp) fn linear_pair_rows(
+    pub fn linear_pair_rows(
         &mut self,
         x: &MxArray,
         first: &str,
@@ -1090,7 +1079,7 @@ impl Store {
     /// 3-way fused Splash Tiled64 Q8_0 projection for QSA `attn_q` + `attn_k` +
     /// `attn_v` (`[N_q + N_k + N_v, H]`), falling back cleanly to
     /// `linear_rows(first)` + `linear_pair_rows(second, third)` when ineligible.
-    pub(in crate::models::qwen4_exp) fn linear_triple_rows(
+    pub fn linear_triple_rows(
         &mut self,
         x: &MxArray,
         first: &str,

@@ -53,7 +53,7 @@ struct StreamingHooks<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TurnKind {
+pub enum TurnKind {
     Start,
     Continue,
 }
@@ -65,7 +65,7 @@ pub(crate) enum TurnKind {
 /// proof, media validation, parameter resolution, and [`TurnPlan`] selection
 /// here prevents a scheduler-specific prompt dialect from drifting away from
 /// the byte-compatible solo path.
-pub(crate) struct AdmittedPagedTurn {
+pub struct AdmittedPagedTurn {
     pub tokenizer: Arc<crate::tokenizer::Qwen3Tokenizer>,
     pub eos_id: u32,
     /// The turn's close of thinking (`ChatBackend::think_end_for_turn`).
@@ -109,7 +109,7 @@ pub(crate) struct AdmittedPagedTurn {
 /// cleared on every exit. Reply contract: a cancelled turn REJECTS with
 /// the exact string `"chat session cancelled"` — see
 /// [`sync_turn_reply`].
-pub(crate) fn session_start<B: ChatBackend>(
+pub fn session_start<B: ChatBackend>(
     backend: &mut B,
     messages: Vec<ChatMessage>,
     config: ChatConfig,
@@ -144,7 +144,7 @@ pub(crate) fn session_start<B: ChatBackend>(
 /// live cache, the core preserves the committed token IDs and appends only
 /// the template-authored remainder; otherwise it resets and safely replays the
 /// full prompt.
-pub(crate) fn session_continue<B: ChatBackend>(
+pub fn session_continue<B: ChatBackend>(
     backend: &mut B,
     messages: Vec<ChatMessage>,
     config: ChatConfig,
@@ -1009,7 +1009,7 @@ fn render_live_continuation<B: ChatBackend>(
 /// `streaming` is the turn's sink fact, carried into [`TurnRequest`] so the
 /// planner and the scheduler's lane gate answer "will this turn speculate?"
 /// from the same inputs.
-pub(crate) fn admit_paged_turn<B: ChatBackend>(
+pub fn admit_paged_turn<B: ChatBackend>(
     backend: &mut B,
     messages: Vec<ChatMessage>,
     config: ChatConfig,

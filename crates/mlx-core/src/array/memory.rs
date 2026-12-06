@@ -30,19 +30,19 @@ impl std::error::Error for SetCacheLimitError {}
 // cross-test locking. Let `engine::decode`'s cache-cadence test assert on
 // WHICH of the two the FLAT `DecodeStep::maintain_cache` default actually
 // invokes, without adding a mockable trait seam to the FFI layer.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// Incremented once per [`synchronize`] call.
-    pub(crate) static TEST_SYNCHRONIZE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub static TEST_SYNCHRONIZE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Incremented once per [`clear_cache`] call.
-    pub(crate) static TEST_CLEAR_CACHE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub static TEST_CLEAR_CACHE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Clear the MLX memory cache to prevent memory pressure buildup
 /// Should be called periodically during long-running operations
 /// Internal Rust-only function - memory management is handled automatically by the trainer
 pub fn clear_cache() {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     TEST_CLEAR_CACHE_CALLS.with(|c| c.set(c.get() + 1));
     unsafe {
         sys::mlx_clear_cache();
@@ -100,7 +100,7 @@ pub(crate) fn free_released_sources() {
 /// Synchronize GPU — block until all pending GPU work completes
 #[cfg_attr(test, track_caller)]
 pub fn synchronize() {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     TEST_SYNCHRONIZE_CALLS.with(|c| c.set(c.get() + 1));
     #[cfg(test)]
     let watch = super::data::host_waits::begin_always("synchronize");
@@ -132,9 +132,9 @@ pub fn synchronize_and_clear_cache() {
 /// succeeded must inspect this result.
 #[cfg_attr(test, track_caller)]
 pub fn synchronize_checked(context: &str) -> napi::Result<()> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     TEST_SYNCHRONIZE_CALLS.with(|c| c.set(c.get() + 1));
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     super::data::arm_native_failure_at(context);
     #[cfg(test)]
     let watch = super::data::host_waits::begin_always("synchronize_checked");
@@ -158,7 +158,7 @@ pub fn synchronize_checked(context: &str) -> napi::Result<()> {
 /// (Splash `NativeRuntime::executionFailed`).
 #[cfg_attr(test, track_caller)]
 pub(crate) fn synchronize_and_clear_cache_checked(context: &str) -> napi::Result<()> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     super::data::arm_native_failure_at(context);
     #[cfg(test)]
     let watch = super::data::host_waits::begin_always("synchronize_and_clear_cache_checked");
@@ -480,7 +480,7 @@ pub fn get_cache_memory() -> f64 {
 }
 
 /// [`get_cache_memory`] in bytes.
-pub(crate) fn cache_memory_bytes() -> u64 {
+pub fn cache_memory_bytes() -> u64 {
     let mut v: u64 = 0;
     let rc = unsafe { sys::mlx_get_cache_memory(&mut v) };
     if rc != 0 { 0 } else { v }

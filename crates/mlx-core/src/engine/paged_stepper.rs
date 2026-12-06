@@ -40,7 +40,7 @@ use crate::engine::paged_epilogue::FinalTokenPolicy;
 /// contract each family picked; the variants port the historical
 /// `eval_step` bodies verbatim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EvalPolicy {
+pub enum EvalPolicy {
     /// `MxArray::async_eval_arrays(&[next_token])` — sampled token only;
     /// the logits stay lazy.
     AsyncToken,
@@ -90,7 +90,7 @@ impl EvalPolicy {
 /// The implementor is the family's per-turn paged decode state (the
 /// `&mut *Inner` borrow plus any instrumentation fields) — the same
 /// struct that used to implement [`DecodeStep`] by hand.
-pub(crate) trait PagedStepModel {
+pub trait PagedStepModel {
     /// The eval policy [`PagedStepModel::eval_step`]'s default dispatches
     /// on. Required — the sync-vs-async choice is a measured per-family
     /// perf contract, never an accident.
@@ -194,7 +194,7 @@ pub(crate) trait PagedStepModel {
 /// instrumentation state) and supplies the shared stepper machinery; the
 /// family's `PagedBackend::PagedDecode` GAT aliases
 /// `PagedStepper<FamilyPagedDecode<'a>>`.
-pub(crate) struct PagedStepper<M: PagedStepModel>(pub M);
+pub struct PagedStepper<M: PagedStepModel>(pub M);
 
 impl<M: PagedStepModel> DecodeStep for PagedStepper<M> {
     /// Off the hot path — the engine drives `forward_with_token` (the

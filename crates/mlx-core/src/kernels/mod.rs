@@ -9,10 +9,10 @@
 
 pub(crate) mod attention;
 pub(crate) mod dflash2;
-pub(crate) mod gdn;
+pub mod gdn;
 pub mod hy4;
 pub mod inkling2;
 pub(crate) mod kv;
-pub(crate) mod linear;
-pub(crate) mod qwen4;
+pub mod linear;
+pub mod qwen4;
 pub mod sym8;

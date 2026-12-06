@@ -131,7 +131,7 @@ impl GgufTensorType {
     /// ones. The K-quant sizes are `block_q4_K` / `block_q5_K` / `block_q6_K`
     /// from `crates/mlx-core/vendor/ggml/ggml_kquant_ref.h:41-73`, which the
     /// vendored C static-asserts against ggml's own structs.
-    pub(crate) fn type_size(&self) -> usize {
+    pub fn type_size(&self) -> usize {
         match self {
             Self::F32 => 4,
             Self::F16 | Self::BF16 => 2,
@@ -182,7 +182,7 @@ impl GgufTensorType {
     /// through to 1 would take the non-quantized branch, oversize its tensor by
     /// a factor of `block_size`, and shift every later tensor offset in the file
     /// with no error raised anywhere.
-    pub(crate) fn block_size(&self) -> usize {
+    pub fn block_size(&self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
             Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::MXFP4 => 32,
@@ -800,7 +800,7 @@ fn parse_gguf_metadata(
 }
 
 /// [`parse_gguf`] over an already opened reader (e.g. an `F_NOCACHE` file).
-pub(crate) fn parse_gguf_reader(mut reader: impl Read + Seek) -> Result<GgufFile> {
+pub fn parse_gguf_reader(mut reader: impl Read + Seek) -> Result<GgufFile> {
     let (version, tensor_count, metadata) = parse_gguf_metadata(&mut reader)?;
     // Splash `GgufFile::parse`: a power of two of at most 64 KiB.
     let alignment = match metadata.get("general.alignment") {
@@ -6392,7 +6392,7 @@ const GPT4O_PRE_TOKENIZER: &str = r##"{"type":"Sequence","pretokenizers":[{"type
 
 /// The HF `tokenizer.json` of a GGUF-embedded GPT-2 BPE vocabulary, or `None`
 /// when the GGUF carries none.
-pub(crate) fn embedded_gpt2_tokenizer_json(
+pub fn embedded_gpt2_tokenizer_json(
     metadata: &HashMap<String, GgufMetaValue>,
 ) -> Result<Option<serde_json::Value>> {
     let Some(GgufMetaValue::String(model)) = metadata.get("tokenizer.ggml.model") else {
@@ -7250,7 +7250,7 @@ fn qwen35_native_asset_digest(parent: &Path) -> Result<String> {
 }
 
 /// Fingerprint a canonical source path and its metadata without reading weight payloads.
-pub(crate) fn source_file_identity_digest(input_path: &Path, metadata: &fs::Metadata) -> String {
+pub fn source_file_identity_digest(input_path: &Path, metadata: &fs::Metadata) -> String {
     let mut hasher = Sha256::new();
     let path = input_path.as_os_str().as_encoded_bytes();
     hasher.update((path.len() as u64).to_le_bytes());
@@ -7336,12 +7336,12 @@ fn native_gguf_entry_is_current(
 /// fresher than this may belong to a concurrent load on another machine's
 /// clock or a writer that has not published its marker yet.
 const NATIVE_GGUF_SWEEP_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
-pub(crate) const NATIVE_GGUF_ASSETS_PREFIX: &str = ".mlx-qwen4-assets-v4-";
+pub const NATIVE_GGUF_ASSETS_PREFIX: &str = ".mlx-qwen4-assets-v4-";
 
 /// `.mlx-qwen4-assets-v4-{identity}`: the identity hashes the prefix with the
 /// source identity, so a `-live-` dir an older sidecar version left under a
 /// reused pid never matches this version's name.
-pub(crate) fn native_gguf_assets_dir_name(source_identity: &str) -> String {
+pub fn native_gguf_assets_dir_name(source_identity: &str) -> String {
     let identity: String = Sha256::digest(format!("{NATIVE_GGUF_ASSETS_PREFIX}{source_identity}"))
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -7796,7 +7796,7 @@ static POST_LEASE_SWEEP_PAUSE: std::sync::Mutex<
 /// Release ONE reference on `dir`'s lease: the entry — and its shared
 /// flock — drops only when the last reference goes, so a failed recheck
 /// after a racing second lease cannot unpin the dir under that model.
-pub(crate) fn native_gguf_unlease_in_use(dir: &Path) {
+pub fn native_gguf_unlease_in_use(dir: &Path) {
     let mut registry = native_gguf_in_use_sidecars()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
@@ -7869,14 +7869,14 @@ pub(crate) fn native_gguf_lease_in_use(root: &Path, dir: &Path, key: Option<&str
 const ASSETS_LOCK_RETRIES: u32 = 40;
 const ASSETS_LOCK_RETRY_SLEEP: std::time::Duration = std::time::Duration::from_millis(50);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static TEST_SIDECAR_RETRY_BUDGET: std::cell::Cell<Option<(u32, std::time::Duration)>> =
         const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
-pub(crate) fn with_test_sidecar_retry_budget<T>(
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_test_sidecar_retry_budget<T>(
     retries: u32,
     sleep: std::time::Duration,
     f: impl FnOnce() -> T,
@@ -7893,7 +7893,7 @@ pub(crate) fn with_test_sidecar_retry_budget<T>(
 }
 
 fn sidecar_retry_budget() -> (u32, std::time::Duration) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(budget) = TEST_SIDECAR_RETRY_BUDGET.with(std::cell::Cell::get) {
         return budget;
     }
@@ -8210,7 +8210,7 @@ fn native_gguf_stamp_mtime(path: &Path) {
 /// one on BSD, where a second fd in the same process can acquire a lock
 /// already held. `assets_in` takes this mutex before its sidecar flock; the
 /// sweep try-locks it and skips its pass on contention.
-pub(crate) fn native_gguf_sidecar_mutex() -> &'static std::sync::Mutex<()> {
+pub fn native_gguf_sidecar_mutex() -> &'static std::sync::Mutex<()> {
     static MUTEX: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
     MUTEX.get_or_init(|| std::sync::Mutex::new(()))
 }
@@ -8396,7 +8396,7 @@ where
 /// `native_gguf_sidecar_mutex` (its whole hit-check → publish section) the
 /// sweep skips entirely — deleting nothing while a sidecar path may be in
 /// flight beats blocking on a possibly multi-second sidecar build.
-pub(crate) fn sweep_native_gguf_cache(cache_root: &Path, current_key: &str) {
+pub fn sweep_native_gguf_cache(cache_root: &Path, current_key: &str) {
     let _sidecar_guard = match native_gguf_sidecar_mutex().try_lock() {
         Ok(guard) => guard,
         // A sidecar load/publish is in flight: this pass is expendable.
@@ -10479,8 +10479,8 @@ fn native_gguf_marker_text(
 
 /// Serialize sweep and sidecar tests whose try-lock and skip outcomes are
 /// timing-dependent. Shared with `models::qwen4_exp::gguf` sidecar tests.
-#[cfg(test)]
-pub(crate) fn sweep_env_lock() -> &'static std::sync::Mutex<()> {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn sweep_env_lock() -> &'static std::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }

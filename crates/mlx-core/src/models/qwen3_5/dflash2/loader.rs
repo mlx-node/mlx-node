@@ -374,7 +374,7 @@ pub(super) fn validate_tensor_inventory(
 }
 
 /// The validated `config.json` of the DFlash2 checkpoint directory `path`.
-pub(crate) fn read_dflash2_config(path: &Path) -> Result<DFlash2Config> {
+pub fn read_dflash2_config(path: &Path) -> Result<DFlash2Config> {
     if !path.is_dir() {
         return Err(Error::from_reason(format!(
             "DFlash2 path is not a directory: {}",
@@ -391,7 +391,7 @@ pub(crate) fn read_dflash2_config(path: &Path) -> Result<DFlash2Config> {
 }
 
 /// Bytes of the DFlash2 checkpoint file in `path`, before it loads.
-pub(crate) fn dflash2_file_bytes(path: &Path) -> Result<u64> {
+pub fn dflash2_file_bytes(path: &Path) -> Result<u64> {
     let tensor_path = resolve_safetensors(path)?;
     let mut bytes = fs::metadata(&tensor_path)
         .map(|metadata| metadata.len())
@@ -411,7 +411,7 @@ pub(crate) fn dflash2_file_bytes(path: &Path) -> Result<u64> {
     Ok(bytes)
 }
 
-pub(crate) fn load_dflash2(path: &Path) -> Result<(DFlash2Model, u64)> {
+pub fn load_dflash2(path: &Path) -> Result<(DFlash2Model, u64)> {
     let config = read_dflash2_config(path)?;
     let execution_policy = DraftExecutionPolicy::default_for_config(&config);
     let tensor_path = resolve_safetensors(path)?;

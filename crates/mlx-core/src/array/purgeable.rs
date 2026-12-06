@@ -44,7 +44,7 @@ impl PurgeableState {
 }
 
 /// Bytes held by live arrays whose banks are currently volatile or empty.
-pub(crate) fn reclaimable_purgeable_bytes() -> u64 {
+pub fn reclaimable_purgeable_bytes() -> u64 {
     RECLAIMABLE_PURGEABLE_BYTES.load(Ordering::Acquire)
 }
 

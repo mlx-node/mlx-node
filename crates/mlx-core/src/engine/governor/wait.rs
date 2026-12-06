@@ -13,7 +13,7 @@ pub(crate) const RESOURCE_WAIT_SECONDS: f64 = 30.0;
 pub(crate) const RETRY_BACKOFF_SECONDS: f64 = 0.1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum WaitReason {
+pub enum WaitReason {
     #[default]
     None,
     Memory,
@@ -23,7 +23,7 @@ pub(crate) enum WaitReason {
 
 /// Splash `Engine::ResourceWait`; 0.0 is an unset time.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct ResourceWait {
+pub struct ResourceWait {
     pub reason: WaitReason,
     pub failure: Option<Failure>,
     pub started: Option<f64>,

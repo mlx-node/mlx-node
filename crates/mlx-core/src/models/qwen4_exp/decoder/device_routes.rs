@@ -23,7 +23,7 @@ const HOST_LAYER_COST: u64 = 3;
 /// tokens run on host routes and the window starts empty. The request
 /// keeps its guard across row switches.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(in super::super) struct RouteGuard {
+pub struct RouteGuard {
     costs: [u64; GUARD_WINDOW],
     next: usize,
     sum: u64,
@@ -32,7 +32,7 @@ pub(in super::super) struct RouteGuard {
 
 impl RouteGuard {
     /// True when this decode token runs on host routes; counts it.
-    pub(in super::super) fn host_token(&mut self) -> bool {
+    pub fn host_token(&mut self) -> bool {
         if self.host_tokens == 0 {
             return false;
         }
@@ -41,7 +41,7 @@ impl RouteGuard {
     }
 
     /// Adds the cost of a device-route token; true when the guard trips.
-    pub(in super::super) fn record(&mut self, cost: u64) -> bool {
+    pub fn record(&mut self, cost: u64) -> bool {
         self.sum = self.sum - self.costs[self.next] + cost;
         self.costs[self.next] = cost;
         self.next = (self.next + 1) % GUARD_WINDOW;
@@ -70,7 +70,7 @@ pub(super) enum DecodeHead {
 
 /// Device-route execution mode for the active forward pass.
 #[derive(Default)]
-pub(super) enum DeviceRouteMode {
+pub enum DeviceRouteMode {
     /// Host-routed execution.
     #[default]
     Off,
@@ -127,7 +127,7 @@ impl DeviceRouteMode {
 }
 
 impl Decoder {
-    pub(in super::super) fn deferred_state_submission(&self) -> bool {
+    pub fn deferred_state_submission(&self) -> bool {
         self.device_routes.is_active()
     }
 
@@ -311,7 +311,7 @@ impl Decoder {
                 crate::array::synchronize();
                 return Err(err);
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             self.tentative_commits.push(windows.len());
             return Ok(output);
         }
@@ -345,7 +345,7 @@ impl Decoder {
         outputs.extend(streams.iter());
         let hit = self.commit_tentative(&outputs, &routes);
         self.group_streams = streams;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         self.tentative_commits.push(windows.len());
         if hit? {
             return Ok(output);
@@ -404,7 +404,7 @@ impl Decoder {
         self.weights.commit_device_route_entries(&entries)
     }
 
-    pub(in super::super) fn replay_device_prefill(
+    pub fn replay_device_prefill(
         &mut self,
         base: DecoderState,
         tokens: &[u32],
@@ -440,7 +440,7 @@ impl Decoder {
         }
     }
 
-    pub(super) fn decode_should_submit(&self, completed_layers: usize) -> bool {
+    pub fn decode_should_submit(&self, completed_layers: usize) -> bool {
         // On CUDA direct decode: submit Layer 0 immediately so GPU overlaps
         // with Layer 1's 16 PLE rows, then Layer 23 (2 mid-flushes + final
         // logits flush = 3 commits total, staying well below MAX_ACTIVE_TASKS=10).
@@ -515,7 +515,7 @@ impl Decoder {
                 selected,
                 "Qwen4 tentative decode lost its route tape",
             )?;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             {
                 self.fused_shared_layers += 1;
             }
@@ -633,7 +633,7 @@ impl Decoder {
         token: u32,
         head: DecodeHead,
     ) -> Result<MxArray> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.route_mode_pin == Some(RouteMode::Host) {
             return self.ordinary_token(token, head);
         }
@@ -808,7 +808,7 @@ impl Decoder {
                 .ok_or_else(|| Error::from_reason("Qwen4 device replay lost its layer inputs"))?;
             self.restart_from(base, from)?;
             rerun += built;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             {
                 self.device_rerun_peak = self.device_rerun_peak.max(rerun);
             }
@@ -836,7 +836,7 @@ impl Decoder {
             && let Some((layer, entry)) = routes.get(*polled)
         {
             let Some(ids) = entry.ready_ids()? else {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 self.unready_polls.set(self.unready_polls.get() + 1);
                 break;
             };
@@ -846,7 +846,7 @@ impl Decoder {
             }
             *polled += 1;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             self.early_stops += u64::from(missed);
         }
@@ -856,7 +856,7 @@ impl Decoder {
     /// The route entries a group submit reads, by the test pin: `older`
     /// (the live rule), or every entry submitted so far, as in flight or
     /// after the GPU completed them.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn pinned_poll(&self, older: usize, submitted: usize) -> usize {
         match self.after_group_submit {
             None | Some(GroupPoll::Never | GroupPoll::Older) => older,
@@ -977,7 +977,7 @@ impl Decoder {
             late: Vec::new(),
             inputs,
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         self.route_tapes.push(
             pass.entries(top)
                 .iter()
@@ -1000,7 +1000,7 @@ impl Decoder {
     ) -> Result<bool> {
         let experts = self.config.num_experts;
         let top = self.config.num_experts_per_tok;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let mut loaded: Vec<(usize, Vec<u32>)> = Vec::new();
         let mut later = Vec::new();
         for &(layer, ids) in entries.iter().filter(|(layer, _)| *layer >= from) {
@@ -1014,7 +1014,7 @@ impl Decoder {
             {
                 return Ok(false);
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             loaded.push((layer, ids.to_vec()));
         }
         if !late.is_empty() {
@@ -1032,7 +1032,7 @@ impl Decoder {
             if self.weights.first_unmapped(&[(layer, &ids)]).is_none() {
                 continue;
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             let ids = if self.wrong_hints {
                 (0..experts as u32)
                     .filter(|e| !ids.contains(e))
@@ -1045,10 +1045,10 @@ impl Decoder {
             let _held = self
                 .weights
                 .preload_expert_slots(layer, experts, top, &ids)?;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             loaded.push((layer, ids));
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         for (layer, ids) in loaded {
             let mapped = self.weights.first_unmapped(&[(layer, &ids)]).is_none();
             self.preload_checks.push((layer, mapped));
@@ -1086,8 +1086,8 @@ impl Decoder {
     /// on host routes. Layers before `from` keep what the passes wrote;
     /// layers `from..` get `base`'s caches back and run again on
     /// `inputs[from]`, the stream the last pass fed layer `from`.
-    #[cfg(test)]
-    pub(in super::super) fn replay_from_layer(
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn replay_from_layer(
         &mut self,
         base: &DecoderState,
         from: usize,

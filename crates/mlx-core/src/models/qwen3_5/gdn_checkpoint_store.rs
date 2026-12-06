@@ -234,7 +234,7 @@ pub(crate) fn prune_gdn_checkpoints<T: GdnCheckpointLineage>(
 }
 
 /// Compute every allocator-compatible block hash through `prefix_len`.
-pub(crate) fn compute_paged_prefix_block_hashes(
+pub fn compute_paged_prefix_block_hashes(
     tokens: &[u32],
     prefix_len: u32,
     block_size: u32,

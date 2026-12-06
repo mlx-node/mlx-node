@@ -53,7 +53,7 @@ pub(crate) const SLOT_BYTES: usize = 64 << 20;
 pub(crate) const SLOTS: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Band {
+pub struct Band {
     pub tensor: usize,
     pub row0: usize,
     pub rows: usize,
@@ -215,7 +215,7 @@ pub(crate) fn plan_reads(
 
 /// One positional read into a batch's buffer at `buf_off`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BatchRead {
+pub struct BatchRead {
     pub file_off: u64,
     pub len: usize,
     pub buf_off: usize,
@@ -224,7 +224,7 @@ pub(crate) struct BatchRead {
 /// Reads that land in one staging buffer of `len` bytes, and the bands they
 /// hold (`src_off` is the band's offset in that buffer).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Batch {
+pub struct Batch {
     pub len: usize,
     pub reads: Vec<BatchRead>,
     pub bands: Vec<Band>,
@@ -332,7 +332,7 @@ pub(crate) fn plan_ranges(spans: &[Span], file_len: u64, batch_bytes: usize) -> 
     Ok(batches)
 }
 
-pub(crate) trait ReadAt: Send + Sync {
+pub trait ReadAt: Send + Sync {
     fn read_exact_at(&self, buf: &mut [u8], off: u64) -> std::io::Result<()>;
 }
 
@@ -453,7 +453,7 @@ struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     stop: AtomicBool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     submitted: std::sync::atomic::AtomicU64,
 }
 
@@ -559,7 +559,7 @@ impl ReaderPool {
         Ok(pool)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn threads(&self) -> usize {
         self.workers.len()
     }
@@ -614,7 +614,7 @@ impl ReadQueue {
                 state: Mutex::new(State::default()),
                 changed: Condvar::new(),
                 stop: AtomicBool::new(false),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 submitted: std::sync::atomic::AtomicU64::new(0),
             }),
             path: path.to_path_buf(),
@@ -623,7 +623,7 @@ impl ReadQueue {
     }
 
     /// Bytes every `submit` so far queued for reading.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn submitted_bytes(&self) -> u64 {
         self.shared.submitted.load(Ordering::Relaxed)
     }
@@ -642,7 +642,7 @@ impl ReadQueue {
             entry.skipped = true;
             return;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         self.shared
             .submitted
             .fetch_add(dst_len as u64, Ordering::Relaxed);

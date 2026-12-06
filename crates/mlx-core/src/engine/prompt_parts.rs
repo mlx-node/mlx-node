@@ -76,7 +76,7 @@ impl MessageTally {
 
 /// A render's count, before the turn reports its prompt size.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PendingPromptParts {
+pub struct PendingPromptParts {
     roles: Vec<PromptRole>,
     tallies: Vec<MessageTally>,
     /// Messages whose pictures the model may expand after the render.

@@ -61,7 +61,7 @@ fn peek_carried_hc_prologue_arrays(normed: &MxArray) -> Vec<MxArray> {
 }
 
 impl Decoder {
-    pub(super) fn carried_hc_prologue_arrays(normed: &MxArray) -> Vec<MxArray> {
+    pub fn carried_hc_prologue_arrays(normed: &MxArray) -> Vec<MxArray> {
         peek_carried_hc_prologue_arrays(normed)
     }
     fn down_bank_supports_prefill_int8(
@@ -304,7 +304,7 @@ impl Decoder {
         Activations::sigmoid(&w.div_scalar(hc_count as f64)?)?.mul_scalar(2.0)
     }
 
-    pub(super) fn hyper_with_norm(
+    pub fn hyper_with_norm(
         &mut self,
         x: &MxArray,
         hf: &str,
@@ -625,7 +625,7 @@ impl Decoder {
 
     // Normalized results stay on the forward's call stack, with no
     // cache/frontier state to restore after a device-route replay.
-    pub(super) fn inject_for_mlp(
+    pub fn inject_for_mlp(
         &mut self,
         x: &MxArray,
         branch: &MxArray,
@@ -761,7 +761,7 @@ impl Decoder {
     /// `hyper_with_norm` over a `[1, R, 4H]` verify window. The admitted
     /// mixer banks stream once through the row-batched kernels; any other
     /// configuration runs the single-row mixer per row.
-    pub(super) fn hyper_rows(
+    pub fn hyper_rows(
         &mut self,
         x: &MxArray,
         hf: &str,

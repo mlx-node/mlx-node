@@ -12,16 +12,16 @@ use napi::bindgen_prelude::*;
 
 /// Quantized rows: `keys` / `values` int8 `[B, H, N, 256]`, `key_scales` /
 /// `value_scales` float32 `[B, H, N]`.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[derive(Clone)]
-pub(crate) struct Int8KvRows {
+pub struct Int8KvRows {
     pub keys: MxArray,
     pub values: MxArray,
     pub key_scales: MxArray,
     pub value_scales: MxArray,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 fn quantize_with(
     x: &MxArray,
     entry: unsafe extern "C-unwind" fn(
@@ -48,7 +48,7 @@ fn quantize_with(
 }
 
 /// BF16 rows `[B, H, N, 256]` -> `(int8 rows, fp32 scales [B, H, N])`.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) fn quantize_kv_rows(x: &MxArray) -> Result<(MxArray, MxArray)> {
     quantize_with(x, sys::mlx_kv_int8_quantize_rows, "quantize_kv_rows")
 }
@@ -72,7 +72,7 @@ pub fn dequantize_kv_rows(q: &MxArray, s: &MxArray) -> Result<MxArray> {
     MxArray::from_handle(handle, "dequantize_kv_rows")
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl Int8KvRows {
     /// Quantize a BF16 `(keys, values)` pair.
     pub fn quantize(keys: &MxArray, values: &MxArray) -> Result<Self> {

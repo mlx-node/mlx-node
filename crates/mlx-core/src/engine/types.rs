@@ -364,7 +364,8 @@ pub struct ChatStreamChunk {
 pub struct ChatStreamHandle {
     pub(crate) cancelled: Arc<AtomicBool>,
     pub(crate) stop: Arc<AtomicBool>,
-    pub(crate) progress: Arc<crate::engine::progress::TurnProgress>,
+    #[napi(skip)]
+    pub progress: Arc<crate::engine::progress::TurnProgress>,
 }
 
 #[napi]

@@ -108,7 +108,7 @@ impl WaitTime {
 }
 
 #[derive(Debug)]
-pub(crate) struct TurnProgress {
+pub struct TurnProgress {
     created: Instant,
     phase: AtomicU8,
     slot_reason: AtomicU8,
@@ -141,7 +141,7 @@ impl Default for TurnProgress {
 }
 
 impl TurnProgress {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             created: Instant::now(),
             phase: AtomicU8::new(PHASE_QUEUED),
@@ -338,7 +338,7 @@ impl TurnProgress {
         self.phase.store(PHASE_DONE, Ordering::Release);
     }
 
-    pub(crate) fn snapshot(&self) -> ChatStreamProgress {
+    pub fn snapshot(&self) -> ChatStreamProgress {
         let phase = self.phase.load(Ordering::Acquire);
         let slot_reason = (phase == PHASE_SLOT
             && self.slot_reason.load(Ordering::Acquire) == SLOT_REASON_EXCLUSIVE)

@@ -46,7 +46,7 @@ impl KvPoolHandle {
 
 /// What a tick of the state tier does (Splash `Engine::tick`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Tick {
+pub enum Tick {
     /// Landings only: no page read, no MLX eval (every allocation, every
     /// point a prefill reached).
     Poll,
@@ -60,7 +60,7 @@ pub(crate) enum Tick {
 
 /// Opaque model-owned state tier with the states it holds, set aside while a
 /// load's warm-up runs.
-pub(crate) struct HeldTier(Box<dyn Any>);
+pub struct HeldTier(Box<dyn Any>);
 
 impl HeldTier {
     pub(crate) fn new<T: 'static>(value: T) -> Self {
@@ -299,7 +299,7 @@ pub(crate) fn lineage_of<S>(entry: &Entry<S>) -> Lineage<'_> {
 }
 
 /// Chain keys of `lineage`'s whole `block_size`-token blocks in `group`.
-pub(crate) fn lineage_keys(
+pub fn lineage_keys(
     group: ColdGroup,
     fingerprint: ColdCacheFingerprint,
     lineage: Lineage<'_>,

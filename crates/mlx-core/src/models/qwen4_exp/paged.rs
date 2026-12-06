@@ -40,7 +40,7 @@ pub fn create(
 }
 
 /// A pool of `initial` blocks that grows to `max`, for fixtures.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub fn create_with_blocks(
     config: &super::config::Config,
     initial: u32,
@@ -52,7 +52,7 @@ pub fn create_with_blocks(
 
 /// A fixture's pool of four sequences of its trained window (at most
 /// 32,768 tokens) within 1 GiB, at that size from the start.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub fn create_fixture(config: &super::config::Config) -> Result<PagedKVCacheAdapter> {
     let (_, bytes_per_block) = pool_block(config)?;
     let count = ((1u64 << 30) / bytes_per_block.max(1))
@@ -177,7 +177,7 @@ pub(super) fn synchronize_gpu_streams() {
 /// aborted request can never write into recycled pages later — and drain both
 /// `Stream::generation()` and `Stream::default(DeviceType::Gpu)` before
 /// releasing pages back to the pool.
-pub(super) fn drain_paged_writes_before_release(adapter: &mut PagedKVCacheAdapter) {
+pub fn drain_paged_writes_before_release(adapter: &mut PagedKVCacheAdapter) {
     Stream::generation().synchronize();
     Stream::default(DeviceType::Gpu).synchronize();
     if let Some(base) = BASE_GPU_STREAM.with(std::cell::Cell::get) {
@@ -196,7 +196,7 @@ pub(super) fn drain_paged_writes_before_release(adapter: &mut PagedKVCacheAdapte
 /// request, never below `floor` (the tokens recorded before this pass): a
 /// layer-major group records all its windows first and writes each window at
 /// its own base.
-pub(super) fn write_rows(
+pub fn write_rows(
     adapter: &mut PagedKVCacheAdapter,
     layer: u32,
     keys: &MxArray,
@@ -485,7 +485,7 @@ impl Inner {
     /// Whether `seq` is currently associated with an image-bearing turn or live
     /// media row (including Shape 1 live continuations and Shape 2 scheduled
     /// cached-image turns).
-    pub(super) fn seq_has_media(&self, seq: SeqId) -> bool {
+    pub fn seq_has_media(&self, seq: SeqId) -> bool {
         self.media_specs.contains_key(&seq)
             || self
                 .prefix_states
@@ -1265,7 +1265,7 @@ impl Inner {
     /// Whether `entry` is still genuinely durable on SSD (its state object,
     /// full KV block chain, and any required draft segments all remain indexed
     /// on the cold tier). Pure in-memory index check, zero disk I/O.
-    pub(super) fn entry_durable_intact(
+    pub fn entry_durable_intact(
         &self,
         entry: &crate::disk_tier::store::Entry<prefix_state::Cell>,
     ) -> bool {
@@ -1512,7 +1512,7 @@ impl Inner {
     /// deferred until `prime_prefix_state`/`prefill` so rejected commands
     /// (invalid media, unknown-owner continuations, cancelled turns) never
     /// destroy an unrelated live session.
-    pub(super) fn activate_exclusive_seq(&mut self, seq: SeqId) -> Result<()> {
+    pub fn activate_exclusive_seq(&mut self, seq: SeqId) -> Result<()> {
         if !self.has_scheduled_recurrent(seq)
             && self.rows.len() + usize::from(self.active_seq.is_some()) >= self.scheduler_capacity()
             && self.evictable_idle_victim(seq).is_none()
@@ -1527,7 +1527,7 @@ impl Inner {
     /// Evict least-recently-used idle rows (`id != keep_seq && !open_turns`)
     /// until `rows + active_seq` fits within `scheduler_capacity()`, preserving
     /// their published prefix states and history-only scheduler owner records.
-    pub(super) fn evict_excess_idle_rows(&mut self, keep_seq: SeqId) -> Result<()> {
+    pub fn evict_excess_idle_rows(&mut self, keep_seq: SeqId) -> Result<()> {
         let cap = self.scheduler_capacity();
         while self.rows.len() + usize::from(self.active_seq.is_some()) > cap {
             let Some(victim) = self.evictable_idle_victim(keep_seq) else {
@@ -1546,8 +1546,8 @@ impl Inner {
 
     /// Exact projected `state_room` after evicting `excluded` idle rows
     /// (without mutating `self.rows`, `self.mtp`, or `self.draft`).
-    pub(super) fn projected_state_room_excluding(&self, excluded: &[SeqId]) -> u64 {
-        #[cfg(test)]
+    pub fn projected_state_room_excluding(&self, excluded: &[SeqId]) -> u64 {
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(room) = self.prefix_states.room_override {
             return room;
         }
@@ -1583,7 +1583,7 @@ impl Inner {
     /// `state_room()`. Pre-checks attainability across ALL eligible idle peers
     /// before selecting any victim so an unattainable capture never evicts a
     /// single peer row. Mutates nothing.
-    pub(super) fn plan_state_room_victims(
+    pub fn plan_state_room_victims(
         &self,
         keep_seq: SeqId,
         need: u64,
@@ -1600,7 +1600,7 @@ impl Inner {
         if !self.in_chat_barrier {
             return None;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.prefix_states.room_override.is_some() {
             return None;
         }
@@ -1723,7 +1723,7 @@ impl Inner {
         }
     }
 
-    pub(super) fn take_active_state(&mut self, seq: SeqId) -> super::decoder::DecoderState {
+    pub fn take_active_state(&mut self, seq: SeqId) -> super::decoder::DecoderState {
         self.active_seq = None;
         if let super::SavedHistory::DecoderPrefix(len) = self.saved_history {
             let clamped = len.min(self.decoder.history.len());
@@ -1869,7 +1869,7 @@ impl Inner {
     fn close_prefix_turn_with_final(&mut self, seq: SeqId, final_id: Option<EntryId>) {
         let expedite = final_id.filter(|_| {
             self.design_b_bf16_enabled()
-                || (!cfg!(test)
+                || (!cfg!(any(test, feature = "test-hooks"))
                     && !crate::accelerator::host_has_metal()
                     && crate::accelerator::cuda_ops_available()
                     && super::cuda_qwen4_fast_enabled())
@@ -1891,7 +1891,7 @@ impl Inner {
     /// Non-blocking SSD landing poll used on live CUDA fast mode while a turn
     /// is actively streaming so `PrefixDisk::pass` never injects mid-decode
     /// GPU `synchronize()` + D2H stalls.
-    pub(super) fn poll_disk_landings(&mut self) -> bool {
+    pub fn poll_disk_landings(&mut self) -> bool {
         let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut()) else {
             return false;
         };
@@ -1910,7 +1910,7 @@ impl Inner {
 
     /// After a decode step and on every drive pass: the disk's landings,
     /// and at most every few steps its due states and block copies.
-    pub(super) fn top_up_disk(&mut self) -> bool {
+    pub fn top_up_disk(&mut self) -> bool {
         let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut()) else {
             return false;
         };
@@ -1919,8 +1919,8 @@ impl Inner {
     }
 
     /// The disk's pass now, without its interval.
-    #[cfg(test)]
-    pub(super) fn step_disk_now(&mut self) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn step_disk_now(&mut self) {
         if let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut()) {
             disk.step_now(&mut self.prefix_states.store, adapter);
         }
@@ -1928,8 +1928,8 @@ impl Inner {
 
     /// Writes the waiting states newest first and drains the copies, until
     /// `deadline`.
-    #[cfg(test)]
-    pub(super) fn flush_disk(&mut self, deadline: std::time::Instant) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn flush_disk(&mut self, deadline: std::time::Instant) {
         if let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut()) {
             disk.flush_points(&mut self.prefix_states.store, adapter, deadline);
         }
@@ -1945,7 +1945,7 @@ impl Inner {
     /// Flash Next). Metal, `MLX_QWEN4_CUDA_FAST=0`, pre-Ampere, non-BF16, and
     /// non-paged/non-direct paths keep the conservative
     /// `DRAFT_VERIFY_ROWS * row_state_bytes` charge.
-    pub(super) fn draft_verify_snapshot_bytes(&self) -> u64 {
+    pub fn draft_verify_snapshot_bytes(&self) -> u64 {
         if !crate::accelerator::host_has_metal()
             && super::cuda_paged_qsa_sm_supported()
             && super::cuda_qwen4_fast_enabled()
@@ -1986,7 +1986,7 @@ impl Inner {
     /// - positive cell growth (`cell_net > 0`) passes when
     ///   `host.available() >= CUDA_LIVE_MIN_FREE` and
     ///   `host.available() + cache_bytes >= floor + host_net`.
-    pub(super) fn state_fits_live_for_store(
+    pub fn state_fits_live_for_store(
         &self,
         active_need: u64,
         host_net: u64,
@@ -2213,8 +2213,8 @@ impl Inner {
     }
 
     /// What stored states may hold now (see [`super::memory::state_room`]).
-    pub(super) fn state_room(&self) -> u64 {
-        #[cfg(test)]
+    pub fn state_room(&self) -> u64 {
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(room) = self.prefix_states.room_override {
             return room;
         }
@@ -2481,7 +2481,7 @@ impl Inner {
     /// Enabled on direct BF16 paged CUDA (`!host_has_metal() && cuda_ops_available()`)
     /// when native MTP is off (`!self.has_mtp`). Metal paths keep `pass_keys`
     /// and prefill-only state publication 100% unchanged.
-    pub(super) fn design_b_bf16_enabled(&self) -> bool {
+    pub fn design_b_bf16_enabled(&self) -> bool {
         !crate::accelerator::host_has_metal()
             && crate::accelerator::cuda_ops_available()
             && self.decoder.paged.is_some()
@@ -2539,7 +2539,7 @@ impl Inner {
     /// Drop `seq`'s rolling decode tracker and retire any unpromoted rolling
     /// `StateClass::Checkpoint` without touching published prefill / `BP1` /
     /// `BP2` anchors.
-    pub(super) fn discard_bf16_decode_checkpoint(&mut self, seq: SeqId) {
+    pub fn discard_bf16_decode_checkpoint(&mut self, seq: SeqId) {
         if let Some(track) = self.prefix_states.decode_tracks.remove(&seq)
             && let Some((cp_id, cp_pub, _)) = track.checkpoint
         {
@@ -2733,7 +2733,7 @@ impl Inner {
     /// by 4x, while tests and turn-close exact captures keep `BLOCK_ROWS = 32`.
     #[inline]
     pub(super) fn bf16_decode_checkpoint_stride() -> usize {
-        if !cfg!(test) && !crate::accelerator::host_has_metal() {
+        if !cfg!(any(test, feature = "test-hooks")) && !crate::accelerator::host_has_metal() {
             4 * prefix_state::BLOCK_ROWS
         } else {
             prefix_state::BLOCK_ROWS
@@ -2744,7 +2744,7 @@ impl Inner {
     /// Design B `Cell` (`decoder.cell`, `cell_from_tree_prefix`, or
     /// `cell_from_prepared_commit`). Accounts for any existing rolling
     /// checkpoint still held live while the new cell is allocated.
-    pub(super) fn preflight_bf16_decode_checkpoint(&mut self, seq: SeqId, depth: usize) -> bool {
+    pub fn preflight_bf16_decode_checkpoint(&mut self, seq: SeqId, depth: usize) -> bool {
         use crate::models::qwen3_5::dflash2_state::store::lineage_bytes;
         if !self.design_b_bf16_enabled()
             || depth == 0
@@ -2854,7 +2854,7 @@ impl Inner {
     /// Fast O(1) decode-step hook: if `seq` is currently right on a rolling
     /// checkpoint boundary deeper than its previous rolling decode checkpoint,
     /// capture a standalone `Cell` and store it as `StateClass::Checkpoint`.
-    pub(super) fn maybe_capture_bf16_decode_checkpoint(&mut self, seq: SeqId) {
+    pub fn maybe_capture_bf16_decode_checkpoint(&mut self, seq: SeqId) {
         self.maybe_capture_bf16_decode_checkpoint_with_stride(
             seq,
             Self::bf16_decode_checkpoint_stride(),
@@ -3312,7 +3312,7 @@ impl Inner {
 
     /// The model's wired lease: the store's budget and the plan's dynamic
     /// budget, which holds the pool, the rows' state and the transient.
-    pub(super) fn wired_bytes(&self) -> usize {
+    pub fn wired_bytes(&self) -> usize {
         self.decoder
             .weights
             .cache_budget()
@@ -4317,7 +4317,7 @@ impl HybridSchedulerBackend for Inner {
         &mut self,
         _tick: crate::models::qwen3_5::dflash2_state::disk::Tick,
     ) -> bool {
-        if !cfg!(test)
+        if !cfg!(any(test, feature = "test-hooks"))
             && !crate::accelerator::host_has_metal()
             && super::cuda_qwen4_fast_enabled()
             && (!self.open_turns.is_empty() || self.exclusive_turn)
@@ -4697,33 +4697,34 @@ struct CachedBatchBlockTable {
 /// every token/wave within a page) avoid rebuilding and copying the same page
 /// table on every call.
 #[derive(Default)]
-pub(super) struct GatherBlockTableCache {
+pub struct GatherBlockTableCache {
     entries: std::collections::HashMap<u64, CachedBlockTable>,
     batch: Option<CachedBatchBlockTable>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     builds: u64,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     batch_builds: u64,
 }
 
 impl GatherBlockTableCache {
-    pub(super) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.entries.clear();
         self.batch = None;
     }
 
-    #[cfg(test)]
-    pub(super) fn builds(&self) -> u64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn builds(&self) -> u64 {
         self.builds
     }
 
-    #[cfg(test)]
-    pub(super) fn batch_builds(&self) -> u64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn batch_builds(&self) -> u64 {
         self.batch_builds
     }
 
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
         self.entries.len()
     }
 
@@ -4771,7 +4772,7 @@ impl GatherBlockTableCache {
                     blocks_2d: None,
                 },
             );
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             {
                 self.builds += 1;
             }
@@ -4831,7 +4832,7 @@ impl GatherBlockTableCache {
     /// Return cached `-1`-padded `[L, max_pages]` Int32 block table for
     /// multi-lane `WaveQsaLayout`: O(L) zero-alloc on full hit, refreshes only
     /// dirty lanes' host slices on partial hit, and packs `[L, max_pages]` once.
-    pub(super) fn get_or_build_batch(
+    pub fn get_or_build_batch(
         &mut self,
         tables: &[(&mlx_paged_attn::SequenceBlockTable, usize)],
         block_size: usize,
@@ -4900,7 +4901,7 @@ impl GatherBlockTableCache {
             max_pages: packed_max_pages,
             blocks_2d: blocks_2d.clone(),
         });
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             self.batch_builds += 1;
         }
@@ -4911,8 +4912,8 @@ impl GatherBlockTableCache {
 /// Sparse logical indices stay on GPU. One gather combines prior pages and
 /// the uncommitted current chunk without a CPU readback or split/concatenation.
 /// Int8 pool rows come back as BF16 values (`dequantize_kv_rows` bits).
-#[cfg(test)]
-pub(super) fn gather_window(
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn gather_window(
     adapter: &PagedKVCacheAdapter,
     layer: u32,
     tokens: &MxArray,

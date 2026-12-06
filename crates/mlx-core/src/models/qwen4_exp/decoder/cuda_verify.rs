@@ -6,7 +6,7 @@ impl Decoder {
     /// avoids building `R` full `DecoderState`s, submits asynchronously, and
     /// returns lazy `[R, vocab]` logits + a lightweight [`DeferredVerifyTicket`]
     /// so `accept` evaluates logits + argmax in a single GPU sync.
-    pub(in super::super) fn verify_chunk_deferred(
+    pub fn verify_chunk_deferred(
         &mut self,
         tokens: &[u32],
     ) -> Result<(MxArray, DeferredVerifyTicket)> {
@@ -96,7 +96,7 @@ impl Decoder {
     /// rolls back `history`, non-GDN caches, and 2D `[3, 10240]` GDN conv
     /// state (when `keep < total_written`), and arms `cuda_pending_gdn[i]` so
     /// the next cycle folds the `keep` accepted GDN rows in-register.
-    pub(in super::super) fn commit_deferred_verify(
+    pub fn commit_deferred_verify(
         &mut self,
         mut ticket: DeferredVerifyTicket,
         keep: usize,
@@ -178,7 +178,7 @@ impl Decoder {
     ///
     /// Returns lazy `[T, vocab]` logits + [`TreeVerifyTicket`] submitted
     /// asynchronously in one CUDA wave so `argmax` drains in a single GPU sync.
-    pub(in super::super) fn verify_tree_deferred(
+    pub fn verify_tree_deferred(
         &mut self,
         tree: &crate::models::qwen3_5::verify_tree::VerifyTree,
         views: &crate::models::qwen3_5::verify_tree::TreeDeviceViews,
@@ -471,7 +471,7 @@ impl Decoder {
     ///   `cuda_pending_gdn[i]` with shared `prev_indices` (`None` when contiguous!)
     /// - Trims (zero-copy) or compacts (`kv_compact_rows`) 12L QSA flat KV and updates
     ///   `index_keys` & `index_tail` along the accepted branch.
-    pub(in super::super) fn commit_tree_deferred(
+    pub fn commit_tree_deferred(
         &mut self,
         mut ticket: TreeVerifyTicket,
         accepted_nodes: &[usize],
@@ -941,7 +941,7 @@ impl Decoder {
     /// Abort an uncommitted [`TreeVerifyTicket`] without destroying settled
     /// pre-tree recurrent state: restores `cache.conv` (and `flat_kv_rows` on
     /// flat KV) and rolls back speculative tokens from the paged adapter.
-    pub(in super::super) fn abort_tree_deferred(&mut self, mut ticket: TreeVerifyTicket) {
+    pub fn abort_tree_deferred(&mut self, mut ticket: TreeVerifyTicket) {
         crate::array::synchronize();
         let _ = self.take_hidden_taps();
         for i in 0..self.caches.len() {

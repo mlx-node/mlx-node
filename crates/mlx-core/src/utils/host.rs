@@ -1,5 +1,5 @@
 #[cfg(target_os = "macos")]
-pub(crate) fn physical_memory() -> Option<u64> {
+pub fn physical_memory() -> Option<u64> {
     let mut bytes = 0u64;
     let mut size = std::mem::size_of_val(&bytes);
     // SAFETY: `hw.memsize` is a u64 and `size` holds its byte length.

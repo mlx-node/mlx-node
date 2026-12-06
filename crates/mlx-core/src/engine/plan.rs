@@ -17,7 +17,7 @@
 
 /// Media kinds a loaded model (or speculative decoder) accepts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct MediaCapabilities {
+pub struct MediaCapabilities {
     pub images: bool,
     pub audio: bool,
 }
@@ -75,7 +75,7 @@ impl MediaCapabilities {
 /// loaded"). It must never be treated as actual media capability by cache or
 /// speculative-decoder admission.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct MediaPlan {
+pub struct MediaPlan {
     pub available: MediaCapabilities,
     pub backend_validated: MediaCapabilities,
 }
@@ -110,7 +110,7 @@ impl MediaPlan {
 
 /// Raw media carried by one turn.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct MediaInputs<'a> {
+pub struct MediaInputs<'a> {
     pub images: &'a [Vec<u8>],
     pub audio: &'a [Vec<u8>],
 }
@@ -133,14 +133,14 @@ impl MediaInputs<'_> {
 /// This applies only to attention layers represented by the model's paged
 /// adapter. Hybrid recurrent/sliding/conv state may coexist with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PagedAttentionPlan {
+pub struct PagedAttentionPlan {
     /// Whether a live paged request can serve a raw session delta.
     pub supports_delta: bool,
 }
 
 /// Speculative implementation attached to a loaded target model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SpeculativeKind {
+pub enum SpeculativeKind {
     /// In-checkpoint multi-token-prediction head.
     NativeMtp,
     /// Separately loaded assistant/draft checkpoint.
@@ -153,7 +153,7 @@ pub(crate) enum SpeculativeKind {
 /// admission gate, so de-barriering speculation is a one-property flip
 /// rather than a per-gate hunt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SpeculativeLane {
+pub enum SpeculativeLane {
     /// Whole-turn exclusive execution through the ordered command lane.
     Barrier,
     /// Admission into the continuous-batching scheduler alongside plain
@@ -167,7 +167,7 @@ pub(crate) enum SpeculativeLane {
 /// that only coincidentally share the `+ 1` anchor arithmetic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
-pub(crate) enum SpeculativeDraftWidth {
+pub enum SpeculativeDraftWidth {
     /// Native MTP chain depth `D` — `D` chained head steps per cycle.
     Depth(usize),
     /// External draft-model block size `L` — one drafted block per cycle
@@ -178,7 +178,7 @@ pub(crate) enum SpeculativeDraftWidth {
 
 /// Load-time admission policy for a speculative decoder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SpeculativePlan {
+pub struct SpeculativePlan {
     pub kind: SpeculativeKind,
     /// Media supplied on this turn that the proposer can consume.
     pub supported_input_media: MediaCapabilities,
@@ -274,7 +274,7 @@ impl SpeculativePlan {
 ///
 /// Data-only by design: no engine coupling to family types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ExecutionPlan {
+pub struct ExecutionPlan {
     pub media: MediaPlan,
     pub paged_attention: Option<PagedAttentionPlan>,
     pub speculative: Option<SpeculativePlan>,
@@ -290,7 +290,7 @@ impl ExecutionPlan {
 
 /// Request facts used to resolve a [`TurnPlan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct TurnRequest {
+pub struct TurnRequest {
     pub is_delta: bool,
     /// Media bytes carried by the current turn.
     pub input_media: MediaCapabilities,
@@ -306,7 +306,7 @@ pub(crate) struct TurnRequest {
 
 /// Decoder selected for one turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DecoderPlan {
+pub enum DecoderPlan {
     Autoregressive,
     Speculative(SpeculativeKind),
 }
@@ -314,7 +314,7 @@ pub(crate) enum DecoderPlan {
 /// Compact request-time plan consumed by the session boundary and specialized
 /// whole-turn handlers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct TurnPlan {
+pub struct TurnPlan {
     pub is_delta: bool,
     pub input_media: MediaCapabilities,
     pub context_media: MediaCapabilities,
@@ -324,7 +324,7 @@ pub(crate) struct TurnPlan {
 
 /// Engine handler selected from the composable turn dimensions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TurnPath {
+pub enum TurnPath {
     Generic,
     Paged,
     Speculative,

@@ -25,17 +25,17 @@ use crate::utils::gguf::{
 };
 use crate::utils::gguf_read::ReadAt;
 
-pub(super) mod expert_slots;
-mod linear;
-mod lookup;
-pub(super) mod residency;
+pub mod expert_slots;
+pub mod linear;
+pub mod lookup;
+pub mod residency;
 #[cfg(test)]
 mod tests;
 
 use lookup::{RawRowEntry, WindowBank};
 
 pub const CACHE_BYTES: u64 = 8 << 30;
-pub(super) const MAX_READ_BYTES: u64 = 64 << 20;
+pub const MAX_READ_BYTES: u64 = 64 << 20;
 const MAX_HEADER_BYTES: u64 = 16 << 20;
 
 /// Decoded-row LRU and reader-thread counters, shared with `residencyInfo()`.
@@ -79,27 +79,27 @@ impl LookupStats {
     }
 }
 
-pub(super) fn err(e: impl std::fmt::Display) -> Error {
+pub fn err(e: impl std::fmt::Display) -> Error {
     Error::from_reason(e.to_string())
 }
 
 #[derive(Clone)]
-enum Encoding {
+pub enum Encoding {
     Safe(String),
     Gguf(GgufTensorType),
 }
 #[derive(Clone)]
 pub struct Tensor {
-    path: PathBuf,
+    pub path: PathBuf,
     pub shape: Vec<usize>,
-    offset: u64,
-    bytes: u64,
-    encoding: Encoding,
+    pub offset: u64,
+    pub bytes: u64,
+    pub encoding: Encoding,
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl Tensor {
     /// A safetensors descriptor of `shape` in `dtype` with no payload.
-    pub(super) fn safe_descriptor(shape: Vec<usize>, dtype: &str, bytes: u64) -> Self {
+    pub fn safe_descriptor(shape: Vec<usize>, dtype: &str, bytes: u64) -> Self {
         Self {
             path: PathBuf::new(),
             shape,
@@ -110,7 +110,7 @@ impl Tensor {
     }
 
     /// A GGUF descriptor of `shape` in `ty` with no payload.
-    pub(super) fn gguf_descriptor(shape: Vec<usize>, ty: GgufTensorType) -> Self {
+    pub fn gguf_descriptor(shape: Vec<usize>, ty: GgufTensorType) -> Self {
         Self {
             path: PathBuf::new(),
             shape,
@@ -156,10 +156,10 @@ impl Tensor {
             .ok_or_else(|| err("Invalid or overflowing SSD tensor dimensions"))?;
         Ok(elements / width)
     }
-    fn row_bytes(&self) -> Result<u64> {
+    pub fn row_bytes(&self) -> Result<u64> {
         Ok(self.bytes / self.rows()? as u64)
     }
-    fn range(&self, start: usize, rows: usize) -> Result<(u64, u64)> {
+    pub fn range(&self, start: usize, rows: usize) -> Result<(u64, u64)> {
         let total_rows = self.rows()?;
         if rows == 0 || start.checked_add(rows).is_none_or(|end| end > total_rows) {
             return Err(err("SSD tensor row range is outside the descriptor"));
@@ -187,19 +187,19 @@ impl Tensor {
 /// per-file alignment required by uncached reads. Auxiliary checkpoints are
 /// deliberately not part of this set.
 #[derive(Clone)]
-struct DirectGgufShard {
+pub struct DirectGgufShard {
     path: PathBuf,
     identity: String,
-    len: u64,
-    base: u64,
+    pub len: u64,
+    pub base: u64,
 }
 
 /// The main GGUF shard set whose identities guard direct expert fills.
 #[derive(Clone)]
-pub(super) struct DirectGgufSource {
-    shards: Vec<DirectGgufShard>,
+pub struct DirectGgufSource {
+    pub shards: Vec<DirectGgufShard>,
     identity: String,
-    len: u64,
+    pub len: u64,
 }
 
 impl DirectGgufSource {
@@ -222,7 +222,7 @@ impl DirectGgufSource {
             .collect()
     }
 
-    fn new(paths: &[PathBuf]) -> Result<Self> {
+    pub fn new(paths: &[PathBuf]) -> Result<Self> {
         if paths.is_empty() {
             return Err(err("Qwen4 direct GGUF source has no shards"));
         }
@@ -270,7 +270,7 @@ impl DirectGgufSource {
         self.shards.iter().any(|shard| shard.path == path)
     }
 
-    fn open_files(&self) -> Result<Vec<File>> {
+    pub fn open_files(&self) -> Result<Vec<File>> {
         self.shards
             .iter()
             .map(|shard| {
@@ -364,13 +364,13 @@ impl DirectGgufSource {
 
 /// Positional reads over the aligned logical shard address space. A window
 /// may cross a shard boundary; only the virtual alignment gap is synthesized.
-pub(super) struct DirectGgufReader<'a> {
+pub struct DirectGgufReader<'a> {
     source: &'a DirectGgufSource,
     files: &'a [&'a File],
 }
 
 impl<'a> DirectGgufReader<'a> {
-    pub(super) fn new(source: &'a DirectGgufSource, files: &'a [&'a File]) -> Result<Self> {
+    pub fn new(source: &'a DirectGgufSource, files: &'a [&'a File]) -> Result<Self> {
         if files.len() != source.shards.len() {
             return Err(err("Qwen4 direct GGUF shard set is incomplete"));
         }
@@ -495,7 +495,7 @@ pub(in super::super) const TILED64_Q8_MODE: &str = "tiled64_q8";
 
 /// Borrowed view of a Splash Tiled64 Q8_0 resident dense projection bank.
 #[derive(Clone, Copy)]
-pub(in crate::models::qwen4_exp) struct Tiled64Q8View<'a> {
+pub struct Tiled64Q8View<'a> {
     pub plane0: &'a MxArray,
     pub meta: &'a MxArray,
     pub n: usize,
@@ -509,29 +509,29 @@ pub struct Weight {
     // other activation dtypes and include both allocations in residency bytes.
     // For `mode == TILED64_Q8_MODE`, stores the 4-D `[N/64, K/32, 64, 32]` u8
     // `plane0` tensor whose zero-copy `[N, K]` alias lives in `values`.
-    pub(super) dense_bf16: Option<MxArray>,
-    pub(super) scales: Option<MxArray>,
-    pub(super) biases: Option<MxArray>,
-    pub(super) group: i32,
-    pub(super) bits: i32,
-    pub(super) mode: String,
+    pub dense_bf16: Option<MxArray>,
+    pub scales: Option<MxArray>,
+    pub biases: Option<MxArray>,
+    pub group: i32,
+    pub bits: i32,
+    pub mode: String,
     /// True when this affine Q8_0 bank was imported from GGUF `Q8_0` where
     /// every block's bias is strictly `-128 * scale` (enables symmetric INT8
     /// `q8_prefill_cuda` and fused BF16 `hc_up_mix_prefill_cuda`).
-    pub(super) q8_symmetric_128: bool,
+    pub q8_symmetric_128: bool,
     // Persistent CUDA `QuantizedLinear` wrapper so repeated `Weight::linear`
     // calls share `cuda_dense_prefill` across prefill chunks instead of
     // re-allocating a throwaway wrapper on every projection. `None` on Metal/CPU
     // and on non-quantized or 3-D expert banks.
-    pub(super) qlinear: Option<Arc<QuantizedLinear>>,
+    pub qlinear: Option<Arc<QuantizedLinear>>,
 }
 impl Weight {
     #[inline]
-    pub(in crate::models::qwen4_exp) fn is_tiled64_q8(&self) -> bool {
+    pub fn is_tiled64_q8(&self) -> bool {
         self.mode == TILED64_Q8_MODE
     }
 
-    pub(in crate::models::qwen4_exp) fn tiled64_q8(&self) -> Result<Option<Tiled64Q8View<'_>>> {
+    pub fn tiled64_q8(&self) -> Result<Option<Tiled64Q8View<'_>>> {
         if self.mode != TILED64_Q8_MODE {
             return Ok(None);
         }
@@ -578,7 +578,7 @@ impl Weight {
     /// Repack an eligible row-major `q8_symmetric_128` 2-D matrix into in-place
     /// Splash Tiled64 Q8_0, dropping row-major `values`, `scales`, and `biases`.
     /// Returns `self` unchanged if ineligible or if Metal repack declines.
-    pub(in crate::models::qwen4_exp) fn try_into_tiled64(self) -> Result<Self> {
+    pub fn try_into_tiled64(self) -> Result<Self> {
         if !self.q8_symmetric_128
             || self.mode != "affine"
             || self.bits != 8
@@ -729,10 +729,10 @@ impl Weight {
         };
         MxArray::from_handle(a, "SSD row dequantize")
     }
-    pub(super) fn qlinear(&self) -> Option<&QuantizedLinear> {
+    pub fn qlinear(&self) -> Option<&QuantizedLinear> {
         self.qlinear.as_deref()
     }
-    pub(super) fn bytes(&self) -> Result<u64> {
+    pub fn bytes(&self) -> Result<u64> {
         if let Some(t64) = self.tiled64_q8()? {
             // `values` is a zero-copy `[N, K]` alias of `plane0` (`dense_bf16`);
             // count the underlying `plane0` allocation once plus `meta` (`scales`).
@@ -769,7 +769,7 @@ fn array_bytes(a: &MxArray) -> Result<u64> {
 /// because the mapping is strictly read-only and stays live for the lifetime of
 /// its owning `Arc<MappedFile>`.
 #[cfg(unix)]
-pub(super) struct MappedFile {
+pub struct MappedFile {
     ptr: *const u8,
     len: usize,
 }
@@ -797,7 +797,7 @@ fn os_page_size() -> usize {
 
 #[cfg(unix)]
 impl MappedFile {
-    pub(super) fn open(path: &Path) -> std::io::Result<Option<Self>> {
+    pub fn open(path: &Path) -> std::io::Result<Option<Self>> {
         use std::os::unix::io::AsRawFd;
         let file = File::open(path)?;
         let len_u64 = file.metadata()?.len();
@@ -831,13 +831,14 @@ impl MappedFile {
 
     #[inline]
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn len(&self) -> usize {
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
         self.len
     }
 
     /// Borrow `[offset .. offset + len)` if fully within the mapped file.
     #[inline]
-    pub(super) fn slice(&self, offset: u64, len: usize) -> Option<&[u8]> {
+    pub fn slice(&self, offset: u64, len: usize) -> Option<&[u8]> {
         let start = usize::try_from(offset).ok()?;
         let end = start.checked_add(len)?;
         if end > self.len {
@@ -850,7 +851,7 @@ impl MappedFile {
 
     /// Advise the OS kernel that `[offset .. offset + len)` is accessed randomly
     /// (suppressing wasteful sequential readahead on multi-GB PLE hash tables).
-    pub(super) fn advise_random(&self, offset: u64, len: usize) {
+    pub fn advise_random(&self, offset: u64, len: usize) {
         if len == 0 {
             return;
         }
@@ -880,7 +881,7 @@ impl MappedFile {
 
     /// Issue non-blocking page-aligned `MADV_WILLNEED` hints for byte ranges
     /// `[offset .. offset + len)` so SSD page-ins overlap with GPU compute.
-    pub(super) fn advise_willneed(&self, ranges: &[(u64, usize)]) {
+    pub fn advise_willneed(&self, ranges: &[(u64, usize)]) {
         let page = os_page_size();
         let base = self.ptr as usize;
         let mut last_page: Option<(usize, usize)> = None;
@@ -932,36 +933,36 @@ impl Drop for MappedFile {
 }
 
 pub struct Store {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     fixture: bool,
     pub tensors: HashMap<String, Tensor>,
     pub gguf: bool,
     /// Block index of an inline GGUF MTP layer (`blk.{L}.*` + `blk.{L}.nextn.*`),
     /// detected from `qwen4exp.nextn_predict_layers = 1`. Treated as auxiliary
     /// so trunk hot/direct/slot residency never counts it as a main layer.
-    pub(super) inline_mtp_block: Option<usize>,
+    pub inline_mtp_block: Option<usize>,
     /// True when an external DFlash2 draft supersedes this checkpoint's inline
     /// or auxiliary MTP head. `inline_mtp_block` is intentionally preserved so
     /// trunk hot/routed/slot residency still excludes `blk.{L}.*`, while MTP
     /// expert banks and MTP cache allowances are disabled cleanly.
     mtp_disabled: bool,
     pub metadata: HashMap<String, GgufMetaValue>,
-    cache: HashMap<(String, usize, usize), Arc<Weight>>,
-    order: VecDeque<((String, usize, usize), u64)>,
-    recency: HashMap<(String, usize, usize), u64>,
+    pub cache: HashMap<(String, usize, usize), Arc<Weight>>,
+    pub order: VecDeque<((String, usize, usize), u64)>,
+    pub recency: HashMap<(String, usize, usize), u64>,
     clock: u64,
-    protected: HashSet<(String, usize, usize)>,
-    protected_bytes: u64,
-    cache_bytes: u64,
-    cache_limit: u64,
-    pub(super) plan: super::memory::Plan,
-    banks: HashMap<String, Arc<Weight>>,
-    bank_bytes: u64,
-    mtp_banks_declined: bool,
+    pub protected: HashSet<(String, usize, usize)>,
+    pub protected_bytes: u64,
+    pub cache_bytes: u64,
+    pub cache_limit: u64,
+    pub plan: super::memory::Plan,
+    pub banks: HashMap<String, Arc<Weight>>,
+    pub bank_bytes: u64,
+    pub mtp_banks_declined: bool,
     /// Draft-bank bytes the direct plan budgeted beside the dense banks; the
     /// bank admission honours them, the partial path leaves them at zero.
-    draft_bank_budget: u64,
-    paired_banks: HashMap<(String, String), Arc<Weight>>,
+    pub draft_bank_budget: u64,
+    pub paired_banks: HashMap<(String, String), Arc<Weight>>,
     /// Cached reshaped dense arrays for resident banks so `Store::dense()` skips
     /// per-call `slice_rows` + `Arc<Weight>` + `with_cached_qlinear()` + `reshape`.
     dense_cache: HashMap<String, MxArray>,
@@ -969,12 +970,12 @@ pub struct Store {
     /// `per_layer_token_embd`): replaces 16,384 per-row GPU dequant/concat kernels
     /// with ONE batched `import_bytes` + ONE `mlx_dequantize` launch, using O(1)
     /// CLOCK (second-chance) eviction sized to the planned row-cache share.
-    cuda_raw_rows: HashMap<(String, usize), RawRowEntry>,
-    cuda_raw_rows_order: VecDeque<(String, usize)>,
-    cuda_raw_rows_bytes: u64,
+    pub cuda_raw_rows: HashMap<(String, usize), RawRowEntry>,
+    pub cuda_raw_rows_order: VecDeque<(String, usize)>,
+    pub cuda_raw_rows_bytes: u64,
     file_paths: HashMap<PathBuf, Arc<PathBuf>>,
-    slots: HashMap<usize, expert_slots::ExpertSlots>,
-    direct_fill: Option<expert_slots::DirectFill>,
+    pub slots: HashMap<usize, expert_slots::ExpertSlots>,
+    pub direct_fill: Option<expert_slots::DirectFill>,
     direct_fill_remaining: usize,
     direct_error: Option<String>,
     /// This turn admitted a layer-major prefill beside a direct fill.
@@ -982,79 +983,79 @@ pub struct Store {
     /// Experts a preload of the decode token in flight read, per layer: they
     /// counted as misses, so the routes that use them do not count hits.
     preloaded: HashMap<usize, Vec<u32>>,
-    deferred_reduction_layer: Option<usize>,
-    slot_capacity: Option<usize>,
+    pub deferred_reduction_layer: Option<usize>,
+    pub slot_capacity: Option<usize>,
     /// The bank ceiling of partial direct slots: the streamed store's cap
     /// less the slots' staging, or what a refusing host admits.
-    slot_bank_budget: Option<u64>,
+    pub slot_bank_budget: Option<u64>,
     /// The memory plan's store: whole experts or a cap, and the row cache.
-    store_plan: Option<crate::engine::memory_plan::StorePlan>,
+    pub store_plan: Option<crate::engine::memory_plan::StorePlan>,
     /// The memory plan's ceiling; MLX's active bytes stay within it less the
     /// registered KV pools. Unset for a store no plan sized (fixtures).
     active_ceiling: Option<u64>,
-    slot_bytes: u64,
+    pub slot_bytes: u64,
     pub slot_upload_bytes: u64,
     pub slot_hits: u64,
     pub slot_misses: u64,
-    growth_bytes: u64,
+    pub growth_bytes: u64,
     pub bytes_read: u64,
     pub peak_cache_bytes: u64,
-    gguf_source: Option<DirectGgufSource>,
+    pub gguf_source: Option<DirectGgufSource>,
     slot_fill: Option<expert_slots::SlotFill>,
     /// A slot fill whose reads run while the GPU computes the experts that
     /// hold slots; the next slot fill finishes or abandons it.
     pending_fill: Option<expert_slots::PendingFill>,
     /// No slot fill reads ahead of its lease.
-    #[cfg(test)]
-    pub(in super::super) no_fill_ahead: bool,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub no_fill_ahead: bool,
     /// Slot fills take the loop they had before one fill per lease: eight
     /// misses per fill, each through the whole-store fill's reads.
-    #[cfg(test)]
-    pub(in super::super) old_slot_fill: bool,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub old_slot_fill: bool,
     /// The slot fills' batch (and staging buffer) bytes, set before the
     /// first slot fill.
-    #[cfg(test)]
-    pub(in super::super) fill_batch_bytes: Option<usize>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fill_batch_bytes: Option<usize>,
     /// A slot fill fails at this batch, as on a read error.
-    #[cfg(test)]
-    pub(in super::super) fail_fill_batch: Option<usize>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fail_fill_batch: Option<usize>,
     /// Slot fill reader threads started and staging buffers allocated.
-    #[cfg(test)]
-    pub(in super::super) slot_fill_builds: [usize; 2],
-    #[cfg(test)]
-    direct_gguf: bool,
-    #[cfg(test)]
-    pub(in super::super) direct_read_windows: Vec<(u64, usize)>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub slot_fill_builds: [usize; 2],
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub direct_gguf: bool,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub direct_read_windows: Vec<(u64, usize)>,
     /// Per layer of a partial store: the experts its slot leases wanted and
     /// the misses they counted.
-    #[cfg(test)]
-    pub(in super::super) layer_leases: HashMap<usize, (HashSet<u32>, u64)>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub layer_leases: HashMap<usize, (HashSet<u32>, u64)>,
     /// Per (layer, expert) of a partial store: the slot fills that read it.
-    #[cfg(test)]
-    pub(in super::super) expert_fills: HashMap<(usize, u32), u32>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub expert_fills: HashMap<(usize, u32), u32>,
     /// One open descriptor per checkpoint file; row reads `pread` through it.
     files: HashMap<PathBuf, Arc<File>>,
     /// Read-only `mmap` handles for shard file(s) containing demand-fetched PLE
     /// tables (`per_layer_token_embd.weight`) for zero-syscall row gathers.
     #[cfg(unix)]
-    mapped_files: HashMap<PathBuf, Arc<MappedFile>>,
-    rows: Option<Fetcher>,
+    pub mapped_files: HashMap<PathBuf, Arc<MappedFile>>,
+    pub rows: Option<Fetcher>,
     /// Rows the reader threads or the model thread still have to read;
     /// direct expert fills yield while it is above zero.
-    rows_pending: Arc<AtomicUsize>,
-    #[cfg(test)]
-    pub(in super::super) row_readers: bool,
+    pub rows_pending: Arc<AtomicUsize>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub row_readers: bool,
     /// Rows a `linear_rows` window projected one at a time (no row-batched
     /// kernel admitted the weight); a prefill window must never add to it.
-    #[cfg(test)]
-    pub(in super::super) single_row_projections: u64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub single_row_projections: u64,
     /// (vectors, row-kernel calls) of every vector-window projection.
-    #[cfg(test)]
-    pub(in super::super) vector_windows: Vec<(i64, u64)>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub vector_windows: Vec<(i64, u64)>,
     pub lookup: Arc<LookupStats>,
     pub live: Arc<Live>,
-    window_banks: HashMap<u64, WindowBank>,
-    row_bank: HashMap<(String, usize, usize), u64>,
+    pub window_banks: HashMap<u64, WindowBank>,
+    pub row_bank: HashMap<(String, usize, usize), u64>,
     next_window_bank: u64,
 }
 
@@ -1068,7 +1069,7 @@ struct SafeDescriptor {
 impl Store {
     /// The digest of every GGUF shard's path, size and mtime; `None` for a
     /// load that serves no GGUF source.
-    pub(super) fn checkpoint_identity(&self) -> Option<&str> {
+    pub fn checkpoint_identity(&self) -> Option<&str> {
         self.gguf_source
             .as_ref()
             .map(|source| source.identity.as_str())
@@ -1194,10 +1195,10 @@ impl Store {
         })
     }
 
-    fn check_forward_headroom_with(&self, check: impl FnOnce() -> Result<()>) -> Result<()> {
+    pub fn check_forward_headroom_with(&self, check: impl FnOnce() -> Result<()>) -> Result<()> {
         // Only explicitly opened unit fixtures skip the production forward
         // reserve. Payload admission and the growth check in read() remain live.
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.fixture {
             return Ok(());
         }
@@ -1215,13 +1216,13 @@ impl Store {
 
     /// Hold MLX's active bytes within the memory plan's `ceiling` less the
     /// registered KV pools.
-    pub(super) fn set_active_ceiling(&mut self, ceiling: u64) {
+    pub fn set_active_ceiling(&mut self, ceiling: u64) {
         self.active_ceiling = Some(ceiling);
     }
 
     /// The active-memory limit of an SSD read: the plan's ceiling less the
     /// `pool_bytes` registered now.
-    pub(super) fn active_limit(&self, pool_bytes: u64) -> Option<u64> {
+    pub fn active_limit(&self, pool_bytes: u64) -> Option<u64> {
         self.active_ceiling
             .map(|ceiling| ceiling.saturating_sub(pool_bytes))
     }
@@ -1229,8 +1230,8 @@ impl Store {
     /// Tiny synthetic fixtures exercise IO and kernels without reserving the
     /// multi-GiB working allowance required by a production checkpoint. Actual
     /// payload reads still pass the ordinary live admission checks.
-    #[cfg(test)]
-    pub(in super::super) fn open_fixture(path: &Path, root: Option<&Path>) -> Result<Self> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn open_fixture(path: &Path, root: Option<&Path>) -> Result<Self> {
         let root = root.map_or_else(Self::fixture_pack_root, Path::to_path_buf);
         let mut store = Self::open_metadata(path, Some(&root))?;
         store.fixture = true;
@@ -1243,16 +1244,17 @@ impl Store {
     }
 
     /// The fixture under the production forward reserve from here on.
-    #[cfg(test)]
-    pub(in super::super) fn end_fixture_exemption(&mut self) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn end_fixture_exemption(&mut self) {
         self.fixture = false;
     }
 
     /// Independent test clone of an identity-ready direct store: shares the
     /// read-only fixed and expert bank handles while resetting every mutable
     /// cache, counter, reader, and `Live` handle so tests cannot leak state.
-    #[cfg(test)]
-    pub(in super::super) fn clone_direct_for_test(&self) -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[allow(clippy::expect_used)]
+    pub fn clone_direct_for_test(&self) -> Self {
         assert!(
             self.plan.direct
                 && self.direct_fill.is_none()
@@ -1278,8 +1280,8 @@ impl Store {
     /// Independent test clone of a partial/streamed store whose fixed banks are
     /// loaded and whose expert slots are empty, optionally overriding the
     /// partial slot capacity.
-    #[cfg(test)]
-    pub(in super::super) fn clone_partial_for_test(&self, slot_capacity: Option<usize>) -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn clone_partial_for_test(&self, slot_capacity: Option<usize>) -> Self {
         assert!(
             !self.plan.direct
                 && self.direct_fill.is_none()
@@ -1290,7 +1292,7 @@ impl Store {
         self.clone_for_test(HashMap::new(), slot_capacity)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     fn clone_for_test(
         &self,
         slots: HashMap<usize, expert_slots::ExpertSlots>,
@@ -1390,14 +1392,14 @@ impl Store {
     /// `open_metadata`'s `None` resolves the user's real pack cache, whose
     /// sweep deletes idle packs of other builds and processes; a unit test
     /// must never reach it. The root is never created.
-    #[cfg(test)]
-    fn fixture_pack_root() -> PathBuf {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn fixture_pack_root() -> PathBuf {
         std::env::temp_dir().join(format!("mlx-qwen4-fixture-packs-{}", uuid::Uuid::new_v4()))
     }
 
     /// Auxiliary source checkpoints contribute only descriptors, so their
     /// unrelated target tensors must not participate in residency admission.
-    pub(super) fn open_metadata(path: &Path, _root: Option<&Path>) -> Result<Self> {
+    pub fn open_metadata(path: &Path, _root: Option<&Path>) -> Result<Self> {
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut s = Self::open_descriptors(path)?;
         #[cfg(unix)]
@@ -1452,14 +1454,14 @@ impl Store {
     /// without clearing `inline_mtp_block`. Used when DFlash2 takes precedence
     /// over an inline `blk.{L}` or auxiliary MTP head (and toggled back to
     /// `false` if auto-draft fallback drops the draft).
-    pub(in super::super) fn set_mtp_disabled(&mut self, disabled: bool) {
+    pub fn set_mtp_disabled(&mut self, disabled: bool) {
         self.mtp_disabled = disabled;
     }
 
     /// True when every MTP routed-expert bank expected by this checkpoint
     /// (inline `blk.{L}.ffn_*_exps.weight` or auxiliary `mtp.layers.0.mlp.experts.*`)
     /// is installed and resident in `self.banks`.
-    pub(in super::super) fn mtp_banks_ready(&self) -> bool {
+    pub fn mtp_banks_ready(&self) -> bool {
         if self.mtp_disabled {
             return false;
         }
@@ -1471,10 +1473,10 @@ impl Store {
     }
 
     /// The tensors' descriptors and nothing else: no pack sweep, no payload.
-    pub(super) fn open_descriptors(path: &Path) -> Result<Self> {
+    pub fn open_descriptors(path: &Path) -> Result<Self> {
         let cache_limit = CACHE_BYTES;
         let mut s = Self {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             fixture: false,
             tensors: HashMap::new(),
             gguf: path
@@ -1540,34 +1542,34 @@ impl Store {
             gguf_source: None,
             slot_fill: None,
             pending_fill: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             no_fill_ahead: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             old_slot_fill: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             fill_batch_bytes: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             fail_fill_batch: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             slot_fill_builds: [0; 2],
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             direct_gguf: true,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             direct_read_windows: Vec::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             layer_leases: HashMap::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             expert_fills: HashMap::new(),
             files: HashMap::new(),
             #[cfg(unix)]
             mapped_files: HashMap::new(),
             rows: None,
             rows_pending: Arc::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             row_readers: true,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             single_row_projections: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             vector_windows: Vec::new(),
             lookup: Arc::default(),
             live: Arc::default(),
@@ -1585,7 +1587,7 @@ impl Store {
         }
         Ok(s)
     }
-    pub(super) fn cache_budget(&self) -> u64 {
+    pub fn cache_budget(&self) -> u64 {
         self.cache_limit
     }
     fn touch(&mut self, key: (String, usize, usize)) {
@@ -1599,7 +1601,7 @@ impl Store {
                 .retain(|(key, stamp)| self.recency.get(key) == Some(stamp));
         }
     }
-    fn evict_to(&mut self, target: u64) -> Result<()> {
+    pub fn evict_to(&mut self, target: u64) -> Result<()> {
         while self.cache_bytes > target {
             let Some((old, stamp)) = self.order.pop_front() else {
                 return Err(err(
@@ -2029,24 +2031,24 @@ impl Store {
         }
         Ok(())
     }
-    #[cfg(test)]
-    pub(super) fn lru_holds(&self, name: &str) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn lru_holds(&self, name: &str) -> bool {
         self.cache.keys().any(|(n, _, _)| n == name)
     }
-    #[cfg(test)]
-    pub(super) fn cached_bytes(&self) -> u64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn cached_bytes(&self) -> u64 {
         self.cache_bytes
     }
-    #[cfg(test)]
-    pub(super) fn protected_bytes(&self) -> u64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn protected_bytes(&self) -> u64 {
         self.protected_bytes
     }
-    #[cfg(test)]
-    pub(super) fn protected_holds(&self, name: &str) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn protected_holds(&self, name: &str) -> bool {
         self.protected.iter().any(|(n, _, _)| n == name)
     }
-    #[cfg(test)]
-    pub(super) fn set_cache_limit(&mut self, bytes: u64) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_cache_limit(&mut self, bytes: u64) {
         self.cache_limit = bytes;
         self.plan.budget = bytes;
         self.slot_bank_budget = None;
@@ -2148,11 +2150,7 @@ impl Store {
     /// projector into `self.tensors` under the `"visual."` namespace, without
     /// altering `self.gguf_source` (which tracks only main model shards).
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn attach_gguf_vision(
-        &mut self,
-        mmproj_path: &Path,
-        header: &GgufFile,
-    ) -> Result<()> {
+    pub fn attach_gguf_vision(&mut self, mmproj_path: &Path, header: &GgufFile) -> Result<()> {
         let prepared = self.prepare_gguf_vision(mmproj_path, header)?;
         self.insert_gguf_vision(prepared)
     }
@@ -2331,7 +2329,7 @@ impl Store {
         Ok(weight)
     }
 
-    fn read_impl_with(
+    pub fn read_impl_with(
         &mut self,
         name: &str,
         start: usize,
@@ -2430,7 +2428,7 @@ impl Tensor {
     /// Import `rows` rows from `start` straight from the checkpoint: raw
     /// safetensors bytes, or GGUF blocks through the K-quant repack. No cache
     /// or accounting is touched; the arrays are lazy.
-    pub(super) fn import_rows(&self, start: usize, rows: usize) -> Result<Weight> {
+    pub fn import_rows(&self, start: usize, rows: usize) -> Result<Weight> {
         let file = File::open(&self.path).map_err(err)?;
         self.import_bytes(&self.read_rows(&file, start, rows)?, rows)
     }
@@ -2582,7 +2580,7 @@ impl Tensor {
 impl Store {
     /// True when the checkpoint's token embedding produces BF16 activations
     /// (GGUF quantized / BF16 or safetensors BF16), as opposed to FP32 fixtures.
-    pub(super) fn embedding_is_bf16(&self) -> bool {
+    pub fn embedding_is_bf16(&self) -> bool {
         let Some(d) = self
             .tensors
             .get("token_embd.weight")
@@ -2629,13 +2627,8 @@ impl Store {
             .collect())
     }
 
-    #[cfg(test)]
-    pub(in crate::models::qwen4_exp) fn install_test_bank(
-        &mut self,
-        name: &str,
-        shape: Vec<usize>,
-        weight: Weight,
-    ) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn install_test_bank(&mut self, name: &str, shape: Vec<usize>, weight: Weight) {
         self.tensors.insert(
             name.to_owned(),
             Tensor {
@@ -2652,7 +2645,7 @@ impl Store {
 }
 
 /// `blk.{layer}.ffn_{gate|up|down}_exps.weight` -> `(layer, part)`.
-pub(super) fn routed_expert_tensor(name: &str) -> Option<(usize, usize)> {
+pub fn routed_expert_tensor(name: &str) -> Option<(usize, usize)> {
     let (layer, rest) = name.strip_prefix("blk.")?.split_once('.')?;
     let layer = layer.parse::<usize>().ok()?;
     let part = [

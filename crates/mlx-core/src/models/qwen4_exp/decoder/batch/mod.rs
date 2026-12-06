@@ -9,23 +9,23 @@ mod cuda;
 
 type Banks = [std::sync::Arc<Weight>; 3];
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static FORCE_PREFILL_MOE_LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(test)]
-pub(in super::super) struct PrefillMoeLegacyGuard(bool);
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct PrefillMoeLegacyGuard(bool);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl Drop for PrefillMoeLegacyGuard {
     fn drop(&mut self) {
         FORCE_PREFILL_MOE_LEGACY.with(|c| c.set(self.0));
     }
 }
 
-#[cfg(test)]
-pub(in super::super) fn force_prefill_moe_legacy(legacy: bool) -> PrefillMoeLegacyGuard {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn force_prefill_moe_legacy(legacy: bool) -> PrefillMoeLegacyGuard {
     let prev = FORCE_PREFILL_MOE_LEGACY.with(|c| {
         let prev = c.get();
         c.set(legacy);
@@ -38,8 +38,8 @@ pub(in super::super) fn force_prefill_moe_legacy(legacy: bool) -> PrefillMoeLega
 ///
 /// Active by default on macOS Metal GPU unless `MLX_QWEN4_PREFILL_MOE_LEGACY=1`
 /// (or `true`/`yes`/`on`). Disabled on CUDA and CPU-only builds.
-pub(in super::super) fn prefill_moe_fused_enabled() -> bool {
-    #[cfg(test)]
+pub fn prefill_moe_fused_enabled() -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
     if FORCE_PREFILL_MOE_LEGACY.with(std::cell::Cell::get) {
         return false;
     }
@@ -87,7 +87,7 @@ fn prefill_moe_weight_fmt(w: &Weight) -> Option<i32> {
 
 /// Routed expert weight banks for [`Decoder::run_prefill_moe_fused`]:
 /// separate `(gate, up, down)` or fused `(gate_up, down)`.
-pub(super) enum PrefillMoeRouted<'a> {
+pub enum PrefillMoeRouted<'a> {
     Separate {
         gate: &'a Weight,
         up: &'a Weight,
@@ -286,8 +286,8 @@ impl Decoder {
         math::combine_expert_rows(&output, scores, inverse.as_ref(), top).map(Some)
     }
 
-    #[cfg(test)]
-    pub(in super::super) fn expert_assignment_rows(
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn expert_assignment_rows(
         input: &MxArray,
         ids: &MxArray,
         banks: &Banks,
@@ -405,7 +405,7 @@ impl Decoder {
     // Every assignment belongs to this bank, so token rows have a regular
     // layout and the GPU sort already supplies the complete inverse. Avoid
     // uploading host-built identity maps or composing a second inverse.
-    pub(in super::super) fn single_slot_group_rows(
+    pub fn single_slot_group_rows(
         x: &MxArray,
         selected: &MxArray,
         banks: &Banks,
@@ -428,7 +428,7 @@ impl Decoder {
     /// the group's size; an empty group takes no lease. Returns the stacked
     /// rows and the inverse that restores router order, or None once a lease
     /// is refused.
-    pub(in super::super) fn grouped_expert_rows(
+    pub fn grouped_expert_rows(
         x: &MxArray,
         ids: &[u32],
         groups: &[Vec<usize>],
@@ -525,7 +525,7 @@ impl Decoder {
             for (&e, &slot) in members.iter().zip(&slots) {
                 slot_of[e as usize] = slot;
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             let watched = (self.fill_bank_checks.is_some() && sub_groups.get(g + 1).is_some())
                 .then(|| self.weights.slot_rows_bits(i, &slots));
             ahead = match sub_groups.get(g + 1) {
@@ -558,7 +558,7 @@ impl Decoder {
                     &format!("qwen4::fill::rows::{i}"),
                 )?;
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             if let (Some(before), Some(victims)) = (watched, self.weights.pending_victims())
                 && ahead
             {
@@ -570,7 +570,7 @@ impl Decoder {
             }
         }
         self.weights.touch_in_order(i, &order);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if group {
             self.union_routes.push((i, all));
             self.group_held.push(
@@ -776,8 +776,8 @@ impl Decoder {
         math::combine_expert_rows(&out, scores, None, top as usize).map(Some)
     }
 
-    #[cfg(test)]
-    pub(in super::super) fn mtp_resident_experts_for_test(
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn mtp_resident_experts_for_test(
         &mut self,
         x: &MxArray,
         selected: &MxArray,
@@ -1269,7 +1269,7 @@ impl Decoder {
     /// whenever resident and format-compatible; otherwise computes routed sum
     /// via `Qwen4PrefillMoe` (`shared = None`) and adds `with_shared_expert`.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_prefill_moe_fused(
+    pub fn run_prefill_moe_fused(
         &mut self,
         x: &MxArray,
         route_indices: &MxArray,
@@ -1712,7 +1712,7 @@ impl Decoder {
         Ok(None)
     }
 
-    pub(super) fn moe_batch(&mut self, x: &MxArray, i: usize) -> Result<MxArray> {
+    pub fn moe_batch(&mut self, x: &MxArray, i: usize) -> Result<MxArray> {
         let (selected, scores) = self.route_window(x, i)?;
         if self.device_routes.is_active()
             && let Some(out) = self.tentative_prefill_moe_fused(x, &selected, &scores, i)?
@@ -1753,7 +1753,7 @@ impl Decoder {
 
     /// Layer `i`'s router over the rows of `x`: each row's top experts
     /// `[1, T, top]` and their normalized scores `[1, T * top, 1]`.
-    pub(super) fn route_window(&mut self, x: &MxArray, i: usize) -> Result<(MxArray, MxArray)> {
+    pub fn route_window(&mut self, x: &MxArray, i: usize) -> Result<(MxArray, MxArray)> {
         let c = self.config.clone();
         let tokens = x.shape()?[1] as usize;
         let logits = self.linear(

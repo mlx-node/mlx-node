@@ -5,5 +5,5 @@
 pub(crate) mod cache;
 pub mod encoder;
 pub mod processing;
-pub(crate) mod prompt;
+pub mod prompt;
 pub(crate) mod weights;

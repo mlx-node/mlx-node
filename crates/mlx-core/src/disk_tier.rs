@@ -41,7 +41,7 @@ const NS_CREATING_PREFIX: &str = ".mlx-node-ns-new-";
 /// Splash `kCacheLockWait`: a restarting server's new load can race the end
 /// of the old one.
 fn cache_lock_wait() -> Duration {
-    if cfg!(test) {
+    if cfg!(any(test, feature = "test-hooks")) {
         Duration::ZERO
     } else {
         Duration::from_secs(20)
@@ -50,7 +50,7 @@ fn cache_lock_wait() -> Duration {
 
 /// `--max-cache-disk`: `auto`, a size, or `0` (off).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum CacheDisk {
+pub enum CacheDisk {
     #[default]
     Auto,
     Bytes(u64),
@@ -88,7 +88,7 @@ impl CacheDisk {
 
 /// How a load keeps its SSD cache.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct DiskTierOptions {
+pub struct DiskTierOptions {
     pub cache_disk: CacheDisk,
     /// Keep the cache across restarts: the resolved `persistPagedCache`.
     pub persistent: bool,
@@ -111,7 +111,7 @@ impl DiskTierOptions {
     /// The load options, refused as Splash `check_serve_arguments` refuses
     /// the flags. `persist` is the resolved switch; a tier
     /// `--max-cache-disk 0` turns off keeps nothing, so it is not persistent.
-    pub(crate) fn from_load(
+    pub fn from_load(
         cache_disk: Option<&str>,
         persist: bool,
         cache_dir: Option<String>,
@@ -144,7 +144,7 @@ impl DiskTierOptions {
     }
 
     fn cache_root(&self) -> Option<PathBuf> {
-        if cfg!(test) {
+        if cfg!(any(test, feature = "test-hooks")) {
             return self.cache_dir.clone();
         }
         self.cache_dir.clone().or_else(|| {
@@ -216,13 +216,13 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// The [`DiskTier::measure`] calls this thread made.
-    pub(crate) static MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The writer's queue depth and free-space reserve the tiers a test
     /// opens take.
-    pub(crate) static TEST_WRITER: std::cell::Cell<Option<(usize, u64)>> =
+    pub static TEST_WRITER: std::cell::Cell<Option<(usize, u64)>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -231,7 +231,7 @@ thread_local! {
 /// opt into deeper write-behind pipelining without enlarging global staging
 /// budgets for large-page models.
 fn writer_shape(queue_depth: Option<usize>, floor: u64) -> (usize, u64) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(shape) = TEST_WRITER.with(std::cell::Cell::get) {
         return shape;
     }
@@ -486,7 +486,7 @@ enum TierHold {
 
 /// One loaded model's open SSD tier.
 #[allow(dead_code)]
-pub(crate) struct DiskTier {
+pub struct DiskTier {
     pub manager: Arc<ColdCacheManager>,
     pub persistent: bool,
     /// The persistent namespace; empty for a temporary tier.
@@ -508,7 +508,7 @@ pub(crate) struct DiskTier {
 impl DiskTier {
     /// Until [`Self::close`], and while no write failed for anything but
     /// room: the writer takes jobs.
-    pub(crate) fn is_open(&self) -> bool {
+    pub fn is_open(&self) -> bool {
         !self.is_closed() && self.manager.takes_tracked_writes()
     }
 
@@ -560,7 +560,7 @@ impl DiskTier {
     /// stops counting, and while this tier and the others hold more than
     /// the limit the oldest other goes.
     pub(crate) fn measure(&self) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         MEASURES.with(|count| count.set(count.get() + 1));
         let mut others = self
             .others
@@ -623,9 +623,9 @@ impl DiskTier {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl DiskTier {
-    pub(crate) fn dir(&self) -> PathBuf {
+    pub fn dir(&self) -> PathBuf {
         self.manager.root().to_path_buf()
     }
 }
@@ -633,7 +633,7 @@ impl DiskTier {
 /// What a model's napi object keeps of its state tier: a weak handle, so the
 /// tier goes with the model thread's state.
 #[derive(Clone, Default)]
-pub(crate) struct TierHandle(Option<std::sync::Weak<DiskTier>>);
+pub struct TierHandle(Option<std::sync::Weak<DiskTier>>);
 
 impl TierHandle {
     pub(crate) fn of(tier: Option<&Arc<DiskTier>>) -> Self {
@@ -641,7 +641,7 @@ impl TierHandle {
     }
 
     /// [`DiskTier::open_namespace`] while the tier lives.
-    pub(crate) fn namespace(&self) -> Option<String> {
+    pub fn namespace(&self) -> Option<String> {
         self.0.as_ref()?.upgrade()?.open_namespace()
     }
 
@@ -1844,8 +1844,8 @@ pub(crate) mod plan;
 pub(crate) mod prefix_disk;
 pub(crate) mod sliding_cold;
 pub(crate) mod source_hold;
-pub(crate) mod state_disk;
-pub(crate) mod store;
+pub mod state_disk;
+pub mod store;
 
 #[cfg(all(test, unix))]
 mod tests;

@@ -145,7 +145,7 @@ impl CycleDetector {
 
 /// How a turn's thinking ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReasoningClose {
+pub enum ReasoningClose {
     /// The model wrote the close itself.
     Model,
     /// The budget ran out and the end was forced.
@@ -169,7 +169,7 @@ impl ReasoningClose {
 
 /// What a turn's thinking did, read from the tracker when the turn ends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ReasoningOutcome {
+pub struct ReasoningOutcome {
     /// Tokens generated during reasoning before the close, the end tokens a
     /// cut forces included (Splash `count_reasoning_tokens`).
     pub tokens: u32,
@@ -225,7 +225,7 @@ impl ReasoningOutcome {
 /// emit the end once, in order. A speculative cycle takes nothing: it observes
 /// the end tokens its cut rows selected.
 #[derive(Clone)]
-pub(crate) struct ReasoningTracker {
+pub struct ReasoningTracker {
     in_thinking: bool,
     started_in_thinking: bool,
     thinking_token_count: i32,
@@ -615,7 +615,7 @@ impl ReasoningTracker {
 /// tokens also take the place of the cycle's first proposals, so one cycle
 /// commits up to `drafts + 1` of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ThinkingCut {
+pub struct ThinkingCut {
     /// Thinking tokens left before the end.
     pub row: usize,
     end: Arc<[u32]>,

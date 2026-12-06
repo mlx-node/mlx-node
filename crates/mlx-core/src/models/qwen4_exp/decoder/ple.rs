@@ -20,13 +20,13 @@ pub(super) struct PleLayerMeta {
 
 /// Stack-backed tail of at most `ngram_size - 1` tokens (2 tokens for Qwen4) so
 /// PLE prefetch never clones the entire multi-thousand-token `Decoder::history`.
-pub(super) enum HistoryTail {
+pub enum HistoryTail {
     Stack([u32; 8], usize),
     Heap(Vec<u32>),
 }
 
 impl HistoryTail {
-    pub(super) fn from_slice(history: &[u32], need: usize) -> Self {
+    pub fn from_slice(history: &[u32], need: usize) -> Self {
         let take = history.len().min(need);
         let tail = &history[history.len() - take..];
         if take <= 8 {
@@ -38,7 +38,7 @@ impl HistoryTail {
         }
     }
 
-    pub(super) fn from_concat(history: &[u32], extra: &[u32], need: usize) -> Self {
+    pub fn from_concat(history: &[u32], extra: &[u32], need: usize) -> Self {
         if extra.len() >= need {
             return Self::from_slice(extra, need);
         }
@@ -59,7 +59,7 @@ impl HistoryTail {
         }
     }
 
-    pub(super) fn as_slice(&self) -> &[u32] {
+    pub fn as_slice(&self) -> &[u32] {
         match self {
             Self::Stack(buf, len) => &buf[..*len],
             Self::Heap(v) => v.as_slice(),
@@ -69,7 +69,7 @@ impl HistoryTail {
 
 /// Zero-allocation equivalent of `math::hash_ids`, emitting each hash ID via `out`.
 #[allow(clippy::too_many_arguments)]
-fn append_hash_ids(
+pub fn append_hash_ids(
     out: &mut impl FnMut(u64),
     token: u32,
     previous: &[u32],
@@ -670,12 +670,7 @@ impl Decoder {
     }
 
     /// The `[1, T, ple_embed_dim]` embeddings of `tokens` following the history.
-    pub(super) fn ple_embeddings(
-        &mut self,
-        tokens: &[u32],
-        i: usize,
-        dtype: DType,
-    ) -> Result<MxArray> {
+    pub fn ple_embeddings(&mut self, tokens: &[u32], i: usize, dtype: DType) -> Result<MxArray> {
         if self.gguf() {
             let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
             let total = tokens.len().saturating_mul(per_tok);
@@ -710,7 +705,7 @@ impl Decoder {
     /// `(history, tokens)` lanes in ONE table lookup + ONE reshape (zero
     /// `swap_lane`, zero `tokens.clone()`, zero `concatenate_many`, and skips
     /// `.astype(dtype)` when already matching `dtype`).
-    pub(super) fn ple_embeddings_lanes(
+    pub fn ple_embeddings_lanes(
         &mut self,
         lanes: &[(&[u32], &[u32])],
         i: usize,

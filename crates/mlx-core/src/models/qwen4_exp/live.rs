@@ -128,19 +128,20 @@ pub struct Live {
     pub fallback: Mutex<Option<Fallback>>,
     /// Tests hold the direct fill before its first layer until a pass waits
     /// for one.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fill_hold: FillHold,
 }
 
 /// A test's hold on the direct fill worker.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[derive(Default)]
 pub struct FillHold {
     held: Mutex<bool>,
     wake: std::sync::Condvar,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
+#[allow(clippy::unwrap_used)]
 impl FillHold {
     pub fn hold(&self) {
         *self.held.lock().unwrap() = true;
@@ -203,7 +204,7 @@ impl Default for Live {
             draft_one_row_cycles: AtomicU64::new(0),
             lane_steps: AtomicU64::new(0),
             fallback: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             fill_hold: FillHold::default(),
         }
     }

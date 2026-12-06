@@ -22,7 +22,7 @@ pub(crate) fn tiny_dflash2_model_for_stepper_test(
 
 /// Writes a DFlash2 checkpoint of `config` (a `config.json` value) to
 /// `dir`: random BF16 tensors of every expected shape.
-pub(crate) fn write_test_checkpoint(dir: &Path, config: &serde_json::Value) -> Result<()> {
+pub fn write_test_checkpoint(dir: &Path, config: &serde_json::Value) -> Result<()> {
     fs::create_dir_all(dir).map_err(|error| Error::from_reason(error.to_string()))?;
     fs::write(dir.join("config.json"), config.to_string())
         .map_err(|error| Error::from_reason(error.to_string()))?;
@@ -76,7 +76,7 @@ pub(crate) fn dflash2_config_with_context(hidden: usize, window: usize) -> DFlas
     }
 }
 
-pub(crate) fn tiny_dflash2_model_with_block(
+pub fn tiny_dflash2_model_with_block(
     target: &super::super::config::Qwen3_5Config,
     block_size: usize,
 ) -> Result<DFlash2Model> {

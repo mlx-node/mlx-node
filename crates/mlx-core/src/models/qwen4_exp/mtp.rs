@@ -61,14 +61,15 @@ fn concatenate_bounded_axis1(parts: &[MxArray]) -> Result<MxArray> {
 /// prefill chunks as 1-2 contiguous `[1, k, 4H]` tensors instead of slicing
 /// into thousands of per-row handles and re-concatenating them.
 #[derive(Default)]
-struct WaitingRows {
+pub struct WaitingRows {
     hidden: VecDeque<MxArray>,
     lens: VecDeque<usize>,
     tokens: Vec<u32>,
 }
 
 impl WaitingRows {
-    fn len(&self) -> usize {
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
         self.tokens.len()
     }
 
@@ -78,7 +79,7 @@ impl WaitingRows {
         self.tokens.clear();
     }
 
-    fn push_chunk(&mut self, hidden: MxArray, tokens: &[u32]) {
+    pub fn push_chunk(&mut self, hidden: MxArray, tokens: &[u32]) {
         if tokens.is_empty() {
             return;
         }
@@ -87,7 +88,7 @@ impl WaitingRows {
         self.tokens.extend_from_slice(tokens);
     }
 
-    fn take_prefix(&mut self, n: usize) -> Result<(MxArray, Vec<u32>)> {
+    pub fn take_prefix(&mut self, n: usize) -> Result<(MxArray, Vec<u32>)> {
         if n == 0 || n > self.tokens.len() {
             return Err(Error::from_reason(
                 "Qwen4 MTP waiting-row drain exceeds buffered rows",
@@ -129,7 +130,7 @@ impl WaitingRows {
         Ok((window, tokens))
     }
 
-    fn as_window(&self) -> Result<Option<MxArray>> {
+    pub fn as_window(&self) -> Result<Option<MxArray>> {
         if self.hidden.is_empty() {
             return Ok(None);
         }
@@ -147,7 +148,8 @@ impl WaitingRows {
         concatenate_bounded_axis1(&parts)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[allow(clippy::unwrap_used)]
     fn to_row_pairs(&self) -> Vec<(MxArray, u32)> {
         let mut out = Vec::with_capacity(self.tokens.len());
         let mut tok_idx = 0usize;
@@ -235,19 +237,16 @@ impl State {
         self.pending.remove(&seq);
     }
     /// (rows in the draft cache, trusted rows waiting for the next pass).
-    #[cfg(test)]
-    pub(super) fn draft_rows(&self, seq: u32) -> Option<(usize, usize)> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn draft_rows(&self, seq: u32) -> Option<(usize, usize)> {
         self.owners
             .get(&seq)
             .map(|owner| (owner.cache.history_shape().0, owner.rows.len()))
     }
     /// (draft cache arrays, waiting (hidden, token) rows, frontier) of an
     /// owner: what a prefill's observes leave behind.
-    #[cfg(test)]
-    pub(super) fn draft_state(
-        &self,
-        seq: u32,
-    ) -> Option<(Vec<MxArray>, Vec<(MxArray, u32)>, usize)> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn draft_state(&self, seq: u32) -> Option<(Vec<MxArray>, Vec<(MxArray, u32)>, usize)> {
         self.owners.get(&seq).map(|owner| {
             (
                 owner.cache.arrays().cloned().collect(),
@@ -258,8 +257,9 @@ impl State {
     }
     /// (cached draft K/V, V and indexer key rows, waiting hidden rows and
     /// their tokens, seed, frontier) of an owner, bit for bit.
-    #[cfg(test)]
-    pub(super) fn draft_bits(&self, seq: u32) -> Option<DraftBits> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[allow(clippy::unwrap_used)]
+    pub fn draft_bits(&self, seq: u32) -> Option<DraftBits> {
         let owner = self.owners.get(&seq)?;
         let bits = |a: &MxArray| {
             a.astype(DType::Float32)
@@ -294,8 +294,8 @@ impl State {
     }
     /// The owner of `seq` no longer holds the rows a cold prefill's draft
     /// passes write.
-    #[cfg(test)]
-    pub(super) fn misalign(&mut self, seq: u32) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn misalign(&mut self, seq: u32) {
         if let Some(owner) = self.owners.get_mut(&seq) {
             owner.aligned = false;
         }
@@ -309,8 +309,8 @@ impl State {
         !self.pending.is_empty()
     }
     /// Whether `seq` currently holds an uncommitted verifier transaction.
-    #[cfg(test)]
-    pub(super) fn has_pending(&self, seq: u32) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn has_pending(&self, seq: u32) -> bool {
         self.pending.contains_key(&seq)
     }
     pub fn owner_frontier(&self, seq: u32) -> Option<usize> {
@@ -480,9 +480,9 @@ impl State {
 }
 
 /// An owner's draft history, compared bit for bit by the tests.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[derive(Debug, PartialEq)]
-pub(super) struct DraftBits {
+pub struct DraftBits {
     pub rows: usize,
     pub cached: Vec<f32>,
     pub waiting: Vec<f32>,

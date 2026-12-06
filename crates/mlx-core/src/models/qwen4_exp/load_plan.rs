@@ -27,7 +27,7 @@ use crate::models::qwen3_5::dflash2_state::store::lineage_bytes;
 /// The Flash Next KV page (Splash `QwenHybridLayout::kvLayout`): K/V of the
 /// attention layers in the load's format and the indexer's bf16 block keys
 /// beside them.
-pub(super) fn flash_next_layout(c: &Config) -> KvLayout {
+pub fn flash_next_layout(c: &Config) -> KvLayout {
     KvLayout::of(
         full_attention_layers(c),
         c.num_key_value_heads as i32,
@@ -42,15 +42,11 @@ pub(super) fn flash_next_layout(c: &Config) -> KvLayout {
 /// Metal int8 page store and dequantize serve the head (128 or 256 wide), else
 /// bf16. On non-Metal backends (CUDA/CPU), always defaults to bf16 because the
 /// paged int8 KV pool is Metal-only.
-pub(super) fn resolve_kv_format(
-    label: &str,
-    requested: Option<&str>,
-    c: &Config,
-) -> Result<KvFormat> {
+pub fn resolve_kv_format(label: &str, requested: Option<&str>, c: &Config) -> Result<KvFormat> {
     resolve_kv_format_for_metal(label, requested, c, crate::accelerator::host_has_metal())
 }
 
-fn resolve_kv_format_for_metal(
+pub fn resolve_kv_format_for_metal(
     label: &str,
     requested: Option<&str>,
     c: &Config,
@@ -74,7 +70,7 @@ fn resolve_kv_format_for_metal(
     })
 }
 
-pub(super) fn full_attention_layers(c: &Config) -> usize {
+pub fn full_attention_layers(c: &Config) -> usize {
     (0..c.num_hidden_layers).filter(|&i| !c.linear(i)).count()
 }
 
@@ -93,13 +89,13 @@ fn planned_chunk_for(c: &Config) -> usize {
 
 /// One lane's transient for a `window`-token turn: one prefill chunk's
 /// scratch at that context.
-pub(super) fn transient(c: &Config, window: u32) -> u64 {
+pub fn transient(c: &Config, window: u32) -> u64 {
     prefill_scratch(c, planned_chunk_for(c), window as usize)
 }
 
 /// Splash `servedFor` on `c`: YaRN past the native window, with the
 /// startup line.
-pub(super) fn serve_context(label: &str, c: &mut Config, max_context: Option<u32>) -> Result<()> {
+pub fn serve_context(label: &str, c: &mut Config, max_context: Option<u32>) -> Result<()> {
     c.rope_scaling = crate::nn::rope_scaling::RopeScaling::served_for(
         label,
         c.max_position_embeddings.min(u32::MAX as usize) as u32,
@@ -130,7 +126,7 @@ pub(super) fn check_context(
 
 /// The pool lane: one cell and `state` held beside the pool, priced pages
 /// from the runway, the served window.
-pub(super) fn pool_input<'a>(
+pub fn pool_input<'a>(
     c: &Config,
     transient: &'a dyn Fn(u32) -> u64,
     state: &'a dyn Fn(u32) -> u64,
@@ -161,7 +157,7 @@ pub(super) fn pool_input<'a>(
 /// one prefill window at most: it starts only on filled banks), and the
 /// evaluated taps kept between cycles (the ring's rows and the last pass).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct DraftPrice {
+pub struct DraftPrice {
     pub weights: u64,
     pub ring: u64,
     pub pass_taps: u64,
@@ -169,7 +165,7 @@ pub(super) struct DraftPrice {
 }
 
 impl DraftPrice {
-    pub(super) fn of(c: &Config, draft: &DFlash2Config, weights: u64) -> Self {
+    pub fn of(c: &Config, draft: &DFlash2Config, weights: u64) -> Self {
         let taps = draft.target_layers.len() as u64;
         let pass = planned_chunk_for(c) as u64;
         let ring_rows = draft.sliding_window.saturating_sub(1) as u64;
@@ -182,7 +178,7 @@ impl DraftPrice {
     }
 
     /// The draft's bytes in the one lane, whatever the window.
-    pub(super) fn lane(&self) -> u64 {
+    pub fn lane(&self) -> u64 {
         self.ring
             .saturating_add(self.pass_taps)
             .saturating_add(self.kept_taps)
@@ -190,7 +186,7 @@ impl DraftPrice {
 
     /// The price of the draft in `dir` for a target of config `c`, before
     /// it loads: its checkpoint file stands for its weights.
-    pub(super) fn of_checkpoint(label: &str, c: &Config, dir: &Path) -> Result<Self> {
+    pub fn of_checkpoint(label: &str, c: &Config, dir: &Path) -> Result<Self> {
         let refused = |reason: String| {
             Error::from_reason(format!(
                 "{label}: the DFlash2 draft at {} does not serve this model: {reason}",
@@ -224,7 +220,7 @@ impl DraftPrice {
 /// turn's verify snapshots, which grows with `W`; with a DFlash2 draft,
 /// its lane. The lane is one and charged once (Splash
 /// `evaluateEngineMemoryPlan` `availableForOneRequestKv`).
-pub(super) fn lane_state(c: &Config, has_mtp: bool, draft: DraftPrice) -> impl Fn(u32) -> u64 + '_ {
+pub fn lane_state(c: &Config, has_mtp: bool, draft: DraftPrice) -> impl Fn(u32) -> u64 + '_ {
     move |window| {
         let mtp = if has_mtp {
             draft_state_bytes(c, u64::from(window))
@@ -239,7 +235,7 @@ pub(super) fn lane_state(c: &Config, has_mtp: bool, draft: DraftPrice) -> impl F
 
 /// The disk tier's host staging on a load with it on
 /// (`MemoryFootprint::state_staging_bytes`): fixed, whatever the window.
-pub(super) fn state_staging(c: &Config, has_mtp: bool, disk: bool) -> u64 {
+pub fn state_staging(c: &Config, has_mtp: bool, disk: bool) -> u64 {
     if disk {
         super::memory::disk_staging_bytes(c, has_mtp)
     } else {
@@ -251,14 +247,14 @@ pub(super) fn state_staging(c: &Config, has_mtp: bool, disk: bool) -> u64 {
 /// `tableShareBytes`): the PLE ids of every token and the token rows, decoded
 /// BF16, beside the read staging.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn row_cache_share(c: &Config, read_staging: u64) -> StreamedPart {
+pub fn row_cache_share(c: &Config, read_staging: u64) -> StreamedPart {
     row_cache_share_with_resident_token(c, read_staging, false)
 }
 
 /// [`row_cache_share`] when `token_embd.weight` is pinned as a resident
 /// quantized bank (`resident_token_embd = true`), dropping the 512 MiB decoded
 /// token-row LRU share.
-pub(super) fn row_cache_share_with_resident_token(
+pub fn row_cache_share_with_resident_token(
     c: &Config,
     read_staging: u64,
     resident_token_embd: bool,
@@ -283,7 +279,7 @@ pub(super) fn row_cache_share_with_resident_token(
 
 /// What a load holds before any payload read, from the descriptors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct LoadInventory {
+pub struct LoadInventory {
     /// The store's weights besides the experts and rows: the hot set less
     /// the routed experts, and the MTP draft banks.
     pub store_fixed_bytes: u64,
@@ -298,7 +294,7 @@ pub(super) struct LoadInventory {
 /// `allowance_tokens` and, beside the pool, `states` bytes of stored prefix
 /// states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct StoreDecision {
+pub struct StoreDecision {
     pub store: StorePlan,
     pub allowance: u64,
     pub allowance_tokens: u32,
@@ -310,13 +306,13 @@ pub(super) struct StoreDecision {
 /// reserving 10 states (~310 MiB, still smaller than the old 3-state FP32
 /// 331 MiB reserve) keeps 8-10 warm prefix cells in RAM without shrinking the
 /// KV window or regressing direct load admission.
-pub(super) const STORED_STATES: u64 = 10;
+pub const STORED_STATES: u64 = 10;
 
 /// [`STORED_STATES`] states at `tokens` rows, priced as a publication checks
 /// one (`Inner::room_for_state`): the cell, its draft part with the MTP head
 /// at the larger of its sizes over the prefill windows (linear in the rows
 /// the window drains, so at one of its ends), and its lineage.
-pub(super) fn states_reserve(c: &Config, has_mtp: bool, tokens: u32) -> u64 {
+pub fn states_reserve(c: &Config, has_mtp: bool, tokens: u32) -> u64 {
     let rows = tokens as usize;
     let state = |chunk: usize| state_bytes(c, rows as u64, chunk as u64, has_mtp);
     let one = state(planned_chunk_for(c))
@@ -333,7 +329,7 @@ pub(super) fn states_reserve(c: &Config, has_mtp: bool, tokens: u32) -> u64 {
 /// still pass `direct_gate`'s 4 GiB live-RAM margin, so `Margin::Ledger`
 /// (`max(1 GiB, 2%)`) avoids double-subtracting ~16 GiB and admits 100%
 /// direct expert residency. Discrete CUDA keeps `Margin::Unguarded`.
-pub(super) fn host_margin() -> crate::engine::memory_plan::Margin {
+pub fn host_margin() -> crate::engine::memory_plan::Margin {
     let c = crate::accelerator::caps();
     if !crate::accelerator::host_has_metal()
         && crate::accelerator::host_has_cuda()
@@ -354,7 +350,7 @@ pub(super) fn host_margin() -> crate::engine::memory_plan::Margin {
 /// pool grows into all its slack, so without the reserve neither leaves a
 /// state room. A whole store whose slack is under the reserve streams.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn plan_store(
+pub fn plan_store(
     label: &str,
     c: &Config,
     inventory: &LoadInventory,
@@ -380,7 +376,7 @@ pub(super) fn plan_store(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn plan_store_with_margin(
+pub fn plan_store_with_margin(
     label: &str,
     c: &Config,
     inventory: &LoadInventory,
@@ -420,9 +416,9 @@ pub(super) fn plan_store_with_margin(
 }
 
 /// [`plan_store`] with `states` bytes beside the pool in the allowance.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[allow(clippy::too_many_arguments)]
-fn plan_lanes(
+pub fn plan_lanes(
     label: &str,
     c: &Config,
     inventory: &LoadInventory,
@@ -502,7 +498,7 @@ fn plan_lanes_with_margin(
 /// the store decision's `states` held beside the pool, which the pool never
 /// grows into.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn plan_engine(
+pub fn plan_engine(
     label: &str,
     c: &Config,
     live: LiveMemory,
@@ -534,7 +530,7 @@ pub(super) fn plan_engine(
 ///
 /// Kept at `0` on Metal, CPU, target-only loads, and default Metal-calibrated
 /// unit tests (where `tiled_cuda_prefill_scratch_active()` is `false`).
-pub(super) fn cuda_multilane_draft_reserve(c: &Config, draft: DraftPrice) -> u64 {
+pub fn cuda_multilane_draft_reserve(c: &Config, draft: DraftPrice) -> u64 {
     if super::memory::tiled_cuda_prefill_scratch_active()
         && !crate::accelerator::host_has_metal()
         && crate::accelerator::cuda_ops_available()
@@ -556,7 +552,7 @@ pub(super) fn cuda_multilane_draft_reserve(c: &Config, draft: DraftPrice) -> u64
 ///
 /// Kept at `0` on macOS Metal, Linux, CPU, and default Metal-calibrated unit
 /// tests (where `tiled_cuda_prefill_scratch_active()` is `false`).
-pub(super) fn cuda_windows_wddm_commit_reserve() -> u64 {
+pub fn cuda_windows_wddm_commit_reserve() -> u64 {
     if cfg!(target_os = "windows")
         && super::memory::tiled_cuda_prefill_scratch_active()
         && !crate::accelerator::host_has_metal()
@@ -569,7 +565,7 @@ pub(super) fn cuda_windows_wddm_commit_reserve() -> u64 {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn plan_engine_with_margin(
+pub fn plan_engine_with_margin(
     label: &str,
     c: &Config,
     live: LiveMemory,
@@ -616,7 +612,7 @@ pub(super) fn plan_engine_with_margin(
 /// engine plan that leaves the lanes less than the allowance takes the
 /// shortfall back from the store's held-back cap, which `lower` gives up
 /// before any of it is allocated.
-pub(super) fn settle(
+pub fn settle(
     engine: &dyn Fn(u64) -> Result<MemoryPlan>,
     held_back: u64,
     allowance: u64,
@@ -647,7 +643,7 @@ pub(super) fn checkpoint_config(weights: &super::weights::Store, path: &Path) ->
 
 /// Attach the auxiliary checkpoint's descriptors (MTP and vision a GGUF
 /// omits) and return the raw config the vision tower is read from.
-pub(super) fn attach_auxiliary(
+pub fn attach_auxiliary(
     weights: &mut super::weights::Store,
     config: &mut Config,
     path: &Path,
@@ -679,7 +675,7 @@ pub struct Qwen4ExpContextEstimate {
 /// The plan a load makes, from the descriptors: the store plan, then the
 /// engine plan with the fixed weights loaded and the stores at their cap.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn estimate(
+pub fn estimate(
     label: &str,
     c: &Config,
     inventory: &LoadInventory,
@@ -705,7 +701,7 @@ pub(super) fn estimate(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn estimate_with_margin(
+pub fn estimate_with_margin(
     label: &str,
     c: &Config,
     inventory: &LoadInventory,
@@ -773,7 +769,7 @@ pub(super) fn estimate_with_margin(
 /// `draftModelPath` (`draft_is_auto == false`) remains strictly enforced.
 #[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn estimate_with_draft_policy(
+pub fn estimate_with_draft_policy(
     label: &str,
     c: &Config,
     inventory: &LoadInventory,
@@ -831,7 +827,7 @@ pub(super) fn estimate_with_draft_policy(
 /// Returns `(decision, keep_draft)`.
 #[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn plan_store_with_draft_policy(
+pub fn plan_store_with_draft_policy(
     label: &str,
     c: &Config,
     inventory: &LoadInventory,
@@ -919,7 +915,7 @@ pub(super) const QWEN4_35B_DFLASH2_SIBLING_SLUG: &str = "qwen4-35b-a3b-dflash2";
 
 /// Draft model loading intent resolved from [`super::Qwen4ExpLoadOptions`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum DraftRequest {
+pub enum DraftRequest {
     Disabled,
     Explicit(PathBuf),
     Auto {
@@ -928,7 +924,7 @@ pub(super) enum DraftRequest {
 }
 
 impl DraftRequest {
-    pub(super) fn from_options(
+    pub fn from_options(
         draft_model_path: Option<&str>,
         auto_draft_model_path: Option<String>,
         auto_load_draft: Option<bool>,
@@ -1021,7 +1017,7 @@ fn is_quant_subdir_name(name: &str) -> bool {
 ///    Flash-Next, `qwen4-35b-a3b-dflash2/` for Qwen4-35B-A3B, never cross-pairing)
 ///    across deduplicated lexical & canonical roots (without wandering above a
 ///    bare flat store for standalone `.gguf` files).
-pub(super) fn discover_qwen4_dflash2_candidates(
+pub fn discover_qwen4_dflash2_candidates(
     model_path: &Path,
     auto_draft_model_path: Option<&str>,
 ) -> Vec<PathBuf> {
@@ -1250,7 +1246,7 @@ pub(super) fn discover_qwen4_dflash2_candidates(
 /// on Metal (`248_320 x hidden_size`, 4.5 bits/param = 9/16 bytes/param).
 /// Returns `0` when disabled via `MLX_DFLASH2_DRAFT_LM_HEAD_Q4=0`, on non-Metal,
 /// or on non-248,320-vocab / zero-hidden geometries.
-pub(super) fn estimated_draft_q4_head_bytes(c: &Config) -> u64 {
+pub fn estimated_draft_q4_head_bytes(c: &Config) -> u64 {
     if !crate::accelerator::metal_ops_available() || c.vocab_size != 248_320 || c.hidden_size == 0 {
         return 0;
     }
@@ -1277,7 +1273,7 @@ pub(super) fn estimated_draft_q4_head_bytes(c: &Config) -> u64 {
 /// uses inline/auxiliary MTP when `base_has_mtp` is true; attaching DFlash2
 /// disables MTP so the candidate uses `cand_inventory` with `has_mtp = false`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn check_auto_draft_residency(
+pub fn check_auto_draft_residency(
     label: &str,
     c: &Config,
     base_inventory: &LoadInventory,
@@ -1366,7 +1362,7 @@ pub(super) fn check_auto_draft_residency(
 /// - Always allow when `q4_w >= 262_144` (abundant KV headroom, e.g. 839K -> 810K).
 /// - For large windows (`q4_w >= 131_072`), allow at most a 10% window reduction.
 /// - For tighter windows (`< 131_072`), stay strict (`q4_w >= base_w`).
-pub(super) fn q4_draft_head_preserves_window(base_w: u32, q4_w: u32) -> bool {
+pub fn q4_draft_head_preserves_window(base_w: u32, q4_w: u32) -> bool {
     const ABUNDANT_WINDOW_FLOOR: u32 = 262_144;
     const LARGE_WINDOW_FLOOR: u32 = 131_072;
     q4_w >= base_w
@@ -1374,7 +1370,7 @@ pub(super) fn q4_draft_head_preserves_window(base_w: u32, q4_w: u32) -> bool {
         || (q4_w >= LARGE_WINDOW_FLOOR && u64::from(q4_w) * 100 >= u64::from(base_w) * 90)
 }
 
-pub(super) fn estimate_context_window_with_live(
+pub fn estimate_context_window_with_live(
     model_path: &Path,
     options: &super::Qwen4ExpLoadOptions,
     live: LiveMemory,
@@ -1555,9 +1551,6 @@ pub async fn estimate_qwen4_exp_context_window(
 }
 
 #[cfg(test)]
-pub(super) mod tests;
-
-#[cfg(test)]
 mod step5c_load_plan_tests {
     use super::*;
     use crate::models::qwen4_exp::memory::flash_next_config;
@@ -1653,3 +1646,5 @@ mod step5c_load_plan_tests {
         assert!(!q4_draft_head_preserves_window(200_000, 170_000));
     }
 }
+#[cfg(test)]
+pub(super) mod tests;

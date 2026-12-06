@@ -446,7 +446,7 @@ impl Decoder {
 
     /// Whether the native CUDA BF16 paged QSA kernels (`paged_qk_norm_rope_kv_write_cuda`,
     /// `paged_qsa_prefill_cuda`, `paged_qsa_attention_batch_cuda`) can serve this decoder.
-    pub(in crate::models::qwen4_exp) fn can_use_cuda_paged_qsa(&self, dtype: DType) -> bool {
+    pub fn can_use_cuda_paged_qsa(&self, dtype: DType) -> bool {
         let c = &self.config;
         self.paged.is_some()
             && super::super::super::cuda_paged_qsa_sm_supported()

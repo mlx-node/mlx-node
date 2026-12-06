@@ -17,7 +17,7 @@ use crate::array::{DType, MxArray};
 
 /// Fused prefill hyper-connection combine (`sigmoid(up) * normed` + 4-stream mean).
 #[inline]
-pub(crate) fn prefill_hc_mix(up: &MxArray, normed: &MxArray) -> Result<Option<MxArray>> {
+pub fn prefill_hc_mix(up: &MxArray, normed: &MxArray) -> Result<Option<MxArray>> {
     let handle = unsafe { sys::mlx_qwen4_prefill_hc_mix(up.as_raw_ptr(), normed.as_raw_ptr()) };
     if handle.is_null() {
         Ok(None)
@@ -67,7 +67,7 @@ pub(crate) fn inject_norm_opt(
 
 /// Fused residual injection + per-stream RMSNorm (`mlx_qwen4_inject_norm`).
 #[inline]
-pub(crate) fn inject_norm(
+pub fn inject_norm(
     x: &MxArray,
     branch: &MxArray,
     gate: &MxArray,
@@ -79,7 +79,7 @@ pub(crate) fn inject_norm(
 
 /// Fused single-row Q8 hyper-connection down projection + mixer activation.
 #[inline]
-pub(crate) fn decode_mixer_act(
+pub fn decode_mixer_act(
     x: &MxArray,
     weight: &MxArray,
     scales: &MxArray,
@@ -125,7 +125,7 @@ pub(crate) fn prefill_mixer_act(
 
 /// Fused Q8 hyper-connection up projection + sigmoid + 4-stream weighted mean.
 #[inline]
-pub(crate) fn hyper_up(
+pub fn hyper_up(
     x: &MxArray,
     weight: &MxArray,
     scales: &MxArray,
@@ -150,7 +150,7 @@ pub(crate) fn hyper_up(
 
 /// Compact Q8 dense decode GEMV (`mlx_qwen4_dense_decode`).
 #[inline]
-pub(crate) fn dense_decode(
+pub fn dense_decode(
     x: &MxArray,
     weight: &MxArray,
     scales: &MxArray,
@@ -196,7 +196,7 @@ pub(crate) fn dense_prefill(
 
 /// AOT Metal 4 NAX Q8 dense GEMM for small batches (`R <= 16`, `mlx_qwen4_dense_nax`).
 #[inline]
-pub(crate) fn dense_nax(
+pub fn dense_nax(
     x: &MxArray,
     weight: &MxArray,
     scales: &MxArray,
@@ -220,11 +220,7 @@ pub(crate) fn dense_nax(
 /// AOT Metal 4 NAX symmetric Q8_0 dense GEMM for small batches (`R <= 16`,
 /// no biases buffer, `mlx_qwen4_dense_sym_nax`).
 #[inline]
-pub(crate) fn dense_sym_nax(
-    x: &MxArray,
-    weight: &MxArray,
-    scales: &MxArray,
-) -> Result<Option<MxArray>> {
+pub fn dense_sym_nax(x: &MxArray, weight: &MxArray, scales: &MxArray) -> Result<Option<MxArray>> {
     let raw = unsafe {
         sys::mlx_qwen4_dense_sym_nax(x.as_raw_ptr(), weight.as_raw_ptr(), scales.as_raw_ptr())
     };
@@ -241,7 +237,7 @@ pub(crate) fn dense_sym_nax(
 
 /// Row-batched compact Q8 dense decode (`mlx_qwen4_dense_decode_rows`).
 #[inline]
-pub(crate) fn dense_decode_rows(
+pub fn dense_decode_rows(
     x: &MxArray,
     weight: &MxArray,
     scales: &MxArray,
@@ -327,9 +323,9 @@ pub(crate) fn routed_shared_experts_rows(inputs: &[&MxArray; 22]) -> Result<Opti
 
 /// Direct AOT grouped routed + shared MoE primitive (`mlx_qwen4_grouped_moe`),
 /// admitting arbitrary runtime dims (`H % 256 == 0`, `I % 32 == 0`, `E <= 512`).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[inline]
-pub(crate) fn grouped_moe(inputs: &[&MxArray; 22]) -> Result<Option<MxArray>> {
+pub fn grouped_moe(inputs: &[&MxArray; 22]) -> Result<Option<MxArray>> {
     let ptrs: [*mut sys::mlx_array; 22] = std::array::from_fn(|i| inputs[i].as_raw_ptr());
     let raw = unsafe { sys::mlx_qwen4_grouped_moe(ptrs.as_ptr(), ptrs.len()) };
     if raw.is_null() {
@@ -453,7 +449,7 @@ pub(crate) fn expert_tiles(ids: &MxArray, experts: usize) -> Result<Option<MxArr
 
 /// Sorted expert output weighted combine (`mlx_qwen4_sorted_combine`).
 #[inline]
-pub(crate) fn sorted_combine(
+pub fn sorted_combine(
     values: &MxArray,
     scores: &MxArray,
     inverse: &MxArray,
@@ -722,7 +718,7 @@ pub(crate) fn gated_delta_kernel(
 
 /// Fused causal depthwise window convolution + SiLU (`mlx_qwen4_window_conv`).
 #[inline]
-pub(crate) fn window_conv(
+pub fn window_conv(
     x: &MxArray,
     history: &MxArray,
     weight: &MxArray,
@@ -797,7 +793,7 @@ pub(crate) fn qsa_attention(
 }
 
 /// Test-only probe returning `maxTotalThreadsPerThreadgroup` for a QSA pipeline.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn qsa_attention_pipeline_threads(
@@ -902,7 +898,7 @@ pub(crate) fn gather_window(
 
 /// Outputs of `gdn_verify_batch_deferred`:
 /// `(out, state_out, conv_out, k_tape, v_tape, g_tape, beta_tape)`.
-pub(crate) struct GdnVerifyBatchOutputs {
+pub struct GdnVerifyBatchOutputs {
     pub out: MxArray,
     pub state_out: MxArray,
     pub conv_out: MxArray,
@@ -918,7 +914,7 @@ pub(crate) struct GdnVerifyBatchOutputs {
 /// does not match the Flash-Next `(16, 48, 128, 128)` contract.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gdn_verify_batch_deferred(
+pub fn gdn_verify_batch_deferred(
     qkv: &MxArray,
     z: &MxArray,
     a: &MxArray,
@@ -985,7 +981,7 @@ pub(crate) fn gdn_verify_batch_deferred(
 /// `(state_out, conv_out)` lazily on GPU (zero CPU<->GPU sync).
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gdn_replay_settle(
+pub fn gdn_replay_settle(
     state_in: &MxArray,
     conv_in: &MxArray,
     prev_qkv: &MxArray,
@@ -1022,16 +1018,16 @@ pub(crate) fn gdn_replay_settle(
     )))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static FORCE_PAGED_QSA_BATCH_DECLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// RAII guard returned by [`force_paged_qsa_batch_decline`].
-#[cfg(test)]
-pub(crate) struct PagedQsaBatchDeclineGuard(bool);
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct PagedQsaBatchDeclineGuard(bool);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl Drop for PagedQsaBatchDeclineGuard {
     fn drop(&mut self) {
         FORCE_PAGED_QSA_BATCH_DECLINE.with(|flag| flag.set(self.0));
@@ -1040,8 +1036,8 @@ impl Drop for PagedQsaBatchDeclineGuard {
 
 /// Test-only guard that forces [`paged_qsa_attention_batch`] to return `Ok(None)`
 /// on the current thread so callers exercise their fallback paths cleanly.
-#[cfg(test)]
-pub(crate) fn force_paged_qsa_batch_decline() -> PagedQsaBatchDeclineGuard {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn force_paged_qsa_batch_decline() -> PagedQsaBatchDeclineGuard {
     let prev = FORCE_PAGED_QSA_BATCH_DECLINE.with(|flag| {
         let prev = flag.get();
         flag.set(true);
@@ -1055,7 +1051,7 @@ pub(crate) fn force_paged_qsa_batch_decline() -> PagedQsaBatchDeclineGuard {
 /// supporting unified per-row dense and sparse attention across lanes.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn paged_qsa_attention_batch(
+pub fn paged_qsa_attention_batch(
     queries: &MxArray,
     k_pool: &MxArray,
     v_pool: &MxArray,
@@ -1070,7 +1066,7 @@ pub(crate) fn paged_qsa_attention_batch(
     page_size: usize,
     block_size: usize,
 ) -> Result<Option<MxArray>> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if FORCE_PAGED_QSA_BATCH_DECLINE.with(std::cell::Cell::get) {
         return Ok(None);
     }
@@ -1103,7 +1099,7 @@ pub(crate) fn paged_qsa_attention_batch(
 /// per-row tree ancestor bitmasks (`tree_ancestors`) and tree anchors (`tree_anchors`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn paged_qsa_attention_tree_batch(
+pub fn paged_qsa_attention_tree_batch(
     queries: &MxArray,
     k_pool: &MxArray,
     v_pool: &MxArray,
@@ -1121,7 +1117,7 @@ pub(crate) fn paged_qsa_attention_tree_batch(
     block_size: usize,
     max_active_tokens: usize,
 ) -> Result<Option<MxArray>> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if FORCE_PAGED_QSA_BATCH_DECLINE.with(std::cell::Cell::get) {
         return Ok(None);
     }
@@ -1158,7 +1154,7 @@ pub(crate) fn paged_qsa_attention_tree_batch(
 /// `Int32 [total_rows, topk]` (`-1` padded when `nb < topk`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn paged_indexer_select(
+pub fn paged_indexer_select(
     iq_rot: &MxArray,
     plane: &MxArray,
     block_tables: &MxArray,
@@ -1188,7 +1184,7 @@ pub(crate) fn paged_indexer_select(
 /// AOT small-row dense BF16 projection `X @ W^T` (`mlx_qwen4_small_dense_bf16`)
 /// with BF16 or FP32 output (zero transpose, zero per-row slicing).
 #[inline]
-pub(crate) fn small_dense_bf16(x: &MxArray, w: &MxArray, out_f32: bool) -> Result<Option<MxArray>> {
+pub fn small_dense_bf16(x: &MxArray, w: &MxArray, out_f32: bool) -> Result<Option<MxArray>> {
     let raw = unsafe { sys::mlx_qwen4_small_dense_bf16(x.as_raw_ptr(), w.as_raw_ptr(), out_f32) };
     if raw.is_null() {
         Ok(None)
@@ -1228,7 +1224,7 @@ pub(crate) fn gdn_ab_proj_f32(
 /// (`mlx_qwen4_fused_router`): returns `(ids [..., top_k] u32, scores [..., top_k] bf16,
 /// shared_gate_logit [..., 1] bf16)` where `shared_gate_logit` is pre-sigmoid.
 #[inline]
-pub(crate) fn fused_router(
+pub fn fused_router(
     x: &MxArray,
     gate_w_bf16: &MxArray,
     shared_w_bf16: &MxArray,
@@ -1262,7 +1258,7 @@ pub(crate) fn fused_router(
 
 /// AOT 4-stream BF16 mean (`mlx_qwen4_stream_mean_bf16`, FP32 stream-order sum -> BF16).
 #[inline]
-pub(crate) fn stream_mean_bf16(x: &MxArray) -> Result<Option<MxArray>> {
+pub fn stream_mean_bf16(x: &MxArray) -> Result<Option<MxArray>> {
     let raw = unsafe { sys::mlx_qwen4_stream_mean_bf16(x.as_raw_ptr()) };
     if raw.is_null() {
         Ok(None)
@@ -1299,7 +1295,7 @@ pub(crate) fn lm_head_q8_argmax(
 /// returning `(out_y [1, L, 6144], out_state [L, 48, 128, 128], out_conv [L, hist_len, 10240])`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gdn_decode_batch(
+pub fn gdn_decode_batch(
     qkv: &MxArray,
     z: &MxArray,
     a: &MxArray,
@@ -1348,7 +1344,7 @@ pub(crate) fn gdn_decode_batch(
 /// AOT tree-topology deferred-fold GDN verify kernel (`mlx_qwen4_gdn_verify_tree_deferred`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gdn_verify_tree_deferred(
+pub fn gdn_verify_tree_deferred(
     qkv: &MxArray,
     z: &MxArray,
     a: &MxArray,
@@ -1420,7 +1416,7 @@ pub(crate) fn gdn_verify_tree_deferred(
 /// residual add (`mlx_qwen4_ple_gate_conv_metal`), returning `(out_x, history_out [9, 4H])`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn ple_gate_conv_metal(
+pub fn ple_gate_conv_metal(
     x: &MxArray,
     key: &MxArray,
     value: &MxArray,
@@ -1462,7 +1458,7 @@ pub(crate) fn ple_gate_conv_metal(
 }
 
 /// Outputs of [`sparse_qsa_qkv_prep_store`]: staged Q plus updated pool handles.
-pub(crate) struct SparseQsaPrepOutputs {
+pub struct SparseQsaPrepOutputs {
     pub q_staged: MxArray,
     pub k_pool: MxArray,
     pub v_pool: MxArray,
@@ -1474,7 +1470,7 @@ pub(crate) struct SparseQsaPrepOutputs {
 /// paged KV pool store (`mlx_qwen4_sparse_qsa_qkv_prep_store`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn sparse_qsa_qkv_prep_store(
+pub fn sparse_qsa_qkv_prep_store(
     qg: &MxArray,
     k_in: &MxArray,
     v_in: &MxArray,
@@ -1561,7 +1557,7 @@ pub(crate) fn sparse_qsa_qkv_prep_store(
 /// (`mlx_qwen4_sparse_qsa_prefill`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn sparse_qsa_prefill(
+pub fn sparse_qsa_prefill(
     q_staged: &MxArray,
     k_pool: &MxArray,
     v_pool: &MxArray,
@@ -1612,7 +1608,7 @@ pub(crate) fn sparse_qsa_prefill(
 /// (`qkv + gate`, `q + k + v + iq + ik`, `shared_gate + up`, `ple_key + value`)
 /// share `(xq, x_sa)` without re-running `qwen4_prefill_quantize_x_bf16`.
 #[derive(Clone)]
-pub(crate) struct QuantizedPrefillInput {
+pub struct QuantizedPrefillInput {
     pub xq: MxArray,
     pub x_sa: MxArray,
     pub rows: usize,
@@ -1624,7 +1620,7 @@ impl QuantizedPrefillInput {
     /// Quantize a BF16 prefill activation tensor `[..., K]` (`rows >= 33`,
     /// `K >= 64 && K % 64 == 0`, `rows <= 65536`) on Metal 4 NAX hosts.
     /// Returns `Ok(None)` when ineligible (CUDA, non-NAX, small M, wrong dtype/shape).
-    pub(crate) fn try_new(x: &MxArray) -> Result<Option<Self>> {
+    pub fn try_new(x: &MxArray) -> Result<Option<Self>> {
         if crate::accelerator::cuda_ops_available()
             || !crate::engine::persistence::compiled_forward_backend_available()
             || !prefill_int8_available()
@@ -1808,7 +1804,7 @@ fn gdn_prefill_fused_inner(
 /// out_history [3, qkv_width] bf16)`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gdn_prefill_fused(
+pub fn gdn_prefill_fused(
     qkv: &MxArray,
     z: &MxArray,
     a: &MxArray,
@@ -1844,10 +1840,10 @@ pub(crate) fn gdn_prefill_fused(
 /// Test-only variant of [`gdn_prefill_fused`] that forces the sequential
 /// non-NAX scan path on the `Qwen4GdnPrefill` primitive without mutating
 /// process-wide environment variables.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gdn_prefill_fused_force_non_nax(
+pub fn gdn_prefill_fused_force_non_nax(
     qkv: &MxArray,
     z: &MxArray,
     a: &MxArray,
@@ -1887,13 +1883,13 @@ pub(crate) fn gdn_prefill_fused_force_non_nax(
 
 /// Tiled64 Q8_0 linear epilogue modes (matches `qwen4_tiled64_abi.h`).
 #[allow(dead_code)]
-pub(crate) const TILED64_EP_NONE: i32 = 0;
+pub const TILED64_EP_NONE: i32 = 0;
 #[allow(dead_code)]
-pub(crate) const TILED64_EP_SILU_DIV4: i32 = 1;
+pub const TILED64_EP_SILU_DIV4: i32 = 1;
 #[allow(dead_code)]
-pub(crate) const TILED64_EP_SWIGLU: i32 = 2;
+pub const TILED64_EP_SWIGLU: i32 = 2;
 #[allow(dead_code)]
-pub(crate) const TILED64_EP_HCMIX: i32 = 3;
+pub const TILED64_EP_HCMIX: i32 = 3;
 
 /// Repack row-major `q8_symmetric_128` (`weight [N, K/4]` u32, `scales [N, K/32]` f16)
 /// into Splash Tiled64 Q8_0 (`plane0 [N/64, K/32, 64, 32]` u8, `meta [N/64, K/32, 64]` f16).
@@ -1925,7 +1921,7 @@ pub(crate) fn repack_q8_to_tiled64(
 /// sibling Tiled64 Q8_0 prefill projections (`mlx_qwen4_tiled64_int8_quantize`).
 #[inline]
 #[allow(dead_code)]
-pub(crate) fn tiled64_int8_quantize(x: &MxArray) -> Result<Option<(MxArray, MxArray)>> {
+pub fn tiled64_int8_quantize(x: &MxArray) -> Result<Option<(MxArray, MxArray)>> {
     let (mut xq, mut x_sa) = (std::ptr::null_mut(), std::ptr::null_mut());
     let ok = unsafe { sys::mlx_qwen4_tiled64_int8_quantize(x.as_raw_ptr(), &mut xq, &mut x_sa) };
     if !ok {
@@ -1976,7 +1972,7 @@ pub(crate) fn tiled64_q8_prefill_int8(
 /// (`0 = plain`, `1 = silu_div4`, `2 = swiglu`, `3 = hcmix`).
 #[inline]
 #[allow(dead_code)]
-pub(crate) fn tiled64_q8_linear(
+pub fn tiled64_q8_linear(
     x: &MxArray,
     plane0: &MxArray,
     meta: &MxArray,
@@ -2004,7 +2000,7 @@ pub(crate) fn tiled64_q8_linear(
 /// `hc_inject` (`2 * sigmoid(w * post_scale)`) (`mlx_qwen4_hc_down_inject_fused`).
 #[inline]
 #[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn hc_down_inject_fused(
+pub fn hc_down_inject_fused(
     x: &MxArray,
     w_down: &MxArray,
     scales_down: &MxArray,
@@ -2064,7 +2060,7 @@ pub(crate) fn hc_inject_scale_bf16(w: &MxArray, inv_hc: f32) -> Result<Option<Mx
 
 /// Gate buffer layout modes for gated paged QSA attention.
 #[allow(dead_code)]
-pub(crate) const PAGED_QSA_GATE_INTERLEAVED_QG: i32 = 0;
+pub const PAGED_QSA_GATE_INTERLEAVED_QG: i32 = 0;
 #[allow(dead_code)]
 pub(crate) const PAGED_QSA_GATE_PACKED: i32 = 1;
 
@@ -2073,7 +2069,7 @@ pub(crate) const PAGED_QSA_GATE_PACKED: i32 = 1;
 /// (`mlx_qwen4_paged_qsa_attention_gated_batch`).
 #[inline]
 #[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn paged_qsa_attention_gated_batch(
+pub fn paged_qsa_attention_gated_batch(
     queries: &MxArray,
     k_pool: &MxArray,
     v_pool: &MxArray,
@@ -2090,7 +2086,7 @@ pub(crate) fn paged_qsa_attention_gated_batch(
     gate_buf: &MxArray,
     gate_mode: i32,
 ) -> Result<Option<MxArray>> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if FORCE_PAGED_QSA_BATCH_DECLINE.with(std::cell::Cell::get) {
         return Ok(None);
     }
@@ -2145,7 +2141,7 @@ pub(crate) fn paged_qsa_attention_tree_gated_batch(
     gate_buf: &MxArray,
     gate_mode: i32,
 ) -> Result<Option<MxArray>> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if FORCE_PAGED_QSA_BATCH_DECLINE.with(std::cell::Cell::get) {
         return Ok(None);
     }
@@ -2182,17 +2178,17 @@ pub(crate) fn paged_qsa_attention_tree_gated_batch(
 #[allow(dead_code)]
 pub(crate) const PREFILL_MOE_FMT_AUTO: i32 = -1;
 #[allow(dead_code)]
-pub(crate) const PREFILL_MOE_FMT_Q4K: i32 = 0;
+pub const PREFILL_MOE_FMT_Q4K: i32 = 0;
 #[allow(dead_code)]
-pub(crate) const PREFILL_MOE_FMT_Q5K: i32 = 1;
+pub const PREFILL_MOE_FMT_Q5K: i32 = 1;
 #[allow(dead_code)]
-pub(crate) const PREFILL_MOE_FMT_Q6K: i32 = 2;
+pub const PREFILL_MOE_FMT_Q6K: i32 = 2;
 #[allow(dead_code)]
 pub(crate) const PREFILL_MOE_FMT_AFFINE_Q4_G32: i32 = 3;
 #[allow(dead_code)]
 pub(crate) const PREFILL_MOE_FMT_AFFINE_Q5_G32: i32 = 4;
 #[allow(dead_code)]
-pub(crate) const PREFILL_MOE_FMT_AFFINE_Q8_G32: i32 = 5;
+pub const PREFILL_MOE_FMT_AFFINE_Q8_G32: i32 = 5;
 #[allow(dead_code)]
 pub(crate) const PREFILL_MOE_FMT_AFFINE_Q4_G64: i32 = 6;
 #[allow(dead_code)]
@@ -2204,7 +2200,7 @@ pub(crate) const PREFILL_MOE_FMT_Q8_0_SYM_G32: i32 = 9;
 
 /// Optional unified shared-expert inputs for [`prefill_moe_fused`].
 #[allow(dead_code)]
-pub(crate) struct PrefillMoeSharedInputs<'a> {
+pub struct PrefillMoeSharedInputs<'a> {
     pub gate_w: &'a MxArray,
     pub gate_s: &'a MxArray,
     pub gate_b: Option<&'a MxArray>,
@@ -2221,7 +2217,7 @@ pub(crate) struct PrefillMoeSharedInputs<'a> {
 
 /// Inputs for [`prefill_moe_fused`] (`mlx_qwen4_prefill_moe_fused`).
 #[allow(dead_code)]
-pub(crate) struct PrefillMoeFusedInputs<'a> {
+pub struct PrefillMoeFusedInputs<'a> {
     pub x: &'a MxArray,
     pub route_indices: &'a MxArray,
     pub route_weights: &'a MxArray,
@@ -2245,7 +2241,7 @@ pub(crate) struct PrefillMoeFusedInputs<'a> {
 /// AOT 4-stage indirect unified MoE prefill (`mlx_qwen4_prefill_moe_fused`).
 #[inline]
 #[allow(dead_code)]
-pub(crate) fn prefill_moe_fused(args: &PrefillMoeFusedInputs<'_>) -> Result<Option<MxArray>> {
+pub fn prefill_moe_fused(args: &PrefillMoeFusedInputs<'_>) -> Result<Option<MxArray>> {
     let opt = |a: Option<&MxArray>| a.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
     let (sg_w, sg_s, sg_b, su_w, su_s, su_b, sd_w, sd_s, sd_b, sg_logit, s_gu_fmt, s_dn_fmt) =
         match &args.shared {
@@ -2326,7 +2322,7 @@ pub(crate) fn prefill_moe_fused(args: &PrefillMoeFusedInputs<'_>) -> Result<Opti
 /// (`mlx_qwen4_ple_gate_conv_tree_metal`).
 #[inline]
 #[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn ple_gate_conv_tree_metal(
+pub fn ple_gate_conv_tree_metal(
     x: &MxArray,
     key: &MxArray,
     value: &MxArray,

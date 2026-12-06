@@ -213,7 +213,7 @@ impl Config {
         Ok(())
     }
     /// Splash `servedContextTokens`: the native window, or the YaRN window.
-    pub(crate) fn served_context_tokens(&self) -> u32 {
+    pub fn served_context_tokens(&self) -> u32 {
         self.rope_scaling
             .served_context_tokens(self.max_position_embeddings.min(u32::MAX as usize) as u32)
     }

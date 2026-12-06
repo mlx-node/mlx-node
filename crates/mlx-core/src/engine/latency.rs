@@ -69,7 +69,7 @@ const NANOS_PER_MS: u64 = 1_000_000;
 /// updated from any thread. Bucket b holds (b - 1, b] ms and reads as b, or
 /// as the maximum where that is lower; latencies past the buckets share the
 /// last one, which reads as the maximum.
-pub(crate) struct FineLatencyHistogram {
+pub struct FineLatencyHistogram {
     buckets: Box<[AtomicU64]>,
     total_ns: AtomicU64,
     max_ns: AtomicU64,

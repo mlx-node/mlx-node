@@ -13,7 +13,7 @@ use super::*;
 /// - `NextAttnMix`: layer `l + 1`'s `attn_hyper_connection` mix output
 ///   (RadixArk `Qwen4-35B-A3B-Dflash2`, 40L / 2048H).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in super::super) enum TapMode {
+pub enum TapMode {
     StreamMean,
     NextAttnMix,
 }
@@ -21,12 +21,12 @@ pub(in super::super) enum TapMode {
 /// Whether a target of config `c` pairs with a DFlash2 draft trained on
 /// layer `l + 1`'s `attn_hyper_connection` mix output instead of layer `l`'s
 /// stream mean (`Qwen4-35B-A3B`: 40 layers, hidden 2048).
-pub(in super::super) fn draft_reads_next_mix(c: &Config) -> bool {
+pub fn draft_reads_next_mix(c: &Config) -> bool {
     c.num_hidden_layers == 40 && c.hidden_size == 2048
 }
 
 impl TapMode {
-    pub(in super::super) fn for_config(c: &Config) -> Self {
+    pub fn for_config(c: &Config) -> Self {
         if draft_reads_next_mix(c) {
             Self::NextAttnMix
         } else {
@@ -46,15 +46,15 @@ pub(super) fn to_bf16(x: &MxArray) -> Result<MxArray> {
 }
 
 /// The taps of one finished pass.
-pub(in super::super) struct TappedRows {
+pub struct TappedRows {
     /// The sequence row of the pass's first row.
-    pub(in super::super) first: usize,
+    pub first: usize,
     /// One `[1, rows, hidden]` bf16 array per tapped layer, in tap order.
-    pub(in super::super) hidden: Vec<MxArray>,
+    pub hidden: Vec<MxArray>,
 }
 
 impl TappedRows {
-    pub(in super::super) fn rows(&self) -> Result<usize> {
+    pub fn rows(&self) -> Result<usize> {
         Ok(self.hidden[0].shape_at(1)? as usize)
     }
 }
@@ -63,7 +63,7 @@ impl TappedRows {
 /// last take. Finished passes cover consecutive rows: a pass that starts at
 /// row `r` drops what earlier passes recorded from `r` on (a replay, or rows
 /// a verify commit rolled back).
-pub(super) struct HiddenTaps {
+pub struct HiddenTaps {
     layers: Vec<usize>,
     mode: TapMode,
     running: Vec<Option<MxArray>>,
@@ -84,11 +84,7 @@ impl HiddenTaps {
         Self::new_with_mode(layers, num_layers, TapMode::StreamMean)
     }
 
-    pub(super) fn new_with_mode(
-        layers: &[usize],
-        num_layers: usize,
-        mode: TapMode,
-    ) -> Result<Self> {
+    pub fn new_with_mode(layers: &[usize], num_layers: usize, mode: TapMode) -> Result<Self> {
         let out_of_range = match mode {
             TapMode::StreamMean => layers.iter().any(|&layer| layer >= num_layers),
             TapMode::NextAttnMix => layers.iter().any(|&layer| layer + 1 >= num_layers),
@@ -121,7 +117,7 @@ impl HiddenTaps {
         self.mode
     }
 
-    pub(super) fn needs_next_mix_tap(&self, layer: usize) -> bool {
+    pub fn needs_next_mix_tap(&self, layer: usize) -> bool {
         !self.pass_skipped
             && self.mode == TapMode::NextAttnMix
             && layer > 0
@@ -140,7 +136,7 @@ impl HiddenTaps {
     }
 
     /// A pass starts at its first layer.
-    pub(super) fn begin(&mut self) {
+    pub fn begin(&mut self) {
         self.running.iter_mut().for_each(|tap| *tap = None);
         self.pass_skipped = false;
     }
@@ -170,7 +166,7 @@ impl HiddenTaps {
     /// residual streams `[1, rows, hc * hidden]`, in row order. A layer run
     /// again (a replay) replaces what the earlier run tapped. No-op in
     /// [`TapMode::NextAttnMix`].
-    pub(super) fn tap(
+    pub fn tap(
         &mut self,
         layer: usize,
         outputs: &[MxArray],
@@ -198,7 +194,7 @@ impl HiddenTaps {
     /// mix output `mixed` (`[1, rows, hidden]`). In [`TapMode::NextAttnMix`],
     /// stores BF16 `mixed` at the slot whose target layer is `layer - 1`.
     /// No-op in [`TapMode::StreamMean`] or at `layer == 0`.
-    pub(super) fn tap_mix(&mut self, layer: usize, mixed: &MxArray) -> Result<()> {
+    pub fn tap_mix(&mut self, layer: usize, mixed: &MxArray) -> Result<()> {
         if self.pass_skipped || self.mode != TapMode::NextAttnMix || layer == 0 {
             return Ok(());
         }
@@ -211,7 +207,7 @@ impl HiddenTaps {
 
     /// The pass in flight, whose first row is sequence row `first`, ran its
     /// last layer.
-    pub(super) fn finish(&mut self, first: usize) -> Result<()> {
+    pub fn finish(&mut self, first: usize) -> Result<()> {
         if self.pass_skipped {
             self.pass_skipped = false;
             return Ok(());
@@ -264,7 +260,7 @@ impl HiddenTaps {
             .map_or(&[], |pass| pass.hidden.as_slice())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn passes(&self) -> &[TappedRows] {
         &self.passes
     }
@@ -280,7 +276,7 @@ impl HiddenTaps {
     }
 
     /// The finished passes since the last take.
-    pub(super) fn take(&mut self) -> Vec<TappedRows> {
+    pub fn take(&mut self) -> Vec<TappedRows> {
         std::mem::take(&mut self.passes)
     }
 
@@ -296,7 +292,7 @@ impl HiddenTaps {
 /// (`[1, rows, hc * hidden]`, stream `s` at columns `s * hidden..`), its
 /// fp32 sum taken in stream order.
 pub(super) fn stream_mean(x: &MxArray, hc: usize, hidden: usize) -> Result<MxArray> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     STREAM_MEANS.with(|n| n.set(n.get() + 1));
     if hc == 4 && x.dtype()? == DType::BFloat16 {
         if super::super::cuda_qwen4_fast_enabled() {
@@ -324,14 +320,14 @@ pub(super) fn stream_mean(x: &MxArray, hc: usize, hidden: usize) -> Result<MxArr
     sum.div_scalar(hc as f64)?.astype(DType::BFloat16)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static STREAM_MEANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Test-only: the stream means built on this thread.
-#[cfg(test)]
-pub(in super::super) fn stream_means() -> u64 {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn stream_means() -> u64 {
     STREAM_MEANS.with(std::cell::Cell::get)
 }
 

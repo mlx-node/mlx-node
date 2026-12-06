@@ -1,12 +1,12 @@
 // Existing submodules
-pub(crate) mod alloc;
+pub mod alloc;
 pub mod attention;
 pub mod banded_attention;
 mod handle;
 pub mod kv_int8;
 pub mod mask;
 pub mod padding;
-pub(crate) mod purgeable;
+pub mod purgeable;
 pub mod state_codec;
 
 // New submodules (decomposed from this file)
@@ -55,14 +55,14 @@ pub use memory::{
     set_memory_limit, set_thread_tf32, synchronize, synchronize_and_clear_cache,
 };
 
-#[cfg(test)]
-pub(crate) use data::fail_native_call_at;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use data::fail_native_call_at;
 #[cfg(test)]
 pub(crate) use data::host_waits;
-#[cfg(test)]
-pub(crate) use data::take_waited_evals;
-#[cfg(test)]
-pub(crate) use data::unready_id_reads;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use data::take_waited_evals;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use data::unready_id_reads;
 
 use mlx_sys as sys;
 use napi::bindgen_prelude::*;
@@ -124,7 +124,7 @@ pub struct MxArray {
 }
 
 impl MxArray {
-    pub(crate) fn from_handle(handle: *mut sys::mlx_array, context: &str) -> Result<Self> {
+    pub fn from_handle(handle: *mut sys::mlx_array, context: &str) -> Result<Self> {
         #[cfg(all(test, windows))]
         windows_test_thread_cleanup::arm();
         Ok(Self {

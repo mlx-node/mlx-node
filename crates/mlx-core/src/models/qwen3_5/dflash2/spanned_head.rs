@@ -956,8 +956,8 @@ impl DFlash2Model {
         self.compiled.spanned_sliding_window = true;
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_draft_af4g64_opt_in(&self) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn is_draft_af4g64_opt_in(&self) -> bool {
         self.compiled.draft_af4g64_opt_in
     }
 
@@ -1041,7 +1041,7 @@ impl DFlash2Model {
 
     /// True when the optional draft-only `af4g64` / `a4g64@t64` `lm_head` is
     /// currently materialized and resident in this model's cache.
-    pub(crate) fn has_prebuilt_draft_af4g64_head(&self) -> bool {
+    pub fn has_prebuilt_draft_af4g64_head(&self) -> bool {
         self.compiled
             .draft_af4g64
             .lock()

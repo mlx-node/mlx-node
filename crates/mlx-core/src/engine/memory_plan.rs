@@ -45,7 +45,7 @@ const LEDGER_MARGIN_FLOOR_BYTES: u64 = GIB;
 
 /// Which margin a plan keeps out of the working set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Margin {
+pub enum Margin {
     /// Splash's: the memory governor keeps the model inside its budget.
     Ledger,
     /// 15% + 1 GiB, for a model no governor guards.
@@ -85,20 +85,20 @@ pub(crate) fn recommended_working_set() -> Option<u64> {
 
 /// What a load reads from the device to plan and audit against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LiveMemory {
+pub struct LiveMemory {
     pub working_set_bytes: u64,
     pub active_bytes: u64,
     /// Every KV pool registered with the cache-limit coordinator.
     pub registered_pool_bytes: u64,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// Stands in for the device on this thread.
     pub(crate) static LIVE_MEMORY_OVERRIDE: std::cell::Cell<Option<LiveMemory>> =
         const { std::cell::Cell::new(None) };
     /// Makes the device unreadable on this thread.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) static LIVE_MEMORY_UNREADABLE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
@@ -228,11 +228,11 @@ fn effective_working_set() -> Option<u64> {
 /// or CUDA `total_device_bytes` on non-Metal CUDA hosts) or MLX's active bytes
 /// are unreadable.
 pub(crate) fn live_memory() -> Option<LiveMemory> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if LIVE_MEMORY_UNREADABLE.with(std::cell::Cell::get) {
         return None;
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(live) = LIVE_MEMORY_OVERRIDE.with(std::cell::Cell::get) {
         return Some(live);
     }
@@ -266,7 +266,7 @@ pub(crate) fn automatic_hard_budget() -> Result<u64, String> {
 /// What set the hard budget (Splash `memoryBound`): a `--max-memory` equal to
 /// the budget counts as the flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MemoryBound {
+pub enum MemoryBound {
     MaxMemory,
     DeviceMemory,
 }
@@ -314,7 +314,7 @@ fn pages_for_aligned_region(bytes_per_page: u64) -> u64 {
 /// `layers` full-attention layers of `heads` K/V heads and, with an
 /// `index_dimension`, a bf16 block index beside them in every page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct KvLayout {
+pub struct KvLayout {
     pub layers: u64,
     pub heads: u64,
     pub head_dim: u64,
@@ -372,20 +372,20 @@ impl KvLayout {
 
     /// K/V and index bytes of one page across every layer
     /// (`bytesPerModelPage`).
-    pub(crate) fn page_bytes(&self) -> u64 {
+    pub fn page_bytes(&self) -> u64 {
         self.layers
             * (2 * (self.data_bytes_per_layer_page() + self.scale_bytes_per_layer_page())
                 + self.index_bytes_per_layer_page())
     }
 
     /// K/V and index bytes of one token row across every layer.
-    #[cfg(test)]
-    pub(crate) fn row_bytes(&self) -> u64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn row_bytes(&self) -> u64 {
         self.page_bytes() / KV_PAGE_TOKENS
     }
 
     /// `extentAlignmentPages`.
-    pub(crate) fn extent_alignment_pages(&self) -> u64 {
+    pub fn extent_alignment_pages(&self) -> u64 {
         let pages = match self.format {
             KvFormat::Bf16 => pages_for_aligned_region(self.data_bytes_per_layer_page()),
             KvFormat::Int8 => lcm(
@@ -404,7 +404,7 @@ impl KvLayout {
     }
 
     /// `minimumExtentPages`.
-    pub(crate) fn minimum_extent_pages(&self) -> u64 {
+    pub fn minimum_extent_pages(&self) -> u64 {
         let unit = self.extent_alignment_pages() * self.page_bytes();
         if unit == 0 {
             return 0;
@@ -425,7 +425,7 @@ impl KvLayout {
     /// `extentPagesFor`: of the extent sizes that fit `pages`, the one that
     /// leaves the fewest pages over, the one nearest the target on a tie; 0
     /// when `pages` is below the smallest.
-    pub(crate) fn extent_pages_for(&self, pages: u64) -> u64 {
+    pub fn extent_pages_for(&self, pages: u64) -> u64 {
         let step = self.extent_alignment_pages();
         let smallest = self.minimum_extent_pages();
         if smallest == 0 || pages < smallest {
@@ -461,7 +461,7 @@ impl KvLayout {
 
     /// `kvRunwayPages(minimumExtentPages)`: the whole smallest extents that
     /// hold the warmup pages.
-    pub(crate) fn runway_pages(&self) -> u64 {
+    pub fn runway_pages(&self) -> u64 {
         let extent = self.minimum_extent_pages();
         if extent == 0 {
             return 0;
@@ -479,7 +479,7 @@ pub(crate) fn dflash2_lane_state_bytes(recurrent_state_bytes: u64, draft_lane_by
 
 /// What the load measured (Splash `ModelMemoryFootprint`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MemoryFootprint {
+pub struct MemoryFootprint {
     /// Metal `recommendedMaxWorkingSetSize`.
     pub working_set_bytes: u64,
     /// `--max-memory`.
@@ -504,7 +504,7 @@ pub(crate) struct MemoryFootprint {
 /// One lane kind of one request: its state besides KV, the layout its KV
 /// is priced in, the rows a verify writes past the kept ones, and the
 /// bytes a turn of `W` tokens allocates besides KV at its peak.
-pub(crate) struct LaneShape<'a> {
+pub struct LaneShape<'a> {
     pub trained: u32,
     pub lane_bytes: u64,
     pub layout: KvLayout,
@@ -515,7 +515,7 @@ pub(crate) struct LaneShape<'a> {
 /// The paged pool lane: KV in blocks of `bytes_per_block` across `layers`
 /// layers. The pool grows one layer at a time, so its maximum keeps one
 /// layer's bytes free for the last grow's copy.
-pub(crate) struct PoolInput<'a> {
+pub struct PoolInput<'a> {
     pub shape: LaneShape<'a>,
     pub bytes_per_block: u64,
     pub layers: u64,
@@ -543,7 +543,7 @@ impl PoolInput<'_> {
     }
 
     /// The pool this lane plans from a dynamic budget of `dynamic`.
-    pub(crate) fn plan_at(&self, dynamic: u64) -> PoolPlan {
+    pub fn plan_at(&self, dynamic: u64) -> PoolPlan {
         let (lane, blocks) = plan_lane(dynamic, &self.shape, self.kv(None));
         let max_blocks = blocks.min(u64::from(u32::MAX)) as u32;
         PoolPlan {
@@ -559,17 +559,17 @@ impl PoolInput<'_> {
 /// Splash `ContextBounds` without spilling: the trained window and the
 /// longest one resident KV holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ContextBounds {
+pub struct ContextBounds {
     pub window: u32,
     pub resident: u32,
 }
 
 impl ContextBounds {
-    pub(crate) fn maximum(&self) -> u32 {
+    pub fn maximum(&self) -> u32 {
         self.window.min(self.resident)
     }
 
-    pub(crate) fn bound(&self) -> &'static str {
+    pub fn bound(&self) -> &'static str {
         if self.maximum() == self.window {
             "model"
         } else {
@@ -596,7 +596,7 @@ pub(crate) fn check_max_context(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LanePlan {
+pub struct LanePlan {
     pub window: ContextBounds,
     pub lane_bytes: u64,
     /// Splash `kvExtentPages` of the budget left at the window.
@@ -612,7 +612,7 @@ pub(crate) struct LanePlan {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PoolPlan {
+pub struct PoolPlan {
     pub max_blocks: u32,
     pub runway_blocks: u32,
     pub bytes_per_block: u64,
@@ -637,7 +637,7 @@ impl PoolPlan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct MemoryPlan {
+pub struct MemoryPlan {
     pub footprint: MemoryFootprint,
     pub margin_bytes: u64,
     pub hard_budget_bytes: u64,
@@ -648,7 +648,7 @@ pub(crate) struct MemoryPlan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PlanError {
+pub enum PlanError {
     WorkingSetTooSmall {
         working_set: u64,
         margin: u64,
@@ -908,7 +908,7 @@ impl MemoryPlan {
     /// Splash `evaluateEngineMemoryPlan` over the paged pool lane (every
     /// turn's, a DFlash2 turn's included); a load without a pool plans its
     /// footprint only.
-    pub(crate) fn evaluate(
+    pub fn evaluate(
         footprint: MemoryFootprint,
         pool: Option<PoolInput<'_>>,
     ) -> Result<Self, PlanError> {
@@ -1013,7 +1013,7 @@ impl MemoryPlan {
     }
 
     /// A plan of nothing but the lanes a test installs.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     fn bare() -> Self {
         Self {
             footprint: MemoryFootprint {
@@ -1054,8 +1054,8 @@ impl MemoryPlan {
 
     /// A plan of `dynamic` bytes for scheduled state and no lanes, for tests
     /// of a family whose fixtures have no plan.
-    #[cfg(test)]
-    pub(crate) fn with_dynamic(dynamic: u64) -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn with_dynamic(dynamic: u64) -> Self {
         Self {
             hard_budget_bytes: u64::MAX,
             dynamic_budget_bytes: dynamic,
@@ -1100,7 +1100,7 @@ impl MemoryPlan {
     }
 
     /// The ceiling every live check uses: the hard budget less the reserves.
-    pub(crate) fn ceiling_bytes(&self) -> u64 {
+    pub fn ceiling_bytes(&self) -> u64 {
         self.hard_budget_bytes
             .saturating_sub(PIPELINE_RESERVE_BYTES)
             .saturating_sub(RUNTIME_OVERHEAD_RESERVE_BYTES)
@@ -1268,7 +1268,7 @@ pub(crate) fn audit(plan: &MemoryPlan, measured: MeasuredMemory) -> Result<(), S
 /// it from a dynamic budget, holds `tokens` (Splash's KV allowance of
 /// `planParts`, as the budget a lane plans from); `u64::MAX` when none does.
 /// Each window grows with the budget.
-pub(crate) fn allowance_dynamic_bytes(lanes: &[&dyn Fn(u64) -> u32], tokens: u32) -> u64 {
+pub fn allowance_dynamic_bytes(lanes: &[&dyn Fn(u64) -> u32], tokens: u32) -> u64 {
     let holds = |dynamic: u64| lanes.iter().all(|window| window(dynamic) >= tokens);
     let mut high = GIB;
     while !holds(high) {
@@ -1292,7 +1292,7 @@ pub(crate) fn allowance_dynamic_bytes(lanes: &[&dyn Fn(u64) -> u32], tokens: u32
 /// The rows of a table one id per token of a `TABLE_SHARE_TOKENS`-token
 /// prompt per stage reads, at most the table's `rows` (Splash
 /// `tableShareBytes` without its working bytes).
-pub(crate) fn table_share_bytes(ids_per_token: u64, rows: u64, row_bytes: u64) -> u64 {
+pub fn table_share_bytes(ids_per_token: u64, rows: u64, row_bytes: u64) -> u64 {
     TABLE_SHARE_TOKENS
         .saturating_mul(ids_per_token)
         .min(rows)
@@ -1302,7 +1302,7 @@ pub(crate) fn table_share_bytes(ids_per_token: u64, rows: u64, row_bytes: u64) -
 /// A store the plan may stream (Splash `StreamedPart`): all of it, and what
 /// the floors charge it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StreamedPart {
+pub struct StreamedPart {
     pub all: u64,
     pub minimum: u64,
 }
@@ -1334,7 +1334,7 @@ pub(crate) struct StreamedInputs {
 /// Splash `StreamedMemoryPlan` of the stores: the experts whole, or the
 /// store's cap, and the row cache's bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StorePlan {
+pub struct StorePlan {
     pub whole: bool,
     pub expert_cap_bytes: u64,
     pub row_cache_bytes: u64,

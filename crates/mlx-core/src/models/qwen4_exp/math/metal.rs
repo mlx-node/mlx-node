@@ -33,10 +33,7 @@ fn grouped_shared_supported(w: &super::super::weights::Weight) -> bool {
 
 /// Symmetric Q8_0 NAX dense GEMM (`qwen4_q8_sym_nax_m16`, no biases buffer) for
 /// `M in 1..=16` on Metal 4 NAX hardware.
-pub(in crate::models::qwen4_exp) fn dense_sym_nax(
-    w: &super::super::weights::Weight,
-    x: &MxArray,
-) -> Result<Option<MxArray>> {
+pub fn dense_sym_nax(w: &super::super::weights::Weight, x: &MxArray) -> Result<Option<MxArray>> {
     if !w.q8_symmetric_128
         || w.mode != "affine"
         || w.bits != 8
@@ -54,7 +51,7 @@ pub(in crate::models::qwen4_exp) fn dense_sym_nax(
 
 /// Two opaque launches over the existing K-quant gate/up and down banks.
 /// The caller owns slot leases; every current bank and mapping is a graph input.
-pub(in crate::models::qwen4_exp) fn routed_experts(
+pub fn routed_experts(
     x: &MxArray,
     ids: &MxArray,
     scores: &MxArray,
@@ -117,7 +114,7 @@ pub(in crate::models::qwen4_exp) fn routed_experts(
 
 /// The shared Q8 branch joins the two routed kernels without changing either
 /// branch's GEMV accumulation, activation rounding or final addition order.
-pub(in crate::models::qwen4_exp) fn routed_shared_experts(
+pub fn routed_shared_experts(
     x: &MxArray,
     ids: &MxArray,
     scores: &MxArray,
@@ -196,7 +193,7 @@ pub(in crate::models::qwen4_exp) fn routed_shared_experts(
 
 /// Wide sorted assignments read the original token matrix. Every bank and row
 /// map remains an explicit graph input, including mutable partial-residency banks.
-pub(in crate::models::qwen4_exp) fn prefill_indirect(
+pub fn prefill_indirect(
     x: &MxArray,
     ids: &MxArray,
     token_rows: &MxArray,
@@ -249,10 +246,7 @@ pub(in crate::models::qwen4_exp) fn prefill_indirect(
     )
 }
 
-pub(in crate::models::qwen4_exp) fn expert_tiles(
-    ids: &MxArray,
-    experts: usize,
-) -> Result<Option<MxArray>> {
+pub fn expert_tiles(ids: &MxArray, experts: usize) -> Result<Option<MxArray>> {
     if !crate::engine::persistence::compiled_forward_backend_available() {
         return Ok(None);
     }
@@ -274,7 +268,7 @@ pub(super) fn sorted_combine(
 /// A complete singleton GGUF GDN graph. Histories are explicit inputs and fresh
 /// outputs so compiled replay cannot retain a previous layer or cache owner.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::models::qwen4_exp) fn complete_gdn(
+pub fn complete_gdn(
     qkv: &MxArray,
     z: &MxArray,
     a: &MxArray,
@@ -340,10 +334,7 @@ pub(super) fn prefill_routes(logits: &MxArray, top: usize) -> Result<Option<(MxA
     crate::kernels::qwen4::metal::prefill_routes(logits)
 }
 
-pub(in crate::models::qwen4_exp) fn route_sort(
-    ids: &MxArray,
-    experts: usize,
-) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+pub fn route_sort(ids: &MxArray, experts: usize) -> Result<Option<(MxArray, MxArray, MxArray)>> {
     if !(1..=65536).contains(&ids.size()?)
         || experts == 0
         || experts > 1024
@@ -359,13 +350,13 @@ pub(in crate::models::qwen4_exp) fn route_sort(
 /// Which indexed QSA kernel runs a window. Both write the same bits; the
 /// paired kernel reads each K/V row once for two heads of the kv group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::models::qwen4_exp) enum QsaKernel {
+pub enum QsaKernel {
     /// The paired kernel when its pipeline holds the 1024-thread threadgroup
     /// on this GPU, the single-head kernel otherwise.
     ByCapability,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     SingleHead,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     PairedHeads,
 }
 
@@ -373,9 +364,9 @@ impl QsaKernel {
     fn heads_per_group(self) -> i32 {
         match self {
             Self::ByCapability => 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             Self::SingleHead => 1,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             Self::PairedHeads => 2,
         }
     }
@@ -385,7 +376,7 @@ impl QsaKernel {
 /// with -1 for unused picks; each row also attends its incomplete block up to
 /// `query_ends` (`[b, t]`, exclusive).
 #[allow(clippy::too_many_arguments)]
-pub(in crate::models::qwen4_exp) fn qsa_attention(
+pub fn qsa_attention(
     q: &MxArray,
     keys: &MxArray,
     values: &MxArray,
@@ -404,7 +395,7 @@ pub(in crate::models::qwen4_exp) fn qsa_attention(
 /// `qsa_attention` and how many heads of the kv group each K/V row read of the
 /// kernel that ran serves (1 or 2).
 #[allow(clippy::too_many_arguments)]
-pub(in crate::models::qwen4_exp) fn qsa_dispatch(
+pub fn qsa_dispatch(
     q: &MxArray,
     keys: &MxArray,
     values: &MxArray,
@@ -430,8 +421,8 @@ pub(in crate::models::qwen4_exp) fn qsa_dispatch(
 
 /// `maxTotalThreadsPerThreadgroup` of `kernel`'s pipeline (`SingleHead` or
 /// `PairedHeads`) for these arrays on this GPU; 0 when it cannot be built.
-#[cfg(test)]
-pub(in crate::models::qwen4_exp) fn qsa_pipeline_threads(
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn qsa_pipeline_threads(
     q: &MxArray,
     keys: &MxArray,
     values: &MxArray,
@@ -453,21 +444,21 @@ pub(in crate::models::qwen4_exp) fn qsa_pipeline_threads(
 
 /// Makes this thread's next `count` QSA pipeline probes that miss the cache
 /// fail as a Metal compile error would; returns the count armed before.
-#[cfg(test)]
-pub(in crate::models::qwen4_exp) fn qsa_fail_pipeline_probes(count: i32) -> i32 {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn qsa_fail_pipeline_probes(count: i32) -> i32 {
     unsafe { mlx_sys::mlx_test_qwen4_qsa_fail_probes(count) }
 }
 
 /// Row-batched twins of the single-row decode kernels. Up to four activation
 /// rows share one weight stream, and row `j` of every output carries the bits
 /// of the single-row kernel applied to row `j` alone.
-pub(in crate::models::qwen4_exp) mod rows {
+pub mod rows {
     use super::super::super::weights::Weight;
     use crate::array::{DType, MxArray};
     use napi::{Error, Result};
     use std::sync::Arc;
 
-    pub(crate) const MAX_ROWS: i64 = 16;
+    pub const MAX_ROWS: i64 = 16;
 
     fn backend() -> bool {
         crate::engine::persistence::compiled_forward_backend_available()
@@ -496,7 +487,7 @@ pub(in crate::models::qwen4_exp) mod rows {
     }
 
     /// `x` is `[1, R, K]`; the result is `[1, R, N]` for an admitted Q8 bank.
-    pub(crate) fn dense_decode(w: &Weight, x: &MxArray) -> Result<Option<MxArray>> {
+    pub fn dense_decode(w: &Weight, x: &MxArray) -> Result<Option<MxArray>> {
         let Some((scales, biases)) = affine_q8(w) else {
             return Ok(None);
         };
@@ -507,7 +498,7 @@ pub(in crate::models::qwen4_exp) mod rows {
     }
 
     /// `x` is `[1, R, 10240]`; the result is the `[1, R, 320]` mixer activation.
-    pub(crate) fn mixer_act(w: &Weight, x: &MxArray) -> Result<Option<MxArray>> {
+    pub fn mixer_act(w: &Weight, x: &MxArray) -> Result<Option<MxArray>> {
         let Some((scales, biases)) = affine_q8(w) else {
             return Ok(None);
         };
@@ -518,7 +509,7 @@ pub(in crate::models::qwen4_exp) mod rows {
     }
 
     /// `x` is `[1, R, 320]`, `normed` is `[1, R, 10240]`; the result is `[1, R, 2560]`.
-    pub(crate) fn hyper_up(w: &Weight, x: &MxArray, normed: &MxArray) -> Result<Option<MxArray>> {
+    pub fn hyper_up(w: &Weight, x: &MxArray, normed: &MxArray) -> Result<Option<MxArray>> {
         let Some((scales, biases)) = affine_q8(w) else {
             return Ok(None);
         };
@@ -531,7 +522,7 @@ pub(in crate::models::qwen4_exp) mod rows {
     /// `x` is `[1, R, H]` (`R <= 32`, `H % 256 == 0`), `ids` holds `top_k * R`
     /// routes, `scores` `top_k * R` weights and `shared_gate` is `[1, R, 1]`;
     /// the result is `[1, R, H]`.
-    pub(crate) fn routed_shared_experts(
+    pub fn routed_shared_experts(
         x: &MxArray,
         ids: &MxArray,
         scores: &MxArray,
@@ -612,10 +603,7 @@ pub(in crate::models::qwen4_exp) mod rows {
     /// `logits` is `[1, R, E]` (`(E=512, top=10)` or `(E=256, top=8)`); returns
     /// (`[1, R, top]` ids, `[1, R, top]` scores) with the single-row kernel's
     /// probability rounding, ties and normalization.
-    pub(crate) fn singleton_routes(
-        logits: &MxArray,
-        top: usize,
-    ) -> Result<Option<(MxArray, MxArray)>> {
+    pub fn singleton_routes(logits: &MxArray, top: usize) -> Result<Option<(MxArray, MxArray)>> {
         let expected_e = match top {
             10 => 512,
             8 => 256,
@@ -635,7 +623,7 @@ pub(in crate::models::qwen4_exp) mod rows {
     /// Outputs of [`hc_prefill_prologue`]: optional injected residual stream,
     /// per-stream RMSNorm output, optional pre-quantized INT8 `(xq, x_sa)` for
     /// `hc_down`, and optional scaled BF16 `hc_inject` gate (`2 * sigmoid(w / 4)`).
-    pub(crate) struct HcPrefillPrologue {
+    pub struct HcPrefillPrologue {
         pub stream: Option<MxArray>,
         pub normed: MxArray,
         pub quant: Option<crate::kernels::qwen4::metal::QuantizedPrefillInput>,
@@ -647,7 +635,7 @@ pub(in crate::models::qwen4_exp) mod rows {
     /// RMSNorm + optional per-64 symmetric INT8 activation quantization +
     /// optional BF16 `hc_inject` projection & `2 * sigmoid(w * inv_hc)` scaling.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn hc_prefill_prologue(
+    pub fn hc_prefill_prologue(
         x: &MxArray,
         branch_gate: Option<(&MxArray, &MxArray)>,
         norm_w: &MxArray,

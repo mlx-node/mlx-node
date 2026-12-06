@@ -27,16 +27,16 @@ use crate::disk_tier::store::{
 use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
 
 /// Splash `kPrefillCheckpointTokens`.
-pub(super) const CHECKPOINT_INTERVAL: usize = 4096;
+pub const CHECKPOINT_INTERVAL: usize = 4096;
 
 /// Rows of one KV page: a state sits on a whole block.
-pub(super) const BLOCK_ROWS: usize = 32;
+pub const BLOCK_ROWS: usize = 32;
 
 /// Cached GDN recurrent matrix for one linear layer: per-32 symmetric INT8
 /// codes + BF16 scales (Splash StateCodec, 3.765x smaller), or FP32 fallback
 /// for tiny unit fixtures whose key head dimension is not a multiple of 32.
 #[derive(Clone)]
-pub(super) enum RecurrentCell {
+pub enum RecurrentCell {
     Int8 { codes: MxArray, scales: MxArray },
     F32(MxArray),
 }
@@ -58,11 +58,11 @@ impl RecurrentCell {
 /// One layer's part of a cell. A full-attention layer keeps only its count
 /// of pooled indexer blocks: at a block row no indexer key waits for a
 /// block, and the pooled keys live in the KV pages.
-pub(super) struct LayerCell {
-    pub(super) conv: Option<MxArray>,
-    pub(super) recurrent: Option<RecurrentCell>,
-    pub(super) ple_conv: Option<MxArray>,
-    pub(super) index_blocks: usize,
+pub struct LayerCell {
+    pub conv: Option<MxArray>,
+    pub recurrent: Option<RecurrentCell>,
+    pub ple_conv: Option<MxArray>,
+    pub index_blocks: usize,
 }
 
 impl LayerCell {
@@ -73,7 +73,7 @@ impl LayerCell {
             .chain(self.ple_conv.iter())
     }
 
-    pub(super) fn bytes(&self) -> u64 {
+    pub fn bytes(&self) -> u64 {
         self.conv.as_ref().map_or(0, |a| a.nbytes() as u64)
             + self.recurrent.as_ref().map_or(0, RecurrentCell::bytes)
             + self.ple_conv.as_ref().map_or(0, |a| a.nbytes() as u64)
@@ -84,10 +84,10 @@ impl LayerCell {
 /// (`[1, heads, W, dim]`) and the pooled indexer keys (`[W / ratio, dim]`).
 /// Immutable, in storage of their own: the states of one lineage share them.
 #[derive(Clone)]
-pub(super) struct Segment {
-    pub(super) keys: MxArray,
-    pub(super) values: MxArray,
-    pub(super) index: MxArray,
+pub struct Segment {
+    pub keys: MxArray,
+    pub values: MxArray,
+    pub index: MxArray,
 }
 
 /// The MTP owner at a state's row `D`: the draft passes of its first
@@ -95,10 +95,10 @@ pub(super) struct Segment {
 /// next draft pass (`[1, D - 1 - c, width]`, their tokens are the lineage's
 /// rows `c + 1 ..= D - 1`), and the seed hidden row of row `D - 1`.
 #[derive(Clone)]
-pub(super) struct DraftCell {
-    pub(super) segments: Vec<Segment>,
-    pub(super) waiting: Option<MxArray>,
-    pub(super) seed: MxArray,
+pub struct DraftCell {
+    pub segments: Vec<Segment>,
+    pub waiting: Option<MxArray>,
+    pub seed: MxArray,
 }
 
 impl DraftCell {
@@ -114,19 +114,19 @@ impl DraftCell {
 /// A sequence's state outside the KV pool at one row, with the prefill
 /// window of the load that produced it. Its arrays own their storage; a
 /// load with the MTP head always carries the draft part for text turns.
-pub(super) struct Cell {
-    pub(super) grid: usize,
-    pub(super) layers: Vec<LayerCell>,
-    pub(super) draft: Option<DraftCell>,
-    pub(super) is_media: bool,
-    pub(super) rope_delta: i64,
-    pub(super) media_digests: Vec<super::media::MediaDigest>,
-    pub(super) media_prompt_len: usize,
-    pub(super) media_splits_image: bool,
+pub struct Cell {
+    pub grid: usize,
+    pub layers: Vec<LayerCell>,
+    pub draft: Option<DraftCell>,
+    pub is_media: bool,
+    pub rope_delta: i64,
+    pub media_digests: Vec<super::media::MediaDigest>,
+    pub media_prompt_len: usize,
+    pub media_splits_image: bool,
 }
 
 impl Cell {
-    pub(super) fn is_media(&self) -> bool {
+    pub fn is_media(&self) -> bool {
         self.is_media
             || !self.media_digests.is_empty()
             || self.rope_delta != 0
@@ -134,7 +134,7 @@ impl Cell {
             || self.media_splits_image
     }
 
-    pub(super) fn arrays(&self) -> impl Iterator<Item = &MxArray> {
+    pub fn arrays(&self) -> impl Iterator<Item = &MxArray> {
         self.layers
             .iter()
             .flat_map(LayerCell::arrays)
@@ -161,15 +161,15 @@ impl StateBytes for Cell {
 /// A row where the turn publishes a state; a checkpoint is disposable, and a
 /// structural prefix head (`BP1` / `BP2`) persists on disk even if superseded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Point {
-    pub(super) row: usize,
-    pub(super) checkpoint: bool,
-    pub(super) head: bool,
+pub struct Point {
+    pub row: usize,
+    pub checkpoint: bool,
+    pub head: bool,
 }
 
 /// Merge assistant-opening `cuts` and structural prefix `anchors` into one
 /// strictly positive, sorted, deduplicated list of pass cut rows.
-pub(super) fn merge_cuts(cuts: &[usize], anchors: &[usize]) -> Vec<usize> {
+pub fn merge_cuts(cuts: &[usize], anchors: &[usize]) -> Vec<usize> {
     let mut merged = Vec::with_capacity(cuts.len() + anchors.len());
     merged.extend(cuts.iter().copied().filter(|&row| row > 0));
     merged.extend(anchors.iter().copied().filter(|&row| row > 0));
@@ -182,7 +182,7 @@ pub(super) fn merge_cuts(cuts: &[usize], anchors: &[usize]) -> Vec<usize> {
 /// token ids of `<|im_start|>assistant`) past the first block, ascending and
 /// without repeats. Whether a row is one depends only on the tokens up to
 /// the end of its block's opening.
-pub(super) fn boundaries(tokens: &[u32], open: &[u32]) -> Vec<usize> {
+pub fn boundaries(tokens: &[u32], open: &[u32]) -> Vec<usize> {
     let Some(&first) = open.first() else {
         return Vec::new();
     };
@@ -202,11 +202,7 @@ pub(super) fn boundaries(tokens: &[u32], open: &[u32]) -> Vec<usize> {
 /// Every pass end of a `len`-token prompt: from each end the next is the
 /// first of the window `rows_at(end)` admits there, the next boundary, and
 /// `len`. A cold prefill and every warm resume of the prompt cut there.
-pub(super) fn pass_ends(
-    len: usize,
-    boundaries: &[usize],
-    rows_at: impl Fn(usize) -> usize,
-) -> Vec<usize> {
+pub fn pass_ends(len: usize, boundaries: &[usize], rows_at: impl Fn(usize) -> usize) -> Vec<usize> {
     let mut ends = Vec::new();
     let mut next = 0;
     let mut at = 0;
@@ -233,7 +229,7 @@ pub(super) fn pass_ends(
 /// final pass get no key: it ends at the prompt's length, which a longer
 /// prompt does not cut at, and a short key list stops the pool's lookup
 /// there.
-pub(super) fn pass_keys(tokens: &[u32], ends: &[usize], grid: usize) -> Vec<Vec<u64>> {
+pub fn pass_keys(tokens: &[u32], ends: &[usize], grid: usize) -> Vec<Vec<u64>> {
     pass_keys_inner(tokens, ends, grid, &[])
 }
 
@@ -309,11 +305,11 @@ fn pass_keys_inner(
 /// block; block 0 here always carries at least 2 words (`domain`, `pass_key`,
 /// plus any block-0 image digests), keeping image and text prefix namespaces
 /// strictly disjoint.
-const IMAGE_TURN_EXTRA_KEY_DOMAIN_V1: u64 = u64::from_le_bytes(*b"Q4IMG001");
+pub const IMAGE_TURN_EXTRA_KEY_DOMAIN_V1: u64 = u64::from_le_bytes(*b"Q4IMG001");
 
 /// Whether `extra_keys` came from [`image_block_keys`] (a media-bearing turn
 /// whose stored cell carries no inline MTP draft history).
-pub(super) fn is_media_extra_keys(extra_keys: &[Vec<u64>]) -> bool {
+pub fn is_media_extra_keys(extra_keys: &[Vec<u64>]) -> bool {
     extra_keys
         .first()
         .is_some_and(|keys| keys.len() >= 3 && keys[0] == IMAGE_TURN_EXTRA_KEY_DOMAIN_V1)
@@ -327,7 +323,7 @@ pub(super) fn is_media_extra_keys(extra_keys: &[Vec<u64>]) -> bool {
 /// `build_paged_extra_keys`. Block 0 prepends `[IMAGE_TURN_EXTRA_KEY_DOMAIN_V1,
 /// vision_fingerprint]` so image and text prefix chains are strictly disjoint
 /// and different projectors never share cached blocks or prefix states.
-pub(super) fn image_block_keys(
+pub fn image_block_keys(
     tokens: &[u32],
     ends: &[usize],
     grid: usize,
@@ -354,7 +350,7 @@ pub(super) fn image_block_keys(
 /// The replay point: the block row before the last assistant opening (the
 /// generation prompt, Splash `Engine::promptReplayBoundary`), else the last
 /// block-aligned pass end before the prompt's last token.
-pub(super) fn replay_row(boundaries: &[usize], ends: &[usize], len: usize) -> usize {
+pub fn replay_row(boundaries: &[usize], ends: &[usize], len: usize) -> usize {
     if let Some(&row) = boundaries.last() {
         return row;
     }
@@ -371,8 +367,8 @@ pub(super) fn replay_row(boundaries: &[usize], ends: &[usize], len: usize) -> us
 /// block-aligned pass end at or after it that leaves one window before the
 /// replay point, then the replay point. A window that is not whole KV blocks
 /// plans nothing.
-#[cfg(test)]
-pub(super) fn plan_points(
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn plan_points(
     resume: usize,
     replay: usize,
     ends: &[usize],
@@ -388,7 +384,7 @@ pub(super) fn plan_points(
 /// `end + grid <= replay` checkpoint margin, upgrading any coinciding rolling
 /// checkpoint). If an anchor coincides with `replay`, the replay point itself
 /// carries `head: true`.
-pub(super) fn plan_points_with_anchors(
+pub fn plan_points_with_anchors(
     resume: usize,
     replay: usize,
     ends: &[usize],
@@ -466,76 +462,76 @@ pub(super) struct PassPlan {
 /// counts one point (or one read-back from disk for room and live); a skip
 /// counts one turn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Counters {
-    pub(super) restored: u64,
-    pub(super) published: u64,
-    pub(super) retired: u64,
+pub struct Counters {
+    pub restored: u64,
+    pub published: u64,
+    pub retired: u64,
     /// The room left none even after the oldest states went.
-    pub(super) refused_room: u64,
+    pub refused_room: u64,
     /// The host's free memory or MLX's active ceiling had no room.
-    pub(super) refused_live: u64,
+    pub refused_live: u64,
     /// The blocks below the point did not register.
-    pub(super) refused_register: u64,
+    pub refused_register: u64,
     /// A pass a cold prefill does not run came before the point.
-    pub(super) refused_off_grid: u64,
+    pub refused_off_grid: u64,
     /// A load with the MTP head had no draft history of the cold run there.
-    pub(super) refused_draft: u64,
+    pub refused_draft: u64,
     /// A text turn whose request asked for no reuse: it plans no point.
-    pub(super) skipped_reuse_off: u64,
+    pub skipped_reuse_off: u64,
     /// A turn that may publish planned no point: no block-aligned row past
     /// its resume row before its last token, or a window that is not whole
     /// KV blocks.
-    pub(super) skipped_no_points: u64,
+    pub skipped_no_points: u64,
     /// A turn ended before its replay point was reached: a pass ran past
     /// it, or the turn was cancelled, failed or reset first.
-    pub(super) missed_replay: u64,
-    pub(super) dropped_kv: u64,
-    pub(super) dropped_memory: u64,
+    pub missed_replay: u64,
+    pub dropped_kv: u64,
+    pub dropped_memory: u64,
 }
 
 /// The running turn's pass ends and points (Splash `Request::stateBoundaries`,
 /// `stateBoundaryCursor`, `latestCheckpoint`).
-pub(super) struct Turn {
-    pub(super) salt: u64,
-    pub(super) prompt_len: usize,
+pub struct Turn {
+    pub salt: u64,
+    pub prompt_len: usize,
     /// Whether this turn is permitted to publish prefix states (`reuse_cache`).
-    pub(super) publish: bool,
+    pub publish: bool,
     /// Whether this turn carries image media (`extra_keys` from
     /// [`image_block_keys`] rather than text [`pass_keys`]).
-    pub(super) is_media: bool,
+    pub is_media: bool,
     /// The row the turn resumed at (0 when cold).
-    pub(super) resume: usize,
+    pub resume: usize,
     /// Highest pass end reached so far (initialized to `resume`, updated in
     /// [`Turn::reach`]) so late coalesce registrations never insert behind the
     /// live frontier.
-    pub(super) last_end: usize,
+    pub last_end: usize,
     /// Every pass end of the prompt ([`pass_ends`]), ascending, the last at
     /// `prompt_len`.
-    pub(super) ends: Vec<usize>,
+    pub ends: Vec<usize>,
     /// The prompt up to its last point.
-    pub(super) lineage: Vec<u32>,
+    pub lineage: Vec<u32>,
     /// The chain hashes of `lineage`'s whole blocks, computed once.
-    pub(super) chain: Vec<u64>,
+    pub chain: Vec<u64>,
     /// [`pass_keys`] of `lineage`'s whole blocks.
-    pub(super) keys: Vec<Vec<u64>>,
-    pub(super) points: Vec<Point>,
+    pub keys: Vec<Vec<u64>>,
+    pub points: Vec<Point>,
     /// Rows dynamically inserted into `points` by cold-prefix coalescing
     /// (kept disjoint from static `BP1`/`BP2`/checkpoint/replay points so
     /// unregistering never removes static points).
-    pub(super) dynamic_points: HashSet<usize>,
-    pub(super) cursor: usize,
+    pub dynamic_points: HashSet<usize>,
+    pub cursor: usize,
     /// A pass ended at the replay point.
-    pub(super) reached_replay: bool,
+    pub reached_replay: bool,
     /// Every pass so far is the pass a cold prefill runs there.
-    pub(super) canonical: bool,
+    pub canonical: bool,
     /// Blocks whose states this turn resumed from or published as its
     /// replay point, in use until it ends.
-    pub(super) uses: Vec<u64>,
+    pub uses: Vec<u64>,
     /// The turn's rolling checkpoint.
-    pub(super) checkpoint: Option<EntryId>,
+    pub checkpoint: Option<EntryId>,
     /// The turn's replay state and its row, which its end parks for the
     /// disk.
-    pub(super) replay: Option<(EntryId, usize)>,
+    pub replay: Option<(EntryId, usize)>,
 }
 
 impl Turn {
@@ -544,13 +540,13 @@ impl Turn {
     }
 
     /// The first pass end past `row`.
-    pub(super) fn next_end(&self, row: usize) -> Option<usize> {
+    pub fn next_end(&self, row: usize) -> Option<usize> {
         let at = self.ends.partition_point(|&end| end <= row);
         self.ends.get(at).copied()
     }
 
     /// Whether a pass over `[start, end)` is one a cold prefill runs.
-    pub(super) fn cold_pass(&self, start: usize, end: usize) -> bool {
+    pub fn cold_pass(&self, start: usize, end: usize) -> bool {
         (start == self.resume || start == 0 || self.is_end(start)) && self.is_end(end)
     }
 
@@ -559,7 +555,7 @@ impl Turn {
     /// last of a run possibly one of at least 256 rows, at most `limit`'s
     /// windows, never past a group cut ([`Turn::group_cuts`]). Every other
     /// pass is a run of its own.
-    pub(super) fn runs(
+    pub fn runs(
         &self,
         from: usize,
         to: usize,
@@ -589,7 +585,7 @@ impl Turn {
 
     /// The point a pass `[start, end)` reached, past the points inside it;
     /// `cut_ok` tells whether the pass is the one a cold prefill runs there.
-    pub(super) fn reach(&mut self, end: usize, cut_ok: bool) -> Option<Point> {
+    pub fn reach(&mut self, end: usize, cut_ok: bool) -> Option<Point> {
         self.canonical &= cut_ok;
         self.last_end = self.last_end.max(end);
         while self
@@ -611,14 +607,14 @@ impl Turn {
     }
 
     /// Whether this turn may lead cross-lane cold-prefix coalescing.
-    pub(super) fn can_lead_coalesce(&self) -> bool {
+    pub fn can_lead_coalesce(&self) -> bool {
         self.publish && !self.is_media && self.canonical
     }
 
     /// Canonical, block-aligned, publishable pass ends past `computed` that
     /// a follower prompt can coalesce onto without mutating `self.ends` or
     /// diverging `pass_keys`.
-    pub(super) fn extra_prefill_breaks(&self, computed: usize) -> Vec<u32> {
+    pub fn extra_prefill_breaks(&self, computed: usize) -> Vec<u32> {
         let floor = computed.max(self.last_end).max(self.resume);
         self.ends
             .iter()
@@ -635,7 +631,7 @@ impl Turn {
     /// upcoming canonical block-aligned end in `self.ends` (causing the
     /// scheduler's `try_coalesce_waiting_turn` to walk `extra_prefill_breaks`
     /// downward to the largest canonical end <= `shared_break`).
-    pub(super) fn register_dynamic_point(&mut self, row: usize) -> bool {
+    pub fn register_dynamic_point(&mut self, row: usize) -> bool {
         if !self.can_lead_coalesce()
             || row == 0
             || !row.is_multiple_of(BLOCK_ROWS)
@@ -674,7 +670,7 @@ impl Turn {
 
     /// Remove a previously registered dynamic coalesce point if it has not yet
     /// been reached; static `BP1`/`BP2`/checkpoint/replay points are untouched.
-    pub(super) fn unregister_dynamic_point(&mut self, row: usize) -> bool {
+    pub fn unregister_dynamic_point(&mut self, row: usize) -> bool {
         if !self.dynamic_points.remove(&row) {
             return false;
         }
@@ -692,7 +688,7 @@ impl Turn {
     /// own: the deepest checkpoint and the replay point for one whole group;
     /// every point for groups of a few windows, whose runs then end at the
     /// same rows whatever range a call covers.
-    pub(super) fn group_cuts(&self, start: usize, end: usize, limit: GroupLimit) -> Vec<usize> {
+    pub fn group_cuts(&self, start: usize, end: usize, limit: GroupLimit) -> Vec<usize> {
         let inside = |point: &&Point| point.row > start && point.row < end;
         if let GroupLimit::Windows(_) = limit {
             return self
@@ -730,47 +726,47 @@ impl Turn {
 /// promoted to durable `StateClass::Ordinary` + SSD write-behind on clean turn
 /// close or retired on abort/preemption without touching `BP1`/`BP2` anchors.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct DecodeTrack {
+pub struct DecodeTrack {
     pub(super) salt: u64,
     pub(super) reuse: bool,
     pub(super) is_media: bool,
-    pub(super) checkpoint: Option<(EntryId, u64, usize)>,
+    pub checkpoint: Option<(EntryId, u64, usize)>,
 }
 
 /// One loaded model's stored states and the running turns' points. Model
 /// thread only.
-pub(super) struct States {
-    pub(super) store: HybridStateStore<Cell>,
-    pub(super) turns: HashMap<SeqId, Turn>,
+pub struct States {
+    pub store: HybridStateStore<Cell>,
+    pub turns: HashMap<SeqId, Turn>,
     /// Active Design B rolling decode trackers (also populated on `warm == true`
     /// live continuations where `turns` has no prefill entry).
-    pub(super) decode_tracks: HashMap<SeqId, DecodeTrack>,
+    pub decode_tracks: HashMap<SeqId, DecodeTrack>,
     /// The token ids that open an assistant message (`<|im_start|>`
     /// `assistant`), which cut the passes and place the replay point; empty
     /// when the tokenizer has no single `<|im_start|>` token.
-    pub(super) open: Vec<u32>,
+    pub open: Vec<u32>,
     /// The token ids that open a user message (`<|im_start|>user`), which
     /// place token-deterministic structural prefix anchors (`BP1`, `BP2`).
-    pub(super) user_open: Vec<u32>,
-    pub(super) interval: usize,
-    pub(super) counters: Counters,
+    pub user_open: Vec<u32>,
+    pub interval: usize,
+    pub counters: Counters,
     /// Monotonic generation bumped whenever RAM-resident prefix states change
     /// (`publish_prefix_point`, `reclaim_with`, `prune`, `release`, `reset`)
     /// so `HybridSchedulerState::stored_prefix` re-probes waiting turns.
     pub(super) probe_generation: u64,
-    #[cfg(test)]
-    pub(super) min_anchor_tokens: usize,
-    #[cfg(test)]
-    pub(super) room_override: Option<u64>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub min_anchor_tokens: usize,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub room_override: Option<u64>,
 }
 
 impl States {
-    #[cfg(test)]
-    pub(super) fn new(open: Vec<u32>) -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn new(open: Vec<u32>) -> Self {
         Self::with_user_open(open, Vec::new())
     }
 
-    pub(super) fn with_user_open(open: Vec<u32>, user_open: Vec<u32>) -> Self {
+    pub fn with_user_open(open: Vec<u32>, user_open: Vec<u32>) -> Self {
         Self {
             store: HybridStateStore::new(BLOCK_ROWS as u32),
             turns: HashMap::new(),
@@ -780,9 +776,9 @@ impl States {
             interval: CHECKPOINT_INTERVAL,
             counters: Counters::default(),
             probe_generation: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             min_anchor_tokens: crate::tools::inkling::MIN_STRUCTURAL_PREFIX_BREAKPOINT_TOKENS,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             room_override: None,
         }
     }
@@ -792,8 +788,8 @@ impl States {
         self.probe_generation = self.probe_generation.wrapping_add(1);
     }
 
-    pub(super) fn structural_anchors(&self, tokens: &[u32]) -> Vec<usize> {
-        #[cfg(test)]
+    pub fn structural_anchors(&self, tokens: &[u32]) -> Vec<usize> {
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             crate::disk_tier::prefix_disk::structural_prefix_anchors_with_min(
                 tokens,
@@ -803,7 +799,7 @@ impl States {
                 self.min_anchor_tokens,
             )
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-hooks")))]
         {
             crate::disk_tier::prefix_disk::structural_prefix_anchors(
                 tokens,
@@ -814,14 +810,14 @@ impl States {
         }
     }
 
-    pub(super) fn bytes(&self) -> u64 {
+    pub fn bytes(&self) -> u64 {
         self.store.bytes().state_bytes
     }
 
     /// A command reset: every turn ends; a state whose whole chain is on
     /// disk keeps its disk copy alone when `keep_durable`, every other one
     /// goes.
-    pub(super) fn reset(&mut self, keep_durable: bool) {
+    pub fn reset(&mut self, keep_durable: bool) {
         self.decode_tracks.clear();
         let seqs: Vec<SeqId> = self.turns.keys().copied().collect();
         for seq in seqs {
@@ -857,7 +853,7 @@ impl States {
     /// cached: a state whose whole chain is on disk stays there alone, any
     /// other goes. A state made with another prefill window goes; one on
     /// disk only stays.
-    pub(super) fn prune(&mut self, adapter: &PagedKVCacheAdapter, grid: usize) {
+    pub fn prune(&mut self, adapter: &PagedKVCacheAdapter, grid: usize) {
         let stale: Vec<(EntryId, bool)> = self
             .store
             .entries()
@@ -945,7 +941,7 @@ impl States {
     /// (`digests.starts_with(&cell.media_digests)`) whose remaining images —
     /// including a split last matched image when `cell.media_splits_image` —
     /// are cached in `vision.cache`.
-    pub(super) fn has_matching_media_ram(
+    pub fn has_matching_media_ram(
         &self,
         digests: &[super::media::MediaDigest],
         salt: u64,
@@ -1261,14 +1257,14 @@ impl States {
     }
 
     /// [`Self::room_for_with`] using [`durable`] as the durability check.
-    #[cfg(test)]
-    pub(super) fn room_for(&self, room: u64, need: u64) -> Option<(Vec<EntryId>, u64)> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn room_for(&self, room: u64, need: u64) -> Option<(Vec<EntryId>, u64)> {
         self.room_for_with(room, need, &durable)
     }
 
     /// Memory gives up `id`'s RAM copy: a state whose whole chain is on disk
     /// stays there alone, any other goes.
-    pub(super) fn release(&mut self, id: EntryId) {
+    pub fn release(&mut self, id: EntryId) {
         if release(&mut self.store, &mut self.counters, id) {
             self.bump_probe_generation();
         }
@@ -1313,7 +1309,7 @@ pub(super) fn release(
 
 /// A landed disk copy whose whole chain is on disk too: the state comes back
 /// from there.
-pub(super) fn durable(entry: &Entry<Cell>) -> bool {
+pub fn durable(entry: &Entry<Cell>) -> bool {
     entry
         .disk()
         .is_some_and(|copy| copy.landed && !copy.chain_owed)
