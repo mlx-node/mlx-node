@@ -660,11 +660,16 @@ fn keeps_the_persistent_cache(rule: bool, early: bool) {
 
     let plain_copy = Root::new();
     plain_copy.seed_namespace(&base.namespace, plain_files);
+    // `early` changes only the drafted store, so the plain store's run is the
+    // one `drafted_turns_keep_the_persistent_cache` already makes.
     for (name, root, attach) in [
         ("drafted store, drafted model", &drafted_root, true),
         ("plain store, drafted model", &plain_copy, true),
         ("drafted store, plain model", &drafted_root, false),
-    ] {
+    ]
+    .into_iter()
+    .filter(|(name, ..)| !(early && *name == "plain store, drafted model"))
+    {
         let inner = on_disk(model(), root);
         let inner = if attach {
             with_draft(inner, &draft)

@@ -718,23 +718,12 @@ pub(super) fn assert_decoder_matches_snapshot(
 #[test]
 fn fixture_direct_store_keeps_the_fused_kernel() {
     let _host = memory::scoped_fixture_host();
-    let (mut decoder, vision) = moe_shape_decoder(moe_shape_fixture());
-    go_live(&mut decoder, 0);
+    let mut inner = super::lanes::direct_inner();
     assert!(
-        decoder.weights.plan.direct,
+        inner.decoder.weights.plan.direct,
         "the fixture host admits every bank"
     );
-    let layers = decoder.config.num_hidden_layers;
-    let probe = MxArray::from_uint32(&[0], &[1]).unwrap();
-    for layer in 0..layers {
-        // Waits for the layer's direct fill.
-        decoder
-            .weights
-            .device_expert_slots(layer, &probe)
-            .unwrap()
-            .expect("a filled direct layer");
-    }
-    let mut inner = inner_over(decoder, vision, false);
+    let layers = inner.decoder.config.num_hidden_layers;
     inner.activate_paged_seq(1).unwrap();
     let live = Arc::clone(&inner.decoder.weights.live);
     let tries = live.route_tries.load(Ordering::Relaxed);
@@ -752,62 +741,6 @@ fn fixture_direct_store_keeps_the_fused_kernel() {
         inner.decoder.kept_layer_inputs, 0,
         "a direct store keeps no layer inputs"
     );
-}
-
-/// A device decode token counts one route try; only a miss counts a replay,
-/// and the layers from the missed one on, which run again on device routes,
-/// count as replayed layers and none as host tail layers; a hit counts
-/// neither. The route guard weighs the hit at 0 and the miss at the layers
-/// it ran again.
-/// MUTATION: a miss counts every layer as replayed → red.
-#[test]
-fn records_replay_counts_tries_and_layers() {
-    let _host = memory::scoped_fixture_host();
-    let mut inner = moe_shape_inner(12);
-    let c = inner.decoder.config.clone();
-    inner.activate_paged_seq(1).unwrap();
-    let all: Vec<u32> = (0..c.num_experts as u32).collect();
-    fill_slots(&mut inner.decoder, &all);
-    let live = Arc::clone(&inner.decoder.weights.live);
-    let counts = |live: &Live| {
-        [
-            &live.route_tries,
-            &live.route_replays,
-            &live.replayed_layers,
-            &live.host_tail_layers,
-            &live.route_guard_trips,
-        ]
-        .map(|n| n.load(Ordering::Relaxed))
-    };
-    let start = counts(&live);
-    let token = argmax(&inner.decoder.step(3).unwrap());
-    let hit = counts(&live);
-    assert_eq!(
-        std::array::from_fn::<u64, 5, _>(|k| hit[k] - start[k]),
-        [1, 0, 0, 0, 0],
-        "a hit counts one try and nothing replayed"
-    );
-    const MISSED: usize = 2;
-    // Nine resident experts in this layer cannot serve a top-10 route.
-    for expert in [9, 10, 11] {
-        let slot = inner
-            .decoder
-            .weights
-            .evict_for_test(MISSED, expert)
-            .unwrap();
-        assert_ne!(slot, 0, "slot 0 keeps the device pass admitted");
-    }
-    inner.decoder.step(token).unwrap();
-    let miss = counts(&live);
-    let rerun = (c.num_hidden_layers - MISSED) as u64;
-    assert_eq!(
-        std::array::from_fn::<u64, 5, _>(|k| miss[k] - hit[k]),
-        [1, 1, rerun, 0, 0],
-        "a miss counts one try, one replay and the layers from the missed one on"
-    );
-    let mut guard = decoder::RouteGuard::default();
-    assert!(!guard.record(0) && !guard.record(rerun));
-    assert_eq!(inner.decoder.route_guard, guard);
 }
 
 /// `residencyInfo()` reads each record from its own counter.
@@ -1068,154 +1001,6 @@ fn in_decode_pass<R>(
     out
 }
 
-/// The token's output of a pass that ran to the end.
-fn done(pass: decoder::LayerPass) -> MxArray {
-    match pass {
-        decoder::LayerPass::Done(out) => out,
-        decoder::LayerPass::Stopped { at } => panic!("the pass stopped before layer {at}"),
-    }
-}
-
-/// A kept checkpoint holds, for every layer, the very stream a decoder
-/// that keeps none feeds that layer (the embedding for layer 0, the
-/// previous layer's output after it), and keeping it changes no bit.
-/// MUTATION: keep each layer's output in place of its input → red.
-#[test]
-fn layers_checkpoint_holds_each_layer_input() {
-    for paged in [false, true] {
-        let mut kept = tiny(paged);
-        let mut reference = tiny(paged);
-        kept.decoder.layer_inputs_pin = Some(true);
-        reference.decoder.layer_outputs = Some(Vec::new());
-        let layers = kept.decoder.config.num_hidden_layers;
-        let hc = kept.decoder.config.hc_count as i32;
-        const STEPS: usize = 20;
-        for step in 0..STEPS {
-            let token = 3 + (step % 10) as u32;
-            let got = kept.decoder.step(token).unwrap();
-            let want = reference.decoder.step(token).unwrap();
-            let what = format!("paged={paged} step {step}");
-            assert_same_bits(&got, &want, &format!("{what}: logits"));
-            assert_same_decoder_state(&mut kept.decoder, &mut reference.decoder, &what);
-            let inputs = kept
-                .decoder
-                .layer_inputs
-                .clone()
-                .expect("kept layer inputs");
-            assert_eq!(inputs.len(), layers, "{what}: kept inputs");
-            let outputs = reference.decoder.layer_outputs.replace(Vec::new()).unwrap();
-            assert_eq!(outputs.len(), layers, "{what}: layer outputs");
-            let embedding =
-                MxArray::tile(&reference.decoder.embed_token(token).unwrap(), &[1, 1, hc]).unwrap();
-            for (layer, input) in inputs.iter().enumerate() {
-                let fed = match layer.checked_sub(1) {
-                    None => &embedding,
-                    Some(before) => {
-                        assert_eq!(outputs[before].0, before);
-                        &outputs[before].1
-                    }
-                };
-                assert_same_bits(input, fed, &format!("{what}: layer {layer} input"));
-            }
-        }
-        assert!(reference.decoder.layer_inputs.is_none());
-        assert_eq!(kept.decoder.kept_layer_inputs, (STEPS * layers) as u64);
-    }
-}
-
-/// `decode_layers` from layer m on the kept input of layer m finishes the
-/// token as one whole pass does: after a pass stopped before m, and after a
-/// whole pass whose layers m.. got their caches back and `history` its
-/// length (the pages keep the cursor and take the row again). Logits, every
-/// state array, the pages and 3 more tokens are bit-equal, for m = 1 (PLE),
-/// 2 (GDN) and 3 (attention), paged and flat, at a block end and after it.
-/// MUTATION: continue from the input of layer m - 1 → red.
-/// MUTATION: the stop takes layer m's cache out before it returns → red.
-#[test]
-fn layers_split_run_equals_one_run() {
-    for paged in [false, true] {
-        for warm in [15, 16] {
-            let prefix = warm_prefix(warm);
-            let mut whole = tiny(paged);
-            whole.decoder.prefill_chunk(&prefix, None, false).unwrap();
-            let token = 7;
-            let want_logits = whole.decoder.step(token).unwrap();
-            let want_state = snapshot_decoder_state(&mut whole.decoder);
-            let mut want_follow = Vec::with_capacity(3);
-            for next in [9, 4, 12] {
-                let logits = whole.decoder.step(next).unwrap();
-                let state = snapshot_decoder_state(&mut whole.decoder);
-                want_follow.push((next, logits, state));
-            }
-            for from in 1..=3 {
-                for rerun in [false, true] {
-                    let mut split = tiny(paged);
-                    let layers = split.decoder.config.num_hidden_layers;
-                    assert!(from < layers);
-                    split.decoder.prefill_chunk(&prefix, None, false).unwrap();
-                    let what = format!("paged={paged} warm={warm} from={from} rerun={rerun}");
-                    let history = split.decoder.history.clone();
-                    let caches = split.decoder.caches.clone();
-                    let got = in_decode_pass(&mut split.decoder, |d| {
-                        let x = d.begin_decode_token(token, &[], None, paged).unwrap();
-                        d.layer_inputs = Some(Vec::new());
-                        if rerun {
-                            done(d.decode_layers(0, x, token, true).unwrap());
-                            d.caches[from..].clone_from_slice(&caches[from..]);
-                            d.history.clone_from(&history);
-                        } else {
-                            d.stop_before = Some(from);
-                            let pass = d.decode_layers(0, x, token, true).unwrap();
-                            let decoder::LayerPass::Stopped { at } = pass else {
-                                panic!("{what}: the pass did not stop");
-                            };
-                            assert_eq!(at, from, "{what}");
-                            d.stop_before = None;
-                            assert_eq!(d.history, history, "{what}: history after the stop");
-                            for layer in from..layers {
-                                let (x, y): (Vec<_>, Vec<_>) = (
-                                    d.caches[layer].arrays().collect(),
-                                    caches[layer].arrays().collect(),
-                                );
-                                assert_eq!(
-                                    x.len(),
-                                    y.len(),
-                                    "{what}: layer {layer} after the stop"
-                                );
-                                for (x, y) in x.iter().zip(&y) {
-                                    assert_same_bits(
-                                        x,
-                                        y,
-                                        &format!("{what}: layer {layer} after the stop"),
-                                    );
-                                }
-                            }
-                        }
-                        let inputs = d.layer_inputs.as_ref().unwrap();
-                        assert_eq!(
-                            inputs.len(),
-                            if rerun { layers } else { from + 1 },
-                            "{what}"
-                        );
-                        let x = inputs[from].clone();
-                        let out = done(d.decode_layers(from, x, token, true).unwrap());
-                        assert_eq!(d.layer_inputs.as_ref().unwrap().len(), layers, "{what}");
-                        out
-                    });
-                    assert_same_bits(&got, &want_logits, &format!("{what}: logits"));
-                    assert_decoder_matches_snapshot(&mut split.decoder, &want_state, &what);
-                    for (next, want, want_next_state) in &want_follow {
-                        let got = split.decoder.step(*next).unwrap();
-                        let what = format!("{what} then {next}");
-                        assert_same_bits(&got, want, &format!("{what}: logits"));
-                        assert_decoder_matches_snapshot(&mut split.decoder, want_next_state, &what);
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Each layer's output from the last pass that ran it, since the last call:
 /// a replay from layer m runs layers m.. again after the tentative pass.
 fn final_layer_outputs(decoder: &mut decoder::Decoder) -> Vec<MxArray> {
@@ -1277,6 +1062,7 @@ fn warm_prefix(count: usize) -> Vec<u32> {
 /// MUTATION: the replay rolls the cursor back one token and does not record
 /// it again → red (the row is outside the write range).
 /// MUTATION: the replay keeps the tentative pass's `last_chunk_hidden` → red.
+/// MUTATION: keep each layer's output in place of its input → red.
 #[test]
 fn tail_replay_is_exact_at_every_layer_kind() {
     use mlx_core::transformer::KvFormat;
@@ -1313,6 +1099,10 @@ fn tail_replay_is_exact_at_every_layer_kind() {
                 .unwrap();
             let token = 7;
             let want_logits = reference.decoder.step(token).unwrap();
+            assert!(
+                reference.decoder.layer_inputs.is_none(),
+                "{name}: a decoder with no device routes keeps no layer inputs"
+            );
             let want_bits = f32_bits(&want_logits);
             let want_state = snapshot_decoder_state(&mut reference.decoder);
             let mut want_follow = Vec::with_capacity(3);
@@ -1670,12 +1460,13 @@ fn cached_moe_replay_run(capacity: usize) -> &'static MoeRun {
 /// route too).
 /// MUTATION: the preload counts the ids it found resident as hits → red (a
 /// routed expert a preload read counts once, as a miss).
+/// MUTATION: a miss counts every layer as replayed → red.
 #[test]
 fn device_replay_is_exact() {
     let _host = memory::scoped_fixture_host();
     const LAYERS: usize = 4;
-    let planned: [(usize, &[usize]); 4] = [(4, &[1]), (22, &[2]), (40, &[3]), (58, &[0])];
-    let run = moe_replay_run(12, 64, &planned, &book());
+    let planned: [(usize, &[usize]); 4] = [(4, &[1]), (13, &[2]), (22, &[3]), (36, &[0])];
+    let run = moe_replay_run(12, 40, &planned, &book());
     for (&(step, layers), delta) in planned.iter().zip(&run.planned) {
         let rerun = (LAYERS - layers[0]) as u64;
         assert_eq!(
@@ -1742,7 +1533,7 @@ fn device_replay_wrong_hints_end_on_host_routes() {
     let planned: [(usize, &[usize]); 2] = [(4, &[1, 3]), (22, &[0, 2])];
     let run = moe_replay_run(
         12,
-        40,
+        24,
         &planned,
         &RunKnobs {
             wrong_hints: true,

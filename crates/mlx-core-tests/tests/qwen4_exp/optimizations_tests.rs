@@ -51,6 +51,44 @@ fn argmax(values: &[f32]) -> u32 {
         .map_or(0, |(i, _)| i as u32)
 }
 
+fn sparse_direct_inner() -> Inner {
+    let mut inner = direct_inner();
+    let mut cfg = (*inner.decoder.config).clone();
+    // Ratio = 4, budget = 8 -> topk = 2 -> sparse activates once index_blocks > 2 (>= 12 toks).
+    cfg.indexer_budget = 8;
+    inner.decoder.config = Arc::new(cfg);
+    inner
+}
+
+fn first_qsa_layer(c: &config::Config) -> usize {
+    assert_eq!(c.indexer_compress_ratio, 4);
+    (0..c.num_hidden_layers)
+        .find(|&l| !c.linear(l))
+        .expect("moe-shape fixture must have a QSA layer")
+}
+
+fn assert_close_logits(got: &[f32], want: &[f32], label: &str) {
+    assert_eq!(got.len(), want.len(), "{label}: vocab size mismatch");
+    assert!(
+        got.iter().all(|v| v.is_finite()),
+        "{label}: non-finite declined logits"
+    );
+    let max_diff = got
+        .iter()
+        .zip(want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < 5e-2,
+        "{label}: declined vs non-declined max_diff={max_diff}"
+    );
+    assert_eq!(
+        argmax(got),
+        argmax(want),
+        "{label}: declined vs non-declined argmax mismatch"
+    );
+}
+
 /// P0-1: Direct-mode verify/decode bypasses route-tape readback & blocking
 /// `eval_pending_pool_writes` sync while matching partial-slot mode bit-for-bit,
 /// and rollback drains GPU safely on error or uncommitted lazy logits.
@@ -252,7 +290,7 @@ fn p0_3_multilane_dflash2_batched_propose_and_verify_matches_solo_bit_for_bit() 
     }
 
     // Build multi-lane Inner with DFlash2 attached.
-    let c = direct_inner().decoder.config.clone();
+    let c = super::route_step::moe_shape_config();
     let draft = moe_draft(c.hidden_size, c.vocab_size, c.num_hidden_layers);
     let mut batched = direct_inner();
     batched.set_draft(Some(Arc::new(draft))).unwrap();
@@ -592,10 +630,6 @@ fn p1_1_rope_optimization_matches_cpu_reference_normal_mrope_and_yarn() {
         let angles = MxArray::from_float32(&angles, &[half]).unwrap();
         let mut cos = angles.cos().unwrap();
         let mut sin = angles.sin().unwrap();
-        if let Some(y) = yarn {
-            // Mirror `cos_sin` using Yarn attention factor via config.
-            let _ = y;
-        }
         cos = cos.astype(x.dtype().unwrap()).unwrap();
         sin = sin.astype(x.dtype().unwrap()).unwrap();
         let a = x.slice_axis(axis, 0, half).unwrap();
@@ -700,7 +734,7 @@ fn p1_1_rope_optimization_matches_cpu_reference_normal_mrope_and_yarn() {
     }
 
     // 4. YaRN scaling parity (GPU cached inv_freqs vs window table path).
-    let mut cfg = direct_inner().decoder.config.as_ref().clone();
+    let mut cfg = super::route_step::moe_shape_config().clone();
     cfg.head_dim = width as usize;
     cfg.rope_parameters = serde_json::json!({
         "rope_theta": theta,
@@ -1178,7 +1212,7 @@ fn codex_p2_batched_draft_retains_pre_propose_handles_and_recovers_healthy_peers
     let prompts = [prompt(14, 1), prompt(19, 4), prompt(11, 7)];
     let seqs = [10u32, 20, 30];
 
-    let c = direct_inner().decoder.config.clone();
+    let c = super::route_step::moe_shape_config();
     let draft = Arc::new(moe_draft(c.hidden_size, c.vocab_size, c.num_hidden_layers));
 
     // Part A: Fixed-depth sampled wave returns lazy device proposals AND keeps
@@ -1580,7 +1614,7 @@ fn codex_p2_follow_batch_failure_preserves_healthy_peers_via_solo_fallback() {
     let prompts = [prompt(14, 1), prompt(19, 4), prompt(11, 7)];
     let seqs = [10u32, 20, 30];
 
-    let c = direct_inner().decoder.config.clone();
+    let c = super::route_step::moe_shape_config();
     let draft = Arc::new(moe_draft(c.hidden_size, c.vocab_size, c.num_hidden_layers));
     let greedy_params = mlx_core::engine::params::extract_chat_params(&ChatConfig {
         temperature: Some(0.0),
@@ -2066,7 +2100,10 @@ fn codex_p3_yarn_rope_caches_keyed_by_content_not_pointer() {
 /// Wave-2 Part 1: Bit-exact parity of AOT `qwen4_gdn_verify_batch_deferred` +
 /// `qwen4_gdn_replay_settle` against serial `qwen4_gdn_complete` (and exact
 /// HF `tiled_heads = false` reference) across ragged `L = 1..=4` lanes,
-/// ragged `r_l in 1..=4`, and multi-wave `prev_keep in 0..=4` (including `0`).
+/// ragged `r_l in 1..=4`, and multi-wave `prev_keep in 0..=4` (including `0`),
+/// on the Flash-Next `(16, 48, 128, 128)` geometry; the wide profile's
+/// activations span BF16 sigmoid boundaries, negative/positive gate inputs
+/// and large recurrent state magnitudes.
 #[test]
 fn wave2_gdn_verify_batch_deferred_and_settle_bit_exact_against_complete_gdn() {
     if !mlx_core::engine::persistence::compiled_forward_backend_available() {
@@ -2081,301 +2118,376 @@ fn wave2_gdn_verify_batch_deferred_and_settle_bit_exact_against_complete_gdn() {
     let dv = 128i64;
     let eps = 1e-6f64;
 
-    unsafe { mlx_sys::mlx_seed(0xA202_0001) };
-    let conv_w = MxArray::random_normal(&[w, kc as i64], 0.0, 0.25, Some(DType::Float32)).unwrap();
-    let scale = MxArray::random_normal(&[hv], -0.4, 0.2, Some(DType::Float32))
-        .unwrap()
-        .abs()
-        .unwrap()
-        .negative()
-        .unwrap();
-    let dt = MxArray::random_normal(&[hv], 0.0, 0.3, Some(DType::Float32)).unwrap();
-    let norm_w = MxArray::random_normal(&[dv], 1.0, 0.15, Some(DType::Float32)).unwrap();
-
-    // Helper: serial step for `tiled_heads = true` via `math::complete_gdn`,
-    // and for `tiled_heads = false` via `gdn_verify_batch_deferred` with L=1, r=1,
-    // plus an independent HF reference check via `math::recurrent_step`.
-    let serial_step_gguf = |qkv_row: &MxArray,
-                            z_row: &MxArray,
-                            a_row: &MxArray,
-                            b_row: &MxArray,
-                            hist: &MxArray,
-                            state: &MxArray|
-     -> (MxArray, MxArray, MxArray) {
-        math::complete_gdn(
-            &qkv_row.reshape(&[1, 1, w]).unwrap(),
-            &z_row.reshape(&[1, 1, hv, dv]).unwrap(),
-            &a_row.reshape(&[1, 1, hv]).unwrap(),
-            &b_row.reshape(&[1, 1, hv]).unwrap(),
-            &conv_w,
-            hist,
-            &scale,
-            &dt,
-            state,
-            &norm_w,
-            eps,
-        )
-        .unwrap()
+    struct Profile {
+        name: &'static str,
+        seed: u64,
+        conv_std: f64,
+        scale_mean: f64,
+        scale_std: f64,
+        dt_std: f64,
+        norm_std: f64,
+        state_std: f64,
+        conv_hist_std: f64,
+        qkv_std: f64,
+        z_std: f64,
+        ab_std: f64,
+        cases: &'static [(
+            &'static [usize],
+            &'static [usize],
+            &'static [usize],
+            &'static [usize],
+        )],
+    }
+    let ragged = Profile {
+        name: "ragged",
+        seed: 0xA202_0001,
+        conv_std: 0.25,
+        scale_mean: -0.4,
+        scale_std: 0.2,
+        dt_std: 0.3,
+        norm_std: 0.15,
+        state_std: 0.2,
+        conv_hist_std: 0.3,
+        qkv_std: 0.3,
+        z_std: 0.3,
+        ab_std: 0.4,
+        cases: &[
+            (&[4], &[0], &[3], &[3]),
+            (&[4, 2], &[0, 2], &[3, 4], &[3, 0]),
+            (&[4, 2, 3], &[0, 2, 1], &[3, 4, 1], &[3, 0, 1]),
+            (&[4, 2, 3, 1], &[0, 2, 1, 1], &[3, 4, 1, 2], &[3, 0, 1, 2]),
+        ],
+    };
+    // Activations (std 2.5) and gates (std 3.0) wide enough to hit BF16
+    // halfway/exp boundaries and `log1p` across [-10, +10].
+    let wide = Profile {
+        name: "wide",
+        seed: 0xD6E8_7777,
+        conv_std: 0.85,
+        scale_mean: -0.6,
+        scale_std: 0.5,
+        dt_std: 1.5,
+        norm_std: 0.35,
+        state_std: 0.8,
+        conv_hist_std: 2.5,
+        qkv_std: 2.5,
+        z_std: 3.0,
+        ab_std: 3.0,
+        cases: &[
+            (&[4], &[3], &[4], &[2]),
+            (&[4, 3, 2, 4], &[3, 2, 1, 4], &[3, 4, 2, 3], &[2, 3, 2, 1]),
+        ],
     };
 
-    // --- Part A: tiled_heads = true (GGUF), ragged L = 1..=4, 3 waves + settle ---
-    for num_lanes in 1..=4usize {
-        let wave1_lens: Vec<usize> = (0..num_lanes).map(|l| [4, 2, 3, 1][l]).collect();
-        let wave2_lens: Vec<usize> = (0..num_lanes).map(|l| [3, 4, 1, 2][l]).collect();
-        // Covers prev_keep = 0, 1, 3, 4 across the lanes!
-        let keep1: Vec<usize> = (0..num_lanes)
-            .map(|l| [0, 2, 1, 1][l].min(wave1_lens[l]))
-            .collect();
-        let keep2: Vec<usize> = (0..num_lanes)
-            .map(|l| [3, 0, 1, 2][l].min(wave2_lens[l]))
-            .collect();
+    // Seeds the profile, draws its weights, checks its cases and hands the
+    // weights back: Part B draws its inputs right after the ragged cases.
+    let run_profile = |p: &Profile| -> (MxArray, MxArray, MxArray, MxArray) {
+        unsafe { mlx_sys::mlx_seed(p.seed) };
+        let conv_w =
+            MxArray::random_normal(&[w, kc as i64], 0.0, p.conv_std, Some(DType::Float32)).unwrap();
+        let scale = MxArray::random_normal(&[hv], p.scale_mean, p.scale_std, Some(DType::Float32))
+            .unwrap()
+            .abs()
+            .unwrap()
+            .negative()
+            .unwrap();
+        let dt = MxArray::random_normal(&[hv], 0.0, p.dt_std, Some(DType::Float32)).unwrap();
+        let norm_w = MxArray::random_normal(&[dv], 1.0, p.norm_std, Some(DType::Float32)).unwrap();
 
-        let mut ref_states: Vec<MxArray> = (0..num_lanes)
-            .map(|_| {
-                MxArray::random_normal(&[1, hv, dv, dk], 0.0, 0.2, Some(DType::Float32)).unwrap()
-            })
-            .collect();
-        let mut ref_convs: Vec<MxArray> = (0..num_lanes)
-            .map(|_| {
-                MxArray::random_normal(&[hist_len as i64, w], 0.0, 0.3, Some(DType::BFloat16))
+        // Helper: serial step for `tiled_heads = true` via `math::complete_gdn`,
+        // and for `tiled_heads = false` via `gdn_verify_batch_deferred` with L=1, r=1,
+        // plus an independent HF reference check via `math::recurrent_step`.
+        let serial_step_gguf = |qkv_row: &MxArray,
+                                z_row: &MxArray,
+                                a_row: &MxArray,
+                                b_row: &MxArray,
+                                hist: &MxArray,
+                                state: &MxArray|
+         -> (MxArray, MxArray, MxArray) {
+            math::complete_gdn(
+                &qkv_row.reshape(&[1, 1, w]).unwrap(),
+                &z_row.reshape(&[1, 1, hv, dv]).unwrap(),
+                &a_row.reshape(&[1, 1, hv]).unwrap(),
+                &b_row.reshape(&[1, 1, hv]).unwrap(),
+                &conv_w,
+                hist,
+                &scale,
+                &dt,
+                state,
+                &norm_w,
+                eps,
+            )
+            .unwrap()
+        };
+
+        // --- Part A: tiled_heads = true (GGUF), ragged lanes, 3 waves + settle ---
+        for &(wave1_lens, keep1, wave2_lens, keep2) in p.cases {
+            let (name, num_lanes) = (p.name, wave1_lens.len());
+            let mut ref_states: Vec<MxArray> = (0..num_lanes)
+                .map(|_| {
+                    MxArray::random_normal(&[1, hv, dv, dk], 0.0, p.state_std, Some(DType::Float32))
+                        .unwrap()
+                })
+                .collect();
+            let mut ref_convs: Vec<MxArray> = (0..num_lanes)
+                .map(|_| {
+                    MxArray::random_normal(
+                        &[hist_len as i64, w],
+                        0.0,
+                        p.conv_hist_std,
+                        Some(DType::BFloat16),
+                    )
                     .unwrap()
-            })
-            .collect();
-        let init_state_batch = if num_lanes == 1 {
-            ref_states[0].clone()
-        } else {
-            MxArray::concatenate_many(ref_states.iter().collect(), Some(0)).unwrap()
-        };
-        let init_conv_batch = {
-            let views: Vec<_> = ref_convs
-                .iter()
-                .map(|c| c.reshape(&[1, hist_len as i64, w]).unwrap())
+                })
                 .collect();
-            if num_lanes == 1 {
-                views[0].clone()
+            let init_state_batch = if num_lanes == 1 {
+                ref_states[0].clone()
             } else {
-                MxArray::concatenate_many(views.iter().collect(), Some(0)).unwrap()
+                MxArray::concatenate_many(ref_states.iter().collect(), Some(0)).unwrap()
+            };
+            let init_conv_batch = {
+                let views: Vec<_> = ref_convs
+                    .iter()
+                    .map(|c| c.reshape(&[1, hist_len as i64, w]).unwrap())
+                    .collect();
+                if num_lanes == 1 {
+                    views[0].clone()
+                } else {
+                    MxArray::concatenate_many(views.iter().collect(), Some(0)).unwrap()
+                }
+            };
+
+            // Wave 1 inputs (cold prev_keep = 0).
+            let t1: i64 = wave1_lens.iter().sum::<usize>() as i64;
+            let qkv1 =
+                MxArray::random_normal(&[1, t1, w], 0.0, p.qkv_std, Some(DType::BFloat16)).unwrap();
+            let z1 = MxArray::random_normal(&[1, t1, hv, dv], 0.0, p.z_std, Some(DType::BFloat16))
+                .unwrap();
+            let a1 =
+                MxArray::random_normal(&[1, t1, hv], 0.0, p.ab_std, Some(DType::Float32)).unwrap();
+            let b1 =
+                MxArray::random_normal(&[1, t1, hv], 0.0, p.ab_std, Some(DType::Float32)).unwrap();
+
+            let mut roff1 = vec![0i32];
+            for &r in wave1_lens {
+                roff1.push(*roff1.last().unwrap() + r as i32);
             }
-        };
+            let dummy_proff = vec![0i32; num_lanes + 1];
+            let dummy_pkeep = vec![0i32; num_lanes];
 
-        // Wave 1 inputs (cold prev_keep = 0).
-        let t1: i64 = wave1_lens.iter().sum::<usize>() as i64;
-        let qkv1 = MxArray::random_normal(&[1, t1, w], 0.0, 0.3, Some(DType::BFloat16)).unwrap();
-        let z1 = MxArray::random_normal(&[1, t1, hv, dv], 0.0, 0.3, Some(DType::BFloat16)).unwrap();
-        let a1 = MxArray::random_normal(&[1, t1, hv], 0.0, 0.4, Some(DType::Float32)).unwrap();
-        let b1 = MxArray::random_normal(&[1, t1, hv], 0.0, 0.4, Some(DType::Float32)).unwrap();
+            let w1 = mlx_core::kernels::qwen4::metal::gdn_verify_batch_deferred(
+                &qkv1,
+                &z1,
+                &a1,
+                &b1,
+                &conv_w,
+                &scale,
+                &dt,
+                &norm_w,
+                &init_state_batch,
+                &init_conv_batch,
+                &MxArray::zeros(&[1, w], Some(DType::BFloat16)).unwrap(),
+                &MxArray::zeros(&[1, hk, dk], Some(DType::BFloat16)).unwrap(),
+                &MxArray::zeros(&[1, hv, dv], Some(DType::BFloat16)).unwrap(),
+                &MxArray::zeros(&[1, hv], Some(DType::Float32)).unwrap(),
+                &MxArray::zeros(&[1, hv], Some(DType::Float32)).unwrap(),
+                &MxArray::from_int32(&roff1, &[roff1.len() as i64]).unwrap(),
+                &MxArray::from_int32(&dummy_proff, &[dummy_proff.len() as i64]).unwrap(),
+                &MxArray::from_int32(&dummy_pkeep, &[dummy_pkeep.len() as i64]).unwrap(),
+                eps,
+                true,
+            )
+            .unwrap()
+            .expect("AOT gdn_verify_batch_deferred must run on Metal");
 
-        let mut roff1 = vec![0i32];
-        for &r in &wave1_lens {
-            roff1.push(*roff1.last().unwrap() + r as i32);
-        }
-        let dummy_proff = vec![0i32; num_lanes + 1];
-        let dummy_pkeep = vec![0i32; num_lanes];
-
-        let w1 = mlx_core::kernels::qwen4::metal::gdn_verify_batch_deferred(
-            &qkv1,
-            &z1,
-            &a1,
-            &b1,
-            &conv_w,
-            &scale,
-            &dt,
-            &norm_w,
-            &init_state_batch,
-            &init_conv_batch,
-            &MxArray::zeros(&[1, w], Some(DType::BFloat16)).unwrap(),
-            &MxArray::zeros(&[1, hk, dk], Some(DType::BFloat16)).unwrap(),
-            &MxArray::zeros(&[1, hv, dv], Some(DType::BFloat16)).unwrap(),
-            &MxArray::zeros(&[1, hv], Some(DType::Float32)).unwrap(),
-            &MxArray::zeros(&[1, hv], Some(DType::Float32)).unwrap(),
-            &MxArray::from_int32(&roff1, &[roff1.len() as i64]).unwrap(),
-            &MxArray::from_int32(&dummy_proff, &[dummy_proff.len() as i64]).unwrap(),
-            &MxArray::from_int32(&dummy_pkeep, &[dummy_pkeep.len() as i64]).unwrap(),
-            eps,
-            true,
-        )
-        .unwrap()
-        .expect("AOT gdn_verify_batch_deferred must run on Metal");
-
-        // Compare Wave 1 outputs & settled state_out/conv_out BIT-FOR-BIT!
-        assert_same_bits(
-            &w1.state_out,
-            &init_state_batch,
-            &format!("L={num_lanes} wave1 state_out (prev_keep=0)"),
-        );
-        assert_same_bits(
-            &w1.conv_out,
-            &init_conv_batch,
-            &format!("L={num_lanes} wave1 conv_out (prev_keep=0)"),
-        );
-        let mut ref_outs1 = Vec::new();
-        for l in 0..num_lanes {
-            let mut s = ref_states[l].clone();
-            let mut h = ref_convs[l].clone();
-            for j in 0..wave1_lens[l] {
-                let row = roff1[l] as i64 + j as i64;
-                let (y, ns, nh) = serial_step_gguf(
-                    &qkv1.slice_axis(1, row, row + 1).unwrap(),
-                    &z1.slice_axis(1, row, row + 1).unwrap(),
-                    &a1.slice_axis(1, row, row + 1).unwrap(),
-                    &b1.slice_axis(1, row, row + 1).unwrap(),
-                    &h,
-                    &s,
-                );
-                ref_outs1.push(y);
-                s = ns;
-                h = nh;
-                if j + 1 == keep1[l] {
-                    ref_states[l] = s.clone();
-                    ref_convs[l] = h.clone();
+            // Compare Wave 1 outputs & settled state_out/conv_out BIT-FOR-BIT!
+            assert_same_bits(
+                &w1.state_out,
+                &init_state_batch,
+                &format!("{name} L={num_lanes} wave1 state_out (prev_keep=0)"),
+            );
+            assert_same_bits(
+                &w1.conv_out,
+                &init_conv_batch,
+                &format!("{name} L={num_lanes} wave1 conv_out (prev_keep=0)"),
+            );
+            let mut ref_outs1 = Vec::new();
+            for l in 0..num_lanes {
+                let mut s = ref_states[l].clone();
+                let mut h = ref_convs[l].clone();
+                for j in 0..wave1_lens[l] {
+                    let row = roff1[l] as i64 + j as i64;
+                    let (y, ns, nh) = serial_step_gguf(
+                        &qkv1.slice_axis(1, row, row + 1).unwrap(),
+                        &z1.slice_axis(1, row, row + 1).unwrap(),
+                        &a1.slice_axis(1, row, row + 1).unwrap(),
+                        &b1.slice_axis(1, row, row + 1).unwrap(),
+                        &h,
+                        &s,
+                    );
+                    ref_outs1.push(y);
+                    s = ns;
+                    h = nh;
+                    if j + 1 == keep1[l] {
+                        ref_states[l] = s.clone();
+                        ref_convs[l] = h.clone();
+                    }
                 }
             }
-        }
-        let want_out1 = MxArray::concatenate_many(ref_outs1.iter().collect(), Some(1)).unwrap();
-        assert_same_bits(
-            &w1.out,
-            &want_out1,
-            &format!("L={num_lanes} wave1 out vs serial complete_gdn"),
-        );
+            let want_out1 = MxArray::concatenate_many(ref_outs1.iter().collect(), Some(1)).unwrap();
+            assert_same_bits(
+                &w1.out,
+                &want_out1,
+                &format!("{name} L={num_lanes} wave1 out vs serial complete_gdn"),
+            );
 
-        // Wave 2: fold Wave 1's accepted `keep1[l]` IN-REGISTER, then speculate `wave2_lens[l]`!
-        let t2: i64 = wave2_lens.iter().sum::<usize>() as i64;
-        let qkv2 = MxArray::random_normal(&[1, t2, w], 0.0, 0.3, Some(DType::BFloat16)).unwrap();
-        let z2 = MxArray::random_normal(&[1, t2, hv, dv], 0.0, 0.3, Some(DType::BFloat16)).unwrap();
-        let a2 = MxArray::random_normal(&[1, t2, hv], 0.0, 0.4, Some(DType::Float32)).unwrap();
-        let b2 = MxArray::random_normal(&[1, t2, hv], 0.0, 0.4, Some(DType::Float32)).unwrap();
-        let mut roff2 = vec![0i32];
-        for &r in &wave2_lens {
-            roff2.push(*roff2.last().unwrap() + r as i32);
-        }
-        let pkeep1_i32: Vec<i32> = keep1.iter().map(|&k| k as i32).collect();
-
-        let w2 = mlx_core::kernels::qwen4::metal::gdn_verify_batch_deferred(
-            &qkv2,
-            &z2,
-            &a2,
-            &b2,
-            &conv_w,
-            &scale,
-            &dt,
-            &norm_w,
-            &w1.state_out,
-            &w1.conv_out,
-            &qkv1.reshape(&[t1, w]).unwrap(),
-            &w1.k_tape,
-            &w1.v_tape,
-            &w1.g_tape,
-            &w1.beta_tape,
-            &MxArray::from_int32(&roff2, &[roff2.len() as i64]).unwrap(),
-            &MxArray::from_int32(&roff1, &[roff1.len() as i64]).unwrap(),
-            &MxArray::from_int32(&pkeep1_i32, &[pkeep1_i32.len() as i64]).unwrap(),
-            eps,
-            true,
-        )
-        .unwrap()
-        .expect("AOT gdn_verify_batch_deferred wave 2 must run on Metal");
-
-        let want_settled_s1 = if num_lanes == 1 {
-            ref_states[0].clone()
-        } else {
-            MxArray::concatenate_many(ref_states.iter().collect(), Some(0)).unwrap()
-        };
-        let want_settled_c1 = {
-            let views: Vec<_> = ref_convs
-                .iter()
-                .map(|c| c.reshape(&[1, hist_len as i64, w]).unwrap())
-                .collect();
-            if num_lanes == 1 {
-                views[0].clone()
-            } else {
-                MxArray::concatenate_many(views.iter().collect(), Some(0)).unwrap()
+            // Wave 2: fold Wave 1's accepted `keep1[l]` IN-REGISTER, then speculate `wave2_lens[l]`!
+            let t2: i64 = wave2_lens.iter().sum::<usize>() as i64;
+            let qkv2 =
+                MxArray::random_normal(&[1, t2, w], 0.0, p.qkv_std, Some(DType::BFloat16)).unwrap();
+            let z2 = MxArray::random_normal(&[1, t2, hv, dv], 0.0, p.z_std, Some(DType::BFloat16))
+                .unwrap();
+            let a2 =
+                MxArray::random_normal(&[1, t2, hv], 0.0, p.ab_std, Some(DType::Float32)).unwrap();
+            let b2 =
+                MxArray::random_normal(&[1, t2, hv], 0.0, p.ab_std, Some(DType::Float32)).unwrap();
+            let mut roff2 = vec![0i32];
+            for &r in wave2_lens {
+                roff2.push(*roff2.last().unwrap() + r as i32);
             }
-        };
-        assert_same_bits(
-            &w2.state_out,
-            &want_settled_s1,
-            &format!("L={num_lanes} wave2 settled FP32 state_out vs serial complete_gdn"),
-        );
-        assert_same_bits(
-            &w2.conv_out,
-            &want_settled_c1,
-            &format!("L={num_lanes} wave2 settled BF16 conv_out vs serial complete_gdn"),
-        );
+            let pkeep1_i32: Vec<i32> = keep1.iter().map(|&k| k as i32).collect();
 
-        let mut ref_outs2 = Vec::new();
-        for l in 0..num_lanes {
-            let mut s = ref_states[l].clone();
-            let mut h = ref_convs[l].clone();
-            for j in 0..wave2_lens[l] {
-                let row = roff2[l] as i64 + j as i64;
-                let (y, ns, nh) = serial_step_gguf(
-                    &qkv2.slice_axis(1, row, row + 1).unwrap(),
-                    &z2.slice_axis(1, row, row + 1).unwrap(),
-                    &a2.slice_axis(1, row, row + 1).unwrap(),
-                    &b2.slice_axis(1, row, row + 1).unwrap(),
-                    &h,
-                    &s,
-                );
-                ref_outs2.push(y);
-                s = ns;
-                h = nh;
-                if j + 1 == keep2[l] {
-                    ref_states[l] = s.clone();
-                    ref_convs[l] = h.clone();
+            let w2 = mlx_core::kernels::qwen4::metal::gdn_verify_batch_deferred(
+                &qkv2,
+                &z2,
+                &a2,
+                &b2,
+                &conv_w,
+                &scale,
+                &dt,
+                &norm_w,
+                &w1.state_out,
+                &w1.conv_out,
+                &qkv1.reshape(&[t1, w]).unwrap(),
+                &w1.k_tape,
+                &w1.v_tape,
+                &w1.g_tape,
+                &w1.beta_tape,
+                &MxArray::from_int32(&roff2, &[roff2.len() as i64]).unwrap(),
+                &MxArray::from_int32(&roff1, &[roff1.len() as i64]).unwrap(),
+                &MxArray::from_int32(&pkeep1_i32, &[pkeep1_i32.len() as i64]).unwrap(),
+                eps,
+                true,
+            )
+            .unwrap()
+            .expect("AOT gdn_verify_batch_deferred wave 2 must run on Metal");
+
+            let want_settled_s1 = if num_lanes == 1 {
+                ref_states[0].clone()
+            } else {
+                MxArray::concatenate_many(ref_states.iter().collect(), Some(0)).unwrap()
+            };
+            let want_settled_c1 = {
+                let views: Vec<_> = ref_convs
+                    .iter()
+                    .map(|c| c.reshape(&[1, hist_len as i64, w]).unwrap())
+                    .collect();
+                if num_lanes == 1 {
+                    views[0].clone()
+                } else {
+                    MxArray::concatenate_many(views.iter().collect(), Some(0)).unwrap()
+                }
+            };
+            assert_same_bits(
+                &w2.state_out,
+                &want_settled_s1,
+                &format!(
+                    "{name} L={num_lanes} wave2 settled FP32 state_out vs serial complete_gdn"
+                ),
+            );
+            assert_same_bits(
+                &w2.conv_out,
+                &want_settled_c1,
+                &format!("{name} L={num_lanes} wave2 settled BF16 conv_out vs serial complete_gdn"),
+            );
+
+            let mut ref_outs2 = Vec::new();
+            for l in 0..num_lanes {
+                let mut s = ref_states[l].clone();
+                let mut h = ref_convs[l].clone();
+                for j in 0..wave2_lens[l] {
+                    let row = roff2[l] as i64 + j as i64;
+                    let (y, ns, nh) = serial_step_gguf(
+                        &qkv2.slice_axis(1, row, row + 1).unwrap(),
+                        &z2.slice_axis(1, row, row + 1).unwrap(),
+                        &a2.slice_axis(1, row, row + 1).unwrap(),
+                        &b2.slice_axis(1, row, row + 1).unwrap(),
+                        &h,
+                        &s,
+                    );
+                    ref_outs2.push(y);
+                    s = ns;
+                    h = nh;
+                    if j + 1 == keep2[l] {
+                        ref_states[l] = s.clone();
+                        ref_convs[l] = h.clone();
+                    }
                 }
             }
-        }
-        let want_out2 = MxArray::concatenate_many(ref_outs2.iter().collect(), Some(1)).unwrap();
-        assert_same_bits(
-            &w2.out,
-            &want_out2,
-            &format!("L={num_lanes} wave2 out vs serial complete_gdn"),
-        );
+            let want_out2 = MxArray::concatenate_many(ref_outs2.iter().collect(), Some(1)).unwrap();
+            assert_same_bits(
+                &w2.out,
+                &want_out2,
+                &format!("{name} L={num_lanes} wave2 out vs serial complete_gdn"),
+            );
 
-        // Exit settle via `gdn_replay_settle` for `keep2` (covering keep = 0..=3)!
-        let pkeep2_i32: Vec<i32> = keep2.iter().map(|&k| k as i32).collect();
-        let (settled_s2, settled_c2) = mlx_core::kernels::qwen4::metal::gdn_replay_settle(
-            &w2.state_out,
-            &w2.conv_out,
-            &qkv2.reshape(&[t2, w]).unwrap(),
-            &w2.k_tape,
-            &w2.v_tape,
-            &w2.g_tape,
-            &w2.beta_tape,
-            &MxArray::from_int32(&roff2, &[roff2.len() as i64]).unwrap(),
-            &MxArray::from_int32(&pkeep2_i32, &[pkeep2_i32.len() as i64]).unwrap(),
-            true,
-        )
-        .unwrap()
-        .expect("AOT gdn_replay_settle must run on Metal");
+            // Exit settle via `gdn_replay_settle` for `keep2` (covering keep = 0..=3)!
+            let pkeep2_i32: Vec<i32> = keep2.iter().map(|&k| k as i32).collect();
+            let (settled_s2, settled_c2) = mlx_core::kernels::qwen4::metal::gdn_replay_settle(
+                &w2.state_out,
+                &w2.conv_out,
+                &qkv2.reshape(&[t2, w]).unwrap(),
+                &w2.k_tape,
+                &w2.v_tape,
+                &w2.g_tape,
+                &w2.beta_tape,
+                &MxArray::from_int32(&roff2, &[roff2.len() as i64]).unwrap(),
+                &MxArray::from_int32(&pkeep2_i32, &[pkeep2_i32.len() as i64]).unwrap(),
+                true,
+            )
+            .unwrap()
+            .expect("AOT gdn_replay_settle must run on Metal");
 
-        let want_settled_s2 = if num_lanes == 1 {
-            ref_states[0].clone()
-        } else {
-            MxArray::concatenate_many(ref_states.iter().collect(), Some(0)).unwrap()
-        };
-        let want_settled_c2 = {
-            let views: Vec<_> = ref_convs
-                .iter()
-                .map(|c| c.reshape(&[1, hist_len as i64, w]).unwrap())
-                .collect();
-            if num_lanes == 1 {
-                views[0].clone()
+            let want_settled_s2 = if num_lanes == 1 {
+                ref_states[0].clone()
             } else {
-                MxArray::concatenate_many(views.iter().collect(), Some(0)).unwrap()
-            }
-        };
-        assert_same_bits(
-            &settled_s2,
-            &want_settled_s2,
-            &format!("L={num_lanes} replay_settle FP32 state vs serial complete_gdn"),
-        );
-        assert_same_bits(
-            &settled_c2,
-            &want_settled_c2,
-            &format!("L={num_lanes} replay_settle BF16 conv vs serial complete_gdn"),
-        );
-    }
+                MxArray::concatenate_many(ref_states.iter().collect(), Some(0)).unwrap()
+            };
+            let want_settled_c2 = {
+                let views: Vec<_> = ref_convs
+                    .iter()
+                    .map(|c| c.reshape(&[1, hist_len as i64, w]).unwrap())
+                    .collect();
+                if num_lanes == 1 {
+                    views[0].clone()
+                } else {
+                    MxArray::concatenate_many(views.iter().collect(), Some(0)).unwrap()
+                }
+            };
+            assert_same_bits(
+                &settled_s2,
+                &want_settled_s2,
+                &format!("{name} L={num_lanes} replay_settle FP32 state vs serial complete_gdn"),
+            );
+            assert_same_bits(
+                &settled_c2,
+                &want_settled_c2,
+                &format!("{name} L={num_lanes} replay_settle BF16 conv vs serial complete_gdn"),
+            );
+        }
+        (conv_w, scale, dt, norm_w)
+    };
+    let (conv_w, scale, dt, norm_w) = run_profile(&ragged);
 
     // --- Part B: tiled_heads = false (HF consecutive key-head mapping hk = hv / 3) ---
     // Verify multi-lane deferred fold + replay_settle matches single-step serial
@@ -2576,6 +2688,8 @@ fn wave2_gdn_verify_batch_deferred_and_settle_bit_exact_against_complete_gdn() {
             );
         }
     }
+
+    run_profile(&wide);
 }
 
 /// Wave-2 Part 2: Parity of batched PLE + AOT `qwen4_paged_qsa_attention_batch`
@@ -2825,19 +2939,10 @@ fn wave2_batched_ple_and_paged_qsa_parity_int8_bf16_dense_and_sparse() {
             );
         }
     };
-    let make_sparse_inner = || {
-        let mut inner = direct_inner();
-        let mut cfg = (*inner.decoder.config).clone();
-        // Budget 8 -> sparse activates after 8 tokens (2 index blocks of 4)!
-        cfg.indexer_budget = 8;
-        inner.decoder.config = Arc::new(cfg);
-        inner
-    };
-
     let prompts = [prompt(7, 1), prompt(11, 4), prompt(15, 7)];
     let seqs = [101u32, 102, 103];
-    let mut batched = make_sparse_inner();
-    let mut solos: Vec<Inner> = (0..3).map(|_| make_sparse_inner()).collect();
+    let mut batched = sparse_direct_inner();
+    let mut solos: Vec<Inner> = (0..3).map(|_| sparse_direct_inner()).collect();
     for j in 0..3 {
         let p_b = prefill_seq(&mut batched, seqs[j], &prompts[j]);
         let p_s = prefill_seq(&mut solos[j], seqs[j], &prompts[j]);
@@ -3052,8 +3157,8 @@ fn wave2_batched_ple_and_paged_qsa_parity_int8_bf16_dense_and_sparse() {
 
     // --- Part C: 1L SPEC (`count <= 4`) crossing sparse indexer boundary
     //     MUST remain strictly 0-ULP BIT-EXACT against serial `step`! ---
-    let mut spec_1l = make_sparse_inner();
-    let mut ar_1l = make_sparse_inner();
+    let mut spec_1l = sparse_direct_inner();
+    let mut ar_1l = sparse_direct_inner();
     let p_1l = prompt(11, 4);
     let _ = prefill_seq(&mut spec_1l, 1, &p_1l);
     let _ = prefill_seq(&mut ar_1l, 1, &p_1l);
@@ -3115,45 +3220,7 @@ fn wave2_forced_qsa_batch_decline_across_compression_boundary_matches_reference(
     }
     let _host = memory::scoped_fixture_host();
 
-    let make_sparse_inner = || {
-        let mut inner = direct_inner();
-        let mut cfg = (*inner.decoder.config).clone();
-        // Ratio = 4, budget = 8 -> topk = 2 -> sparse activates once index_blocks > 2 (>= 12 toks).
-        cfg.indexer_budget = 8;
-        inner.decoder.config = Arc::new(cfg);
-        inner
-    };
-
-    let qsa_layer = {
-        let probe = make_sparse_inner();
-        let c = &probe.decoder.config;
-        assert_eq!(c.indexer_compress_ratio, 4);
-        (0..c.num_hidden_layers)
-            .find(|&l| !c.linear(l))
-            .expect("moe-shape fixture must have a QSA layer")
-    };
-
-    let assert_close_logits = |got: &[f32], want: &[f32], label: &str| {
-        assert_eq!(got.len(), want.len(), "{label}: vocab size mismatch");
-        assert!(
-            got.iter().all(|v| v.is_finite()),
-            "{label}: non-finite declined logits"
-        );
-        let max_diff = got
-            .iter()
-            .zip(want)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        assert!(
-            max_diff < 5e-2,
-            "{label}: declined vs non-declined max_diff={max_diff}"
-        );
-        assert_eq!(
-            argmax(got),
-            argmax(want),
-            "{label}: declined vs non-declined argmax mismatch"
-        );
-    };
+    let qsa_layer = first_qsa_layer(super::route_step::moe_shape_config());
 
     // --- Part A: Multi-lane `lanes_step` (`qsa_lanes_step_layer` declining) ---
     // Lane 0: len 6  -> (blocks=1, tail=2) -> step1: (1, 3), step2: (2, 0), step3: (2, 1)
@@ -3163,8 +3230,8 @@ fn wave2_forced_qsa_batch_decline_across_compression_boundary_matches_reference(
     // Lane 2: len 15 -> (blocks=3, tail=3, SPARSE!) -> step1: (4, 0), step2: (4, 1), step3: (4, 2)
     let seqs = [10u32, 20, 30];
     let prompts = [prompt(6, 1), prompt(7, 4), prompt(15, 7)];
-    let mut declined = make_sparse_inner();
-    let mut reference = make_sparse_inner();
+    let mut declined = sparse_direct_inner();
+    let mut reference = sparse_direct_inner();
     let vocab = declined.decoder.config.vocab_size as u32;
     for j in 0..3 {
         let p_d = prefill_seq(&mut declined, seqs[j], &prompts[j]);
@@ -3249,8 +3316,8 @@ fn wave2_forced_qsa_batch_decline_across_compression_boundary_matches_reference(
     // --- Part B: `verify_qsa_rows` (paged `rows >= 2` declining -> fallback loop) ---
     // Prompt len 14 -> (blocks=3, tail=2, SPARSE!). Verify 4 rows crosses compression
     // boundary at row 1 (pos 15 -> blocks=4, tail=0), finishing at (blocks=4, tail=2).
-    let mut v_declined = make_sparse_inner();
-    let mut v_reference = make_sparse_inner();
+    let mut v_declined = sparse_direct_inner();
+    let mut v_reference = sparse_direct_inner();
     let v_prompt = prompt(14, 9);
     let _ = prefill_seq(&mut v_declined, 1, &v_prompt);
     let _ = prefill_seq(&mut v_reference, 1, &v_prompt);
@@ -4144,8 +4211,7 @@ fn wave2_commit_mtp_frontier_eval_failure_preserves_transaction_for_clean_retry(
 /// back to `qsa_verify_lanes_fallback` (never aborting `verify_mtp`!) across
 /// `indexer_compress_ratio` boundaries in both multi-lane and solo `verify_mtp`
 /// and `commit_mtp` (including `keep == 0` rollback and subsequent non-declined
-/// continuation waves), AND solo AR / verify reuse cached page tables instead
-/// of copying them on every QSA layer.
+/// continuation waves).
 #[test]
 fn wave2_forced_qsa_batch_decline_through_verify_mtp_across_compression_boundary() {
     if !mlx_core::engine::persistence::compiled_forward_backend_available() {
@@ -4153,45 +4219,7 @@ fn wave2_forced_qsa_batch_decline_through_verify_mtp_across_compression_boundary
     }
     let _host = memory::scoped_fixture_host();
 
-    let make_sparse_inner = || {
-        let mut inner = direct_inner();
-        let mut cfg = (*inner.decoder.config).clone();
-        // Ratio = 4, budget = 8 -> topk = 2 -> sparse activates once index_blocks > 2 (>= 12 toks).
-        cfg.indexer_budget = 8;
-        inner.decoder.config = Arc::new(cfg);
-        inner
-    };
-
-    let qsa_layer = {
-        let probe = make_sparse_inner();
-        let c = &probe.decoder.config;
-        assert_eq!(c.indexer_compress_ratio, 4);
-        (0..c.num_hidden_layers)
-            .find(|&l| !c.linear(l))
-            .expect("moe-shape fixture must have a QSA layer")
-    };
-
-    let assert_close_logits = |got: &[f32], want: &[f32], label: &str| {
-        assert_eq!(got.len(), want.len(), "{label}: vocab size mismatch");
-        assert!(
-            got.iter().all(|v| v.is_finite()),
-            "{label}: non-finite declined logits"
-        );
-        let max_diff = got
-            .iter()
-            .zip(want)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        assert!(
-            max_diff < 5e-2,
-            "{label}: declined vs non-declined max_diff={max_diff}"
-        );
-        assert_eq!(
-            argmax(got),
-            argmax(want),
-            "{label}: declined vs non-declined argmax mismatch"
-        );
-    };
+    let qsa_layer = first_qsa_layer(super::route_step::moe_shape_config());
 
     // --- Part 1: Multi-lane (`L = 3`) `verify_mtp` + `commit_mtp` with forced decline ---
     // Lane 0: len 6  -> (blocks=1, tail=2)
@@ -4199,8 +4227,8 @@ fn wave2_forced_qsa_batch_decline_through_verify_mtp_across_compression_boundary
     // Lane 2: len 15 -> (blocks=3, tail=3, SPARSE!)
     let seqs = [101u32, 102, 103];
     let prompts = [prompt(6, 1), prompt(7, 4), prompt(15, 7)];
-    let mut declined = make_sparse_inner();
-    let mut reference = make_sparse_inner();
+    let mut declined = sparse_direct_inner();
+    let mut reference = sparse_direct_inner();
     let vocab = declined.decoder.config.vocab_size as u32;
     for j in 0..3 {
         let p_d = prefill_seq(&mut declined, seqs[j], &prompts[j]);
@@ -4328,8 +4356,8 @@ fn wave2_forced_qsa_batch_decline_through_verify_mtp_across_compression_boundary
 
     // --- Part 2: Solo (`L = 1`) `verify_mtp` + `commit_mtp` with forced decline ---
     // Prompt len 14 -> (blocks=3, tail=2, SPARSE!).
-    let mut solo_declined = make_sparse_inner();
-    let mut solo_ref = make_sparse_inner();
+    let mut solo_declined = sparse_direct_inner();
+    let mut solo_ref = sparse_direct_inner();
     let solo_prompt = prompt(14, 9);
     let _ = prefill_seq(&mut solo_declined, 1, &solo_prompt);
     let _ = prefill_seq(&mut solo_ref, 1, &solo_prompt);
@@ -4414,33 +4442,6 @@ fn wave2_forced_qsa_batch_decline_through_verify_mtp_across_compression_boundary
     let solo_next = f32s(&solo_declined.decoder.step(7 % vocab).unwrap());
     let solo_next_ref = f32s(&solo_ref.decoder.step(7 % vocab).unwrap());
     assert_close_logits(&solo_next, &solo_next_ref, "solo post-decline continuation");
-
-    // --- Part 3: Page-table cache reuse across consecutive solo AR steps & waves ---
-    // Within a single 32-token page (physical_revision unchanged), `gather_block_cache`
-    // builds the `[1, num_pages]` table ONCE instead of rebuilding on every step/layer!
-    let mut cached = direct_inner();
-    let p_short = prompt(10, 2);
-    let _ = prefill_seq(&mut cached, 1, &p_short);
-    let _ = cached.decoder.step(1 % vocab).unwrap();
-    let builds_after_first = cached.decoder.gather_block_table_builds();
-    for k in 0..6u32 {
-        let _ = cached.decoder.step((k + 2) % vocab).unwrap();
-    }
-    assert_eq!(
-        cached.decoder.gather_block_table_builds(),
-        builds_after_first,
-        "solo AR decode within one page must reuse cached [1, num_pages] page table without rebuilding"
-    );
-    // Crossing the 32-token page boundary bumps physical_revision and rebuilds ONCE!
-    while cached.decoder.history.len() <= 33 {
-        let tok = (cached.decoder.history.len() as u32) % vocab;
-        let _ = cached.decoder.step(tok).unwrap();
-    }
-    assert_eq!(
-        cached.decoder.gather_block_table_builds(),
-        builds_after_first + 1,
-        "crossing one 32-token page boundary must rebuild the cached page table exactly once"
-    );
 }
 
 /// Build a tiny-hidden GGUF fixture derived from `bf16/paged/model.gguf` whose
@@ -4448,147 +4449,7 @@ fn wave2_forced_qsa_batch_decline_through_verify_mtp_across_compression_boundary
 /// vd=128, kc=4`) so `gdn_verify_lanes_layer` executes the real AOT Metal
 /// `qwen4_gdn_verify_batch_deferred` + `GdnVerifyTape::Deferred` path.
 fn write_metal_gdn_geometry_gguf(path: &std::path::Path) {
-    use mlx_core::utils::gguf::{GgufMetaValue, GgufTensorType, parse_gguf};
-    use mlx_core::utils::gguf_test_fixtures::build_minimal_gguf;
-
-    let source_path = fixture().join("bf16/paged/model.gguf");
-    let source = parse_gguf(&source_path).unwrap();
-    let source_bytes = std::fs::read(&source_path).unwrap();
-    let mut metadata: Vec<(String, GgufMetaValue)> = source
-        .metadata
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let kh = 16usize;
-    let nh = 48usize;
-    let kd = 128usize;
-    let vd = 128usize;
-    let qkv_width = 2 * kh * kd + nh * vd; // 10240
-    let v_width = nh * vd; // 6144
-    for (key, value) in [
-        ("ssm.group_count", kh as u32),
-        ("ssm.time_step_rank", nh as u32),
-        ("ssm.state_size", kd as u32),
-        ("ssm.inner_size", v_width as u32),
-    ] {
-        let full = format!("qwen4exp.{key}");
-        let (_, slot) = metadata
-            .iter_mut()
-            .find(|(name, _)| *name == full)
-            .unwrap_or_else(|| panic!("tiny fixture missing {full}"));
-        *slot = GgufMetaValue::Uint32(value);
-    }
-    let meta = |key: &str| {
-        metadata
-            .iter()
-            .find(|(name, _)| name == &format!("qwen4exp.{key}"))
-            .and_then(|(_, v)| v.as_u64())
-            .unwrap() as usize
-    };
-    let h = meta("embedding_length");
-    let kc = meta("ssm.conv_kernel");
-
-    struct Rng(u64);
-    impl Rng {
-        fn next_f32(&mut self, bound: f32) -> f32 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            (((self.0 >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0) * bound
-        }
-        fn bf16(&mut self, count: usize, bound: f32) -> Vec<u8> {
-            let mut out = Vec::with_capacity(count * 2);
-            for _ in 0..count {
-                out.extend_from_slice(
-                    &half::bf16::from_f32(self.next_f32(bound))
-                        .to_bits()
-                        .to_le_bytes(),
-                );
-            }
-            out
-        }
-        fn f32_with(&mut self, count: usize, mut f: impl FnMut(&mut Self) -> f32) -> Vec<u8> {
-            let mut out = Vec::with_capacity(count * 4);
-            for _ in 0..count {
-                out.extend_from_slice(&f(self).to_le_bytes());
-            }
-            out
-        }
-    }
-    let mut rng = Rng(0x6D65_7461_4744_4E31);
-
-    let mut tensors: Vec<(String, Vec<u64>, GgufTensorType, Vec<u8>)> = Vec::new();
-    for tensor in &source.tensors {
-        let local = tensor
-            .name
-            .strip_prefix("blk.")
-            .and_then(|rest| rest.split_once('.').map(|(_, l)| l))
-            .unwrap_or(tensor.name.as_str());
-        let (shape, ty, data) = match local {
-            "ssm_conv1d.weight" => (
-                vec![qkv_width, kc],
-                GgufTensorType::F32,
-                rng.f32_with(qkv_width * kc, |r| r.next_f32(0.25)),
-            ),
-            "ssm_a" => (
-                vec![nh],
-                GgufTensorType::F32,
-                rng.f32_with(nh, |r| -(0.15 + r.next_f32(0.25).abs())),
-            ),
-            "ssm_dt.bias" => (
-                vec![nh],
-                GgufTensorType::F32,
-                rng.f32_with(nh, |r| r.next_f32(0.3)),
-            ),
-            "ssm_norm.weight" => (
-                vec![vd],
-                GgufTensorType::F32,
-                rng.f32_with(vd, |r| 1.0 + r.next_f32(0.1)),
-            ),
-            "attn_qkv.weight" => (
-                vec![qkv_width, h],
-                GgufTensorType::BF16,
-                rng.bf16(qkv_width * h, 1.0 / (h as f32).sqrt()),
-            ),
-            "attn_gate.weight" => (
-                vec![v_width, h],
-                GgufTensorType::BF16,
-                rng.bf16(v_width * h, 1.0 / (h as f32).sqrt()),
-            ),
-            "ssm_alpha.weight" | "ssm_beta.weight" => (
-                vec![nh, h],
-                GgufTensorType::BF16,
-                rng.bf16(nh * h, 1.0 / (h as f32).sqrt()),
-            ),
-            "ssm_out.weight" => (
-                vec![h, v_width],
-                GgufTensorType::BF16,
-                rng.bf16(h * v_width, 1.0 / (v_width as f32).sqrt()),
-            ),
-            _ => {
-                let start = (source.data_offset + tensor.offset) as usize;
-                let end = start + tensor.data_size().unwrap() as usize;
-                let row_major: Vec<usize> = tensor.dims.iter().rev().map(|&d| d as usize).collect();
-                (
-                    row_major,
-                    tensor.tensor_type,
-                    source_bytes[start..end].to_vec(),
-                )
-            }
-        };
-        let dims = shape.iter().rev().map(|&d| d as u64).collect();
-        tensors.push((tensor.name.clone(), dims, ty, data));
-    }
-    let meta_refs: Vec<_> = metadata
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.clone()))
-        .collect();
-    let descs: Vec<_> = tensors
-        .iter()
-        .map(|(n, d, t, b)| (n.as_str(), d.as_slice(), *t, b.as_slice()))
-        .collect();
-    let bytes = build_minimal_gguf(&meta_refs, &descs);
-    std::fs::write(path, bytes).unwrap();
+    write_metal_gguf(path, 4, 128, false, false, 0x6D65_7461_4744_4E31, false);
 }
 
 /// Wave-2 Codex Review Round 3 Regression 1: On the real AOT Metal deferred-GDN
@@ -4877,7 +4738,8 @@ fn wave2_metal_deferred_gdn_verify_failure_preserves_state_and_pending_tape_for_
 /// waves within one 32-token page perform ZERO redundant CPU->GPU page-table
 /// rebuilds, rebuild exactly ONCE when crossing a 32-token page boundary, and
 /// `preempt_scheduled_cache` / `release_scheduled_recurrent_for` clear cached
-/// entries when a sequence is released.
+/// entries when a sequence is released. Solo AR steps reuse the table the
+/// same way.
 #[test]
 fn wave2_solo_verify_mtp_reuses_gather_block_table_cache_within_page() {
     if !mlx_core::engine::persistence::compiled_forward_backend_available() {
@@ -4987,352 +4849,30 @@ fn wave2_solo_verify_mtp_reuses_gather_block_table_cache_within_page() {
         0,
         "release_scheduled_recurrent_for must clear gather_block_cache even for a parked sequence"
     );
-}
 
-/// Bit-exact `0.0`-ULP regression test comparing AOT `gdn_verify_batch_deferred`
-/// (+ `gdn_replay_settle`) across 2 consecutive waves with `prev_keep > 0`
-/// against chained `complete_gdn` (`mlx_qwen4_complete_gdn` -> `complete_gdn_metal`)
-/// on real Flash-Next `(16, 48, 128, 128)` geometry with wide realistic
-/// activations spanning BF16 sigmoid boundaries, negative/positive gate inputs,
-/// and non-trivial recurrent state magnitudes.
-#[test]
-fn gdn_verify_batch_deferred_bit_exact_zero_ulp_vs_complete_gdn_metal() {
-    if !mlx_core::engine::persistence::compiled_forward_backend_available() {
-        return;
+    // Solo AR steps on a fresh sequence: within one 32-token page
+    // (physical_revision unchanged) the `[1, num_pages]` table is built once.
+    let _ = prefill_seq(&mut cached, 2, &p_short);
+    let _ = cached.decoder.step(1 % vocab).unwrap();
+    let builds_after_first = cached.decoder.gather_block_table_builds();
+    for k in 0..6u32 {
+        let _ = cached.decoder.step((k + 2) % vocab).unwrap();
     }
-    let arch = unsafe { mlx_sys::mlx_gpu_architecture_gen() };
-    let kc = 4usize;
-    let hist_len = kc - 1;
-    let w = 10240i64;
-    let hk = 16i64;
-    let hv = 48i64;
-    let dk = 128i64;
-    let dv = 128i64;
-    let eps = 1e-6f64;
-
-    unsafe { mlx_sys::mlx_seed(0xD6E8_7777) };
-    let conv_w = MxArray::random_normal(&[w, kc as i64], 0.0, 0.85, Some(DType::Float32)).unwrap();
-    let scale = MxArray::random_normal(&[hv], -0.6, 0.5, Some(DType::Float32))
-        .unwrap()
-        .abs()
-        .unwrap()
-        .negative()
-        .unwrap();
-    let dt = MxArray::random_normal(&[hv], 0.0, 1.5, Some(DType::Float32)).unwrap();
-    let norm_w = MxArray::random_normal(&[dv], 1.0, 0.35, Some(DType::Float32)).unwrap();
-
-    let serial_step = |qkv_row: &MxArray,
-                       z_row: &MxArray,
-                       a_row: &MxArray,
-                       b_row: &MxArray,
-                       hist: &MxArray,
-                       state: &MxArray|
-     -> (MxArray, MxArray, MxArray) {
-        math::complete_gdn(
-            &qkv_row.reshape(&[1, 1, w]).unwrap(),
-            &z_row.reshape(&[1, 1, hv, dv]).unwrap(),
-            &a_row.reshape(&[1, 1, hv]).unwrap(),
-            &b_row.reshape(&[1, 1, hv]).unwrap(),
-            &conv_w,
-            hist,
-            &scale,
-            &dt,
-            state,
-            &norm_w,
-            eps,
-        )
-        .unwrap()
-    };
-
-    let diff_stats = |got: &MxArray, want: &MxArray| -> (usize, f32) {
-        let g = got.astype(DType::Float32).unwrap().to_float32().unwrap();
-        let r = want.astype(DType::Float32).unwrap().to_float32().unwrap();
-        assert_eq!(g.len(), r.len());
-        let mut diffs = 0usize;
-        let mut max_abs = 0.0f32;
-        for (&a, &b) in g.iter().zip(r.iter()) {
-            if a.to_bits() != b.to_bits() {
-                diffs += 1;
-                max_abs = max_abs.max((a - b).abs());
-            }
-        }
-        (diffs, max_abs)
-    };
-
-    // Exercise both L=1 (1L SPEC) and L=4 (4L ragged) across 2 consecutive waves
-    // with `prev_keep > 0`, covering wide activations (`std=2.5`) and gate values
-    // (`std=3.0`) that hit BF16 halfway/exp boundaries and `log1p` across [-10, +10].
-    let mut global_max_abs = 0.0f32;
-    for &(num_lanes, wave1_lens, keep1, wave2_lens, keep2) in &[
-        (
-            1usize,
-            &[4usize][..],
-            &[3usize][..],
-            &[4usize][..],
-            &[2usize][..],
-        ),
-        (
-            4usize,
-            &[4usize, 3, 2, 4][..],
-            &[3usize, 2, 1, 4][..],
-            &[3usize, 4, 2, 3][..],
-            &[2usize, 3, 2, 1][..],
-        ),
-    ] {
-        let mut ref_states: Vec<MxArray> = (0..num_lanes)
-            .map(|_| {
-                MxArray::random_normal(&[1, hv, dv, dk], 0.0, 0.8, Some(DType::Float32)).unwrap()
-            })
-            .collect();
-        let mut ref_convs: Vec<MxArray> = (0..num_lanes)
-            .map(|_| {
-                MxArray::random_normal(&[hist_len as i64, w], 0.0, 2.5, Some(DType::BFloat16))
-                    .unwrap()
-            })
-            .collect();
-        let init_state = if num_lanes == 1 {
-            ref_states[0].clone()
-        } else {
-            MxArray::concatenate_many(ref_states.iter().collect(), Some(0)).unwrap()
-        };
-        let init_conv = {
-            let vs: Vec<_> = ref_convs
-                .iter()
-                .map(|c| c.reshape(&[1, hist_len as i64, w]).unwrap())
-                .collect();
-            if num_lanes == 1 {
-                vs[0].clone()
-            } else {
-                MxArray::concatenate_many(vs.iter().collect(), Some(0)).unwrap()
-            }
-        };
-
-        let t1: i64 = wave1_lens.iter().sum::<usize>() as i64;
-        let qkv1 = MxArray::random_normal(&[1, t1, w], 0.0, 2.5, Some(DType::BFloat16)).unwrap();
-        let z1 = MxArray::random_normal(&[1, t1, hv, dv], 0.0, 3.0, Some(DType::BFloat16)).unwrap();
-        let a1 = MxArray::random_normal(&[1, t1, hv], 0.0, 3.0, Some(DType::Float32)).unwrap();
-        let b1 = MxArray::random_normal(&[1, t1, hv], 0.0, 3.0, Some(DType::Float32)).unwrap();
-        let mut roff1 = vec![0i32];
-        for &r in wave1_lens {
-            roff1.push(*roff1.last().unwrap() + r as i32);
-        }
-
-        let w1 = mlx_core::kernels::qwen4::metal::gdn_verify_batch_deferred(
-            &qkv1,
-            &z1,
-            &a1,
-            &b1,
-            &conv_w,
-            &scale,
-            &dt,
-            &norm_w,
-            &init_state,
-            &init_conv,
-            &MxArray::zeros(&[1, w], Some(DType::BFloat16)).unwrap(),
-            &MxArray::zeros(&[1, hk, dk], Some(DType::BFloat16)).unwrap(),
-            &MxArray::zeros(&[1, hv, dv], Some(DType::BFloat16)).unwrap(),
-            &MxArray::zeros(&[1, hv], Some(DType::Float32)).unwrap(),
-            &MxArray::zeros(&[1, hv], Some(DType::Float32)).unwrap(),
-            &MxArray::from_int32(&roff1, &[roff1.len() as i64]).unwrap(),
-            &MxArray::from_int32(&vec![0i32; num_lanes + 1], &[(num_lanes + 1) as i64]).unwrap(),
-            &MxArray::from_int32(&vec![0i32; num_lanes], &[num_lanes as i64]).unwrap(),
-            eps,
-            true,
-        )
-        .unwrap()
-        .expect("AOT gdn_verify_batch_deferred must run on Metal");
-
-        let mut ref_outs1 = Vec::new();
-        for l in 0..num_lanes {
-            let mut s = ref_states[l].clone();
-            let mut h = ref_convs[l].clone();
-            for j in 0..wave1_lens[l] {
-                let row = roff1[l] as i64 + j as i64;
-                let (y, ns, nh) = serial_step(
-                    &qkv1.slice_axis(1, row, row + 1).unwrap(),
-                    &z1.slice_axis(1, row, row + 1).unwrap(),
-                    &a1.slice_axis(1, row, row + 1).unwrap(),
-                    &b1.slice_axis(1, row, row + 1).unwrap(),
-                    &h,
-                    &s,
-                );
-                ref_outs1.push(y);
-                s = ns;
-                h = nh;
-                if j + 1 == keep1[l] {
-                    ref_states[l] = s.clone();
-                    ref_convs[l] = h.clone();
-                }
-            }
-        }
-        let want_out1 = MxArray::concatenate_many(ref_outs1.iter().collect(), Some(1)).unwrap();
-        let (d1, m1) = diff_stats(&w1.out, &want_out1);
-        global_max_abs = global_max_abs.max(m1);
-        assert_eq!(
-            (d1, m1),
-            (0, 0.0),
-            "arch={arch} L={num_lanes} wave1 out diverged"
-        );
-        assert_same_bits(&w1.out, &want_out1, &format!("L={num_lanes} wave1 out"));
-
-        // Wave 2 with prev_keep > 0 on every lane!
-        let t2: i64 = wave2_lens.iter().sum::<usize>() as i64;
-        let qkv2 = MxArray::random_normal(&[1, t2, w], 0.0, 2.5, Some(DType::BFloat16)).unwrap();
-        let z2 = MxArray::random_normal(&[1, t2, hv, dv], 0.0, 3.0, Some(DType::BFloat16)).unwrap();
-        let a2 = MxArray::random_normal(&[1, t2, hv], 0.0, 3.0, Some(DType::Float32)).unwrap();
-        let b2 = MxArray::random_normal(&[1, t2, hv], 0.0, 3.0, Some(DType::Float32)).unwrap();
-        let mut roff2 = vec![0i32];
-        for &r in wave2_lens {
-            roff2.push(*roff2.last().unwrap() + r as i32);
-        }
-        let pkeep1: Vec<i32> = keep1.iter().map(|&k| k as i32).collect();
-
-        let w2 = mlx_core::kernels::qwen4::metal::gdn_verify_batch_deferred(
-            &qkv2,
-            &z2,
-            &a2,
-            &b2,
-            &conv_w,
-            &scale,
-            &dt,
-            &norm_w,
-            &w1.state_out,
-            &w1.conv_out,
-            &qkv1.reshape(&[t1, w]).unwrap(),
-            &w1.k_tape,
-            &w1.v_tape,
-            &w1.g_tape,
-            &w1.beta_tape,
-            &MxArray::from_int32(&roff2, &[roff2.len() as i64]).unwrap(),
-            &MxArray::from_int32(&roff1, &[roff1.len() as i64]).unwrap(),
-            &MxArray::from_int32(&pkeep1, &[pkeep1.len() as i64]).unwrap(),
-            eps,
-            true,
-        )
-        .unwrap()
-        .expect("AOT gdn_verify_batch_deferred wave 2 must run on Metal");
-
-        let want_s1 = if num_lanes == 1 {
-            ref_states[0].clone()
-        } else {
-            MxArray::concatenate_many(ref_states.iter().collect(), Some(0)).unwrap()
-        };
-        let want_c1 = {
-            let vs: Vec<_> = ref_convs
-                .iter()
-                .map(|c| c.reshape(&[1, hist_len as i64, w]).unwrap())
-                .collect();
-            if num_lanes == 1 {
-                vs[0].clone()
-            } else {
-                MxArray::concatenate_many(vs.iter().collect(), Some(0)).unwrap()
-            }
-        };
-        let (ds1, ms1) = diff_stats(&w2.state_out, &want_s1);
-        let (dc1, mc1) = diff_stats(&w2.conv_out, &want_c1);
-        global_max_abs = global_max_abs.max(ms1).max(mc1);
-        assert_eq!(
-            (ds1, ms1, dc1, mc1),
-            (0, 0.0, 0, 0.0),
-            "arch={arch} L={num_lanes} wave2 settled diverged"
-        );
-        assert_same_bits(
-            &w2.state_out,
-            &want_s1,
-            &format!("L={num_lanes} wave2 state_out"),
-        );
-        assert_same_bits(
-            &w2.conv_out,
-            &want_c1,
-            &format!("L={num_lanes} wave2 conv_out"),
-        );
-
-        let mut ref_outs2 = Vec::new();
-        for l in 0..num_lanes {
-            let mut s = ref_states[l].clone();
-            let mut h = ref_convs[l].clone();
-            for j in 0..wave2_lens[l] {
-                let row = roff2[l] as i64 + j as i64;
-                let (y, ns, nh) = serial_step(
-                    &qkv2.slice_axis(1, row, row + 1).unwrap(),
-                    &z2.slice_axis(1, row, row + 1).unwrap(),
-                    &a2.slice_axis(1, row, row + 1).unwrap(),
-                    &b2.slice_axis(1, row, row + 1).unwrap(),
-                    &h,
-                    &s,
-                );
-                ref_outs2.push(y);
-                s = ns;
-                h = nh;
-                if j + 1 == keep2[l] {
-                    ref_states[l] = s.clone();
-                    ref_convs[l] = h.clone();
-                }
-            }
-        }
-        let want_out2 = MxArray::concatenate_many(ref_outs2.iter().collect(), Some(1)).unwrap();
-        let (d2, m2) = diff_stats(&w2.out, &want_out2);
-        global_max_abs = global_max_abs.max(m2);
-        assert_eq!(
-            (d2, m2),
-            (0, 0.0),
-            "arch={arch} L={num_lanes} wave2 out diverged"
-        );
-        assert_same_bits(&w2.out, &want_out2, &format!("L={num_lanes} wave2 out"));
-
-        // Replay settle after Wave 2 (`keep2 > 0` on every lane).
-        let pkeep2: Vec<i32> = keep2.iter().map(|&k| k as i32).collect();
-        let (set_s2, set_c2) = mlx_core::kernels::qwen4::metal::gdn_replay_settle(
-            &w2.state_out,
-            &w2.conv_out,
-            &qkv2.reshape(&[t2, w]).unwrap(),
-            &w2.k_tape,
-            &w2.v_tape,
-            &w2.g_tape,
-            &w2.beta_tape,
-            &MxArray::from_int32(&roff2, &[roff2.len() as i64]).unwrap(),
-            &MxArray::from_int32(&pkeep2, &[pkeep2.len() as i64]).unwrap(),
-            true,
-        )
-        .unwrap()
-        .expect("AOT gdn_replay_settle must run on Metal");
-
-        let want_s2 = if num_lanes == 1 {
-            ref_states[0].clone()
-        } else {
-            MxArray::concatenate_many(ref_states.iter().collect(), Some(0)).unwrap()
-        };
-        let want_c2 = {
-            let vs: Vec<_> = ref_convs
-                .iter()
-                .map(|c| c.reshape(&[1, hist_len as i64, w]).unwrap())
-                .collect();
-            if num_lanes == 1 {
-                vs[0].clone()
-            } else {
-                MxArray::concatenate_many(vs.iter().collect(), Some(0)).unwrap()
-            }
-        };
-        let (ds2, ms2) = diff_stats(&set_s2, &want_s2);
-        let (dc2, mc2) = diff_stats(&set_c2, &want_c2);
-        global_max_abs = global_max_abs.max(ms2).max(mc2);
-        assert_eq!(
-            (ds2, ms2, dc2, mc2),
-            (0, 0.0, 0, 0.0),
-            "arch={arch} L={num_lanes} replay_settle diverged"
-        );
-        assert_same_bits(
-            &set_s2,
-            &want_s2,
-            &format!("L={num_lanes} replay_settle state"),
-        );
-        assert_same_bits(
-            &set_c2,
-            &want_c2,
-            &format!("L={num_lanes} replay_settle conv"),
-        );
+    assert_eq!(
+        cached.decoder.gather_block_table_builds(),
+        builds_after_first,
+        "solo AR decode within one page must reuse cached [1, num_pages] page table without rebuilding"
+    );
+    // Crossing the 32-token page boundary bumps physical_revision and rebuilds ONCE!
+    while cached.decoder.history.len() <= 33 {
+        let tok = (cached.decoder.history.len() as u32) % vocab;
+        let _ = cached.decoder.step(tok).unwrap();
     }
-    assert_eq!(global_max_abs, 0.0);
+    assert_eq!(
+        cached.decoder.gather_block_table_builds(),
+        builds_after_first + 1,
+        "crossing one 32-token page boundary must rebuild the cached page table exactly once"
+    );
 }
 
 /// Codex #2 regression: when CUDA async submission of dirty KV/index pool
@@ -5754,6 +5294,29 @@ fn write_metal_tree_sparse_gguf_custom(
     bf16_gdn_norm: bool,
     zero_indexer_q: bool,
 ) {
+    let seed = 0x7472_6565_5153_4132;
+    write_metal_gguf(
+        path,
+        idx_heads,
+        idx_dim,
+        bf16_gdn_norm,
+        zero_indexer_q,
+        seed,
+        true,
+    );
+}
+
+/// With `qsa` off the attention and indexer tensors and keys stay the
+/// source's and draw nothing from the generator.
+fn write_metal_gguf(
+    path: &std::path::Path,
+    idx_heads: usize,
+    idx_dim: usize,
+    bf16_gdn_norm: bool,
+    zero_indexer_q: bool,
+    seed: u64,
+    qsa: bool,
+) {
     use mlx_core::utils::gguf::{GgufMetaValue, GgufTensorType, parse_gguf};
     use mlx_core::utils::gguf_test_fixtures::build_minimal_gguf;
 
@@ -5773,16 +5336,21 @@ fn write_metal_tree_sparse_gguf_custom(
     let v_width = nh * vd; // 6144
     let head_dim = 128usize;
     let idx_budget = 8usize; // ratio = 4 -> topk = 2
-    for (key, value) in [
+    let mut overrides = vec![
         ("ssm.group_count", kh as u32),
         ("ssm.time_step_rank", nh as u32),
         ("ssm.state_size", kd as u32),
         ("ssm.inner_size", v_width as u32),
-        ("attention.key_length", head_dim as u32),
-        ("attention.indexer.head_count", idx_heads as u32),
-        ("attention.indexer.key_length", idx_dim as u32),
-        ("attention.indexer.top_k", idx_budget as u32),
-    ] {
+    ];
+    if qsa {
+        overrides.extend([
+            ("attention.key_length", head_dim as u32),
+            ("attention.indexer.head_count", idx_heads as u32),
+            ("attention.indexer.key_length", idx_dim as u32),
+            ("attention.indexer.top_k", idx_budget as u32),
+        ]);
+    }
+    for (key, value) in overrides {
         let full = format!("qwen4exp.{key}");
         let (_, slot) = metadata
             .iter_mut()
@@ -5829,7 +5397,7 @@ fn write_metal_tree_sparse_gguf_custom(
             out
         }
     }
-    let mut rng = Rng(0x7472_6565_5153_4132);
+    let mut rng = Rng(seed);
 
     let mut tensors: Vec<(String, Vec<u64>, GgufTensorType, Vec<u8>)> = Vec::new();
     for tensor in &source.tensors {
@@ -5890,27 +5458,27 @@ fn write_metal_tree_sparse_gguf_custom(
                 GgufTensorType::BF16,
                 rng.bf16(h * v_width, 1.0 / (v_width as f32).sqrt()),
             ),
-            "attn_q.weight" => (
+            "attn_q.weight" if qsa => (
                 vec![attn_nh * 2 * head_dim, h],
                 GgufTensorType::BF16,
                 rng.bf16(attn_nh * 2 * head_dim * h, 0.25),
             ),
-            "attn_k.weight" | "attn_v.weight" => (
+            "attn_k.weight" | "attn_v.weight" if qsa => (
                 vec![attn_kh * head_dim, h],
                 GgufTensorType::BF16,
                 rng.bf16(attn_kh * head_dim * h, 0.25),
             ),
-            "attn_output.weight" => (
+            "attn_output.weight" if qsa => (
                 vec![h, attn_nh * head_dim],
                 GgufTensorType::BF16,
                 rng.bf16(h * attn_nh * head_dim, 0.0625),
             ),
-            "attn_q_norm.weight" | "attn_k_norm.weight" => (
+            "attn_q_norm.weight" | "attn_k_norm.weight" if qsa => (
                 vec![head_dim],
                 GgufTensorType::F32,
                 rng.f32_with(head_dim, |r| 1.0 + r.next_f32(0.1)),
             ),
-            "indexer.q_proj.weight" => (
+            "indexer.q_proj.weight" if qsa => (
                 vec![idx_heads * idx_dim, h],
                 GgufTensorType::BF16,
                 if zero_indexer_q {
@@ -5919,12 +5487,12 @@ fn write_metal_tree_sparse_gguf_custom(
                     rng.bf16(idx_heads * idx_dim * h, 0.35)
                 },
             ),
-            "indexer.k_proj.weight" => (
+            "indexer.k_proj.weight" if qsa => (
                 vec![idx_dim, h],
                 GgufTensorType::BF16,
                 rng.bf16(idx_dim * h, 0.35),
             ),
-            "indexer.q_norm.weight" | "indexer.k_norm.weight" => (
+            "indexer.q_norm.weight" | "indexer.k_norm.weight" if qsa => (
                 vec![idx_dim],
                 GgufTensorType::F32,
                 rng.f32_with(idx_dim, |r| 1.0 + r.next_f32(0.1)),
@@ -6900,8 +6468,7 @@ fn scheduled_multi_slice_non_mtp_prefill_returns_none_until_final_slice_and_matc
 fn flash_next_load_draft_gates_q4_head_opt_in_to_metal_only() {
     use mlx_core::models::qwen3_5::dflash2::write_test_checkpoint;
     let _host = memory::scoped_fixture_host();
-    let inner = direct_inner();
-    let mut cfg = (*inner.decoder.config).clone();
+    let mut cfg = super::route_step::moe_shape_config().clone();
     cfg.vocab_size = 248_320;
     let draft_cfg = serde_json::json!({
         "architectures": ["DFlash2DraftModel"],
@@ -7031,7 +6598,7 @@ fn metal_fused_follow_batch_skips_cb_split_and_recovers_via_rollback() {
             .map(|(i, _)| i as u32)
             .unwrap()
     };
-    let c = direct_inner().decoder.config.clone();
+    let c = super::route_step::moe_shape_config();
     let draft = Arc::new(moe_draft(c.hidden_size, c.vocab_size, c.num_hidden_layers));
     let fixed_params = mlx_core::engine::params::extract_chat_params(&ChatConfig {
         temperature: Some(0.0),

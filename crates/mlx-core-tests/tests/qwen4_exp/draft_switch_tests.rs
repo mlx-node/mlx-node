@@ -346,10 +346,6 @@ fn the_switch_drafts_only_a_lone_turn_on_a_whole_store() {
     let c = super::route_step::moe_shape_config();
     let draft = || moe_draft(c.hidden_size, c.vocab_size, c.num_hidden_layers);
     let layers = draft().config.target_layers.clone();
-    let _greedy = mlx_core::engine::params::extract_chat_params(&ChatConfig {
-        temperature: Some(0.0),
-        ..Default::default()
-    });
 
     let mut inner = direct_inner();
     assert!(
@@ -360,7 +356,7 @@ fn the_switch_drafts_only_a_lone_turn_on_a_whole_store() {
     assert!(!inner.begin_draft_turn(1).unwrap(), "no draft: plain");
     inner.scheduled_turn_closed(1);
 
-    let mut inner = drafted(direct_inner(), draft());
+    let mut inner = drafted(inner, draft());
     assert!(inner.supports_scheduled_speculation());
     assert_eq!(
         inner.execution_plan().speculative.map(|plan| plan.kind),
