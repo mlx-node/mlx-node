@@ -41,6 +41,7 @@ yarn typecheck                                   # TS type-check only
 vp test                                          # all TS tests
 vp test __test__/path/to.test.ts                 # single TS test
 cargo test -p mlx-core                           # Rust unit tests
+cargo test -p mlx-core-tests --test qwen4_exp    # Flash Next (qwen4_exp) tests, outside the mlx-core lib
 cargo test -p mlx-paged-attn                     # paged-attention tests
 
 # Lint & format

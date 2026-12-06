@@ -149,6 +149,7 @@ mlx-node/
 │   ├── mlx-sys/                MLX C/C++ FFI bridge — see ffi-cpp.md
 │   │   └── mlx/                MLX submodule (our fork, 12 patches) — see mlx-fork.md
 │   ├── mlx-core/               All NAPI exports: models, training, ops, vision
+│   ├── mlx-core-tests/         mlx-core test suites built outside its lib (qwen4_exp)
 │   ├── mlx-paged-attn/         PagedAttention + Metal shaders — see paged-cache.md
 │   ├── mlx-db/                 SQLite training persistence
 │   ├── mlx-tts/                Tempo text-to-speech model
