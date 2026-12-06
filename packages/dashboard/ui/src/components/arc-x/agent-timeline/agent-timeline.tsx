@@ -224,25 +224,41 @@ const CardLayer = memo(function CardLayer(props: CardLayerProps): ReactElement |
   useLayoutEffect(() => {
     const button = spanId === undefined ? undefined : buttons.current.get(spanId);
     const measure = measureRef.current;
-    let next: CardSpot | null = null;
-    if (spanId !== undefined && button !== undefined && measure !== null) {
-      const rect = button.getBoundingClientRect();
-      const { view, limits } = clipBoxes(button);
-      const labelsRight = labels.current?.getBoundingClientRect().right;
-      if (labelsRight !== undefined) view.left = Math.max(view.left, labelsRight);
-      const shown = boxInView(rect, view);
-      if (shown !== null) {
-        const size = { width: measure.offsetWidth, height: measure.offsetHeight };
-        const at = cardPlace({ left: shown.left, top: rect.top, bottom: rect.bottom }, size, limits);
-        next = { id: spanId, x: at.x, y: at.y, height: size.height, morph: spot !== null && spot.id !== spanId };
-      }
+    if (spanId === undefined || button === undefined || measure === null) {
+      setSpot(null);
+      return undefined;
     }
-    const changed =
-      next === null
-        ? spot !== null
-        : spot === null || spot.id !== next.id || spot.x !== next.x || spot.y !== next.y || spot.height !== next.height;
-    if (changed) setSpot(next);
-  }, [spanId, buttons, labels, layout, moved, spot]);
+    // The clip boxes change only on a scroll, a resize or new data, which all run this effect again. The playhead
+    // resizes the bar between those (CSS `--now`), so the observer places the card again against the same boxes.
+    const { view, limits } = clipBoxes(button);
+    const labelsRight = labels.current?.getBoundingClientRect().right;
+    if (labelsRight !== undefined) view.left = Math.max(view.left, labelsRight);
+    const place = (): void => {
+      const rect = button.getBoundingClientRect();
+      const shown = boxInView(rect, view);
+      if (shown === null) {
+        setSpot(null);
+        return;
+      }
+      const size = { width: measure.offsetWidth, height: measure.offsetHeight };
+      const at = cardPlace({ left: shown.left, top: rect.top, bottom: rect.bottom }, size, limits);
+      setSpot((current) =>
+        current !== null &&
+        current.id === spanId &&
+        current.x === at.x &&
+        current.y === at.y &&
+        current.height === size.height
+          ? current
+          : { id: spanId, x: at.x, y: at.y, height: size.height, morph: current !== null && current.id !== spanId },
+      );
+    };
+    place();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(place);
+    observer.observe(button);
+    observer.observe(measure);
+    return () => observer.disconnect();
+  }, [spanId, buttons, labels, layout, moved]);
 
   useEffect(() => {
     if (spanId === undefined) return;

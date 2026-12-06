@@ -58,7 +58,6 @@ import {
   continuingTurn,
   engineNote,
   engineWait,
-  foldedAt,
   fullLimit,
   hookHeadline,
   hookWaitLine,
@@ -1540,6 +1539,8 @@ const ToolRunGroup = memo(
     const failed = rows.filter((row) => row.entry.status === 'failed').length;
     const busy = live ? rows.filter((row) => row.entry.status === 'in_progress').length : 0;
     const asking = rows.some((row) => row.asking);
+    const target = useContext(JumpContext).target;
+    const openTick = target !== null && rows.some((row) => row.at === target.at) ? target.tick : 0;
     const marks = useMemo(() => {
       const seen = new Map<string, ReactNode>();
       for (const row of rows) {
@@ -1559,6 +1560,7 @@ const ToolRunGroup = memo(
         asking={asking}
         totalMs={busy > 0 ? null : groupTime(rows)}
         defaultOpen={failed > 0 || asking || active}
+        openTick={openTick}
       >
         {rows.map((row) => (
           <ToolRow key={row.at} {...row} />
@@ -2856,8 +2858,7 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
   );
   useLayoutEffect(() => {
     if (jumpTarget === null) return;
-    const at = foldedAt(listNow.current, jumpTarget.at);
-    const box = entryBox(document.querySelector(`[data-entry-at="${String(at)}"]`));
+    const box = entryBox(document.querySelector(`[data-entry-at="${String(jumpTarget.at)}"]`));
     if (box === null) return;
     box.scrollIntoView({ block: 'center', behavior: staticMotion ? 'auto' : 'smooth' });
     box.setAttribute('data-entry-flash', '');

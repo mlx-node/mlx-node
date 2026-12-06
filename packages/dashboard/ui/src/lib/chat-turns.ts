@@ -855,13 +855,6 @@ export function pictureFolds(entries: readonly TranscriptEntry[], start: number)
   return into.size === 0 ? NO_FOLDS : { into, times };
 }
 
-/** Where a jump to entry `at` lands: a folded picture notice lands on the row it is drawn in. */
-export function foldedAt(list: readonly ThreadTurn[], at: number): number {
-  const turn = list[turnIndexOf(list, at)];
-  if (turn === undefined) return at;
-  return pictureFolds(turn.entries, turn.start).into.get(at) ?? at;
-}
-
 /** A turn whose prompt a hook blocked: sending it again meets the same hook. */
 const HOOK_STOPPED: OutcomeLine = { tone: 'neutral', glyph: 'stop', text: CHAT.outcomes['hook-stopped'], action: null };
 

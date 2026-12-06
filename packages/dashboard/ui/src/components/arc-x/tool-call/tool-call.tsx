@@ -89,6 +89,8 @@ export interface ToolCallGroupProps {
   totalMs?: number | null;
   /** One of its calls waits on an open request. */
   asking?: boolean;
+  /** Changes when a jump lands on one of its calls: the group opens, in the same render, so the call is drawn. */
+  openTick?: number;
 }
 
 const SHIMMER_CAP = 8;
@@ -334,26 +336,39 @@ export function ToolCallGroup(props: ToolCallGroupProps): ReactElement {
   const follows = props.active !== undefined;
   const asking = props.asking === true;
 
-  // A failure or a new open request opens a closed group, so it never hides one.
+  const [wasActive, setWasActive] = useState(props.active === true);
+  const [foldDue, setFoldDue] = useState(false);
+  const openTick = props.openTick ?? 0;
+  const [openedFor, setOpenedFor] = useState(0);
+  if (openedFor !== openTick) {
+    setOpenedFor(openTick);
+    if (openTick !== 0) {
+      if (!open) setOpen(true);
+      if (foldDue) setFoldDue(false);
+    }
+  }
+  // A failure or a new open request opens a closed group and cancels a fold that waits, so it never hides one.
   const [seen, setSeen] = useState({ failed: props.failed, asking });
   if (seen.failed !== props.failed || seen.asking !== asking) {
     setSeen({ failed: props.failed, asking });
-    if (follows && !open && (props.failed > seen.failed || (asking && !seen.asking))) setOpen(true);
+    if (follows && (props.failed > seen.failed || (asking && !seen.asking))) {
+      if (!open) setOpen(true);
+      if (foldDue) setFoldDue(false);
+    }
   }
-  const [wasActive, setWasActive] = useState(props.active === true);
-  const [foldDue, setFoldDue] = useState(false);
   if (follows && wasActive !== (props.active === true)) {
     setWasActive(props.active === true);
     setFoldDue(props.active !== true && open && !touched && props.failed === 0 && !asking);
   }
+  const foldNow = foldDue && !touched && props.failed === 0 && !asking;
   useEffect(() => {
-    if (!foldDue || touched) return;
+    if (!foldNow) return;
     const timer = setTimeout(() => {
       setFoldDue(false);
       setOpen(false);
     }, AUTO_FOLD_MS);
     return () => clearTimeout(timer);
-  }, [foldDue, touched]);
+  }, [foldNow]);
   const inGroup = useMemo(() => ({ touch: () => setTouched(true) }), []);
 
   const items = (): HTMLElement[] => {
