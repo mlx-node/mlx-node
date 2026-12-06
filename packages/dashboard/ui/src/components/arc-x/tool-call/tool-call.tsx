@@ -81,8 +81,8 @@ export interface ToolCallGroupProps {
   marks?: ReadonlyArray<{ key: string; icon: ReactNode }>;
   /**
    * Given, the host follows the group live. True while it is the tail of a running turn; when it turns false with the
-   * group open, nothing failed or asking and nothing in it touched, the group folds after `AUTO_FOLD_MS`. A failure
-   * or an open request opens a closed group.
+   * group open, nothing failed or asking and nothing in it touched, the group folds after `AUTO_FOLD_MS` unless it then
+   * holds focus. A failure or an open request opens a closed group.
    */
   active?: boolean;
   /** The calls' recorded time, after the failed count in the head; null: not shown. */
@@ -366,6 +366,8 @@ export function ToolCallGroup(props: ToolCallGroupProps): ReactElement {
     if (!foldNow) return;
     const timer = setTimeout(() => {
       setFoldDue(false);
+      // Focus in the group is a keyboard reader in it, and the fold would unmount a focused row.
+      if (rootRef.current?.contains(document.activeElement) === true) return;
       setOpen(false);
     }, AUTO_FOLD_MS);
     return () => clearTimeout(timer);
