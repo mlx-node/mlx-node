@@ -372,6 +372,8 @@ describe('NAPI_RS_NATIVE_LIBRARY_PATH must name the .node file', () => {
     return execFileSync(process.execPath, ['-e', probe], {
       encoding: 'utf-8',
       env: { ...process.env, NAPI_RS_NATIVE_LIBRARY_PATH: value },
+      // The half-load case prints one circular-require warning per export on stderr.
+      stdio: ['ignore', 'pipe', 'pipe'],
     })
       .trim()
       .split('\n')
@@ -386,8 +388,8 @@ describe('NAPI_RS_NATIVE_LIBRARY_PATH must name the .node file', () => {
     // The reason `AppPaths.nativeAddon` is a file path and this test exists.
     // `requireNative()` passes the value straight to `require()`, and
     // `require(<dir holding index.cjs>)` resolves back to the module that is
-    // being evaluated — Node hands back its half-built exports. 67 keys, and
-    // every single one `undefined`: no throw, no useful warning, and a sidecar
+    // being evaluated — Node hands back its half-built exports. Every key is
+    // `undefined`: no throw, only Node's generic circular-require warnings, and a sidecar
     // that binds a port, answers /health with `ok`, and cannot run a model.
     expect(loadWith(resolve(ROOT, 'packages/core'))).toBe('LOADED fns=0 memoryStats=undefined');
   });
