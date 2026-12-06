@@ -48,6 +48,18 @@ const buildCommand = createBuildCommand(process.argv.slice(2));
 const cli = new NapiCli();
 const buildOptions = buildCommand.getOptions();
 
+// `test-hooks` swaps production defaults for test ones (Metal pipeline
+// counter, cache root, cache lock wait, Qwen4 planner switches): an addon
+// built with it must never ship.
+const requestedFeatures = (buildOptions.features ?? []).flatMap((value) =>
+  value.split(',').flatMap((part) => part.trim().split(' ')),
+);
+if (buildOptions.allFeatures || requestedFeatures.some((feature) => feature.endsWith('test-hooks'))) {
+  throw new Error(
+    '[build.ts] the mlx-core `test-hooks` feature is for test crates only; drop it (and --all-features).',
+  );
+}
+
 const { task } = await cli.build({
   ...buildOptions,
   manifestPath: join(__dirname, '../../crates/mlx-core/Cargo.toml'),

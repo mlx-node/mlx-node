@@ -12,6 +12,9 @@ doctest = false
 half = { workspace = true }
 image = { workspace = true }
 libc = { workspace = true }
+# Run with `-p mlx-core-tests`. Cargo merges features per invocation, so in a
+# `--workspace` run every mlx-core test target links the `test-hooks` lib; CI
+# excludes this crate there and runs it in its own job.
 mlx-core = { workspace = true, features = ["test-hooks"] }
 # `mlx-core`'s own unit tests build `mlx-paged-attn` with `test-hooks` (its
 # dev-dependency); its cold-cache paths branch on it.

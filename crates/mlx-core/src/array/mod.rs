@@ -124,8 +124,21 @@ pub struct MxArray {
 }
 
 impl MxArray {
+    /// Takes ownership of `handle`. Crate-private in shipping builds: with
+    /// the public `as_raw_ptr`, a public safe constructor would let safe code
+    /// make two owners of one native array and double-free it.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn from_handle(handle: *mut sys::mlx_array, context: &str) -> Result<Self> {
+        Self::from_owned_handle(handle, context)
+    }
+
+    #[cfg(feature = "test-hooks")]
     pub fn from_handle(handle: *mut sys::mlx_array, context: &str) -> Result<Self> {
-        #[cfg(all(test, windows))]
+        Self::from_owned_handle(handle, context)
+    }
+
+    fn from_owned_handle(handle: *mut sys::mlx_array, context: &str) -> Result<Self> {
+        #[cfg(all(any(test, feature = "test-hooks"), windows))]
         windows_test_thread_cleanup::arm();
         Ok(Self {
             handle: Arc::new(MxHandle(check_handle(handle, context)?)),
@@ -166,7 +179,7 @@ mod array_ops_tests;
 /// Windows invokes FLS (`FlsAlloc`) callbacks from `RtlExitUserThread` *before*
 /// `LdrShutdownThread` acquires the Loader Lock, so arming a test-only FLS slot
 /// releases per-thread cuDNN/CUDA stream state cleanly for every `#[test]`.
-#[cfg(all(test, windows))]
+#[cfg(all(any(test, feature = "test-hooks"), windows))]
 mod windows_test_thread_cleanup {
     use std::cell::Cell;
     use std::ffi::c_void;
