@@ -3967,6 +3967,7 @@ fn wave2_commit_mtp_frontier_eval_failure_preserves_transaction_for_clean_retry(
         g: MxArray::zeros(&[1, 1], Some(DType::Float32)).unwrap(),
         beta: MxArray::zeros(&[1, 1], Some(DType::Float32)).unwrap(),
         path_mask: decoder::MetalPendingGdn::mask_from_keep(2),
+        shared_batch: None,
     };
     partial.activate_paged_seq(1).unwrap();
     partial

@@ -19,6 +19,7 @@ pub(in super::super) struct ResumablePrefill {
     pub(in super::super) next_layer: usize,
     pub(in super::super) total_layers: usize,
     pub(in super::super) tokens: Vec<u32>,
+    next_tokens: Vec<u32>,
     pub(in super::super) streams: Vec<MxArray>,
     pub(in super::super) prefill_normed: Option<MxArray>,
     pub(in super::super) project_logits: bool,
@@ -524,6 +525,13 @@ impl Decoder {
         let need = self.config.ngram_size.saturating_sub(1);
         let mut history = ple::HistoryTail::from_slice(&self.history, need);
         if self.gguf() {
+            if self.weights.can_direct_inline(ple::GGUF_PLE_KEY) {
+                if !tail.is_empty() {
+                    let tail_embed: Vec<usize> = tail.iter().map(|&t| t as usize).collect();
+                    self.weights.prefetch_table_rows(&embedding, &tail_embed)?;
+                }
+                return self.prefetch_ple_rows_grouped(windows, tail);
+            }
             for window in windows {
                 self.prefetch_ple_rows_after_tail(history.as_slice(), window)?;
                 history = ple::HistoryTail::from_concat(history.as_slice(), window, need);
@@ -633,6 +641,7 @@ impl Decoder {
     /// Under a union lease every window's attention, K/V write, hyper mix
     /// and routes run first, then the routed experts of all windows over one
     /// lease plan, then each window's shared expert and injection.
+    #[allow(clippy::too_many_arguments)]
     fn group_layer(
         &mut self,
         i: usize,
@@ -641,6 +650,7 @@ impl Decoder {
         streams: &mut Vec<MxArray>,
         prefill_normed: &mut Option<MxArray>,
         pass: GroupPass,
+        mut pending_ple: Option<&mut ple::PendingPleBatch>,
     ) -> Result<()> {
         let group = windows.len() > 1;
         let union = self.union_lease(windows, i)?;
@@ -689,6 +699,11 @@ impl Decoder {
                 cache,
                 true,
                 carried_in.as_ref(),
+                if w == 0 {
+                    pending_ple.as_deref_mut()
+                } else {
+                    None
+                },
             )?;
             if let Some(mixed) = mixed_tap {
                 mix_taps.push(mixed);
@@ -844,31 +859,46 @@ impl Decoder {
                 adapter.record_tokens(tokens).map_err(Error::from_reason)?;
             }
         }
-        if group {
-            self.prefetch_group_rows(windows, next)?;
-        } else {
-            // Prefetch ONLY the current chunk before Layer 0 so GPU starts
-            // Layer 0 immediately; `next` is dispatched right after the last
-            // PLE layer consumes this chunk's PLE rows so its hashing/dedup
-            // and SSD `pread` run in parallel with GPU layers 2..47.
-            self.prefetch_current_window_rows(tokens, embeddings.is_none())?;
-        }
         let carry = tokens.len() > 1 && self.verification.is_none();
         if group && !carry {
             return Err(Error::from_reason(
                 "Qwen4 prefill group needs the carried window path",
             ));
         }
-        let mut hidden = Vec::with_capacity(if carry { 0 } else { tokens.len() });
+        let can_async_ple = !group
+            && carry
+            && !self.in_mtp()
+            && self.gguf()
+            && self.weights.can_direct_inline(ple::GGUF_PLE_KEY);
         let embedding_key = self.embed_key();
+        let token_rows: Vec<usize> = if embeddings.is_none() && (tokens.len() > 1 || can_async_ple)
+        {
+            tokens.iter().map(|&t| t as usize).collect()
+        } else {
+            Vec::new()
+        };
+        if group {
+            self.prefetch_group_rows(windows, next)?;
+        } else if !can_async_ple {
+            // Prefetch ONLY the current chunk before Layer 0 so GPU starts
+            // Layer 0 immediately; `next` is dispatched right after the last
+            // PLE layer consumes this chunk's PLE rows so its hashing/dedup
+            // and SSD `pread` run in parallel with GPU layers 2..47.
+            self.prefetch_current_window_rows(tokens, embeddings.is_none())?;
+        } else if embeddings.is_none() {
+            // Keep token-embedding prefetch active for split-shard nonresident
+            // `token_embd` (no-op when GPU-resident) while skipping ONLY the
+            // duplicate current-window PLE PrefetchJob (urgent `begin_async_ple_prefill`
+            // arms Layer 1's PLE decode directly right after `lookup_rows`).
+            self.weights
+                .prefetch_table_rows(&embedding_key, &token_rows)?;
+        }
+        let mut hidden = Vec::with_capacity(if carry { 0 } else { tokens.len() });
         let hc = self.config.hc_count as i32;
         let window_embedding = if embeddings.is_none() && tokens.len() > 1 {
             Some(
                 self.weights
-                    .lookup_rows(
-                        &embedding_key,
-                        &tokens.iter().map(|&t| t as usize).collect::<Vec<_>>(),
-                    )?
+                    .lookup_rows(&embedding_key, &token_rows)?
                     .reshape(&[1, tokens.len() as i64, self.config.hidden_size as i64])?,
             )
         } else {
@@ -947,8 +977,18 @@ impl Decoder {
             .max()
             .unwrap_or(0)
             .min(layers.saturating_sub(1));
+        let mut pending_ple: Option<ple::PendingPleBatch> = None;
         for i in 0..layers {
             self.check_cancelled()?;
+            if can_async_ple
+                && self.ple_meta_for(i + 1).is_some()
+                && let Some(batch) = self.begin_async_ple_prefill(&[i + 1], tokens)?
+            {
+                match pending_ple.as_mut() {
+                    Some(existing) => existing.extend(batch),
+                    None => pending_ple = Some(batch),
+                }
+            }
             let mut cache = std::mem::take(&mut self.caches[i]);
             if carry {
                 let pass = GroupPass {
@@ -964,7 +1004,14 @@ impl Decoder {
                     &mut streams,
                     &mut prefill_normed,
                     pass,
+                    pending_ple.as_mut(),
                 )?;
+                if pending_ple
+                    .as_ref()
+                    .is_some_and(ple::PendingPleBatch::is_empty)
+                {
+                    pending_ple = None;
+                }
                 #[cfg(test)]
                 if let Some(passes) = &mut self.pass_outputs {
                     passes.push((i, streams.clone()));
@@ -1215,15 +1262,25 @@ impl Decoder {
             }
             adapter.record_tokens(tokens).map_err(Error::from_reason)?;
         }
-        self.prefetch_window_rows(tokens, next, true)?;
         let embedding_key = self.embed_key();
+        let token_rows: Vec<usize> = tokens.iter().map(|&t| t as usize).collect();
+        let can_async_ple =
+            !self.in_mtp() && self.gguf() && self.weights.can_direct_inline(ple::GGUF_PLE_KEY);
+        if !can_async_ple {
+            // Prefetch ONLY the current chunk here; `next` is dispatched in
+            // `step_resumable_prefill_pass` after the last PLE layer finishes
+            // so `next` never cancels this chunk's `PlePool` prefetch.
+            self.prefetch_current_window_rows(tokens, true)?;
+        } else {
+            // Keep token-embedding prefetch active for split-shard nonresident
+            // `token_embd` while skipping ONLY the duplicate PLE PrefetchJob.
+            self.weights
+                .prefetch_table_rows(&embedding_key, &token_rows)?;
+        }
         let hc = self.config.hc_count as i32;
         let emb = self
             .weights
-            .lookup_rows(
-                &embedding_key,
-                &tokens.iter().map(|&t| t as usize).collect::<Vec<_>>(),
-            )?
+            .lookup_rows(&embedding_key, &token_rows)?
             .reshape(&[1, total as i64, self.config.hidden_size as i64])?;
         let stream = MxArray::tile(&emb, &[1, 1, hc])?;
         self.begin_taps_for_range(base, base + total);
@@ -1240,6 +1297,7 @@ impl Decoder {
             next_layer: 0,
             total_layers: layers,
             tokens: tokens.to_vec(),
+            next_tokens: next.to_vec(),
             streams: vec![stream],
             prefill_normed: None,
             project_logits,
@@ -1291,8 +1349,37 @@ impl Decoder {
             let layers = run.total_layers;
             let tokens_slice: Vec<u32> = run.tokens.clone();
             let windows: [&[u32]; 1] = [&tokens_slice];
+            let can_async_ple = !decoder.in_mtp()
+                && decoder.gguf()
+                && decoder.weights.can_direct_inline(ple::GGUF_PLE_KEY);
+            let prefetch_next_after = decoder
+                .config
+                .ple_layer_ids
+                .iter()
+                .filter_map(|&l| l.checked_sub(1))
+                .max()
+                .unwrap_or(0)
+                .min(layers.saturating_sub(1));
+            // Local to this execution slice (never stored on `ResumablePrefill`
+            // across pause yields; drops cleanly with `aborted = true` if paused
+            // or errored).
+            let mut pending_ple: Option<ple::PendingPleBatch> = None;
             for i in run.next_layer..layers {
                 decoder.check_cancelled()?;
+                let at_yield_boundary = (i + 1).is_multiple_of(4) && i + 1 < layers;
+                let will_yield_immediately = at_yield_boundary
+                    && budget_ms > 0.0
+                    && pass_started.elapsed().as_secs_f64() * 1000.0 >= budget_ms;
+                if can_async_ple
+                    && !will_yield_immediately
+                    && decoder.ple_meta_for(i + 1).is_some()
+                    && let Some(batch) = decoder.begin_async_ple_prefill(&[i + 1], &tokens_slice)?
+                {
+                    match pending_ple.as_mut() {
+                        Some(existing) => existing.extend(batch),
+                        None => pending_ple = Some(batch),
+                    }
+                }
                 let mut cache = std::mem::take(&mut decoder.caches[i]);
                 decoder.group_layer(
                     i,
@@ -1301,12 +1388,22 @@ impl Decoder {
                     &mut run.streams,
                     &mut run.prefill_normed,
                     run.pass_cfg,
+                    pending_ple.as_mut(),
                 )?;
+                if pending_ple
+                    .as_ref()
+                    .is_some_and(ple::PendingPleBatch::is_empty)
+                {
+                    pending_ple = None;
+                }
                 decoder.tap_layer(i, &run.streams)?;
                 decoder.history.truncate(run.start);
                 decoder.caches[i] = cache;
+                if !run.next_tokens.is_empty() && i == prefetch_next_after {
+                    decoder.prefetch_next_window_rows(&run.tokens, &run.next_tokens, true)?;
+                    run.next_tokens.clear();
+                }
 
-                let at_yield_boundary = (i + 1).is_multiple_of(4) && i + 1 < layers;
                 if at_yield_boundary
                     && budget_ms > 0.0
                     && pass_started.elapsed().as_secs_f64() * 1000.0 >= budget_ms

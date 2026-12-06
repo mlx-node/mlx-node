@@ -28,10 +28,12 @@
 #include <IOKit/IOKitLib.h>
 
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cstdlib>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string_view>
@@ -975,21 +977,25 @@ int qmm_m8_nax_splits(Mode mode, int N, int K, int cores, int rows, int bits) {
 // shipped; the taller tiers and the grid rule are the affine modes'.
 bool m8_nax_grid_reaches_target(Mode mode, int M, int N, int K, int bits,
                                 metal::Device &d) {
-  if (!is_affine(mode)) {
+  if (!is_affine(mode) && mode != Mode::Q6K) {
     return M == 8;
+  }
+  if (mode == Mode::Q6K && M == 8) {
+    return true;
   }
   const int cores = gpu_core_count(d);
   const int64_t grid =
       int64_t(N / kernels::kM8TileCols) *
       qmm_m8_nax_splits(mode, N, K, cores, kernels::m8_nax_rows(M), bits);
-  return grid >= int64_t(M == 8 ? 6 : 2) * cores;
+  return grid >= int64_t(M <= 8 ? 6 : 2) * cores;
 }
 
 bool use_qmm_m8_nax(const Operands &o, int M, int N, int K) {
   if (!metal::is_nax_available()) {
     return false;
   }
-  if (o.tiled ? (M < 8 || M > kernels::kM8NaxMaxRows)
+  const int min_m = (o.tiled && o.mode == Mode::Q6K) ? 4 : 8;
+  if (o.tiled ? (M < min_m || M > kernels::kM8NaxMaxRows)
               : (M != 8 || !kernels::m8_nax_row_major_mode(o.mode))) {
     return false;
   }
@@ -1007,14 +1013,22 @@ bool use_qmm_m8_nax(const Operands &o, int M, int N, int K) {
 // The split-K arrival counters of a stream: one uint32 per 64-column tile,
 // zero between dispatches (the last arriver of a tile resets its counter).
 // Bound as an output so the encoder orders dispatches that share them; each
-// stream has its own because MLX fences outputs per stream only.
+// stream rotates an 8-slot ring so independent projections (q/k/v, gate/up)
+// bind disjoint counter buffers with zero WAW barriers.
 array m8_nax_counters(const Stream &s, int tiles) {
+  struct StreamRing {
+    std::array<std::optional<array>, 8> slots;
+    size_t cursor = 0;
+  };
   static std::mutex mutex;
-  static std::unordered_map<int, array> by_stream;
+  static std::unordered_map<int, StreamRing> by_stream;
   std::lock_guard<std::mutex> lock(mutex);
-  auto it = by_stream.find(s.index);
-  if (it != by_stream.end() && it->second.size() >= size_t(tiles)) {
-    return it->second;
+  auto &ring = by_stream[s.index];
+  const size_t idx = ring.cursor & 7u;
+  ring.cursor = (ring.cursor + 1u) & 7u;
+  auto &slot = ring.slots[idx];
+  if (slot.has_value() && slot->size() >= size_t(tiles)) {
+    return *slot;
   }
   auto &enc = metal::get_command_encoder(s);
   int size = std::max(tiles, 4096);
@@ -1022,12 +1036,10 @@ array m8_nax_counters(const Stream &s, int tiles) {
   array counters({size}, uint32, nullptr, {});
   fill_gpu(zero, counters, s);
   enc.add_temporary(zero);
-  if (it != by_stream.end()) {
-    enc.add_temporary(it->second);
-    it->second = counters;
-  } else {
-    by_stream.emplace(s.index, counters);
+  if (slot.has_value()) {
+    enc.add_temporary(*slot);
   }
+  slot = counters;
   return counters;
 }
 
@@ -1587,7 +1599,14 @@ void tiled_route(const Operands &o, int M, int N, int K) {
   // The affine tiers go ahead of the GEMM; a K-quant mode keeps the
   // GEMM ahead of its 8-row tier, as it shipped.
   const bool tier = use_qmm_m8_nax(o, M, N, K);
-  if (tier && is_affine(o.mode)) {
+  // Plain tiled Q6_K takes the m8/m16/m32 NAX row tiers ahead of qmm_splitk
+  // on large vocabulary projections (N >= 65536, e.g. Qwen4 output.weight
+  // 248320x2048) where 64-row GEMM tiles underfill at M = 12..32 and no fused
+  // MLP store epilogue applies; smaller Q6_K projections (e.g. dense MLPs)
+  // keep qmm_splitk ahead for M >= qmv_vector_limit so store epilogues match
+  // plain linear bit-for-bit (while M = 4..qmv_vector_limit-1 still hit `tier`
+  // below instead of falling back to qmv_wide).
+  if (tier && (is_affine(o.mode) || (o.mode == Mode::Q6K && N >= 65536))) {
     qmm_m8_nax(o, M, N, K);
     return;
   }
@@ -1790,6 +1809,15 @@ bool store_epilogue_route(Mode mode, int M, int N, int K) {
     return false;
   }
   auto &d = metal::device(Device::gpu);
+  // Mirror KQuantMatmul::eval_gpu above: large-vocab tiled Q6_K (N >= 65536)
+  // routes M = 4..32 to the m8/m16/m32 NAX row tier ahead of qmm_splitk (FP16
+  // weight staging vs GEMM's BF16 staging), so decline the GEMM store epilogue
+  // on those exact shapes to preserve bitwise parity with plain linear.
+  if (mode == Mode::Q6K && M >= 4 && M <= kernels::kM8NaxMaxRows &&
+      N >= 65536 && N % kernels::kM8TileCols == 0 && K % 32 == 0 &&
+      m8_nax_grid_reaches_target(mode, M, N, K, default_bits(mode), d)) {
+    return false;
+  }
   return M >= qmv_vector_limit(K, N, true, d) &&
          splitk_count(default_group_size(mode), M, N, K) <= 1;
 }

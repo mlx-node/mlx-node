@@ -397,8 +397,31 @@ impl PagedBackend for Inner {
             self.exclusive_draft_armed = false;
             self.end_draft_turn(seq);
         }
+        let mut keep_reuse = reuse;
         let mut promote_reuse = reuse;
-        if reuse {
+        if let Err(err) = self.decoder.check_tree_commit_failed(seq).and_then(|()| {
+            self.decoder
+                .eval_pending_tree_commit("qwen4::decoder::finalize_paged_turn")
+        }) {
+            tracing::warn!(
+                target: "mlx_core::qwen4_exp::prefix",
+                seq,
+                error = %err,
+                "failed to flush pending Metal tree commit on turn close; invalidating warm cache for seq"
+            );
+            self.decoder.clear_tree_commit_failed(seq);
+            crate::array::synchronize();
+            if self.decoder.pending_tree_commit_owner() == Some(seq)
+                || self.decoder.pending_tree_commit_owner().is_none()
+            {
+                self.decoder.discard_pending_tree_commit();
+            }
+            keep_reuse = false;
+            promote_reuse = false;
+        } else {
+            self.decoder.clear_tree_commit_failed(seq);
+        }
+        if keep_reuse {
             if let Err(err) = self.decoder.settle_cuda_pending_gdn() {
                 tracing::warn!(
                     target: "mlx_core::qwen4_exp::prefix",
@@ -431,17 +454,22 @@ impl PagedBackend for Inner {
             .flatten();
         self.close_prefix_turn_with_final(seq, final_id);
         if let Some(adapter) = &mut self.decoder.paged {
-            let result = if reuse {
+            let result = if keep_reuse {
                 adapter.finalize_turn_keep_live_no_prefix()
+            } else if adapter.block_table_for(seq).is_some() {
+                adapter.release_request_for(seq).map(|_| ())
             } else {
                 adapter.release_request().map(|_| ())
             };
-            if result.is_err() {
+            if result.is_err() || !keep_reuse {
                 self.decoder.reset();
                 self.clear_saved_history();
             }
+        } else if !keep_reuse {
+            self.decoder.reset();
+            self.clear_saved_history();
         }
-        if !reuse {
+        if !keep_reuse {
             self.decoder.clear_gather_block_cache();
             self.reset_draft_lane(seq);
         }
@@ -467,6 +495,21 @@ impl PagedBackend for Inner {
         self.prefill_runs.remove(&seq);
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
+        if self.decoder.pending_tree_commit_owner() == Some(seq) {
+            if self
+                .decoder
+                .flush_pending_tree_commit("qwen4::decoder::abort_paged_turn")
+                .is_err()
+            {
+                crate::array::synchronize();
+                self.decoder.discard_pending_tree_commit();
+            }
+        } else if self.decoder.has_pending_tree_commit() {
+            let _ = self
+                .decoder
+                .eval_pending_tree_commit("qwen4::decoder::abort_paged_turn");
+        }
+        self.decoder.clear_tree_commit_failed(seq);
         self.discard_bf16_decode_checkpoint(seq);
         self.close_prefix_turn(seq);
         if let Some(adapter) = &mut self.decoder.paged {
@@ -1735,17 +1778,54 @@ impl Inner {
         }
         self.decoder.take_state()
     }
-    fn park_row(&mut self) {
+    fn park_row(&mut self) -> Result<()> {
         if let Some(seq) = self.active_seq {
+            // If flushing the outgoing sequence's deferred Metal tree commit
+            // fails, quarantine ONLY its owner by `SeqId`, sync & discard the
+            // failed buffers/pool writes so dirty handles never leak, and allow
+            // parking to proceed so switching to a healthy peer never blames
+            // that peer for the outgoing owner's failure.
+            let owner = self.decoder.pending_tree_commit_owner().unwrap_or(seq);
+            if let Err(err) = self
+                .decoder
+                .flush_pending_tree_commit("qwen4::decoder::park_row")
+            {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    owner,
+                    error = %err,
+                    "deferred Metal tree commit flush failed while parking sequence; quarantining owner and discarding failed writes"
+                );
+                crate::array::synchronize();
+                self.decoder.discard_pending_tree_commit();
+                self.decoder.mark_tree_commit_failed(owner, err.reason);
+            }
             self.drain_active_taps_to_lane(seq);
             let state = self.take_active_state(seq);
             self.rows.insert(seq, state);
         }
+        Ok(())
     }
     fn activate_row(&mut self, seq: SeqId) -> Result<()> {
         let switched = self.active_seq != Some(seq);
         if switched {
-            self.park_row();
+            self.park_row()?;
+            let pending_owner = self.decoder.pending_tree_commit_owner();
+            if let Err(err) = self
+                .decoder
+                .flush_pending_tree_commit("qwen4::decoder::activate_row")
+            {
+                if let Some(owner) = pending_owner
+                    && owner != seq
+                {
+                    crate::array::synchronize();
+                    self.decoder.discard_pending_tree_commit();
+                    self.decoder.mark_tree_commit_failed(owner, err.reason);
+                } else {
+                    return Err(err);
+                }
+            }
             if let Some(state) = self.rows.remove(&seq) {
                 self.decoder.restore_state(state);
             }
@@ -2999,6 +3079,8 @@ impl Inner {
         stream: Stream,
     ) -> Result<Option<MxArray>> {
         record_base_gpu_stream(Stream::default(DeviceType::Gpu));
+        self.decoder
+            .flush_pending_tree_commit("qwen4::decoder::paged_prefill")?;
         let base = self.decoder.history.len();
         if let Some(cache_salt) = self.media_prefill.as_ref().map(|media| media.cache_salt) {
             if let Err(err) = self.prepare_media_suffix_embeddings(base, tokens, cache_salt) {
@@ -3432,7 +3514,14 @@ impl HybridSchedulerBackend for Inner {
     }
     fn run_scheduled_decode_greedy(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
         let tokens = self.in_decode_pass(|inner| inner.decode_step_rows_greedy(rows))?;
-        self.top_up_disk();
+        if !cfg!(test)
+            && crate::accelerator::host_has_metal()
+            && (!self.open_turns.is_empty() || self.exclusive_turn)
+        {
+            self.poll_disk_landings();
+        } else {
+            self.top_up_disk();
+        }
         Ok(tokens)
     }
     fn supports_greedy_scheduled_verify(&self) -> bool {
@@ -3534,12 +3623,15 @@ impl HybridSchedulerBackend for Inner {
         self.end_draft_turn(seq);
         self.open_turns.remove(&seq);
         // Defer `close_prefix_turn(seq)` until `finalize_paged_turn` when a
-        // Design B BF16 decode track is open so `promote_bf16_decode_checkpoint_on_close`
-        // can extend the SSD write cursor (`disk.start`/`disk.published`) before
-        // `disk.close(seq)` retires it. Vacated/aborted turns still close via
+        // Design B BF16 decode track is open OR when `seq` still owns an
+        // unconfirmed deferred Metal solo tree commit (so `PrefixDisk::step_now`
+        // cannot submit its lazy KV writes before `eval_pending_tree_commit`
+        // validates warm-cache reuse). Vacated/aborted turns still close via
         // `release_scheduled_cache`, `preempt_scheduled_cache`,
         // `release_scheduled_recurrent_for`, and `abort_paged_turn`.
-        if !self.prefix_states.decode_tracks.contains_key(&seq) {
+        if !self.prefix_states.decode_tracks.contains_key(&seq)
+            && self.decoder.pending_tree_commit_owner() != Some(seq)
+        {
             self.close_prefix_turn(seq);
         }
     }
@@ -3927,6 +4019,8 @@ impl HybridSchedulerBackend for Inner {
         first_chunk: bool,
         budget_ms: Option<f64>,
     ) -> Result<ScheduledPrefillPass> {
+        self.decoder
+            .flush_pending_tree_commit("qwen4::decoder::scheduled_prefill")?;
         let has_paused = self.prefill_runs.contains_key(&seq);
         let slice_len = end.saturating_sub(start);
         let max_resumable = self
@@ -4229,13 +4323,48 @@ impl HybridSchedulerBackend for Inner {
         .map_err(Error::from_reason)
     }
     fn park_active_scheduled_recurrent(&mut self) -> Result<()> {
-        self.park_row();
-        Ok(())
+        self.park_row()
     }
     fn release_scheduled_cache(&mut self, seq: SeqId) -> Result<()> {
         self.prefill_runs.remove(&seq);
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
+        if self.decoder.pending_tree_commit_owner() == Some(seq) {
+            if self
+                .decoder
+                .flush_pending_tree_commit("qwen4::decoder::release_cache")
+                .is_err()
+            {
+                crate::array::synchronize();
+                self.decoder.discard_pending_tree_commit();
+            }
+        } else if self.decoder.has_pending_tree_commit() {
+            // A live peer owns the deferred commit: synchronously evaluate and
+            // run checked GPU stream sync BEFORE `drain_paged_writes_before_release`
+            // runs unchecked `Stream::synchronize()` (which would swallow a Metal
+            // execution error). If the owner's commit fails, quarantine ONLY that
+            // owner by `SeqId`, drop its failed buffers after sync, and still
+            // release `seq`'s own block table so healthy peers continue unaffected.
+            let owner = self.decoder.pending_tree_commit_owner();
+            if let Err(err) = self
+                .decoder
+                .eval_pending_tree_commit("qwen4::decoder::release_cache")
+            {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    owner = ?owner,
+                    error = %err,
+                    "live owner's deferred Metal tree commit failed during peer cache release; quarantining owner and releasing peer"
+                );
+                crate::array::synchronize();
+                self.decoder.discard_pending_tree_commit();
+                if let Some(owner_seq) = owner {
+                    self.decoder.mark_tree_commit_failed(owner_seq, err.reason);
+                }
+            }
+        }
+        self.decoder.clear_tree_commit_failed(seq);
         self.discard_bf16_decode_checkpoint(seq);
         self.close_prefix_turn(seq);
         let Some(adapter) = self.decoder.paged.as_mut() else {
@@ -4247,6 +4376,12 @@ impl HybridSchedulerBackend for Inner {
                 .release_request_for(seq)
                 .map(|_| ())
                 .map_err(Error::from_reason)?;
+            if let Some(active) = self.active_seq
+                && active != seq
+                && adapter.block_table_for(active).is_some()
+            {
+                let _ = adapter.activate_request(active);
+            }
         }
         self.decoder.clear_gather_block_cache();
         Ok(())
@@ -4264,6 +4399,41 @@ impl HybridSchedulerBackend for Inner {
         self.prefill_runs.remove(&seq);
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
+        if self.decoder.pending_tree_commit_owner() == Some(seq) {
+            if self
+                .decoder
+                .flush_pending_tree_commit("qwen4::decoder::preempt_cache")
+                .is_err()
+            {
+                crate::array::synchronize();
+                self.decoder.discard_pending_tree_commit();
+            }
+        } else if self.decoder.has_pending_tree_commit() {
+            // Live peer owns the deferred commit: synchronously confirm completion
+            // BEFORE `drain_paged_writes_before_release` can swallow a Metal error.
+            // If the owner's commit fails, quarantine ONLY that owner by `SeqId`,
+            // drop its failed buffers after sync, and still release the preemption
+            // victim's block table so memory-pressure preemption never strands it.
+            let owner = self.decoder.pending_tree_commit_owner();
+            if let Err(err) = self
+                .decoder
+                .eval_pending_tree_commit("qwen4::decoder::preempt_cache")
+            {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    owner = ?owner,
+                    error = %err,
+                    "live owner's deferred Metal tree commit failed during peer preemption; quarantining owner and releasing victim"
+                );
+                crate::array::synchronize();
+                self.decoder.discard_pending_tree_commit();
+                if let Some(owner_seq) = owner {
+                    self.decoder.mark_tree_commit_failed(owner_seq, err.reason);
+                }
+            }
+        }
+        self.decoder.clear_tree_commit_failed(seq);
         self.discard_bf16_decode_checkpoint(seq);
         let _ = self.decoder.pause_taps();
         self.decoder.clear_rotary_tables();
@@ -4277,6 +4447,12 @@ impl HybridSchedulerBackend for Inner {
             adapter
                 .release_request_for(seq)
                 .map_err(Error::from_reason)?;
+            if let Some(active) = self.active_seq
+                && active != seq
+                && adapter.block_table_for(active).is_some()
+            {
+                let _ = adapter.activate_request(active);
+            }
         }
         self.decoder.clear_gather_block_cache();
         Ok(())
@@ -4286,6 +4462,18 @@ impl HybridSchedulerBackend for Inner {
         self.prefill_runs.remove(&seq);
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
+        // Only flush/discard a deferred Metal tree commit when `seq` itself owns
+        // it; evicting a parked peer must NEVER drop an active sequence's writes.
+        if self.decoder.pending_tree_commit_owner() == Some(seq)
+            && self
+                .decoder
+                .flush_pending_tree_commit("qwen4::decoder::release_recurrent")
+                .is_err()
+        {
+            crate::array::synchronize();
+            self.decoder.discard_pending_tree_commit();
+        }
+        self.decoder.clear_tree_commit_failed(seq);
         self.discard_bf16_decode_checkpoint(seq);
         let _ = self.decoder.pause_taps();
         self.decoder.clear_rotary_tables();
@@ -4304,11 +4492,17 @@ impl HybridSchedulerBackend for Inner {
     }
     fn run_paged_decode_step_batched(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
         let logits = self.in_decode_pass(|inner| inner.decode_step_rows(rows))?;
-        // On CUDA fast mode, `decode_step_rows` returns lazy logits so the
-        // scheduler's GPU sampler drains the step in 1 sync; skip synchronous
-        // `top_up_disk` here (SSD write-behind still runs on prefill checkpoints,
-        // turn close, and `tick_state_disk`).
-        if crate::accelerator::host_has_metal() || !super::cuda_qwen4_fast_enabled() {
+        // On live Metal and CUDA fast mode while a turn is open, skip
+        // synchronous `top_up_disk` (which triggers `PoolBlocks::begin` GPU
+        // sync + D2H copy every 250 ms) and poll async SSD landings instead.
+        // SSD write-behind still runs on turn close (`close_prefix_turn_with_final`)
+        // and idle `tick_state_disk` (and on every step under `#[cfg(test)]`).
+        if !cfg!(test)
+            && crate::accelerator::host_has_metal()
+            && (!self.open_turns.is_empty() || self.exclusive_turn)
+        {
+            self.poll_disk_landings();
+        } else if crate::accelerator::host_has_metal() || !super::cuda_qwen4_fast_enabled() {
             self.top_up_disk();
         }
         Ok(logits)
@@ -4318,8 +4512,7 @@ impl HybridSchedulerBackend for Inner {
         _tick: crate::models::qwen3_5::dflash2_state::disk::Tick,
     ) -> bool {
         if !cfg!(test)
-            && !crate::accelerator::host_has_metal()
-            && super::cuda_qwen4_fast_enabled()
+            && (crate::accelerator::host_has_metal() || super::cuda_qwen4_fast_enabled())
             && (!self.open_turns.is_empty() || self.exclusive_turn)
         {
             return self.poll_disk_landings();
@@ -4399,8 +4592,21 @@ impl HybridSchedulerBackend for Inner {
                         let _ = adapter.release_request_for(seq);
                     }
                     inner.release_scheduled_recurrent_for(seq);
-                } else {
-                    inner.park_row();
+                } else if let Err(err) = inner.park_row() {
+                    tracing::warn!(
+                        target: "mlx_core::qwen4_exp",
+                        seq = ?inner.active_seq,
+                        error = %err,
+                        "failed to flush pending Metal tree commit on barrier teardown; invalidating active sequence"
+                    );
+                    crate::array::synchronize();
+                    inner.decoder.discard_pending_tree_commit();
+                    if let Some(seq) = inner.active_seq {
+                        if let Some(adapter) = inner.decoder.paged.as_mut() {
+                            let _ = adapter.release_request_for(seq);
+                        }
+                        inner.release_scheduled_recurrent_for(seq);
+                    }
                 }
             },
         );
@@ -5123,6 +5329,7 @@ impl Inner {
             return self.decode_shared_layers(rows);
         }
         let &(seq, token) = &rows[0];
+        self.decoder.check_tree_commit_failed(seq)?;
         self.activate_paged_seq(seq)?;
         // The shared scheduler slices [batch, 1, vocabulary] before sampling
         // each row; retain the singleton token dimension. On CUDA fast mode,

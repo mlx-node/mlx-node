@@ -980,6 +980,108 @@ pub(crate) fn gdn_verify_batch_deferred(
     }))
 }
 
+/// Outputs of [`gdn_verify_batch_deferred_lanes`]: separate per-lane
+/// `state_outs` (`[1, HV, 128, 128]`) with zero `state_batch` concat or
+/// multi-lane slab retention.
+pub(crate) struct GdnVerifyBatchLanesOutputs {
+    pub out: MxArray,
+    pub state_outs: Vec<MxArray>,
+    pub conv_out: MxArray,
+    pub k_tape: MxArray,
+    pub v_tape: MxArray,
+    pub g_tape: MxArray,
+    pub beta_tape: MxArray,
+}
+
+/// Zero-concat multi-lane (`1..=4` lanes) AOT Metal deferred-fold GDN kernel
+/// (`mlx_qwen4_gdn_verify_batch_deferred_lanes`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gdn_verify_batch_deferred_lanes(
+    qkv: &MxArray,
+    z: &MxArray,
+    a: &MxArray,
+    b: &MxArray,
+    conv_w: &MxArray,
+    scale: &MxArray,
+    dt: &MxArray,
+    norm_w: &MxArray,
+    state_ins: &[&MxArray],
+    conv_in: &MxArray,
+    prev_qkv: &MxArray,
+    prev_k: &MxArray,
+    prev_v: &MxArray,
+    prev_g: &MxArray,
+    prev_beta: &MxArray,
+    row_offsets: &[i32],
+    prev_row_offsets: &[i32],
+    prev_masks: &[u32],
+    conv_in_lane_idx: &[u32],
+    eps: f64,
+    tiled_heads: bool,
+) -> Result<Option<GdnVerifyBatchLanesOutputs>> {
+    let num_lanes = state_ins.len();
+    if !(1..=4).contains(&num_lanes)
+        || row_offsets.len() != num_lanes + 1
+        || prev_row_offsets.len() != num_lanes
+        || prev_masks.len() != num_lanes
+        || conv_in_lane_idx.len() != num_lanes
+    {
+        return Ok(None);
+    }
+    let mut state_ptrs = [std::ptr::null::<sys::mlx_array>(); 4];
+    for (dst, s) in state_ptrs.iter_mut().zip(state_ins.iter()) {
+        *dst = s.as_raw_ptr() as *const sys::mlx_array;
+    }
+    let mut raw = [std::ptr::null_mut(); 10];
+    let ok = unsafe {
+        sys::mlx_qwen4_gdn_verify_batch_deferred_lanes(
+            qkv.as_raw_ptr(),
+            z.as_raw_ptr(),
+            a.as_raw_ptr(),
+            b.as_raw_ptr(),
+            conv_w.as_raw_ptr(),
+            scale.as_raw_ptr(),
+            dt.as_raw_ptr(),
+            norm_w.as_raw_ptr(),
+            state_ptrs.as_ptr(),
+            num_lanes as i32,
+            conv_in.as_raw_ptr(),
+            prev_qkv.as_raw_ptr(),
+            prev_k.as_raw_ptr(),
+            prev_v.as_raw_ptr(),
+            prev_g.as_raw_ptr(),
+            prev_beta.as_raw_ptr(),
+            row_offsets.as_ptr(),
+            prev_row_offsets.as_ptr(),
+            prev_masks.as_ptr(),
+            conv_in_lane_idx.as_ptr(),
+            eps,
+            tiled_heads,
+            raw.as_mut_ptr(),
+        )
+    };
+    if !ok {
+        return Ok(None);
+    }
+    let mut state_outs = Vec::with_capacity(num_lanes);
+    for l in 0..num_lanes {
+        state_outs.push(MxArray::from_handle(
+            raw[6 + l],
+            "Qwen4 GDN verify batch lanes state_out",
+        )?);
+    }
+    Ok(Some(GdnVerifyBatchLanesOutputs {
+        out: MxArray::from_handle(raw[0], "Qwen4 GDN verify batch lanes out")?,
+        state_outs,
+        conv_out: MxArray::from_handle(raw[1], "Qwen4 GDN verify batch lanes conv_out")?,
+        k_tape: MxArray::from_handle(raw[2], "Qwen4 GDN verify batch lanes k_tape")?,
+        v_tape: MxArray::from_handle(raw[3], "Qwen4 GDN verify batch lanes v_tape")?,
+        g_tape: MxArray::from_handle(raw[4], "Qwen4 GDN verify batch lanes g_tape")?,
+        beta_tape: MxArray::from_handle(raw[5], "Qwen4 GDN verify batch lanes beta_tape")?,
+    }))
+}
+
 /// AOT deferred GDN settle kernel (`mlx_qwen4_gdn_replay_settle`): folds
 /// `0..prev_keep[l]` rows into `(state_in, conv_in)` and returns settled
 /// `(state_out, conv_out)` lazily on GPU (zero CPU<->GPU sync).

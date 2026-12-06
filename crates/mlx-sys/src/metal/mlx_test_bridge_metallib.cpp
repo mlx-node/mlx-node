@@ -194,13 +194,15 @@ extern "C" bool mlx_test_bridge_metallib_check(const char *family,
         names.insert(names.end(), prefill_moe.begin(), prefill_moe.end());
       }
       static const std::vector<std::string> qwen4_extra_names = {
-          // gdn_verify_batch.metal (8)
+          // gdn_verify_batch.metal (10)
           "qwen4_gdn_decode_batch",
           "qwen4_gdn_decode_batch_split",
           "qwen4_gdn_replay_settle",
           "qwen4_gdn_rms_gate",
           "qwen4_gdn_verify_batch_deferred",
           "qwen4_gdn_verify_batch_deferred_split",
+          "qwen4_gdn_verify_batch_deferred_lanes",
+          "qwen4_gdn_verify_batch_deferred_lanes_split",
           "qwen4_gdn_verify_tree_deferred",
           "qwen4_gdn_verify_tree_deferred_split",
           // paged_indexer.metal (3)
@@ -324,6 +326,21 @@ extern "C" bool mlx_test_bridge_metallib_check(const char *family,
           ++built;
         }
         return built;
+      };
+    } else if (std::strcmp(family, "dflash2_attention") == 0) {
+      prefix = "dflash2_attention_";
+      names = {
+          "dflash2_attention_split",
+          "dflash2_attention_reduce",
+          "dflash2_attention_split_batched",
+          "dflash2_attention_reduce_batched",
+      };
+      build = [&d, &names] {
+        if (!metal::is_nax_available()) return int64_t(0);
+        for (const auto& name : names) {
+          fast::paged::get_prebuilt_kernel(d, "dflash2_attention", "dflash2_attention", name);
+        }
+        return int64_t(names.size());
       };
     } else {
       return false;
