@@ -18,6 +18,16 @@ export const SETTINGS = {
     reset: 'Reset colors',
     resetDone: 'Model colors reset',
   },
+  links: {
+    title: 'Links',
+    openIn: 'Open links in',
+    peek: 'Peek',
+    /** `{browser}`: the default browser's short name. */
+    note: {
+      mac: '⇧-click always peeks. ⌘-click always opens {browser}.',
+      other: '⇧-click always peeks. Ctrl-click always opens {browser}.',
+    },
+  },
   github: {
     title: 'GitHub',
     description:

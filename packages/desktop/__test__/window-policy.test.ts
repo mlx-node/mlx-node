@@ -11,20 +11,641 @@ import * as rpcProtocol from '../../dashboard/src/rpc/protocol.js';
 import { DASHBOARD_PORT_MESSAGE } from '../../dashboard/src/rpc/protocol.js';
 import { FOLDER_PICKED_MESSAGE, PICK_FOLDER_MESSAGE } from '../../dashboard/ui/src/lib/pick-folder.js';
 import {
+  PREVIEW_MESSAGE as UI_PREVIEW_MESSAGE,
+  PREVIEW_OPEN_MESSAGE as UI_PREVIEW_OPEN_MESSAGE,
+  PREVIEW_REQUEST_MESSAGE as UI_PREVIEW_REQUEST_MESSAGE,
+} from '../../dashboard/ui/src/lib/preview.js';
+import { isLoopbackHost as uiIsLoopbackHost } from '../../dashboard/ui/src/lib/web-address.js';
+import {
+  BROWSER_MESSAGE as UI_BROWSER_MESSAGE,
+  BROWSER_REQUEST_MESSAGE as UI_BROWSER_REQUEST_MESSAGE,
+  keyCommand,
+  WEB_COMMAND_MESSAGE as UI_WEB_COMMAND_MESSAGE,
+  WEB_COMMANDS as UI_WEB_COMMANDS,
+  WEB_PEEK_MESSAGE as UI_WEB_PEEK_MESSAGE,
+} from '../../dashboard/ui/src/lib/web-commands.js';
+import { createPreviewStore, PREVIEW_PARTITION, type Preview } from '../src/main/preview.js';
+import {
+  BROWSER_FALLBACK_NAME,
+  BROWSER_MESSAGE,
+  BROWSER_REQUEST_MESSAGE,
+  browserShortName,
+  CONTROL_PANEL_BROWSER_CHANNEL,
+  CONTROL_PANEL_BROWSER_REQUEST_CHANNEL,
   CONTROL_PANEL_FOLDER_CHANNEL,
   CONTROL_PANEL_PICK_FOLDER_CHANNEL,
   CONTROL_PANEL_PORT_CHANNEL,
+  CONTROL_PANEL_PREVIEW_CHANNEL,
+  CONTROL_PANEL_PREVIEW_OPEN_CHANNEL,
+  CONTROL_PANEL_PREVIEW_REQUEST_CHANNEL,
   CONTROL_PANEL_READY_CHANNEL,
   CONTROL_PANEL_URL,
+  DEV_PARTITION,
+  PREVIEW_MESSAGE,
+  PREVIEW_OPEN_MESSAGE,
+  PREVIEW_REQUEST_MESSAGE,
   TRAFFIC_LIGHT_POSITION,
+  WEB_COMMAND_CHANNEL,
+  WEB_COMMAND_MESSAGE,
+  WEB_COMMANDS,
+  WEB_PARTITION,
   WINDOW_BACKGROUND,
+  classifyGuestNavigation,
+  classifyLocalNavigation,
   classifyNavigation,
+  classifyPreviewNavigation,
+  createBrowserAnswer,
   createFolderPicker,
+  createPreviewAnswer,
+  createPreviewOpener,
+  devCertificateVerdict,
   FOLDER_DIALOG_OPTIONS,
+  isLoopbackHost,
+  isLoopbackUrl,
+  type KeyInput,
+  type LinkMenuInput,
+  linkContextMenu,
+  WEB_PEEK_CHANNEL,
+  WEB_PEEK_MESSAGE,
+  type WebMenuInput,
+  webContextMenu,
+  webShortcut,
+  webviewDevTools,
+  webviewPartition,
   windowBackground,
   windowChromeOptions,
 } from '../src/main/window-policy.js';
 import * as windowPolicy from '../src/main/window-policy.js';
+
+const PREVIEW_ID = '0f8fad5b-d9cb-469f-a165-70867728950e';
+const OTHER_ID = '6ba7b810-9dad-41d1-80b4-00c04fd430c8';
+
+describe('webview policy', () => {
+  it('keeps web pages in their own persistent session', () => {
+    expect(WEB_PARTITION).toBe('persist:web');
+  });
+
+  it('attaches an https page to the web session and a known preview to the preview session, by src alone', () => {
+    const known = (id: string): boolean => id === PREVIEW_ID;
+    expect(webviewPartition('https://github.com/nodejs/node/pull/1', known)).toBe(WEB_PARTITION);
+    expect(webviewPartition(`preview://${PREVIEW_ID}/`, known)).toBe(PREVIEW_PARTITION);
+    for (const src of [
+      'http://localhost:5173/',
+      'https://localhost/',
+      'http://127.0.0.1:8080/app',
+      'https://app.localhost:3000/',
+      'http://[::1]:5173/',
+    ]) {
+      expect(webviewPartition(src, known), src).toBe(DEV_PARTITION);
+    }
+    for (const src of [
+      `preview://${OTHER_ID}/`,
+      `preview://${PREVIEW_ID}/x`,
+      `preview://${PREVIEW_ID}/#a`,
+      `preview://${PREVIEW_ID}`,
+      'http://github.com/',
+      'http://0.0.0.0:5173/',
+      'http://192.168.1.5:5173/',
+      'ws://localhost:5173/',
+      'app://mlx/',
+      'file:///etc/passwd',
+      'javascript:1',
+      'data:text/html,x',
+      '',
+    ]) {
+      expect(webviewPartition(src, known), src).toBeNull();
+    }
+  });
+
+  // Mutation: checking https before loopback puts https://localhost in the web session, beside the user's sign-ins.
+  it('never puts a server on this machine in the web session', () => {
+    for (const src of ['https://localhost/', 'https://127.0.0.1:8443/', 'https://[::1]/', 'https://a.localhost/']) {
+      expect(
+        webviewPartition(src, () => false),
+        src,
+      ).not.toBe(WEB_PARTITION);
+    }
+  });
+
+  it('knows a host on this machine by its name or its loopback address only', () => {
+    for (const host of [
+      'localhost',
+      'LOCALHOST',
+      'localhost.',
+      'app.localhost',
+      'a.b.localhost',
+      '127.0.0.1',
+      '127.1.2.3',
+      '127.255.255.255',
+      '[::1]',
+      '::1',
+    ]) {
+      expect(isLoopbackHost(host), host).toBe(true);
+    }
+    for (const host of [
+      '',
+      '0.0.0.0',
+      '192.168.1.5',
+      '10.0.0.1',
+      '128.0.0.1',
+      '127.0.0.256',
+      '127.0.0',
+      '127.0.0.1.2',
+      '127.0.0.1a',
+      '[::ffff:7f00:1]',
+      '[::2]',
+      'localhost.evil.com',
+      'evillocalhost',
+      '.localhost',
+      'a..localhost',
+      'localhost..',
+    ]) {
+      expect(isLoopbackHost(host), host).toBe(false);
+    }
+  });
+
+  // The SPA picks a tab's kind with its own copy; MAIN picks the session. A host they disagree on lands in a tab of
+  // one kind with the session of the other.
+  it('agrees with the SPA on every host', () => {
+    const hosts = ['localhost', 'a.localhost', '127.0.0.1', '[::1]', '0.0.0.0', 'localhost.evil.com', '.localhost'];
+    for (const host of hosts) expect(uiIsLoopbackHost(host), host).toBe(isLoopbackHost(host));
+    for (const url of ['http://localhost:5173/', 'https://127.0.0.1/', 'http://[::1]:3000/', 'http://0.0.0.0:1/']) {
+      expect(isLoopbackHost(new URL(url).hostname), url).toBe(isLoopbackUrl(url));
+    }
+  });
+
+  it('keeps https in the view, sends http, mail and this machine out, refuses the rest', () => {
+    expect(classifyGuestNavigation('https://github.com/login')).toBe('allow');
+    expect(classifyGuestNavigation('http://example.com/')).toBe('external');
+    expect(classifyGuestNavigation('mailto:a@b.co')).toBe('external');
+    for (const url of ['https://localhost/', 'http://localhost:5173/', 'https://127.0.0.1/', 'http://[::1]/']) {
+      expect(classifyGuestNavigation(url), url).toBe('external');
+    }
+    for (const url of ['app://mlx/', 'file:///etc/passwd', 'javascript:alert(1)', 'data:text/html,x', 'not a url']) {
+      expect(classifyGuestNavigation(url), url).toBe('block');
+    }
+  });
+
+  it('keeps a local page on this machine, sends the web out, refuses the rest', () => {
+    for (const url of ['http://localhost:5173/', 'https://localhost/', 'http://127.0.0.1:3000/x', 'http://[::1]:1/']) {
+      expect(classifyLocalNavigation(url), url).toBe('allow');
+    }
+    for (const url of ['https://github.com/', 'http://example.com/', 'http://0.0.0.0:5173/']) {
+      expect(classifyLocalNavigation(url), url).toBe('external');
+    }
+    for (const url of ['mailto:a@b.co', 'app://mlx/', 'file:///etc/passwd', 'javascript:alert(1)', 'not a url']) {
+      expect(classifyLocalNavigation(url), url).toBe('block');
+    }
+  });
+
+  it('accepts a self-signed certificate from this machine only', () => {
+    expect(devCertificateVerdict('localhost')).toBe(0);
+    expect(devCertificateVerdict('127.0.0.1')).toBe(0);
+    expect(devCertificateVerdict('::1')).toBe(0);
+    for (const host of ['github.com', '0.0.0.0', '192.168.1.5', 'localhost.evil.com']) {
+      expect(devCertificateVerdict(host), host).toBe(-3);
+    }
+  });
+
+  it('opens DevTools to local pages and previews, to web pages only with MLX_DEVTOOLS', () => {
+    expect(webviewDevTools(DEV_PARTITION, false)).toBe(true);
+    expect(webviewDevTools(PREVIEW_PARTITION, false)).toBe(true);
+    expect(webviewDevTools(WEB_PARTITION, false)).toBe(false);
+    expect(webviewDevTools(WEB_PARTITION, true)).toBe(true);
+  });
+});
+
+describe('preview navigation', () => {
+  const page = `preview://${PREVIEW_ID}/`;
+
+  it('keeps a preview on its own address: a reload, a hash, a query', () => {
+    for (const url of [page, `${page}#level-2`, `${page}?seed=1`]) {
+      expect(classifyPreviewNavigation(url, page), url).toBe('allow');
+    }
+    expect(classifyPreviewNavigation(page, `${page}#level-2`)).toBe('allow');
+  });
+
+  it('sends https and http to the browser', () => {
+    expect(classifyPreviewNavigation('https://github.com/', page)).toBe('external');
+    expect(classifyPreviewNavigation('http://example.com/', page)).toBe('external');
+  });
+
+  it('refuses another preview, another path, the app, files, mail and scripts', () => {
+    for (const url of [
+      `preview://${OTHER_ID}/`,
+      `${page}other.html`,
+      'app://mlx/',
+      'file:///etc/passwd',
+      'mailto:a@b.co',
+      'javascript:alert(1)',
+      'data:text/html,x',
+      'blob:preview://x/1',
+      'not a url',
+    ]) {
+      expect(classifyPreviewNavigation(url, page), url).toBe('block');
+    }
+    expect(classifyPreviewNavigation(page, 'https://github.com/')).toBe('block');
+    expect(classifyPreviewNavigation(page, '')).toBe('block');
+  });
+});
+
+describe('the preview answer', () => {
+  interface Sent {
+    channel: string;
+    args: unknown[];
+  }
+
+  function setup() {
+    const sent: Sent[] = [];
+    const contents = { send: (channel: string, ...args: unknown[]) => sent.push({ channel, args }) };
+    let current: typeof contents | null = contents;
+    const store = createPreviewStore(() => PREVIEW_ID);
+    const opened: Array<[string, Preview]> = [];
+    const answer = createPreviewAnswer<typeof contents>({ contents: () => current, store });
+    const open = createPreviewOpener<typeof contents>({
+      contents: () => current,
+      store,
+      open: (id, preview) => opened.push([id, preview]),
+    });
+    return {
+      sent,
+      contents,
+      store,
+      answer,
+      open,
+      opened,
+      noWindow: () => {
+        current = null;
+      },
+    };
+  }
+
+  it('stores the code and answers our window with the request id and the address', () => {
+    const t = setup();
+    t.answer({ sender: t.contents }, 'req-1', 'html', '<canvas></canvas>');
+    expect(t.sent).toEqual([{ channel: CONTROL_PANEL_PREVIEW_CHANNEL, args: ['req-1', `preview://${PREVIEW_ID}/`] }]);
+    expect(t.store.get(PREVIEW_ID)).toEqual({ kind: 'html', code: '<canvas></canvas>' });
+  });
+
+  it('answers null for code it refuses', () => {
+    const t = setup();
+    t.answer({ sender: t.contents }, 'req-2', 'xml', '<x/>');
+    t.answer({ sender: t.contents }, 'req-3', 'html', 7);
+    expect(t.sent).toEqual([
+      { channel: CONTROL_PANEL_PREVIEW_CHANNEL, args: ['req-2', null] },
+      { channel: CONTROL_PANEL_PREVIEW_CHANNEL, args: ['req-3', null] },
+    ]);
+  });
+
+  it('ignores another sender, a bad request id, and a request with no window', () => {
+    const t = setup();
+    const other: Sent[] = [];
+    const stranger = { send: (channel: string, ...args: unknown[]) => other.push({ channel, args }) };
+    t.answer({ sender: stranger }, 'x', 'html', '<p>');
+    for (const id of ['', 'x'.repeat(65), 42, null]) t.answer({ sender: t.contents }, id, 'html', '<p>');
+    t.noWindow();
+    t.answer({ sender: t.contents }, 'y', 'html', '<p>');
+    expect(t.sent).toEqual([]);
+    expect(other).toEqual([]);
+    expect(t.store.get(PREVIEW_ID)).toBeNull();
+  });
+
+  it('opens a stored preview for our window by its id alone', () => {
+    const t = setup();
+    t.answer({ sender: t.contents }, 'req-1', 'svg', '<svg/>');
+    t.open({ sender: { send: () => 0 } }, PREVIEW_ID);
+    t.open({ sender: t.contents }, OTHER_ID);
+    for (const id of ['../../etc/passwd', `${PREVIEW_ID}.html`, '', null]) t.open({ sender: t.contents }, id);
+    expect(t.opened).toEqual([]);
+    t.open({ sender: t.contents }, PREVIEW_ID);
+    expect(t.opened).toEqual([[PREVIEW_ID, { kind: 'svg', code: '<svg/>' }]]);
+    t.noWindow();
+    t.open({ sender: t.contents }, PREVIEW_ID);
+    expect(t.opened).toHaveLength(1);
+  });
+});
+
+describe('webview shortcuts', () => {
+  /** The physical key of a letter, as Chromium names it; '' for the rest. */
+  const codeOf = (k: string): string =>
+    k.length === 1 && k.toLowerCase() >= 'a' && k.toLowerCase() <= 'z' ? `Key${k.toUpperCase()}` : '';
+  const key = (k: string, mods: Partial<KeyInput> = {}): KeyInput => ({
+    type: 'keyDown',
+    key: k,
+    code: codeOf(k),
+    meta: false,
+    control: false,
+    alt: false,
+    shift: false,
+    ...mods,
+  });
+
+  it('maps the macOS command keys', () => {
+    expect(webShortcut(key('f', { meta: true }), 'darwin')).toBe('find');
+    expect(webShortcut(key('g', { meta: true }), 'darwin')).toBe('find-next');
+    expect(webShortcut(key('G', { meta: true, shift: true }), 'darwin')).toBe('find-previous');
+    expect(webShortcut(key('[', { meta: true }), 'darwin')).toBe('back');
+    expect(webShortcut(key(']', { meta: true }), 'darwin')).toBe('forward');
+    expect(webShortcut(key('r', { meta: true }), 'darwin')).toBe('reload');
+    expect(webShortcut(key('w', { meta: true }), 'darwin')).toBe('close');
+    expect(webShortcut(key('l', { meta: true }), 'darwin')).toBe('address');
+    expect(webShortcut(key('f', { control: true }), 'darwin')).toBeNull();
+  });
+
+  // ⌥ on macOS types another character: ⌥⌘I is "ˆ" and ⌥⌘B is "∫". The physical key names the letter.
+  it('reads ⌥⌘ letters by their physical key', () => {
+    expect(webShortcut({ ...key('ˆ', { meta: true, alt: true }), code: 'KeyI' }, 'darwin')).toBe('devtools');
+    expect(webShortcut({ ...key('∫', { meta: true, alt: true }), code: 'KeyB' }, 'darwin')).toBe('toggle-pane');
+    expect(webShortcut({ ...key('∫', { meta: true, alt: true, shift: true }), code: 'KeyB' }, 'darwin')).toBeNull();
+    expect(webShortcut({ ...key('∫', { alt: true }), code: 'KeyB' }, 'darwin')).toBeNull();
+    // A non-Latin layout: Cyrillic "а" on the F key.
+    expect(webShortcut({ ...key('а', { meta: true }), code: 'KeyF' }, 'darwin')).toBe('find');
+  });
+
+  it('maps Ctrl and Alt off macOS', () => {
+    for (const platform of ['win32', 'linux'] as const) {
+      expect(webShortcut(key('f', { control: true }), platform)).toBe('find');
+      expect(webShortcut(key('w', { control: true }), platform)).toBe('close');
+      expect(webShortcut(key('l', { control: true }), platform)).toBe('address');
+      expect(webShortcut(key('i', { control: true, alt: true }), platform)).toBe('devtools');
+      expect(webShortcut(key('b', { control: true, alt: true }), platform)).toBe('toggle-pane');
+      expect(webShortcut(key('ArrowLeft', { alt: true }), platform)).toBe('back');
+      expect(webShortcut(key('ArrowRight', { alt: true }), platform)).toBe('forward');
+      expect(webShortcut(key('[', { control: true }), platform)).toBeNull();
+    }
+  });
+
+  it('keeps F5 and F3 on every platform', () => {
+    expect(webShortcut(key('F5'), 'linux')).toBe('reload');
+    expect(webShortcut(key('F3'), 'darwin')).toBe('find-next');
+    expect(webShortcut(key('F3', { shift: true }), 'win32')).toBe('find-previous');
+  });
+
+  // Peek's own controls read keys in the SPA, the page's keys are read in MAIN: both must agree.
+  it('matches the SPA key map for every key and modifier', () => {
+    const keys = ['f', 'g', 'G', 'r', 'w', 'l', 'i', 'b', 'B', '∫', '[', ']', 'ArrowLeft', 'ArrowRight', 'F3', 'F5'];
+    keys.push('Escape', 'a');
+    for (const platform of ['darwin', 'win32', 'linux'] as const) {
+      for (const k of keys) {
+        for (let mask = 0; mask < 16; mask += 1) {
+          const mods = {
+            meta: (mask & 1) !== 0,
+            control: (mask & 2) !== 0,
+            alt: (mask & 4) !== 0,
+            shift: (mask & 8) !== 0,
+          };
+          const input = k === '∫' ? { ...key(k, mods), code: 'KeyB' } : key(k, mods);
+          const press = {
+            key: k,
+            code: input.code,
+            metaKey: mods.meta,
+            ctrlKey: mods.control,
+            altKey: mods.alt,
+            shiftKey: mods.shift,
+          };
+          expect(keyCommand(press, platform === 'darwin'), `${platform} ${k} ${mask}`).toBe(
+            webShortcut(input, platform),
+          );
+        }
+      }
+    }
+  });
+
+  it('leaves Escape, caret keys, typing and key-up to the page', () => {
+    expect(webShortcut(key('Escape'), 'darwin')).toBeNull();
+    expect(webShortcut(key('ArrowLeft', { meta: true }), 'darwin')).toBeNull();
+    expect(webShortcut(key('f'), 'darwin')).toBeNull();
+    expect(webShortcut(key('r', { meta: true, shift: true }), 'darwin')).toBeNull();
+    expect(webShortcut({ ...key('f', { meta: true }), type: 'keyUp' }, 'darwin')).toBeNull();
+  });
+});
+
+describe('webview context menu', () => {
+  const none = { canUndo: false, canRedo: false, canCut: false, canCopy: false, canPaste: false, canSelectAll: false };
+  const base: WebMenuInput = {
+    linkURL: '',
+    srcURL: '',
+    mediaType: 'none',
+    isEditable: false,
+    selectionText: '',
+    editFlags: none,
+    canGoBack: false,
+    canGoForward: true,
+    devtools: false,
+    kind: 'web',
+  };
+  const actions = (input: WebMenuInput): string[] =>
+    webContextMenu(input).map((item) => (item === 'separator' ? '-' : item.action));
+
+  it('always offers history and the page link, history enabled as it stands', () => {
+    expect(actions(base)).toEqual(['back', 'forward', 'reload', '-', 'open-page', 'copy-page']);
+    const items = webContextMenu(base).filter((item) => item !== 'separator');
+    expect(items.find((item) => item.action === 'back')?.enabled).toBe(false);
+    expect(items.find((item) => item.action === 'forward')?.enabled).toBe(true);
+  });
+
+  it('puts link, image and selection actions first', () => {
+    expect(
+      actions({ ...base, linkURL: 'https://github.com/x', mediaType: 'image', srcURL: 'https://a/b.png' }).slice(0, 6),
+    ).toEqual(['open-link', 'copy-link', '-', 'copy-image', 'copy-image-address', '-']);
+    expect(actions({ ...base, selectionText: 'word', editFlags: { ...none, canCopy: true } })[0]).toBe('copy');
+  });
+
+  it('offers no link actions for a link it would not open', () => {
+    expect(actions({ ...base, linkURL: 'javascript:alert(1)' })).not.toContain('open-link');
+  });
+
+  it('offers editing in a text field, each as the page allows', () => {
+    const items = webContextMenu({ ...base, isEditable: true, editFlags: { ...none, canPaste: true } });
+    const editing = items.filter((item) => item !== 'separator').slice(0, 6);
+    expect(editing.map((item) => [item.action, item.enabled])).toEqual([
+      ['undo', false],
+      ['redo', false],
+      ['cut', false],
+      ['copy', false],
+      ['paste', true],
+      ['select-all', false],
+    ]);
+  });
+
+  it('offers a preview reload, the browser and Inspect, with no history and no page link', () => {
+    expect(actions({ ...base, kind: 'preview' })).toEqual(['reload', '-', 'open-page', '-', 'inspect']);
+    expect(actions({ ...base, kind: 'preview', linkURL: 'https://github.com/x' }).slice(0, 3)).toEqual([
+      'open-link',
+      'copy-link',
+      '-',
+    ]);
+  });
+
+  it('shows Inspect on local pages and previews, on web pages only with devtools on', () => {
+    expect(actions(base)).not.toContain('inspect');
+    expect(actions({ ...base, devtools: true }).at(-1)).toBe('inspect');
+    expect(actions({ ...base, kind: 'local' })).toEqual([
+      'back',
+      'forward',
+      'reload',
+      '-',
+      'open-page',
+      'copy-page',
+      '-',
+      'inspect',
+    ]);
+  });
+});
+
+describe('link context menu', () => {
+  const page = { top: true, url: 'app://mlx/chat/1' };
+  const base: LinkMenuInput = { linkURL: 'https://github.com/x', frame: page, browser: 'Firefox' };
+  const shape = (input: LinkMenuInput): string[] =>
+    linkContextMenu(input).map((item) => (item === 'separator' ? '-' : `${item.action}:${item.label}`));
+
+  it('offers Peek, the browser by name, and Copy Link for an https link', () => {
+    expect(shape(base)).toEqual(['peek:Peek', 'open-link:Open in Firefox', '-', 'copy-link:Copy Link']);
+  });
+
+  it('offers no Peek for an http link off this machine', () => {
+    expect(shape({ ...base, linkURL: 'http://example.org/', browser: 'Browser' })).toEqual([
+      'open-link:Open in Browser',
+      '-',
+      'copy-link:Copy Link',
+    ]);
+    expect(shape({ ...base, linkURL: 'http://0.0.0.0:5173/' })[0]).toBe('open-link:Open in Firefox');
+  });
+
+  it('offers Peek for a server on this machine', () => {
+    for (const linkURL of ['http://localhost:5173/', 'https://localhost/', 'http://127.0.0.1:8080/', 'http://[::1]/']) {
+      expect(shape({ ...base, linkURL })[0], linkURL).toBe('peek:Peek');
+    }
+  });
+
+  it('shows no menu for a non-web link or no link', () => {
+    for (const linkURL of [
+      '',
+      'mailto:a@b.co',
+      'javascript:alert(1)',
+      'app://mlx/settings',
+      'file:///etc/passwd',
+      'x',
+    ]) {
+      expect(linkContextMenu({ ...base, linkURL }), linkURL).toEqual([]);
+    }
+  });
+
+  it('shows no menu outside the top frame of our own page', () => {
+    expect(linkContextMenu({ ...base, frame: null })).toEqual([]);
+    expect(linkContextMenu({ ...base, frame: { ...page, top: false } })).toEqual([]);
+    expect(linkContextMenu({ ...base, frame: { top: true, url: 'https://github.com/' } })).toEqual([]);
+    expect(linkContextMenu({ ...base, frame: { top: true, url: 'app://mlx.evil/' } })).toEqual([]);
+  });
+});
+
+describe('browserShortName', () => {
+  it('names the known families by their short name, on every OS', () => {
+    const cases: Array<[string, string]> = [
+      ['Firefox Developer Edition.app', 'Firefox'],
+      ['Firefox Nightly.app', 'Firefox'],
+      ['firefox.desktop', 'Firefox'],
+      ['org.mozilla.firefox.desktop', 'Firefox'],
+      ['Google Chrome.app', 'Chrome'],
+      ['Google Chrome Canary', 'Chrome'],
+      ['google-chrome.desktop', 'Chrome'],
+      ['Microsoft Edge', 'Edge'],
+      ['microsoft-edge.desktop', 'Edge'],
+      ['Brave Browser.app', 'Brave'],
+      ['brave-browser.desktop', 'Brave'],
+      ['Safari.app', 'Safari'],
+      ['Safari Technology Preview.app', 'Safari'],
+      ['Arc.app', 'Arc'],
+      ['Chromium.app', 'Chromium'],
+      ['chromium.desktop', 'Chromium'],
+      ['chromium-browser.desktop', 'Chromium'],
+      ['Opera GX', 'Opera'],
+      ['vivaldi-stable.desktop', 'Vivaldi'],
+      ['Zen Browser.app', 'Zen'],
+      ['Orion.app', 'Orion'],
+      ['Dia.app', 'Dia'],
+      ['  Safari.APP  ', 'Safari'],
+    ];
+    for (const [raw, short] of cases) expect(browserShortName(raw), raw).toBe(short);
+  });
+
+  it('keeps a short unknown name and falls back to Browser for a long or empty one', () => {
+    expect(browserShortName('Ladybird.app')).toBe('Ladybird');
+    expect(browserShortName('SigmaOS')).toBe('SigmaOS');
+    expect(browserShortName('Brownie')).toBe('Brownie');
+    expect(browserShortName('qutebrowser.desktop')).toBe(BROWSER_FALLBACK_NAME);
+    expect(browserShortName('')).toBe(BROWSER_FALLBACK_NAME);
+    expect(browserShortName('   ')).toBe(BROWSER_FALLBACK_NAME);
+    expect(browserShortName('.app')).toBe(BROWSER_FALLBACK_NAME);
+    expect(BROWSER_FALLBACK_NAME).toBe('Browser');
+  });
+
+  it('matches whole words, so a family name inside another word is not that family', () => {
+    expect(browserShortName('Hedge')).toBe('Hedge');
+    expect(browserShortName('Diamond')).toBe('Diamond');
+    expect(browserShortName('Search')).toBe('Search');
+  });
+});
+
+describe('the browser answer', () => {
+  interface Sent {
+    channel: string;
+    args: unknown[];
+  }
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+  function setup(lookup: () => Promise<{ name: string; icon: string | null }>) {
+    const sent: Sent[] = [];
+    const contents = { send: (channel: string, ...args: unknown[]) => sent.push({ channel, args }) };
+    let current: typeof contents | null = contents;
+    let lookups = 0;
+    const answer = createBrowserAnswer<typeof contents>({
+      contents: () => current,
+      lookup: () => {
+        lookups += 1;
+        return lookup();
+      },
+    });
+    return {
+      sent,
+      contents,
+      answer,
+      lookups: () => lookups,
+      noWindow: () => {
+        current = null;
+      },
+    };
+  }
+
+  it('answers our window with the request id, the name and the icon', async () => {
+    const t = setup(() => Promise.resolve({ name: 'Firefox', icon: 'data:image/png;base64,AA==' }));
+    t.answer({ sender: t.contents }, 'req-1');
+    await settle();
+    expect(t.sent).toEqual([
+      { channel: CONTROL_PANEL_BROWSER_CHANNEL, args: ['req-1', 'Firefox', 'data:image/png;base64,AA=='] },
+    ]);
+  });
+
+  it('answers Browser with no icon when the lookup fails', async () => {
+    const t = setup(() => Promise.reject(new Error('no handler')));
+    t.answer({ sender: t.contents }, 'req-2');
+    await settle();
+    expect(t.sent).toEqual([{ channel: CONTROL_PANEL_BROWSER_CHANNEL, args: ['req-2', 'Browser', null] }]);
+  });
+
+  it('ignores another sender, a bad request id, and a request with no window', async () => {
+    const t = setup(() => Promise.resolve({ name: 'Firefox', icon: null }));
+    const other: Sent[] = [];
+    t.answer({ sender: { send: (channel: string, ...args: unknown[]) => other.push({ channel, args }) } }, 'x');
+    for (const id of ['', 'x'.repeat(65), 42, null]) t.answer({ sender: t.contents }, id);
+    t.noWindow();
+    t.answer({ sender: t.contents }, 'y');
+    await settle();
+    expect(t.lookups()).toBe(0);
+    expect(t.sent).toEqual([]);
+    expect(other).toEqual([]);
+  });
+});
 
 describe('classifyNavigation', () => {
   it('allows the SPA to route within itself', () => {
@@ -126,6 +747,63 @@ describe('the preload contract', () => {
     expect(source).toContain(`'${FOLDER_PICKED_MESSAGE}'`);
   });
 
+  it('hard-codes the webview command channel, its page message and every command', () => {
+    expect(source).toContain(`'${WEB_COMMAND_CHANNEL}'`);
+    expect(source).toContain(`'${WEB_COMMAND_MESSAGE}'`);
+    expect(source).toContain(`window.postMessage({ type: WEB_COMMAND_MESSAGE, command }, '*')`);
+    for (const command of WEB_COMMANDS) expect(source).toContain(`value === '${command}'`);
+    expect(UI_WEB_COMMAND_MESSAGE).toBe(WEB_COMMAND_MESSAGE);
+    expect([...UI_WEB_COMMANDS]).toEqual([...WEB_COMMANDS]);
+  });
+
+  it('hard-codes the browser channels and page messages, and passes only a request id to MAIN', () => {
+    expect(source).toContain(`'${CONTROL_PANEL_BROWSER_REQUEST_CHANNEL}'`);
+    expect(source).toContain(`'${CONTROL_PANEL_BROWSER_CHANNEL}'`);
+    expect(source).toContain(`'${BROWSER_REQUEST_MESSAGE}'`);
+    expect(source).toContain(`'${BROWSER_MESSAGE}'`);
+    expect(source).toContain(`type === BROWSER_REQUEST_MESSAGE && isRequestId(message.requestId)`);
+    expect(source).toContain(`ipcRenderer.send(CONTROL_PANEL_BROWSER_REQUEST_CHANNEL, message.requestId)`);
+    expect(source).toContain(`if (!isRequestId(requestId) || !isBrowserName(name)) return;`);
+    expect(source).toContain(`const image = isIconUrl(icon) ? icon : null;`);
+    expect(source).toContain(`window.postMessage({ type: BROWSER_MESSAGE, requestId, name, icon: image }, '*')`);
+    expect(UI_BROWSER_REQUEST_MESSAGE).toBe(BROWSER_REQUEST_MESSAGE);
+    expect(UI_BROWSER_MESSAGE).toBe(BROWSER_MESSAGE);
+  });
+
+  it('hard-codes the peek channel and page message, and posts only an http or https link', () => {
+    expect(source).toContain(`'${WEB_PEEK_CHANNEL}'`);
+    expect(source).toContain(`'${WEB_PEEK_MESSAGE}'`);
+    expect(source).toContain(`if (!isWebUrl(url)) return;`);
+    expect(source).toContain(`return protocol === 'https:' || protocol === 'http:';`);
+    expect(source).toContain(`window.postMessage({ type: WEB_PEEK_MESSAGE, url }, '*')`);
+    expect(UI_WEB_PEEK_MESSAGE).toBe(WEB_PEEK_MESSAGE);
+  });
+
+  it('hard-codes the preview channels and page messages, and checks each value before it crosses', () => {
+    expect(source).toContain(`'${CONTROL_PANEL_PREVIEW_REQUEST_CHANNEL}'`);
+    expect(source).toContain(`'${CONTROL_PANEL_PREVIEW_CHANNEL}'`);
+    expect(source).toContain(`'${CONTROL_PANEL_PREVIEW_OPEN_CHANNEL}'`);
+    expect(source).toContain(`'${PREVIEW_REQUEST_MESSAGE}'`);
+    expect(source).toContain(`'${PREVIEW_MESSAGE}'`);
+    expect(source).toContain(`'${PREVIEW_OPEN_MESSAGE}'`);
+    expect(source).toContain(`isRequestId(message.requestId) &&`);
+    expect(source).toContain(`isPreviewKind(message.kind) &&`);
+    expect(source).toContain(`isPreviewCode(message.code)`);
+    expect(source).toContain(`return value === 'html' || value === 'svg';`);
+    expect(source).toContain(`const PREVIEW_MAX_LENGTH = 4 * 1024 * 1024;`);
+    expect(source).toContain(
+      `ipcRenderer.send(CONTROL_PANEL_PREVIEW_REQUEST_CHANNEL, message.requestId, message.kind, message.code)`,
+    );
+    expect(source).toContain(`type === PREVIEW_OPEN_MESSAGE && isPreviewId(message.previewId)`);
+    expect(source).toContain(`ipcRenderer.send(CONTROL_PANEL_PREVIEW_OPEN_CHANNEL, message.previewId)`);
+    expect(source).toContain(`const address = isPreviewUrl(url) ? url : null;`);
+    expect(source).toContain(`return typeof value === 'string' && value.startsWith('preview://');`);
+    expect(source).toContain(`window.postMessage({ type: PREVIEW_MESSAGE, requestId, url: address }, '*')`);
+    expect(UI_PREVIEW_REQUEST_MESSAGE).toBe(PREVIEW_REQUEST_MESSAGE);
+    expect(UI_PREVIEW_MESSAGE).toBe(PREVIEW_MESSAGE);
+    expect(UI_PREVIEW_OPEN_MESSAGE).toBe(PREVIEW_OPEN_MESSAGE);
+  });
+
   it('passes only the request id and a fixed purpose word of a folder request to MAIN', () => {
     expect(source).toContain(`ipcRenderer.send(CONTROL_PANEL_PICK_FOLDER_CHANNEL, message.requestId, message.purpose)`);
     expect(source).toContain(
@@ -137,10 +815,10 @@ describe('the preload contract', () => {
 
   /*
    * No page message can stop or restart the Control Panel: only MAIN's broker
-   * judges whether it is alive. The preload forwards exactly two page requests,
-   * and neither carries that power.
+   * judges whether it is alive. The preload forwards exactly five page requests,
+   * and none carries that power.
    */
-  it('forwards only the port request and the folder request to MAIN', () => {
+  it('forwards only the port, folder, browser and two preview requests to MAIN', () => {
     const sends: string[] = [];
     let at = source.indexOf('ipcRenderer.send(');
     while (at >= 0) {
@@ -150,7 +828,13 @@ describe('the preload contract', () => {
       sends.push(source.slice(start, end));
       at = source.indexOf('ipcRenderer.send(', end);
     }
-    expect(sends).toEqual(['CONTROL_PANEL_READY_CHANNEL', 'CONTROL_PANEL_PICK_FOLDER_CHANNEL']);
+    expect(sends).toEqual([
+      'CONTROL_PANEL_READY_CHANNEL',
+      'CONTROL_PANEL_PICK_FOLDER_CHANNEL',
+      'CONTROL_PANEL_BROWSER_REQUEST_CHANNEL',
+      'CONTROL_PANEL_PREVIEW_REQUEST_CHANNEL',
+      'CONTROL_PANEL_PREVIEW_OPEN_CHANNEL',
+    ]);
   });
 });
 

@@ -59,7 +59,7 @@ import { electronBrokerDeps } from './control-panel-child.js';
 import { createLaunchVisibility } from './launch-visibility.js';
 import { viewMenuTemplate } from './menu-policy.js';
 import { resolveAppPaths, type AppPaths } from './paths.js';
-import { installAppProtocol, registerAppScheme } from './protocol.js';
+import { installAppProtocol, registerSchemes } from './protocol.js';
 import { createQuitHandler } from './quit.js';
 import {
   DEFAULT_SETTINGS,
@@ -184,7 +184,7 @@ if (process.platform === 'win32' && !isWindowsStoreRuntime()) {
  * so getting this order wrong produces an `app://` that resolves but has no
  * origin semantics — absolute asset paths break and the SPA renders blank.
  */
-registerAppScheme();
+registerSchemes();
 
 /**
  * A second launch must not start a second supervisor. Two of them fight over the

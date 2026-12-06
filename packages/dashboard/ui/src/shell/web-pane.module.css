@@ -1,0 +1,492 @@
+/* The shell's third column. Its width is the pane's width times how far it has come in; the divider hangs over its
+   left edge. */
+.pane {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  grid-column: 3;
+  grid-row: 2;
+}
+
+.clip {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+
+/* The pane at its own width, held on the right edge, so the column opens over it instead of squeezing it. */
+.surface {
+  position: absolute;
+  inset: 0 0 0 auto;
+  display: flex;
+  box-sizing: border-box;
+  flex-direction: column;
+  border-left: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.pane[data-away] .surface {
+  visibility: hidden;
+}
+
+/* Row 1: the tabs, New tab and Hide. */
+.strip {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1-5) var(--space-2);
+  border-bottom: 1px solid var(--border);
+}
+
+/* The list owns the stacking context, so the gliding indicator passes under every tab. */
+.tabs {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 2px;
+  isolation: isolate;
+}
+
+.tabSlot {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: center;
+  border-radius: var(--radius-control);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .tabSlot:not([data-active]):hover {
+    background: var(--row-hover);
+  }
+}
+
+.indicator {
+  position: absolute;
+  z-index: -1;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  pointer-events: none;
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-resting);
+}
+
+.tab {
+  display: flex;
+  min-width: 0;
+  height: var(--control-height-sm);
+  flex: 1 1 auto;
+  align-items: baseline;
+  gap: var(--space-1-5);
+  padding: 0 var(--space-6) 0 var(--space-2);
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--text-sm);
+  line-height: var(--control-height-sm);
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: color var(--duration-fast) var(--ease-standard);
+}
+
+.tabSlot[data-active] .tab,
+.tab:active {
+  color: var(--foreground);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .tab:hover {
+    color: var(--foreground);
+  }
+}
+
+.tab:focus-visible {
+  --focus-outline-offset: -2px;
+}
+
+.tabIcon {
+  display: inline-flex;
+  flex: none;
+  align-self: center;
+}
+
+.tabTitle {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A server's state on the title's baseline, raised to the middle of the cap height. */
+.dot {
+  --dot-size: 6px;
+  width: var(--dot-size);
+  height: var(--dot-size);
+  flex: none;
+  border-radius: 50%;
+  background: var(--success);
+  translate: 0 calc(var(--dot-size) / 2 - 0.5cap);
+}
+
+.dot[data-tone='danger'] {
+  background: var(--danger);
+}
+
+/* Over the tab's right end: shown on the tab in front, and on any tab under the pointer. */
+.tabClose {
+  position: absolute;
+  right: var(--space-1);
+  display: inline-grid;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  place-items: center;
+  border: 0;
+  border-radius: var(--radius-mark);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity var(--duration-fast) var(--ease-standard),
+    background-color var(--duration-fast) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .tabClose:hover {
+    background: var(--row-hover);
+    color: var(--foreground);
+  }
+}
+
+.tabClose:active {
+  background: var(--row-active);
+}
+
+.tabSlot[data-active] .tabClose,
+.tabClose:focus-visible {
+  opacity: 1;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .tabSlot:hover .tabClose {
+    opacity: 1;
+  }
+}
+
+.body {
+  position: relative;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+/* Over the pages while the divider moves: a page under the pointer would take its events. */
+.shield {
+  position: absolute;
+  z-index: 2;
+  inset: 0;
+  cursor: col-resize;
+}
+
+/* Every tab's page stays mounted; the ones behind are hidden and out of reach, never taken out of layout. */
+.tabPage {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.tabPage[data-active] {
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.pageRoot {
+  display: flex;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+}
+
+/* Row 2: the tab's own tools. */
+.toolbar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1-5) var(--space-2);
+  border-bottom: 1px solid var(--border);
+  container-type: inline-size;
+}
+
+.address {
+  display: flex;
+  min-width: 0;
+  min-height: var(--control-height-sm);
+  box-sizing: border-box;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: var(--space-2);
+  margin-inline: var(--space-1);
+  padding-inline: var(--space-3);
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--text-sm);
+  text-align: left;
+  transition:
+    color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+
+button.address {
+  cursor: text;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  button.address:hover {
+    border-color: var(--border);
+    color: var(--foreground);
+  }
+}
+
+.addressIcon {
+  flex: none;
+}
+
+.addressText {
+  min-width: 0;
+}
+
+.addressInput {
+  min-width: 0;
+  min-height: var(--control-height-sm);
+  box-sizing: border-box;
+  flex: 1 1 auto;
+  margin-inline: var(--space-1);
+  padding-inline: var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--foreground);
+  font: inherit;
+  font-size: var(--text-sm);
+  outline: none;
+  transition: border-color var(--duration-fast) var(--ease-standard);
+}
+
+.addressInput:focus-visible {
+  border-color: var(--foreground);
+}
+
+.addressInput[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+
+.addressError {
+  margin: 0;
+  padding: var(--space-1-5) var(--space-4);
+  border-bottom: 1px solid var(--border);
+  color: var(--danger);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+}
+
+.appIcon {
+  display: block;
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+/* A narrow pane keeps the browser's icon and drops its name; the button's own name stays. */
+@container (max-width: 30rem) {
+  .browserName {
+    display: none;
+  }
+}
+
+/* A line that folds open under the toolbar: find, the address error, the one-time Peek notice. */
+.foldWrap {
+  display: grid;
+  flex: 0 0 auto;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows var(--duration-standard) var(--ease-standard);
+}
+
+.foldWrap[data-open] {
+  grid-template-rows: 1fr;
+}
+
+.foldInner {
+  min-height: 0;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.foldWrap[data-open] .foldInner {
+  opacity: 1;
+}
+
+.peekNotice {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2) var(--space-1) var(--space-4);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-muted);
+}
+
+.peekText {
+  min-width: 0;
+  flex: 1 1 auto;
+  margin: 0;
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+}
+
+.peekHint {
+  color: var(--text-secondary);
+}
+
+.find {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1-5) var(--space-2) var(--space-1-5) var(--space-3);
+  border-bottom: 1px solid var(--border);
+}
+
+.findField {
+  flex: 0 1 18rem;
+}
+
+.count {
+  min-width: 6.5em;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.notice {
+  flex: 0 0 auto;
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border);
+}
+
+.stage {
+  position: relative;
+  display: flex;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+}
+
+.page {
+  display: flex;
+  width: 100%;
+  min-height: 0;
+  flex: 1 1 auto;
+  border: 0;
+  background: var(--background);
+}
+
+.blank {
+  display: grid;
+  flex: 1 1 auto;
+  place-items: center;
+  padding: var(--space-6);
+}
+
+/* On the page's top edge while it loads: a band that sweeps across, or a still bar under reduced motion. */
+.bar {
+  position: absolute;
+  z-index: 1;
+  inset: 0 0 auto;
+  height: 2px;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.bar[data-loading] {
+  opacity: 1;
+}
+
+.bar::before {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 30%;
+  background: var(--accent);
+  content: '';
+}
+
+.failed {
+  position: absolute;
+  z-index: 2;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: var(--space-6);
+  background: var(--surface);
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-2);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .bar::before {
+    animation: sweep calc(var(--duration-considered) * 3) var(--ease-in-out) infinite;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tab,
+  .tabClose,
+  .address,
+  .addressInput,
+  .foldWrap,
+  .foldInner,
+  .bar {
+    transition: none;
+  }
+
+  .bar::before {
+    width: 100%;
+    opacity: 0.5;
+  }
+}
+
+@keyframes sweep {
+  from {
+    transform: translateX(-100%);
+  }
+
+  to {
+    transform: translateX(340%);
+  }
+}

@@ -1,0 +1,47 @@
+/* Adapted from the Arc item resizable-panels: an 8 px grab area centred on the pane's left edge, over a 1 px line. */
+.divider {
+  position: absolute;
+  z-index: 3;
+  inset: 0 auto 0 -4px;
+  width: 8px;
+  cursor: col-resize;
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* The line: 1 px of --border at rest, 2 px of --border-strong while hovered or dragged. */
+.divider::before {
+  position: absolute;
+  inset: 0 auto 0 4px;
+  width: 1px;
+  background: var(--border);
+  content: '';
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    width var(--duration-fast) var(--ease-standard),
+    left var(--duration-fast) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .divider:hover::before {
+    left: 3px;
+    width: 2px;
+    background: var(--border-strong);
+  }
+}
+
+.divider[data-active]::before {
+  left: 3px;
+  width: 2px;
+  background: var(--border-strong);
+}
+
+.divider:focus-visible {
+  --focus-outline-offset: -2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .divider::before {
+    transition: none;
+  }
+}
