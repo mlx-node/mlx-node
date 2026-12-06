@@ -2699,14 +2699,52 @@ fn same_owner_image_session_start_with_new_cache_salt_falls_back_cleanly_with_co
     assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 2);
 }
 
-/// Finding 3 regression: at full owner capacity (`LANES == 4`), BOTH a
-/// rejected invalid image `SessionStart` AND an unknown-owner `SessionContinue`
-/// fail cleanly while preserving the LRU victim's model row, KV block table,
-/// and scheduler owner records so the victim can continue normally afterwards.
+/// `owner`'s scheduler records, recurrent row and KV block table are still
+/// `seq`, `saved` and `tokens` after `what`.
+fn assert_victim_preserved(
+    driver: &MultimodalDriver,
+    owner: &str,
+    seq: u32,
+    saved: &[u32],
+    tokens: u32,
+    what: &str,
+) {
+    let state = &driver.state;
+    assert_eq!(state.owner_sequences.get(owner), Some(&seq), "{what}");
+    assert_eq!(
+        state.owner_states.get(owner).map(Vec::as_slice),
+        Some(saved),
+        "{what}"
+    );
+    assert!(
+        state.inner.rows.contains_key(&seq),
+        "{what} must preserve LRU victim's recurrent row"
+    );
+    assert_eq!(
+        state
+            .inner
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .block_table_for(seq)
+            .map(|t| t.num_tokens()),
+        Some(tokens),
+        "{what} must preserve LRU victim's KV block table"
+    );
+}
+
+/// Finding 3 regression: at full owner capacity (`LANES == 4`), a rejected
+/// invalid image `SessionStart`, an unknown-owner `SessionContinue`, and a
+/// 5th owner whose image passes fast header validation + grid planning in
+/// `run_media` but fails during lazy vision weight loading / pixel decoding
+/// in `prepare_media_suffix_embeddings` all fail cleanly while preserving
+/// the LRU victim's model row, KV block table, and scheduler owner records
+/// so the victim can continue normally afterwards.
 #[test]
 fn rejected_barrier_commands_at_full_capacity_preserve_lru_victim_session() {
     let _host = memory::scoped_fixture_host();
-    let (_dir, _mmproj, _cfg, inner) = build_multimodal_inner("barrier-reject-preserve", false);
+    let (_dir, mmproj_path, _cfg, inner) = build_multimodal_inner("barrier-reject-preserve", false);
     let mut driver = MultimodalDriver::new(inner);
 
     let text_cfg = ChatConfig {
@@ -2760,30 +2798,13 @@ fn rejected_barrier_commands_at_full_capacity_preserve_lru_victim_session() {
     );
     assert!(!driver.state.owner_sequences.contains_key("bad-img-5"));
     assert!(!driver.state.owner_states.contains_key("bad-img-5"));
-    assert_eq!(
-        driver.state.owner_sequences.get("parked-1"),
-        Some(&victim_seq)
-    );
-    assert_eq!(
-        driver.state.owner_states.get("parked-1"),
-        Some(&victim_saved_before)
-    );
-    assert!(
-        driver.state.inner.rows.contains_key(&victim_seq),
-        "rejected invalid image start must preserve LRU victim's recurrent row"
-    );
-    assert_eq!(
-        driver
-            .state
-            .inner
-            .decoder
-            .paged
-            .as_ref()
-            .unwrap()
-            .block_table_for(victim_seq)
-            .map(|t| t.num_tokens()),
-        Some(victim_tokens_before),
-        "rejected invalid image start must preserve LRU victim's KV block table"
+    assert_victim_preserved(
+        &driver,
+        "parked-1",
+        victim_seq,
+        &victim_saved_before,
+        victim_tokens_before,
+        "rejected invalid image start",
     );
 
     // 2. Rejected unknown-owner SessionContinue for a 5th owner must fail
@@ -2807,33 +2828,51 @@ fn rejected_barrier_commands_at_full_capacity_preserve_lru_victim_session() {
             .contains_key("unknown-continue-5")
     );
     assert!(!driver.state.owner_states.contains_key("unknown-continue-5"));
-    assert_eq!(
-        driver.state.owner_sequences.get("parked-1"),
-        Some(&victim_seq)
-    );
-    assert_eq!(
-        driver.state.owner_states.get("parked-1"),
-        Some(&victim_saved_before)
-    );
-    assert!(
-        driver.state.inner.rows.contains_key(&victim_seq),
-        "rejected unknown-owner continue must preserve LRU victim's recurrent row"
-    );
-    assert_eq!(
-        driver
-            .state
-            .inner
-            .decoder
-            .paged
-            .as_ref()
-            .unwrap()
-            .block_table_for(victim_seq)
-            .map(|t| t.num_tokens()),
-        Some(victim_tokens_before),
-        "rejected unknown-owner continue must preserve LRU victim's KV block table"
+    assert_victim_preserved(
+        &driver,
+        "parked-1",
+        victim_seq,
+        &victim_saved_before,
+        victim_tokens_before,
+        "rejected unknown-owner continue",
     );
 
-    // 3. Victim `parked-1` continues normally afterwards with live prefix reuse!
+    // 3. Remove the lazy `mmproj` file before a 5th owner arrives with a valid
+    // PNG: fast validation, header-only grid planning, and M-RoPE setup in
+    // `run_media` all succeed, then lazy `Vision::load` fails inside
+    // `prime_prefix_state -> prepare_media_suffix_embeddings` BEFORE eviction.
+    // The rejected commands above must not have loaded vision.
+    assert!(driver.state.inner.vision.encoder().is_none());
+    // Truncate before unlinking so any cached file descriptor inside `Store`
+    // also hits EOF when fallback lazy `Vision::load` tries to read weights.
+    fs::write(&mmproj_path, b"").unwrap();
+    fs::remove_file(&mmproj_path).unwrap();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let err = driver
+        .session_start(
+            "bad-vision-5",
+            vec![image_user_message(&red_png, "describe".into())],
+            text_cfg.clone(),
+        )
+        .unwrap_err();
+    assert!(
+        !err.reason.is_empty(),
+        "missing mmproj must fail during deferred Vision::load in prime_prefix_state"
+    );
+    assert!(driver.state.inner.vision.encoder().is_none());
+    assert!(!driver.state.owner_sequences.contains_key("bad-vision-5"));
+    assert!(!driver.state.owner_states.contains_key("bad-vision-5"));
+    assert_eq!(driver.state.owner_sequences.len(), super::LANES);
+    assert_victim_preserved(
+        &driver,
+        "parked-1",
+        victim_seq,
+        &victim_saved_before,
+        victim_tokens_before,
+        "deferred vision failure",
+    );
+
+    // 4. Victim `parked-1` continues normally afterwards with live prefix reuse!
     let victim_turn2 = driver
         .session_continue(
             "parked-1",
@@ -2963,119 +3002,6 @@ fn changed_cache_salt_on_image_session_continue_never_drops_vision() {
         "refused prime_prefix_state must not silently reset the live image row"
     );
     assert_eq!(driver.state.inner.decoder.media_digests, saved_digests);
-}
-
-/// Round 2 Finding 2 regression: at full owner capacity (`LANES == 4`), a 5th
-/// owner whose image passes fast header validation + grid planning in
-/// `run_media` but fails during lazy vision weight loading / pixel decoding in
-/// `prepare_media_suffix_embeddings` must fail cleanly WITHOUT evicting the
-/// LRU idle victim's row, KV block table, or scheduler owner records.
-#[test]
-fn deferred_vision_load_failure_at_full_capacity_preserves_lru_victim() {
-    let _host = memory::scoped_fixture_host();
-    let (_dir, mmproj_path, _cfg, inner) =
-        build_multimodal_inner("deferred-vision-fail-preserve", false);
-    let mut driver = MultimodalDriver::new(inner);
-
-    let text_cfg = ChatConfig {
-        max_new_tokens: Some(2),
-        temperature: Some(0.0),
-        reuse_cache: Some(true),
-        ..Default::default()
-    };
-    let mut victim_turn1_text = String::new();
-    for i in 1..=super::LANES {
-        let res = driver
-            .session_start(
-                &format!("parked-{i}"),
-                vec![text_message("user", format!("describe t{}", 10 + i))],
-                text_cfg.clone(),
-            )
-            .unwrap();
-        if i == 1 {
-            victim_turn1_text = res.text;
-        }
-    }
-    assert_eq!(driver.state.inner.rows.len(), super::LANES);
-    assert!(driver.state.inner.vision.encoder().is_none());
-    let victim_seq = driver.state.owner_sequences["parked-1"];
-    let victim_saved_before = driver.state.owner_states["parked-1"].clone();
-    let victim_tokens_before = driver
-        .state
-        .inner
-        .decoder
-        .paged
-        .as_ref()
-        .unwrap()
-        .block_table_for(victim_seq)
-        .expect("victim KV block table must exist")
-        .num_tokens();
-
-    // Remove the lazy `mmproj` file before the 5th owner arrives with a valid
-    // PNG: fast validation, header-only grid planning, and M-RoPE setup in
-    // `run_media` all succeed, then lazy `Vision::load` fails inside
-    // `prime_prefix_state -> prepare_media_suffix_embeddings` BEFORE eviction.
-    // Truncate before unlinking so any cached file descriptor inside `Store`
-    // also hits EOF when fallback lazy `Vision::load` tries to read weights.
-    fs::write(&mmproj_path, b"").unwrap();
-    fs::remove_file(&mmproj_path).unwrap();
-    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
-
-    let err = driver
-        .session_start(
-            "bad-vision-5",
-            vec![image_user_message(&red_png, "describe".into())],
-            text_cfg.clone(),
-        )
-        .unwrap_err();
-    assert!(
-        !err.reason.is_empty(),
-        "missing mmproj must fail during deferred Vision::load in prime_prefix_state"
-    );
-    assert!(driver.state.inner.vision.encoder().is_none());
-    assert!(!driver.state.owner_sequences.contains_key("bad-vision-5"));
-    assert!(!driver.state.owner_states.contains_key("bad-vision-5"));
-    assert_eq!(driver.state.owner_sequences.len(), super::LANES);
-    assert_eq!(
-        driver.state.owner_sequences.get("parked-1"),
-        Some(&victim_seq)
-    );
-    assert_eq!(
-        driver.state.owner_states.get("parked-1"),
-        Some(&victim_saved_before)
-    );
-    assert!(
-        driver.state.inner.rows.contains_key(&victim_seq),
-        "deferred vision failure must preserve LRU victim's recurrent row"
-    );
-    assert_eq!(
-        driver
-            .state
-            .inner
-            .decoder
-            .paged
-            .as_ref()
-            .unwrap()
-            .block_table_for(victim_seq)
-            .map(|t| t.num_tokens()),
-        Some(victim_tokens_before),
-        "deferred vision failure must preserve LRU victim's KV block table"
-    );
-
-    // LRU victim `parked-1` continues normally with full live KV reuse.
-    let victim_turn2 = driver
-        .session_continue(
-            "parked-1",
-            vec![
-                text_message("user", "describe t11".into()),
-                text_message("assistant", victim_turn1_text),
-                text_message("user", "followup".into()),
-            ],
-            text_cfg,
-        )
-        .expect("preserved LRU victim must continue normally after deferred vision failure");
-    assert_eq!(victim_turn2.cached_tokens, victim_saved_before.len() as u32);
-    assert!(victim_turn2.num_tokens > 0);
 }
 
 /// Round 2 Finding 3 regression: when 4 idle owners occupy all `LANES` slots
@@ -3606,30 +3532,13 @@ fn failed_ssd_image_restore_and_missing_mmproj_preserves_lru_victim_at_full_capa
     assert!(!driver.state.owner_sequences.contains_key("img-5"));
     assert!(!driver.state.owner_states.contains_key("img-5"));
     assert_eq!(driver.state.owner_sequences.len(), super::LANES);
-    assert_eq!(
-        driver.state.owner_sequences.get("parked-1"),
-        Some(&victim_seq)
-    );
-    assert_eq!(
-        driver.state.owner_states.get("parked-1"),
-        Some(&victim_saved_before)
-    );
-    assert!(
-        driver.state.inner.rows.contains_key(&victim_seq),
-        "failed SSD restore + missing mmproj must preserve LRU victim's recurrent row"
-    );
-    assert_eq!(
-        driver
-            .state
-            .inner
-            .decoder
-            .paged
-            .as_ref()
-            .unwrap()
-            .block_table_for(victim_seq)
-            .map(|t| t.num_tokens()),
-        Some(victim_tokens_before),
-        "failed SSD restore + missing mmproj must preserve LRU victim's KV block table"
+    assert_victim_preserved(
+        &driver,
+        "parked-1",
+        victim_seq,
+        &victim_saved_before,
+        victim_tokens_before,
+        "failed SSD restore + missing mmproj",
     );
 
     // LRU victim `parked-1` continues with full live KV reuse.
@@ -7808,258 +7717,6 @@ fn queued_image_digests_computed_once_across_waiting_passes_at_full_lanes() {
     }
 }
 
-/// Codex R3 F4 regression: when Turn 1 published only a partial-image RAM
-/// checkpoint splitting Image 0 (`cell.media_prompt_len == entry.depth()`) and
-/// `vision.cache` is later evicted, an exact-digest Turn 2 queued behind 4/4
-/// full scheduled lanes must immediately report `phase == "slot"` and
-/// `slot_reason == Some("exclusive")` (never masked as plain `None`) because
-/// resuming past the split image already requires exclusive ViT replay.
-#[test]
-fn partial_image_split_checkpoint_without_vision_cache_reports_exclusive_at_full_lanes() {
-    use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
-
-    let _host = memory::scoped_fixture_host();
-    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
-    let cfg = ChatConfig {
-        max_new_tokens: Some(4),
-        temperature: Some(0.0),
-        reuse_cache: Some(true),
-        ..Default::default()
-    };
-    let text_cfg = ChatConfig {
-        max_new_tokens: Some(20),
-        temperature: Some(0.0),
-        reuse_cache: Some(true),
-        ..Default::default()
-    };
-    // Image run [12..76), prompt_len = 79 -> only partial checkpoint (64, 64).
-    let turn1_text = "describe t8 t9 t10 t11 t12 t13 t14 t15 t16".to_string();
-    let make_turn1 = || vec![image_user_message(&red_png, turn1_text.clone())];
-
-    let (_dir, _, _, inner) = build_multimodal_inner("r3-f4-split-no-vcache", true);
-    let mut driver = MultimodalDriver::new(inner);
-    let t1_done = driver
-        .session_start("r3f4-seed", make_turn1(), cfg.clone())
-        .unwrap();
-    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
-    let t1_cells: Vec<(usize, usize)> = driver
-        .state
-        .inner
-        .prefix_states
-        .store
-        .entries()
-        .filter_map(|e| {
-            let cell = e.ram()?;
-            cell.is_media()
-                .then_some((e.depth(), cell.media_prompt_len))
-        })
-        .collect();
-    assert_eq!(
-        t1_cells,
-        vec![(64, 64)],
-        "Turn 1 must publish only a partial-image cell splitting Image 0 at row 64"
-    );
-
-    // Release Turn 1 owner and evict `vision.cache` (encoder can reload on exclusive replay).
-    driver.release_owner("r3f4-seed");
-    driver.state.inner.vision.drop_encoder_and_cache_for_test();
-
-    // Direct check: exact-digest match on a split checkpoint without vision.cache
-    // must NOT pass `may_admit_cached_media`.
-    let (_, red_digests) = mlx_core::engine::cache::compute_image_cache_keys(&[red_png.as_slice()]);
-    assert!(
-        !driver
-            .state
-            .inner
-            .may_admit_cached_media(None, false, 0, &red_digests),
-        "split partial-image checkpoint without vision.cache must fail may_admit_cached_media"
-    );
-
-    // Occupy all 4/4 scheduled lanes with active text turns.
-    let lane_prompts = [
-        "t10 t11 t12 t13",
-        "t14 t15 t16 t17",
-        "t18 t19 t20 t21",
-        "t22 t23 t24 t25",
-    ];
-    let mut lanes: Vec<StreamCapture> = lane_prompts
-        .iter()
-        .enumerate()
-        .map(|(i, prompt)| {
-            driver.enqueue_stream_start(
-                &format!("r3f4-lane-{i}"),
-                vec![text_message("user", (*prompt).to_string())],
-                text_cfg.clone(),
-            )
-        })
-        .collect();
-    for _ in 0..8 {
-        let _ = driver.state.drive(&mut driver.receiver);
-        if driver.state.running_len_for_test() == super::LANES {
-            break;
-        }
-    }
-    assert_eq!(driver.state.running_len_for_test(), super::LANES);
-
-    // Enqueue Turn 2 with the same `red_png`.
-    let turn2_msgs = vec![
-        image_user_message(&red_png, turn1_text),
-        text_message("assistant", t1_done.text),
-        text_message("user", "followup t20 t21 t22".into()),
-    ];
-    let mut turn2 = driver.enqueue_stream_start("r3f4-turn2", turn2_msgs, cfg);
-    assert!(matches!(
-        driver.state.drive(&mut driver.receiver),
-        mlx_core::model_thread::LoopControl::Continue
-    ));
-    assert_eq!(driver.state.running_len_for_test(), super::LANES);
-    let snap = turn2.progress.snapshot();
-    assert_eq!(
-        snap.phase, "slot",
-        "split partial-image turn without vision.cache at 4/4 lanes must report phase == slot: {snap:?}"
-    );
-    assert_eq!(
-        snap.slot_reason.as_deref(),
-        Some("exclusive"),
-        "split partial-image turn without vision.cache at 4/4 lanes must IMMEDIATELY report slot_reason == Some(\"exclusive\"): {snap:?}"
-    );
-
-    let mut all: Vec<&mut StreamCapture> = lanes.iter_mut().collect();
-    all.push(&mut turn2);
-    driver.drive_streams(&mut all);
-    assert_eq!(turn2.done().cached_tokens, Some(64));
-    assert_eq!(
-        driver.state.inner.vision.encoder_forward_calls(),
-        2,
-        "exclusive replay after vision.cache eviction must re-run ViT once"
-    );
-}
-
-/// Codex R4 F3 regression: when an image ends EXACTLY at a 32-token block
-/// boundary (`last_image_end == entry.depth() == 96`, `media_splits_image ==
-/// false`) and Turn 1 publishes ONLY that block-aligned RAM checkpoint,
-/// clearing `vision.cache` MUST NOT falsely treat the checkpoint as split.
-/// `may_admit_cached_media` stays `true`, and a fresh-owner Turn 2 runs
-/// concurrently with a text peer on the shared scheduler (`max_batch_occupancy
-/// >= 2`, zero `slot_reason == Some("exclusive")`, zero ViT forward calls).
-#[test]
-fn block_aligned_image_end_checkpoint_without_vision_cache_runs_concurrently() {
-    use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
-
-    let _host = memory::scoped_fixture_host();
-    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
-    let cfg = ChatConfig {
-        max_new_tokens: Some(12),
-        temperature: Some(0.0),
-        reuse_cache: Some(true),
-        ..Default::default()
-    };
-    // `<|im_start|> user` (2) + `"describe"` (1) + `t8..=t36` (29) = 32 tokens
-    // before the 64-token image -> image run `[32..96)`, `last_image_end = 96`!
-    // Following assistant + user text brings `p1` to 114 (`96 < p1 < 128`,
-    // `p1 - 96 >= 8`), publishing ONLY the block-aligned media cell at row 96.
-    let prefix_30: String = std::iter::once("describe".to_string())
-        .chain((8..=36).map(|i| format!("t{i}")))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let make_turn1 = || {
-        vec![
-            image_user_message(&red_png, prefix_30.clone()),
-            text_message("assistant", "t40 t41 t42 t43 t44 t45".into()),
-            text_message("user", "t46 t47 t48".into()),
-        ]
-    };
-
-    let (_dir, _, _, inner) = build_multimodal_inner("r4-f3-block-aligned-image-end", true);
-    let mut driver = MultimodalDriver::new(inner);
-    driver.disable_decode_share();
-
-    let t1_done = driver
-        .session_start("r4f3-seed", make_turn1(), cfg.clone())
-        .unwrap();
-    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
-
-    let t1_cells: Vec<(usize, usize, bool)> = driver
-        .state
-        .inner
-        .prefix_states
-        .store
-        .entries()
-        .filter_map(|e| {
-            let cell = e.ram()?;
-            cell.is_media()
-                .then_some((e.depth(), cell.media_prompt_len, cell.media_splits_image))
-        })
-        .collect();
-    assert_eq!(
-        t1_cells,
-        vec![(96, 96, false)],
-        "Turn 1 must publish ONLY the exact block-aligned media checkpoint (depth=96, media_prompt_len=96, media_splits_image=false)"
-    );
-
-    // Release Turn 1 owner and drop BOTH ViT encoder AND `vision.cache`!
-    driver.release_owner("r4f3-seed");
-    driver.state.inner.vision.drop_encoder_and_cache_for_test();
-    assert!(driver.state.inner.vision.encoder().is_none());
-
-    // Direct checks: exact match AND 2-image prefix match must recognize that
-    // row 96 ends cleanly (`media_splits_image == false`) without needing
-    // `red_png` in `vision.cache`.
-    let (_, red_digests) = mlx_core::engine::cache::compute_image_cache_keys(&[red_png.as_slice()]);
-    assert!(
-        driver
-            .state
-            .inner
-            .may_admit_cached_media(None, false, 0, &red_digests),
-        "block-aligned non-split media checkpoint must pass may_admit_cached_media even after vision.cache eviction"
-    );
-    let red_words = super::media::digest_words(&red_digests).unwrap();
-    let two_digests = vec![red_words[0], [9, 8, 7, 6]];
-    assert!(
-        driver
-            .state
-            .inner
-            .prefix_states
-            .has_matching_media_ram(&two_digests, 0, |idx| idx == 1),
-        "2-image prefix match after block-aligned non-split Image 0 must only require Image 1 in vision.cache"
-    );
-
-    // Launch fresh-owner Turn 2 concurrently with an unrelated text peer.
-    let mut turn2_msgs = make_turn1();
-    turn2_msgs.push(text_message("assistant", t1_done.text));
-    turn2_msgs.push(text_message("user", "followup t50 t51 t52".into()));
-    let mut turn2 = driver.enqueue_stream_start("r4f3-turn2", turn2_msgs, cfg.clone());
-    let mut text_peer = driver.enqueue_stream_start(
-        "r4f3-text",
-        vec![text_message("user", "t10 t11 t12 t13".into())],
-        cfg,
-    );
-    let peak_running = driver.drive_streams(&mut [&mut turn2, &mut text_peer]);
-
-    assert!(
-        driver.state.max_batch_occupancy_for_test() >= 2 && peak_running >= 2,
-        "block-aligned cached-image Turn 2 must run concurrently with text peer after vision.cache eviction (max_batch_occupancy={}, peak_running={})",
-        driver.state.max_batch_occupancy_for_test(),
-        peak_running
-    );
-    assert!(
-        turn2
-            .snaps
-            .iter()
-            .all(|s| s.slot_reason.as_deref() != Some("exclusive")),
-        "block-aligned cached-image Turn 2 must never wait on exclusive drain: {:?}",
-        turn2.snaps
-    );
-    assert_eq!(turn2.done().cached_tokens, Some(96));
-    assert!(text_peer.done().num_tokens.unwrap_or(0) > 0);
-    assert!(driver.state.inner.vision.encoder().is_none());
-    assert_eq!(
-        driver.state.inner.vision.encoder_forward_calls(),
-        1,
-        "block-aligned Turn 2 must execute with ZERO new ViT forward calls"
-    );
-}
-
 /// Codex R5 F1 regression: `may_admit_cached_media`, `cached_media_digest_limit`,
 /// and `has_matching_media_ram` must be strictly scoped by `cache_salt`.
 /// Caching an image under salt 1 must never match a live owner or RAM check for
@@ -8396,14 +8053,16 @@ fn plain_text_start_replacing_idle_image_owner_runs_concurrently_with_cached_ima
 /// preserve exact `media_splits_image` from `media_prefill.media_metadata_at`
 /// without bumping `FORMAT = 5`:
 /// - An exact block-aligned image-end checkpoint (`depth == last_image_end == 96`)
-///   promoted back from SSD must have `media_splits_image == false`, so even
-///   after dropping `vision.cache` again a fresh-owner follow-up runs
-///   concurrently with a text peer (`max_batch_occupancy >= 2`, zero
-///   `exclusive`, zero ViT forward calls).
-/// - A split-image checkpoint (`depth == 64 < last_image_end == 76`) promoted
-///   back from SSD must have `media_splits_image == true`, so after dropping
-///   `vision.cache` again at 4/4 full lanes a fresh-owner follow-up immediately
-///   reports `slot_reason == Some("exclusive")`.
+///   is published (and promoted back from SSD) with `media_splits_image ==
+///   false`, so a 2-image prefix match past it only needs Image 1 in
+///   `vision.cache`, and even after dropping `vision.cache` again a
+///   fresh-owner follow-up runs concurrently with a text peer
+///   (`max_batch_occupancy >= 2`, zero `exclusive`, zero ViT forward calls).
+/// - A split-image checkpoint (`depth == 64 < last_image_end == 76`) is
+///   published (and promoted back from SSD) with `media_splits_image ==
+///   true`, so after dropping `vision.cache` again at 4/4 full lanes a
+///   fresh-owner follow-up immediately reports `slot_reason ==
+///   Some("exclusive")` and its exclusive replay re-runs ViT once.
 #[test]
 fn ssd_restore_preserves_exact_media_splits_image_for_block_aligned_and_split_checkpoints() {
     use super::prefix_disk_tests::{Root, on_disk, settle};
@@ -8465,6 +8124,15 @@ fn ssd_restore_preserves_exact_media_splits_image_for_block_aligned_and_split_ch
             );
             entry.id()
         };
+        let red_words = super::media::digest_words(&red_digests).unwrap();
+        assert!(
+            driver.state.inner.prefix_states.has_matching_media_ram(
+                &[red_words[0], [9, 8, 7, 6]],
+                0,
+                |idx| idx == 1
+            ),
+            "2-image prefix match after block-aligned non-split Image 0 must only require Image 1 in vision.cache"
+        );
 
         // Drop RAM copy and `vision.cache` + encoder.
         driver.state.inner.prefix_states.release(entry_id);
@@ -8697,6 +8365,7 @@ fn ssd_restore_preserves_exact_media_splits_image_for_block_aligned_and_split_ch
             text_message("assistant", t1.text),
             text_message("user", "followup t20 t21 t22".into()),
         ];
+        let calls = driver.state.inner.vision.encoder_forward_calls();
         let mut turn3 = driver.enqueue_stream_start("split-followup", followup_msgs, cfg);
         assert!(matches!(
             driver.state.drive(&mut driver.receiver),
@@ -8718,6 +8387,11 @@ fn ssd_restore_preserves_exact_media_splits_image_for_block_aligned_and_split_ch
         all.push(&mut turn3);
         driver.drive_streams(&mut all);
         assert_eq!(turn3.done().cached_tokens, Some(64));
+        assert_eq!(
+            driver.state.inner.vision.encoder_forward_calls(),
+            calls + 1,
+            "exclusive replay after vision.cache eviction must re-run ViT once"
+        );
     }
 }
 

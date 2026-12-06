@@ -662,7 +662,14 @@ fn a_held_namespace_keeps_a_temporary_cache() {
 /// conversation into its namespace; a temporary one (switch off, or no
 /// identity) opens one temporary cache, writes nothing without memory
 /// demand and makes no namespace.
+/// What every host does (`persistPagedCache: { byDefault: true }`, written
+/// to `MLX_PERSIST_PAGED_CACHE` before any load) gives a GGUF Flash Next
+/// load with no option of its own ("env on") a persistent tier of automatic
+/// size that opens, never a silent temporary one: its namespace under the
+/// cache root, nothing in the temporary root. The cache root stands in for
+/// `~/.cache/mlx-node/prefix-cache`, which a test build never reads.
 /// Mutation: the plan's switch ignores `--max-cache-disk` → red.
+/// Mutation: the plan does not read the switch's environment value → red.
 #[test]
 fn the_switch_decides_the_tier() {
     let with = |cache_disk: Option<&str>, persist: Option<bool>, cache_dir: Option<&str>| {
@@ -703,6 +710,9 @@ fn the_switch_decides_the_tier() {
         let (tier, plan) = disk_plan("Qwen4Exp", options, env).unwrap();
         assert_eq!(plan, on, "{name}");
         assert_eq!(tier.persistent, persistent, "{name}");
+        if name == "env on" {
+            assert_eq!(tier.cache_disk, mlx_core::disk_tier::CacheDisk::Auto);
+        }
     }
     let error = disk_plan("Qwen4Exp", &with(None, None, Some("/x")), None)
         .err()
@@ -749,38 +759,6 @@ fn the_switch_decides_the_tier() {
     }
 }
 
-/// What every host does (`persistPagedCache: { byDefault: true }`, written
-/// to `MLX_PERSIST_PAGED_CACHE` before any load) gives a GGUF Flash Next
-/// load with no option of its own a persistent tier that opens, never a
-/// silent temporary one: its namespace under the cache root, nothing in the
-/// temporary root. The cache root stands in for
-/// `~/.cache/mlx-node/prefix-cache`, which a test build never reads.
-/// Mutation: the plan does not read the switch's environment value → red.
-#[test]
-fn a_host_load_keeps_its_states_on_disk() {
-    let (mut tier, on) = disk_plan("Qwen4Exp", &Qwen4ExpLoadOptions::default(), Some("1")).unwrap();
-    assert!(on);
-    assert!(tier.persistent);
-    assert_eq!(tier.cache_disk, mlx_core::disk_tier::CacheDisk::Auto);
-    // An automatic size is refused on a nearly full volume.
-    tier.cache_disk = mlx_core::disk_tier::CacheDisk::Bytes(1 << 30);
-    let _host = memory::scoped_fixture_host();
-    let root = Root::new();
-    tier.cache_dir = Some(root.cache.0.clone());
-    tier.temp_root = Some(root.tmp.0.clone());
-    let mut inner = reuse_inner();
-    open_tier_once(&mut inner, &tier, Some("fixture"), (8, 0));
-    assert!(disk(&inner).tier().persistent);
-    assert_eq!(count(&inner.telemetry.disk_enabled), 1);
-    assert_eq!(
-        root.namespace(),
-        root.cache
-            .0
-            .join(&fixture_fingerprint(&inner, "fixture").to_hex()[..32])
-    );
-    assert!(root.temp_is_empty());
-}
-
 /// The napi object outlives a dispose until V8 collects it: the closer
 /// handle it keeps does not hold the waiting states, the copies or the tier,
 /// and neither do the wakes, the load's or the writer's after a landing.
@@ -815,70 +793,12 @@ fn a_dispose_frees_what_the_closer_reaches() {
 /// Mutation: the drop closes the tier at once → red (the blocks are lost).
 #[test]
 fn dispose_keeps_what_the_writer_holds() {
-    use mlx_paged_attn::{
-        ColdCacheKey, ColdStateLabel, ColdStateLayout, ColdStateObject, MakeRoom,
-    };
     let _host = memory::scoped_fixture_host();
     let root = Root::new();
     let mut inner = on_disk_with(reuse_inner(), &root, "fixture", (64, 0));
     let manager = store(&inner);
-    let (entered, stalled) = std::sync::mpsc::channel::<()>();
-    let (release, released) = std::sync::mpsc::channel::<()>();
-    let released = std::sync::Mutex::new(Some(released));
-    manager.set_landing_wake(Some(Arc::new(move || {
-        let _ = entered.send(());
-        let released = released.lock().unwrap().take();
-        if let Some(released) = released {
-            let _ = released.recv_timeout(Duration::from_secs(20));
-        }
-    })));
-    let tokens: Vec<u32> = (0..16).collect();
-    let fingerprint = disk(&inner).tier().state_fingerprint;
-    let (done, _landed) = std::sync::mpsc::channel();
-    manager
-        .enqueue_state(
-            ColdStateObject {
-                key: ColdCacheKey::chain(
-                    ColdGroup::DFlash2State,
-                    fingerprint,
-                    None,
-                    &tokens,
-                    &[],
-                    0,
-                    0,
-                ),
-                fingerprint,
-                layout: ColdStateLayout {
-                    boundary_tokens: 16,
-                    spans: vec![96, 64],
-                    geometry: "gdn 1 3 14 2 4 3\n".to_string(),
-                },
-                label: ColdStateLabel {
-                    tokens,
-                    extra_keys: Vec::new(),
-                    salt: 0,
-                    last_used: 1,
-                    checkpoint: false,
-                },
-                payload: vec![7u8; 160],
-            },
-            MakeRoom::Evict,
-            done,
-        )
-        .unwrap();
-    stalled.recv_timeout(Duration::from_secs(20)).unwrap();
-    let a = prompt(100, 1);
-    turn(&mut inner, 1, &a);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while count(&inner.telemetry.owed) > 0 {
-        assert!(
-            Instant::now() < deadline,
-            "the copies never reached the writer"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let kv = keys_of(&inner, &a, ColdGroup::Kv, 3);
-    assert!(kv.iter().all(|key| !manager.contains(key)));
+    let release = stall_writer(&inner);
+    let kv = queued_behind_a_stall(&mut inner, &prompt(100, 1));
     let releaser = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(50));
         let _ = release.send(());
@@ -1384,6 +1304,18 @@ fn record_bits(cell: &prefix_state::Cell) -> RecordBits {
     (cell.grid, blocks, arrays)
 }
 
+fn clone_layers(cell: &prefix_state::Cell) -> Vec<prefix_state::LayerCell> {
+    cell.layers
+        .iter()
+        .map(|layer| prefix_state::LayerCell {
+            conv: layer.conv.clone(),
+            recurrent: layer.recurrent.clone(),
+            ple_conv: layer.ple_conv.clone(),
+            index_blocks: layer.index_blocks,
+        })
+        .collect()
+}
+
 /// Every state record is one fixed span: a state and a smaller one encoded
 /// one after the other into one buffer leave it as the smaller one in a
 /// fresh buffer, each decodes to its own arrays bit for bit, and a buffer
@@ -1407,16 +1339,7 @@ fn a_state_record_has_one_fixed_span() {
     assert!(draft.waiting.is_some());
     let smaller = prefix_state::Cell {
         grid: cell.grid,
-        layers: cell
-            .layers
-            .iter()
-            .map(|layer| prefix_state::LayerCell {
-                conv: layer.conv.clone(),
-                recurrent: layer.recurrent.clone(),
-                ple_conv: layer.ple_conv.clone(),
-                index_blocks: layer.index_blocks,
-            })
-            .collect(),
+        layers: clone_layers(cell),
         draft: Some(prefix_state::DraftCell {
             segments: Vec::new(),
             waiting: None,
@@ -1520,15 +1443,7 @@ fn a_state_is_durable_only_with_its_chain() {
     assert_eq!(files(&root, "dflash2_state").len(), 1);
     assert_eq!(count(&inner.telemetry.durable), 0);
     let crash = Root::new();
-    let namespace = root.namespace();
-    let copied = crash.cache.0.join(namespace.file_name().unwrap());
-    std::fs::create_dir_all(&copied).unwrap();
-    for entry in std::fs::read_dir(&namespace).unwrap().flatten() {
-        let name = entry.file_name();
-        if name.to_string_lossy().ends_with(".safetensors") {
-            std::fs::copy(entry.path(), copied.join(&name)).unwrap();
-        }
-    }
+    copy_namespace(&root, &crash);
     let b = fork(&a, 98, 110, 2);
     {
         let mut after = on_disk(reuse_inner(), &crash);
@@ -1542,10 +1457,13 @@ fn a_state_is_durable_only_with_its_chain() {
 }
 
 /// A written state keeps its copy while its chain can still land: with the
-/// copies held in the queue far past the give-up time, the state stays.
+/// copies held in the queue far past the give-up time, the state stays. A
+/// chain that can no longer land drops its state: with the queued copies
+/// gone the state goes after the give-up time, and nothing stays owed.
 /// Mutation: the give-up clock ignores the queued copies → red.
+/// Mutation: an owed chain is never given up → red.
 #[test]
-fn a_state_keeps_its_copy_while_its_chain_is_queued() {
+fn a_state_keeps_its_copy_while_its_chain_is_queued_and_drops_it_once_it_cannot_land() {
     let _host = memory::scoped_fixture_host();
     let root = Root::new();
     let mut inner = on_disk(reuse_inner(), &root);
@@ -1560,23 +1478,6 @@ fn a_state_keeps_its_copy_while_its_chain_is_queued() {
     assert_eq!(files(&root, "dflash2_state").len(), 1);
     assert_eq!(count(&inner.telemetry.refused), 0);
     assert!(entry_at(&inner, 96).disk().is_some());
-    disk(&inner).hold(false);
-}
-
-/// A chain that can no longer land drops its state: with the queued copies
-/// gone the state goes after the give-up time, and nothing stays owed.
-/// Mutation: an owed chain is never given up → red.
-#[test]
-fn a_chain_that_cannot_land_drops_its_state() {
-    let _host = memory::scoped_fixture_host();
-    let root = Root::new();
-    let mut inner = on_disk(reuse_inner(), &root);
-    disk_mut(&mut inner).delay = Duration::ZERO;
-    disk_mut(&mut inner).give_up = Duration::from_millis(50);
-    disk(&inner).hold(true);
-    turn(&mut inner, 1, &prompt(100, 1));
-    finish(&mut inner);
-    drive(&mut inner, |inner| !disk(inner).landed_states.is_empty());
     disk(&inner).discard_queue();
     std::thread::sleep(Duration::from_millis(100));
     drive(&mut inner, |inner| disk(inner).owed_states() == 0);
@@ -2251,16 +2152,7 @@ fn media_cell_format_v4_round_trip_and_header_validation() {
     ];
     let media_cell = prefix_state::Cell {
         grid: text_cell.grid,
-        layers: text_cell
-            .layers
-            .iter()
-            .map(|layer| prefix_state::LayerCell {
-                conv: layer.conv.clone(),
-                recurrent: layer.recurrent.clone(),
-                ple_conv: layer.ple_conv.clone(),
-                index_blocks: layer.index_blocks,
-            })
-            .collect(),
+        layers: clone_layers(text_cell),
         draft: None,
         is_media: true,
         rope_delta: -42,
@@ -2307,16 +2199,7 @@ fn media_cell_format_v4_round_trip_and_header_validation() {
     // Media cell with a draft payload must refuse to encode.
     let bad_media = prefix_state::Cell {
         grid: text_cell.grid,
-        layers: text_cell
-            .layers
-            .iter()
-            .map(|layer| prefix_state::LayerCell {
-                conv: layer.conv.clone(),
-                recurrent: layer.recurrent.clone(),
-                ple_conv: layer.ple_conv.clone(),
-                index_blocks: layer.index_blocks,
-            })
-            .collect(),
+        layers: clone_layers(text_cell),
         draft: text_cell.draft.clone(),
         is_media: true,
         rope_delta: -42,
@@ -2357,17 +2240,6 @@ fn durable_text_state_is_evicted_from_ram_before_non_durable_image_state() {
         inner.prefix_states.store.remove(id);
     }
 
-    let clone_layers = |cell: &prefix_state::Cell| -> Vec<prefix_state::LayerCell> {
-        cell.layers
-            .iter()
-            .map(|layer| prefix_state::LayerCell {
-                conv: layer.conv.clone(),
-                recurrent: layer.recurrent.clone(),
-                ple_conv: layer.ple_conv.clone(),
-                index_blocks: layer.index_blocks,
-            })
-            .collect()
-    };
     let (grid, media_layers, text2_layers, text2_draft) = {
         let cell = inner
             .prefix_states
@@ -2873,6 +2745,32 @@ fn structural_prefix_anchors_persist_across_restart_and_superseding() {
     }
 }
 
+/// Primes and prefills `tokens` on `seq` and captures its Design B decode
+/// checkpoint: the id of the depth-32 checkpoint entry over `tokens`.
+fn design_b_checkpoint(
+    inner: &mut Inner,
+    seq: u32,
+    tokens: &[u32],
+) -> mlx_core::disk_tier::store::EntryId {
+    inner.activate_paged_seq(seq).unwrap();
+    let prefix = inner.prime_prefix_state(tokens, true, 32, &[], 0).unwrap();
+    let _ = inner
+        .paged_prefill(
+            tokens,
+            &prefix,
+            mlx_core::stream::Stream::default(mlx_core::stream::DeviceType::Gpu),
+        )
+        .unwrap();
+    inner.maybe_capture_bf16_decode_checkpoint(seq);
+    inner
+        .prefix_states
+        .store
+        .entries()
+        .find(|e| e.depth() == 32 && e.checkpoint() && e.tokens() == tokens)
+        .expect("a rolling Design B checkpoint at depth 32")
+        .id()
+}
+
 /// Fix 1 regression: `HybridStateStore::push_entry` trims trailing empty
 /// per-block extra keys so Design B BF16 text entries store `extra_keys == &[]`.
 /// `promote_bf16_decode_checkpoint_on_close` must re-pad `extra_keys` to
@@ -2893,32 +2791,18 @@ fn design_b_bf16_decode_checkpoint_promotes_and_lands_ssd_intact_despite_trimmed
     {
         let mut inner = on_disk(super::lanes::direct_inner(), &root);
         assert!(inner.design_b_bf16_enabled());
-        inner.activate_paged_seq(1).unwrap();
-        let prefix = inner.prime_prefix_state(&tokens, true, 32, &[], 0).unwrap();
-        let _ = inner
-            .paged_prefill(
-                &tokens,
-                &prefix,
-                mlx_core::stream::Stream::default(mlx_core::stream::DeviceType::Gpu),
-            )
-            .unwrap();
+        let cp_id = design_b_checkpoint(&mut inner, 1, &tokens);
         assert_eq!(inner.decoder.history.len(), 32);
-
-        // Capture a Design B rolling decode checkpoint at depth 32.
-        inner.maybe_capture_bf16_decode_checkpoint(1);
-        let cp_id = {
-            let entry = inner
+        assert!(
+            inner
                 .prefix_states
                 .store
-                .entries()
-                .find(|e| e.depth() == 32 && e.checkpoint())
-                .expect("rolling Design B checkpoint at depth 32 must be stored");
-            assert!(
-                entry.extra_keys().is_empty(),
-                "HybridStateStore::push_entry trims all-empty BF16 extra_keys to &[]"
-            );
-            entry.id()
-        };
+                .get(cp_id)
+                .unwrap()
+                .extra_keys()
+                .is_empty(),
+            "HybridStateStore::push_entry trims all-empty BF16 extra_keys to &[]"
+        );
 
         // Promote on turn close: must NOT retire, must register blocks & land on SSD.
         let retired_before = inner.prefix_states.counters.retired;
@@ -3004,23 +2888,7 @@ fn saturated_concurrency_expedites_and_persists_final_state_without_waiting_for_
     assert_eq!(inner.open_turns.len(), 2);
 
     let tokens: Vec<u32> = (0..32).map(|i| ((i * 11 + 5) % 64) as u32).collect();
-    inner.activate_paged_seq(1).unwrap();
-    let prefix = inner.prime_prefix_state(&tokens, true, 32, &[], 0).unwrap();
-    let _ = inner
-        .paged_prefill(
-            &tokens,
-            &prefix,
-            mlx_core::stream::Stream::default(mlx_core::stream::DeviceType::Gpu),
-        )
-        .unwrap();
-    inner.maybe_capture_bf16_decode_checkpoint(1);
-    let cp_id = inner
-        .prefix_states
-        .store
-        .entries()
-        .find(|e| e.depth() == 32 && e.checkpoint())
-        .expect("rolling Design B checkpoint at depth 32 must exist")
-        .id();
+    let cp_id = design_b_checkpoint(&mut inner, 1, &tokens);
 
     // Close `seq 1` while peer `seq 2` stays open.
     let started = Instant::now();
@@ -3130,45 +2998,8 @@ fn poll_landings_dispatches_queued_expedited_checkpoint_when_staging_returns() {
     let tokens_1: Vec<u32> = (0..32).map(|i| ((i * 5 + 3) % 64) as u32).collect();
     let tokens_2: Vec<u32> = (0..32).map(|i| ((i * 13 + 9) % 64) as u32).collect();
 
-    inner.activate_paged_seq(1).unwrap();
-    let p1 = inner
-        .prime_prefix_state(&tokens_1, true, 32, &[], 0)
-        .unwrap();
-    let _ = inner
-        .paged_prefill(
-            &tokens_1,
-            &p1,
-            mlx_core::stream::Stream::default(mlx_core::stream::DeviceType::Gpu),
-        )
-        .unwrap();
-    inner.maybe_capture_bf16_decode_checkpoint(1);
-    let cp_1 = inner
-        .prefix_states
-        .store
-        .entries()
-        .find(|e| e.depth() == 32 && e.checkpoint() && e.tokens() == tokens_1.as_slice())
-        .expect("Turn 1 rolling checkpoint must exist")
-        .id();
-
-    inner.activate_paged_seq(2).unwrap();
-    let p2 = inner
-        .prime_prefix_state(&tokens_2, true, 32, &[], 0)
-        .unwrap();
-    let _ = inner
-        .paged_prefill(
-            &tokens_2,
-            &p2,
-            mlx_core::stream::Stream::default(mlx_core::stream::DeviceType::Gpu),
-        )
-        .unwrap();
-    inner.maybe_capture_bf16_decode_checkpoint(2);
-    let cp_2 = inner
-        .prefix_states
-        .store
-        .entries()
-        .find(|e| e.depth() == 32 && e.checkpoint() && e.tokens() == tokens_2.as_slice())
-        .expect("Turn 2 rolling checkpoint must exist")
-        .id();
+    let cp_1 = design_b_checkpoint(&mut inner, 1, &tokens_1);
+    let cp_2 = design_b_checkpoint(&mut inner, 2, &tokens_2);
 
     // Hold state landings so Turn 1 keeps `self.lane.staging` busy while Turn 2 closes.
     disk_mut(&mut inner).hold_landings(true);
@@ -3459,6 +3290,19 @@ fn kd32_prefix_state_int8_ram_ssd_parity_and_fp32_opt_out() {
         .filter(|&i| cfg.linear(i))
         .collect();
     assert!(!linear_layers.is_empty());
+    let assert_recurrent = |cell: &prefix_state::Cell, int8: bool, what: &str| {
+        for &l in &linear_layers {
+            let recurrent = cell.layers[l].recurrent.as_ref();
+            assert!(
+                if int8 {
+                    matches!(recurrent, Some(prefix_state::RecurrentCell::Int8 { .. }))
+                } else {
+                    matches!(recurrent, Some(prefix_state::RecurrentCell::F32(_)))
+                },
+                "{what} on linear layer {l}"
+            );
+        }
+    };
 
     let make_kd32 = || {
         let raw =
@@ -3497,15 +3341,7 @@ fn kd32_prefix_state_int8_ram_ssd_parity_and_fp32_opt_out() {
             finish(&mut inner);
 
             let cell = entry_at(&inner, 96).ram().expect("RAM state at row 96");
-            for &l in &linear_layers {
-                assert!(
-                    matches!(
-                        cell.layers[l].recurrent,
-                        Some(prefix_state::RecurrentCell::Int8 { .. })
-                    ),
-                    "default kd=32 must store RecurrentCell::Int8 on linear layer {l}"
-                );
-            }
+            assert_recurrent(cell, true, "default kd=32 must store RecurrentCell::Int8");
 
             // RAM prefix-state hit (same process, zero disk restore).
             let (cached, logits) = turn(&mut inner, 2, &b);
@@ -3530,15 +3366,11 @@ fn kd32_prefix_state_int8_ram_ssd_parity_and_fp32_opt_out() {
         let restored_cell = entry_at(&restarted, 96)
             .ram()
             .expect("restored RAM copy after SSD read");
-        for &l in &linear_layers {
-            assert!(
-                matches!(
-                    restored_cell.layers[l].recurrent,
-                    Some(prefix_state::RecurrentCell::Int8 { .. })
-                ),
-                "SSD Q4PS v5 restore must preserve RecurrentCell::Int8 on linear layer {l}"
-            );
-        }
+        assert_recurrent(
+            restored_cell,
+            true,
+            "SSD Q4PS v5 restore must preserve RecurrentCell::Int8",
+        );
         let ssd_steps = greedy(&mut restarted, &ssd_logits, 8);
 
         // RAM hit == SSD hit bit-for-bit!
@@ -3612,15 +3444,11 @@ fn kd32_prefix_state_int8_ram_ssd_parity_and_fp32_opt_out() {
             let cell = entry_at(&inner, 96)
                 .ram()
                 .expect("FP32 RAM state at row 96");
-            for &l in &linear_layers {
-                assert!(
-                    matches!(
-                        cell.layers[l].recurrent,
-                        Some(prefix_state::RecurrentCell::F32(_))
-                    ),
-                    "MLX_QWEN4_PREFIX_STATE_FP32=1 must store RecurrentCell::F32 on layer {l}"
-                );
-            }
+            assert_recurrent(
+                cell,
+                false,
+                "MLX_QWEN4_PREFIX_STATE_FP32=1 must store RecurrentCell::F32",
+            );
             let (cached, ram_fp32_logits) = turn(&mut inner, 2, &b);
             assert_eq!(cached, 96);
             let ram_fp32_steps = greedy(&mut inner, &ram_fp32_logits, 8);
@@ -3642,15 +3470,11 @@ fn kd32_prefix_state_int8_ram_ssd_parity_and_fp32_opt_out() {
         assert_eq!(cached, 96);
         assert_eq!(count(&restarted.telemetry.disk_restored), 1);
         let restored = entry_at(&restarted, 96).ram().unwrap();
-        for &l in &linear_layers {
-            assert!(
-                matches!(
-                    restored.layers[l].recurrent,
-                    Some(prefix_state::RecurrentCell::F32(_))
-                ),
-                "FP32 opt-out SSD restore must preserve RecurrentCell::F32 on layer {l}"
-            );
-        }
+        assert_recurrent(
+            restored,
+            false,
+            "FP32 opt-out SSD restore must preserve RecurrentCell::F32",
+        );
         let ssd_fp32_steps = greedy(&mut restarted, &ssd_fp32_logits, 8);
         assert_eq!(
             ssd_fp32_logits, cold_logits,

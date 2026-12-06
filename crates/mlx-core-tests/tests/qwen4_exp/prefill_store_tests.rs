@@ -1218,9 +1218,8 @@ fn snapshot_fill_turn(
 /// read ahead of their lease or not (`ahead`) and batches of 2 MiB (more
 /// than the ring holds, so reads are queued during the finish) or 64 MiB:
 /// a group of two 256-row windows (`group`) or one 256-row window, then a
-/// 44-row tail, then 4 greedy decode steps. Cached per `(ahead, small, group)`
-/// with `watch` enabled on `(true, true, _)` so both fill-ahead tests share
-/// the same turns.
+/// 44-row tail, then 4 greedy decode steps. Cached per `(ahead, small, group)`;
+/// bank checks are recorded on `(true, true, _)`.
 fn cached_fill_ahead_turn(ahead: bool, small: bool, group: bool) -> Arc<FillTurnSnapshot> {
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<(bool, bool, bool), Arc<FillTurnSnapshot>>>,
@@ -1318,9 +1317,14 @@ fn assert_same_fill_turn_snapshots(a: &FillTurnSnapshot, b: &FillTurnSnapshot, w
 /// that order at every layer, for a group of two 256-row windows and for a
 /// one-window pass, at 64 MiB and at 2 MiB batches. Each turn's bits equal
 /// the turn whose fills wait for their lease; decode steps read nothing
-/// ahead.
+/// ahead. At 2 MiB batches a fill writes no bank row the sub-group before
+/// it reads: at every layer a victim of the fill is a slot that sub-group
+/// leased (the reads would replace a resident in use), and those slots'
+/// bank rows are unchanged once the sub-group's rows are submitted.
 /// MUTATION: the fill finishes before the rows of the sub-group before it
 /// are dispatched -> finish before rows -> red.
+/// MUTATION: the fill repacks at its begin -> the residents' rows change
+/// under their reader -> "unchanged" red, logits red.
 #[test]
 fn residents_are_submitted_before_the_fill_finishes() {
     let _host = memory::scoped_fixture_host();
@@ -1349,38 +1353,21 @@ fn residents_are_submitted_before_the_fill_finishes() {
                     "{what}: no read ahead in phase {phase} of a turn"
                 );
             }
+            if small {
+                let checks = ahead.fill_bank_checks.as_ref().unwrap();
+                for layer in 0..layers {
+                    assert!(
+                        checks.iter().any(|&(l, read, _)| l == layer && read),
+                        "{what}: layer {layer} evicts a slot the residents read {checks:?}"
+                    );
+                }
+                assert!(
+                    checks.iter().all(|&(_, _, unchanged)| unchanged),
+                    "{what}: bank rows unchanged under their reader {checks:?}"
+                );
+            }
             assert_same_fill_turn_snapshots(&ahead, &waited, &what);
         }
-    }
-}
-
-/// A fill read ahead of its lease writes no bank row the sub-group before
-/// it reads: at every layer a victim of the fill is a slot that sub-group
-/// leased (the reads would replace a resident in use), and those slots'
-/// bank rows are unchanged once the sub-group's rows are submitted; the
-/// turn's bits equal the turn whose fills wait for their lease.
-/// MUTATION: the fill repacks at its begin -> the residents' rows change
-/// under their reader -> "unchanged" red, logits red.
-#[test]
-fn a_fill_never_writes_under_a_pending_reader() {
-    let _host = memory::scoped_fixture_host();
-    for group in [true, false] {
-        let what = format!("group {group}");
-        let ahead = cached_fill_ahead_turn(true, true, group);
-        let waited = cached_fill_ahead_turn(false, true, group);
-        let layers = ahead.layers;
-        let checks = ahead.fill_bank_checks.as_ref().unwrap();
-        for layer in 0..layers {
-            assert!(
-                checks.iter().any(|&(l, read, _)| l == layer && read),
-                "{what}: layer {layer} evicts a slot the residents read {checks:?}"
-            );
-        }
-        assert!(
-            checks.iter().all(|&(_, _, unchanged)| unchanged),
-            "{what}: bank rows unchanged under their reader {checks:?}"
-        );
-        assert_same_fill_turn_snapshots(&ahead, &waited, &what);
     }
 }
 
@@ -1803,7 +1790,7 @@ fn scheduled_inner(path: &Path, config: &config::Config, seq: u32) -> (Inner, pa
 }
 
 /// The stored states: depth, checkpoint flag and every array.
-fn stored_cells(inner: &Inner) -> Vec<(usize, bool, Vec<Vec<f32>>)> {
+pub(super) fn stored_cells(inner: &Inner) -> Vec<(usize, bool, Vec<Vec<f32>>)> {
     let mut cells: Vec<_> = inner
         .prefix_states
         .store
@@ -1918,11 +1905,16 @@ fn a_scheduled_partial_group_matches_a_window_major_turn() {
 /// The scheduler pins group ends and the whole flag only while the turn is
 /// the only open turn: a second open turn gets the pass ends and no flag,
 /// and its close gives the lone turn its groups back. A plan with no room
-/// for two windows pins pass ends.
+/// for two windows pins pass ends. A lone turn on a store whose slots can
+/// miss is pinned to the backend's group ends with the whole flag, and the
+/// scheduler steps one group per step, each its own row past a budget below
+/// every group.
 /// MUTATION: no open-turn check -> the flag with two open turns -> red.
+/// MUTATION: ignore the backend's ends when whole -> the one end 480 -> red.
 #[test]
 fn group_ends_are_pinned_only_for_a_lone_turn() {
-    use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
+    use mlx_core::engine::hybrid_scheduler::{HybridSchedulerBackend, prefill_breaks};
+    use mlx_core::engine::scheduler::{Prepared, Scheduler, StepKind, TurnState};
     let _host = memory::scoped_fixture_host();
     let temp = Temp::new();
     let path = temp.0.join("direct.gguf");
@@ -1935,13 +1927,39 @@ fn group_ends_are_pinned_only_for_a_lone_turn() {
         .map(|&end| end as u32)
         .collect();
     assert_eq!(passes, [64, 96, 160, 224, 288, 352, 416, 448, 480]);
+    let groups = vec![64u32, 96, 160, 288, 416, 448, 480];
+    let (breaks, whole) = prefill_breaks(&inner, 1, 0, len, Vec::new());
+    assert_eq!(
+        (&breaks, whole),
+        (&groups, true),
+        "the backend's group ends"
+    );
+    let mut scheduler = Scheduler::<(), (), ()>::new(4, 16).unwrap();
+    let mut turn = TurnState::new(1, vec![1; len as usize], 0, breaks, None, ()).unwrap();
+    turn.whole_prompt_prefill = whole;
+    scheduler.enqueue_turn(turn).unwrap();
+    let mut steps = Vec::new();
+    while let Prepared::Plan(plan) = scheduler.prepare_step(None).unwrap() {
+        let rows: Vec<_> = plan
+            .rows
+            .iter()
+            .map(|row| (row.kind, row.token_start + row.num_tokens))
+            .collect();
+        scheduler.turn_mut(1).unwrap().num_computed_tokens += plan.rows[0].num_tokens;
+        steps.push(rows);
+        assert!(steps.len() <= groups.len(), "{steps:?}");
+    }
+    let want: Vec<_> = groups
+        .iter()
+        .map(|&end| vec![(StepKind::Prefill, end)])
+        .collect();
+    assert_eq!(steps, want, "one group per step, past the budget");
     let pinned = |inner: &Inner| {
         (
             inner.scheduler_whole_prompt_prefill(len, 0),
             inner.scheduler_prefill_ends(1, len, 0).unwrap(),
         )
     };
-    let groups = vec![64u32, 96, 160, 288, 416, 448, 480];
     assert_eq!(pinned(&inner), (true, groups.clone()), "one open turn");
     inner.scheduled_turn_opened(2);
     assert_eq!(pinned(&inner), (false, passes.clone()), "two open turns");
@@ -2021,45 +2039,6 @@ fn a_cancelled_group_leaves_no_reusable_block() {
     let (cold_cached, want) = run(&mut cold, 1);
     assert_eq!(cold_cached, 0);
     assert_eq!(resumed, want, "logits and greedy steps of a cold turn");
-}
-
-/// A lone turn on a store whose slots can miss is pinned to the backend's
-/// group ends with the whole flag, and the scheduler steps one group per
-/// step, each its own row past a budget below every group.
-/// MUTATION: ignore the backend's ends when whole -> the one end 480 -> red.
-#[test]
-fn a_whole_slice_keeps_the_backends_ends() {
-    use mlx_core::engine::hybrid_scheduler::prefill_breaks;
-    use mlx_core::engine::scheduler::{Prepared, Scheduler, StepKind, TurnState};
-    let _host = memory::scoped_fixture_host();
-    let temp = Temp::new();
-    let path = temp.0.join("direct.gguf");
-    let config = write_direct_gguf_fixture(&path);
-    let len = scheduled_prompt().len() as u32;
-    let (inner, _) = scheduled_inner(&path, &config, 1);
-    let (breaks, whole) = prefill_breaks(&inner, 1, 0, len, Vec::new());
-    let ends = vec![64u32, 96, 160, 288, 416, 448, 480];
-    assert_eq!((&breaks, whole), (&ends, true), "the backend's group ends");
-    let mut scheduler = Scheduler::<(), (), ()>::new(4, 16).unwrap();
-    let mut turn = TurnState::new(1, vec![1; len as usize], 0, breaks, None, ()).unwrap();
-    turn.whole_prompt_prefill = whole;
-    scheduler.enqueue_turn(turn).unwrap();
-    let mut steps = Vec::new();
-    while let Prepared::Plan(plan) = scheduler.prepare_step(None).unwrap() {
-        let rows: Vec<_> = plan
-            .rows
-            .iter()
-            .map(|row| (row.kind, row.token_start + row.num_tokens))
-            .collect();
-        scheduler.turn_mut(1).unwrap().num_computed_tokens += plan.rows[0].num_tokens;
-        steps.push(rows);
-        assert!(steps.len() <= ends.len(), "{steps:?}");
-    }
-    let want: Vec<_> = ends
-        .iter()
-        .map(|&end| vec![(StepKind::Prefill, end)])
-        .collect();
-    assert_eq!(steps, want, "one group per step, past the budget");
 }
 
 /// A tokenizer over the fixture's vocabulary (words `w0`..) whose chat
