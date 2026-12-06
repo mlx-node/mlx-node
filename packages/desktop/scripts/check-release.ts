@@ -204,6 +204,7 @@ function verifyWindows(): string {
   if (msix !== '') {
     verifyWindowsMsix({
       msixPath: msix,
+      appPath: values.app,
       expectedVersion: version,
       runtimeFiles: app.runtimeFiles,
     });

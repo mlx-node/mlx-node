@@ -18,7 +18,7 @@
 
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 
@@ -555,6 +555,7 @@ async function bootstrap(): Promise<void> {
     resourcesPath: process.resourcesPath,
     packaged: app.isPackaged,
     userData,
+    home: homedir(),
     platform: process.platform,
     arch: process.arch,
   });
@@ -699,6 +700,7 @@ async function bootstrap(): Promise<void> {
     env: sidecarEnvOverrides({
       nativeAddon: paths.nativeAddon,
       nativeRuntimeDir: paths.nativeRuntimeDir,
+      nvrtcHeadersDir: paths.nvrtcHeadersDir,
       modelsDir: settings.modelsDir,
     }),
   });
@@ -744,6 +746,7 @@ async function bootstrap(): Promise<void> {
     entry: paths.cliEntry,
     nativeAddon: paths.nativeAddon,
     nativeRuntimeDir: paths.nativeRuntimeDir,
+    nvrtcHeadersDir: paths.nvrtcHeadersDir,
     modelsDir: settings.modelsDir,
   };
   if (!windowsStore) {

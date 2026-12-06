@@ -3,24 +3,21 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { brokenAppImports } from './app-imports.js';
+import { APP_RUNTIME_DIRS, APP_RUNTIME_FILES } from './app-layout.js';
 import { PayloadError } from './payload.js';
 
 export const WINDOWS_ADDON = 'mlx-core.win32-arm64-msvc.node';
 
-/** Required native addons and pdfjs-dist entry scripts inside a staged Windows ARM64 app. */
+/** Bundle entries, kept packages and the Windows ARM64 native addons inside a staged Windows ARM64 app. */
 export const WINDOWS_APP_RUNTIME_FILES = [
+  ...APP_RUNTIME_FILES,
   'node_modules/@napi-rs/canvas-win32-arm64-msvc/skia.win32-arm64-msvc.node',
   'node_modules/@napi-rs/keyring-win32-arm64-msvc/keyring.win32-arm64-msvc.node',
-  'node_modules/pdfjs-dist/legacy/build/pdf.mjs',
-  'node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs',
 ] as const;
 
 /** Required pdfjs-dist runtime asset directories inside a staged Windows ARM64 app. */
-export const WINDOWS_APP_RUNTIME_DIRS = [
-  'node_modules/pdfjs-dist/wasm',
-  'node_modules/pdfjs-dist/cmaps',
-  'node_modules/pdfjs-dist/standard_fonts',
-] as const;
+export const WINDOWS_APP_RUNTIME_DIRS = APP_RUNTIME_DIRS;
 
 function hasNonEmptyRegularFile(dir: string): boolean {
   const stack: string[] = [dir];
@@ -38,8 +35,8 @@ function hasNonEmptyRegularFile(dir: string): boolean {
 }
 
 /**
- * Fail closed if the staged/packaged Windows ARM64 app is missing required
- * native `.node` addons or `pdfjs-dist` runtime assets.
+ * Fail closed if the staged/packaged Windows ARM64 app is missing a bundle entry, a bundle file one of its scripts
+ * imports, a kept package, a native `.node` addon, or `pdfjs-dist` runtime assets.
  */
 export function assertWindowsAppRuntimeAssets(appDir: string): void {
   const missing: string[] = [];
@@ -60,6 +57,7 @@ export function assertWindowsAppRuntimeAssets(appDir: string): void {
       missing.push(relDir);
     }
   }
+  missing.push(...brokenAppImports(appDir));
   if (missing.length > 0) {
     throw new PayloadError(
       `Packaged Windows app is missing required runtime assets in ${appDir}:\n  ${missing.join('\n  ')}`,
@@ -91,11 +89,80 @@ export const WINDOWS_RUNTIME_DLLS = [
   'openblas.dll',
 ] as const;
 
+/** MLX's NVRTC header trees, from the addon build (`packages/core/include`). */
+export const WINDOWS_NVRTC_HEADER_TREES = ['cccl', 'cute', 'cutlass'] as const;
+
+/**
+ * The only CUDA toolkit headers the app ships, beside {@link WINDOWS_NVRTC_HEADER_TREES}. The rest come from NVRTC's
+ * bundled headers, which the addon installs per user at run time. CuTe's `cute/util/debug.hpp` includes
+ * `cuda_runtime_api.h` unconditionally, CUTLASS includes `cuda_runtime.h`, and NVRTC's bundle has neither: without
+ * them the qmm kernels do not compile.
+ */
+export const WINDOWS_NVRTC_RUNTIME_HEADERS = ['cuda_runtime_api.h', 'cuda_runtime.h'] as const;
+
+/** The first NVRTC that can install its bundled CUDA headers (`nvrtcInstallBundledHeaders`). */
+export const MIN_NVRTC_BUNDLED_HEADERS = { major: 13, minor: 3 } as const;
+
+const NVRTC_DLL = 'nvrtc64_130_0.dll';
+const NVRTC_INSTALL_EXPORT = 'nvrtcInstallBundledHeaders';
+const NVRTC_BUILTINS_PREFIX = 'nvrtc-builtins64_';
+const DLL_SUFFIX = '.dll';
+
+/** `nvrtc-builtins64_134.dll` -> 13.4; `null` for any other name. */
+export function parseNvrtcBuiltinsVersion(name: string): { major: number; minor: number } | null {
+  const lower = name.toLowerCase();
+  if (!lower.startsWith(NVRTC_BUILTINS_PREFIX) || !lower.endsWith(DLL_SUFFIX)) return null;
+  const digits = lower.slice(NVRTC_BUILTINS_PREFIX.length, -DLL_SUFFIX.length);
+  if (digits.length < 3) return null;
+  for (let i = 0; i < digits.length; i++) {
+    const ch = digits[i]!;
+    if (ch < '0' || ch > '9') return null;
+  }
+  return { major: Number(digits.slice(0, 2)), minor: Number(digits.slice(2)) };
+}
+
+/**
+ * Fail unless the NVRTC in `nativeDir` can install the bundled CUDA headers the app relies on, checked without running
+ * it. The headers live in nvrtc-builtins, whose file name carries the NVRTC version; `nvrtc64_130_0.dll` names the one
+ * builtins file it loads, so the pair must match, and exports the install call the addon looks up at run time.
+ */
+export function assertNvrtcBundledHeaders(nativeDir: string, runtimeFiles: readonly string[]): void {
+  const builtins = runtimeFiles.filter((name) => name.toLowerCase().startsWith(NVRTC_BUILTINS_PREFIX));
+  if (builtins.length !== 1) {
+    throw new PayloadError(
+      `Expected one NVRTC builtins DLL in ${nativeDir}, found ${builtins.length}: ${builtins.join(', ')}`,
+      'ship the nvrtc-builtins DLL of the CUDA toolkit the addon was built with',
+    );
+  }
+  const name = builtins[0]!;
+  const version = parseNvrtcBuiltinsVersion(name);
+  const { major, minor } = MIN_NVRTC_BUNDLED_HEADERS;
+  if (version === null || version.major < major || (version.major === major && version.minor < minor)) {
+    throw new PayloadError(
+      `${name} is not NVRTC ${major}.${minor} or newer, the first with bundled CUDA headers`,
+      `build the Windows addon with CUDA ${major}.${minor} or newer`,
+    );
+  }
+  const nvrtc = readFileSync(join(nativeDir, NVRTC_DLL));
+  if (!nvrtc.includes(name.toLowerCase())) {
+    throw new PayloadError(
+      `${join(nativeDir, NVRTC_DLL)} does not load ${name}: the two DLLs come from different NVRTC versions`,
+      'copy both from the same CUDA toolkit bin directory',
+    );
+  }
+  if (!nvrtc.includes(NVRTC_INSTALL_EXPORT)) {
+    throw new PayloadError(
+      `${join(nativeDir, NVRTC_DLL)} does not export ${NVRTC_INSTALL_EXPORT}`,
+      `build the Windows addon with CUDA ${major}.${minor} or newer`,
+    );
+  }
+}
+
 export interface WindowsPayloadSource {
   nativeDir: string;
   /** Addon followed by every CUDA/cuDNN/OpenBLAS DLL, all relative to nativeDir. */
   runtimeFiles: string[];
-  /** CUDA toolkit headers; NVRTC needs these in addition to the MLX headers. */
+  /** The CUDA toolkit's `include`; only {@link WINDOWS_NVRTC_RUNTIME_HEADERS} are shipped from it. */
   cudaIncludeDir: string;
   wwwRoot: string;
   appDir: string;
@@ -146,6 +213,7 @@ export function resolveWindowsPayload(repoRoot: string, env: NodeJS.ProcessEnv =
       throw new PayloadError(`Missing or empty Windows runtime file: ${path}`, 'yarn build:native');
     }
   }
+  assertNvrtcBundledHeaders(nativeDir, runtimeFiles);
 
   const cudaRoot = env.CUDA_PATH || env.CUDA_HOME;
   if (!cudaRoot) {
@@ -155,13 +223,15 @@ export function resolveWindowsPayload(repoRoot: string, env: NodeJS.ProcessEnv =
     );
   }
   const cudaIncludeDir = join(cudaRoot, 'include');
-  if (!existsSync(join(cudaIncludeDir, 'cuda_runtime.h'))) {
-    throw new PayloadError(
-      `CUDA runtime headers not found: ${join(cudaIncludeDir, 'cuda_runtime.h')}`,
-      'set CUDA_PATH to the Windows ARM64 CUDA 13.4 toolkit',
-    );
+  for (const header of WINDOWS_NVRTC_RUNTIME_HEADERS) {
+    if (!existsSync(join(cudaIncludeDir, header))) {
+      throw new PayloadError(
+        `CUDA runtime header not found: ${join(cudaIncludeDir, header)}`,
+        'set CUDA_PATH to the Windows ARM64 CUDA 13.4 toolkit',
+      );
+    }
   }
-  for (const name of ['cccl', 'cute', 'cutlass']) {
+  for (const name of WINDOWS_NVRTC_HEADER_TREES) {
     if (!existsSync(join(nativeDir, 'include', name))) {
       throw new PayloadError(
         `Missing NVRTC header tree: ${join(nativeDir, 'include', name)}`,
@@ -212,15 +282,26 @@ export function readPackagedWindowsApp(appPath: string): { version: string; runt
     const path = join(nativeDir, file);
     if (statSync(path).size === 0) throw new PayloadError(`Packaged runtime file is empty: ${path}`, 'repackage');
   }
+  assertNvrtcBundledHeaders(nativeDir, runtimeFiles);
+  const includeDir = join(nativeDir, 'include');
   for (const header of [
-    'cuda_runtime.h',
+    ...WINDOWS_NVRTC_RUNTIME_HEADERS,
     join('cccl', 'cuda', '__cccl_config'),
     join('cute', 'config.hpp'),
     join('cutlass', 'version.h'),
   ]) {
-    if (!existsSync(join(nativeDir, 'include', header))) {
-      throw new PayloadError(`Packaged NVRTC header is missing: ${join(nativeDir, 'include', header)}`, 'repackage');
+    if (!existsSync(join(includeDir, header))) {
+      throw new PayloadError(`Packaged NVRTC header is missing: ${join(includeDir, header)}`, 'repackage');
     }
+  }
+  // Any other toolkit header here would shadow NVRTC's bundled copy of it.
+  const allowed = new Set<string>([...WINDOWS_NVRTC_HEADER_TREES, ...WINDOWS_NVRTC_RUNTIME_HEADERS]);
+  const extra = readdirSync(includeDir).filter((name) => !allowed.has(name));
+  if (extra.length > 0) {
+    throw new PayloadError(
+      `Packaged NVRTC include folder ${includeDir} has unexpected entries: ${extra.join(', ')}`,
+      "repackage with package-windows.ts, which ships only MLX's header trees and the CUDA runtime headers",
+    );
   }
   assertWindowsAppRuntimeAssets(join(appPath, 'resources', 'app'));
   return { version, runtimeFiles };

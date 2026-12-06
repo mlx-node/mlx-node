@@ -40,6 +40,8 @@ pub mod models;
 pub mod moe;
 pub mod moe_stream;
 pub mod nn;
+#[cfg(windows)]
+pub mod nvrtc_headers;
 pub mod optimizers;
 pub mod output_store;
 pub mod param_manager;
@@ -66,9 +68,11 @@ pub use vision::{validate_image_bytes, validate_image_bytes_async};
 #[global_allocator]
 static GLOBAL: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
 
-// No `#[napi(module_exports)]` init hook: the addon must not touch MLX/Metal
-// during `dlopen`. A module-load hook runs inside a non-unwinding boundary, so
-// creating a GPU stream there turns any Metal-init failure into a process
-// `abort` (observed as mass `register_init` aborts across concurrent test
-// workers). MLX brings up its default device/stream lazily on the first real
-// op, so there is nothing that needs to be set up at module-load time.
+// No module-load hook may touch MLX/Metal during `dlopen` (the one
+// `#[napi(module_exports)]` hook, Windows' `nvrtc_headers`, only installs
+// header files and sets `CUDA_HOME`). A module-load hook runs inside a
+// non-unwinding boundary, so creating a GPU stream there turns any Metal-init
+// failure into a process `abort` (observed as mass `register_init` aborts
+// across concurrent test workers). MLX brings up its default device/stream
+// lazily on the first real op, so there is nothing that needs to be set up at
+// module-load time.

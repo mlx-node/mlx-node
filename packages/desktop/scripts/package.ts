@@ -37,7 +37,7 @@ import {
   resolvePayload,
 } from './payload.js';
 import { assertSemver } from './release-version.js';
-import { stageApp } from './stage-app.js';
+import { describeStage, stageApp } from './stage-app.js';
 import { writeUpdaterConfig } from './update-artifacts.js';
 import { verifyBundledCli } from './verify-cli.js';
 
@@ -48,12 +48,6 @@ const OUT = join(APP_DIR, 'out');
 const STAGE = join(APP_DIR, 'out', '.stage');
 const STAGE_APP = join(STAGE, 'app');
 
-/**
- * What the three entries actually import at runtime. Deliberately a hand-kept
- * list rather than `packages/desktop/package.json` dependencies so MAIN never
- * pulls in heavy inference-only roots directly.
- */
-const RUNTIME_ROOTS = ['@mlx-node/server', '@mlx-node/dashboard', '@mlx-node/cli', 'electron-updater'];
 const BUNDLE_ID = APP_ID;
 const RESULT_FILE = join(OUT, 'package-result.json');
 
@@ -138,13 +132,7 @@ if (existsSync(agentSrc)) {
 const stagedAddon = join(stagedNative, 'mlx-core.darwin-arm64.node');
 run('install_name_tool', ['-id', `@rpath/${NATIVE_FILES[0]}`, stagedAddon]);
 
-const staged = stageApp({
-  repoRoot: REPO_ROOT,
-  desktopDir: APP_DIR,
-  stageDir: STAGE_APP,
-  roots: RUNTIME_ROOTS,
-  autoUpdates: sign,
-});
+const staged = await stageApp({ repoRoot: REPO_ROOT, stageDir: STAGE_APP, autoUpdates: sign });
 try {
   assertDarwinAppRuntimeAssets(STAGE_APP);
 } catch (err) {
@@ -179,27 +167,7 @@ for (const addon of stagedAddons) {
   rewrittenAddons += 1;
 }
 console.log(`rewrote LC_ID_DYLIB on ${rewrittenAddons} of ${stagedAddons.length} staged native addon(s)`);
-console.log(`staged ${staged.externalCount} external + ${staged.workspaceCount} workspace packages`);
-console.log(`  pruned ${staged.prunedDirs} examples/docs/test dirs from staged packages`);
-console.log(`  pruned ${staged.prunedFiles} .d.ts / source-map / tsbuildinfo files`);
-if (staged.excludedProviderSdk.length > 0) {
-  console.log(
-    `  excluded ${staged.excludedProviderSdk.join(', ')} — cloud LLM SDKs, unreachable from a local-inference app`,
-  );
-}
-if (staged.prunedNested.length > 0) {
-  console.log(
-    `  removed ${staged.prunedNested.join(', ')} from nested node_modules — copied by directory, not by name`,
-  );
-}
-if (staged.excludedPrebuilt.length > 0) {
-  console.log(`  excluded ${staged.excludedPrebuilt.join(', ')} — payload ships once, in Resources/native`);
-}
-if (staged.skippedOptional.length > 0) {
-  // Never silent: "skipped 14 optional packages" is the difference between a
-  // deliberate platform gate and a dependency that quietly failed to install.
-  console.log(`  skipped ${staged.skippedOptional.length} uninstalled optional deps (other platforms)`);
-}
+for (const line of describeStage(staged)) console.log(line);
 
 console.log('packaging…');
 const [outDir] = await packager({
@@ -219,9 +187,8 @@ const [outDir] = await packager({
   asar: false,
   // Placed verbatim in Contents/Resources, outside anything packager rewrites.
   extraResource: [stagedNative, payload.wwwRoot],
-  // OFF because the staged tree is ALREADY the exact resolved closure. Pruning
-  // walks with flora-colossus from the app dir, and Yarn hoists workspace deps to
-  // the repo root, so it would fail to locate @mlx-node/* and abort.
+  // OFF: the staged manifest declares no dependencies, so packager's prune
+  // would delete the kept packages in node_modules.
   prune: false,
   appCategoryType: 'public.app-category.developer-tools',
   darwinDarkModeSupport: true,
@@ -365,6 +332,15 @@ if (sign) {
 rmSync(STAGE, { recursive: true, force: true });
 
 // Validate the final (including signed) artifact before advertising its path.
+try {
+  assertDarwinAppRuntimeAssets(join(resources, 'app'));
+} catch (err) {
+  if (err instanceof PayloadError) {
+    console.error(`\n${err.message}\n\n  run: ${err.remedy}\n`);
+    process.exit(1);
+  }
+  throw err;
+}
 await verifyBundledCli({
   executable: join(appPath, 'Contents', 'MacOS', APP_NAME),
   resourcesDir: resources,

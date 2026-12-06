@@ -8,11 +8,15 @@
 
 import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { delimiter, dirname, join, relative } from 'node:path';
+import { delimiter, dirname, join, relative, sep } from 'node:path';
 
 import { PayloadError } from './payload.js';
 import { msixPackageVersion } from './release-version.js';
-import { WINDOWS_APP_RUNTIME_DIRS, WINDOWS_APP_RUNTIME_FILES } from './windows-payload.js';
+import {
+  WINDOWS_APP_RUNTIME_DIRS,
+  WINDOWS_APP_RUNTIME_FILES,
+  WINDOWS_NVRTC_RUNTIME_HEADERS,
+} from './windows-payload.js';
 
 export interface MsixIdentity {
   identityName: string;
@@ -139,6 +143,8 @@ export interface BuildWindowsMsixResult {
 
 export interface VerifyWindowsMsixOptions {
   msixPath: string;
+  /** Packaged Windows app directory the MSIX was built from: every file of its `resources/app` must be a member. */
+  appPath: string;
   /** Expected stable semver version (e.g. `0.0.21`). */
   expectedVersion: string;
   runtimeFiles: readonly string[];
@@ -713,22 +719,35 @@ export function encodeMsixPartName(path: string): string {
     .join('/');
 }
 
-/** Return any required archive members missing from an MSIX OPC entry list. */
-export function missingWindowsMsixEntries(entries: readonly string[], runtimeFiles: readonly string[]): string[] {
+/** Every file of a packaged Windows app's `resources/app`, relative to it with `/`, as `buildWindowsMsix` maps it. */
+export function packagedAppFiles(appPath: string): string[] {
+  const appDir = join(appPath, 'resources', 'app');
+  return collectFilesRecursive(appDir).map((file) => relative(appDir, file).split(sep).join('/'));
+}
+
+/**
+ * Return any required archive members missing from an MSIX OPC entry list. `appFiles` is every file of the packaged
+ * `resources/app` tree, relative to it with `/`: the bundle's chunk names are hashes no fixed list carries.
+ */
+export function missingWindowsMsixEntries(
+  entries: readonly string[],
+  runtimeFiles: readonly string[],
+  appFiles: readonly string[],
+): string[] {
   const normalizedList = entries.map((entry) => entry.replaceAll('\\', '/').replace(/^\.\//, ''));
   const normalized = new Set(normalizedList);
-  const required = [
+  const required = new Set([
     'AppxManifest.xml',
     'resources.pri',
     ...MANIFEST_BASE_ASSETS.map((asset) => `Assets/${asset}`),
     'app/Portato.exe',
-    'app/resources/app/package.json',
     ...WINDOWS_APP_RUNTIME_FILES.map((file) => `app/resources/app/${file}`),
+    ...appFiles.map((file) => `app/resources/app/${file}`),
     ...runtimeFiles.map((file) => `app/resources/native/${file}`),
-    'app/resources/native/include/cuda_runtime.h',
+    ...WINDOWS_NVRTC_RUNTIME_HEADERS.map((header) => `app/resources/native/include/${header}`),
     'app/resources/www/index.html',
-  ];
-  const missing = required.filter((entry) => !normalized.has(encodeMsixPartName(entry)));
+  ]);
+  const missing = [...required].filter((entry) => !normalized.has(encodeMsixPartName(entry)));
   for (const dir of WINDOWS_APP_RUNTIME_DIRS) {
     const encodedPrefix = `${encodeMsixPartName(`app/resources/app/${dir}`)}/`;
     const hasFile = normalizedList.some(
@@ -762,7 +781,7 @@ export function verifyWindowsMsix(options: VerifyWindowsMsixOptions): ParsedAppx
     .split(/\r?\n/)
     .filter(Boolean);
 
-  const missing = missingWindowsMsixEntries(entries, options.runtimeFiles);
+  const missing = missingWindowsMsixEntries(entries, options.runtimeFiles, packagedAppFiles(options.appPath));
   if (missing.length > 0) {
     throw new PayloadError(
       `Windows MSIX is missing required entries:\n${missing.join('\n')}`,

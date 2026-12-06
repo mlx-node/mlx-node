@@ -16,6 +16,8 @@ import {
   assertPagedMetallibIntegrity,
 } from '../../core/metallib-select.js';
 import { PDFJS_WORKER, pdfjsBase } from '../../dashboard/ui/pdfjs-assets.js';
+import { brokenAppImports } from './app-imports.js';
+import { APP_RUNTIME_DIRS, APP_RUNTIME_FILES } from './app-layout.js';
 
 /**
  * The three native files, which MUST end up in ONE directory together.
@@ -189,19 +191,11 @@ export function codesignArgs(opts: {
   return args;
 }
 
-/** Required native addons and pdfjs-dist entry scripts inside a staged macOS app. */
+/** Bundle entries, kept packages and the macOS native addons inside a staged macOS app. */
 export const DARWIN_APP_RUNTIME_FILES = [
+  ...APP_RUNTIME_FILES,
   'node_modules/@napi-rs/canvas-darwin-arm64/skia.darwin-arm64.node',
   'node_modules/@napi-rs/keyring-darwin-arm64/keyring.darwin-arm64.node',
-  'node_modules/pdfjs-dist/legacy/build/pdf.mjs',
-  'node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs',
-] as const;
-
-/** Required pdfjs-dist runtime asset directories inside a staged app. */
-export const APP_PDFJS_RUNTIME_DIRS = [
-  'node_modules/pdfjs-dist/wasm',
-  'node_modules/pdfjs-dist/cmaps',
-  'node_modules/pdfjs-dist/standard_fonts',
 ] as const;
 
 export function hasNonEmptyRegularFile(dir: string): boolean {
@@ -220,8 +214,8 @@ export function hasNonEmptyRegularFile(dir: string): boolean {
 }
 
 /**
- * Fail closed if the staged macOS app is missing native `.node` addons or
- * `pdfjs-dist` runtime assets needed by Keyring and Clairic PDF rendering.
+ * Fail closed if the staged macOS app is missing a bundle entry, a bundle file one of its scripts imports, a kept
+ * package, a native `.node` addon, or the `pdfjs-dist` runtime assets needed by Clairic PDF rendering.
  */
 export function assertDarwinAppRuntimeAssets(appDir: string): void {
   const missing: string[] = [];
@@ -236,12 +230,13 @@ export function assertDarwinAppRuntimeAssets(appDir: string): void {
       missing.push(`${relPath}${stat.isFile() ? ' (empty)' : ' (not a file)'}`);
     }
   }
-  for (const relDir of APP_PDFJS_RUNTIME_DIRS) {
+  for (const relDir of APP_RUNTIME_DIRS) {
     const fullDir = join(appDir, relDir);
     if (!existsSync(fullDir) || !statSync(fullDir).isDirectory() || !hasNonEmptyRegularFile(fullDir)) {
       missing.push(relDir);
     }
   }
+  missing.push(...brokenAppImports(appDir));
   if (missing.length > 0) {
     throw new PayloadError(
       `Staged macOS app is missing required runtime assets in ${appDir}:\n  ${missing.join('\n  ')}`,

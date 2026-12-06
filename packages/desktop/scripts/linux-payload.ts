@@ -4,7 +4,9 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { LINUX_CUDA_HEADER_MARKERS, LINUX_CUDA_INCLUDE_DIRS } from '../../core/linux-cuda-include.js';
-import { APP_PDFJS_RUNTIME_DIRS, checkSpa, hasNonEmptyRegularFile, PayloadError } from './payload.js';
+import { brokenAppImports } from './app-imports.js';
+import { APP_RUNTIME_DIRS, APP_RUNTIME_FILES } from './app-layout.js';
+import { checkSpa, hasNonEmptyRegularFile, PayloadError } from './payload.js';
 
 export const LINUX_ADDON = 'mlx-core.linux-arm64-gnu.node';
 /** The executable name packager writes and the `.deb` installs as `/opt/Portato/portato`. */
@@ -13,16 +15,15 @@ export const LINUX_EXECUTABLE = 'portato';
 /** A floor, not a checksum: catches a truncated or placeholder artifact. */
 const LINUX_ADDON_MIN_BYTES = 40 * 1024 * 1024;
 
-/** Required native addons and pdfjs-dist entry scripts inside a staged Linux ARM64 app. */
+/** Bundle entries, kept packages and the Linux ARM64 native addons inside a staged Linux ARM64 app. */
 export const LINUX_APP_RUNTIME_FILES = [
+  ...APP_RUNTIME_FILES,
   'node_modules/@napi-rs/canvas-linux-arm64-gnu/skia.linux-arm64-gnu.node',
   'node_modules/@napi-rs/keyring-linux-arm64-gnu/keyring.linux-arm64-gnu.node',
-  'node_modules/pdfjs-dist/legacy/build/pdf.mjs',
-  'node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs',
 ] as const;
 
 /** Required pdfjs-dist runtime asset directories inside a staged Linux ARM64 app. */
-export const LINUX_APP_RUNTIME_DIRS = APP_PDFJS_RUNTIME_DIRS;
+export const LINUX_APP_RUNTIME_DIRS = APP_RUNTIME_DIRS;
 
 /** Named library by library rather than `libcu*`, which would also catch `libcurl` and `libcups`. */
 const CUDA_LIBRARY_PREFIXES = [
@@ -62,8 +63,8 @@ function isNonEmptyFile(path: string): boolean {
 }
 
 /**
- * Fail closed if the staged/packaged Linux ARM64 app is missing required native `.node` addons or `pdfjs-dist`
- * runtime assets.
+ * Fail closed if the staged/packaged Linux ARM64 app is missing a bundle entry, a bundle file one of its scripts
+ * imports, a kept package, a native `.node` addon, or `pdfjs-dist` runtime assets.
  */
 export function assertLinuxAppRuntimeAssets(appDir: string): void {
   const missing: string[] = [];
@@ -84,6 +85,7 @@ export function assertLinuxAppRuntimeAssets(appDir: string): void {
       missing.push(relDir);
     }
   }
+  missing.push(...brokenAppImports(appDir));
   if (missing.length > 0) {
     throw new PayloadError(
       `Packaged Linux app is missing required runtime assets in ${appDir}:\n  ${missing.join('\n  ')}`,

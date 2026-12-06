@@ -38,9 +38,8 @@ export function directCliInvocation(
   env.MLX_CORE_NATIVE_LIBRARY_PATH = config.nativeAddon;
   if (config.modelsDir) env.MLX_MODELS_DIR = config.modelsDir;
   if (platform === 'win32' && config.nativeRuntimeDir) {
-    env.CUDA_HOME = config.nativeRuntimeDir;
-    env.CUDA_PATH = config.nativeRuntimeDir;
     env[pathKey] = env[pathKey] ? `${config.nativeRuntimeDir};${env[pathKey]}` : config.nativeRuntimeDir;
+    if (config.nvrtcHeadersDir) env.MLX_NVRTC_HEADERS_DIR = config.nvrtcHeadersDir;
     env.MLX_CUDA_USE_CUDNN_SDPA = '0';
   }
   return { file: config.executable, args: [config.entry, ...args], env };
@@ -69,6 +68,8 @@ export interface DesktopCliConfig {
   nativeAddon: string;
   /** Set only for a packaged Windows app; development keeps its prepared CUDA_HOME. */
   nativeRuntimeDir?: string | null;
+  /** Packaged Windows app: where the addon installs NVRTC's bundled CUDA headers (`MLX_NVRTC_HEADERS_DIR`). */
+  nvrtcHeadersDir?: string | null;
   modelsDir: string | null;
 }
 
@@ -81,15 +82,16 @@ export function launcherScript(config: DesktopCliConfig, platform: NodeJS.Platfo
     config.entry,
     config.nativeAddon,
     ...(config.nativeRuntimeDir == null ? [] : [config.nativeRuntimeDir]),
+    ...(config.nvrtcHeadersDir == null ? [] : [config.nvrtcHeadersDir]),
   ]) {
     if (!isAbsolute(path) || /[\0\r\n]/.test(path)) throw new Error('The app command has an invalid runtime path.');
   }
   if (platform === 'win32') {
     const runtimeDir = config.nativeRuntimeDir == null ? null : batchValue(config.nativeRuntimeDir);
+    const headersEnv =
+      config.nvrtcHeadersDir == null ? '' : `set "MLX_NVRTC_HEADERS_DIR=${batchValue(config.nvrtcHeadersDir)}"\r\n`;
     const runtimeEnv =
-      runtimeDir === null
-        ? ''
-        : `set "CUDA_HOME=${runtimeDir}"\r\nset "CUDA_PATH=${runtimeDir}"\r\nset "PATH=${runtimeDir};%PATH%"\r\nset "MLX_CUDA_USE_CUDNN_SDPA=0"\r\n`;
+      runtimeDir === null ? '' : `set "PATH=${runtimeDir};%PATH%"\r\n${headersEnv}set "MLX_CUDA_USE_CUDNN_SDPA=0"\r\n`;
     return `${WINDOWS_HEADER}setlocal DisableDelayedExpansion\r\nset "ELECTRON_RUN_AS_NODE=1"\r\nset "NAPI_RS_NATIVE_LIBRARY_PATH="\r\nset "MLX_CORE_NATIVE_LIBRARY_PATH=${batchValue(config.nativeAddon)}"\r\n${runtimeEnv}${
       config.modelsDir ? `set "MLX_MODELS_DIR=${batchValue(config.modelsDir)}"\r\n` : ''
     }"${batchValue(config.executable)}" "${batchValue(config.entry)}" %*\r\nexit /b %ERRORLEVEL%\r\n`;

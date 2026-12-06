@@ -209,6 +209,15 @@ describe('requiredBundleFiles', () => {
     expect(files).not.toContain('resources/app-update.yml');
   });
 
+  it('requires every bundle entry and kept package of the app', () => {
+    const files = requiredBundleFiles(false);
+    for (const file of ['resources/app/dist/main/index.js', 'resources/app/dist/cli.js']) {
+      expect(files).toContain(file);
+    }
+    expect(files).toContain('resources/app/node_modules/@mlx-node/core/index.cjs');
+    expect(files).toContain('resources/app/node_modules/@napi-rs/keyring-linux-arm64-gnu/keyring.linux-arm64-gnu.node');
+  });
+
   it('requires the updater config only for an auto-updating build', () => {
     expect(requiredBundleFiles(true)).toContain('resources/app-update.yml');
   });

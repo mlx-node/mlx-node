@@ -101,7 +101,7 @@ export function bundledCliProbeEnv(
  *   1. `@napi-rs/keyring` loads and instantiates `AsyncEntry`
  *   2. `@napi-rs/canvas` renders a 4x4 `#123456` canvas and reads back exact RGBA pixels
  *   3. `pdfjs-dist` legacy main + worker modules load and `wasm`/`cmaps`/`standard_fonts` are non-empty
- *   4. `@mlx-node/lm/dist/clairic-pdf.js` rasterizes a minimal 1-page `%PDF-1.4` to RGB24
+ *   4. the bundle's `dist/clairic-pdf.js` rasterizes a minimal 1-page `%PDF-1.4` to RGB24
  */
 export function buildPackagedRuntimeProbeScript(appDir: string): string {
   const escapedAppDir = JSON.stringify(appDir);
@@ -183,8 +183,8 @@ for (const subdir of ['wasm', 'cmaps', 'standard_fonts']) {
   }
 }
 
-// 4. @mlx-node/lm clairic-pdf end-to-end PDF rasterization
-const clairicPdfPath = join(appDir, 'node_modules', '@mlx-node', 'lm', 'dist', 'clairic-pdf.js');
+// 4. clairic-pdf end-to-end PDF rasterization, from the bundle
+const clairicPdfPath = join(appDir, 'dist', 'clairic-pdf.js');
 assertInsideApp('clairic-pdf', clairicPdfPath);
 const { renderClairicDocuments } = await import(pathToFileURL(clairicPdfPath).href);
 
@@ -379,7 +379,7 @@ export interface BundledCliLayout {
 export function bundledCliConfig(layout: BundledCliLayout, home: string): DesktopCliConfig {
   return {
     executable: layout.executable,
-    entry: join(layout.resourcesDir, 'app', 'node_modules', '@mlx-node', 'cli', 'dist', 'cli.js'),
+    entry: join(layout.resourcesDir, 'app', 'dist', 'cli.js'),
     nativeAddon: join(layout.resourcesDir, 'native', layout.addonFile),
     modelsDir: join(home, 'models'),
   };

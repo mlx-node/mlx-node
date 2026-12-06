@@ -45,8 +45,10 @@ export interface ChildEnvInput {
   nativeAddon: string;
   /** The models root chosen in the UI, or `null` to leave the default resolution alone. */
   modelsDir: string | null;
-  /** Packaged Windows runtime containing the addon, DLLs, and NVRTC headers. */
+  /** Packaged Windows runtime containing the addon and its DLLs. */
   nativeRuntimeDir?: string | null;
+  /** Packaged Windows: the per-user folder the addon installs NVRTC's bundled CUDA headers into. */
+  nvrtcHeadersDir?: string | null;
   /** Inherited environment, used to preserve the host's PATH entry casing and value. */
   baseEnv?: NodeJS.ProcessEnv;
 }
@@ -64,17 +66,23 @@ export function sidecarEnvOverrides(input: ChildEnvInput): Record<string, string
   return {
     [NATIVE_LIBRARY_PATH]: input.nativeAddon,
     ...modelsDirEnv(input.modelsDir),
-    ...(input.nativeRuntimeDir == null ? {} : windowsRuntimeEnv(input.nativeRuntimeDir, input.baseEnv ?? process.env)),
+    ...(input.nativeRuntimeDir == null
+      ? {}
+      : windowsRuntimeEnv(input.nativeRuntimeDir, input.nvrtcHeadersDir ?? null, input.baseEnv ?? process.env)),
   };
 }
 
-function windowsRuntimeEnv(runtimeDir: string, baseEnv: NodeJS.ProcessEnv): Record<string, string> {
+function windowsRuntimeEnv(
+  runtimeDir: string,
+  nvrtcHeadersDir: string | null,
+  baseEnv: NodeJS.ProcessEnv,
+): Record<string, string> {
   const pathName = Object.keys(baseEnv).find((name) => name.toUpperCase() === 'PATH') ?? 'PATH';
   const inheritedPath = baseEnv[pathName];
   return {
-    CUDA_HOME: runtimeDir,
-    CUDA_PATH: runtimeDir,
     [pathName]: inheritedPath ? `${runtimeDir};${inheritedPath}` : runtimeDir,
+    // The addon installs NVRTC's CUDA headers here and sets CUDA_HOME to them.
+    ...(nvrtcHeadersDir === null ? {} : { MLX_NVRTC_HEADERS_DIR: nvrtcHeadersDir }),
     // The supported Windows configuration avoids the cuDNN shutdown crash.
     MLX_CUDA_USE_CUDNN_SDPA: '0',
   };

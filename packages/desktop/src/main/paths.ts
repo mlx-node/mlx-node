@@ -38,6 +38,8 @@ export interface AppLayout {
   packaged: boolean;
   /** `app.getPath('userData')` — `appData/<DATA_DIR_NAME>`, pinned in index.ts. */
   userData: string;
+  /** `os.homedir()`: the per-user caches live under `<home>/.cache/mlx-node`. */
+  home: string;
   platform?: NodeJS.Platform;
   arch?: NodeJS.Architecture;
 }
@@ -90,6 +92,11 @@ export interface AppPaths {
    * addon links the system CUDA through its RUNPATH).
    */
   nativeRuntimeDir: string | null;
+  /**
+   * Packaged Windows only: where the addon installs NVRTC's bundled CUDA headers
+   * (`MLX_NVRTC_HEADERS_DIR`), outside the install folder so they survive upgrades.
+   */
+  nvrtcHeadersDir: string | null;
   /** Per-generation `MLX_INFERENCE_TRACE_FILE` directory. Created by the supervisor. */
   traceDir: string;
   settingsFile: string;
@@ -120,9 +127,8 @@ export function resolveAppPaths(layout: AppLayout): AppPaths {
   const nativeAddon = packaged ? join(resourcesPath, 'native', addon) : join(appPath, '..', 'core', addon);
   const windowsIcon = join(appPath, 'build', 'icon.ico');
   return {
-    cliEntry: packaged
-      ? join(appPath, 'node_modules', '@mlx-node', 'cli', 'dist', 'cli.js')
-      : join(appPath, '..', 'cli', 'dist', 'cli.js'),
+    // Packaged, the CLI is an entry of the app bundle (`scripts/app-layout.ts`).
+    cliEntry: packaged ? join(appPath, 'dist', 'cli.js') : join(appPath, '..', 'cli', 'dist', 'cli.js'),
     // Packaged, the SPA is copied next to the app as an extra resource so it can
     // be replaced without rebuilding the archive. In dev it is read straight out
     // of the dashboard workspace, so `vp build` in `packages/dashboard/ui` is
@@ -139,6 +145,7 @@ export function resolveAppPaths(layout: AppLayout): AppPaths {
     // path through `requireNative()`.
     nativeAddon,
     nativeRuntimeDir: packaged && windowsArm64 ? dirname(nativeAddon) : null,
+    nvrtcHeadersDir: packaged && windowsArm64 ? join(layout.home, '.cache', 'mlx-node', 'nvrtc-headers') : null,
     traceDir: join(userData, 'traces'),
     settingsFile: join(userData, 'settings.json'),
     trayIcon: windows

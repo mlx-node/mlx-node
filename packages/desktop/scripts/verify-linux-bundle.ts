@@ -34,7 +34,7 @@ import { basename, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { LINUX_CUDA_HEADER_MARKERS } from '../../core/linux-cuda-include.js';
-import { isBundledCudaRuntime, LINUX_ADDON, LINUX_EXECUTABLE } from './linux-payload.js';
+import { isBundledCudaRuntime, LINUX_ADDON, LINUX_APP_RUNTIME_FILES, LINUX_EXECUTABLE } from './linux-payload.js';
 import { verifyBundledCli, verifyPackagedCoreAddon } from './verify-cli.js';
 
 // ---------------------------------------------------------------------------
@@ -139,9 +139,7 @@ export function requiredBundleFiles(autoUpdates: boolean): string[] {
   return [
     LINUX_EXECUTABLE,
     'chrome-sandbox',
-    'resources/app/package.json',
-    'resources/app/dist/main/index.js',
-    'resources/app/dist/preload/index.cjs',
+    ...LINUX_APP_RUNTIME_FILES.map((file) => `resources/app/${file}`),
     'resources/app/build/icon.png',
     'resources/app/build/tray.png',
     'resources/app/build/tray@2x.png',
