@@ -3,6 +3,8 @@
  * Runs one shard of the compiled `mlx-core --lib` test binary, so CI builds it once
  * (`rust-lib-build`) and runs it on N runners. Shards are disjoint and cover every
  * non-ignored test; the weights below only balance the shards, they never filter.
+ * `rust-qwen4` also runs the `mlx-core-tests` qwen4_exp binary through it, one
+ * process per shard.
  *
  *   node .github/scripts/run-rust-lib-shard.ts <test-binary> <shard-1-based> <shard-count>
  *   node .github/scripts/run-rust-lib-shard.ts <test-binary> --verify <shard-count>

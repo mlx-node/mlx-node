@@ -1174,8 +1174,25 @@ jobs:
           echo "machine objects.githubusercontent.com login x-access-token password ${{ secrets.GITHUB_TOKEN }}" >> ~/.netrc
           chmod 600 ~/.netrc
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+
+      # One process per shard: a process keeps the memory of the tests it ran
+      # until it exits, and all qwen4_exp tests in one process (about 3 GB RSS
+      # and 4.6 GB footprint at the peak) drive a 7 GB runner into Metal GPU
+      # timeouts.
       - name: cargo test (qwen4_exp)
-        run: cargo test --locked -p mlx-core-tests --test qwen4_exp
+        run: |
+          set -euo pipefail
+          bin="$(cargo test --locked -p mlx-core-tests --test qwen4_exp --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "qwen4_exp") | .executable')"
+          test -x "$bin"
+          cd crates/mlx-core-tests
+          for shard in 1 2 3 4 5 6; do
+            node ../../.github/scripts/run-rust-lib-shard.ts "$bin" "$shard" 6
+          done
         env:
           RUST_BACKTRACE: 1
           RUST_TEST_THREADS: '1'
