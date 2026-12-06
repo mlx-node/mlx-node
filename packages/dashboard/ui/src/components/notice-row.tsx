@@ -2,24 +2,29 @@ import { Flag, ImageDown, ImageOff, RotateCw, TriangleAlert } from 'lucide-react
 import type { ReactElement } from 'react';
 
 import { hookNoteRow, hookRow, pictureRow, retryRow } from '../lib/chat-turns';
+import { formatClock } from '../lib/format';
 import type { TranscriptEntry } from '../lib/types';
 import { visibleText } from '../lib/work-tools';
 import { EventRow } from './arc-x/event-row/event-row';
 
 /**
  * A stored notice of the agent as one quiet event row, the same in the thread and on the Sessions page. `running`: its
- * turn runs now. The agent's own words are plain text with hidden characters shown as their codes.
+ * turn runs now. The agent's own words are plain text with hidden characters shown as their codes. `times`: the
+ * left-out picture notices this row stands for, its own first; the row counts them and its time names them all.
  */
 export function NoticeRow({
   entry,
   running,
+  times,
 }: {
   entry: Extract<TranscriptEntry, { kind: 'notice' }>;
   running: boolean;
+  times?: readonly number[];
 }): ReactElement {
+  const folded = times !== undefined && times.length > 1 ? times : null;
   const view =
     entry.code === 'picture'
-      ? pictureRow(entry)
+      ? pictureRow(entry, folded?.length)
       : entry.code === 'hook'
         ? hookRow(entry)
         : entry.code === 'hook-note'
@@ -48,6 +53,7 @@ export function NoticeRow({
         tone={view.tone}
         detail={view.detail === undefined ? undefined : visibleText(view.detail)}
         ts={counted ? undefined : entry.ts}
+        timeTitle={folded === null ? undefined : folded.map((ts) => formatClock(ts)).join(', ')}
       />
     </div>
   );

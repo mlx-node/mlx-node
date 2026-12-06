@@ -21,6 +21,8 @@
 //!   typed values the schema does not admit.
 //! - `allOf` branches intersect (vLLM unions them); an empty intersection
 //!   leaves the value as parsed.
+//! - A bare-text string written as a JSON string literal of one token
+//!   (` "mlx_web__web_search"`) becomes that token (vLLM keeps the quotes).
 
 use std::sync::Arc;
 
@@ -322,12 +324,27 @@ fn coerce_str(raw: &str, types: TypeSet) -> Value {
         return v;
     }
     if types.has(TypeSet::STRING) {
-        return Value::String(raw.to_string());
+        return Value::String(quoted_token(raw).unwrap_or_else(|| raw.to_string()));
     }
     if is_integer_literal(raw) && parse_integer(raw).is_none() {
         return Value::String(raw.to_string());
     }
     parse_js_safe(raw).unwrap_or_else(|| Value::String(raw.to_string()))
+}
+
+/// The content of a bare-text string the model wrote as a JSON string literal
+/// holding one token, such as ` "mlx_web__web_search"`: these templates write
+/// strings without quotes, so the quotes are a slip that would break a name,
+/// path or URL. A literal with whitespace inside (`"exact phrase"`) keeps its
+/// quotes; vLLM keeps them in every case.
+fn quoted_token(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    if text.len() < 3 || !text.starts_with('"') || !text.ends_with('"') {
+        return None;
+    }
+    let token: String = serde_json::from_str(text).ok()?;
+    let plain = |c: char| !c.is_whitespace() && !c.is_control() && c != '"' && c != '\\';
+    (!token.is_empty() && token.chars().all(plain)).then_some(token)
 }
 
 /// JSON-parse `raw`, refusing any result holding an integer beyond
@@ -720,6 +737,60 @@ mod tests {
         assert_eq!(
             calls[0].arguments,
             json!({"content": "{\"a\": 1}", "meta": {"n": 2}, "n": null, "free": "9"})
+        );
+    }
+
+    #[test]
+    fn coerce_str_unquotes_a_one_token_literal() {
+        let string = types(json!({"type": "string"}));
+        let str_or_null = types(json!({"type": ["string", "null"]}));
+        for (raw, want) in [
+            (" \"mlx_web__web_search\"", json!("mlx_web__web_search")),
+            ("\"src/main.rs\"\n", json!("src/main.rs")),
+            (
+                "\"https://example.com/a?b=1\"",
+                json!("https://example.com/a?b=1"),
+            ),
+            ("\"caf\\u00e9\"", json!("café")),
+            ("\"exact phrase\"", json!("\"exact phrase\"")),
+            ("\"\"", json!("\"\"")),
+            ("\"a\\\"b\"", json!("\"a\\\"b\"")),
+            ("\"a\\tb\"", json!("\"a\\tb\"")),
+            ("\"a\" \"b\"", json!("\"a\" \"b\"")),
+            ("\"open", json!("\"open")),
+            ("name", json!("name")),
+        ] {
+            assert_eq!(coerce_str(raw, string), want, "{raw}");
+        }
+        assert_eq!(coerce_str("\"name\"", str_or_null), json!("name"));
+        assert_eq!(coerce_str("\"null\"", str_or_null), json!("null"));
+    }
+
+    #[test]
+    fn coerce_calls_unquotes_a_one_token_tool_name() {
+        let s = schemas(&[tool(
+            "use_tool",
+            Some(
+                r#"{"tool_name": {"type": "string"}, "tool_input": {"type": "object"},
+                    "query": {"type": "string"}, "free": {"description": "untyped"}}"#,
+            ),
+        )]);
+        let mut calls = vec![raw_call(
+            "use_tool",
+            json!({"tool_name": " \"mlx_web__web_search\"", "tool_input": {"query": "Metal 4"},
+                   "query": "\"exact phrase\"", "free": "\"kept\""}),
+            &[
+                ("tool_name", " \"mlx_web__web_search\""),
+                ("tool_input", "{\"query\": \"Metal 4\"}"),
+                ("query", "\"exact phrase\""),
+                ("free", "\"kept\""),
+            ],
+        )];
+        s.coerce_calls(&mut calls);
+        assert_eq!(
+            calls[0].arguments,
+            json!({"tool_name": "mlx_web__web_search", "tool_input": {"query": "Metal 4"},
+                   "query": "\"exact phrase\"", "free": "\"kept\""})
         );
     }
 

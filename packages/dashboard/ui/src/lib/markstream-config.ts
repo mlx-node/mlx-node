@@ -4,7 +4,7 @@
  * Rule names are markstream's own; the corpus test in `chat-markdown-lib.test.ts` fails when a bump renames one.
  */
 
-import type { MarkdownIt, ParsedNode, ParseOptions } from 'stream-markdown-parser';
+import type { MarkdownIt, ParsedNode } from 'stream-markdown-parser';
 
 /** The `:::name` containers stream-markdown-parser registers. */
 const CONTAINERS = ['admonition', 'info', 'warning', 'error', 'tip', 'danger', 'note', 'caution'] as const;
@@ -43,8 +43,8 @@ export function chatMarkdownIt(md: MarkdownIt): MarkdownIt {
     ],
     true,
   );
-  // The inline 'reference' rule is markstream's `[n]` mark: its tokens stop the parser from reusing settled blocks,
-  // so it is off while an answer streams (see `chatCiteMarkdownIt`).
+  // The inline 'reference' rule is markstream's `[n]` mark: on only for an answer that cites sources
+  // (`chatCiteMarkdownIt`).
   md.inline.ruler.disable(['reference', 'math', 'ins', 'mark', 'sub', 'sup', 'footnote_ref', 'footnote_inline'], true);
   // Emphasis pairs after markdown-it's nesting cap, and the tree builder recurses once per level (quadratic, then a
   // stack overflow), so a run nested deeper than the cap stays its source text.
@@ -79,8 +79,6 @@ export function chatCiteMarkdownIt(md: MarkdownIt): MarkdownIt {
   md.inline.ruler.enable(['reference']);
   return md;
 }
-
-export const CHAT_PARSE_OPTIONS: ParseOptions = { reuseStableTopLevelNodes: true };
 
 /** The words of inline nodes, as a link's visible text. */
 export function nodeWords(nodes: readonly ParsedNode[] | undefined): string {

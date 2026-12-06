@@ -1070,7 +1070,7 @@ describe('AgentTimeline woken turn', () => {
     for (const property of ['--idle-line', 'background', 'border-radius']) {
       const line = cssValue(rules, ".span[data-kind='idle']", property);
       expect(line).toBeDefined();
-      expect(cssValue(rules, ".swatch[data-swatch='idle']", property)).toBe(line);
+      expect(cssValue(rules, ".swatch[data-kind='idle']", property)).toBe(line);
     }
   });
 

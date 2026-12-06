@@ -2,6 +2,8 @@ import { CircleCheck, CircleX, CornerDownRight, Pause, Play, RotateCcw, RotateCw
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Fragment,
+  memo,
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -9,7 +11,9 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type FocusEvent,
   type KeyboardEvent,
+  type MouseEvent,
   type PointerEvent,
   type ReactElement,
   type ReactNode,
@@ -25,6 +29,7 @@ import SegmentedControl from '../../arc/segmented-control/segmented-control';
 import { ChartTable } from '../chart/chart-table';
 import { IconButton } from '../icon-button/icon-button';
 import { LiveDot } from '../live-dot/live-dot';
+import { MiddleText } from '../middle-text/middle-text';
 import { ModelLogo } from '../model-badge/model-logos';
 import { motionX } from '../motion/motion';
 import { useEntrance, useRichMotion } from '../motion/use-entrance';
@@ -36,6 +41,7 @@ import {
   axisTicks,
   cardPlace,
   drawnSpans,
+  handoffLegs,
   isPending,
   liveAxisEnd,
   liveNow,
@@ -106,8 +112,19 @@ const KIND_WORD: Record<AgentSpan['kind'], string> = {
   run: 'Ran',
   idle: 'Idle',
 };
+/** Card lines on a subagent span that a handoff link reaches. */
+const HANDOFF_NOTE = {
+  started: (lane: string, at: string): string => `Started by ${lane} at ${at}`,
+  startFailed: (at: string): string => `Start failed at ${at}`,
+  returned: (lane: string, at: string): string => `Returned to ${lane} at ${at}`,
+  returnFailed: (at: string): string => `Return failed at ${at}`,
+};
 const ENTRANCE_STEPS = 4;
 const TOKENS_TITLE = 'Prompt and output tokens of the turns that finished by this point';
+/** A playing replay renders at most once per this many ms (about 20 a second); bars and the playhead follow `--now`. */
+const REPLAY_RENDER_MS = 48;
+const SPAN_HEAD = ['Lane', 'Kind', 'Detail', 'Start', 'End', 'Duration', 'Status'] as const;
+const HANDOFF_HEAD = ['Subagent', 'Event', 'At', 'Status'] as const;
 
 function minutesClock(ms: number): string {
   const total = Math.floor(ms / 1000);
@@ -161,6 +178,15 @@ function Sized({ text, reserve = [] }: { text: ReactNode; reserve?: readonly str
   );
 }
 
+/** A figure on the status line: ink, where the words around it stay secondary. */
+function figure(node: ReactNode): ReactElement {
+  return <span className={styles.value}>{node}</span>;
+}
+
+function laneText(lane: AgentLane | undefined): string {
+  return lane === undefined ? '' : lane.model !== undefined ? `${lane.name} · ${lane.model}` : lane.name;
+}
+
 interface StatusPart {
   key: string;
   node: ReactNode;
@@ -179,8 +205,8 @@ interface CardLayerProps {
   spanId: string | undefined;
   card: ReactElement | null;
   rich: boolean;
-  /** Changes whenever the timeline's own layout may have moved the span. */
-  layout: string;
+  /** A new value whenever the timeline's own layout may have moved the span; never one per replay frame. */
+  layout: unknown;
   buttons: RefObject<Map<string, HTMLButtonElement>>;
   labels: RefObject<HTMLDivElement | null>;
 }
@@ -189,7 +215,7 @@ interface CardLayerProps {
  * The detail card in a window-sized layer on the body, so no ancestor of the timeline clips it. It follows its span on
  * every scroll and resize and is removed while the span is out of view.
  */
-function CardLayer(props: CardLayerProps): ReactElement | null {
+const CardLayer = memo(function CardLayer(props: CardLayerProps): ReactElement | null {
   const { spanId, buttons, labels, layout, rich, card } = props;
   const measureRef = useRef<HTMLDivElement | null>(null);
   const [spot, setSpot] = useState<CardSpot | null>(null);
@@ -198,25 +224,41 @@ function CardLayer(props: CardLayerProps): ReactElement | null {
   useLayoutEffect(() => {
     const button = spanId === undefined ? undefined : buttons.current.get(spanId);
     const measure = measureRef.current;
-    let next: CardSpot | null = null;
-    if (spanId !== undefined && button !== undefined && measure !== null) {
-      const rect = button.getBoundingClientRect();
-      const { view, limits } = clipBoxes(button);
-      const labelsRight = labels.current?.getBoundingClientRect().right;
-      if (labelsRight !== undefined) view.left = Math.max(view.left, labelsRight);
-      const shown = boxInView(rect, view);
-      if (shown !== null) {
-        const size = { width: measure.offsetWidth, height: measure.offsetHeight };
-        const at = cardPlace({ left: shown.left, top: rect.top, bottom: rect.bottom }, size, limits);
-        next = { id: spanId, x: at.x, y: at.y, height: size.height, morph: spot !== null && spot.id !== spanId };
-      }
+    if (spanId === undefined || button === undefined || measure === null) {
+      setSpot(null);
+      return undefined;
     }
-    const changed =
-      next === null
-        ? spot !== null
-        : spot === null || spot.id !== next.id || spot.x !== next.x || spot.y !== next.y || spot.height !== next.height;
-    if (changed) setSpot(next);
-  }, [spanId, buttons, labels, layout, moved, spot]);
+    // The clip boxes change only on a scroll, a resize or new data, which all run this effect again. The playhead
+    // resizes the bar between those (CSS `--now`), so the observer places the card again against the same boxes.
+    const { view, limits } = clipBoxes(button);
+    const labelsRight = labels.current?.getBoundingClientRect().right;
+    if (labelsRight !== undefined) view.left = Math.max(view.left, labelsRight);
+    const place = (): void => {
+      const rect = button.getBoundingClientRect();
+      const shown = boxInView(rect, view);
+      if (shown === null) {
+        setSpot(null);
+        return;
+      }
+      const size = { width: measure.offsetWidth, height: measure.offsetHeight };
+      const at = cardPlace({ left: shown.left, top: rect.top, bottom: rect.bottom }, size, limits);
+      setSpot((current) =>
+        current !== null &&
+        current.id === spanId &&
+        current.x === at.x &&
+        current.y === at.y &&
+        current.height === size.height
+          ? current
+          : { id: spanId, x: at.x, y: at.y, height: size.height, morph: current !== null && current.id !== spanId },
+      );
+    };
+    place();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(place);
+    observer.observe(button);
+    observer.observe(measure);
+    return () => observer.disconnect();
+  }, [spanId, buttons, labels, layout, moved]);
 
   useEffect(() => {
     if (spanId === undefined) return;
@@ -254,7 +296,77 @@ function CardLayer(props: CardLayerProps): ReactElement | null {
     </div>,
     document.body,
   );
+});
+
+/** Handlers shared by every bar; each reads the bar's id from `data-span`, so they never change. */
+interface SpanEvents {
+  ref: (node: HTMLButtonElement | null) => (() => void) | undefined;
+  onPointerEnter: (event: PointerEvent<HTMLButtonElement>) => void;
+  onPointerLeave: (event: PointerEvent<HTMLButtonElement>) => void;
+  onFocus: (event: FocusEvent<HTMLButtonElement>) => void;
+  onBlur: (event: FocusEvent<HTMLButtonElement>) => void;
+  onClick: (event: MouseEvent<HTMLButtonElement>) => void;
 }
+
+interface SpanBarProps {
+  span: AgentSpan;
+  name: string;
+  stale: boolean;
+  /** The last drawn span of its lane. */
+  last: boolean;
+  pending: boolean;
+  arrive: boolean;
+  dim: boolean;
+  pressed: boolean;
+  tabbable: boolean;
+  events: SpanEvents;
+}
+
+/** One bar. Every prop is a value or stable, so a replay render redraws only the bars whose own state changed. */
+const SpanBar = memo(function SpanBar(props: SpanBarProps): ReactElement {
+  const { span, events } = props;
+  const staleRunning = props.stale && span.status === 'running';
+  const status = staleRunning ? 'unfinished' : span.status;
+  const open = staleRunning ? (span.open === 'start' ? 'both' : 'end') : span.open;
+  const length = span.endMs === null ? 1e9 : Math.max(0, span.endMs - span.startMs) / 1000;
+  const cutEnd = span.cut === 'end' || span.cut === 'both';
+  return (
+    <button
+      ref={events.ref}
+      type="button"
+      className={styles.span}
+      data-span={span.id}
+      data-kind={span.kind}
+      data-status={status}
+      data-open={open}
+      data-cut={span.cut}
+      data-retry={span.retry !== undefined ? '' : undefined}
+      data-pending={props.pending ? '' : undefined}
+      data-arrive={props.arrive ? '' : undefined}
+      data-tail={props.last && status === 'unfinished' && !cutEnd ? '' : undefined}
+      data-dim={props.dim ? '' : undefined}
+      aria-pressed={props.pressed}
+      aria-label={props.name}
+      tabIndex={props.tabbable ? 0 : -1}
+      style={{ '--s': span.startMs / 1000, '--d': length } as CSSProperties}
+      onPointerEnter={events.onPointerEnter}
+      onPointerLeave={events.onPointerLeave}
+      onFocus={events.onFocus}
+      onBlur={events.onBlur}
+      onClick={events.onClick}
+    >
+      {span.status === 'failed' ? (
+        <span className={styles.glyph} aria-hidden="true">
+          <CircleX size={10} />
+        </span>
+      ) : span.retry !== undefined ? (
+        <span className={styles.glyph} aria-hidden="true">
+          <RotateCw size={10} />
+        </span>
+      ) : null}
+    </button>
+  );
+});
 
 /** One agent turn as lanes of spans, with handoffs, a scrubbable replay of recorded times and a live follow mode. */
 export function AgentTimeline(props: AgentTimelineProps): ReactElement {
@@ -262,7 +374,10 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
   const handoffs = useMemo(() => props.handoffs ?? [], [props.handoffs]);
   const reports = useMemo(() => props.reports ?? [], [props.reports]);
   const clock = props.clock ?? browserClock;
-  const format = props.formatDuration ?? ((ms: number) => defaultDuration(ms));
+  const formatProp = props.formatDuration;
+  const format = useMemo(() => formatProp ?? ((ms: number) => defaultDuration(ms)), [formatProp]);
+  const axisUnitProp = props.axisUnit;
+  const axisUnitOf = useMemo(() => axisUnitProp ?? secondsAxis(format), [axisUnitProp, format]);
   const staticMotion = useStaticMotion();
   const rich = useRichMotion();
   const duration = Math.max(1, props.durationMs);
@@ -312,6 +427,8 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
 
   const pos = useRef(mode.kind === 'live' ? viewT : duration);
   const viewRef = useRef({ count: -1, quantum: -1, t: viewT });
+  /** Wall time a playing replay has run since its last render. */
+  const sinceRender = useRef(0);
 
   if (seenDuration !== duration) {
     setSeenDuration(duration);
@@ -355,11 +472,13 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
       ? Math.max(liveAxis, liveAxisEnd(Math.max(mode.atMs, duration)))
       : liveAxis;
   const t = settled ? duration : stale ? mode.atMs : viewT;
-  const axisUnitOf = props.axisUnit ?? secondsAxis(format);
   const unit = axisUnitOf(axisMs);
+  const wordAxisMs = Math.min(axisMs, 59_999);
   /** An offset in words: the axis unit of an axis under a minute, then m:ss as on the status line. */
-  const wordUnit = axisUnitOf(Math.min(axisMs, 59_999));
-  const offset = (ms: number): string => (ms >= 60_000 ? minutesClock(ms) : wordUnit.format(Math.max(0, ms)));
+  const offset = useMemo(() => {
+    const wordUnit = axisUnitOf(wordAxisMs);
+    return (ms: number): string => (ms >= 60_000 ? minutesClock(ms) : wordUnit.format(Math.max(0, ms)));
+  }, [axisUnitOf, wordAxisMs]);
 
   const laneIndex = useMemo(() => new Map(lanes.map((lane, index) => [lane.id, index])), [lanes]);
   const placed = useMemo(
@@ -384,11 +503,12 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
     trackRef.current?.style.setProperty('--now', String(ms / 1000));
   };
 
-  const syncView = (ms: number, followsClock: boolean): void => {
+  /** Renders when the playhead crossed an event or a status-text step; returns whether it did. */
+  const syncView = (ms: number, followsClock: boolean): boolean => {
     const count = countBelow(eventTimes, ms);
     const step = quantum(ms, followsClock);
     const seen = viewRef.current;
-    if (count === seen.count && step === seen.quantum) return;
+    if (count === seen.count && step === seen.quantum) return false;
     if (rich && count !== seen.count && ms > seen.t) {
       const crossed = sortedHandoffs.filter((handoff) => handoff.atMs >= seen.t && handoff.atMs < ms);
       if (crossed.length > 0) setArrived((current) => new Set([...current, ...crossed.map((handoff) => handoff.id)]));
@@ -402,10 +522,12 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
     }
     viewRef.current = { count, quantum: step, t: ms };
     setViewT(ms);
+    return true;
   };
 
   const jumpTo = (ms: number, next: Phase): void => {
     pos.current = ms;
+    sinceRender.current = 0;
     viewRef.current = { count: countBelow(eventTimes, ms), quantum: quantum(ms, false), t: ms };
     setArrived(new Set());
     setArrivedSpans(new Set());
@@ -439,7 +561,9 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
     }
     pos.current = next;
     writeNow(next);
-    syncView(next, false);
+    // A render held back here still comes on a later frame: viewRef keeps the last rendered state.
+    sinceRender.current += dt;
+    if (sinceRender.current >= REPLAY_RENDER_MS && syncView(next, false)) sinceRender.current = 0;
   });
 
   useLayoutEffect(() => {
@@ -468,19 +592,72 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
       jumpTo(0, 'playing');
       return;
     }
+    sinceRender.current = 0;
     setPhase('playing');
   };
 
-  const shown = drawn.filter((span) => !isPending(span, t, settled));
   const stop = tabStop(activeId, drawn, t, settled);
-  const path = selectionPath(selectedId, drawn, handoffs, mainLane);
-  const laneOrder = lanes.map((lane) => lane.id);
+  const path = useMemo(
+    () => selectionPath(selectedId, drawn, handoffs, mainLane),
+    [selectedId, drawn, handoffs, mainLane],
+  );
+  const laneOrder = useMemo(() => lanes.map((lane) => lane.id), [lanes]);
+  const drawnById = useMemo(() => new Map(drawn.map((span) => [span.id, span])), [drawn]);
+  const drawnByLane = useMemo(() => {
+    const byLane = new Map<string, AgentSpan[]>();
+    for (const span of drawn) {
+      const list = byLane.get(span.laneId);
+      if (list === undefined) byLane.set(span.laneId, [span]);
+      else list.push(span);
+    }
+    return byLane;
+  }, [drawn]);
+  const lastOfLane = useMemo(() => {
+    const last = new Map<string, string>();
+    for (const span of drawn) last.set(span.laneId, span.id);
+    return new Set(last.values());
+  }, [drawn]);
+  const legs = useMemo(() => handoffLegs(drawn, handoffs, mainLane), [drawn, handoffs, mainLane]);
 
   const focusSpan = (id: string | null): void => {
     if (id === null) return;
     setActiveId(id);
     buttons.current.get(id)?.focus();
   };
+
+  const spanEvents = useMemo<SpanEvents>(() => {
+    const idOf = (event: { currentTarget: HTMLElement }): string => event.currentTarget.dataset.span ?? '';
+    const map = buttons.current;
+    return {
+      ref: (node) => {
+        if (node === null) return undefined;
+        const id = node.dataset.span ?? '';
+        map.set(id, node);
+        return () => {
+          if (map.get(id) === node) map.delete(id);
+        };
+      },
+      onPointerEnter: (event) => setHoverId(idOf(event)),
+      onPointerLeave: (event) => {
+        const id = idOf(event);
+        setHoverId((current) => (current === id ? null : current));
+      },
+      onFocus: (event) => {
+        const id = idOf(event);
+        setActiveId(id);
+        setFocusId(id);
+      },
+      onBlur: (event) => {
+        const id = idOf(event);
+        setFocusId((current) => (current === id ? null : current));
+      },
+      onClick: (event) => {
+        const id = idOf(event);
+        setActiveId(id);
+        setSelectedId((current) => (current === id ? null : id));
+      },
+    };
+  }, []);
 
   useLayoutEffect(() => {
     const focused = document.activeElement;
@@ -495,6 +672,7 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
       event.preventDefault();
       return;
     }
+    const shown = drawn.filter((span) => !isPending(span, t, settled));
     if (target === plotRef.current) {
       if ((event.key === 'ArrowRight' || event.key === 'ArrowDown') && shown.length > 0) {
         focusSpan(shown[0]!.id);
@@ -549,10 +727,9 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
   };
 
   // Card: hovered, else focused, else selected; never a pending span.
-  const cardId = [hoverId, focusId, selectedId].find(
-    (id) => id !== null && drawn.some((span) => span.id === id && !isPending(span, t, settled)),
-  );
-  const cardSpan = cardId === undefined ? undefined : drawn.find((span) => span.id === cardId);
+  const cardSpan = [hoverId, focusId, selectedId]
+    .map((id) => (id === null ? undefined : drawnById.get(id)))
+    .find((span) => span !== undefined && !isPending(span, t, settled));
 
   useEffect(() => {
     const frame = frameRef.current;
@@ -562,36 +739,46 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
     return () => observer.disconnect();
   }, []);
 
-  // Words.
-  const spanEnd = (span: AgentSpan): number =>
-    span.endMs ?? (live ? t : stale ? mode.atMs : Math.max(span.startMs, duration));
-  const staleRunning = (span: AgentSpan): boolean => stale && span.status === 'running';
-  const laneOf = (span: AgentSpan): AgentLane | undefined => lanes[laneIndex.get(span.laneId) ?? -1];
+  // Words. They change with the data, the mode and, for a running span, the live clock; never with a replay frame.
+  const runningEnd = live ? t : stale ? mode.atMs : duration;
+  const spanEnd = useCallback(
+    (span: AgentSpan): number => span.endMs ?? (recorded ? Math.max(span.startMs, runningEnd) : runningEnd),
+    [recorded, runningEnd],
+  );
+  const laneOf = useCallback(
+    (span: AgentSpan): AgentLane | undefined => lanes[laneIndex.get(span.laneId) ?? -1],
+    [lanes, laneIndex],
+  );
   const asOf = mode.kind === 'stale' ? mode.asOfText : '';
-  const spanName = (span: AgentSpan): string => {
-    const end = spanEnd(span);
-    const parts = [
-      laneOf(span)?.name ?? '',
-      span.label,
-      format(end - span.startMs),
-      `from ${offset(span.startMs)} to ${span.endMs === null ? 'now' : offset(end)}`,
-    ];
-    if (span.status === 'failed') parts.push('failed');
-    if (span.retry !== undefined) parts.push(span.retry);
-    if (span.status === 'running') parts.push(stale ? `running as of ${asOf}` : 'running');
-    if (span.status === 'unfinished') parts.push('not finished');
-    if (span.open === 'start' || span.open === 'both') parts.push('start not recorded');
-    if (span.open === 'end' || span.open === 'both') parts.push('end not recorded');
-    if (span.cut === 'start' || span.cut === 'both') parts.push('began before this turn');
-    if (span.cut === 'end' || span.cut === 'both') parts.push('went on after this turn');
-    return parts.join(', ');
-  };
+  const spanName = useCallback(
+    (span: AgentSpan): string => {
+      const end = spanEnd(span);
+      const parts = [
+        laneOf(span)?.name ?? '',
+        span.label,
+        format(end - span.startMs),
+        `from ${offset(span.startMs)} to ${span.endMs === null ? 'now' : offset(end)}`,
+      ];
+      if (span.status === 'failed') parts.push('failed');
+      if (span.retry !== undefined) parts.push(span.retry);
+      if (span.status === 'running') parts.push(stale ? `running as of ${asOf}` : 'running');
+      if (span.status === 'unfinished') parts.push('not finished');
+      if (span.open === 'start' || span.open === 'both') parts.push('start not recorded');
+      if (span.open === 'end' || span.open === 'both') parts.push('end not recorded');
+      if (span.cut === 'start' || span.cut === 'both') parts.push('began before this turn');
+      if (span.cut === 'end' || span.cut === 'both') parts.push('went on after this turn');
+      return parts.join(', ');
+    },
+    [spanEnd, laneOf, format, offset, stale, asOf],
+  );
+  const names = useMemo(() => new Map(drawn.map((span) => [span.id, spanName(span)])), [drawn, spanName]);
 
   const tokens = tokensAt(reports, mainLane, t, turnStart);
-  const subagentsText = (count: number, figure: number, withCount: boolean, before = false): string =>
-    (withCount
-      ? `${formatNumber(figure)} in ${formatCountNoun(count, 'subagent', 'subagents')}`
-      : `${formatNumber(figure)} in subagents`) + (before ? ' before the turn' : '');
+  const subagentWords = (count: number, withCount: boolean, before = false): string =>
+    (withCount ? ` in ${formatCountNoun(count, 'subagent', 'subagents')}` : ' in subagents') +
+    (before ? ' before the turn' : '');
+  const subagentsText = (count: number, amount: number, withCount: boolean, before = false): string =>
+    `${formatNumber(amount)}${subagentWords(count, withCount, before)}`;
   const swap = (text: string, char = false): ReactNode =>
     rich ? <SwapText text={text} granularity={char ? 'char' : 'text'} /> : text;
 
@@ -618,9 +805,9 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
     word = swap(playing ? 'Replaying' : t > 0 ? 'Paused' : 'Ready');
   }
   statusParts.push({ key: 'word', node: word });
-  if (live) statusParts.push({ key: 'time', node: <Sized text={liveTime(t - turnStart)} /> });
-  else if (stale) statusParts.push({ key: 'time', node: `as of ${mode.asOfText}` });
-  else if (settled) statusParts.push({ key: 'time', node: outcome.detail ?? turnTotal });
+  if (live) statusParts.push({ key: 'time', node: <Sized text={figure(liveTime(t - turnStart))} /> });
+  else if (stale) statusParts.push({ key: 'time', node: <span>as of {figure(mode.asOfText)}</span> });
+  else if (settled) statusParts.push({ key: 'time', node: outcome.detail ?? figure(turnTotal) });
   else {
     const left = timeText(t);
     statusParts.push({
@@ -629,8 +816,9 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
         <Sized
           text={
             <>
-              {t >= 60_000 ? swap(left, true) : left}
-              {` of ${total}`}
+              {figure(t >= 60_000 ? swap(left, true) : left)}
+              {' of '}
+              {figure(total)}
             </>
           }
           reserve={[
@@ -642,24 +830,39 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
       ),
     });
   }
-  if (idleText !== null && (live || stale || settled)) statusParts.push({ key: 'idle', node: idleText });
+  if (idleText !== null && (live || stale || settled)) {
+    statusParts.push({ key: 'idle', node: <span>after {figure(format(turnStart))} idle</span> });
+  }
   if (tokens.main !== null && !live && !stale && outcome.detail === undefined) {
     statusParts.push({
       key: 'main',
-      node: <span title={TOKENS_TITLE}>{swap(`${formatNumber(tokens.main)} tokens`, true)}</span>,
+      node: (
+        <span title={TOKENS_TITLE}>
+          {figure(swap(formatNumber(tokens.main), true))}
+          {' tokens'}
+        </span>
+      ),
     });
   }
   if (tokens.sub !== null) {
     statusParts.push({
       key: 'sub',
-      node: <span title={TOKENS_TITLE}>{swap(subagentsText(tokens.subLanes, tokens.sub, settled), true)}</span>,
+      node: (
+        <span title={TOKENS_TITLE}>
+          {figure(swap(formatNumber(tokens.sub), true))}
+          {subagentWords(tokens.subLanes, settled)}
+        </span>
+      ),
     });
   }
   if (tokens.before !== null) {
     statusParts.push({
       key: 'before',
       node: (
-        <span title={TOKENS_TITLE}>{swap(subagentsText(tokens.beforeLanes, tokens.before, settled, true), true)}</span>
+        <span title={TOKENS_TITLE}>
+          {figure(swap(formatNumber(tokens.before), true))}
+          {subagentWords(tokens.beforeLanes, settled, true)}
+        </span>
       ),
     });
   }
@@ -678,44 +881,90 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
   const ticks = axisTicks(axisMs, unit.unitMs);
   const plotName =
     drawn.length === 0 ? 'Steps, none recorded' : stop === null ? `Steps, none reached at ${replayTime(t)}` : 'Steps';
-  const anyOpen = drawn.some((span) => span.open !== undefined || span.status === 'unfinished' || staleRunning(span));
-  const legend: Array<{ key: string; label: string; mark: ReactNode }> = [];
-  const swatch = (kind: string): ReactNode => <span className={styles.swatch} data-swatch={kind} aria-hidden="true" />;
-  if (placed.some((span) => span.kind === 'generate'))
-    legend.push({ key: 'generate', label: 'Generating', mark: swatch('generate') });
-  if (placed.some((span) => span.kind === 'tool'))
-    legend.push({ key: 'tool', label: 'Tool call', mark: swatch('tool') });
-  if (placed.some((span) => span.kind === 'wait')) legend.push({ key: 'wait', label: 'Waiting', mark: swatch('wait') });
-  if (placed.some((span) => span.kind === 'idle')) legend.push({ key: 'idle', label: 'Idle', mark: swatch('idle') });
-  if (handoffs.length > 0) {
-    legend.push({ key: 'handoff', label: 'Handoff', mark: <CornerDownRight size={13} aria-hidden="true" /> });
-  }
-  if (placed.some((span) => span.status === 'failed') || handoffs.some((handoff) => handoff.failed === true)) {
-    legend.push({
-      key: 'failed',
-      label: 'Failed',
-      mark: <CircleX size={13} aria-hidden="true" className={styles.danger} />,
-    });
-  }
-  if (placed.some((span) => span.retry !== undefined)) {
-    legend.push({ key: 'retry', label: 'Retried', mark: <RotateCw size={13} aria-hidden="true" /> });
-  }
-  if (placed.some((span) => span.kind === 'run'))
-    legend.push({ key: 'run', label: 'No step record', mark: swatch('run') });
-  if (anyOpen) legend.push({ key: 'open', label: 'Time not recorded', mark: swatch('open') });
 
-  const lastOfLane = new Set<string>();
-  {
-    const last = new Map<string, AgentSpan>();
-    for (const span of drawn) last.set(span.laneId, span);
-    for (const span of last.values()) lastOfLane.add(span.id);
-  }
+  const legend = useMemo(() => {
+    const kinds = new Set<AgentSpan['kind']>();
+    let failed = handoffs.some((handoff) => handoff.failed === true);
+    let retried = false;
+    for (const span of placed) {
+      kinds.add(span.kind);
+      if (span.status === 'failed') failed = true;
+      if (span.retry !== undefined) retried = true;
+    }
+    const anyOpen = drawn.some(
+      (span) => span.open !== undefined || span.status === 'unfinished' || (stale && span.status === 'running'),
+    );
+    const swatch = (kind: AgentSpan['kind']): ReactNode => (
+      <span className={styles.swatch} data-kind={kind} aria-hidden="true" />
+    );
+    const entries: Array<{ key: string; label: string; mark: ReactNode }> = [];
+    if (kinds.has('generate')) entries.push({ key: 'generate', label: 'Generating', mark: swatch('generate') });
+    if (kinds.has('tool')) entries.push({ key: 'tool', label: 'Tool call', mark: swatch('tool') });
+    if (kinds.has('wait')) entries.push({ key: 'wait', label: 'Waiting', mark: swatch('wait') });
+    if (kinds.has('idle')) entries.push({ key: 'idle', label: 'Idle', mark: swatch('idle') });
+    if (handoffs.length > 0) {
+      entries.push({ key: 'handoff', label: 'Handoff', mark: <CornerDownRight size={13} aria-hidden="true" /> });
+    }
+    if (failed) {
+      entries.push({
+        key: 'failed',
+        label: 'Failed',
+        mark: <CircleX size={13} aria-hidden="true" className={styles.danger} />,
+      });
+    }
+    if (retried) entries.push({ key: 'retry', label: 'Retried', mark: <RotateCw size={13} aria-hidden="true" /> });
+    if (kinds.has('run')) entries.push({ key: 'run', label: 'No step record', mark: swatch('run') });
+    if (anyOpen) {
+      entries.push({
+        key: 'open',
+        label: 'Time not recorded',
+        mark: <span className={styles.swatch} data-swatch="open" aria-hidden="true" />,
+      });
+    }
+    if (entries.length === 0) return null;
+    return (
+      <ul className={styles.legend} aria-label="Legend">
+        {entries.map((entry) => (
+          <li key={entry.key} className={styles.legendItem}>
+            {entry.mark}
+            {entry.label}
+          </li>
+        ))}
+      </ul>
+    );
+  }, [placed, drawn, handoffs, stale]);
 
   const sliderNow = playing ? Math.floor(t / 1000) * 1000 : t;
   const playLabel = settled ? 'Replay' : playing ? 'Pause' : 'Play';
   const disabledTip = 'Replay is available when the turn has ended.';
 
-  const cardBody = (span: AgentSpan): ReactElement => {
+  const mainName = lanes[0]?.name ?? '';
+  /** The card lines of the subagent spans a handoff link reaches, in handoff order. */
+  const legNotes = useMemo(() => {
+    const notes = new Map<string, Array<{ key: string; text: string; failed: boolean }>>();
+    for (const handoff of sortedHandoffs) {
+      const spanId = legs.get(handoff.id)?.spanId;
+      if (spanId === undefined || spanId === null) continue;
+      const at = offset(handoff.atMs);
+      const failed = handoff.failed === true;
+      const text =
+        handoff.kind === 'spawn'
+          ? failed
+            ? HANDOFF_NOTE.startFailed(at)
+            : HANDOFF_NOTE.started(mainName, at)
+          : failed
+            ? HANDOFF_NOTE.returnFailed(at)
+            : HANDOFF_NOTE.returned(mainName, at);
+      const list = notes.get(spanId);
+      if (list === undefined) notes.set(spanId, [{ key: handoff.id, text, failed }]);
+      else list.push({ key: handoff.id, text, failed });
+    }
+    return notes;
+  }, [sortedHandoffs, legs, offset, mainName]);
+
+  const card = useMemo(() => {
+    if (cardSpan === undefined) return null;
+    const span = cardSpan;
     const lane = laneOf(span);
     const end = spanEnd(span);
     const meta = [
@@ -739,6 +988,11 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
         {span.status === 'failed' ? <span className={styles.danger}>Failed</span> : null}
         {span.retry !== undefined ? <span className={styles.cardNote}>{span.retry}</span> : null}
         {span.note !== undefined ? <span className={styles.cardNote}>{span.note}</span> : null}
+        {legNotes.get(span.id)?.map((note) => (
+          <span key={note.key} className={note.failed ? styles.danger : styles.cardNote}>
+            {note.text}
+          </span>
+        ))}
         {handoffsInside > 0 ? (
           <span className={styles.cardNote}>
             {formatCountNoun(handoffsInside, 'handoff', 'handoffs')} during this span
@@ -746,43 +1000,99 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
         ) : null}
       </div>
     );
-  };
-  const card = cardSpan === undefined ? null : cardBody(cardSpan);
+  }, [cardSpan, laneOf, spanEnd, format, offset, stale, asOf, handoffs, legNotes]);
+  /** What can move a span on the page: the frame's size, the axis, the data, and the live clock (1 a second). */
+  const liveTick = recorded ? 0 : viewT;
+  const cardLayout = useMemo(
+    () => [layoutTick, axisMs, drawn, lanes, liveTick] as const,
+    [layoutTick, axisMs, drawn, lanes, liveTick],
+  );
 
-  const laneText = (lane: AgentLane | undefined): string =>
-    lane === undefined ? '' : lane.model !== undefined ? `${lane.name} · ${lane.model}` : lane.name;
-  const spanRows = placed.map((span) => {
-    const end = span.endMs;
-    const status = [
-      span.status === 'unfinished' ? 'not finished' : span.status,
-      ...(span.retry !== undefined ? [span.retry.toLowerCase()] : []),
-      ...(span.open === 'start' || span.open === 'both' ? ['start not recorded'] : []),
-      ...(span.cut === 'start' || span.cut === 'both' ? ['began before this turn'] : []),
-      ...(span.cut === 'end' || span.cut === 'both' ? ['went on after this turn'] : []),
-    ];
-    return {
-      key: span.id,
-      current: span.id === selectedId,
+  // The hidden tables: rebuilt when the data or the selection changes, not on a replay frame.
+  const caption = props.label;
+  const spanTable = useMemo(() => {
+    const rows = placed.map((span) => {
+      const end = span.endMs;
+      const status = [
+        span.status === 'unfinished' ? 'not finished' : span.status,
+        ...(span.retry !== undefined ? [span.retry.toLowerCase()] : []),
+        ...(span.open === 'start' || span.open === 'both' ? ['start not recorded'] : []),
+        ...(span.cut === 'start' || span.cut === 'both' ? ['began before this turn'] : []),
+        ...(span.cut === 'end' || span.cut === 'both' ? ['went on after this turn'] : []),
+      ];
+      return {
+        key: span.id,
+        current: span.id === selectedId,
+        cells: [
+          laneText(lanes[laneIndex.get(span.laneId) ?? -1]),
+          KIND_WORD[span.kind],
+          span.kind === 'run' && span.note !== undefined ? span.note : span.label,
+          offset(span.startMs),
+          end === null ? 'running' : span.open === 'end' || span.open === 'both' ? 'not recorded' : offset(end),
+          end === null ? '—' : format(end - span.startMs),
+          status.join(', '),
+        ],
+      };
+    });
+    return <ChartTable caption={caption} table={{ head: SPAN_HEAD, rows }} />;
+  }, [placed, selectedId, lanes, laneIndex, offset, format, caption]);
+  const handoffTable = useMemo(() => {
+    if (handoffs.length === 0) return null;
+    const rows = handoffs.map((handoff) => ({
+      key: handoff.id,
       cells: [
-        laneText(laneOf(span)),
-        KIND_WORD[span.kind],
-        span.kind === 'run' && span.note !== undefined ? span.note : span.label,
-        offset(span.startMs),
-        end === null ? 'running' : span.open === 'end' || span.open === 'both' ? 'not recorded' : offset(end),
-        end === null ? '—' : format(end - span.startMs),
-        status.join(', '),
+        lanes[laneIndex.get(handoff.laneId) ?? -1]?.name ?? handoff.laneId,
+        handoff.kind === 'spawn' ? 'spawned' : 'returned',
+        offset(handoff.atMs),
+        handoff.failed === true ? 'failed' : 'ok',
       ],
-    };
-  });
-  const handoffRows = handoffs.map((handoff) => ({
-    key: handoff.id,
-    cells: [
-      lanes[laneIndex.get(handoff.laneId) ?? -1]?.name ?? handoff.laneId,
-      handoff.kind === 'spawn' ? 'spawned' : 'returned',
-      offset(handoff.atMs),
-      handoff.failed === true ? 'failed' : 'ok',
-    ],
-  }));
+    }));
+    return <ChartTable caption={`${caption}: handoffs`} table={{ head: HANDOFF_HEAD, rows }} />;
+  }, [handoffs, lanes, laneIndex, offset, caption]);
+
+  const laneLabels = useMemo(
+    () =>
+      lanes.map((lane, index) => {
+        const modelText = [lane.model, lane.extra].filter((part) => part !== undefined).join(' · ');
+        return (
+          <div key={lane.id} className={styles.label} style={{ '--i': index, '--c': lane.color } as CSSProperties}>
+            <span className={styles.dot} aria-hidden="true" />
+            <span className={styles.nameLine}>
+              {lane.to !== undefined ? (
+                <Link id={`${laneIdBase}-${String(index)}`} className={styles.name} to={lane.to} title={lane.name}>
+                  {lane.name}
+                </Link>
+              ) : (
+                <span id={`${laneIdBase}-${String(index)}`} className={styles.name} title={lane.name}>
+                  {lane.name}
+                </span>
+              )}
+              {lane.outcome !== undefined ? (
+                <span className={styles.outcome} data-tone={lane.outcome.tone}>
+                  {lane.outcome.text}
+                </span>
+              ) : null}
+            </span>
+            {modelText !== '' ? (
+              <span className={styles.model}>
+                {lane.model !== undefined ? (
+                  <>
+                    <ModelLogo model={lane.model} className={styles.mark} />
+                    <MiddleText className={styles.modelText} text={lane.model} title={modelText} />
+                  </>
+                ) : null}
+                {lane.extra !== undefined ? (
+                  <span className={styles.extra} title={modelText}>
+                    {lane.model !== undefined ? `· ${lane.extra}` : lane.extra}
+                  </span>
+                ) : null}
+              </span>
+            ) : null}
+          </div>
+        );
+      }),
+    [lanes, laneIdBase],
+  );
 
   const lastLane = lanes.length - 1;
 
@@ -841,44 +1151,7 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
         >
           <div className={styles.body}>
             <div ref={labelsRef} className={styles.labels} data-scrolled={scrolled ? '' : undefined}>
-              {lanes.map((lane, index) => (
-                <div
-                  key={lane.id}
-                  className={styles.label}
-                  style={{ '--i': index, '--c': lane.color } as CSSProperties}
-                >
-                  <span className={styles.dot} aria-hidden="true" />
-                  <span className={styles.nameLine}>
-                    {lane.to !== undefined ? (
-                      <Link
-                        id={`${laneIdBase}-${String(index)}`}
-                        className={styles.name}
-                        to={lane.to}
-                        title={lane.name}
-                      >
-                        {lane.name}
-                      </Link>
-                    ) : (
-                      <span id={`${laneIdBase}-${String(index)}`} className={styles.name} title={lane.name}>
-                        {lane.name}
-                      </span>
-                    )}
-                    {lane.outcome !== undefined ? (
-                      <span className={styles.outcome} data-tone={lane.outcome.tone}>
-                        {lane.outcome.text}
-                      </span>
-                    ) : null}
-                  </span>
-                  {lane.model !== undefined || lane.extra !== undefined ? (
-                    <span className={styles.model}>
-                      {lane.model !== undefined ? <ModelLogo model={lane.model} className={styles.mark} /> : null}
-                      <span className={styles.modelText}>
-                        {[lane.model, lane.extra].filter((part) => part !== undefined).join(' · ')}
-                      </span>
-                    </span>
-                  ) : null}
-                </div>
-              ))}
+              {laneLabels}
             </div>
 
             <div
@@ -927,7 +1200,12 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
                         data-arrive={arrived.has(handoff.id) ? '' : undefined}
                         data-hot={path?.handoffs.has(handoff.id) === true ? '' : undefined}
                         style={
-                          { '--at': handoff.atMs / 1000, '--to': index, '--c': lanes[index]!.color } as CSSProperties
+                          {
+                            '--at': handoff.atMs / 1000,
+                            '--run': (legs.get(handoff.id)?.runMs ?? 0) / 1000,
+                            '--to': index,
+                            '--c': lanes[index]!.color,
+                          } as CSSProperties
                         }
                       />
                     );
@@ -948,61 +1226,24 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
                       } as CSSProperties
                     }
                   >
-                    {drawn
-                      .filter((span) => span.laneId === lane.id)
-                      .map((span) => {
-                        const pending = isPending(span, t, settled);
-                        const status = staleRunning(span) ? 'unfinished' : span.status;
-                        const open = staleRunning(span) ? (span.open === 'start' ? 'both' : 'end') : span.open;
-                        const length = span.endMs === null ? 1e9 : Math.max(0, span.endMs - span.startMs) / 1000;
-                        const cutEnd = span.cut === 'end' || span.cut === 'both';
-                        return (
-                          <button
-                            key={span.id}
-                            ref={(node) => {
-                              if (node === null) buttons.current.delete(span.id);
-                              else buttons.current.set(span.id, node);
-                            }}
-                            type="button"
-                            className={styles.span}
-                            data-span={span.id}
-                            data-kind={span.kind}
-                            data-status={status}
-                            data-open={open}
-                            data-cut={span.cut}
-                            data-retry={span.retry !== undefined ? '' : undefined}
-                            data-pending={pending ? '' : undefined}
-                            data-arrive={arrivedSpans.has(span.id) ? '' : undefined}
-                            data-tail={lastOfLane.has(span.id) && status === 'unfinished' && !cutEnd ? '' : undefined}
-                            data-dim={path !== null && !path.spans.has(span.id) ? '' : undefined}
-                            aria-pressed={selectedId === span.id}
-                            aria-label={spanName(span)}
-                            tabIndex={!pending && span.id === stop ? 0 : -1}
-                            style={{ '--s': span.startMs / 1000, '--d': length } as CSSProperties}
-                            onPointerEnter={() => setHoverId(span.id)}
-                            onPointerLeave={() => setHoverId((current) => (current === span.id ? null : current))}
-                            onFocus={() => {
-                              setActiveId(span.id);
-                              setFocusId(span.id);
-                            }}
-                            onBlur={() => setFocusId((current) => (current === span.id ? null : current))}
-                            onClick={() => {
-                              setActiveId(span.id);
-                              setSelectedId((current) => (current === span.id ? null : span.id));
-                            }}
-                          >
-                            {span.status === 'failed' ? (
-                              <span className={styles.glyph} aria-hidden="true">
-                                <CircleX size={10} />
-                              </span>
-                            ) : span.retry !== undefined ? (
-                              <span className={styles.glyph} aria-hidden="true">
-                                <RotateCw size={10} />
-                              </span>
-                            ) : null}
-                          </button>
-                        );
-                      })}
+                    {(drawnByLane.get(lane.id) ?? []).map((span) => {
+                      const pending = isPending(span, t, settled);
+                      return (
+                        <SpanBar
+                          key={span.id}
+                          span={span}
+                          name={names.get(span.id) ?? ''}
+                          stale={stale}
+                          last={lastOfLane.has(span.id)}
+                          pending={pending}
+                          arrive={arrivedSpans.has(span.id)}
+                          dim={path !== null && !path.spans.has(span.id)}
+                          pressed={selectedId === span.id}
+                          tabbable={!pending && span.id === stop}
+                          events={spanEvents}
+                        />
+                      );
+                    })}
                   </div>
                 ))}
                 <div className={styles.ports} aria-hidden="true">
@@ -1111,23 +1352,14 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
               />
             ) : null}
           </div>
-          {legend.length > 0 ? (
-            <ul className={styles.legend} aria-label="Legend">
-              {legend.map((entry) => (
-                <li key={entry.key} className={styles.legendItem}>
-                  {entry.mark}
-                  {entry.label}
-                </li>
-              ))}
-            </ul>
-          ) : null}
+          {legend}
         </footer>
 
         <CardLayer
           spanId={cardSpan?.id}
           card={card}
           rich={rich}
-          layout={`${String(layoutTick)}:${String(viewT)}`}
+          layout={cardLayout}
           buttons={buttons}
           labels={labelsRef}
         />
@@ -1135,16 +1367,8 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
           {announce}
         </p>
         <div className={styles.tables}>
-          <ChartTable
-            caption={props.label}
-            table={{ head: ['Lane', 'Kind', 'Detail', 'Start', 'End', 'Duration', 'Status'], rows: spanRows }}
-          />
-          {handoffRows.length > 0 ? (
-            <ChartTable
-              caption={`${props.label}: handoffs`}
-              table={{ head: ['Subagent', 'Event', 'At', 'Status'], rows: handoffRows }}
-            />
-          ) : null}
+          {spanTable}
+          {handoffTable}
         </div>
       </div>
     </section>

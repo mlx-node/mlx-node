@@ -2743,6 +2743,11 @@ describe('Chat page: web calls', () => {
     await open(`/chat?c=${id}`, (text) => text.includes('Rust 1.99.0'), {
       conversations: { [id]: sync(id, { entries: sample.entries, turns: sample.turns }) },
     });
+    // A finished turn's tool groups start closed.
+    for (const toggle of page!.container.querySelectorAll<HTMLButtonElement>(
+      '[data-tool-group] > div > button[aria-expanded="false"]',
+    ))
+      click(toggle);
     expect(shown()).toContain(CHAT.searched);
     expect(shown()).not.toContain('mlx_web__web_search');
   });

@@ -273,6 +273,88 @@ export function selectionPath(
   return { spans: pathSpans, handoffs: pathHandoffs };
 }
 
+export interface HandoffLeg {
+  /** Length of the horizontal leg in ms; 0 when no child span edge with a recorded time is found. */
+  runMs: number;
+  /** The child span whose start (spawn) or end (return) the leg reaches; null when none. */
+  spanId: string | null;
+}
+
+function startKnown(span: AgentSpan): boolean {
+  return (
+    span.kind !== 'run' && span.open !== 'start' && span.open !== 'both' && span.cut !== 'start' && span.cut !== 'both'
+  );
+}
+
+function endKnown(span: AgentSpan): boolean {
+  return (
+    span.kind !== 'run' &&
+    span.endMs !== null &&
+    span.open !== 'end' &&
+    span.open !== 'both' &&
+    span.cut !== 'end' &&
+    span.cut !== 'both'
+  );
+}
+
+/**
+ * The horizontal leg of each handoff link to a child lane (not lanes[0]). Spawn: from the handoff to the start of the
+ * child's first span at or after it, before the lane's next handoff. Return: from the end of the child's last span since
+ * the lane's previous handoff, when that span ended by the handoff. A span edge whose time was inferred or cut, or a
+ * span with no step record, gives no leg.
+ */
+export function handoffLegs(
+  spans: readonly AgentSpan[],
+  handoffs: readonly AgentHandoff[],
+  mainLaneId: string,
+): Map<string, HandoffLeg> {
+  const spansOf = new Map<string, AgentSpan[]>();
+  for (const span of spans) {
+    const list = spansOf.get(span.laneId);
+    if (list === undefined) spansOf.set(span.laneId, [span]);
+    else list.push(span);
+  }
+  for (const list of spansOf.values()) list.sort((a, b) => a.startMs - b.startMs);
+  const handoffsOf = new Map<string, AgentHandoff[]>();
+  for (const handoff of handoffs) {
+    if (handoff.laneId === mainLaneId) continue;
+    const list = handoffsOf.get(handoff.laneId);
+    if (list === undefined) handoffsOf.set(handoff.laneId, [handoff]);
+    else list.push(handoff);
+  }
+  const legs = new Map<string, HandoffLeg>();
+  for (const [laneId, own] of handoffsOf) {
+    own.sort((a, b) => a.atMs - b.atMs);
+    const list = spansOf.get(laneId) ?? [];
+    own.forEach((handoff, index) => {
+      let leg: HandoffLeg = { runMs: 0, spanId: null };
+      if (handoff.kind === 'spawn') {
+        const before = own[index + 1]?.atMs ?? Number.POSITIVE_INFINITY;
+        let low = 0;
+        let high = list.length;
+        while (low < high) {
+          const middle = (low + high) >> 1;
+          if (list[middle]!.startMs < handoff.atMs) low = middle + 1;
+          else high = middle;
+        }
+        const target = list[low];
+        if (target !== undefined && target.startMs < before && startKnown(target)) {
+          leg = { runMs: target.startMs - handoff.atMs, spanId: target.id };
+        }
+      } else {
+        const after = own[index - 1]?.atMs ?? Number.NEGATIVE_INFINITY;
+        let source: AgentSpan | undefined;
+        for (const span of list) if (span.startMs >= after && span.startMs <= handoff.atMs) source = span;
+        if (source !== undefined && endKnown(source) && source.endMs! <= handoff.atMs) {
+          leg = { runMs: handoff.atMs - source.endMs!, spanId: source.id };
+        }
+      }
+      legs.set(handoff.id, leg);
+    });
+  }
+  return legs;
+}
+
 /** At most `cap` bars: over it each lane keeps its longest spans (budget = cap ÷ lanes), in their order. */
 export function drawnSpans(spans: readonly AgentSpan[], cap = MAX_DRAWN_SPANS): { drawn: AgentSpan[]; hidden: number } {
   if (spans.length <= cap) return { drawn: [...spans], hidden: 0 };

@@ -794,10 +794,13 @@ export function pictureHeadline(entry: PictureNotice): string {
 
 /**
  * Pictures left out (warning, the agent's notes under it) or made smaller (neutral; one picture's sizes as facts,
- * several as lines, else the agent's words).
+ * several as lines, else the agent's words). `repeats`: the left-out notices of several requests this row stands for.
  */
-export function pictureRow(entry: PictureNotice): NoticeRowView {
-  const text = pictureHeadline(entry);
+export function pictureRow(entry: PictureNotice, repeats = 1): NoticeRowView {
+  const text =
+    entry.what === 'dropped' && repeats > 1
+      ? fill(CHAT.pictureNote.droppedMany, { n: repeats })
+      : pictureHeadline(entry);
   const notes = entry.notes.slice(0, PICTURE_LINES_MAX).join('\n');
   const detail = notes === '' ? {} : { detail: notes };
   if (entry.what === 'dropped') return { label: CHAT.pictureNote.label, text, facts: [], tone: 'warning', ...detail };
@@ -814,6 +817,42 @@ export function pictureRow(entry: PictureNotice): NoticeRowView {
     return { label: CHAT.pictureNote.label, text, facts: [], tone: 'neutral', detail: lines.join('\n') };
   }
   return { label: CHAT.pictureNote.label, text, facts: [], tone: 'neutral', ...detail };
+}
+
+/** The left-out picture notices of one turn that draw as one row ({@link pictureFolds}). */
+export interface PictureFolds {
+  /** A notice drawn in another's row, by its index in the conversation, to that row's index. */
+  into: ReadonlyMap<number, number>;
+  /** A row that holds more than one notice, by its index, to the times of all of them, its own first. */
+  times: ReadonlyMap<number, readonly number[]>;
+}
+
+const NO_FOLDS: PictureFolds = { into: new Map(), times: new Map() };
+
+/**
+ * Left-out picture notices of a turn (`entries` from conversation index `start`) whose row reads the same (label, text
+ * and detail as {@link pictureRow} builds them) fold into the first of them; notices of shrunk pictures never fold.
+ */
+export function pictureFolds(entries: readonly TranscriptEntry[], start: number): PictureFolds {
+  const first = new Map<string, number>();
+  const into = new Map<number, number>();
+  const times = new Map<number, number[]>();
+  for (let k = 0; k < entries.length; k += 1) {
+    const entry = entries[k]!;
+    if (entry.kind !== 'notice' || entry.code !== 'picture' || entry.what !== 'dropped') continue;
+    const view = pictureRow(entry);
+    const key = `${view.label}\n${view.text}\n${view.detail ?? ''}`;
+    const at = first.get(key);
+    if (at === undefined) {
+      first.set(key, start + k);
+      continue;
+    }
+    into.set(start + k, at);
+    const list = times.get(at);
+    if (list === undefined) times.set(at, [(entries[at - start] as PictureNotice).ts, entry.ts]);
+    else list.push(entry.ts);
+  }
+  return into.size === 0 ? NO_FOLDS : { into, times };
 }
 
 /** A turn whose prompt a hook blocked: sending it again meets the same hook. */

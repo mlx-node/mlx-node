@@ -155,6 +155,54 @@ export function licenseSources(): LicenseSources {
       },
       {
         group: 'adapted',
+        name: 'Arc Pro agent timeline',
+        license: 'Arc Pro license',
+        licenseReviewed: true,
+        homepage: 'https://uiarc.dev',
+        terms: 'https://uiarc.dev/license',
+        note:
+          'The turn timeline on the session page is adapted from the Arc Pro component agent-timeline. It is Arc Pro source, ' +
+          "not covered by Portato's MIT license, and may not be redistributed apart from this project.",
+        files: [],
+      },
+      {
+        group: 'adapted',
+        name: 'Arc Pro tool call',
+        license: 'Arc Pro license',
+        licenseReviewed: true,
+        homepage: 'https://uiarc.dev',
+        terms: 'https://uiarc.dev/license',
+        note:
+          'The tool rows and tool groups in Chat are adapted from the Arc Pro component tool-call. It is Arc Pro source, ' +
+          "not covered by Portato's MIT license, and may not be redistributed apart from this project.",
+        files: [],
+      },
+      {
+        group: 'adapted',
+        name: 'Arc Pro reasoning block',
+        license: 'Arc Pro license',
+        licenseReviewed: true,
+        homepage: 'https://uiarc.dev',
+        terms: 'https://uiarc.dev/license',
+        note:
+          'The thought rows in Chat are adapted from the Arc Pro component reasoning-block. It is Arc Pro source, ' +
+          "not covered by Portato's MIT license, and may not be redistributed apart from this project.",
+        files: [],
+      },
+      {
+        group: 'adapted',
+        name: 'Arc Pro agent run',
+        license: 'Arc Pro license',
+        licenseReviewed: true,
+        homepage: 'https://uiarc.dev',
+        terms: 'https://uiarc.dev/license',
+        note:
+          'The step rows in Chat follow the Arc Pro block agent-run. It is Arc Pro source, ' +
+          "not covered by Portato's MIT license, and may not be redistributed apart from this project.",
+        files: [],
+      },
+      {
+        group: 'adapted',
         name: 'thinking-orbs',
         version: '0.3.2',
         license: 'MIT',
