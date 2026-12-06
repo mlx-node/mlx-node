@@ -1592,6 +1592,11 @@ describe('the thread', () => {
     await open('/chat?c=pm-thread', (text) => text.includes('Done'), {
       conversations: { 'pm-thread': sync('pm-thread', { entries, permissionMarks: marks }) },
     });
+    // A finished turn's tool groups start closed.
+    for (const toggle of page!.container.querySelectorAll<HTMLButtonElement>(
+      '[data-tool-group] > div > button[aria-expanded="false"]',
+    ))
+      click(toggle);
     const text = shown(page!.container);
     const at = (needle: string): number => {
       const index = text.indexOf(needle);

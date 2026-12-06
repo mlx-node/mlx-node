@@ -135,6 +135,81 @@
   animation: reasoning-chunk var(--duration-fast) var(--ease-standard) both;
 }
 
+/* Flush (the Chat thread): a 36 px step row, the thinking mark on the thread's mark column, the chevron at the end;
+   the open body on the title column with a rail under the mark and a ring on the rail at each heading. */
+.root[data-look='flush'] {
+  border: 0;
+  border-radius: var(--radius-control);
+  background: none;
+}
+
+.root[data-look='flush'] > .header,
+.root[data-look='flush'][data-state='open'] > .header {
+  min-height: var(--row-height);
+  grid-template-columns: 14px auto minmax(0, 1fr) 14px;
+  align-content: center;
+  align-items: baseline;
+  border-radius: var(--radius-control);
+  color: var(--foreground);
+}
+
+.root[data-look='flush'] > .header > :is(.mark, .chevron) {
+  align-self: baseline;
+  translate: 0 calc(7px - 0.5cap);
+}
+
+.mark {
+  color: var(--text-muted);
+}
+
+/* "Thought for {time}": the meta's own leading space is the only gap after the label. */
+.root[data-look='flush'] > .header > .meta {
+  margin-inline-start: calc(var(--space-2) * -1);
+}
+
+.root[data-look='flush'] > .header > .chevron {
+  transition:
+    transform var(--duration-spring) var(--ease-spring),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.root[data-look='flush'] .body {
+  position: relative;
+  padding: 0 var(--space-2-5) var(--space-2) calc(var(--space-2-5) + 14px + var(--space-2));
+}
+
+.root[data-look='flush'] .body::before {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--space-2-5) + 6.5px);
+  width: 1px;
+  background: var(--border);
+  content: '';
+}
+
+.root[data-look='flush'] .body :is(h1, h2, h3, h4, h5, h6):not(:is(li, blockquote) *) {
+  position: relative;
+}
+
+/* A 7 px ring on the rail's center, on the heading's first line. */
+.root[data-look='flush'] .body :is(h1, h2, h3, h4, h5, h6):not(:is(li, blockquote) *)::before {
+  position: absolute;
+  top: calc(0.5lh - 3.5px);
+  left: calc(3.5px - 14px - var(--space-2));
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--background);
+  box-shadow: inset 0 0 0 1.5px var(--text-muted);
+  content: '';
+}
+
+.foot {
+  display: flex;
+  margin-top: var(--space-1);
+}
+
 @media (hover: hover) and (pointer: fine) {
   .header:hover {
     background: var(--row-hover);
@@ -181,5 +256,8 @@
   .body[data-enter],
   .fresh {
     animation: none;
+  }
+  .root[data-look='flush'] > .header > .chevron {
+    transition: none;
   }
 }

@@ -1,4 +1,4 @@
-import type { ReactElement } from 'react';
+import { useMemo, type ReactElement } from 'react';
 
 import { AgentTimeline, AgentTimelineLoading } from '../../components/arc-x/agent-timeline/agent-timeline';
 import { Alert } from '../../components/arc/alert/alert';
@@ -52,6 +52,14 @@ export function TurnTimeline(props: TurnTimelineProps): ReactElement {
   const fresh = useFreshUntil(body === undefined ? null : body.asOfMs + LIVE_FRESH_MS);
   const title = turnTitle(props.group.entries);
   const label = `Turn ${String(props.turn)} timeline`;
+  // One model per body: new arrays on every render would undo the timeline's own memos.
+  const model = useMemo(
+    () =>
+      body === undefined || body.transcriptError !== undefined || body.range === null
+        ? null
+        : timelineModel(body, { fresh, formatDuration }),
+    [body, fresh],
+  );
 
   if (body === undefined) {
     if (timeline.error !== undefined)
@@ -62,8 +70,7 @@ export function TurnTimeline(props: TurnTimelineProps): ReactElement {
   }
   if (body.transcriptError !== undefined)
     return <p className="m-0 text-caption text-secondary">{NO_TRANSCRIPT_TEXT}</p>;
-  if (body.range === null) return <TimelineNoTimes label={label} title={title} />;
-  const model = timelineModel(body, { fresh, formatDuration });
+  if (body.range === null || model === null) return <TimelineNoTimes label={label} title={title} />;
   return (
     <div className="grid min-w-0 gap-3">
       <AgentTimeline

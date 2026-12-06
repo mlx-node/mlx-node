@@ -631,7 +631,9 @@ const CSS_TODAY = { raw: 182_032, gzip: 32_400 };
 // the limits stay, with 6.7 % and 7.4 % of room.
 // 2026-12-06: raw raised by 10,000 B for the landing's Remote section (its two demos' stylesheet, 8,605 B, and the
 // section's own, 1,072 B), which left 1,708 B of room; gzip was 85.2 kB, under its limit, and stays.
-const CSS_BUDGET = { raw: 330_000, gzip: 55_000 };
+// 2026-12-07: raw raised by 6,000 B for the Chat thread's look (#509): the tool-call, reasoning-block and event-row
+// styles the Chat mock draws add 5,595 B, to 515,767 B in all, 2,265 B under the limit; gzip is 86.0 kB and stays.
+const CSS_BUDGET = { raw: 336_000, gzip: 55_000 };
 const HTML_BUDGET = { '/index.html': { raw: 180_000, gzip: 30_000 }, '/portato.html': { raw: 260_000, gzip: 40_000 } };
 
 const assets = readdirSync(join(DIST, 'assets'));

@@ -10,9 +10,10 @@ import {
   type ReactNode,
 } from 'react';
 
+import { ChatMarkdownParser, RendererKeep } from '../../../lib/chat-markdown-parser';
 import { cn } from '../../../lib/cn';
 import { visibleText, type LinkRule } from '../../../lib/link-rule';
-import { CHAT_PARSE_OPTIONS, chatCiteMarkdownIt, chatMarkdownIt, paceHoldMs } from '../../../lib/markstream-config';
+import { paceHoldMs } from '../../../lib/markstream-config';
 import { useRichMotion } from '../motion/use-entrance';
 import styles from './chat-markdown.module.css';
 import { ChatMdContext, NODES, type ChatMd } from './md-nodes';
@@ -92,17 +93,23 @@ function MarkdownBody(props: ChatMarkdownProps): ReactElement {
   const content = usePacedText(latest, streaming);
   const fade = rich && streaming;
   const cites = citations !== undefined;
-  // The same element while the text is held, so the renderer does not render again. The renderer keeps a block whose
-  // source did not change, so the citing setup mounts a new one.
+  // One parser per answer and setup; it keeps the settled part of a streaming text (`ChatMarkdownParser`).
+  const { parser, keep } = useMemo(
+    () => ({ parser: new ChatMarkdownParser(cites, `renderer-${CUSTOM_ID}`), keep: new RendererKeep() }),
+    [cites],
+  );
+  const nodes = useMemo(() => parser.parse(content, !streaming), [parser, content, streaming]);
+  const parseOptions = useMemo(() => keep.optionsFor(nodes), [keep, nodes]);
+  useLayoutEffect(() => keep.committed(nodes, parseOptions), [keep, nodes, parseOptions]);
+  // The same element while the text is held, so the renderer does not render again.
   const body = useMemo(
     () => (
       <NodeRenderer
         key={cites ? 'cites' : 'plain'}
-        content={content}
+        nodes={nodes}
         final={!streaming}
         customId={CUSTOM_ID}
-        customMarkdownIt={cites ? chatCiteMarkdownIt : chatMarkdownIt}
-        parseOptions={CHAT_PARSE_OPTIONS}
+        parseOptions={parseOptions}
         htmlPolicy="escape"
         renderCodeBlocksAsPre
         codeBlockStream={false}
@@ -116,7 +123,7 @@ function MarkdownBody(props: ChatMarkdownProps): ReactElement {
         showTooltips={false}
       />
     ),
-    [content, streaming, fade, cites],
+    [nodes, parseOptions, streaming, fade, cites],
   );
   return (
     <div className={cn(styles.root, props.className)}>
@@ -146,7 +153,7 @@ class PlainOnError extends Component<{ text: string; className?: string; childre
 /**
  * Model text as Markdown through markstream-react, on our own node components: raw HTML stays text, no image or
  * script is ever loaded, `javascript:` and every address that is not http(s) stay text, and in Chat only hosts of
- * the conversation become links. While streaming, settled blocks keep their objects and skip render.
+ * the conversation become links. While streaming, unchanged blocks keep their objects and skip render.
  */
 export function ChatMarkdown(props: ChatMarkdownProps): ReactElement {
   return (

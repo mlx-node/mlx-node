@@ -1,8 +1,9 @@
-import type { ReactElement, ReactNode } from 'react';
+import { useContext, type ReactElement, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 
 import { cn } from '../../../lib/cn';
 import { formatClock } from '../../../lib/format';
+import { RowLookContext } from '../row-look';
 import styles from './event-row.module.css';
 
 export interface EventRowProps {
@@ -26,6 +27,8 @@ export interface EventRowProps {
   className?: string;
   /** Added to the label's own class (an ink of its own). */
   labelClassName?: string;
+  /** Hover text of the time; default its ISO time. */
+  timeTitle?: string;
 }
 
 export interface RuleLabelProps {
@@ -42,10 +45,15 @@ export function EventRow(props: EventRowProps): ReactElement {
     (fact): fact is string => fact !== null && fact !== undefined && fact !== '',
   );
   const timed = props.ts !== undefined && props.ts > 0;
+  const flush = useContext(RowLookContext) === 'flush';
   return (
-    <div className={cn(styles.row, props.className)} data-tone={props.tone ?? 'neutral'}>
+    <div
+      className={cn(styles.row, props.className)}
+      data-tone={props.tone ?? 'neutral'}
+      data-look={flush ? 'flush' : undefined}
+    >
       <div className={styles.line}>
-        {props.icon !== undefined ? (
+        {props.icon !== undefined || flush ? (
           <span className={styles.icon} aria-hidden="true">
             {props.icon}
           </span>
@@ -68,7 +76,8 @@ export function EventRow(props: EventRowProps): ReactElement {
           <time
             className={styles.time}
             dateTime={new Date(props.ts).toISOString()}
-            title={new Date(props.ts).toISOString()}
+            title={props.timeTitle ?? new Date(props.ts).toISOString()}
+            aria-label={props.timeTitle}
           >
             {formatClock(props.ts)}
           </time>

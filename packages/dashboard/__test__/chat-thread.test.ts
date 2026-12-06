@@ -99,6 +99,14 @@ function mount(element: ReactElement): HTMLElement {
   return container;
 }
 
+/** A finished turn's tool groups start closed: opens every one. */
+function openToolGroups(container: HTMLElement): void {
+  for (const toggle of container.querySelectorAll<HTMLButtonElement>(
+    '[data-tool-group] > div > button[aria-expanded="false"]',
+  ))
+    act(() => toggle.click());
+}
+
 function rerender(element: ReactElement): void {
   act(() => mounted!.root.render(element));
 }
@@ -238,6 +246,7 @@ describe('ChatThread: web call rows', () => {
 
   it('shape B: search, read and search rows in order, grouped', () => {
     const container = mount(threadOf(RECORDED_DIRECT));
+    openToolGroups(container);
     const text = container.textContent ?? '';
     const searched = text.indexOf('Searched');
     const read = text.indexOf('Read', searched);
@@ -409,6 +418,7 @@ describe('ChatThread: web call rows', () => {
         entries: [user('Run them', 1_794_449_060_000), ...tools, end('end_turn', 1_794_449_070_000)],
       }),
     );
+    openToolGroups(container);
     const rows = [...container.querySelectorAll<HTMLButtonElement>('button[aria-expanded]')];
     const label = (command: string): string =>
       rows.map((b) => b.getAttribute('aria-label') ?? '').find((l) => l.startsWith(`Ran, ${command},`)) ?? '';
@@ -2259,6 +2269,7 @@ describe('ChatThread: pictures in tool results', () => {
         { folder: FOLDER, conversationId: 'conv-1' },
       ),
     );
+    openToolGroups(container);
     const [one, three] = rows(container);
     expect(one!.getAttribute('aria-label')).toContain(`${P.one} · 412 KB`);
     expect(one!.getAttribute('aria-label')).toContain('docs/shot.png');

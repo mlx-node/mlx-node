@@ -362,6 +362,7 @@ fn json_values_and_schema_coercion() {
                 ("a", "[1, 2]"),
                 ("bad", "{bad"),
                 ("q", "\"quoted\""),
+                ("p", "\"two words\""),
                 ("n", "42"),
                 ("b", "true"),
             ],
@@ -371,19 +372,19 @@ fn json_values_and_schema_coercion() {
     assert_eq!(
         calls[0].arguments,
         json!({"o": {"lang": ["en", "zh"]}, "a": [1, 2], "bad": "{bad", "q": "\"quoted\"",
-               "n": "42", "b": "true"})
+               "p": "\"two words\"", "n": "42", "b": "true"})
     );
     let tools = [
         json!({"function": {"name": "f", "parameters": {"properties": {
             "n": {"type": "integer"}, "b": {"type": "boolean"}, "q": {"type": "string"},
-            "a": {"type": "string"}
+            "p": {"type": "string"}, "a": {"type": "string"}
         }}}}),
     ];
     schemas(&tools).coerce_calls(&mut calls);
     assert_eq!(
         calls[0].arguments,
-        json!({"o": {"lang": ["en", "zh"]}, "a": "[1, 2]", "bad": "{bad", "q": "\"quoted\"",
-               "n": 42, "b": true})
+        json!({"o": {"lang": ["en", "zh"]}, "a": "[1, 2]", "bad": "{bad", "q": "quoted",
+               "p": "\"two words\"", "n": 42, "b": true})
     );
 }
 

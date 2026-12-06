@@ -722,6 +722,8 @@ export const CHAT = {
     label: 'Picture',
     /** No count: one note of the agent can speak for several pictures, and the note under it says how many. */
     dropped: 'Left out of the request',
+    /** The same notice of several requests of one turn, drawn as one row. */
+    droppedMany: 'Left out of {n} requests',
     shrunk: 'A picture was made smaller',
     shrunkMany: '{n} pictures were made smaller',
     size: '{from} → {to}',
@@ -1258,6 +1260,7 @@ export const CHAT = {
   },
 
   copyAnswer: 'Copy answer',
+  copyReasoning: 'Copy reasoning',
   copyMessage: 'Copy message',
   copiedAll: 'Conversation copied',
   jump: 'Jump to latest',

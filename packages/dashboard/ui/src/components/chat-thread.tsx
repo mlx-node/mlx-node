@@ -1,4 +1,18 @@
-import { Ban, BellRing, CircleHelp, Cpu, FilePen, FileText, Folder, RotateCw, Search, Workflow } from 'lucide-react';
+import {
+  Ban,
+  BellRing,
+  CircleHelp,
+  Cpu,
+  FilePen,
+  FileText,
+  Folder,
+  MailOpen,
+  PenLine,
+  RotateCw,
+  Search,
+  Workflow,
+  Wrench,
+} from 'lucide-react';
 import {
   createContext,
   memo,
@@ -36,7 +50,7 @@ import {
   subagentRows,
 } from '../lib/agents';
 import type { AppEndContext } from '../lib/app-ends';
-import type { ConversationState } from '../lib/chat-store';
+import { entryShape, type ConversationState } from '../lib/chat-store';
 import { CHAT, fill } from '../lib/chat-strings';
 import {
   answerMarkdown,
@@ -55,6 +69,7 @@ import {
   modelHeadline,
   openRetry,
   pendingRow,
+  pictureFolds,
   pictureHeadline,
   retryLine,
   retryReading,
@@ -67,6 +82,7 @@ import {
   turnStartedAt,
   turnStats,
   turnStatsTitle,
+  turnIndexOf,
   type EngineRequest,
   type OutcomeLine,
   type ReadCounts,
@@ -90,6 +106,7 @@ import type {
   TurnState,
 } from '../lib/chat-types';
 import type { CodeLang } from '../lib/code-lang';
+import { commandProgram, programBrand } from '../lib/command-program';
 import { formatBytes, formatClock, formatCount, formatNumber } from '../lib/format';
 import { draftOf, gmailCallOf } from '../lib/gmail-tools';
 import { type RowWords, rowWords } from '../lib/helper-words';
@@ -137,7 +154,7 @@ import { AgentControls, type AgentHandlers } from './arc-x/agent-controls/agent-
 import { AgentList } from './arc-x/agent-list/agent-list';
 import { AgentRow } from './arc-x/agent-row/agent-row';
 import { AttachmentStrip, sentChips } from './arc-x/attachment-strip/attachment-strip';
-import { CommandMark } from './arc-x/brand-mark/brand-mark';
+import { CommandMark, ProviderGlyph } from './arc-x/brand-mark/brand-mark';
 import { ButtonLink } from './arc-x/button-link/button-link';
 import { ChatMarkdown, type LinkRule } from './arc-x/chat-markdown/chat-markdown';
 import { CodePanel } from './arc-x/code-panel/code-panel';
@@ -155,6 +172,7 @@ import { PictureScope, PictureStrip, picturesDetail } from './arc-x/picture-stri
 import { Placeholder } from './arc-x/placeholder/placeholder';
 import { PlanList } from './arc-x/plan-list/plan-list';
 import { ReasoningBlock } from './arc-x/reasoning-block/reasoning-block';
+import { RowLookContext } from './arc-x/row-look';
 import { ServerChips } from './arc-x/server-chip/server-chip';
 import { SourceList, type SourceItem } from './arc-x/source-list/source-list';
 import { Meter } from './arc-x/split-bar/split-bar';
@@ -588,6 +606,24 @@ function durationOf(entry: { ts: number; endTs?: number }): number | null {
 
 const NONE_NOT_ALLOWED: ReadonlySet<TranscriptEntry> = new Set();
 
+const SEARCH_MARK = <Search size={14} strokeWidth={1.75} />;
+const PAGE_MARK = <FileText size={14} strokeWidth={1.75} />;
+const PROVIDER_GLYPHS: Readonly<Record<string, ReactElement>> = {
+  duckduckgo: <ProviderGlyph id="duckduckgo" />,
+  exa: <ProviderGlyph id="exa" />,
+  deepseek: <ProviderGlyph id="deepseek" />,
+  brave: <ProviderGlyph id="brave" />,
+  firecrawl: <ProviderGlyph id="firecrawl" />,
+};
+
+/** A web call's mark: the logo of the provider its result names, else the search or page glyph. */
+function webMark(call: WebCall, result: WebResult | null): { key: string; icon: ReactElement } {
+  const kind = call.kind === 'search' ? 'search' : 'page';
+  const glyph = result === null ? undefined : PROVIDER_GLYPHS[result.provider];
+  if (result !== null && glyph !== undefined) return { key: `web:${kind}:${result.provider}`, icon: glyph };
+  return { key: `web:${kind}`, icon: kind === 'search' ? SEARCH_MARK : PAGE_MARK };
+}
+
 function webTitle(call: WebCall): string {
   return call.kind === 'search' ? `"${oneLine(call.query)}"` : call.host;
 }
@@ -679,7 +715,7 @@ function WebRow(props: {
   const words = search
     ? { running: CHAT.searching, done: CHAT.searched, failed: CHAT.searchFailed, notSent: CHAT.searchNotSent }
     : { running: CHAT.reading, done: CHAT.read, failed: CHAT.readFailed, notSent: CHAT.pageNotOpened };
-  let icon = search ? <Search size={14} strokeWidth={1.75} /> : <FileText size={14} strokeWidth={1.75} />;
+  let icon = webMark(call, result).icon;
   let status: ToolStatus = mapped.status;
   let statusText: string | undefined;
   let name: string = words.done;
@@ -800,12 +836,19 @@ function useTaskLive(entry: Entry<'tool'>): TaskState {
   return { agentLive, live: agentLive ? taskLiveOf(live, task.id) : null };
 }
 
+/** The events under a flush row start on its title column. */
+const FLUSH_EVENTS = { paddingInlineStart: 'calc(var(--space-2-5) + 14px + var(--space-2))' } as const;
+
 /** A tool row, with a running monitor's events under it. The row keeps its place, so it is not mounted again. */
-function withEvents(row: ReactElement, task: TaskLive | null): ReactElement {
+function withEvents(row: ReactElement, task: TaskLive | null, flush: boolean): ReactElement {
   return (
     <div className="grid min-w-0 gap-1">
       {row}
-      {task !== null && task.events > 0 && task.recent.length > 0 ? <TaskEvents task={task} /> : null}
+      {task !== null && task.events > 0 && task.recent.length > 0 ? (
+        <div className="min-w-0" style={flush ? FLUSH_EVENTS : undefined}>
+          <TaskEvents task={task} />
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -1013,6 +1056,12 @@ function readDetail(entry: Entry<'tool'>): string | undefined {
   return pictures === undefined || pictures.length === 0 ? undefined : picturesDetail(pictures, entry.pdfPages);
 }
 
+/** A command's first line, whole: the hover text and the middle cut of its row. */
+function firstLineOf(command: string): string {
+  const end = command.indexOf('\n');
+  return end === -1 ? command : command.slice(0, end);
+}
+
 function WorkRow(props: {
   entry: Entry<'tool'>;
   call: WorkCall;
@@ -1028,6 +1077,7 @@ function WorkRow(props: {
 }): ReactElement {
   const { entry, call } = props;
   const { agentLive, live: taskLive } = useTaskLive(entry);
+  const flush = useContext(RowLookContext) === 'flush';
   const mapped = toolStatus(entry.status);
   const unfinished = !props.live && (mapped.status === 'running' || mapped.status === 'pending');
   const status: ToolStatus = unfinished ? 'other' : mapped.status;
@@ -1085,6 +1135,8 @@ function WorkRow(props: {
       nameStyle="word"
       icon={call.kind === 'run' ? <CommandMark command={call.command ?? call.title} /> : WORK_ICONS[call.kind]}
       title={call.title}
+      titleFull={call.kind === 'run' ? firstLineOf(call.command ?? call.title) : undefined}
+      titleCut={call.kind === 'run' ? 'middle' : undefined}
       detail={
         blocked !== undefined
           ? CHAT.hook.blockedBy
@@ -1110,6 +1162,7 @@ function WorkRow(props: {
       live={props.live && status === 'running'}
     />,
     taskLive,
+    flush,
   );
 }
 
@@ -1143,6 +1196,7 @@ function GenericRow({
   temp: string | null;
 }): ReactElement {
   const { agentLive, live: taskLive } = useTaskLive(entry);
+  const flush = useContext(RowLookContext) === 'flush';
   const mapped = toolStatus(entry.status);
   const unfinished = !live && (mapped.status === 'running' || mapped.status === 'pending');
   const status: ToolStatus = unfinished ? 'other' : mapped.status;
@@ -1185,6 +1239,7 @@ function GenericRow({
       live={live && status === 'running'}
     />,
     taskLive,
+    flush,
   );
 }
 
@@ -1272,10 +1327,11 @@ function sameEntries(a: readonly TranscriptEntry[], b: readonly TranscriptEntry[
 function sameTurn(prev: TurnViewProps, next: TurnViewProps): boolean {
   if (next.running || prev.running) return false;
   return (
-    prev.turn.start === next.turn.start &&
-    sameEntries(prev.turn.entries, next.turn.entries) &&
-    prev.turn.end === next.turn.end &&
-    prev.turn.metric === next.turn.metric &&
+    (prev.turn === next.turn ||
+      (prev.turn.start === next.turn.start &&
+        sameEntries(prev.turn.entries, next.turn.entries) &&
+        prev.turn.end === next.turn.end &&
+        prev.turn.metric === next.turn.metric)) &&
     prev.isLast === next.isLast &&
     prev.outcome?.text === next.outcome?.text &&
     prev.outcome?.detail === next.outcome?.detail &&
@@ -1331,6 +1387,11 @@ function sameMarkList(a: readonly PermissionMark[] | undefined, b: readonly Perm
  */
 
 const MarkRow = memo(MarkLine, (a, b) => a.temp === b.temp && sameMark(a.mark, b.mark));
+
+/** A mark drawn as an event row (an allowed or denied call with no row here, an MCP request), not as a rule. */
+function isRowMark(mark: PermissionMark): boolean {
+  return mark.kind === 'allowed' || mark.kind === 'denied' || mark.kind === 'mcp';
+}
 
 interface ToolRowProps {
   entry: Entry<'tool'>;
@@ -1432,13 +1493,90 @@ const ToolRow = memo(function ToolRow(props: ToolRowProps): ReactElement {
   );
 }, sameToolRow);
 
-/** Two or more tool calls in a row; the group's roving focus effect runs only when one of them changes. */
+const GENERIC_MARK = <Wrench size={14} strokeWidth={1.75} />;
+const WORKFLOW_MARK = <Workflow size={14} strokeWidth={1.75} />;
+const MAIL_MARKS = {
+  search: <Search size={14} strokeWidth={1.75} />,
+  read: <MailOpen size={14} strokeWidth={1.75} />,
+  draft: <PenLine size={14} strokeWidth={1.75} />,
+} as const;
+
+/** A tool row's mark in its group's stack, from what its row draws: a command's program, a call kind, else the tool. */
+function toolMark(row: ToolRowProps): { key: string; icon: ReactNode } {
+  const { entry, mode } = row;
+  if (mode === 'work' && row.refusal === null) {
+    const form = workflowFormOf(entry, row.names);
+    if (form !== null && form.form === 'row') return { key: 'workflow', icon: WORKFLOW_MARK };
+  }
+  const gmail = gmailCallOf(entry);
+  if (gmail !== null) {
+    const kind = gmail.call.kind === 'search' ? 'search' : gmail.call.kind === 'read' ? 'read' : 'draft';
+    return { key: `gmail:${kind}`, icon: MAIL_MARKS[kind] };
+  }
+  const work = mode === 'work' ? workCallOf(entry, row.folder) : null;
+  if (work !== null) {
+    if (work.kind !== 'run') return { key: work.kind, icon: WORK_ICONS[work.kind] };
+    const command = work.command ?? work.title;
+    const program = commandProgram(command);
+    const brand = program === null ? null : programBrand(program);
+    return { key: brand === null ? 'run' : `run:${brand}`, icon: <CommandMark command={command} /> };
+  }
+  const web = mode === 'chat' ? webCallOf(entry) : null;
+  if (web !== null) return webMark(web.call, web.result);
+  return { key: `tool:${entry.name}`, icon: GENERIC_MARK };
+}
+
+/** The calls' recorded time, or null when one has none (it runs, or never ended). */
+function groupTime(rows: readonly ToolRowProps[]): number | null {
+  let total = 0;
+  for (const row of rows) {
+    const ms = durationOf(row.entry);
+    if (ms === null) return null;
+    total += ms;
+  }
+  return total;
+}
+
+/**
+ * Two or more tool calls in a row; the group's roving focus effect runs only when one of them changes. `active`: the
+ * group is the tail of the running turn. A finished group starts closed; one with a failure or an open request opens.
+ */
 const ToolRunGroup = memo(
-  function ToolRunGroup({ rows, live }: { rows: readonly ToolRowProps[]; live: boolean }): ReactElement {
+  function ToolRunGroup({
+    rows,
+    live,
+    active,
+  }: {
+    rows: readonly ToolRowProps[];
+    live: boolean;
+    active: boolean;
+  }): ReactElement {
     const failed = rows.filter((row) => row.entry.status === 'failed').length;
     const busy = live ? rows.filter((row) => row.entry.status === 'in_progress').length : 0;
+    const asking = rows.some((row) => row.asking);
+    const target = useContext(JumpContext).target;
+    const openTick = target !== null && rows.some((row) => row.at === target.at) ? target.tick : 0;
+    const marks = useMemo(() => {
+      const seen = new Map<string, ReactNode>();
+      for (const row of rows) {
+        const mark = toolMark(row);
+        if (!seen.has(mark.key)) seen.set(mark.key, mark.icon);
+      }
+      return [...seen].map(([key, icon]) => ({ key, icon }));
+    }, [rows]);
     return (
-      <ToolCallGroup count={rows.length} failed={failed} running={busy} live={live}>
+      <ToolCallGroup
+        count={rows.length}
+        failed={failed}
+        running={busy}
+        live={live}
+        marks={marks}
+        active={active}
+        asking={asking}
+        totalMs={busy > 0 ? null : groupTime(rows)}
+        defaultOpen={failed > 0 || asking || active}
+        openTick={openTick}
+      >
         {rows.map((row) => (
           <ToolRow key={row.at} {...row} />
         ))}
@@ -1446,7 +1584,10 @@ const ToolRunGroup = memo(
     );
   },
   (a, b) =>
-    a.live === b.live && a.rows.length === b.rows.length && a.rows.every((row, n) => sameToolRow(row, b.rows[n]!)),
+    a.live === b.live &&
+    a.active === b.active &&
+    a.rows.length === b.rows.length &&
+    a.rows.every((row, n) => sameToolRow(row, b.rows[n]!)),
 );
 
 const QuestionEntryRow = memo(function QuestionEntryRow(props: {
@@ -1677,7 +1818,10 @@ const ModelSwitchRow = memo(function ModelSwitchRow({ modelId }: { modelId: stri
 const PlanModeRow = memo(PlanModeLine);
 const CompactionEntryRow = memo(CompactionMark);
 const RecapEntryRow = memo(RecapRow);
-const NoticeEntryRow = memo(NoticeRow);
+const NoticeEntryRow = memo(
+  NoticeRow,
+  (a, b) => a.entry === b.entry && a.running === b.running && (a.times ?? []).join() === (b.times ?? []).join(),
+);
 const OtherEntryRow = memo(EventRow);
 
 const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | null {
@@ -1739,6 +1883,7 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
   );
   const places = useContext(RunsAtContext);
   const pdfThread = useContext(PdfContext);
+  const folds = useMemo(() => pictureFolds(turn.entries, turn.start), [turn.entries, turn.start]);
   // Each drawn entry with its index in the conversation's entries.
   const all: Array<{ entry: TranscriptEntry; at: number }> = [];
   turn.entries.forEach((entry, k) => {
@@ -1749,21 +1894,29 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
   const drawn = all.slice(0, cut);
   const after = all.slice(cut) as Array<{ entry: Entry<'model'>; at: number }>;
   const tail = turn.entries[turn.entries.length - 1];
-  const items: ReactNode[] = [];
+  const items: ReactElement[] = [];
+  // Per item: a step row (folded with its neighbours into one flush run) or a block of its own.
+  const work: boolean[] = [];
+  const push = (node: ReactElement, step: boolean): void => {
+    items.push(node);
+    work.push(step);
+  };
   const before = props.turnMarks?.before;
   const linesDrawn = new Set<number>();
   const pushLines = (index: number): void => {
     const marks = before?.get(index);
     if (marks === undefined || linesDrawn.has(index)) return;
     linesDrawn.add(index);
-    marks.forEach((mark, n) => items.push(<MarkRow key={`mark-${index}-${n}`} mark={mark} temp={props.tempRoot} />));
+    marks.forEach((mark, n) =>
+      push(<MarkRow key={`mark-${index}-${n}`} mark={mark} temp={props.tempRoot} />, isRowMark(mark)),
+    );
   };
   /** A run's block drawn at entry `at`: its `workflow` entry's lines attach to the block's foot. */
   const pushBlock = (at: number, runId: string, launch: Entry<'tool'> | null): void => {
     const facts = places.runs.get(runId);
     const mark = launch === null ? undefined : props.turnMarks?.allowed.get(launch.id);
     const entryAt = facts?.entryAt ?? null;
-    items.push(
+    push(
       <RunBlockRow
         key={at}
         at={at}
@@ -1773,6 +1926,7 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
         launchMark={mark === undefined ? null : allowedWord(mark, props.tempRoot)}
         temp={props.tempRoot}
       />,
+      false,
     );
     if (entryAt !== null && entryAt !== at && entryAt >= turn.start && entryAt < turn.start + turn.entries.length)
       pushLines(entryAt);
@@ -1807,16 +1961,17 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
     const draft = entry.kind === 'tool' ? draftOf(entry) : null;
     if (entry.kind === 'tool' && draft !== null) {
       i += 1;
-      items.push(
+      push(
         <EntryAnchor key={at} at={at}>
           <GmailDraftCard entry={entry} draft={draft} />
         </EntryAnchor>,
+        false,
       );
       continue;
     }
     if (entry.kind === 'tool' && entry.ask !== undefined) {
       i += 1;
-      items.push(
+      push(
         <QuestionEntryRow
           key={at}
           entry={entry}
@@ -1825,6 +1980,7 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
           live={running}
           waiting={props.askCalls?.has(entry.id) === true}
         />,
+        false,
       );
       continue;
     }
@@ -1843,14 +1999,18 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
         rows.push(toolRow(next.entry, next.at));
         i += 1;
       }
-      if (rows.length === 1) items.push(<ToolRow key={at} {...rows[0]!} />);
-      else items.push(<ToolRunGroup key={`tools-${at}`} rows={rows} live={running} />);
+      if (rows.length === 1) push(<ToolRow key={at} {...rows[0]!} />, true);
+      else
+        push(
+          <ToolRunGroup key={`tools-${at}`} rows={rows} live={running} active={running && i >= drawn.length} />,
+          true,
+        );
       continue;
     }
     i += 1;
     switch (entry.kind) {
       case 'user':
-        items.push(
+        push(
           <UserRow
             key={at}
             entry={entry}
@@ -1860,13 +2020,14 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
             rewind={props.rewind}
             pdfNames={pdfThread.names}
           />,
+          entry.note === true || (entry.continued !== true && hostStartWords(entry.text, pdfThread.names) !== null),
         );
         break;
       case 'assistant': {
         const streaming = running && props.tailLive && entry === tail;
         if (streaming) rendered.push([at, entry.text]);
         const index = at - turn.start;
-        items.push(
+        push(
           <AnswerRow
             key={at}
             text={answerSplit !== null && index === lastAnswer ? answerSplit.body : entry.text}
@@ -1876,13 +2037,14 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
             citations={index === lastAnswer ? citations : undefined}
             onCite={index === lastAnswer ? onCite : undefined}
           />,
+          false,
         );
         break;
       }
       case 'thinking': {
         const live = running && props.tailLive && entry === tail;
         if (live) rendered.push([at, entry.text]);
-        items.push(
+        push(
           <ThoughtRow
             key={at}
             text={entry.text}
@@ -1894,14 +2056,19 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
             freshFrom={live ? freshOffset(props.shownText.get(at), entry.text) : undefined}
             links={props.links}
           />,
+          true,
         );
         break;
       }
       case 'wake':
-        items.push(<WakeEntryRow key={at} entry={entry} at={at} />);
+        // A run's end row pairs with its block and may hold the report's fold: it stays a block.
+        push(
+          <WakeEntryRow key={at} entry={entry} at={at} />,
+          !(entry.cause === 'workflow' && entry.workflow !== undefined),
+        );
         break;
       case 'plan':
-        items.push(<PlanEntryRow key={at} entry={entry} at={at} />);
+        push(<PlanEntryRow key={at} entry={entry} at={at} />, false);
         break;
       case 'subagent': {
         if (entry.run !== undefined) {
@@ -1916,11 +2083,11 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
           i += 1;
         }
         if (group.length >= SUBAGENT_LIST_FROM) {
-          items.push(<SubagentListRow key={at} items={group} marks={props.turnMarks} temp={props.tempRoot} />);
+          push(<SubagentListRow key={at} items={group} marks={props.turnMarks} temp={props.tempRoot} />, false);
           break;
         }
         for (const item of group)
-          items.push(
+          push(
             <SubagentEntryRow
               key={item.at}
               entry={item.entry}
@@ -1929,37 +2096,39 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
               denied={props.turnMarks?.deniedSubagent.get(item.at)}
               temp={props.tempRoot}
             />,
+            false,
           );
         break;
       }
       case 'model':
-        if (props.switches?.includes(at) === true) items.push(<ModelSwitchRow key={at} modelId={entry.modelId} />);
+        if (props.switches?.includes(at) === true) push(<ModelSwitchRow key={at} modelId={entry.modelId} />, false);
         break;
       case 'plan-mode':
-        items.push(<PlanModeRow key={at} mode={entry.mode} />);
+        push(<PlanModeRow key={at} mode={entry.mode} />, false);
         break;
       case 'compaction':
-        items.push(<CompactionEntryRow key={at} entry={entry} />);
+        push(<CompactionEntryRow key={at} entry={entry} />, false);
         break;
       case 'recap':
-        items.push(<RecapEntryRow key={at} entry={entry} />);
+        push(<RecapEntryRow key={at} entry={entry} />, true);
         break;
       case 'goal':
-        items.push(<GoalEntryRow key={at} entry={entry} at={at} />);
+        push(<GoalEntryRow key={at} entry={entry} at={at} />, true);
         break;
       case 'workflow':
         pushBlock(at, entry.runId, null);
         break;
       case 'notice':
-        // While its turn runs, an episode with no end is the retry line at the thread end, not a row.
-        if (!(running && entry.code === 'retry' && entry.endTs === undefined))
-          items.push(<NoticeEntryRow key={at} entry={entry} running={running} />);
+        // While its turn runs, an episode with no end is the retry line at the thread end, not a row. A left-out
+        // picture notice that reads as an earlier one of this turn is drawn in that row.
+        if (!(running && entry.code === 'retry' && entry.endTs === undefined) && !folds.into.has(at))
+          push(<NoticeEntryRow key={at} entry={entry} running={running} times={folds.times.get(at)} />, true);
         break;
       case 'turn-end':
         break;
       default: {
         const kind = (entry as { kind: string }).kind;
-        items.push(<OtherEntryRow key={at} label={kind} text="" ts={(entry as { ts?: number }).ts} />);
+        push(<OtherEntryRow key={at} label={kind} text="" ts={(entry as { ts?: number }).ts} />, true);
       }
     }
   }
@@ -1968,7 +2137,7 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
     for (let k = 0; k < turn.entries.length; k += 1) if (!linesDrawn.has(turn.start + k)) pushLines(turn.start + k);
 
   if (sourceItems.length > 0) {
-    items.push(
+    push(
       <SourceList
         key="sources"
         sources={sourceItems}
@@ -1980,12 +2149,13 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
         }}
         focusUrl={focusUrl}
       />,
+      false,
     );
   }
 
   if (finished && mode === 'work')
     for (const pdf of pdfUnread(turn.entries, 0, pdfThread.running, pdfThread.started, pdfThread.session))
-      items.push(<PdfUnreadRow key={`pdf-${pdf.id}`} pdf={pdf} onRead={pdfThread.onRead} />);
+      push(<PdfUnreadRow key={`pdf-${pdf.id}`} pdf={pdf} onRead={pdfThread.onRead} />, false);
 
   if (finished && (turn.end !== null || props.outcome !== null || turnPrompt(turn) !== null)) {
     const answer = answerMarkdown(turn.entries);
@@ -2017,7 +2187,7 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
       else if (outcome.action === 'pick-model')
         action = { label: CHAT.pickModel, onSelect: () => onTurnAction({ kind: 'pick-model' }) };
     }
-    items.push(
+    push(
       <TurnFooter
         key="footer"
         stats={turnStats(turn.metric, turn.end)}
@@ -2046,16 +2216,44 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
         copy={answer !== '' ? { value: answer, label: CHAT.copyAnswer } : undefined}
         quiet={!props.isLast}
       />,
+      false,
     );
   }
   for (const { entry, at } of after)
-    if (props.switches?.includes(at) === true) items.push(<ModelSwitchRow key={at} modelId={entry.modelId} />);
+    if (props.switches?.includes(at) === true) push(<ModelSwitchRow key={at} modelId={entry.modelId} />, false);
 
   // A group of run helpers' spawns alone (a run's later step after its turn ended) draws nothing here.
   if (items.length === 0) return null;
+  // Each run of step rows sits edge to edge in one flush run, keyed by its first row so a growing run stays mounted.
+  // The run bleeds by the rows' inline padding, which puts every mark on the prose's edge; the turn pads it back so
+  // a row's hover is not clipped when the turn skips painting off screen.
+  const shown: ReactElement[] = [];
+  let k = 0;
+  while (k < items.length) {
+    if (!work[k]) {
+      shown.push(items[k]!);
+      k += 1;
+      continue;
+    }
+    const first = items[k]!;
+    const run: ReactElement[] = [];
+    while (k < items.length && work[k]) {
+      run.push(items[k]!);
+      k += 1;
+    }
+    shown.push(
+      <RowLookContext.Provider key={`run-${String(first.key)}`} value="flush">
+        <div className="-mx-2.5 grid min-w-0">{run}</div>
+      </RowLookContext.Provider>,
+    );
+  }
   return (
-    <div data-turn={turn.start} className="grid min-w-0 gap-3" style={props.offscreen ? OFFSCREEN : undefined}>
-      {items}
+    <div
+      data-turn={turn.start}
+      className="-mx-2.5 grid min-w-0 gap-3 px-2.5"
+      style={props.offscreen ? OFFSCREEN : undefined}
+    >
+      {shown}
     </div>
   );
 }, sameTurn);
@@ -2553,6 +2751,53 @@ function endSentence(outcome: OutcomeLine | null, model: ModelSwitch | undefined
   return `${outcome.text} ${head.endsWith('.') ? head : `${head}.`}`;
 }
 
+/** `next`, with each turn equal to one of `previous` (same start, end, metric and entry objects) replaced by it. */
+function keptTurns(next: ThreadTurn[], previous: readonly ThreadTurn[]): ThreadTurn[] {
+  if (previous.length === 0) return next;
+  let p = 0;
+  for (let n = 0; n < next.length; n += 1) {
+    const turn = next[n]!;
+    while (p < previous.length && previous[p]!.start < turn.start) p += 1;
+    const old = previous[p];
+    if (
+      old !== undefined &&
+      old.start === turn.start &&
+      old.end === turn.end &&
+      old.metric === turn.metric &&
+      sameEntries(old.entries, turn.entries)
+    )
+      next[n] = old;
+  }
+  return next;
+}
+
+/**
+ * The turns of `entries` from the turns of its shape ({@link entryShape}): only a turn that holds a `changed` index
+ * is copied, with that entry in it. A turn's entries are `entries[start, start + length)`, so an index maps by offset.
+ */
+function withChanged(
+  list: readonly ThreadTurn[],
+  entries: readonly TranscriptEntry[],
+  changed: readonly number[],
+): readonly ThreadTurn[] {
+  if (changed.length === 0) return list;
+  const out = [...list];
+  const copied = new Set<number>();
+  for (const index of changed) {
+    const t = turnIndexOf(out, index);
+    const turn = out[t];
+    const entry = entries[index];
+    if (turn === undefined || entry === undefined) continue;
+    const k = index - turn.start;
+    if (k >= turn.entries.length || turn.entries[k] === entry) continue;
+    const fresh = copied.has(t) ? turn : { ...turn, entries: [...turn.entries] };
+    fresh.entries[k] = entry;
+    out[t] = fresh;
+    copied.add(t);
+  }
+  return out;
+}
+
 /**
  * A live conversation as a flat thread: each turn's prompt, thinking, tool rows, answer, sources and footer, in the
  * order they arrived. Only the running turn re-renders while text streams.
@@ -2560,11 +2805,20 @@ function endSentence(outcome: OutcomeLine | null, model: ModelSwitch | undefined
 export const ChatThread = memo(function ChatThread(props: ChatThreadProps): ReactElement {
   const { mode, entries, turns } = props;
   const running = props.turn !== null;
-  const list = useMemo(() => splitTurns(entries, turns), [entries, turns]);
+  // While text streams, `shape` keeps its object: what reads no answer or thought text is keyed on it, and only the
+  // turns that hold new text are copied.
+  const { shape, changed } = entryShape(entries);
+  const turnsKept = useRef<readonly ThreadTurn[]>([]);
+  const shapeTurns = useMemo(() => keptTurns(splitTurns(shape, turns), turnsKept.current), [shape, turns]);
+  const list = useMemo(() => {
+    const next = withChanged(shapeTurns, entries, changed);
+    turnsKept.current = next;
+    return next;
+  }, [shapeTurns, entries, changed]);
   // The rule keeps its identity while the hosts stay the same, so finished turns do not re-render on each event.
   const hostsKey = useMemo(
-    () => (mode === 'chat' ? [...conversationHosts(entries)].sort().join('\n') : null),
-    [entries, mode],
+    () => (mode === 'chat' ? [...conversationHosts(shape)].sort().join('\n') : null),
+    [shape, mode],
   );
   const links = useMemo<LinkRule>(
     () =>
@@ -2588,18 +2842,18 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
 
   const placesKept = useRef<RunsAt | undefined>(undefined);
   const places = useMemo(() => {
-    const next = runsAt(entries, placesKept.current);
+    const next = runsAt(shape, placesKept.current);
     placesKept.current = next;
     return next;
-  }, [entries]);
+  }, [shape]);
   const marks = props.marks;
   const placed = useMemo(
-    () => (marks === undefined || marks.length === 0 ? null : placeMarks(entries, marks)),
-    [entries, marks],
+    () => (marks === undefined || marks.length === 0 ? null : placeMarks(shape, marks)),
+    [shape, marks],
   );
   const turnMarks = useMemo(
-    () => (placed === null ? null : marksByTurn(placed, list, entries, places)),
-    [placed, list, entries, places],
+    () => (placed === null ? null : marksByTurn(placed, shapeTurns, shape, places)),
+    [placed, shapeTurns, shape, places],
   );
 
   // A jump mounts the turn it lands in first, then scrolls to it once that turn is drawn.
@@ -2642,7 +2896,7 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
   const visible = list.slice(hidden);
   // A turn runs before its prompt entry arrives: until then the last turn is the previous, ended one.
   const liveLast = running && last !== undefined && last.end === null;
-  const switches = useMemo(() => shownSwitches(list, liveLast), [list, liveLast]);
+  const switches = useMemo(() => shownSwitches(shapeTurns, liveLast), [shapeTurns, liveLast]);
   // The live end is the last turn's: a group after it of only a recap or a compaction holds no turn of its own.
   const endIndex = lastTurnIndex(list);
   const endTurn = list[endIndex];
@@ -2784,12 +3038,12 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
   );
   const namesKept = useRef<ReadonlyMap<string, string>>(new Map());
   const pdfNamesKept = useMemo(() => {
-    const next = pdfNames(entries);
+    const next = pdfNames(shape);
     const kept = namesKept.current;
     if (kept.size === next.size && [...next].every(([id, name]) => kept.get(id) === name)) return kept;
     namesKept.current = next;
     return next;
-  }, [entries]);
+  }, [shape]);
   const pdfStarted = useMemo(() => startedPdfs(places), [places]);
   const pdfRunning = liveLast || props.creating === true;
   const onReadPdf = props.onReadPdf;
@@ -2798,7 +3052,7 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
     () => ({ names: pdfNamesKept, started: pdfStarted, running: pdfRunning, session: pdfSession, onRead: onReadPdf }),
     [pdfNamesKept, pdfStarted, pdfRunning, pdfSession, onReadPdf],
   );
-  const hasDraft = useMemo(() => entries.some((entry) => entry.kind === 'tool' && draftOf(entry) !== null), [entries]);
+  const hasDraft = useMemo(() => shape.some((entry) => entry.kind === 'tool' && draftOf(entry) !== null), [shape]);
   const threadDrafts = useThreadDrafts(pdfSession, hasDraft);
   const agentHandlers = props.agentHandlers;
   const openAgent = props.openAgent ?? null;
@@ -2807,19 +3061,19 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
     () => ({ live, asks: agentAsks ?? NO_AGENTS.asks, handlers: agentHandlers, openId: openAgent, marksOpen }),
     [live, agentAsks, agentHandlers, openAgent, marksOpen],
   );
-  const wakeReports = useMemo(() => wakeReportsOf(live, entries), [live, entries]);
+  const wakeReports = useMemo(() => wakeReportsOf(live, shape), [live, shape]);
   const helpersKept = useRef<ReadonlyMap<string, readonly AgentRowData[]> | undefined>(undefined);
   const helpersByRun = useMemo(() => {
-    const next = runAgents(entries, helpersKept.current);
+    const next = runAgents(shape, helpersKept.current);
     helpersKept.current = next;
     return next;
-  }, [entries]);
+  }, [shape]);
   const subagentsKept = useRef<ReadonlyMap<string, AgentRowData> | undefined>(undefined);
   const subagentsById = useMemo(() => {
-    const next = subagentRows(entries, subagentsKept.current);
+    const next = subagentRows(shape, subagentsKept.current);
     subagentsKept.current = next;
     return next;
-  }, [entries]);
+  }, [shape]);
   const onRemoveRule = props.onRemoveRule;
   const threadRules = useMemo<ThreadRules>(
     () => ({ ids: ruleIds(marks), onRemove: onRemoveRule }),
@@ -2915,7 +3169,7 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
                   compaction={compaction}
                   requests={props.host?.requests ?? []}
                   conversationId={conversationId}
-                  first={!entries.some((entry) => entry.kind === 'compaction')}
+                  first={!shape.some((entry) => entry.kind === 'compaction')}
                   onStatus={props.onStatus}
                 />
               ) : null}
