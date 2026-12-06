@@ -17,6 +17,7 @@ import { isAbsolute, join } from 'node:path';
 
 import type { IngestSummary } from './api/context.js';
 import type { AppUpdateState } from './app-update.js';
+import type { RemoteState } from './remote/types.js';
 
 export type HostKind = 'serve' | 'launch' | 'desktop' | 'embedded';
 export type EngineStatus =
@@ -204,7 +205,9 @@ export type LiveEvent =
   | { type: 'runtime'; snapshot: RuntimeLive }
   | { type: 'data'; version: number; traces: boolean; runtime: boolean }
   /** The desktop app's update state, sent on the runtime's live channel (`runtime.ts`), never by the watcher. */
-  | { type: 'app-update'; state: AppUpdateState };
+  | { type: 'app-update'; state: AppUpdateState }
+  /** Remote access state, sent on the runtime's live channel (`runtime.ts`), never by the watcher. */
+  | { type: 'remote'; state: RemoteState };
 
 /** A stale file is dead after this long, whatever its pid says: macOS reuses pids. */
 export const LIVE_DEAD_AFTER_MS = 300_000;

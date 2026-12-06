@@ -38,6 +38,7 @@ import {
   readExportSaveBody,
 } from './api/handlers/export.js';
 import { probeHostGpu } from './api/handlers/host.js';
+import type { RemoteControlHandler } from './api/handlers/remote.js';
 import { answerPromptPictures, PROMPT_PICTURES_ROUTE } from './api/handlers/sessions.js';
 import { AppUpdateFeed, readAppUpdateState, type AppUpdateAction } from './app-update.js';
 import { launchFromProbe, type HostTimings } from './chat/agent/agent-host.js';
@@ -75,6 +76,7 @@ import {
   metricsTraceDir,
   systemOneHistoryPath,
 } from './paths.js';
+import { createRemoteFeed } from './remote/feed.js';
 import type { ChatScope } from './rpc/protocol.js';
 import { SystemOneService, type SystemOneJobSnapshot } from './systemone.js';
 import { WhatsNewStore } from './whats-new.js';
@@ -220,6 +222,8 @@ export interface DashboardRuntimeOptions {
    * it is done. Without it the reply says `opened: false` and the page opens the link itself.
    */
   gmailControl?: (message: { action: 'open'; url: string } | { action: 'focus' }) => void;
+  /** Remote access control handler in MAIN. Without it mutating `/api/remote/*` routes answer 503. */
+  remoteControl?: RemoteControlHandler;
 }
 
 /** One API call, addressed the way `fetch` would address it. */
@@ -269,6 +273,11 @@ export interface DashboardRuntime {
    * kept, when `state` is not a valid state.
    */
   setAppUpdate(state: unknown): boolean;
+  /**
+   * Keep MAIN's remote access state: answered by `GET /api/remote/state` fallback and pushed to every live watch.
+   * False, and nothing kept, when `state` is not a valid `RemoteState`.
+   */
+  setRemoteState(state: unknown): boolean;
   /** The conversations with a turn running, both modes. Synchronous: no worker, no fs. */
   busyConversations(): string[];
   /** The running turns a close would stop: those not already stopping for another cause. Synchronous. */
@@ -529,6 +538,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     return hostGpuPromise;
   };
   const appUpdate = new AppUpdateFeed();
+  const remoteFeed = createRemoteFeed();
   const context: MainApiContext = {
     modelsDir,
     tracesDir,
@@ -549,6 +559,8 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     appUpdate,
     appUpdateControl: opts.appUpdateControl,
     revealControl: opts.revealControl,
+    remoteFeed,
+    remoteControl: opts.remoteControl,
   };
   const keySources = {
     needles: () => chat.exportNeedles(),
@@ -740,9 +752,11 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       const current = appUpdate.get();
       if (current !== null) listener({ type: 'app-update', state: current });
       const stopUpdate = appUpdate.subscribe((state) => listener({ type: 'app-update', state }));
+      const stopRemote = remoteFeed.subscribe((state) => listener({ type: 'remote', state }));
       return () => {
         stopLive();
         stopUpdate();
+        stopRemote();
       };
     },
     setAppUpdate(value: unknown): boolean {
@@ -750,6 +764,9 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       if (state === null) return false;
       appUpdate.set(state);
       return true;
+    },
+    setRemoteState(value: unknown): boolean {
+      return remoteFeed.update(value);
     },
     watchChat(scope: ChatScope, send: (event: ChatHostEvent | ConversationEvent) => void): () => void {
       return chat.watch(scope, send);

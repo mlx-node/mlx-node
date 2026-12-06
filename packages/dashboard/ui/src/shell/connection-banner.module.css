@@ -1,0 +1,56 @@
+.strip {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid color-mix(in oklab, var(--info) 30%, var(--border));
+  border-radius: var(--radius-panel);
+  background: color-mix(in oklab, var(--info) 8%, var(--surface));
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+}
+
+.stripLead {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 16rem;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.stripIcon {
+  flex: none;
+  color: var(--info);
+}
+
+.stripText {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.alertBody {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+}
+
+.alertDetail {
+  min-width: 0;
+  flex: 1 1 14rem;
+  overflow-wrap: anywhere;
+}
+
+.actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1-5);
+}

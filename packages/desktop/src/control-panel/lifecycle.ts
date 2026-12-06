@@ -7,7 +7,24 @@ import type { OpenCalls, RuntimeLifecycleEvent } from '@mlx-node/dashboard';
 
 import { MAX_CONVS, SLOW_CALL_REPORT_MS, type PanelMessage, type SlowCall } from './liveness.js';
 
-export { readPing } from './liveness.js';
+export {
+  readPing,
+  readRemoteCallMessage,
+  readRemotePortMessage,
+  readRemotePortReadyMessage,
+  readRemoteReplyPost,
+  readRemoteStatePost,
+  REMOTE_CALL_MESSAGE,
+  REMOTE_PORT_MESSAGE,
+  REMOTE_PORT_READY_MESSAGE,
+  REMOTE_REPLY_MESSAGE,
+  REMOTE_STATE_MESSAGE,
+  type RemoteActionName,
+  type RemoteCallMessage,
+  type RemotePortMessage,
+  type RemotePortReadyMessage,
+  type RemoteReplyPost,
+} from './liveness.js';
 export { LEDGER_DIR_ENV, readAppEnds } from '../panel-ledger.js';
 export { WINDOWS_STORE_ENV } from '../main/child-env.js';
 

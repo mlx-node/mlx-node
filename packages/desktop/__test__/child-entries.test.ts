@@ -153,30 +153,39 @@ interface Walk {
 }
 
 function walk(entry: string): Walk {
-  const seen = new Set<string>();
+  const seenRuntime = new Set<string>();
+  const seenTypeOnly = new Set<string>();
   const packages = new Set<string>();
   const typeOnlyPackages = new Set<string>();
   const unresolved = new Set<string>();
-  const queue = [entry];
+  const queue: Array<{ file: string; erased: boolean }> = [{ file: entry, erased: false }];
   while (queue.length > 0) {
-    const file = queue.pop() as string;
-    if (seen.has(file)) continue;
-    seen.add(file);
+    const { file, erased } = queue.pop() as { file: string; erased: boolean };
+    if (erased) {
+      if (seenRuntime.has(file) || seenTypeOnly.has(file)) continue;
+      seenTypeOnly.add(file);
+    } else {
+      if (seenRuntime.has(file)) continue;
+      seenRuntime.add(file);
+    }
     const typeOnly = new Set(typeOnlySpecifiersOf(file));
     for (const specifier of specifiersOf(file)) {
+      const edgeErased = erased || typeOnly.has(specifier);
       if (specifier.startsWith('.')) {
         // Source is written with `.js` specifiers (tsc NodeNext); the files on
         // disk are `.ts` / `.cts`.
         const stem = resolve(dirname(file), specifier.replace(/\.js$/, ''));
         const target = [`${stem}.ts`, `${stem}.cts`, resolve(stem, 'index.ts')].find(existsSync);
-        if (target !== undefined) queue.push(target);
+        if (target !== undefined) queue.push({ file: target, erased: edgeErased });
         continue;
       }
       if (!specifier.startsWith('@mlx-node/')) continue;
       // An erased edge is still WALKED (a type-only import of a workspace leaf
       // must not truncate the graph) — it is only bucketed apart, so the offender
-      // list stays the set of edges that actually load something.
-      if (typeOnly.has(specifier)) typeOnlyPackages.add(specifier);
+      // list stays the set of edges that actually load something. Anything reached
+      // exclusively through an erased edge stays erased as well, while a later
+      // runtime edge re-walks that file with `erased: false`.
+      if (edgeErased) typeOnlyPackages.add(specifier);
       else packages.add(specifier);
       // `@mlx-node/core` is the addon itself — a published `index.cjs`, not a
       // `src` tree — so failing to resolve it is expected and not a truncation.
@@ -190,9 +199,10 @@ function walk(entry: string): Walk {
       }
       const source = workspaceSourceFor(specifier);
       if (source === null) unresolved.add(specifier);
-      else queue.push(source);
+      else queue.push({ file: source, erased: edgeErased });
     }
   }
+  const seen = new Set([...seenRuntime, ...seenTypeOnly]);
   return {
     files: [...seen].map((f) => f.slice(ROOT.length + 1)).sort(),
     packages: [...packages],
@@ -300,13 +310,17 @@ describe('MAIN never links the native addon', () => {
     // env-policy: engine env without the host. paths + model-discovery: where
     // models live and whether any do, for the auto-start gate — both are
     // native-free leaves (ADDON_FREE_SUBPATHS), walked into, never offenders.
-    expect(graph.packages).toEqual([
-      '@mlx-node/lm/model-discovery',
-      '@mlx-node/server/host/env-policy',
-      '@mlx-node/server/host/paths',
-      '@mlx-node/server/supervision',
-      '@mlx-node/rerank/families',
-    ]);
+    // desktop-endpoint: Remote Engine proxy publishes `~/.mlx-node/desktop/inference.json`.
+    expect(graph.packages.sort()).toEqual(
+      [
+        '@mlx-node/lm/model-discovery',
+        '@mlx-node/rerank/families',
+        '@mlx-node/server/host/desktop-endpoint',
+        '@mlx-node/server/host/env-policy',
+        '@mlx-node/server/host/paths',
+        '@mlx-node/server/supervision',
+      ].sort(),
+    );
   });
 });
 

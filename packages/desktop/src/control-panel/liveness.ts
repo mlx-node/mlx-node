@@ -221,3 +221,173 @@ export function readAppUpdateMessage(value: unknown): AppUpdateMessage | 'invali
   if (action === undefined || Object.keys(v).length !== 2) return 'invalid';
   return { type: 'mlx-app-update', action };
 }
+
+export const REMOTE_STATE_MESSAGE = 'mlx-remote-state';
+export const REMOTE_PORT_MESSAGE = 'mlx-remote-port';
+export const REMOTE_PORT_READY_MESSAGE = 'mlx-remote-port-ready';
+export const REMOTE_CALL_MESSAGE = 'mlx-remote-call';
+export const REMOTE_REPLY_MESSAGE = 'mlx-remote-reply';
+
+export type RemoteActionName =
+  | 'get-state'
+  | 'update-host'
+  | 'start-pairing'
+  | 'cancel-pairing'
+  | 'revoke-device'
+  | 'discover'
+  | 'pair-host'
+  | 'add-manual-host'
+  | 'forget-host'
+  | 'connect';
+
+const REMOTE_CALL_ID_MAX_CHARS = 128;
+const REMOTE_ENTITY_ID_MAX_CHARS = 256;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** MAIN's `{type: 'mlx-remote-port', portId}` carrying a transferred Remote Control client port. */
+export interface RemotePortMessage {
+  type: typeof REMOTE_PORT_MESSAGE;
+  portId: string;
+}
+
+/**
+ * `{type: 'mlx-remote-port', portId}` with exactly those two keys and a bounded non-empty `portId`;
+ * `'invalid'` for any other shape of that type; `null` for a message of another type.
+ */
+export function readRemotePortMessage(value: unknown): RemotePortMessage | 'invalid' | null {
+  if (!isPlainRecord(value)) return null;
+  if (value.type !== REMOTE_PORT_MESSAGE) return null;
+  if (
+    Object.keys(value).length !== 2 ||
+    typeof value.portId !== 'string' ||
+    value.portId.length === 0 ||
+    value.portId.length > REMOTE_CALL_ID_MAX_CHARS
+  ) {
+    return 'invalid';
+  }
+  return { type: REMOTE_PORT_MESSAGE, portId: value.portId };
+}
+
+/** CONTROL PANEL's `{type: 'mlx-remote-port-ready', portId, ok}` acknowledging one `mlx-remote-port`. */
+export interface RemotePortReadyMessage {
+  type: typeof REMOTE_PORT_READY_MESSAGE;
+  portId: string;
+  ok: boolean;
+}
+
+/**
+ * `{type: 'mlx-remote-port-ready', portId, ok}` with exactly those three keys, a bounded non-empty `portId`, and a
+ * boolean `ok`; `'invalid'` for any other shape of that type; `null` for a message of another type.
+ */
+export function readRemotePortReadyMessage(value: unknown): RemotePortReadyMessage | 'invalid' | null {
+  if (!isPlainRecord(value)) return null;
+  if (value.type !== REMOTE_PORT_READY_MESSAGE) return null;
+  if (
+    Object.keys(value).length !== 3 ||
+    typeof value.portId !== 'string' ||
+    value.portId.length === 0 ||
+    value.portId.length > REMOTE_CALL_ID_MAX_CHARS ||
+    typeof value.ok !== 'boolean'
+  ) {
+    return 'invalid';
+  }
+  return { type: REMOTE_PORT_READY_MESSAGE, portId: value.portId, ok: value.ok };
+}
+
+/**
+ * MAIN's `{type: 'mlx-remote-state', state}`: the state, unchecked (the runtime validates it); `'invalid'` for another
+ * shape of that type; `undefined` for a message of another type.
+ */
+export function readRemoteStatePost(value: unknown): { state: unknown } | 'invalid' | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  if (value.type !== REMOTE_STATE_MESSAGE) return undefined;
+  if (Object.keys(value).length !== 2 || !('state' in value)) return 'invalid';
+  return { state: value.state };
+}
+
+/** MAIN's `{type: 'mlx-remote-reply', id, response}` answering one `mlx-remote-call`. */
+export interface RemoteReplyPost {
+  id: string;
+  response: unknown;
+}
+
+/**
+ * MAIN's `{type: 'mlx-remote-reply', id, response}`: `{id, response}`; `'invalid'` for another shape of that type;
+ * `undefined` for a message of another type.
+ */
+export function readRemoteReplyPost(value: unknown): RemoteReplyPost | 'invalid' | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  if (value.type !== REMOTE_REPLY_MESSAGE) return undefined;
+  if (
+    Object.keys(value).length !== 3 ||
+    typeof value.id !== 'string' ||
+    value.id.length === 0 ||
+    value.id.length > REMOTE_CALL_ID_MAX_CHARS ||
+    !('response' in value)
+  ) {
+    return 'invalid';
+  }
+  return { id: value.id, response: value.response };
+}
+
+/** A Remote Access action posted by the panel to MAIN on the parent port. */
+export interface RemoteCallMessage {
+  type: typeof REMOTE_CALL_MESSAGE;
+  id: string;
+  request: Record<string, unknown> & { action: RemoteActionName };
+}
+
+function isValidRemoteActionRequest(value: unknown): value is Record<string, unknown> & { action: RemoteActionName } {
+  if (!isPlainRecord(value)) return false;
+  const keys = Object.keys(value).length;
+  switch (value.action) {
+    case 'get-state':
+    case 'cancel-pairing':
+    case 'discover':
+      return keys === 1;
+    case 'revoke-device':
+      return (
+        keys === 2 &&
+        typeof value.deviceId === 'string' &&
+        value.deviceId.length > 0 &&
+        value.deviceId.length <= REMOTE_ENTITY_ID_MAX_CHARS
+      );
+    case 'forget-host':
+      return (
+        keys === 2 &&
+        typeof value.hostId === 'string' &&
+        value.hostId.length > 0 &&
+        value.hostId.length <= REMOTE_ENTITY_ID_MAX_CHARS
+      );
+    case 'update-host':
+    case 'start-pairing':
+    case 'pair-host':
+    case 'add-manual-host':
+    case 'connect':
+      return keys === 2 && isPlainRecord(value.payload);
+    default:
+      return false;
+  }
+}
+
+/**
+ * `{type: 'mlx-remote-call', id, request}` with exactly those three keys, a bounded non-empty id, and a known remote
+ * action request shape; `'invalid'` for any other message of that type; `null` for a message of another type.
+ */
+export function readRemoteCallMessage(value: unknown): RemoteCallMessage | 'invalid' | null {
+  if (!isPlainRecord(value)) return null;
+  if (value.type !== REMOTE_CALL_MESSAGE) return null;
+  if (
+    Object.keys(value).length !== 3 ||
+    typeof value.id !== 'string' ||
+    value.id.length === 0 ||
+    value.id.length > REMOTE_CALL_ID_MAX_CHARS ||
+    !isValidRemoteActionRequest(value.request)
+  ) {
+    return 'invalid';
+  }
+  return { type: REMOTE_CALL_MESSAGE, id: value.id, request: value.request };
+}

@@ -24,6 +24,7 @@ import {
 
 import { motionX } from '../components/arc-x/motion/motion';
 import { useStaticMotion } from '../components/arc-x/motion/use-static-motion';
+import { RemoteFolderDialog } from '../components/remote-folder-dialog';
 import { mutate } from '../lib/api';
 import { errMessage } from '../lib/errors';
 import { FONTS } from '../lib/fonts-strings';
@@ -415,7 +416,7 @@ export function AppShell(): ReactElement {
         />
         <Sidebar status={status} rail={rail} />
         <main ref={setMain} data-scroll-root="" tabIndex={-1} className={styles.main} id="content">
-          <ConnectionBanner connected={status.connected} />
+          <ConnectionBanner connected={status.connected} remote={status.remote} />
           <PageFrame pathname={location.pathname} onSwap={afterSwap} />
         </main>
         <WebPane sidebar={rail ? RAIL_WIDTH_PX : EXPANDED_WIDTH_PX} />
@@ -426,6 +427,7 @@ export function AppShell(): ReactElement {
       <CommandMenu open={paletteOpen} onOpenChange={setPaletteOpen} commands={commands} navigate={navigateTo} />
       <WhatsNew paletteOpen={paletteOpen} />
       <GmailConnectDialog />
+      <RemoteFolderDialog />
       <LinkBar />
     </ScrollRootContext.Provider>
   );

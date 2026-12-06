@@ -22,6 +22,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 
+import type { RemoteActionRequest, RemoteState } from '@mlx-node/dashboard';
 import { discoverLocalChatModels } from '@mlx-node/lm/model-discovery';
 import { engineEnvFor, LAUNCHER_ENGINE_POLICY } from '@mlx-node/server/host/env-policy';
 import { resolveMlxNodeHome, resolveModelsDirAsync } from '@mlx-node/server/host/paths';
@@ -32,6 +33,8 @@ import {
   dialog,
   Menu,
   Notification,
+  powerSaveBlocker,
+  safeStorage,
   screen,
   shell,
   utilityProcess,
@@ -45,6 +48,8 @@ import { createCliLauncher, type DesktopCliConfig } from '../cli-launcher.js';
 import { DESKTOP_QUIT_DEADLINE_MS } from '../control-panel/shutdown-timings.js';
 import { GOOGLE_CLIENT_FILE, googleClientEnv, parseGoogleClientFile } from '../google-client.js';
 import { createPanelLedger, ledgerFileName, sweepLedger, type PanelLedger } from '../panel-ledger.js';
+import { createRemoteManager, type RemoteManager } from '../remote/manager.js';
+import { createSafeStorageSecretBox } from '../remote/store.js';
 import {
   collectAgentUpdateResult,
   createAgentUpdater,
@@ -53,7 +58,7 @@ import {
   type AgentUpdater,
 } from './agent-updates.js';
 import { decideAutoStart } from './auto-start.js';
-import { createControlPanelBroker, type ControlPanelBroker } from './broker.js';
+import { bindMainPort, createControlPanelBroker, type ControlPanelBroker } from './broker.js';
 import { buildControlPanelEnv, sidecarEnvOverrides } from './child-env.js';
 import { electronBrokerDeps } from './control-panel-child.js';
 import { createLaunchVisibility } from './launch-visibility.js';
@@ -134,6 +139,8 @@ let supervisorStateWriter: ReturnType<typeof createSupervisorStateWriter> | null
 let tray: TrayController | null = null;
 let controlPanel: ControlPanelWindowManager | null = null;
 let broker: ControlPanelBroker<WebContents> | null = null;
+let remoteManager: RemoteManager | null = null;
+let hostPowerSaveBlockerId: number | null = null;
 let panelLedger: PanelLedger | null = null;
 let updates: DesktopUpdater | null = null;
 let updateNotice: UpdateNotice | null = null;
@@ -815,6 +822,10 @@ async function bootstrap(): Promise<void> {
     },
     engine: (action) => {
       if (quitting || supervisor === null) return;
+      if (action === 'start' && remoteManager?.getState().active.mode === 'remote-engine') {
+        console.log('[mlx] inference start ignored while Remote Engine mode is active');
+        return;
+      }
       console.log(`[mlx] inference ${action}: asked from the Engine page`);
       const done = action === 'start' ? supervisor.start() : supervisor.stop();
       void done.catch(reportInferenceFailure);
@@ -850,8 +861,69 @@ async function bootstrap(): Promise<void> {
         if (!quitting) controlPanel?.show();
       },
     },
+    remoteCall: (request) => {
+      if (remoteManager === null) {
+        return Promise.resolve({
+          ok: false,
+          status: 503,
+          code: 'E_UNAVAILABLE',
+          message: 'Remote access is not initialized yet.',
+        });
+      }
+      return remoteManager.handleAction(request as RemoteActionRequest);
+    },
     record: (row) => ledger.record(row),
   });
+
+  remoteManager = createRemoteManager({
+    remoteDir: join(userData, 'remote'),
+    secretBox: createSafeStorageSecretBox(safeStorage),
+    getInferenceTarget: () => {
+      const snap = supervisor?.snapshot();
+      const authToken = supervisor?.connectionToken();
+      if (snap === undefined || snap.url === null || authToken === undefined || authToken === null) {
+        return null;
+      }
+      return { url: snap.url, authToken };
+    },
+    openHostControlPort: async () => {
+      if (quitting || broker === null) return null;
+      const port = await broker.openRemotePort();
+      if (port === null) return null;
+      if (quitting) {
+        try {
+          port.close();
+        } catch {
+          // Already closed during quit.
+        }
+        return null;
+      }
+      return bindMainPort(port);
+    },
+    attachRemoteControlRenderer: (connector) => {
+      broker?.setExternalRenderer(connector);
+    },
+    restoreLocalRenderer: () => {
+      broker?.setExternalRenderer(null);
+    },
+    onRemoteEngineModeChange: async (active) => {
+      if (active) {
+        await supervisor?.stop().catch(reportInferenceFailure);
+        return;
+      }
+      if (!quitting && !smoke && settings.autoStartInference && supervisor?.snapshot().state === 'stopped') {
+        runLocalInferenceAutoStart();
+      }
+    },
+    onHostSharingChange: (running) => {
+      setHostPowerSaveBlocked(running && !quitting);
+    },
+    onStateChange: (state) => {
+      broker?.sendRemoteState(state);
+      refreshTray();
+    },
+  });
+  broker.sendRemoteState(remoteManager.getState());
 
   controlPanel = createControlPanelWindowManager({
     preload: paths.controlPanelPreload,
@@ -923,6 +995,7 @@ async function bootstrap(): Promise<void> {
     agentUpdate: windowsStore
       ? () => null
       : () => presentAgentUpdate(agentUpdates?.status() ?? 'idle', agentUpdates?.latest() ?? null),
+    remoteStatus: () => (remoteManager === null ? null : formatRemoteTrayStatus(remoteManager.getState())),
     actions: {
       openControlPanel: () => controlPanel?.show(),
       copyClaudeConnectCommand: () => copyClientCommand(claudeConnectCommand),
@@ -946,66 +1019,27 @@ async function bootstrap(): Promise<void> {
     agentUpdates?.start();
   }
 
+  try {
+    const initialRemoteState = await remoteManager.init();
+    broker.sendRemoteState(initialRemoteState);
+    refreshTray();
+  } catch (error) {
+    console.error('[mlx] remote manager init failed:', error);
+  }
+  if (quitting) return;
+
   // Auto-start is gated on there being something to serve: a fresh install
   // has no models, and forking INFERENCE there is a guaranteed
   // NoModelsDiscoveredError exit — see auto-start.ts. `quitting` is re-checked
   // inside the callback: discovery can outlive a quit that started after it.
-  // When the setting is off the pre-flight is skipped outright: its only
-  // consumer is this decision, so a machine with auto-start disabled must not
-  // pay (or fail) for a models-dir scan it will never use.
-  if (!settings.autoStartInference) {
+  // When the setting is off — or when Mode 2 Remote Engine was auto-resumed —
+  // the pre-flight is skipped outright.
+  if (remoteManager.getState().active.mode === 'remote-engine') {
+    console.log('[mlx] inference auto-start skipped: Remote Engine mode is active');
+  } else if (!settings.autoStartInference) {
     console.log(`[mlx] inference auto-start: ${decideAutoStart({ enabled: false, modelCount: null }).reason}`);
   } else {
-    // All of the preflight's filesystem work is async — `resolveModelsDirAsync`
-    // rather than the sync `resolveModelsDir`, and the now-async discovery —
-    // because every sync read on MAIN is an event-loop stall. The scan is
-    // DEADLINED too: a stalled network/FUSE mount would leave readdir pending
-    // forever, so neither then nor catch would ever run and auto-start would
-    // silently stay off for the whole launch. A throw or the deadline both
-    // collapse to "couldn't look" (modelCount null), which fails open — the
-    // sidecar's own discovery is authoritative.
-    const AUTO_START_PREFLIGHT_DEADLINE_MS = 10_000;
-    void Promise.resolve()
-      .then(async (): Promise<number | null> => {
-        let incomplete = false;
-        const scan = (async () => {
-          const modelsDir = await resolveModelsDirAsync(settings.modelsDir ?? undefined);
-          return discoverLocalChatModels(modelsDir, {
-            includeDecisions: true,
-            onEntryFailure: () => {
-              incomplete = true;
-            },
-          });
-        })();
-        preflightScanPending = true;
-        const settle = (): void => {
-          preflightScanPending = false;
-        };
-        void scan.then(settle, settle);
-        const models = await Promise.race([
-          scan,
-          new Promise<typeof TIMED_OUT>((resolve) =>
-            setTimeout(() => resolve(TIMED_OUT), AUTO_START_PREFLIGHT_DEADLINE_MS),
-          ),
-        ]);
-        if (models === TIMED_OUT) return null;
-        // An incomplete scan's empty result is not "no models": report it like
-        // a discovery error so the decision fails open and the sidecar stays
-        // authoritative.
-        return models.length > 0 ? models.length : incomplete ? null : 0;
-      })
-      .then((modelCount) => {
-        const decision = decideAutoStart({ enabled: true, modelCount });
-        console.log(`[mlx] inference auto-start: ${decision.reason}`);
-        if (!decision.start || quitting || supervisor === null) return;
-        void supervisor.start().catch(reportInferenceFailure);
-      })
-      .catch((error: unknown) => {
-        const decision = decideAutoStart({ enabled: true, modelCount: null });
-        console.error(`[mlx] inference auto-start: ${decision.reason}:`, error);
-        if (!decision.start || quitting || supervisor === null) return;
-        void supervisor.start().catch(reportInferenceFailure);
-      });
+    runLocalInferenceAutoStart();
   }
   // Materialise defaults whenever there was no usable file. Otherwise settings
   // exist only in memory until the user happens to move the window or toggle a
@@ -1013,6 +1047,100 @@ async function bootstrap(): Promise<void> {
   // `unreadable` is excluded on purpose: we could not read that file, so we do
   // not get to replace it.
   if (loaded.source === 'missing' || loaded.source === 'corrupt') scheduleSave();
+}
+
+function runLocalInferenceAutoStart(): void {
+  if (preflightScanPending) return;
+  // All of the preflight's filesystem work is async — `resolveModelsDirAsync`
+  // rather than the sync `resolveModelsDir`, and the now-async discovery —
+  // because every sync read on MAIN is an event-loop stall. The scan is
+  // DEADLINED too: a stalled network/FUSE mount would leave readdir pending
+  // forever, so neither then nor catch would ever run and auto-start would
+  // silently stay off for the whole launch. A throw or the deadline both
+  // collapse to "couldn't look" (modelCount null), which fails open — the
+  // sidecar's own discovery is authoritative.
+  const AUTO_START_PREFLIGHT_DEADLINE_MS = 10_000;
+  const AUTO_START_TIMED_OUT = 'timed-out';
+  void Promise.resolve()
+    .then(async (): Promise<number | null> => {
+      let incomplete = false;
+      const scan = (async () => {
+        const modelsDir = await resolveModelsDirAsync(settings.modelsDir ?? undefined);
+        return discoverLocalChatModels(modelsDir, {
+          includeDecisions: true,
+          onEntryFailure: () => {
+            incomplete = true;
+          },
+        });
+      })();
+      preflightScanPending = true;
+      const settle = (): void => {
+        preflightScanPending = false;
+      };
+      void scan.then(settle, settle);
+      const models = await Promise.race([
+        scan,
+        new Promise<typeof AUTO_START_TIMED_OUT>((resolve) =>
+          setTimeout(() => resolve(AUTO_START_TIMED_OUT), AUTO_START_PREFLIGHT_DEADLINE_MS),
+        ),
+      ]);
+      if (models === AUTO_START_TIMED_OUT) return null;
+      // An incomplete scan's empty result is not "no models": report it like
+      // a discovery error so the decision fails open and the sidecar stays
+      // authoritative.
+      return models.length > 0 ? models.length : incomplete ? null : 0;
+    })
+    .then((modelCount) => {
+      const decision = decideAutoStart({ enabled: true, modelCount });
+      console.log(`[mlx] inference auto-start: ${decision.reason}`);
+      if (!decision.start || quitting || supervisor === null) return;
+      if (remoteManager?.getState().active.mode === 'remote-engine') return;
+      void supervisor.start().catch(reportInferenceFailure);
+    })
+    .catch((error: unknown) => {
+      const decision = decideAutoStart({ enabled: true, modelCount: null });
+      console.error(`[mlx] inference auto-start: ${decision.reason}:`, error);
+      if (!decision.start || quitting || supervisor === null) return;
+      if (remoteManager?.getState().active.mode === 'remote-engine') return;
+      void supervisor.start().catch(reportInferenceFailure);
+    });
+}
+
+function setHostPowerSaveBlocked(active: boolean): void {
+  if (active) {
+    if (hostPowerSaveBlockerId === null || !powerSaveBlocker.isStarted(hostPowerSaveBlockerId)) {
+      hostPowerSaveBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+    }
+    return;
+  }
+  if (hostPowerSaveBlockerId !== null) {
+    const id = hostPowerSaveBlockerId;
+    hostPowerSaveBlockerId = null;
+    if (powerSaveBlocker.isStarted(id)) {
+      powerSaveBlocker.stop(id);
+    }
+  }
+}
+
+function formatRemoteTrayStatus(state: RemoteState): string | null {
+  if (!state.available) return null;
+  if (state.active.mode === 'remote-control') {
+    const name = state.active.hostName ?? state.active.hostAddress ?? 'remote host';
+    const suffix = state.active.status === 'connected' ? '' : ` (${state.active.status})`;
+    return `Remote Control: ${name}${suffix}`.slice(0, 72);
+  }
+  if (state.active.mode === 'remote-engine') {
+    const name = state.active.hostName ?? state.active.hostAddress ?? 'remote host';
+    const suffix = state.active.status === 'connected' ? '' : ` (${state.active.status})`;
+    return `Remote Engine: ${name}${suffix}`.slice(0, 72);
+  }
+  if (state.host.running) {
+    const modeLabel = state.host.mode === 'control' ? 'Remote Control' : 'Inference';
+    const count = state.host.activeConnections;
+    const suffix = count > 0 ? ` (${String(count)} connected)` : '';
+    return `Sharing: ${modeLabel}${suffix}`.slice(0, 72);
+  }
+  return null;
 }
 
 function refreshTray(): void {
@@ -1149,13 +1277,14 @@ async function shutdown(): Promise<void> {
     saveTimer = null;
   }
   await flushSettings();
+  setHostPowerSaveBlocked(false);
   controlPanel?.dispose();
   tray?.dispose();
-  // Both awaited, and in parallel: CONTROL PANEL's shutdown drains in-flight downloads
-  // so a partial multi-GB `.staging` tree is not orphaned, and INFERENCE's frees
-  // its temp root. Serialising them would spend two kill-grace periods against
-  // one whole-app quit deadline.
-  await Promise.all([broker?.dispose(), supervisor?.dispose()]);
+  // All awaited, and in parallel: CONTROL PANEL's shutdown drains in-flight downloads
+  // so a partial multi-GB `.staging` tree is not orphaned, INFERENCE's frees its temp
+  // root, and Remote Manager closes the PQ TLS gateway, mDNS sockets, and remote proxy.
+  // Serialising them would spend multiple grace periods against one whole-app quit deadline.
+  await Promise.all([remoteManager?.dispose(), broker?.dispose(), supervisor?.dispose()]);
   panelLedger?.close();
   await supervisorStateWriter?.dispose();
 }

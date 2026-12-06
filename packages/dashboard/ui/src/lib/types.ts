@@ -6,6 +6,9 @@
  */
 
 import type { UserAttachment } from '../../../src/chat/attachment-rule.js';
+import type { RemoteState } from '../../../src/remote/types.js';
+
+export type { RemoteState };
 
 export interface LocalModel {
   name: string;
@@ -1699,7 +1702,8 @@ export type AppUpdateRequest = AppUpdateAction | 'restart-anyway';
 export type LiveEvent =
   | { type: 'runtime'; snapshot: RuntimeLive }
   | { type: 'data'; version: number; traces: boolean; runtime: boolean }
-  | { type: 'app-update'; state: AppUpdateState };
+  | { type: 'app-update'; state: AppUpdateState }
+  | { type: 'remote'; state: RemoteState };
 
 /** `/api/health`: the directories this Control Panel reads. */
 export interface HealthResponse {

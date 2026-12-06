@@ -3,6 +3,7 @@ import { useLocation } from 'react-router-dom';
 
 import { getTransportUp, subscribeConnection } from '../lib/connection';
 import { useRuntimeLive } from '../lib/live';
+import { type RemoteState, useRemoteState } from '../lib/remote';
 import type { DownloadsResponse, EngineStatus } from '../lib/types';
 import { useJson } from '../lib/use-api';
 import { chatActivity, useChatHost } from '../pages/chat/use-chat-host';
@@ -18,6 +19,8 @@ export interface ShellStatus {
   connected: boolean;
   /** Chat and Work turns that run, and conversations that wait for the user; null before the first host state. */
   chat: { running: number; waiting: number } | null;
+  /** Remote access state when available from the desktop app; optional so local fixtures stay minimal. */
+  remote?: RemoteState | null;
 }
 
 /** Live status from the pushed live channel; downloads reload on navigation and window focus. No timer. */
@@ -53,5 +56,6 @@ export function useShellStatus(): ShellStatus {
     jobs === undefined ? null : jobs.filter((job) => job.state === 'running' || job.state === 'committing').length;
   const connected = useSyncExternalStore(subscribeConnection, getTransportUp, getTransportUp);
   const chat = chatActivity(useChatHost());
-  return { engine: live?.status, primary, runningDownloads, connected, chat };
+  const remote = useRemoteState().data;
+  return { engine: live?.status, primary, runningDownloads, connected, chat, remote };
 }

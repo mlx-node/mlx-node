@@ -15,6 +15,16 @@ import {
   onRuntimeLifecycle,
   pongOf,
   readAppUpdatePost,
+  readRemoteCallMessage,
+  readRemotePortMessage,
+  readRemotePortReadyMessage,
+  readRemoteReplyPost,
+  readRemoteStatePost,
+  REMOTE_CALL_MESSAGE,
+  REMOTE_PORT_MESSAGE,
+  REMOTE_PORT_READY_MESSAGE,
+  REMOTE_REPLY_MESSAGE,
+  REMOTE_STATE_MESSAGE,
   type PongRuntime,
 } from '../src/control-panel/lifecycle.js';
 import { readPanelMessage, type PanelMessage } from '../src/control-panel/liveness.js';
@@ -155,5 +165,95 @@ describe("MAIN's app update message", () => {
     expect(readAppUpdatePost({ type: 'mlx-app-update', state, extra: 1 })).toBe('invalid');
     expect(readAppUpdatePost({ type: 'mlx-ping', n: 1 })).toBe(undefined);
     expect(readAppUpdatePost(null)).toBe(undefined);
+  });
+});
+
+describe('remote access parent-port messages', () => {
+  it('validates mlx-remote-state posts', () => {
+    const state = { available: true };
+    expect(readRemoteStatePost({ type: REMOTE_STATE_MESSAGE, state })).toEqual({ state });
+    expect(readRemoteStatePost({ type: REMOTE_STATE_MESSAGE, state: null })).toEqual({ state: null });
+    expect(readRemoteStatePost({ type: REMOTE_STATE_MESSAGE })).toBe('invalid');
+    expect(readRemoteStatePost({ type: REMOTE_STATE_MESSAGE, state, extra: 1 })).toBe('invalid');
+    expect(readRemoteStatePost({ type: 'mlx-ping', n: 1 })).toBe(undefined);
+    expect(readRemoteStatePost(null)).toBe(undefined);
+  });
+
+  it('validates mlx-remote-port and mlx-remote-port-ready messages', () => {
+    expect(readRemotePortMessage({ type: REMOTE_PORT_MESSAGE, portId: 'p-1' })).toEqual({
+      type: REMOTE_PORT_MESSAGE,
+      portId: 'p-1',
+    });
+    expect(readRemotePortMessage({ type: REMOTE_PORT_MESSAGE })).toBe('invalid');
+    expect(readRemotePortMessage({ type: REMOTE_PORT_MESSAGE, portId: '' })).toBe('invalid');
+    expect(readRemotePortMessage({ type: REMOTE_PORT_MESSAGE, portId: 'p-1', extra: true })).toBe('invalid');
+    expect(readRemotePortMessage({ type: 'mlx-ping', n: 1 })).toBeNull();
+    expect(readRemotePortMessage(null)).toBeNull();
+
+    expect(readRemotePortReadyMessage({ type: REMOTE_PORT_READY_MESSAGE, portId: 'p-1', ok: true })).toEqual({
+      type: REMOTE_PORT_READY_MESSAGE,
+      portId: 'p-1',
+      ok: true,
+    });
+    expect(readRemotePortReadyMessage({ type: REMOTE_PORT_READY_MESSAGE, portId: 'p-1', ok: false })).toEqual({
+      type: REMOTE_PORT_READY_MESSAGE,
+      portId: 'p-1',
+      ok: false,
+    });
+    expect(readRemotePortReadyMessage({ type: REMOTE_PORT_READY_MESSAGE, portId: '', ok: true })).toBe('invalid');
+    expect(readRemotePortReadyMessage({ type: REMOTE_PORT_READY_MESSAGE, portId: 'p-1' })).toBe('invalid');
+    expect(readRemotePortReadyMessage({ type: REMOTE_PORT_READY_MESSAGE, portId: 'p-1', ok: 'yes' })).toBe('invalid');
+    expect(readRemotePortReadyMessage({ type: REMOTE_PORT_READY_MESSAGE, portId: 'p-1', ok: true, extra: 1 })).toBe(
+      'invalid',
+    );
+    expect(readRemotePortReadyMessage({ type: 'mlx-ping', n: 1 })).toBeNull();
+    expect(readRemotePortReadyMessage(null)).toBeNull();
+  });
+
+  it('validates mlx-remote-reply posts', () => {
+    const response = { ok: true, status: 200, body: { available: true } };
+    expect(readRemoteReplyPost({ type: REMOTE_REPLY_MESSAGE, id: '1', response })).toEqual({ id: '1', response });
+    expect(readRemoteReplyPost({ type: REMOTE_REPLY_MESSAGE, id: '', response })).toBe('invalid');
+    expect(readRemoteReplyPost({ type: REMOTE_REPLY_MESSAGE, id: '1' })).toBe('invalid');
+    expect(readRemoteReplyPost({ type: REMOTE_REPLY_MESSAGE, id: '1', response, extra: 1 })).toBe('invalid');
+    expect(readRemoteReplyPost({ type: REMOTE_STATE_MESSAGE, state: null })).toBe(undefined);
+  });
+
+  it('validates all 10 mlx-remote-call request shapes and rejects invalid ones', () => {
+    const validRequests = [
+      { action: 'get-state' },
+      { action: 'cancel-pairing' },
+      { action: 'discover' },
+      { action: 'revoke-device', deviceId: 'dev-1' },
+      { action: 'forget-host', hostId: 'host-1' },
+      { action: 'update-host', payload: { mode: 'control' } },
+      { action: 'start-pairing', payload: { scope: 'control' } },
+      { action: 'pair-host', payload: { pairingCode: 'portato-pair-v1:abc' } },
+      { action: 'add-manual-host', payload: { name: 'box', url: 'http://127.0.0.1:8080' } },
+      { action: 'connect', payload: { mode: 'local' } },
+    ];
+    for (const request of validRequests) {
+      expect(readRemoteCallMessage({ type: REMOTE_CALL_MESSAGE, id: 'call-1', request })).toEqual({
+        type: REMOTE_CALL_MESSAGE,
+        id: 'call-1',
+        request,
+      });
+    }
+
+    const invalidMessages = [
+      { type: REMOTE_CALL_MESSAGE, id: '', request: { action: 'get-state' } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'unknown' } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'get-state', extra: true } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'revoke-device', deviceId: '' } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'forget-host', hostId: 123 } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'connect', payload: null } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'connect', payload: [] } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'discover' }, extra: 1 },
+    ];
+    for (const bad of invalidMessages) {
+      expect(readRemoteCallMessage(bad)).toBe('invalid');
+    }
+    expect(readRemoteCallMessage({ type: 'mlx-engine', action: 'start' })).toBeNull();
+    expect(readRemoteCallMessage(null)).toBeNull();
   });
 });

@@ -13,9 +13,6 @@ import type { StripNotice } from './blockers';
 /** The New screen of both modes shares one draft: it is one composer. */
 export const NEW_PLACE = 'new';
 
-const drafts = new Map<string, string>();
-const attachments = new Map<string, readonly DraftAttachment[]>();
-
 /**
  * A PDF whose read runs: its chip shows from the start. `total` is null until the file is open; `bytes` are the JPEG
  * bytes of the pages drawn so far; `thumbnail` is page 1 once drawn. `stop` cancels the read when the chip is removed.
@@ -29,12 +26,8 @@ export interface PendingPdf extends Omit<PdfDrawing, 'total'> {
   stop: AbortController;
 }
 
-const pending = new Map<string, readonly PendingPdf[]>();
 const NO_PENDING: readonly PendingPdf[] = [];
-/** How often `forgetPlace` removed each place: a read that started before a delete must not bring its files back. */
-const forgets = new Map<string, number>();
 const NO_ATTACHMENTS: readonly DraftAttachment[] = [];
-const lastPlace: Record<ChatMode, string | null> = { chat: null, work: null };
 
 /** A message whose send failed, kept for Retry until it is sent, a send from its place succeeds, or the place is gone. */
 export interface FailedSend {
@@ -46,10 +39,6 @@ export interface FailedSend {
   restored: boolean;
 }
 
-const failures = new Map<string, FailedSend>();
-const listeners = new Set<() => void>();
-const draftTextListeners = new Set<() => void>();
-
 /**
  * Work: the "Plan first" value the user set for a place, kept beside its draft. `seen`: the key of the conversation's
  * last mode line when it was set (null: none yet); a newer mode line takes over from it.
@@ -59,11 +48,105 @@ export interface PlanArm {
   seen: string | null;
 }
 
-const plans = new Map<string, PlanArm>();
-/** Places whose "no plan mode" notice already turned the chip off; the notice goes at the next send. */
-const planNoticed = new Set<string>();
+/** Where a new Work conversation starts: a folder, or none (the app makes it a new empty folder). */
+export type FolderPick = { kind: 'folder'; path: string } | { kind: 'none' };
 
-/** Called after every change of the attached files or the failed sends, whichever page made it. */
+interface HostDraftBucket {
+  drafts: Map<string, string>;
+  attachments: Map<string, readonly DraftAttachment[]>;
+  pending: Map<string, readonly PendingPdf[]>;
+  /** How often `forgetPlace` removed each place: a read that started before a delete must not bring its files back. */
+  forgets: Map<string, number>;
+  lastPlace: Record<ChatMode, string | null>;
+  failures: Map<string, FailedSend>;
+  plans: Map<string, PlanArm>;
+  /** Places whose "no plan mode" notice already turned the chip off; the notice goes at the next send. */
+  planNoticed: Set<string>;
+  /** The place the user chose for the next Work conversation, in this window. */
+  workPlace: FolderPick | null;
+}
+
+function createHostDraftBucket(): HostDraftBucket {
+  return {
+    drafts: new Map(),
+    attachments: new Map(),
+    pending: new Map(),
+    forgets: new Map(),
+    lastPlace: { chat: null, work: null },
+    failures: new Map(),
+    plans: new Map(),
+    planNoticed: new Set(),
+    workPlace: null,
+  };
+}
+
+const HOST_EPOCH_STRIDE = 0x100000;
+let activeHostScope = 'local';
+let hostSwitchGeneration = 0;
+const buckets = new Map<string, HostDraftBucket>();
+
+const listeners = new Set<() => void>();
+const draftTextListeners = new Set<() => void>();
+const hostScopeListeners = new Set<() => void>();
+
+function bucketFor(scope: string): HostDraftBucket {
+  let entry = buckets.get(scope);
+  if (entry === undefined) {
+    entry = createHostDraftBucket();
+    buckets.set(scope, entry);
+  }
+  return entry;
+}
+
+function bucket(): HostDraftBucket {
+  return bucketFor(activeHostScope);
+}
+
+function sameFolderPick(a: FolderPick | null, b: FolderPick | null): boolean {
+  if (a === b) return true;
+  if (a === null || b === null) return false;
+  if (a.kind !== b.kind) return false;
+  return a.kind === 'none' || (b.kind === 'folder' && a.path === b.path);
+}
+
+/** Active host draft scope: `'local'` for This Mac, or `'remote:<hostId>'` in Remote Control mode. */
+export function getDraftHostScope(): string {
+  return activeHostScope;
+}
+
+/** Called immediately whenever the active host draft scope changes. */
+export function subscribeHostScope(listener: () => void): () => void {
+  hostScopeListeners.add(listener);
+  return () => {
+    hostScopeListeners.delete(listener);
+  };
+}
+
+function hostScopeChanged(): void {
+  for (const listener of Array.from(hostScopeListeners)) listener();
+}
+
+/**
+ * Switch the active host draft bucket. Preserves drafts, attachments, and Work folder in the previous host's
+ * bucket while cancelling any in-flight PDF reads from the previous host and notifying all subscribers.
+ */
+export function setDraftHostScope(scope: string): void {
+  if (scope === activeHostScope) return;
+  const outgoing = buckets.get(activeHostScope);
+  if (outgoing !== undefined && outgoing.pending.size > 0) {
+    for (const items of outgoing.pending.values()) {
+      for (const item of items) item.stop.abort();
+    }
+    outgoing.pending.clear();
+  }
+  activeHostScope = scope;
+  hostSwitchGeneration += 1;
+  hostScopeChanged();
+  draftTextChanged();
+  changed();
+}
+
+/** Called after every change of the attached files, Work folder, or failed sends, whichever page made it. */
 export function subscribeDrafts(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
@@ -90,43 +173,84 @@ function draftTextChanged(): void {
 /** One queue for every read of files into this store, whichever Chat mount started it. */
 export const attachDrafts = attachQueue();
 
-export function readDraft(place: string): string {
-  return drafts.get(place) ?? '';
+export function readDraftInScope(scope: string, place: string): string {
+  return buckets.get(scope)?.drafts.get(place) ?? '';
 }
 
-export function writeDraft(place: string, text: string): void {
+export function writeDraftInScope(scope: string, place: string, text: string): void {
+  const { drafts } = bucketFor(scope);
   if ((drafts.get(place) ?? '') === text) return;
   if (text === '') drafts.delete(place);
   else drafts.set(place, text);
-  draftTextChanged();
+  if (scope === activeHostScope) draftTextChanged();
+}
+
+export function readDraft(place: string): string {
+  return readDraftInScope(activeHostScope, place);
+}
+
+export function writeDraft(place: string, text: string): void {
+  writeDraftInScope(activeHostScope, place, text);
+}
+
+export function readAttachmentsInScope(scope: string, place: string): readonly DraftAttachment[] {
+  return buckets.get(scope)?.attachments.get(place) ?? NO_ATTACHMENTS;
 }
 
 export function readAttachments(place: string): readonly DraftAttachment[] {
-  return attachments.get(place) ?? NO_ATTACHMENTS;
+  return readAttachmentsInScope(activeHostScope, place);
 }
 
-/** Taken when a read or a send starts and given to its `writeAttachments`. */
+/**
+ * Per-place forget count within a specific host bucket (independent of host switches).
+ * Used when restoring a cancelled or failed send back into its originating host's bucket,
+ * while still blocking restoration if the conversation was deleted in that host.
+ */
+export function placeForgetEpochInScope(scope: string, place: string): number {
+  return buckets.get(scope)?.forgets.get(place) ?? 0;
+}
+
+/**
+ * Taken when a read or a send starts and given to its `writeAttachments` / `writePending` / `writeFailed`.
+ * Encodes both the active host switch generation and per-place forget count so an async read from a previous
+ * host or a deleted conversation can never write into the active host's bucket.
+ */
 export function placeEpoch(place: string): number {
-  return forgets.get(place) ?? 0;
+  return hostSwitchGeneration * HOST_EPOCH_STRIDE + (bucket().forgets.get(place) ?? 0);
 }
 
-/** Dropped when `forgetPlace` removed the place after `epoch` was taken. */
+/** Writes attachments into `scope`'s bucket; dropped if `forgetPlace` removed `place` in `scope` since `forgetEpoch`. */
+export function writeAttachmentsInScope(
+  scope: string,
+  place: string,
+  items: readonly DraftAttachment[],
+  forgetEpoch: number = placeForgetEpochInScope(scope, place),
+): void {
+  if (forgetEpoch !== placeForgetEpochInScope(scope, place)) return;
+  const { attachments } = bucketFor(scope);
+  if (items.length === 0) attachments.delete(place);
+  else attachments.set(place, items);
+  if (scope === activeHostScope) changed();
+}
+
+/** Dropped when `forgetPlace` removed the place or the active host switched after `epoch` was taken. */
 export function writeAttachments(
   place: string,
   items: readonly DraftAttachment[],
   epoch: number = placeEpoch(place),
 ): void {
   if (epoch !== placeEpoch(place)) return;
+  const { attachments } = bucket();
   if (items.length === 0) attachments.delete(place);
   else attachments.set(place, items);
   changed();
 }
 
 export function readPending(place: string): readonly PendingPdf[] {
-  return pending.get(place) ?? NO_PENDING;
+  return bucket().pending.get(place) ?? NO_PENDING;
 }
 
-/** Adds, replaces (same id) or with `null` removes one pending PDF; dropped when the place was forgotten since `epoch`. */
+/** Adds, replaces (same id) or with `null` removes one pending PDF; dropped when the place was forgotten or host switched since `epoch`. */
 export function writePending(
   place: string,
   id: string,
@@ -142,6 +266,7 @@ export function writePending(
     if (at === -1) next.push(item);
     else next[at] = item;
   }
+  const { pending } = bucket();
   if (next.length === 0) pending.delete(place);
   else pending.set(place, next);
   changed();
@@ -164,23 +289,43 @@ export function stopPending(place: string, id: string): boolean {
   return true;
 }
 
-export function readFailed(place: string): FailedSend | null {
-  return failures.get(place) ?? null;
+export function readFailedInScope(scope: string, place: string): FailedSend | null {
+  return buckets.get(scope)?.failures.get(place) ?? null;
 }
 
-/** Dropped when `forgetPlace` removed the place after `epoch` was taken. */
+export function readFailed(place: string): FailedSend | null {
+  return readFailedInScope(activeHostScope, place);
+}
+
+/** Writes a failed-send record into `scope`'s bucket; dropped if `forgetPlace` removed `place` in `scope` since `forgetEpoch`. */
+export function writeFailedInScope(
+  scope: string,
+  place: string,
+  record: FailedSend | null,
+  forgetEpoch: number = placeForgetEpochInScope(scope, place),
+): void {
+  if (forgetEpoch !== placeForgetEpochInScope(scope, place)) return;
+  const { failures } = bucketFor(scope);
+  if (record === null) failures.delete(place);
+  else failures.set(place, record);
+  if (scope === activeHostScope) changed();
+}
+
+/** Dropped when `forgetPlace` removed the place or the active host switched after `epoch` was taken. */
 export function writeFailed(place: string, record: FailedSend | null, epoch: number = placeEpoch(place)): void {
   if (epoch !== placeEpoch(place)) return;
+  const { failures } = bucket();
   if (record === null) failures.delete(place);
   else failures.set(place, record);
   changed();
 }
 
 export function readPlan(place: string): PlanArm | null {
-  return plans.get(place) ?? null;
+  return bucket().plans.get(place) ?? null;
 }
 
 export function writePlan(place: string, value: PlanArm | null): void {
+  const { plans } = bucket();
   if (value === null) plans.delete(place);
   else plans.set(place, value);
   changed();
@@ -188,6 +333,7 @@ export function writePlan(place: string, value: PlanArm | null): void {
 
 /** Whether the place's "no plan mode" notice still has to turn the chip off: true once per notice. */
 export function takePlanNotice(place: string, shown: boolean): boolean {
+  const { planNoticed } = bucket();
   if (!shown) {
     planNoticed.delete(place);
     return false;
@@ -198,42 +344,40 @@ export function takePlanNotice(place: string, shown: boolean): boolean {
 }
 
 export function lastPlaceOf(mode: ChatMode): string | null {
-  return lastPlace[mode];
+  return bucket().lastPlace[mode];
 }
 
 export function rememberPlace(mode: ChatMode, id: string): void {
-  lastPlace[mode] = id;
+  bucket().lastPlace[mode] = id;
 }
 
 /** A conversation that was deleted or is gone is nobody's place any more. */
 export function forgetPlace(id: string): void {
-  if (lastPlace.chat === id) lastPlace.chat = null;
-  if (lastPlace.work === id) lastPlace.work = null;
-  const hadDraft = drafts.delete(id);
-  attachments.delete(id);
+  const b = bucket();
+  if (b.lastPlace.chat === id) b.lastPlace.chat = null;
+  if (b.lastPlace.work === id) b.lastPlace.work = null;
+  const hadDraft = b.drafts.delete(id);
+  b.attachments.delete(id);
   for (const item of readPending(id)) item.stop.abort();
-  pending.delete(id);
-  failures.delete(id);
-  plans.delete(id);
-  planNoticed.delete(id);
-  forgets.set(id, placeEpoch(id) + 1);
+  b.pending.delete(id);
+  b.failures.delete(id);
+  b.plans.delete(id);
+  b.planNoticed.delete(id);
+  b.forgets.set(id, (b.forgets.get(id) ?? 0) + 1);
   if (hadDraft) draftTextChanged();
   changed();
 }
 
-/** Where a new Work conversation starts: a folder, or none (the app makes it a new empty folder). */
-export type FolderPick = { kind: 'folder'; path: string } | { kind: 'none' };
-
-/** The place the user chose for the next Work conversation, in this window. */
-let workPlace: FolderPick | null = null;
-
-/** Null: no pick in this window. */
+/** Null: no pick in this window for the active host. */
 export function chosenFolder(): FolderPick | null {
-  return workPlace;
+  return bucket().workPlace;
 }
 
 export function chooseFolder(pick: FolderPick | null): void {
-  workPlace = pick;
+  const b = bucket();
+  if (sameFolderPick(b.workPlace, pick)) return;
+  b.workPlace = pick;
+  changed();
 }
 
 /** With no pick in this window: the place of the newest Work conversation, else none. */

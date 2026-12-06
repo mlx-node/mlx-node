@@ -20,6 +20,21 @@ export interface FooterLine {
 /** What the footer says for a shell status. */
 export function footerLine(status: ShellStatus): FooterLine {
   if (!status.connected) return { tone: 'warning', pulse: false, working: false, line1: 'Reconnecting…', line2: null };
+  const activeRemote = status.remote?.available === true ? status.remote.active : null;
+  if (activeRemote?.mode === 'remote-engine') {
+    const hostName = activeRemote.hostName ?? activeRemote.hostAddress ?? 'Remote Mac';
+    switch (activeRemote.status) {
+      case 'connected':
+        return { tone: 'success', pulse: true, working: false, line1: 'Remote engine', line2: hostName };
+      case 'connecting':
+        return { tone: 'accent', pulse: true, working: true, line1: 'Connecting engine…', line2: hostName };
+      case 'reconnecting':
+        return { tone: 'warning', pulse: true, working: true, line1: 'Reconnecting engine…', line2: hostName };
+      case 'error':
+      case 'disconnected':
+        return { tone: 'danger', pulse: false, working: false, line1: 'Remote engine offline', line2: hostName };
+    }
+  }
   switch (status.engine) {
     case 'running': {
       const primary = status.primary;

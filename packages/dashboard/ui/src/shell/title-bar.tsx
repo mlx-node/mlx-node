@@ -13,6 +13,7 @@ import { paneToggleTooltip, WEB } from '../lib/web-strings';
 import { togglePane, useWebPaneHasTabs, useWebPaneShown } from '../lib/web-view';
 import styles from './app-shell.module.css';
 import type { Crumb } from './crumbs';
+import { HostSwitcher } from './host-switcher';
 
 const PARENT_CRUMB_CHARS = 24;
 
@@ -96,6 +97,7 @@ export function TitleBar({
       >
         <Breadcrumb ariaLabel="Location" items={breadcrumbItems(crumbs)} />
       </div>
+      <HostSwitcher />
       {narrow ? (
         <IconButton
           className={styles.noDrag}

@@ -16,15 +16,17 @@ import { CodingTab } from './settings/coding';
 import { DataTab } from './settings/data';
 import { IntegrationsTab } from './settings/integrations';
 import { LicensesTab } from './settings/licenses';
+import { RemoteSection } from './settings/remote';
 import styles from './settings/settings.module.css';
 import { UpdatesRow } from './settings/updates';
 
-type Section = 'appearance' | 'coding' | 'integrations' | 'data' | 'licenses';
+type Section = 'appearance' | 'coding' | 'integrations' | 'remote' | 'data' | 'licenses';
 
 const SECTIONS: ReadonlyArray<{ value: Section; label: string }> = [
   { value: 'appearance', label: SETTINGS.tabs.appearance },
   { value: 'coding', label: SETTINGS.tabs.coding },
   { value: 'integrations', label: SETTINGS.tabs.integrations },
+  { value: 'remote', label: SETTINGS.tabs.remote },
   { value: 'data', label: SETTINGS.tabs.data },
   { value: 'licenses', label: SETTINGS.tabs.licenses },
 ];
@@ -33,7 +35,12 @@ const ZONE_STYLE = stockTypeProperties() as CSSProperties;
 
 function isSection(value: string): value is Section {
   return (
-    value === 'appearance' || value === 'coding' || value === 'integrations' || value === 'data' || value === 'licenses'
+    value === 'appearance' ||
+    value === 'coding' ||
+    value === 'integrations' ||
+    value === 'remote' ||
+    value === 'data' ||
+    value === 'licenses'
   );
 }
 
@@ -45,6 +52,8 @@ function SectionBody({ section }: { section: Section }): ReactElement {
       return <CodingTab />;
     case 'integrations':
       return <IntegrationsTab />;
+    case 'remote':
+      return <RemoteSection />;
     case 'data':
       return <DataTab />;
     case 'licenses':
