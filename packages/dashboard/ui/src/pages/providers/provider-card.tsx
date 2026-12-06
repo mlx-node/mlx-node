@@ -84,8 +84,8 @@ function StatusBadge({ provider, checking }: { provider: ProviderState; checking
   );
 }
 
-/** The key content starts beneath the role badges: 172px plus the heading's 8px gap. */
-const LABEL_GRID = 'grid items-start gap-x-2 gap-y-2 grid-cols-[180px_minmax(0,1fr)]';
+/** The second column starts beneath the role badges: the 172px name block plus the 8px gap, as in the heading. */
+const LABEL_GRID = 'grid items-start gap-x-2 gap-y-2 grid-cols-[172px_minmax(0,1fr)]';
 const PROVIDER_SECTION = 'grid gap-3 border-b border-subtle pb-5 last:border-b-0 last:pb-0';
 
 function ProviderHeading({ provider, checking }: { provider: ProviderState; checking: boolean }): ReactElement {
@@ -387,7 +387,7 @@ export function ProviderCard(props: ProviderCardProps): ReactElement {
     <div className={LABEL_GRID}>
       <span className="text-body text-secondary">{PROVIDERS.keyRow}</span>
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2" data-key-row="">
-        <div className="grid -ml-2 gap-0.5">
+        <div className="grid gap-0.5">
           <span className="text-body font-medium text-foreground">{PROVIDERS.keySaved}</span>
           {line}
         </div>
