@@ -310,7 +310,8 @@ function MarkStack({ marks }: { marks: ReadonlyArray<{ key: string; icon: ReactN
             className={styles.stackItem}
             style={{ zIndex: index + 1 }}
             initial={staticMotion ? { opacity: 0 } : { opacity: 0, width: 0, marginLeft: 0 }}
-            animate={{ opacity: 1, width: 20, marginLeft: index === 0 ? -3 : -4 }}
+            // A pill and the next one's 2 px ring cover 3 px of it: its 12 px glyph (a logo fills its box) keeps a 1 px gap.
+            animate={{ opacity: 1, width: 20, marginLeft: index === 0 ? -3 : -1 }}
             transition={staticMotion ? INSTANT : MARK_JOIN}
           >
             {mark.icon}

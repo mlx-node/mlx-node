@@ -781,8 +781,9 @@ a.name:focus-visible {
 .cardHead {
   display: flex;
   min-width: 0;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: var(--space-1-5);
+  gap: 0 var(--space-1-5);
   font-size: var(--text-xs);
 }
 
@@ -801,10 +802,11 @@ a.name:focus-visible {
   white-space: nowrap;
 }
 
-/* Whole, wrapping when long: the card is where a keyboard reader sees the model the lane label cuts. */
+/* Whole: the card is where a keyboard reader sees the model the lane label cuts. It takes the next line when the lane
+   leaves no room, and breaks only when it is longer than the card. */
 .cardModel {
   min-width: 0;
-  flex: 1 1 0;
+  flex: 0 1 auto;
   color: var(--text-muted);
   overflow-wrap: anywhere;
 }
