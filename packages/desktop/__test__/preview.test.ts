@@ -50,6 +50,46 @@ describe('preview store', () => {
     expect(store.get(ids.at(-1)!)).toEqual({ kind: 'html', code: String(PREVIEW_KEEP + 1) });
   });
 
+  it('keeps a preview an open page shows, however many previews come after it', () => {
+    const open = new Set<string>();
+    const store = createPreviewStore(counter(), () => open);
+    const a = store.put('html', 'a')!;
+    open.add(a);
+    let b = store.put('html', 'b')!;
+    open.add(b);
+    // Preview B again and again: its tab restarts on each new id, and the page on the old one goes.
+    for (let n = 0; n < PREVIEW_KEEP + 1; n += 1) {
+      open.delete(b);
+      b = store.put('html', 'b')!;
+      open.add(b);
+    }
+    expect(store.get(a)).toEqual({ kind: 'html', code: 'a' });
+    expect(store.get(b)).toEqual({ kind: 'html', code: 'b' });
+  });
+
+  it('evicts the oldest preview no page shows', () => {
+    let open = new Set<string>();
+    const store = createPreviewStore(counter(), () => open);
+    const ids = Array.from({ length: PREVIEW_KEEP }, (_, n) => store.put('html', String(n))!);
+    open = new Set([ids[0]!, ids[2]!]);
+    const next = store.put('html', 'next')!;
+    expect(store.get(ids[0]!)).toEqual({ kind: 'html', code: '0' });
+    expect(store.get(ids[1]!)).toBeNull();
+    expect(store.get(ids[2]!)).toEqual({ kind: 'html', code: '2' });
+    expect(store.get(ids[3]!)).toEqual({ kind: 'html', code: '3' });
+    expect(store.get(next)).toEqual({ kind: 'html', code: 'next' });
+  });
+
+  it('keeps the new preview when every older one is shown', () => {
+    const open = new Set<string>();
+    const store = createPreviewStore(counter(), () => open);
+    const ids = Array.from({ length: PREVIEW_KEEP }, (_, n) => store.put('html', String(n))!);
+    for (const id of ids) open.add(id);
+    const next = store.put('html', 'next')!;
+    for (const id of ids) expect(store.get(id), id).not.toBeNull();
+    expect(store.get(next)).toEqual({ kind: 'html', code: 'next' });
+  });
+
   it('refuses code over 4 MiB of UTF-8, an unknown kind, and a non-string', () => {
     const store = createPreviewStore(counter());
     expect(PREVIEW_MAX_BYTES).toBe(4 * 1024 * 1024);

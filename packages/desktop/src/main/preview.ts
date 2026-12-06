@@ -13,7 +13,7 @@ export const PREVIEW_PARTITION = 'preview';
 /** Code over this many UTF-8 bytes is refused. */
 export const PREVIEW_MAX_BYTES = 4 * 1024 * 1024;
 
-/** The store keeps this many previews; a new one evicts the oldest. */
+/** The store keeps this many previews; a new one evicts the oldest that no open page shows. */
 export const PREVIEW_KEEP = 16;
 
 export type PreviewKind = 'html' | 'svg';
@@ -71,7 +71,14 @@ export interface PreviewStore {
   get(id: string): Preview | null;
 }
 
-export function createPreviewStore(randomId: () => string = () => crypto.randomUUID()): PreviewStore {
+/**
+ * `shown` names the previews an open page shows now. Those are never evicted: a tab reloads and opens in the browser
+ * by its id for as long as it is open, however many previews came after it.
+ */
+export function createPreviewStore(
+  randomId: () => string = () => crypto.randomUUID(),
+  shown: () => ReadonlySet<string> = () => new Set(),
+): PreviewStore {
   const previews = new Map<string, Preview>();
   return {
     put(kind, code) {
@@ -79,10 +86,11 @@ export function createPreviewStore(randomId: () => string = () => crypto.randomU
       if (Buffer.byteLength(code, 'utf8') > PREVIEW_MAX_BYTES) return null;
       const id = randomId();
       previews.set(id, { kind, code });
-      while (previews.size > PREVIEW_KEEP) {
-        const oldest = previews.keys().next();
-        if (oldest.done === true) break;
-        previews.delete(oldest.value);
+      if (previews.size <= PREVIEW_KEEP) return id;
+      const open = shown();
+      for (const old of previews.keys()) {
+        if (previews.size <= PREVIEW_KEEP) break;
+        if (old !== id && !open.has(old)) previews.delete(old);
       }
       return id;
     },

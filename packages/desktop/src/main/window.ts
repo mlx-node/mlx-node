@@ -23,6 +23,7 @@ import {
   nativeTheme,
   session,
   shell,
+  webContents,
   type ContextMenuParams,
   type IpcMainEvent,
   type WebContents,
@@ -113,8 +114,20 @@ function openOutside(url: string): void {
   if (classifyNavigation(url) === 'external') void shell.openExternal(url);
 }
 
+/** The ids the live preview pages show, one per open preview tab. */
+function shownPreviews(): Set<string> {
+  const ids = new Set<string>();
+  const previewSession = session.fromPartition(PREVIEW_PARTITION);
+  for (const contents of webContents.getAllWebContents()) {
+    if (contents.isDestroyed() || contents.session !== previewSession) continue;
+    const id = previewIdIn(contents.getURL());
+    if (id !== null) ids.add(id);
+  }
+  return ids;
+}
+
 /** The code blocks the page asked to preview, served at `preview://<id>/` on the preview session alone. */
-const previews = createPreviewStore();
+const previews = createPreviewStore(undefined, shownPreviews);
 let previewSessionReady = false;
 
 /** As {@link configureWebSession}, in memory, and the one session that answers `preview://`. */
