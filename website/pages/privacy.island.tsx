@@ -22,7 +22,7 @@ export default function PrivacyPage() {
         <div className={c.column}>
           <header className={c.header}>
             <h1 className={c.heading}>Privacy policy</h1>
-            <p className={c.lead}>Last updated: December 4, 2026</p>
+            <p className={c.lead}>Last updated: December 6, 2026</p>
           </header>
           <div className={s.body}>
             <section className={s.section}>
@@ -43,7 +43,9 @@ export default function PrivacyPage() {
               </h2>
               <ul className={p.list}>
                 <li>
-                  The models run on your computer. Your prompts, files and conversations are kept on your computer.
+                  The models run on your computer. Your prompts, files and conversations are kept on your computer. If
+                  you use the engine of your other Mac or of an mlx serve server you add, your prompts and the replies
+                  go to that machine.
                 </li>
                 <li>There is no Portato account. There is no Portato server that receives your content.</li>
                 <li>The app has no analytics and no crash reporting.</li>
@@ -60,7 +62,10 @@ export default function PrivacyPage() {
                 What stays on your computer
               </h2>
               <ul className={p.list}>
-                <li>The models, and every prompt, file and answer. The model runs on your computer.</li>
+                <li>
+                  The models, and every prompt, file and answer. The model runs on your computer, unless you use the
+                  engine of another machine, as the next section tells.
+                </li>
                 <li>
                   Your conversations and settings. Portato keeps them in folders on your computer, most of them in the{' '}
                   <code className={s.code}>.mlx-node</code> folder of your home folder.
@@ -68,6 +73,10 @@ export default function PrivacyPage() {
                 <li>
                   The inference server listens on 127.0.0.1 only, and every inference request needs a token. The Control
                   Panel opens no port.
+                </li>
+                <li>
+                  Sharing with your other Macs is off until you turn it on in Settings › Remote. Then only Macs you pair
+                  can connect, over TLS 1.3.
                 </li>
                 <li>On a Mac, the keys you enter for web search are stored in the Keychain.</li>
                 <li>
@@ -100,6 +109,14 @@ export default function PrivacyPage() {
                   advisory id, never message text.
                 </li>
                 <li>Google, if you connect Gmail. The next section tells what Portato does with Gmail.</li>
+                <li>
+                  Your other Macs. Portato looks for Macs that share on your local network with Bonjour. If you pair two
+                  Macs, prompts and replies go between them directly, with no server of ours between.
+                </li>
+                <li>
+                  An mlx serve server, only if you add one and use its engine. Your prompts, the replies and the token
+                  you enter go to that server. They are encrypted on the way only if its address starts with https.
+                </li>
               </ul>
               <p className={p.prose}>
                 In Work, the agent runs commands in a folder that you pick. Work starts in Ask mode, where commands wait

@@ -8,6 +8,7 @@ import InTheBox from '../src/sections/portato/InTheBox';
 import Local from '../src/sections/portato/Local';
 import MenuBar from '../src/sections/portato/MenuBar' with { island: 'visible' };
 import Places from '../src/sections/portato/Places';
+import Remote from '../src/sections/portato/Remote';
 import SiteBottom from '../src/sections/SiteBottom' with { island: 'idle' };
 import SiteTop from '../src/sections/SiteTop' with { island: 'load' };
 
@@ -24,6 +25,7 @@ export default function Portato() {
         <Hero />
         <ChatWork />
         <ControlPanel />
+        <Remote />
         <InTheBox />
         <MenuBar />
         <Local />

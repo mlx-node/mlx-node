@@ -221,6 +221,8 @@ const DEMOS: readonly DemoKey[] = [
   'peek-links',
   'peek-dev-server',
   'code-preview',
+  'remote-pair',
+  'remote-switch',
 ];
 
 function isDay(text: string): boolean {

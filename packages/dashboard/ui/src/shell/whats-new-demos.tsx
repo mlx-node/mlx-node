@@ -34,6 +34,7 @@ import type { LocalServer } from '../lib/web-address';
 import { WEB } from '../lib/web-strings';
 import { WHATS_NEW } from '../lib/whats-new-strings';
 import { StatusBadge } from '../pages/engine/process-section';
+import { REMOTE_PAIR_POSTER, REMOTE_SWITCH_POSTER, RemotePair, RemoteSwitch } from './remote-demo';
 import styles from './whats-new-demos.module.css';
 
 const DEMO = WHATS_NEW.demo;
@@ -631,6 +632,10 @@ export function demoFor(key: DemoKey | undefined): ReactNode | ((time: number) =
       return (time: number) => <PeekDevServer time={time} />;
     case 'code-preview':
       return (time: number) => <CodePreview time={time} />;
+    case 'remote-pair':
+      return (time: number) => <RemotePair time={time} />;
+    case 'remote-switch':
+      return (time: number) => <RemoteSwitch time={time} />;
     case undefined:
       return <IconTile />;
   }
@@ -657,6 +662,10 @@ export function posterFor(key: DemoKey | undefined): number | undefined {
       return 4600;
     case 'code-preview':
       return 3400;
+    case 'remote-pair':
+      return REMOTE_PAIR_POSTER;
+    case 'remote-switch':
+      return REMOTE_SWITCH_POSTER;
     case undefined:
       return undefined;
   }
