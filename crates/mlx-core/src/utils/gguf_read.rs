@@ -48,7 +48,7 @@ impl PageCacheMode {
 
 pub(crate) const READ_THREADS: usize = 8;
 pub(crate) const CHUNK_BYTES: usize = 16 << 20;
-pub(crate) const ALIGN: u64 = 16 << 10;
+pub const ALIGN: u64 = 16 << 10;
 pub(crate) const SLOT_BYTES: usize = 64 << 20;
 pub(crate) const SLOTS: usize = 4;
 

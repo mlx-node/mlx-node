@@ -444,7 +444,7 @@ fn one_lease_runs_one_fill_with_the_chunked_victims() {
 
 /// Five slot fills (four layers of 11 experts, then one more expert) on
 /// 2 MiB batches, so each fill wraps the ring several times, start the
-/// readers once (8 threads) and allocate the ring once (4 buffers); the
+/// readers once (8 threads) and allocate the ring once (2 buffers); the
 /// slots hold the old loop's bytes and a turn after it is the old loop's.
 /// MUTATION: build the readers and ring per fill -> 40 threads -> red.
 #[test]
@@ -470,7 +470,7 @@ fn slot_fills_reuse_the_readers_and_the_staging() {
     assert_eq!(fills[0], c.num_hidden_layers as u64 + 1, "fill calls");
     assert_eq!(
         new.decoder.weights.slot_fill_builds,
-        [8, 4],
+        [8, 2],
         "[reader threads, staging buffers]"
     );
     assert_eq!(old.decoder.weights.slot_fill_builds, [0, 0]);
@@ -480,7 +480,7 @@ fn slot_fills_reuse_the_readers_and_the_staging() {
         "a read past its batch"
     );
     assert!(
-        fills[2] / fills[0] > 4 * (2 << 20),
+        fills[2] / fills[0] > 2 * (2 << 20),
         "a fill of {} bytes fits the ring once",
         fills[2] / fills[0]
     );
@@ -490,7 +490,7 @@ fn slot_fills_reuse_the_readers_and_the_staging() {
         new.decoder.weights.slot_fill_builds[0], 8,
         "the turn's fills start no reader"
     );
-    assert!(new.decoder.weights.slot_fill_builds[1] <= 4);
+    assert!(new.decoder.weights.slot_fill_builds[1] <= 2);
 }
 
 /// A slot fill whose second batch fails (as on a read error) returns the
@@ -1441,8 +1441,8 @@ fn a_fill_read_ahead_and_left_is_abandoned() {
 }
 
 /// A fill read ahead has queued, when its begin returns, every batch the
-/// ring's four buffers hold: the whole of a fill of up to four batches, the
-/// first four of a longer one; its lease reads the rest, each batch once.
+/// ring's two buffers hold: the whole of a fill of up to two batches, the
+/// first two of a longer one; its lease reads the rest, each batch once.
 /// MUTATION: the begin queues one batch less than the ring holds -> a
 /// one-batch fill reads nothing ahead -> red.
 /// MUTATION: the lease queues again the last batch the begin queued -> its
@@ -1472,7 +1472,7 @@ fn a_fill_queues_the_whole_ring_at_its_begin() {
         let what = format!("{batch_mib} MiB batches of {batches:?} bytes");
         assert_eq!(
             at_begin,
-            batches.iter().take(4).sum::<u64>(),
+            batches.iter().take(2).sum::<u64>(),
             "{what}: queued at the begin"
         );
         assert_eq!(
@@ -1483,7 +1483,7 @@ fn a_fill_queues_the_whole_ring_at_its_begin() {
         counts.push(batches.len());
     }
     assert!(
-        counts.contains(&1) && counts.iter().any(|&n| n > 4),
+        counts.contains(&1) && counts.iter().any(|&n| n > 2),
         "batch counts {counts:?}"
     );
 }

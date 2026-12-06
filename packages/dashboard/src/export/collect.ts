@@ -11,6 +11,7 @@ import type { AgentSessionsReader, SessionIndex, SessionRef } from '../agent-ses
 import { subagentDescendants } from '../agent-sessions/reader.js';
 import type { TranscriptEntry, TurnMetric } from '../agent-sessions/types.js';
 import type { DashboardDb } from '../db/open.js';
+import { parseResidencyDeltas } from '../ingest/traces.js';
 import type { FileFormat, SnapFile } from './process.js';
 import { dropRewoundLines, inSpans, rewindCut, rewindTime, type RewindCut } from './rewind.js';
 import type { ExportGroup } from './types.js';
@@ -163,9 +164,11 @@ function traceRows(db: DashboardDb, sessions: readonly string[]): Map<string, st
     for (const row of statement.all(id)) {
       const record: Record<string, unknown> = {};
       for (const [key, value] of Object.entries(row)) {
-        if (key === 'id' || key === 'source_file' || key === 'cold_root') continue;
+        if (key === 'id' || key === 'source_file' || key === 'cold_root' || key === 'residency_deltas') continue;
         record[key] = typeof value === 'bigint' ? Number(value) : value;
       }
+      const deltas = parseResidencyDeltas(row.residency_deltas);
+      if (deltas !== null) Object.assign(record, deltas);
       lines.push(JSON.stringify(record));
     }
     if (lines.length > 0) out.set(id, `${lines.join('\n')}\n`);
@@ -283,6 +286,8 @@ export interface CollectedSession {
   files: SnapFile[];
   model: string | null;
   subagents: number;
+  /** The parent session id and every non-rewound subagent session id included in the snapshot. */
+  sessionIds: string[];
 }
 
 function shortId(id: string): string {
@@ -296,11 +301,7 @@ function shortId(id: string): string {
 }
 
 /** Every file of the session and of its subagents, the trace rows of all of them; over the cap it throws. */
-export function collectSession(
-  pick: SessionPick,
-  db: DashboardDb,
-  maxBytes = SNAPSHOT_MAX_BYTES,
-): CollectedSession {
+export function collectSession(pick: SessionPick, db: DashboardDb, maxBytes = SNAPSHOT_MAX_BYTES): CollectedSession {
   const { reader, index, ref } = pick;
   const detailOf = (id: string): ReturnType<SessionSource['detail']> => {
     const detail = reader.detail(id);
@@ -326,6 +327,7 @@ export function collectSession(
     });
   }
   let kept = 0;
+  const sessionIds = [ref.id];
   for (const child of children) {
     const parentId = index.parentOf.get(child.id)?.parentId;
     if (rewound.has(child.id) || (parentId !== undefined && rewound.has(parentId))) {
@@ -333,6 +335,7 @@ export function collectSession(
       continue;
     }
     kept++;
+    sessionIds.push(child.id);
     const prefix = `subagents/${child.id}/`;
     const label = `Subagent ${shortId(child.id)}`;
     const own = sessionFiles({ reader, ref: child, detail: () => detailOf(child.id) }, prefix, true, label, budget);
@@ -367,5 +370,6 @@ export function collectSession(
     files,
     model: parentDetail?.session.model ?? null,
     subagents: kept,
+    sessionIds,
   };
 }

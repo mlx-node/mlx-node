@@ -331,6 +331,15 @@ inline bool int8_nax_admitted(metal::Device& d, uint32_t M, uint32_t N, uint32_t
   return (M >= 128u) || (row_tiles * col_tiles >= cores);
 }
 
+const char* sparse_qsa_simd_symbol(uint32_t group, bool is_int8) {
+  if (group == 8u) {
+    return is_int8 ? "qwen4_sparse_attn_q8_simd_kv2_g8_d256"
+                   : "qwen4_sparse_attn_bf16_simd_kv2_g8_d256";
+  }
+  return is_int8 ? "qwen4_sparse_attn_q8_simd_kv2_g12_d256"
+                 : "qwen4_sparse_attn_bf16_simd_kv2_g12_d256";
+}
+
 inline bool sparse_qsa_mpp_supported(metal::Device& d, uint32_t group) {
   if (force_non_nax_env()) {
     return false;
@@ -826,11 +835,7 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
 
     if (!use_mpp) {
       // Non-NAX / non-Apple7 pure-SIMD fallback.
-      const char* simd_name = (group_ == 8u)
-          ? (is_int8_ ? "qwen4_sparse_attn_q8_simd_kv2_g8_d256"
-                      : "qwen4_sparse_attn_bf16_simd_kv2_g8_d256")
-          : (is_int8_ ? "qwen4_sparse_attn_q8_simd_kv2_g12_d256"
-                      : "qwen4_sparse_attn_bf16_simd_kv2_g12_d256");
+      const char* simd_name = sparse_qsa_simd_symbol(group_, is_int8_);
       auto* simd_pipe = get_cached_pipe(d, "sparse_qsa", simd_name);
       const uint32_t simd_threads =
           require_tg_threads(simd_pipe, 256u, simd_name);
@@ -2599,15 +2604,13 @@ extern "C" mlx_array* mlx_qwen4_sparse_qsa_prefill(
     }
     const uint32_t group = static_cast<uint32_t>(q_staged.shape(2));
     const uint32_t num_q_heads = 2u * group;
+    const bool is_int8 = (k_pool.dtype() == int8);
     auto& d = metal::device(Device::gpu);
-    const char* simd_probe = (group == 8u)
-        ? "qwen4_sparse_attn_q8_simd_kv2_g8_d256"
-        : "qwen4_sparse_attn_q8_simd_kv2_g12_d256";
+    const char* simd_probe = sparse_qsa_simd_symbol(group, is_int8);
     if (!metallib_has_symbol(d, "qwen4_sparse_block_lists") ||
         !metallib_has_symbol(d, simd_probe)) {
       return nullptr;
     }
-    const bool is_int8 = (k_pool.dtype() == int8);
     if ((!is_int8 && k_pool.dtype() != bfloat16) ||
         v_pool.dtype() != k_pool.dtype() || k_pool.ndim() != 4 ||
         v_pool.shape() != k_pool.shape() || k_pool.shape(1) != 2 ||
@@ -2705,6 +2708,69 @@ extern "C" mlx_array* mlx_qwen4_sparse_qsa_prefill(
   (void)scale;
 #endif
   return nullptr;
+}
+
+extern "C" bool mlx_qwen4_sparse_qsa_prefill_supported(
+    int32_t num_attention_heads,
+    bool is_int8) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::qwen4_prefill;
+    if (!metal_gpu_ready()) {
+      return false;
+    }
+    if (num_attention_heads != 16 && num_attention_heads != 24) {
+      return false;
+    }
+    const uint32_t group = static_cast<uint32_t>(num_attention_heads / 2);
+    auto& d = metal::device(Device::gpu);
+    const char* simd_probe = sparse_qsa_simd_symbol(group, is_int8);
+    if (!metallib_has_symbol(d, "qwen4_qsa_qkv_prep_and_store") ||
+        !metallib_has_symbol(d, "qwen4_block_indexer_q_prep") ||
+        !metallib_has_symbol(d, "qwen4_block_indexer_k_pool_store") ||
+        !metallib_has_symbol(d, "qwen4_sparse_block_lists") ||
+        !metallib_has_symbol(d, simd_probe) ||
+        !metallib_has_symbol(d, "qwen4_paged_indexer_score_simd") ||
+        !metallib_has_symbol(d, "qwen4_paged_indexer_select_radix11")) {
+      return false;
+    }
+    if (!force_non_nax_env() && metal::is_nax_available() &&
+        d.get_architecture_gen() >= 17 &&
+        !metallib_has_symbol(d, "qwen4_paged_indexer_score_nax")) {
+      return false;
+    }
+    const bool mpp_hw = !force_non_nax_env() &&
+        ((group == 8u)
+             ? (metal::is_nax_available() && d.get_architecture_gen() >= 17 &&
+                d.mtl_device()->supportsFamily(MTL::GPUFamilyApple10))
+             : d.mtl_device()->supportsFamily(MTL::GPUFamilyApple7));
+    const char* mpp_probe = (group == 8u)
+        ? "qwen4_sparse_attn_q8_split_kv2_g8_d256"
+        : "qwen4_sparse_attn_q8_split_kv2_g12_d256";
+    if (mpp_hw && metallib_has_symbol(d, mpp_probe)) {
+      const char* split_name = (group == 8u)
+          ? (is_int8 ? "qwen4_sparse_attn_q8_split_kv2_g8_d256"
+                     : "qwen4_sparse_attn_bf16_split_kv2_g8_d256")
+          : (is_int8 ? "qwen4_sparse_attn_q8_split_kv2_g12_d256"
+                     : "qwen4_sparse_attn_bf16_split_kv2_g12_d256");
+      const char* reduce_name = (group == 8u)
+          ? "qwen4_sparse_attn_reduce_kv2_g8_d256"
+          : "qwen4_sparse_attn_reduce_kv2_g12_d256";
+      if (!metallib_has_symbol(d, split_name) ||
+          !metallib_has_symbol(d, reduce_name)) {
+        return false;
+      }
+    }
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+#else
+  (void)num_attention_heads;
+  (void)is_int8;
+  return false;
+#endif
 }
 
 extern "C" bool mlx_qwen4_prefill_int8_available() {

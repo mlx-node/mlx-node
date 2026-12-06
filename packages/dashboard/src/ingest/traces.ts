@@ -32,6 +32,61 @@ const ENDPOINTS = ['messages', 'responses', 'systemone', 'other'];
 const DISPATCHES = ['start', 'continue', 'continue_tool'];
 const STATE_TIER_MODES = ['persistent', 'temp', 'off'];
 const CLIENT_CALLS = ['turn', 'compact', 'side'];
+export const EXPERT_RESIDENCIES = ['direct', 'host-gate', 'store-plan', 'rows', 'mmap', 'streamed'] as const;
+const REASONING_CLOSES = ['model', 'budget', 'cycle', 'open'] as const;
+const THINKING_BUDGET_FROM = ['request', 'server'] as const;
+/** Per-turn SSD-streaming & residency delta counters (matches `RESIDENCY_DELTA_FIELDS` in `@mlx-node/server`). */
+export const RESIDENCY_DELTA_FIELDS = [
+  'slotHits',
+  'slotMisses',
+  'checkpointBytesRead',
+  'decodedRowLookups',
+  'decodedRowMisses',
+  'routeTries',
+  'routeMissTokens',
+  'routeReplays',
+  'replayedLayers',
+  'hostTailLayers',
+  'routeGuardTrips',
+  'fillCalls',
+  'fillMicros',
+  'fillReadBytes',
+  'groupPasses',
+  'groupWindows',
+  'prefillFillCalls',
+  'prefillFillMicros',
+  'prefillFillReadBytes',
+  'prefillSlotMisses',
+  'prefillCheckpointBytesRead',
+  'prefillRouteReplays',
+  'prefixPublished',
+  'prefixRestored',
+  'prefixRefusedRoom',
+  'prefixRefusedLive',
+  'prefixRefusedRegister',
+  'prefixRefusedOffGrid',
+  'prefixRefusedDraft',
+  'prefixSkippedReuseOff',
+  'prefixSkippedNoPoints',
+  'prefixMissedReplay',
+  'prefixDroppedKv',
+  'prefixDroppedMemory',
+  'residencyPromotions',
+  'residencyPromotionRefusals',
+  'draftOneRowCycles',
+  'laneSteps',
+] as const;
+const EXTRA_NONNEG_INT_FIELDS = [
+  'statePublicationsRefused',
+  'stateDiskPublications',
+  'statePublicationsRefusedTotal',
+  'mtpProposed',
+  'mtpAcceptedDrafts',
+  'reasoningCutAt',
+  'reasoningStrayCloses',
+  'thinkingBudget',
+  'outputCap',
+] as const;
 const CLIENT_SESSION_MIN = 8;
 const CLIENT_SESSION_MAX = 64;
 const MTP_ACCEPT_BY_POS_MAX = 16;
@@ -108,6 +163,72 @@ function countOrUndefined(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
+function nonNegOrUndefined(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * Extract only allowlisted residency delta counters and extra numeric/enum/bool turn fields.
+ * Returns null when none are present so non-MoE rows keep `residency_deltas = NULL`.
+ * Never copies `coldRoot` or any unvalidated / free-text keys.
+ */
+export function pickResidencyDeltas(raw: Record<string, unknown>): Record<string, number | string | boolean> | null {
+  const out: Record<string, number | string | boolean> = {};
+  let hasAny = false;
+  for (const key of RESIDENCY_DELTA_FIELDS) {
+    const val = nonNegOrUndefined(raw[key]);
+    if (val !== undefined) {
+      out[key] = val;
+      hasAny = true;
+    }
+  }
+  for (const key of EXTRA_NONNEG_INT_FIELDS) {
+    const val = countOrUndefined(raw[key]);
+    if (val !== undefined) {
+      out[key] = val;
+      hasAny = true;
+    }
+  }
+  const mtpVerifyRows = nonNegOrUndefined(raw.mtpVerifyRows);
+  if (mtpVerifyRows !== undefined) {
+    out.mtpVerifyRows = mtpVerifyRows;
+    hasAny = true;
+  }
+  const reasoningClose = enumOrNull(raw.reasoningClose, REASONING_CLOSES);
+  if (reasoningClose !== null) {
+    out.reasoningClose = reasoningClose;
+    hasAny = true;
+  }
+  const reasoningCyclePeriod = countOrUndefined(raw.reasoningCyclePeriod);
+  if (reasoningCyclePeriod !== undefined && reasoningCyclePeriod > 0) {
+    out.reasoningCyclePeriod = reasoningCyclePeriod;
+    hasAny = true;
+  }
+  const thinkingBudgetFrom = enumOrNull(raw.thinkingBudgetFrom, THINKING_BUDGET_FROM);
+  if (thinkingBudgetFrom !== null) {
+    out.thinkingBudgetFrom = thinkingBudgetFrom;
+    hasAny = true;
+  }
+  if (typeof raw.thinkingGuard === 'boolean') {
+    out.thinkingGuard = raw.thinkingGuard;
+    hasAny = true;
+  }
+  return hasAny ? out : null;
+}
+
+/** Parse and re-validate a stored `residency_deltas` JSON string; returns null when absent or invalid. */
+export function parseResidencyDeltas(text: unknown): Record<string, number | string | boolean> | null {
+  if (typeof text !== 'string') return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
+  return pickResidencyDeltas(parsed as Record<string, unknown>);
+}
+
 /** The eight kinds when each is a count and they sum to the row's prompt tokens, else all NULL. */
 function promptPartsOf(trace: ParsedTrace): PromptPartColumns {
   const raw = trace.promptParts;
@@ -154,6 +275,7 @@ function traceRow(trace: ParsedTrace, sourceFile: string): typeof traces.$inferI
   const model = strOrNull(trace.model);
   const measured = measuredPrefill(trace);
   const modelId = nonEmptyOrNull(trace.modelId);
+  const deltas = pickResidencyDeltas(trace);
   return {
     traceId: trace.traceId,
     sessionId: strOrNull(trace.sessionId),
@@ -232,6 +354,9 @@ function traceRow(trace: ParsedTrace, sourceFile: string): typeof traces.$inferI
     coldSidecarEnqueued: numOrNull(trace.coldSidecarEnqueued),
     coldSidecarQueueDrops: numOrNull(trace.coldSidecarQueueDrops),
     coldSidecarInstalled: numOrNull(trace.coldSidecarInstalled),
+    expertResidency: enumOrNull(trace.expertResidency, EXPERT_RESIDENCIES),
+    expertSlots: countOrUndefined(trace.expertSlots) ?? null,
+    residencyDeltas: deltas === null ? null : JSON.stringify(deltas),
     sourceFile,
   };
 }

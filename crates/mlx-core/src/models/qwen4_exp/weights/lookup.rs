@@ -1535,7 +1535,9 @@ impl Store {
 
             // 4. Exact LRU eviction & `WindowBank` insertion matching sequential
             //    per-row eviction semantics (preserving every `weights/tests.rs` invariant).
-            let evict_target = self.cache_limit.saturating_sub(MAX_READ_BYTES * 3);
+            let evict_target = self
+                .cache_limit
+                .saturating_sub(self.import_staging_bytes()?);
             let non_evictable = self
                 .bank_bytes
                 .saturating_add(self.slot_bytes)

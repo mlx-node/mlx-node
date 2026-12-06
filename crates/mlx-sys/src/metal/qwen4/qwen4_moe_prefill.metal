@@ -13,7 +13,7 @@
 //   5. `qwen4_prefill_moe_combine_*`    (256 threads, exact 8-lane fold + inline shared sigmoid add)
 //
 // Compiles cleanly under BOTH `-std=metal4.0 -O3` (emits NAX + universal SIMD)
-// and `-std=metal3.2 -O3` (emits universal `simdgroup_float8x8` + infra kernels).
+// and `-std=metal3.2 -O3` (emits universal `simdgroup_half8x8 -> float8x8` + infra kernels).
 #pragma clang fp reassociate(off)
 
 #include <metal_simdgroup_matrix>
@@ -34,11 +34,14 @@ namespace {
 constant constexpr uint kQ4PfBM = 32u;
 constant constexpr uint kQ4PfBM64 = 64u;
 constant constexpr uint kQ4PfCols = 32u;
-constant constexpr uint kQ4PfStep = 32u;
 constant constexpr uint kQ4PfFlagBm64 = 1u << 8;  // Local flags in Q4PrefillMoeParams::flags
 constant constexpr uint kQ4PfFlagGuT64 = 1u << 9; // Routed gate/up are 3D OutLayout::Tiled64
 constant constexpr uint kQ4PfFlagDnT64 = 1u << 10; // Routed down is 3D OutLayout::Tiled64
+constant constexpr uint kQ4PfSimdPad = 40u;        // 40 halfs = 80 B (16B-aligned, bank-conflict-free)
+constant constexpr uint kQ4PfSimdSwElems = kQ4PfCols * kQ4PfSimdPad; // 1280 halfs = 2,560 B per SG
+constant constexpr uint kQ4PfSimdEpStride = 36u;   // 36 floats = 144 B (16 * 36 = 576 <= 640 floats/SG)
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+constant constexpr uint kQ4PfStep = 32u;
 constant constexpr uint kQ4PfStageElems = kQ4PfCols * kQ4PfStep; // 1024 halfs = 2 KiB
 constant constexpr uint kQ4PfSgStage = 2u * kQ4PfStageElems;     // 2048 halfs = 4 KiB per SG
 #endif
@@ -2169,11 +2172,529 @@ inline void q4_pf_dn_nax_bm64_body(
 #endif // defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 
 // ============================================================================
-// Universal Non-NAX `simdgroup_float8x8` Fallback Helpers (Metal 3.2+)
+// Universal Non-NAX `simdgroup_half8x8 -> float8x8` Fallback Helpers (Metal 3.2+)
 // ============================================================================
 
+inline half4 q4_pf_bf4_to_half4_clamped(bfloat4 v) {
+  return clamp(half4(v), half4(-65504.0h), half4(65504.0h));
+}
+
+inline uint q4_pf_simd_matmul_rows(uint rows) {
+  return rows <= 8u ? 8u : rows <= 16u ? 16u : rows <= 24u ? 24u : 32u;
+}
+
 template <ushort R>
-__attribute__((noinline)) void q4_pf_simd_tile_any(
+struct Q4PfSimdXOps;
+
+template <>
+struct Q4PfSimdXOps<8> {
+  static inline void zero_dead(
+      uint live_rows,
+      threadgroup half* stage_x,
+      uint tid) {
+    const uint r = tid >> 3u;
+    const uint c = (tid & 7u) << 2u;
+    if (r >= live_rows) {
+      *reinterpret_cast<threadgroup half4*>(stage_x + r * kQ4PfSimdPad + c) = half4(0.0h);
+    }
+  }
+
+  static inline void load_step(
+      const device bfloat* x_tile,
+      uint K,
+      uint k0,
+      uint live_rows,
+      threadgroup half* stage_x,
+      uint tid) {
+    const uint r = tid >> 3u;
+    if (r < live_rows) {
+      const uint c = (tid & 7u) << 2u;
+      const bfloat4 v = *reinterpret_cast<const device bfloat4*>(x_tile + ulong(r) * K + k0 + c);
+      *reinterpret_cast<threadgroup half4*>(stage_x + r * kQ4PfSimdPad + c) =
+          q4_pf_bf4_to_half4_clamped(v);
+    }
+  }
+};
+
+template <>
+struct Q4PfSimdXOps<16> {
+  static inline void zero_dead(
+      uint live_rows,
+      threadgroup half* stage_x,
+      uint tid) {
+    const uint r = tid >> 2u;
+    const uint c = (tid & 3u) << 3u;
+    if (r >= live_rows) {
+      threadgroup half4* dst =
+          reinterpret_cast<threadgroup half4*>(stage_x + r * kQ4PfSimdPad + c);
+      dst[0] = half4(0.0h);
+      dst[1] = half4(0.0h);
+    }
+  }
+
+  static inline void load_step(
+      const device bfloat* x_tile,
+      uint K,
+      uint k0,
+      uint live_rows,
+      threadgroup half* stage_x,
+      uint tid) {
+    const uint r = tid >> 2u;
+    if (r < live_rows) {
+      const uint c = (tid & 3u) << 3u;
+      const uint4 raw = *reinterpret_cast<const device uint4*>(x_tile + ulong(r) * K + k0 + c);
+      threadgroup half4* dst =
+          reinterpret_cast<threadgroup half4*>(stage_x + r * kQ4PfSimdPad + c);
+      dst[0] = q4_pf_bf4_to_half4_clamped(as_type<bfloat4>(raw.xy));
+      dst[1] = q4_pf_bf4_to_half4_clamped(as_type<bfloat4>(raw.zw));
+    }
+  }
+};
+
+template <>
+struct Q4PfSimdXOps<24> {
+  static inline void zero_dead(
+      uint live_rows,
+      threadgroup half* stage_x,
+      uint tid) {
+    const uint r0 = tid >> 2u;
+    const uint c0 = (tid & 3u) << 3u;
+    if (r0 >= live_rows) {
+      threadgroup half4* dst0 =
+          reinterpret_cast<threadgroup half4*>(stage_x + r0 * kQ4PfSimdPad + c0);
+      dst0[0] = half4(0.0h);
+      dst0[1] = half4(0.0h);
+    }
+    const uint r2 = 16u + (tid >> 3u);
+    const uint c2 = (tid & 7u) << 2u;
+    if (r2 >= live_rows) {
+      *reinterpret_cast<threadgroup half4*>(stage_x + r2 * kQ4PfSimdPad + c2) = half4(0.0h);
+    }
+  }
+
+  static inline void load_step(
+      const device bfloat* x_tile,
+      uint K,
+      uint k0,
+      uint live_rows,
+      threadgroup half* stage_x,
+      uint tid) {
+    const uint r0 = tid >> 2u;
+    if (r0 < live_rows) {
+      const uint c0 = (tid & 3u) << 3u;
+      const uint4 raw0 = *reinterpret_cast<const device uint4*>(x_tile + ulong(r0) * K + k0 + c0);
+      threadgroup half4* dst0 =
+          reinterpret_cast<threadgroup half4*>(stage_x + r0 * kQ4PfSimdPad + c0);
+      dst0[0] = q4_pf_bf4_to_half4_clamped(as_type<bfloat4>(raw0.xy));
+      dst0[1] = q4_pf_bf4_to_half4_clamped(as_type<bfloat4>(raw0.zw));
+    }
+    const uint r2 = 16u + (tid >> 3u);
+    if (r2 < live_rows) {
+      const uint c2 = (tid & 7u) << 2u;
+      const bfloat4 v2 = *reinterpret_cast<const device bfloat4*>(x_tile + ulong(r2) * K + k0 + c2);
+      *reinterpret_cast<threadgroup half4*>(stage_x + r2 * kQ4PfSimdPad + c2) =
+          q4_pf_bf4_to_half4_clamped(v2);
+    }
+  }
+};
+
+template <>
+struct Q4PfSimdXOps<32> {
+  static inline void zero_dead(
+      uint live_rows,
+      threadgroup half* stage_x,
+      uint tid) {
+    const uint r0 = tid >> 2u;
+    const uint r1 = r0 + 16u;
+    const uint c = (tid & 3u) << 3u;
+    if (r0 >= live_rows) {
+      threadgroup half4* dst0 =
+          reinterpret_cast<threadgroup half4*>(stage_x + r0 * kQ4PfSimdPad + c);
+      dst0[0] = half4(0.0h);
+      dst0[1] = half4(0.0h);
+    }
+    if (r1 >= live_rows) {
+      threadgroup half4* dst1 =
+          reinterpret_cast<threadgroup half4*>(stage_x + r1 * kQ4PfSimdPad + c);
+      dst1[0] = half4(0.0h);
+      dst1[1] = half4(0.0h);
+    }
+  }
+
+  static inline void load_step(
+      const device bfloat* x_tile,
+      uint K,
+      uint k0,
+      uint live_rows,
+      threadgroup half* stage_x,
+      uint tid) {
+    const uint r0 = tid >> 2u;
+    const uint r1 = r0 + 16u;
+    const uint c = (tid & 3u) << 3u;
+    if (r0 < live_rows) {
+      const uint4 raw0 = *reinterpret_cast<const device uint4*>(x_tile + ulong(r0) * K + k0 + c);
+      threadgroup half4* dst0 =
+          reinterpret_cast<threadgroup half4*>(stage_x + r0 * kQ4PfSimdPad + c);
+      dst0[0] = q4_pf_bf4_to_half4_clamped(as_type<bfloat4>(raw0.xy));
+      dst0[1] = q4_pf_bf4_to_half4_clamped(as_type<bfloat4>(raw0.zw));
+    }
+    if (r1 < live_rows) {
+      const uint4 raw1 = *reinterpret_cast<const device uint4*>(x_tile + ulong(r1) * K + k0 + c);
+      threadgroup half4* dst1 =
+          reinterpret_cast<threadgroup half4*>(stage_x + r1 * kQ4PfSimdPad + c);
+      dst1[0] = q4_pf_bf4_to_half4_clamped(as_type<bfloat4>(raw1.xy));
+      dst1[1] = q4_pf_bf4_to_half4_clamped(as_type<bfloat4>(raw1.zw));
+    }
+  }
+};
+
+template <ushort R>
+inline void q4_pf_simd_mma_k32(
+    threadgroup const half* stage_x,
+    threadgroup const half* my_sw,
+    thread simdgroup_float8x8 (&acc)[R / 8][4]) {
+  constexpr ushort kRowBlks = R / 8;
+#pragma unroll
+  for (ushort rk = 0; rk < 4; ++rk) {
+    simdgroup_half8x8 a_frag[kRowBlks];
+#pragma unroll
+    for (ushort rm = 0; rm < kRowBlks; ++rm) {
+      simdgroup_load(
+          a_frag[rm],
+          stage_x + (uint(rm) * 8u) * kQ4PfSimdPad + uint(rk) * 8u,
+          kQ4PfSimdPad, ulong2(0u, 0u), false);
+    }
+    simdgroup_half8x8 b_cur;
+    simdgroup_load(b_cur, my_sw + uint(rk) * 8u, kQ4PfSimdPad, ulong2(0u, 0u), true);
+#pragma unroll
+    for (ushort rn = 0; rn < 4; ++rn) {
+      simdgroup_half8x8 b_nxt;
+      if (rn + 1 < 4) {
+        simdgroup_load(
+            b_nxt,
+            my_sw + (uint(rn + 1) * 8u) * kQ4PfSimdPad + uint(rk) * 8u,
+            kQ4PfSimdPad, ulong2(0u, 0u), true);
+      }
+#pragma unroll
+      for (ushort rm = 0; rm < kRowBlks; ++rm) {
+        simdgroup_multiply_accumulate(acc[rm][rn], a_frag[rm], b_cur, acc[rm][rn]);
+      }
+      if (rn + 1 < 4) {
+        b_cur = b_nxt;
+      }
+    }
+  }
+}
+
+template <ushort R, ushort RmBase, ushort Blks>
+inline void q4_pf_simd_park_chunk(
+    thread const simdgroup_float8x8 (&acc)[R / 8][4],
+    threadgroup float* my_sw_f) {
+#pragma unroll
+  for (ushort bm = 0; bm < Blks; ++bm) {
+#pragma unroll
+    for (ushort rn = 0; rn < 4; ++rn) {
+      simdgroup_store(
+          acc[RmBase + bm][rn],
+          my_sw_f + (uint(bm) * 8u) * kQ4PfSimdEpStride + uint(rn) * 8u,
+          kQ4PfSimdEpStride, ulong2(0u, 0u), false);
+    }
+  }
+}
+
+template <ushort R>
+struct Q4PfSimdEpilogue;
+
+template <>
+struct Q4PfSimdEpilogue<8> {
+  static inline void run_gu(
+      thread const simdgroup_float8x8 (&acc)[1][4],
+      threadgroup half* stage_w,
+      device bfloat* mid_dst,
+      device const bfloat* sigmoid_table,
+      bool is_shared,
+      uint row_start,
+      uint tile_N,
+      uint origin,
+      uint live_rows,
+      uint lane,
+      uint sg) {
+    threadgroup float* gate_f = reinterpret_cast<threadgroup float*>(stage_w);
+    threadgroup float* up_f = reinterpret_cast<threadgroup float*>(stage_w + kQ4PfSimdSwElems);
+    threadgroup float* my_f = (sg == 0u) ? gate_f : up_f;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    q4_pf_simd_park_chunk<8, 0, 1>(acc, my_f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = sg; r < live_rows; r += 2u) {
+      const bfloat gv = bfloat(gate_f[r * kQ4PfSimdEpStride + lane]);
+      const bfloat uv = bfloat(up_f[r * kQ4PfSimdEpStride + lane]);
+      mid_dst[ulong(row_start + r) * tile_N + origin + lane] = is_shared
+          ? q4_pf_shared_swiglu(gv, uv, sigmoid_table)
+          : q4_pf_routed_swiglu(gv, uv);
+    }
+  }
+
+  static inline void run_dn(
+      thread const simdgroup_float8x8 (&acc)[1][4],
+      threadgroup half* my_sw,
+      device bfloat* y_tile,
+      uint H,
+      uint origin,
+      uint live_rows,
+      uint lane) {
+    threadgroup float* my_f = reinterpret_cast<threadgroup float*>(my_sw);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    q4_pf_simd_park_chunk<8, 0, 1>(acc, my_f);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = 0u; r < live_rows; ++r) {
+      y_tile[ulong(r) * H + origin + lane] = bfloat(my_f[r * kQ4PfSimdEpStride + lane]);
+    }
+  }
+};
+
+template <>
+struct Q4PfSimdEpilogue<16> {
+  static inline void run_gu(
+      thread const simdgroup_float8x8 (&acc)[2][4],
+      threadgroup half* stage_w,
+      device bfloat* mid_dst,
+      device const bfloat* sigmoid_table,
+      bool is_shared,
+      uint row_start,
+      uint tile_N,
+      uint origin,
+      uint live_rows,
+      uint lane,
+      uint sg) {
+    threadgroup float* gate_f = reinterpret_cast<threadgroup float*>(stage_w);
+    threadgroup float* up_f = reinterpret_cast<threadgroup float*>(stage_w + kQ4PfSimdSwElems);
+    threadgroup float* my_f = (sg == 0u) ? gate_f : up_f;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    q4_pf_simd_park_chunk<16, 0, 2>(acc, my_f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = sg; r < live_rows; r += 2u) {
+      const bfloat gv = bfloat(gate_f[r * kQ4PfSimdEpStride + lane]);
+      const bfloat uv = bfloat(up_f[r * kQ4PfSimdEpStride + lane]);
+      mid_dst[ulong(row_start + r) * tile_N + origin + lane] = is_shared
+          ? q4_pf_shared_swiglu(gv, uv, sigmoid_table)
+          : q4_pf_routed_swiglu(gv, uv);
+    }
+  }
+
+  static inline void run_dn(
+      thread const simdgroup_float8x8 (&acc)[2][4],
+      threadgroup half* my_sw,
+      device bfloat* y_tile,
+      uint H,
+      uint origin,
+      uint live_rows,
+      uint lane) {
+    threadgroup float* my_f = reinterpret_cast<threadgroup float*>(my_sw);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    q4_pf_simd_park_chunk<16, 0, 2>(acc, my_f);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = 0u; r < live_rows; ++r) {
+      y_tile[ulong(r) * H + origin + lane] = bfloat(my_f[r * kQ4PfSimdEpStride + lane]);
+    }
+  }
+};
+
+template <>
+struct Q4PfSimdEpilogue<24> {
+  static inline void run_gu(
+      thread const simdgroup_float8x8 (&acc)[3][4],
+      threadgroup half* stage_w,
+      device bfloat* mid_dst,
+      device const bfloat* sigmoid_table,
+      bool is_shared,
+      uint row_start,
+      uint tile_N,
+      uint origin,
+      uint live_rows,
+      uint lane,
+      uint sg) {
+    threadgroup float* gate_f = reinterpret_cast<threadgroup float*>(stage_w);
+    threadgroup float* up_f = reinterpret_cast<threadgroup float*>(stage_w + kQ4PfSimdSwElems);
+    threadgroup float* my_f = (sg == 0u) ? gate_f : up_f;
+    const uint first_rows = min(16u, live_rows);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    q4_pf_simd_park_chunk<24, 0, 2>(acc, my_f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = sg; r < first_rows; r += 2u) {
+      const bfloat gv = bfloat(gate_f[r * kQ4PfSimdEpStride + lane]);
+      const bfloat uv = bfloat(up_f[r * kQ4PfSimdEpStride + lane]);
+      mid_dst[ulong(row_start + r) * tile_N + origin + lane] = is_shared
+          ? q4_pf_shared_swiglu(gv, uv, sigmoid_table)
+          : q4_pf_routed_swiglu(gv, uv);
+    }
+    if (live_rows > 16u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      q4_pf_simd_park_chunk<24, 2, 1>(acc, my_f);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const uint second_rows = live_rows - 16u;
+      for (uint r = sg; r < second_rows; r += 2u) {
+        const bfloat gv = bfloat(gate_f[r * kQ4PfSimdEpStride + lane]);
+        const bfloat uv = bfloat(up_f[r * kQ4PfSimdEpStride + lane]);
+        mid_dst[ulong(row_start + 16u + r) * tile_N + origin + lane] = is_shared
+            ? q4_pf_shared_swiglu(gv, uv, sigmoid_table)
+            : q4_pf_routed_swiglu(gv, uv);
+      }
+    }
+  }
+
+  static inline void run_dn(
+      thread const simdgroup_float8x8 (&acc)[3][4],
+      threadgroup half* my_sw,
+      device bfloat* y_tile,
+      uint H,
+      uint origin,
+      uint live_rows,
+      uint lane) {
+    threadgroup float* my_f = reinterpret_cast<threadgroup float*>(my_sw);
+    const uint first_rows = min(16u, live_rows);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    q4_pf_simd_park_chunk<24, 0, 2>(acc, my_f);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = 0u; r < first_rows; ++r) {
+      y_tile[ulong(r) * H + origin + lane] = bfloat(my_f[r * kQ4PfSimdEpStride + lane]);
+    }
+    if (live_rows > 16u) {
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      q4_pf_simd_park_chunk<24, 2, 1>(acc, my_f);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      const uint second_rows = live_rows - 16u;
+      for (uint r = 0u; r < second_rows; ++r) {
+        y_tile[ulong(16u + r) * H + origin + lane] = bfloat(my_f[r * kQ4PfSimdEpStride + lane]);
+      }
+    }
+  }
+};
+
+template <>
+struct Q4PfSimdEpilogue<32> {
+  static inline void run_gu(
+      thread const simdgroup_float8x8 (&acc)[4][4],
+      threadgroup half* stage_w,
+      device bfloat* mid_dst,
+      device const bfloat* sigmoid_table,
+      bool is_shared,
+      uint row_start,
+      uint tile_N,
+      uint origin,
+      uint live_rows,
+      uint lane,
+      uint sg) {
+    threadgroup float* gate_f = reinterpret_cast<threadgroup float*>(stage_w);
+    threadgroup float* up_f = reinterpret_cast<threadgroup float*>(stage_w + kQ4PfSimdSwElems);
+    threadgroup float* my_f = (sg == 0u) ? gate_f : up_f;
+    const uint first_rows = min(16u, live_rows);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    q4_pf_simd_park_chunk<32, 0, 2>(acc, my_f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = sg; r < first_rows; r += 2u) {
+      const bfloat gv = bfloat(gate_f[r * kQ4PfSimdEpStride + lane]);
+      const bfloat uv = bfloat(up_f[r * kQ4PfSimdEpStride + lane]);
+      mid_dst[ulong(row_start + r) * tile_N + origin + lane] = is_shared
+          ? q4_pf_shared_swiglu(gv, uv, sigmoid_table)
+          : q4_pf_routed_swiglu(gv, uv);
+    }
+    if (live_rows > 16u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      q4_pf_simd_park_chunk<32, 2, 2>(acc, my_f);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const uint second_rows = live_rows - 16u;
+      for (uint r = sg; r < second_rows; r += 2u) {
+        const bfloat gv = bfloat(gate_f[r * kQ4PfSimdEpStride + lane]);
+        const bfloat uv = bfloat(up_f[r * kQ4PfSimdEpStride + lane]);
+        mid_dst[ulong(row_start + 16u + r) * tile_N + origin + lane] = is_shared
+            ? q4_pf_shared_swiglu(gv, uv, sigmoid_table)
+            : q4_pf_routed_swiglu(gv, uv);
+      }
+    }
+  }
+
+  static inline void run_dn(
+      thread const simdgroup_float8x8 (&acc)[4][4],
+      threadgroup half* my_sw,
+      device bfloat* y_tile,
+      uint H,
+      uint origin,
+      uint live_rows,
+      uint lane) {
+    threadgroup float* my_f = reinterpret_cast<threadgroup float*>(my_sw);
+    const uint first_rows = min(16u, live_rows);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    q4_pf_simd_park_chunk<32, 0, 2>(acc, my_f);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = 0u; r < first_rows; ++r) {
+      y_tile[ulong(r) * H + origin + lane] = bfloat(my_f[r * kQ4PfSimdEpStride + lane]);
+    }
+    if (live_rows > 16u) {
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      q4_pf_simd_park_chunk<32, 2, 2>(acc, my_f);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      const uint second_rows = live_rows - 16u;
+      for (uint r = 0u; r < second_rows; ++r) {
+        y_tile[ulong(16u + r) * H + origin + lane] = bfloat(my_f[r * kQ4PfSimdEpStride + lane]);
+      }
+    }
+  }
+};
+
+template <ushort R, uint Fmt, bool Bf16Scales, bool Tiled64>
+__attribute__((noinline)) void q4_pf_simd_gu_typed(
+    const device bfloat* x_tile,
+    const device uint* w_base,
+    const device uchar* s_base,
+    const device ushort* b_base,
+    ulong row_idx,
+    uint K,
+    uint live_rows,
+    threadgroup half* stage_x,
+    threadgroup half* stage_w,
+    device bfloat* mid_dst,
+    device const bfloat* sigmoid_table,
+    bool is_shared,
+    uint row_start,
+    uint tile_N,
+    uint origin,
+    uint tid,
+    uint lane,
+    uint sg) {
+  constexpr ushort kRowBlks = R / 8;
+  simdgroup_float8x8 acc[kRowBlks][4];
+#pragma unroll
+  for (ushort rm = 0; rm < kRowBlks; ++rm) {
+#pragma unroll
+    for (ushort rn = 0; rn < 4; ++rn) {
+      acc[rm][rn] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+  }
+
+  threadgroup half* my_sw = stage_w + sg * kQ4PfSimdSwElems;
+  threadgroup half* my_w_dst = my_sw + lane * kQ4PfSimdPad;
+  Q4PfSimdXOps<R>::zero_dead(live_rows, stage_x, tid);
+
+  const uint n_steps = K >> 5u;
+  Q4PfUnitLoader<Fmt, Bf16Scales, Tiled64> loader(w_base, s_base, b_base, row_idx, K);
+  for (uint step = 0u; step < n_steps; ++step) {
+    if (step > 0u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    loader.prefetch(step);
+    Q4PfSimdXOps<R>::load_step(x_tile, K, step << 5u, live_rows, stage_x, tid);
+    loader.stage_half(my_w_dst);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    q4_pf_simd_mma_k32<R>(stage_x, my_sw, acc);
+  }
+
+  Q4PfSimdEpilogue<R>::run_gu(
+      acc, stage_w, mid_dst, sigmoid_table, is_shared, row_start, tile_N, origin, live_rows, lane,
+      sg);
+}
+
+template <ushort R>
+__attribute__((noinline)) void q4_pf_simd_gu_generic(
     uint fmt_word,
     bool is_t64,
     const device bfloat* x_tile,
@@ -2183,9 +2704,62 @@ __attribute__((noinline)) void q4_pf_simd_tile_any(
     ulong row_idx,
     uint K,
     uint live_rows,
+    threadgroup half* stage_x,
+    threadgroup half* stage_w,
+    device bfloat* mid_dst,
+    device const bfloat* sigmoid_table,
+    bool is_shared,
+    uint row_start,
+    uint tile_N,
+    uint origin,
+    uint tid,
+    uint lane,
+    uint sg) {
+  constexpr ushort kRowBlks = R / 8;
+  simdgroup_float8x8 acc[kRowBlks][4];
+#pragma unroll
+  for (ushort rm = 0; rm < kRowBlks; ++rm) {
+#pragma unroll
+    for (ushort rn = 0; rn < 4; ++rn) {
+      acc[rm][rn] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+  }
+
+  threadgroup half* my_sw = stage_w + sg * kQ4PfSimdSwElems;
+  threadgroup half* my_w_dst = my_sw + lane * kQ4PfSimdPad;
+  Q4PfSimdXOps<R>::zero_dead(live_rows, stage_x, tid);
+
+  const uint n_steps = K >> 5u;
+  for (uint step = 0u; step < n_steps; ++step) {
+    if (step > 0u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    Q4PfSimdXOps<R>::load_step(x_tile, K, step << 5u, live_rows, stage_x, tid);
+    q4_pf_stage32_any<half>(fmt_word, is_t64, w_base, s_base, b_base, row_idx, K, step, my_w_dst);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    q4_pf_simd_mma_k32<R>(stage_x, my_sw, acc);
+  }
+
+  Q4PfSimdEpilogue<R>::run_gu(
+      acc, stage_w, mid_dst, sigmoid_table, is_shared, row_start, tile_N, origin, live_rows, lane,
+      sg);
+}
+
+template <ushort R, uint Fmt, bool Bf16Scales, bool Tiled64>
+__attribute__((noinline)) void q4_pf_simd_dn_typed(
+    const device bfloat* x_tile,
+    const device uint* w_base,
+    const device uchar* s_base,
+    const device ushort* b_base,
+    ulong row_idx,
+    uint K,
+    uint live_rows,
     bool sg_active,
-    threadgroup float* stage_x,
-    threadgroup float* my_sw,
+    threadgroup half* stage_x,
+    threadgroup half* my_sw,
+    device bfloat* y_tile,
+    uint H,
+    uint origin,
     uint tid,
     uint lane) {
   constexpr ushort kRowBlks = R / 8;
@@ -2198,57 +2772,175 @@ __attribute__((noinline)) void q4_pf_simd_tile_any(
     }
   }
 
-  const uint n_steps = K >> 5u;
-  for (uint step = 0u; step < n_steps; ++step) {
-    const uint k0 = step << 5u;
-    for (uint idx = tid; idx < uint(R) * 32u; idx += 64u) {
-      const uint r = idx >> 5u;
-      const uint c = idx & 31u;
-      stage_x[idx] = (r < live_rows) ? float(x_tile[ulong(r) * K + k0 + c]) : 0.0f;
-    }
-    if (sg_active) {
-      q4_pf_stage32_any<float>(
-          fmt_word, is_t64, w_base, s_base, b_base, row_idx, K, step, my_sw + lane * 32u);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup half* my_w_dst = my_sw + lane * kQ4PfSimdPad;
+  Q4PfSimdXOps<R>::zero_dead(live_rows, stage_x, tid);
 
+  const uint n_steps = K >> 5u;
+  Q4PfUnitLoader<Fmt, Bf16Scales, Tiled64> loader(w_base, s_base, b_base, row_idx, K);
+  for (uint step = 0u; step < n_steps; ++step) {
+    if (step > 0u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     if (sg_active) {
-#pragma unroll
-      for (ushort rk = 0; rk < 4; ++rk) {
-        simdgroup_float8x8 b_frag[4];
-#pragma unroll
-        for (ushort rn = 0; rn < 4; ++rn) {
-          simdgroup_load(
-              b_frag[rn], my_sw + (uint(rn) * 8u) * 32u + uint(rk) * 8u, 32u,
-              ulong2(0u, 0u), true);
-        }
-#pragma unroll
-        for (ushort rm = 0; rm < kRowBlks; ++rm) {
-          simdgroup_float8x8 a_frag;
-          simdgroup_load(
-              a_frag, stage_x + (uint(rm) * 8u) * 32u + uint(rk) * 8u, 32u,
-              ulong2(0u, 0u), false);
-#pragma unroll
-          for (ushort rn = 0; rn < 4; ++rn) {
-            simdgroup_multiply_accumulate(acc[rm][rn], a_frag, b_frag[rn], acc[rm][rn]);
-          }
-        }
-      }
+      loader.prefetch(step);
+    }
+    Q4PfSimdXOps<R>::load_step(x_tile, K, step << 5u, live_rows, stage_x, tid);
+    if (sg_active) {
+      loader.stage_half(my_w_dst);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_active) {
+      q4_pf_simd_mma_k32<R>(stage_x, my_sw, acc);
+    }
   }
 
-  // Park FP32 outputs into my_sw (`R * 32 <= 1024` floats = exact my_sw size).
   if (sg_active) {
+    Q4PfSimdEpilogue<R>::run_dn(acc, my_sw, y_tile, H, origin, live_rows, lane);
+  }
+}
+
+template <ushort R>
+__attribute__((noinline)) void q4_pf_simd_dn_generic(
+    uint fmt_word,
+    bool is_t64,
+    const device bfloat* x_tile,
+    const device uint* w_base,
+    const device uchar* s_base,
+    const device ushort* b_base,
+    ulong row_idx,
+    uint K,
+    uint live_rows,
+    bool sg_active,
+    threadgroup half* stage_x,
+    threadgroup half* my_sw,
+    device bfloat* y_tile,
+    uint H,
+    uint origin,
+    uint tid,
+    uint lane) {
+  constexpr ushort kRowBlks = R / 8;
+  simdgroup_float8x8 acc[kRowBlks][4];
 #pragma unroll
-    for (ushort rm = 0; rm < kRowBlks; ++rm) {
+  for (ushort rm = 0; rm < kRowBlks; ++rm) {
 #pragma unroll
-      for (ushort rn = 0; rn < 4; ++rn) {
-        simdgroup_store(
-            acc[rm][rn], my_sw + (uint(rm) * 8u) * 32u + uint(rn) * 8u, 32u,
-            ulong2(0u, 0u), false);
-      }
+    for (ushort rn = 0; rn < 4; ++rn) {
+      acc[rm][rn] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
+  }
+
+  threadgroup half* my_w_dst = my_sw + lane * kQ4PfSimdPad;
+  Q4PfSimdXOps<R>::zero_dead(live_rows, stage_x, tid);
+
+  const uint n_steps = K >> 5u;
+  for (uint step = 0u; step < n_steps; ++step) {
+    if (step > 0u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    Q4PfSimdXOps<R>::load_step(x_tile, K, step << 5u, live_rows, stage_x, tid);
+    if (sg_active) {
+      q4_pf_stage32_any<half>(fmt_word, is_t64, w_base, s_base, b_base, row_idx, K, step, my_w_dst);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_active) {
+      q4_pf_simd_mma_k32<R>(stage_x, my_sw, acc);
+    }
+  }
+
+  if (sg_active) {
+    Q4PfSimdEpilogue<R>::run_dn(acc, my_sw, y_tile, H, origin, live_rows, lane);
+  }
+}
+
+template <ushort R>
+inline void q4_pf_simd_gu_dispatch_fmt(
+    uint fmt_word,
+    bool is_t64,
+    const device bfloat* x_tile,
+    const device uint* w_base,
+    const device uchar* s_base,
+    const device ushort* b_base,
+    ulong row_idx,
+    uint K,
+    uint live_rows,
+    threadgroup half* stage_x,
+    threadgroup half* stage_w,
+    device bfloat* mid_dst,
+    device const bfloat* sigmoid_table,
+    bool is_shared,
+    uint row_start,
+    uint tile_N,
+    uint origin,
+    uint tid,
+    uint lane,
+    uint sg) {
+  const uint fmt = fmt_word & Q4_PF_FMT_MASK;
+  if (is_t64 && fmt == Q4_PF_FMT_Q4K) {
+    q4_pf_simd_gu_typed<R, Q4_PF_FMT_Q4K, false, true>(
+        x_tile, w_base, s_base, b_base, row_idx, K, live_rows, stage_x, stage_w,
+        mid_dst, sigmoid_table, is_shared, row_start, tile_N, origin, tid, lane, sg);
+  } else if (is_t64 && fmt == Q4_PF_FMT_Q5K) {
+    q4_pf_simd_gu_typed<R, Q4_PF_FMT_Q5K, false, true>(
+        x_tile, w_base, s_base, b_base, row_idx, K, live_rows, stage_x, stage_w,
+        mid_dst, sigmoid_table, is_shared, row_start, tile_N, origin, tid, lane, sg);
+  } else if (is_t64 && fmt == Q4_PF_FMT_Q6K) {
+    q4_pf_simd_gu_typed<R, Q4_PF_FMT_Q6K, false, true>(
+        x_tile, w_base, s_base, b_base, row_idx, K, live_rows, stage_x, stage_w,
+        mid_dst, sigmoid_table, is_shared, row_start, tile_N, origin, tid, lane, sg);
+  } else if (!is_t64 && fmt_word == Q4_PF_FMT_AFFINE_Q8_G32) {
+    q4_pf_simd_gu_typed<R, Q4_PF_FMT_AFFINE_Q8_G32, false, false>(
+        x_tile, w_base, s_base, b_base, row_idx, K, live_rows, stage_x, stage_w,
+        mid_dst, sigmoid_table, is_shared, row_start, tile_N, origin, tid, lane, sg);
+  } else {
+    q4_pf_simd_gu_generic<R>(
+        fmt_word, is_t64, x_tile, w_base, s_base, b_base, row_idx, K, live_rows, stage_x, stage_w,
+        mid_dst, sigmoid_table, is_shared, row_start, tile_N, origin, tid, lane, sg);
+  }
+}
+
+template <ushort R>
+inline void q4_pf_simd_dn_dispatch_fmt(
+    uint fmt_word,
+    bool is_t64,
+    const device bfloat* x_tile,
+    const device uint* w_base,
+    const device uchar* s_base,
+    const device ushort* b_base,
+    ulong row_idx,
+    uint K,
+    uint live_rows,
+    bool sg_active,
+    threadgroup half* stage_x,
+    threadgroup half* my_sw,
+    device bfloat* y_tile,
+    uint H,
+    uint origin,
+    uint tid,
+    uint lane) {
+  const uint fmt = fmt_word & Q4_PF_FMT_MASK;
+  if (is_t64 && fmt == Q4_PF_FMT_Q4K) {
+    q4_pf_simd_dn_typed<R, Q4_PF_FMT_Q4K, false, true>(
+        x_tile, w_base, s_base, b_base, row_idx, K, live_rows, sg_active, stage_x, my_sw,
+        y_tile, H, origin, tid, lane);
+  } else if (is_t64 && fmt == Q4_PF_FMT_Q5K) {
+    q4_pf_simd_dn_typed<R, Q4_PF_FMT_Q5K, false, true>(
+        x_tile, w_base, s_base, b_base, row_idx, K, live_rows, sg_active, stage_x, my_sw,
+        y_tile, H, origin, tid, lane);
+  } else if (is_t64 && fmt == Q4_PF_FMT_Q6K) {
+    q4_pf_simd_dn_typed<R, Q4_PF_FMT_Q6K, false, true>(
+        x_tile, w_base, s_base, b_base, row_idx, K, live_rows, sg_active, stage_x, my_sw,
+        y_tile, H, origin, tid, lane);
+  } else if (!is_t64 && fmt_word == Q4_PF_FMT_AFFINE_Q5_G32) {
+    q4_pf_simd_dn_typed<R, Q4_PF_FMT_AFFINE_Q5_G32, false, false>(
+        x_tile, w_base, s_base, b_base, row_idx, K, live_rows, sg_active, stage_x, my_sw,
+        y_tile, H, origin, tid, lane);
+  } else if (!is_t64 && fmt_word == Q4_PF_FMT_AFFINE_Q8_G32) {
+    q4_pf_simd_dn_typed<R, Q4_PF_FMT_AFFINE_Q8_G32, false, false>(
+        x_tile, w_base, s_base, b_base, row_idx, K, live_rows, sg_active, stage_x, my_sw,
+        y_tile, H, origin, tid, lane);
+  } else {
+    q4_pf_simd_dn_generic<R>(
+        fmt_word, is_t64, x_tile, w_base, s_base, b_base, row_idx, K, live_rows, sg_active,
+        stage_x, my_sw, y_tile, H, origin, tid, lane);
   }
 }
 
@@ -2748,7 +3440,7 @@ DEFINE_Q4_PF_DN_NAX_BM64_KERNEL(qwen4_prefill_moe_dn_nax_bm64_any, Q4_PF_FMT_AFF
 #endif // defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 
 // ============================================================================
-// Dispatch 2 & 3 (Universal Metal 3.2+ Non-NAX `simdgroup_float8x8` Fallback)
+// Dispatch 2 & 3 (Universal Metal 3.2+ Non-NAX `simdgroup_half8x8 -> float8x8`)
 // ============================================================================
 
 [[kernel, max_total_threads_per_threadgroup(64)]] void qwen4_prefill_moe_gu_simd_any(
@@ -2783,8 +3475,9 @@ DEFINE_Q4_PF_DN_NAX_BM64_KERNEL(qwen4_prefill_moe_dn_nax_bm64_any, Q4_PF_FMT_AFF
   const uint origin = group.x * kQ4PfCols;
   if (origin >= tile_N) return;
 
-  alignas(16) threadgroup float stage_x[kQ4PfBM * kQ4PfStep];
-  alignas(16) threadgroup float stage_w[2u * kQ4PfCols * kQ4PfStep];
+  // 2,560 B (stage_x) + 5,120 B (stage_w) = 7,680 B (7.5 KiB <= 8 KiB).
+  alignas(16) threadgroup half stage_x[kQ4PfBM * kQ4PfSimdPad];
+  alignas(16) threadgroup half stage_w[2u * kQ4PfSimdSwElems];
 
   const uint K = p.hidden;
   const bool is_up = (sg == 1u);
@@ -2837,20 +3530,21 @@ DEFINE_Q4_PF_DN_NAX_BM64_KERNEL(qwen4_prefill_moe_dn_nax_bm64_any, Q4_PF_FMT_AFF
     float a0 = 0.0f, a1 = 0.0f;
     q4_pf_col_dot_any(
         fmt_word, is_t64, x0, x1, tile.live_rows, w_ptr, s_ptr, b_ptr, row_idx, K, a0, a1);
+    threadgroup float* col_park = reinterpret_cast<threadgroup float*>(stage_w);
     if (!is_up) {
-      stage_w[lane] = a0;
+      col_park[lane] = a0;
       if (tile.live_rows > 1u) {
-        stage_w[32u + lane] = a1;
+        col_park[32u + lane] = a1;
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (is_up) {
-      const bfloat g0 = bfloat(stage_w[lane]);
+      const bfloat g0 = bfloat(col_park[lane]);
       mid_dst[ulong(tile.row_start) * tile_N + origin + lane] = is_shared
           ? q4_pf_shared_swiglu(g0, bfloat(a0), sigmoid_table)
           : q4_pf_routed_swiglu(g0, bfloat(a0));
       if (tile.live_rows > 1u) {
-        const bfloat g1 = bfloat(stage_w[32u + lane]);
+        const bfloat g1 = bfloat(col_park[32u + lane]);
         mid_dst[ulong(tile.row_start + 1u) * tile_N + origin + lane] = is_shared
             ? q4_pf_shared_swiglu(g1, bfloat(a1), sigmoid_table)
             : q4_pf_routed_swiglu(g1, bfloat(a1));
@@ -2859,29 +3553,27 @@ DEFINE_Q4_PF_DN_NAX_BM64_KERNEL(qwen4_prefill_moe_dn_nax_bm64_any, Q4_PF_FMT_AFF
     return;
   }
 
-  threadgroup float* my_sw = stage_w + sg * 1024u;
-  const uint mma_rows = q4_pf_matmul_rows(tile.live_rows, kQ4PfBM);
+  const uint mma_rows = q4_pf_simd_matmul_rows(tile.live_rows);
   if (mma_rows == 8u) {
-    q4_pf_simd_tile_any<8>(
-        fmt_word, is_t64, x_tile, w_ptr, s_ptr, b_ptr, row_idx, K,
-        tile.live_rows, true, stage_x, my_sw, tid, lane);
+    q4_pf_simd_gu_dispatch_fmt<8>(
+        fmt_word, is_t64, x_tile, w_ptr, s_ptr, b_ptr, row_idx, K, tile.live_rows,
+        stage_x, stage_w, mid_dst, sigmoid_table, is_shared, tile.row_start, tile_N, origin,
+        tid, lane, sg);
   } else if (mma_rows == 16u) {
-    q4_pf_simd_tile_any<16>(
-        fmt_word, is_t64, x_tile, w_ptr, s_ptr, b_ptr, row_idx, K,
-        tile.live_rows, true, stage_x, my_sw, tid, lane);
+    q4_pf_simd_gu_dispatch_fmt<16>(
+        fmt_word, is_t64, x_tile, w_ptr, s_ptr, b_ptr, row_idx, K, tile.live_rows,
+        stage_x, stage_w, mid_dst, sigmoid_table, is_shared, tile.row_start, tile_N, origin,
+        tid, lane, sg);
+  } else if (mma_rows == 24u) {
+    q4_pf_simd_gu_dispatch_fmt<24>(
+        fmt_word, is_t64, x_tile, w_ptr, s_ptr, b_ptr, row_idx, K, tile.live_rows,
+        stage_x, stage_w, mid_dst, sigmoid_table, is_shared, tile.row_start, tile_N, origin,
+        tid, lane, sg);
   } else {
-    q4_pf_simd_tile_any<32>(
-        fmt_word, is_t64, x_tile, w_ptr, s_ptr, b_ptr, row_idx, K,
-        tile.live_rows, true, stage_x, my_sw, tid, lane);
-  }
-
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint r = sg; r < tile.live_rows; r += 2u) {
-    const bfloat gv = bfloat(stage_w[r * 32u + lane]);
-    const bfloat uv = bfloat(stage_w[1024u + r * 32u + lane]);
-    mid_dst[ulong(tile.row_start + r) * tile_N + origin + lane] = is_shared
-        ? q4_pf_shared_swiglu(gv, uv, sigmoid_table)
-        : q4_pf_routed_swiglu(gv, uv);
+    q4_pf_simd_gu_dispatch_fmt<32>(
+        fmt_word, is_t64, x_tile, w_ptr, s_ptr, b_ptr, row_idx, K, tile.live_rows,
+        stage_x, stage_w, mid_dst, sigmoid_table, is_shared, tile.row_start, tile_N, origin,
+        tid, lane, sg);
   }
 }
 
@@ -2908,8 +3600,9 @@ DEFINE_Q4_PF_DN_NAX_BM64_KERNEL(qwen4_prefill_moe_dn_nax_bm64_any, Q4_PF_FMT_AFF
   const uint origin_tg = group.x * 64u;
   if (origin_tg >= H) return;
 
-  alignas(16) threadgroup float stage_x[kQ4PfBM * kQ4PfStep];
-  alignas(16) threadgroup float stage_w[2u * kQ4PfCols * kQ4PfStep];
+  // 2,560 B (stage_x) + 5,120 B (stage_w) = 7,680 B (7.5 KiB <= 8 KiB).
+  alignas(16) threadgroup half stage_x[kQ4PfBM * kQ4PfSimdPad];
+  alignas(16) threadgroup half stage_w[2u * kQ4PfSimdSwElems];
 
   const Q4PrefillMoeTile tile = tiles[group.y];
   const bool is_shared = (tile.flags & Q4_PF_TILE_SHARED) != 0u;
@@ -2946,27 +3639,24 @@ DEFINE_Q4_PF_DN_NAX_BM64_KERNEL(qwen4_prefill_moe_dn_nax_bm64_any, Q4_PF_FMT_AFF
     return;
   }
 
-  threadgroup float* my_sw = stage_w + sg * 1024u;
-  const uint mma_rows = q4_pf_matmul_rows(tile.live_rows, kQ4PfBM);
+  threadgroup half* my_sw = stage_w + sg * kQ4PfSimdSwElems;
+  const uint mma_rows = q4_pf_simd_matmul_rows(tile.live_rows);
   if (mma_rows == 8u) {
-    q4_pf_simd_tile_any<8>(
-        fmt_word, is_t64, x_tile, w_ptr, s_ptr, b_ptr, row_idx, K,
-        tile.live_rows, sg_active, stage_x, my_sw, tid, lane);
+    q4_pf_simd_dn_dispatch_fmt<8>(
+        fmt_word, is_t64, x_tile, w_ptr, s_ptr, b_ptr, row_idx, K, tile.live_rows, sg_active,
+        stage_x, my_sw, y_tile, H, origin, tid, lane);
   } else if (mma_rows == 16u) {
-    q4_pf_simd_tile_any<16>(
-        fmt_word, is_t64, x_tile, w_ptr, s_ptr, b_ptr, row_idx, K,
-        tile.live_rows, sg_active, stage_x, my_sw, tid, lane);
+    q4_pf_simd_dn_dispatch_fmt<16>(
+        fmt_word, is_t64, x_tile, w_ptr, s_ptr, b_ptr, row_idx, K, tile.live_rows, sg_active,
+        stage_x, my_sw, y_tile, H, origin, tid, lane);
+  } else if (mma_rows == 24u) {
+    q4_pf_simd_dn_dispatch_fmt<24>(
+        fmt_word, is_t64, x_tile, w_ptr, s_ptr, b_ptr, row_idx, K, tile.live_rows, sg_active,
+        stage_x, my_sw, y_tile, H, origin, tid, lane);
   } else {
-    q4_pf_simd_tile_any<32>(
-        fmt_word, is_t64, x_tile, w_ptr, s_ptr, b_ptr, row_idx, K,
-        tile.live_rows, sg_active, stage_x, my_sw, tid, lane);
-  }
-
-  if (sg_active) {
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint r = 0u; r < tile.live_rows; ++r) {
-      y_tile[ulong(r) * H + origin + lane] = bfloat(my_sw[r * 32u + lane]);
-    }
+    q4_pf_simd_dn_dispatch_fmt<32>(
+        fmt_word, is_t64, x_tile, w_ptr, s_ptr, b_ptr, row_idx, K, tile.live_rows, sg_active,
+        stage_x, my_sw, y_tile, H, origin, tid, lane);
   }
 }
 

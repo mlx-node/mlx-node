@@ -1417,6 +1417,28 @@ fn metal_prefill_chunk_defaults_2048_for_35b_and_1024_for_flash_next() {
             matches!(want_35b, 4096 | 2048 | 1024),
             "unexpected 35B chunk {want_35b}"
         );
+        // On < 64 GiB Macs (e.g. 36 GiB M3 Pro), 35B keeps default 1024.
+        {
+            let _host = memory::scoped_test_host(memory::HostMemory {
+                physical: 36 * GIB,
+                free: 20 * GIB,
+                ..Default::default()
+            });
+            let _ignore = memory::scoped_ignore_other_apps_host_memory(true);
+            assert_eq!(mlx_core::models::qwen4_exp::prefill_chunk_for(&c35b), 1024);
+        }
+        // On >= 64 GiB macOS Metal, 35B upgrades to 4096 even when other apps
+        // leave low `host.available()`.
+        if mlx_core::accelerator::host_has_metal() && !mlx_core::accelerator::cuda_ops_available() {
+            let _host = memory::scoped_test_host(memory::HostMemory {
+                physical: 64 * GIB,
+                free: 512 * MIB,
+                anonymous: 40 * GIB,
+                ..Default::default()
+            });
+            let _ignore = memory::scoped_ignore_other_apps_host_memory(true);
+            assert_eq!(mlx_core::models::qwen4_exp::prefill_chunk_for(&c35b), 4096);
+        }
         // Verify `Decoder::prefill_rows_at` does NOT clamp `4096` back down to `1024`
         // when `host_prefill_scratch` is `None`, and halves cleanly when set.
         let (mut decoder, _) = super::super::tests::tiny_decoder();
@@ -1918,4 +1940,462 @@ fn vision_reserve_includes_feature_cache_budget_when_vision_present() {
         expected_cache_budget,
         "feature cache reserve must reduce partial-store capacity by exactly 160 MiB"
     );
+}
+
+fn qwen4_35b_ud_q4_k_xl_config() -> Config {
+    let mut c = compact_35b_config();
+    c.kv_format = KvFormat::Int8;
+    c.activation_bf16 = true;
+    c.ple_layer_ids = vec![1];
+    c
+}
+
+/// Real `Qwen4-35B-A3B UD-Q4_K_XL` inventory on macOS:
+/// - Shard 1 hot weights = `22.99 GiB` (`3.29 GiB` fixed including resident
+///   `IQ4_NL` `token_embd` + `19.70 GiB` routed experts across 40 layers x 256 experts)
+/// - Inline `blk.40` MTP expert banks = `540 MiB` when enabled
+/// - `mmproj-BF16` vision weights = `0.96 GiB`
+/// - Inline `PlePool` + resident `token_embd` row cache = exact `DirectFill`
+///   staging ring (`2 * (64 MiB + 16 KiB)`).
+fn qwen4_35b_ud_q4_k_xl_inventory(c: &Config, with_inline_mtp: bool) -> LoadInventory {
+    const ROUTED_BYTES: u64 = 21_152_715_571; // 19.70 GiB
+    const FIXED_BYTES: u64 = 3_532_610_601; // 3.29 GiB (total hot = 22.99 GiB)
+    const INLINE_MTP_BANKS: u64 = 540 * MIB;
+    const MMPROJ_BF16: u64 = 898_000_000; // ~0.836 GiB weights (+ 128 MiB cache = 0.96 GiB vision reserve)
+    let largest = ROUTED_BYTES / 40;
+    let minimum = 8 * (ROUTED_BYTES + largest) / 256;
+    let staging =
+        mlx_core::models::qwen4_exp::weights::expert_slots::direct_staging_reserve_bytes();
+    LoadInventory {
+        store_fixed_bytes: FIXED_BYTES + if with_inline_mtp { INLINE_MTP_BANKS } else { 0 },
+        vision_bytes: MMPROJ_BF16,
+        experts: StreamedPart {
+            all: ROUTED_BYTES,
+            minimum,
+        },
+        rows: row_cache_share_with_options(c, staging, true, true),
+    }
+}
+
+/// 36 GiB M3 Pro (`ws = 28.125 GiB`, `17.71 GiB` other apps open) with real
+/// `Qwen4-35B-A3B UD-Q4_K_XL` + `mmproj-BF16` + `qwen4-35b-a3b-dflash2`:
+/// must achieve `store.whole == true`, `256/256` direct residency, DFlash2
+/// attached, `ctxWindow >= 90_000`, and `direct_gate` passing despite
+/// `17.71 GiB` of other apps' non-reclaimable RAM.
+#[test]
+fn m3_pro_36gb_qwen4_35b_with_mmproj_and_dflash2_admits_direct_and_90k_plus_context() {
+    if !mlx_core::accelerator::host_has_metal() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    const M3_PRO_36G_WS: u64 = 30_198_988_800; // 28.125 GiB
+    let m3_pro_host = memory::HostMemory {
+        physical: 36 * GIB,
+        free: 4 * GIB,
+        file: 2 * GIB,
+        anonymous: 12_000_000_000,
+        purgeable: 0,
+        wired: 5_000_000_000,
+        compressor: 2_015_000_000, // total non_reclaimable ~= 17.71 GiB
+        ..Default::default()
+    };
+    let _host = memory::scoped_test_host(m3_pro_host);
+    let _ignore = memory::scoped_ignore_other_apps_host_memory(true);
+
+    let c = qwen4_35b_ud_q4_k_xl_config();
+    let base_inv = qwen4_35b_ud_q4_k_xl_inventory(&c, true);
+    let cand_inv = qwen4_35b_ud_q4_k_xl_inventory(&c, false);
+    let expected_staging =
+        mlx_core::models::qwen4_exp::weights::expert_slots::direct_staging_reserve_bytes();
+    assert_eq!(
+        cand_inv.rows,
+        StreamedPart {
+            all: expected_staging,
+            minimum: expected_staging
+        }
+    );
+    assert_eq!(host_margin(), mlx_core::engine::memory_plan::Margin::Ledger);
+
+    // Price DFlash2 at actual Q4/g64 resident bytes (~389.96 MiB).
+    let dir = std::env::temp_dir().join(format!("mlx-qwen4-35b-36g-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let draft_cfg = qwen4_35b_draft_config();
+    let fake_file = std::fs::File::create(dir.join("model.safetensors")).unwrap();
+    fake_file.set_len(800 * MIB).unwrap();
+    let resident_draft =
+        mlx_core::models::qwen3_5::dflash2::dflash2_resident_bytes(&dir, &draft_cfg)
+            .expect("dflash2_resident_bytes");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(
+        (385 * MIB..=395 * MIB).contains(&resident_draft),
+        "35B DFlash2 Q4/g64 resident bytes expected ~390 MiB, got {:.2} MiB",
+        resident_draft as f64 / MIB as f64
+    );
+
+    memory::with_tiled_metal_prefill_scratch(true, || {
+        let draft_price = DraftPrice::of(&c, &draft_cfg, resident_draft);
+        let live_36g = LiveMemory {
+            working_set_bytes: M3_PRO_36G_WS,
+            active_bytes: 0,
+            registered_pool_bytes: 0,
+        };
+        let margin = host_margin();
+
+        // Auto-draft residency check admits DFlash2 despite 17.71 GiB other apps.
+        check_auto_draft_residency(
+            "Qwen4Exp",
+            &c,
+            &base_inv,
+            &cand_inv,
+            live_36g,
+            None,
+            None,
+            true,
+            true,
+            draft_price,
+            margin,
+            Some(&m3_pro_host),
+        )
+        .expect("36 GiB M3 Pro must admit auto-DFlash2 despite 17.71 GiB other apps");
+
+        // Store plan achieves whole-store 256/256 residency.
+        let cand_live = LiveMemory {
+            active_bytes: draft_price.weights,
+            ..live_36g
+        };
+        let decision = plan_store_with_margin(
+            "Qwen4Exp",
+            &c,
+            &cand_inv,
+            cand_live,
+            None,
+            None,
+            false,
+            true,
+            draft_price,
+            margin,
+        )
+        .expect("36 GiB M3 Pro store plan with DFlash2 must succeed");
+        assert!(decision.store.whole, "36 GiB M3 Pro must get whole store");
+        assert_eq!(decision.store.expert_cap_bytes, cand_inv.experts.all);
+
+        // `direct_gate` admits 256/256 direct banks while still recording other apps' telemetry.
+        let anon_need = cand_inv
+            .store_fixed_bytes
+            .saturating_add(decision.store.row_cache_bytes)
+            .saturating_add(decision.allowance)
+            .saturating_add(state_staging(&c, false, true))
+            .saturating_add(draft_price.weights);
+        let mut plan = memory::Plan {
+            budget: 0,
+            hot_bytes: cand_inv.store_fixed_bytes + cand_inv.experts.all,
+            available_bytes: Some(m3_pro_host.available()),
+            physical_bytes: Some(m3_pro_host.physical),
+            resident_bank_bytes: Default::default(),
+            partial_expert_slots: 0,
+            direct: false,
+            partial_direct_gate: false,
+            direct_bytes: 0,
+            direct_layers: 0,
+            bank_budget: 0,
+            live_non_reclaimable: 0,
+            host: None,
+            anonymous_need: anon_need,
+            self_mlx_bytes: 0,
+        };
+        memory::direct_gate(&mut plan, anon_need, cand_inv.experts.all)
+            .expect("macOS Metal direct_gate must ignore other apps' 17.71 GiB");
+        assert_eq!(plan.live_non_reclaimable, m3_pro_host.non_reclaimable());
+        assert_eq!(
+            plan.bank_budget,
+            m3_pro_host
+                .physical
+                .saturating_sub(memory::DIRECT_MARGIN)
+                .saturating_sub(anon_need)
+        );
+
+        // Served context window reaches >= 90K (no longer stuck at 64K).
+        let est = estimate_with_margin(
+            "Qwen4Exp",
+            &c,
+            &cand_inv,
+            live_36g,
+            None,
+            None,
+            false,
+            true,
+            draft_price,
+            margin,
+        )
+        .expect("36 GiB M3 Pro estimate with DFlash2 must succeed");
+        assert!(
+            est.window_tokens >= 90_000,
+            "36 GiB M3 Pro + DFlash2 expected ctxWindow >= 90_000, got {}",
+            est.window_tokens
+        );
+    });
+}
+
+/// 36 GiB M3 Pro target-only (no DFlash2): inline `blk.40` MTP is soft-skipped
+/// so the store achieves `store.whole == true` (`256/256` direct residency) and
+/// `ctxWindow >= 130_000`, while a 64 GiB Mac keeps inline MTP enabled and
+/// explicit `auxiliaryModelPath` (`is_inline_mtp = false`) is never soft-skipped.
+#[test]
+fn m3_pro_36gb_qwen4_35b_target_only_soft_skips_inline_mtp_for_direct_and_130k_plus_context() {
+    if !mlx_core::accelerator::host_has_metal() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    const M3_PRO_36G_WS: u64 = 30_198_988_800; // 28.125 GiB
+    let _host = memory::scoped_test_host(memory::HostMemory {
+        physical: 36 * GIB,
+        free: 4 * GIB,
+        ..Default::default()
+    });
+    let _ignore = memory::scoped_ignore_other_apps_host_memory(true);
+
+    let c = qwen4_35b_ud_q4_k_xl_config();
+    let base_inv = qwen4_35b_ud_q4_k_xl_inventory(&c, true);
+    let cand_inv = qwen4_35b_ud_q4_k_xl_inventory(&c, false);
+    let live_36g = LiveMemory {
+        working_set_bytes: M3_PRO_36G_WS,
+        active_bytes: 0,
+        registered_pool_bytes: 0,
+    };
+    let margin = host_margin();
+
+    memory::with_tiled_metal_prefill_scratch(true, || {
+        // Keeping inline blk.40 MTP on 36 GiB forces partial slots (!store.whole).
+        let with_mtp = plan_store_with_margin(
+            "Qwen4Exp",
+            &c,
+            &base_inv,
+            live_36g,
+            None,
+            None,
+            true,
+            true,
+            DraftPrice::default(),
+            margin,
+        );
+        assert!(
+            with_mtp.is_err() || !with_mtp.as_ref().unwrap().store.whole,
+            "keeping inline blk.40 MTP on 36 GiB should not fit whole store"
+        );
+
+        // Policy soft-skips inline MTP -> whole store 256/256 and >= 130K context.
+        let (decision, effective_has_mtp) = plan_store_with_inline_mtp_policy(
+            "Qwen4Exp",
+            &c,
+            &base_inv,
+            &cand_inv,
+            live_36g,
+            None,
+            None,
+            true,
+            true,
+            true,
+            DraftPrice::default(),
+            margin,
+        )
+        .expect("36 GiB target-only policy plan must succeed");
+        assert!(
+            !effective_has_mtp,
+            "inline blk.40 MTP must be soft-skipped on 36 GiB"
+        );
+        assert!(
+            decision.store.whole,
+            "36 GiB target-only must achieve whole store"
+        );
+        assert_eq!(decision.store.expert_cap_bytes, cand_inv.experts.all);
+
+        let est = estimate_with_margin(
+            "Qwen4Exp",
+            &c,
+            &cand_inv,
+            live_36g,
+            None,
+            None,
+            false,
+            true,
+            DraftPrice::default(),
+            margin,
+        )
+        .expect("36 GiB target-only estimate must succeed");
+        assert!(
+            est.window_tokens >= 130_000,
+            "36 GiB target-only expected ctxWindow >= 130_000, got {}",
+            est.window_tokens
+        );
+
+        // Explicit `auxiliaryModelPath` (`is_inline_mtp = false`) is never soft-skipped.
+        if let Ok((explicit_dec, explicit_mtp)) = plan_store_with_inline_mtp_policy(
+            "Qwen4Exp",
+            &c,
+            &base_inv,
+            &cand_inv,
+            live_36g,
+            None,
+            None,
+            true,
+            false,
+            true,
+            DraftPrice::default(),
+            margin,
+        ) {
+            assert!(
+                explicit_mtp,
+                "explicit auxiliary MTP must not be soft-skipped"
+            );
+            assert!(!explicit_dec.store.whole);
+        }
+
+        // On a 64 GiB Mac (`ws = 48 GiB`), inline MTP fits whole store and stays enabled.
+        let live_64g = LiveMemory {
+            working_set_bytes: 48 * GIB,
+            active_bytes: 0,
+            registered_pool_bytes: 0,
+        };
+        let (dec_64g, mtp_64g) = plan_store_with_inline_mtp_policy(
+            "Qwen4Exp",
+            &c,
+            &base_inv,
+            &cand_inv,
+            live_64g,
+            None,
+            None,
+            true,
+            true,
+            true,
+            DraftPrice::default(),
+            margin,
+        )
+        .expect("64 GiB plan with inline MTP must succeed");
+        assert!(mtp_64g, "64 GiB Mac must keep inline MTP enabled");
+        assert!(dec_64g.store.whole);
+    });
+}
+
+/// 32 GiB Mac (`ws = 24.0 GiB`): inline `blk.40` MTP is soft-skipped and
+/// partial expert slots jump to `>= 195 / 256` (up from ~62 with inline MTP).
+#[test]
+fn mac_32gb_qwen4_35b_soft_skips_inline_mtp_and_reaches_195_plus_partial_slots() {
+    if !mlx_core::accelerator::host_has_metal() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    const MAC_32G_WS: u64 = 24 * GIB;
+    let _host = memory::scoped_test_host(memory::HostMemory {
+        physical: 32 * GIB,
+        free: 4 * GIB,
+        ..Default::default()
+    });
+    let _ignore = memory::scoped_ignore_other_apps_host_memory(true);
+
+    let c = qwen4_35b_ud_q4_k_xl_config();
+    let base_inv = qwen4_35b_ud_q4_k_xl_inventory(&c, true);
+    let cand_inv = qwen4_35b_ud_q4_k_xl_inventory(&c, false);
+    let live_32g = LiveMemory {
+        working_set_bytes: MAC_32G_WS,
+        active_bytes: 0,
+        registered_pool_bytes: 0,
+    };
+    let margin = host_margin();
+
+    memory::with_tiled_metal_prefill_scratch(true, || {
+        let (decision, effective_has_mtp) = plan_store_with_inline_mtp_policy(
+            "Qwen4Exp",
+            &c,
+            &base_inv,
+            &cand_inv,
+            live_32g,
+            None,
+            None,
+            true,
+            true,
+            true,
+            DraftPrice::default(),
+            margin,
+        )
+        .expect("32 GiB Mac plan must succeed after soft-skipping inline MTP");
+        assert!(!effective_has_mtp, "32 GiB Mac must soft-skip inline MTP");
+        assert!(!decision.store.whole);
+        let largest_layer = cand_inv.experts.all / 40;
+        let slots = decision.store.expert_cap_bytes * 256 / (cand_inv.experts.all + largest_layer);
+        assert!(
+            slots >= 195,
+            "32 GiB Mac expected >= 195 / 256 partial slots, got {slots} (cap {:.2} GiB)",
+            decision.store.expert_cap_bytes as f64 / GIB as f64
+        );
+    });
+}
+
+/// `dflash2_resident_bytes` computes post-Q4/g64 resident weight bytes
+/// matching `load_dflash2` (~390 MiB on Qwen4-35B-A3B draft) and clamps safely
+/// to `file_bytes` on tiny dummy test files.
+#[test]
+fn dflash2_resident_bytes_matches_35b_geometry_and_handles_dummy_files() {
+    use mlx_core::models::qwen3_5::dflash2::{
+        dflash2_resident_bytes, load_dflash2, write_test_checkpoint,
+    };
+
+    // 1. Real Qwen4-35B-A3B DFlash2 geometry (~389.96 MiB tiled / ~387.15 MiB untiled).
+    let dir_35b =
+        std::env::temp_dir().join(format!("mlx-dflash2-res-35b-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir_35b).unwrap();
+    let cfg_35b = qwen4_35b_draft_config();
+    let f = std::fs::File::create(dir_35b.join("model.safetensors")).unwrap();
+    f.set_len(800 * MIB).unwrap();
+    let est_35b = dflash2_resident_bytes(&dir_35b, &cfg_35b).unwrap();
+    let expected_merged = mlx_core::models::quant_dispatch::kquant_tiled_enabled()
+        || mlx_core::accelerator::cuda_ops_available();
+    let expected_35b = if expected_merged {
+        408_902_144u64 // 389.96 MiB
+    } else {
+        405_953_024u64 // 387.15 MiB
+    };
+    assert_eq!(est_35b, expected_35b);
+
+    // 2. Tiny dummy file ("x") clamps safely to 1 byte without failing.
+    std::fs::write(dir_35b.join("model.safetensors"), "x").unwrap();
+    assert_eq!(dflash2_resident_bytes(&dir_35b, &cfg_35b).unwrap(), 1);
+    std::fs::remove_dir_all(&dir_35b).unwrap();
+
+    // 3. Real loaded tiny DFlash2 checkpoint matches `load_dflash2` resident bytes
+    //    within the optional `mask_embedding` row (`hidden_size * 2`).
+    let dir_real =
+        std::env::temp_dir().join(format!("mlx-dflash2-res-real-{}", uuid::Uuid::new_v4()));
+    let json = serde_json::json!({
+        "architectures": ["DFlash2DraftModel"],
+        "dflash_config": {
+            "block_size": 8,
+            "conv_group_size": 16,
+            "conv_kernel_size": 2,
+            "mask_token_id": 0,
+            "selector_rank": 64,
+            "selector_top_k": 4,
+            "target_layer_ids": [0]
+        },
+        "head_dim": 64,
+        "hidden_size": 256,
+        "intermediate_size": 256,
+        "is_causal": false,
+        "layer_types": ["sliding_attention"],
+        "max_position_embeddings": 1024,
+        "num_attention_heads": 4,
+        "num_hidden_layers": 1,
+        "num_key_value_heads": 1,
+        "num_target_layers": 1,
+        "rms_norm_eps": 1e-6,
+        "rope_parameters": {"rope_theta": 10_000, "rope_type": "default"},
+        "sliding_window": 16,
+        "vocab_size": 256
+    });
+    write_test_checkpoint(&dir_real, &json).unwrap();
+    let parsed = read_dflash2_config(&dir_real).unwrap();
+    let est_real = dflash2_resident_bytes(&dir_real, &parsed).unwrap();
+    let (_model, loaded_bytes) = load_dflash2(&dir_real).unwrap();
+    let mask_allowance = (parsed.hidden_size * 2) as u64;
+    assert!(
+        (loaded_bytes..=loaded_bytes + mask_allowance).contains(&est_real),
+        "dflash2_resident_bytes ({est_real}) must match load_dflash2 ({loaded_bytes}) within mask_embedding ({mask_allowance})"
+    );
+    std::fs::remove_dir_all(&dir_real).unwrap();
 }

@@ -116,17 +116,19 @@ fn tiled64_repack_concat_slice_and_all_m_regimes_parity() {
             GgufTensorType::Q8_0,
         )
     };
-    assert!(
+    assert_eq!(
         mlx_core::models::qwen4_exp::weights::residency::is_tiled64_repack_candidate(
             "blk.0.attn_q.weight",
             &q8_desc(2560, 2560),
-        )
+        ),
+        mlx_core::models::qwen4_exp::weights::residency::dense_tiled64_enabled()
     );
-    assert!(
+    assert_eq!(
         mlx_core::models::qwen4_exp::weights::residency::is_tiled64_repack_candidate(
             "blk.1.ple_key.weight",
             &q8_desc(10240, 2560),
-        )
+        ),
+        mlx_core::models::qwen4_exp::weights::residency::dense_tiled64_enabled()
     );
     assert!(
         !mlx_core::models::qwen4_exp::weights::residency::is_tiled64_repack_candidate(

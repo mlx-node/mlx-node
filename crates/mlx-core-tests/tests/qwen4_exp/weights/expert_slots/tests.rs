@@ -1118,3 +1118,265 @@ fn slot_replacement_completes_all_lazy_readers_and_retains_warm_codes() {
         "bad ids must fail before reading weights"
     );
 }
+
+/// Regression (Codex Round 3 Finding 2): when both inline Unix PLE
+/// (`per_layer_token_embd.weight` IQ4_NL) and quantized `token_embd.weight`
+/// (IQ4_NL <= 1 GiB) are present, `load_inventory`, `auxiliary_cache_allowance`,
+/// `expert_slot_capacity`, `new_expert_slots`, and `FILL_RING` must all agree
+/// on `direct_staging_reserve_bytes()` (128 MiB + 32 KiB) and fixed resident
+/// `token_embd` bytes so a streamed store at the exact planned minimum keeps
+/// `capacity == top` instead of collapsing to `0`.
+#[test]
+fn inline_ple_and_resident_token_embd_minimum_plan_keeps_expert_slot_capacity() {
+    assert!(
+        (FILL_RING as u64) * (FILL_BATCH_BYTES as u64 + mlx_core::utils::gguf_read::ALIGN)
+            <= direct_staging_reserve_bytes(),
+        "partial slot-fill ring must stay within direct_staging_reserve_bytes()"
+    );
+    if !direct_residency_available() {
+        return;
+    }
+
+    let mut c = mlx_core::models::qwen4_exp::memory::flash_next_config();
+    c.num_hidden_layers = 40;
+    c.num_experts = 256;
+    c.num_experts_per_tok = 8;
+    c.vocab_size = 248_320;
+    c.hidden_size = 2048;
+
+    let mut store = Store::open_descriptors(&mlx_core_tests::fixture("qwen4-exp/bf16")).unwrap();
+    store.tensors.clear();
+    store.gguf = true;
+    store.metadata.insert(
+        "qwen4exp.expert_count".into(),
+        GgufMetaValue::Uint32(c.num_experts as u32),
+    );
+    store.metadata.insert(
+        "qwen4exp.expert_used_count".into(),
+        GgufMetaValue::Uint32(c.num_experts_per_tok as u32),
+    );
+
+    // 40 routed expert layers (Qwen4-35B-A3B geometry) + a fixed projection bank.
+    let mut layers = Vec::with_capacity(c.num_hidden_layers);
+    for layer in 0..c.num_hidden_layers {
+        let mut layer_bytes = 0u64;
+        for part in ["gate", "up", "down"] {
+            let t = Tensor::gguf_descriptor(
+                if part == "down" {
+                    vec![c.num_experts, c.hidden_size, 512]
+                } else {
+                    vec![c.num_experts, 512, c.hidden_size]
+                },
+                if part == "down" {
+                    GgufTensorType::Q5_1
+                } else {
+                    GgufTensorType::Q4K
+                },
+            );
+            layer_bytes += t.runtime_bytes().unwrap();
+            store
+                .tensors
+                .insert(format!("blk.{layer}.ffn_{part}_exps.weight"), t);
+        }
+        layers.push(layer_bytes);
+    }
+    store.tensors.insert(
+        "blk.0.attn_qkv.weight".into(),
+        Tensor::gguf_descriptor(vec![4096, c.hidden_size], GgufTensorType::Q8_0),
+    );
+
+    // Inline PLE (`per_layer_token_embd.weight` IQ4_NL with non-empty path).
+    let ple_rows = 1024usize;
+    let ple_width = 128usize;
+    let ple_bytes = (ple_rows * (ple_width / 32) * 18) as u64;
+    store.tensors.insert(
+        "per_layer_token_embd.weight".into(),
+        Tensor::gguf_descriptor_with_path(
+            PathBuf::from("/fake/model.gguf"),
+            vec![ple_rows, ple_width],
+            GgufTensorType::IQ4NL,
+            ple_bytes,
+        ),
+    );
+
+    // Check both realistic 288 MiB `token_embd.weight` and a small quantized one
+    // so both `fixed` accounting and `384 MiB -> 128 MiB + 32 KiB` staging are exercised.
+    for token_shape in [vec![248_320usize, 2048], vec![1024usize, 128]] {
+        store.tensors.insert(
+            "token_embd.weight".into(),
+            Tensor::gguf_descriptor(token_shape.clone(), GgufTensorType::IQ4NL),
+        );
+        // `Store::open` sets `plan.hot_bytes = hot_bytes()`, which excludes
+        // `token_embd.weight` and `per_layer_token_embd.weight`.
+        store.plan.hot_bytes = store.hot_bytes().unwrap();
+        store.slot_bank_budget = None;
+        store.slot_capacity = None;
+
+        let inv = store.load_inventory(&c, false).unwrap();
+        let expected_staging = store.read_staging_bytes().unwrap();
+        #[cfg(unix)]
+        {
+            assert!(store.ple_served_inline());
+            assert!(store.resident_token_embd_bytes().unwrap() > 0);
+            assert_eq!(expected_staging, direct_staging_reserve_bytes());
+            assert_eq!(inv.rows.minimum, direct_staging_reserve_bytes());
+            assert_eq!(inv.rows.all, direct_staging_reserve_bytes());
+        }
+
+        store.set_store_plan(
+            mlx_core::engine::memory_plan::StorePlan {
+                whole: false,
+                expert_cap_bytes: inv.experts.minimum,
+                row_cache_bytes: inv.rows.minimum,
+            },
+            inv.store_fixed_bytes,
+        );
+        assert_eq!(
+            store.auxiliary_cache_allowance().unwrap(),
+            expected_staging,
+            "auxiliary floor must match read_staging_bytes() for token_shape={token_shape:?}"
+        );
+
+        let capacity = store
+            .expert_slot_capacity(c.num_experts, c.num_experts_per_tok)
+            .unwrap();
+        assert_eq!(
+            capacity, c.num_experts_per_tok,
+            "exact minimum plan must keep capacity == top (not 0) for token_shape={token_shape:?}"
+        );
+
+        // Streamed `select_direct_residency_with` path: `slot_bank_budget` is
+        // set from `slot_bank_budget_for(inv.experts.minimum, routed, largest)`.
+        let routed = store.slot_routed_bytes().unwrap();
+        let largest = store.largest_routed_layer_bytes().unwrap();
+        store.slot_bank_budget = Some(slot_bank_budget_for(inv.experts.minimum, routed, largest));
+        store.slot_capacity = None;
+        let gated_capacity = store
+            .expert_slot_capacity(c.num_experts, c.num_experts_per_tok)
+            .unwrap();
+        assert_eq!(
+            gated_capacity, c.num_experts_per_tok,
+            "gated minimum plan must keep capacity == top for token_shape={token_shape:?}"
+        );
+
+        // Simulate `prepare_hot` pinning fixed banks + `token_embd.weight`, then
+        // every layer calling `new_expert_slots`'s staging eviction check.
+        let staging = store.import_staging_bytes().unwrap();
+        store.bank_bytes = inv.store_fixed_bytes;
+        store.cache_bytes = inv.store_fixed_bytes;
+        store.slot_bytes = 0;
+        for &layer in &layers {
+            let bytes = layer * gated_capacity as u64 / c.num_experts as u64;
+            store
+                .evict_to(store.cache_limit.saturating_sub(bytes + staging))
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "last-layer staging overrun at exact minimum (token_shape={token_shape:?}): {e}"
+                    )
+                });
+            store.slot_bytes += bytes;
+            store.cache_bytes += bytes;
+        }
+        assert!(store.cache_bytes + staging <= store.cache_limit);
+    }
+    assert_eq!(store.bytes_read, 0);
+}
+
+/// Regression (Codex Round 4 Finding 1): when a store with inline Unix PLE
+/// (`per_layer_token_embd.weight` IQ4_NL) and resident quantized
+/// `token_embd.weight` is fully pinned at its exact planned cap
+/// (`pinned_bytes + direct_staging_reserve_bytes()`), a lazy vision load
+/// (`visual.*` via `read_uncached` -> `import_bounded_with`) must use
+/// `import_staging_bytes()` (`128 MiB + 32 KiB`) instead of the legacy
+/// `MAX_READ_BYTES * 3` (`192 MiB`) eviction target, while still rejecting
+/// when `cache_limit` is even 1 byte below the exact reserve.
+#[test]
+fn lazy_vision_read_uncached_succeeds_at_exact_inline_ple_direct_cap() {
+    let fixture = mlx_core_tests::fixture("qwen4-exp/bf16/model.gguf");
+    let mut store = Store::open_descriptors(&fixture).unwrap();
+    let visual = store
+        .tensors
+        .values()
+        .find(|t| t.shape.len() == 2 && t.rows().is_ok_and(|r| r > 0) && t.bytes > 0)
+        .cloned()
+        .expect("fixture GGUF must contain a non-empty 2D tensor");
+    let rows = visual.rows().unwrap();
+    let width = visual.width().unwrap();
+
+    store.tensors.clear();
+    store
+        .tensors
+        .insert("visual.patch_embed.proj.weight".into(), visual);
+
+    // Inline PLE (`per_layer_token_embd.weight` IQ4_NL) + resident quantized
+    // `token_embd.weight` (<= 1 GiB).
+    let ple_rows = 1024usize;
+    let ple_width = 128usize;
+    let ple_bytes = (ple_rows * (ple_width / 32) * 18) as u64;
+    store.tensors.insert(
+        "per_layer_token_embd.weight".into(),
+        Tensor::gguf_descriptor_with_path(
+            fixture.clone(),
+            vec![ple_rows, ple_width],
+            GgufTensorType::IQ4NL,
+            ple_bytes,
+        ),
+    );
+    store.tensors.insert(
+        "token_embd.weight".into(),
+        Tensor::gguf_descriptor(vec![1024usize, 128], GgufTensorType::IQ4NL),
+    );
+
+    let staging = store.import_staging_bytes().unwrap();
+    #[cfg(unix)]
+    {
+        assert!(store.ple_served_inline());
+        assert!(store.resident_token_embd_bytes().unwrap() > 0);
+        assert_eq!(staging, direct_staging_reserve_bytes());
+        assert!(staging < MAX_READ_BYTES * 3);
+    }
+
+    // Pin the store at its exact planned cap: `non_evictable == cache_limit - staging`,
+    // which on Unix is ~64 MiB above `cache_limit - MAX_READ_BYTES * 3`.
+    let pinned_bytes = 1u64 << 30;
+    store.cache_limit = pinned_bytes + staging;
+    store.bank_bytes = pinned_bytes / 2;
+    store.slot_bytes = pinned_bytes - store.bank_bytes;
+    store.cache_bytes = pinned_bytes;
+    #[cfg(unix)]
+    assert!(
+        pinned_bytes > store.cache_limit.saturating_sub(MAX_READ_BYTES * 3),
+        "pinned bytes must exceed the legacy 192 MiB eviction target"
+    );
+
+    let weight = store
+        .read_uncached("visual.patch_embed.proj.weight", 0, rows)
+        .expect("lazy visual.* read_uncached must succeed at exact planned cap");
+    let dense = weight.dense().unwrap();
+    assert_eq!(*dense.shape().unwrap(), [rows as i64, width as i64]);
+    assert!(store.bytes_read > 0);
+    assert_eq!(store.cache_bytes, pinned_bytes);
+
+    // 1 byte below the exact planned cap must still be rejected by `evict_to`.
+    store.cache_limit = pinned_bytes + staging - 1;
+    let err = match store.read_uncached("visual.patch_embed.proj.weight", 0, rows) {
+        Ok(_) => panic!("cache_limit 1 byte below staging reserve must fail"),
+        Err(err) => err,
+    };
+    assert!(
+        err.reason
+            .contains("Protected Qwen4 weights leave insufficient staging space"),
+        "unexpected error: {err}"
+    );
+
+    // Legacy decoded-row store (no inline PLE) keeps the 192 MiB reserve.
+    store.tensors.remove("per_layer_token_embd.weight");
+    assert_eq!(store.import_staging_bytes().unwrap(), MAX_READ_BYTES * 3);
+    store.cache_limit = pinned_bytes + direct_staging_reserve_bytes();
+    assert!(
+        store
+            .read_uncached("visual.patch_embed.proj.weight", 0, rows)
+            .is_err(),
+        "legacy decoded-row store must still require MAX_READ_BYTES * 3 staging"
+    );
+}

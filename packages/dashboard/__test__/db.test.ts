@@ -185,7 +185,7 @@ describe('dashboard db', () => {
   // version ahead) is as unusable as an older one — an exact-match check must
   // reject it and rebuild, not open it blind.
   it('stores the measured prefill window and rebuilds an index stamped 9', () => {
-    expect(SCHEMA_VERSION).toBe(16);
+    expect(SCHEMA_VERSION).toBe(17);
     const d = mkdtempSync(join(tmpdir(), 'dash-prefill-'));
     const file = join(d, 'index.db');
     const seed = openDashboardDb(file);
@@ -571,7 +571,7 @@ describe('dashboard db', () => {
     // live schema via `fixtureTable`, so a new column lands in all of them at
     // once and each keeps exactly the one gap `expectFixtureGaps` pins.
     const uv = first.sqlite.prepare('PRAGMA user_version').get() as { user_version: number };
-    expect(uv.user_version).toBe(16);
+    expect(uv.user_version).toBe(17);
     first.close();
 
     // Reopening the rebuilt file validates in place: no second quarantine.
@@ -821,6 +821,94 @@ describe('dashboard db', () => {
     writeFileSync(blocker, 'x');
     // Parent path is a file → SQLite cannot open the db (ENOTDIR), a non-corruption error.
     expect(() => openDashboardDb(join(blocker, 'index.db'))).toThrow();
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  it('rebuilds a version 16 index with residency columns on traces and runtime_loads', () => {
+    const d = mkdtempSync(join(tmpdir(), 'dash-v16-'));
+    const file = join(d, 'index.db');
+    const raw = new DatabaseSync(file);
+    raw.exec(
+      fixtureSchema([], {
+        traces: ['expert_residency', 'expert_slots', 'residency_deltas'],
+        runtime_loads: [
+          'residency',
+          'expert_slots',
+          'expert_count',
+          'bank_budget_bytes',
+          'live_non_reclaimable_bytes',
+          'host_wired_bytes',
+          'host_compressor_bytes',
+          'host_anonymous_bytes',
+          'host_purgeable_bytes',
+          'anonymous_need_bytes',
+          'self_mlx_bytes',
+          'warmup_ms',
+          'warmup_steps',
+          'warmup_skipped',
+          'warmup_reset',
+          'warmup_pipelines',
+          'warmup_compile_ms',
+          'warmup_peak_bytes',
+        ],
+      }),
+    );
+    raw.exec('PRAGMA user_version = 16;');
+    raw.close();
+
+    const dash = openDashboardDb(file);
+    expect(readdirSync(d).filter((n) => n.startsWith('index.db.corrupt-'))).toHaveLength(1);
+    dash.db
+      .insert(traces)
+      .values(
+        traceRow('t-res', {
+          expertResidency: 'host-gate',
+          expertSlots: 128,
+          residencyDeltas: JSON.stringify({ slotMisses: 12, fillMicros: 4500 }),
+        }),
+      )
+      .run();
+    dash.db
+      .insert(runtimeLoads)
+      .values({
+        procKey: '1-2',
+        ts: 10,
+        model: 'Qwen4-35B-A3B',
+        residency: 'host-gate',
+        expertSlots: 128,
+        expertCount: 256,
+        bankBudgetBytes: 12_000_000_000,
+        liveNonReclaimableBytes: 18_000_000_000,
+        hostWiredBytes: 8_000_000_000,
+        hostCompressorBytes: 2_000_000_000,
+        hostAnonymousBytes: 9_000_000_000,
+        hostPurgeableBytes: 1_000_000_000,
+        anonymousNeedBytes: 6_000_000_000,
+        selfMlxBytes: 4_000_000_000,
+        warmupMs: 1250.5,
+        warmupSteps: 4,
+        warmupSkipped: 1,
+        warmupReset: 0,
+        warmupPipelines: 32,
+        warmupCompileMs: 900.25,
+        warmupPeakBytes: 22_000_000_000,
+        sourceFile: 'f.jsonl',
+      })
+      .run();
+    expect(dash.db.select().from(traces).all()[0]).toMatchObject({
+      expertResidency: 'host-gate',
+      expertSlots: 128,
+      residencyDeltas: JSON.stringify({ slotMisses: 12, fillMicros: 4500 }),
+    });
+    expect(dash.db.select().from(runtimeLoads).all()[0]).toMatchObject({
+      residency: 'host-gate',
+      expertSlots: 128,
+      expertCount: 256,
+      bankBudgetBytes: 12_000_000_000,
+      warmupCompileMs: 900.25,
+      warmupPeakBytes: 22_000_000_000,
+    });
+    dash.close();
     rmSync(d, { recursive: true, force: true });
   });
 });

@@ -133,6 +133,84 @@ export function engineFacts(live: RuntimeLive, scrub: Scrub, now: number): Engin
             lastNativeErrorAgeMs: sup.lastNativeErrorAt === null ? null : Math.max(0, now - sup.lastNativeErrorAt),
             startFailure: sup.failureReason === null ? null : freeLine(sup.failureReason, scrub),
           },
+    processes: live.processes.map((proc) => ({
+      status: proc.status,
+      ageMs: proc.ageMs,
+      pid: proc.pid,
+      startedAt: proc.startedAt,
+      host: proc.host,
+      version: proc.version,
+      formFactor: proc.formFactor,
+      persistPagedCache: proc.persistPagedCache,
+      coldCapture: proc.coldCapture === null ? null : { blocks: proc.coldCapture.blocks, ms: proc.coldCapture.ms },
+      health: proc.health,
+      mem: {
+        active: proc.mem.active,
+        peak: proc.mem.peak,
+        cache: proc.mem.cache,
+        wiredLimit: proc.mem.wiredLimit,
+        rss: proc.mem.rss,
+      },
+      governor:
+        proc.governor === null
+          ? null
+          : {
+              pressure: proc.governor.pressure,
+              hostPressure: proc.governor.hostPressure,
+              growthAllowed: proc.governor.growthAllowed,
+              hostSpareBytes: proc.governor.hostSpareBytes,
+              hostSpareReserveBytes: proc.governor.hostSpareReserveBytes,
+              hostHeadroomBytes: proc.governor.hostHeadroomBytes,
+              publicationsRefused: proc.governor.publicationsRefused,
+              diskStatePublications: proc.governor.diskStatePublications,
+              deniedReservations: proc.governor.deniedReservations,
+              metalOutOfMemory: proc.governor.metalOutOfMemory,
+            },
+      rates: {
+        windowMs: proc.rates.windowMs,
+        outputTps: proc.rates.outputTps,
+        prefillTps: proc.rates.prefillTps,
+      },
+      counters: {
+        ok: proc.counters.ok,
+        error: proc.counters.error,
+        cancelled: proc.counters.cancelled,
+        outputTokens: proc.counters.outputTokens,
+        loads: proc.counters.loads,
+        rejected: proc.counters.rejected,
+      },
+      models: proc.models.map((m) => ({
+        name: m.name,
+        modelType: m.modelType,
+        ctxWindow: m.ctxWindow,
+        paged: m.paged,
+        maxConcurrent: m.maxConcurrent,
+        loadedAt: m.loadedAt,
+        loadMs: m.loadMs,
+        inFlight: m.inFlight,
+        queued: m.queued,
+        queueLimit: m.queueLimit,
+        pool:
+          m.pool === null
+            ? null
+            : {
+                at: m.pool.at,
+                blockCapacity: m.pool.blockCapacity,
+                allocatedBlocks: m.pool.allocatedBlocks,
+                freeBlocks: m.pool.freeBlocks,
+                reclaimableBlocks: m.pool.reclaimableBlocks,
+              },
+        experts:
+          m.experts === null
+            ? null
+            : {
+                inMemory: m.experts.inMemory,
+                total: m.experts.total,
+                streaming: m.experts.streaming,
+              },
+        images: m.images,
+      })),
+    })),
   };
 }
 

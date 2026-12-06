@@ -21,6 +21,7 @@ import {
   statJsonlEntries,
   type JsonlMark,
 } from './jsonl-tail.js';
+import { EXPERT_RESIDENCIES } from './traces.js';
 
 export interface RuntimeIngestResult {
   files: number;
@@ -42,6 +43,14 @@ type Bind = number | string | null;
 
 function num(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function nonNeg(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function nonNegInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
 function str(value: unknown): string | null {
@@ -154,8 +163,11 @@ function prepare(dash: DashboardDb): Statements {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ),
     load: sqlite.prepare(
-      `INSERT INTO runtime_loads (proc_key, ts, model, model_type, capability, ms, ok, source_file)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO runtime_loads (proc_key, ts, model, model_type, capability, ms, ok, residency, expert_slots,
+         expert_count, bank_budget_bytes, live_non_reclaimable_bytes, host_wired_bytes, host_compressor_bytes,
+         host_anonymous_bytes, host_purgeable_bytes, anonymous_need_bytes, self_mlx_bytes, warmup_ms, warmup_steps,
+         warmup_skipped, warmup_reset, warmup_pipelines, warmup_compile_ms, warmup_peak_bytes, source_file)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ),
     fileProcKeys: sqlite.prepare(
       `SELECT proc_key FROM runtime_samples WHERE source_file = ?1
@@ -252,6 +264,24 @@ function ingestRecord(st: Statements, rec: Rec, sourceFile: string): string | nu
         member(rec.capability, CAPABILITIES),
         num(rec.ms),
         flag(rec.ok),
+        member(rec.residency, EXPERT_RESIDENCIES),
+        nonNegInt(rec.expertSlots),
+        nonNegInt(rec.expertCount),
+        nonNeg(rec.bankBudgetBytes),
+        nonNeg(rec.liveNonReclaimableBytes),
+        nonNeg(rec.hostWiredBytes),
+        nonNeg(rec.hostCompressorBytes),
+        nonNeg(rec.hostAnonymousBytes),
+        nonNeg(rec.hostPurgeableBytes),
+        nonNeg(rec.anonymousNeedBytes),
+        nonNeg(rec.selfMlxBytes),
+        nonNeg(rec.warmupMs),
+        nonNegInt(rec.warmupSteps),
+        nonNegInt(rec.warmupSkipped),
+        nonNegInt(rec.warmupReset),
+        nonNegInt(rec.warmupPipelines),
+        nonNeg(rec.warmupCompileMs),
+        nonNegInt(rec.warmupPeakBytes),
         sourceFile,
       );
       return procKey;

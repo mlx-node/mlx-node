@@ -651,6 +651,1538 @@ describe('export routes', () => {
     ]);
   });
 
+  it('exports residency trace counters, live process snapshot (without turns/port), and session-scoped historical runtime records', async () => {
+    const rt = start(false);
+    const livePid = process.pid;
+    const otherPid = process.pid + 50000;
+    const now = Date.now();
+    const procStartedAt = T0 - 5000;
+    const otherSessionId = '01b30000-0000-7000-8000-000000009999';
+    const otherTraceId = 'trace-OTHER-SESSION-SECRET-ID';
+    const secretStateNamespace = 'ns-secret-dir-name';
+
+    // Replace traces with a PID-attributed MoE trace carrying residency & SSD-streaming counters + coldRoot.
+    write(
+      join(base, 'traces', '2027-01-15-1.jsonl'),
+      [
+        JSON.stringify({
+          v: 2,
+          traceId: 't-moe-1',
+          ts: T0 + 15,
+          pid: livePid,
+          model: 'Qwen4-35B-A3B',
+          modelType: 'qwen4_exp',
+          outcome: 'ok',
+          endpoint: 'messages',
+          stream: true,
+          dispatch: 'start',
+          finishReason: 'stop',
+          durationMs: 3200,
+          promptTokens: 1800,
+          outputTokens: 120,
+          clientSession: WORK_ID,
+          clientCall: 'turn',
+          clientTurn: 0,
+          coldRoot: join(home, '.cache', 'cold-secret'),
+          expertResidency: 'host-gate',
+          expertSlots: 112,
+          slotHits: 4096,
+          slotMisses: 128,
+          fillMicros: 45200,
+          prefillFillMicros: 91300,
+          routeReplays: 14,
+          hostTailLayers: 4,
+          statePublicationsRefused: 2,
+          mtpProposed: 60,
+          reasoningClose: 'model',
+          outputCap: 8192,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    // Seed historical runtime JSONL for BOTH the session's PID and an unrelated PID (must be excluded).
+    write(
+      join(base, 'runtime', `2027-01-15-${livePid}.jsonl`),
+      [
+        JSON.stringify({
+          v: 1,
+          k: 'proc',
+          ts: T0 - 4000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          host: 'desktop',
+          version: '0.0.30',
+          port: 54321,
+          chip: 'Apple M5 Max',
+          wiredLimitBytes: 100_000_000_000,
+          totalMemBytes: 128_000_000_000,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 - 3000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Qwen4-35B-A3B',
+          modelType: 'qwen4_exp',
+          capability: 'chat',
+          ms: 6123.5,
+          ok: true,
+          residency: 'host-gate',
+          expertSlots: 112,
+          expertCount: 256,
+          bankBudgetBytes: 15_000_000_000,
+          liveNonReclaimableBytes: 20_000_000_000,
+          hostWiredBytes: 10_000_000_000,
+          hostCompressorBytes: 2_500_000_000,
+          hostAnonymousBytes: 8_500_000_000,
+          hostPurgeableBytes: 1_000_000_000,
+          anonymousNeedBytes: 7_000_000_000,
+          selfMlxBytes: 3_500_000_000,
+          warmupMs: 1400.5,
+          warmupSteps: 5,
+          warmupSkipped: 0,
+          warmupReset: 0,
+          warmupPipelines: 36,
+          warmupCompileMs: 1100.25,
+          warmupPeakBytes: 25_000_000_000,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 100,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Qwen4-35B-A3B',
+          turns: 1,
+          blockCapacity: 2048,
+          allocatedBlocks: 100,
+          freeBlocks: 1948,
+          reclaimableBlocks: 0,
+          watermarkBlocks: 32,
+          reservedBlocks: 0,
+          memoryCapacityBytes: 16_000_000_000,
+          memoryWatermarkBytes: 512_000_000,
+          reservedBlockBytes: 0,
+          reservedStateBytes: 0,
+          globalSteps: 100,
+          admitted: 1,
+          completed: 1,
+          maxBatchOccupancy: 1,
+          fusedGreedyEpilogueSteps: 0,
+          admissionDeferredBlocks: 0,
+          admissionDeferredState: 0,
+          rowsAllocEvicted: 0,
+          preemptions: 1,
+          preemptionsRecompute: 1,
+          preemptionsSsd: 0,
+          ssdRestoreWaiting: 0,
+          ssdRestoreBytes: 0,
+          ssdRestoreWaitMs: 0,
+          occHist: [[1, 100]],
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 500,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Qwen4-35B-A3B',
+          turns: 4,
+          blockCapacity: 2048,
+          allocatedBlocks: 256,
+          freeBlocks: 1792,
+          reclaimableBlocks: 64,
+          watermarkBlocks: 32,
+          reservedBlocks: 16,
+          memoryCapacityBytes: 16_000_000_000,
+          memoryWatermarkBytes: 512_000_000,
+          reservedBlockBytes: 128_000_000,
+          reservedStateBytes: 4_000_000,
+          globalSteps: 640,
+          admitted: 4,
+          completed: 4,
+          maxBatchOccupancy: 2,
+          fusedGreedyEpilogueSteps: 12,
+          admissionDeferredBlocks: 1,
+          admissionDeferredState: 0,
+          rowsAllocEvicted: 2,
+          preemptions: 3,
+          preemptionsRecompute: 1,
+          preemptionsSsd: 2,
+          ssdRestoreWaiting: 0,
+          ssdRestoreBytes: 8192,
+          ssdRestoreWaitMs: 14.5,
+          occHist: [
+            [1, 500],
+            [2, 140],
+          ],
+        }),
+      ].join('\n') + '\n',
+    );
+    write(
+      join(base, 'runtime', `2027-01-15-${otherPid}.jsonl`),
+      [
+        JSON.stringify({
+          v: 1,
+          k: 'proc',
+          ts: T0 - 4000,
+          pid: otherPid,
+          startedAt: procStartedAt,
+          host: 'serve',
+          version: '0.0.30',
+          port: 59999,
+          chip: 'Apple M5 Max',
+          wiredLimitBytes: 50_000_000_000,
+          totalMemBytes: 64_000_000_000,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 - 3000,
+          pid: otherPid,
+          startedAt: procStartedAt,
+          model: 'Unrelated-Other-Model',
+          modelType: 'qwen3_5',
+          capability: 'chat',
+          ms: 999,
+          ok: true,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    // Seed a live heartbeat with mem/wiredLimit, governor, models[].experts + pool, plus turns/port/stateCache that must stay out.
+    write(
+      join(base, 'runtime', `live-${livePid}.json`),
+      JSON.stringify({
+        v: 3,
+        pid: livePid,
+        startedAt: procStartedAt,
+        ts: now,
+        intervalMs: 1000,
+        host: 'desktop',
+        version: '0.0.30',
+        port: 54321,
+        formFactor: 'laptop',
+        persistPagedCache: true,
+        coldCapture: { blocks: 32, ms: 250 },
+        stateCache: { dir: join(home, '.cache', 'state-secret'), limitBytes: 10_000_000_000 },
+        health: 'ok',
+        mem: {
+          active: 22_000_000_000,
+          peak: 26_000_000_000,
+          cache: 3_000_000_000,
+          wiredLimit: 100_000_000_000,
+          rss: 28_000_000_000,
+        },
+        governor: {
+          pressure: 'warning',
+          hostPressure: 'normal',
+          growthAllowed: true,
+          hostSpareBytes: 12_000_000_000,
+          hostSpareReserveBytes: 4_000_000_000,
+          hostHeadroomBytes: 8_000_000_000,
+          publicationsRefused: 2,
+          diskStatePublications: 5,
+          deniedReservations: 1,
+          metalOutOfMemory: 0,
+        },
+        work: { ms: { loading: 6000, waiting: 10, prepare: 200, prefill: 1500, decode: 4000, running: 0 } },
+        rates: { windowMs: 10_000, outputTps: 42.5, prefillTps: 810.2 },
+        loading: [],
+        counters: { ok: 4, error: 0, cancelled: 0, outputTokens: 512, loads: 1, rejected: 0 },
+        models: [
+          {
+            name: 'Qwen4-35B-A3B',
+            modelType: 'qwen4_exp',
+            ctxWindow: 131072,
+            paged: true,
+            maxConcurrent: 4,
+            loadedAt: T0 - 3000,
+            loadMs: 6123.5,
+            inFlight: 1,
+            queued: 0,
+            queueLimit: 16,
+            pool: {
+              at: now - 500,
+              blockCapacity: 2048,
+              allocatedBlocks: 256,
+              freeBlocks: 1792,
+              reclaimableBlocks: 64,
+            },
+            stateNamespace: secretStateNamespace,
+            experts: { inMemory: 112, total: 256, streaming: true },
+            images: false,
+          },
+        ],
+        turns: [
+          {
+            traceId: otherTraceId,
+            model: 'Qwen4-35B-A3B',
+            modelId: 'Qwen4-35B-A3B',
+            ctxWindow: 131072,
+            startedAt: now - 1000,
+            stream: true,
+            dispatch: 'start',
+            phase: 'decode',
+            waitMs: 1,
+            slotMs: 0,
+            slotReason: null,
+            prepareMs: 20,
+            prefillElapsedMs: 300,
+            decodeElapsedMs: 700,
+            promptTokens: 500,
+            cachedTokens: 0,
+            prefillTotal: 500,
+            prefillDone: 500,
+            generatedTokens: 30,
+            clientSession: otherSessionId,
+          },
+        ],
+      }),
+    );
+
+    const body = await scan(rt);
+    const result = await save(rt, {
+      snapshot: body.snapshot,
+      contents: ['trace', 'setup'],
+      keep: [],
+      extra: [],
+      check: null,
+    });
+    if (!result.ok) throw new Error(result.code);
+    const files = zipOf(result.body.path);
+
+    // 1. Verify traces.jsonl has unpacked residency counters & expert metadata, without cold_root or residency_deltas.
+    const traceRaw = files.get('metrics/traces.jsonl')!.toString('utf8');
+    expect(traceRaw).not.toContain('cold_root');
+    expect(traceRaw).not.toContain('residency_deltas');
+    const traceRow = JSON.parse(traceRaw.trimEnd()) as Record<string, unknown>;
+    expect(traceRow).toMatchObject({
+      trace_id: 't-moe-1',
+      expert_residency: 'host-gate',
+      expert_slots: 112,
+      slotHits: 4096,
+      slotMisses: 128,
+      fillMicros: 45200,
+      prefillFillMicros: 91300,
+      routeReplays: 14,
+      hostTailLayers: 4,
+      statePublicationsRefused: 2,
+      mtpProposed: 60,
+      reasoningClose: 'model',
+      outputCap: 8192,
+    });
+
+    // 2. Verify setup.json has live processes (without turns/port/stateCache/stateNamespace) and session-scoped runtime.
+    const setupText = files.get('setup.json')!.toString('utf8');
+    for (const forbidden of [
+      otherTraceId,
+      otherSessionId,
+      secretStateNamespace,
+      'state-secret',
+      '54321',
+      '59999',
+      'Unrelated-Other-Model',
+      'source_file',
+    ]) {
+      expect(setupText).not.toContain(forbidden);
+    }
+    const setup = JSON.parse(setupText) as { engine: Record<string, any> };
+    expect(setup.engine.status).toBe('running');
+    expect(setup.engine.processes).toHaveLength(1);
+    const proc = setup.engine.processes[0];
+    expect(proc).toMatchObject({
+      status: 'running',
+      pid: livePid,
+      startedAt: procStartedAt,
+      host: 'desktop',
+      version: '0.0.30',
+      formFactor: 'laptop',
+      persistPagedCache: true,
+      coldCapture: { blocks: 32, ms: 250 },
+      health: 'ok',
+      mem: {
+        active: 22_000_000_000,
+        peak: 26_000_000_000,
+        cache: 3_000_000_000,
+        wiredLimit: 100_000_000_000,
+        rss: 28_000_000_000,
+      },
+      governor: {
+        pressure: 'warning',
+        hostPressure: 'normal',
+        growthAllowed: true,
+        hostSpareBytes: 12_000_000_000,
+        publicationsRefused: 2,
+        diskStatePublications: 5,
+      },
+      rates: { windowMs: 10_000, outputTps: 42.5, prefillTps: 810.2 },
+      counters: { ok: 4, error: 0, cancelled: 0, outputTokens: 512, loads: 1, rejected: 0 },
+    });
+    expect(proc).not.toHaveProperty('turns');
+    expect(proc).not.toHaveProperty('port');
+    expect(proc).not.toHaveProperty('stateCache');
+    expect(proc.models).toHaveLength(1);
+    expect(proc.models[0]).toMatchObject({
+      name: 'Qwen4-35B-A3B',
+      modelType: 'qwen4_exp',
+      ctxWindow: 131072,
+      paged: true,
+      experts: { inMemory: 112, total: 256, streaming: true },
+      pool: { blockCapacity: 2048, allocatedBlocks: 256, freeBlocks: 1792, reclaimableBlocks: 64 },
+      images: false,
+    });
+    expect(proc.models[0]).not.toHaveProperty('stateNamespace');
+
+    const rtData = setup.engine.runtime;
+    expect(rtData.procs).toEqual([
+      {
+        procKey: `${procStartedAt}-${livePid}`,
+        pid: livePid,
+        startedAt: procStartedAt,
+        host: 'desktop',
+        version: '0.0.30',
+        chip: 'Apple M5 Max',
+        wiredLimitBytes: 100_000_000_000,
+        totalMemBytes: 128_000_000_000,
+        firstTs: T0 - 4000,
+        lastTs: T0 + 500,
+        exitTs: null,
+      },
+    ]);
+    expect(rtData.procs[0]).not.toHaveProperty('port');
+    expect(rtData.loads).toEqual([
+      {
+        procKey: `${procStartedAt}-${livePid}`,
+        ts: T0 - 3000,
+        model: 'Qwen4-35B-A3B',
+        modelType: 'qwen4_exp',
+        capability: 'chat',
+        ms: 6123.5,
+        ok: true,
+        residency: 'host-gate',
+        expertSlots: 112,
+        expertCount: 256,
+        bankBudgetBytes: 15_000_000_000,
+        liveNonReclaimableBytes: 20_000_000_000,
+        hostWiredBytes: 10_000_000_000,
+        hostCompressorBytes: 2_500_000_000,
+        hostAnonymousBytes: 8_500_000_000,
+        hostPurgeableBytes: 1_000_000_000,
+        anonymousNeedBytes: 7_000_000_000,
+        selfMlxBytes: 3_500_000_000,
+        warmupMs: 1400.5,
+        warmupSteps: 5,
+        warmupSkipped: 0,
+        warmupReset: 0,
+        warmupPipelines: 36,
+        warmupCompileMs: 1100.25,
+        warmupPeakBytes: 25_000_000_000,
+      },
+    ]);
+    // Only the latest sched snapshot per (proc_key, model) is exported, with parsed occHist.
+    expect(rtData.sched).toHaveLength(1);
+    expect(rtData.sched[0]).toMatchObject({
+      procKey: `${procStartedAt}-${livePid}`,
+      ts: T0 + 500,
+      model: 'Qwen4-35B-A3B',
+      blockCapacity: 2048,
+      memoryCapacityBytes: 16_000_000_000,
+      preemptions: 3,
+      preemptionsSsd: 2,
+      turns: 4,
+      occHist: [
+        [1, 500],
+        [2, 140],
+      ],
+    });
+    expect(rtData.sched[0]).not.toHaveProperty('source_file');
+
+    // 3. Chat session has no traces: verify bounded fallback still populates recent runtime records.
+    const chatScan = await scan(rt, CHAT_ID);
+    const chatSave = await save(
+      rt,
+      { snapshot: chatScan.snapshot, contents: ['setup'], keep: [], extra: [], check: null },
+      CHAT_ID,
+    );
+    if (!chatSave.ok) throw new Error(chatSave.code);
+    const chatSetup = JSON.parse(zipOf(chatSave.body.path).get('setup.json')!.toString('utf8')) as {
+      engine: { runtime: { procs: Array<{ pid: number }>; loads: unknown[]; sched: unknown[] } };
+    };
+    expect(chatSetup.engine.runtime.procs.length).toBe(2);
+    expect(chatSetup.engine.runtime.loads.length).toBe(2);
+    expect(chatSetup.engine.runtime.sched.length).toBe(1);
+  });
+
+  it('scopes runtime_sched and runtime_loads on a reused process to the session models and time span', async () => {
+    const rt = start(false);
+    const livePid = process.pid;
+    const procStartedAt = T0 - 30_000;
+    const otherSessionId = '01b30000-0000-7000-8000-000000009999';
+
+    write(
+      join(base, 'traces', '2027-01-15-1.jsonl'),
+      [
+        JSON.stringify({
+          v: 2,
+          traceId: 't-sess-a-1',
+          ts: T0 + 15,
+          pid: livePid,
+          model: 'Model-1',
+          outcome: 'ok',
+          durationMs: 15,
+          clientSession: WORK_ID,
+          clientCall: 'turn',
+          clientTurn: 0,
+        }),
+        JSON.stringify({
+          v: 2,
+          traceId: 't-sess-b-1',
+          ts: T0 + 120_000,
+          pid: livePid,
+          model: 'Model-1',
+          outcome: 'ok',
+          durationMs: 200,
+          clientSession: otherSessionId,
+          clientCall: 'turn',
+          clientTurn: 0,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    write(
+      join(base, 'runtime', `2027-01-15-${livePid}.jsonl`),
+      [
+        JSON.stringify({
+          v: 1,
+          k: 'proc',
+          ts: procStartedAt,
+          pid: livePid,
+          startedAt: procStartedAt,
+          host: 'desktop',
+          version: '0.0.30',
+        }),
+        // Earlier unrelated Model 0 on the same process.
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 - 20_000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Model-0',
+          modelType: 'qwen3_5',
+          capability: 'chat',
+          ms: 500,
+          ok: true,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 - 10_000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Model-0',
+          turns: 2,
+          blockCapacity: 1024,
+        }),
+        // Session A's model load and post-turn sched settle snapshot.
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 - 3_000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Model-1',
+          modelType: 'qwen4_exp',
+          capability: 'chat',
+          ms: 1200,
+          ok: true,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 500,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Model-1',
+          turns: 1,
+          preemptions: 1,
+          blockCapacity: 2048,
+        }),
+        // Later Session B: Model 2 load + sched, plus a much later Model 1 sched.
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 + 15_000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Model-2',
+          modelType: 'qwen3_5',
+          capability: 'chat',
+          ms: 800,
+          ok: true,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 15_500,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Model-2',
+          turns: 3,
+          blockCapacity: 1024,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 120_500,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Model-1',
+          turns: 9,
+          preemptions: 7,
+          blockCapacity: 2048,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const body = await scan(rt);
+    const result = await save(rt, { snapshot: body.snapshot, contents: ['setup'], keep: [], extra: [], check: null });
+    if (!result.ok) throw new Error(result.code);
+    const setupText = zipOf(result.body.path).get('setup.json')!.toString('utf8');
+    expect(setupText).not.toContain('Model-0');
+    expect(setupText).not.toContain('Model-2');
+    const setup = JSON.parse(setupText) as {
+      engine: {
+        runtime: {
+          procs: Array<{ procKey: string }>;
+          loads: Array<{ procKey: string; ts: number; model: string }>;
+          sched: Array<{ procKey: string; ts: number; model: string; turns: number; preemptions: number | null }>;
+        };
+      };
+    };
+    const procKey = `${procStartedAt}-${livePid}`;
+    expect(setup.engine.runtime.procs.map((p) => p.procKey)).toEqual([procKey]);
+    expect(setup.engine.runtime.loads.map((l) => ({ procKey: l.procKey, ts: l.ts, model: l.model }))).toEqual([
+      { procKey, ts: T0 - 3_000, model: 'Model-1' },
+    ]);
+    expect(setup.engine.runtime.sched).toHaveLength(1);
+    expect(setup.engine.runtime.sched[0]).toMatchObject({
+      procKey,
+      ts: T0 + 500,
+      model: 'Model-1',
+      turns: 1,
+      preemptions: 1,
+    });
+  });
+
+  it('bounds runtime_loads and runtime_sched per PID on a multi-PID session', async () => {
+    const rt = start(false);
+    const pid1 = process.pid + 10_000;
+    const pid2 = process.pid + 20_000;
+    const started1 = T0 - 5_000;
+    const started2 = T0 + 490_000;
+
+    write(
+      join(base, 'traces', '2027-01-15-1.jsonl'),
+      [
+        JSON.stringify({
+          v: 2,
+          traceId: 't-pid1',
+          ts: T0 + 1_000,
+          pid: pid1,
+          model: 'Model-A',
+          outcome: 'ok',
+          durationMs: 400,
+          clientSession: WORK_ID,
+          clientCall: 'turn',
+          clientTurn: 0,
+        }),
+        JSON.stringify({
+          v: 2,
+          traceId: 't-pid2',
+          ts: T0 + 500_000,
+          pid: pid2,
+          model: 'Model-B',
+          outcome: 'ok',
+          durationMs: 600,
+          clientSession: WORK_ID,
+          clientCall: 'turn',
+          clientTurn: 1,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    write(
+      join(base, 'runtime', `2027-01-15-${pid1}.jsonl`),
+      [
+        JSON.stringify({ v: 1, k: 'proc', ts: started1, pid: pid1, startedAt: started1, host: 'desktop' }),
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 - 2_000,
+          pid: pid1,
+          startedAt: started1,
+          model: 'Model-A',
+          capability: 'chat',
+          ms: 900,
+          ok: true,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 1_500,
+          pid: pid1,
+          startedAt: started1,
+          model: 'Model-A',
+          turns: 2,
+          blockCapacity: 2048,
+        }),
+        // Post-PID1 activity that still precedes PID2's maxTs (T0 + 500_000): must be excluded by PID1's own bound.
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 + 50_000,
+          pid: pid1,
+          startedAt: started1,
+          model: 'PID1-Later-Model',
+          capability: 'chat',
+          ms: 700,
+          ok: true,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 50_500,
+          pid: pid1,
+          startedAt: started1,
+          model: 'PID1-Later-Model',
+          turns: 4,
+          blockCapacity: 1024,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 100_000,
+          pid: pid1,
+          startedAt: started1,
+          model: 'Model-A',
+          turns: 99,
+          blockCapacity: 2048,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    write(
+      join(base, 'runtime', `2027-01-15-${pid2}.jsonl`),
+      [
+        JSON.stringify({ v: 1, k: 'proc', ts: started2, pid: pid2, startedAt: started2, host: 'desktop' }),
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 + 495_000,
+          pid: pid2,
+          startedAt: started2,
+          model: 'Model-B',
+          capability: 'chat',
+          ms: 1100,
+          ok: true,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 500_500,
+          pid: pid2,
+          startedAt: started2,
+          model: 'Model-B',
+          turns: 5,
+          blockCapacity: 4096,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 + 520_000,
+          pid: pid2,
+          startedAt: started2,
+          model: 'PID2-Later-Model',
+          capability: 'chat',
+          ms: 600,
+          ok: true,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 530_000,
+          pid: pid2,
+          startedAt: started2,
+          model: 'Model-B',
+          turns: 42,
+          blockCapacity: 4096,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const body = await scan(rt);
+    const result = await save(rt, { snapshot: body.snapshot, contents: ['setup'], keep: [], extra: [], check: null });
+    if (!result.ok) throw new Error(result.code);
+    const setupText = zipOf(result.body.path).get('setup.json')!.toString('utf8');
+    expect(setupText).not.toContain('PID1-Later-Model');
+    expect(setupText).not.toContain('PID2-Later-Model');
+    const setup = JSON.parse(setupText) as {
+      engine: {
+        runtime: {
+          procs: Array<{ procKey: string; pid: number }>;
+          loads: Array<{ procKey: string; ts: number; model: string }>;
+          sched: Array<{ procKey: string; ts: number; model: string; turns: number }>;
+        };
+      };
+    };
+    const key1 = `${started1}-${pid1}`;
+    const key2 = `${started2}-${pid2}`;
+    expect(setup.engine.runtime.procs.map((p) => p.procKey)).toEqual([key2, key1]);
+    expect(setup.engine.runtime.loads.map((l) => ({ procKey: l.procKey, ts: l.ts, model: l.model }))).toEqual([
+      { procKey: key1, ts: T0 - 2_000, model: 'Model-A' },
+      { procKey: key2, ts: T0 + 495_000, model: 'Model-B' },
+    ]);
+    expect(
+      setup.engine.runtime.sched.map((s) => ({ procKey: s.procKey, ts: s.ts, model: s.model, turns: s.turns })),
+    ).toEqual([
+      { procKey: key2, ts: T0 + 500_500, model: 'Model-B', turns: 5 },
+      { procKey: key1, ts: T0 + 1_500, model: 'Model-A', turns: 2 },
+    ]);
+  });
+
+  it('matches long-running turns via duration_ms and filters unknown-model sched rows before ranking', async () => {
+    const rt = start(false);
+    const longPid = process.pid + 30_000;
+    const unknownPid = process.pid + 40_000;
+    const longStarted = T0 - 10_000;
+    const unknownStarted = T0 - 5_000;
+
+    write(
+      join(base, 'traces', '2027-01-15-1.jsonl'),
+      [
+        // Turn ran 180s (T0..T0+180_000) while process exited at T0+10_000 (>60s before trace.ts).
+        JSON.stringify({
+          v: 2,
+          traceId: 't-long-1',
+          ts: T0 + 180_000,
+          pid: longPid,
+          model: 'Long-Model',
+          outcome: 'ok',
+          durationMs: 180_000,
+          clientSession: WORK_ID,
+          clientCall: 'turn',
+          clientTurn: 0,
+        }),
+        // Trace with no model / modelId -> model_key = 'unknown'.
+        JSON.stringify({
+          v: 2,
+          traceId: 't-unknown-1',
+          ts: T0 + 1_000,
+          pid: unknownPid,
+          outcome: 'ok',
+          durationMs: 500,
+          clientSession: WORK_ID,
+          clientCall: 'turn',
+          clientTurn: 1,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    write(
+      join(base, 'runtime', `2027-01-15-${longPid}.jsonl`),
+      [
+        JSON.stringify({ v: 1, k: 'proc', ts: longStarted, pid: longPid, startedAt: longStarted, host: 'desktop' }),
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 - 5_000,
+          pid: longPid,
+          startedAt: longStarted,
+          model: 'Long-Model',
+          capability: 'chat',
+          ms: 500,
+          ok: true,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 5_000,
+          pid: longPid,
+          startedAt: longStarted,
+          model: 'Long-Model',
+          turns: 1,
+          blockCapacity: 2048,
+        }),
+        JSON.stringify({ v: 1, k: 'exit', ts: T0 + 10_000, pid: longPid, startedAt: longStarted }),
+      ].join('\n') + '\n',
+    );
+
+    write(
+      join(base, 'runtime', `2027-01-15-${unknownPid}.jsonl`),
+      [
+        JSON.stringify({
+          v: 1,
+          k: 'proc',
+          ts: unknownStarted,
+          pid: unknownPid,
+          startedAt: unknownStarted,
+          host: 'desktop',
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 1_500,
+          pid: unknownPid,
+          startedAt: unknownStarted,
+          model: 'Fallback-Model',
+          turns: 3,
+          blockCapacity: 1024,
+        }),
+        // Later future sched for the same model: must NOT shadow the in-window row during ROW_NUMBER().
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 120_000,
+          pid: unknownPid,
+          startedAt: unknownStarted,
+          model: 'Fallback-Model',
+          turns: 77,
+          blockCapacity: 1024,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const body = await scan(rt);
+    const result = await save(rt, { snapshot: body.snapshot, contents: ['setup'], keep: [], extra: [], check: null });
+    if (!result.ok) throw new Error(result.code);
+    const setup = JSON.parse(zipOf(result.body.path).get('setup.json')!.toString('utf8')) as {
+      engine: {
+        runtime: {
+          procs: Array<{ procKey: string }>;
+          loads: Array<{ procKey: string; model: string }>;
+          sched: Array<{ procKey: string; ts: number; model: string; turns: number }>;
+        };
+      };
+    };
+    const longKey = `${longStarted}-${longPid}`;
+    const unknownKey = `${unknownStarted}-${unknownPid}`;
+    expect(setup.engine.runtime.procs.map((p) => p.procKey)).toEqual([unknownKey, longKey]);
+    expect(setup.engine.runtime.loads.map((l) => ({ procKey: l.procKey, model: l.model }))).toEqual([
+      { procKey: longKey, model: 'Long-Model' },
+    ]);
+    expect(
+      setup.engine.runtime.sched.map((s) => ({ procKey: s.procKey, ts: s.ts, model: s.model, turns: s.turns })),
+    ).toEqual([
+      { procKey: longKey, ts: T0 + 5_000, model: 'Long-Model', turns: 1 },
+      { procKey: unknownKey, ts: T0 + 1_500, model: 'Fallback-Model', turns: 3 },
+    ]);
+  });
+
+  it('resolves recycled PIDs per trace without leaking a newer process instance', async () => {
+    const rt = start(false);
+    const recycledPid = 42;
+    const startedA = T0 - 10_000;
+    const exitedA = T0 + 1_000;
+    const startedB = T0 + 5_000;
+
+    write(
+      join(base, 'traces', '2027-01-15-1.jsonl'),
+      `${JSON.stringify({
+        v: 2,
+        traceId: 't-recycled-a',
+        ts: T0 + 15,
+        pid: recycledPid,
+        model: 'Model-1',
+        outcome: 'ok',
+        durationMs: 15,
+        clientSession: WORK_ID,
+        clientCall: 'turn',
+        clientTurn: 0,
+      })}\n`,
+    );
+
+    write(
+      join(base, 'runtime', `2027-01-15-${recycledPid}.jsonl`),
+      [
+        // Process A served Session A and exited at T0 + 1_000.
+        JSON.stringify({ v: 1, k: 'proc', ts: startedA, pid: recycledPid, startedAt: startedA, host: 'desktop' }),
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 - 3_000,
+          pid: recycledPid,
+          startedAt: startedA,
+          model: 'Model-1',
+          capability: 'chat',
+          ms: 900,
+          ok: true,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 500,
+          pid: recycledPid,
+          startedAt: startedA,
+          model: 'Model-1',
+          turns: 1,
+          blockCapacity: 2048,
+        }),
+        JSON.stringify({ v: 1, k: 'exit', ts: exitedA, pid: recycledPid, startedAt: startedA }),
+        // Process B reused PID 42 5s later (well within 60s of T0 + 15): must be excluded completely.
+        JSON.stringify({ v: 1, k: 'proc', ts: startedB, pid: recycledPid, startedAt: startedB, host: 'desktop' }),
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 + 5_500,
+          pid: recycledPid,
+          startedAt: startedB,
+          model: 'Model-1',
+          capability: 'chat',
+          ms: 1100,
+          ok: true,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 6_000,
+          pid: recycledPid,
+          startedAt: startedB,
+          model: 'Model-1',
+          turns: 9,
+          blockCapacity: 4096,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 + 6_500,
+          pid: recycledPid,
+          startedAt: startedB,
+          model: 'Model-2',
+          capability: 'chat',
+          ms: 700,
+          ok: true,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 7_000,
+          pid: recycledPid,
+          startedAt: startedB,
+          model: 'Model-2',
+          turns: 3,
+          blockCapacity: 1024,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const body = await scan(rt);
+    const result = await save(rt, { snapshot: body.snapshot, contents: ['setup'], keep: [], extra: [], check: null });
+    if (!result.ok) throw new Error(result.code);
+    const setupText = zipOf(result.body.path).get('setup.json')!.toString('utf8');
+    const keyA = `${startedA}-${recycledPid}`;
+    const keyB = `${startedB}-${recycledPid}`;
+    expect(setupText).not.toContain('Model-2');
+    expect(setupText).not.toContain(keyB);
+    const setup = JSON.parse(setupText) as {
+      engine: {
+        runtime: {
+          procs: Array<{ procKey: string }>;
+          loads: Array<{ procKey: string; ts: number; model: string }>;
+          sched: Array<{ procKey: string; ts: number; model: string; turns: number }>;
+        };
+      };
+    };
+    expect(setup.engine.runtime.procs.map((p) => p.procKey)).toEqual([keyA]);
+    expect(setup.engine.runtime.loads.map((l) => ({ procKey: l.procKey, ts: l.ts, model: l.model }))).toEqual([
+      { procKey: keyA, ts: T0 - 3_000, model: 'Model-1' },
+    ]);
+    expect(
+      setup.engine.runtime.sched.map((s) => ({ procKey: s.procKey, ts: s.ts, model: s.model, turns: s.turns })),
+    ).toEqual([{ procKey: keyA, ts: T0 + 500, model: 'Model-1', turns: 1 }]);
+  });
+
+  it('excludes unrelated and superseded runtime_loads while keeping the active preceding load and in-window reloads', async () => {
+    const rt = start(false);
+    const livePid = process.pid;
+    const procStartedAt = T0 - 60_000;
+
+    write(
+      join(base, 'traces', '2027-01-15-1.jsonl'),
+      `${JSON.stringify({
+        v: 2,
+        traceId: 't-load-window',
+        ts: T0 + 20,
+        pid: livePid,
+        model: 'Model-1',
+        outcome: 'ok',
+        durationMs: 20,
+        clientSession: WORK_ID,
+        clientCall: 'turn',
+        clientTurn: 0,
+      })}\n`,
+    );
+
+    write(
+      join(base, 'runtime', `2027-01-15-${livePid}.jsonl`),
+      [
+        JSON.stringify({ v: 1, k: 'proc', ts: procStartedAt, pid: livePid, startedAt: procStartedAt, host: 'desktop' }),
+        // Earlier unrelated model on the same long-lived process: must be excluded.
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 - 50_000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Unrelated-Model',
+          capability: 'chat',
+          ms: 500,
+          ok: true,
+        }),
+        // Earlier load of Model-1 superseded before Session A started: must be excluded.
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 - 20_000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Model-1',
+          capability: 'chat',
+          ms: 1000,
+          ok: true,
+        }),
+        // Active preceding load of Model-1 when Session A began: must be kept.
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 - 5_000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Model-1',
+          capability: 'chat',
+          ms: 1100,
+          ok: true,
+        }),
+        // In-window reload during Session A (minStartTs = T0, maxTs = T0 + 20): must be kept.
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 + 10,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Model-1',
+          capability: 'chat',
+          ms: 1200,
+          ok: true,
+        }),
+        // Post-session reload of Model-1: must be excluded.
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 + 5_000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Model-1',
+          capability: 'chat',
+          ms: 1300,
+          ok: true,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const body = await scan(rt);
+    const result = await save(rt, { snapshot: body.snapshot, contents: ['setup'], keep: [], extra: [], check: null });
+    if (!result.ok) throw new Error(result.code);
+    const setupText = zipOf(result.body.path).get('setup.json')!.toString('utf8');
+    expect(setupText).not.toContain('Unrelated-Model');
+    const setup = JSON.parse(setupText) as {
+      engine: {
+        runtime: {
+          procs: Array<{ procKey: string }>;
+          loads: Array<{ procKey: string; ts: number; model: string }>;
+        };
+      };
+    };
+    const procKey = `${procStartedAt}-${livePid}`;
+    expect(setup.engine.runtime.procs.map((p) => p.procKey)).toEqual([procKey]);
+    expect(setup.engine.runtime.loads.map((l) => ({ procKey: l.procKey, ts: l.ts, model: l.model }))).toEqual([
+      { procKey, ts: T0 - 5_000, model: 'Model-1' },
+      { procKey, ts: T0 + 10, model: 'Model-1' },
+    ]);
+  });
+
+  it('does not attribute a crashed earlier process without an exit record when a PID is reused', async () => {
+    const rt = start(false);
+    const recycledPid = 77;
+    const startedA = T0 - 600_000;
+    const lastTsA = T0 - 300_000;
+
+    write(
+      join(base, 'traces', '2027-01-15-1.jsonl'),
+      `${JSON.stringify({
+        v: 2,
+        traceId: 't-crash-pid-reuse',
+        ts: T0 + 15,
+        pid: recycledPid,
+        model: 'Model-B',
+        outcome: 'ok',
+        durationMs: 15,
+        clientSession: WORK_ID,
+        clientCall: 'turn',
+        clientTurn: 0,
+      })}\n`,
+    );
+
+    // Process A crashed 5 minutes earlier without writing an `exit` record (`exitTs = null`, `lastTs = T0 - 300_000`);
+    // Process B has not written its runtime record to SQLite yet.
+    write(
+      join(base, 'runtime', `2027-01-15-${recycledPid}.jsonl`),
+      [
+        JSON.stringify({ v: 1, k: 'proc', ts: startedA, pid: recycledPid, startedAt: startedA, host: 'desktop' }),
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 - 590_000,
+          pid: recycledPid,
+          startedAt: startedA,
+          model: 'Crashed-Model',
+          capability: 'chat',
+          ms: 900,
+          ok: true,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: lastTsA,
+          pid: recycledPid,
+          startedAt: startedA,
+          model: 'Crashed-Model',
+          turns: 3,
+          blockCapacity: 2048,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const body = await scan(rt);
+    const result = await save(rt, { snapshot: body.snapshot, contents: ['setup'], keep: [], extra: [], check: null });
+    if (!result.ok) throw new Error(result.code);
+    const setupText = zipOf(result.body.path).get('setup.json')!.toString('utf8');
+    expect(setupText).not.toContain('Crashed-Model');
+    expect(setupText).not.toContain(`${startedA}-${recycledPid}`);
+    const setup = JSON.parse(setupText) as {
+      engine: {
+        runtime: { procs: unknown[]; loads: unknown[]; sched: unknown[] };
+      };
+    };
+    expect(setup.engine.runtime).toEqual({ procs: [], loads: [], sched: [] });
+  });
+
+  it('excludes earlier historical runtime_loads for unknown-model traces while keeping in-window loads', async () => {
+    const rt = start(false);
+    const livePid = process.pid;
+    const procStartedAt = T0 - 120_000;
+
+    write(
+      join(base, 'traces', '2027-01-15-1.jsonl'),
+      `${JSON.stringify({
+        v: 2,
+        traceId: 't-unknown-load-bound',
+        ts: T0 + 15,
+        pid: livePid,
+        model: null,
+        modelId: null,
+        outcome: 'ok',
+        durationMs: 15,
+        clientSession: WORK_ID,
+        clientCall: 'turn',
+        clientTurn: 0,
+      })}\n`,
+    );
+
+    write(
+      join(base, 'runtime', `2027-01-15-${livePid}.jsonl`),
+      [
+        JSON.stringify({ v: 1, k: 'proc', ts: procStartedAt, pid: livePid, startedAt: procStartedAt, host: 'desktop' }),
+        // Unrelated pre-session load + sched before `startTs = T0`: must be excluded.
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 - 60_000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Old-Model',
+          capability: 'chat',
+          ms: 700,
+          ok: true,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 - 59_500,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Old-Model',
+          queued: 0,
+          running: 0,
+          waiting: 0,
+          blockCapacity: 512,
+          blockSize: 32,
+          blocksUsed: 0,
+          memoryCapacityBytes: 1_000_000_000,
+          memoryUsedBytes: 0,
+        }),
+        // In-window load + sched within `[T0, T0 + 15 + SCHED_AFTER_SLACK_MS]`: must be included.
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 + 5,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Active-Model',
+          capability: 'chat',
+          ms: 1100,
+          ok: true,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 500,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Active-Model',
+          queued: 0,
+          running: 0,
+          waiting: 0,
+          blockCapacity: 1024,
+          blockSize: 32,
+          blocksUsed: 4,
+          memoryCapacityBytes: 2_000_000_000,
+          memoryUsedBytes: 8_000_000,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const body = await scan(rt);
+    const result = await save(rt, { snapshot: body.snapshot, contents: ['setup'], keep: [], extra: [], check: null });
+    if (!result.ok) throw new Error(result.code);
+    const setupText = zipOf(result.body.path).get('setup.json')!.toString('utf8');
+    expect(setupText).not.toContain('Old-Model');
+    const setup = JSON.parse(setupText) as {
+      engine: {
+        runtime: {
+          procs: Array<{ procKey: string }>;
+          loads: Array<{ procKey: string; ts: number; model: string }>;
+          sched: Array<{ procKey: string; ts: number; model: string }>;
+        };
+      };
+    };
+    const procKey = `${procStartedAt}-${livePid}`;
+    expect(setup.engine.runtime.procs.map((p) => p.procKey)).toEqual([procKey]);
+    expect(setup.engine.runtime.loads.map((l) => ({ procKey: l.procKey, ts: l.ts, model: l.model }))).toEqual([
+      { procKey, ts: T0 + 5, model: 'Active-Model' },
+    ]);
+    expect(setup.engine.runtime.sched.map((s) => ({ procKey: s.procKey, ts: s.ts, model: s.model }))).toEqual([
+      { procKey, ts: T0 + 500, model: 'Active-Model' },
+    ]);
+  });
+
+  it('excludes pre-reload runtime_sched counters from an earlier load of the same model', async () => {
+    const rt = start(false);
+    const livePid = process.pid;
+    const procStartedAt = T0 - 120_000;
+
+    write(
+      join(base, 'traces', '2027-01-15-1.jsonl'),
+      `${JSON.stringify({
+        v: 2,
+        traceId: 't-post-reload',
+        ts: T0 + 15,
+        pid: livePid,
+        model: 'Model-Reload',
+        modelId: 'Model-Reload',
+        outcome: 'ok',
+        durationMs: 15,
+        clientSession: WORK_ID,
+        clientCall: 'turn',
+        clientTurn: 0,
+      })}\n`,
+    );
+
+    write(
+      join(base, 'runtime', `2027-01-15-${livePid}.jsonl`),
+      [
+        JSON.stringify({ v: 1, k: 'proc', ts: procStartedAt, pid: livePid, startedAt: procStartedAt, host: 'desktop' }),
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 - 60_000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Model-Reload',
+          capability: 'chat',
+          ms: 900,
+          ok: true,
+        }),
+        // Stale sched from the previous load BEFORE the reload at `T0 - 5_000`.
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 - 30_000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Model-Reload',
+          queued: 0,
+          running: 0,
+          waiting: 0,
+          blockCapacity: 512,
+          blockSize: 32,
+          blocksUsed: 99,
+          memoryCapacityBytes: 1_000_000_000,
+          memoryUsedBytes: 500_000_000,
+        }),
+        // Reload before Session A; no post-reload sched yet.
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 - 5_000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Model-Reload',
+          capability: 'chat',
+          ms: 850,
+          ok: true,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const body = await scan(rt);
+    const result = await save(rt, { snapshot: body.snapshot, contents: ['setup'], keep: [], extra: [], check: null });
+    if (!result.ok) throw new Error(result.code);
+    const setup = JSON.parse(zipOf(result.body.path).get('setup.json')!.toString('utf8')) as {
+      engine: {
+        runtime: {
+          loads: Array<{ ts: number; model: string }>;
+          sched: unknown[];
+        };
+      };
+    };
+    expect(setup.engine.runtime.loads.map((l) => ({ ts: l.ts, model: l.model }))).toEqual([
+      { ts: T0 - 5_000, model: 'Model-Reload' },
+    ]);
+    expect(setup.engine.runtime.sched).toEqual([]);
+  });
+
+  it('caps known-model runtime_sched at a subsequent reload within the settle window', async () => {
+    const rt = start(false);
+    const livePid = process.pid;
+    const procStartedAt = T0 - 60_000;
+
+    write(
+      join(base, 'traces', '2027-01-15-1.jsonl'),
+      `${JSON.stringify({
+        v: 2,
+        traceId: 't-before-next-reload',
+        ts: T0 + 20,
+        pid: livePid,
+        model: 'Model-Swap',
+        modelId: 'Model-Swap',
+        outcome: 'ok',
+        durationMs: 20,
+        clientSession: WORK_ID,
+        clientCall: 'turn',
+        clientTurn: 0,
+      })}\n`,
+    );
+
+    write(
+      join(base, 'runtime', `2027-01-15-${livePid}.jsonl`),
+      [
+        JSON.stringify({ v: 1, k: 'proc', ts: procStartedAt, pid: livePid, startedAt: procStartedAt, host: 'desktop' }),
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 - 5_000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Model-Swap',
+          capability: 'chat',
+          ms: 800,
+          ok: true,
+        }),
+        // Original load's settle snapshot: must be selected.
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 500,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Model-Swap',
+          blockCapacity: 1024,
+          allocatedBlocks: 12,
+          completed: 7,
+          memoryCapacityBytes: 2_000_000_000,
+        }),
+        // Same model reloads 5 seconds after the final trace (within the 10s settle slack).
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 + 5_000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Model-Swap',
+          capability: 'chat',
+          ms: 900,
+          ok: true,
+        }),
+        // Post-reload snapshot with reset counters / different pool sizing: must be excluded.
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 5_500,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Model-Swap',
+          blockCapacity: 2048,
+          allocatedBlocks: 0,
+          completed: 0,
+          memoryCapacityBytes: 4_000_000_000,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const body = await scan(rt);
+    const result = await save(rt, { snapshot: body.snapshot, contents: ['setup'], keep: [], extra: [], check: null });
+    if (!result.ok) throw new Error(result.code);
+    const setup = JSON.parse(zipOf(result.body.path).get('setup.json')!.toString('utf8')) as {
+      engine: {
+        runtime: {
+          loads: Array<{ ts: number; model: string }>;
+          sched: Array<{
+            ts: number;
+            model: string;
+            blockCapacity: number;
+            allocatedBlocks: number;
+            completed: number;
+          }>;
+        };
+      };
+    };
+    expect(setup.engine.runtime.loads.map((l) => ({ ts: l.ts, model: l.model }))).toEqual([
+      { ts: T0 - 5_000, model: 'Model-Swap' },
+    ]);
+    expect(
+      setup.engine.runtime.sched.map((s) => ({
+        ts: s.ts,
+        model: s.model,
+        blockCapacity: s.blockCapacity,
+        allocatedBlocks: s.allocatedBlocks,
+        completed: s.completed,
+      })),
+    ).toEqual([{ ts: T0 + 500, model: 'Model-Swap', blockCapacity: 1024, allocatedBlocks: 12, completed: 7 }]);
+  });
+
   it('model check: 409 with no model loaded, its text route never answers a page, an unknown check is 404', async () => {
     const rt = start(false);
     const body = await scan(rt);

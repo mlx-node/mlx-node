@@ -629,6 +629,7 @@ impl Decoder {
             && c.indexer_n_heads == 4
             && c.indexer_head_dim == 128
             && self.paged.as_ref().is_some_and(|a| a.block_size() == 32)
+            && super::super::memory::metal_tiled_qsa_native_supported(&c)
         {
             let layer = (0..i).filter(|&l| !c.linear(l)).count() as u32;
             let (cos_tbl, sin_tbl) = self.rotary_cos_sin_window(base, t)?;

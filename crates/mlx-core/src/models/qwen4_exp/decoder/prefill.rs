@@ -76,6 +76,19 @@ impl Decoder {
         self.prefill_rows_at(self.history.len())
     }
 
+    /// Whether Metal native tiled QSA prefill can serve media/M-RoPE turns on
+    /// this decoder (Metal explicit rotary tables support M-RoPE, unlike CUDA's
+    /// paged QSA path which requires `!self.has_media_rope()`).
+    ///
+    /// Config geometry and `activation_bf16` are enforced inside
+    /// `memory::prefill_scratch_with_tiled`.
+    pub fn metal_media_tiled_qsa_eligible(&self) -> bool {
+        !super::super::cuda_qwen4_fast_enabled()
+            && crate::engine::persistence::compiled_forward_backend_available()
+            && self.paged.as_ref().is_some_and(|a| a.block_size() == 32)
+            && super::super::memory::metal_tiled_qsa_native_supported(&self.config)
+    }
+
     /// The rows of a prefill pass that starts after `history_len` tokens.
     ///
     /// Starts from the unified `prefill_slice_size()` (`prefill_chunk_size`),
@@ -84,7 +97,10 @@ impl Decoder {
     /// exceeds the reserved scratch budget (including when
     /// `MLX_QWEN4_CUDA_FAST=0` falls back to flat graph QSA scratch).
     pub fn prefill_rows_at(&self, history_len: usize) -> usize {
-        self.prefill_rows_at_mode(history_len, !self.has_media_rope())
+        self.prefill_rows_at_mode(
+            history_len,
+            !self.has_media_rope() || self.metal_media_tiled_qsa_eligible(),
+        )
     }
 
     pub(in super::super) fn prefill_rows_at_mode(
@@ -242,7 +258,14 @@ impl Decoder {
                     self.context_window,
                 )
                 + super::super::memory::DIRECT_TURN_FLOOR;
-            return (need <= host.available()).then_some(GroupLimit::Whole);
+            let headroom = if super::super::memory::ignores_other_apps_host_memory() {
+                host.physical
+                    .saturating_sub(super::super::memory::DIRECT_MARGIN)
+                    .saturating_sub(super::super::memory::self_active_and_pool_bytes())
+            } else {
+                host.available()
+            };
+            return (need <= headroom).then_some(GroupLimit::Whole);
         }
         if !self.weights.slot_store() {
             return None;

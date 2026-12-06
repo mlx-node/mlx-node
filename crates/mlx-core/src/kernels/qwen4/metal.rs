@@ -1705,6 +1705,16 @@ pub fn sparse_qsa_prefill(
     }
 }
 
+/// Whether the active Metal GPU device and loaded `paged_attn.metallib` export
+/// all symbols required by the tiled Metal paged QSA prefill path for
+/// `(num_attention_heads, is_int8)` (`mlx_qwen4_sparse_qsa_prefill_supported`).
+///
+/// Returns `false` on non-Metal builds or when the metallib is missing/stale.
+#[inline]
+pub fn sparse_qsa_prefill_supported(num_attention_heads: i32, is_int8: bool) -> bool {
+    unsafe { sys::mlx_qwen4_sparse_qsa_prefill_supported(num_attention_heads, is_int8) }
+}
+
 /// Shared INT8-quantized BF16 activation matrix for Metal 4 NAX Q8_0 prefill
 /// projections. Quantizing once per sublayer input lets sibling projections
 /// (`qkv + gate`, `q + k + v + iq + ik`, `shared_gate + up`, `ple_key + value`)

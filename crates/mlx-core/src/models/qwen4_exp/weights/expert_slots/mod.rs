@@ -30,7 +30,7 @@ use std::time::Instant;
 /// Whether this host supports GPU-resident direct expert banks (Metal and CUDA
 /// both use GPU repack kernels for `Q4_K`, `Q5_K`, `Q5_1`, `Q8_0Bias`, falling
 /// back to parallel CPU repack only if GPU repack is unavailable).
-pub(in super::super) fn direct_residency_available() -> bool {
+pub fn direct_residency_available() -> bool {
     crate::engine::persistence::compiled_forward_backend_available()
         || crate::accelerator::host_has_cuda()
 }
@@ -38,7 +38,14 @@ pub(in super::super) fn direct_residency_available() -> bool {
 const DIRECT_READ_BYTES: usize = 64 << 20;
 #[cfg(not(target_os = "macos"))]
 const DIRECT_READ_CHUNK_BYTES_CUDA: usize = 8 << 20;
-const DIRECT_STAGING_SLOTS: usize = 4;
+const DIRECT_STAGING_SLOTS: usize = 2;
+
+/// Upper bound of the aligned staging ring allocated by `start_direct_fill` /
+/// `fill_direct` (`DIRECT_STAGING_SLOTS` buffers of up to
+/// `DIRECT_READ_BYTES + ALIGN` bytes each).
+pub const fn direct_staging_reserve_bytes() -> u64 {
+    (DIRECT_STAGING_SLOTS as u64) * (DIRECT_READ_BYTES as u64 + crate::utils::gguf_read::ALIGN)
+}
 
 /// Per-worker chunk size for `gguf_read::Reader` during direct expert fills:
 /// 8 MiB on CUDA so all 8 reader threads saturate NVMe queues in parallel
@@ -51,8 +58,10 @@ fn direct_read_chunk_bytes() -> usize {
     CHUNK_BYTES
 }
 /// A slot fill's batch: the bytes of one staging buffer of its ring.
-const FILL_BATCH_BYTES: usize = 64 << 20;
-const FILL_RING: usize = 4;
+pub const FILL_BATCH_BYTES: usize = 64 << 20;
+/// Double-buffered slot-fill ring matching `DIRECT_STAGING_SLOTS` so partial
+/// slot fills stay bounded by `direct_staging_reserve_bytes()` (128 MiB + 32 KiB).
+pub const FILL_RING: usize = 2;
 /// The bank bytes of an expert `cap` that also holds the slots' staging: a
 /// slot of every layer stages one more layer's share, so
 /// `slots * (routed + largest) / experts <= cap`.
@@ -2075,9 +2084,10 @@ impl Store {
         } else {
             self.draft_bank_budget
         };
+        let read_staging = self.read_staging_bytes()?;
         Ok(auxiliary
             .min(self.cache_limit / 8)
-            .max(MAX_READ_BYTES * 6)
+            .max(read_staging)
             .max(draft_budget))
     }
 
@@ -2284,11 +2294,22 @@ impl Store {
             let budget = cap_budget;
             if self.plan.physical_bytes.is_some() {
                 let host = super::super::memory::host_memory()?;
-                let gate = super::super::memory::bank_gate(
-                    &host,
-                    anonymous_need,
-                    super::super::memory::DIRECT_MARGIN,
-                );
+                let gate = if super::super::memory::ignores_other_apps_host_memory() {
+                    super::super::memory::BankGate {
+                        bank_budget: host
+                            .physical
+                            .saturating_sub(super::super::memory::DIRECT_MARGIN)
+                            .saturating_sub(anonymous_need),
+                        non_reclaimable: host.non_reclaimable(),
+                        anonymous_need,
+                    }
+                } else {
+                    super::super::memory::bank_gate(
+                        &host,
+                        anonymous_need,
+                        super::super::memory::DIRECT_MARGIN,
+                    )
+                };
                 self.plan.host = Some(host);
                 self.plan.bank_budget = gate.bank_budget;
                 self.plan.live_non_reclaimable = gate.non_reclaimable;
@@ -2340,7 +2361,7 @@ impl Store {
         self.slot_capacity = Some(experts);
         self.slot_bank_budget = None;
         let allocated = (|| -> Result<()> {
-            admit(bank_bytes.saturating_add((DIRECT_READ_BYTES * DIRECT_STAGING_SLOTS) as u64))?;
+            admit(bank_bytes.saturating_add(direct_staging_reserve_bytes()))?;
             for &layer in &layers {
                 let mut no_admit = |_| Ok(());
                 let slots = self
@@ -2469,7 +2490,8 @@ impl Store {
         // would cost every warm slot the loop already dropped.
         super::super::memory::maintain_freelist(self.plan.physical_bytes);
         let growth = bank_bytes.saturating_sub(partial.iter().sum());
-        if admit(growth.saturating_add(MAX_READ_BYTES * 3)).is_err() {
+        let staging = self.import_staging_bytes()?;
+        if admit(growth.saturating_add(staging)).is_err() {
             self.live.promotion_refusals.fetch_add(1, Ordering::AcqRel);
             return Ok(false);
         }
@@ -2561,7 +2583,7 @@ impl Store {
     /// Resident bytes for a GGUF-quantized `token_embd.weight` (`<= 1 GiB`)
     /// that `projection_bank_names` pins on direct loads instead of caching
     /// decoded rows in the row LRU.
-    pub(super) fn resident_token_embd_bytes(&self) -> Result<u64> {
+    pub fn resident_token_embd_bytes(&self) -> Result<u64> {
         let Some(t) = self.tensors.get("token_embd.weight") else {
             return Ok(0);
         };
@@ -2570,6 +2592,27 @@ impl Store {
         }
         let bytes = t.runtime_bytes()?;
         Ok(if bytes <= (1u64 << 30) { bytes } else { 0 })
+    }
+
+    /// Staging reserve held inside `cache_limit` beside the fixed weights and
+    /// routed expert slots: `direct_staging_reserve_bytes()` (128 MiB + 32 KiB)
+    /// when both PLE (`PlePool`/`mmap`) and quantized `token_embd` are served
+    /// inline, else `MAX_READ_BYTES * 6` (384 MiB).
+    pub fn read_staging_bytes(&self) -> Result<u64> {
+        if self.ple_served_inline() && self.resident_token_embd_bytes()? > 0 {
+            Ok(direct_staging_reserve_bytes())
+        } else {
+            Ok(MAX_READ_BYTES * 6)
+        }
+    }
+
+    /// Per-import eviction staging reserve: capped at `MAX_READ_BYTES * 3`
+    /// (192 MiB) for legacy decoded-row stores, and matching
+    /// `direct_staging_reserve_bytes()` (128 MiB + 32 KiB) when both PLE and
+    /// quantized `token_embd` are served inline (a single bounded import reads
+    /// at most `MAX_READ_BYTES` = 64 MiB raw + decoded <= 128 MiB).
+    pub fn import_staging_bytes(&self) -> Result<u64> {
+        Ok(self.read_staging_bytes()?.min(MAX_READ_BYTES * 3))
     }
 
     /// The load's inventory from the descriptors, before any payload read.
@@ -2604,6 +2647,9 @@ impl Store {
         } else {
             0
         };
+        let resident_token_embd = resident_token_embd_bytes > 0;
+        let inline_ple = self.ple_served_inline();
+        let read_staging = self.read_staging_bytes()?;
         Ok(super::super::load_plan::LoadInventory {
             store_fixed_bytes,
             vision_bytes,
@@ -2611,10 +2657,11 @@ impl Store {
                 all: routed,
                 minimum,
             },
-            rows: super::super::load_plan::row_cache_share_with_resident_token(
+            rows: super::super::load_plan::row_cache_share_with_options(
                 c,
-                MAX_READ_BYTES * 6,
-                resident_token_embd_bytes > 0,
+                read_staging,
+                resident_token_embd,
+                inline_ple,
             ),
         })
     }
@@ -2665,7 +2712,8 @@ impl Store {
         let fixed = self
             .hot_bytes()?
             .saturating_sub(routed)
-            .saturating_add(self.mtp_bank_estimate()?);
+            .saturating_add(self.mtp_bank_estimate()?)
+            .saturating_add(self.resident_token_embd_bytes()?);
         self.set_store_plan(
             crate::engine::memory_plan::StorePlan {
                 whole: false,
@@ -3263,15 +3311,42 @@ impl Store {
         self.direct_fill_pass = active;
     }
 
+    /// The load settled on its residency and read the dense banks: load any
+    /// safetensors NVFP4 experts and build the MTP head's draft banks, without
+    /// starting the background direct GGUF expert fill. Call
+    /// [`Self::start_direct_fill`] once KV pool planning, creation, and audit
+    /// have settled so in-flight fill buffers do not inflate `live_memory()`.
+    pub(in super::super) fn prepare_post_hot_banks(&mut self) -> Result<()> {
+        if self.plan.direct || self.slot_bank_budget.is_some() {
+            self.prepare_post_hot_banks_with(&mut super::super::memory::admit_direct)
+        } else {
+            self.prepare_post_hot_banks_with(&mut super::super::memory::admit)
+        }
+    }
+
+    pub(super) fn prepare_post_hot_banks_with(
+        &mut self,
+        admit: &mut impl FnMut(u64) -> Result<()>,
+    ) -> Result<()> {
+        if !self.gguf && self.has_any_nvfp4_experts() {
+            self.load_nvfp4_experts_with(admit)?;
+        }
+        if let Err(error) = self.prepare_mtp_expert_banks_with(admit) {
+            tracing::warn!(
+                reason = %error.reason,
+                "Qwen4 MTP expert banks unavailable; drafts read expert rows"
+            );
+        }
+        Ok(())
+    }
+
     /// The load settled on its residency and read the dense banks: build the
     /// MTP head's draft banks, then start any direct expert fill. A head the
     /// host cannot stage keeps its drafts on the row reader for the process.
+    #[allow(dead_code)]
     pub(in super::super) fn finish_load(&mut self) -> Result<()> {
-        if self.plan.direct || self.slot_bank_budget.is_some() {
-            self.finish_load_with(&mut super::super::memory::admit_direct)
-        } else {
-            self.finish_load_with(&mut super::super::memory::admit)
-        }
+        self.prepare_post_hot_banks()?;
+        self.start_direct_fill()
     }
 
     /// `finish_load` without the live host admission (see
@@ -3282,15 +3357,7 @@ impl Store {
     }
 
     pub fn finish_load_with(&mut self, admit: &mut impl FnMut(u64) -> Result<()>) -> Result<()> {
-        if !self.gguf && self.has_any_nvfp4_experts() {
-            self.load_nvfp4_experts_with(admit)?;
-        }
-        if let Err(error) = self.prepare_mtp_expert_banks_with(admit) {
-            tracing::warn!(
-                reason = %error.reason,
-                "Qwen4 MTP expert banks unavailable; drafts read expert rows"
-            );
-        }
+        self.prepare_post_hot_banks_with(admit)?;
         self.start_direct_fill()
     }
 
@@ -3316,7 +3383,12 @@ impl Store {
         }
         let routed = self.slot_routed_bytes()?;
         let largest_layer = self.largest_routed_layer_bytes()?;
-        let fixed = self.plan.hot_bytes.saturating_sub(routed);
+        let fixed = self
+            .plan
+            .hot_bytes
+            .saturating_sub(routed)
+            .saturating_add(self.resident_token_embd_bytes()?);
+        let read_staging = self.read_staging_bytes()?;
         // Auxiliary checkpoints are attached before this bootstrap decision.
         // Reserve their actual inventory up to the existing auxiliary ceiling;
         // text-only loads can spend the remainder on warm experts. Always keep
@@ -3334,7 +3406,7 @@ impl Store {
             0
         };
         let draft = self.mtp_bank_bytes()?.max(admissible);
-        let reserve = allowance.max(draft.saturating_add(MAX_READ_BYTES * 6));
+        let reserve = allowance.max(draft.saturating_add(read_staging));
         let bytes = self
             .cache_limit
             .saturating_sub(fixed)
@@ -3350,7 +3422,7 @@ impl Store {
             let staged_bytes = self
                 .cache_limit
                 .saturating_sub(fixed)
-                .saturating_sub(MAX_READ_BYTES * 6);
+                .saturating_sub(read_staging);
             let staging_cap = staged_bytes as u128 * experts as u128
                 / routed.saturating_add(largest_layer) as u128;
             auxiliary_cap.min(staging_cap).min(experts as u128) as usize
@@ -3432,7 +3504,7 @@ impl Store {
     }
 
     /// Routed main-network expert bytes the slots serve.
-    fn slot_routed_bytes(&self) -> Result<u64> {
+    pub fn slot_routed_bytes(&self) -> Result<u64> {
         self.tensors
             .iter()
             .filter(|(name, _)| {
@@ -3524,9 +3596,10 @@ impl Store {
             .iter()
             .try_fold(0u64, |n, w| w.bytes().map(|b| n + b * capacity as u64))?;
         // A single layer cannot bypass the same staging and system reserve.
-        self.evict_to(self.cache_limit.saturating_sub(bytes + MAX_READ_BYTES * 3))?;
+        let staging = self.import_staging_bytes()?;
+        self.evict_to(self.cache_limit.saturating_sub(bytes + staging))?;
         super::super::memory::maintain_freelist(self.plan.physical_bytes);
-        admit(bytes + MAX_READ_BYTES * 3)?;
+        admit(bytes + staging)?;
         let banks = allocate_slot_banks(self, &names, &prototypes, capacity)?;
         self.slot_bytes += bytes;
         self.cache_bytes += bytes;
