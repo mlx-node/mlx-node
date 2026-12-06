@@ -435,7 +435,7 @@ describe('temporary HTTP voice resources', () => {
     const native = deferred<string>();
     vi.mocked(fake.backend.prepareVoice).mockImplementationOnce(() => native.promise);
     const response = create(url, {}, wav(), 'audio_sample', keepAliveFetch);
-    await vi.waitFor(() => expect(fake.backend.prepareVoice).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(fake.backend.prepareVoice).toHaveBeenCalledTimes(1), { timeout: 10_000 });
     let closed = false;
     const closing = server.close().then((result) => {
       closed = true;

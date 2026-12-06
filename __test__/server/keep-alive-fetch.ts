@@ -14,10 +14,21 @@ export async function keepAliveFetch(url: string, init: RequestInit): Promise<Re
       url,
       { method: request.method, headers: Object.fromEntries(request.headers), agent: keepAliveAgent },
       (res) => {
-        const headers = new Headers();
-        for (const [name, value] of Object.entries(res.headers))
-          if (value !== undefined) headers.set(name, String(value));
-        resolve(new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>, { status: res.statusCode, headers }));
+        try {
+          const headers = new Headers();
+          for (const [name, value] of Object.entries(res.headers))
+            if (value !== undefined) headers.set(name, String(value));
+          const status = res.statusCode ?? 0;
+          // Response() throws on a body for these statuses.
+          const empty = status === 204 || status === 205 || status === 304;
+          if (empty) res.resume();
+          resolve(
+            new Response(empty ? null : (Readable.toWeb(res) as ReadableStream<Uint8Array>), { status, headers }),
+          );
+        } catch (error) {
+          res.destroy();
+          reject(error);
+        }
       },
     );
     req.on('error', reject);

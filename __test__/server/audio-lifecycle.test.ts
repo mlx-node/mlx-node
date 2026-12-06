@@ -205,7 +205,8 @@ it.each(['json', 'text'] as const)(
     });
     // Observe any transport failure immediately, including against the old implementation.
     void response.catch(() => {});
-    await vi.waitFor(() => expect(startTranscription).toHaveBeenCalledOnce());
+    // Upload, temp file and WAV read come first: give that disk I/O more than waitFor's 1 s default.
+    await vi.waitFor(() => expect(startTranscription).toHaveBeenCalledOnce(), { timeout: 10_000 });
     let closed = false;
     // The 503 waits for temp-file cleanup I/O: a grace below the server's default measures disk speed, not a hang.
     const closing = server.close().then((result) => {
@@ -262,7 +263,7 @@ it('shutdown terminates ASR SSE with one error after disposing its stream', asyn
   });
   const body = res.text();
   void body.catch(() => {});
-  await vi.waitFor(() => expect(feed).toHaveBeenCalledTimes(2));
+  await vi.waitFor(() => expect(feed).toHaveBeenCalledTimes(2), { timeout: 10_000 });
   expect((await server.close()).forced).toBe(false);
   expect(dispose).toHaveBeenCalledOnce();
   const events = await body;
