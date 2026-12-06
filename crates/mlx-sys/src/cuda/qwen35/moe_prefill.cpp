@@ -28,6 +28,7 @@ constexpr int kFmtNVFP4 = 32;
 constexpr int kMaxExperts = 512;
 constexpr int kMaxTopK = 16;
 constexpr int kFewMaxRows = 16;
+constexpr size_t kIdleResidentBytes = 32ULL << 20;
 
 static const char qwen35_moe_source[] =
 #include "cuda/ptx_helpers.cu.inc"
@@ -111,9 +112,9 @@ inline uint32_t moe_persistent_grid(
 }
 
 // Persistent per-(device, stream) workspace for M <= 16 (decode / verify).
-// Eliminates per-layer cu::malloc_async overhead across all 40 Qwen3.5 MoE
-// layers; generation-gated completion handler returns buffers to MLX's cache
-// once the stream finishes queued work.
+// Keeps decode/verify workspaces (<= 32 MiB) resident across token syncs for
+// zero malloc/free churn and CUDA Graph pointer stability; oversized workspaces
+// (> 32 MiB) are returned to MLX's cache once the stream goes idle.
 struct Qwen35MoeFewWorkspace {
   std::mutex mu;
   uint64_t use_gen = 0;
@@ -135,6 +136,26 @@ struct Qwen35MoeFewWorkspace {
   std::optional<array> mid_q;
   std::optional<array> mid_scales;
   std::optional<array> mid_qsums;
+  // On-demand M = 2..16 unique-expert grouping planner buffers
+  std::optional<array> unique_experts;
+  std::optional<array> bucket_offsets;
+  std::optional<array> pair_indices;
+  std::optional<array> pair_tokens;
+  std::optional<array> num_unique;
+
+  static size_t opt_bytes(const std::optional<array>& a) {
+    return a ? a->nbytes() : 0;
+  }
+
+  size_t total_bytes_locked() const {
+    return opt_bytes(expert_ids) + opt_bytes(expert_weights) + opt_bytes(mid) +
+        opt_bytes(router_logits_f32) + opt_bytes(down_out) +
+        opt_bytes(xq) + opt_bytes(x_scales) + opt_bytes(x_qsums) +
+        opt_bytes(mid_q) + opt_bytes(mid_scales) + opt_bytes(mid_qsums) +
+        opt_bytes(unique_experts) + opt_bytes(bucket_offsets) +
+        opt_bytes(pair_indices) + opt_bytes(pair_tokens) +
+        opt_bytes(num_unique);
+  }
 
   void reset_locked() {
     expert_ids.reset();
@@ -148,6 +169,11 @@ struct Qwen35MoeFewWorkspace {
     mid_q.reset();
     mid_scales.reset();
     mid_qsums.reset();
+    unique_experts.reset();
+    bucket_offsets.reset();
+    pair_indices.reset();
+    pair_tokens.reset();
+    num_unique.reset();
     cap_m = 0;
     cap_p = 0;
     cap_e = 0;
@@ -158,10 +184,10 @@ struct Qwen35MoeFewWorkspace {
   void ensure_locked(
       int M, int P, int E, int H, int I,
       bool need_rlogits, bool need_down_out,
-      bool need_kq_x, bool need_kq_mid,
+      bool need_kq_x, bool need_kq_mid, bool need_plan,
       cu::CommandEncoder& encoder) {
     const bool grow = (M > cap_m || P > cap_p || H > cap_h || I > cap_i ||
-                       (need_rlogits && E > cap_e) ||
+                       ((need_rlogits || need_plan) && E > cap_e) ||
                        !expert_ids || !expert_weights || !mid);
     const bool alloc_rlogits = need_rlogits && (grow || !router_logits_f32);
     const bool alloc_down_out = need_down_out && (grow || !down_out);
@@ -169,8 +195,11 @@ struct Qwen35MoeFewWorkspace {
         need_kq_x && (grow || !xq || !x_scales || !x_qsums);
     const bool alloc_kq_mid =
         need_kq_mid && (grow || !mid_q || !mid_scales || !mid_qsums);
+    const bool alloc_plan =
+        need_plan && (grow || !unique_experts || !bucket_offsets ||
+                      !pair_indices || !pair_tokens || !num_unique);
     if (!grow && !alloc_rlogits && !alloc_down_out && !alloc_kq_x &&
-        !alloc_kq_mid) {
+        !alloc_kq_mid && !alloc_plan) {
       return;
     }
 
@@ -186,6 +215,8 @@ struct Qwen35MoeFewWorkspace {
     std::optional<array> next_router_logits_f32, next_down_out;
     std::optional<array> next_xq, next_x_scales, next_x_qsums;
     std::optional<array> next_mid_q, next_mid_scales, next_mid_qsums;
+    std::optional<array> next_unique_experts, next_bucket_offsets;
+    std::optional<array> next_pair_indices, next_pair_tokens, next_num_unique;
 
     if (grow) {
       next_expert_ids = alloc_persistent({bp}, int32, encoder);
@@ -208,10 +239,17 @@ struct Qwen35MoeFewWorkspace {
       next_mid_scales = alloc_persistent({bp, bi / 256}, float32, encoder);
       next_mid_qsums = alloc_persistent({bp, bi / 32}, int16, encoder);
     }
+    if (alloc_plan) {
+      next_unique_experts = alloc_persistent({be}, int32, encoder);
+      next_bucket_offsets = alloc_persistent({be + 1}, int32, encoder);
+      next_pair_indices = alloc_persistent({bp}, int32, encoder);
+      next_pair_tokens = alloc_persistent({bp}, int32, encoder);
+      next_num_unique = alloc_persistent({1}, int32, encoder);
+    }
 
     // Atomically publish new buffers + capacities, then retire replaced ones
     // through encoder completion.
-    std::optional<array> old_bufs[11];
+    std::optional<array> old_bufs[16];
     size_t n_old = 0;
     auto stage_retire = [&](std::optional<array>& slot) {
       if (slot) {
@@ -231,6 +269,11 @@ struct Qwen35MoeFewWorkspace {
       stage_retire(mid_q);
       stage_retire(mid_scales);
       stage_retire(mid_qsums);
+      stage_retire(unique_experts);
+      stage_retire(bucket_offsets);
+      stage_retire(pair_indices);
+      stage_retire(pair_tokens);
+      stage_retire(num_unique);
 
       expert_ids = std::move(next_expert_ids);
       expert_weights = std::move(next_expert_weights);
@@ -264,6 +307,18 @@ struct Qwen35MoeFewWorkspace {
       mid_q = std::move(next_mid_q);
       mid_scales = std::move(next_mid_scales);
       mid_qsums = std::move(next_mid_qsums);
+    }
+    if (alloc_plan) {
+      stage_retire(unique_experts);
+      stage_retire(bucket_offsets);
+      stage_retire(pair_indices);
+      stage_retire(pair_tokens);
+      stage_retire(num_unique);
+      unique_experts = std::move(next_unique_experts);
+      bucket_offsets = std::move(next_bucket_offsets);
+      pair_indices = std::move(next_pair_indices);
+      pair_tokens = std::move(next_pair_tokens);
+      num_unique = std::move(next_num_unique);
     }
     for (size_t i = 0; i < n_old; ++i) {
       encoder.add_temporary(std::move(*old_bufs[i]));
@@ -318,6 +373,23 @@ struct Qwen35MoePrefillWorkspace {
   std::optional<array> mid_fp4;
   std::optional<array> mid_fp4_sc;
   std::optional<array> mid_inv_g;
+
+  static size_t opt_bytes(const std::optional<array>& a) {
+    return a ? a->nbytes() : 0;
+  }
+
+  size_t total_bytes_locked() const {
+    return opt_bytes(expert_ids) + opt_bytes(expert_weights) +
+        opt_bytes(sorted_pairs) + opt_bytes(inv_perm) +
+        opt_bytes(tile_expert) + opt_bytes(tile_begin) +
+        opt_bytes(tile_end) + opt_bytes(num_tiles) +
+        opt_bytes(mid) + opt_bytes(down_out) +
+        opt_bytes(router_logits_f32) +
+        opt_bytes(xq) + opt_bytes(x_scales) + opt_bytes(x_qsums) +
+        opt_bytes(mid_q) + opt_bytes(mid_scales) + opt_bytes(mid_qsums) +
+        opt_bytes(x_fp4) + opt_bytes(x_fp4_sc) + opt_bytes(x_inv_g) +
+        opt_bytes(mid_fp4) + opt_bytes(mid_fp4_sc) + opt_bytes(mid_inv_g);
+  }
 
   void reset_locked() {
     expert_ids.reset();
@@ -599,7 +671,9 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
       bool router_is_weight,
       int g_fmt, int u_fmt, int d_fmt,
       int idx_bg, int idx_bu, int idx_bd,
-      int idx_go, int idx_uo, int idx_do)
+      int idx_go, int idx_uo, int idx_do,
+      bool prefer_lower_id = false,
+      bool force_fp32_softmax = false)
       : UnaryPrimitive(stream),
         E_(E),
         H_(H),
@@ -615,7 +689,9 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
         idx_bd_(idx_bd),
         idx_go_(idx_go),
         idx_uo_(idx_uo),
-        idx_do_(idx_do) {}
+        idx_do_(idx_do),
+        prefer_lower_id_(prefer_lower_id),
+        force_fp32_softmax_(force_fp32_softmax) {}
 
   void eval_cpu(const std::vector<array>&, array&) override {
     throw std::runtime_error("Qwen35MoeCuda requires CUDA");
@@ -688,6 +764,7 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
     const bool dn_kq = is_kquant_fmt(d_fmt_);
     const int cc_major = encoder.device().compute_capability_major();
     const bool use_hw_fp4 = (cc_major >= 12);
+    const bool use_q6k_bf16 = (cc_major >= 8);
 
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
 
@@ -695,12 +772,13 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
       eval_few(
           encoder, x, rinput, rinput_bf16, shared_out, shared_logits,
           slogits_bf16, wg, sg, bg, g_outer, wu, su, bu, u_outer,
-          wd, sd, bd, d_outer, out, M, P, gu_kq, dn_kq);
+          wd, sd, bd, d_outer, out, M, P, gu_kq, dn_kq, use_q6k_bf16);
     } else {
       eval_prefill(
           encoder, x, rinput, rinput_bf16, shared_out, shared_logits,
           slogits_bf16, wg, sg, bg, g_outer, wu, su, bu, u_outer,
-          wd, sd, bd, d_outer, out, M, P, max_tiles, gu_kq, dn_kq, use_hw_fp4);
+          wd, sd, bd, d_outer, out, M, P, max_tiles, gu_kq, dn_kq,
+          use_hw_fp4, use_q6k_bf16);
     }
   }
 
@@ -714,7 +792,9 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
         g_fmt_ == rhs->g_fmt_ && u_fmt_ == rhs->u_fmt_ && d_fmt_ == rhs->d_fmt_ &&
         idx_bg_ == rhs->idx_bg_ && idx_bu_ == rhs->idx_bu_ &&
         idx_bd_ == rhs->idx_bd_ && idx_go_ == rhs->idx_go_ &&
-        idx_uo_ == rhs->idx_uo_ && idx_do_ == rhs->idx_do_;
+        idx_uo_ == rhs->idx_uo_ && idx_do_ == rhs->idx_do_ &&
+        prefer_lower_id_ == rhs->prefer_lower_id_ &&
+        force_fp32_softmax_ == rhs->force_fp32_softmax_;
   }
 
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
@@ -779,9 +859,11 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
     encoder.set_input_array(rlogits);
     encoder.set_output_array(expert_ids);
     encoder.set_output_array(expert_weights);
+    const bool eff_round_bf16 = force_fp32_softmax_ ? false : round_bf16;
     const std::string entry = std::string("q35_moe_router_topk_cuda<") +
         (input_bf16 ? "true" : "false") + ", " +
-        (round_bf16 ? "true" : "false") + ">";
+        (eff_round_bf16 ? "true" : "false") + ", " +
+        (prefer_lower_id_ ? "true" : "false") + ">";
     auto k_router = cu::jit_kernel(encoder.device(), qwen35_moe_source, entry);
     cu::KernelArgs args;
     args.append(rlogits);
@@ -853,44 +935,65 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
       const std::optional<array>& u_outer,
       const array& wd, const array& sd, const std::optional<array>& bd,
       const std::optional<array>& d_outer,
-      array& out, int M, int P, bool gu_kq, bool dn_kq) {
+      array& out, int M, int P, bool gu_kq, bool dn_kq, bool use_q6k_bf16) {
     const bool use_m1_fused = (M == 1);
     const bool need_down_out = !use_m1_fused;
+    const bool use_grouped_kq = (!use_m1_fused) && (gu_kq || dn_kq);
+    const bool use_q6k_bf16_gu =
+        use_grouped_kq && use_q6k_bf16 && (g_fmt_ == kFmtQ6K) &&
+        (u_fmt_ == kFmtQ6K);
+    const bool use_q6k_bf16_dn =
+        use_grouped_kq && use_q6k_bf16 && (d_fmt_ == kFmtQ6K);
+    const bool need_i8_x = gu_kq && !use_q6k_bf16_gu;
+    const bool need_i8_mid = dn_kq && !use_q6k_bf16_dn;
+    const int cuda_dev = encoder.device().cuda_device();
 
-    auto& ws = get_few_workspace(
-        encoder.device().cuda_device(), stream().index);
+    auto& ws = get_few_workspace(cuda_dev, stream().index);
     uint64_t my_gen = 0;
+    size_t ws_bytes = 0;
     std::optional<array> ids_ref, wts_ref, mid_ref, dn_ref, rlog_ref;
     std::optional<array> xq_ref, xsc_ref, xqs_ref;
     std::optional<array> mq_ref, msc_ref, mqs_ref;
+    std::optional<array> ue_ref, bo_ref, pi_ref, pt_ref, nu_ref;
     {
       std::lock_guard<std::mutex> lk(ws.mu);
       ws.ensure_locked(
-          M, P, E_, H_, I_, router_is_weight_, need_down_out, gu_kq, dn_kq,
-          encoder);
+          M, P, E_, H_, I_, router_is_weight_, need_down_out, need_i8_x,
+          need_i8_mid, use_grouped_kq, encoder);
       my_gen = ++ws.use_gen;
+      ws_bytes = ws.total_bytes_locked();
       ids_ref = *ws.expert_ids;
       wts_ref = *ws.expert_weights;
       mid_ref = *ws.mid;
       if (router_is_weight_) rlog_ref = *ws.router_logits_f32;
       if (need_down_out) dn_ref = *ws.down_out;
-      if (gu_kq) {
+      if (need_i8_x) {
         xq_ref = *ws.xq;
         xsc_ref = *ws.x_scales;
         xqs_ref = *ws.x_qsums;
       }
-      if (dn_kq) {
+      if (need_i8_mid) {
         mq_ref = *ws.mid_q;
         msc_ref = *ws.mid_scales;
         mqs_ref = *ws.mid_qsums;
       }
-    }
-    encoder.add_completed_handler([&ws, my_gen]() {
-      std::lock_guard<std::mutex> lk(ws.mu);
-      if (ws.use_gen == my_gen) {
-        ws.reset_locked();
+      if (use_grouped_kq) {
+        ue_ref = *ws.unique_experts;
+        bo_ref = *ws.bucket_offsets;
+        pi_ref = *ws.pair_indices;
+        pt_ref = *ws.pair_tokens;
+        nu_ref = *ws.num_unique;
       }
-    });
+    }
+    if (ws_bytes > kIdleResidentBytes) {
+      encoder.add_completed_handler([&ws, my_gen]() {
+        std::lock_guard<std::mutex> lk(ws.mu);
+        if (ws.use_gen == my_gen &&
+            ws.total_bytes_locked() > kIdleResidentBytes) {
+          ws.reset_locked();
+        }
+      });
+    }
 
     const array& expert_ids = *ids_ref;
     const array& expert_weights = *wts_ref;
@@ -906,44 +1009,154 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
           encoder, rinput, rinput_bf16, rinput_bf16, expert_ids, expert_weights, M);
     }
 
-    // 2. Gate + Up + SwiGLU -> mid[P, I]
-    if (gu_kq) {
-      launch_quantize_i8(encoder, x, *xq_ref, *xsc_ref, *xqs_ref, M, H_);
-
-      encoder.set_input_array(wg);
-      encoder.set_input_array(sg);
-      encoder.set_input_array(*bg);
-      encoder.set_input_array(wu);
-      encoder.set_input_array(su);
-      encoder.set_input_array(*bu);
-      encoder.set_input_array(*xq_ref);
-      encoder.set_input_array(*xsc_ref);
-      encoder.set_input_array(*xqs_ref);
+    // 1B. M = 2..16 K-quant: 1-CTA unique-expert grouping planner so colliding
+    //     experts stream from DRAM ONCE across all tokens in the verify tree.
+    const uint32_t p_max = static_cast<uint32_t>(std::min(P, E_));
+    if (use_grouped_kq) {
       encoder.set_input_array(expert_ids);
-      encoder.set_output_array(mid);
-      const std::string entry = "q35_moe_few_gate_up_swiglu_kq<" +
-          std::to_string(g_fmt_) + ", " + std::to_string(u_fmt_) + ">";
-      auto k_gu = cu::jit_kernel(encoder.device(), qwen35_moe_source, entry);
+      encoder.set_output_array(*ue_ref);
+      encoder.set_output_array(*bo_ref);
+      encoder.set_output_array(*pi_ref);
+      encoder.set_output_array(*pt_ref);
+      encoder.set_output_array(*nu_ref);
+      auto k_plan = cu::jit_kernel(
+          encoder.device(), qwen35_moe_source, "q35_moe_plan_few");
       cu::KernelArgs args;
-      args.append(wg);
-      args.append(sg);
-      args.append(*bg);
-      args.append(wu);
-      args.append(su);
-      args.append(*bu);
-      args.append(*xq_ref);
-      args.append(*xsc_ref);
-      args.append(*xqs_ref);
       args.append(expert_ids);
-      args.append(mid);
-      args.append<int32_t>(I_);
-      args.append<int32_t>(H_);
+      args.append(*ue_ref);
+      args.append(*bo_ref);
+      args.append(*pi_ref);
+      args.append(*pt_ref);
+      args.append(*nu_ref);
+      args.append<int32_t>(M);
       args.append<int32_t>(top_k_);
       args.append<int32_t>(E_);
       encoder.add_kernel_node_raw(
-          k_gu,
-          dim3(static_cast<uint32_t>((I_ + 3) / 4), static_cast<uint32_t>(P), 1),
-          dim3(32, 4, 1), {}, 0, args.args());
+          k_plan, dim3(1, 1, 1), dim3(256, 1, 1), {}, 0, args.args());
+    }
+
+    // 2. Gate + Up + SwiGLU -> mid[P, I]
+    if (gu_kq) {
+      if (use_q6k_bf16_gu) {
+        encoder.set_input_array(wg);
+        encoder.set_input_array(sg);
+        encoder.set_input_array(*bg);
+        encoder.set_input_array(wu);
+        encoder.set_input_array(su);
+        encoder.set_input_array(*bu);
+        encoder.set_input_array(x);
+        encoder.set_input_array(*ue_ref);
+        encoder.set_input_array(*bo_ref);
+        encoder.set_input_array(*pi_ref);
+        encoder.set_input_array(*pt_ref);
+        encoder.set_input_array(*nu_ref);
+        encoder.set_output_array(mid);
+        auto k_gu = cu::jit_kernel(
+            encoder.device(), qwen35_moe_source,
+            "q35_moe_few_grouped_gate_up_swiglu_q6k_bf16");
+        ensure_smem_carveout(k_gu, 100);
+        const uint32_t grid_x = moe_persistent_grid(
+            k_gu, cuda_dev, static_cast<int>(p_max) * (I_ / 64), 128);
+        cu::KernelArgs args;
+        args.append(wg);
+        args.append(sg);
+        args.append(*bg);
+        args.append(wu);
+        args.append(su);
+        args.append(*bu);
+        args.append(x);
+        args.append(*ue_ref);
+        args.append(*bo_ref);
+        args.append(*pi_ref);
+        args.append(*pt_ref);
+        args.append(*nu_ref);
+        args.append(mid);
+        args.append<int32_t>(I_);
+        args.append<int32_t>(H_);
+        encoder.add_kernel_node_raw(
+            k_gu, dim3(grid_x, 1, 1), dim3(32, 4, 1), {}, 0, args.args());
+      } else {
+        launch_quantize_i8(encoder, x, *xq_ref, *xsc_ref, *xqs_ref, M, H_);
+
+        if (use_grouped_kq) {
+          encoder.set_input_array(wg);
+          encoder.set_input_array(sg);
+          encoder.set_input_array(*bg);
+          encoder.set_input_array(wu);
+          encoder.set_input_array(su);
+          encoder.set_input_array(*bu);
+          encoder.set_input_array(*xq_ref);
+          encoder.set_input_array(*xsc_ref);
+          encoder.set_input_array(*xqs_ref);
+          encoder.set_input_array(*ue_ref);
+          encoder.set_input_array(*bo_ref);
+          encoder.set_input_array(*pi_ref);
+          encoder.set_input_array(*pt_ref);
+          encoder.set_input_array(*nu_ref);
+          encoder.set_output_array(mid);
+          const std::string entry = "q35_moe_few_grouped_gate_up_swiglu_kq<" +
+              std::to_string(g_fmt_) + ", " + std::to_string(u_fmt_) + ">";
+          auto k_gu = cu::jit_kernel(encoder.device(), qwen35_moe_source, entry);
+          ensure_smem_carveout(k_gu, 100);
+          cu::KernelArgs args;
+          args.append(wg);
+          args.append(sg);
+          args.append(*bg);
+          args.append(wu);
+          args.append(su);
+          args.append(*bu);
+          args.append(*xq_ref);
+          args.append(*xsc_ref);
+          args.append(*xqs_ref);
+          args.append(*ue_ref);
+          args.append(*bo_ref);
+          args.append(*pi_ref);
+          args.append(*pt_ref);
+          args.append(*nu_ref);
+          args.append(mid);
+          args.append<int32_t>(I_);
+          args.append<int32_t>(H_);
+          encoder.add_kernel_node_raw(
+              k_gu,
+              dim3(static_cast<uint32_t>(I_ / 32), p_max, 1),
+              dim3(32, 2, 1), {}, 0, args.args());
+        } else {
+          encoder.set_input_array(wg);
+          encoder.set_input_array(sg);
+          encoder.set_input_array(*bg);
+          encoder.set_input_array(wu);
+          encoder.set_input_array(su);
+          encoder.set_input_array(*bu);
+          encoder.set_input_array(*xq_ref);
+          encoder.set_input_array(*xsc_ref);
+          encoder.set_input_array(*xqs_ref);
+          encoder.set_input_array(expert_ids);
+          encoder.set_output_array(mid);
+          const std::string entry = "q35_moe_few_gate_up_swiglu_kq<" +
+              std::to_string(g_fmt_) + ", " + std::to_string(u_fmt_) + ">";
+          auto k_gu = cu::jit_kernel(encoder.device(), qwen35_moe_source, entry);
+          cu::KernelArgs args;
+          args.append(wg);
+          args.append(sg);
+          args.append(*bg);
+          args.append(wu);
+          args.append(su);
+          args.append(*bu);
+          args.append(*xq_ref);
+          args.append(*xsc_ref);
+          args.append(*xqs_ref);
+          args.append(expert_ids);
+          args.append(mid);
+          args.append<int32_t>(I_);
+          args.append<int32_t>(H_);
+          args.append<int32_t>(top_k_);
+          args.append<int32_t>(E_);
+          encoder.add_kernel_node_raw(
+              k_gu,
+              dim3(static_cast<uint32_t>((I_ + 3) / 4), static_cast<uint32_t>(P), 1),
+              dim3(32, 4, 1), {}, 0, args.args());
+        }
+      }
     } else {
       encoder.set_input_array(wg);
       encoder.set_input_array(sg);
@@ -990,15 +1203,22 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
       encoder.set_output_array(mid);
       if (rlog_ref) encoder.set_output_array(*rlog_ref);
       if (dn_ref) encoder.set_output_array(*dn_ref);
-      if (gu_kq) {
+      if (need_i8_x) {
         encoder.set_output_array(*xq_ref);
         encoder.set_output_array(*xsc_ref);
         encoder.set_output_array(*xqs_ref);
       }
-      if (dn_kq) {
+      if (need_i8_mid) {
         encoder.set_output_array(*mq_ref);
         encoder.set_output_array(*msc_ref);
         encoder.set_output_array(*mqs_ref);
+      }
+      if (use_grouped_kq) {
+        encoder.set_output_array(*ue_ref);
+        encoder.set_output_array(*bo_ref);
+        encoder.set_output_array(*pi_ref);
+        encoder.set_output_array(*pt_ref);
+        encoder.set_output_array(*nu_ref);
       }
     };
 
@@ -1079,35 +1299,73 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
     // 3B. M = 2..16: Down projection -> down_out[P, H] + zero-atomic combine
     const array& down_out = *dn_ref;
     if (dn_kq) {
-      launch_quantize_i8(encoder, mid, *mq_ref, *msc_ref, *mqs_ref, P, I_);
+      if (use_q6k_bf16_dn) {
+        encoder.set_input_array(wd);
+        encoder.set_input_array(sd);
+        encoder.set_input_array(*bd);
+        encoder.set_input_array(mid);
+        encoder.set_input_array(*ue_ref);
+        encoder.set_input_array(*bo_ref);
+        encoder.set_input_array(*pi_ref);
+        encoder.set_input_array(*nu_ref);
+        encoder.set_output_array(down_out);
+        auto k_dn = cu::jit_kernel(
+            encoder.device(), qwen35_moe_source,
+            "q35_moe_few_grouped_down_q6k_bf16");
+        ensure_smem_carveout(k_dn, 100);
+        const uint32_t grid_x = moe_persistent_grid(
+            k_dn, cuda_dev, static_cast<int>(p_max) * (H_ / 64), 128);
+        cu::KernelArgs args;
+        args.append(wd);
+        args.append(sd);
+        args.append(*bd);
+        args.append(mid);
+        args.append(*ue_ref);
+        args.append(*bo_ref);
+        args.append(*pi_ref);
+        args.append(*nu_ref);
+        args.append(down_out);
+        args.append<int32_t>(H_);
+        args.append<int32_t>(I_);
+        encoder.add_kernel_node_raw(
+            k_dn, dim3(grid_x, 1, 1), dim3(32, 4, 1), {}, 0, args.args());
+      } else {
+        launch_quantize_i8(encoder, mid, *mq_ref, *msc_ref, *mqs_ref, P, I_);
 
-      encoder.set_input_array(wd);
-      encoder.set_input_array(sd);
-      encoder.set_input_array(*bd);
-      encoder.set_input_array(*mq_ref);
-      encoder.set_input_array(*msc_ref);
-      encoder.set_input_array(*mqs_ref);
-      encoder.set_input_array(expert_ids);
-      encoder.set_output_array(down_out);
-      const std::string entry =
-          "q35_moe_few_down_kq<" + std::to_string(d_fmt_) + ">";
-      auto k_dn = cu::jit_kernel(encoder.device(), qwen35_moe_source, entry);
-      cu::KernelArgs args;
-      args.append(wd);
-      args.append(sd);
-      args.append(*bd);
-      args.append(*mq_ref);
-      args.append(*msc_ref);
-      args.append(*mqs_ref);
-      args.append(expert_ids);
-      args.append(down_out);
-      args.append<int32_t>(H_);
-      args.append<int32_t>(I_);
-      args.append<int32_t>(E_);
-      encoder.add_kernel_node_raw(
-          k_dn,
-          dim3(static_cast<uint32_t>((H_ + 3) / 4), static_cast<uint32_t>(P), 1),
-          dim3(32, 4, 1), {}, 0, args.args());
+        encoder.set_input_array(wd);
+        encoder.set_input_array(sd);
+        encoder.set_input_array(*bd);
+        encoder.set_input_array(*mq_ref);
+        encoder.set_input_array(*msc_ref);
+        encoder.set_input_array(*mqs_ref);
+        encoder.set_input_array(*ue_ref);
+        encoder.set_input_array(*bo_ref);
+        encoder.set_input_array(*pi_ref);
+        encoder.set_input_array(*nu_ref);
+        encoder.set_output_array(down_out);
+        const std::string entry =
+            "q35_moe_few_grouped_down_kq<" + std::to_string(d_fmt_) + ">";
+        auto k_dn = cu::jit_kernel(encoder.device(), qwen35_moe_source, entry);
+        ensure_smem_carveout(k_dn, 100);
+        cu::KernelArgs args;
+        args.append(wd);
+        args.append(sd);
+        args.append(*bd);
+        args.append(*mq_ref);
+        args.append(*msc_ref);
+        args.append(*mqs_ref);
+        args.append(*ue_ref);
+        args.append(*bo_ref);
+        args.append(*pi_ref);
+        args.append(*nu_ref);
+        args.append(down_out);
+        args.append<int32_t>(H_);
+        args.append<int32_t>(I_);
+        encoder.add_kernel_node_raw(
+            k_dn,
+            dim3(static_cast<uint32_t>(H_ / 32), p_max, 1),
+            dim3(32, 2, 1), {}, 0, args.args());
+      }
     } else {
       encoder.set_input_array(wd);
       encoder.set_input_array(sd);
@@ -1177,7 +1435,13 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
       const array& wd, const array& sd, const std::optional<array>& bd,
       const std::optional<array>& d_outer,
       array& out, int M, int P, int max_tiles,
-      bool gu_kq, bool dn_kq, bool use_hw_fp4) {
+      bool gu_kq, bool dn_kq, bool use_hw_fp4, bool use_q6k_bf16) {
+    const bool use_q6k_bf16_gu =
+        gu_kq && use_q6k_bf16 && (g_fmt_ == kFmtQ6K) && (u_fmt_ == kFmtQ6K);
+    const bool use_q6k_bf16_dn =
+        dn_kq && use_q6k_bf16 && (d_fmt_ == kFmtQ6K);
+    const bool need_i8_x = gu_kq && !use_q6k_bf16_gu;
+    const bool need_i8_mid = dn_kq && !use_q6k_bf16_dn;
     const bool need_fp4_x = (!gu_kq) && use_hw_fp4;
     const bool need_fp4_mid = (!dn_kq) && use_hw_fp4;
     const int max_hot_tiles = (P >= 33) ? (std::min(E_, P / 33) + P / 64) : 0;
@@ -1186,6 +1450,7 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
 
     auto& ws = get_prefill_workspace(cuda_dev, stream().index);
     uint64_t my_gen = 0;
+    size_t pf_bytes = 0;
     std::optional<array> ids_ref, wts_ref, sp_ref, inv_ref, rlog_ref;
     std::optional<array> te_ref, tb_ref, tend_ref, nt_ref, mid_ref, dn_ref;
     std::optional<array> xq_ref, xsc_ref, xqs_ref;
@@ -1196,8 +1461,9 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
       std::lock_guard<std::mutex> lk(ws.mu);
       ws.ensure_locked(
           M, P, E_, max_tiles, H_, I_, router_is_weight_,
-          gu_kq, dn_kq, need_fp4_x, need_fp4_mid, encoder);
+          need_i8_x, need_i8_mid, need_fp4_x, need_fp4_mid, encoder);
       my_gen = ++ws.use_gen;
+      pf_bytes = ws.total_bytes_locked();
       ids_ref = *ws.expert_ids;
       wts_ref = *ws.expert_weights;
       sp_ref = *ws.sorted_pairs;
@@ -1209,12 +1475,12 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
       mid_ref = *ws.mid;
       dn_ref = *ws.down_out;
       if (router_is_weight_) rlog_ref = *ws.router_logits_f32;
-      if (gu_kq) {
+      if (need_i8_x) {
         xq_ref = *ws.xq;
         xsc_ref = *ws.x_scales;
         xqs_ref = *ws.x_qsums;
       }
-      if (dn_kq) {
+      if (need_i8_mid) {
         mq_ref = *ws.mid_q;
         msc_ref = *ws.mid_scales;
         mqs_ref = *ws.mid_qsums;
@@ -1230,12 +1496,15 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
         minv_ref = *ws.mid_inv_g;
       }
     }
-    encoder.add_completed_handler([&ws, my_gen]() {
-      std::lock_guard<std::mutex> lk(ws.mu);
-      if (ws.use_gen == my_gen) {
-        ws.reset_locked();
-      }
-    });
+    if (pf_bytes > kIdleResidentBytes) {
+      encoder.add_completed_handler([&ws, my_gen]() {
+        std::lock_guard<std::mutex> lk(ws.mu);
+        if (ws.use_gen == my_gen &&
+            ws.total_bytes_locked() > kIdleResidentBytes) {
+          ws.reset_locked();
+        }
+      });
+    }
 
     const array& expert_ids = *ids_ref;
     const array& expert_weights = *wts_ref;
@@ -1284,7 +1553,51 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
     }
 
     // 3. Grouped Gate + Up + SwiGLU -> BF16 mid[P, I] (double-buffered BN=64)
-    if (gu_kq) {
+    if (use_q6k_bf16_gu) {
+      auto launch_gu_q6k_bf16 = [&](int bm, bool is_cold, int max_bucket) {
+        if (max_bucket <= 0) return;
+        encoder.set_input_array(wg);
+        encoder.set_input_array(sg);
+        encoder.set_input_array(*bg);
+        encoder.set_input_array(wu);
+        encoder.set_input_array(su);
+        encoder.set_input_array(*bu);
+        encoder.set_input_array(x);
+        encoder.set_input_array(sorted_pairs);
+        encoder.set_input_array(tile_expert);
+        encoder.set_input_array(tile_begin);
+        encoder.set_input_array(tile_end);
+        encoder.set_input_array(num_tiles);
+        encoder.set_output_array(mid);
+        const std::string entry = "q35_moe_prefill_gate_up_swiglu_q6k_bf16<" +
+            std::to_string(bm) + ", " + (is_cold ? "true" : "false") + ">";
+        auto fn = cu::jit_kernel(encoder.device(), qwen35_moe_source, entry);
+        ensure_smem_carveout(fn, 100);
+        const uint32_t grid_x =
+            moe_persistent_grid(fn, cuda_dev, max_bucket * (I_ / 64), 128);
+        cu::KernelArgs args;
+        args.append(wg);
+        args.append(sg);
+        args.append(*bg);
+        args.append(wu);
+        args.append(su);
+        args.append(*bu);
+        args.append(x);
+        args.append(sorted_pairs);
+        args.append(tile_expert);
+        args.append(tile_begin);
+        args.append(tile_end);
+        args.append(num_tiles);
+        args.append(mid);
+        args.append<int32_t>(I_);
+        args.append<int32_t>(H_);
+        args.append<int32_t>(top_k_);
+        encoder.add_kernel_node_raw(
+            fn, dim3(grid_x, 1, 1), dim3(32, 4, 1), {}, 0, args.args());
+      };
+      launch_gu_q6k_bf16(64, false, max_hot_tiles);
+      launch_gu_q6k_bf16(32, true, max_cold_tiles);
+    } else if (gu_kq) {
       launch_quantize_i8(encoder, x, *xq_ref, *xsc_ref, *xqs_ref, M, H_);
 
       auto launch_gu_kq = [&](int bm, bool is_cold, int max_bucket) {
@@ -1439,9 +1752,44 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
     }
 
     // 4. Grouped Down Projection -> coalesced streaming BF16 down_out[P, H]
-    //    Non-persistent 2D grid dim3(H / 64, max_bucket) keeps mid_q resident
-    //    in L2 across all H/64 blocks of each tile.
-    if (dn_kq) {
+    //    Persistent 1D tile-major grid for K-quant keeps mid/mid_q hot in L2
+    //    across all H/64 blocks of each tile with zero empty CTAs.
+    if (use_q6k_bf16_dn) {
+      auto launch_dn_q6k_bf16 = [&](int bm, bool is_cold, int max_bucket) {
+        if (max_bucket <= 0) return;
+        encoder.set_input_array(wd);
+        encoder.set_input_array(sd);
+        encoder.set_input_array(*bd);
+        encoder.set_input_array(mid);
+        encoder.set_input_array(tile_expert);
+        encoder.set_input_array(tile_begin);
+        encoder.set_input_array(tile_end);
+        encoder.set_input_array(num_tiles);
+        encoder.set_output_array(down_out);
+        const std::string entry = "q35_moe_prefill_down_q6k_bf16<" +
+            std::to_string(bm) + ", " + (is_cold ? "true" : "false") + ">";
+        auto fn = cu::jit_kernel(encoder.device(), qwen35_moe_source, entry);
+        ensure_smem_carveout(fn, 100);
+        const uint32_t grid_x =
+            moe_persistent_grid(fn, cuda_dev, max_bucket * (H_ / 64), 128);
+        cu::KernelArgs args;
+        args.append(wd);
+        args.append(sd);
+        args.append(*bd);
+        args.append(mid);
+        args.append(tile_expert);
+        args.append(tile_begin);
+        args.append(tile_end);
+        args.append(num_tiles);
+        args.append(down_out);
+        args.append<int32_t>(H_);
+        args.append<int32_t>(I_);
+        encoder.add_kernel_node_raw(
+            fn, dim3(grid_x, 1, 1), dim3(32, 4, 1), {}, 0, args.args());
+      };
+      launch_dn_q6k_bf16(64, false, max_hot_tiles);
+      launch_dn_q6k_bf16(32, true, max_cold_tiles);
+    } else if (dn_kq) {
       launch_quantize_i8(encoder, mid, *mq_ref, *msc_ref, *mqs_ref, P, I_);
 
       auto launch_dn_kq = [&](int bm, bool is_cold, int max_bucket) {
@@ -1462,6 +1810,8 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
             (is_cold ? "true" : "false") + ">";
         auto fn = cu::jit_kernel(encoder.device(), qwen35_moe_source, entry);
         ensure_smem_carveout(fn, 100);
+        const uint32_t grid_x =
+            moe_persistent_grid(fn, cuda_dev, max_bucket * (H_ / 64), 128);
         cu::KernelArgs args;
         args.append(wd);
         args.append(sd);
@@ -1477,10 +1827,7 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
         args.append<int32_t>(H_);
         args.append<int32_t>(I_);
         encoder.add_kernel_node_raw(
-            fn,
-            dim3(static_cast<uint32_t>(H_ / 64),
-                 static_cast<uint32_t>(max_bucket), 1),
-            dim3(32, 4, 1), {}, 0, args.args());
+            fn, dim3(grid_x, 1, 1), dim3(32, 4, 1), {}, 0, args.args());
       };
       launch_dn_kq(64, false, max_hot_tiles);
       launch_dn_kq(32, true, max_cold_tiles);
@@ -1586,12 +1933,12 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
       encoder.set_output_array(mid);
       encoder.set_output_array(down_out);
       if (rlog_ref) encoder.set_output_array(*rlog_ref);
-      if (gu_kq) {
+      if (need_i8_x) {
         encoder.set_output_array(*xq_ref);
         encoder.set_output_array(*xsc_ref);
         encoder.set_output_array(*xqs_ref);
       }
-      if (dn_kq) {
+      if (need_i8_mid) {
         encoder.set_output_array(*mq_ref);
         encoder.set_output_array(*msc_ref);
         encoder.set_output_array(*mqs_ref);
@@ -1646,12 +1993,13 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
   int idx_go_;
   int idx_uo_;
   int idx_do_;
+  bool prefer_lower_id_;
+  bool force_fp32_softmax_;
 };
 
 }  // namespace
-}  // namespace mlx::core::qwen35_moe
 
-extern "C" mlx_array* mlx_qwen35_moe_cuda(
+static mlx_array* qwen35_moe_cuda_impl(
     mlx_array* x_h,
     mlx_array* router_input_h,
     bool router_is_weight,
@@ -1673,7 +2021,9 @@ extern "C" mlx_array* mlx_qwen35_moe_cuda(
     int32_t u_fmt,
     int32_t d_fmt,
     int32_t top_k,
-    bool norm_topk_prob) {
+    bool norm_topk_prob,
+    bool prefer_lower_id,
+    bool force_fp32_softmax) {
   try {
     using namespace mlx::core;
     using namespace mlx::core::qwen35_moe;
@@ -1687,8 +2037,6 @@ extern "C" mlx_array* mlx_qwen35_moe_cuda(
         !is_supported_fmt(d_fmt)) {
       return nullptr;
     }
-    // Fused gate+up kernel requires gate and up to both be K-quant (may mix
-    // Q4_K/Q5_K/Q6_K freely) or both be NVFP4.
     if (is_kquant_fmt(g_fmt) != is_kquant_fmt(u_fmt)) {
       return nullptr;
     }
@@ -1778,7 +2126,8 @@ extern "C" mlx_array* mlx_qwen35_moe_cuda(
             E, H, I, top_k, norm_topk_prob, router_is_weight,
             g_fmt, u_fmt, d_fmt,
             idx_bg, idx_bu, idx_bd,
-            idx_go, idx_uo, idx_do),
+            idx_go, idx_uo, idx_do,
+            prefer_lower_id, force_fp32_softmax),
         std::move(inputs));
     return reinterpret_cast<mlx_array*>(new array(std::move(result)));
   } catch (const std::exception& e) {
@@ -1787,9 +2136,119 @@ extern "C" mlx_array* mlx_qwen35_moe_cuda(
   }
 }
 
+}  // namespace mlx::core::qwen35_moe
+
+extern "C" mlx_array* mlx_qwen35_moe_cuda(
+    mlx_array* x_h,
+    mlx_array* router_input_h,
+    bool router_is_weight,
+    mlx_array* shared_out_h,
+    mlx_array* shared_logits_h,
+    mlx_array* wg_h,
+    mlx_array* sg_h,
+    mlx_array* bg_h,
+    mlx_array* g_outer_h,
+    mlx_array* wu_h,
+    mlx_array* su_h,
+    mlx_array* bu_h,
+    mlx_array* u_outer_h,
+    mlx_array* wd_h,
+    mlx_array* sd_h,
+    mlx_array* bd_h,
+    mlx_array* d_outer_h,
+    int32_t g_fmt,
+    int32_t u_fmt,
+    int32_t d_fmt,
+    int32_t top_k,
+    bool norm_topk_prob) {
+  return mlx::core::qwen35_moe::qwen35_moe_cuda_impl(
+      x_h, router_input_h, router_is_weight, shared_out_h, shared_logits_h,
+      wg_h, sg_h, bg_h, g_outer_h, wu_h, su_h, bu_h, u_outer_h,
+      wd_h, sd_h, bd_h, d_outer_h, g_fmt, u_fmt, d_fmt, top_k, norm_topk_prob,
+      /*prefer_lower_id=*/false, /*force_fp32_softmax=*/false);
+}
+
+extern "C" mlx_array* mlx_qwen4_moe_kquant_cuda(
+    mlx_array* x_h,
+    mlx_array* router_input_h,
+    bool router_is_weight,
+    mlx_array* shared_out_h,
+    mlx_array* shared_logits_h,
+    mlx_array* wg_h,
+    mlx_array* sg_h,
+    mlx_array* bg_h,
+    mlx_array* g_outer_h,
+    mlx_array* wu_h,
+    mlx_array* su_h,
+    mlx_array* bu_h,
+    mlx_array* u_outer_h,
+    mlx_array* wd_h,
+    mlx_array* sd_h,
+    mlx_array* bd_h,
+    mlx_array* d_outer_h,
+    int32_t g_fmt,
+    int32_t u_fmt,
+    int32_t d_fmt,
+    int32_t top_k,
+    bool norm_topk_prob) {
+  return mlx::core::qwen35_moe::qwen35_moe_cuda_impl(
+      x_h, router_input_h, router_is_weight, shared_out_h, shared_logits_h,
+      wg_h, sg_h, bg_h, g_outer_h, wu_h, su_h, bu_h, u_outer_h,
+      wd_h, sd_h, bd_h, d_outer_h, g_fmt, u_fmt, d_fmt, top_k, norm_topk_prob,
+      /*prefer_lower_id=*/true, /*force_fp32_softmax=*/true);
+}
+
 #else
 
 extern "C" mlx_array* mlx_qwen35_moe_cuda(
+    mlx_array* x_h,
+    mlx_array* router_input_h,
+    bool router_is_weight,
+    mlx_array* shared_out_h,
+    mlx_array* shared_logits_h,
+    mlx_array* wg_h,
+    mlx_array* sg_h,
+    mlx_array* bg_h,
+    mlx_array* g_outer_h,
+    mlx_array* wu_h,
+    mlx_array* su_h,
+    mlx_array* bu_h,
+    mlx_array* u_outer_h,
+    mlx_array* wd_h,
+    mlx_array* sd_h,
+    mlx_array* bd_h,
+    mlx_array* d_outer_h,
+    int32_t g_fmt,
+    int32_t u_fmt,
+    int32_t d_fmt,
+    int32_t top_k,
+    bool norm_topk_prob) {
+  (void)x_h;
+  (void)router_input_h;
+  (void)router_is_weight;
+  (void)shared_out_h;
+  (void)shared_logits_h;
+  (void)wg_h;
+  (void)sg_h;
+  (void)bg_h;
+  (void)g_outer_h;
+  (void)wu_h;
+  (void)su_h;
+  (void)bu_h;
+  (void)u_outer_h;
+  (void)wd_h;
+  (void)sd_h;
+  (void)bd_h;
+  (void)d_outer_h;
+  (void)g_fmt;
+  (void)u_fmt;
+  (void)d_fmt;
+  (void)top_k;
+  (void)norm_topk_prob;
+  return nullptr;
+}
+
+extern "C" mlx_array* mlx_qwen4_moe_kquant_cuda(
     mlx_array* x_h,
     mlx_array* router_input_h,
     bool router_is_weight,

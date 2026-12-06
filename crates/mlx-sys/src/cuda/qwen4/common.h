@@ -21,6 +21,34 @@ constexpr int kRank = 320;
 constexpr int kPleKeep = 9;
 constexpr float kLog2E = 1.4426950408889634f;
 
+inline bool match_mhc_geom_from_w(int W, int& H, int& rank) {
+  if (W == 10240) {
+    H = 2560;
+    rank = 320;
+    return true;
+  }
+  if (W == 8192) {
+    H = 2048;
+    rank = 256;
+    return true;
+  }
+  return false;
+}
+
+inline bool match_mhc_geom_from_h(int H, int& W, int& rank) {
+  if (H == 2560) {
+    W = 10240;
+    rank = 320;
+    return true;
+  }
+  if (H == 2048) {
+    W = 8192;
+    rank = 256;
+    return true;
+  }
+  return false;
+}
+
 inline mlx::core::array alloc_temp(
     mlx::core::Shape shape,
     mlx::core::Dtype dtype,

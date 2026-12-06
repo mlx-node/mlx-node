@@ -275,9 +275,17 @@ export async function globSetLacksProjector(
   return false;
 }
 
-/** Root-default selection plus nested files already claimed by a prior marker. */
+/** Direct child of `tokenizer-compat/` carrying a HF-compatible tokenizer or chat template (e.g. Qwen4 NVFP4). */
+export function isCompatTokenizerPath(path: string): boolean {
+  if (!path.startsWith('tokenizer-compat/')) return false;
+  const rel = path.slice('tokenizer-compat/'.length);
+  return !rel.includes('/') && (rel.endsWith('.json') || rel.endsWith('.jinja'));
+}
+
+/** Root-default selection plus compat tokenizer assets and nested files already claimed by a prior marker. */
 export function isDefaultModelDownloadPath(path: string, previouslyTracked: ReadonlySet<string>): boolean {
   if (previouslyTracked.has(path)) return true;
+  if (isCompatTokenizerPath(path)) return true;
   if (path.includes('/')) return false;
   return (
     CORE_FILES.includes(path) ||

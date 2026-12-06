@@ -7,7 +7,11 @@ import { dirname, join, relative } from 'node:path';
 import { afterAll, describe, expect, it } from 'vite-plus/test';
 
 import { MODEL_FAMILY_DATA } from '../src/family-data.js';
-import { readModelChatTemplateSync } from '../src/model-detection.js';
+import {
+  readDirectoryChatTemplate,
+  readDirectoryChatTemplateSync,
+  readModelChatTemplateSync,
+} from '../src/model-detection.js';
 import { bareGgufFamily, discoverLocalChatModels, ggufSplitPart } from '../src/model-discovery.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'mlx-discovery-'));
@@ -1961,9 +1965,9 @@ describe('discoverLocalChatModels — per-checkpoint Qwen3.5/3.6 vs Qwen3.8 reas
       contextWindow: 262_144,
       traits: expect.objectContaining({ reasoningEfforts: FLASH_FIVE_LEVEL }),
     });
-    expect(readModelChatTemplateSync(join(dir, 'qwen4-with-conflicting-sidecars', 'Qwen4-35B-A3B-UD-Q4_K_XL.gguf'))).toBe(
-      QWEN4_TEMPLATE,
-    );
+    expect(
+      readModelChatTemplateSync(join(dir, 'qwen4-with-conflicting-sidecars', 'Qwen4-35B-A3B-UD-Q4_K_XL.gguf')),
+    ).toBe(QWEN4_TEMPLATE);
     expect(
       readModelChatTemplateSync(join(dir, 'flash-with-conflicting-sidecars', 'Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf')),
     ).toBe(FLASH_NEXT_TEMPLATE);
@@ -2205,4 +2209,174 @@ describe('discoverLocalChatModels — per-checkpoint Qwen3.5/3.6 vs Qwen3.8 reas
       ]);
     },
   );
+
+  it('accepts ModelOpt NVFP4 (+ FP8 PLE) qwen4_exp safetensors and reads tokenizer-compat chat templates while rejecting dense FP8 ModelOpt', async () => {
+    const safetensorsWithTensors = (tensors: Record<string, { dtype: string; byteLen: number }>): Buffer => {
+      let offset = 0;
+      const entries: Record<string, { dtype: string; shape: number[]; data_offsets: [number, number] }> = {};
+      for (const [name, { dtype, byteLen }] of Object.entries(tensors)) {
+        entries[name] = { dtype, shape: [1, byteLen], data_offsets: [offset, offset + byteLen] };
+        offset += byteLen;
+      }
+      const header = Buffer.from(JSON.stringify(entries), 'utf8');
+      const len = Buffer.alloc(8);
+      len.writeBigUInt64LE(BigInt(header.length));
+      return Buffer.concat([len, header, Buffer.alloc(offset)]);
+    };
+
+    const qwen4MoeBase = {
+      architectures: ['Qwen4MoeForConditionalGeneration'],
+      model_type: 'qwen4_moe',
+      vision_config: { depth: 27 },
+      text_config: { model_type: 'qwen4_moe_text', max_position_embeddings: 1_048_576 },
+    };
+
+    const radixArkQuantConfig = {
+      quant_method: 'modelopt',
+      quant_algo: 'MIXED_PRECISION',
+      quantized_layers: {
+        'model.language_model.layers.0.mlp.experts': { quant_algo: 'NVFP4' },
+        'model.language_model.layers.1.ple.ple_embedding.ngram_embedding': { quant_algo: 'FP8' },
+      },
+      config_groups: {
+        group_0: {
+          weights: { dynamic: false, num_bits: 4, type: 'float', group_size: 16 },
+          targets: ['model.language_model.layers.0.mlp.experts'],
+        },
+        group_1: {
+          weights: { dynamic: false, num_bits: 8, type: 'float' },
+          targets: ['model.language_model.layers.1.ple.ple_embedding.ngram_embedding'],
+        },
+      },
+    };
+
+    const qwen4FourLevelTemplate =
+      "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}{%- endif -%}";
+
+    const dir = modelsDir('qwen4-modelopt-nvfp4-and-compat-template', {
+      // 1. RadixArk/Qwen4-35B-A3B-NVFP4 layout: MIXED_PRECISION (NVFP4 experts + FP8 PLE ngram_embedding)
+      //    with U8 expert weights, F8_E4M3 weight_scale, F8_E4M3 PLE shards, and tokenizer-compat/chat_template.jinja.
+      'qwen4-35b-a3b-nvfp4/config.json': JSON.stringify({
+        ...qwen4MoeBase,
+        quantization_config: radixArkQuantConfig,
+      }),
+      'qwen4-35b-a3b-nvfp4/tokenizer_config.json': JSON.stringify({ tokenizer_class: 'Qwen4Tokenizer' }),
+      'qwen4-35b-a3b-nvfp4/tokenizer-compat/tokenizer_config.json': JSON.stringify({
+        tokenizer_class: 'Qwen2Tokenizer',
+      }),
+      'qwen4-35b-a3b-nvfp4/tokenizer-compat/chat_template.jinja': qwen4FourLevelTemplate,
+      'qwen4-35b-a3b-nvfp4/model.safetensors.index.json': JSON.stringify({
+        weight_map: {
+          'model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight':
+            'model-00001-of-00002.safetensors',
+          'model.language_model.layers.0.mlp.experts.0.down_proj.weight': 'model-00002-of-00002.safetensors',
+          'model.language_model.layers.0.mlp.experts.0.down_proj.weight_scale': 'model-00002-of-00002.safetensors',
+          'model.language_model.layers.0.self_attn.q_proj.weight': 'model-00002-of-00002.safetensors',
+        },
+      }),
+      'qwen4-35b-a3b-nvfp4/model-00001-of-00002.safetensors': safetensorsWithTensors({
+        'model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight': {
+          dtype: 'F8_E4M3',
+          byteLen: 4,
+        },
+      }),
+      'qwen4-35b-a3b-nvfp4/model-00002-of-00002.safetensors': safetensorsWithTensors({
+        'model.language_model.layers.0.mlp.experts.0.down_proj.weight': { dtype: 'U8', byteLen: 8 },
+        'model.language_model.layers.0.mlp.experts.0.down_proj.weight_scale': { dtype: 'F8_E4M3', byteLen: 4 },
+        'model.language_model.layers.0.self_attn.q_proj.weight': { dtype: 'BF16', byteLen: 8 },
+      }),
+
+      // 2. Pure ModelOpt NVFP4 (`quant_algo: "NVFP4"`) with U8 weights + F8_E4M3 weight_scale -> accepted.
+      'qwen4-35b-a3b-pure-nvfp4/config.json': JSON.stringify({
+        ...qwen4MoeBase,
+        quantization_config: { quant_method: 'modelopt', quant_algo: 'NVFP4' },
+      }),
+      'qwen4-35b-a3b-pure-nvfp4/tokenizer-compat/tokenizer_config.json': JSON.stringify({
+        chat_template: qwen4FourLevelTemplate,
+      }),
+      'qwen4-35b-a3b-pure-nvfp4/model.safetensors': safetensorsWithTensors({
+        'model.language_model.layers.0.mlp.experts.0.down_proj.weight': { dtype: 'U8', byteLen: 8 },
+        'model.language_model.layers.0.mlp.experts.0.down_proj.weight_scale': { dtype: 'F8_E4M3', byteLen: 4 },
+      }),
+
+      // 3. ModelOpt MIXED_PRECISION with FP8 on a non-PLE dense linear layer -> rejected.
+      'qwen4-35b-a3b-mixed-dense-fp8/config.json': JSON.stringify({
+        ...qwen4MoeBase,
+        quantization_config: {
+          quant_method: 'modelopt',
+          quant_algo: 'MIXED_PRECISION',
+          quantized_layers: {
+            'model.language_model.layers.0.mlp.experts': { quant_algo: 'NVFP4' },
+            'model.language_model.layers.0.self_attn.q_proj': { quant_algo: 'FP8' },
+          },
+        },
+      }),
+      'qwen4-35b-a3b-mixed-dense-fp8/model.safetensors': safetensorsWithTensors({
+        'model.language_model.layers.0.self_attn.q_proj.weight': { dtype: 'F8_E4M3', byteLen: 4 },
+      }),
+
+      // 4. Pure ModelOpt FP8 (`quant_algo: "FP8"`) -> rejected.
+      'qwen4-35b-a3b-modelopt-fp8/config.json': JSON.stringify({
+        ...qwen4MoeBase,
+        quantization_config: { quant_method: 'modelopt', quant_algo: 'FP8' },
+      }),
+      'qwen4-35b-a3b-modelopt-fp8/model.safetensors': safetensorsWithTensors({
+        'model.language_model.layers.0.self_attn.q_proj.weight': { dtype: 'F8_E4M3', byteLen: 4 },
+      }),
+
+      // 5. ModelOpt NVFP4 config whose shard secretly holds an F8_E4M3 dense linear weight -> rejected.
+      'qwen4-35b-a3b-nvfp4-bad-dense-fp8/config.json': JSON.stringify({
+        ...qwen4MoeBase,
+        quantization_config: radixArkQuantConfig,
+      }),
+      'qwen4-35b-a3b-nvfp4-bad-dense-fp8/model.safetensors': safetensorsWithTensors({
+        'model.language_model.layers.0.self_attn.q_proj.weight': { dtype: 'F8_E4M3', byteLen: 4 },
+      }),
+
+      // 6. ModelOpt NVFP4 config whose shard holds a dense NVFP4 U8 projection (`q_proj.weight` + `weight_scale`) -> rejected.
+      'qwen4-35b-a3b-nvfp4-dense-u8/config.json': JSON.stringify({
+        ...qwen4MoeBase,
+        quantization_config: { quant_method: 'modelopt', quant_algo: 'NVFP4' },
+      }),
+      'qwen4-35b-a3b-nvfp4-dense-u8/model.safetensors': safetensorsWithTensors({
+        'model.language_model.layers.0.self_attn.q_proj.weight': { dtype: 'U8', byteLen: 8 },
+        'model.language_model.layers.0.self_attn.q_proj.weight_scale': { dtype: 'F8_E4M3', byteLen: 4 },
+      }),
+    });
+
+    const failures: string[] = [];
+    const found = await discoverLocalChatModels(dir, { onEntryFailure: (_e, path) => failures.push(path) });
+    expect(failures).toEqual([]);
+    expect(found.map((m) => [m.name, m.modelType, m.format, m.variant, m.supportsImages])).toEqual([
+      ['qwen4-35b-a3b-nvfp4', 'qwen4_exp', 'mlx', 'NVFP4', true],
+      ['qwen4-35b-a3b-pure-nvfp4', 'qwen4_exp', 'mlx', 'NVFP4', true],
+    ]);
+
+    const nvfp4Model = found.find((m) => m.name === 'qwen4-35b-a3b-nvfp4')!;
+    const pureNvfp4Model = found.find((m) => m.name === 'qwen4-35b-a3b-pure-nvfp4')!;
+    expect(nvfp4Model.traits.reasoningEfforts?.map((e) => e.value)).toEqual(['none', 'low', 'high', 'xhigh']);
+    expect(pureNvfp4Model.traits.reasoningEfforts?.map((e) => e.value)).toEqual(['none', 'low', 'high', 'xhigh']);
+
+    // Direct helper checks for tokenizer-compat fallback (both async and sync).
+    const nvfp4Dir = join(dir, 'qwen4-35b-a3b-nvfp4');
+    const pureDir = join(dir, 'qwen4-35b-a3b-pure-nvfp4');
+    expect(await readDirectoryChatTemplate(nvfp4Dir)).toBe(qwen4FourLevelTemplate);
+    expect(readDirectoryChatTemplateSync(nvfp4Dir)).toBe(qwen4FourLevelTemplate);
+    expect(readModelChatTemplateSync(nvfp4Dir)).toBe(qwen4FourLevelTemplate);
+    expect(await readDirectoryChatTemplate(pureDir)).toBe(qwen4FourLevelTemplate);
+    expect(readDirectoryChatTemplateSync(pureDir)).toBe(qwen4FourLevelTemplate);
+
+    // When root tokenizer.json is absent and tokenizer-compat/tokenizer.json is
+    // present, tokenizer-compat/'s template takes precedence over a conflicting
+    // root template (matching native load_qwen4_tokenizer & Qwen3Tokenizer).
+    writeFileSync(join(nvfp4Dir, 'tokenizer-compat', 'tokenizer.json'), '{}');
+    writeFileSync(join(nvfp4Dir, 'chat_template.jinja'), 'top-level-jinja');
+    expect(await readDirectoryChatTemplate(nvfp4Dir)).toBe(qwen4FourLevelTemplate);
+    expect(readDirectoryChatTemplateSync(nvfp4Dir)).toBe(qwen4FourLevelTemplate);
+
+    // Once a root tokenizer.json is present, root chat_template.jinja wins.
+    writeFileSync(join(nvfp4Dir, 'tokenizer.json'), '{}');
+    expect(await readDirectoryChatTemplate(nvfp4Dir)).toBe('top-level-jinja');
+    expect(readDirectoryChatTemplateSync(nvfp4Dir)).toBe('top-level-jinja');
+  });
 });

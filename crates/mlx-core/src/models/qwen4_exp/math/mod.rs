@@ -9,7 +9,9 @@ use crate::array::{DType, MxArray};
 use crate::nn::Activations;
 use napi::{Error, Result};
 
-pub(super) use cuda::{cuda_moe_prefill, cuda_moe_routed_shared_few};
+pub(super) use cuda::{
+    cuda_moe_kquant, cuda_moe_nvfp4, cuda_moe_prefill, cuda_moe_routed_shared_few,
+};
 pub(super) use metal::{
     QsaKernel, complete_gdn, dense_sym_nax, expert_tiles, prefill_indirect, qsa_attention,
     route_sort, routed_experts, routed_shared_experts, rows,

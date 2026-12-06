@@ -183,6 +183,19 @@ impl Decoder {
         tree: &crate::models::qwen3_5::verify_tree::VerifyTree,
         views: &crate::models::qwen3_5::verify_tree::TreeDeviceViews,
     ) -> Result<(MxArray, TreeVerifyTicket)> {
+        self.verify_tree_deferred_head(tree, views, false)
+    }
+
+    /// Flat or paged BF16 CUDA deferred-GDN tree verification pass (`T in 1..=16`).
+    /// When `greedy_argmax` is true and [`Self::supports_lm_head_greedy`] holds,
+    /// returns `[T]` `Int32` argmax token IDs directly without materializing
+    /// `[T, vocab]` logits.
+    pub(in super::super) fn verify_tree_deferred_head(
+        &mut self,
+        tree: &crate::models::qwen3_5::verify_tree::VerifyTree,
+        views: &crate::models::qwen3_5::verify_tree::TreeDeviceViews,
+        greedy_argmax: bool,
+    ) -> Result<(MxArray, TreeVerifyTicket)> {
         let t = tree.len();
         if !(1..=crate::models::qwen3_5::verify_tree::MAX_TREE_NODES).contains(&t) {
             return Err(Error::from_reason(format!(
@@ -369,10 +382,12 @@ impl Decoder {
                 } else {
                     (Self::inject(&x_mid, &branch, &gate)?, None)
                 };
-                // Match Solo AR (`device_routes.rs:383`): submit Layer 0 immediately so
-                // GPU overlaps with Layer-1 PLE reads, then Layer 23 (2 mid-pass waves +
-                // final logits wave = 3 commits total, avoiding unnecessary CUDA graph splits).
-                if i == 0 || (i == 23 && i + 1 < layers) {
+                // Match Solo AR (`device_routes.rs`): submit Layer 0 immediately so
+                // GPU overlaps with Layer-1 PLE reads, then halfway through the trunk
+                // (2 mid-pass waves + final logits wave = 3 commits total, avoiding
+                // unnecessary CUDA graph splits).
+                let mid_layer = (layers / 2).saturating_sub(1);
+                if i == 0 || (i == mid_layer && i > 0 && i + 1 < layers) {
                     if let Some(ref normed) = next_normed {
                         self.submit(&[&next_x, normed], "qwen4::decoder::verify")?;
                     } else {
@@ -392,9 +407,18 @@ impl Decoder {
                 false,
                 attn_normed.as_ref(),
             )?;
-            let logits = self
-                .linear_rows(&mixed, "lm_head.weight", "output.weight")?
-                .reshape(&[t as i64, -1])?;
+            let logits = if greedy_argmax {
+                if let Some(ids) = self.lm_head_greedy(&mixed)? {
+                    ids
+                } else {
+                    self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
+                        .reshape(&[t as i64, -1])?
+                        .argmax(-1, Some(false))?
+                }
+            } else {
+                self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
+                    .reshape(&[t as i64, -1])?
+            };
             self.verification = None;
 
             // Submit all caches, pool writes, GDN/PLE/QSA tapes, hidden taps,

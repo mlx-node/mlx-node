@@ -35,6 +35,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, expectTyp
 import type { ApiContext } from '../src/api/context.js';
 import { dispatch, isApiPath } from '../src/api/dispatch.js';
 import { CACHE_TREND_WINDOW_DAYS } from '../src/api/handlers/cache.js';
+import { probeHostGpu } from '../src/api/handlers/host.js';
 import type { RuntimeSeries as WorkerSeries } from '../src/api/handlers/runtime.js';
 import type { TokenActivity as WorkerTokenActivity } from '../src/api/handlers/token-activity.js';
 import { quantilesOf } from '../src/api/quantiles.js';
@@ -2385,8 +2386,8 @@ describe('dashboard api — host', () => {
     });
   });
 
-  it('includes detected gpu info when hostGpu resolves, and omits gpu on error or undefined', async () => {
-    const gpu = { backend: 'cuda', totalMemoryBytes: 102 * 1024 ** 3 };
+  it('includes detected gpu info (including isUnifiedMemory) when hostGpu resolves, and omits gpu on error or undefined', async () => {
+    const gpu = { backend: 'cuda', totalMemoryBytes: 102 * 1024 ** 3, isUnifiedMemory: true };
     const withGpu = await call(
       { modelsDir: join(base, 'missing'), hostGpu: async () => gpu } as unknown as ApiContext,
       'GET',
@@ -2397,6 +2398,20 @@ describe('dashboard api — host', () => {
       diskFreeBytes: null,
       platform: process.platform,
       gpu,
+      engineControl: false,
+    });
+
+    const discreteGpu = { backend: 'cuda', totalMemoryBytes: 48 * 1024 ** 3, isUnifiedMemory: false };
+    const withDiscreteGpu = await call(
+      { modelsDir: join(base, 'missing'), hostGpu: async () => discreteGpu } as unknown as ApiContext,
+      'GET',
+      '/api/host',
+    );
+    expect(withDiscreteGpu.ok ? withDiscreteGpu.body : null).toEqual({
+      totalMemBytes: totalmem(),
+      diskFreeBytes: null,
+      platform: process.platform,
+      gpu: discreteGpu,
       engineControl: false,
     });
 
@@ -2420,7 +2435,7 @@ describe('dashboard api — host', () => {
 
   it('memoizes probeHostGpu across GET /api/host calls on a dashboard runtime', async () => {
     let calls = 0;
-    const probed = { backend: 'cuda', totalMemoryBytes: 24 * 1024 ** 3 };
+    const probed = { backend: 'cuda', totalMemoryBytes: 24 * 1024 ** 3, isUnifiedMemory: false };
     const custom = createDashboardRuntime({
       dbPath: ':memory:',
       modelsDir,
@@ -2439,6 +2454,50 @@ describe('dashboard api — host', () => {
     } finally {
       await custom.close();
     }
+  });
+
+  it('probeHostGpu propagates isUnifiedMemory from getRuntimeCapabilities on non-darwin hosts', async () => {
+    const sparkStub = join(base, 'caps-spark.cjs');
+    const discreteStub = join(base, 'caps-discrete.cjs');
+    const legacyStub = join(base, 'caps-legacy.cjs');
+    writeFileSync(
+      sparkStub,
+      `module.exports = { getRuntimeCapabilities: () => ({ backend: 'cuda', totalMemoryBytes: ${128 * 1024 ** 3}, isUnifiedMemory: true }) };`,
+    );
+    writeFileSync(
+      discreteStub,
+      `module.exports = { getRuntimeCapabilities: () => ({ backend: 'cuda', totalMemoryBytes: ${48 * 1024 ** 3}, isUnifiedMemory: false }) };`,
+    );
+    writeFileSync(
+      legacyStub,
+      `module.exports = { getRuntimeCapabilities: () => ({ backend: 'cuda', totalMemoryBytes: ${48 * 1024 ** 3} }) };`,
+    );
+
+    const probeWith = (nativeAddon: string, platform: NodeJS.Platform = 'linux') =>
+      probeHostGpu({
+        platform,
+        env: {
+          ...process.env,
+          MLX_DESKTOP_CLI: JSON.stringify({ executable: process.execPath, nativeAddon }),
+        },
+      });
+
+    expect(await probeWith(sparkStub, 'linux')).toEqual({
+      backend: 'cuda',
+      totalMemoryBytes: 128 * 1024 ** 3,
+      isUnifiedMemory: true,
+    });
+    expect(await probeWith(discreteStub, 'win32')).toEqual({
+      backend: 'cuda',
+      totalMemoryBytes: 48 * 1024 ** 3,
+      isUnifiedMemory: false,
+    });
+    expect(await probeWith(legacyStub, 'linux')).toEqual({
+      backend: 'cuda',
+      totalMemoryBytes: 48 * 1024 ** 3,
+      isUnifiedMemory: false,
+    });
+    expect(await probeWith(sparkStub, 'darwin')).toBeUndefined();
   });
 });
 

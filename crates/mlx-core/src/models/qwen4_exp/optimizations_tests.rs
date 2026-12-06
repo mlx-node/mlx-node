@@ -6931,19 +6931,27 @@ fn flash_next_load_draft_gates_q4_head_opt_in_to_metal_only() {
     let dir = temp.0.join("flash-next-draft");
     write_test_checkpoint(&dir, &draft_cfg).unwrap();
     let draft = decoder::load_draft(&dir, &cfg).unwrap();
+    let expected_opt_in =
+        crate::accelerator::metal_ops_available() || crate::accelerator::cuda_ops_available();
     assert_eq!(
         draft.is_draft_af4g64_opt_in(),
-        crate::accelerator::metal_ops_available(),
-        "Q4 draft lm_head opt-in must be gated to Metal-only"
+        expected_opt_in,
+        "Q4 draft lm_head opt-in must match GPU backend availability"
     );
     assert!(!draft.has_prebuilt_draft_af4g64_head());
     let mut flash_plan_cfg = cfg;
     flash_plan_cfg.hidden_size = 2560;
-    if !crate::accelerator::metal_ops_available() {
+    if !expected_opt_in {
         assert_eq!(
             load_plan::estimated_draft_q4_head_bytes(&flash_plan_cfg),
             0,
-            "non-Metal load plan must budget 0 bytes for Metal-only Q4 draft head"
+            "CPU-only load plan must budget 0 bytes for GPU Q4 draft head"
+        );
+    } else {
+        assert_eq!(
+            load_plan::estimated_draft_q4_head_bytes(&flash_plan_cfg),
+            248_320u64 * 2560 * 9 / 16,
+            "GPU load plan must budget Q4 draft head bytes"
         );
     }
 }

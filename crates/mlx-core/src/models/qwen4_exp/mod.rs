@@ -255,6 +255,87 @@ impl Default for SavedHistory {
     }
 }
 
+fn read_chat_template_in_dir(dir: &Path) -> Option<String> {
+    std::fs::read_to_string(dir.join("tokenizer_config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| {
+            v.get("chat_template")
+                .and_then(|t| t.as_str())
+                .map(str::to_owned)
+        })
+        .or_else(|| std::fs::read_to_string(dir.join("chat_template.jinja")).ok())
+}
+
+/// Load the tokenizer from `<assets>/tokenizer.json`, falling back to
+/// `<assets>/tokenizer-compat/tokenizer.json` for non-GGUF checkpoints (such as
+/// ModelOpt NVFP4 snapshots whose root carries a v5 tokenizer). For non-GGUF
+/// checkpoints, structural Qwen4 reasoning/tool tags marked `"special": true`
+/// in `added_tokens` are normalized to `"special": false` in memory so
+/// skip-special decodes keep them; GGUF checkpoints are left unmodified so
+/// `check_tokenizer_tags` still rejects checkpoints with CONTROL tag rows.
+/// If the compat directory omits a chat template, fall back to
+/// `<assets>/tokenizer_config.json` or `<assets>/chat_template.jinja`.
+fn load_qwen4_tokenizer(assets: &Path, is_gguf: bool) -> Result<Qwen3Tokenizer> {
+    const STRUCTURAL_TAGS: &[&str] = &[
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+        "<tool_response>",
+        "</tool_response>",
+    ];
+    let direct = assets.join("tokenizer.json");
+    let (tokenizer_path, used_compat) = if !is_gguf && !direct.is_file() {
+        let compat = assets.join("tokenizer-compat").join("tokenizer.json");
+        if compat.is_file() {
+            (compat, true)
+        } else {
+            (direct, false)
+        }
+    } else {
+        (direct, false)
+    };
+    let bytes = std::fs::read(&tokenizer_path).map_err(|e| {
+        Error::from_reason(format!(
+            "Failed to load tokenizer from {}: {e}",
+            tokenizer_path.display()
+        ))
+    })?;
+    let mut patched_bytes: Option<Vec<u8>> = None;
+    if !is_gguf
+        && let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(added) = json.get_mut("added_tokens").and_then(|v| v.as_array_mut())
+    {
+        let mut changed = false;
+        for tok in added.iter_mut() {
+            let is_structural = tok
+                .get("content")
+                .and_then(|c| c.as_str())
+                .is_some_and(|c| STRUCTURAL_TAGS.contains(&c));
+            if is_structural
+                && tok.get("special").and_then(|s| s.as_bool()) == Some(true)
+                && let Some(obj) = tok.as_object_mut()
+            {
+                obj.insert("special".to_owned(), serde_json::Value::Bool(false));
+                changed = true;
+            }
+        }
+        if changed {
+            patched_bytes = Some(serde_json::to_vec(&json).map_err(|e| {
+                Error::from_reason(format!("Failed to serialize patched tokenizer: {e}"))
+            })?);
+        }
+    }
+    let mut template = tokenizer_path.parent().and_then(read_chat_template_in_dir);
+    if template.is_none() && used_compat {
+        template = read_chat_template_in_dir(assets);
+    }
+    let raw = tokenizers::Tokenizer::from_bytes(patched_bytes.as_deref().unwrap_or(&bytes))
+        .map_err(|e| Error::from_reason(format!("Failed to load tokenizer: {e}")))?;
+    Qwen3Tokenizer::from_tokenizer(raw, template)
+}
+
 struct Inner {
     decoder: decoder::Decoder,
     tokenizer: Arc<Qwen3Tokenizer>,
@@ -1349,12 +1430,7 @@ impl Qwen4ExpModel {
                 let disk = disk && use_paged;
                 let vision = media::Vision::metadata(&raw, &weights, &config)?;
                 let supports_images = vision.available();
-                let tokenizer = Arc::new(Qwen3Tokenizer::load_from_file_sync(
-                    assets
-                        .join("tokenizer.json")
-                        .to_str()
-                        .ok_or_else(|| Error::from_reason("Non-UTF8 model path"))?,
-                )?);
+                let tokenizer = Arc::new(load_qwen4_tokenizer(&assets, weights.gguf)?);
                 check_tokenizer_tags(&tokenizer)?;
                 let (open, user_open) = match tokenizer.encode_sync("<|im_start|>", Some(false))?[..]
                 {
@@ -1582,91 +1658,109 @@ impl Qwen4ExpModel {
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner());
                                 let held_back = decoder.weights.held_back_bytes();
-                                // Prebuild optional draft-only Q4 `a4g64@t64` lm_head (341 MiB on
-                                // Flash-Next, Metal-only — matches
-                                // `load_plan::estimated_draft_q4_head_bytes`) after `output.weight`
-                                // is resident; auto-evict cleanly to zero-RAM spanned Q8_0 if it
-                                // shrinks `pool.lane.window` or threatens `max_context` /
-                                // `store.whole`.
-                                if crate::accelerator::metal_ops_available()
+                                // Prebuild optional draft-only Q4 `a4g64` lm_head (Metal & CUDA —
+                                // matches `load_plan::estimated_draft_q4_head_bytes`) after the
+                                // target `lm_head` is resident; auto-evict cleanly and disable
+                                // opt-in if it shrinks `pool.lane.window` or threatens
+                                // `max_context` / `store.whole`.
+                                if (crate::accelerator::metal_ops_available()
+                                    || crate::accelerator::cuda_ops_available())
                                     && let Some(ref mut arc_draft) = *draft_opt
-                                    && let Some(output_ql) = decoder.lm_head_qlinear()
                                     && let Some(draft_mut) = Arc::get_mut(arc_draft)
                                 {
-                                    let base_window = memory::live_memory()
-                                        .and_then(|live_before| {
-                                            load_plan::plan_engine_with_margin(
-                                                LABEL,
-                                                &config,
-                                                live_before,
-                                                held_back.saturating_add(inventory.vision_bytes),
-                                                max_memory,
-                                                effective_has_mtp,
-                                                disk,
-                                                draft_price,
-                                                decision.states,
-                                                margin,
-                                            )
-                                            .ok()
-                                        })
-                                        .and_then(|plan| {
-                                            plan.pool.map(|p| p.lane.window.maximum())
-                                        });
-                                    let q4_bytes = draft_mut
-                                        .prebuild_draft_af4g64_head_from_qlinear(&output_ql);
-                                    if q4_bytes > 0 {
-                                        let with_q4_price = load_plan::DraftPrice {
-                                            weights: draft_mut.weight_bytes,
-                                            ..draft_price
-                                        };
-                                        let q4_plan_ok = memory::live_memory()
-                                            .and_then(|live_after| {
+                                    let output_ql = decoder.lm_head_qlinear();
+                                    let output_proj = if output_ql.is_none() {
+                                        decoder.lm_head_bf16_proj()
+                                    } else {
+                                        None
+                                    };
+                                    if output_ql.is_some() || output_proj.is_some() {
+                                        let base_window = memory::live_memory()
+                                            .and_then(|live_before| {
                                                 load_plan::plan_engine_with_margin(
                                                     LABEL,
                                                     &config,
-                                                    live_after,
+                                                    live_before,
                                                     held_back
                                                         .saturating_add(inventory.vision_bytes),
                                                     max_memory,
                                                     effective_has_mtp,
                                                     disk,
-                                                    with_q4_price,
+                                                    draft_price,
                                                     decision.states,
                                                     margin,
                                                 )
                                                 .ok()
                                             })
-                                            .is_some_and(|plan| {
-                                                load_plan::check_context(LABEL, &plan, max_context)
-                                                    .is_ok()
-                                                    && plan.pool.is_some()
-                                                    && match (
-                                                        base_window,
-                                                        plan.pool.map(|p| p.lane.window.maximum()),
-                                                    ) {
-                                                        (Some(base_w), Some(q4_w)) => {
-                                                            load_plan::q4_draft_head_preserves_window(
-                                                                base_w, q4_w,
-                                                            )
-                                                        }
-                                                        (Some(_), None) => false,
-                                                        _ => true,
-                                                    }
+                                            .and_then(|plan| {
+                                                plan.pool.map(|p| p.lane.window.maximum())
                                             });
-                                        if q4_plan_ok && decision.store.whole {
-                                            draft_price = with_q4_price;
-                                            tracing::info!(
-                                                "{LABEL} draft: prebuilt optional Q4 a4g64@t64 lm_head ({:.1} MiB)",
-                                                q4_bytes as f64 / (1024.0 * 1024.0)
-                                            );
+                                        let q4_bytes = if let Some(ql) = output_ql.as_ref() {
+                                            draft_mut.prebuild_draft_af4g64_head_from_qlinear(ql)
+                                        } else if let Some(proj) = output_proj.as_ref() {
+                                            draft_mut.prebuild_draft_af4g64_head(proj)
                                         } else {
-                                            let freed = draft_mut.disable_draft_af4g64_head();
-                                            draft_price.weights = draft_mut.weight_bytes;
-                                            crate::array::memory::clear_cache();
-                                            tracing::info!(
-                                                "{LABEL} draft: evicted optional Q4 draft lm_head ({:.1} MiB) to preserve KV window; falling back to zero-RAM spanned Q8_0",
-                                                freed as f64 / (1024.0 * 1024.0)
-                                            );
+                                            0
+                                        };
+                                        if q4_bytes > 0 {
+                                            let with_q4_price = load_plan::DraftPrice {
+                                                weights: draft_mut.weight_bytes,
+                                                ..draft_price
+                                            };
+                                            let q4_plan_ok = memory::live_memory()
+                                                .and_then(|live_after| {
+                                                    load_plan::plan_engine_with_margin(
+                                                        LABEL,
+                                                        &config,
+                                                        live_after,
+                                                        held_back
+                                                            .saturating_add(inventory.vision_bytes),
+                                                        max_memory,
+                                                        effective_has_mtp,
+                                                        disk,
+                                                        with_q4_price,
+                                                        decision.states,
+                                                        margin,
+                                                    )
+                                                    .ok()
+                                                })
+                                                .is_some_and(|plan| {
+                                                    load_plan::check_context(
+                                                        LABEL,
+                                                        &plan,
+                                                        max_context,
+                                                    )
+                                                    .is_ok()
+                                                        && plan.pool.is_some()
+                                                        && match (
+                                                            base_window,
+                                                            plan.pool
+                                                                .map(|p| p.lane.window.maximum()),
+                                                        ) {
+                                                            (Some(base_w), Some(q4_w)) => {
+                                                                load_plan::q4_draft_head_preserves_window(
+                                                                    base_w, q4_w,
+                                                                )
+                                                            }
+                                                            (Some(_), None) => false,
+                                                            _ => true,
+                                                        }
+                                                });
+                                            if q4_plan_ok && decision.store.whole {
+                                                draft_price = with_q4_price;
+                                                tracing::info!(
+                                                    "{LABEL} draft: prebuilt optional Q4 a4g64 lm_head ({:.1} MiB)",
+                                                    q4_bytes as f64 / (1024.0 * 1024.0)
+                                                );
+                                            } else {
+                                                let freed = draft_mut.disable_draft_af4g64_head();
+                                                draft_price.weights = draft_mut.weight_bytes;
+                                                crate::array::memory::clear_cache();
+                                                tracing::info!(
+                                                    "{LABEL} draft: evicted optional Q4 draft lm_head ({:.1} MiB) to preserve KV window; falling back to target lm_head",
+                                                    freed as f64 / (1024.0 * 1024.0)
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -2302,5 +2396,133 @@ mod step5c_mtp_auto_tests {
         assert!(observed_attempts[1].1 > 0);
         assert_eq!(final_store.inline_mtp_block, Some(40));
         assert!(final_store.mtp_bank_estimate().unwrap() > 0);
+    }
+
+    #[test]
+    fn tokenizer_compat_fallback_loads_from_subdir_and_inherits_root_template() {
+        let dir =
+            std::env::temp_dir().join(format!("qwen4-tokenizer-compat-{}", uuid::Uuid::new_v4()));
+        let compat_dir = dir.join("tokenizer-compat");
+        std::fs::create_dir_all(&compat_dir).unwrap();
+        let minimal_tok = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                { "id": 1, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+                { "id": 2, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false },
+                { "id": 3, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false },
+                { "id": 4, "content": "<tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false },
+                { "id": 5, "content": "</tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false }
+            ],
+            "normalizer": null,
+            "pre_tokenizer": null,
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "BPE",
+                "vocab": { "hello": 0 },
+                "merges": []
+            }
+        });
+        std::fs::write(
+            compat_dir.join("tokenizer.json"),
+            serde_json::to_vec(&minimal_tok).unwrap(),
+        )
+        .unwrap();
+        // Root carries chat_template.jinja while tokenizer-compat only has tokenizer.json.
+        std::fs::write(
+            dir.join("chat_template.jinja"),
+            "{% for m in messages %}{{ m.content }}{% endfor %}",
+        )
+        .unwrap();
+
+        let tok = load_qwen4_tokenizer(&dir, false).unwrap();
+        assert!(
+            tok.has_chat_template(),
+            "tokenizer-compat fallback should inherit root chat_template.jinja when absent in compat dir"
+        );
+        check_tokenizer_tags(&tok).unwrap();
+        // Direct `Qwen3Tokenizer::load_from_file_sync` (the path used by
+        // `packages/lm/src/stream.ts`'s `Qwen3Tokenizer.fromPretrained` for
+        // prompt counting & context clamping) must also inherit the root template.
+        let compat_str = compat_dir
+            .join("tokenizer.json")
+            .to_string_lossy()
+            .into_owned();
+        let direct_tok = Qwen3Tokenizer::load_from_file_sync(&compat_str).unwrap();
+        assert!(
+            direct_tok.has_chat_template(),
+            "Qwen3Tokenizer::load_from_file_sync must inherit root chat_template.jinja for tokenizer-compat/"
+        );
+        let msg: crate::tokenizer::ChatMessage =
+            serde_json::from_value(serde_json::json!({ "role": "user", "content": "<think>" }))
+                .unwrap();
+        let rendered = direct_tok
+            .apply_chat_template_sync(&[msg], Some(true), None, None, false)
+            .unwrap();
+        assert_eq!(rendered, vec![2u32]);
+        // GGUF loads do not use the tokenizer-compat fallback.
+        assert!(load_qwen4_tokenizer(&dir, true).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tokenizer_compat_patches_special_structural_tags_for_nvfp4() {
+        let dir = std::env::temp_dir().join(format!(
+            "qwen4-tokenizer-compat-special-tags-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let compat_dir = dir.join("tokenizer-compat");
+        std::fs::create_dir_all(&compat_dir).unwrap();
+        let minimal_tok = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                { "id": 1, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+                { "id": 2, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+                { "id": 3, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+                { "id": 4, "content": "<tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+                { "id": 5, "content": "</tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+                { "id": 6, "content": "<tool_response>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+                { "id": 7, "content": "</tool_response>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true }
+            ],
+            "normalizer": null,
+            "pre_tokenizer": null,
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "BPE",
+                "vocab": { "hello": 0 },
+                "merges": []
+            }
+        });
+        std::fs::write(
+            compat_dir.join("tokenizer.json"),
+            serde_json::to_vec(&minimal_tok).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            serde_json::json!({ "chat_template": "{% for m in messages %}{{ m.content }}{% endfor %}" }).to_string(),
+        )
+        .unwrap();
+
+        let tok = load_qwen4_tokenizer(&dir, false).unwrap();
+        assert!(tok.has_chat_template());
+        check_tokenizer_tags(&tok).unwrap();
+        for tag in ["<tool_response>", "</tool_response>"] {
+            let ids = tok.encode_sync(tag, Some(false)).unwrap();
+            assert_eq!(ids.len(), 1, "{tag} must stay a single token");
+            assert_eq!(tok.decode_sync(&ids, true).unwrap(), tag);
+        }
+        // `<|im_end|>` must remain a special token so skip-special decode strips it.
+        let im_end = tok.encode_sync("<|im_end|>", Some(false)).unwrap();
+        assert_eq!(im_end.len(), 1);
+        assert_eq!(tok.decode_sync(&im_end, true).unwrap(), "");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

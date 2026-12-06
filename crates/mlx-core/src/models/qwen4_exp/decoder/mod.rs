@@ -311,6 +311,21 @@ pub(super) enum GroupPoll {
     Older,
 }
 
+/// Controls how `prefill_group_inner` and `step_resumable_prefill_pass`
+/// populate `Decoder::last_chunk_hidden`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum ChunkHiddenCapture {
+    /// Do not populate `last_chunk_hidden` (non-MTP paged / prompt prefills).
+    Off,
+    /// Slice into `tokens.len()` per-row `[1, 1, 4H]` views (public
+    /// `Decoder::prefill_chunk` contract and verification).
+    PerRow,
+    /// Retain the single contiguous `[1, tokens.len(), 4H]` window directly
+    /// for `observe_mtp_chunk` / `observe_mtp_window` (avoids thousands of
+    /// per-row `slice_axis` + re-concatenation ops per prefill chunk).
+    ContiguousWindow,
+}
+
 #[derive(Clone, Default)]
 pub struct DecoderState {
     caches: Vec<LayerCache>,
@@ -429,6 +444,9 @@ pub struct Decoder {
     /// Reusable per-step Int32 metadata for solo paged CUDA AR attention
     /// (`cuda_paged_attention_single`), shared across all 12 QSA layers of a token.
     cuda_solo_ar_qsa_meta: Option<attention_window::SoloArQsaMeta>,
+    /// Reusable per-window Int32 metadata for paged CUDA prefill attention
+    /// (`cuda_paged_attention_window`), shared across all QSA layers of a chunk.
+    cuda_prefill_window_qsa_meta: Option<attention_window::PrefillWindowQsaMeta>,
     /// Cached FP32 `(scale, dt)` per GDN layer so `gdn_mix`/`gdn_batch` never
     /// repeat `dense().astype(F32)` on every token/verify cycle.
     cuda_gdn_scale_dt: std::collections::HashMap<usize, (MxArray, MxArray)>,
@@ -462,11 +480,11 @@ pub struct Decoder {
     /// Wave counter used to throttle macOS `check_forward_headroom` Mach VM
     /// syscalls on fully resident direct loads (`wave 0` and every 64th wave).
     verify_headroom_wave: u64,
-    /// Whether `prefill_group_inner` / `step_resumable_prefill_pass` populates
-    /// per-token `last_chunk_hidden` slices (`true` by default for direct
-    /// `Decoder::prefill_chunk` / MTP callers; cleared on non-MTP paged and
-    /// prompt prefills to skip allocating unused per-row `slice_axis` arrays).
-    capture_chunk_hidden: bool,
+    /// How `prefill_group_inner` / `step_resumable_prefill_pass` populates
+    /// `last_chunk_hidden` (`PerRow` by default for direct `Decoder::prefill_chunk`
+    /// callers; `ContiguousWindow` for paged MTP tracking; `Off` on non-MTP paged
+    /// and prompt prefills).
+    capture_chunk_hidden: ChunkHiddenCapture,
     /// Per-layer pending CUDA deferred GDN recurrent updates (flat speculative verify).
     cuda_pending_gdn: Vec<Option<CudaPendingGdn>>,
     /// Per-layer pending Metal deferred GDN recurrent + conv updates (batched speculative verify).
@@ -736,7 +754,7 @@ impl Decoder {
             pending_tree_commit_seq: None,
             failed_tree_commit_seqs: std::collections::HashMap::new(),
             verify_headroom_wave: 0,
-            capture_chunk_hidden: true,
+            capture_chunk_hidden: ChunkHiddenCapture::PerRow,
             cuda_verify_final_window: None,
             cuda_verify_final_normed: None,
             cuda_ar_lazy_logits: false,
@@ -760,6 +778,7 @@ impl Decoder {
             gather_block_cache: Default::default(),
             cuda_qk_norm_bf16: Default::default(),
             cuda_solo_ar_qsa_meta: None,
+            cuda_prefill_window_qsa_meta: None,
             yarn,
             cuda_yarn_params,
             verification: None,
@@ -831,7 +850,10 @@ impl Decoder {
         Ok(d)
     }
 
-    pub(super) fn set_capture_chunk_hidden(&mut self, capture: bool) -> bool {
+    pub(super) fn set_capture_chunk_hidden(
+        &mut self,
+        capture: ChunkHiddenCapture,
+    ) -> ChunkHiddenCapture {
         std::mem::replace(&mut self.capture_chunk_hidden, capture)
     }
 
@@ -1237,6 +1259,7 @@ impl Decoder {
     /// preemption, or full decoder reset).
     pub(super) fn clear_gather_block_cache(&mut self) {
         self.gather_block_cache.get_mut().clear();
+        self.cuda_prefill_window_qsa_meta = None;
     }
 
     /// Cached linear-chain parent index array `[-1, 0, ..., rows - 2]` (`[rows]` Int32)
@@ -1675,19 +1698,27 @@ impl Decoder {
             return Ok(out);
         }
         if super::cuda_qwen4_fast_enabled()
-            && (kh, nh, kd, vd) == (16, 48, 128, 128)
+            && kd == 128
+            && vd == 128
+            && kh > 0
+            && nh > 0
+            && nh % kh == 0
             && c.linear_conv_kernel_dim == 4
             && c.rms_norm_eps.is_finite()
             && c.rms_norm_eps > 0.0
             && qkv.dtype()? == DType::BFloat16
             && z.dtype()? == DType::BFloat16
-            && conv.dtype()? == DType::Float32
         {
+            let conv_f32 = if conv.dtype()? == DType::Float32 {
+                conv.clone()
+            } else {
+                conv.astype(DType::Float32)?
+            };
             let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
             let w = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
             let old_conv = cache.conv.clone();
             if let Some([q, k, v, decay, beta]) =
-                math::gdn_prepare(qkv, a, b, &conv, &mut cache.conv, &scale, &dt)?
+                math::gdn_prepare(qkv, a, b, &conv_f32, &mut cache.conv, &scale, &dt)?
             {
                 let (state, can_alias) = match &cache.recurrent {
                     Some(s) => {
@@ -2356,10 +2387,10 @@ impl Decoder {
         let c = self.config.clone();
         let p = format!("layers.{i}.mlp");
         let g = format!("blk.{i}");
-        let (selected, scores, fused_shared_gate) = if let Some((ids, sc, sg)) =
+        let (selected, scores, fused_shared_gate, router_logits) = if let Some((ids, sc, sg)) =
             self.metal_fused_router(x, i)?
         {
-            (ids, sc, Some(sg))
+            (ids, sc, Some(sg), None)
         } else {
             let logits = self.linear(
                 x,
@@ -2381,7 +2412,7 @@ impl Decoder {
                     let scores = scores.div(&scores.sum(Some(&[-1]), Some(true))?)?;
                     (selected, scores)
                 };
-            (selected, scores, None)
+            (selected, scores, None, Some(logits))
         };
         if self.in_mtp() {
             let sum = if let Some(sum) = self.mtp_resident_experts(x, &selected, &scores)? {
@@ -2406,7 +2437,8 @@ impl Decoder {
             return Ok(out);
         }
         if self.device_routes.is_off()
-            && let Some(out) = self.cuda_fused_moe(x, &selected, &scores, i)?
+            && let Some(out) =
+                self.cuda_fused_moe(x, &selected, &scores, router_logits.as_ref(), i)?
         {
             return Ok(out);
         }
@@ -2499,8 +2531,13 @@ impl Decoder {
         }
         let main = self.gguf();
         let c = self.config.clone();
-        if main {
-            let fused_routes = self.metal_fused_router(x, i)?;
+        let has_nvfp4 = self.weights.nvfp4_bank(i).is_some();
+        if main || (super::cuda_qwen4_fast_enabled() && has_nvfp4 && (2..=16).contains(&rows)) {
+            let fused_routes = if main {
+                self.metal_fused_router(x, i)?
+            } else {
+                None
+            };
             let routes_and_gate = if let Some((selected, scores, shared_gate)) = fused_routes {
                 Some((selected, scores, Some(shared_gate)))
             } else {
@@ -2526,12 +2563,18 @@ impl Decoder {
                             let scores = scores.div(&scores.sum(Some(&[-1]), Some(true))?)?;
                             (selected, scores)
                         };
-                    if let Some(out) = self.cuda_fused_moe(x, &selected, &scores, i)? {
+                    if let Some(out) =
+                        self.cuda_fused_moe(x, &selected, &scores, Some(&logits), i)?
+                    {
                         return Ok(out);
                     }
                 }
-                math::rows::singleton_routes(&logits, c.num_experts_per_tok)?
-                    .map(|(selected, scores)| (selected, scores, None))
+                if main {
+                    math::rows::singleton_routes(&logits, c.num_experts_per_tok)?
+                        .map(|(selected, scores)| (selected, scores, None))
+                } else {
+                    None
+                }
             };
             if let Some((selected, scores, fused_shared_gate)) = routes_and_gate {
                 if let Some(out) = self.tentative_shared_expert_rows_with_gate(
@@ -3208,11 +3251,58 @@ impl Decoder {
         Ok((stream, next_normed, saved))
     }
 
-    /// Whether fused Metal `lm_head` + argmax (`lm_head_q8_argmax` or
-    /// `lm_head_q6k_argmax`) is available for `output.weight` on this model.
+    /// Whether zero-DRAM fused `lm_head` + greedy argmax is available on this model
+    /// (CUDA: RowMajor `Q6_K`, symmetric `Q8_0`, or dense `BF16`;
+    ///  Metal: symmetric `Q8_0` or `q6k@t64`).
     pub(in super::super) fn supports_lm_head_greedy(&self) -> bool {
-        !super::cuda_qwen4_fast_enabled()
-            && crate::engine::persistence::compiled_forward_backend_available()
+        if super::cuda_qwen4_fast_enabled() {
+            let key = self.key("lm_head.weight", "output.weight");
+            let Some(bank) = self.weights.resident_bank(&key) else {
+                return false;
+            };
+            let k = self.config.hidden_size;
+            if k < 64 || !k.is_multiple_of(64) {
+                return false;
+            }
+            // 1. RowMajor Q6_K (`UD-Q4_K_XL` `output.weight`)
+            if bank.mode == "q6k"
+                && bank.bits == 6
+                && bank.group == 16
+                && k >= 256
+                && k.is_multiple_of(256)
+                && bank.values.ndim().ok() == Some(2)
+                && bank.values.dtype().ok() == Some(DType::Uint32)
+                && bank
+                    .scales
+                    .as_ref()
+                    .is_some_and(|s| s.dtype().ok() == Some(DType::Int8))
+                && bank
+                    .biases
+                    .as_ref()
+                    .is_some_and(|b| b.dtype().ok() == Some(DType::Float16))
+            {
+                return true;
+            }
+            // 2. Symmetric Q8_0 (`q8_symmetric_128`, `mode="affine"`, `bits=8`, `group=32`)
+            if bank.q8_symmetric_128
+                && bank.mode == "affine"
+                && bank.bits == 8
+                && bank.group == 32
+                && bank.values.ndim().ok() == Some(2)
+                && bank.values.dtype().ok() == Some(DType::Uint32)
+                && bank.scales.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.dtype().ok(),
+                        Some(DType::Float16 | DType::BFloat16 | DType::Float32)
+                    )
+                })
+            {
+                return true;
+            }
+            // 3. Dense BF16 (`RadixArk/Qwen4-35B-A3B-NVFP4` `lm_head.weight`)
+            return bank.bf16_matrix().ok().flatten().is_some();
+        }
+        crate::engine::persistence::compiled_forward_backend_available()
             && self.gguf()
             && (self
                 .weights
@@ -3228,12 +3318,54 @@ impl Decoder {
                     .is_some())
     }
 
-    /// Fused Metal `lm_head` + greedy argmax (`[M]` Int32) for `M in 1..=16`,
-    /// supporting both symmetric Q8_0 and `q6k@t64` `output.weight` without
-    /// materializing the `[M, V]` BF16 logits buffer.
+    /// Fused zero-DRAM `lm_head` + greedy argmax (`[M]` Int32) for `M in 1..=16`
+    /// without materializing `[M, V]` logits.
     /// Returns `Ok(None)` when ineligible so callers can fall back to `lm_head` + `argmax`.
     pub(in super::super) fn lm_head_greedy(&mut self, mixed: &MxArray) -> Result<Option<MxArray>> {
         if !self.supports_lm_head_greedy() || mixed.dtype()? != DType::BFloat16 {
+            return Ok(None);
+        }
+        if super::cuda_qwen4_fast_enabled() {
+            let key = self.key("lm_head.weight", "output.weight");
+            let Some(bank) = self.weights.resident_bank(&key) else {
+                return Ok(None);
+            };
+            if bank.mode == "q6k"
+                && bank.bits == 6
+                && bank.group == 16
+                && let (Some(scales), Some(biases)) = (&bank.scales, &bank.biases)
+            {
+                return Ok(crate::kernels::linear::q6k_lm_head_greedy_argmax(
+                    mixed,
+                    &bank.values,
+                    scales,
+                    biases,
+                )?
+                .map(|(ids, _)| ids));
+            }
+            if bank.q8_symmetric_128
+                && bank.mode == "affine"
+                && bank.bits == 8
+                && bank.group == 32
+                && let Some(scales) = &bank.scales
+            {
+                return Ok(crate::kernels::hy4::lm_head_greedy_argmax_bf16(
+                    mixed,
+                    &bank.values,
+                    Some(scales),
+                    crate::kernels::hy4::LmHeadWeightMode::SymQ8,
+                )?
+                .map(|(ids, _)| ids));
+            }
+            if let Some(bf16_w) = bank.bf16_matrix()? {
+                return Ok(crate::kernels::hy4::lm_head_greedy_argmax_bf16(
+                    mixed,
+                    bf16_w,
+                    None,
+                    crate::kernels::hy4::LmHeadWeightMode::Bf16,
+                )?
+                .map(|(ids, _)| ids));
+            }
             return Ok(None);
         }
         if let Some((w_u32, scales_f16)) = self.weights.q8_symmetric_bank("output.weight")? {

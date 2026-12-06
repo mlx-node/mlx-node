@@ -1,6 +1,6 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vite-plus/test';
 
@@ -21,6 +21,10 @@ const hub = vi.hoisted(() => ({
   manifest: [] as Array<{ type: 'file'; path: string; size: number }>,
   sha: '',
   snapshotDir: '',
+  listCalls: 0,
+  listError: null as Error | null,
+  truncatePaths: new Set<string>(),
+  downloaded: [] as string[],
 }));
 
 // Only safetensors files appear in this suite; guard against unexpected GGUF addon hits.
@@ -38,12 +42,17 @@ vi.mock('@huggingface/hub', () => ({
   downloadFile: async () => new Blob(['{}']),
   modelInfo: async () => ({ sha: hub.sha }),
   listFiles: async function* () {
+    hub.listCalls += 1;
+    if (hub.listError !== null) throw hub.listError;
     for (const entry of hub.manifest) yield entry;
   },
   downloadFileToCacheDir: async (params: { path: string }) => {
+    hub.downloaded.push(params.path);
     const size = hub.manifest.find((file) => file.path === params.path)?.size ?? 1;
+    const actualSize = hub.truncatePaths.has(params.path) ? Math.max(1, size - 10) : size;
     const snapshot = join(hub.snapshotDir, params.path);
-    writeFileSync(snapshot, params.path === 'config.json' ? '{}'.padEnd(size) : 'x'.repeat(size));
+    mkdirSync(dirname(snapshot), { recursive: true });
+    writeFileSync(snapshot, params.path === 'config.json' ? '{}'.padEnd(actualSize) : 'x'.repeat(actualSize));
     return snapshot;
   },
 }));
@@ -53,6 +62,10 @@ describe('download marker', () => {
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'mlx-marker-test-'));
+    hub.listCalls = 0;
+    hub.listError = null;
+    hub.truncatePaths = new Set();
+    hub.downloaded = [];
   });
 
   afterEach(() => {
@@ -159,5 +172,217 @@ describe('download marker', () => {
     await writeCompletion(dir, partial);
     expect(await readCompletion(dir)).toEqual({ ...completion, scope: 'partial' });
     expect(dashboardReadCompletion(dir)).toEqual({ ...completion, scope: 'partial' });
+  });
+
+  it('downloads and certifies tokenizer-compat/* for RadixArk/Qwen4-35B-A3B-NVFP4 on fresh installs and repairs same-revision installs while reusing shards', async () => {
+    const repo = 'RadixArk/Qwen4-35B-A3B-NVFP4';
+    const indexJson = JSON.stringify({
+      weight_map: {
+        'model.layers.0.weight': 'model-00001-of-00002.safetensors',
+        'model.layers.1.weight': 'model-00002-of-00002.safetensors',
+      },
+    });
+    hub.sha = 'd'.repeat(40);
+    hub.manifest = [
+      { type: 'file', path: 'config.json', size: 12 },
+      { type: 'file', path: 'model.safetensors.index.json', size: Buffer.byteLength(indexJson) },
+      { type: 'file', path: 'model-00001-of-00002.safetensors', size: 40 },
+      { type: 'file', path: 'model-00002-of-00002.safetensors', size: 44 },
+      { type: 'file', path: 'tokenizer_config.json', size: 20 },
+      { type: 'file', path: 'tiktoken.model', size: 99 },
+      { type: 'file', path: 'encoding_qwen4.py', size: 99 },
+      { type: 'file', path: 'original/model.safetensors', size: 999 },
+      { type: 'file', path: 'tokenizer-compat/tokenizer.json', size: 50 },
+      { type: 'file', path: 'tokenizer-compat/chat_template.jinja', size: 32 },
+      { type: 'file', path: 'tokenizer-compat/tokenizer_config.json', size: 28 },
+      { type: 'file', path: 'tokenizer-compat/vocab.json', size: 24 },
+      { type: 'file', path: 'tokenizer-compat/merges.txt', size: 18 },
+    ];
+    hub.snapshotDir = mkdtempSync(join(tmpdir(), 'mlx-nvfp4-snap-'));
+    const cacheDir = mkdtempSync(join(tmpdir(), 'mlx-nvfp4-cache-'));
+    const freshDir = join(dir, 'fresh');
+    const repairDir = join(dir, 'repair');
+    onTestFinished(() => {
+      for (const path of [hub.snapshotDir, cacheDir]) rmSync(path, { recursive: true, force: true });
+    });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    onTestFinished(() => log.mockRestore());
+
+    // 1. Fresh install selects root files + tokenizer-compat/*.json|*.jinja and certifies them.
+    await run(['-m', repo, '--complete', '-o', freshDir, '--cache-dir', cacheDir]);
+    const freshMarker = dashboardReadCompletion(freshDir);
+    expect(freshMarker?.scope).toBe('full');
+    expect(freshMarker?.revision).toBe(hub.sha);
+    for (const expected of [
+      'config.json',
+      'model.safetensors.index.json',
+      'model-00001-of-00002.safetensors',
+      'model-00002-of-00002.safetensors',
+      'tokenizer_config.json',
+      'tokenizer-compat/tokenizer.json',
+      'tokenizer-compat/chat_template.jinja',
+      'tokenizer-compat/tokenizer_config.json',
+      'tokenizer-compat/vocab.json',
+    ]) {
+      expect(freshMarker?.files, expected).toContain(expected);
+      expect(existsSync(join(freshDir, expected)), expected).toBe(true);
+    }
+    for (const excluded of [
+      'tiktoken.model',
+      'encoding_qwen4.py',
+      'original/model.safetensors',
+      'tokenizer-compat/merges.txt',
+    ]) {
+      expect(freshMarker?.files, excluded).not.toContain(excluded);
+      expect(existsSync(join(freshDir, excluded)), excluded).toBe(false);
+    }
+
+    // 2. Same-revision repair: pre-existing install + full marker missing tokenizer-compat/*.
+    mkdirSync(repairDir, { recursive: true });
+    writeFileSync(join(repairDir, 'config.json'), '{}'.padEnd(12));
+    writeFileSync(join(repairDir, 'model.safetensors.index.json'), indexJson);
+    writeFileSync(join(repairDir, 'model-00001-of-00002.safetensors'), 'x'.repeat(40));
+    writeFileSync(join(repairDir, 'model-00002-of-00002.safetensors'), 'x'.repeat(44));
+    writeFileSync(join(repairDir, 'tokenizer_config.json'), 'x'.repeat(20));
+    writeFileSync(
+      join(repairDir, DOWNLOAD_COMPLETE_MARKER),
+      JSON.stringify({
+        repo,
+        revision: hub.sha,
+        files: [
+          'config.json',
+          'model-00001-of-00002.safetensors',
+          'model-00002-of-00002.safetensors',
+          'model.safetensors.index.json',
+          'tokenizer_config.json',
+        ],
+        scope: 'full',
+        completedAt: '2026-12-06T00:00:00.000Z',
+      }),
+    );
+
+    hub.downloaded = [];
+    hub.listCalls = 0;
+    await run(['-m', repo, '--complete', '-o', repairDir, '--cache-dir', cacheDir]);
+    // Reuses all existing shards and root files; downloads ONLY missing tokenizer-compat/* files.
+    expect([...hub.downloaded].sort()).toEqual([
+      'tokenizer-compat/chat_template.jinja',
+      'tokenizer-compat/tokenizer.json',
+      'tokenizer-compat/tokenizer_config.json',
+      'tokenizer-compat/vocab.json',
+    ]);
+    const repairedMarker = dashboardReadCompletion(repairDir);
+    expect(repairedMarker?.files).toEqual(
+      expect.arrayContaining([
+        'tokenizer-compat/chat_template.jinja',
+        'tokenizer-compat/tokenizer.json',
+        'tokenizer-compat/tokenizer_config.json',
+        'tokenizer-compat/vocab.json',
+      ]),
+    );
+    expect(existsSync(join(repairDir, 'tokenizer-compat/tokenizer.json'))).toBe(true);
+
+    // 3. Subsequent run at the same revision now short-circuits cleanly with zero listings or downloads.
+    hub.downloaded = [];
+    hub.listCalls = 0;
+    await run(['-m', repo, '--complete', '-o', repairDir, '--cache-dir', cacheDir]);
+    expect(hub.listCalls).toBe(0);
+    expect(hub.downloaded).toEqual([]);
+
+    // 4. Deleting only tokenizer-compat/chat_template.jinja on a matching-SHA retry repairs it without re-downloading weights.
+    rmSync(join(repairDir, 'tokenizer-compat/chat_template.jinja'));
+    hub.downloaded = [];
+    hub.listCalls = 0;
+    await run(['-m', repo, '--complete', '-o', repairDir, '--cache-dir', cacheDir]);
+    expect(hub.downloaded).toEqual(['tokenizer-compat/chat_template.jinja']);
+    expect(existsSync(join(repairDir, 'tokenizer-compat/chat_template.jinja'))).toBe(true);
+
+    // 5. A matching-SHA marker that certified tokenizer-compat/tokenizer.json without chat_template.jinja still repairs chat_template.jinja.
+    rmSync(join(repairDir, 'tokenizer-compat/chat_template.jinja'));
+    writeFileSync(
+      join(repairDir, DOWNLOAD_COMPLETE_MARKER),
+      JSON.stringify({
+        repo,
+        revision: hub.sha,
+        files: [
+          'config.json',
+          'model-00001-of-00002.safetensors',
+          'model-00002-of-00002.safetensors',
+          'model.safetensors.index.json',
+          'tokenizer_config.json',
+          'tokenizer-compat/tokenizer.json',
+        ],
+        scope: 'full',
+        completedAt: '2026-12-06T00:00:00.000Z',
+      }),
+    );
+    hub.downloaded = [];
+    hub.listCalls = 0;
+    await run(['-m', repo, '--complete', '-o', repairDir, '--cache-dir', cacheDir]);
+    expect(hub.downloaded).toEqual(['tokenizer-compat/chat_template.jinja']);
+    expect(dashboardReadCompletion(repairDir)?.files).toContain('tokenizer-compat/chat_template.jinja');
+  });
+
+  it('refuses to certify when a downloaded tokenizer-compat file is truncated', async () => {
+    const repo = 'RadixArk/Qwen4-35B-A3B-NVFP4';
+    hub.sha = 'e'.repeat(40);
+    hub.manifest = [
+      { type: 'file', path: 'config.json', size: 12 },
+      { type: 'file', path: 'model.safetensors', size: 40 },
+      { type: 'file', path: 'tokenizer-compat/tokenizer.json', size: 50 },
+      { type: 'file', path: 'tokenizer-compat/chat_template.jinja', size: 32 },
+    ];
+    hub.truncatePaths = new Set(['tokenizer-compat/tokenizer.json']);
+    hub.snapshotDir = mkdtempSync(join(tmpdir(), 'mlx-trunc-snap-'));
+    const cacheDir = mkdtempSync(join(tmpdir(), 'mlx-trunc-cache-'));
+    const outDir = join(dir, 'truncated');
+    onTestFinished(() => {
+      for (const path of [hub.snapshotDir, cacheDir]) rmSync(path, { recursive: true, force: true });
+    });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
+      throw new Error(`process.exit(${code ?? 0})`);
+    }) as never);
+    onTestFinished(() => {
+      log.mockRestore();
+      err.mockRestore();
+      exitSpy.mockRestore();
+    });
+
+    await expect(run(['-m', repo, '--complete', '-o', outDir, '--cache-dir', cacheDir])).rejects.toThrow(
+      'process.exit(1)',
+    );
+    expect(existsSync(join(outDir, DOWNLOAD_COMPLETE_MARKER))).toBe(false);
+    expect(err.mock.calls.some((args) => String(args[0]).includes('tokenizer-compat/tokenizer.json'))).toBe(true);
+  });
+
+  it('short-circuits a complete tokenizer-less draft on matching SHA even when the remote tree endpoint fails', async () => {
+    const repo = 'RadixArk/Qwen4-35B-A3B-Dflash2';
+    hub.sha = 'f'.repeat(40);
+    hub.listError = Object.assign(new Error('Api error with status 403'), { statusCode: 403 });
+    const draftDir = join(dir, 'draft');
+    const cacheDir = mkdtempSync(join(tmpdir(), 'mlx-draft-cache-'));
+    onTestFinished(() => rmSync(cacheDir, { recursive: true, force: true }));
+    mkdirSync(draftDir, { recursive: true });
+    writeFileSync(join(draftDir, 'config.json'), '{}'.padEnd(12));
+    writeFileSync(join(draftDir, 'model.safetensors'), 'x'.repeat(32));
+    writeFileSync(
+      join(draftDir, DOWNLOAD_COMPLETE_MARKER),
+      JSON.stringify({
+        repo,
+        revision: hub.sha,
+        files: ['config.json', 'model.safetensors'],
+        scope: 'full',
+        completedAt: '2026-12-06T00:00:00.000Z',
+      }),
+    );
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    onTestFinished(() => log.mockRestore());
+
+    await run(['-m', repo, '--complete', '-o', draftDir, '--cache-dir', cacheDir]);
+    expect(hub.listCalls).toBe(1);
+    expect(hub.downloaded).toEqual([]);
+    expect(log.mock.calls.some((args) => String(args[0]).includes('Model already up to date'))).toBe(true);
   });
 });

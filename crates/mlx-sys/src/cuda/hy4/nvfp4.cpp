@@ -443,7 +443,8 @@ class Hy4LmHeadCuda final : public Primitive {
     }
     const int M = static_cast<int>(rows64);
 
-    if (out_mode_ == 0) {
+    const bool is_argmax = (out_mode_ >= 1);
+    if (!is_argmax) {
       outputs[0].set_data(cu::malloc_async(outputs[0].nbytes(), encoder));
     } else {
       outputs[0].set_data(cu::malloc_async(outputs[0].nbytes(), encoder));
@@ -491,17 +492,21 @@ class Hy4LmHeadCuda final : public Primitive {
       const char* entry = nullptr;
       uint32_t grid_y = m_blocks_16;
       if (use_u4) {
-        static constexpr const char* kNvfp4U4[2][2] = {
-            {"hy4_lm_head_nvfp4_u4<1, 0>", "hy4_lm_head_nvfp4_u4<1, 1>"},
-            {"hy4_lm_head_nvfp4_u4<2, 0>", "hy4_lm_head_nvfp4_u4<2, 1>"},
+        static constexpr const char* kNvfp4U4[2][3] = {
+            {"hy4_lm_head_nvfp4_u4<1, 0>", "hy4_lm_head_nvfp4_u4<1, 1>",
+             "hy4_lm_head_nvfp4_u4<1, 2>"},
+            {"hy4_lm_head_nvfp4_u4<2, 0>", "hy4_lm_head_nvfp4_u4<2, 1>",
+             "hy4_lm_head_nvfp4_u4<2, 2>"},
         };
         const int cap = (M == 1) ? 1 : 2;
         entry = kNvfp4U4[cap == 1 ? 0 : 1][out_mode_];
         grid_y = static_cast<uint32_t>((M + cap - 1) / cap);
       } else {
-        static constexpr const char* kNvfp4Mma[2][2] = {
-            {"hy4_lm_head_nvfp4_mma<1, 0>", "hy4_lm_head_nvfp4_mma<1, 1>"},
-            {"hy4_lm_head_nvfp4_mma<2, 0>", "hy4_lm_head_nvfp4_mma<2, 1>"},
+        static constexpr const char* kNvfp4Mma[2][3] = {
+            {"hy4_lm_head_nvfp4_mma<1, 0>", "hy4_lm_head_nvfp4_mma<1, 1>",
+             "hy4_lm_head_nvfp4_mma<1, 2>"},
+            {"hy4_lm_head_nvfp4_mma<2, 0>", "hy4_lm_head_nvfp4_mma<2, 1>",
+             "hy4_lm_head_nvfp4_mma<2, 2>"},
         };
         entry = kNvfp4Mma[m_tile_idx][out_mode_];
       }
@@ -511,10 +516,10 @@ class Hy4LmHeadCuda final : public Primitive {
         ensure_smem_carveout(fn, 0);
       }
       const int max_tiles = use_u4 ? ((V + 7) / 8) : ((V + 15) / 16);
-      num_ctas = (out_mode_ == 1)
+      num_ctas = is_argmax
           ? persistent_ctas(fn, 256, encoder.device().cuda_device(), max_tiles)
           : max_tiles;
-      if (out_mode_ == 1) {
+      if (is_argmax) {
         partial_vals = alloc_temp({M, num_ctas}, float32, encoder);
         partial_idxs = alloc_temp({M, num_ctas}, int32, encoder);
       }
@@ -522,7 +527,7 @@ class Hy4LmHeadCuda final : public Primitive {
       encoder.set_input_array(x);
       encoder.set_input_array(w);
       encoder.set_input_array(scales);
-      if (out_mode_ == 1) {
+      if (is_argmax) {
         encoder.set_output_array(*partial_vals);
         encoder.set_output_array(*partial_idxs);
       } else {
@@ -532,7 +537,7 @@ class Hy4LmHeadCuda final : public Primitive {
       args.append(x);
       args.append(w);
       args.append(scales);
-      if (out_mode_ == 1) {
+      if (is_argmax) {
         args.append(*partial_vals);
         args.append(*partial_idxs);
       } else {
@@ -560,29 +565,44 @@ class Hy4LmHeadCuda final : public Primitive {
       const char* entry = nullptr;
       uint32_t grid_y = m_blocks_16;
       if (use_u4) {
-        static constexpr const char* kSymQ8U4[3][3][2] = {
-            {{"hy4_lm_head_symq8_u4<0, 1, 0>", "hy4_lm_head_symq8_u4<0, 1, 1>"},
-             {"hy4_lm_head_symq8_u4<0, 2, 0>", "hy4_lm_head_symq8_u4<0, 2, 1>"},
-             {"hy4_lm_head_symq8_u4<0, 4, 0>", "hy4_lm_head_symq8_u4<0, 4, 1>"}},
-            {{"hy4_lm_head_symq8_u4<1, 1, 0>", "hy4_lm_head_symq8_u4<1, 1, 1>"},
-             {"hy4_lm_head_symq8_u4<1, 2, 0>", "hy4_lm_head_symq8_u4<1, 2, 1>"},
-             {"hy4_lm_head_symq8_u4<1, 4, 0>", "hy4_lm_head_symq8_u4<1, 4, 1>"}},
-            {{"hy4_lm_head_symq8_u4<2, 1, 0>", "hy4_lm_head_symq8_u4<2, 1, 1>"},
-             {"hy4_lm_head_symq8_u4<2, 2, 0>", "hy4_lm_head_symq8_u4<2, 2, 1>"},
-             {"hy4_lm_head_symq8_u4<2, 4, 0>", "hy4_lm_head_symq8_u4<2, 4, 1>"}},
+        static constexpr const char* kSymQ8U4[3][3][3] = {
+            {{"hy4_lm_head_symq8_u4<0, 1, 0>", "hy4_lm_head_symq8_u4<0, 1, 1>",
+              "hy4_lm_head_symq8_u4<0, 1, 2>"},
+             {"hy4_lm_head_symq8_u4<0, 2, 0>", "hy4_lm_head_symq8_u4<0, 2, 1>",
+              "hy4_lm_head_symq8_u4<0, 2, 2>"},
+             {"hy4_lm_head_symq8_u4<0, 4, 0>", "hy4_lm_head_symq8_u4<0, 4, 1>",
+              "hy4_lm_head_symq8_u4<0, 4, 2>"}},
+            {{"hy4_lm_head_symq8_u4<1, 1, 0>", "hy4_lm_head_symq8_u4<1, 1, 1>",
+              "hy4_lm_head_symq8_u4<1, 1, 2>"},
+             {"hy4_lm_head_symq8_u4<1, 2, 0>", "hy4_lm_head_symq8_u4<1, 2, 1>",
+              "hy4_lm_head_symq8_u4<1, 2, 2>"},
+             {"hy4_lm_head_symq8_u4<1, 4, 0>", "hy4_lm_head_symq8_u4<1, 4, 1>",
+              "hy4_lm_head_symq8_u4<1, 4, 2>"}},
+            {{"hy4_lm_head_symq8_u4<2, 1, 0>", "hy4_lm_head_symq8_u4<2, 1, 1>",
+              "hy4_lm_head_symq8_u4<2, 1, 2>"},
+             {"hy4_lm_head_symq8_u4<2, 2, 0>", "hy4_lm_head_symq8_u4<2, 2, 1>",
+              "hy4_lm_head_symq8_u4<2, 2, 2>"},
+             {"hy4_lm_head_symq8_u4<2, 4, 0>", "hy4_lm_head_symq8_u4<2, 4, 1>",
+              "hy4_lm_head_symq8_u4<2, 4, 2>"}},
         };
         const int cap_idx = (M == 1) ? 0 : (M == 2 ? 1 : 2);
         const int cap = (cap_idx == 0) ? 1 : (cap_idx == 1 ? 2 : 4);
         entry = kSymQ8U4[sb_dtype][cap_idx][out_mode_];
         grid_y = static_cast<uint32_t>((M + cap - 1) / cap);
       } else {
-        static constexpr const char* kSymQ8Mma[3][2][2] = {
-            {{"hy4_lm_head_symq8_mma<0, 1, 0>", "hy4_lm_head_symq8_mma<0, 1, 1>"},
-             {"hy4_lm_head_symq8_mma<0, 2, 0>", "hy4_lm_head_symq8_mma<0, 2, 1>"}},
-            {{"hy4_lm_head_symq8_mma<1, 1, 0>", "hy4_lm_head_symq8_mma<1, 1, 1>"},
-             {"hy4_lm_head_symq8_mma<1, 2, 0>", "hy4_lm_head_symq8_mma<1, 2, 1>"}},
-            {{"hy4_lm_head_symq8_mma<2, 1, 0>", "hy4_lm_head_symq8_mma<2, 1, 1>"},
-             {"hy4_lm_head_symq8_mma<2, 2, 0>", "hy4_lm_head_symq8_mma<2, 2, 1>"}},
+        static constexpr const char* kSymQ8Mma[3][2][3] = {
+            {{"hy4_lm_head_symq8_mma<0, 1, 0>", "hy4_lm_head_symq8_mma<0, 1, 1>",
+              "hy4_lm_head_symq8_mma<0, 1, 2>"},
+             {"hy4_lm_head_symq8_mma<0, 2, 0>", "hy4_lm_head_symq8_mma<0, 2, 1>",
+              "hy4_lm_head_symq8_mma<0, 2, 2>"}},
+            {{"hy4_lm_head_symq8_mma<1, 1, 0>", "hy4_lm_head_symq8_mma<1, 1, 1>",
+              "hy4_lm_head_symq8_mma<1, 1, 2>"},
+             {"hy4_lm_head_symq8_mma<1, 2, 0>", "hy4_lm_head_symq8_mma<1, 2, 1>",
+              "hy4_lm_head_symq8_mma<1, 2, 2>"}},
+            {{"hy4_lm_head_symq8_mma<2, 1, 0>", "hy4_lm_head_symq8_mma<2, 1, 1>",
+              "hy4_lm_head_symq8_mma<2, 1, 2>"},
+             {"hy4_lm_head_symq8_mma<2, 2, 0>", "hy4_lm_head_symq8_mma<2, 2, 1>",
+              "hy4_lm_head_symq8_mma<2, 2, 2>"}},
         };
         entry = kSymQ8Mma[sb_dtype][m_tile_idx][out_mode_];
       }
@@ -592,10 +612,10 @@ class Hy4LmHeadCuda final : public Primitive {
         ensure_smem_carveout(fn, 0);
       }
       const int max_tiles = use_u4 ? ((V + 7) / 8) : ((V + 15) / 16);
-      num_ctas = (out_mode_ == 1)
+      num_ctas = is_argmax
           ? persistent_ctas(fn, 256, encoder.device().cuda_device(), max_tiles)
           : max_tiles;
-      if (out_mode_ == 1) {
+      if (is_argmax) {
         partial_vals = alloc_temp({M, num_ctas}, float32, encoder);
         partial_idxs = alloc_temp({M, num_ctas}, int32, encoder);
       }
@@ -603,7 +623,7 @@ class Hy4LmHeadCuda final : public Primitive {
       encoder.set_input_array(x);
       encoder.set_input_array(w);
       encoder.set_input_array(scales);
-      if (out_mode_ == 1) {
+      if (is_argmax) {
         encoder.set_output_array(*partial_vals);
         encoder.set_output_array(*partial_idxs);
       } else {
@@ -613,7 +633,7 @@ class Hy4LmHeadCuda final : public Primitive {
       args.append(x);
       args.append(w);
       args.append(scales);
-      if (out_mode_ == 1) {
+      if (is_argmax) {
         args.append(*partial_vals);
         args.append(*partial_idxs);
       } else {
@@ -628,25 +648,27 @@ class Hy4LmHeadCuda final : public Primitive {
           dim3(32, 8, 1), {}, 0, args.args());
     } else {
       // BF16 dense
-      static constexpr const char* kBf16Mma[2][2] = {
-          {"hy4_lm_head_bf16_mma<1, 0>", "hy4_lm_head_bf16_mma<1, 1>"},
-          {"hy4_lm_head_bf16_mma<2, 0>", "hy4_lm_head_bf16_mma<2, 1>"},
+      static constexpr const char* kBf16Mma[2][3] = {
+          {"hy4_lm_head_bf16_mma<1, 0>", "hy4_lm_head_bf16_mma<1, 1>",
+           "hy4_lm_head_bf16_mma<1, 2>"},
+          {"hy4_lm_head_bf16_mma<2, 0>", "hy4_lm_head_bf16_mma<2, 1>",
+           "hy4_lm_head_bf16_mma<2, 2>"},
       };
       auto fn = cu::jit_kernel(
           encoder.device(), hy4_nvfp4_few_source, kBf16Mma[m_tile_idx][out_mode_]);
       ensure_smem_carveout(fn, (M <= 8) ? 50 : 25);
       const int max_tiles = (V + 15) / 16;
-      num_ctas = (out_mode_ == 1)
+      num_ctas = is_argmax
           ? persistent_ctas(fn, 256, encoder.device().cuda_device(), max_tiles)
           : max_tiles;
-      if (out_mode_ == 1) {
+      if (is_argmax) {
         partial_vals = alloc_temp({M, num_ctas}, float32, encoder);
         partial_idxs = alloc_temp({M, num_ctas}, int32, encoder);
       }
 
       encoder.set_input_array(x);
       encoder.set_input_array(w);
-      if (out_mode_ == 1) {
+      if (is_argmax) {
         encoder.set_output_array(*partial_vals);
         encoder.set_output_array(*partial_idxs);
       } else {
@@ -655,7 +677,7 @@ class Hy4LmHeadCuda final : public Primitive {
       cu::KernelArgs args;
       args.append(x);
       args.append(w);
-      if (out_mode_ == 1) {
+      if (is_argmax) {
         args.append(*partial_vals);
         args.append(*partial_idxs);
       } else {
@@ -670,9 +692,9 @@ class Hy4LmHeadCuda final : public Primitive {
           dim3(32, 8, 1), {}, 0, args.args());
     }
 
-    // Stage 2 argmax reduction when out_mode_ == 1:
+    // Stage 2 argmax reduction when out_mode_ >= 1:
     // [M, num_ctas] -> (outputs[0]: i32 [M], outputs[1]: f32 [M])
-    if (out_mode_ == 1) {
+    if (is_argmax) {
       auto fn2 = cu::jit_kernel(
           encoder.device(), hy4_nvfp4_few_source, "hy4_lm_head_argmax_stage2");
       encoder.set_input_array(*partial_vals);
@@ -700,7 +722,7 @@ class Hy4LmHeadCuda final : public Primitive {
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
     const int K = inputs[0].shape(-1);
     const int M = (K > 0) ? static_cast<int>(inputs[0].size() / static_cast<size_t>(K)) : 0;
-    if (out_mode_ == 1) {
+    if (out_mode_ >= 1) {
       return {Shape{M}, Shape{M}};
     }
     return {Shape{M, inputs[1].shape(0)}};
@@ -1121,9 +1143,9 @@ extern "C" bool mlx_hy4_lm_head_cuda(
   try {
     using namespace mlx::core;
     using namespace mlx::core::hy4_nvfp4_cuda;
-    if (!x || !w || !out_a || (out_mode == 1 && !out_b) ||
+    if (!x || !w || !out_a || (out_mode >= 1 && !out_b) ||
         weight_mode < 0 || weight_mode > 2 ||
-        out_mode < 0 || out_mode > 1 ||
+        out_mode < 0 || out_mode > 2 ||
         default_device() != Device::gpu) {
       return false;
     }

@@ -56,15 +56,34 @@ export function offeredOnHost(
   return true;
 }
 
+function isUnifiedCudaHost(host: HostResponse | undefined): boolean {
+  return (
+    host !== undefined &&
+    host.platform !== 'darwin' &&
+    host.gpu?.backend === 'cuda' &&
+    host.gpu.isUnifiedMemory === true
+  );
+}
+
 /**
- * `item` restricted to builds eligible on `host`, or `undefined` when the entry is not offered on `host`.
- * Preserves object identity when every build qualifies.
+ * `item` restricted to builds eligible on `host`, with `preferOnUnifiedCuda` builds stably promoted to the front on
+ * unified-memory CUDA hosts (e.g. DGX Spark / RTX Spark), or `undefined` when the entry is not offered on `host`.
+ * Preserves object identity when every build qualifies in its original order.
  */
 export function catalogItemForHost(item: CatalogItem, host: HostResponse | undefined): CatalogItem | undefined {
   if (!offeredOnHost(item, host)) return undefined;
-  const builds = item.builds.filter((build) => buildOfferedOnHost(build, host));
-  if (builds.length === 0) return undefined;
-  return builds.length === item.builds.length ? item : { ...item, builds };
+  const eligible = item.builds.filter((build) => buildOfferedOnHost(build, host));
+  if (eligible.length === 0) return undefined;
+  const builds =
+    isUnifiedCudaHost(host) && eligible.some((build) => build.preferOnUnifiedCuda === true)
+      ? [
+          ...eligible.filter((build) => build.preferOnUnifiedCuda === true),
+          ...eligible.filter((build) => build.preferOnUnifiedCuda !== true),
+        ]
+      : eligible;
+  const sameBuilds =
+    builds.length === item.builds.length && builds.every((build, index) => build === item.builds[index]);
+  return sameBuilds ? item : { ...item, builds };
 }
 
 /**

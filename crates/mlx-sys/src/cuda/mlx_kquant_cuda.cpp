@@ -341,6 +341,127 @@ private:
   bool tiled_;
 };
 
+// Zero-DRAM 2-stage Q6_K RowMajor Greedy Argmax LM Head (M in 1..=16, K % 256 == 0).
+// Returns (argmax_ids: int32 [M], max_vals: float32 [M]) without materializing [M, V].
+class KQuantQ6kLmHeadArgmax final : public Primitive {
+ public:
+  explicit KQuantQ6kLmHeadArgmax(Stream stream) : Primitive(stream) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("KQuantQ6kLmHeadArgmax requires CUDA");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs,
+      std::vector<array>& outputs) override {
+    auto& encoder = cu::get_command_encoder(stream());
+    array x = cu::ensure_row_contiguous_aligned<4>(inputs[0], stream(), encoder);
+    array w = cu::ensure_row_contiguous_aligned<16>(inputs[1], stream(), encoder);
+    array scales = cu::ensure_row_contiguous_aligned<16>(inputs[2], stream(), encoder);
+    array biases = cu::ensure_row_contiguous_aligned<4>(inputs[3], stream(), encoder);
+
+    if (x.ndim() < 2) {
+      throw std::invalid_argument("KQuantQ6kLmHeadArgmax: unsupported shape");
+    }
+    const int K = x.shape(-1);
+    const int64_t M64 = (K > 0) ? (static_cast<int64_t>(x.size()) / K) : 0;
+    const int V = w.shape(0);
+    if (M64 < 1 || M64 > 16 || V <= 0 || K < 256 || K % 256 != 0) {
+      throw std::invalid_argument("KQuantQ6kLmHeadArgmax: unsupported shape");
+    }
+    const int M = static_cast<int>(M64);
+    const bool m16 = (M > 8);
+    const int units = K / 256;
+
+    // 1. Quantize activations x -> act (identical to KQuantFew)
+    array act(Shape{units * (m16 ? 5120 : 2560)}, uint8, nullptr, {});
+    act.set_data(cu::malloc_async(act.nbytes(), encoder));
+    encoder.add_temporary(act);
+
+    encoder.set_input_array(x);
+    encoder.set_output_array(act);
+    auto quantize = cu::jit_kernel(
+        encoder.device(), kquant_few_source,
+        m16 ? "mlx_node_kquant_quantize_few_16" : "mlx_node_kquant_quantize_few");
+    cu::KernelArgs qargs;
+    qargs.append(x);
+    qargs.append(act);
+    qargs.append<int32_t>(M);
+    qargs.append<int32_t>(K);
+    const int q_groups = units * (m16 ? 128 : 64);
+    encoder.add_kernel_node_raw(
+        quantize, dim3((q_groups + 15) / 16), dim3(128), {}, 0, qargs.args());
+
+    // 2. Stage 1 persistent Q6_K argmax (writes only M * num_ctas candidates!)
+    const int num_row_tiles = (V + 15) / 16;
+    const int num_ctas = std::min(num_row_tiles, 256);
+    array partial_vals(Shape{M, num_ctas}, float32, nullptr, {});
+    array partial_idxs(Shape{M, num_ctas}, int32, nullptr, {});
+    partial_vals.set_data(cu::malloc_async(partial_vals.nbytes(), encoder));
+    partial_idxs.set_data(cu::malloc_async(partial_idxs.nbytes(), encoder));
+    encoder.add_temporary(partial_vals);
+    encoder.add_temporary(partial_idxs);
+
+    encoder.set_input_array(w);
+    encoder.set_input_array(scales);
+    encoder.set_input_array(biases);
+    encoder.set_input_array(act);
+    encoder.set_output_array(partial_vals);
+    encoder.set_output_array(partial_idxs);
+
+    auto stage1 = cu::jit_kernel(
+        encoder.device(), kquant_few_source,
+        m16 ? "mlx_node_kquant_q6k_lm_head_argmax_stage1<8, true>"
+            : "mlx_node_kquant_q6k_lm_head_argmax_stage1<8, false>");
+    cu::KernelArgs s1args;
+    s1args.append(w);
+    s1args.append(scales);
+    s1args.append(biases);
+    s1args.append(act);
+    s1args.append(partial_vals);
+    s1args.append(partial_idxs);
+    s1args.append<int32_t>(M);
+    s1args.append<int32_t>(V);
+    s1args.append<int32_t>(K);
+    encoder.add_kernel_node_raw(
+        stage1, dim3(static_cast<uint32_t>(num_ctas), 1, 1),
+        dim3(32, 8, 1), {}, 0, s1args.args());
+
+    // 3. Stage 2 final reduction -> (out_ids: i32 [M], out_vals: f32 [M])
+    auto& out_ids = outputs[0];
+    auto& out_vals = outputs[1];
+    out_ids.set_data(cu::malloc_async(out_ids.nbytes(), encoder));
+    out_vals.set_data(cu::malloc_async(out_vals.nbytes(), encoder));
+    encoder.set_input_array(partial_vals);
+    encoder.set_input_array(partial_idxs);
+    encoder.set_output_array(out_ids);
+    encoder.set_output_array(out_vals);
+
+    auto stage2 = cu::jit_kernel(
+        encoder.device(), kquant_few_source,
+        "mlx_node_kquant_q6k_lm_head_argmax_stage2");
+    cu::KernelArgs s2args;
+    s2args.append(partial_vals);
+    s2args.append(partial_idxs);
+    s2args.append(out_ids);
+    s2args.append(out_vals);
+    s2args.append<int32_t>(num_ctas);
+    encoder.add_kernel_node_raw(
+        stage2, dim3(static_cast<uint32_t>(M), 1, 1),
+        dim3(256, 1, 1), {}, 0, s2args.args());
+  }
+
+  DEFINE_NAME(KQuantQ6kLmHeadArgmax)
+  bool is_equivalent(const Primitive& other) const override {
+    return dynamic_cast<const KQuantQ6kLmHeadArgmax*>(&other) != nullptr;
+  }
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    const int K = inputs[0].shape(-1);
+    const int M = (K > 0) ? static_cast<int>(inputs[0].size() / K) : 0;
+    return {Shape{M}, Shape{M}};
+  }
+};
+
 inline array alloc_persistent(
     Shape shape, Dtype dtype, cu::CommandEncoder& encoder) {
   array a(std::move(shape), dtype, nullptr, {});
@@ -931,7 +1052,7 @@ extern "C" mlx_array* mlx_kquant_few(
     const int scale_cols = (mode == 3 || mode == 5) ? K / 32 : K / 16;
     const int bias_cols = mode == 5 ? K / 32 : ((mode == 0 || mode == 1) ? K / 128 : K / 256);
     const Dtype scale_dtype = (mode == 0 || mode == 1) ? uint8 : int8;
-    if (M64 < 1 || M64 > 16 || K < 512 || K % 256 != 0 ||
+    if (M64 < 1 || M64 > 16 || K < 256 || K % 256 != 0 ||
         w.ndim() != 2 || w.shape(0) <= 0 || w.dtype() != uint32 ||
         w.shape(1) != K * bits / 32 ||
         scales.ndim() != 2 || scales.dtype() != scale_dtype ||
@@ -1227,6 +1348,57 @@ extern "C" bool mlx_kquant_prefill_multi(
   return false;
 }
 
+extern "C" bool mlx_kquant_q6k_lm_head_argmax_cuda(
+    mlx_array* x_h,
+    mlx_array* w_h,
+    mlx_array* s_h,
+    mlx_array* d_h,
+    mlx_array** out_ids,
+    mlx_array** out_vals) {
+  if (out_ids) *out_ids = nullptr;
+  if (out_vals) *out_vals = nullptr;
+  if (!x_h || !w_h || !s_h || !d_h || !out_ids || !out_vals) {
+    return false;
+  }
+  try {
+    using namespace mlx::core;
+    if (default_device() != Device::gpu ||
+        cu::device(Device::gpu).compute_capability_major() < 8) {
+      return false;
+    }
+    const auto& x = *reinterpret_cast<array*>(x_h);
+    const auto& w = *reinterpret_cast<array*>(w_h);
+    const auto& sc = *reinterpret_cast<array*>(s_h);
+    const auto& bi = *reinterpret_cast<array*>(d_h);
+    if (x.dtype() != bfloat16 || x.ndim() < 2 || w.ndim() != 2 ||
+        w.dtype() != uint32 || sc.ndim() != 2 || sc.dtype() != int8 ||
+        bi.ndim() != 2 || bi.dtype() != float16) {
+      return false;
+    }
+    const int K = x.shape(-1);
+    const int V = w.shape(0);
+    const int64_t M64 = (K > 0) ? (static_cast<int64_t>(x.size()) / K) : 0;
+    if (M64 < 1 || M64 > 16 || V <= 0 || K < 256 || (K % 256) != 0 ||
+        w.shape(1) != (K * 6) / 32 ||
+        sc.shape(0) != V || sc.shape(1) != K / 16 ||
+        bi.shape(0) != V || bi.shape(1) != K / 256) {
+      return false;
+    }
+    const int M = static_cast<int>(M64);
+    auto stream = default_stream(Device::gpu);
+    auto outs = array::make_arrays(
+        {Shape{M}, Shape{M}}, {int32, float32},
+        std::make_shared<kquant::KQuantQ6kLmHeadArgmax>(stream),
+        {x, w, sc, bi});
+    *out_ids = reinterpret_cast<mlx_array*>(new array(std::move(outs[0])));
+    *out_vals = reinterpret_cast<mlx_array*>(new array(std::move(outs[1])));
+    return true;
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_kquant_q6k_lm_head_argmax_cuda error: " << e.what() << std::endl;
+    return false;
+  }
+}
+
 #else
 extern "C" mlx_array* mlx_kquant_few(
     mlx_array* x_handle, mlx_array* w_handle, mlx_array* scales_handle,
@@ -1259,6 +1431,12 @@ extern "C" bool mlx_kquant_few_multi(
 extern "C" bool mlx_kquant_prefill_multi(
     mlx_array*, uint32_t, mlx_array* const*, mlx_array* const*,
     mlx_array* const*, const char* const*, mlx_array**) {
+  return false;
+}
+
+extern "C" bool mlx_kquant_q6k_lm_head_argmax_cuda(
+    mlx_array*, mlx_array*, mlx_array*, mlx_array*,
+    mlx_array**, mlx_array**) {
   return false;
 }
 #endif

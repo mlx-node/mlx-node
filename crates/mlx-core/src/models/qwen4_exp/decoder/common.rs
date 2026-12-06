@@ -441,6 +441,21 @@ impl Decoder {
         b: (&str, &str),
         c: (&str, &str),
     ) -> Result<(MxArray, MxArray, MxArray)> {
+        if self.verification.is_none() {
+            if !crate::accelerator::cuda_ops_available()
+                && let Some(out) = self.weights.try_tiled64_triple(
+                    x,
+                    &self.key(a.0, a.1),
+                    &self.key(b.0, b.1),
+                    &self.key(c.0, c.1),
+                )?
+            {
+                return Ok(out);
+            }
+            let q = self.linear(x, a.0, a.1)?;
+            let (k, v) = self.linear_pair(x, b, c)?;
+            return Ok((q, k, v));
+        }
         self.weights.linear_triple_rows(
             x,
             &self.key(a.0, a.1),
@@ -809,18 +824,41 @@ impl Decoder {
                     &format!("blk.{i}.ffn_up_exps.weight"),
                     &[c.num_experts, c.moe_intermediate_size, h],
                 )?;
+                self.shape(
+                    "",
+                    &format!("blk.{i}.ffn_down_exps.weight"),
+                    &[c.num_experts, h, c.moe_intermediate_size],
+                )?;
+            } else if self.weights.has_nvfp4_experts(i) {
+                let plan = self.weights.nvfp4_expert_layer_plan(i).ok_or_else(|| {
+                    Error::from_reason(format!("qwen4_exp missing NVFP4 expert plan at layer {i}"))
+                })?;
+                if plan.num_experts != c.num_experts
+                    || plan.hidden_size != h
+                    || plan.intermediate_size != c.moe_intermediate_size
+                {
+                    return Err(Error::from_reason(format!(
+                        "qwen4_exp NVFP4 routed experts layer {i}: expected (E={}, H={}, I={}), got (E={}, H={}, I={})",
+                        c.num_experts,
+                        h,
+                        c.moe_intermediate_size,
+                        plan.num_experts,
+                        plan.hidden_size,
+                        plan.intermediate_size,
+                    )));
+                }
             } else {
                 self.shape(
                     &format!("layers.{i}.mlp.experts.gate_up_proj"),
                     "",
                     &[c.num_experts, 2 * c.moe_intermediate_size, h],
                 )?;
+                self.shape(
+                    &format!("layers.{i}.mlp.experts.down_proj"),
+                    "",
+                    &[c.num_experts, h, c.moe_intermediate_size],
+                )?;
             }
-            self.shape(
-                &format!("layers.{i}.mlp.experts.down_proj"),
-                &format!("blk.{i}.ffn_down_exps.weight"),
-                &[c.num_experts, h, c.moe_intermediate_size],
-            )?;
         }
         Ok(())
     }
@@ -1123,11 +1161,51 @@ impl Decoder {
                 )?
             }
         } else {
-            let qk = self.linear_rows(x, &format!("{p}.indexer.index_qk_proj.weight"), "")?;
-            (
-                qk.slice_axis(2, 0, ih * id)?,
-                qk.slice_axis(2, ih * id, (ih + 1) * id)?,
-            )
+            let hf_key = format!("{p}.indexer.index_qk_proj.weight");
+            let full_key = self.key(&hf_key, "");
+            if !need_indexer_q
+                && let Some(k_bank) = self.weights.resident_dense_row_slice(
+                    &full_key,
+                    (ih * id) as usize,
+                    id as usize,
+                )?
+            {
+                let count = x.shape_at(1)?;
+                let ik = if self.verification.is_none() || count == 1 || count >= 5 {
+                    k_bank.linear(x)?
+                } else {
+                    let width = x.shape()?.last().copied().unwrap_or(0);
+                    let row_exact_batched = (crate::accelerator::cuda_ops_available()
+                        && (2..=16).contains(&count)
+                        && x.dtype()? == DType::BFloat16
+                        && width >= 256
+                        && width % 16 == 0
+                        && k_bank.bf16_matrix()?.is_some())
+                        || (!crate::accelerator::cuda_ops_available()
+                            && crate::engine::persistence::compiled_forward_backend_available()
+                            && (2..=16).contains(&count)
+                            && width >= 64
+                            && width % 64 == 0
+                            && x.dtype()? == DType::BFloat16
+                            && k_bank.bf16_matrix()?.is_some());
+                    if row_exact_batched {
+                        k_bank.linear(x)?
+                    } else {
+                        let parts = (0..count)
+                            .map(|j| k_bank.linear(&x.slice_axis(1, j, j + 1)?))
+                            .collect::<Result<Vec<_>>>()?;
+                        MxArray::concatenate_many(parts.iter().collect(), Some(1))?
+                    }
+                };
+                let iq = MxArray::zeros(&[1, count, 0], Some(x.dtype()?))?;
+                (iq, ik)
+            } else {
+                let qk = self.linear_rows(x, &hf_key, "")?;
+                (
+                    qk.slice_axis(2, 0, ih * id)?,
+                    qk.slice_axis(2, ih * id, (ih + 1) * id)?,
+                )
+            }
         };
         Ok(AttentionProjections { qg, k, v, iq, ik })
     }
@@ -2799,5 +2877,54 @@ mod step6a_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn safetensors_skip_indexer_q_proj_when_not_sparse_parity() {
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/qwen4-exp/bf16");
+        let raw_config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixture.join("config.json")).unwrap()).unwrap();
+        let c = crate::models::qwen4_exp::config::Config::parse(&raw_config).unwrap();
+        let mut store =
+            crate::models::qwen4_exp::weights::Store::open_fixture(&fixture, None).unwrap();
+        store.prepare_fixture_hot().unwrap();
+        let mut decoder = Decoder::new(c, store).unwrap();
+        assert!(!decoder.gguf(), "bf16 fixture must be safetensors");
+        let qsa_layer = (0..decoder.config.num_hidden_layers)
+            .find(|&i| !decoder.config.linear(i))
+            .expect("fixture must contain at least one QSA layer");
+        let h = decoder.config.hidden_size as i64;
+        let t = decoder.config.indexer_budget.clamp(1, 4);
+        let x = MxArray::from_float32(&det_f32(t * h as usize, 913, 0.3), &[1, t as i64, h])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+
+        let proj_skip = decoder.attention_projections(&x, qsa_layer).unwrap();
+        assert_eq!(
+            proj_skip.iq.shape_at(2).unwrap(),
+            0,
+            "safetensors iq must be empty when !need_indexer_q"
+        );
+        let proj_full = decoder
+            .attention_projections_with_indexer_q(&x, qsa_layer, true)
+            .unwrap();
+        assert_eq!(
+            proj_full.iq.shape_at(2).unwrap(),
+            (decoder.config.indexer_n_heads * decoder.config.indexer_head_dim) as i64
+        );
+        let got_ik = proj_skip.ik.to_float32().unwrap();
+        let want_ik = proj_full.ik.to_float32().unwrap();
+        assert_eq!(got_ik.len(), want_ik.len());
+        let max_diff = got_ik
+            .iter()
+            .zip(want_ik.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff <= 1e-3,
+            "safetensors K-only slice mismatch vs full index_qk_proj: max_diff={max_diff}"
+        );
     }
 }

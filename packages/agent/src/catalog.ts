@@ -21,6 +21,8 @@ export interface CatalogGpuInfo {
   readonly backend: string;
   /** Total usable device memory in bytes (or host RAM on CPU-only hosts). */
   readonly totalMemoryBytes: number;
+  /** Whether the active device shares unified memory with the host CPU (e.g. DGX Spark / RTX Spark). */
+  readonly isUnifiedMemory?: boolean;
 }
 
 /** One downloadable build of a catalog model: a repository, the files it takes, and the folder it installs to. */
@@ -103,6 +105,11 @@ export interface CatalogBuild {
    * with at least `minGpuMemoryGb * GIB` bytes of usable device memory (failing closed otherwise).
    */
   minGpuMemoryGb?: number;
+  /**
+   * When true, stably promote this build ahead of non-preferred builds on unified-memory CUDA hosts
+   * (e.g. DGX Spark / RTX Spark: `platform !== 'darwin' && gpu?.backend === 'cuda' && gpu.isUnifiedMemory === true`).
+   */
+  preferOnUnifiedCuda?: boolean;
 }
 
 export interface CatalogEntry {
@@ -186,8 +193,6 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
       '35B MoE (3B active) with vision and DFlash2 draft, 1M context · streams Engram from SSD — recommended default',
     isDefault: true,
     minMemoryGb: 32,
-    // macOS / Apple Silicon only for now: CUDA is not supported yet.
-    platforms: ['darwin'],
     ggufFamily: 'qwen4_exp',
     builds: [
       {
@@ -207,7 +212,7 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
         included: 'Q8_0 Engram streams from SSD · Vision and MTP fallback included',
         folderSuffix: 'ud-q6_k',
         minMemoryGb: 64,
-        platforms: ['darwin'],
+        minGpuMemoryGb: 32,
       },
       {
         // Shard 1 lives under `UD-Q4_K_XL/` (weights + inline MTP), paired with
@@ -223,13 +228,29 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
         sizeGb: 47.4,
         source: 'Unsloth GGUF',
         included: 'Q8_0 Engram streams from SSD · Vision and MTP fallback included',
-        platforms: ['darwin'],
+        minGpuMemoryGb: 32,
+      },
+      {
+        // Windows/Linux CUDA (ModelOpt NVFP4): NVFP4 routed experts, BF16 dense
+        // projections/vision/MTP, and FP8 PLE Engram shards streamed from SSD.
+        // The default filter takes every safetensors, json, and jinja file
+        // (including `tokenizer-compat/tokenizer.json` and `chat_template.jinja`).
+        // Promoted to the default build on unified-memory CUDA (DGX Spark / RTX Spark).
+        id: 'NVFP4',
+        hfRepo: 'RadixArk/Qwen4-35B-A3B-NVFP4',
+        sizeGb: 46.9,
+        source: 'RadixArk ModelOpt NVFP4',
+        note: 'Recommended on Spark',
+        included: 'Vision and MTP included · FP8 Engram streams from SSD',
+        platforms: ['win32', 'linux'],
+        minGpuMemoryGb: 32,
+        preferOnUnifiedCuda: true,
       },
     ],
-    // Shared RadixArk DFlash2 draft pairs with Qwen4-35B-A3B on macOS and
-    // takes precedence over the inline MTP head; downloaded alongside any
-    // build install.
-    draft: { ...QWEN4_35B_DFLASH2, autoInstall: true, platforms: ['darwin'] },
+    // Shared RadixArk DFlash2 draft pairs with every Qwen4-35B-A3B build
+    // (GGUF and NVFP4) and takes precedence over the inline MTP head;
+    // downloaded alongside any build install.
+    draft: { ...QWEN4_35B_DFLASH2, autoInstall: true },
   },
   {
     label: 'Inkling-2-Mini',
@@ -662,6 +683,24 @@ function filterEntryForPlatform(entry: CatalogEntry, platform: NodeJS.Platform):
   return builds.length === entry.builds.length && draft === entry.draft ? entry : { ...entry, builds, draft };
 }
 
+function isUnifiedCudaHost(platform: NodeJS.Platform, gpu?: CatalogGpuInfo): boolean {
+  return platform !== 'darwin' && gpu?.backend === 'cuda' && gpu.isUnifiedMemory === true;
+}
+
+function orderBuildsForHost<T extends Pick<CatalogBuild, 'preferOnUnifiedCuda'>>(
+  builds: readonly T[],
+  platform: NodeJS.Platform,
+  gpu?: CatalogGpuInfo,
+): T[] {
+  if (!isUnifiedCudaHost(platform, gpu) || !builds.some((build) => build.preferOnUnifiedCuda === true)) {
+    return [...builds];
+  }
+  return [
+    ...builds.filter((build) => build.preferOnUnifiedCuda === true),
+    ...builds.filter((build) => build.preferOnUnifiedCuda !== true),
+  ];
+}
+
 function filterEntryForHost(
   entry: CatalogEntry,
   totalMemBytes: number,
@@ -669,14 +708,15 @@ function filterEntryForHost(
   gpu?: CatalogGpuInfo,
 ): CatalogEntry | undefined {
   if (!catalogSupportedOnPlatform(entry, platform)) return undefined;
-  const [first, ...rest] = entry.builds.filter((build) =>
-    catalogBuildSupportedOnHost(build, platform, gpu, totalMemBytes),
-  );
+  const eligible = entry.builds.filter((build) => catalogBuildSupportedOnHost(build, platform, gpu, totalMemBytes));
+  const [first, ...rest] = orderBuildsForHost(eligible, platform, gpu);
   if (first === undefined) return undefined;
   const builds: readonly [CatalogBuild, ...CatalogBuild[]] = [first, ...rest];
   const draft =
     entry.draft !== undefined && catalogSupportedOnPlatform(entry.draft, platform) ? entry.draft : undefined;
-  return builds.length === entry.builds.length && draft === entry.draft ? entry : { ...entry, builds, draft };
+  const sameBuilds =
+    builds.length === entry.builds.length && builds.every((build, index) => build === entry.builds[index]);
+  return sameBuilds && draft === entry.draft ? entry : { ...entry, builds, draft };
 }
 
 /**

@@ -136,6 +136,23 @@ pub(crate) fn kquant_matmul_few(
     }
 }
 
+/// Zero-DRAM 2-stage RowMajor `Q6_K` greedy argmax LM head on CUDA (`M in 1..=16`,
+/// `K % 256 == 0`). Returns `(argmax_ids: Int32 [M], max_vals: Float32 [M])` without
+/// materializing `[M, V]` logits.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn q6k_lm_head_greedy_argmax(
+    x: &MxArray,
+    weight: &MxArray,
+    scales: &MxArray,
+    biases: &MxArray,
+) -> Result<Option<(MxArray, MxArray)>> {
+    match active_backend() {
+        ActiveBackend::CudaGpu => cuda::q6k_lm_head_greedy_argmax(x, weight, scales, biases),
+        ActiveBackend::MetalGpu | ActiveBackend::Cpu => Ok(None),
+    }
+}
+
 /// Large-row (`M >= 17`) in-register W4A8 INT8-MMA prefill matmul on CUDA for
 /// `Tiled64` K-quants (eliminates 48+ GB BF16 RetainedDenseWeight cache).
 #[inline]

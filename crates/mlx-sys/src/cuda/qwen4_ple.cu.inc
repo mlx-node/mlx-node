@@ -2,8 +2,10 @@ R"cuda(
 #include <cuda_bf16.h>
 
 // ============================================================================
-// Qwen3.8-Flash-Next (qwen4_exp) Layer-1 PLE Fused Gate + Dilated Conv1d
-// Geometry: H=2560, HC=4, W=10240, conv k=4, dilation=3, history=[9, 10240] BF16.
+// Qwen4 Layer-1 PLE Fused Gate + Dilated Conv1d
+// Geometries:
+//   - Qwen4-35B-A3B:     H=2048, HC=4, W=8192,  conv k=4, d=3, history=[9, 8192]
+//   - Qwen3.8-Flash-Next: H=2560, HC=4, W=10240, conv k=4, d=3, history=[9, 10240]
 // ============================================================================
 
 __device__ __forceinline__ float q4ple_warp_sum(float v) {
@@ -63,23 +65,25 @@ __device__ __forceinline__ void q4ple_load_w8(
 // Grid: dim3(4, T, 1), Block: dim3(320, 1, 1) (10 warps, 1 uint4=8 bf16/thread).
 // Works for ANY T >= 1 (decode T=1..16 AND prefill T=1024).
 // ----------------------------------------------------------------------------
-template <bool W_FP32>
-__global__ __launch_bounds__(320, 3) void qwen4_ple_gate_norm_cuda(
-    const nv_bfloat16* __restrict__ x,          // [T, 10240]
-    const nv_bfloat16* __restrict__ key,        // [T, 10240]
-    const nv_bfloat16* __restrict__ value,      // [T, 2560]
-    const void* __restrict__ norm_key_w,        // [10240] f32 or bf16
-    const void* __restrict__ norm_query_w,      // [10240] f32 or bf16
-    const void* __restrict__ norm_conv_w,       // [10240] f32 or bf16
-    nv_bfloat16* __restrict__ gated_val_out,    // [T, 10240]
-    nv_bfloat16* __restrict__ conv_in_out,      // [T, 10240]
+template <int H, bool W_FP32>
+__global__ __launch_bounds__(H / 8, 3) void qwen4_ple_gate_norm_cuda(
+    const nv_bfloat16* __restrict__ x,          // [T, 4*H]
+    const nv_bfloat16* __restrict__ key,        // [T, 4*H]
+    const nv_bfloat16* __restrict__ value,      // [T, H]
+    const void* __restrict__ norm_key_w,        // [4*H] f32 or bf16
+    const void* __restrict__ norm_query_w,      // [4*H] f32 or bf16
+    const void* __restrict__ norm_conv_w,       // [4*H] f32 or bf16
+    nv_bfloat16* __restrict__ gated_val_out,    // [T, 4*H]
+    nv_bfloat16* __restrict__ conv_in_out,      // [T, 4*H]
     int T,
     float eps,
     float weight_offset) {
-  constexpr int H = 2560;
   constexpr int HC = 4;
+  constexpr int BLOCK = H / 8;
+  constexpr int WARPS = BLOCK / 32;
   constexpr float INV_H = 1.0f / static_cast<float>(H);
-  constexpr float INV_SQRT_H = 0.01976423537605237f; // 1 / sqrt(2560)
+  constexpr float INV_SQRT_H =
+      (H == 2048) ? 0.02209708691207961f : 0.01976423537605237f;
 
   const int s = static_cast<int>(blockIdx.x);
   const int t = static_cast<int>(blockIdx.y);
@@ -110,7 +114,7 @@ __global__ __launch_bounds__(320, 3) void qwen4_ple_gate_norm_cuda(
     sq_q += fq.x * fq.x + fq.y * fq.y;
   }
 
-  __shared__ float warp_red[2][10];
+  __shared__ float warp_red[2][WARPS];
   sq_k = q4ple_warp_sum(sq_k);
   sq_q = q4ple_warp_sum(sq_q);
   if (lane == 0) {
@@ -119,8 +123,8 @@ __global__ __launch_bounds__(320, 3) void qwen4_ple_gate_norm_cuda(
   }
   __syncthreads();
   if (warp == 0) {
-    float tk = (lane < 10) ? warp_red[0][lane] : 0.0f;
-    float tq = (lane < 10) ? warp_red[1][lane] : 0.0f;
+    float tk = (lane < WARPS) ? warp_red[0][lane] : 0.0f;
+    float tq = (lane < WARPS) ? warp_red[1][lane] : 0.0f;
     tk = q4ple_warp_sum(tk);
     tq = q4ple_warp_sum(tq);
     if (lane == 0) {
@@ -149,7 +153,7 @@ __global__ __launch_bounds__(320, 3) void qwen4_ple_gate_norm_cuda(
   }
   __syncthreads();
   if (warp == 0) {
-    float td = (lane < 10) ? warp_red[0][lane] : 0.0f;
+    float td = (lane < WARPS) ? warp_red[0][lane] : 0.0f;
     td = q4ple_warp_sum(td);
     if (lane == 0) {
       const float sc = td * INV_SQRT_H;
@@ -189,7 +193,7 @@ __global__ __launch_bounds__(320, 3) void qwen4_ple_gate_norm_cuda(
   }
   __syncthreads();
   if (warp == 0) {
-    float tg = (lane < 10) ? warp_red[0][lane] : 0.0f;
+    float tg = (lane < WARPS) ? warp_red[0][lane] : 0.0f;
     tg = q4ple_warp_sum(tg);
     if (lane == 0) {
       warp_red[0][0] = sqrtf(tg * INV_H + eps);
@@ -232,7 +236,7 @@ __global__ __launch_bounds__(320, 3) void qwen4_ple_gate_norm_cuda(
 //   next_history: [9, 10240] bf16 (may be nullptr in tree mode; non-aliasing)
 // Grid: dim3(40, grid_y, 1) where grid_y = min(T, 32), Block: dim3(256, 1, 1)
 // ----------------------------------------------------------------------------
-template <bool W_FP32, bool FUSE_RESIDUAL, bool HAS_TAPS>
+template <int W_DIM, bool W_FP32, bool FUSE_RESIDUAL, bool HAS_TAPS>
 __global__ __launch_bounds__(256, 4) void qwen4_ple_conv_silu_add_cuda(
     const nv_bfloat16* __restrict__ conv_in,
     const nv_bfloat16* __restrict__ gated_val,
@@ -243,7 +247,7 @@ __global__ __launch_bounds__(256, 4) void qwen4_ple_conv_silu_add_cuda(
     nv_bfloat16* __restrict__ out,
     nv_bfloat16* __restrict__ next_history,
     int T) {
-  constexpr int W = 10240;
+  constexpr int W = W_DIM;
   constexpr int KEEP = 9; // (k-1) * dilation = 3 * 3
   const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   if (c >= W) return;

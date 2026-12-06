@@ -695,7 +695,8 @@ R"cuda(
 // 3. Hy4 Fused LM Head Kernels (NVFP4, SymQ8, BF16) + Zero-DRAM 2-Stage Argmax
 //    Supports arbitrary M >= 1 via grid.y = ceil(M / 16) (M <= 16 uses grid.y=1).
 //    OUT_MODE 0: FP32 logits [M, V]
-//    OUT_MODE 1: Persistent Stage-1 partials [M, num_ctas] -> Stage-2 (i32[M], f32[M])
+//    OUT_MODE 1: Persistent Stage-1 FP32 partials [M, num_ctas] -> Stage-2 (i32[M], f32[M])
+//    OUT_MODE 2: Persistent Stage-1 BF16-rounded partials [M, num_ctas] -> Stage-2 (i32[M], f32[M])
 // ============================================================================
 
 __device__ __forceinline__ void hy4_lm_argmax_update(
@@ -772,7 +773,7 @@ __global__ __launch_bounds__(256, 2) void hy4_lm_head_nvfp4_mma(
 
   const int total_rt = (V + 15) / 16;
   int rt_start, rt_end;
-  if constexpr (OUT_MODE == 1) {
+  if constexpr (OUT_MODE >= 1) {
     rt_start = (total_rt * static_cast<int>(blockIdx.x)) / static_cast<int>(gridDim.x);
     rt_end = (total_rt * static_cast<int>(blockIdx.x + 1)) / static_cast<int>(gridDim.x);
   } else {
@@ -979,7 +980,7 @@ R"cuda(
     }
     __syncthreads();
 
-    if constexpr (OUT_MODE == 1) {
+    if constexpr (OUT_MODE >= 1) {
       if (warp < m_cnt) {
         float v = -__int_as_float(0x7f800000);
         int idx = -1;
@@ -990,6 +991,9 @@ R"cuda(
             sum += sh.reduce[ww][warp][lane];
           }
           v = sum;
+          if constexpr (OUT_MODE == 2) {
+            v = __bfloat162float(__float2bfloat16_rn(v));
+          }
           idx = row0 + lane;
         }
 #pragma unroll
@@ -1013,6 +1017,9 @@ R"cuda(
               sum += sh.reduce[ww][warp + 8][lane];
             }
             v = sum;
+            if constexpr (OUT_MODE == 2) {
+              v = __bfloat162float(__float2bfloat16_rn(v));
+            }
             idx = row0 + lane;
           }
 #pragma unroll
@@ -1044,7 +1051,7 @@ R"cuda(
     }
   }
 
-  if constexpr (OUT_MODE == 1) {
+  if constexpr (OUT_MODE >= 1) {
     if (lane == 0) {
       if (warp < m_cnt) {
         const size_t slot = static_cast<size_t>(m_base + warp) * gridDim.x + blockIdx.x;
@@ -1170,7 +1177,7 @@ R"cuda(
 //     Grid: dim3(num_ctas, ceil(M / M_CAP), 1), Block: dim3(32, 8, 1)
 // ============================================================================
 template <int M_CAP, int OUT_MODE>
-__global__ __launch_bounds__(256, (M_CAP >= 4 && OUT_MODE == 1) ? 3 : 4) void hy4_lm_head_nvfp4_u4(
+__global__ __launch_bounds__(256, (M_CAP >= 4 && OUT_MODE >= 1) ? 3 : 4) void hy4_lm_head_nvfp4_u4(
     const nv_bfloat16* __restrict__ x,
     const unsigned int* __restrict__ w,
     const unsigned char* __restrict__ scales,
@@ -1197,7 +1204,7 @@ __global__ __launch_bounds__(256, (M_CAP >= 4 && OUT_MODE == 1) ? 3 : 4) void hy
   }
 
   const int n_start = static_cast<int>(blockIdx.x) * 8 + warp;
-  if constexpr (OUT_MODE != 1) {
+  if constexpr (OUT_MODE == 0) {
     if (n_start >= V) {
       return;
     }
@@ -1211,7 +1218,7 @@ __global__ __launch_bounds__(256, (M_CAP >= 4 && OUT_MODE == 1) ? 3 : 4) void hy
 
   [[maybe_unused]] float best_v[M_CAP];
   [[maybe_unused]] int best_i[M_CAP];
-  if constexpr (OUT_MODE == 1) {
+  if constexpr (OUT_MODE >= 1) {
 #pragma unroll
     for (int m = 0; m < M_CAP; ++m) {
       best_v[m] = -__int_as_float(0x7f800000);
@@ -1256,17 +1263,20 @@ __global__ __launch_bounds__(256, (M_CAP >= 4 && OUT_MODE == 1) ? 3 : 4) void hy
           if constexpr (OUT_MODE == 0) {
             out[static_cast<size_t>(m_base + m) * V + n] = v;
           } else {
+            if constexpr (OUT_MODE == 2) {
+              v = __bfloat162float(__float2bfloat16_rn(v));
+            }
             hy4_lm_argmax_update(best_v[m], best_i[m], v, n);
           }
         }
       }
     }
-    if constexpr (OUT_MODE != 1) {
+    if constexpr (OUT_MODE == 0) {
       break;
     }
   }
 
-  if constexpr (OUT_MODE == 1) {
+  if constexpr (OUT_MODE >= 1) {
     __shared__ float s_v[M_CAP][8];
     __shared__ int s_i[M_CAP][8];
     if (lane == 0) {
@@ -1395,7 +1405,7 @@ __global__ __launch_bounds__(256, 4) void hy4_lm_head_symq8_u4(
   }
 
   const int n_start = static_cast<int>(blockIdx.x) * 8 + warp;
-  if constexpr (OUT_MODE != 1) {
+  if constexpr (OUT_MODE == 0) {
     if (n_start >= V) {
       return;
     }
@@ -1410,7 +1420,7 @@ __global__ __launch_bounds__(256, 4) void hy4_lm_head_symq8_u4(
 
   [[maybe_unused]] float best_v[M_CAP];
   [[maybe_unused]] int best_i[M_CAP];
-  if constexpr (OUT_MODE == 1) {
+  if constexpr (OUT_MODE >= 1) {
 #pragma unroll
     for (int m = 0; m < M_CAP; ++m) {
       best_v[m] = -__int_as_float(0x7f800000);
@@ -1456,17 +1466,20 @@ __global__ __launch_bounds__(256, 4) void hy4_lm_head_symq8_u4(
           if constexpr (OUT_MODE == 0) {
             out[static_cast<size_t>(m_base + m) * V + n] = v;
           } else {
+            if constexpr (OUT_MODE == 2) {
+              v = __bfloat162float(__float2bfloat16_rn(v));
+            }
             hy4_lm_argmax_update(best_v[m], best_i[m], v, n);
           }
         }
       }
     }
-    if constexpr (OUT_MODE != 1) {
+    if constexpr (OUT_MODE == 0) {
       break;
     }
   }
 
-  if constexpr (OUT_MODE == 1) {
+  if constexpr (OUT_MODE >= 1) {
     __shared__ float s_v[M_CAP][8];
     __shared__ int s_i[M_CAP][8];
     if (lane == 0) {
@@ -1536,7 +1549,7 @@ __global__ __launch_bounds__(256, 2) void hy4_lm_head_symq8_mma(
 
   const int total_rt = (V + 15) / 16;
   int rt_start, rt_end;
-  if constexpr (OUT_MODE == 1) {
+  if constexpr (OUT_MODE >= 1) {
     rt_start = (total_rt * static_cast<int>(blockIdx.x)) / static_cast<int>(gridDim.x);
     rt_end = (total_rt * static_cast<int>(blockIdx.x + 1)) / static_cast<int>(gridDim.x);
   } else {
@@ -1777,7 +1790,7 @@ R"cuda(
     }
     __syncthreads();
 
-    if constexpr (OUT_MODE == 1) {
+    if constexpr (OUT_MODE >= 1) {
       if (warp < m_cnt) {
         float v = -__int_as_float(0x7f800000);
         int idx = -1;
@@ -1788,6 +1801,9 @@ R"cuda(
             sum += sh.reduce[ww][warp][lane];
           }
           v = sum;
+          if constexpr (OUT_MODE == 2) {
+            v = __bfloat162float(__float2bfloat16_rn(v));
+          }
           idx = row0 + lane;
         }
 #pragma unroll
@@ -1811,6 +1827,9 @@ R"cuda(
               sum += sh.reduce[ww][warp + 8][lane];
             }
             v = sum;
+            if constexpr (OUT_MODE == 2) {
+              v = __bfloat162float(__float2bfloat16_rn(v));
+            }
             idx = row0 + lane;
           }
 #pragma unroll
@@ -1842,7 +1861,7 @@ R"cuda(
     }
   }
 
-  if constexpr (OUT_MODE == 1) {
+  if constexpr (OUT_MODE >= 1) {
     if (lane == 0) {
       if (warp < m_cnt) {
         const size_t slot = static_cast<size_t>(m_base + warp) * gridDim.x + blockIdx.x;
@@ -1885,7 +1904,7 @@ __global__ __launch_bounds__(256, M_TILES == 1 ? 4 : 2) void hy4_lm_head_bf16_mm
   }
 
   const int row_start = static_cast<int>(blockIdx.x) * 16;
-  if constexpr (OUT_MODE != 1) {
+  if constexpr (OUT_MODE == 0) {
     if (row_start >= V) {
       return;
     }
@@ -2019,7 +2038,7 @@ __global__ __launch_bounds__(256, M_TILES == 1 ? 4 : 2) void hy4_lm_head_bf16_mm
     }
     __syncthreads();
 
-    if constexpr (OUT_MODE == 1) {
+    if constexpr (OUT_MODE >= 1) {
       if (warp < m_cnt) {
         float v = -__int_as_float(0x7f800000);
         int idx = -1;
@@ -2030,6 +2049,9 @@ __global__ __launch_bounds__(256, M_TILES == 1 ? 4 : 2) void hy4_lm_head_bf16_mm
             sum += sh.reduce[ww][warp][lane];
           }
           v = sum;
+          if constexpr (OUT_MODE == 2) {
+            v = __bfloat162float(__float2bfloat16_rn(v));
+          }
           idx = row0 + lane;
         }
 #pragma unroll
@@ -2053,6 +2075,9 @@ __global__ __launch_bounds__(256, M_TILES == 1 ? 4 : 2) void hy4_lm_head_bf16_mm
               sum += sh.reduce[ww][warp + 8][lane];
             }
             v = sum;
+            if constexpr (OUT_MODE == 2) {
+              v = __bfloat162float(__float2bfloat16_rn(v));
+            }
             idx = row0 + lane;
           }
 #pragma unroll
@@ -2085,7 +2110,7 @@ __global__ __launch_bounds__(256, M_TILES == 1 ? 4 : 2) void hy4_lm_head_bf16_mm
     }
   }
 
-  if constexpr (OUT_MODE == 1) {
+  if constexpr (OUT_MODE >= 1) {
     if (lane == 0) {
       if (warp < m_cnt) {
         const size_t slot = static_cast<size_t>(m_base + warp) * gridDim.x + blockIdx.x;

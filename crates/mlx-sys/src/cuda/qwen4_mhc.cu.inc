@@ -3,9 +3,11 @@ R"cuda(
 #include <cuda_fp16.h>
 
 // ============================================================================
-// Qwen3.8-Flash-Next (qwen4_exp) Fused mHC (Hyper-Connection) Mixer Kernels
-// Geometry: HC = 4, H = 2560, W = 4*H = 10240, R = hc_lowrank = 320
-// Quantization: Q8_0 (affine 8-bit, group_size=32, fp16 scales & biases)
+// Qwen4 Fused mHC (Hyper-Connection) Mixer Kernels
+// Supported Geometries:
+//   - Qwen4-35B-A3B:     HC = 4, H = 2048, W = 8192,  R = 256
+//   - Qwen3.8-Flash-Next: HC = 4, H = 2560, W = 10240, R = 320
+// Quantization: Q8_0 (affine 8-bit, group_size=32, fp16 s+b) AND dense BF16
 // ============================================================================
 
 __device__ __forceinline__ float q4mhc_warp_sum(float v) {
@@ -74,15 +76,15 @@ __device__ __forceinline__ nv_bfloat16 q4mhc_bf16_silu(nv_bfloat16 x) {
 
 // ----------------------------------------------------------------------------
 // Kernel 1: qwen4_inject_norm_cuda
-// Fuses optional residual stream injection + per-stream RMSNorm over H=2560:
+// Fuses optional residual stream injection + per-stream RMSNorm over H in {2048, 2560}:
 //   If HAS_INJECT:
 //     x_out[m, s, h] = bf16(x[m, s, h] + bf16(branch[m, h] * inject_gate[m, s]))
 //   normed[m, s, h] = bf16((float(r) / sqrtf(mean(r^2) + eps)) * (w[s, h] + w_off))
 // Works for ANY M >= 1 (decode M=1..16 AND prefill M=1024+).
-// Grid: dim3(4, M, 1), Block: dim3(320, 1, 1) -> 320 threads * 8 BF16 = 2560!
+// Grid: dim3(4, M, 1), Block: dim3(H / 8, 1, 1) -> (H/8) threads * 8 BF16 = H!
 // ----------------------------------------------------------------------------
-template <bool HAS_INJECT, bool W_FP32>
-__global__ __launch_bounds__(320, 4) void qwen4_inject_norm_cuda(
+template <int H, bool HAS_INJECT, bool W_FP32>
+__global__ __launch_bounds__(H / 8, 4) void qwen4_inject_norm_cuda(
     const nv_bfloat16* __restrict__ x,
     const nv_bfloat16* __restrict__ branch,
     const nv_bfloat16* __restrict__ inject_gate,
@@ -92,44 +94,56 @@ __global__ __launch_bounds__(320, 4) void qwen4_inject_norm_cuda(
     int M,
     float eps,
     float weight_offset) {
-  constexpr int H = 2560;
-  constexpr int W = 10240;
+  constexpr int W = 4 * H;
+  constexpr int BLOCK = H / 8;
+  constexpr int WARPS = BLOCK / 32;
   const int s = static_cast<int>(blockIdx.x);   // 0..3
   const int m = static_cast<int>(blockIdx.y);   // 0..M-1
-  const int tid = static_cast<int>(threadIdx.x); // 0..319
+  const int tid = static_cast<int>(threadIdx.x); // 0..BLOCK-1
   if (m >= M) {
     return;
   }
 
   const size_t stream_off = static_cast<size_t>(m) * W + static_cast<size_t>(s) * H;
   const uint4 xv = reinterpret_cast<const uint4*>(x + stream_off)[tid];
-  uint4 rv;
+  float rf[8];
+  float sq = 0.0f;
 
   if constexpr (HAS_INJECT) {
     const uint4 bv = reinterpret_cast<const uint4*>(branch + static_cast<size_t>(m) * H)[tid];
     const float g = __bfloat162float(inject_gate[static_cast<size_t>(m) * 4 + s]);
-    const nv_bfloat16* xe = reinterpret_cast<const nv_bfloat16*>(&xv);
-    const nv_bfloat16* be = reinterpret_cast<const nv_bfloat16*>(&bv);
-    nv_bfloat16* re = reinterpret_cast<nv_bfloat16*>(&rv);
+    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
+    uint4 rv;
+    __nv_bfloat162* r2 = reinterpret_cast<__nv_bfloat162*>(&rv);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const nv_bfloat16 sp = __float2bfloat16(__bfloat162float(be[j]) * g);
-      re[j] = __float2bfloat16(__bfloat162float(xe[j]) + __bfloat162float(sp));
+    for (int j = 0; j < 4; ++j) {
+      const float2 xf = __bfloat1622float2(x2[j]);
+      const float2 bf = __bfloat1622float2(b2[j]);
+      const nv_bfloat16 sp0 = __float2bfloat16(bf.x * g);
+      const nv_bfloat16 sp1 = __float2bfloat16(bf.y * g);
+      const nv_bfloat16 r0 = __float2bfloat16(xf.x + __bfloat162float(sp0));
+      const nv_bfloat16 r1 = __float2bfloat16(xf.y + __bfloat162float(sp1));
+      r2[j] = __halves2bfloat162(r0, r1);
+      const float f0 = __bfloat162float(r0);
+      const float f1 = __bfloat162float(r1);
+      rf[2 * j] = f0;
+      rf[2 * j + 1] = f1;
+      sq = fmaf(f0, f0, fmaf(f1, f1, sq));
     }
-    reinterpret_cast<uint4*>(x_out + stream_off)[tid] = rv;
+    ptx_st_cs_u4(reinterpret_cast<uint4*>(x_out + stream_off) + tid, rv);
   } else {
-    rv = xv;
-  }
-
-  const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&rv);
-  float sq = 0.0f;
+    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
 #pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    const float2 f = __bfloat1622float2(r2[j]);
-    sq += f.x * f.x + f.y * f.y;
+    for (int j = 0; j < 4; ++j) {
+      const float2 f = __bfloat1622float2(x2[j]);
+      rf[2 * j] = f.x;
+      rf[2 * j + 1] = f.y;
+      sq = fmaf(f.x, f.x, fmaf(f.y, f.y, sq));
+    }
   }
 
-  __shared__ float warp_sums[10];
+  __shared__ float warp_sums[WARPS];
   const int lane = tid & 31;
   const int warp = tid >> 5;
   sq = q4mhc_warp_sum(sq);
@@ -139,36 +153,38 @@ __global__ __launch_bounds__(320, 4) void qwen4_inject_norm_cuda(
   __syncthreads();
 
   if (warp == 0) {
-    float tot = (lane < 10) ? warp_sums[lane] : 0.0f;
+    float tot = (lane < WARPS) ? warp_sums[lane] : 0.0f;
     tot = q4mhc_warp_sum(tot);
     if (lane == 0) {
-      warp_sums[0] = sqrtf(tot * (1.0f / static_cast<float>(H)) + eps);
+      warp_sums[0] = 1.0f / sqrtf(tot * (1.0f / static_cast<float>(H)) + eps);
     }
   }
   __syncthreads();
-  const float denom = warp_sums[0];
+  const float inv_denom = warp_sums[0];
 
   const size_t w_base = static_cast<size_t>(s) * H + static_cast<size_t>(tid) * 8;
   uint4 nv;
-  nv_bfloat16* ne = reinterpret_cast<nv_bfloat16*>(&nv);
-  const nv_bfloat16* re = reinterpret_cast<const nv_bfloat16*>(&rv);
+  __nv_bfloat162* n2 = reinterpret_cast<__nv_bfloat162*>(&nv);
 
   if constexpr (W_FP32) {
     const float4 w0 = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(norm_w) + w_base);
     const float4 w1 = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(norm_w) + w_base + 4);
     const float wf[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const float n = __bfloat162float(re[j]) / denom;
-      ne[j] = __float2bfloat16(n * (wf[j] + weight_offset));
+    for (int j = 0; j < 4; ++j) {
+      n2[j] = __floats2bfloat162_rn(
+          (rf[2 * j] * inv_denom) * (wf[2 * j] + weight_offset),
+          (rf[2 * j + 1] * inv_denom) * (wf[2 * j + 1] + weight_offset));
     }
   } else {
     const uint4 wv = *reinterpret_cast<const uint4*>(reinterpret_cast<const nv_bfloat16*>(norm_w) + w_base);
-    const nv_bfloat16* we = reinterpret_cast<const nv_bfloat16*>(&wv);
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const float n = __bfloat162float(re[j]) / denom;
-      ne[j] = __float2bfloat16(n * (__bfloat162float(we[j]) + weight_offset));
+    for (int j = 0; j < 4; ++j) {
+      const float2 wf = __bfloat1622float2(w2[j]);
+      n2[j] = __floats2bfloat162_rn(
+          (rf[2 * j] * inv_denom) * (wf.x + weight_offset),
+          (rf[2 * j + 1] * inv_denom) * (wf.y + weight_offset));
     }
   }
   reinterpret_cast<uint4*>(normed + stream_off)[tid] = nv;
@@ -176,21 +192,21 @@ __global__ __launch_bounds__(320, 4) void qwen4_inject_norm_cuda(
 
 // ----------------------------------------------------------------------------
 // Kernel 1B: qwen4_inject_only_cuda
-// Residual stream injection without RMSNorm (used on Layer 0 pre-PLE and Layer 47 tail):
+// Residual stream injection without RMSNorm:
 //   x_out[m, s, h] = bf16(x[m, s, h] + bf16(branch[m, h] * inject_gate[m, s]))
-// Grid: dim3(4, M, 1), Block: dim3(320, 1, 1) -> 320 threads * 8 BF16 = 2560!
+// Grid: dim3(4, M, 1), Block: dim3(H / 8, 1, 1).
 // ----------------------------------------------------------------------------
-__global__ __launch_bounds__(320, 4) void qwen4_inject_only_cuda(
+template <int H>
+__global__ __launch_bounds__(H / 8, 4) void qwen4_inject_only_cuda(
     const nv_bfloat16* __restrict__ x,
     const nv_bfloat16* __restrict__ branch,
     const nv_bfloat16* __restrict__ inject_gate,
     nv_bfloat16* __restrict__ x_out,
     int M) {
-  constexpr int H = 2560;
-  constexpr int W = 10240;
+  constexpr int W = 4 * H;
   const int s = static_cast<int>(blockIdx.x);   // 0..3
   const int m = static_cast<int>(blockIdx.y);   // 0..M-1
-  const int tid = static_cast<int>(threadIdx.x); // 0..319
+  const int tid = static_cast<int>(threadIdx.x); // 0..(H/8)-1
   if (m >= M) {
     return;
   }
@@ -215,12 +231,12 @@ R"cuda(
 // ----------------------------------------------------------------------------
 // Kernel 2A: qwen4_hc_down_act_u4_cuda (M_CAP in {1, 4} for M in 1..=4)
 // Fuses Q8_0 (affine 8b g32 fp16 s+b) matmul:
-//   down_act[m, n] = SiLU(bf16((normed[m] . W_down[n]) * 0.25f))    (n in 0..319)
+//   down_act[m, n] = SiLU(bf16((normed[m] . W_down[n]) * 0.25f))    (n in 0..RANK-1)
 //   inject_gate[m, s] = bf16(2.0f * sigmoid((normed[m] . W_inj[s]) * 0.25f)) (s in 0..3)
 // INJ_MODE: 0=none, 1=Q8_0 (g32 fp16 s+b), 2=dense BF16, 3=dense FP16, 4=dense FP32
-// Grid: dim3(INJ_MODE ? 324 : 320, 1, 1), Block: dim3(32, 4, 1) -> 5 full uint4 iters/thread.
+// Grid: dim3(INJ_MODE ? (RANK+4) : RANK, 1, 1), Block: dim3(32, 4, 1).
 // ----------------------------------------------------------------------------
-template <int M_CAP, int INJ_MODE>
+template <int W_DIM, int RANK, int M_CAP, int INJ_MODE>
 __global__ __launch_bounds__(128, 4) void qwen4_hc_down_act_u4_cuda(
     const nv_bfloat16* __restrict__ normed,
     const unsigned int* __restrict__ w_down,
@@ -232,11 +248,12 @@ __global__ __launch_bounds__(128, 4) void qwen4_hc_down_act_u4_cuda(
     nv_bfloat16* __restrict__ down_act,
     nv_bfloat16* __restrict__ inject_gate,
     int M) {
-  constexpr int K = 10240;
-  constexpr int N_DOWN = 320;
-  constexpr int NUM_U4 = K >> 4;   // 640
-  constexpr int GROUPS = K >> 5;   // 320
-  constexpr int X_U4 = K >> 3;     // 1280
+  constexpr int K = W_DIM;
+  constexpr int N_DOWN = RANK;
+  constexpr int NUM_U4 = K >> 4;   // 640 (W=10240) or 512 (W=8192)
+  constexpr int ITERS = NUM_U4 / 128; // 5 or 4
+  constexpr int GROUPS = K >> 5;   // 320 or 256
+  constexpr int X_U4 = K >> 3;     // 1280 or 1024
 
   const int bid = static_cast<int>(blockIdx.x);
   const int lane = static_cast<int>(threadIdx.x);
@@ -258,7 +275,7 @@ __global__ __launch_bounds__(128, 4) void qwen4_hc_down_act_u4_cuda(
     const __half* bi_row = (is_inj ? bi_inj : bi_down) + static_cast<size_t>(row) * GROUPS;
 
 #pragma unroll
-    for (int it = 0; it < 5; ++it) {
+    for (int it = 0; it < ITERS; ++it) {
       const int u = it * 128 + warp * 32 + lane;
       const uint4 wv = q4mhc_ld_cs_u4(w_row + u);
       const int g = u >> 1;
@@ -397,14 +414,13 @@ __global__ __launch_bounds__(128, 4) void qwen4_hc_down_act_u4_cuda(
 )cuda"
 R"cuda(
 // ----------------------------------------------------------------------------
-// Kernel 2B: qwen4_hc_down_act_mma_n8_cuda (M in 2..=16, 41 CTAs, 2-stage cp.async.cg!)
+// Kernel 2B: qwen4_hc_down_act_mma_n8_cuda (M >= 2, 2-stage cp.async.cg!)
 // 100% full-width mma.m16n8k16 (A = X[16], B = W[8]):
-//   - 8 output rows/CTA -> 320/8 = 40 CTAs + 1 inject CTA = 41 CTAs (4x less X L2 traffic!)
-//   - 256 threads (8 warps) load 8 rows x 32 groups (1024B/row = 512 uint4 = 2 cp.async/tid!)
-//   - Only 10 tiles across K=10240 (18.4 KB SMEM, 0 spills), 4 groups/warp/tile!
-// Grid: dim3(INJ_MODE ? 41 : 40, 1, 1), Block: dim3(32, 8, 1).
+//   - 8 output rows/CTA -> (RANK/8) CTAs + 1 inject CTA
+//   - grid_y = (M + 15) / 16 supports both verify (M <= 16) and prefill (M > 16)
+// Grid: dim3(INJ_MODE ? (RANK/8 + 1) : (RANK/8), (M+15)/16, 1), Block: dim3(32, 8, 1).
 // ----------------------------------------------------------------------------
-template <int INJ_MODE>
+template <int W_DIM, int RANK, int INJ_MODE>
 __global__ __launch_bounds__(256, 3) void qwen4_hc_down_act_mma_n8_cuda(
     const nv_bfloat16* __restrict__ normed,
     const unsigned int* __restrict__ w_down,
@@ -416,21 +432,25 @@ __global__ __launch_bounds__(256, 3) void qwen4_hc_down_act_mma_n8_cuda(
     nv_bfloat16* __restrict__ down_act,
     nv_bfloat16* __restrict__ inject_gate,
     int M) {
-  constexpr int K = 10240;
-  constexpr int N_DOWN = 320;
-  constexpr int GROUPS = K >> 5;   // 320
-  constexpr int NUM_TILES = 5;     // 5 tiles of 64 groups (2048 cols = 128 uint4/row)
-  constexpr int W_U4 = K >> 4;     // 640
-  constexpr int X_U4 = K >> 3;     // 1280
+  constexpr int K = W_DIM;
+  constexpr int N_DOWN = RANK;
+  constexpr int GROUPS = K >> 5;       // 320 (W=10240) or 256 (W=8192)
+  constexpr int NUM_TILES = GROUPS / 64; // 5 or 4
+  constexpr int W_U4 = K >> 4;         // 640 or 512
+  constexpr int X_U4 = K >> 3;         // 1280 or 1024
 
   const int bid = static_cast<int>(blockIdx.x);
+  const int m_base = static_cast<int>(blockIdx.y) * 16;
+  const int m_cnt = (M - m_base < 16) ? (M - m_base) : 16;
+  if (m_cnt <= 0) return;
+
   const int lane = static_cast<int>(threadIdx.x);
   const int warp = static_cast<int>(threadIdx.y);
   const int tid = warp * 32 + lane;
   const int g = lane >> 2;  // 0..7
   const int t = lane & 3;   // 0..3
 
-  const bool is_inj = (INJ_MODE != 0) && (bid == 40);
+  const bool is_inj = (INJ_MODE != 0) && (bid == (N_DOWN / 8));
   const int row0 = is_inj ? 0 : (bid * 8);
   const int n_valid = is_inj ? 4 : 8;
 
@@ -466,8 +486,8 @@ __global__ __launch_bounds__(256, 3) void qwen4_hc_down_act_mma_n8_cuda(
         wf[0] = a.x; wf[1] = a.y; wf[2] = a.z; wf[3] = a.w;
         wf[4] = b.x; wf[5] = b.y; wf[6] = b.z; wf[7] = b.w;
       }
-      for (int m = 0; m < M; ++m) {
-        const uint4 xv = reinterpret_cast<const uint4*>(normed)[static_cast<size_t>(m) * X_U4 + idx];
+      for (int m = 0; m < m_cnt; ++m) {
+        const uint4 xv = reinterpret_cast<const uint4*>(normed)[static_cast<size_t>(m_base + m) * X_U4 + idx];
         const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
         float d = 0.0f;
 #pragma unroll
@@ -478,17 +498,17 @@ __global__ __launch_bounds__(256, 3) void qwen4_hc_down_act_mma_n8_cuda(
         acc_m[m] += d;
       }
     }
-    for (int m = 0; m < M; ++m) {
+    for (int m = 0; m < m_cnt; ++m) {
       const float v = q4mhc_warp_sum(acc_m[m]);
       if (lane == 0) red_inj[sub][r][m] = v;
     }
     __syncthreads();
-    if (tid < M * 4) {
+    if (tid < m_cnt * 4) {
       const int m = tid >> 2;
       const int rr = tid & 3;
       const float sum = red_inj[0][rr][m] + red_inj[1][rr][m];
       const nv_bfloat16 scaled = __float2bfloat16(__bfloat162float(__float2bfloat16(sum)) * 0.25f);
-      inject_gate[static_cast<size_t>(m) * 4 + rr] =
+      inject_gate[static_cast<size_t>(m_base + m) * 4 + rr] =
           __float2bfloat16(__bfloat162float(q4mhc_bf16_sigmoid(scaled)) * 2.0f);
     }
     return;
@@ -546,12 +566,12 @@ __global__ __launch_bounds__(256, 3) void qwen4_hc_down_act_mma_n8_cuda(
 
   issue_tile(0, 0);
 
-  const bool valid_m0 = (g < M);
-  const bool valid_m1 = (g + 8 < M);
+  const bool valid_m0 = (g < m_cnt);
+  const bool valid_m1 = (g + 8 < m_cnt);
   const uint4* x0_u4 = reinterpret_cast<const uint4*>(normed) +
-      static_cast<size_t>(valid_m0 ? g : 0) * X_U4 + t;
+      static_cast<size_t>(m_base + (valid_m0 ? g : 0)) * X_U4 + t;
   const uint4* x1_u4 = reinterpret_cast<const uint4*>(normed) +
-      static_cast<size_t>(valid_m1 ? (g + 8) : 0) * X_U4 + t;
+      static_cast<size_t>(m_base + (valid_m1 ? (g + 8) : 0)) * X_U4 + t;
 
   float total[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
@@ -610,7 +630,7 @@ __global__ __launch_bounds__(256, 3) void qwen4_hc_down_act_mma_n8_cuda(
   sh.red[warp][g + 8][2 * t + 1] = total[3];
   __syncthreads();
 
-  if (tid < M * n_valid) {
+  if (tid < m_cnt * n_valid) {
     const int m = tid / n_valid;
     const int n_local = tid - m * n_valid;
     float sum = 0.0f;
@@ -620,10 +640,10 @@ __global__ __launch_bounds__(256, 3) void qwen4_hc_down_act_mma_n8_cuda(
     }
     const nv_bfloat16 scaled = __float2bfloat16(__bfloat162float(__float2bfloat16(sum)) * 0.25f);
     if (is_inj) {
-      inject_gate[static_cast<size_t>(m) * 4 + n_local] =
+      inject_gate[static_cast<size_t>(m_base + m) * 4 + n_local] =
           __float2bfloat16(__bfloat162float(q4mhc_bf16_sigmoid(scaled)) * 2.0f);
     } else {
-      down_act[static_cast<size_t>(m) * N_DOWN + row0 + n_local] = q4mhc_bf16_silu(scaled);
+      down_act[static_cast<size_t>(m_base + m) * N_DOWN + row0 + n_local] = q4mhc_bf16_silu(scaled);
     }
   }
 }
@@ -642,7 +662,7 @@ R"cuda(
 //   - Only ~27-33 KB SMEM -> 2-3 CTAs/SM, 0 spills, saturates LPDDR5X!
 // Grid: dim3(160, (M + M_BLK - 1) / M_BLK, 1), Block: dim3(32, 4, 1) -> 1 warp/stream!
 // ----------------------------------------------------------------------------
-template <int M_TILES>
+template <int H, int RANK, int M_TILES>
 __global__ __launch_bounds__(128, 3) void qwen4_hc_up_mix_mma_cuda(
     const nv_bfloat16* __restrict__ down_act,
     const unsigned int* __restrict__ w_up,
@@ -651,11 +671,13 @@ __global__ __launch_bounds__(128, 3) void qwen4_hc_up_mix_mma_cuda(
     const nv_bfloat16* __restrict__ normed,
     nv_bfloat16* __restrict__ mixed,
     int M) {
-  constexpr int H = 2560;
-  constexpr int W = 10240;
-  constexpr int K = 320;
-  constexpr int GROUPS = 10;
-  constexpr int ROW_U4 = 20;
+  constexpr int W = 4 * H;
+  constexpr int K = RANK;
+  constexpr int GROUPS = K >> 5;        // 10 (RANK=320) or 8 (RANK=256)
+  constexpr int ROW_U4 = K >> 4;        // 20 or 16
+  constexpr int W_ITERS = (16 * ROW_U4) / 32; // 10 or 8
+  constexpr int SB_U4 = (16 * GROUPS) / 8;    // 20 or 16
+  constexpr int X_ROW_U4 = K >> 3;      // 40 or 32
   constexpr int M_BLK = M_TILES * 8;
 
   const int h0 = static_cast<int>(blockIdx.x) * 16;
@@ -673,37 +695,37 @@ __global__ __launch_bounds__(128, 3) void qwen4_hc_up_mix_mma_cuda(
 
   union SharedUpMma {
     struct {
-      uint4 w[4][16 * ROW_U4];     // 20,480 B (flat contiguous per stream -> 100% cp.async!)
-      __half sc[4][16 * GROUPS];   // 1,280 B
-      __half bi[4][16 * GROUPS];   // 1,280 B
+      uint4 w[4][16 * ROW_U4];     // flat contiguous per stream -> 100% cp.async!
+      __half sc[4][16 * GROUPS];
+      __half bi[4][16 * GROUPS];
     } stage;
-    float prod[4][M_BLK][16];      // <= 4,096 B
+    float prod[4][M_BLK][16];
   };
   __shared__ __align__(16) SharedUpMma sh;
-  __shared__ __align__(16) nv_bfloat16 sX[M_BLK][K]; // <= 10,240 B
-  __shared__ float sXSum[M_BLK][GROUPS];             // <= 640 B
+  __shared__ __align__(16) nv_bfloat16 sX[M_BLK][K];
+  __shared__ float sXSum[M_BLK][GROUPS];
 
   // Issue ALL cold-DRAM W_up + scales + biases cp.async.cg FIRST!
   const size_t w_row0 = static_cast<size_t>(s) * H + h0;
   const uint4* w_base = reinterpret_cast<const uint4*>(w_up) + w_row0 * ROW_U4;
 #pragma unroll
-  for (int it = 0; it < 10; ++it) {
+  for (int it = 0; it < W_ITERS; ++it) {
     const int idx = it * 32 + lane;
     q4mhc_cp16(&sh.stage.w[s][idx], w_base + idx);
   }
   const uint4* sc_base = reinterpret_cast<const uint4*>(sc_up + w_row0 * GROUPS);
   const uint4* bi_base = reinterpret_cast<const uint4*>(bi_up + w_row0 * GROUPS);
-  if (lane < 20) {
+  if (lane < SB_U4) {
     q4mhc_cp16(&reinterpret_cast<uint4*>(sh.stage.sc[s])[lane], sc_base + lane);
     q4mhc_cp16(&reinterpret_cast<uint4*>(sh.stage.bi[s])[lane], bi_base + lane);
   }
   q4mhc_cp_commit();
 
   // Overlap L2-hot down_act load & group sum while DRAM W_up cp.async is in flight!
-  const int total_x_u4 = m_cnt * (K >> 3); // m_cnt * 40
+  const int total_x_u4 = m_cnt * X_ROW_U4;
   for (int idx = tid; idx < total_x_u4; idx += 128) {
-    const int lm = idx / 40;
-    const int c8 = idx - lm * 40;
+    const int lm = idx / X_ROW_U4;
+    const int c8 = idx - lm * X_ROW_U4;
     reinterpret_cast<uint4*>(sX[lm])[c8] =
         reinterpret_cast<const uint4*>(down_act + static_cast<size_t>(m0 + lm) * K)[c8];
   }
@@ -820,21 +842,22 @@ __global__ __launch_bounds__(128, 3) void qwen4_hc_up_mix_mma_cuda(
 R"cuda(
 // ----------------------------------------------------------------------------
 // Kernel 3B: qwen4_hc_up_mix_u4_m1_cuda (Ultra-high-occupancy M=1 streaming)
-// Fuses Q8_0 up-projection (K=320, 20 uint4s/row) + sigmoid(up)*normed + mean.
-// 1.4 KB SMEM (48 warps/SM!), 0 MMA, 100% lane utilization!
-// Grid: dim3(320, 1, 1) (8 consecutive h per CTA), Block: dim3(32, 4, 1) (1 warp/stream).
+// Fuses Q8_0 up-projection + sigmoid(up)*normed + mean.
+// Grid: dim3(H / 8, 1, 1) (8 consecutive h per CTA), Block: dim3(32, 4, 1).
 // ----------------------------------------------------------------------------
-extern "C" __global__ __launch_bounds__(128, 6) void qwen4_hc_up_mix_u4_m1_cuda(
+template <int H, int RANK>
+__global__ __launch_bounds__(128, 6) void qwen4_hc_up_mix_u4_m1_cuda(
     const nv_bfloat16* __restrict__ down_act,
     const unsigned int* __restrict__ w_up,
     const __half* __restrict__ sc_up,
     const __half* __restrict__ bi_up,
     const nv_bfloat16* __restrict__ normed,
     nv_bfloat16* __restrict__ mixed) {
-  constexpr int H = 2560;
-  constexpr int K = 320;
-  constexpr int GROUPS = 10;
-  constexpr int ROW_U4 = 20;
+  constexpr int K = RANK;
+  constexpr int GROUPS = K >> 5;
+  constexpr int ROW_U4 = K >> 4;
+  constexpr int ITERS = ROW_U4 / 4; // 5 (RANK=320) or 4 (RANK=256)
+  constexpr int X_U4 = K >> 3;      // 40 or 32
 
   const int h0 = static_cast<int>(blockIdx.x) * 8;
   const int lane = static_cast<int>(threadIdx.x);
@@ -844,7 +867,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void qwen4_hc_up_mix_u4_m1_cuda(
   __shared__ float s_x[K];
   __shared__ float s_prod[4][8];
 
-  if (tid < 40) {
+  if (tid < X_U4) {
     const uint4 xv = reinterpret_cast<const uint4*>(down_act)[tid];
     const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&xv);
 #pragma unroll
@@ -865,7 +888,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void qwen4_hc_up_mix_u4_m1_cuda(
 
   float acc = 0.0f;
 #pragma unroll
-  for (int it = 0; it < 5; ++it) {
+  for (int it = 0; it < ITERS; ++it) {
     const int u = it * 4 + kp;
     const uint4 wv = q4mhc_ld_cs_u4(w_row + u);
     const float* sx = s_x + u * 16;
@@ -922,85 +945,87 @@ extern "C" __global__ __launch_bounds__(128, 6) void qwen4_hc_up_mix_u4_m1_cuda(
 }
 
 // ----------------------------------------------------------------------------
-// Kernel 4: qwen4_router_topk_cuda (Fused FP32 softmax + top-k + normalize)
+// Kernel 4: qwen4_router_topk_cuda (1-warp register softmax + top-k + normalize)
 // Replaces 6 separate MLX ops per MoE layer across all 48 layers (M >= 1, E <= 512).
-// Grid: dim3(M, 1, 1), Block: dim3(256, 1, 1).
+// Zero __syncthreads(), zero SMEM, exact PREFER_LOWER_ID tie-breaking!
+// Grid: dim3(M, 1, 1), Block: dim3(32, 1, 1).
 // ----------------------------------------------------------------------------
-template <bool IS_FP32>
-__global__ __launch_bounds__(256) void qwen4_router_topk_cuda(
+template <bool IS_FP32, bool SMALL_E>
+__global__ __launch_bounds__(32, 16) void qwen4_router_topk_cuda(
     const void* __restrict__ logits,
     unsigned int* __restrict__ out_ids,
     float* __restrict__ out_scores,
     int M,
     int E,
     int top_k) {
+  constexpr int MAX_ITEMS = SMALL_E ? 8 : 16;
   const int m = static_cast<int>(blockIdx.x);
   if (m >= M) return;
-  const int tid = static_cast<int>(threadIdx.x);
-  const int lane = tid & 31;
-  const int warp = tid >> 5;
+  const int lane = static_cast<int>(threadIdx.x);
+  const size_t row_off = static_cast<size_t>(m) * E;
 
-  __shared__ float s_prob[512];
-  __shared__ float s_wv[8];
-  __shared__ int s_wi[8];
-  __shared__ unsigned int s_top_ids[16];
-  __shared__ float s_top_vals[16];
-
-  auto load_logit = [&](int idx) -> float {
-    if (idx >= E) return -1e30f;
-    const size_t off = static_cast<size_t>(m) * E + idx;
-    if constexpr (IS_FP32) {
-      return reinterpret_cast<const float*>(logits)[off];
-    } else {
-      return __bfloat162float(reinterpret_cast<const nv_bfloat16*>(logits)[off]);
+  float v[MAX_ITEMS];
+  float rmax = -1e30f;
+#pragma unroll
+  for (int i = 0; i < MAX_ITEMS; ++i) {
+    const int idx = i * 32 + lane;
+    float val = -1e30f;
+    if (idx < E) {
+      if constexpr (IS_FP32) {
+        val = reinterpret_cast<const float*>(logits)[row_off + idx];
+      } else {
+        val = __bfloat162float(
+            reinterpret_cast<const nv_bfloat16*>(logits)[row_off + idx]);
+      }
     }
-  };
+    v[i] = val;
+    rmax = fmaxf(rmax, val);
+  }
 
-  const float v0 = load_logit(tid);
-  const float v1 = load_logit(tid + 256);
-  float rmax = fmaxf(v0, v1);
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
     rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, off));
   }
-  if (lane == 0) s_wv[warp] = rmax;
-  __syncthreads();
-  if (warp == 0) {
-    float mv = (lane < 8) ? s_wv[lane] : -1e30f;
-#pragma unroll
-    for (int off = 4; off > 0; off >>= 1) {
-      mv = fmaxf(mv, __shfl_xor_sync(0xffffffffu, mv, off));
-    }
-    if (lane == 0) s_wv[0] = mv;
-  }
-  __syncthreads();
-  const float row_max = s_wv[0];
 
-  const float e0 = (tid < E) ? expf(v0 - row_max) : 0.0f;
-  const float e1 = (tid + 256 < E) ? expf(v1 - row_max) : 0.0f;
-  float rsum = q4mhc_warp_sum(e0 + e1);
-  if (lane == 0) s_wv[warp] = rsum;
-  __syncthreads();
-  if (warp == 0) {
-    float sv = (lane < 8) ? s_wv[lane] : 0.0f;
+  float rsum = 0.0f;
 #pragma unroll
-    for (int off = 4; off > 0; off >>= 1) {
-      sv += __shfl_xor_sync(0xffffffffu, sv, off);
-    }
-    if (lane == 0) s_wv[0] = (sv > 0.0f) ? (1.0f / sv) : 0.0f;
+  for (int i = 0; i < MAX_ITEMS; ++i) {
+    const int idx = i * 32 + lane;
+    const float e = (idx < E) ? expf(v[i] - rmax) : 0.0f;
+    v[i] = e;
+    rsum += e;
   }
-  __syncthreads();
-  const float inv_sum = s_wv[0];
+  rsum = q4mhc_warp_sum(rsum);
+  const bool valid_sum = (rsum > 0.0f) && isfinite(rsum);
+  const float inv_sum = valid_sum ? (1.0f / rsum) : 0.0f;
 
-  s_prob[tid] = (tid < E) ? (e0 * inv_sum) : -1.0f;
-  s_prob[tid + 256] = (tid + 256 < E) ? (e1 * inv_sum) : -1.0f;
-  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < MAX_ITEMS; ++i) {
+    const int idx = i * 32 + lane;
+    if (idx < E) {
+      const float p = valid_sum ? (v[i] * inv_sum) : 0.0f;
+      v[i] = (p == p) ? p : 0.0f;
+    } else {
+      v[i] = -1.0f;
+    }
+  }
+
+  unsigned int my_top_id = 0u;
+  float my_top_val = 0.0f;
+  float top_sum = 0.0f;
 
   for (int k = 0; k < top_k; ++k) {
-    const float p0 = s_prob[tid];
-    const float p1 = s_prob[tid + 256];
-    float bv = (p1 > p0) ? p1 : p0;
-    int bi = (p1 > p0) ? (tid + 256) : tid;
+    float bv = -2.0f;
+    int bi = E;
+#pragma unroll
+    for (int i = 0; i < MAX_ITEMS; ++i) {
+      const float val = v[i];
+      const int idx = i * 32 + lane;
+      if (val > bv) {
+        bv = val;
+        bi = idx;
+      }
+    }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
       const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
@@ -1010,65 +1035,58 @@ __global__ __launch_bounds__(256) void qwen4_router_topk_cuda(
         bi = oi;
       }
     }
-    if (lane == 0) {
-      s_wv[warp] = bv;
-      s_wi[warp] = bi;
+    if (bi >= E) {
+      bi = k;
+      bv = 0.0f;
     }
-    __syncthreads();
-    if (warp == 0) {
-      float wv = (lane < 8) ? s_wv[lane] : -2.0f;
-      int wi = (lane < 8) ? s_wi[lane] : E;
+    if (lane == k) {
+      my_top_id = static_cast<unsigned int>(bi);
+      my_top_val = bv;
+    }
+    top_sum += bv;
+    if ((bi & 31) == lane) {
+      const int slot = bi >> 5;
 #pragma unroll
-      for (int off = 4; off > 0; off >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, wv, off);
-        const int oi = __shfl_xor_sync(0xffffffffu, wi, off);
-        if (ov > wv || (ov == wv && oi < wi)) {
-          wv = ov;
-          wi = oi;
-        }
-      }
-      if (lane == 0) {
-        s_top_ids[k] = static_cast<unsigned int>(wi);
-        s_top_vals[k] = wv;
-        s_prob[wi] = -1.0f;
+      for (int i = 0; i < MAX_ITEMS; ++i) {
+        if (i == slot) v[i] = -1.0f;
       }
     }
-    __syncthreads();
   }
 
-  if (tid < top_k) {
-    float denom = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
-      denom += s_top_vals[k];
-    }
-    const size_t base = static_cast<size_t>(m) * top_k + tid;
-    out_ids[base] = s_top_ids[tid];
-    out_scores[base] = (denom > 0.0f) ? (s_top_vals[tid] / denom) : 0.0f;
+  if (lane < top_k) {
+    const size_t base = static_cast<size_t>(m) * top_k + lane;
+    out_ids[base] = my_top_id;
+    out_scores[base] = (top_sum > 0.0f) ? (my_top_val / top_sum) : 0.0f;
   }
 }
 
+)cuda"
+R"cuda(
 // ----------------------------------------------------------------------------
-// Kernel 6: qwen4_prefill_hc_mix_cuda (Prefill M >= 1, W = 10240, H = 2560)
-// Fuses sigmoid(up) * normed + 4-stream mean(-2) without materializing [M, 10240]!
-// Grid: dim3(1, M), Block: dim3(320) -> 320 threads * 8 bf16 = 2560 cols/token.
+// Kernel 6: qwen4_prefill_hc_mix_cuda (Prefill M >= 1, H in {2048, 2560})
+// Fuses sigmoid(up) * normed + 4-stream mean(-2) without materializing [M, W]!
+// Grid: dim3(1, M), Block: dim3(H / 8) -> (H/8) threads * 8 bf16 = H cols/token.
 // ----------------------------------------------------------------------------
-extern "C" __global__ __launch_bounds__(320) void qwen4_prefill_hc_mix_cuda(
+template <int H>
+__global__ __launch_bounds__(H / 8) void qwen4_prefill_hc_mix_cuda(
     const nv_bfloat16* __restrict__ up,
     const nv_bfloat16* __restrict__ normed,
     nv_bfloat16* __restrict__ mixed,
     int M) {
+  constexpr int W = 4 * H;
+  constexpr int H_U4 = H / 8;
   const int m = static_cast<int>(blockIdx.y);
-  const int c8 = static_cast<int>(threadIdx.x); // 0..319
-  if (m >= M || c8 >= 320) return;
+  const int c8 = static_cast<int>(threadIdx.x);
+  if (m >= M || c8 >= H_U4) return;
 
-  const uint4* up_u4 = reinterpret_cast<const uint4*>(up + static_cast<size_t>(m) * 10240);
-  const uint4* nm_u4 = reinterpret_cast<const uint4*>(normed + static_cast<size_t>(m) * 10240);
+  const uint4* up_u4 = reinterpret_cast<const uint4*>(up + static_cast<size_t>(m) * W);
+  const uint4* nm_u4 = reinterpret_cast<const uint4*>(normed + static_cast<size_t>(m) * W);
   float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
 #pragma unroll
   for (int s = 0; s < 4; ++s) {
-    const uint4 uv = up_u4[s * 320 + c8];
-    const uint4 nv = nm_u4[s * 320 + c8];
+    const uint4 uv = up_u4[s * H_U4 + c8];
+    const uint4 nv = nm_u4[s * H_U4 + c8];
     const __nv_bfloat162* up2 = reinterpret_cast<const __nv_bfloat162*>(&uv);
     const __nv_bfloat162* nm2 = reinterpret_cast<const __nv_bfloat162*>(&nv);
 #pragma unroll
@@ -1088,27 +1106,30 @@ extern "C" __global__ __launch_bounds__(320) void qwen4_prefill_hc_mix_cuda(
   for (int k = 0; k < 4; ++k) {
     op[k] = __floats2bfloat162_rn(acc[2 * k] * 0.25f, acc[2 * k + 1] * 0.25f);
   }
-  reinterpret_cast<uint4*>(mixed + static_cast<size_t>(m) * 2560)[c8] = out_v;
+  reinterpret_cast<uint4*>(mixed + static_cast<size_t>(m) * H)[c8] = out_v;
 }
 
 // ----------------------------------------------------------------------------
-// Kernel 7: qwen4_stream_mean_cuda (HiddenTaps stream_mean, W = 10240 -> H = 2560)
+// Kernel 7: qwen4_stream_mean_cuda (HiddenTaps stream_mean, W = 4*H -> H)
 // Exact stream-order (0, 1, 2, 3) FP32 sum / 4 -> BF16 in 1 vectorized launch!
-// Grid: dim3(1, M), Block: dim3(320).
+// Grid: dim3(1, M), Block: dim3(H / 8).
 // ----------------------------------------------------------------------------
-extern "C" __global__ __launch_bounds__(320) void qwen4_stream_mean_cuda(
+template <int H>
+__global__ __launch_bounds__(H / 8) void qwen4_stream_mean_cuda(
     const nv_bfloat16* __restrict__ x,
     nv_bfloat16* __restrict__ out,
     int M) {
+  constexpr int W = 4 * H;
+  constexpr int H_U4 = H / 8;
   const int m = static_cast<int>(blockIdx.y);
   const int c8 = static_cast<int>(threadIdx.x);
-  if (m >= M || c8 >= 320) return;
+  if (m >= M || c8 >= H_U4) return;
 
-  const uint4* x_u4 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * 10240);
-  const uint4 v0 = x_u4[0 * 320 + c8];
-  const uint4 v1 = x_u4[1 * 320 + c8];
-  const uint4 v2 = x_u4[2 * 320 + c8];
-  const uint4 v3 = x_u4[3 * 320 + c8];
+  const uint4* x_u4 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * W);
+  const uint4 v0 = x_u4[0 * H_U4 + c8];
+  const uint4 v1 = x_u4[1 * H_U4 + c8];
+  const uint4 v2 = x_u4[2 * H_U4 + c8];
+  const uint4 v3 = x_u4[3 * H_U4 + c8];
   const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&v0);
   const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
   const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&v2);
@@ -1126,7 +1147,7 @@ extern "C" __global__ __launch_bounds__(320) void qwen4_stream_mean_cuda(
     const float sy = (((f0.y + f1.y) + f2.y) + f3.y) * 0.25f;
     op[k] = __floats2bfloat162_rn(sx, sy);
   }
-  reinterpret_cast<uint4*>(out + static_cast<size_t>(m) * 2560)[c8] = out_v;
+  reinterpret_cast<uint4*>(out + static_cast<size_t>(m) * H)[c8] = out_v;
 }
 )cuda"
 R"cuda(
@@ -1209,5 +1230,1032 @@ __global__ __launch_bounds__(256) void qwen4_dequant_q8_bf16_cuda(
         fmaf(sc, static_cast<float>(u1 >> 24), bi));
   }
   reinterpret_cast<uint4*>(out + static_cast<size_t>(row) * K)[c8] = out_v;
+}
+)cuda"
+R"cuda(
+// ============================================================================
+// BF16 mHC Kernels (for NVFP4 / BF16 checkpoints where w_down, w_up, w_inj are BF16)
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Kernel 9A: qwen4_hc_down_act_bf16_u4_cuda (M in 1..=8 via M_CAP in {1, 8})
+// 0 weight SMEM, 1 __syncthreads(), 2-deep software-pipelined ld.cs.u4,
+// w_inj scheduled at bid = 0..3 so tail wave is purely uniform w_down!
+// INJ_MODE: 0=none, 2=BF16 w_inj, 3=FP16 w_inj, 4=FP32 w_inj
+// Grid: dim3(INJ_MODE ? (RANK + 4) : RANK, 1, 1), Block: dim3(32, 4, 1).
+// ----------------------------------------------------------------------------
+template <int W_DIM, int RANK, int M_CAP, int INJ_MODE>
+__global__ __launch_bounds__(128, 8) void qwen4_hc_down_act_bf16_u4_cuda(
+    const nv_bfloat16* __restrict__ normed,
+    const nv_bfloat16* __restrict__ w_down,
+    const void* __restrict__ w_inj,
+    nv_bfloat16* __restrict__ down_act,
+    nv_bfloat16* __restrict__ inject_gate,
+    int M) {
+  constexpr int X_U4 = W_DIM >> 3;     // 1024 (W=8192) or 1280 (W=10240)
+  constexpr int ITERS = X_U4 / 128;    // 8 or 10
+
+  const int bid = static_cast<int>(blockIdx.x);
+  const int lane = static_cast<int>(threadIdx.x);
+  const int warp = static_cast<int>(threadIdx.y);
+  const int tid = warp * 32 + lane;
+  const bool is_inj = (INJ_MODE != 0) && (bid < 4);
+  const int row = (INJ_MODE != 0) ? (is_inj ? bid : (bid - 4)) : bid;
+
+  float acc[M_CAP];
+#pragma unroll
+  for (int m = 0; m < M_CAP; ++m) {
+    acc[m] = 0.0f;
+  }
+  const uint4* x_u4 = reinterpret_cast<const uint4*>(normed);
+
+  if (!is_inj || INJ_MODE == 2) {
+    const uint4* w_row = is_inj
+        ? (reinterpret_cast<const uint4*>(w_inj) + static_cast<size_t>(row) * X_U4)
+        : (reinterpret_cast<const uint4*>(w_down) + static_cast<size_t>(row) * X_U4);
+    if constexpr (M_CAP == 1) {
+      uint4 w0_v = q4mhc_ld_cs_u4(w_row + tid);
+      uint4 w1_v = q4mhc_ld_cs_u4(w_row + 128 + tid);
+#pragma unroll
+      for (int it = 0; it < ITERS; ++it) {
+        const int idx = it * 128 + tid;
+        uint4 w2_v;
+        if (it + 2 < ITERS) {
+          w2_v = q4mhc_ld_cs_u4(w_row + idx + 256);
+        }
+        const uint4 xv = __ldg(x_u4 + idx);
+        const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&w0_v);
+        const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float2 wf = __bfloat1622float2(wp[j]);
+          const float2 xf = __bfloat1622float2(xp[j]);
+          acc[0] = fmaf(xf.x, wf.x, fmaf(xf.y, wf.y, acc[0]));
+        }
+        w0_v = w1_v;
+        if (it + 2 < ITERS) {
+          w1_v = w2_v;
+        }
+      }
+    } else {
+      uint4 w_cur = q4mhc_ld_cs_u4(w_row + tid);
+#pragma unroll 1
+      for (int it = 0; it < ITERS; ++it) {
+        const int idx = it * 128 + tid;
+        uint4 w_nxt;
+        if (it + 1 < ITERS) {
+          w_nxt = q4mhc_ld_cs_u4(w_row + idx + 128);
+        }
+        const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&w_cur);
+        const float2 wf0 = __bfloat1622float2(wp[0]);
+        const float2 wf1 = __bfloat1622float2(wp[1]);
+        const float2 wf2 = __bfloat1622float2(wp[2]);
+        const float2 wf3 = __bfloat1622float2(wp[3]);
+#pragma unroll
+        for (int m = 0; m < M_CAP; ++m) {
+          if (m < M) {
+            const uint4 xv = __ldg(x_u4 + static_cast<size_t>(m) * X_U4 + idx);
+            const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            const float2 xf0 = __bfloat1622float2(xp[0]);
+            const float2 xf1 = __bfloat1622float2(xp[1]);
+            const float2 xf2 = __bfloat1622float2(xp[2]);
+            const float2 xf3 = __bfloat1622float2(xp[3]);
+            acc[m] = fmaf(xf0.x, wf0.x, fmaf(xf0.y, wf0.y,
+                     fmaf(xf1.x, wf1.x, fmaf(xf1.y, wf1.y,
+                     fmaf(xf2.x, wf2.x, fmaf(xf2.y, wf2.y,
+                     fmaf(xf3.x, wf3.x, fmaf(xf3.y, wf3.y, acc[m]))))))));
+          }
+        }
+        if (it + 1 < ITERS) {
+          w_cur = w_nxt;
+        }
+      }
+    }
+  } else {
+#pragma unroll 1
+    for (int idx = tid; idx < X_U4; idx += 128) {
+      float wf0, wf1, wf2, wf3, wf4, wf5, wf6, wf7;
+      if constexpr (INJ_MODE == 3) {
+        const uint4 wv = q4mhc_ld_cs_u4(
+            reinterpret_cast<const uint4*>(w_inj) + static_cast<size_t>(row) * X_U4 + idx);
+        const __half2* wp = reinterpret_cast<const __half2*>(&wv);
+        const float2 f0 = __half22float2(wp[0]);
+        const float2 f1 = __half22float2(wp[1]);
+        const float2 f2 = __half22float2(wp[2]);
+        const float2 f3 = __half22float2(wp[3]);
+        wf0 = f0.x; wf1 = f0.y; wf2 = f1.x; wf3 = f1.y;
+        wf4 = f2.x; wf5 = f2.y; wf6 = f3.x; wf7 = f3.y;
+      } else {
+        const float4* wp = reinterpret_cast<const float4*>(w_inj) +
+            (static_cast<size_t>(row) * X_U4 + idx) * 2;
+        const float4 a = wp[0];
+        const float4 b = wp[1];
+        wf0 = a.x; wf1 = a.y; wf2 = a.z; wf3 = a.w;
+        wf4 = b.x; wf5 = b.y; wf6 = b.z; wf7 = b.w;
+      }
+#pragma unroll
+      for (int m = 0; m < M_CAP; ++m) {
+        if (M_CAP == 1 || m < M) {
+          const uint4 xv = __ldg(x_u4 + static_cast<size_t>(m) * X_U4 + idx);
+          const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+          const float2 x0 = __bfloat1622float2(xp[0]);
+          const float2 x1 = __bfloat1622float2(xp[1]);
+          const float2 x2 = __bfloat1622float2(xp[2]);
+          const float2 x3 = __bfloat1622float2(xp[3]);
+          acc[m] = fmaf(x0.x, wf0, fmaf(x0.y, wf1, fmaf(x1.x, wf2, fmaf(x1.y, wf3, acc[m]))));
+          acc[m] = fmaf(x2.x, wf4, fmaf(x2.y, wf5, fmaf(x3.x, wf6, fmaf(x3.y, wf7, acc[m]))));
+        }
+      }
+    }
+  }
+
+  __shared__ float smem[4][M_CAP];
+#pragma unroll
+  for (int m = 0; m < M_CAP; ++m) {
+    if (M_CAP == 1 || m < M) {
+      const float v = q4mhc_warp_sum(acc[m]);
+      if (lane == 0) {
+        smem[warp][m] = v;
+      }
+    }
+  }
+  __syncthreads();
+
+  if (warp == 0 && (M_CAP == 1 ? (lane == 0) : (lane < M))) {
+    const float sum = (smem[0][lane] + smem[1][lane]) + (smem[2][lane] + smem[3][lane]);
+    const nv_bfloat16 scaled = __float2bfloat16(__bfloat162float(__float2bfloat16(sum)) * 0.25f);
+    if (is_inj) {
+      inject_gate[static_cast<size_t>(lane) * 4 + row] =
+          __float2bfloat16(__bfloat162float(q4mhc_bf16_sigmoid(scaled)) * 2.0f);
+    } else {
+      down_act[static_cast<size_t>(lane) * RANK + row] = q4mhc_bf16_silu(scaled);
+    }
+  }
+}
+
+)cuda"
+R"cuda(
+// ----------------------------------------------------------------------------
+// Kernel 9B: qwen4_hc_down_act_bf16_mma_cuda (M >= 2, both verify & prefill!)
+// 2-stage cp.async.cg + bank-conflict-free XOR swizzle + BF16 TC m16n8k16!
+// Grid: dim3(INJ_MODE ? (RANK/8 + 1) : (RANK/8), (M + 15) / 16, 1), Block: dim3(32, 8, 1).
+// ----------------------------------------------------------------------------
+template <int W_DIM, int RANK, int INJ_MODE>
+__global__ __launch_bounds__(256, 4) void qwen4_hc_down_act_bf16_mma_cuda(
+    const nv_bfloat16* __restrict__ normed,
+    const nv_bfloat16* __restrict__ w_down,
+    const void* __restrict__ w_inj,
+    nv_bfloat16* __restrict__ down_act,
+    nv_bfloat16* __restrict__ inject_gate,
+    int M) {
+  constexpr int X_U4 = W_DIM >> 3;        // 1024 (W=8192) or 1280 (W=10240)
+  constexpr int NUM_TILES = W_DIM / 512;  // 16 or 20 (64 uint4 = 512 BF16 / tile)
+
+  const int bid = static_cast<int>(blockIdx.x);
+  const int m_base = static_cast<int>(blockIdx.y) * 16;
+  const int m_cnt = (M - m_base < 16) ? (M - m_base) : 16;
+  if (m_cnt <= 0) return;
+
+  const int lane = static_cast<int>(threadIdx.x);
+  const int warp = static_cast<int>(threadIdx.y);
+  const int tid = warp * 32 + lane;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  const bool is_inj = (INJ_MODE != 0) && (bid == (RANK / 8));
+  const int row0 = is_inj ? 0 : (bid * 8);
+  const int n_valid = is_inj ? 4 : 8;
+
+  if (is_inj && INJ_MODE > 2) {
+    __shared__ float red_inj[2][4][16];
+    const int r = warp >> 1;
+    const int sub = warp & 1;
+    float acc_m[16];
+#pragma unroll
+    for (int m = 0; m < 16; ++m) acc_m[m] = 0.0f;
+    for (int idx = sub * 32 + lane; idx < X_U4; idx += 64) {
+      float wf[8];
+      if constexpr (INJ_MODE == 3) {
+        const uint4 wv = reinterpret_cast<const uint4*>(w_inj)[static_cast<size_t>(r) * X_U4 + idx];
+        const __half2* wp = reinterpret_cast<const __half2*>(&wv);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float2 f = __half22float2(wp[j]);
+          wf[2 * j] = f.x; wf[2 * j + 1] = f.y;
+        }
+      } else {
+        const float4* wp = reinterpret_cast<const float4*>(w_inj) +
+            (static_cast<size_t>(r) * X_U4 + idx) * 2;
+        const float4 a = wp[0]; const float4 b = wp[1];
+        wf[0] = a.x; wf[1] = a.y; wf[2] = a.z; wf[3] = a.w;
+        wf[4] = b.x; wf[5] = b.y; wf[6] = b.z; wf[7] = b.w;
+      }
+      for (int m = 0; m < m_cnt; ++m) {
+        const uint4 xv = reinterpret_cast<const uint4*>(normed)[static_cast<size_t>(m_base + m) * X_U4 + idx];
+        const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        float d = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float2 f = __bfloat1622float2(xp[j]);
+          d = fmaf(f.x, wf[2 * j], fmaf(f.y, wf[2 * j + 1], d));
+        }
+        acc_m[m] += d;
+      }
+    }
+    for (int m = 0; m < m_cnt; ++m) {
+      const float v = q4mhc_warp_sum(acc_m[m]);
+      if (lane == 0) red_inj[sub][r][m] = v;
+    }
+    __syncthreads();
+    if (tid < m_cnt * 4) {
+      const int m = tid >> 2;
+      const int rr = tid & 3;
+      const float sum = red_inj[0][rr][m] + red_inj[1][rr][m];
+      const nv_bfloat16 scaled = __float2bfloat16(__bfloat162float(__float2bfloat16(sum)) * 0.25f);
+      inject_gate[static_cast<size_t>(m_base + m) * 4 + rr] =
+          __float2bfloat16(__bfloat162float(q4mhc_bf16_sigmoid(scaled)) * 2.0f);
+    }
+    return;
+  }
+
+  // 2-stage cp.async.cg buffer: 2 * 8 * 64 * 16B = 16,384 B SMEM!
+  union SharedBf16Down {
+    uint4 w[2][8][64];
+    float red[8][16][9];
+  };
+  __shared__ __align__(16) SharedBf16Down sh;
+
+  const uint4* w_src = is_inj
+      ? reinterpret_cast<const uint4*>(w_inj)
+      : reinterpret_cast<const uint4*>(w_down);
+
+  const int ld_row0 = tid >> 6;  // 0..3
+  const int ld_col = tid & 63;   // 0..63
+  const int rl0 = (ld_row0 < n_valid) ? (row0 + ld_row0) : (row0 + n_valid - 1);
+  const int rl1 = (ld_row0 + 4 < n_valid) ? (row0 + ld_row0 + 4) : (row0 + n_valid - 1);
+  const uint4* w_ptr0 = w_src + static_cast<size_t>(rl0) * X_U4 + ld_col;
+  const uint4* w_ptr1 = w_src + static_cast<size_t>(rl1) * X_U4 + ld_col;
+  const int swz0 = ld_col ^ (ld_row0 & 7);
+  const int swz1 = ld_col ^ ((ld_row0 + 4) & 7);
+
+  auto issue_tile = [&](int stage, int tile) {
+    const size_t off_u4 = static_cast<size_t>(tile) * 64;
+    q4mhc_cp16(&sh.w[stage][ld_row0][swz0], w_ptr0 + off_u4);
+    q4mhc_cp16(&sh.w[stage][ld_row0 + 4][swz1], w_ptr1 + off_u4);
+    q4mhc_cp_commit();
+  };
+
+  issue_tile(0, 0);
+
+  const bool valid_m0 = (g < m_cnt);
+  const bool valid_m1 = (g + 8 < m_cnt);
+  const uint4* x0_u4 = reinterpret_cast<const uint4*>(normed) +
+      static_cast<size_t>(m_base + (valid_m0 ? g : 0)) * X_U4 + t;
+  const uint4* x1_u4 = reinterpret_cast<const uint4*>(normed) +
+      static_cast<size_t>(m_base + (valid_m1 ? (g + 8) : 0)) * X_U4 + t;
+
+  float total[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  for (int tile = 0; tile < NUM_TILES; ++tile) {
+    const int cur = tile & 1;
+    const int nxt = cur ^ 1;
+    if (tile + 1 < NUM_TILES) {
+      issue_tile(nxt, tile + 1);
+      q4mhc_cp_wait<1>();
+    } else {
+      q4mhc_cp_wait<0>();
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int dg = 0; dg < 2; ++dg) {
+      const int local_grp = warp * 2 + dg;
+      const int global_grp = tile * 16 + local_grp;
+      const size_t x_grp_u4 = static_cast<size_t>(global_grp) * 4;
+      const uint4 xv0 = valid_m0 ? x0_u4[x_grp_u4] : make_uint4(0, 0, 0, 0);
+      const uint4 xv1 = valid_m1 ? x1_u4[x_grp_u4] : make_uint4(0, 0, 0, 0);
+      const uint4 wv = sh.w[cur][g][(local_grp * 4 + t) ^ (g & 7)];
+      q4mhc_mma_m16n8k16_bf16(total[0], total[1], total[2], total[3],
+                              xv0.x, xv1.x, xv0.y, xv1.y, wv.x, wv.y);
+      q4mhc_mma_m16n8k16_bf16(total[0], total[1], total[2], total[3],
+                              xv0.z, xv1.z, xv0.w, xv1.w, wv.z, wv.w);
+    }
+    __syncthreads();
+  }
+
+  sh.red[warp][g][2 * t] = total[0];
+  sh.red[warp][g][2 * t + 1] = total[1];
+  sh.red[warp][g + 8][2 * t] = total[2];
+  sh.red[warp][g + 8][2 * t + 1] = total[3];
+  __syncthreads();
+
+  if (tid < m_cnt * n_valid) {
+    const int m = tid / n_valid;
+    const int n_local = tid - m * n_valid;
+    float sum = 0.0f;
+#pragma unroll
+    for (int ww = 0; ww < 8; ++ww) {
+      sum += sh.red[ww][m][n_local];
+    }
+    const nv_bfloat16 scaled = __float2bfloat16(__bfloat162float(__float2bfloat16(sum)) * 0.25f);
+    if (is_inj) {
+      inject_gate[static_cast<size_t>(m_base + m) * 4 + n_local] =
+          __float2bfloat16(__bfloat162float(q4mhc_bf16_sigmoid(scaled)) * 2.0f);
+    } else {
+      down_act[static_cast<size_t>(m_base + m) * RANK + row0 + n_local] = q4mhc_bf16_silu(scaled);
+    }
+  }
+}
+
+)cuda"
+R"cuda(
+// ----------------------------------------------------------------------------
+// Kernel 10A: qwen4_hc_up_mix_bf16_u4_cuda (M in 1..=8 via M_CAP in {1, 8})
+// 4 h/CTA (grid = H/4 = 512 CTAs), 8 lanes/row = 128B full-line ld.cs.u4 bursts,
+// 2-deep pipelined wv, s_x[M_CAP][ROW_U4] (<= 4KB for R=256), vectorized uint2 store!
+// Grid: dim3(H / 4, 1, 1), Block: dim3(32, 4, 1) (1 warp/stream).
+// ----------------------------------------------------------------------------
+template <int H, int RANK, int M_CAP>
+__global__ __launch_bounds__(128, 8) void qwen4_hc_up_mix_bf16_u4_cuda(
+    const nv_bfloat16* __restrict__ down_act,
+    const nv_bfloat16* __restrict__ w_up,
+    const nv_bfloat16* __restrict__ normed,
+    nv_bfloat16* __restrict__ mixed,
+    int M) {
+  constexpr int W = 4 * H;
+  constexpr int ROW_U4 = RANK >> 3;   // 32 (RANK=256) or 40 (RANK=320)
+  constexpr int ITERS = ROW_U4 / 8;   // 4 or 5 (8 lanes/row = 128B burst!)
+
+  const int h0 = static_cast<int>(blockIdx.x) * 4;
+  const int lane = static_cast<int>(threadIdx.x);
+  const int s = static_cast<int>(threadIdx.y);
+  const int tid = s * 32 + lane;
+
+  __shared__ alignas(16) uint4 s_x[M_CAP][ROW_U4];
+  __shared__ float s_prod[4][M_CAP][4];
+
+  const uint4* down_u4 = reinterpret_cast<const uint4*>(down_act);
+  if constexpr (M_CAP == 1) {
+    if (tid < ROW_U4) {
+      s_x[0][tid] = down_u4[tid];
+    }
+  } else {
+    const int total_x_u4 = M * ROW_U4;
+    for (int idx = tid; idx < total_x_u4; idx += 128) {
+      const int lm = idx / ROW_U4;
+      const int c = idx - lm * ROW_U4;
+      s_x[lm][c] = down_u4[idx];
+    }
+  }
+  __syncthreads();
+
+  const int h_sub = lane >> 3; // 0..3 (4 rows/warp)
+  const int kp = lane & 7;     // 0..7 (8 lanes/row = 128B full cache line!)
+  const size_t row = static_cast<size_t>(s) * H + h0 + h_sub;
+  const uint4* w_row = reinterpret_cast<const uint4*>(w_up) + row * ROW_U4;
+
+  float acc[M_CAP];
+#pragma unroll
+  for (int m = 0; m < M_CAP; ++m) {
+    acc[m] = 0.0f;
+  }
+
+  uint4 w0_v = q4mhc_ld_cs_u4(w_row + kp);
+  uint4 w1_v = q4mhc_ld_cs_u4(w_row + 8 + kp);
+#pragma unroll
+  for (int it = 0; it < ITERS; ++it) {
+    const int u = it * 8 + kp;
+    uint4 w2_v;
+    if (it + 2 < ITERS) {
+      w2_v = q4mhc_ld_cs_u4(w_row + u + 16);
+    }
+    const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&w0_v);
+    const float2 wf0 = __bfloat1622float2(wp[0]);
+    const float2 wf1 = __bfloat1622float2(wp[1]);
+    const float2 wf2 = __bfloat1622float2(wp[2]);
+    const float2 wf3 = __bfloat1622float2(wp[3]);
+#pragma unroll
+    for (int m = 0; m < M_CAP; ++m) {
+      if (M_CAP == 1 || m < M) {
+        const uint4 xv = s_x[m][u];
+        const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const float2 xf0 = __bfloat1622float2(xp[0]);
+        const float2 xf1 = __bfloat1622float2(xp[1]);
+        const float2 xf2 = __bfloat1622float2(xp[2]);
+        const float2 xf3 = __bfloat1622float2(xp[3]);
+        acc[m] = fmaf(xf0.x, wf0.x, fmaf(xf0.y, wf0.y,
+                 fmaf(xf1.x, wf1.x, fmaf(xf1.y, wf1.y,
+                 fmaf(xf2.x, wf2.x, fmaf(xf2.y, wf2.y,
+                 fmaf(xf3.x, wf3.x, fmaf(xf3.y, wf3.y, acc[m]))))))));
+      }
+    }
+    w0_v = w1_v;
+    if (it + 2 < ITERS) {
+      w1_v = w2_v;
+    }
+  }
+
+#pragma unroll
+  for (int m = 0; m < M_CAP; ++m) {
+    if (M_CAP == 1 || m < M) {
+      float v = acc[m];
+      v += __shfl_xor_sync(0xffffffffu, v, 4);
+      v += __shfl_xor_sync(0xffffffffu, v, 2);
+      v += __shfl_xor_sync(0xffffffffu, v, 1);
+      if (kp == 0) {
+        const nv_bfloat16 sig = q4mhc_bf16_sigmoid(__float2bfloat16(v));
+        const nv_bfloat16 nv = normed[static_cast<size_t>(m) * W + row];
+        s_prod[s][m][h_sub] =
+            __bfloat162float(__float2bfloat16(__bfloat162float(sig) * __bfloat162float(nv)));
+      }
+    }
+  }
+  __syncthreads();
+
+  if (s == 0 && (M_CAP == 1 ? (lane == 0) : (lane < M))) {
+    const int lm = (M_CAP == 1) ? 0 : lane;
+    const float m0 = 0.25f * ((s_prod[0][lm][0] + s_prod[1][lm][0]) +
+                              (s_prod[2][lm][0] + s_prod[3][lm][0]));
+    const float m1 = 0.25f * ((s_prod[0][lm][1] + s_prod[1][lm][1]) +
+                              (s_prod[2][lm][1] + s_prod[3][lm][1]));
+    const float m2 = 0.25f * ((s_prod[0][lm][2] + s_prod[1][lm][2]) +
+                              (s_prod[2][lm][2] + s_prod[3][lm][2]));
+    const float m3 = 0.25f * ((s_prod[0][lm][3] + s_prod[1][lm][3]) +
+                              (s_prod[2][lm][3] + s_prod[3][lm][3]));
+    uint2 out_v;
+    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&out_v);
+    op[0] = __halves2bfloat162(__float2bfloat16(m0), __float2bfloat16(m1));
+    op[1] = __halves2bfloat162(__float2bfloat16(m2), __float2bfloat16(m3));
+    reinterpret_cast<uint2*>(mixed + static_cast<size_t>(lm) * H + h0)[0] = out_v;
+  }
+}
+
+)cuda"
+R"cuda(
+// ----------------------------------------------------------------------------
+// Kernel 10B: qwen4_hc_up_mix_bf16_mma_cuda (M >= 2, both verify & prefill!)
+// Fuses BF16 up-projection + sigmoid(up)*normed + 4-stream mean.
+// NEVER materializes [M, W] to DRAM!
+// 2-stage cp.async.cg (64 BF16/chunk = 8 uint4/row) + XOR swizzle -> ~27 KB SMEM!
+// Grid: dim3(H / 16, (M + M_BLK - 1) / M_BLK, 1), Block: dim3(32, 4, 1).
+// ----------------------------------------------------------------------------
+template <int H, int RANK, int M_TILES>
+__global__ __launch_bounds__(128, 3) void qwen4_hc_up_mix_bf16_mma_cuda(
+    const nv_bfloat16* __restrict__ down_act,
+    const nv_bfloat16* __restrict__ w_up,
+    const nv_bfloat16* __restrict__ normed,
+    nv_bfloat16* __restrict__ mixed,
+    int M) {
+  constexpr int W = 4 * H;
+  constexpr int K = RANK;
+  constexpr int ROW_U4 = K >> 3;        // 32 (RANK=256) or 40 (RANK=320)
+  constexpr int NUM_CHUNKS = K / 64;    // 4 or 5 (8 uint4/row per chunk)
+  constexpr int M_BLK = M_TILES * 8;
+
+  const int h0 = static_cast<int>(blockIdx.x) * 16;
+  const int m0 = static_cast<int>(blockIdx.y) * M_BLK;
+  const int m_cnt = (M - m0 < M_BLK) ? (M - m0) : M_BLK;
+  if (m_cnt <= 0) return;
+
+  const int lane = static_cast<int>(threadIdx.x);
+  const int s = static_cast<int>(threadIdx.y);
+  const int tid = s * 32 + lane;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  union SharedBf16Up {
+    uint4 w[2][4][16][8];        // 16,384 B
+    float prod[4][M_BLK][16];    // <= 4,096 B
+  };
+  __shared__ __align__(16) SharedBf16Up sh;
+  __shared__ __align__(16) nv_bfloat16 sX[M_BLK][K]; // <= 10,240 B
+
+  const size_t w_row0 = static_cast<size_t>(s) * H + h0;
+  const uint4* w_base = reinterpret_cast<const uint4*>(w_up) + w_row0 * ROW_U4;
+  const int ld_r0 = lane >> 3; // 0..3
+  const int ld_c = lane & 7;   // 0..7
+  const int swz0 = ld_c ^ (ld_r0 & 7);
+  const int swz1 = ld_c ^ ((ld_r0 + 4) & 7);
+
+  auto issue_chunk = [&](int stage, int chunk) {
+    const size_t col_off = static_cast<size_t>(chunk) * 8 + ld_c;
+    q4mhc_cp16(&sh.w[stage][s][ld_r0][swz0],      w_base + static_cast<size_t>(ld_r0) * ROW_U4 + col_off);
+    q4mhc_cp16(&sh.w[stage][s][ld_r0 + 4][swz1],  w_base + static_cast<size_t>(ld_r0 + 4) * ROW_U4 + col_off);
+    q4mhc_cp16(&sh.w[stage][s][ld_r0 + 8][swz0],  w_base + static_cast<size_t>(ld_r0 + 8) * ROW_U4 + col_off);
+    q4mhc_cp16(&sh.w[stage][s][ld_r0 + 12][swz1], w_base + static_cast<size_t>(ld_r0 + 12) * ROW_U4 + col_off);
+    q4mhc_cp_commit();
+  };
+
+  issue_chunk(0, 0);
+
+  const int total_x_u4 = m_cnt * ROW_U4;
+  for (int idx = tid; idx < total_x_u4; idx += 128) {
+    const int lm = idx / ROW_U4;
+    const int c8 = idx - lm * ROW_U4;
+    reinterpret_cast<uint4*>(sX[lm])[c8] =
+        reinterpret_cast<const uint4*>(down_act + static_cast<size_t>(m0 + lm) * K)[c8];
+  }
+
+  float total0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float total1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  const bool valid_b0 = (g < m_cnt);
+  const bool valid_b1 = (M_TILES == 2) && (g + 8 < m_cnt);
+  const uint4* sx_b0 = valid_b0 ? reinterpret_cast<const uint4*>(sX[g]) : nullptr;
+  const uint4* sx_b1 = valid_b1 ? reinterpret_cast<const uint4*>(sX[g + 8]) : nullptr;
+
+  for (int chunk = 0; chunk < NUM_CHUNKS; ++chunk) {
+    const int cur = chunk & 1;
+    const int nxt = cur ^ 1;
+    if (chunk + 1 < NUM_CHUNKS) {
+      issue_chunk(nxt, chunk + 1);
+      q4mhc_cp_wait<1>();
+    } else {
+      q4mhc_cp_wait<0>();
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int cg = 0; cg < 2; ++cg) {
+      const int swz_c = (cg * 4 + t) ^ (g & 7);
+      const uint4 w0 = sh.w[cur][s][g][swz_c];
+      const uint4 w1 = sh.w[cur][s][g + 8][swz_c];
+      const int x_idx = (chunk * 2 + cg) * 4 + t;
+      const uint4 xv0 = valid_b0 ? sx_b0[x_idx] : make_uint4(0, 0, 0, 0);
+      q4mhc_mma_m16n8k16_bf16(total0[0], total0[1], total0[2], total0[3],
+                              w0.x, w1.x, w0.y, w1.y, xv0.x, xv0.y);
+      q4mhc_mma_m16n8k16_bf16(total0[0], total0[1], total0[2], total0[3],
+                              w0.z, w1.z, w0.w, w1.w, xv0.z, xv0.w);
+      if constexpr (M_TILES == 2) {
+        const uint4 xv1 = valid_b1 ? sx_b1[x_idx] : make_uint4(0, 0, 0, 0);
+        q4mhc_mma_m16n8k16_bf16(total1[0], total1[1], total1[2], total1[3],
+                                w0.x, w1.x, w0.y, w1.y, xv1.x, xv1.y);
+        q4mhc_mma_m16n8k16_bf16(total1[0], total1[1], total1[2], total1[3],
+                                w0.z, w1.z, w0.w, w1.w, xv1.z, xv1.w);
+      }
+    }
+    __syncthreads();
+  }
+
+  auto eval_prod = [&](int lm, int lr, float val) -> float {
+    if (lm >= m_cnt) return 0.0f;
+    const nv_bfloat16 sig = q4mhc_bf16_sigmoid(__float2bfloat16(val));
+    const nv_bfloat16 nv = normed[static_cast<size_t>(m0 + lm) * W + w_row0 + lr];
+    return __bfloat162float(__float2bfloat16(__bfloat162float(sig) * __bfloat162float(nv)));
+  };
+  const float p00 = eval_prod(2 * t, g, total0[0]);
+  const float p01 = eval_prod(2 * t + 1, g, total0[1]);
+  const float p02 = eval_prod(2 * t, g + 8, total0[2]);
+  const float p03 = eval_prod(2 * t + 1, g + 8, total0[3]);
+  float p10 = 0.0f, p11 = 0.0f, p12 = 0.0f, p13 = 0.0f;
+  if constexpr (M_TILES == 2) {
+    p10 = eval_prod(8 + 2 * t, g, total1[0]);
+    p11 = eval_prod(8 + 2 * t + 1, g, total1[1]);
+    p12 = eval_prod(8 + 2 * t, g + 8, total1[2]);
+    p13 = eval_prod(8 + 2 * t + 1, g + 8, total1[3]);
+  }
+  __syncthreads();
+
+  sh.prod[s][2 * t][g] = p00;
+  sh.prod[s][2 * t + 1][g] = p01;
+  sh.prod[s][2 * t][g + 8] = p02;
+  sh.prod[s][2 * t + 1][g + 8] = p03;
+  if constexpr (M_TILES == 2) {
+    sh.prod[s][8 + 2 * t][g] = p10;
+    sh.prod[s][8 + 2 * t + 1][g] = p11;
+    sh.prod[s][8 + 2 * t][g + 8] = p12;
+    sh.prod[s][8 + 2 * t + 1][g + 8] = p13;
+  }
+  __syncthreads();
+
+  for (int idx = tid; idx < m_cnt * 16; idx += 128) {
+    const int lm = idx >> 4;
+    const int lr = idx & 15;
+    const float mean_v = 0.25f * (
+        (sh.prod[0][lm][lr] + sh.prod[1][lm][lr]) +
+        (sh.prod[2][lm][lr] + sh.prod[3][lm][lr]));
+    mixed[static_cast<size_t>(m0 + lm) * H + h0 + lr] = __float2bfloat16(mean_v);
+  }
+}
+)cuda"
+R"cuda(
+// ----------------------------------------------------------------------------
+// Kernel 9C: qwen4_hc_down_act_bf16_prefill_cuda (M > 16, single-pass BF16 TC!)
+// - BM=64, BN=RANK (256 or 320), BK=32, 8 warps (256 threads), 2-stage cp.async.
+// - Static SMEM: 40,960 B (R=256) or 49,152 B (R=320) <= 48 KiB (2 CTAs/SM!).
+// - Reads normed ONCE per 64-token M-tile; computes ALL RANK down cols +
+//   optional 4 w_inj rows (INJ_MODE: 0=none, 2=BF16, 3=FP16, 4=FP32) in 1 pass!
+// - Zero-bank-conflict XOR swizzle c ^ ((r >> 1) & 3) + ldmatrix.x4/.x2 + MMA.
+// - Grid: dim3((M + 63) / 64, 1, 1), Block: dim3(256, 1, 1).
+// ----------------------------------------------------------------------------
+template <int W_DIM, int RANK, int INJ_MODE>
+__global__ __launch_bounds__(256, 2) void qwen4_hc_down_act_bf16_prefill_cuda(
+    const nv_bfloat16* __restrict__ normed,
+    const nv_bfloat16* __restrict__ w_down,
+    const void* __restrict__ w_inj,
+    nv_bfloat16* __restrict__ down_act,
+    nv_bfloat16* __restrict__ inject_gate,
+    int M) {
+  constexpr int BM = 64;
+  constexpr int BN = RANK;
+  constexpr int BK = 32;
+  constexpr int K_STEPS = W_DIM / BK;          // 256 (W=8192) or 320 (W=10240)
+  constexpr int X_U4 = W_DIM >> 3;             // 1024 or 1280
+  constexpr int W_LOAD_ITERS = (BN * 4) / 256; // 4 (R=256) or 5 (R=320)
+  constexpr int WARP_N = BN / 8;               // 32 or 40
+  constexpr int J_ITERS = WARP_N / 8;          // 4 or 5
+
+  const int m0 = static_cast<int>(blockIdx.x) * BM;
+  if (m0 >= M) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  struct Stage {
+    alignas(16) uint4 x[BM][4];
+    alignas(16) uint4 w[BN][4];
+  };
+  __shared__ Stage smem[2];
+
+  const uint4* x_u4 = reinterpret_cast<const uint4*>(normed);
+  const uint4* w_u4 = reinterpret_cast<const uint4*>(w_down);
+
+  const int xr = tid >> 2; // 0..63
+  const int xk = tid & 3;  // 0..3
+  const int gm_x = m0 + xr;
+  const bool x_valid = (gm_x < M);
+  const uint4* x_ptr_base = x_u4 + static_cast<size_t>(x_valid ? gm_x : 0) * X_U4 + xk;
+  const int x_swz = xk ^ ((xr >> 1) & 3);
+
+  auto load_stage = [&](int s_idx, int step) {
+    ptx_cp_async16_cg_zfill(&smem[s_idx].x[xr][x_swz], x_ptr_base + step * 4, x_valid);
+#pragma unroll
+    for (int it = 0; it < W_LOAD_ITERS; ++it) {
+      const int idx = it * 256 + tid;
+      const int r = idx >> 2;
+      const int c = idx & 3;
+      ptx_cp_async16_cg(&smem[s_idx].w[r][c ^ ((r >> 1) & 3)],
+                        w_u4 + static_cast<size_t>(r) * X_U4 + step * 4 + c);
+    }
+    ptx_cp_commit();
+  };
+
+  float acc[4][J_ITERS][4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+#pragma unroll
+    for (int j = 0; j < J_ITERS; ++j)
+      acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
+
+  float inj_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  load_stage(0, 0);
+
+  const int ld_a_r = (lane & 7) + ((lane >> 3) & 1) * 8;
+  const int ld_a_c = lane >> 4;
+  const int ld_b4_r = (lane & 7) + (lane >> 4) * 8;
+  const int ld_b4_c = (lane >> 3) & 1;
+  const int ld_b2_r = lane & 7;
+  const int ld_b2_c = (lane >> 3) & 1;
+
+#pragma unroll 1
+  for (int step = 0; step < K_STEPS; ++step) {
+    const int cur = step & 1;
+    const int nxt = cur ^ 1;
+    if (step + 1 < K_STEPS) {
+      load_stage(nxt, step + 1);
+      ptx_cp_wait<1>();
+    } else {
+      ptx_cp_wait<0>();
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int kh = 0; kh < 2; ++kh) {
+      unsigned int a0[4], a1[4], a2[4], a3[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int r = i * 16 + ld_a_r;
+        ptx_ldmatrix_x4(a0[i], a1[i], a2[i], a3[i],
+                        &smem[cur].x[r][(kh * 2 + ld_a_c) ^ ((r >> 1) & 3)]);
+      }
+#pragma unroll
+      for (int jp = 0; jp < (J_ITERS / 2); ++jp) {
+        const int j0 = jp * 2;
+        const int j1 = j0 + 1;
+        const int br = warp * WARP_N + j0 * 8 + ld_b4_r;
+        unsigned int b00, b01, b10, b11;
+        ptx_ldmatrix_x4(b00, b01, b10, b11,
+                        &smem[cur].w[br][(kh * 2 + ld_b4_c) ^ ((br >> 1) & 3)]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          ptx_mma_m16n8k16_bf16(acc[i][j0][0], acc[i][j0][1], acc[i][j0][2], acc[i][j0][3],
+                                a0[i], a1[i], a2[i], a3[i], b00, b01);
+          ptx_mma_m16n8k16_bf16(acc[i][j1][0], acc[i][j1][1], acc[i][j1][2], acc[i][j1][3],
+                                a0[i], a1[i], a2[i], a3[i], b10, b11);
+        }
+      }
+      if constexpr ((J_ITERS & 1) != 0) {
+        constexpr int jt = J_ITERS - 1;
+        const int br = warp * WARP_N + jt * 8 + ld_b2_r;
+        unsigned int b0, b1;
+        ptx_ldmatrix_x2(b0, b1,
+                        &smem[cur].w[br][(kh * 2 + ld_b2_c) ^ ((br >> 1) & 3)]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          ptx_mma_m16n8k16_bf16(acc[i][jt][0], acc[i][jt][1], acc[i][jt][2], acc[i][jt][3],
+                                a0[i], a1[i], a2[i], a3[i], b0, b1);
+        }
+      }
+    }
+
+    if constexpr (INJ_MODE != 0) {
+      if (x_valid) {
+        const uint4 xv = smem[cur].x[xr][x_swz];
+        const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        float xf[8];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const float2 f = __bfloat1622float2(xp[k]);
+          xf[2 * k] = f.x;
+          xf[2 * k + 1] = f.y;
+        }
+        const int x_col_u4 = step * 4 + xk;
+        if constexpr (INJ_MODE == 2) {
+#pragma unroll
+          for (int s = 0; s < 4; ++s) {
+            const uint4 wv = reinterpret_cast<const uint4*>(w_inj)[static_cast<size_t>(s) * X_U4 + x_col_u4];
+            const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+            float d = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+              const float2 f = __bfloat1622float2(wp[k]);
+              d = fmaf(xf[2 * k], f.x, fmaf(xf[2 * k + 1], f.y, d));
+            }
+            inj_acc[s] += d;
+          }
+        } else if constexpr (INJ_MODE == 3) {
+#pragma unroll
+          for (int s = 0; s < 4; ++s) {
+            const uint4 wv = reinterpret_cast<const uint4*>(w_inj)[static_cast<size_t>(s) * X_U4 + x_col_u4];
+            const __half2* wp = reinterpret_cast<const __half2*>(&wv);
+            float d = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+              const float2 f = __half22float2(wp[k]);
+              d = fmaf(xf[2 * k], f.x, fmaf(xf[2 * k + 1], f.y, d));
+            }
+            inj_acc[s] += d;
+          }
+        } else {
+#pragma unroll
+          for (int s = 0; s < 4; ++s) {
+            const float4* wp = reinterpret_cast<const float4*>(w_inj) +
+                (static_cast<size_t>(s) * X_U4 + x_col_u4) * 2;
+            const float4 a = wp[0];
+            const float4 b = wp[1];
+            float d = fmaf(xf[0], a.x, fmaf(xf[1], a.y, fmaf(xf[2], a.z, fmaf(xf[3], a.w, 0.0f))));
+            d = fmaf(xf[4], b.x, fmaf(xf[5], b.y, fmaf(xf[6], b.z, fmaf(xf[7], b.w, d))));
+            inj_acc[s] += d;
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int r0 = m0 + i * 16 + g;
+    const int r1 = r0 + 8;
+#pragma unroll
+    for (int j = 0; j < J_ITERS; ++j) {
+      const int col = warp * WARP_N + j * 8 + 2 * t;
+      if (r0 < M) {
+        const nv_bfloat16 s0 = __float2bfloat16(__bfloat162float(__float2bfloat16(acc[i][j][0])) * 0.25f);
+        const nv_bfloat16 s1 = __float2bfloat16(__bfloat162float(__float2bfloat16(acc[i][j][1])) * 0.25f);
+        *reinterpret_cast<__nv_bfloat162*>(down_act + static_cast<size_t>(r0) * BN + col) =
+            __halves2bfloat162(q4mhc_bf16_silu(s0), q4mhc_bf16_silu(s1));
+      }
+      if (r1 < M) {
+        const nv_bfloat16 s2 = __float2bfloat16(__bfloat162float(__float2bfloat16(acc[i][j][2])) * 0.25f);
+        const nv_bfloat16 s3 = __float2bfloat16(__bfloat162float(__float2bfloat16(acc[i][j][3])) * 0.25f);
+        *reinterpret_cast<__nv_bfloat162*>(down_act + static_cast<size_t>(r1) * BN + col) =
+            __halves2bfloat162(q4mhc_bf16_silu(s2), q4mhc_bf16_silu(s3));
+      }
+    }
+  }
+
+  if constexpr (INJ_MODE != 0) {
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      inj_acc[s] += __shfl_xor_sync(0xffffffffu, inj_acc[s], 1, 4);
+      inj_acc[s] += __shfl_xor_sync(0xffffffffu, inj_acc[s], 2, 4);
+    }
+    if (xk == 0 && x_valid) {
+      nv_bfloat16* dst = inject_gate + static_cast<size_t>(gm_x) * 4;
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const nv_bfloat16 scaled = __float2bfloat16(__bfloat162float(__float2bfloat16(inj_acc[s])) * 0.25f);
+        dst[s] = __float2bfloat16(__bfloat162float(q4mhc_bf16_sigmoid(scaled)) * 2.0f);
+      }
+    }
+  } else {
+    (void)inj_acc;
+  }
+}
+)cuda"
+R"cuda(
+// ----------------------------------------------------------------------------
+// Kernel 10C: qwen4_hc_up_mix_bf16_prefill_cuda (M > 16, fused BF16 TC up-mix!)
+// - BM=64, BH=32 (BN=128 across 4 streams), BK=32, 8 warps (256 threads).
+// - 2-stage cp.async + union SMEM = 24,576 B (24 KB -> 3-4 CTAs/SM!).
+// - Zero [M, W] DRAM intermediate; exact BF16 rounding parity with mma kernel!
+// - Grid: dim3(((M + 63) / 64) * (H / 32), 1, 1), Block: dim3(256, 1, 1).
+// ----------------------------------------------------------------------------
+template <int H, int RANK>
+__global__ __launch_bounds__(256, 3) void qwen4_hc_up_mix_bf16_prefill_cuda(
+    const nv_bfloat16* __restrict__ down_act,
+    const nv_bfloat16* __restrict__ w_up,
+    const nv_bfloat16* __restrict__ normed,
+    nv_bfloat16* __restrict__ mixed,
+    int M) {
+  constexpr int W = 4 * H;
+  constexpr int BM = 64;
+  constexpr int BH = 32;
+  constexpr int BK = 32;
+  constexpr int K_STEPS = RANK / BK;    // 8 (R=256) or 10 (R=320)
+  constexpr int X_U4 = RANK >> 3;       // 32 or 40
+  constexpr int num_h_tiles = H / BH;   // 64 (H=2048) or 80 (H=2560)
+
+  const int num_m_tiles = (M + BM - 1) / BM;
+  const int lin = static_cast<int>(blockIdx.x);
+  constexpr int BAND_M = 8;
+  const int tiles_per_band = BAND_M * num_h_tiles;
+  const int band = lin / tiles_per_band;
+  const int in_band = lin - band * tiles_per_band;
+  const int band_m0 = band * BAND_M;
+  const int band_rows = (num_m_tiles - band_m0 < BAND_M) ? (num_m_tiles - band_m0) : BAND_M;
+  const int h_tile = in_band / band_rows;
+  const int m_tile = band_m0 + (in_band - h_tile * band_rows);
+  if (h_tile >= num_h_tiles || m_tile >= num_m_tiles) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int wm = warp >> 2; // 0..1 (32 M-rows each)
+  const int st = warp & 3;  // 0..3 (stream 0..3)
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  const int m0 = m_tile * BM;
+  const int h0 = h_tile * BH;
+
+  struct Stage {
+    alignas(16) uint4 x[BM][4];   // 4,096 B
+    alignas(16) uint4 w[128][4];  // 8,192 B
+  };
+  union SmemU {
+    Stage st[2];                  // 24,576 B (24 KB)
+    float red[2][4][16][BH + 1];  // 16,896 B (stride 33 -> 0 read bank conflicts)
+  };
+  __shared__ SmemU smem_u;
+
+  const uint4* x_u4 = reinterpret_cast<const uint4*>(down_act);
+  const uint4* w_u4 = reinterpret_cast<const uint4*>(w_up);
+
+  const int xr = tid >> 2; // 0..63
+  const int xk = tid & 3;  // 0..3
+  const int gm_x = m0 + xr;
+  const bool x_valid = (gm_x < M);
+  const uint4* x_ptr_base = x_u4 + static_cast<size_t>(x_valid ? gm_x : 0) * X_U4 + xk;
+  const int x_swz = xk ^ ((xr >> 1) & 3);
+
+  auto load_stage = [&](int s_idx, int step) {
+    ptx_cp_async16_cg_zfill(&smem_u.st[s_idx].x[xr][x_swz], x_ptr_base + step * 4, x_valid);
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int idx = it * 256 + tid;
+      const int r = idx >> 2; // 0..127
+      const int c = idx & 3;  // 0..3
+      const int row_g = (r >> 5) * H + h0 + (r & 31);
+      ptx_cp_async16_cg(&smem_u.st[s_idx].w[r][c ^ ((r >> 1) & 3)],
+                        w_u4 + static_cast<size_t>(row_g) * X_U4 + step * 4 + c);
+    }
+    ptx_cp_commit();
+  };
+
+  float acc[2][4][4];
+#pragma unroll
+  for (int i = 0; i < 2; ++i)
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
+
+  load_stage(0, 0);
+
+  const int ld_a_r = wm * 32 + (lane & 7) + ((lane >> 3) & 1) * 8;
+  const int ld_a_c = lane >> 4;
+  const int ld_b4_r = (lane & 7) + (lane >> 4) * 8;
+  const int ld_b4_c = (lane >> 3) & 1;
+
+#pragma unroll 1
+  for (int step = 0; step < K_STEPS; ++step) {
+    const int cur = step & 1;
+    const int nxt = cur ^ 1;
+    if (step + 1 < K_STEPS) {
+      load_stage(nxt, step + 1);
+      ptx_cp_wait<1>();
+    } else {
+      ptx_cp_wait<0>();
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int kh = 0; kh < 2; ++kh) {
+      unsigned int a0[2], a1[2], a2[2], a3[2];
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const int r = ld_a_r + i * 16;
+        ptx_ldmatrix_x4(a0[i], a1[i], a2[i], a3[i],
+                        &smem_u.st[cur].x[r][(kh * 2 + ld_a_c) ^ ((r >> 1) & 3)]);
+      }
+#pragma unroll
+      for (int jp = 0; jp < 2; ++jp) {
+        const int j0 = jp * 2;
+        const int j1 = j0 + 1;
+        const int br = st * 32 + jp * 16 + ld_b4_r;
+        unsigned int b00, b01, b10, b11;
+        ptx_ldmatrix_x4(b00, b01, b10, b11,
+                        &smem_u.st[cur].w[br][(kh * 2 + ld_b4_c) ^ ((br >> 1) & 3)]);
+        ptx_mma_m16n8k16_bf16(acc[0][j0][0], acc[0][j0][1], acc[0][j0][2], acc[0][j0][3],
+                              a0[0], a1[0], a2[0], a3[0], b00, b01);
+        ptx_mma_m16n8k16_bf16(acc[1][j0][0], acc[1][j0][1], acc[1][j0][2], acc[1][j0][3],
+                              a0[1], a1[1], a2[1], a3[1], b00, b01);
+        ptx_mma_m16n8k16_bf16(acc[0][j1][0], acc[0][j1][1], acc[0][j1][2], acc[0][j1][3],
+                              a0[0], a1[0], a2[0], a3[0], b10, b11);
+        ptx_mma_m16n8k16_bf16(acc[1][j1][0], acc[1][j1][1], acc[1][j1][2], acc[1][j1][3],
+                              a0[1], a1[1], a2[1], a3[1], b10, b11);
+      }
+    }
+    __syncthreads();
+  }
+
+  auto eval_prod2 = [&](int r, size_t n_off, float a0, float a1, float& p0, float& p1) {
+    if (r < M) {
+      const __nv_bfloat162 nv = *reinterpret_cast<const __nv_bfloat162*>(
+          normed + static_cast<size_t>(r) * W + n_off);
+      const float2 nf = __bfloat1622float2(nv);
+      const nv_bfloat16 s0 = q4mhc_bf16_sigmoid(__float2bfloat16(a0));
+      const nv_bfloat16 s1 = q4mhc_bf16_sigmoid(__float2bfloat16(a1));
+      p0 = __bfloat162float(__float2bfloat16(__bfloat162float(s0) * nf.x));
+      p1 = __bfloat162float(__float2bfloat16(__bfloat162float(s1) * nf.y));
+    } else {
+      p0 = 0.0f;
+      p1 = 0.0f;
+    }
+  };
+
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int r0 = m0 + wm * 32 + i * 16 + g;
+    const int r1 = r0 + 8;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int col = j * 8 + 2 * t;
+      const size_t n_off = static_cast<size_t>(st) * H + h0 + col;
+      float v00, v01, v10, v11;
+      eval_prod2(r0, n_off, acc[i][j][0], acc[i][j][1], v00, v01);
+      eval_prod2(r1, n_off, acc[i][j][2], acc[i][j][3], v10, v11);
+      smem_u.red[wm][st][g][col] = v00;
+      smem_u.red[wm][st][g][col + 1] = v01;
+      smem_u.red[wm][st][g + 8][col] = v10;
+      smem_u.red[wm][st][g + 8][col + 1] = v11;
+    }
+    __syncthreads();
+    if (st < 2) {
+      const int r_in = st * 8 + (lane >> 2);
+      const int q4 = lane & 3;
+      const int gm = m0 + wm * 32 + i * 16 + r_in;
+      if (gm < M) {
+        const int c0 = q4 * 8;
+        uint4 out_v;
+        __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&out_v);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const float m0v = 0.25f * ((smem_u.red[wm][0][r_in][c0 + 2 * k] + smem_u.red[wm][1][r_in][c0 + 2 * k]) +
+                                     (smem_u.red[wm][2][r_in][c0 + 2 * k] + smem_u.red[wm][3][r_in][c0 + 2 * k]));
+          const float m1v = 0.25f * ((smem_u.red[wm][0][r_in][c0 + 2 * k + 1] + smem_u.red[wm][1][r_in][c0 + 2 * k + 1]) +
+                                     (smem_u.red[wm][2][r_in][c0 + 2 * k + 1] + smem_u.red[wm][3][r_in][c0 + 2 * k + 1]));
+          op[k] = __floats2bfloat162_rn(m0v, m1v);
+        }
+        reinterpret_cast<uint4*>(mixed + static_cast<size_t>(gm) * H + h0)[q4] = out_v;
+      }
+    }
+    if (i == 0) __syncthreads();
+  }
 }
 )cuda"

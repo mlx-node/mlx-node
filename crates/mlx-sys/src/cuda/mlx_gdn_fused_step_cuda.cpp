@@ -4,12 +4,24 @@
 #include "mlx_cuda_ops.h"
 #include "mlx/primitives.h"
 
+#include <algorithm>
+#include <climits>
+#include <cstdint>
+#include <cstdlib>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
 
 namespace mlx::core {
 namespace {
+
+inline bool gdn_wy_mma_disabled() {
+  static const bool disabled = []() {
+    const char* env = std::getenv("MLX_GDN_CUDA_WY_DISABLE");
+    return env && env[0] == '1';
+  }();
+  return disabled;
+}
 
 inline int gdn_device_sm_count(int cuda_dev) {
   static std::mutex mu;
@@ -40,6 +52,154 @@ inline void gdn_set_smem_carveout(CUfunction fn, int carveout_pct) {
   cuFuncSetAttribute(
       fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, carveout_pct);
   configured[fn] = carveout_pct;
+}
+
+constexpr size_t kGdnFlaIdleResidentBytes = 32ULL << 20;
+
+inline array gdn_alloc_persistent(
+    Shape shape, Dtype dtype, cu::CommandEncoder& encoder) {
+  array a(std::move(shape), dtype, nullptr, {});
+  a.set_data(cu::malloc_async(a.nbytes(), encoder));
+  return a;
+}
+
+// Persistent per-(device, stream) workspace for the 3-stage BT=64 FLA GDN
+// prefill pipeline. OOM-safe staged reallocation + generation-gated idle
+// release when total bytes exceed 32 MiB (keeps small workspaces resident
+// for CUDA Graph pointer stability with zero per-layer cudaMallocAsync).
+struct GdnFlaWorkspace {
+  std::mutex mu;
+  uint64_t use_gen = 0;
+
+  size_t cap_bhw = 0;
+  size_t cap_bhc = 0;
+  std::optional<array> w_buf;          // [cap_bhw, 128] float16
+  std::optional<array> w_scale;        // [cap_bhw]      float32
+  std::optional<array> u_buf;          // [cap_bhw, 128] float16
+  std::optional<array> u_scale;        // [cap_bhw, 4]   float32
+  std::optional<array> o_inter_buf;    // [cap_bhw, 128] float16
+  std::optional<array> o_inter_scale;  // [cap_bhw, 4]   float32
+  std::optional<array> g_cum;          // [cap_bhw]      float32
+  std::optional<array> log_g;          // [cap_bhw]      float32
+  std::optional<array> chunk_zmask;    // [cap_bhc]      uint64
+  std::optional<array> chunk_flags;    // [cap_bhc]      uint8
+  std::optional<array> chunk_k_scale;  // [cap_bhc]      float32
+
+  static size_t opt_bytes(const std::optional<array>& a) {
+    return a ? a->nbytes() : 0;
+  }
+
+  size_t total_bytes_locked() const {
+    return opt_bytes(w_buf) + opt_bytes(w_scale) + opt_bytes(u_buf) +
+        opt_bytes(u_scale) + opt_bytes(o_inter_buf) +
+        opt_bytes(o_inter_scale) + opt_bytes(g_cum) + opt_bytes(log_g) +
+        opt_bytes(chunk_zmask) + opt_bytes(chunk_flags) +
+        opt_bytes(chunk_k_scale);
+  }
+
+  void reset_locked() {
+    w_buf.reset();
+    w_scale.reset();
+    u_buf.reset();
+    u_scale.reset();
+    o_inter_buf.reset();
+    o_inter_scale.reset();
+    g_cum.reset();
+    log_g.reset();
+    chunk_zmask.reset();
+    chunk_flags.reset();
+    chunk_k_scale.reset();
+    cap_bhw = 0;
+    cap_bhc = 0;
+  }
+
+  static void retire(std::optional<array>& opt, cu::CommandEncoder& encoder) {
+    if (opt) {
+      encoder.add_temporary(std::move(*opt));
+      opt.reset();
+    }
+  }
+
+  static size_t bucket_size(size_t need, size_t min_sz, size_t step) {
+    if (need <= min_sz) return min_sz;
+    return ((need + step - 1) / step) * step;
+  }
+
+  void ensure_locked(size_t need_bhw, size_t need_bhc, cu::CommandEncoder& encoder) {
+    const bool alloc_bhw = !w_buf || need_bhw > cap_bhw;
+    const bool alloc_bhc = !chunk_zmask || need_bhc > cap_bhc;
+    if (!alloc_bhw && !alloc_bhc) {
+      return;
+    }
+
+    size_t new_bhw = cap_bhw;
+    size_t new_bhc = cap_bhc;
+    std::optional<array> n_wb, n_ws, n_ub, n_us, n_ob, n_os, n_gc, n_lg;
+    std::optional<array> n_zm, n_fl, n_ks;
+
+    if (alloc_bhw) {
+      new_bhw = std::min(
+          static_cast<size_t>(INT32_MAX),
+          bucket_size(std::max(need_bhw, cap_bhw), 16384, 16384));
+      const int nb = static_cast<int>(new_bhw);
+      n_wb.emplace(gdn_alloc_persistent({nb, 128}, float16, encoder));
+      n_ws.emplace(gdn_alloc_persistent({nb}, float32, encoder));
+      n_ub.emplace(gdn_alloc_persistent({nb, 128}, float16, encoder));
+      n_us.emplace(gdn_alloc_persistent({nb, 4}, float32, encoder));
+      n_ob.emplace(gdn_alloc_persistent({nb, 128}, float16, encoder));
+      n_os.emplace(gdn_alloc_persistent({nb, 4}, float32, encoder));
+      n_gc.emplace(gdn_alloc_persistent({nb}, float32, encoder));
+      n_lg.emplace(gdn_alloc_persistent({nb}, float32, encoder));
+    }
+    if (alloc_bhc) {
+      new_bhc = std::min(
+          static_cast<size_t>(INT32_MAX),
+          bucket_size(std::max(need_bhc, cap_bhc), 256, 256));
+      const int nc = static_cast<int>(new_bhc);
+      n_zm.emplace(gdn_alloc_persistent({nc}, uint64, encoder));
+      n_fl.emplace(gdn_alloc_persistent({nc}, uint8, encoder));
+      n_ks.emplace(gdn_alloc_persistent({nc}, float32, encoder));
+    }
+
+    if (alloc_bhw) {
+      retire(w_buf, encoder);
+      retire(w_scale, encoder);
+      retire(u_buf, encoder);
+      retire(u_scale, encoder);
+      retire(o_inter_buf, encoder);
+      retire(o_inter_scale, encoder);
+      retire(g_cum, encoder);
+      retire(log_g, encoder);
+      w_buf = std::move(n_wb);
+      w_scale = std::move(n_ws);
+      u_buf = std::move(n_ub);
+      u_scale = std::move(n_us);
+      o_inter_buf = std::move(n_ob);
+      o_inter_scale = std::move(n_os);
+      g_cum = std::move(n_gc);
+      log_g = std::move(n_lg);
+      cap_bhw = new_bhw;
+    }
+    if (alloc_bhc) {
+      retire(chunk_zmask, encoder);
+      retire(chunk_flags, encoder);
+      retire(chunk_k_scale, encoder);
+      chunk_zmask = std::move(n_zm);
+      chunk_flags = std::move(n_fl);
+      chunk_k_scale = std::move(n_ks);
+      cap_bhc = new_bhc;
+    }
+  }
+};
+
+GdnFlaWorkspace& get_gdn_fla_workspace(int dev, int stream_idx) {
+  static std::mutex mu;
+  static auto* map = new std::unordered_map<uint64_t, GdnFlaWorkspace>();
+  const uint64_t key =
+      (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
+      static_cast<uint32_t>(stream_idx);
+  std::lock_guard<std::mutex> lk(mu);
+  return map->try_emplace(key).first->second;
 }
 
 static const char gdn_fused_step_source[] =
@@ -470,11 +630,254 @@ public:
       w_owned = std::move(w);
     }
 
+    const int num_chunks = (W + 63) / 64;
+    const size_t bhw =
+        static_cast<size_t>(B) * static_cast<size_t>(hv) * static_cast<size_t>(W);
+    const size_t bhc = static_cast<size_t>(B) * static_cast<size_t>(hv) *
+        static_cast<size_t>(num_chunks);
+    const bool use_fla64 =
+        (W >= 64) &&
+        (encoder.device().compute_capability_major() >= 8) &&
+        (num_chunks <= 65535) && (hv <= 65535) && (B <= 65535) &&
+        (!has_capture || (capture_step_ % 64 == 0)) &&
+        (bhw <= static_cast<size_t>(INT32_MAX)) &&
+        (bhc <= static_cast<size_t>(INT32_MAX)) &&
+        !gdn_wy_mma_disabled();
+    const bool beta_is_bf16 = (beta.dtype() == bfloat16);
+
+    if (use_fla64) {
+      auto& dev = encoder.device();
+      auto& ws = get_gdn_fla_workspace(dev.cuda_device(), stream().index);
+      uint64_t my_gen = 0;
+      size_t ws_bytes = 0;
+      std::optional<array> wb_ref, ws_ref, ub_ref, us_ref, ob_ref, os_ref;
+      std::optional<array> gc_ref, lg_ref, zm_ref, fl_ref, ks_ref;
+      {
+        std::lock_guard<std::mutex> lk(ws.mu);
+        ws.ensure_locked(bhw, bhc, encoder);
+        my_gen = ++ws.use_gen;
+        ws_bytes = ws.total_bytes_locked();
+        wb_ref = ws.w_buf;
+        ws_ref = ws.w_scale;
+        ub_ref = ws.u_buf;
+        us_ref = ws.u_scale;
+        ob_ref = ws.o_inter_buf;
+        os_ref = ws.o_inter_scale;
+        gc_ref = ws.g_cum;
+        lg_ref = ws.log_g;
+        zm_ref = ws.chunk_zmask;
+        fl_ref = ws.chunk_flags;
+        ks_ref = ws.chunk_k_scale;
+      }
+      if (ws_bytes > kGdnFlaIdleResidentBytes) {
+        encoder.add_completed_handler([&ws, my_gen]() {
+          std::lock_guard<std::mutex> lk(ws.mu);
+          if (ws.use_gen == my_gen &&
+              ws.total_bytes_locked() > kGdnFlaIdleResidentBytes) {
+            ws.reset_locked();
+          }
+        });
+      }
+
+      const array& w_buf = *wb_ref;
+      const array& w_scale = *ws_ref;
+      const array& u_buf = *ub_ref;
+      const array& u_scale = *us_ref;
+      const array& o_inter_buf = *ob_ref;
+      const array& o_inter_scale = *os_ref;
+      const array& g_cum = *gc_ref;
+      const array& log_g = *lg_ref;
+      const array& chunk_zmask = *zm_ref;
+      const array& chunk_flags = *fl_ref;
+      const array& chunk_k_scale = *ks_ref;
+
+      // Stage 1: Parallel BT=64 WY prep (K@K^T, (I+A)^-1, W, U, decay metadata)
+      {
+        encoder.set_input_array(k);
+        encoder.set_input_array(v);
+        encoder.set_input_array(g);
+        encoder.set_input_array(beta);
+        encoder.set_output_array(w_buf);
+        encoder.set_output_array(w_scale);
+        encoder.set_output_array(u_buf);
+        encoder.set_output_array(u_scale);
+        encoder.set_output_array(g_cum);
+        encoder.set_output_array(log_g);
+        encoder.set_output_array(chunk_zmask);
+        encoder.set_output_array(chunk_flags);
+        encoder.set_output_array(chunk_k_scale);
+
+        const char* s1_entry = beta_is_bf16
+            ? "mlx_gdn_fla_prep_wu_cuda_kernel<true>"
+            : "mlx_gdn_fla_prep_wu_cuda_kernel<false>";
+        auto k1 = cu::jit_kernel(dev, gdn_prefill_chain_source, s1_entry);
+        gdn_set_smem_carveout(k1, 100);
+        cu::KernelArgs args;
+        args.append(k);
+        args.append(v);
+        args.append(g);
+        args.append(beta);
+        args.append(w_buf);
+        args.append(w_scale);
+        args.append(u_buf);
+        args.append(u_scale);
+        args.append(g_cum);
+        args.append(log_g);
+        args.append(chunk_zmask);
+        args.append(chunk_flags);
+        args.append(chunk_k_scale);
+        args.append<int32_t>(W);
+        args.append<int32_t>(hk);
+        args.append<int32_t>(hv);
+        args.append<int32_t>(tiled_heads_);
+        args.append<int32_t>(num_chunks);
+        encoder.add_kernel_node_raw(
+            k1,
+            dim3(static_cast<uint32_t>(num_chunks), static_cast<uint32_t>(hv),
+                 static_cast<uint32_t>(B)),
+            dim3(32, 8, 1), {}, 0, args.args());
+      }
+
+      // Stage 2: BT=64 sequential state scan (4 CTAs/head, 3 CTAs/SM -> 1 wave)
+      {
+        encoder.set_input_array(q);
+        encoder.set_input_array(k);
+        encoder.set_input_array(state);
+        encoder.set_input_array(w_buf);
+        encoder.set_input_array(w_scale);
+        encoder.set_input_array(u_buf);
+        encoder.set_input_array(u_scale);
+        encoder.set_input_array(g_cum);
+        encoder.set_input_array(log_g);
+        encoder.set_input_array(chunk_zmask);
+        encoder.set_input_array(chunk_flags);
+        encoder.set_input_array(chunk_k_scale);
+        encoder.set_output_array(u_buf);
+        encoder.set_output_array(u_scale);
+        encoder.set_output_array(o_inter_buf);
+        encoder.set_output_array(o_inter_scale);
+        encoder.set_output_array(state_out);
+        if (has_capture) {
+          encoder.set_output_array(outputs[2]);
+        }
+
+        const char* s2_entry = has_capture
+            ? "mlx_gdn_fla_state_scan_cuda_kernel<true>"
+            : "mlx_gdn_fla_state_scan_cuda_kernel<false>";
+        auto k2 = cu::jit_kernel(dev, gdn_prefill_chain_source, s2_entry);
+        gdn_set_smem_carveout(k2, 100);
+        cu::KernelArgs args;
+        args.append(q);
+        args.append(k);
+        args.append(state);
+        args.append(w_buf);
+        args.append(w_scale);
+        args.append(u_buf);
+        args.append(u_scale);
+        args.append(o_inter_buf);
+        args.append(o_inter_scale);
+        args.append(g_cum);
+        args.append(log_g);
+        args.append(chunk_zmask);
+        args.append(chunk_flags);
+        args.append(chunk_k_scale);
+        args.append(state_out);
+        args.append<int32_t>(W);
+        args.append<int32_t>(hk);
+        args.append<int32_t>(hv);
+        args.append<int32_t>(tiled_heads_);
+        args.append<int32_t>(num_chunks);
+        args.append<int32_t>(capture_step_);
+        if (has_capture) {
+          args.append(outputs[2]);
+        } else {
+          args.append<CUdeviceptr>(0);
+        }
+        encoder.add_kernel_node_raw(
+            k2,
+            dim3(4u, static_cast<uint32_t>(hv), static_cast<uint32_t>(B)),
+            dim3(32, 8, 1), {}, 0, args.args());
+      }
+
+      // Stage 3: Parallel BT=64 intra-chunk output + fused RMSNormGated
+      {
+        encoder.set_input_array(q);
+        encoder.set_input_array(k);
+        encoder.set_input_array(u_buf);
+        encoder.set_input_array(u_scale);
+        encoder.set_input_array(o_inter_buf);
+        encoder.set_input_array(o_inter_scale);
+        encoder.set_input_array(g_cum);
+        encoder.set_input_array(log_g);
+        encoder.set_input_array(chunk_zmask);
+        encoder.set_input_array(chunk_flags);
+        if (fuse_gated_norm_) {
+          encoder.set_input_array(z_owned);
+          encoder.set_input_array(w_owned);
+        }
+        encoder.set_output_array(y_out);
+        // Workspace CUDA Graph dependency barriers so subsequent layers wait
+        // until Stage 3 finishes reading all shared workspace buffers.
+        encoder.set_output_array(w_buf);
+        encoder.set_output_array(w_scale);
+        encoder.set_output_array(u_buf);
+        encoder.set_output_array(u_scale);
+        encoder.set_output_array(o_inter_buf);
+        encoder.set_output_array(o_inter_scale);
+        encoder.set_output_array(g_cum);
+        encoder.set_output_array(log_g);
+        encoder.set_output_array(chunk_zmask);
+        encoder.set_output_array(chunk_flags);
+        encoder.set_output_array(chunk_k_scale);
+
+        const char* s3_entry = !fuse_gated_norm_
+            ? "mlx_gdn_fla_intra_out_cuda_kernel<false,false>"
+            : (sigmoid_gate_
+                   ? "mlx_gdn_fla_intra_out_cuda_kernel<true,true>"
+                   : "mlx_gdn_fla_intra_out_cuda_kernel<true,false>");
+        auto k3 = cu::jit_kernel(dev, gdn_prefill_chain_source, s3_entry);
+        gdn_set_smem_carveout(k3, 100);
+        cu::KernelArgs args;
+        args.append(q);
+        args.append(k);
+        args.append(u_buf);
+        args.append(u_scale);
+        args.append(o_inter_buf);
+        args.append(o_inter_scale);
+        args.append(g_cum);
+        args.append(log_g);
+        args.append(chunk_zmask);
+        args.append(chunk_flags);
+        if (fuse_gated_norm_) {
+          args.append(z_owned);
+          args.append(w_owned);
+        } else {
+          args.append<CUdeviceptr>(0);
+          args.append<CUdeviceptr>(0);
+        }
+        args.append(y_out);
+        args.append<int32_t>(W);
+        args.append<int32_t>(hk);
+        args.append<int32_t>(hv);
+        args.append<int32_t>(tiled_heads_);
+        args.append<int32_t>(num_chunks);
+        args.append<int64_t>(z_stride_b);
+        args.append<int64_t>(z_stride_t);
+        args.append<float>(eps_);
+        args.append<int32_t>(w_is_f32);
+        encoder.add_kernel_node_raw(
+            k3,
+            dim3(static_cast<uint32_t>(num_chunks), static_cast<uint32_t>(hv),
+                 static_cast<uint32_t>(B)),
+            dim3(32, 8, 1), {}, 0, args.args());
+      }
+      return;
+    }
+
     const int sm_count = gdn_device_sm_count(encoder.device().cuda_device());
     const bool use_split64 =
         (W >= 64) && (sm_count > 0) &&
         (static_cast<int64_t>(hv) * static_cast<int64_t>(B) < sm_count);
-    const bool beta_is_bf16 = (beta.dtype() == bfloat16);
 
     if (use_split64) {
       array y_tmp(0.0f);
@@ -485,7 +888,7 @@ public:
       }
       const array& y_rec = fuse_gated_norm_ ? y_tmp : y_out;
 
-      // 1. 64-row split GDN recurrence (2 CTAs per head -> 2x SM occupancy)
+      // 1. 64-row split scalar GDN recurrence fallback (2 CTAs/head)
       {
         encoder.set_input_array(q);
         encoder.set_input_array(k);
@@ -505,9 +908,9 @@ public:
             {"mlx_gdn_prefill_chain_split64_cuda_kernel<true,false>",
              "mlx_gdn_prefill_chain_split64_cuda_kernel<true,true>"},
         };
-        const char* split_entry = kSplitEntries[beta_is_bf16][has_capture];
+        const char* rec_entry = kSplitEntries[beta_is_bf16][has_capture];
         auto kernel = cu::jit_kernel(
-            encoder.device(), gdn_prefill_chain_source, split_entry);
+            encoder.device(), gdn_prefill_chain_source, rec_entry);
         gdn_set_smem_carveout(kernel, 100);
         cu::KernelArgs args;
         args.append(q);

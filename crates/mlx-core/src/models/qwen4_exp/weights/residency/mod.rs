@@ -52,7 +52,34 @@ pub(super) fn is_ssm_beta_alpha_bf16_candidate(name: &str, tensor: &Tensor) -> b
 }
 
 pub(super) fn is_ple_conv_weight(name: &str) -> bool {
-    name.ends_with(".ple_conv1d.weight")
+    name.ends_with(".ple_conv1d.weight") || name.ends_with(".ple.conv1d.weight")
+}
+
+pub(super) fn is_linear_attn_conv_weight(name: &str) -> bool {
+    name.ends_with(".linear_attn.conv1d.weight") || name.ends_with(".ssm_conv1d.weight")
+}
+
+pub(super) fn is_conv1d_weight(name: &str) -> bool {
+    is_ple_conv_weight(name) || is_linear_attn_conv_weight(name)
+}
+
+/// Whether a dense F16/BF16 depthwise conv1d weight is promoted once to FP32 at
+/// resident bank prepare time (always for PLE conv1d; on CUDA also for GDN
+/// `linear_attn.conv1d.weight` / `ssm_conv1d.weight` so `gdn_prepare` never
+/// re-casts BF16 -> FP32 on every token).
+pub(super) fn promotes_conv_to_f32(name: &str, encoding: &Encoding) -> bool {
+    let is_f16_or_bf16 = matches!(
+        encoding,
+        Encoding::Gguf(GgufTensorType::F16 | GgufTensorType::BF16)
+    ) || matches!(
+        encoding,
+        Encoding::Safe(dt) if matches!(dt.as_str(), "F16" | "BF16")
+    );
+    if !is_f16_or_bf16 {
+        return false;
+    }
+    is_ple_conv_weight(name)
+        || (is_linear_attn_conv_weight(name) && crate::accelerator::cuda_ops_available())
 }
 
 fn is_hot(name: &str) -> bool {
@@ -66,7 +93,8 @@ fn is_hot(name: &str) -> bool {
 
 fn is_fixed_projection(name: &str, tensor: &Tensor) -> bool {
     is_hot(name)
-        && tensor.shape.len() <= 2
+        && (tensor.shape.len() <= 2
+            || (tensor.shape.len() == 3 && tensor.shape[1] == 1 && is_conv1d_weight(name)))
         && !name.contains(".experts.")
         && !name.contains("_exps.")
 }
@@ -179,13 +207,9 @@ impl Tensor {
                 .checked_mul(2)
                 .ok_or_else(|| err("Resident compute weight size overflow"));
         }
-        // F16/BF16 `ple_conv1d` is promoted once to F32 at bank prepare time.
-        if is_ple_conv_weight(name)
-            && matches!(
-                self.encoding,
-                Encoding::Gguf(GgufTensorType::F16 | GgufTensorType::BF16)
-            )
-        {
+        // F16/BF16 `ple_conv1d` / `ple.conv1d` (and CUDA `linear_attn.conv1d` /
+        // `ssm_conv1d`) are promoted once to F32 at bank prepare time.
+        if promotes_conv_to_f32(name, &self.encoding) {
             let n = self
                 .shape
                 .iter()
@@ -214,6 +238,7 @@ impl Tensor {
         // Includes symmetric affine minima reconstructed by the importer.
         let (num, den) = match self.encoding {
             Encoding::Safe(_) => return Ok(self.bytes),
+            Encoding::SafeFp8E4M3(_) => return Ok(self.bytes.saturating_mul(2)),
             Encoding::Gguf(t) => match t {
                 GgufTensorType::F32 => (4, 1),
                 GgufTensorType::F16 | GgufTensorType::BF16 => (2, 1),
@@ -559,23 +584,62 @@ impl Store {
 
     pub(super) fn is_fixed_projection(&self, name: &str, tensor: &Tensor) -> bool {
         self.is_hot(name)
-            && tensor.shape.len() <= 2
+            && (tensor.shape.len() <= 2
+                || (tensor.shape.len() == 3 && tensor.shape[1] == 1 && is_conv1d_weight(name)))
             && !name.contains(".experts.")
             && !name.contains("_exps.")
     }
 
     pub(in super::super) fn hot_bytes(&self) -> Result<u64> {
-        self.tensors
+        let tensor_bytes = self
+            .tensors
             .iter()
             .filter(|(name, _)| self.is_hot(name))
             .try_fold(0u64, |n, (name, t)| {
                 n.checked_add(t.bank_bytes(name)?)
                     .ok_or_else(|| err("Hot weight inventory overflow"))
-            })
+            })?;
+        tensor_bytes
+            .checked_add(self.nvfp4_expert_bytes())
+            .ok_or_else(|| err("Hot weight inventory overflow"))
     }
 
     pub(in super::super) fn resident_bank(&self, name: &str) -> Option<Arc<Weight>> {
         self.banks.get(name).cloned()
+    }
+
+    /// Return a cached zero-copy `[rows, K]` row-slice view of a resident dense
+    /// 2-D bank `name` starting at `start`, evaluated once so repeated narrow
+    /// projections (e.g. safetensors `index_qk_proj` K-only `[512..640]` when
+    /// `!need_indexer_q`) emit zero per-token `Slice` nodes and zero extra VRAM.
+    pub(in super::super) fn resident_dense_row_slice(
+        &mut self,
+        name: &str,
+        start: usize,
+        rows: usize,
+    ) -> Result<Option<Arc<Weight>>> {
+        let key = (name.to_owned(), format!("slice:{start}:{rows}"));
+        if let Some(cached) = self.paired_banks.get(&key) {
+            return Ok(Some(cached.clone()));
+        }
+        let Some(bank) = self.banks.get(name).cloned() else {
+            return Ok(None);
+        };
+        if bank.scales.is_some() || bank.values.ndim()? != 2 {
+            return Ok(None);
+        }
+        let total = bank.values.shape_at(0)? as usize;
+        if rows == 0 || start.checked_add(rows).is_none_or(|end| end > total) {
+            return Ok(None);
+        }
+        let sliced = Arc::new(bank.slice_rows(start, rows)?);
+        let arrays: Vec<&MxArray> = [Some(&sliced.values), sliced.dense_bf16.as_ref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        MxArray::eval_arrays_with_context(&arrays, "Qwen4 resident row slice")?;
+        self.paired_banks.insert(key, sliced.clone());
+        Ok(Some(sliced))
     }
 
     pub(in super::super) fn resident_qlinear(
@@ -687,7 +751,7 @@ impl Store {
         // but the row cache the store plan holds.
         let cap = if self.plan.direct {
             self.cache_limit
-                .saturating_sub(self.slot_bytes)
+                .saturating_sub(self.slot_bytes.max(self.plan.direct_bytes))
                 .saturating_sub(self.store_plan.map_or(0, |store| store.row_cache_bytes))
         } else {
             self.cache_limit / 4
@@ -844,6 +908,13 @@ impl Store {
         {
             return self.prepare_banks_cuda_gguf(names, admit);
         }
+        #[cfg(not(target_os = "macos"))]
+        if !self.gguf
+            && super::super::cuda_qwen4_fast_enabled()
+            && crate::accelerator::cuda_ops_available()
+        {
+            return self.prepare_banks_cuda_fallback(names, admit);
+        }
         for name in names {
             let d = self.descriptor(&name)?.clone();
             // Both imported chunks and the concatenated bank coexist until
@@ -896,7 +967,7 @@ impl Store {
                     q8_symmetric_128: false,
                     qlinear: None,
                 };
-            } else if is_ple_conv_weight(&name)
+            } else if promotes_conv_to_f32(&name, &d.encoding)
                 && bank.scales.is_none()
                 && bank.values.dtype()? != DType::Float32
             {
@@ -996,6 +1067,7 @@ impl Store {
             .store(self.bank_bytes, Ordering::Relaxed);
         self.peak_cache_bytes = self.peak_cache_bytes.max(self.cache_bytes);
         self.dense_cache.remove(&name);
+        self.paired_banks.retain(|(k, _), _| k != &name);
         self.banks.insert(name, Arc::new(bank));
         Ok(())
     }
@@ -1067,11 +1139,7 @@ impl Store {
                 self.is_fixed_projection(&name, &d) && d.dense_projection_cache_bytes(&name)? != 0;
             if ((is_hc_inject_weight(&name) || is_ssm_beta_alpha_bf16_candidate(&name, &d))
                 && d.is_gguf_quantized())
-                || (is_ple_conv_weight(&name)
-                    && matches!(
-                        d.encoding,
-                        Encoding::Gguf(GgufTensorType::F16 | GgufTensorType::BF16)
-                    ))
+                || promotes_conv_to_f32(&name, &d.encoding)
             {
                 fallback_names.push(name);
                 continue;
@@ -1082,6 +1150,7 @@ impl Store {
                     let gpu_kind = match ty {
                         GgufTensorType::Q8_0 => Some(GpuRepackKind::Q8_0Bias),
                         GgufTensorType::Q5_1 => Some(GpuRepackKind::Q5_1),
+                        GgufTensorType::NVFP4 => Some(GpuRepackKind::Nvfp4),
                         _ if ty.k_quant_format().is_some() => gpu_kind_for(ty),
                         _ => None,
                     };
@@ -1435,6 +1504,8 @@ impl Store {
                             format.bits() as i32,
                             format.mlx_mode(),
                         )
+                    } else if ty == GgufTensorType::NVFP4 {
+                        (16, 4, "nvfp4")
                     } else {
                         (32, if ty == GgufTensorType::Q5_1 { 5 } else { 8 }, "affine")
                     };
@@ -1659,7 +1730,7 @@ impl Store {
                     q8_symmetric_128: false,
                     qlinear: None,
                 };
-            } else if is_ple_conv_weight(&name)
+            } else if promotes_conv_to_f32(&name, &d.encoding)
                 && bank.scales.is_none()
                 && bank.values.dtype()? != DType::Float32
             {
@@ -2232,9 +2303,7 @@ impl Store {
             {
                 let storage_compatible = match (&a.scales, &b.scales) {
                     (Some(a), Some(b)) => a.dtype()? == b.dtype()?,
-                    (None, None) if is_indexer_qk => {
-                        a.bf16_matrix()?.is_some() && b.bf16_matrix()?.is_some()
-                    }
+                    (None, None) => a.bf16_matrix()?.is_some() && b.bf16_matrix()?.is_some(),
                     _ => false,
                 };
                 let compatible = storage_compatible
