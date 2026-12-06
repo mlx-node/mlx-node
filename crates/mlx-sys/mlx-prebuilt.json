@@ -1,21 +1,21 @@
 {
   "repo": "mlx-node/mlx-node",
-  "mlx_commit": "84be893fe6d676b3105ff9c42579d9cbb1dc4f6f",
-  "release_tag": "mlx-prebuilt-84be893fe6d6-3d951e0b",
+  "mlx_commit": "a6ed633e2b7354af923844821561398921f47949",
+  "release_tag": "mlx-prebuilt-a6ed633e2b73-3d951e0b",
   "assets": {
     "aarch64-apple-darwin": {
       "file": "mlx-aarch64-apple-darwin.tar.gz",
-      "sha256": "0e624907e10b60175606158638e6ddde4025f3ae52450729db8f481d4097b009"
+      "sha256": "fac8496b7461a156caef49fe71e22b42d516559e8d472382ff8a76e8baf9fdde"
     },
     "aarch64-pc-windows-msvc": {
       "file": "mlx-aarch64-pc-windows-msvc.tar.gz",
-      "sha256": "188397883d6291d6aca144d69e86ed46e0244cbf39d6b1cbcaae4a7a3a4694a6",
-      "release_tag": "mlx-prebuilt-84be893fe6d6-4f58dd63"
+      "sha256": "417a82ffd37ed39cf83533cd136940019ad5434379123bf1f77e7ca54316d879",
+      "release_tag": "mlx-prebuilt-a6ed633e2b73-4f58dd63"
     },
     "aarch64-unknown-linux-gnu": {
       "file": "mlx-aarch64-unknown-linux-gnu.tar.gz",
-      "sha256": "bf03c43872647fd006e658f968b0cb7587bf68cf7065bf2020182ae2f6464a43",
-      "release_tag": "mlx-prebuilt-84be893fe6d6-23ca1e3b"
+      "sha256": "6d593c651b486fd1c3e93e3dea18748fed49fc902fee1ffb53f5e27e511c7305",
+      "release_tag": "mlx-prebuilt-a6ed633e2b73-23ca1e3b"
     }
   }
 }
