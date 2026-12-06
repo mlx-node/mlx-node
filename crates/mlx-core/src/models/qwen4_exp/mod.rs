@@ -269,10 +269,12 @@ fn read_chat_template_in_dir(dir: &Path) -> Option<String> {
 
 /// Load the tokenizer from `<assets>/tokenizer.json`, falling back to
 /// `<assets>/tokenizer-compat/tokenizer.json` for non-GGUF checkpoints (such as
-/// ModelOpt NVFP4 snapshots whose root carries a v5 tokenizer). Structural
-/// Qwen4 reasoning/tool tags marked `"special": true` in `added_tokens` are
-/// normalized to `"special": false` in memory so skip-special decodes keep
-/// them. If the compat directory omits a chat template, fall back to
+/// ModelOpt NVFP4 snapshots whose root carries a v5 tokenizer). For non-GGUF
+/// checkpoints, structural Qwen4 reasoning/tool tags marked `"special": true`
+/// in `added_tokens` are normalized to `"special": false` in memory so
+/// skip-special decodes keep them; GGUF checkpoints are left unmodified so
+/// `check_tokenizer_tags` still rejects checkpoints with CONTROL tag rows.
+/// If the compat directory omits a chat template, fall back to
 /// `<assets>/tokenizer_config.json` or `<assets>/chat_template.jinja`.
 fn load_qwen4_tokenizer(assets: &Path, is_gguf: bool) -> Result<Qwen3Tokenizer> {
     const STRUCTURAL_TAGS: &[&str] = &[
@@ -301,7 +303,8 @@ fn load_qwen4_tokenizer(assets: &Path, is_gguf: bool) -> Result<Qwen3Tokenizer> 
         ))
     })?;
     let mut patched_bytes: Option<Vec<u8>> = None;
-    if let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&bytes)
+    if !is_gguf
+        && let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&bytes)
         && let Some(added) = json.get_mut("added_tokens").and_then(|v| v.as_array_mut())
     {
         let mut changed = false;
