@@ -46,10 +46,10 @@ function seedAppRuntime(appDir: string): void {
 
 function seedPackagedApp(): string {
   write('app/portato', '#!/bin/sh\n');
-  write('app/resources/app/package.json', JSON.stringify({ version: '0.0.26' }));
   writeAddon(`app/resources/native/${LINUX_ADDON}`, 1024);
   for (const marker of LINUX_CUDA_HEADER_MARKERS) write(`app/resources/native/include/${marker}`);
   seedAppRuntime('app/resources/app');
+  write('app/resources/app/package.json', JSON.stringify({ version: '0.0.26' }));
   return join(root, 'app');
 }
 

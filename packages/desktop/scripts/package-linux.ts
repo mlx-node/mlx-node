@@ -33,7 +33,7 @@ import {
 } from './linux-payload.js';
 import { PayloadError } from './payload.js';
 import { assertSemver, linuxDebFileName, ReleaseVersionError } from './release-version.js';
-import { stageApp } from './stage-app.js';
+import { describeStage, stageApp } from './stage-app.js';
 import { writeUpdaterConfig } from './update-artifacts.js';
 import { verifyBundledCli, verifyPackagedCoreAddon } from './verify-cli.js';
 
@@ -44,7 +44,6 @@ const OUT = join(APP_DIR, 'out');
 const STAGE = join(OUT, '.linux-stage');
 const STAGE_APP = join(STAGE, 'app');
 const RESULT_FILE = join(OUT, 'linux-package-result.json');
-const RUNTIME_ROOTS = ['@mlx-node/server', '@mlx-node/dashboard', '@mlx-node/cli', 'electron-updater'];
 
 export interface PackageLinuxArgs {
   appVersion: string;
@@ -145,19 +144,9 @@ async function packageApp(appVersion: string, release: boolean): Promise<string>
   rmSync(STAGE, { recursive: true, force: true });
   const stagedNative = exitOnKnownError(() => stageNative(payload.addon, payload.includeDir, release));
 
-  const staged = stageApp({
-    repoRoot: REPO_ROOT,
-    desktopDir: payload.appDir,
-    stageDir: STAGE_APP,
-    roots: RUNTIME_ROOTS,
-    autoUpdates: release,
-    platform: 'linux',
-  });
+  const staged = await stageApp({ repoRoot: REPO_ROOT, stageDir: STAGE_APP, autoUpdates: release, platform: 'linux' });
   exitOnKnownError(() => assertLinuxAppRuntimeAssets(STAGE_APP));
-  console.log(`staged ${staged.externalCount} external + ${staged.workspaceCount} workspace packages`);
-  if (staged.skippedOptional.length > 0) {
-    console.log(`  skipped ${staged.skippedOptional.length} uninstalled optional deps (other platforms)`);
-  }
+  for (const line of describeStage(staged)) console.log(line);
 
   console.log('packaging Linux ARM64…');
   const [packagedPath] = await packager({

@@ -23,8 +23,8 @@ import {
   NAX_KERNEL_MARKERS,
 } from '../../core/metallib-select.js';
 import { copyPdfjs, PDFJS_WORKER, pdfjsBase } from '../../dashboard/ui/pdfjs-assets.js';
+import { APP_RUNTIME_DIRS } from '../scripts/app-layout.js';
 import {
-  APP_PDFJS_RUNTIME_DIRS,
   assertDarwinAppRuntimeAssets,
   checkAddonMinOs,
   checkMetallibPair,
@@ -354,7 +354,7 @@ describe('assertDarwinAppRuntimeAssets', () => {
     expect(() => assertDarwinAppRuntimeAssets(appDir)).toThrow(relPath);
   });
 
-  it.each(APP_PDFJS_RUNTIME_DIRS)(
+  it.each(APP_RUNTIME_DIRS)(
     'rejects when pdfjs-dist asset directory %s is missing or has no non-empty files',
     (relDir) => {
       const fullDir = join(appDir, relDir);

@@ -120,9 +120,8 @@ export function resolveAppPaths(layout: AppLayout): AppPaths {
   const nativeAddon = packaged ? join(resourcesPath, 'native', addon) : join(appPath, '..', 'core', addon);
   const windowsIcon = join(appPath, 'build', 'icon.ico');
   return {
-    cliEntry: packaged
-      ? join(appPath, 'node_modules', '@mlx-node', 'cli', 'dist', 'cli.js')
-      : join(appPath, '..', 'cli', 'dist', 'cli.js'),
+    // Packaged, the CLI is an entry of the app bundle (`scripts/app-layout.ts`).
+    cliEntry: packaged ? join(appPath, 'dist', 'cli.js') : join(appPath, '..', 'cli', 'dist', 'cli.js'),
     // Packaged, the SPA is copied next to the app as an extra resource so it can
     // be replaced without rebuilding the archive. In dev it is read straight out
     // of the dashboard workspace, so `vp build` in `packages/dashboard/ui` is

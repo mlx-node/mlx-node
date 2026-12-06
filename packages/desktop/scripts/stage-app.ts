@@ -1,26 +1,33 @@
 /**
- * Build a self-contained app directory for `@electron/packager` to copy.
+ * Build the app directory `@electron/packager` copies (`Contents/Resources/app`, `resources/app`).
  *
- * Why this exists rather than pointing packager at `packages/desktop`:
+ * The app's JS ships as one bundle: every entry in APP_ENTRIES is built from the workspace packages' `dist` into
+ * `app/dist` with shared chunks in `app/dist/chunks`. Only the packages in APP_KEPT_PACKAGES stay files, under
+ * `app/node_modules`. The loose `node_modules` tree this replaced held about 4,100 files, and the Windows installer
+ * writes and deletes each one separately.
  *
- * `prune: true` walks the dependency tree with flora-colossus starting from the
- * app dir, and Yarn hoists workspace dependencies to the REPO ROOT. So
- * `packages/desktop/node_modules` contains only `@types` and packager dies with
- * `Failed to locate module "@mlx-node/lm"`. Turning pruning off does not help —
- * it would then copy that same 2.8 MB of type packages and none of the runtime
- * dependencies, producing an app that packages cleanly and fails on first launch.
- * Copying the root tree instead is not an option either: it is 920 MB.
- *
- * So the closure is computed explicitly and copied. The result is deterministic,
- * needs no network, and ships exactly the versions that were tested — an
- * `npm install --omit=dev` into a staging dir would re-resolve against the
- * registry and could ship something nobody ran.
+ * Inputs are the built `dist` trees and the installed `node_modules`, so the result needs no network and ships
+ * exactly the versions that were tested.
  */
 
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { isBuiltin } from 'node:module';
+import { join, relative, resolve, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+import { build } from 'vite-plus/pack';
 
 import { APP_NAME } from '../src/app-name.js';
+import {
+  APP_ASSET_DIRS,
+  APP_ENTRIES,
+  APP_KEPT_PACKAGES,
+  APP_MAIN,
+  APP_MAX_FILES,
+  APP_PINNED_MODULES,
+  APP_PRELOAD,
+  type WorkspaceFile,
+} from './app-layout.js';
 
 export const RUNTIME_BUILD_FILES = ['iconTemplate.png', 'iconTemplate@2x.png'] as const;
 export const WINDOWS_RUNTIME_BUILD_FILES = ['icon.ico', 'iconTemplate.png', 'iconTemplate@2x.png'] as const;
@@ -68,9 +75,7 @@ const SOURCE_ONLY_ENTRIES = new Set(['src']);
 
 /**
  * What a staged workspace package ships beside its `package.json`: its own `files` list, minus source-only entries.
- * The `files` list is the one place a package declares its runtime assets (the dashboard's `skills` bundle, for one),
- * so staging cannot drift from it. A package without one, or with an entry that is not a plain top-level name, is
- * refused rather than guessed at.
+ * A package without one, or with an entry that is not a plain top-level name, is refused rather than guessed at.
  */
 export function workspaceShipEntries(name: string, pkg: PackageJson): string[] {
   if (!Array.isArray(pkg.files)) throw new Error(`Workspace package "${name}" has no "files" list to stage from`);
@@ -105,6 +110,12 @@ function workspaceDirFor(repoRoot: string, name: string): string | null {
   return existsSync(join(dir, 'package.json')) ? dir : null;
 }
 
+function workspacePath(repoRoot: string, source: WorkspaceFile): string {
+  const dir = workspaceDirFor(repoRoot, source.package);
+  if (dir === null) throw new Error(`Cannot find workspace package "${source.package}" under ${repoRoot}/packages`);
+  return join(dir, source.file);
+}
+
 /**
  * napi-rs publishes one prebuilt package per platform (`@mlx-node/core-darwin-arm64`,
  * `-linux-x64-gnu`, …) and declares them as optionalDependencies of `@mlx-node/core`.
@@ -132,11 +143,9 @@ export function scopeCoreNativeOverride(binding: string): string {
 }
 
 /**
- * Dashboard-only payloads can omit the cloud-LLM provider SDKs: nothing in a
- * local-inference app ever opens one. The desktop bundle also includes the
- * full CLI, so a closure rooted at @mlx-node/cli retains them in case a
- * workspace dependency legitimately reaches one. Nested package pruning uses
- * the same rule.
+ * Nothing a local-inference app runs outside the CLI opens a cloud-LLM provider SDK, so no other entry may bundle
+ * one, and a closure not rooted at @mlx-node/cli never copies one. A closure rooted at @mlx-node/cli keeps them in
+ * case a CLI dependency legitimately reaches one. Nested package pruning uses the same rule.
  */
 const CLOUD_PROVIDER_SDKS = new Set([
   '@anthropic-ai/sdk',
@@ -240,27 +249,19 @@ const NON_RUNTIME_DIRS = new Set(['examples', 'example', '__tests__', '.github',
 
 /**
  * Files a Node runtime never opens: TypeScript declarations, source maps, and
- * `tsc -b`'s incremental state. 75 MB of the staged tree, and the single largest
- * line item in it — `drizzle-orm` ships 17.8 MB of `.d.ts` + `.map` against
- * 7.6 MB of executable code.
+ * `tsc -b`'s incremental state.
  *
  * Narrow on purpose, in both directions:
  *
  *  - `.d.ts`/`.d.cts`/`.d.mts` only, never plain `.ts`. Node 22+ executes `.ts`
  *    directly, so a package whose entry point resolves into `src/*.ts` would stop
- *    working; a declaration file has no runtime form to resolve to. Verified: no
- *    file in the staged tree imports a `.d.ts` specifier.
+ *    working; a declaration file has no runtime form to resolve to.
  *  - `.map` matched only behind a code extension. A stray `foo.map` could be a
  *    package's own data; `foo.js.map` cannot be anything but a source map.
- *    Verified: all 6571 `.map` files in the staged tree are `*.{js,cjs,mjs,ts,
- *    cts,mts,css}.map`.
  *
- * Nothing reads them here. Neither Electron nor this app enables source maps
- * (no `--enable-source-maps`, no `setSourceMapsEnabled`), and a `//#
- * sourceMappingURL` pointing at a file that is gone is ignored rather than
- * fatal even when they are on — the cost is a stack frame that names the emitted
- * line instead of the source one. `.tsbuildinfo` is worse than dead weight: it
- * is a build-layout record with no consumer inside a shipped app.
+ * Neither Electron nor this app enables source maps (no `--enable-source-maps`,
+ * no `setSourceMapsEnabled`), and a `//# sourceMappingURL` pointing at a file
+ * that is gone is ignored rather than fatal even when they are on.
  */
 const NON_RUNTIME_FILE = /(\.d\.[cm]?ts|\.(?:[cm]?[jt]s|css)\.map|\.tsbuildinfo)$/;
 
@@ -274,11 +275,7 @@ interface PruneCount {
   files: number;
 }
 
-/**
- * Recurses through nested `node_modules` as well. Yarn hoists most of the tree,
- * but not all of it, and skipping nested copies once left the biggest single
- * duplicate — three copies of typebox — untouched.
- */
+/** Recurses through nested `node_modules` as well: Yarn hoists most of the tree, but not all of it. */
 function pruneNonRuntime(dir: string, count: PruneCount = { dirs: 0, files: 0 }): PruneCount {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (entry.isDirectory()) {
@@ -317,15 +314,10 @@ function packageNamesIn(nodeModules: string): string[] {
 /**
  * Remove excluded packages that ride in on a nested `node_modules`.
  *
- * `runtimeClosure` decides by NAME while the copy above happens by DIRECTORY,
- * and the two disagree wherever Yarn could not hoist. This rule exists because
- * a dependency once carried its own `node_modules/@smithy/node-http-handler` —
- * the exclusion list refused the package and staging shipped it anyway, a rule
- * that reports success and does nothing.
- *
- * Today the walk usually finds nothing. It stays as insurance: nesting is a
- * resolution outcome, and the same version bump that moves an SDK down one
- * level would put the whole package back with no diff to explain it.
+ * `runtimeClosure` decides by NAME while the copy happens by DIRECTORY, and the
+ * two disagree wherever Yarn could not hoist: a dependency once carried its own
+ * `node_modules/@smithy/node-http-handler`, which the exclusion list refused and
+ * staging shipped anyway.
  */
 export function pruneExcludedNested(modules: string, includeCloudProviders = false): string[] {
   const removed: string[] = [];
@@ -347,19 +339,286 @@ export function pruneExcludedNested(modules: string, includeCloudProviders = fal
   return removed.sort();
 }
 
+/** Regular files under `dir`, recursively. */
+export function countFiles(dir: string): number {
+  let count = 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) count += countFiles(join(dir, entry.name));
+    else if (entry.isFile()) count += 1;
+  }
+  return count;
+}
+
+/** Fail when a staged app holds more files than APP_MAX_FILES: the sign of a loose `node_modules` tree coming back. */
+export function assertAppFileBudget(fileCount: number, max: number = APP_MAX_FILES): void {
+  if (fileCount > max) {
+    throw new Error(
+      `Staged app holds ${fileCount} files, more than the ${max} allowed (APP_MAX_FILES in scripts/app-layout.ts). ` +
+        'Something is shipping as a loose tree instead of being bundled.',
+    );
+  }
+}
+
+/** Electron 45 runs Node 24. */
+const ELECTRON_NODE_TARGET = 'node24';
+
+/** Entries whose process never maps the native addon: MAIN, and the Control Panel process with its DB worker. */
+const ADDON_FREE_ENTRIES = ['main/index', 'control-panel/index', 'worker/db-worker'];
+
+/** The one entry that may bundle a cloud-LLM provider SDK. */
+const CLI_ENTRY = 'cli';
+
+/**
+ * Bundled modules that read `import.meta` only to resolve packages from `node_modules` or to walk up to the app
+ * directory, which works from any chunk. Any other module that reads `import.meta`, `__dirname` or `__filename` must
+ * be pinned in APP_PINNED_MODULES or listed here, or staging fails.
+ */
+const POSITION_FREE_MODULES: readonly WorkspaceFile[] = [
+  // createRequire resolves @mlx-node/core.
+  { package: '@mlx-node/dashboard', file: 'dist/api/handlers/host.js' },
+  // createRequire loads @napi-rs/canvas and pdfjs-dist.
+  { package: '@mlx-node/lm', file: 'dist/clairic-pdf.js' },
+  // createRequire loads @mlx-node/core.
+  { package: '@mlx-node/server', file: 'dist/base64.js' },
+  // Walks up to Resources/app to find Resources/native/mlx-agent.
+  { package: '@mlx-node/agent', file: 'dist/binary.js' },
+];
+
+/**
+ * Optional peers a bundled package probes for with `require()` inside try/catch (`debug` and `supports-color`). No
+ * entry package declares one, so none ships and the probe fails as it does in any install without them, instead of
+ * bundling whatever the build machine happens to have hoisted.
+ */
+const UNSHIPPED_OPTIONAL_PEERS = new Set(['supports-color']);
+
+function isKeptImport(specifier: string): boolean {
+  return Object.keys(APP_KEPT_PACKAGES).some((name) => specifier === name || specifier.startsWith(`${name}/`));
+}
+
+function toPosix(path: string): string {
+  return path.split(sep).join('/');
+}
+
+/** The package a bundled module belongs to, and the module's path inside it. */
+function moduleOwner(repoRoot: string, id: string): { name: string; rest: string[] } | null {
+  const parts = toPosix(relative(repoRoot, id)).split('/');
+  const nm = parts.lastIndexOf('node_modules');
+  if (nm >= 0 && nm + 1 < parts.length) {
+    const width = parts[nm + 1]!.startsWith('@') ? 2 : 1;
+    return { name: parts.slice(nm + 1, nm + 1 + width).join('/'), rest: parts.slice(nm + 1 + width) };
+  }
+  if (parts[0] === 'packages' && parts.length > 2) {
+    const name = readJson(join(repoRoot, 'packages', parts[1]!, 'package.json'))?.name;
+    if (name !== undefined) return { name, rest: parts.slice(2) };
+  }
+  return null;
+}
+
+interface Chunk {
+  fileName: string;
+  isEntry: boolean;
+  code: string;
+  imports: string[];
+  dynamicImports: string[];
+  modules: Record<string, { code: string | null }>;
+}
+
+/**
+ * Every rule the bundle must keep, one message per break. Rolldown output metadata is the input, so the rules see
+ * the module graph the app will run, not the source graph.
+ */
+function bundleProblems(repoRoot: string, chunks: Chunk[]): string[] {
+  const problems: string[] = [];
+  const byFile = new Map(chunks.map((chunk) => [chunk.fileName, chunk]));
+  const samePath = (a: string, b: string): boolean => resolve(a) === resolve(b);
+
+  for (const name of Object.keys(APP_ENTRIES)) {
+    if (byFile.get(`${name}.js`)?.isEntry !== true) problems.push(`entry dist/${name}.js was not emitted`);
+  }
+
+  for (const [name, source] of Object.entries(APP_PINNED_MODULES)) {
+    const path = workspacePath(repoRoot, source);
+    const homes = chunks.filter((chunk) => Object.keys(chunk.modules).some((id) => samePath(id, path)));
+    if (homes.length !== 1 || homes[0]!.fileName !== `${name}.js`) {
+      const found = homes.map((chunk) => chunk.fileName).join(', ') || 'no chunk';
+      problems.push(`${source.package}/${source.file} must be alone in dist/${name}.js, found in ${found}`);
+    }
+  }
+
+  const located = [...Object.values(APP_PINNED_MODULES), ...POSITION_FREE_MODULES].flatMap((source) => {
+    const dir = workspaceDirFor(repoRoot, source.package);
+    return dir === null ? [] : [join(dir, source.file)];
+  });
+  const declared = runtimeClosure(repoRoot, [...new Set(Object.values(APP_ENTRIES).map((entry) => entry.package))]);
+  const declaredWorkspace = new Set(declared.workspace);
+  const declaredExternal = new Set(declared.external);
+  const buildPaths = [repoRoot, toPosix(repoRoot), pathToFileURL(repoRoot).href];
+
+  for (const chunk of chunks) {
+    for (const specifier of [...chunk.imports, ...chunk.dynamicImports]) {
+      if (byFile.has(specifier) || isBuiltin(specifier) || specifier === 'electron' || isKeptImport(specifier))
+        continue;
+      problems.push(`dist/${chunk.fileName} imports "${specifier}", which is neither bundled nor kept`);
+    }
+    for (const [id, module] of Object.entries(chunk.modules)) {
+      if (id.startsWith('\0')) continue;
+      const owner = moduleOwner(repoRoot, id);
+      if (owner === null) {
+        problems.push(`dist/${chunk.fileName} bundles ${id}, which is outside the workspace`);
+        continue;
+      }
+      if (declaredWorkspace.has(owner.name)) {
+        // `package.json` is inlined by `import … with { type: 'json' }`.
+        if (owner.rest[0] !== 'dist' && owner.rest.join('/') !== 'package.json') {
+          problems.push(`dist/${chunk.fileName} bundles ${owner.name}/${owner.rest.join('/')}, not its dist`);
+        }
+      } else if (!declaredExternal.has(owner.name)) {
+        problems.push(`dist/${chunk.fileName} bundles ${owner.name}, which no entry package declares as a dependency`);
+      }
+      const code = module.code ?? '';
+      const readsLocation = ['import.meta', '__dirname', '__filename'].some((token) => code.includes(token));
+      if (readsLocation && !located.some((path) => samePath(id, path))) {
+        problems.push(
+          `${owner.name}/${owner.rest.join('/')} reads its own location; pin it in APP_PINNED_MODULES or list it in POSITION_FREE_MODULES`,
+        );
+      }
+    }
+    for (const path of buildPaths) {
+      if (chunk.code.includes(path)) problems.push(`dist/${chunk.fileName} embeds the build path ${path}`);
+    }
+  }
+
+  const reach = (entry: string): Chunk[] => {
+    const seen = new Set<string>();
+    const queue = [`${entry}.js`];
+    for (let file = queue.pop(); file !== undefined; file = queue.pop()) {
+      if (seen.has(file)) continue;
+      seen.add(file);
+      const chunk = byFile.get(file);
+      if (chunk !== undefined) queue.push(...chunk.imports, ...chunk.dynamicImports);
+    }
+    return [...seen].flatMap((file) => byFile.get(file) ?? []);
+  };
+  for (const entry of ADDON_FREE_ENTRIES) {
+    for (const chunk of reach(entry)) {
+      if ([...chunk.imports, ...chunk.dynamicImports].some((s) => s === '@mlx-node/core')) {
+        problems.push(`dist/${entry}.js reaches @mlx-node/core through dist/${chunk.fileName}`);
+      }
+    }
+  }
+  for (const entry of Object.keys(APP_ENTRIES).filter((name) => name !== CLI_ENTRY)) {
+    for (const chunk of reach(entry)) {
+      for (const id of Object.keys(chunk.modules)) {
+        const owner = id.startsWith('\0') ? null : moduleOwner(repoRoot, id);
+        if (owner !== null && CLOUD_PROVIDER_SDKS.has(owner.name)) {
+          problems.push(`dist/${entry}.js bundles ${owner.name} through dist/${chunk.fileName}`);
+        }
+      }
+    }
+  }
+  return [...new Set(problems)];
+}
+
+/** Bundle APP_ENTRIES into `appDir/dist`, check the bundle, and return its output file count. */
+async function bundleApp(repoRoot: string, appDir: string): Promise<number> {
+  const pinned = Object.entries(APP_PINNED_MODULES).map(([name, source]) => ({
+    name,
+    path: resolve(workspacePath(repoRoot, source)),
+  }));
+  const pinnedNames = new Set(pinned.map((p) => p.name));
+  const entries = Object.entries(APP_ENTRIES).map(([name, source]) => [name, workspacePath(repoRoot, source)] as const);
+  const unbuilt = entries.filter(([, path]) => !existsSync(path)).map(([, path]) => path);
+  if (unbuilt.length > 0) throw new Error(`App entries not built (run: yarn build:ts):\n  ${unbuilt.join('\n  ')}`);
+  const handle = await build({
+    config: false,
+    // The staged manifest declares no dependencies, so nothing is left external by manifest.
+    cwd: appDir,
+    entry: Object.fromEntries(entries),
+    outDir: join(appDir, 'dist'),
+    clean: false,
+    format: 'esm',
+    platform: 'node',
+    target: ELECTRON_NODE_TARGET,
+    tsconfig: false,
+    dts: false,
+    sourcemap: false,
+    minify: false,
+    report: false,
+    logLevel: 'warn',
+    outExtensions: () => ({ js: '.js' }),
+    deps: {
+      neverBundle: (id: string) => id === 'electron' || isKeptImport(id) || UNSHIPPED_OPTIONAL_PEERS.has(id),
+      onlyBundle: false,
+    },
+    // Module comments in the output name paths relative to the repository, never the build machine's.
+    inputOptions: { cwd: repoRoot, preserveEntrySignatures: 'allow-extension' },
+    outputOptions: {
+      chunkFileNames: (chunk) => (pinnedNames.has(chunk.name) ? '[name].js' : 'chunks/[name]-[hash].js'),
+      keepNames: true,
+      strictExecutionOrder: true,
+      codeSplitting: {
+        groups: pinned.map(({ name, path }) => ({
+          name,
+          test: (id: string) => resolve(id) === path,
+          includeDependenciesRecursively: false,
+        })),
+      },
+    },
+  });
+  const chunks: Chunk[] = [];
+  for (const bundle of handle.bundles) {
+    for (const chunk of bundle.chunks) {
+      if (chunk.type !== 'chunk') continue;
+      chunks.push({
+        fileName: chunk.fileName,
+        isEntry: chunk.isEntry,
+        code: chunk.code,
+        imports: chunk.imports,
+        dynamicImports: chunk.dynamicImports,
+        modules: chunk.modules,
+      });
+    }
+  }
+  for (const chunk of chunks) {
+    if (!existsSync(join(appDir, 'dist', chunk.fileName)))
+      throw new Error(`Bundle did not write dist/${chunk.fileName}`);
+  }
+  const problems = bundleProblems(repoRoot, chunks);
+  if (problems.length > 0) throw new Error(`The app bundle breaks its rules:\n  ${problems.join('\n  ')}`);
+  return chunks.length;
+}
+
+/** Copy a kept package: its `package.json` plus `files`, or the whole directory. */
+function copyKeptPackage(from: string, to: string, files: readonly string[] | undefined): void {
+  // `dereference` matters: Yarn's tree is full of symlinks, and a symlink that
+  // escapes the bundle is both a broken app and a codesign failure.
+  if (files === undefined) {
+    cpSync(from, to, { recursive: true, dereference: true });
+    return;
+  }
+  mkdirSync(to, { recursive: true });
+  cpSync(join(from, 'package.json'), join(to, 'package.json'));
+  for (const file of files) {
+    if (!existsSync(join(from, file))) throw new Error(`Kept package ${from} has no ${file}`);
+    cpSync(join(from, file), join(to, file), { recursive: true, dereference: true });
+  }
+}
+
 export interface StageResult {
   appDir: string;
-  externalCount: number;
-  workspaceCount: number;
+  /** Regular files in the staged app. */
+  fileCount: number;
+  /** Files the bundler wrote under `app/dist` (entries, pinned modules, shared chunks). */
+  bundleFiles: number;
+  /** Packages copied into `app/node_modules`: APP_KEPT_PACKAGES and their closure. */
+  keptPackages: string[];
   /** Platform-gated optionals that are not installed here — reported, never silent. */
   skippedOptional: string[];
   /** napi prebuilt packages deliberately left out; the payload ships once, in Resources/native. */
   excludedPrebuilt: string[];
-  /** Cloud-LLM SDKs dropped because nothing local-inference can reach them; see CLOUD_PROVIDER_SDKS. */
-  excludedProviderSdk: string[];
-  /** Count of examples/docs/test directories removed from staged packages. */
+  /** Count of examples/docs/test directories removed from kept packages. */
   prunedDirs: number;
-  /** Count of .d.ts / source-map / tsbuildinfo files removed from the staged tree. */
+  /** Count of .d.ts / source-map / tsbuildinfo files removed from kept packages. */
   prunedFiles: number;
   /** Excluded packages that arrived nested inside another package's node_modules. */
   prunedNested: string[];
@@ -367,34 +626,25 @@ export interface StageResult {
 
 export interface StageAppOptions {
   repoRoot: string;
-  desktopDir: string;
   stageDir: string;
-  roots: string[];
   /** Set only by the packaging command when it will Developer ID sign the app. */
   autoUpdates?: boolean;
   /** Target platform whose runtime build assets should be staged (defaults to `'darwin'`). */
   platform?: NodeJS.Platform;
 }
 
-/**
- * Materialise the staged app at `stageDir`.
- *
- * `roots` are the runtime entry dependencies — what the three entries actually
- * import, not what `packages/desktop/package.json` happens to declare.
- */
-export function stageApp(opts: StageAppOptions): StageResult {
-  const { repoRoot, desktopDir, stageDir } = opts;
+/** Materialise the staged app at `stageDir` from `repoRoot`'s built packages. */
+export async function stageApp(opts: StageAppOptions): Promise<StageResult> {
+  const { stageDir } = opts;
+  // The bundler reports module ids by real path; the layout rules compare them against paths under repoRoot.
+  const repoRoot = realpathSync(opts.repoRoot);
+  const desktopDir = join(repoRoot, 'packages', 'desktop');
   rmSync(stageDir, { recursive: true, force: true });
   mkdirSync(stageDir, { recursive: true });
 
-  cpSync(join(desktopDir, 'dist'), join(stageDir, 'dist'), { recursive: true });
-  stageRuntimeBuildFiles(desktopDir, stageDir, opts.platform);
-
   const source = readJson(join(desktopDir, 'package.json'));
-  // Dependencies are stripped from the staged manifest on purpose. node_modules
-  // below is already the complete resolved closure, and leaving the field in
-  // would invite packager (or a future reader) to try to re-resolve it in a tree
-  // that has no root to hoist from.
+  // No dependencies: the bundle and node_modules below are the complete runtime, and a declared dependency would
+  // also make the bundler leave that package external.
   writeFileSync(
     join(stageDir, 'package.json'),
     `${JSON.stringify(
@@ -404,7 +654,7 @@ export function stageApp(opts: StageAppOptions): StageResult {
         version: source?.version ?? '0.0.0',
         private: true,
         type: 'module',
-        main: 'dist/main/index.js',
+        main: APP_MAIN,
         autoUpdates: opts.autoUpdates === true,
       },
       null,
@@ -412,57 +662,65 @@ export function stageApp(opts: StageAppOptions): StageResult {
     )}\n`,
   );
 
-  const { external, workspace, skippedOptional, excludedPrebuilt, excludedProviderSdk } = runtimeClosure(
-    repoRoot,
-    opts.roots,
-  );
-  const modules = join(stageDir, 'node_modules');
-
-  for (const name of external) {
-    // `dereference` matters: Yarn's tree is full of symlinks, and a symlink that
-    // escapes the bundle is both a broken app and a codesign failure.
-    cpSync(join(repoRoot, 'node_modules', name), join(modules, name), {
-      recursive: true,
-      dereference: true,
-    });
+  const bundleFiles = await bundleApp(repoRoot, stageDir);
+  cpSync(join(desktopDir, APP_PRELOAD), join(stageDir, APP_PRELOAD));
+  for (const [to, from] of Object.entries(APP_ASSET_DIRS)) {
+    cpSync(workspacePath(repoRoot, from), join(stageDir, to), { recursive: true, dereference: true });
   }
+  stageRuntimeBuildFiles(desktopDir, stageDir, opts.platform);
 
-  for (const name of workspace) {
+  const kept = runtimeClosure(repoRoot, Object.keys(APP_KEPT_PACKAGES));
+  const modules = join(stageDir, 'node_modules');
+  for (const name of kept.external) {
+    copyKeptPackage(join(repoRoot, 'node_modules', name), join(modules, name), APP_KEPT_PACKAGES[name]?.files);
+  }
+  for (const name of kept.workspace) {
     const from = workspaceDirFor(repoRoot, name);
     if (from === null) continue;
-    const to = join(modules, name);
-    mkdirSync(to, { recursive: true });
-    cpSync(join(from, 'package.json'), join(to, 'package.json'));
-    // Only what the package declares. Notably NOT the workspace's own
-    // node_modules, which is where a second copy of a hoisted dependency (and a
-    // second Electron) would sneak in.
-    for (const entry of workspaceShipEntries(name, readJson(join(from, 'package.json')) ?? {})) {
-      if (existsSync(join(from, entry))) {
-        cpSync(join(from, entry), join(to, entry), { recursive: true, dereference: true });
-      }
-    }
+    const pkg = readJson(join(from, 'package.json')) ?? {};
+    // Only what the package declares, never the workspace's own node_modules.
+    copyKeptPackage(from, join(modules, name), APP_KEPT_PACKAGES[name]?.files ?? workspaceShipEntries(name, pkg));
     if (name === '@mlx-node/core') {
-      const binding = join(to, 'index.cjs');
+      const binding = join(modules, name, 'index.cjs');
       writeFileSync(binding, scopeCoreNativeOverride(readFileSync(binding, 'utf8')));
     }
   }
-
-  // The app's own `dist` is pruned too: `tsc -b` emits `.d.ts` + `.d.ts.map`
-  // beside every entry, and none of it is reachable once the app is running.
   const pruned = pruneNonRuntime(modules);
-  pruneNonRuntime(join(stageDir, 'dist'), pruned);
-  // A CLI-rooted closure keeps the provider SDKs; nested copies must survive the same way.
-  const prunedNested = pruneExcludedNested(modules, opts.roots.includes('@mlx-node/cli'));
+  const prunedNested = pruneExcludedNested(modules);
 
+  const fileCount = countFiles(stageDir);
+  assertAppFileBudget(fileCount);
   return {
     appDir: stageDir,
-    externalCount: external.length,
-    workspaceCount: workspace.length,
-    skippedOptional,
-    excludedPrebuilt,
-    excludedProviderSdk,
+    fileCount,
+    bundleFiles,
+    keptPackages: [...kept.workspace, ...kept.external].sort(),
+    skippedOptional: kept.skippedOptional,
+    excludedPrebuilt: kept.excludedPrebuilt,
     prunedDirs: pruned.dirs,
     prunedFiles: pruned.files,
     prunedNested,
   };
+}
+
+/** The lines every packaging command prints about the staged app. */
+export function describeStage(staged: StageResult): string[] {
+  const lines = [
+    `staged app: ${staged.fileCount} files (${staged.bundleFiles} bundled JS files, ${staged.keptPackages.length} kept packages: ${staged.keptPackages.join(', ')})`,
+  ];
+  if (staged.prunedDirs + staged.prunedFiles > 0) {
+    lines.push(`  pruned ${staged.prunedDirs} docs/test dirs and ${staged.prunedFiles} .d.ts / source-map files`);
+  }
+  if (staged.prunedNested.length > 0) {
+    lines.push(
+      `  removed ${staged.prunedNested.join(', ')} from nested node_modules — copied by directory, not by name`,
+    );
+  }
+  if (staged.excludedPrebuilt.length > 0) {
+    lines.push(`  excluded ${staged.excludedPrebuilt.join(', ')} — payload ships once, in Resources/native`);
+  }
+  if (staged.skippedOptional.length > 0) {
+    lines.push(`  skipped ${staged.skippedOptional.length} uninstalled optional deps (other platforms)`);
+  }
+  return lines;
 }

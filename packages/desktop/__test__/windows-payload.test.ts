@@ -50,8 +50,8 @@ describe('packaged Windows app', () => {
     root = mkdtempSync(join(tmpdir(), 'mlx-windows-payload-'));
     app = join(root, 'Portato-win32-arm64');
     write('Portato.exe');
-    write('resources/app/package.json', JSON.stringify({ version: '0.0.21' }));
     for (const relPath of WINDOWS_APP_RUNTIME_FILES) write(`resources/app/${relPath}`, relPath);
+    write('resources/app/package.json', JSON.stringify({ version: '0.0.21' }));
     for (const relPath of pdfjsSampleFiles) write(`resources/app/${relPath}`, relPath);
     for (const name of runtimeNames) write(`resources/native/${name}`, name);
     write('resources/native/include/cuda_runtime.h');
@@ -82,7 +82,8 @@ describe('packaged Windows app', () => {
     expect(() => readPackagedWindowsApp(app)).toThrow(/cudnn_ops64_9\.dll/);
   });
 
-  it.each(WINDOWS_APP_RUNTIME_FILES)(
+  // The manifest has its own checks in readPackagedWindowsApp (present, string version).
+  it.each(WINDOWS_APP_RUNTIME_FILES.filter((file) => file !== 'package.json'))(
     'rejects a packaged Windows app when required app runtime file %s is missing or empty',
     (relPath) => {
       const fullPath = join(app, 'resources/app', relPath);

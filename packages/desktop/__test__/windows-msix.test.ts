@@ -211,37 +211,39 @@ describe('MSIX entry verification', () => {
 
   it('accepts a complete OPC-encoded MSIX member list with either slash direction', () => {
     expect(completeEntries.some((entry) => entry.includes('%40napi-rs'))).toBe(true);
-    expect(missingWindowsMsixEntries(completeEntries, runtimeFiles)).toEqual([]);
+    expect(missingWindowsMsixEntries(completeEntries, runtimeFiles, [])).toEqual([]);
     expect(
       missingWindowsMsixEntries(
         completeEntries.map((entry) => entry.replaceAll('/', '\\')),
         runtimeFiles,
+        [],
       ),
     ).toEqual([]);
   });
 
   it('rejects unencoded, noncanonical, spoofed, and literal-percent-colliding OPC escapes', () => {
-    expect(missingWindowsMsixEntries(rawCompleteEntries, runtimeFiles)).toEqual(
+    expect(missingWindowsMsixEntries(rawCompleteEntries, runtimeFiles, [])).toEqual(
       WINDOWS_APP_RUNTIME_FILES.filter((file) => file.includes('@')).map((file) => `app/resources/app/${file}`),
     );
 
     const noncanonical = completeEntries.map((entry) => (entry === 'app/Portato.exe' ? 'app/Portato%2Eexe' : entry));
-    expect(missingWindowsMsixEntries(noncanonical, runtimeFiles)).toEqual(['app/Portato.exe']);
+    expect(missingWindowsMsixEntries(noncanonical, runtimeFiles, [])).toEqual(['app/Portato.exe']);
 
     const spoofed = completeEntries.map((entry) => (entry === 'app/Portato.exe' ? 'app%2FPortato.exe' : entry));
-    expect(missingWindowsMsixEntries(spoofed, runtimeFiles)).toEqual(['app/Portato.exe']);
+    expect(missingWindowsMsixEntries(spoofed, runtimeFiles, [])).toEqual(['app/Portato.exe']);
 
     const plusDll = 'nvrtc-builtins64_130+0.dll';
     const literalPercentDll = 'nvrtc-builtins64_130%2B0.dll';
     const runtimeWithBoth = [...runtimeFiles, plusDll, literalPercentDll];
     const onlyPlusMember = [...completeEntries, 'app/resources/native/nvrtc-builtins64_130%2B0.dll'];
-    expect(missingWindowsMsixEntries(onlyPlusMember, runtimeWithBoth)).toEqual([
+    expect(missingWindowsMsixEntries(onlyPlusMember, runtimeWithBoth, [])).toEqual([
       `app/resources/native/${literalPercentDll}`,
     ]);
     expect(
       missingWindowsMsixEntries(
         [...onlyPlusMember, 'app/resources/native/nvrtc-builtins64_130%252B0.dll'],
         runtimeWithBoth,
+        [],
       ),
     ).toEqual([]);
   });
@@ -251,7 +253,7 @@ describe('MSIX entry verification', () => {
       (entry) =>
         entry !== 'resources.pri' && entry !== 'Assets/StoreLogo.png' && entry !== 'app/resources/native/openblas.dll',
     );
-    expect(missingWindowsMsixEntries(pruned, runtimeFiles)).toEqual([
+    expect(missingWindowsMsixEntries(pruned, runtimeFiles, [])).toEqual([
       'resources.pri',
       'Assets/StoreLogo.png',
       'app/resources/native/openblas.dll',
@@ -260,7 +262,7 @@ describe('MSIX entry verification', () => {
 
   it.each(WINDOWS_APP_RUNTIME_FILES)('reports missing required app runtime file %s', (file) => {
     const pruned = completeEntries.filter((entry) => entry !== encodeMsixPartName(`app/resources/app/${file}`));
-    expect(missingWindowsMsixEntries(pruned, runtimeFiles)).toEqual([`app/resources/app/${file}`]);
+    expect(missingWindowsMsixEntries(pruned, runtimeFiles, [])).toEqual([`app/resources/app/${file}`]);
   });
 
   it('reports missing or bare-directory-only pdfjs-dist runtime asset directories', () => {
@@ -268,11 +270,12 @@ describe('MSIX entry verification', () => {
       const dir = WINDOWS_APP_RUNTIME_DIRS[i];
       const sample = pdfjsSampleFiles[i];
       const withoutFiles = completeEntries.filter((entry) => entry !== `app/resources/app/${sample}`);
-      expect(missingWindowsMsixEntries(withoutFiles, runtimeFiles)).toEqual([`app/resources/app/${dir}`]);
+      expect(missingWindowsMsixEntries(withoutFiles, runtimeFiles, [])).toEqual([`app/resources/app/${dir}`]);
       expect(
         missingWindowsMsixEntries(
           [...withoutFiles, `app/resources/app/${dir}/`, `app/resources/app/${dir}`],
           runtimeFiles,
+          [],
         ),
       ).toEqual([`app/resources/app/${dir}`]);
     }
@@ -504,6 +507,7 @@ describe.runIf(hasWindowsSdkTools())('MSIX end-to-end packaging with Windows SDK
 
     const manifest = verifyWindowsMsix({
       msixPath,
+      appPath: appDir,
       expectedVersion: '0.0.21',
       runtimeFiles,
     });
@@ -516,6 +520,7 @@ describe.runIf(hasWindowsSdkTools())('MSIX end-to-end packaging with Windows SDK
     expect(() =>
       verifyWindowsMsix({
         msixPath,
+        appPath: appDir,
         expectedVersion: '0.0.22',
         runtimeFiles,
       }),
@@ -553,6 +558,7 @@ describe.runIf(hasWindowsSdkTools())('MSIX end-to-end packaging with Windows SDK
 
     const manifest = verifyWindowsMsix({
       msixPath,
+      appPath: appDir,
       expectedVersion: '0.0.21',
       runtimeFiles,
     });

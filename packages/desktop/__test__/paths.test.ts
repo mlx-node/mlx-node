@@ -5,10 +5,11 @@
  * slowest feedback loop this project has.
  */
 
-import { join } from 'node:path';
+import { join, relative, sep } from 'node:path';
 
 import { describe, expect, it } from 'vite-plus/test';
 
+import { APP_RUNTIME_FILES } from '../scripts/app-layout.js';
 import { LINUX_ADDON } from '../scripts/linux-payload.js';
 import { bundledAddonPath, NATIVE_FILES } from '../scripts/payload.js';
 import { LINUX_RUNTIME_BUILD_FILES } from '../scripts/stage-app.js';
@@ -30,10 +31,14 @@ const PACKAGED: AppLayout = {
 
 describe('resolveAppPaths', () => {
   it('points the launcher at the packaged CLI rather than a developer checkout', () => {
-    expect(resolveAppPaths(PACKAGED).cliEntry).toBe(
-      '/Applications/mlx-node.app/Contents/Resources/app/node_modules/@mlx-node/cli/dist/cli.js',
-    );
+    expect(resolveAppPaths(PACKAGED).cliEntry).toBe('/Applications/mlx-node.app/Contents/Resources/app/dist/cli.js');
     expect(resolveAppPaths(DEV).cliEntry).toBe('/repo/packages/cli/dist/cli.js');
+  });
+  it('starts only files the staged app holds', () => {
+    const paths = resolveAppPaths(PACKAGED);
+    for (const entry of [paths.cliEntry, paths.sidecarEntry, paths.controlPanelEntry, paths.controlPanelPreload]) {
+      expect(APP_RUNTIME_FILES).toContain(relative(PACKAGED.appPath, entry).split(sep).join('/'));
+    }
   });
   it('serves the dashboard workspace build in dev', () => {
     // `vp build` in packages/dashboard/ui writes here, so a UI rebuild is live on

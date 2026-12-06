@@ -5,7 +5,7 @@
  *   yarn workspace @mlx-node/desktop package:windows --app-version 0.0.25
  *   yarn workspace @mlx-node/desktop package:windows --app-version 0.0.25 --skip-msix
  *
- * The installer installs Portato.exe, the staged JS closure, the native addon,
+ * The installer installs Portato.exe, the bundled app, the native addon,
  * every CUDA/cuDNN/OpenBLAS runtime DLL, and the NVRTC headers to
  * `%LOCALAPPDATA%\Programs\Portato`.
  *
@@ -38,7 +38,7 @@ import { APP_NAME, APP_PUBLISHER } from '../src/app-name.js';
 import { bundleGoogleClient, bundledGoogleClientLine } from '../src/google-client.js';
 import { PayloadError } from './payload.js';
 import { assertSemver, ReleaseVersionError, windowsInstallerFileName, windowsMsixFileName } from './release-version.js';
-import { stageApp } from './stage-app.js';
+import { describeStage, stageApp } from './stage-app.js';
 import { verifyPackagedNativeRuntime } from './verify-cli.js';
 import { buildWindowsMsix, type BuildWindowsMsixResult, verifyWindowsMsix } from './windows-msix.js';
 import { buildWindowsInstaller, buildWindowsUninstaller, WINDOWS_EXECUTABLE_NAME } from './windows-nsis.js';
@@ -52,7 +52,6 @@ const STAGE = join(OUT, '.windows-stage');
 const STAGE_APP = join(STAGE, 'app');
 const UNINSTALLER_DIR = join(OUT, '.nsis-uninst');
 const WINDOWS_EXECUTABLE = APP_NAME;
-const RUNTIME_ROOTS = ['@mlx-node/server', '@mlx-node/dashboard', '@mlx-node/cli', 'electron-updater'];
 
 export interface PackageWindowsArgs {
   skipMsix: boolean;
@@ -174,14 +173,7 @@ async function packageApp(appVersion: string, iconPath: string): Promise<string>
     cpSync(join(payload.nativeDir, 'include', name), join(stagedNative, 'include', name), { recursive: true });
   }
 
-  const staged = stageApp({
-    repoRoot: REPO_ROOT,
-    desktopDir: payload.appDir,
-    stageDir: STAGE_APP,
-    roots: RUNTIME_ROOTS,
-    autoUpdates: false,
-    platform: 'win32',
-  });
+  const staged = await stageApp({ repoRoot: REPO_ROOT, stageDir: STAGE_APP, autoUpdates: false, platform: 'win32' });
   try {
     assertWindowsAppRuntimeAssets(STAGE_APP);
   } catch (error) {
@@ -191,7 +183,7 @@ async function packageApp(appVersion: string, iconPath: string): Promise<string>
     }
     throw error;
   }
-  console.log(`staged ${staged.externalCount} external + ${staged.workspaceCount} workspace packages`);
+  for (const line of describeStage(staged)) console.log(line);
   console.log(`staged ${payload.runtimeFiles.length - 1} native runtime DLLs`);
 
   console.log('packaging Windows ARM64…');
@@ -379,6 +371,7 @@ async function main(): Promise<void> {
       });
       verifyWindowsMsix({
         msixPath: msixResult.msixPath,
+        appPath,
         expectedVersion: appVersion,
         runtimeFiles: packaged.runtimeFiles,
         identity: msixResult.identity,

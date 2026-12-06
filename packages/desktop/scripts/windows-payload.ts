@@ -3,24 +3,21 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { brokenAppImports } from './app-imports.js';
+import { APP_RUNTIME_DIRS, APP_RUNTIME_FILES } from './app-layout.js';
 import { PayloadError } from './payload.js';
 
 export const WINDOWS_ADDON = 'mlx-core.win32-arm64-msvc.node';
 
-/** Required native addons and pdfjs-dist entry scripts inside a staged Windows ARM64 app. */
+/** Bundle entries, kept packages and the Windows ARM64 native addons inside a staged Windows ARM64 app. */
 export const WINDOWS_APP_RUNTIME_FILES = [
+  ...APP_RUNTIME_FILES,
   'node_modules/@napi-rs/canvas-win32-arm64-msvc/skia.win32-arm64-msvc.node',
   'node_modules/@napi-rs/keyring-win32-arm64-msvc/keyring.win32-arm64-msvc.node',
-  'node_modules/pdfjs-dist/legacy/build/pdf.mjs',
-  'node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs',
 ] as const;
 
 /** Required pdfjs-dist runtime asset directories inside a staged Windows ARM64 app. */
-export const WINDOWS_APP_RUNTIME_DIRS = [
-  'node_modules/pdfjs-dist/wasm',
-  'node_modules/pdfjs-dist/cmaps',
-  'node_modules/pdfjs-dist/standard_fonts',
-] as const;
+export const WINDOWS_APP_RUNTIME_DIRS = APP_RUNTIME_DIRS;
 
 function hasNonEmptyRegularFile(dir: string): boolean {
   const stack: string[] = [dir];
@@ -38,8 +35,8 @@ function hasNonEmptyRegularFile(dir: string): boolean {
 }
 
 /**
- * Fail closed if the staged/packaged Windows ARM64 app is missing required
- * native `.node` addons or `pdfjs-dist` runtime assets.
+ * Fail closed if the staged/packaged Windows ARM64 app is missing a bundle entry, a bundle file one of its scripts
+ * imports, a kept package, a native `.node` addon, or `pdfjs-dist` runtime assets.
  */
 export function assertWindowsAppRuntimeAssets(appDir: string): void {
   const missing: string[] = [];
@@ -60,6 +57,7 @@ export function assertWindowsAppRuntimeAssets(appDir: string): void {
       missing.push(relDir);
     }
   }
+  missing.push(...brokenAppImports(appDir));
   if (missing.length > 0) {
     throw new PayloadError(
       `Packaged Windows app is missing required runtime assets in ${appDir}:\n  ${missing.join('\n  ')}`,

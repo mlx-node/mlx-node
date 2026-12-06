@@ -2,8 +2,10 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
-import { describe, expect, it } from 'vite-plus/test';
+import { afterAll, beforeAll, describe, expect, it } from 'vite-plus/test';
 
+import { APP_ENTRIES, APP_KEPT_PACKAGES } from '../scripts/app-layout.js';
+import { stageApp } from '../scripts/stage-app.js';
 import {
   buildPackagedCoreAddonProbeScript,
   buildPackagedRuntimeProbeScript,
@@ -110,22 +112,27 @@ describe('buildPackagedRuntimeProbeScript', () => {
 
 describe('verifyPackagedNativeRuntime', () => {
   const repoRoot = resolve(import.meta.dirname, '..', '..', '..');
-  const clairicPdfDist = join(repoRoot, 'node_modules', '@mlx-node', 'lm', 'dist', 'clairic-pdf.js');
   const hasRuntimeDeps =
-    existsSync(clairicPdfDist) &&
-    existsSync(join(repoRoot, 'node_modules', '@napi-rs', 'keyring', 'package.json')) &&
-    existsSync(join(repoRoot, 'node_modules', '@napi-rs', 'canvas', 'package.json')) &&
-    existsSync(join(repoRoot, 'node_modules', 'pdfjs-dist', 'package.json'));
+    Object.values(APP_ENTRIES).every((entry) =>
+      existsSync(join(repoRoot, 'packages', entry.package.slice('@mlx-node/'.length), entry.file)),
+    ) &&
+    Object.keys(APP_KEPT_PACKAGES).every((name) => existsSync(join(repoRoot, 'node_modules', name, 'package.json')));
+  const stage = mkdtempSync(join(tmpdir(), 'mlx-runtime-probe-app-'));
+  const appDir = join(stage, 'app');
+  beforeAll(async () => {
+    if (hasRuntimeDeps) await stageApp({ repoRoot, stageDir: appDir });
+  });
+  afterAll(() => rmSync(stage, { recursive: true, force: true }));
 
   it.skipIf(!hasRuntimeDeps)(
-    'exercises Keyring, Canvas, pdfjs-dist assets, and Clairic PDF rasterization in a live subprocess',
+    'exercises Keyring, Canvas, pdfjs-dist assets, and Clairic PDF rasterization of a staged app in a live subprocess',
     () => {
       const home = mkdtempSync(join(tmpdir(), 'mlx-runtime-probe-test-'));
       try {
         expect(() =>
           verifyPackagedNativeRuntime({
             executable: process.execPath,
-            appDir: repoRoot,
+            appDir,
             home,
           }),
         ).not.toThrow();
@@ -160,7 +167,7 @@ describe('bundledCliConfig', () => {
       ),
     ).toEqual({
       executable: '/opt/Portato/portato',
-      entry: '/opt/Portato/resources/app/node_modules/@mlx-node/cli/dist/cli.js',
+      entry: '/opt/Portato/resources/app/dist/cli.js',
       nativeAddon: '/opt/Portato/resources/native/mlx-core.linux-arm64-gnu.node',
       modelsDir: '/tmp/home/models',
     });
@@ -337,9 +344,9 @@ describe('driver library directory on GPU-less Linux runners', () => {
     const resources = join(root, 'resources');
     const log = join(root, 'calls.log');
     const executable = join(root, 'portato');
-    mkdirSync(join(resources, 'app', 'node_modules', '@mlx-node', 'cli', 'dist'), { recursive: true });
+    mkdirSync(join(resources, 'app', 'dist'), { recursive: true });
     mkdirSync(join(resources, 'native'), { recursive: true });
-    writeFileSync(join(resources, 'app', 'node_modules', '@mlx-node', 'cli', 'dist', 'cli.js'), '');
+    writeFileSync(join(resources, 'app', 'dist', 'cli.js'), '');
     writeFileSync(join(resources, 'native', 'addon.node'), '');
     writeFileSync(
       executable,
