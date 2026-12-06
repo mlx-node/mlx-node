@@ -321,7 +321,7 @@ pub struct AsyncPleLookup {
 }
 
 #[cfg(not(unix))]
-pub(in super::super) struct AsyncPleLookup {
+pub struct AsyncPleLookup {
     _never: std::convert::Infallible,
 }
 
@@ -544,7 +544,7 @@ impl Store {
 
     #[cfg(not(unix))]
     #[inline]
-    pub(in super::super) fn can_direct_inline(&self, _name: &str) -> bool {
+    pub fn can_direct_inline(&self, _name: &str) -> bool {
         false
     }
 

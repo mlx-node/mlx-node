@@ -57,7 +57,7 @@ pub fn install() -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn install() -> bool {
+pub fn install() -> bool {
     false
 }
 
