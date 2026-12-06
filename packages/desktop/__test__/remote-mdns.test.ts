@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import type { NetworkInterfaceInfo } from 'node:os';
 
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
@@ -22,6 +23,8 @@ import {
   type MdnsMessageHandler,
   type MdnsSocket,
   PORTATO_SERVICE_TYPE,
+  type UdpDgramSocket,
+  createUdpMdnsSocket,
   decodeDnsPacket,
   decodeTxtData,
   encodeDnsQuery,
@@ -599,15 +602,32 @@ describe('sanitizeDnsLabel and listLocalLanAddresses', () => {
     expect(sanitized).toBe('🚀'.repeat(15));
   });
 
-  it('orders RFC1918 before other unicast and link-local Thunderbolt, skipping loopback/internal/awdl', () => {
+  it('filters fe80:: and ignored Apple/VM interfaces, and orders primary en* before bridge100 and Thunderbolt', () => {
+    // Deliberately put bridge100 BEFORE en0 to verify sorting by interfacePriority, not insertion order.
     const interfaces: NodeJS.Dict<NetworkInterfaceInfo[]> = {
       lo0: [makeIface('127.0.0.1', 'IPv4', true), makeIface('::1', 'IPv6', true)],
-      awdl0: [makeIface('fe80::aede:48ff:fe00:1122', 'IPv6', false)],
-      llw0: [makeIface('fe80::1234', 'IPv6', false)],
+      awdl0: [makeIface('fe80::aede:48ff:fe00:1122', 'IPv6', false), makeIface('fd00:a0::1', 'IPv6', false)],
+      llw0: [makeIface('fe80::1234', 'IPv6', false), makeIface('fd00:11::1', 'IPv6', false)],
+      anpi0: [makeIface('169.254.99.1', 'IPv4', false), makeIface('fd99::1', 'IPv6', false)],
+      ap1: [makeIface('192.168.2.1', 'IPv4', false), makeIface('fd00:a1::1', 'IPv6', false)],
+      vmenet0: [makeIface('192.168.64.2', 'IPv4', false), makeIface('fd64::2', 'IPv6', false)],
+      feth0: [makeIface('192.168.77.1', 'IPv4', false)],
+      gif0: [makeIface('192.168.78.1', 'IPv4', false)],
+      stf0: [makeIface('2002::1', 'IPv6', false)],
+      utun0: [makeIface('fe80::aaaa:1', 'IPv6', false)],
+      bridge100: [
+        makeIface('192.168.139.3', 'IPv4', false),
+        makeIface('fe80::b100%bridge100', 'IPv6', false),
+        makeIface('fd00:b100::3', 'IPv6', false),
+      ],
       bridge0: [makeIface('169.254.10.20', 'IPv4', false)],
-      utun3: [makeIface('100.64.0.5', 'IPv4', false)],
+      utun3: [
+        makeIface('100.64.0.5', 'IPv4', false),
+        makeIface('fd7a::1', 'IPv6', false),
+        makeIface('fe80::3333%utun3', 'IPv6', false),
+      ],
       en0: [
-        makeIface('192.168.1.50', 'IPv4', false),
+        makeIface('192.168.31.108', 'IPv4', false),
         makeIface('fe80::abcd%en0', 'IPv6', false),
         makeIface('2001:db8::5', 'IPv6', false),
         makeIface('fd12:3456::1', 'IPv6', false),
@@ -615,16 +635,37 @@ describe('sanitizeDnsLabel and listLocalLanAddresses', () => {
       en1: [makeIface('10.0.0.12', 'IPv4', false), makeIface('0.0.0.0', 'IPv4', false)],
     };
 
-    const result = listLocalLanAddresses(interfaces);
-    expect(result.ipv4).toEqual(['192.168.1.50', '10.0.0.12', '100.64.0.5', '169.254.10.20']);
-    expect(result.ipv6).toEqual(['fd12:3456::1', '2001:db8::5', 'fe80::abcd']);
+    const result = listLocalLanAddresses(interfaces, 'darwin');
+    expect(result.ipv4).toEqual(['192.168.31.108', '10.0.0.12', '192.168.139.3', '100.64.0.5', '169.254.10.20']);
+    expect(result.ipv6).toEqual(['fd12:3456::1', 'fd7a::1', 'fd00:b100::3', '2001:db8::5']);
 
     // Thunderbolt-only host still advertises its 169.254.x.x link-local address.
-    const thunderboltOnly = listLocalLanAddresses({
-      lo0: [makeIface('127.0.0.1', 'IPv4', true)],
-      bridge0: [makeIface('169.254.42.7', 'IPv4', false)],
-    });
+    const thunderboltOnly = listLocalLanAddresses(
+      {
+        lo0: [makeIface('127.0.0.1', 'IPv4', true)],
+        bridge0: [makeIface('169.254.42.7', 'IPv4', false)],
+      },
+      'darwin',
+    );
     expect(thunderboltOnly.ipv4).toEqual(['169.254.42.7']);
+  });
+
+  it('preserves Linux ap0 access-point interfaces while still skipping awdl/llw/gif/stf on non-darwin platforms', () => {
+    const interfaces: NodeJS.Dict<NetworkInterfaceInfo[]> = {
+      lo: [makeIface('127.0.0.1', 'IPv4', true), makeIface('::1', 'IPv6', true)],
+      awdl0: [makeIface('192.168.90.1', 'IPv4', false)],
+      llw0: [makeIface('192.168.91.1', 'IPv4', false)],
+      gif0: [makeIface('192.168.92.1', 'IPv4', false)],
+      stf0: [makeIface('2002::1', 'IPv6', false)],
+      ap0: [makeIface('192.168.4.1', 'IPv4', false), makeIface('fd40::1', 'IPv6', false)],
+      eth0: [makeIface('192.168.1.20', 'IPv4', false)],
+      docker0: [makeIface('172.17.0.1', 'IPv4', false)],
+    };
+
+    const result = listLocalLanAddresses(interfaces, 'linux');
+    // eth0 (tier 0) precedes ap0 (tier 1) which precedes docker0 (tier 2)
+    expect(result.ipv4).toEqual(['192.168.1.20', '192.168.4.1', '172.17.0.1']);
+    expect(result.ipv6).toEqual(['fd40::1']);
   });
 });
 
@@ -1431,5 +1472,780 @@ describe('MdnsAdvertiser and MdnsBrowser', () => {
     expect(decoded!.v).toBe('1');
     expect(decoded!.id).toBe('safe-host');
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  it('drops bare fe80:: AAAA records from discovered peers and omits peers with only fe80:: while preserving loopback', async () => {
+    const bus = createMockMdnsBus();
+    const nowMs = 40_000;
+
+    const browser = new MdnsBrowser({
+      socketFactory: bus.createSocketFactory('192.168.31.50'),
+      now: () => nowMs,
+      queryIntervalMs: 60_000,
+    });
+
+    await browser.start();
+
+    // 1. Peer advertising both valid IPv4/ULA and bare fe80:: -> fe80:: stripped cleanly.
+    bus.inject(
+      encodeDnsResponse([
+        { name: PORTATO_SERVICE_TYPE, type: DNS_TYPE_PTR, ttl: 120, data: 'Mixed._portato._tcp.local' },
+        {
+          name: 'Mixed._portato._tcp.local',
+          type: DNS_TYPE_SRV,
+          ttl: 120,
+          flush: true,
+          data: { priority: 0, weight: 0, port: 8443, target: 'portato-mixed001.local' },
+        },
+        {
+          name: 'Mixed._portato._tcp.local',
+          type: DNS_TYPE_TXT,
+          ttl: 120,
+          flush: true,
+          data: { v: '1', id: 'mixed-host', fp: 'aaaa', cap: 'inference', name: 'Mixed Studio' },
+        },
+        { name: 'portato-mixed001.local', type: DNS_TYPE_A, ttl: 120, flush: true, data: '192.168.31.108' },
+        { name: 'portato-mixed001.local', type: DNS_TYPE_AAAA, ttl: 120, flush: true, data: 'fe80::1' },
+        { name: 'portato-mixed001.local', type: DNS_TYPE_AAAA, ttl: 120, flush: true, data: 'febf::dead:beef' },
+        { name: 'portato-mixed001.local', type: DNS_TYPE_AAAA, ttl: 120, flush: true, data: 'fd12::108' },
+      ]),
+    );
+
+    // 2. Peer advertising ONLY bare fe80:: -> undialable, must NOT be emitted.
+    bus.inject(
+      encodeDnsResponse([
+        { name: PORTATO_SERVICE_TYPE, type: DNS_TYPE_PTR, ttl: 120, data: 'LinkOnly._portato._tcp.local' },
+        {
+          name: 'LinkOnly._portato._tcp.local',
+          type: DNS_TYPE_SRV,
+          ttl: 120,
+          flush: true,
+          data: { priority: 0, weight: 0, port: 8443, target: 'portato-linkonly.local' },
+        },
+        {
+          name: 'LinkOnly._portato._tcp.local',
+          type: DNS_TYPE_TXT,
+          ttl: 120,
+          flush: true,
+          data: { v: '1', id: 'link-only-host', fp: 'bbbb', cap: 'inference', name: 'Link Only' },
+        },
+        { name: 'portato-linkonly.local', type: DNS_TYPE_AAAA, ttl: 120, flush: true, data: 'fe80::abcd' },
+      ]),
+    );
+
+    // 3. Local loopback peer (127.0.0.1 / ::1) -> still preserved for local loopback tests.
+    bus.inject(
+      encodeDnsResponse([
+        { name: PORTATO_SERVICE_TYPE, type: DNS_TYPE_PTR, ttl: 120, data: 'Loopback._portato._tcp.local' },
+        {
+          name: 'Loopback._portato._tcp.local',
+          type: DNS_TYPE_SRV,
+          ttl: 120,
+          flush: true,
+          data: { priority: 0, weight: 0, port: 8443, target: 'portato-loopback.local' },
+        },
+        {
+          name: 'Loopback._portato._tcp.local',
+          type: DNS_TYPE_TXT,
+          ttl: 120,
+          flush: true,
+          data: { v: '1', id: 'loopback-host', fp: 'cccc', cap: 'inference', name: 'Loopback Studio' },
+        },
+        { name: 'portato-loopback.local', type: DNS_TYPE_A, ttl: 120, flush: true, data: '127.0.0.1' },
+        { name: 'portato-loopback.local', type: DNS_TYPE_AAAA, ttl: 120, flush: true, data: '::1' },
+      ]),
+    );
+
+    const peers = browser.getPeers();
+    expect(peers.map((p) => ({ hostId: p.hostId, addresses: p.addresses }))).toEqual([
+      { hostId: 'loopback-host', addresses: ['127.0.0.1', '::1'] },
+      { hostId: 'mixed-host', addresses: ['192.168.31.108', 'fd12::108'] },
+    ]);
+
+    // 4. Cache-flush AAAA packet containing only fe80:: flushes stale fd12::108 while keeping IPv4.
+    bus.inject(
+      encodeDnsResponse([
+        { name: 'portato-mixed001.local', type: DNS_TYPE_AAAA, ttl: 120, flush: true, data: 'fe80::2' },
+      ]),
+    );
+    expect(browser.getPeers().find((p) => p.hostId === 'mixed-host')?.addresses).toEqual(['192.168.31.108']);
+
+    await browser.stop();
+  });
+
+  it('prefers reachable sender IP and preserves advertiser wire order without dual-homed oscillation', async () => {
+    const bus = createMockMdnsBus();
+    let nowMs = 60_000;
+
+    const browser = new MdnsBrowser({
+      socketFactory: bus.createSocketFactory('192.168.31.50'),
+      now: () => nowMs,
+      queryIntervalMs: 60_000,
+    });
+
+    const changeSnapshots: DiscoveredMdnsPeer[][] = [];
+    browser.on('change', (peers) => changeSnapshots.push(peers));
+
+    await browser.start();
+
+    const buildMultiNicResponse = (hostId: string, instance: string, target: string, ips: string[]): Buffer =>
+      encodeDnsResponse([
+        { name: PORTATO_SERVICE_TYPE, type: DNS_TYPE_PTR, ttl: 120, data: instance },
+        {
+          name: instance,
+          type: DNS_TYPE_SRV,
+          ttl: 120,
+          flush: true,
+          data: { priority: 0, weight: 0, port: 8443, target },
+        },
+        {
+          name: instance,
+          type: DNS_TYPE_TXT,
+          ttl: 120,
+          flush: true,
+          data: { v: '1', id: hostId, fp: 'abcd', cap: 'inference', name: hostId },
+        },
+        ...ips.map((ip): DnsRecord => ({
+          name: target,
+          type: DNS_TYPE_A,
+          ttl: 120,
+          flush: true,
+          data: ip,
+        })),
+      ]);
+
+    // 1. Even without a sender IP match, advertiser wire order keeps en0 (192.168.31.108) before
+    //    bridge100 (192.168.139.3) instead of alphabetical localeCompare ordering.
+    const wireOrderPkt = buildMultiNicResponse(
+      'wire-order-host',
+      'WireOrder._portato._tcp.local',
+      'portato-wire0001.local',
+      ['192.168.31.108', '192.168.139.3'],
+    );
+    bus.inject(wireOrderPkt, '192.168.99.1');
+    expect(browser.getPeers().find((p) => p.hostId === 'wire-order-host')?.addresses).toEqual([
+      '192.168.31.108',
+      '192.168.139.3',
+    ]);
+
+    // 2. Dual-homed receipt: first packet arrives from en0 (including IPv4-mapped ::ffff: format),
+    //    second arrives from bridge100 -> stays stable with en0 first (no oscillation or extra change events).
+    const dualHomedPkt = buildMultiNicResponse(
+      'dual-homed-host',
+      'DualHomed._portato._tcp.local',
+      'portato-dual0001.local',
+      ['192.168.31.108', '192.168.139.3'],
+    );
+    bus.inject(dualHomedPkt, '::ffff:192.168.31.108');
+    expect(browser.getPeers().find((p) => p.hostId === 'dual-homed-host')?.addresses).toEqual([
+      '192.168.31.108',
+      '192.168.139.3',
+    ]);
+
+    const changesBeforeSecondNic = changeSnapshots.length;
+    nowMs += 500;
+    bus.inject(dualHomedPkt, '192.168.139.3');
+    expect(browser.getPeers().find((p) => p.hostId === 'dual-homed-host')?.addresses).toEqual([
+      '192.168.31.108',
+      '192.168.139.3',
+    ]);
+    nowMs += 500;
+    bus.inject(dualHomedPkt, '192.168.31.108');
+    expect(browser.getPeers().find((p) => p.hostId === 'dual-homed-host')?.addresses).toEqual([
+      '192.168.31.108',
+      '192.168.139.3',
+    ]);
+    expect(changeSnapshots).toHaveLength(changesBeforeSecondNic);
+
+    // 3. Thunderbolt-only client receives packet from 169.254.10.20 advertising RFC1918 + Thunderbolt ->
+    //    reachable sender 169.254.10.20 sorts first ahead of unreachable 192.168.31.108.
+    const tbPkt = buildMultiNicResponse(
+      'thunderbolt-host',
+      'Thunderbolt._portato._tcp.local',
+      'portato-tb000001.local',
+      ['192.168.31.108', '169.254.10.20'],
+    );
+    bus.inject(tbPkt, '169.254.10.20');
+    expect(browser.getPeers().find((p) => p.hostId === 'thunderbolt-host')?.addresses).toEqual([
+      '169.254.10.20',
+      '192.168.31.108',
+    ]);
+
+    await browser.stop();
+  });
+
+  it('hands off preferred address when sender match expires on a lost route while alternate NIC keeps refreshing', async () => {
+    const bus = createMockMdnsBus();
+    let nowMs = 100_000;
+
+    const browser = new MdnsBrowser({
+      socketFactory: bus.createSocketFactory('192.168.31.50'),
+      now: () => nowMs,
+      queryIntervalMs: 60_000,
+    });
+
+    const changeSnapshots: DiscoveredMdnsPeer[][] = [];
+    browser.on('change', (peers) => changeSnapshots.push(peers));
+
+    await browser.start();
+
+    const pkt = encodeDnsResponse([
+      { name: PORTATO_SERVICE_TYPE, type: DNS_TYPE_PTR, ttl: 120, data: 'Handoff._portato._tcp.local' },
+      {
+        name: 'Handoff._portato._tcp.local',
+        type: DNS_TYPE_SRV,
+        ttl: 120,
+        flush: true,
+        data: { priority: 0, weight: 0, port: 8443, target: 'portato-handoff1.local' },
+      },
+      {
+        name: 'Handoff._portato._tcp.local',
+        type: DNS_TYPE_TXT,
+        ttl: 120,
+        flush: true,
+        data: { v: '1', id: 'handoff-host', fp: 'abcd', cap: 'inference', name: 'Handoff Studio' },
+      },
+      { name: 'portato-handoff1.local', type: DNS_TYPE_A, ttl: 120, flush: true, data: '192.168.31.108' },
+      { name: 'portato-handoff1.local', type: DNS_TYPE_A, ttl: 120, flush: true, data: '192.168.139.3' },
+    ]);
+
+    // Initially packets arrive from both NICs -> primary en0 (.108) is first.
+    bus.inject(pkt, '192.168.31.108');
+    bus.inject(pkt, '192.168.139.3');
+    expect(browser.getPeers()[0]?.addresses).toEqual(['192.168.31.108', '192.168.139.3']);
+    expect(changeSnapshots).toHaveLength(1);
+
+    // Client loses route to .108 while host keeps advertising both A records and only .139.3 arrives.
+    // Within MAX_SENDER_MATCH_TTL_MS (45s), .108 stays ranked first without flapping.
+    nowMs += 20_000;
+    bus.inject(pkt, '192.168.139.3');
+    expect(browser.getPeers()[0]?.addresses).toEqual(['192.168.31.108', '192.168.139.3']);
+    expect(changeSnapshots).toHaveLength(1);
+
+    nowMs += 20_000;
+    bus.inject(pkt, '192.168.139.3');
+    expect(browser.getPeers()[0]?.addresses).toEqual(['192.168.31.108', '192.168.139.3']);
+    expect(changeSnapshots).toHaveLength(1);
+
+    // Once past 45s without a packet from .108, .108's sender match expires and .139.3 takes over + emits 'change'.
+    nowMs += 10_000;
+    bus.inject(pkt, '192.168.139.3');
+    expect(browser.getPeers()[0]?.addresses).toEqual(['192.168.139.3', '192.168.31.108']);
+    expect(changeSnapshots).toHaveLength(2);
+    expect(changeSnapshots[1]![0]?.addresses).toEqual(['192.168.139.3', '192.168.31.108']);
+
+    await browser.stop();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. createUdpMdnsSocket Serialized Multicast Queue & Dynamic Membership
+// ---------------------------------------------------------------------------
+
+interface PendingMockSend {
+  buf: Buffer;
+  port: number;
+  address: string;
+  multicastInterfaceAtCall: string;
+  callback: ((error: Error | null, bytes: number) => void) | undefined;
+}
+
+interface TransmittedMockSend {
+  payload: string;
+  port: number;
+  address: string;
+  multicastInterfaceAtCall: string;
+  multicastInterfaceAtTransmit: string;
+}
+
+class FakeDgramSocket extends EventEmitter implements UdpDgramSocket {
+  currentMulticastInterface = '0.0.0.0';
+  interfaceHistory: string[] = [];
+  membershipCalls: Array<{ multicastAddress: string; iface: string | undefined }> = [];
+  dropMembershipCalls: Array<{ multicastAddress: string; iface: string | undefined }> = [];
+  pendingSends: PendingMockSend[] = [];
+  transmitted: TransmittedMockSend[] = [];
+  inFlightCount = 0;
+  maxConcurrentInFlight = 0;
+  closeCalls = 0;
+  isClosed = false;
+  sendAfterCloseCalls = 0;
+  setIfaceAfterCloseCalls = 0;
+
+  onAddMembership?: (multicastAddress: string, iface?: string) => void;
+  onDropMembership?: (multicastAddress: string, iface?: string) => void;
+  onSetMulticastInterface?: (iface: string) => void;
+  onSend?: (buf: Buffer, port: number, address: string, iface: string) => void;
+
+  bind(_port: number): void {
+    queueMicrotask(() => {
+      this.emit('listening');
+    });
+  }
+
+  setMulticastTTL(_ttl: number): void {
+    // no-op
+  }
+
+  setMulticastLoopback(_flag: boolean): void {
+    // no-op
+  }
+
+  addMembership(multicastAddress: string, multicastInterface?: string): void {
+    this.membershipCalls.push({ multicastAddress, iface: multicastInterface });
+    this.onAddMembership?.(multicastAddress, multicastInterface);
+  }
+
+  dropMembership(multicastAddress: string, multicastInterface?: string): void {
+    this.dropMembershipCalls.push({ multicastAddress, iface: multicastInterface });
+    this.onDropMembership?.(multicastAddress, multicastInterface);
+  }
+
+  setMulticastInterface(multicastInterface: string): void {
+    if (this.isClosed) {
+      this.setIfaceAfterCloseCalls++;
+      throw new Error('socket already closed');
+    }
+    this.onSetMulticastInterface?.(multicastInterface);
+    this.currentMulticastInterface = multicastInterface;
+    this.interfaceHistory.push(multicastInterface);
+  }
+
+  send(msg: Buffer, port: number, address: string, callback?: (error: Error | null, bytes: number) => void): void {
+    if (this.isClosed) {
+      this.sendAfterCloseCalls++;
+      throw new Error('socket already closed');
+    }
+    this.onSend?.(msg, port, address, this.currentMulticastInterface);
+    this.inFlightCount++;
+    if (this.inFlightCount > this.maxConcurrentInFlight) {
+      this.maxConcurrentInFlight = this.inFlightCount;
+    }
+    this.pendingSends.push({
+      buf: Buffer.from(msg),
+      port,
+      address,
+      multicastInterfaceAtCall: this.currentMulticastInterface,
+      callback,
+    });
+  }
+
+  flushNextSend(err: Error | null = null): TransmittedMockSend {
+    const next = this.pendingSends.shift();
+    if (!next) {
+      throw new Error('No pending send to flush');
+    }
+    this.inFlightCount--;
+    const record: TransmittedMockSend = {
+      payload: next.buf.toString('utf8'),
+      port: next.port,
+      address: next.address,
+      multicastInterfaceAtCall: next.multicastInterfaceAtCall,
+      multicastInterfaceAtTransmit: this.currentMulticastInterface,
+    };
+    this.transmitted.push(record);
+    next.callback?.(err, next.buf.length);
+    return record;
+  }
+
+  flushAllSends(): void {
+    while (this.pendingSends.length > 0) {
+      this.flushNextSend();
+    }
+  }
+
+  close(callback?: () => void): void {
+    this.closeCalls++;
+    this.isClosed = true;
+    callback?.();
+  }
+
+  unref(): void {
+    // no-op
+  }
+}
+
+describe('createUdpMdnsSocket', () => {
+  it('serializes setMulticastInterface and async send() across multi-homed NICs and back-to-back sends', async () => {
+    const fakeSock = new FakeDgramSocket();
+    const mdnsSock = await createUdpMdnsSocket({
+      dgramSocketFactory: () => fakeSock,
+      getLocalIpv4: () => ['192.168.31.108', '192.168.139.3'],
+    });
+
+    // Enqueue two multicast packets back-to-back before any async send completes.
+    mdnsSock.send(Buffer.from('pkt-1'), MDNS_PORT, MDNS_ADDR);
+    mdnsSock.send(Buffer.from('pkt-2'), MDNS_PORT, MDNS_ADDR);
+
+    // Only the FIRST NIC for pkt-1 may be in flight; IP_MULTICAST_IF must NOT be overwritten yet.
+    expect(fakeSock.pendingSends).toHaveLength(1);
+    expect(fakeSock.currentMulticastInterface).toBe('192.168.31.108');
+    expect(fakeSock.interfaceHistory).toEqual(['192.168.31.108']);
+
+    // Flush pkt-1 on en0 -> advances to pkt-1 on bridge100.
+    fakeSock.flushNextSend();
+    expect(fakeSock.pendingSends).toHaveLength(1);
+    expect(fakeSock.currentMulticastInterface).toBe('192.168.139.3');
+
+    // Flush pkt-1 on bridge100 -> advances to pkt-2 on en0.
+    fakeSock.flushNextSend();
+    expect(fakeSock.pendingSends).toHaveLength(1);
+    expect(fakeSock.currentMulticastInterface).toBe('192.168.31.108');
+
+    // Flush pkt-2 on en0 -> advances to pkt-2 on bridge100.
+    fakeSock.flushNextSend();
+    expect(fakeSock.pendingSends).toHaveLength(1);
+    expect(fakeSock.currentMulticastInterface).toBe('192.168.139.3');
+
+    // Flush pkt-2 on bridge100 -> queue empty.
+    fakeSock.flushNextSend();
+    expect(fakeSock.pendingSends).toHaveLength(0);
+
+    expect(fakeSock.maxConcurrentInFlight).toBe(1);
+    expect(fakeSock.transmitted).toEqual([
+      {
+        payload: 'pkt-1',
+        port: MDNS_PORT,
+        address: MDNS_ADDR,
+        multicastInterfaceAtCall: '192.168.31.108',
+        multicastInterfaceAtTransmit: '192.168.31.108',
+      },
+      {
+        payload: 'pkt-1',
+        port: MDNS_PORT,
+        address: MDNS_ADDR,
+        multicastInterfaceAtCall: '192.168.139.3',
+        multicastInterfaceAtTransmit: '192.168.139.3',
+      },
+      {
+        payload: 'pkt-2',
+        port: MDNS_PORT,
+        address: MDNS_ADDR,
+        multicastInterfaceAtCall: '192.168.31.108',
+        multicastInterfaceAtTransmit: '192.168.31.108',
+      },
+      {
+        payload: 'pkt-2',
+        port: MDNS_PORT,
+        address: MDNS_ADDR,
+        multicastInterfaceAtCall: '192.168.139.3',
+        multicastInterfaceAtTransmit: '192.168.139.3',
+      },
+    ]);
+
+    await mdnsSock.close();
+  });
+
+  it('continues past synchronous throws on individual interfaces and falls back to 0.0.0.0 if all interfaces fail', async () => {
+    const fakeSock = new FakeDgramSocket();
+    let failAll = false;
+    fakeSock.onSetMulticastInterface = (iface) => {
+      if (iface === '192.168.31.108') {
+        throw new Error('ENETDOWN');
+      }
+      if (failAll && iface === '192.168.139.3') {
+        throw new Error('EHOSTUNREACH');
+      }
+    };
+    fakeSock.onSend = (_buf, _port, _addr, iface) => {
+      if (failAll && iface === '10.0.0.5') {
+        throw new Error('ENETUNREACH');
+      }
+    };
+
+    let currentIfaces = ['192.168.31.108', '192.168.139.3'];
+    const mdnsSock = await createUdpMdnsSocket({
+      dgramSocketFactory: () => fakeSock,
+      getLocalIpv4: () => currentIfaces,
+    });
+
+    // First NIC throws in setMulticastInterface -> second NIC still transmits cleanly.
+    mdnsSock.send(Buffer.from('partial-ok'), MDNS_PORT, MDNS_ADDR);
+    expect(fakeSock.pendingSends).toHaveLength(1);
+    expect(fakeSock.currentMulticastInterface).toBe('192.168.139.3');
+    fakeSock.flushAllSends();
+    expect(fakeSock.transmitted.map((t) => [t.payload, t.multicastInterfaceAtTransmit])).toEqual([
+      ['partial-ok', '192.168.139.3'],
+    ]);
+
+    // All NICs throw synchronously (one in setMulticastInterface, one in send) -> falls back to 0.0.0.0.
+    failAll = true;
+    currentIfaces = ['192.168.31.108', '192.168.139.3', '10.0.0.5'];
+    mdnsSock.send(Buffer.from('fallback-pkt'), MDNS_PORT, MDNS_ADDR);
+    expect(fakeSock.pendingSends).toHaveLength(1);
+    expect(fakeSock.currentMulticastInterface).toBe('0.0.0.0');
+    fakeSock.flushAllSends();
+    expect(fakeSock.transmitted.map((t) => [t.payload, t.multicastInterfaceAtTransmit])).toEqual([
+      ['partial-ok', '192.168.139.3'],
+      ['fallback-pkt', '0.0.0.0'],
+    ]);
+
+    // Queue remains healthy for subsequent sends.
+    failAll = false;
+    currentIfaces = ['192.168.139.3'];
+    mdnsSock.send(Buffer.from('after-fallback'), MDNS_PORT, MDNS_ADDR);
+    fakeSock.flushAllSends();
+    expect(fakeSock.transmitted.at(-1)?.payload).toBe('after-fallback');
+
+    await mdnsSock.close();
+  });
+
+  it('dynamically joins newly-appearing IPv4 interfaces, re-joins returning IPs, and handles EADDRINUSE vs transient errors', async () => {
+    const fakeSock = new FakeDgramSocket();
+    let failIpOnce: string | null = '10.0.0.9';
+    let eaddrInUseIp: string | null = '192.168.139.3';
+
+    fakeSock.onAddMembership = (_group, iface) => {
+      if (iface === failIpOnce) {
+        failIpOnce = null;
+        const err = Object.assign(new Error('ENETDOWN'), { code: 'ENETDOWN' });
+        throw err;
+      }
+      if (iface === eaddrInUseIp) {
+        const err = Object.assign(new Error('EADDRINUSE'), { code: 'EADDRINUSE' });
+        throw err;
+      }
+    };
+
+    let currentIfaces: string[] = ['192.168.31.108', '192.168.139.3'];
+    const mdnsSock = await createUdpMdnsSocket({
+      dgramSocketFactory: () => fakeSock,
+      getLocalIpv4: () => currentIfaces,
+    });
+
+    // Startup joined both active NICs explicitly (no default fallback call since joinedIps.size > 0).
+    expect(fakeSock.membershipCalls).toEqual([
+      { multicastAddress: MDNS_ADDR, iface: '192.168.31.108' },
+      { multicastAddress: MDNS_ADDR, iface: '192.168.139.3' },
+    ]);
+
+    // Sending with unchanged NICs does not re-call addMembership (including the EADDRINUSE IP).
+    mdnsSock.send(Buffer.from('s1'), MDNS_PORT, MDNS_ADDR);
+    fakeSock.flushAllSends();
+    expect(fakeSock.membershipCalls).toHaveLength(2);
+
+    // New NIC appears (10.0.0.9 fails first with ENETDOWN -> must retry on next send).
+    currentIfaces = ['192.168.31.108', '192.168.139.3', '10.0.0.9'];
+    mdnsSock.send(Buffer.from('s2'), MDNS_PORT, MDNS_ADDR);
+    fakeSock.flushAllSends();
+    expect(fakeSock.membershipCalls).toHaveLength(3);
+    expect(fakeSock.membershipCalls[2]).toEqual({ multicastAddress: MDNS_ADDR, iface: '10.0.0.9' });
+
+    // Next send retries 10.0.0.9 and succeeds, then stops retrying.
+    mdnsSock.send(Buffer.from('s3'), MDNS_PORT, MDNS_ADDR);
+    fakeSock.flushAllSends();
+    expect(fakeSock.membershipCalls).toHaveLength(4);
+    expect(fakeSock.membershipCalls[3]).toEqual({ multicastAddress: MDNS_ADDR, iface: '10.0.0.9' });
+
+    mdnsSock.send(Buffer.from('s4'), MDNS_PORT, MDNS_ADDR);
+    fakeSock.flushAllSends();
+    expect(fakeSock.membershipCalls).toHaveLength(4);
+
+    // 192.168.31.108 disappears and later returns with the same IP -> must re-join cleanly!
+    currentIfaces = ['192.168.139.3', '10.0.0.9'];
+    mdnsSock.send(Buffer.from('s5'), MDNS_PORT, MDNS_ADDR);
+    fakeSock.flushAllSends();
+    expect(fakeSock.membershipCalls).toHaveLength(4);
+
+    currentIfaces = ['192.168.31.108', '192.168.139.3', '10.0.0.9'];
+    mdnsSock.send(Buffer.from('s6'), MDNS_PORT, MDNS_ADDR);
+    fakeSock.flushAllSends();
+    expect(fakeSock.membershipCalls).toHaveLength(5);
+    expect(fakeSock.membershipCalls[4]).toEqual({ multicastAddress: MDNS_ADDR, iface: '192.168.31.108' });
+
+    await mdnsSock.close();
+
+    // Offline boot: no NICs at startup -> joins default multicast membership once, then joins NIC when online.
+    const offlineSock = new FakeDgramSocket();
+    let offlineIfaces: string[] = [];
+    const offlineMdns = await createUdpMdnsSocket({
+      dgramSocketFactory: () => offlineSock,
+      getLocalIpv4: () => offlineIfaces,
+    });
+    expect(offlineSock.membershipCalls).toEqual([{ multicastAddress: MDNS_ADDR, iface: undefined }]);
+
+    offlineMdns.send(Buffer.from('still-offline'), MDNS_PORT, MDNS_ADDR);
+    offlineSock.flushAllSends();
+    expect(offlineSock.membershipCalls).toHaveLength(1);
+
+    offlineIfaces = ['192.168.31.108'];
+    offlineMdns.send(Buffer.from('now-online'), MDNS_PORT, MDNS_ADDR);
+    offlineSock.flushAllSends();
+    expect(offlineSock.membershipCalls).toEqual([
+      { multicastAddress: MDNS_ADDR, iface: undefined },
+      { multicastAddress: MDNS_ADDR, iface: '192.168.31.108' },
+    ]);
+
+    await offlineMdns.close();
+  });
+
+  it('drops stale kernel multicast memberships on non-darwin when transient interfaces disappear repeatedly', async () => {
+    const fakeSock = new FakeDgramSocket();
+    fakeSock.onDropMembership = (_group, iface) => {
+      if (iface === '10.99.1.1') {
+        // Best-effort: kernel errors on already-vanished NIC must not break cleanup.
+        throw Object.assign(new Error('EADDRNOTAVAIL'), { code: 'EADDRNOTAVAIL' });
+      }
+    };
+
+    let currentIfaces = ['192.168.31.108', '10.99.0.1'];
+    const mdnsSock = await createUdpMdnsSocket({
+      dgramSocketFactory: () => fakeSock,
+      getLocalIpv4: () => currentIfaces,
+      platform: 'linux',
+    });
+
+    // Rotate transient bridge/container IPs across multiple sends.
+    const transientIps = ['10.99.1.1', '10.99.2.1', '10.99.3.1'];
+    for (const nextIp of transientIps) {
+      currentIfaces = ['192.168.31.108', nextIp];
+      mdnsSock.send(Buffer.from(`rotate-${nextIp}`), MDNS_PORT, MDNS_ADDR);
+      fakeSock.flushAllSends();
+    }
+
+    // Finally remove the last transient IP.
+    currentIfaces = ['192.168.31.108'];
+    mdnsSock.send(Buffer.from('rotate-done'), MDNS_PORT, MDNS_ADDR);
+    fakeSock.flushAllSends();
+
+    expect(fakeSock.dropMembershipCalls).toEqual([
+      { multicastAddress: MDNS_ADDR, iface: '10.99.0.1' },
+      { multicastAddress: MDNS_ADDR, iface: '10.99.1.1' },
+      { multicastAddress: MDNS_ADDR, iface: '10.99.2.1' },
+      { multicastAddress: MDNS_ADDR, iface: '10.99.3.1' },
+    ]);
+
+    // If a previously-dropped transient IP returns later (including the one whose drop threw), it re-joins cleanly.
+    currentIfaces = ['192.168.31.108', '10.99.1.1'];
+    mdnsSock.send(Buffer.from('rejoin'), MDNS_PORT, MDNS_ADDR);
+    fakeSock.flushAllSends();
+    expect(fakeSock.membershipCalls.at(-1)).toEqual({ multicastAddress: MDNS_ADDR, iface: '10.99.1.1' });
+
+    await mdnsSock.close();
+  });
+
+  it('skips dropMembership on darwin when a secondary IP vanishes so XNU cannot drop surviving en0 membership, while still re-joining returning IPs', async () => {
+    const fakeSock = new FakeDgramSocket();
+    let currentIfaces = ['192.168.31.108', '192.168.139.3'];
+    const mdnsSock = await createUdpMdnsSocket({
+      dgramSocketFactory: () => fakeSock,
+      getLocalIpv4: () => currentIfaces,
+      platform: 'darwin',
+    });
+
+    expect(fakeSock.membershipCalls).toEqual([
+      { multicastAddress: MDNS_ADDR, iface: '192.168.31.108' },
+      { multicastAddress: MDNS_ADDR, iface: '192.168.139.3' },
+    ]);
+
+    // Secondary VM bridge IP vanishes -> must NOT call dropMembership on darwin.
+    currentIfaces = ['192.168.31.108'];
+    mdnsSock.send(Buffer.from('bridge-gone'), MDNS_PORT, MDNS_ADDR);
+    fakeSock.flushAllSends();
+    expect(fakeSock.dropMembershipCalls).toEqual([]);
+
+    // Returning IP still re-joins cleanly because it was removed from joinedIps.
+    currentIfaces = ['192.168.31.108', '192.168.139.3'];
+    mdnsSock.send(Buffer.from('bridge-back'), MDNS_PORT, MDNS_ADDR);
+    fakeSock.flushAllSends();
+    expect(fakeSock.dropMembershipCalls).toEqual([]);
+    expect(fakeSock.membershipCalls).toEqual([
+      { multicastAddress: MDNS_ADDR, iface: '192.168.31.108' },
+      { multicastAddress: MDNS_ADDR, iface: '192.168.139.3' },
+      { multicastAddress: MDNS_ADDR, iface: '192.168.139.3' },
+    ]);
+
+    await mdnsSock.close();
+  });
+
+  it('waits for queued goodbye sends to flush on close(), rejects new sends, and bounds stalled sends', async () => {
+    // Part A: close() drains in-flight + queued sends before closing underlying socket.
+    const fakeSock = new FakeDgramSocket();
+    const mdnsSock = await createUdpMdnsSocket({
+      dgramSocketFactory: () => fakeSock,
+      getLocalIpv4: () => ['192.168.31.108', '192.168.139.3'],
+    });
+
+    mdnsSock.send(Buffer.from('goodbye-1'), MDNS_PORT, MDNS_ADDR);
+    mdnsSock.send(Buffer.from('goodbye-2'), MDNS_PORT, MDNS_ADDR);
+
+    const closeP1 = mdnsSock.close();
+    const closeP2 = mdnsSock.close();
+
+    // New sends after close() starts are ignored.
+    mdnsSock.send(Buffer.from('after-close'), MDNS_PORT, MDNS_ADDR);
+    expect(fakeSock.isClosed).toBe(false);
+
+    // Drain all 4 transmissions (2 packets x 2 NICs).
+    fakeSock.flushNextSend();
+    expect(fakeSock.isClosed).toBe(false);
+    fakeSock.flushNextSend();
+    expect(fakeSock.isClosed).toBe(false);
+    fakeSock.flushNextSend();
+    expect(fakeSock.isClosed).toBe(false);
+    fakeSock.flushNextSend();
+
+    await Promise.all([closeP1, closeP2]);
+    expect(fakeSock.isClosed).toBe(true);
+    expect(fakeSock.closeCalls).toBe(1);
+    expect(fakeSock.transmitted.map((t) => `${t.payload}@${t.multicastInterfaceAtTransmit}`)).toEqual([
+      'goodbye-1@192.168.31.108',
+      'goodbye-1@192.168.139.3',
+      'goodbye-2@192.168.31.108',
+      'goodbye-2@192.168.139.3',
+    ]);
+
+    // Part B: stalled send callback never fires -> close() finishes within bounded timeout and late callback is ignored.
+    vi.useFakeTimers();
+    const stalledSock = new FakeDgramSocket();
+    const stalledMdns = await createUdpMdnsSocket({
+      dgramSocketFactory: () => stalledSock,
+      getLocalIpv4: () => ['192.168.31.108', '192.168.139.3'],
+      closeDrainTimeoutMs: 250,
+    });
+
+    stalledMdns.send(Buffer.from('stalled-goodbye'), MDNS_PORT, MDNS_ADDR);
+    expect(stalledSock.pendingSends).toHaveLength(1);
+
+    let closeDone = false;
+    const stalledClose = stalledMdns.close().then(() => {
+      closeDone = true;
+    });
+
+    await vi.advanceTimersByTimeAsync(249);
+    expect(closeDone).toBe(false);
+    expect(stalledSock.isClosed).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await stalledClose;
+    expect(closeDone).toBe(true);
+    expect(stalledSock.isClosed).toBe(true);
+    expect(stalledSock.closeCalls).toBe(1);
+
+    // Late callback arriving after close must not call setMulticastInterface or send on the closed socket.
+    stalledSock.flushNextSend();
+    expect(stalledSock.setIfaceAfterCloseCalls).toBe(0);
+    expect(stalledSock.sendAfterCloseCalls).toBe(0);
+  });
+
+  it('bounds the pending send queue to 64 entries by dropping oldest queued packets', async () => {
+    const fakeSock = new FakeDgramSocket();
+    const mdnsSock = await createUdpMdnsSocket({
+      dgramSocketFactory: () => fakeSock,
+      getLocalIpv4: () => ['192.168.31.108'],
+    });
+
+    // Send 70 packets while packet 0 stays in flight -> packets 1..5 dropped, packets 6..69 kept (64 queued).
+    for (let i = 0; i < 70; i++) {
+      mdnsSock.send(Buffer.from(`p-${i}`), MDNS_PORT, MDNS_ADDR);
+    }
+
+    fakeSock.flushAllSends();
+    expect(fakeSock.transmitted).toHaveLength(65); // 1 in-flight (p-0) + 64 queued (p-6..p-69)
+    expect(fakeSock.transmitted[0]!.payload).toBe('p-0');
+    expect(fakeSock.transmitted[1]!.payload).toBe('p-6');
+    expect(fakeSock.transmitted.at(-1)!.payload).toBe('p-69');
+
+    await mdnsSock.close();
   });
 });

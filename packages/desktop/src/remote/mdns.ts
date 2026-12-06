@@ -43,7 +43,10 @@ const DEFAULT_GOODBYE_DELAY_MS = 150;
 const DEFAULT_QUERY_INTERVAL_MS = 15_000;
 const DEFAULT_SWEEP_INTERVAL_MS = 5_000;
 const FOLLOW_UP_QUERY_COOLDOWN_MS = 500;
+const MAX_SENDER_MATCH_TTL_MS = 45_000;
 const MAX_MDNS_CACHE_ENTRIES = 512;
+const MAX_UDP_SEND_QUEUE = 64;
+const DEFAULT_UDP_CLOSE_DRAIN_TIMEOUT_MS = 250;
 
 // ---------------------------------------------------------------------------
 // DNS / mDNS Wire Types
@@ -668,6 +671,12 @@ function ipv4Priority(ip: string): number {
   return 1;
 }
 
+function isIpv6LinkLocal(ip: string): boolean {
+  const bytes = parseIpv6Bytes(ip);
+  if (bytes === null) return false;
+  return bytes[0] === 0xfe && (bytes[1]! & 0xc0) === 0x80;
+}
+
 function ipv6Priority(ip: string): number {
   const bytes = parseIpv6Bytes(ip);
   if (bytes === null) return -1;
@@ -685,58 +694,97 @@ function ipv6Priority(ip: string): number {
   if (isV4Mapped) return -1;
   // Skip multicast (ff00::/8)
   if (bytes[0] === 0xff) return -1;
+  // Skip link-local (fe80::/10) — bare fe80:: without a client-side %zone cannot be dialed across hosts.
+  if (bytes[0] === 0xfe && (bytes[1]! & 0xc0) === 0x80) return -1;
   // Tier 0: Unique local (fc00::/7)
   if ((bytes[0]! & 0xfe) === 0xfc) return 0;
   // Tier 1: Global unicast (2000::/3)
   if ((bytes[0]! & 0xe0) === 0x20) return 1;
-  // Tier 2: Link-local (fe80::/10)
-  if (bytes[0] === 0xfe && (bytes[1]! & 0xc0) === 0x80) return 2;
-  return 3;
+  // Tier 2: Other valid non-special unicast
+  return 2;
 }
 
-function isVirtualAppleDirectInterface(ifaceName: string): boolean {
-  return ifaceName.startsWith('awdl') || ifaceName.startsWith('llw');
+function isIgnoredLocalInterface(ifaceName: string, platform: NodeJS.Platform = process.platform): boolean {
+  const lower = ifaceName.toLowerCase();
+  if (lower.startsWith('awdl') || lower.startsWith('llw') || /^gif\d*$/.test(lower) || /^stf\d*$/.test(lower)) {
+    return true;
+  }
+  if (platform === 'darwin') {
+    return lower.startsWith('anpi') || /^ap\d+$/.test(lower) || lower.startsWith('vmenet') || lower.startsWith('feth');
+  }
+  return false;
+}
+
+function interfacePriority(ifaceName: string): number {
+  const lower = ifaceName.toLowerCase();
+  // Tier 0: primary LAN interfaces (macOS en*, Linux eth*/en*/wlan*/wl*)
+  if (lower.startsWith('en') || lower.startsWith('eth') || lower.startsWith('wlan') || lower.startsWith('wl')) {
+    return 0;
+  }
+  // Tier 2: VM / container / Internet Sharing virtual bridges
+  if (
+    /^bridge\d{3,}$/.test(lower) ||
+    lower.startsWith('vmnet') ||
+    lower.startsWith('vboxnet') ||
+    lower.startsWith('docker') ||
+    lower.startsWith('veth') ||
+    lower.startsWith('virbr') ||
+    lower.startsWith('podman')
+  ) {
+    return 2;
+  }
+  // Tier 1: general/other (including utun* VPNs and bridge0 Thunderbolt Bridge)
+  return 1;
 }
 
 /**
  * List local non-internal unicast LAN addresses from `os.networkInterfaces()`,
- * ordering RFC1918 private addresses before other unicast and link-local
- * (e.g. Thunderbolt `169.254.x.x`) addresses.
+ * skipping bare IPv6 link-local (`fe80::/10`) and Apple/VM-internal pseudo-interfaces,
+ * and ordering by `(ipPriority, interfacePriority)` so primary LAN interfaces
+ * (e.g. `en0`) precede VM/sharing bridges (e.g. `bridge100`) and Thunderbolt
+ * link-local (`169.254.x.x`) addresses.
  */
 export function listLocalLanAddresses(
   interfaces: NodeJS.Dict<NetworkInterfaceInfo[]> = networkInterfaces(),
+  platform: NodeJS.Platform = process.platform,
 ): LocalLanAddresses {
-  const v4Entries: Array<{ ip: string; priority: number }> = [];
-  const v6Entries: Array<{ ip: string; priority: number }> = [];
+  const v4Entries: Array<{ ip: string; ipPriority: number; ifacePriority: number }> = [];
+  const v6Entries: Array<{ ip: string; ipPriority: number; ifacePriority: number }> = [];
   const seenV4 = new Set<string>();
   const seenV6 = new Set<string>();
 
   for (const [ifaceName, infos] of Object.entries(interfaces)) {
-    if (!infos || isVirtualAppleDirectInterface(ifaceName)) continue;
+    if (!infos || isIgnoredLocalInterface(ifaceName, platform)) continue;
+    const ifacePrio = interfacePriority(ifaceName);
     for (const info of infos) {
       if (info.internal) continue;
       if (info.family === 'IPv4') {
-        const priority = ipv4Priority(info.address);
-        if (priority < 0 || seenV4.has(info.address)) continue;
+        const ipPrio = ipv4Priority(info.address);
+        if (ipPrio < 0 || seenV4.has(info.address)) continue;
         seenV4.add(info.address);
-        v4Entries.push({ ip: info.address, priority });
+        v4Entries.push({ ip: info.address, ipPriority: ipPrio, ifacePriority: ifacePrio });
       } else if (info.family === 'IPv6') {
         const zoneIdx = info.address.indexOf('%');
         const bare = zoneIdx >= 0 ? info.address.slice(0, zoneIdx) : info.address;
-        const priority = ipv6Priority(bare);
-        if (priority < 0) continue;
+        const ipPrio = ipv6Priority(bare);
+        if (ipPrio < 0) continue;
         const parsed = parseIpv6Bytes(bare);
         if (parsed === null) continue;
         const canonical = decodeIpv6(parsed, 0, 16);
         if (canonical === null || seenV6.has(canonical)) continue;
         seenV6.add(canonical);
-        v6Entries.push({ ip: canonical, priority });
+        v6Entries.push({ ip: canonical, ipPriority: ipPrio, ifacePriority: ifacePrio });
       }
     }
   }
 
-  v4Entries.sort((a, b) => a.priority - b.priority);
-  v6Entries.sort((a, b) => a.priority - b.priority);
+  const compareEntries = (
+    a: { ipPriority: number; ifacePriority: number },
+    b: { ipPriority: number; ifacePriority: number },
+  ): number => a.ipPriority - b.ipPriority || a.ifacePriority - b.ifacePriority;
+
+  v4Entries.sort(compareEntries);
+  v6Entries.sort(compareEntries);
 
   return {
     ipv4: v4Entries.map((e) => e.ip),
@@ -761,29 +809,328 @@ export interface MdnsSocket {
   close(): Promise<void>;
 }
 
+export interface UdpDgramSocket {
+  once(event: 'error', listener: (err: Error) => void): unknown;
+  once(event: 'listening', listener: () => void): unknown;
+  off(event: 'error', listener: (err: Error) => void): unknown;
+  on(event: 'error', listener: (err: Error) => void): unknown;
+  on(event: 'message', listener: (msg: Buffer, rinfo: MdnsRemoteInfo) => void): unknown;
+  bind(port: number): unknown;
+  setMulticastTTL(ttl: number): unknown;
+  setMulticastLoopback(flag: boolean): unknown;
+  addMembership(multicastAddress: string, multicastInterface?: string): unknown;
+  dropMembership?(multicastAddress: string, multicastInterface?: string): unknown;
+  setMulticastInterface(multicastInterface: string): unknown;
+  send(msg: Buffer, port: number, address: string, callback?: (error: Error | null, bytes: number) => void): unknown;
+  close(callback?: () => void): unknown;
+  unref(): unknown;
+}
+
 export interface CreateUdpMdnsSocketOptions {
   port?: number;
   multicastAddress?: string;
   onError?: (err: Error) => void;
+  getLocalIpv4?: () => string[];
+  dgramSocketFactory?: () => UdpDgramSocket;
+  closeDrainTimeoutMs?: number;
+  platform?: NodeJS.Platform;
+}
+
+interface QueuedUdpSend {
+  buf: Buffer;
+  port: number;
+  address: string;
+}
+
+interface ActiveUdpSend {
+  entry: QueuedUdpSend;
+  mode: 'unicast' | 'multicast-ifaces' | 'multicast-fallback';
+  ifaces: string[];
+  ifaceIndex: number;
+  sentAny: boolean;
+}
+
+type SendCallOutcome = 'async' | 'sync-ok' | 'sync-err' | 'sync-throw';
+
+function isErrnoCode(err: unknown, code: string): boolean {
+  return typeof err === 'object' && err !== null && 'code' in err && (err as { code?: unknown }).code === code;
 }
 
 /**
  * Create a UDPv4 multicast socket bound to port 5353 (`reuseAddr: true`) with
- * best-effort multicast membership across active IPv4 interfaces.
+ * dynamic multicast membership across active IPv4 interfaces and a serialized
+ * send queue so `IP_MULTICAST_IF` is never overwritten while an async `send()`
+ * is still in flight on multi-homed hosts.
  */
 export function createUdpMdnsSocket(options: CreateUdpMdnsSocketOptions = {}): Promise<MdnsSocket> {
   const bindPort = options.port ?? MDNS_PORT;
   const multicastAddress = options.multicastAddress ?? MDNS_ADDR;
   const onError = options.onError;
+  const getLocalIpv4 = options.getLocalIpv4 ?? (() => listLocalLanAddresses().ipv4);
+  const dgramSocketFactory =
+    options.dgramSocketFactory ?? (() => createSocket({ type: 'udp4', reuseAddr: true }) as UdpDgramSocket);
+  const closeDrainTimeoutMs = options.closeDrainTimeoutMs ?? DEFAULT_UDP_CLOSE_DRAIN_TIMEOUT_MS;
+  const platform = options.platform ?? process.platform;
 
   return new Promise<MdnsSocket>((resolve, reject) => {
-    const sock = createSocket({ type: 'udp4', reuseAddr: true });
+    const sock = dgramSocketFactory();
     const handlers = new Set<MdnsMessageHandler>();
+    const joinedIps = new Set<string>();
+    const sendQueue: QueuedUdpSend[] = [];
+    const drainResolvers: Array<() => void> = [];
+
+    let joinedDefault = false;
+    let activeSend: ActiveUdpSend | null = null;
+    let inFlight = false;
+    let closing = false;
     let closed = false;
     let closePromise: Promise<void> | null = null;
 
+    const readLocalIpv4 = (): string[] => {
+      try {
+        return Array.from(new Set(getLocalIpv4()));
+      } catch {
+        return [];
+      }
+    };
+
+    const ensureMemberships = (localV4: readonly string[]): void => {
+      const activeSet = new Set(localV4);
+      for (const ip of joinedIps) {
+        if (!activeSet.has(ip)) {
+          // On macOS/XNU (in_mcast.c), calling IP_DROP_MEMBERSHIP with an IP that no longer
+          // resolves to any interface falls back to ifp = NULL and silently drops a surviving
+          // interface's multicast membership (e.g. en0). Only issue dropMembership on non-darwin
+          // kernels where IP_DROP_MEMBERSHIP strictly matches the target interface.
+          if (platform !== 'darwin') {
+            try {
+              sock.dropMembership?.(multicastAddress, ip);
+            } catch {
+              // best-effort: kernel may have already released membership when the interface went down
+            }
+          }
+          joinedIps.delete(ip);
+        }
+      }
+      for (const ip of activeSet) {
+        if (joinedIps.has(ip)) continue;
+        try {
+          sock.addMembership(multicastAddress, ip);
+          joinedIps.add(ip);
+        } catch (err) {
+          if (isErrnoCode(err, 'EADDRINUSE')) {
+            joinedIps.add(ip);
+          }
+          // Otherwise leave unjoined to retry on a future send.
+        }
+      }
+      if (joinedIps.size === 0 && !joinedDefault) {
+        try {
+          sock.addMembership(multicastAddress);
+          joinedDefault = true;
+        } catch (err) {
+          if (isErrnoCode(err, 'EADDRINUSE')) {
+            joinedDefault = true;
+          }
+        }
+      }
+    };
+
+    const finishDrainIfIdle = (): void => {
+      if (!inFlight && activeSend === null && sendQueue.length === 0 && drainResolvers.length > 0) {
+        const resolvers = drainResolvers.slice();
+        drainResolvers.length = 0;
+        for (const resolveDrain of resolvers) {
+          resolveDrain();
+        }
+      }
+    };
+
+    const trySocketSend = (
+      buf: Buffer,
+      port: number,
+      address: string,
+      onAsyncDone: (err: Error | null) => void,
+    ): SendCallOutcome => {
+      let completed = false;
+      let syncErr: Error | null = null;
+      let returned = false;
+      try {
+        sock.send(buf, port, address, (err?: Error | null) => {
+          if (completed) return;
+          completed = true;
+          const normalizedErr = err ?? null;
+          if (returned) {
+            onAsyncDone(normalizedErr);
+          } else {
+            syncErr = normalizedErr;
+          }
+        });
+        returned = true;
+        if (!completed) return 'async';
+        return syncErr === null ? 'sync-ok' : 'sync-err';
+      } catch {
+        completed = true;
+        return 'sync-throw';
+      }
+    };
+
+    const pumpQueue = (): void => {
+      if (inFlight) return;
+      if (closed) {
+        activeSend = null;
+        sendQueue.length = 0;
+        finishDrainIfIdle();
+        return;
+      }
+
+      while (!closed) {
+        if (activeSend === null) {
+          const next = sendQueue.shift();
+          if (next === undefined) {
+            finishDrainIfIdle();
+            return;
+          }
+          if (next.address === multicastAddress) {
+            const localV4 = readLocalIpv4();
+            ensureMemberships(localV4);
+            activeSend = {
+              entry: next,
+              mode: localV4.length > 0 ? 'multicast-ifaces' : 'multicast-fallback',
+              ifaces: localV4,
+              ifaceIndex: 0,
+              sentAny: false,
+            };
+          } else {
+            activeSend = {
+              entry: next,
+              mode: 'unicast',
+              ifaces: [],
+              ifaceIndex: 0,
+              sentAny: false,
+            };
+          }
+        }
+
+        const current = activeSend;
+
+        if (current.mode === 'multicast-ifaces') {
+          if (current.ifaceIndex >= current.ifaces.length) {
+            if (current.sentAny) {
+              activeSend = null;
+              continue;
+            }
+            current.mode = 'multicast-fallback';
+            continue;
+          }
+
+          const ip = current.ifaces[current.ifaceIndex]!;
+          current.ifaceIndex++;
+
+          try {
+            sock.setMulticastInterface(ip);
+          } catch {
+            continue;
+          }
+
+          const outcome = trySocketSend(current.entry.buf, current.entry.port, current.entry.address, (err) => {
+            if (closed) return;
+            inFlight = false;
+            if (err === null) current.sentAny = true;
+            pumpQueue();
+          });
+          if (outcome === 'async') {
+            inFlight = true;
+            return;
+          }
+          if (outcome === 'sync-ok') {
+            current.sentAny = true;
+          }
+          continue;
+        }
+
+        if (current.mode === 'multicast-fallback') {
+          try {
+            sock.setMulticastInterface('0.0.0.0');
+          } catch {
+            // best-effort reset to default multicast interface
+          }
+          const outcome = trySocketSend(current.entry.buf, current.entry.port, current.entry.address, () => {
+            if (closed) return;
+            inFlight = false;
+            activeSend = null;
+            pumpQueue();
+          });
+          if (outcome === 'async') {
+            inFlight = true;
+            return;
+          }
+          activeSend = null;
+          continue;
+        }
+
+        // Unicast send
+        const outcome = trySocketSend(current.entry.buf, current.entry.port, current.entry.address, () => {
+          if (closed) return;
+          inFlight = false;
+          activeSend = null;
+          pumpQueue();
+        });
+        if (outcome === 'async') {
+          inFlight = true;
+          return;
+        }
+        activeSend = null;
+      }
+
+      finishDrainIfIdle();
+    };
+
+    const waitForDrain = (): Promise<void> => {
+      if (!inFlight && activeSend === null && sendQueue.length === 0) {
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolveDrain) => {
+        let settled = false;
+        const done = (): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          const idx = drainResolvers.indexOf(done);
+          if (idx >= 0) drainResolvers.splice(idx, 1);
+          resolveDrain();
+        };
+        const timer = setTimeout(done, closeDrainTimeoutMs);
+        timer.unref();
+        drainResolvers.push(done);
+      });
+    };
+
+    const finalizeClose = (): Promise<void> => {
+      closed = true;
+      inFlight = false;
+      activeSend = null;
+      sendQueue.length = 0;
+      drainResolvers.length = 0;
+      handlers.clear();
+      return new Promise<void>((res) => {
+        let resolved = false;
+        const done = (): void => {
+          if (resolved) return;
+          resolved = true;
+          res();
+        };
+        try {
+          sock.close(done);
+        } catch {
+          done();
+        }
+      });
+    };
+
     const cleanupOnStartupError = (err: Error): void => {
       if (closed) return;
+      closing = true;
       closed = true;
       try {
         sock.close();
@@ -811,20 +1158,11 @@ export function createUdpMdnsSocket(options: CreateUdpMdnsSocketOptions = {}): P
       } catch {
         // best-effort
       }
-      try {
-        sock.addMembership(multicastAddress);
-      } catch {
-        // best-effort: may fail when no default route exists
-      }
-      for (const ip of listLocalLanAddresses().ipv4) {
-        try {
-          sock.addMembership(multicastAddress, ip);
-        } catch {
-          // best-effort: EADDRINUSE is normal if default membership already joined this NIC
-        }
-      }
+
+      ensureMemberships(readLocalIpv4());
 
       sock.on('message', (msg, rinfo) => {
+        if (closed) return;
         const info: MdnsRemoteInfo = { address: rinfo.address, port: rinfo.port };
         for (const cb of handlers) {
           cb(msg, info);
@@ -835,36 +1173,12 @@ export function createUdpMdnsSocket(options: CreateUdpMdnsSocketOptions = {}): P
 
       const mdnsSocket: MdnsSocket = {
         send(buf: Buffer, port: number, address: string): void {
-          if (closed) return;
-          const noop = (): void => {
-            // Swallow async send errors (e.g. ENETUNREACH on sleep/wake).
-          };
-          if (address === multicastAddress) {
-            const localV4 = listLocalLanAddresses().ipv4;
-            if (localV4.length > 0) {
-              let sentAny = false;
-              for (const ip of localV4) {
-                try {
-                  sock.setMulticastInterface(ip);
-                  sock.send(buf, port, address, noop);
-                  sentAny = true;
-                } catch {
-                  // try remaining interfaces
-                }
-              }
-              if (sentAny) return;
-            }
-            try {
-              sock.setMulticastInterface('0.0.0.0');
-            } catch {
-              // best-effort reset to default multicast interface
-            }
+          if (closing || closed) return;
+          if (sendQueue.length >= MAX_UDP_SEND_QUEUE) {
+            sendQueue.shift();
           }
-          try {
-            sock.send(buf, port, address, noop);
-          } catch {
-            // ignore synchronous send failure
-          }
+          sendQueue.push({ buf: Buffer.from(buf), port, address });
+          pumpQueue();
         },
         onMessage(cb: MdnsMessageHandler): () => void {
           handlers.add(cb);
@@ -874,15 +1188,12 @@ export function createUdpMdnsSocket(options: CreateUdpMdnsSocketOptions = {}): P
         },
         close(): Promise<void> {
           if (closePromise !== null) return closePromise;
-          closed = true;
-          handlers.clear();
-          closePromise = new Promise<void>((res) => {
-            try {
-              sock.close(() => res());
-            } catch {
-              res();
-            }
-          });
+          closing = true;
+          if (!inFlight && activeSend === null && sendQueue.length === 0) {
+            closePromise = finalizeClose();
+          } else {
+            closePromise = waitForDrain().then(finalizeClose);
+          }
           return closePromise;
         },
       };
@@ -1367,6 +1678,31 @@ interface AddressEntry {
   family: 4 | 6;
   expiresAt: number;
   seenAt: number;
+  order: number;
+  matchedSenderUntil: number;
+}
+
+interface PeerAddressCandidate {
+  ip: string;
+  family: 4 | 6;
+  order: number;
+  matchedSender: boolean;
+}
+
+function normalizeRemoteIp(address: string | undefined): string | null {
+  if (!address) return null;
+  const trimmed = address.trim();
+  if (trimmed.length === 0) return null;
+  if (parseIpv4Bytes(trimmed) !== null) return trimmed;
+  const zoneIdx = trimmed.indexOf('%');
+  const bare = zoneIdx >= 0 ? trimmed.slice(0, zoneIdx) : trimmed;
+  const v6Bytes = parseIpv6Bytes(bare);
+  if (v6Bytes === null) return null;
+  const isV4Mapped = v6Bytes.subarray(0, 10).every((b) => b === 0) && v6Bytes[10] === 0xff && v6Bytes[11] === 0xff;
+  if (isV4Mapped) {
+    return decodeIpv4(v6Bytes, 12, 16);
+  }
+  return decodeIpv6(v6Bytes, 0, 16);
 }
 
 function txtGet(data: Record<string, string>, key: string): string | undefined {
@@ -1400,17 +1736,23 @@ function parsePairingOpen(raw: string | undefined): boolean | undefined {
   return undefined;
 }
 
-function sortPeerAddresses(entries: Array<{ ip: string; family: 4 | 6 }>): string[] {
-  const ranked = entries.map((e) => ({
-    ip: e.ip,
-    group: e.family === 4 ? 0 : 1,
-    priority: e.family === 4 ? ipv4Priority(e.ip) : ipv6Priority(e.ip),
-  }));
+function sortPeerAddresses(entries: PeerAddressCandidate[]): string[] {
+  const ranked = entries
+    .filter((e) => !(e.family === 6 && isIpv6LinkLocal(e.ip)))
+    .map((e) => ({
+      ip: e.ip,
+      matchedSender: e.matchedSender ? 0 : 1,
+      group: e.family === 4 ? 0 : 1,
+      priority: e.family === 4 ? ipv4Priority(e.ip) : ipv6Priority(e.ip),
+      order: e.order,
+    }));
   ranked.sort((a, b) => {
+    if (a.matchedSender !== b.matchedSender) return a.matchedSender - b.matchedSender;
     if (a.group !== b.group) return a.group - b.group;
     const pa = a.priority < 0 ? 99 : a.priority;
     const pb = b.priority < 0 ? 99 : b.priority;
     if (pa !== pb) return pa - pb;
+    if (a.order !== b.order) return a.order - b.order;
     return a.ip.localeCompare(b.ip);
   });
   return ranked.map((r) => r.ip);
@@ -1529,7 +1871,7 @@ export class MdnsBrowser extends EventEmitter<MdnsBrowserEvents> {
       }
 
       this.socket = sock;
-      this.unsubscribe = sock.onMessage((buf) => this.handleMessage(buf));
+      this.unsubscribe = sock.onMessage((buf, rinfo) => this.handleMessage(buf, rinfo));
       this.state = 'running';
 
       this.sendPtrQuery();
@@ -1662,16 +2004,16 @@ export class MdnsBrowser extends EventEmitter<MdnsBrowserEvents> {
     map.set(key, value);
   }
 
-  private handleMessage(buf: Buffer): void {
+  private handleMessage(buf: Buffer, rinfo?: MdnsRemoteInfo): void {
     if (this.state !== 'running') return;
     try {
-      this.handleMessageInner(buf);
+      this.handleMessageInner(buf, rinfo);
     } catch {
       // Never allow an untrusted LAN UDP datagram to throw out of the socket listener.
     }
   }
 
-  private handleMessageInner(buf: Buffer): void {
+  private handleMessageInner(buf: Buffer, rinfo?: MdnsRemoteInfo): void {
     if (this.state !== 'running') return;
     const packet = decodeDnsPacket(buf);
     if (packet === null || !packet.isResponse) return;
@@ -1679,6 +2021,7 @@ export class MdnsBrowser extends EventEmitter<MdnsBrowserEvents> {
 
     const nowMs = this.now();
     const seq = ++this.rxSeq;
+    const senderIp = normalizeRemoteIp(rinfo?.address);
     const records = [...packet.answers, ...packet.additionals];
     if (records.length === 0) return;
 
@@ -1689,7 +2032,8 @@ export class MdnsBrowser extends EventEmitter<MdnsBrowserEvents> {
     const touchedPtrInstances = new Set<string>();
     const touchedSrvTargets = new Set<string>();
 
-    for (const rec of records) {
+    for (let wireOrder = 0; wireOrder < records.length; wireOrder++) {
+      const rec = records[wireOrder]!;
       if ((rec.class ?? DNS_CLASS_IN) !== DNS_CLASS_IN) continue;
       const ownerKey = normalizeDnsName(rec.name);
 
@@ -1770,7 +2114,19 @@ export class MdnsBrowser extends EventEmitter<MdnsBrowserEvents> {
               }
               kept.add(rec.data);
             }
-            map.set(rec.data, { family: 4, expiresAt: nowMs + rec.ttl * 1000, seenAt: nowMs });
+            const prev = map.get(rec.data);
+            const ttlMs = rec.ttl * 1000;
+            const prevMatchedUntil = prev !== undefined && prev.expiresAt > nowMs ? prev.matchedSenderUntil : 0;
+            map.set(rec.data, {
+              family: 4,
+              expiresAt: nowMs + ttlMs,
+              seenAt: nowMs,
+              order: wireOrder,
+              matchedSenderUntil:
+                senderIp !== null && rec.data === senderIp
+                  ? nowMs + Math.min(ttlMs, MAX_SENDER_MATCH_TTL_MS)
+                  : prevMatchedUntil,
+            });
           }
           break;
         }
@@ -1783,19 +2139,36 @@ export class MdnsBrowser extends EventEmitter<MdnsBrowserEvents> {
               if (map.size === 0) this.addrCache.delete(ownerKey);
             }
           } else {
-            if (map === undefined) {
-              map = new Map<string, AddressEntry>();
-              this.setBounded(this.addrCache, ownerKey, map);
-            }
+            const isLinkLocal = isIpv6LinkLocal(rec.data);
             if (rec.flush) {
               let kept = flushedV6.get(ownerKey);
               if (kept === undefined) {
                 kept = new Set<string>();
                 flushedV6.set(ownerKey, kept);
               }
-              kept.add(rec.data);
+              if (!isLinkLocal) {
+                kept.add(rec.data);
+              }
             }
-            map.set(rec.data, { family: 6, expiresAt: nowMs + rec.ttl * 1000, seenAt: nowMs });
+            if (!isLinkLocal) {
+              if (map === undefined) {
+                map = new Map<string, AddressEntry>();
+                this.setBounded(this.addrCache, ownerKey, map);
+              }
+              const prev = map.get(rec.data);
+              const ttlMs = rec.ttl * 1000;
+              const prevMatchedUntil = prev !== undefined && prev.expiresAt > nowMs ? prev.matchedSenderUntil : 0;
+              map.set(rec.data, {
+                family: 6,
+                expiresAt: nowMs + ttlMs,
+                seenAt: nowMs,
+                order: wireOrder,
+                matchedSenderUntil:
+                  senderIp !== null && rec.data === senderIp
+                    ? nowMs + Math.min(ttlMs, MAX_SENDER_MATCH_TTL_MS)
+                    : prevMatchedUntil,
+              });
+            }
           }
           break;
         }
@@ -1811,6 +2184,7 @@ export class MdnsBrowser extends EventEmitter<MdnsBrowserEvents> {
           map.delete(ip);
         }
       }
+      if (map.size === 0) this.addrCache.delete(targetKey);
     }
     for (const [targetKey, keptIps] of flushedV6) {
       const map = this.addrCache.get(targetKey);
@@ -1820,6 +2194,7 @@ export class MdnsBrowser extends EventEmitter<MdnsBrowserEvents> {
           map.delete(ip);
         }
       }
+      if (map.size === 0) this.addrCache.delete(targetKey);
     }
 
     // Reconcile state first so changes emit promptly, then query any missing follow-up records.
@@ -1871,8 +2246,8 @@ export class MdnsBrowser extends EventEmitter<MdnsBrowserEvents> {
   private hasLiveAddress(targetKey: string, nowMs: number): boolean {
     const map = this.addrCache.get(targetKey);
     if (!map) return false;
-    for (const entry of map.values()) {
-      if (entry.expiresAt > nowMs) return true;
+    for (const [ip, entry] of map) {
+      if (entry.expiresAt > nowMs && !(entry.family === 6 && isIpv6LinkLocal(ip))) return true;
     }
     return false;
   }
@@ -1920,11 +2295,17 @@ export class MdnsBrowser extends EventEmitter<MdnsBrowserEvents> {
       const addrMap = this.addrCache.get(srv.targetKey);
       if (!addrMap || addrMap.size === 0) continue;
 
-      const liveAddrs: Array<{ ip: string; family: 4 | 6 }> = [];
+      const liveAddrs: PeerAddressCandidate[] = [];
       let latestAddrSeen = 0;
       for (const [ip, entry] of addrMap) {
         if (entry.expiresAt > nowMs) {
-          liveAddrs.push({ ip, family: entry.family });
+          if (entry.family === 6 && isIpv6LinkLocal(ip)) continue;
+          liveAddrs.push({
+            ip,
+            family: entry.family,
+            order: entry.order,
+            matchedSender: entry.matchedSenderUntil > nowMs,
+          });
           if (entry.seenAt > latestAddrSeen) latestAddrSeen = entry.seenAt;
         }
       }
