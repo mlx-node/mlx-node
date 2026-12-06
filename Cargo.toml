@@ -95,6 +95,16 @@ mlx-clairic = { path = "crates/mlx-clairic" }
 lto = true
 codegen-units = 1
 
+# Compile third-party dependencies with 16 CGUs on both `main` and PRs so
+# overriding `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` on PRs keeps external
+# crates and `build.rs` fresh from `main`'s rust-cache while workspace crates
+# still default to `codegen-units = 1` on `main` and releases.
+# Note: `Swatinem/rust-cache` hashes member manifests, not this virtual root
+# `Cargo.toml`, so bump `prefix-key` on the release jobs in `.github/workflows/ci.yml`
+# whenever changing `[profile.release*]` settings here.
+[profile.release.package."*"]
+codegen-units = 16
+
 # The test suite's cost is host-side f64 reference loops and synthetic weight
 # generation (K-quant parity gates, int8 SDPA references, retention
 # simulations), not GPU work: the MLX C++ side is always built Release. At

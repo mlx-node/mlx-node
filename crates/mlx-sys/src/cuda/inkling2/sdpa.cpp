@@ -16,12 +16,12 @@ namespace {
 
 using namespace mlx_node::inkling2_cuda;
 
-constexpr char inkling2_sdpa_few_source[] =
+static const char inkling2_sdpa_few_source[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/inkling2_sdpa_few.cu.inc"
     ;
 
-constexpr char inkling2_sdpa_prefill_source[] =
+static const char inkling2_sdpa_prefill_source[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/inkling2_sdpa_prefill.cu.inc"
     ;

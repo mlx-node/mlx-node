@@ -203,7 +203,7 @@ using namespace mlx::core;
 using mlx::core::fast::KvDtype;
 using mlx::core::fast::require_known_kv_dtype;
 
-constexpr char kInk2PagedAttnCudaSrc[] =
+static const char kInk2PagedAttnCudaSrc[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/inkling2_paged_attn.cu.inc"
     ;

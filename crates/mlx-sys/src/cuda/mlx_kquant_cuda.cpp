@@ -20,15 +20,15 @@
 namespace mlx::core::kquant {
 namespace {
 
-constexpr char kernel_source[] =
+static const char kernel_source[] =
 #include "cuda/kquant.cu.inc"
     ;
 
-constexpr char kquant_few_source[] =
+static const char kquant_few_source[] =
 #include "cuda/kquant_few.cu.inc"
     ;
 
-constexpr char kquant_prefill_source[] =
+static const char kquant_prefill_source[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/kquant_prefill.cu.inc"
     ;

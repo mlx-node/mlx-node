@@ -20,19 +20,19 @@ namespace {
 
 using namespace mlx_node::hy4_cuda;
 
-constexpr char hy4_nvfp4_few_source[] =
+static const char hy4_nvfp4_few_source[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/hy4_fp4_helpers.cu.inc"
 #include "cuda/hy4_nvfp4_few.cu.inc"
     ;
 
-constexpr char hy4_nvfp4_prefill_source[] =
+static const char hy4_nvfp4_prefill_source[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/hy4_fp4_helpers.cu.inc"
 #include "cuda/hy4_nvfp4_prefill.cu.inc"
     ;
 
-constexpr char hy4_grouped_q8_source[] =
+static const char hy4_grouped_q8_source[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/hy4_fp4_helpers.cu.inc"
 #include "cuda/hy4_grouped_q8.cu.inc"

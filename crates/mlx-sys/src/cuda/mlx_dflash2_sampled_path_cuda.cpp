@@ -7,7 +7,7 @@
 namespace mlx::core {
 namespace {
 
-constexpr char sampled_path_source[] = R"cuda(
+static const char sampled_path_source[] = R"cuda(
 extern "C" __global__ void mlx_dflash2_sampled_path_cuda_kernel(
     const int* __restrict__ candidates,
     const float* __restrict__ scores,

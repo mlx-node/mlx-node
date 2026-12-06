@@ -8,11 +8,11 @@
 namespace mlx::core {
 namespace {
 
-constexpr char gdn_recurrent_source[] =
+static const char gdn_recurrent_source[] =
 #include "cuda/gdn_recurrent.cu.inc"
     ;
 
-constexpr char gdn_mma_source[] =
+static const char gdn_mma_source[] =
 #include "cuda/gdn_mma.cu.inc"
     ;
 

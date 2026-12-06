@@ -15,7 +15,7 @@ namespace {
 
 using namespace mlx_node::qwen4_cuda;
 
-constexpr char qwen4_gdn_batch_source[] =
+static const char qwen4_gdn_batch_source[] =
 #include "cuda/qwen4_gdn_batch.cu.inc"
     ;
 

@@ -35,7 +35,7 @@ concurrency:
 #                  └─▶ model-test ×N (macos; main / label) ────────────┤
 #   build-linux-arm64 (ubuntu-22.04-arm) ──────────────────────────────┤
 #   release-check (ubuntu; push/dispatch) ─▶ build-windows-arm64 ──────┘
-#     (windows-11-arm; release commit or workflow_dispatch only)
+#     (windows-11-arm; PRs [CGU=16], release commits, or workflow_dispatch)
 #   done (ubuntu, always) ◀── every job above; the one required status
 #
 # The Rust test legs and `ts-test-pure` do NOT wait for `build`: they need no
@@ -147,17 +147,6 @@ jobs:
           cache: false
           rustflags: ''
 
-      # PR artifacts never ship (publish only runs on main / dispatch), so PRs
-      # trade the fat-LTO single-codegen-unit release profile for a parallel
-      # one: the 3-core runner spends ~18 min in a single rustc thread on
-      # mlx-core otherwise. Runs BEFORE rust-cache so the CARGO_* values are
-      # part of its env hash and PR/main builds keep separate dep caches.
-      - name: Use a parallel release profile on pull requests
-        if: github.event_name == 'pull_request'
-        run: |
-          echo "CARGO_PROFILE_RELEASE_LTO=thin" >> "$GITHUB_ENV"
-          echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" >> "$GITHUB_ENV"
-
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
         with:
@@ -165,13 +154,18 @@ jobs:
           # rustup proxy installed by setup-rust-toolchain and leaves
           # cargo resolving to rustup-init's usage screen.
           cache-bin: false
-          # v2: Cargo.lock is now committed; the v1 caches were built against a
-          # floating resolution and never matched the current dependency set.
-          prefix-key: v2-rust
+          # v3: root Cargo.toml adds `[profile.release.package."*"] codegen-units = 16`
+          # (and PRs share main's cache). `rust-cache` hashes member manifests, not
+          # the virtual root `Cargo.toml`, so bumping prefix-key avoids an exact hit
+          # on the stale `v2-rust` CGU=1 caches.
+          prefix-key: v3-rust
           # One stable key per job kind, reused across runs and branches.
           shared-key: build
-          # A red PR still seeds the dependency cache for the fix-up push.
-          cache-on-failure: true
+          # Only `main` saves caches so PRs read `main`'s cache without
+          # thrashing the 10 GiB repo cache budget, and `cache-on-failure: false`
+          # prevents a failed `main` seed from locking an incomplete exact hit.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
 
       - name: Cache prebuilt MLX
         uses: actions/cache@v6
@@ -225,8 +219,13 @@ jobs:
       # `yarn build` = napi build (cargo, release) + `tsc -b`. napi forwards no
       # `--locked` here; the committed Cargo.lock plus `--locked` on every direct
       # cargo invocation in the other jobs is what pins the resolution.
+      # PRs override only `CODEGEN_UNITS` at this step (never LTO, and after
+      # `rust-cache`) so PRs share `main`'s dep cache while compiling workspace
+      # crates in parallel instead of on one rustc thread.
       - name: Build native module
         if: steps.reuse.outputs.reused != 'true'
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ github.event_name == 'pull_request' && '16' || '1' }}
         run: yarn build
 
       - uses: actions/upload-artifact@v7
@@ -324,22 +323,15 @@ jobs:
           cache: false
           rustflags: ''
 
-      # Runs BEFORE rust-cache so CARGO_* values enter its env hash and
-      # PR/main builds keep separate dependency caches.
-      - name: Use a parallel release profile on pull requests
-        if: github.event_name == 'pull_request' && steps.reuse.outputs.reused != 'true'
-        run: |
-          echo "CARGO_PROFILE_RELEASE_LTO=thin" >> "$GITHUB_ENV"
-          echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" >> "$GITHUB_ENV"
-
       - name: Cache Rust
         if: steps.reuse.outputs.reused != 'true'
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
-          prefix-key: v2-rust
+          prefix-key: v3-rust
           shared-key: build-linux-arm64
-          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
 
       - name: Cache prebuilt MLX
         if: steps.reuse.outputs.reused != 'true'
@@ -409,6 +401,8 @@ jobs:
 
       - name: Build native module
         if: steps.reuse.outputs.reused != 'true'
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ github.event_name == 'pull_request' && '16' || '1' }}
         run: yarn build:native
 
       - name: Verify Linux arm64 addon & bundled CUDA headers
@@ -484,15 +478,36 @@ jobs:
             echo "release=false" >> "$GITHUB_OUTPUT"
           fi
 
-  # The publish job needs this addon, but a CUDA install plus a Windows build is
-  # too slow for every push, so it runs only for a release commit or a manual run.
+  # The publish job needs this addon, and PRs run it with parallel release
+  # codegen (`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`, sharing `main`'s dep
+  # cache) so Windows-only build breaks are caught before merge. Normal
+  # non-release pushes to `main` still skip it to keep post-merge CI fast;
+  # release commits on `main` and `workflow_dispatch` use `codegen-units = 1`.
+  #
+  # Keep the Windows build in replacement `model-e2e` runs too (a `model-e2e`
+  # label shares the PR concurrency group and cancels an in-flight push/sync
+  # run). When `model-e2e` fires this run, the "Reuse existing build" step
+  # below checks the head SHA's verified PR build receipt instead of
+  # reinstalling CUDA and recompiling.
+  #
+  # `!cancelled()` is required because `needs: release-check` would otherwise
+  # apply an implicit `success()` check and skip this job whenever
+  # `release-check` is skipped (every `pull_request`).
   build-windows-arm64:
     name: Build (Windows arm64 CUDA)
     needs: release-check
     if: >-
-      needs.release-check.outputs.release == 'true' ||
-      github.event_name == 'workflow_dispatch'
+      !cancelled() && (
+        (github.event_name == 'pull_request' &&
+          (github.event.action != 'labeled' || github.event.label.name == 'model-e2e')) ||
+        (needs.release-check.result == 'success' &&
+          (needs.release-check.outputs.release == 'true' ||
+            github.event_name == 'workflow_dispatch'))
+      )
     runs-on: windows-11-arm
+    permissions:
+      actions: read
+      contents: read
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       CMAKE_GENERATOR: Ninja
@@ -501,13 +516,72 @@ jobs:
         with:
           submodules: recursive
 
+      # On a `model-e2e` label opt-in the head SHA was already built and verified
+      # by its push/sync CI run — check that run's PR build receipt instead of
+      # reinstalling CUDA and recompiling. Runs ONLY on label events (never on
+      # push/sync, so normal CI always builds natively). Falls through to a full
+      # native build if no prior successful run exists yet, or if `main`
+      # advanced and changed the checked-out merge tree.
+      - name: Reuse existing build on model-e2e opt-in (no native rebuild)
+        id: reuse
+        if: github.event.action == 'labeled'
+        shell: pwsh
+        env:
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $expectedTree = ((& git rev-parse 'HEAD^{tree}') | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $expectedTree -notmatch '^[0-9a-f]{40}$') {
+            throw "Failed to resolve checked-out tree SHA: $expectedTree"
+          }
+          $reused = $false
+          $reusedRunId = $null
+          $runsJson = & gh run list --repo $env:GITHUB_REPOSITORY --workflow ci.yml --event pull_request --commit $env:SHA --status success --limit 20 --json databaseId,headSha,conclusion
+          if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace(($runsJson -join ''))) {
+            $runs = @(($runsJson -join "`n") | ConvertFrom-Json) |
+              Where-Object { $_.headSha -eq $env:SHA -and $_.conclusion -eq 'success' -and $_.databaseId }
+            $metaDir = Join-Path $env:RUNNER_TEMP 'reuse-win32-arm64-meta'
+            foreach ($candidate in $runs) {
+              $candidateId = [string]$candidate.databaseId
+              # Verify the candidate run built and verified this exact merged
+              # source tree under the PR profile (the receipt is only uploaded
+              # after `Verify Windows arm64 addon` succeeds).
+              Remove-Item -LiteralPath $metaDir -Recurse -Force -ErrorAction SilentlyContinue
+              New-Item -ItemType Directory -Force -Path $metaDir | Out-Null
+              & gh run download $candidateId --repo $env:GITHUB_REPOSITORY -n mlx-build-meta-win32-arm64-msvc -D $metaDir
+              $metaFile = Join-Path $metaDir 'win32-arm64-build-meta.json'
+              if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $metaFile -PathType Leaf)) {
+                try {
+                  $meta = Get-Content -LiteralPath $metaFile -Raw | ConvertFrom-Json
+                  if ($meta.tree -eq $expectedTree -and $meta.profile -eq 'pr-cgu16') {
+                    $reused = $true
+                    $reusedRunId = $candidateId
+                    break
+                  }
+                } catch {
+                  continue
+                }
+              }
+            }
+          }
+          if ($reused) {
+            Write-Host "Verified Windows arm64 build receipt from CI run $reusedRunId for $($env:SHA) (tree $expectedTree, no rebuild)"
+            'reused=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          } else {
+            Write-Host "No reusable Windows arm64 build for $($env:SHA) (tree $expectedTree); building natively."
+          }
+          $global:LASTEXITCODE = 0
+
       - name: Setup Node.js
+        if: steps.reuse.outputs.reused != 'true'
         uses: actions/setup-node@v7
         with:
           node-version: '26'
           cache: 'yarn'
 
       - name: Setup Rust
+        if: steps.reuse.outputs.reused != 'true'
         uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: stable
@@ -516,6 +590,7 @@ jobs:
           rustflags: ''
 
       - name: Setup native ARM64 MSVC environment
+        if: steps.reuse.outputs.reused != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -537,6 +612,7 @@ jobs:
       # CUDA 13.4 is the first toolkit with native Windows ARM64 packages.
       # No GPU or display driver is needed: MLX_CUDA_ARCHITECTURES is pinned.
       - name: Install CUDA Toolkit 13.4
+        if: steps.reuse.outputs.reused != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -570,6 +646,7 @@ jobs:
           "$cuda\bin", "$cuda\bin\arm64" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Install cuDNN 9
+        if: steps.reuse.outputs.reused != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -588,6 +665,7 @@ jobs:
       # MLX's CMake fetches CCCL / NVTX / cuDNN-frontend / CUTLASS from
       # GitHub. Authenticate those downloads to avoid anonymous rate limits.
       - name: Configure GitHub token for CMake downloads
+        if: steps.reuse.outputs.reused != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -600,20 +678,24 @@ jobs:
           }
 
       - name: Cache Rust
+        if: steps.reuse.outputs.reused != 'true'
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
-          prefix-key: v2-rust
+          prefix-key: v3-rust
           shared-key: build-windows-arm64
-          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
 
       - name: Cache prebuilt MLX
+        if: steps.reuse.outputs.reused != 'true'
         uses: actions/cache@v6
         with:
           path: .mlx-prebuilt
           key: mlx-prebuilt-${{ runner.os }}-${{ hashFiles('crates/mlx-sys/mlx-prebuilt.json') }}
 
       - name: Check the Windows build environment
+        if: steps.reuse.outputs.reused != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -627,12 +709,17 @@ jobs:
           Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,2)}} | Format-Table -AutoSize
 
       - name: Install dependencies
+        if: steps.reuse.outputs.reused != 'true'
         run: yarn install --immutable
 
       - name: Build native module
+        if: steps.reuse.outputs.reused != 'true'
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ github.event_name == 'pull_request' && '16' || '1' }}
         run: yarn build:native
 
       - name: Verify Windows arm64 addon
+        if: steps.reuse.outputs.reused != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -651,18 +738,47 @@ jobs:
             if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "$required is missing" }
           }
 
+      # Only `publish` (main push / workflow_dispatch) consumes the ~150 MB
+      # Windows payload artifacts; PRs skip uploading them and publish only the
+      # tiny verified build receipt below for `model-e2e` reuse.
       - uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request'
         with:
           name: mlx-node-win32-arm64-msvc
           path: packages/core/mlx-core.win32-arm64-msvc.node
       - uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request'
         with:
           name: mlx-openblas-win32-arm64-msvc
           path: packages/core/npm/win32-arm64-msvc/openblas.dll
       - uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request'
         with:
           name: mlx-cuda-include-win32-arm64-msvc
           path: packages/core/npm/win32-arm64-msvc/include/
+
+      # Stamp the checked-out merged tree SHA and build profile for PR runs
+      # only after a native build + `Verify Windows arm64 addon` passes, so
+      # `model-e2e` opt-ins can skip rebuilding when the exact same merged tree
+      # was already verified (never renewed by reuse-only runs, and never
+      # uploaded on push/dispatch or consumed by `publish`).
+      - name: Record PR Windows build metadata
+        if: github.event_name == 'pull_request' && steps.reuse.outputs.reused != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tree = ((& git rev-parse 'HEAD^{tree}') | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $tree -notmatch '^[0-9a-f]{40}$') {
+            throw "Failed to resolve checked-out tree SHA: $tree"
+          }
+          $meta = [ordered]@{ tree = $tree; profile = 'pr-cgu16' }
+          $meta | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'win32-arm64-build-meta.json') -Encoding utf8
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'pull_request' && steps.reuse.outputs.reused != 'true'
+        with:
+          name: mlx-build-meta-win32-arm64-msvc
+          path: ${{ runner.temp }}/win32-arm64-build-meta.json
+          overwrite: true
 
   clippy:
     name: Clippy
@@ -693,6 +809,7 @@ jobs:
           cache-bin: false
           prefix-key: v2-rust
           shared-key: clippy
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
       - name: Cache prebuilt MLX
@@ -746,8 +863,9 @@ jobs:
           cache-bin: false
           prefix-key: v2-rust
           # Dedicated key with `cache-on-failure: false` so a cancelled mid-build
-          # PR run never saves an immutable partial cache under the primary key.
+          # run never saves an immutable partial cache under the primary key.
           shared-key: rust-lib-build
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
 
       - name: Cache prebuilt MLX
@@ -944,6 +1062,7 @@ jobs:
           cache-bin: false
           prefix-key: v2-rust
           shared-key: rust-int
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
       - name: Cache prebuilt MLX
@@ -1323,6 +1442,7 @@ jobs:
           # One cache shared by every matrix leg: they all compile the same
           # debug mlx-core test targets.
           shared-key: e2e
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
       - name: Cache prebuilt MLX
@@ -1545,6 +1665,11 @@ jobs:
           ${{ contains(needs.*.result, 'failure') ||
               contains(needs.*.result, 'cancelled') ||
               needs.build-linux-arm64.result != 'success' ||
+              (needs.build-windows-arm64.result != 'success' &&
+                !(github.event_name == 'push' &&
+                  needs.release-check.result == 'success' &&
+                  needs.release-check.outputs.release == 'false' &&
+                  needs.build-windows-arm64.result == 'skipped')) ||
               needs.rust-lib-build.result != 'success' ||
               needs.rust-lib-test-1.result != 'success' ||
               needs.rust-lib-test-2.result != 'success' ||

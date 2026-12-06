@@ -17,12 +17,12 @@ namespace {
 
 using namespace mlx_node::qwen4_cuda;
 
-constexpr char qwen4_qsa_source[] =
+static const char qwen4_qsa_source[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/qwen4_qsa_cuda.cu.inc"
     ;
 
-constexpr char qwen4_qk_norm_rope_kv_source[] =
+static const char qwen4_qk_norm_rope_kv_source[] =
 #include "cuda/qk_norm_rope_kv.cu.inc"
     ;
 

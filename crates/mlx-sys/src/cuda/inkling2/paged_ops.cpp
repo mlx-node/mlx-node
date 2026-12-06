@@ -48,7 +48,7 @@ namespace {
 
 using namespace mlx::core;
 
-constexpr char kInk2PagedOpsCudaSrc[] =
+static const char kInk2PagedOpsCudaSrc[] =
 #include "cuda/inkling2_paged_ops.cu.inc"
     ;
 

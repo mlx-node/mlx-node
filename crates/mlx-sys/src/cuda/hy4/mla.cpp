@@ -16,13 +16,13 @@ namespace {
 
 using namespace mlx_node::hy4_cuda;
 
-constexpr char hy4_mla_few_source[] =
+static const char hy4_mla_few_source[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/hy4_fp4_helpers.cu.inc"
 #include "cuda/hy4_mla_few.cu.inc"
     ;
 
-constexpr char hy4_mla_prefill_source[] =
+static const char hy4_mla_prefill_source[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/hy4_fp4_helpers.cu.inc"
 #include "cuda/hy4_mla_prefill.cu.inc"

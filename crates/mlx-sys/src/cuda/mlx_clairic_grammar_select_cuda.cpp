@@ -16,7 +16,7 @@
 namespace mlx::core {
 namespace {
 
-constexpr char clairic_grammar_select_source[] =
+static const char clairic_grammar_select_source[] =
 #include "cuda/clairic_grammar_select.cu.inc"
     ;
 

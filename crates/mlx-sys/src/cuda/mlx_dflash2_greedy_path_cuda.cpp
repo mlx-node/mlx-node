@@ -7,7 +7,7 @@
 namespace mlx::core {
 namespace {
 
-constexpr char greedy_path_source[] =
+static const char greedy_path_source[] =
 #include "cuda/dflash2_greedy_path.cu.inc"
     ;
 

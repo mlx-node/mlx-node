@@ -16,7 +16,7 @@ namespace {
 
 using namespace mlx_node::qwen4_cuda;
 
-constexpr char qwen4_ple_source[] =
+static const char qwen4_ple_source[] =
 #include "cuda/qwen4_ple.cu.inc"
     ;
 

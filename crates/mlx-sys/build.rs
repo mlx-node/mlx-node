@@ -2272,6 +2272,7 @@ fn main() -> io::Result<()> {
         }
     }
     if target_os == "windows" {
+        println!("cargo:rerun-if-env-changed=INCLUDE");
         bridge
             .define("NOMINMAX", None)
             .define("WIN32_LEAN_AND_MEAN", None)
@@ -2333,6 +2334,12 @@ fn main() -> io::Result<()> {
     bridge.std("c++20");
     if is_macos {
         bridge.compiler("clang++");
+    }
+    if target_os == "windows" {
+        let cc_target = env::var("TARGET").unwrap_or_else(|_| triple.clone());
+        if windows_clang_cl_works(&bridge, &cc_target, &out_dir_path) {
+            bridge.prefer_clang_cl_over_msvc(true);
+        }
     }
     // GCC on aarch64 emits C++17 ABI-change notes (-Wpsabi) for
     // `std::pair<float, float>` in MLX's `primitives.h`; `-w` does not
@@ -2558,6 +2565,129 @@ fn build_mlx_from_source(
     }
     let dst = cfg.build();
     (dst, defines, sentinel)
+}
+
+fn expected_windows_coff_machine(target: &str) -> Option<u16> {
+    match target.split('-').next()? {
+        "aarch64" => Some(0xAA64),
+        "x86_64" => Some(0x8664),
+        "i686" | "i586" => Some(0x014C),
+        _ => None,
+    }
+}
+
+fn coff_object_machine(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let w0 = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let w1 = u16::from_le_bytes([bytes[2], bytes[3]]);
+    let w2 = u16::from_le_bytes([bytes[4], bytes[5]]);
+    let w3 = u16::from_le_bytes([bytes[6], bytes[7]]);
+    // BigObj (`ANON_OBJECT_HEADER_BIGOBJ`): Sig1=0x0000, Sig2=0xFFFF, Version>=2, Machine at +6.
+    if w0 == 0x0000 && w1 == 0xFFFF && w2 >= 2 {
+        Some(w3)
+    } else {
+        Some(w0)
+    }
+}
+
+fn windows_has_custom_cxx_env(target: &str) -> bool {
+    let target_u = target.replace(['-', '.'], "_");
+    let vars = [
+        "CXX".to_string(),
+        "HOST_CXX".to_string(),
+        "TARGET_CXX".to_string(),
+        format!("CXX_{target}"),
+        format!("CXX_{target_u}"),
+        "CXXFLAGS".to_string(),
+        "HOST_CXXFLAGS".to_string(),
+        "TARGET_CXXFLAGS".to_string(),
+        format!("CXXFLAGS_{target}"),
+        format!("CXXFLAGS_{target_u}"),
+        "CL".to_string(),
+        "_CL_".to_string(),
+        "CC_PREFER_CLANG_CL_OVER_MSVC".to_string(),
+        "CRATE_CC_NO_DEFAULTS".to_string(),
+    ];
+    let mut has_custom = false;
+    for key in &vars {
+        println!("cargo:rerun-if-env-changed={key}");
+        if env_non_empty(key).is_some() {
+            has_custom = true;
+        }
+    }
+    has_custom
+}
+
+fn windows_clang_cl_works(bridge: &cc::Build, target: &str, out_dir: &Path) -> bool {
+    // `find_msvc_tools::find_tool("clang-cl.exe")` returns an empty env list
+    // (unlike `cl.exe`), so only opt into `clang-cl` when the caller already
+    // populated `INCLUDE` (e.g. `VsDevCmd.bat` / VS Developer Prompt) and did
+    // not pass custom MSVC compiler/flag env vars (`CXX*`, `CXXFLAGS*`, `CL`,
+    // `_CL_`, `CC_PREFER_CLANG_CL_OVER_MSVC`, `CRATE_CC_NO_DEFAULTS`) that
+    // `clang-cl` might reject, drop `--target` on, or silently ignore.
+    let Some(expected_machine) = expected_windows_coff_machine(target) else {
+        return false;
+    };
+    if !cfg!(windows) || !target.contains("-msvc") || env_non_empty("INCLUDE").is_none() {
+        return false;
+    }
+    if windows_has_custom_cxx_env(target) {
+        return false;
+    }
+    // Check availability before invoking `try_get_compiler` so missing
+    // `clang-cl.exe` skips spawning family detection cleanly.
+    let has_clang_cl = cc::windows_registry::find_tool(target, "clang-cl.exe").is_some()
+        || env::var_os("PATH").is_some_and(|path| {
+            env::split_paths(&path).any(|dir| dir.join("clang-cl.exe").is_file())
+        });
+    if !has_clang_cl {
+        return false;
+    }
+    // Clone the configured `cc::Build` so the probe runs the exact compiler,
+    // target triple, default flags, and builder flags that
+    // `bridge.compile("mlx_ffi")` uses, rejecting incompatible STL/Clang pairs
+    // (e.g. VS 17.14+ STL1000) or wrong-arch object output and falling back to
+    // `cl.exe`.
+    let mut probe = bridge.clone();
+    probe.cargo_warnings(false).prefer_clang_cl_over_msvc(true);
+    let Ok(compiler) = probe.try_get_compiler() else {
+        return false;
+    };
+    if !compiler.is_like_clang_cl() {
+        return false;
+    }
+    let probe_path = out_dir.join("clang_cl_probe.cpp");
+    let probe_obj = out_dir.join("clang_cl_probe.obj");
+    if std::fs::write(
+        &probe_path,
+        "#include <atomic>\n#include <vector>\nint mlx_sys_clang_cl_probe() { return 0; }\n",
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let mut fo_arg = std::ffi::OsString::from("/Fo");
+    fo_arg.push(&probe_obj);
+    let compiled = compiler
+        .to_command()
+        .args(["/nologo", "/c", "/TP"])
+        .arg(&fo_arg)
+        .arg("--")
+        .arg(&probe_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    let ok = compiled
+        && std::fs::read(&probe_obj)
+            .ok()
+            .and_then(|bytes| coff_object_machine(&bytes))
+            == Some(expected_machine);
+    let _ = std::fs::remove_file(&probe_path);
+    let _ = std::fs::remove_file(&probe_obj);
+    ok
 }
 
 fn windows_cuda_roots() -> (PathBuf, PathBuf) {

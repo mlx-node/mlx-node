@@ -19,11 +19,11 @@
 namespace mlx::core::gemm_few {
 namespace {
 
-constexpr char affine_q8_few_source[] =
+static const char affine_q8_few_source[] =
 #include "cuda/affine_q8_few.cu.inc"
     ;
 
-constexpr char bf16_gemm_few_source[] =
+static const char bf16_gemm_few_source[] =
 #include "cuda/bf16_gemm_few.cu.inc"
     ;
 

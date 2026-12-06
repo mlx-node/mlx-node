@@ -17,6 +17,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace mlx::core::inkling2_ops {
@@ -24,11 +25,11 @@ namespace {
 
 using namespace mlx_node::inkling2_cuda;
 
-constexpr char inkling2_ops_source[] =
+static const char inkling2_ops_source[] =
 #include "cuda/inkling2_ops.cu.inc"
     ;
 
-constexpr char inkling2_lm_head_source[] =
+static const char inkling2_lm_head_source[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/inkling2_lm_head.cu.inc"
     ;
