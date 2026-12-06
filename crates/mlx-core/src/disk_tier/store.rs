@@ -22,17 +22,17 @@ use napi::bindgen_prelude::*;
 use crate::transformer::cold_tier::part_page_image_keys;
 
 /// Bytes a parked state keeps alive.
-pub(crate) trait StateBytes {
+pub trait StateBytes {
     fn state_bytes(&self) -> u64;
 }
 
 /// The prompt or history a key is computed from. Blocks past the end of
 /// `extra_keys` carry no extra keys.
 #[derive(Clone, Copy)]
-pub(crate) struct Lineage<'a> {
-    pub(crate) tokens: &'a [u32],
-    pub(crate) extra_keys: &'a [Vec<u64>],
-    pub(crate) salt: u64,
+pub struct Lineage<'a> {
+    pub tokens: &'a [u32],
+    pub extra_keys: &'a [Vec<u64>],
+    pub salt: u64,
 }
 
 impl<'a> Lineage<'a> {
@@ -45,7 +45,7 @@ impl<'a> Lineage<'a> {
     }
 }
 
-pub(crate) type EntryId = u64;
+pub type EntryId = u64;
 
 /// The rows a state may hold past its last whole 32-token block: the 16-row
 /// part page a state moved from a 16-token store ends on. Its KV is a
@@ -55,7 +55,7 @@ pub(crate) const PART_PAGE_ROWS: usize = 16;
 /// A publication's class (Splash `StateClass` as `StateCache` keeps it): a
 /// checkpoint is disposable and goes before ordinary states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StateClass {
+pub enum StateClass {
     Checkpoint,
     Ordinary,
 }
@@ -64,32 +64,32 @@ pub(crate) enum StateClass {
 /// same block was reused, `upgraded` when that reuse made a checkpoint
 /// ordinary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Inserted {
-    pub(crate) id: EntryId,
+pub struct Inserted {
+    pub id: EntryId,
     pub(crate) new: bool,
     pub(crate) upgraded: bool,
 }
 
 /// A state's copy on the SSD tier (Splash `StateCache::Entry::disk`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DiskCopy {
-    pub(crate) key: mlx_paged_attn::ColdCacheKey,
+pub struct DiskCopy {
+    pub key: mlx_paged_attn::ColdCacheKey,
     /// The object's file size, what the tier's quota is charged.
     pub(crate) bytes: u64,
     /// The write landed; until then the copy is in flight.
-    pub(crate) landed: bool,
+    pub landed: bool,
     /// The first row the copy's context window holds (Splash
     /// `QwenLogicalLengths`, which the entry keeps beside its slot).
     pub(crate) window_begin: u32,
     /// Some block of the state's chain is not on the tier yet: the chain
     /// stays marked (Splash `StateCache::marks`: a disk state needs its KV
     /// as it is).
-    pub(crate) chain_owed: bool,
+    pub chain_owed: bool,
 }
 
 /// One state on one block: a RAM copy, a disk copy, or both (Splash
 /// `StateCache::Entry`).
-pub(crate) struct Entry<S> {
+pub struct Entry<S> {
     id: EntryId,
     block_size: u32,
     salt: u64,
@@ -108,44 +108,44 @@ pub(crate) struct Entry<S> {
 }
 
 impl<S> Entry<S> {
-    pub(crate) fn id(&self) -> EntryId {
+    pub fn id(&self) -> EntryId {
         self.id
     }
 
     /// The row the state resumes at: its lineage's length.
-    pub(crate) fn depth(&self) -> usize {
+    pub fn depth(&self) -> usize {
         self.tokens.len()
     }
 
-    pub(crate) fn tokens(&self) -> &[u32] {
+    pub fn tokens(&self) -> &[u32] {
         &self.tokens
     }
 
     /// Its blocks' image keys, the last listed one carrying some.
-    pub(crate) fn extra_keys(&self) -> &[Vec<u64>] {
+    pub fn extra_keys(&self) -> &[Vec<u64>] {
         &self.extra_keys
     }
 
     /// Chain hashes of the entry's whole blocks.
-    pub(crate) fn chain(&self) -> &[u64] {
+    pub fn chain(&self) -> &[u64] {
         &self.chain
     }
 
     /// The block the state sits on (Splash keys a state by its KV block).
-    pub(crate) fn mark(&self) -> u64 {
+    pub fn mark(&self) -> u64 {
         self.chain.last().copied().unwrap_or_default()
     }
 
     /// The RAM copy; `None` for a state on disk only.
-    pub(crate) fn ram(&self) -> Option<&S> {
+    pub fn ram(&self) -> Option<&S> {
         self.ram.as_ref()
     }
 
-    pub(crate) fn disk(&self) -> Option<&DiskCopy> {
+    pub fn disk(&self) -> Option<&DiskCopy> {
         self.disk.as_ref()
     }
 
-    pub(crate) fn salt(&self) -> u64 {
+    pub fn salt(&self) -> u64 {
         self.salt
     }
 
@@ -170,11 +170,11 @@ impl<S> Entry<S> {
         self.ram.is_some() || self.disk.is_some_and(|disk| disk.chain_owed)
     }
 
-    pub(crate) fn last_used(&self) -> u64 {
+    pub fn last_used(&self) -> u64 {
         self.last_used
     }
 
-    pub(crate) fn checkpoint(&self) -> bool {
+    pub fn checkpoint(&self) -> bool {
         self.checkpoint
     }
 
@@ -245,7 +245,7 @@ fn block_chain(lineage: Lineage<'_>, block_size: u32) -> Vec<u64> {
 }
 
 /// The bytes an entry's lineage vectors hold.
-pub(crate) fn lineage_bytes(tokens: usize, chain: usize) -> u64 {
+pub fn lineage_bytes(tokens: usize, chain: usize) -> u64 {
     (tokens as u64)
         .saturating_mul(std::mem::size_of::<u32>() as u64)
         .saturating_add((chain as u64).saturating_mul(std::mem::size_of::<u64>() as u64))
@@ -266,12 +266,12 @@ pub(crate) struct StoreHit {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct StoreBytes {
-    pub(crate) entries: usize,
+pub struct StoreBytes {
+    pub entries: usize,
     pub(crate) state_bytes: u64,
 }
 
-pub(crate) struct HybridStateStore<S> {
+pub struct HybridStateStore<S> {
     block_size: u32,
     entries: Vec<Entry<S>>,
     next_id: EntryId,
@@ -326,7 +326,7 @@ impl<S: StateBytes> HybridStateStore<S> {
         self.block_size
     }
 
-    pub(crate) fn bytes(&self) -> StoreBytes {
+    pub fn bytes(&self) -> StoreBytes {
         StoreBytes {
             entries: self.entries.len(),
             state_bytes: self
@@ -336,11 +336,11 @@ impl<S: StateBytes> HybridStateStore<S> {
         }
     }
 
-    pub(crate) fn entries(&self) -> impl Iterator<Item = &Entry<S>> {
+    pub fn entries(&self) -> impl Iterator<Item = &Entry<S>> {
         self.entries.iter()
     }
 
-    pub(crate) fn get(&self, id: EntryId) -> Option<&Entry<S>> {
+    pub fn get(&self, id: EntryId) -> Option<&Entry<S>> {
         self.entries.iter().find(|entry| entry.id == id)
     }
 
@@ -364,7 +364,7 @@ impl<S: StateBytes> HybridStateStore<S> {
     /// ordinary publication upgrading a checkpoint there (Splash
     /// `reuseCompositeState`: one state per block). A checkpoint at a block
     /// in use is ordinary at once (Splash `StateCache::publicationEntry`).
-    pub(crate) fn insert(
+    pub fn insert(
         &mut self,
         lineage: Lineage<'_>,
         state: S,
@@ -741,7 +741,7 @@ impl<S: StateBytes> HybridStateStore<S> {
     }
 
     /// Stamps `id` newest (Splash `StateCache::release` after a restore).
-    pub(crate) fn touch(&mut self, id: EntryId) {
+    pub fn touch(&mut self, id: EntryId) {
         self.restamp(id);
     }
 
@@ -783,7 +783,7 @@ impl<S: StateBytes> HybridStateStore<S> {
         }
     }
 
-    pub(crate) fn in_use(&self, block: u64) -> bool {
+    pub fn in_use(&self, block: u64) -> bool {
         self.uses.contains_key(&block)
     }
 
@@ -817,7 +817,7 @@ impl<S: StateBytes> HybridStateStore<S> {
     /// Drops one entry; frees no block (its chain becomes dead leaves once
     /// the caller re-syncs the marks, Splash `StateCache::erase`). A use of
     /// its block stays.
-    pub(crate) fn remove(&mut self, id: EntryId) -> bool {
+    pub fn remove(&mut self, id: EntryId) -> bool {
         let before = self.entries.len();
         self.entries.retain(|entry| entry.id != id);
         let removed = self.entries.len() < before;
@@ -885,7 +885,7 @@ impl<S: StateBytes> HybridStateStore<S> {
     }
 
     /// Drops `id`'s RAM copy (Splash `StateCache::discardRam`).
-    pub(crate) fn drop_ram(&mut self, id: EntryId) -> Option<S> {
+    pub fn drop_ram(&mut self, id: EntryId) -> Option<S> {
         let dropped = self.get_mut(id).and_then(|entry| entry.ram.take());
         if dropped.is_some() {
             self.changed();
@@ -894,7 +894,7 @@ impl<S: StateBytes> HybridStateStore<S> {
     }
 
     /// Drops every entry and use (`ResetScope::Command`, a new pool).
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.entries.clear();
         self.uses.clear();
         self.changed();

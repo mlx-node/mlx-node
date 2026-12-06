@@ -7180,7 +7180,7 @@ pub(crate) enum ReclaimOutcome {
 }
 
 /// Async SSD restore ticket for `HybridSchedulerBackend::RestoreTicket` (`TurnStatus::WaitingForSsd`).
-pub(crate) struct Inkling2Restore {
+pub struct Inkling2Restore {
     pub(crate) phase: Inkling2RestorePhase,
     pub(crate) cache_salt: u64,
     pub(crate) is_preemption_replay: bool,

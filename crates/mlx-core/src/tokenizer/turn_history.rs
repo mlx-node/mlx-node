@@ -83,7 +83,7 @@ struct ActivePromptSlot {
 /// the turn is still queued, prefilling, preempted, or decoding, and so turn
 /// completion binds back to this exact turn's rendered spelling.
 #[derive(Debug)]
-pub(crate) struct PendingPromptPin {
+pub struct PendingPromptPin {
     history: Arc<Mutex<TurnTokenHistory>>,
     key: PendingKey,
 }

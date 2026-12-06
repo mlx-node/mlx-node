@@ -14,7 +14,7 @@ use crate::vision::qwen::{
 use napi::{Error, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-pub(super) const VISION_CACHE_MAX_ENTRIES: usize = 128;
+pub const VISION_CACHE_MAX_ENTRIES: usize = 128;
 /// Maximum merged visual tokens produced per image by [`image_processor`]
 /// (`max_pixels = 262_144`, `patch_size = 16`, `merge_size = 2`: `262_144 / (16 * 16 * 4) = 256`).
 pub(super) const MAX_TOKENS_PER_IMAGE: usize = 256;
@@ -22,14 +22,14 @@ const VALIDATED_DIGEST_CACHE_MAX_ENTRIES: usize = 512;
 
 /// Worst-case device memory reserved for the L1 vision feature cache in BF16
 /// (`VISION_CACHE_MAX_ENTRIES × MAX_TOKENS_PER_IMAGE × hidden_size × 2`).
-pub(super) fn vision_feature_cache_budget_bytes(c: &Config) -> u64 {
+pub fn vision_feature_cache_budget_bytes(c: &Config) -> u64 {
     (VISION_CACHE_MAX_ENTRIES as u64)
         .saturating_mul(MAX_TOKENS_PER_IMAGE as u64)
         .saturating_mul(c.hidden_size as u64)
         .saturating_mul(2)
 }
 
-pub(super) const IMAGE_LIMITS: crate::vision::qwen::prompt::ImageLimits =
+pub const IMAGE_LIMITS: crate::vision::qwen::prompt::ImageLimits =
     crate::vision::qwen::prompt::ImageLimits {
         max_images: 64,
         max_pixels: 16_777_216,
@@ -38,7 +38,7 @@ pub(super) const IMAGE_LIMITS: crate::vision::qwen::prompt::ImageLimits =
         max_total_encoded_bytes: 128 << 20,
     };
 
-pub(super) fn image_processor() -> QwenImageProcessor {
+pub fn image_processor() -> QwenImageProcessor {
     QwenImageProcessor::new(Some(crate::vision::processing::ImageProcessorConfig {
         min_pixels: 65536,
         max_pixels: 262144,
@@ -67,9 +67,9 @@ pub struct Vision {
     /// the immutable bytes, independent of GPU feature tensors or `cache_salt`.
     validated_digests: HashSet<ImageCacheDigest>,
     validated_digest_order: VecDeque<ImageCacheDigest>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     encoder_forward_calls: usize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     full_image_validations: usize,
 }
 pub struct Prepared {
@@ -97,7 +97,7 @@ pub struct Prepared {
 /// 256-bit canonical image payload digest words (little-endian), matching
 /// [`ImageCacheDigest`]'s exact 256-bit identity for serialization in
 /// `prefix_disk`.
-pub(super) type MediaDigest = [u64; 4];
+pub type MediaDigest = [u64; 4];
 
 /// Per-sequence media identity for a scheduled cached-image turn whose image
 /// spans either lie strictly inside a covering cached prefix
@@ -105,7 +105,7 @@ pub(super) type MediaDigest = [u64; 4];
 /// bridged via pre-encoded `vision.cache` features
 /// (`0 < cached < last_image_end`). Never holds raw encoded image bytes.
 #[derive(Clone)]
-pub(super) struct MediaPrefixSpec {
+pub struct MediaPrefixSpec {
     pub image_runs: Vec<(usize, usize)>,
     pub image_token_positions: Vec<(u32, u64)>,
     pub last_image_end: usize,
@@ -141,7 +141,7 @@ impl MediaPrefixSpec {
 
 /// Header-only validation and placeholder expansion for scheduled cached-media
 /// admission (zero pixel decoding, zero ViT loading).
-pub(super) fn plan_cached_media_prefix(
+pub fn plan_cached_media_prefix(
     tokens: &[u32],
     images: &[Vec<u8>],
 ) -> Result<(Vec<u32>, MediaPrefixSpec)> {
@@ -178,7 +178,7 @@ pub(super) fn plan_cached_media_prefix(
 /// Extract the canonical 256-bit little-endian words for each
 /// [`ImageCacheDigest`] so Qwen4 prefix cells can persist and restore media
 /// identity through `prefix_disk`.
-pub(super) fn digest_words(digests: &[ImageCacheDigest]) -> Option<Vec<MediaDigest>> {
+pub fn digest_words(digests: &[ImageCacheDigest]) -> Option<Vec<MediaDigest>> {
     if digests.is_empty() {
         return Some(Vec::new());
     }
@@ -275,7 +275,7 @@ fn find_image_runs(tokens: &[u32], counts: &[usize]) -> Result<Vec<(usize, usize
 
 /// The vision tower is bounded as a whole, but its merger matrix is larger
 /// than one staging read. Assemble it without relaxing the store's read cap.
-pub(super) fn load_vision_tensor(store: &mut Store, name: &str) -> Result<MxArray> {
+pub fn load_vision_tensor(store: &mut Store, name: &str) -> Result<MxArray> {
     let d = store.descriptor(name)?;
     let rows = d.rows()?;
     let width = d.width()?;
@@ -308,10 +308,10 @@ impl Vision {
     pub fn available(&self) -> bool {
         self.config.is_some()
     }
-    pub(super) fn identity(&self) -> Option<&str> {
+    pub fn identity(&self) -> Option<&str> {
         self.identity.as_deref()
     }
-    pub(super) fn fingerprint(&self) -> u64 {
+    pub fn fingerprint(&self) -> u64 {
         self.fingerprint
     }
     pub(super) fn validate_metadata_entries(
@@ -471,9 +471,9 @@ impl Vision {
                 max_cache_bytes: 0,
                 validated_digests: HashSet::new(),
                 validated_digest_order: VecDeque::new(),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 encoder_forward_calls: 0,
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 full_image_validations: 0,
             });
         }
@@ -501,27 +501,27 @@ impl Vision {
             max_cache_bytes,
             validated_digests: HashSet::new(),
             validated_digest_order: VecDeque::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             encoder_forward_calls: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             full_image_validations: 0,
         })
     }
-    pub(super) fn clear_cache(&mut self) {
+    pub fn clear_cache(&mut self) {
         self.cache.clear();
         self.cache_order.clear();
         self.cache_bytes = 0;
     }
-    #[cfg(test)]
-    pub(super) fn is_digest_validated(&self, digest: &ImageCacheDigest) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn is_digest_validated(&self, digest: &ImageCacheDigest) -> bool {
         self.validated_digests.contains(digest)
     }
-    #[cfg(test)]
-    pub(super) fn clear_validated_digests_for_test(&mut self) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn clear_validated_digests_for_test(&mut self) {
         self.validated_digests.clear();
         self.validated_digest_order.clear();
     }
-    pub(super) fn touch_validated_digest(&mut self, digest: &ImageCacheDigest) -> bool {
+    pub fn touch_validated_digest(&mut self, digest: &ImageCacheDigest) -> bool {
         if !self.validated_digests.contains(digest) {
             return false;
         }
@@ -536,7 +536,7 @@ impl Vision {
         }
         true
     }
-    pub(super) fn record_validated_digest(&mut self, digest: ImageCacheDigest) {
+    pub fn record_validated_digest(&mut self, digest: ImageCacheDigest) {
         if self.touch_validated_digest(&digest) {
             return;
         }
@@ -550,32 +550,32 @@ impl Vision {
         self.validated_digest_order.push_back(digest);
         self.validated_digests.insert(digest);
     }
-    pub(super) fn has_cached(&self, key: &(u64, ImageCacheDigest, [i32; 3])) -> bool {
+    pub fn has_cached(&self, key: &(u64, ImageCacheDigest, [i32; 3])) -> bool {
         self.cache.contains_key(key)
     }
-    pub(super) fn has_cached_digest(&self, cache_salt: u64, digest: &ImageCacheDigest) -> bool {
+    pub fn has_cached_digest(&self, cache_salt: u64, digest: &ImageCacheDigest) -> bool {
         self.cache
             .keys()
             .any(|(salt, d, _)| *salt == cache_salt && d == digest)
     }
-    #[cfg(test)]
-    pub(super) fn peek_cached(&self, key: &(u64, ImageCacheDigest, [i32; 3])) -> Option<&MxArray> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn peek_cached(&self, key: &(u64, ImageCacheDigest, [i32; 3])) -> Option<&MxArray> {
         self.cache.get(key)
     }
-    #[cfg(test)]
-    pub(super) fn cache_len(&self) -> usize {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn cache_len(&self) -> usize {
         self.cache.len()
     }
-    #[cfg(test)]
-    pub(super) fn cache_bytes(&self) -> usize {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn cache_bytes(&self) -> usize {
         self.cache_bytes
     }
-    #[cfg(test)]
-    pub(super) fn max_cache_bytes(&self) -> usize {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn max_cache_bytes(&self) -> usize {
         self.max_cache_bytes
     }
-    #[cfg(test)]
-    pub(super) fn set_max_cache_bytes_for_test(&mut self, max_bytes: usize) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_max_cache_bytes_for_test(&mut self, max_bytes: usize) {
         self.max_cache_bytes = max_bytes;
         while self.cache_bytes > self.max_cache_bytes {
             if let Some(oldest) = self.cache_order.pop_front() {
@@ -664,33 +664,33 @@ impl Vision {
         self.cache.insert(key, feature);
         self.cache_bytes = self.cache_bytes.saturating_add(entry_bytes);
     }
-    #[cfg(test)]
-    pub(super) fn encoder(&self) -> Option<&QwenVisionEncoder> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn encoder(&self) -> Option<&QwenVisionEncoder> {
         self.encoder.as_ref()
     }
-    #[cfg(test)]
-    pub(super) fn encoder_forward_calls(&self) -> usize {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn encoder_forward_calls(&self) -> usize {
         self.encoder_forward_calls
     }
-    #[cfg(test)]
-    pub(super) fn full_image_validations(&self) -> usize {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn full_image_validations(&self) -> usize {
         self.full_image_validations
     }
-    #[cfg(test)]
-    pub(super) fn reset_full_image_validations_for_test(&mut self) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn reset_full_image_validations_for_test(&mut self) {
         self.full_image_validations = 0;
     }
-    #[cfg(test)]
-    pub(super) fn drop_encoder_for_test(&mut self) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn drop_encoder_for_test(&mut self) {
         self.encoder = None;
     }
-    #[cfg(test)]
-    pub(super) fn drop_encoder_and_cache_for_test(&mut self) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn drop_encoder_and_cache_for_test(&mut self) {
         self.encoder = None;
         self.clear_cache();
     }
-    #[cfg(test)]
-    pub(super) fn load_for_test(&mut self, store: &mut Store) -> Result<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn load_for_test(&mut self, store: &mut Store) -> Result<()> {
         self.load(store)
     }
     fn load(&mut self, store: &mut Store) -> Result<()> {
@@ -737,7 +737,7 @@ impl Vision {
 /// `Ok(None)` with ZERO extra embedding buffer when no image run overlaps
 /// `[base .. base + chunk.len())`, so plain text chunks run directly through
 /// `decoder.prefill_chunk_ahead` with `decoder.positions`.
-pub(super) fn splice_media_slice_embeddings(
+pub fn splice_media_slice_embeddings(
     decoder: &mut super::decoder::Decoder,
     chunk: &[u32],
     image_runs: &[(usize, usize)],
@@ -812,7 +812,7 @@ pub(super) fn splice_media_slice_embeddings(
 
 /// Build bounded per-slice spliced embeddings for a scheduled partial-image
 /// bridge by delegating to [`splice_media_slice_embeddings`].
-pub(super) fn splice_cached_media_slice_embeddings(
+pub fn splice_cached_media_slice_embeddings(
     decoder: &mut super::decoder::Decoder,
     chunk: &[u32],
     spec: &MediaPrefixSpec,
@@ -831,7 +831,7 @@ impl Inner {
     /// Whether `self.vision.cache` already holds pre-encoded vision features
     /// for `cache_salt` covering every image whose placeholder span extends
     /// past `depth`.
-    pub(super) fn vision_cache_covers_from(
+    pub fn vision_cache_covers_from(
         &self,
         spec: &MediaPrefixSpec,
         depth: usize,
@@ -978,7 +978,7 @@ impl Inner {
                 if feature.shape_at(0)? as usize != actual[0] {
                     return Err(Error::from_reason("Qwen4 vision feature count mismatch"));
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 {
                     self.vision.encoder_forward_calls += 1;
                 }
@@ -1025,7 +1025,7 @@ impl Inner {
             self.decoder.check_cancelled()?;
             if !self.vision.touch_validated_digest(digest) {
                 crate::vision::validate::validate_image_bytes_slice(bytes)?;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 {
                     self.vision.full_image_validations += 1;
                 }

@@ -147,14 +147,14 @@ pub(crate) fn choose_verification_lengths(
 /// A scheduled profile is valid only for this ordered set of owners, context
 /// bands and available draft widths. A new owner or a short tail recalibrates.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ScheduledBudgetRow {
+pub struct ScheduledBudgetRow {
     pub seq_id: u32,
     pub context_band: u32,
     pub cap: usize,
 }
 
 #[derive(Default)]
-pub(crate) struct ScheduledVerificationBudget {
+pub struct ScheduledVerificationBudget {
     rows: Vec<ScheduledBudgetRow>,
     // Exact per-owner draft counts, never just their sum. Proposal work uses
     // each owner's full cap for every nonzero shape, including calibration.

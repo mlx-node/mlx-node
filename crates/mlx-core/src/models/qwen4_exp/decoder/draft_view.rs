@@ -7,7 +7,7 @@ use crate::models::quantized_linear::{LinearProj, QuantizedLinear};
 use crate::models::qwen3_5::dflash2::{DFlash2TargetShape, DFlash2TargetView};
 use crate::nn::Embedding;
 
-pub(in super::super) struct TargetView<'a> {
+pub struct TargetView<'a> {
     decoder: &'a mut Decoder,
     head_limit: Option<usize>,
     /// Zero-copy `QuantizedLinear` view of resident `output.weight` on Metal
@@ -136,15 +136,12 @@ impl Decoder {
             .map(LinearProj::Standard)
     }
 
-    #[cfg(test)]
-    pub(in super::super) fn draft_view(&mut self) -> TargetView<'_> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn draft_view(&mut self) -> TargetView<'_> {
         self.draft_view_with_limit(None)
     }
 
-    pub(in super::super) fn draft_view_with_limit(
-        &mut self,
-        head_limit: Option<usize>,
-    ) -> TargetView<'_> {
+    pub fn draft_view_with_limit(&mut self, head_limit: Option<usize>) -> TargetView<'_> {
         let key = self.key("lm_head.weight", "output.weight");
         let has_qlinear = self.weights.resident_qlinear(&key).is_some();
         let metal_lm_head_qlinear = if crate::accelerator::metal_ops_available()
@@ -172,7 +169,7 @@ impl Decoder {
         }
     }
 
-    pub(in super::super) fn draft_target_shape(&self) -> DFlash2TargetShape {
+    pub fn draft_target_shape(&self) -> DFlash2TargetShape {
         draft_target_shape_of(&self.config)
     }
 }

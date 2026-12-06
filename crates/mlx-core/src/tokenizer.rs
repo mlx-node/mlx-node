@@ -2956,7 +2956,7 @@ impl Qwen3Tokenizer {
     /// Load tokenizer from file synchronously (for internal use)
     ///
     /// This is used by load() to load the tokenizer without async overhead.
-    pub(crate) fn load_from_file_sync(tokenizer_path: &str) -> Result<Self> {
+    pub fn load_from_file_sync(tokenizer_path: &str) -> Result<Self> {
         let tokenizer = Tokenizer::from_file(tokenizer_path)
             .map_err(|e| Error::from_reason(format!("Failed to load tokenizer: {}", e)))?;
 
@@ -2967,10 +2967,7 @@ impl Qwen3Tokenizer {
 
     /// A tokenizer built in memory (e.g. a GGUF-embedded vocabulary) with the
     /// checkpoint's chat template; the rest as [`Self::load_from_file_sync`].
-    pub(crate) fn from_tokenizer(
-        tokenizer: Tokenizer,
-        chat_template: Option<String>,
-    ) -> Result<Self> {
+    pub fn from_tokenizer(tokenizer: Tokenizer, chat_template: Option<String>) -> Result<Self> {
         let (think_end_id, think_end_str) = Self::detect_think_end(&tokenizer);
         let control_markers = Self::detect_control_markers(&tokenizer);
         Self {
@@ -2995,16 +2992,12 @@ impl Qwen3Tokenizer {
     ///
     /// Used by models (e.g. Gemma4) to decide whether to use the template or
     /// fall back to a model-specific manual prompt format.
-    pub(crate) fn has_chat_template(&self) -> bool {
+    pub fn has_chat_template(&self) -> bool {
         self.chat_template.is_some()
     }
 
     /// Encode text synchronously (for internal use by generate())
-    pub(crate) fn encode_sync(
-        &self,
-        text: &str,
-        add_special_tokens: Option<bool>,
-    ) -> Result<Vec<u32>> {
+    pub fn encode_sync(&self, text: &str, add_special_tokens: Option<bool>) -> Result<Vec<u32>> {
         let encoding = Self::encode_internal(&self.tokenizer, text, add_special_tokens)?;
         Ok(encoding.get_ids().to_vec())
     }
@@ -3041,11 +3034,7 @@ impl Qwen3Tokenizer {
     }
 
     /// Decode token IDs synchronously (for internal use by generate())
-    pub(crate) fn decode_sync(
-        &self,
-        token_ids: &[u32],
-        skip_special_tokens: bool,
-    ) -> Result<String> {
+    pub fn decode_sync(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
         self.tokenizer
             .decode(token_ids, skip_special_tokens)
             .map_err(|e| Error::from_reason(format!("Failed to decode tokens: {}", e)))
@@ -3367,7 +3356,7 @@ impl Qwen3Tokenizer {
     /// verifier compares several renders of one conversation and they only line
     /// up when all of them answered the same way. See
     /// [`RenderContextOptions::preserve_thinking`].
-    pub(crate) fn apply_chat_template_sync(
+    pub fn apply_chat_template_sync(
         &self,
         messages: &[ChatMessage],
         add_generation_prompt: Option<bool>,

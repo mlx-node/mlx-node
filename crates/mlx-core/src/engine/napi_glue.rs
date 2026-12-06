@@ -53,7 +53,7 @@ pub(crate) type ChatStreamCallback = ThreadsafeFunction<
 /// streaming chat command: the cancel flag to embed in the command,
 /// the `stream_tx` the model thread writes into, and the
 /// [`ChatStreamHandle`] to return to JS.
-pub(crate) struct ChatStreamPlumbing {
+pub struct ChatStreamPlumbing {
     /// Cooperative-cancel flag; clone goes into the command, the
     /// original lives inside `handle`.
     pub cancelled: Arc<AtomicBool>,
@@ -89,7 +89,7 @@ pub(crate) fn start_chat_stream(
 /// The plumbing for one streaming request plus the receiver the model
 /// thread's chunks arrive on. The handle and `stream_tx` share the cancel
 /// flag and the request's [`TurnProgress`].
-pub(crate) fn chat_stream_plumbing() -> (
+pub fn chat_stream_plumbing() -> (
     ChatStreamPlumbing,
     tokio::sync::mpsc::Receiver<napi::Result<ChatStreamChunk>>,
 ) {

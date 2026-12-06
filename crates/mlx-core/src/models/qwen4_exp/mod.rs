@@ -1,30 +1,28 @@
 //! Qwen3.8-Flash-Next with SSD-streamed experts and hashed PLE rows.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-mod auxiliary;
-mod config;
-mod decoder;
-mod gguf;
-mod live;
-mod load_plan;
-mod math;
-mod media;
-mod memory;
-mod mtp;
+pub mod auxiliary;
+pub mod config;
+pub mod decoder;
+pub mod gguf;
+pub mod live;
+pub mod load_plan;
+pub mod math;
+pub mod media;
+pub mod memory;
+pub mod mtp;
 #[cfg(unix)]
-mod packed_cache;
-mod paged;
-mod prefix_disk;
-mod prefix_state;
-mod route_plan;
-#[cfg(test)]
-mod route_replay;
-mod row_fetch;
-mod weights;
+pub mod packed_cache;
+pub mod paged;
+pub mod prefix_disk;
+pub mod prefix_state;
+pub mod route_plan;
+pub mod row_fetch;
+pub mod weights;
 
-const MAX_PREFILL_CHUNK: usize = 1024;
+pub const MAX_PREFILL_CHUNK: usize = 1024;
 /// Sequences the continuous-batching scheduler runs at once.
-const LANES: usize = 4;
+pub const LANES: usize = 4;
 
 /// Preferred prefill chunk size for checkpoint `c`: honours
 /// `MLX_QWEN4_PREFILL_CHUNK` (`256..=4096`, multiple of 32) and defaults to
@@ -32,7 +30,7 @@ const LANES: usize = 4;
 /// checkpoints (`num_hidden_layers <= 48 && hidden_size <= 2048 &&
 /// num_experts <= 256`, e.g. `Qwen4-35B-A3B`) when host memory allows, while
 /// keeping `MAX_PREFILL_CHUNK = 1024` for Flash-Next (`48L/2560H/512E`).
-pub(super) fn prefill_chunk_for(c: &config::Config) -> usize {
+pub fn prefill_chunk_for(c: &config::Config) -> usize {
     let has_env = std::env::var("MLX_QWEN4_PREFILL_CHUNK")
         .ok()
         .is_some_and(|v| !v.trim().is_empty());
@@ -44,25 +42,25 @@ pub(super) fn prefill_chunk_for(c: &config::Config) -> usize {
 
 pub use load_plan::{Qwen4ExpContextEstimate, estimate_qwen4_exp_context_window};
 
-#[cfg(test)]
-pub(crate) use memory::{draft_state_bytes, flash_next_config, prefill_scratch, row_state_bytes};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use memory::{draft_state_bytes, flash_next_config, prefill_scratch, row_state_bytes};
 
 /// MLX's own `MLX_ENABLE_TF32` (default on). The NAX kernels refuse TF32-off
 /// processes in C++; the Rust callers check the same setting first so a
 /// refused window is never entered tentatively.
-fn tf32_enabled() -> bool {
+pub fn tf32_enabled() -> bool {
     std::env::var_os("MLX_ENABLE_TF32").is_none_or(|value| value != "0")
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 std::thread_local! {
     static CUDA_QWEN4_FAST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Temporarily override [`cuda_qwen4_fast_enabled`] on the current test thread
 /// for deterministic in-process A/B parity tests (`MLX_QWEN4_CUDA_FAST=1` vs `0`).
-#[cfg(test)]
-pub(crate) fn with_cuda_qwen4_fast<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_cuda_qwen4_fast<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
     struct Guard(Option<bool>);
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -79,32 +77,32 @@ pub(crate) fn with_cuda_qwen4_fast<T>(enabled: bool, f: impl FnOnce() -> T) -> T
 /// Default on whenever CUDA GPU execution is active; set `MLX_QWEN4_CUDA_FAST=0`
 /// to fall back to the Phase 0 generic MLX path for A/B parity testing.
 #[inline]
-pub(super) fn cuda_qwen4_fast_enabled() -> bool {
+pub fn cuda_qwen4_fast_enabled() -> bool {
     if !crate::accelerator::cuda_ops_available() {
         return false;
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(val) = CUDA_QWEN4_FAST_OVERRIDE.with(|c| c.get()) {
         return val;
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     {
         std::env::var_os("MLX_QWEN4_CUDA_FAST").is_none_or(|v| v != "0")
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-hooks")))]
     {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ENABLED.get_or_init(|| std::env::var_os("MLX_QWEN4_CUDA_FAST").is_none_or(|v| v != "0"))
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static TEST_PAGED_CUDA_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
-pub(super) fn with_paged_cuda_enabled<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_paged_cuda_enabled<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
     let prev = TEST_PAGED_CUDA_OVERRIDE.with(|c| c.replace(Some(enabled)));
     let res = f();
     TEST_PAGED_CUDA_OVERRIDE.with(|c| c.set(prev));
@@ -127,14 +125,14 @@ pub(super) fn paged_cuda_enabled() -> bool {
         }
         Err(_) => true,
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     {
         if let Some(v) = TEST_PAGED_CUDA_OVERRIDE.with(std::cell::Cell::get) {
             return v;
         }
         parse()
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-hooks")))]
     {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ENABLED.get_or_init(parse)
@@ -152,7 +150,7 @@ pub(super) fn paged_config_supported(c: &config::Config) -> bool {
 /// `cp.async` / Tensor Core instructions used by `qwen4_qsa_paged.cu.inc`
 /// (SM 8.0+).
 #[inline]
-pub(super) fn cuda_sm_supports_paged_qsa(sm: Option<(u8, u8)>) -> bool {
+pub fn cuda_sm_supports_paged_qsa(sm: Option<(u8, u8)>) -> bool {
     sm.is_some_and(|(major, _)| major >= 8)
 }
 
@@ -167,7 +165,7 @@ pub(super) fn cuda_paged_qsa_host_supported() -> bool {
 /// Whether the active GPU backend is CUDA on SM 8.0+ (matching
 /// `crate::accelerator::cuda_sym8_available()`).
 #[inline]
-pub(super) fn cuda_paged_qsa_sm_supported() -> bool {
+pub fn cuda_paged_qsa_sm_supported() -> bool {
     crate::accelerator::cuda_ops_available()
         && cuda_sm_supports_paged_qsa(crate::accelerator::caps().cuda_sm)
 }
@@ -177,7 +175,7 @@ pub(super) fn cuda_paged_qsa_sm_supported() -> bool {
 /// back cleanly to flat KV on pre-Ampere GPUs or incompatible geometries such
 /// as `indexer_compress_ratio = 3`).
 #[inline]
-pub(super) fn paged_backend_enabled_for_config(c: &config::Config) -> bool {
+pub fn paged_backend_enabled_for_config(c: &config::Config) -> bool {
     crate::accelerator::host_has_metal()
         || (cuda_paged_qsa_sm_supported() && paged_cuda_enabled() && paged_config_supported(c))
 }
@@ -210,7 +208,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 /// tokenizer that does not encode the reasoning and tool-call tags as one
 /// token each, or the turn end as one token. The finalize reads these tags in
 /// decoded text, so each must also survive a skip-special decode.
-fn check_tokenizer_tags(tokenizer: &Qwen3Tokenizer) -> Result<()> {
+pub fn check_tokenizer_tags(tokenizer: &Qwen3Tokenizer) -> Result<()> {
     for tag in ["<think>", "</think>", "<tool_call>", "</tool_call>"] {
         let ids = tokenizer.encode_sync(tag, Some(false))?;
         let kept = match ids.as_slice() {
@@ -239,7 +237,7 @@ fn check_tokenizer_tags(tokenizer: &Qwen3Tokenizer) -> Result<()> {
 /// `rows[&seq].history`) verbatim; storing only a prefix length avoids cloning
 /// multi-kilobyte `Vec<u32>` buffers on every `activate_row`, `commit_mtp`,
 /// `save_cache_state`, and `save_paged_history`.
-enum SavedHistory {
+pub enum SavedHistory {
     /// First `len` tokens of `self.decoder.history`.
     DecoderPrefix(usize),
     /// First `len` tokens of `self.rows[&seq].history` (after parking a row).
@@ -276,7 +274,7 @@ fn read_chat_template_in_dir(dir: &Path) -> Option<String> {
 /// `check_tokenizer_tags` still rejects checkpoints with CONTROL tag rows.
 /// If the compat directory omits a chat template, fall back to
 /// `<assets>/tokenizer_config.json` or `<assets>/chat_template.jinja`.
-fn load_qwen4_tokenizer(assets: &Path, is_gguf: bool) -> Result<Qwen3Tokenizer> {
+pub fn load_qwen4_tokenizer(assets: &Path, is_gguf: bool) -> Result<Qwen3Tokenizer> {
     const STRUCTURAL_TAGS: &[&str] = &[
         "<think>",
         "</think>",
@@ -336,61 +334,61 @@ fn load_qwen4_tokenizer(assets: &Path, is_gguf: bool) -> Result<Qwen3Tokenizer> 
     Qwen3Tokenizer::from_tokenizer(raw, template)
 }
 
-struct Inner {
-    decoder: decoder::Decoder,
-    tokenizer: Arc<Qwen3Tokenizer>,
-    defaults: ModelGenerationDefaults,
-    saved_history: SavedHistory,
-    rows: std::collections::HashMap<u32, decoder::DecoderState>,
-    row_access_seq: u64,
-    row_last_used: std::collections::HashMap<u32, u64>,
+pub struct Inner {
+    pub decoder: decoder::Decoder,
+    pub tokenizer: Arc<Qwen3Tokenizer>,
+    pub defaults: ModelGenerationDefaults,
+    pub saved_history: SavedHistory,
+    pub rows: std::collections::HashMap<u32, decoder::DecoderState>,
+    pub row_access_seq: u64,
+    pub row_last_used: std::collections::HashMap<u32, u64>,
     /// Idle victims actually evicted during an exclusive barrier turn once it
     /// reached `prime_prefix_state`/decode/verify (used for deferred draft-lane
     /// cleanup and test observability; evicted owners stay in `owner_sequences`
     /// and `owner_states` as history-only entries).
-    evicted_barrier_seqs: Vec<u32>,
+    pub evicted_barrier_seqs: Vec<u32>,
     /// True while inside `execute_chat_barrier`, authorizing LRU eviction of
     /// idle parked rows on KV-pool and `state_room` pressure.
-    in_chat_barrier: bool,
+    pub in_chat_barrier: bool,
     /// Resolved `cache_salt` of the turn currently passing through
     /// `admit_paged_turn` -> `render_live_continuation`, so
     /// `session_media_matches_payloads` can force cold multimodal replay when
     /// a `SessionContinue` changes `cache_salt` instead of stripping images.
-    pending_turn_salt: std::cell::Cell<Option<u64>>,
-    active_seq: Option<u32>,
-    mtp: mtp::State,
-    has_mtp: bool,
-    vision: media::Vision,
-    media_prefill: Option<media::Prepared>,
+    pub pending_turn_salt: std::cell::Cell<Option<u64>>,
+    pub active_seq: Option<u32>,
+    pub mtp: mtp::State,
+    pub has_mtp: bool,
+    pub vision: media::Vision,
+    pub media_prefill: Option<media::Prepared>,
     /// Per-sequence media identity for scheduled cached-image turns whose image
     /// spans lie strictly inside a covering cached prefix.
-    media_specs: std::collections::HashMap<u32, media::MediaPrefixSpec>,
-    exclusive_draft_armed: bool,
-    _pool_guard: Option<crate::cache_limit::PoolCacheLimitGuard>,
+    pub media_specs: std::collections::HashMap<u32, media::MediaPrefixSpec>,
+    pub exclusive_draft_armed: bool,
+    pub _pool_guard: Option<crate::cache_limit::PoolCacheLimitGuard>,
     /// The memory plan the load settled on: the pool, the window and the
     /// dynamic budget the scheduled state shares with the pool.
-    memory_plan: crate::engine::memory_plan::MemoryPlan,
+    pub memory_plan: crate::engine::memory_plan::MemoryPlan,
     /// `--max-context`: the context every turn may hold.
-    max_context: Option<u32>,
+    pub max_context: Option<u32>,
     /// Scheduled turns admitted and not yet finished; the first to open
     /// after the set emptied starts a live window, every open adds its
     /// turn to the one in progress.
-    open_turns: std::collections::HashSet<u32>,
+    pub open_turns: std::collections::HashSet<u32>,
     /// A whole turn of the exclusive lane is open (its cancel flag is
     /// installed); it is one window of its own.
-    exclusive_turn: bool,
-    wired: Option<Arc<crate::stream::WiredResidency>>,
+    pub exclusive_turn: bool,
+    pub wired: Option<Arc<crate::stream::WiredResidency>>,
     /// Stored states for warm prefix reuse and the running turns' points.
-    prefix_states: prefix_state::States,
+    pub prefix_states: prefix_state::States,
     /// Active layer-sliced resumable prefill runs paused across ~100ms budgets.
-    prefill_runs: std::collections::HashMap<u32, decoder::ResumablePrefill>,
+    pub prefill_runs: std::collections::HashMap<u32, decoder::ResumablePrefill>,
     /// The stored states' disk tier; `None` when it is off.
-    disk: Option<prefix_disk::Disk>,
-    telemetry: Arc<prefix_disk::Telemetry>,
+    pub disk: Option<prefix_disk::Disk>,
+    pub telemetry: Arc<prefix_disk::Telemetry>,
     /// The DFlash2 draft of the load's `draftModelPath`. Its cycle runs
     /// only in a scheduled turn that `draft_turn` admits at the turn's
     /// start.
-    draft: Option<decoder::DraftSlot>,
+    pub draft: Option<decoder::DraftSlot>,
 }
 
 impl Drop for Inner {
@@ -408,7 +406,7 @@ impl Drop for Inner {
 /// `--max-cache-disk 0`; persistent with the switch on and a GGUF identity
 /// the stored objects are bound to, else temporary. The load, the tier's
 /// open and the context estimate all decide through this one function.
-pub(super) fn disk_plan(
+pub fn disk_plan(
     label: &str,
     options: &Qwen4ExpLoadOptions,
     env: Option<&str>,
@@ -429,7 +427,7 @@ impl Inner {
     /// of the checkpoint `identity` and the math the fingerprint binds, where
     /// the switch asks for it and it opens; else temporary. Fails open: the
     /// states stay in memory.
-    fn open_prefix_disk(
+    pub fn open_prefix_disk(
         &mut self,
         options: &crate::disk_tier::DiskTierOptions,
         identity: Option<&str>,
@@ -515,7 +513,10 @@ impl Inner {
         if let Err(error) = self.promote_store(&mut memory::admit_direct) {
             tracing::warn!("qwen4 residency: the partial store stays: {error}");
         }
-        if !cfg!(test) && !crate::accelerator::host_has_metal() && cuda_qwen4_fast_enabled() {
+        if !cfg!(any(test, feature = "test-hooks"))
+            && !crate::accelerator::host_has_metal()
+            && cuda_qwen4_fast_enabled()
+        {
             self.flush_disk_when_idle();
         }
     }
@@ -550,7 +551,7 @@ impl Inner {
     /// [`decoder::Decoder::promote_whole_with`] through the load's host gate.
     /// A load with the MTP head keeps its store: the whole branch also sizes
     /// the draft banks, which no promotion re-plans.
-    fn promote_store(&mut self, admit: &mut impl FnMut(u64) -> Result<()>) -> Result<bool> {
+    pub fn promote_store(&mut self, admit: &mut impl FnMut(u64) -> Result<()>) -> Result<bool> {
         if self.has_mtp {
             return Ok(false);
         }
@@ -559,7 +560,7 @@ impl Inner {
             .promote_whole_with(own, &mut memory::direct_gate_beside, admit)
     }
 }
-struct Step<'a>(&'a mut Inner);
+pub struct Step<'a>(&'a mut Inner);
 impl DecodeStep for Step<'_> {
     fn forward(&mut self, ids: &MxArray) -> Result<(MxArray, bool)> {
         let token = ids.item_at_int32(0)? as u32;
@@ -674,7 +675,10 @@ impl PagedStepModel for Step<'_> {
                 crate::array::clear_cache();
             }
         }
-        if !cfg!(test) && !crate::accelerator::host_has_metal() && cuda_qwen4_fast_enabled() {
+        if !cfg!(any(test, feature = "test-hooks"))
+            && !crate::accelerator::host_has_metal()
+            && cuda_qwen4_fast_enabled()
+        {
             self.0.poll_disk_landings();
         } else {
             self.0.top_up_disk();
@@ -1246,7 +1250,7 @@ pub struct Qwen4ExpResidencyInfo {
 
 impl Qwen4ExpResidencyInfo {
     /// The stored states' counters, each under its `prefix*` name.
-    fn with_prefix_counters(self, c: &prefix_state::Counters) -> Self {
+    pub fn with_prefix_counters(self, c: &prefix_state::Counters) -> Self {
         Self {
             prefix_published: c.published as f64,
             prefix_restored: c.restored as f64,
@@ -1285,7 +1289,7 @@ pub struct Qwen4ExpContextLimits {
 
 impl Qwen4ExpContextLimits {
     /// The window of the memory plan the load settled on, for every turn.
-    fn from_plan(
+    pub fn from_plan(
         config: &config::Config,
         plan: &crate::engine::memory_plan::MemoryPlan,
         cap: u32,
@@ -1307,7 +1311,7 @@ impl Qwen4ExpContextLimits {
 }
 
 /// Outcome of one target planning / residency / pool-setup attempt.
-enum TargetLoadOutcome<T> {
+pub enum TargetLoadOutcome<T> {
     Ready(T),
     /// Target planning or actual residency degraded (`!store.whole` or
     /// `!plan.direct`) while an auto-discovered draft was attached; drop the
@@ -1324,7 +1328,7 @@ enum TargetLoadOutcome<T> {
 ///   target-only (`draft = None`).
 /// - When the draft was explicitly requested (`!auto_draft`), every error is
 ///   propagated strictly without retrying.
-fn load_target_with_auto_draft_fallback<D, T>(
+pub fn load_target_with_auto_draft_fallback<D, T>(
     label: &str,
     mut draft: Option<D>,
     auto_draft: bool,
@@ -1363,26 +1367,41 @@ fn load_target_with_auto_draft_fallback<D, T>(
 /// paged scheduling. Inference and cache mutations run on one owned thread.
 #[napi]
 pub struct Qwen4ExpModel {
-    thread: ModelThread<ModelCommand>,
-    config: config::Config,
-    assets_path: String,
-    has_mtp: bool,
+    #[napi(skip)]
+    pub thread: ModelThread<ModelCommand>,
+    #[napi(skip)]
+    pub config: config::Config,
+    #[napi(skip)]
+    pub assets_path: String,
+    #[napi(skip)]
+    pub has_mtp: bool,
     /// Full direct residency is active and every MTP expert bank is resident in RAM
     /// (e.g. Qwen4-35B-A3B inline `blk.40` on 64–128 GB Macs).
-    mtp_banks_resident: bool,
+    #[napi(skip)]
+    pub mtp_banks_resident: bool,
     /// A DFlash2 draft is attached.
-    has_draft: bool,
+    #[napi(skip)]
+    pub has_draft: bool,
     /// Whether this load owns a Metal block-paged KV pool (`false` on CUDA/CPU
     /// flat BF16 KV execution).
-    has_paged_cache: bool,
-    context_limits: Qwen4ExpContextLimits,
-    residency: memory::Plan,
-    live: Arc<live::Live>,
-    lookup: Arc<weights::LookupStats>,
-    supports_images: bool,
-    prefix: Arc<prefix_disk::Telemetry>,
-    prefix_closer: Option<std::sync::Weak<prefix_disk::Closer>>,
-    state_tier: crate::disk_tier::TierHandle,
+    #[napi(skip)]
+    pub has_paged_cache: bool,
+    #[napi(skip)]
+    pub context_limits: Qwen4ExpContextLimits,
+    #[napi(skip)]
+    pub residency: memory::Plan,
+    #[napi(skip)]
+    pub live: Arc<live::Live>,
+    #[napi(skip)]
+    pub lookup: Arc<weights::LookupStats>,
+    #[napi(skip)]
+    pub supports_images: bool,
+    #[napi(skip)]
+    pub prefix: Arc<prefix_disk::Telemetry>,
+    #[napi(skip)]
+    pub prefix_closer: Option<std::sync::Weak<prefix_disk::Closer>>,
+    #[napi(skip)]
+    pub state_tier: crate::disk_tier::TierHandle,
 }
 #[napi]
 impl Qwen4ExpModel {
@@ -2237,303 +2256,19 @@ crate::models::chat_napi::chat_napi_surface! {
 }
 
 impl Qwen4ExpModel {
-    fn should_auto_enable_mtp(has_draft: bool, _has_mtp: bool, _mtp_banks_resident: bool) -> bool {
+    pub fn should_auto_enable_mtp(
+        has_draft: bool,
+        _has_mtp: bool,
+        _mtp_banks_resident: bool,
+    ) -> bool {
         has_draft
     }
 }
 
-fn scheduler_capacity() -> u32 {
+pub fn scheduler_capacity() -> u32 {
     if crate::engine::hybrid_scheduler::HybridSchedulerState::<Inner>::force_serial() {
         1
     } else {
         crate::engine::hybrid_scheduler::scheduler_max_num_seqs_for(4) as u32
-    }
-}
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod step5c_mtp_auto_tests {
-    use super::*;
-    use crate::array::DType;
-
-    #[test]
-    fn mtp_auto_enabled_requires_draft_and_keeps_inline_mtp_opt_in() {
-        // Draft attached always auto-enables regardless of native MTP state.
-        assert!(Qwen4ExpModel::should_auto_enable_mtp(true, false, false));
-        assert!(Qwen4ExpModel::should_auto_enable_mtp(true, true, false));
-        assert!(Qwen4ExpModel::should_auto_enable_mtp(true, true, true));
-        // Native / inline MTP stays opt-in even when direct resident.
-        assert!(!Qwen4ExpModel::should_auto_enable_mtp(false, true, true));
-        assert!(!Qwen4ExpModel::should_auto_enable_mtp(false, true, false));
-        // Without draft or MTP weights, never auto-enables.
-        assert!(!Qwen4ExpModel::should_auto_enable_mtp(false, false, true));
-        assert!(!Qwen4ExpModel::should_auto_enable_mtp(false, false, false));
-    }
-
-    #[test]
-    fn store_mtp_banks_ready_tracks_inline_and_aux_residency() {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4-exp/model.gguf");
-        let mut store = weights::Store::open_fixture(&path, None).unwrap();
-        assert!(
-            !store.mtp_banks_ready(),
-            "store without MTP tensors must report mtp_banks_ready() == false"
-        );
-        // Simulate inline MTP block 40 with 3 expert tensors.
-        store.inline_mtp_block = Some(40);
-        let dummy_weight = || weights::Weight {
-            values: MxArray::zeros(&[4, 4], Some(DType::Float32)).unwrap(),
-            dense_bf16: None,
-            scales: None,
-            biases: None,
-            group: 0,
-            bits: 0,
-            mode: String::new(),
-            q8_symmetric_128: false,
-            qlinear: None,
-        };
-        let names = [
-            "blk.40.ffn_gate_exps.weight",
-            "blk.40.ffn_up_exps.weight",
-            "blk.40.ffn_down_exps.weight",
-        ];
-        for name in names {
-            store.tensors.insert(
-                name.to_owned(),
-                weights::Tensor::gguf_descriptor(
-                    vec![2, 2, 32],
-                    crate::utils::gguf::GgufTensorType::Q4K,
-                ),
-            );
-        }
-        assert!(
-            !store.mtp_banks_ready(),
-            "inline MTP descriptors without resident banks must report false"
-        );
-        store.install_test_bank(names[0], vec![2, 2, 32], dummy_weight());
-        store.install_test_bank(names[1], vec![2, 2, 32], dummy_weight());
-        assert!(
-            !store.mtp_banks_ready(),
-            "partially installed MTP banks must report false"
-        );
-        store.install_test_bank(names[2], vec![2, 2, 32], dummy_weight());
-        assert!(
-            store.mtp_banks_ready(),
-            "all 3 inline MTP banks resident must report true"
-        );
-        // Native / inline MTP remains opt-in even under direct residency.
-        assert!(!Qwen4ExpModel::should_auto_enable_mtp(
-            false,
-            true,
-            store.plan.direct && store.mtp_banks_ready()
-        ));
-        store.plan.direct = true;
-        assert!(!Qwen4ExpModel::should_auto_enable_mtp(
-            false,
-            true,
-            store.plan.direct && store.mtp_banks_ready()
-        ));
-        assert!(Qwen4ExpModel::should_auto_enable_mtp(
-            true,
-            true,
-            store.plan.direct && store.mtp_banks_ready()
-        ));
-
-        // Disabling MTP for an active DFlash2 draft forces `mtp_banks_ready() == false`
-        // without clearing `inline_mtp_block`; re-enabling restores it immediately.
-        store.set_mtp_disabled(true);
-        assert_eq!(store.inline_mtp_block, Some(40));
-        assert!(!store.mtp_banks_ready());
-        store.set_mtp_disabled(false);
-        assert!(store.mtp_banks_ready());
-    }
-
-    #[test]
-    fn auto_draft_fallback_reenables_inline_blk40_mtp() {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4-exp/model.gguf");
-        let mut store = weights::Store::open_fixture(&path, None).unwrap();
-        store.inline_mtp_block = Some(40);
-        for name in [
-            "blk.40.ffn_gate_exps.weight",
-            "blk.40.ffn_up_exps.weight",
-            "blk.40.ffn_down_exps.weight",
-        ] {
-            store.tensors.insert(
-                name.to_owned(),
-                weights::Tensor::gguf_descriptor(
-                    vec![2, 2, 32],
-                    crate::utils::gguf::GgufTensorType::Q4K,
-                ),
-            );
-        }
-        let checkpoint_has_mtp = true;
-        let mut initial_store = Some(store);
-        let mut observed_attempts: Vec<(bool, u64)> = Vec::new();
-        let mut dropped = 0usize;
-        let ((final_store, effective_has_mtp), draft) = load_target_with_auto_draft_fallback(
-            "Qwen4Exp",
-            Some(()),
-            true,
-            |draft_opt, is_auto_attached| {
-                let mut s = initial_store.take().unwrap();
-                s.set_mtp_disabled(draft_opt.is_some());
-                let mtp_est = s.mtp_bank_estimate()?;
-                let eff_mtp = checkpoint_has_mtp && draft_opt.is_none();
-                observed_attempts.push((eff_mtp, mtp_est));
-                if is_auto_attached {
-                    initial_store = Some(s);
-                    return Ok(TargetLoadOutcome::DegradedResidency(
-                        "simulated residency degradation with auto-draft".into(),
-                    ));
-                }
-                Ok(TargetLoadOutcome::Ready((s, eff_mtp)))
-            },
-            |_| {
-                dropped += 1;
-            },
-        )
-        .unwrap();
-        assert_eq!(dropped, 1);
-        assert!(draft.is_none());
-        assert!(effective_has_mtp);
-        assert_eq!(observed_attempts.len(), 2);
-        // Attempt 1 (auto-draft attached): MTP disabled, estimate == 0.
-        assert_eq!(observed_attempts[0], (false, 0));
-        // Attempt 2 (fallback target-only): inline blk.40 MTP cleanly re-enabled, estimate > 0.
-        assert!(observed_attempts[1].0);
-        assert!(observed_attempts[1].1 > 0);
-        assert_eq!(final_store.inline_mtp_block, Some(40));
-        assert!(final_store.mtp_bank_estimate().unwrap() > 0);
-    }
-
-    #[test]
-    fn tokenizer_compat_fallback_loads_from_subdir_and_inherits_root_template() {
-        let dir =
-            std::env::temp_dir().join(format!("qwen4-tokenizer-compat-{}", uuid::Uuid::new_v4()));
-        let compat_dir = dir.join("tokenizer-compat");
-        std::fs::create_dir_all(&compat_dir).unwrap();
-        let minimal_tok = serde_json::json!({
-            "version": "1.0",
-            "truncation": null,
-            "padding": null,
-            "added_tokens": [
-                { "id": 1, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
-                { "id": 2, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false },
-                { "id": 3, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false },
-                { "id": 4, "content": "<tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false },
-                { "id": 5, "content": "</tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false }
-            ],
-            "normalizer": null,
-            "pre_tokenizer": null,
-            "post_processor": null,
-            "decoder": null,
-            "model": {
-                "type": "BPE",
-                "vocab": { "hello": 0 },
-                "merges": []
-            }
-        });
-        std::fs::write(
-            compat_dir.join("tokenizer.json"),
-            serde_json::to_vec(&minimal_tok).unwrap(),
-        )
-        .unwrap();
-        // Root carries chat_template.jinja while tokenizer-compat only has tokenizer.json.
-        std::fs::write(
-            dir.join("chat_template.jinja"),
-            "{% for m in messages %}{{ m.content }}{% endfor %}",
-        )
-        .unwrap();
-
-        let tok = load_qwen4_tokenizer(&dir, false).unwrap();
-        assert!(
-            tok.has_chat_template(),
-            "tokenizer-compat fallback should inherit root chat_template.jinja when absent in compat dir"
-        );
-        check_tokenizer_tags(&tok).unwrap();
-        // Direct `Qwen3Tokenizer::load_from_file_sync` (the path used by
-        // `packages/lm/src/stream.ts`'s `Qwen3Tokenizer.fromPretrained` for
-        // prompt counting & context clamping) must also inherit the root template.
-        let compat_str = compat_dir
-            .join("tokenizer.json")
-            .to_string_lossy()
-            .into_owned();
-        let direct_tok = Qwen3Tokenizer::load_from_file_sync(&compat_str).unwrap();
-        assert!(
-            direct_tok.has_chat_template(),
-            "Qwen3Tokenizer::load_from_file_sync must inherit root chat_template.jinja for tokenizer-compat/"
-        );
-        let msg: crate::tokenizer::ChatMessage =
-            serde_json::from_value(serde_json::json!({ "role": "user", "content": "<think>" }))
-                .unwrap();
-        let rendered = direct_tok
-            .apply_chat_template_sync(&[msg], Some(true), None, None, false)
-            .unwrap();
-        assert_eq!(rendered, vec![2u32]);
-        // GGUF loads do not use the tokenizer-compat fallback.
-        assert!(load_qwen4_tokenizer(&dir, true).is_err());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn tokenizer_compat_patches_special_structural_tags_for_nvfp4() {
-        let dir = std::env::temp_dir().join(format!(
-            "qwen4-tokenizer-compat-special-tags-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let compat_dir = dir.join("tokenizer-compat");
-        std::fs::create_dir_all(&compat_dir).unwrap();
-        let minimal_tok = serde_json::json!({
-            "version": "1.0",
-            "truncation": null,
-            "padding": null,
-            "added_tokens": [
-                { "id": 1, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
-                { "id": 2, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
-                { "id": 3, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
-                { "id": 4, "content": "<tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
-                { "id": 5, "content": "</tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
-                { "id": 6, "content": "<tool_response>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
-                { "id": 7, "content": "</tool_response>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true }
-            ],
-            "normalizer": null,
-            "pre_tokenizer": null,
-            "post_processor": null,
-            "decoder": null,
-            "model": {
-                "type": "BPE",
-                "vocab": { "hello": 0 },
-                "merges": []
-            }
-        });
-        std::fs::write(
-            compat_dir.join("tokenizer.json"),
-            serde_json::to_vec(&minimal_tok).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("tokenizer_config.json"),
-            serde_json::json!({ "chat_template": "{% for m in messages %}{{ m.content }}{% endfor %}" }).to_string(),
-        )
-        .unwrap();
-
-        let tok = load_qwen4_tokenizer(&dir, false).unwrap();
-        assert!(tok.has_chat_template());
-        check_tokenizer_tags(&tok).unwrap();
-        for tag in ["<tool_response>", "</tool_response>"] {
-            let ids = tok.encode_sync(tag, Some(false)).unwrap();
-            assert_eq!(ids.len(), 1, "{tag} must stay a single token");
-            assert_eq!(tok.decode_sync(&ids, true).unwrap(), tag);
-        }
-        // `<|im_end|>` must remain a special token so skip-special decode strips it.
-        let im_end = tok.encode_sync("<|im_end|>", Some(false)).unwrap();
-        assert_eq!(im_end.len(), 1);
-        assert_eq!(tok.decode_sync(&im_end, true).unwrap(), "");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

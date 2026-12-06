@@ -422,7 +422,7 @@ pub(crate) fn apple_gpu_family_absent(test: &str) -> bool {
 /// device to CPU for the whole conversion, so a conversion in the shared test
 /// process routes every concurrent Metal test to CPU ("PagedKVWrite CPU
 /// NYI", "[GatherMM::eval] Currently only supports float32").
-pub(crate) fn in_own_process(name: &str) -> bool {
+pub fn in_own_process(name: &str) -> bool {
     const CHILD: &str = "MLX_TEST_OWN_PROCESS";
     if std::env::var(CHILD).is_ok_and(|child| child == name) {
         return true;
@@ -445,7 +445,7 @@ pub(crate) fn in_own_process(name: &str) -> bool {
 /// pass skips everything while another prepare's sweep holds the sidecar
 /// mutex, and skips an entry while the in-use registry or in-flight key set
 /// is locked: any concurrent in-process prepare or lease, by design.
-pub(crate) fn sweep_until_removed(
+pub fn sweep_until_removed(
     cache: &std::path::Path,
     current_key: &str,
     gone: &[&std::path::Path],

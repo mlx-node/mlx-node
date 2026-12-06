@@ -7491,7 +7491,7 @@ fn forward_attention_paged(
 // ============================================================================
 
 /// Flat decode stepper for [`ChatBackend::begin_decode`].
-pub(crate) struct Inkling2FlatDecode<'a> {
+pub struct Inkling2FlatDecode<'a> {
     model: &'a mut Inkling2Inner,
 }
 
@@ -7607,7 +7607,7 @@ impl DecodeStep for Inkling2FlatDecode<'_> {
 }
 
 /// Paged decode stepper for [`PagedBackend::begin_paged_decode`].
-pub(crate) struct Inkling2PagedDecode<'a> {
+pub struct Inkling2PagedDecode<'a> {
     model: &'a mut Inkling2Inner,
     pending_cache_error: Option<String>,
 }
@@ -7831,7 +7831,7 @@ impl PagedStepModel for Inkling2PagedDecode<'_> {
 }
 
 /// Prefix priming metadata returned by [`PagedBackend::prime_prefix_state`].
-pub(crate) struct Inkling2PrefixState {
+pub struct Inkling2PrefixState {
     pub effective_cached_prefix_len: usize,
     pub suffix_len: usize,
     #[allow(dead_code)]

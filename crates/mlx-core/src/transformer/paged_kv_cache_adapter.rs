@@ -621,7 +621,7 @@ pub(crate) fn validate_query_input(
 /// A refused block reservation (Splash `TokenAdmission`): the blocks it
 /// lacked and the blocks the allocator could hand out then.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct BlockRefusal {
+pub struct BlockRefusal {
     pub additional: u32,
     pub available: u32,
 }
@@ -792,7 +792,7 @@ pub(crate) fn decode_read_span(context: u32, sliding_window: u32, block_size: u3
 /// (see [`decode_read_span`]). Block IDs are `u32` ≥ 0 and bounded by
 /// allocator capacity (far below `i32::MAX`), so the cast is safe. Pure
 /// CPU — keeps the marshalling test cheap and runtime-independent.
-pub(crate) fn build_decode_block_ids(table: &SequenceBlockTable, first_block: u32) -> Vec<i32> {
+pub fn build_decode_block_ids(table: &SequenceBlockTable, first_block: u32) -> Vec<i32> {
     table
         .blocks()
         .iter()
@@ -1013,7 +1013,7 @@ impl DenseAttentionWindow {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct PagedBlockTelemetry {
+pub struct PagedBlockTelemetry {
     pub total_blocks: u32,
     pub max_total_blocks: u32,
     pub free_blocks: u32,
@@ -1356,7 +1356,7 @@ pub struct PagedKVCacheAdapter {
 
     /// Test-only override for the pre-grow headroom probe: receives the
     /// grow-target block count and returns the probe's `selected_blocks`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     grow_headroom_probe_override: Option<Arc<dyn Fn(u32) -> Result<u32, String> + Send + Sync>>,
 
     /// Test-only override for `LayerKVPool::grow_to`: simulates Metal
@@ -1600,7 +1600,7 @@ impl PagedKVCacheAdapter {
             gpu_sync_faulted: false,
             memory_ceiling: None,
             admission: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             grow_headroom_probe_override: None,
             #[cfg(test)]
             grow_to_override: None,
@@ -1614,7 +1614,7 @@ impl PagedKVCacheAdapter {
     /// Grow this pool by whole extents of `blocks` per shortage, from free
     /// blocks only (Splash `KvPool::takeFreePages`: free pages, then a new
     /// extent; reclaim only after the extent is refused).
-    pub(crate) fn set_extent_growth(&mut self, blocks: u32) {
+    pub fn set_extent_growth(&mut self, blocks: u32) {
         self.extent_growth_blocks = Some(blocks.max(1));
         self.extent_growth_geometric = false;
         self.extent_growth_max_step_blocks = None;
@@ -1792,8 +1792,8 @@ impl PagedKVCacheAdapter {
     }
 
     /// The memory plan's ceiling, once the load set it.
-    #[cfg(test)]
-    pub(crate) fn memory_ceiling(&self) -> Option<u64> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn memory_ceiling(&self) -> Option<u64> {
         self.memory_ceiling
     }
 
@@ -1806,7 +1806,7 @@ impl PagedKVCacheAdapter {
     }
 
     /// Blocks of one extent growth, if this pool grows by extents.
-    pub(crate) fn extent_growth_blocks(&self) -> Option<u32> {
+    pub fn extent_growth_blocks(&self) -> Option<u32> {
         self.extent_growth_blocks
     }
 
@@ -1848,8 +1848,8 @@ impl PagedKVCacheAdapter {
 
     /// Test-only override for the pre-grow headroom probe; `None` restores
     /// the live Metal probe.
-    #[cfg(test)]
-    pub(crate) fn set_grow_headroom_probe_override(
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_grow_headroom_probe_override(
         &mut self,
         probe: Option<Arc<dyn Fn(u32) -> Result<u32, String> + Send + Sync>>,
     ) {
@@ -2075,7 +2075,7 @@ impl PagedKVCacheAdapter {
 
     /// Select an existing request without releasing the previously selected
     /// one. A missing id creates a fresh request slot.
-    pub(crate) fn activate_request(&mut self, seq_id: SeqId) -> Result<(), String> {
+    pub fn activate_request(&mut self, seq_id: SeqId) -> Result<(), String> {
         if self.active_seq == Some(seq_id) {
             return Ok(());
         }
@@ -3900,7 +3900,7 @@ impl PagedKVCacheAdapter {
     /// admission's no-live-turns Reject edge
     /// (`HybridSchedulerState::try_grow_reservation_pool`); admission runs
     /// on the model thread, so the same thread/contract holds there.
-    pub(crate) fn try_grow_pool(&mut self, needed_additional_blocks: u32) -> bool {
+    pub fn try_grow_pool(&mut self, needed_additional_blocks: u32) -> bool {
         if self.growth_hold || self.gpu_sync_faulted {
             return false;
         }
@@ -4462,7 +4462,7 @@ impl PagedKVCacheAdapter {
     /// pool registered with the coordinator counts against the same budget.
     /// Read-only (no allocations); `Err` must fail the grow closed.
     fn grow_headroom_probe(&self, new_num_blocks: u32) -> Result<u32, String> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(probe) = self.grow_headroom_probe_override.as_ref() {
             return probe(new_num_blocks);
         }
@@ -6049,7 +6049,7 @@ impl PagedKVCacheAdapter {
     /// marks so a caller can submit them in a single `eval` / `async_eval` batch
     /// alongside recurrent states and sampled tokens, and only clear `dirty` via
     /// [`Self::mark_pending_pool_writes_submitted`] once submission succeeds.
-    pub(crate) fn pending_pool_write_arrays_for_eval(&self) -> Vec<MxArray> {
+    pub fn pending_pool_write_arrays_for_eval(&self) -> Vec<MxArray> {
         let mut arrays: Vec<MxArray> = Vec::new();
         let pool_generation = self.layer_kv_pool.generation();
         for (layer_idx, slot) in self.native_pool_arrays.iter().enumerate() {
@@ -6183,7 +6183,7 @@ impl PagedKVCacheAdapter {
 
     /// The lazy pool arrays of `layer_idx`'s unevaluated native writes on the
     /// live pool, as eval roots; empty when it has none.
-    pub(crate) fn pending_pool_write_arrays(&self, layer_idx: u32) -> Vec<MxArray> {
+    pub fn pending_pool_write_arrays(&self, layer_idx: u32) -> Vec<MxArray> {
         let generation = self.layer_kv_pool.generation();
         match self.native_pool_arrays.get(layer_idx as usize) {
             Some(Some(state)) if state.dirty && state.generation == generation => {
@@ -6201,9 +6201,9 @@ impl PagedKVCacheAdapter {
     }
 
     /// Whether every pool array `layer_idx` holds is evaluated.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn pool_writes_evaluated(&self, layer_idx: u32) -> bool {
+    pub fn pool_writes_evaluated(&self, layer_idx: u32) -> bool {
         let ready =
             |array: &MxArray| unsafe { mlx_sys::mlx_array_is_available(array.as_raw_ptr()) };
         match self.native_pool_arrays.get(layer_idx as usize) {
@@ -9543,7 +9543,7 @@ impl PagedKVCacheAdapter {
         self.gpu_sync_faulted
     }
 
-    pub(crate) fn mark_gpu_sync_faulted(&mut self) {
+    pub fn mark_gpu_sync_faulted(&mut self) {
         self.gpu_sync_faulted = true;
     }
 
@@ -10013,7 +10013,7 @@ impl PagedKVCacheAdapter {
     }
 
     /// Whether the prefix cache holds a block under `hash`.
-    pub(crate) fn prefix_cached(&self, hash: u64) -> bool {
+    pub fn prefix_cached(&self, hash: u64) -> bool {
         self.allocator_guard().is_cached(hash)
     }
 
@@ -10125,7 +10125,7 @@ impl PagedKVCacheAdapter {
         self.layer_kv_pool.num_blocks()
     }
 
-    pub(crate) fn block_telemetry(&self) -> Result<PagedBlockTelemetry, String> {
+    pub fn block_telemetry(&self) -> Result<PagedBlockTelemetry, String> {
         let allocator = self
             .allocator
             .lock()
@@ -10141,13 +10141,13 @@ impl PagedKVCacheAdapter {
         })
     }
 
-    pub(crate) fn pool_allocated_bytes(&self) -> Result<u64, String> {
+    pub fn pool_allocated_bytes(&self) -> Result<u64, String> {
         let _ = self.bytes_per_block()?;
         Ok(self.layer_kv_pool.total_bytes())
     }
 
     /// Bytes of one physical block over every layer and plane.
-    pub(crate) fn bytes_per_block(&self) -> Result<u64, String> {
+    pub fn bytes_per_block(&self) -> Result<u64, String> {
         self.layer_kv_pool.bytes_per_block()
     }
 
@@ -10300,13 +10300,13 @@ impl PagedKVCacheAdapter {
         metal_io_dtype(self.layer_kv_pool.cache_dtype()).ok()
     }
 
-    #[cfg(test)]
-    pub(crate) fn cache_dtype(&self) -> mlx_paged_attn::metal::MetalDtype {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn cache_dtype(&self) -> mlx_paged_attn::metal::MetalDtype {
         self.layer_kv_pool.cache_dtype()
     }
 
-    #[cfg(test)]
-    pub(crate) fn page_layout(&self) -> mlx_paged_attn::PageLayout {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn page_layout(&self) -> mlx_paged_attn::PageLayout {
         self.layer_kv_pool.layout()
     }
 

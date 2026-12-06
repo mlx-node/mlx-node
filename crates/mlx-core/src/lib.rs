@@ -12,7 +12,7 @@
 // non-test build across all platforms while keeping non-macOS test builds clean.
 #![cfg_attr(all(test, not(target_os = "macos")), allow(dead_code, unused_imports))]
 
-pub(crate) mod accelerator;
+pub mod accelerator;
 pub use accelerator::{RuntimeCapabilities, get_runtime_capabilities};
 pub mod array;
 pub mod audio;
@@ -29,12 +29,12 @@ pub mod convert;
 pub mod convert_gemma_import;
 pub mod dataset;
 pub mod decode_profiler;
-pub(crate) mod disk_tier;
+pub mod disk_tier;
 pub mod engine;
 pub mod grpo;
 pub(crate) mod host_form_factor;
 pub(crate) mod inference_trace;
-pub(crate) mod kernels;
+pub mod kernels;
 pub mod model_thread;
 pub mod models;
 pub mod moe;
@@ -52,8 +52,10 @@ pub mod response_store;
 pub mod sampling;
 pub mod sft;
 pub mod stream;
-#[cfg(test)]
-pub(crate) mod test_support;
+#[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::unwrap_used)]
+pub mod test_support;
 pub mod tokenizer;
 pub mod tools;
 pub mod tracing;

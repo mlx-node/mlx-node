@@ -3,7 +3,7 @@
 //! loading, everything else is serving.
 //!
 //! A diagnostic: it replaces methods of the system Metal device class, so it
-//! is installed only in this crate's tests and when `MLX_PIPELINE_COUNTER`
+//! is installed only in tests (`test-hooks` builds included) and when `MLX_PIPELINE_COUNTER`
 //! is set to a true value. Not installed, [`pipeline_stats`] is `null` and
 //! nothing else changes.
 
@@ -28,7 +28,7 @@ pub struct PipelineStats {
 
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn enabled() -> bool {
-    if cfg!(test) {
+    if cfg!(any(test, feature = "test-hooks")) {
         return true;
     }
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -37,7 +37,7 @@ pub(crate) fn enabled() -> bool {
 
 /// Installs the counter once when [`enabled`]; whether it is installed.
 #[cfg(target_os = "macos")]
-pub(crate) fn install() -> bool {
+pub fn install() -> bool {
     if !enabled() {
         return false;
     }
@@ -57,7 +57,7 @@ pub(crate) fn install() -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn install() -> bool {
+pub fn install() -> bool {
     false
 }
 
@@ -72,7 +72,7 @@ pub(crate) fn loading_scope() -> Option<()> {
     None
 }
 
-pub(crate) fn read() -> Option<PipelineStats> {
+pub fn read() -> Option<PipelineStats> {
     #[cfg(target_os = "macos")]
     {
         let stats = metal::pipeline_counter::stats()?;

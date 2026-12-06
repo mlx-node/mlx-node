@@ -84,7 +84,7 @@ fn read_error(context: &str, fallback: String) -> Error {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static NATIVE_FAILURE_AT: std::cell::RefCell<Option<(String, String)>> =
         const { std::cell::RefCell::new(None) };
@@ -92,8 +92,8 @@ thread_local! {
 
 /// Test-only: the next checked eval, async_eval or synchronize named `context`
 /// on this thread throws `text` natively. Disarmed when the guard drops.
-#[cfg(test)]
-pub(crate) fn fail_native_call_at(context: &str, text: &str) -> NativeFailureGuard {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn fail_native_call_at(context: &str, text: &str) -> NativeFailureGuard {
     NATIVE_FAILURE_AT.with(|slot| *slot.borrow_mut() = Some((context.to_owned(), text.to_owned())));
     NativeFailureGuard
 }
@@ -107,10 +107,10 @@ pub(crate) fn fail_next_native_call(text: &str) -> NativeFailureGuard {
     NativeFailureGuard
 }
 
-#[cfg(test)]
-pub(crate) struct NativeFailureGuard;
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct NativeFailureGuard;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl Drop for NativeFailureGuard {
     fn drop(&mut self) {
         NATIVE_FAILURE_AT.with(|slot| slot.borrow_mut().take());
@@ -118,7 +118,8 @@ impl Drop for NativeFailureGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
+#[allow(clippy::expect_used)]
 pub(crate) fn arm_native_failure_at(context: &str) {
     let armed = NATIVE_FAILURE_AT.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -305,7 +306,7 @@ impl MxArray {
     /// Asynchronously evaluate multiple arrays in parallel (non-blocking on
     /// Metal, synchronous barrier off Metal). Prefer [`Self::schedule_overlap`]
     /// or [`Self::flush_graph_barrier`] at new call sites to make intent explicit.
-    pub(crate) fn async_eval_arrays(arrays: &[&MxArray]) {
+    pub fn async_eval_arrays(arrays: &[&MxArray]) {
         Self::flush_graph_barrier(arrays);
     }
 
@@ -328,7 +329,7 @@ impl MxArray {
         if handles.is_empty() {
             return Ok(());
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         arm_native_failure_at(context);
         match async_eval_native(&mut handles) {
             Ok(()) => Ok(()),
@@ -371,21 +372,21 @@ impl MxArray {
     /// Synchronously evaluate multiple arrays (blocking).
     /// Used between prefill chunks to materialize KV caches and break lazy dependency chains.
     #[cfg_attr(test, track_caller)]
-    pub(crate) fn eval_arrays(arrays: &[&MxArray]) -> Result<()> {
+    pub fn eval_arrays(arrays: &[&MxArray]) -> Result<()> {
         Self::eval_arrays_with_context(arrays, "eval_arrays")
     }
 
     /// Synchronously evaluate multiple arrays and attach an operation name to
     /// both the structured trace event and any caller-visible error.
     #[cfg_attr(test, track_caller)]
-    pub(crate) fn eval_arrays_with_context(arrays: &[&MxArray], context: &str) -> Result<()> {
+    pub fn eval_arrays_with_context(arrays: &[&MxArray], context: &str) -> Result<()> {
         if arrays.is_empty() {
             return Ok(());
         }
         let mut handles: Vec<*mut sys::mlx_array> = arrays.iter().map(|arr| arr.handle.0).collect();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         arm_native_failure_at(context);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if arrays.iter().any(|arr| !arr.is_available()) {
             WAITED_EVALS.with(|log| {
                 if let Some(log) = log.borrow_mut().as_mut() {
@@ -649,7 +650,7 @@ impl MxArray {
     /// Extract raw uint8 values from uint8 arrays.
     /// Used by SafeTensors writer for MXFP8 scales (E8M0 format).
     #[cfg_attr(test, track_caller)]
-    pub(crate) fn to_uint8(&self) -> Result<Vec<u8>> {
+    pub fn to_uint8(&self) -> Result<Vec<u8>> {
         let len = unsafe { sys::mlx_array_size(self.handle.0) };
         let mut buffer = vec![0u8; len];
         #[cfg(test)]
@@ -669,7 +670,7 @@ impl MxArray {
     /// Extract raw int8 values from int8 arrays.
     /// Used by SafeTensors writer for sym8 per-channel symmetric weights.
     #[cfg_attr(test, track_caller)]
-    pub(crate) fn to_int8(&self) -> Result<Vec<i8>> {
+    pub fn to_int8(&self) -> Result<Vec<i8>> {
         let len = unsafe { sys::mlx_array_size(self.handle.0) };
         let mut buffer = vec![0i8; len];
         #[cfg(test)]
@@ -689,7 +690,7 @@ impl MxArray {
     /// Extract raw uint16 values from bf16/f16 arrays without f32 round-trip.
     /// Used by SafeTensors writer to avoid tripling memory for 16-bit tensors.
     #[cfg_attr(test, track_caller)]
-    pub(crate) fn to_uint16_native(&self) -> Result<Vec<u16>> {
+    pub fn to_uint16_native(&self) -> Result<Vec<u16>> {
         let len = unsafe { sys::mlx_array_size(self.handle.0) };
         let mut buffer = vec![0u16; len];
         #[cfg(test)]
@@ -707,19 +708,19 @@ impl MxArray {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static UNREADY_ID_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Test-only: the `ready_ids` reads on this thread of an array whose
 /// evaluation had not finished.
-#[cfg(test)]
-pub(crate) fn unready_id_reads() -> u64 {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn unready_id_reads() -> u64 {
     UNREADY_ID_READS.with(std::cell::Cell::get)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static WAITED_EVALS: std::cell::RefCell<Option<Vec<String>>> =
         const { std::cell::RefCell::new(None) };
@@ -728,14 +729,14 @@ thread_local! {
 /// Test-only: the contexts of the checked evals on this thread that found
 /// an array not yet finished (so they waited), in order, since the last
 /// call; the first call starts the log.
-#[cfg(test)]
-pub(crate) fn take_waited_evals() -> Vec<String> {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn take_waited_evals() -> Vec<String> {
     WAITED_EVALS.with(|log| log.borrow_mut().replace(Vec::new()).unwrap_or_default())
 }
 
 impl MxArray {
     /// Whether the array's evaluation has finished; never waits.
-    pub(crate) fn is_available(&self) -> bool {
+    pub fn is_available(&self) -> bool {
         unsafe { sys::mlx_array_is_available(self.handle.0) }
     }
 
@@ -743,7 +744,7 @@ impl MxArray {
     /// without waiting; `None` while it is unscheduled or in flight, and for
     /// any other shape or type: reading those builds a reshape or a cast and
     /// waits for the whole GPU queue.
-    pub(crate) fn ready_ids(&self) -> Result<Option<Vec<u32>>> {
+    pub fn ready_ids(&self) -> Result<Option<Vec<u32>>> {
         if !self.is_available() || self.ndim()? != 1 || self.dtype()? != DType::Uint32 {
             return Ok(None);
         }
@@ -751,7 +752,7 @@ impl MxArray {
     }
 
     fn read_ids(&self) -> Result<Vec<u32>> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if !self.is_available() {
             UNREADY_ID_READS.with(|reads| reads.set(reads.get() + 1));
         }

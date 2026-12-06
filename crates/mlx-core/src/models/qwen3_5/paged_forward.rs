@@ -58,7 +58,7 @@ use crate::models::quantized_linear::LinearProj;
 
 /// Receives a tapped prefill's per-chunk layer outputs (the DFlash2 draft
 /// context; Splash `Qwen3_5Target::addCapture` on the prefill graph).
-pub(crate) trait PrefillTapSink {
+pub trait PrefillTapSink {
     /// Decoder layers whose output rows are tapped, in tap order.
     fn tap_layers(&self) -> &[usize];
     /// One chunk: prompt rows `[first_row, first_row + chunk.len())` and each

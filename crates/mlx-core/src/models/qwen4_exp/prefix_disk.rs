@@ -5,7 +5,7 @@
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 use std::time::Instant;
 
 use mlx_paged_attn::{ColdCacheFingerprint, ColdCacheKey, ColdGroup};
@@ -22,9 +22,9 @@ use crate::disk_tier::prefix_disk::{
 use crate::disk_tier::store::{EntryId, HybridStateStore};
 use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
 
-pub(super) use crate::disk_tier::prefix_disk::{Closer, QUEUE_BYTES};
-#[cfg(test)]
-pub(super) use crate::disk_tier::prefix_disk::{DELAY, MINIMUM_ROWS};
+pub use crate::disk_tier::prefix_disk::{Closer, QUEUE_BYTES};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use crate::disk_tier::prefix_disk::{DELAY, MINIMUM_ROWS};
 
 /// Payload format of a state and a segment object (v5 adds per-layer 1-byte
 /// `RecurrentCell` tags for per-32 symmetric INT8 + BF16 scale recurrent state).
@@ -40,8 +40,8 @@ const MAX_MEDIA_DIGESTS: usize = 64;
 /// Counters of the stored states and of their disk tier, read by
 /// `residencyInfo`.
 #[derive(Default)]
-pub(super) struct Telemetry {
-    pub(super) states: AtomicU64,
+pub struct Telemetry {
+    pub states: AtomicU64,
     pub(super) state_bytes: AtomicU64,
     /// The store's counters at its last sync.
     counters: Mutex<super::prefix_state::Counters>,
@@ -74,7 +74,7 @@ impl Telemetry {
     }
 
     /// The store's counters at its last sync.
-    pub(super) fn counters(&self) -> super::prefix_state::Counters {
+    pub fn counters(&self) -> super::prefix_state::Counters {
         *self
             .counters
             .lock()
@@ -83,15 +83,15 @@ impl Telemetry {
 
     /// The tier as a turn's row reports it: 0 off, 1 persistent, 2
     /// temporary; off once `tier` takes no write any more.
-    pub(super) fn mode(&self, tier: &crate::disk_tier::TierHandle) -> u64 {
+    pub fn mode(&self, tier: &crate::disk_tier::TierHandle) -> u64 {
         self.disk.mode(tier)
     }
 }
 
 /// The cold keys of the first `blocks` whole blocks of `tokens` in `group`,
 /// block `i` keyed by `keys[i]` (the pass keys).
-#[cfg(test)]
-pub(super) fn chain(
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn chain(
     group: ColdGroup,
     fingerprint: ColdCacheFingerprint,
     tokens: &[u32],
@@ -344,7 +344,7 @@ fn cell_media_header(cell: &Cell) -> MediaHeaderRef<'_> {
 /// state record is one fixed span whatever its row and a reused buffer
 /// carries nothing of the last state. False when they do not fit or a dtype
 /// has no code.
-pub(super) fn encode_cell_into(cell: &Cell, into: &mut [u8]) -> Result<bool> {
+pub fn encode_cell_into(cell: &Cell, into: &mut [u8]) -> Result<bool> {
     let Some((arrays, blocks, tags)) = cell_arrays(cell) else {
         return Ok(false);
     };
@@ -364,8 +364,9 @@ pub(super) fn encode_cell_into(cell: &Cell, into: &mut [u8]) -> Result<bool> {
 }
 
 /// The bytes a state's encoding takes, before any padding.
-#[cfg(test)]
-pub(super) fn encoded_len(cell: &Cell) -> usize {
+#[cfg(any(test, feature = "test-hooks"))]
+#[allow(clippy::unwrap_used)]
+pub fn encoded_len(cell: &Cell) -> usize {
     let (arrays, blocks, tags) = cell_arrays(cell).unwrap();
     encode(
         cell.grid,
@@ -383,7 +384,7 @@ pub(super) fn encoded_len(cell: &Cell) -> usize {
 /// The state of [`encode_cell_into`] with `segments` as its draft passes;
 /// `None` when the bytes are not a state of `layers` layers. Media states
 /// carry no inline MTP draft history even when `lane_has_mtp` is true.
-pub(super) fn decode_cell(
+pub fn decode_cell(
     bytes: &[u8],
     layers: usize,
     lane_has_mtp: bool,
@@ -520,15 +521,15 @@ fn decode_segment(bytes: &[u8]) -> Option<(usize, Segment)> {
 type Store = HybridStateStore<Cell>;
 
 /// The shape of a load's state records.
-pub(super) struct LaneShape {
+pub struct LaneShape {
     /// One state's payload: every state record is this long.
-    pub(super) span: u64,
-    pub(super) layers: usize,
-    pub(super) grid: usize,
-    pub(super) has_mtp: bool,
+    pub span: u64,
+    pub layers: usize,
+    pub grid: usize,
+    pub has_mtp: bool,
 }
 
-pub(super) struct Qwen4Codec {
+pub struct Qwen4Codec {
     span: u64,
     layers: usize,
     grid: usize,
@@ -536,7 +537,7 @@ pub(super) struct Qwen4Codec {
 }
 
 impl Qwen4Codec {
-    pub(super) fn from_shape(shape: &LaneShape) -> Self {
+    pub fn from_shape(shape: &LaneShape) -> Self {
         Self {
             span: shape.span,
             layers: shape.layers,
@@ -636,7 +637,7 @@ pub(super) enum Read {
     Failed,
 }
 
-pub(super) struct Disk(PrefixDisk<Qwen4Codec>);
+pub struct Disk(PrefixDisk<Qwen4Codec>);
 
 impl Deref for Disk {
     type Target = PrefixDisk<Qwen4Codec>;
@@ -671,12 +672,12 @@ impl Disk {
 
     /// Weak: the waiting states, the queued copies and the tier go with this
     /// disk, not with the napi object, whose memory V8 does not see.
-    pub(super) fn closer(&self) -> Weak<Closer> {
+    pub fn closer(&self) -> Weak<Closer> {
         self.0.closer()
     }
 
     /// The napi object's handle on the tier.
-    pub(super) fn tier_handle(&self) -> crate::disk_tier::TierHandle {
+    pub fn tier_handle(&self) -> crate::disk_tier::TierHandle {
         self.0.tier_handle()
     }
 
@@ -759,7 +760,7 @@ impl Disk {
         self.0.step_now(store, &mut PoolBlocks(adapter));
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn flush_points(
         &mut self,
         store: &mut Store,
@@ -774,7 +775,7 @@ impl Disk {
         self.0.dispose(store, &mut PoolBlocks(adapter));
     }
 
-    pub(super) fn chain_whole(
+    pub fn chain_whole(
         &self,
         tokens: &[u32],
         keys: &[Vec<u64>],
@@ -801,7 +802,7 @@ impl Disk {
     /// Pure in-memory check (zero disk I/O) that `entry` has a landed disk
     /// copy whose state object, full SSD KV block chain, and any required
     /// `HybridDraft` segments are still intact in the cold-cache index.
-    pub(super) fn entry_ssd_intact(&self, entry: &crate::disk_tier::store::Entry<Cell>) -> bool {
+    pub fn entry_ssd_intact(&self, entry: &crate::disk_tier::store::Entry<Cell>) -> bool {
         let Some(copy) = entry.disk().filter(|copy| copy.landed && !copy.chain_owed) else {
             return false;
         };
@@ -835,7 +836,7 @@ impl Disk {
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn adopt(&mut self, store: &mut Store, config: &super::config::Config) -> u64 {
+    pub fn adopt(&mut self, store: &mut Store, config: &super::config::Config) -> u64 {
         self.adopt_with_tokenizer(store, config, None)
     }
 
@@ -938,7 +939,7 @@ impl Disk {
 /// the assistant opening, the draft head, the GPU generation + core count and
 /// this format.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn fingerprint(
+pub fn fingerprint(
     checkpoint: &str,
     auxiliary: Option<&std::path::Path>,
     vision_identity: Option<&str>,
@@ -968,7 +969,7 @@ pub(super) fn fingerprint(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fingerprint_with_gpu_cores(
+pub fn fingerprint_with_gpu_cores(
     checkpoint: &str,
     auxiliary: Option<&std::path::Path>,
     vision_identity: Option<&str>,
@@ -1067,200 +1068,4 @@ fn fingerprint_with_gpu_cores(
     Some(ColdCacheFingerprint::from_components(
         parts.iter().map(Vec::as_slice),
     ))
-}
-
-#[cfg(test)]
-mod v5_tests {
-    use super::*;
-
-    /// Q4PS v5 roundtrip for Int8, F32, and None recurrent layers; rejects v4
-    /// format tags, invalid Int8 scale geometry, unknown recurrent tags; and
-    /// changes fingerprint when `gpu_cores` changes.
-    #[test]
-    fn prefix_disk_v5_roundtrip_and_fingerprint_epoch() {
-        let conv = MxArray::from_bfloat16(&[0x3f80u16; 16], &[1, 4, 4]).unwrap();
-        let codes_in: Vec<i8> = (-64..64i8).collect();
-        let scales_in: Vec<u16> = vec![0x3f80, 0x4000, 0x7fc0, 0x3c00];
-        let codes = MxArray::from_int8(&codes_in, &[1, 2, 2, 32]).unwrap();
-        let scales = MxArray::from_bfloat16(&scales_in, &[1, 2, 2, 1]).unwrap();
-        let f32_in = vec![1.25f32, -0.5, 0.0, 4.0];
-        let f32_rec = MxArray::from_float32(&f32_in, &[1, 1, 2, 2]).unwrap();
-
-        let cell = Cell {
-            grid: 1024,
-            layers: vec![
-                LayerCell {
-                    conv: Some(conv),
-                    recurrent: Some(RecurrentCell::Int8 {
-                        codes: codes.clone(),
-                        scales,
-                    }),
-                    ple_conv: None,
-                    index_blocks: 0,
-                },
-                LayerCell {
-                    conv: None,
-                    recurrent: Some(RecurrentCell::F32(f32_rec)),
-                    ple_conv: None,
-                    index_blocks: 0,
-                },
-                LayerCell {
-                    conv: None,
-                    recurrent: None,
-                    ple_conv: None,
-                    index_blocks: 7,
-                },
-            ],
-            draft: None,
-            is_media: false,
-            rope_delta: 0,
-            media_digests: Vec::new(),
-            media_prompt_len: 0,
-            media_splits_image: false,
-        };
-
-        let len = encoded_len(&cell);
-        let mut buf = vec![0u8; len + 64];
-        assert!(encode_cell_into(&cell, &mut buf).unwrap());
-        assert_eq!(&buf[0..4], b"Q4PS");
-        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 5);
-
-        let decoded = decode_cell(&buf, 3, false, Vec::new()).unwrap();
-        assert_eq!(decoded.grid, 1024);
-        assert_eq!(decoded.layers.len(), 3);
-        match decoded.layers[0].recurrent.as_ref().unwrap() {
-            RecurrentCell::Int8 { codes, scales } => {
-                assert_eq!(codes.dtype().unwrap(), DType::Int8);
-                assert_eq!(scales.dtype().unwrap(), DType::BFloat16);
-                assert_eq!(codes.to_int8().unwrap(), codes_in);
-                assert_eq!(scales.to_uint16_native().unwrap(), scales_in);
-            }
-            RecurrentCell::F32(_) => panic!("expected Int8 recurrent cell"),
-        }
-        match decoded.layers[1].recurrent.as_ref().unwrap() {
-            RecurrentCell::F32(arr) => {
-                assert_eq!(arr.to_float32_vec().unwrap(), f32_in);
-            }
-            RecurrentCell::Int8 { .. } => panic!("expected F32 recurrent cell"),
-        }
-        assert!(decoded.layers[2].recurrent.is_none());
-        assert_eq!(decoded.layers[2].index_blocks, 7);
-
-        // Reject FORMAT == 4 payload.
-        let mut v4_buf = buf.clone();
-        v4_buf[4..8].copy_from_slice(&4u32.to_le_bytes());
-        assert!(decode_cell(&v4_buf, 3, false, Vec::new()).is_none());
-
-        // Reject unknown recurrent tag (byte immediately after 3*8 index_blocks).
-        let tags_offset = 4 + 4 + 8 + 4 + 1 + 1 + 8 + 8 + 4 + 3 * 8;
-        let mut bad_tag = buf.clone();
-        bad_tag[tags_offset] = 9;
-        assert!(decode_cell(&bad_tag, 3, false, Vec::new()).is_none());
-
-        // Reject invalid Int8 scale geometry during encode too.
-        let bad_scales = MxArray::from_bfloat16(&[0x3f80u16; 8], &[1, 2, 2, 2]).unwrap();
-        let bad_cell = Cell {
-            grid: 1024,
-            layers: vec![LayerCell {
-                conv: None,
-                recurrent: Some(RecurrentCell::Int8 {
-                    codes,
-                    scales: bad_scales,
-                }),
-                ple_conv: None,
-                index_blocks: 0,
-            }],
-            draft: None,
-            is_media: false,
-            rope_delta: 0,
-            media_digests: Vec::new(),
-            media_prompt_len: 0,
-            media_splits_image: false,
-        };
-        let mut bad_buf = vec![0u8; 4096];
-        assert!(!encode_cell_into(&bad_cell, &mut bad_buf).unwrap());
-
-        // Fingerprint changes when gpu_cores changes (e.g. 10-core vs 40-core Mac).
-        let cfg = super::super::memory::flash_next_config();
-        let pool_cfg = mlx_paged_attn::PagedAttentionConfig {
-            block_size: 32,
-            num_kv_heads: 2,
-            head_size: 256,
-            num_layers: 1,
-            gpu_memory_mb: 64,
-            max_seq_len: Some(64),
-            max_batch_size: Some(1),
-        };
-        if let Ok(pool) = mlx_paged_attn::LayerKVPool::new(
-            pool_cfg,
-            2,
-            2,
-            mlx_paged_attn::metal::MetalDtype::BFloat16,
-        ) {
-            let fp10 = fingerprint_with_gpu_cores(
-                "ckpt",
-                None,
-                None,
-                &cfg,
-                &pool,
-                1024,
-                &[],
-                None,
-                false,
-                10,
-            )
-            .unwrap();
-            let fp40 = fingerprint_with_gpu_cores(
-                "ckpt",
-                None,
-                None,
-                &cfg,
-                &pool,
-                1024,
-                &[],
-                None,
-                false,
-                40,
-            )
-            .unwrap();
-            assert_ne!(fp10, fp40, "fingerprint must bind gpu_cores");
-
-            let fp_int8 = {
-                let _g = super::super::decoder::scoped_prefix_state_fp32(false);
-                fingerprint_with_gpu_cores(
-                    "ckpt",
-                    None,
-                    None,
-                    &cfg,
-                    &pool,
-                    1024,
-                    &[],
-                    None,
-                    false,
-                    40,
-                )
-                .unwrap()
-            };
-            let fp_fp32 = {
-                let _g = super::super::decoder::scoped_prefix_state_fp32(true);
-                fingerprint_with_gpu_cores(
-                    "ckpt",
-                    None,
-                    None,
-                    &cfg,
-                    &pool,
-                    1024,
-                    &[],
-                    None,
-                    false,
-                    40,
-                )
-                .unwrap()
-            };
-            assert_ne!(
-                fp_int8, fp_fp32,
-                "fingerprint must bind prefix_state_fp32_enabled"
-            );
-        }
-    }
 }

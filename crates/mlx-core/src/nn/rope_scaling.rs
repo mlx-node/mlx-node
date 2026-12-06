@@ -58,11 +58,11 @@ impl FromNapiValue for RopeScaling {
 }
 
 impl RopeScaling {
-    pub(crate) fn yarn(&self) -> bool {
+    pub fn yarn(&self) -> bool {
         self.factor != 1.0
     }
 
-    pub(crate) fn attention_factor(&self) -> f32 {
+    pub fn attention_factor(&self) -> f32 {
         if self.yarn() {
             0.1f64.mul_add(self.factor.ln(), 1.0) as f32
         } else {
@@ -133,7 +133,7 @@ impl RopeScaling {
 /// Splash `rotaryInverseFrequencies` over `pairs` rotated pairs of base
 /// `theta`. The blend is one fused multiply-add, as Splash's `-O3` build
 /// contracts it.
-pub(crate) fn rotary_inverse_frequencies(
+pub fn rotary_inverse_frequencies(
     theta: f32,
     pairs: u32,
     scaling: &RopeScaling,
@@ -196,7 +196,7 @@ pub(crate) fn refuse_scaled_rope(label: &str, rope: Option<&serde_json::Value>) 
 
 /// The `maxContextTokens` load option (accepts up to native 1M context;
 /// `RopeScaling::served_for` still enforces each target's native / YaRN bound).
-pub(crate) fn max_context_option(label: &str, value: Option<i64>) -> Result<Option<u32>> {
+pub fn max_context_option(label: &str, value: Option<i64>) -> Result<Option<u32>> {
     match value {
         None => Ok(None),
         Some(tokens) if (1..=i64::from(MAX_NATIVE_CONTEXT_TOKENS)).contains(&tokens) => {

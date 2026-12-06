@@ -13,6 +13,7 @@ use super::gguf::{
     GgufValueType,
 };
 
+#[cfg(test)]
 pub(crate) fn muse_native_fixture(source: &Path) -> PathBuf {
     use crate::models::muse_glimmer::config::fixtures::{config_json, text_config_json};
     fs::create_dir_all(source).unwrap();
@@ -213,7 +214,7 @@ pub(crate) fn gemma4v_mmproj_fixture(path: &Path) {
     .unwrap();
 }
 
-pub(crate) fn build_minimal_gguf(
+pub fn build_minimal_gguf(
     metadata: &[(&str, GgufMetaValue)],
     tensors: &[(&str, &[u64], GgufTensorType, &[u8])],
 ) -> Vec<u8> {
@@ -894,6 +895,7 @@ fn qwen35moe_import_tensors() -> Vec<FixtureTensor> {
 }
 
 /// Writes import fixture `name` under `dir` (created) and returns its paths.
+#[cfg(test)]
 pub(crate) fn write_import_fixture(name: &str, dir: &Path) -> ImportFixture {
     use GgufTensorType::*;
     fs::create_dir_all(dir).unwrap();
@@ -1287,9 +1289,7 @@ async fn capture_base_fixture_goldens() {
 /// symbols as NORMAL rows, then CONTROL `<|endoftext|>` / `<|im_start|>` /
 /// `<|im_end|>`, USER_DEFINED `<tool_call>` / `</tool_call>` / `<think>` /
 /// `</think>`, and one UNUSED row. `overrides` replace a row's type by token.
-pub(crate) fn qwen_tag_tokenizer_metadata(
-    overrides: &[(&str, i32)],
-) -> HashMap<String, GgufMetaValue> {
+pub fn qwen_tag_tokenizer_metadata(overrides: &[(&str, i32)]) -> HashMap<String, GgufMetaValue> {
     let mut alphabet: Vec<char> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
         .into_iter()
         .collect();

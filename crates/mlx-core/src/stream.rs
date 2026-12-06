@@ -18,7 +18,7 @@ pub enum DeviceType {
 /// MLX Stream wrapper
 #[derive(Debug, Clone, Copy)]
 pub struct Stream {
-    pub(crate) inner: sys::mlx_stream,
+    pub inner: sys::mlx_stream,
 }
 
 impl Stream {
@@ -275,7 +275,7 @@ fn wired_leases() -> &'static std::sync::Arc<std::sync::Mutex<WiredLeases>> {
 /// A model's MLX wired lease for its life (Splash `metal::Residency` holds
 /// every buffer of the backend). It lapses with the process residency clock
 /// and is taken again by the next command; it never synchronizes a stream.
-pub(crate) struct WiredResidency {
+pub struct WiredResidency {
     clock: std::sync::Arc<mlx_paged_attn::residency::Clock>,
     leases: std::sync::Arc<std::sync::Mutex<WiredLeases>>,
     set: fn(usize) -> Option<usize>,

@@ -1,0 +1,215 @@
+use crate::support::max_abs_diff;
+use crate::support::q8_sym;
+use mlx_core::array::DType;
+use mlx_core::array::MxArray;
+use mlx_core::models::qwen4_exp::decoder::batch::*;
+use mlx_core::models::qwen4_exp::decoder::device_routes::DeviceRouteMode;
+use mlx_core::models::qwen4_exp::decoder::*;
+use mlx_core::models::qwen4_exp::weights::Weight;
+use mlx_core::models::qwen4_exp::{gguf, weights};
+use std::sync::Arc;
+
+fn make_bf16_weight(seed: u64, rows: usize, k: usize) -> Weight {
+    let vals: Vec<f32> = (0..(rows * k))
+        .map(|idx| (((idx * 31 + seed as usize) % 79) as f32 - 39.0) * 0.01)
+        .collect();
+    let arr = MxArray::from_float32(&vals, &[rows as i64, k as i64])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+    Weight {
+        values: arr.clone(),
+        dense_bf16: Some(arr),
+        scales: None,
+        biases: None,
+        group: 0,
+        bits: 0,
+        mode: String::new(),
+        q8_symmetric_128: false,
+        qlinear: None,
+    }
+}
+
+#[test]
+fn prefill_moe_fused_end_to_end_parity_routed_shared_and_slot_table() {
+    if !prefill_moe_fused_enabled() {
+        return;
+    }
+    let path = mlx_core_tests::fixture("qwen4-exp/model.gguf");
+    let store = weights::Store::open_fixture(&path, None).unwrap();
+    let orig_config = gguf::config(&store).unwrap();
+    let mut config = orig_config.clone();
+    const E: usize = 8;
+    const TOP: usize = 2;
+    const H: usize = 128;
+    const D_FF: usize = 64;
+    config.hidden_size = H;
+    config.moe_intermediate_size = D_FF;
+    config.num_experts = E;
+    config.num_experts_per_tok = TOP;
+
+    let mut dec = Decoder::new(orig_config, store).unwrap();
+    dec.config = Arc::new(config);
+    let r_gate = q8_sym(0xE001, E * D_FF, H, 0.001, 0.003);
+    let r_up = q8_sym(0xE002, E * D_FF, H, 0.001, 0.003);
+    let r_down = q8_sym(0xE003, E * H, D_FF, 0.001, 0.003);
+    let s_gate = q8_sym(0x5001, D_FF, H, 0.001, 0.003);
+    let s_up = q8_sym(0x5002, D_FF, H, 0.001, 0.003);
+    let s_down = q8_sym(0x5003, H, D_FF, 0.001, 0.003);
+    let gate_inp = make_bf16_weight(0x9001, E, H);
+    let shexp_gate = make_bf16_weight(0x9002, 1, H);
+
+    dec.weights.install_test_bank(
+        "blk.0.ffn_gate_exps.weight",
+        vec![E, D_FF, H],
+        r_gate.clone(),
+    );
+    dec.weights
+        .install_test_bank("blk.0.ffn_up_exps.weight", vec![E, D_FF, H], r_up.clone());
+    dec.weights.install_test_bank(
+        "blk.0.ffn_down_exps.weight",
+        vec![E, H, D_FF],
+        r_down.clone(),
+    );
+    dec.weights
+        .install_test_bank("blk.0.ffn_gate_shexp.weight", vec![D_FF, H], s_gate);
+    dec.weights
+        .install_test_bank("blk.0.ffn_up_shexp.weight", vec![D_FF, H], s_up);
+    dec.weights
+        .install_test_bank("blk.0.ffn_down_shexp.weight", vec![H, D_FF], s_down);
+    dec.weights
+        .install_test_bank("blk.0.ffn_gate_inp.weight", vec![E, H], gate_inp);
+    dec.weights
+        .install_test_bank("blk.0.ffn_gate_inp_shexp.weight", vec![1, H], shexp_gate);
+
+    let m = 70i64;
+    let x_vals: Vec<f32> = (0..(m as usize * H))
+        .map(|idx| (((idx * 17 + 3) % 71) as f32 - 35.0) * 0.025)
+        .collect();
+    let x = MxArray::from_float32(&x_vals, &[1, m, H as i64])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+
+    // 1. End-to-end `moe_batch` parity: AOT `Qwen4PrefillMoe` vs legacy path.
+    let fused_out = {
+        let _g = force_prefill_moe_legacy(false);
+        dec.moe_batch(&x, 0).unwrap()
+    };
+    let legacy_out = {
+        let _g = force_prefill_moe_legacy(true);
+        dec.moe_batch(&x, 0).unwrap()
+    };
+    let diff = max_abs_diff(&fused_out, &legacy_out);
+    let max_mag = legacy_out
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32()
+        .unwrap()
+        .iter()
+        .map(|v| v.abs())
+        .fold(0.0f32, f32::max);
+    // Allow up to 1 BF16 ULP at the output's magnitude (e.g. 0.0625 on [8, 16))
+    // because non-NAX Apple Silicon SIMD vs MLX gather_qmm accumulate in
+    // different orders.
+    let tol = (max_mag * 0.008).max(0.065);
+    assert!(
+        diff <= tol,
+        "Qwen4PrefillMoe vs legacy moe_batch M={m} max_abs_diff={diff} max_mag={max_mag} tol={tol}"
+    );
+
+    // 2. Permuted `slot_table` produces identical bits to physical-ID routing,
+    //    and fused `gate_up` matches separate `gate`/`up` bit-for-bit.
+    let (selected, scores) = dec.route_window(&x, 0).unwrap();
+    let flat_ids = selected.reshape(&[-1]).unwrap();
+    let perm = [3i32, 7, 1, 5, 0, 6, 2, 4];
+    let mut inv_perm = [0usize; E];
+    for (logical, &phys) in perm.iter().enumerate() {
+        inv_perm[phys as usize] = logical;
+    }
+    let permute_bank = |w: &Weight, rows_per_exp: usize| -> Weight {
+        let parts: Vec<Arc<Weight>> = inv_perm
+            .iter()
+            .map(|&logical| Arc::new(w.slice_rows(logical * rows_per_exp, rows_per_exp).unwrap()))
+            .collect();
+        Weight::concatenate_rows(&parts).unwrap()
+    };
+    let p_gate = permute_bank(&r_gate, D_FF);
+    let p_up = permute_bank(&r_up, D_FF);
+    let p_down = permute_bank(&r_down, H);
+    let slot_table = MxArray::from_int32(&perm, &[E as i64]).unwrap();
+
+    let slot_out = dec
+        .run_prefill_moe_fused(
+            &x,
+            &flat_ids,
+            &scores,
+            Some(&slot_table),
+            PrefillMoeRouted::Separate {
+                gate: &p_gate,
+                up: &p_up,
+                down: &p_down,
+            },
+            E,
+            0,
+        )
+        .unwrap()
+        .expect("slot_table Qwen4PrefillMoe must be admitted");
+    assert_eq!(
+        max_abs_diff(&slot_out, &fused_out),
+        0.0,
+        "slot_table permutation must match identity bit-for-bit"
+    );
+
+    // Fused `gate_up` interleaves [gate_e; up_e] per expert `e`.
+    let mut fused_parts = Vec::with_capacity(2 * E);
+    for e in 0..E {
+        fused_parts.push(Arc::new(r_gate.slice_rows(e * D_FF, D_FF).unwrap()));
+        fused_parts.push(Arc::new(r_up.slice_rows(e * D_FF, D_FF).unwrap()));
+    }
+    let fused_gu = Weight::concatenate_rows(&fused_parts).unwrap();
+    let fused_gu_out = dec
+        .run_prefill_moe_fused(
+            &x,
+            &flat_ids,
+            &scores,
+            None,
+            PrefillMoeRouted::Fused {
+                gate_up: &fused_gu,
+                down: &r_down,
+            },
+            E,
+            0,
+        )
+        .unwrap()
+        .expect("fused gate_up Qwen4PrefillMoe must be admitted");
+    assert_eq!(
+        max_abs_diff(&fused_gu_out, &fused_out),
+        0.0,
+        "fused gate_up must match separate gate/up bit-for-bit"
+    );
+}
+
+#[test]
+fn direct_identity_prefill_should_submit_before_ple_layer() {
+    let path = mlx_core_tests::fixture("qwen4-exp/model.gguf");
+    let store = weights::Store::open_fixture(&path, None).unwrap();
+    let config = gguf::config(&store).unwrap();
+    let ple_layer = config
+        .ple_layer_ids
+        .first()
+        .and_then(|&id| id.checked_sub(1))
+        .expect("fixture has at least one PLE layer");
+    assert!(ple_layer > 0, "fixture PLE layer should have a predecessor");
+    let mut dec = Decoder::new(config, store).unwrap();
+    dec.device_routes = DeviceRouteMode::DirectIdentity;
+    assert!(
+        dec.prefill_should_submit_mlp(ple_layer - 1),
+        "DirectIdentity prefill must submit layer {} before PLE layer {ple_layer}",
+        ple_layer - 1
+    );
+    assert!(
+        !dec.prefill_should_submit_mlp(dec.config.num_hidden_layers - 1),
+        "DirectIdentity prefill must still skip final-layer mid-pass submit"
+    );
+}

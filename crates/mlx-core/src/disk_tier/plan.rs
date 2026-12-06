@@ -29,7 +29,7 @@ pub(crate) struct PlanInputs {
 
 /// The turn's states in token order, each in `(resume, replay_state]`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct StatePlan {
+pub struct StatePlan {
     pub(crate) boundaries: Vec<StateBoundary>,
     pub(crate) prompt_replay: u32,
 }

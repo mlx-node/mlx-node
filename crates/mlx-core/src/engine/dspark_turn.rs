@@ -167,7 +167,7 @@ fn accept_dspark_greedy_argmax(
     Ok((k, target_argmax[k] as u32))
 }
 
-pub(crate) fn accept_dspark_proposal(
+pub fn accept_dspark_proposal(
     logits: &MxArray,
     proposal: &mut DsparkProposal,
     hist: &[u32],

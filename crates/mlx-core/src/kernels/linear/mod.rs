@@ -203,7 +203,7 @@ pub(crate) fn affine_q4_g64_matmul_few(
 /// -> BF16 dequantization on CUDA.
 #[inline]
 #[allow(dead_code)]
-pub(crate) fn dequant_q8_bf16_cuda(
+pub fn dequant_q8_bf16_cuda(
     w: &MxArray,
     scales: &MxArray,
     biases: Option<&MxArray>,

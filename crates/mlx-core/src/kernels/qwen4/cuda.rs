@@ -443,7 +443,7 @@ pub(crate) fn hc_up_mix_cuda(
 /// Fused prefill mHC mix (`sigmoid(up) * normed` + 4-stream `mean(-2)`, `W=10240 -> H=2560`).
 #[inline]
 #[allow(dead_code)]
-pub(crate) fn prefill_hc_mix_cuda(up: &MxArray, normed: &MxArray) -> Result<Option<MxArray>> {
+pub fn prefill_hc_mix_cuda(up: &MxArray, normed: &MxArray) -> Result<Option<MxArray>> {
     if active_backend() != ActiveBackend::CudaGpu {
         return Ok(None);
     }
@@ -462,7 +462,7 @@ pub(crate) fn prefill_hc_mix_cuda(up: &MxArray, normed: &MxArray) -> Result<Opti
 /// Fused 4-stream mean (`[.., 10240] -> [.., 2560]` BF16, FP32 sum in stream order 0..3 / 4).
 #[inline]
 #[allow(dead_code)]
-pub(crate) fn stream_mean_cuda(x: &MxArray) -> Result<Option<MxArray>> {
+pub fn stream_mean_cuda(x: &MxArray) -> Result<Option<MxArray>> {
     if active_backend() != ActiveBackend::CudaGpu {
         return Ok(None);
     }

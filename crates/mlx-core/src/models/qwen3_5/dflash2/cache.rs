@@ -42,7 +42,7 @@ pub(super) fn kquant_rows_merge(packed: &QuantizedLinear, widths: &[i64]) -> boo
 /// decode appends (`<= block_size + 1`) stay strictly in the dead gap ahead of
 /// `start % slots` even after wraparound, turning `materialize_append_rollbacks`
 /// into a 0-sync no-op.
-pub(crate) const DRAFT_RING_GUARD_SLOTS: usize = 16;
+pub const DRAFT_RING_GUARD_SLOTS: usize = 16;
 
 /// One draft layer's attention context (Splash `draft_attention_split_phase`):
 /// a ring of `slots` K and V rows, row p at slot p % slots, whose live rows
@@ -75,7 +75,8 @@ pub(crate) struct DraftWindowRollback {
     saved_segments: Vec<(i64, MxArray, MxArray)>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
+#[allow(clippy::expect_used)]
 impl Clone for DraftKvWindow {
     fn clone(&self) -> Self {
         // Deep-copy and eagerly materialize ring buffers: `deep_copy` is lazy,
@@ -546,7 +547,7 @@ pub(crate) struct ProjectedContext {
 /// Captures O(1) handle clones when the ring is not overwriting live slots,
 /// and eagerly copies only the `<= append_rows` overwritten ring rows when
 /// the ring wraps over live entries.
-pub(crate) struct DFlash2AppendRollback {
+pub struct DFlash2AppendRollback {
     layers: Vec<DraftWindowRollback>,
     prev_mask_memo: SlidingMaskMemo,
     prev_logical_len: i32,
@@ -569,7 +570,7 @@ impl DFlash2AppendRollback {
     }
 }
 
-pub(crate) struct DFlash2ContextCache {
+pub struct DFlash2ContextCache {
     pub(super) layers: Vec<DraftKvWindow>,
     /// The sliding mask depends only on the window/block geometry, which
     /// repeats once the window is full, so it is built once and reused.
@@ -599,7 +600,7 @@ pub(crate) struct DFlash2ContextCache {
     pub(super) pre_propose_handles: Option<Vec<(Option<MxArray>, Option<MxArray>)>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl Clone for DFlash2ContextCache {
     fn clone(&self) -> Self {
         Self {
@@ -616,7 +617,7 @@ impl Clone for DFlash2ContextCache {
 }
 
 impl DFlash2ContextCache {
-    pub(crate) fn new(config: &DFlash2Config) -> Self {
+    pub fn new(config: &DFlash2Config) -> Self {
         Self::new_with_guard_slots(config, 0)
     }
 
@@ -855,7 +856,7 @@ impl DFlash2ContextCache {
             .any(|&tok| layout.is_wide_token(tok))
     }
 
-    pub(crate) fn append(
+    pub fn append(
         &mut self,
         model: &DFlash2Model,
         fused_context: &MxArray,
@@ -1070,7 +1071,7 @@ impl DFlash2ContextCache {
     /// K/V. Prefill uses this for rows older than the sliding window's
     /// retained tail: those rows would be evicted by later appends unread,
     /// so their fc fusion + per-layer K/V projections are dead work.
-    pub(crate) fn record_only(&mut self, token_ids: &[u32]) -> Result<()> {
+    pub fn record_only(&mut self, token_ids: &[u32]) -> Result<()> {
         self.logical_len = self
             .logical_len
             .checked_add(i32::try_from(token_ids.len()).map_err(|_| {
@@ -1086,7 +1087,7 @@ impl DFlash2ContextCache {
         Ok(())
     }
 
-    pub(crate) fn logical_len(&self) -> i32 {
+    pub fn logical_len(&self) -> i32 {
         self.logical_len
     }
 
@@ -1115,22 +1116,22 @@ impl DFlash2ContextCache {
         self.pre_propose_handles = None;
     }
 
-    #[cfg(test)]
-    pub(crate) fn window_views(&self) -> Vec<Option<(MxArray, MxArray)>> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn window_views(&self) -> Vec<Option<(MxArray, MxArray)>> {
         self.layers.iter().map(DraftKvWindow::view).collect()
     }
 
-    pub(crate) fn token_history(&self) -> &[u32] {
+    pub fn token_history(&self) -> &[u32] {
         &self.token_history
     }
 
-    pub(crate) fn collect_arrays<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
+    pub fn collect_arrays<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
         for window in &self.layers {
             window.collect_arrays(out);
         }
     }
 
-    pub(crate) fn eval(&self) -> Result<()> {
+    pub fn eval(&self) -> Result<()> {
         let mut arrays = Vec::new();
         self.collect_arrays(&mut arrays);
         if arrays.is_empty() {

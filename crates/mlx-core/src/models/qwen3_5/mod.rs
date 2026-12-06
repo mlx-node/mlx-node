@@ -2,16 +2,16 @@ pub mod arrays_cache;
 pub mod attention;
 pub mod config;
 pub mod decoder_layer;
-pub(crate) mod dflash2;
-pub(crate) mod dflash2_decode;
+pub mod dflash2;
+pub mod dflash2_decode;
 #[doc(hidden)]
 pub mod dflash2_state;
-pub(crate) mod dflash2_turn;
-pub(crate) mod draft_context;
+pub mod dflash2_turn;
+pub mod draft_context;
 pub mod gated_delta;
 pub mod gated_delta_net;
 pub(crate) mod gdn_blob;
-pub(crate) mod gdn_checkpoint_store;
+pub mod gdn_checkpoint_store;
 #[cfg(all(test, target_os = "macos"))]
 mod gdn_prefill_scan_tests;
 pub(crate) mod gdn_sidecar;
@@ -21,7 +21,7 @@ pub mod layer_cache;
 pub(crate) mod load_plan;
 pub mod model;
 pub mod mtp;
-pub(crate) mod paged_forward;
+pub mod paged_forward;
 pub mod persistence;
 pub(crate) mod persistence_moe;
 #[cfg(all(test, target_os = "macos"))]
@@ -39,7 +39,7 @@ pub mod sparse_moe;
 mod store_epilogue_tests;
 pub mod switch_glu;
 pub(crate) mod verify_budget;
-pub(crate) mod verify_tree;
+pub mod verify_tree;
 pub use config::Qwen3_5Config;
 pub use model::Qwen3_5Model;
 

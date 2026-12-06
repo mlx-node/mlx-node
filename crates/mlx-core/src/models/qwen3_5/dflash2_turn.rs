@@ -2737,7 +2737,7 @@ pub(crate) fn log_turn_end(_step: &'static str) {
 /// capture spans' rows below the turn's last point (Splash
 /// `planDraftContext`), and at an armed point the window and the GDN cell
 /// are that point's state (Splash `Engine::publishReachedStateBoundaries`).
-pub(crate) struct DraftTapSink<'a> {
+pub struct DraftTapSink<'a> {
     draft: &'a DFlash2Model,
     context: DFlash2ContextCache,
     /// First row the K/V ring keeps (its sliding window's rows).
@@ -2758,7 +2758,7 @@ impl<'a> DraftTapSink<'a> {
     /// tokens.len())`; `captures` the rows a chunk ends at to capture.
     /// `lane` is the lane's window: the one a restore left at `cached`, or
     /// an empty one, which a span restarts at its first row.
-    pub(crate) fn new(
+    pub fn new(
         draft: &'a DFlash2Model,
         context: DFlash2ContextCache,
         lane: DraftContextWindow,
@@ -2847,7 +2847,7 @@ impl<'a> DraftTapSink<'a> {
     }
 
     /// The draft context the prefill advanced and the lane's window.
-    pub(crate) fn into_parts(self) -> (DFlash2ContextCache, Option<DraftContextWindow>) {
+    pub fn into_parts(self) -> (DFlash2ContextCache, Option<DraftContextWindow>) {
         (self.context, self.lane)
     }
 

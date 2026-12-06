@@ -29,7 +29,7 @@ use crate::training_model::{GenerationPlainData, ModelType, TrainStepPlainMetric
 ///
 /// Each generic session core's rustdoc carries the full behavioural
 /// contracts.
-pub(crate) enum ChatCmd {
+pub enum ChatCmd {
     /// Start a new session via the jinja-render path with the family's
     /// session stop token ([`ChatBackend::session_eos_id`]). Full
     /// prefix-cache reuse semantics live in

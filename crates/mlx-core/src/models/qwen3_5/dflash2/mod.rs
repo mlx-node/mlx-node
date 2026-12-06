@@ -15,7 +15,8 @@ mod layers;
 mod loader;
 mod selector;
 mod spanned_head;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(not(test), allow(dead_code))]
 mod test_helpers;
 #[cfg(test)]
 mod tests;
@@ -29,11 +30,11 @@ use rand::Rng;
 use cache::kquant_rows_merge;
 #[cfg(test)]
 use cache::store_window_tail;
-pub(crate) use cache::{DFlash2AppendRollback, DFlash2ContextCache, DRAFT_RING_GUARD_SLOTS};
+pub use cache::{DFlash2AppendRollback, DFlash2ContextCache, DRAFT_RING_GUARD_SLOTS};
 #[cfg(test)]
 pub(crate) use cache::{DraftKvWindow, RING_ALLOCATIONS};
 use compiled::CompiledDraft;
-pub(crate) use config::DFlash2Config;
+pub use config::DFlash2Config;
 use config::DraftExecutionPolicy;
 #[cfg(test)]
 use layers::{DFlash2Attention, DFlash2Mlp, GroupedDynamicCausalConv};
@@ -43,9 +44,9 @@ use loader::{
     dense_linear, draft_linear, expected_tensor_shapes, quantize_draft_weight,
     validate_tensor_inventory,
 };
-pub(crate) use loader::{dflash2_file_bytes, load_dflash2, read_dflash2_config};
+pub use loader::{dflash2_file_bytes, load_dflash2, read_dflash2_config};
 use selector::CandidateSelector;
-pub(crate) use selector::SelectorPath;
+pub use selector::SelectorPath;
 #[cfg(test)]
 pub(crate) use selector::device_sampled_path;
 #[cfg(test)]
@@ -53,8 +54,9 @@ use selector::normalized_selector_probs;
 #[cfg(test)]
 pub(crate) use test_helpers::{
     dflash2_config_with_context, tiny_dflash2_config, tiny_dflash2_model_for_stepper_test,
-    tiny_dflash2_model_with_block, write_test_checkpoint,
 };
+#[cfg(any(test, feature = "test-hooks"))]
+pub use test_helpers::{tiny_dflash2_model_with_block, write_test_checkpoint};
 
 use crate::array::{DType, MxArray};
 #[cfg(test)]
@@ -65,7 +67,7 @@ use crate::nn::{Embedding, RMSNorm};
 use crate::sampling::{SparseDistribution, is_greedy_temperature};
 
 /// Proposals one DFlash2 cycle drafts (Splash `SPLASH_DRAFT_PROPOSAL_TOKENS`).
-pub(crate) const DFLASH2_DRAFT_PROPOSALS: usize = 7;
+pub const DFLASH2_DRAFT_PROPOSALS: usize = 7;
 
 /// Rows of the one verify graph: the anchor and the proposals (Splash
 /// `SPLASH_TARGET_VERIFY_ROWS`).
@@ -73,7 +75,7 @@ pub(crate) const DFLASH2_VERIFY_ROWS: usize = DFLASH2_DRAFT_PROPOSALS + 1;
 
 /// What a draft must match in its target.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct DFlash2TargetShape {
+pub struct DFlash2TargetShape {
     pub(crate) hidden_size: usize,
     pub(crate) vocab_size: usize,
     pub(crate) valid_vocab_size: usize,
@@ -83,7 +85,7 @@ pub(crate) struct DFlash2TargetShape {
 }
 
 impl DFlash2TargetShape {
-    pub(crate) const fn new(hidden_size: usize, vocab_size: usize, num_layers: usize) -> Self {
+    pub const fn new(hidden_size: usize, vocab_size: usize, num_layers: usize) -> Self {
         Self {
             hidden_size,
             vocab_size,
@@ -194,7 +196,7 @@ impl<'a> EmbeddedLmHead<'a> {
 
 /// The target's token table and vocabulary head as the draft reads them
 /// (Splash `DFlashDraft::addDecode` takes `vocabularyProjection`).
-pub(crate) trait DFlash2TargetView {
+pub trait DFlash2TargetView {
     /// `[1, rows, hidden]`: the token rows of `block`, whose host ids are
     /// `ids`.
     fn embed(&mut self, block: &MxArray, ids: &[i32]) -> Result<MxArray>;
@@ -287,11 +289,11 @@ pub(crate) struct DFlash2BatchProposalLane<'a> {
     pub(crate) want_confidence: bool,
 }
 
-pub(crate) struct DFlash2Model {
+pub struct DFlash2Model {
     execution_policy: DraftExecutionPolicy,
     compiled: CompiledDraft,
-    pub(crate) config: DFlash2Config,
-    pub(crate) weight_bytes: u64,
+    pub config: DFlash2Config,
+    pub weight_bytes: u64,
     fc: LinearProj,
     hidden_norm: RMSNorm,
     layers: Vec<DFlash2Layer>,
@@ -382,7 +384,7 @@ impl DFlash2Model {
         }
     }
 
-    pub(crate) fn validate_target(&self, target: impl Into<DFlash2TargetShape>) -> Result<()> {
+    pub fn validate_target(&self, target: impl Into<DFlash2TargetShape>) -> Result<()> {
         self.config.validate_target(target)
     }
 
@@ -607,7 +609,7 @@ impl DFlash2Model {
         Ok(fp.as_bytes().to_vec())
     }
 
-    pub(crate) fn fuse_context(&self, taps: &[MxArray]) -> Result<MxArray> {
+    pub fn fuse_context(&self, taps: &[MxArray]) -> Result<MxArray> {
         if taps.len() != self.config.target_layers.len() || taps.is_empty() {
             return Err(Error::from_reason(format!(
                 "DFlash2 expects {} target taps, got {}",
@@ -1370,7 +1372,7 @@ impl DFlash2Model {
         self.lattice_from_arrays(&candidates, &scores, max_len)
     }
 
-    pub(crate) fn propose<R: Rng + ?Sized>(
+    pub fn propose<R: Rng + ?Sized>(
         &self,
         target_embedding: &Embedding,
         target_lm_head: Option<&LinearProj>,
@@ -1701,8 +1703,9 @@ impl DFlash2Model {
     /// Test-only fault injector: replaces `cache.layers[layer].keys` with a 1×1×1×1
     /// buffer so the next `append` to that layer fails deterministically inside
     /// `DraftKvWindow::store_rows` after earlier layers have already mutated.
-    #[cfg(test)]
-    pub(crate) fn corrupt_window_buffer_for_test(cache: &mut DFlash2ContextCache, layer: usize) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[allow(clippy::unwrap_used)]
+    pub fn corrupt_window_buffer_for_test(cache: &mut DFlash2ContextCache, layer: usize) {
         let idx = layer.min(cache.layers.len().saturating_sub(1));
         if let Some(window) = cache.layers.get_mut(idx) {
             window.keys = Some(MxArray::zeros(&[1, 1, 1, 1], Some(DType::BFloat16)).unwrap());

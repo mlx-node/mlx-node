@@ -166,7 +166,7 @@ pub(crate) struct DecodeLoopArgs<'a> {
 ///
 /// `tokenizer` is the raw `tokenizers::Tokenizer`; call sites pass
 /// `qwen3_tokenizer.inner()`.
-pub(crate) struct StreamingCtx<'s, 't> {
+pub struct StreamingCtx<'s, 't> {
     pub callback: &'s dyn ChunkSink,
     pub cancelled: &'s AtomicBool,
     pub decode_stream: &'s mut TokDecodeStream<'t>,

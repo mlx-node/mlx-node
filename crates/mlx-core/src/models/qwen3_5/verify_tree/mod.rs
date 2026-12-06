@@ -35,9 +35,9 @@ pub(crate) use lattice::DraftLattice;
 #[cfg(test)]
 pub(crate) use sam::LookupMatchInfo;
 pub(crate) use sam::{LookupAcceptance, LookupAgreement, LookupIndex};
+pub use tree::VerifyTree;
 pub(crate) use tree::{
-    TreeCostModel, TreeDeviceViews, TreeWalkResult, VerifyTree, build_verify_tree,
-    build_verify_tree_cost_aware,
+    TreeCostModel, TreeDeviceViews, TreeWalkResult, build_verify_tree, build_verify_tree_cost_aware,
 };
 
 /// Maximum nodes in one verification tree (root anchor + up to 15 speculative

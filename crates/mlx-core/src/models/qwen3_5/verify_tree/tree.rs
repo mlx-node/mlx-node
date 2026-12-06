@@ -20,7 +20,7 @@ use super::{DRAFT_SLOTS, MAX_LOOKUP_CHAIN, MAX_TREE_NODES};
 /// - `mask_u32`: `[T]` Uint32 -> `mlx_sdpa_tc_tree_few_cuda` (`mask_mode = 3`)
 /// - `parent_i32`: `[T]` Int32 -> `mlx_gdn_tree_step_cuda`
 /// - `conv_taps_i32`: `[T, 4]` Int32 -> `mlx_gdn_prepare_tree_cuda`
-pub(crate) struct TreeDeviceViews {
+pub struct TreeDeviceViews {
     pub depths_i32: MxArray,
     pub mask_u32: MxArray,
     pub parent_i32: MxArray,
@@ -57,7 +57,7 @@ pub(crate) struct TreeWalkResult {
 /// - Because DFS visits highest-score children first, the highest-probability
 ///   path from root is always a contiguous prefix `[0, 1, 2, ...]`.
 #[derive(Clone, Debug)]
-pub(crate) struct VerifyTree {
+pub struct VerifyTree {
     pub tokens: Vec<u32>,
     pub parent: Vec<i32>,
     pub depth: Vec<i32>,
@@ -95,7 +95,7 @@ pub(super) fn compute_conv_taps(parent: &[i32]) -> Vec<[i32; 4]> {
 
 impl VerifyTree {
     /// Construct a 1D chain tree (`parent = [-1, 0, 1, ..., T-2]`) from `tokens`.
-    pub(crate) fn from_chain(tokens: &[u32]) -> Result<Self> {
+    pub fn from_chain(tokens: &[u32]) -> Result<Self> {
         let len = tokens.len();
         if len == 0 || len > MAX_TREE_NODES {
             return Err(Error::from_reason(format!(
@@ -125,12 +125,12 @@ impl VerifyTree {
     }
 
     #[inline]
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.tokens.len()
     }
 
     #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.tokens.is_empty()
     }
 
@@ -143,7 +143,7 @@ impl VerifyTree {
 
     /// Materialize the four tree metadata tensors required by the Wave B CUDA
     /// kernels (`depths_i32`, `mask_u32`, `parent_i32`, `conv_taps_i32`).
-    pub(crate) fn to_device_views(&self) -> Result<TreeDeviceViews> {
+    pub fn to_device_views(&self) -> Result<TreeDeviceViews> {
         let t = self.len();
         if t == 0 || t > MAX_TREE_NODES {
             return Err(Error::from_reason(format!(
@@ -567,7 +567,7 @@ fn expand_draft_children(
 /// `T* = argmax_{T in min_nodes..=max_nodes} E[T] / Cost(T)` over the best-first
 /// prefix before DFS renumbering dynamically picks the throughput-optimal tree.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct TreeCostModel {
+pub struct TreeCostModel {
     pub base_ms: f64,
     pub slope_ms: f64,
     pub min_nodes: usize,
@@ -614,7 +614,7 @@ impl TreeCostModel {
 
     /// Pick `T* in min_nodes.min(n)..=n` maximizing expected tokens per ms
     /// `E[T] / Cost(T)` where `estimates[0..n]` are in best-first insertion order.
-    pub(crate) fn choose_tree_size(&self, estimates: &[f32]) -> usize {
+    pub fn choose_tree_size(&self, estimates: &[f32]) -> usize {
         let n = estimates.len();
         if n <= 1 {
             return n;

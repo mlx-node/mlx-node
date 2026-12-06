@@ -118,7 +118,7 @@ impl GovernorIo for SystemIo {
 
 /// Why an admission was refused (Splash `AllocationFailure`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Failure {
+pub enum Failure {
     /// The limit, or the room claims ranked above hold.
     EngineBudget,
     HostPressure,
@@ -436,7 +436,7 @@ pub(crate) struct GovernorSnapshot {
 /// GDN and draft states, and its image features. Its thread publishes
 /// them; the ledger reads them at each fill.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct MemoryAccounts {
+pub struct MemoryAccounts {
     pub kv: u64,
     pub states: u64,
     pub embeddings: u64,
@@ -490,7 +490,7 @@ pub(crate) struct Counters {
 /// `lazyJunctions` and `StateCacheSnapshot`), as its thread last published
 /// them; summed over the models in the status.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct DFlash2StateStatus {
+pub struct DFlash2StateStatus {
     pub checkpoint_publications: u64,
     pub replay_state_publications: u64,
     pub junction_materializations: u64,
@@ -521,7 +521,7 @@ pub(crate) struct DFlash2StateStatus {
 
 /// The SSD tier a model keeps its states on (Splash `/status` `disk`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum DiskMode {
+pub enum DiskMode {
     #[default]
     Off,
     Temp,
@@ -541,7 +541,7 @@ impl DiskMode {
 /// Splash `/status` `disk`: the tier's mode and limits, the states it took
 /// back at load, and its write-behind (`WriteBehindSnapshot`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct DFlash2DiskStatus {
+pub struct DFlash2DiskStatus {
     pub mode: DiskMode,
     pub limit_bytes: u64,
     pub held_bytes: u64,
@@ -812,7 +812,7 @@ fn host_spec() -> ClaimSpec {
     }
 }
 
-pub(crate) struct Governor {
+pub struct Governor {
     io: Arc<dyn GovernorIo>,
     /// Registered models, read without the mutex.
     registered: AtomicUsize,

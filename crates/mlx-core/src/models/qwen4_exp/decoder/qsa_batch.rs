@@ -24,7 +24,7 @@ use crate::transformer::paged_kv_cache_adapter::build_decode_block_ids;
 /// `gdn_verify_batch_deferred_lanes` reads `shared.qkv/k/v/g/beta` directly
 /// at each lane's `prev_row_offset` with zero cross-lane `Concatenate`s.
 #[derive(Clone)]
-pub(in super::super) struct SharedGdnBatchTape {
+pub struct SharedGdnBatchTape {
     pub(in super::super) qkv: MxArray,
     pub(in super::super) k: MxArray,
     pub(in super::super) v: MxArray,
@@ -37,24 +37,24 @@ pub(in super::super) struct SharedGdnBatchTape {
 /// `qwen4_gdn_verify_batch_deferred`, or lazily settled via
 /// `qwen4_gdn_replay_settle` before any path reads `caches[i]` outside verify.
 #[derive(Clone)]
-pub(in super::super) struct MetalPendingGdn {
-    pub(in super::super) qkv: MxArray,
-    pub(in super::super) k: MxArray,
-    pub(in super::super) v: MxArray,
-    pub(in super::super) g: MxArray,
-    pub(in super::super) beta: MxArray,
+pub struct MetalPendingGdn {
+    pub qkv: MxArray,
+    pub k: MxArray,
+    pub v: MxArray,
+    pub g: MxArray,
+    pub beta: MxArray,
     /// Bitmask of accepted rows from the prior speculative wave/tree:
     /// bit `r` set means row `r` (`0..32`) was committed along the accepted
     /// path. Contiguous 1D commits use `(1u32 << keep) - 1`; tree commits set
     /// the bits of `accepted_nodes` in strictly ascending order.
-    pub(in super::super) path_mask: u32,
+    pub path_mask: u32,
     /// Optional shared prior-wave tape and this lane's starting row offset
     /// inside it, enabling zero-concat multi-lane folding on Metal.
-    pub(in super::super) shared_batch: Option<(std::sync::Arc<SharedGdnBatchTape>, i32)>,
+    pub shared_batch: Option<(std::sync::Arc<SharedGdnBatchTape>, i32)>,
 }
 
 impl MetalPendingGdn {
-    pub(in super::super) fn mask_from_keep(keep: usize) -> u32 {
+    pub fn mask_from_keep(keep: usize) -> u32 {
         if keep == 0 {
             0
         } else if keep >= 32 {
@@ -88,7 +88,7 @@ impl MetalPendingGdn {
 }
 
 /// Per-layer GDN speculative tape captured for one lane during `verify_lanes`.
-pub(in super::super) enum GdnVerifyTape {
+pub enum GdnVerifyTape {
     /// Deferred Metal path: stages the settled pre-wave `(settled_state,
     /// settled_conv)` (without mutating `lane.state` before `verify_lanes_pass`
     /// completes) plus the lightweight per-row speculative tape `(qkv, k, v, g,
@@ -144,14 +144,14 @@ impl GdnVerifyTape {
 }
 
 /// Per-layer PLE speculative tape captured for one lane during `verify_lanes`.
-pub(in super::super) struct PleVerifyTape {
-    pub(in super::super) pre_conv: Option<MxArray>,
+pub struct PleVerifyTape {
+    pub pre_conv: Option<MxArray>,
     /// `[r_l, 4H]` post-`norm_conv` rows before dilated causal convolution.
-    pub(in super::super) conv_in: MxArray,
+    pub conv_in: MxArray,
 }
 
 /// Per-layer QSA speculative tape captured for one lane during `verify_lanes`.
-pub(in super::super) struct QsaVerifyTape {
+pub struct QsaVerifyTape {
     pub(in super::super) pre_index_blocks: usize,
     pub(in super::super) pre_index_tail: Vec<MxArray>,
     /// `[r_l, indexer_head_dim]` indexer key rows for this wave.
@@ -162,18 +162,18 @@ pub(in super::super) struct QsaVerifyTape {
 
 /// Zero-clone speculative verification ticket for one lane.
 /// Replaces `VerifyLane::after: Vec<DecoderState>` and `Pending::after`.
-pub(in super::super) struct VerifyLaneTicket {
+pub struct VerifyLaneTicket {
     pub(in super::super) base_history_len: usize,
     pub(in super::super) tokens: Vec<u32>,
-    pub(in super::super) hidden_rows: Vec<MxArray>,
-    pub(in super::super) taps: Option<TappedRows>,
+    pub hidden_rows: Vec<MxArray>,
+    pub taps: Option<TappedRows>,
     pub(in super::super) gdn_tapes: Vec<Option<GdnVerifyTape>>,
-    pub(in super::super) ple_tapes: Vec<Option<PleVerifyTape>>,
+    pub ple_tapes: Vec<Option<PleVerifyTape>>,
     pub(in super::super) qsa_tapes: Vec<Option<QsaVerifyTape>>,
 }
 
 impl VerifyLaneTicket {
-    pub(in super::super) fn new(base_history_len: usize, tokens: Vec<u32>, layers: usize) -> Self {
+    pub fn new(base_history_len: usize, tokens: Vec<u32>, layers: usize) -> Self {
         Self {
             base_history_len,
             tokens,
@@ -396,7 +396,7 @@ impl PreparedTicketCommit {
     }
 
     /// Infallibly apply staged commit updates into a detached `DecoderState`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(in super::super) fn apply_to_state(self, state: &mut DecoderState) {
         self.apply_parts(
             &mut state.history,
@@ -947,13 +947,8 @@ impl VerifyLaneTicket {
     /// Apply `keep ∈ 0..=tokens.len()` accepted verify rows in-place onto
     /// `state` (which holds the settled pre-wave frontier). Pure lazy GPU ops
     /// — zero `DecoderState` clones and zero CPU<->GPU sync!
-    #[cfg(test)]
-    pub(in super::super) fn commit_into(
-        self,
-        state: &mut DecoderState,
-        keep: usize,
-        config: &Config,
-    ) -> Result<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn commit_into(self, state: &mut DecoderState, keep: usize, config: &Config) -> Result<()> {
         let prepared = self.prepare_commit(&state.caches, keep, config)?;
         prepared.apply_to_state(state);
         Ok(())
@@ -967,7 +962,7 @@ impl VerifyLaneTicket {
 /// Configs outside this predicate fall back to per-step `VerifyStep`
 /// snapshots (`DRAFT_VERIFY_ROWS * row_state_bytes`).
 #[inline]
-pub(in crate::models::qwen4_exp) fn gdn_verify_batch_config_eligible(c: &Config) -> bool {
+pub fn gdn_verify_batch_config_eligible(c: &Config) -> bool {
     c.linear_key_head_dim == 128
         && c.linear_value_head_dim == 128
         && c.linear_num_key_heads > 0
@@ -1121,7 +1116,7 @@ impl Decoder {
     /// Lazily fold any pending Metal deferred GDN updates into
     /// `self.caches[i].recurrent` and `self.caches[i].conv` via
     /// `qwen4_gdn_replay_settle` (pure lazy GPU op, ZERO extra CPU<->GPU sync!).
-    pub(in super::super) fn settle_metal_pending_gdn(&mut self) -> Result<()> {
+    pub fn settle_metal_pending_gdn(&mut self) -> Result<()> {
         if !self.metal_pending_gdn.iter().any(Option::is_some) {
             return Ok(());
         }
@@ -2319,7 +2314,7 @@ impl Decoder {
     /// Whether the AOT `qwen4_paged_qsa_attention_batch` (Metal) or native CUDA
     /// `paged_qsa_attention_batch_cuda` kernel can serve paged QSA on this
     /// decoder configuration and activation dtype.
-    pub(in crate::models::qwen4_exp) fn can_use_paged_qsa_batch(&self, dtype: DType) -> bool {
+    pub fn can_use_paged_qsa_batch(&self, dtype: DType) -> bool {
         let c = &self.config;
         let metal_ok = crate::engine::persistence::compiled_forward_backend_available()
             && (c.head_dim == 256 || c.head_dim == 128);

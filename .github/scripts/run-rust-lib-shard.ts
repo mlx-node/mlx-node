@@ -3,6 +3,8 @@
  * Runs one shard of the compiled `mlx-core --lib` test binary, so CI builds it once
  * (`rust-lib-build`) and runs it on N runners. Shards are disjoint and cover every
  * non-ignored test; the weights below only balance the shards, they never filter.
+ * `rust-qwen4` also runs the `mlx-core-tests` qwen4_exp binary through it, one
+ * process per shard.
  *
  *   node .github/scripts/run-rust-lib-shard.ts <test-binary> <shard-1-based> <shard-count>
  *   node .github/scripts/run-rust-lib-shard.ts <test-binary> --verify <shard-count>
@@ -17,61 +19,24 @@ const MAX_CHUNK_ARGV_BYTES = 256 * 1024;
 
 // Seconds on hosted macos-26 for the slowest tests.
 const TEST_WEIGHTS = new Map<string, number>([
-  ['models::qwen4_exp::tests::draft_attach::a_sampled_drafted_turn_keeps_the_target_distribution', 39.9],
-  ['models::qwen4_exp::tests::draft_cycle::a_sampled_cycle_keeps_the_target_distribution', 26.7],
-  ['models::qwen4_exp::tests::draft_cycle::a_sampled_cycle_of_four_rows_keeps_the_target_pair_distribution', 22.6],
-  ['models::qwen4_exp::tests::draft_switch::a_store_that_moves_up_drafts_the_turn_after_its_fill', 21.6],
-  ['models::qwen4_exp::tests::route_step::early_cut_is_exact', 20.0],
   ['engine::dspark_device_sampled_tests::device_sampled_acceptance_keeps_the_target_law', 19.2],
-  ['models::qwen4_exp::tests::route_step::early_cut_with_groups_in_flight_is_exact', 18.5],
   ['engine::dspark_device_sampled_tests::host_acceptance_of_device_drafts_keeps_the_target_law', 16.2],
   ['models::deepseek_v41::store::tests::tiny_cache_bitwise_any_size', 15.2],
-  [
-    'models::qwen4_exp::tests::batched_prefill_matches_reference_across_chunks_sparse_boundaries_and_continuation',
-    14.6,
-  ],
-  ['models::qwen4_exp::tests::promote::a_host_gate_store_moves_up_at_its_last_close_and_decodes_as_a_whole_load', 12.7],
-  ['models::qwen4_exp::tests::prefill_store::a_fill_never_writes_under_a_pending_reader', 12.0],
-  ['models::qwen4_exp::tests::draft_rows::every_row_choice_gives_the_plain_text', 11.2],
   ['models::deepseek_v41::store::tests::tiny_prefetch_bitwise', 10.8],
-  ['models::qwen4_exp::tests::route_step::device_replay_fills_protect_the_layers_ids', 9.8],
-  ['models::qwen4_exp::tests::lanes::moved::the_residency_is_read_at_every_step', 9.7],
-  ['models::qwen4_exp::tests::prefill_store::residents_are_submitted_before_the_fill_finishes', 9.0],
-  ['models::qwen4_exp::tests::batched_qsa_matches_per_token_flat_and_paged', 8.6],
   ['models::deepseek_v41::tests::tiny_logits_bf16_within_floor', 8.6],
-  ['models::qwen4_exp::tests::kquant_nax_gathers_match_dequantized_experts_with_tail_tiles', 8.3],
   ['models::deepseek_v41::store::tests::tiny_store_matches_resident', 8.1],
-  ['models::qwen4_exp::tests::prefill_store::an_int8_group_matches_windows_bit_for_bit', 7.9],
-  ['models::qwen4_exp::tests::contiguous_prompt_windows_preserve_rows_frontiers_and_continuation', 7.9],
-  ['models::qwen4_exp::tests::route_step::device_replay_is_exact', 7.6],
-  ['models::qwen4_exp::tests::promote::a_refused_allocation_half_way_leaves_a_partial_store_for_the_next_turn', 6.9],
-  ['models::qwen4_exp::tests::promote::a_state_written_on_halved_passes_does_not_serve_the_moved_store', 6.6],
-  ['models::qwen4_exp::tests::row_batched_decode_kernels_match_single_row_calls_bit_for_bit', 6.4],
   ['models::qwen3_5::gated_delta::gdn_bf16_gates_tests::bf16_scalars_keep_the_chain_bits', 6.1],
   ['models::deepseek_v41::store::tests::tiny_cache_bank_switch_mid_session', 5.9],
   ['models::deepseek_v41::store::tests::tiny_cache_split_bitwise', 5.5],
-  ['models::qwen4_exp::tests::route_step::tail_replay_is_exact_at_every_layer_kind', 5.5],
-  ['models::qwen4_exp::tests::draft_rows::the_rows_repeat_and_each_drafted_turn_starts_its_own_record', 5.2],
-  ['models::qwen4_exp::tests::draft_cycle::every_accept_length_gives_the_plain_text_and_state', 5.0],
   ['models::inkling2::scheduler::tests::ws4_multi_phase_recon_verify_synthesize_and_parent_tip_ssd_durability', 4.9],
   ['models::deepseek_v41::tests::invariants_chunk_sizes', 4.8],
   ['models::deepseek_v41::tests::invariants_cancel_restores', 4.8],
   ['models::deepseek_v41::store::tests::tiny_layer_skip_bitwise', 4.7],
-  ['models::qwen4_exp::tests::draft_switch::a_peer_ends_the_drafted_cycles_at_a_cycle_boundary', 4.7],
-  ['models::qwen4_exp::tests::draft_attach::a_proposal_error_fails_the_turn', 4.3],
   ['models::hy_v4_flash::ops::tests::hc_fused_suite_and_prefill_row2_parity_and_invariance', 4.2],
 ]);
 
 // For tests not in TEST_WEIGHTS; the most specific prefix comes first.
 const PREFIX_WEIGHTS: [string, number][] = [
-  ['models::qwen4_exp::tests::draft_cycle::', 3.5],
-  ['models::qwen4_exp::tests::draft_turns::', 2.4],
-  ['models::qwen4_exp::tests::lanes::', 1.8],
-  ['models::qwen4_exp::tests::promote::', 1.7],
-  ['models::qwen4_exp::tests::prefill_store::', 1.2],
-  ['models::qwen4_exp::tests::draft_attach::', 1.15],
-  ['models::qwen4_exp::tests::route_step::', 0.9],
-  ['models::qwen4_exp::', 0.45],
   ['models::deepseek_v41::store::', 1.1],
   ['models::deepseek_v41::', 0.45],
   ['engine::dspark_device_sampled_tests::', 0.95],

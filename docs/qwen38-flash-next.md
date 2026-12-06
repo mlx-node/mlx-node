@@ -213,7 +213,7 @@ model benchmark. A future valid capture can be replayed with the ignored
 | `QWEN4_EXP_REAL_EXPECTED`     | A `QWEN4_EXP_REAL_OUT` file of an earlier run: each case's greedy argmax must equal its `reference.argmax`. |
 | `QWEN4_EXP_REAL_OUT`          | Where the greedy test writes each case's argmax and tokens.                                                 |
 
-Run them with `QWEN4_EXP_REAL_MODEL=... QWEN4_EXP_REAL_INPUTS=... cargo test -p mlx-core --lib real_ -- --ignored --test-threads=1 --nocapture`.
+Run them with `QWEN4_EXP_REAL_MODEL=... QWEN4_EXP_REAL_INPUTS=... cargo test -p mlx-core-tests --test qwen4_exp real_ -- --ignored --test-threads=1 --nocapture`.
 
 `residencyInfo()` reports the admitted bytes, hot inventory, resident banks,
 partial-slot capacity (the expert count at full direct residency), `direct`

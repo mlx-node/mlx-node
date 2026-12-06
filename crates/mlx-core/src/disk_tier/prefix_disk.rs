@@ -225,21 +225,21 @@ pub struct Slot {
     pub points_flushed: Option<bool>,
     /// A state write went out: the parker measures the cache root.
     pub measure: bool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub measured: u64,
     /// The plan epoch whose wake went out.
     woke: u64,
     /// The plan epoch for which the writer was drained.
     drained_epoch: u64,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub hold: bool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub slot_wait: Option<Duration>,
 }
 
 impl Slot {
     fn slot_wait(&self) -> Duration {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(wait) = self.slot_wait {
             return wait;
         }
@@ -365,7 +365,7 @@ pub(crate) fn run(
             drop(slot);
             tier.measure();
             slot = parker.lock();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             {
                 slot.measured += 1;
             }
@@ -379,9 +379,9 @@ pub(crate) fn run(
             parker.done.notify_all();
             continue;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let held = slot.hold;
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-hooks")))]
         let held = false;
         let paused = held
             || (!flushing && slot.flushing_points == 0 && read_waiters.load(Ordering::Acquire) > 0);
@@ -542,7 +542,7 @@ impl Closer {
     /// Whether a close has already claimed ownership (`outcome` transitioned
     /// from `None` to `Some(...)`), so overlapping-close tests can synchronize
     /// deterministically instead of sleeping for a fixed wall-clock guess.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn is_close_started(&self) -> bool {
         self.outcome
             .lock()
@@ -726,7 +726,7 @@ impl Blocks for PoolBlocks<'_> {
 /// How [`PrefixDisk::flush_points`] drains queued cursor blocks and judges
 /// completion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FlushPolicy {
+pub enum FlushPolicy {
     /// Flush waiting points and hand/drain whatever is queued (`qwen4_exp`).
     PointsOnly,
     /// Also loop `top_up_all` until all cursor blocks/segments past one queue
@@ -749,7 +749,7 @@ pub(crate) enum DiskRead<S> {
 }
 
 /// Outcome of decoding a verified on-disk state or segment payload.
-pub(crate) enum DecodeOutcome<T> {
+pub enum DecodeOutcome<T> {
     /// Payload decoded and materialized into MLX arrays.
     Ok(T),
     /// Confirmed invalid/corrupt payload (magic, version, length, shape, truncation,
@@ -761,7 +761,7 @@ pub(crate) enum DecodeOutcome<T> {
 }
 
 /// Per-model codec and policy for [`PrefixDisk`].
-pub(crate) trait PrefixCodec {
+pub trait PrefixCodec {
     type StoreState: StateBytes;
     type DecodedState;
     type Segment: Clone;
@@ -907,7 +907,7 @@ enum Written {
 }
 
 /// Shared Parker-thread prefix disk tier parameterized by [`PrefixCodec`].
-pub(crate) struct PrefixDisk<C: PrefixCodec> {
+pub struct PrefixDisk<C: PrefixCodec> {
     pub(crate) manager: Arc<ColdCacheManager>,
     pub(crate) closer: Arc<Closer>,
     pub(crate) fingerprint: ColdCacheFingerprint,
@@ -932,13 +932,13 @@ pub(crate) struct PrefixDisk<C: PrefixCodec> {
     points: VecDeque<Point>,
     owed: Vec<Owed>,
     closing_by: Option<Instant>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub encoded: usize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     hold_landings: bool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub step_runs: usize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub landed_states: Vec<ColdCacheKey>,
     #[cfg(test)]
     pub(crate) queue_bytes: u64,
@@ -1014,13 +1014,13 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             points: VecDeque::new(),
             owed: Vec::new(),
             closing_by: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             encoded: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             hold_landings: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             step_runs: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             landed_states: Vec::new(),
             #[cfg(test)]
             queue_bytes: QUEUE_BYTES,
@@ -1107,29 +1107,29 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         TierHandle::of(Some(&self.closer.tier))
     }
 
-    #[cfg(test)]
-    pub(crate) fn tier(&self) -> &Arc<DiskTier> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn tier(&self) -> &Arc<DiskTier> {
         &self.closer.tier
     }
 
-    #[cfg(test)]
-    pub(crate) fn hold(&self, hold: bool) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn hold(&self, hold: bool) {
         self.parker.lock().hold = hold;
         self.parker.wake.notify_all();
     }
 
-    #[cfg(test)]
-    pub(crate) fn hold_landings(&mut self, hold: bool) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn hold_landings(&mut self, hold: bool) {
         self.hold_landings = hold;
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_slot_wait(&self, wait: Duration) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_slot_wait(&self, wait: Duration) {
         self.parker.lock().slot_wait = Some(wait);
     }
 
-    #[cfg(test)]
-    pub(crate) fn discard_queue(&self) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn discard_queue(&self) {
         let mut slot = self.parker.lock();
         let dropped = slot.items.len() as u64;
         slot.items.clear();
@@ -1137,28 +1137,28 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         self.telemetry.owed.fetch_sub(dropped, Ordering::Relaxed);
     }
 
-    #[cfg(test)]
-    pub(crate) fn idle(&self) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn idle(&self) -> bool {
         self.points.is_empty() && self.lane.pending.is_none() && self.owed.is_empty()
     }
 
-    #[cfg(test)]
-    pub(crate) fn owed_states(&self) -> usize {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn owed_states(&self) -> usize {
         self.owed.len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn plan_owing(&self) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn plan_owing(&self) -> bool {
         self.parker.lock().plan.owing
     }
 
-    #[cfg(test)]
-    pub(crate) fn measured(&self) -> u64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn measured(&self) -> u64 {
         self.parker.lock().measured
     }
 
-    #[cfg(test)]
-    pub(crate) fn spans(&self) -> &[u64] {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn spans(&self) -> &[u64] {
         &self.lane.spans
     }
 
@@ -1576,7 +1576,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         now: Instant,
     ) {
         self.step_after = now + STEP_TOP_UP;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             self.step_runs += 1;
         }
@@ -1638,7 +1638,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
     }
 
     fn take_landings(&mut self, store: &mut HybridStateStore<C::StoreState>) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.hold_landings {
             return false;
         }
@@ -1670,7 +1670,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             .and_then(|entry| entry.disk())
             .is_some_and(|copy| copy.key == key);
         if ok {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             self.landed_states.push(key);
             match store.disk_mut(id) {
                 Some(copy) if ours => copy.landed = true,
@@ -1879,7 +1879,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             self.lane.staging = Some(payload);
             return Written::Refused;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             self.encoded += 1;
         }

@@ -139,7 +139,7 @@ pub(crate) fn apply_generation_defaults(cfg: &mut ChatConfig, d: &ModelGeneratio
 
 /// Extracted chat parameters with defaults applied.
 #[derive(Clone)]
-pub(crate) struct ChatParams {
+pub struct ChatParams {
     /// Hashed physical prefix-cache security domain. Zero is the shared
     /// default domain used when the request omits `ChatConfig.cacheSalt`.
     pub cache_salt: u64,
@@ -235,7 +235,7 @@ pub(crate) fn default_thinking_budget_for_effort(reasoning_effort: Option<&str>)
 /// this + the request `ChatConfig` into the concrete
 /// [`crate::engine::backend::ThinkingSetup`] the engine feeds
 /// `ReasoningTracker::from_setup`.
-pub(crate) enum ThinkingPolicy {
+pub enum ThinkingPolicy {
     /// No think-budget machinery: tracker permanently outside a think
     /// block (`enabled:false, budget:None`). gemma4.
     None,
@@ -345,7 +345,7 @@ pub(crate) fn resolve_include_reasoning(config: &ChatConfig) -> bool {
 }
 
 /// Extract ChatConfig fields into flat variables with defaults.
-pub(crate) fn extract_chat_params(config: &ChatConfig) -> ChatParams {
+pub fn extract_chat_params(config: &ChatConfig) -> ChatParams {
     ChatParams {
         cache_salt: cache_salt(config.cache_salt.as_deref()),
         cache_owner_id: config.cache_owner_id.clone().unwrap_or_default(),
@@ -410,7 +410,7 @@ pub(crate) fn extract_chat_params(config: &ChatConfig) -> ChatParams {
 /// 64 bits are sufficient for the existing `u64` cache-hash contract. Reserve
 /// zero as the no-domain sentinel even for the vanishingly unlikely digest
 /// prefix of all zeroes.
-pub(crate) fn cache_salt(value: Option<&str>) -> u64 {
+pub fn cache_salt(value: Option<&str>) -> u64 {
     let Some(value) = value else {
         return 0;
     };

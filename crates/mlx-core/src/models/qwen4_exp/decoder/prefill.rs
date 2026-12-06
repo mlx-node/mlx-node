@@ -13,7 +13,7 @@ pub(in super::super) struct GroupPass {
 
 /// Paused mid-layer state for a budgeted prefill pass so decoding lanes can
 /// interleave every `budget_ms` without fragmenting canonical KV/prefix cuts.
-pub(in super::super) struct ResumablePrefill {
+pub struct ResumablePrefill {
     pub(in super::super) start: usize,
     pub(in super::super) end: usize,
     pub(in super::super) next_layer: usize,
@@ -37,7 +37,7 @@ impl ResumablePrefill {
 }
 
 /// Outcome of one budgeted layer-sliced prefill pass step.
-pub(in super::super) enum ResumablePrefillOutcome {
+pub enum ResumablePrefillOutcome {
     /// Budget expired cleanly at a layer boundary; resume after interleaved decode.
     Paused(ResumablePrefill),
     /// All layers completed; returns the final logits (or mixed hidden when `!project_logits`).
@@ -50,7 +50,7 @@ pub(in super::super) const PARTIAL_GROUP_WINDOWS: usize = 4;
 
 /// How the layer-major groups of a prompt are bounded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in super::super) enum GroupLimit {
+pub enum GroupLimit {
     /// One group per run of whole windows, cut only at the deepest
     /// checkpoint and the replay point inside it (a direct fill).
     Whole,
@@ -83,7 +83,7 @@ impl Decoder {
     /// `host_prefill_scratch` / `planned_scratch` so runtime prefill never
     /// exceeds the reserved scratch budget (including when
     /// `MLX_QWEN4_CUDA_FAST=0` falls back to flat graph QSA scratch).
-    pub(in super::super) fn prefill_rows_at(&self, history_len: usize) -> usize {
+    pub fn prefill_rows_at(&self, history_len: usize) -> usize {
         self.prefill_rows_at_mode(history_len, !self.has_media_rope())
     }
 
@@ -120,7 +120,7 @@ impl Decoder {
     /// Traverse a bounded prompt chunk layer by layer, sharing weight reads
     /// and projections across its tokens. Verification retains singleton
     /// arithmetic and captures state at every accepted frontier.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn prefill_chunk(
         &mut self,
         tokens: &[u32],
@@ -220,13 +220,13 @@ impl Decoder {
     /// [`PARTIAL_GROUP_WINDOWS`]) whose group scratch fits beside one pass's
     /// scratch at the prompt's last row inside the transient the memory plan
     /// priced; no live host read.
-    pub(in super::super) fn group_limit(&self, start: usize, suffix: usize) -> Option<GroupLimit> {
+    pub fn group_limit(&self, start: usize, suffix: usize) -> Option<GroupLimit> {
         let slice = self.prefill_slice_size().max(1);
         let windows = suffix / slice + usize::from(suffix % slice >= 256);
         if windows < 2 || self.verification.is_some() {
             return None;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(pin) = self.group_pin {
             return pin.then_some(GroupLimit::Whole);
         }
@@ -753,7 +753,7 @@ impl Decoder {
                 sums
             }
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(held) = self.group_held.last_mut() {
             let arrays = streams
                 .iter()
@@ -1012,7 +1012,7 @@ impl Decoder {
                 {
                     pending_ple = None;
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 if let Some(passes) = &mut self.pass_outputs {
                     passes.push((i, streams.clone()));
                 }
@@ -1046,7 +1046,7 @@ impl Decoder {
                         self.submit(&[&stream], "qwen4::decoder::verify")?;
                     }
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 if let Some(passes) = &mut self.pass_outputs {
                     passes.push((i, vec![stream.clone()]));
                 }
@@ -1072,7 +1072,7 @@ impl Decoder {
                 self.prefetch_next_window_rows(tokens, next, embeddings.is_none())?;
             }
             if group {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 if let Some(mut hook) = self.after_sweep.take() {
                     hook(self, i);
                     self.after_sweep = Some(hook);
@@ -1233,7 +1233,7 @@ impl Decoder {
     /// at full-attention layer boundaries once `budget_ms` has elapsed so other
     /// lanes can interleave decode steps without fragmenting canonical KV/prefix
     /// chunk boundaries.
-    pub(in super::super) fn begin_resumable_prefill_pass(
+    pub fn begin_resumable_prefill_pass(
         &mut self,
         tokens: &[u32],
         next: &[u32],
@@ -1328,7 +1328,7 @@ impl Decoder {
     /// Continue a paused [`ResumablePrefill`] for up to `budget_ms`, yielding at
     /// a full-attention boundary `(i + 1) % 4 == 0` when the budget expires
     /// before the last layer.
-    pub(in super::super) fn step_resumable_prefill_pass(
+    pub fn step_resumable_prefill_pass(
         &mut self,
         mut run: ResumablePrefill,
         budget_ms: f64,

@@ -47,14 +47,14 @@ use crate::transformer::paged_kv_cache_adapter::SeqId;
 
 /// Zero-clone speculative tree ticket held across `try_verify_scheduled_solo_tree`
 /// -> `commit_scheduled_solo_verify_tree` (or `abort_scheduled_solo_verify_tree`).
-pub(in super::super::super) struct MetalTreeVerifyTicket {
+pub struct MetalTreeVerifyTicket {
     pub(super) base_history_len: usize,
     pub(super) tree_tokens: Vec<u32>,
     pub(super) hidden_rows: Vec<MxArray>,
     pub(super) ple_tapes: Vec<Option<PleVerifyTape>>,
     pub(super) gdn_tapes: Vec<Option<GdnVerifyTape>>,
     pub(super) qsa_tapes: Vec<Option<QsaVerifyTape>>,
-    pub(in super::super) taps: Option<TappedRows>,
+    pub taps: Option<TappedRows>,
     pub(super) logits: MxArray,
 }
 
@@ -83,36 +83,36 @@ impl MetalTreeVerifyTicket {
 }
 
 /// Open uncommitted scheduled solo verify-tree cycle stored on `DraftLane`.
-pub(in super::super) struct OpenMetalSoloTree {
+pub struct OpenMetalSoloTree {
     pub(super) anchor_pos: usize,
     pub(super) tree_len: usize,
     pub(super) ticket: MetalTreeVerifyTicket,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static TEST_FAIL_SOLO_TREE_PROPOSE: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
-struct SoloTreeProposeFailGuard(Option<&'static str>);
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct SoloTreeProposeFailGuard(Option<&'static str>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl Drop for SoloTreeProposeFailGuard {
     fn drop(&mut self) {
         TEST_FAIL_SOLO_TREE_PROPOSE.with(|cell| cell.set(self.0));
     }
 }
 
-#[cfg(test)]
-fn fail_solo_tree_propose_once(reason: &'static str) -> SoloTreeProposeFailGuard {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn fail_solo_tree_propose_once(reason: &'static str) -> SoloTreeProposeFailGuard {
     let prev = TEST_FAIL_SOLO_TREE_PROPOSE.with(|cell| cell.replace(Some(reason)));
     SoloTreeProposeFailGuard(prev)
 }
 
-#[cfg(test)]
-fn check_fail_solo_tree_propose() -> Result<()> {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn check_fail_solo_tree_propose() -> Result<()> {
     if let Some(reason) = TEST_FAIL_SOLO_TREE_PROPOSE.with(|cell| cell.take()) {
         return Err(Error::from_reason(reason));
     }
@@ -121,7 +121,7 @@ fn check_fail_solo_tree_propose() -> Result<()> {
 
 impl Decoder {
     /// Whether this decoder can run the AOT Metal paged verify-tree kernels.
-    pub(in super::super::super) fn metal_tree_capable(&mut self) -> bool {
+    pub fn metal_tree_capable(&mut self) -> bool {
         let c = &self.config;
         let ple_ok = c.ple_layer_ids.is_empty()
             || (c.ple_conv_kernel_size == 4 && c.ngram_size == 3 && c.hc_count == 4);
@@ -186,7 +186,7 @@ impl Decoder {
     /// without mutating `caches[i]`, `metal_pending_gdn[i]`, `history`, or
     /// `last_chunk_hidden`. Only `adapter.record_tokens` + KV pool writes occur;
     /// on any error, `record_tokens` is rolled back cleanly.
-    pub(in super::super::super) fn verify_tree_metal(
+    pub fn verify_tree_metal(
         &mut self,
         seq: SeqId,
         tree: &VerifyTree,
@@ -1293,8 +1293,8 @@ impl Decoder {
     /// 4. Rebuild 12L QSA `index_blocks` + `index_tail` along `keep_nodes` and
     ///    store any completed compressed blocks into the paged index pool.
     /// 5. Advance `self.history` and `self.last_chunk_hidden`.
-    #[cfg(test)]
-    pub(in super::super::super) fn commit_tree_metal(
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn commit_tree_metal(
         &mut self,
         seq: SeqId,
         ticket: MetalTreeVerifyTicket,
@@ -1620,7 +1620,7 @@ impl Inner {
     ///
     /// Returns `Ok(None)` BEFORE touching `req.rng` or KV state whenever any
     /// precondition misses, falling straight through to the 1D M=8 wave.
-    pub(in super::super::super) fn try_verify_scheduled_solo_tree_metal(
+    pub fn try_verify_scheduled_solo_tree_metal(
         &mut self,
         req: ScheduledSoloTreeVerifyRequest<'_>,
     ) -> Result<Option<ScheduledSoloTreeVerifyResult>> {
@@ -1645,7 +1645,7 @@ impl Inner {
                 return None;
             }
             let slot = self.draft.as_ref()?;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             if slot.forced.is_some()
                 || slot.drawn.is_some()
                 || slot.drawn_once.is_some()
@@ -1785,9 +1785,9 @@ impl Inner {
                 .get_mut(&req.seq_id)
                 .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft lane"))?;
             lane.context.save_pre_propose_handles();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             let injected_err = check_fail_solo_tree_propose().err();
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "test-hooks")))]
             let injected_err: Option<Error> = None;
             let propose_res = match injected_err {
                 Some(err) => Err(err),
@@ -2441,7 +2441,7 @@ fn gather_plane_blocks(
 /// Returns `(final_selected [t, topk] Int32, eff_ancestors [t] UInt32)` with zero
 /// CPU synchronization.
 #[allow(clippy::too_many_arguments)]
-fn merge_sparse_tree_topk(
+pub fn merge_sparse_tree_topk(
     sel_old: &MxArray,
     scores_old: &MxArray,
     scores_new: &MxArray,
@@ -2520,831 +2520,4 @@ fn merge_sparse_tree_topk(
     }
 
     Ok((final_selected, eff_anc))
-}
-
-#[cfg(test)]
-mod sparse_merge_tests {
-    use super::*;
-
-    /// Verifies `merge_sparse_tree_topk` handles exact earliest-ID tie-breaking
-    /// (`prefer_latest_on_tie == false`, native radix11), latest-ID tie-breaking
-    /// (`prefer_latest_on_tie == true`, MLX `argpartition` fallback), winning/losing
-    /// new blocks, empty `-1` pre-tree slots, dense passthrough, and exact ReLU-0
-    /// cutoff ties against MLX `argpartition`.
-    #[test]
-    fn merge_sparse_tree_topk_exact_ties_evictions_and_empty_slots() {
-        let t = 5usize;
-        let topk = 2usize;
-        // Row 0: old=[0,1] scores=[2.0, 2.0], new=[2.0, 5.0]
-        //   earliest: new0 loses tie, new1 evicts old1 (largest tied ID) -> [0,-1] + b1
-        //   latest:   new0 evicts old0 (smallest tied ID), new1 evicts old1 -> [-1,-1] + b0|b1
-        // Row 1: old=[0,1] scores=[3.0, 1.0], new=[0.5, 1.0]
-        //   earliest: both new0 & new1 lose -> [0,1] + none
-        //   latest:   new0 loses, new1 ties old1 (1.0 >= 1.0) and evicts old1 -> [0,-1] + b1
-        // Row 2: old=[0,-1] scores=[1.0, -1.0], new=[1.0, 4.0]
-        //   earliest: new0 fills -1, then new1 evicts new0 (larger tied ID than old0) -> [0,-1] + b1
-        //   latest:   new0 fills -1, then new1 evicts old0 (smaller tied ID than new0) -> [-1,-1] + b0|b1
-        // Row 3: old=[0,1] scores=[0.0, 0.0], new=[3.0, 4.0] -> both modes evict both old0 & old1
-        // Row 4: dense row (valid_new=[0,0], bmask=[0,0]) -> untouched in both modes!
-        let sel_old =
-            MxArray::from_int32(&[0, 1, 0, 1, 0, -1, 0, 1, 0, 1], &[t as i64, 2]).unwrap();
-        let scores_old = MxArray::from_float32(
-            &[2.0, 2.0, 3.0, 1.0, 1.0, -1.0, 0.0, 0.0, 1.0, 1.0],
-            &[t as i64, 2],
-        )
-        .unwrap();
-        let scores_new = MxArray::from_float32(
-            &[2.0, 5.0, 0.5, 1.0, 1.0, 4.0, 3.0, 4.0, -1.0, -1.0],
-            &[t as i64, 2],
-        )
-        .unwrap();
-        let zero = MxArray::from_int32(&[0], &[1]).unwrap();
-        let valid_new = MxArray::from_int32(&[1, 1, 1, 1, 1, 1, 1, 1, 0, 0], &[t as i64, 2])
-            .unwrap()
-            .not_equal(&zero)
-            .unwrap();
-
-        let b0 = 0x0003_0003u32; // pre-tail bits 16,17 + tree bits 0,1
-        let b1 = 0x0000_003Cu32; // tree bits 2,3,4,5
-        let tail_bit = 0x0000_0040u32; // unindexed tree bit 6
-        let sparse_init = 0x8000_0000u32 | b0 | b1 | tail_bit;
-        let dense_init = 0x0000_000Fu32;
-        let init_anc = MxArray::from_uint32(
-            &[
-                sparse_init,
-                sparse_init,
-                sparse_init,
-                sparse_init,
-                dense_init,
-            ],
-            &[t as i64],
-        )
-        .unwrap();
-        let bm0 = MxArray::from_uint32(&[b0, b0, b0, b0, 0], &[t as i64]).unwrap();
-        let bm1 = MxArray::from_uint32(&[b1, b1, b1, b1, 0], &[t as i64]).unwrap();
-
-        // 1. Native radix11 mode (`prefer_latest_on_tie == false`): earliest IDs win ties.
-        let (sel, anc) = merge_sparse_tree_topk(
-            &sel_old,
-            &scores_old,
-            &scores_new,
-            &valid_new,
-            &init_anc,
-            &[bm0.clone(), bm1.clone()],
-            t,
-            topk,
-            false,
-        )
-        .unwrap();
-        let sel_v = sel.to_int32().unwrap();
-        let anc_v = anc.to_uint32().unwrap();
-
-        assert_eq!(
-            sel_v.as_ref(),
-            &[
-                0, -1, // Row 0: old0 kept, old1 evicted by new1
-                0, 1, // Row 1: both old kept
-                0, -1, // Row 2: old0 kept, empty slot taken by new1
-                -1, -1, // Row 3: both old evicted by new0 & new1
-                0, 1, // Row 4: dense untouched
-            ]
-        );
-        assert_eq!(
-            anc_v.as_ref(),
-            &[
-                0x8000_0000 | b1 | tail_bit,      // Row 0: new0 cleared, new1 + tail kept
-                0x8000_0000 | tail_bit,           // Row 1: both new0 & new1 cleared, tail kept
-                0x8000_0000 | b1 | tail_bit,      // Row 2: new0 evicted by new1 -> cleared!
-                0x8000_0000 | b0 | b1 | tail_bit, // Row 3: both new0 & new1 kept
-                dense_init,                       // Row 4: dense untouched (bit 31 == 0)
-            ]
-        );
-
-        // 2. MLX `argpartition` fallback mode (`prefer_latest_on_tie == true`): latest IDs win ties.
-        let (sel_l, anc_l) = merge_sparse_tree_topk(
-            &sel_old,
-            &scores_old,
-            &scores_new,
-            &valid_new,
-            &init_anc,
-            &[bm0, bm1],
-            t,
-            topk,
-            true,
-        )
-        .unwrap();
-        let sel_lv = sel_l.to_int32().unwrap();
-        let anc_lv = anc_l.to_uint32().unwrap();
-
-        assert_eq!(
-            sel_lv.as_ref(),
-            &[
-                -1, -1, // Row 0: new0 evicts old0, new1 evicts old1
-                0, -1, // Row 1: new1 ties old1 (1.0) and evicts old1
-                -1, -1, // Row 2: new0 fills -1, new1 evicts old0 (smaller tied ID)
-                -1, -1, // Row 3: both old evicted by new0 & new1
-                0, 1, // Row 4: dense untouched
-            ]
-        );
-        assert_eq!(
-            anc_lv.as_ref(),
-            &[
-                0x8000_0000 | b0 | b1 | tail_bit, // Row 0: new0 + new1 + tail kept
-                0x8000_0000 | b1 | tail_bit,      // Row 1: new0 cleared, new1 + tail kept
-                0x8000_0000 | b0 | b1 | tail_bit, // Row 2: old0 evicted, new0 + new1 + tail kept
-                0x8000_0000 | b0 | b1 | tail_bit, // Row 3: both new0 & new1 kept
-                dense_init,                       // Row 4: dense untouched (bit 31 == 0)
-            ]
-        );
-
-        // 3. ReLU-0 cutoff tie across 3 blocks (`topk = 2`, scores = [0.0, 0.0, 0.0]):
-        //    `prefer_latest_on_tie == true` MUST match MLX `argpartition(-2)[-2:]` (`[1, 2]`),
-        //    while `prefer_latest_on_tie == false` matches radix11 (`[0, 1]`).
-        let zero3 = MxArray::from_float32(&[0.0, 0.0, 0.0], &[1, 3]).unwrap();
-        let mlx_picks = zero3
-            .argpartition(-2, Some(-1))
-            .unwrap()
-            .slice_axis(1, 1, 3)
-            .unwrap()
-            .astype(DType::Int32)
-            .unwrap()
-            .sort(Some(1))
-            .unwrap()
-            .to_int32()
-            .unwrap()
-            .to_vec();
-        assert_eq!(mlx_picks, vec![1, 2]);
-
-        let tie_sel_old = MxArray::from_int32(&[0, 1], &[1, 2]).unwrap();
-        let tie_scores_old = MxArray::from_float32(&[0.0, 0.0], &[1, 2]).unwrap();
-        let tie_scores_new = MxArray::from_float32(&[0.0], &[1, 1]).unwrap();
-        let tie_valid_new = MxArray::from_int32(&[1], &[1, 1])
-            .unwrap()
-            .not_equal(&zero)
-            .unwrap();
-        let tie_b0 = 0x0000_000Fu32;
-        let tie_init = MxArray::from_uint32(&[0x8000_0000 | tie_b0], &[1]).unwrap();
-        let tie_bm0 = MxArray::from_uint32(&[tie_b0], &[1]).unwrap();
-
-        let (sel_native, anc_native) = merge_sparse_tree_topk(
-            &tie_sel_old,
-            &tie_scores_old,
-            &tie_scores_new,
-            &tie_valid_new,
-            &tie_init,
-            std::slice::from_ref(&tie_bm0),
-            1,
-            2,
-            false,
-        )
-        .unwrap();
-        assert_eq!(sel_native.to_int32().unwrap().as_ref(), &[0, 1]);
-        assert_eq!(anc_native.to_uint32().unwrap().as_ref(), &[0x8000_0000]);
-
-        let (sel_fallback, anc_fallback) = merge_sparse_tree_topk(
-            &tie_sel_old,
-            &tie_scores_old,
-            &tie_scores_new,
-            &tie_valid_new,
-            &tie_init,
-            std::slice::from_ref(&tie_bm0),
-            1,
-            2,
-            true,
-        )
-        .unwrap();
-        // Kept old block 1 + kept new block 2 (`tie_b0`) == MLX `argpartition` `[1, 2]`!
-        assert_eq!(sel_fallback.to_int32().unwrap().as_ref(), &[-1, 1]);
-        assert_eq!(
-            anc_fallback.to_uint32().unwrap().as_ref(),
-            &[0x8000_0000 | tie_b0]
-        );
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod deferred_tree_commit_tests {
-    use super::*;
-    use crate::engine::backend::PagedBackend;
-    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
-    use std::path::Path;
-
-    fn fixture_decoder() -> Decoder {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4-exp/bf16/paged");
-        let raw_cfg: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(path.join("config.json")).unwrap())
-                .unwrap();
-        let cfg = crate::models::qwen4_exp::config::Config::parse(&raw_cfg).unwrap();
-        let mut store =
-            crate::models::qwen4_exp::weights::Store::open_fixture(&path, None).unwrap();
-        store.finish_fixture_load().unwrap();
-        let mut decoder = Decoder::new(cfg.clone(), store).unwrap();
-        decoder.paged = Some(paged::create_fixture(&cfg).unwrap());
-        decoder
-    }
-
-    fn test_tokenizer() -> Arc<crate::tokenizer::Qwen3Tokenizer> {
-        static TOKENIZER: std::sync::OnceLock<Arc<crate::tokenizer::Qwen3Tokenizer>> =
-            std::sync::OnceLock::new();
-        Arc::clone(TOKENIZER.get_or_init(|| {
-            let dir = std::env::temp_dir().join(format!(
-                "mlx-qwen4-tree-metal-tok-{}",
-                uuid::Uuid::new_v4()
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            let tokenizer_path = dir.join("tokenizer.json");
-            std::fs::write(dir.join("tokenizer_config.json"), r#"{"chat_template":"a"}"#).unwrap();
-            std::fs::write(
-                &tokenizer_path,
-                r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"a":0,"b":1,"<unk>":2},"unk_token":"<unk>"}}"#,
-            )
-            .unwrap();
-            let tok = Arc::new(
-                crate::tokenizer::Qwen3Tokenizer::load_from_file_sync(
-                    tokenizer_path.to_str().unwrap(),
-                )
-                .unwrap(),
-            );
-            let _ = std::fs::remove_dir_all(&dir);
-            tok
-        }))
-    }
-
-    fn fixture_inner() -> Inner {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4-exp/bf16/paged");
-        let raw_cfg: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(path.join("config.json")).unwrap())
-                .unwrap();
-        let cfg = crate::models::qwen4_exp::config::Config::parse(&raw_cfg).unwrap();
-        let mut store =
-            crate::models::qwen4_exp::weights::Store::open_fixture(&path, None).unwrap();
-        store.finish_fixture_load().unwrap();
-        let vision = crate::models::qwen4_exp::media::Vision::metadata(
-            &serde_json::Value::Null,
-            &store,
-            &cfg,
-        )
-        .unwrap();
-        let mut decoder = Decoder::new(cfg.clone(), store).unwrap();
-        decoder.paged = Some(paged::create_fixture(&cfg).unwrap());
-        Inner {
-            decoder,
-            tokenizer: test_tokenizer(),
-            defaults: Default::default(),
-            saved_history: crate::models::qwen4_exp::SavedHistory::default(),
-            rows: Default::default(),
-            row_access_seq: 0,
-            row_last_used: Default::default(),
-            evicted_barrier_seqs: Vec::new(),
-            in_chat_barrier: false,
-            pending_turn_salt: std::cell::Cell::new(None),
-            active_seq: None,
-            mtp: Default::default(),
-            has_mtp: false,
-            vision,
-            media_prefill: None,
-            media_specs: Default::default(),
-            exclusive_draft_armed: false,
-            _pool_guard: None,
-            memory_plan: crate::engine::memory_plan::MemoryPlan::with_dynamic(
-                crate::models::qwen4_exp::memory::WORKING_BYTES,
-            ),
-            max_context: None,
-            open_turns: Default::default(),
-            exclusive_turn: false,
-            wired: None,
-            prefix_states: crate::models::qwen4_exp::prefix_state::States::new(Vec::new()),
-            prefill_runs: Default::default(),
-            disk: None,
-            telemetry: Arc::new(crate::models::qwen4_exp::prefix_disk::Telemetry::default()),
-            draft: None,
-        }
-    }
-
-    fn arm_synthetic_deferred_tree_commit(decoder: &mut Decoder) -> MxArray {
-        arm_synthetic_deferred_tree_commit_for(decoder, 1)
-    }
-
-    fn arm_synthetic_deferred_tree_commit_for(decoder: &mut Decoder, seq: SeqId) -> MxArray {
-        let a = MxArray::ones(&[2, 8], Some(DType::BFloat16)).unwrap();
-        let b = MxArray::ones(&[2, 8], Some(DType::BFloat16)).unwrap();
-        let lazy = a.add(&b).unwrap();
-        decoder.pending_tree_commit_flush.push(lazy.clone());
-        decoder.has_deferred_tree_commit_pool_writes = true;
-        decoder.pending_tree_commit_seq = Some(seq);
-        assert!(decoder.has_pending_tree_commit());
-        assert_eq!(decoder.pending_tree_commit_owner(), Some(seq));
-        lazy
-    }
-
-    #[test]
-    fn deferred_tree_commit_drains_across_decoder_and_turn_switch_boundaries() {
-        if !crate::accelerator::host_has_metal() {
-            return;
-        }
-        // 1. `take_state` and `step` and `cell` and `verify_lanes` and `reset`
-        //    must all drain `pending_tree_commit_flush` cleanly.
-        let mut decoder = fixture_decoder();
-        decoder.paged.as_mut().unwrap().begin_request(1).unwrap();
-        let lazy = arm_synthetic_deferred_tree_commit(&mut decoder);
-        let state = decoder.take_state();
-        assert!(
-            !decoder.has_pending_tree_commit(),
-            "take_state must drain deferred tree commit"
-        );
-        assert_eq!(
-            lazy.astype(DType::Float32).unwrap().to_float32().unwrap()[0],
-            2.0
-        );
-        decoder.restore_state(state);
-
-        // `step` drains deferred tree commit before running.
-        let _ = arm_synthetic_deferred_tree_commit(&mut decoder);
-        let _ = decoder.step(3).unwrap();
-        assert!(
-            !decoder.has_pending_tree_commit(),
-            "step must drain deferred tree commit"
-        );
-
-        // `cell` drains deferred tree commit before taking snapshot.
-        let _ = arm_synthetic_deferred_tree_commit(&mut decoder);
-        let _ = decoder.cell(32).unwrap();
-        assert!(
-            !decoder.has_pending_tree_commit(),
-            "cell must drain deferred tree commit"
-        );
-
-        // `reset` discards cleanly.
-        let _ = arm_synthetic_deferred_tree_commit(&mut decoder);
-        decoder.reset();
-        assert!(
-            !decoder.has_pending_tree_commit(),
-            "reset must clear deferred tree commit"
-        );
-
-        // 2. `Inner` turn-switch (`activate_paged_seq` to peer seq 2),
-        //    `scheduled_turn_closed`, `finalize_paged_turn`, `release_scheduled_*`,
-        //    and `abort_paged_turn` must drain deferred tree commit cleanly.
-        let mut inner = fixture_inner();
-        inner.scheduled_turn_opened(1);
-        inner.activate_paged_seq(1).unwrap();
-        let lazy_switch = arm_synthetic_deferred_tree_commit(&mut inner.decoder);
-        // Same-seq activate keeps deferred commit intact for solo tree wave fusion.
-        inner.activate_paged_seq(1).unwrap();
-        assert!(
-            inner.decoder.has_pending_tree_commit(),
-            "same-seq activate_paged_seq must preserve deferred tree commit for fusion"
-        );
-        // Switching to seq 2 must drain seq 1's deferred commit before parking!
-        inner.scheduled_turn_opened(2);
-        inner.activate_paged_seq(2).unwrap();
-        assert!(
-            !inner.decoder.has_pending_tree_commit(),
-            "switching to peer sequence must drain deferred tree commit"
-        );
-        assert_eq!(
-            lazy_switch
-                .astype(DType::Float32)
-                .unwrap()
-                .to_float32()
-                .unwrap()[0],
-            2.0
-        );
-
-        // `scheduled_turn_closed` preserves committed deferred writes until
-        // `finalize_paged_turn` flushes or invalidates them cleanly.
-        let lazy_fin = arm_synthetic_deferred_tree_commit_for(&mut inner.decoder, 2);
-        inner.scheduled_turn_closed(2);
-        assert_eq!(
-            inner.decoder.pending_tree_commit_owner(),
-            Some(2),
-            "scheduled_turn_closed must preserve committed deferred tree commit for finalize_paged_turn"
-        );
-        inner.finalize_paged_turn(true, 0);
-        assert!(
-            !inner.decoder.has_pending_tree_commit(),
-            "finalize_paged_turn must drain deferred tree commit"
-        );
-        assert_eq!(
-            lazy_fin
-                .astype(DType::Float32)
-                .unwrap()
-                .to_float32()
-                .unwrap()[0],
-            2.0
-        );
-
-        // `abort_paged_turn` drains/clears cleanly.
-        inner.activate_paged_seq(1).unwrap();
-        let _ = arm_synthetic_deferred_tree_commit(&mut inner.decoder);
-        inner.abort_paged_turn();
-        assert!(
-            !inner.decoder.has_pending_tree_commit(),
-            "abort_paged_turn must clear deferred tree commit"
-        );
-    }
-
-    #[test]
-    fn solo_tree_fallback_and_propose_failure_hook_drain_deferred_tree_commit() {
-        if !crate::accelerator::host_has_metal() {
-            return;
-        }
-        let mut inner = fixture_inner();
-        inner.scheduled_turn_opened(1);
-        inner.activate_paged_seq(1).unwrap();
-        let _ = inner.decoder.step(5).unwrap();
-
-        // 1. Precondition miss (`try_verify_scheduled_solo_tree_metal` -> `Ok(None)`)
-        //    must flush any deferred tree commit before returning `Ok(None)` so
-        //    1D fallback starts clean.
-        let lazy = arm_synthetic_deferred_tree_commit(&mut inner.decoder);
-        let params =
-            crate::engine::params::extract_chat_params(&crate::engine::types::ChatConfig {
-                temperature: Some(0.0),
-                ..Default::default()
-            });
-        let mut rng = rand::rng();
-        let out = inner
-            .try_verify_scheduled_solo_tree_metal(ScheduledSoloTreeVerifyRequest {
-                seq_id: 1,
-                anchor: 5,
-                first_position: 1,
-                token_history: &[5],
-                max_nodes: 8,
-                max_depth: 4,
-                suppressed_open_token: None,
-                stop_tokens: &[],
-                params: &params,
-                rng: &mut rng,
-            })
-            .unwrap();
-        assert!(out.is_none());
-        assert!(
-            !inner.decoder.has_pending_tree_commit(),
-            "solo tree Ok(None) fallback must flush deferred tree commit"
-        );
-        assert_eq!(
-            lazy.astype(DType::Float32).unwrap().to_float32().unwrap()[0],
-            2.0
-        );
-
-        // 2. Fault-injection guard fires once and restores cleanly on drop.
-        {
-            let _guard = fail_solo_tree_propose_once("injected solo tree propose failure");
-            let err = check_fail_solo_tree_propose().unwrap_err();
-            assert!(err.reason.contains("injected solo tree propose failure"));
-            assert!(check_fail_solo_tree_propose().is_ok());
-        }
-
-        // 3. `metal_tree_capable` caches `metal_gdn_weights_f32` while keeping
-        //    dynamic checks (like `self.paged.is_some()`) live.
-        let mut dec = fixture_decoder();
-        dec.metal_gdn_weights_f32 = Some(true);
-        dec.paged = None;
-        assert!(
-            !dec.metal_tree_capable(),
-            "dynamic paged check must stay live even when metal_gdn_weights_f32 is cached"
-        );
-
-        // 4. `check_verify_forward_headroom` throttles waves 1..63 on direct stores.
-        dec.weights.plan.direct = true;
-        dec.verify_headroom_wave = 0;
-        for _ in 0..65 {
-            dec.check_verify_forward_headroom().unwrap();
-        }
-        assert_eq!(dec.verify_headroom_wave, 65);
-
-        // 5. Codex R1 + R8 regression: a failing deferred Metal tree-commit flush
-        //    in `park_row` while switching to healthy peer seq 2 must quarantine
-        //    ONLY outgoing owner seq 1, sync & discard seq 1's failed dirty pool
-        //    writes so nothing leaks into seq 2, and allow healthy peer seq 2 to
-        //    activate, validate, and step cleanly while seq 1 fails closed in
-        //    `validate_verify_row` (preventing zero-draft verification from
-        //    failing healthy peers) and invalidates its warm cache on turn close.
-        let mut inner2 = fixture_inner();
-        inner2.scheduled_turn_opened(1);
-        inner2.scheduled_turn_opened(2);
-        inner2.activate_paged_seq(1).unwrap();
-        let _ = inner2.decoder.step(5).unwrap();
-        let _lazy2 = arm_synthetic_deferred_tree_commit_for(&mut inner2.decoder, 1);
-        inner2.decoder.has_deferred_tree_commit_pool_writes = true;
-        {
-            let _fail_park = crate::array::fail_native_call_at(
-                "qwen4::decoder::park_row",
-                "injected_park_row_flush_fail",
-            );
-            inner2
-                .activate_paged_seq(2)
-                .expect("healthy peer seq 2 must activate cleanly when outgoing seq 1's park_row flush fails");
-        }
-        assert_eq!(
-            inner2.active_seq,
-            Some(2),
-            "active sequence must advance to healthy peer seq 2"
-        );
-        assert!(
-            !inner2.decoder.has_pending_tree_commit(),
-            "failed park_row flush must discard seq 1's dirty deferred writes before activating peer"
-        );
-        // Healthy peer seq 2 steps and validates cleanly!
-        let _ = inner2.decoder.step(6).unwrap();
-        inner2
-            .validate_verify_row(&crate::engine::hybrid_scheduler::ScheduledVerifyRow {
-                seq_id: 2,
-                first_position: 1,
-                tokens: vec![6],
-                speculative: false,
-            })
-            .expect("healthy peer seq 2 must pass zero-draft validate_verify_row");
-        // Quarantined seq 1 fails closed per-row in `validate_verify_row` BEFORE
-        // entering a shared verification wave!
-        let val_err = inner2
-            .validate_verify_row(&crate::engine::hybrid_scheduler::ScheduledVerifyRow {
-                seq_id: 1,
-                first_position: 1,
-                tokens: vec![5],
-                speculative: false,
-            })
-            .expect_err("quarantined seq 1 must fail closed per-row in validate_verify_row");
-        assert!(val_err.reason.contains("injected_park_row_flush_fail"));
-        // Finalizing seq 1 clears its quarantine and releases its paged request.
-        inner2.activate_paged_seq(1).unwrap();
-        inner2.scheduled_turn_closed(1);
-        inner2.finalize_paged_turn(true, 0);
-        assert!(inner2.decoder.check_tree_commit_failed(1).is_ok());
-        assert!(
-            inner2
-                .decoder
-                .paged
-                .as_ref()
-                .unwrap()
-                .block_table_for(1)
-                .is_none(),
-            "failed park_row owner seq 1 must release its paged request on turn close"
-        );
-
-        // 6. Codex R2 regression #1: normal `scheduled_turn_closed(1)` followed by
-        //    `finalize_paged_turn(true, 0)` where flushing seq 1's deferred commit
-        //    fails MUST invalidate seq 1's warm cache (paged block table released,
-        //    decoder history & saved history cleared) rather than retaining stale
-        //    KV/index state for reuse.
-        let mut inner3 = fixture_inner();
-        inner3.scheduled_turn_opened(1);
-        inner3.activate_paged_seq(1).unwrap();
-        let _ = inner3.decoder.step(5).unwrap();
-        let _ = arm_synthetic_deferred_tree_commit_for(&mut inner3.decoder, 1);
-        inner3.scheduled_turn_closed(1);
-        // `scheduled_turn_closed` must NOT swallow or discard a committed deferred
-        // commit; it remains pending until `finalize_paged_turn` flushes or invalidates it.
-        assert_eq!(
-            inner3.decoder.pending_tree_commit_owner(),
-            Some(1),
-            "scheduled_turn_closed must leave committed deferred writes to finalize_paged_turn"
-        );
-        {
-            let _fail_fin = crate::array::fail_native_call_at(
-                "qwen4::decoder::finalize_paged_turn",
-                "injected_finalize_flush_fail",
-            );
-            inner3.finalize_paged_turn(true, 0);
-        }
-        assert!(
-            !inner3.decoder.has_pending_tree_commit(),
-            "failed finalize_paged_turn must clear pending deferred commit"
-        );
-        assert!(
-            inner3.decoder.history.is_empty(),
-            "failed finalize_paged_turn must reset decoder history so warm cache is never reused"
-        );
-        assert!(
-            inner3
-                .decoder
-                .paged
-                .as_ref()
-                .unwrap()
-                .block_table_for(1)
-                .is_none(),
-            "failed finalize_paged_turn must release seq 1's paged request"
-        );
-
-        // 6b. Codex R4 regression: even when `eval_arrays_with_context` succeeds
-        //     (simulating Metal's completion handler signaling the event before
-        //     `array::wait()` ran), a Metal stream error caught by
-        //     `synchronize_gpu_streams_checked` MUST still invalidate warm reuse.
-        let mut inner3b = fixture_inner();
-        inner3b.scheduled_turn_opened(1);
-        inner3b.activate_paged_seq(1).unwrap();
-        let _ = inner3b.decoder.step(5).unwrap();
-        let _ = arm_synthetic_deferred_tree_commit_for(&mut inner3b.decoder, 1);
-        inner3b.scheduled_turn_closed(1);
-        {
-            let _fail_sync = crate::array::fail_native_call_at(
-                "qwen4::decoder::finalize_paged_turn::sync",
-                "injected_metal_stream_error_post_eval",
-            );
-            inner3b.finalize_paged_turn(true, 0);
-        }
-        assert!(
-            !inner3b.decoder.has_pending_tree_commit(),
-            "failed post-eval stream sync in finalize_paged_turn must clear pending commit"
-        );
-        assert!(
-            inner3b.decoder.history.is_empty(),
-            "failed post-eval stream sync in finalize_paged_turn must invalidate warm cache"
-        );
-        assert!(
-            inner3b
-                .decoder
-                .paged
-                .as_ref()
-                .unwrap()
-                .block_table_for(1)
-                .is_none(),
-            "failed post-eval stream sync in finalize_paged_turn must release paged request"
-        );
-
-        // 7. Codex R2 + R5 + R6 regression:
-        //    (a) Evicting parked peer seq 2 via `release_scheduled_recurrent_for(2)`
-        //        MUST NOT touch active seq 1's deferred commit.
-        //    (b) Injecting a Metal execution failure AFTER submission during
-        //        `preempt_scheduled_cache(2)` (`::sync`) MUST catch the error BEFORE
-        //        `drain_paged_writes_before_release` can swallow it via unchecked
-        //        `Stream::synchronize()`, latch the failure on owner seq 1, AND STILL
-        //        release healthy victim seq 2's block table immediately so preemption
-        //        under memory pressure never strands victim pages.
-        //    (c) Even with the one-shot fault guard dropped, owner seq 1 must fail
-        //        closed on further steps and invalidate its warm cache in
-        //        `finalize_paged_turn(true, 0)`.
-        let mut inner4 = fixture_inner();
-        inner4.scheduled_turn_opened(2);
-        inner4.activate_paged_seq(2).unwrap();
-        let _ = inner4.decoder.step(4).unwrap();
-        inner4.scheduled_turn_opened(1);
-        inner4.activate_paged_seq(1).unwrap();
-        let _ = inner4.decoder.step(5).unwrap();
-        let _lazy4 = arm_synthetic_deferred_tree_commit_for(&mut inner4.decoder, 1);
-        inner4.release_scheduled_recurrent_for(2);
-        assert_eq!(
-            inner4.decoder.pending_tree_commit_owner(),
-            Some(1),
-            "evicting parked peer seq 2 must preserve active seq 1's deferred commit"
-        );
-        {
-            let _fail_preempt_sync = crate::array::fail_native_call_at(
-                "qwen4::decoder::preempt_cache::sync",
-                "injected_metal_exec_fail_peer_preempt",
-            );
-            inner4
-                .preempt_scheduled_cache(
-                    2,
-                    0,
-                    crate::engine::scheduler::PreemptionMode::Recompute,
-                )
-                .expect(
-                    "preempting healthy victim seq 2 must succeed even if active seq 1's commit fails",
-                );
-        }
-        assert!(
-            inner4
-                .decoder
-                .paged
-                .as_ref()
-                .unwrap()
-                .block_table_for(2)
-                .is_none(),
-            "victim seq 2's paged block table must be released immediately on preemption"
-        );
-        assert!(
-            !inner4.decoder.has_pending_tree_commit(),
-            "failed owner buffers must be synced and discarded so peers are not blocked"
-        );
-        assert!(
-            inner4.decoder.check_tree_commit_failed(1).is_err(),
-            "failed owner commit during peer preemption must quarantine seq 1"
-        );
-        // Codex R7 regression: healthy peer seq 3 in a mixed `propose_draft_batch`
-        // alongside quarantined seq 1 MUST succeed while ONLY seq 1 gets its
-        // quarantined error!
-        inner4.scheduled_turn_opened(3);
-        inner4.activate_paged_seq(3).unwrap();
-        let _ = inner4.decoder.step(7).unwrap();
-        let mut rng_batch_1 = rand::rng();
-        let mut rng_batch_2 = rand::rng();
-        let mut batch_reqs = [
-            crate::engine::hybrid_scheduler::ScheduledProposalRequest {
-                seq_id: 3,
-                anchor: 7,
-                max_drafts: 4,
-                params: &params,
-                rng: &mut rng_batch_1,
-                confidence: false,
-            },
-            crate::engine::hybrid_scheduler::ScheduledProposalRequest {
-                seq_id: 1,
-                anchor: 5,
-                max_drafts: 4,
-                params: &params,
-                rng: &mut rng_batch_2,
-                confidence: false,
-            },
-        ];
-        let batch_out = inner4.propose_draft_batch(&mut batch_reqs);
-        // `fixture_inner()` has no draft/MTP head attached, so healthy seq 3
-        // proceeds past deferred-commit checks into `propose_mtp` (never seeing
-        // seq 1's quarantined error) and continues decoding normally, while
-        // quarantined seq 1 fails closed with its exact commit error.
-        if let Err(ref err) = batch_out[0] {
-            assert!(
-                !err.reason.contains("injected_metal_exec_fail_peer_preempt"),
-                "healthy peer seq 3 must not inherit seq 1's quarantined error: {}",
-                err.reason
-            );
-        }
-        let _ = inner4
-            .decoder
-            .step(8)
-            .expect("healthy peer seq 3 must continue decoding while seq 1 is quarantined");
-        assert!(
-            batch_out[1]
-                .as_ref()
-                .map(|_| ())
-                .unwrap_err()
-                .reason
-                .contains("injected_metal_exec_fail_peer_preempt"),
-            "quarantined seq 1 must fail closed in mixed propose_draft_batch"
-        );
-        // Re-activating seq 1 and stepping fails closed; finalizing seq 1
-        // invalidates its warm cache and releases its block table!
-        inner4.activate_paged_seq(1).unwrap();
-        let step_err = inner4
-            .decoder
-            .step(6)
-            .map(|_| ())
-            .expect_err("seq 1 must fail closed after quarantined deferred commit sync error");
-        assert!(
-            step_err
-                .reason
-                .contains("injected_metal_exec_fail_peer_preempt")
-        );
-        inner4.scheduled_turn_closed(1);
-        inner4.finalize_paged_turn(true, 0);
-        assert!(
-            inner4.decoder.check_tree_commit_failed(1).is_ok(),
-            "finalize_paged_turn must clear seq 1's quarantine after invalidating its cache"
-        );
-        assert!(
-            inner4.decoder.history.is_empty(),
-            "seq 1 must not retain warm decoder history after latched peer-preempt sync failure"
-        );
-        assert!(
-            inner4
-                .decoder
-                .paged
-                .as_ref()
-                .unwrap()
-                .block_table_for(1)
-                .is_none(),
-            "seq 1 must release its paged request after latched peer-preempt sync failure"
-        );
-
-        // 8. Codex R6 regression: if the paged KV adapter's `gpu_sync_faulted`
-        //    latch was tripped while a deferred tree commit had pending pool
-        //    writes (e.g. by a background SSD writeback or pool resize), turn
-        //    close MUST still treat the deferred commit as failed and invalidate
-        //    warm cache reuse.
-        let mut inner5 = fixture_inner();
-        inner5.scheduled_turn_opened(1);
-        inner5.activate_paged_seq(1).unwrap();
-        let _ = inner5.decoder.step(5).unwrap();
-        let _ = arm_synthetic_deferred_tree_commit_for(&mut inner5.decoder, 1);
-        inner5.decoder.has_deferred_tree_commit_pool_writes = true;
-        inner5
-            .decoder
-            .paged
-            .as_mut()
-            .unwrap()
-            .mark_gpu_sync_faulted();
-        inner5.scheduled_turn_closed(1);
-        inner5.finalize_paged_turn(true, 0);
-        assert!(
-            !inner5.decoder.has_pending_tree_commit(),
-            "gpu_sync_faulted deferred commit must be cleared on finalize_paged_turn"
-        );
-        assert!(
-            inner5.decoder.history.is_empty(),
-            "gpu_sync_faulted deferred commit must invalidate warm decoder history"
-        );
-        assert!(
-            inner5
-                .decoder
-                .paged
-                .as_ref()
-                .unwrap()
-                .block_table_for(1)
-                .is_none(),
-            "gpu_sync_faulted deferred commit must release paged request"
-        );
-    }
 }

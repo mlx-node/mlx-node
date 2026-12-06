@@ -153,7 +153,7 @@ impl QwenImageProcessor {
     /// Plan both `[grid_t, grid_h, grid_w]` and merged language-token counts
     /// for each encoded image from image headers alone (no pixel decoding, no
     /// resizing, no MLX array allocation).
-    pub(crate) fn plan_grids_and_token_counts(
+    pub fn plan_grids_and_token_counts(
         &self,
         images: &[&[u8]],
         spatial_merge_size: i32,

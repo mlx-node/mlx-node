@@ -39,7 +39,7 @@ pub(crate) const REASONING_CLOSE_TAG_DEFAULT: &str = "</think>";
 /// Implementations capture every turn-constant — including the embedding
 /// weight (it never changes within a turn, so it moves into the impl at
 /// [`ChatBackend::begin_decode`] time).
-pub(crate) trait DecodeStep {
+pub trait DecodeStep {
     /// Single-token forward pass. `input_ids` is the `[1, 1]` token the
     /// loop reshaped from the previous sample. Returns `(logits,
     /// needs_squeeze)` — `needs_squeeze == true` when the logits still
@@ -227,7 +227,7 @@ pub(crate) trait DecodeStep {
 /// Streaming-chunk sink driven by the generic decode loop.
 ///
 /// The only production sink is the per-request bounded model-thread mailbox.
-pub(crate) trait ChunkSink {
+pub trait ChunkSink {
     fn send(&self, chunk: Result<ChatStreamChunk>);
 
     /// The request's progress, when the consumer reads one.
@@ -297,7 +297,7 @@ impl ChunkSink for crate::model_thread::StreamTx<ChatStreamChunk> {
 /// pending reasoning) see suppressed-and-empty texts too. The default
 /// emitter ([`DefaultStreamEmitter`]) emits the raw per-token ChatML
 /// stream.
-pub(crate) trait StreamEmitter {
+pub trait StreamEmitter {
     /// Token-aware entry point. The default preserves the historical text-only
     /// emitter contract; protocol parsers that require special-token
     /// provenance override this method.
@@ -354,7 +354,7 @@ pub(crate) trait StreamEmitter {
 /// before another forward is scheduled. Keeping it separate from
 /// [`StreamEmitter`] ensures synchronous turns stop and persist the same token
 /// prefix as streaming turns, while speculative loops can clamp before commit.
-pub(crate) trait TurnTokenObserver {
+pub trait TurnTokenObserver {
     /// Observe one committed token. Return `true` when it terminates the turn.
     fn observe_token_id(&mut self, token_id: u32) -> bool;
 
@@ -504,7 +504,7 @@ impl StreamEmitter for ProgressEmitter {
 /// ([`crate::engine::finalize::finalize_chat_result`]) consumes. A
 /// family override owns the raw-text decode entirely — including the
 /// `skip_special_tokens` flag.
-pub(crate) struct FinalizeArgs<'a> {
+pub struct FinalizeArgs<'a> {
     pub tokenizer: &'a Qwen3Tokenizer,
     pub generated_tokens: &'a [u32],
     pub finish_reason: String,
@@ -534,7 +534,7 @@ pub(crate) struct FinalizeArgs<'a> {
 /// threads by value into [`WholeTurnArgs`] and the per-family
 /// whole-turn cores without clone churn.
 #[derive(Clone, Copy)]
-pub(crate) struct ThinkingSetup {
+pub struct ThinkingSetup {
     /// Whether the turn starts inside a `<think>` block. Qwen3.5: the
     /// template injects `<think>\n` unless `resolve_enable_thinking`
     /// returns `Some(false)`. LFM2: always `true` — its template ignores
@@ -553,7 +553,7 @@ pub(crate) struct ThinkingSetup {
 /// Per-turn reasoning-close resolution from
 /// [`ChatBackend::think_end_for_turn`].
 #[derive(Clone)]
-pub(crate) struct ThinkEndResolution {
+pub struct ThinkEndResolution {
     /// Primary close token id: the last of `thinking_end`, and the one the
     /// default finalization path's boundary check uses.
     pub think_end_id: Option<u32>,
@@ -610,7 +610,7 @@ impl ThinkEndResolution {
 ///
 /// In every case the post-turn invariant is
 /// `cached_token_history.len() == physical_cache_len`.
-pub(crate) struct SaveStateArgs<'a> {
+pub struct SaveStateArgs<'a> {
     pub reuse_cache: bool,
     /// Selects the delta (`save_cache_state_after_delta`) vs fresh-prefill
     /// (`save_cache_state_direct`) persistence semantics.
@@ -637,7 +637,7 @@ pub(crate) struct SaveStateArgs<'a> {
 /// rope deltas, GDN prefix checkpoints. Every other family treats both
 /// scopes identically; their impls may ignore the parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ResetScope {
+pub enum ResetScope {
     /// `verify_cache_prefix` returned 0 (miss) or exact-match on a fresh
     /// turn — the session core resets before re-prefilling the full
     /// prompt. The qwen3_5 miss reset rebuilds the layer-cache vec; the
@@ -649,7 +649,7 @@ pub(crate) enum ResetScope {
 }
 
 /// Turn-constant inputs for [`ChatBackend::begin_decode`].
-pub(crate) struct TurnSetup<'a> {
+pub struct TurnSetup<'a> {
     /// The turn's resolved [`ChatParams`].
     pub params: &'a ChatParams,
     /// Delta-continuation flag (this turn appended a text delta on top of
@@ -668,7 +668,7 @@ pub(crate) struct TurnSetup<'a> {
 /// input plan's `cached_prefix_len`, because a family (gemma4) may zero
 /// the plan's cached_len mid-prepare. qwen3 is the trivial case but the
 /// contract holds for every family.
-pub(crate) trait PagedPrefix {
+pub trait PagedPrefix {
     /// Effective cached-prefix length (block-granular). The fresh suffix
     /// the engine prefills is `tokens[effective_cached_prefix_len..]`.
     fn effective_cached_prefix_len(&self) -> usize;
@@ -702,7 +702,7 @@ pub(crate) trait PagedPrefix {
 ///     [`TurnOutput::Complete`]; `Streamed` here is rejected by the
 ///     sync entry wrappers ("returned TurnOutput::Streamed on the sync
 ///     (sink-less) path").
-pub(crate) enum TurnOutput {
+pub enum TurnOutput {
     /// Turn completed; result for the sync caller. Boxed — `ChatResult`
     /// is large relative to the unit `Streamed` variant
     /// (`clippy::large_enum_variant`). MUST NOT be returned when
@@ -718,7 +718,7 @@ pub(crate) enum TurnOutput {
 /// Inputs to the specialized whole-turn executors.
 ///
 /// Do not add fields no real call site needs.
-pub(crate) struct WholeTurnArgs<'a> {
+pub struct WholeTurnArgs<'a> {
     /// Full prompt token ids for this turn.
     pub tokens: &'a [u32],
     pub tokenizer: &'a Arc<Qwen3Tokenizer>,
@@ -787,7 +787,7 @@ pub(crate) struct WholeTurnArgs<'a> {
 /// (The per-step `DecodeStep` seam — `forward`/`eval_step` required,
 /// `trace_offset`/`trace_name`/`profiler_relabel`/`end_decode`
 /// defaulted — is documented on that trait.)
-pub(crate) trait ChatBackend {
+pub trait ChatBackend {
     /// Cloned tokenizer handle, or the family's "Tokenizer not loaded"
     /// error.
     fn tokenizer(&self) -> Result<Arc<Qwen3Tokenizer>>;
@@ -1456,7 +1456,7 @@ pub(crate) fn render_jinja_counted(
     Ok((tokens, Vec::new(), parts))
 }
 
-pub(crate) struct PagedSpeculativeArgs<'a, 'b, 'c> {
+pub struct PagedSpeculativeArgs<'a, 'b, 'c> {
     /// First generated token, already sampled from the prefill logits.
     pub y: MxArray,
     /// Prompt length, so the family can compare its own post-decode frontier
@@ -1477,7 +1477,7 @@ pub(crate) struct PagedSpeculativeArgs<'a, 'b, 'c> {
     pub streaming: Option<crate::engine::decode::StreamingCtx<'b, 'c>>,
 }
 
-pub(crate) trait PagedBackend: ChatBackend {
+pub trait PagedBackend: ChatBackend {
     /// Per-step paged decode stepper. Borrows `&mut self` for the whole
     /// decode loop (the analog of [`ChatBackend::Decode`]). Pure-eager
     /// families (qwen3) carry only borrowed refs.
@@ -2044,7 +2044,7 @@ pub(crate) trait DsparkBackend: ChatBackend {
 
 /// The selector rows a device draw used, one per proposal: candidate ids
 /// `[L, K]` i32 and their probabilities `[L, K]` f32.
-pub(crate) struct DeviceSparseRows {
+pub struct DeviceSparseRows {
     pub ids: MxArray,
     pub probs: MxArray,
     pub vocab_size: usize,
@@ -2058,7 +2058,7 @@ impl DeviceSparseRows {
     }
 
     /// Host rows; forces the draft.
-    pub(crate) fn host(self) -> Result<Vec<crate::sampling::SparseDistribution>> {
+    pub fn host(self) -> Result<Vec<crate::sampling::SparseDistribution>> {
         let rows = usize::try_from(self.ids.shape_at(0)?)
             .map_err(|_| Error::from_reason("device sparse rows: bad row count"))?;
         let width = usize::try_from(self.ids.shape_at(1)?)
@@ -2079,7 +2079,7 @@ impl DeviceSparseRows {
 }
 
 /// One cycle's drafted block from [`DsparkStepper::propose`].
-pub(crate) struct DsparkProposal {
+pub struct DsparkProposal {
     /// `L <= max_len` proposed token ids. The stepper may return FEWER than
     /// asked (confidence truncation) but never more — the engine hard-errors
     /// on an over-long block (it would overrun the near-tail budget cap's
@@ -2226,7 +2226,7 @@ impl DsparkProposal {
 
 /// Output of [`DsparkStepper::verify`] — ONE batched target forward over
 /// `[anchor, d_0..d_{L-1}]`.
-pub(crate) struct DsparkVerifyOutput {
+pub struct DsparkVerifyOutput {
     /// Target logits `[1, 1+L, vocab]`: row `i` is the target's next-token
     /// distribution AFTER `verify_ids[i]`.
     pub logits: MxArray,
@@ -2234,7 +2234,7 @@ pub(crate) struct DsparkVerifyOutput {
 
 /// Output of [`DsparkStepper::verify_tree_greedy`] — speculative tree proposal,
 /// single-pass tree verification, and greedy walk along the accepted branch.
-pub(crate) struct DsparkTreeGreedyResult {
+pub struct DsparkTreeGreedyResult {
     /// Greedy verified tokens emitted in order along the accepted tree walk
     /// (`len >= 1`). `emitted_tokens[..len - 1]` are accepted speculative
     /// tokens; `emitted_tokens[len - 1]` is the bonus next-anchor token.
@@ -2274,7 +2274,7 @@ pub(crate) struct DsparkTreeGreedyResult {
 /// `keep`/`total_written` bookkeeping — so the draft model's conditioning
 /// stays a stepper-private concern and the trait stays model-agnostic.
 /// Production implementation: `Gemma4DsparkStepper`.
-pub(crate) trait DsparkStepper {
+pub trait DsparkStepper {
     /// Enable confidence only when the engine will consume it this turn.
     fn set_adaptive_verification(&mut self, _enabled: bool) {}
 

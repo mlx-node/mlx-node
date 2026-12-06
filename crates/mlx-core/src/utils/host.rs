@@ -1,5 +1,5 @@
 #[cfg(target_os = "macos")]
-pub(crate) fn physical_memory() -> Option<u64> {
+pub fn physical_memory() -> Option<u64> {
     let mut bytes = 0u64;
     let mut size = std::mem::size_of_val(&bytes);
     // SAFETY: `hw.memsize` is a u64 and `size` holds its byte length.
@@ -31,13 +31,13 @@ fn raw_physical_memory() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn physical_memory() -> Option<u64> {
+pub fn physical_memory() -> Option<u64> {
     let raw = raw_physical_memory()?;
     Some(read_linux_cgroup_v2_memory().map_or(raw, |cg| raw.min(cg.limit)))
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn physical_memory() -> Option<u64> {
+pub fn physical_memory() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut status = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
@@ -49,7 +49,7 @@ pub(crate) fn physical_memory() -> Option<u64> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-pub(crate) fn physical_memory() -> Option<u64> {
+pub fn physical_memory() -> Option<u64> {
     None
 }
 

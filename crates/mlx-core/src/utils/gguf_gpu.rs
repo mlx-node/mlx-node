@@ -291,7 +291,7 @@ impl CudaDeviceBudget {
 
 /// GGUF types with a GPU repack kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GpuRepackKind {
+pub enum GpuRepackKind {
     Q4K,
     Q5K,
     Q6K,
@@ -343,7 +343,7 @@ impl GpuRepackKind {
 
 /// Metal (`paged_attn.metallib`) or CUDA (`gguf_repack.cu.inc`) GPU repack
 /// is available on this host.
-pub(crate) fn gpu_repack_available() -> bool {
+pub fn gpu_repack_available() -> bool {
     // SAFETY: nullary predicates that catch internally.
     unsafe {
         (mlx_sys::mlx_metal_is_available() || mlx_sys::mlx_cuda_is_available())

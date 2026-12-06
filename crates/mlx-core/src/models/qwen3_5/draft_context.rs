@@ -28,7 +28,7 @@ thread_local! {
 /// at slot p % slots: all slots' codes (`width / 2` bytes each, low nibble
 /// first), then each slot's per-group fp16 `(scale, minimum)` (Splash
 /// `draft_context_window_bytes`).
-pub(crate) struct DraftContextWindow {
+pub struct DraftContextWindow {
     buffer: MxArray,
     width: u32,
     slots: u32,
@@ -44,7 +44,7 @@ impl DraftContextWindow {
     }
 
     /// An empty window at row 0.
-    pub(crate) fn new(width: u32, slots: u32) -> Result<Self> {
+    pub fn new(width: u32, slots: u32) -> Result<Self> {
         if width == 0 || !width.is_multiple_of(DRAFT_CONTEXT_GROUP) || slots == 0 {
             return Err(Error::from_reason(format!(
                 "a draft context window holds whole {DRAFT_CONTEXT_GROUP}-value groups in at least one slot (width {width}, slots {slots})"

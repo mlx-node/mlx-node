@@ -8,45 +8,45 @@ use std::sync::{
 };
 
 mod attention_window;
-mod batch;
-mod common;
+pub mod batch;
+pub mod common;
 mod cuda_deferred;
 mod cuda_verify;
-mod device_routes;
-mod draft_cycle;
+pub mod device_routes;
+pub mod draft_cycle;
 mod draft_view;
 mod draft_window;
-mod hidden_taps;
-mod hyper;
-mod lanes;
-mod ple;
-mod prefill;
+pub mod hidden_taps;
+pub mod hyper;
+pub mod lanes;
+pub mod ple;
+pub mod prefill;
 mod qsa_batch;
 mod scheduled_batch;
 
-#[cfg(test)]
-pub(super) use common::trip_cancel_after_checks;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use common::trip_cancel_after_checks;
 use common::{AttentionProjections, GdnProjections};
 pub(super) use cuda_deferred::{
     CudaPendingGdn, DeferredVerifyTicket, TreeVerifyTicket, VerifyAttnLayerTape,
     VerifyGdnLayerTape, VerifyPleLayerTape,
 };
-pub(super) use device_routes::RouteGuard;
+pub use device_routes::RouteGuard;
 use device_routes::{DecodeHead, DeviceRouteMode};
-#[cfg(test)]
-pub(super) use draft_cycle::{
+#[cfg(any(test, feature = "test-hooks"))]
+pub use draft_cycle::{
     ChosenRows, DraftRecord, DraftStepper, cuda_tree_capable, draft_turn, fail_follow_batch_once,
     follow_history, next_verify_rows,
 };
-pub(super) use draft_cycle::{DRAFT_VERIFY_ROWS, DraftSlot, load_draft};
+pub use draft_cycle::{DRAFT_VERIFY_ROWS, DraftSlot, load_draft};
 pub(super) use draft_view::{draft_target_shape_of, tapped_rows, tapped_tree_rows};
-#[cfg(test)]
-pub(super) use hidden_taps::stream_means;
-pub(super) use hidden_taps::{TappedRows, draft_reads_next_mix};
-#[cfg(test)]
-pub(super) use lanes::fail_lane_start_after_record;
-pub(super) use lanes::{LANE_ROWS, Lane, VERIFY_LANE_MAX_TOTAL_ROWS, VerifyLane};
-pub(super) use prefill::GroupLimit;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use hidden_taps::stream_means;
+pub use hidden_taps::{TappedRows, draft_reads_next_mix};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use lanes::fail_lane_start_after_record;
+pub use lanes::{LANE_ROWS, Lane, VERIFY_LANE_MAX_TOTAL_ROWS, VerifyLane};
+pub use prefill::GroupLimit;
 #[allow(unused_imports)]
 pub(super) use prefill::{GroupPass, ResumablePrefill, ResumablePrefillOutcome};
 unsafe extern "C" {
@@ -59,7 +59,7 @@ unsafe extern "C" {
     ) -> *mut mlx_sys::mlx_array;
 }
 
-pub(in crate::models::qwen4_exp) fn lm_head_q6k_argmax(
+pub fn lm_head_q6k_argmax(
     x: &MxArray,
     w_u32: &MxArray,
     scales_i8: &MxArray,
@@ -81,34 +81,34 @@ pub(in crate::models::qwen4_exp) fn lm_head_q6k_argmax(
         MxArray::from_handle(raw, "Qwen4 lm_head Q6K Tiled64 argmax").map(Some)
     }
 }
-pub(super) use qsa_batch::{
+pub use qsa_batch::{
     GdnVerifyTape, MetalPendingGdn, PleVerifyTape, QsaVerifyTape, VerifyLaneTicket,
     gdn_verify_batch_config_eligible,
 };
 use qsa_batch::{WaveGdnLayout, WaveQsaLayout};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static TEST_PREFIX_STATE_FP32: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
-pub(super) struct PrefixStateFp32Guard(Option<bool>);
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct PrefixStateFp32Guard(Option<bool>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl Drop for PrefixStateFp32Guard {
     fn drop(&mut self) {
         TEST_PREFIX_STATE_FP32.with(|flag| flag.set(self.0));
     }
 }
 
-#[cfg(test)]
-pub(super) fn scoped_prefix_state_fp32(enabled: bool) -> PrefixStateFp32Guard {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn scoped_prefix_state_fp32(enabled: bool) -> PrefixStateFp32Guard {
     PrefixStateFp32Guard(TEST_PREFIX_STATE_FP32.with(|flag| flag.replace(Some(enabled))))
 }
 
-pub(super) fn parse_prefix_state_fp32(value: Option<&str>) -> bool {
+pub fn parse_prefix_state_fp32(value: Option<&str>) -> bool {
     value.is_some_and(|v| {
         let trimmed = v.trim();
         trimmed.eq_ignore_ascii_case("1")
@@ -120,8 +120,8 @@ pub(super) fn parse_prefix_state_fp32(value: Option<&str>) -> bool {
 /// Env opt-out (`MLX_QWEN4_PREFIX_STATE_FP32=1|true|yes`) that keeps cached
 /// prefix-state GDN recurrent matrices in raw FP32 instead of per-32 symmetric
 /// INT8 + BF16 scales (default: `false`, matching Splash 1.7.0+).
-pub(super) fn prefix_state_fp32_enabled() -> bool {
-    #[cfg(test)]
+pub fn prefix_state_fp32_enabled() -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(override_val) = TEST_PREFIX_STATE_FP32.with(std::cell::Cell::get) {
         return override_val;
     }
@@ -130,7 +130,7 @@ pub(super) fn prefix_state_fp32_enabled() -> bool {
 
 /// Slot banks for a window's expert groups: a lease per group, then the
 /// release of that group's output before the slots serve the next group.
-pub(super) trait GroupBanks {
+pub trait GroupBanks {
     fn lease(
         &mut self,
         experts: &[u32],
@@ -171,7 +171,7 @@ pub struct LayerCache {
     /// Complete indexer blocks of a paged sequence: their pooled keys live
     /// in the pool's index plane (Splash `PageStorage::indexOffset`).
     index_blocks: usize,
-    ple_conv: Option<MxArray>,
+    pub ple_conv: Option<MxArray>,
     /// True when Metal write-before-attention (`sparse_qsa_qkv_prep_store`)
     /// already wrote this window's K/V directly into the paged pool.
     paged_kv_prewritten: bool,
@@ -239,18 +239,19 @@ impl LayerCache {
         })
     }
     /// The pooled indexer keys of a draft history.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn draft_index(&self) -> Option<MxArray> {
         self.active_index_keys().ok().flatten()
     }
     /// (rows, K buffer, V buffer) of a draft history.
-    #[cfg(test)]
-    pub(super) fn draft_kv(&self) -> Option<(usize, &MxArray, &MxArray)> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn draft_kv(&self) -> Option<(usize, &MxArray, &MxArray)> {
         Some((self.draft_rows?, self.keys.as_ref()?, self.values.as_ref()?))
     }
     /// (K/V rows, indexer blocks, indexer tail rows).
-    #[cfg(test)]
-    pub(super) fn history_shape(&self) -> (usize, usize, usize) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[allow(clippy::unwrap_used)]
+    pub fn history_shape(&self) -> (usize, usize, usize) {
         let rows = self.draft_rows.or(self.flat_kv_rows).unwrap_or_else(|| {
             self.keys
                 .as_ref()
@@ -262,11 +263,11 @@ impl LayerCache {
             self.index_tail.len(),
         )
     }
-    #[cfg(test)]
-    pub(super) fn gdn_state(&self) -> (Option<&MxArray>, Option<&MxArray>) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn gdn_state(&self) -> (Option<&MxArray>, Option<&MxArray>) {
         (self.conv.as_ref(), self.recurrent.as_ref())
     }
-    pub(super) fn arrays(&self) -> impl Iterator<Item = &MxArray> {
+    pub fn arrays(&self) -> impl Iterator<Item = &MxArray> {
         self.conv
             .iter()
             .chain(self.recurrent.iter())
@@ -278,16 +279,16 @@ impl LayerCache {
     }
 }
 /// A decode route mode a test pins.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RouteMode {
+pub enum RouteMode {
     /// Every decode token reads its routes back on the host, as after a
     /// route miss.
     Host,
 }
 /// How a decode pass over the layers ended. A stop is not an error: an
 /// error resets the whole sequence.
-pub(super) enum LayerPass {
+pub enum LayerPass {
     /// Every layer and the head ran: the token's output.
     Done(MxArray),
     /// The pass stopped before layer `at`: the layers before it advanced
@@ -296,9 +297,9 @@ pub(super) enum LayerPass {
 }
 /// Which route groups a device decode pass reads at a group submit, in
 /// place of the live rule (the groups submitted before this one).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum GroupPoll {
+pub enum GroupPoll {
     /// None: route entries are not submitted with the groups and a miss
     /// waits for the pass end.
     Never,
@@ -328,7 +329,7 @@ pub(in super::super) enum ChunkHiddenCapture {
 
 #[derive(Clone, Default)]
 pub struct DecoderState {
-    caches: Vec<LayerCache>,
+    pub caches: Vec<LayerCache>,
     history: Vec<u32>,
     positions: Vec<[i64; 3]>,
     rope_delta: i64,
@@ -346,7 +347,7 @@ pub struct DecoderState {
     cuda_pending_gdn: Vec<Option<CudaPendingGdn>>,
 }
 impl DecoderState {
-    pub(super) fn media_digests(&self) -> &[super::media::MediaDigest] {
+    pub fn media_digests(&self) -> &[super::media::MediaDigest] {
         &self.media_digests
     }
     pub(super) fn has_media(&self) -> bool {
@@ -355,7 +356,7 @@ impl DecoderState {
     pub(super) fn last_chunk_hidden(&self) -> &[MxArray] {
         &self.last_chunk_hidden
     }
-    pub(super) fn arrays(&self) -> impl Iterator<Item = &MxArray> {
+    pub fn arrays(&self) -> impl Iterator<Item = &MxArray> {
         self.caches
             .iter()
             .flat_map(LayerCache::arrays)
@@ -373,15 +374,15 @@ impl DecoderState {
                     .flat_map(CudaPendingGdn::arrays),
             )
     }
-    pub(super) fn history(&self) -> &[u32] {
+    pub fn history(&self) -> &[u32] {
         &self.history
     }
-    #[cfg(test)]
-    pub(super) fn caches(&self) -> &[LayerCache] {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn caches(&self) -> &[LayerCache] {
         &self.caches
     }
-    #[cfg(test)]
-    pub(super) fn set_cancelled(&mut self, cancelled: Option<Arc<AtomicBool>>) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_cancelled(&mut self, cancelled: Option<Arc<AtomicBool>>) {
         self.cancelled = cancelled;
     }
 }
@@ -392,14 +393,14 @@ pub struct Decoder {
     pub context_window: usize,
     /// The prefill scratch a host gate that refused the whole bank set
     /// reserved beside the partial slots; `None` on every other store.
-    pub(super) host_prefill_scratch: Option<u64>,
+    pub host_prefill_scratch: Option<u64>,
     /// The lane transient the memory plan priced at its allowance context;
     /// a partial store's layer-major group runs inside it.
-    pub(super) planned_scratch: Option<u64>,
+    pub planned_scratch: Option<u64>,
     /// A test that sizes admission through the prefill window keeps its
     /// window across the turn opens that re-derive it from the plan.
-    #[cfg(test)]
-    pub(super) prefill_window_pin: Option<usize>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub prefill_window_pin: Option<usize>,
     // Like TrackFastModel's retained configuration, share immutable metadata
     // across forward helpers instead of copying its strings/lists per layer.
     pub config: Arc<Config>,
@@ -418,7 +419,7 @@ pub struct Decoder {
     /// Splash `Engine::stop` ends a lane at its pass boundary: inside a
     /// decode pass the cancel flag is left to the step-boundary snapshot,
     /// so a stop never fails the pass (or a batched pass's peer rows).
-    pub(super) decode_pass: bool,
+    pub decode_pass: bool,
     pub paged: Option<crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter>,
     paged_chunk_start: usize,
     scope: String,
@@ -455,22 +456,22 @@ pub struct Decoder {
     ple_meta: Vec<Option<ple::PleLayerMeta>>,
     /// Cached linear-chain parent index arrays `[-1, 0, ..., r - 2]` (`[r]` Int32)
     /// for `r in 1..=8`, reused by Metal fused PLE in `verify_lanes`.
-    ple_chain_parents: [Option<MxArray>; 8],
+    pub ple_chain_parents: [Option<MxArray>; 8],
     /// Cached check of whether every GDN layer's `norm` and `conv1d` weights are
     /// Float32 (required by Metal AOT `gdn_verify_tree_deferred`).
-    metal_gdn_weights_f32: Option<bool>,
+    pub metal_gdn_weights_f32: Option<bool>,
     /// Deferred Metal solo tree-commit arrays (PLE conv, QSA index planes/tails)
     /// held until fused into the next `propose_tree_lattice` eval or drained at
     /// any boundary via [`Self::flush_pending_tree_commit`].
-    pending_tree_commit_flush: Vec<MxArray>,
+    pub pending_tree_commit_flush: Vec<MxArray>,
     /// True when a deferred Metal solo tree commit also left unsubmitted dirty
     /// KV compaction / index pool writes on `self.paged`.
-    has_deferred_tree_commit_pool_writes: bool,
+    pub has_deferred_tree_commit_pool_writes: bool,
     /// Owning sequence of the active deferred Metal solo tree commit (`Some(seq)`
     /// while `pending_tree_commit_flush` or `has_deferred_tree_commit_pool_writes`
     /// is armed). Used so peer teardown/eviction never discards another active
     /// sequence's committed KV/index writes.
-    pending_tree_commit_seq: Option<crate::transformer::paged_kv_cache_adapter::SeqId>,
+    pub pending_tree_commit_seq: Option<crate::transformer::paged_kv_cache_adapter::SeqId>,
     /// Per-sequence quarantine of failed deferred Metal solo tree commits.
     /// Keying by `SeqId` isolates a failed owner so healthy peer lanes continue
     /// proposing/decoding unaffected while the failed owner fails closed on its
@@ -479,7 +480,7 @@ pub struct Decoder {
         std::collections::HashMap<crate::transformer::paged_kv_cache_adapter::SeqId, String>,
     /// Wave counter used to throttle macOS `check_forward_headroom` Mach VM
     /// syscalls on fully resident direct loads (`wave 0` and every 64th wave).
-    verify_headroom_wave: u64,
+    pub verify_headroom_wave: u64,
     /// How `prefill_group_inner` / `step_resumable_prefill_pass` populates
     /// `last_chunk_hidden` (`PerRow` by default for direct `Decoder::prefill_chunk`
     /// callers; `ContiguousWindow` for paged MTP tracking; `Off` on non-MTP paged
@@ -500,124 +501,124 @@ pub struct Decoder {
     /// When true (set by `Step::forward_with_token` on flat CUDA AR), `decode_layers`
     /// flushes `logits + state` asynchronously via `cuda_async_eval` and returns lazy
     /// `logits` so `argmax` fuses into a single GPU sync per token.
-    pub(super) cuda_ar_lazy_logits: bool,
+    pub cuda_ar_lazy_logits: bool,
     /// The target's YaRN; `None` within the native window.
     pub(super) yarn: Option<math::Yarn>,
     /// Precomputed `(inv_freq [rope_dims/2] F32, attention_mscale)` for fused
     /// CUDA YaRN QK-Norm/RoPE/KV-store and indexer K-pool compression.
     pub(super) cuda_yarn_params: Option<(MxArray, f32)>,
     verification: Option<Vec<DecoderState>>,
-    device_routes: DeviceRouteMode,
+    pub device_routes: DeviceRouteMode,
     /// When set, every index-plane store pushes the plane it wrote.
     index_planes: Option<Vec<MxArray>>,
     /// The residual stream entering each layer of the decode token in
     /// flight, when kept: entry `i` is layer `i`'s input. A pass from layer
     /// `m` keeps entries `0..m` and writes its own from `m` on.
-    pub(super) layer_inputs: Option<Vec<MxArray>>,
+    pub layer_inputs: Option<Vec<MxArray>>,
     /// Tests keep `layer_inputs` (or not) in place of the live rule.
-    #[cfg(test)]
-    pub(super) layer_inputs_pin: Option<bool>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub layer_inputs_pin: Option<bool>,
     /// Layer inputs decode passes kept.
-    #[cfg(test)]
-    pub(super) kept_layer_inputs: u64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub kept_layer_inputs: u64,
     /// Tests stop a decode pass before this layer.
-    #[cfg(test)]
-    pub(super) stop_before: Option<usize>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub stop_before: Option<usize>,
     /// Tests zero the MoE output of this layer once, in the next pass that
     /// runs it: a stand-in for a skipped expert.
-    #[cfg(test)]
-    pub(super) poison_moe_at: Option<usize>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub poison_moe_at: Option<usize>,
     /// The running request's route guard.
-    pub(super) route_guard: RouteGuard,
+    pub route_guard: RouteGuard,
     /// Layers whose routes a pass read back to the host one at a time.
-    #[cfg(test)]
-    pub(super) route_readbacks: u64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub route_readbacks: u64,
     /// Layers a tentative pass ran through the fused routed+shared kernel.
-    #[cfg(test)]
-    pub(super) fused_shared_layers: u64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fused_shared_layers: u64,
     /// The (layer, routes) tape of every checked device decode pass.
-    #[cfg(test)]
-    pub(super) route_tapes: Vec<Vec<(usize, Vec<u32>)>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub route_tapes: Vec<Vec<(usize, Vec<u32>)>>,
     /// Tests read, in place of each hint, experts its layer did not route.
-    #[cfg(test)]
-    pub(super) wrong_hints: bool,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub wrong_hints: bool,
     /// (layer, every id it preloaded holds a slot after the token's fills),
     /// per layer a replay preloaded.
-    #[cfg(test)]
-    pub(super) preload_checks: Vec<(usize, bool)>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub preload_checks: Vec<(usize, bool)>,
     /// The most device layers one decode token ran again.
-    #[cfg(test)]
-    pub(super) device_rerun_peak: usize,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub device_rerun_peak: usize,
     /// Tests pick the route groups a group submit reads.
-    #[cfg(test)]
-    pub(super) after_group_submit: Option<GroupPoll>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub after_group_submit: Option<GroupPoll>,
     /// Device passes a route read stopped before their last layer.
-    #[cfg(test)]
-    pub(super) early_stops: u64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub early_stops: u64,
     /// Route reads that found an entry still in flight.
-    #[cfg(test)]
-    pub(super) unready_polls: std::cell::Cell<u64>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub unready_polls: std::cell::Cell<u64>,
     /// Tests pin the decode route mode in place of the live rule.
-    #[cfg(test)]
-    pub(super) route_mode_pin: Option<RouteMode>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub route_mode_pin: Option<RouteMode>,
     /// Lane steps that ran.
-    #[cfg(test)]
-    pub(super) lane_steps: u64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub lane_steps: u64,
     /// Multi-lane batched speculative verify waves that ran (`verify_lanes`).
-    #[cfg(test)]
-    pub(super) verify_lane_waves: u64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub verify_lane_waves: u64,
     /// When set, every one-token pass pushes (layer, residual stream after
     /// the layer), the tentative pass and its replay alike.
-    #[cfg(test)]
-    pub(super) layer_outputs: Option<Vec<(usize, MxArray)>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub layer_outputs: Option<Vec<(usize, MxArray)>>,
     /// When set, every prefill window, layer-major group and verify pass
     /// pushes (layer, each window's residual stream after the layer).
-    #[cfg(test)]
-    pub(super) pass_outputs: Option<Vec<(usize, Vec<MxArray>)>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub pass_outputs: Option<Vec<(usize, Vec<MxArray>)>>,
     /// The DFlash2 draft's taps; `None` without a draft.
     hidden_taps: Option<hidden_taps::HiddenTaps>,
-    #[cfg(test)]
-    pub(super) submit_log: std::cell::RefCell<Vec<String>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub submit_log: std::cell::RefCell<Vec<String>>,
     pub last_chunk_hidden: Vec<MxArray>,
     /// The final residual streams of the last layer-major group, one per
     /// window, until its views are taken.
     group_streams: Vec<MxArray>,
     /// Tests pin group mode on or off in place of the live rule.
-    #[cfg(test)]
-    pub(super) group_pin: Option<bool>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub group_pin: Option<bool>,
     /// Per layer-major union lease: the layer and the group's routes, window
     /// after window.
-    #[cfg(test)]
-    pub(super) union_routes: Vec<(usize, Vec<u32>)>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub union_routes: Vec<(usize, Vec<u32>)>,
     /// Per layer-major union lease: the bytes of the arrays the group holds
     /// at its widest (every window's streams, MLP inputs, routes, scores,
     /// routed rows and sums).
-    #[cfg(test)]
-    pub(super) group_held: Vec<u64>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub group_held: Vec<u64>,
     /// When set, per fill read ahead of its lease: the layer, whether a
     /// victim is a slot the sub-group running beside the reads leased, and
     /// whether those slots' bank rows were unchanged once its rows were
     /// submitted.
-    #[cfg(test)]
-    pub(super) fill_bank_checks: Option<Vec<(usize, bool, bool)>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fill_bank_checks: Option<Vec<(usize, bool, bool)>>,
     /// Tentative commits taken, each with the windows it covered.
-    #[cfg(test)]
-    pub(super) tentative_commits: Vec<usize>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub tentative_commits: Vec<usize>,
     /// Every (rows, elapsed) sample handed to the live, in order.
-    #[cfg(test)]
-    pub(super) pass_samples: Vec<(usize, std::time::Duration)>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub pass_samples: Vec<(usize, std::time::Duration)>,
     /// Runs after every layer sweep of a group, with the layer; tests trip
     /// the wire or cancel between two sweeps through it.
-    #[cfg(test)]
-    pub(super) after_sweep: Option<Box<dyn FnMut(&mut Decoder, usize) + Send>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub after_sweep: Option<Box<dyn FnMut(&mut Decoder, usize) + Send>>,
     /// The weight budget this store registers with the process-wide cache
     /// limit; re-registered whenever the residency changes, between turns or
     /// between two passes of one request.
     cache_limit_guard: Option<crate::cache_limit::CacheLimitGuard>,
     /// Runs after every observed pass; tests cut the admitted window between
     /// two passes of one prompt through it.
-    #[cfg(test)]
-    pub(super) after_pass: Option<Box<dyn FnMut(&mut Decoder) + Send>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub after_pass: Option<Box<dyn FnMut(&mut Decoder) + Send>>,
 }
 impl Decoder {
     /// Register the budget in force with the process-wide cache limit.
@@ -641,7 +642,7 @@ impl Decoder {
         } else {
             planned.min(super::MAX_PREFILL_CHUNK)
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let window = self.prefill_window_pin.unwrap_or(window);
         self.prefill_chunk_size = window;
         self.weights
@@ -653,7 +654,7 @@ impl Decoder {
     /// The load's memory plan is in force: a sequence holds up to `window`
     /// tokens. A store the host gate refused keeps the prefill scratch that
     /// gate priced at `allowance_tokens`.
-    pub(super) fn adopt_plan(&mut self, window: usize, allowance_tokens: u32) {
+    pub fn adopt_plan(&mut self, window: usize, allowance_tokens: u32) {
         self.context_window = window;
         let load_gate = matches!(
             self.weights.live.fallback(),
@@ -702,11 +703,11 @@ impl Decoder {
 
     /// Record a completed pass and run the test admission hook.
     pub(super) fn observe_pass(&mut self, rows: usize, elapsed: std::time::Duration) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         self.pass_samples.push((rows, elapsed));
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-hooks")))]
         let _ = (rows, elapsed);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(mut hook) = self.after_pass.take() {
             hook(self);
             self.after_pass = Some(hook);
@@ -736,7 +737,7 @@ impl Decoder {
             context_window,
             host_prefill_scratch: None,
             planned_scratch: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             prefill_window_pin: None,
             caches: (0..config.num_hidden_layers)
                 .map(|_| LayerCache::default())
@@ -785,64 +786,64 @@ impl Decoder {
             device_routes: DeviceRouteMode::Off,
             index_planes: None,
             layer_inputs: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             layer_inputs_pin: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             kept_layer_inputs: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             stop_before: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             poison_moe_at: None,
             route_guard: RouteGuard::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             route_readbacks: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             fused_shared_layers: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             route_tapes: Vec::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             wrong_hints: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             preload_checks: Vec::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             device_rerun_peak: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             after_group_submit: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             early_stops: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             unready_polls: Default::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             route_mode_pin: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             lane_steps: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             verify_lane_waves: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             layer_outputs: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             pass_outputs: None,
             hidden_taps: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             submit_log: Default::default(),
             last_chunk_hidden: Vec::new(),
             group_streams: Vec::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             group_pin: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             union_routes: Vec::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             group_held: Vec::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             fill_bank_checks: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             tentative_commits: Vec::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             pass_samples: Vec::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             after_sweep: None,
             cache_limit_guard: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             after_pass: None,
         };
         d.preflight()?;
@@ -883,40 +884,37 @@ impl Decoder {
             cuda_pending_gdn: self.cuda_pending_gdn.clone(),
         }
     }
-    #[cfg(test)]
-    pub(super) fn index_keys(&self, layer: usize) -> Option<MxArray> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[allow(clippy::unwrap_used)]
+    pub fn index_keys(&self, layer: usize) -> Option<MxArray> {
         self.index_blocks(layer, &self.caches[layer]).unwrap()
     }
     /// The index keys layer `layer` holds beside its cache.
-    #[cfg(test)]
-    pub(super) fn off_pool_index_keys(&self, layer: usize) -> Option<&MxArray> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn off_pool_index_keys(&self, layer: usize) -> Option<&MxArray> {
         self.caches[layer].index_keys.as_ref()
     }
     /// Number of page-table CPU->GPU builds performed by `gather_block_cache`.
-    #[cfg(test)]
-    pub(super) fn gather_block_table_builds(&self) -> u64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn gather_block_table_builds(&self) -> u64 {
         self.gather_block_cache.borrow().builds()
     }
     /// Number of live cached entries in `gather_block_cache`.
-    #[cfg(test)]
-    pub(super) fn gather_block_cache_len(&self) -> usize {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn gather_block_cache_len(&self) -> usize {
         self.gather_block_cache.borrow().len()
     }
     /// Whether layer `layer` currently holds an unsettled Metal deferred GDN entry.
-    #[cfg(test)]
-    pub(super) fn has_metal_pending_gdn(&self, layer: usize) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn has_metal_pending_gdn(&self, layer: usize) -> bool {
         self.metal_pending_gdn
             .get(layer)
             .is_some_and(Option::is_some)
     }
     /// Test-only helper to arm a pending Metal GDN entry on `layer` so tests can
     /// verify `commit_mtp` failure preservation and `keep == 0` clearing.
-    #[cfg(test)]
-    pub(super) fn set_metal_pending_gdn_for_test(
-        &mut self,
-        layer: usize,
-        entry: Option<MetalPendingGdn>,
-    ) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_metal_pending_gdn_for_test(&mut self, layer: usize, entry: Option<MetalPendingGdn>) {
         if self.metal_pending_gdn.len() != self.config.num_hidden_layers {
             self.metal_pending_gdn
                 .resize(self.config.num_hidden_layers, None);
@@ -925,8 +923,9 @@ impl Decoder {
     }
     /// Test-only helper: replace `caches[layer].conv` with a bit-exact lazy
     /// `deep_copy()` so `keep == 0` exercises `qwen4::mtp::commit_frontier`.
-    #[cfg(test)]
-    pub(super) fn make_cache_conv_lazy_for_test(&mut self, layer: usize) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[allow(clippy::unwrap_used)]
+    pub fn make_cache_conv_lazy_for_test(&mut self, layer: usize) {
         if let Some(conv) = self.caches[layer].conv.as_ref() {
             self.caches[layer].conv = Some(conv.deep_copy().unwrap());
         }
@@ -1130,7 +1129,7 @@ impl Decoder {
     /// of its own; `None` where an indexer key still waits for a block or a
     /// cache holds rows the pool does not (no pages, media M-RoPE, draft
     /// history).
-    pub(super) fn cell(&mut self, grid: usize) -> Result<Option<super::prefix_state::Cell>> {
+    pub fn cell(&mut self, grid: usize) -> Result<Option<super::prefix_state::Cell>> {
         if self.paged.is_none() || self.has_media_rope() || !self.media_digests.is_empty() {
             return Ok(None);
         }
@@ -1283,7 +1282,7 @@ impl Decoder {
     /// so verify waves do not invoke Mach VM syscalls (`host_statistics64` +
     /// `sysctl`) while the GPU is idle. Non-direct and direct-fill loads still
     /// check every wave.
-    pub(super) fn check_verify_forward_headroom(&mut self) -> Result<()> {
+    pub fn check_verify_forward_headroom(&mut self) -> Result<()> {
         if !cfg!(target_os = "macos") {
             return Ok(());
         }
@@ -1300,7 +1299,7 @@ impl Decoder {
     }
 
     #[inline]
-    pub(in super::super) fn has_pending_tree_commit(&self) -> bool {
+    pub fn has_pending_tree_commit(&self) -> bool {
         !self.pending_tree_commit_flush.is_empty() || self.has_deferred_tree_commit_pool_writes
     }
 
@@ -1324,7 +1323,7 @@ impl Decoder {
     }
 
     /// Fail closed if `seq` has a quarantined deferred Metal tree-commit error.
-    pub(in super::super) fn check_tree_commit_failed(
+    pub fn check_tree_commit_failed(
         &self,
         seq: crate::transformer::paged_kv_cache_adapter::SeqId,
     ) -> Result<()> {
@@ -1347,7 +1346,7 @@ impl Decoder {
     }
 
     #[inline]
-    pub(in super::super) fn pending_tree_commit_owner(
+    pub fn pending_tree_commit_owner(
         &self,
     ) -> Option<crate::transformer::paged_kv_cache_adapter::SeqId> {
         if self.has_pending_tree_commit() {
@@ -1480,13 +1479,13 @@ impl Decoder {
 
     /// Taps the outputs of `layers` on every pass from here on; `None`
     /// takes no tap. Uses [`TapMode::for_config`] for this target geometry.
-    pub(super) fn set_hidden_taps(&mut self, layers: Option<&[usize]>) -> Result<()> {
+    pub fn set_hidden_taps(&mut self, layers: Option<&[usize]>) -> Result<()> {
         let mode = hidden_taps::TapMode::for_config(&self.config);
         self.set_hidden_taps_with_mode(layers, mode)
     }
 
     /// Taps `layers` under an explicit [`TapMode`]; `None` takes no tap.
-    pub(super) fn set_hidden_taps_with_mode(
+    pub fn set_hidden_taps_with_mode(
         &mut self,
         layers: Option<&[usize]>,
         mode: hidden_taps::TapMode,
@@ -1500,14 +1499,14 @@ impl Decoder {
     }
 
     /// The taps of the passes finished since the last take, in row order.
-    pub(super) fn take_hidden_taps(&mut self) -> Vec<TappedRows> {
+    pub fn take_hidden_taps(&mut self) -> Vec<TappedRows> {
         self.hidden_taps
             .as_mut()
             .map_or_else(Vec::new, hidden_taps::HiddenTaps::take)
     }
 
     /// The layers the taps set read; `None` with no taps.
-    pub(super) fn hidden_tap_layers(&self) -> Option<&[usize]> {
+    pub fn hidden_tap_layers(&self) -> Option<&[usize]> {
         self.hidden_taps
             .as_ref()
             .map(hidden_taps::HiddenTaps::layers)
@@ -1519,8 +1518,8 @@ impl Decoder {
     }
 
     /// Whether the taps are set and every unread record is evaluated.
-    #[cfg(test)]
-    pub(super) fn hidden_taps_available(&self) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn hidden_taps_available(&self) -> bool {
         self.hidden_taps.as_ref().is_some_and(|taps| {
             taps.passes()
                 .iter()
@@ -2514,7 +2513,7 @@ impl Decoder {
     }
     /// A layer's routes on the host: the pass waits here for the GPU.
     fn read_routes(&mut self, selected: &MxArray) -> Result<Vec<u32>> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             self.route_readbacks += 1;
         }
@@ -3438,7 +3437,7 @@ impl Decoder {
             normed.as_ref(),
         )?;
         let branch = self.moe(&mixed, i)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let branch = if self.poison_moe_at == Some(i) {
             self.poison_moe_at = None;
             MxArray::zeros(&branch.shape()?, Some(branch.dtype()?))?
@@ -3734,7 +3733,7 @@ impl Decoder {
     /// stream entering layer 0. `embedding_ahead` hands the token's embedding
     /// row to the reader threads with its PLE rows; else this thread reads
     /// it when the token starts.
-    pub(super) fn begin_decode_token(
+    pub fn begin_decode_token(
         &mut self,
         token: u32,
         next: &[u32],
@@ -3776,7 +3775,7 @@ impl Decoder {
     /// Whether this decode token keeps its layer inputs: a tentative pass
     /// over a partial store.
     fn keeps_layer_inputs(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(pin) = self.layer_inputs_pin {
             return pin;
         }
@@ -3848,8 +3847,8 @@ impl Decoder {
     /// device pass that keeps its layer inputs submits each group's route
     /// entries with it and stops after a group submit once an earlier group's
     /// finished routes name an expert with no slot.
-    #[cfg(test)]
-    pub(super) fn decode_layers(
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn decode_layers(
         &mut self,
         from: usize,
         x: MxArray,
@@ -3875,7 +3874,7 @@ impl Decoder {
         let submit_span = self.decode_submit_span();
         let defer_final = self.deferred_forward_completion();
         let polls = self.device_routes.tentative().is_some() && self.layer_inputs.is_some();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let polls = polls && self.after_group_submit != Some(GroupPoll::Never);
         // Route entries [polled, submitted) of this pass were submitted and
         // not yet read.
@@ -3897,19 +3896,19 @@ impl Decoder {
             self.check_cancelled()?;
             if let Some(inputs) = &mut self.layer_inputs {
                 inputs.push(x.clone());
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 {
                     self.kept_layer_inputs += 1;
                 }
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             if self.stop_before == Some(i) {
                 return Ok(LayerPass::Stopped { at: i });
             }
             let mut cache = std::mem::take(&mut self.caches[i]);
             let (next, carried_normed) =
                 self.layer_with_norm(x, token, i, &mut cache, next_normed.as_ref(), fuse_fast)?;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             if let Some(outputs) = &mut self.layer_outputs {
                 outputs.push((i, next.clone()));
             }
@@ -3921,7 +3920,7 @@ impl Decoder {
                 // final mixer/head with all state/taps in one sync.
             } else if (i + 1) % submit_span != 0 && !last {
                 if self.decode_should_submit(i + 1) {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-hooks"))]
                     if polls && self.after_group_submit == Some(GroupPoll::Older) {
                         crate::array::synchronize();
                     }
@@ -3944,7 +3943,7 @@ impl Decoder {
             x = next;
             next_normed = carried_normed;
             self.caches[i] = cache;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             let poll = poll.map(|older| self.pinned_poll(older, submitted));
             if let Some(upto) = poll
                 && self.routes_missed(upto, &mut polled)?

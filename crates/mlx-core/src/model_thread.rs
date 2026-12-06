@@ -113,7 +113,7 @@ pub fn stream_channel<T>(
 }
 
 /// [`stream_channel`] whose producer carries the request's progress.
-pub(crate) fn stream_channel_with_progress<T>(
+pub fn stream_channel_with_progress<T>(
     capacity: usize,
     progress: std::sync::Arc<crate::engine::progress::TurnProgress>,
 ) -> (StreamTx<T>, tokio::sync::mpsc::Receiver<napi::Result<T>>) {
@@ -139,7 +139,7 @@ struct ThreadParts<Cmd> {
 }
 
 /// Result of one scheduler-owned model-thread loop iteration.
-pub(crate) enum LoopControl {
+pub enum LoopControl {
     Continue,
     Break,
 }
@@ -336,7 +336,7 @@ impl<Cmd: Send + 'static> ModelThread<Cmd> {
     /// [`Self::take_for_join`], then wait for the thread to drop its state.
     /// Normal NAPI teardown detaches in [`Drop`] so JavaScript GC never
     /// blocks on multi-gigabyte Metal cleanup.
-    pub(crate) fn shutdown_and_join(&self) -> Result<(), String> {
+    pub fn shutdown_and_join(&self) -> Result<(), String> {
         match self.take_for_join()? {
             Some(handle) => handle
                 .join()

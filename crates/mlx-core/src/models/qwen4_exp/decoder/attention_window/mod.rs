@@ -10,12 +10,8 @@ impl Decoder {
         self.rope_window_positions(x, start..start + count)
     }
 
-    #[cfg(test)]
-    pub(in super::super) fn rope_positions(
-        &self,
-        x: &MxArray,
-        offsets: &[usize],
-    ) -> Result<MxArray> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn rope_positions(&self, x: &MxArray, offsets: &[usize]) -> Result<MxArray> {
         self.rope_window_positions(x, offsets.iter().copied())
     }
 
@@ -469,7 +465,7 @@ impl Decoder {
         }
     }
 
-    pub(super) fn attention_window(
+    pub fn attention_window(
         &mut self,
         x: &MxArray,
         i: usize,

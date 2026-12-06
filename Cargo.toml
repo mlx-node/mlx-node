@@ -83,6 +83,7 @@ napi-derive = "3.6"
 napi-build = "2.4"
 
 # Workspace packages
+mlx-core = { path = "crates/mlx-core" }
 mlx-sys = { path = "crates/mlx-sys" }
 mlx-metal = { path = "crates/mlx-metal" }
 mlx-paged-attn = { path = "crates/mlx-paged-attn" }
@@ -116,6 +117,9 @@ codegen-units = 16
 # hot tests. Debug assertions and overflow checks stay on (inherited from `dev`).
 [profile.test]
 opt-level = 1
+# Above opt-level 0 rustc defaults to local ThinLTO, which reruns over all of
+# mlx-core on every incremental rebuild of a test binary.
+lto = "off"
 
 [profile.test.package."*"]
 opt-level = 2

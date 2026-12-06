@@ -111,14 +111,14 @@ pub(crate) fn default_filter_order() -> bool {
 /// The support is intentionally tiny (`top_k`, typically 20), so linear scans
 /// are faster and simpler than allocating a hash table per draft position.
 #[derive(Clone, Debug)]
-pub(crate) struct SparseDistribution {
+pub struct SparseDistribution {
     token_ids: Vec<i32>,
     probs: Vec<f64>,
     vocab_size: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct SparseDistributionRef<'a> {
+pub struct SparseDistributionRef<'a> {
     token_ids: &'a [i32],
     probs: &'a [f64],
     vocab_size: usize,
@@ -134,11 +134,7 @@ pub(crate) struct SparseDistributionRows {
 }
 
 impl SparseDistribution {
-    pub(crate) fn from_parts(
-        token_ids: Vec<i32>,
-        mut probs: Vec<f64>,
-        vocab_size: usize,
-    ) -> Result<Self> {
+    pub fn from_parts(token_ids: Vec<i32>, mut probs: Vec<f64>, vocab_size: usize) -> Result<Self> {
         if token_ids.is_empty() || token_ids.len() != probs.len() || vocab_size == 0 {
             return Err(Error::new(
                 Status::InvalidArg,
@@ -184,7 +180,7 @@ impl SparseDistribution {
         })
     }
 
-    pub(crate) fn as_row(&self) -> SparseDistributionRef<'_> {
+    pub fn as_row(&self) -> SparseDistributionRef<'_> {
         SparseDistributionRef {
             token_ids: &self.token_ids,
             probs: &self.probs,
@@ -193,7 +189,7 @@ impl SparseDistribution {
     }
 
     /// The candidates and their probabilities, in the order lookups scan them.
-    pub(crate) fn candidates(&self) -> (&[i32], &[f64]) {
+    pub fn candidates(&self) -> (&[i32], &[f64]) {
         (&self.token_ids, &self.probs)
     }
 }
@@ -229,7 +225,7 @@ impl SparseDistributionRows {
 }
 
 impl SparseDistributionRef<'_> {
-    pub(crate) fn probability(&self, token_id: i32) -> f64 {
+    pub fn probability(&self, token_id: i32) -> f64 {
         self.token_ids
             .iter()
             .zip(self.probs.iter())
@@ -665,10 +661,7 @@ pub(crate) fn sample_compiled(logits: &MxArray, config: Option<SamplingConfig>) 
 /// argmax one-hot path; callers on the greedy accept shortcut should simply not
 /// call this. Shape and dtype mirror `logits` (last-axis softmax); cast to f32
 /// for the accept math.
-pub(crate) fn sampling_distribution(
-    logits: &MxArray,
-    config: Option<SamplingConfig>,
-) -> Result<MxArray> {
+pub fn sampling_distribution(logits: &MxArray, config: Option<SamplingConfig>) -> Result<MxArray> {
     let cfg = config.unwrap_or_default();
     let temperature = cfg.temperature.unwrap_or(1.0);
     let top_k = cfg.top_k.unwrap_or(0);

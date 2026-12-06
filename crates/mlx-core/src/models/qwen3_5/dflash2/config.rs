@@ -76,10 +76,10 @@ pub(super) struct RawConfig {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct DFlash2Config {
-    pub(crate) block_size: usize,
-    pub(crate) mask_token_id: usize,
-    pub(crate) target_layers: Vec<usize>,
+pub struct DFlash2Config {
+    pub block_size: usize,
+    pub mask_token_id: usize,
+    pub target_layers: Vec<usize>,
     pub(super) target_num_layers: Option<usize>,
     pub(crate) hidden_size: usize,
     pub(super) intermediate_size: usize,
@@ -91,8 +91,8 @@ pub(crate) struct DFlash2Config {
     pub(super) rms_norm_eps: f64,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) max_position_embeddings: usize,
-    pub(crate) sliding_window: usize,
-    pub(crate) is_causal: bool,
+    pub sliding_window: usize,
+    pub is_causal: bool,
     pub(super) conv_group_size: usize,
     pub(super) conv_kernel_size: usize,
     pub(super) selector_rank: usize,

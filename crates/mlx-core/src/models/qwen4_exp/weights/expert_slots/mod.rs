@@ -6,8 +6,6 @@
 mod cuda;
 #[cfg(target_os = "macos")]
 mod metal;
-#[cfg(test)]
-mod tests;
 
 use super::*;
 use crate::array::alloc::{DstPtrs, OutLayout, SendPtr};
@@ -58,7 +56,7 @@ const FILL_RING: usize = 4;
 /// The bank bytes of an expert `cap` that also holds the slots' staging: a
 /// slot of every layer stages one more layer's share, so
 /// `slots * (routed + largest) / experts <= cap`.
-fn slot_bank_budget_for(cap: u64, routed: u64, largest_layer: u64) -> u64 {
+pub fn slot_bank_budget_for(cap: u64, routed: u64, largest_layer: u64) -> u64 {
     (u128::from(cap) * u128::from(routed) / u128::from(routed.saturating_add(largest_layer)).max(1))
         as u64
 }
@@ -66,7 +64,7 @@ fn slot_bank_budget_for(cap: u64, routed: u64, largest_layer: u64) -> u64 {
 /// The fused expert kernels' bank contract: K-quant `gate`/`up` (`q4k`/`q5k`/`q6k`,
 /// matching mode/bits/group), and affine (`Q5_1`/`Q8_0`) or K-quant (`q4k`/`q5k`/`q6k`)
 /// `down`.
-fn fused_bank_modes(banks: &[Arc<Weight>; 3]) -> bool {
+pub fn fused_bank_modes(banks: &[Arc<Weight>; 3]) -> bool {
     let is_kquant = |w: &Weight| {
         matches!(
             (w.mode.as_str(), w.bits, w.group),
@@ -86,7 +84,7 @@ fn fused_bank_modes(banks: &[Arc<Weight>; 3]) -> bool {
             .all(|w| w.scales.is_some() && w.biases.is_some())
 }
 
-fn moe_tiled64_env_enabled(legacy_env: Option<&str>) -> bool {
+pub fn moe_tiled64_env_enabled(legacy_env: Option<&str>) -> bool {
     !legacy_env
         .map(str::trim)
         .map(str::to_ascii_lowercase)
@@ -101,7 +99,7 @@ fn moe_tiled64_env_enabled(legacy_env: Option<&str>) -> bool {
 /// Active by default on macOS Metal GPU unless `MLX_QWEN4_PREFILL_MOE_LEGACY=1`
 /// (legacy prefill fallback expects 2D row-major banks). Always disabled on
 /// CUDA and CPU-only builds.
-fn moe_tiled64_enabled() -> bool {
+pub fn moe_tiled64_enabled() -> bool {
     if !cfg!(target_os = "macos")
         || !crate::accelerator::metal_ops_available()
         || !crate::engine::persistence::compiled_forward_backend_available()
@@ -203,14 +201,14 @@ fn reshape_tiled64_bank(weight: &Weight, k: usize) -> Result<Weight> {
 /// Stacked ModelOpt NVFP4 weights for one routed expert projection (`gate`,
 /// `up`, or `down`) across all `E` experts in a layer.
 #[derive(Clone)]
-pub(crate) struct Nvfp4ExpertProj {
+pub struct Nvfp4ExpertProj {
     /// Packed 4-bit E2M1 nibbles viewed as little-endian `Uint32 [E, N, K/8]`
     /// (byte-identical to safetensors `Uint8 [E, N, K/2]`).
-    pub(crate) weights: MxArray,
+    pub weights: MxArray,
     /// Per-16-element UE4M3 block scales `Uint8 [E, N, K/16]`.
-    pub(crate) scales: MxArray,
+    pub scales: MxArray,
     /// Per-expert tensor outer scales (`weight_scale_2`) `Float32 [E]`.
-    pub(crate) outer_scales: MxArray,
+    pub outer_scales: MxArray,
 }
 
 impl Nvfp4ExpertProj {
@@ -252,10 +250,10 @@ impl Nvfp4ExpertProj {
 /// Stacked ModelOpt NVFP4 routed-expert bank for one transformer layer
 /// (9 GPU `MxArray`s total instead of `3 * 3 * E`).
 #[derive(Clone)]
-pub(crate) struct Nvfp4ExpertBank {
-    pub(crate) gate: Nvfp4ExpertProj,
-    pub(crate) up: Nvfp4ExpertProj,
-    pub(crate) down: Nvfp4ExpertProj,
+pub struct Nvfp4ExpertBank {
+    pub gate: Nvfp4ExpertProj,
+    pub up: Nvfp4ExpertProj,
+    pub down: Nvfp4ExpertProj,
 }
 
 impl Nvfp4ExpertBank {
@@ -528,21 +526,21 @@ fn load_nvfp4_layer_bank(
     Ok((Nvfp4ExpertBank { gate, up, down }, total_read_bytes))
 }
 
-pub(super) struct ExpertSlots {
-    banks: [Arc<Weight>; 3],
-    direct: bool,
-    names: [String; 3],
-    rows: [usize; 3],
-    occupants: Vec<Option<u32>>,
-    mapping: Vec<Option<usize>>,
-    device_mapping: Option<MxArray>,
-    ages: Vec<u64>,
-    tick: u64,
-    readers: Vec<MxArray>,
+pub struct ExpertSlots {
+    pub banks: [Arc<Weight>; 3],
+    pub direct: bool,
+    pub names: [String; 3],
+    pub rows: [usize; 3],
+    pub occupants: Vec<Option<u32>>,
+    pub mapping: Vec<Option<usize>>,
+    pub device_mapping: Option<MxArray>,
+    pub ages: Vec<u64>,
+    pub tick: u64,
+    pub readers: Vec<MxArray>,
 }
 
 impl Tensor {
-    pub(super) fn direct_kind(&self) -> Option<(GgufTensorType, GpuRepackKind)> {
+    pub fn direct_kind(&self) -> Option<(GgufTensorType, GpuRepackKind)> {
         let Encoding::Gguf(ty) = &self.encoding else {
             return None;
         };
@@ -653,7 +651,7 @@ impl ExpertSlots {
     /// Independent test clone of an identity-ready direct bank set: shares the
     /// read-only quantized weight handles while resetting all mutable slot
     /// bookkeeping (`ages`, `tick`, `readers`, `device_mapping`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn clone_identity_for_test(&self) -> Option<Self> {
         if !self.identity_ready() {
             return None;
@@ -673,7 +671,7 @@ impl ExpertSlots {
     }
 }
 
-struct DirectRequest {
+pub struct DirectRequest {
     part: usize,
     slot: usize,
     rows: usize,
@@ -693,7 +691,7 @@ struct DirectRun<'r> {
     slots: &'r mut ExpertSlots,
     stop: Option<&'r AtomicBool>,
     rows: Option<&'r AtomicUsize>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     fail_batch: Option<usize>,
 }
 
@@ -791,7 +789,7 @@ impl DirectRun<'_> {
 
     fn wait(&self, w: usize) -> Result<()> {
         let read = self.reader.wait(self.first_ticket + w as u64);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.fail_batch == Some(w) {
             self.reader.stop();
             return Err(err(format!("injected read failure at batch {w}")));
@@ -1071,13 +1069,13 @@ impl DirectRun<'_> {
 }
 
 #[derive(Default)]
-struct DirectFillStats {
-    source_bytes: u64,
+pub struct DirectFillStats {
+    pub source_bytes: u64,
     read_bytes: u64,
-    bank_bytes: u64,
+    pub bank_bytes: u64,
     /// Time this fill spent queueing its reads ahead of its lease.
     ahead_micros: u64,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     windows: Vec<(u64, usize)>,
 }
 
@@ -1097,11 +1095,11 @@ struct DirectFillMessage {
 
 /// One bounded full-residency fill. The worker owns only cloned array handles;
 /// the store keeps every slot and publishes identity mappings as layers finish.
-pub(super) struct DirectFill {
+pub struct DirectFill {
     receiver: mpsc::Receiver<DirectFillMessage>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     live: Arc<super::super::live::Live>,
 }
 
@@ -1178,7 +1176,7 @@ impl DirectFill {
                         }
                     }
                     let file_refs: Vec<&File> = files.iter().collect();
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-hooks"))]
                     worker_live.fill_hold.wait();
                     if worker_stop.load(Ordering::Acquire) || jobs.is_empty() {
                         return;
@@ -1311,7 +1309,7 @@ impl DirectFill {
                                     slots: &mut job.slots,
                                     stop: Some(&worker_stop),
                                     rows: Some(&rows),
-                                    #[cfg(test)]
+                                    #[cfg(any(test, feature = "test-hooks"))]
                                     fail_batch: None,
                                 };
                                 let result = run.all();
@@ -1326,7 +1324,7 @@ impl DirectFill {
                                 source.verify(&file_refs)?;
                                 plan.stats.read_bytes =
                                     plan.batches.iter().map(|b| b.len as u64).sum();
-                                #[cfg(test)]
+                                #[cfg(any(test, feature = "test-hooks"))]
                                 plan.stats.windows.extend(
                                     plan.batches
                                         .iter()
@@ -1388,7 +1386,7 @@ impl DirectFill {
             receiver,
             stop,
             worker: Some(worker),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             live,
         })
     }
@@ -1397,7 +1395,7 @@ impl DirectFill {
 impl Drop for DirectFill {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         self.live.fill_hold.release();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -1412,7 +1410,7 @@ impl Drop for DirectFill {
 /// `experts`/`chosen` are identity contiguous `0..n`, coalesces each part into
 /// ONE whole-tensor `GgufTensorInfo` + `DirectRequest` (3 tensors/layer instead
 /// of `3 * experts`), cutting Metal repack dispatches by ~250×.
-fn direct_requests(
+pub fn direct_requests(
     source: &DirectGgufSource,
     descriptors: &[Tensor; 3],
     slots: &ExpertSlots,
@@ -1562,13 +1560,13 @@ fn direct_requests(
     Ok((requests, infos, stats))
 }
 
-struct PlannedDirectLayer {
+pub struct PlannedDirectLayer {
     requests: Vec<DirectRequest>,
-    batches: Vec<Batch>,
+    pub batches: Vec<Batch>,
     stats: DirectFillStats,
 }
 
-fn plan_direct_layer(
+pub fn plan_direct_layer(
     source: &DirectGgufSource,
     descriptors: &[Tensor; 3],
     slots: &ExpertSlots,
@@ -1646,7 +1644,7 @@ fn bank_dst_ptrs(bank: &Weight, k: usize) -> Result<DstPtrs> {
 
 /// The whole-store fill of selected slots through its own bounded reader
 /// and staging.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[allow(clippy::too_many_arguments)]
 fn fill_direct(
     source: &DirectGgufSource,
@@ -1701,7 +1699,7 @@ fn fill_direct(
             slots,
             stop,
             rows: pending_rows,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             fail_batch: None,
         };
         run.all()
@@ -1714,7 +1712,7 @@ fn fill_direct(
     result?;
     source.verify(files)?;
     stats.read_bytes = batches.iter().map(|b| b.len as u64).sum();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     stats.windows.extend(
         batches
             .iter()
@@ -1787,7 +1785,7 @@ impl SlotFill {
             slots,
             stop: None,
             rows: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             fail_batch: None,
         }
         .submit_ahead();
@@ -1809,7 +1807,7 @@ impl SlotFill {
         batches: &[Batch],
         slots: &mut ExpertSlots,
         begun: Option<u64>,
-        #[cfg(test)] fail_batch: Option<usize>,
+        #[cfg(any(test, feature = "test-hooks"))] fail_batch: Option<usize>,
     ) -> Result<()> {
         let staging = self.staging(batches)?;
         let first_ticket = begun.unwrap_or_else(|| self.pool.tickets(batches.len()));
@@ -1823,7 +1821,7 @@ impl SlotFill {
             slots,
             stop: None,
             rows: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             fail_batch,
         };
         let result = if begun.is_some() {
@@ -1856,7 +1854,7 @@ pub(super) struct PendingFill {
 
 impl Store {
     fn account_direct_fill(&mut self, stats: &DirectFillStats) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         self.direct_read_windows
             .extend(stats.windows.iter().copied());
         self.count_bytes_read(stats.source_bytes);
@@ -1919,12 +1917,12 @@ impl Store {
         }
         source.verify_path()?;
         let files = self.source_files(source)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let batch_bytes = self.fill_batch_bytes.unwrap_or(FILL_BATCH_BYTES);
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-hooks")))]
         let batch_bytes = FILL_BATCH_BYTES;
         let fill = SlotFill::start(source, files, batch_bytes)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             self.slot_fill_builds[0] += fill.pool.threads();
         }
@@ -1974,7 +1972,7 @@ impl Store {
         chosen: &[usize],
     ) -> Result<DirectFillStats> {
         let (source, descriptors) = self.slot_source(slots)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.old_slot_fill {
             source.verify_path()?;
             let files = self.source_files(&source)?;
@@ -2019,7 +2017,7 @@ impl Store {
                 (requests, batches, stats, None)
             }
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let staged = fill.ring.len();
         fill.run(
             &source,
@@ -2027,14 +2025,14 @@ impl Store {
             &batches,
             slots,
             begun,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             self.fail_fill_batch,
         )?;
         let file_refs: Vec<&File> = fill.files.iter().map(AsRef::as_ref).collect();
         source.verify(&file_refs)?;
         let reads = batches.iter().flat_map(|b| &b.reads);
         stats.read_bytes = reads.clone().map(|r| r.len as u64).sum();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             self.slot_fill_builds[1] += fill.ring.len() - staged;
             stats.windows.extend(reads.map(|r| (r.file_off, r.len)));
@@ -2058,7 +2056,7 @@ impl Store {
             .collect()
     }
 
-    pub(in super::super) fn auxiliary_cache_allowance(&self) -> Result<u64> {
+    pub fn auxiliary_cache_allowance(&self) -> Result<u64> {
         let auxiliary = self
             .tensors
             .iter()
@@ -2093,7 +2091,7 @@ impl Store {
     /// `anonymous_need` is what the plan holds beside the experts (the fixed
     /// weights, the draft banks, the row cache and the KV allowance); the
     /// host gate of a whole bank set reads it.
-    pub(in super::super) fn select_residency(&mut self, anonymous_need: u64) -> Result<()> {
+    pub fn select_residency(&mut self, anonymous_need: u64) -> Result<()> {
         if !self.gguf && self.has_any_nvfp4_experts() {
             let direct = self.select_nvfp4_residency_with(
                 anonymous_need,
@@ -2179,8 +2177,8 @@ impl Store {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn load_fixture_nvfp4_experts(&mut self) -> Result<u64> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn load_fixture_nvfp4_experts(&mut self) -> Result<u64> {
         self.load_nvfp4_experts_with(&mut |_| Ok(()))
     }
 
@@ -2237,7 +2235,7 @@ impl Store {
     /// refuses the whole set lowers the allocation to partial slots of what it
     /// admits; the plan keeps counting the cap. Returns true when direct
     /// eligibility was decided; false keeps per-row imports.
-    pub(in super::super) fn select_direct_residency_with(
+    pub fn select_direct_residency_with(
         &mut self,
         experts: usize,
         anonymous_need: u64,
@@ -2575,7 +2573,7 @@ impl Store {
     }
 
     /// The load's inventory from the descriptors, before any payload read.
-    pub(in super::super) fn load_inventory(
+    pub fn load_inventory(
         &self,
         c: &super::super::config::Config,
         vision: bool,
@@ -2625,7 +2623,7 @@ impl Store {
     /// store starts at what the plan gives it and the host only gates its
     /// allocations): the weight budget holds the fixed weights with the draft
     /// banks, the expert cap and the row cache.
-    pub(in super::super) fn set_store_plan(
+    pub fn set_store_plan(
         &mut self,
         store: crate::engine::memory_plan::StorePlan,
         store_fixed_bytes: u64,
@@ -2639,8 +2637,8 @@ impl Store {
     }
 
     /// A fixture's store plan: every expert whole beside a 2 GiB row cache.
-    #[cfg(test)]
-    pub(in super::super) fn plan_fixture_store(&mut self) -> Result<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn plan_fixture_store(&mut self) -> Result<()> {
         let routed = self.routed_expert_bytes()?;
         let fixed = self
             .hot_bytes()?
@@ -2661,8 +2659,8 @@ impl Store {
     /// A fixture's streamed store: the load's store-plan branch, then
     /// `capacity` slots per layer in place of what the cap gives, and the
     /// fixed banks. Every slot starts empty.
-    #[cfg(test)]
-    pub(in super::super) fn stream_fixture_store(&mut self, capacity: usize) -> Result<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn stream_fixture_store(&mut self, capacity: usize) -> Result<()> {
         let routed = self.routed_expert_bytes()?;
         let fixed = self
             .hot_bytes()?
@@ -2696,15 +2694,15 @@ impl Store {
 
     /// The expert each slot of `layer` holds; `None` before the layer's
     /// first fill.
-    #[cfg(test)]
-    pub(in super::super) fn slot_occupants(&self, layer: usize) -> Option<Vec<Option<u32>>> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn slot_occupants(&self, layer: usize) -> Option<Vec<Option<u32>>> {
         self.slots.get(&layer).map(|slots| slots.occupants.clone())
     }
 
     /// The bytes of every slot bank, the slot count each layer's leases
     /// size new banks at, and whether the slot fills' readers are up.
-    #[cfg(test)]
-    pub(in super::super) fn slot_ledger(&self) -> (u64, Option<usize>, bool) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn slot_ledger(&self) -> (u64, Option<usize>, bool) {
         (
             self.slot_bytes,
             self.slot_capacity,
@@ -2713,22 +2711,22 @@ impl Store {
     }
 
     /// Each slot's age and the tick of `layer`; `None` before its first fill.
-    #[cfg(test)]
-    pub(in super::super) fn slot_ages(&self, layer: usize) -> Option<(Vec<u64>, u64)> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn slot_ages(&self, layer: usize) -> Option<(Vec<u64>, u64)> {
         self.slots
             .get(&layer)
             .map(|slots| (slots.ages.clone(), slots.tick))
     }
 
     /// The victims of the fill read ahead of its lease.
-    #[cfg(test)]
-    pub(in super::super) fn pending_victims(&self) -> Option<Vec<usize>> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn pending_victims(&self) -> Option<Vec<usize>> {
         self.pending_fill.as_ref().map(|fill| fill.chosen.clone())
     }
 
     /// The read bytes of each batch of the fill read ahead of its lease.
-    #[cfg(test)]
-    pub(in super::super) fn pending_batch_bytes(&self) -> Vec<u64> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn pending_batch_bytes(&self) -> Vec<u64> {
         self.pending_fill.as_ref().map_or_else(Vec::new, |fill| {
             fill.batches
                 .iter()
@@ -2738,15 +2736,16 @@ impl Store {
     }
 
     /// Bytes the slot fills' readers were handed so far.
-    #[cfg(test)]
-    pub(in super::super) fn slot_fill_submitted_bytes(&self) -> u64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn slot_fill_submitted_bytes(&self) -> u64 {
         self.slot_fill
             .as_ref()
             .map_or(0, |fill| fill.pool.submitted_bytes())
     }
 
     /// The bits of every bank plane's rows of `slots` in `layer`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[allow(clippy::unwrap_used)]
     pub(in super::super) fn slot_rows_bits(&self, layer: usize, slots: &[u32]) -> Vec<u32> {
         let Some(state) = self.slots.get(&layer) else {
             return Vec::new();
@@ -2778,16 +2777,16 @@ impl Store {
         bits
     }
 
-    #[cfg(test)]
-    pub(in super::super) fn slot_banks(&self, layer: usize) -> Option<[Arc<Weight>; 3]> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn slot_banks(&self, layer: usize) -> Option<[Arc<Weight>; 3]> {
         self.slots.get(&layer).map(|slots| slots.banks.clone())
     }
 
     /// Evict `expert` from `layer` as a fill would: its readers complete,
     /// its slot empties and the device map is rebuilt at its next use.
     /// Returns the emptied slot. Slot 0 must stay filled for a device pass.
-    #[cfg(test)]
-    pub(in super::super) fn evict_for_test(&mut self, layer: usize, expert: u32) -> Result<usize> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn evict_for_test(&mut self, layer: usize, expert: u32) -> Result<usize> {
         let slots = self
             .slots
             .get_mut(&layer)
@@ -2812,18 +2811,18 @@ impl Store {
 
     /// The store's planned bytes above what is live (Splash
     /// `hostHeldBackBytes`): the engine plan counts the store at its cap.
-    pub(in super::super) fn held_back_bytes(&self) -> u64 {
+    pub fn held_back_bytes(&self) -> u64 {
         self.cache_limit.saturating_sub(self.cache_bytes)
     }
 
     /// The bytes the store's ledger holds: banks, slots and cached rows.
-    pub(in super::super) fn ledgered_bytes(&self) -> u64 {
+    pub fn ledgered_bytes(&self) -> u64 {
         self.cache_bytes
     }
 
     /// Give `bytes` of a streamed store's cap back before any slot exists;
     /// false when the experts are whole or a slot was allocated.
-    pub(in super::super) fn lower_store_cap(&mut self, bytes: u64) -> Result<bool> {
+    pub fn lower_store_cap(&mut self, bytes: u64) -> Result<bool> {
         let Some(mut store) = self.store_plan else {
             return Ok(false);
         };
@@ -2860,7 +2859,7 @@ impl Store {
     }
 
     /// Publish the residency the load settled on.
-    pub(in super::super) fn publish_live(&self) {
+    pub fn publish_live(&self) {
         self.live.store(&self.plan);
     }
 
@@ -2880,7 +2879,7 @@ impl Store {
     ///   0-ULP `HostGate <-> Direct` parity)
     /// - each selected K-quant part (`Q4_K`/`Q5_K`/`Q6_K`) satisfies
     ///   `n_per_expert % 64 == 0`, `k % 256 == 0`, and `64 * row_bytes <= DIRECT_READ_BYTES`.
-    fn direct_part_layouts(&self, layer: usize, descriptors: &[Tensor; 3]) -> [OutLayout; 3] {
+    pub fn direct_part_layouts(&self, layer: usize, descriptors: &[Tensor; 3]) -> [OutLayout; 3] {
         let row_major = [OutLayout::RowMajor; 3];
         if !self.plan.direct || !moe_tiled64_enabled() || !self.embedding_is_bf16() {
             return row_major;
@@ -3006,7 +3005,7 @@ impl Store {
     /// True when `layer` is a full-residency direct layer whose routed expert
     /// banks are already published in 3D `Tiled64` layout or scheduled to
     /// publish in 3D `Tiled64` once `DirectFill` finishes that layer.
-    pub(in super::super) fn direct_layer_may_use_tiled64(&self, layer: usize) -> bool {
+    pub fn direct_layer_may_use_tiled64(&self, layer: usize) -> bool {
         if !self.plan.direct {
             return false;
         }
@@ -3129,7 +3128,7 @@ impl Store {
 
     /// Start or restart every unpublished direct layer. A previous failed
     /// worker is joined before its invalid layers are queued again.
-    pub(in super::super) fn start_direct_fill(&mut self) -> Result<()> {
+    pub fn start_direct_fill(&mut self) -> Result<()> {
         if !self.plan.direct || !self.gguf {
             return Ok(());
         }
@@ -3199,7 +3198,7 @@ impl Store {
     }
 
     fn wait_direct_layer(&mut self, layer: usize) -> Result<()> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         self.live.fill_hold.release();
         if self
             .slots
@@ -3246,21 +3245,21 @@ impl Store {
         }
     }
 
-    pub(in super::super) fn direct_fill_pass(&self) -> bool {
+    pub fn direct_fill_pass(&self) -> bool {
         self.plan.direct && self.direct_fill_pass
     }
 
     /// The routed experts run on per-layer slots that can miss: a partial
     /// GGUF store whose slot count is settled above zero.
-    pub(in super::super) fn slot_store(&self) -> bool {
+    pub fn slot_store(&self) -> bool {
         self.gguf
             && !self.plan.direct
             && self.slot_capacity.is_some_and(|slots| slots > 0)
             && direct_residency_available()
     }
 
-    #[cfg(test)]
-    pub(in super::super) fn set_direct_fill_pass_for_test(&mut self, active: bool) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_direct_fill_pass_for_test(&mut self, active: bool) {
         self.direct_fill_pass = active;
     }
 
@@ -3277,15 +3276,12 @@ impl Store {
 
     /// `finish_load` without the live host admission (see
     /// `prepare_fixture_mtp_expert_banks`).
-    #[cfg(test)]
-    pub(in super::super) fn finish_fixture_load(&mut self) -> Result<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn finish_fixture_load(&mut self) -> Result<()> {
         self.finish_load_with(&mut |_| Ok(()))
     }
 
-    pub(super) fn finish_load_with(
-        &mut self,
-        admit: &mut impl FnMut(u64) -> Result<()>,
-    ) -> Result<()> {
+    pub fn finish_load_with(&mut self, admit: &mut impl FnMut(u64) -> Result<()>) -> Result<()> {
         if !self.gguf && self.has_any_nvfp4_experts() {
             self.load_nvfp4_experts_with(admit)?;
         }
@@ -3301,18 +3297,14 @@ impl Store {
     /// Resumes any unpublished direct layers before a turn. The banks stay
     /// allocated and non-volatile until the model is released (Splash
     /// `ExpertStore` has no purgeable state and no timed purge).
-    pub(in super::super) fn begin_turn(&mut self) -> Result<()> {
+    pub fn begin_turn(&mut self) -> Result<()> {
         self.start_direct_fill()?;
         self.direct_fill_pass =
             self.plan.direct && self.slots.values().any(|slots| !slots.identity_ready());
         Ok(())
     }
 
-    pub(in super::super) fn expert_slot_capacity(
-        &mut self,
-        experts: usize,
-        top: usize,
-    ) -> Result<usize> {
+    pub fn expert_slot_capacity(&mut self, experts: usize, top: usize) -> Result<usize> {
         if self.full_residency() {
             return Ok(experts);
         }
@@ -3421,7 +3413,7 @@ impl Store {
     }
 
     /// Routed main-network expert bytes of the largest layer the slots serve.
-    fn largest_routed_layer_bytes(&self) -> Result<u64> {
+    pub fn largest_routed_layer_bytes(&self) -> Result<u64> {
         let mut layer_bytes = HashMap::<&str, u64>::new();
         for (name, tensor) in &self.tensors {
             if name.contains("_exps.weight")
@@ -3453,8 +3445,8 @@ impl Store {
             })
     }
 
-    pub(super) fn direct_layer(&self, names: &[String; 3]) -> bool {
-        #[cfg(test)]
+    pub fn direct_layer(&self, names: &[String; 3]) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
         if !self.direct_gguf {
             return false;
         }
@@ -3481,7 +3473,7 @@ impl Store {
     }
 
     /// Every layer's slot bank at the cached capacity, built or not.
-    pub(super) fn planned_slot_bytes(&self) -> Result<u64> {
+    pub fn planned_slot_bytes(&self) -> Result<u64> {
         let experts = self
             .metadata
             .get("qwen4exp.expert_count")
@@ -3553,7 +3545,7 @@ impl Store {
         }))
     }
 
-    pub(in super::super) fn expert_slots(
+    pub fn expert_slots(
         &mut self,
         layer: usize,
         experts: usize,
@@ -3604,7 +3596,7 @@ impl Store {
                 .count();
             self.count_slot_hits(resident as u64);
             self.count_slot_misses(missing.len() as u64);
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             {
                 let (leased, misses) = self.layer_leases.entry(layer).or_default();
                 leased.extend(&wanted);
@@ -3705,9 +3697,9 @@ impl Store {
         slots.readers.clear();
         // All wanted slots, including newly loaded misses, remain protected
         // for this call. Duplicate requested ids resolve to one slot.
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let chunk = if self.old_slot_fill { 8 } else { missing.len() };
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-hooks")))]
         let chunk = missing.len();
         for missing in missing.chunks(chunk) {
             let chosen = Self::victims(slots, wanted, missing)?;
@@ -3762,14 +3754,14 @@ impl Store {
     /// no bank, mapping or age: the lease of `ids` finishes the fill after
     /// the layer's readers completed, so the GPU computes the readers queued
     /// before it while the reads run. False when nothing is read ahead.
-    pub(in super::super) fn begin_expert_fill(
+    pub fn begin_expert_fill(
         &mut self,
         layer: usize,
         experts: usize,
         top: usize,
         ids: &[u32],
     ) -> Result<bool> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.old_slot_fill || self.no_fill_ahead {
             return Ok(false);
         }
@@ -3807,10 +3799,10 @@ impl Store {
             .ok_or_else(|| err("Qwen4 expert slots disappeared"))?;
         let (requests, batches, mut stats) =
             Self::plan_slot_fill(fill, &source, &descriptors, slots, &missing, &chosen)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let staged = fill.ring.len();
         let first_ticket = fill.begin(&source, &requests, &batches, slots)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             self.slot_fill_builds[1] += fill.ring.len() - staged;
         }
@@ -3867,7 +3859,7 @@ impl Store {
         self.preloaded.clear();
     }
 
-    pub(in super::super) fn device_slots_ready(&self, layers: usize) -> bool {
+    pub fn device_slots_ready(&self, layers: usize) -> bool {
         if self.plan.direct {
             return (0..layers).all(|layer| {
                 self.slots
@@ -3886,13 +3878,13 @@ impl Store {
     /// True only when direct residency is active and every layer `0..layers`
     /// has finished its direct fill into identity order (`0..num_experts`).
     /// Partial-slot streaming always returns `false`.
-    pub(in super::super) fn direct_identity_ready(&self, layers: usize) -> bool {
+    pub fn direct_identity_ready(&self, layers: usize) -> bool {
         self.plan.direct && self.device_slots_ready(layers)
     }
 
     /// Every one of `layers` holds every expert in a slot: no route of a
     /// prefill window can miss.
-    pub(in super::super) fn slots_hold_every_expert(&self, layers: usize) -> bool {
+    pub fn slots_hold_every_expert(&self, layers: usize) -> bool {
         (0..layers).all(|layer| {
             self.slots
                 .get(&layer)
@@ -3902,7 +3894,7 @@ impl Store {
 
     /// A store that can miss never runs a tentative prefill window: a miss
     /// fails a group of windows, and a one-window miss runs the window twice.
-    pub(in super::super) fn prefill_device_slots_ready(&self, layers: usize) -> bool {
+    pub fn prefill_device_slots_ready(&self, layers: usize) -> bool {
         if self.plan.direct {
             return (0..layers).all(|layer| {
                 self.slots
@@ -3922,7 +3914,7 @@ impl Store {
     /// Map absent experts to the initialized first slot while computing a
     /// tentative window. The original IDs, not these safe placeholders, decide
     /// commit. This keeps counting-sort permutations complete even on misses.
-    pub(in super::super) fn prefill_device_expert_slots(
+    pub fn prefill_device_expert_slots(
         &mut self,
         layer: usize,
         ids: &MxArray,
@@ -3957,7 +3949,7 @@ impl Store {
     /// Missing IDs map to the capacity sentinel, which the fused expert kernels
     /// handle without reading a bank. No bank or mapping may change during
     /// this tentative token; ordinary miss handling resumes after completion.
-    pub(in super::super) fn device_expert_slots(
+    pub fn device_expert_slots(
         &mut self,
         layer: usize,
         ids: &MxArray,
@@ -3995,7 +3987,7 @@ impl Store {
 
     /// Commit LRU ages only after the entire tentative token was a cache hit.
     /// A miss changes neither the bank contents nor their host bookkeeping.
-    pub(in super::super) fn commit_device_routes(
+    pub fn commit_device_routes(
         &mut self,
         layers: &[usize],
         ids: &[u32],
@@ -4111,7 +4103,7 @@ impl Store {
     /// every retained reader together, including independent earlier outputs,
     /// before releasing their leases. This prevents periodic per-layer waits
     /// on the eighth hit-only token and retains the ordinary miss protection.
-    pub(in super::super) fn complete_device_readers(&mut self) -> Result<()> {
+    pub fn complete_device_readers(&mut self) -> Result<()> {
         if self.full_residency() {
             return Ok(());
         }
@@ -4124,11 +4116,7 @@ impl Store {
         Ok(())
     }
 
-    pub(in super::super) fn finish_expert_slots(
-        &mut self,
-        layer: usize,
-        output: &MxArray,
-    ) -> Result<()> {
+    pub fn finish_expert_slots(&mut self, layer: usize, output: &MxArray) -> Result<()> {
         if self.full_residency() {
             return Ok(());
         }
@@ -4147,11 +4135,7 @@ impl Store {
         Ok(())
     }
 
-    pub(in super::super) fn complete_expert_window(
-        &mut self,
-        layer: usize,
-        reduced: &MxArray,
-    ) -> Result<()> {
+    pub fn complete_expert_window(&mut self, layer: usize, reduced: &MxArray) -> Result<()> {
         if self.full_residency() {
             return MxArray::eval_arrays_with_context(&[reduced], "qwen4::direct::complete_window");
         }
@@ -4173,11 +4157,7 @@ impl Store {
     /// still completes this lease before any slot buffer is overwritten.
     /// At most one deferred reduced window survives in the entire store, so
     /// retained scratch does not grow with the checkpoint's layer count.
-    pub(in super::super) fn defer_expert_reduction(
-        &mut self,
-        layer: usize,
-        reduced: &MxArray,
-    ) -> Result<()> {
+    pub fn defer_expert_reduction(&mut self, layer: usize, reduced: &MxArray) -> Result<()> {
         if self.full_residency() {
             MxArray::async_eval_arrays(&[reduced]);
             return Ok(());
@@ -4202,677 +4182,5 @@ impl Store {
             self.deferred_reduction_layer = Some(layer);
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod step5c_direct_fill_tests {
-    use super::*;
-
-    fn fake_bank(
-        mode: &str,
-        bits: i32,
-        group: i32,
-        has_scales: bool,
-        has_biases: bool,
-    ) -> Arc<Weight> {
-        let z = || MxArray::zeros(&[1, 1], Some(DType::Uint32)).unwrap();
-        Arc::new(Weight {
-            values: z(),
-            dense_bf16: None,
-            scales: has_scales.then(z),
-            biases: has_biases.then(z),
-            group,
-            bits,
-            mode: mode.into(),
-            q8_symmetric_128: false,
-            qlinear: None,
-        })
-    }
-
-    #[test]
-    fn fused_bank_modes_admits_kquant_gate_up_and_kquant_or_affine_down() {
-        for (gu_mode, gu_bits, gu_group) in [("q4k", 4, 32), ("q5k", 5, 32), ("q6k", 6, 16)] {
-            for (dn_mode, dn_bits, dn_group) in [
-                ("affine", 5, 32),
-                ("affine", 8, 32),
-                ("q4k", 4, 32),
-                ("q5k", 5, 32),
-                ("q6k", 6, 16),
-            ] {
-                let banks = [
-                    fake_bank(gu_mode, gu_bits, gu_group, true, true),
-                    fake_bank(gu_mode, gu_bits, gu_group, true, true),
-                    fake_bank(dn_mode, dn_bits, dn_group, true, true),
-                ];
-                assert!(
-                    fused_bank_modes(&banks),
-                    "expected fused_bank_modes to admit GU=({gu_mode},{gu_bits},{gu_group}) DN=({dn_mode},{dn_bits},{dn_group})"
-                );
-            }
-        }
-        // Reject mismatched gate/up modes.
-        assert!(!fused_bank_modes(&[
-            fake_bank("q4k", 4, 32, true, true),
-            fake_bank("q5k", 5, 32, true, true),
-            fake_bank("q6k", 6, 16, true, true),
-        ]));
-        // Reject affine gate/up.
-        assert!(!fused_bank_modes(&[
-            fake_bank("affine", 5, 32, true, true),
-            fake_bank("affine", 5, 32, true, true),
-            fake_bank("affine", 5, 32, true, true),
-        ]));
-        // Reject wrong group size for q6k or q5k.
-        assert!(!fused_bank_modes(&[
-            fake_bank("q6k", 6, 32, true, true),
-            fake_bank("q6k", 6, 32, true, true),
-            fake_bank("q6k", 6, 16, true, true),
-        ]));
-        // Reject missing scales/biases.
-        assert!(!fused_bank_modes(&[
-            fake_bank("q4k", 4, 32, true, true),
-            fake_bank("q4k", 4, 32, true, true),
-            fake_bank("q5k", 5, 32, true, false),
-        ]));
-    }
-
-    #[test]
-    fn coalesced_direct_fill_matches_cpu_import_across_layers_and_does_not_starve_on_rows_pending()
-    {
-        if !gpu_repack_available() {
-            return;
-        }
-        let _host = super::super::super::memory::scoped_fixture_host();
-        let dir =
-            std::env::temp_dir().join(format!("qwen4-step5c-coalesced-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = Cleanup(dir.clone());
-        let path = dir.join("q5k_q6k_experts.gguf");
-
-        // Build a 2-layer, 6-expert GGUF with Q5_K gate/up + Q6_K down (Qwen4-35B-A3B layout!).
-        const LAYERS: usize = 2;
-        const EXPERTS: usize = 6;
-        // (part, rows, k, gguf_type_id, row_bytes):
-        // Q5_K (13): 176 B / 256 vals; Q6_K (14): 210 B / 256 vals.
-        const PARTS: [(&str, usize, usize, u32, usize); 3] = [
-            ("gate", 32, 256, 13, 176),
-            ("up", 32, 256, 13, 176),
-            ("down", 64, 256, 14, 210),
-        ];
-        let string = |buf: &mut Vec<u8>, s: &str| {
-            buf.extend((s.len() as u64).to_le_bytes());
-            buf.extend(s.bytes());
-        };
-        let mut b = b"GGUF".to_vec();
-        b.extend(3u32.to_le_bytes());
-        b.extend(((LAYERS * PARTS.len()) as u64).to_le_bytes());
-        b.extend(3u64.to_le_bytes());
-        string(&mut b, "general.architecture");
-        b.extend(8u32.to_le_bytes());
-        string(&mut b, "qwen4exp");
-        string(&mut b, "qwen4exp.expert_count");
-        b.extend(4u32.to_le_bytes());
-        b.extend((EXPERTS as u32).to_le_bytes());
-        string(&mut b, "qwen4exp.expert_used_count");
-        b.extend(4u32.to_le_bytes());
-        b.extend(2u32.to_le_bytes());
-        let mut offset = 0u64;
-        for layer in 0..LAYERS {
-            for (part, rows, k, ty, row_bytes) in PARTS {
-                string(&mut b, &format!("blk.{layer}.ffn_{part}_exps.weight"));
-                b.extend(3u32.to_le_bytes());
-                for d in [k as u64, rows as u64, EXPERTS as u64] {
-                    b.extend(d.to_le_bytes());
-                }
-                b.extend(ty.to_le_bytes());
-                b.extend(offset.to_le_bytes());
-                offset += (EXPERTS * rows * row_bytes) as u64;
-            }
-        }
-        while !b.len().is_multiple_of(32) {
-            b.push(0);
-        }
-        let mut state = 0x51a7_9b3du32;
-        for _ in 0..offset {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            b.push((state >> 24) as u8);
-        }
-        std::fs::write(&path, b).unwrap();
-
-        let mut store = Store::open_fixture(&path, Some(&dir)).unwrap();
-        store.plan_fixture_store().unwrap();
-        assert!(
-            store
-                .select_direct_residency_with(
-                    EXPERTS,
-                    0,
-                    &mut super::super::super::memory::direct_gate,
-                    &mut |_| Ok(()),
-                )
-                .unwrap()
-        );
-        assert!(store.plan.direct);
-        assert!(
-            store.prefill_device_slots_ready(LAYERS),
-            "Q5_K GU + Q6_K DN direct banks must pass prefill_device_slots_ready"
-        );
-
-        // Verify coalescing produces 3 tensors/layer (not 3 * EXPERTS = 18).
-        let source = store.gguf_source.as_ref().unwrap();
-        let descs = [
-            store
-                .descriptor("blk.0.ffn_gate_exps.weight")
-                .unwrap()
-                .clone(),
-            store
-                .descriptor("blk.0.ffn_up_exps.weight")
-                .unwrap()
-                .clone(),
-            store
-                .descriptor("blk.0.ffn_down_exps.weight")
-                .unwrap()
-                .clone(),
-        ];
-        let experts: Vec<u32> = (0..EXPERTS as u32).collect();
-        let chosen: Vec<usize> = (0..EXPERTS).collect();
-        let row_major = [OutLayout::RowMajor; 3];
-        let (reqs_c, infos_c, stats_c) = direct_requests(
-            source,
-            &descs,
-            &store.slots[&0],
-            &experts,
-            &chosen,
-            &row_major,
-            true,
-        )
-        .unwrap();
-        let (reqs_u, infos_u, stats_u) = direct_requests(
-            source,
-            &descs,
-            &store.slots[&0],
-            &experts,
-            &chosen,
-            &row_major,
-            false,
-        )
-        .unwrap();
-        assert_eq!(reqs_c.len(), 3);
-        assert_eq!(infos_c.len(), 3);
-        assert_eq!(reqs_u.len(), 3 * EXPERTS);
-        assert_eq!(infos_u.len(), 3 * EXPERTS);
-        assert_eq!(stats_c.source_bytes, stats_u.source_bytes);
-        assert_eq!(stats_c.bank_bytes, stats_u.bank_bytes);
-
-        // Simulate 45,000 cold PLE rows pending during Turn 1: DirectFill MUST NOT starve!
-        store.rows_pending.store(45_000, Ordering::Release);
-        store.begin_turn().unwrap();
-        for layer in 0..LAYERS {
-            let (banks, local, capacity) = store
-                .expert_slots(layer, EXPERTS, 2, &experts)
-                .unwrap()
-                .unwrap();
-            assert_eq!(capacity, EXPERTS);
-            assert_eq!(local, experts);
-            for (part, (part_name, rows, ..)) in PARTS.iter().enumerate() {
-                let name = format!("blk.{layer}.ffn_{part_name}_exps.weight");
-                let chunks: Vec<_> = (0..EXPERTS)
-                    .map(|e| {
-                        store
-                            .descriptor(&name)
-                            .unwrap()
-                            .import_rows(e * rows, *rows)
-                            .map(Arc::new)
-                    })
-                    .collect::<Result<_>>()
-                    .unwrap();
-                let oracle = Weight::concatenate_rows(&chunks).unwrap();
-                assert_eq!(
-                    &*banks[part].values.to_uint32().unwrap(),
-                    &*oracle.values.to_uint32().unwrap(),
-                    "{name} values mismatch"
-                );
-                let f32_bits = |arr: &MxArray| -> Vec<u32> {
-                    arr.astype(DType::Float32)
-                        .unwrap()
-                        .to_float32()
-                        .unwrap()
-                        .iter()
-                        .map(|v| v.to_bits())
-                        .collect()
-                };
-                assert_eq!(
-                    f32_bits(banks[part].scales.as_ref().unwrap()),
-                    f32_bits(oracle.scales.as_ref().unwrap()),
-                    "{name} scales mismatch"
-                );
-                assert_eq!(
-                    f32_bits(banks[part].biases.as_ref().unwrap()),
-                    f32_bits(oracle.biases.as_ref().unwrap()),
-                    "{name} biases mismatch"
-                );
-            }
-        }
-        store.rows_pending.store(0, Ordering::Release);
-        assert!(store.device_slots_ready(LAYERS));
-    }
-
-    #[test]
-    fn moe_tiled64_env_toggle_and_legacy_override() {
-        assert!(moe_tiled64_env_enabled(None));
-        assert!(moe_tiled64_env_enabled(Some("0")));
-        assert!(moe_tiled64_env_enabled(Some("false")));
-        assert!(moe_tiled64_env_enabled(Some("OFF")));
-        assert!(moe_tiled64_env_enabled(Some("no")));
-        assert!(!moe_tiled64_env_enabled(Some("1")));
-        assert!(!moe_tiled64_env_enabled(Some(" true ")));
-        assert!(!moe_tiled64_env_enabled(Some("YES")));
-        assert!(!moe_tiled64_env_enabled(Some("on")));
-    }
-
-    #[test]
-    fn tiled64_direct_fill_repacks_3d_kquant_banks_and_gates_fallbacks() {
-        let _host = super::super::super::memory::scoped_fixture_host();
-        let dir =
-            std::env::temp_dir().join(format!("qwen4-tiled64-routed-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = Cleanup(dir.clone());
-        let path = dir.join("qwen4_35b_tiled64.gguf");
-
-        // Build a 2-layer, 2-expert GGUF with Q4_K/Q5_K/Q6_K routed experts
-        // and Q8_0 shared experts (H=256, I=256: both multiples of 64 and 256).
-        const LAYERS: usize = 2;
-        const EXPERTS: usize = 2;
-        const H: usize = 256;
-        const I: usize = 256;
-        // (part, n, k, gguf_type_id, row_bytes, unit_words, b_per_sb)
-        const LAYER_PARTS: [[(&str, usize, usize, u32, usize, i64, i64); 3]; LAYERS] = [
-            [
-                ("gate", I, H, 12, 144, 4, 2), // Q4_K
-                ("up", I, H, 12, 144, 4, 2),   // Q4_K
-                ("down", H, I, 13, 176, 5, 2), // Q5_K
-            ],
-            [
-                ("gate", I, H, 13, 176, 5, 2), // Q5_K
-                ("up", I, H, 13, 176, 5, 2),   // Q5_K
-                ("down", H, I, 14, 210, 6, 1), // Q6_K
-            ],
-        ];
-        // Q8_0 (type 8): 34 bytes per 32-value block -> 272 bytes/row for K=256.
-        const SHEXP_ROW_BYTES: usize = (H / 32) * 34;
-        const SHEXP_PARTS: [(&str, usize, usize); 3] =
-            [("gate", I, H), ("up", I, H), ("down", H, I)];
-
-        let string = |buf: &mut Vec<u8>, s: &str| {
-            buf.extend((s.len() as u64).to_le_bytes());
-            buf.extend(s.bytes());
-        };
-        let tensor_count = (1 + LAYERS * (3 + SHEXP_PARTS.len())) as u64;
-        let mut b = b"GGUF".to_vec();
-        b.extend(3u32.to_le_bytes());
-        b.extend(tensor_count.to_le_bytes());
-        b.extend(3u64.to_le_bytes());
-        string(&mut b, "general.architecture");
-        b.extend(8u32.to_le_bytes());
-        string(&mut b, "qwen4exp");
-        string(&mut b, "qwen4exp.expert_count");
-        b.extend(4u32.to_le_bytes());
-        b.extend((EXPERTS as u32).to_le_bytes());
-        string(&mut b, "qwen4exp.expert_used_count");
-        b.extend(4u32.to_le_bytes());
-        b.extend(2u32.to_le_bytes());
-
-        let mut offset = 0u64;
-        // Quantized `token_embd.weight` (`[4, H]`, Q8_0) so `embedding_is_bf16()` is true.
-        string(&mut b, "token_embd.weight");
-        b.extend(2u32.to_le_bytes());
-        for d in [H as u64, 4u64] {
-            b.extend(d.to_le_bytes());
-        }
-        b.extend(8u32.to_le_bytes()); // Q8_0
-        b.extend(offset.to_le_bytes());
-        offset += (4 * SHEXP_ROW_BYTES) as u64;
-        for (layer, parts) in LAYER_PARTS.iter().enumerate() {
-            for &(part, rows, k, ty, row_bytes, ..) in parts {
-                string(&mut b, &format!("blk.{layer}.ffn_{part}_exps.weight"));
-                b.extend(3u32.to_le_bytes());
-                for d in [k as u64, rows as u64, EXPERTS as u64] {
-                    b.extend(d.to_le_bytes());
-                }
-                b.extend(ty.to_le_bytes());
-                b.extend(offset.to_le_bytes());
-                offset += (EXPERTS * rows * row_bytes) as u64;
-            }
-            for &(part, rows, k) in &SHEXP_PARTS {
-                string(&mut b, &format!("blk.{layer}.ffn_{part}_shexp.weight"));
-                b.extend(2u32.to_le_bytes());
-                for d in [k as u64, rows as u64] {
-                    b.extend(d.to_le_bytes());
-                }
-                b.extend(8u32.to_le_bytes()); // Q8_0
-                b.extend(offset.to_le_bytes());
-                offset += (rows * SHEXP_ROW_BYTES) as u64;
-            }
-        }
-        while !b.len().is_multiple_of(32) {
-            b.push(0);
-        }
-        let mut state = 0x71ed_6401u32;
-        for _ in 0..offset {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            b.push((state >> 24) as u8);
-        }
-        std::fs::write(&path, b).unwrap();
-
-        let mut store = Store::open_fixture(&path, Some(&dir)).unwrap();
-        store.plan_fixture_store().unwrap();
-        if !gpu_repack_available() {
-            return;
-        }
-        assert!(
-            store
-                .select_direct_residency_with(
-                    EXPERTS,
-                    0,
-                    &mut super::super::super::memory::direct_gate,
-                    &mut |_| Ok(()),
-                )
-                .unwrap()
-        );
-        assert!(store.plan.direct);
-
-        let descs0 = [
-            store
-                .descriptor("blk.0.ffn_gate_exps.weight")
-                .unwrap()
-                .clone(),
-            store
-                .descriptor("blk.0.ffn_up_exps.weight")
-                .unwrap()
-                .clone(),
-            store
-                .descriptor("blk.0.ffn_down_exps.weight")
-                .unwrap()
-                .clone(),
-        ];
-
-        // Verify non-resident shared experts stay RowMajor before `prepare_fixture_hot`.
-        assert_eq!(
-            store.direct_part_layouts(0, &descs0),
-            [OutLayout::RowMajor; 3],
-            "layer with non-resident shared experts must stay RowMajor"
-        );
-        store.prepare_fixture_hot().unwrap();
-
-        // Verify fallback exclusions stay RowMajor even when Tiled64 is enabled.
-        store.plan.direct = false;
-        assert_eq!(
-            store.direct_part_layouts(0, &descs0),
-            [OutLayout::RowMajor; 3]
-        );
-        store.plan.direct = true;
-
-        // F32 / F16 `token_embd.weight` produces non-BF16 activations, so Tiled64 must stay off.
-        {
-            let saved_embd = store
-                .tensors
-                .get("token_embd.weight")
-                .unwrap()
-                .encoding
-                .clone();
-            store.tensors.get_mut("token_embd.weight").unwrap().encoding =
-                Encoding::Gguf(GgufTensorType::F32);
-            assert_eq!(
-                store.direct_part_layouts(0, &descs0),
-                [OutLayout::RowMajor; 3],
-                "F32 token_embd must keep direct expert banks RowMajor"
-            );
-            store.tensors.get_mut("token_embd.weight").unwrap().encoding =
-                Encoding::Gguf(GgufTensorType::F16);
-            assert_eq!(
-                store.direct_part_layouts(0, &descs0),
-                [OutLayout::RowMajor; 3],
-                "F16 token_embd must keep direct expert banks RowMajor"
-            );
-            store.tensors.get_mut("token_embd.weight").unwrap().encoding = saved_embd;
-        }
-
-        // Removing a resident shared-expert bank must keep the layer RowMajor even when
-        // its descriptor is valid Q8_0.
-        let saved_bank = store.banks.remove("blk.0.ffn_down_shexp.weight").unwrap();
-        assert_eq!(
-            store.direct_part_layouts(0, &descs0),
-            [OutLayout::RowMajor; 3],
-            "layer with non-resident shared expert bank must stay RowMajor"
-        );
-        store
-            .banks
-            .insert("blk.0.ffn_down_shexp.weight".into(), saved_bank);
-
-        let saved_shexp = store.tensors.remove("blk.0.ffn_down_shexp.weight").unwrap();
-        assert_eq!(
-            store.direct_part_layouts(0, &descs0),
-            [OutLayout::RowMajor; 3],
-            "layer missing Q8_0 shared expert must stay RowMajor"
-        );
-        let mut non_q8 = saved_shexp.clone();
-        non_q8.encoding = Encoding::Gguf(GgufTensorType::Q5K);
-        store
-            .tensors
-            .insert("blk.0.ffn_down_shexp.weight".into(), non_q8);
-        assert_eq!(
-            store.direct_part_layouts(0, &descs0),
-            [OutLayout::RowMajor; 3],
-            "layer with non-Q8_0 shared expert must stay RowMajor"
-        );
-        store
-            .tensors
-            .insert("blk.0.ffn_down_shexp.weight".into(), saved_shexp);
-
-        // Verify Flash-Next affine-down shape (H=2560, I=640, top_k=10, Q5_1 down) stays RowMajor.
-        {
-            let mut flash_descs = descs0.clone();
-            flash_descs[0].shape = vec![EXPERTS, 640, 2560];
-            flash_descs[1].shape = vec![EXPERTS, 640, 2560];
-            flash_descs[2].shape = vec![EXPERTS, 2560, 640];
-            flash_descs[2].encoding = Encoding::Gguf(GgufTensorType::Q5_1);
-            let old_top = store.metadata.insert(
-                "qwen4exp.expert_used_count".into(),
-                GgufMetaValue::Uint32(10),
-            );
-            let old_sg = store
-                .tensors
-                .get_mut("blk.0.ffn_gate_shexp.weight")
-                .unwrap()
-                .shape
-                .clone();
-            let old_su = store
-                .tensors
-                .get_mut("blk.0.ffn_up_shexp.weight")
-                .unwrap()
-                .shape
-                .clone();
-            let old_sd = store
-                .tensors
-                .get_mut("blk.0.ffn_down_shexp.weight")
-                .unwrap()
-                .shape
-                .clone();
-            store
-                .tensors
-                .get_mut("blk.0.ffn_gate_shexp.weight")
-                .unwrap()
-                .shape = vec![640, 2560];
-            store
-                .tensors
-                .get_mut("blk.0.ffn_up_shexp.weight")
-                .unwrap()
-                .shape = vec![640, 2560];
-            store
-                .tensors
-                .get_mut("blk.0.ffn_down_shexp.weight")
-                .unwrap()
-                .shape = vec![2560, 640];
-            assert_eq!(
-                store.direct_part_layouts(0, &flash_descs),
-                [OutLayout::RowMajor; 3],
-                "Flash-Next affine-down parity shape must stay RowMajor"
-            );
-            store
-                .tensors
-                .get_mut("blk.0.ffn_gate_shexp.weight")
-                .unwrap()
-                .shape = old_sg;
-            store
-                .tensors
-                .get_mut("blk.0.ffn_up_shexp.weight")
-                .unwrap()
-                .shape = old_su;
-            store
-                .tensors
-                .get_mut("blk.0.ffn_down_shexp.weight")
-                .unwrap()
-                .shape = old_sd;
-            if let Some(v) = old_top {
-                store
-                    .metadata
-                    .insert("qwen4exp.expert_used_count".into(), v);
-            }
-        }
-
-        if !moe_tiled64_enabled() {
-            return;
-        }
-        assert_eq!(
-            store.direct_part_layouts(0, &descs0),
-            [OutLayout::Tiled64; 3],
-            "eligible 35B-shaped K-quant direct layer must select Tiled64"
-        );
-        assert!(store.direct_layer_may_use_tiled64(0));
-        assert!(store.direct_layer_may_use_tiled64(1));
-
-        // Verify Tiled64 band planning aligns every band to 64 rows.
-        let experts: Vec<u32> = (0..EXPERTS as u32).collect();
-        let chosen: Vec<usize> = (0..EXPERTS).collect();
-        let source = store.gguf_source.as_ref().unwrap();
-        let planned = plan_direct_layer(
-            source,
-            &descs0,
-            &store.slots[&0],
-            &experts,
-            &chosen,
-            &[OutLayout::Tiled64; 3],
-            true,
-        )
-        .unwrap();
-        for batch in &planned.batches {
-            for band in &batch.bands {
-                assert_eq!(band.row0 % 64, 0, "Tiled64 band row0 must be 64-aligned");
-                assert_eq!(band.rows % 64, 0, "Tiled64 band rows must be 64-aligned");
-            }
-        }
-
-        // Run DirectFill and verify 3D shapes + bit-exact Tiled64 payload vs CPU oracle.
-        store.begin_turn().unwrap();
-        for (layer, parts) in LAYER_PARTS.iter().enumerate() {
-            let (banks, local, capacity) = store
-                .expert_slots(layer, EXPERTS, 2, &experts)
-                .unwrap()
-                .unwrap();
-            assert_eq!(capacity, EXPERTS);
-            assert_eq!(local, experts);
-            assert!(fused_bank_modes(&banks));
-            assert!(store.direct_layer_may_use_tiled64(layer));
-
-            let f32_bits = |arr: &MxArray| -> Vec<u32> {
-                arr.astype(DType::Float32)
-                    .unwrap()
-                    .to_float32()
-                    .unwrap()
-                    .iter()
-                    .map(|v| v.to_bits())
-                    .collect()
-            };
-            for (part, &(part_name, rows, k, _, _, unit_words, b_per_sb)) in
-                parts.iter().enumerate()
-            {
-                let tiles = (EXPERTS * (rows / 64)) as i64;
-                let k_i64 = k as i64;
-                assert_eq!(
-                    &*banks[part].values.shape().unwrap(),
-                    &[tiles, k_i64 / 32, 64 * unit_words],
-                    "L{layer} {part_name} values 3D Tiled64 shape mismatch"
-                );
-                assert_eq!(
-                    &*banks[part].scales.as_ref().unwrap().shape().unwrap(),
-                    &[tiles, k_i64 / 256, 64 * 16],
-                    "L{layer} {part_name} scales 3D Tiled64 shape mismatch"
-                );
-                assert_eq!(
-                    &*banks[part].biases.as_ref().unwrap().shape().unwrap(),
-                    &[tiles, k_i64 / 256, 64 * b_per_sb],
-                    "L{layer} {part_name} biases 3D Tiled64 shape mismatch"
-                );
-
-                let name = format!("blk.{layer}.ffn_{part_name}_exps.weight");
-                let chunks: Vec<_> = (0..EXPERTS)
-                    .map(|e| {
-                        store
-                            .descriptor(&name)
-                            .unwrap()
-                            .import_rows(e * rows, rows)
-                            .map(Arc::new)
-                    })
-                    .collect::<Result<_>>()
-                    .unwrap();
-                let oracle = Weight::concatenate_rows(&chunks).unwrap();
-                assert_eq!(
-                    banks[part].bytes().unwrap(),
-                    oracle.bytes().unwrap(),
-                    "{name} zero-copy 3D Tiled64 bank must preserve exact byte size"
-                );
-                let exp_w =
-                    crate::models::quant_dispatch::kquant_tile_rows(&oracle.values, unit_words)
-                        .unwrap();
-                let exp_s = crate::models::quant_dispatch::kquant_tile_rows(
-                    oracle.scales.as_ref().unwrap(),
-                    16,
-                )
-                .unwrap();
-                let exp_b = crate::models::quant_dispatch::kquant_tile_rows(
-                    oracle.biases.as_ref().unwrap(),
-                    b_per_sb,
-                )
-                .unwrap();
-                assert_eq!(
-                    &*banks[part].values.to_uint32().unwrap(),
-                    &*exp_w.to_uint32().unwrap(),
-                    "{name} Tiled64 values mismatch vs kquant_tile_rows oracle"
-                );
-                assert_eq!(
-                    f32_bits(banks[part].scales.as_ref().unwrap()),
-                    f32_bits(&exp_s),
-                    "{name} Tiled64 scales mismatch vs kquant_tile_rows oracle"
-                );
-                assert_eq!(
-                    f32_bits(banks[part].biases.as_ref().unwrap()),
-                    f32_bits(&exp_b),
-                    "{name} Tiled64 biases mismatch vs kquant_tile_rows oracle"
-                );
-            }
-        }
-        assert!(store.device_slots_ready(LAYERS));
     }
 }

@@ -119,7 +119,7 @@ impl MxArray {
     /// Slice array along a single axis
     /// Helper for slicing one axis while keeping others full
     /// Optimized to avoid shape allocation
-    pub(crate) fn slice_axis(&self, axis: usize, start: i64, end: i64) -> Result<MxArray> {
+    pub fn slice_axis(&self, axis: usize, start: i64, end: i64) -> Result<MxArray> {
         let handle = unsafe { sys::mlx_array_slice_axis(self.handle.0, axis, start, end) };
         MxArray::from_handle(handle, "array_slice_axis")
     }

@@ -279,7 +279,7 @@ pub(crate) mod verify_order {
 
 /// Blocks one growth adds to a runway paged pool: the whole blocks nearest
 /// Splash's extent target, at least one.
-pub(crate) fn runway_pool_extent_blocks(bytes_per_block: u64) -> u32 {
+pub fn runway_pool_extent_blocks(bytes_per_block: u64) -> u32 {
     let bytes_per_block = bytes_per_block.max(1);
     ((EXTENT_TARGET_BYTES + bytes_per_block / 2) / bytes_per_block).clamp(1, u64::from(u32::MAX))
         as u32

@@ -499,7 +499,7 @@ impl Inkling2CudaVisitCache {
 
 /// Complete 48-visit CUDA KV + ShortConv state for one active Inkling-2-Mini session.
 #[derive(Clone)]
-pub(crate) struct Inkling2CudaCache {
+pub struct Inkling2CudaCache {
     pub(crate) visits: Vec<Inkling2CudaVisitCache>,
     pub(crate) conv_state: Inkling2ShortConvState,
     pub(crate) pos_offset: usize,

@@ -11,7 +11,7 @@ use crate::engine::backend::ChatBackend;
 use crate::engine::cmd::{ChatCmd, FromTrainCmd, TrainCmd, handle_chat_cmd};
 use crate::model_thread::ResponseTx;
 
-pub(crate) enum ModelCommand<C = Infallible> {
+pub enum ModelCommand<C = Infallible> {
     Chat(Box<ChatCmd>),
     SchedulerStats {
         reply: ResponseTx<SchedulerStatsJs>,
@@ -24,7 +24,7 @@ pub(crate) enum ModelCommand<C = Infallible> {
 
 /// Executes a family's additional operation on its owning model thread.
 /// These commands are ordered barriers in the shared scheduler.
-pub(crate) trait FamilyCommand<B>: Send + 'static {
+pub trait FamilyCommand<B>: Send + 'static {
     fn execute(self, backend: &mut B);
 }
 
@@ -35,7 +35,7 @@ impl<B> FamilyCommand<B> for Infallible {
 }
 
 impl<C> ModelCommand<C> {
-    pub(crate) fn from_chat(command: ChatCmd) -> Self {
+    pub fn from_chat(command: ChatCmd) -> Self {
         Self::Chat(Box::new(command))
     }
 

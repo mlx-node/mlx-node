@@ -6,13 +6,13 @@ use crate::tokenizer::ChatMessage;
 use napi::bindgen_prelude::*;
 use std::sync::Arc;
 
-pub(crate) const IMAGE_TOKEN_ID: i32 = 248056;
+pub const IMAGE_TOKEN_ID: i32 = 248056;
 
 /// Compute the per-image merged-token count from a processed grid_thw
 /// array. Each entry is the number of `IMAGE_TOKEN_ID` slots that image
 /// must occupy in the prompt so the vision embeddings align 1:1 with the
 /// corresponding token positions.
-pub(crate) fn compute_image_token_counts_per_image(
+pub fn compute_image_token_counts_per_image(
     grid: &MxArray,
     spatial_merge_size: i32,
 ) -> Result<Vec<usize>> {
@@ -82,7 +82,7 @@ pub(crate) fn expanded_image_prompt_len_with_token_id(
 /// It reads encoded image dimensions and applies the loaded Qwen processor's
 /// smart-resize geometry, but never creates normalized pixel tensors, MLX
 /// arrays, vision features, or KV state.
-pub(crate) fn plan_expanded_image_prompt_len(
+pub fn plan_expanded_image_prompt_len(
     image_processor: &QwenImageProcessor,
     spatial_merge_size: i32,
     tokens: &[u32],
@@ -115,7 +115,7 @@ pub(crate) fn plan_expanded_image_prompt_len(
 /// template owns marker placement; inserting a fallback run after BOS would
 /// move vision tokens outside the user turn and produce invalid M-RoPE
 /// positions.
-pub(crate) fn inject_image_placeholders(
+pub fn inject_image_placeholders(
     tokens: &[u32],
     per_image_token_counts: &[usize],
 ) -> Result<Vec<u32>> {
@@ -179,7 +179,7 @@ image(s); expected {image_count} unexpanded marker(s) or {expanded_count} alread
 /// Image tokens get 2D spatial positions based on grid_thw.
 ///
 /// Returns (position_ids [3, B, T], rope_deltas)
-pub(crate) fn get_rope_index(
+pub fn get_rope_index(
     input_ids: &MxArray,
     image_grid_thw: Option<&MxArray>,
     spatial_merge_size: i32,
@@ -810,7 +810,7 @@ fn probe_header_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
 
 /// Optional admission budget, checked from encoded headers before image decode.
 #[derive(Clone, Copy)]
-pub(crate) struct ImageLimits {
+pub struct ImageLimits {
     pub max_images: usize,
     pub max_pixels: u64,
     pub max_total_pixels: u64,
@@ -922,7 +922,7 @@ impl ImageLimits {
         Ok(dims)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn validate(&self, images: &[Vec<u8>]) -> Result<()> {
         self.validate_dimensions(images).map(|_| ())
     }
@@ -930,7 +930,7 @@ impl ImageLimits {
 
 /// Exact, non-mutating prompt planning for Qwen NAPI wrappers. Copy inputs
 /// before entering the worker so no JS backing-store references cross threads.
-pub(crate) async fn expanded_prompt_token_count(
+pub async fn expanded_prompt_token_count(
     image_processor: Option<Arc<QwenImageProcessor>>,
     spatial_merge_size: i32,
     prompt_tokens: Uint32Array,

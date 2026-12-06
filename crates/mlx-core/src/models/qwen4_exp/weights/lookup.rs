@@ -21,7 +21,7 @@ const MAX_CONCAT_FANIN: usize = 32;
 /// GGML 16-entry non-linear codebook for `IQ4_NL` (matches `kIQ4NLValues` in
 /// `crates/mlx-sys/src/metal/kquant/kquant.h` and `mlx_kquant.cpp`).
 #[cfg(unix)]
-const KVALUES_IQ4NL: [i8; 16] = [
+pub const KVALUES_IQ4NL: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
 
@@ -48,7 +48,7 @@ fn f32_to_bf16_rne_finite(v: f32) -> u16 {
     allow(dead_code)
 )]
 #[inline]
-fn decode_iq4nl_row_bf16_scalar(src: &[u8], dst: &mut [u16]) {
+pub fn decode_iq4nl_row_bf16_scalar(src: &[u8], dst: &mut [u16]) {
     debug_assert_eq!(dst.len() % 32, 0);
     debug_assert_eq!(src.len(), (dst.len() / 32) * 18);
     for (blk, out) in src
@@ -190,7 +190,7 @@ unsafe fn decode_iq4nl_row_bf16_neon(src: &[u8], dst: &mut [u16]) {
 /// bit-for-bit (0 ULP) across all 65,536 `f16` scales.
 #[cfg(unix)]
 #[inline]
-pub(super) fn decode_iq4nl_row_bf16(src: &[u8], dst: &mut [u16]) {
+pub fn decode_iq4nl_row_bf16(src: &[u8], dst: &mut [u16]) {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         // SAFETY: NEON is mandatory baseline on `aarch64`.
@@ -211,7 +211,7 @@ pub(super) fn decode_iq4nl_row_bf16(src: &[u8], dst: &mut [u16]) {
     allow(dead_code)
 )]
 #[inline]
-fn decode_q8_0_row_bf16_scalar(src: &[u8], dst: &mut [u16]) {
+pub fn decode_q8_0_row_bf16_scalar(src: &[u8], dst: &mut [u16]) {
     debug_assert_eq!(dst.len() % 32, 0);
     debug_assert_eq!(src.len(), (dst.len() / 32) * 34);
     for (blk, out) in src
@@ -299,7 +299,7 @@ unsafe fn decode_q8_0_row_bf16_neon(src: &[u8], dst: &mut [u16]) {
 /// Matches GGML `dequantize_row_q8_0` (`bf16(float(d) * float(q))`) bit-for-bit.
 #[cfg(unix)]
 #[inline]
-pub(super) fn decode_q8_0_row_bf16(src: &[u8], dst: &mut [u16]) {
+pub fn decode_q8_0_row_bf16(src: &[u8], dst: &mut [u16]) {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         // SAFETY: NEON is mandatory baseline on `aarch64`.
@@ -314,21 +314,21 @@ pub(super) fn decode_q8_0_row_bf16(src: &[u8], dst: &mut [u16]) {
 /// Handle to an in-flight async PLE row lookup started before Layer 0 and
 /// joined at Layer 1 via [`Store::finish_async_ple_lookup`].
 #[cfg(unix)]
-pub(in super::super) struct AsyncPleLookup {
+pub struct AsyncPleLookup {
     handle: super::ple_pool::PleDecodeHandle,
     rows: usize,
     width: usize,
 }
 
 #[cfg(not(unix))]
-pub(in super::super) struct AsyncPleLookup {
+pub struct AsyncPleLookup {
     _never: std::convert::Infallible,
 }
 
 /// One lookup window's Metal buffer, shared by the rows it imported. It is
 /// released with its last row view, so it is charged whole until then.
-pub(super) struct WindowBank {
-    pub(super) bytes: u64,
+pub struct WindowBank {
+    pub bytes: u64,
     pub(super) views: usize,
     /// Backing `[retain, width]` decoded Metal buffer for O(1) bank-coalesced `take()`.
     pub(super) buffer: MxArray,
@@ -381,9 +381,9 @@ fn read_row_into(
 
 /// One cached raw quantized row in the CUDA host-RAM row cache, with a CLOCK
 /// (second-chance) reference bit set on every cache hit.
-pub(super) struct RawRowEntry {
-    pub(super) bytes: Vec<u8>,
-    pub(super) referenced: bool,
+pub struct RawRowEntry {
+    pub bytes: Vec<u8>,
+    pub referenced: bool,
 }
 
 /// Byte cap for the CUDA host-RAM raw-row cache (`token_embd` /
@@ -391,7 +391,7 @@ pub(super) struct RawRowEntry {
 /// (3x the original 256 MiB CLOCK cap while keeping host WDDM commit bounded),
 /// defaults to 256 MiB when unbounded (`0`), and respects tiny budgets
 /// (`< 16 MiB`) verbatim so unit tests can exercise tight eviction bounds.
-pub(super) fn cuda_raw_rows_limit(cache_limit: u64) -> u64 {
+pub fn cuda_raw_rows_limit(cache_limit: u64) -> u64 {
     if cache_limit == 0 {
         256 << 20
     } else {
@@ -453,7 +453,7 @@ fn raw_row_get_mut<'a>(
 }
 
 #[inline]
-fn raw_row_contains(
+pub fn raw_row_contains(
     map: &HashMap<(String, usize), RawRowEntry>,
     name: &str,
     row_id: usize,
@@ -522,7 +522,7 @@ impl Store {
     /// via parallel `pread` + NEON without `Fetcher`, `KQuantRepacker` / affine
     /// repack, GPU `mlx_dequantize`, or `WindowBank` LRU churn.
     #[cfg(unix)]
-    pub(in super::super) fn can_direct_inline(&self, name: &str) -> bool {
+    pub fn can_direct_inline(&self, name: &str) -> bool {
         !self.banks.contains_key(name)
             && self.tensors.get(name).is_some_and(|d| {
                 let block_bytes = match d.encoding {
@@ -544,7 +544,7 @@ impl Store {
 
     #[cfg(not(unix))]
     #[inline]
-    pub(in super::super) fn can_direct_inline(&self, _name: &str) -> bool {
+    pub fn can_direct_inline(&self, _name: &str) -> bool {
         false
     }
 
@@ -617,7 +617,7 @@ impl Store {
     /// True when background `Fetcher` row prefetch is unnecessary for `name`
     /// (already GPU-resident in `self.banks` or served by zero-churn inline
     /// `IQ4_NL` / `Q8_0` -> `BF16` or safetensors PLE decode).
-    pub(in super::super) fn skips_row_prefetch(&self, name: &str) -> bool {
+    pub fn skips_row_prefetch(&self, name: &str) -> bool {
         self.banks.contains_key(name)
             || self.can_direct_inline(name)
             || self.can_direct_mmap_safe_ple(name)
@@ -954,7 +954,7 @@ impl Store {
     /// so it is NEVER called: eligible inline PLE tables use non-blocking
     /// [`Self::prefetch_ple_async`] into `PlePool` / `AnchorCache`, and other
     /// tables are a no-op. On Linux, `madvise(MADV_WILLNEED)` remains active.
-    pub(in super::super) fn advise_mmap_rows(&mut self, name: &str, rows: &[usize]) {
+    pub fn advise_mmap_rows(&mut self, name: &str, rows: &[usize]) {
         #[cfg(target_os = "macos")]
         {
             if !rows.is_empty() && self.can_direct_inline(name) {
@@ -1010,7 +1010,7 @@ impl Store {
     ///
     /// Preserves exact `decodedRowLookups` and `bytes_read` accounting
     /// (`decodedRowMisses`, `self.cache`, `window_banks`, and `rows` untouched).
-    pub(in super::super) fn begin_async_ple_lookup(
+    pub fn begin_async_ple_lookup(
         &mut self,
         name: &str,
         ids: &[usize],
@@ -1056,10 +1056,7 @@ impl Store {
 
     /// Join an in-flight [`AsyncPleLookup`] and materialize the contiguous
     /// `[rows, width]` `BFloat16` [`MxArray`].
-    pub(in super::super) fn finish_async_ple_lookup(
-        &mut self,
-        pending: AsyncPleLookup,
-    ) -> Result<MxArray> {
+    pub fn finish_async_ple_lookup(&mut self, pending: AsyncPleLookup) -> Result<MxArray> {
         #[cfg(unix)]
         {
             let out = pending.handle.join().map_err(err)?;
@@ -1095,9 +1092,9 @@ impl Store {
             .checked_mul(width)
             .ok_or_else(|| err("Inline PLE lookup output size overflow"))?;
 
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-hooks")))]
         let allow_workers = true;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let allow_workers = self.row_readers;
 
         if ids.len() > 4 && allow_workers {
@@ -1411,9 +1408,9 @@ impl Store {
                 // Sort ascending by row_id (= ascending file offset) for sequential I/O.
                 need_read.sort_unstable_by_key(|&(_, row_id)| row_id);
 
-                #[cfg(not(test))]
+                #[cfg(not(any(test, feature = "test-hooks")))]
                 let allow_workers = true;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 let allow_workers = self.row_readers;
 
                 // Fast zero-syscall mmap gather when the tensor's shard is mapped
@@ -1756,7 +1753,7 @@ impl Store {
     /// cache via `&str` lookup, parallel `Fetcher::take_many`, or ascending
     /// pread), packs unique rows into bounded chunks of at most `max_rows`, and
     /// runs `import_bytes` + GPU `dequantize` only on unique rows.
-    fn lookup_rows_cuda_batched(
+    pub fn lookup_rows_cuda_batched(
         &mut self,
         name: &str,
         ids: &[usize],
@@ -1854,9 +1851,9 @@ impl Store {
 
             if !need_read.is_empty() {
                 need_read.sort_unstable_by_key(|&(_, row_id)| row_id);
-                #[cfg(not(test))]
+                #[cfg(not(any(test, feature = "test-hooks")))]
                 let allow_workers = true;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 let allow_workers = self.row_readers;
 
                 #[cfg(unix)]
@@ -2001,7 +1998,7 @@ impl Store {
     /// Effective host-RAM byte cap for `cuda_raw_rows`: uses the memory plan's
     /// dedicated `row_cache_bytes` share when planned (clamped by `cache_limit`
     /// if lower), or `cache_limit` directly when unplanned.
-    fn cuda_raw_rows_budget(&self) -> u64 {
+    pub fn cuda_raw_rows_budget(&self) -> u64 {
         let effective = match self.store_plan.map(|plan| plan.row_cache_bytes) {
             Some(row_bytes) if row_bytes > 0 && self.cache_limit > 0 => {
                 row_bytes.min(self.cache_limit)
@@ -2083,7 +2080,7 @@ impl Store {
     /// before allocating dedup/job structures or touching the 32-thread
     /// `Fetcher`, returning immediately on warm hits.
     pub fn prefetch_table_rows(&mut self, name: &str, rows: &[usize]) -> Result<()> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if !self.row_readers {
             return Ok(());
         }
@@ -2157,7 +2154,7 @@ impl Store {
     /// LRU or a bank already holds are skipped. `read_impl` takes the bytes
     /// when it imports the row.
     pub fn prefetch_rows(&mut self, keys: &[(String, usize)]) -> Result<()> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if !self.row_readers {
             return Ok(());
         }
@@ -2235,1211 +2232,11 @@ impl Store {
 
     /// Finish the reads in flight, then stop the reader threads: the rows
     /// they fetched stay ready, a row requested later is read late.
-    #[cfg(test)]
-    pub(in crate::models) fn pause_rows(&mut self) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn pause_rows(&mut self) {
         if let Some(fetcher) = &mut self.rows {
             fetcher.wait_idle();
             fetcher.pause();
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::array::DType;
-    use crate::engine::memory_plan::StorePlan;
-    use std::path::PathBuf;
-
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let path =
-                std::env::temp_dir().join(format!("qwen4-lookup-{label}-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn write_q5_1_rows_gguf(dir: &std::path::Path, rows: usize) -> PathBuf {
-        let path = dir.join("rows.gguf");
-        let name = "token_embd.weight";
-        let mut b = b"GGUF".to_vec();
-        b.extend(3u32.to_le_bytes());
-        b.extend(1u64.to_le_bytes());
-        b.extend(1u64.to_le_bytes());
-        let arch = "general.architecture";
-        b.extend((arch.len() as u64).to_le_bytes());
-        b.extend(arch.bytes());
-        b.extend(8u32.to_le_bytes());
-        let val = "qwen4exp";
-        b.extend((val.len() as u64).to_le_bytes());
-        b.extend(val.bytes());
-        b.extend((name.len() as u64).to_le_bytes());
-        b.extend(name.bytes());
-        b.extend(2u32.to_le_bytes());
-        b.extend(32u64.to_le_bytes());
-        b.extend((rows as u64).to_le_bytes());
-        b.extend(7u32.to_le_bytes()); // Q5_1: 24 bytes/row for width 32
-        b.extend(0u64.to_le_bytes());
-        while !b.len().is_multiple_of(32) {
-            b.push(0);
-        }
-        for row in 0..rows {
-            b.extend(half::f16::from_f32(0.015625).to_bits().to_le_bytes());
-            b.extend(half::f16::from_f32(-0.25).to_bits().to_le_bytes());
-            b.extend(((row as u32).wrapping_mul(7919)).to_le_bytes());
-            b.extend([(row & 0xff) as u8; 16]);
-        }
-        std::fs::write(&path, &b).unwrap();
-        path
-    }
-
-    #[test]
-    fn cuda_raw_rows_limit_scales_budget_cleanly() {
-        const MIB: u64 = 1 << 20;
-        // Unbounded (0) defaults to 256 MiB.
-        assert_eq!(cuda_raw_rows_limit(0), 256 * MIB);
-        // Tiny budgets (< 16 MiB) are respected verbatim so tight tests evict cleanly.
-        assert_eq!(cuda_raw_rows_limit(96), 96);
-        assert_eq!(cuda_raw_rows_limit(MIB), MIB);
-        assert_eq!(cuda_raw_rows_limit(4 * MIB), 4 * MIB);
-        assert_eq!(cuda_raw_rows_limit(16 * MIB), 16 * MIB);
-        // Just above 16 MiB keeps the 16 MiB floor until 75% exceeds it.
-        assert_eq!(cuda_raw_rows_limit(20 * MIB), 16 * MIB);
-        assert_eq!(cuda_raw_rows_limit(24 * MIB), 18 * MIB);
-        assert_eq!(cuda_raw_rows_limit(512 * MIB), 384 * MIB);
-        assert_eq!(cuda_raw_rows_limit(1024 * MIB), 768 * MIB);
-        // Spark row_cache_bytes = 1,664 MiB and higher budgets cap at 768 MiB without overflowing.
-        assert_eq!(cuda_raw_rows_limit(1664 * MIB), 768 * MIB);
-        assert_eq!(cuda_raw_rows_limit(2048 * MIB), 768 * MIB);
-        assert_eq!(cuda_raw_rows_limit(8192 * MIB), 768 * MIB);
-        assert_eq!(cuda_raw_rows_limit(u64::MAX), 768 * MIB);
-    }
-
-    #[test]
-    fn cuda_raw_rows_budget_respects_store_plan_and_cache_limit() {
-        const MIB: u64 = 1 << 20;
-        let dir = TempDir::new("budget");
-        let path = write_q5_1_rows_gguf(&dir.0, 8);
-        let mut store = Store::open_fixture(&path, Some(&dir.0)).unwrap();
-
-        // Planned store on Spark: cache_limit = fixed + experts + row_cache (~82.5 GiB),
-        // row_cache_bytes = 1,664 MiB -> raw cache caps at 768 MiB.
-        store.set_store_plan(
-            StorePlan {
-                whole: true,
-                expert_cap_bytes: 76 << 30,
-                row_cache_bytes: 1664 * MIB,
-            },
-            5 << 30,
-        );
-        assert_eq!(store.cuda_raw_rows_budget(), 768 * MIB);
-
-        // Tighter planned row_cache_bytes (e.g. 384 MiB) never overshoots its share.
-        store.set_store_plan(
-            StorePlan {
-                whole: false,
-                expert_cap_bytes: 20 << 30,
-                row_cache_bytes: 384 * MIB,
-            },
-            5 << 30,
-        );
-        assert_eq!(store.cuda_raw_rows_budget(), 288 * MIB);
-
-        // Explicit small cache_limit overrides a larger store_plan.
-        store.set_cache_limit(192);
-        assert_eq!(store.cuda_raw_rows_budget(), 192);
-
-        // Unplanned store uses cache_limit directly.
-        store.store_plan = None;
-        store.set_cache_limit(1664 * MIB);
-        assert_eq!(store.cuda_raw_rows_budget(), 768 * MIB);
-        store.set_cache_limit(0);
-        assert_eq!(store.cuda_raw_rows_budget(), 256 * MIB);
-    }
-
-    #[test]
-    fn cuda_raw_rows_clock_eviction_keeps_hot_rows_and_tracks_bytes() {
-        let dir = TempDir::new("clock");
-        let path = write_q5_1_rows_gguf(&dir.0, 12);
-        let mut store = Store::open_fixture(&path, Some(&dir.0)).unwrap();
-        let name = "token_embd.weight";
-        let d = store.descriptor(name).unwrap().clone();
-        let row_bytes = d.row_bytes().unwrap() as usize;
-        assert_eq!(row_bytes, 24);
-
-        // Capacity = exactly 4 rows (96 bytes).
-        let cap_bytes = (4 * row_bytes) as u64;
-        store.set_cache_limit(cap_bytes);
-        assert_eq!(store.cuda_raw_rows_budget(), cap_bytes);
-
-        let check_values = |actual: &MxArray, ids: &[usize]| {
-            let expected: Vec<MxArray> = ids
-                .iter()
-                .map(|&id| d.import_rows(id, 1).unwrap().dense().unwrap())
-                .collect();
-            let expected = MxArray::concatenate_many(expected.iter().collect(), Some(0))
-                .unwrap()
-                .astype(DType::Float32)
-                .unwrap()
-                .to_float32()
-                .unwrap()
-                .to_vec();
-            let got = actual
-                .astype(DType::Float32)
-                .unwrap()
-                .to_float32()
-                .unwrap()
-                .to_vec();
-            assert_eq!(got, expected, "decoded mismatch for ids {ids:?}");
-        };
-
-        let check_accounting = |store: &Store| {
-            let sum: u64 = store
-                .cuda_raw_rows
-                .values()
-                .map(|e| e.bytes.len() as u64)
-                .sum();
-            assert_eq!(store.cuda_raw_rows_bytes, sum);
-            assert!(store.cuda_raw_rows_bytes <= cap_bytes);
-            assert_eq!(store.cuda_raw_rows_order.len(), store.cuda_raw_rows.len());
-        };
-
-        // 1. Fill cache to capacity with [0, 1, 2, 3].
-        let batch0 = store
-            .lookup_rows_cuda_batched(name, &[0, 1, 2, 3], 65535)
-            .unwrap();
-        check_values(&batch0, &[0, 1, 2, 3]);
-        check_accounting(&store);
-        assert_eq!(store.cuda_raw_rows.len(), 4);
-        assert_eq!(store.cuda_raw_rows_bytes, cap_bytes);
-        assert_eq!(store.lookup.misses(), 4);
-
-        // 2. Hit row 0 -> marks row 0 referenced without incrementing misses.
-        let hit0 = store
-            .lookup_rows_cuda_batched(name, &[0, 0], 65535)
-            .unwrap();
-        check_values(&hit0, &[0, 0]);
-        assert_eq!(store.lookup.misses(), 4);
-        assert!(store.cuda_raw_rows[&(name.to_string(), 0)].referenced);
-
-        // 3. Insert 2 cold rows [4, 5]: CLOCK gives row 0 a second chance and
-        //    evicts unreferenced cold rows 1 and 2 instead.
-        let batch1 = store
-            .lookup_rows_cuda_batched(name, &[4, 5], 65535)
-            .unwrap();
-        check_values(&batch1, &[4, 5]);
-        check_accounting(&store);
-        assert!(
-            raw_row_contains(&store.cuda_raw_rows, name, 0),
-            "hot row 0 must survive CLOCK eviction"
-        );
-        assert!(
-            !store.cuda_raw_rows[&(name.to_string(), 0)].referenced,
-            "second chance clears the reference bit"
-        );
-        assert!(!raw_row_contains(&store.cuda_raw_rows, name, 1));
-        assert!(!raw_row_contains(&store.cuda_raw_rows, name, 2));
-        assert!(raw_row_contains(&store.cuda_raw_rows, name, 3));
-        assert!(raw_row_contains(&store.cuda_raw_rows, name, 4));
-        assert!(raw_row_contains(&store.cuda_raw_rows, name, 5));
-        assert_eq!(store.lookup.misses(), 6);
-
-        // 4. Touch row 0 again, then overflow with 3 cold rows [6, 7, 8]:
-        //    unreferenced rows 3, 4, 5 are evicted while hot row 0 still survives.
-        let hit0_again = store.lookup_rows_cuda_batched(name, &[0], 65535).unwrap();
-        check_values(&hit0_again, &[0]);
-        assert_eq!(store.lookup.misses(), 6);
-        let batch2 = store
-            .lookup_rows_cuda_batched(name, &[6, 7, 8], 65535)
-            .unwrap();
-        check_values(&batch2, &[6, 7, 8]);
-        check_accounting(&store);
-        assert!(raw_row_contains(&store.cuda_raw_rows, name, 0));
-        assert!(!raw_row_contains(&store.cuda_raw_rows, name, 3));
-        assert!(!raw_row_contains(&store.cuda_raw_rows, name, 4));
-        assert!(!raw_row_contains(&store.cuda_raw_rows, name, 5));
-        assert_eq!(store.cuda_raw_rows.len(), 4);
-
-        // 5. Stop touching row 0 and flood with 4 fresh rows [9, 10, 11, 1]:
-        //    row 0 is now cold and gets evicted cleanly (no permanent pinning).
-        let batch3 = store
-            .lookup_rows_cuda_batched(name, &[9, 10, 11, 1], 65535)
-            .unwrap();
-        check_values(&batch3, &[9, 10, 11, 1]);
-        check_accounting(&store);
-        assert!(!raw_row_contains(&store.cuda_raw_rows, name, 0));
-        assert_eq!(store.cuda_raw_rows.len(), 4);
-        assert_eq!(store.cuda_raw_rows_bytes, cap_bytes);
-    }
-}
-
-#[cfg(test)]
-mod stage1d_lookup_tests {
-    use super::*;
-    use crate::array::DType;
-    use std::path::Path;
-
-    #[test]
-    fn prefetch_table_rows_warm_lru_skips_fetcher_and_preserves_cold_miss_and_touch() {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4-exp/model.gguf");
-        let mut store = Store::open_fixture(&path, None).unwrap();
-        let name = "per_layer_token_embd.weight";
-        let total = store.descriptor(name).unwrap().rows().unwrap();
-        let ids: Vec<usize> = (0..16).map(|h| (h * 37 + 5) % total).collect();
-
-        // Populate warm LRU without spawning background row readers.
-        let cold = store.lookup_rows(name, &ids).unwrap();
-        assert!(
-            store.rows.is_none(),
-            "small cold lookup (<32 rows) does not spawn Fetcher"
-        );
-        let cold_f32 = cold.astype(DType::Float32).unwrap().to_float32().unwrap();
-
-        // Warm-LRU prefetch must return immediately without spawning Fetcher.
-        store.prefetch_table_rows(name, &ids).unwrap();
-        assert!(
-            store.rows.is_none(),
-            "warm-LRU prefetch_table_rows must not spawn or queue to Fetcher"
-        );
-
-        // Single-row warm fast path must match bits and advance LRU recency.
-        let lookups_before = store.lookup.lookups();
-        let misses_before = store.lookup.misses();
-        let single_key = (name.to_owned(), ids[0], 1usize);
-        let stamp_before = store.recency[&single_key];
-        let single = store.lookup_rows(name, &[ids[0]]).unwrap();
-        assert_eq!(store.lookup.lookups(), lookups_before + 1);
-        assert_eq!(store.lookup.misses(), misses_before);
-        assert!(
-            store.recency[&single_key] > stamp_before,
-            "single-row warm fast path must touch LRU recency"
-        );
-        let width = store.descriptor(name).unwrap().width().unwrap();
-        let single_f32 = single.astype(DType::Float32).unwrap().to_float32().unwrap();
-        assert_eq!(&*single_f32, &cold_f32[..width]);
-
-        // Evict LRU and confirm cold-miss prefetch spawns Fetcher and returns exact bits.
-        store.evict_to(0).unwrap();
-        store.prefetch_table_rows(name, &ids).unwrap();
-        assert!(
-            store.rows.is_some(),
-            "cold-miss prefetch_table_rows must queue reads to Fetcher"
-        );
-        let refetched = store.lookup_rows(name, &ids).unwrap();
-        let refetched_f32 = refetched
-            .astype(DType::Float32)
-            .unwrap()
-            .to_float32()
-            .unwrap();
-        assert_eq!(&*refetched_f32, &*cold_f32);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn mapped_file_handles_empty_bounds_and_lookup_rows_matches_pread_bit_for_bit() {
-        let dir = std::env::temp_dir().join(format!("qwen4-mmap-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = Cleanup(dir.clone());
-
-        // 0-length file returns Ok(None) safely.
-        let empty = dir.join("empty.bin");
-        std::fs::write(&empty, b"").unwrap();
-        assert!(super::super::MappedFile::open(&empty).unwrap().is_none());
-
-        // Bounds checks on a small file.
-        let small = dir.join("small.bin");
-        std::fs::write(&small, b"0123456789abcdef").unwrap();
-        let mapped = super::super::MappedFile::open(&small).unwrap().unwrap();
-        assert_eq!(mapped.len(), 16);
-        assert_eq!(mapped.slice(4, 6), Some(&b"456789"[..]));
-        assert_eq!(mapped.slice(12, 5), None);
-        assert_eq!(mapped.slice(u64::MAX, 1), None);
-        // Page-aligned madvise helpers safely handle in-bounds, empty, and out-of-bounds ranges.
-        mapped.advise_random(0, 16);
-        mapped.advise_random(100, 16);
-        mapped.advise_willneed(&[(0, 4), (4, 6), (12, 100), (u64::MAX, 4), (2, 0)]);
-
-        // Parity against `pread` on real GGUF PLE fixture: small decode batch (<=256)
-        // AND large prefill batch (>256) with zero Fetcher spawn.
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4-exp/model.gguf");
-        let mut mmap_store = Store::open_fixture(&path, None).unwrap();
-        let mut pread_store = Store::open_fixture(&path, None).unwrap();
-        let name = "per_layer_token_embd.weight";
-        let ple_path = mmap_store.descriptor(name).unwrap().path.clone();
-        assert!(
-            mmap_store.mapped_files.contains_key(&ple_path),
-            "PLE GGUF shard must be mmap-backed on Unix"
-        );
-        // Strip mmap on control store so it strictly uses Fetcher/pread.
-        pread_store.mapped_files.clear();
-
-        let total = mmap_store.descriptor(name).unwrap().rows().unwrap();
-        let small_ids: Vec<usize> = (0..16).map(|i| (i * 53 + 7) % total).collect();
-        let mmap_small = mmap_store.lookup_rows(name, &small_ids).unwrap();
-        let pread_small = pread_store.lookup_rows(name, &small_ids).unwrap();
-        assert!(
-            mmap_store.rows.is_none(),
-            "mmap small batch must not spawn Fetcher"
-        );
-        assert_eq!(
-            &*mmap_small
-                .astype(DType::Float32)
-                .unwrap()
-                .to_float32()
-                .unwrap(),
-            &*pread_small
-                .astype(DType::Float32)
-                .unwrap()
-                .to_float32()
-                .unwrap(),
-            "mmap small lookup_rows must match pread bit-for-bit"
-        );
-
-        // Explicit > 256 unique-row GGUF exercises the parallel mmap gather path (>256 rows)
-        // and verifies bit-for-bit parity against `pread` without spawning `Fetcher`.
-        let big_ple = dir.join("big-ple.gguf");
-        {
-            const ROWS: usize = 320;
-            const WIDTH: usize = 32;
-            let mut b = b"GGUF".to_vec();
-            b.extend(3u32.to_le_bytes());
-            b.extend(1u64.to_le_bytes());
-            b.extend(1u64.to_le_bytes());
-            let string = |buf: &mut Vec<u8>, s: &str| {
-                buf.extend((s.len() as u64).to_le_bytes());
-                buf.extend(s.bytes());
-            };
-            string(&mut b, "general.architecture");
-            b.extend(8u32.to_le_bytes());
-            string(&mut b, "qwen4exp");
-            string(&mut b, name);
-            b.extend(2u32.to_le_bytes());
-            b.extend((WIDTH as u64).to_le_bytes());
-            b.extend((ROWS as u64).to_le_bytes());
-            b.extend(7u32.to_le_bytes()); // Q5_1: 24 B / 32 vals
-            b.extend(0u64.to_le_bytes());
-            while !b.len().is_multiple_of(32) {
-                b.push(0);
-            }
-            for row in 0..ROWS as u32 {
-                b.extend(half::f16::from_f32(0.015625).to_bits().to_le_bytes());
-                b.extend(half::f16::from_f32(-0.25).to_bits().to_le_bytes());
-                b.extend((row.wrapping_mul(7919)).to_le_bytes());
-                b.extend([row as u8; 16]);
-            }
-            std::fs::write(&big_ple, b).unwrap();
-        }
-        let mut big_mmap = Store::open_fixture(&big_ple, Some(&dir)).unwrap();
-        let mut big_pread = Store::open_fixture(&big_ple, Some(&dir)).unwrap();
-        let big_path = big_mmap.descriptor(name).unwrap().path.clone();
-        assert!(big_mmap.mapped_files.contains_key(&big_path));
-        big_pread.mapped_files.clear();
-        // 300 distinct rows (> 256) in shuffled order with duplicates.
-        let mut big_ids: Vec<usize> = (0..300).map(|i| (i * 19 + 5) % 320).collect();
-        big_ids.push(big_ids[0]);
-        big_ids.push(big_ids[150]);
-        let got_big = big_mmap.lookup_rows(name, &big_ids).unwrap();
-        let want_big = big_pread.lookup_rows(name, &big_ids).unwrap();
-        assert!(
-            big_mmap.rows.is_none(),
-            "parallel mmap gather (>256 rows) must not spawn Fetcher"
-        );
-        assert_eq!(
-            &*got_big
-                .astype(DType::Float32)
-                .unwrap()
-                .to_float32()
-                .unwrap(),
-            &*want_big
-                .astype(DType::Float32)
-                .unwrap()
-                .to_float32()
-                .unwrap(),
-            "parallel mmap gather (>256 rows) must match pread bit-for-bit"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn direct_mmap_iq4nl_matches_kquant_dequantize_bit_for_bit_across_ar_and_prefill() {
-        let dir =
-            std::env::temp_dir().join(format!("qwen4-iq4nl-mmap-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = Cleanup(dir.clone());
-
-        const ROWS: usize = 512;
-        const WIDTH: usize = 128; // 4 IQ4_NL blocks * 18 B = 72 B/row (matches real Qwen4 PLE)
-        let name = "per_layer_token_embd.weight";
-        let gguf_path = dir.join("iq4nl-ple.gguf");
-        {
-            let mut b = b"GGUF".to_vec();
-            b.extend(3u32.to_le_bytes());
-            b.extend(1u64.to_le_bytes());
-            b.extend(1u64.to_le_bytes());
-            let string = |buf: &mut Vec<u8>, s: &str| {
-                buf.extend((s.len() as u64).to_le_bytes());
-                buf.extend(s.bytes());
-            };
-            string(&mut b, "general.architecture");
-            b.extend(8u32.to_le_bytes());
-            string(&mut b, "qwen4exp");
-            string(&mut b, name);
-            b.extend(2u32.to_le_bytes());
-            b.extend((WIDTH as u64).to_le_bytes());
-            b.extend((ROWS as u64).to_le_bytes());
-            b.extend((crate::utils::gguf::GgufTensorType::IQ4NL as u32).to_le_bytes());
-            b.extend(0u64.to_le_bytes());
-            while !b.len().is_multiple_of(32) {
-                b.push(0);
-            }
-            // Cover positive, negative, zero, -0.0, subnormal, and varied f16 scales
-            // plus every nibble combination (0..16 x 0..16).
-            let special_d: [u16; 8] = [
-                half::f16::from_f32(0.015625).to_bits(),
-                half::f16::from_f32(-0.0078125).to_bits(),
-                0x0000, // +0.0
-                0x8000, // -0.0
-                0x0001, // smallest f16 subnormal
-                half::f16::from_f32(0.12345).to_bits(),
-                half::f16::from_f32(-0.3333).to_bits(),
-                half::f16::from_f32(1.75).to_bits(),
-            ];
-            let mut state = 0x9E37_79B9_7F4A_7C15u64;
-            let mut next_u8 = || -> u8 {
-                state = state
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                (state >> 40) as u8
-            };
-            for row in 0..ROWS {
-                for blk in 0..(WIDTH / 32) {
-                    let d_bits = if row < 2 {
-                        special_d[(row * 4 + blk) % special_d.len()]
-                    } else {
-                        let s = (((row * 31 + blk * 17) % 199) as f32 - 99.0) * 0.0025;
-                        half::f16::from_f32(s).to_bits()
-                    };
-                    b.extend(d_bits.to_le_bytes());
-                    if row == 0 {
-                        // Exhaustive low & high nibble coverage across 0..16.
-                        for lane in 0..16u8 {
-                            let lo = (lane + blk as u8) & 0x0f;
-                            let hi = (15 - lane + blk as u8 * 3) & 0x0f;
-                            b.push(lo | (hi << 4));
-                        }
-                    } else {
-                        for _ in 0..16 {
-                            b.push(next_u8());
-                        }
-                    }
-                }
-            }
-            std::fs::write(&gguf_path, b).unwrap();
-        }
-
-        let mut direct_store = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
-        let mut ref_store = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
-        let ple_path = direct_store.descriptor(name).unwrap().path.clone();
-        assert!(
-            direct_store.mapped_files.contains_key(&ple_path),
-            "IQ4_NL PLE GGUF must be mmap-backed on Unix"
-        );
-        // Strip mmap on the reference store so it takes the KQuantRepacker +
-        // GPU `mlx_dequantize("iq4nl")` path.
-        ref_store.mapped_files.clear();
-
-        // Prefetch must be a zero-cost no-op (zero Fetcher spawn) for direct mmap IQ4_NL.
-        let ar_ids: Vec<usize> = (0..16).map(|i| (i * 29) % ROWS).collect();
-        direct_store.prefetch_table_rows(name, &ar_ids).unwrap();
-        let prefetch_keys: Vec<(String, usize)> =
-            ar_ids.iter().map(|&id| (name.to_string(), id)).collect();
-        direct_store.prefetch_rows(&prefetch_keys).unwrap();
-        assert!(
-            direct_store.rows.is_none(),
-            "prefetch must skip Fetcher for direct mmap IQ4_NL"
-        );
-
-        // 1. M = 1 AR decode (16 rows, stack buffer fast path): 0-ULP BF16 bit-exact.
-        let direct_ar = direct_store.lookup_rows(name, &ar_ids).unwrap();
-        let ref_ar = ref_store.lookup_rows(name, &ar_ids).unwrap();
-        assert_eq!(direct_ar.dtype().unwrap(), DType::BFloat16);
-        assert_eq!(direct_ar.shape().unwrap().as_ref(), &[16, WIDTH as i64]);
-        assert!(direct_store.rows.is_none());
-        assert!(
-            direct_store.cache.is_empty() && direct_store.window_banks.is_empty(),
-            "direct mmap IQ4_NL must not churn WindowBank / LRU cache"
-        );
-        assert_eq!(
-            direct_ar.to_uint16_native().unwrap(),
-            ref_ar.to_uint16_native().unwrap(),
-            "M=1 (16 rows) direct mmap IQ4_NL must match KQuantRepacker + mlx_dequantize bit-for-bit"
-        );
-
-        // 2. M = 1024 Prefill (16,384 rows, parallel std::thread::scope path): 0-ULP BF16 bit-exact.
-        let prefill_ids: Vec<usize> = (0..16_384).map(|i| (i * 73 + 11) % ROWS).collect();
-        let direct_pf = direct_store.lookup_rows(name, &prefill_ids).unwrap();
-        let ref_pf = ref_store.lookup_rows(name, &prefill_ids).unwrap();
-        assert_eq!(direct_pf.dtype().unwrap(), DType::BFloat16);
-        assert_eq!(direct_pf.shape().unwrap().as_ref(), &[16_384, WIDTH as i64]);
-        assert!(direct_store.rows.is_none());
-        assert!(
-            direct_store.cache.is_empty() && direct_store.window_banks.is_empty(),
-            "prefill direct mmap IQ4_NL must not churn WindowBank / LRU cache"
-        );
-        assert_eq!(
-            direct_pf.to_uint16_native().unwrap(),
-            ref_pf.to_uint16_native().unwrap(),
-            "M=1024 (16,384 rows) direct mmap IQ4_NL must match KQuantRepacker + mlx_dequantize bit-for-bit"
-        );
-
-        // 3. M > 4096 (70,000 rows > old 65,536 cap): succeeds on BOTH direct mmap IQ4_NL
-        //    and auto-chunked generic path, matching bit-for-bit.
-        let huge_ids: Vec<usize> = (0..70_000).map(|i| (i * 37 + 3) % ROWS).collect();
-        let direct_huge = direct_store.lookup_rows(name, &huge_ids).unwrap();
-        let ref_huge = ref_store.lookup_rows(name, &huge_ids).unwrap();
-        assert_eq!(
-            direct_huge.shape().unwrap().as_ref(),
-            &[70_000, WIDTH as i64]
-        );
-        assert_eq!(
-            direct_huge.to_uint16_native().unwrap(),
-            ref_huge.to_uint16_native().unwrap(),
-            ">65536 rows direct mmap IQ4_NL must match auto-chunked reference bit-for-bit"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn direct_mmap_q8_0_matches_gpu_dequant_across_ar_prefill_and_chunked() {
-        let dir =
-            std::env::temp_dir().join(format!("qwen4-q8-0-mmap-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = Cleanup(dir.clone());
-
-        const ROWS: usize = 512;
-        const WIDTH: usize = 128; // 4 Q8_0 blocks * 34 B = 136 B/row (matches real Qwen4 PLE)
-        let name = "per_layer_token_embd.weight";
-        let gguf_path = dir.join("q8_0-ple.gguf");
-        let mut raw_table = Vec::with_capacity(ROWS * (WIDTH / 32) * 34);
-        {
-            let mut b = b"GGUF".to_vec();
-            b.extend(3u32.to_le_bytes());
-            b.extend(1u64.to_le_bytes());
-            b.extend(1u64.to_le_bytes());
-            let string = |buf: &mut Vec<u8>, s: &str| {
-                buf.extend((s.len() as u64).to_le_bytes());
-                buf.extend(s.bytes());
-            };
-            string(&mut b, "general.architecture");
-            b.extend(8u32.to_le_bytes());
-            string(&mut b, "qwen4exp");
-            string(&mut b, name);
-            b.extend(2u32.to_le_bytes());
-            b.extend((WIDTH as u64).to_le_bytes());
-            b.extend((ROWS as u64).to_le_bytes());
-            b.extend((crate::utils::gguf::GgufTensorType::Q8_0 as u32).to_le_bytes());
-            b.extend(0u64.to_le_bytes());
-            while !b.len().is_multiple_of(32) {
-                b.push(0);
-            }
-            // Cover positive, negative, +0.0, -0.0, smallest f16 subnormal, and varied f16 scales
-            // plus exhaustive signed i8 coverage (-128..=127) across rows 0..2.
-            let special_d: [u16; 8] = [
-                half::f16::from_f32(0.015625).to_bits(),
-                half::f16::from_f32(-0.0078125).to_bits(),
-                0x0000, // +0.0
-                0x8000, // -0.0
-                0x0001, // smallest f16 subnormal
-                half::f16::from_f32(0.12345).to_bits(),
-                half::f16::from_f32(-0.3333).to_bits(),
-                half::f16::from_f32(1.75).to_bits(),
-            ];
-            let mut state = 0xD1B5_4A32_D192_ED03u64;
-            let mut next_u8 = || -> u8 {
-                state = state
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                (state >> 40) as u8
-            };
-            for row in 0..ROWS {
-                for blk in 0..(WIDTH / 32) {
-                    let d_bits = if row < 2 {
-                        special_d[(row * 4 + blk) % special_d.len()]
-                    } else {
-                        let s = (((row * 31 + blk * 17) % 199) as f32 - 99.0) * 0.0025;
-                        half::f16::from_f32(s).to_bits()
-                    };
-                    raw_table.extend(d_bits.to_le_bytes());
-                    if row < 2 {
-                        let base = (row * WIDTH + blk * 32) as i32 - 128;
-                        for lane in 0..32 {
-                            raw_table.push((base + lane) as i8 as u8);
-                        }
-                    } else {
-                        for _ in 0..32 {
-                            raw_table.push(next_u8());
-                        }
-                    }
-                }
-            }
-            b.extend(&raw_table);
-            std::fs::write(&gguf_path, b).unwrap();
-        }
-
-        let ggml_ref_bits = |ids: &[usize]| -> Vec<u16> {
-            let row_bytes = (WIDTH / 32) * 34;
-            let mut out = Vec::with_capacity(ids.len() * WIDTH);
-            for &row_id in ids {
-                let row = &raw_table[row_id * row_bytes..(row_id + 1) * row_bytes];
-                for blk in row.as_chunks::<34>().0 {
-                    let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
-                    for &q in &blk[2..] {
-                        out.push(half::bf16::from_f32(d * (q as i8 as f32)).to_bits());
-                    }
-                }
-            }
-            out
-        };
-        let bf16_ulp_diff = |a: u16, b: u16| -> u32 {
-            if (a & 0x7fff) == 0 && (b & 0x7fff) == 0 {
-                return 0;
-            }
-            let ordered = |bits: u16| -> i32 {
-                let mag = (bits & 0x7fff) as i32;
-                if (bits & 0x8000) != 0 { -mag } else { mag }
-            };
-            ordered(a).abs_diff(ordered(b))
-        };
-
-        let mut direct_store = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
-        let mut ref_store = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
-        let ple_path = direct_store.descriptor(name).unwrap().path.clone();
-        assert!(
-            direct_store.mapped_files.contains_key(&ple_path),
-            "Q8_0 PLE GGUF must be mmap-backed on Unix"
-        );
-        assert!(
-            direct_store.skips_row_prefetch(name),
-            "skips_row_prefetch must be true for mmap-backed Q8_0"
-        );
-        // Strip mmap on the reference store so it takes the affine repack + GPU `mlx_dequantize` path.
-        ref_store.mapped_files.clear();
-        assert!(!ref_store.skips_row_prefetch(name));
-
-        // Prefetch must be a zero-cost no-op (zero Fetcher spawn) for direct mmap Q8_0.
-        let ar_ids: Vec<usize> = (0..16)
-            .map(|i| if i < 2 { i } else { (i * 29) % ROWS })
-            .collect();
-        direct_store.prefetch_table_rows(name, &ar_ids).unwrap();
-        let prefetch_keys: Vec<(String, usize)> =
-            ar_ids.iter().map(|&id| (name.to_string(), id)).collect();
-        direct_store.prefetch_rows(&prefetch_keys).unwrap();
-        assert!(
-            direct_store.rows.is_none(),
-            "prefetch must skip Fetcher for direct mmap Q8_0"
-        );
-
-        let check_batch = |label: &str,
-                           ids: &[usize],
-                           direct_store: &mut Store,
-                           ref_store: &mut Store| {
-            let direct = direct_store.lookup_rows(name, ids).unwrap();
-            let gpu_ref = ref_store.lookup_rows(name, ids).unwrap();
-            assert_eq!(direct.dtype().unwrap(), DType::BFloat16, "{label}");
-            assert_eq!(
-                direct.shape().unwrap().as_ref(),
-                &[ids.len() as i64, WIDTH as i64],
-                "{label}"
-            );
-            assert!(direct_store.rows.is_none(), "{label}: no Fetcher spawn");
-            assert!(
-                direct_store.cache.is_empty() && direct_store.window_banks.is_empty(),
-                "{label}: direct mmap Q8_0 must not churn WindowBank / LRU cache"
-            );
-            let got = direct.to_uint16_native().unwrap();
-            let exact = ggml_ref_bits(ids);
-            assert_eq!(
-                got.as_slice(),
-                exact.as_slice(),
-                "{label}: direct mmap Q8_0 must match exact GGML FP32->BF16 ref bit-for-bit (0 ULP)"
-            );
-            let gpu = gpu_ref.to_uint16_native().unwrap();
-            assert_eq!(got.len(), gpu.len(), "{label}");
-            let max_ulp = got
-                .iter()
-                .zip(gpu.iter())
-                .map(|(&a, &b)| bf16_ulp_diff(a, b))
-                .max()
-                .unwrap_or(0);
-            assert!(
-                max_ulp <= 1,
-                "{label}: direct mmap Q8_0 drifted {max_ulp} BF16 ULPs from GPU mlx_dequantize (expected <= 1)"
-            );
-        };
-
-        // 1. M = 1 AR decode (16 rows, stack buffer fast path <= 2048 elems).
-        check_batch(
-            "M=1 stack fast path",
-            &ar_ids,
-            &mut direct_store,
-            &mut ref_store,
-        );
-
-        // 2. M = 1024 Prefill (16,384 rows, parallel std::thread::scope path > 256 rows).
-        let prefill_ids: Vec<usize> = (0..16_384).map(|i| (i * 73 + 11) % ROWS).collect();
-        check_batch(
-            "M=1024 parallel prefill",
-            &prefill_ids,
-            &mut direct_store,
-            &mut ref_store,
-        );
-
-        // 3. M > 4096 (70,000 rows > 65,536 generic chunk cap): direct mmap Q8_0 vs auto-chunked GPU ref.
-        let huge_ids: Vec<usize> = (0..70_000).map(|i| (i * 37 + 3) % ROWS).collect();
-        check_batch(
-            ">65536 chunked prefill",
-            &huge_ids,
-            &mut direct_store,
-            &mut ref_store,
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn decode_q8_0_and_iq4nl_neon_and_fast_rne_match_half_oracle_bit_exact() {
-        // 1. Exhaustive 65,536 f16 scales × all 16 IQ4_NL codes + 32 representative Q8_0 codes.
-        let rep_q8: [i8; 32] = [
-            -128, -127, -104, -83, -65, -49, -35, -22, -10, -5, -3, -2, -1, 0, 1, 2, 3, 5, 10, 13,
-            25, 38, 53, 64, 69, 89, 100, 113, 120, 125, 126, 127,
-        ];
-        let mut q8_blk = [0u8; 34];
-        for (i, &q) in rep_q8.iter().enumerate() {
-            q8_blk[2 + i] = q as u8;
-        }
-        let mut iq4_blk = [0u8; 18];
-        for lane in 0..16 {
-            // Low nibble = lane, high nibble = 15 - lane: exercises every code in both halves.
-            iq4_blk[2 + lane] = (lane as u8) | (((15 - lane) as u8) << 4);
-        }
-
-        let mut scalar_out = [0u16; 32];
-        let mut fast_out = [0u16; 32];
-        for raw_f16 in 0u16..=u16::MAX {
-            let le = raw_f16.to_le_bytes();
-            let d = half::f16::from_le_bytes(le).to_f32();
-
-            q8_blk[0..2].copy_from_slice(&le);
-            decode_q8_0_row_bf16_scalar(&q8_blk, &mut scalar_out);
-            decode_q8_0_row_bf16(&q8_blk, &mut fast_out);
-            for (idx, &q) in rep_q8.iter().enumerate() {
-                let oracle = half::bf16::from_f32(d * (q as f32)).to_bits();
-                assert_eq!(
-                    scalar_out[idx], oracle,
-                    "Q8_0 scalar mismatch at f16=0x{raw_f16:04x} q={q}"
-                );
-                assert_eq!(
-                    fast_out[idx], oracle,
-                    "Q8_0 fast/NEON mismatch at f16=0x{raw_f16:04x} q={q}"
-                );
-            }
-
-            iq4_blk[0..2].copy_from_slice(&le);
-            decode_iq4nl_row_bf16_scalar(&iq4_blk, &mut scalar_out);
-            decode_iq4nl_row_bf16(&iq4_blk, &mut fast_out);
-            for lane in 0..16 {
-                let oracle_lo = half::bf16::from_f32(d * (KVALUES_IQ4NL[lane] as f32)).to_bits();
-                let oracle_hi =
-                    half::bf16::from_f32(d * (KVALUES_IQ4NL[15 - lane] as f32)).to_bits();
-                assert_eq!(
-                    scalar_out[lane], oracle_lo,
-                    "IQ4_NL scalar lo mismatch at f16=0x{raw_f16:04x} lane={lane}"
-                );
-                assert_eq!(
-                    fast_out[lane], oracle_lo,
-                    "IQ4_NL fast/NEON lo mismatch at f16=0x{raw_f16:04x} lane={lane}"
-                );
-                assert_eq!(
-                    scalar_out[lane + 16],
-                    oracle_hi,
-                    "IQ4_NL scalar hi mismatch at f16=0x{raw_f16:04x} lane={lane}"
-                );
-                assert_eq!(
-                    fast_out[lane + 16],
-                    oracle_hi,
-                    "IQ4_NL fast/NEON hi mismatch at f16=0x{raw_f16:04x} lane={lane}"
-                );
-            }
-        }
-
-        // 2. All 256 signed `i8` codes against every special `f16` class (+0, -0,
-        //    subnormals, normals, tie cases, max finite, +/-Inf, qNaN, sNaN).
-        let special_f16: [u16; 16] = [
-            0x0000, // +0.0
-            0x8000, // -0.0
-            0x0001, // smallest +subnormal
-            0x8001, // smallest -subnormal
-            0x03FF, // largest +subnormal
-            0x0400, // smallest +normal
-            0x3C00, // +1.0
-            0xBC00, // -1.0
-            0x3C01, // 1.0 + 1 ULP (RNE ties)
-            0x7BFF, // +max finite (65504.0)
-            0xFBFF, // -max finite (-65504.0)
-            0x7C00, // +Inf
-            0xFC00, // -Inf
-            0x7E00, // qNaN
-            0x7C01, // sNaN
-            0xFFFF, // -NaN payload
-        ];
-        let mut all_q8 = vec![0u8; 8 * 34];
-        let mut all_scalar = vec![0u16; 256];
-        let mut all_fast = vec![0u16; 256];
-        for raw_f16 in special_f16 {
-            let le = raw_f16.to_le_bytes();
-            let d = half::f16::from_le_bytes(le).to_f32();
-            for b in 0..8 {
-                let off = b * 34;
-                all_q8[off..off + 2].copy_from_slice(&le);
-                for lane in 0..32 {
-                    all_q8[off + 2 + lane] = ((b * 32 + lane) as i8) as u8;
-                }
-            }
-            decode_q8_0_row_bf16_scalar(&all_q8, &mut all_scalar);
-            decode_q8_0_row_bf16(&all_q8, &mut all_fast);
-            for idx in 0..256 {
-                let q = idx as u8 as i8;
-                let oracle = half::bf16::from_f32(d * (q as f32)).to_bits();
-                assert_eq!(
-                    all_scalar[idx], oracle,
-                    "Q8_0 special f16=0x{raw_f16:04x} q={q} scalar mismatch"
-                );
-                assert_eq!(
-                    all_fast[idx], oracle,
-                    "Q8_0 special f16=0x{raw_f16:04x} q={q} fast/NEON mismatch"
-                );
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn store_async_ple_lookup_parity_and_stats_for_q8_0_and_iq4_nl() {
-        use crate::utils::gguf::GgufTensorType;
-        let dir =
-            std::env::temp_dir().join(format!("mlx-qwen4-async-ple-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = Cleanup(dir.clone());
-
-        const ROWS: usize = 64;
-        const WIDTH: usize = 128;
-        let name = "per_layer_token_embd.weight";
-
-        for (tag, gguf_ty, blk_bytes) in [
-            ("q8_0", GgufTensorType::Q8_0, 34usize),
-            ("iq4_nl", GgufTensorType::IQ4NL, 18usize),
-        ] {
-            let gguf_path = dir.join(format!("ple_{tag}.gguf"));
-            let row_bytes = (WIDTH / 32) * blk_bytes;
-            let mut b = Vec::new();
-            let push_str = |buf: &mut Vec<u8>, s: &str| {
-                buf.extend((s.len() as u64).to_le_bytes());
-                buf.extend(s.as_bytes());
-            };
-            b.extend(b"GGUF");
-            b.extend(3u32.to_le_bytes());
-            b.extend(1u64.to_le_bytes());
-            b.extend(1u64.to_le_bytes());
-            push_str(&mut b, "general.architecture");
-            b.extend(8u32.to_le_bytes());
-            push_str(&mut b, "qwen4exp");
-            push_str(&mut b, name);
-            b.extend(2u32.to_le_bytes());
-            b.extend((WIDTH as u64).to_le_bytes());
-            b.extend((ROWS as u64).to_le_bytes());
-            b.extend((gguf_ty as u32).to_le_bytes());
-            b.extend(0u64.to_le_bytes());
-            let pad = (32 - (b.len() % 32)) % 32;
-            b.resize(b.len() + pad, 0);
-            let mut raw = vec![0u8; ROWS * row_bytes];
-            for r in 0..ROWS {
-                for blk in 0..(WIDTH / 32) {
-                    let off = r * row_bytes + blk * blk_bytes;
-                    let d = half::f16::from_f32(((r * 5 + blk * 3) % 19) as f32 * 0.04 - 0.3);
-                    raw[off..off + 2].copy_from_slice(&d.to_le_bytes());
-                    for j in 2..blk_bytes {
-                        raw[off + j] = ((r * 23 + blk * 17 + j * 7 + 1) & 0xFF) as u8;
-                    }
-                }
-            }
-            b.extend(&raw);
-            std::fs::write(&gguf_path, &b).unwrap();
-
-            let mut store = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
-            assert!(
-                store.can_direct_inline(name),
-                "{tag}: must be direct inline"
-            );
-            let ple_path = store.descriptor(name).unwrap().path.clone();
-            assert!(
-                store.ple_files.contains_key(&ple_path),
-                "{tag}: dedicated ple_file must be opened in map_ple_files"
-            );
-
-            let ids = vec![15usize, 2, 63, 2, 0, 15, 31, 44, 7, 7, 12, 19];
-            // Non-blocking prefetch into AnchorCache + advise_mmap_rows.
-            store.advise_mmap_rows(name, &[15, 2, 0, 7]);
-
-            let lookups_before = store.lookup.lookups();
-            let misses_before = store.lookup.misses();
-            let bytes_before = store.bytes_read;
-
-            let pending = store
-                .begin_async_ple_lookup(name, &ids)
-                .unwrap()
-                .expect("async PLE lookup must arm for direct inline table");
-            let async_arr = store.finish_async_ple_lookup(pending).unwrap();
-
-            assert_eq!(
-                store.lookup.lookups() - lookups_before,
-                ids.len() as u64,
-                "{tag}: decodedRowLookups parity"
-            );
-            assert_eq!(
-                store.lookup.misses(),
-                misses_before,
-                "{tag}: decodedRowMisses must remain untouched"
-            );
-            assert_eq!(
-                store.bytes_read - bytes_before,
-                (ids.len() * row_bytes) as u64,
-                "{tag}: bytes_read parity"
-            );
-            assert!(
-                store.cache.is_empty() && store.window_banks.is_empty() && store.rows.is_none(),
-                "{tag}: async PLE lookup must not touch cache/window_banks/Fetcher"
-            );
-
-            let sync_arr = store.lookup_rows(name, &ids).unwrap();
-            assert_eq!(
-                async_arr.to_uint16_native().unwrap(),
-                sync_arr.to_uint16_native().unwrap(),
-                "{tag}: async PLE lookup must match sync lookup_rows bit-for-bit"
-            );
-
-            // Small batch (<= 4 rows) inline pread path parity.
-            let small_ids = vec![0usize, 63, 2];
-            let small_sync = store.lookup_rows(name, &small_ids).unwrap();
-            let small_async = store
-                .begin_async_ple_lookup(name, &small_ids)
-                .unwrap()
-                .unwrap();
-            let small_async = store.finish_async_ple_lookup(small_async).unwrap();
-            assert_eq!(
-                small_sync.to_uint16_native().unwrap(),
-                small_async.to_uint16_native().unwrap(),
-                "{tag}: <=4 inline pread must match async pool bit-for-bit"
-            );
-
-            // Out-of-bounds ID returns Err without leaking stats.
-            let err_lookups = store.lookup.lookups();
-            assert!(store.begin_async_ple_lookup(name, &[ROWS]).is_err());
-            assert_eq!(store.lookup.lookups(), err_lookups);
-
-            // Worker-pool spawn failure must fall back to 0-worker calling-thread
-            // decode for >4-row lookups without failing ordinary requests.
-            let mut fallback_store = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
-            fallback_store.row_readers = true;
-            let _fail_spawn = super::super::ple_pool::FailPlePoolSpawnGuard::arm();
-            let fallback_sync = fallback_store.lookup_rows(name, &ids).unwrap();
-            assert_eq!(
-                fallback_sync.to_uint16_native().unwrap(),
-                sync_arr.to_uint16_native().unwrap(),
-                "{tag}: worker spawn failure must fall back to calling-thread decode bit-for-bit"
-            );
-            let fallback_async = fallback_store
-                .begin_async_ple_lookup(name, &ids)
-                .unwrap()
-                .expect("spawn-failure fallback must still produce an async handle");
-            let fallback_async = fallback_store
-                .finish_async_ple_lookup(fallback_async)
-                .unwrap();
-            assert_eq!(
-                fallback_async.to_uint16_native().unwrap(),
-                sync_arr.to_uint16_native().unwrap(),
-                "{tag}: async lookup on 0-worker fallback must match bit-for-bit"
-            );
-        }
-    }
-
-    #[test]
-    fn sharded_host_fp8_ple_gather_matches_lookup_rows_concat_bit_for_bit() {
-        let dir =
-            std::env::temp_dir().join(format!("qwen4-sharded-fp8-ple-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = Cleanup(dir.clone());
-
-        // Write 4 FP8 PLE shards (width=16, 8 rows each) with a shared F32 weight_scale.
-        let scale: f32 = 0.03125;
-        let mut header_map = serde_json::Map::new();
-        let mut payload: Vec<u8> = Vec::new();
-        let mut shard_names = Vec::new();
-        for s in 0..4usize {
-            let raw_name = format!(
-                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{s}.weight"
-            );
-            let canonical = format!("layers.1.ple.ple_embedding.ngram_embedding.shard_{s}.weight");
-            shard_names.push(canonical);
-            let start = payload.len();
-            for row in 0..8usize {
-                for col in 0..16usize {
-                    let b = ((s * 53 + row * 19 + col * 7) & 0xFF) as u8;
-                    payload.push(b);
-                }
-            }
-            let end = payload.len();
-            header_map.insert(
-                raw_name,
-                serde_json::json!({
-                    "dtype": "F8_E4M3",
-                    "shape": [8, 16],
-                    "data_offsets": [start, end],
-                }),
-            );
-        }
-        {
-            let start = payload.len();
-            payload.extend_from_slice(&scale.to_le_bytes());
-            let end = payload.len();
-            header_map.insert(
-                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale"
-                    .to_string(),
-                serde_json::json!({
-                    "dtype": "F32",
-                    "shape": [1],
-                    "data_offsets": [start, end],
-                }),
-            );
-        }
-        let header_bytes = serde_json::to_vec(&header_map).unwrap();
-        let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + payload.len());
-        file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
-        file_bytes.extend_from_slice(&header_bytes);
-        file_bytes.extend_from_slice(&payload);
-        std::fs::write(dir.join("model.safetensors"), file_bytes).unwrap();
-
-        // Build a scattered request with duplicates across all 4 shards (20 total rows).
-        let requests: Vec<(usize, usize)> = vec![
-            (3, 7),
-            (0, 2),
-            (2, 5),
-            (1, 0),
-            (3, 7),
-            (0, 6),
-            (1, 4),
-            (2, 1),
-            (0, 2),
-            (3, 3),
-            (2, 0),
-            (1, 7),
-            (0, 1),
-            (3, 0),
-            (1, 4),
-            (2, 6),
-            (0, 0),
-            (1, 2),
-            (2, 3),
-            (3, 4),
-        ];
-        let mut by_shard: Vec<Vec<(usize, usize)>> = vec![Vec::new(); 4];
-        for (out_pos, &(s, r)) in requests.iter().enumerate() {
-            by_shard[s].push((out_pos, r));
-        }
-        let shard_reqs: Vec<(&str, &[(usize, usize)])> = shard_names
-            .iter()
-            .zip(by_shard.iter())
-            .map(|(n, pairs)| (n.as_str(), pairs.as_slice()))
-            .collect();
-
-        // Reference via per-shard `lookup_rows` + `concatenate_many` + `take`.
-        let mut ref_store = Store::open_fixture(&dir, Some(&dir)).unwrap();
-        let mut banks = Vec::new();
-        let mut inv = vec![0i32; requests.len()];
-        let mut off = 0i32;
-        for (s, pairs) in by_shard.iter().enumerate() {
-            let rows: Vec<usize> = pairs.iter().map(|&(_, r)| r).collect();
-            banks.push(ref_store.lookup_rows(&shard_names[s], &rows).unwrap());
-            for (local, &(pos, _)) in pairs.iter().enumerate() {
-                inv[pos] = off + local as i32;
-            }
-            off += rows.len() as i32;
-        }
-        let expected = MxArray::concatenate_many(banks.iter().collect(), Some(0))
-            .unwrap()
-            .take(&MxArray::from_int32(&inv, &[inv.len() as i64]).unwrap(), 0)
-            .unwrap();
-        let expected_bits = expected.to_uint16_native().unwrap();
-
-        // 1. Default path (mmap on Unix, pread + cuda_raw_rows on Windows).
-        let mut fast_store = Store::open_fixture(&dir, Some(&dir)).unwrap();
-        let got = fast_store
-            .lookup_sharded_rows_host(&shard_reqs, requests.len())
-            .unwrap()
-            .expect("sharded FP8 PLE must hit host gather");
-        assert_eq!(got.dtype().unwrap(), DType::BFloat16);
-        assert_eq!(got.shape().unwrap().as_ref(), &[requests.len() as i64, 16]);
-        assert_eq!(got.to_uint16_native().unwrap(), expected_bits);
-
-        // 2. Non-mmap path (pread cold + cuda_raw_rows warm hit) must also be 0-ULP exact.
-        #[cfg(unix)]
-        fast_store.mapped_files.clear();
-        let got_cold = fast_store
-            .lookup_sharded_rows_host(&shard_reqs, requests.len())
-            .unwrap()
-            .expect("non-mmap cold sharded FP8 PLE must succeed");
-        assert_eq!(got_cold.to_uint16_native().unwrap(), expected_bits);
-        let got_warm = fast_store
-            .lookup_sharded_rows_host(&shard_reqs, requests.len())
-            .unwrap()
-            .expect("non-mmap warm sharded FP8 PLE must succeed");
-        assert_eq!(got_warm.to_uint16_native().unwrap(), expected_bits);
     }
 }

@@ -28,7 +28,7 @@ use crate::engine::scheduled_verify::ScheduledVerifyBatch;
 /// a draft keeps the GDN cell alone. Neither shares a buffer a later turn
 /// writes: the window is a snapshot, and the GDN arrays are snapshots a
 /// forward never writes in place.
-pub(crate) struct PagedAnchor {
+pub struct PagedAnchor {
     pub(crate) linear: Vec<Qwen3_5LayerCache>,
     pub(crate) window: Option<DraftContextWindow>,
 }

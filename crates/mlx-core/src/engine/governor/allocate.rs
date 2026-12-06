@@ -115,7 +115,7 @@ pub(crate) trait UnitSources {
 
 /// Splash `Denial`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Denial {
+pub struct Denial {
     pub failure: Option<Failure>,
     /// The ledger's last decision was to wait for what lands.
     pub pending: bool,

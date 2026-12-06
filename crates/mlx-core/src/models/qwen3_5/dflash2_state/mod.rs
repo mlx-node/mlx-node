@@ -4,9 +4,9 @@
 pub(crate) mod disk;
 pub(crate) mod migrate;
 pub(crate) mod paged;
-pub(crate) mod plan;
+pub mod plan;
 pub mod replay;
-pub(crate) mod store;
+pub mod store;
 // The offline ledger has no runtime producer.
 #[expect(dead_code)]
 pub(crate) mod trace;

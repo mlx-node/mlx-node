@@ -37,7 +37,7 @@ pub(crate) fn context_output_budget(prompt_tokens: usize, capacity: u32) -> napi
 /// [`context_output_budget`]. Otherwise the final sampled token is returned
 /// without another model forward, so `N` outputs consume only `N - 1`
 /// additional cache positions and the budget is `window - prompt + 1`.
-pub(crate) fn clamp_scheduled_output_tokens(
+pub fn clamp_scheduled_output_tokens(
     prompt_tokens: u32,
     requested_max_new_tokens: u32,
     per_seq_context: u32,
@@ -60,12 +60,12 @@ pub(crate) fn clamp_scheduled_output_tokens(
 }
 
 /// Physical cache positions consumed by a scheduled turn at its output cap.
-pub(crate) fn scheduled_materialized_tokens(prompt_tokens: u32, max_new_tokens: u32) -> u32 {
+pub fn scheduled_materialized_tokens(prompt_tokens: u32, max_new_tokens: u32) -> u32 {
     prompt_tokens.saturating_add(max_new_tokens.saturating_sub(1))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TurnStatus {
+pub enum TurnStatus {
     Waiting,
     Running,
     Preempted,
@@ -74,7 +74,7 @@ pub(crate) enum TurnStatus {
 }
 
 /// Request-owned state that survives across model steps.
-pub(crate) struct TurnState<P> {
+pub struct TurnState<P> {
     pub seq_id: SeqId,
     pub num_computed_tokens: u32,
     pub num_tokens: u32,
@@ -152,7 +152,7 @@ pub(crate) struct TurnState<P> {
 /// cache. Decode preemption rebuilds only the already-computed history and then
 /// returns to the pending token; prefill preemption rebuilds the original
 /// prompt and still samples its first output token.
-pub(crate) struct PreemptionReplay {
+pub struct PreemptionReplay {
     pub tokens: Vec<u32>,
     pub cached_prefix: u32,
     pub suppress_sample: bool,
@@ -281,7 +281,7 @@ impl<P> TurnState<P> {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn new(
         seq_id: SeqId,
         token_history: Vec<u32>,
@@ -392,7 +392,7 @@ impl<P> TurnState<P> {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct BlockTelemetry {
+pub struct BlockTelemetry {
     pub total_blocks: u32,
     pub free_blocks: u32,
     /// Cache-only blocks `allocate` may take; marked chains out.
@@ -404,14 +404,14 @@ pub(crate) struct BlockTelemetry {
 /// state are deliberately expressed in bytes so one cannot be admitted by a
 /// budget that ignores the other.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct MemoryTelemetry {
+pub struct MemoryTelemetry {
     pub capacity_bytes: u64,
     pub free_bytes: u64,
     pub reclaimable_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct MemoryAdmission {
+pub struct MemoryAdmission {
     pub admitted: bool,
     pub watermark_bytes: u64,
     pub reserved_block_bytes: u64,
@@ -458,13 +458,13 @@ pub(crate) fn memory_admission_decision(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum StepKind {
+pub enum StepKind {
     Prefill,
     Decode,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct StepRow {
+pub struct StepRow {
     pub seq_id: SeqId,
     pub kind: StepKind,
     pub token_start: u32,
@@ -473,7 +473,7 @@ pub(crate) struct StepRow {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct StepPlan {
+pub struct StepPlan {
     pub global_step: u64,
     pub rows: Vec<StepRow>,
     /// A lane decodes beside the step's prefill rows, planned or not
@@ -513,7 +513,7 @@ pub(crate) fn dense_attention_pairs(position: u64, rows: u64) -> u64 {
 
 /// A family whose prefill rows are cut beside a decoding lane.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct MeasuredConfig {
+pub struct MeasuredConfig {
     /// The native context window the attention-pair bound is sized from
     /// (Splash `commandLimits`).
     pub native_window: u32,
@@ -543,7 +543,7 @@ enum PrefillUnit {
 
 /// Splash `SchedulerSnapshot`'s counters and `contendedPrefill_`, shared
 /// with the status reader and read live.
-pub(crate) struct SchedulerCounters {
+pub struct SchedulerCounters {
     pub prefill_batches: AtomicU64,
     pub prefill_rows: AtomicU64,
     pub prefill_units: AtomicU64,
@@ -722,13 +722,13 @@ struct PlannedUnit {
 /// `Engine::resourceRetryReady`): a lane whose retry is not due is planned
 /// without (`PlanInputs::excluded`).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RetryClock {
+pub struct RetryClock {
     pub now: f64,
     pub epoch: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SpeculativeRowResult {
+pub struct SpeculativeRowResult {
     pub verified_tokens: u32,
     pub generated_tokens: Vec<u32>,
     /// True when this decode step ran a single-row verify tree (up to
@@ -737,7 +737,7 @@ pub(crate) struct SpeculativeRowResult {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct RowStepResult {
+pub struct RowStepResult {
     pub seq_id: SeqId,
     pub num_computed_tokens: u32,
     pub generated_token: Option<u32>,
@@ -754,7 +754,7 @@ pub(crate) struct RowStepResult {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct StepResult {
+pub struct StepResult {
     pub rows: Vec<RowStepResult>,
     /// Largest decode forward the executor actually fused in this step.
     /// This is executor-reported rather than inferred from the plan so a
@@ -772,7 +772,7 @@ pub(crate) struct StepResult {
     pub decode_wall_micros: u64,
 }
 
-pub(crate) trait StepExecutor<P> {
+pub trait StepExecutor<P> {
     type Error;
 
     fn execute(
@@ -783,7 +783,7 @@ pub(crate) trait StepExecutor<P> {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct SchedulerStats {
+pub struct SchedulerStats {
     pub global_steps: u64,
     pub max_batch_occupancy: usize,
     pub decode_batch_occupancy_hist: BTreeMap<usize, u64>,
@@ -816,7 +816,7 @@ pub(crate) struct SchedulerStats {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PreemptionMode {
+pub enum PreemptionMode {
     Recompute,
     Ssd,
 }
@@ -952,14 +952,14 @@ impl SchedulerStats {
 }
 
 #[derive(Debug)]
-pub(crate) enum SchedulerError<E> {
+pub enum SchedulerError<E> {
     Executor(E),
     InvalidResult(String),
 }
 
 /// How a step's blocked rows are settled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum JudgePolicy {
+pub enum JudgePolicy {
     /// The newest running turn is preempted; a lone blocked turn is
     /// reported in `blocked_alone`.
     Legacy,
@@ -973,12 +973,12 @@ pub(crate) enum JudgePolicy {
 pub(crate) type RowGrant = Option<Denial>;
 
 /// What [`Scheduler::prepare_step`] found to do.
-pub(crate) enum Prepared<P, Exclusive, Barrier> {
+pub enum Prepared<P, Exclusive, Barrier> {
     Action(SchedulerAction<P, Exclusive, Barrier>),
     Plan(StepPlan),
 }
 
-pub(crate) enum SchedulerAction<P, Exclusive, Barrier> {
+pub enum SchedulerAction<P, Exclusive, Barrier> {
     Idle,
     Exclusive(Exclusive),
     Barrier(Barrier),
@@ -1004,7 +1004,7 @@ pub(crate) enum SchedulerAction<P, Exclusive, Barrier> {
 /// A step's preemption victim, and whether its own row was the one that
 /// blocked. A victim that did not block resumes to the KV it held, not to
 /// the blocked row's step (Splash `Engine.cpp` resume target).
-pub(crate) struct PreemptedTurn<P> {
+pub struct PreemptedTurn<P> {
     pub turn: TurnState<P>,
     pub blocked: bool,
 }
@@ -1017,7 +1017,7 @@ struct Ordered<T> {
 /// FCFS scheduler with a single token budget shared by prefix-hit prefills,
 /// cold prefills, and decode rows, or with a measured prefill unit beside
 /// the decode rows (Splash `Scheduler::planPrefill`).
-pub(crate) struct Scheduler<P, Exclusive, Barrier> {
+pub struct Scheduler<P, Exclusive, Barrier> {
     waiting: VecDeque<TurnState<P>>,
     exclusive_lane: VecDeque<Ordered<Exclusive>>,
     barriers: VecDeque<Ordered<Barrier>>,
@@ -1104,7 +1104,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn set_decode_share_for_test(&mut self, decode_share: f64) {
         if let PrefillUnit::Measured {
             decode_share: share,
@@ -1135,7 +1135,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
         self.youngest_served.take()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn enqueue_turn(&mut self, turn: TurnState<P>) -> Result<(), String> {
         self.try_enqueue_turn(turn)
             .map_err(|error_and_turn| error_and_turn.0)
@@ -1534,7 +1534,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
         Some(turn)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn turn_mut(&mut self, seq_id: SeqId) -> Option<&mut TurnState<P>> {
         self.waiting
             .iter_mut()
@@ -2114,7 +2114,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
 
     /// [`Self::prepare_step`] and [`Self::finish_step`] with every row
     /// granted.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn drive_once<E>(
         &mut self,
         executor: &mut E,
