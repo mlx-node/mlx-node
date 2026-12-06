@@ -264,11 +264,449 @@
   color: var(--text-secondary);
 }
 
+/* The Peek demos: a small window, the chat column and the pane that opens beside it. --pane is the pane's open width. */
+.panel[data-window] {
+  --pane: 46cqi;
+  flex-direction: row;
+  gap: 0;
+  padding: 0;
+  font-size: var(--text-xs);
+}
+
+.chat {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  justify-content: safe flex-end;
+  padding: var(--space-2) var(--space-2-5);
+  background: var(--background);
+}
+
+/* As wide as the column is with the pane open, and centered, so nothing wraps again while the pane opens. */
+.chatBody {
+  display: flex;
+  width: 100%;
+  max-width: calc(100cqi - var(--pane) - 2 * var(--space-2-5));
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-inline: auto;
+}
+
+.chatText {
+  margin: 0;
+  color: var(--foreground);
+  line-height: var(--leading-body);
+}
+
+.linkLine {
+  position: relative;
+  line-height: var(--leading-body);
+}
+
+.chatLink {
+  color: var(--accent-strong);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* The link bar's look: 28 px buttons in a 32 px pill, 6 px over the link and 8 px before it. */
+.linkBar {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: -8px;
+  display: flex;
+  box-sizing: border-box;
+  align-items: center;
+  gap: var(--space-0-5);
+  padding: 1px 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-floating);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.linkHost {
+  padding-inline: 9px 8px;
+  line-height: var(--leading-body);
+}
+
+.linkRule {
+  width: 1px;
+  height: 14px;
+  flex: none;
+  margin-right: var(--space-0-5);
+  background: var(--border);
+}
+
+.linkPress {
+  display: flex;
+}
+
+.linkPress > .linkGroup {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.linkPress [data-ebg-item][data-expanded] {
+  background: var(--row-hover);
+}
+
+.linkPress [data-id='peek'] {
+  scale: var(--press, 1);
+}
+
+.press {
+  display: inline-flex;
+  min-width: 0;
+  flex: none;
+}
+
+.toolRow {
+  display: flex;
+  min-width: 0;
+  min-height: 32px;
+  box-sizing: border-box;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1-5);
+  padding: 0 3px 0 var(--space-2-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+}
+
+.toolText {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.toolName {
+  color: var(--foreground);
+  font-weight: 500;
+}
+
+.userBubble {
+  max-width: 85%;
+  align-self: flex-end;
+  margin: 0;
+  padding: var(--space-1) var(--space-2-5);
+  border-radius: var(--radius-control);
+  background: var(--surface-muted);
+  color: var(--foreground);
+  line-height: var(--leading-body);
+}
+
+.composer {
+  display: flex;
+  min-height: 32px;
+  box-sizing: border-box;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0 3px 0 var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+  box-shadow: var(--shadow-resting);
+}
+
+.composerText {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  color: var(--foreground);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composerText[data-empty] {
+  color: var(--text-muted);
+}
+
+.caret {
+  display: inline-block;
+  width: 1px;
+  height: 1.1em;
+  margin-left: 1px;
+  background: var(--foreground);
+  vertical-align: text-bottom;
+}
+
+.send {
+  display: inline-grid;
+  width: 24px;
+  height: 24px;
+  place-items: center;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: var(--accent-foreground);
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.send[data-dim] {
+  opacity: 0.45;
+}
+
+/* The pane at its open width, held on the right edge, so the column opens over it instead of squeezing it. */
+.pane {
+  position: relative;
+  flex: none;
+  overflow: hidden;
+}
+
+.paneSurface {
+  position: absolute;
+  inset: 0 0 0 auto;
+  display: flex;
+  width: var(--pane);
+  box-sizing: border-box;
+  flex-direction: column;
+  border-left: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.paneTabs {
+  display: flex;
+  flex: none;
+  align-items: center;
+  padding: var(--space-1-5);
+  border-bottom: 1px solid var(--border);
+}
+
+.paneTab {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  height: 24px;
+  box-sizing: border-box;
+  align-items: baseline;
+  gap: var(--space-1-5);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-inset);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-resting);
+  color: var(--foreground);
+  line-height: 22px;
+}
+
+.paneTabIcon {
+  display: inline-flex;
+  flex: none;
+  align-self: center;
+}
+
+.paneTabTitle {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* On the text's baseline, raised to the middle of the cap height. */
+.statusDot {
+  --dot-size: 6px;
+  width: var(--dot-size);
+  height: var(--dot-size);
+  flex: none;
+  border-radius: 50%;
+  background: var(--success);
+  translate: 0 calc(var(--dot-size) / 2 - 0.5cap);
+}
+
+.page {
+  position: relative;
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  background: var(--background);
+}
+
+/* The game's own page: dark in both themes. */
+.page[data-kind='preview'] {
+  background: var(--neutral-11);
+}
+
+.prPage {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+  padding: var(--space-3) var(--space-2-5);
+}
+
+.skelTitle {
+  width: 80%;
+  height: 9px;
+  margin-bottom: var(--space-1-5);
+  border-radius: var(--radius-pill);
+  background: var(--surface-muted);
+}
+
+.skelLine {
+  width: 72%;
+  height: 5px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-muted);
+}
+
+.skelLine[data-width='long'] {
+  width: 92%;
+}
+
+.skelLine[data-width='short'] {
+  width: 48%;
+}
+
+.site {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2-5);
+}
+
+.siteNav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.siteLogo {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-mark);
+  background: var(--foreground);
+}
+
+.siteLinks {
+  display: flex;
+  gap: var(--space-1-5);
+}
+
+.siteLinks > span {
+  width: 14px;
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--border);
+}
+
+.hero {
+  display: grid;
+  height: 56px;
+  overflow: hidden;
+  border-radius: var(--radius-inset);
+}
+
+.heroFade {
+  display: grid;
+  grid-area: 1 / 1;
+}
+
+.heroLayer {
+  --hero: var(--tone-violet);
+  display: flex;
+  grid-area: 1 / 1;
+  flex-direction: column;
+  justify-content: center;
+  gap: 5px;
+  padding: 0 var(--space-2-5);
+  background: color-mix(in oklab, var(--hero) 16%, var(--background));
+}
+
+.heroLayer[data-tone='green'] {
+  --hero: var(--success);
+}
+
+.heroHead {
+  width: 64%;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--hero);
+}
+
+.heroSub {
+  width: 44%;
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--hero) 45%, var(--background));
+}
+
+.heroButton {
+  width: 30px;
+  height: 10px;
+  margin-top: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--hero);
+}
+
+.siteCards {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--space-1-5);
+}
+
+.siteCards > span {
+  height: 26px;
+  border-radius: var(--radius-mark);
+  background: var(--surface-muted);
+}
+
+.toast {
+  position: absolute;
+  right: var(--space-2);
+  bottom: var(--space-2);
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-1-5);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-raised);
+  color: var(--foreground);
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.sky {
+  position: absolute;
+  inset: var(--space-2-5);
+  overflow: hidden;
+  border-radius: var(--radius-mark);
+  background: color-mix(in oklab, var(--tone-sky) 55%, var(--background));
+}
+
+.sky::after {
+  position: absolute;
+  inset: auto 0 0;
+  height: 10px;
+  background: color-mix(in oklab, var(--success) 70%, var(--background));
+  content: '';
+}
+
+.square {
+  position: absolute;
+  bottom: 10px;
+  left: 28%;
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+  background: var(--warning);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .engineRows,
   .row,
   .modelItem,
-  .demoNote {
+  .demoNote,
+  .send {
     transition: none;
   }
 }
