@@ -2,7 +2,7 @@
 // itself, not from a CUDA toolkit tree shipped with the app.
 //
 // MLX reads `%CUDA_HOME%\include` once, at its first JIT compile
-// (`include_path_args` in mlx/backend/cuda/jit_module.cpp), and throws "Can not
+// (`include_paths` in mlx/backend/cuda/jit_module.cpp), and throws "Can not
 // find locations of CUDA headers" when it is missing. NVRTC 13.3+ carries these
 // headers inside nvrtc-builtins and extracts them on request. They go to
 // `<root>\<bundle key>\include` and CUDA_HOME is pointed at
