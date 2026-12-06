@@ -1,0 +1,30 @@
+[package]
+name = "mlx-core-tests"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+test = false
+doctest = false
+
+[dev-dependencies]
+half = { workspace = true }
+image = { workspace = true }
+libc = { workspace = true }
+mlx-core = { workspace = true, features = ["test-hooks"] }
+# `mlx-core`'s own unit tests build `mlx-paged-attn` with `test-hooks` (its
+# dev-dependency); its cold-cache paths branch on it.
+mlx-paged-attn = { workspace = true, features = ["test-hooks"] }
+mlx-sys = { workspace = true }
+napi = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokenizers = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+mlx-metal = { workspace = true }

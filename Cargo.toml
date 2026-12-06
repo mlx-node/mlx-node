@@ -83,6 +83,7 @@ napi-derive = "3.6"
 napi-build = "2.4"
 
 # Workspace packages
+mlx-core = { path = "crates/mlx-core" }
 mlx-sys = { path = "crates/mlx-sys" }
 mlx-metal = { path = "crates/mlx-metal" }
 mlx-paged-attn = { path = "crates/mlx-paged-attn" }

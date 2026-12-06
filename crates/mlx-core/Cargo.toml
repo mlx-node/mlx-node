@@ -13,6 +13,9 @@ crate-type = ["cdylib", "rlib"]
 # binaries on PR runs. Pass `--features e2e-tests` (or `--all-features`) to
 # build and run them.
 e2e-tests = []
+# Test-only items and hooks the out-of-crate test suites in
+# `crates/mlx-core-tests` reach; never enabled by the addon build.
+test-hooks = []
 
 [dependencies]
 base64-simd = { workspace = true }
