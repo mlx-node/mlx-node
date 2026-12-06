@@ -1,3 +1,5 @@
+use crate::support::max_abs_diff;
+use crate::support::q8_sym;
 use mlx_core::array::DType;
 use mlx_core::array::MxArray;
 use mlx_core::models::qwen4_exp::decoder::batch::*;
@@ -5,41 +7,6 @@ use mlx_core::models::qwen4_exp::decoder::*;
 use mlx_core::models::qwen4_exp::weights::Weight;
 use mlx_core::models::qwen4_exp::{gguf, weights};
 use std::sync::Arc;
-
-fn make_affine_q8_weight(seed: u64, rows: usize, k: usize) -> Weight {
-    let mut s = seed;
-    let mut next_u32 = || -> u32 {
-        s = s
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (s >> 32) as u32
-    };
-    let words: Vec<u32> = (0..(rows * (k / 4))).map(|_| next_u32()).collect();
-    let sc_f32: Vec<f32> = (0..(rows * (k / 32)))
-        .map(|_| 0.001 + ((next_u32() & 0xff) as f32) * (0.003 / 255.0))
-        .collect();
-    let values = MxArray::from_uint32(&words, &[rows as i64, (k / 4) as i64]).unwrap();
-    let scales = MxArray::from_float32(&sc_f32, &[rows as i64, (k / 32) as i64])
-        .unwrap()
-        .astype(DType::Float16)
-        .unwrap();
-    let biases = scales
-        .mul_scalar(-128.0)
-        .unwrap()
-        .astype(DType::Float16)
-        .unwrap();
-    Weight {
-        values,
-        dense_bf16: None,
-        scales: Some(scales),
-        biases: Some(biases),
-        group: 32,
-        bits: 8,
-        mode: "affine".into(),
-        q8_symmetric_128: true,
-        qlinear: None,
-    }
-}
 
 fn make_bf16_weight(seed: u64, rows: usize, k: usize) -> Weight {
     let vals: Vec<f32> = (0..(rows * k))
@@ -62,19 +29,6 @@ fn make_bf16_weight(seed: u64, rows: usize, k: usize) -> Weight {
     }
 }
 
-fn max_abs_diff(a: &MxArray, b: &MxArray) -> f32 {
-    let af = a.astype(DType::Float32).unwrap().to_float32().unwrap();
-    let bf = b.astype(DType::Float32).unwrap().to_float32().unwrap();
-    assert_eq!(af.len(), bf.len());
-    af.iter()
-        .zip(bf.iter())
-        .map(|(x, y)| {
-            assert!(x.is_finite() && y.is_finite(), "non-finite: {x} vs {y}");
-            (x - y).abs()
-        })
-        .fold(0.0f32, f32::max)
-}
-
 #[test]
 fn prefill_moe_fused_end_to_end_parity_routed_shared_and_slot_table() {
     if !prefill_moe_fused_enabled() {
@@ -95,12 +49,12 @@ fn prefill_moe_fused_end_to_end_parity_routed_shared_and_slot_table() {
 
     let mut dec = Decoder::new(orig_config, store).unwrap();
     dec.config = Arc::new(config);
-    let r_gate = make_affine_q8_weight(0xE001, E * D_FF, H);
-    let r_up = make_affine_q8_weight(0xE002, E * D_FF, H);
-    let r_down = make_affine_q8_weight(0xE003, E * H, D_FF);
-    let s_gate = make_affine_q8_weight(0x5001, D_FF, H);
-    let s_up = make_affine_q8_weight(0x5002, D_FF, H);
-    let s_down = make_affine_q8_weight(0x5003, H, D_FF);
+    let r_gate = q8_sym(0xE001, E * D_FF, H, 0.001, 0.003);
+    let r_up = q8_sym(0xE002, E * D_FF, H, 0.001, 0.003);
+    let r_down = q8_sym(0xE003, E * H, D_FF, 0.001, 0.003);
+    let s_gate = q8_sym(0x5001, D_FF, H, 0.001, 0.003);
+    let s_up = q8_sym(0x5002, D_FF, H, 0.001, 0.003);
+    let s_down = q8_sym(0x5003, H, D_FF, 0.001, 0.003);
     let gate_inp = make_bf16_weight(0x9001, E, H);
     let shexp_gate = make_bf16_weight(0x9002, 1, H);
 

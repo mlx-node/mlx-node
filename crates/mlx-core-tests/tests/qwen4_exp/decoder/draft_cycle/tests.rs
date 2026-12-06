@@ -1,8 +1,9 @@
 use mlx_core::models::qwen4_exp::decoder::draft_cycle::DRAFT_VERIFY_ROWS;
 use mlx_core::models::qwen4_exp::decoder::draft_cycle::DraftRecord;
 use mlx_core::models::qwen4_exp::decoder::draft_cycle::cost_model::WaveCostModel;
-use mlx_core::models::qwen4_exp::decoder::draft_cycle::cost_model::WaveLaneSpec;
 use mlx_core::models::qwen4_exp::decoder::draft_cycle::*;
+
+use super::cost_model::tests::lanes;
 
 #[test]
 fn sampled_offer_count_does_not_ratchet_down_on_full_accept_bonus_or_ar() {
@@ -73,33 +74,11 @@ fn sampled_offer_count_does_not_ratchet_down_on_full_accept_bonus_or_ar() {
 #[test]
 fn ar_recovery_probe_re_enables_speculation_after_consecutive_one_row_cycles() {
     let model = WaveCostModel::with_moe(256, 8);
-    let make_specs = |kept: [f64; DRAFT_VERIFY_ROWS - 1]| {
-        [
-            WaveLaneSpec {
-                kept,
-                confidence: None,
-                cap: 7,
-                adaptive: true,
-            },
-            WaveLaneSpec {
-                kept,
-                confidence: None,
-                cap: 7,
-                adaptive: true,
-            },
-            WaveLaneSpec {
-                kept,
-                confidence: None,
-                cap: 7,
-                adaptive: true,
-            },
-        ]
-    };
 
     for start in [[0.15; DRAFT_VERIFY_ROWS - 1], [0.0; DRAFT_VERIFY_ROWS - 1]] {
         let mut record = DraftRecord::with_kept(start);
         assert_eq!(
-            model.select_wave_rows(&make_specs(record.kept())),
+            model.select_wave_rows(&lanes(3, record.kept(), 7)),
             vec![1, 1, 1],
             "depressed kept={start:?} must initially settle at [1, 1, 1]"
         );
@@ -135,7 +114,7 @@ fn ar_recovery_probe_re_enables_speculation_after_consecutive_one_row_cycles() {
                 KEPT_PRIOR[k]
             );
         }
-        let recovered = model.select_wave_rows(&make_specs(record.kept()));
+        let recovered = model.select_wave_rows(&lanes(3, record.kept(), 7));
         assert!(
             recovered.iter().all(|&r| r >= 3),
             "after {AR_RECOVERY_STREAK} 1-row AR cycles from {start:?}, 3-lane wave must re-enable speculation (rows >= 3, draft_len >= 2), got {recovered:?}"

@@ -765,6 +765,11 @@ mod pass_length_tests {
 }
 
 mod splash_kernel_upgrade_tests {
+    use crate::tests::bf16_rows;
+    use crate::tests::gate_row;
+    use crate::tests::q8_bank;
+    use crate::tests::row;
+    use crate::tests::stack_rows;
     use mlx_core::array::DType;
     use mlx_core::array::MxArray;
     use mlx_core::models::qwen4_exp::math::metal::routed_shared_experts;
@@ -779,22 +784,6 @@ mod splash_kernel_upgrade_tests {
             seed ^= seed << 5;
             seed
         }
-    }
-
-    fn bf16_rows(
-        rows: i64,
-        width: i64,
-        scale: f32,
-        shift: f32,
-        next: &mut impl FnMut() -> u32,
-    ) -> MxArray {
-        let values: Vec<f32> = (0..rows * width)
-            .map(|_| (next() % 1024) as f32 * scale - shift)
-            .collect();
-        MxArray::from_float32(&values, &[1, rows, width])
-            .unwrap()
-            .astype(DType::BFloat16)
-            .unwrap()
     }
 
     fn q8_bank_scaled(
@@ -832,10 +821,6 @@ mod splash_kernel_upgrade_tests {
             q8_symmetric_128: false,
             qlinear: None,
         }
-    }
-
-    fn q8_bank(n: usize, k: usize, next: &mut impl FnMut() -> u32) -> Weight {
-        q8_bank_scaled(n, k, 16384., next)
     }
 
     fn expert_banks_dims(
@@ -931,22 +916,6 @@ mod splash_kernel_upgrade_tests {
         )
     }
 
-    fn row_slice(a: &MxArray, j: i64) -> MxArray {
-        a.slice_axis(1, j, j + 1).unwrap()
-    }
-
-    fn gate_row(a: &MxArray, j: i64) -> MxArray {
-        row_slice(a, j)
-            .astype(DType::Float32)
-            .unwrap()
-            .astype(DType::BFloat16)
-            .unwrap()
-    }
-
-    fn stack_rows(parts: &[MxArray]) -> MxArray {
-        MxArray::concatenate_many(parts.iter().collect(), Some(1)).unwrap()
-    }
-
     fn f32_bits(a: &MxArray) -> Vec<u32> {
         a.astype(DType::Float32)
             .unwrap()
@@ -969,7 +938,13 @@ mod splash_kernel_upgrade_tests {
         to_ord(a).abs_diff(to_ord(b)) as u32
     }
 
-    fn assert_close_bf16(got: &MxArray, want: &MxArray, max_tol: f32, what: &str) {
+    fn assert_close_bf16(
+        got: &MxArray,
+        want: &MxArray,
+        max_tol: f32,
+        max_rel_tol: Option<f32>,
+        what: &str,
+    ) {
         let g = got.astype(DType::Float32).unwrap().to_float32().unwrap();
         let w = want.astype(DType::Float32).unwrap().to_float32().unwrap();
         assert_eq!(g.len(), w.len(), "{what}: length mismatch");
@@ -997,8 +972,8 @@ mod splash_kernel_upgrade_tests {
             }
         }
         assert!(
-            max_diff <= max_tol,
-            "{what}: max_abs_diff={max_diff} > {max_tol} at {worst_idx} (got={} want={}, max_rel={max_rel:.5}, max_ulp={max_ulp})",
+            max_diff <= max_tol && max_rel_tol.is_none_or(|tol| max_rel <= tol),
+            "{what}: max_abs_diff={max_diff} (tol {max_tol}) at {worst_idx} (got={} want={}, max_rel={max_rel:.5} (tol {max_rel_tol:?}), max_ulp={max_ulp})",
             g[worst_idx],
             w[worst_idx]
         );
@@ -1024,14 +999,9 @@ mod splash_kernel_upgrade_tests {
                 let (s, b) = (w.scales.as_ref().unwrap(), w.biases.as_ref().unwrap());
                 let singles: Vec<MxArray> = (0..r)
                     .map(|j| {
-                        mlx_core::kernels::qwen4::metal::dense_decode(
-                            &row_slice(&x, j),
-                            &w.values,
-                            s,
-                            b,
-                        )
-                        .unwrap()
-                        .unwrap()
+                        mlx_core::kernels::qwen4::metal::dense_decode(&row(&x, j), &w.values, s, b)
+                            .unwrap()
+                            .unwrap()
                     })
                     .collect();
                 let got = rows::dense_decode(w, &x).unwrap().unwrap();
@@ -1047,7 +1017,7 @@ mod splash_kernel_upgrade_tests {
             let mix_singles: Vec<MxArray> = (0..r)
                 .map(|j| {
                     mlx_core::kernels::qwen4::metal::decode_mixer_act(
-                        &row_slice(&mix_x, j),
+                        &row(&mix_x, j),
                         &down.values,
                         ds,
                         db,
@@ -1069,11 +1039,11 @@ mod splash_kernel_upgrade_tests {
             let hu_singles: Vec<MxArray> = (0..r)
                 .map(|j| {
                     mlx_core::kernels::qwen4::metal::hyper_up(
-                        &row_slice(&hu_x, j),
+                        &row(&hu_x, j),
                         &up.values,
                         us,
                         ub,
-                        &row_slice(&normed, j),
+                        &row(&normed, j),
                     )
                     .unwrap()
                     .unwrap()
@@ -1377,6 +1347,7 @@ mod splash_kernel_upgrade_tests {
                     &got,
                     &want,
                     0.125,
+                    None,
                     &format!("qwen4_dense_nax N={n} K={k} R={r}"),
                 );
                 // Also exercise non-zero-offset sliced input (`offset % 16 != 0` possible).
@@ -1392,7 +1363,7 @@ mod splash_kernel_upgrade_tests {
                     )
                     .unwrap()
                     .unwrap();
-                    assert_close_bf16(&got_s, &want_s, 0.125, "qwen4_dense_nax sliced R=7");
+                    assert_close_bf16(&got_s, &want_s, 0.125, None, "qwen4_dense_nax sliced R=7");
                 }
             }
         }
@@ -1428,36 +1399,6 @@ mod splash_kernel_upgrade_tests {
                 .unwrap()
                 .astype(DType::BFloat16)
                 .unwrap()
-        };
-        let assert_sym_close = |got: &MxArray, want: &MxArray, what: &str| {
-            let g = got.astype(DType::Float32).unwrap().to_float32().unwrap();
-            let w = want.astype(DType::Float32).unwrap().to_float32().unwrap();
-            assert_eq!(g.len(), w.len(), "{what}: length mismatch");
-            let mut max_diff = 0.0f32;
-            let mut max_rel = 0.0f32;
-            let mut worst_idx = 0usize;
-            for (i, (&gv, &wv)) in g.iter().zip(w.iter()).enumerate() {
-                assert!(
-                    gv.is_finite() && wv.is_finite(),
-                    "{what}: non-finite at {i}: got={gv} want={wv}"
-                );
-                let d = (gv - wv).abs();
-                let rel = d / wv.abs().max(1.0);
-                if d > max_diff {
-                    max_diff = d;
-                    worst_idx = i;
-                }
-                if rel > max_rel {
-                    max_rel = rel;
-                }
-            }
-            // Outputs reach |y| ~ 70 (1 BF16 ULP = 0.5); enforce both <= 1 ULP abs and <= 2% rel.
-            assert!(
-                max_diff <= 0.5 && max_rel <= 0.02,
-                "{what}: max_abs_diff={max_diff} max_rel={max_rel:.5} at {worst_idx} (got={} want={})",
-                g[worst_idx],
-                w[worst_idx]
-            );
         };
         let mut next = xorshift(0x5a1e_9816);
         let make_sym_q8 = |n: usize, k: usize, inv_scale: f32, next: &mut dyn FnMut() -> u32| {
@@ -1504,9 +1445,12 @@ mod splash_kernel_upgrade_tests {
                 let want = qmm_ref(&x, &w, &s, &b);
                 assert_eq!(*got.shape().unwrap(), [1, r, n as i64]);
                 assert_eq!(got.dtype().unwrap(), DType::BFloat16);
-                assert_sym_close(
+                // Outputs reach |y| ~ 70 (1 BF16 ULP = 0.5): <= 1 ULP abs and <= 2% rel.
+                assert_close_bf16(
                     &got,
                     &want,
+                    0.5,
+                    Some(0.02),
                     &format!("qwen4_q8_sym_nax_m16 N={n} K={k} R={r}"),
                 );
                 // Exercise Weight::linear routing for symmetric Q8_0 at M=4 (B=1 verify).
@@ -1537,9 +1481,11 @@ mod splash_kernel_upgrade_tests {
                         .unwrap()
                         .unwrap();
                     let want_s = qmm_ref(&sliced, &w, &s, &b);
-                    assert_sym_close(
+                    assert_close_bf16(
                         &got_s,
                         &want_s,
+                        0.5,
+                        Some(0.02),
                         "qwen4_q8_sym_nax_m16 sliced R=5 tail N=2112",
                     );
                 }
@@ -1703,9 +1649,9 @@ mod splash_kernel_upgrade_tests {
                     let singles: Vec<MxArray> = (0..r)
                         .map(|j| {
                             routed_shared_experts(
-                                &row_slice(&x, j),
+                                &row(&x, j),
                                 &ids.slice_axis(0, j * 10, j * 10 + 10).unwrap(),
-                                &row_slice(&scores, j),
+                                &row(&scores, j),
                                 &banks,
                                 &shared,
                                 &gate_row(&shared_gate, j),
@@ -1731,6 +1677,7 @@ mod splash_kernel_upgrade_tests {
                         &got,
                         &want,
                         0.125,
+                        None,
                         &format!(
                             "Qwen4GroupedMoe gate={gate_bits} down={down_bits} scores={score_type:?} R={r}"
                         ),
@@ -1808,9 +1755,9 @@ mod splash_kernel_upgrade_tests {
         let singles_512: Vec<MxArray> = (0..r)
             .map(|j| {
                 pack22(
-                    &row_slice(&x, j),
+                    &row(&x, j),
                     &ids.slice_axis(0, j * 10, j * 10 + 10).unwrap(),
-                    &row_slice(&scores, j),
+                    &row(&scores, j),
                     &gate_row(&shared_gate, j),
                 )
             })
@@ -1819,6 +1766,7 @@ mod splash_kernel_upgrade_tests {
             &got_512,
             &stack_rows(&singles_512),
             0.125,
+            None,
             "Qwen4GroupedMoe E=512 H=256 I=64 R=11 vs R=1",
         );
 
@@ -1844,9 +1792,9 @@ mod splash_kernel_upgrade_tests {
             let singles_p: Vec<MxArray> = (0..r)
                 .map(|j| {
                     pack22(
-                        &row_slice(&x, j),
+                        &row(&x, j),
                         &pids.slice_axis(0, j * 10, j * 10 + 10).unwrap(),
-                        &row_slice(&scores, j),
+                        &row(&scores, j),
                         &gate_row(&shared_gate, j),
                     )
                 })
@@ -1855,6 +1803,7 @@ mod splash_kernel_upgrade_tests {
                 &got_p,
                 &stack_rows(&singles_p),
                 0.125,
+                None,
                 &format!("Qwen4GroupedMoe E=512 {tag}"),
             );
         }

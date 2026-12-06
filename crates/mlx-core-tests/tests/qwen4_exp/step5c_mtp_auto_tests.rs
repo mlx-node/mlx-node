@@ -16,16 +16,40 @@ fn mtp_auto_enabled_requires_draft_and_keeps_inline_mtp_opt_in() {
     assert!(!Qwen4ExpModel::should_auto_enable_mtp(false, false, false));
 }
 
+const INLINE_MTP_EXPERTS: [&str; 3] = [
+    "blk.40.ffn_gate_exps.weight",
+    "blk.40.ffn_up_exps.weight",
+    "blk.40.ffn_down_exps.weight",
+];
+
+/// The fixture store with inline MTP block 40: three Q4K expert descriptors,
+/// no resident bank.
+fn inline_mtp_store() -> weights::Store {
+    let path = mlx_core_tests::fixture("qwen4-exp/model.gguf");
+    let mut store = weights::Store::open_fixture(&path, None).unwrap();
+    store.inline_mtp_block = Some(40);
+    for name in INLINE_MTP_EXPERTS {
+        store.tensors.insert(
+            name.to_owned(),
+            weights::Tensor::gguf_descriptor(
+                vec![2, 2, 32],
+                mlx_core::utils::gguf::GgufTensorType::Q4K,
+            ),
+        );
+    }
+    store
+}
+
 #[test]
 fn store_mtp_banks_ready_tracks_inline_and_aux_residency() {
     let path = mlx_core_tests::fixture("qwen4-exp/model.gguf");
-    let mut store = weights::Store::open_fixture(&path, None).unwrap();
     assert!(
-        !store.mtp_banks_ready(),
+        !weights::Store::open_fixture(&path, None)
+            .unwrap()
+            .mtp_banks_ready(),
         "store without MTP tensors must report mtp_banks_ready() == false"
     );
-    // Simulate inline MTP block 40 with 3 expert tensors.
-    store.inline_mtp_block = Some(40);
+    let mut store = inline_mtp_store();
     let dummy_weight = || weights::Weight {
         values: MxArray::zeros(&[4, 4], Some(DType::Float32)).unwrap(),
         dense_bf16: None,
@@ -37,53 +61,21 @@ fn store_mtp_banks_ready_tracks_inline_and_aux_residency() {
         q8_symmetric_128: false,
         qlinear: None,
     };
-    let names = [
-        "blk.40.ffn_gate_exps.weight",
-        "blk.40.ffn_up_exps.weight",
-        "blk.40.ffn_down_exps.weight",
-    ];
-    for name in names {
-        store.tensors.insert(
-            name.to_owned(),
-            weights::Tensor::gguf_descriptor(
-                vec![2, 2, 32],
-                mlx_core::utils::gguf::GgufTensorType::Q4K,
-            ),
-        );
-    }
     assert!(
         !store.mtp_banks_ready(),
         "inline MTP descriptors without resident banks must report false"
     );
-    store.install_test_bank(names[0], vec![2, 2, 32], dummy_weight());
-    store.install_test_bank(names[1], vec![2, 2, 32], dummy_weight());
+    store.install_test_bank(INLINE_MTP_EXPERTS[0], vec![2, 2, 32], dummy_weight());
+    store.install_test_bank(INLINE_MTP_EXPERTS[1], vec![2, 2, 32], dummy_weight());
     assert!(
         !store.mtp_banks_ready(),
         "partially installed MTP banks must report false"
     );
-    store.install_test_bank(names[2], vec![2, 2, 32], dummy_weight());
+    store.install_test_bank(INLINE_MTP_EXPERTS[2], vec![2, 2, 32], dummy_weight());
     assert!(
         store.mtp_banks_ready(),
         "all 3 inline MTP banks resident must report true"
     );
-    // Native / inline MTP remains opt-in even under direct residency.
-    assert!(!Qwen4ExpModel::should_auto_enable_mtp(
-        false,
-        true,
-        store.plan.direct && store.mtp_banks_ready()
-    ));
-    store.plan.direct = true;
-    assert!(!Qwen4ExpModel::should_auto_enable_mtp(
-        false,
-        true,
-        store.plan.direct && store.mtp_banks_ready()
-    ));
-    assert!(Qwen4ExpModel::should_auto_enable_mtp(
-        true,
-        true,
-        store.plan.direct && store.mtp_banks_ready()
-    ));
-
     // Disabling MTP for an active DFlash2 draft forces `mtp_banks_ready() == false`
     // without clearing `inline_mtp_block`; re-enabling restores it immediately.
     store.set_mtp_disabled(true);
@@ -95,24 +87,8 @@ fn store_mtp_banks_ready_tracks_inline_and_aux_residency() {
 
 #[test]
 fn auto_draft_fallback_reenables_inline_blk40_mtp() {
-    let path = mlx_core_tests::fixture("qwen4-exp/model.gguf");
-    let mut store = weights::Store::open_fixture(&path, None).unwrap();
-    store.inline_mtp_block = Some(40);
-    for name in [
-        "blk.40.ffn_gate_exps.weight",
-        "blk.40.ffn_up_exps.weight",
-        "blk.40.ffn_down_exps.weight",
-    ] {
-        store.tensors.insert(
-            name.to_owned(),
-            weights::Tensor::gguf_descriptor(
-                vec![2, 2, 32],
-                mlx_core::utils::gguf::GgufTensorType::Q4K,
-            ),
-        );
-    }
     let checkpoint_has_mtp = true;
-    let mut initial_store = Some(store);
+    let mut initial_store = Some(inline_mtp_store());
     let mut observed_attempts: Vec<(bool, u64)> = Vec::new();
     let mut dropped = 0usize;
     let ((final_store, effective_has_mtp), draft) = load_target_with_auto_draft_fallback(

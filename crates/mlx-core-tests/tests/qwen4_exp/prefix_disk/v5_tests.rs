@@ -129,23 +129,30 @@ fn prefix_disk_v5_roundtrip_and_fingerprint_epoch() {
         2,
         mlx_paged_attn::metal::MetalDtype::BFloat16,
     ) {
-        let fp10 =
-            fingerprint_with_gpu_cores("ckpt", None, None, &cfg, &pool, 1024, &[], None, false, 10)
-                .unwrap();
-        let fp40 =
-            fingerprint_with_gpu_cores("ckpt", None, None, &cfg, &pool, 1024, &[], None, false, 40)
-                .unwrap();
-        assert_ne!(fp10, fp40, "fingerprint must bind gpu_cores");
+        let fp = |cores| {
+            fingerprint_with_gpu_cores(
+                "ckpt",
+                None,
+                None,
+                &cfg,
+                &pool,
+                1024,
+                &[],
+                None,
+                false,
+                cores,
+            )
+            .unwrap()
+        };
+        assert_ne!(fp(10), fp(40), "fingerprint must bind gpu_cores");
 
         let fp_int8 = {
             let _g = mlx_core::models::qwen4_exp::decoder::scoped_prefix_state_fp32(false);
-            fingerprint_with_gpu_cores("ckpt", None, None, &cfg, &pool, 1024, &[], None, false, 40)
-                .unwrap()
+            fp(40)
         };
         let fp_fp32 = {
             let _g = mlx_core::models::qwen4_exp::decoder::scoped_prefix_state_fp32(true);
-            fingerprint_with_gpu_cores("ckpt", None, None, &cfg, &pool, 1024, &[], None, false, 40)
-                .unwrap()
+            fp(40)
         };
         assert_ne!(
             fp_int8, fp_fp32,

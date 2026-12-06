@@ -20,7 +20,7 @@ mod decoder {
     }
     mod draft_cycle {
         mod cost_model {
-            mod tests;
+            pub(super) mod tests;
         }
         mod tests;
         mod tree_metal {

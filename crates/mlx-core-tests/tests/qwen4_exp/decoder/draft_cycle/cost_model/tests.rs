@@ -4,6 +4,39 @@ use mlx_core::models::qwen4_exp::decoder::draft_cycle::cost_model::*;
 use std::time::Duration;
 use std::time::Instant;
 
+pub(crate) fn lane(
+    kept: [f64; DRAFT_VERIFY_ROWS - 1],
+    cap: usize,
+    adaptive: bool,
+) -> WaveLaneSpec<'static> {
+    WaveLaneSpec {
+        kept,
+        confidence: None,
+        cap,
+        adaptive,
+    }
+}
+
+/// `n` adaptive lanes of the same `kept` and `cap`.
+pub(crate) fn lanes(
+    n: usize,
+    kept: [f64; DRAFT_VERIFY_ROWS - 1],
+    cap: usize,
+) -> Vec<WaveLaneSpec<'static>> {
+    (0..n).map(|_| lane(kept, cap, true)).collect()
+}
+
+/// `[1, q, q*q, ...]`, built by repeated f32 multiply (not `powi`).
+fn geometric(q: f32) -> [f32; MAX_WAVE_ROWS] {
+    let mut estimates = [0.0f32; MAX_WAVE_ROWS];
+    let mut p = 1.0f32;
+    for slot in &mut estimates {
+        *slot = p;
+        p *= q;
+    }
+    estimates
+}
+
 #[test]
 fn coupon_collector_prior_is_strictly_monotonic_and_anchored_to_1l() {
     let model = WaveCostModel::new();
@@ -145,20 +178,7 @@ fn mixed_wave_scores_fixed_lane_using_observed_acceptance_not_stale_prior() {
     // Baseline with a fresh (unobserved) fixed 4-row lane carrying the optimistic
     // startup prior (`KEPT_PRIOR`, ~3.79 expected tokens/wave): adding a 40%
     // draft row on the adaptive peer dilutes wave tok/ms, so it selects `[4, 1]`.
-    let stale_prior_wave = [
-        WaveLaneSpec {
-            kept: KEPT_PRIOR,
-            confidence: None,
-            cap: 3,
-            adaptive: false,
-        },
-        WaveLaneSpec {
-            kept: adaptive_40,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
-    ];
+    let stale_prior_wave = vec![lane(KEPT_PRIOR, 3, false), lane(adaptive_40, 3, true)];
     assert_eq!(
         model.select_wave_rows(&stale_prior_wave),
         vec![4, 1],
@@ -187,19 +207,9 @@ fn mixed_wave_scores_fixed_lane_using_observed_acceptance_not_stale_prior() {
     // Scored against the fixed lane's observed rejection rate, the adaptive
     // lane's 40% draft now improves total wave tok/ms -> selects `[4, 2]`
     // while keeping the fixed lane pinned at 4 rows!
-    let observed_wave = [
-        WaveLaneSpec {
-            kept: fixed_record.kept(),
-            confidence: None,
-            cap: 3,
-            adaptive: false,
-        },
-        WaveLaneSpec {
-            kept: adaptive_40,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
+    let observed_wave = vec![
+        lane(fixed_record.kept(), 3, false),
+        lane(adaptive_40, 3, true),
     ];
     assert_eq!(
         model.select_wave_rows(&observed_wave),
@@ -216,31 +226,11 @@ fn joint_ragged_selection_allocates_rows_by_marginal_moe_efficiency() {
     let dead = [0.15, 0.10, 0.05, 0.05, 0.05, 0.05, 0.05];
 
     // 1. 2 hot + 2 uncertain lanes at L=4: picks [4, 4, 1, 1] instead of wasting 16 rows!
-    let mixed_hot_uncertain = [
-        WaveLaneSpec {
-            kept: hot,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: hot,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: uncertain,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: uncertain,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
+    let mixed_hot_uncertain = vec![
+        lane(hot, 3, true),
+        lane(hot, 3, true),
+        lane(uncertain, 3, true),
+        lane(uncertain, 3, true),
     ];
     assert_eq!(
         model.select_wave_rows(&mixed_hot_uncertain),
@@ -249,32 +239,7 @@ fn joint_ragged_selection_allocates_rows_by_marginal_moe_efficiency() {
     );
 
     // 2. 4 hot lanes at L=4: picks [4, 4, 4, 4].
-    let all_hot = [
-        WaveLaneSpec {
-            kept: hot,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: hot,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: hot,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: hot,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
-    ];
+    let all_hot = lanes(4, hot, 3);
     assert_eq!(
         model.select_wave_rows(&all_hot),
         vec![4, 4, 4, 4],
@@ -282,32 +247,7 @@ fn joint_ragged_selection_allocates_rows_by_marginal_moe_efficiency() {
     );
 
     // 3. 4 dead lanes at L=4: drops to pure AR [1, 1, 1, 1].
-    let all_dead = [
-        WaveLaneSpec {
-            kept: dead,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: dead,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: dead,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: dead,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
-    ];
+    let all_dead = lanes(4, dead, 3);
     assert_eq!(
         model.select_wave_rows(&all_dead),
         vec![1, 1, 1, 1],
@@ -316,31 +256,11 @@ fn joint_ragged_selection_allocates_rows_by_marginal_moe_efficiency() {
 
     // 4. Fixed-depth lane (`adaptive == false`) stays pinned at `cap + 1`
     //    while adaptive peers allocate raggedly around it and obey per-lane caps.
-    let mixed_fixed = [
-        WaveLaneSpec {
-            kept: dead,
-            confidence: None,
-            cap: 3,
-            adaptive: false,
-        },
-        WaveLaneSpec {
-            kept: hot,
-            confidence: None,
-            cap: 2,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: dead,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: hot,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
+    let mixed_fixed = vec![
+        lane(dead, 3, false),
+        lane(hot, 2, true),
+        lane(dead, 3, true),
+        lane(hot, 3, true),
     ];
     assert_eq!(
         model.select_wave_rows(&mixed_fixed),
@@ -365,32 +285,7 @@ fn host_contention_spike_scales_unvisited_ar_baseline_symmetrically() {
     );
 
     let hot = [0.95, 0.92, 0.90, 0.88, 0.86, 0.84, 0.82];
-    let four_hot = [
-        WaveLaneSpec {
-            kept: hot,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: hot,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: hot,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: hot,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
-    ];
+    let four_hot = lanes(4, hot, 3);
 
     // 2x host-contention spike on (L=4, T=16) without ever visiting
     // (L=4, T=4): unvisited AR baseline absorbs the transient spike up to
@@ -440,32 +335,7 @@ fn sustained_wide_only_slowdown_bounds_ar_inflation_and_reduces_verify_width() {
     let mut model = WaveCostModel::new();
     let base_ar = model.verify_cost(4, 4);
     let moderate = [0.75; DRAFT_VERIFY_ROWS - 1];
-    let four_moderate = [
-        WaveLaneSpec {
-            kept: moderate,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: moderate,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: moderate,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: moderate,
-            confidence: None,
-            cap: 3,
-            adaptive: true,
-        },
-    ];
+    let four_moderate = lanes(4, moderate, 3);
 
     // Baseline: under the cold prior, 4 lanes with 0.75 keep rates pick full 16 rows.
     assert_eq!(model.select_wave_rows(&four_moderate), vec![4, 4, 4, 4]);
@@ -497,70 +367,21 @@ fn m8_wave_cost_model_reaches_8_on_1l_16_on_2l_and_caps_4l_at_16() {
     let hot = [0.98, 0.96, 0.95, 0.94, 0.92, 0.90, 0.88];
 
     // 1L reaches full M=8 (1 anchor + 7 proposals).
-    let one_hot = [WaveLaneSpec {
-        kept: hot,
-        confidence: None,
-        cap: 7,
-        adaptive: true,
-    }];
+    let one_hot = lanes(1, hot, 7);
     assert_eq!(model.select_wave_rows(&one_hot), vec![8]);
 
     // 2L reaches [8, 8] = 16 total rows.
-    let two_hot = [
-        WaveLaneSpec {
-            kept: hot,
-            confidence: None,
-            cap: 7,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: hot,
-            confidence: None,
-            cap: 7,
-            adaptive: true,
-        },
-    ];
+    let two_hot = lanes(2, hot, 7);
     assert_eq!(model.select_wave_rows(&two_hot), vec![8, 8]);
 
     // 4L adaptive with cap=7 caps total wave rows at MAX_WAVE_ROWS (16).
-    let four_hot = [
-        WaveLaneSpec {
-            kept: hot,
-            confidence: None,
-            cap: 7,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: hot,
-            confidence: None,
-            cap: 7,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: hot,
-            confidence: None,
-            cap: 7,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: hot,
-            confidence: None,
-            cap: 7,
-            adaptive: true,
-        },
-    ];
+    let four_hot = lanes(4, hot, 7);
     let chosen_4l = model.select_wave_rows(&four_hot);
     assert_eq!(chosen_4l.iter().sum::<usize>(), MAX_WAVE_ROWS);
     assert_eq!(chosen_4l, vec![4, 4, 4, 4]);
 
     // 4L fixed with cap=7 fairly trims total wave rows to MAX_WAVE_ROWS (16).
-    let four_fixed: Vec<WaveLaneSpec<'_>> = four_hot
-        .into_iter()
-        .map(|s| WaveLaneSpec {
-            adaptive: false,
-            ..s
-        })
-        .collect();
+    let four_fixed: Vec<_> = (0..4).map(|_| lane(hot, 7, false)).collect();
     let fixed_4l = model.select_wave_rows(&four_fixed);
     assert_eq!(fixed_4l.iter().sum::<usize>(), MAX_WAVE_ROWS);
     assert_eq!(fixed_4l, vec![4, 4, 4, 4]);
@@ -568,13 +389,7 @@ fn m8_wave_cost_model_reaches_8_on_1l_16_on_2l_and_caps_4l_at_16() {
 
 #[test]
 fn fast_metal_narrow_observations_do_not_inflate_tree_slope_or_lock_at_t2() {
-    // Geometric chain of expected per-node acceptances at q = 0.80 (`T in 1..=16`).
-    let mut estimates = [0.0f32; MAX_WAVE_ROWS];
-    let mut prob = 1.0f32;
-    for slot in &mut estimates {
-        *slot = prob;
-        prob *= 0.80;
-    }
+    let estimates = geometric(0.80);
 
     // 1. Cold start must already produce a realistic slope/base ratio (~0.073)
     //    and select T* >= 8 on q = 0.80.
@@ -706,12 +521,7 @@ fn compact_35b_metal_tree_prior_and_early_exploration_converge_to_live_ols() {
     );
     // Moderate prose estimates (`q = 0.72` geometric chain): compact ~0.026 prior
     // must choose a wider tree than 512E's steeper 0.073 prior.
-    let mut moderate = [0.0f32; MAX_WAVE_ROWS];
-    let mut p = 1.0f32;
-    for slot in &mut moderate {
-        *slot = p;
-        p *= 0.72;
-    }
+    let moderate = geometric(0.72);
     assert_eq!(
         cold.min_nodes, 6,
         "compact 35B Metal prior must keep min_nodes = 6"
@@ -805,27 +615,7 @@ fn compact_35b_metal_l3_prior_selects_depth_3_to_5_at_moderate_sampled_rates() {
         [0.60, 0.58, 0.55, 0.52, 0.50, 0.48, 0.45],
         [0.60, 0.58, 0.90, 0.90, 0.90, 0.90, 0.90],
     ] {
-        let wave = [
-            WaveLaneSpec {
-                kept,
-                confidence: None,
-                cap: 7,
-                adaptive: true,
-            },
-            WaveLaneSpec {
-                kept,
-                confidence: None,
-                cap: 7,
-                adaptive: true,
-            },
-            WaveLaneSpec {
-                kept,
-                confidence: None,
-                cap: 7,
-                adaptive: true,
-            },
-        ];
-        let chosen = compact.select_wave_rows(&wave);
+        let chosen = compact.select_wave_rows(&lanes(3, kept, 7));
         assert!(
             chosen.iter().all(|&r| (4..=6).contains(&r)),
             "compact 35B L=3 at kept={kept:?} must pick rows in 4..=6 (depth 3..=5), got {chosen:?}"
@@ -868,26 +658,7 @@ fn multilane_live_slope_convergence_interpolates_unvisited_widths_smoothly() {
 
     // Moderate sampled lanes on this live flat L=3 curve select rows 4..=6.
     let moderate = [0.60, 0.58, 0.55, 0.52, 0.50, 0.48, 0.45];
-    let wave = [
-        WaveLaneSpec {
-            kept: moderate,
-            confidence: None,
-            cap: 7,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: moderate,
-            confidence: None,
-            cap: 7,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: moderate,
-            confidence: None,
-            cap: 7,
-            adaptive: true,
-        },
-    ];
+    let wave = lanes(3, moderate, 7);
     let chosen = model.select_wave_rows(&wave);
     assert!(
         chosen.iter().all(|&r| (4..=6).contains(&r)),
@@ -916,26 +687,7 @@ fn sunk_propose_cost_keeps_already_computed_drafts_that_beat_ar() {
     // `propose_with_batched` has already run (`propose_ms = 0.0` sunk),
     // keeping the drafts beats `3 / verify[3][3] * MINIMUM_SPEEDUP`.
     let borderline = [0.32, 0.30, 0.25, 0.20, 0.15, 0.10, 0.05];
-    let wave = [
-        WaveLaneSpec {
-            kept: borderline,
-            confidence: None,
-            cap: 7,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: borderline,
-            confidence: None,
-            cap: 7,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: borderline,
-            confidence: None,
-            cap: 7,
-            adaptive: true,
-        },
-    ];
+    let wave = lanes(3, borderline, 7);
     assert_eq!(
         compact.select_wave_rows(&wave),
         vec![1, 1, 1],
@@ -953,26 +705,7 @@ fn lazy_sampled_propose_wave_updates_propose_ms_and_affects_select_wave_rows() {
     let mut model = WaveCostModel::with_moe(256, 8);
     let initial_p3 = model.propose_cost(3);
     let borderline = [0.35, 0.30, 0.25, 0.20, 0.15, 0.10, 0.05];
-    let wave = [
-        WaveLaneSpec {
-            kept: borderline,
-            confidence: None,
-            cap: 7,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: borderline,
-            confidence: None,
-            cap: 7,
-            adaptive: true,
-        },
-        WaveLaneSpec {
-            kept: borderline,
-            confidence: None,
-            cap: 7,
-            adaptive: true,
-        },
-    ];
+    let wave = lanes(3, borderline, 7);
 
     // Aborted/cleared lazy propose waves must never pollute `propose_ms[3]`.
     let t0 = Instant::now();

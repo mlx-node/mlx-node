@@ -1,3 +1,5 @@
+use crate::support::max_abs_diff;
+use crate::support::q8_sym;
 use mlx_core::array::DType;
 use mlx_core::array::MxArray;
 use mlx_core::kernels::qwen4::metal::QuantizedPrefillInput;
@@ -6,61 +8,13 @@ use mlx_core::models::qwen4_exp::weights::Weight;
 use mlx_core::utils::gguf::GgufTensorType;
 use std::sync::Arc;
 
-fn make_q8_sym_weight(seed: u64, n: usize, k: usize) -> Weight {
-    let mut s = seed;
-    let mut next_u32 = || -> u32 {
-        s = s
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (s >> 32) as u32
-    };
-    let words: Vec<u32> = (0..(n * (k / 4))).map(|_| next_u32()).collect();
-    let sc_f32: Vec<f32> = (0..(n * (k / 32)))
-        .map(|_| 0.002 + ((next_u32() & 0xff) as f32) * (0.006 / 255.0))
-        .collect();
-    let values = MxArray::from_uint32(&words, &[n as i64, (k / 4) as i64]).unwrap();
-    let scales = MxArray::from_float32(&sc_f32, &[n as i64, (k / 32) as i64])
-        .unwrap()
-        .astype(DType::Float16)
-        .unwrap();
-    let biases = scales
-        .mul_scalar(-128.0)
-        .unwrap()
-        .astype(DType::Float16)
-        .unwrap();
-    Weight {
-        values,
-        dense_bf16: None,
-        scales: Some(scales),
-        biases: Some(biases),
-        group: 32,
-        bits: 8,
-        mode: "affine".into(),
-        q8_symmetric_128: true,
-        qlinear: None,
-    }
-}
-
-fn max_abs_diff(a: &MxArray, b: &MxArray) -> f32 {
-    let af = a.astype(DType::Float32).unwrap().to_float32().unwrap();
-    let bf = b.astype(DType::Float32).unwrap().to_float32().unwrap();
-    assert_eq!(af.len(), bf.len());
-    af.iter()
-        .zip(bf.iter())
-        .map(|(x, y)| {
-            assert!(x.is_finite() && y.is_finite(), "non-finite: {x} vs {y}");
-            (x - y).abs()
-        })
-        .fold(0.0f32, f32::max)
-}
-
 #[test]
 fn tiled64_repack_concat_slice_and_all_m_regimes_parity() {
     if !mlx_core::models::qwen4_exp::weights::residency::tiled64_enabled() {
         return;
     }
-    let rm_a = make_q8_sym_weight(0xA11C_0001, 128, 256);
-    let rm_b = make_q8_sym_weight(0x0B0B_0002, 64, 256);
+    let rm_a = q8_sym(0xA11C_0001, 128, 256, 0.002, 0.006);
+    let rm_b = q8_sym(0x0B0B_0002, 64, 256, 0.002, 0.006);
     let rm_bytes = rm_a.bytes().unwrap();
     assert_eq!(rm_bytes, (128 * 256 * 36 / 32) as u64);
 
@@ -488,15 +442,6 @@ fn occupancy_c4_hc_down_and_col16_tiled64_parity() {
     {
         return;
     }
-    let max_abs_diff = |a: &MxArray, b: &MxArray| -> f32 {
-        let av = a.astype(DType::Float32).unwrap().to_float32().unwrap();
-        let bv = b.astype(DType::Float32).unwrap().to_float32().unwrap();
-        assert_eq!(av.len(), bv.len());
-        av.iter()
-            .zip(bv.iter())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0f32, f32::max)
-    };
     let make_rm_q8 = |n: i64, k: i64, seed: u32| -> Weight {
         let w_vals: Vec<u32> = (0..(n * (k / 4)) as usize)
             .map(|idx| {
@@ -699,16 +644,6 @@ fn ssm_beta_alpha_bf16_paired_qkv_indexer_and_draft_rope_parity() {
         return;
     }
     use mlx_core::utils::gguf::GgufTensorType;
-
-    let max_abs_diff = |a: &MxArray, b: &MxArray| -> f32 {
-        let av = a.astype(DType::Float32).unwrap().to_float32().unwrap();
-        let bv = b.astype(DType::Float32).unwrap().to_float32().unwrap();
-        assert_eq!(av.len(), bv.len());
-        av.iter()
-            .zip(bv.iter())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0f32, f32::max)
-    };
 
     // 1. `ssm_beta_alpha` BF16 `small_dense_bf16(..., out_f32=true)`: beta first, alpha second.
     let (hv, k_ba) = (32i64, 256i64);

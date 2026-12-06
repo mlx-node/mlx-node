@@ -15,10 +15,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-#[test]
-fn invalid_device_route_mapping_does_not_commit_earlier_layer_ages() {
-    let mut store = Store::open_metadata(&mlx_core_tests::fixture("qwen4-exp"), None).unwrap();
-    let weight = Arc::new(Weight {
+/// A `[1, 1]` F32 zero bank.
+fn zero_bank() -> Arc<Weight> {
+    Arc::new(Weight {
         values: MxArray::zeros(&[1, 1], Some(DType::Float32)).unwrap(),
         dense_bf16: None,
         scales: None,
@@ -28,22 +27,43 @@ fn invalid_device_route_mapping_does_not_commit_earlier_layer_ages() {
         mode: String::new(),
         q8_symmetric_128: false,
         qlinear: None,
-    });
+    })
+}
+
+/// One host slot holding `occupant`, one row per bank, never touched.
+fn one_slot(
+    banks: [Arc<Weight>; 3],
+    names: [String; 3],
+    occupant: u32,
+    mapping: Vec<Option<usize>>,
+) -> ExpertSlots {
+    ExpertSlots {
+        banks,
+        direct: false,
+        names,
+        rows: [1; 3],
+        occupants: vec![Some(occupant)],
+        mapping,
+        device_mapping: None,
+        ages: vec![0],
+        tick: 0,
+        readers: Vec::new(),
+    }
+}
+
+#[test]
+fn invalid_device_route_mapping_does_not_commit_earlier_layer_ages() {
+    let mut store = Store::open_metadata(&mlx_core_tests::fixture("qwen4-exp"), None).unwrap();
+    let weight = zero_bank();
     for (layer, mapping) in [vec![Some(0)], vec![None, Some(2)]].into_iter().enumerate() {
         store.slots.insert(
             layer,
-            ExpertSlots {
-                banks: [weight.clone(), weight.clone(), weight.clone()],
-                direct: false,
-                names: ["gate".into(), "up".into(), "down".into()],
-                rows: [1; 3],
-                occupants: vec![Some(layer as u32)],
+            one_slot(
+                [weight.clone(), weight.clone(), weight.clone()],
+                ["gate".into(), "up".into(), "down".into()],
+                layer as u32,
                 mapping,
-                device_mapping: None,
-                ages: vec![0],
-                tick: 0,
-                readers: Vec::new(),
-            },
+            ),
         );
     }
     assert!(!store.commit_device_routes(&[0, 1], &[0, 1], 1).unwrap());
@@ -56,31 +76,15 @@ fn invalid_device_route_mapping_does_not_commit_earlier_layer_ages() {
 #[test]
 fn completed_expert_window_releases_large_reader_storage() {
     let mut store = Store::open_metadata(&mlx_core_tests::fixture("qwen4-exp"), None).unwrap();
-    let bank = Arc::new(Weight {
-        dense_bf16: None,
-        values: MxArray::zeros(&[1, 1], Some(DType::Float32)).unwrap(),
-        scales: None,
-        biases: None,
-        group: 0,
-        bits: 0,
-        mode: String::new(),
-        q8_symmetric_128: false,
-        qlinear: None,
-    });
+    let bank = zero_bank();
     store.slots.insert(
         0,
-        ExpertSlots {
-            banks: [bank.clone(), bank.clone(), bank],
-            direct: false,
-            names: Default::default(),
-            rows: [1; 3],
-            occupants: vec![Some(0)],
-            mapping: vec![Some(0)],
-            device_mapping: None,
-            ages: vec![0],
-            tick: 0,
-            readers: Vec::new(),
-        },
+        one_slot(
+            [bank.clone(), bank.clone(), bank],
+            Default::default(),
+            0,
+            vec![Some(0)],
+        ),
     );
     mlx_core::array::memory::synchronize();
     let before = mlx_core::array::memory::get_active_memory();
@@ -112,21 +116,9 @@ fn completed_expert_window_releases_large_reader_storage() {
     assert!(store.slots[&0].readers.is_empty());
     assert!(reduced.to_float32().unwrap().iter().all(|&x| x == 1024.));
     let previous = store.slots[&0].banks.clone();
-    store.slots.insert(
-        1,
-        ExpertSlots {
-            banks: previous,
-            direct: false,
-            names: Default::default(),
-            rows: [1; 3],
-            occupants: vec![Some(0)],
-            mapping: vec![Some(0)],
-            device_mapping: None,
-            ages: vec![0],
-            tick: 0,
-            readers: Vec::new(),
-        },
-    );
+    store
+        .slots
+        .insert(1, one_slot(previous, Default::default(), 0, vec![Some(0)]));
     store.defer_expert_reduction(0, &reduced).unwrap();
     let independent = reduced.add_scalar(1.).unwrap();
     store.defer_expert_reduction(1, &independent).unwrap();

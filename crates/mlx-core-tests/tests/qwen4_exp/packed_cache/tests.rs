@@ -138,13 +138,3 @@ fn shared_legacy_lock_blocks_removal_until_the_reader_leaves() {
     sweep_old_packs(&temp);
     assert!(!dir.exists());
 }
-
-#[test]
-fn direct_fixture_load_creates_no_pack_root() {
-    let temp = TempDir::new("qwen4-retired");
-    let root = temp.join("fresh-cache");
-    let model = mlx_core_tests::fixture("qwen4-exp/model.gguf");
-    let _store =
-        mlx_core::models::qwen4_exp::weights::Store::open_fixture(&model, Some(&root)).unwrap();
-    assert!(!root.exists(), "a direct load created a weight-pack root");
-}

@@ -443,59 +443,23 @@ fn tiled64_direct_fill_repacks_3d_kquant_banks_and_gates_fallbacks() {
             "qwen4exp.expert_used_count".into(),
             GgufMetaValue::Uint32(10),
         );
-        let old_sg = store
-            .tensors
-            .get_mut("blk.0.ffn_gate_shexp.weight")
-            .unwrap()
-            .shape
-            .clone();
-        let old_su = store
-            .tensors
-            .get_mut("blk.0.ffn_up_shexp.weight")
-            .unwrap()
-            .shape
-            .clone();
-        let old_sd = store
-            .tensors
-            .get_mut("blk.0.ffn_down_shexp.weight")
-            .unwrap()
-            .shape
-            .clone();
-        store
-            .tensors
-            .get_mut("blk.0.ffn_gate_shexp.weight")
-            .unwrap()
-            .shape = vec![640, 2560];
-        store
-            .tensors
-            .get_mut("blk.0.ffn_up_shexp.weight")
-            .unwrap()
-            .shape = vec![640, 2560];
-        store
-            .tensors
-            .get_mut("blk.0.ffn_down_shexp.weight")
-            .unwrap()
-            .shape = vec![2560, 640];
+        let old_shapes = [
+            ("blk.0.ffn_gate_shexp.weight", vec![640, 2560]),
+            ("blk.0.ffn_up_shexp.weight", vec![640, 2560]),
+            ("blk.0.ffn_down_shexp.weight", vec![2560, 640]),
+        ]
+        .map(|(name, shape)| {
+            let tensor = store.tensors.get_mut(name).unwrap();
+            (name, std::mem::replace(&mut tensor.shape, shape))
+        });
         assert_eq!(
             store.direct_part_layouts(0, &flash_descs),
             [OutLayout::RowMajor; 3],
             "Flash-Next affine-down parity shape must stay RowMajor"
         );
-        store
-            .tensors
-            .get_mut("blk.0.ffn_gate_shexp.weight")
-            .unwrap()
-            .shape = old_sg;
-        store
-            .tensors
-            .get_mut("blk.0.ffn_up_shexp.weight")
-            .unwrap()
-            .shape = old_su;
-        store
-            .tensors
-            .get_mut("blk.0.ffn_down_shexp.weight")
-            .unwrap()
-            .shape = old_sd;
+        for (name, shape) in old_shapes {
+            store.tensors.get_mut(name).unwrap().shape = shape;
+        }
         if let Some(v) = old_top {
             store
                 .metadata

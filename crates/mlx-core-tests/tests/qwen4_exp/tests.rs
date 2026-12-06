@@ -7896,7 +7896,7 @@ fn bf16_paged_oracle_through_prefill_chunk() {
 }
 
 /// Deterministic Q8 affine bank for the row-batched kernel gates.
-fn q8_bank(n: usize, k: usize, next: &mut impl FnMut() -> u32) -> weights::Weight {
+pub(super) fn q8_bank(n: usize, k: usize, next: &mut impl FnMut() -> u32) -> weights::Weight {
     use mlx_core::array::DType;
     let codes: Vec<u32> = (0..n * k / 4).map(|_| next()).collect();
     let scales: Vec<f32> = (0..n * k / 32)
@@ -7995,7 +7995,7 @@ fn expert_banks(
     )
 }
 
-fn bf16_rows(
+pub(super) fn bf16_rows(
     rows: i64,
     width: i64,
     scale: f32,
@@ -8036,14 +8036,14 @@ fn assert_same_bits(actual: &MxArray, expected: &MxArray, what: &str) {
     );
 }
 
-fn row(a: &MxArray, j: i64) -> MxArray {
+pub(super) fn row(a: &MxArray, j: i64) -> MxArray {
     a.slice_axis(1, j, j + 1).unwrap()
 }
 
 /// A copied one-element row. MLX binds an input under eight elements in the
 /// constant address space, whose buffer offset must be 4-byte aligned; a BF16
 /// row view at an odd element offset would read the element before it.
-fn gate_row(a: &MxArray, j: i64) -> MxArray {
+pub(super) fn gate_row(a: &MxArray, j: i64) -> MxArray {
     use mlx_core::array::DType;
     row(a, j)
         .astype(DType::Float32)
@@ -8052,7 +8052,7 @@ fn gate_row(a: &MxArray, j: i64) -> MxArray {
         .unwrap()
 }
 
-fn stack_rows(parts: &[MxArray]) -> MxArray {
+pub(super) fn stack_rows(parts: &[MxArray]) -> MxArray {
     MxArray::concatenate_many(parts.iter().collect(), Some(1)).unwrap()
 }
 

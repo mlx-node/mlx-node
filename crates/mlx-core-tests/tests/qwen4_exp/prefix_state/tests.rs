@@ -3,6 +3,30 @@ use mlx_core::models::qwen4_exp::decoder::GroupLimit;
 use mlx_core::models::qwen4_exp::prefix_state::*;
 use std::collections::HashSet;
 
+/// A text turn with no lineage, chain, keys or uses, at its first point.
+fn turn(prompt_len: usize, ends: Vec<usize>, points: Vec<Point>) -> Turn {
+    Turn {
+        salt: 0,
+        prompt_len,
+        publish: true,
+        is_media: false,
+        resume: 0,
+        last_end: 0,
+        ends,
+        lineage: Vec::new(),
+        chain: Vec::new(),
+        keys: Vec::new(),
+        points,
+        dynamic_points: HashSet::new(),
+        cursor: 0,
+        reached_replay: false,
+        canonical: true,
+        uses: Vec::new(),
+        checkpoint: None,
+        replay: None,
+    }
+}
+
 fn rows(points: &[Point]) -> Vec<(usize, bool)> {
     points
         .iter()
@@ -195,26 +219,7 @@ fn pass_keys_bind_the_pass() {
 #[test]
 fn a_turn_reaches_its_points_in_order() {
     let ends = pass_ends(100, &[], grid(32));
-    let mut turn = Turn {
-        salt: 0,
-        prompt_len: 100,
-        publish: true,
-        is_media: false,
-        resume: 0,
-        last_end: 0,
-        ends: ends.clone(),
-        lineage: Vec::new(),
-        chain: Vec::new(),
-        keys: Vec::new(),
-        points: plan_points(0, 96, &ends, 32, 32),
-        dynamic_points: HashSet::new(),
-        cursor: 0,
-        reached_replay: false,
-        canonical: true,
-        uses: Vec::new(),
-        checkpoint: None,
-        replay: None,
-    };
+    let mut turn = turn(100, ends.clone(), plan_points(0, 96, &ends, 32, 32));
     assert_eq!(turn.group_cuts(0, 100, GroupLimit::Whole), [64, 96]);
     assert_eq!(turn.group_cuts(32, 96, GroupLimit::Whole), [64]);
     assert_eq!(
@@ -260,26 +265,11 @@ fn capped_groups_end_at_every_point() {
     let (len, boundaries) = (15_100, [2_976, 14_976]);
     let ends = pass_ends(len, &boundaries, grid(1_024));
     let replay = replay_row(&boundaries, &ends, len);
-    let turn = Turn {
-        salt: 0,
-        prompt_len: len,
-        publish: true,
-        is_media: false,
-        resume: 0,
-        last_end: 0,
-        ends: ends.clone(),
-        lineage: Vec::new(),
-        chain: Vec::new(),
-        keys: Vec::new(),
-        points: plan_points(0, replay, &ends, 1_024, CHECKPOINT_INTERVAL),
-        dynamic_points: HashSet::new(),
-        cursor: 0,
-        reached_replay: false,
-        canonical: true,
-        uses: Vec::new(),
-        checkpoint: None,
-        replay: None,
-    };
+    let turn = turn(
+        len,
+        ends.clone(),
+        plan_points(0, replay, &ends, 1_024, CHECKPOINT_INTERVAL),
+    );
     let rows: Vec<usize> = turn.points.iter().map(|point| point.row).collect();
     assert_eq!(rows, [5_024, 9_120, 13_216, 14_976]);
     let capped = turn.runs(0, len, 1_024, GroupLimit::Windows(4));
@@ -481,26 +471,7 @@ fn structural_anchors_portato_plan_and_turn_key_invariance() {
     );
 
     // Turn::reach does NOT mark reached_replay until the final replay point.
-    let mut turn = Turn {
-        salt: 0,
-        prompt_len: t1.len(),
-        publish: true,
-        is_media: false,
-        resume: 0,
-        last_end: 0,
-        ends: ends1.clone(),
-        lineage: Vec::new(),
-        chain: Vec::new(),
-        keys: Vec::new(),
-        points: points1.clone(),
-        dynamic_points: HashSet::new(),
-        cursor: 0,
-        reached_replay: false,
-        canonical: true,
-        uses: Vec::new(),
-        checkpoint: None,
-        replay: None,
-    };
+    let mut turn = turn(t1.len(), ends1.clone(), points1.clone());
     assert_eq!(
         turn.reach(12_640, true),
         Some(Point {
@@ -646,24 +617,14 @@ fn recurrent_cell_bytes_and_dynamic_coalesce_points() {
     let replay = 4_096;
     let blocks = replay / BLOCK_ROWS;
     let mut turn = Turn {
-        salt: 0,
-        prompt_len: 5_000,
-        publish: true,
-        is_media: false,
-        resume: 0,
-        last_end: 0,
-        ends: ends.clone(),
         lineage: vec![1u32; replay],
         chain: vec![42u64; blocks],
         keys: vec![vec![7u64]; blocks],
-        points: plan_points(0, replay, &ends, 1_024, CHECKPOINT_INTERVAL),
-        dynamic_points: HashSet::new(),
-        cursor: 0,
-        reached_replay: false,
-        canonical: true,
-        uses: Vec::new(),
-        checkpoint: None,
-        replay: None,
+        ..turn(
+            5_000,
+            ends.clone(),
+            plan_points(0, replay, &ends, 1_024, CHECKPOINT_INTERVAL),
+        )
     };
     assert!(turn.can_lead_coalesce());
     assert_eq!(

@@ -8,7 +8,6 @@ mod cache_tests {
     use mlx_core::utils::gguf::GgufMetaValue;
     use mlx_core::utils::gguf::GgufTensorType;
     use mlx_core::utils::gguf::parse_gguf;
-    use std::collections::HashSet;
     use std::fs;
     use std::path::Path;
     use std::path::PathBuf;
@@ -659,54 +658,6 @@ mod cache_tests {
         );
     }
 
-    /// PLE rows of the GGUF fixture through the reader threads against the
-    /// direct importer, bit for bit, with every requested row consumed.
-    #[test]
-    fn prefetched_ple_rows_match_the_direct_importer_and_are_consumed() {
-        let path = mlx_core_tests::fixture("qwen4-exp/model.gguf");
-        let mut store = Store::open_fixture(&path, None).unwrap();
-        let name = "per_layer_token_embd.weight";
-        let d = store.descriptor(name).unwrap().clone();
-        let total = d.rows().unwrap();
-        let ids: Vec<usize> = (0..16usize)
-            .map(|h| (h * 7919 + 13) % total)
-            .chain([13 % total])
-            .collect();
-        let distinct = ids.iter().collect::<HashSet<_>>().len() as u64;
-        let expected = ids
-            .iter()
-            .map(|&id| d.import_rows(id, 1).unwrap().dense().unwrap())
-            .collect::<Vec<_>>();
-        let expected = MxArray::concatenate_many(expected.iter().collect(), Some(0))
-            .unwrap()
-            .astype(DType::Float32)
-            .unwrap()
-            .to_float32()
-            .unwrap()
-            .to_vec();
-        let keys: Vec<_> = ids.iter().map(|&id| (name.to_string(), id)).collect();
-        store.prefetch_rows(&keys).unwrap();
-        let fetched = store.lookup_rows(name, &ids).unwrap();
-        assert!(!unsafe { mlx_sys::mlx_array_is_available(fetched.as_raw_ptr()) });
-        assert_eq!(
-            &*fetched
-                .astype(DType::Float32)
-                .unwrap()
-                .to_float32()
-                .unwrap(),
-            &expected
-        );
-        assert_eq!(
-            (store.lookup.lookups(), store.lookup.misses()),
-            (distinct, distinct)
-        );
-        assert_eq!(
-            store.lookup.prefetched() + store.lookup.late(),
-            distinct,
-            "every imported row must come from the request"
-        );
-    }
-
     #[test]
     fn auxiliary_protection_reserves_space_after_pinned_main_weights() {
         let mut store = Store::open_metadata(&mlx_core_tests::fixture("qwen4-exp"), None).unwrap();
@@ -1310,52 +1261,71 @@ mod direct_tests {
         assert_split_read_windows(&store, true);
     }
 
+    /// A source damaged after its slots are opened fails the fill with an
+    /// error that names the damaged file, and leaves no slot ready.
     #[test]
-    fn direct_gguf_split_source_failures_name_the_failed_shard() {
+    fn direct_gguf_damaged_sources_name_the_file_and_leave_no_slots() {
         if !mlx_core::utils::gguf_gpu::gpu_repack_available() {
             return;
         }
+        #[derive(Clone, Copy)]
+        enum Damage {
+            Flip,
+            Remove,
+            Truncate,
+        }
+        let damage = |path: &Path, how: Damage| match how {
+            Damage::Flip => {
+                let parsed = parse_gguf(path).unwrap();
+                let tensor = parsed.tensors.first().unwrap();
+                let at = (parsed.data_offset + tensor.offset) as usize + 8;
+                let mut bytes = fs::read(path).unwrap();
+                bytes[at] ^= 0x20;
+                fs::write(path, bytes).unwrap();
+            }
+            Damage::Remove => fs::remove_file(path).unwrap(),
+            Damage::Truncate => {
+                let len = fs::metadata(path).unwrap().len();
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_len(len - 1)
+                    .unwrap();
+            }
+        };
+
         let temp = Temp::new();
-        let (mut flipped, paths) = open_split_slots(&temp, "split-flip", &PARTS, 1, 3);
-        let parsed = parse_gguf(&paths[1]).unwrap();
-        let tensor = parsed.tensors.first().unwrap();
-        let at = (parsed.data_offset + tensor.offset) as usize + 8;
-        let mut bytes = fs::read(&paths[1]).unwrap();
-        bytes[at] ^= 0x20;
-        fs::write(&paths[1], bytes).unwrap();
-        let error = flipped.expert_slots(0, EXPERTS, 2, &[0]).err().unwrap();
-        assert!(error.reason.contains("changed since open"), "{error}");
-        assert!(
-            error.reason.contains("split-flip-00002-of-00003.gguf"),
-            "{error}"
-        );
-        assert!(!flipped.device_slots_ready(1));
+        for (label, shard, how, message) in [
+            ("split-flip", 1, Damage::Flip, "changed since open"),
+            ("split-missing", 2, Damage::Remove, "Failed to stat GGUF"),
+            ("split-truncated", 1, Damage::Truncate, "truncated"),
+        ] {
+            let (mut store, paths) = open_split_slots(&temp, label, &PARTS, 1, 3);
+            damage(&paths[shard], how);
+            let error = store.expert_slots(0, EXPERTS, 2, &[0]).err().unwrap();
+            assert!(error.reason.contains(message), "{error}");
+            let file = format!("{label}-{:05}-of-00003.gguf", shard + 1);
+            assert!(error.reason.contains(&file), "{error}");
+            assert!(!store.device_slots_ready(1));
+        }
 
-        let (mut missing, paths) = open_split_slots(&temp, "split-missing", &PARTS, 1, 3);
-        fs::remove_file(&paths[2]).unwrap();
-        let error = missing.expert_slots(0, EXPERTS, 2, &[0]).err().unwrap();
-        assert!(error.reason.contains("Failed to stat GGUF"), "{error}");
-        assert!(
-            error.reason.contains("split-missing-00003-of-00003.gguf"),
-            "{error}"
-        );
-        assert!(!missing.device_slots_ready(1));
-
-        let (mut truncated, paths) = open_split_slots(&temp, "split-truncated", &PARTS, 1, 3);
-        let len = fs::metadata(&paths[1]).unwrap().len();
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&paths[1])
-            .unwrap()
-            .set_len(len - 1)
-            .unwrap();
-        let error = truncated.expert_slots(0, EXPERTS, 2, &[0]).err().unwrap();
-        assert!(error.reason.contains("truncated"), "{error}");
-        assert!(
-            error.reason.contains("split-truncated-00002-of-00003.gguf"),
-            "{error}"
-        );
-        assert!(!truncated.device_slots_ready(1));
+        // A fresh Temp per row: the rows share a file name and cache label.
+        for (how, message) in [
+            (Damage::Remove, "Failed to stat GGUF"),
+            (Damage::Truncate, "truncated"),
+        ] {
+            let temp = Temp::new();
+            let gguf = temp.0.join("source-error.gguf");
+            write_fixture(&gguf);
+            let mut store = open_slots(&temp, &gguf, "source-error-direct", EXPERTS, true);
+            damage(&gguf, how);
+            let error = store.expert_slots(0, EXPERTS, 2, &[0, 1]).err().unwrap();
+            assert!(error.reason.contains(message), "{error}");
+            assert!(error.reason.contains("source-error.gguf"), "{error}");
+            assert!(!store.device_slots_ready(1));
+            assert!(store.direct_read_windows.is_empty());
+        }
     }
 
     #[test]
@@ -1387,61 +1357,6 @@ mod direct_tests {
                 || error.reason.contains("Open the first GGUF split"),
             "{error}"
         );
-    }
-
-    /// A host that refuses the whole bank set the plan chose lowers the
-    /// allocation to partial slots of what it admits; the plan keeps the store
-    /// at its cap, so the bytes the slots leave are held back and the window
-    /// does not move. Mutation: lower the weight budget to the admitted banks
-    /// on a refusal in `select_direct_residency_with` → red (cache limit
-    /// 2,147,514,880).
-    #[test]
-    fn host_refusal_lowers_the_allocation_not_the_plan() {
-        if !mlx_core::utils::gguf_gpu::gpu_repack_available() {
-            return;
-        }
-        let temp = Temp::new();
-        let gguf = temp.0.join("full-gate-refusal.gguf");
-        write_fixture(&gguf);
-        let mut store = Store::open_fixture(&gguf, Some(&temp.0.join("cache"))).unwrap();
-        store.plan_fixture_store().unwrap();
-        let planned_limit = store.cache_limit;
-        let handled = store
-            .select_direct_residency_with(
-                EXPERTS,
-                0,
-                &mut |plan, _, bank_bytes| {
-                    plan.bank_budget = bank_bytes * 2 / EXPERTS as u64;
-                    plan.live_non_reclaimable = 40 << 30;
-                    plan.available_bytes = Some(88 << 30);
-                    plan.physical_bytes = Some(128 << 30);
-                    Err(err(
-                        "simulated full-bank refusal beside a 40 GiB live-pressure row",
-                    ))
-                },
-                &mut |_| panic!("a refused gate must not allocate"),
-            )
-            .unwrap();
-        assert!(handled);
-        assert!(!store.plan.direct);
-        assert!(store.plan.partial_direct_gate);
-        assert!(store.slots.is_empty());
-        assert_eq!(store.slot_bytes, 0);
-        assert_eq!(store.cache_bytes, 0);
-        assert_eq!(store.expert_slot_capacity(EXPERTS, 2).unwrap(), 2);
-        let bank_budget = store.plan.bank_budget;
-        assert_eq!(store.slot_bank_budget, Some(bank_budget));
-        assert_eq!(store.cache_limit, planned_limit);
-        assert_eq!(store.plan.budget, planned_limit);
-        assert!(store.held_back_bytes() > 0);
-        assert!(store.planned_slot_bytes().unwrap() <= bank_budget);
-        assert_eq!(store.plan.live_non_reclaimable, 40 << 30);
-        assert_eq!(store.plan.direct_bytes, 0);
-        assert_eq!(store.plan.direct_layers, 0);
-        assert!(matches!(
-            store.live.fallback(),
-            Some(Fallback::LoadGate { budget, .. }) if budget == bank_budget
-        ));
     }
 
     /// A host that refuses the whole store the plan chose prepares the partial
@@ -1705,6 +1620,21 @@ mod direct_tests {
             assert_eq!(decoder.weights.slot_capacity, Some(capacity));
             assert_eq!(decoder.weights.slot_bank_budget, Some(bank_budget));
             assert_eq!(decoder.weights.plan.live_non_reclaimable, live_gib << 30);
+            // The refusal lowers the allocation to partial slots of what the
+            // host admits; the plan keeps the store at its cap. MUTATION: lower
+            // the weight budget to the admitted banks on a refusal in
+            // `select_direct_residency_with` → red.
+            let w = &decoder.weights;
+            assert!(w.plan.partial_direct_gate && w.slots.is_empty());
+            assert_eq!(
+                (w.cache_limit, w.plan.budget),
+                (planned_limit, planned_limit)
+            );
+            assert_eq!((w.plan.direct_bytes, w.plan.direct_layers), (0, 0));
+            assert!(matches!(
+                w.live.fallback(),
+                Some(Fallback::LoadGate { budget, .. }) if budget == bank_budget
+            ));
             assert!(decoder.weights.planned_slot_bytes().unwrap() <= bank_budget);
             decoder.weights.prepare_fixture_hot().unwrap();
             decoder.weights.publish_live();
@@ -1854,6 +1784,21 @@ mod direct_tests {
             store.live.slot_hits.load(Ordering::Relaxed),
             store.slot_hits,
             "device-route hits reach the live counters"
+        );
+        // Opening the store sweeps old packs under the cache root without
+        // creating it, and the direct fill writes no derived file.
+        assert!(
+            !temp.0.join("full-capacity-direct-cache").exists(),
+            "the direct load created a weight-pack root"
+        );
+        let entries: Vec<_> = fs::read_dir(&temp.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            [std::ffi::OsString::from("full-capacity.gguf")],
+            "unexpected derived files"
         );
     }
 
@@ -2007,39 +1952,6 @@ mod direct_tests {
     }
 
     #[test]
-    fn direct_gguf_missing_and_truncated_sources_fail_without_stale_slots() {
-        if !mlx_core::utils::gguf_gpu::gpu_repack_available() {
-            return;
-        }
-        for truncated in [false, true] {
-            let temp = Temp::new();
-            let gguf = temp.0.join("source-error.gguf");
-            write_fixture(&gguf);
-            let mut store = open_slots(&temp, &gguf, "source-error-direct", EXPERTS, true);
-            if truncated {
-                let len = fs::metadata(&gguf).unwrap().len();
-                fs::OpenOptions::new()
-                    .write(true)
-                    .open(&gguf)
-                    .unwrap()
-                    .set_len(len - 1)
-                    .unwrap();
-            } else {
-                fs::remove_file(&gguf).unwrap();
-            }
-            let error = store.expert_slots(0, EXPERTS, 2, &[0, 1]).err().unwrap();
-            if truncated {
-                assert!(error.reason.contains("truncated"), "{error}");
-            } else {
-                assert!(error.reason.contains("Failed to stat GGUF"), "{error}");
-            }
-            assert!(error.reason.contains("source-error.gguf"), "{error}");
-            assert!(!store.device_slots_ready(1));
-            assert!(store.direct_read_windows.is_empty());
-        }
-    }
-
-    #[test]
     fn direct_gguf_kernel_unaligned_offsets_use_cpu_import() {
         if !mlx_core::utils::gguf_gpu::gpu_repack_available() {
             return;
@@ -2158,38 +2070,6 @@ mod direct_tests {
                 .commit_device_routes(&[0], &[EXPERTS as u32, 0], 2)
                 .is_err()
         );
-    }
-
-    #[test]
-    fn direct_full_load_writes_no_derived_weight_pack() {
-        if !mlx_core::utils::gguf_gpu::gpu_repack_available() {
-            return;
-        }
-        let temp = Temp::new();
-        let gguf = temp.0.join("no-pack.gguf");
-        write_fixture(&gguf);
-        let cache = temp.0.join("fresh-research-cache");
-        let mut store = Store::open_fixture(&gguf, Some(&cache)).unwrap();
-        store.plan_fixture_store().unwrap();
-        assert!(
-            store
-                .select_direct_residency_with(EXPERTS, 0, &mut memory::direct_gate, &mut |_| Ok(()))
-                .unwrap()
-        );
-        store.begin_turn().unwrap();
-        let ids: Vec<u32> = (0..EXPERTS as u32).collect();
-        let (banks, local, _) = store.expert_slots(0, EXPERTS, 2, &ids).unwrap().unwrap();
-        assert_banks_match_checkpoint(&store, &PARTS, &banks, &ids, &local);
-        assert!(
-            !cache.exists(),
-            "the direct load created a weight-pack root"
-        );
-        let entries: Vec<_> = fs::read_dir(&temp.0)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(entries.len(), 1, "unexpected derived files: {entries:?}");
-        assert!(entries[0].to_string_lossy().ends_with(".gguf"));
     }
 
     #[test]
@@ -2536,75 +2416,81 @@ mod direct_tests {
             if ty == GgufTensorType::Q8_0 {
                 return make_q8_0_payload(rows, width);
             }
+            if ty == GgufTensorType::IQ4NL {
+                let blocks_per_row = width / 32;
+                let mut raw = Vec::with_capacity(rows * blocks_per_row * 18);
+                for row in 0..rows {
+                    for blk in 0..blocks_per_row {
+                        let scale = (((row * 7 + blk * 5) % 29) as f32 - 14.0) * 0.015625;
+                        raw.extend(half::f16::from_f32(scale).to_bits().to_le_bytes());
+                        for lane in 0..16usize {
+                            let lo = ((row + blk + lane) & 0x0f) as u8;
+                            let hi = ((row * 3 + blk + lane + 5) & 0x0f) as u8;
+                            raw.push(lo | (hi << 4));
+                        }
+                    }
+                }
+                return raw;
+            }
             let blocks = (rows * width) / ty.block_size();
             vec![0u8; blocks * ty.type_size()]
         };
 
-        let make_engram_bytes = |ty: GgufTensorType, rows: usize, width: usize| -> Vec<u8> {
-            let payload = make_payload(ty, rows, width);
-            // Mirrors real Unsloth header: split.no=0 (u16), split.count=1 (u16),
-            // split.tensors.count=882 (i32, non-MTP count, must NOT be matched against shard 1).
-            build_minimal_gguf(
-                &[
-                    ("split.no", GgufMetaValue::Uint16(0)),
-                    ("split.count", GgufMetaValue::Uint16(1)),
-                    ("split.tensors.count", GgufMetaValue::Int32(882)),
-                ],
-                &[(
-                    "per_layer_token_embd.weight",
-                    &[width as u64, rows as u64],
-                    ty,
-                    &payload,
-                )],
-            )
-        };
+        // A `per_layer_token_embd.weight` GGUF. `None` is an engram sidecar,
+        // which mirrors the real Unsloth header: split.no=0 (u16), split.count=1
+        // (u16), split.tensors.count=882 (i32, non-MTP count, must NOT be
+        // matched against shard 1). `Some((no, count))` is split shard `no` of
+        // `count`, with a u32 tensor count of `count`.
+        let make_engram_bytes =
+            |ty: GgufTensorType, rows: usize, width: usize, split: Option<(u16, u16)>| -> Vec<u8> {
+                let payload = make_payload(ty, rows, width);
+                let header = match split {
+                    None => [
+                        ("split.no", GgufMetaValue::Uint16(0)),
+                        ("split.count", GgufMetaValue::Uint16(1)),
+                        ("split.tensors.count", GgufMetaValue::Int32(882)),
+                    ],
+                    Some((no, count)) => [
+                        ("split.no", GgufMetaValue::Uint16(no)),
+                        ("split.count", GgufMetaValue::Uint16(count)),
+                        (
+                            "split.tensors.count",
+                            GgufMetaValue::Uint32(u32::from(count)),
+                        ),
+                    ],
+                };
+                build_minimal_gguf(
+                    &header,
+                    &[(
+                        "per_layer_token_embd.weight",
+                        &[width as u64, rows as u64],
+                        ty,
+                        &payload,
+                    )],
+                )
+            };
 
-        let make_shard2_bytes = |ty: GgufTensorType, rows: usize, width: usize| -> Vec<u8> {
-            let payload = make_payload(ty, rows, width);
-            build_minimal_gguf(
-                &[
-                    ("split.no", GgufMetaValue::Uint16(1)),
-                    ("split.count", GgufMetaValue::Uint16(2)),
-                    ("split.tensors.count", GgufMetaValue::Uint32(2)),
-                ],
-                &[(
-                    "per_layer_token_embd.weight",
-                    &[width as u64, rows as u64],
-                    ty,
-                    &payload,
-                )],
-            )
+        // `root/UD-Q4_K_XL/` holding split 1 of 2, and an empty `root/engram/`.
+        let layout = |root: &Path| {
+            let quant_dir = root.join("UD-Q4_K_XL");
+            let engram_dir = root.join("engram");
+            fs::create_dir_all(&quant_dir).unwrap();
+            fs::create_dir_all(&engram_dir).unwrap();
+            let shard1 = quant_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
+            fs::write(&shard1, make_shard1_bytes(2, 2)).unwrap();
+            (quant_dir, engram_dir, shard1)
         };
 
         // 1. 1-of-2 split + parent `engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file` opens,
         //    mmaps Q8_0, decodes rows inline, and changes checkpoint_identity when swapped.
         {
             let (root, _cleanup) = make_temp("open-q8-swap");
-            let quant_dir = root.join("UD-Q4_K_XL");
-            let engram_dir = root.join("engram");
-            fs::create_dir_all(&quant_dir).unwrap();
-            fs::create_dir_all(&engram_dir).unwrap();
-
-            let shard1 = quant_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
-            fs::write(&shard1, make_shard1_bytes(2, 2)).unwrap();
-
+            let (_, engram_dir, shard1) = layout(&root);
             let q8_sidecar = engram_dir.join("Qwen4-35B-A3B-engram-Q8_0.gguf_file");
             let q8_payload = make_q8_0_payload(PADDED_ROWS, WIDTH);
             fs::write(
                 &q8_sidecar,
-                build_minimal_gguf(
-                    &[
-                        ("split.no", GgufMetaValue::Uint16(0)),
-                        ("split.count", GgufMetaValue::Uint16(1)),
-                        ("split.tensors.count", GgufMetaValue::Int32(882)),
-                    ],
-                    &[(
-                        "per_layer_token_embd.weight",
-                        &[WIDTH as u64, PADDED_ROWS as u64],
-                        GgufTensorType::Q8_0,
-                        &q8_payload,
-                    )],
-                ),
+                make_engram_bytes(GgufTensorType::Q8_0, PADDED_ROWS, WIDTH, None),
             )
             .unwrap();
 
@@ -2659,7 +2545,7 @@ mod direct_tests {
             let iq4_sidecar = engram_dir.join("Qwen4-35B-A3B-engram-IQ4_NL.gguf_file");
             fs::write(
                 &iq4_sidecar,
-                make_engram_bytes(GgufTensorType::IQ4NL, PADDED_ROWS, WIDTH),
+                make_engram_bytes(GgufTensorType::IQ4NL, PADDED_ROWS, WIDTH, None),
             )
             .unwrap();
             let store_iq4 = Store::open_fixture(&shard1, Some(&root.join("cache2"))).unwrap();
@@ -2680,22 +2566,16 @@ mod direct_tests {
         // 2. Existing normal `-00002-of-00002.gguf` takes precedence over `engram/` sidecar.
         {
             let (root, _cleanup) = make_temp("shard2-precedence");
-            let quant_dir = root.join("UD-Q4_K_XL");
-            let engram_dir = root.join("engram");
-            fs::create_dir_all(&quant_dir).unwrap();
-            fs::create_dir_all(&engram_dir).unwrap();
-
-            let shard1 = quant_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
+            let (quant_dir, engram_dir, shard1) = layout(&root);
             let shard2 = quant_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf");
-            fs::write(&shard1, make_shard1_bytes(2, 2)).unwrap();
             fs::write(
                 &shard2,
-                make_shard2_bytes(GgufTensorType::IQ4NL, PADDED_ROWS, WIDTH),
+                make_engram_bytes(GgufTensorType::IQ4NL, PADDED_ROWS, WIDTH, Some((1, 2))),
             )
             .unwrap();
             fs::write(
                 engram_dir.join("Qwen4-35B-A3B-engram-Q8_0.gguf_file"),
-                make_engram_bytes(GgufTensorType::Q8_0, PADDED_ROWS, WIDTH),
+                make_engram_bytes(GgufTensorType::Q8_0, PADDED_ROWS, WIDTH, None),
             )
             .unwrap();
 
@@ -2723,12 +2603,12 @@ mod direct_tests {
             let sibling_file = sibling_engram.join("Qwen4-engram-IQ4_NL.gguf_file");
             fs::write(
                 &sibling_file,
-                make_engram_bytes(GgufTensorType::IQ4NL, PADDED_ROWS, WIDTH),
+                make_engram_bytes(GgufTensorType::IQ4NL, PADDED_ROWS, WIDTH, None),
             )
             .unwrap();
             fs::write(
                 parent_engram.join("Qwen4-engram-BF16.gguf_file"),
-                make_engram_bytes(GgufTensorType::BF16, PADDED_ROWS, WIDTH),
+                make_engram_bytes(GgufTensorType::BF16, PADDED_ROWS, WIDTH, None),
             )
             .unwrap();
 
@@ -2745,36 +2625,29 @@ mod direct_tests {
         //    and fail-closed on same-tier tie.
         {
             let (root, _cleanup) = make_temp("ranking-and-tie");
-            let quant_dir = root.join("UD-Q4_K_XL");
-            let engram_dir = root.join("engram");
-            fs::create_dir_all(&quant_dir).unwrap();
-            fs::create_dir_all(&engram_dir).unwrap();
-
-            let shard1 = quant_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
-            fs::write(&shard1, make_shard1_bytes(2, 2)).unwrap();
-
+            let (_, engram_dir, shard1) = layout(&root);
             let f_bf16 = engram_dir.join("Qwen4-engram-BF16.gguf_file");
             let f_q8 = engram_dir.join("Qwen4-engram-Q8_0.gguf_file");
             let f_q5 = engram_dir.join("Qwen4-engram-Q5_1.gguf_file");
             let f_iq4 = engram_dir.join("Qwen4-engram-IQ4_NL.gguf_file");
             fs::write(
                 &f_bf16,
-                make_engram_bytes(GgufTensorType::BF16, PADDED_ROWS, WIDTH),
+                make_engram_bytes(GgufTensorType::BF16, PADDED_ROWS, WIDTH, None),
             )
             .unwrap();
             fs::write(
                 &f_q8,
-                make_engram_bytes(GgufTensorType::Q8_0, PADDED_ROWS, WIDTH),
+                make_engram_bytes(GgufTensorType::Q8_0, PADDED_ROWS, WIDTH, None),
             )
             .unwrap();
             fs::write(
                 &f_q5,
-                make_engram_bytes(GgufTensorType::Q5_1, PADDED_ROWS, WIDTH),
+                make_engram_bytes(GgufTensorType::Q5_1, PADDED_ROWS, WIDTH, None),
             )
             .unwrap();
             fs::write(
                 &f_iq4,
-                make_engram_bytes(GgufTensorType::IQ4NL, PADDED_ROWS, WIDTH),
+                make_engram_bytes(GgufTensorType::IQ4NL, PADDED_ROWS, WIDTH, None),
             )
             .unwrap();
 
@@ -2800,7 +2673,7 @@ mod direct_tests {
             }
 
             // Truncated higher-tier BF16 is skipped with warning, so valid IQ4_NL still wins.
-            let mut trunc_bf16 = make_engram_bytes(GgufTensorType::BF16, PADDED_ROWS, WIDTH);
+            let mut trunc_bf16 = make_engram_bytes(GgufTensorType::BF16, PADDED_ROWS, WIDTH, None);
             trunc_bf16.truncate(trunc_bf16.len() - 16);
             fs::write(&f_bf16, trunc_bf16).unwrap();
             let store = Store::open_fixture(&shard1, Some(&root.join("cache"))).unwrap();
@@ -2817,7 +2690,7 @@ mod direct_tests {
             let f_iq4_dup = engram_dir.join("Qwen4-engram-IQ4_NL-alt.gguf_file");
             fs::write(
                 &f_iq4_dup,
-                make_engram_bytes(GgufTensorType::IQ4NL, PADDED_ROWS, WIDTH),
+                make_engram_bytes(GgufTensorType::IQ4NL, PADDED_ROWS, WIDTH, None),
             )
             .unwrap();
             let tie_err = match Store::open_fixture(&shard1, Some(&root.join("cache"))) {
@@ -2833,71 +2706,50 @@ mod direct_tests {
 
         // 4. Rejects wrong-shape engram sidecar, non-engram `.gguf_file`, missing earlier shard,
         //    or missing sidecar, preserving the original `"Expected one GGUF split"` error.
-        for case in [
-            "wrong-width",
-            "too-few-rows",
-            "too-many-rows",
-            "non-engram-name",
-            "missing",
-            "missing-middle-shard",
+        for (case, sidecar, shards) in [
+            (
+                "wrong-width",
+                Some(("Qwen4-engram-Q8_0.gguf_file", PADDED_ROWS, WIDTH + 32)),
+                2u16,
+            ),
+            (
+                "too-few-rows",
+                Some(("Qwen4-engram-Q8_0.gguf_file", MIN_ROWS - 1, WIDTH)),
+                2,
+            ),
+            (
+                "too-many-rows",
+                Some(("Qwen4-engram-Q8_0.gguf_file", MIN_ROWS + 4097, WIDTH)),
+                2,
+            ),
+            (
+                "non-engram-name",
+                Some(("imatrix_unsloth.gguf_file", PADDED_ROWS, WIDTH)),
+                2,
+            ),
+            ("missing", None, 2),
+            (
+                "missing-middle-shard",
+                Some(("Qwen4-engram-Q8_0.gguf_file", PADDED_ROWS, WIDTH)),
+                3,
+            ),
         ] {
             let (root, _cleanup) = make_temp(case);
             let quant_dir = root.join("UD-Q4_K_XL");
-            let engram_dir = root.join("engram");
             fs::create_dir_all(&quant_dir).unwrap();
-            let shard1 = if case == "missing-middle-shard" {
-                let p = quant_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00003.gguf");
-                fs::write(&p, make_shard1_bytes(3, 3)).unwrap();
-                p
-            } else {
-                let p = quant_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
-                fs::write(&p, make_shard1_bytes(2, 2)).unwrap();
-                p
-            };
-
-            match case {
-                "wrong-width" => {
-                    fs::create_dir_all(&engram_dir).unwrap();
-                    fs::write(
-                        engram_dir.join("Qwen4-engram-Q8_0.gguf_file"),
-                        make_engram_bytes(GgufTensorType::Q8_0, PADDED_ROWS, WIDTH + 32),
-                    )
-                    .unwrap();
-                }
-                "too-few-rows" => {
-                    fs::create_dir_all(&engram_dir).unwrap();
-                    fs::write(
-                        engram_dir.join("Qwen4-engram-Q8_0.gguf_file"),
-                        make_engram_bytes(GgufTensorType::Q8_0, MIN_ROWS - 1, WIDTH),
-                    )
-                    .unwrap();
-                }
-                "too-many-rows" => {
-                    fs::create_dir_all(&engram_dir).unwrap();
-                    fs::write(
-                        engram_dir.join("Qwen4-engram-Q8_0.gguf_file"),
-                        make_engram_bytes(GgufTensorType::Q8_0, MIN_ROWS + 4097, WIDTH),
-                    )
-                    .unwrap();
-                }
-                "non-engram-name" => {
-                    fs::create_dir_all(&engram_dir).unwrap();
-                    fs::write(
-                        engram_dir.join("imatrix_unsloth.gguf_file"),
-                        make_engram_bytes(GgufTensorType::Q8_0, PADDED_ROWS, WIDTH),
-                    )
-                    .unwrap();
-                }
-                "missing-middle-shard" => {
-                    fs::create_dir_all(&engram_dir).unwrap();
-                    fs::write(
-                        engram_dir.join("Qwen4-engram-Q8_0.gguf_file"),
-                        make_engram_bytes(GgufTensorType::Q8_0, PADDED_ROWS, WIDTH),
-                    )
-                    .unwrap();
-                }
-                "missing" => {}
-                _ => unreachable!(),
+            let shard1 = quant_dir.join(format!(
+                "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-{shards:05}.gguf"
+            ));
+            fs::write(&shard1, make_shard1_bytes(shards, u32::from(shards))).unwrap();
+            // "missing" has no `engram/` directory at all.
+            if let Some((file, rows, width)) = sidecar {
+                let engram_dir = root.join("engram");
+                fs::create_dir_all(&engram_dir).unwrap();
+                fs::write(
+                    engram_dir.join(file),
+                    make_engram_bytes(GgufTensorType::Q8_0, rows, width, None),
+                )
+                .unwrap();
             }
 
             let err = match Store::open_fixture(&shard1, Some(&root.join("cache"))) {
@@ -2916,18 +2768,11 @@ mod direct_tests {
         //    `Q5_0` engram sidecar is rejected.
         {
             let (root, _cleanup) = make_temp("skip-q5-0");
-            let quant_dir = root.join("UD-Q4_K_XL");
-            let engram_dir = root.join("engram");
-            fs::create_dir_all(&quant_dir).unwrap();
-            fs::create_dir_all(&engram_dir).unwrap();
-
-            let shard1 = quant_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
-            fs::write(&shard1, make_shard1_bytes(2, 2)).unwrap();
-
+            let (_, engram_dir, shard1) = layout(&root);
             let q5_0_sidecar = engram_dir.join("Qwen4-35B-A3B-engram-Q5_0.gguf_file");
             fs::write(
                 &q5_0_sidecar,
-                make_engram_bytes(GgufTensorType::Q5_0, PADDED_ROWS, WIDTH),
+                make_engram_bytes(GgufTensorType::Q5_0, PADDED_ROWS, WIDTH, None),
             )
             .unwrap();
 
@@ -2943,35 +2788,10 @@ mod direct_tests {
             );
 
             // Adding a valid IQ4_NL sidecar skips Q5_0 and selects IQ4_NL cleanly.
-            let blocks_per_row = WIDTH / 32;
-            let mut iq4_payload = Vec::with_capacity(PADDED_ROWS * blocks_per_row * 18);
-            for row in 0..PADDED_ROWS {
-                for blk in 0..blocks_per_row {
-                    let scale = (((row * 7 + blk * 5) % 29) as f32 - 14.0) * 0.015625;
-                    iq4_payload.extend(half::f16::from_f32(scale).to_bits().to_le_bytes());
-                    for lane in 0..16usize {
-                        let lo = ((row + blk + lane) & 0x0f) as u8;
-                        let hi = ((row * 3 + blk + lane + 5) & 0x0f) as u8;
-                        iq4_payload.push(lo | (hi << 4));
-                    }
-                }
-            }
             let iq4_sidecar = engram_dir.join("Qwen4-35B-A3B-engram-IQ4_NL.gguf_file");
             fs::write(
                 &iq4_sidecar,
-                build_minimal_gguf(
-                    &[
-                        ("split.no", GgufMetaValue::Uint16(0)),
-                        ("split.count", GgufMetaValue::Uint16(1)),
-                        ("split.tensors.count", GgufMetaValue::Int32(882)),
-                    ],
-                    &[(
-                        "per_layer_token_embd.weight",
-                        &[WIDTH as u64, PADDED_ROWS as u64],
-                        GgufTensorType::IQ4NL,
-                        &iq4_payload,
-                    )],
-                ),
+                make_engram_bytes(GgufTensorType::IQ4NL, PADDED_ROWS, WIDTH, None),
             )
             .unwrap();
 
@@ -3043,7 +2863,7 @@ mod direct_tests {
             let engram_path = engram_dir.join("Qwen4-35B-A3B-engram-Q8_0.gguf_file");
             fs::write(
                 &engram_path,
-                make_engram_bytes(GgufTensorType::Q8_0, PADDED_ROWS, WIDTH),
+                make_engram_bytes(GgufTensorType::Q8_0, PADDED_ROWS, WIDTH, None),
             )
             .unwrap();
 
@@ -3089,7 +2909,7 @@ mod direct_tests {
             // the managed install's own `logical_parent/engram/`.
             fs::write(
                 ext_sibling_engram.join("Qwen4-35B-A3B-engram-BF16.gguf_file"),
-                make_engram_bytes(GgufTensorType::BF16, PADDED_ROWS, WIDTH),
+                make_engram_bytes(GgufTensorType::BF16, PADDED_ROWS, WIDTH, None),
             )
             .unwrap();
 
@@ -3098,7 +2918,7 @@ mod direct_tests {
             let managed_engram = managed_parent_engram.join("Qwen4-35B-A3B-engram-Q8_0.gguf_file");
             fs::write(
                 &managed_engram,
-                make_engram_bytes(GgufTensorType::Q8_0, PADDED_ROWS, WIDTH),
+                make_engram_bytes(GgufTensorType::Q8_0, PADDED_ROWS, WIDTH, None),
             )
             .unwrap();
 

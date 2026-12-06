@@ -1,44 +1,11 @@
+use crate::support::max_abs_diff;
+use crate::support::q8_sym;
 use mlx_core::array::DType;
 use mlx_core::array::MxArray;
 use mlx_core::models::qwen4_exp::decoder::*;
 use mlx_core::models::qwen4_exp::math;
 use mlx_core::models::qwen4_exp::{gguf, weights};
 use mlx_core::nn::Activations;
-
-fn make_q8_sym_weight(seed: u64, n: usize, k: usize) -> weights::Weight {
-    let mut s = seed;
-    let mut next_u32 = || -> u32 {
-        s = s
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (s >> 32) as u32
-    };
-    let words: Vec<u32> = (0..(n * (k / 4))).map(|_| next_u32()).collect();
-    let sc_f32: Vec<f32> = (0..(n * (k / 32)))
-        .map(|_| 0.001 + ((next_u32() & 0xff) as f32) * (0.004 / 255.0))
-        .collect();
-    let values = MxArray::from_uint32(&words, &[n as i64, (k / 4) as i64]).unwrap();
-    let scales = MxArray::from_float32(&sc_f32, &[n as i64, (k / 32) as i64])
-        .unwrap()
-        .astype(DType::Float16)
-        .unwrap();
-    let biases = scales
-        .mul_scalar(-128.0)
-        .unwrap()
-        .astype(DType::Float16)
-        .unwrap();
-    weights::Weight {
-        values,
-        dense_bf16: None,
-        scales: Some(scales),
-        biases: Some(biases),
-        group: 32,
-        bits: 8,
-        mode: "affine".into(),
-        q8_symmetric_128: true,
-        qlinear: None,
-    }
-}
 
 fn make_bf16_weight(seed: u64, n: usize, k: usize) -> weights::Weight {
     let vals: Vec<f32> = (0..(n * k))
@@ -61,17 +28,43 @@ fn make_bf16_weight(seed: u64, n: usize, k: usize) -> weights::Weight {
     }
 }
 
-fn max_abs_diff(a: &MxArray, b: &MxArray) -> f32 {
-    let af = a.astype(DType::Float32).unwrap().to_float32().unwrap();
-    let bf = b.astype(DType::Float32).unwrap().to_float32().unwrap();
-    assert_eq!(af.len(), bf.len());
-    af.iter()
-        .zip(bf.iter())
-        .map(|(x, y)| {
-            assert!(x.is_finite() && y.is_finite(), "non-finite: {x} vs {y}");
-            (x - y).abs()
-        })
-        .fold(0.0f32, f32::max)
+/// The unfused F32 hyper-connection reference on `[1, m, 4 * h]` normed `nf`:
+/// `mix = mean over 4 of sigmoid(silu(nf·downᵀ/4)·upᵀ)·nf` and
+/// `gate = 2·sigmoid(nf·injᵀ/4)`.
+fn hyper_ref(
+    nf: &MxArray,
+    down_dense: &MxArray,
+    up_dense: &MxArray,
+    inj_dense: &MxArray,
+    m: i64,
+    h: i64,
+) -> (MxArray, MxArray) {
+    let d_ref = Activations::silu(
+        &nf.matmul(&down_dense.transpose(None).unwrap())
+            .unwrap()
+            .div_scalar(4.0)
+            .unwrap(),
+    )
+    .unwrap();
+    let u_ref = d_ref.matmul(&up_dense.transpose(None).unwrap()).unwrap();
+    let mix_ref = Activations::sigmoid(&u_ref)
+        .unwrap()
+        .mul(nf)
+        .unwrap()
+        .reshape(&[1, m, 4, h])
+        .unwrap()
+        .mean(Some(&[-2]), Some(false))
+        .unwrap();
+    let g_ref = Activations::sigmoid(
+        &nf.matmul(&inj_dense.transpose(None).unwrap())
+            .unwrap()
+            .div_scalar(4.0)
+            .unwrap(),
+    )
+    .unwrap()
+    .mul_scalar(2.0)
+    .unwrap();
+    (mix_ref, g_ref)
 }
 
 #[test]
@@ -90,8 +83,8 @@ fn hyper_fused_hc_down_inject_and_tiled64_up_mix_parity() {
     config.hc_count = 4;
     config.hc_lowrank = 64;
 
-    let rm_down = make_q8_sym_weight(0xD001, 64, 256);
-    let rm_up = make_q8_sym_weight(0x0002, 256, 64);
+    let rm_down = q8_sym(0xD001, 64, 256, 0.001, 0.004);
+    let rm_up = q8_sym(0x0002, 256, 64, 0.001, 0.004);
     let w_inj = make_bf16_weight(0x1003, 4, 256);
     let norm_w = MxArray::from_float32(
         &(0..256)
@@ -138,31 +131,7 @@ fn hyper_fused_hc_down_inject_and_tiled64_up_mix_parity() {
             // Unfused F32 reference from identical dequantized weights.
             let n_ref = math::norm(&x, &norm_w, 64, config.rms_norm_eps, false).unwrap();
             let nf = n_ref.astype(DType::Float32).unwrap();
-            let d_ref = Activations::silu(
-                &nf.matmul(&down_dense.transpose(None).unwrap())
-                    .unwrap()
-                    .div_scalar(4.0)
-                    .unwrap(),
-            )
-            .unwrap();
-            let u_ref = d_ref.matmul(&up_dense.transpose(None).unwrap()).unwrap();
-            let mix_ref = Activations::sigmoid(&u_ref)
-                .unwrap()
-                .mul(&nf)
-                .unwrap()
-                .reshape(&[1, m, 4, 64])
-                .unwrap()
-                .mean(Some(&[-2]), Some(false))
-                .unwrap();
-            let g_ref = Activations::sigmoid(
-                &nf.matmul(&inj_dense.transpose(None).unwrap())
-                    .unwrap()
-                    .div_scalar(4.0)
-                    .unwrap(),
-            )
-            .unwrap()
-            .mul_scalar(2.0)
-            .unwrap();
+            let (mix_ref, g_ref) = hyper_ref(&nf, &down_dense, &up_dense, &inj_dense, m, 64);
 
             for inject in [true, false] {
                 let (got_mix, got_gate) = dec
@@ -368,8 +337,8 @@ fn hc_prefill_prologue_bit_exact_and_e2e_parity() {
     config.hc_count = 4;
     config.hc_lowrank = 64;
 
-    let rm_down = make_q8_sym_weight(0xD101, 64, width);
-    let rm_up = make_q8_sym_weight(0xD102, width, 64);
+    let rm_down = q8_sym(0xD101, 64, width, 0.001, 0.004);
+    let rm_up = q8_sym(0xD102, width, 64, 0.001, 0.004);
     let down_dense = rm_down.dense().unwrap().astype(DType::Float32).unwrap();
     let up_dense = rm_up.dense().unwrap().astype(DType::Float32).unwrap();
     let inj_dense = w_inj.values.astype(DType::Float32).unwrap();
@@ -425,31 +394,7 @@ fn hc_prefill_prologue_bit_exact_and_e2e_parity() {
     );
 
     let nf = ref_norm.astype(DType::Float32).unwrap();
-    let d_ref = Activations::silu(
-        &nf.matmul(&down_dense.transpose(None).unwrap())
-            .unwrap()
-            .div_scalar(4.0)
-            .unwrap(),
-    )
-    .unwrap();
-    let u_ref = d_ref.matmul(&up_dense.transpose(None).unwrap()).unwrap();
-    let mix_ref = Activations::sigmoid(&u_ref)
-        .unwrap()
-        .mul(&nf)
-        .unwrap()
-        .reshape(&[1, m, 4, h as i64])
-        .unwrap()
-        .mean(Some(&[-2]), Some(false))
-        .unwrap();
-    let g_ref = Activations::sigmoid(
-        &nf.matmul(&inj_dense.transpose(None).unwrap())
-            .unwrap()
-            .div_scalar(4.0)
-            .unwrap(),
-    )
-    .unwrap()
-    .mul_scalar(2.0)
-    .unwrap();
+    let (mix_ref, g_ref) = hyper_ref(&nf, &down_dense, &up_dense, &inj_dense, m, h as i64);
 
     let mix_diff = max_abs_diff(&got_mix, &mix_ref);
     let gate_diff = max_abs_diff(got_gate.as_ref().unwrap(), &g_ref);
