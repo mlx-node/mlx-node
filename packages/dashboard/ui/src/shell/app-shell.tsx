@@ -43,6 +43,7 @@ import { ConnectionBanner } from './connection-banner';
 import { routeCrumbs, useCurrentCrumbs } from './crumbs';
 import { GmailConnectDialog } from './gmail-connect-dialog';
 import { type Hotkey, focusPageSearch, useHotkeys } from './hotkeys';
+import { LinkBar } from './link-bar';
 import { type LiveLocation, readLiveLocation } from './live-location';
 import { NAV_ROUTES } from './routes';
 import { ScrollRootContext, useScrollMemory } from './scroll-root';
@@ -50,6 +51,7 @@ import { Sidebar } from './sidebar';
 import { TitleBar } from './title-bar';
 import { useUpdateToast } from './update-notice';
 import { useShellStatus } from './use-shell-status';
+import { WebPane } from './web-pane';
 import { openWhatsNew, WhatsNew } from './whats-new';
 
 export const SIDEBAR_STORAGE_KEY = 'mlx-node:sidebar:v1';
@@ -416,6 +418,7 @@ export function AppShell(): ReactElement {
           <ConnectionBanner connected={status.connected} />
           <PageFrame pathname={location.pathname} onSwap={afterSwap} />
         </main>
+        <WebPane sidebar={rail ? RAIL_WIDTH_PX : EXPANDED_WIDTH_PX} />
         <div className={styles.announcer} aria-live="polite" role="status">
           {announcement}
         </div>
@@ -423,6 +426,7 @@ export function AppShell(): ReactElement {
       <CommandMenu open={paletteOpen} onOpenChange={setPaletteOpen} commands={commands} navigate={navigateTo} />
       <WhatsNew paletteOpen={paletteOpen} />
       <GmailConnectDialog />
+      <LinkBar />
     </ScrollRootContext.Provider>
   );
 }

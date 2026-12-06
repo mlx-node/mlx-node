@@ -18,7 +18,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { Page, PageHeader } from '../ui/src/shell/page.js';
-import { cssRules, cssValue } from './helpers/css-rules.js';
+import { cssRules, cssRulesOf, cssValue } from './helpers/css-rules.js';
 import { renderPage, stubApi, type RenderedPage } from './render.js';
 
 const ROUTES = {
@@ -63,6 +63,8 @@ describe('app shell scrolling', () => {
     expect(container.querySelector('aside[data-nav]')).not.toBeNull();
     const roots = [...container.querySelectorAll('[data-scroll-root]')];
     expect(roots.map((element) => element.tagName)).toEqual(['MAIN']);
+    // Peek's column is empty until a tab opens: no pane, so the main column has the room.
+    expect(container.querySelector('[data-web-pane]')).toBeNull();
   });
 
   it('sizes the frame to the viewport, hides its overflow, and scrolls only in main', () => {
@@ -70,6 +72,10 @@ describe('app shell scrolling', () => {
     expect(shell).toContain('height: 100vh');
     expect(shell).toContain('overflow: hidden');
     expect(shell).not.toContain('min-height');
+    // Sidebar, main, then Peek, sized by its own width: 0 with no tab.
+    expect(cssValue(cssRulesOf(css), '.shell', 'grid-template-columns')).toBe(
+      'var(--sidebar-w, 208px) minmax(0, 1fr) auto',
+    );
     expect(rule('.main')).toContain('overflow-y: auto');
     const scrollers = css
       .split('}')
@@ -171,6 +177,7 @@ describe('sticky page header', () => {
       'components/arc/tooltip/tooltip.module.css .tooltip',
       'components/arc-x/confirm-popover/confirm-popover.module.css .content',
       'components/arc-x/model-picker/model-picker.module.css .menu',
+      'shell/link-bar.module.css .bar',
     ]);
     const isolatedBy = new Map([
       ['components/arc-x/kpi-drilldown/kpi-drilldown.module.css .veil', '.stage'],

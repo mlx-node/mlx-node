@@ -7,7 +7,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { workAgentEnv } from '../src/chat/agent/env.js';
 import {
@@ -63,6 +63,39 @@ function gone(pid: number): boolean {
 
 function readPid(name: string): number {
   return Number(readFileSync(join(root, name), 'utf8').trim());
+}
+
+/** `until` on `setInterval`, which `pastDeadline` leaves real. */
+function polled(check: () => boolean, ms: number): Promise<void> {
+  const end = Date.now() + ms;
+  return new Promise((resolve, reject) => {
+    const timer = setInterval(() => {
+      if (check()) {
+        clearInterval(timer);
+        resolve();
+      } else if (Date.now() > end) {
+        clearInterval(timer);
+        reject(new Error('condition not reached'));
+      }
+    }, 10);
+  });
+}
+
+/**
+ * The deadline timer moves `ms` on only once `ready` holds. On macOS the first exec of a script with new content waits
+ * for Gatekeeper's online notarization lookup (250-310 ms measured), so a real 300 ms deadline can kill the shell
+ * before it has run a line.
+ */
+async function pastDeadline<T>(ready: () => boolean, ms: number, run: () => Promise<T>): Promise<T> {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    const pending = run();
+    await polled(ready, 10_000);
+    vi.advanceTimersByTime(ms);
+    return await pending;
+  } finally {
+    vi.useRealTimers();
+  }
 }
 
 describe('markedPath', () => {
@@ -183,15 +216,13 @@ describe('resolveLoginPath', () => {
     );
     const logs: string[] = [];
     const started = Date.now();
-    const path = await resolveLoginPath({
-      base: { HOME: home },
-      home,
-      shell,
-      timeoutMs: 300,
-      log: (l) => logs.push(l),
-    });
+    const path = await pastDeadline(
+      () => existsSync(join(root, 'child.pid')) && readFileSync(join(root, 'child.pid'), 'utf8').endsWith('\n'),
+      300,
+      () => resolveLoginPath({ base: { HOME: home }, home, shell, timeoutMs: 300, log: (l) => logs.push(l) }),
+    );
     expect(path).toBeNull();
-    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(Date.now() - started).toBeLessThan(5_000);
     expect(logs).toEqual([`[work] login shell ${shell} gave no PATH (no PATH in 300 ms); Work keeps the app PATH`]);
     await until(() => gone(readPid('shell.pid')) && gone(readPid('child.pid')), 3_000);
   });

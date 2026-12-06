@@ -13,6 +13,7 @@ import {
 } from 'react';
 
 import { CHAT, fill } from '../../../lib/chat-strings';
+import { LINK_ACTIONS } from '../../../lib/web-view';
 import { Popover, PopoverContent } from '../../arc/popover/popover';
 import { motionX } from '../motion/motion';
 import { useStaticMotion } from '../motion/use-static-motion';
@@ -66,6 +67,7 @@ function SourceLink(props: {
   if (!isHttp(props.url)) return <span className={props.className}>{props.children}</span>;
   return (
     <a
+      {...LINK_ACTIONS}
       ref={props.linkRef}
       className={props.className}
       href={props.url}

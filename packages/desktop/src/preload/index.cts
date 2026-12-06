@@ -56,6 +56,101 @@ function isFolderPurpose(value: unknown): value is 'work' | 'model' | 'attach' {
  */
 const DASHBOARD_PORT_MESSAGE = 'mlx:dashboard-port';
 
+/**
+ * A Peek shortcut pressed inside a `<webview>` page: MAIN sends it on the channel, the page hears the message. Keep
+ * both in sync with `WEB_COMMAND_CHANNEL`, `WEB_COMMAND_MESSAGE` and `WEB_COMMANDS` in `src/main/window-policy.ts`.
+ */
+const WEB_COMMAND_CHANNEL = 'mlx:web-command';
+const WEB_COMMAND_MESSAGE = 'mlx:web-command';
+
+function isWebCommand(value: unknown): value is string {
+  return (
+    value === 'back' ||
+    value === 'forward' ||
+    value === 'reload' ||
+    value === 'find' ||
+    value === 'find-next' ||
+    value === 'find-previous' ||
+    value === 'close' ||
+    value === 'address' ||
+    value === 'devtools' ||
+    value === 'toggle-pane'
+  );
+}
+
+/**
+ * The page's browser request and MAIN's answer (the default browser's short name and icon), and a link the user chose
+ * Peek for in the link menu. Keep in sync with the browser and peek constants in `src/main/window-policy.ts`.
+ */
+const CONTROL_PANEL_BROWSER_REQUEST_CHANNEL = 'mlx:control-panel-browser-request';
+const CONTROL_PANEL_BROWSER_CHANNEL = 'mlx:control-panel-browser';
+const BROWSER_REQUEST_MESSAGE = 'mlx:browser-request';
+const BROWSER_MESSAGE = 'mlx:browser';
+const WEB_PEEK_CHANNEL = 'mlx:web-peek';
+const WEB_PEEK_MESSAGE = 'mlx:web-peek';
+
+function isBrowserName(value: unknown): value is string {
+  return typeof value === 'string' && value.length >= 1 && value.length <= 32;
+}
+
+/** A PNG data URL of a bounded size: MAIN sends a 32 px icon. */
+function isIconUrl(value: unknown): value is string {
+  return typeof value === 'string' && value.startsWith('data:image/png;base64,') && value.length <= 262_144;
+}
+
+/** MAIN offers Peek for `https:` links and servers on this machine; the page checks the host again before it opens. */
+function isWebUrl(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  try {
+    const protocol = new URL(value).protocol;
+    return protocol === 'https:' || protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The page's preview request and MAIN's answer (a `preview://<id>/` address, or null when MAIN refused the code), and
+ * the page's request to open a preview in the browser. Keep in sync with the preview constants in
+ * `src/main/window-policy.ts` and `src/main/preview.ts`.
+ */
+const CONTROL_PANEL_PREVIEW_REQUEST_CHANNEL = 'mlx:control-panel-preview-request';
+const CONTROL_PANEL_PREVIEW_CHANNEL = 'mlx:control-panel-preview';
+const CONTROL_PANEL_PREVIEW_OPEN_CHANNEL = 'mlx:control-panel-preview-open';
+const PREVIEW_REQUEST_MESSAGE = 'mlx:preview-request';
+const PREVIEW_MESSAGE = 'mlx:preview';
+const PREVIEW_OPEN_MESSAGE = 'mlx:preview-open';
+
+/**
+ * MAIN refuses code over 4 MiB of UTF-8. A string never has more UTF-16 units than UTF-8 bytes, so this drops no code
+ * MAIN would keep.
+ */
+const PREVIEW_MAX_LENGTH = 4 * 1024 * 1024;
+
+function isPreviewKind(value: unknown): value is 'html' | 'svg' {
+  return value === 'html' || value === 'svg';
+}
+
+function isPreviewCode(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= PREVIEW_MAX_LENGTH;
+}
+
+/** A lower-case `crypto.randomUUID()`, as MAIN mints it. Keep in sync with `isPreviewId` in `src/main/preview.ts`. */
+function isPreviewId(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length !== 36) return false;
+  for (let at = 0; at < 36; at += 1) {
+    const code = value.charCodeAt(at);
+    const dash = at === 8 || at === 13 || at === 18 || at === 23;
+    const hex = (code >= 0x30 && code <= 0x39) || (code >= 0x61 && code <= 0x66);
+    if (dash ? code !== 0x2d : !hex) return false;
+  }
+  return true;
+}
+
+function isPreviewUrl(value: unknown): value is string {
+  return typeof value === 'string' && value.startsWith('preview://');
+}
+
 /** Ask MAIN for a port. Safe to call again: each request mints a fresh channel. */
 function requestPort(): void {
   ipcRenderer.send(CONTROL_PANEL_READY_CHANNEL);
@@ -97,12 +192,36 @@ window.addEventListener('message', (event: MessageEvent) => {
   if (event.source !== window) return;
   const data: unknown = event.data;
   if (typeof data !== 'object' || data === null) return;
-  const message = data as { type?: unknown; requestId?: unknown; purpose?: unknown };
+  const message = data as {
+    type?: unknown;
+    requestId?: unknown;
+    purpose?: unknown;
+    kind?: unknown;
+    code?: unknown;
+    previewId?: unknown;
+  };
   const type = message.type;
   if (type === CONTROL_PANEL_READY_CHANNEL) requestPort();
   // Only a request id and one fixed purpose word cross: the dialog's folder, title and options are MAIN's alone.
   if (type === PICK_FOLDER_MESSAGE && isRequestId(message.requestId) && isFolderPurpose(message.purpose)) {
     ipcRenderer.send(CONTROL_PANEL_PICK_FOLDER_CHANNEL, message.requestId, message.purpose);
+  }
+  // Only a request id crosses; MAIN looks up the browser itself.
+  if (type === BROWSER_REQUEST_MESSAGE && isRequestId(message.requestId)) {
+    ipcRenderer.send(CONTROL_PANEL_BROWSER_REQUEST_CHANNEL, message.requestId);
+  }
+  // A request id, one of two kind words and the code cross; MAIN mints the id and the address.
+  if (
+    type === PREVIEW_REQUEST_MESSAGE &&
+    isRequestId(message.requestId) &&
+    isPreviewKind(message.kind) &&
+    isPreviewCode(message.code)
+  ) {
+    ipcRenderer.send(CONTROL_PANEL_PREVIEW_REQUEST_CHANNEL, message.requestId, message.kind, message.code);
+  }
+  // Only the preview id crosses; MAIN writes the file and opens it.
+  if (type === PREVIEW_OPEN_MESSAGE && isPreviewId(message.previewId)) {
+    ipcRenderer.send(CONTROL_PANEL_PREVIEW_OPEN_CHANNEL, message.previewId);
   }
 });
 
@@ -127,4 +246,29 @@ ipcRenderer.on(CONTROL_PANEL_FOLDER_CHANNEL, (_event: IpcRendererEvent, requestI
   const folder = typeof path === 'string' && path !== '' ? path : null;
   // `'*'` for the reason given at the port message above; the window cannot navigate away from the SPA.
   window.postMessage({ type: FOLDER_PICKED_MESSAGE, requestId, path: folder }, '*');
+});
+
+ipcRenderer.on(WEB_COMMAND_CHANNEL, (_event: IpcRendererEvent, command: unknown) => {
+  if (!isWebCommand(command)) return;
+  window.postMessage({ type: WEB_COMMAND_MESSAGE, command }, '*');
+});
+
+ipcRenderer.on(
+  CONTROL_PANEL_BROWSER_CHANNEL,
+  (_event: IpcRendererEvent, requestId: unknown, name: unknown, icon: unknown) => {
+    if (!isRequestId(requestId) || !isBrowserName(name)) return;
+    const image = isIconUrl(icon) ? icon : null;
+    window.postMessage({ type: BROWSER_MESSAGE, requestId, name, icon: image }, '*');
+  },
+);
+
+ipcRenderer.on(WEB_PEEK_CHANNEL, (_event: IpcRendererEvent, url: unknown) => {
+  if (!isWebUrl(url)) return;
+  window.postMessage({ type: WEB_PEEK_MESSAGE, url }, '*');
+});
+
+ipcRenderer.on(CONTROL_PANEL_PREVIEW_CHANNEL, (_event: IpcRendererEvent, requestId: unknown, url: unknown) => {
+  if (!isRequestId(requestId)) return;
+  const address = isPreviewUrl(url) ? url : null;
+  window.postMessage({ type: PREVIEW_MESSAGE, requestId, url: address }, '*');
 });

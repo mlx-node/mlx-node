@@ -54,6 +54,8 @@ export interface ToolCallProps {
   detail?: string;
   /** Replaces the Input / Output fields; the row opens when it is set. */
   body?: ReactNode;
+  /** Controls on the row itself, before the meta, shown while the row is closed too. Their clicks never toggle the row. */
+  aside?: ReactNode;
 }
 
 export interface ToolCallGroupProps {
@@ -148,6 +150,7 @@ export function ToolCall(props: ToolCallProps): ReactElement {
   const detail = props.detail !== undefined && props.detail !== '' ? props.detail : null;
   const meta = [detail, shownWord, duration].filter((part): part is string => part !== null).join(' · ');
   const clock = props.ts !== undefined && props.ts > 0 ? formatClock(props.ts, true) : undefined;
+  const hasAside = props.aside !== undefined && props.aside !== null && props.aside !== false;
   const accessible = [props.name, title, detail, word, duration]
     .filter((part): part is string => part !== null)
     .join(', ');
@@ -165,6 +168,7 @@ export function ToolCall(props: ToolCallProps): ReactElement {
       <span className={styles.title}>
         {title !== null ? <LiveLabel active={liveRunning}>{title}</LiveLabel> : null}
       </span>
+      {hasAside ? <span className={styles.aside}>{props.aside}</span> : null}
       <span className={styles.meta}>{meta.length > 0 ? <SwapText text={meta} /> : null}</span>
       <span className={styles.status} data-status={props.status}>
         {props.status === 'other' ? (
@@ -188,6 +192,7 @@ export function ToolCall(props: ToolCallProps): ReactElement {
       data-live={liveRunning ? '' : undefined}
       data-bare={inGroup ? undefined : ''}
       data-icon={props.icon !== undefined ? '' : undefined}
+      data-aside={hasAside ? '' : undefined}
     >
       {hasBody ? (
         <div className={styles.head}>

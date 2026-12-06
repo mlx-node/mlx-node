@@ -1,16 +1,37 @@
-import { Globe, Laptop, Mail, Sparkles } from 'lucide-react';
-import { motion } from 'motion/react';
-import { useCallback, useRef, type ReactElement, type ReactNode } from 'react';
+import {
+  AppWindow,
+  ArrowUp,
+  Compass,
+  Globe,
+  Laptop,
+  Link as LinkIcon,
+  Mail,
+  PanelRight,
+  Server,
+  Sparkles,
+} from 'lucide-react';
+import { animate, motion, useMotionValue, useTransform } from 'motion/react';
+import { useCallback, useEffect, useRef, type ReactElement, type ReactNode } from 'react';
 
+import { CodePanel } from '../components/arc-x/code-panel/code-panel';
 import { LoadCard } from '../components/arc-x/load-card/load-card';
 import { ModelBadge } from '../components/arc-x/model-badge/model-badge';
 import { motionX } from '../components/arc-x/motion/motion';
 import { useStaticMotion } from '../components/arc-x/motion/use-static-motion';
 import { RouteLine } from '../components/arc-x/route-line/route-line';
+import { ServerChips } from '../components/arc-x/server-chip/server-chip';
 import { Badge } from '../components/arc/badge/badge';
 import { Button } from '../components/arc/button/button';
+import {
+  ExpandingButtonGroup,
+  type ExpandingButtonGroupItem,
+} from '../components/arc/expanding-button-group/expanding-button-group';
 import { motionTokens } from '../components/arc/motion-tokens';
 import type { DemoKey } from '../lib/changelog';
+import { CHAT } from '../lib/chat-strings';
+import { codeLabel } from '../lib/code-lang';
+import type { LocalServer } from '../lib/web-address';
+import { WEB } from '../lib/web-strings';
 import { WHATS_NEW } from '../lib/whats-new-strings';
 import { StatusBadge } from '../pages/engine/process-section';
 import styles from './whats-new-demos.module.css';
@@ -261,6 +282,325 @@ function Qwen4Model({ time }: { time: number }): ReactElement {
   );
 }
 
+const INSTANT = { duration: 0 } as const;
+const PRESS_MS = 160;
+/** px the pane's surface travels as it comes in, as the real pane's does. */
+const SLIDE = 24;
+
+function pressedAt(time: number, at: number): boolean {
+  return time >= at && time < at + PRESS_MS;
+}
+
+/** A press: a short scale on the snappy spring. */
+function Press({ down, children }: { down: boolean; children: ReactNode }): ReactElement {
+  const still = useStaticMotion();
+  return (
+    <motion.span
+      className={styles.press}
+      initial={false}
+      animate={{ scale: down ? 0.97 : 1 }}
+      transition={still ? INSTANT : motionTokens.spring.snappy}
+    >
+      {children}
+    </motion.span>
+  );
+}
+
+type PeekKind = 'web' | 'local' | 'preview';
+
+function KindIcon({ kind }: { kind: PeekKind }): ReactElement {
+  const props = { size: 12, strokeWidth: 1.75, 'aria-hidden': true } as const;
+  if (kind === 'local') return <Server {...props} />;
+  if (kind === 'preview') return <AppWindow {...props} />;
+  return <Globe {...props} />;
+}
+
+/**
+ * A small window: the chat column, and Peek beside it with one tab. The pane opens as the real one does: its width on
+ * the glide spring, its surface 24 px in and faded in on the smooth spring. Inert, so nothing in it can be reached.
+ */
+function PeekWindow({
+  open,
+  kind,
+  title,
+  chat,
+  page,
+}: {
+  open: boolean;
+  kind: PeekKind;
+  title: string;
+  chat: ReactNode;
+  page: ReactNode;
+}): ReactElement {
+  const still = useStaticMotion();
+  const reveal = useMotionValue(open ? 1 : 0);
+  const width = useTransform(reveal, (value) => `calc(var(--pane) * ${value})`);
+  useEffect(() => {
+    if (still) {
+      reveal.jump(open ? 1 : 0);
+      return;
+    }
+    const controls = open
+      ? animate(reveal, 1, motionX.spring.glide)
+      : animate(reveal, 0, { duration: motionTokens.duration.standard, ease: motionTokens.ease.standard });
+    return () => controls.stop();
+  }, [open, still, reveal]);
+  const surface = open
+    ? {
+        x: 0,
+        opacity: 1,
+        transition: still
+          ? { duration: motionTokens.duration.fast, ease: motionTokens.ease.enter }
+          : motionTokens.spring.smooth,
+      }
+    : {
+        x: still ? 0 : SLIDE,
+        opacity: 0,
+        transition: { duration: motionTokens.duration.fast, ease: motionTokens.ease.standard },
+      };
+  return (
+    <div className={styles.panel} data-window="" inert>
+      <div className={styles.chat}>
+        <div className={styles.chatBody}>{chat}</div>
+      </div>
+      <motion.div className={styles.pane} style={{ width }}>
+        <motion.div className={styles.paneSurface} initial={false} animate={surface}>
+          <div className={styles.paneTabs}>
+            <span className={styles.paneTab}>
+              <span className={styles.paneTabIcon}>
+                <KindIcon kind={kind} />
+              </span>
+              <span className={styles.paneTabTitle}>{title}</span>
+              {kind === 'local' ? <span className={styles.statusDot} /> : null}
+            </span>
+          </div>
+          <div className={styles.page} data-kind={kind}>
+            {page}
+          </div>
+        </motion.div>
+      </motion.div>
+    </div>
+  );
+}
+
+const LINK_ITEMS: readonly ExpandingButtonGroupItem[] = [
+  { id: 'peek', label: WEB.peek, icon: <PanelRight /> },
+  { id: 'browser', label: WEB.browserFallback, icon: <Compass /> },
+  { id: 'copy', label: WEB.copy, icon: <LinkIcon /> },
+];
+
+/** The link bar, as it rises over a hovered link and fades once a choice is made. */
+const LINK_BAR = {
+  before: { opacity: 0, y: 4, transition: INSTANT },
+  shown: { opacity: 1, y: 0, transition: { duration: motionTokens.duration.fast, ease: motionTokens.ease.enter } },
+  after: {
+    opacity: 0,
+    y: 0,
+    transition: { duration: motionTokens.duration.instant, ease: motionTokens.ease.standard },
+  },
+} as const;
+
+/** A docs link (a GitHub link gets its hover card instead): its link bar shows, Peek is pressed, and the page opens beside the chat. */
+function PeekLinks({ time }: { time: number }): ReactElement {
+  const still = useStaticMotion();
+  const bar = time < 900 ? 'before' : time < 1900 ? 'shown' : 'after';
+  const target = still ? { ...LINK_BAR[bar], y: 0 } : LINK_BAR[bar];
+  return (
+    <PeekWindow
+      open={time >= 1900}
+      kind="web"
+      title={DEMO.docsTab}
+      chat={
+        <>
+          <p className={styles.userBubble}>{DEMO.docsAsk}</p>
+          <p className={styles.chatText}>{DEMO.docsAnswer}</p>
+          <div className={styles.linkLine}>
+            <span className={styles.chatLink}>{DEMO.docsLink}</span>
+            <motion.div className={styles.linkBar} initial={false} animate={target}>
+              <span className={styles.linkHost}>{DEMO.docsHost}</span>
+              <span className={styles.linkRule} aria-hidden="true" />
+              <motion.div
+                className={styles.linkPress}
+                initial={false}
+                animate={{ '--press': pressedAt(time, 1700) ? 0.97 : 1 }}
+                transition={still ? INSTANT : motionTokens.spring.snappy}
+              >
+                <ExpandingButtonGroup
+                  className={styles.linkGroup}
+                  label={WEB.linkActions}
+                  size="sm"
+                  items={LINK_ITEMS}
+                  defaultExpanded="peek"
+                />
+              </motion.div>
+            </motion.div>
+          </div>
+        </>
+      }
+      page={
+        <div className={styles.prPage} aria-hidden="true">
+          <span className={styles.skelTitle} />
+          <span className={styles.skelLine} />
+          <span className={styles.skelLine} data-width="long" />
+          <span className={styles.skelLine} />
+          <span className={styles.skelLine} data-width="short" />
+        </div>
+      }
+    />
+  );
+}
+
+const DEV_SERVERS: readonly LocalServer[] = [{ url: 'http://localhost:5173/', label: 'localhost:5173' }];
+
+/** The dev server's chip opens its page; a prompt sent beside it turns the hero green on the next hot update. */
+function PeekDevServer({ time }: { time: number }): ReactElement {
+  const still = useStaticMotion();
+  const ask = DEMO.heroAsk;
+  const typing = time >= 2400 && time < 3600;
+  const typed = typing ? ask.slice(0, Math.min(ask.length, Math.ceil(((time - 2400) / 800) * ask.length))) : '';
+  const sent = time >= 3600;
+  const green = time >= 4200;
+  const toast = time >= 4200 && time < 5600;
+  const rise = still ? 0 : motionX.reveal.rise;
+  const fade = still ? INSTANT : { duration: motionTokens.duration.standard, ease: motionTokens.ease.enter };
+  return (
+    <PeekWindow
+      open={time >= 1200}
+      kind="local"
+      title="localhost:5173"
+      chat={
+        <>
+          <p className={styles.chatText}>{DEMO.serverUp}</p>
+          <div className={styles.toolRow}>
+            <span className={styles.toolText}>
+              <span className={styles.toolName}>{DEMO.ran}</span> vp dev
+            </span>
+            <Press down={pressedAt(time, 1000)}>
+              <ServerChips servers={DEV_SERVERS} />
+            </Press>
+          </div>
+          <motion.p
+            className={styles.userBubble}
+            initial={false}
+            animate={sent ? { opacity: 1, y: 0 } : { opacity: 0, y: rise }}
+            transition={fade}
+          >
+            {ask}
+          </motion.p>
+          <div className={styles.composer}>
+            <span className={styles.composerText} data-empty={typed === '' || undefined}>
+              {typed === '' ? CHAT.placeholderReply : typed}
+              {typing ? <span className={styles.caret} /> : null}
+            </span>
+            <Press down={pressedAt(time, 3440)}>
+              <span className={styles.send} data-dim={typed === '' || undefined}>
+                <ArrowUp size={12} strokeWidth={2} aria-hidden="true" />
+              </span>
+            </Press>
+          </div>
+        </>
+      }
+      page={
+        <div className={styles.site} aria-hidden="true">
+          <div className={styles.siteNav}>
+            <span className={styles.siteLogo} />
+            <span className={styles.siteLinks}>
+              <span />
+              <span />
+              <span />
+            </span>
+          </div>
+          <div className={styles.hero}>
+            <HeroLayer />
+            <motion.div
+              className={styles.heroFade}
+              initial={false}
+              animate={{ opacity: green ? 1 : 0 }}
+              transition={
+                still ? INSTANT : { duration: motionTokens.duration.considered, ease: motionTokens.ease.standard }
+              }
+            >
+              <HeroLayer green />
+            </motion.div>
+          </div>
+          <div className={styles.siteCards}>
+            <span />
+            <span />
+          </div>
+          <motion.span
+            className={styles.toast}
+            initial={false}
+            animate={toast ? { opacity: 1, y: 0 } : { opacity: 0, y: rise }}
+            transition={fade}
+          >
+            <span className={styles.statusDot} />
+            {DEMO.hotUpdated}
+          </motion.span>
+        </div>
+      }
+    />
+  );
+}
+
+function HeroLayer({ green = false }: { green?: boolean }): ReactElement {
+  return (
+    <div className={styles.heroLayer} data-tone={green ? 'green' : undefined}>
+      <span className={styles.heroHead} />
+      <span className={styles.heroSub} />
+      <span className={styles.heroButton} />
+    </div>
+  );
+}
+
+/** Its first two lines sit beside the corner's buttons, so they stay short enough to fit there whole. */
+const GAME_CODE = ['<html>', '<body>', '<canvas></canvas>', '<script>', '  hop(); hop();', '</script>'].join('\n');
+
+/** The square's lift, px: two hops on a parabola, the second at its top on the poster frame. */
+function hopLift(time: number): number {
+  const length = 600;
+  const height = 26;
+  for (const start of [2100, 3100]) {
+    const p = (time - start) / length;
+    if (p > 0 && p < 1) return 4 * height * p * (1 - p);
+  }
+  return 0;
+}
+
+/** An html block's Preview runs the page in a Peek tab: a small game whose square hops. */
+function CodePreview({ time }: { time: number }): ReactElement {
+  return (
+    <PeekWindow
+      open={time >= 1400}
+      kind="preview"
+      title={DEMO.gameTitle}
+      chat={
+        <>
+          <p className={styles.chatText}>{DEMO.gameAnswer}</p>
+          <CodePanel
+            code={GAME_CODE}
+            label={codeLabel('html')}
+            language="html"
+            wrap
+            actions={
+              <Press down={pressedAt(time, 1200)}>
+                <Button tabIndex={-1} variant="ghost" size="sm">
+                  <AppWindow size={16} strokeWidth={1.75} aria-hidden="true" />
+                  {WEB.preview.button}
+                </Button>
+              </Press>
+            }
+          />
+        </>
+      }
+      page={
+        <div className={styles.sky} aria-hidden="true">
+          <span className={styles.square} style={{ translate: `0 ${-hopLift(time)}px` }} />
+        </div>
+      }
+    />
+  );
+}
+
 /** A highlight with no demo: one icon on the stage. */
 export function IconTile(): ReactElement {
   return (
@@ -285,6 +625,12 @@ export function demoFor(key: DemoKey | undefined): ReactNode | ((time: number) =
       return (time: number) => <GmailRoute time={time} />;
     case 'qwen4-model':
       return (time: number) => <Qwen4Model time={time} />;
+    case 'peek-links':
+      return (time: number) => <PeekLinks time={time} />;
+    case 'peek-dev-server':
+      return (time: number) => <PeekDevServer time={time} />;
+    case 'code-preview':
+      return (time: number) => <CodePreview time={time} />;
     case undefined:
       return <IconTile />;
   }
@@ -305,6 +651,12 @@ export function posterFor(key: DemoKey | undefined): number | undefined {
       return 3800;
     case 'qwen4-model':
       return 4000;
+    case 'peek-links':
+      return 3600;
+    case 'peek-dev-server':
+      return 4600;
+    case 'code-preview':
+      return 3400;
     case undefined:
       return undefined;
   }

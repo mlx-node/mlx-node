@@ -109,6 +109,7 @@ import { commandLanguage, outputLanguage } from '../lib/run-code';
 import { countWords, runCounts, type RunsAt, runsAt, startedPdfs } from '../lib/run-view';
 import { wakeTitle } from '../lib/sessions';
 import type { TranscriptEntry, TurnMetric } from '../lib/types';
+import { findLocalServers } from '../lib/web-address';
 import type { WebResult } from '../lib/web-result-text';
 import {
   conversationHosts,
@@ -128,6 +129,7 @@ import {
   type Refusal,
   type WebCall,
 } from '../lib/web-tools';
+import { LINK_ACTIONS, webViewAvailable } from '../lib/web-view';
 import { visibleText, type WorkCall, workCallOf, type WorkflowForm, workflowFormOf } from '../lib/work-tools';
 import { useScrollRoot } from '../shell/scroll-root';
 import { TaskEvents } from './arc-x/activity-rail/task-events';
@@ -153,6 +155,7 @@ import { PictureScope, PictureStrip, picturesDetail } from './arc-x/picture-stri
 import { Placeholder } from './arc-x/placeholder/placeholder';
 import { PlanList } from './arc-x/plan-list/plan-list';
 import { ReasoningBlock } from './arc-x/reasoning-block/reasoning-block';
+import { ServerChips } from './arc-x/server-chip/server-chip';
 import { SourceList, type SourceItem } from './arc-x/source-list/source-list';
 import { Meter } from './arc-x/split-bar/split-bar';
 import { ToolCall, ToolCallField, ToolCallGroup, type ToolStatus } from './arc-x/tool-call/tool-call';
@@ -636,7 +639,14 @@ function WebBody({ result, raw }: { result: WebResult | null; raw: string | unde
               url === null ? (
                 result.url
               ) : (
-                <a className="link" href={url.href} title={result.url} target="_blank" rel="noreferrer">
+                <a
+                  {...LINK_ACTIONS}
+                  className="link"
+                  href={url.href}
+                  title={result.url}
+                  target="_blank"
+                  rel="noreferrer"
+                >
                   {result.url}
                 </a>
               ),
@@ -1032,6 +1042,10 @@ function WorkRow(props: {
           ? failed
           : done;
   const output = blocked === undefined && entry.output !== undefined && entry.output !== '' ? entry.output : null;
+  const servers = useMemo(
+    () => (call.kind === 'run' && output !== null && webViewAvailable() ? findLocalServers(output) : []),
+    [call.kind, output],
+  );
   const parts: ReactNode[] = [];
   const field = (key: string, label: string, code: string, maxLines?: number, language?: CodeLang): ReactNode => (
     <ToolCallField key={key} label={label}>
@@ -1089,6 +1103,7 @@ function WorkRow(props: {
       durationMs={status === 'running' || status === 'pending' ? null : durationOf(entry)}
       ts={entry.ts}
       body={parts.length > 0 ? <div className="grid min-w-0 gap-2">{parts}</div> : undefined}
+      aside={servers.length > 0 ? <ServerChips servers={servers} /> : undefined}
       truncated={entry.truncated}
       defaultOpen={false}
       openNow={props.asking}

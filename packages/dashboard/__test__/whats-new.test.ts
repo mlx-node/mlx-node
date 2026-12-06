@@ -218,6 +218,9 @@ const DEMOS: readonly DemoKey[] = [
   'web-search-duckduckgo',
   'gmail-route',
   'qwen4-model',
+  'peek-links',
+  'peek-dev-server',
+  'code-preview',
 ];
 
 function isDay(text: string): boolean {

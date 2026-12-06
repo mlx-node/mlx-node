@@ -14,7 +14,10 @@ export type DemoKey =
   | 'recommended-model'
   | 'web-search-duckduckgo'
   | 'gmail-route'
-  | 'qwen4-model';
+  | 'qwen4-model'
+  | 'peek-links'
+  | 'peek-dev-server'
+  | 'code-preview';
 
 export interface ChangelogHighlight {
   title: string;
@@ -41,6 +44,49 @@ export interface ChangelogEntry {
 export const CHANGE_TYPE_LABEL: Record<ChangeType, string> = { new: 'New', improved: 'Improved', fixed: 'Fixed' };
 
 export const CHANGELOG: readonly ChangelogEntry[] = [
+  {
+    version: '0.0.31',
+    date: null,
+    highlights: [
+      {
+        title: 'Pages open beside the chat',
+        text: 'Links, pull requests and code previews open in Peek, a side pane with tabs. You can keep chatting while the page stays in view.',
+        demo: 'peek-links',
+      },
+      {
+        title: 'Your dev server, live in Peek',
+        text: 'When the agent starts a dev server, click its localhost chip to open the page beside the chat. Ask for a change and watch the page update.',
+        demo: 'peek-dev-server',
+      },
+      {
+        title: 'Preview HTML from a code block',
+        text: 'Finished HTML and SVG code blocks get a Preview button. The page runs in its own sandbox, with no access to the app or your sign-ins.',
+        demo: 'code-preview',
+      },
+    ],
+    changes: [
+      {
+        type: 'new',
+        text: 'Hover a link to peek at it, open it in your browser or copy it. Settings › Appearance › Links sets what a plain click does; Shift-click always peeks, and Cmd-click (Ctrl-click on Windows and Linux) always opens your browser.',
+        pr: 502,
+      },
+      {
+        type: 'new',
+        text: 'Peek keeps up to 6 tabs, and each page stays alive while you read another. Option-Cmd-B (Ctrl+Alt+B on Windows and Linux) shows or hides the pane, and you can drag its edge to resize it.',
+        pr: 502,
+      },
+      {
+        type: 'new',
+        text: 'Type an address such as localhost:3000 in Peek to open a server on this computer. Server and preview tabs have developer tools.',
+        pr: 502,
+      },
+      {
+        type: 'improved',
+        text: 'Web pages, local servers and previews each run in their own session, which refuses permissions and downloads. Links that leave a page open in your browser.',
+        pr: 502,
+      },
+    ],
+  },
   {
     version: '0.0.30',
     date: '2026-12-06',

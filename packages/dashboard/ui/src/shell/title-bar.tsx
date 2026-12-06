@@ -1,11 +1,16 @@
-import { PanelLeft, Search } from 'lucide-react';
+import { PanelLeft, PanelRight, Search } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import type { ReactElement } from 'react';
 
 import { IconButton } from '../components/arc-x/icon-button/icon-button';
+import { useStaticMotion } from '../components/arc-x/motion/use-static-motion';
 import { Breadcrumb, type BreadcrumbItem } from '../components/arc/breadcrumb/breadcrumb';
+import { motionTokens } from '../components/arc/motion-tokens';
 import { titleWhileCut } from '../lib/hover-title';
 import { truncateMiddle } from '../lib/labels';
-import { hasInsetTrafficLights } from '../lib/platform';
+import { hasInsetTrafficLights, isMacPlatform } from '../lib/platform';
+import { paneToggleTooltip, WEB } from '../lib/web-strings';
+import { togglePane, useWebPaneHasTabs, useWebPaneShown } from '../lib/web-view';
 import styles from './app-shell.module.css';
 import type { Crumb } from './crumbs';
 
@@ -31,7 +36,37 @@ export function breadcrumbItems(crumbs: readonly Crumb[]): BreadcrumbItem[] {
   });
 }
 
-/** Full-width 40 px bar: optional macOS traffic-light gap, sidebar toggle, breadcrumb, search. */
+/** Peek's show and hide, at the bar's far right while the pane has tabs. */
+function PaneToggle(): ReactElement {
+  const hasTabs = useWebPaneHasTabs();
+  const shown = useWebPaneShown();
+  const still = useStaticMotion();
+  const fade = { duration: motionTokens.duration.fast, ease: motionTokens.ease.standard };
+  return (
+    <AnimatePresence initial={false}>
+      {hasTabs ? (
+        <motion.span
+          key="pane"
+          className={styles.paneToggle}
+          initial={still ? { opacity: 0 } : { opacity: 0, scale: 0.9 }}
+          animate={{ opacity: 1, scale: 1, transition: still ? fade : motionTokens.spring.snappy }}
+          exit={still ? { opacity: 0, transition: fade } : { opacity: 0, scale: 0.9, transition: fade }}
+        >
+          <IconButton
+            className={styles.noDrag}
+            label={WEB.pane.region}
+            tooltip={paneToggleTooltip(isMacPlatform())}
+            aria-pressed={shown}
+            icon={<PanelRight size={16} strokeWidth={1.75} aria-hidden />}
+            onClick={togglePane}
+          />
+        </motion.span>
+      ) : null}
+    </AnimatePresence>
+  );
+}
+
+/** Full-width 40 px bar: optional macOS traffic-light gap, sidebar toggle, breadcrumb, search, Peek's toggle. */
 export function TitleBar({
   crumbs,
   narrow,
@@ -78,6 +113,7 @@ export function TitleBar({
           </span>
         </button>
       )}
+      <PaneToggle />
     </header>
   );
 }

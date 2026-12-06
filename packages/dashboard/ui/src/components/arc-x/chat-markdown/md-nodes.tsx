@@ -20,10 +20,14 @@ import { codeLabel, codeLanguage } from '../../../lib/code-lang';
 import { githubRef } from '../../../lib/github-ref';
 import { citeNumber, linkView, type LinkRule, type LinkView } from '../../../lib/link-rule';
 import { nodeWords } from '../../../lib/markstream-config';
+import { previewKind } from '../../../lib/preview';
+import { hasNonWhitespace } from '../../../lib/text-scan';
+import { LINK_ACTIONS, webViewAvailable } from '../../../lib/web-view';
 import { CodePanel } from '../code-panel/code-panel';
 import { GithubLink, isShortRef, ShortRef } from '../github-link/github-link';
 import { CitationChip } from '../source-list/source-list';
 import styles from './chat-markdown.module.css';
+import { PreviewButton } from './preview-button';
 
 /** What one ChatMarkdown decides for its nodes; markstream's registry is global, so it reaches them by context. */
 export interface ChatMd {
@@ -67,13 +71,20 @@ function Code(props: NodeProps): ReactNode {
   if (node.loading === true && code === '') return null;
   // A diff fence shows its +/- text. Any other fence names its language in its info text, which is model text.
   const language = node.diff === true ? 'diff' : codeLanguage(node.language);
+  const shown = code.endsWith('\n') ? code.slice(0, -1) : code;
+  // Only a closed fence runs: a page still arriving would load half a script. Only the desktop app has the drawer.
+  const preview =
+    node.diff === true || node.loading === true || !hasNonWhitespace(shown) || !webViewAvailable()
+      ? null
+      : previewKind(node.language);
   return (
     <div className={styles.block}>
       <CodePanel
-        code={code.endsWith('\n') ? code.slice(0, -1) : code}
+        code={shown}
         label={codeLabel(language)}
         language={language}
         wrap
+        actions={preview === null ? undefined : <PreviewButton kind={preview} code={shown} />}
       />
     </div>
   );
@@ -135,7 +146,7 @@ function LinkOut({ view, words }: { view: LinkView; words: ReactNode }): ReactEl
   }
   return (
     <span>
-      <a className={styles.link} href={view.href} title={view.title} target="_blank" rel="noreferrer">
+      <a {...LINK_ACTIONS} className={styles.link} href={view.href} title={view.title} target="_blank" rel="noreferrer">
         {words}
       </a>
       {host}
