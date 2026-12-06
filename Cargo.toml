@@ -106,6 +106,9 @@ codegen-units = 1
 # hot tests. Debug assertions and overflow checks stay on (inherited from `dev`).
 [profile.test]
 opt-level = 1
+# Above opt-level 0 rustc defaults to local ThinLTO, which reruns over all of
+# mlx-core on every incremental rebuild of a test binary.
+lto = "off"
 
 [profile.test.package."*"]
 opt-level = 2
