@@ -2074,6 +2074,115 @@ describe('export routes', () => {
     expect(setup.engine.runtime.sched).toEqual([]);
   });
 
+  it('caps known-model runtime_sched at a subsequent reload within the settle window', async () => {
+    const rt = start(false);
+    const livePid = process.pid;
+    const procStartedAt = T0 - 60_000;
+
+    write(
+      join(base, 'traces', '2027-01-15-1.jsonl'),
+      `${JSON.stringify({
+        v: 2,
+        traceId: 't-before-next-reload',
+        ts: T0 + 20,
+        pid: livePid,
+        model: 'Model-Swap',
+        modelId: 'Model-Swap',
+        outcome: 'ok',
+        durationMs: 20,
+        clientSession: WORK_ID,
+        clientCall: 'turn',
+        clientTurn: 0,
+      })}\n`,
+    );
+
+    write(
+      join(base, 'runtime', `2027-01-15-${livePid}.jsonl`),
+      [
+        JSON.stringify({ v: 1, k: 'proc', ts: procStartedAt, pid: livePid, startedAt: procStartedAt, host: 'desktop' }),
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 - 5_000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Model-Swap',
+          capability: 'chat',
+          ms: 800,
+          ok: true,
+        }),
+        // Original load's settle snapshot: must be selected.
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 500,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Model-Swap',
+          blockCapacity: 1024,
+          allocatedBlocks: 12,
+          completed: 7,
+          memoryCapacityBytes: 2_000_000_000,
+        }),
+        // Same model reloads 5 seconds after the final trace (within the 10s settle slack).
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 + 5_000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Model-Swap',
+          capability: 'chat',
+          ms: 900,
+          ok: true,
+        }),
+        // Post-reload snapshot with reset counters / different pool sizing: must be excluded.
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 5_500,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'Model-Swap',
+          blockCapacity: 2048,
+          allocatedBlocks: 0,
+          completed: 0,
+          memoryCapacityBytes: 4_000_000_000,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const body = await scan(rt);
+    const result = await save(rt, { snapshot: body.snapshot, contents: ['setup'], keep: [], extra: [], check: null });
+    if (!result.ok) throw new Error(result.code);
+    const setup = JSON.parse(zipOf(result.body.path).get('setup.json')!.toString('utf8')) as {
+      engine: {
+        runtime: {
+          loads: Array<{ ts: number; model: string }>;
+          sched: Array<{
+            ts: number;
+            model: string;
+            blockCapacity: number;
+            allocatedBlocks: number;
+            completed: number;
+          }>;
+        };
+      };
+    };
+    expect(setup.engine.runtime.loads.map((l) => ({ ts: l.ts, model: l.model }))).toEqual([
+      { ts: T0 - 5_000, model: 'Model-Swap' },
+    ]);
+    expect(
+      setup.engine.runtime.sched.map((s) => ({
+        ts: s.ts,
+        model: s.model,
+        blockCapacity: s.blockCapacity,
+        allocatedBlocks: s.allocatedBlocks,
+        completed: s.completed,
+      })),
+    ).toEqual([{ ts: T0 + 500, model: 'Model-Swap', blockCapacity: 1024, allocatedBlocks: 12, completed: 7 }]);
+  });
+
   it('model check: 409 with no model loaded, its text route never answers a page, an unknown check is 404', async () => {
     const rt = start(false);
     const body = await scan(rt);

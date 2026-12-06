@@ -582,6 +582,15 @@ export function engineRuntime(dash: DashboardDb, sessionIds: readonly string[]):
          LIMIT ${String(RUNTIME_LOADS_MAX)}`,
       )
     : null;
+  const loadNextByModelStmt = hasTraces
+    ? sqlite.prepare(
+        `SELECT ts
+         FROM runtime_loads
+         WHERE proc_key = ? AND model = ? AND ok = 1 AND ts > ? AND ts <= ?
+         ORDER BY ts ASC, id ASC
+         LIMIT 1`,
+      )
+    : null;
   const loadBoundedStmt = hasTraces
     ? sqlite.prepare(
         `SELECT ${LOAD_COLUMNS}
@@ -662,12 +671,15 @@ export function engineRuntime(dash: DashboardDb, sessionIds: readonly string[]):
           for (const row of windowLoads) pushLoad(row);
           const latestLoadRow = windowLoads[0] ?? prevLoad;
           const schedMinTs = latestLoadRow !== undefined ? (rowNum(latestLoadRow.ts) ?? 0) : 0;
-          const schedRow = schedByModelStmt!.get(
-            proc.procKey,
-            model,
-            schedMinTs,
-            schedCutoffOf(span.maxTs, proc.exitTs),
-          ) as Record<string, unknown> | undefined;
+          const baseCutoff = schedCutoffOf(span.maxTs, proc.exitTs);
+          const nextLoadRow = loadNextByModelStmt!.get(proc.procKey, model, span.maxTs, baseCutoff) as
+            | Record<string, unknown>
+            | undefined;
+          const nextLoadTs = nextLoadRow !== undefined ? rowNum(nextLoadRow.ts) : null;
+          const schedMaxTs = nextLoadTs !== null ? Math.min(baseCutoff, nextLoadTs - 1) : baseCutoff;
+          const schedRow = schedByModelStmt!.get(proc.procKey, model, schedMinTs, schedMaxTs) as
+            | Record<string, unknown>
+            | undefined;
           if (schedRow !== undefined) allSched.push(mapRuntimeSched(schedRow));
         }
       } else {
