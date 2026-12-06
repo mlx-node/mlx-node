@@ -27,6 +27,7 @@ import {
   WINDOWS_ADDON,
   WINDOWS_APP_RUNTIME_DIRS,
   WINDOWS_APP_RUNTIME_FILES,
+  WINDOWS_NVRTC_RUNTIME_HEADERS,
   WINDOWS_RUNTIME_DLLS,
 } from '../scripts/windows-payload.js';
 
@@ -203,7 +204,7 @@ describe('MSIX entry verification', () => {
     'app/resources/app/package.json',
     ...WINDOWS_APP_RUNTIME_FILES.map((file) => `app/resources/app/${file}`),
     ...pdfjsSampleFiles.map((file) => `app/resources/app/${file}`),
-    'app/resources/native/include/cuda_runtime.h',
+    ...WINDOWS_NVRTC_RUNTIME_HEADERS.map((header) => `app/resources/native/include/${header}`),
     'app/resources/www/index.html',
     ...runtimeFiles.map((file) => `app/resources/native/${file}`),
   ];
@@ -484,7 +485,9 @@ describe.runIf(hasWindowsSdkTools())('MSIX end-to-end packaging with Windows SDK
     for (const file of pdfjsSampleFiles) {
       writeFixture(`Portato-win32-arm64/resources/app/${file}`, file);
     }
-    writeFixture('Portato-win32-arm64/resources/native/include/cuda_runtime.h', '// header');
+    for (const header of WINDOWS_NVRTC_RUNTIME_HEADERS) {
+      writeFixture(`Portato-win32-arm64/resources/native/include/${header}`, '// header');
+    }
     writeFixture('Portato-win32-arm64/resources/www/index.html', '<!doctype html>');
     for (const file of runtimeFiles) {
       writeFixture(`Portato-win32-arm64/resources/native/${file}`, file);
@@ -540,7 +543,9 @@ describe.runIf(hasWindowsSdkTools())('MSIX end-to-end packaging with Windows SDK
     for (const file of pdfjsSampleFiles) {
       writeFixture(`Portato-win32-arm64/resources/app/${file}`, file);
     }
-    writeFixture('Portato-win32-arm64/resources/native/include/cuda_runtime.h', '// header');
+    for (const header of WINDOWS_NVRTC_RUNTIME_HEADERS) {
+      writeFixture(`Portato-win32-arm64/resources/native/include/${header}`, '// header');
+    }
     writeFixture('Portato-win32-arm64/resources/www/index.html', '<!doctype html>');
     for (const file of runtimeFiles) {
       writeFixture(`Portato-win32-arm64/resources/native/${file}`, file);

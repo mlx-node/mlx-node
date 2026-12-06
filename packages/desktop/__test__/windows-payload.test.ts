@@ -6,12 +6,15 @@ import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
 import { PayloadError } from '../scripts/payload.js';
 import {
+  assertNvrtcBundledHeaders,
   assertWindowsAppRuntimeAssets,
+  parseNvrtcBuiltinsVersion,
   readPackagedWindowsApp,
   selectWindowsRuntimeFiles,
   WINDOWS_ADDON,
   WINDOWS_APP_RUNTIME_DIRS,
   WINDOWS_APP_RUNTIME_FILES,
+  WINDOWS_NVRTC_RUNTIME_HEADERS,
   WINDOWS_RUNTIME_DLLS,
 } from '../scripts/windows-payload.js';
 
@@ -54,7 +57,9 @@ describe('packaged Windows app', () => {
     write('resources/app/package.json', JSON.stringify({ version: '0.0.21' }));
     for (const relPath of pdfjsSampleFiles) write(`resources/app/${relPath}`, relPath);
     for (const name of runtimeNames) write(`resources/native/${name}`, name);
-    write('resources/native/include/cuda_runtime.h');
+    // The real nvrtc64_130_0.dll names the builtins DLL it loads.
+    write('resources/native/nvrtc64_130_0.dll', 'MZ nvrtc-builtins64_134.dll\0 nvrtcInstallBundledHeaders\0');
+    for (const header of WINDOWS_NVRTC_RUNTIME_HEADERS) write(`resources/native/include/${header}`);
     write('resources/native/include/cccl/cuda/__cccl_config');
     write('resources/native/include/cute/config.hpp');
     write('resources/native/include/cutlass/version.h');
@@ -80,6 +85,22 @@ describe('packaged Windows app', () => {
     write('Portato.exe');
     rmSync(join(app, 'resources/native/cudnn_ops64_9.dll'));
     expect(() => readPackagedWindowsApp(app)).toThrow(/cudnn_ops64_9\.dll/);
+  });
+
+  it('ships only MLX header trees and the two CUDA runtime headers, so no toolkit header shadows NVRTC', () => {
+    write('resources/native/include/cuda_fp16.h');
+    expect(() => readPackagedWindowsApp(app)).toThrow(/unexpected entries: cuda_fp16\.h/);
+    rmSync(join(app, 'resources/native/include/cuda_fp16.h'));
+
+    rmSync(join(app, 'resources/native/include/cuda_runtime_api.h'));
+    expect(() => readPackagedWindowsApp(app)).toThrow(/cuda_runtime_api\.h/);
+  });
+
+  it('rejects an NVRTC that cannot install bundled CUDA headers', () => {
+    rmSync(join(app, 'resources/native/nvrtc-builtins64_134.dll'));
+    write('resources/native/nvrtc-builtins64_132.dll', 'nvrtc-builtins64_132.dll');
+    write('resources/native/nvrtc64_130_0.dll', 'nvrtc-builtins64_132.dll\0');
+    expect(() => readPackagedWindowsApp(app)).toThrow(/not NVRTC 13\.3 or newer/);
   });
 
   // The manifest has its own checks in readPackagedWindowsApp (present, string version).
@@ -111,4 +132,44 @@ describe('packaged Windows app', () => {
       expect(() => readPackagedWindowsApp(app)).toThrow(relDir);
     },
   );
+});
+
+describe('NVRTC bundled headers', () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'mlx-windows-nvrtc-'));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it('reads the NVRTC version from the builtins DLL name', () => {
+    expect(parseNvrtcBuiltinsVersion('nvrtc-builtins64_134.dll')).toEqual({ major: 13, minor: 4 });
+    expect(parseNvrtcBuiltinsVersion('NVRTC-BUILTINS64_130.DLL')).toEqual({ major: 13, minor: 0 });
+    expect(parseNvrtcBuiltinsVersion('nvrtc-builtins64_1310.dll')).toEqual({ major: 13, minor: 10 });
+    expect(parseNvrtcBuiltinsVersion('nvrtc-builtins64_92.dll')).toBeNull();
+    expect(parseNvrtcBuiltinsVersion('nvrtc-builtins64_13x.dll')).toBeNull();
+    expect(parseNvrtcBuiltinsVersion('nvrtc64_130_0.dll')).toBeNull();
+  });
+
+  it('accepts NVRTC 13.3 and newer whose nvrtc64 loads the shipped builtins', () => {
+    for (const name of ['nvrtc-builtins64_133.dll', 'nvrtc-builtins64_134.dll', 'nvrtc-builtins64_140.dll']) {
+      writeFileSync(join(dir, 'nvrtc64_130_0.dll'), `MZ ${name}\0 nvrtcInstallBundledHeaders\0`);
+      expect(() => assertNvrtcBundledHeaders(dir, ['nvrtc64_130_0.dll', name])).not.toThrow();
+    }
+  });
+
+  it('rejects an older NVRTC, a mismatched pair, a missing install export, and zero or two builtins DLLs', () => {
+    writeFileSync(join(dir, 'nvrtc64_130_0.dll'), 'MZ nvrtc-builtins64_134.dll\0');
+    expect(() => assertNvrtcBundledHeaders(dir, ['nvrtc-builtins64_134.dll'])).toThrow(/nvrtcInstallBundledHeaders/);
+
+    writeFileSync(join(dir, 'nvrtc64_130_0.dll'), 'MZ nvrtc-builtins64_132.dll\0');
+    expect(() => assertNvrtcBundledHeaders(dir, ['nvrtc-builtins64_132.dll'])).toThrow(PayloadError);
+    expect(() => assertNvrtcBundledHeaders(dir, ['nvrtc-builtins64_132.dll'])).toThrow(/13\.3 or newer/);
+
+    expect(() => assertNvrtcBundledHeaders(dir, ['nvrtc-builtins64_134.dll'])).toThrow(/different NVRTC versions/);
+
+    expect(() => assertNvrtcBundledHeaders(dir, [])).toThrow(/found 0/);
+    expect(() => assertNvrtcBundledHeaders(dir, ['nvrtc-builtins64_133.dll', 'nvrtc-builtins64_134.dll'])).toThrow(
+      /found 2/,
+    );
+  });
 });

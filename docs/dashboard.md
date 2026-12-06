@@ -3310,6 +3310,7 @@ All state lives on disk; SQLite is only an index.
 | Local models                                   | `--models-dir` → `MLX_MODELS_DIR` → `modelsDir` in `~/.mlx-node/config.json` → `~/.mlx-node/models` | downloads, `mlx convert`        | —                                          |
 | Cold tier (paged prefix blocks)                | `~/.cache/mlx-node/paged/v1/` (`MLX_COLD_CACHE_DIR` override)                                       | inference process               | quota, LRU                                 |
 | Stored states (Qwen3.5, Flash Next, Hy4-flash) | `~/.cache/mlx-node/prefix-cache/<namespace>/` (`--cache-dir` override)                              | inference process               | 14 days unused, root limit                 |
+| NVRTC CUDA headers (Windows app)               | `~/.cache/mlx-node/nvrtc-headers/<version>-<files>-<bytes>/` (`MLX_NVRTC_HEADERS_DIR`)              | INFERENCE and the `mlx` command | kept across upgrades and uninstall         |
 | `mlx agent` sessions                           | `<agentHome>/sessions/<encoded cwd>/<id>/` (`agentHome` = `MLX_AGENT_HOME` or `~/.mlx-agent`)       | `mlx agent`                     | —                                          |
 
 Chat and Work add, under `~/.mlx-node/chat` (0700):

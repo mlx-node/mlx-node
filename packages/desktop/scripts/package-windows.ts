@@ -6,8 +6,10 @@
  *   yarn workspace @mlx-node/desktop package:windows --app-version 0.0.25 --skip-msix
  *
  * The installer installs Portato.exe, the bundled app, the native addon,
- * every CUDA/cuDNN/OpenBLAS runtime DLL, and the NVRTC headers to
- * `%LOCALAPPDATA%\Programs\Portato`.
+ * every CUDA/cuDNN/OpenBLAS runtime DLL, and MLX's NVRTC header trees (plus
+ * `cuda_runtime.h` and `cuda_runtime_api.h`) to `%LOCALAPPDATA%\Programs\Portato`.
+ * The other CUDA headers are NVRTC's bundled ones, which the addon installs
+ * per user under `~\.cache\mlx-node\nvrtc-headers`.
  *
  * Authenticode signing happens between two phases so every app PE binary AND
  * `Uninstall.exe` are signed before the final setup `.exe` is compiled (and the
@@ -42,7 +44,13 @@ import { describeStage, stageApp } from './stage-app.js';
 import { verifyPackagedNativeRuntime } from './verify-cli.js';
 import { buildWindowsMsix, type BuildWindowsMsixResult, verifyWindowsMsix } from './windows-msix.js';
 import { buildWindowsInstaller, buildWindowsUninstaller, WINDOWS_EXECUTABLE_NAME } from './windows-nsis.js';
-import { assertWindowsAppRuntimeAssets, readPackagedWindowsApp, resolveWindowsPayload } from './windows-payload.js';
+import {
+  assertWindowsAppRuntimeAssets,
+  readPackagedWindowsApp,
+  resolveWindowsPayload,
+  WINDOWS_NVRTC_HEADER_TREES,
+  WINDOWS_NVRTC_RUNTIME_HEADERS,
+} from './windows-payload.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP_DIR = resolve(HERE, '..');
@@ -166,11 +174,13 @@ async function packageApp(appVersion: string, iconPath: string): Promise<string>
     cpSync(join(payload.nativeDir, file), join(stagedNative, file));
   }
 
-  // NVRTC looks for both the MLX/CCCL/CUTLASS tree and the CUDA toolkit headers.
-  // Overlay the MLX copies after the toolkit so its pinned CCCL version wins.
-  cpSync(payload.cudaIncludeDir, join(stagedNative, 'include'), { recursive: true });
-  for (const name of ['cccl', 'cute', 'cutlass']) {
+  // MLX's own header trees plus the two toolkit headers NVRTC's bundle lacks. The other CUDA headers are NVRTC's
+  // bundled ones, which the addon installs per user (MLX_NVRTC_HEADERS_DIR).
+  for (const name of WINDOWS_NVRTC_HEADER_TREES) {
     cpSync(join(payload.nativeDir, 'include', name), join(stagedNative, 'include', name), { recursive: true });
+  }
+  for (const header of WINDOWS_NVRTC_RUNTIME_HEADERS) {
+    cpSync(join(payload.cudaIncludeDir, header), join(stagedNative, 'include', header));
   }
 
   const staged = await stageApp({ repoRoot: REPO_ROOT, stageDir: STAGE_APP, autoUpdates: false, platform: 'win32' });

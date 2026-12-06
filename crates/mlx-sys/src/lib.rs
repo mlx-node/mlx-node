@@ -1300,6 +1300,20 @@ unsafe extern "C-unwind" {
 
 }
 
+#[cfg(windows)]
+unsafe extern "C" {
+    /// Installs NVRTC's bundled CUDA headers under `root` (UTF-16, `root_len`
+    /// units) and sets `CUDA_HOME` for MLX's JIT
+    /// (`cuda/mlx_nvrtc_headers_cuda.cpp`). False with the reason in
+    /// `error_out` (NUL-terminated UTF-8, truncated to `error_capacity`).
+    pub fn mlx_nvrtc_install_bundled_headers(
+        root: *const u16,
+        root_len: usize,
+        error_out: *mut std::ffi::c_char,
+        error_capacity: usize,
+    ) -> bool;
+}
+
 // ============================================================================
 // Metal Buffer Extraction FFI
 // ============================================================================

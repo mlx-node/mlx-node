@@ -71,9 +71,8 @@ function parseDesktopCliProbe(env: NodeJS.ProcessEnv, platform: NodeJS.Platform)
   }
   childEnv.ELECTRON_RUN_AS_NODE = '1';
   if (platform === 'win32' && typeof parsed.nativeRuntimeDir === 'string' && isAbsolute(parsed.nativeRuntimeDir)) {
-    childEnv.CUDA_HOME = parsed.nativeRuntimeDir;
-    childEnv.CUDA_PATH = parsed.nativeRuntimeDir;
     childEnv[pathKey] = childEnv[pathKey] ? `${parsed.nativeRuntimeDir};${childEnv[pathKey]}` : parsed.nativeRuntimeDir;
+    // No MLX_NVRTC_HEADERS_DIR: the probe never JIT-compiles, so it must not wait on the first header install.
     childEnv.MLX_CUDA_USE_CUDNN_SDPA = '0';
   }
   return { file: parsed.executable, target: parsed.nativeAddon, env: childEnv };

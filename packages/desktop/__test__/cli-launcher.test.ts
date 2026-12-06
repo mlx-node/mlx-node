@@ -82,11 +82,13 @@ describe('app-owned command', () => {
   });
 
   it('sets the app-owned CUDA runtime only for a packaged Windows app', async () => {
-    const { config } = await fixture();
+    const { root, config } = await fixture();
     config.nativeRuntimeDir = dirname(config.nativeAddon);
+    config.nvrtcHeadersDir = join(root, '.cache', 'mlx-node', 'nvrtc-headers');
     const script = launcherScript(config, 'win32');
-    expect(script).toContain(`set "CUDA_HOME=${config.nativeRuntimeDir}"\r\n`);
-    expect(script).toContain(`set "CUDA_PATH=${config.nativeRuntimeDir}"\r\n`);
+    expect(script).not.toContain('set "CUDA_HOME=');
+    expect(script).not.toContain('set "CUDA_PATH=');
+    expect(script).toContain(`set "MLX_NVRTC_HEADERS_DIR=${config.nvrtcHeadersDir}"\r\n`);
     expect(script).toContain(`set "PATH=${config.nativeRuntimeDir};%PATH%"\r\n`);
     expect(script).toContain('set "MLX_CUDA_USE_CUDNN_SDPA=0"\r\n');
   });
@@ -270,6 +272,7 @@ describe('app-owned command', () => {
       entry: 'C:\\Users\\A&B (1)\\Portato\\resources\\app\\node_modules\\@mlx-node\\cli\\dist\\cli.js',
       nativeAddon: 'C:\\Users\\A&B (1)\\Portato\\resources\\native\\mlx-core.win32-arm64-msvc.node',
       nativeRuntimeDir: 'C:\\Users\\A&B (1)\\Portato\\resources\\native',
+      nvrtcHeadersDir: 'C:\\Users\\A&B (1)\\.cache\\mlx-node\\nvrtc-headers',
       modelsDir: 'D:\\Models',
     };
     const direct = directCliInvocation(config, ['agent', 'update'], 'win32', {
@@ -281,8 +284,9 @@ describe('app-owned command', () => {
     expect(direct.env.ELECTRON_RUN_AS_NODE).toBe('1');
     expect(direct.env.MLX_CORE_NATIVE_LIBRARY_PATH).toBe(config.nativeAddon);
     expect(direct.env.MLX_MODELS_DIR).toBe('D:\\Models');
-    expect(direct.env.CUDA_HOME).toBe(config.nativeRuntimeDir);
-    expect(direct.env.CUDA_PATH).toBe(config.nativeRuntimeDir);
+    expect(direct.env.MLX_NVRTC_HEADERS_DIR).toBe(config.nvrtcHeadersDir);
+    expect(direct.env).not.toHaveProperty('CUDA_HOME');
+    expect(direct.env).not.toHaveProperty('CUDA_PATH');
     expect(direct.env.Path).toBe(`${config.nativeRuntimeDir};C:\\Windows\\System32`);
     expect(direct.env.MLX_CUDA_USE_CUDNN_SDPA).toBe('0');
     expect(Object.keys(direct.env).filter((k) => k.toLowerCase() === 'napi_rs_native_library_path')).toEqual([]);

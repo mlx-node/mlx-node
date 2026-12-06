@@ -14,7 +14,12 @@ import { APP_RUNTIME_DIRS } from '../scripts/app-layout.js';
 import { assertLinuxAppRuntimeAssets, LINUX_APP_RUNTIME_FILES } from '../scripts/linux-payload.js';
 import { assertDarwinAppRuntimeAssets, DARWIN_APP_RUNTIME_FILES, PayloadError } from '../scripts/payload.js';
 import { encodeMsixPartName, missingWindowsMsixEntries, packagedAppFiles } from '../scripts/windows-msix.js';
-import { assertWindowsAppRuntimeAssets, WINDOWS_ADDON, WINDOWS_APP_RUNTIME_FILES } from '../scripts/windows-payload.js';
+import {
+  assertWindowsAppRuntimeAssets,
+  WINDOWS_ADDON,
+  WINDOWS_APP_RUNTIME_FILES,
+  WINDOWS_NVRTC_RUNTIME_HEADERS,
+} from '../scripts/windows-payload.js';
 
 const CHUNK = 'dist/chunks/control-panel-D39WNLIr.js';
 
@@ -99,7 +104,7 @@ describe('the MSIX member check', () => {
     'Assets/Square310x310Logo.png',
     'Assets/SplashScreen.png',
     'app/Portato.exe',
-    'app/resources/native/include/cuda_runtime.h',
+    ...WINDOWS_NVRTC_RUNTIME_HEADERS.map((header) => `app/resources/native/include/${header}`),
     'app/resources/www/index.html',
     `app/resources/native/${WINDOWS_ADDON}`,
   ];

@@ -12,7 +12,11 @@ import { delimiter, dirname, join, relative, sep } from 'node:path';
 
 import { PayloadError } from './payload.js';
 import { msixPackageVersion } from './release-version.js';
-import { WINDOWS_APP_RUNTIME_DIRS, WINDOWS_APP_RUNTIME_FILES } from './windows-payload.js';
+import {
+  WINDOWS_APP_RUNTIME_DIRS,
+  WINDOWS_APP_RUNTIME_FILES,
+  WINDOWS_NVRTC_RUNTIME_HEADERS,
+} from './windows-payload.js';
 
 export interface MsixIdentity {
   identityName: string;
@@ -740,7 +744,7 @@ export function missingWindowsMsixEntries(
     ...WINDOWS_APP_RUNTIME_FILES.map((file) => `app/resources/app/${file}`),
     ...appFiles.map((file) => `app/resources/app/${file}`),
     ...runtimeFiles.map((file) => `app/resources/native/${file}`),
-    'app/resources/native/include/cuda_runtime.h',
+    ...WINDOWS_NVRTC_RUNTIME_HEADERS.map((header) => `app/resources/native/include/${header}`),
     'app/resources/www/index.html',
   ]);
   const missing = [...required].filter((entry) => !normalized.has(encodeMsixPartName(entry)));
