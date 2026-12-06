@@ -43,7 +43,7 @@ export const CHANGE_TYPE_LABEL: Record<ChangeType, string> = { new: 'New', impro
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
     version: '0.0.30',
-    date: null,
+    date: '2026-12-06',
     highlights: [
       {
         title: 'Web search with no API key',
