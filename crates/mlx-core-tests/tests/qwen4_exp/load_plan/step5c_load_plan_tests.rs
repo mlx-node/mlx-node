@@ -5,18 +5,6 @@ use mlx_core::models::qwen4_exp::weights::{Store, Tensor};
 use mlx_core::utils::gguf::GgufTensorType;
 
 #[test]
-fn row_cache_share_drops_token_share_when_token_embd_is_resident() {
-    let c = flash_next_config();
-    let staging = 6 * (64 << 20);
-    let cold = row_cache_share(&c, staging);
-    let resident = row_cache_share_with_resident_token(&c, staging, true);
-    let token_only = table_share_bytes(1, c.vocab_size as u64, c.hidden_size as u64 * 2);
-    assert!(token_only > 0);
-    assert_eq!(cold.all - resident.all, token_only);
-    assert_eq!(cold.minimum, resident.minimum);
-}
-
-#[test]
 fn load_inventory_budgets_quantized_token_embd_and_drops_token_row_share() {
     let c = flash_next_config();
     let mut store = Store::open_descriptors(&mlx_core_tests::fixture("qwen4-exp/bf16")).unwrap();
@@ -39,6 +27,10 @@ fn load_inventory_budgets_quantized_token_embd_and_drops_token_row_share() {
         quant_inv.rows,
         row_cache_share_with_resident_token(&c, 6 * (64 << 20), true)
     );
+    let token_only = table_share_bytes(1, c.vocab_size as u64, c.hidden_size as u64 * 2);
+    assert!(token_only > 0);
+    assert_eq!(base_inv.rows.all - quant_inv.rows.all, token_only);
+    assert_eq!(base_inv.rows.minimum, quant_inv.rows.minimum);
     // Net planned RAM (fixed + rows) drops compared to the 512 MiB BF16 token row share.
     assert!(
         quant_inv.store_fixed_bytes + quant_inv.rows.all

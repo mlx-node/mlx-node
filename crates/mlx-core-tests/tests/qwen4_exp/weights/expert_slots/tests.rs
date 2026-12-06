@@ -1,3 +1,6 @@
+use crate::support::TempDir;
+use crate::support::q5_1_rows;
+use crate::support::qwen4_gguf;
 use mlx_core::array::DType;
 use mlx_core::array::MxArray;
 use mlx_core::models::qwen4_exp::live::Live;
@@ -995,46 +998,17 @@ fn real_slot_load_admits_draft_banks_beside_the_cached_count() {
 #[test]
 fn slot_replacement_completes_all_lazy_readers_and_retains_warm_codes() {
     let _host = mlx_core::models::qwen4_exp::memory::scoped_fixture_host();
-    let dir = std::env::temp_dir().join(format!("qwen4-slots-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(dir.clone());
+    let dir = TempDir::new("qwen4-slots");
     let path = dir.join("experts.gguf");
-    let mut b = b"GGUF".to_vec();
-    b.extend(3u32.to_le_bytes());
-    b.extend(3u64.to_le_bytes());
-    b.extend(1u64.to_le_bytes());
-    let string = |b: &mut Vec<u8>, s: &str| {
-        b.extend((s.len() as u64).to_le_bytes());
-        b.extend(s.bytes());
-    };
-    string(&mut b, "general.architecture");
-    b.extend(8u32.to_le_bytes());
-    string(&mut b, "qwen4exp");
-    for (part, name) in ["gate", "up", "down"].iter().enumerate() {
-        string(&mut b, &format!("blk.0.ffn_{name}_exps.weight"));
-        b.extend(3u32.to_le_bytes());
-        for d in [32u64, 32, 5] {
-            b.extend(d.to_le_bytes());
-        }
-        b.extend(7u32.to_le_bytes());
-        b.extend((part as u64 * 5 * 32 * 24).to_le_bytes());
-    }
-    while !b.len().is_multiple_of(32) {
-        b.push(0);
-    }
-    for row in 0..3 * 5 * 32 {
-        b.extend(half::f16::from_f32(0.015625).to_bits().to_le_bytes());
-        b.extend(half::f16::from_f32(-0.25).to_bits().to_le_bytes());
-        b.extend((row as u32 * 7919).to_le_bytes());
-        b.extend([row as u8; 16]);
-    }
-    std::fs::write(&path, b).unwrap();
+    let rows = |part: u32| q5_1_rows(part * 160..(part + 1) * 160);
+    let (gate, up, down) = (rows(0), rows(1), rows(2));
+    let (dims, q5_1): (&[u64], _) = (&[32, 32, 5], GgufTensorType::Q5_1);
+    let tensors = [
+        ("blk.0.ffn_gate_exps.weight", dims, q5_1, gate.as_slice()),
+        ("blk.0.ffn_up_exps.weight", dims, q5_1, &up),
+        ("blk.0.ffn_down_exps.weight", dims, q5_1, &down),
+    ];
+    std::fs::write(&path, qwen4_gguf(&[], &tensors)).unwrap();
     let mut store = Store::open_fixture(&path, Some(&dir)).unwrap();
     store.slot_capacity = Some(2);
     let x = MxArray::from_float32(

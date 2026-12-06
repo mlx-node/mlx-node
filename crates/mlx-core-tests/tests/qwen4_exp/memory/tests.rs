@@ -155,41 +155,41 @@ pub(super) fn plan_without_snapshot() -> Plan {
 }
 
 #[test]
-fn active_budget_reclaims_and_repolls_before_refusing() {
+fn active_budget_reclaims_repolls_and_refuses() {
     use std::sync::{Arc, Mutex};
-    let readings = Arc::new(Mutex::new(
-        vec![40.0 * (1 << 30) as f64, 10.0 * (1 << 30) as f64].into_iter(),
-    ));
-    let mut reclaims = 0;
-    let mut sleeps = 0;
-    mlx_core::models::qwen4_exp::memory::check_active_memory_budget(
-        32 << 30,
-        {
-            let readings = Arc::clone(&readings);
-            move || readings.lock().unwrap().next().unwrap_or(0.0)
-        },
-        || reclaims += 1,
-        |_| sleeps += 1,
-    )
-    .unwrap();
-    assert_eq!(reclaims, 1);
-    assert_eq!(sleeps, 1);
-}
-
-#[test]
-fn active_budget_refuses_after_bounded_repolls() {
-    let mut reclaims = 0;
-    let mut sleeps = 0;
-    let err = mlx_core::models::qwen4_exp::memory::check_active_memory_budget(
-        8 << 30,
-        || 40.0 * (1 << 30) as f64,
-        || reclaims += 1,
-        |_| sleeps += 1,
-    )
-    .unwrap_err();
-    assert_eq!(reclaims, 1);
-    assert_eq!(sleeps, 3);
-    assert!(err.reason.contains("SSD safety limit"));
+    {
+        let readings = Arc::new(Mutex::new(
+            vec![40.0 * (1 << 30) as f64, 10.0 * (1 << 30) as f64].into_iter(),
+        ));
+        let mut reclaims = 0;
+        let mut sleeps = 0;
+        mlx_core::models::qwen4_exp::memory::check_active_memory_budget(
+            32 << 30,
+            {
+                let readings = Arc::clone(&readings);
+                move || readings.lock().unwrap().next().unwrap_or(0.0)
+            },
+            || reclaims += 1,
+            |_| sleeps += 1,
+        )
+        .unwrap();
+        assert_eq!(reclaims, 1);
+        assert_eq!(sleeps, 1);
+    }
+    {
+        let mut reclaims = 0;
+        let mut sleeps = 0;
+        let err = mlx_core::models::qwen4_exp::memory::check_active_memory_budget(
+            8 << 30,
+            || 40.0 * (1 << 30) as f64,
+            || reclaims += 1,
+            |_| sleeps += 1,
+        )
+        .unwrap_err();
+        assert_eq!(reclaims, 1);
+        assert_eq!(sleeps, 3);
+        assert!(err.reason.contains("SSD safety limit"));
+    }
 }
 
 /// Without a refused gate every pass is the whole chunk. With one, a pass
@@ -212,24 +212,6 @@ fn prefill_window_halves_only_past_the_scratch_a_refused_gate_reserved() {
     assert!(prefill_scratch(&c, long, 262_144) <= reserved);
     assert!(prefill_scratch(&c, long * 2, 262_144) > reserved);
     assert_eq!(prefill_window(&c, Some(0), 262_144), 1);
-}
-
-/// The Flash Next cell on its storage: 36 linear layers of 3 bf16 conv
-/// rows of 10,240 (2,211,840) and F32 recurrent matrices (113,246,208), 9
-/// bf16 PLE history rows of 10,240 (184,320), and 3 pending bf16 index keys
-/// of 128 in 12 attention layers (9,216). Splash `cellBytes` aligns each part
-/// to 16 KiB: 115,802,112. Mutation: the F32 formula with 32,768 tokens of
-/// pooled index keys in `row_state_bytes` → red (169,967,616).
-#[test]
-fn flash_next_cell_matches_the_storage() {
-    let c = flash_next_config();
-    assert_eq!(
-        row_state_parts(&c),
-        [2_211_840, 113_246_208, 184_320, 9_216]
-    );
-    assert_eq!(row_state_bytes(&c), 115_651_584);
-    const SPLASH_FLASH_NEXT_CELL: u64 = 115_802_112;
-    assert_eq!(SPLASH_FLASH_NEXT_CELL - row_state_bytes(&c), 150_528);
 }
 
 /// Two Flash Next owners parked right after a 1024-row prefill slice, with
@@ -310,10 +292,22 @@ fn flash_next_states_fit_the_room_the_plan_leaves() {
 /// 32,477,184 B (INT8 block=32), `STORED_STATES = 10` reserves <= 330 MiB
 /// while guaranteeing 10 cached states, and tiny `kd=8` fixtures keep FP32
 /// fallback sizing.
+/// The live cell on its storage: 36 linear layers of 3 bf16 conv
+/// rows of 10,240 (2,211,840) and F32 recurrent matrices (113,246,208), 9
+/// bf16 PLE history rows of 10,240 (184,320), and 3 pending bf16 index keys
+/// of 128 in 12 attention layers (9,216). Splash `cellBytes` aligns each part
+/// to 16 KiB: 115,802,112. Mutation: the F32 formula with 32,768 tokens of
+/// pooled index keys in `row_state_bytes` → red (169,967,616).
 #[test]
 fn flash_next_cached_cell_bytes_and_ten_state_reserve() {
     let c = flash_next_config();
+    assert_eq!(
+        row_state_parts(&c),
+        [2_211_840, 113_246_208, 184_320, 9_216]
+    );
     assert_eq!(row_state_bytes(&c), 115_651_584);
+    const SPLASH_FLASH_NEXT_CELL: u64 = 115_802_112;
+    assert_eq!(SPLASH_FLASH_NEXT_CELL - row_state_bytes(&c), 150_528);
     assert_eq!(cached_recurrent_bytes(&c), 30_081_024);
     assert_eq!(state_cell_bytes(&c), 32_477_184);
     assert_eq!(mlx_core::models::qwen4_exp::load_plan::STORED_STATES, 10);

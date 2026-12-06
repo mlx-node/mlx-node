@@ -1,3 +1,4 @@
+use crate::support::TempDir;
 use mlx_core::models::qwen4_exp::packed_cache::*;
 use std::fs;
 use std::fs::File;
@@ -7,22 +8,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 use std::time::SystemTime;
-
-struct Temp(PathBuf);
-
-impl Temp {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("qwen4-retired-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn age(path: &Path) {
     let old = SystemTime::now() - Duration::from_secs(7200);
@@ -52,18 +37,18 @@ fn chunks(root: &Path, suffix: &str, aged: bool) -> PathBuf {
 
 #[test]
 fn retired_formats_are_removed_only_when_idle_and_exactly_named() {
-    let temp = Temp::new();
+    let temp = TempDir::new("qwen4-retired");
     let id = "a".repeat(64);
-    let old_mapped = mapped(&temp.0, &id, true);
-    let old_chunks = chunks(&temp.0, &"b".repeat(64), true);
-    let fresh = mapped(&temp.0, &"c".repeat(64), false);
+    let old_mapped = mapped(&temp, &id, true);
+    let old_chunks = chunks(&temp, &"b".repeat(64), true);
+    let fresh = mapped(&temp, &"c".repeat(64), false);
     let foreign = [
-        mapped(&temp.0, "abc", true),
-        mapped(&temp.0, &"F".repeat(64), true),
-        mapped(&temp.0, &format!("{}-backup", "d".repeat(64)), true),
-        chunks(&temp.0, &"e".repeat(63), true),
+        mapped(&temp, "abc", true),
+        mapped(&temp, &"F".repeat(64), true),
+        mapped(&temp, &format!("{}-backup", "d".repeat(64)), true),
+        chunks(&temp, &"e".repeat(63), true),
     ];
-    sweep_old_packs(&temp.0);
+    sweep_old_packs(&temp);
     assert!(!old_mapped.exists());
     assert!(!old_chunks.exists());
     assert!(fresh.exists(), "the idle grace protects new loaders");
@@ -73,23 +58,19 @@ fn retired_formats_are_removed_only_when_idle_and_exactly_named() {
 #[cfg(unix)]
 #[test]
 fn symlinked_pack_and_validly_named_file_are_not_removed() {
-    let temp = Temp::new();
-    let outside = temp.0.join("outside");
+    let temp = TempDir::new("qwen4-retired");
+    let outside = temp.join("outside");
     fs::create_dir(&outside).unwrap();
     fs::write(outside.join("weights"), b"keep").unwrap();
     age(&outside.join("weights"));
     age(&outside);
-    let link = temp
-        .0
-        .join(format!("{MAPPED_DIR_PREFIX}{}", "a".repeat(64)));
+    let link = temp.join(format!("{MAPPED_DIR_PREFIX}{}", "a".repeat(64)));
     std::os::unix::fs::symlink(&outside, &link).unwrap();
     age(&link);
-    let file = temp
-        .0
-        .join(format!("{RETIRED_CHUNK_PREFIX}{}", "b".repeat(64)));
+    let file = temp.join(format!("{RETIRED_CHUNK_PREFIX}{}", "b".repeat(64)));
     fs::write(&file, b"not a directory").unwrap();
     age(&file);
-    sweep_old_packs(&temp.0);
+    sweep_old_packs(&temp);
     assert!(link.symlink_metadata().unwrap().is_symlink());
     assert_eq!(fs::read(outside.join("weights")).unwrap(), b"keep");
     assert!(file.exists());
@@ -148,20 +129,20 @@ fn shared_lock_holder(dir: &Path) -> LockHolder {
 
 #[test]
 fn shared_legacy_lock_blocks_removal_until_the_reader_leaves() {
-    let temp = Temp::new();
-    let dir = mapped(&temp.0, &"a".repeat(64), true);
+    let temp = TempDir::new("qwen4-retired");
+    let dir = mapped(&temp, &"a".repeat(64), true);
     let holder = shared_lock_holder(&dir);
-    sweep_old_packs(&temp.0);
+    sweep_old_packs(&temp);
     assert!(dir.exists(), "a legacy reader's shared lock was ignored");
     drop(holder);
-    sweep_old_packs(&temp.0);
+    sweep_old_packs(&temp);
     assert!(!dir.exists());
 }
 
 #[test]
 fn direct_fixture_load_creates_no_pack_root() {
-    let temp = Temp::new();
-    let root = temp.0.join("fresh-cache");
+    let temp = TempDir::new("qwen4-retired");
+    let root = temp.join("fresh-cache");
     let model = mlx_core_tests::fixture("qwen4-exp/model.gguf");
     let _store =
         mlx_core::models::qwen4_exp::weights::Store::open_fixture(&model, Some(&root)).unwrap();

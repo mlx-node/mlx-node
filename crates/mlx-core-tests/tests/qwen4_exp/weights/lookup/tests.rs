@@ -1,58 +1,10 @@
+use crate::support::TempDir;
+use crate::support::rows_gguf;
 use mlx_core::array::DType;
 use mlx_core::array::MxArray;
 use mlx_core::engine::memory_plan::StorePlan;
 use mlx_core::models::qwen4_exp::weights::Store;
 use mlx_core::models::qwen4_exp::weights::lookup::*;
-use std::path::PathBuf;
-
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let path =
-            std::env::temp_dir().join(format!("qwen4-lookup-{label}-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn write_q5_1_rows_gguf(dir: &std::path::Path, rows: usize) -> PathBuf {
-    let path = dir.join("rows.gguf");
-    let name = "token_embd.weight";
-    let mut b = b"GGUF".to_vec();
-    b.extend(3u32.to_le_bytes());
-    b.extend(1u64.to_le_bytes());
-    b.extend(1u64.to_le_bytes());
-    let arch = "general.architecture";
-    b.extend((arch.len() as u64).to_le_bytes());
-    b.extend(arch.bytes());
-    b.extend(8u32.to_le_bytes());
-    let val = "qwen4exp";
-    b.extend((val.len() as u64).to_le_bytes());
-    b.extend(val.bytes());
-    b.extend((name.len() as u64).to_le_bytes());
-    b.extend(name.bytes());
-    b.extend(2u32.to_le_bytes());
-    b.extend(32u64.to_le_bytes());
-    b.extend((rows as u64).to_le_bytes());
-    b.extend(7u32.to_le_bytes()); // Q5_1: 24 bytes/row for width 32
-    b.extend(0u64.to_le_bytes());
-    while !b.len().is_multiple_of(32) {
-        b.push(0);
-    }
-    for row in 0..rows {
-        b.extend(half::f16::from_f32(0.015625).to_bits().to_le_bytes());
-        b.extend(half::f16::from_f32(-0.25).to_bits().to_le_bytes());
-        b.extend(((row as u32).wrapping_mul(7919)).to_le_bytes());
-        b.extend([(row & 0xff) as u8; 16]);
-    }
-    std::fs::write(&path, &b).unwrap();
-    path
-}
 
 #[test]
 fn cuda_raw_rows_limit_scales_budget_cleanly() {
@@ -79,9 +31,9 @@ fn cuda_raw_rows_limit_scales_budget_cleanly() {
 #[test]
 fn cuda_raw_rows_budget_respects_store_plan_and_cache_limit() {
     const MIB: u64 = 1 << 20;
-    let dir = TempDir::new("budget");
-    let path = write_q5_1_rows_gguf(&dir.0, 8);
-    let mut store = Store::open_fixture(&path, Some(&dir.0)).unwrap();
+    let dir = TempDir::new("qwen4-lookup-budget");
+    let (path, _) = rows_gguf(&dir, 8);
+    let mut store = Store::open_fixture(&path, Some(&dir)).unwrap();
 
     // Planned store on Spark: cache_limit = fixed + experts + row_cache (~82.5 GiB),
     // row_cache_bytes = 1,664 MiB -> raw cache caps at 768 MiB.
@@ -120,9 +72,9 @@ fn cuda_raw_rows_budget_respects_store_plan_and_cache_limit() {
 
 #[test]
 fn cuda_raw_rows_clock_eviction_keeps_hot_rows_and_tracks_bytes() {
-    let dir = TempDir::new("clock");
-    let path = write_q5_1_rows_gguf(&dir.0, 12);
-    let mut store = Store::open_fixture(&path, Some(&dir.0)).unwrap();
+    let dir = TempDir::new("qwen4-lookup-clock");
+    let (path, _) = rows_gguf(&dir, 12);
+    let mut store = Store::open_fixture(&path, Some(&dir)).unwrap();
     let name = "token_embd.weight";
     let d = store.descriptor(name).unwrap().clone();
     let row_bytes = d.row_bytes().unwrap() as usize;

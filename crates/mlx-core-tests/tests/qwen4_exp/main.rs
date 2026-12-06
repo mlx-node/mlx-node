@@ -84,6 +84,7 @@ mod row_fetch {
     mod tests;
 }
 mod step5c_mtp_auto_tests;
+mod support;
 mod tests;
 mod weights {
     mod expert_slots {

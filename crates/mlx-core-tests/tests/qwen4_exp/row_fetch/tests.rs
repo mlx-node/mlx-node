@@ -1,28 +1,15 @@
+use crate::support::TempDir;
 use mlx_core::models::qwen4_exp::row_fetch::*;
 use std::fs::File;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-struct Temp(PathBuf);
-impl Temp {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("qwen4-rows-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn table(dir: &Temp) -> (Arc<File>, Vec<u8>) {
+fn table(dir: &Path) -> (Arc<File>, Vec<u8>) {
     let bytes: Vec<u8> = (0..4096u32).map(|i| (i * 7 % 251) as u8).collect();
-    let path = dir.0.join("table.bin");
+    let path = dir.join("table.bin");
     File::create(&path).unwrap().write_all(&bytes).unwrap();
     (Arc::new(File::open(&path).unwrap()), bytes)
 }
@@ -39,7 +26,7 @@ fn job(file: &Arc<File>, row: usize) -> Job {
 
 #[test]
 fn requested_rows_arrive_bit_exact_ready_or_read_by_the_taker() {
-    let dir = Temp::new();
+    let dir = TempDir::new("qwen4-rows");
     let (file, bytes) = table(&dir);
     // Readers: every row ends up ready or awaited, never re-read wrongly.
     let fetcher = Fetcher::new(2, Arc::default()).unwrap();
@@ -77,7 +64,7 @@ fn requested_rows_arrive_bit_exact_ready_or_read_by_the_taker() {
 /// worker reads, a row the taker reads itself; a ready row is not owed.
 #[test]
 fn pending_counts_the_rows_queued_running_or_read_by_the_taker() {
-    let temp = Temp::new();
+    let temp = TempDir::new("qwen4-rows");
     let (file, _) = table(&temp);
     let pending = Arc::new(AtomicUsize::new(0));
     let alone = Fetcher::new(0, Arc::clone(&pending)).unwrap();
@@ -114,7 +101,7 @@ fn pending_counts_the_rows_queued_running_or_read_by_the_taker() {
 
 #[test]
 fn a_key_already_pending_is_requested_once() {
-    let dir = Temp::new();
+    let dir = TempDir::new("qwen4-rows");
     let (file, bytes) = table(&dir);
     let key: Key = ("table".into(), 9);
     // Ready in `done`: the second request is skipped, so the one take
@@ -174,8 +161,8 @@ fn a_failed_spawn_stops_and_joins_the_workers_already_started() {
 
 #[test]
 fn take_many_delivers_large_batch_across_workers_without_loss() {
-    let dir = Temp::new();
-    let path = dir.0.join("big.bin");
+    let dir = TempDir::new("qwen4-rows");
+    let path = dir.join("big.bin");
     let row_len = 64usize;
     let nrows = 512usize;
     let bytes: Vec<u8> = (0..(nrows * row_len))

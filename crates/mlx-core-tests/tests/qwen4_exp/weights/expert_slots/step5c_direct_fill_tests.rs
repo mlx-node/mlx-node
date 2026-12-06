@@ -1,3 +1,5 @@
+use crate::support::TempDir;
+use crate::support::qwen4_gguf;
 use mlx_core::array::DType;
 use mlx_core::array::MxArray;
 use mlx_core::array::alloc::OutLayout;
@@ -7,7 +9,6 @@ use mlx_core::utils::gguf::GgufMetaValue;
 use mlx_core::utils::gguf::GgufTensorType;
 use mlx_core::utils::gguf_gpu::gpu_repack_available;
 use napi::Result;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -24,6 +25,41 @@ fn fake_bank(mode: &str, bits: i32, group: i32, has_scales: bool, has_biases: bo
         q8_symmetric_128: false,
         qlinear: None,
     })
+}
+
+/// A `qwen4exp` GGUF of `experts` routed experts, 2 used per token, whose
+/// `(name, dims, type, bytes)` tensors hold, in order, one LCG byte stream
+/// from `seed`.
+fn lcg_experts_gguf(
+    seed: u32,
+    experts: usize,
+    tensors: &[(String, Vec<u64>, GgufTensorType, usize)],
+) -> Vec<u8> {
+    let mut state = seed;
+    let data: Vec<u8> = (0..tensors.iter().map(|t| t.3).sum::<usize>())
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect();
+    let mut at = 0;
+    let tensors: Vec<_> = tensors
+        .iter()
+        .map(|(name, dims, ty, len)| {
+            at += len;
+            (name.as_str(), dims.as_slice(), *ty, &data[at - len..at])
+        })
+        .collect();
+    qwen4_gguf(
+        &[
+            (
+                "qwen4exp.expert_count",
+                GgufMetaValue::Uint32(experts as u32),
+            ),
+            ("qwen4exp.expert_used_count", GgufMetaValue::Uint32(2)),
+        ],
+        &tensors,
+    )
 }
 
 #[test]
@@ -79,66 +115,31 @@ fn coalesced_direct_fill_matches_cpu_import_across_layers_and_does_not_starve_on
         return;
     }
     let _host = mlx_core::models::qwen4_exp::memory::scoped_fixture_host();
-    let dir = std::env::temp_dir().join(format!("qwen4-step5c-coalesced-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(dir.clone());
+    let dir = TempDir::new("qwen4-step5c-coalesced");
     let path = dir.join("q5k_q6k_experts.gguf");
 
     // Build a 2-layer, 6-expert GGUF with Q5_K gate/up + Q6_K down (Qwen4-35B-A3B layout!).
     const LAYERS: usize = 2;
     const EXPERTS: usize = 6;
-    // (part, rows, k, gguf_type_id, row_bytes):
-    // Q5_K (13): 176 B / 256 vals; Q6_K (14): 210 B / 256 vals.
-    const PARTS: [(&str, usize, usize, u32, usize); 3] = [
-        ("gate", 32, 256, 13, 176),
-        ("up", 32, 256, 13, 176),
-        ("down", 64, 256, 14, 210),
+    // (part, rows, k, type, row_bytes): Q5_K 176 B / 256 vals; Q6_K 210 B / 256 vals.
+    const PARTS: [(&str, usize, usize, GgufTensorType, usize); 3] = [
+        ("gate", 32, 256, GgufTensorType::Q5K, 176),
+        ("up", 32, 256, GgufTensorType::Q5K, 176),
+        ("down", 64, 256, GgufTensorType::Q6K, 210),
     ];
-    let string = |buf: &mut Vec<u8>, s: &str| {
-        buf.extend((s.len() as u64).to_le_bytes());
-        buf.extend(s.bytes());
-    };
-    let mut b = b"GGUF".to_vec();
-    b.extend(3u32.to_le_bytes());
-    b.extend(((LAYERS * PARTS.len()) as u64).to_le_bytes());
-    b.extend(3u64.to_le_bytes());
-    string(&mut b, "general.architecture");
-    b.extend(8u32.to_le_bytes());
-    string(&mut b, "qwen4exp");
-    string(&mut b, "qwen4exp.expert_count");
-    b.extend(4u32.to_le_bytes());
-    b.extend((EXPERTS as u32).to_le_bytes());
-    string(&mut b, "qwen4exp.expert_used_count");
-    b.extend(4u32.to_le_bytes());
-    b.extend(2u32.to_le_bytes());
-    let mut offset = 0u64;
-    for layer in 0..LAYERS {
-        for (part, rows, k, ty, row_bytes) in PARTS {
-            string(&mut b, &format!("blk.{layer}.ffn_{part}_exps.weight"));
-            b.extend(3u32.to_le_bytes());
-            for d in [k as u64, rows as u64, EXPERTS as u64] {
-                b.extend(d.to_le_bytes());
-            }
-            b.extend(ty.to_le_bytes());
-            b.extend(offset.to_le_bytes());
-            offset += (EXPERTS * rows * row_bytes) as u64;
-        }
-    }
-    while !b.len().is_multiple_of(32) {
-        b.push(0);
-    }
-    let mut state = 0x51a7_9b3du32;
-    for _ in 0..offset {
-        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        b.push((state >> 24) as u8);
-    }
-    std::fs::write(&path, b).unwrap();
+    let tensors: Vec<_> = (0..LAYERS)
+        .flat_map(|layer| {
+            PARTS.map(|(part, rows, k, ty, row_bytes)| {
+                (
+                    format!("blk.{layer}.ffn_{part}_exps.weight"),
+                    vec![k as u64, rows as u64, EXPERTS as u64],
+                    ty,
+                    EXPERTS * rows * row_bytes,
+                )
+            })
+        })
+        .collect();
+    std::fs::write(&path, lcg_experts_gguf(0x51a7_9b3d, EXPERTS, &tensors)).unwrap();
 
     let mut store = Store::open_fixture(&path, Some(&dir)).unwrap();
     store.plan_fixture_store().unwrap();
@@ -273,15 +274,7 @@ fn moe_tiled64_env_toggle_and_legacy_override() {
 #[test]
 fn tiled64_direct_fill_repacks_3d_kquant_banks_and_gates_fallbacks() {
     let _host = mlx_core::models::qwen4_exp::memory::scoped_fixture_host();
-    let dir = std::env::temp_dir().join(format!("qwen4-tiled64-routed-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(dir.clone());
+    let dir = TempDir::new("qwen4-tiled64-routed");
     let path = dir.join("qwen4_35b_tiled64.gguf");
 
     // Build a 2-layer, 2-expert GGUF with Q4_K/Q5_K/Q6_K routed experts
@@ -290,83 +283,49 @@ fn tiled64_direct_fill_repacks_3d_kquant_banks_and_gates_fallbacks() {
     const EXPERTS: usize = 2;
     const H: usize = 256;
     const I: usize = 256;
-    // (part, n, k, gguf_type_id, row_bytes, unit_words, b_per_sb)
-    const LAYER_PARTS: [[(&str, usize, usize, u32, usize, i64, i64); 3]; LAYERS] = [
+    // (part, n, k, type, row_bytes, unit_words, b_per_sb)
+    const LAYER_PARTS: [[(&str, usize, usize, GgufTensorType, usize, i64, i64); 3]; LAYERS] = [
         [
-            ("gate", I, H, 12, 144, 4, 2), // Q4_K
-            ("up", I, H, 12, 144, 4, 2),   // Q4_K
-            ("down", H, I, 13, 176, 5, 2), // Q5_K
+            ("gate", I, H, GgufTensorType::Q4K, 144, 4, 2),
+            ("up", I, H, GgufTensorType::Q4K, 144, 4, 2),
+            ("down", H, I, GgufTensorType::Q5K, 176, 5, 2),
         ],
         [
-            ("gate", I, H, 13, 176, 5, 2), // Q5_K
-            ("up", I, H, 13, 176, 5, 2),   // Q5_K
-            ("down", H, I, 14, 210, 6, 1), // Q6_K
+            ("gate", I, H, GgufTensorType::Q5K, 176, 5, 2),
+            ("up", I, H, GgufTensorType::Q5K, 176, 5, 2),
+            ("down", H, I, GgufTensorType::Q6K, 210, 6, 1),
         ],
     ];
     // Q8_0 (type 8): 34 bytes per 32-value block -> 272 bytes/row for K=256.
     const SHEXP_ROW_BYTES: usize = (H / 32) * 34;
     const SHEXP_PARTS: [(&str, usize, usize); 3] = [("gate", I, H), ("up", I, H), ("down", H, I)];
 
-    let string = |buf: &mut Vec<u8>, s: &str| {
-        buf.extend((s.len() as u64).to_le_bytes());
-        buf.extend(s.bytes());
-    };
-    let tensor_count = (1 + LAYERS * (3 + SHEXP_PARTS.len())) as u64;
-    let mut b = b"GGUF".to_vec();
-    b.extend(3u32.to_le_bytes());
-    b.extend(tensor_count.to_le_bytes());
-    b.extend(3u64.to_le_bytes());
-    string(&mut b, "general.architecture");
-    b.extend(8u32.to_le_bytes());
-    string(&mut b, "qwen4exp");
-    string(&mut b, "qwen4exp.expert_count");
-    b.extend(4u32.to_le_bytes());
-    b.extend((EXPERTS as u32).to_le_bytes());
-    string(&mut b, "qwen4exp.expert_used_count");
-    b.extend(4u32.to_le_bytes());
-    b.extend(2u32.to_le_bytes());
-
-    let mut offset = 0u64;
     // Quantized `token_embd.weight` (`[4, H]`, Q8_0) so `embedding_is_bf16()` is true.
-    string(&mut b, "token_embd.weight");
-    b.extend(2u32.to_le_bytes());
-    for d in [H as u64, 4u64] {
-        b.extend(d.to_le_bytes());
-    }
-    b.extend(8u32.to_le_bytes()); // Q8_0
-    b.extend(offset.to_le_bytes());
-    offset += (4 * SHEXP_ROW_BYTES) as u64;
+    let mut tensors = vec![(
+        "token_embd.weight".to_string(),
+        vec![H as u64, 4],
+        GgufTensorType::Q8_0,
+        4 * SHEXP_ROW_BYTES,
+    )];
     for (layer, parts) in LAYER_PARTS.iter().enumerate() {
         for &(part, rows, k, ty, row_bytes, ..) in parts {
-            string(&mut b, &format!("blk.{layer}.ffn_{part}_exps.weight"));
-            b.extend(3u32.to_le_bytes());
-            for d in [k as u64, rows as u64, EXPERTS as u64] {
-                b.extend(d.to_le_bytes());
-            }
-            b.extend(ty.to_le_bytes());
-            b.extend(offset.to_le_bytes());
-            offset += (EXPERTS * rows * row_bytes) as u64;
+            tensors.push((
+                format!("blk.{layer}.ffn_{part}_exps.weight"),
+                vec![k as u64, rows as u64, EXPERTS as u64],
+                ty,
+                EXPERTS * rows * row_bytes,
+            ));
         }
         for &(part, rows, k) in &SHEXP_PARTS {
-            string(&mut b, &format!("blk.{layer}.ffn_{part}_shexp.weight"));
-            b.extend(2u32.to_le_bytes());
-            for d in [k as u64, rows as u64] {
-                b.extend(d.to_le_bytes());
-            }
-            b.extend(8u32.to_le_bytes()); // Q8_0
-            b.extend(offset.to_le_bytes());
-            offset += (rows * SHEXP_ROW_BYTES) as u64;
+            tensors.push((
+                format!("blk.{layer}.ffn_{part}_shexp.weight"),
+                vec![k as u64, rows as u64],
+                GgufTensorType::Q8_0,
+                rows * SHEXP_ROW_BYTES,
+            ));
         }
     }
-    while !b.len().is_multiple_of(32) {
-        b.push(0);
-    }
-    let mut state = 0x71ed_6401u32;
-    for _ in 0..offset {
-        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        b.push((state >> 24) as u8);
-    }
-    std::fs::write(&path, b).unwrap();
+    std::fs::write(&path, lcg_experts_gguf(0x71ed_6401, EXPERTS, &tensors)).unwrap();
 
     let mut store = Store::open_fixture(&path, Some(&dir)).unwrap();
     store.plan_fixture_store().unwrap();

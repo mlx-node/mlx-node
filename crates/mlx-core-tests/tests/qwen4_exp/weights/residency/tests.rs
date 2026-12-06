@@ -1,3 +1,4 @@
+use crate::support::TempDir;
 use mlx_core::array::DType;
 use mlx_core::array::MxArray;
 use mlx_core::models::qwen4_exp::weights::residency::*;
@@ -7,11 +8,6 @@ use napi::Result;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-
-#[test]
-fn empty_resident_weight_concatenation_returns_an_error() {
-    assert!(Weight::concatenate_rows(&[]).is_err());
-}
 
 #[test]
 fn affine_direct_experts_preserve_promoted_arithmetic_and_tail_rows() {
@@ -170,6 +166,7 @@ fn dense_compute_cache_preserves_source_dtypes_and_row_views() {
 
 #[test]
 fn dense_gate_pair_preserves_projection_rows_and_cache_bytes() {
+    assert!(Weight::concatenate_rows(&[]).is_err());
     for phase in (0..16).map(|i| 0.3 + i as f32 * 0.7) {
         let make = |shift: f32| {
             let values = MxArray::from_float32(
@@ -198,42 +195,41 @@ fn dense_gate_pair_preserves_projection_rows_and_cache_bytes() {
             joined.bytes().unwrap(),
             a.bytes().unwrap() + b.bytes().unwrap()
         );
-        for rows in [1] {
-            let x = MxArray::from_float32(
-                &(0..rows * 2560)
-                    .map(|i| (i as f32 * 0.017 + phase).cos())
-                    .collect::<Vec<_>>(),
-                &[1, rows, 2560],
-            )
-            .unwrap()
-            .astype(DType::BFloat16)
-            .unwrap();
-            let want = MxArray::concatenate_many(
-                vec![&a.linear(&x).unwrap(), &b.linear(&x).unwrap()],
-                Some(-1),
-            )
-            .unwrap()
-            .to_float32()
-            .unwrap()
-            .to_vec();
-            let got = joined.linear(&x).unwrap();
-            assert_eq!(got.dtype().unwrap(), DType::BFloat16);
+        let rows = 1;
+        let x = MxArray::from_float32(
+            &(0..rows * 2560)
+                .map(|i| (i as f32 * 0.017 + phase).cos())
+                .collect::<Vec<_>>(),
+            &[1, rows, 2560],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let want = MxArray::concatenate_many(
+            vec![&a.linear(&x).unwrap(), &b.linear(&x).unwrap()],
+            Some(-1),
+        )
+        .unwrap()
+        .to_float32()
+        .unwrap()
+        .to_vec();
+        let got = joined.linear(&x).unwrap();
+        assert_eq!(got.dtype().unwrap(), DType::BFloat16);
+        assert_eq!(
+            got.to_float32().unwrap().to_vec(),
+            want,
+            "phase={phase} rows={rows}"
+        );
+        for (start, original) in [(0, &a), (48, &b)] {
+            let view = joined.slice_rows(start, 48).unwrap();
             assert_eq!(
-                got.to_float32().unwrap().to_vec(),
-                want,
-                "phase={phase} rows={rows}"
+                view.linear(&x).unwrap().to_float32().unwrap().to_vec(),
+                original.linear(&x).unwrap().to_float32().unwrap().to_vec()
             );
-            for (start, original) in [(0, &a), (48, &b)] {
-                let view = joined.slice_rows(start, 48).unwrap();
-                assert_eq!(
-                    view.linear(&x).unwrap().to_float32().unwrap().to_vec(),
-                    original.linear(&x).unwrap().to_float32().unwrap().to_vec()
-                );
-                assert_eq!(
-                    view.values.to_float32().unwrap().to_vec(),
-                    original.values.to_float32().unwrap().to_vec()
-                );
-            }
+            assert_eq!(
+                view.values.to_float32().unwrap().to_vec(),
+                original.values.to_float32().unwrap().to_vec()
+            );
         }
         // Reproduce the actual cache state after a singleton projection.
         // Short verification windows must use the two original N=48
@@ -312,25 +308,19 @@ fn failed_bank_load_releases_banks_before_the_retry() {
         result.unwrap();
     }
     assert!(!store.banks.is_empty());
-    {
-        {
-            assert!(
-                store
-                    .banks
-                    .keys()
-                    .all(|name| is_fixed_projection(name, &store.tensors[name]))
-            );
-            assert_eq!(store.cache_bytes, store.bank_bytes);
-            assert_eq!(
-                store.plan.resident_bank_bytes.load(Ordering::Relaxed),
-                store.bank_bytes
-            );
-            assert!(store.bank_bytes < store.plan.hot_bytes);
-            assert!(
-                store.cache.is_empty() && store.recency.is_empty() && store.protected.is_empty()
-            );
-        }
-    }
+    assert!(
+        store
+            .banks
+            .keys()
+            .all(|name| is_fixed_projection(name, &store.tensors[name]))
+    );
+    assert_eq!(store.cache_bytes, store.bank_bytes);
+    assert_eq!(
+        store.plan.resident_bank_bytes.load(Ordering::Relaxed),
+        store.bank_bytes
+    );
+    assert!(store.bank_bytes < store.plan.hot_bytes);
+    assert!(store.cache.is_empty() && store.recency.is_empty() && store.protected.is_empty());
 }
 
 #[test]
@@ -390,21 +380,12 @@ fn failed_second_mtp_bank_leaves_no_partial_bank() {
     );
 }
 
-struct Cleanup(PathBuf);
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 const MTP_TEST_EXPERTS: usize = 4;
 
 /// The MTP head's routed-expert banks at their real expert shapes (four
 /// experts, BF16 in a temporary file), with each bank's source rows.
-fn real_shape_mtp_experts() -> (Vec<(String, Tensor)>, Vec<MxArray>, Cleanup) {
-    let dir = std::env::temp_dir().join(format!("qwen4-mtp-sides-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let cleanup = Cleanup(dir.clone());
+fn real_shape_mtp_experts() -> (Vec<(String, Tensor)>, Vec<MxArray>, TempDir) {
+    let dir = TempDir::new("qwen4-mtp-sides");
     let path = dir.join("experts.bin");
     let banks = [
         (MTP_EXPERT_BANKS[0], 1280, 2560),
@@ -435,7 +416,7 @@ fn real_shape_mtp_experts() -> (Vec<(String, Tensor)>, Vec<MxArray>, Cleanup) {
         sources.push(MxArray::from_bfloat16(&bits, &[rows as i64, width as i64]).unwrap());
     }
     std::fs::write(&path, &payload).unwrap();
-    (tensors, sources, cleanup)
+    (tensors, sources, dir)
 }
 
 /// The draft gate_up bank at its real expert shape (1280 x 2560, a K the
@@ -516,6 +497,9 @@ fn mtp_gate_up_bank_holds_f32_sides_with_the_f16_gather_bits() {
 /// and declines them only when that is refused too.
 /// MUTATIONS: no f16 retry -> "the f32 gate_up staging"; the retry for
 /// any layout -> `failed_second_mtp_bank_leaves_no_partial_bank`.
+/// The load keeps the f16 retry: a host that refuses the f32
+/// gate_up staging gets the f16 layout, one that refuses both loads
+/// without draft banks.
 #[test]
 fn refused_f32_draft_banks_fall_back_to_the_f16_layout() {
     let (experts, _, _cleanup) = real_shape_mtp_experts();
@@ -578,27 +562,7 @@ fn refused_f32_draft_banks_fall_back_to_the_f16_layout() {
         }
         assert_eq!(seen, want, "{why}");
     }
-}
-
-/// The load keeps the f16 retry: a host that refuses the f32
-/// gate_up staging gets the f16 layout, one that refuses both loads
-/// without draft banks.
-#[test]
-fn the_load_retries_the_f16_layout_when_f32_is_refused() {
-    let (experts, _, _cleanup) = real_shape_mtp_experts();
-    let bytes = |n: usize, width: usize, eighths: usize| {
-        (MTP_TEST_EXPERTS * n * width * eighths / 8) as u64
-    };
-    let (wide, narrow, down) = (
-        bytes(1280, 2560, 10),
-        bytes(1280, 2560, 9),
-        bytes(2560, 640, 9),
-    );
-    let staging = |bank: u64| 2 * bank + mlx_core::models::qwen4_exp::memory::WORKING_BYTES;
-    for (refused, built) in [
-        (vec![staging(wide)], true),
-        (vec![staging(wide), staging(narrow)], false),
-    ] {
+    for (refused, built) in [(vec![wide_up], true), (vec![wide_up, narrow_up], false)] {
         let mut s = Store::open_fixture(&fixture().join("bf16/paged"), None).unwrap();
         s.tensors.extend(experts.iter().cloned());
         let mut seen = Vec::new();
@@ -611,7 +575,7 @@ fn the_load_retries_the_f16_layout_when_f32_is_refused() {
             }
         })
         .unwrap();
-        assert_eq!(seen[..2], [staging(wide), staging(narrow)], "built={built}");
+        assert_eq!(seen[..2], [wide_up, narrow_up], "built={built}");
         if built {
             assert_eq!(s.mtp_bank_bytes().unwrap(), narrow + down);
             let bank = s.resident_bank(MTP_EXPERT_BANKS[0]).unwrap();
@@ -628,93 +592,53 @@ fn the_load_retries_the_f16_layout_when_f32_is_refused() {
 }
 
 #[test]
-fn partial_projection_banks_use_actual_sizes_and_preserve_expert_lru() {
-    for path in [fixture(), fixture().join("model.gguf")] {
-        let mut s = Store::open_metadata(&path, Some(&Store::fixture_pack_root())).unwrap();
-        let bytes: u64 = s
-            .tensors
-            .iter()
-            .filter(|(name, t)| is_fixed_projection(name, t))
-            .map(|(name, t)| t.bank_bytes(name).unwrap())
-            .sum();
-        assert!(bytes > 0);
-        s.cache_limit = bytes * 4 - 1;
-        assert!(s.projection_bank_names().unwrap().is_empty());
-        s.cache_limit = bytes * 4;
-        let names = s.projection_bank_names().unwrap();
-        assert!(!names.is_empty());
-        assert_eq!(
-            s.bytes_read, 0,
-            "budget selection must read only descriptors"
-        );
-
-        // A metadata-only fixture can exercise the bank preparation without
-        // requesting tens of GiB from the machine running these tests.
-        s.cache_limit = CACHE_BYTES;
-        s.prepare_fixture_hot().unwrap();
-        assert_eq!(s.bank_bytes, bytes);
-        assert_eq!(s.cache_bytes, bytes);
-        assert_eq!(s.plan.resident_bank_bytes.load(Ordering::Relaxed), bytes);
-        assert!(s.cache.is_empty());
-        assert_eq!(s.banks.len(), names.len());
-        assert!(
-            s.banks
-                .keys()
-                .all(|n| is_fixed_projection(n, &s.tensors[n]))
-        );
-        let loaded = s.bytes_read;
-        let mut control = Store::open_metadata(&path, Some(&Store::fixture_pack_root())).unwrap();
-        for name in names {
-            let rows = s.descriptor(&name).unwrap().rows().unwrap();
-            for start in [0, rows - 1] {
-                let got = s
-                    .read(&name, start, 1)
-                    .unwrap()
-                    .dense()
-                    .unwrap()
-                    .to_float32()
-                    .unwrap();
-                let want = control
-                    .read(&name, start, 1)
-                    .unwrap()
-                    .dense()
-                    .unwrap()
-                    .to_float32()
-                    .unwrap();
-                assert_eq!(&*got, &*want, "partial bank changed {name}, row {start}");
-            }
-        }
-        assert_eq!(s.bytes_read, loaded);
-        let expert = s
-            .tensors
-            .keys()
-            .find(|n| n.contains(".experts.") || n.contains("_exps."))
-            .unwrap()
-            .clone();
-        assert!(!s.banks.contains_key(&expert));
-        s.read(&expert, 0, 1).unwrap();
-        assert!(s.cache_bytes > bytes);
-        s.evict_to(bytes).unwrap();
-        assert!(s.cache.is_empty(), "expert rows must remain evictable");
-        assert_eq!(s.cache_bytes, s.bank_bytes);
-    }
-}
-
-#[test]
-fn projection_banks_preserve_rows_and_leave_lookup_and_auxiliary_weights_cold() {
-    for path in [fixture(), fixture().join("bf16/paged/model.gguf")] {
+fn projection_banks_preserve_rows_expert_lru_and_cold_weights() {
+    for (path, budget_and_lru) in [
+        (fixture(), true),
+        (fixture().join("model.gguf"), true),
+        (fixture().join("bf16/paged/model.gguf"), false),
+    ] {
         let mut s = Store::open_metadata(&path, Some(&Store::fixture_pack_root())).unwrap();
         assert_eq!(s.bytes_read, 0);
+        let mut budget = None;
+        if budget_and_lru {
+            let bytes: u64 = s
+                .tensors
+                .iter()
+                .filter(|(name, t)| is_fixed_projection(name, t))
+                .map(|(name, t)| t.bank_bytes(name).unwrap())
+                .sum();
+            assert!(bytes > 0);
+            s.cache_limit = bytes * 4 - 1;
+            assert!(s.projection_bank_names().unwrap().is_empty());
+            s.cache_limit = bytes * 4;
+            let names = s.projection_bank_names().unwrap();
+            assert!(!names.is_empty());
+            assert_eq!(
+                s.bytes_read, 0,
+                "budget selection must read only descriptors"
+            );
+            // A metadata-only fixture can exercise the bank preparation without
+            // requesting tens of GiB from the machine running these tests.
+            s.cache_limit = CACHE_BYTES;
+            budget = Some((bytes, names.len()));
+        }
         s.prepare_fixture_hot().unwrap();
         assert_eq!(s.cache_bytes, s.bank_bytes);
         assert!(s.cache.is_empty());
+        assert!(!s.banks.is_empty());
         assert!(s.banks.keys().all(|name| is_hot(name)));
         assert!(
             s.banks
                 .keys()
                 .all(|name| is_fixed_projection(name, &s.tensors[name]))
         );
-        assert!(!s.banks.is_empty());
+        if let Some((bytes, names)) = budget {
+            assert_eq!(s.bank_bytes, bytes);
+            assert_eq!(s.cache_bytes, bytes);
+            assert_eq!(s.plan.resident_bank_bytes.load(Ordering::Relaxed), bytes);
+            assert_eq!(s.banks.len(), names);
+        }
         let reads = s.bytes_read;
         let mut reference = Store::open_metadata(&path, Some(&Store::fixture_pack_root())).unwrap();
         for name in s.banks.keys().cloned().collect::<Vec<_>>() {
@@ -739,16 +663,31 @@ fn projection_banks_preserve_rows_and_leave_lookup_and_auxiliary_weights_cold() 
             assert!(s.read(&name, rows, 1).is_err());
         }
         assert_eq!(s.bytes_read, reads);
-        for name in [
-            "token_embd.weight",
-            "embed_tokens.weight",
-            "per_layer_token_embd.weight",
-            "layers.0.ple_embedding.ngram_embedding.weight",
-            "mtp.fc_embedding.weight",
-            "visual.patch_embed.proj.weight",
-        ] {
-            assert!(!is_hot(name), "cold tensor was selected: {name}");
-        }
+        let Some((bytes, _)) = budget else {
+            continue;
+        };
+        let expert = s
+            .tensors
+            .keys()
+            .find(|n| n.contains(".experts.") || n.contains("_exps."))
+            .unwrap()
+            .clone();
+        assert!(!s.banks.contains_key(&expert));
+        s.read(&expert, 0, 1).unwrap();
+        assert!(s.cache_bytes > bytes);
+        s.evict_to(bytes).unwrap();
+        assert!(s.cache.is_empty(), "expert rows must remain evictable");
+        assert_eq!(s.cache_bytes, s.bank_bytes);
+    }
+    for name in [
+        "token_embd.weight",
+        "embed_tokens.weight",
+        "per_layer_token_embd.weight",
+        "layers.0.ple_embedding.ngram_embedding.weight",
+        "mtp.fc_embedding.weight",
+        "visual.patch_embed.proj.weight",
+    ] {
+        assert!(!is_hot(name), "cold tensor was selected: {name}");
     }
 }
 

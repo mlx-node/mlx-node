@@ -15,6 +15,9 @@ use mlx_core::transformer::KvFormat;
 use std::path::Path;
 use std::path::PathBuf;
 
+use crate::support::TempDir;
+use crate::support::compact_35b_config;
+
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 /// Splash `engine_memory_plan_test` `kStudio` (M5 Max 36 GB) working set.
@@ -47,6 +50,52 @@ fn live(active: u64) -> LiveMemory {
     }
 }
 
+/// [`plan_store`] of the 36 GB [`inventory`].
+fn store_of(
+    c: &Config,
+    live: LiveMemory,
+    max_memory: Option<u64>,
+    max_context: Option<u32>,
+    has_mtp: bool,
+    disk: bool,
+    draft: DraftPrice,
+) -> StoreDecision {
+    plan_store(
+        "Qwen4Exp",
+        c,
+        &inventory(),
+        live,
+        max_memory,
+        max_context,
+        has_mtp,
+        disk,
+        draft,
+    )
+    .unwrap()
+}
+
+/// [`estimate`] of the 36 GB [`inventory`] with the disk tier off.
+fn estimate_of(
+    c: &Config,
+    live: LiveMemory,
+    max_memory: Option<u64>,
+    max_context: Option<u32>,
+    has_mtp: bool,
+    draft: DraftPrice,
+) -> napi::Result<Qwen4ExpContextEstimate> {
+    estimate(
+        "Qwen4Exp",
+        c,
+        &inventory(),
+        live,
+        max_memory,
+        max_context,
+        has_mtp,
+        false,
+        draft,
+    )
+}
+
 /// The store plan, then the engine plan of the loaded weights with the
 /// store at its cap.
 fn load(has_mtp: bool) -> (StoreDecision, MemoryPlan) {
@@ -63,18 +112,7 @@ pub(crate) fn load_with(
         working_set_bytes: working_set,
         ..live(active)
     };
-    let decision = plan_store(
-        "Qwen4Exp",
-        c,
-        &inventory(),
-        at(0),
-        None,
-        None,
-        has_mtp,
-        false,
-        DraftPrice::default(),
-    )
-    .unwrap();
+    let decision = store_of(c, at(0), None, None, has_mtp, false, DraftPrice::default());
     let held_back = decision.store.expert_cap_bytes + decision.store.row_cache_bytes;
     let plan = plan_engine(
         "Qwen4Exp",
@@ -224,25 +262,55 @@ fn replan_after_load_keeps_the_allowance() {
 /// The pool starts at the plan's runway, grows by 165-block extents to its
 /// pages and probes each growth against the plan's ceiling. Mutation: build
 /// the pool at its maximum in `paged::create` → red (2,080 blocks).
+/// An int8 load builds an int8 pool: 423,936-byte blocks (K/V, their f32
+/// scale planes and the index keys), the 256-page runway, the plan's 2,304
+/// pages.
+/// Mutation D1: `pool_block` keeps BF16 for an int8 config → red.
 #[test]
 fn pool_starts_at_the_runway_and_grows_to_the_plan() {
-    let c = flash_next_config();
-    let (_, plan) = load(false);
-    let pool = plan.pool.unwrap();
-    let adapter =
-        mlx_core::models::qwen4_exp::paged::create(&c, &pool, plan.ceiling_bytes()).unwrap();
-    assert_eq!(adapter.block_capacity(), 96);
-    let telemetry = adapter.block_telemetry().unwrap();
-    assert_eq!(telemetry.max_total_blocks, 2_080);
-    assert_eq!(adapter.extent_growth_blocks(), Some(165));
-    assert_eq!(adapter.memory_ceiling(), Some(plan.ceiling_bytes()));
-    assert_eq!(adapter.bytes_per_block().unwrap(), PHYSICAL_BLOCK);
+    use mlx_paged_attn::metal::MetalDtype;
+    let int8 = int8_config();
+    for (c, plan, dtype, block, runway, max_blocks, extent) in [
+        (
+            flash_next_config(),
+            load(false).1,
+            MetalDtype::BFloat16,
+            PHYSICAL_BLOCK,
+            96,
+            2_080,
+            Some(165),
+        ),
+        (
+            int8.clone(),
+            load_with(&int8, false, STUDIO_WORKING_SET).1,
+            MetalDtype::Int8,
+            423_936,
+            256,
+            2_304,
+            None,
+        ),
+    ] {
+        let pool = plan.pool.unwrap();
+        let adapter =
+            mlx_core::models::qwen4_exp::paged::create(&c, &pool, plan.ceiling_bytes()).unwrap();
+        assert_eq!(adapter.cache_dtype(), dtype);
+        assert_eq!(adapter.bytes_per_block().unwrap(), block, "{dtype:?}");
+        assert_eq!(adapter.block_capacity(), runway, "{dtype:?}");
+        let telemetry = adapter.block_telemetry().unwrap();
+        assert_eq!(telemetry.max_total_blocks, max_blocks, "{dtype:?}");
+        if let Some(extent) = extent {
+            assert_eq!(adapter.extent_growth_blocks(), Some(extent));
+            assert_eq!(adapter.memory_ceiling(), Some(plan.ceiling_bytes()));
+        }
+    }
 }
 
 /// The context limits publish the plan: the one window and the pool's
 /// pages, the trained window, the rest-of-window rules and the page format.
+/// A cap bounds the published window; the trained one stays native.
 /// Mutation: publish the trained window as the effective one in
 /// `Qwen4ExpContextLimits::from_plan` → red (262,144).
+/// Mutation: no cap in `from_plan` → red (65,536).
 #[test]
 fn context_limits_publish_the_plan() {
     let c = flash_next_config();
@@ -265,6 +333,10 @@ fn context_limits_publish_the_plan() {
     let limits =
         mlx_core::models::qwen4_exp::Qwen4ExpContextLimits::from_plan(&c, &mtp, 262_144).unwrap();
     assert_eq!(limits.effective_window_tokens, 65_536);
+    let capped =
+        mlx_core::models::qwen4_exp::Qwen4ExpContextLimits::from_plan(&c, &mtp, 50_000).unwrap();
+    assert_eq!(capped.effective_window_tokens, 50_000);
+    assert_eq!(capped.trained_window_tokens, 262_144);
     let int8 = int8_config();
     let (_, plan) = load_with(&int8, false, STUDIO_WORKING_SET);
     let limits =
@@ -281,18 +353,7 @@ fn context_limits_publish_the_plan() {
 #[test]
 fn estimate_is_the_load_plan() {
     let c = flash_next_config();
-    let ar = estimate(
-        "Qwen4Exp",
-        &c,
-        &inventory(),
-        live(0),
-        None,
-        None,
-        false,
-        false,
-        DraftPrice::default(),
-    )
-    .unwrap();
+    let ar = estimate_of(&c, live(0), None, None, false, DraftPrice::default()).unwrap();
     assert_eq!(
         ar,
         Qwen4ExpContextEstimate {
@@ -301,40 +362,23 @@ fn estimate_is_the_load_plan() {
         }
     );
     assert_eq!(ar.window_tokens, 65_536);
-    let mtp = estimate(
-        "Qwen4Exp",
-        &c,
-        &inventory(),
-        live(0),
-        None,
-        None,
-        true,
-        false,
-        DraftPrice::default(),
-    )
-    .unwrap();
+    let mtp = estimate_of(&c, live(0), None, None, true, DraftPrice::default()).unwrap();
     assert_eq!(mtp.window_tokens, 65_536);
-    let int8 = estimate(
-        "Qwen4Exp",
+    let int8 = estimate_of(
         &int8_config(),
-        &inventory(),
         live(0),
         None,
         None,
-        false,
         false,
         DraftPrice::default(),
     )
     .unwrap();
     assert_eq!(int8.window_tokens, 65_536);
-    let lower = estimate(
-        "Qwen4Exp",
+    let lower = estimate_of(
         &c,
-        &inventory(),
         live(0),
         Some(16 << 30),
         None,
-        false,
         false,
         DraftPrice::default(),
     )
@@ -404,48 +448,31 @@ fn flash_next_allowance_is_the_requested_context() {
     let transient = |window: u32| transient(&c, window);
     let pool = pool_input(&c, &transient, &|_| 0);
     let ar = |dynamic: u64| pool.plan_at(dynamic).lane.window.maximum();
-    let decision = plan_store(
-        "Qwen4Exp",
+    let decision = store_of(
         &c,
-        &inventory(),
         live(0),
         None,
         Some(102_400),
         false,
         false,
         DraftPrice::default(),
-    )
-    .unwrap();
+    );
     assert_eq!(decision.states, states_reserve(&c, false, 102_400));
     assert_eq!(
         decision.allowance,
         allowance_dynamic_bytes(&[&ar], 102_400) + decision.states
     );
-    let estimate = estimate(
-        "Qwen4Exp",
+    let estimate = estimate_of(
         &c,
-        &inventory(),
         live(0),
         None,
         Some(102_400),
-        false,
         false,
         DraftPrice::default(),
     )
     .unwrap();
     assert_eq!(estimate.window_tokens, 102_400);
-    let unset = plan_store(
-        "Qwen4Exp",
-        &c,
-        &inventory(),
-        live(0),
-        None,
-        None,
-        false,
-        false,
-        DraftPrice::default(),
-    )
-    .unwrap();
+    let unset = store_of(&c, live(0), None, None, false, false, DraftPrice::default());
     assert_eq!(unset.states, states_reserve(&c, false, 65_536));
     assert_eq!(
         unset.allowance,
@@ -458,14 +485,11 @@ fn flash_next_allowance_is_the_requested_context() {
 #[test]
 fn flash_next_context_above_the_plan_is_refused() {
     let c = flash_next_config();
-    let error = estimate(
-        "Qwen4Exp",
+    let error = estimate_of(
         &c,
-        &inventory(),
         live(0),
         Some(8 << 30),
         Some(131_072),
-        false,
         false,
         DraftPrice::default(),
     )
@@ -501,55 +525,13 @@ fn flash_next_400k_serves_the_yarn_window() {
         active_bytes: 0,
         registered_pool_bytes: 0,
     };
-    let estimate = estimate(
-        "Qwen4Exp",
-        &c,
-        &inventory(),
-        large,
-        None,
-        Some(409_600),
-        false,
-        false,
-        DraftPrice::default(),
-    )
-    .unwrap();
+    let estimate =
+        estimate_of(&c, large, None, Some(409_600), false, DraftPrice::default()).unwrap();
     assert_eq!(estimate.window_tokens, 409_600);
-}
-
-/// The published window is at most the cap, the trained one stays native.
-/// Mutation: no cap in `from_plan` → red (65,536).
-#[test]
-fn flash_next_limits_publish_the_cap() {
-    let c = flash_next_config();
-    let (_, mtp) = load(true);
-    let limits =
-        mlx_core::models::qwen4_exp::Qwen4ExpContextLimits::from_plan(&c, &mtp, 50_000).unwrap();
-    assert_eq!(limits.effective_window_tokens, 50_000);
-    assert_eq!(limits.trained_window_tokens, 262_144);
 }
 
 /// Splash `engine_memory_plan_test` M3 Pro working set.
 const M3_PRO_WORKING_SET: u64 = 28_991_029_248;
-
-/// An int8 load builds an int8 pool: 423,936-byte blocks (K/V, their f32
-/// scale planes and the index keys), the 256-page runway, the plan's 2,304
-/// pages.
-/// Mutation D1: `pool_block` keeps BF16 for an int8 config → red.
-#[test]
-fn flash_next_pool_follows_kv_format() {
-    let c = int8_config();
-    let (_, plan) = load_with(&c, false, STUDIO_WORKING_SET);
-    let pool = plan.pool.unwrap();
-    let adapter =
-        mlx_core::models::qwen4_exp::paged::create(&c, &pool, plan.ceiling_bytes()).unwrap();
-    assert_eq!(
-        adapter.cache_dtype(),
-        mlx_paged_attn::metal::MetalDtype::Int8
-    );
-    assert_eq!(adapter.bytes_per_block().unwrap(), 423_936);
-    assert_eq!(adapter.block_capacity(), 256);
-    assert_eq!(adapter.block_telemetry().unwrap().max_total_blocks, 2_304);
-}
 
 /// The pool block is the priced page in both formats (Splash
 /// `bytesPerModelPage`): K/V, scales and the indexer's pooled keys in the
@@ -746,18 +728,7 @@ fn the_load_plan_books_the_state_staging() {
     assert_eq!(state_staging(&c, true, false), 0);
     assert_eq!(state_staging(&c, false, false), 0);
     let (_, without) = load_with(&c, false, STUDIO_WORKING_SET);
-    let decision = plan_store(
-        "Qwen4Exp",
-        &c,
-        &inventory(),
-        live(0),
-        None,
-        None,
-        false,
-        true,
-        DraftPrice::default(),
-    )
-    .unwrap();
+    let decision = store_of(&c, live(0), None, None, false, true, DraftPrice::default());
     let held_back = decision.store.expert_cap_bytes + decision.store.row_cache_bytes;
     let with = plan_engine(
         "Qwen4Exp",
@@ -1092,14 +1063,18 @@ fn a_whole_store_with_little_slack_leaves_room_for_three_states() {
     }
 }
 
+/// A draft checkpoint directory holding `config` as its `config.json`.
+fn draft_dir(config: serde_json::Value) -> TempDir {
+    let dir = TempDir::new("mlx-qwen4-draft");
+    std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    dir
+}
+
 /// The released Flash Next DFlash2 config (`config.json` of
 /// `incoai/Qwen3.8-Flash-Next-DFlash2`), read by the checkpoint parser.
 fn flash_next_draft_config() -> DFlash2Config {
-    let dir = std::env::temp_dir().join(format!("mlx-qwen4-draft-price-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("config.json"),
-        serde_json::json!({
+    read_dflash2_config(
+        draft_dir(serde_json::json!({
             "architectures": ["DFlash2DraftModel"],
             "dflash_config": {
                 "block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2,
@@ -1116,13 +1091,10 @@ fn flash_next_draft_config() -> DFlash2Config {
             "num_hidden_layers": 5, "num_key_value_heads": 8, "num_target_layers": 48,
             "rms_norm_eps": 1e-6, "rope_parameters": {"rope_theta": 10_000, "rope_type": "default"},
             "sliding_window": 2048, "vocab_size": 248_320
-        })
-        .to_string(),
+        }))
+        .path(),
     )
-    .unwrap();
-    let config = read_dflash2_config(&dir);
-    std::fs::remove_dir_all(&dir).unwrap();
-    config.unwrap()
+    .unwrap()
 }
 
 /// The released draft on the Flash Next geometry: a 42,106,880-byte K/V
@@ -1154,18 +1126,7 @@ fn the_draft_is_priced_in_the_lane_and_the_plan() {
         ..live(active)
     };
     let plan_of = |draft: DraftPrice| {
-        let decision = plan_store(
-            "Qwen4Exp",
-            &c,
-            &inventory(),
-            live_at(draft.weights),
-            None,
-            None,
-            false,
-            false,
-            draft,
-        )
-        .unwrap();
+        let decision = store_of(&c, live_at(draft.weights), None, None, false, false, draft);
         let held_back = decision.store.expert_cap_bytes + decision.store.row_cache_bytes;
         let plan = plan_engine(
             "Qwen4Exp",
@@ -1202,117 +1163,27 @@ fn the_draft_is_priced_in_the_lane_and_the_plan() {
     assert_eq!(drafted_plan.footprint.draft_weights_bytes, price.weights);
     assert_eq!(plain_plan.footprint.draft_weights_bytes, 0);
     assert_eq!(drafted_plan.pool.unwrap().lane.window.maximum(), 65_536);
-    let estimate_of = |draft: DraftPrice| {
-        estimate(
-            "Qwen4Exp",
-            &c,
-            &inventory(),
-            live_at(0),
-            None,
-            Some(65_536),
-            false,
-            false,
-            draft,
-        )
-        .unwrap()
-    };
-    assert_eq!(estimate_of(price).window_tokens, 65_536);
+    assert_eq!(
+        estimate_of(&c, live_at(0), None, Some(65_536), false, price)
+            .unwrap()
+            .window_tokens,
+        65_536
+    );
     let squeezed = DraftPrice {
         weights: 24 * GIB,
         ..price
     };
     assert!(
-        estimate(
-            "Qwen4Exp",
-            &c,
-            &inventory(),
-            live_at(0),
-            None,
-            Some(65_536),
-            false,
-            false,
-            squeezed
-        )
-        .is_err(),
+        estimate_of(&c, live_at(0), None, Some(65_536), false, squeezed).is_err(),
         "an estimate counts the draft's weights"
     );
-}
-
-/// The pin: a load with no draft plans what it planned before the draft had
-/// a price, on every plan fixture the tests above record (the numbers are
-/// theirs): the 36 GB input with and without the MTP head, the logged load at 71G
-/// and with no bound.
-#[test]
-fn a_load_with_no_draft_plans_as_before() {
-    let c = flash_next_config();
-    let (decision, plan) = load(false);
-    let states = states_reserve(&c, false, 65_536);
-    assert_eq!(
-        (decision.store, decision.allowance, decision.states),
-        (
-            StorePlan {
-                whole: false,
-                expert_cap_bytes: 14_459_363_158 - states,
-                row_cache_bytes: 1_744_830_464,
-            },
-            4_468_093_952 + states,
-            states
-        ),
-        "36 GB, no head"
-    );
-    let pool = plan.pool.unwrap();
-    assert_eq!(
-        (
-            pool.lane.window.maximum(),
-            pool.runway_blocks,
-            pool.max_blocks
-        ),
-        (65_536, 96, 2_080),
-        "36 GB, no head: the pool"
-    );
-    assert_eq!(plan.footprint.draft_weights_bytes, 0);
-    let (_, mtp_plan) = load(true);
-    assert_eq!(
-        mtp_plan.pool.unwrap().lane.window.maximum(),
-        65_536,
-        "36 GB, head"
-    );
-    let logged = int8_config();
-    let (bounded, bounded_plan) = logged_load(Some(LOGGED_71G));
-    assert_eq!(
-        bounded.store.expert_cap_bytes + bounded.states,
-        LOGGED_71G_CAP_WITH_INT8_STAGING,
-        "71G"
-    );
-    assert_eq!(bounded.states, STORED_STATES * logged_state(&logged), "71G");
-    assert_eq!(
-        bounded_plan.pool.unwrap().lane.window.maximum(),
-        65_536,
-        "71G"
-    );
-    let (whole, whole_plan) = logged_load(None);
-    assert!(whole.store.whole, "no bound");
-    assert_eq!(
-        whole_plan.pool.unwrap().lane.window.maximum(),
-        262_144,
-        "no bound"
-    );
-    for window in [65_536u32, 262_144] {
-        assert_eq!(lane_state(&c, false, DraftPrice::default())(window), 0);
-    }
 }
 
 /// The released Qwen4-35B-A3B DFlash2 config (`RadixArk/Qwen4-35B-A3B-Dflash2`),
 /// with `num_target_layers: null`, `is_causal: true`, `16Q/2KV/128D`.
 fn qwen4_35b_draft_config() -> DFlash2Config {
-    let dir = std::env::temp_dir().join(format!(
-        "mlx-qwen4-35b-draft-price-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("config.json"),
-        serde_json::json!({
+    read_dflash2_config(
+        draft_dir(serde_json::json!({
             "architectures": ["DFlash2DraftModel"],
             "attention_value_scale": null,
             "dflash_config": {
@@ -1343,27 +1214,10 @@ fn qwen4_35b_draft_config() -> DFlash2Config {
             "rope_parameters": {"rope_theta": 10_000_000, "rope_type": "default"},
             "sliding_window": 2048,
             "vocab_size": 248_320
-        })
-        .to_string(),
+        }))
+        .path(),
     )
-    .unwrap();
-    let config = read_dflash2_config(&dir);
-    std::fs::remove_dir_all(&dir).unwrap();
-    config.unwrap()
-}
-
-fn qwen4_35b_config() -> Config {
-    let mut c = flash_next_config();
-    c.hidden_size = 2048;
-    c.num_hidden_layers = 40;
-    c.num_attention_heads = 16;
-    c.num_experts = 256;
-    c.num_experts_per_tok = 8;
-    c.moe_intermediate_size = 512;
-    c.shared_expert_intermediate_size = 512;
-    c.linear_num_value_heads = 32;
-    c.ple_embed_dim = 2048;
-    c
+    .unwrap()
 }
 
 /// A DFlash2 draft takes precedence over an inline `blk.{L}` or auxiliary MTP
@@ -1372,7 +1226,7 @@ fn qwen4_35b_config() -> Config {
 /// double-charging MTP alongside DFlash2.
 #[test]
 fn the_head_and_a_draft_do_not_load_together() {
-    let c = qwen4_35b_config();
+    let c = compact_35b_config();
 
     let mut store = mlx_core::models::qwen4_exp::weights::Store::open_descriptors(
         &mlx_core_tests::fixture("qwen4-exp/bf16"),
@@ -1511,39 +1365,32 @@ fn auto_draft_discovery_pairs_qwen4_35b_without_cross_pairing_flash_next() {
 
 #[test]
 fn draft_price_of_checkpoint_rejects_out_of_range_next_attn_mix_layer() {
-    let c = qwen4_35b_config();
-    let dir = std::env::temp_dir().join(format!("mlx-qwen4-35b-bad-tap-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("config.json"),
-        serde_json::json!({
-            "architectures": ["DFlash2DraftModel"],
-            "dflash_config": {
-                "block_size": 8,
-                "conv_group_size": 16,
-                "conv_kernel_size": 2,
-                "mask_token_id": 248_070,
-                "selector_rank": 256,
-                "selector_top_k": 16,
-                "target_layer_ids": [1, 8, 16, 24, 39]
-            },
-            "head_dim": 128,
-            "hidden_size": 2048,
-            "intermediate_size": 6144,
-            "is_causal": true,
-            "layer_types": ["sliding_attention"],
-            "max_position_embeddings": 262_144,
-            "num_attention_heads": 16,
-            "num_hidden_layers": 1,
-            "num_key_value_heads": 2,
-            "num_target_layers": null,
-            "rms_norm_eps": 1e-6,
-            "sliding_window": 2048,
-            "vocab_size": 248_320
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let c = compact_35b_config();
+    let dir = draft_dir(serde_json::json!({
+        "architectures": ["DFlash2DraftModel"],
+        "dflash_config": {
+            "block_size": 8,
+            "conv_group_size": 16,
+            "conv_kernel_size": 2,
+            "mask_token_id": 248_070,
+            "selector_rank": 256,
+            "selector_top_k": 16,
+            "target_layer_ids": [1, 8, 16, 24, 39]
+        },
+        "head_dim": 128,
+        "hidden_size": 2048,
+        "intermediate_size": 6144,
+        "is_causal": true,
+        "layer_types": ["sliding_attention"],
+        "max_position_embeddings": 262_144,
+        "num_attention_heads": 16,
+        "num_hidden_layers": 1,
+        "num_key_value_heads": 2,
+        "num_target_layers": null,
+        "rms_norm_eps": 1e-6,
+        "sliding_window": 2048,
+        "vocab_size": 248_320
+    }));
     std::fs::write(dir.join("model.safetensors"), "x").unwrap();
     let err = DraftPrice::of_checkpoint("Qwen4Exp", &c, &dir).unwrap_err();
     assert!(
@@ -1551,7 +1398,6 @@ fn draft_price_of_checkpoint_rejects_out_of_range_next_attn_mix_layer() {
         "expected NextAttnMix range error, got: {}",
         err.reason
     );
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -1560,7 +1406,7 @@ fn metal_prefill_chunk_defaults_2048_for_35b_and_1024_for_flash_next() {
         return;
     }
     let flash = flash_next_config();
-    let c35b = qwen4_35b_config();
+    let c35b = compact_35b_config();
     assert_eq!(
         mlx_core::models::qwen4_exp::prefill_chunk_for(&flash),
         mlx_core::models::qwen4_exp::MAX_PREFILL_CHUNK
@@ -1906,7 +1752,7 @@ fn cuda_multilane_draft_reserve_protects_four_lanes_without_shrinking_tight_cont
 }
 
 #[test]
-fn auto_draft_discovery_and_soft_residency_gate_work_across_layouts() {
+fn auto_draft_request_and_soft_residency_gate() {
     assert_eq!(
         DraftRequest::from_options(Some("/explicit"), Some("/auto".into()), Some(false)),
         DraftRequest::Explicit(PathBuf::from("/explicit"))
@@ -1926,44 +1772,8 @@ fn auto_draft_discovery_and_soft_residency_gate_work_across_layouts() {
         }
     );
 
-    let root = std::env::temp_dir().join(format!("mlx-qwen4-autodisc-{}", uuid::Uuid::new_v4()));
-    let make_draft = |dir: &Path| {
-        std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join("config.json"), "{}").unwrap();
-        std::fs::write(dir.join("model.safetensors"), "x").unwrap();
-    };
-
-    // 1. Configless quant subfolder `qwen3.8-flash-next-gguf/UD-Q4_K_XL/*.gguf`
-    //    discovers sibling `qwen3.8-flash-next-dflash2/` beside the repo dir.
-    let quant_dir = root.join("qwen3.8-flash-next-gguf").join("UD-Q4_K_XL");
-    std::fs::create_dir_all(&quant_dir).unwrap();
-    let shard = quant_dir.join("Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf");
-    std::fs::write(&shard, "gguf").unwrap();
-    let sibling = root.join("Qwen3.8-Flash-Next-DFlash2");
-    make_draft(&sibling);
-    let found = discover_qwen4_dflash2_candidates(&shard, None);
-    assert_eq!(found, vec![sibling.clone()]);
-
-    // 2. Colocated `<repoDir>/draft/` outranks sibling `qwen3.8-flash-next-dflash2/`.
-    let repo_draft = root.join("qwen3.8-flash-next-gguf").join("draft");
-    make_draft(&repo_draft);
-    let found = discover_qwen4_dflash2_candidates(&shard, None);
-    assert_eq!(found[0], repo_draft);
-
-    // 3. Standalone flat `.gguf` inside a bare store does NOT wander above store root.
-    let flat_store = root.join("flat-store");
-    std::fs::create_dir_all(&flat_store).unwrap();
-    let flat_gguf = flat_store.join("direct.gguf");
-    std::fs::write(&flat_gguf, "gguf").unwrap();
-    assert!(
-        discover_qwen4_dflash2_candidates(&flat_gguf, None).is_empty(),
-        "standalone flat gguf must not wander above flat-store to find sibling in parent"
-    );
-
-    std::fs::remove_dir_all(&root).unwrap();
-
-    // 4. Soft residency gate rejects auto-draft when `!store.whole` (36 GB Studio)
-    //    and when a borderline host `direct_gate` would degrade.
+    // Soft residency gate rejects auto-draft when `!store.whole` (36 GB Studio)
+    // and when a borderline host `direct_gate` would degrade.
     let c = flash_next_config();
     let price = DraftPrice::of(&c, &flash_next_draft_config(), 1_210_000_000);
     let studio_live = LiveMemory {

@@ -1,4 +1,7 @@
 mod cache_tests {
+    use crate::support::TempDir;
+    use crate::support::qwen4_gguf;
+    use crate::support::rows_gguf;
     use mlx_core::array::DType;
     use mlx_core::array::MxArray;
     use mlx_core::models::qwen4_exp::weights::*;
@@ -19,15 +22,7 @@ mod cache_tests {
         const WIDTH: usize = 160;
         const ROWS: usize = 7;
         let value = |r: usize, c: usize| ((r * ROWS + c) % 128) as f32 - 64.0;
-        let dir = std::env::temp_dir().join(format!("qwen4-ple-rows-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = Cleanup(dir.clone());
+        let dir = TempDir::new("qwen4-ple-rows");
         for ty in [GgufTensorType::BF16, GgufTensorType::F16] {
             let payload: Vec<u8> = (0..ROWS)
                 .flat_map(|r| (0..WIDTH).map(move |c| (r, c)))
@@ -77,41 +72,14 @@ mod cache_tests {
 
     #[test]
     fn pq2_gguf_is_rejected_during_store_indexing() {
-        let dir = std::env::temp_dir().join(format!("qwen4-pq2-reject-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = Cleanup(dir.clone());
-        let string = |bytes: &mut Vec<u8>, value: &str| {
-            bytes.extend((value.len() as u64).to_le_bytes());
-            bytes.extend(value.bytes());
-        };
+        let dir = TempDir::new("qwen4-pq2-reject");
         let write = |path: &Path, name: &str, ty: GgufTensorType, index: u32, count: u32| {
-            let mut bytes = b"GGUF".to_vec();
-            bytes.extend(3u32.to_le_bytes());
-            bytes.extend(1u64.to_le_bytes());
-            bytes.extend(3u64.to_le_bytes());
-            string(&mut bytes, "general.architecture");
-            bytes.extend(8u32.to_le_bytes());
-            string(&mut bytes, "qwen4exp");
-            for (key, value) in [("split.no", index), ("split.count", count)] {
-                string(&mut bytes, key);
-                bytes.extend(4u32.to_le_bytes());
-                bytes.extend(value.to_le_bytes());
-            }
-            string(&mut bytes, name);
-            bytes.extend(2u32.to_le_bytes());
-            bytes.extend(128u64.to_le_bytes());
-            bytes.extend(1u64.to_le_bytes());
-            bytes.extend((ty as u32).to_le_bytes());
-            bytes.extend(0u64.to_le_bytes());
-            let payload_bytes = 128 / ty.block_size() * ty.type_size();
-            bytes.resize(bytes.len().div_ceil(32) * 32 + payload_bytes, 0);
-            fs::write(path, bytes).unwrap();
+            let payload = vec![0; 128 / ty.block_size() * ty.type_size()];
+            let split = [
+                ("split.no", GgufMetaValue::Uint32(index)),
+                ("split.count", GgufMetaValue::Uint32(count)),
+            ];
+            fs::write(path, qwen4_gguf(&split, &[(name, &[128, 1], ty, &payload)])).unwrap();
         };
         let supported = dir.join("supported.gguf");
         write(&supported, "supported.weight", GgufTensorType::Q4_0, 0, 1);
@@ -192,7 +160,7 @@ mod cache_tests {
     fn fixture_forward_headroom_isolated_from_production_guard() {
         let path = mlx_core_tests::fixture("qwen4-exp");
         let fixture = Store::open_fixture(&path, None).unwrap();
-        let production = Store::open_metadata(&path, None).unwrap();
+        let mut production = Store::open_metadata(&path, None).unwrap();
         let checked = std::cell::Cell::new(0);
         let unavailable = || {
             checked.set(checked.get() + 1);
@@ -202,22 +170,11 @@ mod cache_tests {
         assert_eq!(checked.get(), 0, "tiny fixture queried production reserves");
         assert!(production.check_forward_headroom_with(unavailable).is_err());
         assert_eq!(checked.get(), 1, "production skipped its headroom check");
-    }
-
-    #[test]
-    fn direct_store_keeps_the_forward_headroom_guard() {
-        let path = mlx_core_tests::fixture("qwen4-exp");
-        let mut production = Store::open_metadata(&path, None).unwrap();
         production.plan.direct = true;
-        let checked = std::cell::Cell::new(0);
-        let unavailable = || {
-            checked.set(checked.get() + 1);
-            Err(err("simulated exhausted system headroom"))
-        };
         assert!(production.check_forward_headroom_with(unavailable).is_err());
         assert_eq!(
             checked.get(),
-            1,
+            2,
             "direct store skipped the forward headroom check"
         );
     }
@@ -438,59 +395,11 @@ mod cache_tests {
             assert_eq!(&*actual, &*expected, "dtype {dtype:?}");
         }
     }
-    struct Cleanup(PathBuf);
-    impl Cleanup {
-        fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!("qwen4-lookup-{}", uuid::Uuid::new_v4()));
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    /// A GGUF of one Q5_1 `token_embd.weight` [8, 32]: 24 bytes per row.
-    fn rows_gguf(dir: &Path) -> (PathBuf, Vec<u8>) {
-        let rows = 8u32;
-        let path = dir.join("rows.gguf");
-        let mut b = b"GGUF".to_vec();
-        b.extend(3u32.to_le_bytes());
-        b.extend(1u64.to_le_bytes());
-        b.extend(1u64.to_le_bytes());
-        let string = |b: &mut Vec<u8>, s: &str| {
-            b.extend((s.len() as u64).to_le_bytes());
-            b.extend(s.bytes());
-        };
-        string(&mut b, "general.architecture");
-        b.extend(8u32.to_le_bytes());
-        string(&mut b, "qwen4exp");
-        string(&mut b, "token_embd.weight");
-        b.extend(2u32.to_le_bytes());
-        b.extend(32u64.to_le_bytes());
-        b.extend(u64::from(rows).to_le_bytes());
-        b.extend(7u32.to_le_bytes());
-        b.extend(0u64.to_le_bytes());
-        while !b.len().is_multiple_of(32) {
-            b.push(0);
-        }
-        for row in 0..rows {
-            b.extend(half::f16::from_f32(0.015625).to_bits().to_le_bytes());
-            b.extend(half::f16::from_f32(-0.25).to_bits().to_le_bytes());
-            b.extend((row * 7919).to_le_bytes());
-            b.extend([row as u8; 16]);
-        }
-        fs::write(&path, &b).unwrap();
-        (path, b)
-    }
 
     #[test]
     fn batched_lookup_reuses_decoded_rows_and_survives_eviction() {
-        let cleanup = Cleanup::new();
-        let dir = cleanup.0.clone();
-        let (path, _) = rows_gguf(&dir);
+        let dir = TempDir::new("qwen4-lookup");
+        let (path, _) = rows_gguf(&dir, 8);
         let mut store = Store::open_fixture(&path, Some(&dir)).unwrap();
         let mut oracle = Store::open_fixture(&path, Some(&dir)).unwrap();
         let ids = [3usize, 1, 3, 7];
@@ -558,9 +467,8 @@ mod cache_tests {
     /// bytes it released, so the charge is the memory that is allocated.
     #[test]
     fn decoded_rows_share_their_windows_buffer_and_stay_under_the_lru_bound() {
-        let cleanup = Cleanup::new();
-        let dir = cleanup.0.clone();
-        let (path, _) = rows_gguf(&dir);
+        let dir = TempDir::new("qwen4-lookup");
+        let (path, _) = rows_gguf(&dir, 8);
         let mut store = Store::open_fixture(&path, Some(&dir)).unwrap();
         let mut oracle = Store::open_fixture(&path, Some(&dir)).unwrap();
         let name = "token_embd.weight";
@@ -716,9 +624,8 @@ mod cache_tests {
     /// decides, and nothing for the key stays behind.
     #[test]
     fn a_row_readers_error_is_dropped_and_the_import_reads_the_row_itself() {
-        let cleanup = Cleanup::new();
-        let dir = cleanup.0.clone();
-        let (path, bytes) = rows_gguf(&dir);
+        let dir = TempDir::new("qwen4-lookup");
+        let (path, bytes) = rows_gguf(&dir, 8);
         let mut store = Store::open_fixture(&path, Some(&dir)).unwrap();
         let mut oracle = Store::open_fixture(&path, Some(&dir)).unwrap();
         let name = "token_embd.weight";
@@ -801,24 +708,6 @@ mod cache_tests {
     }
 
     #[test]
-    fn partial_banks_share_the_protected_allowance() {
-        let mut store = Store::open_metadata(&mlx_core_tests::fixture("qwen4-exp"), None).unwrap();
-        store.bank_bytes = store.cache_limit * 3 / 4 - 768;
-        let descriptor = store
-            .descriptor("layers.0.attn_hyper_connection.hc_norm.weight")
-            .unwrap()
-            .clone();
-        for i in 0..32 {
-            let name = format!("mtp.test_norm_{i}.weight");
-            store.tensors.insert(name.clone(), descriptor.clone());
-            store.read(&name, 0, descriptor.rows().unwrap()).unwrap();
-        }
-        assert!(store.protected_bytes > 0);
-        assert!(store.protected_bytes <= 768);
-        assert!(!store.order.is_empty());
-    }
-
-    #[test]
     fn auxiliary_protection_reserves_space_after_pinned_main_weights() {
         let mut store = Store::open_metadata(&mlx_core_tests::fixture("qwen4-exp"), None).unwrap();
         // Pinned banks leave 768 bytes of the protected allowance.
@@ -866,6 +755,7 @@ mod cache_tests {
 }
 
 mod direct_tests {
+    use crate::support::TempDir;
     use mlx_core::array::DType;
     use mlx_core::array::MxArray;
     use mlx_core::models::qwen4_exp::live::Fallback;
@@ -884,18 +774,13 @@ mod direct_tests {
 
     /// A fixture directory whose test plans against [`memory::fixture_host`],
     /// never the runner's free memory.
-    struct Temp(PathBuf, #[expect(dead_code)] memory::TestHostGuard);
+    struct Temp(TempDir, #[expect(dead_code)] memory::TestHostGuard);
     impl Temp {
         fn new() -> Self {
-            let path =
-                std::env::temp_dir().join(format!("qwen4-direct-store-{}", uuid::Uuid::new_v4()));
-            fs::create_dir_all(&path).unwrap();
-            Self(path, memory::scoped_fixture_host())
-        }
-    }
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            Self(
+                TempDir::new("qwen4-direct-store"),
+                memory::scoped_fixture_host(),
+            )
         }
     }
 
@@ -2592,20 +2477,9 @@ mod direct_tests {
         const MIN_ROWS: usize = 500;
         const PADDED_ROWS: usize = 512; // matches real 512-row alignment padding (+12 <= 4096)
 
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
         let make_temp = |tag: &str| {
-            let dir = std::env::temp_dir().join(format!(
-                "qwen4-engram-sidecar-{tag}-{}",
-                uuid::Uuid::new_v4()
-            ));
-            fs::create_dir_all(&dir).unwrap();
-            (dir.clone(), Cleanup(dir))
+            let dir = TempDir::new(&format!("qwen4-engram-sidecar-{tag}"));
+            (dir.to_path_buf(), dir)
         };
 
         let make_shard1_bytes = |split_count: u16, total_tensors: u32| -> Vec<u8> {
