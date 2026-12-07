@@ -782,6 +782,67 @@ impl Decoder {
         Ok(Some(reduced))
     }
 
+    /// Fused `Qwen4GroupedMoe` (`math::routed_shared_experts` /
+    /// `math::rows::routed_shared_experts`) for inline MTP `blk.{block}` when
+    /// both the 3 routed expert banks and the 3 row-major Q8 shared expert
+    /// banks are resident in `self.weights.banks`.
+    pub(super) fn mtp_fused_routed_shared_experts(
+        &mut self,
+        x: &MxArray,
+        selected: &MxArray,
+        scores: &MxArray,
+        block: usize,
+        precomputed_shared_gate: Option<&MxArray>,
+    ) -> Result<Option<MxArray>> {
+        if !self.gguf() || x.dtype()? != DType::BFloat16 {
+            return Ok(None);
+        }
+        let rows = x.shape_at(1)?;
+        if !(1..=32).contains(&rows) {
+            return Ok(None);
+        }
+        let [Some(rg), Some(ru), Some(rd)] = ["gate", "up", "down"].map(|part| {
+            self.weights
+                .resident_bank(&format!("blk.{block}.ffn_{part}_exps.weight"))
+        }) else {
+            return Ok(None);
+        };
+        let [Some(sg), Some(su), Some(sd)] = ["gate", "up", "down"].map(|part| {
+            self.weights
+                .resident_bank(&format!("blk.{block}.ffn_{part}_shexp.weight"))
+        }) else {
+            return Ok(None);
+        };
+        let shared_gate_owned;
+        let shared_gate = match precomputed_shared_gate {
+            Some(g) if g.dtype()? == DType::BFloat16 => g,
+            Some(g) => {
+                shared_gate_owned = g.astype(DType::BFloat16)?;
+                &shared_gate_owned
+            }
+            None => {
+                let raw = self.linear(
+                    x,
+                    &format!("layers.{block}.mlp.shared_expert_gate.weight"),
+                    &format!("blk.{block}.ffn_gate_inp_shexp.weight"),
+                )?;
+                shared_gate_owned = if raw.dtype()? == DType::BFloat16 {
+                    raw
+                } else {
+                    raw.astype(DType::BFloat16)?
+                };
+                &shared_gate_owned
+            }
+        };
+        let banks = [rg, ru, rd];
+        let shared = [sg, su, sd];
+        if rows == 1 {
+            math::routed_shared_experts(x, selected, scores, &banks, &shared, shared_gate)
+        } else {
+            math::rows::routed_shared_experts(x, selected, scores, &banks, &shared, shared_gate)
+        }
+    }
+
     /// The MTP head's experts live in resident banks (2-bank HF `gate_up|down`
     /// or 3-bank inline GGUF `gate|up|down`) built at load; route them on the
     /// device like the target's.

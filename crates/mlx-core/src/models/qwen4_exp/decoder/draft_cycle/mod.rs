@@ -2443,7 +2443,7 @@ impl super::super::Inner {
                     .collect();
             }
         }
-        if requests.len() <= 1 || self.draft.is_none() {
+        if requests.len() <= 1 {
             return requests
                 .iter_mut()
                 .map(|req| {
@@ -2469,6 +2469,9 @@ impl super::super::Inner {
                     }
                 })
                 .collect();
+        }
+        if self.draft.is_none() {
+            return self.propose_mtp_batch(requests);
         }
         #[cfg(any(test, feature = "test-hooks"))]
         let has_test_hooks = self.draft.as_ref().is_some_and(|slot| {

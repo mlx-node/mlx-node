@@ -622,6 +622,14 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
     fn supports_scheduled_speculation(&self) -> bool {
         false
     }
+    /// Maximum total draft tokens this backend may propose on a speculative
+    /// decode step (default: `params.mtp_depth`). Models that extend neural
+    /// MTP drafts with bounded zero-cost n-gram copy continuations return a
+    /// higher verify-width ceiling while keeping `params.mtp_depth` as the
+    /// neural pass count.
+    fn scheduled_draft_allowance(&self, params: &engine::params::ChatParams) -> u32 {
+        params.mtp_depth as u32
+    }
     fn supports_adaptive_scheduled_speculation(&self) -> bool {
         false
     }
@@ -8717,7 +8725,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             plan_prefill_breaks(&self.inner, seq_id, cached_prefix, prompt_len, extra_breaks);
         let turn_cancelled = Arc::clone(&cancelled);
         let draft_allowance = if payload.scheduled_speculation.is_some() {
-            payload.params.mtp_depth as u32
+            self.inner.scheduled_draft_allowance(&payload.params)
         } else {
             0
         };

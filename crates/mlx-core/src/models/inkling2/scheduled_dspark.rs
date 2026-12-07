@@ -1642,17 +1642,7 @@ impl Inkling2Inner {
             && let Some(lane) = self.scheduled_dspark.seq_lanes.get_mut(&req.seq_id)
             && let Inkling2DraftContext::Dflash2(dctx) = &mut lane.ctx
         {
-            let synced = dctx.lookup.len();
-            let diverged = synced > req.token_history.len()
-                || (synced > 0
-                    && dctx.lookup.tokens()[synced - 1] != req.token_history[synced - 1]);
-            if diverged {
-                dctx.reset_lookup_for_turn();
-            }
-            let synced = dctx.lookup.len();
-            if synced < req.token_history.len() {
-                dctx.observe_tokens(&req.token_history[synced..]);
-            }
+            dctx.lookup.sync_history(req.token_history);
         }
 
         // 3. Propose 7-slot DFlash2 transition lattice (with post-edge softcap=30.0).

@@ -563,7 +563,7 @@ impl Tensor {
         Some((*ty, kind))
     }
 
-    fn direct_weight(&self, name: &str, rows: usize) -> Result<Weight> {
+    pub(super) fn direct_weight(&self, name: &str, rows: usize) -> Result<Weight> {
         let (ty, kind) = self
             .direct_kind()
             .ok_or_else(|| err(format!("{name} has no direct GGUF repack")))?;
@@ -1651,6 +1651,148 @@ fn bank_dst_ptrs(bank: &Weight, k: usize) -> Result<DstPtrs> {
     })
 }
 
+/// Repack `take` consecutive GGUF rows from `raw` straight into rows
+/// `[start, start + take)` of a preallocated `OutLayout::RowMajor` `bank`
+/// created by [`Tensor::direct_weight`]. Uses bounded parallel stripes matching
+/// [`DirectRun::cpu_repack_batch`] with zero extra GPU staging allocations.
+pub(super) fn repack_band_into_weight(
+    d: &Tensor,
+    name: &str,
+    bank: &Weight,
+    start: usize,
+    take: usize,
+    raw: &[u8],
+) -> Result<()> {
+    let (ty, kind) = d
+        .direct_kind()
+        .ok_or_else(|| err(format!("{name} has no direct GGUF repack")))?;
+    let k = d.width()?;
+    let block_values = ty.block_size();
+    if k == 0 || !k.is_multiple_of(block_values) {
+        return Err(err(format!(
+            "Qwen4 direct GGUF {name} row width {k} is not a multiple of {block_values}"
+        )));
+    }
+    let row_bytes = (k / block_values) * ty.type_size();
+    if take == 0 || raw.len() != take.saturating_mul(row_bytes) {
+        return Err(err(format!(
+            "Qwen4 direct GGUF {name} band byte length {} mismatches {take} rows x {row_bytes} B",
+            raw.len()
+        )));
+    }
+    let dst = bank_dst_ptrs(bank, k)?;
+    if start.saturating_add(take) > dst.rows {
+        return Err(err(format!(
+            "Qwen4 direct GGUF {name} band [{start}..{}) exceeds {} bank rows",
+            start.saturating_add(take),
+            dst.rows
+        )));
+    }
+    const STRIPE_ROWS: usize = 64;
+    let raw_ptr = SendPtr(raw.as_ptr().cast_mut());
+    let mut stripes = Vec::with_capacity(take.div_ceil(STRIPE_ROWS));
+    let mut done = 0usize;
+    while done < take {
+        let n = STRIPE_ROWS.min(take - done);
+        stripes.push((
+            start + done,
+            n,
+            SendPtr(raw_ptr.0.wrapping_add(done * row_bytes)),
+            n * row_bytes,
+        ));
+        done += n;
+    }
+
+    let run_stripe =
+        |row0: usize, rows: usize, src_ptr: SendPtr<u8>, src_len: usize| -> Result<()> {
+            // SAFETY: `raw` outlives all scoped workers and each stripe reads its
+            // disjoint `[done * row_bytes .. (done + n) * row_bytes)` slice while
+            // writing disjoint `[row0 .. row0 + rows)` rows in `dst`.
+            let src = unsafe { std::slice::from_raw_parts(src_ptr.0, src_len) };
+            if kind.is_kquant() {
+                let info = GgufTensorInfo {
+                    name: name.to_owned(),
+                    n_dims: 2,
+                    dims: vec![k as u64, dst.rows as u64],
+                    tensor_type: ty,
+                    offset: 0,
+                };
+                cpu_kquant_band_into(&info, src, row0, rows, &dst)
+            } else if kind == GpuRepackKind::Q8_0Bias {
+                let scales_dst = dst
+                    .scales
+                    .ok_or_else(|| err("Qwen4 Q8_0 direct bank missing scales"))?;
+                let biases_dst = dst
+                    .biases
+                    .ok_or_else(|| err("Qwen4 Q8_0 direct bank missing biases"))?;
+                let affine_dst = DstPtrs {
+                    biases: None,
+                    ..dst
+                };
+                decode_affine_band_into(GgufTensorType::Q8_0, src, row0, rows, k, &affine_dst)?;
+                let per_row = k / 32;
+                let first = row0 * per_row;
+                let count = rows * per_row;
+                // SAFETY: `scales_dst` and `biases_dst` hold `dst.rows * per_row`
+                // f16 values; `[first, first + count)` belongs exclusively to this stripe.
+                unsafe {
+                    let scales =
+                        std::slice::from_raw_parts(scales_dst.0.cast::<u16>().add(first), count);
+                    let biases = std::slice::from_raw_parts_mut(
+                        biases_dst.0.cast::<u16>().add(first),
+                        count,
+                    );
+                    for (bias, &scale) in biases.iter_mut().zip(scales) {
+                        *bias = half::f16::from_f32(half::f16::from_bits(scale).to_f32() * -128.0)
+                            .to_bits();
+                    }
+                }
+                Ok(())
+            } else {
+                decode_affine_band_into(ty, src, row0, rows, k, &dst)
+            }
+        };
+
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .min(stripes.len());
+    if workers <= 1 {
+        for &(row0, rows, src_ptr, src_len) in &stripes {
+            run_stripe(row0, rows, src_ptr, src_len)?;
+        }
+        return Ok(());
+    }
+    let next = AtomicUsize::new(0);
+    let first_err: std::sync::Mutex<Option<Error>> = std::sync::Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    if first_err.lock().map(|g| g.is_some()).unwrap_or(true) {
+                        return;
+                    }
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(row0, rows, src_ptr, src_len)) = stripes.get(idx) else {
+                        return;
+                    };
+                    if let Err(error) = run_stripe(row0, rows, src_ptr, src_len)
+                        && let Ok(mut guard) = first_err.lock()
+                        && guard.is_none()
+                    {
+                        *guard = Some(error);
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    if let Some(error) = first_err.into_inner().ok().flatten() {
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// The whole-store fill of selected slots through its own bounded reader
 /// and staging.
 #[cfg(any(test, feature = "test-hooks"))]
@@ -2635,6 +2777,7 @@ impl Store {
         let store_fixed_bytes = self
             .hot_bytes()?
             .saturating_sub(routed)
+            .saturating_add(self.mtp_fixed_bank_estimate()?)
             .saturating_add(self.mtp_bank_estimate()?)
             .saturating_add(resident_token_embd_bytes);
         let vision_bytes = if vision {
@@ -2690,6 +2833,7 @@ impl Store {
         let fixed = self
             .hot_bytes()?
             .saturating_sub(routed)
+            .saturating_add(self.mtp_fixed_bank_estimate()?)
             .saturating_add(self.mtp_bank_estimate()?)
             .saturating_add(self.resident_token_embd_bytes()?);
         self.set_store_plan(
@@ -2712,6 +2856,7 @@ impl Store {
         let fixed = self
             .hot_bytes()?
             .saturating_sub(routed)
+            .saturating_add(self.mtp_fixed_bank_estimate()?)
             .saturating_add(self.mtp_bank_estimate()?)
             .saturating_add(self.resident_token_embd_bytes()?);
         self.set_store_plan(
@@ -3372,6 +3517,12 @@ impl Store {
     ) -> Result<()> {
         if !self.gguf && self.has_any_nvfp4_experts() {
             self.load_nvfp4_experts_with(admit)?;
+        }
+        if let Err(error) = self.prepare_mtp_fixed_banks_with(admit) {
+            tracing::warn!(
+                reason = %error.reason,
+                "Qwen4 inline MTP fixed banks unavailable; drafts read fixed rows"
+            );
         }
         if let Err(error) = self.prepare_mtp_expert_banks_with(admit) {
             tracing::warn!(

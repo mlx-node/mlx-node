@@ -2695,7 +2695,11 @@ fn tiny_tokenizer() -> Arc<Qwen3Tokenizer> {
 
 /// The load's last step: the draft banks are built (fixture stores have no
 /// pack stream).
-fn inner_over(mut decoder: decoder::Decoder, vision: media::Vision, has_mtp: bool) -> Inner {
+pub(super) fn inner_over(
+    mut decoder: decoder::Decoder,
+    vision: media::Vision,
+    has_mtp: bool,
+) -> Inner {
     if has_mtp {
         decoder.weights.finish_fixture_load().unwrap();
     }

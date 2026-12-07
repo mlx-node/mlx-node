@@ -606,6 +606,14 @@ impl Store {
             && !name.contains("_exps.")
     }
 
+    pub(super) fn is_fixed_projection_or_inline_mtp(&self, name: &str, tensor: &Tensor) -> bool {
+        (self.is_hot(name) || is_inline_mtp_tensor(name, self.inline_mtp_block))
+            && (tensor.shape.len() <= 2
+                || (tensor.shape.len() == 3 && tensor.shape[1] == 1 && is_conv1d_weight(name)))
+            && !name.contains(".experts.")
+            && !name.contains("_exps.")
+    }
+
     pub fn hot_bytes(&self) -> Result<u64> {
         let tensor_bytes = self
             .tensors
@@ -968,7 +976,9 @@ impl Store {
                 chunks.extend(self.read_expert_batch(batch)?);
             }
             let mut bank = Weight::concatenate_rows(&chunks)?;
-            if self.is_fixed_projection(&name, &d) && d.dense_projection_cache_bytes(&name)? != 0 {
+            if self.is_fixed_projection_or_inline_mtp(&name, &d)
+                && d.dense_projection_cache_bytes(&name)? != 0
+            {
                 bank.dense_bf16 = Some(bank.values.astype(DType::BFloat16)?);
             } else if (is_hc_inject_weight(&name) || is_ssm_beta_alpha_bf16_candidate(&name, &d))
                 && bank.scales.is_some()
@@ -1005,7 +1015,8 @@ impl Store {
                     qlinear: None,
                 }
                 .with_cached_qlinear();
-            } else if self.is_fixed_projection(&name, &d) && is_tiled64_repack_candidate(&name, &d)
+            } else if self.is_fixed_projection_or_inline_mtp(&name, &d)
+                && is_tiled64_repack_candidate(&name, &d)
             {
                 bank = bank.try_into_tiled64()?;
             }
@@ -1152,8 +1163,8 @@ impl Store {
             let width = d.width()?;
             let row_bytes = d.row_bytes()?;
             let bank_bytes = d.bank_bytes(&name)?;
-            let cache_bf16 =
-                self.is_fixed_projection(&name, &d) && d.dense_projection_cache_bytes(&name)? != 0;
+            let cache_bf16 = self.is_fixed_projection_or_inline_mtp(&name, &d)
+                && d.dense_projection_cache_bytes(&name)? != 0;
             if ((is_hc_inject_weight(&name) || is_ssm_beta_alpha_bf16_candidate(&name, &d))
                 && d.is_gguf_quantized())
                 || promotes_conv_to_f32(&name, &d.encoding)
@@ -1731,7 +1742,9 @@ impl Store {
             if promoted_lazy {
                 bank.qlinear = None;
             }
-            if self.is_fixed_projection(&name, &d) && d.dense_projection_cache_bytes(&name)? != 0 {
+            if self.is_fixed_projection_or_inline_mtp(&name, &d)
+                && d.dense_projection_cache_bytes(&name)? != 0
+            {
                 bank.dense_bf16 = Some(bank.values.astype(DType::BFloat16)?);
             } else if (is_hc_inject_weight(&name) || is_ssm_beta_alpha_bf16_candidate(&name, &d))
                 && bank.scales.is_some()
@@ -1982,6 +1995,107 @@ impl Store {
         }
     }
 
+    /// Sorted names of non-expert fixed weights belonging to the inline MTP
+    /// block (`blk.{L}.*`, e.g. `blk.40` projections, HC weights, norms,
+    /// router, and shared expert). Empty when MTP is disabled or non-inline.
+    pub fn mtp_fixed_bank_names(&self) -> Vec<String> {
+        if self.mtp_disabled {
+            return Vec::new();
+        }
+        let Some(block) = self.inline_mtp_block else {
+            return Vec::new();
+        };
+        let expert_names = self.mtp_expert_bank_names();
+        let mut names: Vec<String> = self
+            .tensors
+            .iter()
+            .filter(|(name, t)| {
+                is_inline_mtp_tensor(name, Some(block))
+                    && !expert_names.iter().any(|e| e == *name)
+                    && self.is_fixed_projection_or_inline_mtp(name, t)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Estimated resident bytes of inline MTP non-expert fixed weights.
+    /// Budgeted beside `hot_bytes()` in `load_inventory` so trunk `hot_bytes()`
+    /// stays strictly trunk-only while `blk.{L}` fixed weights get hot banks.
+    pub fn mtp_fixed_bank_estimate(&self) -> Result<u64> {
+        self.mtp_fixed_bank_names()
+            .iter()
+            .try_fold(0u64, |acc, name| {
+                let d = self.descriptor(name)?;
+                acc.checked_add(d.bank_bytes(name)?)
+                    .ok_or_else(|| err("Inline MTP fixed weight inventory overflow"))
+            })
+    }
+
+    pub fn mtp_fixed_bank_bytes(&self) -> Result<u64> {
+        if self.mtp_disabled {
+            return Ok(0);
+        }
+        self.mtp_fixed_bank_names()
+            .iter()
+            .filter_map(|name| self.banks.get(name))
+            .try_fold(0u64, |n, w| Ok(n + w.bytes()?))
+    }
+
+    /// Prepare hot resident banks for inline MTP non-expert fixed weights
+    /// (unlocking BF16 HC inject, BF16 fused router, Tiled64 Q8 projections,
+    /// and row-major Q8 shared experts for `blk.40`). Gracefully declines
+    /// (returning `Ok(0)`) if cache headroom cannot hold them beside the
+    /// planned slots, MTP expert banks, and staging reserve.
+    pub fn prepare_mtp_fixed_banks_with(
+        &mut self,
+        admit: &mut impl FnMut(u64) -> Result<()>,
+    ) -> Result<u64> {
+        if self.mtp_disabled {
+            return Ok(0);
+        }
+        let names = self.mtp_fixed_bank_names();
+        if names.is_empty() {
+            return Ok(0);
+        }
+        let missing: Vec<String> = names
+            .into_iter()
+            .filter(|name| !self.banks.contains_key(name))
+            .collect();
+        if missing.is_empty() {
+            return self.mtp_fixed_bank_bytes();
+        }
+        let est = missing.iter().try_fold(0u64, |acc, name| {
+            let d = self.descriptor(name)?;
+            acc.checked_add(d.bank_bytes(name)?)
+                .ok_or_else(|| err("Inline MTP fixed weight inventory overflow"))
+        })?;
+        let staging = self.import_staging_bytes()?;
+        let planned_slots = self.planned_slot_bytes()?;
+        let mtp_experts = self.mtp_bank_estimate()?;
+        let pinned_live = self.protected_bytes + self.bank_bytes + self.slot_bytes;
+        let planned_total = (self.protected_bytes + self.bank_bytes + planned_slots)
+            .saturating_add(est)
+            .saturating_add(mtp_experts)
+            .saturating_add(staging);
+        if pinned_live.saturating_add(est).saturating_add(staging) > self.cache_limit
+            || planned_total > self.cache_limit
+        {
+            return Ok(0);
+        }
+        if !self.prepare_banks(missing, admit)? {
+            return Ok(0);
+        }
+        super::super::memory::maintain_freelist(self.plan.physical_bytes);
+        self.mtp_fixed_bank_bytes()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn prepare_fixture_mtp_fixed_banks(&mut self) -> Result<u64> {
+        self.prepare_mtp_fixed_banks_with(&mut |_| Ok(()))
+    }
+
     pub fn mtp_bank_bytes(&self) -> Result<u64> {
         if self.mtp_disabled {
             return Ok(0);
@@ -2127,6 +2241,23 @@ impl Store {
         self.mtp_bank_bytes()
     }
 
+    /// Whether an MTP routed-expert tensor can be repacked band-by-band into
+    /// ONE preallocated `OutLayout::RowMajor` bank (`1x` peak memory +
+    /// `<= MAX_READ_BYTES` staging) instead of holding chunk vectors beside
+    /// `Weight::concatenate_rows` (`2x` peak memory).
+    fn mtp_spec_uses_direct_repack(d: &Tensor) -> bool {
+        let Some((ty, _)) = d.direct_kind() else {
+            return false;
+        };
+        let Ok(rows) = d.rows() else {
+            return false;
+        };
+        let Ok(width) = d.width() else {
+            return false;
+        };
+        rows > 0 && width > 0 && width.is_multiple_of(ty.block_size())
+    }
+
     /// The layout the draft banks are built in now: the f32 sides when they
     /// fit, else the f16 ones, else none.
     pub fn mtp_bank_admission(&self) -> Result<Option<Vec<MtpBankSpec>>> {
@@ -2141,10 +2272,17 @@ impl Store {
         for wide in [true, false] {
             let specs = self.mtp_bank_specs(wide)?;
             let (mut total, mut peak) = (0u64, 0u64);
-            for (.., bytes) in &specs {
-                // Imported chunks and the concatenated bank coexist while the
-                // earlier banks are already held.
-                peak = peak.max(total.saturating_add(bytes.saturating_mul(2)));
+            for (_, d, .., bytes) in &specs {
+                // Direct GGUF band-repack writes into ONE preallocated bank
+                // through a <=64 MiB read buffer (covered by `staging`), so
+                // peak residency stays 1x. Non-direct / BF16 safetensors specs
+                // still hold chunks alongside `concatenate_rows` (2x).
+                let transient = if Self::mtp_spec_uses_direct_repack(d) {
+                    *bytes
+                } else {
+                    bytes.saturating_mul(2)
+                };
+                peak = peak.max(total.saturating_add(transient));
                 total = total.saturating_add(*bytes);
             }
             // The slot banks a cached capacity has yet to build stay pinned
@@ -2162,6 +2300,47 @@ impl Store {
         Ok(None)
     }
 
+    /// Stream a GGUF quantized MTP expert bank in `<= MAX_READ_BYTES` bands
+    /// directly into ONE preallocated `OutLayout::RowMajor` [`Weight`].
+    fn build_mtp_bank_direct(&mut self, name: &str, d: &Tensor, rows: usize) -> Result<Weight> {
+        let mut bank = d.direct_weight(name, rows)?;
+        let row_bytes = d.row_bytes()?;
+        if row_bytes == 0 {
+            return Err(err(format!("Qwen4 MTP bank {name} has zero row bytes")));
+        }
+        let band_rows = (MAX_READ_BYTES as usize / row_bytes as usize).clamp(1, rows);
+        let file = File::open(&d.path).map_err(err)?;
+        for start in (0..rows).step_by(band_rows) {
+            let take = (rows - start).min(band_rows);
+            let raw = d.read_rows(&file, start, take)?;
+            super::expert_slots::repack_band_into_weight(d, name, &bank, start, take, &raw)?;
+            self.count_bytes_read(raw.len() as u64);
+        }
+        if super::super::cuda_qwen4_fast_enabled() {
+            let mut promoted = false;
+            if let Some(dev_v) = bank.values.ensure_cuda_device()? {
+                bank.values = dev_v;
+                promoted = true;
+            }
+            if let Some(s) = &bank.scales
+                && let Some(dev_s) = s.ensure_cuda_device()?
+            {
+                bank.scales = Some(dev_s);
+                promoted = true;
+            }
+            if let Some(b) = &bank.biases
+                && let Some(dev_b) = b.ensure_cuda_device()?
+            {
+                bank.biases = Some(dev_b);
+                promoted = true;
+            }
+            if promoted {
+                bank.qlinear = None;
+            }
+        }
+        Ok(bank)
+    }
+
     fn build_mtp_expert_banks(
         &mut self,
         specs: &[MtpBankSpec],
@@ -2172,6 +2351,14 @@ impl Store {
         let mut held = 0u64;
         for (name, d, rows, width, sides, bytes) in specs {
             let (rows, width, bytes) = (*rows, *width, *bytes);
+            if Self::mtp_spec_uses_direct_repack(d) {
+                self.evict_to(self.cache_limit.saturating_sub(held + bytes + staging))?;
+                admit(bytes + super::super::memory::WORKING_BYTES)?;
+                let bank = self.build_mtp_bank_direct(name, d, rows)?;
+                held += bank.bytes()?;
+                built.push((name.clone(), bank));
+                continue;
+            }
             self.evict_to(
                 self.cache_limit
                     .saturating_sub(held + bytes.saturating_mul(2) + staging),

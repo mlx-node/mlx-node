@@ -42,6 +42,7 @@ mod decoder {
         mod stage1d_ple_tests;
     }
 }
+mod fix1_mtp_speed_tests;
 #[cfg(unix)]
 mod gguf {
     mod tests;

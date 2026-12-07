@@ -3,6 +3,7 @@
 
 pub mod auxiliary;
 pub mod config;
+pub mod copy_history;
 pub mod decoder;
 pub mod gguf;
 pub mod live;
@@ -962,12 +963,19 @@ impl ChatBackend for Inner {
         crate::engine::params::apply_generation_defaults(&mut config, &self.defaults);
         let mut params = crate::engine::params::extract_chat_params(&config);
         let drafted = self.draft.is_some();
+        let inline_mtp = !drafted && self.decoder.weights.inline_mtp_block.is_some();
         let max_depth = if drafted {
             decoder::DRAFT_VERIFY_ROWS - 1
         } else {
             3
         };
-        let unset_depth = if drafted { max_depth } else { 2 };
+        let unset_depth = if drafted {
+            max_depth
+        } else if inline_mtp {
+            1
+        } else {
+            2
+        };
         // Clamp from the RAW `config.mtp_depth` (not `params.mtp_depth`, which
         // `extract_chat_params` caps at 5 for native MTP verify-FFI), matching
         // `gemma4`, `inkling2`, and `hy_v4_flash` so DFlash2 `mtpDepth = 7`
