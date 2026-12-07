@@ -24,6 +24,7 @@ import {
   PQ_TLS_GROUP,
   triggerRemoteDiscover,
   useRemoteState,
+  type OutgoingPairRequest,
   type RemoteFsListResponse,
   type RemoteState,
 } from '../ui/src/lib/remote.js';
@@ -77,6 +78,7 @@ import {
   sequence,
   STUB_FAILURE,
   stubApi,
+  stubError,
   waitFor,
   type ChatSync,
   type RenderedPage,
@@ -101,6 +103,7 @@ function makeRemoteState(overrides: Partial<RemoteState> = {}): RemoteState {
       pqGroup: PQ_TLS_GROUP,
       identityAlgorithm: 'ML-DSA-65',
       activePairing: null,
+      pairRequests: [],
       devices: [],
       activeConnections: 0,
       error: null,
@@ -118,8 +121,21 @@ function makeRemoteState(overrides: Partial<RemoteState> = {}): RemoteState {
     discovered: [],
     savedHosts: [],
     discovering: true,
+    outgoingPair: null,
     ...overrides,
   };
+}
+
+/** Types a code into a CodeField the way a paste into its first cell does. */
+function typeCode(root: HTMLElement, label: 'PIN' | 'Verification code', value: string): void {
+  const first = byLabel(root, label === 'PIN' ? 'PIN, digit 1 of 6' : 'Verification code, character 1 of 8');
+  expect(first).not.toBeNull();
+  setInputValue(first as HTMLInputElement, value);
+}
+
+function codeCellValues(root: HTMLElement, label: string): string {
+  const group = byRole(root, 'group', label);
+  return [...(group?.querySelectorAll<HTMLInputElement>('input') ?? [])].map((input) => input.value).join('');
 }
 
 function setInputValue(input: HTMLInputElement, value: string): void {
@@ -153,7 +169,7 @@ afterEach(async () => {
 });
 
 describe('Settings -> Remote tab', () => {
-  it('switches host sharing mode to Full Control, starts pairing with 6-digit PIN + pairing code, and revokes a paired device', async () => {
+  it('switches host sharing to Full control, shows a PIN instead without the raw pairing code, cancels it, and revokes a paired device', async () => {
     const initial = makeRemoteState({
       host: {
         ...makeRemoteState().host,
@@ -185,9 +201,11 @@ describe('Settings -> Remote tab', () => {
     const pairingSession = {
       pin: '739204',
       scope: 'control' as const,
-      expiresAt: Date.now() + 180_000,
+      expiresAt: Date.now() + 110_000,
       pairingCode: 'portato-pair-v1:eyJob3N0IjoiMTkyLjE2OC4xLjI1In0',
       shortCode: 'AIR1-9988',
+      requestId: null,
+      deviceName: null,
     };
 
     const pairingOpen: RemoteState = {
@@ -199,9 +217,9 @@ describe('Settings -> Remote tab', () => {
     };
 
     const afterRevoke: RemoteState = {
-      ...pairingOpen,
+      ...controlRunning,
       host: {
-        ...pairingOpen.host,
+        ...controlRunning.host,
         devices: [],
         activeConnections: 0,
       },
@@ -234,27 +252,33 @@ describe('Settings -> Remote tab', () => {
     expect(fullControlBtn).not.toBeNull();
     await act(async () => fullControlBtn!.click());
 
+    await waitFor(() => page!.text().includes('Sharing on :8443 · 1 active connection'));
+    await act(async () => byRole(page!.container, 'button', 'Connection details')!.click());
     await waitFor(() => page!.text().includes('TLS 1.3 · X25519MLKEM768 + ML-DSA-65'));
     expect(page.text()).toContain('AIR1-9988');
     expect(page.text()).toContain('192.168.1.25:8443');
     expect(calls.some((call) => call.method === 'PUT' && call.path === '/api/remote/host')).toBe(true);
 
-    // Start pairing and verify 6-digit PIN + pairing code appear.
-    const startPairBtn = byRole(page.container, 'button', 'Generate pairing code');
-    expect(startPairBtn).not.toBeNull();
-    await act(async () => startPairBtn!.click());
+    // The idle card: other Macs ask to pair; a PIN is the fallback.
+    expect(page.text()).toContain('Other Macs can ask to pair. They see this Mac under Nearby Macs.');
+    const showPinBtn = byRole(page.container, 'button', 'Show a PIN instead');
+    expect(showPinBtn).not.toBeNull();
+    await act(async () => showPinBtn!.click());
 
-    await waitFor(() => page!.text().includes('739204'));
-    expect(page.text()).toContain('portato-pair-v1:eyJob3N0IjoiMTkyLjE2OC4xLjI1In0');
+    await waitFor(() => page!.text().includes('PIN 7 3 9 2 0 4'));
+    expect(page.text()).toContain('Verification code A I R 1 9 9 8 8');
     expect(page.text()).toContain('Expires in');
-    expect(calls.some((call) => call.method === 'POST' && call.path === '/api/remote/host/pair/start')).toBe(true);
+    expect(page.text()).not.toContain('portato-pair-v1:');
+    expect(byRole(page.container, 'button', 'Copy pairing code')).not.toBeNull();
+    const startCall = calls.find((call) => call.method === 'POST' && call.path === '/api/remote/host/pair/start');
+    expect(startCall?.body).toEqual({ scope: 'control' });
 
-    // Cancel pairing.
-    const cancelPairBtn = byRole(page.container, 'button', 'Cancel pairing');
-    expect(cancelPairBtn).not.toBeNull();
-    await act(async () => cancelPairBtn!.click());
+    // Cancel the PIN.
+    const cancelPinBtn = byRole(page.container, 'button', 'Cancel');
+    expect(cancelPinBtn).not.toBeNull();
+    await act(async () => cancelPinBtn!.click());
     await waitFor(() => calls.some((call) => call.method === 'POST' && call.path === '/api/remote/host/pair/cancel'));
-    await waitFor(() => byRole(page!.container, 'button', 'Generate pairing code') !== null);
+    await waitFor(() => byRole(page!.container, 'button', 'Show a PIN instead') !== null);
 
     // Revoke the paired device via ConfirmPopover.
     const revokeTrigger = byRole(page.container, 'button', 'Revoke');
@@ -273,34 +297,51 @@ describe('Settings -> Remote tab', () => {
     await waitFor(() => page!.text().includes('No devices paired with this Mac yet.'));
   });
 
-  it('pairs a Bonjour-discovered Mac Studio, connects in Engine and Remote Control modes, and adds a manual mlx serve host', async () => {
-    const discoveredStudio = {
-      hostId: 'host-studio-1',
-      name: 'Mac Studio M4 Ultra',
-      addresses: ['192.168.1.42'],
-      port: 8443,
-      certFpPrefix: 'aabbccdd',
-      capabilities: ['inference', 'control'] as ('inference' | 'control')[],
-      hardware: 'M4 Ultra',
-      pairingOpen: true,
-      lastSeenAt: Date.now(),
-    };
+  const discoveredStudio = {
+    hostId: 'host-studio-1',
+    name: 'Mac Studio M4 Ultra',
+    addresses: ['192.168.1.42'],
+    port: 8443,
+    certFpPrefix: 'aabbccdd',
+    capabilities: ['inference', 'control'] as ('inference' | 'control')[],
+    hardware: 'M4 Ultra',
+    pairingOpen: false,
+    lastSeenAt: Date.now(),
+  };
 
-    const savedStudio = {
-      hostId: 'host-studio-1',
-      name: 'Mac Studio M4 Ultra',
-      kind: 'portato' as const,
-      host: '192.168.1.42',
-      port: 8443,
-      addresses: ['192.168.1.42'],
-      certFingerprint256: 'FF:EE:DD',
-      shortCode: 'STUD-4422',
-      scope: 'control' as const,
-      pqVerified: true,
-      lastConnectedAt: null,
-      addedAt: Date.now(),
-    };
+  const savedStudio = {
+    hostId: 'host-studio-1',
+    name: 'Mac Studio M4 Ultra',
+    kind: 'portato' as const,
+    host: '192.168.1.42',
+    port: 8443,
+    addresses: ['192.168.1.42'],
+    certFingerprint256: 'FF:EE:DD',
+    shortCode: 'A1B2-C3D4',
+    scope: 'control' as const,
+    pqVerified: true,
+    lastConnectedAt: null,
+    addedAt: Date.now(),
+  };
 
+  function outgoing(
+    status: OutgoingPairRequest['status'],
+    extra: Partial<OutgoingPairRequest> = {},
+  ): OutgoingPairRequest {
+    return {
+      id: 'out-1',
+      hostId: 'host-studio-1',
+      hostName: 'Mac Studio M4 Ultra',
+      address: '192.168.1.42:8443',
+      status,
+      pinExpiresAt: null,
+      error: null,
+      savedHostId: null,
+      ...extra,
+    };
+  }
+
+  it('asks a nearby Mac to pair, waits for its Approve, auto-submits the PIN and verification code, then connects and adds a manual mlx serve host', async () => {
     const manualHost = {
       hostId: 'mlx-serve-1',
       name: 'Lab Inference Box',
@@ -316,6 +357,16 @@ describe('Settings -> Remote tab', () => {
     };
 
     const s0 = makeRemoteState({ discovered: [discoveredStudio] });
+    const waiting = makeRemoteState({ discovered: [discoveredStudio], outgoingPair: outgoing('waiting') });
+    const approved = makeRemoteState({
+      discovered: [discoveredStudio],
+      outgoingPair: outgoing('approved', { pinExpiresAt: Date.now() + 115_000 }),
+    });
+    const paired = makeRemoteState({
+      discovered: [discoveredStudio],
+      savedHosts: [savedStudio],
+      outgoingPair: outgoing('paired', { savedHostId: 'host-studio-1' }),
+    });
     const s1 = makeRemoteState({ discovered: [discoveredStudio], savedHosts: [savedStudio] });
     const s2 = makeRemoteState({
       discovered: [discoveredStudio],
@@ -350,23 +401,25 @@ describe('Settings -> Remote tab', () => {
     const s5 = { ...s3, savedHosts: [savedStudio] };
 
     const calls: ApiCall[] = [];
-    let currentState: RemoteState = s0;
-    api = stubApi(
-      {
-        '/remote/state': sequence(s0, s1, s2, s3, s4, s5),
-        'POST /remote/pair': savedStudio,
-        'POST /remote/connect': sequence(s2, s3),
-        'POST /remote/hosts/manual': manualHost,
-        'DELETE /remote/hosts/mlx-serve-1': s5,
+    const routes: Record<string, unknown> = {
+      '/remote/state': s0,
+      'POST /remote/pair/request': outgoing('waiting'),
+      'POST /remote/pair': savedStudio,
+      'POST /remote/pair/request/clear': s1,
+      'POST /remote/connect': sequence(s2, s3),
+      'POST /remote/hosts/manual': manualHost,
+      'DELETE /remote/hosts/mlx-serve-1': s5,
+    };
+    api = stubApi(routes, {
+      onCall: (call) => {
+        calls.push(call);
+        if (call.method === 'POST' && call.path === '/api/remote/pair/request') routes['/remote/state'] = waiting;
+        if (call.method === 'POST' && call.path === '/api/remote/pair') routes['/remote/state'] = paired;
+        if (call.method === 'POST' && call.path === '/api/remote/pair/request/clear') {
+          routes['/remote/state'] = sequence(s2, s3, s4, s5);
+        }
       },
-      {
-        onCall: (call) => {
-          calls.push(call);
-          if (call.method === 'POST' && call.path === '/api/remote/pair') currentState = s1;
-          if (call.method === 'POST' && call.path === '/api/remote/hosts/manual') currentState = s4;
-        },
-      },
-    );
+    });
 
     page = await renderPage(
       createElement(
@@ -375,44 +428,59 @@ describe('Settings -> Remote tab', () => {
         createElement(Settings),
         createElement(ToastStack),
       ),
-      (text) => text.includes('Mac Studio M4 Ultra') && text.includes('Pairing open'),
+      (text) => text.includes('Mac Studio M4 Ultra') && text.includes('M4 Ultra · 192.168.1.42:8443'),
     );
+    expect(page.text()).not.toContain('Ready to pair');
 
-    // Open Pair dialog from the discovered peer row.
-    const pairPeerBtn = byRole(page.container, 'button', 'Pair');
+    // Pair on a nearby Mac sends the request at once.
+    const pairPeerBtn = byRole(page.container, 'button', 'Pair with Mac Studio M4 Ultra');
     expect(pairPeerBtn).not.toBeNull();
     await act(async () => pairPeerBtn!.click());
 
     await waitFor(() => document.querySelector('[role="dialog"]') !== null);
     const pairDialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
     expect(pairDialog.textContent).toContain('Pair with Mac Studio M4 Ultra');
-    expect(pairDialog.textContent).toContain('Click Generate pairing code on the host Mac first.');
-    const hostInput = byLabel(pairDialog, 'Host') as HTMLInputElement;
-    expect(hostInput.value).toBe('192.168.1.42');
+    await waitFor(() => calls.some((call) => call.method === 'POST' && call.path === '/api/remote/pair/request'));
+    const requestCall = calls.find((call) => call.method === 'POST' && call.path === '/api/remote/pair/request');
+    expect(requestCall?.body).toEqual({ hostId: 'host-studio-1', id: expect.any(String) });
 
-    const pinInput = byLabel(pairDialog, '6-digit PIN') as HTMLInputElement;
-    setInputValue(pinInput, '654321');
+    await waitFor(() => (pairDialog.textContent ?? '').includes('Approve the request on Mac Studio M4 Ultra.'));
+    expect(pairDialog.textContent).toContain('Mac Studio M4 Ultra shows a PIN after you approve.');
 
-    const codeInput = byLabel(pairDialog, 'Verification code') as HTMLInputElement;
-    expect(codeInput).not.toBeNull();
-    expect(codeInput.value).toBe('');
-    setInputValue(codeInput, 'a1b2 c3d4');
+    // The host approves: the dialog asks for the PIN and verification code shown there.
+    act(() => {
+      api!.emitLive({ type: 'remote', state: approved });
+    });
+    await waitFor(() =>
+      (pairDialog.textContent ?? '').includes('Type the PIN and verification code shown on Mac Studio M4 Ultra.'),
+    );
+    expect(pairDialog.textContent).toContain('The PIN expires in');
+    // The client never shows the host's code before pairing is done.
+    expect(pairDialog.textContent).not.toContain('A1B2');
 
-    const submitPair = byRole(pairDialog, 'button', 'Pair');
-    expect(submitPair).not.toBeNull();
-    await act(async () => submitPair!.click());
+    typeCode(pairDialog, 'PIN', '654321');
+    expect(calls.filter((call) => call.path === '/api/remote/pair')).toHaveLength(0);
+    typeCode(pairDialog, 'Verification code', 'a1b2c3d4');
 
     await waitFor(() => calls.some((call) => call.method === 'POST' && call.path === '/api/remote/pair'));
     const pairCall = calls.find((call) => call.method === 'POST' && call.path === '/api/remote/pair');
-    expect(pairCall?.body).toMatchObject({
-      host: '192.168.1.42',
-      port: 8443,
-      pin: '654321',
-      scope: 'control',
-      expectedShortCode: 'A1B2-C3D4',
-    });
+    expect(pairCall?.body).toEqual({ pin: '654321', expectedShortCode: 'A1B2-C3D4' });
+
+    // Paired: the choice of how to use it, then Not now drops the request record.
+    await waitFor(() => (pairDialog.textContent ?? '').includes('Paired with Mac Studio M4 Ultra'));
+    expect(byRole(pairDialog, 'radio', 'Use its engine')).not.toBeNull();
+    expect(byRole(pairDialog, 'radio', 'Control Mac Studio M4 Ultra')).not.toBeNull();
+    expect(calls.filter((call) => call.path === '/api/remote/pair')).toHaveLength(1);
+    await act(async () => byRole(pairDialog, 'button', 'Not now')!.click());
     await waitFor(() => document.querySelector('[role="dialog"]') === null);
-    await waitFor(() => page!.text().includes('STUD-4422'));
+    await waitFor(() => calls.some((call) => call.path === '/api/remote/pair/request/clear'));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    expect(calls.filter((call) => call.path === '/api/remote/pair/request/clear')).toHaveLength(1);
+    await waitFor(() =>
+      (byRole(page!.container, 'group', 'Saved hosts')?.textContent ?? '').includes('Mac Studio M4 Ultra'),
+    );
 
     // Connect saved host in Remote engine mode.
     const savedGroup = byRole(page.container, 'group', 'Saved hosts')!;
@@ -420,7 +488,7 @@ describe('Settings -> Remote tab', () => {
     expect(useEngineBtn).not.toBeNull();
     await act(async () => useEngineBtn!.click());
 
-    await waitFor(() => page!.text().includes('Active engine'));
+    await waitFor(() => page!.text().includes('Connected · Engine'));
     expect(
       calls.some(
         (call) =>
@@ -431,7 +499,7 @@ describe('Settings -> Remote tab', () => {
     ).toBe(true);
 
     // Connect saved host in Remote control mode.
-    const controlBtn = byRole(savedGroup, 'button', 'Remote control');
+    const controlBtn = byRole(savedGroup, 'button', 'Control');
     expect(controlBtn).not.toBeNull();
     await act(async () => controlBtn!.click());
 
@@ -464,7 +532,6 @@ describe('Settings -> Remote tab', () => {
       url: 'http://10.0.0.15:8080',
       token: 'secret-token',
     });
-    expect(currentState).toBe(s4);
     await waitFor(() => page!.text().includes('Lab Inference Box'));
 
     // Forget the added host via ConfirmPopover.
@@ -489,44 +556,28 @@ describe('Settings -> Remote tab', () => {
     );
   });
 
-  it('requires an 8-hex-character Verification code on Host and PIN pairing and never pre-fills it from Bonjour data', async () => {
-    const discoveredStudio = {
-      hostId: 'host-studio-1',
-      name: 'Mac Studio M4 Ultra',
-      addresses: ['192.168.1.42'],
-      port: 8443,
-      certFpPrefix: 'aabbccdd',
-      capabilities: ['inference', 'control'] as ('inference' | 'control')[],
-      hardware: 'M4 Ultra',
-      pairingOpen: true,
-      lastSeenAt: Date.now(),
-    };
-
-    const savedStudio = {
-      hostId: 'host-studio-1',
-      name: 'Mac Studio M4 Ultra',
-      kind: 'portato' as const,
-      host: '192.168.1.42',
-      port: 8443,
-      addresses: ['192.168.1.42'],
-      certFingerprint256: 'AA:BB:CC:DD',
-      shortCode: 'A1B2-C3D4',
-      scope: 'control' as const,
-      pqVerified: true,
-      lastConnectedAt: null,
-      addedAt: Date.now(),
-    };
-
-    const initial = makeRemoteState({ discovered: [discoveredStudio] });
-    const afterPair = makeRemoteState({ discovered: [discoveredStudio], savedHosts: [savedStudio] });
+  it('puts a wrong PIN and a verification code mismatch on their own fields and never shows the host code', async () => {
+    const approved = makeRemoteState({
+      discovered: [discoveredStudio],
+      outgoingPair: outgoing('approved', { pinExpiresAt: Date.now() + 115_000 }),
+    });
     const calls: ApiCall[] = [];
-    api = stubApi(
-      {
-        '/remote/state': sequence(initial, afterPair),
-        'POST /remote/pair': savedStudio,
+    const routes: Record<string, unknown> = {
+      '/remote/state': makeRemoteState({ discovered: [discoveredStudio] }),
+      'POST /remote/pair/request': outgoing('approved'),
+      'POST /remote/pair': sequence(
+        stubError('E_FORBIDDEN', 'Invalid pairing PIN.'),
+        stubError('E_FORBIDDEN', 'Remote host verification code (DEAD-BEEF) does not match expected code (A1B2-C3D4).'),
+      ),
+      'POST /remote/pair/request/clear': makeRemoteState({ discovered: [discoveredStudio] }),
+      'POST /remote/pair/request/cancel': makeRemoteState({ discovered: [discoveredStudio] }),
+    };
+    api = stubApi(routes, {
+      onCall: (call) => {
+        calls.push(call);
+        if (call.method === 'POST' && call.path === '/api/remote/pair/request') routes['/remote/state'] = approved;
       },
-      { onCall: (call) => calls.push(call) },
-    );
+    });
 
     page = await renderPage(
       createElement(
@@ -535,57 +586,46 @@ describe('Settings -> Remote tab', () => {
         createElement(Settings),
         createElement(ToastStack),
       ),
-      (text) => text.includes('Mac Studio M4 Ultra') && text.includes('Pairing open'),
+      (text) => text.includes('Mac Studio M4 Ultra'),
     );
 
-    await act(async () => byRole(page!.container, 'button', 'Pair')!.click());
+    await act(async () => byRole(page!.container, 'button', 'Pair with Mac Studio M4 Ultra')!.click());
     await waitFor(() => document.querySelector('[role="dialog"]') !== null);
     const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    await waitFor(() => byRole(dialog, 'group', 'PIN') !== null);
 
-    const codeInput = byLabel(dialog, 'Verification code') as HTMLInputElement;
-    expect(codeInput).not.toBeNull();
-    // Never pre-filled from unauthenticated Bonjour certFpPrefix ("aabbccdd").
-    expect(codeInput.value).toBe('');
-    expect(codeInput.required).toBe(true);
-    expect(codeInput.placeholder).toBe('A1B2-C3D4');
-    expect(dialog.textContent).toContain('8-character code shown next to the PIN on the host Mac');
-
-    const pinInput = byLabel(dialog, '6-digit PIN') as HTMLInputElement;
-    expect(dialog.textContent).toContain('Click Generate pairing code on the host Mac first.');
-    setInputValue(pinInput, '654321');
-
-    // Empty Verification code is rejected with inline error and zero network calls.
-    const submitPair = byRole(dialog, 'button', 'Pair')!;
-    await act(async () => submitPair.click());
-    await waitFor(() => codeInput.getAttribute('aria-invalid') === 'true');
-    expect(dialog.textContent).toContain('Enter the 8-character verification code');
+    // A short code is not sent.
+    typeCode(dialog, 'PIN', '6543');
+    await act(async () => byRole(dialog, 'button', 'Pair')!.click());
+    await waitFor(() => (dialog.textContent ?? '').includes('Type the 6-digit PIN shown on Mac Studio M4 Ultra.'));
     expect(calls.filter((call) => call.path === '/api/remote/pair')).toHaveLength(0);
 
-    // Invalid (non-hex / wrong-length) format is rejected with inline error.
-    setInputValue(codeInput, 'ZZZZ-1234');
-    await act(async () => submitPair.click());
-    await waitFor(() => codeInput.getAttribute('aria-invalid') === 'true');
-    expect(dialog.textContent).toContain('8 hex characters');
-    expect(calls.filter((call) => call.path === '/api/remote/pair')).toHaveLength(0);
+    // Wrong PIN: the PIN cells clear and say so.
+    typeCode(dialog, 'PIN', '654321');
+    typeCode(dialog, 'Verification code', 'a1b2c3d4');
+    await waitFor(() =>
+      (dialog.textContent ?? '').includes('This PIN is not right. Check the PIN on Mac Studio M4 Ultra.'),
+    );
+    expect(codeCellValues(dialog, 'PIN')).toBe('');
+    expect(codeCellValues(dialog, 'Verification code')).toBe('A1B2C3D4');
 
-    setInputValue(codeInput, '1234');
-    await act(async () => submitPair.click());
-    await waitFor(() => codeInput.getAttribute('aria-invalid') === 'true');
-    expect(calls.filter((call) => call.path === '/api/remote/pair')).toHaveLength(0);
+    // Mismatch: the verification code field warns, and the host's own code is never shown.
+    typeCode(dialog, 'PIN', '123456');
+    await waitFor(() => calls.filter((call) => call.path === '/api/remote/pair').length === 2);
+    await waitFor(() =>
+      (dialog.textContent ?? '').includes(
+        'This code does not match Mac Studio M4 Ultra. Do not pair if the code on Mac Studio M4 Ultra is different.',
+      ),
+    );
+    expect(document.body.textContent).not.toContain('DEAD-BEEF');
+    expect(calls.filter((call) => call.path === '/api/remote/pair').map((call) => call.body)).toEqual([
+      { pin: '654321', expectedShortCode: 'A1B2-C3D4' },
+      { pin: '123456', expectedShortCode: 'A1B2-C3D4' },
+    ]);
 
-    // Valid 8-hex-character code (spaces + lowercase) normalizes to uppercase XXXX-XXXX and submits.
-    setInputValue(codeInput, 'a1b2 c3d4');
-    await act(async () => submitPair.click());
-
-    await waitFor(() => calls.some((call) => call.method === 'POST' && call.path === '/api/remote/pair'));
-    const pairCall = calls.find((call) => call.method === 'POST' && call.path === '/api/remote/pair');
-    expect(pairCall?.body).toEqual({
-      host: '192.168.1.42',
-      port: 8443,
-      pin: '654321',
-      scope: 'control',
-      expectedShortCode: 'A1B2-C3D4',
-    });
+    // Cancel withdraws the request.
+    await act(async () => byRole(dialog, 'button', 'Cancel')!.click());
+    await waitFor(() => calls.some((call) => call.path === '/api/remote/pair/request/cancel'));
     await waitFor(() => document.querySelector('[role="dialog"]') === null);
   });
 });
@@ -690,6 +730,89 @@ describe('TitleBar HostSwitcher', () => {
     await waitFor(() => currentPath === '/sessions');
     expect(calls.some((call) => call.method === 'POST' && call.path === '/api/remote/connect')).toBe(true);
     expect(page.text()).toContain('Controlling Mac Studio · PQ TLS (X25519MLKEM768)');
+  });
+
+  it('asks on any page when another Mac requests to pair, shows the PIN after Approve, and confirms the pairing', async () => {
+    const now = Date.now();
+    const sharing = makeRemoteState({
+      host: { ...makeRemoteState().host, mode: 'control', running: true, boundPort: 8443 },
+    });
+    const pending = {
+      id: 'req-1',
+      deviceName: 'MacBook Pro',
+      address: '192.168.1.77',
+      createdAt: now - 2_000,
+      expiresAt: now + 58_000,
+      status: 'pending' as const,
+    };
+    const second = { ...pending, id: 'req-2', deviceName: 'iMac', address: '192.168.1.80', createdAt: now - 1_000 };
+    const asking: RemoteState = { ...sharing, host: { ...sharing.host, pairRequests: [second, pending] } };
+    const session = {
+      pin: '739204',
+      scope: 'inference' as const,
+      expiresAt: now + 118_000,
+      pairingCode: 'portato-pair-v1:bound',
+      shortCode: 'AIR1-9988',
+      requestId: 'req-1',
+      deviceName: 'MacBook Pro',
+    };
+    const approved: RemoteState = {
+      ...sharing,
+      host: {
+        ...sharing.host,
+        activePairing: session,
+        pairRequests: [second, { ...pending, status: 'approved', scope: 'inference', expiresAt: session.expiresAt }],
+      },
+    };
+    const paired: RemoteState = {
+      ...sharing,
+      host: {
+        ...sharing.host,
+        pairRequests: [
+          second,
+          { ...pending, status: 'paired', scope: 'inference', expiresAt: session.expiresAt, pairedDeviceId: 'dev-mbp' },
+        ],
+      },
+    };
+
+    const calls: ApiCall[] = [];
+    page = await mountShellWithRemote(
+      '/sessions',
+      {
+        '/remote/state': asking,
+        'POST /remote/host/pair/requests/req-1/approve': session,
+      },
+      (call) => calls.push(call),
+    );
+
+    // The oldest request shows first, with the queue count.
+    await waitFor(() => document.querySelector('[role="dialog"]') !== null);
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    await waitFor(() => (dialog.textContent ?? '').includes('MacBook Pro wants to pair'));
+    expect(dialog.textContent).toContain('192.168.1.77 · 1 of 2');
+
+    await act(async () => byRole(dialog, 'button', 'Inference only')!.click());
+    await act(async () => byRole(dialog, 'button', 'Approve')!.click());
+    await waitFor(() =>
+      calls.some((call) => call.method === 'POST' && call.path === '/api/remote/host/pair/requests/req-1/approve'),
+    );
+    const approveCall = calls.find((call) => call.path === '/api/remote/host/pair/requests/req-1/approve');
+    expect(approveCall?.body).toEqual({ scope: 'inference' });
+
+    act(() => {
+      api!.emitLive({ type: 'remote', state: approved });
+    });
+    await waitFor(() => (dialog.textContent ?? '').includes('Type this on MacBook Pro'));
+    expect(dialog.textContent).toContain('PIN 7 3 9 2 0 4');
+    expect(dialog.textContent).toContain('Verification code A I R 1 9 9 8 8');
+    expect(dialog.textContent).toContain('Expires in');
+    expect(dialog.textContent).not.toContain('portato-pair-v1:');
+
+    act(() => {
+      api!.emitLive({ type: 'remote', state: paired });
+    });
+    await waitFor(() => (document.body.textContent ?? '').includes('MacBook Pro is paired'));
+    expect(document.body.textContent).toContain('Inference only');
   });
 });
 
@@ -930,7 +1053,8 @@ describe('RemoteFolderDialog + pickFolder', () => {
     });
 
     await waitFor(() => page!.text().includes('2 active connections'));
-    expect(page.text()).toContain('TLS 1.3 · X25519MLKEM768 + ML-DSA-65');
+    await act(async () => byRole(page!.container, 'button', 'Connection details')!.click());
+    await waitFor(() => page!.text().includes('TLS 1.3 · X25519MLKEM768 + ML-DSA-65'));
   });
 
   it('leaves native mlx:pick-folder postMessage untouched when in local mode', async () => {

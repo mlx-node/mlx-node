@@ -1,0 +1,20 @@
+/* A stage slides in from the side, so the box clips sideways only past the dialog's own padding: the slide and a
+   field's shake show whole, and the dialog never grows a scrollbar for a frame. */
+.viewport {
+  display: grid;
+  min-width: 0;
+  overflow-x: clip;
+  overflow-clip-margin: var(--space-6);
+}
+
+/* While the height springs, the leaving stage is clipped at the bottom too. */
+.viewport[data-resizing] {
+  overflow-y: clip;
+}
+
+/* Its own height, not the box's: the box's height is read from it. */
+.pane {
+  grid-area: 1 / 1;
+  align-self: start;
+  min-width: 0;
+}

@@ -114,6 +114,7 @@ function HostSwitcherView({ remote, pathname, search, navigate, onRefresh }: Hos
   const summary = pillSummary(remote);
   const head = headerLabel(remote);
   const savedIds = new Set(remote.savedHosts.map((item) => item.hostId));
+  const discoveredIds = new Set(remote.discovered.map((peer) => peer.hostId));
   const unpairedPeers = remote.discovered.filter((peer) => !savedIds.has(peer.hostId));
   const showPqBadge = remote.active.mode !== 'local' && remote.active.pqGroup !== null;
 
@@ -140,6 +141,11 @@ function HostSwitcherView({ remote, pathname, search, navigate, onRefresh }: Hos
   const openRemoteSettings = (): void => {
     setOpen(false);
     navigate('/settings?section=remote');
+  };
+
+  const openPairDialog = (hostId: string): void => {
+    setOpen(false);
+    navigate(`/settings?section=remote&pair=${encodeURIComponent(hostId)}`);
   };
 
   return (
@@ -203,6 +209,7 @@ function HostSwitcherView({ remote, pathname, search, navigate, onRefresh }: Hos
                     host.kind === 'mlx-serve'
                       ? (host.baseUrl ?? formatHostPort(host.host, host.port))
                       : formatHostPort(host.host, host.port);
+                  const nearby = host.kind === 'portato' && discoveredIds.has(host.hostId);
                   return (
                     <li key={host.hostId} className={styles.hostRow} data-active={isActiveHost ? '' : undefined}>
                       {host.kind === 'mlx-serve' ? (
@@ -212,7 +219,7 @@ function HostSwitcherView({ remote, pathname, search, navigate, onRefresh }: Hos
                       )}
                       <span className={styles.rowText}>
                         <span className={styles.rowName}>{host.name}</span>
-                        <span className={styles.rowSub}>{address}</span>
+                        <span className={styles.rowSub}>{nearby ? `${address} · Nearby` : address}</span>
                       </span>
                       <span className={styles.hostActions}>
                         <Button
@@ -249,26 +256,26 @@ function HostSwitcherView({ remote, pathname, search, navigate, onRefresh }: Hos
 
           {unpairedPeers.length > 0 ? (
             <div className={styles.section}>
-              <p className={styles.sectionLabel}>Discovered on LAN</p>
+              <p className={styles.sectionLabel}>Nearby Macs</p>
               <ul className={styles.list}>
                 {unpairedPeers.map((peer) => {
                   const addr =
                     peer.addresses[0] !== undefined ? formatHostPort(peer.addresses[0], peer.port) : `:${peer.port}`;
+                  const line =
+                    peer.hardware !== undefined && peer.hardware.length > 0 ? `${peer.hardware} · ${addr}` : addr;
                   return (
                     <li key={peer.hostId} className={styles.hostRow}>
                       <Radio size={15} strokeWidth={1.75} className={styles.rowIcon} aria-hidden="true" />
                       <span className={styles.rowText}>
                         <span className={styles.rowName}>{peer.name}</span>
-                        <span className={styles.rowSub}>
-                          {peer.pairingOpen === true ? `${addr} · Pairing open` : addr}
-                        </span>
+                        <span className={styles.rowSub}>{line}</span>
                       </span>
                       <Button
                         type="button"
                         size="sm"
                         variant="ghost"
                         aria-label={`Pair with ${peer.name}`}
-                        onClick={openRemoteSettings}
+                        onClick={() => openPairDialog(peer.hostId)}
                       >
                         Pair
                       </Button>

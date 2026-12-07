@@ -1,0 +1,245 @@
+/* Adapted from the Arc block otp-input (uiarc.dev, MIT). No row gap: grid tracks clamp a negative margin at zero, so a
+   closed message row would still pay the gap. Each row carries its own space instead. */
+.field {
+  --cell-width: 42px;
+  --cell-height: 48px;
+  --cell-text: var(--text-lg);
+  display: grid;
+  min-width: 0;
+}
+
+.field[data-size='sm'] {
+  --cell-width: 36px;
+  --cell-height: 40px;
+  --cell-text: var(--text-base);
+}
+
+.field[data-size='lg'] {
+  --cell-width: 44px;
+  --cell-height: 52px;
+  --cell-text: var(--text-xl);
+}
+
+.label {
+  margin-bottom: var(--space-2);
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: var(--leading-body);
+}
+
+.inputs {
+  position: relative;
+  display: flex;
+  width: fit-content;
+  max-width: 100%;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.group {
+  display: flex;
+  min-width: 0;
+  gap: var(--space-2);
+}
+
+.separator {
+  flex: none;
+  color: var(--text-muted);
+  font-family: var(--font-code);
+  font-size: var(--cell-text);
+  line-height: 1;
+}
+
+.separator[data-empty] {
+  width: 0;
+}
+
+.slot {
+  position: relative;
+  display: grid;
+  width: var(--cell-width);
+  height: var(--cell-height);
+  min-width: 0;
+  flex: 0 1 var(--cell-width);
+}
+
+/* The native text is transparent (the caret stays visible); .glyph draws the character so it can rise in. */
+.input {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  padding: 0;
+  background: var(--surface);
+  color: transparent;
+  caret-color: var(--accent);
+  font: inherit;
+  font-family: var(--font-code);
+  font-size: var(--cell-text);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  outline: none;
+  transition:
+    border-color var(--duration-fast) var(--ease-standard),
+    background-color var(--duration-fast) var(--ease-standard);
+}
+
+.input::selection {
+  background: transparent;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .input:hover:not(:disabled, [data-filled], [aria-invalid='true']) {
+    border-color: var(--border-strong);
+    background: var(--surface-muted);
+  }
+}
+
+.input[data-filled] {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+}
+
+.input:focus-visible {
+  outline: none;
+}
+
+.input[aria-invalid='true'] {
+  border-color: var(--danger);
+  background: color-mix(in oklab, var(--danger) 7%, var(--surface));
+}
+
+.input:disabled {
+  cursor: not-allowed;
+  opacity: 0.48;
+  background: var(--surface-muted);
+}
+
+/* The read-only cell: the input's resting box with no input in it. */
+.box {
+  box-sizing: border-box;
+  grid-area: 1 / 1;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+
+.glyph {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--foreground);
+  font-family: var(--font-code);
+  font-size: var(--cell-text);
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.inputs[data-readonly] .glyph {
+  font-weight: 500;
+}
+
+.input:disabled ~ .glyph {
+  opacity: 0.48;
+}
+
+/* One ring per field: the focused cell's border. It glides to the focused cell and turns danger with the error. */
+.ring {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 2;
+  height: var(--cell-height);
+  box-sizing: border-box;
+  border: 1px solid var(--accent-strong);
+  border-radius: var(--radius-control);
+  pointer-events: none;
+  transition: border-color var(--duration-fast) var(--ease-standard);
+}
+
+.inputs[data-invalid] .ring {
+  border-color: var(--danger);
+}
+
+/* The row's space is padding inside the clipped slot, so the height animates from a true zero. */
+.messageSlot {
+  display: block;
+  overflow: hidden;
+}
+
+.description,
+.error {
+  display: block;
+  padding-top: var(--space-2);
+  font-size: var(--text-xs);
+  line-height: var(--leading-body);
+}
+
+.description {
+  color: var(--text-secondary);
+}
+
+.error {
+  color: var(--danger);
+}
+
+/* Words are measured against this box when they pop out to leave, so it must be the positioned parent. */
+.words {
+  position: relative;
+  display: block;
+}
+
+.word {
+  display: inline-block;
+  white-space: pre;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (max-width: 360px) {
+  .field,
+  .field[data-size] {
+    --cell-height: 44px;
+  }
+  .inputs,
+  .group {
+    gap: var(--space-1-5);
+  }
+}
+
+@media (forced-colors: active) {
+  .ring {
+    display: none;
+  }
+  .input:focus-visible {
+    outline: 2px solid CanvasText;
+    outline-offset: 2px;
+  }
+  .input {
+    color: CanvasText;
+  }
+  .glyph {
+    display: none;
+  }
+  .inputs[data-readonly] .glyph {
+    display: grid;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .input,
+  .ring {
+    transition: none;
+  }
+}

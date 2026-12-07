@@ -17,15 +17,20 @@ import {
   type ConnectRemoteRequest,
   type DiscoveredPeer,
   type HostSharingMode,
+  type IncomingPairRequest,
+  type OutgoingPairRequest,
+  type OutgoingPairStatus,
   type PairedClientDevice,
   type PairHostRequest,
   type PairingSessionInfo,
+  type PairRequestStatus,
   type RemoteConnectionStatus,
   type RemoteFsEntry,
   type RemoteFsListResponse,
   type RemoteHostState,
   type RemoteScope,
   type RemoteState,
+  type RequestPairRequest,
   type SavedRemoteHost,
   type StartPairingRequest,
   type UpdateHostConfigRequest,
@@ -46,15 +51,20 @@ export {
   type ConnectRemoteRequest,
   type DiscoveredPeer,
   type HostSharingMode,
+  type IncomingPairRequest,
+  type OutgoingPairRequest,
+  type OutgoingPairStatus,
   type PairedClientDevice,
   type PairHostRequest,
   type PairingSessionInfo,
+  type PairRequestStatus,
   type RemoteConnectionStatus,
   type RemoteFsEntry,
   type RemoteFsListResponse,
   type RemoteHostState,
   type RemoteScope,
   type RemoteState,
+  type RequestPairRequest,
   type SavedRemoteHost,
   type StartPairingRequest,
   type UpdateHostConfigRequest,
@@ -262,6 +272,18 @@ export function cancelRemotePairing(): Promise<RemoteState> {
   return mutateRemote<RemoteState>('POST', '/remote/host/pair/cancel');
 }
 
+/** `POST /api/remote/host/pair/requests/:id/approve`: answers with the PIN session bound to that request. */
+export function approvePairRequest(id: string, scope: RemoteScope): Promise<PairingSessionInfo> {
+  return mutateRemote<PairingSessionInfo>('POST', `/remote/host/pair/requests/${encodeURIComponent(id)}/approve`, {
+    scope,
+  });
+}
+
+/** `POST /api/remote/host/pair/requests/:id/deny` */
+export function denyPairRequest(id: string): Promise<RemoteState> {
+  return mutateRemote<RemoteState>('POST', `/remote/host/pair/requests/${encodeURIComponent(id)}/deny`);
+}
+
 /** `DELETE /api/remote/host/devices/:id` */
 export function revokeRemoteDevice(deviceId: string): Promise<RemoteState> {
   return mutateRemote<RemoteState>('DELETE', `/remote/host/devices/${encodeURIComponent(deviceId)}`);
@@ -275,6 +297,21 @@ export function triggerRemoteDiscover(): Promise<RemoteState> {
 /** `POST /api/remote/pair` */
 export function pairRemoteHost(payload: PairHostRequest): Promise<SavedRemoteHost> {
   return mutateRemote<SavedRemoteHost>('POST', '/remote/pair', payload);
+}
+
+/** `POST /api/remote/pair/request`: answers once the other Mac holds the request (or failed to get it). */
+export function requestRemotePair(payload: RequestPairRequest): Promise<OutgoingPairRequest> {
+  return mutateRemote<OutgoingPairRequest>('POST', '/remote/pair/request', payload);
+}
+
+/** `POST /api/remote/pair/request/cancel`: only while `id` is still this Mac's outgoing request. */
+export function cancelPairRequest(id: string): Promise<RemoteState> {
+  return mutateRemote<RemoteState>('POST', '/remote/pair/request/cancel', { id });
+}
+
+/** `POST /api/remote/pair/request/clear`: drops request `id`, withdrawing it first while it is open. */
+export function clearPairRequest(id: string): Promise<RemoteState> {
+  return mutateRemote<RemoteState>('POST', '/remote/pair/request/clear', { id });
 }
 
 /** `POST /api/remote/hosts/manual` */
@@ -299,6 +336,69 @@ export function listRemoteDirectoryApi(dirPath?: string, showHidden = false): Pr
   if (showHidden) params.set('hidden', '1');
   const query = params.toString();
   return getJson<RemoteFsListResponse>(query.length > 0 ? `/remote/fs?${query}` : '/remote/fs');
+}
+
+/** How long a host PIN lives (`PAIRING_TTL_MS` in packages/desktop/src/remote/store.ts). */
+export const PAIRING_PIN_TTL_MS = 120_000;
+
+/** Whole seconds until `expiresAt`, never below 0. */
+export function secondsLeft(expiresAt: number, now: number): number {
+  return Math.max(0, Math.ceil((expiresAt - now) / 1000));
+}
+
+/** `m:ss`, e.g. 1:52. */
+export function formatMinSec(seconds: number): string {
+  const whole = Math.max(0, Math.floor(seconds));
+  const rest = whole % 60;
+  return `${Math.floor(whole / 60)}:${rest < 10 ? '0' : ''}${rest}`;
+}
+
+/** `A1B2-C3D4` without the hyphen, as the code cells take it. */
+export function codeCells(shortCode: string): string {
+  return shortCode.split('-').join('');
+}
+
+export type PairErrorKind =
+  | 'wrong-pin'
+  | 'code-mismatch'
+  | 'no-pin'
+  | 'locked'
+  | 'pairing-code'
+  | 'unreachable'
+  | 'other';
+
+const UNREACHABLE_MARKS: readonly string[] = [
+  'timed out',
+  'econnrefused',
+  'econnreset',
+  'ehostunreach',
+  'enetunreach',
+  'enotfound',
+  'etimedout',
+  'socket hang up',
+  'failed to reach',
+  'no reachable address',
+];
+
+/** What a failed pair call means for the person typing, read from the host's error text. */
+export function classifyPairError(message: string): PairErrorKind {
+  const text = message.toLowerCase();
+  if (text.includes('locked') || text.includes('too many invalid')) return 'locked';
+  if (text.includes('invalid pairing pin')) return 'wrong-pin';
+  if (text.includes('does not match') && (text.includes('verification code') || text.includes('short code'))) {
+    return 'code-mismatch';
+  }
+  if (text.includes('pairing code')) return 'pairing-code';
+  if (
+    text.includes('no active pairing session') ||
+    text.includes('pin has expired') ||
+    text.includes('issued for another device') ||
+    text.includes('no longer valid')
+  ) {
+    return 'no-pin';
+  }
+  if (UNREACHABLE_MARKS.some((mark) => text.includes(mark))) return 'unreachable';
+  return 'other';
 }
 
 /** Format a host/IP and port, bracketing IPv6 literals. */
