@@ -7439,7 +7439,10 @@ fn reclaim_segment_cycle(
         .map(|seg| seg.max_last_access)
         .max()
         .unwrap_or(0);
-    let cover_ts = now_tick().max(max_cycle_ts.saturating_add(1));
+    // Preserve the cycle's causal ceiling instead of advancing to `now_tick()`
+    // so a covering tombstone can never overshadow a newer external reinsertion
+    // written after the cycle's deletions.
+    let cover_ts = max_cycle_ts;
 
     struct PublishedCover {
         id: u64,
