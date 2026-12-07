@@ -60,7 +60,7 @@ mlx agent                                    # a coding agent on a local model
 mlx launch claude                            # Claude Code on a local model
 ```
 
-The first run of `mlx agent` downloads the agent and offers a model: Qwen3.8-27B (18.6 GB) or Inkling-2-Mini (18.7 GB), plus Qwen3.8-Flash-Next (112.2 GB) and Hy4-flash (169.4 GB on macOS) on machines with 96 GiB of RAM or more. `mlx launch claude` needs `claude` on your `PATH`. `mlx --help` lists every command, including `convert`, `tts`, `rerank` and `redact`. See [docs/cli.md](docs/cli.md).
+The first run of `mlx agent` downloads the agent and offers a model. Qwen4-35B-A3B (46.9 to 51.9 GB) is the default on machines with 32 GiB of RAM or more; on Windows and Linux it also needs an NVIDIA GPU with 32 GiB or more. Elsewhere the default is Inkling-2-Mini (18.7 GB). Qwen3.8-27B (18.6 GB) is offered too, plus Qwen3.8-Flash-Next (112.2 GB) and Hy4-flash (169.4 GB on macOS) on machines with 96 GiB of RAM or more. `mlx launch claude` needs `claude` on your `PATH`. `mlx --help` lists every command, including `convert`, `tts`, `rerank` and `redact`. See [docs/cli.md](docs/cli.md).
 </details>
 <details>
 <summary><b><code>@mlx-node/lm</code></b> · chat sessions, tool calls, images, embeddings · <code>npm install @mlx-node/lm</code></summary>
@@ -262,20 +262,20 @@ This package is a library. To run the agent itself, use `mlx agent`.
 
 ## What it runs
 
-| Job                                                         | Models                                                                                                                           |
-| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| Chat and tool calls<br>`@mlx-node/lm`                       | Qwen3, Qwen3.5/3.6/3.8 dense, Qwen3.5/3.6 MoE, Gemma 4, LFM2/LFM2.5, Nemotron 3.5 Lightning, Muse-Glimmer, Inkling-2, K2-Horizon |
-| Models bigger than RAM<br>`@mlx-node/lm`                    | Qwen3.8-Flash-Next, DeepSeek V4.1 Flash, Hy4-flash (experts are read from the SSD)                                               |
-| Images in chat<br>`@mlx-node/lm`                            | Qwen3.5/3.6/3.8, Gemma 4 (audio too), Inkling-2, Qwen3.8-Flash-Next, Hy4-flash                                                   |
-| OCR and documents<br>`@mlx-node/vlm`                        | PaddleOCR-VL, Qianfan OCR, PP-StructureV3                                                                                        |
-| Speech to text<br>`@mlx-node/asr`                           | Qwen3-ASR: files, live streams, meetings                                                                                         |
-| Text to speech<br>`@mlx-node/tts`                           | Qwen3-TTS: preset voices, voice design, voice cloning                                                                            |
-| Reranking, embeddings<br>`@mlx-node/rerank`, `@mlx-node/lm` | Jina Reranker v3 / v3.5, BGE-v2-M3 (not fully validated yet), Harrier                                                            |
-| PII redaction<br>`@mlx-node/privacy`                        | A port of `openai/privacy-filter`                                                                                                |
-| Decisions and extraction<br>`@mlx-node/lm`                  | CLEF, Clairic                                                                                                                    |
-| Training (GRPO and SFT)<br>`@mlx-node/trl`                  | Qwen3, Qwen3.5/3.6/3.8 dense, Qwen3.5/3.6 MoE. All other models are inference only                                               |
+| Job                                                         | Models                                                                                                                                          |
+| ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| Chat and tool calls<br>`@mlx-node/lm`                       | Qwen3, Qwen3.5/3.6/3.8 dense, Qwen3.5/3.6 MoE, Qwen4-35B-A3B, Gemma 4, LFM2/LFM2.5, Nemotron 3.5 Lightning, Muse-Glimmer, Inkling-2, K2-Horizon |
+| Models bigger than RAM<br>`@mlx-node/lm`                    | Qwen3.8-Flash-Next, DeepSeek V4.1 Flash, Hy4-flash (experts are read from the SSD)                                                              |
+| Images in chat<br>`@mlx-node/lm`                            | Qwen3.5/3.6/3.8, Qwen4-35B-A3B, Gemma 4 (audio too), Inkling-2, Qwen3.8-Flash-Next, Hy4-flash                                                   |
+| OCR and documents<br>`@mlx-node/vlm`                        | PaddleOCR-VL, Qianfan OCR, PP-StructureV3                                                                                                       |
+| Speech to text<br>`@mlx-node/asr`                           | Qwen3-ASR: files, live streams, meetings                                                                                                        |
+| Text to speech<br>`@mlx-node/tts`                           | Qwen3-TTS: preset voices, voice design, voice cloning                                                                                           |
+| Reranking, embeddings<br>`@mlx-node/rerank`, `@mlx-node/lm` | Jina Reranker v3 / v3.5, BGE-v2-M3 (not fully validated yet), Harrier                                                                           |
+| PII redaction<br>`@mlx-node/privacy`                        | A port of `openai/privacy-filter`                                                                                                               |
+| Decisions and extraction<br>`@mlx-node/lm`                  | CLEF, Clairic                                                                                                                                   |
+| Training (GRPO and SFT)<br>`@mlx-node/trl`                  | Qwen3, Qwen3.5/3.6/3.8 dense, Qwen3.5/3.6 MoE. All other models are inference only                                                              |
 
-Qwen3.5 to 3.8, Qwen3.8-Flash-Next, Gemma 4, Muse-Glimmer, Inkling-2, DeepSeek V4.1 Flash and Hy4-flash load GGUF files as they are: K-quant weights are repacked in memory and no second copy is written to disk. Several families also use speculative decoding (their own prediction heads or a small draft model). The full matrix is in [docs/models.md](docs/models.md).
+Qwen3.5 to 3.8, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Gemma 4, Muse-Glimmer, Inkling-2, DeepSeek V4.1 Flash and Hy4-flash load GGUF files as they are: K-quant weights are repacked in memory and no second copy is written to disk. Several families also use speculative decoding (their own prediction heads or a small draft model). The full matrix is in [docs/models.md](docs/models.md).
 
 ## Measured on one M5 Max (128 GB)
 
@@ -301,7 +301,7 @@ You need Node.js 22.19 or newer, Rust 1.89 or newer and, on a Mac, the macOS 26.
 
 ## Documentation
 
-[CLI](docs/cli.md) · [Models and `ChatSession`](docs/models.md) · [Text to speech](docs/tts.md) · [Audio over HTTP](docs/serve-audio.md) · [Reranking](docs/rerank.md) · [Privacy filter](docs/privacy-filter.md) · [Training](docs/training.md) · [Conversion and quantization](docs/convert-quantize.md) · [Concurrent inference](docs/concurrent-inference.md) · [Performance notes](docs/perf.md) · [CUDA preview](docs/cuda.md) · [Qwen3.8-Flash-Next](docs/qwen38-flash-next.md) · [Portato updates](packages/desktop/README.md#updates) · [Architecture](docs/architecture.md) · [Adding a model](docs/adding-a-model.md)
+[CLI](docs/cli.md) · [Models and `ChatSession`](docs/models.md) · [Text to speech](docs/tts.md) · [Audio over HTTP](docs/serve-audio.md) · [Reranking](docs/rerank.md) · [Privacy filter](docs/privacy-filter.md) · [Training](docs/training.md) · [Conversion and quantization](docs/convert-quantize.md) · [Concurrent inference](docs/concurrent-inference.md) · [Performance notes](docs/perf.md) · [CUDA preview](docs/cuda.md) · [Qwen3.8-Flash-Next and Qwen4-35B-A3B](docs/qwen38-flash-next.md) · [Portato updates](packages/desktop/README.md#updates) · [Architecture](docs/architecture.md) · [Adding a model](docs/adding-a-model.md)
 
 ## License
 
