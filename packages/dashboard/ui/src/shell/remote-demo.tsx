@@ -6,7 +6,6 @@ import { LiveDot } from '../components/arc-x/live-dot/live-dot';
 import { ModelBadge } from '../components/arc-x/model-badge/model-badge';
 import { motionX } from '../components/arc-x/motion/motion';
 import { useStaticMotion } from '../components/arc-x/motion/use-static-motion';
-import { Badge } from '../components/arc/badge/badge';
 import { Button } from '../components/arc/button/button';
 import { motionTokens } from '../components/arc/motion-tokens';
 import { CHAT, fill } from '../lib/chat-strings';
@@ -294,9 +293,10 @@ export function RemotePair({ time }: { time: number }): ReactElement {
                         exit={{ opacity: 0, transition: still ? INSTANT : motionX.swap.out }}
                         transition={still ? INSTANT : motionX.spring.morph}
                       >
-                        <Badge tone="success" dot size="sm">
+                        <span className={styles.paired}>
+                          <LiveDot tone="success" size={6} label={DEMO.paired} />
                           {DEMO.paired}
-                        </Badge>
+                        </span>
                       </motion.span>
                     ) : (
                       <motion.span

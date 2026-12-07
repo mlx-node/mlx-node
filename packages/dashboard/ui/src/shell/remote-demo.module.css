@@ -82,7 +82,10 @@
   color: var(--text-secondary);
 }
 
-.cardEnd {
+/* A state, as a dot and its word: each ends on the card's right edge, so the states of a card line up. */
+.cardEnd,
+.online,
+.paired {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1-5);
@@ -145,11 +148,7 @@
 }
 
 .online {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1-5);
-  margin-left: var(--space-1);
-  color: var(--text-muted);
+  margin-left: auto;
 }
 
 .slots {
