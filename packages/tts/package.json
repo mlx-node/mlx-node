@@ -1,6 +1,6 @@
 {
   "name": "@mlx-node/tts",
-  "version": "0.0.30",
+  "version": "0.0.31",
   "description": "Native streaming text-to-speech on MLX",
   "license": "MIT",
   "repository": {

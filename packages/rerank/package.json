@@ -1,6 +1,6 @@
 {
   "name": "@mlx-node/rerank",
-  "version": "0.0.30",
+  "version": "0.0.31",
   "description": "Native reranking on Apple Silicon",
   "license": "MIT",
   "repository": {

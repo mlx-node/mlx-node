@@ -1,6 +1,6 @@
 {
   "name": "@mlx-node/agent",
-  "version": "0.0.30",
+  "version": "0.0.31",
   "homepage": "https://github.com/mlx-node/mlx-node",
   "bugs": {
     "url": "https://github.com/mlx-node/mlx-node/issues"
