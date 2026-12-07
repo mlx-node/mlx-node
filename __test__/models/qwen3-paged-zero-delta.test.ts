@@ -31,8 +31,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vite-plus/test';
  * This test reproduces the production scenario through the public NAPI
  * surface: send the same prompt twice on the same paged model and assert
  * the second call does not surface the zero-delta error. Gated on
- * `QWEN3_PAGED_PARITY_MODEL_PATH` (same gate as
- * `qwen3-paged-parity.test.ts`) so it never blocks default CI.
+ * `QWEN3_PAGED_PARITY_MODEL_PATH` so it never blocks default CI.
  */
 function findModelPath(): string | null {
   const env = process.env.QWEN3_PAGED_PARITY_MODEL_PATH;

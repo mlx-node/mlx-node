@@ -20,11 +20,12 @@
 //! | B | persistent, same root | P2 | takes the states back, resumes P2 at A's replay point, closes cleanly |
 //! | D | persistent, same root | P3 | a shorter prompt over the same document: resumes at A's checkpoint |
 //!
-//! `MLX_E2E_EXPECT_LANE_DISK=1` (the CI leg) asserts the refused-capture
-//! path: on the 7 GB VM the host refuses every optional claim, so A's
-//! checkpoint goes from the lane to disk, and P3 resumes at it after the
-//! restarts. Without it P3 resumes at the checkpoint or prefills cold, and
-//! the run prints which.
+//! A's checkpoint at 4096 is an optional host-RAM claim, so depending on
+//! the host's spare memory it either goes straight from the lane to disk,
+//! gets reclaimed to disk later, or stays in RAM and disappears across the
+//! restarts — P3 therefore resumes at 4096 or prefills cold, and the run
+//! prints which. Deterministic refused-capture restart coverage lives in
+//! `models::qwen3_5::model::lane_state_tests`.
 //!
 //! The image case runs a conversation over `examples/ocr.png` (every
 //! Qwen3.5 checkpoint loads its vision tower): after the restart the same
@@ -310,7 +311,6 @@ async fn conversation_resumes_after_a_restart(decode: Decode) {
         return;
     };
     mlx_core::tracing::try_init_tracing();
-    let expect_lane_disk = std::env::var("MLX_E2E_EXPECT_LANE_DISK").as_deref() == Ok("1");
     let label = match decode {
         Decode::Mtp => "mtp",
         Decode::Autoregressive => "ar",
@@ -441,24 +441,19 @@ async fn conversation_resumes_after_a_restart(decode: Decode) {
         "{label} D: P3 cached {} of {}",
         three.cached_tokens, three.prompt_tokens
     );
-    if expect_lane_disk {
-        assert!(captured.disk_state_publications >= 1.0);
-        assert_eq!(three.cached_tokens, CHECKPOINT);
-    } else {
-        assert!(
-            three.cached_tokens == 0 || three.cached_tokens == CHECKPOINT,
-            "{}",
-            three.cached_tokens
-        );
-        eprintln!(
-            "{label} P3 {}",
-            if three.cached_tokens == CHECKPOINT {
-                "resumed at the checkpoint"
-            } else {
-                "prefilled cold: the checkpoint stayed in RAM"
-            }
-        );
-    }
+    assert!(
+        three.cached_tokens == 0 || three.cached_tokens == CHECKPOINT,
+        "{}",
+        three.cached_tokens
+    );
+    eprintln!(
+        "{label} P3 {}",
+        if three.cached_tokens == CHECKPOINT {
+            "resumed at the checkpoint"
+        } else {
+            "prefilled cold: the checkpoint stayed in RAM"
+        }
+    );
     third.dispose().await.expect("dispose D");
     drop(third);
     let _ = std::fs::remove_dir_all(&root);
