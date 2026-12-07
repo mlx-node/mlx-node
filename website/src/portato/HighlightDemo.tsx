@@ -1,6 +1,6 @@
-import type { DemoKey } from '@dashboard/lib/changelog';
 import { useEffect, useRef } from 'react';
 
+import type { SiteDemoKey } from './changelog';
 import styles from './HighlightDemo.module.css';
 
 /** Whether a stage may play: motion allowed, and the stage below the window, so nothing jumps under the reader. */
@@ -20,7 +20,7 @@ const NEAR = '0px 0px 100% 0px';
  * ending on the poster frame; one already on screen or above stays as it is, a player that fails to load leaves the
  * poster, and with reduced motion nothing plays.
  */
-export function HighlightDemo({ demo, still }: { demo: DemoKey; still: string }) {
+export function HighlightDemo({ demo, still }: { demo: SiteDemoKey; still: string }) {
   const frameRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     const frame = frameRef.current;

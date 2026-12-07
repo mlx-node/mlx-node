@@ -1,6 +1,7 @@
 /** @vitest-environment happy-dom */
 
 import App from '@/App';
+import { CHANGELOG } from '@/lib/changelog';
 import type { CatalogBuildItem, CatalogItem } from '@/lib/types';
 import Models from '@/pages/models';
 import { openWhatsNew } from '@/shell/whats-new';
@@ -28,6 +29,9 @@ import {
   stubApi,
   stubError,
 } from './render.js';
+
+/** The app ships one What's new entry: the window opens only on its version. */
+const NEWEST = CHANGELOG[0]!.version;
 
 function catalogItemsFor(platform: NodeJS.Platform): CatalogItem[] {
   return MODEL_CATALOG.flatMap((item) => {
@@ -364,13 +368,13 @@ describe('first model onboarding', () => {
       ...routes('/test/whats-new-manual-dismiss')['/models'],
       models: [{ name: 'existing', sizeBytes: 100 }],
     });
-    const whatsNewBody = { current: '0.0.28', show: true, after: '0.0.27' };
+    const whatsNewBody = { current: NEWEST, show: true };
     dispose = stubApi(
       {
         ...routes('/test/whats-new-manual-dismiss'),
         '/models': library.body,
         '/app/whats-new': whatsNewBody,
-        'POST /app/whats-new/seen': { current: '0.0.28', show: false, after: null },
+        'POST /app/whats-new/seen': { current: NEWEST, show: false },
       },
       { onCall: (call) => calls.push(call) },
     );
@@ -379,7 +383,9 @@ describe('first model onboarding', () => {
     expect(calls.some((call) => call.path === '/api/app/whats-new')).toBe(false);
 
     await act(async () => openWhatsNew());
-    await waitFor(() => expect(byRole(document.body, 'dialog')?.textContent).toContain("What's new in Portato 0.0.28"));
+    await waitFor(() =>
+      expect(byRole(document.body, 'dialog')?.textContent).toContain(`What's new in Portato ${NEWEST}`),
+    );
 
     await act(async () => library.release());
     await waitFor(() => expect(page!.text()).toContain('1 installed'));
@@ -407,21 +413,23 @@ describe('first model onboarding', () => {
       ...routes('/test/whats-new-late-auto')['/models'],
       models: [{ name: 'existing', sizeBytes: 100 }],
     });
-    const whatsNewBody = { current: '0.0.28', show: true, after: '0.0.27' };
+    const whatsNewBody = { current: NEWEST, show: true };
     const deferredAuto = deferred(whatsNewBody);
     dispose = stubApi(
       {
         ...routes('/test/whats-new-late-auto'),
         '/models': library.body,
         '/app/whats-new': sequence(whatsNewBody, deferredAuto.body),
-        'POST /app/whats-new/seen': { current: '0.0.28', show: false, after: null },
+        'POST /app/whats-new/seen': { current: NEWEST, show: false },
       },
       { onCall: (call) => calls.push(call) },
     );
     page = await renderPage(createElement(App), (text) => text.includes('Overview'));
 
     await act(async () => openWhatsNew());
-    await waitFor(() => expect(byRole(document.body, 'dialog')?.textContent).toContain("What's new in Portato 0.0.28"));
+    await waitFor(() =>
+      expect(byRole(document.body, 'dialog')?.textContent).toContain(`What's new in Portato ${NEWEST}`),
+    );
 
     await act(async () => library.release());
     await waitFor(() =>
@@ -447,7 +455,7 @@ describe('first model onboarding', () => {
       {
         ...routes('/test/whats-new-first-run'),
         '/models': emptyLibrary.body,
-        '/app/whats-new': { current: '0.0.28', show: false, after: null },
+        '/app/whats-new': { current: NEWEST, show: false },
       },
       { onCall: (call) => calls.push(call) },
     );
@@ -475,7 +483,7 @@ describe('first model onboarding', () => {
       {
         ...routes('/test/whats-new-returning'),
         '/models': returningLibrary.body,
-        '/app/whats-new': { current: '0.0.28', show: false, after: null },
+        '/app/whats-new': { current: NEWEST, show: false },
       },
       { onCall: (call) => calls.push(call) },
     );

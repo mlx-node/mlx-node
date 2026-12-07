@@ -1,7 +1,7 @@
-import type { DemoKey } from '@dashboard/lib/changelog';
 import { createPortal, flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 
+import type { SiteDemoKey } from './changelog';
 import { HIGHLIGHT_SLOT, HIGHLIGHT_STAGE } from './highlight-marks';
 import { PortatoContext } from './PortatoContext';
 import { demoFrame, posterTime } from './whats-new';
@@ -19,7 +19,7 @@ const SETTLE_MS = 600;
  * Plays a demo in its still's place once the stage is seen, from its first frame to its poster frame. Loaded on demand
  * by HighlightDemo, so the app's demos ship only to a page that plays one.
  */
-export function playDemo(demo: DemoKey, frame: HTMLElement): (() => void) | undefined {
+export function playDemo(demo: SiteDemoKey, frame: HTMLElement): (() => void) | undefined {
   const stage = frame.querySelector<HTMLElement>(`[${HIGHLIGHT_STAGE}]`);
   const slot = frame.querySelector<HTMLElement>(`[${HIGHLIGHT_SLOT}]`);
   if (stage === null || slot === null) return undefined;

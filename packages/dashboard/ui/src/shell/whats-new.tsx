@@ -10,8 +10,7 @@ import { Dialog, DialogContent } from '../components/arc/dialog/dialog';
 import { getJson, mutate } from '../lib/api';
 import {
   CHANGE_TYPE_LABEL,
-  manualEntries,
-  unseenEntries,
+  entryOf,
   type ChangeType,
   type ChangelogEntry,
   type WhatsNewAnswer,
@@ -46,53 +45,35 @@ function typing(): boolean {
 /** The window is up: shown, and the page has had a moment to settle. */
 const SETTLE_MS = 700;
 
-interface Shown {
-  current: string;
-  entries: ChangelogEntry[];
-}
-
-function tourSteps(shown: Shown): FeatureTourStep[] {
-  const several = shown.entries.length > 1;
-  return shown.entries.flatMap((entry) =>
-    entry.highlights.map((highlight, index) => ({
-      id: `${entry.version}:${index}`,
-      title: highlight.title,
-      description: highlight.text,
-      meta:
-        several && entry.version !== shown.current ? fill(WHATS_NEW.inVersion, { version: entry.version }) : undefined,
-      demo: demoFor(highlight.demo),
-      posterTime: posterFor(highlight.demo),
-    })),
-  );
+function tourSteps(entry: ChangelogEntry): FeatureTourStep[] {
+  return entry.highlights.map((highlight, index) => ({
+    id: `${entry.version}:${index}`,
+    title: highlight.title,
+    description: highlight.text,
+    demo: demoFor(highlight.demo),
+    posterTime: posterFor(highlight.demo),
+  }));
 }
 
 function WhatsNewBody({
-  shown,
+  entry,
   onDone,
   doneRef,
 }: {
-  shown: Shown;
+  entry: ChangelogEntry;
   onDone: () => void;
   doneRef: RefObject<HTMLButtonElement | null>;
 }): ReactElement {
-  const steps = tourSteps(shown);
-  const several = shown.entries.length > 1;
-  const changes = shown.entries.flatMap((entry) =>
-    entry.changes.map((change) => ({ ...change, version: entry.version })),
-  );
+  const steps = tourSteps(entry);
+  const changes = entry.changes;
   const list = (
     <ul className={styles.changes} aria-label={WHATS_NEW.changesLabel}>
       {changes.map((change, index) => (
-        <li key={`${change.version}:${index}`} className={styles.change}>
+        <li key={index} className={styles.change}>
           <Badge tone={TYPE_TONE[change.type]} size="sm" className={styles.tag}>
             {CHANGE_TYPE_LABEL[change.type]}
           </Badge>
-          <span className={styles.changeText}>
-            {change.text}
-            {several && change.version !== shown.current ? (
-              <span className={styles.changeVersion}>{change.version}</span>
-            ) : null}
-          </span>
+          <span className={styles.changeText}>{change.text}</span>
         </li>
       ))}
     </ul>
@@ -109,10 +90,7 @@ function WhatsNewBody({
       {changes.length === 0 ? null : steps.length === 0 ? (
         list
       ) : (
-        <Disclosure
-          className={styles.disclosure}
-          title={fill(several ? WHATS_NEW.alsoMany : WHATS_NEW.alsoOne, { n: changes.length })}
-        >
+        <Disclosure className={styles.disclosure} title={fill(WHATS_NEW.also, { n: changes.length })}>
           {list}
         </Disclosure>
       )}
@@ -130,17 +108,17 @@ function WhatsNewBody({
 }
 
 /**
- * What's new after an update. Asks the host once whether to open by itself (`GET /api/app/whats-new`), and opens when
- * the window is visible and no other layer is up. Mounted in the app shell, so never over `/welcome`. Closing it (Got
- * it, ×, Esc, a click outside) tells the host the running version is seen.
+ * What's new after an update: the running version's notes only. Asks the host once whether to open by itself
+ * (`GET /api/app/whats-new`), and opens when the window is visible and no other layer is up. Mounted in the app shell,
+ * so never over `/welcome`. Closing it (Got it, ×, Esc, a click outside) tells the host the running version is seen.
  */
 export function WhatsNew({ paletteOpen }: { paletteOpen: boolean }): ReactElement {
   const firstRunChecking = useFirstRunChecking();
   const [answer, setAnswer] = useState<WhatsNewAnswer | null>(null);
-  const [pending, setPending] = useState<Shown | null>(null);
+  const [pending, setPending] = useState<ChangelogEntry | null>(null);
   const [open, setOpen] = useState(false);
   // Kept after close, so the content stays while the dialog animates out.
-  const [shown, setShown] = useState<Shown | null>(null);
+  const [shown, setShown] = useState<ChangelogEntry | null>(null);
   const answerRef = useRef<WhatsNewAnswer | null>(null);
   const doneRef = useRef<HTMLButtonElement | null>(null);
   const seenRef = useRef(false);
@@ -154,12 +132,12 @@ export function WhatsNew({ paletteOpen }: { paletteOpen: boolean }): ReactElemen
         answerRef.current = body;
         setAnswer(body);
         if (!body.show) return;
-        const entries = unseenEntries(body);
-        if (entries.length === 0) {
+        const entry = entryOf(body.current);
+        if (entry === null) {
           void mutate('POST', '/app/whats-new/seen').catch(() => undefined);
           return;
         }
-        setPending({ current: body.current, entries });
+        setPending(entry);
       },
       () => undefined,
     );
@@ -171,10 +149,10 @@ export function WhatsNew({ paletteOpen }: { paletteOpen: boolean }): ReactElemen
   useEffect(() => {
     const openNow = (): void => {
       const show = (body: WhatsNewAnswer): void => {
-        const entries = manualEntries(body, seenRef.current);
-        if (entries.length === 0) return;
+        const entry = entryOf(body.current);
+        if (entry === null) return;
         setPending(null);
-        setShown({ current: body.current, entries });
+        setShown(entry);
         setOpen(true);
       };
       if (answerRef.current !== null) show(answerRef.current);
@@ -233,7 +211,7 @@ export function WhatsNew({ paletteOpen }: { paletteOpen: boolean }): ReactElemen
     void mutate('POST', '/app/whats-new/seen').catch(() => undefined);
   };
 
-  const version = shown?.current ?? answer?.current ?? '';
+  const version = shown?.version ?? answer?.current ?? '';
   return (
     <Dialog
       open={open}
@@ -251,7 +229,7 @@ export function WhatsNew({ paletteOpen }: { paletteOpen: boolean }): ReactElemen
           doneRef.current.focus();
         }}
       >
-        {shown !== null ? <WhatsNewBody shown={shown} onDone={close} doneRef={doneRef} /> : null}
+        {shown !== null ? <WhatsNewBody entry={shown} onDone={close} doneRef={doneRef} /> : null}
       </DialogContent>
     </Dialog>
   );

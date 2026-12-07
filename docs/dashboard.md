@@ -1073,19 +1073,19 @@ native crate notices are not in it yet.
 After an update the Control Panel opens a **What's new** window once (`ui/src/shell/whats-new.tsx`): the highlights of
 the new version as a short tour (a demo on top, step dots, the highlight's title and text), **Also in this update (n)**
 with the other changes, each tagged New, Improved or Fixed, **Full changelog** (opens `https://portato.si/changelog` in
-the browser) and **Got it**. With several versions since the last one seen, it shows the highlights of each, newest
-first, under the title of the running version. `⌘K` **What's new** and the **What's new** button in the Settings header
-(beside "Portato {version}") open it again on the running version's notes.
+the browser) and **Got it**. It shows only the running version's notes, after an upgrade from any older version.
+`⌘K` **What's new** and the **What's new** button in the Settings header (beside "Portato {version}") open it again.
 
-The notes live in one file, `ui/src/lib/changelog.ts`, which the website's `/changelog` page reads too: per version
-`{version, date, highlights: [{title, text, demo?}], changes: [{type, text, pr?}]}`, newest first. `date: null` is a
-version not released yet: the website leaves it out, and the window shows it only when it is the running version. A
-`demo` key names a mini demo drawn from the app's own components with example data (`ui/src/shell/whats-new-demos.tsx`:
-the load card going from the weights to the GPU kernels, the Engine header's Stop and Start button, the model list with
-Inkling-2-Mini on top); a highlight without one shows an icon tile. The tour is adapted from the Arc Pro block
-`ai-feature-launch` (`ui/src/components/arc-x/feature-tour/`): one loop clock fills the active dot and pauses while
-the pointer is on the tour or the tour is off screen; a click on a dot or an arrow key stops the autoplay; under
-reduced motion nothing plays and each demo shows one still frame.
+The app ships only its newest version's notes, in `ui/src/lib/changelog.ts`: one entry,
+`{version, date, highlights: [{title, text, demo?}], changes: [{type, text, pr?}]}`. `date: null` is a version not
+released yet: the website leaves it out. Older versions live on the website only
+(`website/src/data/changelog-history.ts`); its `/changelog` page lists the app's entry and that history. A `demo` key
+names a mini demo drawn from the app's own components with example data (`ui/src/shell/whats-new-demos.tsx`, the
+newest entry's demos only; older demos are in `website/src/portato/past-demos.tsx`); a highlight without one shows an
+icon tile. When the next version's entry is added, the current one and its demos move to the website. The tour is
+adapted from the Arc Pro block `ai-feature-launch` (`ui/src/components/arc-x/feature-tour/`): one loop clock fills the
+active dot and pauses while the pointer is on the tour or the tour is off screen; a click on a dot or an arrow key
+stops the autoplay; under reduced motion nothing plays and each demo shows one still frame.
 
 The host decides when it opens by itself (`src/whats-new.ts`), from `~/.mlx-node/desktop/whats-new.json`
 (`{"version":1,"seen":"X.Y.Z"}`, 0600, beside the database) and whether `dashboard.db` was there before this start:
@@ -1094,7 +1094,7 @@ The host decides when it opens by itself (`src/whats-new.ts`), from `~/.mlx-node
 | -------------------- | --------------- | ---------------------------------------------- |
 | none, or not `X.Y.Z` | no              | none; the running version is recorded at start |
 | none, or not `X.Y.Z` | yes             | the running version's notes                    |
-| older                | either          | every version after it, up to the running one  |
+| older                | either          | the running version's notes                    |
 | the same             | either          | none                                           |
 | newer (a downgrade)  | either          | none; the stored version stays                 |
 
@@ -3743,9 +3743,9 @@ yarn workspace @mlx-node/dashboard dev:shots         # PNGs, light/dark x 1180x8
   the failed update): the row reads "Blocked · by a hook" with the hook's words. The fixture's live session has that
   blocked command in its 1st turn, a stop hook failure on every turn (one row, "5 times"), and a hook's note in its 3rd.
   `MLX_DEV_LOAD_KERNELS=3/50` reports the harness engine's load as "Preparing GPU kernels", 3 of 50.
-  `MLX_DEV_WHATS_NEW=0.0.26 MLX_DEV_APP_VERSION=0.0.28` opens the What's new window with every version after 0.0.26
-  (the version is the last one seen); `none` plays an upgrade from before the window (the running version's notes),
-  `fresh` a first start (nothing). Unset, a missing file reads as a first start, so the window stays shut.
+  `MLX_DEV_WHATS_NEW=0.0.30 MLX_DEV_APP_VERSION=0.0.31` opens the What's new window on 0.0.31's notes (the version is
+  the last one seen); `none` plays an upgrade from before the window (the same), `fresh` a first start (nothing).
+  Unset, a missing file reads as a first start, so the window stays shut.
 - The fixture home holds three model caches under `prefix-cache/` (sparse files, last used 2 minutes, 3 days and 12
   days ago); the harness holds the lock of the newest one, so the Cache page shows one "In use", and the fixture
   heartbeat names its model. The runtime's roots all come from `fixturePaths(home)`, so it never lists the real
@@ -4068,7 +4068,7 @@ Common params of the metrics routes, parsed by hand: `from`, `to` (epoch ms), `m
 | `/api/github/auth`                    | GET          | transport | `GhAuthState`: `kind` (`signed-in`, `signed-out`, `not-installed`, `outdated`, `error`), `reason`, `login`, `path`, `version`, `checkedAt`; from the cache (30 min, 1 min for `error`) or a new check. 503 with no service. See [GitHub links](#github-links)                                                                                                                                                                                                   |
 | `/api/github/auth/recheck`            | POST         | transport | No body (400). A sign-in check that starts after the call (the token read again); the same answer                                                                                                                                                                                                                                                                                                                                                               |
 | `/api/github/refs`                    | GET          | transport | `?ref=<owner/repo/kind/id>` repeated, 1 to 12 (else 400) → `{auth, login, refs}`: `login` the account the answer was made under (null when not signed in); `refs` keyed by the exact strings sent, one entry per distinct string the scanner takes, a `GhRefResult` (`rich` with `info`, `missing`, `refused` with `resetAt`, `failed`, `unasked`); no entry: parse only                                                                                        |
-| `/api/app/whats-new`                  | GET          | transport | `{current, show, after}`: the running app version, whether the What's new window opens by itself, and the last seen version it shows the versions after (null: only `current`). A fresh install's start records `current`. See [What's new](#whats-new)                                                                                                                                                                                                         |
+| `/api/app/whats-new`                  | GET          | transport | `{current, show}`: the running app version, and whether the What's new window opens by itself on its notes. A fresh install's start records `current`. See [What's new](#whats-new)                                                                                                                                                                                                                                                                             |
 | `/api/app/whats-new/seen`             | POST         | transport | No body (400). Records the running version as seen, unless a newer one is stored; the same answer as the GET with `show: false`                                                                                                                                                                                                                                                                                                                                 |
 
 `/api/sessions`, `/api/sessions/:id` and its timeline read both session homes. `origin` is `agent`, `chat` (the Chat

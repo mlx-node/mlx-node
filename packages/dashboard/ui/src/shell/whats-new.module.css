@@ -44,12 +44,6 @@
   overflow-wrap: break-word;
 }
 
-.changeVersion {
-  margin-left: var(--space-2);
-  color: var(--text-muted);
-  font-size: var(--text-xs);
-}
-
 .footer {
   display: flex;
   align-items: center;

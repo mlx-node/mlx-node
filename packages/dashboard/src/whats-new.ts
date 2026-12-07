@@ -15,29 +15,27 @@ import { writeFileAtomic } from './chat/paths.js';
 export interface WhatsNewState {
   /** The running app version. */
   current: string;
-  /** The window opens by itself. */
+  /** The window opens by itself, on the running version's notes. */
   show: boolean;
-  /** With `show`: the versions newer than this one, up to `current`; null: only `current`. */
-  after: string | null;
 }
 
 /** What the start of the app decides, from the stored version and whether any app data was there before it. */
 export type WhatsNewDecision =
   /** Nothing earlier: a fresh install. Record `current`, show nothing. */
   | { kind: 'fresh' }
-  /** Show the notes of the versions in (`after`, `current`]; `after` null = only `current`. */
-  | { kind: 'show'; after: string | null }
+  /** Show the running version's notes. */
+  | { kind: 'show' }
   /** Seen already, or a downgrade (the stored version stays), or a version that is not `X.Y.Z`. */
   | { kind: 'none' };
 
 /**
- * The upgrade rule.
+ * The upgrade rule. The window shows only the running version's notes: the app ships no older ones.
  *
  * | stored            | earlier data | result                      |
  * | ----------------- | ------------ | --------------------------- |
  * | none / unreadable | no           | fresh: record, show nothing |
- * | none / unreadable | yes          | show `current` only         |
- * | older             | any          | show (stored, current]      |
+ * | none / unreadable | yes          | show `current`              |
+ * | older             | any          | show `current`              |
  * | same              | any          | nothing                     |
  * | newer (downgrade) | any          | nothing, stored kept        |
  *
@@ -50,10 +48,10 @@ export function decideWhatsNew(input: {
 }): WhatsNewDecision {
   if (parseAppVersion(input.current) === null) return { kind: 'none' };
   const stored = input.stored !== null && parseAppVersion(input.stored) !== null ? input.stored : null;
-  if (stored === null) return input.earlierData ? { kind: 'show', after: null } : { kind: 'fresh' };
+  if (stored === null) return input.earlierData ? { kind: 'show' } : { kind: 'fresh' };
   const order = compareAppVersions(stored, input.current);
   if (order === null || order >= 0) return { kind: 'none' };
-  return { kind: 'show', after: stored };
+  return { kind: 'show' };
 }
 
 /** Only `version: 1` with a string `seen` is read; anything else reads as nothing stored. */
@@ -112,14 +110,13 @@ export class WhatsNewStore {
   state(): Promise<WhatsNewState> {
     return this.#serial(async () => {
       const current = this.#current;
-      if (this.#path === null) return { current, show: false, after: null };
+      if (this.#path === null) return { current, show: false };
       const decision = decideWhatsNew({ current, stored: await this.#read(), earlierData: this.#earlierData });
       if (decision.kind === 'fresh') {
         await this.#write(current);
-        return { current, show: false, after: null };
+        return { current, show: false };
       }
-      if (decision.kind === 'none') return { current, show: false, after: null };
-      return { current, show: true, after: decision.after };
+      return { current, show: decision.kind === 'show' };
     });
   }
 
@@ -127,11 +124,11 @@ export class WhatsNewStore {
   markSeen(): Promise<WhatsNewState> {
     return this.#serial(async () => {
       const current = this.#current;
-      if (this.#path === null || parseAppVersion(current) === null) return { current, show: false, after: null };
+      if (this.#path === null || parseAppVersion(current) === null) return { current, show: false };
       const stored = await this.#read();
       const order = stored === null ? null : compareAppVersions(stored, current);
       if (order === null || order < 0) await this.#write(current);
-      return { current, show: false, after: null };
+      return { current, show: false };
     });
   }
 

@@ -4,9 +4,9 @@ import {
   type ChangelogRelease,
 } from '@/components/arc/blocks/changelog-feed/changelog-feed';
 import { REPO } from '@/data/links';
+import { releasedEntries } from '@/portato/changelog';
 import { HighlightDemo } from '@/portato/HighlightDemo';
 import { IslandIds } from '@/ui/IslandIds';
-import { releasedEntries } from '@dashboard/lib/changelog';
 import { useMemo } from 'react';
 
 const MONTHS = [

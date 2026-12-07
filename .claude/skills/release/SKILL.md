@@ -19,9 +19,10 @@ Do every step in order. Do not skip a check because the last release passed it.
 1. `main` CI is green on the commit you release:
    `gh run list -R mlx-node/mlx-node --branch main --workflow ci.yml -L 3`
 2. The changelog has an entry for the new version in `packages/dashboard/ui/src/lib/changelog.ts`, with
-   `version` set to the new version and `date` still `null`. It must meet every rule in
-   [Write the What's new](#write-the-whats-new) below. If the entry is missing, short or plain, write it in a
-   normal PR first and wait for it to merge.
+   `version` set to the new version and `date` still `null`. It is the only entry there: the previous entry and its
+   demos are in the website's history ([Move the previous entry](#move-the-previous-entry)). It must meet every rule
+   in [Write the What's new](#write-the-whats-new) below. If the entry is missing, short or plain, or the previous
+   entry is still in the app, fix it in a normal PR first and wait for it to merge.
 3. A new public npm package (one never published before) blocks the run. npm uses trusted publishing per package.
    The owner must publish it once and add the trusted publisher first. Until then keep it `private`.
 
@@ -163,6 +164,9 @@ Never deploy to the `mlx` project (mlx.void.app).
 The changelog entry is the release's face: the app shows it in the What's new window after an upgrade, and the
 website shows it on `/changelog`. Write it as a short story of the release, not a list of PR titles.
 
+The app ships only the newest entry. The website keeps every older one. Write the new entry and move the previous
+one in the same normal PR, before the release commit.
+
 ### Gather
 
 1. List the PRs since the last tag: `git log --oneline v<prev>..origin/main`.
@@ -206,8 +210,9 @@ website shows it on `/changelog`. Write it as a short story of the release, not 
 
 **Words:** plain words, sentence case, no em dashes, no internal names (no crate, kernel or scheduler names).
 Numbers only when the user can feel them ("+62% faster answers"), and only from a measured result in the PR.
-`packages/dashboard/__test__/whats-new.test.ts` checks the shape: versions newest first, a real date or `null`
-only on the newest entry, text on every item, no title full stop, a full stop on every text, no em dash.
+`packages/dashboard/__test__/whats-new.test.ts` checks the shape of the app's entry and the website's history
+together: versions newest first, a real date or `null` only on the newest entry, text on every item, no title full
+stop, a full stop on every text, no em dash. It also checks that the app has exactly one entry.
 
 ### Demos
 
@@ -227,9 +232,29 @@ better than words: a moved button, a new card, a list that changes order.
   4. Add the key to `DEMOS` in `packages/dashboard/__test__/whats-new.test.ts`.
 - A highlight with no demo shows an icon tile. That is fine for older versions, not for the newest one.
 
+### Move the previous entry
+
+The previous entry is released, so it leaves the app. Move it and its demos to the website:
+
+1. Cut the previous entry from `CHANGELOG` in `packages/dashboard/ui/src/lib/changelog.ts`. Put it at the top of
+   `CHANGELOG_HISTORY` in `website/src/data/changelog-history.ts`. The app keeps one entry: the new one.
+2. Move each of its demo keys from `DemoKey` (`changelog.ts`) and `DEMOS` (`whats-new.test.ts`) to
+   `PAST_DEMO_KEYS` (`changelog-history.ts`).
+3. Move each scene, with its `demoFor` and `posterFor` cases, from `whats-new-demos.tsx` to `pastDemoFor` and
+   `pastPosterFor` in `website/src/portato/past-demos.tsx`. Import app parts through `@dashboard/...`. A part that a
+   new demo also uses stays in the app: export it.
+4. Move the words that only the moved scenes use from `WHATS_NEW.demo` to
+   `website/src/portato/past-demo-strings.ts`, and the CSS that only they use from `whats-new-demos.module.css` to
+   `website/src/portato/past-demos.module.css`.
+5. Check that the app bundle no longer has them: run `yarn workspace @mlx-node/dashboard build:ui`, then
+   `grep -rl '<a word of a moved demo>' packages/dashboard/web` and the same for one moved change text. Both must
+   find nothing. In `website/`, `vp run build` and the same grep on `dist` must find both.
+
 ### Look at it before the PR
 
 1. Run the dev harness as an upgrade from the last release:
    `MLX_DEV_WHATS_NEW=<prev> MLX_DEV_APP_VERSION=<new> yarn workspace @mlx-node/dashboard dev`
 2. Watch each step loop once, in light and dark, at 1440 and 390 wide, and once with reduced motion.
 3. Look for cut text, a stage that jumps in height between steps, and a demo that does not end on the new state.
+4. The window shows only the new version. Check `/changelog` on the website build too: the moved entry is still
+   there, with its demos.

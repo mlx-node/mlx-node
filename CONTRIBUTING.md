@@ -88,15 +88,18 @@ mlx-node/
 - When adding a new C++ source file under `crates/mlx-sys/src/`, clear `target/release/build/mlx-sys-*` so `build.rs` picks it up cleanly, and run `yarn build:native` to regenerate `packages/core/index.d.cts`.
 - Keep PRs focused and include tests covering new behavior or bug fixes.
 - A user-facing change adds a line to the next version's entry in `packages/dashboard/ui/src/lib/changelog.ts` (the
-  entry with `date: null`; add one if there is none). Portato's What's new window and the website's `/changelog` page
-  both read it.
+  entry with `date: null`). The app keeps one entry: if the entry there is already released, move it and its demos to
+  the website's history first (`website/src/data/changelog-history.ts`, `website/src/portato/past-demos.tsx`), then
+  add the new entry. Portato's What's new window shows the app's entry; the website's `/changelog` page lists it and
+  the history.
 
 ## Releasing
 
 The full steps, with the checks after each one, are in the `release` skill: `.claude/skills/release/SKILL.md`.
 
 1. Update the changelog entry of the version in `packages/dashboard/ui/src/lib/changelog.ts` and set its `date`
-   (`YYYY-MM-DD`). Until it has a date the website does not list it.
+   (`YYYY-MM-DD`). Until it has a date the website does not list it. The app keeps only this entry: the previous one is
+   in the website's history.
 2. Bump the version in every versioned `package.json` and in `packages/core/index.cjs`. The release commit's message is
    the bare version (`0.0.28`).
 3. Push a signed tag `v<version>` for that commit. It starts the desktop release.

@@ -16,9 +16,9 @@
  * `MLX_DEV_LOAD_KERNELS=<done>/<steps>`: the heartbeat reports a load as "Preparing GPU kernels", done of steps.
  * `MLX_DEV_DISK_CACHE=native|off|older`: the disk cache the heartbeat reports (default: on, whole prompt).
  * `MLX_DEV_APP_END=no-ping|crash|signal|user`: an earlier Control Panel end over every Work conversation of the fixture.
- * `MLX_DEV_WHATS_NEW=<X.Y.Z>|none|fresh`: What's new after an update. A version is the last one seen (the window shows
- * every newer one); `none` is an upgrade from before the window existed (it shows the running version's notes); `fresh`
- * a first start (nothing). Unset: the fixture home's file as it is, and no file reads as a first start.
+ * `MLX_DEV_WHATS_NEW=<X.Y.Z>|none|fresh`: What's new after an update. A version is the last one seen (an older one
+ * opens the window on the running version's notes); `none` is an upgrade from before the window existed (the same);
+ * `fresh` a first start (nothing). Unset: the fixture home's file as it is, and no file reads as a first start.
  * `MLX_DEV_APP_VERSION=<X.Y.Z>`: the running app version (default this package's).
  * `MLX_DEV_APP_UPDATE=ready:<X.Y.Z>|downloading:<percent>:<X.Y.Z>|available:<X.Y.Z>|current|checking|error|disabled`:
  * the app update MAIN would post (unset: none, as outside the app). `available` is the Linux notify-only form. A ready or

@@ -8,7 +8,7 @@
     "moduleResolution": "Bundler",
     "types": ["node"],
     "jsx": "react-jsx",
-    "paths": { "@/*": ["../ui/src/*"] }
+    "paths": { "@/*": ["../ui/src/*"], "@dashboard/*": ["../ui/src/*"] }
   },
   "include": ["./**/*.ts", "../ui/src/vite-env.d.ts"]
 }

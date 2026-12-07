@@ -1,7 +1,7 @@
-import { CHANGELOG, type DemoKey } from '@dashboard/lib/changelog';
 import { render } from 'virtual:island-html';
 
 import { withoutPreloads } from '../ui/IslandIds';
+import { SITE_CHANGELOG, type SiteDemoKey } from './changelog';
 import { Fit } from './Fit';
 import { HIGHLIGHT_SLOT, HIGHLIGHT_STAGE } from './highlight-marks';
 import styles from './HighlightDemo.module.css';
@@ -18,7 +18,7 @@ const STAGE_MIN = 452;
 export function highlightStills(): Record<string, string> {
   if (render === null) throw new Error('portato: highlight stills are made on the server');
   const stills: Record<string, string> = {};
-  for (const entry of CHANGELOG) {
+  for (const entry of SITE_CHANGELOG) {
     if (entry.date === null) continue;
     for (const { demo } of entry.highlights) {
       if (demo === undefined) continue;
@@ -28,7 +28,7 @@ export function highlightStills(): Record<string, string> {
   return stills;
 }
 
-function Still({ demo }: { demo: DemoKey }) {
+function Still({ demo }: { demo: SiteDemoKey }) {
   return (
     <Fit min={STAGE_MIN}>
       <PortatoScope>

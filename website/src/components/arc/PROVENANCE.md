@@ -246,6 +246,9 @@ same demos once under their highlights, from the same chunk:
 | `components/arc-x/feature-tour/`: `feature-tour.tsx`, `feature-tour.module.css` | adapted from the Arc Pro block `ai-feature-launch` (the file's own comment): Arc Pro license, not MIT |
 | `components/arc-x/`: `code-panel`, `load-card`, `model-badge`, `route-line`, `server-chip`, `motion/`; `shell/whats-new-demos.tsx`, `shell/remote-demo.tsx` | the Control Panel's own code, MIT |
 
+The app ships only its newest version's demos. The demos of older versions, and the dev server and code preview demos,
+are the site's own (`src/portato/past-demos.tsx`, MIT), drawn from the same app parts.
+
 The code in the code preview demo is colored at build time (`src/build/code-tokens.ts`, with the app's Shiki theme),
 so no highlighter ships.
 
