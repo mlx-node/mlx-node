@@ -53,36 +53,6 @@
   }
 }
 
-/* The motion control under the tour, at the tour's width and on its right edge. */
-.controls {
-  display: flex;
-  justify-content: flex-end;
-  width: 100%;
-  margin-top: var(--space-3);
-}
-
-@container tour (min-width: 492px) {
-  .controls {
-    width: calc(492px * min(1.25, tan(atan2(100cqw, 492px))));
-    margin-inline: auto;
-  }
-}
-
-/* A 44 px touch area. Arc's small button grows its padding box, which is 2 px shorter than the button (the border). */
-@media (pointer: coarse) {
-  .controls .pause::after {
-    top: calc((100% - 44px) / 2);
-    bottom: calc((100% - 44px) / 2);
-  }
-}
-
-/* Reduced motion already holds the tour still, so there is nothing to pause. */
-@media (prefers-reduced-motion: reduce) {
-  .controls {
-    display: none;
-  }
-}
-
 /* The app's body rules (its page color, the full height) stop at the wrapper. */
 .scale :global(.portato),
 .tour :global(.portato) {

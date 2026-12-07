@@ -42,16 +42,16 @@ export function posterTime(key: DemoKey): number {
 /**
  * The tour's steps, built as the app's What's new window builds them. No step names a version: the site speaks for
  * the latest Portato. `live`: each demo plays. `first`: each demo is a fixed frame at its start (the server's HTML,
- * before the island runs). `poster`: each demo is its poster frame (the tour paused).
+ * before the island runs).
  */
-export function tourSteps(keys: readonly DemoKey[], frame: 'live' | 'first' | 'poster'): FeatureTourStep[] {
+export function tourSteps(keys: readonly DemoKey[], frame: 'live' | 'first'): FeatureTourStep[] {
   return keys.map((key) => {
     const highlight = highlightOf(key);
     return {
       id: key,
       title: highlight.title,
       description: highlight.text,
-      demo: frame === 'live' ? demoFor(key) : demoFrame(key, frame === 'first' ? 0 : posterTime(key)),
+      demo: frame === 'live' ? demoFor(key) : demoFrame(key, 0),
       posterTime: posterFor(key),
     };
   });
