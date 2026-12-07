@@ -364,7 +364,18 @@ impl MxArray {
     /// Fire-and-forget overlap hint for pipelining next-step GPU work with CPU
     /// bookkeeping. Runs `mlx_async_eval` on Metal; no-op off Metal so CUDA
     /// never injects a blocking sync at overlap-only boundaries.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn schedule_overlap(arrays: &[&MxArray]) {
+        Self::schedule_overlap_inner(arrays);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn schedule_overlap(arrays: &[&MxArray]) {
+        Self::schedule_overlap_inner(arrays);
+    }
+
+    fn schedule_overlap_inner(arrays: &[&MxArray]) {
         if arrays.is_empty() || !crate::accelerator::supports_async_overlap() {
             return;
         }

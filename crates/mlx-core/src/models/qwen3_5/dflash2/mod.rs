@@ -173,7 +173,14 @@ impl DFlash2TargetShape {
     /// Number of target layer indices a draft may tap (`num_layers`, or
     /// `num_layers + 1` when the target reads pre-layer inputs and exposes
     /// the post-final-norm residual at index `num_layers`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) const fn readable_layers(self) -> usize {
+        self.num_layers + self.reads_layer_inputs as usize
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub const fn readable_layers(self) -> usize {
         self.num_layers + self.reads_layer_inputs as usize
     }
 }
@@ -656,7 +663,18 @@ impl DFlash2Model {
     ///
     /// Computed strictly from in-memory tensors so persistent SSD caches
     /// cannot suffer TOCTOU races or miss same-size/same-mtime weight edits.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn context_fusion_fingerprint(&self) -> Result<Vec<u8>> {
+        self.context_fusion_fingerprint_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn context_fusion_fingerprint(&self) -> Result<Vec<u8>> {
+        self.context_fusion_fingerprint_inner()
+    }
+
+    fn context_fusion_fingerprint_inner(&self) -> Result<Vec<u8>> {
         fn push_array_bytes(
             components: &mut Vec<Vec<u8>>,
             tag: &[u8],
@@ -1624,7 +1642,28 @@ impl DFlash2Model {
 
     /// Evaluate and read back device-resident `(candidates, scores)` into a
     /// host [`DraftLattice`].
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn lattice_from_arrays(
+        &self,
+        candidates: &MxArray,
+        scores: &MxArray,
+        max_len: usize,
+    ) -> Result<super::verify_tree::DraftLattice> {
+        self.lattice_from_arrays_inner(candidates, scores, max_len)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn lattice_from_arrays(
+        &self,
+        candidates: &MxArray,
+        scores: &MxArray,
+        max_len: usize,
+    ) -> Result<super::verify_tree::DraftLattice> {
+        self.lattice_from_arrays_inner(candidates, scores, max_len)
+    }
+
+    fn lattice_from_arrays_inner(
         &self,
         candidates: &MxArray,
         scores: &MxArray,

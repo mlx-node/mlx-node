@@ -33,11 +33,11 @@ use super::kv_cache::{
 const LARGE_MACHINE_LANES: usize = 8;
 
 /// Target bytes per extent growth step for Inkling2's extent-grown Global KV pool (128 MiB).
-pub(crate) const INKLING2_EXTENT_TARGET_BYTES: u64 = 128 << 20;
+pub const INKLING2_EXTENT_TARGET_BYTES: u64 = 128 << 20;
 
 /// Fixed little-endian header prefix of Span 2 (`DraftContextWindow`) in a StateDisk blob:
 /// `[valid_flag: u32, window_begin: u32]`.
-pub(crate) const DRAFT_WINDOW_HEADER_BYTES: u64 = 8;
+pub const DRAFT_WINDOW_HEADER_BYTES: u64 = 8;
 
 /// Trained and physically available active-context limits for a loaded Inkling-2-Mini model.
 #[napi(object)]
@@ -83,7 +83,7 @@ impl Inkling2ContextLimits {
 
 /// Resolved Metal/KV/scheduler plan derived from [`MemoryPlan`] after weight materialization.
 #[derive(Debug, Clone)]
-pub(crate) struct Inkling2PoolPlan {
+pub struct Inkling2PoolPlan {
     pub memory_plan: MemoryPlan,
     pub kv_format: KvFormat,
     pub block_size: u32,
@@ -102,24 +102,24 @@ pub(crate) struct Inkling2PoolPlan {
     /// Effective maximum context tokens per turn.
     pub effective_window_tokens: u32,
     /// Host state staging bytes reserved for StateDisk (0 when SSD cache is off).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
     pub state_staging_bytes: u64,
 }
 
 /// Number of Global (full-attention) logical visits (`8` on Inkling-2-Mini).
-pub(crate) fn global_visit_count(config: &Inkling2Config) -> usize {
+pub fn global_visit_count(config: &Inkling2Config) -> usize {
     config.visits().into_iter().filter(|v| !v.is_local).count()
 }
 
 /// Number of SWA (sliding-window) logical visits (`40` on Inkling-2-Mini).
-pub(crate) fn swa_visit_count(config: &Inkling2Config) -> usize {
+pub fn swa_visit_count(config: &Inkling2Config) -> usize {
     config.visits().into_iter().filter(|v| v.is_local).count()
 }
 
 /// Exact RAM bytes of one sequence's 48-visit ShortConv(`k=4`) rolling state in BF16.
 ///
 /// Per visit: `k` and `v` are `[k-1, kv_dim]`, `attn_post` and `mlp_post` are `[k-1, hidden_size]`.
-pub(crate) fn short_conv_state_bytes(config: &Inkling2Config) -> u64 {
+pub fn short_conv_state_bytes(config: &Inkling2Config) -> u64 {
     let visits = config.num_layer_visits() as u64;
     let hist = config.sconv_kernel_size.saturating_sub(1) as u64;
     let kv_dim = (config.num_key_value_heads as u64).saturating_mul(config.head_dim as u64);
@@ -136,7 +136,7 @@ pub(crate) fn short_conv_state_bytes(config: &Inkling2Config) -> u64 {
 /// Maximum number of live physical SWA blocks retained at any block-aligned boundary.
 ///
 /// For `sliding_window = 1024, block_size = 32`, this is exactly `32` blocks.
-pub(crate) fn swa_window_blocks(config: &Inkling2Config, block_size: u32) -> u32 {
+pub fn swa_window_blocks(config: &Inkling2Config, block_size: u32) -> u32 {
     let bs = block_size.max(1);
     let window = u32::try_from(config.sliding_window).unwrap_or(u32::MAX);
     if window == 0 {
@@ -150,7 +150,7 @@ pub(crate) fn swa_window_blocks(config: &Inkling2Config, block_size: u32) -> u32
 }
 
 /// Exact bytes of one physical KV block across all Global visits (`8`) or SWA visits (`40`).
-pub(crate) fn group_bytes_per_block(
+pub fn group_bytes_per_block(
     config: &Inkling2Config,
     num_layers: usize,
     kv_format: KvFormat,
@@ -173,7 +173,7 @@ pub(crate) fn group_bytes_per_block(
 /// Exact byte size of one full SWA trailing window (`max_swa_blocks` blocks across 40 SWA visits).
 ///
 /// On Inkling-2-Mini INT8 KTM (`block_size = 32`), this is `32 * 40 * 67,584 = 86,507,520` B (~82.5 MiB).
-pub(crate) fn swa_window_blob_bytes(
+pub fn swa_window_blob_bytes(
     config: &Inkling2Config,
     kv_format: KvFormat,
     block_size: u32,
@@ -187,7 +187,7 @@ pub(crate) fn swa_window_blob_bytes(
 /// Exact byte size of Span 2 (`DraftContextWindow`) in a StateDisk blob:
 /// `0` when no DFlash2 draft is attached, else
 /// `DRAFT_WINDOW_HEADER_BYTES + DraftContextWindow::bytes(width, slots)`.
-pub(crate) fn draft_window_span_bytes(dflash2: Option<&DFlash2Config>) -> u64 {
+pub fn draft_window_span_bytes(dflash2: Option<&DFlash2Config>) -> u64 {
     match dflash2 {
         Some(cfg) => DRAFT_WINDOW_HEADER_BYTES.saturating_add(DraftContextWindow::bytes(
             cfg.context_width(),
@@ -203,7 +203,7 @@ pub(crate) fn draft_window_span_bytes(dflash2: Option<&DFlash2Config>) -> u64 {
 ///
 /// Constant regardless of context length (~84.3 MiB INT8 KTM without DFlash2, ~86.8 MiB with
 /// DFlash2 on Inkling-2-Mini).
-pub(crate) fn state_blob_bytes_with_draft(
+pub fn state_blob_bytes_with_draft(
     config: &Inkling2Config,
     kv_format: KvFormat,
     block_size: u32,
@@ -217,8 +217,8 @@ pub(crate) fn state_blob_bytes_with_draft(
 }
 
 /// Exact byte size of one content-keyed Inkling2 state blob without a DFlash2 draft span.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn state_blob_bytes(
+#[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+pub fn state_blob_bytes(
     config: &Inkling2Config,
     kv_format: KvFormat,
     block_size: u32,
@@ -230,7 +230,7 @@ pub(crate) fn state_blob_bytes(
 ///
 /// Group 1 holds at most one prefill chunk (`max_chunk`) plus `lanes` live sliding windows,
 /// a small speculative/verify cushion per lane, plus 1 reserved null sentinel block.
-pub(crate) fn swa_pool_block_bounds(
+pub fn swa_pool_block_bounds(
     config: &Inkling2Config,
     block_size: u32,
     max_chunk: u32,
@@ -260,14 +260,14 @@ pub(crate) fn swa_pool_block_bounds(
 
 /// Lane ceiling for a machine with `physical_bytes` of RAM:
 /// up to 4 lanes below 256 GB, up to 8 lanes at or above 256 GB.
-pub(crate) fn inkling2_lane_ceiling(physical_bytes: Option<u64>) -> usize {
+pub fn inkling2_lane_ceiling(physical_bytes: Option<u64>) -> usize {
     let max_units =
         crate::engine::recurrent_state::HYBRID_LIVE_STATE_UNITS.max(LARGE_MACHINE_LANES);
     lane_ceiling_for_physical_memory(physical_bytes, LARGE_MACHINE_LANES.min(max_units))
 }
 
 /// Effective scheduler lane ceiling after honoring `MLX_SCHED_MAX_NUM_SEQS` and `force_serial()`.
-pub(crate) fn inkling2_scheduler_lanes() -> u32 {
+pub fn inkling2_scheduler_lanes() -> u32 {
     if super::scheduler::Inkling2SchedulerState::force_serial() {
         1
     } else {
@@ -278,7 +278,7 @@ pub(crate) fn inkling2_scheduler_lanes() -> u32 {
 }
 
 /// Extent growth quantum (in blocks) for a KV pool with `bytes_per_block`.
-pub(crate) fn extent_growth_blocks(bytes_per_block: u64) -> u32 {
+pub fn extent_growth_blocks(bytes_per_block: u64) -> u32 {
     if bytes_per_block == 0 {
         return 64;
     }
@@ -289,11 +289,7 @@ pub(crate) fn extent_growth_blocks(bytes_per_block: u64) -> u32 {
 
 /// Conservative transient activation scratch (in bytes) for one prefill chunk of up to `max_chunk`
 /// rows at context length `window`.
-pub(crate) fn prefill_transient_bytes(
-    config: &Inkling2Config,
-    max_chunk: u32,
-    _window: u32,
-) -> u64 {
+pub fn prefill_transient_bytes(config: &Inkling2Config, max_chunk: u32, _window: u32) -> u64 {
     let rows = u64::from(max_chunk.max(1));
     let d = config.hidden_size as u64;
     let q_dim = (config.num_attention_heads as u64).saturating_mul(config.head_dim as u64);
@@ -321,7 +317,7 @@ pub(crate) fn prefill_transient_bytes(
 }
 
 /// Conservative transient scratch for a batched `[lanes, 1]` decode step.
-pub(crate) fn decode_transient_bytes(config: &Inkling2Config, lanes: u32) -> u64 {
+pub fn decode_transient_bytes(config: &Inkling2Config, lanes: u32) -> u64 {
     let rows = u64::from(lanes.max(1));
     let d = config.hidden_size as u64;
     let moe_dim = config.effective_moe_intermediate_size() as u64;
@@ -335,7 +331,7 @@ pub(crate) fn decode_transient_bytes(config: &Inkling2Config, lanes: u32) -> u64
 
 /// Parse and validate `kvFormat` load option (defaults to INT8 on GPU paged Metal/CUDA, BF16 on
 /// flat CUDA and CPU; explicit `'int8'` remains supported on GPU paged and flat CUDA fast).
-pub(crate) fn resolve_kv_format(label: &str, requested: Option<&str>) -> Result<KvFormat> {
+pub fn resolve_kv_format(label: &str, requested: Option<&str>) -> Result<KvFormat> {
     let paged = super::persistence::inkling2_paged_backend_enabled();
     let int8_supported = paged || super::cuda_forward::cuda_fast_enabled();
     let default_fmt = if paged {
@@ -365,7 +361,7 @@ pub(crate) fn resolve_kv_format(label: &str, requested: Option<&str>) -> Result<
 ///   `Inkling2ContextLimits.kv_format` and `inner.cuda_kv_format`.
 /// - On legacy flat fallback (`!metal_paged && !cuda_fast`): rejects explicit `'int8'` and stays
 ///   BF16 regardless of `MLX_INKLING2_CUDA_KV_FORMAT`.
-pub(crate) fn resolve_effective_kv_format(
+pub fn resolve_effective_kv_format(
     label: &str,
     requested: Option<&str>,
     metal_paged: bool,
@@ -375,7 +371,7 @@ pub(crate) fn resolve_effective_kv_format(
     resolve_effective_kv_format_with_env(label, requested, metal_paged, cuda_fast, env.as_deref())
 }
 
-pub(crate) fn resolve_effective_kv_format_with_env(
+pub fn resolve_effective_kv_format_with_env(
     label: &str,
     requested: Option<&str>,
     metal_paged: bool,
@@ -410,22 +406,18 @@ pub(crate) fn resolve_effective_kv_format_with_env(
 }
 
 /// Parse and validate `activations` load option (`'auto'` default on Metal, or `'bf16'`).
-pub(crate) fn resolve_activations(label: &str, requested: Option<&str>) -> Result<Activations> {
+pub fn resolve_activations(label: &str, requested: Option<&str>) -> Result<Activations> {
     Activations::parse(requested, Activations::Auto)
         .map_err(|e| Error::from_reason(format!("{label} load: {e}")))
 }
 
 /// Parse and validate `maxMemoryBytes`.
-pub(crate) fn resolve_max_memory(label: &str, raw: Option<i64>) -> Result<Option<u64>> {
+pub fn resolve_max_memory(label: &str, raw: Option<i64>) -> Result<Option<u64>> {
     max_memory_option(label, raw)
 }
 
 /// Parse and validate `maxContextTokens`.
-pub(crate) fn resolve_max_context(
-    label: &str,
-    raw: Option<i64>,
-    trained: u32,
-) -> Result<Option<u32>> {
+pub fn resolve_max_context(label: &str, raw: Option<i64>, trained: u32) -> Result<Option<u32>> {
     match raw {
         None => Ok(None),
         Some(v) if v <= 0 => Err(Error::from_reason(format!(
@@ -446,7 +438,7 @@ pub(crate) fn resolve_max_context(
 }
 
 /// Parse and validate `decodeShare` (non-negative finite float, default `0.5`).
-pub(crate) fn resolve_decode_share(label: &str, raw: Option<f64>) -> Result<f64> {
+pub fn resolve_decode_share(label: &str, raw: Option<f64>) -> Result<f64> {
     decode_share_option(label, raw)
 }
 
@@ -458,7 +450,7 @@ pub(crate) fn resolve_decode_share(label: &str, raw: Option<f64>) -> Result<f64>
 /// - Concurrent lanes: tries from `max_lanes` down to `1`, keeping the one-lane context window
 ///   (lanes give way before the context window shrinks, matching Qwen3.5).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn evaluate_inkling2_plan(
+pub fn evaluate_inkling2_plan(
     label: &str,
     config: &Inkling2Config,
     kv_format: KvFormat,
@@ -578,194 +570,4 @@ pub(crate) fn evaluate_inkling2_plan(
         max_chunk,
         lanes,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn inkling2_memory_plan_sizes_global_swa_and_lanes() {
-        let cfg = Inkling2Config::from_json_str(
-            r#"{
-                "model_type": "inkling2",
-                "hidden_size": 2304,
-                "num_hidden_layers": 24,
-                "num_attention_heads": 24,
-                "num_key_value_heads": 8,
-                "head_dim": 128,
-                "max_position_embeddings": 1048576,
-                "sliding_window": 1024,
-                "sliding_window_pattern": [
-                    true,true,true,true,true,false,
-                    true,true,true,true,true,false,
-                    true,true,true,true,true,false,
-                    true,true,true,true,true,false
-                ],
-                "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3}
-            }"#,
-            true,
-        )
-        .expect("mini config");
-        assert_eq!(global_visit_count(&cfg), 8);
-        assert_eq!(swa_visit_count(&cfg), 40);
-        assert_eq!(swa_window_blocks(&cfg, 32), 32);
-
-        // State blob in INT8 KTM should be ~84.3 MiB (82.5 MiB SWA + 1.83 MiB ShortConv).
-        let blob = state_blob_bytes(&cfg, KvFormat::Int8, 32).expect("state blob bytes");
-        let conv = short_conv_state_bytes(&cfg);
-        assert!(conv > 1_800_000 && conv < 2_100_000, "conv={conv}");
-        assert!(blob > 80_000_000 && blob < 92_000_000, "blob={blob}");
-
-        // Lane ceiling: 4 on <256 GB, 8 on >=256 GB.
-        assert_eq!(inkling2_lane_ceiling(Some(128u64 << 30)), 4);
-        assert_eq!(inkling2_lane_ceiling(Some(192u64 << 30)), 4);
-        assert_eq!(inkling2_lane_ceiling(Some(256u64 << 30)), 8);
-
-        // Evaluate plan on a 96 GiB working set with ~18 GiB weights.
-        let live = LiveMemory {
-            working_set_bytes: 96u64 << 30,
-            active_bytes: 18u64 << 30,
-            registered_pool_bytes: 0,
-        };
-        let plan = evaluate_inkling2_plan(
-            "Inkling2",
-            &cfg,
-            KvFormat::Int8,
-            live,
-            None,
-            None,
-            4,
-            CacheDisk::Auto,
-            None,
-        )
-        .expect("plan on 96 GiB");
-        assert_eq!(plan.lanes, 4);
-        assert!(plan.global_max_blocks > plan.global_runway_blocks);
-        assert!(plan.swa_max_blocks >= plan.swa_runway_blocks);
-        assert!(plan.effective_window_tokens >= 131_072);
-        assert_eq!(plan.state_staging_bytes, blob);
-
-        // With DFlash2 attached, `state_staging_bytes` includes the Span 2 draft window header + 4-bit ring.
-        let dflash_cfg =
-            crate::models::qwen3_5::dflash2::dflash2_config_with_context(cfg.hidden_size, 2048);
-        let dw_span = draft_window_span_bytes(Some(&dflash_cfg));
-        assert_eq!(draft_window_span_bytes(None), 0);
-        assert_eq!(
-            dw_span,
-            DRAFT_WINDOW_HEADER_BYTES + DraftContextWindow::bytes(cfg.hidden_size as u32, 2048)
-        );
-        let blob_with_draft =
-            state_blob_bytes_with_draft(&cfg, KvFormat::Int8, 32, Some(&dflash_cfg))
-                .expect("state blob bytes with draft");
-        assert_eq!(blob_with_draft, blob + dw_span);
-        let dflash_plan = evaluate_inkling2_plan(
-            "Inkling2",
-            &cfg,
-            KvFormat::Int8,
-            live,
-            None,
-            None,
-            4,
-            CacheDisk::Auto,
-            Some(&dflash_cfg),
-        )
-        .expect("dflash2 plan on 96 GiB");
-        assert_eq!(dflash_plan.state_staging_bytes, blob_with_draft);
-
-        // BF16 fallback halves global block capacity vs INT8.
-        let bf16_plan = evaluate_inkling2_plan(
-            "Inkling2",
-            &cfg,
-            KvFormat::Bf16,
-            live,
-            None,
-            None,
-            4,
-            CacheDisk::Off,
-            Some(&dflash_cfg),
-        )
-        .expect("bf16 plan");
-        assert!(bf16_plan.global_max_blocks < plan.global_max_blocks);
-        assert_eq!(bf16_plan.state_staging_bytes, 0);
-    }
-
-    #[test]
-    fn resolve_effective_kv_format_respects_backend_and_cuda_env_override() {
-        use super::super::cuda_kv::Inkling2CudaKvFormat;
-
-        // 1. Legacy flat fallback (`!metal_paged && !cuda_fast`): explicit int8 is rejected.
-        let err =
-            resolve_effective_kv_format_with_env("Inkling2", Some("int8"), false, false, None)
-                .expect_err("legacy flat fallback must reject explicit int8");
-        assert!(
-            err.to_string().contains("int8"),
-            "unexpected error message: {err}"
-        );
-
-        // 2. Legacy flat fallback ignores CUDA env override and always reports BF16.
-        assert_eq!(
-            resolve_effective_kv_format_with_env("Inkling2", None, false, false, Some("int8"))
-                .unwrap(),
-            (KvFormat::Bf16, Inkling2CudaKvFormat::Bf16)
-        );
-        assert_eq!(
-            resolve_effective_kv_format_with_env(
-                "Inkling2",
-                Some("bf16"),
-                false,
-                false,
-                Some("int8")
-            )
-            .unwrap(),
-            (KvFormat::Bf16, Inkling2CudaKvFormat::Bf16)
-        );
-
-        // 3. CUDA fast path: env override `int8` updates BOTH reported KvFormat and cuda_kv_format.
-        assert_eq!(
-            resolve_effective_kv_format_with_env("Inkling2", None, false, true, Some("int8"))
-                .unwrap(),
-            (KvFormat::Int8, Inkling2CudaKvFormat::Int8)
-        );
-
-        // 4. CUDA fast path: env override `bf16` overrides explicit `int8` for BOTH fields.
-        assert_eq!(
-            resolve_effective_kv_format_with_env(
-                "Inkling2",
-                Some("int8"),
-                false,
-                true,
-                Some("bf16")
-            )
-            .unwrap(),
-            (KvFormat::Bf16, Inkling2CudaKvFormat::Bf16)
-        );
-        assert_eq!(
-            resolve_effective_kv_format_with_env("Inkling2", Some("int8"), false, true, None)
-                .unwrap(),
-            (KvFormat::Int8, Inkling2CudaKvFormat::Int8)
-        );
-        assert_eq!(
-            resolve_effective_kv_format_with_env("Inkling2", None, false, true, None).unwrap(),
-            (KvFormat::Bf16, Inkling2CudaKvFormat::Bf16)
-        );
-
-        // 5. Metal paged path: defaults to INT8 and ignores CUDA env overrides.
-        assert_eq!(
-            resolve_effective_kv_format_with_env("Inkling2", None, true, false, Some("bf16"))
-                .unwrap(),
-            (KvFormat::Int8, Inkling2CudaKvFormat::Bf16)
-        );
-        assert_eq!(
-            resolve_effective_kv_format_with_env(
-                "Inkling2",
-                Some("bf16"),
-                true,
-                false,
-                Some("int8")
-            )
-            .unwrap(),
-            (KvFormat::Bf16, Inkling2CudaKvFormat::Bf16)
-        );
-    }
 }

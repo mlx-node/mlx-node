@@ -1887,7 +1887,18 @@ impl PagedKVCacheAdapter {
 
     /// Blocks held for waiting claims ranked above the current claim; 0
     /// without the governor's admission.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn held_blocks(&self) -> u32 {
+        self.held_blocks_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn held_blocks(&self) -> u32 {
+        self.held_blocks_inner()
+    }
+
+    fn held_blocks_inner(&self) -> u32 {
         self.admission
             .as_ref()
             .map_or(0, |admission| admission.held_blocks())
@@ -4644,7 +4655,18 @@ impl PagedKVCacheAdapter {
     /// once the cache-only blocks outside the chains of `kept` prompts go
     /// (Splash `Cache::takeReclaim`'s victims); it over-counts the blocks a
     /// state still marks.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn cached_extent_bytes(&self, keep_one: bool, kept: &[&[u32]]) -> u64 {
+        self.cached_extent_bytes_inner(keep_one, kept)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn cached_extent_bytes(&self, keep_one: bool, kept: &[&[u32]]) -> u64 {
+        self.cached_extent_bytes_inner(keep_one, kept)
+    }
+
+    fn cached_extent_bytes_inner(&self, keep_one: bool, kept: &[&[u32]]) -> u64 {
         let Some(extent) = self.extent_growth_blocks else {
             return 0;
         };
@@ -7091,7 +7113,24 @@ impl PagedKVCacheAdapter {
     /// ONCE per KV cache group (before entering the layer loop) so every layer in the group
     /// writes via [`Self::update_keys_values_native_with_slot_mapping`] with zero mid-wave
     /// `eval_arrays` command-buffer stalls.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn build_ragged_slot_mapping(
+        &mut self,
+        rows: &[PagedRaggedRow],
+    ) -> Result<(MxArray, u32), String> {
+        self.build_ragged_slot_mapping_inner(rows)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn build_ragged_slot_mapping(
+        &mut self,
+        rows: &[PagedRaggedRow],
+    ) -> Result<(MxArray, u32), String> {
+        self.build_ragged_slot_mapping_inner(rows)
+    }
+
+    fn build_ragged_slot_mapping_inner(
         &mut self,
         rows: &[PagedRaggedRow],
     ) -> Result<(MxArray, u32), String> {
@@ -7149,7 +7188,44 @@ impl PagedKVCacheAdapter {
 
     /// Graph-native K/V write using a prebuilt `slot_mapping` from
     /// [`Self::build_ragged_slot_mapping`] (zero per-layer `eval_arrays` syncs).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn update_keys_values_native_with_slot_mapping(
+        &mut self,
+        layer_idx: u32,
+        keys: &MxArray,
+        values: &MxArray,
+        slot_mapping: &MxArray,
+        total_queries: u32,
+    ) -> Result<(), String> {
+        self.update_keys_values_native_with_slot_mapping_inner(
+            layer_idx,
+            keys,
+            values,
+            slot_mapping,
+            total_queries,
+        )
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn update_keys_values_native_with_slot_mapping(
+        &mut self,
+        layer_idx: u32,
+        keys: &MxArray,
+        values: &MxArray,
+        slot_mapping: &MxArray,
+        total_queries: u32,
+    ) -> Result<(), String> {
+        self.update_keys_values_native_with_slot_mapping_inner(
+            layer_idx,
+            keys,
+            values,
+            slot_mapping,
+            total_queries,
+        )
+    }
+
+    fn update_keys_values_native_with_slot_mapping_inner(
         &mut self,
         layer_idx: u32,
         keys: &MxArray,
@@ -7423,7 +7499,32 @@ impl PagedKVCacheAdapter {
     }
 
     /// Adopt the four dependency-carrying pool arrays produced by a fused native KV write kernel.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn commit_native_fused_write(
+        &mut self,
+        layer_idx: u32,
+        k_pool: MxArray,
+        v_pool: MxArray,
+        k_scale: MxArray,
+        v_scale: MxArray,
+    ) -> Result<(), String> {
+        self.commit_native_fused_write_inner(layer_idx, k_pool, v_pool, k_scale, v_scale)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn commit_native_fused_write(
+        &mut self,
+        layer_idx: u32,
+        k_pool: MxArray,
+        v_pool: MxArray,
+        k_scale: MxArray,
+        v_scale: MxArray,
+    ) -> Result<(), String> {
+        self.commit_native_fused_write_inner(layer_idx, k_pool, v_pool, k_scale, v_scale)
+    }
+
+    fn commit_native_fused_write_inner(
         &mut self,
         layer_idx: u32,
         k_pool: MxArray,
@@ -10735,7 +10836,14 @@ impl PagedKVCacheAdapter {
             .map(|refusal| refusal.additional)
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn block_refusal_for(&self, seq_id: SeqId) -> Option<BlockRefusal> {
+        self.refusals().get(&seq_id).copied()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn block_refusal_for(&self, seq_id: SeqId) -> Option<BlockRefusal> {
         self.refusals().get(&seq_id).copied()
     }
 
@@ -10761,7 +10869,14 @@ impl PagedKVCacheAdapter {
 
     /// Holds the pool at its size (no grow, no extent release) until
     /// called with `false`.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn set_growth_hold(&mut self, hold: bool) {
+        self.growth_hold = hold;
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_growth_hold(&mut self, hold: bool) {
         self.growth_hold = hold;
     }
 

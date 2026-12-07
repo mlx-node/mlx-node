@@ -601,7 +601,11 @@ pub struct ThinkEndResolution {
     /// not pre-open a thinking block (e.g. Inkling2 `<|content_thought|>`).
     /// When `Some`, [`crate::engine::penalties::ReasoningTracker`] starts
     /// outside thinking and enters thinking when this token is observed.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) think_open_id: Option<u32>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub think_open_id: Option<u32>,
 }
 
 impl ThinkEndResolution {

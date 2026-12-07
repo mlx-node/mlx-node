@@ -5,7 +5,11 @@
 use super::ledger::ClaimClass;
 
 /// Splash `kHostMarginBytes`: the one host margin M.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) const HOST_MARGIN_BYTES: u64 = 1 << 30;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const HOST_MARGIN_BYTES: u64 = 1 << 30;
 /// Splash `kHostSettleMilliseconds`: host passes are this far apart.
 pub(crate) const HOST_SETTLE_SECONDS: f64 = 1.0;
 /// Maximum time the governor waits for IOGPU/Metal pages to unpin from
@@ -121,7 +125,14 @@ pub(crate) fn host_memory_at(
 
 /// Splash `EngineMemoryPolicy::hostAvailableReserveBytes`: what macOS
 /// keeps; a start needs more than this available.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn available_reserve_bytes(physical: u64) -> u64 {
+    (physical / 10).min(2 * GIB)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn available_reserve_bytes(physical: u64) -> u64 {
     (physical / 10).min(2 * GIB)
 }
 

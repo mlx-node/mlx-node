@@ -332,7 +332,7 @@ impl ReasoningTracker {
     /// The one production construction point: the turn's thinking state and
     /// its close of thinking (`ChatBackend::think_end_for_turn`, or
     /// `Qwen3Tokenizer::think_end` where a family core resolves no override).
-    pub(crate) fn from_setup(
+    pub fn from_setup(
         setup: &crate::engine::backend::ThinkingSetup,
         close: &crate::engine::backend::ThinkEndResolution,
     ) -> Self {
@@ -445,7 +445,7 @@ impl ReasoningTracker {
 
     /// Thinking is being ended: the budget ran out and the close has not been
     /// observed. No token may be drafted or sampled until it closes.
-    pub(crate) fn ending(&self) -> bool {
+    pub fn ending(&self) -> bool {
         self.in_thinking && self.cut
     }
 
@@ -484,7 +484,7 @@ impl ReasoningTracker {
 
     /// Take the end token the next step must emit; it is in flight until
     /// [`Self::observe_token`] sees it.
-    pub(crate) fn take_forced_token(&mut self) -> Option<u32> {
+    pub fn take_forced_token(&mut self) -> Option<u32> {
         let token = self.peek_forced_token()?;
         self.taken += 1;
         Some(token)
@@ -517,7 +517,7 @@ impl ReasoningTracker {
     /// budget, no close, outside thinking, or once every end token is out.
     /// Read when a cycle starts; a guard hit inside the cycle lowers the
     /// budget at least [`CYCLE_CUT_GRACE`] tokens past the cycle's last row.
-    pub(crate) fn thinking_cut(&self) -> Option<ThinkingCut> {
+    pub fn thinking_cut(&self) -> Option<ThinkingCut> {
         let row = self.unforced_token_budget()?;
         let from = self.taken.max(self.observed);
         (from < self.end.len()).then(|| ThinkingCut {
@@ -541,7 +541,7 @@ impl ReasoningTracker {
     /// `self` or allocating, returning the prefix length
     /// `1 <= len <= tokens.len()` before the first token that would violate the
     /// live budget or skip remaining forced `self.end` tokens.
-    pub(crate) fn speculative_wave_limit(&self, tokens: &[u32]) -> usize {
+    pub fn speculative_wave_limit(&self, tokens: &[u32]) -> usize {
         if !self.allow_dynamic_open || self.end.is_empty() {
             return tokens.len();
         }
@@ -650,7 +650,7 @@ impl ThinkingCut {
     }
 
     /// The end tokens that take the place of a cycle's first proposals.
-    pub(crate) fn proposals(&self, drafts: usize) -> &[u32] {
+    pub fn proposals(&self, drafts: usize) -> &[u32] {
         &self.end[self.from..self.from + self.replaced(drafts)]
     }
 

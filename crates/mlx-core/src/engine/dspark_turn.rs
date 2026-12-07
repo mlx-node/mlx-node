@@ -3104,7 +3104,24 @@ pub use paged_dspark_vis::PagedDsparkBackend;
 /// speculative turn cannot end on a frontier the autoregressive turn would
 /// have settled. The epilogue is not called directly: [`SpecTurnEpilogue`]
 /// is minted here and is the only way to reach it (L-EPILOGUE).
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn run_paged_dspark_turn<B: PagedDsparkBackend>(
+    backend: &mut B,
+    args: &mut WholeTurnArgs<'_>,
+) -> Result<TurnOutput> {
+    run_paged_dspark_turn_inner(backend, args)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn run_paged_dspark_turn<B: PagedDsparkBackend>(
+    backend: &mut B,
+    args: &mut WholeTurnArgs<'_>,
+) -> Result<TurnOutput> {
+    run_paged_dspark_turn_inner(backend, args)
+}
+
+fn run_paged_dspark_turn_inner<B: PagedDsparkBackend>(
     backend: &mut B,
     args: &mut WholeTurnArgs<'_>,
 ) -> Result<TurnOutput> {
@@ -3460,70 +3477,80 @@ fn sliding_window_mask_impl(
     Ok(Some(visible.reshape(&[1, 1, query_len, key_len])?))
 }
 
-/// Per-turn prefix plan returned by [`FlatDsparkBackend::prepare_flat_dspark_turn`].
-pub(crate) struct FlatDsparkPrefix {
-    /// Tokens to prefill on this turn (full prompt on cold/miss, suffix on hit/delta).
-    pub prefill_tokens: Vec<u32>,
-    /// Number of prompt tokens served from cache (reported in `ChatResult.cached_tokens`).
-    pub cached_prefix_len: usize,
-    /// Prior live history length on delta turns (used for streaming delta prompt accounting).
-    pub prior_cached_len: usize,
-    /// Hard per-cycle draft block cap passed to [`run_dspark_turn`].
-    pub block_size: usize,
-}
+mod flat_dspark_vis {
+    use super::*;
 
-/// Sub-trait for a family whose flat-KV draft speculative turn runs through
-/// [`run_flat_dspark_turn`] instead of duplicating the prefill/sample/loop/save/finalize
-/// boilerplate (Gemma4 Assistant, Muse-Glimmer DFlash, Qwen4Exp flat DFlash2).
-pub(crate) trait FlatDsparkBackend: DsparkBackend {
-    /// Whether [`run_flat_dspark_turn`] overwrites `result.thinking_enabled` with
-    /// `backend.public_thinking_enabled(args.config)` after `finalize_turn`.
-    /// Families under `ThinkingPolicy::AlwaysOnBudgetFromEffort` (Muse-Glimmer) set
-    /// this to `false` to preserve `args.thinking.enabled`.
-    const OVERWRITE_THINKING_ENABLED: bool = true;
-
-    /// Validate prompt/draft/cancel state and resolve the prefix vs. prefill suffix.
-    ///
-    /// Errors returned here do NOT invoke [`Self::fail_closed_flat_dspark`] so a
-    /// pre-prefill cancel preserves the live session; backends that mutate state
-    /// before failing here (e.g. `draft_taps_on`) must fail-close themselves.
-    fn prepare_flat_dspark_turn(
-        &mut self,
-        tokens: &[u32],
-        params: &ChatParams,
-        is_delta: bool,
-    ) -> Result<FlatDsparkPrefix>;
-
-    /// Run the flat target prefill alongside draft-state capture and stash the
-    /// per-turn draft state for [`DsparkBackend::begin_dspark_decode`].
-    fn flat_prefill_with_draft_state(
-        &mut self,
-        prefix: &FlatDsparkPrefix,
-        stream: Stream,
-    ) -> Result<MxArray>;
-
-    /// Post-prefill cache evaluation hook (default: `self.eval_caches()`).
-    fn eval_after_flat_prefill(&self) -> Result<()> {
-        self.eval_caches()
+    /// Per-turn prefix plan returned by [`FlatDsparkBackend::prepare_flat_dspark_turn`].
+    pub struct FlatDsparkPrefix {
+        /// Tokens to prefill on this turn (full prompt on cold/miss, suffix on hit/delta).
+        pub prefill_tokens: Vec<u32>,
+        /// Number of prompt tokens served from cache (reported in `ChatResult.cached_tokens`).
+        pub cached_prefix_len: usize,
+        /// Prior live history length on delta turns (used for streaming delta prompt accounting).
+        pub prior_cached_len: usize,
+        /// Hard per-cycle draft block cap passed to [`run_dspark_turn`].
+        pub block_size: usize,
     }
 
-    /// Fail closed after any error between prefill start and save completion.
-    fn fail_closed_flat_dspark(&mut self, error: Error) -> Error;
+    /// Sub-trait for a family whose flat-KV draft speculative turn runs through
+    /// [`run_flat_dspark_turn`] instead of duplicating the prefill/sample/loop/save/finalize
+    /// boilerplate (Gemma4 Assistant, Muse-Glimmer DFlash, Qwen4Exp flat DFlash2).
+    pub trait FlatDsparkBackend: DsparkBackend {
+        /// Whether [`run_flat_dspark_turn`] overwrites `result.thinking_enabled` with
+        /// `backend.public_thinking_enabled(args.config)` after `finalize_turn`.
+        /// Families under `ThinkingPolicy::AlwaysOnBudgetFromEffort` (Muse-Glimmer) set
+        /// this to `false` to preserve `args.thinking.enabled`.
+        const OVERWRITE_THINKING_ENABLED: bool = true;
 
-    /// Persist post-turn cache/history state (including optional length-exit
-    /// final-token materialization and draft-tap teardown).
-    #[allow(clippy::too_many_arguments)]
-    fn finish_flat_dspark_turn(
-        &mut self,
-        tokens: &[u32],
-        generated_tokens: &[u32],
-        finish_reason: &str,
-        last_in_cache: bool,
-        is_delta: bool,
-        reuse_cache: bool,
-        stream: Stream,
-    ) -> Result<()>;
+        /// Validate prompt/draft/cancel state and resolve the prefix vs. prefill suffix.
+        ///
+        /// Errors returned here do NOT invoke [`Self::fail_closed_flat_dspark`] so a
+        /// pre-prefill cancel preserves the live session; backends that mutate state
+        /// before failing here (e.g. `draft_taps_on`) must fail-close themselves.
+        fn prepare_flat_dspark_turn(
+            &mut self,
+            tokens: &[u32],
+            params: &ChatParams,
+            is_delta: bool,
+        ) -> Result<FlatDsparkPrefix>;
+
+        /// Run the flat target prefill alongside draft-state capture and stash the
+        /// per-turn draft state for [`DsparkBackend::begin_dspark_decode`].
+        fn flat_prefill_with_draft_state(
+            &mut self,
+            prefix: &FlatDsparkPrefix,
+            stream: Stream,
+        ) -> Result<MxArray>;
+
+        /// Post-prefill cache evaluation hook (default: `self.eval_caches()`).
+        fn eval_after_flat_prefill(&self) -> Result<()> {
+            self.eval_caches()
+        }
+
+        /// Fail closed after any error between prefill start and save completion.
+        fn fail_closed_flat_dspark(&mut self, error: Error) -> Error;
+
+        /// Persist post-turn cache/history state (including optional length-exit
+        /// final-token materialization and draft-tap teardown).
+        #[allow(clippy::too_many_arguments)]
+        fn finish_flat_dspark_turn(
+            &mut self,
+            tokens: &[u32],
+            generated_tokens: &[u32],
+            finish_reason: &str,
+            last_in_cache: bool,
+            is_delta: bool,
+            reuse_cache: bool,
+            stream: Stream,
+        ) -> Result<()>;
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use flat_dspark_vis::{FlatDsparkBackend, FlatDsparkPrefix};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use flat_dspark_vis::{FlatDsparkBackend, FlatDsparkPrefix};
 
 /// Drive one FLAT-KV DSpark / DFlash / Assistant speculative whole turn,
 /// supporting both sync and streaming callers through `args.sink`.

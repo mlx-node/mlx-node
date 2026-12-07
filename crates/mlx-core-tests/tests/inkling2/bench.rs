@@ -12,39 +12,42 @@ use std::time::Instant;
 
 use mlx_paged_attn::CacheRecency;
 
-use crate::array::attention::scaled_dot_product_attention;
-use crate::array::{DType, MxArray, clear_cache, synchronize, synchronize_and_clear_cache};
-use crate::disk_tier::DiskTierOptions;
-use crate::engine::extract_chat_params;
-use crate::engine::spec_paged::SpecPagedCache;
-use crate::engine::types::ChatConfig;
-use crate::models::quantized_linear::LinearProj;
-use crate::models::qwen3_5::dflash2::{DFlash2Model, DFlash2TargetView};
-use crate::models::qwen3_5::verify_tree::{
+use mlx_core::array::attention::scaled_dot_product_attention;
+use mlx_core::array::{DType, MxArray, clear_cache, synchronize, synchronize_and_clear_cache};
+use mlx_core::disk_tier::DiskTierOptions;
+use mlx_core::engine::extract_chat_params;
+use mlx_core::engine::spec_paged::SpecPagedCache;
+use mlx_core::engine::types::ChatConfig;
+use mlx_core::models::quantized_linear::LinearProj;
+use mlx_core::models::qwen3_5::dflash2::{DFlash2Model, DFlash2TargetView};
+use mlx_core::models::qwen3_5::verify_tree::{
     LookupIndex, MAX_TREE_NODES,
     cuda::{TreeLookupSource, finalize_tree_greedy_walk},
 };
-use crate::nn::{Activations, Embedding, Linear};
-use crate::stream::WiredResidency;
-use crate::tools::inkling::{
+use mlx_core::nn::{Activations, Embedding, Linear};
+use mlx_core::stream::WiredResidency;
+use mlx_core::tools::inkling::{
     Inkling2RenderOptions, InklingMessage, render_inkling2_messages_to_ids,
 };
-use crate::transformer::Activations as TransformerActivations;
-use crate::transformer::kv_cache::KvFormat;
-use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, PagedRaggedRow, SeqId};
+use mlx_core::transformer::Activations as TransformerActivations;
+use mlx_core::transformer::kv_cache::KvFormat;
+use mlx_core::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, PagedRaggedRow, SeqId};
 
-use super::attention::{Inkling2Attention, global_log_scale_tau_for_positions};
-use super::attn_res::{ATTN_RES_EPS, apply_sublayer_rms_norm};
-use super::config::Inkling2Config;
-use super::dflash2::{
+use crate::support::test_real_model_path;
+use mlx_core::models::inkling2::attention::{
+    Inkling2Attention, global_log_scale_tau_for_positions,
+};
+use mlx_core::models::inkling2::attn_res::{ATTN_RES_EPS, apply_sublayer_rms_norm};
+use mlx_core::models::inkling2::config::Inkling2Config;
+use mlx_core::models::inkling2::dflash2::{
     Inkling2Dflash2Context, Inkling2VerifyTreeMode, Inkling2VerifyTreePolicy,
     is_strict_linear_chain, verify_tree_to_inkling2_rows,
 };
-use super::dspark::{
+use mlx_core::models::inkling2::dspark::{
     AdaptiveDraftDepth, BatchedDsparkLane, Inkling2DsparkContext, Inkling2DsparkModel,
     resolve_inkling2_dspark_candidates,
 };
-use super::kernels::{
+use mlx_core::models::inkling2::kernels::{
     Inkling2KvDtype, Inkling2TreeRow, encode_inkling2_tree_rows, inkling2_block_attn_res,
     inkling2_gate_sink, inkling2_grouped_moe_available, inkling2_lm_head_softcap_argmax,
     inkling2_markov_fold_softcap_argmax, inkling2_markov_gate, inkling2_moe_combine,
@@ -52,16 +55,16 @@ use super::kernels::{
     inkling2_paged_attention_ex, inkling2_qr_clip, inkling2_sconv_k4_kv_prep,
     inkling2_sconv_k4_kv_prep_paged, inkling2_sconv_k4_ragged, inkling2_situ,
 };
-use super::kv_cache::Inkling2PagedConfig;
-use super::model::{
+use mlx_core::models::inkling2::kv_cache::Inkling2PagedConfig;
+use mlx_core::models::inkling2::model::{
     AttnInputNorm, Inkling2Inner, Inkling2PhysicalLayer, default_decode_share,
     next_inkling2_model_id,
 };
-use super::moe::{ExpertSwitchProj, Inkling2MoE};
-use super::paged_forward::Inkling2VerifyTreeInput;
-use super::persistence::{load_from_dir, test_real_model_path};
-use super::scheduled_dspark::Inkling2ScheduledDsparkStates;
-use super::short_conv::VisitShortConvState;
+use mlx_core::models::inkling2::moe::{ExpertSwitchProj, Inkling2MoE};
+use mlx_core::models::inkling2::paged_forward::Inkling2VerifyTreeInput;
+use mlx_core::models::inkling2::persistence::load_from_dir;
+use mlx_core::models::inkling2::scheduled_dspark::Inkling2ScheduledDsparkStates;
+use mlx_core::models::inkling2::short_conv::VisitShortConvState;
 
 const WARMUP_RUNS: usize = 2;
 const DECODE_OUT_TOKENS: usize = 128;
@@ -142,7 +145,7 @@ fn build_long_prompt(inner: &Inkling2Inner, target_tokens: usize) -> Vec<u32> {
     ids
 }
 
-fn greedy_chat_params() -> crate::engine::params::ChatParams {
+fn greedy_chat_params() -> mlx_core::engine::params::ChatParams {
     extract_chat_params(&ChatConfig {
         temperature: Some(0.0),
         top_p: Some(1.0),
@@ -206,7 +209,7 @@ fn run_single_ar(
         settle_ms += t_settle.elapsed().as_secs_f64() * 1000.0;
 
         generated.push(next_tok);
-        crate::array::maybe_clear_cache_for_paged_step(step as i32);
+        mlx_core::array::maybe_clear_cache_for_paged_step(step as i32);
     }
     synchronize();
     let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
@@ -523,7 +526,7 @@ fn run_4lane_ar(
                 let _ = rt.coordinator.prune_sliding_all(seq_id).expect("prune");
             }
         }
-        crate::array::maybe_clear_cache_for_paged_step(step as i32);
+        mlx_core::array::maybe_clear_cache_for_paged_step(step as i32);
     }
     synchronize();
     let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
@@ -1561,7 +1564,7 @@ fn profile_48_visits(
                 )
             };
             let (gate_up, act_in) = match &moe.gate_up_proj {
-                super::moe::ExpertGateUp::Fused(proj) => {
+                mlx_core::models::inkling2::moe::ExpertGateUp::Fused(proj) => {
                     let gate_up = proj
                         .forward_without_outer_scale(&x_for_gather, &idx_for_gather, do_sort)
                         .expect("gu");
@@ -1581,7 +1584,7 @@ fn profile_48_visits(
                     .expect("situ");
                     (gate_up, act)
                 }
-                super::moe::ExpertGateUp::Split { gate, up } => {
+                mlx_core::models::inkling2::moe::ExpertGateUp::Split { gate, up } => {
                     let g = gate
                         .forward(&x_for_gather, &idx_for_gather, do_sort)
                         .expect("g");
@@ -1969,7 +1972,7 @@ fn profile_48_visits(
         let mut outs = Vec::with_capacity(captures.len());
         for cap in &captures {
             outs.push(
-                super::attention::forward_linear_proj_fast(
+                mlx_core::models::inkling2::attention::forward_linear_proj_fast(
                     &inner.layers[cap.phys_layer].self_attn.o_proj,
                     &cap.y,
                 )
@@ -1993,19 +1996,23 @@ fn profile_48_visits(
                 .map_or((&cap.x_q, &cap.x_q), |(k, v)| (k, v));
             let dense_bf16 = matches!(
                 attn.q_proj,
-                crate::models::quantized_linear::LinearProj::Standard(_)
+                mlx_core::models::quantized_linear::LinearProj::Standard(_)
             );
             let dk = attn.k_conv_proj.as_ref().map(|cp| {
-                super::attention::forward_linear_proj_fast_ex(cp, xk_in, dense_bf16)
-                    .expect("k")
-                    .reshape(&[t_i64, attn.num_kv_heads as i64, 4])
-                    .expect("r")
+                mlx_core::models::inkling2::attention::forward_linear_proj_fast_ex(
+                    cp, xk_in, dense_bf16,
+                )
+                .expect("k")
+                .reshape(&[t_i64, attn.num_kv_heads as i64, 4])
+                .expect("r")
             });
             let dv = attn.v_conv_proj.as_ref().map(|cp| {
-                super::attention::forward_linear_proj_fast_ex(cp, xv_in, dense_bf16)
-                    .expect("v")
-                    .reshape(&[t_i64, attn.num_kv_heads as i64, 4])
-                    .expect("r")
+                mlx_core::models::inkling2::attention::forward_linear_proj_fast_ex(
+                    cp, xv_in, dense_bf16,
+                )
+                .expect("v")
+                .reshape(&[t_i64, attn.num_kv_heads as i64, 4])
+                .expect("r")
             });
             #[cfg(target_os = "macos")]
             {
@@ -2361,14 +2368,14 @@ fn profile_48_visits(
             for cap in caps {
                 let moe = &inner.layers[cap.phys_layer].moe;
                 let gu = match &moe.gate_up_proj {
-                    super::moe::ExpertGateUp::Fused(proj) => proj
+                    mlx_core::models::inkling2::moe::ExpertGateUp::Fused(proj) => proj
                         .forward_without_outer_scale(
                             &cap.x_for_gather,
                             &cap.idx_for_gather,
                             do_sort,
                         )
                         .expect("gu"),
-                    super::moe::ExpertGateUp::Split { gate, up } => {
+                    mlx_core::models::inkling2::moe::ExpertGateUp::Split { gate, up } => {
                         let g = gate
                             .forward(&cap.x_for_gather, &cap.idx_for_gather, do_sort)
                             .expect("g");
@@ -2397,11 +2404,11 @@ fn profile_48_visits(
                     cap.idx_for_gather.astype(DType::Int32).expect("c")
                 };
                 let (outer, interleaved) = match &moe.gate_up_proj {
-                    super::moe::ExpertGateUp::Fused(proj) => (
+                    mlx_core::models::inkling2::moe::ExpertGateUp::Fused(proj) => (
                         proj.outer_scale().map(|s| (s, &idx_i32)),
                         moe.gate_up_interleaved,
                     ),
-                    super::moe::ExpertGateUp::Split { .. } => (None, false),
+                    mlx_core::models::inkling2::moe::ExpertGateUp::Split { .. } => (None, false),
                 };
                 outs.push(
                     inkling2_situ(
@@ -2492,7 +2499,7 @@ fn profile_48_visits(
     let vocab_cols = logits_full.shape().expect("s")[1] as usize;
     let out_cols = unpadded.min(vocab_cols);
     let cap_val = inner.config.final_logit_softcapping as f32;
-    if let crate::models::quantized_linear::LinearProj::Quantized(ref ql) = inner.lm_head
+    if let mlx_core::models::quantized_linear::LinearProj::Quantized(ref ql) = inner.lm_head
         && ql.is_symmetric_q8()
         && m_rows <= 32
     {
@@ -2502,7 +2509,7 @@ fn profile_48_visits(
             let mut outs = Vec::with_capacity(epi_k);
             for _ in 0..epi_k {
                 outs.push(
-                    super::kernels::inkling2_lm_head_q8_softcap_argmax(
+                    mlx_core::models::inkling2::kernels::inkling2_lm_head_q8_softcap_argmax(
                         &normed_out,
                         w_q8,
                         sc_f16,
@@ -2515,7 +2522,7 @@ fn profile_48_visits(
             eval_owned_sync(&outs);
         }) / epi_k as f64;
         bd.softcap_argmax_ms = 0.0;
-    } else if let crate::models::quantized_linear::LinearProj::Standard(ref lin) = inner.lm_head
+    } else if let mlx_core::models::quantized_linear::LinearProj::Standard(ref lin) = inner.lm_head
         && m_rows <= 32
     {
         let w_bf16 = lin.get_weight();
@@ -2523,7 +2530,7 @@ fn profile_48_visits(
             let mut outs = Vec::with_capacity(epi_k);
             for _ in 0..epi_k {
                 outs.push(
-                    super::kernels::inkling2_bf16_lm_head_softcap_argmax(
+                    mlx_core::models::inkling2::kernels::inkling2_bf16_lm_head_softcap_argmax(
                         &normed_out,
                         &w_bf16,
                         out_cols,
@@ -2915,7 +2922,9 @@ fn profile_dspark_propose(inner: &mut Inkling2Inner, ctx_prompt: &[u32]) -> Dspa
                 let h = apply_sublayer_rms_norm(xi, &layer.input_layernorm, eps, DType::BFloat16)
                     .expect("in");
                 let (q_raw, k_raw, v_raw) = if let Some(ref fused) = layer.fused_qkv {
-                    let qkv = super::attention::forward_linear_proj_fast(fused, &h).expect("qkv");
+                    let qkv =
+                        mlx_core::models::inkling2::attention::forward_linear_proj_fast(fused, &h)
+                            .expect("qkv");
                     let mut parts = qkv
                         .split_sections(&[q_dim, q_dim + kv_dim], -1)
                         .expect("sp");
@@ -2925,9 +2934,21 @@ fn profile_dspark_propose(inner: &mut Inkling2Inner, ctx_prompt: &[u32]) -> Dspa
                     (q, k, v)
                 } else {
                     (
-                        super::attention::forward_linear_proj_fast(&layer.q_proj, &h).expect("q"),
-                        super::attention::forward_linear_proj_fast(&layer.k_proj, &h).expect("k"),
-                        super::attention::forward_linear_proj_fast(&layer.v_proj, &h).expect("v"),
+                        mlx_core::models::inkling2::attention::forward_linear_proj_fast(
+                            &layer.q_proj,
+                            &h,
+                        )
+                        .expect("q"),
+                        mlx_core::models::inkling2::attention::forward_linear_proj_fast(
+                            &layer.k_proj,
+                            &h,
+                        )
+                        .expect("k"),
+                        mlx_core::models::inkling2::attention::forward_linear_proj_fast(
+                            &layer.v_proj,
+                            &h,
+                        )
+                        .expect("v"),
                     )
                 };
                 let qn = apply_sublayer_rms_norm(
@@ -2972,7 +2993,11 @@ fn profile_dspark_propose(inner: &mut Inkling2Inner, ctx_prompt: &[u32]) -> Dspa
                     .expect("t")
                     .reshape(&[block_i64, q_dim])
                     .expect("r");
-                let o = super::attention::forward_linear_proj_fast(&layer.o_proj, &ao).expect("o");
+                let o = mlx_core::models::inkling2::attention::forward_linear_proj_fast(
+                    &layer.o_proj,
+                    &ao,
+                )
+                .expect("o");
                 outs.push(
                     xi.astype(DType::Float32)
                         .expect("f")
@@ -2999,17 +3024,26 @@ fn profile_dspark_propose(inner: &mut Inkling2Inner, ctx_prompt: &[u32]) -> Dspa
                 )
                 .expect("pn");
                 let (gate, up) = if let Some(ref fused) = layer.fused_gate_up {
-                    let gu = super::attention::forward_linear_proj_fast(fused, &h_mlp).expect("gu");
+                    let gu = mlx_core::models::inkling2::attention::forward_linear_proj_fast(
+                        fused, &h_mlp,
+                    )
+                    .expect("gu");
                     let mut parts = gu.split_sections(&[ffn], -1).expect("sp");
                     let u = parts.pop().expect("u");
                     let g = parts.pop().expect("g");
                     (g, u)
                 } else {
                     (
-                        super::attention::forward_linear_proj_fast(&layer.gate_proj, &h_mlp)
-                            .expect("g"),
-                        super::attention::forward_linear_proj_fast(&layer.up_proj, &h_mlp)
-                            .expect("u"),
+                        mlx_core::models::inkling2::attention::forward_linear_proj_fast(
+                            &layer.gate_proj,
+                            &h_mlp,
+                        )
+                        .expect("g"),
+                        mlx_core::models::inkling2::attention::forward_linear_proj_fast(
+                            &layer.up_proj,
+                            &h_mlp,
+                        )
+                        .expect("u"),
                     )
                 };
                 let act = Activations::silu(&gate.astype(DType::Float32).expect("f"))
@@ -3018,8 +3052,11 @@ fn profile_dspark_propose(inner: &mut Inkling2Inner, ctx_prompt: &[u32]) -> Dspa
                     .expect("m")
                     .astype(DType::BFloat16)
                     .expect("b");
-                let mo =
-                    super::attention::forward_linear_proj_fast(&layer.down_proj, &act).expect("d");
+                let mo = mlx_core::models::inkling2::attention::forward_linear_proj_fast(
+                    &layer.down_proj,
+                    &act,
+                )
+                .expect("d");
                 outs.push(
                     xi.astype(DType::Float32)
                         .expect("f")
@@ -3048,7 +3085,7 @@ fn profile_dspark_propose(inner: &mut Inkling2Inner, ctx_prompt: &[u32]) -> Dspa
         let mut outs = Vec::with_capacity(k_rep);
         for _ in 0..k_rep {
             outs.push(
-                super::dspark::project_draft_lm_head_bf16(
+                mlx_core::models::inkling2::dspark::project_draft_lm_head_bf16(
                     &inner.lm_head,
                     &hidden,
                     draft.config.unpadded_vocab_size,
@@ -4772,7 +4809,7 @@ fn run_single_dflash2(
             Inkling2Dflash2Context::new(&d.config),
         )
     };
-    let bench_prefix = crate::models::inkling2::paged_forward::Inkling2PrefixState {
+    let bench_prefix = mlx_core::models::inkling2::paged_forward::Inkling2PrefixState {
         effective_cached_prefix_len: 0,
         suffix_len: prompt_ids.len(),
         full_tokens: prompt_ids.to_vec(),
@@ -5150,7 +5187,7 @@ fn profile_dflash2_propose(
             Inkling2Dflash2Context::new(&d.config),
         )
     };
-    let bench_prefix = crate::models::inkling2::paged_forward::Inkling2PrefixState {
+    let bench_prefix = mlx_core::models::inkling2::paged_forward::Inkling2PrefixState {
         effective_cached_prefix_len: 0,
         suffix_len: ctx_prompt.len(),
         full_tokens: ctx_prompt.to_vec(),
@@ -5908,14 +5945,14 @@ fn build_tiny_synthetic_inkling2_inner() -> Inkling2Inner {
         dflash2_identity: None,
         dspark_turn_contexts: HashMap::new(),
         cuda_dflash2_ctx: None,
-        cuda_verify_budget: crate::models::qwen3_5::verify_tree::VerifyBudget::new(),
-        cuda_lookup_acceptance: crate::models::qwen3_5::verify_tree::LookupAcceptance::new(),
+        cuda_verify_budget: mlx_core::models::qwen3_5::verify_tree::VerifyBudget::new(),
+        cuda_lookup_acceptance: mlx_core::models::qwen3_5::verify_tree::LookupAcceptance::new(),
         cuda_dspark_ctx: None,
         scheduled_dspark: Inkling2ScheduledDsparkStates::default(),
         paged: None,
         flat_cache: None,
         cuda_cache: None,
-        cuda_kv_format: crate::models::inkling2::cuda_kv::Inkling2CudaKvFormat::Bf16,
+        cuda_kv_format: mlx_core::models::inkling2::cuda_kv::Inkling2CudaKvFormat::Bf16,
         cached_token_history: Vec::new(),
         cached_image_key: None,
         turn_cancel: None,
@@ -5956,7 +5993,7 @@ fn build_tiny_synthetic_inkling2_inner() -> Inkling2Inner {
 ///   plain sequential AR over the accepted path!
 #[test]
 fn inkling2_verify_tree_branching_matches_sequential_ar() {
-    if !crate::engine::persistence::compiled_forward_backend_available() {
+    if !mlx_core::engine::persistence::compiled_forward_backend_available() {
         return;
     }
 

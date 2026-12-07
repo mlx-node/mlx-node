@@ -562,6 +562,14 @@ impl KwargFrame {
     }
 }
 
+#[cfg(feature = "test-hooks")]
+impl Qwen3Tokenizer {
+    #[doc(hidden)]
+    pub fn test_inner_arc(&self) -> Arc<Tokenizer> {
+        self.inner_arc()
+    }
+}
+
 #[napi]
 impl Qwen3Tokenizer {
     /// Internal tokenizers handle for protocol-aware stream parsers that must

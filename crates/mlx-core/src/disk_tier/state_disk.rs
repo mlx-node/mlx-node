@@ -188,7 +188,7 @@ mod types {
         pub tier: Arc<DiskTier>,
         pub spans: Vec<u64>,
         pub geometry: String,
-        pub(crate) block_bytes: u64,
+        pub block_bytes: u64,
         pub(crate) codec: C,
         /// `None` while the write in flight holds it.
         pub staging: Option<Vec<u8>>,
@@ -238,7 +238,7 @@ mod types {
         /// `Cache::persisting_`).
         pub chain: Option<ChainCursor>,
         /// Parked restores whose state read waits for the staging buffer.
-        pub(crate) read_waiters: Arc<AtomicU32>,
+        pub read_waiters: Arc<AtomicU32>,
         /// The state writes that landed, in landing order.
         #[cfg(any(test, feature = "test-hooks"))]
         pub landed_states: Vec<ColdCacheKey>,
@@ -290,7 +290,7 @@ pub(crate) use types::{
 };
 
 impl KvPoolHandle {
-    pub(crate) fn from_adapter(adapter: &PagedKVCacheAdapter) -> Self {
+    pub fn from_adapter(adapter: &PagedKVCacheAdapter) -> Self {
         Self {
             pool: Arc::clone(adapter.layer_kv_pool()),
             allocator: Arc::clone(adapter.allocator()),
@@ -326,14 +326,24 @@ impl HeldTier {
     }
 }
 
-/// The state write in flight (Splash `StateCache::pending_`).
-pub(crate) struct PendingWrite {
-    pub(crate) id: EntryId,
-    pub(crate) key: ColdCacheKey,
-    /// Eviction hold pinning this entry's KV chain (plus optional part-page
-    /// fragment) and state key across the in-flight state blob write.
-    pub(crate) _hold: Option<ColdKeyHold>,
+mod pending_write_vis {
+    use super::*;
+
+    /// The state write in flight (Splash `StateCache::pending_`).
+    pub struct PendingWrite {
+        pub id: EntryId,
+        pub key: ColdCacheKey,
+        /// Eviction hold pinning this entry's KV chain (plus optional part-page
+        /// fragment) and state key across the in-flight state blob write.
+        pub _hold: Option<ColdKeyHold>,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use pending_write_vis::PendingWrite;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use pending_write_vis::PendingWrite;
 
 /// Replacement metadata for an in-flight in-place SSD overwrite of an
 /// already-committed durable SSD anchor.
@@ -1074,7 +1084,7 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
 
     /// Whether `id` has an active or due transient SSD verification backoff
     /// recorded in `verify_backoff`.
-    pub(crate) fn has_verify_backoff(&self, id: EntryId) -> bool {
+    pub fn has_verify_backoff(&self, id: EntryId) -> bool {
         self.verify_backoff.contains_key(&id)
     }
 
@@ -1371,12 +1381,12 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
         }
     }
 
-    pub(crate) fn staging_free(&self) -> bool {
+    pub fn staging_free(&self) -> bool {
         self.staging.is_some()
     }
 
     /// Registers a parked restore whose state read waits for the staging buffer.
-    pub(crate) fn acquire_read_wait(&self) -> ReadWait {
+    pub fn acquire_read_wait(&self) -> ReadWait {
         self.read_waiters.fetch_add(1, Ordering::AcqRel);
         ReadWait(Arc::clone(&self.read_waiters))
     }
@@ -1425,12 +1435,12 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
 
     /// The KV block chain keys for `entry`.
     #[allow(dead_code)]
-    pub(crate) fn kv_chain_keys(&self, entry: &Entry<C::State>) -> Vec<ColdCacheKey> {
+    pub fn kv_chain_keys(&self, entry: &Entry<C::State>) -> Vec<ColdCacheKey> {
         chain_keys(ColdGroup::Kv, self.tier.kv_fingerprint, entry)
     }
 
     /// Every block of `entry`'s chain is on the tier.
-    pub(crate) fn chain_on_disk(&self, entry: &Entry<C::State>) -> bool {
+    pub fn chain_on_disk(&self, entry: &Entry<C::State>) -> bool {
         missing_blocks(&self.tier, entry) == 0
     }
 
@@ -1497,7 +1507,7 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
     /// what is not on the tier yet above the writer's reserve, after what
     /// making room frees (Splash `DiskBudget::reportFull`: a full volume
     /// refuses the write before it is made).
-    pub(crate) fn point_fits(&self, entry: &Entry<C::State>, room: MakeRoom) -> bool {
+    pub fn point_fits(&self, entry: &Entry<C::State>, room: MakeRoom) -> bool {
         let Some(layout) = self.layout(entry.depth()) else {
             return false;
         };
@@ -2758,11 +2768,7 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
 
     /// Adopts persistent state objects of this engine's layout into an empty
     /// store.
-    pub(crate) fn adopt_all(
-        &mut self,
-        store: &mut HybridStateStore<C::State>,
-        part_pages: bool,
-    ) -> u64 {
+    pub fn adopt_all(&mut self, store: &mut HybridStateStore<C::State>, part_pages: bool) -> u64 {
         if !self.tier.persistent || store.entries().next().is_some() {
             return 0;
         }

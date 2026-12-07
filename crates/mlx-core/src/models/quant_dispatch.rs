@@ -2815,4 +2815,22 @@ pub mod test_hooks {
     pub fn compute_moe_gate_default(default_mode: PerLayerMode) -> PerLayerQuant {
         super::compute_moe_gate_default(default_mode)
     }
+
+    pub fn load_linear_proj_quantized_or_bf16(
+        proj: &mut LinearProj,
+        params: &HashMap<String, MxArray>,
+        base: &str,
+        per_layer_quant: &HashMap<String, PerLayerQuant>,
+        default_plq: PerLayerQuant,
+        family: &str,
+    ) -> Result<()> {
+        super::load_linear_proj_quantized_or_bf16(
+            proj,
+            params,
+            base,
+            per_layer_quant,
+            default_plq,
+            family,
+        )
+    }
 }

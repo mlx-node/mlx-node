@@ -236,7 +236,26 @@ impl Inkling2KVCacheCoordinator {
     }
 
     /// Construct a new coordinator sharing `cache_recency` with Group 0's `BlockAllocator`.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn new_for_config_with_recency(
+        config: &Inkling2Config,
+        paged_cfg: Inkling2PagedConfig,
+        cache_recency: Arc<CacheRecency>,
+    ) -> Result<Self> {
+        Self::new_for_config_with_recency_inner(config, paged_cfg, cache_recency)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn new_for_config_with_recency(
+        config: &Inkling2Config,
+        paged_cfg: Inkling2PagedConfig,
+        cache_recency: Arc<CacheRecency>,
+    ) -> Result<Self> {
+        Self::new_for_config_with_recency_inner(config, paged_cfg, cache_recency)
+    }
+
+    fn new_for_config_with_recency_inner(
         config: &Inkling2Config,
         paged_cfg: Inkling2PagedConfig,
         cache_recency: Arc<CacheRecency>,
@@ -413,9 +432,11 @@ impl Inkling2KVCacheCoordinator {
         .map_err(Error::from_reason)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_extent_grown_for_test(
+    #[doc(hidden)]
+    pub fn new_extent_grown_for_test(
         config: &Inkling2Config,
         kv_format: KvFormat,
         block_size: u32,
@@ -512,7 +533,46 @@ impl Inkling2KVCacheCoordinator {
     /// the Global extent-grown pool with [`Governor`] (`load_pool`), sharing `cache_recency`
     /// with Group 0's `BlockAllocator`, configuring extent growth + memory ceiling + activations,
     /// and holding both Group 0 and Group 1 Metal pools resident (`PoolResidency`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn new_with_memory_plan(
+        config: &Inkling2Config,
+        plan: &Inkling2PoolPlan,
+        model_id: u64,
+        governor: &'static Governor,
+        cache_recency: Arc<CacheRecency>,
+        activations: Activations,
+    ) -> Result<(ModelGuard<'static>, Self)> {
+        Self::new_with_memory_plan_inner(
+            config,
+            plan,
+            model_id,
+            governor,
+            cache_recency,
+            activations,
+        )
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn new_with_memory_plan(
+        config: &Inkling2Config,
+        plan: &Inkling2PoolPlan,
+        model_id: u64,
+        governor: &'static Governor,
+        cache_recency: Arc<CacheRecency>,
+        activations: Activations,
+    ) -> Result<(ModelGuard<'static>, Self)> {
+        Self::new_with_memory_plan_inner(
+            config,
+            plan,
+            model_id,
+            governor,
+            cache_recency,
+            activations,
+        )
+    }
+
+    fn new_with_memory_plan_inner(
         config: &Inkling2Config,
         plan: &Inkling2PoolPlan,
         model_id: u64,
@@ -1046,7 +1106,7 @@ impl Inkling2KVCacheCoordinator {
     /// Test helper: simulate hot-RAM eviction under memory pressure (releasing live requests and
     /// purging hot prefix blocks WITHOUT arming `suppress_cold_restore_once`, which is reserved
     /// for user-triggered `reset_caches()`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn evict_all_hot_blocks_without_suppress(&mut self) -> std::result::Result<u32, String> {
         self.inner.evict_all_hot_blocks_without_suppress()
     }
@@ -1250,202 +1310,5 @@ fn group_reserved_blocks(
                 .saturating_add(extra_seqs.saturating_mul(decode_window_blocks))
                 .saturating_add(1)
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mini_config() -> Inkling2Config {
-        let raw = serde_json::json!({
-            "model_type": "inkling2",
-            "hidden_size": 2304,
-            "num_hidden_layers": 48,
-            "num_physical_layers": 24,
-            "num_attention_heads": 24,
-            "num_key_value_heads": 8,
-            "head_dim": 128,
-            "vocab_size": 201024,
-            "unpadded_vocab_size": 200058,
-            "sliding_window": 1024,
-            "n_layers_per_attn_res_block": 6,
-            "loop_config": {
-                "core_start": 6,
-                "core_end": 18,
-                "num_passes": 3,
-                "gate_rank": 64,
-                "is_varloop": false
-            }
-        })
-        .to_string();
-        Inkling2Config::from_json_str(&raw, true).unwrap()
-    }
-
-    #[test]
-    fn inkling2_kv_groups_split_8_global_and_40_swa_visits() {
-        let cfg = mini_config();
-        let (specs, groups) =
-            compute_visit_kv_cache_groups(&cfg, 32, KvFormat::Int8, 32_768, 2048).unwrap();
-        assert_eq!(specs.len(), 48);
-        assert_eq!(groups.len(), 2);
-
-        // Group 0: 8 Global visits
-        assert_eq!(groups[0].group_id, 0);
-        assert_eq!(groups[0].attention_kind, AttentionKind::Full);
-        assert_eq!(groups[0].physical_layout.block_size, 32);
-        assert_eq!(groups[0].physical_layout.num_kv_heads, 8);
-        assert_eq!(groups[0].physical_layout.head_size, 128);
-        assert_eq!(groups[0].physical_layout.cache_dtype, KVCacheDType::Int8);
-        assert_eq!(groups[0].layer_indices, vec![5, 11, 17, 23, 29, 35, 41, 47]);
-        assert_eq!(groups[0].physical_layer_indices.len(), 8);
-
-        // Group 1: 40 SWA visits
-        assert_eq!(groups[1].group_id, 1);
-        assert_eq!(
-            groups[1].attention_kind,
-            AttentionKind::SlidingWindow {
-                sliding_window: 1024
-            }
-        );
-        assert_eq!(groups[1].layer_indices.len(), 40);
-        assert_eq!(groups[1].physical_layer_indices.len(), 40);
-    }
-
-    #[test]
-    fn inkling2_coordinator_swa_pruning_and_spec_paged_rollback() {
-        if !crate::engine::persistence::paged_kv_backend_available() {
-            return;
-        }
-        let cfg = mini_config();
-        for kv_format in [KvFormat::Int8, KvFormat::Bf16] {
-            let paged_cfg = Inkling2PagedConfig::default_for_config(&cfg)
-                .with_kv_format(kv_format)
-                .with_max_model_len(4096)
-                .with_max_chunk(512)
-                .with_max_concurrent_sequences(2);
-            let mut coord = Inkling2KVCacheCoordinator::new_for_config(&cfg, paged_cfg).unwrap();
-            assert_eq!(coord.kv_format(), kv_format);
-            assert_eq!(coord.block_size(), 32);
-            assert_eq!(
-                coord.full_adapter().page_layout().keys_token_major,
-                kv_format == KvFormat::Int8
-            );
-            assert_eq!(
-                coord
-                    .sliding_adapter()
-                    .unwrap()
-                    .page_layout()
-                    .keys_token_major,
-                kv_format == KvFormat::Int8
-            );
-
-            // Start sequence 7 and record 1500 tokens (crossing sliding_window = 1024)
-            let seq_id = 7u32;
-            coord.reset_scheduled_request(seq_id).unwrap();
-            let prompt: Vec<u32> = (1..=1500).collect();
-            coord.record_tokens_all(seq_id, &prompt).unwrap();
-            assert_eq!(coord.request_token_count_all(seq_id).unwrap(), 1500);
-
-            // Prune SWA blocks strictly beyond 1024:
-            // oldest live token = 1500 - 1024 = 476 -> blocks 0..14 (tokens 0..448) are expired!
-            let freed = coord.prune_sliding_all(seq_id).unwrap();
-            assert!(
-                freed >= 14,
-                "{kv_format:?}: expected >= 14 SWA blocks pruned at 1500 tokens, got {freed}"
-            );
-            // Absolute token count stays 1500 in BOTH groups!
-            assert_eq!(coord.request_token_count_all(seq_id).unwrap(), 1500);
-
-            // Exercise SpecPagedCache verify/commit/rollback + committed-basis prune
-            assert!(coord.reserve_lookahead(seq_id, 8).unwrap());
-            let verify_tokens: Vec<u32> = (1501..=1508).collect();
-            let ticket = coord.record_verify(seq_id, &verify_tokens).unwrap();
-            assert_eq!(coord.frontier(seq_id).unwrap().attn_tokens, 1508);
-
-            // Committed-basis prune anchored at 1500 must NOT corrupt rollback to 1503
-            coord.settle_committed(seq_id, 1500).unwrap();
-            coord.commit_cycle(seq_id, ticket, 3).unwrap();
-            assert_eq!(coord.frontier(seq_id).unwrap().attn_tokens, 1503);
-            assert_eq!(coord.request_token_count_all(seq_id).unwrap(), 1503);
-        }
-    }
-
-    #[test]
-    fn inkling2_short_session_partial_block_can_continue() {
-        if !crate::engine::persistence::paged_kv_backend_available() {
-            return;
-        }
-        let cfg = mini_config();
-        let paged_cfg = Inkling2PagedConfig::default_for_config(&cfg)
-            .with_kv_format(KvFormat::Int8)
-            .with_max_model_len(2048)
-            .with_max_chunk(512)
-            .with_max_concurrent_sequences(2);
-        let mut coord = Inkling2KVCacheCoordinator::new_for_config(&cfg, paged_cfg).unwrap();
-
-        let seq_id = 1u32;
-        coord.reset_scheduled_request(seq_id).unwrap();
-
-        // Turn 1: 15 tokens (< 32 block_size -> zero full blocks to publish).
-        let turn1: Vec<u32> = (1..=15).collect();
-        coord.record_tokens_all(seq_id, &turn1).unwrap();
-        coord.finalize_keep_live_all(seq_id, &[], 0).unwrap();
-        assert!(
-            coord.is_live_all(seq_id),
-            "short <32-token session must still be live after finalize_keep_live_all"
-        );
-
-        // Turn 2: extends turn 1 to 24 tokens (still < 32).
-        let turn2: Vec<u32> = (1..=24).collect();
-        assert!(coord.can_continue_all(seq_id, &turn2));
-        let boundary = coord.continue_turn_all(seq_id, &turn2, 24).unwrap();
-        assert_eq!(boundary, 15);
-        coord.record_tokens_all(seq_id, &turn2[15..]).unwrap();
-        coord.finalize_keep_live_all(seq_id, &[], 0).unwrap();
-        assert!(coord.is_live_all(seq_id));
-
-        // Turn 3: extends past 32 tokens (crosses into a full block + trailing partial block).
-        let turn3: Vec<u32> = (1..=40).collect();
-        assert!(coord.can_continue_all(seq_id, &turn3));
-        let boundary3 = coord.continue_turn_all(seq_id, &turn3, 40).unwrap();
-        assert_eq!(boundary3, 24);
-        coord.record_tokens_all(seq_id, &turn3[24..]).unwrap();
-        coord.finalize_keep_live_all(seq_id, &[], 0).unwrap();
-        assert!(coord.is_live_all(seq_id));
-        assert_eq!(coord.request_token_count_all(seq_id).unwrap(), 40);
-
-        // Releasing the failed/finished sequence returns every block in both groups.
-        let free_before_full = coord.full_adapter().block_telemetry().unwrap().free_blocks;
-        let free_before_swa = coord
-            .sliding_adapter()
-            .unwrap()
-            .block_telemetry()
-            .unwrap()
-            .free_blocks;
-        let released = coord.release_request_all(seq_id).unwrap();
-        assert!(
-            released >= 4,
-            "expected blocks released from both groups, got {released}"
-        );
-        assert!(!coord.is_live_all(seq_id));
-        assert!(
-            coord.full_adapter().block_telemetry().unwrap().free_blocks
-                + coord
-                    .full_adapter()
-                    .block_telemetry()
-                    .unwrap()
-                    .evictable_blocks
-                > free_before_full
-        );
-        assert!(
-            coord
-                .sliding_adapter()
-                .unwrap()
-                .block_telemetry()
-                .unwrap()
-                .free_blocks
-                > free_before_swa
-        );
     }
 }

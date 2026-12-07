@@ -61,7 +61,11 @@ pub(crate) mod mtp_turn;
 pub mod mtp_turn;
 pub mod napi_glue;
 pub(crate) mod paged_epilogue;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod paged_stepper;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod paged_stepper;
 pub(crate) mod paged_turn;
 pub mod params;
 #[cfg(not(feature = "test-hooks"))]
@@ -119,12 +123,15 @@ pub mod warmup;
 pub(crate) use cache::*;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub use cache::{build_paged_extra_keys, compute_image_cache_key};
+pub use cache::{
+    build_paged_extra_keys, compute_image_cache_key, compute_image_cache_keys,
+    map_expanded_image_token_positions,
+};
 pub(crate) use finalize::*;
 pub use governor::status::{MemoryGovernorStatus, memory_governor_status};
 pub(crate) use params::*;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub use params::{ChatParams, ModelGenerationDefaults, extract_chat_params};
+pub use params::{ChatParams, ModelGenerationDefaults, ThinkingPolicy, extract_chat_params};
 pub(crate) use penalties::*;
 pub use scheduler::{DecodeBatchOccupancyBucketJs, SchedulerStatsJs};

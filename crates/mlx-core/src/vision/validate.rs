@@ -27,7 +27,18 @@ pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_IMAGE_PIXELS: u64 = 32_000_000;
 
 /// Build a structured `image_processing_error:` NAPI error with diagnostic detail.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn image_processing_error(detail: impl std::fmt::Display) -> Error {
+    image_processing_error_inner(detail)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn image_processing_error(detail: impl std::fmt::Display) -> Error {
+    image_processing_error_inner(detail)
+}
+
+fn image_processing_error_inner(detail: impl std::fmt::Display) -> Error {
     Error::new(
         Status::InvalidArg,
         format!("{IMAGE_PROCESSING_ERROR_MESSAGE} ({detail})"),

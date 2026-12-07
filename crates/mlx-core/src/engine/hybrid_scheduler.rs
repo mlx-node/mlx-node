@@ -1395,53 +1395,82 @@ pub(crate) fn get_or_alloc_owner_seq<S>(
     seq_id
 }
 
-/// Shared contract for dual-lane (flat vs. paged) `execute_chat_barrier`
-/// routers (Gemma4, Muse-Glimmer, Inkling2).
-pub(crate) trait DualLaneChatBarrier: HybridSchedulerBackend {
-    /// Error message when a continuation attempts to switch a live owner
-    /// between flat and paged cache layouts, or `None` if the backend cannot
-    /// switch lanes dynamically.
-    const LAYOUT_CONFLICT_ERROR: Option<&'static str> = None;
+mod dual_lane_vis {
+    use super::*;
 
-    /// Prepare backend state before running a `ChatCmd::ResetCaches` barrier.
-    fn prepare_reset_barrier(&mut self);
+    /// Shared contract for dual-lane (flat vs. paged) `execute_chat_barrier`
+    /// routers (Gemma4, Muse-Glimmer, Inkling2).
+    pub trait DualLaneChatBarrier: HybridSchedulerBackend {
+        /// Error message when a continuation attempts to switch a live owner
+        /// between flat and paged cache layouts, or `None` if the backend cannot
+        /// switch lanes dynamically.
+        const LAYOUT_CONFLICT_ERROR: Option<&'static str> = None;
 
-    /// Whether `command` runs on the flat-cache lane rather than the paged lane.
-    fn command_uses_flat_lane(&self, command: &ChatCmd) -> bool;
+        /// Prepare backend state before running a `ChatCmd::ResetCaches` barrier.
+        fn prepare_reset_barrier(&mut self);
 
-    /// Prepare backend state before running an ownerless barrier command.
-    fn prepare_ownerless_barrier(&mut self, flat_lane: bool);
+        /// Whether `command` runs on the flat-cache lane rather than the paged lane.
+        fn command_uses_flat_lane(&self, command: &ChatCmd) -> bool;
 
-    /// Optional cleanup after an ownerless barrier command completes.
-    fn finish_ownerless_barrier(&mut self, _flat_lane: bool) {}
+        /// Prepare backend state before running an ownerless barrier command.
+        fn prepare_ownerless_barrier(&mut self, flat_lane: bool);
 
-    /// Whether a saved `OwnerState` represents a live flat-lane owner.
-    fn owner_has_flat_state(state: &Self::OwnerState) -> bool;
+        /// Optional cleanup after an ownerless barrier command completes.
+        fn finish_ownerless_barrier(&mut self, _flat_lane: bool) {}
 
-    /// Install an owner's flat-lane state prior to `handle_chat_cmd`.
-    fn install_flat_owner_state(&mut self, state: Self::OwnerState);
+        /// Whether a saved `OwnerState` represents a live flat-lane owner.
+        fn owner_has_flat_state(state: &Self::OwnerState) -> bool;
 
-    /// Capture (and drain from `self`) an owner's flat-lane state after
-    /// `handle_chat_cmd`. Called unconditionally so failed turns do not leave
-    /// stale flat caches installed on `self`.
-    fn capture_flat_owner_state(&mut self) -> Self::OwnerState;
+        /// Install an owner's flat-lane state prior to `handle_chat_cmd`.
+        fn install_flat_owner_state(&mut self, state: Self::OwnerState);
 
-    /// Install an owner's paged-lane state and active `seq_id` prior to
-    /// `handle_chat_cmd`.
-    fn install_paged_owner_state(&mut self, seq_id: SeqId, state: Self::OwnerState);
+        /// Capture (and drain from `self`) an owner's flat-lane state after
+        /// `handle_chat_cmd`. Called unconditionally so failed turns do not leave
+        /// stale flat caches installed on `self`.
+        fn capture_flat_owner_state(&mut self) -> Self::OwnerState;
 
-    /// Capture an owner's paged-lane metadata after a live `handle_chat_cmd`.
-    fn capture_paged_owner_state(&mut self) -> Self::OwnerState;
+        /// Install an owner's paged-lane state and active `seq_id` prior to
+        /// `handle_chat_cmd`.
+        fn install_paged_owner_state(&mut self, seq_id: SeqId, state: Self::OwnerState);
 
-    /// Optional cleanup when a paged-lane barrier command finishes without a
-    /// live session (e.g. Inkling2 releases the orphaned scheduled cache slot).
-    fn release_dead_paged_owner(&mut self, _seq_id: SeqId) {}
+        /// Capture an owner's paged-lane metadata after a live `handle_chat_cmd`.
+        fn capture_paged_owner_state(&mut self) -> Self::OwnerState;
+
+        /// Optional cleanup when a paged-lane barrier command finishes without a
+        /// live session (e.g. Inkling2 releases the orphaned scheduled cache slot).
+        fn release_dead_paged_owner(&mut self, _seq_id: SeqId) {}
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use dual_lane_vis::DualLaneChatBarrier;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use dual_lane_vis::DualLaneChatBarrier;
 
 /// Pattern 1 barrier router: dual-lane (flat vs. paged) owner isolation with
 /// session-start cleanup, continuation layout validation, and ownerless
 /// fallback.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn execute_dual_lane_chat_barrier<B: DualLaneChatBarrier>(
+    backend: &mut B,
+    command: ChatCmd,
+    owners: SchedulerOwnerContext<'_, B::OwnerState>,
+) {
+    execute_dual_lane_chat_barrier_inner(backend, command, owners);
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn execute_dual_lane_chat_barrier<B: DualLaneChatBarrier>(
+    backend: &mut B,
+    command: ChatCmd,
+    owners: SchedulerOwnerContext<'_, B::OwnerState>,
+) {
+    execute_dual_lane_chat_barrier_inner(backend, command, owners);
+}
+
+fn execute_dual_lane_chat_barrier_inner<B: DualLaneChatBarrier>(
     backend: &mut B,
     command: ChatCmd,
     mut owners: SchedulerOwnerContext<'_, B::OwnerState>,
@@ -2178,13 +2207,25 @@ pub struct ScheduledTurn<P> {
     pub(crate) tokenizer: Arc<Qwen3Tokenizer>,
     pub(crate) eos_id: u32,
     pub(crate) config: ChatConfig,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) params: engine::params::ChatParams,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub params: engine::params::ChatParams,
     pub(crate) thinking: ThinkingSetup,
     pub prompt_tokens: Vec<u32>,
     pub(crate) prefix_breakpoints: Vec<u32>,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) prefix: P,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub prefix: P,
     pub(crate) is_delta: bool,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) reuse_cache: bool,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub reuse_cache: bool,
     pub(crate) response: ScheduledReply,
     pub generated_tokens: Vec<u32>,
     pub(crate) finish_reason: String,
@@ -3553,7 +3594,11 @@ impl<B: HybridSchedulerBackend> StepExecutor<ScheduledTurn<B::PrefixState>>
 /// A step's claims: each plan row's grant, and the bytes admitted for the
 /// lazy allocations its eval makes, held until the step has run.
 pub struct StepClaims {
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) grants: Vec<RowGrant>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub grants: Vec<RowGrant>,
     reservations: Vec<Reservation<'static>>,
 }
 
@@ -3879,32 +3924,42 @@ pub struct HybridSchedulerState<B: HybridSchedulerBackend> {
     scratch_steps: Vec<ScratchStep>,
 }
 
-/// The granted rows of one step of a scratch scheduler.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ScratchStep {
-    /// Each prefill row's sequence and rows.
-    pub prefill: Vec<(SeqId, u32)>,
-    /// The sequences of its decode rows.
-    pub decode: Vec<SeqId>,
+mod scratch_vis {
+    use super::*;
+
+    /// The granted rows of one step of a scratch scheduler.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct ScratchStep {
+        /// Each prefill row's sequence and rows.
+        pub prefill: Vec<(SeqId, u32)>,
+        /// The sequences of its decode rows.
+        pub decode: Vec<SeqId>,
+    }
+
+    /// A scratch turn's tokens and how they run.
+    pub struct ScratchRequest {
+        pub tokens: Vec<u32>,
+        /// Prefill ends pinned inside the prompt.
+        pub breaks: Vec<u32>,
+        /// Draft depth of a speculative turn; `None` decodes autoregressively.
+        pub mtp_depth: Option<u32>,
+        pub owner_id: String,
+        pub cache_salt: String,
+    }
+
+    /// An admitted scratch turn: its sequence, its result and its cancel.
+    pub struct ScratchTurn {
+        pub seq_id: SeqId,
+        pub reply: tokio::sync::oneshot::Receiver<Result<ChatResult>>,
+        pub cancel: Arc<AtomicBool>,
+    }
 }
 
-/// A scratch turn's tokens and how they run.
-pub(crate) struct ScratchRequest {
-    pub tokens: Vec<u32>,
-    /// Prefill ends pinned inside the prompt.
-    pub breaks: Vec<u32>,
-    /// Draft depth of a speculative turn; `None` decodes autoregressively.
-    pub mtp_depth: Option<u32>,
-    pub owner_id: String,
-    pub cache_salt: String,
-}
-
-/// An admitted scratch turn: its sequence, its result and its cancel.
-pub(crate) struct ScratchTurn {
-    pub seq_id: SeqId,
-    pub reply: tokio::sync::oneshot::Receiver<Result<ChatResult>>,
-    pub cancel: Arc<AtomicBool>,
-}
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use scratch_vis::{ScratchRequest, ScratchStep, ScratchTurn};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use scratch_vis::{ScratchRequest, ScratchStep, ScratchTurn};
 
 /// The tokens a planned row's step writes up to (Splash
 /// `Engine::workEndOf`): a prefill row's own end, wherever it was cut, or
@@ -5831,7 +5886,21 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
 
     /// Read-only view of a currently running scheduled turn, for family-specific
     /// `claim_step_rows` headroom checks.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn running_turn(
+        &self,
+        seq_id: SeqId,
+    ) -> Option<&TurnState<ScheduledTurn<B::PrefixState>>> {
+        self.running_turn_inner(seq_id)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn running_turn(&self, seq_id: SeqId) -> Option<&TurnState<ScheduledTurn<B::PrefixState>>> {
+        self.running_turn_inner(seq_id)
+    }
+
+    fn running_turn_inner(
         &self,
         seq_id: SeqId,
     ) -> Option<&TurnState<ScheduledTurn<B::PrefixState>>> {
@@ -10927,18 +10996,21 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         self.scheduler.set_decode_share_for_test(decode_share);
     }
 
-    #[cfg(test)]
-    pub(crate) fn active_turn_count(&self) -> usize {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn active_turn_count(&self) -> usize {
         self.scheduler.waiting_len() + self.scheduler.running_len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn held_len(&self) -> usize {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn held_len(&self) -> usize {
         self.held.len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn held_coalesce_states(&self) -> Vec<(SeqId, Option<(SeqId, u32)>, u32)> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn held_coalesce_states(&self) -> Vec<(SeqId, Option<(SeqId, u32)>, u32)> {
         self.held
             .iter()
             .map(|p| {
@@ -10954,7 +11026,18 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
     /// Admits a turn of `request.tokens` on a scratch scheduler: the
     /// scheduled turn a chat start is, past its render, with no end but its
     /// cancel (no EOS, no stop, no repetition cut, the window for budget).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn admit_scratch(&mut self, request: ScratchRequest) -> Result<ScratchTurn> {
+        self.admit_scratch_inner(request)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn admit_scratch(&mut self, request: ScratchRequest) -> Result<ScratchTurn> {
+        self.admit_scratch_inner(request)
+    }
+
+    fn admit_scratch_inner(&mut self, request: ScratchRequest) -> Result<ScratchTurn> {
         let ScratchRequest {
             tokens,
             breaks,

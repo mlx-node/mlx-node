@@ -251,7 +251,18 @@ impl TurnProgress {
     /// tokens. Ignored once decode has started. The prefill clock starts at
     /// the first call that brings the totals; a later call (a preemption
     /// replay) keeps it. A whole turn's time before it reads as `setup_ms`.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn begin_prefill(&self, total: u32, cached: u32) {
+        self.begin_prefill_inner(total, cached);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn begin_prefill(&self, total: u32, cached: u32) {
+        self.begin_prefill_inner(total, cached);
+    }
+
+    fn begin_prefill_inner(&self, total: u32, cached: u32) {
         if self.phase() >= PHASE_DECODE {
             return;
         }
@@ -412,11 +423,21 @@ thread_local! {
     static TURN_PROGRESS: RefCell<Option<Arc<TurnProgress>>> = const { RefCell::new(None) };
 }
 
-/// Restores the previously installed turn progress on drop.
-#[must_use]
-pub(crate) struct TurnProgressGuard {
-    previous: Option<Arc<TurnProgress>>,
+mod turn_progress_guard_vis {
+    use super::*;
+
+    /// Restores the previously installed turn progress on drop.
+    #[must_use]
+    pub struct TurnProgressGuard {
+        pub(super) previous: Option<Arc<TurnProgress>>,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use turn_progress_guard_vis::TurnProgressGuard;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use turn_progress_guard_vis::TurnProgressGuard;
 
 impl Drop for TurnProgressGuard {
     fn drop(&mut self) {
@@ -427,7 +448,18 @@ impl Drop for TurnProgressGuard {
 
 /// Install `progress` as this thread's whole-turn progress until the guard
 /// drops, and mark the turn as picked up.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn install_turn_progress(progress: Option<Arc<TurnProgress>>) -> TurnProgressGuard {
+    install_turn_progress_inner(progress)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn install_turn_progress(progress: Option<Arc<TurnProgress>>) -> TurnProgressGuard {
+    install_turn_progress_inner(progress)
+}
+
+fn install_turn_progress_inner(progress: Option<Arc<TurnProgress>>) -> TurnProgressGuard {
     if let Some(progress) = &progress {
         progress.begin_turn();
     }

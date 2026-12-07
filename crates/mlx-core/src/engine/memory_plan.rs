@@ -840,7 +840,18 @@ fn bytes_and_mib(bytes: u64) -> String {
 }
 
 impl PlanError {
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn message(&self, label: &str) -> String {
+        self.message_inner(label)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn message(&self, label: &str) -> String {
+        self.message_inner(label)
+    }
+
+    fn message_inner(&self, label: &str) -> String {
         match *self {
             Self::WorkingSetTooSmall {
                 working_set,

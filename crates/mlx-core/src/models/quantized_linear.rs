@@ -948,7 +948,24 @@ impl LinearProj {
     /// `biases == -128 * scales`) by dropping `biases` completely and keeping native Float16
     /// `scales` (4x smaller sidecar DRAM & resident RAM!). Falls back to
     /// [`QuantizedLinear::promote_affine_sidecars_to_f32`] for any non-symmetric affine projection.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn try_compact_symmetric_q8_or_promote_f32(
+        &mut self,
+        compute_dtype: crate::array::DType,
+    ) -> Result<bool> {
+        self.try_compact_symmetric_q8_or_promote_f32_inner(compute_dtype)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn try_compact_symmetric_q8_or_promote_f32(
+        &mut self,
+        compute_dtype: crate::array::DType,
+    ) -> Result<bool> {
+        self.try_compact_symmetric_q8_or_promote_f32_inner(compute_dtype)
+    }
+
+    fn try_compact_symmetric_q8_or_promote_f32_inner(
         &mut self,
         compute_dtype: crate::array::DType,
     ) -> Result<bool> {

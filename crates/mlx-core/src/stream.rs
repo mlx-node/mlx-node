@@ -295,7 +295,18 @@ pub struct WiredResidency {
 impl WiredResidency {
     /// `bytes` is read at every acquisition and capped at the recommended
     /// working set; no Metal working set means no lease.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn new(bytes: impl Fn() -> usize + Send + Sync + 'static) -> std::sync::Arc<Self> {
+        Self::new_inner(bytes)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn new(bytes: impl Fn() -> usize + Send + Sync + 'static) -> std::sync::Arc<Self> {
+        Self::new_inner(bytes)
+    }
+
+    fn new_inner(bytes: impl Fn() -> usize + Send + Sync + 'static) -> std::sync::Arc<Self> {
         let residency = Self::with_parts(
             std::sync::Arc::clone(mlx_paged_attn::residency::clock()),
             std::sync::Arc::clone(wired_leases()),
@@ -309,7 +320,18 @@ impl WiredResidency {
     }
 
     /// `max_rec` minus the paged pools' own residency sets.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn working_set_minus_pools() -> usize {
+        Self::working_set_minus_pools_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn working_set_minus_pools() -> usize {
+        Self::working_set_minus_pools_inner()
+    }
+
+    fn working_set_minus_pools_inner() -> usize {
         let pools =
             usize::try_from(mlx_paged_attn::residency::pool_set_bytes()).unwrap_or(usize::MAX);
         WiredLimitContext::get_max_working_set_size().saturating_sub(pools)

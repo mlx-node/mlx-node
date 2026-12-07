@@ -66,7 +66,11 @@ impl ImageCacheDigest {
 /// Because TS matches on the literal prefix, this constant MUST NOT
 /// change without a coordinated update on both sides of the NAPI
 /// boundary.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) const IMAGE_CHANGE_RESTART_PREFIX: &str = "IMAGE_CHANGE_REQUIRES_SESSION_RESTART:";
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const IMAGE_CHANGE_RESTART_PREFIX: &str = "IMAGE_CHANGE_REQUIRES_SESSION_RESTART:";
 
 /// Candidate-vs-effective prefix decision for a hybrid image prefill.
 ///
