@@ -1105,6 +1105,197 @@ fn mtp_restart_restores_the_disk_state() -> Result<()> {
     Ok(())
 }
 
+/// Deterministic twin of the refused-capture restart path: under host
+/// `Pressure::Warning`, `HostRule` refuses the optional checkpoint at 64
+/// (so it publishes straight from the lane to disk) while granting the
+/// `InService` replay point at 112. Both survive two clean restarts (`A →
+/// B → D`): `B` resumes an extended prompt at 112 and `D` resumes a shorter
+/// prompt at the lane-published checkpoint 64, matching a reference run and
+/// carrying the exact cell bytes a granted twin keeps in RAM.
+///
+/// When `compare_resumed_ram` is `false` (AR), `B` and `D` are compared
+/// directly against cold (`cached == 0`) runs. When `true` (MTP), `B` and
+/// `D` are compared against granted-in-RAM resumes at the same cached
+/// depths (`112` and `64`) so both sides take the same `use_committed =
+/// false` MTP decode path without hitting `M=1` vs `M=2` BF16 rounding on
+/// `plain()`'s random head.
+fn assert_refused_checkpoint_survives_restarts(
+    tag: &str,
+    seed: u64,
+    test: &str,
+    compare_resumed_ram: bool,
+    run: fn(&mut Qwen35Inner, &[u32], bool) -> Result<ChatResult>,
+) -> Result<()> {
+    use crate::engine::governor::governor::Governor;
+    use crate::engine::governor::governor::tests::{FakeIo, G, host, model, stats};
+    use crate::engine::governor::host::Pressure;
+
+    let attach_warning = |inner: &mut Qwen35Inner| {
+        let io = FakeIo::new(stats(0), host(32 * G, Pressure::Warning));
+        let governor: &'static Governor = Box::leak(Box::new(Governor::new(io)));
+        inner.memory_registration =
+            Some(governor.register_model(model(16 * G, 0)).expect("register"));
+    };
+
+    let Some(mut ref_p2_model) = plain(seed, test) else {
+        return Ok(());
+    };
+    let Some(mut ref_p3_model) = plain(seed, test) else {
+        return Ok(());
+    };
+    let Some(mut first) = plain(seed, test) else {
+        return Ok(());
+    };
+    let _plan = SmallPlan::new();
+
+    // P1: 129 tokens (127 body + [2, 3]) -> checkpoint at 64, replay at 112.
+    let p1 = prompt(19, 127);
+    // P2: shares P1's first 112 tokens (replay point), then diverges so RAM and
+    // restarted loads both hit exactly 112 blocks, and grows long enough (135)
+    // for B to publish its own replay point at 128.
+    let mut p2 = p1[..112].to_vec();
+    p2.push((p1[112] % 13) + 1);
+    p2.extend((0..20).map(|i| (i * 3 + 4) % 13 + 1));
+    p2.extend_from_slice(&[2, 3]);
+    // P3: shares P1's first 64 tokens (lane-published checkpoint), then diverges
+    // before block 5 so RAM and restarted loads both hit exactly 64.
+    let mut p3 = p1[..64].to_vec();
+    p3.push((p1[64] % 13) + 1);
+    p3.extend((0..18).map(|i| (i * 5 + 7) % 13 + 1));
+    p3.extend_from_slice(&[2, 3]);
+
+    let (ref_p2, ref_p2_ids, ref_p3, ref_p3_ids, granted_cp64) = if compare_resumed_ram {
+        // Seed RAM checkpoint 64 + replay 112 with an AR turn so the follow-up
+        // MTP turn is each reference model's first MTP turn (matching a fresh
+        // restart whose acceptance gate has no prior history).
+        let p2_tier = test_tier(&format!("{tag}-ref-p2"), 1 << 30);
+        attach(&mut ref_p2_model, &p2_tier);
+        ar_turn(&mut ref_p2_model, &p1)?;
+        let cp64 = cell_bytes(&ref_p2_model, state_at(&ref_p2_model, 64));
+        let r2 = run(&mut ref_p2_model, &p2, true)?;
+        let r2_ids = generated();
+        assert_eq!(r2.cached_tokens, 112);
+        drop(ref_p2_model);
+
+        let p3_tier = test_tier(&format!("{tag}-ref-p3"), 1 << 30);
+        attach(&mut ref_p3_model, &p3_tier);
+        ar_turn(&mut ref_p3_model, &p1)?;
+        let r3 = run(&mut ref_p3_model, &p3, true)?;
+        let r3_ids = generated();
+        assert_eq!(r3.cached_tokens, 64);
+        drop(ref_p3_model);
+        (r2, r2_ids, r3, r3_ids, Some(cp64))
+    } else {
+        let r2 = run(&mut ref_p2_model, &p2, false)?;
+        let r2_ids = generated();
+        assert_eq!(r2.cached_tokens, 0);
+        drop(ref_p2_model);
+
+        let r3 = run(&mut ref_p3_model, &p3, false)?;
+        let r3_ids = generated();
+        assert_eq!(r3.cached_tokens, 0);
+        drop(ref_p3_model);
+        (r2, r2_ids, r3, r3_ids, None)
+    };
+    assert_eq!(ref_p2_ids.len() as u32, ref_p2.num_tokens);
+    assert_eq!(ref_p3_ids.len() as u32, ref_p3.num_tokens);
+
+    let tier = persistent_test_tier(tag, 1 << 30);
+    attach(&mut first, &tier);
+    attach_warning(&mut first);
+    run(&mut first, &p1, true)?;
+    let counters = first.dflash2_states.counters;
+    assert_eq!(counters.disk_state_publications, 1);
+    assert_eq!(counters.checkpoint_publications, 1);
+    assert_eq!(counters.replay_state_publications, 1);
+    assert_eq!(counters.checkpoint_publication_failures, 0);
+    assert_eq!(counters.replay_state_publication_failures, 0);
+    assert_eq!(
+        states(&first),
+        vec![(64, true, false, true), (112, false, true, false)]
+    );
+
+    let Some((tier, mut second)) = reopen_after(first, tier, tag, seed, test, |_, _| {}, 2)? else {
+        return Ok(());
+    };
+    assert_eq!(
+        states(&second),
+        vec![(64, true, false, true), (112, false, false, true)]
+    );
+    if let Some(expected_cp64) = granted_cp64.as_ref() {
+        let adopted_cp64 =
+            read_object(&second.dflash2_states, state_at(&second, 64)).expect("adopted cp64");
+        assert_eq!(&adopted_cp64, expected_cp64);
+    }
+    attach_warning(&mut second);
+    let resumed_p2 = run(&mut second, &p2, true)?;
+    let resumed_p2_ids = generated();
+    assert_eq!(resumed_p2.cached_tokens, 112);
+    let disk_b = second.dflash2_states.disk.as_ref().expect("tier");
+    assert_eq!(disk_b.counters.promotions, 0);
+    assert_eq!(disk_b.counters.promotions_skipped, 1);
+    assert_eq!(disk_b.counters.offload_failures, 0);
+    assert_eq!(disk_b.counters.invalidations, 0);
+    assert_eq!(resumed_p2.raw_text, ref_p2.raw_text);
+    assert_eq!(resumed_p2.num_tokens, ref_p2.num_tokens);
+    assert_eq!(resumed_p2_ids, ref_p2_ids);
+
+    let Some((_tier, mut third)) = reopen_after(second, tier, tag, seed, test, |_, _| {}, 3)?
+    else {
+        return Ok(());
+    };
+    assert_eq!(
+        states(&third),
+        vec![
+            (64, true, false, true),
+            (112, false, false, true),
+            (128, false, false, true),
+        ]
+    );
+    attach_warning(&mut third);
+    let resumed_p3 = run(&mut third, &p3, true)?;
+    let resumed_p3_ids = generated();
+    assert_eq!(resumed_p3.cached_tokens, 64);
+    let disk_d = third.dflash2_states.disk.as_ref().expect("tier");
+    assert_eq!(disk_d.counters.promotions, 0);
+    assert_eq!(disk_d.counters.promotions_skipped, 1);
+    assert_eq!(disk_d.counters.offload_failures, 0);
+    assert_eq!(disk_d.counters.invalidations, 0);
+    assert_eq!(resumed_p3.raw_text, ref_p3.raw_text);
+    assert_eq!(resumed_p3.num_tokens, ref_p3.num_tokens);
+    assert_eq!(resumed_p3_ids, ref_p3_ids);
+    assert_eq!(third.gdn_in_use_for_test(0), None, "the use ended");
+    Ok(())
+}
+
+#[test]
+fn refused_ar_checkpoint_survives_restarts_from_the_lane() -> Result<()> {
+    assert_refused_checkpoint_survives_restarts(
+        "state-tier-ar-lane-restart",
+        0x5A13_0014,
+        "refused_ar_checkpoint_survives_restarts_from_the_lane",
+        false,
+        |inner, tokens, reuse| {
+            let cfg = ChatConfig {
+                reuse_cache: Some(reuse),
+                ..config()
+            };
+            whole_turn(inner, tokens, &cfg, DecoderPlan::Autoregressive)
+        },
+    )
+}
+
+#[test]
+fn refused_mtp_checkpoint_survives_restarts_from_the_lane() -> Result<()> {
+    assert_refused_checkpoint_survives_restarts(
+        "state-tier-mtp-lane-restart",
+        0x5A13_0016,
+        "refused_mtp_checkpoint_survives_restarts_from_the_lane",
+        true,
+        mtp_turn,
+    )
+}
+
 /// Splash `publishReachedStateBoundaries` for a scheduled MTP sequence:
 /// its prefill slices reach the lane's points and publish them while the
 /// same forward seeds the drafter with the slice's hidden rows.

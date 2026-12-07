@@ -1045,7 +1045,7 @@ Before `use_block_paged_cache` defaults can flip from `Some(false)` to enabled, 
 | `crates/mlx-core/tests/nemotron_h_paged_vs_flat_parity.rs`      | `MLX_TEST_MODEL_PATH`            |
 | `crates/mlx-core/tests/nemotron_h_concurrent_batched_parity.rs` | `MLX_TEST_NEMOTRON_H_MODEL_PATH` |
 | `crates/mlx-core/tests/nemotron_h_mtp_midcycle_state.rs`        | `MLX_TEST_NEMOTRON_H_MODEL_PATH` |
-| `__test__/models/qwen3-paged-parity.test.ts`                    | `QWEN3_PAGED_PARITY_MODEL_PATH`  |
+| `__test__/models/qwen3-paged-zero-delta.test.ts`                | `QWEN3_PAGED_PARITY_MODEL_PATH`  |
 
 The three NemotronH gates do **not** all read the same env var — `nemotron_h_paged_vs_flat_parity.rs`
 (`resolve_source_model`) reads the generic `MLX_TEST_MODEL_PATH`, while
@@ -1111,7 +1111,7 @@ docstring for the current, authoritative list — it also records that invariant
 at 1-token granularity on the v3 checkpoint, which is exactly why the numeric one leads. The gate
 needs a checkpoint that actually carries an MTP head.
 
-All Rust tests are `#[ignore]` and skip cleanly without the env var; the TS test uses `it.runIf`. Example invocation:
+All Rust tests are `#[ignore]` and skip cleanly without the env var; the zero-delta TS test uses `it.runIf`. Example invocation:
 
 ```bash
 MLX_TEST_MODEL_PATH=./.cache/models/qwen3-0.6b-mlx-bf16 \
@@ -1119,9 +1119,7 @@ MLX_TEST_MODEL_PATH=./.cache/models/qwen3-0.6b-mlx-bf16 \
   -- --ignored --nocapture
 
 QWEN3_PAGED_PARITY_MODEL_PATH=./.cache/models/qwen3-0.6b-mlx-bf16 \
-  yarn vite run test __test__/models/qwen3-paged-parity.test.ts
+  yarn test __test__/models/qwen3-paged-zero-delta.test.ts
 ```
 
 Pass criteria: byte-equal `text` and `numTokens` between flat and paged on every prompt; byte-equal across a two-turn dialog (validates `find_cached_prefix` + `finalize_turn_keep_live` cross-turn semantics).
-
-The TS test deliberately uses `chatSessionStart` rather than `generate` — `generate_sync` always uses fresh flat caches and never consults `paged_adapter`, so it would silently mask divergence.
