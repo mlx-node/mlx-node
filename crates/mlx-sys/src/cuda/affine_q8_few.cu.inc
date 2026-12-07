@@ -218,9 +218,10 @@ __device__ __forceinline__ void aq8_dot4(
 }
 
 // Fast single-launch uint4 cache-streaming kernel for M in 1..=8 (and optional exact M=9..=16).
+// GROUP_SHIFT=1 -> group_size=32, GROUP_SHIFT=2 -> group_size=64.
 // Grid: dim3(N), Block: dim3(32, NUM_WARPS).
-template <int SB_DTYPE, int M_CAP, int NUM_WARPS, bool SYM>
-__global__ __launch_bounds__(NUM_WARPS * 32, 4) void mlx_node_affine_q8_u4_1row(
+template <int SB_DTYPE, int M_CAP, int NUM_WARPS, bool SYM, int GROUP_SHIFT = 1>
+__device__ __forceinline__ void aq8_u4_1row_impl(
     const nv_bfloat16* __restrict__ x,
     const unsigned int* __restrict__ w,
     const void* __restrict__ scales,
@@ -234,7 +235,7 @@ __global__ __launch_bounds__(NUM_WARPS * 32, 4) void mlx_node_affine_q8_u4_1row(
   const int lane = threadIdx.x;
   const int warp = threadIdx.y;
   const int num_u4 = K >> 4;
-  const int groups = K >> 5;
+  const int groups = K >> (4 + GROUP_SHIFT);
 
   const uint4* w_row =
       reinterpret_cast<const uint4*>(w) + static_cast<size_t>(n) * num_u4;
@@ -249,7 +250,7 @@ __global__ __launch_bounds__(NUM_WARPS * 32, 4) void mlx_node_affine_q8_u4_1row(
 
   for (int u = warp * 32 + lane; u < num_u4; u += NUM_WARPS * 32) {
     const uint4 wv = aq8_ld_cs_u4(w_row + u);
-    const int g = u >> 1;
+    const int g = u >> GROUP_SHIFT;
     const float sc = aq8_load_sb1<SB_DTYPE>(scales, sb_row + g);
     [[maybe_unused]] float bi = 0.0f;
     if constexpr (!SYM) {
@@ -305,6 +306,30 @@ __global__ __launch_bounds__(NUM_WARPS * 32, 4) void mlx_node_affine_q8_u4_1row(
     }
     out[static_cast<size_t>(lane) * N + n] = __float2bfloat16(sum);
   }
+}
+
+template <int SB_DTYPE, int M_CAP, int NUM_WARPS, bool SYM>
+__global__ __launch_bounds__(NUM_WARPS * 32, 4) void mlx_node_affine_q8_u4_1row(
+    const nv_bfloat16* __restrict__ x,
+    const unsigned int* __restrict__ w,
+    const void* __restrict__ scales,
+    const void* __restrict__ biases,
+    nv_bfloat16* __restrict__ out,
+    int M, int N, int K) {
+  aq8_u4_1row_impl<SB_DTYPE, M_CAP, NUM_WARPS, SYM, 1>(
+      x, w, scales, biases, out, M, N, K);
+}
+
+template <int SB_DTYPE, int M_CAP, int NUM_WARPS, bool SYM>
+__global__ __launch_bounds__(NUM_WARPS * 32, 4) void mlx_node_affine_q8_g64_u4_1row(
+    const nv_bfloat16* __restrict__ x,
+    const unsigned int* __restrict__ w,
+    const void* __restrict__ scales,
+    const void* __restrict__ biases,
+    nv_bfloat16* __restrict__ out,
+    int M, int N, int K) {
+  aq8_u4_1row_impl<SB_DTYPE, M_CAP, NUM_WARPS, SYM, 2>(
+      x, w, scales, biases, out, M, N, K);
 }
 
 )cuda"
@@ -420,8 +445,9 @@ __device__ __forceinline__ void aq8_u4_1warp_step(
 
 // Single-launch 1-warp-per-row uint4 streaming kernel for M in 1..=4 (N >= 128, K >= 512):
 // zero SMEM, zero __syncthreads(), 2x unrolled ld.global.cs.v4.u32, shared weight decode.
+// GROUP_SHIFT=1 -> group_size=32, GROUP_SHIFT=2 -> group_size=64.
 // Grid: dim3((N + NUM_WARPS - 1) / NUM_WARPS), Block: dim3(32, NUM_WARPS).
-template <int SB_DTYPE, int M_CAP, int NUM_WARPS, bool SYM>
+template <int SB_DTYPE, int M_CAP, int NUM_WARPS, bool SYM, int GROUP_SHIFT = 1>
 __device__ __forceinline__ void aq8_u4_1warp_impl(
     const nv_bfloat16* __restrict__ x,
     const unsigned int* __restrict__ w,
@@ -436,7 +462,7 @@ __device__ __forceinline__ void aq8_u4_1warp_impl(
     return;
   }
   const int num_u4 = K >> 4;
-  const int groups = K >> 5;
+  const int groups = K >> (4 + GROUP_SHIFT);
 
   const uint4* w_row =
       reinterpret_cast<const uint4*>(w) + static_cast<size_t>(n) * num_u4;
@@ -455,7 +481,7 @@ __device__ __forceinline__ void aq8_u4_1warp_impl(
   for (; u + 32 < num_u4; u += 64) {
     const uint4 wv0 = aq8_ld_cs_u4(w_row + u);
     const uint4 wv1 = aq8_ld_cs_u4(w_row + u + 32);
-    const int g0 = u >> 1;
+    const int g0 = u >> GROUP_SHIFT;
     const float sc0 = aq8_load_sb1<SB_DTYPE>(scales, sb_row + g0);
     [[maybe_unused]] float bi0 = 0.0f;
     if constexpr (!SYM) {
@@ -463,7 +489,7 @@ __device__ __forceinline__ void aq8_u4_1warp_impl(
     }
     aq8_u4_1warp_step<M_CAP, SYM>(
         wv0, sc0, bi0, x_u4, x_stride_u4, u * 2, M, acc);
-    const int g1 = (u + 32) >> 1;
+    const int g1 = (u + 32) >> GROUP_SHIFT;
     const float sc1 = aq8_load_sb1<SB_DTYPE>(scales, sb_row + g1);
     [[maybe_unused]] float bi1 = 0.0f;
     if constexpr (!SYM) {
@@ -474,7 +500,7 @@ __device__ __forceinline__ void aq8_u4_1warp_impl(
   }
   if (u < num_u4) {
     const uint4 wv0 = aq8_ld_cs_u4(w_row + u);
-    const int g0 = u >> 1;
+    const int g0 = u >> GROUP_SHIFT;
     const float sc0 = aq8_load_sb1<SB_DTYPE>(scales, sb_row + g0);
     [[maybe_unused]] float bi0 = 0.0f;
     if constexpr (!SYM) {
@@ -509,7 +535,21 @@ __global__ __launch_bounds__(
     const void* __restrict__ biases,
     nv_bfloat16* __restrict__ out,
     int M, int N, int K) {
-  aq8_u4_1warp_impl<SB_DTYPE, M_CAP, NUM_WARPS, SYM>(
+  aq8_u4_1warp_impl<SB_DTYPE, M_CAP, NUM_WARPS, SYM, 1>(
+      x, w, scales, biases, out, M, N, K);
+}
+
+template <int SB_DTYPE, int M_CAP, int NUM_WARPS, bool SYM>
+__global__ __launch_bounds__(
+    NUM_WARPS * 32,
+    (NUM_WARPS == 4) ? ((M_CAP >= 4) ? 6 : 8) : ((M_CAP >= 4) ? 3 : 4)) void mlx_node_affine_q8_g64_u4_1warp(
+    const nv_bfloat16* __restrict__ x,
+    const unsigned int* __restrict__ w,
+    const void* __restrict__ scales,
+    const void* __restrict__ biases,
+    nv_bfloat16* __restrict__ out,
+    int M, int N, int K) {
+  aq8_u4_1warp_impl<SB_DTYPE, M_CAP, NUM_WARPS, SYM, 2>(
       x, w, scales, biases, out, M, N, K);
 }
 

@@ -1,4 +1,4 @@
-use crate::array::MxArray;
+use crate::array::{DType, MxArray};
 use crate::quant::prism_hadamard::HadamardTransform;
 use mlx_sys as sys;
 use napi::bindgen_prelude::*;
@@ -28,11 +28,33 @@ struct QuantizedEmbeddingBackend {
     /// Quantization scales.
     scales: MxArray,
     /// Affine biases or native K/IQ floating super-block sidecars; `None` for
-    /// MXFP4/MXFP8/NVFP4.
+    /// MXFP4/MXFP8/NVFP4 or bias-free symmetric Q8_0 (`w = scale * (q_u8 - 128)`).
     biases: Option<MxArray>,
     group_size: i32,
     bits: i32,
     mode: String,
+    /// Optional target dtype after dequantizing gathered rows (e.g. cast
+    /// FP16-scale symmetric Q8_0 embeddings to BF16).
+    output_dtype: Option<DType>,
+}
+
+#[inline]
+fn is_sym_q8_g32(q: &QuantizedEmbeddingBackend) -> bool {
+    q.mode == "affine" && q.biases.is_none() && q.bits == 8 && q.group_size == 32
+}
+
+/// Dequantize symmetric Q8_0 (`(q_u8 - 128) * scale`) via FP32 so `f16` scales
+/// (11-bit mantissa) × 8-bit `uint8` remain bit-exact without intermediate FP16
+/// rounding or subnormal loss before the single final cast to `target_dt`.
+fn dequantize_sym_q8_g32(weight: &MxArray, scales: &MxArray, target_dt: DType) -> Result<MxArray> {
+    let s_f32 = scales.astype(DType::Float32)?;
+    let b_f32 = s_f32.mul_scalar(-128.0)?.astype(DType::Float32)?;
+    let out_f32 = dequantize(weight, &s_f32, Some(&b_f32), 32, 8, "affine")?;
+    if target_dt == DType::Float32 {
+        Ok(out_f32)
+    } else {
+        out_f32.astype(target_dt)
+    }
 }
 
 /// Row-sharded backend for a dense bf16 embedding table whose single tensor
@@ -168,18 +190,29 @@ impl Embedding {
             // dequantize the gathered rows along the last axis.
             let gathered_w = q.weight.take(indices, 0)?;
             let gathered_s = q.scales.take(indices, 0)?;
-            let gathered_b = match q.biases {
-                Some(ref b) => Some(b.take(indices, 0)?),
-                None => None,
+            let gathered = if is_sym_q8_g32(q) {
+                let target_dt = q.output_dtype.unwrap_or(gathered_s.dtype()?);
+                dequantize_sym_q8_g32(&gathered_w, &gathered_s, target_dt)?
+            } else {
+                let gathered_b = match q.biases {
+                    Some(ref b) => Some(b.take(indices, 0)?),
+                    None => None,
+                };
+                let mut g = dequantize(
+                    &gathered_w,
+                    &gathered_s,
+                    gathered_b.as_ref(),
+                    q.group_size,
+                    q.bits,
+                    &q.mode,
+                )?;
+                if let Some(target_dt) = q.output_dtype
+                    && g.dtype()? != target_dt
+                {
+                    g = g.astype(target_dt)?;
+                }
+                g
             };
-            let gathered = dequantize(
-                &gathered_w,
-                &gathered_s,
-                gathered_b.as_ref(),
-                q.group_size,
-                q.bits,
-                &q.mode,
-            )?;
             return match self.hadamard.as_ref() {
                 Some(t) => t.apply(&gathered, true),
                 None => Ok(gathered),
@@ -214,6 +247,96 @@ impl Embedding {
             .transpose()?;
         let x = transformed.as_ref().unwrap_or(x);
         if let Some(ref q) = self.quantized_packed {
+            if is_sym_q8_g32(q) {
+                let x_dtype = x.dtype()?;
+                let ndim = x.ndim()?;
+                if x_dtype == DType::BFloat16 && ndim >= 2 {
+                    let k = x.shape_at(ndim - 1)?;
+                    let m = if k > 0 { x.size()? as i64 / k } else { 0 };
+                    if crate::accelerator::cuda_ops_available() && k >= 32 && k % 32 == 0 {
+                        let raw = if (1..=32).contains(&m) {
+                            unsafe {
+                                sys::mlx_affine_q8_few_cuda(
+                                    x.as_raw_ptr(),
+                                    q.weight.as_raw_ptr(),
+                                    q.scales.as_raw_ptr(),
+                                    std::ptr::null_mut(),
+                                )
+                            }
+                        } else if (33..=65535).contains(&m) && q.scales.dtype()? == DType::Float16 {
+                            unsafe {
+                                sys::mlx_qwen4_q8_prefill_cuda(
+                                    x.as_raw_ptr(),
+                                    q.weight.as_raw_ptr(),
+                                    q.scales.as_raw_ptr(),
+                                    std::ptr::null_mut(),
+                                    -1,
+                                    false,
+                                )
+                            }
+                        } else {
+                            std::ptr::null_mut()
+                        };
+                        if !raw.is_null() {
+                            return MxArray::from_handle(raw, "embedding_as_linear_sym_q8_cuda");
+                        }
+                    }
+                    if crate::accelerator::metal_ops_available()
+                        && q.scales.dtype()? == DType::Float16
+                        && (9..=2048).contains(&m)
+                        && k >= 32
+                        && k % 32 == 0
+                        && q.weight.ndim()? == 2
+                    {
+                        let shape = x.shape()?;
+                        let x_2d = if shape.len() == 2 {
+                            x.clone()
+                        } else {
+                            x.reshape(&[m, k])?
+                        };
+                        let raw = unsafe {
+                            sys::mlx_inkling2_q8_sym_matmul_bf16(
+                                x_2d.as_raw_ptr(),
+                                q.weight.as_raw_ptr(),
+                                q.scales.as_raw_ptr(),
+                                false,
+                            )
+                        };
+                        if !raw.is_null() {
+                            let out_2d =
+                                MxArray::from_handle(raw, "embedding_as_linear_sym_q8_metal")?;
+                            if shape.len() == 2 {
+                                return Ok(out_2d);
+                            }
+                            let mut out_shape: Vec<i64> = shape.as_ref().to_vec();
+                            if let Some(last) = out_shape.last_mut() {
+                                *last = q.weight.shape_at(0)?;
+                            }
+                            return out_2d.reshape(&out_shape);
+                        }
+                    }
+                }
+                let syn_b = q.scales.mul_scalar(-128.0)?.astype(q.scales.dtype()?)?;
+                let mode_c = std::ffi::CString::new(q.mode.as_str())
+                    .map_err(|_| Error::from_reason("Invalid embedding quantize mode string"))?;
+                let handle = unsafe {
+                    sys::mlx_quantized_matmul(
+                        x.as_raw_ptr(),
+                        q.weight.as_raw_ptr(),
+                        q.scales.as_raw_ptr(),
+                        syn_b.as_raw_ptr(),
+                        true, // transpose: logits = x @ weight^T
+                        q.group_size,
+                        q.bits,
+                        mode_c.as_ptr(),
+                    )
+                };
+                let mut out = MxArray::from_handle(handle, "embedding_as_linear")?;
+                if out.dtype()? != x_dtype {
+                    out = out.astype(x_dtype)?;
+                }
+                return Ok(out);
+            }
             let mode_c = std::ffi::CString::new(q.mode.as_str())
                 .map_err(|_| Error::from_reason("Invalid embedding quantize mode string"))?;
             let biases_ptr = q
@@ -397,7 +520,11 @@ impl Embedding {
 
         // Pre-dequantize the full table and store as the dense weight.
         // This is needed for get_weight() (used by tied embeddings, compiled path, etc.)
-        let dequantized = dequantize(weight, scales, biases, group_size, bits, mode)?;
+        let dequantized = if biases.is_none() && mode == "affine" && bits == 8 && group_size == 32 {
+            dequantize_sym_q8_g32(weight, scales, scales.dtype()?)?
+        } else {
+            dequantize(weight, scales, biases, group_size, bits, mode)?
+        };
         self.weight = dequantized;
         self.is_quantized_flag = true;
         self.quantized_packed = None;
@@ -442,6 +569,7 @@ impl Embedding {
             group_size,
             bits,
             mode: mode.to_string(),
+            output_dtype: None,
         });
         self.is_quantized_flag = true;
         // Drop the full-shape `[vocab, hidden]` dense `weight` graph allocated by
@@ -458,6 +586,14 @@ impl Embedding {
         #[cfg(test)]
         self.packed_full_dequant_calls.store(0, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Set the target output dtype for a packed-quantized embedding (e.g. cast
+    /// FP16-scale symmetric Q8_0 dequantized embeddings to BF16).
+    pub(crate) fn set_packed_output_dtype(&mut self, dtype: DType) {
+        if let Some(ref mut q) = self.quantized_packed {
+            q.output_dtype = Some(dtype);
+        }
     }
 
     /// Install a zero-copy read-only mmap GGUF Q8_0 embedding table (`34 B` per
@@ -561,15 +697,27 @@ impl Embedding {
             // error for already-validated packed data, fall back to the
             // placeholder rather than panicking — correctness-critical callers
             // route through `as_linear`, not `get_weight()`.
-            return dequantize(
-                &q.weight,
-                &q.scales,
-                q.biases.as_ref(),
-                q.group_size,
-                q.bits,
-                &q.mode,
-            )
-            .unwrap_or_else(|_| self.weight.clone());
+            let dequant = (|| -> Result<MxArray> {
+                if is_sym_q8_g32(q) {
+                    let target_dt = q.output_dtype.unwrap_or(q.scales.dtype()?);
+                    return dequantize_sym_q8_g32(&q.weight, &q.scales, target_dt);
+                }
+                let mut w = dequantize(
+                    &q.weight,
+                    &q.scales,
+                    q.biases.as_ref(),
+                    q.group_size,
+                    q.bits,
+                    &q.mode,
+                )?;
+                if let Some(target_dt) = q.output_dtype
+                    && w.dtype()? != target_dt
+                {
+                    w = w.astype(target_dt)?;
+                }
+                Ok(w)
+            })();
+            return dequant.unwrap_or_else(|_| self.weight.clone());
         }
         self.weight.clone()
     }
@@ -653,6 +801,7 @@ impl Clone for Embedding {
                     group_size: q.group_size,
                     bits: q.bits,
                     mode: q.mode.clone(),
+                    output_dtype: q.output_dtype,
                 }),
             sharded: self.sharded.clone(),
             gguf_q8_0_mmap: self.gguf_q8_0_mmap.clone(),
@@ -790,7 +939,6 @@ fn dequantize(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::array::DType;
 
     /// Affine-quantize a 2D bf16 weight via `mlx_quantize`, returning
     /// `(packed_weight, scales, biases)`.
@@ -1438,5 +1586,214 @@ mod tests {
         let mut dense_emb = Embedding::new(vocab as u32, hidden as u32).expect("new dense");
         dense_emb.load_weight(&dense).expect("load dense");
         assert_eq!(dense_emb.resident_weight_arrays().len(), 1);
+    }
+
+    /// PACKED symmetric Q8_0 embedding (`mode = "affine"`, `bits = 8`,
+    /// `group_size = 32`, `biases = None`, `scales: Float16`, XOR-0x80 packed
+    /// signed int8 bytes in `Uint32`, `output_dtype = BFloat16`):
+    /// - `forward(indices)` returns `BFloat16` matching the exact dense BF16
+    ///   reference `((q_u8 - 128) * scale_f16) as bf16` without full dequant.
+    /// - `as_linear(x)` returns `BFloat16` matching `x @ ref_dense^T` across:
+    ///   - 2D small-row `[2, 128]` (CUDA `mlx_affine_q8_few_cuda`)
+    ///   - 2D prefill `[40, 128]` (CUDA `mlx_qwen4_q8_prefill_cuda` / Metal NAX
+    ///     `mlx_inkling2_q8_sym_matmul_bf16`)
+    ///   - 3D `[2, 20, 128]` (3D shape preservation & Metal NAX 2D flattening)
+    /// - `get_weight()` returns `BFloat16` matching the full dense reference.
+    #[test]
+    fn packed_symmetric_q8_forward_as_linear_and_get_weight_match_reference() {
+        let vocab = 96i64;
+        let hidden = 128i64;
+        let group_size = 32usize;
+        let groups_per_row = (hidden as usize) / group_size;
+        let words_per_row = (hidden as usize) / 4;
+
+        let mut rng = 0x51A7_E801_9E37_79B9u64;
+        let mut next_u32 = || -> u32 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 32) as u32
+        };
+
+        let mut scales_u16 = Vec::with_capacity((vocab as usize) * groups_per_row);
+        let mut scales_f32 = Vec::with_capacity((vocab as usize) * groups_per_row);
+        for g in 0..(vocab as usize * groups_per_row) {
+            let u01 = (next_u32() >> 8) as f32 * (1.0 / ((1u32 << 24) as f32));
+            // Include small scales (~1e-4, including f16 subnormals on row 0) where
+            // intermediate FP16 dequantization would lose precision before BF16 cast.
+            let raw_scale = if g == 0 {
+                1.5e-5
+            } else if g % 5 == 0 {
+                1e-4 + u01 * 5e-4
+            } else {
+                0.004 + u01 * 0.016
+            };
+            let f16_val = half::f16::from_f32(raw_scale);
+            scales_u16.push(f16_val.to_bits());
+            scales_f32.push(f16_val.to_f32());
+        }
+
+        let mut packed_w = Vec::with_capacity((vocab as usize) * words_per_row);
+        let mut ref_dense_f32 = Vec::with_capacity((vocab * hidden) as usize);
+        for r in 0..(vocab as usize) {
+            for w in 0..words_per_row {
+                let raw_bytes = next_u32().to_le_bytes();
+                let mut packed_bytes = [0u8; 4];
+                for (lane, (&raw_b, dst)) in
+                    raw_bytes.iter().zip(packed_bytes.iter_mut()).enumerate()
+                {
+                    let q_i8 = raw_b as i8;
+                    let q_u8 = (q_i8 as u8) ^ 0x80;
+                    *dst = q_u8;
+                    let col = w * 4 + lane;
+                    let scale = scales_f32[r * groups_per_row + col / group_size];
+                    ref_dense_f32.push((i32::from(q_u8) - 128) as f32 * scale);
+                }
+                packed_w.push(u32::from_le_bytes(packed_bytes));
+            }
+        }
+
+        let weight =
+            MxArray::from_uint32(&packed_w, &[vocab, words_per_row as i64]).expect("weight");
+        let scales =
+            MxArray::from_float16(&scales_u16, &[vocab, groups_per_row as i64]).expect("scales");
+        let ref_dense = MxArray::from_float32(&ref_dense_f32, &[vocab, hidden])
+            .expect("ref_dense f32")
+            .astype(DType::BFloat16)
+            .expect("ref_dense bf16");
+
+        let mut emb = Embedding::new(vocab as u32, hidden as u32).expect("new");
+        emb.load_quantized_packed(&weight, &scales, None, 32, 8, "affine")
+            .expect("load packed sym q8");
+        emb.set_packed_output_dtype(DType::BFloat16);
+        assert!(emb.is_packed_quantized());
+
+        // 1. forward(&indices): gather-then-dequant must return BF16 and match dense lookup.
+        let idx = MxArray::from_int32(&[0, 17, 45, 95, 3, 64], &[6]).expect("idx");
+        let got_fwd = emb.forward(&idx).expect("forward");
+        assert_eq!(
+            got_fwd.dtype().expect("forward dtype"),
+            DType::BFloat16,
+            "symmetric Q8_0 forward must output BFloat16"
+        );
+        assert_eq!(
+            got_fwd.shape().expect("forward shape").as_ref(),
+            &[6, hidden]
+        );
+        assert_eq!(
+            emb.packed_full_dequant_calls(),
+            0,
+            "packed forward must not trigger full-table dequantization"
+        );
+        let ref_rows = ref_dense.take(&idx, 0).expect("ref take");
+        let got_fwd_v = to_f32_vec(&got_fwd);
+        let ref_rows_v = to_f32_vec(&ref_rows);
+        assert!(
+            got_fwd_v.iter().all(|v| v.is_finite()),
+            "symmetric Q8_0 forward produced non-finite values"
+        );
+        let got_fwd_bits: Vec<u32> = got_fwd_v.iter().map(|v| v.to_bits()).collect();
+        let ref_rows_bits: Vec<u32> = ref_rows_v.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(
+            got_fwd_bits, ref_rows_bits,
+            "symmetric Q8_0 forward must be bit-exact with FP32 (q_u8 - 128) * scale -> BF16"
+        );
+
+        // 2. as_linear(&x): verify 2D small-row, 2D prefill, and 3D prefill against x @ ref_dense^T.
+        // Compute the reference matmul in FP32 so parity runs cleanly even on hosts where
+        // half-precision GEMM fails the K=128 NAX canary.
+        let ref_dense_t_f32 = ref_dense
+            .astype(DType::Float32)
+            .expect("ref_dense f32")
+            .transpose(Some(&[1, 0]))
+            .expect("ref_dense transpose");
+        for (label, x_shape, out_shape) in [
+            ("2d_small_row", &[2i64, hidden][..], &[2i64, vocab][..]),
+            ("2d_prefill", &[40i64, hidden][..], &[40i64, vocab][..]),
+            (
+                "3d_prefill",
+                &[2i64, 20, hidden][..],
+                &[2i64, 20, vocab][..],
+            ),
+        ] {
+            let x_elems = x_shape.iter().copied().product::<i64>() as usize;
+            let x_data: Vec<f32> = (0..x_elems)
+                .map(|_| {
+                    let u01 = (next_u32() >> 8) as f32 * (1.0 / ((1u32 << 24) as f32));
+                    u01 * 0.5 - 0.2 // non-zero mean to catch a missing -128 offset
+                })
+                .collect();
+            let x = MxArray::from_float32(&x_data, x_shape)
+                .expect("x f32")
+                .astype(DType::BFloat16)
+                .expect("x bf16");
+
+            let got = emb
+                .as_linear(&x)
+                .unwrap_or_else(|err| panic!("as_linear {label}: {err}"));
+            assert_eq!(
+                got.dtype().expect("as_linear dtype"),
+                DType::BFloat16,
+                "symmetric Q8_0 as_linear {label} must output BFloat16"
+            );
+            assert_eq!(
+                got.shape().expect("as_linear shape").as_ref(),
+                out_shape,
+                "symmetric Q8_0 as_linear {label} shape mismatch"
+            );
+            assert_eq!(
+                emb.packed_full_dequant_calls(),
+                0,
+                "packed as_linear {label} must not trigger full-table dequantization"
+            );
+
+            let ref_logits = x
+                .astype(DType::Float32)
+                .expect("x f32")
+                .matmul(&ref_dense_t_f32)
+                .expect("ref matmul");
+            let got_v = to_f32_vec(&got);
+            let ref_v = to_f32_vec(&ref_logits);
+            assert!(
+                got_v.iter().all(|v| v.is_finite()),
+                "symmetric Q8_0 as_linear {label} produced non-finite values"
+            );
+            let scale = crate::test_support::max_abs(&ref_v).max(1.0);
+            let lmax = max_abs_err(&got_v, &ref_v);
+            assert!(
+                lmax <= 5e-2 * scale,
+                "symmetric Q8_0 as_linear {label} mismatch: max_err={lmax}, ref_scale={scale}"
+            );
+        }
+
+        // 3. get_weight(): on-demand full dequant must return BF16 and match dense reference.
+        let got_w = emb.get_weight();
+        assert_eq!(
+            emb.packed_full_dequant_calls(),
+            1,
+            "get_weight() must record one on-demand full dequant call"
+        );
+        assert_eq!(
+            got_w.dtype().expect("get_weight dtype"),
+            DType::BFloat16,
+            "symmetric Q8_0 get_weight() must output BFloat16"
+        );
+        assert_eq!(
+            got_w.shape().expect("get_weight shape").as_ref(),
+            &[vocab, hidden],
+            "symmetric Q8_0 get_weight() shape mismatch"
+        );
+        let got_w_v = to_f32_vec(&got_w);
+        let ref_w_v = to_f32_vec(&ref_dense);
+        assert!(
+            got_w_v.iter().all(|v| v.is_finite()),
+            "symmetric Q8_0 get_weight() produced non-finite values"
+        );
+        let got_w_bits: Vec<u32> = got_w_v.iter().map(|v| v.to_bits()).collect();
+        let ref_w_bits: Vec<u32> = ref_w_v.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(
+            got_w_bits, ref_w_bits,
+            "symmetric Q8_0 get_weight() must be bit-exact with FP32 (q_u8 - 128) * scale -> BF16"
+        );
     }
 }

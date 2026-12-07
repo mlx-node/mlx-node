@@ -3016,6 +3016,15 @@ unsafe extern "C-unwind" {
         biases: *mut mlx_array,
     ) -> *mut mlx_array;
 
+    /// Direct BF16 -> BF16 small-row (M in 1..=8) affine/symmetric 8-bit group_size=64
+    /// quantized matmul with F32/BF16/F16 scales and optional biases on CUDA.
+    pub fn mlx_affine_q8_g64_few_cuda(
+        x: *mut mlx_array,
+        w: *mut mlx_array,
+        scales: *mut mlx_array,
+        biases: *mut mlx_array,
+    ) -> *mut mlx_array;
+
     /// Direct BF16 -> BF16 paired small-row (M in 1..=16) affine/symmetric 8-bit
     /// group_size=32 quantized matmul for two independent `(x0 @ W0^T, x1 @ W1^T)`
     /// projections with matching `(M, N, K)` in a single CUDA launch.

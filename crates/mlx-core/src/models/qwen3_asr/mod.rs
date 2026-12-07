@@ -9,6 +9,7 @@
 mod audio;
 mod capture;
 mod config;
+mod gguf_loader;
 mod model;
 
 pub use capture::*;

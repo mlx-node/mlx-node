@@ -1541,11 +1541,12 @@ impl NativeModel {
                 chunk_frames.max(lead),
             )),
         );
-        // Frame t+1's graph is built and submitted before frame t's group-0
-        // token is read, so the host-side build overlaps the GPU. The in-flight
-        // frame is retired one iteration later; an EOS there discards the
-        // speculative successor, whose only side effects are KV rows this turn
-        // never reads again.
+        // On backends with async overlap (Metal), frame t+1's graph is built
+        // and submitted before frame t's group-0 token is read, so the
+        // host-side build overlaps the GPU. On synchronous backends (CUDA),
+        // evaluate and retire each frame immediately so EOS does not run a
+        // wasted speculative frame and chunks emit without 1-frame lag.
+        let use_overlap = crate::accelerator::supports_async_overlap();
         let mut in_flight: Option<(MxArray, MxArray)> = None;
         let mut width = lead;
         let mut retire = |all: MxArray, token: MxArray, emit_now: bool| -> Result<bool> {
@@ -1601,7 +1602,8 @@ impl NativeModel {
             // The first chunk is retired before the next frame is built so
             // its PCM is not queued behind another frame: one frame of lost
             // overlap per segment buys the lowest first-PCM latency.
-            if step == lead
+            if use_overlap
+                && step == lead
                 && let Some((prev_all, prev_token)) = in_flight.take()
                 && !retire(prev_all, prev_token, true)?
             {
@@ -1663,17 +1665,28 @@ impl NativeModel {
                     ],
                     1,
                 )?;
-                MxArray::async_eval_arrays(&[&all, &input, &history]);
-            } else {
+                if use_overlap {
+                    MxArray::async_eval_arrays(&[&all, &input, &history]);
+                } else {
+                    MxArray::eval_arrays(&[&all, &token0, &input, &history])?;
+                }
+            } else if use_overlap {
                 MxArray::async_eval_arrays(&[&all, &input]);
+            } else {
+                MxArray::eval_arrays(&[&all, &token0, &input])?;
             }
-            if let Some((prev_all, prev_token)) = in_flight.take()
-                && !retire(prev_all, prev_token, false)?
-            {
+            if use_overlap {
+                if let Some((prev_all, prev_token)) = in_flight.take()
+                    && !retire(prev_all, prev_token, false)?
+                {
+                    reason = "eos";
+                    break;
+                }
+                in_flight = Some((all, token0));
+            } else if !retire(all, token0, true)? {
                 reason = "eos";
                 break;
             }
-            in_flight = Some((all, token0));
         }
         if !cancelled.load(Ordering::Acquire) {
             if let Some((all, token)) = in_flight.take()
@@ -2566,308 +2579,308 @@ mod compiled_predictor_tests {
         let num_layers = 1usize;
         let num_code_groups = 3usize;
         let vocab_size = 64usize;
-        let group_size = 64i32;
-        let bits = 4i32;
 
-        let p_cfg = PredictorConfig {
-            transformer: TransformerConfig {
-                hidden_size: pred_hidden,
-                intermediate_size,
-                num_hidden_layers: num_layers,
-                num_attention_heads: num_heads,
-                num_key_value_heads: num_kv_heads,
-                head_dim,
-                hidden_act: "silu".to_string(),
-                rms_norm_eps: 1e-6,
-                rope_theta: 1e6,
-                max_position_embeddings: 64,
-                attention_bias: false,
-                sliding_window: None,
-            },
-            vocab_size,
-            num_code_groups,
-        };
+        for (group_size, bits) in [(64i32, 4i32), (32, 8), (64, 8)] {
+            let p_cfg = PredictorConfig {
+                transformer: TransformerConfig {
+                    hidden_size: pred_hidden,
+                    intermediate_size,
+                    num_hidden_layers: num_layers,
+                    num_attention_heads: num_heads,
+                    num_key_value_heads: num_kv_heads,
+                    head_dim,
+                    hidden_act: "silu".to_string(),
+                    rms_norm_eps: 1e-6,
+                    rope_theta: 1e6,
+                    max_position_embeddings: 64,
+                    attention_bias: false,
+                    sliding_window: None,
+                },
+                vocab_size,
+                num_code_groups,
+            };
 
-        let ones_bf16 = |shape: &[i64]| -> MxArray {
-            let n: usize = shape.iter().product::<i64>() as usize;
-            MxArray::from_float32(&vec![1.0f32; n], shape)
-                .unwrap()
-                .astype(DType::BFloat16)
-                .unwrap()
-        };
-        let zeros_bf16 = |shape: &[i64]| -> MxArray {
-            let n: usize = shape.iter().product::<i64>() as usize;
-            MxArray::from_float32(&vec![0.0f32; n], shape)
-                .unwrap()
-                .astype(DType::BFloat16)
-                .unwrap()
-        };
-        let eye_bf16 = |rows: i64, cols: i64| -> MxArray {
-            let mut v = vec![0.0f32; (rows * cols) as usize];
-            for i in 0..rows.min(cols) {
-                v[(i * cols + i) as usize] = 1.0;
-            }
-            MxArray::from_float32(&v, &[rows, cols])
-                .unwrap()
-                .astype(DType::BFloat16)
-                .unwrap()
-        };
+            let ones_bf16 = |shape: &[i64]| -> MxArray {
+                let n: usize = shape.iter().product::<i64>() as usize;
+                MxArray::from_float32(&vec![1.0f32; n], shape)
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap()
+            };
+            let zeros_bf16 = |shape: &[i64]| -> MxArray {
+                let n: usize = shape.iter().product::<i64>() as usize;
+                MxArray::from_float32(&vec![0.0f32; n], shape)
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap()
+            };
+            let eye_bf16 = |rows: i64, cols: i64| -> MxArray {
+                let mut v = vec![0.0f32; (rows * cols) as usize];
+                for i in 0..rows.min(cols) {
+                    v[(i * cols + i) as usize] = 1.0;
+                }
+                MxArray::from_float32(&v, &[rows, cols])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap()
+            };
 
-        let mut tensors = HashMap::new();
-        // Embeddings near +1.0 so projected & RMS-normed activations stay near +1.0.
-        let emb_vals: Vec<f32> = (0..(vocab_size as i64 + 16) * talker_hidden)
-            .map(|i| 1.0 + ((i % 13) as f32 - 6.0) * 0.002)
-            .collect();
-        tensors.insert(
-            "talker.model.codec_embedding.weight".into(),
-            MxArray::from_float32(&emb_vals, &[vocab_size as i64 + 16, talker_hidden])?
-                .astype(DType::BFloat16)?,
-        );
-
-        // Single pass-through-friendly layer (q=k=0 -> uniform attention over
-        // [h_proj, e0_proj]; v=I, o=[I, 0], mlp=0) so every dot product has <=1
-        // nonzero term and any difference comes solely from quantized biased linears.
-        let lp = "talker.code_predictor.model.layers.0";
-        tensors.insert(
-            format!("{lp}.input_layernorm.weight"),
-            ones_bf16(&[pred_hidden]),
-        );
-        tensors.insert(
-            format!("{lp}.post_attention_layernorm.weight"),
-            ones_bf16(&[pred_hidden]),
-        );
-        tensors.insert(
-            format!("{lp}.self_attn.q_proj.weight"),
-            zeros_bf16(&[num_heads * head_dim, pred_hidden]),
-        );
-        tensors.insert(
-            format!("{lp}.self_attn.k_proj.weight"),
-            zeros_bf16(&[num_kv_heads * head_dim, pred_hidden]),
-        );
-        tensors.insert(
-            format!("{lp}.self_attn.v_proj.weight"),
-            eye_bf16(num_kv_heads * head_dim, pred_hidden),
-        );
-        tensors.insert(
-            format!("{lp}.self_attn.o_proj.weight"),
-            eye_bf16(pred_hidden, num_heads * head_dim),
-        );
-        tensors.insert(
-            format!("{lp}.self_attn.q_norm.weight"),
-            ones_bf16(&[head_dim]),
-        );
-        tensors.insert(
-            format!("{lp}.self_attn.k_norm.weight"),
-            ones_bf16(&[head_dim]),
-        );
-        tensors.insert(
-            format!("{lp}.mlp.gate_proj.weight"),
-            zeros_bf16(&[intermediate_size, pred_hidden]),
-        );
-        tensors.insert(
-            format!("{lp}.mlp.up_proj.weight"),
-            zeros_bf16(&[intermediate_size, pred_hidden]),
-        );
-        tensors.insert(
-            format!("{lp}.mlp.down_proj.weight"),
-            zeros_bf16(&[pred_hidden, intermediate_size]),
-        );
-        tensors.insert(
-            "talker.code_predictor.model.norm.weight".into(),
-            ones_bf16(&[pred_hidden]),
-        );
-
-        // Biased affine quantized small_to_mtp_projection with FP16 scales/biases.
-        // For hidden ≈ +1.0, QMM produces FP32 ~64.0 + small_delta (< 0.25, i.e.
-        // < 0.5 BF16 ULP at 64.0) and linear bias cancels -64.0. Casting QMM to
-        // BF16 before adding bias would collapse every channel to 0.0.
-        let mut proj_w_vals = Vec::with_capacity((pred_hidden * talker_hidden) as usize);
-        for r in 0..pred_hidden {
-            let delta = 0.0001 + (r as f32 / pred_hidden as f32) * 0.0004;
-            for c in 0..talker_hidden {
-                let jitter = if c % 2 == 0 { 0.0 } else { 0.00005 };
-                proj_w_vals.push(0.25 + delta + jitter);
-            }
-        }
-        let proj_w_f16 = MxArray::from_float32(&proj_w_vals, &[pred_hidden, talker_hidden])?
-            .astype(DType::Float16)?;
-        let (proj_qw, proj_qs, proj_qb) = quantize_affine_f16(&proj_w_f16, group_size, bits);
-        let proj_linear_bias =
-            MxArray::from_float32(&vec![-64.0f32; pred_hidden as usize], &[pred_hidden])?
-                .astype(DType::BFloat16)?;
-        tensors.insert(
-            "talker.code_predictor.small_to_mtp_projection.weight".into(),
-            proj_qw.clone(),
-        );
-        tensors.insert(
-            "talker.code_predictor.small_to_mtp_projection.scales".into(),
-            proj_qs.clone(),
-        );
-        tensors.insert(
-            "talker.code_predictor.small_to_mtp_projection.biases".into(),
-            proj_qb.clone(),
-        );
-        tensors.insert(
-            "talker.code_predictor.small_to_mtp_projection.bias".into(),
-            proj_linear_bias.clone(),
-        );
-
-        // Residual embeddings and biased affine quantized lm_heads with FP16
-        // scales/biases, each crafted with a distinct winning row whose margin
-        // (~0.15) is < 0.5 BF16 ULP at 64.0 and cancelled by linear bias -64.0.
-        let expected_winners = [41i32, 29i32];
-        for (step_idx, &winner) in expected_winners.iter().enumerate() {
-            let res_vals: Vec<f32> = (0..(vocab_size as i64) * talker_hidden)
-                .map(|i| 1.0 + ((i + step_idx as i64 * 17) % 11) as f32 * 0.001)
+            let mut tensors = HashMap::new();
+            // Embeddings near +1.0 so projected & RMS-normed activations stay near +1.0.
+            let emb_vals: Vec<f32> = (0..(vocab_size as i64 + 16) * talker_hidden)
+                .map(|i| 1.0 + ((i % 13) as f32 - 6.0) * 0.002)
                 .collect();
             tensors.insert(
-                format!("talker.code_predictor.model.codec_embedding.{step_idx}.weight"),
-                MxArray::from_float32(&res_vals, &[vocab_size as i64, talker_hidden])?
+                "talker.model.codec_embedding.weight".into(),
+                MxArray::from_float32(&emb_vals, &[vocab_size as i64 + 16, talker_hidden])?
                     .astype(DType::BFloat16)?,
             );
 
-            let mut head_w_vals = Vec::with_capacity(vocab_size * pred_hidden as usize);
-            for r in 0..vocab_size {
-                let row_delta = if r as i32 == winner {
-                    0.0012
-                } else {
-                    (r as f32 / vocab_size as f32) * 0.0006
-                };
-                for c in 0..pred_hidden {
+            // Single pass-through-friendly layer (q=k=0 -> uniform attention over
+            // [h_proj, e0_proj]; v=I, o=[I, 0], mlp=0) so every dot product has <=1
+            // nonzero term and any difference comes solely from quantized biased linears.
+            let lp = "talker.code_predictor.model.layers.0";
+            tensors.insert(
+                format!("{lp}.input_layernorm.weight"),
+                ones_bf16(&[pred_hidden]),
+            );
+            tensors.insert(
+                format!("{lp}.post_attention_layernorm.weight"),
+                ones_bf16(&[pred_hidden]),
+            );
+            tensors.insert(
+                format!("{lp}.self_attn.q_proj.weight"),
+                zeros_bf16(&[num_heads * head_dim, pred_hidden]),
+            );
+            tensors.insert(
+                format!("{lp}.self_attn.k_proj.weight"),
+                zeros_bf16(&[num_kv_heads * head_dim, pred_hidden]),
+            );
+            tensors.insert(
+                format!("{lp}.self_attn.v_proj.weight"),
+                eye_bf16(num_kv_heads * head_dim, pred_hidden),
+            );
+            tensors.insert(
+                format!("{lp}.self_attn.o_proj.weight"),
+                eye_bf16(pred_hidden, num_heads * head_dim),
+            );
+            tensors.insert(
+                format!("{lp}.self_attn.q_norm.weight"),
+                ones_bf16(&[head_dim]),
+            );
+            tensors.insert(
+                format!("{lp}.self_attn.k_norm.weight"),
+                ones_bf16(&[head_dim]),
+            );
+            tensors.insert(
+                format!("{lp}.mlp.gate_proj.weight"),
+                zeros_bf16(&[intermediate_size, pred_hidden]),
+            );
+            tensors.insert(
+                format!("{lp}.mlp.up_proj.weight"),
+                zeros_bf16(&[intermediate_size, pred_hidden]),
+            );
+            tensors.insert(
+                format!("{lp}.mlp.down_proj.weight"),
+                zeros_bf16(&[pred_hidden, intermediate_size]),
+            );
+            tensors.insert(
+                "talker.code_predictor.model.norm.weight".into(),
+                ones_bf16(&[pred_hidden]),
+            );
+
+            // Biased affine quantized small_to_mtp_projection with FP16 scales/biases.
+            // For hidden ≈ +1.0, QMM produces FP32 ~64.0 + small_delta (< 0.25, i.e.
+            // < 0.5 BF16 ULP at 64.0) and linear bias cancels -64.0. Casting QMM to
+            // BF16 before adding bias would collapse every channel to 0.0.
+            let mut proj_w_vals = Vec::with_capacity((pred_hidden * talker_hidden) as usize);
+            for r in 0..pred_hidden {
+                let delta = 0.0001 + (r as f32 / pred_hidden as f32) * 0.0004;
+                for c in 0..talker_hidden {
                     let jitter = if c % 2 == 0 { 0.0 } else { 0.00005 };
-                    head_w_vals.push(0.5 + row_delta + jitter);
+                    proj_w_vals.push(0.25 + delta + jitter);
                 }
             }
-            let head_w_f16 =
-                MxArray::from_float32(&head_w_vals, &[vocab_size as i64, pred_hidden])?
-                    .astype(DType::Float16)?;
-            let (hw, hs, hb) = quantize_affine_f16(&head_w_f16, group_size, bits);
-            let head_linear_bias =
-                MxArray::from_float32(&vec![-64.0f32; vocab_size], &[vocab_size as i64])?
+            let proj_w_f16 = MxArray::from_float32(&proj_w_vals, &[pred_hidden, talker_hidden])?
+                .astype(DType::Float16)?;
+            let (proj_qw, proj_qs, proj_qb) = quantize_affine_f16(&proj_w_f16, group_size, bits);
+            let proj_linear_bias =
+                MxArray::from_float32(&vec![-64.0f32; pred_hidden as usize], &[pred_hidden])?
                     .astype(DType::BFloat16)?;
             tensors.insert(
-                format!("talker.code_predictor.lm_head.{step_idx}.weight"),
-                hw,
+                "talker.code_predictor.small_to_mtp_projection.weight".into(),
+                proj_qw.clone(),
             );
             tensors.insert(
-                format!("talker.code_predictor.lm_head.{step_idx}.scales"),
-                hs,
+                "talker.code_predictor.small_to_mtp_projection.scales".into(),
+                proj_qs.clone(),
             );
             tensors.insert(
-                format!("talker.code_predictor.lm_head.{step_idx}.biases"),
-                hb,
+                "talker.code_predictor.small_to_mtp_projection.biases".into(),
+                proj_qb.clone(),
             );
             tensors.insert(
-                format!("talker.code_predictor.lm_head.{step_idx}.bias"),
-                head_linear_bias,
+                "talker.code_predictor.small_to_mtp_projection.bias".into(),
+                proj_linear_bias.clone(),
             );
-        }
 
-        let weights = Weights::from_tensors_with_quant_for_test(
-            tensors,
-            Some(Quantization {
-                group_size,
-                bits,
-                mode: "affine".into(),
-            }),
-        );
-        let (fused, fused_tables) = CodePredictor::load_deferred(
-            &weights,
-            talker_hidden,
-            DType::BFloat16,
-            num_code_groups,
-            &p_cfg,
-        )?;
-        let (eager, eager_tables) = CodePredictor::load_deferred_with_backend(
-            &weights,
-            talker_hidden,
-            DType::BFloat16,
-            num_code_groups,
-            &p_cfg,
-            false,
-        )?;
-        assert!(
-            fused.has_fused_plan() && !fused.has_eager_fallback(),
-            "quantized biased predictor must activate PredictorFusedPlan without retaining eager fallback"
-        );
-        let mut to_eval: Vec<&MxArray> = Vec::new();
-        to_eval.extend(weights.tensors.values());
-        fused.collect_derived(&mut to_eval);
-        eager.collect_derived(&mut to_eval);
-        to_eval.extend(fused_tables.iter());
-        to_eval.extend(eager_tables.iter());
-        eval_chunks(&to_eval)?;
+            // Residual embeddings and biased affine quantized lm_heads with FP16
+            // scales/biases, each crafted with a distinct winning row whose margin
+            // (~0.15) is < 0.5 BF16 ULP at 64.0 and cancelled by linear bias -64.0.
+            let expected_winners = [41i32, 29i32];
+            for (step_idx, &winner) in expected_winners.iter().enumerate() {
+                let res_vals: Vec<f32> = (0..(vocab_size as i64) * talker_hidden)
+                    .map(|i| 1.0 + ((i + step_idx as i64 * 17) % 11) as f32 * 0.001)
+                    .collect();
+                tensors.insert(
+                    format!("talker.code_predictor.model.codec_embedding.{step_idx}.weight"),
+                    MxArray::from_float32(&res_vals, &[vocab_size as i64, talker_hidden])?
+                        .astype(DType::BFloat16)?,
+                );
 
-        let hidden = ones_bf16(&[1, 1, talker_hidden]);
-        hidden.eval();
-        let tok0 = MxArray::from_int32(&[5], &[1, 1])?;
-        tok0.eval();
-        let keys = explicit_keys_batch(&[0, 0])?;
-        keys.eval();
+                let mut head_w_vals = Vec::with_capacity(vocab_size * pred_hidden as usize);
+                for r in 0..vocab_size {
+                    let row_delta = if r as i32 == winner {
+                        0.0012
+                    } else {
+                        (r as f32 / vocab_size as f32) * 0.0006
+                    };
+                    for c in 0..pred_hidden {
+                        let jitter = if c % 2 == 0 { 0.0 } else { 0.00005 };
+                        head_w_vals.push(0.5 + row_delta + jitter);
+                    }
+                }
+                let head_w_f16 =
+                    MxArray::from_float32(&head_w_vals, &[vocab_size as i64, pred_hidden])?
+                        .astype(DType::Float16)?;
+                let (hw, hs, hb) = quantize_affine_f16(&head_w_f16, group_size, bits);
+                let head_linear_bias =
+                    MxArray::from_float32(&vec![-64.0f32; vocab_size], &[vocab_size as i64])?
+                        .astype(DType::BFloat16)?;
+                tensors.insert(
+                    format!("talker.code_predictor.lm_head.{step_idx}.weight"),
+                    hw,
+                );
+                tensors.insert(
+                    format!("talker.code_predictor.lm_head.{step_idx}.scales"),
+                    hs,
+                );
+                tensors.insert(
+                    format!("talker.code_predictor.lm_head.{step_idx}.biases"),
+                    hb,
+                );
+                tensors.insert(
+                    format!("talker.code_predictor.lm_head.{step_idx}.bias"),
+                    head_linear_bias,
+                );
+            }
 
-        // Self-check that this fixture genuinely distinguishes FP32-bias-then-cast
-        // (`Linear::forward`) from premature BF16-cast-then-bias.
-        let mode_c = CString::new("affine").unwrap();
-        let raw_qmm = MxArray::from_handle(
-            unsafe {
-                mlx_sys::mlx_quantized_matmul(
-                    hidden.as_raw_ptr(),
-                    proj_qw.as_raw_ptr(),
-                    proj_qs.as_raw_ptr(),
-                    proj_qb.as_raw_ptr(),
-                    true,
+            let weights = Weights::from_tensors_with_quant_for_test(
+                tensors,
+                Some(Quantization {
                     group_size,
                     bits,
-                    mode_c.as_ptr(),
-                )
-            },
-            "test_raw_qmm",
-        )?;
-        assert_eq!(raw_qmm.dtype()?, DType::Float32);
-        let early_cast_proj = raw_qmm
-            .astype(DType::BFloat16)?
-            .add(&proj_linear_bias)?
-            .to_float32_vec()?;
-        assert!(
-            early_cast_proj.iter().all(|&v| v == 0.0),
-            "fixture must collapse under premature BF16 cast before bias add"
-        );
-        let eager_proj = eager
-            .eager()
-            .unwrap()
-            .projection
-            .as_ref()
-            .unwrap()
-            .forward(&hidden)?
-            .to_float32_vec()?;
-        assert!(
-            eager_proj.iter().all(|&v| v > 0.01),
-            "Linear::forward must preserve FP32 precision across linear bias"
-        );
+                    mode: "affine".into(),
+                }),
+            );
+            let (fused, fused_tables) = CodePredictor::load_deferred(
+                &weights,
+                talker_hidden,
+                DType::BFloat16,
+                num_code_groups,
+                &p_cfg,
+            )?;
+            let (eager, eager_tables) = CodePredictor::load_deferred_with_backend(
+                &weights,
+                talker_hidden,
+                DType::BFloat16,
+                num_code_groups,
+                &p_cfg,
+                false,
+            )?;
+            assert!(
+                fused.has_fused_plan() && !fused.has_eager_fallback(),
+                "quantized biased predictor must activate PredictorFusedPlan without retaining eager fallback"
+            );
+            let mut to_eval: Vec<&MxArray> = Vec::new();
+            to_eval.extend(weights.tensors.values());
+            fused.collect_derived(&mut to_eval);
+            eager.collect_derived(&mut to_eval);
+            to_eval.extend(fused_tables.iter());
+            to_eval.extend(eager_tables.iter());
+            eval_chunks(&to_eval)?;
 
-        let mut fused_state = None;
-        let mut eager_state = None;
-        let (c_all, c_embed) =
-            fused.predict(&hidden, &tok0, &keys, 0.0, 0, 1.0, &mut fused_state)?;
-        let (e_all, e_embed) =
-            eager.predict(&hidden, &tok0, &keys, 0.0, 0, 1.0, &mut eager_state)?;
+            let hidden = ones_bf16(&[1, 1, talker_hidden]);
+            hidden.eval();
+            let tok0 = MxArray::from_int32(&[5], &[1, 1])?;
+            tok0.eval();
+            let keys = explicit_keys_batch(&[0, 0])?;
+            keys.eval();
 
-        let c_codes = c_all.to_int32()?.to_vec();
-        let e_codes = e_all.to_int32()?.to_vec();
-        assert_eq!(
-            e_codes,
-            vec![5, expected_winners[0], expected_winners[1]],
-            "eager Linear::forward must select the FP32-bias-resolved winners"
-        );
-        assert_eq!(
-            c_codes, e_codes,
-            "PredictorFusedPlan must match eager Linear::forward bit-for-bit on biased quantized FP16-sidecar linears"
-        );
-        assert_eq!(
-            c_embed.astype(DType::Float32)?.to_float32_vec()?,
-            e_embed.astype(DType::Float32)?.to_float32_vec()?,
-            "PredictorFusedPlan summed_embed must match eager bit-for-bit"
-        );
+            // Self-check that this fixture genuinely distinguishes FP32-bias-then-cast
+            // (`Linear::forward`) from premature BF16-cast-then-bias.
+            let mode_c = CString::new("affine").unwrap();
+            let raw_qmm = MxArray::from_handle(
+                unsafe {
+                    mlx_sys::mlx_quantized_matmul(
+                        hidden.as_raw_ptr(),
+                        proj_qw.as_raw_ptr(),
+                        proj_qs.as_raw_ptr(),
+                        proj_qb.as_raw_ptr(),
+                        true,
+                        group_size,
+                        bits,
+                        mode_c.as_ptr(),
+                    )
+                },
+                "test_raw_qmm",
+            )?;
+            assert_eq!(raw_qmm.dtype()?, DType::Float32);
+            let early_cast_proj = raw_qmm
+                .astype(DType::BFloat16)?
+                .add(&proj_linear_bias)?
+                .to_float32_vec()?;
+            assert!(
+                early_cast_proj.iter().all(|&v| v == 0.0),
+                "fixture must collapse under premature BF16 cast before bias add"
+            );
+            let eager_proj = eager
+                .eager()
+                .unwrap()
+                .projection
+                .as_ref()
+                .unwrap()
+                .forward(&hidden)?
+                .to_float32_vec()?;
+            assert!(
+                eager_proj.iter().all(|&v| v > 0.01),
+                "Linear::forward must preserve FP32 precision across linear bias"
+            );
+
+            let mut fused_state = None;
+            let mut eager_state = None;
+            let (c_all, c_embed) =
+                fused.predict(&hidden, &tok0, &keys, 0.0, 0, 1.0, &mut fused_state)?;
+            let (e_all, e_embed) =
+                eager.predict(&hidden, &tok0, &keys, 0.0, 0, 1.0, &mut eager_state)?;
+
+            let c_codes = c_all.to_int32()?.to_vec();
+            let e_codes = e_all.to_int32()?.to_vec();
+            assert_eq!(
+                e_codes,
+                vec![5, expected_winners[0], expected_winners[1]],
+                "eager Linear::forward must select the FP32-bias-resolved winners"
+            );
+            assert_eq!(
+                c_codes, e_codes,
+                "PredictorFusedPlan (g={group_size}, b={bits}) must match eager Linear::forward bit-for-bit on biased quantized FP16-sidecar linears"
+            );
+            assert_eq!(
+                c_embed.astype(DType::Float32)?.to_float32_vec()?,
+                e_embed.astype(DType::Float32)?.to_float32_vec()?,
+                "PredictorFusedPlan (g={group_size}, b={bits}) summed_embed must match eager bit-for-bit"
+            );
+        }
         Ok(())
     }
 
@@ -4385,5 +4398,144 @@ mod compiled_predictor_tests {
             "NativeModel::load must not prewarm checkpoints when metadata/shape checks fail"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn affine_q8_g64_few_cuda_matches_quantized_matmul() -> Result<()> {
+        if !crate::accelerator::cuda_ops_available() {
+            return Ok(());
+        }
+        let make_bf16 = |shape: &[i64], seed: f32, freq: f32, scale: f32| -> Result<MxArray> {
+            let n: i64 = shape.iter().product();
+            let vals: Vec<f32> = (0..n)
+                .map(|i| ((i as f32 + seed) * freq).sin() * scale)
+                .collect();
+            let a = MxArray::from_float32(&vals, shape)?.astype(DType::BFloat16)?;
+            a.eval();
+            Ok(a)
+        };
+
+        // Cover both kernel families (`u4_1warp`: N>=128, K>=512; `u4_1row`: narrow N / short K),
+        // M in {1, 2, 3, 4, 8}, all 3 sidecar dtypes, and both affine & symmetric modes.
+        let shapes = [(64i64, 64i64), (128, 512), (256, 1024)];
+        for &(n, k) in &shapes {
+            let w_dense = make_bf16(&[n, k], 7.0 + n as f32, 0.137, 0.2)?;
+            let mut out_q: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+            let mut out_s: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+            let mut out_b: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+            let ok = unsafe {
+                mlx_sys::mlx_quantize(
+                    w_dense.as_raw_ptr(),
+                    64,
+                    8,
+                    c"affine".as_ptr(),
+                    &mut out_q,
+                    &mut out_s,
+                    &mut out_b,
+                )
+            };
+            assert!(ok, "mlx_quantize affine 8/64 failed");
+            let wq = MxArray::from_handle(out_q, "q8_g64_w")?;
+            let s_bf16 = MxArray::from_handle(out_s, "q8_g64_s")?;
+            let b_bf16 = MxArray::from_handle(out_b, "q8_g64_b")?;
+            wq.eval();
+            s_bf16.eval();
+            b_bf16.eval();
+
+            for &m in &[1i64, 2, 3, 4, 8] {
+                let x = make_bf16(&[1, m, k], 3.0 + m as f32, 0.317, 0.35)?;
+                for &(dtype, symmetric) in &[
+                    (DType::BFloat16, false),
+                    (DType::Float16, false),
+                    (DType::Float32, false),
+                    (DType::BFloat16, true),
+                ] {
+                    let s = if dtype == DType::BFloat16 {
+                        s_bf16.clone()
+                    } else {
+                        let c = s_bf16.astype(dtype)?;
+                        c.eval();
+                        c
+                    };
+                    let b = if symmetric {
+                        None
+                    } else if dtype == DType::BFloat16 {
+                        Some(b_bf16.clone())
+                    } else {
+                        let c = b_bf16.astype(dtype)?;
+                        c.eval();
+                        Some(c)
+                    };
+
+                    // Reference via MLX's `mlx_quantized_matmul`:
+                    // Symmetric XOR-0x80 signed int8 (`(q_u8 - 128) * s`) equals affine
+                    // with `bias = -128 * s`.
+                    let x_in = if dtype == DType::BFloat16 {
+                        x.clone()
+                    } else {
+                        x.astype(dtype)?
+                    };
+                    let ref_bias = if symmetric {
+                        let c = s.mul_scalar(-128.0)?.astype(dtype)?;
+                        c.eval();
+                        c
+                    } else {
+                        b.as_ref().unwrap().clone()
+                    };
+                    let ref_ptr = unsafe {
+                        mlx_sys::mlx_quantized_matmul(
+                            x_in.as_raw_ptr(),
+                            wq.as_raw_ptr(),
+                            s.as_raw_ptr(),
+                            ref_bias.as_raw_ptr(),
+                            true,
+                            64,
+                            8,
+                            c"affine".as_ptr(),
+                        )
+                    };
+                    assert!(!ref_ptr.is_null(), "mlx_quantized_matmul returned null");
+                    let raw_ref =
+                        MxArray::from_handle(ref_ptr, "q8_g64_ref")?.astype(DType::BFloat16)?;
+
+                    let b_ptr = b
+                        .as_ref()
+                        .map_or(std::ptr::null_mut(), |arr| arr.as_raw_ptr());
+                    let got_ptr = unsafe {
+                        mlx_sys::mlx_affine_q8_g64_few_cuda(
+                            x.as_raw_ptr(),
+                            wq.as_raw_ptr(),
+                            s.as_raw_ptr(),
+                            b_ptr,
+                        )
+                    };
+                    assert!(
+                        !got_ptr.is_null(),
+                        "mlx_affine_q8_g64_few_cuda returned null for M={m} N={n} K={k} dtype={dtype:?} sym={symmetric}"
+                    );
+                    let got = MxArray::from_handle(got_ptr, "affine_q8_g64_few_cuda_test")?;
+                    let gv = got.astype(DType::Float32)?.to_float32_vec()?;
+                    let rv = raw_ref.astype(DType::Float32)?.to_float32_vec()?;
+                    assert_eq!(gv.len(), rv.len());
+                    let mut max_diff = 0.0f32;
+                    let mut worst_ref = 0.0f32;
+                    for (&a, &b_ref) in gv.iter().zip(&rv) {
+                        let d = (a - b_ref).abs();
+                        // Allow up to 1 BF16 ULP (~1/128 of magnitude) + tiny reduction noise
+                        let tol = (b_ref.abs() * (1.0 / 64.0)).max(2e-2);
+                        assert!(
+                            d <= tol,
+                            "affine_q8_g64_few_cuda mismatch M={m} N={n} K={k} dtype={dtype:?} sym={symmetric}: got={a} ref={b_ref} diff={d} tol={tol}"
+                        );
+                        if d > max_diff {
+                            max_diff = d;
+                            worst_ref = b_ref;
+                        }
+                    }
+                    let _ = (max_diff, worst_ref);
+                }
+            }
+        }
+        Ok(())
     }
 }
