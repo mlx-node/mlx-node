@@ -974,7 +974,10 @@ impl ChatBackend for Inner {
         let unset_depth = if drafted {
             max_depth
         } else if inline_mtp {
-            1
+            // Updated Dec-7 official Qwen4 inline `blk.40` MTP weights sustain
+            // ~3.0-3.3 tok/step at depth = 3 (+18.5% at 8K, +10.6% at 128K vs
+            // depth = 1 once `blk.40` runs in direct residency with flat draft KV).
+            3
         } else {
             2
         };

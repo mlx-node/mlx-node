@@ -627,7 +627,7 @@ fn open_inline_mtp_inner(path: &std::path::Path) -> Inner {
     super::tests::inner_over(decoder, vision, true)
 }
 
-/// Area 4 + Area 5a: inline MTP defaults `mtp_depth = 1`, grants greedy
+/// Area 4 + Area 5a: inline MTP defaults `mtp_depth = 3`, grants greedy
 /// non-adaptive turns `scheduled_draft_allowance = 7` (for CopyHistory up to 8
 /// verify rows), keeps sampled/adaptive turns at `params.mtp_depth`, batches
 /// `W = 3` heterogeneous lanes bit-for-bit identically to serial `propose_mtp`,
@@ -649,8 +649,8 @@ fn area4_and_area5_inline_mtp_defaults_batched_parity_and_copy_history() {
     };
     let greedy_params = serial.resolve_params(&greedy_cfg);
     assert_eq!(
-        greedy_params.mtp_depth, 1,
-        "inline MTP must default to depth = 1"
+        greedy_params.mtp_depth, 3,
+        "inline MTP must default to depth = 3"
     );
     assert_eq!(
         HybridSchedulerBackend::scheduled_draft_allowance(&serial, &greedy_params),
@@ -663,10 +663,10 @@ fn area4_and_area5_inline_mtp_defaults_batched_parity_and_copy_history() {
         ..Default::default()
     };
     let sampled_params = serial.resolve_params(&sampled_cfg);
-    assert_eq!(sampled_params.mtp_depth, 1);
+    assert_eq!(sampled_params.mtp_depth, 3);
     assert_eq!(
         HybridSchedulerBackend::scheduled_draft_allowance(&serial, &sampled_params),
-        1,
+        3,
         "sampled inline MTP must keep draft allowance equal to mtp_depth"
     );
 

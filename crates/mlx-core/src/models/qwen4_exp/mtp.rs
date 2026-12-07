@@ -809,6 +809,30 @@ impl Inner {
                     keep_probabilities.push(probabilities.item_at_float32(token as usize)?);
                 }
                 draft_ids.push(token as i32);
+                // Greedy non-adaptive inline MTP CopyHistory extension:
+                // after step 0 predicts `draft1`, if `[hist[-5..], anchor]` +
+                // `draft1` matches a live ring span, extend `[anchor, draft1]`
+                // up to 4/6/8 verify rows (capped by `VERIFY_LANE_MAX_TOTAL_ROWS
+                // / wave_lanes`) and skip redundant neural draft steps 1..depth.
+                if i == 0
+                    && inline_mtp
+                    && greedy
+                    && !confidence
+                    && !params.mtp_adaptive_depth
+                    && cap > 1
+                {
+                    let lane_row_cap = super::decoder::DRAFT_VERIFY_ROWS
+                        .min(super::decoder::VERIFY_LANE_MAX_TOTAL_ROWS / wave_lanes.max(1));
+                    let max_extra = (cap - 1).min(lane_row_cap.saturating_sub(2));
+                    if max_extra > 0 {
+                        let extra = owner.copy_history.extend_from_mtp(anchor, token, max_extra);
+                        if !extra.is_empty() {
+                            owner.last_copy_extra = extra.len();
+                            draft_ids.extend(extra);
+                            break;
+                        }
+                    }
+                }
                 if !last_step {
                     hidden = next;
                     tokens = vec![token];
@@ -822,29 +846,6 @@ impl Inner {
                 owner.cache = saved_cache;
             }
             return Err(error);
-        }
-
-        // Greedy non-adaptive inline MTP-1 CopyHistory extension:
-        // extend `[anchor, draft1]` up to 4/6/8 verify rows on a verified
-        // 6-gram + draft1 match, capped by `VERIFY_LANE_MAX_TOTAL_ROWS / wave_lanes`.
-        if inline_mtp
-            && greedy
-            && !confidence
-            && !params.mtp_adaptive_depth
-            && draft_ids.len() == 1
-            && cap > 1
-        {
-            let lane_row_cap = super::decoder::DRAFT_VERIFY_ROWS
-                .min(super::decoder::VERIFY_LANE_MAX_TOTAL_ROWS / wave_lanes.max(1));
-            let max_extra = (cap - 1).min(lane_row_cap.saturating_sub(2));
-            if max_extra > 0 {
-                let extra =
-                    owner
-                        .copy_history
-                        .extend_from_mtp(anchor, draft_ids[0] as u32, max_extra);
-                owner.last_copy_extra = extra.len();
-                draft_ids.extend(extra);
-            }
         }
 
         Ok(DsparkProposal {
