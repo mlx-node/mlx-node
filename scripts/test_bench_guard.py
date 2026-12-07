@@ -334,6 +334,26 @@ class WatchdogAndDarwinProbeTests(unittest.TestCase):
                         recovered = json.load(fh)
                     self.assertEqual(recovered["status"], "active")
 
+    def test_gpu_lease_reads_large_dirty_metadata_past_4k(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = os.path.join(td, "gpu.lock")
+            stuck_pgid = 62627
+            large_cmd = ["fake-benchmark", "--payload", "a" * 8192]
+            lease = bench_guard.GpuLease(
+                lock_path=lock_path,
+                timeout_sec=0.5,
+                poll_sec=0.01,
+                metadata={"cmd": large_cmd},
+            )
+            lease.acquire()
+            lease.mark_dirty(stuck_pgid)
+            lease.release()
+
+            with mock.patch.object(bench_guard.os, "killpg", return_value=None):
+                with self.assertRaises(bench_guard.LeaseTimeoutError):
+                    with bench_guard.GpuLease(lock_path=lock_path, timeout_sec=0.05, poll_sec=0.01):
+                        pass
+
 
 if __name__ == "__main__":
     unittest.main()

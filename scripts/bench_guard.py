@@ -344,6 +344,18 @@ class GpuLease:
         finally:
             os.close(fd)
 
+    @staticmethod
+    def _write_all(fd: int, raw: bytes) -> None:
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        view = memoryview(raw)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                break
+            written += n
+
     def mark_dirty(self, surviving_pgid: int) -> None:
         """Record a failed group cleanup in the lock metadata before release so
         subsequent callers will wait/fail while `surviving_pgid` remains alive."""
@@ -351,44 +363,52 @@ class GpuLease:
         if fd is None:
             return
         payload = {
+            **self.metadata,
             "status": "cleanup_failed",
             "surviving_pgid": surviving_pgid,
             "pid": os.getpid(),
             "cwd": os.getcwd(),
             "host": socket.gethostname(),
             "dirty_at": time.time(),
-            **self.metadata,
         }
         raw = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
         try:
-            os.ftruncate(fd, 0)
-            os.lseek(fd, 0, os.SEEK_SET)
-            os.write(fd, raw)
+            self._write_all(fd, raw)
         except OSError:
             pass
 
     def _write_holder(self, fd: int) -> None:
         payload = {
+            **self.metadata,
             "status": "active",
             "pid": os.getpid(),
             "cwd": os.getcwd(),
             "host": socket.gethostname(),
             "acquired_at": time.time(),
-            **self.metadata,
         }
         raw = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
         try:
-            os.ftruncate(fd, 0)
-            os.lseek(fd, 0, os.SEEK_SET)
-            os.write(fd, raw)
+            self._write_all(fd, raw)
         except OSError:
             pass
 
     @staticmethod
-    def _read_holder_json(fd: int) -> dict[str, Any] | None:
+    def _read_all_text(fd: int, max_bytes: int = 1024 * 1024) -> str:
+        os.lseek(fd, 0, os.SEEK_SET)
+        chunks: list[bytes] = []
+        total = 0
+        while total < max_bytes:
+            chunk = os.read(fd, min(65536, max_bytes - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace").strip()
+
+    @classmethod
+    def _read_holder_json(cls, fd: int) -> dict[str, Any] | None:
         try:
-            os.lseek(fd, 0, os.SEEK_SET)
-            data = os.read(fd, 4096).decode("utf-8", errors="replace").strip()
+            data = cls._read_all_text(fd)
             if not data:
                 return None
             parsed = json.loads(data)
@@ -396,11 +416,10 @@ class GpuLease:
         except (OSError, ValueError):
             return None
 
-    @staticmethod
-    def _read_holder(fd: int) -> str:
+    @classmethod
+    def _read_holder(cls, fd: int) -> str:
         try:
-            os.lseek(fd, 0, os.SEEK_SET)
-            data = os.read(fd, 4096).decode("utf-8", errors="replace").strip()
+            data = cls._read_all_text(fd)
             return data or "unknown"
         except OSError:
             return "unknown"
