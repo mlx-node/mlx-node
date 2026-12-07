@@ -58,7 +58,7 @@ export default function Landing() {
         </div>
         <Closing />
       </main>
-      <SiteBottom variant="marquee" />
+      <SiteBottom variant="columns" />
       <LivePictures />
       <BentoPlay />
       <RemotePlay />

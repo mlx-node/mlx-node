@@ -1,4 +1,3 @@
-import { FooterMarquee } from '@/components/arc/blocks/footer-marquee/footer-marquee';
 import { SiteFooter, type SiteFooterColumn } from '@/components/arc/blocks/site-footer/site-footer';
 import { ThemeSwitch, type Theme } from '@/components/arc/theme-switch/theme-switch';
 import { CONTRIBUTING, ISSUES, LICENSE, NPM_ORG, RELEASES, REPO } from '@/data/links';
@@ -61,11 +60,6 @@ const LEGAL = [
 
 const GITHUB = { label: 'GitHub', href: REPO, external: true };
 
-/** The marquee footer has no social links, so GitHub leads its Project column. */
-const MARQUEE_COLUMNS = COLUMNS.map((column) =>
-  column.title === 'Project' ? { ...column, links: [GITHUB, ...column.links] } : column,
-);
-
 /** GitHub is the social link beside these, so it is not repeated here or in the Project column. */
 const MINIMAL_LINKS = [
   { label: 'Portato guide', href: '/docs/portato' },
@@ -99,37 +93,12 @@ function applyTheme(next: Theme) {
 }
 
 /**
- * The footer of every page. On / it is Arc's footer-marquee, with the theme switch in its bottom row. Elsewhere it is
- * Arc's site-footer with the theme switch under it, as that block has no slot for a control; both sit in the page's
- * column (style.css), and `wide` gives them the docs column instead.
+ * The footer of every page: Arc's site-footer with the theme switch under it, as that block has no slot for a control.
+ * It sits in the page's column (style.css), and `wide` gives it the docs column instead.
  */
-export default function SiteBottom({
-  variant,
-  wide = false,
-}: {
-  variant: 'marquee' | 'columns' | 'minimal';
-  wide?: boolean;
-}) {
+export default function SiteBottom({ variant, wide = false }: { variant: 'columns' | 'minimal'; wide?: boolean }) {
   const theme = useSyncExternalStore(subscribe, readTheme, serverTheme);
   const switcher = <ThemeSwitch theme={theme} variant="rise" onThemeChange={applyTheme} />;
-  if (variant === 'marquee')
-    return (
-      <IslandIds name="site-bottom">
-        <div className="site-bottom-marquee">
-          <FooterMarquee
-            wordmark={NAME}
-            mark={ICON}
-            tagline={TAGLINE}
-            columns={MARQUEE_COLUMNS}
-            legal={LEGAL}
-            company={NAME}
-            location={null}
-            year={__YEAR__}
-            tools={switcher}
-          />
-        </div>
-      </IslandIds>
-    );
   return (
     <IslandIds name="site-bottom">
       <div className="site-bottom" data-wide={wide || undefined}>

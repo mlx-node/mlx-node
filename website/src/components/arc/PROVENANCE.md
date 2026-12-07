@@ -86,7 +86,6 @@ Do not copy them out of this project. Each file keeps its Arc Pro notice.
 | typewriter-terminal | `typewriter-terminal/typewriter-terminal.tsx`, `typewriter-terminal/typewriter-terminal.module.css` |
 | toc-progress | `toc-progress/toc-progress.tsx`, `toc-progress/toc-progress.module.css` |
 | orbit-logos | `orbit-logos/orbit-logos.tsx`, `orbit-logos/orbit-logos.module.css` |
-| footer-marquee (block) | `blocks/footer-marquee/footer-marquee.tsx`, `blocks/footer-marquee/footer-marquee-data.ts`, `blocks/footer-marquee/footer-marquee.module.css` (fetched 2026-12-07) |
 
 One Pro item also ships a file under `lib/`: `feature-bento` ships `lib/media.ts`, the same file the free registry
 ships (compared by reading with the free `hero-section` item), so the free copy above stays and no Pro file lives
@@ -142,16 +141,6 @@ outside the six Pro folders.
 - `blocks/changelog-feed/changelog-feed.tsx` and `.module.css`: a highlight takes an optional `media?: ReactNode`,
   drawn under its text in a `.highlightMedia` box (`margin-top: 10px; min-width: 0`). `/changelog` puts a highlight's
   What's new demo there. Without `media` the block renders as shipped.
-
-- `blocks/footer-marquee/` (Arc Pro): the footer of `/`. Each change carries a `Local (Fn)` comment; the CSS ones are
-  at the end of the stylesheet, after `---- Local changes, listed in PROVENANCE.md ----`.
-
-  | | Kind | Upstream | Here |
-  | --- | --- | --- | --- |
-  | F1 | TSX + CSS | the brand name has the star before it | new prop `mark?: ReactNode`, drawn in its place (the star when unset) |
-  | F2 | TSX + CSS | four columns of `<h3>` titles beside the brand | `group` on a column, as G1 above (group `<h3>`, column `<h4>`); the brand sits above five columns at every width, three below 880 px and two below 560 px, packed `dense` |
-  | F3 | TSX | the bottom row's actions are the pause button and Back to top | new prop `tools?: ReactNode`, drawn first among the actions (the site's theme switch) |
-  | F4 | TSX | without a script the marquee shows its first frame and dead buttons | the still word is in the HTML too, `data-nojs-only`; the marquee and the actions are `data-js-only` (the layout's `<noscript>` rules show and hide them) |
 
 - `blocks/feature-bento/feature-bento.tsx` (Arc Pro): one new prop, `animateIn?: boolean` (default `true`), so the
   landing's bento can be static HTML with no script. With `false` a cell passes `initial={false}` and no `animate`, so

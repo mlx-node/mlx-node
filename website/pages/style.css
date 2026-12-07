@@ -285,48 +285,15 @@ body {
   }
 }
 
-/* The footer of /: Arc's footer-marquee is a card, so it sits in the page's column with the gutter below it too. */
-.site-bottom-marquee {
-  max-width: 1120px;
-  margin-inline: auto;
-  padding: 0 var(--space-8) var(--space-8);
-}
-@media (max-width: 559px) {
-  .site-bottom-marquee {
-    padding: 0 var(--space-4) var(--space-4);
-  }
-}
-
-/* In the bottom row of the footer of /, the theme switch takes the look of the row's own pills (Back to top). */
-.site-bottom-marquee footer button[aria-label^='Switch to'] {
-  height: 30px;
-  min-height: 30px;
-  padding-inline: 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-pill);
-  background: var(--surface);
-  box-shadow: none;
-  color: var(--text-secondary);
-  font: inherit;
-}
-@media (hover: hover) and (pointer: fine) {
-  .site-bottom-marquee footer button[aria-label^='Switch to']:hover {
-    background: var(--surface-muted);
-    color: var(--foreground);
-  }
-}
-
 /* Footer links are 44 px rows on a touch screen. Inline-flex centers the brand's name on its mark too (the brand link is
    inline in the block). The rows lose their gap; the links in one row keep theirs. */
 @media (pointer: coarse) {
-  .site-bottom footer a,
-  .site-bottom-marquee footer a {
+  .site-bottom footer a {
     display: inline-flex;
     min-height: 44px;
     align-items: center;
   }
-  .site-bottom footer ul,
-  .site-bottom-marquee footer ul {
+  .site-bottom footer ul {
     row-gap: 0;
   }
 }
