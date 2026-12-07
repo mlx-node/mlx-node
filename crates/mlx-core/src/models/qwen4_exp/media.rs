@@ -1032,6 +1032,11 @@ impl Inner {
                 self.vision.record_validated_digest(*digest);
             }
         }
+        let explicit_max_new = args
+            .config
+            .explicit_max_new_tokens()
+            .filter(|&m| m > 0)
+            .map(|m| m as usize);
         let mut expanded_params = args.params.clone();
         expanded_params.max_new_tokens = expanded_params
             .max_new_tokens
@@ -1104,7 +1109,9 @@ impl Inner {
                 audio: &[],
             },
         };
+        self.turn_explicit_max_new_tokens = explicit_max_new;
         let result = crate::engine::paged_turn::run_paged_turn(self, &mut expanded);
+        self.turn_explicit_max_new_tokens = None;
         self.disarm_exclusive_draft_turn();
         self.media_prefill = None;
         result

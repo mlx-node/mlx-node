@@ -465,6 +465,20 @@ impl CacheLimitCoordinator {
             .fold(0u64, u64::saturating_add)
     }
 
+    /// Sum of every live private/host KV pool registered with this coordinator
+    /// excluding `exclude_id` (when `Some`). Used by pool-swap and pool-restore
+    /// headroom checks so a model does not double-count its own pool bytes
+    /// alongside the incoming pool footprint.
+    pub fn registered_pool_bytes_excluding(&self, exclude_id: Option<u64>) -> u64 {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .pools
+            .iter()
+            .filter(|&(&id, _)| Some(id) != exclude_id)
+            .map(|(_, &bytes)| bytes)
+            .fold(0u64, u64::saturating_add)
+    }
+
     /// Register `pool_bytes` only if the live pool sum is still `expected_total`.
     /// `None` means another load reserved in between; the caller should resize.
     pub fn try_register_pool_if_total_eq(
@@ -1563,6 +1577,57 @@ mod tests {
             48 << 20
         );
         drop(global_guard);
+        assert_eq!(coordinator().registered_pool_bytes(), before);
+    }
+
+    #[test]
+    fn registered_pool_bytes_excluding_omits_matching_id() {
+        let local = std::sync::Arc::new(CacheLimitCoordinator::new_for_test());
+        assert_eq!(local.registered_pool_bytes_excluding(None), 0);
+        assert_eq!(local.registered_pool_bytes_excluding(Some(42)), 0);
+
+        let a = local.register_host_pool_local(64 << 20);
+        let b = local.register_host_pool_local(128 << 20);
+        assert_eq!(local.registered_pool_bytes_excluding(None), 192 << 20);
+        assert_eq!(local.registered_pool_bytes_excluding(Some(a.id)), 128 << 20);
+        assert_eq!(local.registered_pool_bytes_excluding(Some(b.id)), 64 << 20);
+        assert_eq!(
+            local.registered_pool_bytes_excluding(Some(a.id + b.id + 999)),
+            192 << 20
+        );
+
+        drop(a);
+        assert_eq!(local.registered_pool_bytes_excluding(None), 128 << 20);
+        assert_eq!(local.registered_pool_bytes_excluding(Some(b.id)), 0);
+        drop(b);
+        assert_eq!(local.registered_pool_bytes_excluding(None), 0);
+
+        let _lock = POOL_LOCK.lock().unwrap();
+        let before = coordinator().registered_pool_bytes();
+        let own = coordinator().register_pool(256 << 20);
+        let sibling = coordinator().register_pool(512 << 20);
+        let own_total = (256 << 20) + mlx_paged_attn::RESTORE_STAGING_BYTES;
+        let sibling_total = (512 << 20) + mlx_paged_attn::RESTORE_STAGING_BYTES;
+        assert_eq!(
+            coordinator()
+                .registered_pool_bytes_excluding(Some(own.id()))
+                .saturating_sub(before),
+            sibling_total
+        );
+        assert_eq!(
+            coordinator()
+                .registered_pool_bytes_excluding(Some(sibling.id()))
+                .saturating_sub(before),
+            own_total
+        );
+        assert_eq!(
+            coordinator()
+                .registered_pool_bytes_excluding(None)
+                .saturating_sub(before),
+            own_total + sibling_total
+        );
+        drop(sibling);
+        drop(own);
         assert_eq!(coordinator().registered_pool_bytes(), before);
     }
 

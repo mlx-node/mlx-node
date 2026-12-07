@@ -118,6 +118,7 @@ fn chat_config(max_new_tokens: i32, enable_mtp: bool) -> ChatConfig {
         cache_owner_id: None,
         cache_root_owner_id: None,
         max_new_tokens: Some(max_new_tokens),
+        max_new_tokens_is_default: None,
         temperature: Some(0.0),
         top_k: None,
         top_p: None,

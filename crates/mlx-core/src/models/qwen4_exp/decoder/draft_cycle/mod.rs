@@ -566,6 +566,7 @@ pub struct DraftStepper<'a> {
     draft: &'a DFlash2Model,
     context: &'a mut DFlash2ContextCache,
     rows: usize,
+    effective_context: usize,
     verified: Option<Verified>,
     /// Optional exclusive-barrier KV reclaimer installed by
     /// `Inner::draft_stepper` when `in_chat_barrier && decoder.paged.is_some()`.
@@ -750,8 +751,10 @@ impl<'a> DraftStepper<'a> {
         }
         decoder.draft_follow(draft, context)?;
         let tree_enabled = !decoder.has_media_rope()
+            && decoder.ssd_kv.is_none()
             && cuda_tree_capable(decoder)
             && tree_cuda::env_flag_default("MLX_QWEN4_TREE", true);
+        let effective_context = decoder.context_window;
         let lookup_enabled = tree_cuda::env_flag_default("MLX_QWEN4_LOOKUP", true);
         let tree_fixed_max_nodes = tree_cuda::env_qwen4_tree_fixed_max_nodes();
         let gpu_tree_enabled = tree_cuda::env_flag_default("MLX_QWEN4_GPU_TREE", false);
@@ -761,6 +764,7 @@ impl<'a> DraftStepper<'a> {
             draft,
             context,
             rows,
+            effective_context,
             verified: None,
             barrier: None,
             exclusive_decode_checkpoint: None,
@@ -791,6 +795,33 @@ impl<'a> DraftStepper<'a> {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn decoder(&self) -> &Decoder {
         self.decoder
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_tree_enabled_for_test(&mut self, enabled: bool) {
+        self.tree_enabled = enabled;
+    }
+
+    /// Returns `true` when multi-node tree verification must stay disabled
+    /// because the turn is backed by `SsdKvPool` (linear verify only) or is
+    /// within one 16-node tree window of `LayerKVPool`'s physical ceiling with
+    /// an active `SsdKvPlan` (so the boundary cycle uses linear verify and
+    /// migrates cleanly to `SsdKvPool`).
+    fn tree_verify_blocked_by_ssd_kv(&self) -> bool {
+        if self.decoder.ssd_kv.is_some() {
+            return true;
+        }
+        if let (Some(barrier), Some(adapter)) = (self.barrier.as_ref(), self.decoder.paged.as_ref())
+            && barrier.ssd_kv_plan.is_some()
+        {
+            let physical_limit = barrier
+                .physical_limit
+                .min(adapter.max_capacity_tokens() as usize);
+            if self.decoder.history.len().saturating_add(16) > physical_limit {
+                return true;
+            }
+        }
+        false
     }
 
     /// The draft's whole block after `anchor`, the token at the history's
@@ -945,7 +976,7 @@ impl DsparkStepper for DraftStepper<'_> {
 
     fn supports_fused_greedy_verify(&self) -> bool {
         self.decoder.supports_lm_head_greedy()
-            && !(self.decoder.paged.is_none() && super::super::cuda_qwen4_fast_enabled())
+            && !(!self.decoder.has_kv_pool() && super::super::cuda_qwen4_fast_enabled())
     }
 
     /// The draft's whole block; the engine gets at most `rows - 1` of it.
@@ -1014,7 +1045,7 @@ impl DsparkStepper for DraftStepper<'_> {
         if let Some(barrier) = self.barrier.as_mut() {
             barrier.ensure_kv_headroom(self.decoder, position.saturating_add(verify_ids.len()))?;
         }
-        let logits = if self.decoder.paged.is_none() && super::super::cuda_qwen4_fast_enabled() {
+        let logits = if !self.decoder.has_kv_pool() && super::super::cuda_qwen4_fast_enabled() {
             let (logits, ticket) = self.decoder.verify_chunk_deferred(verify_ids)?;
             self.verified = Some(Verified::Deferred {
                 position,
@@ -1091,7 +1122,8 @@ impl DsparkStepper for DraftStepper<'_> {
                 let end_len = position + keep;
                 let stride = super::super::Inner::bf16_decode_checkpoint_stride();
                 let mut boundary_capture: Option<(usize, super::super::prefix_state::Cell)> = None;
-                if self.exclusive_decode_checkpoint.is_some()
+                if self.decoder.paged.is_some()
+                    && self.exclusive_decode_checkpoint.is_some()
                     && position / stride < end_len / stride
                     && !end_len.is_multiple_of(stride)
                 {
@@ -1122,13 +1154,17 @@ impl DsparkStepper for DraftStepper<'_> {
                     adapter
                         .rollback_last_tokens((total_written - keep) as u32)
                         .map_err(Error::from_reason)?;
+                } else if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+                    ssd_kv.rollback_to_len(position + keep)?;
                 }
                 self.decoder.restore_state(state);
                 let fused = self.draft.fuse_context(&rows)?;
                 self.context
                     .append(self.draft, &fused, position as i32, &tokens[..keep])?;
                 flush_draft_context(self.context, "qwen4::draft::commit")?;
-                if let Some((cp_seq, cp_slot)) = self.exclusive_decode_checkpoint.as_mut() {
+                if self.decoder.paged.is_some()
+                    && let Some((cp_seq, cp_slot)) = self.exclusive_decode_checkpoint.as_mut()
+                {
                     if let Some((boundary, cell)) = boundary_capture {
                         if cp_slot.as_ref().is_none_or(|(_, prev, _)| boundary > *prev) {
                             **cp_slot = Some((*cp_seq, boundary, cell));
@@ -1153,14 +1189,15 @@ impl DsparkStepper for DraftStepper<'_> {
     }
 
     fn reserve_cycle_lookahead(&mut self, rows: usize) -> Result<bool> {
-        if self.decoder.history.len() + rows > self.decoder.context_window {
+        let target_tokens = self.decoder.history.len().saturating_add(rows);
+        if target_tokens > self.decoder.context_window || target_tokens > self.effective_context {
             return Ok(false);
         }
         if let Some(barrier) = self.barrier.as_mut() {
-            barrier.ensure_kv_headroom(
-                self.decoder,
-                self.decoder.history.len().saturating_add(rows),
-            )?;
+            barrier.ensure_kv_headroom(self.decoder, target_tokens)?;
+        }
+        if let Some(ssd_kv) = self.decoder.ssd_kv.as_ref() {
+            return Ok(target_tokens <= ssd_kv.max_tokens() as usize);
         }
         let Some(adapter) = self.decoder.paged.as_mut() else {
             return Ok(true);
@@ -1199,7 +1236,7 @@ impl DsparkStepper for DraftStepper<'_> {
         if self.forced.is_some() || self.drawn.is_some() {
             return false;
         }
-        self.tree_enabled
+        self.tree_enabled && !self.tree_verify_blocked_by_ssd_kv()
     }
 
     fn supports_sampled_tree_verify(&self) -> bool {
@@ -1207,7 +1244,9 @@ impl DsparkStepper for DraftStepper<'_> {
         if self.forced.is_some() || self.drawn.is_some() {
             return false;
         }
-        self.tree_enabled && crate::models::qwen3_5::verify_tree::sampled::sampled_tree_active()
+        self.tree_enabled
+            && !self.tree_verify_blocked_by_ssd_kv()
+            && crate::models::qwen3_5::verify_tree::sampled::sampled_tree_active()
     }
 
     fn observe_emitted_tokens(&mut self, tokens: &[u32]) {
@@ -1943,6 +1982,9 @@ impl super::super::Inner {
             self.drain_active_taps_to_lane(seq);
         }
         let effective_context = self.effective_context_limit();
+        let physical_limit = self.physical_context_limit();
+        let ssd_kv_plan = self.ssd_kv_plan;
+        let turn_salt = self.pending_turn_salt.get().unwrap_or(0);
         let in_chat_barrier = self.in_chat_barrier;
         let active_seq = self.active_seq;
         let has_paged = self.decoder.paged.is_some();
@@ -1994,6 +2036,7 @@ impl super::super::Inner {
             &mut slot.lookup_acceptance,
             &mut slot.verify_budget,
         )?;
+        stepper.effective_context = effective_context;
         if let Some(seq) = exclusive_cp_seq {
             stepper.exclusive_decode_checkpoint =
                 Some((seq, &mut slot.exclusive_decode_checkpoint));
@@ -2002,13 +2045,24 @@ impl super::super::Inner {
             stepper.barrier = Some(super::super::paged::BarrierKvReclaimer {
                 keep_seq: active_seq.unwrap_or(0),
                 effective_context,
+                physical_limit,
+                ssd_kv_plan,
+                turn_salt,
                 open_turns: &self.open_turns,
                 rows: &mut self.rows,
                 row_last_used: &mut self.row_last_used,
                 mtp: &mut self.mtp,
                 prefix_states: &mut self.prefix_states,
                 disk: &mut self.disk,
+                telemetry: &self.telemetry,
                 evicted_barrier_seqs: &mut self.evicted_barrier_seqs,
+                ssd_kv_owner: &mut self.ssd_kv_owner,
+                paged_restore_pending: &mut self.paged_restore_pending,
+                memory_plan: &self.memory_plan,
+                pool_guard: &self._pool_guard,
+                saved_history: &mut self.saved_history,
+                media_specs: &mut self.media_specs,
+                prefill_runs: &mut self.prefill_runs,
             });
         }
         #[cfg(any(test, feature = "test-hooks"))]

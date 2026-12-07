@@ -90,6 +90,7 @@ mod row_fetch {
     mod tests;
 }
 mod single_pass_ckpt_tests;
+mod ssd_kv_tests;
 mod step5c_mtp_auto_tests;
 mod support;
 mod tests;

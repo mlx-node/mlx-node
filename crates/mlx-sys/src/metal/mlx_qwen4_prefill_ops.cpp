@@ -92,6 +92,7 @@ const std::vector<std::string>& sparse_qsa_kernel_names() {
       "qwen4_sparse_attn_reduce_kv2_g8_d256",
       "qwen4_sparse_attn_q8_simd_kv2_g8_d256",
       "qwen4_sparse_attn_bf16_simd_kv2_g8_d256",
+      "qwen4_sparse_qsa_varpage_v1",
   };
   return names;
 }
@@ -713,7 +714,9 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
       bool is_int8,
       bool is_sparse,
       bool has_gate,
-      float scale)
+      float scale,
+      uint32_t split_base,
+      uint32_t split_rows)
       : UnaryPrimitive(stream),
         base_(base),
         rows_(rows),
@@ -724,7 +727,36 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
         is_int8_(is_int8),
         is_sparse_(is_sparse),
         has_gate_(has_gate),
-        scale_(scale) {}
+        scale_(scale),
+        split_base_(split_base),
+        split_rows_(split_rows) {}
+
+  Qwen4SparseQsaPrefill(
+      Stream stream,
+      uint32_t base,
+      uint32_t rows,
+      uint32_t group,
+      uint32_t page_size,
+      uint32_t ratio,
+      uint32_t topk,
+      bool is_int8,
+      bool is_sparse,
+      bool has_gate,
+      float scale)
+      : Qwen4SparseQsaPrefill(
+            stream,
+            base,
+            rows,
+            group,
+            page_size,
+            ratio,
+            topk,
+            is_int8,
+            is_sparse,
+            has_gate,
+            scale,
+            base,
+            rows) {}
 
   DEFINE_NAME(Qwen4SparseQsaPrefill)
 
@@ -733,7 +765,8 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
     return base_ == o.base_ && rows_ == o.rows_ && group_ == o.group_ &&
         page_size_ == o.page_size_ && ratio_ == o.ratio_ && topk_ == o.topk_ &&
         is_int8_ == o.is_int8_ && is_sparse_ == o.is_sparse_ &&
-        has_gate_ == o.has_gate_ && scale_ == o.scale_;
+        has_gate_ == o.has_gate_ && scale_ == o.scale_ &&
+        split_base_ == o.split_base_ && split_rows_ == o.split_rows_;
   }
 
   std::vector<Shape> output_shapes(const std::vector<array>&) override {
@@ -751,8 +784,8 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
 
     // Input layout:
     //   0: q_staged [2, chunk_stride, 12, 256] bf16
-    //   1: k_pool   [pool_blocks, 2, 32, 256] int8/bf16
-    //   2: v_pool   [pool_blocks, 2, 32, 256] int8/bf16
+    //   1: k_pool   [pool_blocks, 2, page_size, 256] int8/bf16
+    //   2: v_pool   [pool_blocks, 2, page_size, 256] int8/bf16
     //   3: block_table [max_pages] int32
     //   optional: k_scales, v_scales (if is_int8_)
     //   optional: selected, query_ends (if is_sparse_)
@@ -828,10 +861,17 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
     const uint32_t tile_m = tile_rows * group_;
     uint32_t splits = 1u;
     if (use_mpp) {
+      const uint32_t sched_tiles = (split_rows_ + tile_rows - 1u) / tile_rows;
+      const uint32_t sched_total_blocks =
+          (split_base_ + split_rows_ + ratio_ - 1u) / ratio_;
+      const uint32_t sched_block_stride = is_sparse_
+          ? std::min(sched_total_blocks, tile_rows * (topk_ + 1u))
+          : 0u;
       const uint32_t cores = dynamic_gpu_cores();
-      const uint32_t base_tgs = total_tiles * 2u;
+      const uint32_t base_tgs = sched_tiles * 2u;
       const uint32_t target_tgs = 4u * cores;
-      const uint32_t max_entries = block_stride ? block_stride : total_blocks;
+      const uint32_t max_entries =
+          sched_block_stride ? sched_block_stride : sched_total_blocks;
       const uint32_t max_splits_work = std::max(1u, max_entries / 48u);
       const uint32_t desired = (base_tgs >= target_tgs)
           ? 1u
@@ -988,6 +1028,8 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
   bool is_sparse_;
   bool has_gate_;
   float scale_;
+  uint32_t split_base_;
+  uint32_t split_rows_;
 };
 
 // ============================================================================
@@ -2557,12 +2599,14 @@ extern "C" bool mlx_qwen4_sparse_qsa_qkv_prep_store(
         !out_q_staged || !out_k_pool || !out_v_pool || !metal_gpu_ready()) {
       return false;
     }
-    if (base < 0 || page_size != 32 || rope_dims < 0 || rope_dims > 256 ||
-        (rope_dims % 2) != 0) {
+    if (base < 0 || page_size < 4 || (page_size & (page_size - 1)) != 0 ||
+        rope_dims < 0 || rope_dims > 256 || (rope_dims % 2) != 0) {
       return false;
     }
     auto& d = metal::device(Device::gpu);
-    if (!metallib_has_symbol(d, "qwen4_qsa_qkv_prep_and_store")) {
+    if (!metallib_has_symbol(d, "qwen4_qsa_qkv_prep_and_store") ||
+        (page_size != 32 &&
+         !metallib_has_symbol(d, "qwen4_sparse_qsa_varpage_v1"))) {
       return false;
     }
 
@@ -2707,7 +2751,7 @@ extern "C" bool mlx_qwen4_sparse_qsa_qkv_prep_store(
   return false;
 }
 
-extern "C" mlx_array* mlx_qwen4_sparse_qsa_prefill(
+extern "C" mlx_array* mlx_qwen4_sparse_qsa_prefill_with_split_window(
     mlx_array* q_staged_h,
     mlx_array* k_pool_h,
     mlx_array* v_pool_h,
@@ -2721,7 +2765,9 @@ extern "C" mlx_array* mlx_qwen4_sparse_qsa_prefill(
     int32_t rows,
     int32_t page_size,
     int32_t ratio,
-    float scale) {
+    float scale,
+    int32_t split_base,
+    int32_t split_rows) {
 #ifdef MLX_NODE_METAL_ENABLED
   try {
     using namespace mlx::core;
@@ -2730,7 +2776,9 @@ extern "C" mlx_array* mlx_qwen4_sparse_qsa_prefill(
         !metal_gpu_ready()) {
       return nullptr;
     }
-    if (base < 0 || rows < 1 || rows > 65535 || page_size != 32 || ratio != 4) {
+    if (base < 0 || rows < 1 || rows > 65535 || split_base < 0 ||
+        split_rows < 1 || split_rows > 65535 || page_size < 4 ||
+        (page_size & (page_size - 1)) != 0 || ratio != 4) {
       return nullptr;
     }
     const auto& q_staged = *reinterpret_cast<array*>(q_staged_h);
@@ -2751,7 +2799,9 @@ extern "C" mlx_array* mlx_qwen4_sparse_qsa_prefill(
     auto& d = metal::device(Device::gpu);
     const char* simd_probe = sparse_qsa_simd_symbol(group, is_int8);
     if (!metallib_has_symbol(d, "qwen4_sparse_block_lists") ||
-        !metallib_has_symbol(d, simd_probe)) {
+        !metallib_has_symbol(d, simd_probe) ||
+        (page_size != 32 &&
+         !metallib_has_symbol(d, "qwen4_sparse_qsa_varpage_v1"))) {
       return nullptr;
     }
     if ((!is_int8 && k_pool.dtype() != bfloat16) ||
@@ -2828,11 +2878,14 @@ extern "C" mlx_array* mlx_qwen4_sparse_qsa_prefill(
             is_int8,
             is_sparse,
             has_gate,
-            scale),
+            scale,
+            static_cast<uint32_t>(split_base),
+            static_cast<uint32_t>(split_rows)),
         std::move(inputs));
     return reinterpret_cast<mlx_array*>(new array(std::move(out)));
   } catch (const std::exception& e) {
-    std::cerr << "mlx_qwen4_sparse_qsa_prefill: " << e.what() << std::endl;
+    std::cerr << "mlx_qwen4_sparse_qsa_prefill_with_split_window: " << e.what()
+              << std::endl;
   }
 #else
   (void)q_staged_h;
@@ -2849,8 +2902,44 @@ extern "C" mlx_array* mlx_qwen4_sparse_qsa_prefill(
   (void)page_size;
   (void)ratio;
   (void)scale;
+  (void)split_base;
+  (void)split_rows;
 #endif
   return nullptr;
+}
+
+extern "C" mlx_array* mlx_qwen4_sparse_qsa_prefill(
+    mlx_array* q_staged_h,
+    mlx_array* k_pool_h,
+    mlx_array* v_pool_h,
+    mlx_array* k_scales_h,
+    mlx_array* v_scales_h,
+    mlx_array* block_table_h,
+    mlx_array* selected_h,
+    mlx_array* query_ends_h,
+    mlx_array* qg_h,
+    int32_t base,
+    int32_t rows,
+    int32_t page_size,
+    int32_t ratio,
+    float scale) {
+  return mlx_qwen4_sparse_qsa_prefill_with_split_window(
+      q_staged_h,
+      k_pool_h,
+      v_pool_h,
+      k_scales_h,
+      v_scales_h,
+      block_table_h,
+      selected_h,
+      query_ends_h,
+      qg_h,
+      base,
+      rows,
+      page_size,
+      ratio,
+      scale,
+      base,
+      rows);
 }
 
 extern "C" bool mlx_qwen4_sparse_qsa_prefill_supported(
@@ -2912,6 +3001,22 @@ extern "C" bool mlx_qwen4_sparse_qsa_prefill_supported(
 #else
   (void)num_attention_heads;
   (void)is_int8;
+  return false;
+#endif
+}
+
+extern "C" bool mlx_qwen4_sparse_qsa_varpage_supported() {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::qwen4_prefill;
+    return metal_gpu_ready() &&
+        metallib_has_symbol(
+            metal::device(Device::gpu), "qwen4_sparse_qsa_varpage_v1");
+  } catch (const std::exception&) {
+    return false;
+  }
+#else
   return false;
 #endif
 }

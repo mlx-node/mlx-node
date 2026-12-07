@@ -30,6 +30,7 @@ mod prefix_registry;
 pub mod profile;
 mod recency;
 pub mod residency;
+pub mod ssd_kv_planes;
 #[doc(hidden)]
 #[cfg(windows)]
 pub mod win_security;
@@ -61,3 +62,4 @@ pub use layer_kv_pool::set_shrink_fail_at_layer;
 pub use layer_kv_pool::{LayerKVPool, PageLayout, RESTORE_STAGING_BYTES};
 pub use prefix_registry::{PrefixKeys, chain_hashes, chain_hashes_per_block, hash_tokens};
 pub use recency::CacheRecency;
+pub use ssd_kv_planes::SsdKvPlanes;

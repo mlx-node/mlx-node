@@ -91,7 +91,7 @@ impl Decoder {
     pub fn metal_media_tiled_qsa_eligible(&self) -> bool {
         !super::super::cuda_qwen4_fast_enabled()
             && crate::engine::persistence::compiled_forward_backend_available()
-            && self.paged.as_ref().is_some_and(|a| a.block_size() == 32)
+            && (self.paged.as_ref().is_some_and(|a| a.block_size() == 32) || self.ssd_kv.is_some())
             && super::super::memory::metal_tiled_qsa_native_supported(&self.config)
     }
 
@@ -131,6 +131,14 @@ impl Decoder {
                 history_len.saturating_add(window),
                 allow_tiled,
             ));
+        }
+        if let Some(ssd_kv) = &self.ssd_kv {
+            let page = super::super::ssd_kv::SSD_KV_PAGE_TOKENS;
+            let max_rows = (ssd_kv.hot_slots() as usize)
+                .saturating_mul(page)
+                .saturating_sub(history_len % page)
+                .max(1);
+            window = window.min(max_rows);
         }
         window
     }
@@ -199,6 +207,9 @@ impl Decoder {
                 } else {
                     super::super::paged::synchronize_gpu_streams();
                 }
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.discard_pending_gpu_writes();
+                }
                 self.reset();
             }
         } else {
@@ -246,7 +257,7 @@ impl Decoder {
     pub fn group_limit(&self, start: usize, suffix: usize) -> Option<GroupLimit> {
         let slice = self.prefill_slice_size().max(1);
         let windows = suffix / slice + usize::from(suffix % slice >= 256);
-        if windows < 2 || self.verification.is_some() {
+        if windows < 2 || self.verification.is_some() || self.ssd_kv.is_some() {
             return None;
         }
         #[cfg(any(test, feature = "test-hooks"))]
@@ -293,7 +304,7 @@ impl Decoder {
     /// repeated KV reallocation + `concatenate` copies mid-prompt.
     fn pre_reserve_flat_kv_for_prefill(&mut self, prompt_len: usize) -> Result<()> {
         if !super::super::cuda_qwen4_fast_enabled()
-            || self.paged.is_some()
+            || self.has_kv_pool()
             || !self.weights.embedding_is_bf16()
             || prompt_len < 64
         {
@@ -432,6 +443,9 @@ impl Decoder {
                     .eval_pending_pool_writes()
                     .map_err(Error::from_reason)?;
             }
+            if let Some(ssd_kv) = &mut self.ssd_kv {
+                ssd_kv.eval_pending_gpu_writes()?;
+            }
         }
         let started = std::time::Instant::now();
         let group_project = project_logits && tail.is_empty();
@@ -457,6 +471,9 @@ impl Decoder {
                         super::super::paged::drain_paged_writes_before_release(adapter);
                     } else {
                         super::super::paged::synchronize_gpu_streams();
+                    }
+                    if let Some(ssd_kv) = &mut self.ssd_kv {
+                        ssd_kv.discard_pending_gpu_writes();
                     }
                     self.reset();
                 }
@@ -609,6 +626,35 @@ impl Decoder {
             defer_final,
         } = pass;
         if self.config.linear(i) {
+            return Ok(());
+        }
+        if let Some(ssd_kv) = &mut self.ssd_kv {
+            if !std::mem::take(&mut cache.paged_kv_prewritten) {
+                return Err(Error::from_reason(
+                    "Qwen4 SSD KV prefill missed fused write-before-attention",
+                ));
+            }
+            let layers = self.config.num_hidden_layers;
+            if self.verification.is_none()
+                && ((rows > 1 && !async_window)
+                    || (i + 1).is_multiple_of(submit_span)
+                    || i + 1 == layers)
+                && !(defer_final && i + 1 == layers)
+            {
+                if crate::engine::persistence::compiled_forward_backend_available() {
+                    let pending = ssd_kv.pending_gpu_write_arrays();
+                    if !pending.is_empty() {
+                        let refs: Vec<&MxArray> = pending.iter().collect();
+                        MxArray::flush_graph_barrier_with_context(
+                            &refs,
+                            "ssd_kv_async_pool_writes",
+                        )?;
+                    }
+                    ssd_kv.mark_pending_gpu_writes_submitted();
+                } else {
+                    ssd_kv.eval_pending_gpu_writes()?;
+                }
+            }
             return Ok(());
         }
         let Some(adapter) = &mut self.paged else {
@@ -890,6 +936,17 @@ impl Decoder {
                     .map_err(Error::from_reason)?;
             } else {
                 adapter.record_tokens(tokens).map_err(Error::from_reason)?;
+            }
+        } else if let Some(ssd_kv) = &mut self.ssd_kv {
+            if ssd_kv.request_tokens() != self.history {
+                return Err(Error::from_reason(
+                    "Qwen4 SSD KV/recurrent frontier mismatch",
+                ));
+            }
+            if group {
+                ssd_kv.record_tokens(&windows.concat())?;
+            } else {
+                ssd_kv.record_tokens(tokens)?;
             }
         }
         let carry = tokens.len() > 1 && self.verification.is_none();
@@ -1221,6 +1278,11 @@ impl Decoder {
             } else {
                 Vec::new()
             };
+            let ssd_writes = self
+                .ssd_kv
+                .as_ref()
+                .map(super::super::ssd_kv::SsdKvPool::pending_gpu_write_arrays)
+                .unwrap_or_default();
             let mut completed = vec![&logits];
             if capture_mode == ChunkHiddenCapture::ContiguousWindow && project_logits {
                 completed.extend(self.last_chunk_hidden.iter());
@@ -1230,6 +1292,7 @@ impl Decoder {
                 completed.extend(pool_writes.iter());
             }
             completed.extend(self.pending_ckpt_arrays());
+            completed.extend(ssd_writes.iter());
             if let Some(taps) = &self.hidden_taps {
                 completed.extend(taps.last_pass_arrays().iter());
             }
@@ -1238,6 +1301,9 @@ impl Decoder {
                 && let Some(adapter) = self.paged.as_mut()
             {
                 adapter.mark_pending_pool_writes_submitted();
+            }
+            if let Some(ssd_kv) = self.ssd_kv.as_mut() {
+                ssd_kv.mark_pending_gpu_writes_submitted();
             }
         }
         let filled = self.fill_records();
@@ -1314,6 +1380,13 @@ impl Decoder {
                 ));
             }
             adapter.record_tokens(tokens).map_err(Error::from_reason)?;
+        } else if let Some(ssd_kv) = &mut self.ssd_kv {
+            if ssd_kv.request_tokens() != self.history {
+                return Err(Error::from_reason(
+                    "Qwen4 SSD KV/recurrent frontier mismatch",
+                ));
+            }
+            ssd_kv.record_tokens(tokens)?;
         }
         let embedding_key = self.embed_key();
         let token_rows: Vec<usize> = tokens.iter().map(|&t| t as usize).collect();
@@ -1389,6 +1462,15 @@ impl Decoder {
                 "Qwen4 resumable prefill recorded-token mismatch: expected {}, got {}",
                 run.end,
                 adapter.request_tokens().len()
+            )));
+        }
+        if let Some(ssd_kv) = &self.ssd_kv
+            && ssd_kv.request_tokens().len() != run.end
+        {
+            return Err(Error::from_reason(format!(
+                "Qwen4 resumable prefill SSD KV recorded-token mismatch: expected {}, got {}",
+                run.end,
+                ssd_kv.request_tokens().len()
             )));
         }
         let pass_started = std::time::Instant::now();
@@ -1467,6 +1549,9 @@ impl Decoder {
                         adapter
                             .eval_pending_pool_writes()
                             .map_err(Error::from_reason)?;
+                    }
+                    if let Some(ssd_kv) = &mut decoder.ssd_kv {
+                        ssd_kv.eval_pending_gpu_writes()?;
                     }
                     let paused_taps = decoder.pause_taps();
                     let paused_ckpt = decoder.prefill_ckpt.take();
@@ -1560,6 +1645,11 @@ impl Decoder {
             } else {
                 Vec::new()
             };
+            let ssd_writes = decoder
+                .ssd_kv
+                .as_ref()
+                .map(super::super::ssd_kv::SsdKvPool::pending_gpu_write_arrays)
+                .unwrap_or_default();
             let mut completed = vec![&logits];
             if decoder.capture_chunk_hidden == ChunkHiddenCapture::ContiguousWindow
                 && run.project_logits
@@ -1571,6 +1661,7 @@ impl Decoder {
                 completed.extend(pool_writes.iter());
             }
             completed.extend(decoder.pending_ckpt_arrays());
+            completed.extend(ssd_writes.iter());
             if let Some(taps) = &decoder.hidden_taps {
                 completed.extend(taps.last_pass_arrays().iter());
             }
@@ -1579,6 +1670,9 @@ impl Decoder {
                 && let Some(adapter) = decoder.paged.as_mut()
             {
                 adapter.mark_pending_pool_writes_submitted();
+            }
+            if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                ssd_kv.mark_pending_gpu_writes_submitted();
             }
             decoder.history.extend_from_slice(&run.tokens);
             decoder.observe_pass(run.tokens.len(), run.started.elapsed());
@@ -1594,6 +1688,9 @@ impl Decoder {
                 super::super::paged::drain_paged_writes_before_release(adapter);
             } else {
                 super::super::paged::synchronize_gpu_streams();
+            }
+            if let Some(ssd_kv) = &mut self.ssd_kv {
+                ssd_kv.discard_pending_gpu_writes();
             }
             self.reset();
         }

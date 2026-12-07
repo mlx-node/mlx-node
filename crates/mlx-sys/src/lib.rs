@@ -5242,7 +5242,28 @@ unsafe extern "C" {
         scale: f32,
     ) -> *mut mlx_array;
 
+    pub fn mlx_qwen4_sparse_qsa_prefill_with_split_window(
+        q_staged: *mut mlx_array,
+        k_pool: *mut mlx_array,
+        v_pool: *mut mlx_array,
+        k_scales: *mut mlx_array,
+        v_scales: *mut mlx_array,
+        block_table: *mut mlx_array,
+        selected: *mut mlx_array,
+        query_ends: *mut mlx_array,
+        qg: *mut mlx_array,
+        base: i32,
+        rows: i32,
+        page_size: i32,
+        ratio: i32,
+        scale: f32,
+        split_base: i32,
+        split_rows: i32,
+    ) -> *mut mlx_array;
+
     pub fn mlx_qwen4_sparse_qsa_prefill_supported(num_attention_heads: i32, is_int8: bool) -> bool;
+
+    pub fn mlx_qwen4_sparse_qsa_varpage_supported() -> bool;
 
     pub fn mlx_qwen4_prefill_int8_available() -> bool;
 

@@ -421,6 +421,7 @@ pub struct Decoder {
     /// so a stop never fails the pass (or a batched pass's peer rows).
     pub decode_pass: bool,
     pub paged: Option<crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter>,
+    pub ssd_kv: Option<super::ssd_kv::SsdKvPool>,
     paged_chunk_start: usize,
     scope: String,
     /// Block index of an inline GGUF MTP layer while executing inside
@@ -773,6 +774,7 @@ impl Decoder {
             cancelled: None,
             decode_pass: false,
             paged: None,
+            ssd_kv: None,
             paged_chunk_start: 0,
             scope: String::new(),
             inline_mtp_active: None,
@@ -967,6 +969,11 @@ impl Decoder {
             self.caches[layer].conv = Some(conv.deep_copy().unwrap());
         }
     }
+    /// Whether this decoder currently owns an active paged or SSD-backed KV pool.
+    #[inline]
+    pub fn has_kv_pool(&self) -> bool {
+        self.paged.is_some() || self.ssd_kv.is_some()
+    }
     /// The pool layer of full-attention layer `i`.
     fn pool_layer(&self, i: usize) -> u32 {
         (0..i).filter(|&l| !self.config.linear(l)).count() as u32
@@ -992,6 +999,16 @@ impl Decoder {
             }
             return Ok(plane);
         }
+        if let Some(ssd_kv) = &mut self.ssd_kv {
+            let blocks = keys.shape_at(0)? as usize;
+            let plane =
+                ssd_kv.store_index_rows(layer as usize, &keys, cache.index_blocks as u32)?;
+            cache.index_blocks += blocks;
+            if let Some(planes) = &mut self.index_planes {
+                planes.push(plane.clone());
+            }
+            return Ok(plane);
+        }
         cache.append_index_keys(keys).cloned()
     }
     /// The pooled keys of every complete block of layer `i`, `None` before
@@ -1005,6 +1022,14 @@ impl Decoder {
                 .index_rows(self.pool_layer(i), cache.index_blocks as u32)
                 .map(Some)
                 .map_err(Error::from_reason);
+        }
+        if let Some(ssd_kv) = &self.ssd_kv {
+            if cache.index_blocks == 0 {
+                return Ok(None);
+            }
+            return ssd_kv
+                .index_rows_ref(self.pool_layer(i) as usize, cache.index_blocks as u32)
+                .map(Some);
         }
         cache.active_index_keys()
     }
@@ -1923,6 +1948,22 @@ impl Decoder {
         let nh = c.num_attention_heads as i64;
         let kh = c.num_key_value_heads as i64;
         let qg = projections.qg.reshape(&[1, 1, nh, 2 * hd])?;
+        if self.ssd_kv.is_some()
+            && store
+            && self.position_override.is_none()
+            && cache.draft_rows.is_none()
+        {
+            let layer = self.pool_layer(i);
+            return self.ssd_kv_attention_single(
+                x,
+                i,
+                layer,
+                cache,
+                projections,
+                pos,
+                project_output,
+            );
+        }
         if self.paged.is_some()
             && store
             && cache.draft_rows.is_none()
@@ -1938,7 +1979,7 @@ impl Decoder {
         {
             return Ok(out);
         }
-        if self.paged.is_none()
+        if !self.has_kv_pool()
             && cache.draft_rows.is_none()
             && let Some((q, k_buf, v_buf, kv_len)) = self.cuda_flat_qk_rope_store(
                 &qg,
@@ -2121,7 +2162,7 @@ impl Decoder {
                 cache.keys = Some(keys.clone());
                 cache.values = Some(values.clone());
                 (keys, values)
-            } else if self.paged.is_none() {
+            } else if !self.has_kv_pool() {
                 let (keys, values) = cache.append_flat_kv(&k, &v)?;
                 if let (Some(k_buf), Some(v_buf)) = (&cache.keys, &cache.values) {
                     self.submit_state(&[k_buf, v_buf], "qwen4::decoder::kv")?;
@@ -2279,6 +2320,204 @@ impl Decoder {
         }
     }
 
+    /// Solo autoregressive decode attention backed by [`super::ssd_kv::SsdKvPool`].
+    #[allow(clippy::too_many_arguments)]
+    fn ssd_kv_attention_single(
+        &mut self,
+        x: &MxArray,
+        i: usize,
+        layer: u32,
+        cache: &mut LayerCache,
+        projections: &AttentionProjections,
+        pos: usize,
+        project_output: bool,
+    ) -> Result<MxArray> {
+        let c = self.config.clone();
+        let p = format!("layers.{i}.self_attn");
+        let g = format!("blk.{i}");
+        let layer_idx = layer as usize;
+        let page_size = super::ssd_kv::SSD_KV_PAGE_TOKENS;
+        let ratio = c.indexer_compress_ratio;
+
+        let abs_slot = self
+            .ssd_kv
+            .as_mut()
+            .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?
+            .prepare_write_single(layer_idx, pos)?;
+        let slot_mapping = MxArray::from_int32(&[abs_slot], &[1])?;
+        let (p3, media) = self.single_rope_pos(pos);
+        let q = self
+            .metal_qsa_qkv_prep_store_indexed(
+                i,
+                layer,
+                &projections.qg,
+                &projections.k,
+                &projections.v,
+                &slot_mapping,
+                &[p3],
+                media,
+                None,
+            )?
+            .ok_or_else(|| {
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.unpin_layer(layer_idx);
+                }
+                Error::from_reason(
+                    "Qwen4 SSD KV decode: Metal sparse_qsa_qkv_prep_store_indexed unavailable",
+                )
+            })?;
+
+        let ih = c.indexer_n_heads as i64;
+        let id = c.indexer_head_dim as i64;
+        let (iq, ik) = (&projections.iq, &projections.ik);
+        cache.index_tail.push(ik.reshape(&[1, id])?);
+        if cache.index_tail.len() == ratio {
+            self.compress_index_tail_block(i, cache, pos + 1 - ratio, x.dtype()?)?;
+        }
+        let topk = c.indexer_budget / ratio;
+        let nb = cache.index_block_count()?;
+        let selected_blocks = if nb > topk {
+            if let Some(indices) = self.paged_indexer_select_single(i, layer, iq, pos, nb, topk)? {
+                Some(indices)
+            } else if let Some(index_keys) = self.index_blocks(i, cache)? {
+                let iq = iq.reshape(&[ih, id])?;
+                let iq = self.norm(
+                    &iq,
+                    &format!("{p}.indexer.q_layernorm.weight"),
+                    &format!("{g}.indexer.q_norm.weight"),
+                    c.indexer_head_dim,
+                    true,
+                )?;
+                let iq = self.rope(&iq, pos)?.astype(DType::Float32)?;
+                let blocks = index_keys.astype(DType::Float32)?;
+                let scores = iq
+                    .matmul(&blocks.transpose(None)?)?
+                    .clip(Some(0.0), None)?
+                    .sum(Some(&[0]), Some(false))?
+                    .div_scalar((c.indexer_head_dim as f64).sqrt())?
+                    .reshape(&[1, 1, -1])?;
+                let n = nb as i64;
+                let indices = scores
+                    .argpartition(-(topk as i32), Some(-1))?
+                    .slice_axis(2, n - topk as i64, n)?
+                    .reshape(&[-1])?
+                    .astype(DType::Int32)?
+                    .sort(Some(0))?;
+                Some(indices)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let total_blocks = (pos + 1).div_ceil(page_size);
+        let has_cold = self
+            .ssd_kv
+            .as_ref()
+            .is_some_and(|pool| pool.has_cold_blocks(layer_idx));
+        let (bt, kp, vp, ks, vs) = if !has_cold {
+            let ssd_kv = self
+                .ssd_kv
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+            let bt = ssd_kv.build_current_block_table(layer_idx, total_blocks)?;
+            let (kp, vp, ks, vs) = ssd_kv.kv_pool_arrays(layer_idx)?;
+            (bt, kp, vp, ks, vs)
+        } else {
+            let ssd_kv = self
+                .ssd_kv
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+            let needed: Vec<u32> = if let Some(ref sel) = selected_blocks {
+                ssd_kv.eval_with_layer_sync(layer_idx, &[sel])?;
+                let sel_vals = sel.to_int32()?;
+                let mut blocks = Vec::with_capacity(sel_vals.len() + 1);
+                for &b in sel_vals.iter() {
+                    if b >= 0 && (b as usize) < total_blocks {
+                        blocks.push(b as u32);
+                    }
+                }
+                blocks.push((pos / page_size) as u32);
+                blocks
+            } else {
+                ssd_kv.sync_layer_before_cpu_touch(layer_idx)?;
+                (0..total_blocks as u32).collect()
+            };
+            let bt =
+                ssd_kv.ensure_blocks_resident_and_build_table(layer_idx, &needed, total_blocks)?;
+            let (kp, vp, ks, vs) = ssd_kv.fresh_kv_pool_arrays(layer_idx)?;
+            (bt, kp, vp, ks, vs)
+        };
+
+        let r2l = MxArray::from_int32(&[0], &[1])?;
+        let qends = MxArray::from_int32(&[(pos + 1) as i32], &[1])?;
+        let (sel_2d, dense) = match selected_blocks.as_ref() {
+            Some(ids) => {
+                let k = ids.size()? as i64;
+                (
+                    ids.reshape(&[1, k])?.astype(DType::Int32)?,
+                    MxArray::from_int32(&[0], &[1])?,
+                )
+            }
+            None => (
+                MxArray::zeros(&[1, 1], Some(DType::Int32))?,
+                MxArray::from_int32(&[1], &[1])?,
+            ),
+        };
+        let scale = (c.head_dim as f32).powf(-0.5);
+        let out = if let Some(gated) =
+            crate::kernels::qwen4::metal::paged_qsa_attention_gated_batch(
+                &q,
+                &kp,
+                &vp,
+                &ks,
+                &vs,
+                &bt,
+                &r2l,
+                &qends,
+                &sel_2d,
+                &dense,
+                scale,
+                page_size,
+                ratio,
+                &projections.qg,
+                crate::kernels::qwen4::metal::PAGED_QSA_GATE_INTERLEAVED_QG,
+            )? {
+            gated
+        } else if let Some(attn) = crate::kernels::qwen4::metal::paged_qsa_attention_batch(
+            &q, &kp, &vp, &ks, &vs, &bt, &r2l, &qends, &sel_2d, &dense, scale, page_size, ratio,
+        )? {
+            let qg = projections.qg.reshape(&[
+                1,
+                1,
+                c.num_attention_heads as i64,
+                2 * c.head_dim as i64,
+            ])?;
+            math::attention_output(&attn, &qg)?
+        } else {
+            if let Some(ssd_kv) = &mut self.ssd_kv {
+                ssd_kv.unpin_layer(layer_idx);
+            }
+            return Err(Error::from_reason(
+                "Qwen4 SSD KV decode: Metal paged_qsa_attention_batch unavailable",
+            ));
+        };
+        if let Some(ssd_kv) = &mut self.ssd_kv {
+            ssd_kv.record_kv_reader(layer_idx, &out);
+            ssd_kv.unpin_layer(layer_idx);
+        }
+        if project_output {
+            self.linear(
+                &out,
+                &format!("{p}.o_proj.weight"),
+                &format!("{g}.attn_output.weight"),
+            )
+        } else {
+            Ok(out)
+        }
+    }
+
     fn single_rope_pos(&self, pos: usize) -> ([i64; 3], bool) {
         let media = !self.in_mtp() && self.has_media_rope();
         let p3 = if media {
@@ -2351,7 +2590,7 @@ impl Decoder {
         topk: usize,
     ) -> Result<Option<MxArray>> {
         let c = self.config.clone();
-        if self.paged.is_none()
+        if !self.has_kv_pool()
             || super::cuda_qwen4_fast_enabled()
             || !crate::engine::persistence::compiled_forward_backend_available()
             || iq_row.dtype()? != DType::BFloat16
@@ -2361,11 +2600,7 @@ impl Decoder {
         {
             return Ok(None);
         }
-        let (plane, bt) = {
-            let adapter = self
-                .paged
-                .as_ref()
-                .ok_or_else(|| Error::from_reason("Qwen4 paged indexer missing adapter"))?;
+        let (plane, bt) = if let Some(adapter) = self.paged.as_ref() {
             let Ok(plane) = adapter.index_pool_array(layer) else {
                 return Ok(None);
             };
@@ -2378,6 +2613,12 @@ impl Decoder {
                     .borrow_mut()
                     .get_or_build_row(table, page_size, pos + 1)?;
             (plane, bt)
+        } else if let Some(ssd_kv) = self.ssd_kv.as_mut() {
+            let plane = ssd_kv.index_pool_array(layer as usize)?;
+            let bt = ssd_kv.index_block_table().clone();
+            (plane, bt)
+        } else {
+            return Ok(None);
         };
         let (p3, media) = self.single_rope_pos(pos);
         let iq_rot = if let Some(q_prep) =
@@ -2749,7 +2990,7 @@ impl Decoder {
         let base = self.history.len();
         let rows = tokens.len();
         let row = |a: &MxArray, j: usize| a.slice_axis(1, j as i64, j as i64 + 1);
-        if self.paged.is_none() || rows <= 1 || self.position_override.is_some() {
+        if !self.has_kv_pool() || rows <= 1 || self.position_override.is_some() {
             let mut outputs = Vec::with_capacity(rows);
             let res: Result<()> = (|| {
                 for (j, (&token, saved_j)) in tokens.iter().zip(saved.iter_mut()).enumerate() {
@@ -2763,7 +3004,7 @@ impl Decoder {
                         true,
                     )?);
                     self.history.push(token);
-                    if self.paged.is_none() {
+                    if !self.has_kv_pool() {
                         saved_j.keys = cache.keys.clone();
                         saved_j.values = cache.values.clone();
                         saved_j.flat_kv_rows = cache.flat_kv_rows;
@@ -2778,6 +3019,9 @@ impl Decoder {
             self.history.truncate(base);
             res?;
             return MxArray::concatenate_many(outputs.iter().collect(), Some(1));
+        }
+        if self.ssd_kv.is_some() {
+            return self.ssd_kv_verify_qsa_rows(mixed, tokens, i, cache, projections, saved);
         }
         let c = self.config.clone();
         let p = format!("layers.{i}.self_attn");
@@ -3174,6 +3418,370 @@ impl Decoder {
         MxArray::concatenate_many(outputs.iter().collect(), Some(1))
     }
 
+    /// Exclusive DFlash2 linear verify QSA path (`rows > 1`) backed by
+    /// [`super::ssd_kv::SsdKvPool`].
+    #[allow(clippy::too_many_arguments)]
+    fn ssd_kv_verify_qsa_rows(
+        &mut self,
+        mixed: &MxArray,
+        tokens: &[u32],
+        i: usize,
+        cache: &mut LayerCache,
+        projections: &AttentionProjections,
+        saved: &mut [LayerCache],
+    ) -> Result<MxArray> {
+        let base = self.history.len();
+        let rows = tokens.len();
+        let c = self.config.clone();
+        let p = format!("layers.{i}.self_attn");
+        let g = format!("blk.{i}");
+        let hd = c.head_dim as i64;
+        let nh = c.num_attention_heads as i64;
+        let ih = c.indexer_n_heads as i64;
+        let id = c.indexer_head_dim as i64;
+        let dtype = mixed.dtype()?;
+        let layer = self.pool_layer(i);
+        let layer_idx = layer as usize;
+        let page_size = super::ssd_kv::SSD_KV_PAGE_TOKENS;
+        let ratio = c.indexer_compress_ratio;
+
+        let (_write_bt, slot_vec) = self
+            .ssd_kv
+            .as_mut()
+            .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?
+            .prepare_write_blocks(layer_idx, base, rows)?;
+        let slot_mapping = MxArray::from_int32(&slot_vec, &[rows as i64])?;
+        let media = !self.in_mtp() && self.has_media_rope();
+        let pos_3d: Vec<[i64; 3]> = (base..base + rows)
+            .map(|pos| self.single_rope_pos(pos).0)
+            .collect();
+        let q_all = self
+            .metal_qsa_qkv_prep_store_indexed(
+                i,
+                layer,
+                &projections.qg,
+                &projections.k,
+                &projections.v,
+                &slot_mapping,
+                &pos_3d,
+                media,
+                None,
+            )?
+            .ok_or_else(|| {
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.unpin_layer(layer_idx);
+                }
+                Error::from_reason(
+                    "Qwen4 SSD KV verify: Metal sparse_qsa_qkv_prep_store_indexed unavailable",
+                )
+            })?;
+
+        let topk = c.indexer_budget / ratio;
+        let scale = (c.head_dim as f64).powf(-0.5);
+        let mut dense_mode = vec![1i32; rows];
+        let mut query_ends = Vec::with_capacity(rows);
+        let mut per_row_selected: Vec<Option<MxArray>> = (0..rows).map(|_| None).collect();
+        let mut any_sparse = false;
+        let idx_res: Result<()> = (|| {
+            for (j, (&token, saved_j)) in tokens.iter().zip(saved.iter_mut()).enumerate() {
+                self.check_cancelled()?;
+                let pos = base + j;
+                query_ends.push((pos + 1) as i32);
+                let jj = j as i64;
+                let iq = projections.iq.slice_axis(1, jj, jj + 1)?;
+                let ik = projections.ik.slice_axis(1, jj, jj + 1)?;
+                cache.index_tail.push(ik.reshape(&[1, id])?);
+                if cache.index_tail.len() == ratio {
+                    self.compress_index_tail_block(i, cache, pos + 1 - ratio, dtype)?;
+                }
+                let nb = cache.index_block_count()?;
+                if nb > topk {
+                    if let Some(indices) =
+                        self.paged_indexer_select_single(i, layer, &iq, pos, nb, topk)?
+                    {
+                        any_sparse = true;
+                        dense_mode[j] = 0;
+                        per_row_selected[j] = Some(indices.reshape(&[1, topk as i64])?);
+                    } else if let Some(index_keys) = self.index_blocks(i, cache)? {
+                        any_sparse = true;
+                        dense_mode[j] = 0;
+                        let iq = iq.reshape(&[ih, id])?;
+                        let iq = self.norm(
+                            &iq,
+                            &format!("{p}.indexer.q_layernorm.weight"),
+                            &format!("{g}.indexer.q_norm.weight"),
+                            c.indexer_head_dim,
+                            true,
+                        )?;
+                        let iq = self.rope(&iq, pos)?.astype(DType::Float32)?;
+                        let blocks = index_keys.astype(DType::Float32)?;
+                        let scores = iq
+                            .matmul(&blocks.transpose(None)?)?
+                            .clip(Some(0.0), None)?
+                            .sum(Some(&[0]), Some(false))?
+                            .div_scalar((c.indexer_head_dim as f64).sqrt())?
+                            .reshape(&[1, -1])?;
+                        let n = nb as i64;
+                        let indices = scores
+                            .argpartition(-(topk as i32), Some(-1))?
+                            .slice_axis(1, n - topk as i64, n)?
+                            .astype(DType::Int32)?
+                            .sort(Some(1))?;
+                        per_row_selected[j] = Some(indices);
+                    }
+                }
+                self.history.push(token);
+                saved_j.index_tail = cache.index_tail.clone();
+                saved_j.index_keys = cache.index_keys.clone();
+                saved_j.flat_index_blocks = cache.flat_index_blocks;
+                saved_j.index_blocks = cache.index_blocks;
+            }
+            Ok(())
+        })();
+        self.history.truncate(base);
+        idx_res?;
+
+        let r2l = MxArray::zeros(&[rows as i64], Some(DType::Int32))?;
+        let qends = MxArray::from_int32(&query_ends, &[rows as i64])?;
+        let dense = MxArray::from_int32(&dense_mode, &[rows as i64])?;
+        let sel = if any_sparse {
+            let pad = MxArray::full(&[1, topk as i64], napi::Either::A(-1.0), Some(DType::Int32))?;
+            let sel_rows: Vec<MxArray> = per_row_selected
+                .into_iter()
+                .map(|opt| opt.unwrap_or_else(|| pad.clone()))
+                .collect();
+            MxArray::concatenate_many(sel_rows.iter().collect(), Some(0))?
+        } else {
+            MxArray::zeros(&[rows as i64, 1], Some(DType::Int32))?
+        };
+
+        let total_blocks = (base + rows).div_ceil(page_size);
+        let has_cold = self
+            .ssd_kv
+            .as_ref()
+            .is_some_and(|pool| pool.has_cold_blocks(layer_idx));
+        let dispatch_batch = |q_in: &MxArray,
+                              qg_in: &MxArray,
+                              n_rows: usize,
+                              kp: &MxArray,
+                              vp: &MxArray,
+                              ks: &MxArray,
+                              vs: &MxArray,
+                              bt: &MxArray,
+                              r2l_in: &MxArray,
+                              qends_in: &MxArray,
+                              sel_in: &MxArray,
+                              dense_in: &MxArray|
+         -> Result<MxArray> {
+            if let Some(gated) = crate::kernels::qwen4::metal::paged_qsa_attention_gated_batch(
+                q_in,
+                kp,
+                vp,
+                ks,
+                vs,
+                bt,
+                r2l_in,
+                qends_in,
+                sel_in,
+                dense_in,
+                scale as f32,
+                page_size,
+                ratio,
+                qg_in,
+                crate::kernels::qwen4::metal::PAGED_QSA_GATE_INTERLEAVED_QG,
+            )? {
+                return Ok(gated);
+            }
+            if let Some(attn) = crate::kernels::qwen4::metal::paged_qsa_attention_batch(
+                q_in,
+                kp,
+                vp,
+                ks,
+                vs,
+                bt,
+                r2l_in,
+                qends_in,
+                sel_in,
+                dense_in,
+                scale as f32,
+                page_size,
+                ratio,
+            )? {
+                let qg_4d = qg_in.reshape(&[1, n_rows as i64, nh, 2 * hd])?;
+                return math::attention_output(&attn, &qg_4d);
+            }
+            Err(Error::from_reason(
+                "Qwen4 SSD KV verify: Metal paged_qsa_attention_batch unavailable",
+            ))
+        };
+
+        if !has_cold {
+            let (bt, kp, vp, ks, vs) = {
+                let ssd_kv = self
+                    .ssd_kv
+                    .as_mut()
+                    .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+                let bt = ssd_kv.build_current_block_table(layer_idx, total_blocks)?;
+                let (kp, vp, ks, vs) = ssd_kv.kv_pool_arrays(layer_idx)?;
+                (bt, kp, vp, ks, vs)
+            };
+            let gated = dispatch_batch(
+                &q_all,
+                &projections.qg,
+                rows,
+                &kp,
+                &vp,
+                &ks,
+                &vs,
+                &bt,
+                &r2l,
+                &qends,
+                &sel,
+                &dense,
+            )?;
+            if let Some(ssd_kv) = &mut self.ssd_kv {
+                ssd_kv.record_kv_reader(layer_idx, &gated);
+                ssd_kv.unpin_layer(layer_idx);
+            }
+            return Ok(gated);
+        }
+
+        let sel_vals = {
+            let ssd_kv = self
+                .ssd_kv
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+            if any_sparse {
+                ssd_kv.eval_with_layer_sync(layer_idx, &[&sel])?;
+                Some(sel.to_int32()?)
+            } else {
+                ssd_kv.sync_layer_before_cpu_touch(layer_idx)?;
+                None
+            }
+        };
+        let mut seen = vec![false; total_blocks];
+        let mut union_blocks: Vec<u32> = Vec::new();
+        let mut push_unique = |b: usize| {
+            if b < total_blocks && !seen[b] {
+                seen[b] = true;
+                union_blocks.push(b as u32);
+            }
+        };
+        if let Some(ref vals) = sel_vals {
+            for &b in vals.iter() {
+                if b >= 0 {
+                    push_unique(b as usize);
+                }
+            }
+            for (j, &is_dense) in dense_mode.iter().enumerate() {
+                if is_dense != 0 {
+                    let end_b = (base + j + 1).div_ceil(page_size).min(total_blocks);
+                    for b in 0..end_b {
+                        push_unique(b);
+                    }
+                }
+            }
+            for b in (base / page_size)..total_blocks {
+                push_unique(b);
+            }
+        } else {
+            for b in 0..total_blocks {
+                push_unique(b);
+            }
+        }
+
+        let hot_slots = self
+            .ssd_kv
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?
+            .hot_slots() as usize;
+        if union_blocks.len() <= hot_slots {
+            let (bt, kp, vp, ks, vs) = {
+                let ssd_kv = self
+                    .ssd_kv
+                    .as_mut()
+                    .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+                let bt = ssd_kv.ensure_blocks_resident_and_build_table(
+                    layer_idx,
+                    &union_blocks,
+                    total_blocks,
+                )?;
+                let (kp, vp, ks, vs) = ssd_kv.fresh_kv_pool_arrays(layer_idx)?;
+                (bt, kp, vp, ks, vs)
+            };
+            let gated = dispatch_batch(
+                &q_all,
+                &projections.qg,
+                rows,
+                &kp,
+                &vp,
+                &ks,
+                &vs,
+                &bt,
+                &r2l,
+                &qends,
+                &sel,
+                &dense,
+            )?;
+            if let Some(ssd_kv) = &mut self.ssd_kv {
+                ssd_kv.record_kv_reader(layer_idx, &gated);
+                ssd_kv.unpin_layer(layer_idx);
+            }
+            return Ok(gated);
+        }
+
+        // Fallback when the verify batch's union exceeds `hot_slots`: execute row by row
+        // so each row needs at most `topk + 1` hot slots while preserving GPU coherence.
+        let r2l_1 = MxArray::from_int32(&[0], &[1])?;
+        let mut row_outs = Vec::with_capacity(rows);
+        for (j, &is_dense) in dense_mode.iter().enumerate() {
+            let pos = base + j;
+            let row_total_blocks = (pos + 1).div_ceil(page_size);
+            let mut row_needed: Vec<u32> = Vec::new();
+            if is_dense != 0 {
+                row_needed.extend(0..row_total_blocks as u32);
+            } else if let Some(ref vals) = sel_vals {
+                let row_slice = &vals[j * topk..(j + 1) * topk];
+                for &b in row_slice {
+                    if b >= 0 && (b as usize) < row_total_blocks {
+                        row_needed.push(b as u32);
+                    }
+                }
+                row_needed.push((pos / page_size) as u32);
+            }
+            let (bt, kp, vp, ks, vs) = {
+                let ssd_kv = self
+                    .ssd_kv
+                    .as_mut()
+                    .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+                let bt = ssd_kv.ensure_blocks_resident_and_build_table(
+                    layer_idx,
+                    &row_needed,
+                    row_total_blocks,
+                )?;
+                let (kp, vp, ks, vs) = ssd_kv.fresh_kv_pool_arrays(layer_idx)?;
+                (bt, kp, vp, ks, vs)
+            };
+            let jj = j as i64;
+            let q_j = q_all.slice_axis(2, jj, jj + 1)?;
+            let qg_j = projections.qg.slice_axis(1, jj, jj + 1)?;
+            let qends_j = MxArray::from_int32(&[(pos + 1) as i32], &[1])?;
+            let dense_j = MxArray::from_int32(&[is_dense], &[1])?;
+            let sel_j = sel.slice_axis(0, jj, jj + 1)?;
+            let out_j = dispatch_batch(
+                &q_j, &qg_j, 1, &kp, &vp, &ks, &vs, &bt, &r2l_1, &qends_j, &sel_j, &dense_j,
+            )?;
+            if let Some(ssd_kv) = &mut self.ssd_kv {
+                ssd_kv.record_kv_reader(layer_idx, &out_j);
+            }
+            row_outs.push(out_j);
+        }
+        if let Some(ssd_kv) = &mut self.ssd_kv {
+            ssd_kv.unpin_layer(layer_idx);
+        }
+        MxArray::concatenate_many(row_outs.iter().collect(), Some(1))
+    }
+
     /// One decoder layer over the `[1, R, 4H]` verify window. Projections,
     /// mixers, router, experts and output projections read their weights
     /// once for all rows through the row-exact kernels; PLE, GDN and
@@ -3469,6 +4077,9 @@ impl Decoder {
                 if let Some(adapter) = &mut self.paged {
                     adapter.discard_pending_pool_writes();
                 }
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.discard_pending_gpu_writes();
+                }
                 self.reset();
             }
         } else {
@@ -3706,6 +4317,11 @@ impl Decoder {
                         crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval,
                     )
                     .unwrap_or_default();
+                let ssd_writes = self
+                    .ssd_kv
+                    .as_ref()
+                    .map(super::ssd_kv::SsdKvPool::pending_gpu_write_arrays)
+                    .unwrap_or_default();
                 let state_and_taps: Vec<_> = states
                     .iter()
                     .flat_map(DecoderState::arrays)
@@ -3716,6 +4332,7 @@ impl Decoder {
                             .flat_map(|taps| taps.last_pass_arrays().iter()),
                     )
                     .chain(pool_writes.iter())
+                    .chain(ssd_writes.iter())
                     .collect();
                 if !state_and_taps.is_empty() {
                     MxArray::flush_graph_barrier_with_context(
@@ -3725,6 +4342,9 @@ impl Decoder {
                 }
                 if let Some(adapter) = &mut self.paged {
                     adapter.mark_pending_pool_writes_submitted();
+                }
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.mark_pending_gpu_writes_submitted();
                 }
                 return Ok((logits, states));
             }
@@ -3757,6 +4377,9 @@ impl Decoder {
                     .eval_pending_pool_writes()
                     .map_err(Error::from_reason)?;
             }
+            if let Some(ssd_kv) = &mut self.ssd_kv {
+                ssd_kv.eval_pending_gpu_writes()?;
+            }
             MxArray::eval_arrays_with_context(&completed, "qwen4::decoder::verify")?;
             if let (Some(routes), Some(tape)) = (routes, tape) {
                 let layers: Vec<_> = routes.iter().map(|(layer, _)| *layer).collect();
@@ -3781,6 +4404,9 @@ impl Decoder {
             }
             Err(error) => {
                 crate::array::synchronize();
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.discard_pending_gpu_writes();
+                }
                 self.reset();
                 Err(error)
             }
@@ -3821,6 +4447,13 @@ impl Decoder {
             adapter
                 .record_tokens(&[token])
                 .map_err(Error::from_reason)?;
+        } else if let Some(ssd_kv) = &mut self.ssd_kv {
+            if ssd_kv.request_tokens() != self.history {
+                return Err(Error::from_reason(
+                    "Qwen4 SSD KV/recurrent frontier mismatch",
+                ));
+            }
+            ssd_kv.record_tokens(&[token])?;
         }
         self.prefetch_window_rows(&[token], next, embedding.is_none() && embedding_ahead)?;
         self.check_cancelled()?;
@@ -4012,11 +4645,15 @@ impl Decoder {
             if ((i + 1) % submit_span == 0 || last)
                 && !(defer_final && last)
                 && !(cuda_fast && (self.cuda_ar_lazy_logits || (cuda_defer_last && last)))
-                && let Some(adapter) = &mut self.paged
             {
-                adapter
-                    .eval_pending_pool_writes()
-                    .map_err(Error::from_reason)?;
+                if let Some(adapter) = &mut self.paged {
+                    adapter
+                        .eval_pending_pool_writes()
+                        .map_err(Error::from_reason)?;
+                }
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.eval_pending_gpu_writes()?;
+                }
             }
         }
         // Keep reusable buffers bounded once per token instead of 48x/token.
@@ -4065,11 +4702,20 @@ impl Decoder {
                     adapter.mark_pending_pool_writes_submitted();
                 }
             } else {
+                let ssd_writes = self
+                    .ssd_kv
+                    .as_ref()
+                    .map(super::ssd_kv::SsdKvPool::pending_gpu_write_arrays)
+                    .unwrap_or_default();
                 let mut completed = vec![&out];
                 if let Some(taps) = &self.hidden_taps {
                     completed.extend(taps.last_pass_arrays().iter());
                 }
+                completed.extend(ssd_writes.iter());
                 MxArray::eval_arrays_with_context(&completed, "qwen4::decoder::logits")?;
+                if let Some(ssd_kv) = self.ssd_kv.as_mut() {
+                    ssd_kv.mark_pending_gpu_writes_submitted();
+                }
             }
         }
         self.history.push(token);

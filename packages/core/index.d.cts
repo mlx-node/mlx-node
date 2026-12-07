@@ -3468,6 +3468,12 @@ export interface ChatConfig {
    */
   cacheRootOwnerId?: string | undefined;
   maxNewTokens?: number | undefined;
+  /**
+   * Internal provenance flag set by `ChatSession` when `max_new_tokens` was
+   * synthesized from `omittedBudgetIsRestOfWindow` rather than explicitly
+   * requested by the caller.
+   */
+  maxNewTokensIsDefault?: boolean | undefined;
   temperature?: number | undefined;
   topK?: number | undefined;
   topP?: number | undefined;

@@ -335,7 +335,13 @@ impl Decoder {
                         crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval,
                     )
                     .unwrap_or_default();
+                let ssd_writes = self
+                    .ssd_kv
+                    .as_ref()
+                    .map(super::super::ssd_kv::SsdKvPool::pending_gpu_write_arrays)
+                    .unwrap_or_default();
                 flush_list.extend(pool_writes.iter());
+                flush_list.extend(ssd_writes.iter());
                 if !flush_list.is_empty() {
                     MxArray::flush_graph_barrier_with_context(
                         &flush_list,
@@ -344,6 +350,9 @@ impl Decoder {
                 }
                 if let Some(adapter) = &mut self.paged {
                     adapter.mark_pending_pool_writes_submitted();
+                }
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.mark_pending_gpu_writes_submitted();
                 }
                 Ok(())
             })();
@@ -422,6 +431,9 @@ impl Decoder {
                 .eval_pending_pool_writes()
                 .map_err(Error::from_reason)?;
         }
+        if let Some(ssd_kv) = &mut self.ssd_kv {
+            ssd_kv.eval_pending_gpu_writes()?;
+        }
         self.weights.complete_device_readers()?;
         self.note("qwen4::routes::commit");
         let ids = tape.to_uint32()?;
@@ -463,6 +475,10 @@ impl Decoder {
                     Error::from_reason("Qwen4 prefill replay exceeds the page token range")
                 })?)
                 .map_err(Error::from_reason)?;
+        }
+        if let Some(ssd_kv) = &mut self.ssd_kv {
+            ssd_kv.eval_pending_gpu_writes()?;
+            ssd_kv.rollback_to_len(base.history().len())?;
         }
         self.restore_state(base);
         if let Some(local) = ckpt_local {
@@ -671,7 +687,7 @@ impl Decoder {
     }
 
     fn ordinary_token(&mut self, token: u32, head: DecodeHead) -> Result<MxArray> {
-        let embedding_ahead = self.paged.is_some() && !super::super::cuda_qwen4_fast_enabled();
+        let embedding_ahead = self.has_kv_pool() && !super::super::cuda_qwen4_fast_enabled();
         self.decode_token_head(token, &[], None, embedding_ahead, head)
     }
 
@@ -723,7 +739,7 @@ impl Decoder {
             // Direct mode with every layer identity-ready: skip `snapshot()`,
             // route tape concat/readback, 48 HashSet commits, and double KV sync.
             self.device_routes = DeviceRouteMode::DirectIdentity;
-            let pass = self.decode_pass_head(token, &[], None, self.paged.is_some(), head);
+            let pass = self.decode_pass_head(token, &[], None, self.has_kv_pool(), head);
             self.device_routes = DeviceRouteMode::Off;
             self.layer_inputs = None;
             let out = match pass {
@@ -758,7 +774,13 @@ impl Decoder {
                         crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval,
                     )
                     .unwrap_or_default();
+                let ssd_writes = self
+                    .ssd_kv
+                    .as_ref()
+                    .map(super::super::ssd_kv::SsdKvPool::pending_gpu_write_arrays)
+                    .unwrap_or_default();
                 state_and_taps.extend(pool_writes.iter());
+                state_and_taps.extend(ssd_writes.iter());
                 if !state_and_taps.is_empty() {
                     MxArray::flush_graph_barrier_with_context(
                         &state_and_taps,
@@ -767,6 +789,9 @@ impl Decoder {
                 }
                 if let Some(adapter) = &mut self.paged {
                     adapter.mark_pending_pool_writes_submitted();
+                }
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.mark_pending_gpu_writes_submitted();
                 }
                 Ok(())
             })();
@@ -808,7 +833,7 @@ impl Decoder {
         let layers = self.config.num_hidden_layers;
         let top = self.config.num_experts_per_tok;
         self.device_routes = DeviceRouteMode::Tentative(Vec::with_capacity(layers));
-        let tentative = self.decode_pass_head(token, &[], None, self.paged.is_some(), head);
+        let tentative = self.decode_pass_head(token, &[], None, self.has_kv_pool(), head);
         let mut pass = self.check_device_pass(tentative)?;
         let mut rerun = 0;
         let mut first_pass = true;
@@ -960,6 +985,9 @@ impl Decoder {
             adapter
                 .eval_pending_pool_writes()
                 .map_err(Error::from_reason)?;
+        }
+        if let Some(ssd_kv) = &mut self.ssd_kv {
+            ssd_kv.eval_pending_gpu_writes()?;
         }
         self.weights.complete_device_readers()?;
         let ids = tape.to_uint32()?.to_vec();
@@ -1123,6 +1151,9 @@ impl Decoder {
             adapter
                 .eval_pending_pool_writes()
                 .map_err(Error::from_reason)?;
+        }
+        if let Some(ssd_kv) = &mut self.ssd_kv {
+            ssd_kv.eval_pending_gpu_writes()?;
         }
         self.caches[from..].clone_from_slice(&base.caches[from..]);
         self.history.truncate(base.history.len());

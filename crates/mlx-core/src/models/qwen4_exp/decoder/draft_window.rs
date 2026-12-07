@@ -205,6 +205,7 @@ impl Decoder {
         self.check_cancelled()?;
         let embedding = self.embed_tokens(tokens)?;
         let pages = self.paged.take();
+        let ssd = self.ssd_kv.take();
         let old_position = self.position_override.take();
         let inline_mtp = self.weights.inline_mtp_block;
         if let Some(block) = inline_mtp {
@@ -330,6 +331,7 @@ impl Decoder {
         self.scope.clear();
         self.inline_mtp_active = None;
         self.paged = pages;
+        self.ssd_kv = ssd;
         self.position_override = old_position;
         result
     }

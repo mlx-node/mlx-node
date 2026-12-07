@@ -94,6 +94,12 @@ fn fixture_inner() -> Inner {
         disk: None,
         telemetry: Arc::new(mlx_core::models::qwen4_exp::prefix_disk::Telemetry::default()),
         draft: None,
+        ssd_kv_plan: None,
+        ssd_kv_owner: None,
+        paged_restore_pending: false,
+        preserve_warm_paged_on_abort: false,
+        preserve_warm_ssd_on_abort: None,
+        turn_explicit_max_new_tokens: None,
     }
 }
 
@@ -947,6 +953,12 @@ fn make_inner_from_gguf(
         disk: None,
         telemetry: Arc::new(prefix_disk::Telemetry::default()),
         draft: None,
+        ssd_kv_plan: None,
+        ssd_kv_owner: None,
+        paged_restore_pending: false,
+        preserve_warm_paged_on_abort: false,
+        preserve_warm_ssd_on_abort: None,
+        turn_explicit_max_new_tokens: None,
     }
 }
 

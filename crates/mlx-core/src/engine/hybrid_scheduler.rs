@@ -492,6 +492,26 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
     fn planned_turn_window(&self, _speculative: bool) -> Option<u32> {
         None
     }
+    /// Whether this backend can route over-physical-RAM turns to an exclusive
+    /// SSD-backed KV swap pool.
+    fn supports_exclusive_ssd_kv(&self) -> bool {
+        false
+    }
+    /// Whether an exclusive SSD-backed KV pool is currently active (temporarily
+    /// replacing the multi-lane `LayerKVPool`).
+    fn has_active_ssd_kv(&self) -> bool {
+        false
+    }
+    /// Whether a newly tokenized turn must fall back to the exclusive barrier
+    /// lane so it can run on (or migrate to) the SSD-backed KV pool.
+    fn turn_requires_exclusive_ssd_kv(
+        &self,
+        _seq: SeqId,
+        _prompt_tokens: u32,
+        _explicit_max_new: Option<i32>,
+    ) -> bool {
+        false
+    }
     /// The scheduled output budget is the rest of the window: a prompt must
     /// leave room for one new token and the budget is `window - prompt`. The
     /// family publishes the same rule to the host
@@ -4264,6 +4284,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         concurrent_demand: bool,
         cached_queued: Option<&Queued<B::FamilyCommand>>,
     ) -> bool {
+        if self.inner.has_active_ssd_kv() {
+            return true;
+        }
         if Self::chat_config(command).is_some_and(|config| {
             let streaming = Self::chat_is_streaming(command);
             config.enable_mtp == Some(true)
@@ -4631,13 +4654,15 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             );
             return PrepareOutcome::Consumed;
         }
+        let explicit_max_new = config.explicit_max_new_tokens();
         let has_images = messages.iter().any(|message| {
             message
                 .images
                 .as_ref()
                 .is_some_and(|images| !images.is_empty())
         });
-        let keep_fallback = has_images && self.inner.supports_scheduled_cached_media();
+        let cached_media_fallback = has_images && self.inner.supports_scheduled_cached_media();
+        let keep_fallback = cached_media_fallback || self.inner.supports_exclusive_ssd_kv();
         let fallback_config = keep_fallback.then(|| config.clone());
         let owner_state = self.owner_states.entry(owner_id.clone()).or_default();
         self.inner.install_owner_state(seq_id, owner_state);
@@ -4667,6 +4692,28 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             config,
             arrival,
         });
+        if self.inner.turn_requires_exclusive_ssd_kv(
+            seq_id,
+            admitted.tokens.len() as u32,
+            explicit_max_new,
+        ) {
+            self.inner.clear_scheduled_media_spec(seq_id);
+            if newly_assigned {
+                self.owner_sequences.remove(&owner_id);
+                self.owner_states.remove(&owner_id);
+                self.inner.release_scheduled_recurrent_for(seq_id);
+            }
+            if let Some(fallback) = fallback_cmd {
+                return PrepareOutcome::FallbackExclusive(Box::new(
+                    fallback.into_chat_cmd(response, cancelled),
+                ));
+            }
+        }
+        let fallback_cmd = if cached_media_fallback {
+            fallback_cmd
+        } else {
+            None
+        };
         if !admitted.images.is_empty()
             && admitted.audio.is_empty()
             && self.inner.supports_scheduled_cached_media()
@@ -10484,6 +10531,11 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
     pub(crate) fn preemptions(&self) -> u64 {
         let stats = self.scheduler.stats();
         stats.preemptions_recompute + stats.preemptions_ssd
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn chat_requires_barrier_for_test(&self, command: &ChatCmd) -> bool {
+        self.chat_requires_barrier_inner(command, false, None)
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -24741,6 +24793,8 @@ mod dual_lane_session_start_tests {
         installed_paged_states: Vec<(SeqId, DualLaneMockOwnerState)>,
         prefilled_chunks: Vec<Vec<u32>>,
         reset_calls: usize,
+        ssd_kv_threshold: Option<i32>,
+        ssd_kv_explicit_max_new_seen: std::cell::RefCell<Vec<Option<i32>>>,
     }
 
     impl DualLaneMockBackend {
@@ -24758,6 +24812,8 @@ mod dual_lane_session_start_tests {
                 installed_paged_states: Vec::new(),
                 prefilled_chunks: Vec::new(),
                 reset_calls: 0,
+                ssd_kv_threshold: None,
+                ssd_kv_explicit_max_new_seen: std::cell::RefCell::new(Vec::new()),
             }
         }
     }
@@ -24980,6 +25036,21 @@ mod dual_lane_session_start_tests {
         }
         fn step_executor(&mut self) -> Self::StepExecutor<'_> {
             HybridStepExecutor::new(self)
+        }
+        fn supports_exclusive_ssd_kv(&self) -> bool {
+            self.ssd_kv_threshold.is_some()
+        }
+        fn turn_requires_exclusive_ssd_kv(
+            &self,
+            _seq: SeqId,
+            _prompt_tokens: u32,
+            explicit_max_new: Option<i32>,
+        ) -> bool {
+            self.ssd_kv_explicit_max_new_seen
+                .borrow_mut()
+                .push(explicit_max_new);
+            self.ssd_kv_threshold
+                .is_some_and(|threshold| explicit_max_new.is_some_and(|m| m >= threshold))
         }
     }
 
@@ -25369,6 +25440,95 @@ mod dual_lane_session_start_tests {
                 history: vec![1, 2, 3, 4],
                 flat_tag: None,
             })
+        );
+    }
+
+    #[test]
+    fn prepare_chat_forwards_explicit_max_new_tokens_to_ssd_kv_route() {
+        let mut backend = DualLaneMockBackend::new();
+        backend.in_flat_lane = false;
+        backend.ssd_kv_threshold = Some(100_000);
+        let mut state = HybridSchedulerState::new(backend).expect("construct mock scheduler");
+        let arrival = Arrival {
+            at: Instant::now(),
+            mark: state.timeline,
+        };
+
+        // 1. Default-synthesized rest-of-window budget: native must see `None`
+        //    so SSD KV routing does not treat it as an explicit over-RAM request.
+        let (reply1, _rx1) = tokio::sync::oneshot::channel();
+        let outcome1 = state.prepare_chat(
+            ChatCmd::SessionStart {
+                messages: mock_msg("1,2,3"),
+                config: ChatConfig {
+                    cache_owner_id: Some("owner-default".to_string()),
+                    max_new_tokens: Some(262_000),
+                    max_new_tokens_is_default: Some(true),
+                    reuse_cache: Some(true),
+                    ..ChatConfig::default()
+                },
+                reply: reply1,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+            arrival,
+            false,
+        );
+        assert!(
+            !matches!(outcome1, PrepareOutcome::FallbackExclusive(_)),
+            "synthesized default max_new_tokens must not trigger exclusive SSD KV fallback"
+        );
+
+        // 2. Caller-explicit large budget (`max_new_tokens_is_default: None`):
+        //    native must see `Some(120_000)` and fall back to exclusive SSD KV.
+        let (reply2, _rx2) = tokio::sync::oneshot::channel();
+        let outcome2 = state.prepare_chat(
+            ChatCmd::SessionStart {
+                messages: mock_msg("1,2,3"),
+                config: ChatConfig {
+                    cache_owner_id: Some("owner-explicit".to_string()),
+                    max_new_tokens: Some(120_000),
+                    max_new_tokens_is_default: None,
+                    reuse_cache: Some(true),
+                    ..ChatConfig::default()
+                },
+                reply: reply2,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+            arrival,
+            false,
+        );
+        assert!(
+            matches!(outcome2, PrepareOutcome::FallbackExclusive(_)),
+            "explicit max_new_tokens above threshold must fall back to exclusive SSD KV"
+        );
+
+        // 3. Caller-explicit large budget (`max_new_tokens_is_default: Some(false)`):
+        //    also treated as explicit.
+        let (reply3, _rx3) = tokio::sync::oneshot::channel();
+        let outcome3 = state.prepare_chat(
+            ChatCmd::SessionStart {
+                messages: mock_msg("1,2,3"),
+                config: ChatConfig {
+                    cache_owner_id: Some("owner-explicit-false".to_string()),
+                    max_new_tokens: Some(120_000),
+                    max_new_tokens_is_default: Some(false),
+                    reuse_cache: Some(true),
+                    ..ChatConfig::default()
+                },
+                reply: reply3,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+            arrival,
+            false,
+        );
+        assert!(
+            matches!(outcome3, PrepareOutcome::FallbackExclusive(_)),
+            "explicit max_new_tokens with max_new_tokens_is_default=false must fall back to exclusive SSD KV"
+        );
+
+        assert_eq!(
+            *state.inner.ssd_kv_explicit_max_new_seen.borrow(),
+            vec![None, Some(120_000), Some(120_000)]
         );
     }
 }

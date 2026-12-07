@@ -242,11 +242,11 @@ fn every_inkling2_kernel_builds_a_pipeline() {
     );
 }
 
-/// 30 Qwen4 prefill kernels (4 PLE [incl. ckpt] + 7 GDN prefill [incl. WY NAX + 3 ckpt] + 15 sparse QSA/indexer (g12+g8) + 4 dense INT8 NAX)
+/// 31 Qwen4 prefill kernels (4 PLE [incl. ckpt] + 7 GDN prefill [incl. WY NAX + 3 ckpt] + 16 sparse QSA/indexer (g12+g8+varpage) + 4 dense INT8 NAX)
 /// + 43 Qwen4 Tiled64 Q8_0 linear kernels (19 universal + 24 NAX, incl. 4 bm64)
 /// + 26 Qwen4 unified MoE prefill kernels (6 universal + 20 NAX, incl. 10 bm64)
 /// + 108 Qwen4 decode/verify/indexer/QSA(ungated+gated, incl. h4)/LM-head/MoE/HC-prologue kernels (`qwen4_*` prefix).
-const QWEN4_PREFIX_NAMES: i64 = 30 + 43 + 26 + 108;
+const QWEN4_PREFIX_NAMES: i64 = 31 + 43 + 26 + 108;
 /// 2 Apple7+ MPP sparse QSA split kernels (`qwen4_sparse_attn_{q8,bf16}_split_kv2_g12_d256`).
 const QWEN4_MPP_SPARSE_QSA_PIPELINES: i64 = 2;
 /// 82 Apple10+ NAX-only kernels: 2 GDN prefill WY NAX (`qwen4_gdn_prefill_wy_scan_nax`, `qwen4_gdn_prefill_wy_scan_nax_ckpt`), 2 G8 MPP

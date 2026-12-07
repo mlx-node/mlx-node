@@ -9,10 +9,11 @@ use napi_derive::napi;
 
 use crate::array::DType;
 use crate::engine::memory_plan::{
-    KvLayout, LaneShape, LiveMemory, MemoryBound, MemoryFootprint, MemoryPlan, PoolInput,
-    RESIDENT_ALLOWANCE_TOKENS, SPECULATIVE_SCRATCH_TOKENS, StorePlan, StreamedInputs, StreamedPart,
-    allowance_dynamic_bytes, check_max_context, hard_budget_bytes, max_memory_option,
-    plan_streamed_store, resolve_kv_format as resolve_kv_format_shared, table_share_bytes,
+    ContextBounds, KvLayout, LaneShape, LiveMemory, MemoryBound, MemoryFootprint, MemoryPlan,
+    PoolInput, PoolPlan, RESIDENT_ALLOWANCE_TOKENS, SPECULATIVE_SCRATCH_TOKENS, StorePlan,
+    StreamedInputs, StreamedPart, allowance_dynamic_bytes, check_max_context, hard_budget_bytes,
+    max_memory_option, plan_streamed_store, resolve_kv_format as resolve_kv_format_shared,
+    table_share_bytes,
 };
 use crate::transformer::KvFormat;
 
@@ -112,15 +113,193 @@ pub fn serve_context(label: &str, c: &mut Config, max_context: Option<u32>) -> R
 }
 
 /// Splash `ServingRuntime::start` on the AR lane, the default turn.
+#[allow(dead_code)]
 pub(super) fn check_context(
     label: &str,
     plan: &MemoryPlan,
     max_context: Option<u32>,
 ) -> Result<()> {
+    check_context_with_ssd_kv(label, plan, max_context, None)
+}
+
+/// Like [`check_context`], extending resident context bounds when an
+/// [`SsdKvPlan`] is active.
+pub fn check_context_with_ssd_kv(
+    label: &str,
+    plan: &MemoryPlan,
+    max_context: Option<u32>,
+    ssd_kv: Option<SsdKvPlan>,
+) -> Result<()> {
     match plan.pool.as_ref() {
-        Some(pool) => check_max_context(pool.lane.window, plan.bound, max_context)
-            .map_err(|error| Error::from_reason(error.message(label))),
+        Some(pool) => {
+            let bounds = ContextBounds {
+                window: pool.lane.window.window,
+                resident: ssd_kv.map_or(pool.lane.window.resident, |s| {
+                    s.virtual_window_tokens.max(pool.lane.window.resident)
+                }),
+            };
+            check_max_context(bounds, plan.bound, max_context)
+                .map_err(|error| Error::from_reason(error.message(label)))
+        }
         None => Ok(()),
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static SSD_KV_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// RAII guard restoring the thread-local SSD KV override on drop.
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct SsdKvOverrideGuard(Option<bool>);
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for SsdKvOverrideGuard {
+    fn drop(&mut self) {
+        SSD_KV_OVERRIDE.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Temporarily override `MLX_QWEN4_SSD_KV` on the current thread for tests
+/// without mutating process environment variables.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn scoped_ssd_kv_override(enabled: Option<bool>) -> SsdKvOverrideGuard {
+    SsdKvOverrideGuard(SSD_KV_OVERRIDE.with(|cell| cell.replace(enabled)))
+}
+
+fn parse_ssd_kv_env(raw: Option<&str>) -> Option<bool> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        None
+    } else if trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else if trimmed.eq_ignore_ascii_case("1")
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("on")
+    {
+        Some(true)
+    } else {
+        tracing::warn!(
+            "MLX_QWEN4_SSD_KV={trimmed:?} is unrecognized; expected 0/false/off, 1/true/on, or auto"
+        );
+        None
+    }
+}
+
+fn ssd_kv_override() -> Option<bool> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(enabled) = SSD_KV_OVERRIDE.with(std::cell::Cell::get) {
+        return Some(enabled);
+    }
+    let raw = std::env::var("MLX_QWEN4_SSD_KV").ok();
+    parse_ssd_kv_env(raw.as_deref())
+}
+
+/// Planned SSD-backed 4-token-block KV swap pool extending a physical Int8 KV
+/// pool budget up to [`super::ssd_kv::SSD_KV_MAX_CONTEXT_TOKENS`] (256K)
+/// without stealing any RAM from routed experts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SsdKvPlan {
+    pub virtual_window_tokens: u32,
+    pub physical_window_tokens: u32,
+    pub num_layers: usize,
+    pub hot_slots_per_layer: u32,
+    pub index_bytes: u64,
+    pub budget_bytes: u64,
+}
+
+/// Whether `c` and the load's runtime configuration are eligible for SSD-backed
+/// KV streaming (macOS unified-memory Metal with compiled QSA kernels, disk
+/// tier enabled, no native MTP head, Int8 KV, BF16 activations, supported QSA
+/// + indexer head geometry, and not disabled via `MLX_QWEN4_SSD_KV`).
+pub fn ssd_kv_eligible_config(c: &Config, has_mtp: bool, disk: bool, has_metal: bool) -> bool {
+    if ssd_kv_override() == Some(false) {
+        return false;
+    }
+    cfg!(target_os = "macos")
+        && has_metal
+        && !crate::accelerator::cuda_ops_available()
+        && disk
+        && !has_mtp
+        && c.kv_format == KvFormat::Int8
+        && c.activation_bf16
+        && matches!(c.num_attention_heads, 16 | 24)
+        && c.num_key_value_heads == 2
+        && c.head_dim == 256
+        && c.indexer_compress_ratio == 4
+        && c.indexer_n_heads == 4
+        && c.indexer_head_dim == 128
+        && full_attention_layers(c) > 0
+        && crate::engine::persistence::compiled_forward_backend_available()
+        && mlx_paged_attn::ssd_kv_planes::is_supported()
+        && super::memory::metal_tiled_qsa_native_supported(c)
+        && crate::kernels::qwen4::metal::sparse_qsa_varpage_supported()
+}
+
+impl SsdKvPlan {
+    /// Resolve an [`SsdKvPlan`] from an already-sized physical [`PoolPlan`].
+    /// Returns `None` when SSD KV is ineligible, when physical RAM already
+    /// covers the target window, or when the pool budget cannot fit the index
+    /// pages, staging reserve, and minimum hot slots per layer.
+    pub fn resolve(
+        c: &Config,
+        pool_plan: &PoolPlan,
+        has_mtp: bool,
+        disk: bool,
+        max_context: Option<u32>,
+        has_metal: bool,
+    ) -> Option<Self> {
+        if !ssd_kv_eligible_config(c, has_mtp, disk, has_metal) {
+            return None;
+        }
+        let physical_window_tokens = pool_plan.lane.window.maximum();
+        let cap = max_context.unwrap_or_else(|| c.served_context_tokens());
+        let virtual_window_tokens = c
+            .served_context_tokens()
+            .min(cap)
+            .min(super::ssd_kv::SSD_KV_MAX_CONTEXT_TOKENS);
+        if physical_window_tokens >= virtual_window_tokens {
+            return None;
+        }
+        let num_layers = full_attention_layers(c);
+        let budget_bytes =
+            u64::from(pool_plan.max_blocks).saturating_mul(pool_plan.bytes_per_block);
+        let max_logical_blocks =
+            virtual_window_tokens.div_ceil(super::ssd_kv::SSD_KV_PAGE_TOKENS as u32);
+        let num_idx_pages =
+            max_logical_blocks.div_ceil(super::ssd_kv::SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+        let index_bytes = (num_layers as u64)
+            .saturating_mul(u64::from(num_idx_pages))
+            .saturating_mul(super::ssd_kv::SSD_KV_INDEX_PAGE_BYTES as u64);
+        let staging = super::ssd_kv::SSD_KV_WRITE_STAGING_BUDGET_BYTES;
+        let hot_kv_bytes = budget_bytes.checked_sub(index_bytes.saturating_add(staging))?;
+        let bytes_per_slot_all_layers =
+            (num_layers as u64).saturating_mul(super::ssd_kv::SSD_KV_RECORD_BYTES as u64);
+        if bytes_per_slot_all_layers == 0 {
+            return None;
+        }
+        let hot_slots_per_layer =
+            (hot_kv_bytes / bytes_per_slot_all_layers).min(u64::from(u32::MAX)) as u32;
+        let topk =
+            (c.indexer_budget / c.indexer_compress_ratio.max(1)).min(u32::MAX as usize) as u32;
+        let tile_rows: u32 = if c.num_attention_heads == 16 { 4 } else { 8 };
+        let min_tile_slots = tile_rows.saturating_mul(topk.saturating_add(1));
+        let min_hot_slots = super::ssd_kv::SSD_KV_MIN_HOT_SLOTS_PER_LAYER.max(min_tile_slots);
+        if hot_slots_per_layer < min_hot_slots {
+            return None;
+        }
+        Some(Self {
+            virtual_window_tokens,
+            physical_window_tokens,
+            num_layers,
+            hot_slots_per_layer,
+            index_bytes,
+            budget_bytes,
+        })
     }
 }
 
@@ -375,7 +554,7 @@ pub fn plan_store_with_inline_mtp_policy(
     margin: crate::engine::memory_plan::Margin,
 ) -> Result<(StoreDecision, bool)> {
     if !has_mtp || !is_inline_mtp || draft != DraftPrice::default() {
-        let decision = plan_store_with_margin(
+        let decision = plan_store_with_ssd_kv_policy(
             label,
             c,
             base_inventory,
@@ -389,7 +568,7 @@ pub fn plan_store_with_inline_mtp_policy(
         )?;
         return Ok((decision, has_mtp));
     }
-    if let Ok(decision) = plan_store_with_margin(
+    if let Ok(decision) = plan_store_with_ssd_kv_policy(
         label,
         c,
         base_inventory,
@@ -407,7 +586,7 @@ pub fn plan_store_with_inline_mtp_policy(
     tracing::info!(
         "{label}: soft-skipping inline MTP head on tight memory to preserve expert residency and context window"
     );
-    let decision = plan_store_with_margin(
+    let decision = plan_store_with_ssd_kv_policy(
         label,
         c,
         no_mtp_inventory,
@@ -420,6 +599,78 @@ pub fn plan_store_with_inline_mtp_policy(
         margin,
     )?;
     Ok((decision, false))
+}
+
+/// Like [`plan_store_with_margin`], preserving expert residency when SSD-backed
+/// KV streaming can serve an explicit `max_context` up to
+/// [`super::ssd_kv::SSD_KV_MAX_CONTEXT_TOKENS`] (256K):
+/// - If planning at `Some(req)` already achieves `store.whole == true`, keep it
+///   (abundant RAM holds both all experts and all `req` KV tokens in RAM).
+/// - Otherwise, retry at `Some(RESIDENT_ALLOWANCE_TOKENS)` so experts never
+///   lose RAM to an explicit `--max-context <= 256K` that SSD KV will serve.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_store_with_ssd_kv_policy(
+    label: &str,
+    c: &Config,
+    inventory: &LoadInventory,
+    live: LiveMemory,
+    max_memory: Option<u64>,
+    max_context: Option<u32>,
+    has_mtp: bool,
+    disk: bool,
+    draft: DraftPrice,
+    margin: crate::engine::memory_plan::Margin,
+) -> Result<StoreDecision> {
+    let first = plan_store_with_margin(
+        label,
+        c,
+        inventory,
+        live,
+        max_memory,
+        max_context,
+        has_mtp,
+        disk,
+        draft,
+        margin,
+    );
+    let Some(req) = max_context else {
+        return first;
+    };
+    if req <= RESIDENT_ALLOWANCE_TOKENS
+        || req > super::ssd_kv::SSD_KV_MAX_CONTEXT_TOKENS
+        || !ssd_kv_eligible_config(c, has_mtp, disk, crate::accelerator::host_has_metal())
+    {
+        return first;
+    }
+    if let Ok(decision) = first
+        && decision.store.whole
+    {
+        return Ok(decision);
+    }
+    let capped_allowance = RESIDENT_ALLOWANCE_TOKENS.min(c.served_context_tokens());
+    if let Ok(capped) = plan_store_with_margin(
+        label,
+        c,
+        inventory,
+        live,
+        max_memory,
+        Some(capped_allowance),
+        has_mtp,
+        disk,
+        draft,
+        margin,
+    ) {
+        let take_capped = match &first {
+            Err(_) => true,
+            Ok(orig) => {
+                capped.store.whole || capped.store.expert_cap_bytes > orig.store.expert_cap_bytes
+            }
+        };
+        if take_capped {
+            return Ok(capped);
+        }
+    }
+    first
 }
 
 /// Splash `planStreamedMemory` for a target that cannot spill: the KV
@@ -796,7 +1047,7 @@ pub fn estimate(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn estimate_with_margin(
+fn estimate_with_margin_detailed(
     label: &str,
     c: &Config,
     inventory: &LoadInventory,
@@ -807,12 +1058,12 @@ pub fn estimate_with_margin(
     disk: bool,
     draft: DraftPrice,
     margin: crate::engine::memory_plan::Margin,
-) -> Result<Qwen4ExpContextEstimate> {
+) -> Result<(Qwen4ExpContextEstimate, u32)> {
     let live = LiveMemory {
         active_bytes: live.active_bytes.saturating_add(draft.weights),
         ..live
     };
-    let decision = plan_store_with_margin(
+    let decision = plan_store_with_ssd_kv_policy(
         label,
         c,
         inventory,
@@ -847,15 +1098,61 @@ pub fn estimate_with_margin(
         decision.states,
         margin,
     )?;
-    check_context(label, &plan, max_context)?;
     let pool = plan.pool.as_ref().ok_or_else(|| {
         Error::from_reason(format!("{label} memory plan: the load planned no pool"))
     })?;
+    let ssd_kv = SsdKvPlan::resolve(
+        c,
+        pool,
+        has_mtp,
+        disk,
+        max_context,
+        crate::accelerator::host_has_metal(),
+    );
+    check_context_with_ssd_kv(label, &plan, max_context, ssd_kv)?;
+    let physical_window = pool.lane.window.maximum();
+    let effective_window = ssd_kv.map_or(physical_window, |s| s.virtual_window_tokens);
     let cap = max_context.unwrap_or_else(|| c.served_context_tokens());
-    Ok(Qwen4ExpContextEstimate {
-        window_tokens: pool.lane.window.maximum().min(cap),
-        bound: pool.lane.window.bound().to_string(),
-    })
+    let bound = if effective_window < pool.lane.window.window {
+        "memory"
+    } else {
+        "model"
+    };
+    Ok((
+        Qwen4ExpContextEstimate {
+            window_tokens: effective_window.min(cap),
+            bound: bound.to_string(),
+        },
+        physical_window,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_with_margin(
+    label: &str,
+    c: &Config,
+    inventory: &LoadInventory,
+    live: LiveMemory,
+    max_memory: Option<u64>,
+    max_context: Option<u32>,
+    has_mtp: bool,
+    disk: bool,
+    draft: DraftPrice,
+    margin: crate::engine::memory_plan::Margin,
+) -> Result<Qwen4ExpContextEstimate> {
+    estimate_with_margin_detailed(
+        label,
+        c,
+        inventory,
+        live,
+        max_memory,
+        max_context,
+        has_mtp,
+        disk,
+        draft,
+        margin,
+    )
+    .map(|(est, _)| est)
 }
 
 /// Like [`estimate_with_margin`], but when `draft_is_auto` is true and the
@@ -953,7 +1250,7 @@ pub fn plan_store_with_draft_policy(
                 active_bytes: live.active_bytes.saturating_add(draft.weights),
                 ..live
             };
-            plan_store_with_margin(
+            plan_store_with_ssd_kv_policy(
                 label,
                 c,
                 inventory,
@@ -971,7 +1268,7 @@ pub fn plan_store_with_draft_policy(
                 tracing::warn!(
                     "{label} load skipping auto-discovered DFlash2 draft: {err}; retrying target-only"
                 );
-                let decision = plan_store_with_margin(
+                let decision = plan_store_with_ssd_kv_policy(
                     label,
                     c,
                     inventory,
@@ -987,7 +1284,7 @@ pub fn plan_store_with_draft_policy(
             }
         }
     }
-    let decision = plan_store_with_margin(
+    let decision = plan_store_with_ssd_kv_policy(
         label,
         c,
         inventory,
@@ -1385,7 +1682,7 @@ pub fn check_auto_draft_residency(
     margin: crate::engine::memory_plan::Margin,
     host: Option<&super::memory::HostMemory>,
 ) -> std::result::Result<(), String> {
-    let base_decision = plan_store_with_margin(
+    let base_decision = plan_store_with_ssd_kv_policy(
         label,
         c,
         base_inventory,
@@ -1402,7 +1699,7 @@ pub fn check_auto_draft_residency(
         active_bytes: live.active_bytes.saturating_add(cand_price.weights),
         ..live
     };
-    let cand_decision = plan_store_with_margin(
+    let cand_decision = plan_store_with_ssd_kv_policy(
         label,
         c,
         cand_inventory,
@@ -1594,8 +1891,8 @@ pub fn estimate_context_window_with_live(
     } else {
         resolve_target_only_mtp()?
     };
-    let (base_est, draft, has_draft, effective_has_mtp, effective_inventory) =
-        match estimate_with_margin(
+    let ((base_est, base_physical_w), draft, has_draft, effective_has_mtp, effective_inventory) =
+        match estimate_with_margin_detailed(
             LABEL,
             &config,
             effective_inventory,
@@ -1620,7 +1917,7 @@ pub fn estimate_context_window_with_live(
                 );
                 let (fallback_mtp, fallback_inv) = resolve_target_only_mtp()?;
                 (
-                    estimate_with_margin(
+                    estimate_with_margin_detailed(
                         LABEL,
                         &config,
                         fallback_inv,
@@ -1647,7 +1944,7 @@ pub fn estimate_context_window_with_live(
                 weights: draft.weights.saturating_add(q4_bytes),
                 ..draft
             };
-            if let Ok(q4_est) = estimate_with_margin(
+            if let Ok((q4_est, q4_physical_w)) = estimate_with_margin_detailed(
                 LABEL,
                 &config,
                 effective_inventory,
@@ -1658,7 +1955,7 @@ pub fn estimate_context_window_with_live(
                 disk,
                 with_q4,
                 margin,
-            ) && q4_draft_head_preserves_window(base_est.window_tokens, q4_est.window_tokens)
+            ) && q4_draft_head_preserves_window(base_physical_w, q4_physical_w)
             {
                 return Ok(q4_est);
             }

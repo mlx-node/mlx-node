@@ -2729,6 +2729,12 @@ fn inner_over(mut decoder: decoder::Decoder, vision: media::Vision, has_mtp: boo
         disk: None,
         telemetry: Arc::new(prefix_disk::Telemetry::default()),
         draft: None,
+        ssd_kv_plan: None,
+        ssd_kv_owner: None,
+        paged_restore_pending: false,
+        preserve_warm_paged_on_abort: false,
+        preserve_warm_ssd_on_abort: None,
+        turn_explicit_max_new_tokens: None,
     }
 }
 
