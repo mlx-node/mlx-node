@@ -81,13 +81,12 @@ A new conversation starts in Ask. Moving up a mode asks you to confirm. The mode
 Your laptop can use the engine of a bigger Mac, or its whole Portato. Both Macs must be on the same network, or reachable by address.
 
 1. On the Mac that shares, open **Settings › Remote**. Under **Sharing mode**, pick **Inference only** or **Full control**.
-2. Under **Pair a new device**, pick the access for the new Mac and click **Generate pairing code**. The PIN, the verification code and a pairing code show for 2 minutes.
-3. On your other Mac, open **Settings › Remote** and pair in one of these ways:
-   - **Found on your network:** click **Pair** beside the Mac under **Discovered on LAN**. Its address is filled in. Type the PIN and the verification code.
-   - **Pairing code:** click **Pair manually** and paste the pairing code. The code holds the address, the access and the PIN, so send it to your other Mac only in a private way, for example with AirDrop.
-   - **Address and PIN**, for example over Tailscale: click **Pair manually**, pick **Host and PIN**, and type the host's address, its port (8443 unless you changed it), the PIN and the verification code.
-4. For a Mac found on your network or an address and PIN, set **Requested access** to the access you picked in step 2. A Full control request with an Inference only PIN fails. Click **Pair**.
-5. Click the host pill in the title bar. Pick **Engine** to use the paired Mac's engine, or **Control** to use its whole Portato. Pick **This Mac** to go back.
+2. On your other Mac, open **Settings › Remote** and click **Pair** beside the Mac under **Nearby Macs**. For a Mac that is not listed, for example over Tailscale, click **Pair with an address**, type its address and port (8443 unless you changed it), and click **Send request**.
+3. On the Mac that shares, a dialog asks to pair, on any page. With Full control sharing, pick the access for the new Mac: **Full control** or **Inference only**. Click **Approve**. The dialog shows a PIN and a verification code for 2 minutes.
+4. On your other Mac, type the PIN and the verification code. Pairing starts when both are complete. If the verification code does not match the one on the Mac that shares, do not pair.
+5. Pick **Use its engine** to run models on the paired Mac, or **Control** and the Mac's name to use its whole Portato (Full control only), and click **Connect**. Later, click the host pill in the title bar and pick **Engine**, **Control**, or **This Mac** to go back.
+
+To pair without a request, for example when the other Mac cannot reach this one first: on the Mac that shares, click **Show a PIN instead** under **Pair a Mac**, then **Copy pairing code**. On your other Mac, click **Pair with an address**, then **Paste a pairing code**, paste it and click **Pair**. The pairing code holds the address, the access and the PIN, so send it to your other Mac only in a private way, for example with AirDrop.
 
 macOS asks once to let Portato find devices on your local network (Local Network permission). In a Remote control session the host's Remote settings and Gmail sign-in can be changed only on the host.
 
