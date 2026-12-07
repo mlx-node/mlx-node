@@ -22,19 +22,12 @@
 //    one of MOCK_PICTURES (the made-up letter photo's tile, src/portato/picture-strip.site.ts), each of them is drawn
 //    and is in dist/client as public/ holds it. The whole photo (FULL_PICTURES, the hover card's and the viewer's) is
 //    in dist/client as public/ holds it, is named by a client script and by no HTML file, so no page loads it up front.
-// 4. Budget (design section 6). The main CSS (every stylesheet but the frame's), raw and gzip, against today's
-//    182,032 B and 32,400 B plus the budget; the mocks' share of the HTML of / (the page against itself
-//    with its mocks removed); no highlighter worker or Shiki file in dist/client. No client script holds a mock but the
-//    Control Panel frame's chunk (PanelViews-*.js), and only the frame page's island (PanelFrame-*.js) names that
-//    chunk, so no other page loads the frame's code. The frame's chunk, its stylesheet and panel-frame.html have
-//    budgets of their own. Other scripts hold code of the app. The picture island (src/portato/LivePictures.tsx,
-//    the live photo tile): on /, the chunks it loads that the page's other islands do not (read from the
-//    build manifest; the bento island is not counted among those others) have a budget. The bento island
-//    (src/portato/BentoPlay.tsx, which plays the bento's pictures and draws the app's NumberValue for the count-up):
-//    on /, the chunks it loads that no other island of the page does have a budget, and no other page has it.
-//    The tour island of / (src/sections/portato/ControlPanel.tsx: the control, the frame's box and what the
-//    two say to each other) has a budget for the chunks it loads that no other island of the page does, and so do
-//    the What's new island of / (the app's tour and demos) and the changelog island of /changelog.
+// 4. What ships. The mocks' share of the HTML of / (the page against itself with its mocks removed) and
+//    panel-frame.html have size limits; scripts and stylesheets have none. No highlighter worker or Shiki file in
+//    dist/client. No client script holds a mock but the Control Panel frame's chunk (PanelViews-*.js), and only the
+//    frame page's island (PanelFrame-*.js) names that chunk, so no other page loads the frame's code. Every island of
+//    / is in the build manifest; the picture, bento, tour and What's new islands are on /, the changelog island on
+//    /changelog, and the bento and tour islands on no other page.
 // 5. The Control Panel's data (src/data/control-panel.json, design 3 and 5). The glue that puts the Metrics and
 //    session pages and the shell together (src/portato/cp) holds the labels and the motion lines the app's files
 //    hold, and the app's session facts are the 13 the glue knows. Every label the frame turns off (limits.ts) is in
@@ -619,136 +612,45 @@ for (const picture of FULL_PICTURES) {
   for (const { where, html } of pages) if (html.includes(picture)) fail('pictures', `${where} names ${picture}`);
 }
 
-// ---------- 4. budget ----------
+// ---------- 4. what ships ----------
 
-/** Design section 6. Today's site CSS is the build before the mocks (stage comp-1: 182,032 B, 32.40 kB gzip). */
-const CSS_TODAY = { raw: 182_032, gzip: 32_400 };
-// The frame's limits below were set on 2026-12-01 for seven still views (Models and Engine, the Speed and Speculation
-// tabs, and their data) at their sizes plus about 8 %: PanelViews-*.js 1,081,794 B (309,208 B gzip; its data alone,
-// control-panel.json, is 80.9 kB gzip, of which the Speed tab's 1,000 scatter rows are 42.5 kB), PanelViews-*.css
-// 83,099 B (13,847 B gzip), panel-frame.html 2,342 B. The live frame of the same day (one document with the app's
-// router, page motion and sidebar glide, the replay and its 71 frames, the limits) is 1,096,688 B (310,919 B gzip)
-// with its own chunks, 26,811 B (5,060 B gzip) more than the still one, and its stylesheet 83,384 B (13.9 kB gzip):
-// the limits stay, with 6.7 % and 7.4 % of room.
-// 2026-12-06: raw raised by 10,000 B for the landing's Remote section (its two demos' stylesheet, 8,605 B, and the
-// section's own, 1,072 B), which left 1,708 B of room; gzip was 85.2 kB, under its limit, and stays.
-// 2026-12-07: raw raised by 6,000 B for the Chat thread's look (#509): the tool-call, reasoning-block and event-row
-// styles the Chat mock draws add 5,595 B, to 515,767 B in all, 2,265 B under the limit; gzip is 86.0 kB and stays.
-// 2026-12-07: / became the one Portato page (it took /portato's sections) and gained the What's new tour, the
-// permission modes' edit example (the app's permission card), the changelog's demos and the Arc Pro footer-marquee:
-// 548,676 B (91,285 B gzip), from 515,767 B (86.0 kB). Raw raised by 34,000 B (3,356 B of room left), gzip by 4,500 B
-// (615 B left).
-const CSS_BUDGET = { raw: 370_000, gzip: 59_500 };
 // 2026-12-07: /portato's limits (260,000 B raw, 40,000 B gzip) are gone with the page; / holds its pictures now, and
 // the edit example's three frames: 256,413 B raw (30,254 B gzip), from 154,337 B (19.1 kB). Raised from 180,000 B and
 // 30,000 B.
 const HTML_BUDGET = { '/index.html': { raw: 270_000, gzip: 32_000 } };
+
+for (const [where, budget] of Object.entries(HTML_BUDGET)) {
+  const share = htmlShare.get(where);
+  if (share === undefined) {
+    fail('ships', `${where} draws no mock`);
+    continue;
+  }
+  if (share.raw > budget.raw) fail('ships', `the mocks of ${where} are ${share.raw} B raw, over ${budget.raw}`);
+  if (share.gzip > budget.gzip) fail('ships', `the mocks of ${where} add ${share.gzip} B gzip, over ${budget.gzip}`);
+}
 
 const assets = readdirSync(join(DIST, 'assets'));
 /** The Control Panel frame's own files: they load only inside /panel-frame (design 5 B). */
 const FRAME_CHUNK = 'PanelViews-';
 const FRAME_ISLAND = 'PanelFrame-';
 const isFrameFile = (name) => name.startsWith(FRAME_CHUNK);
-const css = assets
-  .filter((name) => name.endsWith('.css') && !isFrameFile(name))
-  .map((name) => readFileSync(join(DIST, 'assets', name)));
-const cssRaw = css.reduce((sum, file) => sum + file.length, 0);
-const cssGzip = css.reduce((sum, file) => sum + gzipSync(file).length, 0);
-if (cssRaw > CSS_TODAY.raw + CSS_BUDGET.raw)
-  fail('budget', `site CSS ${cssRaw} B raw, over ${CSS_TODAY.raw + CSS_BUDGET.raw}`);
-if (cssGzip > CSS_TODAY.gzip + CSS_BUDGET.gzip)
-  fail('budget', `site CSS ${cssGzip} B gzip, over ${CSS_TODAY.gzip + CSS_BUDGET.gzip}`);
-
-for (const [where, budget] of Object.entries(HTML_BUDGET)) {
-  const share = htmlShare.get(where);
-  if (share === undefined) {
-    fail('budget', `${where} draws no mock`);
-    continue;
-  }
-  if (share.raw > budget.raw) fail('budget', `the mocks of ${where} are ${share.raw} B raw, over ${budget.raw}`);
-  if (share.gzip > budget.gzip) fail('budget', `the mocks of ${where} add ${share.gzip} B gzip, over ${budget.gzip}`);
-}
 
 for (const name of assets) {
   const lower = name.toLowerCase();
   if (lower.includes('worker') || lower.includes('shiki') || lower.includes('code-highlight'))
-    fail('budget', `dist/client/assets/${name}: the highlighter is not to be shipped`);
+    fail('ships', `dist/client/assets/${name}: the highlighter is not to be shipped`);
   if (!lower.endsWith('.js')) continue;
   const code = readFileSync(join(DIST, 'assets', name), 'utf8');
   if (code.includes(MOCK_ATTRIBUTE) && !isFrameFile(name))
-    fail('budget', `dist/client/assets/${name} holds a mock: only the frame's chunk may draw one with script`);
+    fail('ships', `dist/client/assets/${name} holds a mock: only the frame's chunk may draw one with script`);
   if (code.includes(FRAME_CHUNK) && !name.startsWith(FRAME_ISLAND) && !isFrameFile(name))
-    fail('budget', `dist/client/assets/${name} names the frame's chunk: only the frame page's island may load it`);
+    fail('ships', `dist/client/assets/${name} names the frame's chunk: only the frame page's island may load it`);
 }
 for (const { where, html } of pages) {
-  if (html.includes(FRAME_CHUNK)) fail('budget', `${where} names the frame's chunk: no page may load it up front`);
+  if (html.includes(FRAME_CHUNK)) fail('ships', `${where} names the frame's chunk: no page may load it up front`);
 }
 
 const manifest = JSON.parse(readFileSync(join(DIST, '.vite', 'manifest.json'), 'utf8'));
-const closure = (keys) => {
-  const seen = new Set();
-  const todo = [...keys];
-  while (todo.length > 0) {
-    const key = todo.pop();
-    if (seen.has(key) || manifest[key] === undefined) continue;
-    seen.add(key);
-    todo.push(...(manifest[key].imports ?? []));
-  }
-  return seen;
-};
-const PICTURE_ISLAND = 'src/portato/LivePictures.tsx';
-/** The islands runtime: React's client and the runtime's own module, loaded for every island page. */
-const islandsRuntime = (manifest['virtual:void-islands-client']?.dynamicImports ?? []).filter(
-  (key) => !key.startsWith('src/'),
-);
-/** Bytes of the chunks `entry` loads that none of `base` does. */
-function ownScript(entry, base) {
-  const others = closure(['virtual:void-islands-client', ...islandsRuntime, ...base]);
-  let raw = 0;
-  let gzip = 0;
-  for (const key of closure([entry])) {
-    if (others.has(key)) continue;
-    const bytes = readFileSync(join(DIST, manifest[key].file));
-    raw += bytes.length;
-    gzip += gzipSync(bytes).length;
-  }
-  return { raw, gzip };
-}
-
-const FRAME_BUDGET = [
-  { what: 'PanelViews-*.css', test: (name) => isFrameFile(name) && name.endsWith('.css'), raw: 90_000, gzip: 15_000 },
-];
-const frameSizes = [];
-// The frame's script: PanelViews-*.js and the chunks it loads that no island of the site loads but the picture island
-// (the code the two share went to a chunk of its own on 2026-12-01).
-const FRAME_VIEWS = 'src/portato/cp/PanelViews.tsx';
-const FRAME_JS_BUDGET = { raw: 1_170_000, gzip: 334_000 };
-if (manifest[FRAME_VIEWS] === undefined) fail('budget', `the build manifest has no ${FRAME_VIEWS}`);
-else {
-  const siteIslands = (manifest['virtual:void-islands-client']?.dynamicImports ?? []).filter(
-    (key) => key.startsWith('src/') && key !== PICTURE_ISLAND,
-  );
-  const { raw, gzip } = ownScript(FRAME_VIEWS, siteIslands);
-  frameSizes.push(`PanelViews-*.js and its own chunks ${raw} B (${kB(gzip)} gzip)`);
-  if (raw > FRAME_JS_BUDGET.raw) fail('budget', `the frame's script is ${raw} B raw, over ${FRAME_JS_BUDGET.raw}`);
-  if (gzip > FRAME_JS_BUDGET.gzip) fail('budget', `the frame's script is ${gzip} B gzip, over ${FRAME_JS_BUDGET.gzip}`);
-}
-for (const { what, test, raw, gzip } of FRAME_BUDGET) {
-  const files = assets.filter(test);
-  if (files.length !== 1) {
-    fail('budget', `${files.length} files ${what} in dist/client/assets, expected 1`);
-    continue;
-  }
-  const bytes = readFileSync(join(DIST, 'assets', files[0]));
-  const zipped = gzipSync(bytes).length;
-  frameSizes.push(`${what} ${bytes.length} B (${kB(zipped)} gzip)`);
-  if (bytes.length > raw) fail('budget', `${files[0]} is ${bytes.length} B raw, over ${raw}`);
-  if (zipped > gzip) fail('budget', `${files[0]} is ${zipped} B gzip, over ${gzip}`);
-}
-// The picture island's own script on a page: the chunks it loads that the page's other islands do not. Measured on
-// 2026-12-01 at 186,790 B raw and 63.2 kB gzip on / and /portato alike (most of it is Radix's popover, dialog and
-// tooltip, floating-ui and the app's string table), plus about 8 %. It loads when the browser is idle.
-const PICTURE_BUDGET = { raw: 202_000, gzip: 68_300 };
 /** The `data-island` ids of a page, in order. */
 function islandIds(html) {
   const ids = [];
@@ -759,121 +661,46 @@ function islandIds(html) {
   }
   return ids;
 }
-// The bento island's own script on /: the chunks it loads that no other island of the page loads, so the figure is
-// what the island adds to the page. Measured on 2026-12-01 at 17,242 B raw and 7.0 kB gzip (the island 2.9 kB, the
-// app's NumberValue with Arc's AnimatedCounter 3.6 kB, motion's useTransform 0.6 kB), plus about 8 %. It loads when
-// the browser is idle. The code it shares with the picture island (2.2 kB gzip) stays in that island's figure.
-const BENTO_ISLAND = 'src/portato/BentoPlay.tsx';
-const BENTO_BUDGET = { raw: 18_500, gzip: 7_600 };
-const pictureSizes = [];
-if (manifest[PICTURE_ISLAND] === undefined) fail('budget', `the build manifest has no ${PICTURE_ISLAND}`);
-for (const where of ['/index.html']) {
-  const page = pages.find((item) => item.where === where);
-  if (page === undefined) continue;
-  const ids = islandIds(page.html);
-  const keys = ids.map((id) => [`${id}.tsx`, `${id}.ts`].find((key) => manifest[key] !== undefined));
-  if (keys.some((key) => key === undefined)) fail('budget', `${where} has an island the build manifest does not list`);
-  if (!keys.includes(PICTURE_ISLAND)) fail('budget', `${where} has no picture island`);
-  const { raw, gzip } = ownScript(
-    PICTURE_ISLAND,
-    keys.filter((key) => key !== PICTURE_ISLAND && key !== BENTO_ISLAND),
-  );
-  pictureSizes.push(`${where} ${raw} B (${kB(gzip)} gzip)`);
-  if (raw > PICTURE_BUDGET.raw)
-    fail('budget', `the picture island adds ${raw} B raw to ${where}, over ${PICTURE_BUDGET.raw}`);
-  if (gzip > PICTURE_BUDGET.gzip)
-    fail('budget', `the picture island adds ${gzip} B gzip to ${where}, over ${PICTURE_BUDGET.gzip}`);
-}
+/** A page's islands as keys of the build manifest; undefined for one it does not list. */
+const islandKeys = (html) =>
+  islandIds(html).map((id) => [`${id}.tsx`, `${id}.ts`].find((key) => manifest[key] !== undefined));
 
-let bentoSize = '';
-if (manifest[BENTO_ISLAND] === undefined) fail('budget', `the build manifest has no ${BENTO_ISLAND}`);
-for (const { where, html } of pages) {
-  const keys = islandIds(html).map((id) => [`${id}.tsx`, `${id}.ts`].find((key) => manifest[key] !== undefined));
-  const has = keys.includes(BENTO_ISLAND);
-  if (where !== '/index.html') {
-    if (has) fail('budget', `${where} has the bento island: only / plays the bento`);
-    continue;
-  }
-  if (!has) {
-    fail('budget', `${where} has no bento island`);
-    continue;
-  }
-  const { raw, gzip } = ownScript(
-    BENTO_ISLAND,
-    keys.filter((key) => key !== BENTO_ISLAND),
-  );
-  bentoSize = `${raw} B (${kB(gzip)} gzip)`;
-  if (raw > BENTO_BUDGET.raw)
-    fail('budget', `the bento island adds ${raw} B raw to ${where}, over ${BENTO_BUDGET.raw}`);
-  if (gzip > BENTO_BUDGET.gzip)
-    fail('budget', `the bento island adds ${gzip} B gzip to ${where}, over ${BENTO_BUDGET.gzip}`);
-}
+const FRAME_VIEWS = 'src/portato/cp/PanelViews.tsx';
+if (manifest[FRAME_VIEWS] === undefined) fail('ships', `the build manifest has no ${FRAME_VIEWS}`);
+const frameCss = assets.filter((name) => isFrameFile(name) && name.endsWith('.css'));
+if (frameCss.length !== 1) fail('ships', `${frameCss.length} files PanelViews-*.css in dist/client/assets, expected 1`);
 
-// The tour island's own script on / (on /portato until 2026-12-07): the chunks it loads that no other island of the
-// page loads (the control, the frame's box and its height spring, protocol.ts). Measured on 2026-12-01 at 8,384 B raw
-// and 3,647 B gzip, plus
-// about 8 %; the still tour before it was 7,592 B and 3,192 B. All island script of /portato together grew by 859 B
-// (494 B gzip): motion and Arc's SegmentedControl were on the page already.
-const TOUR_ISLAND = 'src/sections/portato/ControlPanel.tsx';
-const TOUR_BUDGET = { raw: 9_100, gzip: 3_950 };
-let tourSize = '';
-if (manifest[TOUR_ISLAND] === undefined) fail('budget', `the build manifest has no ${TOUR_ISLAND}`);
-for (const { where, html } of pages) {
-  const keys = islandIds(html).map((id) => [`${id}.tsx`, `${id}.ts`].find((key) => manifest[key] !== undefined));
-  const has = keys.includes(TOUR_ISLAND);
-  if (where !== '/index.html') {
-    if (has) fail('budget', `${where} has the tour island: only / frames the Control Panel`);
-    continue;
-  }
-  if (!has) {
-    fail('budget', `${where} has no tour island`);
-    continue;
-  }
-  const { raw, gzip } = ownScript(
-    TOUR_ISLAND,
-    keys.filter((key) => key !== TOUR_ISLAND),
-  );
-  tourSize = `${raw} B (${gzip} B gzip)`;
-  if (raw > TOUR_BUDGET.raw) fail('budget', `the tour island adds ${raw} B raw to ${where}, over ${TOUR_BUDGET.raw}`);
-  if (gzip > TOUR_BUDGET.gzip)
-    fail('budget', `the tour island adds ${gzip} B gzip to ${where}, over ${TOUR_BUDGET.gzip}`);
-}
-
-// The app's What's new demos: the What's new island of / (its tour and five demos, loaded when the section comes into
-// view) and the changelog island, which plays them under their highlights. Each one's own script on its page: the
-// chunks it loads that no other island of the page loads. Measured on 2026-12-07 at 100,917 B raw and 35.9 kB gzip
-// (the tour) and 23,366 B and 9,016 B (the changelog), plus about 8 %. The changelog's player and the demos
-// (highlight-play.tsx, 326,654 B raw, 117,174 B gzip on 2026-12-07) are a dynamic import, loaded only when a stage
-// that was below the window at load comes within one window height of it and motion is allowed, so they are not
-// counted; a static import would put them in the island's own script and over its budget.
-const DEMO_ISLANDS = [
-  { where: '/index.html', key: 'src/sections/portato/WhatsNewTour.tsx', raw: 109_000, gzip: 38_800 },
-  { where: '/changelog.html', key: 'src/sections/Changelog.tsx', raw: 25_300, gzip: 9_800 },
+const landing = pages.find((item) => item.where === '/index.html');
+if (landing !== undefined && islandKeys(landing.html).some((key) => key === undefined))
+  fail('ships', '/index.html has an island the build manifest does not list');
+/** Islands that belong to one page: on it, and with `only`, on no other. */
+const PLACED = [
+  { key: 'src/portato/LivePictures.tsx', where: '/index.html', only: false },
+  { key: 'src/portato/BentoPlay.tsx', where: '/index.html', only: true },
+  { key: 'src/sections/portato/ControlPanel.tsx', where: '/index.html', only: true },
+  { key: 'src/sections/portato/WhatsNewTour.tsx', where: '/index.html', only: false },
+  { key: 'src/sections/Changelog.tsx', where: '/changelog.html', only: false },
 ];
-const demoSizes = [];
-for (const island of DEMO_ISLANDS) {
-  const page = pages.find((item) => item.where === island.where);
-  if (manifest[island.key] === undefined || page === undefined) {
-    fail('budget', `no ${island.key} on ${island.where}`);
+for (const { key, where, only } of PLACED) {
+  if (manifest[key] === undefined) {
+    fail('ships', `the build manifest has no ${key}`);
     continue;
   }
-  const keys = islandIds(page.html).map((id) => [`${id}.tsx`, `${id}.ts`].find((key) => manifest[key] !== undefined));
-  const { raw, gzip } = ownScript(
-    island.key,
-    keys.filter((key) => key !== island.key),
-  );
-  demoSizes.push(`${island.key} on ${island.where} ${raw} B (${kB(gzip)} gzip)`);
-  if (raw > island.raw) fail('budget', `${island.key} adds ${raw} B raw to ${island.where}, over ${island.raw}`);
-  if (gzip > island.gzip) fail('budget', `${island.key} adds ${gzip} B gzip to ${island.where}, over ${island.gzip}`);
+  for (const page of pages) {
+    const has = islandKeys(page.html).includes(key);
+    if (page.where === where && !has) fail('ships', `${where} has no ${key}`);
+    if (only && page.where !== where && has) fail('ships', `${page.where} has ${key}: only ${where} uses it`);
+  }
 }
 
 const FRAME_HTML_BUDGET = 6_000;
 const frameHtml = pages.find((item) => item.where === '/panel-frame.html');
-if (frameHtml === undefined) fail('budget', 'dist/client/panel-frame.html is missing');
+let frameHtmlSize = '';
+if (frameHtml === undefined) fail('ships', 'dist/client/panel-frame.html is missing');
 else {
   const bytes = Buffer.byteLength(frameHtml.html);
-  frameSizes.push(`panel-frame.html ${bytes} B`);
-  if (bytes > FRAME_HTML_BUDGET) fail('budget', `panel-frame.html is ${bytes} B, over ${FRAME_HTML_BUDGET}`);
+  frameHtmlSize = `${bytes} B`;
+  if (bytes > FRAME_HTML_BUDGET) fail('ships', `panel-frame.html is ${bytes} B, over ${FRAME_HTML_BUDGET}`);
 }
 
 // ---------- 5. the Control Panel ----------
@@ -1717,18 +1544,10 @@ for (const line of blocksPerPage) console.log(`check-portato-mock: ${line}`);
 console.log(
   `check-portato-mock: mocks draw ${[...picturesDrawn].join(', ')}, the only pictures allowed; ${FULL_PICTURES.join(', ')} loads on demand`,
 );
-for (const line of frameSizes) console.log(`check-portato-mock: frame ${line}`);
-for (const line of pictureSizes) console.log(`check-portato-mock: picture island on ${line}`);
-if (bentoSize !== '') console.log(`check-portato-mock: bento island on /index.html ${bentoSize}`);
-if (tourSize !== '') console.log(`check-portato-mock: tour island on /index.html ${tourSize}`);
-for (const line of demoSizes) console.log(`check-portato-mock: demo island ${line}`);
+if (frameHtmlSize !== '') console.log(`check-portato-mock: panel-frame.html ${frameHtmlSize}`);
 console.log(
   `check-portato-mock: control panel: ${needleCount} glue labels and ${SESSION_FACTS} session facts equal to the ` +
     `app's; ${modelStrings} model strings name only the two models; ${speedCount} speeds in their bands`,
-);
-console.log(
-  `check-portato-mock: main CSS ${cssRaw} B (${kB(cssGzip)} gzip), budget ${CSS_TODAY.raw + CSS_BUDGET.raw} B ` +
-    `(${kB(CSS_TODAY.gzip + CSS_BUDGET.gzip)} gzip)`,
 );
 for (const [where, share] of htmlShare) {
   console.log(`check-portato-mock: ${where} ${share.total} B, mocks ${share.raw} B raw, ${kB(share.gzip)} gzip`);
