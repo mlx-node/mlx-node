@@ -5,16 +5,18 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
-use crate::engine::checkpoint_source::{native_import_plans, open_gguf_main};
-use crate::models::quant_dispatch::{KQuantLayout, parse_mode_str};
-use crate::models::quantized_linear::{QuantizedLinear, try_build_kquant_quantized_linear_tiled};
-use crate::utils::gguf::{GgufFile, NativeGgufFamily};
-use crate::utils::gguf_import::{ImportProbe, RawTensors, ReadConfig, RepackBackend};
-use crate::utils::gguf_planes::{
+use mlx_core::engine::checkpoint_source::{native_import_plans, open_gguf_main};
+use mlx_core::models::quant_dispatch::{KQuantLayout, parse_mode_str};
+use mlx_core::models::quantized_linear::{
+    QuantizedLinear, try_build_kquant_quantized_linear_tiled,
+};
+use mlx_core::utils::gguf::{GgufFile, NativeGgufFamily};
+use mlx_core::utils::gguf_import::{ImportProbe, RawTensors, ReadConfig, RepackBackend};
+use mlx_core::utils::gguf_planes::{
     Kernel, PlanesDevice, PlanesPlan, PlanesTensor, Role, plan_planes, prepare_planes,
 };
-use crate::utils::gguf_read::PageCacheMode;
-use crate::utils::gguf_source::GgufSourceSet;
+use mlx_core::utils::gguf_read::PageCacheMode;
+use mlx_core::utils::gguf_source::GgufSourceSet;
 
 const FFN: u32 = 17408;
 const MIXER: u32 = 6144;
@@ -36,7 +38,7 @@ fn import_real(probe: &ImportProbe) -> Result<(RawTensors, BTreeSet<String>)> {
     let (_, plan, _) = native_import_plans(NativeGgufFamily::Qwen35, (path, &main.header), None)?;
     let set = GgufSourceSet::open(&[(path, header.clone(), identity)], None)?;
     let handle = &set.main[0];
-    let raw = crate::utils::gguf_import::read_gguf_tensors_with(
+    let raw = mlx_core::utils::gguf_import::read_gguf_tensors_with(
         &handle.file,
         handle,
         &plan,
@@ -235,7 +237,7 @@ fn real_calls(raw: &RawTensors, header: &GgufFile, plan: &PlanesPlan) -> Result<
 
 fn swiglu_halves(y: &MxArray, axis: i32) -> Result<MxArray> {
     let gu = y.split_sections(&[i64::from(FFN)], axis)?;
-    crate::nn::Activations::swiglu_compiled(&gu[0], &gu[1])
+    mlx_core::nn::Activations::swiglu_compiled(&gu[0], &gu[1])
 }
 
 fn tiled(ql: &QuantizedLinear, x3: &MxArray, lanes: i64) -> Result<MxArray> {
@@ -286,7 +288,7 @@ fn build(c: &RealCall, arm: Arm, lanes: i64, inp: &LaneInputs) -> Result<MxArray
             RealWeights::Merged { pair, .. } => {
                 swiglu_halves(&tiled(&pair.0, &inp.x5_3, lanes)?, 2)
             }
-            RealWeights::Pair { gate, up, .. } => crate::nn::Activations::swiglu_compiled(
+            RealWeights::Pair { gate, up, .. } => mlx_core::nn::Activations::swiglu_compiled(
                 &tiled(gate, &inp.x5_3, lanes)?,
                 &tiled(up, &inp.x5_3, lanes)?,
             ),
@@ -540,7 +542,7 @@ fn attach_real(calls: &mut [RealCall]) -> Result<()> {
 /// The product's wave form of one call on `lanes` lanes: one planes call
 /// over the lanes' stacked rows (3 lanes: 32 rows with a zero block).
 fn wave_planes(c: &RealCall, lanes: i64, inp: &LaneInputs) -> Result<MxArray> {
-    use crate::models::quantized_linear::{MLPVariant, WaveRows};
+    use mlx_core::models::quantized_linear::{MLPVariant, WaveRows};
     let w = WaveRows::of_lanes(lanes);
     let none = || {
         err(format!(

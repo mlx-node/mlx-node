@@ -1,3 +1,4 @@
+#![cfg(target_os = "macos")]
 //! INT8 queries over INT8 pages (Splash `q8q`) by the position rule: the
 //! tile's and the decode kernels' bits on fixed inputs, the INT8-query tile
 //! against an fp64 reference over its own query codes and against the
@@ -7,10 +8,10 @@ use mlx_paged_attn::PagedAttentionConfig;
 use mlx_paged_attn::metal::MetalDtype;
 use mlx_paged_attn::prefill_plan::Pass;
 
-use super::paged_int8_tests::{adapter_for, quantize, shaped_rows};
-use super::paged_kv_cache_adapter::{PagedKVCacheAdapter, PagedRaggedRow};
-use crate::array::{DType, MxArray};
-use crate::transformer::Activations;
+use mlx_core::array::{DType, MxArray};
+use mlx_core::transformer::Activations;
+use mlx_core::transformer::paged_int8_tests::{adapter_for, quantize, shaped_rows};
+use mlx_core::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, PagedRaggedRow};
 
 /// An INT8 pool's stored rows as the store writes them (Splash
 /// `splash_store_kv_row`): codes `[token][kv head][dim]`, one scale per
@@ -241,7 +242,7 @@ const GOLDEN: &[u64] = &[
 #[test]
 fn bf16_query_tile_keeps_its_bits() {
     const TEST: &str = "bf16_query_tile_keeps_its_bits";
-    if crate::test_support::paged_prefill_unsupported(TEST) {
+    if mlx_core::test_support::paged_prefill_unsupported(TEST) {
         return;
     }
     // SAFETY: nullary FFI queries; the adapter's `device_pages_per_split`.
@@ -900,7 +901,7 @@ const GOLDEN_DECODE: &[u64] = &[
 /// varlen prefill piece, on the 27B and 35B geometries.
 #[test]
 fn decode_kernels_keep_their_bits_without_score_scales() {
-    if crate::test_support::apple_gpu_family_absent(
+    if mlx_core::test_support::apple_gpu_family_absent(
         "decode_kernels_keep_their_bits_without_score_scales",
     ) {
         return;
@@ -1232,7 +1233,7 @@ const HIDDEN: usize = 5_120;
 /// `affine_qmv_nax`), then the per-head RMS norm (eps 1e-6) with channel 5 of
 /// every head lifted `lift` times (an outlier channel; 1 for none).
 struct Projection {
-    linear: crate::models::quantized_linear::LinearProj,
+    linear: mlx_core::models::quantized_linear::LinearProj,
     norm: MxArray,
     hq: usize,
     d: usize,
@@ -1268,7 +1269,7 @@ impl Projection {
             let packed = MxArray::from_handle(packed, "packed").unwrap();
             let scales = MxArray::from_handle(scales, "scales").unwrap();
             let biases = MxArray::from_handle(biases, "biases").unwrap();
-            let mut q = crate::models::quantized_linear::QuantizedLinear::new(
+            let mut q = mlx_core::models::quantized_linear::QuantizedLinear::new(
                 packed,
                 scales,
                 Some(biases),
@@ -1281,10 +1282,10 @@ impl Projection {
                 q.tile_kquant_layout_any_shape().unwrap(),
                 "4-bit/64 bf16 q_proj [{out}, {HIDDEN}] must tile to a4g64@t64"
             );
-            crate::models::quantized_linear::LinearProj::Quantized(q)
+            mlx_core::models::quantized_linear::LinearProj::Quantized(q)
         } else {
-            crate::models::quantized_linear::LinearProj::Standard(
-                crate::nn::linear::Linear::from_weights(&weight, None).unwrap(),
+            mlx_core::models::quantized_linear::LinearProj::Standard(
+                mlx_core::nn::linear::Linear::from_weights(&weight, None).unwrap(),
             )
         };
         let mut norm = vec![1.0f32; d];
@@ -1305,7 +1306,7 @@ impl Projection {
             .linear
             .forward(&bf16_array(x, &[rows, HIDDEN as i64]))
             .and_then(|q| q.reshape(&[rows, self.hq as i64, self.d as i64]))
-            .and_then(|q| crate::nn::normalization::rms_norm_scaled(&q, &self.norm, 1e-6))
+            .and_then(|q| mlx_core::nn::normalization::rms_norm_scaled(&q, &self.norm, 1e-6))
             .expect("projection");
         host(&q)
     }
@@ -1653,7 +1654,7 @@ fn a_default_dense_load_scores_int8_queries_from_the_threshold() {
     adapter.set_activations(
         Activations::parse(
             None,
-            crate::models::qwen3_5::load_plan::default_activations(false, true),
+            mlx_core::models::qwen3_5::load_plan::default_activations(false, true),
         )
         .expect("no option"),
     );
@@ -1702,7 +1703,7 @@ fn a_dense_load_with_no_draft_scores_bf16_queries() {
     };
     let unset = Activations::parse(
         None,
-        crate::models::qwen3_5::load_plan::default_activations(false, false),
+        mlx_core::models::qwen3_5::load_plan::default_activations(false, false),
     )
     .expect("no option");
     adapter.set_activations(unset);

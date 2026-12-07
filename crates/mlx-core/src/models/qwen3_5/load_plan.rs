@@ -626,7 +626,7 @@ fn measured_after_load(plan: &MemoryPlan, live: LiveMemory, pool_bytes: u64) -> 
 /// queries from KV position 7,168 where the device scores them), `Bf16` for
 /// a dense load with no draft (its autoregressive decode reads slower with
 /// int8 queries) and for MoE.
-pub(crate) fn default_activations(moe: bool, draft: bool) -> crate::transformer::Activations {
+pub fn default_activations(moe: bool, draft: bool) -> crate::transformer::Activations {
     if !moe && draft {
         crate::transformer::Activations::Auto
     } else {

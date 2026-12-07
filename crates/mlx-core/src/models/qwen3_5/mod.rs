@@ -18,7 +18,11 @@ pub(crate) mod gdn_sidecar;
 #[cfg(all(test, target_os = "macos"))]
 mod ktm_kernel_tests;
 pub mod layer_cache;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod load_plan;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod load_plan;
 pub mod model;
 pub mod mtp;
 pub mod paged_forward;

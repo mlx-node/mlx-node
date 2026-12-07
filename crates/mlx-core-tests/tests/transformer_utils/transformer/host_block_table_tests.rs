@@ -9,9 +9,9 @@ use std::sync::Arc;
 use mlx_paged_attn::metal::MetalDtype;
 use mlx_paged_attn::{PagedAttentionConfig, PhysicalBlock, SequenceBlockTable};
 
-use crate::transformer::paged_int8_tests::adapter_for;
-use crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter;
-use crate::transformer::paged_metadata_cache::{PagedMetadataCache, RESHAPED_BLOCK_TABLE};
+use mlx_core::transformer::paged_int8_tests::adapter_for;
+use mlx_core::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter;
+use mlx_core::transformer::paged_metadata_cache::{PagedMetadataCache, RESHAPED_BLOCK_TABLE};
 
 const BLOCK: u32 = 16;
 

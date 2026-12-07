@@ -1242,7 +1242,7 @@ pub struct ColdCaptureOutcome {
 /// (request id, budget, prompt, hot-hit bookkeeping, plan reason). Dropping
 /// an uncommitted ticket returns its reserved blocks to the shared
 /// allocator.
-pub(crate) struct PagedRestoreTicket {
+pub struct PagedRestoreTicket {
     pub(crate) seq_id: SeqId,
     pub(crate) total_budget: u32,
     pub(crate) prompt_tokens: Vec<u32>,
@@ -1256,7 +1256,7 @@ pub(crate) struct PagedRestoreTicket {
 }
 
 impl PagedRestoreTicket {
-    pub(crate) fn reserved_blocks(&self) -> u32 {
+    pub fn reserved_blocks(&self) -> u32 {
         self.reserved
             .as_ref()
             .map_or(0, |blocks| blocks.len().try_into().unwrap_or(u32::MAX))
@@ -1284,9 +1284,9 @@ impl Drop for PagedRestoreTicket {
 /// and its state on the tier. After the commit it holds the published
 /// chain until it drops, so the landing's lookup finds it hot; dropping it
 /// releases everything it still holds.
-pub(crate) struct ChainPrefetch {
+pub struct ChainPrefetch {
     pub(crate) depth: usize,
-    pub(crate) hot: Vec<Arc<PhysicalBlock>>,
+    pub hot: Vec<Arc<PhysicalBlock>>,
     pub(crate) job: mlx_paged_attn::ColdRestoreBatchJob,
     pub(crate) reserved: Option<Vec<Arc<PhysicalBlock>>>,
     pub(crate) identities: Vec<mlx_paged_attn::RestorePrefixIdentity>,
@@ -1301,7 +1301,7 @@ pub(crate) struct ChainPrefetch {
 }
 
 /// What starting a [`ChainPrefetch`] gave.
-pub(crate) enum ChainPrefetchStart {
+pub enum ChainPrefetchStart {
     Started(Box<ChainPrefetch>),
     /// The hot chain already reaches the state's depth.
     Hot,
@@ -1314,9 +1314,11 @@ pub(crate) enum ChainPrefetchStart {
     Unavailable,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
 impl ChainPrefetchStart {
-    pub(crate) fn started(self) -> Option<ChainPrefetch> {
+    #[doc(hidden)]
+    pub fn started(self) -> Option<ChainPrefetch> {
         match self {
             Self::Started(prefetch) => Some(*prefetch),
             _ => None,
@@ -1326,7 +1328,7 @@ impl ChainPrefetchStart {
 
 /// One poll of a [`ChainPrefetch`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ChainPrefetchPoll {
+pub enum ChainPrefetchPoll {
     /// The reader is not done, or this pass's upload budget is spent.
     Pending,
     /// Every block is uploaded and published; the prefetch holds them.
@@ -1338,42 +1340,46 @@ pub(crate) enum ChainPrefetchPoll {
 
 impl ChainPrefetch {
     /// The disk state depth the chain backs, in tokens.
-    pub(crate) fn depth(&self) -> usize {
+    pub fn depth(&self) -> usize {
         self.depth
     }
 
     /// Blocks the commit published (adopted ones included), 0 before it.
-    pub(crate) fn restored_blocks(&self) -> usize {
+    pub fn restored_blocks(&self) -> usize {
         self.committed.as_ref().map_or(0, Vec::len)
     }
 
-    pub(crate) fn reserved_blocks(&self) -> u32 {
+    pub fn reserved_blocks(&self) -> u32 {
         self.reserved
             .as_ref()
             .map_or(0, |blocks| blocks.len().try_into().unwrap_or(u32::MAX))
     }
 
     /// A second prefetch for the same turn (the landing's one retry).
-    pub(crate) fn mark_retried(&mut self) {
+    pub fn mark_retried(&mut self) {
         self.retried = true;
     }
 
-    #[cfg(test)]
-    pub(crate) fn stats(&self) -> mlx_paged_attn::ColdRestoreJobStats {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+    #[doc(hidden)]
+    pub fn stats(&self) -> mlx_paged_attn::ColdRestoreJobStats {
         self.job.stats()
     }
 
     /// Blocks the prefetch holds: its hot pins, its reserved destinations
     /// and, once landed, the published chain.
-    pub(crate) fn held_blocks(&self) -> u32 {
+    pub fn held_blocks(&self) -> u32 {
         u32::try_from(self.hot.len() + self.restored_blocks())
             .unwrap_or(u32::MAX)
             .saturating_add(self.reserved_blocks())
     }
 
     /// Test-only: waits up to 5 s for the reader's last chunk.
-    #[cfg(test)]
-    pub(crate) fn await_reader_for_test(&self) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+    #[doc(hidden)]
+    pub fn await_reader_for_test(&self) {
         for _ in 0..5000 {
             if self.job.reader_finished_for_test() {
                 return;
@@ -1481,7 +1487,7 @@ pub(crate) fn trace_cold_capture_walk(
 /// cannot move): the three fields it consults are passed in, so the
 /// decision stays colocated with the sidecar machinery while ownership
 /// stays with the request state.
-pub(crate) fn aux_prefix_state_missing(
+pub fn aux_prefix_state_missing(
     cold_tier: Option<&ColdTierContext>,
     cached_token_count: u32,
     cold_restored_blocks: usize,

@@ -10,7 +10,11 @@ pub(crate) mod adaptive_depth;
 pub mod backend;
 pub(crate) mod batch_sampling;
 pub mod cache;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod checkpoint_source;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod checkpoint_source;
 pub mod cmd;
 pub(crate) mod compiled_lock;
 pub(crate) mod decode;

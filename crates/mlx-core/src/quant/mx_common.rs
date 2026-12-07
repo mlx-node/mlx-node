@@ -21,7 +21,7 @@ const CHUNK_BYTE_BUDGET: usize = 64 << 20;
 
 /// `floor(log2(x))` for a finite `x > 0`, read straight off the exponent field.
 #[inline]
-pub(crate) fn log2_floor(x: f32) -> i32 {
+pub fn log2_floor(x: f32) -> i32 {
     let bits = x.to_bits();
     let biased = ((bits >> 23) & 0xFF) as i32;
     if biased == 0 {
@@ -41,7 +41,7 @@ pub(crate) fn log2_floor(x: f32) -> i32 {
 /// `m >= sqrt(2)`, and `log2(m)` is never exactly 0.5 for a finite mantissa, so
 /// the tie `metal::round` would have to break cannot occur.
 #[inline]
-pub(crate) fn e8m0_exponent(x: f32) -> i32 {
+pub fn e8m0_exponent(x: f32) -> i32 {
     let floor = log2_floor(x);
     if floor == E8M0_EXPONENT_MIN {
         return floor;
@@ -60,7 +60,7 @@ pub(crate) fn e8m0_exponent(x: f32) -> i32 {
 /// scaled by it can never push its own maximum past the element format's top
 /// code.
 #[inline]
-pub(crate) fn e8m0_ceil_exponent(x: f32) -> i32 {
+pub fn e8m0_ceil_exponent(x: f32) -> i32 {
     let floor = log2_floor(x);
     if floor == E8M0_EXPONENT_MIN {
         return floor;
@@ -88,7 +88,7 @@ pub(crate) fn e8m0_ceil_exponent(x: f32) -> i32 {
 /// whose `amax / element_max` underflows to an f32 subnormal lands on it, and a
 /// real Qwen3.5 GDN `in_proj_qkv` has whole rows of them.
 #[inline]
-pub(crate) fn e8m0_decode(byte: u8) -> f32 {
+pub fn e8m0_decode(byte: u8) -> f32 {
     if byte == 0 {
         0.0
     } else {
@@ -233,70 +233,4 @@ pub(crate) fn quantize_mx(
         MxArray::concatenate_many(packed_chunks.iter().collect(), Some(0))?,
         MxArray::concatenate_many(scale_chunks.iter().collect(), Some(0))?,
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The exponent has to agree with `metal::round(metal::log2(x))` without
-    /// evaluating either.
-    #[test]
-    fn e8m0_exponent_switches_at_the_square_root_of_two() {
-        assert_eq!(e8m0_exponent(1.0), 0);
-        assert_eq!(e8m0_exponent(1.414), 0);
-        assert_eq!(e8m0_exponent(1.4143), 1);
-        assert_eq!(e8m0_exponent(2.0), 1);
-        assert_eq!(e8m0_exponent(0.7), -1);
-        assert_eq!(e8m0_exponent(0.71), 0);
-        assert_eq!(log2_floor(1.9), 0);
-        assert_eq!(log2_floor(0.5), -1);
-        for byte in 1u8..=255 {
-            assert_eq!(
-                e8m0_exponent(e8m0_decode(byte)) + 127,
-                byte as i32,
-                "byte {byte} did not round-trip"
-            );
-        }
-    }
-
-    /// Ceil only agrees with the rounding on an exact power of two; everywhere
-    /// else it is one exponent higher than the floor, by definition.
-    #[test]
-    fn e8m0_ceil_only_agrees_with_floor_on_a_power_of_two() {
-        assert_eq!(e8m0_ceil_exponent(1.0), 0);
-        assert_eq!(e8m0_ceil_exponent(1.0000001), 1);
-        assert_eq!(e8m0_ceil_exponent(1.9999999), 1);
-        assert_eq!(e8m0_ceil_exponent(2.0), 1);
-        assert_eq!(e8m0_ceil_exponent(0.5), -1);
-        assert_eq!(e8m0_ceil_exponent(0.500001), 0);
-        for byte in 1u8..=255 {
-            // A power of two is its own ceiling.
-            assert_eq!(e8m0_ceil_exponent(e8m0_decode(byte)) + 127, byte as i32);
-        }
-    }
-
-    /// `2^ceil(log2(x)) >= x` is the whole point: the scale can never be too
-    /// small for the block it came from.
-    #[test]
-    fn e8m0_ceil_never_lands_below_its_input() {
-        let mut state = 0x2545_F491_4F6C_DD1Du64;
-        for _ in 0..200_000 {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            // Any finite positive f32 with a normal exponent.
-            let bits = (state as u32 & 0x007F_FFFF) | (((state >> 40) as u32 % 250 + 3) << 23);
-            let x = f32::from_bits(bits);
-            let ceil = e8m0_ceil_exponent(x);
-            assert!(
-                e8m0_decode((ceil + 127) as u8) >= x,
-                "ceil {ceil} is below {x:e}"
-            );
-            assert!(
-                e8m0_decode((ceil + 126) as u8) < x,
-                "ceil {ceil} is not the smallest such exponent for {x:e}"
-            );
-        }
-    }
 }

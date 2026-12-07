@@ -309,7 +309,7 @@ pub struct ClaimHandle<'g> {
 }
 
 impl<'g> ClaimHandle<'g> {
-    pub(crate) fn id(&self) -> ClaimId {
+    pub fn id(&self) -> ClaimId {
         self.id
     }
 
@@ -826,7 +826,7 @@ impl FreePool for MlxFreePool<'_> {
 /// A whole turn's claim, alone on its model (Splash `Engine::growthClass`
 /// of a lone lane reaches what turns use). `request_id` 0: the engine's
 /// own.
-pub(crate) fn whole_turn_spec(request_id: u64) -> ClaimSpec {
+pub fn whole_turn_spec(request_id: u64) -> ClaimSpec {
     ClaimSpec {
         cls: ClaimClass::InService,
         request_id,
@@ -932,18 +932,16 @@ impl Governor {
     }
 
     /// The books, under the mutex. Never count or take units inside.
-    pub(crate) fn ledger<R>(&self, f: impl FnOnce(&mut Ledger) -> R) -> R {
+    pub fn ledger<R>(&self, f: impl FnOnce(&mut Ledger) -> R) -> R {
         f(&mut self.lock().ledger)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     /// Splash `MemoryGovernor`'s constructor checks: charged must fit the
     /// new limit, and macOS must have more than its reserve available. The
     /// "memory plan:" prefix is what the TS layer reads as a load refusal.
-    pub(crate) fn register_model(
-        &self,
-        model: ModelRegistration,
-    ) -> Result<ModelGuard<'_>, String> {
+    pub fn register_model(&self, model: ModelRegistration) -> Result<ModelGuard<'_>, String> {
         self.try_register(model).map_err(|(_, text)| text)
     }
 
@@ -1274,7 +1272,7 @@ impl Governor {
     }
 
     /// What refused the claim's latest attempt.
-    pub(crate) fn failure(&self, claim: ClaimId) -> Option<Failure> {
+    pub fn failure(&self, claim: ClaimId) -> Option<Failure> {
         self.ledger(|ledger| ledger.claim(claim).and_then(|state| state.failure))
     }
 

@@ -833,6 +833,14 @@ pub(crate) fn is_paged_allocation_blocked(reason: &str) -> bool {
         || reason.contains("are free or reclaimable")
 }
 
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod test_hooks {
+    pub fn is_paged_allocation_blocked(reason: &str) -> bool {
+        super::is_paged_allocation_blocked(reason)
+    }
+}
+
 const SSD_PREEMPT_MIN_BLOCKS: u64 = 64;
 const SSD_PREEMPT_FIXED_MICROS: u128 = 2_000;
 const SSD_PREEMPT_MARGIN_NUMERATOR: u128 = 5;

@@ -24,36 +24,36 @@ use crate::utils::gguf_plan::{
 };
 use crate::utils::gguf_source::{GgufFileIdentity, file_identity, merge_split_headers};
 
-pub(crate) const GGUF_SOURCE_FILE: &str = "gguf-source.json";
+pub const GGUF_SOURCE_FILE: &str = "gguf-source.json";
 
 /// Canonical path, the header parsed once, and the identity it was parsed under.
-pub(crate) type GgufSourceFile = (PathBuf, Arc<GgufFile>, GgufFileIdentity);
+pub type GgufSourceFile = (PathBuf, Arc<GgufFile>, GgufFileIdentity);
 
 /// The main GGUF: every part (each with its own header) and the one header
 /// the plan reads (Splash `GgufFile` over all parts).
 #[derive(Clone)]
-pub(crate) struct GgufMain {
+pub struct GgufMain {
     pub parts: Vec<GgufSourceFile>,
     pub header: Arc<GgufFile>,
 }
 
 impl GgufMain {
     /// Part 1's canonical path.
-    pub(crate) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         &self.parts[0].0
     }
 
-    pub(crate) fn identities(&self) -> Vec<GgufFileIdentity> {
+    pub fn identities(&self) -> Vec<GgufFileIdentity> {
         self.parts.iter().map(|(_, _, id)| id.clone()).collect()
     }
 }
 
-pub(crate) enum CheckpointSource {
+pub enum CheckpointSource {
     Dir(PathBuf),
     Gguf(Box<GgufCheckpoint>),
 }
 
-pub(crate) struct GgufCheckpoint {
+pub struct GgufCheckpoint {
     /// Prepared asset entry, or the directory holding `gguf-source.json`
     /// the caller passed (a host config overlay).
     pub asset_dir: PathBuf,
@@ -74,12 +74,12 @@ fn is_gguf_file(path: &Path) -> bool {
 }
 
 impl CheckpointSource {
-    pub(crate) async fn resolve(path: &Path, family: NativeGgufFamily) -> Result<Self> {
+    pub async fn resolve(path: &Path, family: NativeGgufFamily) -> Result<Self> {
         Self::resolve_in(path, family, None).await
     }
 
     /// `cache_root` None = the default asset root.
-    pub(crate) async fn resolve_in(
+    pub async fn resolve_in(
         path: &Path,
         family: NativeGgufFamily,
         cache_root: Option<&Path>,
@@ -109,14 +109,14 @@ impl CheckpointSource {
         Ok(Self::Gguf(Box::new(checkpoint)))
     }
 
-    pub(crate) fn asset_dir(&self) -> &Path {
+    pub fn asset_dir(&self) -> &Path {
         match self {
             Self::Dir(dir) => dir,
             Self::Gguf(checkpoint) => &checkpoint.asset_dir,
         }
     }
 
-    pub(crate) fn release_lease(&self) {
+    pub fn release_lease(&self) {
         if let Self::Gguf(checkpoint) = self
             && checkpoint.leased
         {
@@ -212,7 +212,7 @@ impl GgufCheckpoint {
     /// `tie_word_embeddings` against the GGUF, and ensure `t64` markers match
     /// the plan's tiled prefixes so the builder never reads t64 bytes as
     /// row-major (or the reverse).
-    pub(crate) fn check_asset_config(&self) -> Result<()> {
+    pub fn check_asset_config(&self) -> Result<()> {
         refuse_scaled_gguf_rope(&self.main.header.metadata, self.main.path())?;
         let path = self.asset_dir.join("config.json");
         let config: Value =
@@ -293,7 +293,7 @@ fn companion_role(family: NativeGgufFamily) -> OutputRole {
 /// `config.json` authoritative when present; the companion takes the main
 /// GGUF's directory as its config source. Returns the options the transform
 /// runs with.
-pub(crate) fn native_import_plans(
+pub fn native_import_plans(
     family: NativeGgufFamily,
     main: (&Path, &GgufFile),
     companion: Option<(&Path, &GgufFile)>,
@@ -341,7 +341,7 @@ pub(crate) fn native_import_plans(
 
 /// Every part of the main GGUF opened, merged into the plan header and
 /// annotated once (the inline MTP block can sit in the last part).
-pub(crate) fn open_gguf_main(paths: &[PathBuf]) -> Result<GgufMain> {
+pub fn open_gguf_main(paths: &[PathBuf]) -> Result<GgufMain> {
     open_gguf_main_with(paths, |path| open_gguf_part(path))
 }
 
@@ -522,7 +522,7 @@ pub(crate) fn read_gguf_source_json(dir: &Path) -> Result<GgufSourceRecord> {
 }
 
 /// Prefixes a `config.json` marks `"layout": "t64"`.
-pub(crate) fn t64_prefixes(config: &Value) -> BTreeSet<String> {
+pub fn t64_prefixes(config: &Value) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for block in ["quantization", "quantization_config"] {
         if let Some(entries) = config.get(block).and_then(Value::as_object) {

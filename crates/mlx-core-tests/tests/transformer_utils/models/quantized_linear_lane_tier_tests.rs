@@ -2,14 +2,19 @@
 //! of the lane's own 8-row call, the tier is opt-in, and a projection off the
 //! tier runs once per lane. Random GGUF blocks repacked as the loader does,
 //! at the Qwen3.8-27B projection shapes.
-use super::*;
+use std::collections::HashMap;
+use std::ffi::CString;
+
+use mlx_core::array::MxArray;
+use mlx_core::models::quantized_linear::*;
+use napi::bindgen_prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::array::DType;
-use crate::models::quant_dispatch::{KQuantLayout, parse_mode_str};
-use crate::utils::gguf::GgufTensorType;
-use crate::utils::gguf_kquant::{KQuantScales, repack_kquant};
-use crate::utils::gguf_test_fixtures::{fixture_bytes, fixture_payload};
+use mlx_core::array::DType;
+use mlx_core::models::quant_dispatch::{KQuantLayout, parse_mode_str};
+use mlx_core::utils::gguf::GgufTensorType;
+use mlx_core::utils::gguf_kquant::{KQuantScales, repack_kquant};
+use mlx_core::utils::gguf_test_fixtures::{fixture_bytes, fixture_payload};
 
 const HIDDEN: i64 = 5120;
 
@@ -416,7 +421,7 @@ fn stack_lanes(parts: &[MxArray]) -> Result<MxArray> {
 /// lanes) against its own 8-row `forward`; returns the lane blocks compared.
 fn compare_lanes(ql: &QuantizedLinear, x: &MxArray, what: &str, finite: bool) -> Result<u64> {
     let total = x.shape_at(0)?;
-    let n = ql.weight.shape_at(0)?;
+    let n = ql.get_weight().shape_at(0)?;
     let mut alone = Vec::new();
     for i in 0..total {
         alone.push(bits(&ql.forward(&x.slice_axis(0, i, i + 1)?)?)?);

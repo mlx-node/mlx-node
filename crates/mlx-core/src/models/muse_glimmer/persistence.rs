@@ -64,6 +64,26 @@ pub(crate) fn muse_projection_quant(
         .unwrap_or(default)
 }
 
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod test_hooks {
+    use std::collections::HashMap;
+
+    use crate::models::quant_dispatch::PerLayerQuant;
+
+    pub fn quant_lookup_prefix(prefix: &str) -> String {
+        super::quant_lookup_prefix(prefix)
+    }
+
+    pub fn muse_projection_quant(
+        prefix: &str,
+        overrides: &HashMap<String, PerLayerQuant>,
+        default: PerLayerQuant,
+    ) -> PerLayerQuant {
+        super::muse_projection_quant(prefix, overrides, default)
+    }
+}
+
 pub(super) fn build_projection(
     params: &HashMap<String, MxArray>,
     prefix: &str,

@@ -27,8 +27,8 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::array::{DType, MxArray, scaled_dot_product_attention};
-    use crate::autograd::value_and_grad;
+    use mlx_core::array::{DType, MxArray, scaled_dot_product_attention};
+    use mlx_core::autograd::value_and_grad;
     use napi::Either;
 
     /// Helper to create a random tensor with given shape and dtype
@@ -349,7 +349,7 @@ mod tests {
     /// Previously ignored due to NaN issues, now fixed.
     #[test]
     fn test_attention_vjp_causal_bfloat16() {
-        use crate::array::scaled_dot_product_attention_causal;
+        use mlx_core::array::scaled_dot_product_attention_causal;
 
         let batch = 2;
         let heads = 16;
@@ -415,7 +415,7 @@ mod tests {
     /// Test causal attention VJP with float32
     #[test]
     fn test_attention_vjp_causal_float32() {
-        use crate::array::scaled_dot_product_attention_causal;
+        use mlx_core::array::scaled_dot_product_attention_causal;
 
         let batch = 2;
         let heads = 16;
@@ -758,7 +758,7 @@ mod tests {
 
     /// Helper to build a lazy scalar loss `sum(sdpa(q, k, v))` cast to f32.
     fn sdpa_loss_f32(q: &MxArray, k: &MxArray, v: &MxArray, scale: f64, causal: bool) -> MxArray {
-        use crate::array::scaled_dot_product_attention_causal;
+        use mlx_core::array::scaled_dot_product_attention_causal;
         let out = if causal {
             scaled_dot_product_attention_causal(q, k, v, scale).unwrap()
         } else {
@@ -931,7 +931,7 @@ mod tests {
     /// `MLX_ENABLE_TF32=0` exported.
     #[test]
     fn test_attention_vjp_finite_diff_f32_no_mask() {
-        if crate::test_support::f32_gemm_tf32_degraded() {
+        if mlx_core::test_support::f32_gemm_tf32_degraded() {
             eprintln!(
                 "skipping test_attention_vjp_finite_diff_f32_no_mask: this host \
                  runs f32 GEMM/SDPA in TF32 precision (MLX_ENABLE_TF32 defaults \
@@ -1020,9 +1020,9 @@ mod tests {
     /// `MLX_ENABLE_TF32=0` exported.
     #[test]
     fn test_attention_vjp_finite_diff_f32_causal() {
-        use crate::array::scaled_dot_product_attention_causal;
+        use mlx_core::array::scaled_dot_product_attention_causal;
 
-        if crate::test_support::f32_gemm_tf32_degraded() {
+        if mlx_core::test_support::f32_gemm_tf32_degraded() {
             eprintln!(
                 "skipping test_attention_vjp_finite_diff_f32_causal: this host \
                  runs f32 GEMM/SDPA in TF32 precision (MLX_ENABLE_TF32 defaults \
@@ -1180,7 +1180,7 @@ mod tests {
     /// that gradients exist and are non-zero, not exact numerical agreement.
     #[test]
     fn test_attention_vjp_finite_diff_bf16_causal() {
-        use crate::array::scaled_dot_product_attention_causal;
+        use mlx_core::array::scaled_dot_product_attention_causal;
 
         let batch = 1;
         let heads = 2;
@@ -2254,7 +2254,7 @@ mod tests {
     /// Test GQA combined with causal masking
     #[test]
     fn test_attention_vjp_gqa_with_causal() {
-        use crate::array::scaled_dot_product_attention_causal;
+        use mlx_core::array::scaled_dot_product_attention_causal;
 
         let batch = 1;
         let q_heads = 8;
@@ -2584,7 +2584,7 @@ mod tests {
     /// dK for masked positions should be ~0
     #[test]
     fn test_attention_vjp_causal_mask_gradient_pattern() {
-        use crate::array::scaled_dot_product_attention_causal;
+        use mlx_core::array::scaled_dot_product_attention_causal;
 
         let batch = 1;
         let heads = 1;
@@ -3415,7 +3415,7 @@ mod tests {
     /// Test causal attention VJP with STEEL path for head_dim=96 (BFloat16)
     #[test]
     fn test_attention_vjp_causal_steel_bf16_head96() {
-        use crate::array::scaled_dot_product_attention_causal;
+        use mlx_core::array::scaled_dot_product_attention_causal;
 
         println!("Testing causal STEEL VJP: head_dim=96, bf16, seq=32");
 
@@ -3970,7 +3970,7 @@ mod tests {
     /// Verifies GQA kernel works correctly with causal masking enabled
     #[test]
     fn test_attention_vjp_true_gqa_with_causal() {
-        use crate::array::scaled_dot_product_attention_causal;
+        use mlx_core::array::scaled_dot_product_attention_causal;
 
         let batch = 1;
         let q_heads = 8;

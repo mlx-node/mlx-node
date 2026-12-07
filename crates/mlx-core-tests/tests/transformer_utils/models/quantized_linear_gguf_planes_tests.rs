@@ -5,13 +5,16 @@
 //! own 8-row call. Synthetic GGUF tensors (`fixture_payload`) repacked in bands
 //! by the copied `gguf_repack` kernel.
 use super::lane_tier_tests::{bf16_input, bits, ordered, projection, routes, splits_of};
-use super::*;
+use mlx_core::array::MxArray;
+use mlx_core::models::quantized_linear::test_hooks::planes_calls;
+use mlx_core::models::quantized_linear::*;
+use napi::bindgen_prelude::*;
 use std::collections::BTreeMap;
 use std::ffi::{CString, c_char};
 
-use crate::array::DType;
-use crate::utils::gguf::GgufTensorType;
-use crate::utils::gguf_test_fixtures::fixture_payload;
+use mlx_core::array::DType;
+use mlx_core::utils::gguf::GgufTensorType;
+use mlx_core::utils::gguf_test_fixtures::fixture_payload;
 
 const HIDDEN: u32 = 5120;
 
@@ -544,7 +547,7 @@ fn epilogue_failures(
             ] {
                 let got = bits(&got)?;
                 let want = bits(&swiglu_ops(gate, &up_a)?)?;
-                let compiled = bits(&crate::nn::Activations::swiglu_compiled(gate, &up_a)?)?;
+                let compiled = bits(&mlx_core::nn::Activations::swiglu_compiled(gate, &up_a)?)?;
                 let (differ, ulp) = compare(&got, &want);
                 let (cdiffer, culp) = compare(&got, &compiled);
                 println!(
@@ -1230,7 +1233,7 @@ enum Weights {
 /// the planes route (`arm`) rotated per cycle; `TROW` lines per round, arm and
 /// group (exclusive GPU ms per cycle).
 fn planes_timing(process: u32) -> Result<()> {
-    use crate::utils::gguf_planes::{Kernel, PlanesDevice, Role, fixture_header, plan_planes};
+    use mlx_core::utils::gguf_planes::{Kernel, PlanesDevice, Role, fixture_header, plan_planes};
     if !available() {
         eprintln!("skipping: no Apple10 GPU with tensor ops");
         return Ok(());
@@ -1314,7 +1317,7 @@ fn planes_timing(process: u32) -> Result<()> {
                 let cur = boxed(move |_, _| {
                     let y = ql.forward(&x5.reshape(&[1, 8, i64::from(HIDDEN)])?)?;
                     let gu = y.split_sections(&[i64::from(FFN)], 2)?;
-                    crate::nn::Activations::swiglu_compiled(&gu[0], &gu[1])
+                    mlx_core::nn::Activations::swiglu_compiled(&gu[0], &gu[1])
                 });
                 let arm = if kernel == Kernel::GateUp {
                     boxed(move |_, _| gate_up(x5, p, f, FFN, HIDDEN, splits, spread))
@@ -1322,7 +1325,7 @@ fn planes_timing(process: u32) -> Result<()> {
                     boxed(move |_, _| {
                         let y = mm(x5, p, None, f, 2 * FFN, HIDDEN, 0, splits, spread)?;
                         let gu = y.split_sections(&[i64::from(FFN)], 1)?;
-                        crate::nn::Activations::swiglu_compiled(&gu[0], &gu[1])
+                        mlx_core::nn::Activations::swiglu_compiled(&gu[0], &gu[1])
                     })
                 };
                 (cur, arm)
@@ -1331,7 +1334,7 @@ fn planes_timing(process: u32) -> Result<()> {
                 let uf = plan.tensors[*at + 1].format;
                 let cur = boxed(move |_, _| {
                     let x3 = x5.reshape(&[1, 8, i64::from(HIDDEN)])?;
-                    crate::nn::Activations::swiglu_compiled(&qg.forward(&x3)?, &qu.forward(&x3)?)
+                    mlx_core::nn::Activations::swiglu_compiled(&qg.forward(&x3)?, &qu.forward(&x3)?)
                 });
                 let arm = boxed(move |_, _| {
                     let g = mm(x5, pg, None, f, FFN, HIDDEN, 0, splits, spread)?;
@@ -1403,8 +1406,8 @@ fn planes_timing_backward() -> Result<()> {
 }
 
 /// A planned `[n, k]` tensor of `format` for a lone projection.
-fn planned(key: &str, format: u32, n: u32, k: u32) -> crate::utils::gguf_planes::PlanesTensor {
-    use crate::utils::gguf_planes::{Kernel, PlanesTensor, Role, TILE_ROWS, planes_bytes};
+fn planned(key: &str, format: u32, n: u32, k: u32) -> mlx_core::utils::gguf_planes::PlanesTensor {
+    use mlx_core::utils::gguf_planes::{Kernel, PlanesTensor, Role, TILE_ROWS, planes_bytes};
     PlanesTensor {
         key: key.to_string(),
         layer: 0,
@@ -1422,12 +1425,12 @@ fn planned(key: &str, format: u32, n: u32, k: u32) -> crate::utils::gguf_planes:
     }
 }
 
-fn planes_array(t: &crate::utils::gguf_planes::PlanesTensor) -> Result<MxArray> {
+fn planes_array(t: &mlx_core::utils::gguf_planes::PlanesTensor) -> Result<MxArray> {
     MxArray::zeros(&[t.bytes as i64], Some(DType::Uint8))
 }
 
 /// A Tiled64 Q4_K `[128, 256]` projection with its planes attached.
-fn with_planes() -> Result<(QuantizedLinear, crate::utils::gguf_planes::PlanesTensor)> {
+fn with_planes() -> Result<(QuantizedLinear, mlx_core::utils::gguf_planes::PlanesTensor)> {
     let mut q = projection(GgufTensorType::Q4K, 128, 256, 0x51)?;
     let t = planned("p", fmt(GgufTensorType::Q4K), 128, 256);
     q.attach_planes(planes_array(&t)?, t.clone())?;
@@ -1500,7 +1503,7 @@ fn every_mutator_drops_the_planes() -> Result<()> {
 /// gate or up planes only on an unmerged pair, down planes on down.
 #[test]
 fn mlp_planes_go_to_the_planned_projection() -> Result<()> {
-    use crate::utils::gguf_planes::Role;
+    use mlx_core::utils::gguf_planes::Role;
     let q4k = fmt(GgufTensorType::Q4K);
     let mlp = |seed: u64| -> Result<MLPVariant> {
         Ok(MLPVariant::Quantized {

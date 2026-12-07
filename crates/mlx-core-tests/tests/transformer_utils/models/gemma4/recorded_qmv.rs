@@ -2,8 +2,8 @@
 //! agent replay; no generated/padded activations or fabricated weights.
 #![cfg(target_os = "macos")]
 
-use crate::array::{DType, MxArray};
-use crate::utils::safetensors::load_safetensors_lazy;
+use mlx_core::array::{DType, MxArray};
+use mlx_core::utils::safetensors::load_safetensors_lazy;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -246,7 +246,9 @@ fn canonical_quantized_linear_decode_sidecars_match_qmm_reference() {
             params.insert("proj.decode_scales".to_string(), scales_f16.clone());
             params.insert("proj.decode_biases".to_string(), biases_f16.clone());
         }
-        let ql = super::try_build_quantized_linear(&params, "proj", 32, 4).unwrap();
+        let ql =
+            mlx_core::models::quantized_linear::try_build_quantized_linear(&params, "proj", 32, 4)
+                .unwrap();
         let actual = ql.forward(&x).unwrap();
         assert_eq!(actual.dtype().unwrap(), DType::BFloat16);
         assert_eq!(actual.shape().unwrap().to_vec(), vec![1, 1, n]);

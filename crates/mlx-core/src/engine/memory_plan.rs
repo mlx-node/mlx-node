@@ -274,6 +274,14 @@ pub(crate) fn automatic_hard_budget() -> Result<u64, String> {
         })
 }
 
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod test_hooks {
+    pub fn automatic_hard_budget() -> Result<u64, String> {
+        super::automatic_hard_budget()
+    }
+}
+
 /// What set the hard budget (Splash `memoryBound`): a `--max-memory` equal to
 /// the budget counts as the flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

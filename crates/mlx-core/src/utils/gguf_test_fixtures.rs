@@ -13,8 +13,7 @@ use super::gguf::{
     GgufValueType,
 };
 
-#[cfg(test)]
-pub(crate) fn muse_native_fixture(source: &Path) -> PathBuf {
+pub fn muse_native_fixture(source: &Path) -> PathBuf {
     use crate::models::muse_glimmer::config::fixtures::{config_json, text_config_json};
     fs::create_dir_all(source).unwrap();
     let text = text_config_json(2)
@@ -46,7 +45,7 @@ pub(crate) fn muse_native_fixture(source: &Path) -> PathBuf {
     input
 }
 
-pub(crate) fn muse_native_draft_fixture(path: &Path) {
+pub fn muse_native_draft_fixture(path: &Path) {
     let mut metadata = complete_muse_glimmer_dflash_metadata();
     for (key, value) in [
         ("dflash.block_count", 1),
@@ -116,7 +115,7 @@ pub(crate) fn muse_native_draft_fixture(path: &Path) {
     fs::write(path, build_minimal_gguf(&metadata, &tensors)).unwrap();
 }
 
-pub(crate) fn gemma_native_fixture(source: &Path) -> PathBuf {
+pub fn gemma_native_fixture(source: &Path) -> PathBuf {
     fs::create_dir_all(source).unwrap();
     fs::write(source.join("config.json"), r#"{"model_type":"gemma4_unified","text_config":{"num_hidden_layers":0},"vision_config":{}}"#).unwrap();
     fs::write(source.join("tokenizer.json"), "{}").unwrap();
@@ -167,7 +166,7 @@ pub(crate) fn gemma_native_fixture(source: &Path) -> PathBuf {
 /// one encoder block weight, the standardize pair, and the multimodal
 /// projection. Conversion does not demand the full 356-tensor inventory,
 /// so this exercises every code path the real `mmproj-BF16.gguf` drives.
-pub(crate) fn gemma4v_mmproj_fixture(path: &Path) {
+pub fn gemma4v_mmproj_fixture(path: &Path) {
     fs::write(
         path,
         build_minimal_gguf(
@@ -409,13 +408,13 @@ fn gguf_header(
 
 /// A GGUF read back whole: metadata sorted by key, tensors in file order with
 /// their payload bytes.
-pub(crate) struct GgufParts {
+pub struct GgufParts {
     pub metadata: Vec<(String, GgufMetaValue)>,
     pub tensors: Vec<(String, Vec<u64>, GgufTensorType, Vec<u8>)>,
 }
 
 impl GgufParts {
-    pub(crate) fn read(path: &Path) -> Self {
+    pub fn read(path: &Path) -> Self {
         let header = super::gguf::parse_gguf(path).unwrap();
         let bytes = fs::read(path).unwrap();
         let mut metadata: Vec<(String, GgufMetaValue)> = header
@@ -441,14 +440,14 @@ impl GgufParts {
         Self { metadata, tensors }
     }
 
-    pub(crate) fn set(&mut self, key: &str, value: GgufMetaValue) {
+    pub fn set(&mut self, key: &str, value: GgufMetaValue) {
         self.metadata.retain(|(k, _)| k != key);
         self.metadata.push((key.to_string(), value));
         self.metadata.sort_by(|a, b| a.0.cmp(&b.0));
     }
 
     /// Adds a tensor of zero bytes.
-    pub(crate) fn add_tensor(&mut self, name: &str, dims: &[u64], ty: GgufTensorType) {
+    pub fn add_tensor(&mut self, name: &str, dims: &[u64], ty: GgufTensorType) {
         let info = super::gguf::GgufTensorInfo {
             name: name.to_string(),
             n_dims: dims.len() as u32,
@@ -461,7 +460,7 @@ impl GgufParts {
             .push((name.to_string(), dims.to_vec(), ty, vec![0; len]));
     }
 
-    pub(crate) fn bytes(&self) -> Vec<u8> {
+    pub fn bytes(&self) -> Vec<u8> {
         let metadata: Vec<(&str, GgufMetaValue)> = self
             .metadata
             .iter()
@@ -475,7 +474,7 @@ impl GgufParts {
         build_minimal_gguf(&metadata, &tensors)
     }
 
-    pub(crate) fn write(&self, path: &Path) {
+    pub fn write(&self, path: &Path) {
         fs::write(path, self.bytes()).unwrap();
     }
 }
@@ -484,12 +483,7 @@ impl GgufParts {
 /// under `dir`: the tensors in file order cut into `parts` runs, part 1 keeps
 /// the metadata, every part `split.no` / `split.count` u16 and
 /// `split.tensors.count` i32.
-pub(crate) fn split_import_fixture(
-    src: &Path,
-    dir: &Path,
-    prefix: &str,
-    parts: usize,
-) -> Vec<PathBuf> {
+pub fn split_import_fixture(src: &Path, dir: &Path, prefix: &str, parts: usize) -> Vec<PathBuf> {
     let whole = GgufParts::read(src);
     let total = whole.tensors.len();
     assert!(
@@ -538,7 +532,7 @@ fn split_tensor_payloads(tensors: &[(&str, &[u64])]) -> Vec<Vec<u8>> {
 /// one F32 tensor per part, `metadata` in part 1 only, split.no / split.count
 /// u16 in every part, and split.tensors.count i32 in every part when
 /// `tensors_count`.
-pub(crate) fn write_split_gguf(
+pub fn write_split_gguf(
     dir: &Path,
     prefix: &str,
     metadata: &[(&str, GgufMetaValue)],
@@ -574,7 +568,7 @@ pub(crate) fn write_split_gguf(
 
 /// The one file llama-gguf-split --merge makes of that split: every tensor,
 /// part 1's keys, split.count 0.
-pub(crate) fn write_merged_gguf(
+pub fn write_merged_gguf(
     path: &Path,
     metadata: &[(&str, GgufMetaValue)],
     tensors: &[(&str, &[u64])],
@@ -598,7 +592,7 @@ pub(crate) fn write_merged_gguf(
 /// Header of a structurally complete standalone `qwen35moe` checkpoint:
 /// every key `validate_qwen35_standalone_geometry` and the MoE loader
 /// require, with dims small enough to hand-write tensor payloads.
-pub(crate) fn qwen35_moe_standalone_metadata() -> Vec<(&'static str, GgufMetaValue)> {
+pub fn qwen35_moe_standalone_metadata() -> Vec<(&'static str, GgufMetaValue)> {
     vec![
         (
             "general.architecture",
@@ -635,9 +629,7 @@ pub(crate) fn qwen35_moe_standalone_metadata() -> Vec<(&'static str, GgufMetaVal
     ]
 }
 
-pub(crate) fn build_qwen35_moe_fixture(
-    tensors: &[(&str, &[u64], GgufTensorType, Vec<u8>)],
-) -> Vec<u8> {
+pub fn build_qwen35_moe_fixture(tensors: &[(&str, &[u64], GgufTensorType, Vec<u8>)]) -> Vec<u8> {
     let metadata = qwen35_moe_standalone_metadata();
     let descriptors: Vec<(&str, &[u64], GgufTensorType, &[u8])> = tensors
         .iter()
@@ -646,14 +638,14 @@ pub(crate) fn build_qwen35_moe_fixture(
     build_minimal_gguf(&metadata, &descriptors)
 }
 
-pub(crate) fn muse_glimmer_dflash_metadata() -> HashMap<String, GgufMetaValue> {
+pub fn muse_glimmer_dflash_metadata() -> HashMap<String, GgufMetaValue> {
     HashMap::from([(
         "general.architecture".to_string(),
         GgufMetaValue::String("dflash".to_string()),
     )])
 }
 
-pub(crate) fn complete_muse_glimmer_dflash_metadata() -> HashMap<String, GgufMetaValue> {
+pub fn complete_muse_glimmer_dflash_metadata() -> HashMap<String, GgufMetaValue> {
     let mut metadata = muse_glimmer_dflash_metadata();
     for (key, value) in [
         ("dflash.block_count", 5),
@@ -686,21 +678,21 @@ pub(crate) fn complete_muse_glimmer_dflash_metadata() -> HashMap<String, GgufMet
 
 /// Families of the import fixtures; each maps to one native prepare entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ImportFixtureFamily {
+pub enum ImportFixtureFamily {
     Qwen35,
     Qwen35Moe,
     Gemma4,
     MuseGlimmer,
 }
 
-pub(crate) struct ImportFixture {
+pub struct ImportFixture {
     pub name: &'static str,
     pub family: ImportFixtureFamily,
     pub main: PathBuf,
     pub companion: Option<PathBuf>,
 }
 
-pub(crate) const IMPORT_FIXTURE_NAMES: [&str; 5] = [
+pub const IMPORT_FIXTURE_NAMES: [&str; 5] = [
     "qwen35-dense-untied",
     "qwen35-dense-tied",
     "qwen35moe-3d-experts",
@@ -715,7 +707,7 @@ fn lcg_next(state: &mut u64) -> u64 {
     *state >> 33
 }
 
-pub(crate) fn fixture_bytes(seed: u64, len: usize) -> Vec<u8> {
+pub fn fixture_bytes(seed: u64, len: usize) -> Vec<u8> {
     let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
     (0..len).map(|_| lcg_next(&mut state) as u8).collect()
 }
@@ -734,7 +726,7 @@ fn f16_bits(value: f32) -> [u8; 2] {
 /// Random block payload for `ty` covering `elements` values, with every f16
 /// scale field overwritten by a small finite value so dequantized values stay
 /// finite on every path.
-pub(crate) fn fixture_payload(ty: GgufTensorType, elements: usize, seed: u64) -> Vec<u8> {
+pub fn fixture_payload(ty: GgufTensorType, elements: usize, seed: u64) -> Vec<u8> {
     let (block_elems, block_bytes, scale_offsets): (usize, usize, &[usize]) = match ty {
         GgufTensorType::F32 => {
             return fixture_f32(seed, elements, -1.0, 1.0)
@@ -895,8 +887,7 @@ fn qwen35moe_import_tensors() -> Vec<FixtureTensor> {
 }
 
 /// Writes import fixture `name` under `dir` (created) and returns its paths.
-#[cfg(test)]
-pub(crate) fn write_import_fixture(name: &str, dir: &Path) -> ImportFixture {
+pub fn write_import_fixture(name: &str, dir: &Path) -> ImportFixture {
     use GgufTensorType::*;
     fs::create_dir_all(dir).unwrap();
     match name {
@@ -1084,11 +1075,11 @@ pub(crate) fn write_import_fixture(name: &str, dir: &Path) -> ImportFixture {
 
 /// The checked-in converter output per import fixture, pinned to the live
 /// converter by `converter_output_equals_base_golden`.
-pub(crate) fn import_golden_root() -> PathBuf {
+pub fn import_golden_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/utils/testdata/gguf_import_golden")
 }
 
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+pub fn sha256_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
@@ -1101,7 +1092,7 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 
 /// `{name: {dtype, shape, sha256}}` of a safetensors file, the same JSON the
 /// real-file goldens use (dtype spelled as safetensors spells it).
-pub(crate) fn safetensors_manifest(path: &Path) -> serde_json::Value {
+pub fn safetensors_manifest(path: &Path) -> serde_json::Value {
     let bytes = fs::read(path).unwrap();
     let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
     let header: serde_json::Map<String, serde_json::Value> =
@@ -1128,7 +1119,7 @@ pub(crate) fn safetensors_manifest(path: &Path) -> serde_json::Value {
 }
 
 /// Config-normalized prefixes whose quantization entry carries `"layout": "t64"`.
-pub(crate) fn t64_prefixes(config: &serde_json::Value) -> BTreeSet<String> {
+pub fn t64_prefixes(config: &serde_json::Value) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for block in ["quantization", "quantization_config"] {
         if let Some(entries) = config.get(block).and_then(serde_json::Value::as_object) {
@@ -1142,15 +1133,9 @@ pub(crate) fn t64_prefixes(config: &serde_json::Value) -> BTreeSet<String> {
     out
 }
 
-fn write_json(path: &Path, value: &serde_json::Value) {
-    let mut text = serde_json::to_string_pretty(value).unwrap();
-    text.push('\n');
-    fs::write(path, text).unwrap();
-}
-
 /// Convert a fixture through the retained `mlx convert` oracle, without the
 /// native asset cache or a lease.
-pub(crate) async fn convert_import_fixture(fixture: &ImportFixture, output_dir: &Path) -> PathBuf {
+pub async fn convert_import_fixture(fixture: &ImportFixture, output_dir: &Path) -> PathBuf {
     use super::gguf::{GgufConversionOptions, convert_gguf_to_safetensors};
 
     let parent = fixture.main.parent().unwrap();
@@ -1212,79 +1197,6 @@ pub(crate) async fn convert_import_fixture(fixture: &ImportFixture, output_dir: 
     output_dir.to_path_buf()
 }
 
-/// With `MLX_CAPTURE_FIXTURE_GOLDEN=<dir>`, converts every import fixture
-/// through the explicit converter oracle and writes, per fixture: every
-/// non-weight file of the entry, one
-/// `<stem>.manifest.json` per safetensors file, `t64.json`, and
-/// `fixture.json` (sha256 of the fixture GGUFs, to catch builder drift).
-#[tokio::test]
-#[ignore = "writes goldens; set MLX_CAPTURE_FIXTURE_GOLDEN"]
-async fn capture_base_fixture_goldens() {
-    if !crate::test_support::in_own_process(
-        "utils::gguf_test_fixtures::capture_base_fixture_goldens",
-    ) {
-        return;
-    }
-    let Some(out_root) = std::env::var_os("MLX_CAPTURE_FIXTURE_GOLDEN").map(PathBuf::from) else {
-        panic!("set MLX_CAPTURE_FIXTURE_GOLDEN=<golden dir>");
-    };
-    let work = std::env::temp_dir().join(format!("mlx-fixture-golden-{}", uuid::Uuid::new_v4()));
-    for name in IMPORT_FIXTURE_NAMES {
-        let fixture = write_import_fixture(name, &work.join("src").join(name));
-        let entry = convert_import_fixture(&fixture, &work.join("cache").join(name)).await;
-        let out = out_root.join(name);
-        if out.exists() {
-            fs::remove_dir_all(&out).unwrap();
-        }
-        fs::create_dir_all(&out).unwrap();
-        let mut files: Vec<_> = fs::read_dir(&entry)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.is_file())
-            .collect();
-        files.sort();
-        for file in &files {
-            let file_name = file.file_name().unwrap().to_string_lossy().into_owned();
-            if file_name.starts_with('.') {
-                continue;
-            }
-            if let Some(stem) = file_name.strip_suffix(".safetensors") {
-                write_json(
-                    &out.join(format!("{stem}.manifest.json")),
-                    &safetensors_manifest(file),
-                );
-            } else {
-                fs::copy(file, out.join(&file_name)).unwrap();
-            }
-        }
-        let config: serde_json::Value =
-            serde_json::from_slice(&fs::read(entry.join("config.json")).unwrap()).unwrap();
-        write_json(
-            &out.join("t64.json"),
-            &serde_json::to_value(t64_prefixes(&config)).unwrap(),
-        );
-        let mut sources = BTreeMap::new();
-        sources.insert(
-            "main".to_string(),
-            serde_json::json!(sha256_hex(&fs::read(&fixture.main).unwrap())),
-        );
-        sources.insert(
-            "companion".to_string(),
-            fixture
-                .companion
-                .as_ref()
-                .map(|p| serde_json::json!(sha256_hex(&fs::read(p).unwrap())))
-                .unwrap_or(serde_json::Value::Null),
-        );
-        write_json(
-            &out.join("fixture.json"),
-            &serde_json::to_value(sources).unwrap(),
-        );
-        println!("captured {name}: {} files", files.len());
-    }
-    fs::remove_dir_all(&work).ok();
-}
-
 /// Invented GGUF GPT-2 vocabulary in the Qwen layout: the 256 byte-level
 /// symbols as NORMAL rows, then CONTROL `<|endoftext|>` / `<|im_start|>` /
 /// `<|im_end|>`, USER_DEFINED `<tool_call>` / `</tool_call>` / `<think>` /
@@ -1341,7 +1253,7 @@ pub fn qwen_tag_tokenizer_metadata(overrides: &[(&str, i32)]) -> HashMap<String,
 /// The dimensions of a synthetic Qwen3.5 checkpoint; the role-to-type class
 /// tables are fixed per family, the sizes are the checkpoint's or small ones.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Qwen35Geometry {
+pub struct Qwen35Geometry {
     pub hidden: u64,
     pub vocab: u64,
     pub heads: u64,
@@ -1363,7 +1275,7 @@ pub(crate) struct Qwen35Geometry {
 
 impl Qwen35Geometry {
     /// Ornith-1.5-35B Q4_K_M, with 4 decoder blocks.
-    pub(crate) const ORNITH_35B: Self = Self {
+    pub const ORNITH_35B: Self = Self {
         hidden: 2048,
         vocab: 248_320,
         heads: 16,
@@ -1383,7 +1295,7 @@ impl Qwen35Geometry {
 
     /// Qwen3.8-27B UD-Q4_K_XL, with 12 decoder blocks: enough for every
     /// (role, type) class of its header once.
-    pub(crate) const QWEN38_27B: Self = Self {
+    pub const QWEN38_27B: Self = Self {
         hidden: 5120,
         vocab: 248_320,
         heads: 24,
@@ -1402,7 +1314,7 @@ impl Qwen35Geometry {
     };
 
     /// The same class tables at dimensions small enough for a default test.
-    pub(crate) const fn small(self) -> Self {
+    pub const fn small(self) -> Self {
         let moe = self.experts > 0;
         Self {
             hidden: 256,
@@ -1469,7 +1381,7 @@ fn qwen35_classes(moe: bool, role: &str) -> &'static [GgufTensorType] {
 }
 
 /// A synthetic checkpoint's header and tensors at `geometry`.
-pub(crate) fn qwen35_geometry_checkpoint(
+pub fn qwen35_geometry_checkpoint(
     geometry: &Qwen35Geometry,
 ) -> (
     Vec<(String, GgufMetaValue)>,
@@ -1717,7 +1629,7 @@ pub(crate) fn qwen35_geometry_checkpoint(
 
 /// Writes a GGUF of `tensors` with [`fixture_payload`] values one tensor
 /// at a time; `ssm_a` rows are negative as a real decay is.
-pub(crate) fn write_streamed_gguf(
+pub fn write_streamed_gguf(
     path: &Path,
     metadata: &[(String, GgufMetaValue)],
     tensors: &[(String, Vec<u64>, GgufTensorType)],

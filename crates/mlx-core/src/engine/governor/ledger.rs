@@ -359,7 +359,7 @@ pub(crate) struct Logged {
 
 /// What the ledger knows of an open claim (Splash `ClaimState`).
 #[derive(Clone, Debug)]
-pub(crate) struct ClaimState {
+pub struct ClaimState {
     pub spec: ClaimSpec,
     /// The registered model whose pool its page needs and holds are in;
     /// 0: none.
@@ -910,7 +910,7 @@ pub struct LedgerSnapshot {
     pub oldest_waiting_ms: f64,
 }
 
-pub(crate) struct Ledger {
+pub struct Ledger {
     claims: BTreeMap<u64, ClaimState>,
     next_claim: u64,
     accounts: Vec<Account>,
@@ -1090,7 +1090,7 @@ impl Ledger {
         self.claims.remove(&claim.0);
     }
 
-    pub(crate) fn claim(&self, claim: ClaimId) -> Option<&ClaimState> {
+    pub fn claim(&self, claim: ClaimId) -> Option<&ClaimState> {
         self.claims.get(&claim.0)
     }
 

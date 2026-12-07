@@ -7,8 +7,8 @@
 //! 4. Forward with cache
 //! 5. Numerical properties
 
-use super::mlp::MLP;
-use crate::array::MxArray;
+use mlx_core::array::MxArray;
+use mlx_core::transformer::mlp::MLP;
 
 #[cfg(test)]
 mod tests {

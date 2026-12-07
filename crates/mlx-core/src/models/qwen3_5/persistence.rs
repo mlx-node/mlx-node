@@ -644,6 +644,20 @@ pub(crate) fn mtp_norms_need_shift(
     Ok(need)
 }
 
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod test_hooks {
+    use std::collections::HashMap;
+
+    use napi::bindgen_prelude::*;
+
+    use crate::array::MxArray;
+
+    pub fn mtp_norms_need_shift(params: &HashMap<String, MxArray>, family: &str) -> Result<bool> {
+        super::mtp_norms_need_shift(params, family)
+    }
+}
+
 /// Shared pre-transform sanitization for Qwen3.5 dense and MoE:
 /// detects raw-HF conv1d layout (`needs_norm_fix`), dequantizes FP8
 /// `weight_scale_inv` pairs, probes raw MTP norms, and runs the shared

@@ -893,10 +893,12 @@ impl MuseGlimmerConfig {
 /// the SAME JSON this module's tests validate. Two hand-written copies of the
 /// checkpoint shape would let one drift into describing a model the parser would
 /// reject.
-#[cfg(test)]
-pub(crate) mod fixtures {
+#[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(not(test), allow(dead_code))]
+#[doc(hidden)]
+pub mod fixtures {
     /// The two parallel per-layer tables at full length, as JSON array bodies.
-    pub(crate) fn layer_tables(layers: usize) -> (String, String) {
+    pub fn layer_tables(layers: usize) -> (String, String) {
         let kinds: Vec<String> = (0..layers)
             .map(|i| {
                 if (layers - 1 - i).is_multiple_of(4) {
@@ -920,7 +922,7 @@ pub(crate) mod fixtures {
 
     /// The real checkpoint's text_config, trimmed to the fields under test.
     /// layer_types / layer_rope_theta are given at full length by the helper.
-    pub(crate) fn text_config_json(layers: usize) -> String {
+    pub fn text_config_json(layers: usize) -> String {
         let (kinds, thetas) = layer_tables(layers);
         format!(
             r#"{{
@@ -943,7 +945,7 @@ pub(crate) mod fixtures {
 
     /// Only the fields the parser requires: every `#[serde(default)]` field is
     /// omitted so the documented defaults are what gets exercised.
-    pub(crate) fn minimal_text_config_json(layers: usize) -> String {
+    pub fn minimal_text_config_json(layers: usize) -> String {
         let (kinds, thetas) = layer_tables(layers);
         format!(
             r#"{{
@@ -964,7 +966,7 @@ pub(crate) mod fixtures {
     /// written to a temp dir: `tempfile` is not a dependency of this workspace,
     /// so the validating core takes `&str` and `from_path` is a thin I/O shim
     /// over it. Not one asserted value changed.
-    pub(crate) fn config_json(text: &str) -> String {
+    pub fn config_json(text: &str) -> String {
         format!(
             r#"{{"model_type":"muse_glimmer","image_token_id":200092,
                  "video_token_id":200091,"out_hidden_size":6144,

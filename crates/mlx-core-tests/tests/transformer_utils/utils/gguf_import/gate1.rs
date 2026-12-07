@@ -4,17 +4,17 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::gate::{manifest_owned, preload_input};
-use super::{
+use mlx_core::array::clear_cache;
+use mlx_core::utils::gguf::{GgufFile, GgufTensorType, NativeGgufFamily};
+use mlx_core::utils::gguf_gpu::test_hooks::{band_offset_rule, gpu_kind_for};
+use mlx_core::utils::gguf_import::gate::{
+    gguf_name_to_hf_for_metadata, manifest_owned, preload_input,
+};
+use mlx_core::utils::gguf_import::{
     GgufPreload, LoadStats, PreloadFile, PreloadInput, ReadConfig, RepackBackend, Route, route_for,
 };
-use crate::array::clear_cache;
-use crate::utils::gguf::{
-    GgufFile, GgufTensorType, NativeGgufFamily, gguf_name_to_hf_for_metadata,
-};
-use crate::utils::gguf_gpu::{band_offset_rule, gpu_kind_for};
-use crate::utils::gguf_plan::ImportPlan;
-use crate::utils::gguf_read::plan_reads;
+use mlx_core::utils::gguf_plan::ImportPlan;
+use mlx_core::utils::gguf_read::test_hooks::plan_reads;
 
 const FLIP_MODEL: &str = "qwen38-27b";
 const REQUIRED_MODELS: [&str; 8] = [
@@ -459,7 +459,7 @@ fn planned_routes(
         if let Route::Gpu(kind, layout) = routes[band.tensor]
             && !band.src_off.is_multiple_of(band_offset_rule(kind))
         {
-            routes[band.tensor] = if kind.is_kquant() {
+            routes[band.tensor] = if mlx_core::utils::gguf_gpu::test_hooks::is_kquant(kind) {
                 Route::CpuKQuant(layout)
             } else {
                 Route::CpuAffine
@@ -1052,13 +1052,12 @@ pub(crate) fn run() {
     println!("G1_OK files={completed} flip_cases={flip_passed}");
 }
 
-#[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::utils::gguf::{GgufMetaValue, GgufTensorInfo};
-    use crate::utils::gguf_plan::OutputRole;
+    use mlx_core::utils::gguf::{GgufMetaValue, GgufTensorInfo};
+    use mlx_core::utils::gguf_plan::OutputRole;
 
     fn tensor(
         name: &str,

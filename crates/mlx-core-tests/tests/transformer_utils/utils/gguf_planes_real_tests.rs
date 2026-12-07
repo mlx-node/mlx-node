@@ -7,16 +7,16 @@ use std::path::Path;
 use napi::{Error, Result};
 use sha2::{Digest, Sha256};
 
-use crate::array::{DType, MxArray};
-use crate::engine::checkpoint_source::{native_import_plans, open_gguf_main};
-use crate::utils::gguf::NativeGgufFamily;
-use crate::utils::gguf_import::{ImportProbe, RawTensors, ReadConfig, RepackBackend};
-use crate::utils::gguf_plan::ImportPlan;
-use crate::utils::gguf_planes::{
+use mlx_core::array::{DType, MxArray};
+use mlx_core::engine::checkpoint_source::{native_import_plans, open_gguf_main};
+use mlx_core::utils::gguf::NativeGgufFamily;
+use mlx_core::utils::gguf_import::{ImportProbe, RawTensors, ReadConfig, RepackBackend};
+use mlx_core::utils::gguf_plan::ImportPlan;
+use mlx_core::utils::gguf_planes::{
     PlanesDevice, PlanesTensor, plan_planes, prepare_planes, repack_band,
 };
-use crate::utils::gguf_read::PageCacheMode;
-use crate::utils::gguf_source::GgufSourceSet;
+use mlx_core::utils::gguf_read::PageCacheMode;
+use mlx_core::utils::gguf_source::GgufSourceSet;
 
 /// The Qwen3.8-27B UD-Q4_K_XL GGUF that `MLX_TEST_QWEN38_27B_GGUF` names.
 pub(crate) fn real_gguf() -> String {
@@ -66,7 +66,7 @@ pub(crate) fn import_real(probe: &ImportProbe) -> Result<(RawTensors, ImportPlan
     let (_, plan, _) = native_import_plans(NativeGgufFamily::Qwen35, (path, &main.header), None)?;
     let set = GgufSourceSet::open(&[(path, header.clone(), identity)], None)?;
     let handle = &set.main[0];
-    let raw = crate::utils::gguf_import::read_gguf_tensors_with(
+    let raw = mlx_core::utils::gguf_import::read_gguf_tensors_with(
         &handle.file,
         handle,
         &plan,
@@ -163,7 +163,7 @@ unsafe extern "C" {
 
 /// ggml's `dequantize_row_*` of one row of `k` values.
 fn ggml_row(fmt: u32, src: &[u8], dst: &mut [f32]) {
-    use crate::utils::gguf_planes::{
+    use mlx_core::utils::gguf_planes::{
         FMT_IQ3S, FMT_IQ4NL, FMT_IQ4XS, FMT_Q3K, FMT_Q4K, FMT_Q5K, FMT_Q6K,
     };
     let k = dst.len() as i64;
@@ -231,10 +231,10 @@ fn against_ggml(fmt: u32, native: &[u8], dec: &[u16], rows: usize, k: usize) -> 
 /// The native bytes of every source of `t`, rows in planes order.
 fn native_rows(
     file: &std::fs::File,
-    header: &crate::utils::gguf::GgufFile,
+    header: &mlx_core::utils::gguf::GgufFile,
     t: &PlanesTensor,
 ) -> Result<Vec<u8>> {
-    use crate::utils::gguf_read::ReadAt;
+    use mlx_core::utils::gguf_read::ReadAt;
     let mut out = Vec::new();
     for (name, _) in &t.sources {
         let info = header

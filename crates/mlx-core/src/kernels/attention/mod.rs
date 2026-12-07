@@ -217,7 +217,7 @@ pub(crate) fn sdpa_prefill_d256_causal_valid_gated(
 /// - CUDA: `mlx_sdpa_tc_few_masked_cuda` for `D in {128, 256}`, `Q in 1..=8`, BF16.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn sdpa_draft_masked(
+pub fn sdpa_draft_masked(
     queries: &MxArray,
     keys: &MxArray,
     values: &MxArray,
@@ -281,7 +281,7 @@ pub(crate) fn sdpa_draft_masked_batched(
 /// post-SDPA `[B, Hq, T, D] -> [B, T, Hq, D]` transpose copy.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn sdpa_draft_masked_bthd(
+pub fn sdpa_draft_masked_bthd(
     queries: &MxArray,
     keys: &MxArray,
     values: &MxArray,
