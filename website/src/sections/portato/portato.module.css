@@ -92,11 +92,3 @@ a.action {
   text-align: center;
   white-space: normal;
 }
-
-/* The Work window is 1120 wide from 1184 px, like the hero's window: it reaches 24 px past the 1072 px column on each
-   side, so both windows are drawn at the same size and scale. */
-@media (min-width: 1184px) {
-  .outdent {
-    margin-inline: -24px;
-  }
-}

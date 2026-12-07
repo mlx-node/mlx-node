@@ -5,6 +5,7 @@ import Closing from '../src/sections/Closing' with { island: 'visible' };
 import Faq from '../src/sections/Faq' with { island: 'visible' };
 import Hero from '../src/sections/Hero';
 import HeroBackdrop from '../src/sections/HeroBackdrop' with { island: 'idle' };
+import HeroModes from '../src/sections/HeroModes' with { island: 'idle' };
 import Libraries from '../src/sections/Libraries' with { island: 'visible' };
 import Measured from '../src/sections/Measured' with { island: 'visible' };
 import Models from '../src/sections/Models' with { island: 'visible' };
@@ -24,9 +25,9 @@ import SiteTop from '../src/sections/SiteTop' with { island: 'load' };
 
 /**
  * The Portato page: the app first, then mlx-node, the engine inside it, and the proof. Islands carry only plain data
- * across their boundary; the mode picker, the What's new tour and the menu bar command are islands placed inside static
- * sections. The hero, the bento and most sections are static HTML: their pictures are Portato's own components
- * rendered at build time.
+ * across their boundary; the hero's Chat and Work switch, the mode picker, the What's new tour and the menu bar command
+ * are islands placed inside static sections. The hero, the bento and most sections are static HTML: their pictures are
+ * Portato's own components rendered at build time.
  * Three islands touch them once the page is idle: the picture island draws the photo tile of the bento's chat picture
  * again, live, the bento island plays each bento picture once as it scrolls into view, and the Remote island plays its
  * two pictures once. The Control Panel tour hydrates when the browser is idle, so its frame is sized before a reader
@@ -39,7 +40,7 @@ export default function Landing() {
       <main id="content">
         <div className="hero-band">
           <HeroBackdrop />
-          <Hero />
+          <Hero modes={<HeroModes />} />
         </div>
         <PortatoBento />
         <ChatWork picker={<ModePicker />} />

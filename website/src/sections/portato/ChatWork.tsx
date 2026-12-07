@@ -1,8 +1,5 @@
-import { MockFigure } from '@/portato/MockFigure';
 import { ModeExamples } from '@/portato/ModeExamples';
 import { MODES, modeName, modeNote } from '@/portato/permission-modes';
-import { WorkPane } from '@/portato/WorkPane';
-import { WorkWindow } from '@/portato/WorkWindow';
 import { JoinedCells, type JoinedCell } from '@/ui/JoinedCells';
 import { SectionHeader } from '@/ui/SectionHeader';
 import { TermList } from '@/ui/TermList';
@@ -24,21 +21,8 @@ const CELLS: JoinedCell[] = [
 ];
 
 /**
- * The Work window's height. Its thread (turn 6 of the recorded session, whole) needs a window of 1,007 px in Chromium
- * (Firefox and WebKit not measured); 1,024 holds it with room to spare, so the window never scrolls.
- */
-const WORK_HEIGHT = 1024;
-
-/**
- * The Work pane's smallest good width. Every row (the Ran rows' commands take an ellipsis) holds on one line down to
- * 360 px in Chromium (Firefox and WebKit not measured). 456 is kept from the earlier picture, so the text reads at
- * the same size as before.
- */
-const PANE_MIN = 456;
-
-/**
- * The two modes as a joined pair, the permission modes with the app's own control (`picker`, an island the page
- * passes in) beside one edit as each mode meets it, then Portato's Work window drawn with its own components. Without
+ * The two modes as a joined pair, then the permission modes with the app's own control (`picker`, an island the page
+ * passes in) beside one edit as each mode meets it. The Work window itself is in the hero's picture. Without
  * JavaScript the modes are a list and the edit shows Ask.
  */
 export default function ChatWork({ picker }: { picker: ReactNode }) {
@@ -72,16 +56,6 @@ export default function ChatWork({ picker }: { picker: ReactNode }) {
               </p>
             </div>
             <ModeExamples />
-          </div>
-          <div className={styles.outdent}>
-            <MockFigure
-              max={1120}
-              label="Portato's Work window in Bypass mode, in the woff-build repository. The agent shows its change to the Yarn settings as a diff, commits and pushes it to pull request 91, waits for the CI run and reports what it found and did."
-              caption="Work mode in Bypass, fixing the CI of a dependency upgrade pull request. Portato's own interface, showing a recorded session. Speeds and times are scaled to the current engine (PR #456); the steps and tokens are as recorded."
-              wide={<WorkWindow height={WORK_HEIGHT} />}
-              narrow={<WorkPane />}
-              paneMin={PANE_MIN}
-            />
           </div>
         </div>
       </div>

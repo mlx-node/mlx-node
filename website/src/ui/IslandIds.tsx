@@ -18,6 +18,7 @@ const SLOTS = {
   'whats-new': 11,
   changelog: 12,
   toc: 13,
+  'hero-modes': 14,
 } as const;
 
 export type IslandName = keyof typeof SLOTS;

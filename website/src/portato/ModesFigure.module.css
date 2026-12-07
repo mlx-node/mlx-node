@@ -1,0 +1,62 @@
+/* The switch (sections/HeroModes) sits over the window; its narrow form sits above the pane. */
+.stage {
+  position: relative;
+}
+
+/* Both windows in one cell: the cell has the taller one's height, so a switch never moves the page. */
+.views {
+  display: grid;
+}
+
+/* A grid item takes z-index without a position: the incoming window fades in over the outgoing one. */
+.view {
+  display: flex;
+  min-width: 0;
+  grid-area: 1 / 1;
+  flex-direction: column;
+}
+
+.view[data-off],
+.caption[data-off] {
+  visibility: hidden;
+}
+
+/* The pane fills the cell (the Work pane is taller than the Chat pane), so its message box sits at the bottom. */
+.narrow {
+  display: flex;
+  width: 100%;
+  max-width: 720px;
+  flex: 1;
+  flex-direction: column;
+  align-self: center;
+}
+
+@container mock (min-width: 840px) {
+  .narrow {
+    display: none;
+  }
+}
+
+.paneFrame {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
+.paneFrame :global(.portato) {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
+.paneFrame :global(.portato) > :last-child {
+  margin-top: auto;
+}
+
+.captions {
+  display: grid;
+}
+
+.caption {
+  grid-area: 1 / 1;
+}

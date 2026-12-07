@@ -836,6 +836,11 @@ const GLUE = [
       'transition={{ duration: enter.duration, ease: [...enter.ease] }}',
     ],
   },
+  {
+    app: 'packages/dashboard/ui/src/pages/chat/thread-bar.tsx',
+    glue: 'website/src/sections/HeroModes.tsx',
+    needles: ["label: value === 'work' ? CHAT.modeWork : CHAT.modeChat,", 'label={CHAT.mode}'],
+  },
 ];
 /** The text of `function name(` up to its closing brace at the start of a line, white space squashed. */
 const functionText = (text, name) => {
