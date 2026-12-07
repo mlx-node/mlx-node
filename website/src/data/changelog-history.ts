@@ -1,0 +1,329 @@
+import type { ChangelogEntry } from '@dashboard/lib/changelog';
+
+/**
+ * The demos the site keeps: each one a past highlight's (src/portato/past-demos.tsx), plus the two Peek demos of the
+ * landing page's `#more` section.
+ */
+export const PAST_DEMO_KEYS = [
+  'warm-start',
+  'engine-control',
+  'recommended-model',
+  'web-search-duckduckgo',
+  'gmail-route',
+  'qwen4-model',
+  'peek-dev-server',
+  'code-preview',
+] as const;
+
+export type PastDemoKey = (typeof PAST_DEMO_KEYS)[number];
+
+/**
+ * Every released version before the app's newest one, newest first. The app ships only its newest entry
+ * (packages/dashboard/ui/src/lib/changelog.ts); `/changelog` lists both (src/portato/changelog.ts).
+ */
+export const CHANGELOG_HISTORY: readonly ChangelogEntry<PastDemoKey>[] = [
+  {
+    version: '0.0.30',
+    date: '2026-12-06',
+    highlights: [
+      {
+        title: 'Web search with no API key',
+        text: 'Choose DuckDuckGo on the Web Search page with Crawler off to search the web and read approved pages directly in Chat and Work. No account or API key needed.',
+        demo: 'web-search-duckduckgo',
+      },
+      {
+        title: 'Gmail in Chat and Work',
+        text: 'Connect up to 5 Gmail accounts and ask what needs your reply. Gmail connects directly to Google with no Portato server, and only you can send.',
+        demo: 'gmail-route',
+      },
+      {
+        title: 'Qwen4-35B-A3B on Apple Silicon',
+        text: 'Qwen4-35B-A3B is the new recommended default on Apple Silicon Macs with at least 32 GB of memory. It brings vision, up to 1M context depending on available memory, and fast speculative answers.',
+        demo: 'qwen4-model',
+      },
+    ],
+    changes: [
+      {
+        type: 'new',
+        text: 'On Apple Silicon Macs with 64 GB or more of memory, Qwen4-35B-A3B defaults to the higher-precision UD-Q6_K build (51.9 GB), while UD-Q4_K_XL (47.4 GB) remains available for Macs with at least 32 GB; both stream Q8_0 Engram weights from SSD, and Inkling-2-Mini stays the default on Macs under 32 GB, Windows, and Linux.',
+        pr: 495,
+      },
+      {
+        type: 'improved',
+        text: 'Default sampling settings now match official model-card presets across Qwen4, Qwen3.5/3.6/3.8, Qwen3, and Gemma 4 (including thinking and non-thinking modes where supported), and follow per-model defaults from generation_config.json and GGUF metadata unless overridden.',
+        pr: 495,
+      },
+      {
+        type: 'improved',
+        text: 'Metal decode and speculative-drafting optimizations keep the draft head active on longer contexts and reduce GPU sync waits for faster Qwen4-35B-A3B replies, especially across concurrent chats.',
+        pr: 495,
+      },
+      {
+        type: 'improved',
+        text: 'Portato now opens straight into the workspace while scanning your models folder in the background, showing placeholders in Overview Health and a Scanning models status on the Models page.',
+        pr: 494,
+      },
+      {
+        type: 'improved',
+        text: 'The Sessions page now fills in prefill stats from saved SQLite trace records when a session log does not include prefill counts.',
+        pr: 494,
+      },
+      {
+        type: 'new',
+        text: 'Connect Gmail from the Tools menu or Settings › Integrations, where GitHub sign-in also moved from Coding.',
+        pr: 486,
+      },
+      {
+        type: 'new',
+        text: 'Your Gmail sign-in stays in the macOS Keychain, Windows Credential Manager or system keyring, and by default Chat asks before searching the web after reading mail.',
+        pr: 486,
+      },
+      {
+        type: 'new',
+        text: 'Sending a Gmail draft waits 5 seconds with an Undo button, and each draft shows which account it sends from.',
+        pr: 487,
+      },
+      {
+        type: 'new',
+        text: 'Gmail settings open with a route view showing the Gmail connection goes straight to Google with no Portato server, alongside the Work access note.',
+        pr: 489,
+      },
+      {
+        type: 'improved',
+        text: 'Your chosen search provider and separate Firecrawl Crawler toggle on the Web Search page keep working as before; select DuckDuckGo with Crawler off for direct page reads in Chat and Work.',
+        pr: 490,
+      },
+      {
+        type: 'new',
+        text: 'Set the default permission mode for new Work conversations in Settings › Coding › Work.',
+        pr: 484,
+      },
+      {
+        type: 'improved',
+        text: 'Portato no longer preloads a model when the window opens, so memory stays free until you send a message.',
+        pr: 485,
+      },
+      {
+        type: 'improved',
+        text: 'Chat uses a 48% smaller system prompt, and PDF pages are marked as data in Chat and Work.',
+        pr: 483,
+      },
+      {
+        type: 'improved',
+        text: 'Qwen 3.8 Flash Next and Inkling-2-Mini load and answer faster on NVIDIA GPUs and Windows ARM64, with faster disk cache reuse.',
+        pr: 474,
+      },
+      {
+        type: 'fixed',
+        text: 'Qwen4 follow-up turns with cached images in memory now run alongside other chats, and the Engine and Overview pages show waiting for active turns instead of no free lane during exclusive turns.',
+        pr: 491,
+      },
+    ],
+  },
+  {
+    version: '0.0.28',
+    date: '2026-12-04',
+    highlights: [
+      {
+        title: 'Faster first answer',
+        text: 'Portato loads your model as soon as the window opens, so your first message no longer waits for it.',
+        demo: 'warm-start',
+      },
+      {
+        title: 'Start and stop the engine on the Engine page',
+        text: 'The Engine page has a Start engine and a Stop engine button. The menu bar icon no longer has them.',
+        demo: 'engine-control',
+      },
+      {
+        title: 'Inkling-2-Mini is the recommended model',
+        text: 'A new setup suggests Inkling-2-Mini first, and the model list shows it at the top.',
+        demo: 'recommended-model',
+      },
+    ],
+    changes: [
+      {
+        type: 'improved',
+        text: 'Inkling-2-Mini prepares its GPU kernels while it loads, so its first answer starts sooner.',
+        pr: 469,
+      },
+      {
+        type: 'improved',
+        text: 'Model caches are kept in ~/.cache/mlx-node. The app leaves the old ~/.mlx-node/cache folder as it is.',
+        pr: 469,
+      },
+      {
+        type: 'improved',
+        text: 'The Chat item in the sidebar opens the conversation that is answering right now, if there is one.',
+        pr: 469,
+      },
+      { type: 'improved', text: 'The Now strip on the Engine page shows Tokens generated and Disk cache.', pr: 469 },
+      {
+        type: 'new',
+        text: 'This window: after an update, Portato shows what changed. Open it again from the command palette or Settings.',
+        pr: 471,
+      },
+      {
+        type: 'new',
+        text: 'Portato tells you when an update is ready, in the sidebar and with a notification. Restart from there or from Settings.',
+        pr: 475,
+      },
+      {
+        type: 'new',
+        text: 'Type /export-for-debug in a conversation, or use Export for debug… on the Sessions page, to save it as a zip for a bug report. Portato takes out keys and private data first, and you review the rest before you share it.',
+        pr: 478,
+      },
+      {
+        type: 'new',
+        text: 'Ask Portato how to set it up or how to report a problem. Its built-in help answers in Chat and Work.',
+        pr: 477,
+      },
+      {
+        type: 'improved',
+        text: 'The model knows it runs in Portato, which model it is, and where its weights are on your Mac.',
+        pr: 477,
+      },
+      {
+        type: 'improved',
+        text: 'After you switch models in a conversation, the new model is told which model it is now.',
+        pr: 479,
+      },
+      { type: 'improved', text: 'Work shows commands and diffs in color.', pr: 477 },
+      {
+        type: 'new',
+        text: 'The Engine and Overview pages warn you when memory is tight or the cache cannot save.',
+        pr: 470,
+      },
+      {
+        type: 'fixed',
+        text: 'When your Mac is short on memory, Inkling-2 still saves and restores a conversation instead of reading it all again.',
+        pr: 470,
+      },
+      { type: 'fixed', text: 'Chat opens at the latest message when you come back to it from another page.', pr: 476 },
+      {
+        type: 'fixed',
+        text: 'A message no longer fails after you pick a new model for a conversation that was closed.',
+        pr: 479,
+      },
+    ],
+  },
+  {
+    version: '0.0.27',
+    date: '2026-12-01',
+    highlights: [
+      {
+        title: 'Inkling-2-Mini is much faster',
+        text: 'It writes answers faster and reads long prompts in far less time.',
+      },
+      {
+        title: 'Colored code in Chat and Work',
+        text: 'Code blocks in replies are colored for their language, in light and dark.',
+      },
+      {
+        title: 'See what fills the context',
+        text: 'The Context panel shows how much of the model’s context window a conversation uses, and what takes the room.',
+      },
+    ],
+    changes: [
+      { type: 'new', text: 'Qwen3 MoE models and quantized Qwen3 models run, also from GGUF files.', pr: 454 },
+      {
+        type: 'new',
+        text: 'Pictures you sent show as thumbnails that open in a viewer, and you can copy them.',
+        pr: 451,
+      },
+      { type: 'new', text: 'A Licenses tab in Settings lists the third-party software in the app.', pr: 452 },
+      {
+        type: 'improved',
+        text: 'A new chat in the same folder reuses the saved start of earlier ones, so a long setup is not read again.',
+        pr: 459,
+      },
+      {
+        type: 'improved',
+        text: 'On DGX Spark, Inkling-2-Mini and Qwen3.5 MoE read prompts much faster.',
+        pr: 458,
+      },
+      {
+        type: 'improved',
+        text: 'Work runs a newer agent that keeps its token count right after Compact and Stop.',
+        pr: 460,
+      },
+      {
+        type: 'fixed',
+        text: 'A new conversation stays in the list while its first answer waits for the model.',
+        pr: 451,
+      },
+      {
+        type: 'fixed',
+        text: 'Opening a newer Portato while an older copy runs no longer quietly brings up the old one.',
+        pr: 447,
+      },
+      { type: 'fixed', text: 'On Windows and Linux the title bar lines up with the sidebar.', pr: 447 },
+    ],
+  },
+  {
+    version: '0.0.26',
+    date: '2026-11-29',
+    highlights: [
+      {
+        title: 'Token activity on the Overview',
+        text: 'See your tokens per day over the last year, with your peak day, longest turn and streaks.',
+      },
+      {
+        title: 'One Settings page',
+        text: 'Theme, model colors, fonts, the GitHub sign-in and your data folders are now in one place. Press ⌘, to open it.',
+      },
+      {
+        title: 'Portato on DGX Spark',
+        text: 'A Linux build for NVIDIA DGX Spark, installed as a .deb. The app tells you when a new version is out.',
+      },
+    ],
+    changes: [
+      {
+        type: 'new',
+        text: 'Links to GitHub pull requests, issues and commits in a conversation show their title and state.',
+        pr: 439,
+      },
+      { type: 'new', text: 'Commands the agent ran show the logo of the program, such as git, npm or cargo.', pr: 439 },
+      { type: 'improved', text: 'Prompts are read faster on Apple Silicon, with a newer MLX.', pr: 442 },
+    ],
+  },
+  {
+    version: '0.0.25',
+    date: '2026-11-29',
+    highlights: [
+      {
+        title: 'A new model picker',
+        text: 'Chat, Work and System One share one model menu: recommended models on top, the rest under More models.',
+      },
+      {
+        title: 'Pictures in Work',
+        text: 'Attach pictures to a Work message when the model can see images.',
+      },
+    ],
+    changes: [
+      { type: 'new', text: 'Hy4-flash and Qwen 3.8 Flash Next can read pictures.', pr: 435 },
+      {
+        type: 'new',
+        text: 'On Windows with an NVIDIA GPU (preview), several chats run at once and earlier prompts are kept on the SSD.',
+        pr: 434,
+      },
+      { type: 'improved', text: 'The conversation scrolls smoothly while an answer comes in.', pr: 433 },
+      { type: 'fixed', text: 'The conversation list no longer jumps when you switch conversations.', pr: 433 },
+      {
+        type: 'fixed',
+        text: 'The server stops a waiting model load when the app that asked for it goes away.',
+        pr: 431,
+      },
+    ],
+  },
+  {
+    version: '0.0.24',
+    date: '2026-11-27',
+    highlights: [
+      {
+        title: 'The first Portato release',
+        text: 'A menu bar app for local models: Chat, Work in a folder, and the Control Panel to watch the engine.',
+      },
+    ],
+    changes: [{ type: 'new', text: 'Downloads for Macs with Apple Silicon, and a preview for Windows on Arm.' }],
+  },
+];

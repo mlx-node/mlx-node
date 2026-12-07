@@ -27,10 +27,12 @@ const DASH = at('../packages/dashboard/ui/src');
 /** markstream's optional peers, as the app's own build aliases them (packages/dashboard/ui/vite.config.ts). */
 const MARKSTREAM_OFF = `${DASH}/lib/markstream-off.ts`;
 const PORTATO_CSS = at('./src/portato/portato.css');
+/** The app's demo styles of past highlights, moved here: scoped as the app's own. */
+const PAST_DEMOS_CSS = at('./src/portato/past-demos.module.css');
 
 function isPortatoCss(file: string): boolean {
   const path = file.split('?')[0] ?? '';
-  return path.startsWith(`${DASH}/`) || path === PORTATO_CSS;
+  return path.startsWith(`${DASH}/`) || path === PORTATO_CSS || path === PAST_DEMOS_CSS;
 }
 
 export default defineConfig({
@@ -57,7 +59,7 @@ export default defineConfig({
       packages: { '@radix-ui/react-portal': at('./src/portato/portal.site.tsx') },
     }),
     islandHtml(),
-    codeTokens(`${DASH}/shell/whats-new-demos.tsx`),
+    codeTokens(at('src/portato/past-demos.tsx')),
     portatoClock({
       root: DASH,
       files: ['lib/format.ts', 'lib/range.ts', 'pages/overview.tsx', 'pages/overview/token-activity.tsx'],
