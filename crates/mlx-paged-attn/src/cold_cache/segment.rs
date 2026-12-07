@@ -16,7 +16,9 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use super::aligned_io::{AlignedIoBuf, IO_ALIGN, pread_exact, pread_up_to};
+use super::aligned_io::{
+    AlignedIoBuf, IO_ALIGN, pread_exact, pread_up_to, try_lock_segment_exclusive, unlock_segment,
+};
 use super::{ColdCacheFingerprint, ColdCacheKey};
 
 /// Default preallocated target size per cold KV segment (256 MiB).
@@ -104,6 +106,11 @@ pub(super) struct SegmentMeta {
     /// Committed disk size of this segment (exact multiple of `IO_ALIGN`).
     pub write_cursor: u64,
     pub sealed: bool,
+    /// True when this manager currently holds the per-open-file-description
+    /// exclusive lock (`flock` / `LockFileEx`) on `self.file`. Tracked
+    /// explicitly because Windows `LockFileEx` is NOT re-entrant on the same
+    /// handle.
+    pub holds_lock: bool,
     pub max_last_access: u128,
     pub live_keys: HashSet<ColdCacheKey>,
     /// Older segment IDs whose on-disk data records are suppressed by tombstones
@@ -117,6 +124,37 @@ impl SegmentMeta {
         self.tombstone_deps
             .iter()
             .any(|dep| *dep != self.id && segments.contains_key(dep))
+    }
+
+    /// Acquire the non-blocking exclusive per-open-file-description lock on
+    /// `self.file`, returning `true` immediately when this manager already
+    /// holds it (safe on both Unix `flock` and non-reentrant Windows
+    /// `LockFileEx`).
+    pub(super) fn try_acquire_exclusive_lock(&mut self) -> bool {
+        if self.holds_lock {
+            return true;
+        }
+        if try_lock_segment_exclusive(&self.file) {
+            self.holds_lock = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Release the exclusive lock on `self.file` if held by this manager.
+    pub(super) fn release_exclusive_lock(&mut self) {
+        if self.holds_lock {
+            unlock_segment(&self.file);
+            self.holds_lock = false;
+        }
+    }
+
+    /// Seal this segment and release its exclusive active-writer lock so
+    /// other managers/processes may safely evict it when LRU requires.
+    pub(super) fn seal(&mut self) {
+        self.sealed = true;
+        self.release_exclusive_lock();
     }
 }
 
@@ -216,17 +254,22 @@ impl SegmentTable {
         });
     }
 
-    /// Reap all non-busy segments with zero live keys and zero surviving
-    /// `tombstone_deps` (cascading until fixed point). Returns `(file_name, write_cursor)`
-    /// pairs removed from `self.segments`.
+    /// Reap all non-busy, unlocked segments with zero live keys and zero
+    /// surviving `tombstone_deps` (cascading until fixed point). Returns
+    /// `(file_name, write_cursor)` pairs removed from `self.segments`.
+    ///
+    /// Checks `try_lock_segment_exclusive` before removing so a second manager
+    /// can never reap a segment actively owned by another writer.
     pub(super) fn take_all_dead_reclaimable(&mut self) -> Vec<(String, u64)> {
         let mut reclaimed = Vec::new();
+        let mut locked_elsewhere = HashSet::new();
         loop {
             let next_dead = self
                 .segments
                 .values()
                 .find(|seg| {
                     seg.live_keys.is_empty()
+                        && !locked_elsewhere.contains(&seg.id)
                         && !self.is_busy_active(seg.id)
                         && !seg.has_live_tombstone_deps(&self.segments)
                 })
@@ -234,7 +277,16 @@ impl SegmentTable {
             let Some(dead_id) = next_dead else {
                 break;
             };
-            if let Some(seg) = self.segments.remove(&dead_id) {
+            let lock_ok = self
+                .segments
+                .get_mut(&dead_id)
+                .is_some_and(SegmentMeta::try_acquire_exclusive_lock);
+            if !lock_ok {
+                locked_elsewhere.insert(dead_id);
+                continue;
+            }
+            if let Some(mut seg) = self.segments.remove(&dead_id) {
+                seg.seal();
                 if self.active_seg_id == Some(dead_id) {
                     self.active_seg_id = None;
                 }

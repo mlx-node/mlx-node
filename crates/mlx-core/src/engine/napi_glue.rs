@@ -234,16 +234,19 @@ where
                 .wait_for_credit(&cancelled, &stop_requested, &stream_rx)
                 .await
             {
-                if stream_rx.is_stalled_aborted() {
-                    // Drain queued non-terminal deltas until we reach the
-                    // terminal stall-timeout error and forward it to JS.
-                    while let Some(next) =
-                        recv_coerced(&mut stream_rx, tool_schemas.as_deref()).await
-                    {
-                        if matches!(&next, Err(_) | Ok(ChatStreamChunk { done: true, .. })) {
-                            let _ = dispatch(next);
-                            break;
+                // Hard cancel or backpressure stall timeout: discard this
+                // pending delta and any further queued deltas, then forward
+                // the single terminal outcome (`done: true` or `Err`) so
+                // callers waiting on the native terminal callback never hang.
+                while let Some(next) = recv_coerced(&mut stream_rx, tool_schemas.as_deref()).await {
+                    if matches!(&next, Err(_) | Ok(ChatStreamChunk { done: true, .. })) {
+                        let status = dispatch(next);
+                        if status == Status::QueueFull {
+                            cancelled.store(true, Ordering::Release);
+                            flow_control.wake_all();
+                            return true;
                         }
+                        break;
                     }
                 }
                 break;
@@ -639,6 +642,219 @@ mod tests {
                 .in_flight
                 .load(Ordering::Acquire),
             0
+        );
+    }
+
+    /// Regression test: in legacy mode (direct N-API callback without
+    /// `enable_flow_control`), calling `handle.cancel()` while non-terminal
+    /// deltas are buffered must discard those deltas while still forwarding
+    /// the single terminal outcome (`done: true` or `Err`) so callers waiting
+    /// on the terminal callback do not hang.
+    #[test]
+    fn cancel_with_buffered_delta_forwards_terminal_outcome_in_legacy_mode() {
+        // Case A: buffered deltas followed by terminal `done: true` ("cancelled").
+        {
+            let (plumbing, rx) = chat_stream_plumbing();
+            plumbing.stream_tx.mark_scheduled_lane();
+            plumbing
+                .stream_tx
+                .push_nonblocking(Ok(delta_chunk("d1")), false)
+                .expect("delta 1");
+            plumbing
+                .stream_tx
+                .push_nonblocking(Ok(delta_chunk("d2")), false)
+                .expect("delta 2");
+            plumbing
+                .stream_tx
+                .push_nonblocking(Ok(done_chunk("cancelled", 2)), true)
+                .expect("terminal done");
+            drop(plumbing.stream_tx);
+
+            // Hard cancel before pump consumes the buffered deltas.
+            plumbing.handle.cancel();
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("runtime");
+            let delivered = Arc::new(std::sync::Mutex::new(Vec::<(bool, Option<String>)>::new()));
+            let delivered_for_cb = Arc::clone(&delivered);
+            let flow = Arc::clone(&plumbing.handle.flow_control);
+
+            let queue_full = rt.block_on(async move {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    run_stream_pump(
+                        rx,
+                        move |item| {
+                            let chunk = item.expect("terminal done chunk");
+                            delivered_for_cb
+                                .lock()
+                                .unwrap()
+                                .push((chunk.done, chunk.finish_reason));
+                            Status::Ok
+                        },
+                        Arc::clone(&plumbing.cancelled),
+                        Arc::clone(&plumbing.handle.stop),
+                        flow,
+                        None,
+                    ),
+                )
+                .await
+                .expect("legacy cancel pump must not hang")
+            });
+
+            assert!(!queue_full);
+            assert_eq!(
+                *delivered.lock().unwrap(),
+                vec![(true, Some("cancelled".to_string()))],
+                "pending deltas must be discarded while forwarding the single terminal chunk"
+            );
+        }
+
+        // Case B: buffered delta followed by terminal `Err`.
+        {
+            let (plumbing, rx) = chat_stream_plumbing();
+            plumbing.stream_tx.mark_scheduled_lane();
+            plumbing
+                .stream_tx
+                .push_nonblocking(Ok(delta_chunk("d1")), false)
+                .expect("delta 1");
+            plumbing
+                .stream_tx
+                .push_nonblocking(
+                    Err(napi::Error::from_reason("cancelled before finish")),
+                    true,
+                )
+                .expect("terminal err");
+            drop(plumbing.stream_tx);
+
+            plumbing.handle.cancel();
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("runtime");
+            let errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let errors_for_cb = Arc::clone(&errors);
+            let flow = Arc::clone(&plumbing.handle.flow_control);
+
+            let queue_full = rt.block_on(async move {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    run_stream_pump(
+                        rx,
+                        move |item| {
+                            match item {
+                                Err(err) => errors_for_cb.lock().unwrap().push(err.reason),
+                                Ok(chunk) => panic!(
+                                    "unexpected non-error chunk after cancel: done={}, text={}",
+                                    chunk.done, chunk.text
+                                ),
+                            }
+                            Status::Ok
+                        },
+                        Arc::clone(&plumbing.cancelled),
+                        Arc::clone(&plumbing.handle.stop),
+                        flow,
+                        None,
+                    ),
+                )
+                .await
+                .expect("legacy cancel error pump must not hang")
+            });
+
+            assert!(!queue_full);
+            assert_eq!(
+                *errors.lock().unwrap(),
+                vec!["cancelled before finish".to_string()]
+            );
+        }
+    }
+
+    /// Regression test: in credit-controlled mode (`window = 1`), cancelling
+    /// while the pump is parked waiting for credit on a buffered delta must
+    /// wake the pump, discard buffered deltas, and forward the single terminal
+    /// chunk once the producer emits it.
+    #[test]
+    fn cancel_with_buffered_delta_in_credit_mode_forwards_terminal_outcome() {
+        let (plumbing, rx) = chat_stream_plumbing();
+        plumbing.handle.enable_flow_control(1);
+        plumbing.stream_tx.mark_scheduled_lane();
+        // Delta 1 consumes the sole credit; delta 2 parks in `wait_for_credit`;
+        // delta 3 remains buffered behind it in the mailbox.
+        plumbing
+            .stream_tx
+            .push_nonblocking(Ok(delta_chunk("d1")), false)
+            .expect("delta 1");
+        plumbing
+            .stream_tx
+            .push_nonblocking(Ok(delta_chunk("d2")), false)
+            .expect("delta 2");
+        plumbing
+            .stream_tx
+            .push_nonblocking(Ok(delta_chunk("d3")), false)
+            .expect("delta 3");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+
+        let delivered = Arc::new(std::sync::Mutex::new(Vec::<(String, bool)>::new()));
+        let delivered_for_cb = Arc::clone(&delivered);
+        let first_sent = Arc::new(tokio::sync::Notify::new());
+        let first_sent_for_cb = Arc::clone(&first_sent);
+        let flow = Arc::clone(&plumbing.handle.flow_control);
+        let cancelled = Arc::clone(&plumbing.cancelled);
+        let stop = Arc::clone(&plumbing.handle.stop);
+
+        let queue_full = rt.block_on(async move {
+            let pump = tokio::spawn(run_stream_pump(
+                rx,
+                move |item| {
+                    let chunk = item.expect("chunk ok");
+                    delivered_for_cb
+                        .lock()
+                        .unwrap()
+                        .push((chunk.text.clone(), chunk.done));
+                    if !chunk.done {
+                        first_sent_for_cb.notify_one();
+                    }
+                    Status::Ok
+                },
+                cancelled,
+                stop,
+                flow,
+                None,
+            ));
+
+            // Wait for delta 1 to be dispatched (without acking), then yield so
+            // the pump pops delta 2 and parks inside `wait_for_credit`.
+            first_sent.notified().await;
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+
+            // Hard cancel while parked on credit, then emit the producer's
+            // terminal cancelled chunk.
+            plumbing.handle.cancel();
+            plumbing
+                .stream_tx
+                .push_nonblocking(Ok(done_chunk("cancelled", 1)), true)
+                .expect("terminal done");
+            drop(plumbing.stream_tx);
+
+            tokio::time::timeout(std::time::Duration::from_secs(1), pump)
+                .await
+                .expect("credit-controlled cancel pump must not hang")
+                .expect("pump task panicked")
+        });
+
+        assert!(!queue_full);
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            vec![("d1".to_string(), false), (String::new(), true)],
+            "d2 and d3 must be discarded while d1 and the single terminal chunk are delivered"
         );
     }
 }

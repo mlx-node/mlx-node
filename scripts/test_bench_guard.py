@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bench_guard  # noqa: E402
@@ -167,6 +169,106 @@ class WatchdogAndDarwinProbeTests(unittest.TestCase):
         self.assertIsNotNone(summary.abort_reason)
         assert summary.abort_reason is not None
         self.assertTrue(summary.abort_reason.startswith("footprint_exceeded:"))
+
+    def test_terminate_pgrp_escalates_when_launcher_exits_but_worker_survives(self) -> None:
+        signals_sent: list[int] = []
+        worker_alive = True
+
+        class _FakeProc:
+            pid = 42424
+
+            def poll(self) -> int:
+                # Launcher already exited immediately upon SIGTERM.
+                return -signal.SIGTERM
+
+        def _fake_killpg(pgid: int, sig: int) -> None:
+            nonlocal worker_alive
+            self.assertEqual(pgid, 42424)
+            if sig == 0:
+                if not worker_alive:
+                    raise ProcessLookupError()
+                return
+            signals_sent.append(sig)
+            if sig == signal.SIGKILL:
+                worker_alive = False
+
+        with mock.patch.object(bench_guard.os, "killpg", side_effect=_fake_killpg):
+            bench_guard._terminate_pgrp(42424, _FakeProc(), grace_sec=0.05)  # type: ignore[arg-type]
+
+        self.assertEqual(signals_sent, [signal.SIGTERM, signal.SIGKILL])
+        self.assertFalse(worker_alive)
+
+    def test_terminate_pgrp_skips_sigkill_when_entire_group_exits_in_grace(self) -> None:
+        signals_sent: list[int] = []
+        group_alive = True
+
+        class _FakeProc:
+            pid = 51515
+
+            def poll(self) -> int | None:
+                return None if group_alive else -signal.SIGTERM
+
+        def _fake_killpg(pgid: int, sig: int) -> None:
+            nonlocal group_alive
+            self.assertEqual(pgid, 51515)
+            if sig == 0:
+                if not group_alive:
+                    raise ProcessLookupError()
+                return
+            signals_sent.append(sig)
+            if sig == signal.SIGTERM:
+                group_alive = False
+
+        with mock.patch.object(bench_guard.os, "killpg", side_effect=_fake_killpg):
+            bench_guard._terminate_pgrp(51515, _FakeProc(), grace_sec=0.2)  # type: ignore[arg-type]
+
+        self.assertEqual(signals_sent, [signal.SIGTERM])
+
+    def test_run_guarded_escalates_to_sigkill_for_sigterm_ignoring_worker(self) -> None:
+        if os.name != "posix":
+            self.skipTest("POSIX process-group signal escalation test")
+        with tempfile.TemporaryDirectory() as td:
+            pid_file = os.path.join(td, "worker.pid")
+            lock_path = os.path.join(td, "gpu.lock")
+            worker_code = (
+                "import os, signal, sys, time; "
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "tmp = sys.argv[1] + '.tmp'; "
+                "open(tmp, 'w').write(f'{os.getpid()}\\n'); "
+                "os.replace(tmp, sys.argv[1]); "
+                "time.sleep(30)"
+            )
+            launcher_code = (
+                "import subprocess, sys, time; "
+                "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]]); "
+                "time.sleep(30)"
+            )
+            summary = bench_guard.run_guarded(
+                [sys.executable, "-c", launcher_code, worker_code, pid_file],
+                timeout_sec=0.35,
+                poll_sec=0.02,
+                kill_grace_sec=0.1,
+                lock_path=lock_path,
+                lock_timeout_sec=2.0,
+            )
+            self.assertTrue(summary.aborted)
+            self.assertEqual(summary.returncode, bench_guard.EXIT_TIMEOUT)
+            # Worker must have started and written its PID, and then been killed via SIGKILL
+            # before run_guarded released the GPU lease and returned.
+            self.assertTrue(os.path.exists(pid_file), "worker did not start before timeout")
+            with open(pid_file, "r", encoding="utf-8") as fh:
+                worker_pid = int(fh.read().strip())
+            try:
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(worker_pid, 0)
+            finally:
+                try:
+                    os.kill(worker_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            # GPU lease must be released and immediately re-acquirable.
+            with bench_guard.GpuLease(lock_path=lock_path, timeout_sec=0.05, poll_sec=0.01):
+                pass
 
 
 if __name__ == "__main__":

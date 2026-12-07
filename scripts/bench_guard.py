@@ -433,25 +433,59 @@ def load_decode_events_jsonl(path: str) -> tuple[list[tuple[float, float]], int 
     return intervals, (token_sum if saw_tokens else None)
 
 
-def _terminate_pgrp(pgid: int, proc: subprocess.Popen[Any], grace_sec: float) -> None:
-    """Send SIGTERM to process group `pgid`, wait up to `grace_sec`, then SIGKILL."""
+def _pgid_alive(pgid: int) -> bool:
+    """Return True if any process in process group `pgid` still exists."""
+    if pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _terminate_pgrp(
+    pgid: int,
+    proc: subprocess.Popen[Any],
+    grace_sec: float,
+    *,
+    post_kill_wait_sec: float = 2.0,
+) -> None:
+    """Send SIGTERM to process group `pgid`, wait up to `grace_sec` for the
+    entire group to exit, then escalate to SIGKILL and wait until dead."""
     try:
         os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
+        proc.poll()
         return
+
+    # Wait until BOTH the direct child is reaped (so its zombie cannot keep
+    # `os.killpg(pgid, 0)` alive) AND no other member survives in `pgid`.
     deadline = time.monotonic() + max(0.05, grace_sec)
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
+    while True:
+        reaped = proc.poll() is not None
+        if reaped and not _pgid_alive(pgid):
             return
+        if time.monotonic() >= deadline:
+            break
         time.sleep(0.02)
+
     try:
         os.killpg(pgid, signal.SIGKILL)
     except ProcessLookupError:
-        pass
-    try:
-        proc.wait(timeout=2.0)
-    except subprocess.TimeoutExpired:
-        pass
+        proc.poll()
+        return
+
+    kill_deadline = time.monotonic() + max(0.1, post_kill_wait_sec)
+    while True:
+        reaped = proc.poll() is not None
+        if reaped and not _pgid_alive(pgid):
+            return
+        if time.monotonic() >= kill_deadline:
+            break
+        time.sleep(0.02)
 
 
 def run_guarded(
@@ -503,7 +537,7 @@ def run_guarded(
         nonlocal aborted, abort_reason
         aborted = True
         abort_reason = f"signal:{signum}"
-        if proc is not None and proc.poll() is None:
+        if proc is not None and (proc.poll() is None or _pgid_alive(proc.pid)):
             _terminate_pgrp(proc.pid, proc, min(1.0, kill_grace_sec))
 
     try:
@@ -575,7 +609,7 @@ def run_guarded(
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
         signal.signal(signal.SIGTERM, prev_sigterm)
-        if proc is not None and proc.poll() is None:
+        if proc is not None and (proc.poll() is None or _pgid_alive(proc.pid)):
             _terminate_pgrp(proc.pid, proc, min(1.0, kill_grace_sec))
         if lease is not None:
             lease.release()

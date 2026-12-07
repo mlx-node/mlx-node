@@ -35,10 +35,14 @@ pub(super) fn configure_nocache(file: &File) {
 #[cfg(not(target_os = "macos"))]
 pub(super) fn configure_nocache(_file: &File) {}
 
-/// Best-effort contiguous disk extent preallocation that leaves `st_size`
-/// unchanged so `write_cursor` always matches the committed file length.
+/// Best-effort contiguous disk extent preallocation for the admitted range
+/// `[offset, offset + bytes)` that leaves `st_size` unchanged.
+///
+/// Callers MUST pass only the admitted batch/header bytes (never an uncharged
+/// full segment target) so preallocation can never breach `quota_bytes` or
+/// `reserve_bytes`.
 #[cfg(target_os = "macos")]
-pub(super) fn preallocate_segment(file: &File, bytes: u64) {
+pub(super) fn preallocate_segment_range(file: &File, _offset: u64, bytes: u64) {
     use std::os::unix::io::AsRawFd;
     if bytes == 0 {
         return;
@@ -65,20 +69,120 @@ pub(super) fn preallocate_segment(file: &File, bytes: u64) {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn preallocate_segment(file: &File, bytes: u64) {
+pub(super) fn preallocate_segment_range(file: &File, offset: u64, bytes: u64) {
     use std::os::unix::io::AsRawFd;
     if bytes == 0 {
         return;
     }
-    if let Ok(len) = libc::off_t::try_from(bytes) {
-        // SAFETY: `fd` is valid; `FALLOC_FL_KEEP_SIZE` reserves blocks without
-        // extending `st_size`.
-        let _ = unsafe { libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, 0, len) };
+    if let (Ok(off), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(bytes)) {
+        // SAFETY: `fd` is valid; `FALLOC_FL_KEEP_SIZE` reserves blocks for
+        // `[offset, offset + bytes)` without extending `st_size`.
+        let _ = unsafe { libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, off, len) };
     }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(super) fn preallocate_segment(_file: &File, _bytes: u64) {}
+pub(super) fn preallocate_segment_range(_file: &File, _offset: u64, _bytes: u64) {}
+
+/// Non-blocking exclusive per-open-file-description lock (`flock(LOCK_EX | LOCK_NB)`
+/// on Unix; `LockFileEx` on Windows).
+///
+/// Because `flock` / `LockFileEx` bind to the open file description/handle rather
+/// than the PID, this protects an active segment against eviction by BOTH other
+/// processes AND sibling `ColdCacheManager` instances in the same process.
+#[cfg(unix)]
+pub(super) fn try_lock_segment_exclusive(file: &File) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let fd = file.as_raw_fd();
+    loop {
+        // SAFETY: `fd` is owned by `file` for the duration of the syscall.
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return true;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return false;
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn try_lock_segment_exclusive(file: &File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+    // Lock a single sentinel byte beyond EOF (`u64::MAX - 1`) because Windows
+    // `LockFileEx` enforces mandatory byte-range locks; locking offset 0 would
+    // fail concurrent readers inspecting the segment header at Page 0.
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    overlapped.Anonymous.Anonymous.Offset = u32::MAX - 1;
+    overlapped.Anonymous.Anonymous.OffsetHigh = u32::MAX;
+    let rc = unsafe {
+        LockFileEx(
+            file.as_raw_handle() as _,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    rc != 0
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn try_lock_segment_exclusive(_file: &File) -> bool {
+    true
+}
+
+/// Release a previously acquired exclusive segment lock.
+#[cfg(unix)]
+pub(super) fn unlock_segment(file: &File) {
+    use std::os::unix::io::AsRawFd;
+    let fd = file.as_raw_fd();
+    loop {
+        // SAFETY: `fd` is owned by `file` for the duration of the syscall.
+        let rc = unsafe { libc::flock(fd, libc::LOCK_UN) };
+        if rc == 0 {
+            return;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return;
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn unlock_segment(file: &File) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    overlapped.Anonymous.Anonymous.Offset = u32::MAX - 1;
+    overlapped.Anonymous.Anonymous.OffsetHigh = u32::MAX;
+    let _ = unsafe { UnlockFileEx(file.as_raw_handle() as _, 0, 1, 0, &mut overlapped) };
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn unlock_segment(_file: &File) {}
+
+/// Returns `true` when the open file descriptor still has at least one directory
+/// link (`st_nlink > 0` on Unix), guarding against appending into an externally
+/// unlinked inode.
+#[cfg(unix)]
+pub(super) fn file_is_still_linked(file: &File) -> bool {
+    rustix::fs::fstat(file).is_ok_and(|st| st.st_nlink > 0)
+}
+
+#[cfg(not(unix))]
+pub(super) fn file_is_still_linked(_file: &File) -> bool {
+    true
+}
 
 /// Best-effort hint to drop flushed/read segment pages on Linux (no-op on macOS
 /// where `F_NOCACHE` already prevents page-cache insertion).

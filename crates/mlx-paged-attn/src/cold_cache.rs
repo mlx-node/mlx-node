@@ -2242,6 +2242,10 @@ struct Shared {
     /// Block snapshot reads started by the capture paths.
     #[cfg(test)]
     capture_reads: AtomicU64,
+    /// Last extent size requested via `preallocate_segment_range` when staging
+    /// a new `.coldseg` file (asserted by reserve/headroom regression tests).
+    #[cfg(test)]
+    last_segment_prealloc_bytes: AtomicU64,
     /// Jobs sitting in the block lane (blocks, sidecars, barriers): taken
     /// before the send, given back on a refused send, taken off by the writer
     /// as it receives one.
@@ -2532,6 +2536,8 @@ impl ColdCacheManager {
             commit_log: Mutex::new(Vec::new()),
             #[cfg(test)]
             capture_reads: AtomicU64::new(0),
+            #[cfg(test)]
+            last_segment_prealloc_bytes: AtomicU64::new(0),
             queued_blocks: AtomicUsize::new(0),
             queue_depth,
             storage_mode,
@@ -3184,15 +3190,29 @@ impl ColdCacheManager {
                 }
                 return true;
             };
-            // Fast path: if `key` is the ONLY live key in its non-busy segment
-            // AND that segment carries no live tombstone dependencies for older
-            // surviving segments, unlink the segment directly (no tombstone needed).
-            let can_unlink_directly = index.segments.segments.get(&loc.seg_id).is_some_and(|seg| {
-                seg.live_keys.len() == 1
-                    && seg.live_keys.contains(key)
-                    && !index.segments.is_busy_active(loc.seg_id)
-                    && !seg.has_live_tombstone_deps(&index.segments.segments)
-            });
+            // Fast path: unlink the segment directly ONLY if:
+            // - `key` is the sole live key in `loc.seg_id`,
+            // - `loc.seg_id` is not busy and has no live tombstone deps,
+            // - NO other surviving segment holds an older physical copy of `key`
+            //   (otherwise unlinking `loc.seg_id` without a tombstone would
+            //   revive the predecessor on restart!), AND
+            // - no external manager holds an active exclusive lock on `loc.seg_id`.
+            let can_unlink_structurally = index
+                .segments
+                .tombstone_deps_for_key(key, loc.seg_id)
+                .is_empty()
+                && index.segments.segments.get(&loc.seg_id).is_some_and(|seg| {
+                    seg.live_keys.len() == 1
+                        && seg.live_keys.contains(key)
+                        && !index.segments.is_busy_active(loc.seg_id)
+                        && !seg.has_live_tombstone_deps(&index.segments.segments)
+                });
+            let can_unlink_directly = can_unlink_structurally
+                && index
+                    .segments
+                    .segments
+                    .get_mut(&loc.seg_id)
+                    .is_some_and(segment::SegmentMeta::try_acquire_exclusive_lock);
             if can_unlink_directly {
                 index.entries.remove(key);
                 let dead = index
@@ -3210,9 +3230,10 @@ impl ColdCacheManager {
             loc
         };
 
-        // Shared or busy segment: persist a 16 KiB-aligned durable tombstone
-        // (`REC_FLAG_TOMBSTONE`) + `fsync` before removing from the index so
-        // `rebuild_index` never resurrects `key` across restarts.
+        // Shared, busy, externally-locked, or predecessor-shadowing segment:
+        // persist a 16 KiB-aligned durable tombstone (`REC_FLAG_TOMBSTONE`) +
+        // `fsync` before removing from the index so `rebuild_index` never
+        // resurrects `key` (or any older copy of `key`) across restarts.
         // Lock order: `seg_append_mu -> index -> held`.
         let Ok(_append_guard) = self.shared.seg_append_mu.lock() else {
             return false;
@@ -3248,13 +3269,24 @@ impl ColdCacheManager {
                 }
                 return true;
             };
-            // Re-test direct unlink now that we hold `seg_append_mu` (no writer
-            // batch can be in flight on `active_seg_id`).
-            let can_unlink_directly = index.segments.segments.get(&loc.seg_id).is_some_and(|seg| {
-                seg.live_keys.len() == 1
-                    && seg.live_keys.contains(key)
-                    && !seg.has_live_tombstone_deps(&index.segments.segments)
-            });
+            // Re-test direct unlink now that we hold `seg_append_mu`, STILL
+            // checking both older physical copies in `data_segs_by_key` and
+            // external active-segment locks.
+            let can_unlink_structurally = index
+                .segments
+                .tombstone_deps_for_key(key, loc.seg_id)
+                .is_empty()
+                && index.segments.segments.get(&loc.seg_id).is_some_and(|seg| {
+                    seg.live_keys.len() == 1
+                        && seg.live_keys.contains(key)
+                        && !seg.has_live_tombstone_deps(&index.segments.segments)
+                });
+            let can_unlink_directly = can_unlink_structurally
+                && index
+                    .segments
+                    .segments
+                    .get_mut(&loc.seg_id)
+                    .is_some_and(segment::SegmentMeta::try_acquire_exclusive_lock);
             if can_unlink_directly {
                 index.entries.remove(key);
                 let dead = index
@@ -3271,19 +3303,38 @@ impl ColdCacheManager {
             }
             let _ = seg_loc;
             let deleted_at = now_tick().max(old_ts.saturating_add(1));
-            let active_append = index.segments.active_seg_id.and_then(|aid| {
-                let seg = index.segments.segments.get(&aid)?;
-                if !seg.sealed
-                    && seg
-                        .write_cursor
-                        .saturating_add(segment::TOMBSTONE_SLOT_BYTES)
-                        <= seg_target_bytes
-                {
-                    Some((aid, Arc::clone(&seg.file), seg.write_cursor))
-                } else {
-                    None
+            let active_append = if let Some(aid) = index.segments.active_seg_id {
+                let intact_target = index.segments.segments.get(&aid).and_then(|seg| {
+                    if !seg.sealed
+                        && seg
+                            .write_cursor
+                            .saturating_add(segment::TOMBSTONE_SLOT_BYTES)
+                            <= seg_target_bytes
+                    {
+                        Some((
+                            seg.file_name.clone(),
+                            Arc::clone(&seg.file),
+                            seg.write_cursor,
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                match intact_target {
+                    Some((file_name, file, cursor))
+                        if active_segment_is_intact(&self.shared, &file_name, &file) =>
+                    {
+                        Some((aid, file, cursor))
+                    }
+                    Some(_) => {
+                        abandon_unlinked_active_segment(&mut index, aid);
+                        None
+                    }
+                    None => None,
                 }
-            });
+            } else {
+                None
+            };
             (loc, deleted_at, active_append)
         };
 
@@ -3294,12 +3345,18 @@ impl ColdCacheManager {
 
         let mut dead_to_unlink: Vec<String> = Vec::new();
         if let Some((aid, seg_file, start_cursor)) = active_append {
+            aligned_io::preallocate_segment_range(
+                &seg_file,
+                start_cursor,
+                segment::TOMBSTONE_SLOT_BYTES,
+            );
             if aligned_io::pwrite_all(&seg_file, start_cursor, tomb_buf.as_slice()).is_err()
                 || sync_payload(&seg_file).is_err()
             {
+                let _ = seg_file.set_len(start_cursor);
                 if let Ok(mut index) = self.shared.index.lock() {
                     if let Some(seg) = index.segments.segments.get_mut(&aid) {
-                        seg.sealed = true;
+                        seg.seal();
                     }
                     if index.segments.active_seg_id == Some(aid) {
                         index.segments.active_seg_id = None;
@@ -3322,7 +3379,7 @@ impl ColdCacheManager {
                         seg.tombstone_deps.insert(dep);
                     }
                     if new_cursor >= seg_target_bytes {
-                        seg.sealed = true;
+                        seg.seal();
                     }
                 }
                 if new_cursor >= seg_target_bytes && index.segments.active_seg_id == Some(aid) {
@@ -3343,19 +3400,19 @@ impl ColdCacheManager {
         } else {
             // No active segment with room: seal any old active segment, then
             // stage + atomically publish a fresh segment containing Page 0 +
-            // the 16 KiB tombstone.
+            // the 16 KiB tombstone (preallocating ONLY the 32 KiB needed!).
             if let Ok(mut index) = self.shared.index.lock()
                 && let Some(old_id) = index.segments.active_seg_id.take()
                 && let Some(old_seg) = index.segments.segments.get_mut(&old_id)
             {
-                old_seg.sealed = true;
+                old_seg.seal();
             }
             let needed =
                 segment::SEGMENT_HEADER_BYTES.saturating_add(segment::TOMBSTONE_SLOT_BYTES);
             let slices = [tomb_buf.as_slice()];
             let Ok((new_seg_id, file_name, file, created_ns)) = stage_and_publish_segment(
                 &self.shared,
-                seg_target_bytes.max(needed),
+                needed,
                 &slices,
                 segment::TOMBSTONE_SLOT_BYTES,
                 false,
@@ -3369,6 +3426,9 @@ impl ColdCacheManager {
                     .into_iter()
                     .collect();
                 let sealed = needed >= seg_target_bytes;
+                if sealed {
+                    aligned_io::unlock_segment(&file);
+                }
                 index.segments.segments.insert(
                     new_seg_id,
                     segment::SegmentMeta {
@@ -3377,6 +3437,7 @@ impl ColdCacheManager {
                         file: Arc::new(file),
                         write_cursor: needed,
                         sealed,
+                        holds_lock: !sealed,
                         max_last_access: created_ns.max(deleted_at),
                         live_keys: HashSet::new(),
                         tombstone_deps: dep_seg_ids,
@@ -6760,18 +6821,56 @@ struct PreparedSegmentRecord {
     slot: QueuedSlotGuard,
 }
 
+/// Verifies that an active segment handle is still linked at its expected
+/// canonical name in `shared.root` (protecting against appending into an
+/// externally unlinked or replaced inode).
+fn active_segment_is_intact(shared: &Shared, file_name: &str, file: &File) -> bool {
+    if !aligned_io::file_is_still_linked(file) {
+        return false;
+    }
+    match (open_identity(file), shared.root.stat_identity(file_name)) {
+        (Some(open_id), Some((path_id, EntryKind::Regular))) => open_id == path_id,
+        (None, _) => true,
+        (Some(_), _) => false,
+    }
+}
+
+/// Drops an externally unlinked/replaced active segment from the in-memory
+/// index so subsequent writes rotate cleanly to a fresh linked segment.
+fn abandon_unlinked_active_segment(index: &mut CacheIndex, seg_id: u64) {
+    if index.segments.active_seg_id == Some(seg_id) {
+        index.segments.active_seg_id = None;
+    }
+    index.segments.active_seg_busy = false;
+    if let Some(mut seg) = index.segments.segments.remove(&seg_id) {
+        seg.seal();
+        index.total_bytes = index.total_bytes.saturating_sub(seg.write_cursor);
+        for key in &seg.live_keys {
+            if index
+                .entries
+                .get(key)
+                .is_some_and(|e| e.segment.is_some_and(|loc| loc.seg_id == seg_id))
+            {
+                index.entries.remove(key);
+            }
+        }
+        index.segments.on_segment_removed(seg_id);
+    }
+}
+
 /// Stage Page 0 (`MLXCSEG1`) + the initial record slices into a private
-/// `.seg-{id}.{pid}.{nonce}.tmp` file (`F_NOCACHE` + `F_RDAHEAD=0`), `fsync`
-/// it, and atomically publish it under its final `seg-{id:016x}.coldseg` name
-/// via `link_noclobber` + `unlink(temp)` + directory `fsync`.
+/// `.seg-{id}.{pid}.{nonce}.tmp` file (`F_NOCACHE` + `F_RDAHEAD=0`), acquire a
+/// non-blocking exclusive active-writer `flock` BEFORE publishing, `fsync` it,
+/// and atomically publish it under its final `seg-{id:016x}.coldseg` name via
+/// `link_noclobber` + `unlink(temp)` + directory `fsync`.
 ///
-/// Guarantees:
-/// - No empty `.coldseg` file ever exists on disk for a concurrent process's
-///   `rebuild_index` to observe or unlink.
-/// - Two concurrent processes in a shared cache directory can never clobber
-///   each other's segments: `link_noclobber` fails with `AlreadyExists`, on
-///   which we allocate a fresh collision-resistant `seg_id`, rewrite Page 0,
-///   re-sync, and retry.
+/// The returned `File` STILL holds the exclusive active-writer lock; the caller
+/// must release it via [`segment::SegmentMeta::seal`] / [`aligned_io::unlock_segment`]
+/// once the segment is sealed or full.
+///
+/// `prealloc_bytes` MUST be bounded to the already-admitted extent (`header +
+/// payload_slot_bytes`) so preallocation can never breach `quota_bytes` or
+/// `reserve_bytes`.
 fn stage_and_publish_segment(
     shared: &Shared,
     prealloc_bytes: u64,
@@ -6797,7 +6896,15 @@ fn stage_and_publish_segment(
         .map_err(|e| PersistError::io("create staged cold-cache segment", e))?;
 
     let publish_res: Result<(u64, String), PersistError> = (|| {
-        aligned_io::preallocate_segment(&file, prealloc_bytes);
+        // Acquire exclusive per-open-file-description lock BEFORE publishing
+        // under `.coldseg` so no concurrent manager/process can ever evict this
+        // segment while we remain its active writer.
+        let _ = aligned_io::try_lock_segment_exclusive(&file);
+        #[cfg(test)]
+        shared
+            .last_segment_prealloc_bytes
+            .store(prealloc_bytes, Ordering::Relaxed);
+        aligned_io::preallocate_segment_range(&file, 0, prealloc_bytes);
         let header = segment::encode_segment_header(seg_id, created_ns)
             .map_err(|e| PersistError::io("encode cold-cache segment header", e))?;
         let mut all_slices: Vec<&[u8]> = Vec::with_capacity(1 + record_slices.len());
@@ -7103,12 +7210,23 @@ fn persist_segment_batch(
             fail_prepared(prepared, true, failed);
             return;
         }
-        // Tight-quota Pass 3 eviction may have reclaimed the active segment.
-        use_existing_active = shared
-            .index
-            .lock()
-            .ok()
-            .is_some_and(|index| index.segments.active_seg_id.is_some());
+        // Tight-quota Pass 3 eviction may have reclaimed the active segment, or
+        // an external actor may have unlinked it; verify the link/identity
+        // before committing to an in-place append.
+        if let Ok(mut index) = shared.index.lock()
+            && let Some(aid) = index.segments.active_seg_id
+            && let Some((file_name, file)) = index
+                .segments
+                .segments
+                .get(&aid)
+                .map(|s| (s.file_name.clone(), Arc::clone(&s.file)))
+        {
+            if active_segment_is_intact(shared, &file_name, &file) {
+                use_existing_active = true;
+            } else {
+                abandon_unlinked_active_segment(&mut index, aid);
+            }
+        }
     }
 
     let (seg_id, seg_file_name, start_cursor, newly_created) = if use_existing_active {
@@ -7131,6 +7249,8 @@ fn persist_segment_batch(
         };
 
         let io_res: std::io::Result<()> = (|| {
+            // Preallocate ONLY the admitted `batch_bytes` extent right before writing.
+            aligned_io::preallocate_segment_range(&seg_file, start_cursor, batch_bytes);
             aligned_io::pwritev_all(&seg_file, start_cursor, &slices)?;
             {
                 #[cfg(test)]
@@ -7142,6 +7262,7 @@ fn persist_segment_batch(
         })();
 
         if let Err(err) = io_res {
+            let _ = seg_file.set_len(start_cursor);
             let mut dead_unlink = Vec::new();
             if let Ok(mut index) = shared.index.lock() {
                 index.segments.active_seg_busy = false;
@@ -7149,7 +7270,7 @@ fn persist_segment_batch(
                     index.segments.active_seg_id = None;
                 }
                 if let Some(seg) = index.segments.segments.get_mut(&seg_id) {
-                    seg.sealed = true;
+                    seg.seal();
                 }
                 for (name, bytes) in index.segments.take_all_dead_reclaimable() {
                     index.total_bytes = index.total_bytes.saturating_sub(bytes);
@@ -7169,7 +7290,7 @@ fn persist_segment_batch(
             && let Some(old_id) = index.segments.active_seg_id.take()
             && let Some(old_seg) = index.segments.segments.get_mut(&old_id)
         {
-            old_seg.sealed = true;
+            old_seg.seal();
         }
         let needed = segment::SEGMENT_HEADER_BYTES.saturating_add(batch_bytes);
         let room_res = match batch_room {
@@ -7180,13 +7301,9 @@ fn persist_segment_batch(
             fail_prepared(prepared, true, failed);
             return;
         }
-        match stage_and_publish_segment(
-            shared,
-            segment_bytes.max(needed),
-            &slices,
-            batch_bytes,
-            true,
-        ) {
+        // Preallocate ONLY `needed` (the exact bytes admitted above quota & reserve),
+        // never an uncharged full `segment_bytes` (e.g. 256 MiB) extent!
+        match stage_and_publish_segment(shared, needed, &slices, batch_bytes, true) {
             Ok((seg_id, file_name, file, created_ns)) => (
                 seg_id,
                 file_name,
@@ -7208,6 +7325,9 @@ fn persist_segment_batch(
         let new_cursor = start_cursor.saturating_add(batch_bytes);
         if let Some((file, created_ns)) = newly_created {
             let sealed = new_cursor >= segment_bytes;
+            if sealed {
+                aligned_io::unlock_segment(&file);
+            }
             index.segments.segments.insert(
                 seg_id,
                 segment::SegmentMeta {
@@ -7216,6 +7336,7 @@ fn persist_segment_batch(
                     file: Arc::new(file),
                     write_cursor: new_cursor,
                     sealed,
+                    holds_lock: !sealed,
                     max_last_access: created_ns,
                     live_keys: HashSet::new(),
                     tombstone_deps: HashSet::new(),
@@ -7282,7 +7403,7 @@ fn persist_segment_batch(
 
         if new_cursor >= segment_bytes {
             if let Some(seg) = index.segments.segments.get_mut(&seg_id) {
-                seg.sealed = true;
+                seg.seal();
             }
             if index.segments.active_seg_id == Some(seg_id) {
                 index.segments.active_seg_id = None;
@@ -7335,6 +7456,14 @@ fn writer_loop(
     struct ReleaseOnExit<'a>(&'a Shared);
     impl Drop for ReleaseOnExit<'_> {
         fn drop(&mut self) {
+            // Seal & release the exclusive active-segment `flock` on writer
+            // exit so sibling/future managers can reclaim the segment.
+            if let Ok(mut index) = self.0.index.lock()
+                && let Some(active_id) = index.segments.active_seg_id.take()
+                && let Some(seg) = index.segments.segments.get_mut(&active_id)
+            {
+                seg.seal();
+            }
             let kept = self.0.keep.lock().ok().and_then(|mut slot| slot.take());
             drop(kept);
             let (lock, cvar) = &self.0.writer_exited;
@@ -8214,14 +8343,28 @@ fn clear_segment(
         unclearable_segs.insert(seg_id);
         return false;
     }
-    let Some(file_name) = index
+    let Some((file_name, was_sealed)) = index
         .segments
         .segments
         .get(&seg_id)
-        .map(|seg| seg.file_name.clone())
+        .map(|seg| (seg.file_name.clone(), seg.sealed))
     else {
         return false;
     };
+    // Acquire a non-blocking exclusive per-open-file-description lock before
+    // unlinking so we NEVER evict a `.coldseg` that another manager/process
+    // still owns as its active append target! `try_acquire_exclusive_lock`
+    // is idempotent when this manager already holds the active lock (required
+    // on Windows where `LockFileEx` is non-reentrant on the same handle).
+    if !index
+        .segments
+        .segments
+        .get_mut(&seg_id)
+        .is_some_and(segment::SegmentMeta::try_acquire_exclusive_lock)
+    {
+        unclearable_segs.insert(seg_id);
+        return false;
+    }
     let held = shared
         .held
         .lock()
@@ -8236,6 +8379,9 @@ fn clear_segment(
         }
         if any_held {
             drop(held);
+            if was_sealed && let Some(seg) = index.segments.segments.get_mut(&seg_id) {
+                seg.release_exclusive_lock();
+            }
             unclearable_segs.insert(seg_id);
             return false;
         }
@@ -8246,6 +8392,9 @@ fn clear_segment(
     };
     if !cleared {
         drop(held);
+        if was_sealed && let Some(seg) = index.segments.segments.get_mut(&seg_id) {
+            seg.release_exclusive_lock();
+        }
         unclearable_segs.insert(seg_id);
         return false;
     }
@@ -8255,7 +8404,8 @@ fn clear_segment(
     }
     index.segments.on_segment_removed(seg_id);
     let mut removed_live = 0u64;
-    if let Some(seg) = removed_seg {
+    if let Some(mut seg) = removed_seg {
+        seg.seal();
         index.total_bytes = index.total_bytes.saturating_sub(seg.write_cursor);
         for key in &seg.live_keys {
             if index
@@ -9028,15 +9178,17 @@ fn rebuild_index(root: &RootDir) -> Result<CacheIndex, String> {
         let Some((created_ns, clean_cursor, records)) =
             segment::scan_segment_for_recovery(&file, seg_id, file_len)
         else {
-            drop(file);
-            if !is_fresh {
+            if !is_fresh && aligned_io::try_lock_segment_exclusive(&file) {
+                aligned_io::unlock_segment(&file);
+                drop(file);
                 let _ = root.unlink(&name);
             }
             continue;
         };
         if records.is_empty() {
-            drop(file);
-            if !is_fresh {
+            if !is_fresh && aligned_io::try_lock_segment_exclusive(&file) {
+                aligned_io::unlock_segment(&file);
+                drop(file);
                 let _ = root.unlink(&name);
             }
             continue;
@@ -9049,6 +9201,7 @@ fn rebuild_index(root: &RootDir) -> Result<CacheIndex, String> {
                 file: Arc::new(file),
                 write_cursor: clean_cursor,
                 sealed: true,
+                holds_lock: false,
                 max_last_access: created_ns,
                 live_keys: HashSet::new(),
                 tombstone_deps: HashSet::new(),
@@ -19951,6 +20104,251 @@ mod tests {
             );
         }
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn segmented_active_segment_protected_from_second_manager_eviction() {
+        let root = temp_root("segmented-active-flock-protection");
+        let fp = fingerprint();
+        let make_block = |id: u32, tag: u8| {
+            let toks = vec![id, id + 300, id + 600, id + 900];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &toks, &[], 0, 0);
+            let mut candidate = block(key);
+            candidate.tokens = toks;
+            candidate.layers[0].keys.fill(tag);
+            (key, candidate)
+        };
+
+        // Manager 1 opens with a 256 KiB segment target and writes batch 1
+        // (leaving its active segment unsealed and holding its exclusive flock).
+        let m1 = ColdCacheManager::open_at_with_mode(
+            root.clone(),
+            64 * 1024 * 1024,
+            0,
+            16,
+            ColdStorageMode::Segmented {
+                segment_bytes: 256 * 1024,
+            },
+        )
+        .unwrap();
+        let (k1, b1) = make_block(1, 0x1A);
+        let (k2, b2) = make_block(2, 0x2B);
+        assert!(m1.enqueue(b1).unwrap());
+        assert!(m1.enqueue(b2).unwrap());
+        assert!(m1.drain(Duration::from_secs(10)));
+
+        // Manager 2 opens the SAME directory with a tight quota (64 KiB) that
+        // is already exceeded/tight against Manager 1's active segment, and
+        // tries both `fit_quota()` and writing a new block that triggers eviction!
+        let m2 = ColdCacheManager::open_at_with_mode(
+            root.clone(),
+            64 * 1024,
+            0,
+            8,
+            ColdStorageMode::Segmented {
+                segment_bytes: 64 * 1024,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            m2.fit_quota(),
+            0,
+            "second manager must NOT evict Manager 1's active locked segment during fit_quota"
+        );
+        let (_, b_m2) = make_block(99, 0xEE);
+        let _ = m2.enqueue(b_m2);
+        let _ = m2.drain(Duration::from_secs(10));
+
+        // Manager 1 appends batch 2 into its active segment and drains cleanly.
+        let (k3, b3) = make_block(3, 0x3C);
+        let (k4, b4) = make_block(4, 0x4D);
+        assert!(m1.enqueue(b3).unwrap());
+        assert!(m1.enqueue(b4).unwrap());
+        assert!(
+            m1.drain(Duration::from_secs(10)),
+            "Manager 1's follow-up append must succeed cleanly"
+        );
+
+        drop(m2);
+        drop(m1);
+
+        // Fresh Manager 3 reopens the directory: EVERY acknowledged write from
+        // Manager 1 (both batch 1 and batch 2) MUST still be intact on disk!
+        let m3 = ColdCacheManager::open_at_with_mode(
+            root.clone(),
+            64 * 1024 * 1024,
+            0,
+            16,
+            ColdStorageMode::Segmented {
+                segment_bytes: 256 * 1024,
+            },
+        )
+        .unwrap();
+        assert_eq!(m3.load(k1, fp).expect("k1 intact").layers[0].keys[0], 0x1A);
+        assert_eq!(m3.load(k2, fp).expect("k2 intact").layers[0].keys[0], 0x2B);
+        assert_eq!(m3.load(k3, fp).expect("k3 intact").layers[0].keys[0], 0x3C);
+        assert_eq!(m3.load(k4, fp).expect("k4 intact").layers[0].keys[0], 0x4D);
+
+        // Now that Manager 1 has closed (releasing its flock), a tight-quota
+        // manager CAN reclaim the sealed segment cleanly.
+        drop(m3);
+        let m4 = ColdCacheManager::open_at_with_mode(
+            root.clone(),
+            32 * 1024,
+            0,
+            8,
+            ColdStorageMode::Segmented {
+                segment_bytes: 64 * 1024,
+            },
+        )
+        .unwrap();
+        assert!(
+            m4.fit_quota() >= 1,
+            "once Manager 1 closes and unlocks its segment, another manager must be able to evict it"
+        );
+        assert_eq!(m4.total_bytes(), 0);
+
+        drop(m4);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn segmented_remove_replacement_does_not_revive_predecessor_after_restart() {
+        let root = temp_root("segmented-remove-no-predecessor-revival");
+        let fp = fingerprint();
+        // 64 KiB segment holds Header (16 KiB) + 3 × 16 KiB records = 64 KiB,
+        // so writing 3 blocks seals seg 1 and the 4th write rotates to seg 2!
+        let mode = ColdStorageMode::Segmented {
+            segment_bytes: 64 * 1024,
+        };
+        let make_block = |id: u32, tag: u8| {
+            let toks = vec![id, id + 700, id + 1400, id + 2100];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &toks, &[], 0, 0);
+            let mut candidate = block(key);
+            candidate.tokens = toks;
+            candidate.layers[0].keys.fill(tag);
+            (key, candidate)
+        };
+
+        let (key_a, blk_a_old) = make_block(1, 0xAA);
+        let (key_b, blk_b) = make_block(2, 0xBB);
+        let (key_c, blk_c) = make_block(3, 0xCC);
+        let (_, blk_a_new) = make_block(1, 0xDD);
+
+        {
+            let m =
+                ColdCacheManager::open_at_with_mode(root.clone(), 64 * 1024 * 1024, 0, 16, mode)
+                    .unwrap();
+            // Fill seg 1 with {A_old, B, C} (seals seg 1 at 64 KiB).
+            assert!(m.enqueue(blk_a_old).unwrap());
+            assert!(m.enqueue(blk_b).unwrap());
+            assert!(m.enqueue(blk_c).unwrap());
+            assert!(m.drain(Duration::from_secs(10)));
+
+            // Write replacement A_new -> rotates to seg 2 where A_new is the
+            // SOLE live key in seg 2 while seg 1 stays on disk (B & C are live).
+            assert!(m.enqueue(blk_a_new).unwrap());
+            assert!(m.drain(Duration::from_secs(10)));
+            assert_eq!(m.load(key_a, fp).unwrap().layers[0].keys[0], 0xDD);
+
+            // Remove A: must NOT direct-unlink seg 2 without writing a tombstone,
+            // because seg 1 still physically contains A_old!
+            assert!(m.remove(&key_a));
+            assert!(!m.contains(&key_a));
+            assert!(m.contains(&key_b));
+            assert!(m.contains(&key_c));
+        }
+
+        // Reopen across TWO consecutive restarts: A must stay absent (`None`),
+        // never reviving A_old from seg 1, while B and C remain readable!
+        for restart in [1, 2] {
+            let m =
+                ColdCacheManager::open_at_with_mode(root.clone(), 64 * 1024 * 1024, 0, 16, mode)
+                    .unwrap();
+            assert!(
+                m.load(key_a, fp).is_none(),
+                "deleted replacement A must NOT revive A_old from seg 1 on restart #{restart}"
+            );
+            assert_eq!(m.load(key_b, fp).expect("B intact").layers[0].keys[0], 0xBB);
+            assert_eq!(m.load(key_c, fp).expect("C intact").layers[0].keys[0], 0xCC);
+        }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn segmented_preallocation_never_exceeds_admitted_headroom_or_reserve() {
+        let root = temp_root("segmented-bounded-prealloc");
+        let fp = fingerprint();
+        let make_block = |id: u32| {
+            let toks = vec![id, id + 400, id + 800, id + 1200];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &toks, &[], 0, 0);
+            let mut candidate = block(key);
+            candidate.tokens = toks;
+            (key, candidate)
+        };
+
+        // Configure huge 256 MiB segment target, tight 256 KiB quota, and a
+        // simulated filesystem reserve leaving ONLY 128 KiB free headroom above
+        // `reserve_bytes`!
+        let reserve = 10 * GIB;
+        let fs_headroom = 128 * 1024u64;
+        let m = ColdCacheManager::open_at_with_mode(
+            root.clone(),
+            256 * 1024,
+            reserve,
+            8,
+            ColdStorageMode::Segmented {
+                segment_bytes: DEFAULT_SEGMENT_BYTES, // 256 MiB!
+            },
+        )
+        .unwrap();
+        *m.shared.space_override.lock().unwrap() =
+            Some(Box::new(move || Ok((100 * GIB, reserve + fs_headroom))));
+
+        let (k1, b1) = make_block(1);
+        assert!(m.enqueue(b1).unwrap());
+        assert!(m.drain(Duration::from_secs(10)));
+        assert!(m.load(k1, fp).is_some());
+
+        // Single small block needs Header (16 KiB) + 1 record (16 KiB) = 32 KiB.
+        let expected_admitted = segment::SEGMENT_HEADER_BYTES + (aligned_io::IO_ALIGN as u64);
+        let requested_prealloc = m.shared.last_segment_prealloc_bytes.load(Ordering::Relaxed);
+        assert_eq!(
+            requested_prealloc, expected_admitted,
+            "preallocation must equal admitted batch+header bytes ({expected_admitted}), never target segment_bytes ({DEFAULT_SEGMENT_BYTES})"
+        );
+        assert!(
+            requested_prealloc <= fs_headroom,
+            "preallocation ({requested_prealloc}) must stay within free-space reserve headroom ({fs_headroom})"
+        );
+
+        // Also check actual OS-allocated disk blocks (`st_blocks * 512` on Unix)
+        // to verify the filesystem did NOT preallocate 256 MiB!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let seg_path = fs::read_dir(&root)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .find(|e| {
+                    e.file_name()
+                        .to_str()
+                        .and_then(segment::parse_segment_file_name)
+                        .is_some()
+                })
+                .expect("segment file created")
+                .path();
+            let meta = fs::metadata(&seg_path).unwrap();
+            let allocated_bytes = meta.blocks().saturating_mul(512);
+            assert!(
+                allocated_bytes <= fs_headroom,
+                "actual allocated disk blocks ({allocated_bytes} B) must stay within reserve headroom ({fs_headroom} B), not 256 MiB"
+            );
+        }
+
+        drop(m);
         let _ = fs::remove_dir_all(root);
     }
 }
