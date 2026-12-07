@@ -41,7 +41,7 @@ use crate::engine::plan::{ExecutionPlan, MediaCapabilities, MediaPlan, PagedAtte
 use crate::engine::types::{ChatConfig, ChatStreamChunk, ChatStreamHandle};
 use crate::models::forward as fwd;
 use crate::models::quantized_linear::LinearProj;
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 use crate::nn::Linear;
 use crate::nn::{Embedding, RMSNorm};
 use crate::profiling::PerformanceMetrics;
@@ -123,23 +123,53 @@ impl Qwen3MoeContextLimits {
     }
 }
 
-/// Internal model state owned exclusively by the dedicated model thread.
-pub(crate) struct Qwen3MoeInner {
-    pub(crate) config: Qwen3MoeConfig,
-    pub(crate) turn_cancel: Option<Arc<AtomicBool>>,
-    pub(crate) embed_tokens: Embedding,
-    pub(crate) layers: Vec<Qwen3MoeDecoderLayer>,
-    pub(crate) norm: RMSNorm,
-    pub(crate) lm_head: Option<LinearProj>,
-    pub(crate) caches: Vec<KVCache>,
-    pub(crate) tokenizer: Option<Arc<Qwen3Tokenizer>>,
-    pub(crate) cached_token_history: Vec<u32>,
-    pub(crate) paged_adapter: Option<PagedKVCacheAdapter>,
-    pub(crate) pool_cache_limit_guard: Option<crate::cache_limit::PoolCacheLimitGuard>,
-    pub(crate) activations: crate::transformer::Activations,
-    gen_defaults: crate::engine::ModelGenerationDefaults,
-    pending_exact_match_rewind: Cell<bool>,
+mod inner_vis {
+    use super::*;
+
+    /// Internal model state owned exclusively by the dedicated model thread.
+    pub struct Qwen3MoeInner {
+        #[cfg(not(feature = "test-hooks"))]
+        pub(crate) config: Qwen3MoeConfig,
+        #[cfg(feature = "test-hooks")]
+        #[doc(hidden)]
+        pub config: Qwen3MoeConfig,
+        pub(crate) turn_cancel: Option<Arc<AtomicBool>>,
+        pub(crate) embed_tokens: Embedding,
+        #[cfg(not(feature = "test-hooks"))]
+        pub(crate) layers: Vec<Qwen3MoeDecoderLayer>,
+        #[cfg(feature = "test-hooks")]
+        #[doc(hidden)]
+        pub layers: Vec<Qwen3MoeDecoderLayer>,
+        pub(crate) norm: RMSNorm,
+        #[cfg(not(feature = "test-hooks"))]
+        pub(crate) lm_head: Option<LinearProj>,
+        #[cfg(feature = "test-hooks")]
+        #[doc(hidden)]
+        pub lm_head: Option<LinearProj>,
+        pub(crate) caches: Vec<KVCache>,
+        pub(crate) tokenizer: Option<Arc<Qwen3Tokenizer>>,
+        pub(crate) cached_token_history: Vec<u32>,
+        #[cfg(not(feature = "test-hooks"))]
+        pub(crate) paged_adapter: Option<PagedKVCacheAdapter>,
+        #[cfg(feature = "test-hooks")]
+        #[doc(hidden)]
+        pub paged_adapter: Option<PagedKVCacheAdapter>,
+        pub(crate) pool_cache_limit_guard: Option<crate::cache_limit::PoolCacheLimitGuard>,
+        #[cfg(not(feature = "test-hooks"))]
+        pub(crate) activations: crate::transformer::Activations,
+        #[cfg(feature = "test-hooks")]
+        #[doc(hidden)]
+        pub activations: crate::transformer::Activations,
+        pub(super) gen_defaults: crate::engine::ModelGenerationDefaults,
+        pub(super) pending_exact_match_rewind: Cell<bool>,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use inner_vis::Qwen3MoeInner;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use inner_vis::Qwen3MoeInner;
 
 /// Allocate the flat-path KV cache stack (one `KVCache` per decoder layer).
 pub(crate) fn init_caches(config: &Qwen3MoeConfig) -> Vec<KVCache> {
@@ -226,8 +256,9 @@ fn build_explicit_paged_adapter(config: &Qwen3MoeConfig) -> Result<Option<PagedK
 impl Qwen3MoeInner {
     /// Construct a randomly initialized `Qwen3MoeInner` (primarily for unit
     /// tests). Production checkpoint loading uses [`Self::from_loaded`].
-    #[cfg(test)]
-    pub(crate) fn new(config: Qwen3MoeConfig) -> Result<Self> {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn new(config: Qwen3MoeConfig) -> Result<Self> {
         config.validate()?;
         let embed_tokens = Embedding::new(config.vocab_size as u32, config.hidden_size as u32)?;
         let layers = (0..config.num_hidden_layers as usize)
@@ -272,7 +303,30 @@ impl Qwen3MoeInner {
     /// or `paged_cache_memory_mb` override, leaves `paged_adapter` deferred so
     /// [`Self::size_paged_pool_after_weight_load`] allocates the final pool
     /// once after weights materialize (avoiding a throwaway 2 GiB pool).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn from_loaded(
+        config: Qwen3MoeConfig,
+        embed_tokens: Embedding,
+        layers: Vec<Qwen3MoeDecoderLayer>,
+        norm: RMSNorm,
+        lm_head: Option<LinearProj>,
+    ) -> Result<Self> {
+        Self::from_loaded_inner(config, embed_tokens, layers, norm, lm_head)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn from_loaded(
+        config: Qwen3MoeConfig,
+        embed_tokens: Embedding,
+        layers: Vec<Qwen3MoeDecoderLayer>,
+        norm: RMSNorm,
+        lm_head: Option<LinearProj>,
+    ) -> Result<Self> {
+        Self::from_loaded_inner(config, embed_tokens, layers, norm, lm_head)
+    }
+
+    fn from_loaded_inner(
         config: Qwen3MoeConfig,
         embed_tokens: Embedding,
         layers: Vec<Qwen3MoeDecoderLayer>,
@@ -411,7 +465,18 @@ impl Qwen3MoeInner {
     /// `qk_norm_rope_offsets` and `mlx_splash_moe_routed`. When the embedding
     /// already produces the residual dtype (BF16/F32), this is a zero-cost
     /// no-op.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn embed_tokens_aligned(&self, input_ids: &MxArray) -> Result<MxArray> {
+        self.embed_tokens_aligned_inner(input_ids)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn embed_tokens_aligned(&self, input_ids: &MxArray) -> Result<MxArray> {
+        self.embed_tokens_aligned_inner(input_ids)
+    }
+
+    fn embed_tokens_aligned_inner(&self, input_ids: &MxArray) -> Result<MxArray> {
         let h = self.embed_tokens.forward(input_ids)?;
         let target_dtype = self.norm.weight_ref().dtype()?;
         if h.dtype()? != target_dtype {
@@ -508,7 +573,18 @@ impl Qwen3MoeInner {
 
     /// Forward pass through the full model on the flat `KVCache` stack.
     /// Returns logits `[B, T, vocab]`.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn forward(&mut self, input_ids: &MxArray) -> Result<MxArray> {
+        self.forward_inner(input_ids)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn forward(&mut self, input_ids: &MxArray) -> Result<MxArray> {
+        self.forward_inner(input_ids)
+    }
+
+    fn forward_inner(&mut self, input_ids: &MxArray) -> Result<MxArray> {
         let is_prefill = input_ids.shape_at(1)? > 1;
         let residual = self.forward_body_flat(input_ids, is_prefill)?;
         let h = residual.apply_final_norm_only(&self.norm)?;
@@ -678,7 +754,26 @@ impl Qwen3MoeInner {
         self.project_last_token_logits_residual(residual)
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn run_paged_prefill_chunk(
+        &mut self,
+        suffix_tokens: &[u32],
+        first_logical_position: u32,
+    ) -> Result<MxArray> {
+        self.run_paged_prefill_chunk_inner(suffix_tokens, first_logical_position)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn run_paged_prefill_chunk(
+        &mut self,
+        suffix_tokens: &[u32],
+        first_logical_position: u32,
+    ) -> Result<MxArray> {
+        self.run_paged_prefill_chunk_inner(suffix_tokens, first_logical_position)
+    }
+
+    fn run_paged_prefill_chunk_inner(
         &mut self,
         suffix_tokens: &[u32],
         first_logical_position: u32,
@@ -697,7 +792,18 @@ impl Qwen3MoeInner {
         self.project_logits(&normed)?.squeeze(Some(&[0, 1]))
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn run_paged_decode_step(&mut self, token_id: u32) -> Result<MxArray> {
+        self.run_paged_decode_step_inner(token_id)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn run_paged_decode_step(&mut self, token_id: u32) -> Result<MxArray> {
+        self.run_paged_decode_step_inner(token_id)
+    }
+
+    fn run_paged_decode_step_inner(&mut self, token_id: u32) -> Result<MxArray> {
         let first_logical_position = {
             let adapter = self.paged_adapter.as_ref().ok_or_else(|| {
                 Error::from_reason("run_paged_decode_step: paged_adapter is None")
@@ -803,10 +909,21 @@ impl Qwen3MoeInner {
     }
 
     /// Uniform batched paged decode: `[N, 1, H]` rows, one token each.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn run_paged_decode_step_batched(
         &mut self,
         rows: &[(SeqId, u32)],
     ) -> Result<MxArray> {
+        self.run_paged_decode_step_batched_inner(rows)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn run_paged_decode_step_batched(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
+        self.run_paged_decode_step_batched_inner(rows)
+    }
+
+    fn run_paged_decode_step_batched_inner(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
         if rows.is_empty() {
             return Err(Error::from_reason(
                 "run_paged_decode_step_batched requires at least one row",
@@ -870,10 +987,20 @@ impl Qwen3MoeInner {
     }
 }
 
-/// Flat decode stepper for `Qwen3MoeInner`.
-pub(crate) struct Qwen3MoeDecode<'a> {
-    inner: &'a mut Qwen3MoeInner,
+mod decode_vis {
+    use super::Qwen3MoeInner;
+
+    /// Flat decode stepper for `Qwen3MoeInner`.
+    pub struct Qwen3MoeDecode<'a> {
+        pub(super) inner: &'a mut Qwen3MoeInner,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use decode_vis::Qwen3MoeDecode;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use decode_vis::Qwen3MoeDecode;
 
 impl DecodeStep for Qwen3MoeDecode<'_> {
     fn forward(&mut self, input_ids: &MxArray) -> Result<(MxArray, bool)> {
@@ -925,10 +1052,20 @@ impl DecodeStep for Qwen3MoeDecode<'_> {
     }
 }
 
-/// Paged decode stepper for `Qwen3MoeInner`, wrapped by [`PagedStepper`].
-pub(crate) struct Qwen3MoePagedDecode<'a> {
-    inner: &'a mut Qwen3MoeInner,
+mod paged_decode_vis {
+    use super::Qwen3MoeInner;
+
+    /// Paged decode stepper for `Qwen3MoeInner`, wrapped by [`PagedStepper`].
+    pub struct Qwen3MoePagedDecode<'a> {
+        pub(super) inner: &'a mut Qwen3MoeInner,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use paged_decode_vis::Qwen3MoePagedDecode;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use paged_decode_vis::Qwen3MoePagedDecode;
 
 impl PagedStepModel for Qwen3MoePagedDecode<'_> {
     const EVAL: EvalPolicy = EvalPolicy::SyncToken;
@@ -968,7 +1105,7 @@ impl PagedStepModel for Qwen3MoePagedDecode<'_> {
     }
 }
 
-pub(crate) type Qwen3MoePrefixState = SimplePagedPrefix;
+pub type Qwen3MoePrefixState = SimplePagedPrefix;
 
 impl Qwen3MoeInner {
     fn prime_prefix_state_for(
@@ -990,6 +1127,7 @@ impl Qwen3MoeInner {
     }
 }
 
+#[cfg_attr(feature = "test-hooks", allow(private_interfaces))]
 impl PagedBackend for Qwen3MoeInner {
     type PagedDecode<'a>
         = PagedStepper<Qwen3MoePagedDecode<'a>>
@@ -1233,6 +1371,7 @@ impl ChatBackend for Qwen3MoeInner {
     }
 }
 
+#[cfg_attr(feature = "test-hooks", allow(private_interfaces))]
 impl HybridSchedulerBackend for Qwen3MoeInner {
     type FamilyCommand = std::convert::Infallible;
     type RestoreTicket = PagedRestoreTicket;

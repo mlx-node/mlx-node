@@ -17,12 +17,16 @@ use crate::array::{DType, MxArray};
 use crate::models::quantized_linear::LinearProj;
 use crate::moe::splash::RoutedGroupedStatic;
 use crate::moe::{RoutingMode, SwitchGLU, topk_from_logits};
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 use crate::nn::Linear;
 
 /// Routed-only sparse MoE block for `qwen3_moe`.
 pub struct Qwen3MoeSparseMoeBlock {
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) gate: LinearProj,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub gate: LinearProj,
     switch_mlp: SwitchGLU,
     num_experts: i32,
     top_k: i32,
@@ -33,7 +37,8 @@ pub struct Qwen3MoeSparseMoeBlock {
 }
 
 impl Qwen3MoeSparseMoeBlock {
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn new(
         hidden_size: i32,
         moe_intermediate_size: i32,
@@ -64,7 +69,30 @@ impl Qwen3MoeSparseMoeBlock {
 
     /// Construct directly from loaded router gate and expert `SwitchGLU`
     /// without creating throwaway random expert weight graphs.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn from_loaded(
+        gate: LinearProj,
+        switch_mlp: SwitchGLU,
+        num_experts: i32,
+        top_k: i32,
+        norm_topk_prob: bool,
+    ) -> Result<Self> {
+        Self::from_loaded_inner(gate, switch_mlp, num_experts, top_k, norm_topk_prob)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn from_loaded(
+        gate: LinearProj,
+        switch_mlp: SwitchGLU,
+        num_experts: i32,
+        top_k: i32,
+        norm_topk_prob: bool,
+    ) -> Result<Self> {
+        Self::from_loaded_inner(gate, switch_mlp, num_experts, top_k, norm_topk_prob)
+    }
+
+    fn from_loaded_inner(
         gate: LinearProj,
         switch_mlp: SwitchGLU,
         num_experts: i32,
@@ -84,13 +112,15 @@ impl Qwen3MoeSparseMoeBlock {
 
     /// Read-only access to the expert `SwitchGLU` (kept non-mutable outside
     /// this module so `routed_grouped_static` can never go stale).
-    #[cfg(test)]
-    pub(crate) fn switch_mlp(&self) -> &SwitchGLU {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn switch_mlp(&self) -> &SwitchGLU {
         &self.switch_mlp
     }
 
-    #[cfg(test)]
-    pub(crate) fn routed_grouped_static(&self) -> Option<RoutedGroupedStatic> {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn routed_grouped_static(&self) -> Option<RoutedGroupedStatic> {
         self.routed_grouped_static
     }
 
@@ -160,7 +190,18 @@ impl Qwen3MoeSparseMoeBlock {
 
     /// Interleave routed K-quant expert slabs into Tiled64 layout for
     /// `mlx_splash_moe_routed`. Returns `true` when tiling occurred.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn tile_grouped_routed_layout(&mut self) -> Result<bool> {
+        self.tile_grouped_routed_layout_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn tile_grouped_routed_layout(&mut self) -> Result<bool> {
+        self.tile_grouped_routed_layout_inner()
+    }
+
+    fn tile_grouped_routed_layout_inner(&mut self) -> Result<bool> {
         let tiled = self.switch_mlp.tile_grouped_routed_layout()?;
         if tiled {
             self.routed_grouped_static = self.switch_mlp.routed_grouped_static()?;

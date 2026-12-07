@@ -1,5 +1,9 @@
 //! Text CLEF decision models sharing Qwen's native model-owning thread.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod encoding;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod encoding;
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) mod head;
 #[cfg(feature = "test-hooks")]

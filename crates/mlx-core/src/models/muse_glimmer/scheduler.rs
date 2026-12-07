@@ -14,12 +14,21 @@ use crate::stream::Stream;
 use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
 use crate::transformer::{HybridLayerCache, PagedWindowSlot};
 
-#[derive(Default)]
-pub(crate) struct MuseOwnerState {
-    history: Vec<u32>,
-    flat_caches: Option<Vec<HybridLayerCache>>,
-    dflash_context: Option<DFlashContextCache>,
+mod owner_state_vis {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct MuseOwnerState {
+        pub(super) history: Vec<u32>,
+        pub(super) flat_caches: Option<Vec<HybridLayerCache>>,
+        pub(super) dflash_context: Option<DFlashContextCache>,
+    }
 }
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use owner_state_vis::MuseOwnerState;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use owner_state_vis::MuseOwnerState;
 
 pub(crate) type MuseSchedulerState = HybridSchedulerState<MuseGlimmerInner>;
 
@@ -29,7 +38,18 @@ impl MuseGlimmerInner {
     /// caches; without one the request resolves to plain paged AR, and
     /// installing flat caches for it would hide the pools from the planner
     /// and strand the owner on a layout the next turn cannot continue.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn requires_flat_lane(&self, command: &ChatCmd) -> bool {
+        self.requires_flat_lane_inner(command)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn requires_flat_lane(&self, command: &ChatCmd) -> bool {
+        self.requires_flat_lane_inner(command)
+    }
+
+    fn requires_flat_lane_inner(&self, command: &ChatCmd) -> bool {
         self.paged.is_none()
             || (self.dflash.is_some()
                 && chat_cmd_config(command).is_some_and(|config| config.enable_mtp == Some(true)))

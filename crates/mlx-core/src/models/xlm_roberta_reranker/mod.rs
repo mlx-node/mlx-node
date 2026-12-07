@@ -1,7 +1,19 @@
 //! Inference-only XLM-R cross-encoder ranking.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod config;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod config;
+#[cfg(not(feature = "test-hooks"))]
 mod inference;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod inference;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod weights;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod weights;
 use super::rerank_runtime::{Runtime, Task};
 use config::{Options, invalid};
 use inference::Model;

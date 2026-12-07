@@ -156,7 +156,18 @@ impl WindowAttention {
     }
 
     /// `qr = q_norm(wq_a x)` and the RoPE'd query heads `[s, h, head_dim]`.
+    #[cfg(not(feature = "test-hooks"))]
     fn query(&self, x: &MxArray, cos: &MxArray, sin: &MxArray) -> Result<(MxArray, MxArray)> {
+        self.query_inner(x, cos, sin)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn query(&self, x: &MxArray, cos: &MxArray, sin: &MxArray) -> Result<(MxArray, MxArray)> {
+        self.query_inner(x, cos, sin)
+    }
+
+    fn query_inner(&self, x: &MxArray, cos: &MxArray, sin: &MxArray) -> Result<(MxArray, MxArray)> {
         let s = x.shape_at(0)?;
         let qr = rms_norm(&linear(x, &self.w.wq_a)?, &self.w.q_norm, self.eps)?;
         let q = linear(&qr, &self.w.wq_b)?.reshape(&[s, self.n_heads, self.head_dim])?;
@@ -164,13 +175,35 @@ impl WindowAttention {
         Ok((qr, q))
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     fn rope(&self, start: usize, s: usize) -> Result<(MxArray, MxArray)> {
+        self.rope_inner(start, s)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn rope(&self, start: usize, s: usize) -> Result<(MxArray, MxArray)> {
+        self.rope_inner(start, s)
+    }
+
+    fn rope_inner(&self, start: usize, s: usize) -> Result<(MxArray, MxArray)> {
         let pos: Vec<u64> = (start..start + s).map(|p| p as u64).collect();
         rope_tables(&self.inv, &pos)
     }
 
     /// KV fp8 round trip over the whole post-RoPE row (when on).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn quant_kv(&self, kv: &MxArray) -> Result<MxArray> {
+        self.quant_kv_inner(kv)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn quant_kv(&self, kv: &MxArray) -> Result<MxArray> {
+        self.quant_kv_inner(kv)
+    }
+
+    fn quant_kv_inner(&self, kv: &MxArray) -> Result<MxArray> {
         if self.fq.kv {
             fp8_roundtrip(kv, FP8_BLOCK)
         } else {
@@ -179,7 +212,18 @@ impl WindowAttention {
     }
 
     /// `o` `[s, groups, heads * head_dim / groups]` fp8 round trip (when on).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn quant_o(&self, o: &MxArray) -> Result<MxArray> {
+        self.quant_o_inner(o)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn quant_o(&self, o: &MxArray) -> Result<MxArray> {
+        self.quant_o_inner(o)
+    }
+
+    fn quant_o_inner(&self, o: &MxArray) -> Result<MxArray> {
         if self.fq.o {
             fp8_roundtrip(o, FP8_BLOCK)
         } else {
@@ -188,7 +232,18 @@ impl WindowAttention {
     }
 
     /// `kv_norm(wkv x)` with RoPE on the tail, before the fp8 round trip.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn kv_rotated(&self, x: &MxArray, cos: &MxArray, sin: &MxArray) -> Result<MxArray> {
+        self.kv_rotated_inner(x, cos, sin)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn kv_rotated(&self, x: &MxArray, cos: &MxArray, sin: &MxArray) -> Result<MxArray> {
+        self.kv_rotated_inner(x, cos, sin)
+    }
+
+    fn kv_rotated_inner(&self, x: &MxArray, cos: &MxArray, sin: &MxArray) -> Result<MxArray> {
         let kv = rms_norm(&linear(x, &self.w.wkv)?, &self.w.kv_norm, self.eps)?;
         apply_partial_rope(&kv, self.rope_dim, cos, sin, false)
     }
@@ -344,7 +399,11 @@ pub(crate) fn sparse_sink_attention(
 /// shared compressed KV of its source layer, at the rows its index source
 /// selected. KV sources also run the compressor; index sources the indexer.
 pub struct CompressedAttention {
+    #[cfg(not(feature = "test-hooks"))]
     core: WindowAttention,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub core: WindowAttention,
     layer: usize,
     ratio: usize,
     rope_dim: i64,
@@ -622,7 +681,32 @@ impl CompressedAttention {
 /// reference's activation-dtype rounding of wo_a, so it serves f32
 /// activations only (rounding to f32 is the identity); other activation
 /// dtypes take the rounded f32 weight.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn grouped_wo_a(
+    wo_a: &Dense,
+    o: &MxArray,
+    g: i64,
+    o_lora: i64,
+    width: i64,
+    act: DType,
+) -> Result<MxArray> {
+    grouped_wo_a_inner(wo_a, o, g, o_lora, width, act)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn grouped_wo_a(
+    wo_a: &Dense,
+    o: &MxArray,
+    g: i64,
+    o_lora: i64,
+    width: i64,
+    act: DType,
+) -> Result<MxArray> {
+    grouped_wo_a_inner(wo_a, o, g, o_lora, width, act)
+}
+
+fn grouped_wo_a_inner(
     wo_a: &Dense,
     o: &MxArray,
     g: i64,
@@ -643,6 +727,3 @@ pub(crate) fn grouped_wo_a(
         .transpose(Some(&[0, 2, 1]))?;
     o.matmul(&wa)
 }
-
-#[cfg(test)]
-mod tests;

@@ -47,16 +47,18 @@ use super::model::{Qwen3_5Model, Qwen35Inner};
 #[cfg(all(test, not(feature = "test-hooks")))]
 pub(crate) use super::persistence_moe::load_moe_tool_source;
 #[cfg(not(feature = "test-hooks"))]
+pub(crate) use super::persistence_moe::load_moe_with_source;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) use super::persistence_moe::parse_moe_config;
 pub use super::persistence_moe::{
     create_random_qwen35_moe_checkpoint_sync, load_moe_for_tool, load_moe_with_thread,
 };
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub use super::persistence_moe::{load_moe_tool_source, parse_moe_config, sanitize_weights_moe};
-pub(crate) use super::persistence_moe::{
-    load_moe_with_source, mtp_expert_keys, settled_compute_dtype,
+pub use super::persistence_moe::{
+    load_moe_tool_source, load_moe_with_source, parse_moe_config, sanitize_weights_moe,
 };
+pub(crate) use super::persistence_moe::{mtp_expert_keys, settled_compute_dtype};
 use crate::models::quantized_linear::{
     DEFAULT_QUANT_BITS, DEFAULT_QUANT_GROUP_SIZE, LinearProj, MLPVariant, PerLayerMode,
     PerLayerQuant, QuantizedSwitchLinear, SYM8_BITS, SYM8_GROUP_SIZE, is_mxfp8_checkpoint,
@@ -5241,7 +5243,7 @@ pub(crate) async fn load_tool_source(
 }
 
 /// The caller releases `source`'s lease when this fails.
-pub(crate) async fn load_with_source(
+pub async fn load_with_source(
     source: &CheckpointSource,
     draft_model_path: Option<String>,
     kv_format: Option<crate::transformer::KvFormat>,

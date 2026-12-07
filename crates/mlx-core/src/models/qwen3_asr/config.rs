@@ -22,7 +22,7 @@ fn default_n_window() -> usize {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub(crate) struct ProcessorConfig {
+pub struct ProcessorConfig {
     #[serde(default = "default_sample_rate")]
     pub sampling_rate: u32,
     #[serde(default = "default_n_fft")]
@@ -57,7 +57,7 @@ impl Default for ProcessorConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub(crate) struct AudioConfig {
+pub struct AudioConfig {
     pub d_model: usize,
     pub downsample_hidden_size: usize,
     pub encoder_attention_heads: usize,
@@ -73,7 +73,7 @@ pub(crate) struct AudioConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub(crate) struct RopeParameters {
+pub struct RopeParameters {
     #[serde(default = "default_rope_theta")]
     pub rope_theta: f64,
 }
@@ -83,7 +83,7 @@ fn default_rope_theta() -> f64 {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub(crate) struct TextConfig {
+pub struct TextConfig {
     pub head_dim: usize,
     pub hidden_size: usize,
     pub intermediate_size: usize,
@@ -98,7 +98,7 @@ pub(crate) struct TextConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub(crate) struct Qwen3AsrCheckpointConfig {
+pub struct Qwen3AsrCheckpointConfig {
     pub model_type: String,
     pub audio_config: AudioConfig,
     pub text_config: TextConfig,
@@ -108,7 +108,7 @@ pub(crate) struct Qwen3AsrCheckpointConfig {
 }
 
 impl Qwen3AsrCheckpointConfig {
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         if self.model_type != "qwen3_asr" {
             return Err(Error::from_reason(format!(
                 "Expected config model_type=qwen3_asr, got {}",

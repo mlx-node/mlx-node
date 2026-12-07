@@ -56,7 +56,8 @@ impl NemotronHLayerCache {
     /// only. Gated so it cannot pick up a production caller, but wider than
     /// `cfg(test)` so `debug_assert!`s can still use it; production paths
     /// mutate through [`Self::as_kv_cache_mut`].
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
+    #[cfg_attr(feature = "test-hooks", doc(hidden))]
     pub fn as_kv_cache(&self) -> Option<&KVCache> {
         match self {
             NemotronHLayerCache::Attention(c) => Some(c),

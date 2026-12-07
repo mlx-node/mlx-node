@@ -27,7 +27,7 @@ pub(crate) fn invalid(message: impl fmt::Display) -> Error {
 
 // serde's default maps accept repeated JSON keys. Check before MLX's lazy
 // reader so duplicate tensors or index entries cannot select the last value.
-pub(super) struct UniqueMap<V>(pub(super) HashMap<String, V>);
+pub struct UniqueMap<V>(pub(super) HashMap<String, V>);
 impl<'de, V: Deserialize<'de>> Deserialize<'de> for UniqueMap<V> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         struct MapVisitor<V>(PhantomData<V>);
@@ -257,16 +257,4 @@ pub(crate) fn weight_formats(
         }
     }
     formats.into_iter().collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn duplicate_header_and_index_keys_are_rejected() {
-        assert!(serde_json::from_str::<UniqueMap<Value>>(r#"{"x":{},"x":{}}"#).is_err());
-        assert!(serde_json::from_str::<UniqueMap<String>>(r#"{"x":"a","x":"b"}"#).is_err());
-        assert!(serde_json::from_str::<UniqueMap<String>>(r#"{"x":"a","y":"b"}"#).is_ok());
-    }
 }

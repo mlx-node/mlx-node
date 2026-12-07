@@ -60,7 +60,18 @@ use crate::vision::qwen::prompt::merge_input_ids_with_image_features;
 /// checkpoint-configured image span after template rendering.
 const QIANFAN_IMAGE_TEMPLATE_PLACEHOLDER: &str = "<image>";
 
+#[cfg(not(feature = "test-hooks"))]
 fn ensure_qianfan_turn_not_cancelled(cancelled: &AtomicBool) -> Result<()> {
+    ensure_qianfan_turn_not_cancelled_inner(cancelled)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn ensure_qianfan_turn_not_cancelled(cancelled: &AtomicBool) -> Result<()> {
+    ensure_qianfan_turn_not_cancelled_inner(cancelled)
+}
+
+fn ensure_qianfan_turn_not_cancelled_inner(cancelled: &AtomicBool) -> Result<()> {
     if cancelled.load(Ordering::Relaxed) {
         return Err(Error::from_reason(
             crate::engine::session::CHAT_SESSION_CANCELLED,
@@ -74,7 +85,18 @@ fn ensure_qianfan_turn_not_cancelled(cancelled: &AtomicBool) -> Result<()> {
 /// same post-turn rule: once the caller has cancelled, a completed native
 /// result is discarded and the Promise rejects with the exact cancellation
 /// sentinel instead of reporting success on a dead request.
+#[cfg(not(feature = "test-hooks"))]
 fn qianfan_sync_turn_reply<T>(result: Result<T>, cancelled: &AtomicBool) -> Result<T> {
+    qianfan_sync_turn_reply_inner(result, cancelled)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn qianfan_sync_turn_reply<T>(result: Result<T>, cancelled: &AtomicBool) -> Result<T> {
+    qianfan_sync_turn_reply_inner(result, cancelled)
+}
+
+fn qianfan_sync_turn_reply_inner<T>(result: Result<T>, cancelled: &AtomicBool) -> Result<T> {
     if cancelled.load(Ordering::Relaxed) {
         return Err(Error::from_reason(
             crate::engine::session::CHAT_SESSION_CANCELLED,
@@ -83,11 +105,21 @@ fn qianfan_sync_turn_reply<T>(result: Result<T>, cancelled: &AtomicBool) -> Resu
     result
 }
 
+#[cfg(not(feature = "test-hooks"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct QianfanPrefillPlan {
     prefix_len: usize,
     clamped_prefix: usize,
     suffix_requires_image_features: bool,
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QianfanPrefillPlan {
+    pub prefix_len: usize,
+    pub clamped_prefix: usize,
+    pub suffix_requires_image_features: bool,
 }
 
 struct PreparedQianfanPrompt {
@@ -98,7 +130,26 @@ struct PreparedQianfanPrompt {
     cached_tokens: usize,
 }
 
+#[cfg(not(feature = "test-hooks"))]
 fn qianfan_session_state_is_live(
+    cached_token_history: &[u32],
+    cached_cache_offset: i32,
+    kv_cache_offsets: &[i32],
+) -> bool {
+    qianfan_session_state_is_live_inner(cached_token_history, cached_cache_offset, kv_cache_offsets)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn qianfan_session_state_is_live(
+    cached_token_history: &[u32],
+    cached_cache_offset: i32,
+    kv_cache_offsets: &[i32],
+) -> bool {
+    qianfan_session_state_is_live_inner(cached_token_history, cached_cache_offset, kv_cache_offsets)
+}
+
+fn qianfan_session_state_is_live_inner(
     cached_token_history: &[u32],
     cached_cache_offset: i32,
     kv_cache_offsets: &[i32],
@@ -114,7 +165,38 @@ fn qianfan_session_state_is_live(
             .all(|offset| *offset == expected_offset)
 }
 
+#[cfg(not(feature = "test-hooks"))]
 fn reusable_qianfan_patch_counts(
+    image_count: usize,
+    current_image_key: Option<u64>,
+    cached_image_key: Option<u64>,
+    cached_num_patches_list: Option<&[u32]>,
+) -> Option<Vec<u32>> {
+    reusable_qianfan_patch_counts_inner(
+        image_count,
+        current_image_key,
+        cached_image_key,
+        cached_num_patches_list,
+    )
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn reusable_qianfan_patch_counts(
+    image_count: usize,
+    current_image_key: Option<u64>,
+    cached_image_key: Option<u64>,
+    cached_num_patches_list: Option<&[u32]>,
+) -> Option<Vec<u32>> {
+    reusable_qianfan_patch_counts_inner(
+        image_count,
+        current_image_key,
+        cached_image_key,
+        cached_num_patches_list,
+    )
+}
+
+fn reusable_qianfan_patch_counts_inner(
     image_count: usize,
     current_image_key: Option<u64>,
     cached_image_key: Option<u64>,
@@ -130,7 +212,42 @@ fn reusable_qianfan_patch_counts(
         .map(<[u32]>::to_vec)
 }
 
+#[cfg(not(feature = "test-hooks"))]
 fn plan_qianfan_prefill(
+    token_ids: &[u32],
+    cached_token_history: &[u32],
+    reuse_cache: bool,
+    image_key_matches: bool,
+    image_context_token_id: u32,
+) -> QianfanPrefillPlan {
+    plan_qianfan_prefill_inner(
+        token_ids,
+        cached_token_history,
+        reuse_cache,
+        image_key_matches,
+        image_context_token_id,
+    )
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn plan_qianfan_prefill(
+    token_ids: &[u32],
+    cached_token_history: &[u32],
+    reuse_cache: bool,
+    image_key_matches: bool,
+    image_context_token_id: u32,
+) -> QianfanPrefillPlan {
+    plan_qianfan_prefill_inner(
+        token_ids,
+        cached_token_history,
+        reuse_cache,
+        image_key_matches,
+        image_context_token_id,
+    )
+}
+
+fn plan_qianfan_prefill_inner(
     token_ids: &[u32],
     cached_token_history: &[u32],
     reuse_cache: bool,
@@ -380,12 +497,34 @@ pub struct QianfanOCRModel {
 /// Wrapper that adapts [`StreamTx<ChatStreamChunk>`] to the same `call()`
 /// API as a napi [`ThreadsafeFunction`], so the streaming decode loop can
 /// be reused verbatim when migrated off the callback path.
+#[cfg(not(feature = "test-hooks"))]
 struct StreamSender(StreamTx<ChatStreamChunk>);
 
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub struct StreamSender(pub StreamTx<ChatStreamChunk>);
+
 impl StreamSender {
+    #[cfg(not(feature = "test-hooks"))]
     fn call(&self, result: napi::Result<ChatStreamChunk>, _mode: ThreadsafeFunctionCallMode) {
+        self.call_inner(result, _mode);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn call(&self, result: napi::Result<ChatStreamChunk>, _mode: ThreadsafeFunctionCallMode) {
+        self.call_inner(result, _mode);
+    }
+
+    fn call_inner(&self, result: napi::Result<ChatStreamChunk>, _mode: ThreadsafeFunctionCallMode) {
         crate::engine::backend::ChunkSink::send(&self.0, result);
     }
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn send_stream_error_for_test(stream_tx: &StreamTx<ChatStreamChunk>, message: &str) {
+    crate::engine::send_stream_error(stream_tx, message);
 }
 
 impl QianfanOCRInner {
@@ -1986,113 +2125,23 @@ impl QianfanOCRModel {
     }
 }
 
-#[cfg(test)]
-mod cancellation_tests {
-    use super::*;
-
-    #[test]
-    fn qianfan_sync_cancel_check_uses_the_shared_exact_sentinel() {
-        let live = AtomicBool::new(false);
-        ensure_qianfan_turn_not_cancelled(&live).expect("live turn should pass");
-
-        live.store(true, Ordering::Relaxed);
-        let error =
-            ensure_qianfan_turn_not_cancelled(&live).expect_err("cancelled turn should stop");
-        assert_eq!(error.reason, crate::engine::session::CHAT_SESSION_CANCELLED);
-
-        let error = qianfan_sync_turn_reply(Ok(()), &live)
-            .expect_err("post-turn cancellation must discard a successful result");
-        assert_eq!(error.reason, crate::engine::session::CHAT_SESSION_CANCELLED);
-    }
-}
-
-#[cfg(test)]
-mod stream_progress_tests {
-    use super::*;
-    use crate::engine::progress::TurnProgress;
-
-    fn chunk(text: &str, done: bool) -> ChatStreamChunk {
-        ChatStreamChunk {
-            text: text.to_string(),
-            done,
-            finish_reason: done.then(|| "stop".to_string()),
-            tool_calls: None,
-            thinking: None,
-            thinking_enabled: None,
-            num_tokens: None,
-            prompt_tokens: None,
-            reasoning_tokens: None,
-            reasoning_close: None,
-            reasoning_cut_at: None,
-            reasoning_cycle_period: None,
-            reasoning_stray_closes: None,
-            raw_text: None,
-            public_raw_text: None,
-            text_authoritative: None,
-            cached_tokens: None,
-            performance: None,
-            is_reasoning: None,
-            prompt_parts: None,
-        }
-    }
-
-    fn sender() -> (
-        Arc<TurnProgress>,
-        StreamSender,
-        crate::model_thread::StreamRx<ChatStreamChunk>,
-    ) {
-        let progress = Arc::new(TurnProgress::new());
-        let (tx, rx) = crate::model_thread::stream_channel_with_progress(8, Arc::clone(&progress));
-        (progress, StreamSender(tx), rx)
-    }
-
-    #[test]
-    fn stream_sender_reaches_decode_on_first_text_then_done_on_terminal() {
-        let (progress, sender, _rx) = sender();
-        sender.call(
-            Ok(chunk("", false)),
-            ThreadsafeFunctionCallMode::NonBlocking,
-        );
-        assert_eq!(progress.snapshot().phase, "queued");
-        sender.call(
-            Ok(chunk("a", false)),
-            ThreadsafeFunctionCallMode::NonBlocking,
-        );
-        assert_eq!(progress.snapshot().phase, "decode");
-        sender.call(
-            Ok(chunk("a", true)),
-            ThreadsafeFunctionCallMode::NonBlocking,
-        );
-        assert_eq!(progress.snapshot().phase, "done");
-    }
-
-    #[test]
-    fn stream_sender_error_finishes_progress() {
-        let (progress, sender, _rx) = sender();
-        sender.call(
-            Err(Error::from_reason("boom")),
-            ThreadsafeFunctionCallMode::NonBlocking,
-        );
-        assert_eq!(progress.snapshot().phase, "done");
-    }
-
-    #[test]
-    fn guard_stream_error_finishes_progress() {
-        let progress = Arc::new(TurnProgress::new());
-        let (tx, mut rx) =
-            crate::model_thread::stream_channel_with_progress(8, Arc::clone(&progress));
-        crate::engine::send_stream_error(&tx, "guard");
-        assert_eq!(rx.try_recv().unwrap().err().unwrap().reason, "guard");
-        assert_eq!(progress.snapshot().phase, "done");
-    }
-}
-
 // ============================================================================
 // Helper functions
 // ============================================================================
 
 /// Parse config.json into QianfanOCRConfig.
+#[cfg(not(feature = "test-hooks"))]
 fn parse_config_json(raw: &Value) -> QianfanOCRConfig {
+    parse_config_json_inner(raw)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn parse_config_json(raw: &Value) -> QianfanOCRConfig {
+    parse_config_json_inner(raw)
+}
+
+fn parse_config_json_inner(raw: &Value) -> QianfanOCRConfig {
     let vision_raw = &raw["vision_config"];
     let vision_config = InternVisionConfig {
         hidden_size: vision_raw["hidden_size"].as_i64().unwrap_or(1024) as i32,
@@ -2289,7 +2338,50 @@ fn load_qianfan_ocr_inner_from_dir(model_path: &str) -> Result<(QianfanOCRInner,
 /// Conversation structure and marker placement come from Jinja. This
 /// processor step only substitutes each marker with the visual-token span
 /// required by the checkpoint's image encoder.
+#[cfg(not(feature = "test-hooks"))]
 fn expand_qianfan_image_placeholders(
+    template_tokens: &[u32],
+    placeholder_tokens: &[u32],
+    num_patches_list: &[u32],
+    image_tokens_per_patch: usize,
+    image_start_id: u32,
+    image_context_id: u32,
+    image_end_id: u32,
+) -> Result<Vec<u32>> {
+    expand_qianfan_image_placeholders_inner(
+        template_tokens,
+        placeholder_tokens,
+        num_patches_list,
+        image_tokens_per_patch,
+        image_start_id,
+        image_context_id,
+        image_end_id,
+    )
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn expand_qianfan_image_placeholders(
+    template_tokens: &[u32],
+    placeholder_tokens: &[u32],
+    num_patches_list: &[u32],
+    image_tokens_per_patch: usize,
+    image_start_id: u32,
+    image_context_id: u32,
+    image_end_id: u32,
+) -> Result<Vec<u32>> {
+    expand_qianfan_image_placeholders_inner(
+        template_tokens,
+        placeholder_tokens,
+        num_patches_list,
+        image_tokens_per_patch,
+        image_start_id,
+        image_context_id,
+        image_end_id,
+    )
+}
+
+fn expand_qianfan_image_placeholders_inner(
     template_tokens: &[u32],
     placeholder_tokens: &[u32],
     num_patches_list: &[u32],
@@ -2358,7 +2450,18 @@ fn stack_processed_images(
 }
 
 /// Compute the longest common prefix between two token sequences.
+#[cfg(not(feature = "test-hooks"))]
 fn compute_prefix_match(new_tokens: &[u32], cached_tokens: &[u32]) -> usize {
+    compute_prefix_match_inner(new_tokens, cached_tokens)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn compute_prefix_match(new_tokens: &[u32], cached_tokens: &[u32]) -> usize {
+    compute_prefix_match_inner(new_tokens, cached_tokens)
+}
+
+fn compute_prefix_match_inner(new_tokens: &[u32], cached_tokens: &[u32]) -> usize {
     new_tokens
         .iter()
         .zip(cached_tokens.iter())
@@ -2378,7 +2481,18 @@ fn compute_prefix_match(new_tokens: &[u32], cached_tokens: &[u32]) -> usize {
 /// fresh-turn audio rejection in `engine::session`). `None` / empty audio is a
 /// complete no-op: it returns `Ok(())` and is never threaded into the model
 /// thread, so existing text + image behaviour stays byte-identical.
+#[cfg(not(feature = "test-hooks"))]
 fn reject_unsupported_audio(audio: Option<&[Uint8Array]>) -> Result<()> {
+    reject_unsupported_audio_inner(audio)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn reject_unsupported_audio(audio: Option<&[Uint8Array]>) -> Result<()> {
+    reject_unsupported_audio_inner(audio)
+}
+
+fn reject_unsupported_audio_inner(audio: Option<&[Uint8Array]>) -> Result<()> {
     if audio.is_some_and(|clips| !clips.is_empty()) {
         return Err(Error::from_reason(format!(
             "{} this model has no audio support; audio messages are not supported",
@@ -2401,277 +2515,20 @@ fn reject_unsupported_audio(audio: Option<&[Uint8Array]>) -> Result<()> {
 /// [`crate::engine::IMAGE_CHANGE_RESTART_PREFIX`]); messages with no audio /
 /// empty audio vecs are a complete no-op so text + image starts stay
 /// byte-identical.
+#[cfg(not(feature = "test-hooks"))]
 fn reject_unsupported_audio_in_messages(messages: &[ChatMessage]) -> Result<()> {
+    reject_unsupported_audio_in_messages_inner(messages)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn reject_unsupported_audio_in_messages(messages: &[ChatMessage]) -> Result<()> {
+    reject_unsupported_audio_in_messages_inner(messages)
+}
+
+fn reject_unsupported_audio_in_messages_inner(messages: &[ChatMessage]) -> Result<()> {
     for msg in messages {
         reject_unsupported_audio(msg.audio.as_deref())?;
     }
     Ok(())
-}
-
-// ============================================================================
-// Tests
-// ============================================================================
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::models::qianfan_ocr::config::QianfanOCRConfig;
-
-    #[test]
-    fn image_expansion_preserves_template_placement() {
-        let expanded =
-            expand_qianfan_image_placeholders(&[7, 90, 91, 8], &[90, 91], &[2], 3, 10, 11, 12)
-                .unwrap();
-        assert_eq!(expanded, vec![7, 10, 11, 11, 11, 11, 11, 11, 12, 8]);
-    }
-
-    #[test]
-    fn image_expansion_rejects_template_image_count_mismatch() {
-        let err =
-            expand_qianfan_image_placeholders(&[7, 90, 91, 8], &[90, 91], &[1, 1], 2, 10, 11, 12)
-                .expect_err("one marker cannot represent two images");
-        assert!(err.reason.contains("emitted 1 image marker"));
-    }
-
-    #[test]
-    fn image_expansion_preserves_multiple_manual_marker_order() {
-        let expanded = expand_qianfan_image_placeholders(
-            &[90, 91, 7, 90, 91],
-            &[90, 91],
-            &[1, 2],
-            1,
-            10,
-            11,
-            12,
-        )
-        .unwrap();
-        assert_eq!(expanded, vec![10, 11, 12, 7, 10, 11, 11, 12]);
-    }
-
-    #[test]
-    fn image_expansion_rejects_more_manual_markers_than_images() {
-        let err =
-            expand_qianfan_image_placeholders(&[90, 91, 7, 90, 91], &[90, 91], &[1], 2, 10, 11, 12)
-                .expect_err("two markers cannot represent one image");
-        assert!(
-            err.reason
-                .contains("more image markers than the 1 supplied image")
-        );
-    }
-
-    #[test]
-    fn session_state_requires_history_and_live_kv() {
-        assert!(!qianfan_session_state_is_live(&[], 0, &[]));
-        assert!(!qianfan_session_state_is_live(&[1], 0, &[0]));
-        assert!(!qianfan_session_state_is_live(&[1], 1, &[]));
-        assert!(!qianfan_session_state_is_live(&[1], 1, &[1, 0]));
-        assert!(qianfan_session_state_is_live(&[1], 1, &[1, 1]));
-    }
-
-    #[test]
-    fn patch_counts_reuse_requires_matching_image_identity_and_count() {
-        let cached = [2, 4];
-        assert_eq!(
-            reusable_qianfan_patch_counts(2, Some(7), Some(7), Some(&cached)),
-            Some(vec![2, 4])
-        );
-        assert_eq!(
-            reusable_qianfan_patch_counts(2, Some(8), Some(7), Some(&cached)),
-            None
-        );
-        assert_eq!(
-            reusable_qianfan_patch_counts(1, Some(7), Some(7), Some(&cached)),
-            None
-        );
-        assert_eq!(
-            reusable_qianfan_patch_counts(0, None, Some(7), Some(&cached)),
-            Some(Vec::new())
-        );
-    }
-
-    #[test]
-    fn warm_prefix_covering_images_skips_image_work() {
-        let tokens = [10, 99, 99, 11, 20, 21];
-        let cached = [10, 99, 99, 11, 20];
-        let plan = plan_qianfan_prefill(&tokens, &cached, true, true, 99);
-        assert_eq!(plan.prefix_len, cached.len());
-        assert_eq!(plan.clamped_prefix, cached.len());
-        assert!(!plan.suffix_requires_image_features);
-    }
-
-    #[test]
-    fn image_work_is_required_on_prefix_or_image_identity_miss() {
-        let tokens = [10, 99, 99, 11, 20];
-        let prefix_before_image = plan_qianfan_prefill(&tokens, &[10], true, true, 99);
-        assert_eq!(prefix_before_image.prefix_len, 1);
-        assert!(prefix_before_image.suffix_requires_image_features);
-
-        let changed_image = plan_qianfan_prefill(&tokens, &tokens, true, false, 99);
-        assert_eq!(changed_image.prefix_len, 0);
-        assert!(changed_image.suffix_requires_image_features);
-    }
-
-    #[test]
-    fn test_config_defaults_work() {
-        let config = QianfanOCRConfig::default();
-        assert_eq!(config.model_type, "internvl_chat");
-        assert_eq!(config.eos_token_id, 151645);
-        assert_eq!(config.num_image_token(), 256);
-    }
-
-    #[test]
-    fn test_model_construction_uninitialized() {
-        let config = QianfanOCRConfig::default();
-        let model = QianfanOCRModel::new(config);
-        assert!(!model.is_initialized());
-    }
-
-    #[test]
-    fn test_prefix_match_full() {
-        let a = vec![1, 2, 3, 4, 5];
-        let b = vec![1, 2, 3, 4, 5];
-        assert_eq!(compute_prefix_match(&a, &b), 5);
-    }
-
-    #[test]
-    fn test_prefix_match_partial() {
-        let a = vec![1, 2, 3, 4, 5];
-        let b = vec![1, 2, 3, 6, 7];
-        assert_eq!(compute_prefix_match(&a, &b), 3);
-    }
-
-    #[test]
-    fn test_prefix_match_none() {
-        let a = vec![1, 2, 3];
-        let b = vec![4, 5, 6];
-        assert_eq!(compute_prefix_match(&a, &b), 0);
-    }
-
-    #[test]
-    fn test_prefix_match_empty() {
-        let a: Vec<u32> = vec![];
-        let b: Vec<u32> = vec![1, 2, 3];
-        assert_eq!(compute_prefix_match(&a, &b), 0);
-        assert_eq!(compute_prefix_match(&b, &a), 0);
-    }
-
-    #[test]
-    fn test_reject_unsupported_audio_none_is_noop() {
-        // `None` audio (the only value the TS delta path ever ships) and an
-        // explicitly empty audio vec are both complete no-ops so Qianfan's
-        // text + image behaviour stays byte-identical.
-        assert!(reject_unsupported_audio(None).is_ok());
-        let empty: Vec<Uint8Array> = Vec::new();
-        assert!(reject_unsupported_audio(Some(&empty)).is_ok());
-    }
-
-    #[test]
-    fn test_reject_unsupported_audio_nonempty_rejects_with_prefix() {
-        // A non-empty audio argument is rejected at the boundary with the
-        // shared no-audio message. The error is prefixed so the TS
-        // `ChatSession` layer treats it uniformly with the other families.
-        let clips = vec![Uint8Array::new(vec![0u8, 1u8, 2u8])];
-        let err = reject_unsupported_audio(Some(&clips)).expect_err("non-empty audio must reject");
-        let msg = &err.reason;
-        assert!(
-            msg.starts_with(crate::engine::IMAGE_CHANGE_RESTART_PREFIX),
-            "audio rejection must carry the restart prefix, got: {msg}"
-        );
-        assert!(
-            msg.contains("no audio support"),
-            "audio rejection must mention no audio support, got: {msg}"
-        );
-    }
-
-    /// Build a minimal user `ChatMessage` with the given audio clips for the
-    /// start-path guard tests. `audio: None` models the text/image path the
-    /// TS layer normally ships.
-    fn user_message_with_audio(audio: Option<Vec<Uint8Array>>) -> ChatMessage {
-        ChatMessage {
-            role: "user".to_string(),
-            content: "describe this".to_string(),
-            tool_calls: None,
-            tool_call_id: None,
-            is_error: None,
-            reasoning_content: None,
-            thinking_enabled: None,
-            images: None,
-            audio,
-        }
-    }
-
-    #[test]
-    fn test_reject_unsupported_audio_in_messages_none_is_noop() {
-        // Messages with no audio and messages whose audio vec is empty are
-        // both complete no-ops so Qianfan's text + image start path stays
-        // byte-identical.
-        let no_audio = vec![user_message_with_audio(None)];
-        assert!(reject_unsupported_audio_in_messages(&no_audio).is_ok());
-
-        let empty_audio = vec![user_message_with_audio(Some(Vec::new()))];
-        assert!(reject_unsupported_audio_in_messages(&empty_audio).is_ok());
-
-        assert!(reject_unsupported_audio_in_messages(&[]).is_ok());
-    }
-
-    #[test]
-    fn test_reject_unsupported_audio_in_messages_nonempty_rejects_with_prefix() {
-        // A message carrying a non-empty audio clip is rejected at the start
-        // boundary with the shared no-audio message, prefixed so the TS
-        // `ChatSession` layer treats it uniformly with the other families.
-        let clips = vec![Uint8Array::new(vec![0u8, 1u8, 2u8])];
-        let messages = vec![
-            user_message_with_audio(None),
-            user_message_with_audio(Some(clips)),
-        ];
-        let err = reject_unsupported_audio_in_messages(&messages)
-            .expect_err("a message with non-empty audio must reject");
-        let msg = &err.reason;
-        assert!(
-            msg.starts_with(crate::engine::IMAGE_CHANGE_RESTART_PREFIX),
-            "audio rejection must carry the restart prefix, got: {msg}"
-        );
-        assert!(
-            msg.contains("no audio support"),
-            "audio rejection must mention no audio support, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn test_parse_config_json_defaults() {
-        let raw: Value = serde_json::from_str("{}").unwrap();
-        let config = parse_config_json(&raw);
-        assert_eq!(config.model_type, "internvl_chat");
-        assert_eq!(config.vision_config.hidden_size, 1024);
-        assert_eq!(config.llm_config.hidden_size, 2560);
-        assert_eq!(config.eos_token_id, 151645);
-    }
-
-    #[test]
-    fn test_parse_config_json_custom_values() {
-        let json = r#"{
-            "model_type": "test_model",
-            "eos_token_id": 12345,
-            "downsample_ratio": 0.25,
-            "vision_config": {
-                "hidden_size": 512,
-                "num_hidden_layers": 12
-            },
-            "llm_config": {
-                "hidden_size": 1024,
-                "num_hidden_layers": 16,
-                "vocab_size": 50000
-            }
-        }"#;
-        let raw: Value = serde_json::from_str(json).unwrap();
-        let config = parse_config_json(&raw);
-        assert_eq!(config.model_type, "test_model");
-        assert_eq!(config.eos_token_id, 12345);
-        assert_eq!(config.downsample_ratio, 0.25);
-        assert_eq!(config.vision_config.hidden_size, 512);
-        assert_eq!(config.vision_config.num_hidden_layers, 12);
-        assert_eq!(config.llm_config.hidden_size, 1024);
-        assert_eq!(config.llm_config.num_hidden_layers, 16);
-        assert_eq!(config.llm_config.vocab_size, 50000);
-    }
 }

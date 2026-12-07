@@ -31,18 +31,28 @@ use crate::moe_stream::budget::{Admission, Limits};
 use crate::stream::{Stream, StreamContext};
 use crate::tokenizer::Qwen3Tokenizer;
 
-/// Admission and bank state as of the last turn edge (host values only).
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Residency {
-    pub admission: Option<Admission>,
-    /// Bank pages resident after the last turn made the bank volatile: a
-    /// second live wired lease (another model's turn) keeps them wired.
-    pub bank_resident: u64,
-    pub switches: u32,
-    pub in_turn: bool,
-    /// The last saved turn: its rendered prompt ids and generated ids.
-    pub turn_ids: Option<(Vec<u32>, Vec<u32>)>,
+mod residency_vis {
+    use super::Admission;
+
+    /// Admission and bank state as of the last turn edge (host values only).
+    #[derive(Clone, Debug, Default)]
+    pub struct Residency {
+        pub admission: Option<Admission>,
+        /// Bank pages resident after the last turn made the bank volatile: a
+        /// second live wired lease (another model's turn) keeps them wired.
+        pub bank_resident: u64,
+        pub switches: u32,
+        pub in_turn: bool,
+        /// The last saved turn: its rendered prompt ids and generated ids.
+        pub turn_ids: Option<(Vec<u32>, Vec<u32>)>,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use residency_vis::Residency;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use residency_vis::Residency;
 
 /// One turn's timings and counters for the `MLX_DSV41_STATS` line.
 struct TurnStats {
@@ -58,29 +68,57 @@ struct TurnStats {
 }
 
 /// One call seen by a test probe: start position, ids, engram row ids.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) type ProbeCall = (usize, Vec<u32>, Vec<u32>);
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub type ProbeCall = (usize, Vec<u32>, Vec<u32>);
 
-pub(crate) struct Inner {
-    pub(crate) store: Store,
-    sess: Session,
-    tokenizer: Arc<Qwen3Tokenizer>,
-    eos: u32,
-    dsml: Option<u32>,
-    saved: Vec<u32>,
-    cancel: Option<Arc<AtomicBool>>,
-    in_turn: bool,
-    residency: Arc<Mutex<Residency>>,
-    turn_stats: Option<TurnStats>,
-    /// Test hook: every forward call, and per prefill the index of its call
-    /// and the session's whole prompt (history + call ids).
-    pub(crate) probe: Option<(Vec<ProbeCall>, Vec<(usize, Vec<u32>)>)>,
+mod inner_vis {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    use super::{ProbeCall, Qwen3Tokenizer, Residency, Session, Store, TurnStats};
+
+    pub struct Inner {
+        pub store: Store,
+        pub(super) sess: Session,
+        pub(super) tokenizer: Arc<Qwen3Tokenizer>,
+        pub(super) eos: u32,
+        pub(super) dsml: Option<u32>,
+        pub(super) saved: Vec<u32>,
+        pub(super) cancel: Option<Arc<AtomicBool>>,
+        pub(super) in_turn: bool,
+        pub(super) residency: Arc<Mutex<Residency>>,
+        pub(super) turn_stats: Option<TurnStats>,
+        /// Test hook: every forward call, and per prefill the index of its call
+        /// and the session's whole prompt (history + call ids).
+        pub probe: Option<(Vec<ProbeCall>, Vec<(usize, Vec<u32>)>)>,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use inner_vis::Inner;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use inner_vis::Inner;
 
 impl Inner {
     /// The product load: every shard of `path`, f32 activations with the
     /// reference fake quant, Q8_0 dense through `quantized_matmul`, the
     /// admission from the environment (auto budget).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn load(path: &Path, residency: Arc<Mutex<Residency>>) -> Result<Self> {
+        Self::load_inner(path, residency)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn load(path: &Path, residency: Arc<Mutex<Residency>>) -> Result<Self> {
+        Self::load_inner(path, residency)
+    }
+
+    fn load_inner(path: &Path, residency: Arc<Mutex<Residency>>) -> Result<Self> {
         let paths = shard_paths(path)?;
         let (tokenizer, eos) = gguf_tokenizer(&paths[0])?;
         let store = Store::open_with(
@@ -92,7 +130,28 @@ impl Inner {
         Ok(Self::new(store, tokenizer, eos, residency))
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn new(
+        store: Store,
+        tokenizer: Qwen3Tokenizer,
+        eos: u32,
+        residency: Arc<Mutex<Residency>>,
+    ) -> Self {
+        Self::new_inner(store, tokenizer, eos, residency)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn new(
+        store: Store,
+        tokenizer: Qwen3Tokenizer,
+        eos: u32,
+        residency: Arc<Mutex<Residency>>,
+    ) -> Self {
+        Self::new_inner(store, tokenizer, eos, residency)
+    }
+
+    fn new_inner(
         store: Store,
         tokenizer: Qwen3Tokenizer,
         eos: u32,
@@ -155,8 +214,10 @@ impl Inner {
     }
 
     /// The last saved turn's (prompt ids, generated ids).
-    #[cfg(test)]
-    pub(crate) fn turn_ids(&self) -> Option<(Vec<u32>, Vec<u32>)> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+    #[doc(hidden)]
+    pub fn turn_ids(&self) -> Option<(Vec<u32>, Vec<u32>)> {
         let r = self
             .residency
             .lock()
@@ -255,7 +316,17 @@ impl Inner {
     }
 }
 
-pub(crate) struct Step<'a>(&'a mut Inner);
+mod step_vis {
+    use super::Inner;
+
+    pub struct Step<'a>(pub(super) &'a mut Inner);
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use step_vis::Step;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use step_vis::Step;
 
 impl DecodeStep for Step<'_> {
     fn forward(&mut self, ids: &MxArray) -> Result<(MxArray, bool)> {

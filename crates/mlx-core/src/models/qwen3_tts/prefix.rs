@@ -71,8 +71,10 @@ impl PrefixCache {
     pub fn enabled(&self) -> bool {
         self.policy.enabled && self.policy.max_bytes > 0 && self.policy.max_entries > 0
     }
-    #[cfg(test)]
-    pub(super) fn usage(&self) -> (usize, u64) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+    #[doc(hidden)]
+    pub fn usage(&self) -> (usize, u64) {
         (self.entries.len(), self.bytes)
     }
     pub fn prepare(

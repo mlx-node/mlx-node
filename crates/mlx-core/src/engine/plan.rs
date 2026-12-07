@@ -31,12 +31,14 @@ impl MediaCapabilities {
         images: true,
         audio: false,
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub const AUDIO: Self = Self {
         images: false,
         audio: true,
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub const IMAGES_AND_AUDIO: Self = Self {
         images: true,
         audio: true,

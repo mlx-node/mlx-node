@@ -20,14 +20,14 @@ pub const FFN_CHUNK_ROWS: i64 = 256;
 /// call's predicted union reads more unused experts than the overlap saves.
 const READ_AHEAD_MIN_ROWS: usize = 256;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static TEST_CHUNK_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_READ_AHEAD_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn read_ahead_min_rows() -> usize {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     {
         let n = TEST_READ_AHEAD_ROWS.with(|c| c.get());
         if n > 0 {
@@ -38,8 +38,9 @@ fn read_ahead_min_rows() -> usize {
 }
 
 /// Test hook for the read-ahead row floor (this thread; 0 = the product's).
-#[cfg(test)]
-pub(crate) fn set_test_read_ahead_rows(n: usize) {
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn set_test_read_ahead_rows(n: usize) {
     TEST_READ_AHEAD_ROWS.with(|c| c.set(n));
 }
 
@@ -47,7 +48,7 @@ pub(crate) fn set_test_read_ahead_rows(n: usize) {
 /// indexer) of this thread: tiny prompts fit one chunk otherwise, which
 /// leaves the long-prompt chunk skip nothing to skip.
 pub(crate) fn chunk_cap(rows: usize) -> usize {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     {
         let c = TEST_CHUNK_ROWS.with(|c| c.get());
         if c > 0 {
@@ -58,8 +59,9 @@ pub(crate) fn chunk_cap(rows: usize) -> usize {
 }
 
 /// Test hook for `chunk_cap` (this thread; 0 = off).
-#[cfg(test)]
-pub(crate) fn set_test_chunk_rows(n: usize) {
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn set_test_chunk_rows(n: usize) {
     TEST_CHUNK_ROWS.with(|c| c.set(n));
 }
 

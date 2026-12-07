@@ -4,7 +4,24 @@ use napi::bindgen_prelude::*;
 /// Apply a decode operation to independent `[1, 1, H]` rows and restore the
 /// scheduler's `[N, 1, H]` layout. Packed projections use this to retain the
 /// same Metal graph as serial inference without serializing paged attention.
+#[cfg(not(feature = "test-hooks"))]
 pub(super) fn forward_rows_independently(
+    x: &MxArray,
+    forward: impl FnMut(&MxArray) -> Result<MxArray>,
+) -> Result<MxArray> {
+    forward_rows_independently_inner(x, forward)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn forward_rows_independently(
+    x: &MxArray,
+    forward: impl FnMut(&MxArray) -> Result<MxArray>,
+) -> Result<MxArray> {
+    forward_rows_independently_inner(x, forward)
+}
+
+fn forward_rows_independently_inner(
     x: &MxArray,
     mut forward: impl FnMut(&MxArray) -> Result<MxArray>,
 ) -> Result<MxArray> {
@@ -52,22 +69,4 @@ pub(super) fn forward_owner_spans(
         ));
     }
     MxArray::concatenate_many(outputs.iter().collect(), Some(0))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reconstructs_rows_in_scheduler_order() {
-        let input =
-            MxArray::from_float32(&[1.0, 2.0, 3.0, 4.0], &[2, 1, 2]).expect("row-exact input");
-        let output = forward_rows_independently(&input, |row| row.mul_scalar(2.0))
-            .expect("row-exact output");
-        assert_eq!(output.shape().expect("shape").as_ref(), [2, 1, 2]);
-        assert_eq!(
-            output.to_float32().expect("values").as_ref(),
-            [2.0, 4.0, 6.0, 8.0]
-        );
-    }
 }

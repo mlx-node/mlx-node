@@ -10,13 +10,11 @@ use crate::array::MxArray;
 use crate::engine::ThinkingPolicy;
 use crate::engine::backend::{
     ChatBackend, ChunkSink, DecodeStep, DefaultStreamEmitter, FinalizeArgs, PagedBackend,
-    ResetScope, SaveStateArgs, StreamEmitter, TurnOutput, TurnSetup, TurnTokenObserver,
-    WholeTurnArgs,
+    PagedPrefix, ResetScope, SaveStateArgs, StreamEmitter, TurnOutput, TurnSetup,
+    TurnTokenObserver, WholeTurnArgs,
 };
-#[cfg(test)]
-use crate::engine::cmd::ChatCmd;
 use crate::engine::paged_epilogue::{
-    FinalTokenPolicy, SimplePagedPrefix, reconcile_paged_surplus, save_paged_token_history,
+    FinalTokenPolicy, reconcile_paged_surplus, save_paged_token_history,
 };
 use crate::engine::paged_stepper::{EvalPolicy, PagedStepModel, PagedStepper};
 use crate::engine::params::ChatParams;
@@ -46,13 +44,43 @@ use super::stream_guard::{GuardOutcome, StreamGuard};
 
 #[path = "scheduler.rs"]
 mod scheduler;
+#[cfg(not(feature = "test-hooks"))]
+#[allow(unused_imports)]
+pub(crate) use scheduler::MuseOwnerState;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use scheduler::MuseOwnerState;
 pub(crate) use scheduler::MuseSchedulerState;
+#[cfg(not(feature = "test-hooks"))]
 #[path = "scheduled_dflash.rs"]
 pub(crate) mod scheduled_dflash;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[path = "scheduled_dflash.rs"]
+pub mod scheduled_dflash;
 
 pub(super) const PREFILL_STEP_SIZE: i64 = 512;
 
+#[cfg(not(feature = "test-hooks"))]
 fn resolve_dflash_schedule(
+    requested_depth: Option<i32>,
+    requested_adaptive: Option<bool>,
+    block_size: usize,
+) -> (usize, bool) {
+    resolve_dflash_schedule_inner(requested_depth, requested_adaptive, block_size)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn resolve_dflash_schedule(
+    requested_depth: Option<i32>,
+    requested_adaptive: Option<bool>,
+    block_size: usize,
+) -> (usize, bool) {
+    resolve_dflash_schedule_inner(requested_depth, requested_adaptive, block_size)
+}
+
+fn resolve_dflash_schedule_inner(
     requested_depth: Option<i32>,
     requested_adaptive: Option<bool>,
     block_size: usize,
@@ -62,54 +90,6 @@ fn resolve_dflash_schedule(
         .unwrap_or(block_size);
     let adaptive = requested_adaptive.unwrap_or(requested_depth.is_none());
     (depth, adaptive)
-}
-
-#[cfg(test)]
-mod dflash_schedule_tests {
-    use super::resolve_dflash_schedule;
-
-    #[test]
-    fn external_dflash_uses_the_checkpoint_block_instead_of_the_mtp_head_clamp() {
-        assert_eq!(resolve_dflash_schedule(None, None, 16), (16, true));
-        assert_eq!(resolve_dflash_schedule(Some(16), None, 16), (16, false));
-        assert_eq!(resolve_dflash_schedule(Some(99), None, 16), (16, false));
-        assert_eq!(resolve_dflash_schedule(Some(-1), Some(true), 16), (1, true));
-    }
-}
-
-pub(crate) struct MusePagedRuntime {
-    pub(crate) coordinator: HybridKVCacheCoordinator,
-    pub(crate) routes: Vec<LayerKVCacheRoute>,
-    pub(crate) prefill_windows: Vec<PagedWindowSlot>,
-    pub(crate) decode_windows: Vec<PagedWindowSlot>,
-}
-
-/// Settle basis for one [`MuseGlimmerInner::run_paged_layer_loop`] call. This
-/// family's per-step settle (pending-write eval, cold-checkpoint rung walk,
-/// sliding prune) is inlined at the tail of the unified loop rather than run
-/// by its callers, so the basis has to travel as a parameter.
-///
-/// Of the two durable halves, only one is unlawful while a speculative
-/// verify write is pending. The committed-basis PRUNE is safe by itself: its
-/// cutoff trails the committed frontier, so it can never null a block a
-/// rollback returns the live window into (L-SETTLE, `engine::spec_paged`).
-/// The rung walk is not — a captured cold checkpoint is durable and no
-/// rollback retracts it. Both run under [`Self::Committed`] here, so that
-/// basis is this family's POST-COMMIT settle (I9).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MusePagedSettle {
-    /// Settle at the write cursor — every recorded token is committed (the
-    /// autoregressive shape; every existing caller).
-    Cursor,
-    /// Settle at the COMMITTED frontier: the rung walk refuses any anchor
-    /// past this length and the sliding prune routes through the
-    /// committed-cutoff variant. A frontier past the cursor is clamped by
-    /// the rung walk and refused by the prune — the committed frontier
-    /// trails the cursor by definition.
-    ///
-    /// Still carries the rung walk, so this is the settle a speculative
-    /// owner runs once the commit has landed, never inside its cycle.
-    Committed(u32),
 }
 
 /// Trained and physically available active-context limits for one loaded
@@ -125,7 +105,26 @@ pub struct MuseGlimmerContextLimits {
 }
 
 impl MuseGlimmerContextLimits {
+    #[cfg(not(feature = "test-hooks"))]
     fn from_parts(
+        trained_window_tokens: u32,
+        paged: Option<(u32, u32, u32)>,
+        override_cap: Option<u32>,
+    ) -> Self {
+        Self::from_parts_inner(trained_window_tokens, paged, override_cap)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn from_parts(
+        trained_window_tokens: u32,
+        paged: Option<(u32, u32, u32)>,
+        override_cap: Option<u32>,
+    ) -> Self {
+        Self::from_parts_inner(trained_window_tokens, paged, override_cap)
+    }
+
+    fn from_parts_inner(
         trained_window_tokens: u32,
         paged: Option<(u32, u32, u32)>,
         override_cap: Option<u32>,
@@ -173,54 +172,6 @@ impl MuseGlimmerContextLimits {
     }
 }
 
-#[cfg(test)]
-mod context_limit_tests {
-    use super::MuseGlimmerContextLimits;
-
-    #[test]
-    fn paged_effective_window_is_min_trained_and_pool() {
-        let limits =
-            MuseGlimmerContextLimits::from_parts(131_072, Some((131_072, 8_192, 16)), None);
-        assert_eq!(limits.trained_window_tokens, 131_072);
-        assert_eq!(limits.effective_window_tokens, 131_072);
-        assert_eq!(limits.paged_block_capacity, 8_192);
-        assert_eq!(limits.paged_block_size, 16);
-    }
-
-    #[test]
-    fn paged_effective_window_follows_a_smaller_pool() {
-        let limits = MuseGlimmerContextLimits::from_parts(131_072, Some((32_768, 2_048, 16)), None);
-        assert_eq!(limits.effective_window_tokens, 32_768);
-        assert_eq!(limits.paged_block_capacity, 2_048);
-        assert_eq!(limits.paged_block_size, 16);
-    }
-
-    #[test]
-    fn a_flat_only_runtime_publishes_the_trained_window() {
-        let limits = MuseGlimmerContextLimits::from_parts(131_072, None, None);
-        assert_eq!(limits.effective_window_tokens, 131_072);
-        assert_eq!(limits.paged_block_capacity, 0);
-        assert_eq!(limits.paged_block_size, 0);
-    }
-
-    #[test]
-    fn a_flat_only_runtime_ignores_the_paged_env_cap() {
-        let limits = MuseGlimmerContextLimits::from_parts(131_072, None, Some(32_768));
-        assert_eq!(limits.effective_window_tokens, 131_072);
-        assert_eq!(limits.paged_block_capacity, 0);
-        assert_eq!(limits.paged_block_size, 0);
-    }
-
-    #[test]
-    fn explicit_env_cap_is_published_unset_does_not_impose_32k() {
-        let capped =
-            MuseGlimmerContextLimits::from_parts(131_072, Some((131_072, 8_192, 16)), Some(32_768));
-        assert_eq!(capped.effective_window_tokens, 32_768);
-        let unset = MuseGlimmerContextLimits::from_parts(131_072, Some((131_072, 8_192, 16)), None);
-        assert_eq!(unset.effective_window_tokens, 131_072);
-    }
-}
-
 use crate::disk_tier::sliding_cold::{
     GroupedSlidingColdCheckpoint, PreparedSlidingPrefix, build_sliding_cold_tier_context,
     capture_grouped_sliding_cold_sidecar, cold_rung_candidates, prepare_grouped_sliding_prefix,
@@ -229,38 +180,117 @@ use crate::disk_tier::sliding_cold::{
 
 pub(crate) type MuseGlimmerCmd = crate::engine::model_command::ModelCommand;
 
-pub(crate) struct MuseGlimmerInner {
-    pub(crate) config: MuseGlimmerConfig,
-    pub(crate) embed_tokens: Embedding,
-    pub(crate) layers: Vec<MuseGlimmerDecoderLayer>,
-    pub(crate) final_norm: RMSNorm,
-    /// Explicit output projection for untied checkpoints. Tied checkpoints
-    /// project through `embed_tokens.as_linear()` so packed embeddings remain
-    /// packed-resident and a separate `lm_head.weight` is neither required nor
-    /// consulted.
-    pub(crate) lm_head: Option<LinearProj>,
-    pub(crate) caches: Vec<HybridLayerCache>,
-    pub(crate) tokenizer: Option<Arc<Qwen3Tokenizer>>,
-    pub(crate) response_template: Arc<ResponseTemplate>,
-    pub(crate) cached_token_history: Vec<u32>,
-    pub(crate) turn_cancel: Option<Arc<AtomicBool>>,
-    pub(crate) gen_defaults: crate::engine::ModelGenerationDefaults,
-    pub(crate) dflash: Option<DFlashModel>,
-    pub(crate) dflash_turn_state: Option<super::dflash_decode::DFlashTurnState>,
-    pub(crate) dflash_context: Option<super::dflash::DFlashContextCache>,
-    pub(crate) scheduled_dflash_states: HashMap<SeqId, scheduled_dflash::ScheduledDFlashState>,
-    pub(crate) scheduled_dflash_verify:
-        Option<crate::engine::scheduled_verify::ScheduledVerifyBatch>,
-    pub(crate) paged: Option<MusePagedRuntime>,
-    /// Affine and GGML K-quant projections can select numerically distinct
-    /// Metal reduction kernels for `B > 1`. Preserve each decode row's
-    /// singleton projection graph while paged attention remains batched.
-    pub(crate) row_exact_decode_projections: bool,
-    pub(crate) decode_tuning: crate::engine::decode_tuning::DecodeTuning,
-    pub(crate) decode_timing: Option<std::time::Instant>,
-    pub(crate) active_paged_seq: u32,
-    pub(crate) active_flat_session: bool,
-    sliding_cold_checkpoints: HashMap<SeqId, VecDeque<GroupedSlidingColdCheckpoint>>,
+mod inner_vis {
+    use super::*;
+
+    pub struct MusePagedRuntime {
+        pub coordinator: HybridKVCacheCoordinator,
+        pub routes: Vec<LayerKVCacheRoute>,
+        pub(crate) prefill_windows: Vec<PagedWindowSlot>,
+        pub(crate) decode_windows: Vec<PagedWindowSlot>,
+    }
+
+    /// Settle basis for one [`MuseGlimmerInner::run_paged_layer_loop`] call. This
+    /// family's per-step settle (pending-write eval, cold-checkpoint rung walk,
+    /// sliding prune) is inlined at the tail of the unified loop rather than run
+    /// by its callers, so the basis has to travel as a parameter.
+    ///
+    /// Of the two durable halves, only one is unlawful while a speculative
+    /// verify write is pending. The committed-basis PRUNE is safe by itself: its
+    /// cutoff trails the committed frontier, so it can never null a block a
+    /// rollback returns the live window into (L-SETTLE, `engine::spec_paged`).
+    /// The rung walk is not — a captured cold checkpoint is durable and no
+    /// rollback retracts it. Both run under [`Self::Committed`] here, so that
+    /// basis is this family's POST-COMMIT settle (I9).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum MusePagedSettle {
+        /// Settle at the write cursor — every recorded token is committed (the
+        /// autoregressive shape; every existing caller).
+        Cursor,
+        /// Settle at the COMMITTED frontier: the rung walk refuses any anchor
+        /// past this length and the sliding prune routes through the
+        /// committed-cutoff variant. A frontier past the cursor is clamped by
+        /// the rung walk and refused by the prune — the committed frontier
+        /// trails the cursor by definition.
+        ///
+        /// Still carries the rung walk, so this is the settle a speculative
+        /// owner runs once the commit has landed, never inside its cycle.
+        Committed(u32),
+    }
+
+    pub struct MuseGlimmerInner {
+        pub config: MuseGlimmerConfig,
+        pub(crate) embed_tokens: Embedding,
+        pub(crate) layers: Vec<MuseGlimmerDecoderLayer>,
+        pub(crate) final_norm: RMSNorm,
+        /// Explicit output projection for untied checkpoints. Tied checkpoints
+        /// project through `embed_tokens.as_linear()` so packed embeddings remain
+        /// packed-resident and a separate `lm_head.weight` is neither required nor
+        /// consulted.
+        pub(crate) lm_head: Option<LinearProj>,
+        pub caches: Vec<HybridLayerCache>,
+        pub(crate) tokenizer: Option<Arc<Qwen3Tokenizer>>,
+        pub(crate) response_template: Arc<ResponseTemplate>,
+        pub cached_token_history: Vec<u32>,
+        pub(crate) turn_cancel: Option<Arc<AtomicBool>>,
+        pub(crate) gen_defaults: crate::engine::ModelGenerationDefaults,
+        pub(crate) dflash: Option<DFlashModel>,
+        pub(crate) dflash_turn_state: Option<super::super::dflash_decode::DFlashTurnState>,
+        pub(crate) dflash_context: Option<super::super::dflash::DFlashContextCache>,
+        pub(crate) scheduled_dflash_states: HashMap<SeqId, scheduled_dflash::ScheduledDFlashState>,
+        pub(crate) scheduled_dflash_verify:
+            Option<crate::engine::scheduled_verify::ScheduledVerifyBatch>,
+        pub paged: Option<MusePagedRuntime>,
+        /// Affine and GGML K-quant projections can select numerically distinct
+        /// Metal reduction kernels for `B > 1`. Preserve each decode row's
+        /// singleton projection graph while paged attention remains batched.
+        pub(crate) row_exact_decode_projections: bool,
+        pub(crate) decode_tuning: crate::engine::decode_tuning::DecodeTuning,
+        pub(crate) decode_timing: Option<std::time::Instant>,
+        pub(crate) active_paged_seq: u32,
+        pub(crate) active_flat_session: bool,
+        pub(super) sliding_cold_checkpoints: HashMap<SeqId, VecDeque<GroupedSlidingColdCheckpoint>>,
+    }
+
+    /// Muse paged decode state; wrapped by [`PagedStepper`] for the
+    /// `DecodeStep` impl.
+    pub struct MusePagedDecode<'a> {
+        pub(super) inner: &'a mut MuseGlimmerInner,
+    }
+
+    /// Two-length prefix state resolved by [`MuseGlimmerInner::prime_prefix_state`]
+    /// and [`MuseGlimmerInner::prepare_scheduled_prefix`].
+    pub struct MusePrefixState {
+        pub(crate) effective_cached_prefix_len: usize,
+        pub(crate) suffix_len: usize,
+    }
+
+    /// Per-turn flat decode stepper for [`ChatBackend`].
+    pub struct MuseGlimmerDecode<'a> {
+        pub(super) inner: &'a mut MuseGlimmerInner,
+    }
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use inner_vis::{
+    MuseGlimmerDecode, MuseGlimmerInner, MusePagedDecode, MusePagedRuntime, MusePagedSettle,
+    MusePrefixState,
+};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use inner_vis::{
+    MuseGlimmerDecode, MuseGlimmerInner, MusePagedDecode, MusePagedRuntime, MusePagedSettle,
+    MusePrefixState,
+};
+
+impl PagedPrefix for MusePrefixState {
+    fn effective_cached_prefix_len(&self) -> usize {
+        self.effective_cached_prefix_len
+    }
+
+    fn suffix_len(&self) -> usize {
+        self.suffix_len
+    }
 }
 
 fn init_caches(config: &MuseGlimmerConfig) -> Vec<HybridLayerCache> {
@@ -464,10 +494,21 @@ impl MuseGlimmerInner {
         );
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn release_paged_request(
         &mut self,
         seq_id: SeqId,
     ) -> std::result::Result<u32, String> {
+        self.release_paged_request_inner(seq_id)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn release_paged_request(&mut self, seq_id: SeqId) -> std::result::Result<u32, String> {
+        self.release_paged_request_inner(seq_id)
+    }
+
+    fn release_paged_request_inner(&mut self, seq_id: SeqId) -> std::result::Result<u32, String> {
         self.sliding_cold_checkpoints.remove(&seq_id);
         self.scheduled_dflash_states.remove(&seq_id);
         self.paged
@@ -546,7 +587,18 @@ impl MuseGlimmerInner {
         )
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn set_active_paged_owner(&mut self, seq_id: SeqId) {
+        self.set_active_paged_owner_inner(seq_id);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_active_paged_owner(&mut self, seq_id: SeqId) {
+        self.set_active_paged_owner_inner(seq_id);
+    }
+
+    fn set_active_paged_owner_inner(&mut self, seq_id: SeqId) {
         self.active_paged_seq = seq_id;
         self.active_flat_session = false;
     }
@@ -772,10 +824,21 @@ impl MuseGlimmerInner {
         self.project_logits(&hidden, false)
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn run_paged_decode_step_batched(
         &mut self,
         rows: &[(SeqId, u32)],
     ) -> Result<MxArray> {
+        self.run_paged_decode_step_batched_inner(rows)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn run_paged_decode_step_batched(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
+        self.run_paged_decode_step_batched_inner(rows)
+    }
+
+    fn run_paged_decode_step_batched_inner(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
         if rows.is_empty() {
             return Err(Error::from_reason(
                 "Muse-Glimmer batched decode requires at least one row",
@@ -925,12 +988,6 @@ fn validate_paged_tap_layer_ids(tap: Option<&DsparkTap<'_>>, num_layers: usize) 
     Ok(())
 }
 
-/// Muse paged decode state; wrapped by [`PagedStepper`] for the
-/// `DecodeStep` impl.
-pub(crate) struct MusePagedDecode<'a> {
-    inner: &'a mut MuseGlimmerInner,
-}
-
 impl PagedStepModel for MusePagedDecode<'_> {
     /// `AsyncTokenAndLogits`: schedule the sampled token AND the logits for
     /// async eval unconditionally; the loop-top `y.eval()` forces
@@ -963,12 +1020,6 @@ impl PagedStepModel for MusePagedDecode<'_> {
 
 /// Muse paged prefix state — the shared two-usize shape
 /// (`engine::paged_epilogue`); the coordinator resolves the split.
-pub(crate) type MusePrefixState = SimplePagedPrefix;
-
-pub(crate) struct MuseGlimmerDecode<'a> {
-    inner: &'a mut MuseGlimmerInner,
-}
-
 impl DecodeStep for MuseGlimmerDecode<'_> {
     fn forward(&mut self, input_ids: &MxArray) -> Result<(MxArray, bool)> {
         Ok((self.inner.forward(input_ids)?, true))
@@ -1569,11 +1620,53 @@ crate::models::chat_napi::chat_napi_surface! {
     ts_stream_continue_tool: "messages: ChatMessage[], config: ChatConfig | null, callback: (err: Error | null, chunk: ChatStreamChunk) => void",
 }
 
-#[cfg(test)]
-mod spec_paged_settle_tests {
-    //! T-D0.4 gating tests: the settle-basis parameter on the unified paged
-    //! layer loop and its tap surface — every one behavior-neutral for the
-    //! autoregressive lane, whose callers stay on `MusePagedSettle::Cursor`.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+impl MuseGlimmerInner {
+    pub fn has_dflash(&self) -> bool {
+        self.dflash.is_some()
+    }
+
+    pub fn captured_sliding_cold_rungs(&self, seq_id: SeqId) -> Vec<(u32, Vec<u32>)> {
+        self.sliding_cold_checkpoints
+            .get(&seq_id)
+            .map(|checkpoints| {
+                checkpoints
+                    .iter()
+                    .map(|checkpoint| (checkpoint.boundary, checkpoint.tokens.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn run_paged_layer_loop_for_test(
+        &mut self,
+        tokens: &[u32],
+        first_position: u32,
+        is_prefill: bool,
+        settle: MusePagedSettle,
+        tap_layers: Option<&[usize]>,
+    ) -> Result<MxArray> {
+        let mut tap = tap_layers.map(DsparkTap::new);
+        self.run_paged_layer_loop(tokens, first_position, is_prefill, settle, tap.as_mut())
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn validate_paged_tap_layer_ids_for_test(
+    tap_layers: Option<&[usize]>,
+    num_layers: usize,
+) -> Result<()> {
+    let tap = tap_layers.map(DsparkTap::new);
+    validate_paged_tap_layer_ids(tap.as_ref(), num_layers)
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(not(test), allow(dead_code, clippy::unwrap_used, clippy::expect_used))]
+#[cfg_attr(test, allow(dead_code))]
+mod spec_paged_settle_tests_inner {
+    //! Fixture builders shared by the settle tests and `scheduled_dflash::tests::seeded_inner`.
 
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -1585,7 +1678,7 @@ mod spec_paged_settle_tests {
     use crate::transformer::KVCacheDType;
     use crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter;
 
-    const BLOCK_SIZE: u32 = 8;
+    pub const BLOCK_SIZE: u32 = 8;
 
     /// Tiny hybrid config the validator accepts: window 16 over block size 8
     /// keeps prune activity inside a ~40-token schedule, and the sliding
@@ -1693,11 +1786,11 @@ mod spec_paged_settle_tests {
     /// empty (the settle never runs a layer forward), everything the settle
     /// consumes — coordinator, config geometry, checkpoint map — is the
     /// production state.
-    pub(super) fn maybe_tiny_inner() -> Option<MuseGlimmerInner> {
+    pub fn maybe_tiny_inner() -> Option<MuseGlimmerInner> {
         maybe_tiny_inner_sized(64)
     }
 
-    fn maybe_tiny_inner_sized(full_blocks: u32) -> Option<MuseGlimmerInner> {
+    pub fn maybe_tiny_inner_sized(full_blocks: u32) -> Option<MuseGlimmerInner> {
         if !crate::engine::persistence::paged_kv_backend_available() {
             return None;
         }
@@ -1740,398 +1833,19 @@ mod spec_paged_settle_tests {
             sliding_cold_checkpoints: HashMap::new(),
         })
     }
+}
 
-    /// Cache-lane selection and the engine planner must agree about an
-    /// `enable_mtp` command on a checkpoint with NO DFlash drafter: the plan
-    /// is plain paged autoregressive, so the barrier must leave the pools
-    /// visible instead of installing flat caches the next turn cannot
-    /// continue from.
-    ///
-    /// MUTATION: drop the `self.dflash.is_some()` conjunct from
-    /// `requires_flat_lane` — the first assertion fails while the planner
-    /// still reports paged AR, which is exactly the split this pins shut.
-    #[test]
-    fn a_drafterless_enable_mtp_command_keeps_the_paged_cache_lane() {
-        let Some(inner) = maybe_tiny_inner() else {
-            eprintln!("skipping (no Metal backend)");
-            return;
-        };
-        assert!(
-            inner.dflash.is_none(),
-            "fixture must carry no DFlash drafter"
-        );
-        assert!(inner.paged.is_some(), "fixture must own the paged pools");
-
-        let (reply, _result) = tokio::sync::oneshot::channel();
-        let command = ChatCmd::SessionStart {
-            messages: Vec::new(),
-            config: ChatConfig {
-                enable_mtp: Some(true),
-                ..ChatConfig::default()
-            },
-            reply,
-            cancelled: Arc::new(AtomicBool::new(false)),
-        };
-        assert!(
-            !inner.requires_flat_lane(&command),
-            "with no drafter loaded there is nothing the flat target caches would serve"
-        );
-
-        let plan = crate::engine::plan::TurnPlan::resolve(
-            ChatBackend::execution_plan(&inner),
-            crate::engine::plan::TurnRequest {
-                is_delta: false,
-                input_media: crate::engine::plan::MediaCapabilities::NONE,
-                context_media: crate::engine::plan::MediaCapabilities::NONE,
-                speculative_requested: true,
-                streaming: false,
-            },
-        );
-        assert_eq!(
-            plan.decoder,
-            crate::engine::plan::DecoderPlan::Autoregressive
-        );
-        assert_eq!(
-            plan.path(),
-            crate::engine::plan::TurnPath::Paged,
-            "the lane the barrier selects must be the lane the planner names"
-        );
-    }
-
-    /// A real sliding cold tier at a temp dir, so the rung walk actually
-    /// captures — an empty-ladder run would compare nothing.
-    fn attach_cold_tier(inner: &mut MuseGlimmerInner, root: &std::path::Path) {
-        let manager = mlx_paged_attn::ColdCacheManager::open_default_at(root.to_path_buf())
-            .expect("temp-dir cold cache must open");
-        let policy = super::super::cold_sidecar::policy(&inner.config)
-            .expect("tiny geometry must yield a sliding sidecar policy");
-        inner
-            .paged
-            .as_mut()
-            .expect("tiny paged runtime")
-            .coordinator
-            .full_adapter_mut()
-            .set_cold_tier(ColdTierContext {
-                manager: Arc::new(manager),
-                fingerprint: mlx_paged_attn::ColdCacheFingerprint::from_components([
-                    b"muse-spec-paged-settle".as_slice(),
-                ]),
-                backing: crate::transformer::paged_kv_cache_adapter::ColdContextBacking::Sidecar(
-                    policy,
-                ),
-            });
-    }
-
-    fn group_count(inner: &MuseGlimmerInner) -> usize {
-        inner
-            .paged
-            .as_ref()
-            .expect("tiny paged runtime")
-            .routes
-            .iter()
-            .map(|route| route.group_id + 1)
-            .max()
-            .expect("tiny routes must be non-empty")
-    }
-
-    fn block_ids_per_group(inner: &MuseGlimmerInner, seq_id: SeqId) -> Vec<Vec<u32>> {
-        let coordinator = &inner
-            .paged
-            .as_ref()
-            .expect("tiny paged runtime")
-            .coordinator;
-        (0..group_count(inner))
-            .map(|group_id| {
-                coordinator
-                    .adapter(group_id)
-                    .expect("group adapter")
-                    .block_table_for(seq_id)
-                    .expect("block table")
-                    .blocks()
-                    .iter()
-                    .map(|block| block.block_id)
-                    .collect()
-            })
-            .collect()
-    }
-
-    fn captured_rungs(inner: &MuseGlimmerInner, seq_id: SeqId) -> Vec<(u32, Vec<u32>)> {
-        inner
-            .sliding_cold_checkpoints
-            .get(&seq_id)
-            .map(|checkpoints| {
-                checkpoints
-                    .iter()
-                    .map(|checkpoint| (checkpoint.boundary, checkpoint.tokens.clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    /// One sequence's full settle trace: per-settle block-id snapshots for
-    /// every group, the cursor at each settle, and the captured cold rungs.
-    struct SettleTrace {
-        step_block_ids: Vec<Vec<Vec<u32>>>,
-        cursors: Vec<u32>,
-        rungs: Vec<(u32, Vec<u32>)>,
-    }
-
-    /// Chunks of 3 keep the prune cutoff off block alignment; the final
-    /// 5-chunk lands the LAST settle exactly on the 32-token anchor rung, so
-    /// an exclusive frontier comparison has no later settle to hide behind.
-    const SCHEDULE: [u32; 10] = [3, 3, 3, 3, 3, 3, 3, 3, 3, 5];
-
-    fn drive_settles(
-        inner: &mut MuseGlimmerInner,
-        seq_id: SeqId,
-        committed_basis: bool,
-    ) -> SettleTrace {
-        inner
-            .paged
-            .as_mut()
-            .expect("tiny paged runtime")
-            .coordinator
-            .reset_scheduled_request(seq_id)
-            .expect("reset");
-        inner.set_active_paged_owner(seq_id);
-        let mut next_token = 0u32;
-        let mut step_block_ids = Vec::new();
-        let mut cursors = Vec::new();
-        for chunk_len in SCHEDULE {
-            let tokens: Vec<u32> = (next_token..next_token + chunk_len).collect();
-            let first_position = next_token;
-            next_token += chunk_len;
-            let settle = if committed_basis {
-                MusePagedSettle::Committed(next_token)
-            } else {
-                MusePagedSettle::Cursor
-            };
-            inner
-                .run_paged_layer_loop(&tokens, first_position, true, settle, None)
-                .expect("paged layer loop");
-            let cursor = inner
-                .paged
-                .as_ref()
-                .expect("tiny paged runtime")
-                .coordinator
-                .full_adapter()
-                .current_token_count_for(seq_id)
-                .expect("cursor");
-            cursors.push(cursor);
-            step_block_ids.push(block_ids_per_group(inner, seq_id));
-        }
-        let rungs = captured_rungs(inner, seq_id);
-        inner.release_paged_request(seq_id).expect("release");
-        SettleTrace {
-            step_block_ids,
-            cursors,
-            rungs,
-        }
-    }
-
-    /// Per-step nulled-position patterns for one trace: a position is nulled
-    /// iff its block id equals the trace-final id of position 0 (the shared
-    /// null sentinel once the window has passed block 0; the sentinel block
-    /// is adapter-owned and never freed, so no live block can alias it).
-    fn null_patterns(trace: &SettleTrace) -> Vec<Vec<Vec<bool>>> {
-        let final_step = trace.step_block_ids.last().expect("at least one settle");
-        let null_ids: Vec<u32> = final_step.iter().map(|ids| ids[0]).collect();
-        trace
-            .step_block_ids
-            .iter()
-            .map(|groups| {
-                groups
-                    .iter()
-                    .zip(&null_ids)
-                    .map(|(ids, &null_id)| ids.iter().map(|&id| id == null_id).collect())
-                    .collect()
-            })
-            .collect()
-    }
-
-    /// When committed == cursor (every autoregressive step), the
-    /// committed-basis settle must be indistinguishable from the cursor-basis
-    /// settle: bit-equal nulled-block sets in every group at every step, and
-    /// identical captured checkpoint rungs — including the rung the last
-    /// settle lands on exactly. Mutation this catches: the loop's settle
-    /// parameterization changing autoregressive behavior (either basis arm
-    /// drifting by even one token moves a retirement boundary or drops the
-    /// on-frontier rung).
-    #[test]
-    fn settle_at_committed_equals_cursor_when_equal() {
-        let Some(mut inner) = maybe_tiny_inner() else {
-            eprintln!("skipping settle_at_committed_equals_cursor_when_equal: Metal unavailable");
-            return;
-        };
-        let root =
-            std::env::temp_dir().join(format!("mlx-muse-spec-paged-settle-{}", std::process::id()));
-        attach_cold_tier(&mut inner, &root);
-
-        let cursor_trace = drive_settles(&mut inner, 21, false);
-        let committed_trace = drive_settles(&mut inner, 22, true);
-
-        assert_eq!(cursor_trace.cursors, committed_trace.cursors);
-        assert_eq!(
-            null_patterns(&cursor_trace),
-            null_patterns(&committed_trace),
-            "committed == cursor must null bit-equal block sets in every group at every settle"
-        );
-
-        // Non-vacuity: the window actually retired blocks...
-        let final_patterns = null_patterns(&cursor_trace);
-        let final_step = final_patterns.last().expect("final settle");
-        assert!(
-            final_step
-                .iter()
-                .any(|pattern| pattern.iter().filter(|&&nulled| nulled).count() >= 2),
-            "the schedule must drive at least two blocks out of the sliding window"
-        );
-        // ...and both bases captured the same rung ladder, ending on the rung
-        // the final settle lands on exactly.
-        let expected_rungs = vec![
-            (8u32, (0..8).collect::<Vec<u32>>()),
-            (32u32, (0..32).collect::<Vec<u32>>()),
-        ];
-        assert_eq!(
-            cursor_trace.rungs, expected_rungs,
-            "the cursor-basis settle must capture the rung landing exactly on the frontier"
-        );
-        assert_eq!(
-            committed_trace.rungs, expected_rungs,
-            "the committed-basis settle must capture the same rungs at committed == cursor"
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// The tap contract is validated before the loop records the chunk, so a
-    /// bad tap changes no cache state. Mutation this catches: dropping the
-    /// validation call from the loop head.
-    #[test]
-    fn paged_loop_rejects_bad_tap_ids_before_recording() {
-        let Some(mut inner) = maybe_tiny_inner() else {
-            eprintln!(
-                "skipping paged_loop_rejects_bad_tap_ids_before_recording: Metal unavailable"
-            );
-            return;
-        };
-        let seq_id = 41;
-        inner
-            .paged
-            .as_mut()
-            .expect("tiny paged runtime")
-            .coordinator
-            .reset_scheduled_request(seq_id)
-            .expect("reset");
-        inner.set_active_paged_owner(seq_id);
-        let layer_ids = [0usize];
-        let mut tap = DsparkTap::new(&layer_ids);
-        assert!(
-            inner
-                .run_paged_layer_loop(&[1, 2], 0, true, MusePagedSettle::Cursor, Some(&mut tap))
-                .is_err(),
-            "tap ids at or past the layer count must be rejected"
-        );
-        assert_eq!(
-            inner
-                .paged
-                .as_ref()
-                .expect("tiny paged runtime")
-                .coordinator
-                .request_token_count_all(seq_id)
-                .expect("token count"),
-            0,
-            "a rejected tap must not record the chunk"
-        );
-        inner.release_paged_request(seq_id).expect("release");
-    }
-
-    /// At the max pool a batched wave records nothing it cannot cover: the
-    /// full group (3/3) holds rows 1 and 2 at one full block each plus one
-    /// dead cached block, so the wave needs 2 blocks against 1 evictable.
-    /// Mutation: drop the `check_wave_fits_all` call in
-    /// `run_paged_decode_step_batched` → red (row 1 takes the dead block, the
-    /// chain no longer hits, the error says 1 more block).
-    #[test]
-    fn max_pool_wave_records_nothing_it_cannot_cover() {
-        let Some(mut inner) = maybe_tiny_inner_sized(3) else {
-            eprintln!("skipping max_pool_wave_records_nothing_it_cannot_cover: Metal unavailable");
-            return;
-        };
-        let full: Vec<u32> = (0..BLOCK_SIZE).collect();
-        {
-            let coordinator = &mut inner
-                .paged
-                .as_mut()
-                .expect("tiny paged runtime")
-                .coordinator;
-            for seq_id in [1, 2] {
-                coordinator.reset_scheduled_request(seq_id).expect("reset");
-                coordinator
-                    .record_tokens_all(seq_id, &full)
-                    .expect("record");
-            }
-        }
-        let dead: Vec<u32> = (40..40 + BLOCK_SIZE).collect();
-        let allocator = Arc::clone(
-            inner
-                .paged
-                .as_ref()
-                .expect("tiny paged runtime")
-                .coordinator
-                .full_adapter()
-                .allocator(),
-        );
-        {
-            let mut guard = allocator.lock().unwrap();
-            let block = guard.allocate().expect("the third full-group block");
-            guard
-                .cache_full_blocks(&dead, &[Arc::clone(&block)], BLOCK_SIZE, &[], 0)
-                .expect("cache the dead chain");
-            guard.free(block);
-            assert_eq!(guard.num_free_blocks(), 0);
-        }
-
-        let error = match inner.run_paged_decode_step_batched(&[(1, 5), (2, 6)]) {
-            Ok(_) => panic!("the wave needs 2 blocks with 1 evictable"),
-            Err(error) => error.reason,
-        };
-        assert!(
-            error.contains("could not reserve 2 more block"),
-            "got: {error}"
-        );
-        let coordinator = &inner
-            .paged
-            .as_ref()
-            .expect("tiny paged runtime")
-            .coordinator;
-        for seq_id in [1, 2] {
-            assert_eq!(
-                coordinator.request_token_count_all(seq_id).expect("count"),
-                BLOCK_SIZE
-            );
-        }
-        let mut guard = allocator.lock().unwrap();
-        let (hit, _) = guard.find_longest_cache_hit(&dead, BLOCK_SIZE, &[], 0);
-        assert_eq!(hit.len(), 1, "the dead chain must still hit");
-        for block in hit {
-            guard.free(block);
-        }
-    }
-
-    /// The pure half of the tap contract: strictly ascending decoder indices
-    /// below the layer count, `None` always valid.
-    #[test]
-    fn paged_tap_layer_ids_must_be_strictly_ascending_and_in_range() {
-        let check = |ids: &[usize], num_layers: usize| {
-            let tap = DsparkTap::new(ids);
-            validate_paged_tap_layer_ids(Some(&tap), num_layers).is_ok()
-        };
-        assert!(validate_paged_tap_layer_ids(None, 0).is_ok());
-        assert!(check(&[], 0));
-        assert!(check(&[0, 2, 3], 4));
-        assert!(!check(&[2, 0], 4), "descending ids must be rejected");
-        assert!(!check(&[1, 1], 4), "duplicate ids must be rejected");
-        assert!(!check(&[4], 4), "an id at the layer count must be rejected");
-    }
+#[cfg(all(test, not(feature = "test-hooks")))]
+pub(crate) mod spec_paged_settle_tests {
+    #[allow(unused_imports)]
+    pub(crate) use super::spec_paged_settle_tests_inner::{
+        BLOCK_SIZE, maybe_tiny_inner, maybe_tiny_inner_sized,
+    };
+}
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod spec_paged_settle_tests {
+    pub use super::spec_paged_settle_tests_inner::{
+        BLOCK_SIZE, maybe_tiny_inner, maybe_tiny_inner_sized,
+    };
 }

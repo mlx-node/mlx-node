@@ -78,7 +78,18 @@ impl MuseGlimmerInner {
         self.scheduled_dflash_states.clear();
         Ok(())
     }
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn begin_scheduled_dflash(&mut self, seq: u32, position: u32) -> Result<bool> {
+        self.begin_scheduled_dflash_inner(seq, position)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn begin_scheduled_dflash(&mut self, seq: u32, position: u32) -> Result<bool> {
+        self.begin_scheduled_dflash_inner(seq, position)
+    }
+
+    fn begin_scheduled_dflash_inner(&mut self, seq: u32, position: u32) -> Result<bool> {
         if self.scheduled_dflash_verify.is_some() {
             return Err(Error::from_reason("cannot seed DFlash during verification"));
         }
@@ -162,17 +173,49 @@ impl MuseGlimmerInner {
         self.project_logits(&hidden, true)?.squeeze(Some(&[0, 1]))
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn verify_scheduled_dflash(
         &mut self,
         rows: &[ScheduledVerifyRow],
     ) -> Result<MxArray> {
         self.verify_scheduled_rows(rows)
     }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn verify_scheduled_dflash(&mut self, rows: &[ScheduledVerifyRow]) -> Result<MxArray> {
+        self.verify_scheduled_rows(rows)
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn commit_scheduled_dflash(
         &mut self,
         rows: &[ScheduledVerifyCommit],
     ) -> Result<Vec<Result<()>>> {
         self.commit_scheduled_rows(rows)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn commit_scheduled_dflash(
+        &mut self,
+        rows: &[ScheduledVerifyCommit],
+    ) -> Result<Vec<Result<()>>> {
+        self.commit_scheduled_rows(rows)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn scheduled_dflash_context_len(&self, seq: u32) -> Option<i32> {
+        self.scheduled_dflash_states
+            .get(&seq)
+            .map(|state| state.context.logical_len())
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn scheduled_dflash_frontier(&mut self, seq: u32) -> Option<SpecFrontier> {
+        self.verify_cache().frontier(seq)
     }
 }
 
@@ -297,10 +340,11 @@ impl ScheduledDraftVerify for MuseGlimmerInner {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) mod tests {
+#[cfg(all(any(test, feature = "test-hooks"), target_os = "macos"))]
+#[cfg_attr(not(test), allow(dead_code, clippy::unwrap_used, clippy::expect_used))]
+#[doc(hidden)]
+pub mod tests {
     use super::*;
-    use crate::engine::hybrid_scheduler::{HybridSchedulerBackend, ScheduledPrefixAdmission};
     use crate::models::gemma4::quantized_linear::LinearProj;
     use crate::models::muse_glimmer::{
         attention::MuseGlimmerAttention,
@@ -311,7 +355,6 @@ pub(crate) mod tests {
         mlp::MuseGlimmerMlp,
     };
     use crate::nn::{Linear, RMSNorm};
-    use crate::stream::{DeviceType, Stream};
     use crate::transformer::AttentionKind;
 
     fn linear(input: u32, output: u32) -> LinearProj {
@@ -333,7 +376,7 @@ pub(crate) mod tests {
         MuseGlimmerMlp::new(linear(8, 16), linear(8, 16), linear(16, 8))
     }
 
-    pub(crate) fn seeded_inner(seed: u64) -> Option<MuseGlimmerInner> {
+    pub fn seeded_inner(seed: u64) -> Option<MuseGlimmerInner> {
         unsafe { mlx_sys::mlx_seed(seed) };
         let mut inner = super::super::spec_paged_settle_tests::maybe_tiny_inner()?;
         let embedding = inner
@@ -410,139 +453,5 @@ pub(crate) mod tests {
             .map(|&kind| paged_window_for_kind(kind, WindowCarrier::KernelArgument).unwrap())
             .collect();
         Some(inner)
-    }
-
-    fn seed(inner: &mut MuseGlimmerInner, seq: u32, tokens: &[u32], draft: bool) {
-        let prefix = match inner
-            .prepare_scheduled_prefix(seq, tokens, &[], false, 0, 8)
-            .unwrap()
-        {
-            ScheduledPrefixAdmission::Ready(prefix) => prefix,
-            _ => unreachable!(),
-        };
-        inner.activate_paged_seq(seq).unwrap();
-        if draft {
-            assert!(inner.begin_scheduled_dflash(seq, 0).unwrap());
-        }
-        inner
-            .run_scheduled_prefill_slice(
-                seq,
-                tokens,
-                &prefix,
-                0,
-                tokens.len(),
-                Stream::default(DeviceType::Gpu),
-                true,
-            )
-            .unwrap()
-            .unwrap()
-            .eval();
-    }
-
-    #[test]
-    fn ragged_dflash_preserves_owners_rejection_and_sliding_frontiers() {
-        let Some(mut packed) = seeded_inner(1906) else {
-            return;
-        };
-        let mut scalar = seeded_inner(1906).unwrap();
-        for inner in [&mut packed, &mut scalar] {
-            seed(inner, 51, &(0..13).collect::<Vec<_>>(), true);
-            seed(inner, 52, &(4..23).collect::<Vec<_>>(), true);
-        }
-        let rows = [
-            ScheduledVerifyRow {
-                seq_id: 51,
-                first_position: 13,
-                tokens: vec![13, 14, 15],
-                speculative: true,
-            },
-            ScheduledVerifyRow {
-                seq_id: 52,
-                first_position: 19,
-                tokens: vec![23, 24],
-                speculative: true,
-            },
-        ];
-        let actual = packed.verify_scheduled_rows(&rows).unwrap();
-        actual.eval();
-        let actual = actual.to_float32().unwrap();
-        let mut expected = Vec::new();
-        for (row, keep) in rows.iter().zip([2, 1]) {
-            let logits = scalar
-                .verify_scheduled_rows(std::slice::from_ref(row))
-                .unwrap();
-            logits.eval();
-            expected.extend_from_slice(&logits.to_float32().unwrap());
-            scalar
-                .commit_scheduled_rows(&[ScheduledVerifyCommit {
-                    seq_id: row.seq_id,
-                    keep,
-                }])
-                .unwrap()
-                .pop()
-                .unwrap()
-                .unwrap();
-        }
-        for result in packed
-            .commit_scheduled_rows(&[
-                ScheduledVerifyCommit {
-                    seq_id: 51,
-                    keep: 2,
-                },
-                ScheduledVerifyCommit {
-                    seq_id: 52,
-                    keep: 1,
-                },
-            ])
-            .unwrap()
-        {
-            result.unwrap();
-        }
-        let error = actual
-            .iter()
-            .zip(expected)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
-        assert!(error < 0.02, "packed versus independent error={error}");
-        for seq in [51, 52] {
-            assert_eq!(
-                packed.paged_adapter().unwrap().request_tokens_for(seq),
-                scalar.paged_adapter().unwrap().request_tokens_for(seq)
-            );
-            assert_eq!(
-                packed.scheduled_dflash_states[&seq].context.logical_len(),
-                if seq == 51 { 15 } else { 20 }
-            );
-        }
-        // Invalid commit retracts both owners, and no draft context advances.
-        let next = [
-            ScheduledVerifyRow {
-                seq_id: 51,
-                first_position: 15,
-                tokens: vec![30, 31],
-                speculative: true,
-            },
-            ScheduledVerifyRow {
-                seq_id: 52,
-                first_position: 20,
-                tokens: vec![32],
-                speculative: true,
-            },
-        ];
-        packed.verify_scheduled_rows(&next).unwrap().eval();
-        assert!(
-            packed
-                .commit_scheduled_rows(&[ScheduledVerifyCommit {
-                    seq_id: 51,
-                    keep: 3
-                }])
-                .is_err()
-        );
-        assert_eq!(
-            packed.scheduled_dflash_states[&51].context.logical_len(),
-            15
-        );
-        assert_eq!(packed.verify_cache().frontier(51).unwrap().attn_tokens, 15);
-        assert_eq!(packed.verify_cache().frontier(52).unwrap().attn_tokens, 20);
     }
 }

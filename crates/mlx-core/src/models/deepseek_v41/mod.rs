@@ -7,11 +7,13 @@ pub mod cache;
 pub mod chat;
 pub mod compressor;
 pub mod config;
+#[cfg(not(feature = "test-hooks"))]
 mod dsml;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod dsml;
 pub mod engram;
 pub mod engram_hash;
-#[cfg(test)]
-pub mod generate;
 pub mod indexer;
 pub mod model;
 pub mod moe;
@@ -19,12 +21,5 @@ pub mod ops;
 pub mod rows;
 pub mod stats;
 pub mod store;
-#[cfg(test)]
-pub mod trace;
-
-#[cfg(test)]
-mod test_fixture;
-#[cfg(test)]
-mod tests;
 
 pub use config::{CandidateConfig, DeepseekV41Config, DsparkConfig, EngramConfig, YarnConfig};

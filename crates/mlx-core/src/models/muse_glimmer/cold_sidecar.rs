@@ -37,7 +37,39 @@ pub(crate) fn geometry(config: &MuseGlimmerConfig) -> Option<SlidingSidecarGeome
     })
 }
 
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub struct ColdSidecarGeometry {
+    pub window: u32,
+    pub physical_layers: u32,
+    pub kv_heads: u32,
+    pub head_dim: u32,
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn geometry_for_test(config: &MuseGlimmerConfig) -> Option<ColdSidecarGeometry> {
+    let g = geometry(config)?;
+    Some(ColdSidecarGeometry {
+        window: g.window,
+        physical_layers: g.physical_layers,
+        kv_heads: g.kv_heads,
+        head_dim: g.head_dim,
+    })
+}
+
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn policy(config: &MuseGlimmerConfig) -> Option<ColdSidecarPolicy> {
+    policy_inner(config)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn policy(config: &MuseGlimmerConfig) -> Option<ColdSidecarPolicy> {
+    policy_inner(config)
+}
+
+fn policy_inner(config: &MuseGlimmerConfig) -> Option<ColdSidecarPolicy> {
     policy_for_geometry(&geometry(config)?)
 }
 
@@ -46,7 +78,18 @@ pub(crate) fn policy(config: &MuseGlimmerConfig) -> Option<ColdSidecarPolicy> {
 /// Anchoring the ladder at zero makes the same sidecar reusable by later
 /// prompts that share the prefix. Including the first block lets short chat
 /// prompts benefit; deeper rungs cover the 128-block default SSD capture walk.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn anchor_rungs(block_size: u32) -> Vec<u32> {
+    anchor_rungs_inner(block_size)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn anchor_rungs(block_size: u32) -> Vec<u32> {
+    anchor_rungs_inner(block_size)
+}
+
+fn anchor_rungs_inner(block_size: u32) -> Vec<u32> {
     if block_size == 0 {
         return Vec::new();
     }
@@ -60,29 +103,4 @@ pub(crate) fn anchor_rungs(block_size: u32) -> Vec<u32> {
         rung = next;
     }
     rungs
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::models::muse_glimmer::config::MuseGlimmerConfig;
-    use crate::models::muse_glimmer::config::fixtures::{config_json, text_config_json};
-
-    #[test]
-    fn checkpoint_geometry_covers_every_sliding_layer() {
-        let config = MuseGlimmerConfig::from_json_str(&config_json(&text_config_json(52)))
-            .expect("checkpoint config");
-        let geometry = geometry(&config).expect("hybrid sidecar geometry");
-        assert_eq!(geometry.window, 2048);
-        assert_eq!(geometry.physical_layers, 39);
-        assert_eq!(geometry.kv_heads, 2);
-        assert_eq!(geometry.head_dim, 128);
-        assert!(policy(&config).is_some());
-    }
-
-    #[test]
-    fn anchor_ladder_is_stable_and_block_aligned() {
-        assert_eq!(anchor_rungs(16), vec![16, 64, 256, 1024, 4096]);
-        assert!(anchor_rungs(0).is_empty());
-    }
 }

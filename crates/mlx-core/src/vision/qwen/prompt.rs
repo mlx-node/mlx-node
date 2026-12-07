@@ -30,15 +30,47 @@ pub fn compute_image_token_counts_per_image(
 
 /// Return the exact length produced by [`inject_image_placeholders`] without
 /// allocating the expanded token vector.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn expanded_image_prompt_len(
     tokens: &[u32],
     per_image_token_counts: &[usize],
 ) -> Result<usize> {
-    expanded_image_prompt_len_with_token_id(tokens, per_image_token_counts, IMAGE_TOKEN_ID)
+    expanded_image_prompt_len_with_token_id_impl(tokens, per_image_token_counts, IMAGE_TOKEN_ID)
+}
+
+/// Return the exact length produced by [`inject_image_placeholders`] without
+/// allocating the expanded token vector.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn expanded_image_prompt_len(
+    tokens: &[u32],
+    per_image_token_counts: &[usize],
+) -> Result<usize> {
+    expanded_image_prompt_len_with_token_id_impl(tokens, per_image_token_counts, IMAGE_TOKEN_ID)
 }
 
 /// Like [`expanded_image_prompt_len`], using a caller-specified `image_token_id`.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn expanded_image_prompt_len_with_token_id(
+    tokens: &[u32],
+    per_image_token_counts: &[usize],
+    image_token_id: i32,
+) -> Result<usize> {
+    expanded_image_prompt_len_with_token_id_impl(tokens, per_image_token_counts, image_token_id)
+}
+
+/// Like [`expanded_image_prompt_len`], using a caller-specified `image_token_id`.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn expanded_image_prompt_len_with_token_id(
+    tokens: &[u32],
+    per_image_token_counts: &[usize],
+    image_token_id: i32,
+) -> Result<usize> {
+    expanded_image_prompt_len_with_token_id_impl(tokens, per_image_token_counts, image_token_id)
+}
+
+fn expanded_image_prompt_len_with_token_id_impl(
     tokens: &[u32],
     per_image_token_counts: &[usize],
     image_token_id: i32,
@@ -123,7 +155,27 @@ pub fn inject_image_placeholders(
 }
 
 /// Like [`inject_image_placeholders`], using a caller-specified `image_token_id`.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn inject_image_placeholders_with_token_id(
+    tokens: &[u32],
+    per_image_token_counts: &[usize],
+    image_token_id: i32,
+) -> Result<Vec<u32>> {
+    inject_image_placeholders_with_token_id_impl(tokens, per_image_token_counts, image_token_id)
+}
+
+/// Like [`inject_image_placeholders`], using a caller-specified `image_token_id`.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn inject_image_placeholders_with_token_id(
+    tokens: &[u32],
+    per_image_token_counts: &[usize],
+    image_token_id: i32,
+) -> Result<Vec<u32>> {
+    inject_image_placeholders_with_token_id_impl(tokens, per_image_token_counts, image_token_id)
+}
+
+fn inject_image_placeholders_with_token_id_impl(
     tokens: &[u32],
     per_image_token_counts: &[usize],
     image_token_id: i32,
@@ -1029,42 +1081,4 @@ pub async fn expanded_prompt_token_count(
             format!("Expanded prompt planning worker failed: {join_error}"),
         )
     })?
-}
-
-#[cfg(test)]
-mod image_placeholder_tests;
-#[cfg(test)]
-mod rope_index_tests;
-
-#[cfg(test)]
-mod custom_token_id_tests {
-    use super::{expanded_image_prompt_len_with_token_id, inject_image_placeholders_with_token_id};
-
-    #[test]
-    fn custom_image_token_id_expands_placeholders() {
-        let custom_id = 151655;
-        let tokens = vec![1u32, 2, custom_id as u32, 3, custom_id as u32, 4];
-        let counts = vec![3usize, 2usize];
-        assert_eq!(
-            expanded_image_prompt_len_with_token_id(&tokens, &counts, custom_id).unwrap(),
-            9
-        );
-        let expanded =
-            inject_image_placeholders_with_token_id(&tokens, &counts, custom_id).unwrap();
-        assert_eq!(
-            expanded,
-            vec![
-                1,
-                2,
-                custom_id as u32,
-                custom_id as u32,
-                custom_id as u32,
-                3,
-                custom_id as u32,
-                custom_id as u32,
-                4,
-            ]
-        );
-        assert!(expanded_image_prompt_len_with_token_id(&tokens, &counts, -1).is_err());
-    }
 }

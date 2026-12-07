@@ -28,9 +28,9 @@ struct Layer {
     down: LinearProj,
     output_norm: LayerNorm,
 }
-pub(super) struct Model {
-    config: Config,
-    policy: Policy,
+pub struct Model {
+    pub config: Config,
+    pub policy: Policy,
     tokenizer: Tokenizer,
     compute_dtype: DType,
     words: Embedding,
@@ -44,16 +44,16 @@ pub(super) struct Model {
     pub info: Value,
     _cache_limit_guard: crate::cache_limit::CacheLimitGuard,
 }
-struct Pair {
-    index: usize,
-    encoding: Encoding,
+pub struct Pair {
+    pub index: usize,
+    pub encoding: Encoding,
 }
-struct Prepared {
-    pairs: Vec<Pair>,
-    input_tokens: usize,
-    prompt_tokens: usize,
-    truncated_query: bool,
-    truncated_documents: Vec<usize>,
+pub struct Prepared {
+    pub pairs: Vec<Pair>,
+    pub input_tokens: usize,
+    pub prompt_tokens: usize,
+    pub truncated_query: bool,
+    pub truncated_documents: Vec<usize>,
 }
 fn too_large(message: impl std::fmt::Display) -> Error {
     Error::from_reason(format!("rerank_input_too_large: {message}"))
@@ -72,7 +72,7 @@ fn prefix(e: &Encoding, n: usize) -> Encoding {
         Default::default(),
     )
 }
-pub(super) fn sigmoid(logit: f32) -> Result<f64> {
+pub fn sigmoid(logit: f32) -> Result<f64> {
     if !logit.is_finite() {
         return Err(Error::from_reason(
             "rerank_numerical_error: non-finite classification output",
@@ -120,7 +120,7 @@ impl Drop for ExactGelu {
         crate::compiled_graph::erase_compiled_graphs_matching(u64::MAX, self.0);
     }
 }
-fn position_ids(ids: &[u32], pad: u32) -> Vec<u32> {
+pub fn position_ids(ids: &[u32], pad: u32) -> Vec<u32> {
     let mut position = pad;
     ids.iter()
         .map(|&id| {
@@ -133,7 +133,7 @@ fn position_ids(ids: &[u32], pad: u32) -> Vec<u32> {
         })
         .collect()
 }
-fn batch_end(pairs: &[Pair], start: usize, policy: &Policy) -> usize {
+pub fn batch_end(pairs: &[Pair], start: usize, policy: &Policy) -> usize {
     let longest = pairs[start].encoding.len();
     let count = policy
         .max_batch_size
@@ -351,6 +351,30 @@ impl Model {
             truncated_documents,
         })
     }
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn num_layers(&self) -> usize {
+        self.layers.len()
+    }
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn prepare_for_test(
+        &self,
+        query: String,
+        documents: Vec<String>,
+        top_n: Option<usize>,
+        truncate: bool,
+        cancel: &AtomicBool,
+        shutdown: &AtomicBool,
+    ) -> Result<Prepared> {
+        let request = Request {
+            query,
+            documents,
+            top_n,
+            truncate,
+        };
+        self.prepare(&request, cancel, shutdown)
+    }
     fn forward(
         &self,
         pairs: &[Pair],
@@ -359,7 +383,7 @@ impl Model {
     ) -> Result<Vec<f32>> {
         self.forward_observed(pairs, cancel, shutdown, |_| Ok(()))
     }
-    fn forward_observed(
+    pub fn forward_observed(
         &self,
         pairs: &[Pair],
         cancel: &AtomicBool,
@@ -483,179 +507,5 @@ impl Backend for Model {
         Ok(
             json!({"results":results.into_iter().map(|(index,score)|json!({"index":index,"relevanceScore":score})).collect::<Vec<_>>(),"usage":{"inputTokens":prepared.input_tokens,"promptTokens":prepared.prompt_tokens},"meta":{"profile":PROFILE,"processedDocuments":prepared.pairs.len(),"batches":batches,"maxPairTokens":self.policy.max_pair_tokens,"maxBatchSize":self.policy.max_batch_size,"maxBatchTokens":self.policy.max_batch_tokens,"paddedTokens":padded_tokens,"paddingTokens":padded_tokens-prepared.prompt_tokens,"truncatedQuery":prepared.truncated_query,"truncatedDocumentIndices":prepared.truncated_documents}}),
         )
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn sigmoid_is_stable_and_rejects_nonfinite() {
-        assert_eq!(sigmoid(0.0).unwrap(), 0.5);
-        assert_eq!(sigmoid(f32::MAX).unwrap(), 1.0);
-        assert_eq!(sigmoid(-f32::MAX).unwrap(), 0.0);
-        assert!(sigmoid(20.0).unwrap() < 1.0);
-        for x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert!(sigmoid(x).is_err());
-        }
-        for i in -100..100 {
-            assert!(sigmoid(i as f32).unwrap() <= sigmoid((i + 1) as f32).unwrap());
-        }
-    }
-    #[test]
-    fn literal_pad_only_affects_positions() {
-        assert_eq!(position_ids(&[0, 52, 1, 2, 1], 1), [2, 3, 1, 4, 1]);
-    }
-}
-
-#[cfg(test)]
-mod golden_tests {
-    use super::*;
-    #[test]
-    #[ignore = "requires pinned BGE checkpoint and independent reference artifacts; set MLX_BGE_GOLDEN_MODEL and MLX_BGE_GOLDEN_REFERENCE"]
-    fn golden_checkpoint_logits() {
-        let path = std::env::var("MLX_BGE_GOLDEN_MODEL").expect("model path");
-        let reference = std::env::var("MLX_BGE_GOLDEN_REFERENCE").expect("reference JSON");
-        let reference: Value =
-            serde_json::from_str(&std::fs::read_to_string(reference).unwrap()).unwrap();
-        let cases_path = std::env::var("MLX_BGE_GOLDEN_CASES").ok();
-        let cases_text = cases_path
-            .map(|p| std::fs::read_to_string(p).unwrap())
-            .unwrap_or_else(|| {
-                include_str!("../../../../../fixtures/rerank/bge/cases.json").into()
-            });
-        let cases: Value = serde_json::from_str(&cases_text).unwrap();
-        let manifest: Value = serde_json::from_str(include_str!(
-            "../../../../../fixtures/rerank/bge/manifest.json"
-        ))
-        .unwrap();
-        let threshold = &manifest["thresholds"][if reference["backend"] == "torch" {
-            "fp32"
-        } else {
-            "sameCheckpoint"
-        }];
-        let cancelled = AtomicBool::new(false);
-        assert_eq!(
-            cases.as_array().unwrap().len(),
-            reference["cases"].as_array().unwrap().len()
-        );
-        for (case, expected) in cases
-            .as_array()
-            .unwrap()
-            .iter()
-            .zip(reference["cases"].as_array().unwrap())
-        {
-            assert_eq!(case["name"], expected["name"]);
-            let model = Model::load(
-                Path::new(&path),
-                serde_json::from_value(case.get("policy").cloned().unwrap_or(json!({}))).unwrap(),
-            )
-            .unwrap();
-            let request = Request {
-                query: case["query"].as_str().unwrap().into(),
-                documents: serde_json::from_value(case["documents"].clone()).unwrap(),
-                top_n: None,
-                truncate: case["truncate"].as_bool().unwrap_or(false),
-            };
-            let prepared = model.prepare(&request, &cancelled, &cancelled).unwrap();
-            assert_eq!(
-                json!(prepared.input_tokens),
-                expected["usage"]["inputTokens"]
-            );
-            assert_eq!(
-                json!(prepared.prompt_tokens),
-                expected["usage"]["promptTokens"]
-            );
-            assert_eq!(json!(prepared.truncated_query), expected["truncatedQuery"]);
-            assert_eq!(
-                json!(prepared.truncated_documents),
-                expected["truncatedDocumentIndices"]
-            );
-            let mut logits = Vec::new();
-            let mut start = 0;
-            let mut padded_tokens = 0;
-            let mut stage_max = 0.0f64;
-            while start < prepared.pairs.len() {
-                let end = batch_end(&prepared.pairs, start, &model.policy);
-                let pairs = &prepared.pairs[start..end];
-                let mut stage = 0;
-                let output = model
-                    .forward_observed(pairs, &cancelled, &cancelled, |x| {
-                        let cls = x
-                            .slice(
-                                &[0, 0, 0],
-                                &[pairs.len() as i64, 1, model.config.hidden_size],
-                            )?
-                            .astype(DType::Float32)?
-                            .to_float32()?;
-                        for (i, row) in cls.chunks(model.config.hidden_size as usize).enumerate() {
-                            for (v, e) in row.iter().zip(
-                                expected["pairs"][start + i]["stages"][stage]
-                                    .as_array()
-                                    .unwrap(),
-                            ) {
-                                stage_max =
-                                    stage_max.max((f64::from(*v) - e.as_f64().unwrap()).abs());
-                            }
-                        }
-                        stage += 1;
-                        Ok(())
-                    })
-                    .unwrap();
-                assert_eq!(stage, model.layers.len() + 1);
-                for (i, pair) in pairs.iter().enumerate() {
-                    let e = &expected["pairs"][start + i];
-                    assert_eq!(json!(pair.index), e["index"]);
-                    assert_eq!(json!(pair.encoding.get_ids()), e["tokens"]);
-                    assert_eq!(json!(pair.encoding.get_attention_mask()), e["mask"]);
-                    assert_eq!(json!(pair.encoding.get_type_ids()), e["types"]);
-                    assert_eq!(
-                        json!(position_ids(
-                            pair.encoding.get_ids(),
-                            model.config.pad_token_id
-                        )),
-                        e["positions"]
-                    );
-                }
-                padded_tokens += pairs.len() * pairs[0].encoding.len();
-                logits.extend(output);
-                start = end;
-            }
-            assert_eq!(json!(padded_tokens), expected["paddedTokens"]);
-            let expected = expected["pairs"].as_array().unwrap();
-            let mut max_logit = 0.0f64;
-            let mut sum_logit = 0.0;
-            let mut max_score = 0.0f64;
-            let mut sum_score = 0.0;
-            for (i, &actual) in logits.iter().enumerate() {
-                let error = (f64::from(actual) - expected[i]["logit"].as_f64().unwrap()).abs();
-                max_logit = max_logit.max(error);
-                sum_logit += error;
-                let error =
-                    (sigmoid(actual).unwrap() - expected[i]["score"].as_f64().unwrap()).abs();
-                max_score = max_score.max(error);
-                sum_score += error;
-                for j in 0..i {
-                    let margin = expected[i]["logit"].as_f64().unwrap()
-                        - expected[j]["logit"].as_f64().unwrap();
-                    if margin.abs() > 2.0 * threshold["logitMaxAbs"].as_f64().unwrap() {
-                        assert_eq!(
-                            margin.signum(),
-                            (f64::from(actual) - f64::from(logits[j])).signum()
-                        );
-                    }
-                }
-            }
-            let mean_logit = sum_logit / logits.len().max(1) as f64;
-            let mean_score = sum_score / logits.len().max(1) as f64;
-            println!(
-                "{}",
-                json!({"case":case["name"],"maxLogitError":max_logit,"meanLogitError":mean_logit,"maxScoreError":max_score,"meanScoreError":mean_score,"maxStageError":stage_max})
-            );
-            assert!(max_logit <= threshold["logitMaxAbs"].as_f64().unwrap());
-            assert!(mean_logit <= threshold["logitMeanAbs"].as_f64().unwrap());
-            assert!(max_score <= threshold["scoreMaxAbs"].as_f64().unwrap());
-            assert!(mean_score <= threshold["scoreMeanAbs"].as_f64().unwrap());
-        }
-        array::synchronize();
     }
 }

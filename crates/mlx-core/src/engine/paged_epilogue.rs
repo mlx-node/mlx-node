@@ -30,7 +30,7 @@ use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
 /// resolved (block-granular; the fresh suffix is always `>= 1` by the
 /// vLLM cap). Families that referenced their own `*PrefixState` name in
 /// scheduler paths keep it as a `type … = SimplePagedPrefix` alias.
-pub(crate) struct SimplePagedPrefix {
+pub struct SimplePagedPrefix {
     /// Effective cached-prefix length (block-granular). The fresh suffix
     /// the engine prefills is `tokens[effective_cached_prefix_len..]`.
     pub effective_cached_prefix_len: usize,

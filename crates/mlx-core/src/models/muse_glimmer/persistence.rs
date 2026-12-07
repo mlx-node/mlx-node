@@ -68,8 +68,15 @@ pub(crate) fn muse_projection_quant(
 #[doc(hidden)]
 pub mod test_hooks {
     use std::collections::HashMap;
+    use std::path::Path;
 
-    use crate::models::quant_dispatch::PerLayerQuant;
+    use napi::bindgen_prelude::Result;
+
+    use crate::array::MxArray;
+    use crate::models::muse_glimmer::config::MuseGlimmerConfig;
+    use crate::models::quant_dispatch::{PerLayerMode, PerLayerQuant};
+    use crate::models::quantized_linear::LinearProj;
+    use crate::utils::gguf_import::GgufPreload;
 
     pub fn quant_lookup_prefix(prefix: &str) -> String {
         super::quant_lookup_prefix(prefix)
@@ -81,6 +88,57 @@ pub mod test_hooks {
         default: PerLayerQuant,
     ) -> PerLayerQuant {
         super::muse_projection_quant(prefix, overrides, default)
+    }
+
+    pub fn canonicalize_target_weights(
+        params: HashMap<String, MxArray>,
+        norms_are_direct: bool,
+    ) -> Result<HashMap<String, MxArray>> {
+        super::canonicalize_target_weights(params, norms_are_direct)
+    }
+
+    pub fn load_lm_head(
+        params: &HashMap<String, MxArray>,
+        tie_word_embeddings: bool,
+        default: PerLayerQuant,
+        overrides: &HashMap<String, PerLayerQuant>,
+    ) -> Result<Option<LinearProj>> {
+        super::load_lm_head(params, tie_word_embeddings, default, overrides)
+    }
+
+    pub fn load_target_weights(
+        path: &Path,
+        tie_word_embeddings: bool,
+        preload: Option<&mut GgufPreload>,
+    ) -> Result<HashMap<String, MxArray>> {
+        super::load_target_weights(path, tie_word_embeddings, preload)
+    }
+
+    pub fn primary_safetensor_is_mlx(path: &Path) -> Result<bool> {
+        super::primary_safetensor_is_mlx(path)
+    }
+
+    pub fn requires_row_exact_decode_projections(
+        top_mode: Option<PerLayerMode>,
+        overrides: &HashMap<String, PerLayerQuant>,
+    ) -> bool {
+        super::requires_row_exact_decode_projections(top_mode, overrides)
+    }
+
+    pub fn draft_params(
+        path: &Path,
+        preloaded: Option<HashMap<String, MxArray>>,
+    ) -> Result<Option<HashMap<String, MxArray>>> {
+        super::draft_params(path, preloaded)
+    }
+
+    pub fn load_dflash_is_some(
+        config: &MuseGlimmerConfig,
+        params: Option<HashMap<String, MxArray>>,
+        default: PerLayerQuant,
+        overrides: &HashMap<String, PerLayerQuant>,
+    ) -> Result<bool> {
+        super::load_dflash(config, params, default, overrides).map(|model| model.is_some())
     }
 }
 
@@ -719,7 +777,19 @@ pub(crate) async fn load_with_thread(model_path: &str) -> Result<MuseGlimmerMode
 }
 
 /// The caller releases `source`'s lease when this fails.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) async fn load_with_source(source: &CheckpointSource) -> Result<MuseGlimmerModel> {
+    load_with_source_inner(source).await
+}
+
+/// The caller releases `source`'s lease when this fails.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub async fn load_with_source(source: &CheckpointSource) -> Result<MuseGlimmerModel> {
+    load_with_source_inner(source).await
+}
+
+async fn load_with_source_inner(source: &CheckpointSource) -> Result<MuseGlimmerModel> {
     let model_path = source.asset_dir().to_string_lossy().into_owned();
     let preload_input = match source {
         CheckpointSource::Dir(_) => None,
@@ -775,482 +845,4 @@ pub(crate) async fn load_with_source(source: &CheckpointSource) -> Result<MuseGl
         _cache_limit_guard: guards.cache_limit,
         _pool_cache_limit_guard: guards.pool_cache_limit,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        canonicalize_target_weights, load_lm_head, load_target_weights, muse_projection_quant,
-        primary_safetensor_is_mlx, quant_lookup_prefix, requires_row_exact_decode_projections,
-    };
-    use crate::array::MxArray;
-    use crate::models::quant_dispatch::{PerLayerMode, PerLayerQuant};
-    use crate::utils::safetensors::save_safetensors;
-    use std::collections::HashMap;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    fn save_one(path: &std::path::Path, key: &str, value: f32) {
-        let mut tensors = HashMap::from([(
-            key.to_string(),
-            MxArray::from_float32(&[value], &[1]).expect("create test tensor"),
-        )]);
-        save_safetensors(path, &mut tensors, None).expect("save test safetensors");
-    }
-
-    #[test]
-    fn target_and_dflash_quantization_namespaces_stay_distinct() {
-        assert_eq!(
-            quant_lookup_prefix("model.language_model.layers.0.self_attn.q_proj"),
-            "language_model.layers.0.self_attn.q_proj"
-        );
-        assert_eq!(
-            quant_lookup_prefix("layers.0.self_attn.q_proj"),
-            "layers.0.self_attn.q_proj"
-        );
-        assert_eq!(
-            quant_lookup_prefix("model.language_model.embed_tokens"),
-            "language_model.embed_tokens"
-        );
-        assert_eq!(quant_lookup_prefix("lm_head"), "lm_head");
-
-        let fallback = PerLayerQuant {
-            bits: 6,
-            group_size: 16,
-            mode: PerLayerMode::Q6K,
-            input_amax: None,
-            layout: Default::default(),
-        };
-        let overrides = HashMap::from([(
-            "layers.0.self_attn.q_proj".to_string(),
-            PerLayerQuant {
-                bits: 4,
-                group_size: 32,
-                mode: PerLayerMode::Q4K,
-                input_amax: None,
-                layout: Default::default(),
-            },
-        )]);
-        assert_eq!(
-            muse_projection_quant(
-                "model.language_model.layers.0.self_attn.q_proj",
-                &overrides,
-                fallback
-            )
-            .mode,
-            PerLayerMode::Q4K,
-            "SafeTensors-converter overrides use the bare target namespace"
-        );
-    }
-
-    #[test]
-    fn converter_namespace_and_centered_hf_norms_reach_one_runtime_form() {
-        let converter = HashMap::from([
-            (
-                "language_model.model.layers.0.input_layernorm.weight".to_string(),
-                MxArray::from_float32(&[1.25], &[1]).expect("direct norm"),
-            ),
-            (
-                "language_model.model.lm_head.weight".to_string(),
-                MxArray::from_float32(&[2.0], &[1]).expect("lm head"),
-            ),
-        ]);
-        let converter = canonicalize_target_weights(converter, true).expect("converter namespace");
-        assert_eq!(
-            converter["model.language_model.layers.0.input_layernorm.weight"]
-                .item_at_float32(0)
-                .expect("direct value"),
-            1.25
-        );
-        assert!(converter.contains_key("lm_head.weight"));
-
-        let mut raw_hf = HashMap::from([(
-            "model.language_model.norm.weight".to_string(),
-            MxArray::from_float32(&[0.5], &[1]).expect("final norm"),
-        )]);
-        for norm in [
-            "input_layernorm",
-            "post_attention_layernorm",
-            "pre_feedforward_layernorm",
-            "post_feedforward_layernorm",
-        ] {
-            raw_hf.insert(
-                format!("model.language_model.layers.0.{norm}.weight"),
-                MxArray::from_float32(&[0.25], &[1]).expect("centered norm"),
-            );
-        }
-        let raw_hf = canonicalize_target_weights(raw_hf, false).expect("raw HF namespace");
-        for norm in [
-            "input_layernorm",
-            "post_attention_layernorm",
-            "pre_feedforward_layernorm",
-            "post_feedforward_layernorm",
-        ] {
-            assert_eq!(
-                raw_hf[&format!("model.language_model.layers.0.{norm}.weight")]
-                    .item_at_float32(0)
-                    .expect("shifted sandwich norm"),
-                1.25
-            );
-        }
-        assert_eq!(
-            raw_hf["model.language_model.norm.weight"]
-                .item_at_float32(0)
-                .expect("unchanged final norm"),
-            0.5
-        );
-    }
-
-    #[test]
-    fn mlx_metadata_marks_direct_norm_weights() {
-        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "muse_glimmer_norm_metadata_{}_{}",
-            std::process::id(),
-            id
-        ));
-        std::fs::create_dir_all(&dir).expect("create model directory");
-        let mut tensors = HashMap::from([(
-            "weight".to_string(),
-            MxArray::from_float32(&[1.0], &[1]).expect("weight"),
-        )]);
-        save_safetensors(
-            dir.join("model.safetensors"),
-            &mut tensors,
-            Some(serde_json::json!({"format": "mlx"})),
-        )
-        .expect("save MLX checkpoint");
-        assert!(primary_safetensor_is_mlx(&dir).expect("read metadata"));
-        std::fs::remove_dir_all(dir).ok();
-    }
-
-    #[test]
-    fn text_runtime_excludes_unused_weights_before_residency() {
-        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "muse_glimmer_text_weights_{}_{}",
-            std::process::id(),
-            id
-        ));
-        std::fs::create_dir_all(&dir).expect("create model directory");
-        let mut primary = HashMap::from([
-            (
-                "language_model.model.embed_tokens.weight".to_string(),
-                MxArray::from_float32(&[1.0], &[1]).expect("create text tensor"),
-            ),
-            (
-                "vision_tower.layers.0.attn.q_proj.weight".to_string(),
-                MxArray::from_float32(&[2.0], &[1]).expect("create vision tensor"),
-            ),
-            (
-                "vision_adapter.fc1.weight".to_string(),
-                MxArray::from_float32(&[3.0], &[1]).expect("create adapter tensor"),
-            ),
-            (
-                "language_model.model.lm_head.weight".to_string(),
-                MxArray::from_float32(&[4.0], &[1]).expect("create lm head weight"),
-            ),
-            (
-                "language_model.model.lm_head.scales".to_string(),
-                MxArray::from_float32(&[5.0], &[1]).expect("create lm head scales"),
-            ),
-            (
-                "language_model.model.lm_head.biases".to_string(),
-                MxArray::from_float32(&[6.0], &[1]).expect("create lm head biases"),
-            ),
-        ]);
-        save_safetensors(
-            dir.join("model.safetensors"),
-            &mut primary,
-            Some(serde_json::json!({"format": "mlx"})),
-        )
-        .expect("save mixed Muse safetensors");
-        save_one(&dir.join("vision.safetensors"), "vision.weight", 2.0);
-
-        let untied = load_target_weights(&dir, false, None).expect("load untied Muse weights");
-        assert!(untied.contains_key("model.language_model.embed_tokens.weight"));
-        assert!(untied.contains_key("lm_head.weight"));
-        assert!(untied.contains_key("lm_head.scales"));
-        assert!(untied.contains_key("lm_head.biases"));
-        assert!(!untied.contains_key("vision_tower.layers.0.attn.q_proj.weight"));
-        assert!(!untied.contains_key("vision_adapter.fc1.weight"));
-        assert!(!untied.contains_key("vision.weight"));
-
-        let tied = load_target_weights(&dir, true, None).expect("load tied Muse weights");
-        assert!(tied.contains_key("model.language_model.embed_tokens.weight"));
-        assert!(!tied.keys().any(|key| key.starts_with("lm_head.")));
-        assert!(!tied.contains_key("vision_tower.layers.0.attn.q_proj.weight"));
-        assert!(!tied.contains_key("vision_adapter.fc1.weight"));
-        assert!(!tied.contains_key("vision.weight"));
-
-        std::fs::remove_dir_all(dir).ok();
-    }
-
-    #[test]
-    fn packed_checkpoints_enable_row_exact_concurrent_decode() {
-        let mut overrides = HashMap::new();
-        assert!(requires_row_exact_decode_projections(
-            Some(PerLayerMode::Q4K),
-            &overrides
-        ));
-        assert!(requires_row_exact_decode_projections(
-            Some(PerLayerMode::Affine),
-            &overrides
-        ));
-        assert!(!requires_row_exact_decode_projections(
-            Some(PerLayerMode::Mxfp4),
-            &overrides
-        ));
-
-        overrides.insert(
-            "language_model.layers.0.self_attn.q_proj".to_string(),
-            PerLayerQuant {
-                bits: 5,
-                group_size: 32,
-                mode: PerLayerMode::Q5K,
-                input_amax: None,
-                layout: Default::default(),
-            },
-        );
-        assert!(requires_row_exact_decode_projections(None, &overrides));
-    }
-
-    #[test]
-    fn tied_embeddings_do_not_require_an_lm_head_tensor() {
-        let params = HashMap::<String, MxArray>::new();
-        let overrides = HashMap::new();
-        let default = PerLayerQuant {
-            bits: 4,
-            group_size: 64,
-            mode: PerLayerMode::Affine,
-            input_amax: None,
-            layout: Default::default(),
-        };
-
-        assert!(
-            load_lm_head(&params, true, default, &overrides)
-                .expect("tied embedding head")
-                .is_none()
-        );
-        let error = match load_lm_head(&params, false, default, &overrides) {
-            Ok(_) => panic!("untied checkpoint must still require lm_head.weight"),
-            Err(error) => error,
-        };
-        assert!(error.reason.contains("lm_head.weight"), "{error}");
-    }
-
-    async fn resolve_muse_gguf(
-        gguf: &std::path::Path,
-        cache: &std::path::Path,
-    ) -> crate::engine::checkpoint_source::CheckpointSource {
-        use crate::engine::checkpoint_source::CheckpointSource;
-        let source = CheckpointSource::resolve_in(
-            gguf,
-            crate::utils::gguf::NativeGgufFamily::MuseGlimmer,
-            Some(cache),
-        )
-        .await
-        .unwrap();
-        let CheckpointSource::Gguf(ckpt) = &source else {
-            panic!("the Muse GGUF resolved to a plain directory");
-        };
-        ckpt.check_asset_config().unwrap();
-        let weight_files: Vec<_> = std::fs::read_dir(&ckpt.asset_dir)
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.ends_with(".safetensors"))
-            .collect();
-        assert!(
-            weight_files.is_empty(),
-            "the asset directory holds weight files: {weight_files:?}"
-        );
-        source
-    }
-
-    fn gguf_checkpoint(
-        source: &crate::engine::checkpoint_source::CheckpointSource,
-    ) -> &crate::engine::checkpoint_source::GgufCheckpoint {
-        match source {
-            crate::engine::checkpoint_source::CheckpointSource::Gguf(ckpt) => ckpt,
-            crate::engine::checkpoint_source::CheckpointSource::Dir(_) => unreachable!(),
-        }
-    }
-
-    #[tokio::test]
-    async fn muse_norms_direct_for_gguf() {
-        if !crate::test_support::in_own_process(
-            "models::muse_glimmer::persistence::tests::muse_norms_direct_for_gguf",
-        ) {
-            return;
-        }
-        use crate::models::muse_glimmer::config::MuseGlimmerConfig;
-        use crate::utils::gguf_import::GgufPreload;
-        use crate::utils::gguf_import::gate::manifest;
-        use crate::utils::gguf_test_fixtures::{convert_import_fixture, write_import_fixture};
-
-        let work = std::env::temp_dir().join(format!("mlx-muse-norms-{}", uuid::Uuid::new_v4()));
-        let fx = write_import_fixture("muse-draft", &work.join("src"));
-        let converted = convert_import_fixture(&fx, &work.join("converted")).await;
-        let tie = MuseGlimmerConfig::from_path(&converted)
-            .unwrap()
-            .text_config
-            .tie_word_embeddings;
-        let want = manifest(&load_target_weights(&converted, tie, None).unwrap());
-        assert!(
-            want.keys()
-                .any(|key| key.starts_with("model.language_model.layers.")
-                    && key.ends_with("layernorm.weight")),
-            "the fixture carries no sandwich norm: {:?}",
-            want.keys()
-        );
-
-        let source = resolve_muse_gguf(&fx.main, &work.join("cache")).await;
-        let ckpt = gguf_checkpoint(&source);
-        let mut preload = GgufPreload::load(&ckpt.preload_input(true)).unwrap();
-        let got = manifest(&load_target_weights(&ckpt.asset_dir, tie, Some(&mut preload)).unwrap());
-        assert!(
-            !preload.companion.is_empty(),
-            "the target load consumed the draft companion"
-        );
-        assert_eq!(
-            got.keys().collect::<Vec<_>>(),
-            want.keys().collect::<Vec<_>>(),
-            "tensor names"
-        );
-        for (name, entry) in &want {
-            assert_eq!(
-                got.get(name),
-                Some(entry),
-                "tensor {name} differs from the converted checkpoint"
-            );
-        }
-        source.release_lease();
-        std::fs::remove_dir_all(&work).ok();
-    }
-
-    #[tokio::test]
-    async fn dflash_draft_releases_tiled_sources_per_layer_only_under_the_guard() {
-        use super::{draft_params, load_dflash};
-        use crate::array::memory::{FreeReleasedSources, TEST_CLEAR_CACHE_CALLS};
-        use crate::models::muse_glimmer::config::MuseGlimmerConfig;
-        use crate::models::quant_dispatch::{kquant_tiled_enabled, load_quant_settings_from_disk};
-        use crate::utils::gguf_import::GgufPreload;
-        use crate::utils::gguf_test_fixtures::write_import_fixture;
-
-        if !kquant_tiled_enabled() {
-            return;
-        }
-        let work =
-            std::env::temp_dir().join(format!("mlx-muse-draft-free-{}", uuid::Uuid::new_v4()));
-        let fx = write_import_fixture("muse-draft", &work.join("src"));
-        let source = resolve_muse_gguf(&fx.main, &work.join("cache")).await;
-        let ckpt = gguf_checkpoint(&source);
-        let config = MuseGlimmerConfig::from_path(&ckpt.asset_dir).unwrap();
-        let (bits, group_size, mode, overrides) =
-            load_quant_settings_from_disk(&ckpt.asset_dir, 4, 64).unwrap();
-        let default = PerLayerQuant {
-            bits,
-            group_size,
-            mode: mode.unwrap(),
-            input_amax: None,
-            layout: Default::default(),
-        };
-        let clears = |guard: bool| {
-            let mut preload = GgufPreload::load(&ckpt.preload_input(true)).unwrap();
-            let tie = config.text_config.tie_word_embeddings;
-            load_target_weights(&ckpt.asset_dir, tie, Some(&mut preload)).unwrap();
-            let draft = draft_params(
-                &ckpt.asset_dir,
-                Some(std::mem::take(&mut preload.companion)),
-            )
-            .unwrap();
-            let _free = guard.then(|| FreeReleasedSources::enable(true));
-            let start = TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get);
-            let model = load_dflash(&config, draft, default, &overrides).unwrap();
-            assert!(model.is_some(), "draft not built");
-            TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get) - start
-        };
-        let (dir, preload) = (clears(false), clears(true));
-        source.release_lease();
-        std::fs::remove_dir_all(&work).ok();
-        assert_eq!(dir, 0, "lazy-map draft build cleared the cache");
-        assert_eq!(
-            preload, 2,
-            "preload draft build must clear after fc and after its one layer"
-        );
-    }
-
-    #[tokio::test]
-    async fn muse_draft_from_preload() {
-        if !crate::test_support::in_own_process(
-            "models::muse_glimmer::persistence::tests::muse_draft_from_preload",
-        ) {
-            return;
-        }
-        use super::draft_params;
-        use crate::models::muse_glimmer::config::MuseGlimmerConfig;
-        use crate::utils::gguf_import::GgufPreload;
-        use crate::utils::gguf_import::gate::manifest;
-        use crate::utils::gguf_test_fixtures::{convert_import_fixture, write_import_fixture};
-
-        let work = std::env::temp_dir().join(format!("mlx-muse-draft-{}", uuid::Uuid::new_v4()));
-        let fx = write_import_fixture("muse-draft", &work.join("src"));
-        let converted = convert_import_fixture(&fx, &work.join("converted")).await;
-        let want = manifest(
-            &draft_params(&converted, None)
-                .unwrap()
-                .expect("the converted entry has no draft.safetensors"),
-        );
-        assert!(!want.is_empty());
-
-        let source = resolve_muse_gguf(&fx.main, &work.join("cache")).await;
-        let ckpt = gguf_checkpoint(&source);
-        assert!(ckpt.companion.is_some(), "the DFlash sibling was not found");
-        let tie = MuseGlimmerConfig::from_path(&ckpt.asset_dir)
-            .unwrap()
-            .text_config
-            .tie_word_embeddings;
-        let mut preload = GgufPreload::load(&ckpt.preload_input(true)).unwrap();
-        load_target_weights(&ckpt.asset_dir, tie, Some(&mut preload)).unwrap();
-        let draft = draft_params(
-            &ckpt.asset_dir,
-            Some(std::mem::take(&mut preload.companion)),
-        )
-        .unwrap();
-        assert!(
-            draft.is_some(),
-            "the DFlash draft was not taken from the preload companion"
-        );
-        let got = manifest(&draft.unwrap());
-        assert_eq!(
-            got.keys().collect::<Vec<_>>(),
-            want.keys().collect::<Vec<_>>(),
-            "draft tensor names"
-        );
-        for (name, entry) in &want {
-            assert_eq!(got.get(name), Some(entry), "draft tensor {name} differs");
-        }
-        source.release_lease();
-
-        let lone = write_import_fixture("muse-draft", &work.join("lone"));
-        std::fs::remove_file(lone.companion.as_ref().unwrap()).unwrap();
-        let source = resolve_muse_gguf(&lone.main, &work.join("cache")).await;
-        let ckpt = gguf_checkpoint(&source);
-        assert!(ckpt.companion.is_none());
-        let mut preload = GgufPreload::load(&ckpt.preload_input(true)).unwrap();
-        load_target_weights(&ckpt.asset_dir, tie, Some(&mut preload)).unwrap();
-        assert!(
-            draft_params(
-                &ckpt.asset_dir,
-                Some(std::mem::take(&mut preload.companion))
-            )
-            .unwrap()
-            .is_none(),
-            "a GGUF without a DFlash companion produced a draft"
-        );
-        source.release_lease();
-        std::fs::remove_dir_all(&work).ok();
-    }
 }

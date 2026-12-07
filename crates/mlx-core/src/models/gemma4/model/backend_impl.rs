@@ -10,7 +10,7 @@ use crate::engine::paged_stepper::{EvalPolicy, PagedStepModel, PagedStepper};
 /// `MLX_DEBUG_GEMMA4_DUMP` per-step dump), `forward_inner` over the live
 /// session caches, async-eval of the sampled token only (gemma4 never
 /// async-evals the logits).
-pub(crate) struct Gemma4Decode<'a> {
+pub struct Gemma4Decode<'a> {
     inner: &'a mut Gemma4Inner,
     /// Diagnostic step counter. The engine loop has no step index in the
     /// `DecodeStep` seam, so the stepper carries its own 0-based sequence
@@ -83,7 +83,7 @@ impl DecodeStep for Gemma4Decode<'_> {
 /// [`crate::engine::decode::run_decode_loop`] through
 /// [`Gemma4Inner::run_paged_decode_step`], advancing every grouped adapter and
 /// pruning physical sliding blocks after their lazy writes materialize.
-pub(crate) struct Gemma4PagedDecode<'a> {
+pub struct Gemma4PagedDecode<'a> {
     /// Diagnostic step counter, fed to `set_step` before every paged
     /// forward. The engine loop has no step index in the `DecodeStep`
     /// seam, so the stepper carries its own.
@@ -184,12 +184,12 @@ impl PagedStepModel for Gemma4PagedDecode<'_> {
 /// full/sliding group plus the suffix that still needs computation.
 /// `full_tokens` retains the prompt so `run_paged_prefill_chunk` can verify that
 /// the supplied suffix starts exactly at the common absolute cursor.
-pub(crate) struct Gemma4PrefixState {
-    pub(crate) effective_cached_prefix_len: usize,
-    pub(super) suffix_len: usize,
-    pub(crate) sliding_primed_prefix_len: u32,
-    pub(crate) cache_salt: u64,
-    pub(crate) full_tokens: Vec<u32>,
+pub struct Gemma4PrefixState {
+    pub effective_cached_prefix_len: usize,
+    pub suffix_len: usize,
+    pub sliding_primed_prefix_len: u32,
+    pub cache_salt: u64,
+    pub full_tokens: Vec<u32>,
 }
 
 impl PagedPrefix for Gemma4PrefixState {

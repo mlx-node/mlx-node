@@ -11,7 +11,18 @@ use std::collections::HashMap;
 const KEYS_TO_IGNORE: &[&str] = &["packing_position_embedding", "vision_model.head"];
 
 /// Transform weight keys from HuggingFace format to our format
+#[cfg(not(feature = "test-hooks"))]
 fn transform_key(key: &str) -> String {
+    transform_key_inner(key)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn transform_key(key: &str) -> String {
+    transform_key_inner(key)
+}
+
+fn transform_key_inner(key: &str) -> String {
     let mut result = key.to_string();
 
     // Vision model transformations
@@ -41,7 +52,18 @@ fn transform_key(key: &str) -> String {
 }
 
 /// Check if a key should be ignored
+#[cfg(not(feature = "test-hooks"))]
 fn should_ignore_key(key: &str) -> bool {
+    should_ignore_key_inner(key)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn should_ignore_key(key: &str) -> bool {
+    should_ignore_key_inner(key)
+}
+
+fn should_ignore_key_inner(key: &str) -> bool {
     for ignore in KEYS_TO_IGNORE {
         if key.contains(ignore) {
             return true;
@@ -55,7 +77,18 @@ fn should_ignore_key(key: &str) -> bool {
 ///
 /// Returns true if array is in MLX format [out_channels, kH, kW, in_channels].
 /// Returns false if array needs transposition from PyTorch format [out_channels, in_channels, kH, kW].
+#[cfg(not(feature = "test-hooks"))]
 fn is_mlx_conv_format(shape: &[i64]) -> bool {
+    is_mlx_conv_format_inner(shape)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn is_mlx_conv_format(shape: &[i64]) -> bool {
+    is_mlx_conv_format_inner(shape)
+}
+
+fn is_mlx_conv_format_inner(shape: &[i64]) -> bool {
     if shape.len() != 4 {
         return false;
     }
@@ -209,61 +242,4 @@ pub fn load_paddleocr_vl_weights(
     }
 
     Ok(new_weights)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_transform_key_visual() {
-        assert_eq!(
-            transform_key("visual.vision_model.embeddings.patch_embedding.weight"),
-            "visual.embeddings.patch_embedding.weight"
-        );
-    }
-
-    #[test]
-    fn test_transform_key_encoder() {
-        assert_eq!(
-            transform_key("visual.vision_model.encoder.layers.0.self_attn.qkv.weight"),
-            "visual.layers.0.self_attn.qkv.weight"
-        );
-    }
-
-    #[test]
-    fn test_transform_key_projector() {
-        assert_eq!(
-            transform_key("mlp_AR.linear_1.weight"),
-            "visual.projector.linear_1.weight"
-        );
-    }
-
-    #[test]
-    fn test_transform_key_language() {
-        assert_eq!(
-            transform_key("model.layers.0.self_attn.q_proj.weight"),
-            "language_model.model.layers.0.self_attn.q_proj.weight"
-        );
-    }
-
-    #[test]
-    fn test_should_ignore_key() {
-        assert!(should_ignore_key("packing_position_embedding.weight"));
-        assert!(should_ignore_key("vision_model.head.weight"));
-        // Q/K/V are now collected for merging, not ignored
-        assert!(!should_ignore_key(
-            "visual.layers.0.self_attn.k_proj.weight"
-        ));
-        assert!(!should_ignore_key("visual.layers.0.self_attn.qkv.weight"));
-    }
-
-    #[test]
-    fn test_is_mlx_conv_format() {
-        // Already in MLX format (out_ch, kH, kW, in_ch) where in_ch=3
-        assert!(is_mlx_conv_format(&[1152, 14, 14, 3]));
-
-        // PyTorch format (out_ch, in_ch, kH, kW)
-        assert!(!is_mlx_conv_format(&[1152, 3, 14, 14]));
-    }
 }

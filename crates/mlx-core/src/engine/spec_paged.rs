@@ -673,6 +673,7 @@ impl<C> NoDurableSettleInCycle<C> {
         &self.inner
     }
 
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
     pub fn into_inner(self) -> C {
         self.inner
     }

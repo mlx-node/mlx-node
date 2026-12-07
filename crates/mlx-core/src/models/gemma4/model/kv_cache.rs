@@ -6,9 +6,55 @@ use crate::engine::spec_paged::SpecPagedCache;
 
 use super::Gemma4Inner;
 
-pub(crate) use crate::transformer::{
-    HybridKVCacheCoordinator as Gemma4KVCacheCoordinator, PruneOnlySpecPagedCache,
-};
+pub use crate::transformer::HybridKVCacheCoordinator as Gemma4KVCacheCoordinator;
+use crate::transformer::PruneOnlySpecPagedCache;
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub struct PruneOnlySpecPagedCacheHandle<'a>(PruneOnlySpecPagedCache<'a>);
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+impl<'a> PruneOnlySpecPagedCacheHandle<'a> {
+    pub fn new(coordinator: &'a mut Gemma4KVCacheCoordinator) -> Self {
+        Self(PruneOnlySpecPagedCache::new(coordinator))
+    }
+
+    pub fn coordinator(&self) -> &Gemma4KVCacheCoordinator {
+        self.0.coordinator()
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl SpecPagedCache for PruneOnlySpecPagedCacheHandle<'_> {
+    fn reserve_lookahead(&mut self, seq_id: u32, rows: usize) -> std::result::Result<bool, String> {
+        self.0.reserve_lookahead(seq_id, rows)
+    }
+
+    fn record_rows(&mut self, seq_id: u32, tokens: &[u32]) -> std::result::Result<(), String> {
+        self.0.record_rows(seq_id, tokens)
+    }
+
+    fn rollback_rows(&mut self, seq_id: u32, rows: usize) -> std::result::Result<(), String> {
+        self.0.rollback_rows(seq_id, rows)
+    }
+
+    fn settle_committed(
+        &mut self,
+        seq_id: u32,
+        committed_tokens: u64,
+    ) -> std::result::Result<(), String> {
+        self.0.settle_committed(seq_id, committed_tokens)
+    }
+
+    fn settle_captures_durable_state(&self) -> bool {
+        self.0.settle_captures_durable_state()
+    }
+
+    fn frontier(&self, seq_id: u32) -> Option<SpecFrontier> {
+        self.0.frontier(seq_id)
+    }
+}
 
 /// The paged speculative cache contract (`engine::spec_paged`) at FAMILY scope,
 /// and the one a gemma4 paged speculative driver holds.
@@ -20,15 +66,15 @@ pub(crate) use crate::transformer::{
 /// running that same committed-basis prune. The rung walk is what makes this
 /// settle irreversible, so [`SpecPagedCache::settle_captures_durable_state`]
 /// answers `true` and L-SETTLE keeps it out of an open cycle entirely.
-pub(crate) struct Gemma4SpecPagedCache<'a>(&'a mut Gemma4Inner);
+pub struct Gemma4SpecPagedCache<'a>(&'a mut Gemma4Inner);
 
 #[allow(dead_code)]
 impl<'a> Gemma4SpecPagedCache<'a> {
-    pub(crate) fn new(inner: &'a mut Gemma4Inner) -> Self {
+    pub fn new(inner: &'a mut Gemma4Inner) -> Self {
         Self(inner)
     }
 
-    pub(crate) fn model(&self) -> &Gemma4Inner {
+    pub fn model(&self) -> &Gemma4Inner {
         self.0
     }
 

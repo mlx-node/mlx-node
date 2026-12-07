@@ -8,10 +8,10 @@ use super::*;
 /// The engine owns the channel and hands the probes/emitter a `&dyn
 /// ChunkSink`, so the wrapper forwards `.call()` to [`ChunkSink::send`].
 /// The call mode is meaningless on the mpsc path and is dropped.
-pub(super) struct StreamSender<'a>(pub(super) &'a dyn ChunkSink);
+pub struct StreamSender<'a>(pub &'a dyn ChunkSink);
 
 impl StreamSender<'_> {
-    pub(super) fn call(&self, result: Result<ChatStreamChunk>, _mode: ThreadsafeFunctionCallMode) {
+    pub fn call(&self, result: Result<ChatStreamChunk>, _mode: ThreadsafeFunctionCallMode) {
         self.0.send(result);
     }
 }
@@ -56,7 +56,7 @@ fn emit_stream_delta(text: String, is_reasoning: bool, cb: &StreamSender<'_>) {
 /// normal text; a prompt-seeded channel is known reasoning even when
 /// generation truncates before its close marker.
 #[derive(Default)]
-pub(super) struct Gemma4StreamDispatchState {
+pub struct Gemma4StreamDispatchState {
     pending_reasoning: String,
     visible_text_emitted: bool,
     tool_call_seen: bool,
@@ -64,14 +64,14 @@ pub(super) struct Gemma4StreamDispatchState {
 }
 
 impl Gemma4StreamDispatchState {
-    pub(super) fn new(starts_in_prompted_channel: bool) -> Self {
+    pub fn new(starts_in_prompted_channel: bool) -> Self {
         Self {
             starts_in_prompted_channel,
             ..Self::default()
         }
     }
 
-    pub(super) fn dispatch_segments(
+    pub fn dispatch_segments(
         &mut self,
         segments: Vec<crate::models::gemma4::output_parser::StreamSegment>,
         cb: &StreamSender<'_>,
@@ -106,7 +106,7 @@ impl Gemma4StreamDispatchState {
         }
     }
 
-    pub(super) fn finish(&mut self, cb: &StreamSender<'_>) {
+    pub fn finish(&mut self, cb: &StreamSender<'_>) {
         if self.pending_reasoning.is_empty() {
             return;
         }
@@ -128,7 +128,7 @@ impl Gemma4StreamDispatchState {
     }
 }
 
-pub(super) fn promote_channel_only_output(
+pub fn promote_channel_only_output(
     parsed: &mut crate::models::gemma4::output_parser::Gemma4ParsedOutput,
     starts_in_prompted_channel: bool,
 ) {
@@ -246,7 +246,7 @@ impl StreamEmitter for Gemma4Emitter {
 /// Describe Gemma's actually wired media paths separately from inputs that
 /// must enter the family backend only to preserve a specific compatibility
 /// error.
-pub(super) const fn gemma4_media_plan(
+pub const fn gemma4_media_plan(
     image_components_loaded: bool,
     audio_embedder_loaded: bool,
     paged_adapter_loaded: bool,
@@ -269,7 +269,7 @@ pub(super) const fn gemma4_media_plan(
     )
 }
 
-pub(super) const fn gemma4_image_path_loaded(
+pub const fn gemma4_image_path_loaded(
     image_processor_loaded: bool,
     vision_projection_loaded: bool,
     standard_vision_tower_loaded: bool,
@@ -282,11 +282,11 @@ pub(super) const fn gemma4_image_path_loaded(
         && paged_adapter_loaded
 }
 
-pub(super) const fn gemma4_media_continuable(has_image: bool, has_audio: bool) -> bool {
+pub const fn gemma4_media_continuable(has_image: bool, has_audio: bool) -> bool {
     has_image && !has_audio
 }
 
-pub(super) fn gemma4_session_media_matches_payloads(
+pub fn gemma4_session_media_matches_payloads(
     media_session_continuable: bool,
     cached_image_key: Option<u64>,
     cached_audio_key: Option<u64>,
@@ -302,7 +302,7 @@ pub(super) fn gemma4_session_media_matches_payloads(
         && cached_audio_key == audio_key
 }
 
-pub(super) fn gemma4_carries_image_lineage(
+pub fn gemma4_carries_image_lineage(
     context_media: MediaCapabilities,
     cached_image_key: Option<u64>,
     cached_image_token_positions: &[(u32, u64)],
@@ -321,19 +321,19 @@ pub(super) fn gemma4_carries_image_lineage(
 /// `Gemma4SchedulerOwnerState::flat_caches` (speculative lane); this value is
 /// intentionally cheap to clone when the scheduler changes the active row.
 #[derive(Clone, Default)]
-pub(crate) struct Gemma4OwnerMetadata {
-    pub(crate) cached_token_history: Vec<u32>,
-    pub(super) cached_image_key: Option<u64>,
-    pub(super) cached_audio_key: Option<u64>,
-    pub(super) cached_paged_image_token_positions: Vec<(u32, u64)>,
-    pub(super) media_session_context: MediaCapabilities,
-    pub(super) media_session_continuable: bool,
+pub struct Gemma4OwnerMetadata {
+    pub cached_token_history: Vec<u32>,
+    pub cached_image_key: Option<u64>,
+    pub cached_audio_key: Option<u64>,
+    pub cached_paged_image_token_positions: Vec<(u32, u64)>,
+    pub media_session_context: MediaCapabilities,
+    pub media_session_continuable: bool,
 }
 
 #[derive(Default)]
-pub(crate) struct Gemma4SchedulerOwnerState {
-    pub(crate) metadata: Gemma4OwnerMetadata,
-    pub(crate) flat_caches: Option<Vec<Gemma4LayerCache>>,
+pub struct Gemma4SchedulerOwnerState {
+    pub metadata: Gemma4OwnerMetadata,
+    pub flat_caches: Option<Vec<Gemma4LayerCache>>,
 }
 
 /// Draft-model variant loaded alongside the target for speculative decoding
@@ -341,7 +341,7 @@ pub(crate) struct Gemma4SchedulerOwnerState {
 /// `persistence.rs` picks the variant from the draft checkpoint's
 /// config.json identity fields, then hands the directory to that variant's
 /// strict loader.
-pub(crate) enum Gemma4Draft {
+pub enum Gemma4Draft {
     /// DeepSpec DSpark external draft: 5-layer cross-attending transformer
     /// drafting whole masked blocks over a fused target-hidden context
     /// ([`crate::models::gemma4::dspark`]).
@@ -355,7 +355,7 @@ pub(crate) enum Gemma4Draft {
 impl Gemma4Draft {
     /// Checkpoint tensor bytes for cache-limit accounting (see the variant
     /// loaders' `weight_bytes` docs for the measurement contract).
-    pub(crate) fn weight_bytes(&self) -> u64 {
+    pub fn weight_bytes(&self) -> u64 {
         match self {
             Self::Dspark(draft) => draft.weight_bytes(),
             Self::Assistant(draft) => draft.weight_bytes(),
@@ -365,7 +365,7 @@ impl Gemma4Draft {
     /// Every checkpoint-backed tensor the draft owns, for the post-load
     /// materialization pass (cheap array-handle clones covering exactly the
     /// applied checkpoint set — byte-coverage pinned per variant).
-    pub(crate) fn collect_weight_arrays(&self) -> Vec<MxArray> {
+    pub fn collect_weight_arrays(&self) -> Vec<MxArray> {
         match self {
             Self::Dspark(draft) => draft.collect_weight_arrays(),
             Self::Assistant(draft) => draft.collect_weight_arrays(),
