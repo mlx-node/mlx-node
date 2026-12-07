@@ -26,9 +26,20 @@ static array qwen_linear(
     const std::string& mode
 ) {
   if (scales != nullptr) {
-    std::optional<array> quant_biases = biases == nullptr
-        ? std::nullopt
-        : std::optional<array>(*biases);
+    const bool is_sym_q8_g32 =
+        (biases == nullptr && mode == "affine" && bits == 8 &&
+         group_size == 32);
+    if (is_sym_q8_g32) {
+      auto s_f32 = astype(*scales, mlx::core::float32);
+      auto b_f32 = s_f32 * array(-128.0f, mlx::core::float32);
+      auto result = quantized_matmul(
+          x, weight, s_f32, std::optional<array>(b_f32), true,
+          std::optional<int>(32), std::optional<int>(8), "affine");
+      return result.dtype() == x.dtype() ? result : astype(result, x.dtype());
+    }
+    std::optional<array> quant_biases = biases != nullptr
+        ? std::optional<array>(*biases)
+        : std::nullopt;
     auto kmode = mlx::core::kquant::parse_mode(mode);
     auto result = kmode
         ? mlx::core::kquant::quantized_matmul(
@@ -706,9 +717,23 @@ void mlx_qwen3_forward_step(
         }
         auto gathered_weight = take(embedding_weight, input_ids, 0);
         auto gathered_scales = take(*embedding_scales, input_ids, 0);
-        std::optional<array> gathered_biases = embedding_biases == nullptr
-            ? std::nullopt
-            : std::optional<array>(take(*embedding_biases, input_ids, 0));
+        const bool is_sym_q8_g32 =
+            embedding_biases == nullptr && quant_mode_str == "affine" &&
+            quant_bits == 8 && quant_group_size == 32;
+        if (is_sym_q8_g32) {
+            auto s_f32 = astype(gathered_scales, mlx::core::float32);
+            auto b_f32 = s_f32 * array(-128.0f, mlx::core::float32);
+            auto emb = dequantize(
+                gathered_weight, s_f32, std::optional<array>(b_f32),
+                std::optional<int>(32), std::optional<int>(8), "affine");
+            if (emb.dtype() != final_norm_w.dtype()) {
+                emb = astype(emb, final_norm_w.dtype());
+            }
+            return emb;
+        }
+        std::optional<array> gathered_biases = embedding_biases != nullptr
+            ? std::optional<array>(take(*embedding_biases, input_ids, 0))
+            : std::nullopt;
         if (auto kmode = mlx::core::kquant::parse_mode(quant_mode_str)) {
             return mlx::core::kquant::dequantize(
                 gathered_weight, gathered_scales, gathered_biases,
@@ -837,12 +862,79 @@ namespace mlx_node_internal {
 std::optional<mlx::core::array> swiglu_from_stacked_metal(
     const mlx::core::array& gate_up);
 }  // namespace mlx_node_internal
+
+extern "C" {
+mlx_array* mlx_inkling2_q8_sym_matmul_bf16(mlx_array* x_ptr,
+                                           mlx_array* w_q8_ptr,
+                                           mlx_array* scales_f16_ptr,
+                                           bool output_f32);
+}  // extern "C"
+#endif
+
+#ifdef MLX_NODE_CUDA_ENABLED
+namespace mlx_node_internal {
+std::optional<mlx::core::array> fused_gate_binary_cuda(
+    const mlx::core::array& gate,
+    const mlx::core::array& value,
+    bool is_swiglu);
+}  // namespace mlx_node_internal
+
+extern "C" {
+mlx_array* mlx_bf16_gemm_few_cuda(mlx_array* x_handle, mlx_array* w_handle);
+mlx_array* mlx_affine_q8_few_cuda(mlx_array* x_handle,
+                                  mlx_array* w_handle,
+                                  mlx_array* scales_handle,
+                                  mlx_array* biases_handle);
+mlx_array* mlx_qwen4_q8_prefill_cuda(mlx_array* x_h,
+                                     mlx_array* w_h,
+                                     mlx_array* scales_h,
+                                     mlx_array* biases_h,
+                                     int32_t gs_shift,
+                                     bool general_bias);
+mlx_array* mlx_affine_q8_g64_few_cuda(mlx_array* x_handle,
+                                      mlx_array* w_handle,
+                                      mlx_array* scales_handle,
+                                      mlx_array* biases_handle);
+mlx_array* mlx_affine_q4_g64_few_cuda(mlx_array* x_handle,
+                                      mlx_array* w_handle,
+                                      mlx_array* scales_handle,
+                                      mlx_array* biases_handle);
+bool mlx_qk_norm_rope_cuda(mlx_array* q,
+                           mlx_array* k,
+                           mlx_array* q_weight,
+                           mlx_array* k_weight,
+                           mlx_array* offsets,
+                           float eps,
+                           float rope_base,
+                           float rope_scale,
+                           int32_t rope_dims,
+                           mlx_array** out_q,
+                           mlx_array** out_k);
+bool mlx_qk_norm_rope_kv_store_positions_cuda(mlx_array* q_handle,
+                                              mlx_array* k_handle,
+                                              mlx_array* v_handle,
+                                              mlx_array* q_norm_w_handle,
+                                              mlx_array* k_norm_w_handle,
+                                              mlx_array* k_cache_handle,
+                                              mlx_array* v_cache_handle,
+                                              mlx_array* positions_handle,
+                                              int32_t offset,
+                                              float eps,
+                                              int32_t rope_dims,
+                                              float rope_base,
+                                              float rope_scale,
+                                              bool precise_f32,
+                                              mlx_array** out_q,
+                                              mlx_array** out_k_cache,
+                                              mlx_array** out_v_cache);
+}  // extern "C"
 #endif
 
 namespace {
 
 struct FusedLinearWeight {
   array weight;
+  std::optional<array> weight_nk;
   std::optional<array> scales;
   std::optional<array> biases;
   std::optional<array> linear_bias;
@@ -889,11 +981,15 @@ FusedLinearWeight make_single_linear(const array& w,
     }
     return FusedLinearWeight{
         w,
+        std::nullopt,
         std::optional<array>(*scales),
         biases ? std::optional<array>(*biases) : std::nullopt,
         std::move(lb),
         /*is_dense_transposed=*/false,
     };
+  }
+  if (to_eval != nullptr && !w.is_available()) {
+    to_eval->push_back(w);
   }
   auto wt = transpose(w, {1, 0});
   if (to_eval != nullptr) {
@@ -901,6 +997,7 @@ FusedLinearWeight make_single_linear(const array& w,
   }
   return FusedLinearWeight{
       std::move(wt),
+      std::optional<array>(w),
       std::nullopt,
       std::nullopt,
       std::move(lb),
@@ -983,6 +1080,7 @@ FusedLinearWeight make_stacked_linear(const std::vector<const array*>& ws,
     }
     return FusedLinearWeight{
         std::move(stacked_w),
+        std::nullopt,
         std::move(stacked_s),
         std::move(stacked_b),
         std::nullopt,
@@ -991,11 +1089,13 @@ FusedLinearWeight make_stacked_linear(const std::vector<const array*>& ws,
   }
 
   // Dense: keep evaluated zero-copy transposed view over contiguous stacked_w
-  // so Metal takes the fast gemv_t path without a redundant transpose node.
+  // so Metal takes the fast gemv_t path without a redundant transpose node,
+  // while weight_nk retains the row-contiguous [N, K] array for CUDA GEMM.
   auto stacked_wt = transpose(stacked_w, {1, 0});
   to_eval.push_back(stacked_wt);
   return FusedLinearWeight{
       std::move(stacked_wt),
+      std::optional<array>(std::move(stacked_w)),
       std::nullopt,
       std::nullopt,
       std::nullopt,
@@ -1008,8 +1108,127 @@ array run_fused_linear(const array& x,
                        int group_size,
                        int bits,
                        const std::string& mode) {
+  const bool is_sym_q8_g32 =
+      (mode == "affine" && bits == 8 && group_size == 32 &&
+       !lw.biases.has_value());
   array out = [&]() -> array {
+#ifdef MLX_NODE_CUDA_ENABLED
+    if (mlx::core::default_device() == mlx::core::Device::gpu &&
+        x.dtype() == mlx::core::bfloat16 && x.ndim() >= 2) {
+      const int K = x.shape(-1);
+      const int64_t M = (K > 0) ? (static_cast<int64_t>(x.size()) / K) : 0;
+      mlx_array* cuda_out = nullptr;
+      if (lw.scales.has_value()) {
+        // Match `Linear::forward`: when a separate additive linear bias is
+        // present and MLX's `quantized_matmul` promotes above `x.dtype()`
+        // (e.g. BF16 activation + FP16/FP32 sidecar), keep the promoted FP32
+        // result through bias addition instead of early-rounding to BF16 in
+        // the CUDA few-row kernels.
+        const bool promotes_before_bias =
+            lw.linear_bias.has_value() &&
+            (lw.scales->dtype() != x.dtype() ||
+             (lw.biases.has_value() && lw.biases->dtype() != x.dtype()));
+        if (!promotes_before_bias) {
+          if (mode == "affine" && bits == 8 && group_size == 32 &&
+              (lw.biases.has_value() || is_sym_q8_g32)) {
+            if (M >= 1 && M <= 32 && K >= 32 && (K % 32) == 0) {
+              cuda_out = mlx_affine_q8_few_cuda(
+                  reinterpret_cast<mlx_array*>(const_cast<array*>(&x)),
+                  reinterpret_cast<mlx_array*>(const_cast<array*>(&lw.weight)),
+                  reinterpret_cast<mlx_array*>(const_cast<array*>(&*lw.scales)),
+                  lw.biases.has_value()
+                      ? reinterpret_cast<mlx_array*>(
+                            const_cast<array*>(&*lw.biases))
+                      : nullptr);
+            } else if (is_sym_q8_g32 && M > 32 && M <= 65535 &&
+                       lw.scales->dtype() == mlx::core::float16 && K >= 32 &&
+                       (K % 32) == 0 && lw.weight.ndim() == 2 &&
+                       lw.weight.shape(0) >= 2 &&
+                       (lw.weight.shape(0) & 1) == 0) {
+              cuda_out = mlx_qwen4_q8_prefill_cuda(
+                  reinterpret_cast<mlx_array*>(const_cast<array*>(&x)),
+                  reinterpret_cast<mlx_array*>(const_cast<array*>(&lw.weight)),
+                  reinterpret_cast<mlx_array*>(const_cast<array*>(&*lw.scales)),
+                  nullptr,
+                  /*gs_shift=*/-1,
+                  /*general_bias=*/false);
+            }
+          } else if (mode == "affine" && bits == 8 && group_size == 64 &&
+                     lw.biases.has_value() && M >= 1 && M <= 8 && K >= 64 &&
+                     (K % 64) == 0) {
+            cuda_out = mlx_affine_q8_g64_few_cuda(
+                reinterpret_cast<mlx_array*>(const_cast<array*>(&x)),
+                reinterpret_cast<mlx_array*>(const_cast<array*>(&lw.weight)),
+                reinterpret_cast<mlx_array*>(const_cast<array*>(&*lw.scales)),
+                reinterpret_cast<mlx_array*>(const_cast<array*>(&*lw.biases)));
+          } else if (mode == "affine" && bits == 4 && group_size == 64 &&
+                     M >= 1 && M <= 32 && K >= 1024 && (K % 256) == 0 &&
+                     lw.weight.ndim() == 2 && (lw.weight.shape(0) % 16) == 0 &&
+                     lw.biases.has_value() &&
+                     lw.scales->dtype() == mlx::core::bfloat16 &&
+                     lw.biases->dtype() == mlx::core::bfloat16) {
+            cuda_out = mlx_affine_q4_g64_few_cuda(
+                reinterpret_cast<mlx_array*>(const_cast<array*>(&x)),
+                reinterpret_cast<mlx_array*>(const_cast<array*>(&lw.weight)),
+                reinterpret_cast<mlx_array*>(const_cast<array*>(&*lw.scales)),
+                reinterpret_cast<mlx_array*>(const_cast<array*>(&*lw.biases)));
+          }
+        }
+      } else if (lw.weight_nk.has_value() &&
+                 lw.weight_nk->dtype() == mlx::core::bfloat16 &&
+                 lw.weight_nk->flags().row_contiguous && M >= 1 && M <= 32 &&
+                 K >= 512 && (K % 16) == 0 &&
+                 (M >= 2 || lw.weight_nk->shape(0) >= 32768)) {
+        cuda_out = mlx_bf16_gemm_few_cuda(
+            reinterpret_cast<mlx_array*>(const_cast<array*>(&x)),
+            reinterpret_cast<mlx_array*>(const_cast<array*>(&*lw.weight_nk)));
+      }
+      if (cuda_out != nullptr) {
+        std::unique_ptr<array> ptr(reinterpret_cast<array*>(cuda_out));
+        return std::move(*ptr);
+      }
+    }
+#endif
+#ifdef MLX_NODE_METAL_ENABLED
+    if (mlx::core::default_device() == mlx::core::Device::gpu &&
+        is_sym_q8_g32 && x.dtype() == mlx::core::bfloat16 && x.ndim() >= 2 &&
+        lw.scales.has_value() && lw.scales->dtype() == mlx::core::float16 &&
+        lw.weight.ndim() == 2) {
+      const bool promotes_before_bias =
+          lw.linear_bias.has_value() && lw.scales->dtype() != x.dtype();
+      if (!promotes_before_bias) {
+        const int K = x.shape(-1);
+        const int64_t M = (K > 0) ? (static_cast<int64_t>(x.size()) / K) : 0;
+        if (M >= 9 && M <= 2048 && K >= 32 && (K % 32) == 0) {
+          array x_2d = (x.ndim() == 2)
+              ? x
+              : reshape(x, {static_cast<ShapeElem>(M), static_cast<ShapeElem>(K)});
+          mlx_array* metal_out = mlx_inkling2_q8_sym_matmul_bf16(
+              reinterpret_cast<mlx_array*>(&x_2d),
+              reinterpret_cast<mlx_array*>(const_cast<array*>(&lw.weight)),
+              reinterpret_cast<mlx_array*>(const_cast<array*>(&*lw.scales)),
+              /*output_f32=*/false);
+          if (metal_out != nullptr) {
+            std::unique_ptr<array> ptr(reinterpret_cast<array*>(metal_out));
+            if (x.ndim() == 2) {
+              return std::move(*ptr);
+            }
+            Shape out_shape = x.shape();
+            out_shape.back() = lw.weight.shape(0);
+            return reshape(std::move(*ptr), out_shape);
+          }
+        }
+      }
+    }
+#endif
     if (lw.scales.has_value()) {
+      if (is_sym_q8_g32) {
+        auto s_f32 = astype(*lw.scales, mlx::core::float32);
+        auto b_f32 = s_f32 * array(-128.0f, mlx::core::float32);
+        return quantized_matmul(
+            x, lw.weight, s_f32, std::optional<array>(b_f32), true,
+            std::optional<int>(32), std::optional<int>(8), "affine");
+      }
       auto kmode = mlx::core::kquant::parse_mode_layout(mode);
       return kmode
           ? mlx::core::kquant::quantized_matmul(
@@ -1081,8 +1300,14 @@ array run_swiglu_from_stacked(const array& gate_up, int intermediate_size) {
   Shape start_u(gate_up.ndim(), 0);
   start_u.back() = static_cast<ShapeElem>(intermediate_size);
   Shape end_u = gate_up.shape();
-  return qwen35_common::swiglu(
-      slice(gate_up, start_g, end_g), slice(gate_up, start_u, end_u));
+  auto gate = slice(gate_up, start_g, end_g);
+  auto up = slice(gate_up, start_u, end_u);
+#ifdef MLX_NODE_CUDA_ENABLED
+  if (auto out = mlx_node_internal::fused_gate_binary_cuda(gate, up, true)) {
+    return std::move(*out);
+  }
+#endif
+  return qwen35_common::swiglu(gate, up);
 }
 
 void eval_in_chunks(std::vector<array>& arrays) {
@@ -1404,9 +1629,140 @@ array run_fused_qwen3_layers(
           {batch, seq_len, plan->num_kv_heads, plan->head_dim});
     }
 
-    // Fused QK-Norm + transpose + RoPE when eligible, else clean fallback.
+    // Prepare KV cache buffers before QK-Norm+RoPE so CUDA can fuse QK-Norm,
+    // RoPE, V transpose, and in-place KV cache write into a single kernel.
+    bool can_store_inplace = false;
+    if (!kv_keys[i].has_value() || !kv_values[i].has_value()) {
+      const int64_t chunk = kv_alloc_chunk;
+      const int64_t req_rows = std::max<int64_t>(
+          new_idx, std::max<int64_t>(min_kv_capacity, chunk));
+      const int64_t cap64 = ((req_rows + chunk - 1) / chunk) * chunk;
+      if (cap64 > std::numeric_limits<int>::max()) {
+        throw std::overflow_error("KV cache capacity overflow");
+      }
+      const int initial_capacity = static_cast<int>(cap64);
+      auto buffer_shape =
+          Shape{batch, plan->num_kv_heads, initial_capacity, plan->head_dim};
+      const auto key_cache_dtype = layer.k_norm_w.has_value()
+          ? mlx::core::result_type({keys, *layer.k_norm_w})
+          : keys.dtype();
+      kv_keys[i] = zeros(buffer_shape, key_cache_dtype);
+      kv_values[i] = zeros(buffer_shape, values.dtype());
+      can_store_inplace = true;
+    } else {
+      const int current_capacity = static_cast<int>(
+          std::min(kv_keys[i]->shape(2), kv_values[i]->shape(2)));
+      const int64_t req_rows = std::max<int64_t>(new_idx, min_kv_capacity);
+      if (req_rows > current_capacity) {
+        const int64_t chunk = kv_alloc_chunk;
+        const int64_t cap64 = ((req_rows + chunk - 1) / chunk) * chunk;
+        if (cap64 > std::numeric_limits<int>::max()) {
+          throw std::overflow_error("KV cache capacity overflow");
+        }
+        const int new_capacity = static_cast<int>(cap64);
+        auto new_shape =
+            Shape{batch, plan->num_kv_heads, new_capacity, plan->head_dim};
+        auto new_k = zeros(new_shape, kv_keys[i]->dtype());
+        auto new_v = zeros(new_shape, kv_values[i]->dtype());
+        const int keep_rows = std::min(cache_idx_in, current_capacity);
+        if (keep_rows > 0) {
+          auto keep_end =
+              Shape{batch, plan->num_kv_heads, keep_rows, plan->head_dim};
+          auto old_k = slice(*kv_keys[i], {0, 0, 0, 0}, keep_end);
+          auto old_v = slice(*kv_values[i], {0, 0, 0, 0}, keep_end);
+          new_k = slice_update(new_k, old_k, {0, 0, 0, 0}, keep_end);
+          new_v = slice_update(new_v, old_v, {0, 0, 0, 0}, keep_end);
+        }
+        kv_keys[i] = std::move(new_k);
+        kv_values[i] = std::move(new_v);
+        can_store_inplace = true;
+      } else {
+        can_store_inplace = kv_buffers_exclusive;
+      }
+    }
+
+    // Fused QK-Norm + transpose + RoPE (+ KV store on CUDA) when eligible, else clean fallback.
     bool used_fused_qk = false;
-    if (layer.q_norm_w.has_value() && layer.k_norm_w.has_value() &&
+    bool stored = false;
+#ifdef MLX_NODE_CUDA_ENABLED
+    if (mlx::core::default_device() == mlx::core::Device::gpu &&
+        layer.q_norm_w.has_value() && layer.k_norm_w.has_value()) {
+      array positions_arr = (rope_offsets_i32.ndim() == 0)
+          ? reshape(rope_offsets_i32, {1})
+          : rope_offsets_i32;
+      if (can_store_inplace &&
+          queries.dtype() == mlx::core::bfloat16 &&
+          keys.dtype() == mlx::core::bfloat16 &&
+          values.dtype() == mlx::core::bfloat16 &&
+          kv_keys[i]->dtype() == mlx::core::bfloat16 &&
+          kv_values[i]->dtype() == mlx::core::bfloat16 &&
+          layer.q_norm_w->dtype() == mlx::core::bfloat16 &&
+          layer.k_norm_w->dtype() == mlx::core::bfloat16) {
+        mlx_array* out_q = nullptr;
+        mlx_array* out_kc = nullptr;
+        mlx_array* out_vc = nullptr;
+        if (mlx_qk_norm_rope_kv_store_positions_cuda(
+                reinterpret_cast<mlx_array*>(&queries),
+                reinterpret_cast<mlx_array*>(&keys),
+                reinterpret_cast<mlx_array*>(&values),
+                reinterpret_cast<mlx_array*>(const_cast<array*>(&*layer.q_norm_w)),
+                reinterpret_cast<mlx_array*>(const_cast<array*>(&*layer.k_norm_w)),
+                reinterpret_cast<mlx_array*>(&*kv_keys[i]),
+                reinterpret_cast<mlx_array*>(&*kv_values[i]),
+                reinterpret_cast<mlx_array*>(&positions_arr),
+                cache_idx_in,
+                plan->norm_eps,
+                rope_dims,
+                plan->rope_theta,
+                1.0f,
+                /*precise_f32=*/false,
+                &out_q,
+                &out_kc,
+                &out_vc) &&
+            out_q && out_kc && out_vc) {
+          std::unique_ptr<array> q_ptr(reinterpret_cast<array*>(out_q));
+          std::unique_ptr<array> kc_ptr(reinterpret_cast<array*>(out_kc));
+          std::unique_ptr<array> vc_ptr(reinterpret_cast<array*>(out_vc));
+          queries = std::move(*q_ptr);
+          kv_keys[i] = std::move(*kc_ptr);
+          kv_values[i] = std::move(*vc_ptr);
+          used_fused_qk = true;
+          stored = true;
+        } else {
+          if (out_q) delete reinterpret_cast<array*>(out_q);
+          if (out_kc) delete reinterpret_cast<array*>(out_kc);
+          if (out_vc) delete reinterpret_cast<array*>(out_vc);
+        }
+      }
+      if (!used_fused_qk) {
+        mlx_array* out_q = nullptr;
+        mlx_array* out_k = nullptr;
+        if (mlx_qk_norm_rope_cuda(
+                reinterpret_cast<mlx_array*>(&queries),
+                reinterpret_cast<mlx_array*>(&keys),
+                reinterpret_cast<mlx_array*>(const_cast<array*>(&*layer.q_norm_w)),
+                reinterpret_cast<mlx_array*>(const_cast<array*>(&*layer.k_norm_w)),
+                reinterpret_cast<mlx_array*>(const_cast<array*>(&rope_offsets_i32)),
+                plan->norm_eps,
+                plan->rope_theta,
+                1.0f,
+                rope_dims,
+                &out_q,
+                &out_k) &&
+            out_q && out_k) {
+          std::unique_ptr<array> q_ptr(reinterpret_cast<array*>(out_q));
+          std::unique_ptr<array> k_ptr(reinterpret_cast<array*>(out_k));
+          queries = std::move(*q_ptr);
+          keys = std::move(*k_ptr);
+          used_fused_qk = true;
+        } else {
+          if (out_q) delete reinterpret_cast<array*>(out_q);
+          if (out_k) delete reinterpret_cast<array*>(out_k);
+        }
+      }
+    }
+#endif
+    if (!used_fused_qk && layer.q_norm_w.has_value() && layer.k_norm_w.has_value() &&
         (plan->head_dim % 128) == 0) {
       mlx_array* out_q = nullptr;
       mlx_array* out_k = nullptr;
@@ -1449,86 +1805,38 @@ array run_fused_qwen3_layers(
           keys, rope_dims, false, std::optional<float>(plan->rope_theta),
           1.0f, rope_offsets_i32, std::nullopt, {});
     }
-    values = transpose(values, {0, 2, 1, 3});
 
-    // KV cache update (in-place kv_store_rows when buffer is freshly allocated
-    // or caller guaranteed exclusive ownership).
-    bool can_store_inplace = false;
-    if (!kv_keys[i].has_value() || !kv_values[i].has_value()) {
-      const int64_t chunk = kv_alloc_chunk;
-      const int64_t req_rows = std::max<int64_t>(
-          new_idx, std::max<int64_t>(min_kv_capacity, chunk));
-      const int64_t cap64 = ((req_rows + chunk - 1) / chunk) * chunk;
-      if (cap64 > std::numeric_limits<int>::max()) {
-        throw std::overflow_error("KV cache capacity overflow");
-      }
-      const int initial_capacity = static_cast<int>(cap64);
-      auto buffer_shape =
-          Shape{batch, plan->num_kv_heads, initial_capacity, plan->head_dim};
-      kv_keys[i] = zeros(buffer_shape, keys.dtype());
-      kv_values[i] = zeros(buffer_shape, values.dtype());
-      can_store_inplace = true;
-    } else {
-      const int current_capacity = static_cast<int>(
-          std::min(kv_keys[i]->shape(2), kv_values[i]->shape(2)));
-      const int64_t req_rows = std::max<int64_t>(new_idx, min_kv_capacity);
-      if (req_rows > current_capacity) {
-        const int64_t chunk = kv_alloc_chunk;
-        const int64_t cap64 = ((req_rows + chunk - 1) / chunk) * chunk;
-        if (cap64 > std::numeric_limits<int>::max()) {
-          throw std::overflow_error("KV cache capacity overflow");
-        }
-        const int new_capacity = static_cast<int>(cap64);
-        auto new_shape =
-            Shape{batch, plan->num_kv_heads, new_capacity, plan->head_dim};
-        auto new_k = zeros(new_shape, kv_keys[i]->dtype());
-        auto new_v = zeros(new_shape, kv_values[i]->dtype());
-        const int keep_rows = std::min(cache_idx_in, current_capacity);
-        if (keep_rows > 0) {
-          auto keep_end =
-              Shape{batch, plan->num_kv_heads, keep_rows, plan->head_dim};
-          auto old_k = slice(*kv_keys[i], {0, 0, 0, 0}, keep_end);
-          auto old_v = slice(*kv_values[i], {0, 0, 0, 0}, keep_end);
-          new_k = slice_update(new_k, old_k, {0, 0, 0, 0}, keep_end);
-          new_v = slice_update(new_v, old_v, {0, 0, 0, 0}, keep_end);
-        }
-        kv_keys[i] = std::move(new_k);
-        kv_values[i] = std::move(new_v);
-        can_store_inplace = true;
-      } else {
-        can_store_inplace = kv_buffers_exclusive;
-      }
-    }
-
-    bool stored = false;
-    if (can_store_inplace) {
-      mlx_array* dst_ptrs[2] = {
-          reinterpret_cast<mlx_array*>(&*kv_keys[i]),
-          reinterpret_cast<mlx_array*>(&*kv_values[i])};
-      mlx_array* src_ptrs[2] = {
-          reinterpret_cast<mlx_array*>(&keys),
-          reinterpret_cast<mlx_array*>(&values)};
-      int32_t offsets[2] = {cache_idx_in, cache_idx_in};
-      mlx_array* out_ptrs[2] = {nullptr, nullptr};
-      if (mlx_kv_store_rows(2, dst_ptrs, src_ptrs, offsets, out_ptrs) &&
-          out_ptrs[0] && out_ptrs[1]) {
-        std::unique_ptr<array> k_out(reinterpret_cast<array*>(out_ptrs[0]));
-        std::unique_ptr<array> v_out(reinterpret_cast<array*>(out_ptrs[1]));
-        kv_keys[i] = std::move(*k_out);
-        kv_values[i] = std::move(*v_out);
-        stored = true;
-      } else {
-        if (out_ptrs[0]) delete reinterpret_cast<array*>(out_ptrs[0]);
-        if (out_ptrs[1]) delete reinterpret_cast<array*>(out_ptrs[1]);
-      }
-    }
     if (!stored) {
-      kv_keys[i] = slice_update(
-          *kv_keys[i], keys, Shape{0, 0, cache_idx_in, 0},
-          Shape{batch, plan->num_kv_heads, new_idx, plan->head_dim});
-      kv_values[i] = slice_update(
-          *kv_values[i], values, Shape{0, 0, cache_idx_in, 0},
-          Shape{batch, plan->num_kv_heads, new_idx, plan->head_dim});
+      values = transpose(values, {0, 2, 1, 3});
+      if (can_store_inplace) {
+        mlx_array* dst_ptrs[2] = {
+            reinterpret_cast<mlx_array*>(&*kv_keys[i]),
+            reinterpret_cast<mlx_array*>(&*kv_values[i])};
+        mlx_array* src_ptrs[2] = {
+            reinterpret_cast<mlx_array*>(&keys),
+            reinterpret_cast<mlx_array*>(&values)};
+        int32_t offsets[2] = {cache_idx_in, cache_idx_in};
+        mlx_array* out_ptrs[2] = {nullptr, nullptr};
+        if (mlx_kv_store_rows(2, dst_ptrs, src_ptrs, offsets, out_ptrs) &&
+            out_ptrs[0] && out_ptrs[1]) {
+          std::unique_ptr<array> k_out(reinterpret_cast<array*>(out_ptrs[0]));
+          std::unique_ptr<array> v_out(reinterpret_cast<array*>(out_ptrs[1]));
+          kv_keys[i] = std::move(*k_out);
+          kv_values[i] = std::move(*v_out);
+          stored = true;
+        } else {
+          if (out_ptrs[0]) delete reinterpret_cast<array*>(out_ptrs[0]);
+          if (out_ptrs[1]) delete reinterpret_cast<array*>(out_ptrs[1]);
+        }
+      }
+      if (!stored) {
+        kv_keys[i] = slice_update(
+            *kv_keys[i], keys, Shape{0, 0, cache_idx_in, 0},
+            Shape{batch, plan->num_kv_heads, new_idx, plan->head_dim});
+        kv_values[i] = slice_update(
+            *kv_values[i], values, Shape{0, 0, cache_idx_in, 0},
+            Shape{batch, plan->num_kv_heads, new_idx, plan->head_dim});
+      }
     }
 
     auto keys_valid = slice(
@@ -1539,6 +1847,8 @@ array run_fused_qwen3_layers(
         {batch, plan->num_kv_heads, new_idx, plan->head_dim});
 
     // SDPA + output projection.
+    // Keep MLX's exact FP32 P*V vector SDPA (zero-copy transpose at seq_len=1)
+    // to preserve bit-exact softmax/attention precision across ASR & TTS.
     auto attn_out = fast::scaled_dot_product_attention(
         queries, keys_valid, values_valid, attn_scale, -1, sdpa_mask_mode,
         sdpa_mask, std::nullopt, false, {});
@@ -1553,7 +1863,7 @@ array run_fused_qwen3_layers(
         hidden, attn_out, layer.post_attn_norm_w, plan->eps_scalar,
         plan->norm_eps);
 
-    // Stacked gate_up + fused Metal SwiGLU (zero Split, zero Broadcast) + w_down.
+    // Stacked gate_up + fused SwiGLU + w_down.
     array activated = mlp_in;
     if (layer.gate_up_stacked && layer.w_gate_up.has_value()) {
       auto gate_up = run_fused_linear(
@@ -1567,7 +1877,15 @@ array run_fused_qwen3_layers(
       auto up = run_fused_linear(
           mlp_in, *layer.w_up, plan->quant_group_size, plan->quant_bits,
           plan->quant_mode);
+#ifdef MLX_NODE_CUDA_ENABLED
+      if (auto out = mlx_node_internal::fused_gate_binary_cuda(gate, up, true)) {
+        activated = std::move(*out);
+      } else {
+        activated = qwen35_common::swiglu(gate, up);
+      }
+#else
       activated = qwen35_common::swiglu(gate, up);
+#endif
     }
     auto mlp_out = run_fused_linear(
         activated, layer.w_down, plan->quant_group_size, plan->quant_bits,
@@ -1720,6 +2038,21 @@ bool mlx_qwen3_fused_decode_step(
       }
       auto gathered_weight = take(emb_w, input_ids, 0);
       auto gathered_scales = take(*plan->embedding_scales, input_ids, 0);
+      const bool is_sym_q8_g32 =
+          !plan->embedding_biases.has_value() &&
+          plan->quant_mode == "affine" && plan->quant_bits == 8 &&
+          plan->quant_group_size == 32;
+      if (is_sym_q8_g32) {
+        auto s_f32 = astype(gathered_scales, mlx::core::float32);
+        auto b_f32 = s_f32 * array(-128.0f, mlx::core::float32);
+        auto emb = dequantize(
+            gathered_weight, s_f32, std::optional<array>(b_f32),
+            std::optional<int>(32), std::optional<int>(8), "affine");
+        if (emb.dtype() != plan->final_norm_w.dtype()) {
+          emb = astype(emb, plan->final_norm_w.dtype());
+        }
+        return emb;
+      }
       std::optional<array> gathered_biases = plan->embedding_biases.has_value()
           ? std::optional<array>(take(*plan->embedding_biases, input_ids, 0))
           : std::nullopt;

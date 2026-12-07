@@ -13,6 +13,43 @@ fused_add_rmsnorm_cuda(
     const mlx::core::array& res,
     const mlx::core::array& w,
     const mlx::core::array& eps);
+std::optional<mlx::core::array> snake_beta_cuda(
+    const mlx::core::array& x,
+    const mlx::core::array& alpha,
+    const mlx::core::array& inv_beta);
+std::optional<mlx::core::array> bias_snake_beta_cuda(
+    const mlx::core::array& x,
+    const mlx::core::array& bias,
+    const mlx::core::array& alpha,
+    const mlx::core::array& inv_beta);
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+add_bias_residual_snake_beta_cuda(
+    const mlx::core::array& x,
+    const mlx::core::array* bias_opt,
+    const mlx::core::array& residual,
+    const mlx::core::array& alpha,
+    const mlx::core::array& inv_beta);
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+fused_add_bias_layernorm_cuda(
+    const mlx::core::array& x,
+    const mlx::core::array* bias_opt,
+    const mlx::core::array& res,
+    const mlx::core::array& w,
+    const mlx::core::array* ln_bias_opt,
+    float eps_f32,
+    int rows,
+    int axis);
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+causal_transpose_overlap_add_cuda(
+    const mlx::core::array& y,
+    const mlx::core::array* tail_opt,
+    const mlx::core::array* bias_opt);
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+causal_im2col_cuda(
+    const mlx::core::array& input,
+    const mlx::core::array* history_opt,
+    int32_t kernel,
+    int32_t dilation);
 #endif
 #ifdef MLX_NODE_METAL_ENABLED
 std::optional<std::pair<mlx::core::array, mlx::core::array>>
@@ -210,8 +247,15 @@ mlx_array* mlx_swiglu_from_stacked(mlx_array* gate_up_handle) {
     Shape start_u(gate_up.ndim(), 0);
     start_u.back() = static_cast<ShapeElem>(inter);
     Shape end_u = gate_up.shape();
-    auto output = qwen35_common::swiglu(
-        slice(gate_up, start_g, end_g), slice(gate_up, start_u, end_u));
+    auto slice_g = slice(gate_up, start_g, end_g);
+    auto slice_u = slice(gate_up, start_u, end_u);
+#ifdef MLX_NODE_CUDA_ENABLED
+    if (auto output = mlx_node_internal::fused_gate_binary_cuda(
+            slice_g, slice_u, true)) {
+      return reinterpret_cast<mlx_array*>(new array(std::move(*output)));
+    }
+#endif
+    auto output = qwen35_common::swiglu(slice_g, slice_u);
     return reinterpret_cast<mlx_array*>(new array(std::move(output)));
   } catch (const std::exception& e) {
     std::cerr << "mlx_swiglu_from_stacked error: " << e.what() << std::endl;
@@ -755,6 +799,11 @@ mlx_array* mlx_snake_beta(mlx_array* x_handle,
     if (x.size() == 0) {
       return reinterpret_cast<mlx_array*>(new array(x));
     }
+#ifdef MLX_NODE_CUDA_ENABLED
+    if (auto out = mlx_node_internal::snake_beta_cuda(x, alpha, inv_beta)) {
+      return reinterpret_cast<mlx_array*>(new array(std::move(*out)));
+    }
+#endif
 #ifdef MLX_NODE_METAL_ENABLED
     if (auto out = mlx_node_internal::snake_beta_metal(x, alpha, inv_beta)) {
       return reinterpret_cast<mlx_array*>(new array(std::move(*out)));
@@ -796,6 +845,11 @@ mlx_array* mlx_bias_snake_beta(mlx_array* x_handle,
       return reinterpret_cast<mlx_array*>(
           new array(out_dt == x.dtype() ? x : astype(x, out_dt)));
     }
+#ifdef MLX_NODE_CUDA_ENABLED
+    if (auto out = mlx_node_internal::bias_snake_beta_cuda(x, bias, alpha, inv_beta)) {
+      return reinterpret_cast<mlx_array*>(new array(std::move(*out)));
+    }
+#endif
 #ifdef MLX_NODE_METAL_ENABLED
     if (auto out = mlx_node_internal::bias_snake_beta_metal(x, bias, alpha, inv_beta)) {
       return reinterpret_cast<mlx_array*>(new array(std::move(*out)));
@@ -852,6 +906,14 @@ bool mlx_add_bias_residual_snake_beta(mlx_array* x_handle,
       *out_y = reinterpret_cast<mlx_array*>(new array(empty));
       return true;
     }
+#ifdef MLX_NODE_CUDA_ENABLED
+    if (auto outs = mlx_node_internal::add_bias_residual_snake_beta_cuda(
+            x, bias, residual, alpha, inv_beta)) {
+      *out_h = reinterpret_cast<mlx_array*>(new array(std::move(outs->first)));
+      *out_y = reinterpret_cast<mlx_array*>(new array(std::move(outs->second)));
+      return true;
+    }
+#endif
 #ifdef MLX_NODE_METAL_ENABLED
     if (auto outs = mlx_node_internal::add_bias_residual_snake_beta_metal(
             x, bias, residual, alpha, inv_beta)) {
@@ -904,7 +966,8 @@ bool mlx_fused_add_bias_layernorm(mlx_array* x_handle,
     const auto& res = *reinterpret_cast<array*>(res_handle);
     const auto& w = *reinterpret_cast<array*>(w_handle);
     const auto* ln_bias = ln_bias_handle ? reinterpret_cast<const array*>(ln_bias_handle) : nullptr;
-    if (x.ndim() < 1 || res.shape() != x.shape() || w.size() != static_cast<size_t>(x.shape(-1)) ||
+    if (x.ndim() < 1 || res.shape() != x.shape() ||
+        w.ndim() != 1 || w.shape(0) != x.shape(-1) ||
         !std::isfinite(eps_f32) || eps_f32 < 0.0f) {
       return false;
     }
@@ -924,11 +987,11 @@ bool mlx_fused_add_bias_layernorm(mlx_array* x_handle,
     if (axis64 < 1 || axis64 > 4096) {
       return false;
     }
-    if (bias && (bias->size() != static_cast<size_t>(axis64) ||
+    if (bias && (bias->ndim() != 1 || bias->shape(0) != axis64 ||
                  !bias->flags().row_contiguous || bias->dtype() != dt)) {
       return false;
     }
-    if (ln_bias && (ln_bias->size() != static_cast<size_t>(axis64) ||
+    if (ln_bias && (ln_bias->ndim() != 1 || ln_bias->shape(0) != axis64 ||
                     !ln_bias->flags().row_contiguous || ln_bias->dtype() != dt)) {
       return false;
     }
@@ -937,7 +1000,7 @@ bool mlx_fused_add_bias_layernorm(mlx_array* x_handle,
       return false;
     }
     const size_t rows64 = total / static_cast<size_t>(axis64);
-    if (rows64 < 1 || rows64 > 65535) {
+    if (rows64 < 1 || rows64 > static_cast<size_t>(INT32_MAX)) {
       return false;
     }
     const int axis = static_cast<int>(axis64);
@@ -946,6 +1009,14 @@ bool mlx_fused_add_bias_layernorm(mlx_array* x_handle,
     (void)rows;
     (void)bias;
     (void)ln_bias;
+#ifdef MLX_NODE_CUDA_ENABLED
+    if (auto outs = mlx_node_internal::fused_add_bias_layernorm_cuda(
+            x, bias, res, w, ln_bias, eps_f32, rows, axis)) {
+      *out_h = reinterpret_cast<mlx_array*>(new array(std::move(outs->first)));
+      *out_normed = reinterpret_cast<mlx_array*>(new array(std::move(outs->second)));
+      return true;
+    }
+#endif
 #ifdef MLX_NODE_METAL_ENABLED
     if (auto outs = mlx_node_internal::fused_add_bias_layernorm_metal(
             x, bias, res, w, ln_bias, eps_f32, rows, axis)) {
@@ -978,9 +1049,20 @@ bool mlx_causal_transpose_overlap_add(mlx_array* y_handle,
     const auto& y = *reinterpret_cast<array*>(y_handle);
     const auto* tail = tail_handle ? reinterpret_cast<const array*>(tail_handle) : nullptr;
     const auto* bias = bias_handle ? reinterpret_cast<const array*>(bias_handle) : nullptr;
+    if (bias != nullptr &&
+        (y.ndim() != 5 || bias->ndim() != 1 || bias->shape(0) != y.shape(4))) {
+      return false;
+    }
     (void)y;
     (void)tail;
     (void)bias;
+#ifdef MLX_NODE_CUDA_ENABLED
+    if (auto outs = mlx_node_internal::causal_transpose_overlap_add_cuda(y, tail, bias)) {
+      *out_emit = reinterpret_cast<mlx_array*>(new array(std::move(outs->first)));
+      *out_tail = reinterpret_cast<mlx_array*>(new array(std::move(outs->second)));
+      return true;
+    }
+#endif
 #ifdef MLX_NODE_METAL_ENABLED
     if (auto outs = mlx_node_internal::causal_transpose_overlap_add_metal(y, tail, bias)) {
       *out_emit = reinterpret_cast<mlx_array*>(new array(std::move(outs->first)));
@@ -1016,6 +1098,13 @@ bool mlx_causal_im2col(mlx_array* input_handle,
     (void)history;
     (void)kernel;
     (void)dilation;
+#ifdef MLX_NODE_CUDA_ENABLED
+    if (auto outs = mlx_node_internal::causal_im2col_cuda(input, history, kernel, dilation)) {
+      *out_columns = reinterpret_cast<mlx_array*>(new array(std::move(outs->first)));
+      *out_next_history = reinterpret_cast<mlx_array*>(new array(std::move(outs->second)));
+      return true;
+    }
+#endif
 #ifdef MLX_NODE_METAL_ENABLED
     if (auto outs = mlx_node_internal::causal_im2col_metal(input, history, kernel, dilation)) {
       *out_columns = reinterpret_cast<mlx_array*>(new array(std::move(outs->first)));

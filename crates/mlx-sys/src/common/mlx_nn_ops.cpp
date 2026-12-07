@@ -5,6 +5,21 @@
 #include <limits>
 #include <mutex>
 
+#ifdef MLX_NODE_CUDA_ENABLED
+namespace mlx_node_internal {
+std::optional<mlx::core::array> sample_logits_cuda(
+    const mlx::core::array& logits,
+    const mlx::core::array& key,
+    const mlx::core::array* history_opt,
+    int32_t eos_id,
+    int32_t valid_vocab,
+    float temperature,
+    int32_t top_k,
+    float top_p,
+    float rep_penalty);
+}  // namespace mlx_node_internal
+#endif
+
 namespace {
 mlx::core::array sample_probabilities_with_uniforms(
     const mlx::core::array& p, const mlx::core::array& uniforms) {
@@ -222,6 +237,16 @@ mlx_array* mlx_array_sample_logits(mlx_array* handle, float temperature,
     const int width = logits.shape(1);
     const auto dtype = logits.dtype();
     const auto key = explicit_key(seed);
+#ifdef MLX_NODE_CUDA_ENABLED
+    if (width <= kFusedSampleMaxWidth && temperature > 1e-6f &&
+        (dtype == float32 || dtype == bfloat16 || dtype == float16) &&
+        default_device().type == Device::gpu) {
+      if (auto out = mlx_node_internal::sample_logits_cuda(
+              logits, key, nullptr, -1, 0, temperature, top_k, 1.0f, 1.0f)) {
+        return reinterpret_cast<mlx_array*>(new array(std::move(*out)));
+      }
+    }
+#endif
     if (width <= kFusedSampleMaxWidth &&
         (dtype == float32 || dtype == bfloat16 || dtype == float16) &&
         metal::is_available() && default_device().type == Device::gpu) {
@@ -276,6 +301,16 @@ mlx_array* mlx_array_sample_logits_with_key(mlx_array* handle,
     auto key = key_in.ndim() == 1 ? key_in : reshape(key_in, {2});
     const int width = logits.shape(1);
     const auto dtype = logits.dtype();
+#ifdef MLX_NODE_CUDA_ENABLED
+    if (width <= kFusedSampleMaxWidth &&
+        (dtype == float32 || dtype == bfloat16 || dtype == float16) &&
+        default_device().type == Device::gpu) {
+      if (auto out = mlx_node_internal::sample_logits_cuda(
+              logits, key, nullptr, -1, 0, temperature, top_k, top_p, 1.0f)) {
+        return reinterpret_cast<mlx_array*>(new array(std::move(*out)));
+      }
+    }
+#endif
     const bool use_top_p = (top_p > 0.0f && top_p < 1.0f);
     if (!use_top_p) {
       if (width <= kFusedSampleMaxWidth &&
@@ -361,6 +396,17 @@ mlx_array* mlx_array_sample_talker_logits(mlx_array* logits_handle,
     }
     const int width = logits.shape(1);
     const auto dtype = logits.dtype();
+#ifdef MLX_NODE_CUDA_ENABLED
+    if (width <= kFusedSampleMaxWidth &&
+        (dtype == float32 || dtype == bfloat16 || dtype == float16) &&
+        default_device().type == Device::gpu) {
+      if (auto out = mlx_node_internal::sample_logits_cuda(
+              logits, key, history_ptr, eos_id, valid_vocab, temperature, top_k,
+              top_p, rep_penalty)) {
+        return reinterpret_cast<mlx_array*>(new array(std::move(*out)));
+      }
+    }
+#endif
     if (width <= kFusedSampleMaxWidth &&
         (dtype == float32 || dtype == bfloat16 || dtype == float16) &&
         metal::is_available() && default_device().type == Device::gpu) {

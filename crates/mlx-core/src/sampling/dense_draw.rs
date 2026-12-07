@@ -834,4 +834,40 @@ mod tests {
             .unwrap();
         assert_eq!(tok, -1);
     }
+
+    #[test]
+    fn sample_talker_logits_near_tie_top_p_matches_unfused_on_cuda() {
+        if !crate::accelerator::cuda_ops_available() {
+            return;
+        }
+        // 3,700 logits at 0.0 and 396 logits at -2^-22 (~5.82e-11 prob gap < 1e-10
+        // cutoff tolerance in sample_talker_logits_unfused): at top_p = 0.9 all
+        // 4,096 candidates stay eligible and must match the unfused draw across seeds.
+        let mut vals = vec![0.0f32; 4096];
+        for v in &mut vals[3700..] {
+            *v = -(2.0f32.powi(-22));
+        }
+        let logits = MxArray::from_float32(&vals, &[1, 4096]).unwrap();
+        let filtered = crate::sampling::apply_top_p(&logits, 0.9).unwrap();
+        let probs = crate::nn::Activations::softmax(&filtered, Some(-1))
+            .unwrap()
+            .reshape(&[-1])
+            .unwrap();
+        for seed in 0u64..16 {
+            let key = explicit_key_array(seed).unwrap();
+            let got = sample_talker_logits(&logits, &key, None, -1, 0, 1.0, 0, 0.9, 1.0)
+                .unwrap()
+                .item_at_int32(0)
+                .unwrap();
+            let h = unsafe { mlx_sys::mlx_array_sample_probabilities(probs.handle.0, seed) };
+            let want = MxArray::from_handle(h, "ref_near_tie")
+                .unwrap()
+                .item_at_int32(0)
+                .unwrap();
+            assert_eq!(
+                got, want,
+                "near-tie top_p=0.9 draw diverged on seed={seed}: got={got} want={want}"
+            );
+        }
+    }
 }

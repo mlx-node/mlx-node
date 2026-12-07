@@ -272,10 +272,10 @@ impl LayerNorm {
         MxArray::from_handle(handle, "fast_layer_norm")
     }
 
-    /// Fused Metal `h = x + (bias ? bias : 0) + res` and `normed = self.forward(h)`
+    /// Fused Metal/CUDA `h = x + (bias ? bias : 0) + res` and `normed = self.forward(h)`
     /// in one dispatch, emitting both `h` and `normed`.
     ///
-    /// Returns `None` on contract miss or non-Metal backends so callers can fall
+    /// Returns `None` on contract miss or unsupported backends so callers can fall
     /// back cleanly to separate add + `self.forward(h)`.
     pub fn forward_bias_residual_add(
         &self,
@@ -283,7 +283,7 @@ impl LayerNorm {
         bias: Option<&MxArray>,
         res: &MxArray,
     ) -> Option<(MxArray, MxArray)> {
-        if !crate::accelerator::host_has_metal() {
+        if !crate::accelerator::host_has_metal() && !crate::accelerator::cuda_ops_available() {
             return None;
         }
         let mut h = std::ptr::null_mut();
@@ -836,7 +836,7 @@ mod tests {
 
     #[test]
     fn test_fused_add_bias_layernorm_matches_eager() {
-        if !unsafe { sys::mlx_metal_is_available() } {
+        if !crate::accelerator::host_has_metal() && !crate::accelerator::cuda_ops_available() {
             return;
         }
         let eps = 1e-5f64;
@@ -931,7 +931,7 @@ mod tests {
 
     #[test]
     fn test_fused_add_bias_layernorm_bf16_cancellation_bit_exact() {
-        if !unsafe { sys::mlx_metal_is_available() } {
+        if !crate::accelerator::host_has_metal() && !crate::accelerator::cuda_ops_available() {
             return;
         }
         // In BF16 (7-bit mantissa), 1.0 + 2^-8 rounds to 1.0 (tie-to-even), so
@@ -1021,7 +1021,7 @@ mod tests {
 
     #[test]
     fn test_fused_add_bias_layernorm_bf16_affine_cast_bit_exact() {
-        if !unsafe { sys::mlx_metal_is_available() } {
+        if !crate::accelerator::host_has_metal() && !crate::accelerator::cuda_ops_available() {
             return;
         }
         // Alternating residual ±0.0625 with x = 0, eps = 1e-5 gives
@@ -1090,11 +1090,48 @@ mod tests {
                 "with_bias={with_bias}: normed must match eager LayerNorm::forward bit-for-bit"
             );
         }
+
+        // Non-power-of-two weight: [1, -1, 0] with eps=1e-5, w=127.5, ln_bias=-156.0.
+        // Verifies fused LayerNorm matches the backend's eager `LayerNorm::forward`
+        // bit-for-bit on non-power-of-two affine weights (CUDA accumulates `w * norm_t
+        // + ln_bias` in FP32 -> 0.38671875; Metal rounds `w * norm_t` in BF16 -> 0.0).
+        let w3 = MxArray::from_float32(&[127.5_f32; 3], &[3])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let lnb3 = MxArray::from_float32(&[-156.0_f32; 3], &[3])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let ln3 = LayerNorm::from_weights(&w3, Some(&lnb3), Some(eps)).unwrap();
+        let x3 = MxArray::zeros(&[1, 3], Some(DType::BFloat16)).unwrap();
+        let res3 = MxArray::from_float32(&[1.0_f32, -1.0, 0.0], &[1, 3])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let (_, got3) = ln3
+            .forward_bias_residual_add(&x3, None, &res3)
+            .expect("fused add_bias_layernorm declined valid [1, 3] BF16 contract");
+        let want3 = ln3.forward(&res3).unwrap();
+        assert_eq!(
+            got3.to_float32_vec()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            want3
+                .to_float32_vec()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "non-power-of-two BF16 affine product rounding must match eager LayerNorm::forward bit-for-bit"
+        );
     }
 
     #[test]
     fn test_fused_add_bias_layernorm_contract_misses() {
-        if !unsafe { sys::mlx_metal_is_available() } {
+        if !crate::accelerator::host_has_metal() && !crate::accelerator::cuda_ops_available() {
             return;
         }
         let ln = LayerNorm::new(64, Some(1e-5)).unwrap();
@@ -1107,6 +1144,16 @@ mod tests {
         // Shape mismatch -> None
         let res_bad = MxArray::from_float32(&vec![0.1; 4 * 32], &[4, 32]).unwrap();
         assert!(ln.forward_bias_residual_add(&x, None, &res_bad).is_none());
+        // Non-1D broadcastable bias `[2, 1]` on `[2, 2]` must NOT be reinterpreted as `[2]`
+        let ln2 = LayerNorm::new(2, Some(1e-5)).unwrap();
+        let x2 = MxArray::zeros(&[2, 2], Some(DType::Float32)).unwrap();
+        let res2 = MxArray::zeros(&[2, 2], Some(DType::Float32)).unwrap();
+        let bias_col = MxArray::from_float32(&[1.0, 3.0], &[2, 1]).unwrap();
+        assert!(
+            ln2.forward_bias_residual_add(&x2, Some(&bias_col), &res2)
+                .is_none(),
+            "broadcast [2, 1] bias must decline fused channel-bias fast path"
+        );
         // Axis > 4096 -> None
         let ln_big = LayerNorm::new(4097, Some(1e-5)).unwrap();
         let x_big = MxArray::zeros(&[1, 4097], Some(DType::Float32)).unwrap();

@@ -938,10 +938,55 @@ mod tests {
                     };
                     assert!(
                         !ok_mixed && out_e2.is_null() && out_t2.is_null(),
-                        "{label}: mixed-dtype bias must decline Metal overlap-add kernel"
+                        "{label}: mixed-dtype bias must decline fast overlap-add kernel"
+                    );
+
+                    // Non-1D broadcastable bias guard: a `[2, 1]` bias has `size() == out_ch`
+                    // (2) when `out_ch == 2` and `F*S == 2`, so it broadcasts across the time
+                    // axis instead of channels and must decline the 1D-bias fast kernel.
+                    let bias_2d = MxArray::from_float32(&[1.0, 3.0], &[out_ch, 1])
+                        .unwrap()
+                        .astype(dtype)
+                        .unwrap();
+                    let mut out_e3 = std::ptr::null_mut();
+                    let mut out_t3 = std::ptr::null_mut();
+                    let ok_2d = unsafe {
+                        mlx_sys::mlx_causal_transpose_overlap_add(
+                            y.handle.0,
+                            tail.handle.0,
+                            bias_2d.handle.0,
+                            &mut out_e3,
+                            &mut out_t3,
+                        )
+                    };
+                    assert!(
+                        !ok_2d && out_e3.is_null() && out_t3.is_null(),
+                        "{label}: non-1D broadcast bias [2, 1] must decline fast overlap-add kernel"
                     );
                 }
             }
+
+            // 1b. End-to-end CausalTransposeConv1d::step check with non-1D broadcast bias [2, 1]
+            //     on [1, 2, 2] output: must fall back to portable broadcast (row 0 -> +1, row 1 -> +3).
+            let zero_w = MxArray::zeros(&[2, 4, 1], Some(dtype)).unwrap();
+            let broadcast_bias = MxArray::from_float32(&[1.0, 3.0], &[2, 1])
+                .unwrap()
+                .astype(dtype)
+                .unwrap();
+            let broadcast_layer =
+                CausalTransposeConv1d::new(zero_w, Some(broadcast_bias), stride).unwrap();
+            let mut broadcast_state = ConvState::default();
+            let zero_x = MxArray::zeros(&[1, 1, 1], Some(dtype)).unwrap();
+            let broadcast_out = broadcast_layer.step(&zero_x, &mut broadcast_state).unwrap();
+            assert_eq!(
+                broadcast_out
+                    .astype(DType::Float32)
+                    .unwrap()
+                    .to_float32_vec()
+                    .unwrap(),
+                vec![1.0, 1.0, 3.0, 3.0],
+                "{label}: [2, 1] broadcast bias must apply along time axis, not channels"
+            );
 
             // 2. End-to-end CausalTransposeConv1d::step check (K = 2 * S = 4, I = 1, O = 1)
             //    with taps [1.0, 1.0, half_ulp, half_ulp] and bias [-1.0].

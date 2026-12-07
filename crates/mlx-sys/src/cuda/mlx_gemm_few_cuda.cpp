@@ -44,8 +44,8 @@ void bf16_ensure_carveout(CUfunction fn, int carveout_pct);
 
 class AffineQ8Few : public UnaryPrimitive {
 public:
-  AffineQ8Few(Stream stream, bool symmetric)
-      : UnaryPrimitive(stream), symmetric_(symmetric) {}
+  AffineQ8Few(Stream stream, bool symmetric, int group_size = 32)
+      : UnaryPrimitive(stream), symmetric_(symmetric), group_size_(group_size) {}
 
   void eval_cpu(const std::vector<array>&, array&) override {
     throw std::runtime_error("AffineQ8Few requires CUDA");
@@ -75,8 +75,17 @@ public:
     const int K = x.shape(-1);
     const int M = (K > 0) ? static_cast<int>(x.size() / K) : 0;
     const int N = w.shape(0);
-    if (M < 1 || M > 32 || N <= 0 || K < 32 || K % 32 != 0) {
-      throw std::invalid_argument("AffineQ8Few: unsupported replay shape");
+    const bool is_g64 = (group_size_ == 64);
+    if (is_g64) {
+      if (M < 1 || M > 8 || N <= 0 || K < 64 || K % 64 != 0) {
+        throw std::invalid_argument("AffineQ8Few: unsupported g64 replay shape");
+      }
+    } else if (group_size_ == 32) {
+      if (M < 1 || M > 32 || N <= 0 || K < 32 || K % 32 != 0) {
+        throw std::invalid_argument("AffineQ8Few: unsupported replay shape");
+      }
+    } else {
+      throw std::invalid_argument("AffineQ8Few: unsupported group_size");
     }
 
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
@@ -115,10 +124,10 @@ public:
     const bool has_mma = encoder.device().compute_capability_major() >= 8;
 
     // Dispatch Tensor Core MMA (cp.async.cg + group stagger) across M in 5..=16 when
-    // K >= 256 and N >= 256 (plus M >= 9 for all N on sm_80+); M in 1..=4 uses zero-SMEM
-    // 1-warp-per-row streaming uint4 so M=1..=4 share identical FP32 FMA accumulation order.
+    // K >= 256 and N >= 256 (plus M >= 9 for all N on sm_80+) for group_size=32;
+    // M in 1..=4 (and all group_size=64 shapes) uses uint4 streaming FP32 FMA.
     const bool use_mma =
-        !exact_m16 && has_mma && ((M >= 5 && K >= 256 && N >= 256) || M >= 9);
+        !is_g64 && !exact_m16 && has_mma && ((M >= 5 && K >= 256 && N >= 256) || M >= 9);
 
     if (!use_mma) {
       // M in 1..=2 (and M=3..4 pre-Ampere / narrow-N fallback) at N >= 128, K >= 512:
@@ -155,10 +164,42 @@ public:
                  "mlx_node_affine_q8_u4_1warp<2,4,8,true>"},
             },
         };
+        static constexpr const char* kU4WarpEntriesG64[2][3][4] = {
+            {
+                {"mlx_node_affine_q8_g64_u4_1warp<0,1,4,false>",
+                 "mlx_node_affine_q8_g64_u4_1warp<0,2,4,false>",
+                 "mlx_node_affine_q8_g64_u4_1warp<0,3,8,false>",
+                 "mlx_node_affine_q8_g64_u4_1warp<0,4,8,false>"},
+                {"mlx_node_affine_q8_g64_u4_1warp<1,1,4,false>",
+                 "mlx_node_affine_q8_g64_u4_1warp<1,2,4,false>",
+                 "mlx_node_affine_q8_g64_u4_1warp<1,3,8,false>",
+                 "mlx_node_affine_q8_g64_u4_1warp<1,4,8,false>"},
+                {"mlx_node_affine_q8_g64_u4_1warp<2,1,4,false>",
+                 "mlx_node_affine_q8_g64_u4_1warp<2,2,4,false>",
+                 "mlx_node_affine_q8_g64_u4_1warp<2,3,8,false>",
+                 "mlx_node_affine_q8_g64_u4_1warp<2,4,8,false>"},
+            },
+            {
+                {"mlx_node_affine_q8_g64_u4_1warp<0,1,4,true>",
+                 "mlx_node_affine_q8_g64_u4_1warp<0,2,4,true>",
+                 "mlx_node_affine_q8_g64_u4_1warp<0,3,8,true>",
+                 "mlx_node_affine_q8_g64_u4_1warp<0,4,8,true>"},
+                {"mlx_node_affine_q8_g64_u4_1warp<1,1,4,true>",
+                 "mlx_node_affine_q8_g64_u4_1warp<1,2,4,true>",
+                 "mlx_node_affine_q8_g64_u4_1warp<1,3,8,true>",
+                 "mlx_node_affine_q8_g64_u4_1warp<1,4,8,true>"},
+                {"mlx_node_affine_q8_g64_u4_1warp<2,1,4,true>",
+                 "mlx_node_affine_q8_g64_u4_1warp<2,2,4,true>",
+                 "mlx_node_affine_q8_g64_u4_1warp<2,3,8,true>",
+                 "mlx_node_affine_q8_g64_u4_1warp<2,4,8,true>"},
+            },
+        };
         const int num_warps = (M <= 2) ? 4 : 8;
+        const char* entry = is_g64
+            ? kU4WarpEntriesG64[sym_idx][sb_dtype][M - 1]
+            : kU4WarpEntries[sym_idx][sb_dtype][M - 1];
         auto kernel = cu::jit_kernel(
-            encoder.device(), affine_q8_few_source,
-            kU4WarpEntries[sym_idx][sb_dtype][M - 1]);
+            encoder.device(), affine_q8_few_source, entry);
         bf16_ensure_carveout(kernel, 0);
         auto args = bind_and_build_args(out);
         encoder.add_kernel_node_raw(
@@ -167,7 +208,7 @@ public:
       }
 
       // Single-launch coalesced 512B/warp uint4 streaming FP32 FMA kernel for
-      // M in 1..=3, narrow N < 256, K < 256, or exact_m16=1.
+      // M in 1..=3, narrow N < 256, K < 256, g64 fallback, or exact_m16=1.
       static constexpr const char* kU4Entries[2][3][6][2] = {
           {
               {
@@ -222,13 +263,57 @@ public:
               },
           },
       };
+      static constexpr const char* kU4EntriesG64[2][3][4][2] = {
+          {
+              {
+                  {"mlx_node_affine_q8_g64_u4_1row<0,1,4,false>", "mlx_node_affine_q8_g64_u4_1row<0,1,8,false>"},
+                  {"mlx_node_affine_q8_g64_u4_1row<0,2,4,false>", "mlx_node_affine_q8_g64_u4_1row<0,2,8,false>"},
+                  {"mlx_node_affine_q8_g64_u4_1row<0,4,4,false>", "mlx_node_affine_q8_g64_u4_1row<0,4,8,false>"},
+                  {"mlx_node_affine_q8_g64_u4_1row<0,8,4,false>", "mlx_node_affine_q8_g64_u4_1row<0,8,8,false>"},
+              },
+              {
+                  {"mlx_node_affine_q8_g64_u4_1row<1,1,4,false>", "mlx_node_affine_q8_g64_u4_1row<1,1,8,false>"},
+                  {"mlx_node_affine_q8_g64_u4_1row<1,2,4,false>", "mlx_node_affine_q8_g64_u4_1row<1,2,8,false>"},
+                  {"mlx_node_affine_q8_g64_u4_1row<1,4,4,false>", "mlx_node_affine_q8_g64_u4_1row<1,4,8,false>"},
+                  {"mlx_node_affine_q8_g64_u4_1row<1,8,4,false>", "mlx_node_affine_q8_g64_u4_1row<1,8,8,false>"},
+              },
+              {
+                  {"mlx_node_affine_q8_g64_u4_1row<2,1,4,false>", "mlx_node_affine_q8_g64_u4_1row<2,1,8,false>"},
+                  {"mlx_node_affine_q8_g64_u4_1row<2,2,4,false>", "mlx_node_affine_q8_g64_u4_1row<2,2,8,false>"},
+                  {"mlx_node_affine_q8_g64_u4_1row<2,4,4,false>", "mlx_node_affine_q8_g64_u4_1row<2,4,8,false>"},
+                  {"mlx_node_affine_q8_g64_u4_1row<2,8,4,false>", "mlx_node_affine_q8_g64_u4_1row<2,8,8,false>"},
+              },
+          },
+          {
+              {
+                  {"mlx_node_affine_q8_g64_u4_1row<0,1,4,true>", "mlx_node_affine_q8_g64_u4_1row<0,1,8,true>"},
+                  {"mlx_node_affine_q8_g64_u4_1row<0,2,4,true>", "mlx_node_affine_q8_g64_u4_1row<0,2,8,true>"},
+                  {"mlx_node_affine_q8_g64_u4_1row<0,4,4,true>", "mlx_node_affine_q8_g64_u4_1row<0,4,8,true>"},
+                  {"mlx_node_affine_q8_g64_u4_1row<0,8,4,true>", "mlx_node_affine_q8_g64_u4_1row<0,8,8,true>"},
+              },
+              {
+                  {"mlx_node_affine_q8_g64_u4_1row<1,1,4,true>", "mlx_node_affine_q8_g64_u4_1row<1,1,8,true>"},
+                  {"mlx_node_affine_q8_g64_u4_1row<1,2,4,true>", "mlx_node_affine_q8_g64_u4_1row<1,2,8,true>"},
+                  {"mlx_node_affine_q8_g64_u4_1row<1,4,4,true>", "mlx_node_affine_q8_g64_u4_1row<1,4,8,true>"},
+                  {"mlx_node_affine_q8_g64_u4_1row<1,8,4,true>", "mlx_node_affine_q8_g64_u4_1row<1,8,8,true>"},
+              },
+              {
+                  {"mlx_node_affine_q8_g64_u4_1row<2,1,4,true>", "mlx_node_affine_q8_g64_u4_1row<2,1,8,true>"},
+                  {"mlx_node_affine_q8_g64_u4_1row<2,2,4,true>", "mlx_node_affine_q8_g64_u4_1row<2,2,8,true>"},
+                  {"mlx_node_affine_q8_g64_u4_1row<2,4,4,true>", "mlx_node_affine_q8_g64_u4_1row<2,4,8,true>"},
+                  {"mlx_node_affine_q8_g64_u4_1row<2,8,4,true>", "mlx_node_affine_q8_g64_u4_1row<2,8,8,true>"},
+              },
+          },
+      };
       const int m_bucket =
           (M == 1) ? 0 : (M == 2 ? 1 : (M <= 4 ? 2 : (M <= 8 ? 3 : (M <= 16 ? 4 : 5))));
       const bool use_8w = (M <= 4 && N <= 128);
       const int num_warps = use_8w ? 8 : 4;
+      const char* entry = is_g64
+          ? kU4EntriesG64[sym_idx][sb_dtype][m_bucket][use_8w ? 1 : 0]
+          : kU4Entries[sym_idx][sb_dtype][m_bucket][use_8w ? 1 : 0];
       auto kernel = cu::jit_kernel(
-          encoder.device(), affine_q8_few_source,
-          kU4Entries[sym_idx][sb_dtype][m_bucket][use_8w ? 1 : 0]);
+          encoder.device(), affine_q8_few_source, entry);
       auto args = bind_and_build_args(out);
       encoder.add_kernel_node_raw(
           kernel, dim3(N), dim3(32, num_warps), {}, 0, args.args());
@@ -336,7 +421,8 @@ public:
   DEFINE_NAME(AffineQ8Few)
   bool is_equivalent(const Primitive& other) const override {
     const auto* rhs = dynamic_cast<const AffineQ8Few*>(&other);
-    return rhs != nullptr && rhs->symmetric_ == symmetric_;
+    return rhs != nullptr && rhs->symmetric_ == symmetric_ &&
+           rhs->group_size_ == group_size_;
   }
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
     auto shape = inputs[0].shape();
@@ -346,6 +432,7 @@ public:
 
 private:
   bool symmetric_;
+  int group_size_;
 };
 
 class AffineQ8FewPair : public Primitive {
@@ -1142,6 +1229,63 @@ extern "C" mlx_array* mlx_affine_q8_few_cuda(
   return nullptr;
 }
 
+extern "C" mlx_array* mlx_affine_q8_g64_few_cuda(
+    mlx_array* x_handle, mlx_array* w_handle, mlx_array* scales_handle,
+    mlx_array* biases_handle) {
+  try {
+    using namespace mlx::core;
+    if (!x_handle || !w_handle || !scales_handle ||
+        default_device() != Device::gpu) {
+      return nullptr;
+    }
+    const bool symmetric = (biases_handle == nullptr);
+    std::vector<array> inputs;
+    inputs.reserve(symmetric ? 3 : 4);
+    inputs.push_back(*reinterpret_cast<array*>(x_handle));
+    inputs.push_back(*reinterpret_cast<array*>(w_handle));
+    inputs.push_back(*reinterpret_cast<array*>(scales_handle));
+    if (!symmetric) {
+      inputs.push_back(*reinterpret_cast<array*>(biases_handle));
+    }
+    const auto& x = inputs[0];
+    const auto& w = inputs[1];
+    const auto& scales = inputs[2];
+    if (x.dtype() != bfloat16 || x.ndim() < 2 || w.ndim() != 2) {
+      return nullptr;
+    }
+    const int K = x.shape(-1);
+    if (K < 64 || K % 64 != 0) {
+      return nullptr;
+    }
+    const int64_t rows = static_cast<int64_t>(x.size()) / K;
+    const int N = w.shape(0);
+    const int sb_dtype = gemm_few::sidecar_dtype_code(scales.dtype());
+    if (rows < 1 || rows > 8 || N <= 0 || w.dtype() != uint32 ||
+        w.shape(1) != K / 4 || sb_dtype < 0 ||
+        scales.ndim() != 2 || scales.shape(0) != N || scales.shape(1) != K / 64) {
+      return nullptr;
+    }
+    if (!symmetric) {
+      const auto& biases = inputs[3];
+      if (biases.ndim() != 2 || biases.dtype() != scales.dtype() ||
+          biases.shape(0) != N || biases.shape(1) != K / 64) {
+        return nullptr;
+      }
+    }
+    auto shape = x.shape();
+    shape.back() = N;
+    auto result = array(
+        std::move(shape), bfloat16,
+        std::make_shared<gemm_few::AffineQ8Few>(
+            default_stream(Device::gpu), symmetric, 64),
+        std::move(inputs));
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_affine_q8_g64_few_cuda error: " << e.what() << std::endl;
+  }
+  return nullptr;
+}
+
 extern "C" bool mlx_affine_q8_few_pair_cuda(
     mlx_array* x0, mlx_array* w0, mlx_array* s0, mlx_array* b0,
     mlx_array* x1, mlx_array* w1, mlx_array* s1, mlx_array* b1,
@@ -1333,6 +1477,16 @@ extern "C" bool mlx_bf16_gemm_few_pair_cuda(
 #else
 
 extern "C" mlx_array* mlx_affine_q8_few_cuda(
+    mlx_array* x_handle, mlx_array* w_handle, mlx_array* scales_handle,
+    mlx_array* biases_handle) {
+  (void)x_handle;
+  (void)w_handle;
+  (void)scales_handle;
+  (void)biases_handle;
+  return nullptr;
+}
+
+extern "C" mlx_array* mlx_affine_q8_g64_few_cuda(
     mlx_array* x_handle, mlx_array* w_handle, mlx_array* scales_handle,
     mlx_array* biases_handle) {
   (void)x_handle;

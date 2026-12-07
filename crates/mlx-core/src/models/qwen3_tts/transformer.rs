@@ -604,51 +604,40 @@ impl DecoderLayer {
         self.down.collect_derived(out);
     }
 
-    /// `rope(q_norm(q))`, `rope(k_norm(k))` in one Metal dispatch
-    /// (`mlx_qk_norm_rope`, bit-identical to the `rms_norm` -> transpose ->
-    /// `rope` chain) from `[B, T, H, D]` inputs (any strides) to `[B, H, T, D]`
-    /// outputs using a caller-hoisted `[B]` int32 `offsets` array. `None` on a
-    /// contract miss (non-Metal, traditional rope, no q/k norms, differing eps);
-    /// callers keep the four-op chain.
+    /// `rope(q_norm(q))`, `rope(k_norm(k))` in one fused GPU dispatch
+    /// (`mlx_qk_norm_rope` on Metal, `mlx_qk_norm_rope_cuda` on CUDA; bit-identical
+    /// to the `rms_norm` -> transpose -> `rope` chain) from `[B, T, H, D]` inputs
+    /// (any strides) to `[B, H, T, D]` outputs using a caller-hoisted `[B]` int32
+    /// `offsets` array. `None` on a contract miss (CPU, traditional rope, no q/k
+    /// norms, differing eps); callers keep the four-op chain.
     fn fused_qk_norm_rope_with_offsets(
         &self,
         q: &MxArray,
         k: &MxArray,
         offsets: &MxArray,
     ) -> Option<(MxArray, MxArray)> {
-        if !crate::accelerator::metal_ops_available() || self.rope.traditional {
+        if (!crate::accelerator::metal_ops_available() && !crate::accelerator::cuda_ops_available())
+            || self.rope.traditional
+        {
             return None;
         }
         let (q_norm, k_norm) = self.q_norm.as_ref().zip(self.k_norm.as_ref())?;
         if q_norm.eps_f32() != k_norm.eps_f32() {
             return None;
         }
-        let mut out_q = std::ptr::null_mut();
-        let mut out_k = std::ptr::null_mut();
-        // SAFETY: every handle is a live array for the call; the outputs are
-        // owned handles or stay null when the call reports false.
-        let ok = unsafe {
-            mlx_sys::mlx_qk_norm_rope(
-                q.as_raw_ptr(),
-                k.as_raw_ptr(),
-                q_norm.weight().as_raw_ptr(),
-                k_norm.weight().as_raw_ptr(),
-                offsets.as_raw_ptr(),
-                q_norm.eps_f32(),
-                self.rope.base,
-                self.rope.scale,
-                self.rope.dims,
-                &mut out_q,
-                &mut out_k,
-            )
-        };
-        if !ok {
-            return None;
-        }
-        Some((
-            MxArray::from_handle(out_q, "qk_norm_rope:q").ok()?,
-            MxArray::from_handle(out_k, "qk_norm_rope:k").ok()?,
-        ))
+        crate::kernels::attention::qk_norm_rope_offsets(
+            q,
+            k,
+            q_norm.weight(),
+            k_norm.weight(),
+            offsets,
+            q_norm.eps_f32(),
+            self.rope.base,
+            self.rope.scale,
+            self.rope.dims,
+        )
+        .ok()
+        .flatten()
     }
 
     fn fused_qk_norm_rope(
@@ -754,17 +743,21 @@ impl DecoderLayer {
             .kv
             .store_block(&KvBlock::Bf16 { keys: k, values: v })?;
         let offset = i64::from(state.kv.get_offset());
+        let key_start = self.attention_window.map_or(0, |window| {
+            (previous - window.saturating_sub(1) as i64).max(0)
+        });
+        let visible_prev = previous - key_start;
         let k = state
             .kv
             .keys_ref()
             .ok_or_else(|| Error::from_reason("TTS KV keys missing after store"))?
-            .slice_axis(2, 0, offset)?;
+            .slice_axis(2, key_start, offset)?;
         let v = state
             .kv
             .values_ref()
             .ok_or_else(|| Error::from_reason("TTS KV values missing after store"))?
-            .slice_axis(2, 0, offset)?;
-        let total = previous + n;
+            .slice_axis(2, key_start, offset)?;
+        let total = visible_prev + n;
         let scale = (c.head_dim as f64).powf(-0.5);
         let h = if let Some(window) = self.attention_window {
             if total <= window as i64 {
@@ -777,11 +770,11 @@ impl DecoderLayer {
                 }
             } else if let Some((mask_window, mask_prev, mask)) = shared_window_mask
                 && mask_window == window
-                && mask_prev == previous
+                && mask_prev == visible_prev
             {
                 scaled_dot_product_attention(&q, &k, &v, scale, Some(mask))?
             } else {
-                let mask = build_sliding_window_mask(n, previous, window, x.dtype()?)?;
+                let mask = build_sliding_window_mask(n, visible_prev, window, x.dtype()?)?;
                 scaled_dot_product_attention(&q, &k, &v, scale, Some(&mask))?
             }
         } else if n > 1 {
@@ -820,7 +813,16 @@ impl DecoderLayer {
         }
         state.position += n as usize;
         if let Some(window) = self.attention_window {
-            state.kv.retain_recent(window.saturating_sub(1))?;
+            // Retain only the active window immediately on single-frame steps
+            // (including `CodecDecoder::prepare_prefix`, which expects `compact()`
+            // to leave `window - 1` rows); on multi-frame streaming chunks,
+            // amortize the buffer reallocation + copy across 128 frames while
+            // slicing `k`/`v` to `[key_start..offset]` above.
+            const SLIDING_TRIM_SLACK: usize = 128;
+            if n == 1 || state.kv.get_offset() as usize >= window.saturating_add(SLIDING_TRIM_SLACK)
+            {
+                state.kv.retain_recent(window.saturating_sub(1))?;
+            }
         }
         Ok(Residual {
             stream: x,
@@ -1148,14 +1150,18 @@ impl Decoder {
         let shared_window_mask = if let (Some(first_layer), Some(first_state)) =
             (self.layers.first(), states.first())
             && let Some(window) = first_layer.attention_window
-            && first_state.kv.get_offset() as i64 + n > window as i64
         {
             let prev = first_state.kv.get_offset() as i64;
-            Some((
-                window,
-                prev,
-                build_sliding_window_mask(n, prev, window, self.dtype)?,
-            ))
+            let visible_prev = prev.min(window.saturating_sub(1) as i64);
+            if visible_prev + n > window as i64 {
+                Some((
+                    window,
+                    visible_prev,
+                    build_sliding_window_mask(n, visible_prev, window, self.dtype)?,
+                ))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -2076,6 +2082,116 @@ mod tests {
         assert!(
             max_diff < 1e-4,
             "sliding-window chunked vs full max_diff={max_diff}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sliding_window_multi_chunk_deferred_compaction_matches_full() -> Result<()> {
+        struct ResetTf32;
+        impl Drop for ResetTf32 {
+            fn drop(&mut self) {
+                crate::array::set_thread_tf32(None);
+            }
+        }
+        crate::array::set_thread_tf32(Some(false));
+        let _reset = ResetTf32;
+
+        let mut c = tiny_config(16);
+        c.hidden_size = 32;
+        c.intermediate_size = 32;
+        c.num_attention_heads = 2;
+        c.num_key_value_heads = 2;
+        c.sliding_window = Some(6);
+        let rand = |shape: &[i64], seed: f32| {
+            let n: i64 = shape.iter().product();
+            let v: Vec<f32> = (0..n)
+                .map(|i| ((i as f32 + seed) * 0.17).sin() * 0.2)
+                .collect();
+            MxArray::from_float32(&v, shape).unwrap()
+        };
+        let fl = |shape: &[i64], seed: f32| {
+            FastLinear::from_linear(Linear::from_weights(&rand(shape, seed), None).unwrap())
+                .unwrap()
+        };
+        let make_layer = || -> Result<DecoderLayer> {
+            Ok(DecoderLayer {
+                q: fl(&[32, 32], 1.0),
+                k: fl(&[32, 32], 2.0),
+                v: fl(&[32, 32], 3.0),
+                o: fl(&[32, 32], 4.0),
+                q_norm: None,
+                k_norm: None,
+                norm1: Norm::Rms(RMSNorm::new(32, Some(1e-6))?),
+                norm2: Norm::Rms(RMSNorm::new(32, Some(1e-6))?),
+                gate: Some(fl(&[32, 32], 5.0)),
+                up: fl(&[32, 32], 6.0),
+                down: fl(&[32, 32], 7.0),
+                qkv: None,
+                gate_up: None,
+                attn_scale: None,
+                mlp_scale: None,
+                config: c.clone(),
+                attention_window: Some(6),
+                rope: RoPE::new(16, Some(false), Some(1e6), None),
+            })
+        };
+        let windowed = Decoder {
+            layers: vec![make_layer()?],
+            num_layers: 1,
+            norm: Some(RMSNorm::new(32, Some(1e-6))?),
+            fused_plan: None,
+            dtype: DType::Float32,
+        };
+
+        // Total length 160 crosses window(6) + SLIDING_TRIM_SLACK(128) = 134,
+        // exercising both deferred slicing (offset > window, < 134) and compaction (>= 134).
+        let total_len = 160i64;
+        let full_seq = rand(&[1, total_len, 32], 29.0);
+        let full_out = windowed
+            .forward(&full_seq, &mut windowed.state())?
+            .to_float32_vec()?;
+
+        let mut chunked_state = windowed.state();
+        let mut parts = Vec::new();
+        let mut at = 0i64;
+        let mut saw_deferred = false;
+        let mut saw_compacted = false;
+        let pattern = [4i64, 8, 2, 6];
+        let mut idx = 0usize;
+        while at < total_len {
+            let chunk = pattern[idx % pattern.len()].min(total_len - at);
+            idx += 1;
+            let prev_off = chunked_state[0].kv.get_offset();
+            let out =
+                windowed.forward(&full_seq.slice_axis(1, at, at + chunk)?, &mut chunked_state)?;
+            parts.extend(out.to_float32_vec()?);
+            let cur_off = chunked_state[0].kv.get_offset();
+            if cur_off > 6 {
+                saw_deferred = true;
+            }
+            if prev_off > 6 && cur_off == 5 {
+                saw_compacted = true;
+            }
+            at += chunk;
+        }
+        assert!(
+            saw_deferred,
+            "multi-frame chunks should defer retain_recent"
+        );
+        assert!(
+            saw_compacted,
+            "multi-frame chunks must compact back to window-1 past window + slack"
+        );
+        assert_eq!(parts.len(), full_out.len());
+        let max_diff = parts
+            .iter()
+            .zip(&full_out)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "deferred-compaction multi-chunk vs full max_diff={max_diff}"
         );
         Ok(())
     }
