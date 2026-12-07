@@ -3500,6 +3500,7 @@ impl ColdCacheManager {
                 for dep in dep_seg_ids {
                     seg.tombstone_deps.insert(dep);
                 }
+                seg.record_tombstone(*key, deleted_at);
                 if new_cursor >= seg_target_bytes {
                     seg.seal();
                 }
@@ -3584,6 +3585,7 @@ impl ColdCacheManager {
                 max_last_access: created_ns.max(deleted_at),
                 live_keys: HashSet::new(),
                 tombstone_deps: dep_seg_ids,
+                tombstone_ts: HashMap::from([(*key, deleted_at)]),
             },
         );
         if !sealed {
@@ -7417,32 +7419,47 @@ fn reclaim_segment_cycle(
         }
     }
 
-    // Step 3: Collect dead keys whose on-disk data records exist inside the
-    // cycle (never touching keys currently live in `index.entries`), and
-    // publish a durable covering tombstone segment `S_cover` BEFORE unlinking
-    // any segment in the cycle.
+    // Step 3: Collect original tombstones from the cycle whose target keys
+    // still have on-disk data records inside the cycle and are NOT currently
+    // live outside the cycle (carrying forward tombstones even when a key's
+    // latest live reinsertion sits inside a cycle member that is itself being
+    // evicted). Preserve each tombstone's exact original causal timestamp so
+    // LRU read touches or unrelated later writes can never overshadow a newer
+    // external reinsertion.
     let cycle_set: HashSet<u64> = cycle_ids.iter().copied().collect();
-    let mut suppressed_keys: Vec<ColdCacheKey> = index
-        .segments
-        .data_segs_by_key
+    let mut cover_map: HashMap<ColdCacheKey, u128> = HashMap::new();
+    for &id in cycle_ids {
+        if let Some(seg) = index.segments.segments.get(&id) {
+            for (&key, &ts) in &seg.tombstone_ts {
+                let live_outside_cycle = index
+                    .entries
+                    .get(&key)
+                    .is_some_and(|e| e.segment.is_none_or(|loc| !cycle_set.contains(&loc.seg_id)));
+                let has_data_in_cycle = index
+                    .segments
+                    .data_segs_by_key
+                    .get(&key)
+                    .is_some_and(|segs| segs.iter().any(|sid| cycle_set.contains(sid)));
+                if !live_outside_cycle && has_data_in_cycle {
+                    cover_map
+                        .entry(key)
+                        .and_modify(|prev| {
+                            if ts > *prev {
+                                *prev = ts;
+                            }
+                        })
+                        .or_insert(ts);
+                }
+            }
+        }
+    }
+    let mut cover_tombstones: Vec<(ColdCacheKey, u128)> = cover_map.into_iter().collect();
+    cover_tombstones.sort_unstable_by_key(|(k, _)| k.0);
+    let max_cover_ts = cover_tombstones
         .iter()
-        .filter(|(key, segs)| {
-            !index.entries.contains_key(*key) && segs.iter().any(|sid| cycle_set.contains(sid))
-        })
-        .map(|(&key, _)| key)
-        .collect();
-    suppressed_keys.sort_unstable_by_key(|k| k.0);
-
-    let max_cycle_ts = cycle_ids
-        .iter()
-        .filter_map(|id| index.segments.segments.get(id))
-        .map(|seg| seg.max_last_access)
+        .map(|(_, ts)| *ts)
         .max()
         .unwrap_or(0);
-    // Preserve the cycle's causal ceiling instead of advancing to `now_tick()`
-    // so a covering tombstone can never overshadow a newer external reinsertion
-    // written after the cycle's deletions.
-    let cover_ts = max_cycle_ts;
 
     struct PublishedCover {
         id: u64,
@@ -7453,11 +7470,11 @@ fn reclaim_segment_cycle(
         holds_lock: bool,
     }
 
-    let published_cover: Option<PublishedCover> = if suppressed_keys.is_empty() {
+    let published_cover: Option<PublishedCover> = if cover_tombstones.is_empty() {
         None
     } else {
         let payload_slot_bytes =
-            (suppressed_keys.len() as u64).saturating_mul(segment::TOMBSTONE_SLOT_BYTES);
+            (cover_tombstones.len() as u64).saturating_mul(segment::TOMBSTONE_SLOT_BYTES);
         let cover_bytes = segment::SEGMENT_HEADER_BYTES.saturating_add(payload_slot_bytes);
         if reserve_headroom.is_some_and(|headroom| headroom < cover_bytes) {
             release_new_locks(index, &verified);
@@ -7466,9 +7483,9 @@ fn reclaim_segment_cycle(
             }
             return false;
         }
-        let mut tomb_bufs = Vec::with_capacity(suppressed_keys.len());
-        for &key in &suppressed_keys {
-            let Ok(buf) = segment::encode_tombstone_aligned(key, cover_ts) else {
+        let mut tomb_bufs = Vec::with_capacity(cover_tombstones.len());
+        for &(key, tomb_ts) in &cover_tombstones {
+            let Ok(buf) = segment::encode_tombstone_aligned(key, tomb_ts) else {
                 release_new_locks(index, &verified);
                 for &id in cycle_ids {
                     unclearable_segs.insert(id);
@@ -7504,15 +7521,17 @@ fn reclaim_segment_cycle(
 
     let register_cover = |index: &mut CacheIndex,
                           cover: PublishedCover,
-                          suppressed: &[ColdCacheKey],
-                          cover_ts: u128,
+                          suppressed: &[(ColdCacheKey, u128)],
+                          max_ts: u128,
                           update_total_bytes: bool| {
         if cover.holds_lock {
             aligned_io::unlock_segment(&cover.file);
         }
         let mut deps = HashSet::new();
-        for key in suppressed {
-            for dep in index.segments.tombstone_deps_for_key(key, cover.id) {
+        let mut tomb_ts_map = HashMap::with_capacity(suppressed.len());
+        for &(key, ts) in suppressed {
+            tomb_ts_map.insert(key, ts);
+            for dep in index.segments.tombstone_deps_for_key(&key, cover.id) {
                 deps.insert(dep);
             }
         }
@@ -7525,9 +7544,10 @@ fn reclaim_segment_cycle(
                 write_cursor: cover.bytes,
                 sealed: true,
                 holds_lock: false,
-                max_last_access: cover.created_ns.max(cover_ts),
+                max_last_access: cover.created_ns.max(max_ts),
                 live_keys: HashSet::new(),
                 tombstone_deps: deps,
+                tombstone_ts: tomb_ts_map,
             },
         );
         if update_total_bytes {
@@ -7569,7 +7589,13 @@ fn reclaim_segment_cycle(
                     }
                     drop(cover.file);
                 } else {
-                    register_cover(index, cover, &suppressed_keys, cover_ts, update_total_bytes);
+                    register_cover(
+                        index,
+                        cover,
+                        &cover_tombstones,
+                        max_cover_ts,
+                        update_total_bytes,
+                    );
                 }
             }
             return false;
@@ -7659,7 +7685,13 @@ fn reclaim_segment_cycle(
             }
             drop(cover.file);
         } else {
-            register_cover(index, cover, &suppressed_keys, cover_ts, update_total_bytes);
+            register_cover(
+                index,
+                cover,
+                &cover_tombstones,
+                max_cover_ts,
+                update_total_bytes,
+            );
         }
     }
 
@@ -8090,6 +8122,7 @@ fn persist_segment_batch(
                     max_last_access: created_ns,
                     live_keys: HashSet::new(),
                     tombstone_deps: HashSet::new(),
+                    tombstone_ts: HashMap::new(),
                 },
             );
             if !sealed {
@@ -10041,6 +10074,7 @@ fn rebuild_index(root: &RootDir) -> Result<CacheIndex, String> {
                 max_last_access: created_ns,
                 live_keys: HashSet::new(),
                 tombstone_deps: HashSet::new(),
+                tombstone_ts: HashMap::new(),
             },
         );
         for rec in records {
@@ -10069,12 +10103,13 @@ fn rebuild_index(root: &RootDir) -> Result<CacheIndex, String> {
                 .entry(rec.key)
                 .or_default()
                 .insert(seg_id);
-        } else if let Some(holder_segs) = seen_data_segs_by_key.get(&rec.key)
-            && let Some(tomb_seg) = index.segments.segments.get_mut(&seg_id)
-        {
-            for &dep_id in holder_segs {
-                if dep_id != seg_id {
-                    tomb_seg.tombstone_deps.insert(dep_id);
+        } else if let Some(tomb_seg) = index.segments.segments.get_mut(&seg_id) {
+            tomb_seg.record_tombstone(rec.key, ts);
+            if let Some(holder_segs) = seen_data_segs_by_key.get(&rec.key) {
+                for &dep_id in holder_segs {
+                    if dep_id != seg_id {
+                        tomb_seg.tombstone_deps.insert(dep_id);
+                    }
                 }
             }
         }

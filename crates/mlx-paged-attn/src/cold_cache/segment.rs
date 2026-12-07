@@ -117,9 +117,24 @@ pub(super) struct SegmentMeta {
     /// persisted in this segment. This segment must not be reclaimed until every
     /// ID in `tombstone_deps` is no longer present in `SegmentTable::segments`.
     pub tombstone_deps: HashSet<u64>,
+    /// Exact highest on-disk tombstone timestamp per key persisted in this
+    /// segment (never advanced by in-memory read `touch_segment` LRU updates).
+    /// Used when compacting a tombstone cycle so carried-forward tombstones
+    /// preserve each deletion's original causal timestamp.
+    pub tombstone_ts: HashMap<ColdCacheKey, u128>,
 }
 
 impl SegmentMeta {
+    pub(super) fn record_tombstone(&mut self, key: ColdCacheKey, ts: u128) {
+        self.tombstone_ts
+            .entry(key)
+            .and_modify(|prev| {
+                if ts > *prev {
+                    *prev = ts;
+                }
+            })
+            .or_insert(ts);
+    }
     pub(super) fn has_live_tombstone_deps(&self, segments: &BTreeMap<u64, SegmentMeta>) -> bool {
         self.tombstone_deps
             .iter()
