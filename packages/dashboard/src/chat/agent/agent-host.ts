@@ -2671,7 +2671,7 @@ export class AgentHost {
     session.mailRead = false;
     session.gateGrants = [];
     this.seedLedger(session, entries);
-    this.seedSubagentMailReadSync(session, entries);
+    this.seedSubagentHistorySync(session, entries);
     if (!session.mailRead) this.opts.gmail?.clearMailRead?.(session.gmailKey);
     this.writeGate(session);
     this.syncWebGuardFlag();
@@ -3312,28 +3312,37 @@ export class AgentHost {
     session.ledgerDirty = !saveLedgerFile(session.ledgerFile, session.ledger.members());
   }
 
+  private seedWebResults(session: HostSession, entries: readonly TranscriptEntry[]): void {
+    for (const entry of entries) {
+      if (entry.kind === 'tool' && entry.output !== undefined && isWebToolName(entry.name)) {
+        const result = parseWebResultText(entry.output);
+        if (result !== null) applyWebResult(result, { ledger: session.ledger });
+      }
+    }
+  }
+
   private seedLedger(session: HostSession, entries: readonly TranscriptEntry[] | undefined): void {
     if (entries === undefined) return;
     if (entriesReadMail(entries)) this.markMailRead(session);
     for (const entry of entries) {
       if (entry.kind === 'user') session.ledger.addUserText(entry.text);
-      else if (entry.kind === 'tool' && entry.output !== undefined && isWebToolName(entry.name)) {
-        const result = parseWebResultText(entry.output);
-        if (result !== null) applyWebResult(result, { ledger: session.ledger });
-      }
     }
+    this.seedWebResults(session, entries);
     this.saveLedger(session);
   }
 
   /**
-   * Work: restores `mailRead` on reload when Gmail was read only inside a subagent (bounded BFS over child
-   * `updates.jsonl` files, max {@link SUBAGENT_MAIL_SCAN_MAX} children and depth {@link SUBAGENT_MAIL_SCAN_DEPTH}).
+   * Work: restores `mailRead` and `mlx_web` address-ledger entries on reload from retained subagent `updates.jsonl`
+   * files (bounded BFS over child transcripts, max {@link SUBAGENT_MAIL_SCAN_MAX} children and depth
+   * {@link SUBAGENT_MAIL_SCAN_DEPTH}).
    */
-  private async seedSubagentMailRead(
+  private async seedSubagentHistory(
     session: HostSession,
     entries: readonly TranscriptEntry[] | undefined,
   ): Promise<void> {
-    if (this.mode !== 'work' || session.mailRead || entries === undefined || this.opts.sessionDir === undefined) return;
+    if (this.mode !== 'work' || entries === undefined || this.opts.sessionDir === undefined) return;
+    const before = session.ledger.size;
+    const epoch = session.ledgerEpoch;
     const seen = new Set<string>();
     const queue: Array<{ childId: string; depth: number }> = [];
     const enqueue = (list: readonly TranscriptEntry[], depth: number): void => {
@@ -3345,22 +3354,23 @@ export class AgentHost {
     };
     enqueue(entries, 1);
     for (let i = 0; i < queue.length; i += 1) {
-      if (session.mailRead || this.sessions.get(session.id) !== session) return;
+      if (this.sessions.get(session.id) !== session || session.ledgerEpoch !== epoch) return;
       const { childId, depth } = queue[i]!;
       const text = await readAgentUpdates(this.opts.sessionDir(childId));
-      if (text === '' || this.sessions.get(session.id) !== session) continue;
+      if (this.sessions.get(session.id) !== session || session.ledgerEpoch !== epoch) return;
+      if (text === '') continue;
       const childEntries = parseUpdates(text, { helper: true, sessionId: childId }).transcript;
-      if (entriesReadMail(childEntries)) {
-        this.markMailRead(session);
-        return;
-      }
+      if (!session.mailRead && entriesReadMail(childEntries)) this.markMailRead(session);
+      this.seedWebResults(session, childEntries);
       if (depth < SUBAGENT_MAIL_SCAN_DEPTH) enqueue(childEntries, depth + 1);
     }
+    if (session.ledger.size !== before || session.ledgerDirty) this.saveLedger(session);
   }
 
-  /** Synchronous sibling of {@link seedSubagentMailRead} for {@link rebuildLedger} after a rewind. */
-  private seedSubagentMailReadSync(session: HostSession, entries: readonly TranscriptEntry[] | undefined): void {
-    if (this.mode !== 'work' || session.mailRead || entries === undefined || this.opts.sessionDir === undefined) return;
+  /** Synchronous sibling of {@link seedSubagentHistory} for {@link rebuildLedger} after a rewind. */
+  private seedSubagentHistorySync(session: HostSession, entries: readonly TranscriptEntry[] | undefined): void {
+    if (this.mode !== 'work' || entries === undefined || this.opts.sessionDir === undefined) return;
+    const before = session.ledger.size;
     const seen = new Set<string>();
     const queue: Array<{ childId: string; depth: number }> = [];
     const enqueue = (list: readonly TranscriptEntry[], depth: number): void => {
@@ -3372,17 +3382,15 @@ export class AgentHost {
     };
     enqueue(entries, 1);
     for (let i = 0; i < queue.length; i += 1) {
-      if (session.mailRead) return;
       const { childId, depth } = queue[i]!;
       const text = readAgentUpdatesSync(this.opts.sessionDir(childId));
       if (text === '') continue;
       const childEntries = parseUpdates(text, { helper: true, sessionId: childId }).transcript;
-      if (entriesReadMail(childEntries)) {
-        this.markMailRead(session);
-        return;
-      }
+      if (!session.mailRead && entriesReadMail(childEntries)) this.markMailRead(session);
+      this.seedWebResults(session, childEntries);
       if (depth < SUBAGENT_MAIL_SCAN_DEPTH) enqueue(childEntries, depth + 1);
     }
+    if (session.ledger.size !== before || session.ledgerDirty) this.saveLedger(session);
   }
 
   private async sessionCwd(requested: string | undefined): Promise<string> {
@@ -3585,7 +3593,7 @@ export class AgentHost {
     const web = this.sessionWeb();
     session.web = web;
     if (!session.mailRead && load.entries !== undefined && entriesReadMail(load.entries)) session.mailRead = true;
-    await this.seedSubagentMailRead(session, load.entries);
+    await this.seedSubagentHistory(session, load.entries);
     const gmail = this.sessionGmail();
     session.gmail = gmail !== null;
     this.setGmailKey(session, gmail?.key ?? null);

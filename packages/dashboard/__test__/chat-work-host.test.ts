@@ -1616,6 +1616,272 @@ describe('Work web tools', () => {
     }
   });
 
+  it('rebuildLedger restores retained subagent mlx_web search and fetch URLs even when mailRead is true, and drops cut subagent URLs', async () => {
+    const config: ChatWebEnv = { searchProvider: 'exa', searchKey: KEY, fetchProvider: 'exa', fetchKey: KEY };
+    const retainedId = 'child-web-retained-1';
+    const cutId = 'child-web-cut-2';
+    const dirsRoot = mkdtempSync(join(tmpdir(), 'mlx-subagent-web-rewind-'));
+    const retainedDir = join(dirsRoot, retainedId);
+    const cutDir = join(dirsRoot, cutId);
+    mkdirSync(retainedDir, { recursive: true });
+    mkdirSync(cutDir, { recursive: true });
+
+    const webUpdates = (childId: string, prefix: string, searchUrl: string, pageLinkUrl: string): string =>
+      [
+        JSON.stringify({
+          method: 'session/update',
+          params: {
+            sessionId: childId,
+            update: {
+              sessionUpdate: 'tool_call',
+              toolCallId: `${prefix}_search`,
+              title: 'mlx_web__web_search',
+              rawInput: { query: 'docs' },
+              _meta: { 'x.ai/tool': { name: 'mlx_web__web_search', namespace: 'mcp' } },
+            },
+          },
+        }),
+        JSON.stringify({
+          method: 'session/update',
+          params: {
+            sessionId: childId,
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId: `${prefix}_search`,
+              status: 'completed',
+              rawOutput: {
+                type: 'MCP',
+                tool_name: 'web_search',
+                server_name: 'mlx_web',
+                output: {
+                  OkayOutput: `WEB_SEARCH provider=exa results=1\n[1] Doc\n${searchUrl}\n2026-12-01\nSnippet.`,
+                },
+              },
+            },
+          },
+        }),
+        JSON.stringify({
+          method: 'session/update',
+          params: {
+            sessionId: childId,
+            update: {
+              sessionUpdate: 'tool_call',
+              toolCallId: `${prefix}_fetch`,
+              title: 'mlx_web__web_fetch',
+              rawInput: { url: searchUrl },
+              _meta: { 'x.ai/tool': { name: 'mlx_web__web_fetch', namespace: 'mcp' } },
+            },
+          },
+        }),
+        JSON.stringify({
+          method: 'session/update',
+          params: {
+            sessionId: childId,
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId: `${prefix}_fetch`,
+              status: 'completed',
+              rawOutput: {
+                type: 'MCP',
+                tool_name: 'web_fetch',
+                server_name: 'mlx_web',
+                output: {
+                  OkayOutput: `WEB_PAGE provider=exa url=${searchUrl}\ntitle: Doc\n\nSee ${pageLinkUrl} for details.`,
+                },
+              },
+            },
+          },
+        }),
+      ].join('\n') + '\n';
+
+    writeFileSync(
+      join(retainedDir, 'updates.jsonl'),
+      webUpdates(retainedId, 'toolu_ret', 'https://retained.example/search-hit', 'https://retained.example/page-link'),
+    );
+    writeFileSync(
+      join(cutDir, 'updates.jsonl'),
+      webUpdates(cutId, 'toolu_cut', 'https://cut.example/search-hit', 'https://cut.example/page-link'),
+    );
+
+    const sessionDirs = new Map<string, string>([
+      [retainedId, retainedDir],
+      [cutId, cutDir],
+    ]);
+
+    // Parent already read mail so session.mailRead is true before the subagent scan runs.
+    const retainedEntries: TranscriptEntry[] = [
+      { kind: 'user', ts: 1, text: 'check https://parent.example/kept', promptIndex: 0 },
+      {
+        kind: 'tool',
+        ts: 2,
+        id: 'toolu_parent_mail',
+        name: 'mlx_gmail__gmail_search',
+        title: 'mlx_gmail__gmail_search',
+        status: 'completed',
+        output: 'GMAIL_SEARCH results=1\nquery: from:sam\n\n[1] thread=t1 id=m1\nsubject: Note',
+      },
+      { kind: 'subagent', ts: 3, childId: retainedId, type: 'research', description: 'Retained helper' },
+    ];
+    const fullEntries: TranscriptEntry[] = [
+      ...retainedEntries,
+      { kind: 'user', ts: 4, text: 'later https://parent.example/cut', promptIndex: 1 },
+      { kind: 'subagent', ts: 5, childId: cutId, type: 'research', description: 'Cut helper' },
+    ];
+
+    try {
+      await withWork(
+        'work-always',
+        async (fake) => {
+          const id = await session(fake);
+          const created = fake.sent().find((m) => m.method === 'session/new')!;
+          const servers = (created.params as Json).mcpServers as Array<{
+            name: string;
+            env: Array<{ name: string; value: string }>;
+          }>;
+          const ledgerPath = servers
+            .find((s) => s.name === 'mlx_web')!
+            .env.find((e) => e.name === 'MLX_WEB_LEDGER')!.value;
+
+          fake.host.rebuildLedger(id, fullEntries);
+          expect(fake.host.ledger(id)?.has('https://cut.example/search-hit')).toBe(true);
+          expect(fake.host.ledger(id)?.has('https://cut.example/page-link')).toBe(true);
+
+          fake.host.rebuildLedger(id, retainedEntries);
+          expect(fake.host.ledger(id)?.has('https://parent.example/kept')).toBe(true);
+          expect(fake.host.ledger(id)?.has('https://retained.example/search-hit')).toBe(true);
+          expect(fake.host.ledger(id)?.has('https://retained.example/page-link')).toBe(true);
+          expect(fake.host.ledger(id)?.has('https://parent.example/cut')).toBe(false);
+          expect(fake.host.ledger(id)?.has('https://cut.example/search-hit')).toBe(false);
+          expect(fake.host.ledger(id)?.has('https://cut.example/page-link')).toBe(false);
+
+          const onDisk = JSON.parse(readFileSync(ledgerPath, 'utf8')) as string[];
+          expect(onDisk).toContain('https://parent.example/kept');
+          expect(onDisk).toContain('https://retained.example/search-hit');
+          expect(onDisk).toContain('https://retained.example/page-link');
+          expect(onDisk).not.toContain('https://parent.example/cut');
+          expect(onDisk).not.toContain('https://cut.example/search-hit');
+          expect(onDisk).not.toContain('https://cut.example/page-link');
+        },
+        {
+          providers: noProviders({ chatWeb: () => config }),
+          gmail: workGmail(() => true),
+          sessionDir: (sid) => sessionDirs.get(sid) ?? null,
+        },
+      );
+    } finally {
+      rmSync(dirsRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('cold-reloading a Work session restores subagent mlx_web search URLs into the ledger and disk even when parent already read mail', async () => {
+    const config: ChatWebEnv = { searchProvider: 'exa', searchKey: KEY, fetchProvider: 'exa', fetchKey: KEY };
+    const coldSessionId = 'work-reload-subagent-web-1';
+    const childId = 'child-web-reload-1';
+    const dirsRoot = mkdtempSync(join(tmpdir(), 'mlx-subagent-web-reload-'));
+    const childDir = join(dirsRoot, childId);
+    mkdirSync(childDir, { recursive: true });
+
+    writeFileSync(
+      join(childDir, 'updates.jsonl'),
+      [
+        JSON.stringify({
+          method: 'session/update',
+          params: {
+            sessionId: childId,
+            update: {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'toolu_child_ws1',
+              title: 'mlx_web__web_search',
+              rawInput: { query: 'subagent docs' },
+              _meta: { 'x.ai/tool': { name: 'mlx_web__web_search', namespace: 'mcp' } },
+            },
+          },
+        }),
+        JSON.stringify({
+          method: 'session/update',
+          params: {
+            sessionId: childId,
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId: 'toolu_child_ws1',
+              status: 'completed',
+              rawOutput: {
+                type: 'MCP',
+                tool_name: 'web_search',
+                server_name: 'mlx_web',
+                output: {
+                  OkayOutput:
+                    'WEB_SEARCH provider=exa results=1\n[1] Reloaded subagent page\nhttps://reloaded-subagent.example/doc\n2026-12-01\nFound before reload.',
+                },
+              },
+            },
+          },
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const sessionDirs = new Map<string, string>([[childId, childDir]]);
+    const parentEntries: TranscriptEntry[] = [
+      { kind: 'user', ts: 1, text: 'hello', promptIndex: 0 },
+      {
+        kind: 'tool',
+        ts: 2,
+        id: 'toolu_parent_g1',
+        name: 'mlx_gmail__gmail_search',
+        title: 'mlx_gmail__gmail_search',
+        status: 'completed',
+        output: 'GMAIL_SEARCH results=1\nquery: from:sam\n\n[1] thread=t1 id=m1\nsubject: Note',
+      },
+      { kind: 'subagent', ts: 3, childId, type: 'research', description: 'Search docs' },
+    ];
+
+    try {
+      await withWork(
+        'work-always',
+        async (fake) => {
+          const turn = fake.host.startTurn(coldSessionId, 'continue after reload', {
+            modelId: MODEL,
+            cwd: fake.project,
+            entries: parentEntries,
+          });
+
+          await until(() => fake.sent().some((m) => m.method === 'session/load'));
+          const loadMsg = fake.sent().find((m) => m.method === 'session/load')!;
+          const servers = (loadMsg.params as Json).mcpServers as Array<{
+            name: string;
+            env: Array<{ name: string; value: string }>;
+          }>;
+          const ledgerPath = servers
+            .find((s) => s.name === 'mlx_web')!
+            .env.find((e) => e.name === 'MLX_WEB_LEDGER')!.value;
+
+          expect(fake.host.ledger(coldSessionId)?.has('https://reloaded-subagent.example/doc')).toBe(true);
+          expect(JSON.parse(readFileSync(ledgerPath, 'utf8'))).toContain('https://reloaded-subagent.example/doc');
+          expect((await turn.done).outcome).toBe('completed');
+        },
+        {
+          providers: noProviders({ chatWeb: () => config }),
+          gmail: workGmail(() => true),
+          sessionDir: (sid) => sessionDirs.get(sid) ?? null,
+          mutate: (s) => {
+            s.prompts = [
+              {
+                match: 'continue after reload',
+                steps: [
+                  { text: 'Done.', chunk: 5 },
+                  { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                  { end: { stopReason: 'end_turn' } },
+                ],
+              },
+            ];
+          },
+        },
+      );
+    } finally {
+      rmSync(dirsRoot, { recursive: true, force: true });
+    }
+  });
+
   it('in Ask mode before mailRead, a helper mlx_web__web_search is not auto-approved and opens a PermissionInteraction with from and without always-allow', async () => {
     const config: ChatWebEnv = { searchProvider: 'exa', searchKey: KEY, fetchProvider: 'exa', fetchKey: KEY };
     const childId = 'child-web-ask-before-mail';
