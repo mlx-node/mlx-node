@@ -3,6 +3,7 @@
 // deduped affine Q5_1/Q8_0 down, backed by `qwen4/qwen4_moe.metal` in
 // `paged_attn.metallib` (0 JIT).
 #include "mlx_common.h"
+#include "mlx_qwen4_precision.h"
 #include "mlx/allocator.h"
 #include "mlx/primitives.h"
 #include "mlx/transforms_impl.h"
@@ -62,14 +63,8 @@ MTL::ComputePipelineState* get_cached_q4_moe_pipe(
   return pipe;
 }
 
-bool nax_enabled(metal::Device& d) {
-  static const bool force_non_nax = [] {
-    const char* v = std::getenv("MLX_QWEN4_FORCE_NON_NAX");
-    return v && v[0] != '\0' && v[0] != '0';
-  }();
-  return !force_non_nax &&
-      metal::is_nax_available() &&
-      d.get_architecture_gen() >= 17;
+bool nax_hw_enabled(metal::Device& d) {
+  return metal::is_nax_available() && d.get_architecture_gen() >= 17;
 }
 
 inline void bind_routed_weight(
@@ -173,7 +168,8 @@ class Qwen4GroupedMoe : public UnaryPrimitive {
         down_fmt_(down_fmt),
         scores_f32_(scores_f32),
         gu_t64_(gu_t64),
-        dn_t64_(dn_t64) {}
+        dn_t64_(dn_t64),
+        allow_nax_(!mlx::core::qwen4_precision::nax_disabled()) {}
 
   DEFINE_NAME(Qwen4GroupedMoe)
 
@@ -184,6 +180,7 @@ class Qwen4GroupedMoe : public UnaryPrimitive {
         scores_f32_ == rhs.scores_f32_ &&
         gu_t64_ == rhs.gu_t64_ &&
         dn_t64_ == rhs.dn_t64_ &&
+        allow_nax_ == rhs.allow_nax_ &&
         std::memcmp(&p_, &rhs.p_, sizeof(p_)) == 0;
   }
 
@@ -204,6 +201,7 @@ class Qwen4GroupedMoe : public UnaryPrimitive {
   bool scores_f32_;
   bool gu_t64_;
   bool dn_t64_;
+  bool allow_nax_;
 };
 
 #ifdef MLX_NODE_METAL_ENABLED
@@ -217,7 +215,7 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   Q4MoeParams p = p_;
   p.rows = static_cast<uint32_t>(a[0].shape(1));
-  const bool use_nax = nax_enabled(d);
+  const bool use_nax = allow_nax_ && nax_hw_enabled(d);
 
   const bool is_kquant_down =
       down_fmt_ == DownFmt::Q4K ||

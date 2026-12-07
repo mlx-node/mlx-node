@@ -82,15 +82,26 @@ impl StreamFlowControl {
         if count == 0 {
             return;
         }
-        let _ = self
-            .in_flight
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_sub(count))
-            });
+        let mut cur = self.in_flight.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(count);
+            match self.in_flight.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => cur = observed,
+            }
+        }
         self.credit_notify.notify_waiters();
     }
 
-    pub(crate) fn note_sent(&self) {
+    /// Reserve one in-flight credit BEFORE handing a non-terminal item to the
+    /// N-API callback queue so a fast callback running on the Node event loop
+    /// cannot call `ack(1)` while `in_flight == 0` and lose its credit.
+    pub(crate) fn reserve_credit(&self) {
         self.in_flight.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -203,6 +214,70 @@ pub fn chat_stream_plumbing() -> (ChatStreamPlumbing, StreamRx<ChatStreamChunk>)
     )
 }
 
+/// Core forwarding pump loop shared by [`spawn_stream_pump`] and pure-CPU unit
+/// tests. Returns `true` iff `dispatch` reported `Status::QueueFull`.
+async fn run_stream_pump<F>(
+    mut stream_rx: StreamRx<ChatStreamChunk>,
+    mut dispatch: F,
+    cancelled: Arc<AtomicBool>,
+    stop_requested: Arc<AtomicBool>,
+    flow_control: Arc<StreamFlowControl>,
+    tool_schemas: Option<Arc<ToolArgSchemas>>,
+) -> bool
+where
+    F: FnMut(napi::Result<ChatStreamChunk>) -> Status,
+{
+    while let Some(result) = recv_coerced(&mut stream_rx, tool_schemas.as_deref()).await {
+        let is_terminal = matches!(&result, Err(_) | Ok(ChatStreamChunk { done: true, .. }));
+        if !is_terminal {
+            if !flow_control
+                .wait_for_credit(&cancelled, &stop_requested, &stream_rx)
+                .await
+            {
+                if stream_rx.is_stalled_aborted() {
+                    // Drain queued non-terminal deltas until we reach the
+                    // terminal stall-timeout error and forward it to JS.
+                    while let Some(next) =
+                        recv_coerced(&mut stream_rx, tool_schemas.as_deref()).await
+                    {
+                        if matches!(&next, Err(_) | Ok(ChatStreamChunk { done: true, .. })) {
+                            let _ = dispatch(next);
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+            flow_control.reserve_credit();
+        }
+        match dispatch(result) {
+            Status::Ok => {}
+            Status::QueueFull => {
+                if !is_terminal {
+                    flow_control.ack(1);
+                }
+                cancelled.store(true, Ordering::Release);
+                flow_control.wake_all();
+                return true;
+            }
+            _ => {
+                // The JS callback is closing or otherwise unavailable.
+                // Release the reserved credit and stop the native turn.
+                if !is_terminal {
+                    flow_control.ack(1);
+                }
+                cancelled.store(true, Ordering::Release);
+                flow_control.wake_all();
+                break;
+            }
+        }
+        if is_terminal {
+            break;
+        }
+    }
+    false
+}
+
 /// The forwarding pump: drain the model thread's stream mailbox into
 /// the JS callback until the producer drops (turn finished or the
 /// model thread exited). When JS flow control is active, non-terminal chunks
@@ -211,7 +286,7 @@ pub fn chat_stream_plumbing() -> (ChatStreamPlumbing, StreamRx<ChatStreamChunk>)
 /// scheduler lane. Terminal chunks (`done: true` or `Err`) bypass credit waits
 /// so completion and timeout errors always reach JS.
 pub(crate) fn spawn_stream_pump(
-    mut stream_rx: StreamRx<ChatStreamChunk>,
+    stream_rx: StreamRx<ChatStreamChunk>,
     callback: ChatStreamCallback,
     cancelled: Arc<AtomicBool>,
     stop_requested: Arc<AtomicBool>,
@@ -220,61 +295,26 @@ pub(crate) fn spawn_stream_pump(
 ) {
     let callback = Arc::new(callback);
     tokio::spawn(async move {
-        while let Some(result) = recv_coerced(&mut stream_rx, tool_schemas.as_deref()).await {
-            let is_terminal = matches!(&result, Err(_) | Ok(ChatStreamChunk { done: true, .. }));
-            if !is_terminal {
-                if !flow_control
-                    .wait_for_credit(&cancelled, &stop_requested, &stream_rx)
-                    .await
-                {
-                    if stream_rx.is_stalled_aborted() {
-                        // Drain queued non-terminal deltas until we reach the
-                        // terminal stall-timeout error and forward it to JS.
-                        while let Some(next) =
-                            recv_coerced(&mut stream_rx, tool_schemas.as_deref()).await
-                        {
-                            if matches!(&next, Err(_) | Ok(ChatStreamChunk { done: true, .. })) {
-                                let _ =
-                                    callback.call(next, ThreadsafeFunctionCallMode::NonBlocking);
-                                break;
-                            }
-                        }
-                    }
-                    break;
-                }
-            }
-            match callback.call(result, ThreadsafeFunctionCallMode::NonBlocking) {
-                Status::Ok => {
-                    if !is_terminal {
-                        flow_control.note_sent();
-                    }
-                }
-                Status::QueueFull => {
-                    cancelled.store(true, Ordering::Release);
-                    flow_control.wake_all();
-                    let callback = Arc::clone(&callback);
-                    tokio::task::spawn_blocking(move || {
-                        let _ = callback.call(
-                            Err(napi::Error::from_reason(format!(
-                                "Native chat stream callback backlog exceeded {} buffered events",
-                                CHAT_STREAM_CALLBACK_QUEUE_LIMIT
-                            ))),
-                            ThreadsafeFunctionCallMode::Blocking,
-                        );
-                    });
-                    break;
-                }
-                _ => {
-                    // The JS callback is closing or otherwise unavailable.
-                    // There is no consumer left, so stop the native turn.
-                    cancelled.store(true, Ordering::Release);
-                    flow_control.wake_all();
-                    break;
-                }
-            }
-            if is_terminal {
-                break;
-            }
+        let queue_full = run_stream_pump(
+            stream_rx,
+            |result| callback.call(result, ThreadsafeFunctionCallMode::NonBlocking),
+            cancelled,
+            stop_requested,
+            flow_control,
+            tool_schemas,
+        )
+        .await;
+        if queue_full {
+            let callback = Arc::clone(&callback);
+            tokio::task::spawn_blocking(move || {
+                let _ = callback.call(
+                    Err(napi::Error::from_reason(format!(
+                        "Native chat stream callback backlog exceeded {} buffered events",
+                        CHAT_STREAM_CALLBACK_QUEUE_LIMIT
+                    ))),
+                    ThreadsafeFunctionCallMode::Blocking,
+                );
+            });
         }
     });
 }
@@ -462,5 +502,143 @@ mod tests {
         assert_eq!(finish(&stop, "cancelled", 0), "cancelled");
         assert_eq!(finish(&cancel, "cancelled", 20), "cancelled");
         assert_eq!(finish(&stop, "tool_calls", 20), "tool_calls");
+    }
+
+    fn delta_chunk(text: &str) -> ChatStreamChunk {
+        ChatStreamChunk {
+            text: text.to_string(),
+            done: false,
+            finish_reason: None,
+            tool_calls: None,
+            thinking: None,
+            thinking_enabled: None,
+            num_tokens: None,
+            prompt_tokens: None,
+            reasoning_tokens: None,
+            reasoning_close: None,
+            reasoning_cut_at: None,
+            reasoning_cycle_period: None,
+            reasoning_stray_closes: None,
+            raw_text: None,
+            public_raw_text: None,
+            text_authoritative: None,
+            cached_tokens: None,
+            performance: None,
+            is_reasoning: None,
+            prompt_parts: None,
+        }
+    }
+
+    /// Regression test: with `window = 1`, if the JS callback runs and calls
+    /// `ack_events(1)` synchronously BEFORE `tsfn.call` returns, reserving
+    /// credit ahead of dispatch prevents the ack from being dropped at
+    /// `in_flight == 0` (which would otherwise leave a phantom credit and
+    /// deadlock the second delta).
+    #[test]
+    fn fast_synchronous_ack_with_window_one_never_loses_credit() {
+        let (plumbing, rx) = chat_stream_plumbing();
+        plumbing.handle.enable_flow_control(1);
+        plumbing.stream_tx.mark_scheduled_lane();
+        plumbing
+            .stream_tx
+            .push_nonblocking(Ok(delta_chunk("a")), false)
+            .expect("delta a");
+        plumbing
+            .stream_tx
+            .push_nonblocking(Ok(delta_chunk("b")), false)
+            .expect("delta b");
+        plumbing
+            .stream_tx
+            .push_nonblocking(Ok(done_chunk("stop", 2)), true)
+            .expect("done");
+        drop(plumbing.stream_tx);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let delivered = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, bool)>::new()));
+        let delivered_for_cb = Arc::clone(&delivered);
+        let flow = Arc::clone(&plumbing.handle.flow_control);
+        let flow_for_cb = Arc::clone(&flow);
+
+        let queue_full = rt.block_on(async move {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                run_stream_pump(
+                    rx,
+                    move |item| {
+                        let chunk = item.expect("chunk ok");
+                        delivered_for_cb
+                            .lock()
+                            .unwrap()
+                            .push((chunk.text.clone(), chunk.done));
+                        // Simulate a fast callback invoking `ack_events(1)`
+                        // before `tsfn.call(...)` returns to the pump.
+                        if !chunk.done {
+                            flow_for_cb.ack(1);
+                        }
+                        Status::Ok
+                    },
+                    Arc::clone(&plumbing.cancelled),
+                    Arc::clone(&plumbing.handle.stop),
+                    flow,
+                    None,
+                ),
+            )
+            .await
+            .expect("pump deadlocked after fast synchronous ack with window=1")
+        });
+
+        assert!(!queue_full);
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            vec![
+                ("a".to_string(), false),
+                ("b".to_string(), false),
+                (String::new(), true),
+            ]
+        );
+        assert_eq!(
+            plumbing
+                .handle
+                .flow_control
+                .in_flight
+                .load(Ordering::Acquire),
+            0
+        );
+    }
+
+    #[test]
+    fn failed_dispatch_releases_reserved_credit() {
+        let (plumbing, rx) = chat_stream_plumbing();
+        plumbing.handle.enable_flow_control(1);
+        plumbing.stream_tx.mark_scheduled_lane();
+        plumbing
+            .stream_tx
+            .push_nonblocking(Ok(delta_chunk("a")), false)
+            .expect("delta a");
+        drop(plumbing.stream_tx);
+
+        let rt = runtime();
+        let flow = Arc::clone(&plumbing.handle.flow_control);
+        let queue_full = rt.block_on(run_stream_pump(
+            rx,
+            |_| Status::Closing,
+            Arc::clone(&plumbing.cancelled),
+            Arc::clone(&plumbing.handle.stop),
+            flow,
+            None,
+        ));
+        assert!(!queue_full);
+        assert!(plumbing.cancelled.load(Ordering::Acquire));
+        assert_eq!(
+            plumbing
+                .handle
+                .flow_control
+                .in_flight
+                .load(Ordering::Acquire),
+            0
+        );
     }
 }

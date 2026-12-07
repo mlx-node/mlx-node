@@ -1,6 +1,7 @@
 // AOT Metal 4 NAX dense Q8_0 primitive for Qwen3.8-Flash-Next (R <= 16).
 // Loads prebuilt kernels from `paged_attn.metallib` (0 JIT).
 #include "mlx_common.h"
+#include "mlx_qwen4_precision.h"
 #include "mlx/allocator.h"
 #include "mlx/primitives.h"
 #include "mlx/transforms_impl.h"
@@ -229,11 +230,7 @@ void Qwen4DenseNax::eval_gpu(const std::vector<array>&, array&) {
 
 bool available() {
 #ifdef MLX_NODE_METAL_ENABLED
-  static const bool force_non_nax = [] {
-    const char* v = std::getenv("MLX_QWEN4_FORCE_NON_NAX");
-    return v && v[0] != '\0' && v[0] != '0';
-  }();
-  return !force_non_nax &&
+  return !mlx::core::qwen4_precision::nax_disabled() &&
       !detail::in_grad_tracing() &&
       default_device() == Device::gpu &&
       is_available(Device::gpu) &&

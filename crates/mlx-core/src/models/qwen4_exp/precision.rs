@@ -111,6 +111,12 @@ impl Plan {
         (self.0 & Self::LOSSY_MASK) == 0
     }
 
+    /// Returns `true` when one or more lossy approximation bits are enabled.
+    #[inline]
+    pub const fn has_lossy(self) -> bool {
+        !self.is_exact()
+    }
+
     #[inline]
     pub const fn lossy_bits(self) -> u32 {
         self.0 & Self::LOSSY_MASK
@@ -217,7 +223,7 @@ impl Plan {
         if is_explicit_zero(get("MLX_ENABLE_TF32").as_deref()) {
             plan = plan.without(Self::TF32);
         }
-        if is_explicit_zero(get("MLX_QWEN4_INT8_ACT").as_deref()) {
+        if is_falsy_opt(get("MLX_QWEN4_INT8_ACT").as_deref()) {
             plan = plan.without(Self::INT8_PREFILL_ACT);
         }
         if is_truthy_opt(get("MLX_QWEN4_PREFIX_STATE_FP32").as_deref()) {
@@ -244,7 +250,7 @@ impl Plan {
         if is_truthy_on(get("MLX_QWEN4_PREFILL_MOE_LEGACY").as_deref()) {
             plan = plan.without(Self::UNIFIED_PREFILL_MOE);
         }
-        if is_explicit_zero(get("MLX_QWEN4_TILED64").as_deref()) {
+        if is_falsy_opt(get("MLX_QWEN4_TILED64").as_deref()) {
             plan = plan.without(Self::TILED64);
         }
 
@@ -305,15 +311,31 @@ impl Plan {
         Self::from_lookup(|key| std::env::var(key).ok())
     }
 
-    /// Current active [`Plan`]: honors any thread-local [`with_plan`] override
-    /// in test builds, else reads [`Plan::from_env`].
+    /// Current active [`Plan`]:
+    /// 1. Honors any active thread-local [`with_plan`] override (~2 ns TLS read).
+    /// 2. Otherwise resolves from the process environment (cached once in a
+    ///    `OnceLock<Plan>` in non-test builds so hot dispatch paths pay zero
+    ///    `getenv` calls after startup, while tests read env dynamically).
     #[inline]
     pub fn current() -> Self {
-        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(plan) = PLAN_OVERRIDE.with(std::cell::Cell::get) {
             return plan;
         }
-        Self::from_env()
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        {
+            static CACHED: std::sync::OnceLock<Plan> = std::sync::OnceLock::new();
+            *CACHED.get_or_init(|| {
+                let plan = Self::from_env();
+                sync_env_plan_to_cpp(plan);
+                plan
+            })
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            let plan = Self::from_env();
+            sync_env_plan_to_cpp(plan);
+            plan
+        }
     }
 }
 
@@ -389,24 +411,69 @@ fn is_non_zero_set(raw: Option<&str>) -> bool {
     })
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+/// Push `MLX_QWEN4_PLAN` (when explicitly configured) into C++'s process-wide
+/// default plan override so Metal C++ primitives honor `MLX_QWEN4_PLAN=exact`
+/// even outside a thread-local [`with_plan`] scope. When `MLX_QWEN4_PLAN` is
+/// unset, C++ stays at `-1` and reads legacy env vars directly.
+fn sync_env_plan_to_cpp(plan: Plan) {
+    let bits = if std::env::var_os("MLX_QWEN4_PLAN")
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+    {
+        plan.bits() as i32
+    } else {
+        -1
+    };
+    unsafe { mlx_sys::mlx_qwen4_set_default_plan(bits) };
+}
+
 thread_local! {
     static PLAN_OVERRIDE: std::cell::Cell<Option<Plan>> = const { std::cell::Cell::new(None) };
 }
 
-/// Temporarily override [`Plan::current`] on the current thread (used by
-/// deterministic A/B parity tests and offline `lossy_gate` probes).
-#[cfg(any(test, feature = "test-hooks"))]
+/// Temporarily override [`Plan::current`] on the current thread — propagating
+/// the exact bitmask into Rust dispatchers, C++ Metal/NAX/BM64/INT8 primitives
+/// (captured at primitive construction time), and MLX's thread-local TF32 mode.
 pub fn with_plan<R>(plan: Plan, f: impl FnOnce() -> R) -> R {
-    struct Guard(Option<Plan>);
+    struct Guard {
+        prev_plan: Option<Plan>,
+        prev_cpp_bits: i32,
+    }
     impl Drop for Guard {
         fn drop(&mut self) {
-            PLAN_OVERRIDE.with(|c| c.set(self.0));
+            PLAN_OVERRIDE.with(|c| c.set(self.prev_plan));
+            unsafe {
+                mlx_sys::mlx_qwen4_set_thread_plan(self.prev_cpp_bits);
+            }
+            crate::array::memory::set_thread_tf32(self.prev_plan.map(Plan::allow_tf32));
         }
     }
-    let prev = PLAN_OVERRIDE.with(|c| c.replace(Some(plan)));
-    let _guard = Guard(prev);
+    let prev_plan = PLAN_OVERRIDE.with(|c| c.replace(Some(plan)));
+    let prev_cpp_bits = unsafe { mlx_sys::mlx_qwen4_set_thread_plan(plan.bits() as i32) };
+    crate::array::memory::set_thread_tf32(Some(plan.allow_tf32()));
+    let _guard = Guard {
+        prev_plan,
+        prev_cpp_bits,
+    };
     f()
+}
+
+/// Pure-CPU diagnostic query: true when C++ Metal primitives see NAX disabled
+/// on the current thread (via [`with_plan`], `MLX_QWEN4_PLAN`, or
+/// `MLX_QWEN4_FORCE_NON_NAX`). Does not initialize Metal.
+pub fn cpp_nax_disabled() -> bool {
+    unsafe { mlx_sys::mlx_qwen4_nax_disabled() }
+}
+
+/// Pure-CPU diagnostic query: C++ Metal NAX MoE BM64 policy on the current
+/// thread (`0` = forced off, `1` = forced on, `-1` = auto heuristic).
+pub fn cpp_moe_bm64_policy() -> i32 {
+    unsafe { mlx_sys::mlx_qwen4_moe_bm64_policy() }
+}
+
+/// Pure-CPU diagnostic query: true when C++ Metal primitives see INT8 prefill
+/// activation quantization explicitly disabled by the active [`Plan`].
+pub fn cpp_int8_prefill_disabled() -> bool {
+    unsafe { mlx_sys::mlx_qwen4_int8_prefill_disabled() }
 }
 
 #[cfg(test)]
@@ -495,5 +562,86 @@ mod tests {
             (inner, nested, Plan::current())
         });
         assert_eq!(observed, (Plan::EXACT, Plan::STRICT_REFERENCE, Plan::EXACT));
+    }
+
+    #[test]
+    fn with_plan_governs_nax_bm64_tf32_int8_and_cuda_fast_routes_pure_cpu() {
+        use super::super::decoder::prefix_state_fp32_enabled;
+        use super::super::weights::linear::{CudaQ8PrefillMode, cuda_q8_prefill_mode};
+        use super::super::weights::residency::{metal_nax_active, metal_nax_active_for};
+        use super::super::{cuda_qwen4_fast_enabled_for, tf32_enabled};
+
+        // Plan::EXACT must genuinely turn off every lossy Rust and C++ route
+        // predicate without touching the Metal/CUDA GPU.
+        with_plan(Plan::EXACT, || {
+            assert!(!tf32_enabled(), "Plan::EXACT must disable tf32_enabled");
+            assert!(
+                !cuda_qwen4_fast_enabled_for(true),
+                "Plan::EXACT must disable cuda_qwen4_fast_enabled"
+            );
+            assert!(
+                !metal_nax_active_for(true),
+                "Plan::EXACT must disable metal_nax_active_for"
+            );
+            assert!(
+                !metal_nax_active(),
+                "Plan::EXACT must short-circuit metal_nax_active to false"
+            );
+            assert!(
+                prefix_state_fp32_enabled(),
+                "Plan::EXACT must force FP32 prefix state"
+            );
+            assert_eq!(
+                cuda_q8_prefill_mode(),
+                CudaQ8PrefillMode::Bf16,
+                "Plan::EXACT must force BF16 CUDA Q8 prefill mode"
+            );
+            assert!(
+                cpp_nax_disabled(),
+                "Plan::EXACT must disable NAX in C++ Metal primitives"
+            );
+            assert_eq!(
+                cpp_moe_bm64_policy(),
+                0,
+                "Plan::EXACT must force MoE BM64 off in C++ Metal primitives"
+            );
+            assert!(
+                cpp_int8_prefill_disabled(),
+                "Plan::EXACT must disable INT8 prefill act in C++ Metal primitives"
+            );
+        });
+
+        // Plan::DEFAULT_FAST must re-enable the fast routes cleanly.
+        with_plan(Plan::DEFAULT_FAST, || {
+            assert!(tf32_enabled());
+            assert!(cuda_qwen4_fast_enabled_for(true));
+            assert!(!cuda_qwen4_fast_enabled_for(false));
+            assert!(metal_nax_active_for(true));
+            assert!(!metal_nax_active_for(false));
+            assert!(!prefix_state_fp32_enabled());
+            assert!(!cpp_nax_disabled());
+            assert_eq!(cpp_moe_bm64_policy(), -1);
+            assert!(!cpp_int8_prefill_disabled());
+        });
+
+        // Selective bit clearing: disable ONLY MOE_BM64 while keeping NAX_ACCUM on.
+        with_plan(Plan::DEFAULT_FAST.without(Plan::MOE_BM64), || {
+            assert!(metal_nax_active_for(true));
+            assert!(!cpp_nax_disabled());
+            assert_eq!(cpp_moe_bm64_policy(), 0);
+        });
+
+        // Unwind safety: panic inside with_plan(Plan::EXACT) must restore C++ and Rust state.
+        let panicked = std::panic::catch_unwind(|| {
+            with_plan(Plan::EXACT, || {
+                assert!(cpp_nax_disabled());
+                panic!("simulated failure inside with_plan");
+            });
+        });
+        assert!(panicked.is_err());
+        with_plan(Plan::DEFAULT_FAST, || {
+            assert!(!cpp_nax_disabled());
+            assert_eq!(cpp_moe_bm64_policy(), -1);
+        });
     }
 }

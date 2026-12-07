@@ -322,7 +322,7 @@ async fn lfm2_session_path_keeps_ttft_flat_across_turns() {
 /// or final). The final `done: true` chunk must be observed or the
 /// helper panics.
 async fn drain_stream_turn(
-    mut rx: tokio::sync::mpsc::Receiver<napi::Result<ChatStreamChunk>>,
+    mut rx: mlx_core::model_thread::StreamRx<ChatStreamChunk>,
 ) -> (Vec<ChatStreamChunk>, f64, bool) {
     let start = Instant::now();
     let mut chunks = Vec::new();

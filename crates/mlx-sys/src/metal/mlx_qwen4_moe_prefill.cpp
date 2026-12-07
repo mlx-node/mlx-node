@@ -20,6 +20,7 @@
 //     with `down_routed` aliased onto dead `grouped_x` to halve peak scratch VRAM).
 
 #include "mlx_common.h"
+#include "mlx_qwen4_precision.h"
 #include "mlx/allocator.h"
 #include "mlx/primitives.h"
 #include "mlx/transforms_impl.h"
@@ -327,14 +328,7 @@ MTL::ComputePipelineState* get_cached_pipe(
   return pipe;
 }
 
-bool nax_enabled(metal::Device& d) {
-  static const bool force_non_nax = [] {
-    const char* v = std::getenv("MLX_QWEN4_FORCE_NON_NAX");
-    return v && v[0] != '\0' && v[0] != '0';
-  }();
-  if (force_non_nax) {
-    return false;
-  }
+bool nax_hw_enabled(metal::Device& d) {
   return metal::is_nax_available() &&
       d.get_architecture_gen() >= 17 &&
       metallib_has_symbol(d, "qwen4_prefill_moe_gu_nax_q4k") &&
@@ -350,13 +344,16 @@ bool select_bm64(
     metal::Device& d,
     const Q4PrefillMoeParams& p,
     uint32_t R,
-    bool use_nax) {
+    bool use_nax,
+    int bm64_policy) {
   if (!use_nax || !nax_bm64_available(d)) {
     return false;
   }
-  const char* env = std::getenv("MLX_QWEN4_MOE_BM64");
-  if (env && env[0] != '\0') {
-    return env[0] != '0';
+  if (bm64_policy == 0) {
+    return false;
+  }
+  if (bm64_policy > 0) {
+    return true;
   }
   // Enable 2-SG asynchronous BM=64 when average routes/expert >= 16
   // (e.g. M>=512 on E=256/K=8, M>=1024 on E=512/K=8, and M>=64 on E=8/K=2 test shapes).
@@ -570,13 +567,17 @@ class Qwen4PrefillMoe final : public UnaryPrimitive {
       : UnaryPrimitive(s),
         p_(params),
         scores_f32_(scores_f32),
-        slots_(slots) {}
+        slots_(slots),
+        allow_nax_(!mlx::core::qwen4_precision::nax_disabled()),
+        bm64_policy_(mlx::core::qwen4_precision::moe_bm64_policy()) {}
 
   DEFINE_NAME(Qwen4PrefillMoe)
 
   bool is_equivalent(const Primitive& other) const override {
     const auto& rhs = static_cast<const Qwen4PrefillMoe&>(other);
     return scores_f32_ == rhs.scores_f32_ &&
+        allow_nax_ == rhs.allow_nax_ &&
+        bm64_policy_ == rhs.bm64_policy_ &&
         std::memcmp(&p_, &rhs.p_, sizeof(p_)) == 0 &&
         std::memcmp(&slots_, &rhs.slots_, sizeof(slots_)) == 0;
   }
@@ -595,6 +596,8 @@ class Qwen4PrefillMoe final : public UnaryPrimitive {
   Q4PrefillMoeParams p_;
   bool scores_f32_;
   InputSlots slots_;
+  bool allow_nax_;
+  int bm64_policy_;
 };
 
 #ifdef MLX_NODE_METAL_ENABLED
@@ -619,8 +622,8 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   const uint32_t R = p.rows * p.top_k;
   const bool has_shared = (p.flags & Q4_PF_FLAG_HAS_SHARED) != 0u;
-  const bool use_nax = nax_enabled(d);
-  const bool use_bm64 = select_bm64(d, p, R, use_nax);
+  const bool use_nax = allow_nax_ && nax_hw_enabled(d);
+  const bool use_bm64 = select_bm64(d, p, R, use_nax, bm64_policy_);
   if (use_bm64) {
     p.flags |= kQ4PfFlagBm64;
   } else {

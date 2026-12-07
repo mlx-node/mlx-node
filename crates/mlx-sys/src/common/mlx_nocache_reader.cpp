@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -301,10 +302,13 @@ size_t pread_aligned_chunk(
 
 class NocacheFdReader final : public mlx::core::io::Reader {
  public:
-  explicit NocacheFdReader(std::string path)
+  using SliceHook = std::function<void(size_t offset, size_t len, bool is_final_slice)>;
+
+  explicit NocacheFdReader(std::string path, SliceHook slice_hook = {})
       : path_(std::move(path)),
         bounce_pool_(acquire_bounce_pool()),
-        parallel_pool_(acquire_parallel_pool()) {
+        parallel_pool_(acquire_parallel_pool()),
+        slice_hook_(std::move(slice_hook)) {
     int fd = -1;
     do {
       fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
@@ -476,6 +480,24 @@ class NocacheFdReader final : public mlx::core::io::Reader {
     std::vector<std::future<void>> futures;
     futures.reserve(kParallelWorkers);
 
+    // RAII safety net: even if `submit()` throws mid-loop or the final slice
+    // throws on the calling thread, EVERY already-submitted worker MUST finish
+    // before this frame unwinds and the caller destroys `data` or `this`.
+    struct FutureDrainGuard {
+      std::vector<std::future<void>>& futs;
+      ~FutureDrainGuard() noexcept {
+        for (auto& fut : futs) {
+          if (fut.valid()) {
+            try {
+              fut.wait();
+            } catch (...) {
+            }
+          }
+        }
+      }
+    } drain_guard{futures};
+
+    std::exception_ptr first_error;
     size_t cur_off = offset;
     char* dst = data;
     size_t remaining = n;
@@ -491,18 +513,31 @@ class NocacheFdReader final : public mlx::core::io::Reader {
         }
       }
       if (remaining - slice == 0) {
-        // Run the last slice on the calling thread to avoid idle wait.
-        read_range_single(dst, slice, cur_off);
+        // Run the last slice on the calling thread to avoid idle wait, capturing
+        // any exception so we still drain every submitted worker future below.
+        try {
+          if (slice_hook_) {
+            slice_hook_(cur_off, slice, true);
+          }
+          read_range_single(dst, slice, cur_off);
+        } catch (...) {
+          if (!first_error) {
+            first_error = std::current_exception();
+          }
+        }
         break;
       }
-      futures.push_back(parallel_pool_->submit(
-          [this, dst, slice, cur_off]() { read_range_single(dst, slice, cur_off); }));
+      futures.push_back(parallel_pool_->submit([this, dst, slice, cur_off]() {
+        if (slice_hook_) {
+          slice_hook_(cur_off, slice, false);
+        }
+        read_range_single(dst, slice, cur_off);
+      }));
       cur_off += slice;
       dst += slice;
       remaining -= slice;
     }
 
-    std::exception_ptr first_error;
     for (auto& fut : futures) {
       try {
         fut.get();
@@ -525,6 +560,7 @@ class NocacheFdReader final : public mlx::core::io::Reader {
   size_t pos_ = 0;
   std::shared_ptr<AlignedBouncePool> bounce_pool_;
   std::shared_ptr<ParallelReadPool> parallel_pool_;
+  SliceHook slice_hook_;
 };
 
 #endif  // __APPLE__
@@ -629,6 +665,99 @@ bool nocache_read_raw_range(
   (void)out;
   (void)out_len;
   return false;
+#endif
+}
+
+bool nocache_reader_selftest_parallel_exception_drain(const char* path) noexcept {
+#ifdef __APPLE__
+  if (!path) {
+    return false;
+  }
+  try {
+    constexpr size_t kTestBytes = kParallelReadMinBytes;  // 32 MiB -> 4 slices (3 worker + 1 final)
+    // Case 1: calling-thread final slice throws immediately while all 3
+    // background worker slices are still sleeping and about to write into `buf`.
+    {
+      std::atomic<int> active{0};
+      std::atomic<int> completed{0};
+      NocacheFdReader reader(
+          std::string(path),
+          [&active, &completed](size_t /*off*/, size_t /*len*/, bool is_final) {
+            if (is_final) {
+              throw std::runtime_error("injected final-slice read error");
+            }
+            active.fetch_add(1, std::memory_order_acq_rel);
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            completed.fetch_add(1, std::memory_order_acq_rel);
+            active.fetch_sub(1, std::memory_order_acq_rel);
+          });
+      if (!reader.is_open() || reader.file_size() < kTestBytes) {
+        return false;
+      }
+      std::vector<char> buf(kTestBytes, 0x5A);
+      bool caught = false;
+      try {
+        reader.read(buf.data(), buf.size(), 0);
+      } catch (const std::runtime_error&) {
+        caught = true;
+        // CRITICAL: all background workers MUST already have finished before
+        // `read()` unwound and BEFORE `buf` / `reader` are destroyed.
+        if (active.load(std::memory_order_acquire) != 0) {
+          return false;
+        }
+        if (completed.load(std::memory_order_acquire) != 3) {
+          return false;
+        }
+      }
+      if (!caught || reader.good()) {
+        return false;
+      }
+    }
+
+    // Case 2: one worker slice throws immediately while sibling workers sleep.
+    {
+      std::atomic<int> active{0};
+      std::atomic<int> completed{0};
+      NocacheFdReader reader(
+          std::string(path),
+          [&active, &completed](size_t off, size_t /*len*/, bool is_final) {
+            if (!is_final && off == 0) {
+              throw std::runtime_error("injected worker-slice read error");
+            }
+            if (!is_final) {
+              active.fetch_add(1, std::memory_order_acq_rel);
+              std::this_thread::sleep_for(std::chrono::milliseconds(30));
+              completed.fetch_add(1, std::memory_order_acq_rel);
+              active.fetch_sub(1, std::memory_order_acq_rel);
+            }
+          });
+      if (!reader.is_open() || reader.file_size() < kTestBytes) {
+        return false;
+      }
+      std::vector<char> buf(kTestBytes, 0x3C);
+      bool caught = false;
+      try {
+        reader.read(buf.data(), buf.size(), 0);
+      } catch (const std::runtime_error&) {
+        caught = true;
+        if (active.load(std::memory_order_acquire) != 0) {
+          return false;
+        }
+        if (completed.load(std::memory_order_acquire) != 2) {
+          return false;
+        }
+      }
+      if (!caught || reader.good()) {
+        return false;
+      }
+    }
+    return true;
+  } catch (...) {
+    return false;
+  }
+#else
+  (void)path;
+  return true;
 #endif
 }
 

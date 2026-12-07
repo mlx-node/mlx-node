@@ -116,8 +116,7 @@ pub fn moe_tiled64_enabled() -> bool {
     {
         return false;
     }
-    let legacy_env = std::env::var("MLX_QWEN4_PREFILL_MOE_LEGACY").ok();
-    moe_tiled64_env_enabled(legacy_env.as_deref())
+    super::super::precision::Plan::current().allow_unified_prefill_moe()
 }
 
 fn is_kquant_tiled64_kind(kind: GpuRepackKind) -> bool {

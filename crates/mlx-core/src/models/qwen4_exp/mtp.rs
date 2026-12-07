@@ -870,6 +870,7 @@ impl Inner {
         requests: &mut [ScheduledProposalRequest<'_>],
     ) -> Vec<Result<DsparkProposal>> {
         let wave_lanes = requests.len();
+        let mut total_rows = 0usize;
         let batch_eligible =
             wave_lanes >= 2 && self.decoder.weights.inline_mtp_block.is_some() && {
                 let mut seen = std::collections::HashSet::with_capacity(wave_lanes);
@@ -878,17 +879,20 @@ impl Inner {
                     let greedy =
                         crate::sampling::is_greedy_temperature(cfg.temperature.unwrap_or(1.0));
                     let neural_steps = req.max_drafts.min(req.params.mtp_depth.max(1)).min(3);
+                    let Some(owner) = self.mtp.owners.get(&req.seq_id) else {
+                        return false;
+                    };
+                    let lane_rows = owner.rows.len().saturating_add(1);
+                    total_rows = total_rows.saturating_add(lane_rows);
                     seen.insert(req.seq_id)
                         && req.max_drafts >= 1
                         && neural_steps == 1
                         && greedy
                         && !req.confidence
-                        && self
-                            .mtp
-                            .owners
-                            .get(&req.seq_id)
-                            .is_some_and(|o| o.hidden.is_some() && o.frontier >= 1)
-                })
+                        && owner.hidden.is_some()
+                        && owner.frontier >= 1
+                        && self.decoder.check_tree_commit_failed(req.seq_id).is_ok()
+                }) && total_rows <= self.decoder.prefill_chunk_size
             };
         if !batch_eligible {
             return requests
@@ -914,27 +918,6 @@ impl Inner {
                     res
                 })
                 .collect();
-        }
-
-        // Pre-validate tree-commit quarantine before mutating any owner.
-        for req in requests.iter() {
-            if self.decoder.check_tree_commit_failed(req.seq_id).is_err() {
-                return requests
-                    .iter_mut()
-                    .map(|r| {
-                        self.decoder.check_tree_commit_failed(r.seq_id)?;
-                        self.activate_paged_seq(r.seq_id)?;
-                        self.propose_mtp(
-                            r.seq_id,
-                            r.anchor,
-                            r.max_drafts,
-                            r.params,
-                            r.rng,
-                            r.confidence,
-                        )
-                    })
-                    .collect();
-            }
         }
 
         // Remove all participating owners and snapshot their caches for atomic

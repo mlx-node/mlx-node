@@ -1109,8 +1109,9 @@ impl Decoder {
             && conv.dtype()? == DType::Float32
         {
             let z_flat = z.reshape(&[1, t, nh * vd])?;
+            let allow_nax = super::super::precision::Plan::current().allow_nax_accum();
             if let Some(local_ckpt) = ckpt_row {
-                if let Some((y, next_state, next_hist, ckpt_state, ckpt_hist)) =
+                let ckpt_res = if allow_nax {
                     crate::kernels::qwen4::metal::gdn_prefill_fused_ckpt(
                         &qkv,
                         &z_flat,
@@ -1127,7 +1128,25 @@ impl Decoder {
                         c.output_gate_type == "sigmoid",
                         local_ckpt,
                     )?
-                {
+                } else {
+                    crate::kernels::qwen4::metal::gdn_prefill_fused_ckpt_force_non_nax(
+                        &qkv,
+                        &z_flat,
+                        &a,
+                        &b,
+                        &conv,
+                        &scale,
+                        &dt,
+                        &norm,
+                        cache.recurrent.as_ref(),
+                        cache.conv.as_ref(),
+                        c.rms_norm_eps as f32,
+                        self.gguf(),
+                        c.output_gate_type == "sigmoid",
+                        local_ckpt,
+                    )?
+                };
+                if let Some((y, next_state, next_hist, ckpt_state, ckpt_hist)) = ckpt_res {
                     self.submit_state(
                         &[&next_state, &next_hist, &ckpt_state, &ckpt_hist],
                         "qwen4::batch::recurrent_state",
@@ -1144,31 +1163,50 @@ impl Decoder {
                         &format!("{g}.ssm_out.weight"),
                     );
                 }
-            } else if let Some((y, next_state, next_hist)) =
-                crate::kernels::qwen4::metal::gdn_prefill_fused(
-                    &qkv,
-                    &z_flat,
-                    &a,
-                    &b,
-                    &conv,
-                    &scale,
-                    &dt,
-                    &norm,
-                    cache.recurrent.as_ref(),
-                    cache.conv.as_ref(),
-                    c.rms_norm_eps as f32,
-                    self.gguf(),
-                    c.output_gate_type == "sigmoid",
-                )?
-            {
-                self.submit_state(&[&next_state, &next_hist], "qwen4::batch::recurrent_state")?;
-                cache.recurrent = Some(next_state);
-                cache.conv = Some(next_hist);
-                return self.linear(
-                    &y,
-                    &format!("{p}.out_proj.weight"),
-                    &format!("{g}.ssm_out.weight"),
-                );
+            } else {
+                let fused_res = if allow_nax {
+                    crate::kernels::qwen4::metal::gdn_prefill_fused(
+                        &qkv,
+                        &z_flat,
+                        &a,
+                        &b,
+                        &conv,
+                        &scale,
+                        &dt,
+                        &norm,
+                        cache.recurrent.as_ref(),
+                        cache.conv.as_ref(),
+                        c.rms_norm_eps as f32,
+                        self.gguf(),
+                        c.output_gate_type == "sigmoid",
+                    )?
+                } else {
+                    crate::kernels::qwen4::metal::gdn_prefill_fused_force_non_nax(
+                        &qkv,
+                        &z_flat,
+                        &a,
+                        &b,
+                        &conv,
+                        &scale,
+                        &dt,
+                        &norm,
+                        cache.recurrent.as_ref(),
+                        cache.conv.as_ref(),
+                        c.rms_norm_eps as f32,
+                        self.gguf(),
+                        c.output_gate_type == "sigmoid",
+                    )?
+                };
+                if let Some((y, next_state, next_hist)) = fused_res {
+                    self.submit_state(&[&next_state, &next_hist], "qwen4::batch::recurrent_state")?;
+                    cache.recurrent = Some(next_state);
+                    cache.conv = Some(next_hist);
+                    return self.linear(
+                        &y,
+                        &format!("{p}.out_proj.weight"),
+                        &format!("{g}.ssm_out.weight"),
+                    );
+                }
             }
         }
         if self.prefill_ckpt.is_some() {

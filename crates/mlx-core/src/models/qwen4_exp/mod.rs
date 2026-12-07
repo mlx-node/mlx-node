@@ -49,11 +49,12 @@ pub use load_plan::{Qwen4ExpContextEstimate, estimate_qwen4_exp_context_window};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use memory::{draft_state_bytes, flash_next_config, prefill_scratch, row_state_bytes};
 
-/// MLX's own `MLX_ENABLE_TF32` (default on). The NAX kernels refuse TF32-off
-/// processes in C++; the Rust callers check the same setting first so a
-/// refused window is never entered tentatively.
+/// MLX's own `MLX_ENABLE_TF32` (default on), governed by [`precision::Plan`].
+/// The NAX kernels refuse TF32-off processes in C++; the Rust callers check
+/// the same setting first so a refused window is never entered tentatively.
+#[inline]
 pub fn tf32_enabled() -> bool {
-    std::env::var_os("MLX_ENABLE_TF32").is_none_or(|value| value != "0")
+    precision::Plan::current().allow_tf32()
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -76,28 +77,28 @@ pub fn with_cuda_qwen4_fast<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Whether Wave A fused CUDA kernels for `qwen4_exp` are enabled.
-///
-/// Default on whenever CUDA GPU execution is active; set `MLX_QWEN4_CUDA_FAST=0`
-/// to fall back to the Phase 0 generic MLX path for A/B parity testing.
+/// Pure-CPU route predicate backing [`cuda_qwen4_fast_enabled`]: honors the
+/// test override [`with_cuda_qwen4_fast`], then [`precision::Plan::current`]
+/// (which mirrors `MLX_QWEN4_CUDA_FAST` and caches in a `OnceLock` outside tests).
 #[inline]
-pub fn cuda_qwen4_fast_enabled() -> bool {
-    if !crate::accelerator::cuda_ops_available() {
+pub(crate) fn cuda_qwen4_fast_enabled_for(cuda_available: bool) -> bool {
+    if !cuda_available {
         return false;
     }
     #[cfg(any(test, feature = "test-hooks"))]
     if let Some(val) = CUDA_QWEN4_FAST_OVERRIDE.with(|c| c.get()) {
         return val;
     }
-    #[cfg(any(test, feature = "test-hooks"))]
-    {
-        std::env::var_os("MLX_QWEN4_CUDA_FAST").is_none_or(|v| v != "0")
-    }
-    #[cfg(not(any(test, feature = "test-hooks")))]
-    {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| std::env::var_os("MLX_QWEN4_CUDA_FAST").is_none_or(|v| v != "0"))
-    }
+    precision::Plan::current().allow_cuda_fast()
+}
+
+/// Whether Wave A fused CUDA kernels for `qwen4_exp` are enabled.
+///
+/// Default on whenever CUDA GPU execution is active; set `MLX_QWEN4_CUDA_FAST=0`
+/// or `MLX_QWEN4_PLAN=exact` to fall back to the Phase 0 generic MLX path.
+#[inline]
+pub fn cuda_qwen4_fast_enabled() -> bool {
+    cuda_qwen4_fast_enabled_for(crate::accelerator::cuda_ops_available())
 }
 
 #[cfg(any(test, feature = "test-hooks"))]

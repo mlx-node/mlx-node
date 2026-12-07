@@ -13,8 +13,11 @@ use std::path::Path;
 
 use mlx_core::array::{DType, MxArray};
 use mlx_core::models::qwen4_exp::config::Config;
-use mlx_core::models::qwen4_exp::decoder::Decoder;
-use mlx_core::models::qwen4_exp::precision::{Plan, with_plan};
+use mlx_core::models::qwen4_exp::decoder::{Decoder, prefix_state_fp32_enabled};
+use mlx_core::models::qwen4_exp::precision::{
+    Plan, cpp_int8_prefill_disabled, cpp_moe_bm64_policy, cpp_nax_disabled, with_plan,
+};
+use mlx_core::models::qwen4_exp::tf32_enabled;
 use mlx_core::models::qwen4_exp::weights::Store;
 
 /// Checkpoints for the FR-256 recurrent-state drift regression.
@@ -410,6 +413,23 @@ fn lossy_gate_math_and_negative_controls() {
         "expected KL, flip-rate, and drift-slope failures, got {:?}",
         verdict.failures
     );
+
+    // 4. Verify `with_plan(Plan::EXACT, ...)` genuinely flips the governed NAX,
+    //    BM64, INT8-prefill, TF32, and prefix-state route predicates (pure CPU).
+    with_plan(Plan::EXACT, || {
+        assert!(!tf32_enabled());
+        assert!(prefix_state_fp32_enabled());
+        assert!(cpp_nax_disabled());
+        assert_eq!(cpp_moe_bm64_policy(), 0);
+        assert!(cpp_int8_prefill_disabled());
+    });
+    with_plan(Plan::DEFAULT_FAST, || {
+        assert!(tf32_enabled());
+        assert!(!prefix_state_fp32_enabled());
+        assert!(!cpp_nax_disabled());
+        assert_eq!(cpp_moe_bm64_policy(), -1);
+        assert!(!cpp_int8_prefill_disabled());
+    });
 }
 
 #[test]

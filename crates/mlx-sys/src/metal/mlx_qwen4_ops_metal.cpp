@@ -1,5 +1,6 @@
 #include "mlx_common.h"
 #include "mlx_kquant.h"
+#include "mlx_qwen4_precision.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -343,13 +344,14 @@ inline uint32_t floor_pow2_u32(size_t n) {
   return p;
 }
 
-inline bool qwen4_nax_enabled(mlx::core::metal::Device &d) {
-  static const bool force_non_nax = [] {
-    const char *v = std::getenv("MLX_QWEN4_FORCE_NON_NAX");
-    return v && v[0] != '\0' && v[0] != '0';
-  }();
-  return !force_non_nax && mlx::core::metal::is_nax_available() &&
+inline bool qwen4_nax_hw_enabled(mlx::core::metal::Device &d) {
+  return mlx::core::metal::is_nax_available() &&
          d.get_architecture_gen() >= 17;
+}
+
+inline bool qwen4_nax_enabled(mlx::core::metal::Device &d) {
+  return !mlx::core::qwen4_precision::nax_disabled() &&
+         qwen4_nax_hw_enabled(d);
 }
 
 struct Qwen4InjectNormParams {
@@ -1891,7 +1893,8 @@ public:
         max_blocks_(max_blocks),
         inline_tiles_(std::move(inline_tiles)),
         max_span_len_(max_span_len),
-        emit_scores_(emit_scores) {}
+        emit_scores_(emit_scores),
+        allow_nax_(!mlx::core::qwen4_precision::nax_disabled()) {}
 
   DEFINE_NAME(Qwen4PagedIndexerSelect)
 
@@ -1901,6 +1904,7 @@ public:
     return topk_ == o.topk_ && max_blocks_ == o.max_blocks_ &&
            max_span_len_ == o.max_span_len_ &&
            emit_scores_ == o.emit_scores_ &&
+           allow_nax_ == o.allow_nax_ &&
            inline_tiles_ == o.inline_tiles_;
   }
 
@@ -1987,7 +1991,7 @@ public:
         {static_cast<int>(scratch_rows), static_cast<int>(score_stride)},
         mlx::core::float32, enc);
 
-    const bool nax_avail = qwen4_nax_enabled(d);
+    const bool nax_avail = allow_nax_ && qwen4_nax_hw_enabled(d);
     auto *score_nax_pipe = nax_avail
         ? try_get_cached_qwen4_aot_pipe(d, "paged_indexer", "qwen4_paged_indexer_score_nax")
         : nullptr;
@@ -2050,6 +2054,7 @@ private:
   std::vector<uint32_t> inline_tiles_;
   uint32_t max_span_len_;
   bool emit_scores_;
+  bool allow_nax_;
 };
 
 // ============================================================================
@@ -2314,7 +2319,8 @@ public:
         has_inject_(has_inject),
         post_scale_(post_scale),
         n_down_(n_down),
-        n_inj_(n_inj) {}
+        n_inj_(n_inj),
+        allow_nax_(!mlx::core::qwen4_precision::nax_disabled()) {}
 
   DEFINE_NAME(Qwen4HcDownInject)
 
@@ -2323,7 +2329,8 @@ public:
     const auto &o = static_cast<const Qwen4HcDownInject &>(other);
     return is_tiled64_ == o.is_tiled64_ && has_biases_ == o.has_biases_ &&
            has_inject_ == o.has_inject_ && post_scale_ == o.post_scale_ &&
-           n_down_ == o.n_down_ && n_inj_ == o.n_inj_;
+           n_down_ == o.n_down_ && n_inj_ == o.n_inj_ &&
+           allow_nax_ == o.allow_nax_;
   }
 
   std::vector<Shape> output_shapes(const std::vector<array> &inputs) override {
@@ -2369,7 +2376,7 @@ public:
       // inputs: [x, plane0, meta (, w_inject)]
       const uint32_t inj_tgs = has_inject_ ? n_inj_ : 0u;
       const uint32_t G = K / 32u;
-      if (qwen4_nax_enabled(d) && M >= 5u && M <= 16u &&
+      if (allow_nax_ && qwen4_nax_hw_enabled(d) && M >= 5u && M <= 16u &&
           (n_down_ % 16u) == 0u && (K % 32u) == 0u && G >= 32u &&
           d.mtl_device()->supportsFamily(MTL::GPUFamilyApple10)) {
         const int raw_cores = mlx_gpu_core_count();
@@ -2495,6 +2502,7 @@ private:
   float post_scale_;
   uint32_t n_down_;
   uint32_t n_inj_;
+  bool allow_nax_;
 };
 
 class Qwen4InjectNormHcDownInject final : public mlx::core::Primitive {
@@ -3221,14 +3229,18 @@ static_assert(sizeof(Qwen4LmHeadParams) == 32, "Qwen4LmHeadParams ABI");
 class Qwen4LmHeadQ8Argmax final : public mlx::core::UnaryPrimitive {
 public:
   Qwen4LmHeadQ8Argmax(mlx::core::Stream s, uint32_t rows, bool round_bf16)
-      : UnaryPrimitive(s), rows_(rows), round_bf16_(round_bf16) {}
+      : UnaryPrimitive(s),
+        rows_(rows),
+        round_bf16_(round_bf16),
+        allow_nax_(!mlx::core::qwen4_precision::nax_disabled()) {}
 
   DEFINE_NAME(Qwen4LmHeadQ8Argmax)
 
   bool is_equivalent(const mlx::core::Primitive &other) const override {
     if (typeid(*this) != typeid(other)) return false;
     const auto &o = static_cast<const Qwen4LmHeadQ8Argmax &>(other);
-    return rows_ == o.rows_ && round_bf16_ == o.round_bf16_;
+    return rows_ == o.rows_ && round_bf16_ == o.round_bf16_ &&
+           allow_nax_ == o.allow_nax_;
   }
 
   std::vector<Shape> output_shapes(const std::vector<array> &) override {
@@ -3250,7 +3262,7 @@ public:
     const uint32_t V = static_cast<uint32_t>(bound[1].shape(0));
     const uint32_t K = static_cast<uint32_t>(bound[1].shape(1)) * 4u;
     const uint32_t M = rows_;
-    const bool use_nax = qwen4_nax_enabled(d) && M >= 3u;
+    const bool use_nax = allow_nax_ && qwen4_nax_hw_enabled(d) && M >= 3u;
     const uint32_t tile_n = use_nax ? 64u : 32u;
     const uint32_t num_splits = (V + tile_n - 1u) / tile_n;
 
@@ -3298,19 +3310,24 @@ public:
 private:
   uint32_t rows_;
   bool round_bf16_;
+  bool allow_nax_;
 };
 
 class Qwen4LmHeadQ6kArgmax final : public mlx::core::UnaryPrimitive {
 public:
   Qwen4LmHeadQ6kArgmax(mlx::core::Stream s, uint32_t rows, bool round_bf16)
-      : UnaryPrimitive(s), rows_(rows), round_bf16_(round_bf16) {}
+      : UnaryPrimitive(s),
+        rows_(rows),
+        round_bf16_(round_bf16),
+        allow_nax_(!mlx::core::qwen4_precision::nax_disabled()) {}
 
   DEFINE_NAME(Qwen4LmHeadQ6kArgmax)
 
   bool is_equivalent(const mlx::core::Primitive &other) const override {
     if (typeid(*this) != typeid(other)) return false;
     const auto &o = static_cast<const Qwen4LmHeadQ6kArgmax &>(other);
-    return rows_ == o.rows_ && round_bf16_ == o.round_bf16_;
+    return rows_ == o.rows_ && round_bf16_ == o.round_bf16_ &&
+           allow_nax_ == o.allow_nax_;
   }
 
   std::vector<Shape> output_shapes(const std::vector<array> &) override {
@@ -3332,7 +3349,7 @@ public:
     const uint32_t V = static_cast<uint32_t>(bound[1].shape(0));
     const uint32_t K = (static_cast<uint32_t>(bound[1].shape(1)) / 6u) * 32u;
     const uint32_t M = rows_;
-    const bool use_nax = qwen4_nax_enabled(d) && M >= 3u;
+    const bool use_nax = allow_nax_ && qwen4_nax_hw_enabled(d) && M >= 3u;
     const uint32_t num_splits = V / 64u;
 
     auto *stage1_pipe = get_cached_qwen4_aot_pipe(
@@ -3381,6 +3398,7 @@ public:
 private:
   uint32_t rows_;
   bool round_bf16_;
+  bool allow_nax_;
 };
 #endif
 

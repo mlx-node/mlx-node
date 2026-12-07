@@ -935,7 +935,10 @@ impl Decoder {
         g: &str,
     ) -> Result<GdnProjections> {
         let rows = x.shape_at(1)?;
-        let q_in = if self.verification.is_none() {
+        let q_in = if self.verification.is_none()
+            && self.precision.allow_int8_prefill()
+            && super::super::precision::Plan::current().allow_int8_prefill()
+        {
             crate::kernels::qwen4::metal::QuantizedPrefillInput::try_new(x)?
         } else {
             None
@@ -1128,7 +1131,10 @@ impl Decoder {
     ) -> Result<AttentionProjections> {
         let p = format!("layers.{i}.self_attn");
         let g = format!("blk.{i}");
-        let q_in = if self.verification.is_none() {
+        let q_in = if self.verification.is_none()
+            && self.precision.allow_int8_prefill()
+            && super::super::precision::Plan::current().allow_int8_prefill()
+        {
             crate::kernels::qwen4::metal::QuantizedPrefillInput::try_new(x)?
         } else {
             None
@@ -1254,7 +1260,10 @@ impl Decoder {
     ) -> Result<(MxArray, MxArray)> {
         let p = format!("layers.{i}.mlp");
         let g = format!("blk.{i}");
-        let q_in = if self.verification.is_none() {
+        let q_in = if self.verification.is_none()
+            && self.precision.allow_int8_prefill()
+            && super::super::precision::Plan::current().allow_int8_prefill()
+        {
             crate::kernels::qwen4::metal::QuantizedPrefillInput::try_new(x)?
         } else {
             None

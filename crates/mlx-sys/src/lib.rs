@@ -4169,6 +4169,12 @@ unsafe extern "C-unwind" {
     /// `F_NOCACHE` reader on macOS (`u64::MAX` when disabled or non-Apple).
     pub fn mlx_safetensors_nocache_threshold_bytes() -> u64;
 
+    /// TEST-ONLY (pure CPU): verifies `NocacheFdReader::read_range_parallel`
+    /// drains every active worker future before unwinding when any slice throws.
+    pub fn mlx_nocache_reader_test_parallel_exception_drain(
+        path: *const std::os::raw::c_char,
+    ) -> bool;
+
     /// Load safetensors file with explicit `F_NOCACHE` mode selection:
     /// `0` = auto (env + threshold), `>0` = force `F_NOCACHE` (Apple), `<0` = force cached.
     pub fn mlx_load_safetensors_with_nocache(
@@ -5418,6 +5424,18 @@ unsafe extern "C" {
         out_down: *mut *mut mlx_array,
         out_inject: *mut *mut mlx_array,
     ) -> bool;
+
+    /// Set thread-local `qwen4_exp` precision Plan bitmask override (`-1` clears).
+    /// Returns the previous thread-local value.
+    pub fn mlx_qwen4_set_thread_plan(bits: i32) -> i32;
+    /// Set process-wide default `qwen4_exp` precision Plan bitmask (`-1` clears).
+    pub fn mlx_qwen4_set_default_plan(bits: i32);
+    /// Pure-CPU query: true when NAX accumulation is disabled by Plan or env.
+    pub fn mlx_qwen4_nax_disabled() -> bool;
+    /// Pure-CPU query: Metal MoE BM64 policy (`0` = off, `1` = on, `-1` = auto).
+    pub fn mlx_qwen4_moe_bm64_policy() -> i32;
+    /// Pure-CPU query: true when Plan explicitly disables Metal INT8 prefill act.
+    pub fn mlx_qwen4_int8_prefill_disabled() -> bool;
 
     pub fn mlx_qwen4_hc_inject_scale_bf16(w: *mut mlx_array, inv_hc: f32) -> *mut mlx_array;
 
@@ -7483,4 +7501,33 @@ pub fn gguf_planes_use_test_library() {
     }
     // SAFETY: a NUL-terminated path; the bridge copies it.
     unsafe { mlx_test_gguf_planes_test_library(GGUF_PLANES_TEST_METALLIB.as_ptr()) }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod nocache_reader_tests {
+    use super::*;
+
+    #[test]
+    fn nocache_reader_parallel_exception_drains_all_workers() {
+        let path = std::env::temp_dir().join(format!(
+            "mlx_nocache_parallel_drain_{}_{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let file = std::fs::File::create(&path).expect("create sparse 32 MiB test file");
+            file.set_len(32 * 1024 * 1024)
+                .expect("set_len 32 MiB sparse file");
+        }
+        let c_path = std::ffi::CString::new(path.to_str().expect("utf-8 temp path")).unwrap();
+        let ok = unsafe { mlx_nocache_reader_test_parallel_exception_drain(c_path.as_ptr()) };
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            ok,
+            "NocacheFdReader::read_range_parallel must wait for all worker futures to complete before unwinding on exception"
+        );
+    }
 }

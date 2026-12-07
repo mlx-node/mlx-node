@@ -44,4 +44,9 @@ bool nocache_read_raw_range(
     uint8_t* out,
     size_t out_len) noexcept;
 
+/// Pure-CPU self-test verifying `NocacheFdReader::read_range_parallel` drains
+/// every background worker future BEFORE unwinding when the final calling-thread
+/// slice (or a worker slice) throws. Requires a `>= 32 MiB` regular file at `path`.
+bool nocache_reader_selftest_parallel_exception_drain(const char* path) noexcept;
+
 }  // namespace mlx_node

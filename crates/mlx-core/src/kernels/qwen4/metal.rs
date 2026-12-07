@@ -2244,10 +2244,9 @@ pub fn gdn_prefill_fused(
     )
 }
 
-/// Test-only variant of [`gdn_prefill_fused`] that forces the sequential
-/// non-NAX scan path on the `Qwen4GdnPrefill` primitive without mutating
-/// process-wide environment variables.
-#[cfg(any(test, feature = "test-hooks"))]
+/// Variant of [`gdn_prefill_fused`] that forces the sequential non-NAX scan
+/// path on the `Qwen4GdnPrefill` primitive (used by `Plan::EXACT` and parity
+/// tests without mutating process-wide environment variables).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn gdn_prefill_fused_force_non_nax(
@@ -2391,9 +2390,8 @@ pub fn gdn_prefill_fused_ckpt(
     )
 }
 
-/// Test-only variant of [`gdn_prefill_fused_ckpt`] that forces the sequential
-/// non-NAX scan path on `Qwen4GdnPrefill`.
-#[cfg(any(test, feature = "test-hooks"))]
+/// Variant of [`gdn_prefill_fused_ckpt`] that forces the sequential non-NAX
+/// scan path on `Qwen4GdnPrefill` (used by `Plan::EXACT` and parity tests).
 #[inline]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn gdn_prefill_fused_ckpt_force_non_nax(

@@ -9,7 +9,7 @@ use napi::Result;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CudaQ8PrefillMode {
+pub(in super::super) enum CudaQ8PrefillMode {
     /// Per-row INT8 activation quant (`gs_shift = 0`, peak ~113 TOPS).
     Row,
     /// Grouped INT8 activation quant (`gs_shift = -1` -> auto GS=256 / GS=128).
@@ -20,7 +20,7 @@ enum CudaQ8PrefillMode {
     Cublas,
 }
 
-fn cuda_q8_prefill_mode() -> CudaQ8PrefillMode {
+pub(in super::super) fn cuda_q8_prefill_mode() -> CudaQ8PrefillMode {
     if !super::super::precision::Plan::current().allow_cuda_int8_q8_prefill() {
         return CudaQ8PrefillMode::Bf16;
     }
@@ -48,7 +48,9 @@ fn cuda_q8_prefill_mode() -> CudaQ8PrefillMode {
 /// (e.g. `attn_kv` `N=1024` at `R <= 8`).
 #[inline]
 fn dense_nax_worthwhile(n: i64, rows: i64) -> bool {
-    (5..=16).contains(&rows) && (n > 1024 || (n == 1024 && rows > 8))
+    super::super::precision::Plan::current().allow_nax_accum()
+        && (5..=16).contains(&rows)
+        && (n > 1024 || (n == 1024 && rows > 8))
 }
 
 /// Whether AOT `qwen4_q8_sym_nax_m16` (4-SG, 128 cols/TG, zero biases read,
@@ -57,7 +59,9 @@ fn dense_nax_worthwhile(n: i64, rows: i64) -> bool {
 /// `M = 4` for `B = 1` verify).
 #[inline]
 fn dense_sym_nax_worthwhile(n: i64, rows: i64) -> bool {
-    (3..=16).contains(&rows) && n > 1024
+    super::super::precision::Plan::current().allow_nax_accum()
+        && (3..=16).contains(&rows)
+        && n > 1024
 }
 
 impl Weight {

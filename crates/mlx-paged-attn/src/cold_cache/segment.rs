@@ -9,7 +9,7 @@
 //!   - `[128..128 + payload_len)`: exact `encode_block` SafeTensors bytes.
 //!   - `[128 + payload_len..slot_bytes)`: zero padding.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::sync::Arc;
@@ -32,12 +32,18 @@ pub(super) const MAX_RESTORE_COALESCE_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(super) const SEGMENT_HEADER_BYTES: u64 = IO_ALIGN as u64;
 pub(super) const RECORD_HEADER_BYTES: usize = 128;
+pub(super) const TOMBSTONE_SLOT_BYTES: u64 = IO_ALIGN as u64;
+
+pub(super) const REC_FLAG_DATA: u32 = 0;
+pub(super) const REC_FLAG_TOMBSTONE: u32 = 1;
 
 const SEG_MAGIC: &[u8; 8] = b"MLXCSEG1";
 const REC_MAGIC: &[u8; 8] = b"MLXCREC1";
 const SEG_VERSION: u32 = 1;
 const SEG_PREFIX: &str = "seg-";
 const SEG_SUFFIX: &str = ".coldseg";
+const SEG_TEMP_PREFIX: &str = ".seg-";
+const SEG_TEMP_SUFFIX: &str = ".tmp";
 
 /// Storage mode for KV blocks inside [`super::ColdCacheManager`].
 ///
@@ -100,6 +106,18 @@ pub(super) struct SegmentMeta {
     pub sealed: bool,
     pub max_last_access: u128,
     pub live_keys: HashSet<ColdCacheKey>,
+    /// Older segment IDs whose on-disk data records are suppressed by tombstones
+    /// persisted in this segment. This segment must not be reclaimed until every
+    /// ID in `tombstone_deps` is no longer present in `SegmentTable::segments`.
+    pub tombstone_deps: HashSet<u64>,
+}
+
+impl SegmentMeta {
+    pub(super) fn has_live_tombstone_deps(&self, segments: &BTreeMap<u64, SegmentMeta>) -> bool {
+        self.tombstone_deps
+            .iter()
+            .any(|dep| *dep != self.id && segments.contains_key(dep))
+    }
 }
 
 /// Table of all open `.coldseg` segments in a cache directory.
@@ -110,27 +128,72 @@ pub(super) struct SegmentTable {
     /// True while the writer thread has an uncommitted `pwritev`+`fsync` in
     /// flight on `active_seg_id` outside the `index` lock.
     pub active_seg_busy: bool,
-    pub next_seg_id: u64,
+    pub last_seg_id: u64,
+    nonce_counter: u64,
+    /// Exact set of surviving segment IDs that contain an on-disk data record
+    /// for each key (including older superseded copies). Used to compute exact
+    /// `tombstone_deps` without falsely pinning tombstones to unrelated segments.
+    pub data_segs_by_key: HashMap<ColdCacheKey, HashSet<u64>>,
 }
 
 impl SegmentTable {
-    pub(super) fn allocate_seg_id(&mut self) -> u64 {
-        let id = self.next_seg_id;
-        self.next_seg_id = self.next_seg_id.saturating_add(1);
+    /// Allocate a strictly monotonic, cross-process collision-resistant 64-bit
+    /// segment ID: high 44 bits = Unix milliseconds, low 20 bits = mixed
+    /// process/timestamp/counter entropy.
+    pub(super) fn allocate_unique_seg_id(&mut self, created_ns: u128) -> u64 {
+        self.nonce_counter = self.nonce_counter.wrapping_add(1);
+        let ms = ((created_ns / 1_000_000) as u64) & 0x0FFF_FFFF_FFFF;
+        // SplitMix64 avalanche over PID, sub-ms nanoseconds, and counter.
+        let mut z = ((std::process::id() as u64) << 32)
+            ^ (created_ns as u64)
+            ^ self.nonce_counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let mut id = (ms << 20) | (z & 0xF_FFFF);
+        if id == 0 || id <= self.last_seg_id {
+            id = self.last_seg_id.saturating_add(1);
+        }
+        while self.segments.contains_key(&id) {
+            id = id.saturating_add(1);
+        }
+        self.last_seg_id = id;
         id
+    }
+
+    pub(super) fn next_temp_nonce(&mut self) -> u64 {
+        self.nonce_counter = self.nonce_counter.wrapping_add(1);
+        self.nonce_counter
     }
 
     pub(super) fn is_busy_active(&self, seg_id: u64) -> bool {
         self.active_seg_busy && self.active_seg_id == Some(seg_id)
     }
 
+    pub(super) fn record_data_key(&mut self, seg_id: u64, key: ColdCacheKey) {
+        self.data_segs_by_key.entry(key).or_default().insert(seg_id);
+    }
+
     pub(super) fn record_live_key(&mut self, seg_id: u64, key: ColdCacheKey, last_access: u128) {
+        self.record_data_key(seg_id, key);
         if let Some(seg) = self.segments.get_mut(&seg_id) {
             seg.live_keys.insert(key);
             if last_access > seg.max_last_access {
                 seg.max_last_access = last_access;
             }
         }
+    }
+
+    /// Return all surviving segment IDs (excluding `tomb_seg_id`) that hold an
+    /// on-disk data record for `key`.
+    pub(super) fn tombstone_deps_for_key(&self, key: &ColdCacheKey, tomb_seg_id: u64) -> Vec<u64> {
+        let Some(segs) = self.data_segs_by_key.get(key) else {
+            return Vec::new();
+        };
+        segs.iter()
+            .copied()
+            .filter(|&id| id != tomb_seg_id && self.segments.contains_key(&id))
+            .collect()
     }
 
     pub(super) fn touch_segment(&mut self, seg_id: u64, last_access: u128) {
@@ -141,33 +204,93 @@ impl SegmentTable {
         }
     }
 
-    /// Removes `key` from `seg_id`'s live set. Returns `Some((file_name, write_cursor))`
-    /// if the segment is now dead (`live_keys.is_empty()`), not busy, and safe to
-    /// unlink immediately (removing it from `self.segments` and clearing
-    /// `active_seg_id` if applicable).
-    pub(super) fn remove_live_key_and_take_if_dead(
+    /// Clear `removed_seg_id` from every surviving segment's `tombstone_deps`
+    /// and from `data_segs_by_key`.
+    pub(super) fn on_segment_removed(&mut self, removed_seg_id: u64) {
+        for seg in self.segments.values_mut() {
+            seg.tombstone_deps.remove(&removed_seg_id);
+        }
+        self.data_segs_by_key.retain(|_, segs| {
+            segs.remove(&removed_seg_id);
+            !segs.is_empty()
+        });
+    }
+
+    /// Reap all non-busy segments with zero live keys and zero surviving
+    /// `tombstone_deps` (cascading until fixed point). Returns `(file_name, write_cursor)`
+    /// pairs removed from `self.segments`.
+    pub(super) fn take_all_dead_reclaimable(&mut self) -> Vec<(String, u64)> {
+        let mut reclaimed = Vec::new();
+        loop {
+            let next_dead = self
+                .segments
+                .values()
+                .find(|seg| {
+                    seg.live_keys.is_empty()
+                        && !self.is_busy_active(seg.id)
+                        && !seg.has_live_tombstone_deps(&self.segments)
+                })
+                .map(|seg| seg.id);
+            let Some(dead_id) = next_dead else {
+                break;
+            };
+            if let Some(seg) = self.segments.remove(&dead_id) {
+                if self.active_seg_id == Some(dead_id) {
+                    self.active_seg_id = None;
+                }
+                self.on_segment_removed(dead_id);
+                reclaimed.push((seg.file_name, seg.write_cursor));
+            }
+        }
+        reclaimed
+    }
+
+    /// Removes `key` from `seg_id`'s live set and cascades cleanup of any
+    /// segments that are now dead (zero live keys, zero live tombstone deps,
+    /// and not busy). Returns all reclaimed `(file_name, write_cursor)` pairs.
+    pub(super) fn remove_live_key_and_reap_dead(
         &mut self,
         seg_id: u64,
         key: &ColdCacheKey,
-    ) -> Option<(String, u64)> {
-        let is_dead_and_reclaimable = {
-            let seg = self.segments.get_mut(&seg_id)?;
+    ) -> Vec<(String, u64)> {
+        if let Some(seg) = self.segments.get_mut(&seg_id) {
             seg.live_keys.remove(key);
-            seg.live_keys.is_empty() && !self.is_busy_active(seg_id)
-        };
-        if is_dead_and_reclaimable {
-            let seg = self.segments.remove(&seg_id)?;
-            if self.active_seg_id == Some(seg_id) {
-                self.active_seg_id = None;
-            }
-            return Some((seg.file_name, seg.write_cursor));
         }
-        None
+        self.take_all_dead_reclaimable()
     }
 }
 
 pub(super) fn segment_file_name(seg_id: u64) -> String {
     format!("{SEG_PREFIX}{seg_id:016x}{SEG_SUFFIX}")
+}
+
+/// Private staging temp filename for a segment whose Page 0 + first batch are
+/// being written and `fsync`ed before atomic no-clobber publication.
+pub(super) fn segment_temp_file_name(seg_id: u64, pid: u32, nonce: u64) -> String {
+    format!("{SEG_TEMP_PREFIX}{seg_id:016x}.{pid}.{nonce}{SEG_TEMP_SUFFIX}")
+}
+
+/// Strict parser for `.seg-{16 lowercase hex}.{pid}.{nonce}.tmp`, returning `pid`.
+pub(super) fn parse_segment_temp_pid(name: &str) -> Option<u32> {
+    let body = name
+        .strip_prefix(SEG_TEMP_PREFIX)?
+        .strip_suffix(SEG_TEMP_SUFFIX)?;
+    let mut parts = body.split('.');
+    let (Some(seg_hex), Some(pid_str), Some(nonce_str), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    if seg_hex.len() != 16
+        || !seg_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        || nonce_str.is_empty()
+        || !nonce_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    pid_str.parse::<u32>().ok()
 }
 
 /// Strict parser for `seg-{16 lowercase hex}.coldseg`.
@@ -239,7 +362,7 @@ pub(super) fn encode_record_aligned(
     let mut buf = AlignedIoBuf::new(slot_usize)?;
     let dst = buf.as_mut_slice();
     dst[0..8].copy_from_slice(REC_MAGIC);
-    dst[8..12].copy_from_slice(&0u32.to_le_bytes()); // flags
+    dst[8..12].copy_from_slice(&REC_FLAG_DATA.to_le_bytes());
     dst[12..16].copy_from_slice(&0u32.to_le_bytes()); // reserved
     dst[16..48].copy_from_slice(key.as_bytes());
     dst[48..80].copy_from_slice(fingerprint.as_bytes());
@@ -254,6 +377,30 @@ pub(super) fn encode_record_aligned(
     Ok((buf, slot_bytes))
 }
 
+/// Encode a 16 KiB-aligned durable tombstone record (`REC_FLAG_TOMBSTONE = 1`,
+/// `payload_len = 0`) so deleted keys inside shared segments never resurrect on
+/// restart.
+pub(super) fn encode_tombstone_aligned(
+    key: ColdCacheKey,
+    deleted_at: u128,
+) -> io::Result<AlignedIoBuf> {
+    let mut buf = AlignedIoBuf::new(IO_ALIGN)?;
+    let dst = buf.as_mut_slice();
+    dst[0..8].copy_from_slice(REC_MAGIC);
+    dst[8..12].copy_from_slice(&REC_FLAG_TOMBSTONE.to_le_bytes());
+    dst[12..16].copy_from_slice(&0u32.to_le_bytes()); // reserved
+    dst[16..48].copy_from_slice(key.as_bytes());
+    // bytes [48..80] stay zeroed (fingerprint-independent key deletion)
+    dst[80..88].copy_from_slice(&0u64.to_le_bytes()); // payload_len = 0
+    dst[88..96].copy_from_slice(&TOMBSTONE_SLOT_BYTES.to_le_bytes());
+    dst[96..112].copy_from_slice(&deleted_at.to_le_bytes());
+    let hdr_digest = sha256_prefix8(&dst[0..112]);
+    let pay_digest = sha256_prefix8(&[]);
+    dst[112..120].copy_from_slice(&hdr_digest);
+    dst[120..128].copy_from_slice(&pay_digest);
+    Ok(buf)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ParsedRecordHeader {
     pub key: ColdCacheKey,
@@ -262,6 +409,7 @@ pub(super) struct ParsedRecordHeader {
     pub slot_bytes: u64,
     pub last_access: u128,
     pub payload_digest: [u8; 8],
+    pub is_tombstone: bool,
 }
 
 pub(super) fn parse_record_header(buf: &[u8]) -> Option<ParsedRecordHeader> {
@@ -269,9 +417,11 @@ pub(super) fn parse_record_header(buf: &[u8]) -> Option<ParsedRecordHeader> {
         return None;
     }
     let flags = u32::from_le_bytes(buf[8..12].try_into().ok()?);
-    if flags != 0 {
-        return None;
-    }
+    let is_tombstone = match flags {
+        REC_FLAG_DATA => false,
+        REC_FLAG_TOMBSTONE => true,
+        _ => return None,
+    };
     let expected_hdr = sha256_prefix8(&buf[0..112]);
     if buf[112..120] != expected_hdr {
         return None;
@@ -286,6 +436,9 @@ pub(super) fn parse_record_header(buf: &[u8]) -> Option<ParsedRecordHeader> {
     let mut payload_digest = [0u8; 8];
     payload_digest.copy_from_slice(&buf[120..128]);
 
+    if is_tombstone && (payload_len != 0 || slot_bytes != TOMBSTONE_SLOT_BYTES) {
+        return None;
+    }
     let payload_usize = usize::try_from(payload_len).ok()?;
     let expected_slot = record_slot_bytes(payload_usize)?;
     if slot_bytes != expected_slot || slot_bytes < IO_ALIGN as u64 {
@@ -298,6 +451,7 @@ pub(super) fn parse_record_header(buf: &[u8]) -> Option<ParsedRecordHeader> {
         slot_bytes,
         last_access,
         payload_digest,
+        is_tombstone,
     })
 }
 
@@ -325,6 +479,7 @@ pub(super) struct RecoveredRecord {
     pub payload_len: u64,
     pub slot_bytes: u64,
     pub last_access: u128,
+    pub is_tombstone: bool,
 }
 
 /// Walk a `.coldseg` file on startup using 16 KiB-aligned `pread`s.
@@ -375,6 +530,7 @@ pub(super) fn scan_segment_for_recovery(
                 payload_len: hdr.payload_len,
                 slot_bytes: hdr.slot_bytes,
                 last_access: hdr.last_access,
+                is_tombstone: hdr.is_tombstone,
             },
             hdr,
         ));

@@ -2133,7 +2133,7 @@ mod tests {
             }
             let mut hasher = sha2::Sha256::new();
             hasher.update(b"mlx-node:cold-shard-full:v1\0");
-            hasher.update(&(total_bytes as u64).to_le_bytes());
+            hasher.update((total_bytes as u64).to_le_bytes());
 
             let mut chunk = AlignedDigestBuf::new(1024 * 1024).unwrap();
             let mut written = 0usize;

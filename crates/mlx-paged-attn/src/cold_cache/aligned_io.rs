@@ -49,7 +49,7 @@ pub(super) fn preallocate_segment(file: &File, bytes: u64) {
     };
     let fd = file.as_raw_fd();
     let mut store = libc::fstore_t {
-        fst_flags: (libc::F_ALLOCATECONTIG | libc::F_ALLOCATEALL) as u32,
+        fst_flags: libc::F_ALLOCATECONTIG | libc::F_ALLOCATEALL,
         fst_posmode: libc::F_PEOFPOSMODE,
         fst_offset: 0,
         fst_length: len,
@@ -58,7 +58,7 @@ pub(super) fn preallocate_segment(file: &File, bytes: u64) {
     // SAFETY: `store` is a valid POD struct passed to macOS `F_PREALLOCATE`.
     let rc = unsafe { libc::fcntl(fd, libc::F_PREALLOCATE, &mut store) };
     if rc != 0 {
-        store.fst_flags = libc::F_ALLOCATEALL as u32;
+        store.fst_flags = libc::F_ALLOCATEALL;
         store.fst_bytesalloc = 0;
         let _ = unsafe { libc::fcntl(fd, libc::F_PREALLOCATE, &mut store) };
     }
@@ -484,8 +484,7 @@ where
     let limit = max_bytes.saturating_add(1);
     let buf_bytes = usize::try_from(limit)
         .unwrap_or(MAX_CHUNK)
-        .min(MAX_CHUNK)
-        .max(IO_ALIGN);
+        .clamp(IO_ALIGN, MAX_CHUNK);
     let mut aligned = AlignedIoBuf::new(buf_bytes)?;
     let mut out = Vec::new();
     let mut offset = 0u64;

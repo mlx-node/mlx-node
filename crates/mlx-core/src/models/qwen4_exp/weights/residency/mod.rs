@@ -107,26 +107,26 @@ pub fn tiled64_enabled() -> bool {
     {
         return false;
     }
-    !matches!(
-        std::env::var("MLX_QWEN4_TILED64")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("0" | "off" | "false" | "no")
-    )
+    super::super::precision::Plan::current().allow_tiled64()
 }
 
-/// True when Metal 4.0 NAX tensor-op hardware is available and
-/// `MLX_QWEN4_FORCE_NON_NAX` is not set (matching `force_non_nax_env()` in C++).
+/// Pure-CPU predicate backing [`metal_nax_active`]: combines hardware NAX
+/// availability with [`precision::Plan::current`] (`NAX_ACCUM`).
+#[cfg(test)]
+#[inline]
+pub(in super::super) fn metal_nax_active_for(hw_nax_available: bool) -> bool {
+    hw_nax_available && super::super::precision::Plan::current().allow_nax_accum()
+}
+
+/// True when Metal 4.0 NAX tensor-op hardware is available and permitted by
+/// [`precision::Plan::current`] (which mirrors `MLX_QWEN4_FORCE_NON_NAX` and
+/// `MLX_QWEN4_PLAN`). Short-circuits to `false` before querying Metal when
+/// `Plan` forbids NAX accumulation.
 pub(in super::super) fn metal_nax_active() -> bool {
-    if !unsafe { mlx_sys::mlx_metal_is_nax_available() } {
+    if !super::super::precision::Plan::current().allow_nax_accum() {
         return false;
     }
-    !std::env::var("MLX_QWEN4_FORCE_NON_NAX")
-        .ok()
-        .is_some_and(|v| !v.is_empty() && !v.starts_with('0'))
+    unsafe { mlx_sys::mlx_metal_is_nax_available() }
 }
 
 /// Whether in-place Splash Tiled64 dense `Q8_0` repacking is enabled on this host.
@@ -2305,10 +2305,15 @@ impl Store {
     fn build_mtp_bank_direct(&mut self, name: &str, d: &Tensor, rows: usize) -> Result<Weight> {
         let mut bank = d.direct_weight(name, rows)?;
         let row_bytes = d.row_bytes()?;
-        if row_bytes == 0 {
+        let width = d.width()?;
+        if row_bytes == 0 || width == 0 {
             return Err(err(format!("Qwen4 MTP bank {name} has zero row bytes")));
         }
-        let band_rows = (MAX_READ_BYTES as usize / row_bytes as usize).clamp(1, rows);
+        // `Tensor::range` enforces both `rows * row_bytes <= MAX_READ_BYTES`
+        // AND `rows * width * 4 <= MAX_READ_BYTES`; bound `band_rows` by the
+        // larger stride so Q4_K / Q5_K banks stream cleanly across bands.
+        let max_row_stride = row_bytes.max((width as u64).saturating_mul(4));
+        let band_rows = (MAX_READ_BYTES / max_row_stride).clamp(1, rows as u64) as usize;
         let file = File::open(&d.path).map_err(err)?;
         for start in (0..rows).step_by(band_rows) {
             let take = (rows - start).min(band_rows);

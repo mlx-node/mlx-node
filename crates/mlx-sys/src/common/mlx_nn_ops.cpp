@@ -1806,6 +1806,12 @@ uint64_t mlx_safetensors_nocache_threshold_bytes() {
     return mlx_node::safetensors_nocache_threshold_bytes();
 }
 
+/// TEST-ONLY (pure CPU): verifies `NocacheFdReader::read_range_parallel` drains
+/// every active worker future before unwinding on final-slice or worker errors.
+bool mlx_nocache_reader_test_parallel_exception_drain(const char* path) {
+    return mlx_node::nocache_reader_selftest_parallel_exception_drain(path);
+}
+
 /// Load safetensors file using MLX's lazy loading (data read on eval, not upfront).
 /// `nocache_mode`: 0 = auto (env + threshold), >0 = force F_NOCACHE (Apple),
 /// <0 = force MLX default cached reader.

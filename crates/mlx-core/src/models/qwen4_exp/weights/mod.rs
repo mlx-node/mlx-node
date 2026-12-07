@@ -1966,11 +1966,11 @@ impl Store {
         }
     }
     pub fn evict_to(&mut self, target: u64) -> Result<()> {
-        if target == 0 {
-            #[cfg(unix)]
-            if let Some(pool) = &self.ple_pool {
-                pool.evict_to(0);
-            }
+        #[cfg(unix)]
+        if target == 0
+            && let Some(pool) = &self.ple_pool
+        {
+            pool.evict_to(0);
         }
         while self.cache_bytes > target {
             let Some((old, stamp)) = self.order.pop_front() else {

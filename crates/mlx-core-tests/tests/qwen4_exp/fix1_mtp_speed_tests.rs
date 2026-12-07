@@ -30,7 +30,7 @@ fn f32_bytes(vals: &[f32]) -> Vec<u8> {
 fn encode_q8_0_matrix(vals: &[f32]) -> Vec<u8> {
     assert!(vals.len().is_multiple_of(32));
     let mut out = Vec::with_capacity((vals.len() / 32) * 34);
-    for block in vals.chunks_exact(32) {
+    for block in vals.as_chunks::<32>().0 {
         let max_abs = block.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
         let d = if max_abs == 0.0 { 0.0 } else { max_abs / 127.0 };
         let inv = if d == 0.0 { 0.0 } else { 1.0 / d };
@@ -872,6 +872,272 @@ fn area4_and_area5_inline_mtp_defaults_batched_parity_and_copy_history() {
             batched.mtp.draft_bits(*seq).unwrap(),
             expected,
             "cancelled propose_mtp_batch must restore lane {seq} cache cleanly"
+        );
+    }
+}
+
+/// Regression for Bug A (`build_mtp_bank_direct` band sizing):
+/// When `rows * row_bytes <= 64 MiB` AND `rows * width * 4 > 64 MiB` (e.g.
+/// `Q4_K` at `width = 2048, rows = 9000` -> ~10.4 MiB on disk, 73.7 MiB
+/// F32-equivalent), `build_mtp_bank_direct` must split across multiple bands
+/// bounded by `max(row_bytes, width * 4)` so `Tensor::range` never rejects the
+/// read with `"SSD tensor read exceeds the 64 MiB staging budget"`, and rows
+/// across BOTH bands must match `Tensor::import_rows` bit-for-bit.
+#[test]
+fn bug_a_direct_mtp_bank_multi_band_respects_f32_staging_budget() {
+    let dir = TempDir::new("qwen4-fix1-bug-a-multiband");
+    let width = 2048usize;
+    let rows_per_exp = 1000usize;
+    let experts = 9usize;
+    let total_rows = rows_per_exp * experts; // 9000 rows: ~10.37 MiB Q4_K, 73.73 MiB F32-equiv
+    assert!((total_rows * (width / 256) * 144) as u64 <= 64 * 1024 * 1024);
+    assert!((total_rows * width * 4) as u64 > 64 * 1024 * 1024);
+
+    let gate_bytes = encode_q4k_blocks(11, total_rows * (width / 256));
+    let up_bytes = encode_q4k_blocks(12, total_rows * (width / 256));
+    let down_bytes = encode_q4k_blocks(13, total_rows * (width / 256));
+    let trunk_norm = f32_bytes(&vec![1.0f32; width]);
+
+    let gguf_bytes = qwen4_gguf(
+        &[
+            ("qwen4exp.block_count", GgufMetaValue::Uint32(41)),
+            ("qwen4exp.nextn_predict_layers", GgufMetaValue::Uint32(1)),
+        ],
+        &[
+            (
+                "output_norm.weight",
+                &[width as u64],
+                GgufTensorType::F32,
+                &trunk_norm,
+            ),
+            (
+                "blk.40.ffn_gate_exps.weight",
+                &[width as u64, rows_per_exp as u64, experts as u64],
+                GgufTensorType::Q4K,
+                &gate_bytes,
+            ),
+            (
+                "blk.40.ffn_up_exps.weight",
+                &[width as u64, rows_per_exp as u64, experts as u64],
+                GgufTensorType::Q4K,
+                &up_bytes,
+            ),
+            (
+                "blk.40.ffn_down_exps.weight",
+                &[width as u64, rows_per_exp as u64, experts as u64],
+                GgufTensorType::Q4K,
+                &down_bytes,
+            ),
+        ],
+    );
+    let path = dir.path().join("inline_blk40_multiband.gguf");
+    std::fs::write(&path, &gguf_bytes).unwrap();
+
+    let mut store = weights::Store::open_fixture(&path, None).unwrap();
+    assert_eq!(store.inline_mtp_block, Some(40));
+    let expert_est = store.mtp_bank_estimate().unwrap();
+    let staging = store.import_staging_bytes().unwrap();
+    store.set_store_plan(
+        mlx_core::engine::memory_plan::StorePlan {
+            whole: true,
+            expert_cap_bytes: 0,
+            row_cache_bytes: staging,
+        },
+        store.hot_bytes().unwrap() + expert_est,
+    );
+    store.prepare_fixture_hot().unwrap();
+    assert!(store.mtp_bank_admission().unwrap().is_some());
+    let installed = store.prepare_fixture_mtp_expert_banks().unwrap();
+    assert_eq!(installed, expert_est);
+    assert!(store.mtp_banks_ready());
+
+    // Verify band 0 (rows 0..4) AND band 1 (rows 8192..8196, crossing the 8192-row
+    // 64 MiB F32-equiv boundary) match `Tensor::import_rows` bit-for-bit.
+    for name in [
+        "blk.40.ffn_gate_exps.weight",
+        "blk.40.ffn_up_exps.weight",
+        "blk.40.ffn_down_exps.weight",
+    ] {
+        let bank = store.resident_bank(name).unwrap();
+        let desc = store.tensors.get(name).unwrap();
+        for start in [0usize, 8190usize, 8192usize, total_rows - 4] {
+            let take = 4usize;
+            let got = bank.slice_rows(start, take).unwrap();
+            let reference = desc.import_rows(start, take).unwrap();
+            assert_eq!(
+                raw_bytes_of(&got.values),
+                raw_bytes_of(&reference.values),
+                "{name} values mismatch at rows {start}..{}",
+                start + take
+            );
+            assert_eq!(
+                got.scales.as_ref().map(raw_bytes_of),
+                reference.scales.as_ref().map(raw_bytes_of),
+                "{name} scales mismatch at rows {start}..{}",
+                start + take
+            );
+            assert_eq!(
+                got.biases.as_ref().map(raw_bytes_of),
+                reference.biases.as_ref().map(raw_bytes_of),
+                "{name} biases mismatch at rows {start}..{}",
+                start + take
+            );
+        }
+    }
+}
+
+/// Regression for Codex Finding #2 (`propose_mtp_batch` aggregate width guard):
+/// When 2+ individually valid lanes finish prefill together with waiting-row
+/// sum `> prefill_chunk_size`, wave 0 must fall back cleanly to per-lane
+/// `propose_mtp_owner` (never failing the wave with `"Qwen4 batched MTP
+/// history window exceeds admission"`), drain waiting rows, and then run wave 1
+/// on the batched fast path with exact token-for-token & cache bit-parity.
+#[test]
+fn area4_propose_mtp_batch_falls_back_when_wave_rows_exceed_prefill_chunk_size() {
+    use rand::SeedableRng;
+
+    let dir = TempDir::new("qwen4-fix1-batch-chunk-fallback");
+    let mtp_path = write_inline_mtp_test_gguf(dir.path());
+    let mut serial = open_inline_mtp_inner(&mtp_path);
+    let mut batched = open_inline_mtp_inner(&mtp_path);
+
+    // Constrain `prefill_chunk_size = 4`: each lane can legally hold up to 3
+    // waiting rows + 1 anchor (= 4 <= 4), while 2 such lanes sum to 8 > 4.
+    serial.decoder.prefill_chunk_size = 4;
+    batched.decoder.prefill_chunk_size = 4;
+
+    let greedy_cfg = ChatConfig {
+        temperature: Some(0.0),
+        ..Default::default()
+    };
+    let greedy_params = serial.resolve_params(&greedy_cfg);
+    let hc = serial.decoder.config.hc_count * serial.decoder.config.hidden_size;
+    let make_hidden = |seed: u64, n: usize| -> Vec<MxArray> {
+        (0..n)
+            .map(|j| {
+                let h =
+                    MxArray::from_float32(&det_f32(seed + j as u64, hc, 0.03), &[1, 1, hc as i64])
+                        .unwrap()
+                        .astype(DType::BFloat16)
+                        .unwrap();
+                h.eval();
+                h
+            })
+            .collect()
+    };
+
+    // Each lane observes 4 tokens -> 3 waiting rows + 1 seed (0 drafted yet).
+    // On wave 0, each lane's proposal covers 3 waiting + 1 anchor = 4 rows;
+    // total across both lanes = 8 > prefill_chunk_size (4)!
+    let lanes: [(u32, Vec<u32>, u32); 2] = [(1, vec![1, 2, 3, 4], 5), (2, vec![6, 7, 8, 9], 10)];
+    for (idx, (seq, prompt, _)) in lanes.iter().enumerate() {
+        let h = make_hidden(700 + idx as u64 * 20, prompt.len());
+        assert!(serial.begin_mtp(*seq, 0).unwrap());
+        assert!(batched.begin_mtp(*seq, 0).unwrap());
+        serial.observe_mtp(*seq, prompt, &h).unwrap();
+        batched.observe_mtp(*seq, prompt, &h).unwrap();
+        assert_eq!(serial.mtp.draft_rows(*seq), Some((0, 3)));
+        assert_eq!(batched.mtp.draft_rows(*seq), Some((0, 3)));
+    }
+
+    // Wave 0: total_rows = 8 > 4 -> must fall back cleanly to per-lane without error.
+    let mut rng_s = rand::rngs::StdRng::seed_from_u64(99);
+    let serial_w0: Vec<Vec<i32>> = lanes
+        .iter()
+        .map(|(seq, _, anchor)| {
+            serial
+                .propose_mtp(*seq, *anchor, 1, &greedy_params, &mut rng_s, false)
+                .unwrap()
+                .draft_ids
+        })
+        .collect();
+
+    let mut rng_b0 = rand::rngs::StdRng::seed_from_u64(99);
+    let mut rng_b1 = rand::rngs::StdRng::seed_from_u64(99);
+    let mut reqs_w0 = vec![
+        ScheduledProposalRequest {
+            seq_id: lanes[0].0,
+            anchor: lanes[0].2,
+            max_drafts: 1,
+            params: &greedy_params,
+            rng: &mut rng_b0,
+            confidence: false,
+        },
+        ScheduledProposalRequest {
+            seq_id: lanes[1].0,
+            anchor: lanes[1].2,
+            max_drafts: 1,
+            params: &greedy_params,
+            rng: &mut rng_b1,
+            confidence: false,
+        },
+    ];
+    let batched_w0: Vec<Vec<i32>> = batched
+        .propose_mtp_batch(&mut reqs_w0)
+        .into_iter()
+        .map(|r| {
+            r.expect("wave 0 must fall back cleanly instead of failing")
+                .draft_ids
+        })
+        .collect();
+    assert_eq!(batched_w0, serial_w0);
+    for (seq, _, _) in &lanes {
+        assert_eq!(batched.mtp.draft_rows(*seq), Some((3, 0)));
+        assert_eq!(
+            batched.mtp.draft_bits(*seq).unwrap(),
+            serial.mtp.draft_bits(*seq).unwrap(),
+            "wave 0 fallback draft cache must match serial bit-for-bit on lane {seq}"
+        );
+    }
+
+    // Wave 1: observe 1 accepted token per lane -> 1 waiting row + 1 anchor = 2
+    // rows/lane -> total_rows = 4 <= prefill_chunk_size (4) -> runs batched path!
+    let next_anchors = [11u32, 12u32];
+    for (idx, (seq, _, anchor)) in lanes.iter().enumerate() {
+        let h = make_hidden(900 + idx as u64 * 10, 1);
+        serial.observe_mtp(*seq, &[*anchor], &h).unwrap();
+        batched.observe_mtp(*seq, &[*anchor], &h).unwrap();
+        assert_eq!(batched.mtp.draft_rows(*seq), Some((3, 1)));
+    }
+    let serial_w1: Vec<Vec<i32>> = lanes
+        .iter()
+        .zip(next_anchors)
+        .map(|((seq, _, _), anchor)| {
+            serial
+                .propose_mtp(*seq, anchor, 1, &greedy_params, &mut rng_s, false)
+                .unwrap()
+                .draft_ids
+        })
+        .collect();
+    let mut reqs_w1 = vec![
+        ScheduledProposalRequest {
+            seq_id: lanes[0].0,
+            anchor: next_anchors[0],
+            max_drafts: 1,
+            params: &greedy_params,
+            rng: &mut rng_b0,
+            confidence: false,
+        },
+        ScheduledProposalRequest {
+            seq_id: lanes[1].0,
+            anchor: next_anchors[1],
+            max_drafts: 1,
+            params: &greedy_params,
+            rng: &mut rng_b1,
+            confidence: false,
+        },
+    ];
+    let batched_w1: Vec<Vec<i32>> = batched
+        .propose_mtp_batch(&mut reqs_w1)
+        .into_iter()
+        .map(|r| r.expect("wave 1 batched pass must succeed").draft_ids)
+        .collect();
+    assert_eq!(batched_w1, serial_w1);
+    for (seq, _, _) in &lanes {
+        assert_eq!(
+            batched.mtp.draft_bits(*seq).unwrap(),
+            serial.mtp.draft_bits(*seq).unwrap(),
+            "wave 1 batched draft cache must match serial bit-for-bit on lane {seq}"
         );
     }
 }

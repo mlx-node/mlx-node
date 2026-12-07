@@ -532,8 +532,10 @@ struct ThreadHealth {
     panicked: AtomicBool,
     in_handler: AtomicBool,
     shutdown_requested: AtomicBool,
+    settled_waiters: std::sync::atomic::AtomicUsize,
     failure_reason: Mutex<Option<String>>,
-    handler_done_notify: tokio::sync::Notify,
+    handler_settled_mu: Mutex<()>,
+    handler_settled_cv: std::sync::Condvar,
 }
 
 impl ThreadHealth {
@@ -543,18 +545,26 @@ impl ThreadHealth {
             panicked: AtomicBool::new(false),
             in_handler: AtomicBool::new(false),
             shutdown_requested: AtomicBool::new(false),
+            settled_waiters: std::sync::atomic::AtomicUsize::new(0),
             failure_reason: Mutex::new(None),
-            handler_done_notify: tokio::sync::Notify::new(),
+            handler_settled_mu: Mutex::new(()),
+            handler_settled_cv: std::sync::Condvar::new(),
         }
     }
 
     fn enter_handler(&self) {
-        self.in_handler.store(true, Ordering::Release);
+        self.in_handler.store(true, Ordering::SeqCst);
     }
 
     fn leave_handler(&self) {
-        self.in_handler.store(false, Ordering::Release);
-        self.handler_done_notify.notify_waiters();
+        self.in_handler.store(false, Ordering::SeqCst);
+        if self.settled_waiters.load(Ordering::SeqCst) > 0 {
+            let _guard = self
+                .handler_settled_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.handler_settled_cv.notify_all();
+        }
     }
 
     fn mark_panicked(&self, reason: String) {
@@ -569,8 +579,12 @@ impl ThreadHealth {
         }
         self.panicked.store(true, Ordering::Release);
         self.healthy.store(false, Ordering::Release);
-        self.in_handler.store(false, Ordering::Release);
-        self.handler_done_notify.notify_waiters();
+        self.in_handler.store(false, Ordering::SeqCst);
+        let _guard = self
+            .handler_settled_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.handler_settled_cv.notify_all();
     }
 
     fn mark_exited(&self, reason: Option<String>) {
@@ -584,8 +598,12 @@ impl ThreadHealth {
             }
         }
         self.healthy.store(false, Ordering::Release);
-        self.in_handler.store(false, Ordering::Release);
-        self.handler_done_notify.notify_waiters();
+        self.in_handler.store(false, Ordering::SeqCst);
+        let _guard = self
+            .handler_settled_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.handler_settled_cv.notify_all();
     }
 
     fn reason(&self) -> Option<String> {
@@ -595,18 +613,34 @@ impl ThreadHealth {
             .clone()
     }
 
-    async fn wait_handler_settled(&self) {
+    fn wait_handler_settled(&self) {
+        if !self.in_handler.load(Ordering::SeqCst) {
+            return;
+        }
+        struct WaiterGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.settled_waiters.fetch_add(1, Ordering::SeqCst);
+        let _waiter = WaiterGuard(&self.settled_waiters);
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
-        while self.in_handler.load(Ordering::Acquire) {
+        let mut guard = self
+            .handler_settled_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while self.in_handler.load(Ordering::SeqCst) {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 break;
             }
-            let notified = self.handler_done_notify.notified();
-            if !self.in_handler.load(Ordering::Acquire) {
-                break;
-            }
-            if tokio::time::timeout(remaining, notified).await.is_err() {
+            let (next_guard, timeout) = self
+                .handler_settled_cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if timeout.timed_out() {
                 break;
             }
         }
@@ -1110,7 +1144,7 @@ where
     match rx.await {
         Ok(res) => res,
         Err(_) => {
-            thread.health.wait_handler_settled().await;
+            thread.health.wait_handler_settled();
             Err(napi::Error::from_reason(
                 thread
                     .panic_reason()

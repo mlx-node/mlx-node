@@ -189,9 +189,7 @@ const SWAP_PAGE_LOCK_STRIPES: usize = 64;
 /// Reusable 16 KiB-aligned scratch buffer for `F_NOCACHE` swap I/O.
 struct AlignedSwapBuf {
     #[cfg(target_os = "macos")]
-    ptr: Option<std::ptr::NonNull<u8>>,
-    #[cfg(target_os = "macos")]
-    cap: usize,
+    alloc: Option<(std::ptr::NonNull<u8>, std::alloc::Layout)>,
     #[cfg(not(target_os = "macos"))]
     buf: Vec<u8>,
 }
@@ -205,7 +203,7 @@ impl AlignedSwapBuf {
     fn new() -> Self {
         #[cfg(target_os = "macos")]
         {
-            Self { ptr: None, cap: 0 }
+            Self { alloc: None }
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -216,23 +214,26 @@ impl AlignedSwapBuf {
     #[cfg(target_os = "macos")]
     fn ensure_aligned_len(&mut self, needed: usize) -> io::Result<&mut [u8]> {
         let aligned = needed.max(SWAP_IO_ALIGN).next_multiple_of(SWAP_IO_ALIGN);
-        if aligned > self.cap {
+        let cap = self.alloc.map_or(0, |(_, layout)| layout.size());
+        let ptr = if aligned > cap {
             let new_layout = std::alloc::Layout::from_size_align(aligned, SWAP_IO_ALIGN)
                 .map_err(|e| io::Error::other(format!("AlignedSwapBuf layout: {e}")))?;
             let raw = unsafe { std::alloc::alloc_zeroed(new_layout) };
-            let ptr = std::ptr::NonNull::new(raw)
+            let new_ptr = std::ptr::NonNull::new(raw)
                 .ok_or_else(|| io::Error::other("AlignedSwapBuf allocation failed"))?;
-            if let Some(old_ptr) = self.ptr.replace(ptr) {
-                let old_layout = std::alloc::Layout::from_size_align(self.cap, SWAP_IO_ALIGN)
-                    .expect("previous AlignedSwapBuf layout was valid");
+            if let Some((old_ptr, old_layout)) = self.alloc.replace((new_ptr, new_layout)) {
                 unsafe {
                     std::alloc::dealloc(old_ptr.as_ptr(), old_layout);
                 }
             }
-            self.cap = aligned;
-        }
-        let ptr = self.ptr.expect("AlignedSwapBuf allocated").as_ptr();
-        Ok(unsafe { std::slice::from_raw_parts_mut(ptr, aligned) })
+            new_ptr
+        } else {
+            let Some((ptr, _)) = self.alloc else {
+                return Err(io::Error::other("AlignedSwapBuf unallocated"));
+            };
+            ptr
+        };
+        Ok(unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), aligned) })
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -247,9 +248,7 @@ impl AlignedSwapBuf {
 #[cfg(target_os = "macos")]
 impl Drop for AlignedSwapBuf {
     fn drop(&mut self) {
-        if let Some(ptr) = self.ptr.take() {
-            let layout = std::alloc::Layout::from_size_align(self.cap, SWAP_IO_ALIGN)
-                .expect("AlignedSwapBuf layout valid on drop");
+        if let Some((ptr, layout)) = self.alloc.take() {
             unsafe {
                 std::alloc::dealloc(ptr.as_ptr(), layout);
             }
@@ -4790,7 +4789,7 @@ mod tests {
 
         // Verify final state of both even (untouched) and odd (round 7) blocks.
         for b in 0..64u32 {
-            let tag = if b % 2 == 0 { 11 } else { 107 };
+            let tag = if b.is_multiple_of(2) { 11 } else { 107 };
             let expected = make_tagged_record(0, b, tag);
             let got = swap
                 .read_exact_at_aligned(swap.kv_offset(0, b), SSD_KV_RECORD_BYTES, &mut scratch)

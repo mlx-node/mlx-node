@@ -40,6 +40,7 @@ fn prepare_secure_sqlite_file(path: &str) -> std::io::Result<()> {
     let _file = OpenOptions::new()
         .create(true)
         .write(true)
+        .truncate(false)
         .mode(0o600)
         .open(db_path)?;
     fs::set_permissions(db_path, Permissions::from_mode(0o600))?;
@@ -47,7 +48,15 @@ fn prepare_secure_sqlite_file(path: &str) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn prepare_secure_sqlite_file(_path: &str) -> std::io::Result<()> {
+fn prepare_secure_sqlite_file(path: &str) -> std::io::Result<()> {
+    if is_in_memory_path(path) || path.starts_with("file:") {
+        return Ok(());
+    }
+    if let Some(parent) = Path::new(path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
     Ok(())
 }
 
