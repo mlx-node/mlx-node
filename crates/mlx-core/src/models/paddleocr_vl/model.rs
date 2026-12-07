@@ -1659,6 +1659,16 @@ impl VLModel {
             },
         )
     }
+
+    #[napi]
+    pub fn is_model_thread_healthy(&self) -> bool {
+        self.thread.is_healthy()
+    }
+
+    #[napi]
+    pub fn model_thread_panic_reason(&self) -> Option<String> {
+        self.thread.panic_reason()
+    }
 }
 
 // ---------------------------------------------------------------------------

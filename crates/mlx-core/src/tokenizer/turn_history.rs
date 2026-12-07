@@ -251,6 +251,7 @@ pub(crate) struct TurnTokenHistory {
     next_seq: u64,
     next_seed_id: u64,
     clear_gen: u64,
+    history_gen: u64,
     #[cfg(test)]
     max_history_bytes_override: Option<usize>,
 }
@@ -285,6 +286,7 @@ impl TurnTokenHistory {
         self.history_bytes = 0;
         self.seeded_jinja_bytes = 0;
         self.clear_gen = self.clear_gen.wrapping_add(1);
+        self.history_gen = self.history_gen.wrapping_add(1);
     }
 
     fn evict_history_to_budget(&mut self, incoming_bytes: usize) {
@@ -486,6 +488,7 @@ impl TurnTokenHistory {
         self.history_bytes = self.history_bytes.saturating_add(entry.approx_bytes);
         let arc = Arc::new(entry);
         self.jinja_entries.push_back(Arc::clone(&arc));
+        self.history_gen = self.history_gen.wrapping_add(1);
         arc
     }
 
@@ -510,6 +513,7 @@ impl TurnTokenHistory {
         entry.access_seq = self.next_access_seq();
         self.history_bytes = self.history_bytes.saturating_add(entry.approx_bytes);
         self.inkling2_entries.push_back(Arc::new(entry));
+        self.history_gen = self.history_gen.wrapping_add(1);
     }
 
     fn insert_seeded_jinja(&mut self, mut entry: SeededAdoptedJinjaEntry) {
@@ -535,6 +539,7 @@ impl TurnTokenHistory {
         entry.seed_id = self.next_seed_id();
         self.seeded_jinja_bytes = self.seeded_jinja_bytes.saturating_add(entry.approx_bytes);
         self.seeded_jinja_entries.push_back(entry);
+        self.history_gen = self.history_gen.wrapping_add(1);
     }
 
     /// Non-destructively snapshot all lazy seeded Jinja entries matching
@@ -1687,6 +1692,15 @@ fn score_seed_prefix_bytes(
 }
 
 impl Qwen3Tokenizer {
+    /// Snapshot the monotonic generation bumped whenever recorded or seeded
+    /// turn token histories change (record, seed, or clear).
+    pub(crate) fn turn_history_generation(&self) -> u64 {
+        self.turn_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .history_gen
+    }
+
     /// Clear all stored multi-turn token histories and pending prompts (called
     /// on explicit `ChatCmd::ResetCaches` / `ResetScope::Command`).
     pub(crate) fn clear_turn_token_history(&self) {

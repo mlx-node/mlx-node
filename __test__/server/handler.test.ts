@@ -996,9 +996,19 @@ describe('createHandler', () => {
       expect(chatSessionStart).not.toHaveBeenCalled();
     });
 
-    it('returns 400 when max_output_tokens is zero', async () => {
+    it('accepts max_output_tokens: 0 as a KV-cache prewarm turn', async () => {
       const registry = new ModelRegistry();
-      registry.register('test-model', createMockModel());
+      const mockModel = createMockModel(
+        makeChatResult({
+          text: '',
+          numTokens: 0,
+          promptTokens: 5,
+          finishReason: 'length',
+          rawText: '',
+        }),
+      );
+      const spy = vi.spyOn(mockModel, 'chatSessionStart');
+      registry.register('test-model', mockModel);
       const handler = createHandler(registry);
       const req = createMockReq('POST', '/v1/responses', {
         model: 'test-model',
@@ -1010,10 +1020,12 @@ describe('createHandler', () => {
       await handler(req, res);
       await waitForEnd();
 
-      expect(getStatus()).toBe(400);
+      expect(getStatus()).toBe(200);
+      expect(spy).toHaveBeenCalledTimes(1);
+      const configArg = spy.mock.calls[0]![1] as { maxNewTokens?: number };
+      expect(configArg.maxNewTokens).toBe(0);
       const parsed = JSON.parse(getBody());
-      expect(parsed.error.type).toBe('invalid_request_error');
-      expect(parsed.error.message).toContain('max_output_tokens');
+      expect(parsed.usage.output_tokens).toBe(0);
     });
 
     it('returns 400 when max_output_tokens is negative', async () => {

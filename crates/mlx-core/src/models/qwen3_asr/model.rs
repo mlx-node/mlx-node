@@ -3243,6 +3243,16 @@ impl Qwen3AsrModel {
     }
 
     #[napi]
+    pub fn is_model_thread_healthy(&self) -> bool {
+        self.thread.is_healthy()
+    }
+
+    #[napi]
+    pub fn model_thread_panic_reason(&self) -> Option<String> {
+        self.thread.panic_reason()
+    }
+
+    #[napi]
     pub fn dispose<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, ()>> {
         self.shutdown.store(true, Ordering::Release);
         let (reply, rx) = oneshot::channel();

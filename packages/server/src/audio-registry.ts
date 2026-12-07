@@ -10,6 +10,8 @@ export interface AsrStream {
   dispose(): Promise<unknown>;
 }
 export interface AsrModel {
+  isModelThreadHealthy?(): boolean;
+  modelThreadPanicReason?(): string | null;
   startTranscription(
     samples: Float32Array,
     options?: Qwen3AsrTranscribeOptions,
@@ -133,6 +135,15 @@ export class AudioRegistry {
   }
   nameForModel(model: TtsModel): string | undefined {
     return [...this.entries.values()].find((entry) => entry.binding.model.model === model)?.id;
+  }
+  listResidentModels(): { names: string[]; model: AudioModel }[] {
+    const grouped = new Map<Binding, string[]>();
+    for (const [name, entry] of this.entries) {
+      const list = grouped.get(entry.binding);
+      if (list === undefined) grouped.set(entry.binding, [name]);
+      else list.push(name);
+    }
+    return [...grouped.entries()].map(([binding, names]) => ({ names, model: binding.model }));
   }
   list(): PublicModelEntry[] {
     return [...this.entries.values()].map((e) => ({

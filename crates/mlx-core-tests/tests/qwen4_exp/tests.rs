@@ -1148,7 +1148,7 @@ fn finish_turn(
 struct TurnReply {
     kind: TurnKind,
     rx: tokio::sync::oneshot::Receiver<Result<mlx_core::engine::types::ChatResult>>,
-    stream_rx: tokio::sync::mpsc::Receiver<Result<mlx_core::engine::types::ChatStreamChunk>>,
+    stream_rx: mlx_core::model_thread::StreamRx<mlx_core::engine::types::ChatStreamChunk>,
     streamed: String,
 }
 

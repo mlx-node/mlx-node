@@ -20,7 +20,7 @@
 //! ```
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use napi::Status;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
@@ -28,17 +28,100 @@ use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use crate::engine::progress::TurnProgress;
 use crate::engine::types::{ChatResult, ChatStreamChunk, ChatStreamHandle};
 use crate::model_thread::{
-    ModelThread, ResponseTx, StreamTx, send_and_await, stream_channel_with_progress,
+    ModelThread, ResponseTx, StreamRx, StreamTx, send_and_await, stream_channel_with_limits,
 };
 use crate::tools::{ToolArgSchemas, coerce_chunk, coerce_tool_calls};
 
-/// Bound both the N-API callback queue and the mirrored JS adapter queue.
-/// A full callback queue cancels the turn instead of relocating HTTP
-/// backpressure into an unbounded native-to-JS backlog.
-pub(crate) const CHAT_STREAM_CALLBACK_QUEUE_LIMIT: usize = 64;
-/// Bound the model-thread-to-Tokio handoff independently from the N-API
-/// callback queue. Both limits are per request.
+/// Bound the N-API callback queue (`64` credit window + `8` terminal headroom
+/// so `done: true` / `Err` chunks never hit `Status::QueueFull` when flow
+/// control is enabled).
+pub(crate) const CHAT_STREAM_CALLBACK_QUEUE_LIMIT: usize = 72;
+/// Per-lane soft item watermark on the model-thread-to-Tokio mailbox.
 pub(crate) const CHAT_STREAM_NATIVE_QUEUE_LIMIT: usize = 64;
+/// Hysteresis low-water mark before a paused lane resumes decoding.
+pub(crate) const CHAT_STREAM_NATIVE_LOW_WATER: usize = 32;
+/// Per-lane soft byte watermark (2 MiB) so giant chunks still apply backpressure.
+pub(crate) const CHAT_STREAM_NATIVE_BYTE_LIMIT: usize = 2 * 1024 * 1024;
+/// Hysteresis low-water byte mark (1 MiB).
+pub(crate) const CHAT_STREAM_NATIVE_BYTE_LOW_WATER: usize = 1024 * 1024;
+
+/// Pull-based credit coordinator between JS `_runChatStream` and the Tokio
+/// stream pump. Starts with `window = usize::MAX` so legacy direct NAPI
+/// callers that never invoke `enable_flow_control` / `ack_events` stay
+/// 100% compatible.
+#[derive(Debug)]
+pub(crate) struct StreamFlowControl {
+    in_flight: AtomicUsize,
+    window: AtomicUsize,
+    credit_notify: Arc<tokio::sync::Notify>,
+}
+
+impl StreamFlowControl {
+    pub(crate) fn new() -> Self {
+        Self {
+            in_flight: AtomicUsize::new(0),
+            window: AtomicUsize::new(usize::MAX),
+            credit_notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    pub(crate) fn wake_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.credit_notify)
+    }
+
+    pub(crate) fn wake_all(&self) {
+        self.credit_notify.notify_waiters();
+    }
+
+    pub(crate) fn enable(&self, window: usize) {
+        self.window.store(window.max(1), Ordering::Release);
+        self.credit_notify.notify_waiters();
+    }
+
+    pub(crate) fn ack(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let _ = self
+            .in_flight
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(count))
+            });
+        self.credit_notify.notify_waiters();
+    }
+
+    pub(crate) fn note_sent(&self) {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Park the Tokio stream pump while JS already holds `>= window`
+    /// unacknowledged delta events. Returns `false` if hard-cancelled or if
+    /// the scheduler timed out the stalled lane.
+    pub(crate) async fn wait_for_credit(
+        &self,
+        cancelled: &AtomicBool,
+        stop_requested: &AtomicBool,
+        stream_rx: &StreamRx<ChatStreamChunk>,
+    ) -> bool {
+        loop {
+            let notified = self.credit_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if stream_rx.is_stalled_aborted() {
+                return false;
+            }
+            if cancelled.load(Ordering::Acquire) && !stop_requested.load(Ordering::Acquire) {
+                return false;
+            }
+            let window = self.window.load(Ordering::Acquire);
+            if self.in_flight.load(Ordering::Acquire) < window {
+                return true;
+            }
+            notified.await;
+        }
+    }
+}
 pub(crate) type ChatStreamCallback = ThreadsafeFunction<
     ChatStreamChunk,
     (),
@@ -81,6 +164,8 @@ pub(crate) fn start_chat_stream(
         stream_rx,
         callback,
         Arc::clone(&plumbing.cancelled),
+        Arc::clone(&plumbing.handle.stop),
+        Arc::clone(&plumbing.handle.flow_control),
         tool_schemas,
     );
     plumbing
@@ -89,16 +174,20 @@ pub(crate) fn start_chat_stream(
 /// The plumbing for one streaming request plus the receiver the model
 /// thread's chunks arrive on. The handle and `stream_tx` share the cancel
 /// flag and the request's [`TurnProgress`].
-pub fn chat_stream_plumbing() -> (
-    ChatStreamPlumbing,
-    tokio::sync::mpsc::Receiver<napi::Result<ChatStreamChunk>>,
-) {
+pub fn chat_stream_plumbing() -> (ChatStreamPlumbing, StreamRx<ChatStreamChunk>) {
     let cancelled = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
     let progress = Arc::new(TurnProgress::new());
-    let (mut stream_tx, stream_rx) =
-        stream_channel_with_progress(CHAT_STREAM_NATIVE_QUEUE_LIMIT, Arc::clone(&progress));
+    let flow_control = Arc::new(StreamFlowControl::new());
+    let (mut stream_tx, stream_rx) = stream_channel_with_limits(
+        CHAT_STREAM_NATIVE_QUEUE_LIMIT,
+        CHAT_STREAM_NATIVE_LOW_WATER,
+        CHAT_STREAM_NATIVE_BYTE_LIMIT,
+        CHAT_STREAM_NATIVE_BYTE_LOW_WATER,
+        Arc::clone(&progress),
+    );
     stream_tx.watch_stop(Arc::clone(&cancelled), Arc::clone(&stop));
+    stream_tx.attach_flow_wake(flow_control.wake_notify());
     (
         ChatStreamPlumbing {
             cancelled: cancelled.clone(),
@@ -107,31 +196,62 @@ pub fn chat_stream_plumbing() -> (
                 cancelled,
                 stop,
                 progress,
+                flow_control,
             },
         },
         stream_rx,
     )
 }
 
-/// The forwarding pump: drain the model thread's stream channel into
+/// The forwarding pump: drain the model thread's stream mailbox into
 /// the JS callback until the producer drops (turn finished or the
-/// model thread exited). Ordinary delivery is non-blocking. If the bounded
-/// callback queue fills, cancel native work and use one blocking-pool task to
-/// enqueue a terminal backlog error once JavaScript resumes; this preserves a
-/// fixed memory bound without parking a Tokio runtime worker.
+/// model thread exited). When JS flow control is active, non-terminal chunks
+/// wait for consumer acks before entering the N-API callback queue so slow
+/// readers naturally fill their own per-lane mailbox and pause only their own
+/// scheduler lane. Terminal chunks (`done: true` or `Err`) bypass credit waits
+/// so completion and timeout errors always reach JS.
 pub(crate) fn spawn_stream_pump(
-    mut stream_rx: tokio::sync::mpsc::Receiver<napi::Result<ChatStreamChunk>>,
+    mut stream_rx: StreamRx<ChatStreamChunk>,
     callback: ChatStreamCallback,
     cancelled: Arc<AtomicBool>,
+    stop_requested: Arc<AtomicBool>,
+    flow_control: Arc<StreamFlowControl>,
     tool_schemas: Option<Arc<ToolArgSchemas>>,
 ) {
     let callback = Arc::new(callback);
     tokio::spawn(async move {
         while let Some(result) = recv_coerced(&mut stream_rx, tool_schemas.as_deref()).await {
+            let is_terminal = matches!(&result, Err(_) | Ok(ChatStreamChunk { done: true, .. }));
+            if !is_terminal {
+                if !flow_control
+                    .wait_for_credit(&cancelled, &stop_requested, &stream_rx)
+                    .await
+                {
+                    if stream_rx.is_stalled_aborted() {
+                        // Drain queued non-terminal deltas until we reach the
+                        // terminal stall-timeout error and forward it to JS.
+                        while let Some(next) =
+                            recv_coerced(&mut stream_rx, tool_schemas.as_deref()).await
+                        {
+                            if matches!(&next, Err(_) | Ok(ChatStreamChunk { done: true, .. })) {
+                                let _ =
+                                    callback.call(next, ThreadsafeFunctionCallMode::NonBlocking);
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
             match callback.call(result, ThreadsafeFunctionCallMode::NonBlocking) {
-                Status::Ok => {}
+                Status::Ok => {
+                    if !is_terminal {
+                        flow_control.note_sent();
+                    }
+                }
                 Status::QueueFull => {
-                    cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                    cancelled.store(true, Ordering::Release);
+                    flow_control.wake_all();
                     let callback = Arc::clone(&callback);
                     tokio::task::spawn_blocking(move || {
                         let _ = callback.call(
@@ -147,9 +267,13 @@ pub(crate) fn spawn_stream_pump(
                 _ => {
                     // The JS callback is closing or otherwise unavailable.
                     // There is no consumer left, so stop the native turn.
-                    cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                    cancelled.store(true, Ordering::Release);
+                    flow_control.wake_all();
                     break;
                 }
+            }
+            if is_terminal {
+                break;
             }
         }
     });
@@ -158,7 +282,7 @@ pub(crate) fn spawn_stream_pump(
 /// The pump's receive step: the next chunk, its tool calls coerced against
 /// `tool_schemas`.
 async fn recv_coerced(
-    stream_rx: &mut tokio::sync::mpsc::Receiver<napi::Result<ChatStreamChunk>>,
+    stream_rx: &mut StreamRx<ChatStreamChunk>,
     tool_schemas: Option<&ToolArgSchemas>,
 ) -> Option<napi::Result<ChatStreamChunk>> {
     let mut result = stream_rx.recv().await?;
@@ -224,8 +348,8 @@ mod tests {
 
     #[test]
     fn pump_step_coerces_the_terminal_chunk() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        tx.try_send(Ok(ChatStreamChunk {
+        let (tx, mut rx) = crate::model_thread::stream_channel(1);
+        tx.send(Ok(ChatStreamChunk {
             text: String::new(),
             done: true,
             finish_reason: Some("tool_calls".to_string()),

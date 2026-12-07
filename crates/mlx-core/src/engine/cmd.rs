@@ -201,6 +201,38 @@ pub(crate) trait FromTrainCmd {
     fn from_train(cmd: TrainCmd) -> Self;
 }
 
+thread_local! {
+    static BARRIER_PRERENDERED: std::cell::RefCell<Option<Box<crate::engine::prerender::PrerenderedPrompt>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII scope carrying a [`PrerenderedPrompt`] across family-specific
+/// `HybridSchedulerBackend::execute_chat_barrier` overrides into
+/// [`handle_chat_cmd`] without bypassing any family's barrier setup.
+pub(crate) struct BarrierPrerenderScope {
+    prev: Option<Box<crate::engine::prerender::PrerenderedPrompt>>,
+}
+
+impl BarrierPrerenderScope {
+    pub(crate) fn enter(prerendered: Box<crate::engine::prerender::PrerenderedPrompt>) -> Self {
+        let prev = BARRIER_PRERENDERED.with(|slot| slot.borrow_mut().replace(prerendered));
+        Self { prev }
+    }
+
+    fn take() -> Option<Box<crate::engine::prerender::PrerenderedPrompt>> {
+        BARRIER_PRERENDERED.with(|slot| slot.borrow_mut().take())
+    }
+}
+
+impl Drop for BarrierPrerenderScope {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        BARRIER_PRERENDERED.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
 /// Command handler for a dedicated model thread.
 ///
 /// NOTE: no per-request cache drain here. On a multi-model server the
@@ -208,6 +240,15 @@ pub(crate) trait FromTrainCmd {
 /// on model A discards blocks about to be reused by model B. The TS idle
 /// sweeper in `@mlx-node/server` handles between-turn drains.
 pub(crate) fn handle_chat_cmd<B: ChatBackend>(backend: &mut B, cmd: ChatCmd) {
+    let prerendered = BarrierPrerenderScope::take();
+    handle_chat_cmd_with_prerendered(backend, cmd, prerendered);
+}
+
+pub(crate) fn handle_chat_cmd_with_prerendered<B: ChatBackend>(
+    backend: &mut B,
+    cmd: ChatCmd,
+    prerendered: Option<Box<crate::engine::prerender::PrerenderedPrompt>>,
+) {
     match cmd {
         ChatCmd::SessionStart {
             messages,
@@ -215,8 +256,12 @@ pub(crate) fn handle_chat_cmd<B: ChatBackend>(backend: &mut B, cmd: ChatCmd) {
             reply,
             cancelled,
         } => {
-            let _ = reply.send(session::session_start(
-                backend, messages, config, &cancelled,
+            let _ = reply.send(session::session_start_with_prerendered(
+                backend,
+                messages,
+                config,
+                &cancelled,
+                prerendered,
             ));
         }
         ChatCmd::SessionContinue {
@@ -225,8 +270,12 @@ pub(crate) fn handle_chat_cmd<B: ChatBackend>(backend: &mut B, cmd: ChatCmd) {
             reply,
             cancelled,
         } => {
-            let _ = reply.send(session::session_continue(
-                backend, messages, config, &cancelled,
+            let _ = reply.send(session::session_continue_with_prerendered(
+                backend,
+                messages,
+                config,
+                &cancelled,
+                prerendered,
             ));
         }
         ChatCmd::SessionContinueTool {
@@ -235,8 +284,12 @@ pub(crate) fn handle_chat_cmd<B: ChatBackend>(backend: &mut B, cmd: ChatCmd) {
             reply,
             cancelled,
         } => {
-            let _ = reply.send(session::session_continue_tool(
-                backend, messages, config, &cancelled,
+            let _ = reply.send(session::session_continue_tool_with_prerendered(
+                backend,
+                messages,
+                config,
+                &cancelled,
+                prerendered,
             ));
         }
         ChatCmd::StreamSessionStart {
@@ -245,7 +298,14 @@ pub(crate) fn handle_chat_cmd<B: ChatBackend>(backend: &mut B, cmd: ChatCmd) {
             stream_tx,
             cancelled,
         } => {
-            session::session_start_stream(backend, messages, config, &stream_tx, &cancelled);
+            session::session_start_stream_with_prerendered(
+                backend,
+                messages,
+                config,
+                &stream_tx,
+                &cancelled,
+                prerendered,
+            );
         }
         ChatCmd::StreamSessionContinue {
             messages,
@@ -253,7 +313,14 @@ pub(crate) fn handle_chat_cmd<B: ChatBackend>(backend: &mut B, cmd: ChatCmd) {
             stream_tx,
             cancelled,
         } => {
-            session::session_continue_stream(backend, messages, config, &stream_tx, &cancelled);
+            session::session_continue_stream_with_prerendered(
+                backend,
+                messages,
+                config,
+                &stream_tx,
+                &cancelled,
+                prerendered,
+            );
         }
         ChatCmd::StreamSessionContinueTool {
             messages,
@@ -261,8 +328,13 @@ pub(crate) fn handle_chat_cmd<B: ChatBackend>(backend: &mut B, cmd: ChatCmd) {
             stream_tx,
             cancelled,
         } => {
-            session::session_continue_tool_stream(
-                backend, messages, config, &stream_tx, &cancelled,
+            session::session_continue_tool_stream_with_prerendered(
+                backend,
+                messages,
+                config,
+                &stream_tx,
+                &cancelled,
+                prerendered,
             );
         }
         ChatCmd::ResetCaches { reply } => {

@@ -4136,7 +4136,7 @@ fn exclusive_barrier_headroom_capped_unfulfillable_decode_and_prefill_preserve_i
 
 struct StreamCapture {
     progress: Arc<mlx_core::engine::progress::TurnProgress>,
-    rx: tokio::sync::mpsc::Receiver<Result<mlx_core::engine::types::ChatStreamChunk>>,
+    rx: mlx_core::model_thread::StreamRx<mlx_core::engine::types::ChatStreamChunk>,
     done: Option<mlx_core::engine::types::ChatStreamChunk>,
     snaps: Vec<mlx_core::engine::types::ChatStreamProgress>,
 }
@@ -4144,7 +4144,7 @@ struct StreamCapture {
 impl StreamCapture {
     fn new(
         progress: &Arc<mlx_core::engine::progress::TurnProgress>,
-        rx: tokio::sync::mpsc::Receiver<Result<mlx_core::engine::types::ChatStreamChunk>>,
+        rx: mlx_core::model_thread::StreamRx<mlx_core::engine::types::ChatStreamChunk>,
     ) -> Self {
         Self {
             progress: Arc::clone(progress),

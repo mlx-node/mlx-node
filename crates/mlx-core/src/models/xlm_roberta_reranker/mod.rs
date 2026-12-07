@@ -41,6 +41,14 @@ impl XlmRobertaRerankerModel {
         })
     }
     #[napi]
+    pub fn is_model_thread_healthy(&self) -> bool {
+        self.runtime.is_healthy()
+    }
+    #[napi]
+    pub fn model_thread_panic_reason(&self) -> Option<String> {
+        self.runtime.panic_reason()
+    }
+    #[napi]
     pub fn dispose<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, ()>> {
         self.runtime.dispose(env)
     }

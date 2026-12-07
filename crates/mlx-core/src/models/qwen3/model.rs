@@ -4838,6 +4838,16 @@ impl ChatBackend for Qwen3Inner {
         crate::engine::backend::render_jinja_counted(tok, messages, config, preserve_thinking)
     }
 
+    fn prompt_prerenderer(&self) -> Option<crate::engine::prerender::PromptPrerenderer> {
+        let tok = self.tokenizer().ok()?;
+        Some(crate::engine::prerender::PromptPrerenderer::new(
+            tok,
+            crate::engine::prerender::PromptDialect::JinjaCounted,
+            self.uses_jinja_continuation(),
+            Self::REASONING_CLOSE_TAG,
+        ))
+    }
+
     fn set_turn_cancel_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
         self.turn_cancel = flag;
     }
@@ -5167,7 +5177,7 @@ impl Qwen3Model {
         config: Option<crate::engine::types::ChatConfig>,
     ) -> Result<(
         crate::engine::types::ChatStreamHandle,
-        tokio::sync::mpsc::Receiver<Result<crate::engine::types::ChatStreamChunk>>,
+        crate::model_thread::StreamRx<crate::engine::types::ChatStreamChunk>,
     )> {
         let config = config.unwrap_or_default();
         let (plumbing, stream_rx) = crate::engine::napi_glue::chat_stream_plumbing();
@@ -5196,7 +5206,7 @@ impl Qwen3Model {
         config: Option<crate::engine::types::ChatConfig>,
     ) -> Result<(
         crate::engine::types::ChatStreamHandle,
-        tokio::sync::mpsc::Receiver<Result<crate::engine::types::ChatStreamChunk>>,
+        crate::model_thread::StreamRx<crate::engine::types::ChatStreamChunk>,
     )> {
         let config = config.unwrap_or_default();
         let (plumbing, stream_rx) = crate::engine::napi_glue::chat_stream_plumbing();
@@ -6227,6 +6237,7 @@ mod tests {
             draft_lane: None,
             turn_history_pin: None,
             clock: Default::default(),
+            stream_stalled_since: None,
         };
         // Splitting the prefill also verifies that non-final slices leave the
         // pending zero-budget close intact until a token can actually be emitted.

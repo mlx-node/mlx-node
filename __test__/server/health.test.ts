@@ -587,4 +587,135 @@ describe('routeRequest /health without a reporter', () => {
     expect(Object.keys(JSON.parse(body()) as object).sort()).toEqual(['pid', 'status', 'uptimeMs']);
     expect(body()).not.toContain('hidden');
   });
+
+  it('serves /healthz liveness 200 and rejects non-GET/HEAD with 405', async () => {
+    const registry = new ModelRegistry();
+    const { res, status, body, done } = mockRes();
+    await routeRequest(mockReq('/healthz'), res, registry, null, undefined, null, undefined, undefined, undefined, {
+      health: createHealthReporter({ registry }),
+      authenticated: false,
+    });
+    await done;
+    expect(status()).toBe(200);
+    expect(JSON.parse(body()).status).toBe('ok');
+
+    const postRes = mockRes();
+    await routeRequest(
+      { method: 'POST', url: '/healthz', headers: { host: 'localhost' } } as unknown as IncomingMessage,
+      postRes.res,
+      registry,
+      null,
+    );
+    await postRes.done;
+    expect(postRes.status()).toBe(405);
+  });
+
+  it('returns 503 on /readyz when any resident model thread is unhealthy and recovers after unregister', async () => {
+    let healthy = true;
+    const registry = new ModelRegistry();
+    registry.register('secret-model', {
+      chatStreamSessionStart(): void {},
+      isModelThreadHealthy: () => healthy,
+      modelThreadPanicReason: () => (healthy ? null : 'Model thread panicked: boom'),
+    } as never);
+    const reporter = createHealthReporter({ registry });
+
+    // Healthy -> 200 ready: true
+    const okRes = mockRes();
+    await routeRequest(
+      mockReq('/readyz'),
+      okRes.res,
+      registry,
+      null,
+      undefined,
+      null,
+      undefined,
+      undefined,
+      undefined,
+      {
+        health: reporter,
+        authenticated: true,
+      },
+    );
+    await okRes.done;
+    expect(okRes.status()).toBe(200);
+    expect(JSON.parse(okRes.body()).ready).toBe(true);
+
+    // Poisoned -> 503 with error status and unhealthyModels (authenticated)
+    healthy = false;
+    const errRes = mockRes();
+    await routeRequest(
+      mockReq('/readyz'),
+      errRes.res,
+      registry,
+      null,
+      undefined,
+      null,
+      undefined,
+      undefined,
+      undefined,
+      {
+        health: reporter,
+        authenticated: true,
+      },
+    );
+    await errRes.done;
+    expect(errRes.status()).toBe(503);
+    const errParsed = JSON.parse(errRes.body()) as {
+      ready: boolean;
+      status: string;
+      unhealthyModels?: { id: string; reason: string | null }[];
+    };
+    expect(errParsed.ready).toBe(false);
+    expect(errParsed.status).toBe('error');
+    expect(errParsed.unhealthyModels).toEqual([{ id: 'secret-model', reason: 'Model thread panicked: boom' }]);
+
+    // Unauthenticated /readyz -> 503 but scrubbed (no model name or panic reason leaked)
+    const anonRes = mockRes();
+    await routeRequest(
+      mockReq('/readyz'),
+      anonRes.res,
+      registry,
+      null,
+      undefined,
+      null,
+      undefined,
+      undefined,
+      undefined,
+      {
+        health: reporter,
+        authenticated: false,
+      },
+    );
+    await anonRes.done;
+    expect(anonRes.status()).toBe(503);
+    expect(anonRes.body()).not.toContain('secret-model');
+    expect(anonRes.body()).not.toContain('boom');
+    expect(Object.keys(JSON.parse(anonRes.body()) as object).sort()).toEqual(['pid', 'ready', 'status', 'uptimeMs']);
+
+    // Bare routeRequest without reporter still returns 503 when model thread is poisoned
+    const bareRes = mockRes();
+    await routeRequest(mockReq('/readyz'), bareRes.res, registry, null);
+    await bareRes.done;
+    expect(bareRes.status()).toBe(503);
+
+    // After unregistering the poisoned model -> /readyz recovers to 200
+    registry.unregister('secret-model');
+    const recoveredRes = mockRes();
+    await routeRequest(
+      mockReq('/readyz'),
+      recoveredRes.res,
+      registry,
+      null,
+      undefined,
+      null,
+      undefined,
+      undefined,
+      undefined,
+      { health: reporter, authenticated: true },
+    );
+    await recoveredRes.done;
+    expect(recoveredRes.status()).toBe(200);
+    expect(JSON.parse(recoveredRes.body()).ready).toBe(true);
+  });
 });

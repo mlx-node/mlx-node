@@ -1121,6 +1121,13 @@ function publicStreamEvent(event: ChatStreamEvent, config: ChatConfig): ChatStre
  */
 export interface SessionCapableModel {
   /**
+   * Optional lock-free model-thread health check (`false` after a caught panic
+   * or unexpected worker thread exit). Never touches the MLX allocator.
+   */
+  isModelThreadHealthy?(): boolean;
+  /** Optional diagnostic panic/exit reason from the model thread. */
+  modelThreadPanicReason?(): string | null;
+  /**
    * Optional non-generating chat-template tokenizer. Exposed by
    * wrappers that can count prompt tokens without running inference
    * (used by Anthropic `/v1/messages/count_tokens`).

@@ -1242,6 +1242,16 @@ impl ChatBackend for NemotronHInner {
         crate::engine::backend::render_jinja_counted(tok, messages, config, preserve_thinking)
     }
 
+    fn prompt_prerenderer(&self) -> Option<crate::engine::prerender::PromptPrerenderer> {
+        let tok = self.tokenizer().ok()?;
+        Some(crate::engine::prerender::PromptPrerenderer::new(
+            tok,
+            crate::engine::prerender::PromptDialect::JinjaCounted,
+            self.uses_jinja_continuation(),
+            Self::REASONING_CLOSE_TAG,
+        ))
+    }
+
     fn set_turn_cancel_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
         self.turn_cancel = flag;
     }

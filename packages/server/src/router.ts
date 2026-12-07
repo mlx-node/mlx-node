@@ -423,6 +423,47 @@ export async function routeRequest(
     return;
   }
 
+  if (path === '/healthz') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      sendMethodNotAllowed(res, 'GET, HEAD');
+      return;
+    }
+    const health = extras?.health?.();
+    const body = health === undefined ? { status: 'ok' } : { status: 'ok', uptimeMs: health.uptimeMs, pid: health.pid };
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(req.method === 'HEAD' ? undefined : stringifyStrictJson(body));
+    return;
+  }
+
+  if (path === '/readyz') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      sendMethodNotAllowed(res, 'GET, HEAD');
+      return;
+    }
+    const health = extras?.health?.();
+    if (health === undefined) {
+      const unhealthy = registry.unhealthyModels();
+      const ready = unhealthy.length === 0;
+      const body =
+        extras?.authenticated === false
+          ? { ready, status: ready ? 'ok' : 'error' }
+          : {
+              ready,
+              status: ready ? 'ok' : 'error',
+              ...(unhealthy.length > 0 ? { unhealthyModels: unhealthy } : {}),
+            };
+      res.writeHead(ready ? 200 : 503, { 'Content-Type': 'application/json' });
+      res.end(req.method === 'HEAD' ? undefined : stringifyStrictJson(body));
+      return;
+    }
+    const ready =
+      (health.status === 'ok' || health.status === 'degraded') && (health.unhealthyModels?.length ?? 0) === 0;
+    const body = extras?.authenticated === false ? { ready, ...toMinimalHealth(health) } : { ready, ...health };
+    res.writeHead(ready ? 200 : 503, { 'Content-Type': 'application/json' });
+    res.end(req.method === 'HEAD' ? undefined : stringifyStrictJson(body));
+    return;
+  }
+
   if (path === '/health' || path === '/v1/health') {
     // Deliberately NOT bracketed by `idleSweeper.beginRequest/endRequest`
     // and free of any native call: a supervisor polling on an interval must

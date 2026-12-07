@@ -8311,7 +8311,7 @@ pub(crate) fn render_inkling2_prompt_with_breakpoints(
 
 /// [`Inkling2Inner::render_prompt_with_breakpoints`] plus the prompt's parts,
 /// tallied block by block as the wire is written.
-fn render_inkling2_prompt_counted_with_effort(
+pub(crate) fn render_inkling2_prompt_counted_with_effort(
     tok: &Qwen3Tokenizer,
     messages: &[ChatMessage],
     tools: Option<&[ToolDefinition]>,
@@ -8483,6 +8483,16 @@ impl ChatBackend for Inkling2Inner {
             config.prefix_breakpoint_hints.as_deref(),
             cache_salt,
         )
+    }
+
+    fn prompt_prerenderer(&self) -> Option<crate::engine::prerender::PromptPrerenderer> {
+        let tok = self.tokenizer().ok()?;
+        Some(crate::engine::prerender::PromptPrerenderer::new(
+            tok,
+            crate::engine::prerender::PromptDialect::Inkling2,
+            self.uses_jinja_continuation(),
+            Self::REASONING_CLOSE_TAG,
+        ))
     }
 
     fn set_pending_prefix_breakpoints(&mut self, prompt_tokens: u32, breakpoints: &[u32]) {

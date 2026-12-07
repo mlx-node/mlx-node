@@ -279,10 +279,39 @@ impl ChunkSink for crate::model_thread::StreamTx<ChatStreamChunk> {
                 Ok(_) => {}
             }
         }
-        // A closed receiver drops the chunk — same policy as the per-family
-        // `StreamSender` wrappers. A full receiver backpressures the dedicated
-        // model thread, never a Tokio runtime worker.
-        let _ = crate::model_thread::StreamTx::send(self, chunk);
+        let is_terminal = matches!(&chunk, Err(_) | Ok(ChatStreamChunk { done: true, .. }));
+        if crate::model_thread::StreamTx::is_scheduled_lane(self) || is_terminal {
+            // Scheduled multi-lane turns and terminal chunks/errors NEVER block
+            // the dedicated model thread: per-lane backpressure is enforced by
+            // `HybridSchedulerState::sync_stream_backpressure`.
+            let _ = crate::model_thread::StreamTx::push_nonblocking(self, chunk, is_terminal);
+            return;
+        }
+        // Exclusive whole-turn streams pace against the per-request mailbox in
+        // cancellable, timeout-bounded slices so a dead consumer cannot wedge
+        // the model thread indefinitely.
+        let timeout = crate::engine::hybrid_scheduler::stream_stall_timeout();
+        let outcome = crate::model_thread::StreamTx::send_blocking_cancellable(
+            self,
+            chunk,
+            false,
+            crate::model_thread::StreamTx::cancel_flag(self).map(Arc::as_ref),
+            timeout,
+        );
+        if outcome == crate::model_thread::StreamSendOutcome::TimedOut {
+            if let Some(flag) = crate::model_thread::StreamTx::cancel_flag(self) {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            let _ = crate::model_thread::StreamTx::push_nonblocking(
+                self,
+                Err(Error::from_reason(format!(
+                    "stream_backpressure_timeout: consumer stalled for {}ms",
+                    timeout.as_millis()
+                ))),
+                true,
+            );
+            crate::model_thread::StreamTx::abort_stalled(self);
+        }
     }
 }
 
@@ -898,6 +927,27 @@ pub trait ChatBackend {
     /// the raw `generate()` / Gemma4 divergences).
     fn generation_defaults(&self) -> Option<&ModelGenerationDefaults> {
         None
+    }
+
+    /// Construct an immutable off-GPU-thread prompt prerenderer matching this
+    /// family's [`Self::render_prompt_counted`] dialect. Families using counted
+    /// Jinja, breakpoints, Gemma4, K2 Horizon, or Inkling2 override this so
+    /// off-thread tokenization stays byte-identical to inline rendering.
+    fn prompt_prerenderer(&self) -> Option<crate::engine::prerender::PromptPrerenderer> {
+        let tok = self.tokenizer().ok()?;
+        Some(crate::engine::prerender::PromptPrerenderer::new(
+            tok,
+            crate::engine::prerender::PromptDialect::JinjaBasic,
+            self.uses_jinja_continuation(),
+            Self::REASONING_CLOSE_TAG,
+        ))
+    }
+
+    /// Per-family model-thread hook run when admitting a pre-tokenized prompt
+    /// computed off the GPU thread (e.g., Gemma4 updates its output parser's
+    /// `output_starts_in_reasoning_channel` flag from the rendered tokens).
+    fn accept_prerendered_prompt(&self, _tok: &Qwen3Tokenizer, _tokens: &[u32]) -> Result<()> {
+        Ok(())
     }
 
     /// Render + tokenize the fresh-turn prompt from the request

@@ -532,3 +532,40 @@ describe('ServerInstance.health()', () => {
     expect(inProc.models.resident).toEqual(['in-proc']);
   });
 });
+
+describe('/healthz and /readyz with auth enabled', () => {
+  it('allows unauthenticated /healthz and /readyz while rejecting wrong credentials with 401', async () => {
+    const base = await start({ authToken: TOKEN });
+    const instance = servers[servers.length - 1]!;
+    let healthy = true;
+    instance.registry.register('private-model', {
+      chatStreamSessionStart(): void {},
+      isModelThreadHealthy: () => healthy,
+      modelThreadPanicReason: () => (healthy ? null : 'Model thread panicked: sensitive detail'),
+    } as never);
+
+    expect((await fetch(`${base}/healthz`)).status).toBe(200);
+    expect((await fetch(`${base}/readyz`)).status).toBe(200);
+    expect((await fetch(`${base}/readyz`, { headers: { 'x-api-key': 'wrong' } })).status).toBe(401);
+
+    healthy = false;
+    const anonReady = await fetch(`${base}/readyz`);
+    expect(anonReady.status).toBe(503);
+    const anonText = await anonReady.text();
+    expect(anonText).not.toContain('private-model');
+    expect(anonText).not.toContain('sensitive detail');
+
+    const authedReady = await fetch(`${base}/readyz`, { headers: { 'x-api-key': TOKEN } });
+    expect(authedReady.status).toBe(503);
+    const authedBody = (await authedReady.json()) as {
+      ready: boolean;
+      status: string;
+      unhealthyModels?: { id: string; reason: string | null }[];
+    };
+    expect(authedBody.ready).toBe(false);
+    expect(authedBody.status).toBe('error');
+    expect(authedBody.unhealthyModels).toEqual([
+      { id: 'private-model', reason: 'Model thread panicked: sensitive detail' },
+    ]);
+  });
+});

@@ -70,6 +70,20 @@ macro_rules! chat_napi_surface {
     ) => {
         #[napi]
         impl $Class {
+            /// Lock-free model-thread health probe for `/readyz` and `/health`.
+            /// Never touches the MLX allocator, locks, or model-thread channel.
+            #[napi]
+            pub fn is_model_thread_healthy(&self) -> bool {
+                $crate::models::chat_napi::chat_napi_thread_healthy!(self, $thread_mode)
+            }
+
+            /// Diagnostic reason if the model thread panicked or exited
+            /// unexpectedly, else `null`.
+            #[napi]
+            pub fn model_thread_panic_reason(&self) -> ::std::option::Option<String> {
+                $crate::models::chat_napi::chat_napi_thread_panic_reason!(self, $thread_mode)
+            }
+
             /// Snapshot scheduler occupancy and paged-pool admission telemetry.
             #[napi]
             pub async fn scheduler_stats(
@@ -114,17 +128,29 @@ macro_rules! chat_napi_surface {
             ) -> ::napi::Result<$crate::engine::types::ChatResult> {
                 $crate::models::chat_napi::chat_napi_thread_bind!(self, thread, $thread_mode);
                 $crate::models::chat_napi::chat_napi_image_guard!(messages, self, $guard_mode);
+                thread.ensure_healthy()?;
                 let config = config.unwrap_or_default();
                 let tool_schemas = $crate::tools::ToolArgSchemas::from_config(&config);
-                $crate::engine::napi_glue::send_chat_and_await(thread, tool_schemas, |reply| {
-                    <$thread_cmd>::from_chat($crate::engine::cmd::ChatCmd::SessionStart {
+                let (messages, config, prerendered) =
+                    $crate::engine::prerender::prerender_chat_prompt(
+                        thread.prerenderer(),
                         messages,
                         config,
-                        reply,
-                        cancelled: ::std::sync::Arc::new(::std::sync::atomic::AtomicBool::new(
-                            false,
-                        )),
-                    })
+                        $crate::engine::session::TurnKind::Start,
+                    )
+                    .await;
+                $crate::engine::napi_glue::send_chat_and_await(thread, tool_schemas, |reply| {
+                    <$thread_cmd>::from_chat_with_prerendered(
+                        $crate::engine::cmd::ChatCmd::SessionStart {
+                            messages,
+                            config,
+                            reply,
+                            cancelled: ::std::sync::Arc::new(::std::sync::atomic::AtomicBool::new(
+                                false,
+                            )),
+                        },
+                        prerendered,
+                    )
                 })
                 .await
             }
@@ -144,17 +170,27 @@ macro_rules! chat_napi_surface {
             ) -> ::napi::Result<$crate::engine::types::ChatSessionCall> {
                 $crate::models::chat_napi::chat_napi_thread_bind!(self, thread, $thread_mode);
                 $crate::models::chat_napi::chat_napi_image_guard!(messages, self, $guard_mode);
+                thread.ensure_healthy()?;
                 let config = config.unwrap_or_default();
                 let tool_schemas = $crate::tools::ToolArgSchemas::from_config(&config);
+                let (messages, config, prerendered) =
+                    $crate::engine::prerender::prerender_chat_prompt(
+                        thread.prerenderer(),
+                        messages,
+                        config,
+                        $crate::engine::session::TurnKind::Start,
+                    )
+                    .await;
                 let cancelled = ::std::sync::Arc::new(::std::sync::atomic::AtomicBool::new(false));
                 let (reply, result_rx) = ::tokio::sync::oneshot::channel();
-                thread.send(<$thread_cmd>::from_chat(
+                thread.send(<$thread_cmd>::from_chat_with_prerendered(
                     $crate::engine::cmd::ChatCmd::SessionStart {
                         messages,
                         config,
                         reply,
                         cancelled: ::std::sync::Arc::clone(&cancelled),
                     },
+                    prerendered,
                 ))?;
                 Ok($crate::engine::types::ChatSessionCall {
                     cancelled,
@@ -177,17 +213,29 @@ macro_rules! chat_napi_surface {
                 $crate::models::chat_napi::chat_napi_thread_bind!(self, thread, $thread_mode);
                 $crate::models::chat_napi::chat_napi_continuation_media_guard!(messages);
                 $crate::models::chat_napi::chat_napi_image_guard!(messages, self, $guard_mode);
+                thread.ensure_healthy()?;
                 let config = config.unwrap_or_default();
                 let tool_schemas = $crate::tools::ToolArgSchemas::from_config(&config);
-                $crate::engine::napi_glue::send_chat_and_await(thread, tool_schemas, |reply| {
-                    <$thread_cmd>::from_chat($crate::engine::cmd::ChatCmd::SessionContinue {
+                let (messages, config, prerendered) =
+                    $crate::engine::prerender::prerender_chat_prompt(
+                        thread.prerenderer(),
                         messages,
                         config,
-                        reply,
-                        cancelled: ::std::sync::Arc::new(::std::sync::atomic::AtomicBool::new(
-                            false,
-                        )),
-                    })
+                        $crate::engine::session::TurnKind::Continue,
+                    )
+                    .await;
+                $crate::engine::napi_glue::send_chat_and_await(thread, tool_schemas, |reply| {
+                    <$thread_cmd>::from_chat_with_prerendered(
+                        $crate::engine::cmd::ChatCmd::SessionContinue {
+                            messages,
+                            config,
+                            reply,
+                            cancelled: ::std::sync::Arc::new(::std::sync::atomic::AtomicBool::new(
+                                false,
+                            )),
+                        },
+                        prerendered,
+                    )
                 })
                 .await
             }
@@ -203,17 +251,27 @@ macro_rules! chat_napi_surface {
                 $crate::models::chat_napi::chat_napi_thread_bind!(self, thread, $thread_mode);
                 $crate::models::chat_napi::chat_napi_continuation_media_guard!(messages);
                 $crate::models::chat_napi::chat_napi_image_guard!(messages, self, $guard_mode);
+                thread.ensure_healthy()?;
                 let config = config.unwrap_or_default();
                 let tool_schemas = $crate::tools::ToolArgSchemas::from_config(&config);
+                let (messages, config, prerendered) =
+                    $crate::engine::prerender::prerender_chat_prompt(
+                        thread.prerenderer(),
+                        messages,
+                        config,
+                        $crate::engine::session::TurnKind::Continue,
+                    )
+                    .await;
                 let cancelled = ::std::sync::Arc::new(::std::sync::atomic::AtomicBool::new(false));
                 let (reply, result_rx) = ::tokio::sync::oneshot::channel();
-                thread.send(<$thread_cmd>::from_chat(
+                thread.send(<$thread_cmd>::from_chat_with_prerendered(
                     $crate::engine::cmd::ChatCmd::SessionContinue {
                         messages,
                         config,
                         reply,
                         cancelled: ::std::sync::Arc::clone(&cancelled),
                     },
+                    prerendered,
                 ))?;
                 Ok($crate::engine::types::ChatSessionCall {
                     cancelled,
@@ -233,17 +291,29 @@ macro_rules! chat_napi_surface {
                 $crate::models::chat_napi::chat_napi_thread_bind!(self, thread, $thread_mode);
                 $crate::models::chat_napi::chat_napi_continuation_media_guard!(messages);
                 $crate::models::chat_napi::chat_napi_image_guard!(messages, self, $guard_mode);
+                thread.ensure_healthy()?;
                 let config = config.unwrap_or_default();
                 let tool_schemas = $crate::tools::ToolArgSchemas::from_config(&config);
-                $crate::engine::napi_glue::send_chat_and_await(thread, tool_schemas, |reply| {
-                    <$thread_cmd>::from_chat($crate::engine::cmd::ChatCmd::SessionContinueTool {
+                let (messages, config, prerendered) =
+                    $crate::engine::prerender::prerender_chat_prompt(
+                        thread.prerenderer(),
                         messages,
                         config,
-                        reply,
-                        cancelled: ::std::sync::Arc::new(::std::sync::atomic::AtomicBool::new(
-                            false,
-                        )),
-                    })
+                        $crate::engine::session::TurnKind::Continue,
+                    )
+                    .await;
+                $crate::engine::napi_glue::send_chat_and_await(thread, tool_schemas, |reply| {
+                    <$thread_cmd>::from_chat_with_prerendered(
+                        $crate::engine::cmd::ChatCmd::SessionContinueTool {
+                            messages,
+                            config,
+                            reply,
+                            cancelled: ::std::sync::Arc::new(::std::sync::atomic::AtomicBool::new(
+                                false,
+                            )),
+                        },
+                        prerendered,
+                    )
                 })
                 .await
             }
@@ -259,17 +329,27 @@ macro_rules! chat_napi_surface {
                 $crate::models::chat_napi::chat_napi_thread_bind!(self, thread, $thread_mode);
                 $crate::models::chat_napi::chat_napi_continuation_media_guard!(messages);
                 $crate::models::chat_napi::chat_napi_image_guard!(messages, self, $guard_mode);
+                thread.ensure_healthy()?;
                 let config = config.unwrap_or_default();
                 let tool_schemas = $crate::tools::ToolArgSchemas::from_config(&config);
+                let (messages, config, prerendered) =
+                    $crate::engine::prerender::prerender_chat_prompt(
+                        thread.prerenderer(),
+                        messages,
+                        config,
+                        $crate::engine::session::TurnKind::Continue,
+                    )
+                    .await;
                 let cancelled = ::std::sync::Arc::new(::std::sync::atomic::AtomicBool::new(false));
                 let (reply, result_rx) = ::tokio::sync::oneshot::channel();
-                thread.send(<$thread_cmd>::from_chat(
+                thread.send(<$thread_cmd>::from_chat_with_prerendered(
                     $crate::engine::cmd::ChatCmd::SessionContinueTool {
                         messages,
                         config,
                         reply,
                         cancelled: ::std::sync::Arc::clone(&cancelled),
                     },
+                    prerendered,
                 ))?;
                 Ok($crate::engine::types::ChatSessionCall {
                     cancelled,
@@ -288,17 +368,27 @@ macro_rules! chat_napi_surface {
             ) -> ::napi::Result<$crate::engine::types::ChatStreamHandle> {
                 $crate::models::chat_napi::chat_napi_thread_bind!(self, thread, $thread_mode);
                 $crate::models::chat_napi::chat_napi_image_guard!(messages, self, $guard_mode);
+                thread.ensure_healthy()?;
                 let config = config.unwrap_or_default();
                 let tool_schemas = $crate::tools::ToolArgSchemas::from_config(&config);
+                let (messages, config, prerendered) =
+                    $crate::engine::prerender::prerender_chat_prompt(
+                        thread.prerenderer(),
+                        messages,
+                        config,
+                        $crate::engine::session::TurnKind::Start,
+                    )
+                    .await;
 
                 let plumbing = $crate::engine::napi_glue::start_chat_stream(callback, tool_schemas);
-                thread.send(<$thread_cmd>::from_chat(
+                thread.send(<$thread_cmd>::from_chat_with_prerendered(
                     $crate::engine::cmd::ChatCmd::StreamSessionStart {
                         messages,
                         config,
                         stream_tx: plumbing.stream_tx,
                         cancelled: plumbing.cancelled,
                     },
+                    prerendered,
                 ))?;
 
                 Ok(plumbing.handle)
@@ -315,17 +405,27 @@ macro_rules! chat_napi_surface {
                 $crate::models::chat_napi::chat_napi_thread_bind!(self, thread, $thread_mode);
                 $crate::models::chat_napi::chat_napi_continuation_media_guard!(messages);
                 $crate::models::chat_napi::chat_napi_image_guard!(messages, self, $guard_mode);
+                thread.ensure_healthy()?;
                 let config = config.unwrap_or_default();
                 let tool_schemas = $crate::tools::ToolArgSchemas::from_config(&config);
+                let (messages, config, prerendered) =
+                    $crate::engine::prerender::prerender_chat_prompt(
+                        thread.prerenderer(),
+                        messages,
+                        config,
+                        $crate::engine::session::TurnKind::Continue,
+                    )
+                    .await;
 
                 let plumbing = $crate::engine::napi_glue::start_chat_stream(callback, tool_schemas);
-                thread.send(<$thread_cmd>::from_chat(
+                thread.send(<$thread_cmd>::from_chat_with_prerendered(
                     $crate::engine::cmd::ChatCmd::StreamSessionContinue {
                         messages,
                         config,
                         stream_tx: plumbing.stream_tx,
                         cancelled: plumbing.cancelled,
                     },
+                    prerendered,
                 ))?;
 
                 Ok(plumbing.handle)
@@ -342,17 +442,27 @@ macro_rules! chat_napi_surface {
                 $crate::models::chat_napi::chat_napi_thread_bind!(self, thread, $thread_mode);
                 $crate::models::chat_napi::chat_napi_continuation_media_guard!(messages);
                 $crate::models::chat_napi::chat_napi_image_guard!(messages, self, $guard_mode);
+                thread.ensure_healthy()?;
                 let config = config.unwrap_or_default();
                 let tool_schemas = $crate::tools::ToolArgSchemas::from_config(&config);
+                let (messages, config, prerendered) =
+                    $crate::engine::prerender::prerender_chat_prompt(
+                        thread.prerenderer(),
+                        messages,
+                        config,
+                        $crate::engine::session::TurnKind::Continue,
+                    )
+                    .await;
 
                 let plumbing = $crate::engine::napi_glue::start_chat_stream(callback, tool_schemas);
-                thread.send(<$thread_cmd>::from_chat(
+                thread.send(<$thread_cmd>::from_chat_with_prerendered(
                     $crate::engine::cmd::ChatCmd::StreamSessionContinueTool {
                         messages,
                         stream_tx: plumbing.stream_tx,
                         cancelled: plumbing.cancelled,
                         config,
                     },
+                    prerendered,
                 ))?;
 
                 Ok(plumbing.handle)
@@ -476,8 +586,28 @@ macro_rules! chat_napi_continuation_media_guard {
     };
 }
 
+macro_rules! chat_napi_thread_healthy {
+    ($self:ident, direct) => {
+        $self.thread.is_healthy()
+    };
+    ($self:ident, { option: $_not_loaded_msg:literal }) => {
+        $self.thread.as_ref().is_some_and(|t| t.is_healthy())
+    };
+}
+
+macro_rules! chat_napi_thread_panic_reason {
+    ($self:ident, direct) => {
+        $self.thread.panic_reason()
+    };
+    ($self:ident, { option: $_not_loaded_msg:literal }) => {
+        $self.thread.as_ref().and_then(|t| t.panic_reason())
+    };
+}
+
 pub(crate) use chat_napi_continuation_media_guard;
 pub(crate) use chat_napi_image_guard;
 pub(crate) use chat_napi_surface;
 pub(crate) use chat_napi_thread_bind;
+pub(crate) use chat_napi_thread_healthy;
+pub(crate) use chat_napi_thread_panic_reason;
 pub(crate) use chat_napi_thread_reset;

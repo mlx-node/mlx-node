@@ -40,6 +40,7 @@ pub(crate) mod penalties;
 pub mod persistence;
 pub mod pipeline_counter;
 pub mod plan;
+pub mod prerender;
 pub mod progress;
 pub(crate) mod prompt_parts;
 pub(crate) mod recurrent_state;

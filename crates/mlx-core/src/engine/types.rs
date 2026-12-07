@@ -374,6 +374,30 @@ pub struct ChatStreamChunk {
     pub is_reasoning: Option<bool>,
 }
 
+impl crate::model_thread::StreamItemBytes for ChatStreamChunk {
+    fn stream_item_bytes(&self) -> usize {
+        let mut bytes = self.text.len();
+        if let Some(thinking) = &self.thinking {
+            bytes = bytes.saturating_add(thinking.len());
+        }
+        if let Some(raw_text) = &self.raw_text {
+            bytes = bytes.saturating_add(raw_text.len());
+        }
+        if let Some(public_raw_text) = &self.public_raw_text {
+            bytes = bytes.saturating_add(public_raw_text.len());
+        }
+        if let Some(finish_reason) = &self.finish_reason {
+            bytes = bytes.saturating_add(finish_reason.len());
+        }
+        if let Some(tool_calls) = &self.tool_calls {
+            for call in tool_calls {
+                bytes = bytes.saturating_add(call.name.len() + call.raw_content.len());
+            }
+        }
+        bytes
+    }
+}
+
 /// Handle returned by the streaming chat-session entry points
 /// (`chat_stream_session_start`, `chat_stream_session_continue`,
 /// `chat_stream_session_continue_tool`) to control an in-progress
@@ -384,6 +408,7 @@ pub struct ChatStreamHandle {
     pub(crate) stop: Arc<AtomicBool>,
     #[napi(skip)]
     pub progress: Arc<crate::engine::progress::TurnProgress>,
+    pub(crate) flow_control: Arc<crate::engine::napi_glue::StreamFlowControl>,
 }
 
 #[napi]
@@ -391,6 +416,7 @@ impl ChatStreamHandle {
     #[napi]
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        self.flow_control.wake_all();
     }
 
     /// Splash `RuntimeCall.stop` / `Engine::stop`: the turn ends at the step
@@ -401,6 +427,22 @@ impl ChatStreamHandle {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
         self.cancelled.store(true, Ordering::Release);
+        self.flow_control.wake_all();
+    }
+
+    /// Enable pull-based credit flow control between the JS async generator
+    /// and the Tokio-to-NAPI forwarding pump. Until called, legacy direct NAPI
+    /// consumers keep unbounded credit so they never stall waiting for acks.
+    #[napi]
+    pub fn enable_flow_control(&self, window: u32) {
+        self.flow_control.enable(window as usize);
+    }
+
+    /// Return `count` event credits after the JS consumer finishes yielding
+    /// delta events, waking the forwarding pump if it was paused on backpressure.
+    #[napi]
+    pub fn ack_events(&self, count: u32) {
+        self.flow_control.ack(count as usize);
     }
 
     /// Snapshot of the turn's prefill/decode progress.

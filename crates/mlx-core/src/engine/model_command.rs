@@ -8,11 +8,18 @@ use std::convert::Infallible;
 
 use crate::engine::SchedulerStatsJs;
 use crate::engine::backend::ChatBackend;
-use crate::engine::cmd::{ChatCmd, FromTrainCmd, TrainCmd, handle_chat_cmd};
+use crate::engine::cmd::{
+    ChatCmd, FromTrainCmd, TrainCmd, handle_chat_cmd, handle_chat_cmd_with_prerendered,
+};
+use crate::engine::prerender::PrerenderedPrompt;
 use crate::model_thread::ResponseTx;
 
 pub enum ModelCommand<C = Infallible> {
     Chat(Box<ChatCmd>),
+    PrerenderedChat {
+        cmd: Box<ChatCmd>,
+        prerendered: Box<PrerenderedPrompt>,
+    },
     SchedulerStats {
         reply: ResponseTx<SchedulerStatsJs>,
     },
@@ -39,16 +46,39 @@ impl<C> ModelCommand<C> {
         Self::Chat(Box::new(command))
     }
 
+    pub(crate) fn from_chat_with_prerendered(
+        command: ChatCmd,
+        prerendered: Option<Box<PrerenderedPrompt>>,
+    ) -> Self {
+        match prerendered {
+            Some(prerendered) => Self::PrerenderedChat {
+                cmd: Box::new(command),
+                prerendered,
+            },
+            None => Self::Chat(Box::new(command)),
+        }
+    }
+
     pub(crate) fn as_chat(&self) -> Option<&ChatCmd> {
         match self {
-            Self::Chat(chat) => Some(chat),
+            Self::Chat(chat) | Self::PrerenderedChat { cmd: chat, .. } => Some(chat),
             _ => None,
         }
     }
 
     pub(crate) fn into_chat(self) -> Result<ChatCmd, Self> {
         match self {
-            Self::Chat(chat) => Ok(*chat),
+            Self::Chat(chat) | Self::PrerenderedChat { cmd: chat, .. } => Ok(*chat),
+            other => Err(other),
+        }
+    }
+
+    pub(crate) fn into_chat_with_prerendered(
+        self,
+    ) -> Result<(ChatCmd, Option<Box<PrerenderedPrompt>>), Self> {
+        match self {
+            Self::Chat(chat) => Ok((*chat, None)),
+            Self::PrerenderedChat { cmd, prerendered } => Ok((*cmd, Some(prerendered))),
             other => Err(other),
         }
     }
@@ -103,6 +133,9 @@ where
 {
     match command {
         ModelCommand::Chat(chat) => handle_chat_cmd(backend, *chat),
+        ModelCommand::PrerenderedChat { cmd, prerendered } => {
+            handle_chat_cmd_with_prerendered(backend, *cmd, Some(prerendered))
+        }
         ModelCommand::SchedulerStats { reply } => {
             let _ = reply.send(Ok(
                 crate::engine::scheduler::SchedulerStats::default().to_js()

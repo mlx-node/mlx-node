@@ -1692,6 +1692,16 @@ impl QianfanOCRModel {
         .await
     }
 
+    #[napi]
+    pub fn is_model_thread_healthy(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| t.is_healthy())
+    }
+
+    #[napi]
+    pub fn model_thread_panic_reason(&self) -> Option<String> {
+        self.thread.as_ref().and_then(|t| t.panic_reason())
+    }
+
     /// Reset KV caches and token history. Async so a reset queued behind
     /// an in-flight turn parks a tokio future, never the Node event loop
     /// (H1a — same contract as the `chat_napi_surface!` families). Callers
@@ -2029,7 +2039,7 @@ mod stream_progress_tests {
     fn sender() -> (
         Arc<TurnProgress>,
         StreamSender,
-        tokio::sync::mpsc::Receiver<Result<ChatStreamChunk>>,
+        crate::model_thread::StreamRx<ChatStreamChunk>,
     ) {
         let progress = Arc::new(TurnProgress::new());
         let (tx, rx) = crate::model_thread::stream_channel_with_progress(8, Arc::clone(&progress));

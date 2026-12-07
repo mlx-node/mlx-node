@@ -598,7 +598,7 @@ impl Gemma4Model {
         config: Option<ChatConfig>,
     ) -> Result<(
         crate::engine::types::ChatStreamHandle,
-        tokio::sync::mpsc::Receiver<Result<ChatStreamChunk>>,
+        crate::model_thread::StreamRx<ChatStreamChunk>,
     )> {
         let thread = self.thread.as_ref().ok_or_else(|| {
             Error::from_reason("Model not initialized. Call Gemma4Model.load() first.")

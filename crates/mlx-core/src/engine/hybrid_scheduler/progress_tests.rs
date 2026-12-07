@@ -106,7 +106,7 @@ fn config(owner: &str, max_new_tokens: i32) -> ChatConfig {
 struct Stream {
     command: Option<ChatCmd>,
     progress: Arc<TurnProgress>,
-    rx: tokio::sync::mpsc::Receiver<Result<ChatStreamChunk>>,
+    rx: crate::model_thread::StreamRx<ChatStreamChunk>,
     done: Option<ChatStreamChunk>,
     created: Instant,
 }

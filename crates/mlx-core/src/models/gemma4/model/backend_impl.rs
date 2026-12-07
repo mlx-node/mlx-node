@@ -594,6 +594,20 @@ impl ChatBackend for Gemma4Inner {
         Ok(tokens)
     }
 
+    fn prompt_prerenderer(&self) -> Option<crate::engine::prerender::PromptPrerenderer> {
+        let tok = self.tokenizer().ok()?;
+        Some(crate::engine::prerender::PromptPrerenderer::new(
+            tok,
+            crate::engine::prerender::PromptDialect::Gemma4,
+            self.uses_jinja_continuation(),
+            Self::REASONING_CLOSE_TAG,
+        ))
+    }
+
+    fn accept_prerendered_prompt(&self, tok: &Qwen3Tokenizer, tokens: &[u32]) -> Result<()> {
+        self.record_output_parser_prompt_state(tok, tokens)
+    }
+
     fn cached_token_history(&self) -> &[u32] {
         &self.cached_token_history
     }

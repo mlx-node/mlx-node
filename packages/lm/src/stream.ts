@@ -36,6 +36,11 @@ import { getLoadedModelPath, modelPathsForTokenizers } from './model-path.js';
 
 export { getLoadedModelPath };
 
+interface FlowControlStreamHandle extends Omit<ChatStreamHandle, 'enableFlowControl' | 'ackEvents'> {
+  enableFlowControl?(window: number): void;
+  ackEvents?(count: number): void;
+}
+
 interface NativeChatSessionCall {
   cancel(): void;
   result(): Promise<ChatResult>;
@@ -258,7 +263,8 @@ export async function* _runChatStream(
     aborted?: boolean;
   }> = [];
   let resolve: (() => void) | null = null;
-  let handle: ChatStreamHandle | null = null;
+  let handle: FlowControlStreamHandle | null = null;
+  let hasFlowControl = false;
   // Splash `RuntimeCall._request_end`: one latch for cancel and stop.
   let endKind: 'cancel' | 'stop' | null = null;
   let overflowed = false;
@@ -307,13 +313,18 @@ export async function* _runChatStream(
 
   const callback = (err: Error | null, chunk: ChatStreamChunk) => {
     if (overflowed) return;
-    if (queue.length >= maxBufferedEvents) {
+    // Flow-controlled native handles pace the Tokio pump via `ackEvents`, so
+    // a slow SSE consumer can pause up to `DEFAULT_SSE_DRAIN_TIMEOUT_MS`
+    // without tripping a premature 64-event abort. Bare mock/legacy handles
+    // without flow control keep the exact 64-event ceiling.
+    const effectiveLimit = hasFlowControl ? maxBufferedEvents * 4 : maxBufferedEvents;
+    if (queue.length >= effectiveLimit) {
       overflowed = true;
       cancelOnce();
       // Keep the queue at its fixed ceiling while guaranteeing the consumer
       // eventually observes why the stream was cancelled.
       queue[queue.length - 1] = {
-        error: new Error(`Native chat stream backlog exceeded ${maxBufferedEvents} buffered events`),
+        error: new Error(`Native chat stream backlog exceeded ${effectiveLimit} buffered events`),
       };
       notify();
       return;
@@ -322,7 +333,11 @@ export async function* _runChatStream(
     notify();
   };
 
-  handle = await startCall(callback);
+  handle = (await startCall(callback)) as FlowControlStreamHandle;
+  hasFlowControl = typeof handle?.enableFlowControl === 'function' && typeof handle?.ackEvents === 'function';
+  if (hasFlowControl) {
+    handle.enableFlowControl!(maxBufferedEvents);
+  }
   sendEnd();
 
   // Guard against double-cancel. Some native backends throw on a
@@ -447,6 +462,13 @@ export async function* _runChatStream(
           delta.isReasoning = isReasoning;
         }
         yield delta;
+        if (hasFlowControl) {
+          try {
+            handle.ackEvents!(1);
+          } catch {
+            // Best-effort credit return; ignore if handle already torn down.
+          }
+        }
       }
     }
   } finally {

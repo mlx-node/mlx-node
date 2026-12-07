@@ -1104,6 +1104,16 @@ impl ChatBackend for Qwen3MoeInner {
         crate::engine::backend::render_jinja_counted(tok, messages, config, preserve_thinking)
     }
 
+    fn prompt_prerenderer(&self) -> Option<crate::engine::prerender::PromptPrerenderer> {
+        let tok = self.tokenizer().ok()?;
+        Some(crate::engine::prerender::PromptPrerenderer::new(
+            tok,
+            crate::engine::prerender::PromptDialect::JinjaCounted,
+            self.uses_jinja_continuation(),
+            Self::REASONING_CLOSE_TAG,
+        ))
+    }
+
     fn set_turn_cancel_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
         self.turn_cancel = flag;
     }
@@ -1531,7 +1541,7 @@ impl Qwen3MoeModel {
         config: Option<ChatConfig>,
     ) -> Result<(
         ChatStreamHandle,
-        tokio::sync::mpsc::Receiver<Result<ChatStreamChunk>>,
+        crate::model_thread::StreamRx<ChatStreamChunk>,
     )> {
         let config = config.unwrap_or_default();
         let (plumbing, stream_rx) = crate::engine::napi_glue::chat_stream_plumbing();
@@ -1558,7 +1568,7 @@ impl Qwen3MoeModel {
         config: Option<ChatConfig>,
     ) -> Result<(
         ChatStreamHandle,
-        tokio::sync::mpsc::Receiver<Result<ChatStreamChunk>>,
+        crate::model_thread::StreamRx<ChatStreamChunk>,
     )> {
         let config = config.unwrap_or_default();
         let (plumbing, stream_rx) = crate::engine::napi_glue::chat_stream_plumbing();
