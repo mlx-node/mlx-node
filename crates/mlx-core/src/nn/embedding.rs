@@ -316,14 +316,15 @@ impl Embedding {
                         }
                     }
                 }
-                let syn_b = q.scales.mul_scalar(-128.0)?.astype(q.scales.dtype()?)?;
+                let s_f32 = q.scales.astype(DType::Float32)?;
+                let syn_b = s_f32.mul_scalar(-128.0)?.astype(DType::Float32)?;
                 let mode_c = std::ffi::CString::new(q.mode.as_str())
                     .map_err(|_| Error::from_reason("Invalid embedding quantize mode string"))?;
                 let handle = unsafe {
                     sys::mlx_quantized_matmul(
                         x.as_raw_ptr(),
                         q.weight.as_raw_ptr(),
-                        q.scales.as_raw_ptr(),
+                        s_f32.as_raw_ptr(),
                         syn_b.as_raw_ptr(),
                         true, // transpose: logits = x @ weight^T
                         q.group_size,
@@ -1794,6 +1795,26 @@ mod tests {
         assert_eq!(
             got_w_bits, ref_w_bits,
             "symmetric Q8_0 get_weight() must be bit-exact with FP32 (q_u8 - 128) * scale -> BF16"
+        );
+
+        // 4. Large-scale FP16 fallback regression: scale=1024.0 overflows `-128 * scale`
+        //    in FP16 (-131072 -> -inf), so the affine fallback must promote scales &
+        //    derived bias to FP32 and stay finite (q_u8=129 => weight +1024.0).
+        let big_w = MxArray::from_uint32(&[0x8181_8181u32; 8], &[1, 8]).expect("big_w");
+        let big_s = MxArray::from_float16(&[half::f16::from_f32(1024.0).to_bits()], &[1, 1])
+            .expect("big_s");
+        let mut big_emb = Embedding::new(1, 32).expect("big_emb");
+        big_emb
+            .load_quantized_packed(&big_w, &big_s, None, 32, 8, "affine")
+            .expect("load big sym q8");
+        let mut x_one = vec![0.0f32; 32];
+        x_one[0] = 1.0;
+        let x_f32 = MxArray::from_float32(&x_one, &[1, 32]).expect("x_f32");
+        let big_out = big_emb.as_linear(&x_f32).expect("big as_linear fallback");
+        let big_val = to_f32_vec(&big_out)[0];
+        assert!(
+            big_val.is_finite() && (big_val - 1024.0).abs() < 1e-2,
+            "large-scale symmetric Q8 fallback must stay finite (expected 1024.0, got {big_val})"
         );
     }
 }

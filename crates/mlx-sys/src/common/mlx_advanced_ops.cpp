@@ -29,12 +29,17 @@ static array qwen_linear(
     const bool is_sym_q8_g32 =
         (biases == nullptr && mode == "affine" && bits == 8 &&
          group_size == 32);
+    if (is_sym_q8_g32) {
+      auto s_f32 = astype(*scales, mlx::core::float32);
+      auto b_f32 = s_f32 * array(-128.0f, mlx::core::float32);
+      auto result = quantized_matmul(
+          x, weight, s_f32, std::optional<array>(b_f32), true,
+          std::optional<int>(32), std::optional<int>(8), "affine");
+      return result.dtype() == x.dtype() ? result : astype(result, x.dtype());
+    }
     std::optional<array> quant_biases = biases != nullptr
         ? std::optional<array>(*biases)
-        : (is_sym_q8_g32
-               ? std::optional<array>(
-                     (*scales) * array(-128.0f, scales->dtype()))
-               : std::nullopt);
+        : std::nullopt;
     auto kmode = mlx::core::kquant::parse_mode(mode);
     auto result = kmode
         ? mlx::core::kquant::quantized_matmul(
@@ -1217,18 +1222,21 @@ array run_fused_linear(const array& x,
     }
 #endif
     if (lw.scales.has_value()) {
-      std::optional<array> effective_biases = lw.biases;
       if (is_sym_q8_g32) {
-        effective_biases = (*lw.scales) * array(-128.0f, lw.scales->dtype());
+        auto s_f32 = astype(*lw.scales, mlx::core::float32);
+        auto b_f32 = s_f32 * array(-128.0f, mlx::core::float32);
+        return quantized_matmul(
+            x, lw.weight, s_f32, std::optional<array>(b_f32), true,
+            std::optional<int>(32), std::optional<int>(8), "affine");
       }
       auto kmode = mlx::core::kquant::parse_mode_layout(mode);
       return kmode
           ? mlx::core::kquant::quantized_matmul(
-                x, lw.weight, *lw.scales, effective_biases, true,
+                x, lw.weight, *lw.scales, lw.biases, true,
                 std::optional<int>(group_size), std::optional<int>(bits),
                 kmode->mode, {}, kmode->layout)
           : quantized_matmul(
-                x, lw.weight, *lw.scales, effective_biases, true,
+                x, lw.weight, *lw.scales, lw.biases, true,
                 std::optional<int>(group_size), std::optional<int>(bits), mode);
     }
     return lw.is_dense_transposed ? matmul(x, lw.weight)

@@ -204,8 +204,8 @@ impl PackedProjection {
             .map_err(|_| Error::from_reason("Invalid Qwen3-ASR quantization mode"))?;
         let handle = if self.biases.is_none() && quantization.is_symmetric_q8() {
             let w_row = self.weight.slice_axis(0, 0, 1)?;
-            let s_row = self.scales.slice_axis(0, 0, 1)?;
-            let b_row = s_row.mul_scalar(-128.0)?.astype(s_row.dtype()?)?;
+            let s_row = self.scales.slice_axis(0, 0, 1)?.astype(DType::Float32)?;
+            let b_row = s_row.mul_scalar(-128.0)?.astype(DType::Float32)?;
             unsafe {
                 sys::mlx_dequantize(
                     w_row.as_raw_ptr(),
@@ -248,19 +248,22 @@ impl PackedProjection {
 
     #[cfg(test)]
     fn install(&self, linear: &mut Linear, quantization: &AsrQuantization) -> Result<()> {
-        let derived_biases = if self.biases.is_none() && quantization.is_symmetric_q8() {
-            Some(
-                self.scales
-                    .mul_scalar(-128.0)?
-                    .astype(self.scales.dtype()?)?,
-            )
-        } else {
-            None
-        };
+        if self.biases.is_none() && quantization.is_symmetric_q8() {
+            let s_f32 = self.scales.astype(DType::Float32)?;
+            let b_f32 = s_f32.mul_scalar(-128.0)?.astype(DType::Float32)?;
+            return linear.load_quantized_mode(
+                &self.weight,
+                &s_f32,
+                Some(&b_f32),
+                quantization.group_size,
+                quantization.bits,
+                &quantization.mode,
+            );
+        }
         linear.load_quantized_mode(
             &self.weight,
             &self.scales,
-            self.biases.as_ref().or(derived_biases.as_ref()),
+            self.biases.as_ref(),
             quantization.group_size,
             quantization.bits,
             &quantization.mode,
@@ -568,12 +571,13 @@ impl AudioProj {
                         }
                     }
                 }
-                let syn_b = scales.mul_scalar(-128.0)?.astype(scales.dtype()?)?;
+                let s_f32 = scales.astype(DType::Float32)?;
+                let syn_b = s_f32.mul_scalar(-128.0)?.astype(DType::Float32)?;
                 let raw = unsafe {
                     sys::mlx_quantized_matmul(
                         x.as_raw_ptr(),
                         weight.as_raw_ptr(),
-                        scales.as_raw_ptr(),
+                        s_f32.as_raw_ptr(),
                         syn_b.as_raw_ptr(),
                         true,
                         32,
