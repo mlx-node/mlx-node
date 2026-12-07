@@ -23,7 +23,7 @@ import {
   readDesktopEndpoint,
   type DesktopEndpoint,
 } from '@mlx-node/server/host/desktop-endpoint';
-import { afterEach, describe, expect, it } from 'vite-plus/test';
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { createRemoteScopedRuntime } from '../../dashboard/src/remote/scope.js';
 import { isRemoteState } from '../../dashboard/src/remote/types.js';
@@ -49,6 +49,7 @@ const NO_KEEPALIVE: WsOptions = { pingIntervalMs: 0, pongTimeoutMs: 0 };
 const cleanups: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
+  vi.useRealTimers();
   while (cleanups.length > 0) {
     const fn = cleanups.pop();
     try {
@@ -148,13 +149,20 @@ function createMockMdnsBus(): MockMdnsBus {
   };
 }
 
+/** Real event-loop turns until `predicate` holds: socket I/O runs, fake timers stay where they are. */
 async function waitFor(predicate: () => boolean, timeoutMs = 5_000, label = 'condition'): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
     if (predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    await new Promise((resolve) => setImmediate(resolve));
   }
   throw new Error(`Timed out waiting for ${label} after ${String(timeoutMs)} ms`);
+}
+
+/** Fires the Mode 1 bridge's pending backoff once; the reconnect it starts runs over real I/O. */
+async function fireReconnectBackoff(peer: TestPeerHarness, reconnectMaxMs: number): Promise<void> {
+  await waitFor(() => peer.manager.getState().active.status === 'reconnecting', 3_000, 'the reconnect backoff');
+  await vi.advanceTimersByTimeAsync(reconnectMaxMs);
 }
 
 function httpRequest(
@@ -906,6 +914,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       reconnectBaseMs: 30,
       reconnectMaxMs: 60,
     });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
     await studio.manager.handleAction({ action: 'update-host', payload: { mode: 'control' } });
     const studioHostId = studio.manager.getState().host.hostId;
@@ -932,6 +941,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
     expect(studio.manager.getState().host.activeConnections).toBe(0);
 
     // MacBook Air drops immediately and reconnect attempts fail with HTTP 401
+    await fireReconnectBackoff(air, 60);
     await waitFor(
       () =>
         air.manager.getState().active.status === 'reconnecting' &&
@@ -1301,6 +1311,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
   });
 
   it('expires pairing sessions automatically on timer and supports cancel-pairing', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const bus = createMockMdnsBus();
     const studio = await createPeerHarness('Mac Studio', bus, { pairingTtlMs: 90 });
     const air = await createPeerHarness('MacBook Air', bus);
@@ -1322,6 +1333,10 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       3_000,
       'pairingOpen=true before expiry',
     );
+    await vi.advanceTimersByTimeAsync(89);
+    expect(studio.manager.getState().host.activePairing).not.toBeNull();
+    expect(air.manager.getState().discovered.find((p) => p.hostId === studioHostId)?.pairingOpen).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
     await waitFor(
       () =>
         studio.manager.getState().host.activePairing === null &&
@@ -1400,7 +1415,9 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
     expect(afterMoveCall.ok).toBe(true);
 
     // Downgrade Mac Studio from 'control' -> 'inference' -> active Mode 1 session is dropped & reconnect gets 403
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     await studio.manager.handleAction({ action: 'update-host', payload: { mode: 'inference' } });
+    await fireReconnectBackoff(air, 80);
     await waitFor(
       () =>
         studio.manager.getState().host.activeConnections === 0 &&
@@ -1495,6 +1512,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       reconnectBaseMs: 30,
       reconnectMaxMs: 60,
     });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
     await studio.manager.handleAction({ action: 'update-host', payload: { mode: 'control' } });
     const studioHostId = studio.manager.getState().host.hostId;
@@ -1533,6 +1551,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       expect(studio.manager.getState().host.activePairing).toBeNull();
       expect(studio.manager.getState().host.mode).toBe('control');
 
+      await fireReconnectBackoff(air, 60);
       await waitFor(
         () =>
           air.manager.getState().active.status === 'reconnecting' &&
@@ -1694,6 +1713,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       reconnectBaseMs: 30,
       reconnectMaxMs: 60,
     });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
     await studio.manager.handleAction({ action: 'update-host', payload: { mode: 'control' } });
     const studioHostId = studio.manager.getState().host.hostId;
@@ -1726,6 +1746,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       expect(studio.manager.getState().host.devices[0]!.id).toBe(deviceId);
       expect(studio.manager.getState().host.devices[0]!.connected).toBe(false);
 
+      await fireReconnectBackoff(air, 60);
       await waitFor(
         () =>
           air.manager.getState().active.status === 'reconnecting' &&
@@ -2008,6 +2029,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       reconnectBaseMs: 30,
       reconnectMaxMs: 60,
     });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
     const startRes = await studio.manager.handleAction({
       action: 'update-host',
@@ -2087,6 +2109,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
     expect(storeAfterDowngrade.getHostConfig().mode).toBe('inference');
 
     // Disconnected Mode 1 client is blocked from reconnecting with HTTP 403!
+    await fireReconnectBackoff(air, 60);
     await waitFor(
       () =>
         air.manager.getState().active.status === 'reconnecting' &&
@@ -2286,6 +2309,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       payload: { name: 'Server B', url: sidecarB.url, token: 'token-b' },
     });
     const hostB = (addB as { ok: true; body: SavedRemoteHost }).body;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
     // 1. Connect to Proxy A -> initial publish completes.
     expect(
@@ -2299,16 +2323,23 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
     // 2. Trigger a slow health-poll publish on Proxy A by mutating Sidecar A's model list.
     pauseNextProxyAPublish = true;
     modelsA.push({ id: 'Model-A-v2', model_family: 'qwen3' });
+    await vi.advanceTimersByTimeAsync(30);
     await proxyAPollPausedPromise;
 
     // 3. While Proxy A's health-poll publishEndpoint is still in flight, start switching to Proxy B!
+    const sidecarBPathsBefore = sidecarB.receivedPaths.length;
     const switchToBPromise = air.manager.handleAction({
       action: 'connect',
       payload: { mode: 'remote-engine', hostId: hostB.hostId },
     });
 
-    // Give Proxy B time to finish probing Sidecar B; it MUST wait for Proxy A's publisher to drain before writing!
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    // Let Proxy B finish probing Sidecar B; it MUST wait for Proxy A's publisher to drain before writing!
+    // The probe's /v1/models timeout timer is the last fake timer; it clears once the reply is read.
+    await waitFor(
+      () => sidecarB.receivedPaths.slice(sidecarBPathsBefore).includes('/v1/models') && vi.getTimerCount() === 0,
+      3_000,
+      'Proxy B to read the /v1/models probe reply',
+    );
     expect(proxyBPublishStarted).toBe(false);
 
     // While paused, Proxy A's local HTTP server MUST remain 100% live and serving!
@@ -2333,7 +2364,13 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
     expect(bStartIdx).toBeGreaterThan(aEndIdx);
 
     // Wait several health intervals: Proxy A must NEVER write again, and Proxy B's inference.json stays intact!
-    await new Promise((resolve) => setTimeout(resolve, 120));
+    const sidecarBPathsBeforeIntervals = sidecarB.receivedPaths.length;
+    await vi.advanceTimersByTimeAsync(120);
+    await waitFor(
+      () => sidecarB.receivedPaths.slice(sidecarBPathsBeforeIntervals).includes('/v1/models'),
+      3_000,
+      'a Proxy B health poll inside those intervals',
+    );
     expect(proxyAPublishCountAfterPause).toBe(0);
     expect((await readDesktopEndpoint(endpointPath))?.token).toBe(proxyBToken);
 
@@ -2356,6 +2393,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
 
     // Mutate Sidecar B's model list -> resumed Proxy B health poll detects and publishes the new model!
     modelsB.push({ id: 'Model-B-v2', model_family: 'llama' });
+    await vi.advanceTimersByTimeAsync(30);
     await waitFor(
       () => events.includes('B-publish:end(2)'),
       3_000,
@@ -2569,6 +2607,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       reconnectBaseMs: 30,
       reconnectMaxMs: 60,
     });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
     const startRes = await studio.manager.handleAction({
       action: 'update-host',
@@ -2624,6 +2663,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
     });
     expect(restartRes.ok).toBe(true);
 
+    await fireReconnectBackoff(air, 60);
     await waitFor(
       () =>
         air.manager.getState().active.status === 'connected' &&
@@ -2637,17 +2677,9 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
     expect(air.attachedRendererConnectors[1]).not.toBe(air.attachedRendererConnectors[0]);
     await waitFor(() => gen1Down, 3_000, 'gen-1 renderer port retired on reconnect swap');
 
-    // Retired gen-1 subscription MUST NOT have been replayed onto the new WebSocket!
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    expect(studio.studioLiveListeners.size).toBe(0);
-
     // Fresh gen-2 port serves RPC calls and replays fresh connected RemoteState on watchLive!
     const rpc2 = createRpcClient(air.attachedRendererPorts[1]!, { timeoutMs: 3_000 });
     cleanups.push(() => rpc2.close());
-
-    const gen2LiveEvents: unknown[] = [];
-    const unsub2 = rpc2.watchLive((ev) => gen2LiveEvents.push(ev));
-    cleanups.push(unsub2);
 
     const postReconnectCall = await rpc2.call({ method: 'GET', path: '/api/host' });
     expect(postReconnectCall).toEqual({
@@ -2655,6 +2687,13 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       status: 200,
       body: { host: 'Mac Studio', method: 'GET', path: '/api/host' },
     });
+    // Retired gen-1 subscription MUST NOT have been replayed onto the new WebSocket: a replay would reach Studio
+    // ahead of the call just answered on that same socket.
+    expect(studio.studioLiveListeners.size).toBe(0);
+
+    const gen2LiveEvents: unknown[] = [];
+    const unsub2 = rpc2.watchLive((ev) => gen2LiveEvents.push(ev));
+    cleanups.push(unsub2);
     await waitFor(
       () =>
         studio.studioLiveListeners.size === 1 &&
@@ -2723,17 +2762,33 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       expiresAt: Date.now() + 60_000,
     });
 
+    // Each attempt's timeout fires only after the hanging listener has taken its connection.
+    const pairStepByStep = async (peer: TestPeerHarness): Promise<{ res: ApiResponse; elapsedMs: number }> => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      const startedAt = Date.now();
+      let settled = false;
+      const pairing = peer.manager.handleAction({ action: 'pair-host', payload: { pairingCode } }).finally(() => {
+        settled = true;
+      });
+      let taken = attemptedConnections;
+      for (;;) {
+        await waitFor(() => settled || attemptedConnections > taken, 5_000, 'the next pairing attempt');
+        if (settled) break;
+        taken = attemptedConnections;
+        await vi.advanceTimersToNextTimerAsync();
+      }
+      const res = await pairing;
+      const elapsedMs = Date.now() - startedAt;
+      vi.useRealTimers();
+      return { res, elapsedMs };
+    };
+
     const air = await createPeerHarness('MacBook Air', bus, {
       pairTimeoutMs: 120,
       maxPairBudgetMs: 260,
     });
 
-    const startedAt = Date.now();
-    const pairRes = await air.manager.handleAction({
-      action: 'pair-host',
-      payload: { pairingCode },
-    });
-    const elapsedMs = Date.now() - startedAt;
+    const { res: pairRes, elapsedMs } = await pairStepByStep(air);
 
     expect(pairRes.ok).toBe(false);
     if (!pairRes.ok) {
@@ -2751,10 +2806,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       pairTimeoutMs: 25,
       maxPairBudgetMs: 5_000,
     });
-    const cappedRes = await airCapped.manager.handleAction({
-      action: 'pair-host',
-      payload: { pairingCode },
-    });
+    const { res: cappedRes } = await pairStepByStep(airCapped);
     expect(cappedRes.ok).toBe(false);
     if (!cappedRes.ok) {
       expect(cappedRes.code).toBe('E_TIMEOUT');
@@ -3734,7 +3786,7 @@ describe('RemoteManager: request to pair', () => {
     await waitFor(() => outgoingOf(air)?.status === 'approved', 3_000, 'client sees the approval');
     expect(outgoingOf(air)?.pinExpiresAt).toBe(session.expiresAt);
     // A PIN bound to one request is not advertised as open pairing.
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await new Promise((resolve) => setImmediate(resolve));
     expect(air.manager.getState().discovered.find((peer) => peer.hostId === host.hostId)?.pairingOpen).toBe(false);
 
     // A typed code that does not match stops the client before any PIN-derived data is sent.
@@ -3827,6 +3879,7 @@ describe('RemoteManager: request to pair', () => {
   });
 
   it('closes the host request when the client cancels, before or after approval, and expires an unanswered one', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const bus = createMockMdnsBus();
     const studio = await createPeerHarness('Mac Studio', bus, { pairRequestTtlMs: 1_500 });
     const air = await createPeerHarness('MacBook Air', bus);
@@ -3858,6 +3911,10 @@ describe('RemoteManager: request to pair', () => {
     expect((await air.manager.handleAction({ action: 'clear-pair-request', id: 'b' })).ok).toBe(true);
 
     expect((await air.manager.handleAction({ action: 'request-pair', payload: { id: 'c', ...target } })).ok).toBe(true);
+    await vi.advanceTimersByTimeAsync(1_499);
+    expect(outgoingOf(air)?.status).toBe('waiting');
+    expect(studio.manager.getState().host.pairRequests.find((request) => request.status === 'pending')).toBeDefined();
+    await vi.advanceTimersByTimeAsync(1);
     await waitFor(() => outgoingOf(air)?.status === 'expired', 5_000, 'client sees the expiry');
     expect(studio.manager.getState().host.pairRequests.some((request) => request.status === 'expired')).toBe(true);
   });

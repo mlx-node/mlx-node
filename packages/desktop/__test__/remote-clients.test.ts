@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
-import type { AddressInfo } from 'node:net';
+import type { AddressInfo, Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import tls from 'node:tls';
@@ -13,7 +13,7 @@ import {
   readDesktopEndpoint,
   type DesktopEndpoint,
 } from '@mlx-node/server/host/desktop-endpoint';
-import { afterEach, describe, expect, it } from 'vite-plus/test';
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import type { RemoteConnectionStatus, RemoteState } from '../../dashboard/src/remote/types.js';
 import { createRpcClient } from '../../dashboard/src/rpc/client.js';
@@ -46,6 +46,7 @@ const NO_KEEPALIVE: WsOptions = { pingIntervalMs: 0, pongTimeoutMs: 0 };
 const cleanups: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
+  vi.useRealTimers();
   while (cleanups.length > 0) {
     const fn = cleanups.pop();
     try {
@@ -104,13 +105,33 @@ async function listenServer(server: http.Server | https.Server | tls.Server): Pr
   return port;
 }
 
+/** Real event-loop turns until `predicate` holds: socket I/O runs, fake timers stay where they are. */
 async function waitFor(predicate: () => boolean, timeoutMs = 5_000, label = 'condition'): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
     if (predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    await new Promise((resolve) => setImmediate(resolve));
   }
   throw new Error(`Timed out waiting for ${label} after ${String(timeoutMs)} ms`);
+}
+
+/** Real event-loop turns with no wait on any timer. */
+async function ioTurns(count: number): Promise<void> {
+  for (let turn = 0; turn < count; turn += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+/** Counts a TLS server's TCP connections and how many of them have closed. */
+function trackConnections(server: tls.Server): { readonly opened: number; readonly closed: number } {
+  const counts = { opened: 0, closed: 0 };
+  server.on('connection', (socket: Socket) => {
+    counts.opened += 1;
+    socket.once('close', () => {
+      counts.closed += 1;
+    });
+  });
+  return counts;
 }
 
 function makeSampleRemoteState(overrides: Partial<RemoteState> = {}): RemoteState {
@@ -283,6 +304,7 @@ describe('Mode 2: createRemoteEngineProxy', () => {
     const seenApiKeyHeaders: Array<string | string[] | undefined> = [];
     const seenPaths: string[] = [];
     const seenPostBodies: string[] = [];
+    let firstSseChunkWritten = false;
 
     const server = https.createServer(createPqTlsServerOptions(identity), (req, res) => {
       const pqCheck = verifyPqServerSocket(req.socket as tls.TLSSocket);
@@ -344,6 +366,7 @@ describe('Mode 2: createRemoteEngineProxy', () => {
           });
           res.flushHeaders();
           res.write('event: content_block_delta\ndata: {"text":"Hello "}\n\n');
+          firstSseChunkWritten = true;
           setTimeout(() => {
             res.write('event: content_block_delta\ndata: {"text":"from Studio!"}\n\n');
             res.end();
@@ -469,7 +492,8 @@ describe('Mode 2: createRemoteEngineProxy', () => {
       stream: true,
       messages: [{ role: 'user', content: 'hi' }],
     });
-    const sseResp = await makeHttpRequest(`${localUrl}/v1/messages?stream=true`, {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const ssePending = makeHttpRequest(`${localUrl}/v1/messages?stream=true`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${localToken}`,
@@ -477,6 +501,9 @@ describe('Mode 2: createRemoteEngineProxy', () => {
       },
       body: ssePayload,
     });
+    await waitFor(() => firstSseChunkWritten, 3_000, 'the first SSE chunk');
+    await vi.advanceTimersByTimeAsync(20);
+    const sseResp = await ssePending;
     expect(sseResp.status).toBe(200);
     expect(sseResp.headers['content-type']).toContain('text/event-stream');
     expect(sseResp.headers['x-upstream-host']).toBe('mac-studio');
@@ -602,6 +629,7 @@ describe('Mode 2: createRemoteEngineProxy', () => {
       });
     });
 
+    const rogueConnections = trackConnections(rogueServer);
     const roguePort = await listenServer(rogueServer);
     let publishCalled = false;
 
@@ -624,7 +652,11 @@ describe('Mode 2: createRemoteEngineProxy', () => {
     cleanups.push(() => proxy.stop());
 
     await expect(proxy.start()).rejects.toThrow(/fingerprint/i);
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await waitFor(
+      () => rogueConnections.opened > 0 && rogueConnections.closed === rogueConnections.opened,
+      3_000,
+      'the rogue server to see every connection close',
+    );
 
     expect(rogueDecryptedBytes).toBe(0);
     expect(publishCalled).toBe(false);
@@ -653,6 +685,7 @@ describe('Mode 2: createRemoteEngineProxy', () => {
       },
     );
 
+    const nonPqConnections = trackConnections(nonPqServer);
     const port = await listenServer(nonPqServer);
 
     const proxy = createRemoteEngineProxy({
@@ -671,7 +704,11 @@ describe('Mode 2: createRemoteEngineProxy', () => {
     cleanups.push(() => proxy.stop());
 
     await expect(proxy.start()).rejects.toThrow();
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await waitFor(
+      () => nonPqConnections.opened > 0 && nonPqConnections.closed === nonPqConnections.opened,
+      3_000,
+      'the classical server to see every connection close',
+    );
     expect(serverDecryptedBytes).toBe(0);
   });
 
@@ -876,23 +913,27 @@ describe('Mode 2: createRemoteEngineProxy', () => {
     });
     cleanups.push(() => proxy.stop());
 
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     await proxy.start();
     expect(publishedSnapshots).toHaveLength(1);
     expect(publishedSnapshots[0]!.models.map((m) => m.name)).toEqual(['model-alpha']);
 
     // Add a model -> periodic poll should republish inference.json
     modelIds = ['model-alpha', 'model-beta'];
+    await vi.advanceTimersByTimeAsync(35);
     await waitFor(() => publishedSnapshots.length >= 2, 3_000, 'model list republish');
     expect(publishedSnapshots.at(-1)!.models.map((m) => m.name)).toEqual(['model-alpha', 'model-beta']);
     expect(proxy.getSnapshot().modelsCount).toBe(2);
 
     // Drop health -> should emit reconnecting
     healthy = false;
+    await vi.advanceTimersByTimeAsync(35);
     await waitFor(() => proxy.getSnapshot().status === 'reconnecting', 3_000, 'reconnecting status');
     expect(proxy.getSnapshot().pqGroup).toBeNull();
 
     // Restore health -> should emit connected with PQ group
     healthy = true;
+    await vi.advanceTimersByTimeAsync(35);
     await waitFor(() => proxy.getSnapshot().status === 'connected', 3_000, 'recovered connected status');
     expect(proxy.getSnapshot().pqGroup).toBe(PQ_TLS_GROUP);
     expect(statusHistory).toContain('reconnecting');
@@ -957,11 +998,13 @@ describe('Mode 2: createRemoteEngineProxy', () => {
     });
     cleanups.push(() => proxy.stop());
 
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     await proxy.start();
     expect(publishCalls).toBe(1);
 
     // Trigger model list change so the next health poll enters publishEndpoint and pauses on the gate.
     modelIds = ['model-v1', 'model-v2'];
+    await vi.advanceTimersByTimeAsync(25);
     await pollPublishEntered;
 
     // Call stop() while the health poll's publishEndpoint is paused.
@@ -971,7 +1014,8 @@ describe('Mode 2: createRemoteEngineProxy', () => {
     });
 
     // Give microtasks/timers a chance to run; stop() MUST wait for the in-flight poll publish to drain!
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await vi.advanceTimersByTimeAsync(40);
+    await ioTurns(20);
     expect(stopResolved).toBe(false);
 
     // Launch a replacement publisher writing a brand-new engine endpoint concurrently.
@@ -1000,7 +1044,9 @@ describe('Mode 2: createRemoteEngineProxy', () => {
 
     // Wait past several old poll intervals to prove zero stale writes happen after stop() resolves.
     const publishCallsAtStop = publishCalls;
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(80);
+    await ioTurns(20);
     expect(publishCalls).toBe(publishCallsAtStop);
 
     const onDisk = await readDesktopEndpoint(endpointPath);
@@ -1060,6 +1106,7 @@ describe('Mode 2: createRemoteEngineProxy', () => {
     });
     cleanups.push(() => proxy.stop());
 
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     await proxy.start();
     const { localUrl, localToken } = proxy.getSnapshot();
     const hitsAfterStart = upstreamHealthHits;
@@ -1119,6 +1166,7 @@ describe('Mode 2: createRemoteEngineProxy', () => {
 
     // 5. When remote becomes unhealthy (reconnecting), unauthenticated /health reports 'degraded' locally
     healthy = false;
+    await vi.advanceTimersByTimeAsync(30);
     await waitFor(() => proxy.getSnapshot().status === 'reconnecting', 3_000, 'reconnecting status');
     const degraded = await makeHttpRequest(`${localUrl!}/health`);
     expect(degraded.status).toBe(200);
@@ -1465,6 +1513,7 @@ describe('Mode 1: createRemoteControlBridge', () => {
     const unsub = client.watchLive((ev) => liveEvents.push(ev));
     cleanups.push(unsub);
     await waitFor(() => studio.liveListeners.size === 1, 3_000, 'initial watch registered');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
     // Start a slow remote call that will stay in-flight when the WS drops.
     const slowPromise = client.call({ method: 'POST', path: '/api/slow-call' });
@@ -1516,8 +1565,18 @@ describe('Mode 1: createRemoteControlBridge', () => {
     await waitFor(() => liveEvents.length >= 1, 3_000, 'local state while reconnecting');
     expect(liveEvents[0]).toEqual({ type: 'remote', state: reconnectingState });
 
+    // A retry while Mac Studio is still offline fails and backs off from 30 ms to 60 ms.
+    await vi.advanceTimersByTimeAsync(30);
+    await waitFor(
+      () => statuses.filter((s) => s.status === 'reconnecting').length === 2,
+      3_000,
+      'the offline retry to fail',
+    );
+    expect(reconnectedCount).toBe(0);
+
     // 6. Bring Mac Studio back online -> bridge auto-reconnects, calls onReconnected, replays watch!
     studio.setAcceptUpgrades(true);
+    await vi.advanceTimersByTimeAsync(60);
     await waitFor(() => reconnectedCount >= 1, 3_000, 'automatic reconnect');
     expect(statuses.at(-1)).toEqual({ status: 'connected', pqGroup: PQ_TLS_GROUP, error: null });
 
@@ -1599,6 +1658,7 @@ describe('Mode 1: createRemoteControlBridge', () => {
       });
       socket.on('error', () => {});
     });
+    const rogueConnections = trackConnections(rogueServer);
     const roguePort = await listenServer(rogueServer);
 
     const channel = new MessageChannel();
@@ -1621,7 +1681,11 @@ describe('Mode 1: createRemoteControlBridge', () => {
     cleanups.push(() => bridge.stop());
 
     await expect(bridge.start()).rejects.toThrow(/fingerprint/i);
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await waitFor(
+      () => rogueConnections.opened > 0 && rogueConnections.closed === rogueConnections.opened,
+      3_000,
+      'the rogue server to see every connection close',
+    );
 
     expect(rogueDecryptedBytes).toBe(0);
     expect(statuses.at(-1)?.status).toBe('error');

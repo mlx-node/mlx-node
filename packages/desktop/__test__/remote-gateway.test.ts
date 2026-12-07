@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import tls from 'node:tls';
 import { MessageChannel } from 'node:worker_threads';
 
-import { afterEach, describe, expect, it } from 'vite-plus/test';
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import type { LiveEvent } from '../../dashboard/src/live.js';
 import {
@@ -84,6 +84,7 @@ async function makeTempDir(prefix = 'portato-remote-gw-'): Promise<string> {
 }
 
 afterEach(async () => {
+  vi.useRealTimers();
   while (cleanups.length > 0) {
     const fn = cleanups.pop();
     try {
@@ -2434,8 +2435,26 @@ function newRequestSecret(): string {
   return randomBytes(16).toString('hex');
 }
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/** Real event-loop turns until `check` holds: socket I/O runs, fake timers stay where they are. */
+async function until(check: () => boolean, label: string): Promise<void> {
+  const deadline = performance.now() + 5_000;
+  while (!check()) {
+    if (performance.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+function track<T>(promise: Promise<T>): { readonly settled: boolean; readonly result: Promise<T> } {
+  let settled = false;
+  const result = promise.finally(() => {
+    settled = true;
+  });
+  return {
+    get settled() {
+      return settled;
+    },
+    result,
+  };
 }
 
 function pairingStartOptions(
@@ -2476,15 +2495,21 @@ describe('request to pair', () => {
     expect(incoming.expiresAt - incoming.createdAt).toBe(PAIR_REQUEST_TTL_MS);
     expect(JSON.stringify(listed)).not.toContain(target.requestSecret);
 
+    const subscribe = vi.spyOn(host.store, 'subscribePairRequests');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const startedAt = Date.now();
-    const waiting = pollRemotePairRequest({ ...target, waitSeconds: 20, knownStatus: 'pending', timeoutMs: 30_000 });
-    await delay(300);
+    const waiting = track(
+      pollRemotePairRequest({ ...target, waitSeconds: 20, knownStatus: 'pending', timeoutMs: 30_000 }),
+    );
+    await until(() => subscribe.mock.calls.length === 1, 'the long-poll to wait');
     const approved = host.store.approvePairRequest(incoming.id, pairingStartOptions(host, 'control'));
     expect(approved.ok).toBe(true);
     const session = approved.ok ? approved.session : null;
     expect(session).toMatchObject({ requestId: incoming.id, deviceName: 'MacBook Air', scope: 'control' });
-    expect(await waiting).toEqual({ status: 'approved', pinExpiresAt: session!.expiresAt });
+    await until(() => waiting.settled, 'the approval to wake the long-poll');
+    expect(await waiting.result).toEqual({ status: 'approved', pinExpiresAt: session!.expiresAt });
     expect(Date.now() - startedAt).toBeLessThan(5_000);
+    vi.useRealTimers();
     expect(host.store.listPairRequests()[0]).toMatchObject({ status: 'approved', expiresAt: session!.expiresAt });
 
     // A PIN bound to one request is not open to every Mac on the network.
@@ -2651,14 +2676,21 @@ describe('request to pair', () => {
   it('expires after 60 s, answers a long-poll at its wait cap, and lets the client cancel a pending or approved request', async () => {
     let clock = 1_700_000_000_000;
     const host = await createHostFixture({ initialMode: 'control', now: () => clock });
+    const subscribe = vi.spyOn(host.store, 'subscribePairRequests');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
     const expiring = await askToPair(host);
-    const capStartedAt = Date.now();
-    expect(await pollRemotePairRequest({ ...expiring, waitSeconds: 1, knownStatus: 'pending' })).toEqual({
+    const atCap = track(pollRemotePairRequest({ ...expiring, waitSeconds: 1, knownStatus: 'pending' }));
+    await until(() => subscribe.mock.calls.length === 1, 'the long-poll to wait');
+    await vi.advanceTimersByTimeAsync(999);
+    await fetchRemoteHostInfo({ host: '127.0.0.1', port: host.port });
+    expect(atCap.settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await until(() => atCap.settled, 'the long-poll to answer at its cap');
+    expect(await atCap.result).toEqual({
       status: 'pending',
       pinExpiresAt: null,
     });
-    expect(Date.now() - capStartedAt).toBeGreaterThanOrEqual(900);
 
     clock += PAIR_REQUEST_TTL_MS - 1;
     expect(host.store.listPairRequests()[0]?.status).toBe('pending');
@@ -2676,11 +2708,14 @@ describe('request to pair', () => {
 
     // Client cancel while pending: the waiting long-poll returns at once and the host request closes.
     const pending = await askToPair(host);
-    const waiting = pollRemotePairRequest({ ...pending, waitSeconds: 20, knownStatus: 'pending', timeoutMs: 30_000 });
-    await delay(300);
+    const waiting = track(
+      pollRemotePairRequest({ ...pending, waitSeconds: 20, knownStatus: 'pending', timeoutMs: 30_000 }),
+    );
+    await until(() => subscribe.mock.calls.length === 2, 'the long-poll to wait');
     const cancelStartedAt = Date.now();
     await cancelRemotePairRequest(pending);
-    expect((await waiting).status).toBe('cancelled');
+    await until(() => waiting.settled, 'the cancel to wake the long-poll');
+    expect((await waiting.result).status).toBe('cancelled');
     expect(Date.now() - cancelStartedAt).toBeLessThan(5_000);
     expect(host.store.listPairRequests().find((request) => request.status === 'cancelled')).toBeDefined();
     await cancelRemotePairRequest(pending);
@@ -2803,12 +2838,16 @@ describe('request to pair', () => {
 
   it('reads paired only once the device record is on disk, and a failed write takes the device back', async () => {
     let gate: Promise<void> | null = null;
+    let held = false;
     let failWrite = false;
     const store = await openRemoteStore({
       dir: await makeTempDir(),
       secretBox: createXorSecretBox(),
       writePrivateFile: async (filePath, content) => {
-        if (gate !== null) await gate;
+        if (gate !== null) {
+          held = true;
+          await gate;
+        }
         if (failWrite) throw new Error('disk full');
         await atomicWritePrivateFile(filePath, content);
       },
@@ -2855,7 +2894,7 @@ describe('request to pair', () => {
     });
     const slow = approveNew('10.0.0.2');
     const committing = consume(slow);
-    await delay(20);
+    await until(() => held, 'the device record write to start');
     expect(store.getActivePairing()).toBeNull();
     expect(statusOf(slow.id)).toBe('approved');
     gate = null;

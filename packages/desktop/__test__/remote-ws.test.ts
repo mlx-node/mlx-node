@@ -5,7 +5,7 @@ import net from 'node:net';
 import { PassThrough } from 'node:stream';
 import tls from 'node:tls';
 
-import { afterEach, describe, expect, it } from 'vite-plus/test';
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { createRpcClient } from '../../dashboard/src/rpc/client.js';
 import { serveRuntimeOverPort, type RpcRuntime } from '../../dashboard/src/rpc/host.js';
@@ -24,6 +24,7 @@ const NO_KEEPALIVE: WsOptions = { pingIntervalMs: 0, pongTimeoutMs: 0 };
 const cleanups: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
+  vi.useRealTimers();
   while (cleanups.length > 0) {
     const fn = cleanups.pop();
     try {
@@ -178,6 +179,15 @@ function nextClose(ws: RemoteWebSocket): Promise<{ code: number; reason: string 
   });
 }
 
+/** Real event-loop turns until `check` holds: socket I/O runs, fake timers stay where they are. */
+async function until(check: () => boolean, label: string): Promise<void> {
+  const deadline = performance.now() + 5_000;
+  while (!check()) {
+    if (performance.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
 async function startHttpWsServer(
   onUpgrade: (req: http.IncomingMessage, socket: net.Socket, head: Buffer) => void,
 ): Promise<{ server: http.Server; port: number }> {
@@ -329,8 +339,12 @@ describe('TLS 1.3 X25519MLKEM768 handshake and pre-HTTP verification', () => {
         });
       },
     );
-    rawTlsServer.on('connection', () => {
+    let tcpClosed = false;
+    rawTlsServer.on('connection', (socket: net.Socket) => {
       sawTcpConnection = true;
+      socket.once('close', () => {
+        tcpClosed = true;
+      });
     });
     rawTlsServer.on('tlsClientError', () => {
       // Expected if client tears down TLS immediately on secureConnect before sending Finished.
@@ -367,8 +381,8 @@ describe('TLS 1.3 X25519MLKEM768 handshake and pre-HTTP verification', () => {
       }),
     ).rejects.toThrow('Rejected non-PQ key exchange: X25519');
 
-    // Give the server socket a brief window to receive anything if bytes had leaked.
-    await new Promise((r) => setTimeout(r, 50));
+    // Every byte the client sent has reached the server once its TCP socket has closed.
+    await until(() => tcpClosed, 'the server to see the aborted connection close');
 
     expect(sawTcpConnection).toBe(true);
     expect(verifyCalled).toBe(true);
@@ -973,7 +987,11 @@ describe('RFC 6455 protocol validation and upgrade rejections', () => {
     );
 
     // Server that never answers upgrade request -> hits timeoutMs
+    let upgradeRequested = false;
     const hangingServer = net.createServer((sock) => {
+      sock.once('data', () => {
+        upgradeRequested = true;
+      });
       sock.resume();
     });
     await new Promise<void>((resolve) => hangingServer.listen(0, '127.0.0.1', () => resolve()));
@@ -982,9 +1000,13 @@ describe('RFC 6455 protocol validation and upgrade rejections', () => {
       await new Promise<void>((resolve) => hangingServer.close(() => resolve()));
     });
 
-    await expect(
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const hanging = expect(
       connectWebSocket({ host: '127.0.0.1', port: hangingPort, path: '/hang', tls: false, timeoutMs: 50 }),
     ).rejects.toThrow('timed out');
+    await until(() => upgradeRequested, 'the upgrade request to reach the silent server');
+    await vi.advanceTimersByTimeAsync(50);
+    await hanging;
   });
 });
 
@@ -999,6 +1021,7 @@ describe('keepalive ping/pong and dead peer detection', () => {
       cleanups.push(() => ws.terminate());
     });
 
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
     const { ws: clientWs } = await connectWebSocket({
       host: '127.0.0.1',
       port,
@@ -1009,12 +1032,13 @@ describe('keepalive ping/pong and dead peer detection', () => {
     cleanups.push(() => clientWs.terminate());
 
     const pongs: Buffer[] = [];
-    await new Promise<void>((resolve) => {
-      clientWs.on('pong', (payload) => {
-        pongs.push(payload);
-        if (pongs.length >= 2) resolve();
-      });
+    clientWs.on('pong', (payload) => {
+      pongs.push(payload);
     });
+    await vi.advanceTimersByTimeAsync(30);
+    await until(() => pongs.length >= 1, 'the first pong');
+    await vi.advanceTimersByTimeAsync(30);
+    await until(() => pongs.length >= 2, 'the second pong');
 
     expect(pongs.length).toBeGreaterThanOrEqual(2);
     expect(clientWs.readyState).toBe('open');
@@ -1039,6 +1063,7 @@ describe('keepalive ping/pong and dead peer detection', () => {
       await new Promise<void>((resolve) => silentServer.close(() => resolve()));
     });
 
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
     const { ws } = await connectWebSocket({
       host: '127.0.0.1',
       port: silentPort,
@@ -1048,7 +1073,11 @@ describe('keepalive ping/pong and dead peer detection', () => {
     });
     cleanups.push(() => ws.terminate());
 
-    const closed = await nextClose(ws);
+    const closing = nextClose(ws);
+    await vi.advanceTimersByTimeAsync(30 + 59);
+    expect(ws.readyState).toBe('open');
+    await vi.advanceTimersByTimeAsync(1);
+    const closed = await closing;
     expect(closed.code).toBe(1006);
     expect(ws.readyState).toBe('closed');
     expect(ws.send('after-timeout')).toBe(false);
