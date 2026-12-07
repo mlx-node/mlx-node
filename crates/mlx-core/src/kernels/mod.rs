@@ -7,7 +7,11 @@
 //! `Ok(None)` = unsupported backend/shape/dtype decline, `Err(e)` = fail-closed
 //! execution error).
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod attention;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod attention;
 pub(crate) mod dflash2;
 pub mod gdn;
 pub mod hy4;

@@ -761,3 +761,199 @@ fn lazy_sampled_propose_wave_updates_propose_ms_and_affects_select_wave_rows() {
         "elevated propose_ms[3] ({slow_p3:.2} ms) must return borderline wave to [1, 1, 1]"
     );
 }
+
+#[test]
+fn context_buckets_prevent_2k_to_40k_cross_contamination() {
+    let mut model = WaveCostModel::with_moe(256, 8);
+    assert_eq!(tree_ctx_bucket(0), 0);
+    assert_eq!(tree_ctx_bucket(2048), 0);
+    assert_eq!(tree_ctx_bucket(2049), 1);
+    assert_eq!(tree_ctx_bucket(16_384), 1);
+    assert_eq!(tree_ctx_bucket(16_385), 2);
+    assert_eq!(tree_ctx_bucket(40_000), 2);
+
+    // Converge bucket 0 (dense <= 2K) on a very flat short-context curve:
+    // verify(T) = 14.0 + 0.35 * T, propose = 2.0 ms.
+    for _ in 0..8 {
+        model.observe_propose(1, 2.0);
+        model.observe_verify_ctx(1, 6, 16.1, 1_500);
+        model.observe_verify_ctx(1, 14, 18.9, 1_500);
+    }
+    let fit_2k = model.fit_tree_cost_model_for_ctx(1_500);
+    assert!(
+        (fit_2k.slope_ms - 0.35).abs() < 0.05,
+        "2K bucket should fit flat ~0.35 ms/node slope, got {fit_2k:?}"
+    );
+
+    // Entering a 40K-context turn (bucket 2) must start completely clean on
+    // the 0.060 sparse-long prior — ZERO contamination from the 2K bucket!
+    let cold_40k = model.fit_tree_cost_model_for_ctx(40_000);
+    assert!(
+        (cold_40k.slope_ms / cold_40k.base_ms - COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_LONG).abs()
+            < 1e-6,
+        "40K bucket must start on 0.060 prior ratio without 2K contamination, got {cold_40k:?}"
+    );
+    // Mid-context bucket (8K) uses 0.045 prior cleanly.
+    let cold_8k = model.fit_tree_cost_model_for_ctx(8_000);
+    assert!(
+        (cold_8k.slope_ms / cold_8k.base_ms - COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_MID).abs()
+            < 1e-6,
+        "8K bucket must start on 0.045 prior ratio, got {cold_8k:?}"
+    );
+
+    // Recording 40K observations must never alter bucket 0's converged 2K fit.
+    for _ in 0..4 {
+        model.observe_verify_ctx(1, 8, 36.0, 40_000);
+        model.observe_verify_ctx(1, 14, 48.0, 40_000);
+    }
+    let fit_40k = model.fit_tree_cost_model_for_ctx(40_000);
+    assert!(
+        (fit_40k.slope_ms - 2.0).abs() < 0.1,
+        "40K bucket should fit live ~2.0 ms/node slope, got {fit_40k:?}"
+    );
+    let fit_2k_after = model.fit_tree_cost_model_for_ctx(1_500);
+    assert!(
+        (fit_2k_after.slope_ms - fit_2k.slope_ms).abs() < 1e-9,
+        "40K observations must never contaminate 2K bucket: before={fit_2k:?} after={fit_2k_after:?}"
+    );
+}
+
+#[test]
+fn steep_40k_prior_selects_compact_tree_instead_of_oversized_14_to_16() {
+    let model = WaveCostModel::with_moe(256, 8);
+    let dense_cold = model.fit_tree_cost_model_for_ctx(1_024);
+    let long_cold = model.fit_tree_cost_model_for_ctx(40_000);
+
+    // Realistic bushy/high-confidence estimates (q = 0.82 geometric):
+    // Old flat 0.026 dense prior picks T=12..14, whereas the 40K 0.060
+    // sparse-long prior picks compact T=8..9.
+    let est = geometric(0.82);
+    let t_dense = dense_cold.choose_tree_size(&est);
+    let t_40k = long_cold.choose_tree_size(&est);
+    assert!(
+        t_dense >= 12,
+        "dense 0.026 prior should pick wide T >= 12 on q=0.82, got {t_dense}"
+    );
+    assert!(
+        (8..=9).contains(&t_40k),
+        "40K 0.060 sparse-long prior must pick compact T in 8..=9 instead of 14..16, got {t_40k} ({long_cold:?})"
+    );
+}
+
+#[test]
+fn per_bucket_exploration_probes_at_most_8_when_min_t_ge_11_and_respects_floor_and_shift() {
+    let mut model = WaveCostModel::with_moe(256, 8);
+    let ctx = 40_000;
+
+    // 1. High-cluster observations at T=14..15 in 40K bucket probe AtMost(8) at obs=2.
+    assert_eq!(
+        model.tree_explore_hint_for_ctx(16, ctx),
+        TreeExploreHint::None
+    );
+    model.observe_verify_ctx(1, 14, 46.0, ctx);
+    assert_eq!(
+        model.tree_explore_hint_for_ctx(16, ctx),
+        TreeExploreHint::None
+    );
+    model.observe_verify_ctx(1, 15, 48.0, ctx);
+    assert_eq!(
+        model.tree_explore_hint_for_ctx(16, ctx),
+        TreeExploreHint::AtMost(8),
+        "min_t=14 >= 11 at obs=2 must probe AtMost(8) for span >= 6 comparison"
+    );
+    // Bucket 0 remains independent (0 obs -> None).
+    assert_eq!(
+        model.tree_explore_hint_for_ctx(16, 1000),
+        TreeExploreHint::None
+    );
+
+    // Execute probe at T=8 (obs=3 -> None), then obs=4 (None), then obs=5 probes endpoint with count < 2.
+    model.observe_verify_ctx(1, 8, 34.0, ctx);
+    assert_eq!(
+        model.tree_explore_hint_for_ctx(16, ctx),
+        TreeExploreHint::None
+    );
+    model.observe_verify_ctx(1, 10, 38.0, ctx);
+    assert_eq!(
+        model.tree_explore_hint_for_ctx(16, ctx),
+        TreeExploreHint::None
+    );
+    model.observe_verify_ctx(1, 10, 38.0, ctx);
+    assert_eq!(
+        model.tree_explore_hint_for_ctx(16, ctx),
+        TreeExploreHint::AtLeast(15),
+        "at obs=5 with span=7 and obs_count[15]==1, probes AtLeast(15)"
+    );
+    model.observe_verify_ctx(1, 15, 48.0, ctx);
+    model.observe_verify_ctx(1, 10, 38.0, ctx);
+    model.observe_verify_ctx(1, 10, 38.0, ctx);
+    assert_eq!(
+        model.tree_explore_hint_for_ctx(16, ctx),
+        TreeExploreHint::AtMost(8),
+        "at obs=8 with obs_count[8]==1, probes AtMost(8) to reach full OLS weight"
+    );
+    model.observe_verify_ctx(1, 8, 34.0, ctx);
+    let fit = model.fit_tree_cost_model_for_ctx(ctx);
+    assert!(
+        (fit.slope_ms - 2.0).abs() < 0.05,
+        "converged 40K OLS must lock onto 2.0 ms/node, got {fit:?}"
+    );
+
+    // 2. OLS slope floor >= 0.40 * prior_slope prevents flat/negative noise collapse.
+    let mut noisy = WaveCostModel::with_moe(256, 8);
+    for _ in 0..3 {
+        noisy.observe_propose(1, 2.0);
+        noisy.observe_verify_ctx(1, 8, 36.0, ctx);
+        noisy.observe_verify_ctx(1, 14, 35.0, ctx); // inverted noise!
+    }
+    let noisy_fit = noisy.fit_tree_cost_model_for_ctx(ctx);
+    let expected_t_bar = 11.0;
+    let expected_total_bar = 35.5 + 2.0;
+    let prior_base =
+        expected_total_bar / (1.0 + COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_LONG * expected_t_bar);
+    let prior_slope = prior_base * COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_LONG;
+    let expected_floor = (prior_slope * 0.40).max(0.05);
+    assert!(
+        noisy_fit.slope_ms + 1e-6 >= expected_floor,
+        "OLS slope must not collapse below 0.40 * prior_slope ({expected_floor:.3}), got {noisy_fit:?}"
+    );
+
+    // 3. >35% regime shift within a bucket resets stale EMAs cleanly and re-enables exploration.
+    let mut shifted = WaveCostModel::with_moe(256, 8);
+    for _ in 0..5 {
+        shifted.observe_propose(1, 2.0);
+        shifted.observe_verify_ctx(1, 8, 22.0, ctx);
+        shifted.observe_verify_ctx(1, 14, 28.0, ctx);
+    }
+    assert!((shifted.fit_tree_cost_model_for_ctx(ctx).slope_ms - 1.0).abs() < 0.05);
+    // Sudden +80% latency jump (e.g. context grew from 20K -> 100K inside bucket 2).
+    shifted.observe_verify_ctx(1, 14, 52.0, ctx);
+    let after_shift = shifted.fit_tree_cost_model_for_ctx(ctx);
+    assert!(
+        (after_shift.slope_ms / after_shift.base_ms - COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_LONG)
+            .abs()
+            < 1e-6,
+        ">35% shift must reset stale bucket EMAs back to calibrated prior ratio, got {after_shift:?}"
+    );
+    // One more observation triggers fresh exploration at obs=2!
+    shifted.observe_verify_ctx(1, 14, 52.0, ctx);
+    assert_eq!(
+        shifted.tree_explore_hint_for_ctx(16, ctx),
+        TreeExploreHint::AtMost(8)
+    );
+
+    // 4. Alternating exploratory widths on a stable steep curve (8 -> 20ms,
+    //    14 -> 40ms) must NOT trigger spurious shift resets and must converge
+    //    to the true 20/6 = 3.333 ms/node slope.
+    let mut steep = WaveCostModel::with_moe(256, 8);
+    steep.observe_propose(1, 2.0);
+    for _ in 0..3 {
+        steep.observe_verify_ctx(1, 8, 20.0, ctx);
+        steep.observe_verify_ctx(1, 14, 40.0, ctx);
+    }
+    let steep_fit = steep.fit_tree_cost_model_for_ctx(ctx);
+    assert!(
+        (steep_fit.slope_ms - (20.0 / 6.0)).abs() < 0.05,
+        "steep curve alternating widths must converge to 3.333 ms/node without reset ping-pong, got {steep_fit:?}"
+    );
+}

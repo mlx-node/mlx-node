@@ -812,6 +812,89 @@ pub(crate) fn gpu_repack_band(
     })
 }
 
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod test_hooks {
+    use super::*;
+
+    pub struct TestRepackDst {
+        pub weight: MxArray,
+        pub scales: Option<MxArray>,
+        pub biases: Option<MxArray>,
+    }
+
+    impl From<RepackDst> for TestRepackDst {
+        fn from(dst: RepackDst) -> Self {
+            Self {
+                weight: dst.weight,
+                scales: dst.scales,
+                biases: dst.biases,
+            }
+        }
+    }
+
+    impl From<TestRepackDst> for RepackDst {
+        fn from(dst: TestRepackDst) -> Self {
+            Self {
+                weight: dst.weight,
+                scales: dst.scales,
+                biases: dst.biases,
+            }
+        }
+    }
+
+    pub fn gpu_repack_supports_kind(kind: GpuRepackKind) -> bool {
+        super::gpu_repack_supports_kind(kind)
+    }
+
+    pub fn gguf_type(kind: GpuRepackKind) -> GgufTensorType {
+        kind.gguf_type()
+    }
+
+    pub fn k_quant_format(kind: GpuRepackKind) -> Option<crate::utils::gguf_kquant::KQuantFormat> {
+        kind.gguf_type().k_quant_format()
+    }
+
+    pub fn gpu_kind_for(t: GgufTensorType) -> Option<GpuRepackKind> {
+        super::gpu_kind_for(t)
+    }
+
+    pub fn band_offset_rule(kind: GpuRepackKind) -> usize {
+        super::band_offset_rule(kind)
+    }
+
+    pub fn alloc_for_kind(
+        t: &GgufTensorInfo,
+        kind: GpuRepackKind,
+        layout: OutLayout,
+    ) -> Result<TestRepackDst> {
+        RepackDst::alloc_for_kind(t, kind, layout).map(|(dst, _)| dst.into())
+    }
+
+    pub fn gpu_repack_band(
+        staging: &MxArray,
+        staging_byte_offset: u64,
+        kind: GpuRepackKind,
+        layout: OutLayout,
+        k: u32,
+        row0: u32,
+        band_rows: u32,
+        dst: TestRepackDst,
+    ) -> Result<TestRepackDst> {
+        super::gpu_repack_band(
+            staging,
+            staging_byte_offset,
+            kind,
+            layout,
+            k,
+            row0,
+            band_rows,
+            dst.into(),
+        )
+        .map(Into::into)
+    }
+}
+
 /// Every GPU kind.
 #[cfg(test)]
 const ALL_KINDS: [GpuRepackKind; 13] = [

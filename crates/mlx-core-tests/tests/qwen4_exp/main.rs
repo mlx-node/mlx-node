@@ -47,6 +47,11 @@ mod fix1_mtp_speed_tests;
 mod gguf {
     mod tests;
 }
+mod kernels {
+    mod metal_tests;
+    mod metal_varpage_tests;
+    mod tests;
+}
 mod live {
     mod tests;
 }

@@ -11,7 +11,7 @@ use crate::array::MxArray;
 /// - `mode_gu`: `0` = RowMajor `Q4_K`, `1` = RowMajor `Q5_K`.
 /// - `bits_dn`: `5` = RowMajor `Q5_1` (affine 5-bit g32), `8` = RowMajor `Q8_0Bias` (affine 8-bit g32).
 #[allow(dead_code)]
-pub(crate) struct Qwen4MoeRoutedWeights<'a> {
+pub struct Qwen4MoeRoutedWeights<'a> {
     pub gate_w: &'a MxArray,
     pub gate_s: &'a MxArray,
     pub gate_b: &'a MxArray,
@@ -28,7 +28,7 @@ pub(crate) struct Qwen4MoeRoutedWeights<'a> {
 /// Shared expert `Q8_0Bias` weight banks + pre-sigmoid `shared_gate` (`[.., 1]` BF16)
 /// fused into `moe_routed_shared_few_cuda`.
 #[allow(dead_code)]
-pub(crate) struct Qwen4MoeSharedWeights<'a> {
+pub struct Qwen4MoeSharedWeights<'a> {
     pub gate_w: &'a MxArray,
     pub gate_s: &'a MxArray,
     pub gate_b: &'a MxArray,
@@ -44,7 +44,7 @@ pub(crate) struct Qwen4MoeSharedWeights<'a> {
 /// Optional fused `inject_proj` (`[4, 10240]`) weight descriptor for
 /// [`super::cuda::hc_down_act_cuda`].
 #[allow(dead_code)]
-pub(crate) enum Qwen4HcInjectWeight<'a> {
+pub enum Qwen4HcInjectWeight<'a> {
     /// No fused inject projection (`inj_mode = 0`).
     None,
     /// Quantized `Q8_0Bias` (`[4, 2560]` u32, `[4, 320]` f16, `[4, 320]` f16; `inj_mode = 1`).

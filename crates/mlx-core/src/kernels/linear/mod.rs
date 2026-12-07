@@ -237,3 +237,39 @@ pub(crate) fn q8_prefill_cuda(
         ActiveBackend::MetalGpu | ActiveBackend::Cpu => Ok(None),
     }
 }
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod test_hooks {
+    use super::*;
+
+    pub fn kquant_matmul_few(
+        x: &MxArray,
+        weight: &MxArray,
+        scales: &MxArray,
+        biases: &MxArray,
+        mode: &str,
+    ) -> Result<Option<MxArray>> {
+        super::kquant_matmul_few(x, weight, scales, biases, mode)
+    }
+
+    pub fn q6k_lm_head_greedy_argmax(
+        x: &MxArray,
+        weight: &MxArray,
+        scales: &MxArray,
+        biases: &MxArray,
+    ) -> Result<Option<(MxArray, MxArray)>> {
+        super::q6k_lm_head_greedy_argmax(x, weight, scales, biases)
+    }
+
+    pub fn q8_prefill_cuda(
+        x: &MxArray,
+        w: &MxArray,
+        scales: &MxArray,
+        biases: Option<&MxArray>,
+        gs_shift: i32,
+        general_bias: bool,
+    ) -> Result<Option<MxArray>> {
+        super::q8_prefill_cuda(x, w, scales, biases, gs_shift, general_bias)
+    }
+}

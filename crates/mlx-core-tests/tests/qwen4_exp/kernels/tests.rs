@@ -1,15 +1,21 @@
-use super::*;
-use crate::accelerator::{ActiveBackend, active_backend};
-use crate::array::{DType, MxArray};
-use crate::kernels::{attention, gdn, linear};
-use crate::models::quant_dispatch::kquant_tile_rows;
-use crate::utils::gguf::{GgufTensorInfo, GgufTensorType};
-use crate::utils::gguf_gpu::{
-    GpuRepackKind, OutLayout, RepackDst, band_offset_rule, gpu_kind_for, gpu_repack_available,
-    gpu_repack_band, gpu_repack_supports_kind,
-};
-use crate::utils::gguf_kquant::{KQuantScales, repack_kquant};
 use half::{bf16, f16};
+use mlx_core::accelerator::{ActiveBackend, active_backend};
+use mlx_core::array::alloc::OutLayout;
+use mlx_core::array::{DType, MxArray};
+use mlx_core::kernels::attention;
+use mlx_core::kernels::gdn;
+use mlx_core::kernels::gdn::test_hooks as gdn_hooks;
+use mlx_core::kernels::linear;
+use mlx_core::kernels::linear::test_hooks as linear_hooks;
+use mlx_core::kernels::qwen4::*;
+use mlx_core::models::quant_dispatch::kquant_tile_rows;
+use mlx_core::utils::gguf::{GgufTensorInfo, GgufTensorType};
+use mlx_core::utils::gguf_gpu::test_hooks::{
+    TestRepackDst as RepackDst, alloc_for_kind, band_offset_rule, gguf_type, gpu_kind_for,
+    gpu_repack_band, gpu_repack_supports_kind, k_quant_format,
+};
+use mlx_core::utils::gguf_gpu::{GpuRepackKind, gpu_repack_available};
+use mlx_core::utils::gguf_kquant::{KQuantScales, repack_kquant};
 
 fn cuda_available() -> bool {
     active_backend() == ActiveBackend::CudaGpu
@@ -97,17 +103,13 @@ pub(super) fn assert_close(
 
 fn repack_staging(blocks: &[u8], pad: usize) -> MxArray {
     let total = pad + blocks.len() + 16;
-    let (arr, ptr, bytes) = MxArray::alloc_uninit(&[total as i64], DType::Uint8).unwrap();
-    assert_eq!(bytes, total);
-    unsafe {
-        std::ptr::write_bytes(ptr.0, 0xA5, total);
-        std::ptr::copy_nonoverlapping(blocks.as_ptr(), ptr.0.add(pad), blocks.len());
-    }
-    arr
+    let mut buf = vec![0xA5u8; total];
+    buf[pad..pad + blocks.len()].copy_from_slice(blocks);
+    MxArray::from_uint8(&buf, &[total as i64]).unwrap()
 }
 
 fn gguf_row_bytes(kind: GpuRepackKind, k: usize) -> usize {
-    let t = kind.gguf_type();
+    let t = gguf_type(kind);
     k / t.block_size() * t.type_size()
 }
 
@@ -116,7 +118,7 @@ fn gguf_tensor_info(kind: GpuRepackKind, rows: usize, k: usize) -> GgufTensorInf
         name: "test.weight".to_string(),
         n_dims: 2,
         dims: vec![k as u64, rows as u64],
-        tensor_type: kind.gguf_type(),
+        tensor_type: gguf_type(kind),
         offset: 0,
     }
 }
@@ -128,7 +130,7 @@ fn cpu_repack_oracle(
     rows: usize,
     k: usize,
 ) -> (Vec<u32>, Vec<u8>, Vec<u16>) {
-    if let Some(format) = kind.gguf_type().k_quant_format() {
+    if let Some(format) = k_quant_format(kind) {
         let arrays = repack_kquant(format, blocks, rows, k).unwrap();
         let scales = match arrays.scales {
             KQuantScales::Unsigned(v) => v,
@@ -292,7 +294,7 @@ fn cuda_gguf_repack_bit_exact() {
         let pad = 32 + band_offset_rule(kind);
         let staging = repack_staging(&blocks, pad);
         let info = gguf_tensor_info(kind, total_rows, k);
-        let (mut dst, _) = RepackDst::alloc_for_kind(&info, kind, layout).unwrap();
+        let mut dst = alloc_for_kind(&info, kind, layout).unwrap();
         let mut row0 = 0usize;
         for &band in splits {
             let off = pad + row0 * rb;
@@ -324,9 +326,7 @@ fn cuda_gguf_repack_bit_exact() {
         blk[..2].copy_from_slice(&d.to_le_bytes());
     }
     let staging = repack_staging(&blocks, 2);
-    let (dst, _) =
-        RepackDst::alloc_for_kind(&gguf_tensor_info(kind, 1, k), kind, OutLayout::RowMajor)
-            .unwrap();
+    let dst = alloc_for_kind(&gguf_tensor_info(kind, 1, k), kind, OutLayout::RowMajor).unwrap();
     let out = gpu_repack_band(&staging, 2, kind, OutLayout::RowMajor, k as u32, 0, 1, dst).unwrap();
     let got = read_repack_dst(&out);
     let want = cpu_repack_oracle(kind, OutLayout::RowMajor, &blocks, 1, k);
@@ -335,7 +335,7 @@ fn cuda_gguf_repack_bit_exact() {
     // Unsupported Q6K rejected cleanly.
     let q6_blocks = rng.bytes(gguf_row_bytes(GpuRepackKind::Q6K, 256));
     let q6_staging = repack_staging(&q6_blocks, 16);
-    let (q6_dst, _) = RepackDst::alloc_for_kind(
+    let q6_dst = alloc_for_kind(
         &gguf_tensor_info(GpuRepackKind::Q6K, 1, 256),
         GpuRepackKind::Q6K,
         OutLayout::RowMajor,
@@ -374,7 +374,7 @@ pub(super) fn build_kquant_bank(
     } else {
         GpuRepackKind::Q5K
     };
-    let sb_bytes = kind.gguf_type().type_size();
+    let sb_bytes = gguf_type(kind).type_size();
     let sbs = k / 256;
     let total_rows = experts * rows_per_e;
     let mut raw = vec![0u8; total_rows * sbs * sb_bytes];
@@ -392,10 +392,10 @@ pub(super) fn build_kquant_bank(
         name: "moe.gu".to_string(),
         n_dims: 3,
         dims: vec![k as u64, rows_per_e as u64, experts as u64],
-        tensor_type: kind.gguf_type(),
+        tensor_type: gguf_type(kind),
         offset: 0,
     };
-    let (dst, _) = RepackDst::alloc_for_kind(&info, kind, OutLayout::RowMajor).unwrap();
+    let dst = alloc_for_kind(&info, kind, OutLayout::RowMajor).unwrap();
     let repacked = gpu_repack_band(
         &staging,
         16,
@@ -464,7 +464,7 @@ pub(super) fn build_affine_bank(
     } else {
         GpuRepackKind::Q8_0Bias
     };
-    let blk_bytes = kind.gguf_type().type_size();
+    let blk_bytes = gguf_type(kind).type_size();
     let groups = k / 32;
     let total_rows = experts * rows_per_e;
     let mut raw = vec![0u8; total_rows * groups * blk_bytes];
@@ -491,13 +491,13 @@ pub(super) fn build_affine_bank(
             name: "moe.dn".to_string(),
             n_dims: 3,
             dims: vec![k as u64, rows_per_e as u64, experts as u64],
-            tensor_type: kind.gguf_type(),
+            tensor_type: gguf_type(kind),
             offset: 0,
         }
     } else {
         gguf_tensor_info(kind, total_rows, k)
     };
-    let (dst, _) = RepackDst::alloc_for_kind(&info, kind, OutLayout::RowMajor).unwrap();
+    let dst = alloc_for_kind(&info, kind, OutLayout::RowMajor).unwrap();
     let repacked = gpu_repack_band(
         &staging,
         4,
@@ -1894,7 +1894,7 @@ fn qwen4_gdn_sigmoid_gate_and_f32_parity() {
         let ba = MxArray::from_float32(&beta, &[1, t as i64, HV as i64]).unwrap();
         let za = bf16_array(&z, &[1, t as i64, (HV * D) as i64]);
 
-        let (got_y, got_s) = gdn::fused_step_with_gate(
+        let (got_y, got_s) = gdn_hooks::fused_step_with_gate(
             &qa,
             &ka,
             &va,
@@ -1958,7 +1958,7 @@ fn qwen4_gdn_sigmoid_gate_and_f32_parity() {
         let ba = MxArray::from_float32(&beta, &[1, 8, HV as i64]).unwrap();
         let za = bf16_array(&z, &[1, 8, (HV * D) as i64]);
 
-        let (got_y, got_cs) = gdn::fused_step_deferred_with_gate(
+        let (got_y, got_cs) = gdn_hooks::fused_step_deferred_with_gate(
             &qa,
             &ka,
             &va,
@@ -2031,7 +2031,7 @@ fn qwen4_gdn_sigmoid_gate_and_f32_parity() {
         let ba = MxArray::from_float32(&beta, &[1, 8, HV as i64]).unwrap();
         let za = bf16_array(&z, &[1, 8, (HV * D) as i64]);
 
-        let (got_y, got_cs) = gdn::tree_step_deferred_with_gate(
+        let (got_y, got_cs) = gdn_hooks::tree_step_deferred_with_gate(
             &qa,
             &ka,
             &va,
@@ -2126,7 +2126,7 @@ fn qwen4_gdn_sigmoid_gate_and_f32_parity() {
         let ba = MxArray::from_float32(&beta, &[1, t as i64, HV as i64]).unwrap();
         let za = bf16_array(&z, &[1, t as i64, (HV * D) as i64]);
 
-        let (got_y, got_s) = gdn::prefill_chain_gated_with_gate(
+        let (got_y, got_s) = gdn_hooks::prefill_chain_gated_with_gate(
             &qa,
             &ka,
             &va,
@@ -2278,7 +2278,7 @@ fn qwen4_q8_prefill_parity() {
                 modes.push(8);
             }
             for gs_shift in modes {
-                let got_arr = linear::q8_prefill_cuda(
+                let got_arr = linear_hooks::q8_prefill_cuda(
                     &x_arr,
                     &w_arr,
                     &sc_arr,
@@ -2313,7 +2313,7 @@ fn qwen4_q8_prefill_parity() {
     let x_odd = bf16_array(&vec![0.1f32; 32 * 256], &[1, 32, 256]);
     let (w_odd, s_odd, b_odd, _) = build_affine_bank(&mut rng, 8, 1, 1, 256, false);
     assert!(
-        linear::q8_prefill_cuda(&x_odd, &w_odd, &s_odd, Some(&b_odd), 0, false)
+        linear_hooks::q8_prefill_cuda(&x_odd, &w_odd, &s_odd, Some(&b_odd), 0, false)
             .unwrap()
             .is_none(),
         "N=1 must return None cleanly"
@@ -3177,13 +3177,13 @@ fn qwen4_35b_gdn_tree_and_batch_hv32_parity() {
     }
     let taps_arr = MxArray::from_int32(&taps, &[T as i64, 4]).unwrap();
 
-    let tree_res = crate::kernels::gdn::prepare_tree(
+    let tree_res = gdn_hooks::prepare_tree(
         &qkv_arr, &a_arr, &b_arr, &conv_arr, &hist_arr, &scale_arr, &dt_arr, &taps_arr, false,
         false,
     )
     .unwrap()
     .expect("gdn_prepare_tree Hk=16 Hv=32 must be admitted");
-    let lin_res = crate::kernels::gdn::prepare(
+    let lin_res = gdn::prepare(
         &qkv_arr, &a_arr, &b_arr, &conv_arr, &hist_arr, &scale_arr, &dt_arr, false, false,
     )
     .unwrap()
@@ -3821,14 +3821,13 @@ fn qwen4_q6k_lm_head_greedy_argmax_parity() {
             .collect();
         let x_arr = bf16_array(&x_vals, &[m as i64, K as i64]);
 
-        let logits =
-            crate::kernels::linear::kquant_matmul_few(&x_arr, &w_arr, &s_arr, &d_arr, "q6k")
-                .unwrap()
-                .expect("kquant_few q6k must be admitted");
+        let logits = linear_hooks::kquant_matmul_few(&x_arr, &w_arr, &s_arr, &d_arr, "q6k")
+            .unwrap()
+            .expect("kquant_few q6k must be admitted");
         let logits_f = read_bf16_f32(&logits);
 
         let (got_ids_arr, got_vals_arr) =
-            crate::kernels::linear::q6k_lm_head_greedy_argmax(&x_arr, &w_arr, &s_arr, &d_arr)
+            linear_hooks::q6k_lm_head_greedy_argmax(&x_arr, &w_arr, &s_arr, &d_arr)
                 .unwrap()
                 .unwrap_or_else(|| panic!("q6k_lm_head_greedy_argmax(M={m}) must be admitted"));
 
@@ -3892,10 +3891,9 @@ fn qwen4_q6k_lm_head_greedy_argmax_parity() {
             .astype(DType::Float16)
             .unwrap();
 
-        let ref_logits =
-            crate::kernels::linear::kquant_matmul_few(&x_ones, &w_t, &s_t, &d_t, "q6k")
-                .unwrap()
-                .unwrap();
+        let ref_logits = linear_hooks::kquant_matmul_few(&x_ones, &w_t, &s_t, &d_t, "q6k")
+            .unwrap()
+            .unwrap();
         let ref_f = read_bf16_f32(&ref_logits);
         assert_eq!(
             ref_f[37].to_bits(),
@@ -3907,10 +3905,9 @@ fn qwen4_q6k_lm_head_greedy_argmax_parity() {
             .unwrap()
             .to_int32()
             .unwrap()[0];
-        let (got_id_arr, _) =
-            crate::kernels::linear::q6k_lm_head_greedy_argmax(&x_ones, &w_t, &s_t, &d_t)
-                .unwrap()
-                .unwrap();
+        let (got_id_arr, _) = linear_hooks::q6k_lm_head_greedy_argmax(&x_ones, &w_t, &s_t, &d_t)
+            .unwrap()
+            .unwrap();
         let got_id = got_id_arr.to_int32().unwrap()[0];
         assert_eq!(got_id, 37);
         assert_eq!(got_id, ref_id);
@@ -3939,22 +3936,22 @@ fn qwen4_hy4_bf16_and_symq8_lm_head_argmax_bf16_tie_parity() {
                 .collect();
             let x_arr = bf16_array(&x_vals, &[m as i64, K as i64]);
 
-            let logits_f32 = crate::kernels::hy4::lm_head_logits(
+            let logits_f32 = mlx_core::kernels::hy4::lm_head_logits(
                 &x_arr,
                 &w_arr,
                 None,
-                crate::kernels::hy4::LmHeadWeightMode::Bf16,
+                mlx_core::kernels::hy4::LmHeadWeightMode::Bf16,
             )
             .unwrap()
             .expect("hy4 bf16 lm_head_logits must be admitted");
             let logits_bf16 = logits_f32.astype(DType::BFloat16).unwrap();
             let ref_f = read_bf16_f32(&logits_bf16);
 
-            let (got_ids_arr, got_vals_arr) = crate::kernels::hy4::lm_head_greedy_argmax_bf16(
+            let (got_ids_arr, got_vals_arr) = mlx_core::kernels::hy4::lm_head_greedy_argmax_bf16(
                 &x_arr,
                 &w_arr,
                 None,
-                crate::kernels::hy4::LmHeadWeightMode::Bf16,
+                mlx_core::kernels::hy4::LmHeadWeightMode::Bf16,
             )
             .unwrap()
             .expect("hy4 bf16 lm_head_greedy_argmax_bf16 must be admitted");
@@ -3998,11 +3995,11 @@ fn qwen4_hy4_bf16_and_symq8_lm_head_argmax_bf16_tie_parity() {
         let w_t = bf16_array(&w_tie, &[V as i64, K as i64]);
         let x_ones = bf16_array(&vec![1.0f32; K], &[1, K as i64]);
 
-        let logits_f32 = crate::kernels::hy4::lm_head_logits(
+        let logits_f32 = mlx_core::kernels::hy4::lm_head_logits(
             &x_ones,
             &w_t,
             None,
-            crate::kernels::hy4::LmHeadWeightMode::Bf16,
+            mlx_core::kernels::hy4::LmHeadWeightMode::Bf16,
         )
         .unwrap()
         .unwrap();
@@ -4020,11 +4017,11 @@ fn qwen4_hy4_bf16_and_symq8_lm_head_argmax_bf16_tie_parity() {
             .unwrap()[0];
         assert_eq!(ref_id, 37);
 
-        let (fp32_id_arr, _) = crate::kernels::hy4::lm_head_greedy_argmax(
+        let (fp32_id_arr, _) = mlx_core::kernels::hy4::lm_head_greedy_argmax(
             &x_ones,
             &w_t,
             None,
-            crate::kernels::hy4::LmHeadWeightMode::Bf16,
+            mlx_core::kernels::hy4::LmHeadWeightMode::Bf16,
         )
         .unwrap()
         .unwrap();
@@ -4034,11 +4031,11 @@ fn qwen4_hy4_bf16_and_symq8_lm_head_argmax_bf16_tie_parity() {
             "out_mode=1 (FP32) must remain unchanged and pick row 900"
         );
 
-        let (bf16_id_arr, bf16_val_arr) = crate::kernels::hy4::lm_head_greedy_argmax_bf16(
+        let (bf16_id_arr, bf16_val_arr) = mlx_core::kernels::hy4::lm_head_greedy_argmax_bf16(
             &x_ones,
             &w_t,
             None,
-            crate::kernels::hy4::LmHeadWeightMode::Bf16,
+            mlx_core::kernels::hy4::LmHeadWeightMode::Bf16,
         )
         .unwrap()
         .unwrap();
@@ -4073,22 +4070,22 @@ fn qwen4_hy4_bf16_and_symq8_lm_head_argmax_bf16_tie_parity() {
                 .collect();
             let x_arr = bf16_array(&x_vals, &[m as i64, K as i64]);
 
-            let logits_f32 = crate::kernels::hy4::lm_head_logits(
+            let logits_f32 = mlx_core::kernels::hy4::lm_head_logits(
                 &x_arr,
                 &w_arr,
                 Some(&s_arr),
-                crate::kernels::hy4::LmHeadWeightMode::SymQ8,
+                mlx_core::kernels::hy4::LmHeadWeightMode::SymQ8,
             )
             .unwrap()
             .expect("hy4 symq8 lm_head_logits must be admitted");
             let logits_bf16 = logits_f32.astype(DType::BFloat16).unwrap();
             let ref_f = read_bf16_f32(&logits_bf16);
 
-            let (got_ids_arr, got_vals_arr) = crate::kernels::hy4::lm_head_greedy_argmax_bf16(
+            let (got_ids_arr, got_vals_arr) = mlx_core::kernels::hy4::lm_head_greedy_argmax_bf16(
                 &x_arr,
                 &w_arr,
                 Some(&s_arr),
-                crate::kernels::hy4::LmHeadWeightMode::SymQ8,
+                mlx_core::kernels::hy4::LmHeadWeightMode::SymQ8,
             )
             .unwrap()
             .expect("hy4 symq8 lm_head_greedy_argmax_bf16 must be admitted");
@@ -4139,11 +4136,11 @@ fn qwen4_hy4_bf16_and_symq8_lm_head_argmax_bf16_tie_parity() {
             .unwrap();
         let x_ones = bf16_array(&vec![1.0f32; K], &[1, K as i64]);
 
-        let logits_f32 = crate::kernels::hy4::lm_head_logits(
+        let logits_f32 = mlx_core::kernels::hy4::lm_head_logits(
             &x_ones,
             &w_t,
             Some(&s_t),
-            crate::kernels::hy4::LmHeadWeightMode::SymQ8,
+            mlx_core::kernels::hy4::LmHeadWeightMode::SymQ8,
         )
         .unwrap()
         .unwrap();
@@ -4161,11 +4158,11 @@ fn qwen4_hy4_bf16_and_symq8_lm_head_argmax_bf16_tie_parity() {
             .unwrap()[0];
         assert_eq!(ref_id, 37);
 
-        let (fp32_id_arr, _) = crate::kernels::hy4::lm_head_greedy_argmax(
+        let (fp32_id_arr, _) = mlx_core::kernels::hy4::lm_head_greedy_argmax(
             &x_ones,
             &w_t,
             Some(&s_t),
-            crate::kernels::hy4::LmHeadWeightMode::SymQ8,
+            mlx_core::kernels::hy4::LmHeadWeightMode::SymQ8,
         )
         .unwrap()
         .unwrap();
@@ -4175,11 +4172,11 @@ fn qwen4_hy4_bf16_and_symq8_lm_head_argmax_bf16_tie_parity() {
             "SymQ8 out_mode=1 (FP32) must remain unchanged and pick row 900"
         );
 
-        let (bf16_id_arr, bf16_val_arr) = crate::kernels::hy4::lm_head_greedy_argmax_bf16(
+        let (bf16_id_arr, bf16_val_arr) = mlx_core::kernels::hy4::lm_head_greedy_argmax_bf16(
             &x_ones,
             &w_t,
             Some(&s_t),
-            crate::kernels::hy4::LmHeadWeightMode::SymQ8,
+            mlx_core::kernels::hy4::LmHeadWeightMode::SymQ8,
         )
         .unwrap()
         .unwrap();
@@ -4283,7 +4280,7 @@ fn qwen4_35b_kquant_moe_grouped_few_parity() {
             let b2 = b3
                 .reshape(&[N_K256 as i64, b3.shape().unwrap()[2]])
                 .unwrap();
-            let got = crate::kernels::linear::kquant_matmul_few(&x256, &w2, &s2, &b2, name)
+            let got = linear_hooks::kquant_matmul_few(&x256, &w2, &s2, &b2, name)
                 .unwrap()
                 .unwrap_or_else(|| panic!("kquant_matmul_few(K=256, {name}) must be admitted"));
             let mut want = vec![0.0f32; 4 * N_K256];
@@ -4709,7 +4706,7 @@ fn qwen4_gdn_fla64_prefill_parity() {
         let sa = MxArray::from_float32(&state0, &[1, hv as i64, D as i64, D as i64]).unwrap();
         let wa = MxArray::from_float32(&w_f32, &[D as i64]).unwrap();
 
-        let (got_y, got_s) = crate::kernels::gdn::prefill_chain_gated_with_gate(
+        let (got_y, got_s) = gdn_hooks::prefill_chain_gated_with_gate(
             &qa, &ka, &va, &ga, &ba, &sa, &za, &wa, EPS, tiled, sigmoid,
         )
         .unwrap()
@@ -4759,7 +4756,7 @@ fn qwen4_gdn_fla64_prefill_parity() {
         let sa = MxArray::from_float32(&state0, &[1, hv as i64, D as i64, D as i64]).unwrap();
         let wa = MxArray::from_float32(&w_f32, &[D as i64]).unwrap();
 
-        let (got_y, got_s, got_cap) = crate::kernels::gdn::prefill_chain_gated_cap(
+        let (got_y, got_s, got_cap) = gdn_hooks::prefill_chain_gated_cap(
             &qa,
             &ka,
             &va,

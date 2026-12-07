@@ -1,11 +1,12 @@
-use super::metal;
 use super::tests::{
     Rng, assert_close, bf16_array, build_affine_bank, build_kquant_bank, f32_round_bf16,
     read_bf16_f32, sigmoid_f32, silu_bf16,
 };
-use crate::accelerator::{ActiveBackend, active_backend};
-use crate::array::{DType, MxArray};
 use half::f16;
+use mlx_core::accelerator::{ActiveBackend, active_backend};
+use mlx_core::array::{DType, MxArray};
+use mlx_core::kernels::qwen4::metal;
+use mlx_core::kernels::qwen4::metal::test_hooks as metal_hooks;
 
 fn metal_available() -> bool {
     active_backend() == ActiveBackend::MetalGpu
@@ -239,7 +240,7 @@ fn metal_tiled64_q8_linear_and_prefill_int8_parity() {
     for &n in &[320usize, 512, 640] {
         for &k in &[320usize, 640] {
             let (w_u32, scales_f16, w_f32) = build_q8_sym_matrix(&mut rng, n, k);
-            let (plane0, meta) = metal::repack_q8_to_tiled64(&w_u32, &scales_f16)
+            let (plane0, meta) = metal_hooks::repack_q8_to_tiled64(&w_u32, &scales_f16)
                 .unwrap()
                 .expect("repack_q8_to_tiled64 admitted");
             assert_eq!(
@@ -346,7 +347,7 @@ fn metal_tiled64_q8_linear_and_prefill_int8_parity() {
                                 None
                             };
                         for &out_ndim in &[2i32, 3i32] {
-                            let got_arr = metal::tiled64_q8_prefill_int8(
+                            let got_arr = metal_hooks::tiled64_q8_prefill_int8(
                                 &xq, &x_sa, &plane0, &meta, aux_opt, m, ep, out_ndim,
                             )
                             .unwrap()
@@ -409,7 +410,7 @@ fn metal_hc_down_inject_scale_and_null_inject_norm_parity() {
             build_affine_bank(&mut rng, 8, 1, n_down, k, false);
         // Row-major symmetric Q8_0 + repacked Tiled64
         let (wd_sym, sd_sym, wd_sym_f) = build_q8_sym_matrix(&mut rng, n_down, k);
-        let (p0_down, meta_down) = metal::repack_q8_to_tiled64(&wd_sym, &sd_sym)
+        let (p0_down, meta_down) = metal_hooks::repack_q8_to_tiled64(&wd_sym, &sd_sym)
             .unwrap()
             .expect("repack hc_down admitted");
         // BF16 w_inject [N_inj, K]
@@ -536,7 +537,7 @@ fn metal_hc_down_inject_scale_and_null_inject_norm_parity() {
         vals[2] = 40.0;
         vals[3] = -40.0;
         let w_arr = bf16_array(&vals, &[1, 515]);
-        let got = metal::hc_inject_scale_bf16(&w_arr, 0.25)
+        let got = metal_hooks::hc_inject_scale_bf16(&w_arr, 0.25)
             .unwrap()
             .expect("hc_inject_scale_bf16 admitted");
         let want: Vec<f32> = vals
@@ -578,7 +579,7 @@ fn metal_hc_down_inject_scale_and_null_inject_norm_parity() {
 
             // Null-branch mode
             let (got_stream_null, got_norm_null) =
-                metal::inject_norm_opt(&x_arr, None, &nw_arr, EPS)
+                metal_hooks::inject_norm_opt(&x_arr, None, &nw_arr, EPS)
                     .unwrap()
                     .expect("inject_norm_opt(None) admitted");
             assert_eq!(
@@ -609,7 +610,7 @@ fn metal_hc_down_inject_scale_and_null_inject_norm_parity() {
 
             // Fused branch mode
             let (got_stream, got_norm) =
-                metal::inject_norm_opt(&x_arr, Some((&br_arr, &g_arr)), &nw_arr, EPS)
+                metal_hooks::inject_norm_opt(&x_arr, Some((&br_arr, &g_arr)), &nw_arr, EPS)
                     .unwrap()
                     .expect("inject_norm_opt(Some) admitted");
             let mut want_stream = vec![0.0f32; m * W];
@@ -862,7 +863,7 @@ fn metal_prefill_moe_fused_parity() {
                 &wu_q4k_f,
                 &wd_a5_f,
                 metal::PREFILL_MOE_FMT_Q4K,
-                metal::PREFILL_MOE_FMT_AFFINE_Q5_G32,
+                metal_hooks::PREFILL_MOE_FMT_AFFINE_Q5_G32,
             ),
             (
                 "A8+A8",
@@ -1033,13 +1034,13 @@ fn metal_prefill_moe_fused_parity() {
                 down_s: &ssd,
                 down_b: Some(&sbd),
                 shared_gate_logit: None, // ungated shared (weight = 1.0)
-                gu_fmt: metal::PREFILL_MOE_FMT_AUTO,
-                dn_fmt: metal::PREFILL_MOE_FMT_AUTO,
+                gu_fmt: metal_hooks::PREFILL_MOE_FMT_AUTO,
+                dn_fmt: metal_hooks::PREFILL_MOE_FMT_AUTO,
             }),
             num_experts: E,
             top_k: TOP_K,
-            routed_gu_fmt: metal::PREFILL_MOE_FMT_AUTO,
-            routed_dn_fmt: metal::PREFILL_MOE_FMT_AUTO,
+            routed_gu_fmt: metal_hooks::PREFILL_MOE_FMT_AUTO,
+            routed_dn_fmt: metal_hooks::PREFILL_MOE_FMT_AUTO,
         })
         .unwrap()
         .expect("prefill_moe_fused slot_table+ungated admitted");
@@ -1121,7 +1122,7 @@ fn metal_qsa_indexed_prep_and_block_indexer_parity() {
         )
         .unwrap();
 
-        let out = metal::sparse_qsa_qkv_prep_store_indexed(
+        let out = metal_hooks::sparse_qsa_qkv_prep_store_indexed(
             &qg_arr,
             &k_arr,
             &v_arr,
@@ -1256,7 +1257,7 @@ fn metal_qsa_indexed_prep_and_block_indexer_parity() {
         )
         .unwrap();
 
-        let out = metal::sparse_qsa_qkv_prep_store_indexed(
+        let out = metal_hooks::sparse_qsa_qkv_prep_store_indexed(
             &qg_arr,
             &k_arr,
             &v_arr,
@@ -1357,7 +1358,7 @@ fn metal_qsa_indexed_prep_and_block_indexer_parity() {
         let qnw_arr = MxArray::from_float32(&qnw, &[ID as i64]).unwrap();
 
         // Mode 1: base_pos = 12
-        let got_base = metal::block_indexer_q_prep(
+        let got_base = metal_hooks::block_indexer_q_prep(
             &iq_arr, &qnw_arr, None, None, None, NH, 12, ROPE_DIMS, ROPE_THETA, EPS, 0.0,
         )
         .unwrap()
@@ -1386,7 +1387,7 @@ fn metal_qsa_indexed_prep_and_block_indexer_parity() {
         // Mode 2: explicit positions
         let pos = [0i32, 4, 4, 19, 100, 255];
         let pos_arr = MxArray::from_int32(&pos, &[M as i64]).unwrap();
-        let got_pos = metal::block_indexer_q_prep(
+        let got_pos = metal_hooks::block_indexer_q_prep(
             &iq_arr,
             &qnw_arr,
             Some(&pos_arr),
@@ -1427,7 +1428,7 @@ fn metal_qsa_indexed_prep_and_block_indexer_parity() {
             .collect();
         let cos_arr = bf16_array(&cos_vals, &[M as i64, (ROPE_DIMS / 2) as i64]);
         let sin_arr = bf16_array(&sin_vals, &[M as i64, (ROPE_DIMS / 2) as i64]);
-        let got_cs = metal::block_indexer_q_prep(
+        let got_cs = metal_hooks::block_indexer_q_prep(
             &iq_arr,
             &qnw_arr,
             None,
@@ -1482,7 +1483,7 @@ fn metal_qsa_indexed_prep_and_block_indexer_parity() {
         let slots_arr = MxArray::from_int32(&slots, &[NB as i64]).unwrap();
         let plane_in =
             MxArray::zeros(&[PLANE_CAP as i64, ID as i64], Some(DType::BFloat16)).unwrap();
-        let (got_keys, got_plane) = metal::block_indexer_k_pool_store(
+        let (got_keys, got_plane) = metal_hooks::block_indexer_k_pool_store(
             &k_rows_arr,
             None,
             &knw_arr,
@@ -1553,7 +1554,7 @@ fn metal_qsa_indexed_prep_and_block_indexer_parity() {
         let plane_in2 =
             MxArray::zeros(&[PLANE_CAP as i64, ID as i64], Some(DType::BFloat16)).unwrap();
 
-        let (got_keys2, got_plane2) = metal::block_indexer_k_pool_store(
+        let (got_keys2, got_plane2) = metal_hooks::block_indexer_k_pool_store(
             &k_rows_arr,
             Some(&ridx_arr),
             &knw_arr,
@@ -1772,7 +1773,7 @@ fn metal_paged_qsa_attention_gated_ar_and_tree_parity() {
                 &qg_interleaved,
                 metal::PAGED_QSA_GATE_INTERLEAVED_QG,
             ),
-            ("packed", &gate_packed, metal::PAGED_QSA_GATE_PACKED),
+            ("packed", &gate_packed, metal_hooks::PAGED_QSA_GATE_PACKED),
         ] {
             let got_ar = metal::paged_qsa_attention_gated_batch(
                 &q_arr, &k_pool, &v_pool, &k_scales, &v_scales, &bt, &r2l, &qends, &sel, &dense,
@@ -1828,9 +1829,9 @@ fn metal_paged_qsa_attention_gated_ar_and_tree_parity() {
                 &qg_interleaved,
                 metal::PAGED_QSA_GATE_INTERLEAVED_QG,
             ),
-            ("packed", &gate_packed, metal::PAGED_QSA_GATE_PACKED),
+            ("packed", &gate_packed, metal_hooks::PAGED_QSA_GATE_PACKED),
         ] {
-            let got_tree = metal::paged_qsa_attention_tree_gated_batch(
+            let got_tree = metal_hooks::paged_qsa_attention_tree_gated_batch(
                 &q_arr,
                 &k_pool,
                 &v_pool,
@@ -2201,7 +2202,7 @@ fn metal_paged_qsa_attention_h4_gqa8_d256_parity() {
                     &qg_interleaved,
                     metal::PAGED_QSA_GATE_INTERLEAVED_QG,
                 ),
-                ("packed", &gate_packed, metal::PAGED_QSA_GATE_PACKED),
+                ("packed", &gate_packed, metal_hooks::PAGED_QSA_GATE_PACKED),
             ] {
                 let got_ar_gated = metal::paged_qsa_attention_gated_batch(
                     &q_arr, &k_pool, &v_pool, &k_scales, &v_scales, &bt, &r2l, &qends, &sel,
@@ -2298,9 +2299,9 @@ fn metal_paged_qsa_attention_h4_gqa8_d256_parity() {
                     &qg_interleaved,
                     metal::PAGED_QSA_GATE_INTERLEAVED_QG,
                 ),
-                ("packed", &gate_packed, metal::PAGED_QSA_GATE_PACKED),
+                ("packed", &gate_packed, metal_hooks::PAGED_QSA_GATE_PACKED),
             ] {
-                let got_tree_gated = metal::paged_qsa_attention_tree_gated_batch(
+                let got_tree_gated = metal_hooks::paged_qsa_attention_tree_gated_batch(
                     &q_arr,
                     &k_pool,
                     &v_pool,

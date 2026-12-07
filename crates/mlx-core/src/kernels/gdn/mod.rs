@@ -586,3 +586,190 @@ pub(crate) fn invert64(a: &MxArray) -> Result<Option<MxArray>> {
         ActiveBackend::MetalGpu | ActiveBackend::Cpu => Ok(None),
     }
 }
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod test_hooks {
+    use super::*;
+
+    pub fn fused_step_with_gate(
+        q: &MxArray,
+        k: &MxArray,
+        v: &MxArray,
+        g: &MxArray,
+        beta: &MxArray,
+        state: &MxArray,
+        z: &MxArray,
+        norm_weight: &MxArray,
+        eps: f32,
+        tiled_heads: bool,
+        sigmoid_gate: bool,
+        state_dst: Option<&MxArray>,
+    ) -> Result<Option<(MxArray, MxArray)>> {
+        super::fused_step_with_gate(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state,
+            z,
+            norm_weight,
+            eps,
+            tiled_heads,
+            sigmoid_gate,
+            state_dst,
+        )
+    }
+
+    pub fn fused_step_deferred_with_gate(
+        q: &MxArray,
+        k: &MxArray,
+        v: &MxArray,
+        g: &MxArray,
+        beta: &MxArray,
+        state_base: &MxArray,
+        pending: Option<(&MxArray, &MxArray, &MxArray, &MxArray, i32)>,
+        z: &MxArray,
+        norm_weight: &MxArray,
+        eps: f32,
+        tiled_heads: bool,
+        sigmoid_gate: bool,
+    ) -> Result<Option<(MxArray, MxArray)>> {
+        super::fused_step_deferred_with_gate(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state_base,
+            pending,
+            z,
+            norm_weight,
+            eps,
+            tiled_heads,
+            sigmoid_gate,
+        )
+    }
+
+    pub fn tree_step_deferred_with_gate(
+        q: &MxArray,
+        k: &MxArray,
+        v: &MxArray,
+        g: &MxArray,
+        beta: &MxArray,
+        state_base: &MxArray,
+        pending: Option<(
+            &MxArray,
+            &MxArray,
+            &MxArray,
+            &MxArray,
+            i32,
+            Option<&MxArray>,
+        )>,
+        parent: &MxArray,
+        z: &MxArray,
+        norm_weight: &MxArray,
+        eps: f32,
+        tiled_heads: bool,
+        sigmoid_gate: bool,
+    ) -> Result<Option<(MxArray, MxArray)>> {
+        super::tree_step_deferred_with_gate(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state_base,
+            pending,
+            parent,
+            z,
+            norm_weight,
+            eps,
+            tiled_heads,
+            sigmoid_gate,
+        )
+    }
+
+    pub fn prepare_tree(
+        qkv: &MxArray,
+        a: &MxArray,
+        b: &MxArray,
+        conv_w: &MxArray,
+        history: &MxArray,
+        scale: &MxArray,
+        dt: &MxArray,
+        conv_taps: &MxArray,
+        mean_eps: bool,
+        beta_input_dtype: bool,
+    ) -> Result<Option<[MxArray; 6]>> {
+        super::prepare_tree(
+            qkv,
+            a,
+            b,
+            conv_w,
+            history,
+            scale,
+            dt,
+            conv_taps,
+            mean_eps,
+            beta_input_dtype,
+        )
+    }
+
+    pub fn prefill_chain_gated_with_gate(
+        q: &MxArray,
+        k: &MxArray,
+        v: &MxArray,
+        g: &MxArray,
+        beta: &MxArray,
+        state: &MxArray,
+        z: &MxArray,
+        norm_weight: &MxArray,
+        eps: f32,
+        tiled_heads: bool,
+        sigmoid_gate: bool,
+    ) -> Result<Option<(MxArray, MxArray)>> {
+        super::prefill_chain_gated_with_gate(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state,
+            z,
+            norm_weight,
+            eps,
+            tiled_heads,
+            sigmoid_gate,
+        )
+    }
+
+    pub fn prefill_chain_gated_cap(
+        q: &MxArray,
+        k: &MxArray,
+        v: &MxArray,
+        g: &MxArray,
+        beta: &MxArray,
+        state: &MxArray,
+        z: &MxArray,
+        norm_weight: &MxArray,
+        eps: f32,
+        tiled_heads: bool,
+        capture_step: i32,
+    ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+        super::prefill_chain_gated_cap(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state,
+            z,
+            norm_weight,
+            eps,
+            tiled_heads,
+            capture_step,
+        )
+    }
+}

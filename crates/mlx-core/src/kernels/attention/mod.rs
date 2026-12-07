@@ -30,7 +30,7 @@ pub(crate) fn sdpa_causal_few(
 /// (`D=256`, `GQA > 1`, `M = gqa * Q <= 96` or two-tile `Q > 8 && gqa * 8 <= 96`, BF16).
 #[inline]
 #[allow(dead_code)]
-pub(crate) fn sdpa_causal_few_q1_to_16(
+pub fn sdpa_causal_few_q1_to_16(
     queries: &MxArray,
     keys: &MxArray,
     values: &MxArray,
@@ -378,7 +378,7 @@ pub(crate) fn qk_norm_rope_positions(
 /// tree nodes past `cache_len`).
 #[inline]
 #[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn sdpa_tree_few(
+pub fn sdpa_tree_few(
     queries: &MxArray,
     keys: &MxArray,
     values: &MxArray,
