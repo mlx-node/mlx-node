@@ -843,8 +843,9 @@ for (const { where, html } of pages) {
 // view) and the changelog island, which plays them under their highlights. Each one's own script on its page: the
 // chunks it loads that no other island of the page loads. Measured on 2026-12-07 at 100,917 B raw and 35.9 kB gzip
 // (the tour) and 23,366 B and 9,016 B (the changelog), plus about 8 %. The changelog's player and the demos
-// (highlight-play.tsx, 307,345 B raw, 109,598 B gzip) load on demand, only when a stage is below the window and
-// motion is allowed, so they are not counted.
+// (highlight-play.tsx, 326,654 B raw, 117,174 B gzip on 2026-12-07) are a dynamic import, loaded only when a stage
+// that was below the window at load comes within one window height of it and motion is allowed, so they are not
+// counted; a static import would put them in the island's own script and over its budget.
 const DEMO_ISLANDS = [
   { where: '/index.html', key: 'src/sections/portato/WhatsNewTour.tsx', raw: 109_000, gzip: 38_800 },
   { where: '/changelog.html', key: 'src/sections/Changelog.tsx', raw: 25_300, gzip: 9_800 },

@@ -40,23 +40,36 @@ const LEAVES: { to: string; when: string }[] = [
   },
   {
     to: 'An mlx serve server you add',
-    when: 'Prompts and replies go to that server when you use its engine.',
+    when: 'Prompts, replies and the token you enter go to that server when you use its engine.',
+  },
+  {
+    to: 'Work commands',
+    when: 'A command that you allow, or that your allow rules let run, can send data to other places.',
   },
 ];
 
-/** Only what was checked in the code: no "no telemetry" and no "fully offline" line. */
+/**
+ * Only what was checked in the code: no "no telemetry" and no "fully offline" line. `local` and `local-title` are the
+ * ids of the old /portato page's section of the same content: /portato redirects here with its hash.
+ */
 export default function Privacy() {
   return (
     <section id="privacy" className={l.section} aria-labelledby="privacy-title">
-      <div className={l.inner}>
+      <div id="local" className={l.inner}>
         <SectionHeader
           id="privacy-title"
           title="What stays on your Mac, and what leaves it"
-          lead="Inference runs on your machine. This is everything that reaches the network, and when."
-        />
+          lead="Inference runs on your machine. These are the main things that reach the network, and when."
+        >
+          <a className={l.link} href="/privacy#leaves">
+            What leaves your computer, in the privacy policy
+          </a>
+        </SectionHeader>
         <div className={styles.cards}>
           <div className={styles.card}>
-            <h3 className={styles.title}>Stays on your machine</h3>
+            <h3 id="local-title" className={styles.title}>
+              Stays on your machine
+            </h3>
             <ul className={`${styles.rows} ${styles.stays}`}>
               {STAYS.map(({ icon: Icon, text }) => (
                 <li key={text} className={styles.stay}>

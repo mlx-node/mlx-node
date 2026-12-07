@@ -21,7 +21,8 @@
 //    once, and its #control-panel section holds no <img>: the Control Panel is drawn with the app's components, never
 //    captured.
 // Crawl files: robots.txt keeps crawlers off /download and names the sitemap on SITE_URL; sitemap.xml lists every
-//    route without noindex on SITE_URL, and nothing else. /portato, the old page, is a 301 in the built Worker.
+//    route without noindex on SITE_URL, and nothing else. /portato, the old page, is a 301 in the built Worker, and
+//    every id it had has a target on / (the redirect keeps the hash).
 // Screenshots: dist/client has no shots/ folder, and no built HTML, CSS or JS file names "/shots/".
 // J6 every internal link and #anchor resolves, the pinned ids of D0 exist, the header menu links (src/data/nav.ts,
 //    not in the HTML while a menu is closed) and the footer links resolve, no heading or outline label holds "{#",
@@ -834,6 +835,32 @@ else {
 }
 if (!(existsSync(WORKER) && readFileSync(WORKER, 'utf8').includes('.get("/portato",')))
   fail('/portato', 'crawl', 'the redirect to / is not in dist/ssr/index.js');
+
+// Every id the old /portato page had (its build of 2026-12-06, React's generated ids left out): the redirect keeps a
+// link's hash, so each one needs a target on /.
+const OLD_PORTATO_IDS = [
+  'app',
+  'content',
+  'chat-work-title',
+  'work',
+  'control-panel',
+  'control-panel-title',
+  'control-panel-caption',
+  'remote',
+  'remote-title',
+  'in-the-box-title',
+  'menu-bar-title',
+  'local',
+  'local-title',
+  'download',
+  'download-title',
+  'places-title',
+];
+{
+  const present = idsOf('/');
+  for (const id of OLD_PORTATO_IDS)
+    if (!present.has(id)) fail('/portato', 'crawl', `the old page's #${id} has no target on /`);
+}
 
 // ---------- assets ----------
 // Every image, icon, og:image, stylesheet and script URL in the built HTML, and every url() in the stylesheets it

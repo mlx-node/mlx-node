@@ -61,7 +61,8 @@ const PLACES: Term[] = [
 
 /**
  * What the one download holds, as four joined cells, then the menu bar and the folders the app uses side by side.
- * `command` is the island the page passes in: the menu bar's Claude Code command with its Copy button.
+ * `command` is the island the page passes in: the menu bar's Claude Code command with its Copy button. The two h3 ids
+ * are the old /portato page's sections of the same content: /portato redirects here with its hash.
  */
 export default function InTheBox({ command }: { command: ReactNode }) {
   return (
@@ -76,7 +77,9 @@ export default function InTheBox({ command }: { command: ReactNode }) {
           <JoinedCells cells={CELLS} row />
           <div className={styles.pair}>
             <div className={styles.block}>
-              <h3 className={l.subheading}>It lives in the menu bar</h3>
+              <h3 id="menu-bar-title" className={l.subheading}>
+                It lives in the menu bar
+              </h3>
               <p className={styles.prose}>
                 The menu shows the engine state. Open Control Panel brings up the window, where the Engine page starts
                 and stops the engine. Two items, Copy Claude Code Command and Copy Codex Command, put a ready command on
@@ -88,7 +91,9 @@ export default function InTheBox({ command }: { command: ReactNode }) {
               </p>
             </div>
             <div className={styles.block}>
-              <h3 className={l.subheading}>Where things live</h3>
+              <h3 id="places-title" className={l.subheading}>
+                Where things live
+              </h3>
               <TermList items={PLACES} />
             </div>
           </div>
