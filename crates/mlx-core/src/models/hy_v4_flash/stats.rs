@@ -69,7 +69,18 @@ static PROFILE_EMIT_LOCK: Mutex<()> = Mutex::new(());
 static PROFILE_INIT: OnceLock<()> = OnceLock::new();
 static PROFILE: AtomicBool = AtomicBool::new(false);
 
+#[cfg(not(feature = "test-hooks"))]
 fn parse_profile_env(val: Option<&str>) -> bool {
+    parse_profile_env_inner(val)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn parse_profile_env(val: Option<&str>) -> bool {
+    parse_profile_env_inner(val)
+}
+
+fn parse_profile_env_inner(val: Option<&str>) -> bool {
     val.is_some_and(|v| {
         let t = v.trim();
         t == "1" || t.eq_ignore_ascii_case("true")
@@ -273,7 +284,7 @@ static EVALS: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     static DEFERRED: RefCell<Vec<MxArray>> = const { RefCell::new(Vec::new()) };
     static DEFER_SCOPES: Cell<usize> = const { Cell::new(0) };
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     static THREAD_EVALS: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -281,7 +292,7 @@ thread_local! {
 /// counted host sync of a forward.
 pub fn eval(outs: &[&MxArray], what: &str) -> napi::Result<()> {
     EVALS.fetch_add(1, Ordering::Relaxed);
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     THREAD_EVALS.with(|n| n.set(n.get() + 1));
     let held = DEFERRED.with(|d| std::mem::take(&mut *d.borrow_mut()));
     if held.is_empty() {
@@ -381,8 +392,9 @@ pub fn evals() -> u64 {
     EVALS.load(Ordering::Relaxed)
 }
 
-#[cfg(test)]
-pub(crate) fn thread_evals() -> u64 {
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn thread_evals() -> u64 {
     THREAD_EVALS.with(Cell::get)
 }
 
@@ -617,6 +629,3 @@ pub fn emit_to(path: Option<&OsStr>, line: &Value) -> std::io::Result<()> {
 pub fn emit(line: &Value) -> std::io::Result<()> {
     emit_to(std::env::var_os(STATS_ENV).as_deref(), line)
 }
-
-#[cfg(test)]
-mod tests;

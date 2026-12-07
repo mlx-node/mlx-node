@@ -30,8 +30,9 @@ use crate::utils::gguf::{
 use crate::vision::conv2d::conv2d_forward;
 use crate::vision::validate::{IMAGE_PROCESSING_ERROR_MESSAGE, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS};
 
-#[cfg(test)]
-pub(crate) mod test_hooks {
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod test_hooks {
     use std::cell::RefCell;
     use std::path::Path;
 
@@ -41,7 +42,7 @@ pub(crate) mod test_hooks {
         static AFTER_LOAD_READS: RefCell<Option<AfterLoadHook>> = RefCell::new(None);
     }
 
-    pub(crate) struct HookGuard;
+    pub struct HookGuard;
 
     impl Drop for HookGuard {
         fn drop(&mut self) {
@@ -52,7 +53,7 @@ pub(crate) mod test_hooks {
     /// Install a one-shot hook that runs inside `Hy4VisionEncoder::load` right
     /// after all tensor payloads have been read and BEFORE the post-read
     /// fingerprint recheck (for deterministic in-place rewrite tests).
-    pub(crate) fn on_after_load_reads(f: impl FnMut(&Path) + 'static) -> HookGuard {
+    pub fn on_after_load_reads(f: impl FnMut(&Path) + 'static) -> HookGuard {
         AFTER_LOAD_READS.with(|slot| *slot.borrow_mut() = Some(Box::new(f)));
         HookGuard
     }
@@ -548,7 +549,18 @@ pub fn fingerprint_hex(fp: [u8; 32]) -> String {
 /// Scans markers without copying the JPEG payload into a `Vec<u8>`, skipping
 /// non-SOF segments (`APPn`, `DQT`, `DHT`, `DRI`, `COM`, etc.) and rejecting
 /// malformed/truncated headers or zero dimensions.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn probe_jpeg_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
+    probe_jpeg_dimensions_inner(bytes)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn probe_jpeg_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
+    probe_jpeg_dimensions_inner(bytes)
+}
+
+fn probe_jpeg_dimensions_inner(bytes: &[u8]) -> Result<(u32, u32)> {
     let err = || Error::new(Status::InvalidArg, IMAGE_PROCESSING_ERROR_MESSAGE);
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return Err(err());
@@ -716,7 +728,18 @@ pub(crate) fn validate_jpeg_complete(bytes: &[u8]) -> Result<()> {
 /// Zero-copy bounded header-only dimension probe for `{JPEG, PNG, GIF, WebP}`.
 /// Checks byte limits first, avoids copying JPEG payloads into a `Vec<u8>`,
 /// and enforces `w > 0`, `h > 0`, `w * h <= MAX_IMAGE_PIXELS`.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn probe_image_dimensions_header_only(bytes: &[u8]) -> Result<(u32, u32)> {
+    probe_image_dimensions_header_only_inner(bytes)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn probe_image_dimensions_header_only(bytes: &[u8]) -> Result<(u32, u32)> {
+    probe_image_dimensions_header_only_inner(bytes)
+}
+
+fn probe_image_dimensions_header_only_inner(bytes: &[u8]) -> Result<(u32, u32)> {
     let err = || Error::new(Status::InvalidArg, IMAGE_PROCESSING_ERROR_MESSAGE);
     if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
         return Err(err());
@@ -1147,7 +1170,7 @@ impl Hy4VisionEncoder {
         let mm_2_b = read(&mut reader, "mm.2.bias")?;
         let image_newline = read(&mut reader, "v.image_newline")?;
 
-        #[cfg(test)]
+        #[cfg(feature = "test-hooks")]
         test_hooks::maybe_run_after_load_reads(&spec.path);
 
         // Post-read fingerprint recheck on BOTH the open fd (`fstat`) and path (`stat`)

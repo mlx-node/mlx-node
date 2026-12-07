@@ -333,7 +333,18 @@ pub struct TokTail {
 }
 
 impl TokTail {
+    #[cfg(not(feature = "test-hooks"))]
     fn new(g: &IndexerGeometry) -> Self {
+        Self::new_inner(g)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn new(g: &IndexerGeometry) -> Self {
+        Self::new_inner(g)
+    }
+
+    fn new_inner(g: &IndexerGeometry) -> Self {
         Self {
             kpool: g.kpool,
             width: g.head_dim as i64,
@@ -410,13 +421,27 @@ impl TokTail {
         self.keep + TAIL_ROLLBACK_SLACK
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn ring_cap(&self) -> usize {
+        self.ring_cap
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn ring_cap(&self) -> usize {
         self.ring_cap
     }
 
     /// Max rows a push can append without touching any of the `keep` held rows,
     /// enabling O(1) rollback with zero buffer clone.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn rollback_slack(&self) -> usize {
+        self.ring_cap.saturating_sub(self.keep)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn rollback_slack(&self) -> usize {
         self.ring_cap.saturating_sub(self.keep)
     }
 
@@ -512,8 +537,9 @@ impl TokTail {
 
     /// Evaluated detached linear oldest-first `[held, d]` snapshot so live ring
     /// buffers drop back to refcount 1.
-    #[cfg(test)]
-    pub(crate) fn snapshot(&self) -> Result<Self> {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn snapshot(&self) -> Result<Self> {
         let snap = self.snapshot_lazy()?;
         if let Some(rows) = snap.rows()
             && self.ring_cap > 0
@@ -586,7 +612,18 @@ impl TokTail {
 
     /// Appends `tok [n, d]` (positions `len..len + n`) via in-place donated
     /// circular ring write.
+    #[cfg(not(feature = "test-hooks"))]
     fn push(&mut self, tok: &MxArray) -> Result<()> {
+        self.push_inner(tok)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn push(&mut self, tok: &MxArray) -> Result<()> {
+        self.push_inner(tok)
+    }
+
+    fn push_inner(&mut self, tok: &MxArray) -> Result<()> {
         let n = tok.shape_at(0)? as usize;
         let cap = if self.ring_cap > 0 {
             self.ring_cap
@@ -636,7 +673,18 @@ impl TokTail {
 
     /// Cuts this tail to `len` positions in place. O(1) metadata-only when
     /// backed by a circular ring; refused when open rows of `len` are gone.
+    #[cfg(not(feature = "test-hooks"))]
     fn truncate_in_place(&mut self, len: usize) -> Result<()> {
+        self.truncate_in_place_inner(len)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn truncate_in_place(&mut self, len: usize) -> Result<()> {
+        self.truncate_in_place_inner(len)
+    }
+
+    fn truncate_in_place_inner(&mut self, len: usize) -> Result<()> {
         let now = self.len;
         if len > now {
             return Err(bad(format!("truncate to {len}, {now} positions held")));
@@ -690,7 +738,18 @@ impl TokTail {
 
     /// Reverts a circular-ring push of at most `rollback_slack()` rows in O(1),
     /// restoring the exact `prev_held` rows that were untouched in disjoint slots.
+    #[cfg(not(feature = "test-hooks"))]
     fn rollback_push(&mut self, prev_len: usize, prev_held: usize) {
+        self.rollback_push_inner(prev_len, prev_held);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn rollback_push(&mut self, prev_len: usize, prev_held: usize) {
+        self.rollback_push_inner(prev_len, prev_held);
+    }
+
+    fn rollback_push_inner(&mut self, prev_len: usize, prev_held: usize) {
         self.len = prev_len;
         self.held = prev_held;
         let closed = prev_len / self.kpool;
@@ -1026,11 +1085,25 @@ impl IndexerState {
         self.tail.rows = rows;
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn is_pooled_buf_available(&self) -> bool {
         self.pooled.is_buf_available()
     }
 
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn is_pooled_buf_available(&self) -> bool {
+        self.pooled.is_buf_available()
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn is_tail_buf_available(&self) -> bool {
+        self.tail.rows.as_ref().is_none_or(MxArray::is_available)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn is_tail_buf_available(&self) -> bool {
         self.tail.rows.as_ref().is_none_or(MxArray::is_available)
     }
 
@@ -1458,12 +1531,23 @@ impl Indexer {
         self.tok_k_for(w, x, RowKind::Prefill)
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn tok_k_for(
         &self,
         w: &IndexerWeights,
         x: &MxArray,
         kind: RowKind,
     ) -> Result<MxArray> {
+        self.tok_k_for_inner(w, x, kind)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn tok_k_for(&self, w: &IndexerWeights, x: &MxArray, kind: RowKind) -> Result<MxArray> {
+        self.tok_k_for_inner(w, x, kind)
+    }
+
+    fn tok_k_for_inner(&self, w: &IndexerWeights, x: &MxArray, kind: RowKind) -> Result<MxArray> {
         rms_norm(
             &qlinear_for(&x.astype(DType::Float32)?, &w.attn_k, kind)?,
             &w.k_norm,
@@ -1571,8 +1655,9 @@ impl Indexer {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn queries_for_with_pos(
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn queries_for_with_pos(
         &self,
         w: &IndexerWeights,
         qr: &MxArray,
@@ -3259,7 +3344,32 @@ impl Indexer {
 
     /// CUDA fast path for `update`: compresses newly closed groups directly into
     /// `st.pooled`'s GPU `device == 0` slab and pushes `tok_k` into `st.tail`'s GPU ring.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn cuda_update(
+        &self,
+        w: &IndexerWeights,
+        tok_k: &MxArray,
+        inv_freq: &MxArray,
+        start: usize,
+        st: &mut IndexerState,
+    ) -> Result<()> {
+        self.cuda_update_inner(w, tok_k, inv_freq, start, st)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn cuda_update(
+        &self,
+        w: &IndexerWeights,
+        tok_k: &MxArray,
+        inv_freq: &MxArray,
+        start: usize,
+        st: &mut IndexerState,
+    ) -> Result<()> {
+        self.cuda_update_inner(w, tok_k, inv_freq, start, st)
+    }
+
+    fn cuda_update_inner(
         &self,
         w: &IndexerWeights,
         tok_k: &MxArray,
@@ -3385,6 +3495,3 @@ impl Indexer {
         self.cuda_select_from_state(q_idx_raw, w_proj, inv_freq, slot_start, rope_start, st)
     }
 }
-
-#[cfg(test)]
-mod tests;

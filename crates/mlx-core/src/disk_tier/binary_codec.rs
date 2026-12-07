@@ -9,8 +9,8 @@ use napi::Result;
 use crate::array::{DType, MxArray};
 
 pub(crate) const DTYPE_BF16: u8 = 1;
-pub(crate) const DTYPE_F16: u8 = 2;
-pub(crate) const DTYPE_F32: u8 = 3;
+pub const DTYPE_F16: u8 = 2;
+pub const DTYPE_F32: u8 = 3;
 pub(crate) const DTYPE_I8: u8 = 4;
 
 fn dtype_code(dtype: DType, allow_bf16: bool) -> Option<u8> {
@@ -360,7 +360,7 @@ pub(crate) fn draft_segment_key(
 
 /// The sidecar layout of a segment object: one U8 tensor of `bytes`, at
 /// `boundary`, with `format`, `count` (segment index plus one) and `stride`.
-pub(crate) fn segment_sidecar_layout(
+pub fn segment_sidecar_layout(
     group: ColdGroup,
     boundary: usize,
     format: u32,

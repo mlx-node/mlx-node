@@ -3611,6 +3611,64 @@ impl Clone for Qwen3Tokenizer {
 }
 
 impl Qwen3Tokenizer {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn render_chat_template_with_config_for_test(
+        &self,
+        messages: &[ChatMessage],
+        add_generation_prompt: bool,
+        config: &crate::engine::types::ChatConfig,
+        preserve_thinking: bool,
+    ) -> Result<String> {
+        self.render_chat_template_with_config(
+            messages,
+            add_generation_prompt,
+            config,
+            preserve_thinking,
+        )
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn apply_chat_template_with_config_for_test(
+        &self,
+        messages: &[ChatMessage],
+        add_generation_prompt: bool,
+        config: &crate::engine::types::ChatConfig,
+        preserve_thinking: bool,
+    ) -> Result<Vec<u32>> {
+        self.apply_chat_template_with_config(
+            messages,
+            add_generation_prompt,
+            config,
+            preserve_thinking,
+        )
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn render_chat_template_sync_for_test(
+        &self,
+        messages: &[ChatMessage],
+        add_generation_prompt: Option<bool>,
+        tools: Option<&[ToolDefinition]>,
+        enable_thinking: Option<bool>,
+        preserve_thinking: bool,
+    ) -> Result<String> {
+        self.render_chat_template_sync_with_content_order(
+            messages,
+            add_generation_prompt,
+            tools,
+            enable_thinking,
+            MultimodalContentOrder::TextThenMedia,
+            None,
+            RenderContextOptions {
+                preserve_thinking,
+                ..RenderContextOptions::default()
+            },
+        )
+    }
+
     /// Which family-specific control-marker set applies to this checkpoint, decided
     /// once at load time from the tokenizer's own vocabulary.
     ///
@@ -3701,7 +3759,24 @@ impl Qwen3Tokenizer {
     /// `config.thinking_end_text` set, the end is that text followed by the
     /// template's close, encoded as one string, when it passes the probe's
     /// rules; otherwise the probed close.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn think_end(
+        &self,
+        config: &crate::engine::types::ChatConfig,
+    ) -> crate::engine::backend::ThinkEndResolution {
+        self.think_end_inner(config)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn think_end(
+        &self,
+        config: &crate::engine::types::ChatConfig,
+    ) -> crate::engine::backend::ThinkEndResolution {
+        self.think_end_inner(config)
+    }
+
+    fn think_end_inner(
         &self,
         config: &crate::engine::types::ChatConfig,
     ) -> crate::engine::backend::ThinkEndResolution {

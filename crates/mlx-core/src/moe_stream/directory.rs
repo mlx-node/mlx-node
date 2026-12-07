@@ -342,7 +342,8 @@ impl Directory {
     }
 
     /// Test hook: clears staging tags and releases cache slots matching `f`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn forget_where(&mut self, f: impl Fn(usize, u32) -> bool) {
         for t in self.tags.iter_mut() {
             if t.is_some_and(|(l, e)| f(l, e)) {

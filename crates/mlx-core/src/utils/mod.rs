@@ -10,7 +10,11 @@ pub mod foreign_weights;
 pub mod functional;
 pub mod gemma_quant_repack;
 pub mod gguf;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod gguf_cpu_repack;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod gguf_cpu_repack;
 pub mod gguf_gpu;
 pub(crate) mod gguf_import;
 pub mod gguf_kquant;

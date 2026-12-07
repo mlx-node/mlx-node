@@ -41,21 +41,21 @@ pub(crate) const START_POLL_SECONDS: f64 = 1.0;
 /// the paged pools registered with the cache-limit coordinator, which sit
 /// outside MLX.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct MemoryStats {
+pub struct MemoryStats {
     pub active: u64,
     pub pools: u64,
     pub cache: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct HostSample {
+pub struct HostSample {
     pub memory: Option<HostMemory>,
     pub pressure: Option<Pressure>,
 }
 
 /// What the governor reads and sets outside its books. Every call is made
 /// without the governor's mutex.
-pub(crate) trait GovernorIo: Send + Sync {
+pub trait GovernorIo: Send + Sync {
     fn stats(&self) -> MemoryStats;
     fn host(&self) -> HostSample;
     /// Seconds on a monotonic clock.
@@ -253,13 +253,13 @@ pub(crate) fn cancelled() -> bool {
 
 /// While one lives, admissions on this thread are for its claim (Splash
 /// `MemoryGovernor::Scope`). It restores the scope it replaced.
-pub(crate) struct Scope {
+pub struct Scope {
     previous: Option<(usize, ClaimId, bool)>,
     _thread: PhantomData<*const ()>,
 }
 
 impl Scope {
-    pub(crate) fn enter(claim: ClaimRef<'_>) -> Self {
+    pub fn enter(claim: ClaimRef<'_>) -> Self {
         Self::enter_with(claim, false)
     }
 
@@ -303,7 +303,7 @@ impl Drop for Scope {
 }
 
 /// A claim that closes when dropped (Splash `ClaimHandle`).
-pub(crate) struct ClaimHandle<'g> {
+pub struct ClaimHandle<'g> {
     governor: &'g Governor,
     id: ClaimId,
 }
@@ -313,7 +313,7 @@ impl<'g> ClaimHandle<'g> {
         self.id
     }
 
-    pub(crate) fn claim(&self) -> ClaimRef<'g> {
+    pub fn claim(&self) -> ClaimRef<'g> {
         ClaimRef {
             governor: self.governor,
             id: self.id,
@@ -324,7 +324,7 @@ impl<'g> ClaimHandle<'g> {
 /// An open claim, owned by a [`ClaimHandle`] elsewhere (a request's, or the
 /// thread scope's).
 #[derive(Clone, Copy)]
-pub(crate) struct ClaimRef<'g> {
+pub struct ClaimRef<'g> {
     pub governor: &'g Governor,
     pub id: ClaimId,
 }
@@ -337,7 +337,7 @@ impl Drop for ClaimHandle<'_> {
 
 /// Bytes admitted while the allocation that needs them runs; released
 /// when dropped.
-pub(crate) struct Reservation<'g> {
+pub struct Reservation<'g> {
     governor: &'g Governor,
     bytes: u64,
 }
@@ -374,7 +374,7 @@ impl Drop for Reservation<'_> {
 /// (pipeline + runtime overhead + lane transient), and the bytes of one KV
 /// block of its pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ModelRegistration {
+pub struct ModelRegistration {
     pub model_id: u64,
     pub hard_budget: u64,
     pub untracked: u64,
@@ -382,7 +382,7 @@ pub(crate) struct ModelRegistration {
 }
 
 /// Unregisters its model when dropped.
-pub(crate) struct ModelGuard<'g> {
+pub struct ModelGuard<'g> {
     governor: &'g Governor,
     model_id: u64,
 }
@@ -425,7 +425,7 @@ impl ControlPass {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct HostStatus {
+pub struct HostStatus {
     pub measured: bool,
     pub available: u64,
     pub available_reserve: u64,
@@ -442,7 +442,7 @@ pub(crate) struct HostStatus {
 
 /// Splash `MemoryGovernorSnapshot`.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct GovernorSnapshot {
+pub struct GovernorSnapshot {
     pub limit: u64,
     pub charged: u64,
     pub headroom: u64,
@@ -868,7 +868,7 @@ pub struct Governor {
 }
 
 impl Governor {
-    pub(crate) fn new(io: Arc<dyn GovernorIo>) -> Self {
+    pub fn new(io: Arc<dyn GovernorIo>) -> Self {
         let physical = io.physical_memory();
         let mut ledger = Ledger::new();
         let decisions: Arc<Mutex<VecDeque<String>>> = Arc::default();
@@ -1044,7 +1044,7 @@ impl Governor {
     /// runway of `runway_bytes` is admitted as a Floor claim, by the host's
     /// rule and the limit, while `build` allocates it. A refusal is left for
     /// [`start_under_growth_lock`]'s retry.
-    pub(crate) fn load_pool<R>(
+    pub fn load_pool<R>(
         &self,
         model: ModelRegistration,
         runway_bytes: u64,
@@ -1118,7 +1118,7 @@ impl Governor {
     }
 
     /// Opens a claim for `model`'s allocations (0: no registered model).
-    pub(crate) fn open(&self, spec: ClaimSpec, model: u64) -> ClaimHandle<'_> {
+    pub fn open(&self, spec: ClaimSpec, model: u64) -> ClaimHandle<'_> {
         ClaimHandle {
             governor: self,
             id: self.ledger(|ledger| ledger.open(spec, model)),
@@ -1129,7 +1129,7 @@ impl Governor {
     /// the room claims ranked above the scope's claim hold, if the host's
     /// rule admits them for its class. A refusal is the host's when the
     /// host refuses, and records what the claim lacks.
-    pub(crate) fn try_reserve(&self, bytes: u64) -> Result<Reservation<'_>, Failure> {
+    pub fn try_reserve(&self, bytes: u64) -> Result<Reservation<'_>, Failure> {
         let Some(claim) = self.scope_claim() else {
             return Err(Failure::OutsideScope);
         };
@@ -1525,7 +1525,7 @@ impl Governor {
 
     /// Splash `MemoryGovernor::snapshot`: a fresh sample read without
     /// moving the band.
-    pub(crate) fn snapshot(&self) -> GovernorSnapshot {
+    pub fn snapshot(&self) -> GovernorSnapshot {
         let stats = self.io.stats();
         let host = self.io.host();
         let phys_footprint = self.io.phys_footprint();

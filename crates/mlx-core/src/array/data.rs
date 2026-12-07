@@ -139,19 +139,20 @@ pub(crate) fn arm_native_failure_at(context: &str) {
 /// this thread that had to wait for an array not yet on the host (MLX
 /// `array::is_available` false at the call), with the scope a graph build
 /// marks around itself.
-#[cfg(test)]
-pub(crate) mod host_waits {
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod host_waits {
     use std::cell::{Cell, RefCell};
     use std::panic::Location;
 
     use mlx_sys as sys;
 
     #[derive(Clone, Debug)]
-    pub(crate) struct HostWait {
+    pub struct HostWait {
         /// The graph-build scope open at the call, `""` outside any.
-        pub(crate) scope: &'static str,
-        pub(crate) what: &'static str,
-        pub(crate) at: &'static Location<'static>,
+        pub scope: &'static str,
+        pub what: &'static str,
+        pub at: &'static Location<'static>,
     }
 
     thread_local! {
@@ -160,16 +161,16 @@ pub(crate) mod host_waits {
     }
 
     /// Starts a fresh log on this thread.
-    pub(crate) fn start() {
+    pub fn start() {
         LOG.with(|log| *log.borrow_mut() = Some(Vec::new()));
     }
 
     /// Ends the log and returns it.
-    pub(crate) fn take() -> Vec<HostWait> {
+    pub fn take() -> Vec<HostWait> {
         LOG.with(|log| log.borrow_mut().take()).unwrap_or_default()
     }
 
-    pub(crate) struct Scope(&'static str);
+    pub struct Scope(&'static str);
 
     impl Drop for Scope {
         fn drop(&mut self) {
@@ -178,7 +179,7 @@ pub(crate) mod host_waits {
     }
 
     /// Marks the calls until the guard drops as part of the `name` build.
-    pub(crate) fn scope(name: &'static str) -> Scope {
+    pub fn scope(name: &'static str) -> Scope {
         Scope(SCOPE.with(|scope| scope.replace(name)))
     }
 
@@ -224,6 +225,27 @@ pub(crate) mod host_waits {
     }
 }
 
+impl MxArray {
+    /// Materialize an independent copy whose storage does not alias this
+    /// array. Unlike [`MxArray::copy`], this is suitable for retaining a small
+    /// slice without keeping the source allocation alive.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn deep_copy(&self) -> Result<MxArray> {
+        let handle = unsafe { sys::mlx_array_deep_copy(self.handle.0) };
+        MxArray::from_handle(handle, "array_deep_copy")
+    }
+
+    /// Materialize an independent copy whose storage does not alias this
+    /// array. Unlike [`MxArray::copy`], this is suitable for retaining a small
+    /// slice without keeping the source allocation alive.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn deep_copy(&self) -> Result<MxArray> {
+        let handle = unsafe { sys::mlx_array_deep_copy(self.handle.0) };
+        MxArray::from_handle(handle, "array_deep_copy")
+    }
+}
+
 #[napi]
 impl MxArray {
     #[napi]
@@ -247,20 +269,12 @@ impl MxArray {
         MxArray::from_handle(handle, "array_copy")
     }
 
-    /// Materialize an independent copy whose storage does not alias this
-    /// array. Unlike [`MxArray::copy`], this is suitable for retaining a small
-    /// slice without keeping the source allocation alive.
-    pub(crate) fn deep_copy(&self) -> Result<MxArray> {
-        let handle = unsafe { sys::mlx_array_deep_copy(self.handle.0) };
-        MxArray::from_handle(handle, "array_deep_copy")
-    }
-
     #[napi]
     pub fn eval(&self) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("eval", &[self.handle.0]);
         unsafe { sys::mlx_array_eval(self.handle.0) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
     }
 
@@ -371,14 +385,14 @@ impl MxArray {
 
     /// Synchronously evaluate multiple arrays (blocking).
     /// Used between prefill chunks to materialize KV caches and break lazy dependency chains.
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub fn eval_arrays(arrays: &[&MxArray]) -> Result<()> {
         Self::eval_arrays_with_context(arrays, "eval_arrays")
     }
 
     /// Synchronously evaluate multiple arrays and attach an operation name to
     /// both the structured trace event and any caller-visible error.
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub fn eval_arrays_with_context(arrays: &[&MxArray], context: &str) -> Result<()> {
         if arrays.is_empty() {
             return Ok(());
@@ -394,10 +408,10 @@ impl MxArray {
                 }
             });
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("eval_arrays", &handles);
         let evaluated = eval_native(&mut handles);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         match evaluated {
             Ok(()) => Ok(()),
@@ -499,13 +513,13 @@ impl MxArray {
     }
 
     /// Extract scalar int32 value without allocating a Vec
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub fn item_at_int32(&self, index: usize) -> Result<i32> {
         let mut value: i32 = 0;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("item_at_int32", &[self.handle.0]);
         let ok = unsafe { sys::mlx_array_item_at_int32(self.handle.0, index, &mut value) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         if ok {
             Ok(value)
@@ -518,13 +532,13 @@ impl MxArray {
     }
 
     /// Extract scalar uint32 value without allocating a Vec
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub fn item_at_uint32(&self, index: usize) -> Result<u32> {
         let mut value: u32 = 0;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("item_at_uint32", &[self.handle.0]);
         let ok = unsafe { sys::mlx_array_item_at_uint32(self.handle.0, index, &mut value) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         if ok {
             Ok(value)
@@ -538,13 +552,13 @@ impl MxArray {
 
     /// Extract float32 value at specific index without copying entire array
     /// More efficient than to_float32_noeval()[index] for large arrays
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub fn item_at_float32(&self, index: usize) -> Result<f32> {
         let mut value: f32 = 0.0;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("item_at_float32", &[self.handle.0]);
         let ok = unsafe { sys::mlx_array_item_at_float32(self.handle.0, index, &mut value) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         if ok {
             Ok(value)
@@ -589,14 +603,14 @@ impl MxArray {
 
     /// Copy entire array from GPU to CPU directly into a `Vec<f32>` in one copy
     /// (avoiding the extra `Float32Array::to_vec()` copy when NAPI is not needed).
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub fn to_float32_vec(&self) -> Result<Vec<f32>> {
         let len = unsafe { sys::mlx_array_size(self.handle.0) };
         let mut buffer = vec![0f32; len];
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("to_float32", &[self.handle.0]);
         let ok = unsafe { sys::mlx_array_to_float32(self.handle.0, buffer.as_mut_ptr(), len) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         if ok {
             Ok(buffer)
@@ -615,10 +629,10 @@ impl MxArray {
     pub fn to_int32(&self) -> Result<Int32Array> {
         let len = unsafe { sys::mlx_array_size(self.handle.0) };
         let mut buffer = vec![0i32; len];
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("to_int32", &[self.handle.0]);
         let ok = unsafe { sys::mlx_array_to_int32(self.handle.0, buffer.as_mut_ptr(), len) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         if ok {
             Ok(buffer.into())
@@ -636,10 +650,10 @@ impl MxArray {
     pub fn to_uint32(&self) -> Result<Uint32Array> {
         let len = unsafe { sys::mlx_array_size(self.handle.0) };
         let mut buffer = vec![0u32; len];
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("to_uint32", &[self.handle.0]);
         let ok = unsafe { sys::mlx_array_to_uint32(self.handle.0, buffer.as_mut_ptr(), len) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         if ok {
             Ok(buffer.into())
@@ -649,14 +663,14 @@ impl MxArray {
     }
     /// Extract raw uint8 values from uint8 arrays.
     /// Used by SafeTensors writer for MXFP8 scales (E8M0 format).
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub fn to_uint8(&self) -> Result<Vec<u8>> {
         let len = unsafe { sys::mlx_array_size(self.handle.0) };
         let mut buffer = vec![0u8; len];
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("to_uint8", &[self.handle.0]);
         let ok = unsafe { sys::mlx_array_to_uint8(self.handle.0, buffer.as_mut_ptr(), len) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         if ok {
             Ok(buffer)
@@ -669,14 +683,14 @@ impl MxArray {
 
     /// Extract raw int8 values from int8 arrays.
     /// Used by SafeTensors writer for sym8 per-channel symmetric weights.
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub fn to_int8(&self) -> Result<Vec<i8>> {
         let len = unsafe { sys::mlx_array_size(self.handle.0) };
         let mut buffer = vec![0i8; len];
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("to_int8", &[self.handle.0]);
         let ok = unsafe { sys::mlx_array_to_int8(self.handle.0, buffer.as_mut_ptr(), len) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         if ok {
             Ok(buffer)
@@ -689,14 +703,14 @@ impl MxArray {
 
     /// Extract raw uint16 values from bf16/f16 arrays without f32 round-trip.
     /// Used by SafeTensors writer to avoid tripling memory for 16-bit tensors.
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub fn to_uint16_native(&self) -> Result<Vec<u16>> {
         let len = unsafe { sys::mlx_array_size(self.handle.0) };
         let mut buffer = vec![0u16; len];
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("to_uint16", &[self.handle.0]);
         let ok = unsafe { sys::mlx_array_to_uint16(self.handle.0, buffer.as_mut_ptr(), len) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         if ok {
             Ok(buffer)

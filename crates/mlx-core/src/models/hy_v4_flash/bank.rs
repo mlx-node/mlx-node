@@ -38,7 +38,7 @@ use napi::{Error, Result};
 use super::config::MoeConfig;
 use super::kq_slot;
 use super::scan::{ExpertClass, ExpertLayer, Located};
-#[cfg(any(unix, test))]
+#[cfg(any(unix, feature = "test-hooks"))]
 use super::weights::Dense;
 use super::weights::{
     CUDA_CLEAR_CACHE_BYTES, CUDA_REPACK_BAND_BYTES, CudaStaging, MmapDense, MmapDenseSpec,
@@ -98,7 +98,18 @@ fn mod_inv_pow2(a: u64, m: u64) -> u64 {
 /// Row stride for splitting a projection of `rows` rows (`row_bytes` each) into
 /// ~`band_bytes` reads. Picks an exact 16 KiB-aligned multiple when one lies in
 /// `[band_bytes / 2, band_bytes * 3 / 2]`.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn band_rows(rows: usize, row_bytes: usize, band_bytes: u64) -> usize {
+    band_rows_inner(rows, row_bytes, band_bytes)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn band_rows(rows: usize, row_bytes: usize, band_bytes: u64) -> usize {
+    band_rows_inner(rows, row_bytes, band_bytes)
+}
+
+fn band_rows_inner(rows: usize, row_bytes: usize, band_bytes: u64) -> usize {
     if rows <= 1 || row_bytes == 0 {
         return rows;
     }
@@ -131,7 +142,28 @@ pub(crate) fn band_rows(rows: usize, row_bytes: usize, band_bytes: u64) -> usize
 /// Disjoint `(row0, len)` ranges covering `0..rows`. When `band_rows` is an
 /// exact 16 KiB multiple and `offset` permits page-aligned row boundaries,
 /// places every internal cut on an exact 16 KiB page edge.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn band_ranges(
+    offset: u64,
+    rows: usize,
+    row_bytes: usize,
+    band_bytes: u64,
+) -> Vec<(usize, usize)> {
+    band_ranges_inner(offset, rows, row_bytes, band_bytes)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn band_ranges(
+    offset: u64,
+    rows: usize,
+    row_bytes: usize,
+    band_bytes: u64,
+) -> Vec<(usize, usize)> {
+    band_ranges_inner(offset, rows, row_bytes, band_bytes)
+}
+
+fn band_ranges_inner(
     offset: u64,
     rows: usize,
     row_bytes: usize,
@@ -182,7 +214,14 @@ pub(crate) fn band_ranges(
         .collect()
 }
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn sort_reads(reads: &mut [Read]) {
+    reads.sort_unstable_by_key(|r| (r.extent.shard, r.extent.offset));
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn sort_reads(reads: &mut [Read]) {
     reads.sort_unstable_by_key(|r| (r.extent.shard, r.extent.offset));
 }
 
@@ -192,7 +231,14 @@ pub const CLASSES: [ExpertClass; 2] = [ExpertClass::Q6kDown, ExpertClass::Q4kDow
 /// Half-life of LFU-decay expert cache scores, in decode tokens.
 pub const LFU_HALF_LIFE_TOKENS: f64 = 256.0;
 
+#[cfg(not(feature = "test-hooks"))]
 fn use_lfu_policy() -> bool {
+    std::env::var("MLX_HY4_CACHE_POLICY").is_ok_and(|v| v.eq_ignore_ascii_case("lfu"))
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn use_lfu_policy() -> bool {
     std::env::var("MLX_HY4_CACHE_POLICY").is_ok_and(|v| v.eq_ignore_ascii_case("lfu"))
 }
 
@@ -497,14 +543,24 @@ impl ClassLayout {
 }
 
 /// One projection's bank memory: `slots` experts of `rows` rows in the
-/// K-quant form of `format` (`RepackDst::alloc` row-major arrays).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SlotDst {
-    dst: DstPtrs,
-    format: KQuantFormat,
-    slots: usize,
-    rows: usize,
+mod slot_dst_vis {
+    use super::{DstPtrs, KQuantFormat};
+
+    /// K-quant form of `format` (`RepackDst::alloc` row-major arrays).
+    #[derive(Clone, Copy, Debug)]
+    pub struct SlotDst {
+        pub(super) dst: DstPtrs,
+        pub(super) format: KQuantFormat,
+        pub(super) slots: usize,
+        pub(super) rows: usize,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use slot_dst_vis::SlotDst;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use slot_dst_vis::SlotDst;
 
 impl SlotDst {
     /// # Safety
@@ -512,7 +568,7 @@ impl SlotDst {
     /// `.biases` of `format`'s K-quant contract with `k = dst.k`, all valid
     /// while any read into a slot is in flight, and no one else touches a
     /// slot while a read into it is in flight.
-    pub(crate) unsafe fn new(dst: DstPtrs, format: KQuantFormat, rows: usize) -> Result<Self> {
+    pub unsafe fn new(dst: DstPtrs, format: KQuantFormat, rows: usize) -> Result<Self> {
         let (Some(s), Some(b)) = (dst.scales, dst.biases) else {
             return Err(bad("a K-quant slot needs scales and biases"));
         };
@@ -544,19 +600,20 @@ impl SlotDst {
     }
 
     /// GGUF bytes of one slot.
-    pub(crate) fn file_bytes(&self) -> u64 {
+    pub fn file_bytes(&self) -> u64 {
         (self.rows * self.format.row_bytes(self.dst.k)) as u64
     }
 
     /// Repacks one expert's GGUF blocks of `info` into `slot`.
-    #[cfg(test)]
-    pub(crate) fn write(&self, info: &GgufTensorInfo, slot: usize, blocks: &[u8]) -> Result<()> {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn write(&self, info: &GgufTensorInfo, slot: usize, blocks: &[u8]) -> Result<()> {
         self.write_rows(info, slot, 0, self.rows, blocks)
     }
 
     /// Repacks rows `[r0, r0 + rows)` of one expert (exactly their GGUF
     /// blocks) into those rows of `slot`.
-    pub(crate) fn write_rows(
+    pub fn write_rows(
         &self,
         info: &GgufTensorInfo,
         slot: usize,
@@ -594,11 +651,11 @@ impl SlotDst {
 
     /// Expert `e` of `t`, read and repacked into `slot` in row bands of
     /// about [`BAND_BYTES`], each on a reader thread.
-    pub(crate) fn reads(&self, t: &Arc<Located>, e: u32, slot: usize) -> Result<Vec<Read>> {
+    pub fn reads(&self, t: &Arc<Located>, e: u32, slot: usize) -> Result<Vec<Read>> {
         self.reads_banded(t, e, slot, BAND_BYTES)
     }
 
-    pub(crate) fn reads_banded(
+    pub fn reads_banded(
         &self,
         t: &Arc<Located>,
         e: u32,
@@ -1407,11 +1464,12 @@ fn check_direct_step(n_experts: usize, experts: &[u32], uses: &[u32]) -> Result<
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 thread_local! {
     /// Forces `build_direct_bank` to fail partway through layer allocation on
     /// this thread so error-recovery tests can verify partial bank restoration.
-    pub(super) static TEST_FAIL_DIRECT_ALLOC_AT: std::cell::Cell<Option<usize>> =
+    #[doc(hidden)]
+    pub static TEST_FAIL_DIRECT_ALLOC_AT: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -1442,7 +1500,7 @@ fn build_direct_bank(
         let Some((ci, local)) = *opt else {
             continue;
         };
-        #[cfg(test)]
+        #[cfg(feature = "test-hooks")]
         if TEST_FAIL_DIRECT_ALLOC_AT.with(std::cell::Cell::get) == Some(layers.len()) {
             return Err(bad(format!(
                 "injected direct allocation failure at layer {il}"
@@ -1730,18 +1788,43 @@ fn run_mmap_prewarm(
 }
 
 pub const RSET_KEEPALIVE_ENV: &str = "MLX_HY4_RSET_KEEPALIVE_MS";
-#[cfg(any(unix, test))]
+#[cfg(all(unix, not(feature = "test-hooks")))]
 const DEFAULT_RSET_KEEPALIVE_MS: u64 = 2000;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const DEFAULT_RSET_KEEPALIVE_MS: u64 = 2000;
 /// Keep pinging residency briefly after a turn ends so short inter-turn gaps
 /// stay warm, then go quiet during long idle cooldowns so Metal residency pings
 /// do not fight macOS's VM compressor.
-#[cfg(any(unix, test))]
+#[cfg(all(unix, not(feature = "test-hooks")))]
 pub(crate) const RSET_IDLE_GRACE_MS: u64 = 15_000;
-#[cfg(any(unix, test))]
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const RSET_IDLE_GRACE_MS: u64 = 15_000;
+#[cfg(all(unix, not(feature = "test-hooks")))]
 pub(crate) const RSET_NO_TURN_ENDED: u64 = u64::MAX;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const RSET_NO_TURN_ENDED: u64 = u64::MAX;
 
-#[cfg(any(unix, test))]
+#[cfg(all(unix, not(feature = "test-hooks")))]
 pub(crate) fn should_ping_rset(
+    in_turn: bool,
+    last_turn_end_ms: u64,
+    now_ms: u64,
+    grace_ms: u64,
+) -> bool {
+    should_ping_rset_inner(in_turn, last_turn_end_ms, now_ms, grace_ms)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn should_ping_rset(in_turn: bool, last_turn_end_ms: u64, now_ms: u64, grace_ms: u64) -> bool {
+    should_ping_rset_inner(in_turn, last_turn_end_ms, now_ms, grace_ms)
+}
+
+#[cfg(any(unix, feature = "test-hooks"))]
+fn should_ping_rset_inner(
     in_turn: bool,
     last_turn_end_ms: u64,
     now_ms: u64,
@@ -1753,16 +1836,33 @@ pub(crate) fn should_ping_rset(
     last_turn_end_ms != RSET_NO_TURN_ENDED && now_ms.saturating_sub(last_turn_end_ms) <= grace_ms
 }
 
-#[cfg(any(unix, test))]
+#[cfg(all(unix, not(feature = "test-hooks")))]
 fn parse_rset_keepalive_ms(val: Option<&str>) -> Option<Duration> {
+    parse_rset_keepalive_ms_inner(val)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn parse_rset_keepalive_ms(val: Option<&str>) -> Option<Duration> {
+    parse_rset_keepalive_ms_inner(val)
+}
+
+#[cfg(any(unix, feature = "test-hooks"))]
+fn parse_rset_keepalive_ms_inner(val: Option<&str>) -> Option<Duration> {
     let ms = val
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_RSET_KEEPALIVE_MS);
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
-#[cfg(any(unix, test))]
+#[cfg(all(unix, not(feature = "test-hooks")))]
 fn rset_keepalive_interval() -> Option<Duration> {
+    parse_rset_keepalive_ms(std::env::var(RSET_KEEPALIVE_ENV).ok().as_deref())
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn rset_keepalive_interval() -> Option<Duration> {
     parse_rset_keepalive_ms(std::env::var(RSET_KEEPALIVE_ENV).ok().as_deref())
 }
 
@@ -1840,7 +1940,7 @@ struct MmapExpertBank {
     mapped_bytes: u64,
     rset_pinned_bytes: u64,
     rset_total_bytes: u64,
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     rset_pinned_bufs: usize,
     in_turn: Arc<AtomicBool>,
     origin: Instant,
@@ -2128,7 +2228,7 @@ impl MmapExpertBank {
         }
         let rset = MetalResidencySet::create(&buf_refs).map(Arc::new);
         let rset_pinned_bytes = if rset.is_some() { selected_bytes } else { 0 };
-        #[cfg(test)]
+        #[cfg(feature = "test-hooks")]
         let rset_pinned_bufs = if rset.is_some() { buf_refs.len() } else { 0 };
         let origin = Instant::now();
         let in_turn = Arc::new(AtomicBool::new(false));
@@ -2205,7 +2305,7 @@ impl MmapExpertBank {
                 mapped_bytes,
                 rset_pinned_bytes,
                 rset_total_bytes,
-                #[cfg(test)]
+                #[cfg(feature = "test-hooks")]
                 rset_pinned_bufs,
                 in_turn,
                 origin,
@@ -3221,13 +3321,35 @@ impl KqBank {
         }
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn mark_prefill_wave(&self) {
+        self.mark_prefill_wave_inner();
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn mark_prefill_wave(&self) {
+        self.mark_prefill_wave_inner();
+    }
+
+    fn mark_prefill_wave_inner(&self) {
         if let Some(ResidentBank::Mmap(mmap)) = self.direct.get() {
             mmap.prefill_ran.store(true, Ordering::Release);
         }
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn take_prefill_ran(&self) -> bool {
+        self.take_prefill_ran_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn take_prefill_ran(&self) -> bool {
+        self.take_prefill_ran_inner()
+    }
+
+    fn take_prefill_ran_inner(&self) -> bool {
         match self.direct.get() {
             Some(ResidentBank::Mmap(mmap)) => mmap.prefill_ran.swap(false, Ordering::AcqRel),
             _ => false,
@@ -3241,39 +3363,45 @@ impl KqBank {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_mmap_prewarm(&self) -> bool {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn has_mmap_prewarm(&self) -> bool {
         matches!(self.direct.get(), Some(ResidentBank::Mmap(m)) if m._warm.is_some())
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_residency_set(&self) -> bool {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn has_residency_set(&self) -> bool {
         matches!(self.direct.get(), Some(ResidentBank::Mmap(m)) if m.rset.is_some())
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_rset_keepalive(&self) -> bool {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn has_rset_keepalive(&self) -> bool {
         matches!(self.direct.get(), Some(ResidentBank::Mmap(m)) if m._rset_keepalive.is_some())
     }
 
-    #[cfg(test)]
-    pub(crate) fn extra_mmap_bufs(&self) -> usize {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn extra_mmap_bufs(&self) -> usize {
         match self.direct.get() {
             Some(ResidentBank::Mmap(m)) => m._extra_bufs.len(),
             _ => 0,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn rset_pinned_bufs(&self) -> usize {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn rset_pinned_bufs(&self) -> usize {
         match self.direct.get() {
             Some(ResidentBank::Mmap(m)) => m.rset_pinned_bufs,
             _ => 0,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn last_turn_end_ms(&self) -> Option<u64> {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn last_turn_end_ms(&self) -> Option<u64> {
         match self.direct.get() {
             Some(ResidentBank::Mmap(m)) => Some(m.last_turn_end_ms.load(Ordering::Acquire)),
             _ => None,
@@ -3327,7 +3455,18 @@ impl KqBank {
 
     /// In mmap mode, returns `layer`'s `[MmapProj; 3]` and records `uses`
     /// distinct expert uses. Returns `Ok(None)` when not in mmap mode.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn mmap_layer(&self, layer: usize, uses: usize) -> Result<Option<[MmapProj; 3]>> {
+        self.mmap_layer_inner(layer, uses)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn mmap_layer(&self, layer: usize, uses: usize) -> Result<Option<[MmapProj; 3]>> {
+        self.mmap_layer_inner(layer, uses)
+    }
+
+    fn mmap_layer_inner(&self, layer: usize, uses: usize) -> Result<Option<[MmapProj; 3]>> {
         let Some(ResidentBank::Mmap(mmap)) = self.direct.get() else {
             return Ok(None);
         };
@@ -3617,8 +3756,9 @@ impl KqBank {
     }
 
     /// Writes zeros over every bank so each of its pages is resident.
-    #[cfg(test)]
-    pub(crate) fn touch(&self) {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn touch(&self) {
         match self.direct.get() {
             Some(ResidentBank::Direct(direct)) => {
                 let _ = direct.wait_all();
@@ -4563,8 +4703,26 @@ impl KqBank {
         );
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_check_caches(&self) {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn cache_occupied_for_test(&self, ci: usize) -> usize {
+        lock(&self.inner).classes[ci].dir.cache().occupied()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn cache_lookup_for_test(&self, ci: usize, layer: usize, expert: u32) -> bool {
+        lock(&self.inner).classes[ci]
+            .dir
+            .cache()
+            .lookup(layer, expert)
+            .is_some()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    #[allow(clippy::unwrap_used)]
+    pub fn test_check_caches(&self) {
         if self.direct.get().is_some() {
             return;
         }
@@ -4574,8 +4732,9 @@ impl KqBank {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_forget_where(&self, f: impl Fn(usize, u32) -> bool) {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn test_forget_where(&self, f: impl Fn(usize, u32) -> bool) {
         if self.direct.get().is_some() {
             return;
         }
@@ -4586,157 +4745,5 @@ impl KqBank {
             let layers = &self.layout.layers[ci];
             c.dir.forget_where(|local, e| f(layers[local], e));
         }
-    }
-}
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod rset_boundary_tests {
-    use super::*;
-    use crate::models::hy_v4_flash::test_support::{Rng, Temp, kquant_layer};
-    use crate::moe_stream::io::ShardSet;
-    use crate::utils::gguf::{GgufTensorInfo, GgufTensorType};
-
-    #[test]
-    fn rset_boundary_pins_partial_layer_projections_without_exceeding_budget() {
-        // SAFETY: pure process-wide Metal availability probe.
-        if !unsafe { mlx_sys::mlx_metal_is_available() } {
-            return;
-        }
-        let moe = MoeConfig {
-            n_experts: 6,
-            n_used: 2,
-            n_shared: 1,
-            ff: 256,
-            latent: 256,
-            route_scale: 1.0,
-            norm_topk: true,
-        };
-        let classes = [
-            None,
-            Some(ExpertClass::Q6kDown),
-            Some(ExpertClass::Q6kDown),
-            Some(ExpertClass::Q4kDown),
-        ];
-        let mut rng = Rng::new(73);
-        let mut file = rng.bytes(1024);
-        let experts: Vec<Option<ExpertLayer>> = classes
-            .iter()
-            .enumerate()
-            .map(|(il, c)| c.map(|c| kquant_layer(&mut rng, &moe, il, c, 32, &mut file)))
-            .collect();
-        let mut add_dense = |name: &str, ty: GgufTensorType| {
-            file.resize(file.len() + (32 - file.len() % 32) % 32, 0);
-            let off = file.len() as u64;
-            let info = GgufTensorInfo {
-                name: name.into(),
-                n_dims: 2,
-                dims: vec![64, 16],
-                tensor_type: ty,
-                offset: 0,
-            };
-            let bytes = info.data_size().unwrap();
-            file.extend(rng.bytes(bytes as usize));
-            Located {
-                shard: 0,
-                data_offset: off,
-                info,
-            }
-        };
-        let emb_loc = add_dense("token_embd.weight", GgufTensorType::Q8_0);
-        let out_loc = add_dense("output.weight", GgufTensorType::BF16);
-        let dir = Temp::new("bank-rset-boundary");
-        let path = dir.write("data.bin", &file);
-        let dense_spec = MmapDenseSpec {
-            token_embd: Some((emb_loc, 16, 64)),
-            output: Some((out_loc, 16, 64)),
-        };
-        let ps = std::slice::from_ref(&path);
-        let open = |budget: u64| {
-            let pool =
-                IoPool::new(Arc::new(ShardSet::open(&[path.as_path()]).unwrap()), 2).unwrap();
-            KqBank::new_mmap_with_dense(pool, &moe, &experts, ps, 0, false, budget, &dense_spec)
-                .unwrap()
-        };
-
-        let (full, full_dense) = open(u64::MAX);
-        let rset_supported = full.has_residency_set();
-        let emb_bytes = match full_dense.token_embd {
-            Some(Dense::MmapQ8_0 { ref buf, .. }) => buf.nbytes() as u64,
-            _ => panic!("expected mmap token_embd"),
-        };
-        let out_bytes = match full_dense.output {
-            Some(Dense::MmapBf16 { ref buf, .. }) => buf.nbytes() as u64,
-            _ => panic!("expected mmap output"),
-        };
-        let l1_bytes: u64 = full
-            .mmap_layer(1, 0)
-            .unwrap()
-            .unwrap()
-            .iter()
-            .map(|p| p.buf.nbytes() as u64)
-            .sum();
-        let l2_projs: Vec<u64> = full
-            .mmap_layer(2, 0)
-            .unwrap()
-            .unwrap()
-            .iter()
-            .map(|p| p.buf.nbytes() as u64)
-            .collect();
-        assert_eq!(l2_projs.len(), 3);
-        let (l2_gate, l2_up, l2_down) = (l2_projs[0], l2_projs[1], l2_projs[2]);
-        assert!(l2_gate > 0 && l2_up > 0 && l2_down > 0);
-        drop(full_dense);
-        drop(full);
-
-        let base = emb_bytes + out_bytes + l1_bytes;
-
-        // 1. Budget fits dense + layer 1 + layer 2 gate only (1 byte short of up).
-        let b1 = base + l2_gate + l2_up - 1;
-        let (bank1, dense1) = open(b1);
-        assert!(bank1.rset_pinned_bytes() <= b1);
-        if rset_supported {
-            assert_eq!(
-                (bank1.rset_pinned_bytes(), bank1.rset_pinned_bufs()),
-                (base + l2_gate, 6)
-            );
-        }
-        for il in [1, 2, 3] {
-            assert!(bank1.mmap_layer(il, 0).unwrap().is_some());
-        }
-        drop(dense1);
-        drop(bank1);
-
-        // 2. Budget fits dense + layer 1 + layer 2 gate + up (excludes down + layer 3).
-        let b2 = base + l2_gate + l2_up + l2_down - 1;
-        let (bank2, dense2) = open(b2);
-        assert!(bank2.rset_pinned_bytes() <= b2);
-        if rset_supported {
-            assert_eq!(
-                (bank2.rset_pinned_bytes(), bank2.rset_pinned_bufs()),
-                (base + l2_gate + l2_up, 7)
-            );
-        }
-        for il in [1, 2, 3] {
-            assert!(bank2.mmap_layer(il, 0).unwrap().is_some());
-        }
-        drop(dense2);
-        drop(bank2);
-
-        // 3. Budget is 1 byte short of even a single projection of layer 2 (all 3 >= l2_gate).
-        let min_proj = l2_gate.min(l2_up).min(l2_down);
-        let b3 = base + min_proj - 1;
-        let (bank3, dense3) = open(b3);
-        assert!(bank3.rset_pinned_bytes() <= b3);
-        if rset_supported {
-            assert_eq!(
-                (bank3.rset_pinned_bytes(), bank3.rset_pinned_bufs()),
-                (base, 5)
-            );
-        }
-        drop(dense3);
-        drop(bank3);
     }
 }

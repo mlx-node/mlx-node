@@ -53,7 +53,18 @@ pub enum Margin {
 }
 
 /// The bytes of the working set kept out of the hard budget.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn working_set_margin_bytes(working_set: u64, margin: Margin) -> u64 {
+    working_set_margin_bytes_inner(working_set, margin)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn working_set_margin_bytes(working_set: u64, margin: Margin) -> u64 {
+    working_set_margin_bytes_inner(working_set, margin)
+}
+
+fn working_set_margin_bytes_inner(working_set: u64, margin: Margin) -> u64 {
     if margin == Margin::Ledger {
         let share = working_set / 100 * LEDGER_MARGIN_PERCENT
             + working_set % 100 * LEDGER_MARGIN_PERCENT / 100;

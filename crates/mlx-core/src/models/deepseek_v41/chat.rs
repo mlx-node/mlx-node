@@ -22,7 +22,11 @@ use crate::engine::model_command::{ModelCommand, handle_model_command};
 use crate::engine::params::ThinkingPolicy;
 use crate::engine::types::ChatResult;
 use crate::model_thread::{LoopControl, ModelThread};
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) use crate::models::gguf_chat::{gguf_tokenizer, shard_paths};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use crate::models::gguf_chat::{gguf_tokenizer, shard_paths};
 use crate::moe_stream::budget::{Admission, Limits};
 use crate::stream::{Stream, StreamContext};
 use crate::tokenizer::Qwen3Tokenizer;

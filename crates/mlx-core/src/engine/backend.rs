@@ -1861,212 +1861,230 @@ pub(crate) trait MtpBackend: ChatBackend {
     fn record_turn_mtp_acceptance(&mut self, _accepted: u64, _attempted: u64) {}
 }
 
-/// One named count per target-state kind a speculative stepper tracks.
-/// Counts are ABSOLUTE consumed-token totals (prompt included), so the
-/// two sides of a hybrid stack compare directly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SpecFrontier {
-    /// Tokens the attention K/V state has consumed — the paged adapter's
-    /// recorded rows, or a flat full-attention cache offset.
-    pub attn_tokens: u64,
-    /// Tokens the recurrent (GDN) state has consumed, when the stepper
-    /// tracks one. `None` for pure-attention families AND for a hybrid
-    /// stepper that cannot currently name the count (e.g. after a failed
-    /// tape replay, where the stashed error fail-closes the turn instead).
-    /// When `Some`, it must equal `attn_tokens` at every post-rollback
-    /// point — a disagreement is a one-sided rewind.
-    pub recurrent_tokens: Option<u64>,
-}
+mod spec_traits_vis {
+    use super::*;
 
-/// Per-turn MTP stepper the engine-owned propose/verify loop drives:
-/// the forward/draft/verify/commit/rollback primitives plus the
-/// orchestration hooks the engine reads (`profiler_relabel` /
-/// `embedding` / `committed_history_active` / `take_replay_error` /
-/// `into_desynced`).
-///
-/// The `&mut self` borrow model is strictly sequential: the engine calls
-/// exactly one method at a time, threading the lazy [`MxArray`] outputs of
-/// one call into the next. `eval_step` / `eval_step_with_chained_hidden`
-/// are `&self` (they only SCHEDULE async eval — no state mutation), every
-/// other forward/draft/verify/rollback/commit method is `&mut self`. The
-/// GDN tape + linear snapshot are private stepper fields, so they never
-/// cross the trait.
-///
-/// # Invariants the engine must preserve (each gated byte-identical)
-///   * async_eval batching — every `async_eval` stays INSIDE a method;
-///     the engine never schedules a sync.
-///   * Fused chained-hidden — [`Self::eval_step_with_chained_hidden`] is
-///     called at the iteration boundary EXACTLY where the macro calls it;
-///     reordering loses the M5 chained win.
-///   * GDN tape — [`Self::verify_step`] RECORDS, [`Self::rollback`]
-///     REPLAYS via the snapshot; the tape never leaves the stepper.
-///
-pub(crate) trait MtpStepper {
-    /// The model's embedding table (already resolved to the LM head when
-    /// `tie_word_embeddings=false`). == the `embedding_weight` arg the
-    /// engine threads into `run_mtp_cycle` and the draft/verify
-    /// steps. Borrowed for the lifetime of the call (the engine passes it
-    /// straight back into [`Self::verify_step`] /
-    /// [`Self::restore_and_replay_main`] / [`Self::commit_mtp`]).
-    fn embedding(&self) -> &Embedding;
+    /// One named count per target-state kind a speculative stepper tracks.
+    /// Counts are ABSOLUTE consumed-token totals (prompt included), so the
+    /// two sides of a hybrid stack compare directly.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct SpecFrontier {
+        /// Tokens the attention K/V state has consumed — the paged adapter's
+        /// recorded rows, or a flat full-attention cache offset.
+        pub attn_tokens: u64,
+        /// Tokens the recurrent (GDN) state has consumed, when the stepper
+        /// tracks one. `None` for pure-attention families AND for a hybrid
+        /// stepper that cannot currently name the count (e.g. after a failed
+        /// tape replay, where the stashed error fail-closes the turn instead).
+        /// When `Some`, it must equal `attn_tokens` at every post-rollback
+        /// point — a disagreement is a one-sided rewind.
+        pub recurrent_tokens: Option<u64>,
+    }
 
-    /// `true` when [`Self::commit_mtp`] runs the real committed-history
-    /// commit. The engine ANDs it with `cycle_seed_was_chained` to pick
-    /// the chained-cycle commit anchor
-    /// (`MtpCommitAnchor::SkipAlreadyCommittedAnchor` instead of
-    /// `IncludeAnchor`) and the `chained_anchor` argument of
-    /// [`Self::begin_cycle`]. The dense eager stepper reports this whenever
-    /// its prompt-seed gate holds; steppers with no committed-history support
-    /// return `false` — including the MoE stepper, which has no
-    /// hidden-emitting prefill to seed one from.
-    fn committed_history_active(&self) -> bool;
-
-    /// Whether this turn may reuse the previous verify hidden to skip the
-    /// next main-model Step A forward.
+    /// Per-turn MTP stepper the engine-owned propose/verify loop drives:
+    /// the forward/draft/verify/commit/rollback primitives plus the
+    /// orchestration hooks the engine reads (`profiler_relabel` /
+    /// `embedding` / `committed_history_active` / `take_replay_error` /
+    /// `into_desynced`).
     ///
-    /// Most steppers can use the global chained-cycle policy directly.
-    /// Families whose chained path depends on a turn-local prompt seed can
-    /// return `false` when that seed is unavailable.
-    fn chained_cycles_supported(&self) -> bool {
-        true
+    /// The `&mut self` borrow model is strictly sequential: the engine calls
+    /// exactly one method at a time, threading the lazy [`MxArray`] outputs of
+    /// one call into the next. `eval_step` / `eval_step_with_chained_hidden`
+    /// are `&self` (they only SCHEDULE async eval — no state mutation), every
+    /// other forward/draft/verify/rollback/commit method is `&mut self`. The
+    /// GDN tape + linear snapshot are private stepper fields, so they never
+    /// cross the trait.
+    ///
+    /// # Invariants the engine must preserve (each gated byte-identical)
+    ///   * async_eval batching — every `async_eval` stays INSIDE a method;
+    ///     the engine never schedules a sync.
+    ///   * Fused chained-hidden — [`Self::eval_step_with_chained_hidden`] is
+    ///     called at the iteration boundary EXACTLY where the macro calls it;
+    ///     reordering loses the M5 chained win.
+    ///   * GDN tape — [`Self::verify_step`] RECORDS, [`Self::rollback`]
+    ///     REPLAYS via the snapshot; the tape never leaves the stepper.
+    ///
+    pub trait MtpStepper {
+        /// The model's embedding table (already resolved to the LM head when
+        /// `tie_word_embeddings=false`). == the `embedding_weight` arg the
+        /// engine threads into `run_mtp_cycle` and the draft/verify
+        /// steps. Borrowed for the lifetime of the call (the engine passes it
+        /// straight back into [`Self::verify_step`] /
+        /// [`Self::restore_and_replay_main`] / [`Self::commit_mtp`]).
+        fn embedding(&self) -> &Embedding;
+
+        /// `true` when [`Self::commit_mtp`] runs the real committed-history
+        /// commit. The engine ANDs it with `cycle_seed_was_chained` to pick
+        /// the chained-cycle commit anchor
+        /// (`MtpCommitAnchor::SkipAlreadyCommittedAnchor` instead of
+        /// `IncludeAnchor`) and the `chained_anchor` argument of
+        /// [`Self::begin_cycle`]. The dense eager stepper reports this whenever
+        /// its prompt-seed gate holds; steppers with no committed-history support
+        /// return `false` — including the MoE stepper, which has no
+        /// hidden-emitting prefill to seed one from.
+        fn committed_history_active(&self) -> bool;
+
+        /// Whether this turn may reuse the previous verify hidden to skip the
+        /// next main-model Step A forward.
+        ///
+        /// Most steppers can use the global chained-cycle policy directly.
+        /// Families whose chained path depends on a turn-local prompt seed can
+        /// return `false` when that seed is unavailable.
+        fn chained_cycles_supported(&self) -> bool {
+            true
+        }
+
+        /// Optional profiler relabel for the MTP path (e.g.
+        /// `"chat_compiled"`); `None` keeps the default family label. Read
+        /// once at turn entry by the engine, mirroring the existing
+        /// `DecodeStep::profiler_relabel` seam.
+        fn profiler_relabel(&self) -> Option<&'static str> {
+            None
+        }
+
+        /// Single main-path forward returning `(logits, hidden, needs_squeeze)`
+        /// — `hidden` is `[1, hidden_size]` bf16. Step A's forward + the
+        /// per-accepted-draft replay forwards both go through here.
+        fn forward_with_hidden(
+            &mut self,
+            ids: &MxArray,
+            embedding: &Embedding,
+        ) -> Result<(MxArray, MxArray, bool)>;
+
+        /// One MTP draft step returning `(h_next [1,1,hidden], draft_logits
+        /// [1,vocab])`.
+        fn draft_step(
+            &mut self,
+            prev_h: &MxArray,
+            prev_emb: &MxArray,
+        ) -> Result<(MxArray, MxArray)>;
+
+        /// Like [`Self::draft_step`], with `persist_state = false` on the final
+        /// draft step of a cycle when speculative state will be rolled back before
+        /// the next draft step.
+        fn draft_step_with_persist(
+            &mut self,
+            prev_h: &MxArray,
+            prev_emb: &MxArray,
+            _persist_state: bool,
+        ) -> Result<(MxArray, MxArray)> {
+            self.draft_step(prev_h, prev_emb)
+        }
+
+        /// MTP verify step returning verify logits `[1, depth+1, vocab]` +
+        /// hiddens `[1, depth+1, hidden]`. RECORDS the GDN tape (consumed by
+        /// [`Self::rollback`]). IDs are the authoritative host span the engine
+        /// already materialized for acceptance and page-table bookkeeping.
+        fn verify_step(
+            &mut self,
+            ids: &[u32],
+            embedding: &Embedding,
+            depth: usize,
+        ) -> Result<MtpVerifyOutput>;
+
+        /// Snapshot the main path's K/V + GDN linear caches + decode offset
+        /// before verify. Stores into the stepper's own scratch fields.
+        fn snapshot_main_linear(&mut self);
+
+        /// Rewind the MTP draft state to the accepted prefix and REPLAY the
+        /// GDN tape from the snapshot. Infallible at the call boundary (any
+        /// replay error is STASHED and surfaced by [`Self::take_replay_error`]).
+        /// `accepted_drafts` / `depth` match the cycle's accept count and
+        /// effective depth.
+        fn rollback(&mut self, accepted_drafts: usize, depth: usize);
+
+        /// On rejection: restore the linear caches + main offset to the
+        /// snapshot point, then run ONE eager `forward_with_hidden` per
+        /// accepted draft so the main linear state catches up. `accepted` is
+        /// the accepted-draft prefix (NOT the residual).
+        fn restore_and_replay_main(
+            &mut self,
+            accepted: &[u32],
+            embedding: &Embedding,
+        ) -> Result<()>;
+
+        /// Committed-history commit. Appends `K+2` exact committed K/V slots
+        /// to the persistent MTP cache. The `anchor` selects the commit
+        /// payload policy (engine-chosen [`MtpCommitAnchor`]); the model
+        /// consumes it. A no-op impl keeps the cycle-history policy (tests, the
+        /// MoE stepper, or the dense stepper on a turn with no prompt seed).
+        fn commit_mtp(
+            &mut self,
+            anchor: MtpCommitAnchor,
+            seed_h: &MxArray,
+            verify_hiddens: &MxArray,
+            committed_ids: &[u32],
+            k_accepted: usize,
+            embedding: &Embedding,
+        ) -> Result<()>;
+
+        /// Re-anchor the MTP draft caches/offset to the main path's current
+        /// position, once per outer iteration AFTER Step A. `chained_anchor`
+        /// is `cycle_seed_was_chained && committed_history_active` — the same
+        /// arg the engine loop passes.
+        fn begin_cycle(&mut self, chained_anchor: bool);
+
+        /// Reserve the speculative lookahead region for the cycle about to run,
+        /// measured past the stepper's CURRENT committed frontier. The engine
+        /// calls this once per cycle, right before the cycle's drafts/verify —
+        /// the turn-entry reservation in `begin_mtp_decode` only guarantees the
+        /// FIRST cycle's rows, because every committed token moves the frontier.
+        /// `Ok(true)` = the verify write is covered (or this stepper has no
+        /// reservation semantics — the default for flat/MoE). `Ok(false)` = pool
+        /// exhaustion with untouched state: the engine skips the cycle and lets
+        /// Step A decode one token autoregressively instead of erroring the
+        /// turn. Non-capacity failures are `Err`.
+        fn reserve_cycle_lookahead(&mut self, _rows: usize) -> Result<bool> {
+            Ok(true)
+        }
+
+        /// Schedule async eval for an emitted token (+ logits on the
+        /// budget-forced path). `&self` — schedules only, no mutation.
+        fn eval_step(&self, token: &MxArray, logits: &MxArray, budget_forced: bool);
+
+        /// Fused chained-hidden eval — folds `verify_hiddens[:, K, :]` into the
+        /// SAME `async_eval` batch as the just-set token. `&self` — schedules
+        /// only. MUST be called at the iteration boundary EXACTLY where the
+        /// engine loop calls it; do NOT reorder.
+        fn eval_step_with_chained_hidden(&self, token: &MxArray, chained_h: &MxArray);
+
+        /// On a mid-cycle stop (EOS / cancel / length / repetition cutoff)
+        /// after some-but-not-all of the cycle's tokens were emitted: receives
+        /// the count of accepted-but-unemitted tokens. The paged path
+        /// truncates the live adapter; dense / MoE pass a no-op.
+        fn rollback_unemitted(&mut self, unemitted: usize);
+
+        /// The stepper's CURRENT target-state frontier ([`SpecFrontier`]), or
+        /// `None` when it cannot name one (missing caches). REQUIRED — no
+        /// default, so a new stepper cannot silently omit its recurrent side.
+        /// The engine reads it in debug builds right after [`Self::rollback`]
+        /// (post-replay) and [`Self::rollback_unemitted`] and asserts
+        /// `recurrent_tokens == attn_tokens` whenever the recurrent count is
+        /// known — the tripwire against one-sided rewinds. Release builds
+        /// rely on the families' epilogue length-agreement checks instead.
+        fn frontier(&self) -> Option<SpecFrontier>;
+
+        /// Take any error stashed by an infallible [`Self::rollback`] replay,
+        /// so the engine can surface it with `?` after the (infallible)
+        /// rollback call. `None` = the cycle's replay (if any) succeeded.
+        fn take_replay_error(&mut self) -> Option<Error> {
+            None
+        }
+
+        /// Consume the stepper and report whether its FLAT caches were left
+        /// desynced by a mid-cycle stop (the flat/MoE `set_flat_caches_desynced`
+        /// signal). The PAGED stepper MUST return `false` — paged truncates its
+        /// adapter via [`Self::rollback_unemitted`] and never touches the FLAT
+        /// desync flag — so the engine skips the set-hook on paged.
+        fn into_desynced(self) -> bool;
     }
+} // mod spec_traits_vis
 
-    /// Optional profiler relabel for the MTP path (e.g.
-    /// `"chat_compiled"`); `None` keeps the default family label. Read
-    /// once at turn entry by the engine, mirroring the existing
-    /// `DecodeStep::profiler_relabel` seam.
-    fn profiler_relabel(&self) -> Option<&'static str> {
-        None
-    }
-
-    /// Single main-path forward returning `(logits, hidden, needs_squeeze)`
-    /// — `hidden` is `[1, hidden_size]` bf16. Step A's forward + the
-    /// per-accepted-draft replay forwards both go through here.
-    fn forward_with_hidden(
-        &mut self,
-        ids: &MxArray,
-        embedding: &Embedding,
-    ) -> Result<(MxArray, MxArray, bool)>;
-
-    /// One MTP draft step returning `(h_next [1,1,hidden], draft_logits
-    /// [1,vocab])`.
-    fn draft_step(&mut self, prev_h: &MxArray, prev_emb: &MxArray) -> Result<(MxArray, MxArray)>;
-
-    /// Like [`Self::draft_step`], with `persist_state = false` on the final
-    /// draft step of a cycle when speculative state will be rolled back before
-    /// the next draft step.
-    fn draft_step_with_persist(
-        &mut self,
-        prev_h: &MxArray,
-        prev_emb: &MxArray,
-        _persist_state: bool,
-    ) -> Result<(MxArray, MxArray)> {
-        self.draft_step(prev_h, prev_emb)
-    }
-
-    /// MTP verify step returning verify logits `[1, depth+1, vocab]` +
-    /// hiddens `[1, depth+1, hidden]`. RECORDS the GDN tape (consumed by
-    /// [`Self::rollback`]). IDs are the authoritative host span the engine
-    /// already materialized for acceptance and page-table bookkeeping.
-    fn verify_step(
-        &mut self,
-        ids: &[u32],
-        embedding: &Embedding,
-        depth: usize,
-    ) -> Result<MtpVerifyOutput>;
-
-    /// Snapshot the main path's K/V + GDN linear caches + decode offset
-    /// before verify. Stores into the stepper's own scratch fields.
-    fn snapshot_main_linear(&mut self);
-
-    /// Rewind the MTP draft state to the accepted prefix and REPLAY the
-    /// GDN tape from the snapshot. Infallible at the call boundary (any
-    /// replay error is STASHED and surfaced by [`Self::take_replay_error`]).
-    /// `accepted_drafts` / `depth` match the cycle's accept count and
-    /// effective depth.
-    fn rollback(&mut self, accepted_drafts: usize, depth: usize);
-
-    /// On rejection: restore the linear caches + main offset to the
-    /// snapshot point, then run ONE eager `forward_with_hidden` per
-    /// accepted draft so the main linear state catches up. `accepted` is
-    /// the accepted-draft prefix (NOT the residual).
-    fn restore_and_replay_main(&mut self, accepted: &[u32], embedding: &Embedding) -> Result<()>;
-
-    /// Committed-history commit. Appends `K+2` exact committed K/V slots
-    /// to the persistent MTP cache. The `anchor` selects the commit
-    /// payload policy (engine-chosen [`MtpCommitAnchor`]); the model
-    /// consumes it. A no-op impl keeps the cycle-history policy (tests, the
-    /// MoE stepper, or the dense stepper on a turn with no prompt seed).
-    fn commit_mtp(
-        &mut self,
-        anchor: MtpCommitAnchor,
-        seed_h: &MxArray,
-        verify_hiddens: &MxArray,
-        committed_ids: &[u32],
-        k_accepted: usize,
-        embedding: &Embedding,
-    ) -> Result<()>;
-
-    /// Re-anchor the MTP draft caches/offset to the main path's current
-    /// position, once per outer iteration AFTER Step A. `chained_anchor`
-    /// is `cycle_seed_was_chained && committed_history_active` — the same
-    /// arg the engine loop passes.
-    fn begin_cycle(&mut self, chained_anchor: bool);
-
-    /// Reserve the speculative lookahead region for the cycle about to run,
-    /// measured past the stepper's CURRENT committed frontier. The engine
-    /// calls this once per cycle, right before the cycle's drafts/verify —
-    /// the turn-entry reservation in `begin_mtp_decode` only guarantees the
-    /// FIRST cycle's rows, because every committed token moves the frontier.
-    /// `Ok(true)` = the verify write is covered (or this stepper has no
-    /// reservation semantics — the default for flat/MoE). `Ok(false)` = pool
-    /// exhaustion with untouched state: the engine skips the cycle and lets
-    /// Step A decode one token autoregressively instead of erroring the
-    /// turn. Non-capacity failures are `Err`.
-    fn reserve_cycle_lookahead(&mut self, _rows: usize) -> Result<bool> {
-        Ok(true)
-    }
-
-    /// Schedule async eval for an emitted token (+ logits on the
-    /// budget-forced path). `&self` — schedules only, no mutation.
-    fn eval_step(&self, token: &MxArray, logits: &MxArray, budget_forced: bool);
-
-    /// Fused chained-hidden eval — folds `verify_hiddens[:, K, :]` into the
-    /// SAME `async_eval` batch as the just-set token. `&self` — schedules
-    /// only. MUST be called at the iteration boundary EXACTLY where the
-    /// engine loop calls it; do NOT reorder.
-    fn eval_step_with_chained_hidden(&self, token: &MxArray, chained_h: &MxArray);
-
-    /// On a mid-cycle stop (EOS / cancel / length / repetition cutoff)
-    /// after some-but-not-all of the cycle's tokens were emitted: receives
-    /// the count of accepted-but-unemitted tokens. The paged path
-    /// truncates the live adapter; dense / MoE pass a no-op.
-    fn rollback_unemitted(&mut self, unemitted: usize);
-
-    /// The stepper's CURRENT target-state frontier ([`SpecFrontier`]), or
-    /// `None` when it cannot name one (missing caches). REQUIRED — no
-    /// default, so a new stepper cannot silently omit its recurrent side.
-    /// The engine reads it in debug builds right after [`Self::rollback`]
-    /// (post-replay) and [`Self::rollback_unemitted`] and asserts
-    /// `recurrent_tokens == attn_tokens` whenever the recurrent count is
-    /// known — the tripwire against one-sided rewinds. Release builds
-    /// rely on the families' epilogue length-agreement checks instead.
-    fn frontier(&self) -> Option<SpecFrontier>;
-
-    /// Take any error stashed by an infallible [`Self::rollback`] replay,
-    /// so the engine can surface it with `?` after the (infallible)
-    /// rollback call. `None` = the cycle's replay (if any) succeeded.
-    fn take_replay_error(&mut self) -> Option<Error> {
-        None
-    }
-
-    /// Consume the stepper and report whether its FLAT caches were left
-    /// desynced by a mid-cycle stop (the flat/MoE `set_flat_caches_desynced`
-    /// signal). The PAGED stepper MUST return `false` — paged truncates its
-    /// adapter via [`Self::rollback_unemitted`] and never touches the FLAT
-    /// desync flag — so the engine skips the set-hook on paged.
-    fn into_desynced(self) -> bool;
-}
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use spec_traits_vis::{MtpStepper, SpecFrontier};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use spec_traits_vis::{MtpStepper, SpecFrontier};
 
 /// Sub-trait of [`ChatBackend`] for families whose DSpark (draft-model)
 /// speculative-decode whole-turn flows through the engine-owned

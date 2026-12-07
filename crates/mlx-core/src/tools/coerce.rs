@@ -34,14 +34,14 @@ use crate::tokenizer::ToolDefinition;
 
 /// Each tool's `parameters.properties` schema, keyed by tool name.
 #[derive(Debug)]
-pub(crate) struct ToolArgSchemas {
+pub struct ToolArgSchemas {
     by_name: std::collections::HashMap<String, Map<String, Value>>,
 }
 
 impl ToolArgSchemas {
     /// `None` when the request carries no tool with a usable `properties`
     /// schema, so schema-less requests skip coercion entirely.
-    pub(crate) fn from_config(config: &ChatConfig) -> Option<Arc<Self>> {
+    pub fn from_config(config: &ChatConfig) -> Option<Arc<Self>> {
         Self::from_tools(config.tools.as_deref()?).map(Arc::new)
     }
 
@@ -74,7 +74,7 @@ impl ToolArgSchemas {
     /// Coerce the arguments of every successfully parsed call whose tool name
     /// is known. Keys absent from the schema, or absent from a present
     /// `raw_argument_text`, are left untouched.
-    pub(crate) fn coerce_calls(&self, calls: &mut [ToolCallResult]) {
+    pub fn coerce_calls(&self, calls: &mut [ToolCallResult]) {
         for call in calls {
             if call.status != "ok" {
                 continue;

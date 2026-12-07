@@ -58,8 +58,9 @@ pub use memory::{
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub use data::fail_native_call_at;
-#[cfg(test)]
-pub(crate) use data::host_waits;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use data::host_waits;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use data::take_waited_evals;
 #[cfg(any(test, feature = "test-hooks"))]

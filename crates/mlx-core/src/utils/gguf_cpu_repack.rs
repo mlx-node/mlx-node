@@ -127,7 +127,7 @@ unsafe fn place<T: Copy>(
 /// `dst` must come from `RepackDst::alloc(t, layout)` and the caller must own
 /// those rows of every destination array for the call; other bands of the
 /// same tensor may be written concurrently.
-pub(crate) fn cpu_kquant_band_into(
+pub fn cpu_kquant_band_into(
     t: &GgufTensorInfo,
     blocks: &[u8],
     row0: usize,

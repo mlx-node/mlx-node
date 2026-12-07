@@ -22,7 +22,12 @@ mod reasoning;
 
 use chatml::classify_and_parse_tool_call;
 pub(crate) use chatml::parse_json_tool_call;
-pub(crate) use coerce::{ToolArgSchemas, coerce_chunk, coerce_tool_calls};
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use coerce::ToolArgSchemas;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use coerce::ToolArgSchemas;
+pub(crate) use coerce::{coerce_chunk, coerce_tool_calls};
 #[cfg(test)]
 use lfm2::MAX_PY_LITERAL_DEPTH;
 use lfm2::parse_lfm2_tool_calls;

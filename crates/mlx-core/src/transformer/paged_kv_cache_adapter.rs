@@ -5383,11 +5383,19 @@ impl PagedKVCacheAdapter {
     /// Allocation is atomic for the slice: exhaustion leaves the request
     /// cursor unchanged, allowing the executor to roll back earlier peers and
     /// hand the squeeze to scheduler preemption policy.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn record_tokens_for(
         &mut self,
         seq_id: SeqId,
         tokens: &[u32],
     ) -> Result<(), String> {
+        self.activate_request(seq_id)?;
+        self.record_tokens(tokens)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn record_tokens_for(&mut self, seq_id: SeqId, tokens: &[u32]) -> Result<(), String> {
         self.activate_request(seq_id)?;
         self.record_tokens(tokens)
     }
@@ -9999,7 +10007,19 @@ impl PagedKVCacheAdapter {
     }
 
     /// When `seq_id`'s kept table ended its last turn, if it is kept.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn turn_end_stamp(&self, seq_id: SeqId) -> Option<u64> {
+        self.turn_end_stamp_inner(seq_id)
+    }
+
+    /// When `seq_id`'s kept table ended its last turn, if it is kept.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn turn_end_stamp(&self, seq_id: SeqId) -> Option<u64> {
+        self.turn_end_stamp_inner(seq_id)
+    }
+
+    fn turn_end_stamp_inner(&self, seq_id: SeqId) -> Option<u64> {
         self.turn_end_stamps.get(&seq_id).copied()
     }
 

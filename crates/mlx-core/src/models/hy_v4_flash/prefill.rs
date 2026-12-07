@@ -239,8 +239,6 @@ pub struct Grid {
     /// Token ids of a user opening (for token-deterministic structural
     /// prefix anchors `BP1`, `BP2`).
     user_open: Vec<u32>,
-    #[cfg(test)]
-    min_anchor_tokens: usize,
 }
 
 impl Grid {
@@ -261,24 +259,13 @@ impl Grid {
             chunk,
             open,
             user_open,
-            #[cfg(test)]
-            min_anchor_tokens: crate::tools::inkling::MIN_STRUCTURAL_PREFIX_BREAKPOINT_TOKENS,
         })
     }
 
     /// Rebuilds this grid with a new `chunk` while preserving `open` and
     /// `user_open`.
     pub fn with_chunk(&self, chunk: usize) -> Result<Self> {
-        let grid = Self::with_user_open(chunk, self.open.clone(), self.user_open.clone())?;
-        #[cfg(test)]
-        let grid = grid.with_min_anchor_tokens(self.min_anchor_tokens);
-        Ok(grid)
-    }
-
-    #[cfg(test)]
-    pub fn with_min_anchor_tokens(mut self, min_tokens: usize) -> Self {
-        self.min_anchor_tokens = min_tokens;
-        self
+        Self::with_user_open(chunk, self.open.clone(), self.user_open.clone())
     }
 
     pub fn chunk(&self) -> usize {
@@ -296,25 +283,12 @@ impl Grid {
     /// Token-deterministic structural prefix anchors (`BP1`, `BP2`) derived
     /// solely from `prompt` tokens, `open`, and `user_open`.
     pub fn structural_anchors(&self, prompt: &[u32]) -> Vec<usize> {
-        #[cfg(test)]
-        {
-            crate::disk_tier::prefix_disk::structural_prefix_anchors_with_min(
-                prompt,
-                &self.open,
-                &self.user_open,
-                BLOCK_ROWS,
-                self.min_anchor_tokens,
-            )
-        }
-        #[cfg(not(test))]
-        {
-            crate::disk_tier::prefix_disk::structural_prefix_anchors(
-                prompt,
-                &self.open,
-                &self.user_open,
-                BLOCK_ROWS,
-            )
-        }
+        crate::disk_tier::prefix_disk::structural_prefix_anchors(
+            prompt,
+            &self.open,
+            &self.user_open,
+            BLOCK_ROWS,
+        )
     }
 
     /// The block row before the last assistant opening past position 0,

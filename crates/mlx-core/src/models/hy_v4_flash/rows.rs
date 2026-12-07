@@ -14,7 +14,7 @@
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -24,15 +24,23 @@ use std::time::Instant;
 use napi::{Error, Result};
 
 use super::f8::decode_f8_rows;
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 use super::scan::Scan;
 use super::scan::{ENGRAM_TABLE, Located};
 use crate::models::engram_hash::EngramConfig;
 use crate::moe_stream::io::{AlignedBuf, Extent, ShardSet};
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) use crate::moe_stream::row_io::RowLruCache as F8RowCache;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use crate::moe_stream::row_io::RowLruCache as F8RowCache;
+#[cfg(not(feature = "test-hooks"))]
 pub(super) use crate::moe_stream::row_io::coalesce_spans;
-#[cfg(test)]
-pub(super) use crate::moe_stream::row_io::{MAX_COALESCE_BYTES, MAX_COALESCE_GAP, PageSpan};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use crate::moe_stream::row_io::{
+    MAX_COALESCE_BYTES, MAX_COALESCE_GAP, PageSpan, coalesce_spans,
+};
 use crate::utils::gguf::GgufTensorType;
 
 #[cfg(not(target_os = "macos"))]
@@ -575,7 +583,18 @@ pub fn prove_f8_extent(extent: u64, n_rows: u64, head_dim: usize) -> Result<()> 
     )))
 }
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn parse_cache_mb(raw: Option<&str>) -> Result<usize> {
+    parse_cache_mb_inner(raw)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn parse_cache_mb(raw: Option<&str>) -> Result<usize> {
+    parse_cache_mb_inner(raw)
+}
+
+fn parse_cache_mb_inner(raw: Option<&str>) -> Result<usize> {
     let Some(v) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
         return Ok(DEFAULT_ENGRAM_CACHE_MB);
     };
@@ -769,7 +788,7 @@ struct TableShared {
     ns: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     next_done_seq: AtomicU64,
 }
 
@@ -777,7 +796,7 @@ struct BatchState {
     output: RawBuf<f32>,
     miss_raw: RawBuf<u8>,
     err: Option<Error>,
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     done_seq: u64,
 }
 
@@ -892,8 +911,9 @@ impl PrefetchHandle {
         Ok(out)
     }
 
-    #[cfg(test)]
-    pub(crate) fn done_seq(&self) -> u64 {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn done_seq(&self) -> u64 {
         let mut st = lock(&self.batch.state);
         while !self.batch.completed.load(Ordering::Acquire) {
             st = self
@@ -903,6 +923,18 @@ impl PrefetchHandle {
                 .unwrap_or_else(PoisonError::into_inner);
         }
         st.done_seq
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn hit_chunks_len_for_test(&self) -> usize {
+        self.batch.hit_chunks.len()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn spans_len_for_test(&self) -> usize {
+        self.batch.spans.len()
     }
 }
 
@@ -1127,7 +1159,7 @@ fn process_task(
         }
         // SAFETY: no worker accesses `miss_raw_view` after `tasks_remaining` reaches 0.
         let _ = unsafe { st.miss_raw.take_vec() };
-        #[cfg(test)]
+        #[cfg(feature = "test-hooks")]
         {
             st.done_seq = shared.next_done_seq.fetch_add(1, Ordering::Relaxed) + 1;
         }
@@ -1180,7 +1212,8 @@ pub struct F8Table {
 }
 
 impl F8Table {
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn open(scan: &Scan) -> Result<Self> {
         Self::open_in(
             Arc::new(ShardSet::open(&scan.paths)?),
@@ -1190,8 +1223,9 @@ impl F8Table {
     }
 
     /// `loc` is `per_layer_token_embd.weight` in the shard at `path`.
-    #[cfg(test)]
-    pub(crate) fn open_at(path: &Path, loc: &Located, cfg: &EngramConfig) -> Result<Self> {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn open_at(path: &Path, loc: &Located, cfg: &EngramConfig) -> Result<Self> {
         Self::on_shard(Arc::new(ShardSet::open(&[path])?), 0, loc, cfg)
     }
 
@@ -1222,8 +1256,9 @@ impl F8Table {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn open_with_options(
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn open_with_options(
         shards: Arc<ShardSet>,
         shard: usize,
         loc: &Located,
@@ -1342,7 +1377,7 @@ impl F8Table {
             ns: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
-            #[cfg(test)]
+            #[cfg(feature = "test-hooks")]
             next_done_seq: AtomicU64::new(0),
         });
         // Construct Self before spawning so a failed spawn drops Self and joins
@@ -1401,14 +1436,98 @@ impl F8Table {
         lock(&self.shared.cache).evict_to(target_bytes)
     }
 
-    #[cfg(test)]
-    pub(crate) fn cache_len(&self) -> usize {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn cache_len(&self) -> usize {
         lock(&self.shared.cache).len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn cache_capacity(&self) -> usize {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn cache_capacity(&self) -> usize {
         lock(&self.shared.cache).capacity()
+    }
+
+    /// Runs `spans` sequentially through `run_span` sharing one `raw_scratch` /
+    /// `dec_scratch` pair and returns per-span `(raw_ptr, raw_cap, dec_ptr, dec_cap)`
+    /// plus the disjoint `(decoded_output, raw_output)` vectors for reuse assertions.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn run_spans_with_reused_scratch_for_test(
+        &self,
+        span_specs: &[(u64, u64, usize, usize)],
+        targets: Vec<(usize, usize, u32)>,
+        miss_ids: Vec<u32>,
+    ) -> Result<(Vec<(usize, usize, usize, usize)>, Vec<f32>, Vec<u8>)> {
+        let shared = Arc::clone(&self.shared);
+        let hd = shared.head_dim;
+        let spans: Vec<SpanDesc> = span_specs
+            .iter()
+            .map(|&(start, end, targets_lo, targets_hi)| SpanDesc {
+                start,
+                end,
+                targets_lo,
+                targets_hi,
+            })
+            .collect();
+        let n = miss_ids.len();
+        let output = RawBuf::from_vec(vec![0f32; n * hd]);
+        let miss_raw = RawBuf::from_vec(vec![0u8; n * hd]);
+        let batch = Arc::new(EngramBatch {
+            cancelled: AtomicBool::new(false),
+            completed: AtomicBool::new(false),
+            tasks_remaining: AtomicUsize::new(spans.len()),
+            next_span: AtomicUsize::new(0),
+            spans,
+            targets,
+            next_hit_chunk: AtomicUsize::new(0),
+            hit_chunks: Vec::new(),
+            hit_targets: Vec::new(),
+            hit_raw: Vec::new(),
+            output_view: output.view(),
+            miss_raw_view: miss_raw.view(),
+            state: Mutex::new(BatchState {
+                output,
+                miss_raw,
+                err: None,
+                done_seq: 0,
+            }),
+            done: Condvar::new(),
+            shared: Arc::clone(&shared),
+            ids: Vec::new(),
+            uniq: miss_ids.clone(),
+            miss_ids,
+            ids_are_uniq_order: true,
+        });
+
+        let mut buf = AlignedBuf::new();
+        let mut raw_scratch: Vec<u8> = Vec::new();
+        let mut dec_scratch: Vec<f32> = Vec::new();
+        let mut allocs = Vec::with_capacity(batch.spans.len());
+        for sp in &batch.spans {
+            run_span(
+                &shared,
+                &batch,
+                sp,
+                &batch.targets[sp.targets_lo..sp.targets_hi],
+                &mut buf,
+                #[cfg(windows)]
+                None,
+                &mut raw_scratch,
+                &mut dec_scratch,
+            )?;
+            allocs.push((
+                raw_scratch.as_ptr() as usize,
+                raw_scratch.capacity(),
+                dec_scratch.as_ptr() as usize,
+                dec_scratch.capacity(),
+            ));
+        }
+        let mut st = lock(&batch.state);
+        // SAFETY: no concurrent workers ran in this direct test helper.
+        let got_out = unsafe { st.output.take_vec() };
+        let got_raw = unsafe { st.miss_raw.take_vec() };
+        Ok((allocs, got_out, got_raw))
     }
 
     fn empty_prefetch(&self) -> PrefetchHandle {
@@ -1433,7 +1552,7 @@ impl F8Table {
                 output,
                 miss_raw,
                 err: None,
-                #[cfg(test)]
+                #[cfg(feature = "test-hooks")]
                 done_seq: 0,
             }),
             done: Condvar::new(),
@@ -1532,7 +1651,7 @@ impl F8Table {
                 output,
                 miss_raw,
                 err: None,
-                #[cfg(test)]
+                #[cfg(feature = "test-hooks")]
                 done_seq: 0,
             }),
             done: Condvar::new(),
@@ -1727,7 +1846,7 @@ impl F8Table {
                 output,
                 miss_raw,
                 err: None,
-                #[cfg(test)]
+                #[cfg(feature = "test-hooks")]
                 done_seq: 0,
             }),
             done: Condvar::new(),
@@ -1898,428 +2017,4 @@ fn table_rows(loc: &Located, cfg: &EngramConfig) -> Result<(u64, EngramRowFormat
         )));
     }
     Ok((n_rows, format))
-}
-
-#[cfg(test)]
-mod unit_tests {
-    use std::time::Duration;
-
-    use super::super::f8::is_nan_code;
-    use super::super::test_support::{Rng, Temp};
-    use super::*;
-    use crate::utils::gguf::GgufTensorInfo;
-
-    const HD: usize = 64;
-    const PAGE: u64 = 16 << 10;
-
-    fn test_fixture(
-        seed: u64,
-        threads: usize,
-        cache_rows: usize,
-    ) -> (Temp, Vec<u8>, EngramConfig, F8Table, Arc<ShardSet>) {
-        let stride = 4 * (PAGE / HD as u64);
-        let sizes = [stride; 16];
-        let mut acc = 0u64;
-        let offsets: Vec<u64> = sizes
-            .iter()
-            .map(|&s| {
-                let o = acc;
-                acc += s;
-                o
-            })
-            .collect();
-        let cfg = EngramConfig {
-            layers: vec![1, 11, 21, 31],
-            max_ngram: 3,
-            n_heads: 2,
-            head_dim: HD,
-            multipliers: (0..12).map(|i| 2 * i as u64 + 1).collect(),
-            head_offsets: offsets,
-            head_vocab_sizes: sizes.to_vec(),
-            pad_token_id: 0,
-            token_map: (0..16).collect(),
-            compressed_vocab_size: 16,
-            vocab_size: None,
-        };
-        let n_rows: u64 = sizes.iter().sum();
-        let codes: Vec<u8> = Rng::new(seed)
-            .bytes(n_rows as usize * HD)
-            .into_iter()
-            .map(|c| if is_nan_code(c) { c ^ 1 } else { c })
-            .collect();
-        let tmp = Temp::new("rows-unit");
-        let path = tmp.write("table.gguf", &codes);
-        let loc = Located {
-            shard: 0,
-            data_offset: 0,
-            info: GgufTensorInfo {
-                name: ENGRAM_TABLE.into(),
-                n_dims: 2,
-                dims: vec![HD as u64, n_rows],
-                tensor_type: GgufTensorType::MXFP8,
-                offset: 0,
-            },
-        };
-        let shards = Arc::new(ShardSet::open(&[path.as_path()]).unwrap());
-        let table =
-            F8Table::open_with_options(Arc::clone(&shards), 0, &loc, &cfg, threads, cache_rows)
-                .unwrap();
-        (tmp, codes, cfg, table, shards)
-    }
-
-    fn wait_ready(h: &PrefetchHandle) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !h.is_ready() {
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for is_ready()"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    #[test]
-    fn prefetch_is_ready_cache_stats_and_atomic_batch_work_claiming() {
-        let (_tmp, codes, cfg, table, shards) = test_fixture(101, 4, 64);
-        let resident = ResidentF8Table::new(codes, &cfg).unwrap();
-        // 16 distinct 2-page-apart rows -> 16 independent spans claimed atomically by 4 workers.
-        let ids: Vec<u32> = cfg.head_offsets.iter().map(|&o| o as u32).collect();
-        let want: Vec<u32> = resident
-            .rows(0, &ids[..4])
-            .unwrap()
-            .into_iter()
-            .map(f32::to_bits)
-            .collect();
-
-        assert_eq!(table.cache_stats(), (0, 0));
-        shards.delay_ms.store(20, Ordering::Relaxed);
-        let h = table.prefetch_rows(&ids).unwrap();
-        assert!(
-            !h.is_ready(),
-            "delayed multi-span prefetch must not be ready yet"
-        );
-        shards.delay_ms.store(0, Ordering::Relaxed);
-        wait_ready(&h);
-        assert!(h.is_ready());
-        let got = h.wait().unwrap();
-        assert_eq!(got.len(), ids.len() * HD);
-        let got_l0: Vec<u32> = got[..4 * HD].iter().copied().map(f32::to_bits).collect();
-        assert_eq!(got_l0, want);
-        assert_eq!(table.cache_stats(), (0, 16));
-        assert_eq!(table.cache_len(), 16);
-
-        // Full cache hit batch (>= HIT_OFFLOAD_MIN_ROWS): decoded by workers with zero disk reads.
-        let bytes_before = table.read_stats().0;
-        let h_hit = table.prefetch_rows(&ids).unwrap();
-        wait_ready(&h_hit);
-        assert!(
-            h_hit.is_ready(),
-            "100% cache hit batch must complete on worker pool"
-        );
-        let got_hit = h_hit.wait().unwrap();
-        assert_eq!(
-            got_hit
-                .iter()
-                .copied()
-                .map(f32::to_bits)
-                .collect::<Vec<_>>(),
-            got.iter().copied().map(f32::to_bits).collect::<Vec<_>>()
-        );
-        assert_eq!(table.read_stats().0, bytes_before);
-        assert_eq!(table.cache_stats(), (16, 16));
-
-        // Partial hit + partial miss: 8 cached + 8 uncached (+1 offset from each).
-        let mut mixed: Vec<u32> = ids[..8].to_vec();
-        mixed.extend(ids[8..16].iter().map(|&id| id + 1));
-        let h_mixed = table.prefetch_rows(&mixed).unwrap();
-        let got_mixed = h_mixed.wait().unwrap();
-        assert_eq!(got_mixed.len(), 16 * HD);
-        assert_eq!(table.cache_stats(), (24, 24));
-        assert_eq!(table.cache_len(), 24);
-
-        // Worker-side LRU cache warming: keeping handle alive until is_ready()
-        // populates cache even when dropped without calling wait().
-        let warm_ids: Vec<u32> = ids[..4].iter().map(|&id| id + 2).collect();
-        let h_warm = table.prefetch_rows(&warm_ids).unwrap();
-        wait_ready(&h_warm);
-        drop(h_warm);
-        assert_eq!(table.cache_len(), 28);
-        let bytes_after_warm = table.read_stats().0;
-        let h_check = table.prefetch_rows(&warm_ids).unwrap();
-        assert!(h_check.is_ready(), "warmed rows must hit cache immediately");
-        let _ = h_check.wait().unwrap();
-        assert_eq!(table.read_stats().0, bytes_after_warm);
-        assert_eq!(table.cache_stats(), (28, 28));
-    }
-
-    #[test]
-    fn worker_reuses_scratch_without_per_span_reallocation() {
-        let (_tmp, codes, cfg, table, _) = test_fixture(202, 1, 64);
-        let shared = Arc::clone(&table.shared);
-        let r0 = cfg.head_offsets[0] as u32;
-        let r1 = cfg.head_offsets[1] as u32;
-        let r2 = cfg.head_offsets[2] as u32;
-        let targets = vec![
-            (0, 0, r0),
-            (1, 1, r0 + 1),
-            (2, 2, r1),
-            (3, 3, r1 + 1),
-            (4, 4, r2),
-        ];
-        let spans = vec![
-            SpanDesc {
-                start: u64::from(r0) * HD as u64,
-                end: u64::from(r0) * HD as u64 + PAGE,
-                targets_lo: 0,
-                targets_hi: 2,
-            },
-            SpanDesc {
-                start: u64::from(r1) * HD as u64,
-                end: u64::from(r1) * HD as u64 + PAGE,
-                targets_lo: 2,
-                targets_hi: 4,
-            },
-            SpanDesc {
-                start: u64::from(r2) * HD as u64,
-                end: u64::from(r2) * HD as u64 + PAGE,
-                targets_lo: 4,
-                targets_hi: 5,
-            },
-        ];
-        let output = RawBuf::from_vec(vec![0f32; 5 * HD]);
-        let miss_raw = RawBuf::from_vec(vec![0u8; 5 * HD]);
-        let batch = Arc::new(EngramBatch {
-            cancelled: AtomicBool::new(false),
-            completed: AtomicBool::new(false),
-            tasks_remaining: AtomicUsize::new(spans.len()),
-            next_span: AtomicUsize::new(0),
-            spans,
-            targets,
-            next_hit_chunk: AtomicUsize::new(0),
-            hit_chunks: Vec::new(),
-            hit_targets: Vec::new(),
-            hit_raw: Vec::new(),
-            output_view: output.view(),
-            miss_raw_view: miss_raw.view(),
-            state: Mutex::new(BatchState {
-                output,
-                miss_raw,
-                err: None,
-                done_seq: 0,
-            }),
-            done: Condvar::new(),
-            shared: Arc::clone(&shared),
-            ids: Vec::new(),
-            uniq: vec![r0, r0 + 1, r1, r1 + 1, r2],
-            miss_ids: vec![r0, r0 + 1, r1, r1 + 1, r2],
-            ids_are_uniq_order: true,
-        });
-
-        let mut buf = AlignedBuf::new();
-        let mut raw_scratch: Vec<u8> = Vec::new();
-        let mut dec_scratch: Vec<f32> = Vec::new();
-
-        // Span 0 (2 rows) warms scratch capacities.
-        run_span(
-            &shared,
-            &batch,
-            &batch.spans[0],
-            &batch.targets[0..2],
-            &mut buf,
-            #[cfg(windows)]
-            None,
-            &mut raw_scratch,
-            &mut dec_scratch,
-        )
-        .unwrap();
-        let (raw_ptr, raw_cap) = (raw_scratch.as_ptr(), raw_scratch.capacity());
-        let (dec_ptr, dec_cap) = (dec_scratch.as_ptr(), dec_scratch.capacity());
-        assert!(raw_cap >= 2 * HD && dec_cap >= 2 * HD);
-
-        // Span 1 (2 rows) and Span 2 (1 row) must reuse exact scratch allocations.
-        for s_idx in [1usize, 2] {
-            let sp = &batch.spans[s_idx];
-            run_span(
-                &shared,
-                &batch,
-                sp,
-                &batch.targets[sp.targets_lo..sp.targets_hi],
-                &mut buf,
-                #[cfg(windows)]
-                None,
-                &mut raw_scratch,
-                &mut dec_scratch,
-            )
-            .unwrap();
-            assert_eq!(
-                (raw_scratch.as_ptr(), raw_scratch.capacity()),
-                (raw_ptr, raw_cap),
-                "raw_scratch reallocated on span {s_idx}"
-            );
-            assert_eq!(
-                (dec_scratch.as_ptr(), dec_scratch.capacity()),
-                (dec_ptr, dec_cap),
-                "dec_scratch reallocated on span {s_idx}"
-            );
-        }
-
-        // Verify disjoint outputs wrote every target's raw & decoded values accurately.
-        let mut st = lock(&batch.state);
-        // SAFETY: no concurrent workers ran in this direct unit test.
-        let got_out = unsafe { st.output.take_vec() };
-        let got_raw = unsafe { st.miss_raw.take_vec() };
-        for (idx, &row_id) in batch.miss_ids.iter().enumerate() {
-            let want_raw = &codes[row_id as usize * HD..(row_id as usize + 1) * HD];
-            assert_eq!(&got_raw[idx * HD..(idx + 1) * HD], want_raw);
-            let mut want_dec = vec![0f32; HD];
-            decode_f8_rows(want_raw, &mut want_dec).unwrap();
-            assert_eq!(
-                got_out[idx * HD..(idx + 1) * HD]
-                    .iter()
-                    .copied()
-                    .map(f32::to_bits)
-                    .collect::<Vec<_>>(),
-                want_dec
-                    .iter()
-                    .copied()
-                    .map(f32::to_bits)
-                    .collect::<Vec<_>>()
-            );
-        }
-    }
-
-    #[test]
-    fn multi_span_nan_error_cancels_and_becomes_ready_without_caching() {
-        let (tmp, mut codes, cfg, _, _) = test_fixture(303, 4, 32);
-        let bad_row = cfg.head_offsets[5] as usize;
-        codes[bad_row * HD + 3] = 0xFF;
-        let path = tmp.write("table-nan.gguf", &codes);
-        let n_rows: u64 = cfg.head_vocab_sizes.iter().sum();
-        let loc = Located {
-            shard: 0,
-            data_offset: 0,
-            info: GgufTensorInfo {
-                name: ENGRAM_TABLE.into(),
-                n_dims: 2,
-                dims: vec![HD as u64, n_rows],
-                tensor_type: GgufTensorType::MXFP8,
-                offset: 0,
-            },
-        };
-        let shards = Arc::new(ShardSet::open(&[path.as_path()]).unwrap());
-        let table = F8Table::open_with_options(shards, 0, &loc, &cfg, 4, 32).unwrap();
-        let ids: Vec<u32> = cfg.head_offsets.iter().map(|&o| o as u32).collect();
-        let h = table.prefetch_rows(&ids).unwrap();
-        wait_ready(&h);
-        assert!(h.is_ready());
-        let err = h.wait().unwrap_err();
-        assert!(err.reason.contains(&format!("row {bad_row}")));
-        assert_eq!(table.cache_len(), 0);
-    }
-
-    #[test]
-    fn engram_rows_cache_enabled_reflects_cache_capacity() {
-        let (_tmp0, codes0, cfg0, table_disabled, _) = test_fixture(401, 2, 0);
-        assert!(!table_disabled.cache_enabled());
-        assert_eq!(table_disabled.cache_capacity(), 0);
-
-        let (_tmp1, _, _, table_enabled, _) = test_fixture(402, 2, 16);
-        assert!(table_enabled.cache_enabled());
-        assert_eq!(table_enabled.cache_capacity(), 16);
-
-        let resident = ResidentF8Table::new(codes0, &cfg0).unwrap();
-        assert!(!resident.cache_enabled());
-    }
-
-    #[test]
-    fn prefetch_offloads_lru_hit_decoding_mixed_and_cancellation() {
-        let (_tmp, codes, cfg, table, shards) = test_fixture(505, 4, 256);
-        let resident = ResidentF8Table::new(codes, &cfg).unwrap();
-        // Build 96 unique row IDs spanning 3 worker hit-decode chunks (HIT_CHUNK_ROWS = 32),
-        // all inside layer 0's columns so we can cross-check directly against `EngramRows::rows`.
-        let mut l0_ids: Vec<u32> = Vec::with_capacity(96);
-        for step in 0..24u32 {
-            for &off in &cfg.head_offsets[..4] {
-                l0_ids.push(off as u32 + step);
-            }
-        }
-        assert_eq!(l0_ids.len(), 96);
-
-        // Warm all 96 rows via synchronous read_rows.
-        let sync_want = table.rows(0, &l0_ids).unwrap();
-        let res_want = resident.rows(0, &l0_ids).unwrap();
-        let to_bits = |v: &[f32]| -> Vec<u32> { v.iter().copied().map(f32::to_bits).collect() };
-        assert_eq!(to_bits(&sync_want), to_bits(&res_want));
-        assert_eq!(table.cache_stats(), (0, 96));
-        assert_eq!(table.cache_len(), 96);
-
-        // 1. 100% cache hit prefetch (>= 64 rows -> offloaded across 3 hit chunks, 0 disk bytes).
-        let bytes_before = table.read_stats().0;
-        let h_hits = table.prefetch(0, &l0_ids).unwrap().unwrap();
-        assert_eq!(h_hits.batch.hit_chunks.len(), 3);
-        assert!(h_hits.batch.spans.is_empty());
-        let got_hits = table.take_prefetched(h_hits).unwrap();
-        assert_eq!(to_bits(&got_hits), to_bits(&sync_want));
-        assert_eq!(table.read_stats().0, bytes_before);
-        assert_eq!(table.cache_stats(), (96, 96));
-
-        // 2. Mixed hits + misses (64 cached hits + 32 new misses + repeated rows in unsorted order).
-        let mut mixed_ids: Vec<u32> = Vec::with_capacity(112);
-        // 64 cached rows (steps 0..16, all 4 cols)
-        for step in (0..16u32).rev() {
-            for &off in &cfg.head_offsets[..4] {
-                mixed_ids.push(off as u32 + step);
-            }
-        }
-        // 32 uncached miss rows (steps 24..32, all 4 cols)
-        for step in 24..32u32 {
-            for &off in &cfg.head_offsets[..4] {
-                mixed_ids.push(off as u32 + step);
-            }
-        }
-        // 16 duplicate rows (both hits and misses) to exercise scatter from uniq_dec.
-        mixed_ids.extend_from_slice(&l0_ids[..8]);
-        mixed_ids.extend_from_within(64..72);
-
-        let h_mixed = table.prefetch(0, &mixed_ids).unwrap().unwrap();
-        assert_eq!(h_mixed.batch.hit_chunks.len(), 2);
-        assert!(!h_mixed.batch.spans.is_empty());
-        let got_mixed = table.take_prefetched(h_mixed).unwrap();
-        let want_mixed = table.rows(0, &mixed_ids).unwrap();
-        assert_eq!(to_bits(&got_mixed), to_bits(&want_mixed));
-        assert_eq!(
-            to_bits(&got_mixed),
-            to_bits(&resident.rows(0, &mixed_ids).unwrap())
-        );
-        // Before `want_mixed`: 96 + 64 = 160 hits, 96 + 32 = 128 misses; `want_mixed` added 96 unique hits.
-        assert_eq!(table.cache_stats(), (256, 128));
-        assert_eq!(table.cache_len(), 128);
-
-        // 3. Clean cancellation on 100%-hit and delayed mixed batches: drop without wait()
-        // must not block, corrupt cache, or fail subsequent reads.
-        let h_cancel_hit = table.prefetch(0, &l0_ids).unwrap().unwrap();
-        let t0 = Instant::now();
-        drop(h_cancel_hit);
-        assert!(t0.elapsed() < Duration::from_millis(50));
-
-        let mut cancel_mixed: Vec<u32> = l0_ids[..64].to_vec();
-        for step in 32..40u32 {
-            for &off in &cfg.head_offsets[..4] {
-                cancel_mixed.push(off as u32 + step);
-            }
-        }
-        shards.delay_ms.store(15, Ordering::Relaxed);
-        let h_cancel_mix = table.prefetch(0, &cancel_mixed).unwrap().unwrap();
-        let t1 = Instant::now();
-        drop(h_cancel_mix);
-        assert!(t1.elapsed() < Duration::from_millis(50));
-        shards.delay_ms.store(0, Ordering::Relaxed);
-
-        let verify_after = table.prefetch(0, &cancel_mixed).unwrap().unwrap();
-        let got_after = table.take_prefetched(verify_after).unwrap();
-        assert_eq!(
-            to_bits(&got_after),
-            to_bits(&resident.rows(0, &cancel_mixed).unwrap())
-        );
-    }
 }

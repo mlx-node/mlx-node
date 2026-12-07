@@ -39,7 +39,7 @@ impl Weight for MxArray {
 }
 
 /// `F.linear(x.float(), W).to(x.dtype)`.
-pub(crate) fn linear(x: &MxArray, w: &impl Weight) -> Result<MxArray> {
+pub fn linear(x: &MxArray, w: &impl Weight) -> Result<MxArray> {
     w.mm_t(&x.astype(DType::Float32)?)?.astype(x.dtype()?)
 }
 

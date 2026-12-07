@@ -12,7 +12,11 @@ pub mod attention;
 #[cfg(test)]
 mod attention_vjp_test;
 pub mod block;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod cold_tier;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod cold_tier;
 pub mod hybrid_kv_coordinator;
 pub mod hybrid_layer_cache;
 pub mod kv_cache;

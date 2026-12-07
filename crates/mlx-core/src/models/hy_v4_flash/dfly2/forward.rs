@@ -111,6 +111,22 @@ pub struct Dfly2LaneProposal {
     pub(crate) device_draft_sparse: Option<crate::engine::backend::DeviceSparseRows>,
 }
 
+impl Dfly2LaneProposal {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn draft_sparse_dists_for_test(&self) -> &[crate::sampling::SparseDistribution] {
+        &self.draft_sparse_dists
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn device_draft_sparse_for_test(
+        &self,
+    ) -> Option<&crate::engine::backend::DeviceSparseRows> {
+        self.device_draft_sparse.as_ref()
+    }
+}
+
 /// Loaded DFly2-B6 draft model ready for single- or multi-lane proposals.
 pub struct Dfly2DraftModel {
     weights: Dfly2Weights,
@@ -340,7 +356,7 @@ fn affine4_routed_fallback(
         .sum(Some(&[1]), Some(false))
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 fn bf16_routed_fallback(
     z: &MxArray,
     ids: &MxArray,
@@ -375,17 +391,27 @@ fn bf16_routed_fallback(
         .sum(Some(&[1]), Some(false))
 }
 
-/// Internal per-slot debug outputs (used by tests to verify BF16 vs Mixed Quant
-/// and exact FP32 reference parity).
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct Dfly2ForwardTrace {
-    /// Post-`model.norm` backbone hidden states `[N, B, D]` f32.
-    pub backbone_hidden: MxArray,
-    /// Per-slot corrected hidden states `[N, D]` f32 for `s = 1..=max_cap`.
-    pub corrected_hidden: Vec<MxArray>,
-    /// Per-slot logits `[N, vocab]` f32 for `s = 1..=max_cap`.
-    pub slot_logits: Vec<MxArray>,
+mod forward_trace_vis {
+    use super::MxArray;
+
+    /// Internal per-slot debug outputs (used by tests to verify BF16 vs Mixed Quant
+    /// and exact FP32 reference parity).
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+    pub struct Dfly2ForwardTrace {
+        /// Post-`model.norm` backbone hidden states `[N, B, D]` f32.
+        pub backbone_hidden: MxArray,
+        /// Per-slot corrected hidden states `[N, D]` f32 for `s = 1..=max_cap`.
+        pub corrected_hidden: Vec<MxArray>,
+        /// Per-slot logits `[N, vocab]` f32 for `s = 1..=max_cap`.
+        pub slot_logits: Vec<MxArray>,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use forward_trace_vis::Dfly2ForwardTrace;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use forward_trace_vis::Dfly2ForwardTrace;
 
 impl Dfly2DraftModel {
     /// Builds a `Dfly2DraftModel` from loaded `weights` and an optional target
@@ -463,8 +489,9 @@ impl Dfly2DraftModel {
     }
 
     /// Test helper returning both proposals and per-slot hidden states & logits.
-    #[cfg(test)]
-    pub(crate) fn propose_batch_traced(
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn propose_batch_traced(
         &self,
         token_embd: &Dense,
         target_output: &Dense,
@@ -1644,7 +1671,7 @@ impl Dfly2DraftModel {
                     affine4_routed_fallback(&z, &topk_idx, &topk_w, a, cfg.swiglu_limit)?
                 }
             }
-            #[cfg(test)]
+            #[cfg(feature = "test-hooks")]
             Dfly2Experts::Bf16 { gate_up, down } => {
                 if m_i <= 32
                     && let Some(r) = crate::models::hy_v4_flash::ops::try_bf16_routed_decode(

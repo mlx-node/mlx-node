@@ -479,10 +479,11 @@ const SAMPLED_ROWS_MAX_CANDIDATES: usize = 64;
 const SAMPLED_ROWS_MAX_VOCAB: i64 = 1 << 24;
 const SAMPLED_ROWS_RECORD: usize = 4;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// Cycles on this thread whose target rows the device kernels decided.
-    pub(crate) static TEST_SAMPLED_ROWS: std::cell::Cell<usize> =
+    #[doc(hidden)]
+    pub static TEST_SAMPLED_ROWS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
     /// Batched multi-lane `mlx_dflash2_sampled_rows_batched` dispatches on this thread.
     pub(crate) static TEST_SAMPLED_ROWS_BATCHED_DISPATCHES: std::cell::Cell<usize> =
@@ -493,7 +494,18 @@ thread_local! {
 /// penalty, `top_k` in `0..=SAMPLED_ROWS_MAX_TOP_K` (`0` disables top-k and
 /// runs the full-vocabulary kernels), mlx-node's filter order, a GPU that
 /// launches the kernels.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn sampled_rows_take(p: &ChatParams) -> bool {
+    sampled_rows_take_inner(p)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn sampled_rows_take(p: &ChatParams) -> bool {
+    sampled_rows_take_inner(p)
+}
+
+fn sampled_rows_take_inner(p: &ChatParams) -> bool {
     let config = p.sampling_config.unwrap_or_default();
     !sampling::is_greedy_temperature(config.temperature.unwrap_or(1.0))
         && p.repetition_penalty == 1.0
@@ -671,7 +683,7 @@ pub(crate) fn submit_sampled_rows(
         ));
     }
     let records = MxArray::from_handle(output, "dflash2_sampled_rows")?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     TEST_SAMPLED_ROWS.with(|c| c.set(c.get() + 1));
     Ok(Some(SampledRows { records, coins }))
 }
@@ -833,7 +845,7 @@ pub(crate) fn submit_sampled_rows_batched(
         out.push(SampledRows { records, coins });
         offset = end;
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     {
         TEST_SAMPLED_ROWS.with(|c| c.set(c.get() + proposals.len()));
         TEST_SAMPLED_ROWS_BATCHED_DISPATCHES.with(|c| c.set(c.get() + 1));

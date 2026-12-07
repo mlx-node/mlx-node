@@ -39,7 +39,7 @@ use crate::stream::{Stream, WiredLimitContext};
 /// [`crate::engine::adaptive_depth::MAX_DEPTH`]
 /// (`AdaptiveDepthPolicy::maybe_explore_transition`), so the reservation
 /// must cover that ladder too.
-pub(crate) fn turn_lookahead_rows(
+pub fn turn_lookahead_rows(
     plan: crate::engine::plan::SpeculativePlan,
     params: &ChatParams,
 ) -> usize {

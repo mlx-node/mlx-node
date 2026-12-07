@@ -36,7 +36,18 @@ pub struct Lineage<'a> {
 }
 
 impl<'a> Lineage<'a> {
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn text(tokens: &'a [u32], salt: u64) -> Self {
+        Self {
+            tokens,
+            extra_keys: &[],
+            salt,
+        }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn text(tokens: &'a [u32], salt: u64) -> Self {
         Self {
             tokens,
             extra_keys: &[],
@@ -85,6 +96,26 @@ pub struct DiskCopy {
     /// stays marked (Splash `StateCache::marks`: a disk state needs its KV
     /// as it is).
     pub chain_owed: bool,
+}
+
+#[cfg(feature = "test-hooks")]
+impl DiskCopy {
+    #[doc(hidden)]
+    pub fn new(
+        key: mlx_paged_attn::ColdCacheKey,
+        bytes: u64,
+        landed: bool,
+        window_begin: u32,
+        chain_owed: bool,
+    ) -> Self {
+        Self {
+            key,
+            bytes,
+            landed,
+            window_begin,
+            chain_owed,
+        }
+    }
 }
 
 /// One state on one block: a RAM copy, a disk copy, or both (Splash
@@ -155,7 +186,20 @@ impl<S> Entry<S> {
 
     /// The RAM copy's bytes and its lineage's token and chain vectors: a
     /// state on disk only holds its lineage alone.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn state_bytes(&self) -> u64 {
+        self.state_bytes_inner()
+    }
+
+    /// The RAM copy's bytes and its lineage's token and chain vectors: a
+    /// state on disk only holds its lineage alone.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn state_bytes(&self) -> u64 {
+        self.state_bytes_inner()
+    }
+
+    fn state_bytes_inner(&self) -> u64 {
         let ram = if self.ram.is_some() {
             self.cached_bytes
         } else {
@@ -185,7 +229,19 @@ impl<S> Entry<S> {
     }
 
     /// The bytes its RAM copy holds once it has one, its lineage's too.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn resident_bytes(&self) -> u64 {
+        self.resident_bytes_inner()
+    }
+
+    /// The bytes its RAM copy holds once it has one, its lineage's too.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn resident_bytes(&self) -> u64 {
+        self.resident_bytes_inner()
+    }
+
+    fn resident_bytes_inner(&self) -> u64 {
         self.cached_bytes.saturating_add(self.lineage_bytes)
     }
 
@@ -466,7 +522,33 @@ impl<S: StateBytes> HybridStateStore<S> {
     /// Publishes a state whose only copy is `disk`, `cached_bytes` long,
     /// at the end of `lineage` (Splash `StateCache::publishStateToDisk`: a
     /// block's state is published once, so no state may sit there).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn insert_disk(
+        &mut self,
+        lineage: Lineage<'_>,
+        cached_bytes: u64,
+        class: StateClass,
+        disk: DiskCopy,
+    ) -> Result<EntryId> {
+        self.insert_disk_inner(lineage, cached_bytes, class, disk)
+    }
+
+    /// Publishes a state whose only copy is `disk`, `cached_bytes` long,
+    /// at the end of `lineage` (Splash `StateCache::publishStateToDisk`: a
+    /// block's state is published once, so no state may sit there).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn insert_disk(
+        &mut self,
+        lineage: Lineage<'_>,
+        cached_bytes: u64,
+        class: StateClass,
+        disk: DiskCopy,
+    ) -> Result<EntryId> {
+        self.insert_disk_inner(lineage, cached_bytes, class, disk)
+    }
+
+    fn insert_disk_inner(
         &mut self,
         lineage: Lineage<'_>,
         cached_bytes: u64,
@@ -614,7 +696,21 @@ impl<S: StateBytes> HybridStateStore<S> {
     /// Splash `Cache::superseded`: the ordinary states past `id`'s block
     /// all go on through one next block, so its conversation went on from
     /// it.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn superseded(&self, id: EntryId) -> bool {
+        self.superseded_inner(id)
+    }
+
+    /// Splash `Cache::superseded`: the ordinary states past `id`'s block
+    /// all go on through one next block, so its conversation went on from
+    /// it.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn superseded(&self, id: EntryId) -> bool {
+        self.superseded_inner(id)
+    }
+
+    fn superseded_inner(&self, id: EntryId) -> bool {
         let Some(entry) = self.get(id) else {
             return false;
         };
@@ -798,7 +894,21 @@ impl<S: StateBytes> HybridStateStore<S> {
     /// An unfinished turn resumes from the state at `block`, published or
     /// yet to be; a checkpoint there becomes ordinary (Splash
     /// `StateCache::useState`). Recency is set when the last use ends.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn use_state(&mut self, block: u64) {
+        self.use_state_inner(block);
+    }
+
+    /// An unfinished turn resumes from the state at `block`, published or
+    /// yet to be; a checkpoint there becomes ordinary (Splash
+    /// `StateCache::useState`). Recency is set when the last use ends.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn use_state(&mut self, block: u64) {
+        self.use_state_inner(block);
+    }
+
+    fn use_state_inner(&mut self, block: u64) {
         let uses = self.uses.entry(block).or_insert(0);
         *uses += 1;
         if *uses == 1 {
@@ -814,7 +924,20 @@ impl<S: StateBytes> HybridStateStore<S> {
 
     /// Ends one use of `block`; at the last, its state becomes the newest of
     /// its class (Splash `StateCache::unuse`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn end_use(&mut self, block: u64) {
+        self.end_use_inner(block);
+    }
+
+    /// Ends one use of `block`; at the last, its state becomes the newest of
+    /// its class (Splash `StateCache::unuse`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn end_use(&mut self, block: u64) {
+        self.end_use_inner(block);
+    }
+
+    fn end_use_inner(&mut self, block: u64) {
         let Some(uses) = self.uses.get_mut(&block) else {
             return;
         };
@@ -886,7 +1009,19 @@ impl<S: StateBytes> HybridStateStore<S> {
     }
 
     /// Sets `id`'s disk copy; false when it is gone.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn set_disk(&mut self, id: EntryId, disk: Option<DiskCopy>) -> bool {
+        self.set_disk_inner(id, disk)
+    }
+
+    /// Sets `id`'s disk copy; false when it is gone.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_disk(&mut self, id: EntryId, disk: Option<DiskCopy>) -> bool {
+        self.set_disk_inner(id, disk)
+    }
+
+    fn set_disk_inner(&mut self, id: EntryId, disk: Option<DiskCopy>) -> bool {
         let set = self.get_mut(id).map(|entry| entry.disk = disk).is_some();
         if set {
             self.changed();

@@ -234,17 +234,30 @@ impl LayerCudaCache {
     }
 }
 
-/// Precomputed CUDA metadata and pre-swizzled NVFP4 scale tables held once per `Model`.
-pub(crate) struct CudaForwardCache {
-    inv_freq_swa: MxArray,
-    inv_freq_idx: MxArray,
-    /// Lazily cached GPU BF16 copy of `output_hc_fn.weight` when resident weight is not BF16.
-    output_hc_w: OnceLock<MxArray>,
-    layers: Vec<LayerCudaCache>,
-    /// Holds MLX CUDA Graphs disabled for the lifetime of `Model` on Windows WDDM
-    /// and CC 12.1 Spark hosts unless `MLX_USE_CUDA_GRAPHS` is explicitly set.
-    _graphs_guard: Option<CudaGraphsGuard>,
+mod cache_vis {
+    use std::sync::OnceLock;
+
+    use super::{CudaGraphsGuard, LayerCudaCache};
+    use crate::array::MxArray;
+
+    /// Precomputed CUDA metadata and pre-swizzled NVFP4 scale tables held once per `Model`.
+    pub struct CudaForwardCache {
+        pub(super) inv_freq_swa: MxArray,
+        pub(super) inv_freq_idx: MxArray,
+        /// Lazily cached GPU BF16 copy of `output_hc_fn.weight` when resident weight is not BF16.
+        pub(super) output_hc_w: OnceLock<MxArray>,
+        pub(super) layers: Vec<LayerCudaCache>,
+        /// Holds MLX CUDA Graphs disabled for the lifetime of `Model` on Windows WDDM
+        /// and CC 12.1 Spark hosts unless `MLX_USE_CUDA_GRAPHS` is explicitly set.
+        pub(super) _graphs_guard: Option<CudaGraphsGuard>,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use cache_vis::CudaForwardCache;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use cache_vis::CudaForwardCache;
 
 /// Disables MLX CUDA Graph capture for `hy_v4_flash` on Windows (WDDM graph
 /// build/update/destroy adds +12–52 ms/cycle on a 42-layer Hy4 trunk) and on
@@ -376,7 +389,7 @@ impl CudaForwardCache {
     /// Builds `CudaForwardCache` for `Model::new` when running on CUDA and geometry
     /// satisfies all CUDA kernel contracts. Returns `Ok(None)` off CUDA or for
     /// non-CUDA-direct / toy-geometry models so they fall back cleanly to the eager path.
-    pub(crate) fn build(
+    pub fn build(
         cfg: &HyV4FlashConfig,
         layer_weights: &[LayerWeights],
         expert_sources: &[Option<&ExpertSource>],
@@ -883,7 +896,32 @@ fn cuda_lm_head_f32(h: &MxArray, head: &Dense) -> Result<MxArray> {
 
 /// Grouped SymQ8 projection for MLA `attn_k_b` / `attn_v_b` with optional fused `* sigmoid(gate)`.
 #[allow(clippy::too_many_arguments)]
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn cuda_grouped_q8(
+    x_bf16: &MxArray,
+    w: &Dense,
+    gate: Option<&MxArray>,
+    n_heads: usize,
+    in_dim: usize,
+    out_dim: usize,
+) -> Result<MxArray> {
+    cuda_grouped_q8_inner(x_bf16, w, gate, n_heads, in_dim, out_dim)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn cuda_grouped_q8(
+    x_bf16: &MxArray,
+    w: &Dense,
+    gate: Option<&MxArray>,
+    n_heads: usize,
+    in_dim: usize,
+    out_dim: usize,
+) -> Result<MxArray> {
+    cuda_grouped_q8_inner(x_bf16, w, gate, n_heads, in_dim, out_dim)
+}
+
+fn cuda_grouped_q8_inner(
     x_bf16: &MxArray,
     w: &Dense,
     gate: Option<&MxArray>,

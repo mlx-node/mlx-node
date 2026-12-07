@@ -34,13 +34,13 @@ pub(crate) struct HostPages {
 /// What macOS can hand out without swapping (Splash `HostMemory`):
 /// `available` for memory a request needs, `spare` for memory none needs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct HostMemory {
+pub struct HostMemory {
     pub available: u64,
     pub spare: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Pressure {
+pub enum Pressure {
     Normal,
     Warning,
     Critical,
@@ -127,7 +127,7 @@ pub(crate) fn available_reserve_bytes(physical: u64) -> u64 {
 
 /// Splash `EngineMemoryPolicy::hostSpareReserveBytes`: what elective work
 /// leaves other applications, 7% of the Mac's memory from 2 to 7 GiB.
-pub(crate) fn spare_reserve_bytes(physical: u64) -> u64 {
+pub fn spare_reserve_bytes(physical: u64) -> u64 {
     (physical / 100 * 7).clamp(2 * GIB, 7 * GIB)
 }
 

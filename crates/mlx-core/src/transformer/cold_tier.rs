@@ -53,14 +53,14 @@ use super::paged_kv_cache_adapter::{PagedTurnPlanReason, SeqId};
 /// after its plane.
 pub(crate) type PageLayerBytes = (Vec<u8>, Vec<u8>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static SYNC_RESTORE_BLOCKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Test-only: block restores the synchronous walk tried on this thread.
-#[cfg(test)]
-pub(crate) fn sync_restore_blocks() -> u64 {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn sync_restore_blocks() -> u64 {
     SYNC_RESTORE_BLOCKS.with(std::cell::Cell::get)
 }
 
@@ -109,7 +109,7 @@ impl ColdTierContext {
     }
 
     /// Only a state object backs a cold prefix.
-    pub(crate) fn state_only(&self) -> bool {
+    pub fn state_only(&self) -> bool {
         matches!(self.backing, ColdContextBacking::StateOnly)
     }
 }
@@ -580,7 +580,7 @@ impl ColdTierWalk<'_> {
                 cache_salt,
                 block_index: idx,
             };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             SYNC_RESTORE_BLOCKS.with(|count| count.set(count.get() + 1));
             match self.cold.manager.restore_block(
                 self.pool,

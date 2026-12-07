@@ -251,7 +251,18 @@ impl GgufTensorType {
     /// Deliberately exhaustive for the same reason as `block_size()`: a K-quant
     /// added here but forgotten in `load_gguf_tensors` would be handed to the
     /// affine or the dense reader and decode to garbage.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn k_quant_format(&self) -> Option<KQuantFormat> {
+        self.k_quant_format_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn k_quant_format(&self) -> Option<KQuantFormat> {
+        self.k_quant_format_inner()
+    }
+
+    fn k_quant_format_inner(&self) -> Option<KQuantFormat> {
         match self {
             Self::Q2K => Some(KQuantFormat::Q2K),
             Self::Q4K => Some(KQuantFormat::Q4K),

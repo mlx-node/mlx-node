@@ -1582,7 +1582,14 @@ fn configured_scheduler_capacity(physical_capacity: usize) -> usize {
     .min(physical_capacity.max(1))
 }
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn scheduler_max_num_seqs_for(physical_capacity: usize) -> usize {
+    configured_scheduler_capacity(physical_capacity)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn scheduler_max_num_seqs_for(physical_capacity: usize) -> usize {
     configured_scheduler_capacity(physical_capacity)
 }
 
@@ -2147,6 +2154,14 @@ pub struct ScheduledTurn<P> {
     /// When this streaming lane first paused on downstream backpressure;
     /// cleared once the mailbox drains below its low-water mark.
     pub(crate) stream_stalled_since: Option<Instant>,
+}
+
+impl<P> ScheduledTurn<P> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn prefix_for_test(&self) -> &P {
+        &self.prefix
+    }
 }
 
 /// A scheduled request's clocks: what held it before its first tokens
@@ -5211,8 +5226,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         self.enabled = false;
     }
 
-    #[cfg(test)]
-    pub(crate) fn scheduler_stats(&self) -> &crate::engine::scheduler::SchedulerStats {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn scheduler_stats(&self) -> &crate::engine::scheduler::SchedulerStats {
         self.scheduler.stats()
     }
 

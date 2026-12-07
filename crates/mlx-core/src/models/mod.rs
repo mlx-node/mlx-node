@@ -19,7 +19,11 @@ pub mod int8_gemm;
 pub mod jina_reranker;
 pub mod k2_horizon;
 pub mod lfm2;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod moe_common;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod moe_common;
 pub mod mtp_drafter;
 pub mod muse_glimmer;
 pub mod nemotron_h;

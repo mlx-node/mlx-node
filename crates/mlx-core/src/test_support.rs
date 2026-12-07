@@ -354,7 +354,7 @@ pub(crate) fn sorted_gather_mm_untrustworthy() -> bool {
 /// nothing exercised. Scraping the log for the `skipping` line cannot do that
 /// job: libtest writes `test <name> ... ` and flushes BEFORE running the body,
 /// so under `--nocapture` the skip line lands mid-line and never at column 0.
-pub(crate) fn metal_device_absent(msg: &str) -> bool {
+pub fn metal_device_absent(msg: &str) -> bool {
     metal_device_absent_when(metal_required(), msg)
 }
 

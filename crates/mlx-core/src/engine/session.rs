@@ -269,8 +269,21 @@ pub(crate) fn session_continue_tool_with_prerendered<B: ChatBackend>(
 /// every guard (nothing to clear on a guard exit); the epilogue clears
 /// it on BOTH the success and error path — a stale flag would spuriously
 /// cancel the next turn.
+#[cfg(not(feature = "test-hooks"))]
 #[allow(dead_code)]
 pub(crate) fn session_start_stream<B: ChatBackend>(
+    backend: &mut B,
+    messages: Vec<ChatMessage>,
+    config: ChatConfig,
+    sink: &dyn ChunkSink,
+    cancelled: &Arc<AtomicBool>,
+) {
+    session_start_stream_with_prerendered(backend, messages, config, sink, cancelled, None);
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn session_start_stream<B: ChatBackend>(
     backend: &mut B,
     messages: Vec<ChatMessage>,
     config: ChatConfig,

@@ -132,7 +132,18 @@ impl Embedding {
     /// Construct only the embedding metadata plus a tiny placeholder. Loaders
     /// that immediately install mmap-backed dense or packed weights avoid
     /// building a checkpoint-sized random initialization graph first.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn new_uninitialized(num_embeddings: u32, embedding_dim: u32) -> Result<Self> {
+        Self::new_uninitialized_inner(num_embeddings, embedding_dim)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn new_uninitialized(num_embeddings: u32, embedding_dim: u32) -> Result<Self> {
+        Self::new_uninitialized_inner(num_embeddings, embedding_dim)
+    }
+
+    fn new_uninitialized_inner(num_embeddings: u32, embedding_dim: u32) -> Result<Self> {
         Ok(Self {
             weight: MxArray::zeros(&[1, 1], None)?,
             num_embeddings,
@@ -599,7 +610,18 @@ impl Embedding {
 
     /// Install a zero-copy read-only mmap GGUF Q8_0 embedding table (`34 B` per
     /// 32-element block, 2-byte aligned at `byte_offset`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn load_gguf_q8_0_mmap(&mut self, buf: &MxArray, byte_offset: u64) -> Result<()> {
+        self.load_gguf_q8_0_mmap_inner(buf, byte_offset)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn load_gguf_q8_0_mmap(&mut self, buf: &MxArray, byte_offset: u64) -> Result<()> {
+        self.load_gguf_q8_0_mmap_inner(buf, byte_offset)
+    }
+
+    fn load_gguf_q8_0_mmap_inner(&mut self, buf: &MxArray, byte_offset: u64) -> Result<()> {
         if self.num_embeddings == 0
             || self.embedding_dim == 0
             || !self.embedding_dim.is_multiple_of(32)

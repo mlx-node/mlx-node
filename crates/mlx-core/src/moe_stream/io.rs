@@ -109,11 +109,12 @@ struct Shard {
 /// The shards one model reads, indexed as given to [`ShardSet::open`].
 pub struct ShardSet {
     shards: Vec<Shard>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     fault: Mutex<Option<(usize, u64)>>,
     /// Test hook: every read sleeps this many ms first.
-    #[cfg(test)]
-    pub(crate) delay_ms: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub delay_ms: std::sync::atomic::AtomicU64,
 }
 
 impl ShardSet {
@@ -134,9 +135,9 @@ impl ShardSet {
         }
         Ok(Self {
             shards,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             fault: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             delay_ms: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -172,9 +173,9 @@ impl ShardSet {
         }
         Ok(Self {
             shards,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             fault: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             delay_ms: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -282,7 +283,7 @@ impl ShardSet {
         const SECTOR: u64 = 4096;
 
         self.check(&e)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.delay_ms.load(std::sync::atomic::Ordering::Relaxed) > 0
             || lock(&self.fault).is_some()
         {
@@ -358,11 +359,11 @@ impl ShardSet {
         offset: u64,
         need: usize,
     ) -> std::io::Result<()> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         std::thread::sleep(std::time::Duration::from_millis(
             self.delay_ms.load(std::sync::atomic::Ordering::Relaxed),
         ));
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some((s, at)) = *lock(&self.fault)
             && s == shard
             && (offset..offset + buf.len() as u64).contains(&at)

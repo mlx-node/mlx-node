@@ -5,9 +5,9 @@ use std::sync::{Arc, OnceLock};
 
 pub(crate) mod allocate;
 #[allow(clippy::module_inception)]
-pub(crate) mod governor;
-pub(crate) mod host;
-pub(crate) mod ledger;
+pub mod governor;
+pub mod host;
+pub mod ledger;
 pub(crate) mod metrics;
 pub(crate) mod monitor;
 mod oom;

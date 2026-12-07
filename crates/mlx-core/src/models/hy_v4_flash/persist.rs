@@ -9,7 +9,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 use std::time::Instant;
 
 use mlx_paged_attn::{
@@ -35,7 +35,7 @@ use super::prefix_state::{
     resumes, turn_keys,
 };
 use crate::array::MxArray;
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 use crate::disk_tier::binary_codec::draft_segment_key;
 use crate::disk_tier::prefix_disk::{
     DecodeOutcome, DiskRead, FlushPolicy, PrefixCodec, PrefixDisk,
@@ -46,7 +46,7 @@ use crate::disk_tier::{DiskTier, DiskTierOptions, PersistentIdentity, TierHandle
 use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
 
 pub use crate::disk_tier::prefix_disk::{Blocks, PoolBlocks};
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 pub use crate::disk_tier::prefix_disk::{MINIMUM_ROWS, QUEUE_BYTES};
 
 /// Blocks a flat copy reads from the GPU, or a flat restore from disk, at
@@ -145,7 +145,7 @@ pub fn chain(
 /// The key of MTP segment `k` (draft rows `[32k, 32k + 32)`): the
 /// `HybridDraft` chain of the blocks below `32(k + 1)`, then one link over
 /// the token after it, which the segment's last row was computed with.
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 pub fn segment_key(
     fingerprint: ColdCacheFingerprint,
     draft_chain: &[ColdCacheKey],
@@ -300,7 +300,7 @@ fn pooled_rows(groups: usize, index_rows: usize) -> usize {
 // Hy4 PrefixCodec and Disk wrapper over shared PrefixDisk.
 // ---------------------------------------------------------------------------
 
-pub(crate) struct Hy4Codec {
+pub struct Hy4Codec {
     shape: StateShape,
     page: PageGeometry,
     layout: ColdCacheLayout,
@@ -440,7 +440,7 @@ pub enum Read {
     Failed,
 }
 
-pub(crate) struct Disk(PrefixDisk<Hy4Codec>, Arc<AtomicUsize>, Arc<AtomicU64>);
+pub struct Disk(PrefixDisk<Hy4Codec>, Arc<AtomicUsize>, Arc<AtomicU64>);
 
 impl Deref for Disk {
     type Target = PrefixDisk<Hy4Codec>;
@@ -459,7 +459,7 @@ impl DerefMut for Disk {
 impl Disk {
     /// The states of `shape` over `tier`, blocks of the pool `page`
     /// describes, its parker started.
-    pub(crate) fn open(
+    pub fn open(
         tier: Arc<DiskTier>,
         telemetry: Arc<Telemetry>,
         shape: StateShape,
@@ -494,13 +494,13 @@ impl Disk {
 
     /// Current live raw host bytes reserved across all in-flight async SSD
     /// restore tickets.
-    pub(crate) fn inflight_state_bytes_count(&self) -> u64 {
+    pub fn inflight_state_bytes_count(&self) -> u64 {
         self.2.load(Ordering::Acquire)
     }
 
     /// Exact encoded byte length of one valid `HY4G` MTP draft segment when MTP
     /// is enabled on this disk tier.
-    pub(crate) fn segment_encoded_bytes(&self) -> Option<u64> {
+    pub fn segment_encoded_bytes(&self) -> Option<u64> {
         self.0
             .codec
             .shape
@@ -524,11 +524,7 @@ impl Disk {
     /// one `HY4S` state payload (`payload_bytes`) plus `segment_count` `HY4G`
     /// segment payloads (including one transient sidecar read buffer when
     /// segments are present).
-    pub(crate) fn raw_restore_bytes(
-        &self,
-        payload_bytes: u64,
-        segment_count: usize,
-    ) -> Option<u64> {
+    pub fn raw_restore_bytes(&self, payload_bytes: u64, segment_count: usize) -> Option<u64> {
         if segment_count == 0 {
             return Some(payload_bytes);
         }
@@ -539,8 +535,8 @@ impl Disk {
             .checked_add(self.segment_read_bound())
     }
 
-    #[cfg(test)]
-    pub(crate) fn inflight_state_read_count(&self) -> usize {
+    #[cfg(feature = "test-hooks")]
+    pub fn inflight_state_read_count(&self) -> usize {
         self.1.load(Ordering::Acquire)
     }
 
@@ -609,8 +605,8 @@ impl Disk {
         self.0.start(seq, lineage, keys, hot, salt, BLOCK_ROWS);
     }
 
-    #[cfg(test)]
-    pub(crate) fn published(
+    #[cfg(feature = "test-hooks")]
+    pub fn published(
         &mut self,
         store: &Store,
         seq: SeqId,
@@ -621,7 +617,7 @@ impl Disk {
         self.published_with_head(store, seq, row, draft, replay, false);
     }
 
-    pub(crate) fn published_with_head(
+    pub fn published_with_head(
         &mut self,
         store: &Store,
         seq: SeqId,
@@ -656,12 +652,12 @@ impl Disk {
         self.0.step(store, source)
     }
 
-    pub(crate) fn step_now(&mut self, store: &mut Store, source: &mut dyn Blocks) {
+    pub fn step_now(&mut self, store: &mut Store, source: &mut dyn Blocks) {
         self.0.step_now(store, source);
     }
 
-    #[cfg(test)]
-    pub(crate) fn flush_points(
+    #[cfg(feature = "test-hooks")]
+    pub fn flush_points(
         &mut self,
         store: &mut Store,
         source: &mut dyn Blocks,
@@ -692,8 +688,8 @@ impl Disk {
         self.0.discard(store, id);
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn adopt(&mut self, store: &mut Store) -> u64 {
+    #[cfg(feature = "test-hooks")]
+    pub fn adopt(&mut self, store: &mut Store) -> u64 {
         self.adopt_with_tokenizer(store, None)
     }
 
@@ -770,19 +766,19 @@ impl Disk {
 
     /// Resident RAM bytes a decoded text state at `row` holds (state span plus
     /// all whole MTP draft segments when MTP is enabled).
-    #[cfg(test)]
-    pub(crate) fn state_bytes_at(&self, row: usize) -> u64 {
+    #[cfg(feature = "test-hooks")]
+    pub fn state_bytes_at(&self, row: usize) -> u64 {
         self.state_bytes_for(row, false)
     }
 
     /// Resident RAM bytes a decoded state at `row` holds, accounting for
     /// multimodal checkpoints having 0 MTP draft state/segments even on native
     /// MTP loads.
-    pub(crate) fn state_bytes_for(&self, row: usize, is_media: bool) -> u64 {
+    pub fn state_bytes_for(&self, row: usize, is_media: bool) -> u64 {
         self.0.codec.shape.resident_bytes_for(row, is_media)
     }
 
-    pub(crate) fn read_state(
+    pub fn read_state(
         &mut self,
         store: &mut Store,
         key: ColdCacheKey,
@@ -1029,7 +1025,7 @@ pub struct FlatTier {
 
 impl FlatTier {
     /// The flat states over `disk`, a persistent tier's states taken back.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(feature = "test-hooks")]
     pub fn new(disk: Disk, kpool: usize) -> Self {
         Self::new_with_tokenizer(disk, kpool, None)
     }
@@ -1366,8 +1362,8 @@ impl FlatTier {
             .dispose(self.states.store_mut(), &mut FlatBlocks::new(seq, page));
     }
 
-    #[cfg(test)]
-    pub(crate) fn flush_for_test(&mut self, seq: &Lagged, deadline: Instant) -> bool {
+    #[cfg(feature = "test-hooks")]
+    pub fn flush_for_test(&mut self, seq: &Lagged, deadline: Instant) -> bool {
         let page = self.disk.page();
         self.disk.flush_points(
             self.states.store_mut(),

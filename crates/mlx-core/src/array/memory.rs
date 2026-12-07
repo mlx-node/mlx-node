@@ -98,31 +98,31 @@ pub(crate) fn free_released_sources() {
 }
 
 /// Synchronize GPU — block until all pending GPU work completes
-#[cfg_attr(test, track_caller)]
+#[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
 pub fn synchronize() {
     #[cfg(any(test, feature = "test-hooks"))]
     TEST_SYNCHRONIZE_CALLS.with(|c| c.set(c.get() + 1));
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     let watch = super::data::host_waits::begin_always("synchronize");
     unsafe {
         sys::mlx_synchronize();
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     super::data::host_waits::end(watch);
 }
 
 /// Synchronize and clear cache - prevents GPU timeout and memory pressure
 /// This is the recommended function for long-running training loops
 /// Internal Rust-only function - memory management is handled automatically by the trainer
-#[cfg_attr(test, track_caller)]
+#[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
 pub fn synchronize_and_clear_cache() {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     let watch = super::data::host_waits::begin_always("synchronize_and_clear_cache");
     unsafe {
         sys::mlx_synchronize();
         sys::mlx_clear_cache();
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     super::data::host_waits::end(watch);
 }
 
@@ -130,16 +130,16 @@ pub fn synchronize_and_clear_cache() {
 /// allocator. MLX throws a failed GPU command's error (e.g. Metal OOM) once,
 /// at the next synchronize, so callers checking whether prior async GPU work
 /// succeeded must inspect this result.
-#[cfg_attr(test, track_caller)]
+#[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
 pub fn synchronize_checked(context: &str) -> napi::Result<()> {
     #[cfg(any(test, feature = "test-hooks"))]
     TEST_SYNCHRONIZE_CALLS.with(|c| c.set(c.get() + 1));
     #[cfg(any(test, feature = "test-hooks"))]
     super::data::arm_native_failure_at(context);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     let watch = super::data::host_waits::begin_always("synchronize_checked");
     let synchronized = unsafe { sys::mlx_synchronize() };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     super::data::host_waits::end(watch);
     if synchronized {
         Ok(())
@@ -156,14 +156,14 @@ pub fn synchronize_checked(context: &str) -> napi::Result<()> {
 /// failed GPU command's error (e.g. Metal OOM) once, at the next
 /// synchronize, so a caller that drops it runs on what the command wrote
 /// (Splash `NativeRuntime::executionFailed`).
-#[cfg_attr(test, track_caller)]
+#[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
 pub(crate) fn synchronize_and_clear_cache_checked(context: &str) -> napi::Result<()> {
     #[cfg(any(test, feature = "test-hooks"))]
     super::data::arm_native_failure_at(context);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     let watch = super::data::host_waits::begin_always("synchronize_and_clear_cache_checked");
     let synchronized = unsafe { sys::mlx_synchronize() };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     super::data::host_waits::end(watch);
     let detail = if synchronized {
         None

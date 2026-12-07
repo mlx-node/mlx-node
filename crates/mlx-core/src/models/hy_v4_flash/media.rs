@@ -42,7 +42,18 @@ fn bad(msg: impl std::fmt::Display) -> Error {
 }
 
 /// Extract canonical 256-bit little-endian words for each [`ImageCacheDigest`].
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn digest_words(digests: &[ImageCacheDigest]) -> Option<Vec<MediaDigest>> {
+    digest_words_inner(digests)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn digest_words(digests: &[ImageCacheDigest]) -> Option<Vec<MediaDigest>> {
+    digest_words_inner(digests)
+}
+
+fn digest_words_inner(digests: &[ImageCacheDigest]) -> Option<Vec<MediaDigest>> {
     if digests.is_empty() {
         return Some(Vec::new());
     }
@@ -156,6 +167,14 @@ pub struct PlannedImage {
     pub(crate) digest: ImageCacheDigest,
 }
 
+impl PlannedImage {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn digest_for_test(&self) -> ImageCacheDigest {
+        self.digest
+    }
+}
+
 /// Zero-copy, header-only image grid & token-count planning (ZERO SHA-256
 /// hashing, ZERO pixel decoding, ZERO JPEG body copy!). Checks image count,
 /// encoded byte limits (`<= 32 MiB`), strict format allowlist, and pixel caps
@@ -194,7 +213,26 @@ pub fn plan_image_token_counts_header_only<B: AsRef<[u8]>>(
 /// image count (`<= MAX_MEDIA_DIGESTS`) and per-image byte limits
 /// (`<= MAX_IMAGE_BYTES`) directly on borrowed slices before any header probe
 /// (ZERO image body copy, ZERO SHA hashing, ZERO pixel decode, ZERO ViT load).
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn expanded_prompt_token_count_for_slices(
+    tokens: &[u32],
+    images: &[&[u8]],
+    cfg: Option<&Hy4VisionConfig>,
+) -> Result<u32> {
+    expanded_prompt_token_count_for_slices_inner(tokens, images, cfg)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn expanded_prompt_token_count_for_slices(
+    tokens: &[u32],
+    images: &[&[u8]],
+    cfg: Option<&Hy4VisionConfig>,
+) -> Result<u32> {
+    expanded_prompt_token_count_for_slices_inner(tokens, images, cfg)
+}
+
+fn expanded_prompt_token_count_for_slices_inner(
     tokens: &[u32],
     images: &[&[u8]],
     cfg: Option<&Hy4VisionConfig>,
@@ -445,9 +483,9 @@ pub struct Vision {
     cache: HashMap<(ImageCacheDigest, usize, usize), (MxArray, u64)>,
     cache_order: VecDeque<(ImageCacheDigest, usize, usize)>,
     cache_bytes: u64,
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     decode_calls: usize,
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     encoder_forward_calls: usize,
 }
 
@@ -461,9 +499,9 @@ impl Vision {
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
             cache_bytes: 0,
-            #[cfg(test)]
+            #[cfg(feature = "test-hooks")]
             decode_calls: 0,
-            #[cfg(test)]
+            #[cfg(feature = "test-hooks")]
             encoder_forward_calls: 0,
         }
     }
@@ -479,15 +517,16 @@ impl Vision {
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
             cache_bytes: 0,
-            #[cfg(test)]
+            #[cfg(feature = "test-hooks")]
             decode_calls: 0,
-            #[cfg(test)]
+            #[cfg(feature = "test-hooks")]
             encoder_forward_calls: 0,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_encoder_for_test(encoder: Hy4VisionEncoder, fingerprint: [u8; 32]) -> Self {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn from_encoder_for_test(encoder: Hy4VisionEncoder, fingerprint: [u8; 32]) -> Self {
         let config = Some(encoder.config.clone());
         Self {
             spec: None,
@@ -532,13 +571,15 @@ impl Vision {
         self.cache_bytes = 0;
     }
 
-    #[cfg(test)]
-    pub(crate) fn decode_calls(&self) -> usize {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn decode_calls(&self) -> usize {
         self.decode_calls
     }
 
-    #[cfg(test)]
-    pub(crate) fn encoder_forward_calls(&self) -> usize {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn encoder_forward_calls(&self) -> usize {
         self.encoder_forward_calls
     }
 
@@ -603,7 +644,7 @@ impl Vision {
             .config
             .clone()
             .ok_or_else(|| bad("vision config unavailable"))?;
-        #[cfg(test)]
+        #[cfg(feature = "test-hooks")]
         {
             self.decode_calls += 1;
         }
@@ -623,7 +664,7 @@ impl Vision {
                 plan.token_count
             )));
         }
-        #[cfg(test)]
+        #[cfg(feature = "test-hooks")]
         {
             self.encoder_forward_calls += 1;
         }

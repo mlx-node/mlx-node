@@ -22,7 +22,7 @@ const COPY_DEMAND_SECONDS: f64 = 60.0;
 /// Why an allocation is made: decides the host's rule and what `free` may
 /// take. Floor (load) is a host rule only and takes nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClaimClass {
+pub enum ClaimClass {
     Floor,
     InService,
     Start,
@@ -32,14 +32,14 @@ pub(crate) enum ClaimClass {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NeedTiming {
+pub enum NeedTiming {
     CanWait,
     Immediate,
 }
 
 /// `InUse`: may take what unfinished requests use (Splash `ReclaimClass`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReachClass {
+pub enum ReachClass {
     Ordinary,
     InUse,
 }
@@ -54,7 +54,7 @@ pub struct ClaimRank {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ClaimSpec {
+pub struct ClaimSpec {
     pub cls: ClaimClass,
     /// 0: the engine's own, the host.
     pub request_id: u64,
@@ -65,7 +65,7 @@ pub(crate) struct ClaimSpec {
 
 /// From 1, never reused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct ClaimId(u64);
+pub struct ClaimId(u64);
 
 /// What a refused claim lacks. `bytes` and `host_refused` come from the
 /// admission refused inside its scope; `pages` (blocks) is the caller's
@@ -892,7 +892,7 @@ struct Account {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AccountRow {
+pub struct AccountRow {
     pub name: String,
     pub bytes: u64,
 }
@@ -901,7 +901,7 @@ pub(crate) struct AccountRow {
 /// (charged less the others, so the accounts sum to charged), what lands,
 /// and the waiting claims.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct LedgerSnapshot {
+pub struct LedgerSnapshot {
     pub accounts: Vec<AccountRow>,
     pub owed_bytes: u64,
     pub owed_to_claims_bytes: u64,

@@ -569,7 +569,7 @@ pub(crate) fn trace_acceptance_dense(
 
 /// Commit payload policy for committed-history MTP.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum MtpCommitAnchor {
+pub enum MtpCommitAnchor {
     /// Step-A path: commit `[last_committed] ++ accepted_tokens`.
     IncludeAnchor,
     /// Chained path: `last_committed` is the prior cycle's already
@@ -595,7 +595,7 @@ pub(crate) struct MtpCycleOutcome {
 /// Dense verify logits `[1, depth+1, vocab]` plus per-position hiddens
 /// `[1, depth+1, hidden]`. The accept loop derives its argmax / sparse
 /// target from the logits.
-pub(crate) struct MtpVerifyOutput {
+pub struct MtpVerifyOutput {
     pub logits: MxArray,
     pub hiddens: MxArray,
 }

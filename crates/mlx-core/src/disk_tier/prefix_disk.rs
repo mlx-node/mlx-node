@@ -1066,20 +1066,47 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         self.read_waiters.load(Ordering::Acquire) > 0
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "test-hooks")))]
     pub(crate) fn read_waiters(&self) -> u32 {
         self.read_waiters.load(Ordering::Acquire)
     }
 
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn read_waiters(&self) -> u32 {
+        self.read_waiters.load(Ordering::Acquire)
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn manager(&self) -> &Arc<ColdCacheManager> {
         &self.manager
     }
 
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn manager(&self) -> &Arc<ColdCacheManager> {
+        &self.manager
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn fingerprint(&self) -> ColdCacheFingerprint {
         self.fingerprint
     }
 
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn fingerprint(&self) -> ColdCacheFingerprint {
+        self.fingerprint
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn codec(&self) -> &C {
+        &self.codec
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn codec(&self) -> &C {
         &self.codec
     }
 
@@ -1087,7 +1114,14 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         &self.closer.wake
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn lane_layout(&self, row: usize) -> Option<ColdStateLayout> {
+        self.lane.layout(row)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn lane_layout(&self, row: usize) -> Option<ColdStateLayout> {
         self.lane.layout(row)
     }
 

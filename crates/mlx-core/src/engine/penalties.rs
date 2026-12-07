@@ -185,8 +185,8 @@ pub struct ReasoningOutcome {
 
 impl ReasoningOutcome {
     /// An outcome with a count only.
-    #[cfg(test)]
-    pub(crate) fn counted(tokens: u32) -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn counted(tokens: u32) -> Self {
         Self {
             tokens,
             ..Self::default()

@@ -418,7 +418,18 @@ impl Dense {
         })
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn mmap_bf16_raw_slice(&self) -> Result<Option<(&[u8], usize, usize)>> {
+        self.mmap_bf16_raw_slice_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn mmap_bf16_raw_slice(&self) -> Result<Option<(&[u8], usize, usize)>> {
+        self.mmap_bf16_raw_slice_inner()
+    }
+
+    fn mmap_bf16_raw_slice_inner(&self) -> Result<Option<(&[u8], usize, usize)>> {
         let Self::MmapBf16 {
             buf,
             byte_offset,
@@ -974,7 +985,18 @@ fn sym_q8_quantize_bf16_range(
 
 /// Quantizes raw little-endian BF16 `[rows, k]` bytes directly into
 /// `Dense::SymQ8` without materializing an f32 GPU array. Model thread only.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn quantize_sym_q8_from_bf16_raw(raw: &[u8], rows: usize, k: usize) -> Result<Dense> {
+    quantize_sym_q8_from_bf16_raw_inner(raw, rows, k)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn quantize_sym_q8_from_bf16_raw(raw: &[u8], rows: usize, k: usize) -> Result<Dense> {
+    quantize_sym_q8_from_bf16_raw_inner(raw, rows, k)
+}
+
+fn quantize_sym_q8_from_bf16_raw_inner(raw: &[u8], rows: usize, k: usize) -> Result<Dense> {
     if rows == 0 || k == 0 || !k.is_multiple_of(32) {
         return Err(bad(format!(
             "SymQ8 requant shape [{rows}, {k}] requires k > 0 divisible by 32"
@@ -1038,7 +1060,18 @@ pub(crate) fn quantize_sym_q8_from_bf16_raw(raw: &[u8], rows: usize, k: usize) -
 
 /// Quantizes a 2-D `MxArray` `[rows, k]` (`k % 32 == 0`) into `Dense::SymQ8`
 /// in bounded row chunks so peak transient memory stays small. Model thread only.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn quantize_sym_q8_array(a: &MxArray) -> Result<Dense> {
+    quantize_sym_q8_array_inner(a)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn quantize_sym_q8_array(a: &MxArray) -> Result<Dense> {
+    quantize_sym_q8_array_inner(a)
+}
+
+fn quantize_sym_q8_array_inner(a: &MxArray) -> Result<Dense> {
     if a.ndim()? != 2 {
         return Err(bad("SymQ8 array requant requires a 2-D matrix"));
     }
@@ -1256,7 +1289,18 @@ fn affine4_quantize_bf16_range(
 
 /// Quantizes raw little-endian BF16 `[rows, k]` bytes (`k % 64 == 0`) directly
 /// into `Dense::Qmm4` (affine-4 g64, bf16 scales & biases). Model thread only.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn quantize_affine4_from_bf16_raw(raw: &[u8], rows: usize, k: usize) -> Result<Dense> {
+    quantize_affine4_from_bf16_raw_inner(raw, rows, k)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn quantize_affine4_from_bf16_raw(raw: &[u8], rows: usize, k: usize) -> Result<Dense> {
+    quantize_affine4_from_bf16_raw_inner(raw, rows, k)
+}
+
+fn quantize_affine4_from_bf16_raw_inner(raw: &[u8], rows: usize, k: usize) -> Result<Dense> {
     if rows == 0 || k == 0 || !k.is_multiple_of(64) {
         return Err(bad(format!(
             "Affine4 requant shape [{rows}, {k}] requires k > 0 divisible by 64"
@@ -1329,7 +1373,18 @@ pub(crate) fn quantize_affine4_from_bf16_raw(raw: &[u8], rows: usize, k: usize) 
 
 /// Quantizes a 2-D `MxArray` `[rows, k]` (`k % 64 == 0`) into `Dense::Qmm4`
 /// (affine-4 g64, bf16 scales & biases) in bounded row chunks. Model thread only.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn quantize_affine4_array(a: &MxArray) -> Result<Dense> {
+    quantize_affine4_array_inner(a)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn quantize_affine4_array(a: &MxArray) -> Result<Dense> {
+    quantize_affine4_array_inner(a)
+}
+
+fn quantize_affine4_array_inner(a: &MxArray) -> Result<Dense> {
     if a.ndim()? != 2 {
         return Err(bad("Affine4 array requant requires a 2-D matrix"));
     }
@@ -2101,7 +2156,18 @@ impl HcWeights {
 /// `(fused, zero_copy_views)` so resident RAM stays 1.00x. Returns `None` if
 /// fewer than 2 parts or any part does not match the others' variant, rank,
 /// width, or dtypes.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn fuse_qmm_rows(parts: &[&Dense]) -> Result<Option<(Dense, Vec<Dense>)>> {
+    fuse_qmm_rows_inner(parts)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn fuse_qmm_rows(parts: &[&Dense]) -> Result<Option<(Dense, Vec<Dense>)>> {
+    fuse_qmm_rows_inner(parts)
+}
+
+fn fuse_qmm_rows_inner(parts: &[&Dense]) -> Result<Option<(Dense, Vec<Dense>)>> {
     if parts.len() < 2 {
         return Ok(None);
     }
@@ -2235,7 +2301,18 @@ pub struct AttnWeights {
 }
 
 impl AttnWeights {
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn fuse(&mut self) -> Result<()> {
+        self.fuse_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn fuse(&mut self) -> Result<()> {
+        self.fuse_inner()
+    }
+
+    fn fuse_inner(&mut self) -> Result<()> {
         if let Some((fused, mut views)) = fuse_qmm_rows(&[&self.q_a, &self.kv_a, &self.gate])? {
             let q_kv_rows = self.q_a.shape_at(0)? + self.kv_a.shape_at(0)?;
             let q_kv = fused.row_range(0, q_kv_rows)?;
@@ -2354,7 +2431,18 @@ pub struct MoeWeights {
 }
 
 impl MoeWeights {
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn fuse(&mut self) -> Result<()> {
+        self.fuse_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn fuse(&mut self) -> Result<()> {
+        self.fuse_inner()
+    }
+
+    fn fuse_inner(&mut self) -> Result<()> {
         if let Some((fused, mut views)) =
             fuse_qmm_rows(&[&self.routed_down, &self.shared_gate, &self.shared_up])?
         {

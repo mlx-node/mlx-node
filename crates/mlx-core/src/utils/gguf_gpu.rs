@@ -449,12 +449,22 @@ fn kernel_id(kind: GpuRepackKind, layout: OutLayout) -> Result<i32> {
     Ok(base + i32::from(tiled))
 }
 
-/// One tensor's destination arrays.
-pub(crate) struct RepackDst {
-    pub weight: MxArray,
-    pub scales: Option<MxArray>,
-    pub biases: Option<MxArray>,
+mod repack_dst_vis {
+    use crate::array::MxArray;
+
+    /// One tensor's destination arrays.
+    pub struct RepackDst {
+        pub weight: MxArray,
+        pub scales: Option<MxArray>,
+        pub biases: Option<MxArray>,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use repack_dst_vis::RepackDst;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use repack_dst_vis::RepackDst;
 
 /// Geometry of a GPU-repacked tensor's destination arrays (without exposing
 /// CPU-writable host pointers).
@@ -598,7 +608,14 @@ impl RepackDst {
     /// Uninitialized arrays with the loader's shapes and dtypes for `t`: the
     /// GGUF shape with the last dimension replaced by the weight / scales /
     /// biases columns (`load_kquant_repack`, `load_quantized_tensor`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn alloc(t: &GgufTensorInfo, layout: OutLayout) -> Result<(RepackDst, DstPtrs)> {
+        Self::alloc_inner(t, layout, false)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn alloc(t: &GgufTensorInfo, layout: OutLayout) -> Result<(RepackDst, DstPtrs)> {
         Self::alloc_inner(t, layout, false)
     }
 

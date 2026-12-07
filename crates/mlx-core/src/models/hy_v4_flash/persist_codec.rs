@@ -369,7 +369,7 @@ fn valid_tail_raw(raw: Option<&RawArray<'_>>, g: &IndexerGeometry, len: usize) -
 }
 
 fn eval_decoded_arrays(arrays: &[&MxArray]) -> Result<()> {
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     if let Some(reason) = test_hooks::eval_fault() {
         return Err(napi::Error::from_reason(reason));
     }
@@ -388,13 +388,13 @@ fn eval_decoded_arrays(arrays: &[&MxArray]) -> Result<()> {
 ///   before any MLX allocation.
 /// - `Err(e)`: transient MLX runtime allocation, cast, or `eval_arrays` failure
 ///   on a structurally valid payload.
-pub(crate) fn try_decode_state_at(
+pub fn try_decode_state_at(
     bytes: &[u8],
     shape: &StateShape,
     expected_row: Option<usize>,
     segments: Vec<Arc<Segment>>,
 ) -> Result<Option<PrefixState>> {
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     test_hooks::record_decode_state_call();
 
     // Phase 1: Pure host payload validation (ZERO MLX calls).
@@ -600,7 +600,7 @@ pub(crate) fn try_decode_state_at(
     }
 
     // Phase 2: MLX allocation, cast, and evaluation (all failures are transient MLX errors).
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     test_hooks::record_decode_state_phase2_call();
     let mut layers = Vec::with_capacity(shape.layers.len());
     for ((l, raw), (open_pos, recent_pos)) in
@@ -743,12 +743,13 @@ pub fn decode_segment(bytes: &[u8], shape: &DraftShape) -> Option<Segment> {
     try_decode_segment(bytes, shape).ok().flatten()
 }
 
-#[cfg(test)]
-pub(crate) use self::test_hooks::{
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use self::test_hooks::{
     TestEvalFaultGuard, test_decode_state_calls, test_decode_state_phase2_calls,
 };
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 mod test_hooks {
     use std::cell::{Cell, RefCell};
 
@@ -772,25 +773,25 @@ mod test_hooks {
 
     /// Number of times `try_decode_state_at` has been entered on the current
     /// thread (used to assert early fallbacks skip decoding/MLX allocation).
-    pub(crate) fn test_decode_state_calls() -> usize {
+    pub fn test_decode_state_calls() -> usize {
         DECODE_STATE_CALLS.with(Cell::get)
     }
 
     /// Number of times `try_decode_state_at` passed Phase 1 host validation and
     /// entered Phase 2 MLX allocation on the current thread.
-    pub(crate) fn test_decode_state_phase2_calls() -> usize {
+    pub fn test_decode_state_phase2_calls() -> usize {
         DECODE_STATE_PHASE2_CALLS.with(Cell::get)
     }
 
     /// Thread-local RAII fault injector forcing `eval_decoded_arrays` inside
     /// `try_decode_state` / `try_decode_segment` to return a transient MLX
     /// evaluation error while armed.
-    pub(crate) struct TestEvalFaultGuard {
+    pub struct TestEvalFaultGuard {
         prev: Option<String>,
     }
 
     impl TestEvalFaultGuard {
-        pub(crate) fn arm(reason: impl Into<String>) -> Self {
+        pub fn arm(reason: impl Into<String>) -> Self {
             let prev = EVAL_FAULT.with(|slot| slot.borrow_mut().replace(reason.into()));
             Self { prev }
         }

@@ -471,13 +471,23 @@ fn temporary_fingerprint() -> ColdCacheFingerprint {
     ColdCacheFingerprint::from_components([b"mlx-node-temp-tier".as_slice(), random.as_bytes()])
 }
 
-/// A persistent tier's identity, built only when `persistPagedCache` asks
-/// for one.
-pub(crate) struct PersistentIdentity {
-    pub namespace: String,
-    pub state: ColdCacheFingerprint,
-    pub kv: ColdCacheFingerprint,
+mod persistent_id {
+    use mlx_paged_attn::ColdCacheFingerprint;
+
+    /// A persistent tier's identity, built only when `persistPagedCache` asks
+    /// for one.
+    pub struct PersistentIdentity {
+        pub namespace: String,
+        pub state: ColdCacheFingerprint,
+        pub kv: ColdCacheFingerprint,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use persistent_id::PersistentIdentity;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use persistent_id::PersistentIdentity;
 
 enum TierHold {
     Temp { dir: PathBuf, _lock: File },
@@ -1613,7 +1623,18 @@ fn open_persistent_dir_with_wait(root: &Path, namespace: &str, wait: Duration) -
 /// Splash `openDiskTier`: the tier of a load whose state is `state_bytes`,
 /// or `None` (logged) when it stays off. `identity` runs only when the
 /// options read one ([`DiskTierOptions::reads_identity`]).
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn open_disk_tier(
+    options: &DiskTierOptions,
+    identity: impl FnOnce() -> Option<PersistentIdentity>,
+    state_bytes: u64,
+) -> Option<Arc<DiskTier>> {
+    open_disk_tier_with_queue_depth(options, identity, state_bytes, None)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn open_disk_tier(
     options: &DiskTierOptions,
     identity: impl FnOnce() -> Option<PersistentIdentity>,
     state_bytes: u64,
@@ -1839,7 +1860,11 @@ fn open_persistent(
     }))
 }
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod binary_codec;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod binary_codec;
 pub(crate) mod plan;
 pub mod prefix_disk;
 pub(crate) mod sliding_cold;

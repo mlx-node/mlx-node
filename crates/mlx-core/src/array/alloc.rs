@@ -8,12 +8,33 @@ use mlx_sys as sys;
 use napi::bindgen_prelude::*;
 use std::ffi::CString;
 
-/// A raw pointer that may cross threads. Whoever creates one guarantees the
-/// pointee outlives every use and that no two users write the same bytes.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SendPtr<T>(pub *mut T);
-unsafe impl<T> Send for SendPtr<T> {}
-unsafe impl<T> Sync for SendPtr<T> {}
+mod raw_ptrs {
+    use super::OutLayout;
+
+    /// A raw pointer that may cross threads. Whoever creates one guarantees the
+    /// pointee outlives every use and that no two users write the same bytes.
+    #[derive(Clone, Copy, Debug)]
+    pub struct SendPtr<T>(pub *mut T);
+    unsafe impl<T> Send for SendPtr<T> {}
+    unsafe impl<T> Sync for SendPtr<T> {}
+
+    /// CPU-visible storage of one tensor's destination arrays.
+    #[derive(Clone, Copy, Debug)]
+    pub struct DstPtrs {
+        pub weight: SendPtr<u8>,
+        pub scales: Option<SendPtr<u8>>,
+        pub biases: Option<SendPtr<u8>>,
+        pub rows: usize,
+        pub k: usize,
+        pub layout: OutLayout,
+    }
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use raw_ptrs::{DstPtrs, SendPtr};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use raw_ptrs::{DstPtrs, SendPtr};
 
 /// Row order of a packed tensor's destination arrays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,17 +42,6 @@ pub enum OutLayout {
     RowMajor,
     /// `[N/64][cols/unit][64][unit]` (`kquant_tile_rows`).
     Tiled64,
-}
-
-/// CPU-visible storage of one tensor's destination arrays.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct DstPtrs {
-    pub weight: SendPtr<u8>,
-    pub scales: Option<SendPtr<u8>>,
-    pub biases: Option<SendPtr<u8>>,
-    pub rows: usize,
-    pub k: usize,
-    pub layout: OutLayout,
 }
 
 /// Standing Metal residency set keeping backing buffers' GPU page tables
@@ -75,10 +85,21 @@ impl MxArray {
     /// buffer, its storage pointer and its byte length. Model thread only. The
     /// pointer is valid while the array lives and before any GPU op writes
     /// it; every byte is garbage until the caller writes it.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn alloc_uninit(
         shape: &[i64],
         dtype: DType,
     ) -> Result<(MxArray, SendPtr<u8>, usize)> {
+        Self::alloc_uninit_inner(shape, dtype)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn alloc_uninit(shape: &[i64], dtype: DType) -> Result<(MxArray, SendPtr<u8>, usize)> {
+        Self::alloc_uninit_inner(shape, dtype)
+    }
+
+    fn alloc_uninit_inner(shape: &[i64], dtype: DType) -> Result<(MxArray, SendPtr<u8>, usize)> {
         let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
         // SAFETY: `shape` is valid for `shape.len()` elements and `data` is a
         // writable out-pointer.
@@ -146,7 +167,18 @@ impl MxArray {
     /// Evaluate if lazy, and if settled in CUDA pinned-host memory (`device < 0`),
     /// copy into CUDA device memory (`device >= 0`), replacing `self` in place and
     /// returning the promoted byte count (`0` if already on device or non-CUDA).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn promote_cuda_device(&mut self) -> Result<usize> {
+        self.promote_cuda_device_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn promote_cuda_device(&mut self) -> Result<usize> {
+        self.promote_cuda_device_inner()
+    }
+
+    fn promote_cuda_device_inner(&mut self) -> Result<usize> {
         if !crate::accelerator::cuda_ops_available() {
             return Ok(0);
         }
@@ -174,8 +206,33 @@ impl MxArray {
     /// `aligned_ptr..aligned_ptr + aligned_len` must remain a valid readable
     /// mapping until `release_fn(ctx)` runs (possibly on a Metal completion
     /// thread), and `release_fn(ctx)` must be safe to call from any thread.
+    #[cfg(not(feature = "test-hooks"))]
     #[allow(dead_code)]
     pub(crate) unsafe fn from_mmap_readonly(
+        aligned_ptr: *const std::ffi::c_void,
+        aligned_len: usize,
+        release_fn: unsafe extern "C" fn(*mut std::ffi::c_void),
+        ctx: *mut std::ffi::c_void,
+    ) -> Result<MxArray> {
+        // SAFETY: caller upholds `from_mmap_readonly_inner` invariants.
+        unsafe { Self::from_mmap_readonly_inner(aligned_ptr, aligned_len, release_fn, ctx) }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    #[allow(dead_code)]
+    pub unsafe fn from_mmap_readonly(
+        aligned_ptr: *const std::ffi::c_void,
+        aligned_len: usize,
+        release_fn: unsafe extern "C" fn(*mut std::ffi::c_void),
+        ctx: *mut std::ffi::c_void,
+    ) -> Result<MxArray> {
+        // SAFETY: caller upholds `from_mmap_readonly_inner` invariants.
+        unsafe { Self::from_mmap_readonly_inner(aligned_ptr, aligned_len, release_fn, ctx) }
+    }
+
+    #[allow(dead_code)]
+    unsafe fn from_mmap_readonly_inner(
         aligned_ptr: *const std::ffi::c_void,
         aligned_len: usize,
         release_fn: unsafe extern "C" fn(*mut std::ffi::c_void),

@@ -125,14 +125,15 @@ pub fn window_ring_rows(start: usize, n: usize, cap: usize, window: usize) -> Ve
 
 type WindowIdxKey = (bool, usize, usize, usize, usize);
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 thread_local! {
     static WINDOW_IDX_CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WINDOW_IDX_CACHE_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
-fn window_idx_cache_counts() -> (usize, usize) {
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn window_idx_cache_counts() -> (usize, usize) {
     (
         WINDOW_IDX_CACHE_HITS.with(std::cell::Cell::get),
         WINDOW_IDX_CACHE_MISSES.with(std::cell::Cell::get),
@@ -142,7 +143,30 @@ fn window_idx_cache_counts() -> (usize, usize) {
 /// Shares up to 8 `[n, window]` sliding-window index tensors across all 30
 /// sliding layers of a multi-lane decode wave when `(is_ring, start, n, param, window)`
 /// matches.
+#[cfg(not(feature = "test-hooks"))]
 fn cached_window_idx(
+    is_ring: bool,
+    start: usize,
+    n: usize,
+    param: usize,
+    window: usize,
+) -> Result<MxArray> {
+    cached_window_idx_inner(is_ring, start, n, param, window)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn cached_window_idx(
+    is_ring: bool,
+    start: usize,
+    n: usize,
+    param: usize,
+    window: usize,
+) -> Result<MxArray> {
+    cached_window_idx_inner(is_ring, start, n, param, window)
+}
+
+fn cached_window_idx_inner(
     is_ring: bool,
     start: usize,
     n: usize,
@@ -158,11 +182,11 @@ fn cached_window_idx(
         let c = c.borrow();
         c.iter().find(|(k, _)| *k == key).map(|(_, a)| a.clone())
     }) {
-        #[cfg(test)]
+        #[cfg(feature = "test-hooks")]
         WINDOW_IDX_CACHE_HITS.with(|h| h.set(h.get() + 1));
         return Ok(hit);
     }
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     WINDOW_IDX_CACHE_MISSES.with(|m| m.set(m.get() + 1));
     let idx_vec = if is_ring {
         window_ring_rows(start, n, param, window)
@@ -226,22 +250,42 @@ fn cast_grouped_out(y: MxArray, out_f16: bool) -> Result<MxArray> {
 /// `x_mgh [m, g, k] · W_iᵀ` for the `g` row groups `W_i` of `w [g·r, k]`
 /// -> `[m, g, r]`, using the row-invariant Metal kernel for Q8 decode and the
 /// NAX tensor-op kernel directly on `[m, g, k]` for Q8 prefill.
-#[cfg(test)]
-pub(crate) fn grouped_mm_t_mgh(w: &Dense, x_mgh: &MxArray, g: i64) -> Result<MxArray> {
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn grouped_mm_t_mgh(w: &Dense, x_mgh: &MxArray, g: i64) -> Result<MxArray> {
     grouped_mm_t_mgh_out(w, x_mgh, g, false)
 }
 
-#[cfg(test)]
-pub(crate) fn grouped_mm_t_mgh_out(
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn grouped_mm_t_mgh_out(w: &Dense, x_mgh: &MxArray, g: i64, out_f16: bool) -> Result<MxArray> {
+    grouped_mm_t_mgh_out_for(w, x_mgh, g, out_f16, RowKind::Prefill)
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn grouped_mm_t_mgh_out_for(
     w: &Dense,
     x_mgh: &MxArray,
     g: i64,
     out_f16: bool,
+    kind: RowKind,
 ) -> Result<MxArray> {
-    grouped_mm_t_mgh_out_for(w, x_mgh, g, out_f16, RowKind::Prefill)
+    grouped_mm_t_mgh_out_for_inner(w, x_mgh, g, out_f16, kind)
 }
 
-pub(crate) fn grouped_mm_t_mgh_out_for(
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn grouped_mm_t_mgh_out_for(
+    w: &Dense,
+    x_mgh: &MxArray,
+    g: i64,
+    out_f16: bool,
+    kind: RowKind,
+) -> Result<MxArray> {
+    grouped_mm_t_mgh_out_for_inner(w, x_mgh, g, out_f16, kind)
+}
+
+fn grouped_mm_t_mgh_out_for_inner(
     w: &Dense,
     x_mgh: &MxArray,
     g: i64,
@@ -1504,6 +1548,3 @@ fn mismatch(attn: Attn, cache: &LayerCache, indexed: bool) -> Error {
         (attn, _, _) => bad(format!("{attn:?} layer given the other cache kind")),
     }
 }
-
-#[cfg(test)]
-mod tests;
