@@ -1479,4 +1479,218 @@ fn area4_propose_mtp_batch_multi_step_depth3_mixed_copy_history_and_cancel() {
             "step-1 cancel must preserve step-0 committed cache bits on lane {seq}"
         );
     }
+
+    // (c) Partial-wave step-1 failure isolation:
+    // Lane 0 finishes at step 0 via CopyHistory (`[exact_draft1, 14, 15]`),
+    // lane 1 finishes at step 0 (`depth = 1`), and lane 2 continues to step 1
+    // (`depth = 3`). Cancelling on step 1 must fail ONLY lane 2 while lanes 0
+    // and 1 still return `Ok(DsparkProposal)` with their completed drafts!
+    let mut partial = open_inline_mtp_inner(&mtp_path);
+    let mut partial_ref = open_inline_mtp_inner(&mtp_path);
+    let prompts_p3: [(u32, Vec<u32>, Vec<MxArray>, u32); 3] = [
+        (
+            21,
+            prompts_p1[0].1.clone(),
+            prompts_p1[0].2.clone(),
+            anchor0,
+        ),
+        (22, vec![1, 2], make_hidden(810, 2), 3),
+        (23, vec![4, 5, 6], make_hidden(820, 3), 7),
+    ];
+    for (seq, prompt, h, _) in &prompts_p3 {
+        assert!(partial.begin_mtp(*seq, 0).unwrap());
+        assert!(partial_ref.begin_mtp(*seq, 0).unwrap());
+        partial.observe_mtp(*seq, prompt, h).unwrap();
+        partial_ref.observe_mtp(*seq, prompt, h).unwrap();
+    }
+    let ref_lane1 = partial_ref
+        .propose_mtp(
+            prompts_p3[1].0,
+            prompts_p3[1].3,
+            1,
+            &greedy_d1,
+            &mut rng_s,
+            false,
+        )
+        .unwrap()
+        .draft_ids;
+    partial_ref
+        .propose_mtp(
+            prompts_p3[2].0,
+            prompts_p3[2].3,
+            1,
+            &greedy_d1,
+            &mut rng_s,
+            false,
+        )
+        .unwrap();
+
+    partial.decoder.cancelled = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+        false,
+    )));
+    let partial_res = {
+        let _guard = decoder::trip_cancel_after_checks(2);
+        let mut reqs = vec![
+            ScheduledProposalRequest {
+                seq_id: prompts_p3[0].0,
+                anchor: prompts_p3[0].3,
+                max_drafts: 7,
+                params: &greedy_d3,
+                rng: &mut r0[0],
+                confidence: false,
+            },
+            ScheduledProposalRequest {
+                seq_id: prompts_p3[1].0,
+                anchor: prompts_p3[1].3,
+                max_drafts: 1,
+                params: &greedy_d1,
+                rng: &mut r1[0],
+                confidence: false,
+            },
+            ScheduledProposalRequest {
+                seq_id: prompts_p3[2].0,
+                anchor: prompts_p3[2].3,
+                max_drafts: 3,
+                params: &greedy_d3,
+                rng: &mut r2[0],
+                confidence: false,
+            },
+        ];
+        partial.propose_mtp_batch(&mut reqs)
+    };
+    partial.decoder.cancelled = None;
+    assert_eq!(
+        partial_res[0]
+            .as_ref()
+            .expect("lane 0 (CopyHistory done at step 0) must succeed despite step-1 failure")
+            .draft_ids,
+        vec![exact_draft1 as i32, 14, 15]
+    );
+    assert_eq!(
+        partial_res[1]
+            .as_ref()
+            .expect("lane 1 (depth=1 done at step 0) must succeed despite step-1 failure")
+            .draft_ids,
+        ref_lane1
+    );
+    assert!(
+        partial_res[2].is_err(),
+        "lane 2 (active at step 1) must fail on step-1 cancellation"
+    );
+    assert_eq!(
+        partial.mtp.draft_bits(prompts_p3[2].0).unwrap(),
+        partial_ref.mtp.draft_bits(prompts_p3[2].0).unwrap(),
+        "failed lane 2 must keep its step-0 committed cache intact"
+    );
+}
+
+/// Regression for Codex Finding #1 (`mtp_banks_ready()` guard in `propose_mtp_batch`):
+/// When `blk.40` routed expert banks were declined under tight memory,
+/// `propose_mtp_batch` must fall back cleanly to serial per-lane drafting
+/// instead of entering `per_expert_moe_fallback` with `W >= 2` rows.
+#[test]
+fn area4_propose_mtp_batch_falls_back_when_mtp_banks_declined() {
+    use rand::SeedableRng;
+
+    let dir = TempDir::new("qwen4-fix1-declined-banks");
+    let mtp_path = write_inline_mtp_test_gguf(dir.path());
+
+    let open_without_mtp_banks = || -> Inner {
+        let mut store = weights::Store::open_fixture(&mtp_path, None).unwrap();
+        let cfg = gguf::config(&store).unwrap();
+        let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &cfg).unwrap();
+        store.plan_fixture_store().unwrap();
+        store.prepare_fixture_hot().unwrap();
+        // Deliberately do NOT prepare `blk.4` routed expert banks (`mtp_banks_ready() == false`).
+        let mut decoder = decoder::Decoder::new(cfg.clone(), store).unwrap();
+        decoder.paged = Some(paged::create_fixture(&cfg).unwrap());
+        let mut inner = super::tests::inner_over(decoder, vision, false);
+        inner.has_mtp = true;
+        assert!(
+            !inner.decoder.weights.mtp_banks_ready(),
+            "test fixture must have inline MTP expert banks unavailable"
+        );
+        inner
+    };
+
+    let mut serial = open_without_mtp_banks();
+    let mut batched = open_without_mtp_banks();
+    let greedy_d3 = serial.resolve_params(&ChatConfig {
+        temperature: Some(0.0),
+        ..Default::default()
+    });
+    assert_eq!(greedy_d3.mtp_depth, 3);
+
+    let hc = serial.decoder.config.hc_count * serial.decoder.config.hidden_size;
+    let make_hidden = |seed: u64, n: usize| -> Vec<MxArray> {
+        (0..n)
+            .map(|j| {
+                let h =
+                    MxArray::from_float32(&det_f32(seed + j as u64, hc, 0.03), &[1, 1, hc as i64])
+                        .unwrap()
+                        .astype(DType::BFloat16)
+                        .unwrap();
+                h.eval();
+                h
+            })
+            .collect()
+    };
+    let lanes: [(u32, Vec<u32>, u32); 2] = [(1, vec![1, 2, 3], 4), (2, vec![5, 6], 7)];
+    for (idx, (seq, prompt, _)) in lanes.iter().enumerate() {
+        let h = make_hidden(910 + idx as u64 * 20, prompt.len());
+        assert!(serial.begin_mtp(*seq, 0).unwrap());
+        assert!(batched.begin_mtp(*seq, 0).unwrap());
+        serial.observe_mtp(*seq, prompt, &h).unwrap();
+        batched.observe_mtp(*seq, prompt, &h).unwrap();
+    }
+
+    let mut rng_s = rand::rngs::StdRng::seed_from_u64(123);
+    let serial_out: Vec<Vec<i32>> = lanes
+        .iter()
+        .map(|(seq, _, anchor)| {
+            serial
+                .propose_mtp(*seq, *anchor, 3, &greedy_d3, &mut rng_s, false)
+                .unwrap()
+                .draft_ids
+        })
+        .collect();
+    assert_eq!(serial_out[0].len(), 3);
+    assert_eq!(serial_out[1].len(), 3);
+
+    let mut rng_b0 = rand::rngs::StdRng::seed_from_u64(123);
+    let mut rng_b1 = rand::rngs::StdRng::seed_from_u64(123);
+    let mut reqs = vec![
+        ScheduledProposalRequest {
+            seq_id: lanes[0].0,
+            anchor: lanes[0].2,
+            max_drafts: 3,
+            params: &greedy_d3,
+            rng: &mut rng_b0,
+            confidence: false,
+        },
+        ScheduledProposalRequest {
+            seq_id: lanes[1].0,
+            anchor: lanes[1].2,
+            max_drafts: 3,
+            params: &greedy_d3,
+            rng: &mut rng_b1,
+            confidence: false,
+        },
+    ];
+    let batched_out: Vec<Vec<i32>> = batched
+        .propose_mtp_batch(&mut reqs)
+        .into_iter()
+        .map(|r| {
+            r.expect("propose_mtp_batch must fall back cleanly when MTP expert banks are absent")
+                .draft_ids
+        })
+        .collect();
+    assert_eq!(batched_out, serial_out);
+    for (seq, _, _) in &lanes {
+        assert_eq!(
+            batched.mtp.draft_bits(*seq).unwrap(),
+            serial.mtp.draft_bits(*seq).unwrap(),
+            "declined-banks fallback draft cache must match serial bit-for-bit on lane {seq}"
+        );
+    }
 }

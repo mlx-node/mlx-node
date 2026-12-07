@@ -875,8 +875,10 @@ impl Inner {
     ) -> Vec<Result<DsparkProposal>> {
         let wave_lanes = requests.len();
         let mut total_rows = 0usize;
-        let batch_eligible =
-            wave_lanes >= 2 && self.decoder.weights.inline_mtp_block.is_some() && {
+        let batch_eligible = wave_lanes >= 2
+            && self.decoder.weights.inline_mtp_block.is_some()
+            && self.decoder.weights.mtp_banks_ready()
+            && {
                 let mut seen = std::collections::HashSet::with_capacity(wave_lanes);
                 requests.iter().all(|req| {
                     let cfg = req.params.sampling_config.unwrap_or_default();
@@ -953,7 +955,14 @@ impl Inner {
         }
 
         let mut step0_committed = false;
-        let batch_result = (|| -> Result<Vec<Vec<i32>>> {
+        let step0_result = (|| -> Result<(
+            Vec<usize>,
+            Vec<Vec<i32>>,
+            Vec<bool>,
+            Vec<u32>,
+            Vec<Option<MxArray>>,
+            Vec<Option<LayerCache>>,
+        )> {
             self.decoder.check_cancelled()?;
             let mut active_caches: Vec<LayerCache> = owners
                 .iter_mut()
@@ -1061,21 +1070,65 @@ impl Inner {
                 }
             }
 
-            // Steps `1..max_neural_steps`: run batched across only the subset
-            // of lanes still needing further neural drafts (or solo when 1
-            // lane remains).
-            for step in 1..max_neural_steps {
-                let active_indices: Vec<usize> = (0..wave_lanes)
-                    .filter(|&j| !lane_done[j] && all_draft_ids[j].len() < lane_neural_steps[j])
-                    .collect();
-                if active_indices.is_empty() {
-                    break;
-                }
-                self.decoder.check_cancelled()?;
-                let any_need_more = active_indices
-                    .iter()
-                    .any(|&j| all_draft_ids[j].len() + 1 < lane_neural_steps[j]);
+            Ok((
+                starts,
+                all_draft_ids,
+                lane_done,
+                prev_tokens,
+                next_hiddens,
+                step_caches,
+            ))
+        })();
 
+        let (
+            starts,
+            mut all_draft_ids,
+            mut lane_done,
+            mut prev_tokens,
+            mut next_hiddens,
+            mut step_caches,
+        ) = match step0_result {
+            Ok(state) => state,
+            Err(error) => {
+                // If step 0 did not commit, restore every lane's pre-batch
+                // cache so the scheduler can solo-retry healthy peers.
+                for ((seq, mut owner), saved) in seqs.into_iter().zip(owners).zip(saved_caches) {
+                    if !step0_committed {
+                        owner.cache = saved;
+                    }
+                    owner.last_copy_extra = 0;
+                    self.mtp.owners.insert(seq, owner);
+                }
+                return (0..wave_lanes)
+                    .map(|_| Err(Error::from_reason(error.reason.clone())))
+                    .collect();
+            }
+        };
+
+        // Steps `1..max_neural_steps`: run batched across only the subset of
+        // lanes still needing further neural drafts (or solo when 1 lane
+        // remains). Errors on a later step fail ONLY the participating
+        // `active_indices` so lanes already completed at step 0 (e.g.
+        // `depth == 1` or `CopyHistory` short-circuit) keep their valid
+        // proposals and `last_copy_extra`.
+        let mut lane_errors: Vec<Option<Error>> = (0..wave_lanes).map(|_| None).collect();
+        for step in 1..max_neural_steps {
+            let active_indices: Vec<usize> = (0..wave_lanes)
+                .filter(|&j| {
+                    !lane_done[j]
+                        && lane_errors[j].is_none()
+                        && all_draft_ids[j].len() < lane_neural_steps[j]
+                })
+                .collect();
+            if active_indices.is_empty() {
+                break;
+            }
+            let any_need_more = active_indices
+                .iter()
+                .any(|&j| all_draft_ids[j].len() + 1 < lane_neural_steps[j]);
+
+            let step_res = (|| -> Result<()> {
+                self.decoder.check_cancelled()?;
                 if active_indices.len() == 1 {
                     let j = active_indices[0];
                     let hidden_j = next_hiddens[j].take().ok_or_else(|| {
@@ -1152,45 +1205,39 @@ impl Inner {
                         }
                     }
                 }
-            }
+                Ok(())
+            })();
 
-            Ok(all_draft_ids)
-        })();
-
-        match batch_result {
-            Ok(all_draft_ids) => {
-                let mut out = Vec::with_capacity(wave_lanes);
-                for ((seq, owner), draft_ids) in seqs.into_iter().zip(owners).zip(all_draft_ids) {
-                    self.mtp.owners.insert(seq, owner);
-                    out.push(Ok(DsparkProposal {
-                        draft_ids,
-                        device_draft_ids: None,
-                        device_draft_sparse: None,
-                        draft_dists: Vec::new(),
-                        draft_sparse_dists: Vec::new(),
-                        keep_probabilities: None,
-                    }));
+            if let Err(error) = step_res {
+                for &j in &active_indices {
+                    owners[j].last_copy_extra = 0;
+                    lane_errors[j] = Some(Error::from_reason(error.reason.clone()));
                 }
-                out
-            }
-            Err(error) => {
-                // If step 0 did not commit, restore every lane's pre-batch cache
-                // so the scheduler can solo-retry healthy peers. Once step 0
-                // committed `owner.cache` and cleared `owner.rows`, keep each
-                // owner's committed step-0 cache intact (matching
-                // `propose_mtp_owner`).
-                for ((seq, mut owner), saved) in seqs.into_iter().zip(owners).zip(saved_caches) {
-                    if !step0_committed {
-                        owner.cache = saved;
-                    }
-                    owner.last_copy_extra = 0;
-                    self.mtp.owners.insert(seq, owner);
-                }
-                (0..wave_lanes)
-                    .map(|_| Err(Error::from_reason(error.reason.clone())))
-                    .collect()
+                break;
             }
         }
+
+        let mut out = Vec::with_capacity(wave_lanes);
+        for (((seq, owner), draft_ids), err) in seqs
+            .into_iter()
+            .zip(owners)
+            .zip(all_draft_ids)
+            .zip(lane_errors)
+        {
+            self.mtp.owners.insert(seq, owner);
+            match err {
+                None => out.push(Ok(DsparkProposal {
+                    draft_ids,
+                    device_draft_ids: None,
+                    device_draft_sparse: None,
+                    draft_dists: Vec::new(),
+                    draft_sparse_dists: Vec::new(),
+                    keep_probabilities: None,
+                })),
+                Some(error) => out.push(Err(error)),
+            }
+        }
+        out
     }
     pub fn validate_verify_row(&mut self, row: &ScheduledVerifyRow) -> Result<()> {
         self.decoder.check_tree_commit_failed(row.seq_id)?;
