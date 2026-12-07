@@ -9,6 +9,7 @@ use std::path::Path;
 
 use sha2::Digest;
 
+use super::aligned_io;
 use super::{
     ColdCacheBlock, ColdCacheFingerprint, ColdCacheKey, ColdCacheLayout, ColdGroup, ColdStateLabel,
     ColdStateLayout, RootDir, STATE_LABEL_HEADER_CAP, decode_block, header_overhead, hex_encode,
@@ -118,13 +119,8 @@ impl ColdSourceReader {
     ) -> Option<ColdCacheBlock> {
         let bound = block_bound(expected)?;
         self.read_object(key, ColdGroup::Kv, |file| {
-            let mut bytes = Vec::new();
-            file.take(bound.saturating_add(1))
-                .read_to_end(&mut bytes)
-                .ok()?;
-            if bytes.len() as u64 > bound {
-                return None;
-            }
+            let bytes = aligned_io::read_bounded_aligned(file, bound, || Ok(()))
+                .ok()??;
             decode_block(&bytes, key, fingerprint)
                 .ok()
                 .filter(|block| block.layout == *expected)

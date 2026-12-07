@@ -1085,11 +1085,25 @@ fn u16_to_bytes(data: &[u16]) -> Vec<u8> {
     data.iter().flat_map(|&x| x.to_le_bytes()).collect()
 }
 
+/// Active byte-size threshold above which SafeTensors loads bypass the OS
+/// page cache (`F_NOCACHE`) on macOS. Returns `u64::MAX` when disabled or on
+/// non-Apple platforms.
+pub fn safetensors_nocache_threshold_bytes() -> u64 {
+    unsafe { mlx_sys::mlx_safetensors_nocache_threshold_bytes() }
+}
+
 /// Load tensors from a safetensors file using MLX's native lazy loader.
 /// Arrays are backed by deferred disk reads — data is only materialized on eval.
 /// This uses near-zero memory at load time vs the eager `SafeTensorsFile::load_tensors`.
 pub fn load_safetensors_lazy<P: AsRef<std::path::Path>>(
     path: P,
+) -> Result<HashMap<String, crate::array::MxArray>> {
+    load_safetensors_lazy_mode(path, 0)
+}
+
+fn load_safetensors_lazy_mode<P: AsRef<std::path::Path>>(
+    path: P,
+    nocache_mode: i32,
 ) -> Result<HashMap<String, crate::array::MxArray>> {
     use mlx_sys as sys;
     use std::collections::HashMap;
@@ -1127,8 +1141,9 @@ pub fn load_safetensors_lazy<P: AsRef<std::path::Path>>(
     };
 
     let count = unsafe {
-        sys::mlx_load_safetensors(
+        sys::mlx_load_safetensors_with_nocache(
             c_path.as_ptr(),
+            nocache_mode,
             on_tensor,
             &mut ctx as *mut LoadCtx as *mut std::os::raw::c_void,
         )
@@ -1728,5 +1743,231 @@ mod tests {
             "non-directory path must return Err rather than empty Ok(vec![])"
         );
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn count_resident_pages(path: &std::path::Path) -> (usize, usize) {
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::File::open(path).expect("open for mincore");
+        let file_len = file.metadata().expect("metadata").len() as usize;
+        assert!(file_len > 0, "mincore requires non-empty file");
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let n_pages = file_len.div_ceil(page_size);
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                file_len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED, "mmap failed");
+        let mut vec = vec![0u8; n_pages];
+        let rc = unsafe { libc::mincore(ptr, file_len, vec.as_mut_ptr() as *mut libc::c_char) };
+        assert_eq!(rc, 0, "mincore failed");
+        unsafe {
+            libc::munmap(ptr, file_len);
+        }
+        let resident = vec.iter().filter(|&&b| (b & 1) != 0).count();
+        (resident, n_pages)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn write_clean_nocache_file(path: &std::path::Path, data: &[u8]) {
+        use std::os::unix::io::AsRawFd;
+        const ALIGN: usize = 16 * 1024;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(path)
+            .expect("create clean nocache fixture");
+        let fd = file.as_raw_fd();
+        unsafe {
+            assert_eq!(libc::fcntl(fd, libc::F_NOCACHE, 1), 0, "F_NOCACHE failed");
+            let _ = libc::fcntl(fd, libc::F_RDAHEAD, 0);
+        }
+        let aligned_len = data.len().next_multiple_of(ALIGN);
+        let layout = std::alloc::Layout::from_size_align(aligned_len, ALIGN).unwrap();
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!raw.is_null());
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), raw, data.len());
+            let mut written = 0usize;
+            while written < aligned_len {
+                let n = libc::pwrite(
+                    fd,
+                    raw.add(written) as *const libc::c_void,
+                    aligned_len - written,
+                    written as libc::off_t,
+                );
+                assert!(n > 0, "pwrite failed");
+                written += n as usize;
+            }
+            if data.len() != aligned_len {
+                assert_eq!(libc::ftruncate(fd, data.len() as libc::off_t), 0);
+            }
+            std::alloc::dealloc(raw, layout);
+        }
+        file.sync_all().expect("fsync fixture");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn build_safetensors_bytes(entries: &[(&str, &str, &[usize], &[u8])]) -> Vec<u8> {
+        let mut header_map = serde_json::Map::new();
+        let mut offset = 0usize;
+        for (name, dtype, shape, bytes) in entries {
+            let start = offset;
+            let end = start + bytes.len();
+            offset = end;
+            header_map.insert(
+                (*name).to_string(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header_map)).unwrap();
+        let mut out = Vec::with_capacity(8 + header_bytes.len() + offset);
+        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&header_bytes);
+        for (_, _, _, bytes) in entries {
+            out.extend_from_slice(bytes);
+        }
+        out
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nocache_safetensors_reader_zero_ubc_and_bit_exact() {
+        let dir = std::env::temp_dir().join(format!(
+            "st_nocache_mincore_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Build a >5 MiB safetensors blob with:
+        // 1. small unaligned-offset tensor (< 16 KiB)
+        // 2. > 4 MiB tensor crossing the 4 MiB bounce buffer boundary
+        // 3. zero-byte tensor
+        // 4. tail tensor reaching exact EOF (aligned to 16 KiB total file length)
+        let small: Vec<u32> = (0..137u32).map(|i| i.wrapping_mul(0x9E37_79B9)).collect();
+        let small_bytes: Vec<u8> = small.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let big_elems = (5 * 1024 * 1024) / 4; // 5 MiB (crosses 4 MiB bounce buffer)
+        let big: Vec<u32> = (0..big_elems as u32)
+            .map(|i| i.wrapping_mul(0x85EB_CA6B) ^ 0xA5A5_5A5A)
+            .collect();
+        let big_bytes: Vec<u8> = big.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let empty_bytes: Vec<u8> = Vec::new();
+
+        // Choose tail length so the full file is an exact 16 KiB multiple
+        // (avoids an ftruncate partial-tail page during clean fixture setup).
+        let probe = build_safetensors_bytes(&[
+            ("small", "U32", &[small.len()], &small_bytes),
+            ("big", "U32", &[big.len()], &big_bytes),
+            ("empty", "U32", &[0], &empty_bytes),
+            ("tail", "U8", &[16384], &[0u8; 16384]),
+        ]);
+        let remainder = probe.len() % 16384;
+        let tail_len = if remainder == 0 {
+            16384
+        } else {
+            16384 + (16384 - remainder)
+        };
+        let tail_bytes: Vec<u8> = (0..tail_len).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        let blob = build_safetensors_bytes(&[
+            ("small", "U32", &[small.len()], &small_bytes),
+            ("big", "U32", &[big.len()], &big_bytes),
+            ("empty", "U32", &[0], &empty_bytes),
+            ("tail", "U8", &[tail_len], &tail_bytes),
+        ]);
+        assert!(blob.len() > 5 * 1024 * 1024);
+
+        let nocache_path = dir.join("nocache.safetensors");
+        let cached_path = dir.join("cached.safetensors");
+        write_clean_nocache_file(&nocache_path, &blob);
+        write_clean_nocache_file(&cached_path, &blob);
+
+        // Pre-check: neither fixture starts resident in macOS UBC.
+        let (pre_nc, n_pages) = count_resident_pages(&nocache_path);
+        assert_eq!(pre_nc, 0, "fixture must start with 0 resident pages");
+        let (pre_cached, _) = count_resident_pages(&cached_path);
+        assert_eq!(pre_cached, 0, "control fixture must start with 0 resident pages");
+
+        // Target: load with forced F_NOCACHE reader (mode = 1) + eval every tensor.
+        let tensors = load_safetensors_lazy_mode(&nocache_path, 1).expect("nocache load");
+        assert_eq!(tensors.len(), 4);
+        assert_eq!(tensors["small"].to_uint32().unwrap().as_ref(), small.as_slice());
+        assert_eq!(tensors["big"].to_uint32().unwrap().as_ref(), big.as_slice());
+        assert_eq!(tensors["empty"].size().unwrap(), 0);
+        assert_eq!(tensors["tail"].to_uint8().unwrap(), tail_bytes);
+        drop(tensors);
+
+        let (post_nc, _) = count_resident_pages(&nocache_path);
+        assert_eq!(
+            post_nc, 0,
+            "F_NOCACHE SafeTensors reader must leave 0/{n_pages} pages in UBC (got {post_nc})"
+        );
+
+        // Verify mlx_safetensor_read_raw also stays 0-UBC on the >1 MiB fixture.
+        let header_len = u64::from_le_bytes(blob[0..8].try_into().unwrap()) as usize;
+        let big_file_offset = (8 + header_len + small_bytes.len()) as u64;
+        let raw_got = read_passthrough_bytes(&PassthroughSource {
+            file_path: nocache_path.clone(),
+            file_offset: big_file_offset,
+            byte_len: big_bytes.len(),
+            dtype: DType::Uint32,
+        })
+        .expect("raw nocache read");
+        assert_eq!(raw_got, big_bytes);
+        let (post_raw, _) = count_resident_pages(&nocache_path);
+        assert_eq!(
+            post_raw, 0,
+            "mlx_safetensor_read_raw must leave 0/{n_pages} pages in UBC (got {post_raw})"
+        );
+
+        // Positive control: forced cached reader (mode = -1) MUST populate UBC.
+        let ctrl_tensors = load_safetensors_lazy_mode(&cached_path, -1).expect("cached load");
+        assert_eq!(ctrl_tensors["big"].to_uint32().unwrap().as_ref(), big.as_slice());
+        drop(ctrl_tensors);
+        let (post_ctrl, _) = count_resident_pages(&cached_path);
+        assert!(
+            post_ctrl > 0,
+            "positive control cached load must populate UBC (got 0/{n_pages})"
+        );
+
+        // Also verify unaligned non-16 KiB-multiple EOF safetensors files load bit-exactly
+        // through NocacheFdReader (checks short pread at partial EOF page).
+        let unaligned_tail: Vec<u8> = (0..1234usize).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+        let unaligned_blob = build_safetensors_bytes(&[
+            ("small", "U32", &[small.len()], &small_bytes),
+            ("unaligned_tail", "U8", &[unaligned_tail.len()], &unaligned_tail),
+        ]);
+        assert_ne!(unaligned_blob.len() % 16384, 0);
+        let unaligned_path = dir.join("unaligned_eof.safetensors");
+        std::fs::write(&unaligned_path, &unaligned_blob).unwrap();
+        let unaligned_loaded =
+            load_safetensors_lazy_mode(&unaligned_path, 1).expect("unaligned eof nocache load");
+        assert_eq!(
+            unaligned_loaded["small"].to_uint32().unwrap().as_ref(),
+            small.as_slice()
+        );
+        assert_eq!(
+            unaligned_loaded["unaligned_tail"].to_uint8().unwrap(),
+            unaligned_tail
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

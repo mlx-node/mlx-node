@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::fs::File;
+#[cfg(not(unix))]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -1152,8 +1153,98 @@ impl StreamingSha256 {
 /// `b"mlx-node:cold-shard-full:v1\0" || size.to_le_bytes() || file_bytes` for
 /// every shard size, preserving bit-for-bit cache identity compatibility across
 /// upgrades. Shards larger than [`DOUBLE_BUFFER_THRESHOLD_BYTES`] (`16 MiB`)
-/// overlap disk reads with hashing via a bounded 2-slot `4 MiB` ping-pong
-/// channel (`8 MiB` peak memory per shard).
+/// Alignment for `F_NOCACHE` shard digest reads on Apple Silicon (16 KiB).
+const DIGEST_IO_ALIGN: usize = 16 * 1024;
+
+/// 16 KiB-aligned reusable read buffer for `F_NOCACHE` shard SHA-256 digesting.
+struct AlignedDigestBuf {
+    ptr: std::ptr::NonNull<u8>,
+    len: usize,
+    layout: std::alloc::Layout,
+}
+
+// SAFETY: `AlignedDigestBuf` owns a uniquely allocated heap region with no
+// interior mutability or thread-local affinity.
+unsafe impl Send for AlignedDigestBuf {}
+
+impl AlignedDigestBuf {
+    fn new(min_bytes: usize) -> Option<Self> {
+        let len = min_bytes.max(1).next_multiple_of(DIGEST_IO_ALIGN);
+        let layout = std::alloc::Layout::from_size_align(len, DIGEST_IO_ALIGN).ok()?;
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let ptr = std::ptr::NonNull::new(raw)?;
+        Some(Self { ptr, len, layout })
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for AlignedDigestBuf {
+    fn drop(&mut self) {
+        unsafe {
+            std::alloc::dealloc(self.ptr.as_ptr(), self.layout);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn configure_digest_nocache(file: &File) {
+    use std::os::unix::io::AsRawFd;
+    // Best-effort UBC bypass + disable speculative sequential readahead so
+    // checkpoint SHA-256 fingerprinting does not pollute macOS unified memory.
+    unsafe {
+        let fd = file.as_raw_fd();
+        let _ = libc::fcntl(fd, libc::F_NOCACHE, 1);
+        let _ = libc::fcntl(fd, libc::F_RDAHEAD, 0);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn configure_digest_nocache(_file: &File) {}
+
+/// Read the next chunk at `offset` into a 16 KiB-aligned buffer without ever
+/// issuing an unaligned `pread`. Returns `Ok(n)` bytes read (`0` on EOF).
+#[cfg(unix)]
+fn read_aligned_chunk(file: &File, offset: u64, buf: &mut AlignedDigestBuf) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    loop {
+        match file.read_at(buf.as_mut_slice(), offset) {
+            Ok(n) => return Ok(n),
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn read_aligned_chunk(
+    file: &mut File,
+    _offset: u64,
+    buf: &mut AlignedDigestBuf,
+) -> std::io::Result<usize> {
+    loop {
+        match file.read(buf.as_mut_slice()) {
+            Ok(n) => return Ok(n),
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Digest the entire shard file using `F_NOCACHE` 16 KiB-aligned reads.
+///
+/// Small shards (`<= 16 MiB`) stream on the caller thread in `1 MiB` aligned
+/// chunks; large shards (`> 16 MiB`) overlap disk reads with hashing via a
+/// bounded 2-slot `4 MiB` aligned ping-pong channel (`8 MiB` peak memory per
+/// shard).
 ///
 /// `File::open` follows symlinks so symlinked checkpoints digest the real bytes.
 /// Returns `None` on any hard I/O error, unreadable metadata, or concurrent
@@ -1171,7 +1262,9 @@ fn full_shard_digest_with_params(
     double_buffer_threshold: u64,
     double_buffer_chunk_bytes: usize,
 ) -> Option<(u64, [u8; 32])> {
+    #[allow(unused_mut)]
     let mut file = File::open(path).ok()?;
+    configure_digest_nocache(&file);
     let size = file.metadata().ok()?.len();
 
     let mut hasher = StreamingSha256::new();
@@ -1179,17 +1272,26 @@ fn full_shard_digest_with_params(
     hasher.update(&size.to_le_bytes());
 
     if size <= double_buffer_threshold {
-        let mut buf = vec![0u8; FULL_DIGEST_CHUNK];
+        let mut buf = AlignedDigestBuf::new(FULL_DIGEST_CHUNK)?;
         let mut total_read = 0u64;
         loop {
-            match file.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    hasher.update(&buf[..n]);
-                    total_read = total_read.checked_add(n as u64)?;
-                }
-                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return None,
+            #[cfg(unix)]
+            let n = read_aligned_chunk(&file, total_read, &mut buf).ok()?;
+            #[cfg(not(unix))]
+            let n = read_aligned_chunk(&mut file, total_read, &mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf.as_slice()[..n]);
+            total_read = total_read.checked_add(n as u64)?;
+            if total_read > size {
+                return None;
+            }
+            // A short read (`n < buf.len()`) on a local regular file means EOF
+            // was reached within this aligned read; stop here when we have read
+            // all `size` bytes so we never issue an unaligned probe at EOF.
+            if n < buf.len && total_read == size {
+                break;
             }
         }
         if total_read != size {
@@ -1198,53 +1300,51 @@ fn full_shard_digest_with_params(
         return Some((size, hasher.finalize()?));
     }
 
-    let chunk_bytes = double_buffer_chunk_bytes.max(1);
-    let (full_tx, full_rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, usize)>(2);
-    let (empty_tx, empty_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
-    empty_tx.send(vec![0u8; chunk_bytes]).ok()?;
-    empty_tx.send(vec![0u8; chunk_bytes]).ok()?;
+    let chunk_bytes = double_buffer_chunk_bytes
+        .max(1)
+        .next_multiple_of(DIGEST_IO_ALIGN);
+    let (full_tx, full_rx) = std::sync::mpsc::sync_channel::<(AlignedDigestBuf, usize)>(2);
+    let (empty_tx, empty_rx) = std::sync::mpsc::sync_channel::<AlignedDigestBuf>(2);
+    empty_tx.send(AlignedDigestBuf::new(chunk_bytes)?).ok()?;
+    empty_tx.send(AlignedDigestBuf::new(chunk_bytes)?).ok()?;
 
     let reader_ok = std::thread::scope(|scope| {
         let reader = scope.spawn(move || -> bool {
             let mut total_read = 0u64;
             while let Ok(mut buf) = empty_rx.recv() {
-                let mut filled = 0usize;
-                let mut hit_eof = false;
-                while filled < buf.len() {
-                    match file.read(&mut buf[filled..]) {
-                        Ok(0) => {
-                            hit_eof = true;
-                            break;
-                        }
-                        Ok(n) => {
-                            filled += n;
-                            let Some(next_total) = total_read.checked_add(n as u64) else {
-                                return false;
-                            };
-                            total_read = next_total;
-                            if total_read > size {
-                                return false;
-                            }
-                        }
-                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => return false,
-                    }
-                }
-                if filled == 0 {
+                #[cfg(unix)]
+                let n = match read_aligned_chunk(&file, total_read, &mut buf) {
+                    Ok(n) => n,
+                    Err(_) => return false,
+                };
+                #[cfg(not(unix))]
+                let n = match read_aligned_chunk(&mut file, total_read, &mut buf) {
+                    Ok(n) => n,
+                    Err(_) => return false,
+                };
+                if n == 0 {
                     return total_read == size;
                 }
-                if full_tx.send((buf, filled)).is_err() {
+                let Some(next_total) = total_read.checked_add(n as u64) else {
+                    return false;
+                };
+                total_read = next_total;
+                if total_read > size {
+                    return false;
+                }
+                let hit_eof = n < buf.len && total_read == size;
+                if full_tx.send((buf, n)).is_err() {
                     return false;
                 }
                 if hit_eof {
-                    return total_read == size;
+                    return true;
                 }
             }
             false
         });
 
         for (buf, filled) in full_rx {
-            hasher.update(&buf[..filled]);
+            hasher.update(&buf.as_slice()[..filled]);
             let _ = empty_tx.send(buf);
         }
         drop(empty_tx);
@@ -1979,6 +2079,124 @@ mod tests {
 
         // Missing file fails safe to None.
         assert!(full_shard_digest(&base.join("missing.safetensors")).is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn full_shard_digest_zero_ubc_mincore_single_and_double_buffered() {
+        use std::os::unix::io::AsRawFd;
+
+        fn count_resident_pages(path: &Path) -> (usize, usize) {
+            let file = File::open(path).expect("open for mincore");
+            let file_len = file.metadata().expect("metadata").len() as usize;
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            let n_pages = file_len.div_ceil(page_size);
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    file_len,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(ptr, libc::MAP_FAILED, "mmap failed");
+            let mut vec = vec![0u8; n_pages];
+            let rc = unsafe { libc::mincore(ptr, file_len, vec.as_mut_ptr() as *mut libc::c_char) };
+            assert_eq!(rc, 0, "mincore failed");
+            unsafe {
+                libc::munmap(ptr, file_len);
+            }
+            (vec.iter().filter(|&&b| (b & 1) != 0).count(), n_pages)
+        }
+
+        fn write_clean_aligned_file(path: &Path, total_bytes: usize, seed: u8) -> [u8; 32] {
+            assert_eq!(total_bytes % DIGEST_IO_ALIGN, 0);
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(path)
+                .expect("create clean shard");
+            let fd = file.as_raw_fd();
+            unsafe {
+                assert_eq!(libc::fcntl(fd, libc::F_NOCACHE, 1), 0);
+                let _ = libc::fcntl(fd, libc::F_RDAHEAD, 0);
+            }
+            let mut hasher = sha2::Sha256::new();
+            hasher.update(b"mlx-node:cold-shard-full:v1\0");
+            hasher.update(&(total_bytes as u64).to_le_bytes());
+
+            let mut chunk = AlignedDigestBuf::new(1024 * 1024).unwrap();
+            let mut written = 0usize;
+            while written < total_bytes {
+                let take = (total_bytes - written).min(chunk.len);
+                for (i, byte) in chunk.as_mut_slice()[..take].iter_mut().enumerate() {
+                    *byte = ((written + i).wrapping_mul(31) as u8) ^ seed;
+                }
+                hasher.update(&chunk.as_slice()[..take]);
+                let mut off = 0usize;
+                while off < take {
+                    let n = unsafe {
+                        libc::pwrite(
+                            fd,
+                            chunk.as_slice().as_ptr().add(off) as *const libc::c_void,
+                            take - off,
+                            (written + off) as libc::off_t,
+                        )
+                    };
+                    assert!(n > 0, "pwrite failed");
+                    off += n as usize;
+                }
+                written += take;
+            }
+            file.sync_all().expect("sync_all");
+            hasher.finalize().into()
+        }
+
+        let base = unique_tmp("cold-fp-nocache-mincore");
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Single-buffer path (2 MiB <= 16 MiB threshold).
+        let small_path = base.join("small.safetensors");
+        let small_expected = write_clean_aligned_file(&small_path, 2 * 1024 * 1024, 0x3A);
+        let (pre_small, small_pages) = count_resident_pages(&small_path);
+        assert_eq!(pre_small, 0, "small fixture must start with 0 resident pages");
+        let (sz_s, dig_s) = full_shard_digest(&small_path).expect("small digest");
+        assert_eq!(sz_s, 2 * 1024 * 1024);
+        assert_eq!(dig_s, small_expected);
+        let (post_small, _) = count_resident_pages(&small_path);
+        assert_eq!(
+            post_small, 0,
+            "single-buffer full_shard_digest must leave 0/{small_pages} pages in UBC (got {post_small})"
+        );
+
+        // 2. Double-buffer ping-pong path (20 MiB > 16 MiB threshold).
+        let large_path = base.join("large.safetensors");
+        let large_expected = write_clean_aligned_file(&large_path, 20 * 1024 * 1024, 0x7C);
+        let (pre_large, large_pages) = count_resident_pages(&large_path);
+        assert_eq!(pre_large, 0, "large fixture must start with 0 resident pages");
+        let (sz_l, dig_l) = full_shard_digest(&large_path).expect("large digest");
+        assert_eq!(sz_l, 20 * 1024 * 1024);
+        assert_eq!(dig_l, large_expected);
+        let (post_large, _) = count_resident_pages(&large_path);
+        assert_eq!(
+            post_large, 0,
+            "double-buffered full_shard_digest must leave 0/{large_pages} pages in UBC (got {post_large})"
+        );
+
+        // 3. Positive control: normal cached read of small_path MUST populate UBC.
+        let ctrl_expected = legacy_shard_digest_ref(&small_path);
+        assert_eq!(ctrl_expected, (2 * 1024 * 1024, small_expected));
+        let (post_ctrl, _) = count_resident_pages(&small_path);
+        assert!(
+            post_ctrl > 0,
+            "positive control cached read must populate UBC (got 0/{small_pages})"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

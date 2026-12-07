@@ -32,8 +32,11 @@ use sha2::{Digest, Sha256};
 
 use crate::{BlockAllocator, LayerKVPool, PhysicalBlock};
 
+mod aligned_io;
 mod hybrid;
 pub use hybrid::{ColdObject, VerifyLiveOutcome};
+mod segment;
+pub use segment::{ColdStorageMode, DEFAULT_SEGMENT_BYTES, MIN_SEGMENT_BYTES};
 mod source_reader;
 pub use source_reader::{ColdSourceEntry, ColdSourceReader};
 mod moved;
@@ -1202,6 +1205,8 @@ struct IndexEntry {
     /// an unaccounted sidecar would sit outside the quota forever.
     group: ColdGroup,
     file_name: String,
+    /// Present iff this KV block lives inside a coalesced `.coldseg` segment.
+    segment: Option<segment::SegmentLocation>,
     size: u64,
     last_access: u128,
 }
@@ -1210,6 +1215,7 @@ struct IndexEntry {
 struct CacheIndex {
     entries: HashMap<ColdCacheKey, IndexEntry>,
     total_bytes: u64,
+    segments: segment::SegmentTable,
 }
 
 /// Handle to the cache root directory. On unix it owns the directory file
@@ -1314,7 +1320,9 @@ impl RootDir {
                 "cold-cache entry is not a regular file",
             ));
         }
-        Ok(File::from(fd))
+        let file = File::from(fd);
+        aligned_io::configure_nocache(&file);
+        Ok(file)
     }
 
     fn create_exclusive(&self, name: &str) -> std::io::Result<File> {
@@ -1328,7 +1336,27 @@ impl RootDir {
             let _ = self.unlink(name);
             return Err(err);
         }
-        Ok(File::from(fd))
+        let file = File::from(fd);
+        aligned_io::configure_nocache(&file);
+        Ok(file)
+    }
+
+    /// Create a brand-new read-write `.coldseg` segment file (`O_RDWR | O_CREAT | O_EXCL`)
+    /// with `0600` permissions and `F_NOCACHE=1` + `F_RDAHEAD=0`.
+    fn create_segment_exclusive(&self, name: &str) -> std::io::Result<File> {
+        use rustix::fs::{Mode, OFlags, fchmod, openat};
+        let flags =
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mode = Mode::RUSR | Mode::WUSR;
+        let fd = openat(&self.fd, name, flags, mode).map_err(std::io::Error::from)?;
+        if let Err(err) = fchmod(&fd, mode).map_err(std::io::Error::from) {
+            drop(fd);
+            let _ = self.unlink(name);
+            return Err(err);
+        }
+        let file = File::from(fd);
+        aligned_io::configure_nocache(&file);
+        Ok(file)
     }
 
     fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
@@ -1491,14 +1519,18 @@ impl RootDir {
 
     fn open_existing(&self, name: &str) -> std::io::Result<File> {
         let path = self.path.join(name);
-        #[cfg(windows)]
-        {
-            open_existing_windows(&path)
-        }
-        #[cfg(not(windows))]
-        {
-            File::open(path)
-        }
+        let file = {
+            #[cfg(windows)]
+            {
+                open_existing_windows(&path)?
+            }
+            #[cfg(not(windows))]
+            {
+                File::open(path)?
+            }
+        };
+        aligned_io::configure_nocache(&file);
+        Ok(file)
     }
 
     fn create_exclusive(&self, name: &str) -> std::io::Result<File> {
@@ -1512,7 +1544,25 @@ impl RootDir {
             };
             opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
         }
-        opts.open(self.path.join(name))
+        let file = opts.open(self.path.join(name))?;
+        aligned_io::configure_nocache(&file);
+        Ok(file)
+    }
+
+    fn create_segment_exclusive(&self, name: &str) -> std::io::Result<File> {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).read(true).write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
+            opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        }
+        let file = opts.open(self.path.join(name))?;
+        aligned_io::configure_nocache(&file);
+        Ok(file)
     }
 
     fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
@@ -2186,6 +2236,8 @@ struct Shared {
     /// as it receives one.
     queued_blocks: AtomicUsize,
     queue_depth: usize,
+    /// Storage mode for KV blocks (`PerObject` vs `Segmented`).
+    storage_mode: ColdStorageMode,
     /// Set by [`ColdCacheManager::close`]; the writer stops and every later
     /// admission is refused as gone.
     stopped: AtomicBool,
@@ -2364,33 +2416,58 @@ impl ColdCacheManager {
 
     /// Open a custom root with the same automatic quota policy as
     /// [`Self::open_default`]: 10% of filesystem capacity capped at 100 GiB,
-    /// a 5%-or-5-GiB free reserve, and the default queue depth.
+    /// a 5%-or-5-GiB free reserve, the default queue depth, and coalesced
+    /// `F_NOCACHE` segmented KV storage (override via `MLX_COLD_CACHE_MODE`
+    /// and `MLX_COLD_CACHE_SEGMENT_BYTES`).
     pub fn open_default_at(root: PathBuf) -> Result<Self, String> {
         let root = RootDir::open_at_path(root)?;
         let (total, _) = root.space()?;
         let quota = (total / 10).min(MAX_DEFAULT_QUOTA);
         let reserve = (total / 20).max(MIN_FREE_RESERVE);
-        Self::open_prepared(root, quota, reserve, DEFAULT_QUEUE_DEPTH)
+        Self::open_prepared(
+            root,
+            quota,
+            reserve,
+            DEFAULT_QUEUE_DEPTH,
+            ColdStorageMode::from_env_default(),
+        )
     }
 
     /// Explicit constructor used by tests and embedders with custom policy.
-    /// The manager takes ownership of `root`: opening chmods it 0700 and
-    /// removes leftover writer temp files, so callers must pass a directory
-    /// dedicated to this cache, never a shared/user directory. On unix the
-    /// root must resolve without symlinks below its deepest pre-existing
-    /// ancestor, must be owned by the current effective uid, and is held as
-    /// a directory descriptor for all later cache I/O.
+    /// Defaults to [`ColdStorageMode::PerObject`] (with `F_NOCACHE` + aligned
+    /// I/O) to preserve canonical per-block `.safetensors` filenames for tests
+    /// and direct-file callers; use [`Self::open_at_with_mode`] or
+    /// [`Self::open_default`] for coalesced `.coldseg` segments.
     pub fn open_at(
         root: PathBuf,
         quota_bytes: u64,
         reserve_bytes: u64,
         queue_depth: usize,
     ) -> Result<Self, String> {
+        Self::open_at_with_mode(
+            root,
+            quota_bytes,
+            reserve_bytes,
+            queue_depth,
+            ColdStorageMode::PerObject,
+        )
+    }
+
+    /// Explicit constructor with selectable KV storage mode (`PerObject` vs
+    /// `Segmented { segment_bytes }`).
+    pub fn open_at_with_mode(
+        root: PathBuf,
+        quota_bytes: u64,
+        reserve_bytes: u64,
+        queue_depth: usize,
+        storage_mode: ColdStorageMode,
+    ) -> Result<Self, String> {
         Self::open_prepared(
             RootDir::open_at_path(root)?,
             quota_bytes,
             reserve_bytes,
             queue_depth,
+            storage_mode,
         )
     }
 
@@ -2399,10 +2476,17 @@ impl ColdCacheManager {
         quota_bytes: u64,
         reserve_bytes: u64,
         queue_depth: usize,
+        storage_mode: ColdStorageMode,
     ) -> Result<Self, String> {
         if quota_bytes == 0 || queue_depth == 0 {
             return Err("cold-cache quota and queue depth must be non-zero".to_string());
         }
+        let storage_mode = match storage_mode {
+            ColdStorageMode::PerObject => ColdStorageMode::PerObject,
+            ColdStorageMode::Segmented { segment_bytes } => ColdStorageMode::Segmented {
+                segment_bytes: segment_bytes.max(MIN_SEGMENT_BYTES),
+            },
+        };
         root.set_root_permissions()?;
         let index = rebuild_index(&root)?;
         let shared = Arc::new(Shared {
@@ -2435,6 +2519,7 @@ impl ColdCacheManager {
             capture_reads: AtomicU64::new(0),
             queued_blocks: AtomicUsize::new(0),
             queue_depth,
+            storage_mode,
             stopped: AtomicBool::new(false),
             tracked_failed: AtomicBool::new(false),
             landing_wake: Mutex::new(None),
@@ -2636,9 +2721,10 @@ impl ColdCacheManager {
             return 0;
         };
         let mut unclearable = held_keys(&self.shared);
+        let mut unclearable_segs = HashSet::new();
         let mut evicted = 0;
         while index.total_bytes > self.shared.quota_bytes {
-            match clear_oldest(&self.shared, &mut index, &mut unclearable) {
+            match clear_oldest_victim(&self.shared, &mut index, &mut unclearable, &mut unclearable_segs) {
                 Some(true) => evicted += 1,
                 Some(false) => {}
                 None => break,
@@ -3056,9 +3142,25 @@ impl ColdCacheManager {
         let Ok(mut index) = self.shared.index.lock() else {
             return false;
         };
-        let Some(name) = index.entries.get(key).map(|entry| entry.file_name.clone()) else {
+        let Some((name, seg_loc)) = index
+            .entries
+            .get(key)
+            .map(|entry| (entry.file_name.clone(), entry.segment))
+        else {
             return false;
         };
+        if let Some(loc) = seg_loc {
+            index.entries.remove(key);
+            let dead_seg = index
+                .segments
+                .remove_live_key_and_take_if_dead(loc.seg_id, key);
+            if let Some((seg_name, seg_bytes)) = dead_seg {
+                index.total_bytes = index.total_bytes.saturating_sub(seg_bytes);
+                drop(index);
+                let _ = self.shared.root.unlink(&seg_name);
+            }
+            return true;
+        }
         let cleared = match self.shared.root.stat_identity(&name) {
             Some((_, kind)) => clear_entry(&self.shared.root, &name, kind),
             None => entry_gone(self.shared.root.unlink(&name)),
@@ -3503,9 +3605,257 @@ impl ColdCacheManager {
         fingerprint: ColdCacheFingerprint,
         max_encoded: u64,
     ) -> Option<ColdCacheBlock> {
+        let seg_lookup = self.shared.index.lock().ok().and_then(|index| {
+            let entry = index.entries.get(&key)?;
+            if entry.group != ColdGroup::Kv {
+                return None;
+            }
+            let loc = entry.segment?;
+            let seg = index.segments.segments.get(&loc.seg_id)?;
+            Some((loc, Arc::clone(&seg.file)))
+        });
+        if let Some((loc, seg_file)) = seg_lookup {
+            return self.load_from_segment(key, fingerprint, max_encoded, loc, &seg_file);
+        }
         self.load_object_bounded(key, ColdGroup::Kv, max_encoded, |bytes| {
             decode_block(bytes, key, fingerprint)
         })
+    }
+
+    /// Read, verify, and decode a single KV block from a coalesced `.coldseg`
+    /// segment using a 16 KiB-aligned `F_NOCACHE` `pread`.
+    fn load_from_segment(
+        &self,
+        key: ColdCacheKey,
+        fingerprint: ColdCacheFingerprint,
+        max_encoded: u64,
+        loc: segment::SegmentLocation,
+        seg_file: &File,
+    ) -> Option<ColdCacheBlock> {
+        if loc.payload_len > max_encoded {
+            self.shared.stats.misses.fetch_add(1, Ordering::Relaxed);
+            self.shared
+                .stats
+                .corruptions
+                .fetch_add(1, Ordering::Relaxed);
+            self.prune_corrupt_segment_key(key, loc);
+            return None;
+        }
+        let Ok(slot_usize) = usize::try_from(loc.slot_bytes) else {
+            self.shared.stats.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let Ok(mut buf) = aligned_io::AlignedIoBuf::new(slot_usize) else {
+            self.shared.stats.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let read_res = aligned_io::pread_exact(seg_file, loc.offset, &mut buf.as_mut_slice()[..slot_usize]);
+        aligned_io::fadvise_dontneed(seg_file, loc.offset, loc.slot_bytes);
+        if read_res.is_err() {
+            self.shared.stats.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let slice = &buf.as_slice()[..slot_usize];
+        let decoded = segment::parse_record_header(slice)
+            .filter(|hdr| {
+                hdr.key == key
+                    && hdr.fingerprint == fingerprint
+                    && hdr.payload_len == loc.payload_len
+                    && hdr.slot_bytes == loc.slot_bytes
+            })
+            .and_then(|hdr| segment::verify_record_payload(&hdr, slice))
+            .and_then(|payload| decode_block(payload, key, fingerprint).ok());
+
+        match decoded {
+            Some(block) => {
+                let touched = now_tick();
+                if let Ok(mut index) = self.shared.index.lock() {
+                    if let Some(entry) = index.entries.get_mut(&key)
+                        && entry.segment == Some(loc)
+                    {
+                        entry.last_access = touched;
+                    }
+                    index.segments.touch_segment(loc.seg_id, touched);
+                }
+                Some(block)
+            }
+            None => {
+                self.shared.stats.misses.fetch_add(1, Ordering::Relaxed);
+                self.shared
+                    .stats
+                    .corruptions
+                    .fetch_add(1, Ordering::Relaxed);
+                self.prune_corrupt_segment_key(key, loc);
+                None
+            }
+        }
+    }
+
+    fn prune_corrupt_segment_key(&self, key: ColdCacheKey, loc: segment::SegmentLocation) {
+        let dead_seg = if let Ok(mut index) = self.shared.index.lock() {
+            if index
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.segment == Some(loc))
+            {
+                index.entries.remove(&key);
+                let dead = index
+                    .segments
+                    .remove_live_key_and_take_if_dead(loc.seg_id, &key);
+                if let Some((ref seg_name, seg_bytes)) = dead {
+                    index.total_bytes = index.total_bytes.saturating_sub(seg_bytes);
+                    Some(seg_name.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(seg_name) = dead_seg {
+            let _ = self.shared.root.unlink(&seg_name);
+        }
+    }
+
+    /// Coalesce a leading contiguous same-segment run from `keys` into a single
+    /// 16 KiB-aligned `preadv` call when at least 2 consecutive keys live
+    /// adjacently in the same `.coldseg` segment; otherwise fall back to
+    /// [`Self::load_bounded`] for `keys[0]`.
+    fn load_restore_run(
+        &self,
+        keys: &[ColdCacheKey],
+        fingerprint: ColdCacheFingerprint,
+        max_encoded: u64,
+        read_chunk_bytes: u64,
+    ) -> Vec<Option<ColdCacheBlock>> {
+        let Some(&first_key) = keys.first() else {
+            return Vec::new();
+        };
+        let planned = self.shared.index.lock().ok().and_then(|index| {
+            let first = index.entries.get(&first_key)?;
+            if first.group != ColdGroup::Kv {
+                return None;
+            }
+            let first_loc = first.segment?;
+            if first_loc.payload_len > max_encoded {
+                return None;
+            }
+            let seg = index.segments.segments.get(&first_loc.seg_id)?;
+            let mut run = vec![(first_key, first_loc)];
+            let mut next_off = first_loc.offset.checked_add(first_loc.slot_bytes)?;
+            let mut total_slots = first_loc.slot_bytes;
+            let mut total_payload = first_loc.payload_len;
+            let payload_cap = read_chunk_bytes.max(first_loc.payload_len);
+
+            for &k in &keys[1..] {
+                let Some(entry) = index.entries.get(&k) else {
+                    break;
+                };
+                if entry.group != ColdGroup::Kv {
+                    break;
+                }
+                let Some(loc) = entry.segment else {
+                    break;
+                };
+                if loc.seg_id != first_loc.seg_id
+                    || loc.offset != next_off
+                    || loc.payload_len > max_encoded
+                {
+                    break;
+                }
+                let Some(cand_slots) = total_slots.checked_add(loc.slot_bytes) else {
+                    break;
+                };
+                let Some(cand_payload) = total_payload.checked_add(loc.payload_len) else {
+                    break;
+                };
+                if cand_slots > segment::MAX_RESTORE_COALESCE_BYTES || cand_payload > payload_cap {
+                    break;
+                }
+                let Some(after) = loc.offset.checked_add(loc.slot_bytes) else {
+                    break;
+                };
+                run.push((k, loc));
+                next_off = after;
+                total_slots = cand_slots;
+                total_payload = cand_payload;
+            }
+            if run.len() < 2 {
+                return None;
+            }
+            Some((Arc::clone(&seg.file), first_loc.seg_id, first_loc.offset, total_slots, run))
+        });
+
+        let Some((seg_file, seg_id, start_off, total_slots, run)) = planned else {
+            return vec![self.load_bounded(first_key, fingerprint, max_encoded)];
+        };
+
+        let mut bufs = Vec::with_capacity(run.len());
+        for &(_, loc) in &run {
+            let Ok(slot_usize) = usize::try_from(loc.slot_bytes) else {
+                return vec![self.load_bounded(first_key, fingerprint, max_encoded)];
+            };
+            let Ok(buf) = aligned_io::AlignedIoBuf::new(slot_usize) else {
+                return vec![self.load_bounded(first_key, fingerprint, max_encoded)];
+            };
+            bufs.push((buf, slot_usize));
+        }
+
+        let read_ok = {
+            let mut slices: Vec<&mut [u8]> = bufs
+                .iter_mut()
+                .map(|(buf, len)| &mut buf.as_mut_slice()[..*len])
+                .collect();
+            aligned_io::preadv_all(&seg_file, start_off, &mut slices).is_ok()
+        };
+        aligned_io::fadvise_dontneed(&seg_file, start_off, total_slots);
+
+        if !read_ok {
+            return vec![self.load_bounded(first_key, fingerprint, max_encoded)];
+        }
+
+        let mut out = Vec::with_capacity(run.len());
+        let mut touched_keys = Vec::with_capacity(run.len());
+        for ((key, loc), (buf, len)) in run.into_iter().zip(bufs.into_iter()) {
+            let slice = &buf.as_slice()[..len];
+            let decoded = segment::parse_record_header(slice)
+                .filter(|hdr| {
+                    hdr.key == key
+                        && hdr.fingerprint == fingerprint
+                        && hdr.payload_len == loc.payload_len
+                        && hdr.slot_bytes == loc.slot_bytes
+                })
+                .and_then(|hdr| segment::verify_record_payload(&hdr, slice))
+                .and_then(|payload| decode_block(payload, key, fingerprint).ok());
+            match decoded {
+                Some(block) => {
+                    touched_keys.push((key, loc));
+                    out.push(Some(block));
+                }
+                None => {
+                    // Fall back to single-key load for exact miss/corruption accounting.
+                    out.push(self.load_bounded(key, fingerprint, max_encoded));
+                    break;
+                }
+            }
+        }
+
+        if !touched_keys.is_empty() {
+            let touched = now_tick();
+            if let Ok(mut index) = self.shared.index.lock() {
+                for (key, loc) in touched_keys {
+                    if let Some(entry) = index.entries.get_mut(&key)
+                        && entry.segment == Some(loc)
+                    {
+                        entry.last_access = touched;
+                    }
+                }
+                index.segments.touch_segment(seg_id, touched);
+            }
+        }
+        out
     }
 
     /// Group-generic body of [`Self::load_bounded`]: open the canonical name
@@ -3522,36 +3872,55 @@ impl ColdCacheManager {
         decode: impl FnOnce(&[u8]) -> Result<T, String>,
     ) -> Option<T> {
         self.load_object_with(key, group, true, |file| {
-            let mut bytes = Vec::new();
             // Bounded slurp: cap the read at the caller's geometry-derived
-            // maximum (+1 so an over-cap file is detectable). A sparse
-            // regular file reports a huge `st_size`, but `take` caps the
-            // allocation; anything exceeding the bound is treated as
-            // corruption and never read in full.
-            let read_res = {
+            // maximum (+1 so an over-cap file is detectable). On macOS,
+            // `read_bounded_aligned` issues 16 KiB-aligned `pread`s so
+            // `F_NOCACHE` stays active even on PerObject files.
+            #[cfg(target_os = "macos")]
+            let read_res = aligned_io::read_bounded_aligned(file, max_encoded, || {
                 #[cfg(test)]
                 {
-                    let reader = FaultingLoadReader {
-                        inner: file,
-                        shared: &self.shared,
-                        stage: LoadFaultStage::Payload,
-                    };
-                    reader
-                        .take(max_encoded.saturating_add(1))
-                        .read_to_end(&mut bytes)
+                    self.shared.maybe_fail_load(LoadFaultStage::Payload)
                 }
                 #[cfg(not(test))]
                 {
-                    file.take(max_encoded.saturating_add(1))
-                        .read_to_end(&mut bytes)
+                    Ok(())
                 }
+            });
+            #[cfg(not(target_os = "macos"))]
+            let read_res = {
+                let mut bytes = Vec::new();
+                let res = {
+                    #[cfg(test)]
+                    {
+                        let reader = FaultingLoadReader {
+                            inner: file,
+                            shared: &self.shared,
+                            stage: LoadFaultStage::Payload,
+                        };
+                        reader
+                            .take(max_encoded.saturating_add(1))
+                            .read_to_end(&mut bytes)
+                    }
+                    #[cfg(not(test))]
+                    {
+                        file.take(max_encoded.saturating_add(1))
+                            .read_to_end(&mut bytes)
+                    }
+                };
+                res.map(|_| {
+                    if bytes.len() as u64 > max_encoded {
+                        None
+                    } else {
+                        Some(bytes)
+                    }
+                })
             };
-            if read_res.is_err() {
-                return ObjectRead::Io;
-            }
-            if bytes.len() as u64 > max_encoded {
-                return ObjectRead::Corrupt;
-            }
+            let bytes = match read_res {
+                Err(_) => return ObjectRead::Io,
+                Ok(None) => return ObjectRead::Corrupt,
+                Ok(Some(bytes)) => bytes,
+            };
             decode(&bytes).map_or(ObjectRead::Corrupt, ObjectRead::Ok)
         })
     }
@@ -3758,49 +4127,61 @@ impl ColdCacheManager {
                 let mut blocks = Vec::new();
                 let mut bytes = 0u64;
                 let mut read = Duration::ZERO;
-                for (index, key) in keys.into_iter().enumerate() {
+                let mut cursor = 0usize;
+                while cursor < expected_blocks {
                     if worker_cancelled.load(Ordering::Relaxed) {
                         return;
                     }
+                    // Coalesce consecutive keys residing contiguously in the same
+                    // `.coldseg` segment into a single 16 KiB-aligned `preadv`.
                     let loading = Instant::now();
-                    let block = manager.load_bounded(key, fingerprint, max_encoded);
+                    let run_results = manager.load_restore_run(
+                        &keys[cursor..],
+                        fingerprint,
+                        max_encoded,
+                        read_chunk_bytes,
+                    );
                     read += loading.elapsed();
-                    let size = block.as_ref().map_or(0, ColdCacheBlock::encoded_len);
-                    if !blocks.is_empty() && bytes.saturating_add(size) > read_chunk_bytes {
-                        if sender
-                            .send(ColdRestoreBatch {
-                                blocks: std::mem::take(&mut blocks),
-                                worker_failed: false,
-                                final_chunk: false,
+                    for block in run_results {
+                        let index = cursor;
+                        cursor += 1;
+                        let size = block.as_ref().map_or(0, ColdCacheBlock::encoded_len);
+                        if !blocks.is_empty() && bytes.saturating_add(size) > read_chunk_bytes {
+                            if sender
+                                .send(ColdRestoreBatch {
+                                    blocks: std::mem::take(&mut blocks),
+                                    worker_failed: false,
+                                    final_chunk: false,
+                                    uploaded: None,
+                                    decoded_successes: 0,
+                                    read,
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                            #[cfg(all(test, target_os = "macos"))]
+                            worker_sent.fetch_add(1, Ordering::AcqRel);
+                            bytes = 0;
+                        }
+                        let failed = block.is_none();
+                        blocks.push(block);
+                        bytes = bytes.saturating_add(size);
+                        if failed || index + 1 == expected_blocks {
+                            let _ = sender.send(ColdRestoreBatch {
+                                blocks,
+                                worker_failed: failed,
+                                final_chunk: true,
                                 uploaded: None,
                                 decoded_successes: 0,
                                 read,
-                            })
-                            .is_err()
-                        {
+                            });
+                            #[cfg(all(test, target_os = "macos"))]
+                            worker_sent.fetch_add(1, Ordering::AcqRel);
+                            #[cfg(any(test, feature = "test-hooks"))]
+                            worker_finished.store(true, Ordering::Release);
                             return;
                         }
-                        #[cfg(all(test, target_os = "macos"))]
-                        worker_sent.fetch_add(1, Ordering::AcqRel);
-                        bytes = 0;
-                    }
-                    let failed = block.is_none();
-                    blocks.push(block);
-                    bytes = bytes.saturating_add(size);
-                    if failed || index + 1 == expected_blocks {
-                        let _ = sender.send(ColdRestoreBatch {
-                            blocks,
-                            worker_failed: failed,
-                            final_chunk: true,
-                            uploaded: None,
-                            decoded_successes: 0,
-                            read,
-                        });
-                        #[cfg(all(test, target_os = "macos"))]
-                        worker_sent.fetch_add(1, Ordering::AcqRel);
-                        #[cfg(any(test, feature = "test-hooks"))]
-                        worker_finished.store(true, Ordering::Release);
-                        return;
                     }
                 }
             })
@@ -4605,7 +4986,7 @@ fn persist_encoded(
     room: MakeRoom,
 ) -> Result<(), PersistError> {
     persist_with(shared, key, group, bytes.len() as u64, room, |file| {
-        file.write_all(bytes)
+        aligned_io::write_all_aligned_chunks(file, bytes)
     })
 }
 
@@ -4898,28 +5279,34 @@ fn persist_with_checked(
         if let Ok(mut log) = shared.commit_log.lock() {
             log.push(key);
         }
+        let mut dead_seg_to_unlink: Option<String> = None;
         if let Some(old) = index.entries.insert(
             key,
             IndexEntry {
                 group,
                 file_name: destination.clone(),
+                segment: None,
                 size,
                 last_access: now_tick(),
             },
         ) {
-            index.total_bytes = index.total_bytes.saturating_sub(old.size);
+            if let Some(old_loc) = old.segment {
+                if let Some((seg_name, seg_bytes)) = index
+                    .segments
+                    .remove_live_key_and_take_if_dead(old_loc.seg_id, &key)
+                {
+                    index.total_bytes = index.total_bytes.saturating_sub(seg_bytes);
+                    dead_seg_to_unlink = Some(seg_name);
+                }
+            } else {
+                index.total_bytes = index.total_bytes.saturating_sub(old.size);
+            }
         }
         index.total_bytes = index.total_bytes.saturating_add(size);
-        // The rename is the true commit point (the payload already went
-        // through `sync_payload`), so the index publish above is bound to rename
-        // success, not to this directory fsync. A dir-fsync failure here
-        // therefore leaves in-process accounting consistent with the
-        // renamed canonical file — the cleanup `unlink(&temp)` stays a
-        // harmless NotFound no-op and `rebuild_index` still heals on
-        // restart — rather than orphaning the block outside the quota. It
-        // runs after the lock: a model thread reading the index never waits
-        // for it.
         drop(index);
+        if let Some(seg_name) = dead_seg_to_unlink {
+            let _ = shared.root.unlink(&seg_name);
+        }
         {
             #[cfg(test)]
             let injected = shared.maybe_fail_persist(PersistFaultStage::SyncDir);
@@ -4967,11 +5354,16 @@ fn refuse_unless_room_with_reserved(
         .map_err(|_| "cold-cache index mutex poisoned".to_string())?;
     let self_existing = replace_key
         .and_then(|key| index.entries.get(&key))
+        .filter(|entry| entry.segment.is_none())
         .map_or(0, |entry| entry.size);
     let mut reserved_growth = 0u64;
     let mut incoming_total = incoming;
     for &(pk, psize) in batch_reserved {
-        let existing = index.entries.get(&pk).map_or(0, |entry| entry.size);
+        let existing = index
+            .entries
+            .get(&pk)
+            .filter(|entry| entry.segment.is_none())
+            .map_or(0, |entry| entry.size);
         // Reserve only positive quota growth from earlier uncommitted
         // replacements: if a shrinking replacement fails in Phase 2/3, the
         // larger old file stays indexed and any later write admitted on its
@@ -4995,22 +5387,19 @@ fn refuse_unless_room_with_reserved(
 }
 
 /// RAII charge holding one slot in `Shared::queued_blocks` while a popped
-/// Windows block-lane job's host staging memory (raw `ColdCacheBlock` or
-/// encoded `Vec<u8>`) is still live. Dropping releases the slot exactly once,
-/// preventing leaks or underflow on any error/stop/early-return path.
-#[cfg(windows)]
+/// block-lane job's host staging memory (raw `ColdCacheBlock` or encoded
+/// buffer) is still live. Dropping releases the slot exactly once, preventing
+/// leaks or underflow on any error/stop/early-return path.
 struct QueuedSlotGuard {
     shared: Arc<Shared>,
 }
 
-#[cfg(windows)]
 impl QueuedSlotGuard {
     fn new(shared: Arc<Shared>) -> Self {
         Self { shared }
     }
 }
 
-#[cfg(windows)]
 impl Drop for QueuedSlotGuard {
     fn drop(&mut self) {
         self.shared.queued_blocks.fetch_sub(1, Ordering::AcqRel);
@@ -5019,55 +5408,32 @@ impl Drop for QueuedSlotGuard {
 
 enum NextJob {
     State(StateJob),
-    #[cfg(not(windows))]
-    Lane(WriteJob),
-    #[cfg(windows)]
     Lane(WriteJob, QueuedSlotGuard),
 }
 
-/// Peeked jobs held back by the Windows batch collector so neither a state job
-/// nor a non-batchable block-lane job (Barrier, Sidecar, PauseForTest, or
-/// duplicate key) is ever reordered, lost, or miscounted in `queued_blocks`.
+/// Peeked jobs held back by a batch collector so neither a state job nor a
+/// non-batchable block-lane job (Barrier, Sidecar, PauseForTest, duplicate
+/// key, or `MakeRoom::Refuse`) is ever reordered, lost, or miscounted in
+/// `queued_blocks`.
 #[derive(Default)]
 struct PendingJobs {
-    #[cfg(windows)]
     state: Option<StateJob>,
-    #[cfg(windows)]
     lane: Option<(WriteJob, QueuedSlotGuard)>,
 }
 
 impl PendingJobs {
     fn take_state(&mut self) -> Option<StateJob> {
-        #[cfg(windows)]
-        {
-            self.state.take()
-        }
-        #[cfg(not(windows))]
-        {
-            None
-        }
+        self.state.take()
     }
 
-    #[cfg(windows)]
     fn take_lane(&mut self) -> Option<(WriteJob, QueuedSlotGuard)> {
         self.lane.take()
     }
 }
 
-/// Single dequeue site for the block lane on non-Windows targets so
-/// `queued_blocks` stays in exact 1-to-1 correspondence with items inside the
-/// `blocks` channel.
-#[cfg(not(windows))]
-fn recv_block_lane(shared: &Shared, blocks: &Receiver<WriteJob>) -> Option<WriteJob> {
-    let job = blocks.try_recv().ok()?;
-    shared.queued_blocks.fetch_sub(1, Ordering::AcqRel);
-    Some(job)
-}
-
-/// Single dequeue site for the block lane on Windows, transferring ownership of
-/// the job's `queued_blocks` charge into a [`QueuedSlotGuard`] so batched jobs
-/// keep their staging slot charged until their host buffers are released.
-#[cfg(windows)]
+/// Single dequeue site for the block lane, transferring ownership of the job's
+/// `queued_blocks` charge into a [`QueuedSlotGuard`] so batched jobs keep their
+/// staging slot charged until their host buffers are released.
 fn recv_block_lane_guarded(
     shared: &Arc<Shared>,
     blocks: &Receiver<WriteJob>,
@@ -5090,19 +5456,11 @@ fn next_job(
     if let Ok(job) = states.try_recv() {
         return Some(NextJob::State(job));
     }
-    #[cfg(windows)]
-    {
-        if let Some((job, slot)) = pending.take_lane() {
-            return Some(NextJob::Lane(job, slot));
-        }
-        let (job, slot) = recv_block_lane_guarded(shared, blocks)?;
-        Some(NextJob::Lane(job, slot))
+    if let Some((job, slot)) = pending.take_lane() {
+        return Some(NextJob::Lane(job, slot));
     }
-    #[cfg(not(windows))]
-    {
-        let job = recv_block_lane(shared, blocks)?;
-        Some(NextJob::Lane(job))
-    }
+    let (job, slot) = recv_block_lane_guarded(shared, blocks)?;
+    Some(NextJob::Lane(job, slot))
 }
 
 #[cfg(windows)]
@@ -5654,6 +6012,7 @@ fn commit_synced_temp(
         IndexEntry {
             group,
             file_name: destination.to_string(),
+            segment: None,
             size,
             last_access: now_tick(),
         },
@@ -6122,6 +6481,533 @@ fn wake_after_landing(shared: &Shared) {
     }
 }
 
+enum SegmentBatchJob {
+    Untracked {
+        block: ColdCacheBlock,
+        slot: QueuedSlotGuard,
+    },
+    Tracked {
+        job: Box<TrackedBlock>,
+        slot: QueuedSlotGuard,
+    },
+}
+
+impl SegmentBatchJob {
+    fn key(&self) -> ColdCacheKey {
+        match self {
+            Self::Untracked { block, .. } => block.key,
+            Self::Tracked { job, .. } => job.block.key,
+        }
+    }
+
+    fn room(&self) -> MakeRoom {
+        match self {
+            Self::Untracked { .. } => MakeRoom::Evict,
+            Self::Tracked { job, .. } => job.room,
+        }
+    }
+
+    fn est_slot_bytes(&self) -> u64 {
+        let enc = match self {
+            Self::Untracked { block, .. } => block.encoded_len(),
+            Self::Tracked { job, .. } => job.block.encoded_len(),
+        };
+        usize::try_from(enc)
+            .ok()
+            .and_then(segment::record_slot_bytes)
+            .unwrap_or(u64::MAX)
+    }
+}
+
+struct PreparedSegmentRecord {
+    key: ColdCacheKey,
+    payload_len: u64,
+    slot_bytes: u64,
+    last_access: u128,
+    buf: aligned_io::AlignedIoBuf,
+    tracked_done: Option<Sender<Landed>>,
+    slot: QueuedSlotGuard,
+}
+
+fn create_and_activate_segment(
+    shared: &Shared,
+    prealloc_bytes: u64,
+) -> Result<(), PersistError> {
+    let seg_id = {
+        let mut index = shared
+            .index
+            .lock()
+            .map_err(|_| "cold-cache index mutex poisoned".to_string())?;
+        index.segments.allocate_seg_id()
+    };
+    let file_name = segment::segment_file_name(seg_id);
+    let created_ns = now_tick();
+    let file = shared
+        .root
+        .create_segment_exclusive(&file_name)
+        .map_err(|e| PersistError::io("create cold-cache segment", e))?;
+    let init_res: Result<(), PersistError> = (|| {
+        aligned_io::preallocate_segment(&file, prealloc_bytes);
+        let header = segment::encode_segment_header(seg_id, created_ns)
+            .map_err(|e| PersistError::io("encode cold-cache segment header", e))?;
+        aligned_io::pwrite_all(&file, 0, header.as_slice())
+            .map_err(|e| PersistError::io("write cold-cache segment header", e))?;
+        sync_payload(&file).map_err(|e| PersistError::io("sync cold-cache segment header", e))?;
+        shared
+            .sync()
+            .map_err(|e| PersistError::io("sync cold-cache directory for segment", e))?;
+        Ok(())
+    })();
+    if let Err(err) = init_res {
+        drop(file);
+        let _ = shared.root.unlink(&file_name);
+        return Err(err);
+    }
+    let mut index = shared
+        .index
+        .lock()
+        .map_err(|_| "cold-cache index mutex poisoned".to_string())?;
+    index.segments.segments.insert(
+        seg_id,
+        segment::SegmentMeta {
+            id: seg_id,
+            file_name,
+            file: Arc::new(file),
+            write_cursor: segment::SEGMENT_HEADER_BYTES,
+            sealed: false,
+            max_last_access: created_ns,
+            live_keys: HashSet::new(),
+        },
+    );
+    index.segments.active_seg_id = Some(seg_id);
+    index.total_bytes = index
+        .total_bytes
+        .saturating_add(segment::SEGMENT_HEADER_BYTES);
+    Ok(())
+}
+
+/// Coalesced `F_NOCACHE` append-only segment writer for [`ColdStorageMode::Segmented`].
+///
+/// Greedily drains up to [`segment::MAX_SEGMENT_WRITE_BATCH`] queued KV blocks,
+/// encodes them into 16 KiB-aligned `MLXCREC1` buffers (dropping raw blocks
+/// immediately while holding [`QueuedSlotGuard`] so live host staging stays
+/// bounded to `queue_depth`), issues a single `pwritev` + single `fsync`, and
+/// commits all entries under one `index` lock acquisition.
+fn persist_segment_batch(
+    shared: &Arc<Shared>,
+    blocks: &Receiver<WriteJob>,
+    states: &Receiver<StateJob>,
+    pending: &mut PendingJobs,
+    segment_bytes: u64,
+    first: SegmentBatchJob,
+    failed: &mut bool,
+) {
+    let batch_room = first.room();
+    let max_batch_bytes = segment::MAX_SEGMENT_BATCH_BYTES
+        .min(
+            segment_bytes
+                .saturating_sub(segment::SEGMENT_HEADER_BYTES)
+                .max(aligned_io::IO_ALIGN as u64),
+        )
+        .min(
+            shared
+                .quota_bytes
+                .saturating_sub(segment::SEGMENT_HEADER_BYTES)
+                .max(aligned_io::IO_ALIGN as u64),
+        );
+
+    let mut seen_keys = HashSet::new();
+    seen_keys.insert(first.key());
+    let mut est_bytes = first.est_slot_bytes();
+    let mut jobs = Vec::with_capacity(segment::MAX_SEGMENT_WRITE_BATCH);
+    jobs.push(first);
+
+    // Only coalesce `MakeRoom::Evict` jobs together so `MakeRoom::Refuse`
+    // tracked writes retain exact per-write admission/refusal semantics.
+    if batch_room == MakeRoom::Evict {
+        while jobs.len() < segment::MAX_SEGMENT_WRITE_BATCH && est_bytes < max_batch_bytes {
+            if shared.stopped.load(Ordering::Acquire) {
+                break;
+            }
+            if pending.state.is_none()
+                && let Ok(st) = states.try_recv()
+            {
+                pending.state = Some(st);
+                break;
+            }
+            let next = pending
+                .take_lane()
+                .or_else(|| recv_block_lane_guarded(shared, blocks));
+            let Some((job, slot)) = next else {
+                break;
+            };
+            match job {
+                WriteJob::Block(block) => {
+                    let item = SegmentBatchJob::Untracked { block, slot };
+                    let item_est = item.est_slot_bytes();
+                    if !seen_keys.contains(&item.key())
+                        && est_bytes.saturating_add(item_est) <= max_batch_bytes
+                    {
+                        seen_keys.insert(item.key());
+                        est_bytes = est_bytes.saturating_add(item_est);
+                        jobs.push(item);
+                    } else if let SegmentBatchJob::Untracked { block, slot } = item {
+                        pending.lane = Some((WriteJob::Block(block), slot));
+                        break;
+                    }
+                }
+                WriteJob::Tracked(tjob) if tjob.room == MakeRoom::Evict => {
+                    let item = SegmentBatchJob::Tracked { job: tjob, slot };
+                    let item_est = item.est_slot_bytes();
+                    if !seen_keys.contains(&item.key())
+                        && est_bytes.saturating_add(item_est) <= max_batch_bytes
+                    {
+                        seen_keys.insert(item.key());
+                        est_bytes = est_bytes.saturating_add(item_est);
+                        jobs.push(item);
+                    } else if let SegmentBatchJob::Tracked { job: tjob, slot } = item {
+                        pending.lane = Some((WriteJob::Tracked(tjob), slot));
+                        break;
+                    }
+                }
+                other => {
+                    pending.lane = Some((other, slot));
+                    break;
+                }
+            }
+        }
+    }
+
+    // Phase 1: validate and encode into 16 KiB-aligned buffers; drop raw
+    // `ColdCacheBlock`s right away while keeping each `QueuedSlotGuard` alive.
+    let mut prepared = Vec::with_capacity(jobs.len());
+    let mut any_early_tracked_fail = false;
+    for item in jobs {
+        let (block, tracked_done, slot) = match item {
+            SegmentBatchJob::Untracked { block, slot } => (block, None, slot),
+            SegmentBatchJob::Tracked { job, slot } => {
+                if shared.tracked_failed.load(Ordering::Acquire) {
+                    shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
+                    *failed = true;
+                    drop(slot);
+                    let _ = job.done.send(Landed::Block {
+                        key: job.block.key,
+                        ok: false,
+                    });
+                    any_early_tracked_fail = true;
+                    continue;
+                }
+                (job.block, Some(job.done), slot)
+            }
+        };
+        let key = block.key;
+        let fp = block.fingerprint;
+        let last_access = now_tick();
+        let encoded_res = block
+            .validate()
+            .and_then(|()| encode_block(&block))
+            .and_then(|payload| {
+                let payload_len = payload.len() as u64;
+                segment::encode_record_aligned(key, fp, &payload, last_access)
+                    .map(|(buf, slot_bytes)| (buf, payload_len, slot_bytes))
+                    .map_err(|e| format!("encode segment record: {e}"))
+            });
+        drop(block);
+        match encoded_res {
+            Ok((buf, payload_len, slot_bytes)) => {
+                prepared.push(PreparedSegmentRecord {
+                    key,
+                    payload_len,
+                    slot_bytes,
+                    last_access,
+                    buf,
+                    tracked_done,
+                    slot,
+                });
+            }
+            Err(_) => {
+                shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
+                *failed = true;
+                if let Some(done) = tracked_done {
+                    shared.tracked_failed.store(true, Ordering::Release);
+                    drop(slot);
+                    let _ = done.send(Landed::Block { key, ok: false });
+                    any_early_tracked_fail = true;
+                } else {
+                    drop(slot);
+                }
+            }
+        }
+    }
+    if any_early_tracked_fail {
+        wake_after_landing(shared);
+    }
+    if prepared.is_empty() {
+        return;
+    }
+
+    let fail_prepared = |prepared: Vec<PreparedSegmentRecord>,
+                         is_space_err: bool,
+                         failed: &mut bool| {
+        let mut tracked_notified = false;
+        let mut notifications = Vec::new();
+        for rec in prepared {
+            shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
+            *failed = true;
+            if let Some(done) = rec.tracked_done {
+                if !is_space_err {
+                    shared.tracked_failed.store(true, Ordering::Release);
+                }
+                notifications.push((rec.key, done));
+            }
+            drop(rec.buf);
+            drop(rec.slot);
+        }
+        for (key, done) in notifications {
+            let _ = done.send(Landed::Block { key, ok: false });
+            tracked_notified = true;
+        }
+        if tracked_notified {
+            wake_after_landing(shared);
+        }
+    };
+
+    let batch_bytes: u64 = prepared
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.slot_bytes));
+
+    // Phase 2: select or rotate the active segment and satisfy quota/reserve.
+    let active_fits = shared
+        .index
+        .lock()
+        .ok()
+        .and_then(|index| {
+            let id = index.segments.active_seg_id?;
+            let seg = index.segments.segments.get(&id)?;
+            Some(
+                !seg.sealed
+                    && seg
+                        .write_cursor
+                        .saturating_add(batch_bytes)
+                        <= segment_bytes,
+            )
+        })
+        .unwrap_or(false);
+
+    if !active_fits {
+        if let Ok(mut index) = shared.index.lock()
+            && let Some(old_id) = index.segments.active_seg_id.take()
+            && let Some(old_seg) = index.segments.segments.get_mut(&old_id)
+        {
+            old_seg.sealed = true;
+        }
+        let needed = segment::SEGMENT_HEADER_BYTES.saturating_add(batch_bytes);
+        let room_res = match batch_room {
+            MakeRoom::Evict => evict_for_write_for(shared, None, needed),
+            MakeRoom::Refuse => refuse_unless_room_for(shared, None, needed),
+        };
+        if room_res.is_err() {
+            fail_prepared(prepared, true, failed);
+            return;
+        }
+        if let Err(err) = create_and_activate_segment(shared, segment_bytes.max(needed)) {
+            fail_prepared(prepared, err.space, failed);
+            return;
+        }
+    } else {
+        let room_res = match batch_room {
+            MakeRoom::Evict => evict_for_write_for(shared, None, batch_bytes),
+            MakeRoom::Refuse => refuse_unless_room_for(shared, None, batch_bytes),
+        };
+        if room_res.is_err() {
+            fail_prepared(prepared, true, failed);
+            return;
+        }
+        // Tight-quota Pass 3 eviction may have reclaimed the active segment.
+        let still_active = shared
+            .index
+            .lock()
+            .ok()
+            .is_some_and(|index| index.segments.active_seg_id.is_some());
+        if !still_active {
+            let needed = segment::SEGMENT_HEADER_BYTES.saturating_add(batch_bytes);
+            let room_res = match batch_room {
+                MakeRoom::Evict => evict_for_write_for(shared, None, needed),
+                MakeRoom::Refuse => refuse_unless_room_for(shared, None, needed),
+            };
+            if room_res.is_err() {
+                fail_prepared(prepared, true, failed);
+                return;
+            }
+            if let Err(err) = create_and_activate_segment(shared, segment_bytes.max(needed)) {
+                fail_prepared(prepared, err.space, failed);
+                return;
+            }
+        }
+    }
+
+    // Phase 3: lock `active_seg_busy`, issue ONE `pwritev_all` + ONE `fsync`,
+    // then publish all records under one `index` lock acquisition.
+    let target = shared.index.lock().ok().and_then(|mut index| {
+        let seg_id = index.segments.active_seg_id?;
+        let (file_name, file, cursor) = {
+            let seg = index.segments.segments.get(&seg_id)?;
+            (seg.file_name.clone(), Arc::clone(&seg.file), seg.write_cursor)
+        };
+        index.segments.active_seg_busy = true;
+        Some((seg_id, file_name, file, cursor))
+    });
+    let Some((seg_id, seg_file_name, seg_file, start_cursor)) = target else {
+        fail_prepared(prepared, false, failed);
+        return;
+    };
+
+    let io_res: std::io::Result<()> = (|| {
+        let slices: Vec<&[u8]> = prepared
+            .iter()
+            .filter_map(|r| {
+                let len = usize::try_from(r.slot_bytes).ok()?;
+                Some(&r.buf.as_slice()[..len])
+            })
+            .collect();
+        if slices.len() != prepared.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "segment batch slot size overflow",
+            ));
+        }
+        aligned_io::pwritev_all(&seg_file, start_cursor, &slices)?;
+        {
+            #[cfg(test)]
+            shared.maybe_fail_persist(PersistFaultStage::SyncPayload)?;
+        }
+        sync_payload(&seg_file)?;
+        aligned_io::fadvise_dontneed(&seg_file, start_cursor, batch_bytes);
+        Ok(())
+    })();
+
+    if let Err(err) = io_res {
+        let mut dead_unlink = None;
+        if let Ok(mut index) = shared.index.lock() {
+            index.segments.active_seg_busy = false;
+            if index.segments.active_seg_id == Some(seg_id) {
+                index.segments.active_seg_id = None;
+            }
+            if let Some(seg) = index.segments.segments.get_mut(&seg_id) {
+                seg.sealed = true;
+                if seg.live_keys.is_empty() {
+                    let bytes = seg.write_cursor;
+                    let name = seg.file_name.clone();
+                    index.segments.segments.remove(&seg_id);
+                    index.total_bytes = index.total_bytes.saturating_sub(bytes);
+                    dead_unlink = Some(name);
+                }
+            }
+        }
+        drop(seg_file);
+        if let Some(name) = dead_unlink {
+            let _ = shared.root.unlink(&name);
+        }
+        fail_prepared(prepared, is_space_io_error(&err), failed);
+        return;
+    }
+
+    let mut files_to_unlink: Vec<String> = Vec::new();
+    let mut tracked_acks: Vec<(ColdCacheKey, Sender<Landed>)> = Vec::new();
+    let mut total_payload_written = 0u64;
+
+    if let Ok(mut index) = shared.index.lock() {
+        index.segments.active_seg_busy = false;
+        let new_cursor = start_cursor.saturating_add(batch_bytes);
+        if let Some(seg) = index.segments.segments.get_mut(&seg_id) {
+            seg.write_cursor = new_cursor;
+        }
+        index.total_bytes = index.total_bytes.saturating_add(batch_bytes);
+
+        let mut rec_offset = start_cursor;
+        for rec in &prepared {
+            let loc = segment::SegmentLocation {
+                seg_id,
+                offset: rec_offset,
+                payload_len: rec.payload_len,
+                slot_bytes: rec.slot_bytes,
+            };
+            let old = index.entries.insert(
+                rec.key,
+                IndexEntry {
+                    group: ColdGroup::Kv,
+                    file_name: seg_file_name.clone(),
+                    segment: Some(loc),
+                    size: rec.slot_bytes,
+                    last_access: rec.last_access,
+                },
+            );
+            index
+                .segments
+                .record_live_key(seg_id, rec.key, rec.last_access);
+            if let Some(old_entry) = old {
+                match old_entry.segment {
+                    None => {
+                        index.total_bytes = index.total_bytes.saturating_sub(old_entry.size);
+                        files_to_unlink.push(old_entry.file_name);
+                    }
+                    Some(old_loc) if old_loc.seg_id != seg_id => {
+                        if let Some((dead_name, dead_bytes)) = index
+                            .segments
+                            .remove_live_key_and_take_if_dead(old_loc.seg_id, &rec.key)
+                        {
+                            index.total_bytes = index.total_bytes.saturating_sub(dead_bytes);
+                            files_to_unlink.push(dead_name);
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            #[cfg(test)]
+            if let Ok(mut log) = shared.commit_log.lock() {
+                log.push(rec.key);
+            }
+            total_payload_written = total_payload_written.saturating_add(rec.payload_len);
+            rec_offset = rec_offset.saturating_add(rec.slot_bytes);
+        }
+
+        if new_cursor >= segment_bytes {
+            if let Some(seg) = index.segments.segments.get_mut(&seg_id) {
+                seg.sealed = true;
+            }
+            if index.segments.active_seg_id == Some(seg_id) {
+                index.segments.active_seg_id = None;
+            }
+        }
+    }
+
+    shared
+        .stats
+        .bytes_written
+        .fetch_add(total_payload_written, Ordering::Relaxed);
+
+    for name in files_to_unlink {
+        let _ = shared.root.unlink(&name);
+    }
+
+    // Drop aligned buffers + `QueuedSlotGuard`s BEFORE sending tracked acks so
+    // callers immediately observe freed queue slots.
+    for rec in prepared {
+        if let Some(done) = rec.tracked_done {
+            tracked_acks.push((rec.key, done));
+        }
+        drop(rec.buf);
+        drop(rec.slot);
+    }
+    let any_tracked = !tracked_acks.is_empty();
+    for (key, done) in tracked_acks {
+        let _ = done.send(Landed::Block { key, ok: true });
+    }
+    if any_tracked {
+        wake_after_landing(shared);
+    }
+}
+
 /// The single writer thread. It sleeps on the wake channel while both lanes
 /// are empty, and stops once [`ColdCacheManager::close`] set `stopped` or
 /// every manager is gone (after finishing what was queued).
@@ -6223,30 +7109,79 @@ fn writer_loop(
                 });
                 wake_after_landing(shared);
             }
-            #[cfg(windows)]
             Some(NextJob::Lane(lane_job, slot)) => match lane_job {
-                WriteJob::Block(block) => {
-                    persist_block_or_batch_windows(
-                        shared,
-                        blocks,
-                        states,
-                        &mut pending,
-                        &mut flush_pool,
-                        BatchBlockJob::Untracked { block, slot },
-                        &mut failed,
-                    );
-                }
-                WriteJob::Tracked(job) => {
-                    persist_block_or_batch_windows(
-                        shared,
-                        blocks,
-                        states,
-                        &mut pending,
-                        &mut flush_pool,
-                        BatchBlockJob::Tracked { job, slot },
-                        &mut failed,
-                    );
-                }
+                WriteJob::Block(block) => match shared.storage_mode {
+                    ColdStorageMode::Segmented { segment_bytes } => {
+                        persist_segment_batch(
+                            shared,
+                            blocks,
+                            states,
+                            &mut pending,
+                            segment_bytes,
+                            SegmentBatchJob::Untracked { block, slot },
+                            &mut failed,
+                        );
+                    }
+                    ColdStorageMode::PerObject => {
+                        #[cfg(windows)]
+                        {
+                            persist_block_or_batch_windows(
+                                shared,
+                                blocks,
+                                states,
+                                &mut pending,
+                                &mut flush_pool,
+                                BatchBlockJob::Untracked { block, slot },
+                                &mut failed,
+                            );
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            drop(slot);
+                            record(persist_block(shared, &block).is_ok(), &mut failed);
+                        }
+                    }
+                },
+                WriteJob::Tracked(job) => match shared.storage_mode {
+                    ColdStorageMode::Segmented { segment_bytes } => {
+                        persist_segment_batch(
+                            shared,
+                            blocks,
+                            states,
+                            &mut pending,
+                            segment_bytes,
+                            SegmentBatchJob::Tracked { job, slot },
+                            &mut failed,
+                        );
+                    }
+                    ColdStorageMode::PerObject => {
+                        #[cfg(windows)]
+                        {
+                            persist_block_or_batch_windows(
+                                shared,
+                                blocks,
+                                states,
+                                &mut pending,
+                                &mut flush_pool,
+                                BatchBlockJob::Tracked { job, slot },
+                                &mut failed,
+                            );
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            drop(slot);
+                            let ok = persist_tracked(shared, || {
+                                persist_block_in(shared, &job.block, job.room)
+                            });
+                            record(ok, &mut failed);
+                            let _ = job.done.send(Landed::Block {
+                                key: job.block.key,
+                                ok,
+                            });
+                            wake_after_landing(shared);
+                        }
+                    }
+                },
                 WriteJob::Sidecar(sidecar) => {
                     record(persist_sidecar(shared, &sidecar).is_ok(), &mut failed);
                     drop(slot);
@@ -6263,37 +7198,6 @@ fn writer_loop(
                 #[cfg(any(test, feature = "test-hooks"))]
                 WriteJob::PauseForTest { entered, release } => {
                     drop(slot);
-                    let _ = entered.send(());
-                    let _ = release.recv();
-                }
-            },
-            #[cfg(not(windows))]
-            Some(NextJob::Lane(lane_job)) => match lane_job {
-                WriteJob::Block(block) => {
-                    record(persist_block(shared, &block).is_ok(), &mut failed);
-                }
-                WriteJob::Tracked(job) => {
-                    let ok =
-                        persist_tracked(shared, || persist_block_in(shared, &job.block, job.room));
-                    record(ok, &mut failed);
-                    let _ = job.done.send(Landed::Block {
-                        key: job.block.key,
-                        ok,
-                    });
-                    wake_after_landing(shared);
-                }
-                WriteJob::Sidecar(sidecar) => {
-                    record(persist_sidecar(shared, &sidecar).is_ok(), &mut failed);
-                }
-                // Every earlier job has already been persisted (FIFO lane, state
-                // lane first, single consumer), so the ack reports whether all of
-                // them succeeded. A gone receiver (drain timed out) is fine.
-                WriteJob::Barrier(ack) => {
-                    let _ = ack.send(!failed);
-                    failed = false;
-                }
-                #[cfg(any(test, feature = "test-hooks"))]
-                WriteJob::PauseForTest { entered, release } => {
                     let _ = entered.send(());
                     let _ = release.recv();
                 }
@@ -6352,7 +7256,6 @@ fn refuse_queued(
                 });
                 landed = true;
             }
-            #[cfg(windows)]
             NextJob::Lane(lane_job, slot) => {
                 drop(slot);
                 match lane_job {
@@ -6371,22 +7274,6 @@ fn refuse_queued(
                     WriteJob::PauseForTest { .. } => {}
                 }
             }
-            #[cfg(not(windows))]
-            NextJob::Lane(lane_job) => match lane_job {
-                WriteJob::Tracked(job) => {
-                    let _ = job.done.send(Landed::Block {
-                        key: job.block.key,
-                        ok: false,
-                    });
-                    landed = true;
-                }
-                WriteJob::Barrier(ack) => {
-                    let _ = ack.send(false);
-                }
-                WriteJob::Block(_) | WriteJob::Sidecar(_) => {}
-                #[cfg(any(test, feature = "test-hooks"))]
-                WriteJob::PauseForTest { .. } => {}
-            },
         }
     }
     if landed {
@@ -6795,36 +7682,54 @@ fn evict_for_write_for(
             shared.quota_bytes
         ));
     }
-    // When overwriting an existing key, charge only the net delta against the
-    // logical quota and never evict `replace_key` itself: its old file stays
-    // intact on disk until the replacement temp file atomically renames over
-    // it, and replacing an identical-size state blob evicts zero objects even
-    // at full quota.
+    // When overwriting an existing per-object key, charge only the net delta
+    // against the logical quota and never evict `replace_key` itself: its old
+    // file stays intact on disk until the replacement temp file atomically
+    // renames over it, and replacing an identical-size state blob evicts zero
+    // objects even at full quota. (Segment overwrites append to a segment and
+    // do not reclaim the old segment in place, so only non-segment entries get
+    // an in-place credit.)
     let mut existing_size = replace_key
         .and_then(|key| index.entries.get(&key))
+        .filter(|entry| entry.segment.is_none())
         .map_or(0, |entry| entry.size);
-    // Everything still indexed and not yet ruled out is the most this eviction
-    // can reclaim — an UPPER bound, not a promise. An entry whose file another
-    // process already deleted counts its size here and frees nothing when
-    // cleared, so a single estimate taken up front can clear the bar while the
-    // real reclaim falls short. Re-tested at the top of every iteration
-    // instead, against what actually remains: the bound drops by the entry's
-    // own size whether that entry was cleared or found unclearable, so it
-    // converges on the truth as stale entries are discovered.
     let mut unclearable = held_keys(shared);
     if let Some(key) = replace_key {
         unclearable.insert(key);
     }
-    let compute_reclaimable = |index: &CacheIndex, unclearable: &HashSet<ColdCacheKey>| {
-        index.total_bytes.saturating_sub(
-            unclearable
-                .iter()
-                .filter_map(|key| index.entries.get(key))
-                .map(|entry| entry.size)
-                .sum::<u64>(),
-        )
+    let mut unclearable_segs: HashSet<u64> = HashSet::new();
+    let compute_reclaimable = |index: &CacheIndex,
+                               unclearable: &HashSet<ColdCacheKey>,
+                               unclearable_segs: &HashSet<u64>| {
+        if index.segments.segments.is_empty() {
+            return index.total_bytes.saturating_sub(
+                unclearable
+                    .iter()
+                    .filter_map(|key| index.entries.get(key))
+                    .map(|entry| entry.size)
+                    .sum::<u64>(),
+            );
+        }
+        let legacy_reclaimable: u64 = index
+            .entries
+            .iter()
+            .filter(|&(key, entry)| entry.segment.is_none() && !unclearable.contains(key))
+            .map(|(_, entry)| entry.size)
+            .sum();
+        let seg_reclaimable: u64 = index
+            .segments
+            .segments
+            .values()
+            .filter(|seg| {
+                !unclearable_segs.contains(&seg.id)
+                    && !index.segments.is_busy_active(seg.id)
+                    && seg.live_keys.is_disjoint(unclearable)
+            })
+            .map(|seg| seg.write_cursor)
+            .sum();
+        legacy_reclaimable.saturating_add(seg_reclaimable)
     };
-    let mut reclaimable = compute_reclaimable(&index, &unclearable);
+    let mut reclaimable = compute_reclaimable(&index, &unclearable, &unclearable_segs);
     while index
         .total_bytes
         .saturating_sub(existing_size)
@@ -6840,19 +7745,19 @@ fn evict_for_write_for(
                 .held
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut added_any = false;
             for &key in held.keys() {
-                if unclearable.insert(key)
-                    && let Some(entry) = index.entries.get(&key)
-                {
-                    reclaimable = reclaimable.saturating_sub(entry.size);
+                if unclearable.insert(key) {
+                    added_any = true;
                 }
+            }
+            if added_any {
+                reclaimable = compute_reclaimable(&index, &unclearable, &unclearable_segs);
             }
         }
         // Refuse before destroying one more live entry for a write the
         // survivors can no longer make room for on either axis (quota or
-        // free disk space). Past this point every eviction is pure loss: the
-        // write fails either way, and what it takes with it is warm cache
-        // someone was about to reuse.
+        // free disk space).
         if index
             .total_bytes
             .saturating_sub(existing_size)
@@ -6865,18 +7770,13 @@ fn evict_for_write_for(
         if available.saturating_add(reclaimable) < shared.reserve_bytes.saturating_add(incoming) {
             return Err("insufficient disk space for cold-cache write".to_string());
         }
-        let Some((key, candidate_size)) = index
-            .entries
-            .iter()
-            .filter(|&(key, _)| !unclearable.contains(key))
-            .min_by_key(|(_, entry)| entry.last_access)
-            .map(|(&key, entry)| (key, entry.size))
-        else {
-            return Err("insufficient disk space for cold-cache write".to_string());
-        };
-        reclaimable = reclaimable.saturating_sub(candidate_size);
-        if !clear_key(shared, &mut index, &mut unclearable, key) {
-            continue;
+        match clear_oldest_victim(shared, &mut index, &mut unclearable, &mut unclearable_segs) {
+            None => return Err("insufficient disk space for cold-cache write".to_string()),
+            Some(false) => {
+                reclaimable = compute_reclaimable(&index, &unclearable, &unclearable_segs);
+                continue;
+            }
+            Some(true) => {}
         }
         // Release `shared.index` across `shared.space()` so concurrent index
         // readers (e.g. `contains_in`) never block behind `statvfs` and test
@@ -6890,8 +7790,9 @@ fn evict_for_write_for(
             .map_err(|_| "cold-cache index mutex poisoned".to_string())?;
         existing_size = replace_key
             .and_then(|key| index.entries.get(&key))
+            .filter(|entry| entry.segment.is_none())
             .map_or(0, |entry| entry.size);
-        reclaimable = compute_reclaimable(&index, &unclearable);
+        reclaimable = compute_reclaimable(&index, &unclearable, &unclearable_segs);
     }
     Ok(())
 }
@@ -6963,21 +7864,204 @@ fn clear_key(
     true
 }
 
+/// Evicts one `.coldseg` segment under the canonical `index -> held` lock
+/// order. Never unlinks a segment containing any held key or currently active
+/// `pwritev` batch. Open readers holding `Arc<File>` stay valid on Unix until
+/// their read finishes.
+fn clear_segment(
+    shared: &Shared,
+    index: &mut CacheIndex,
+    unclearable: &mut HashSet<ColdCacheKey>,
+    unclearable_segs: &mut HashSet<u64>,
+    seg_id: u64,
+) -> bool {
+    if index.segments.is_busy_active(seg_id) {
+        unclearable_segs.insert(seg_id);
+        return false;
+    }
+    let Some(file_name) = index
+        .segments
+        .segments
+        .get(&seg_id)
+        .map(|seg| seg.file_name.clone())
+    else {
+        return false;
+    };
+    let held = shared
+        .held
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(seg) = index.segments.segments.get(&seg_id) {
+        let mut any_held = false;
+        for &key in &seg.live_keys {
+            if held.contains_key(&key) {
+                unclearable.insert(key);
+                any_held = true;
+            }
+        }
+        if any_held {
+            drop(held);
+            unclearable_segs.insert(seg_id);
+            return false;
+        }
+    }
+    let cleared = match shared.root.stat_identity(&file_name) {
+        Some((_, kind)) => clear_entry(&shared.root, &file_name, kind),
+        None => entry_gone(shared.root.unlink(&file_name)),
+    };
+    if !cleared {
+        drop(held);
+        unclearable_segs.insert(seg_id);
+        return false;
+    }
+    let removed_seg = index.segments.segments.remove(&seg_id);
+    if index.segments.active_seg_id == Some(seg_id) {
+        index.segments.active_seg_id = None;
+    }
+    let mut removed_live = 0u64;
+    if let Some(seg) = removed_seg {
+        index.total_bytes = index.total_bytes.saturating_sub(seg.write_cursor);
+        for key in &seg.live_keys {
+            if index
+                .entries
+                .get(key)
+                .is_some_and(|e| e.segment.is_some_and(|loc| loc.seg_id == seg_id))
+            {
+                index.entries.remove(key);
+                removed_live += 1;
+            }
+        }
+    }
+    drop(held);
+    if removed_live > 0 {
+        shared
+            .stats
+            .evictions
+            .fetch_add(removed_live, Ordering::Relaxed);
+    }
+    true
+}
+
+/// Clears the next eviction victim across both per-object files and `.coldseg`
+/// segments:
+/// 1. Dead (0-live-key) non-busy segments first (zero live data lost).
+/// 2. Oldest unheld victim comparing per-object files vs sealed segments.
+/// 3. Tight-quota fallback: active non-busy segment if unheld.
+fn clear_oldest_victim(
+    shared: &Shared,
+    index: &mut CacheIndex,
+    unclearable: &mut HashSet<ColdCacheKey>,
+    unclearable_segs: &mut HashSet<u64>,
+) -> Option<bool> {
+    if index.segments.segments.is_empty() {
+        let &key = index
+            .entries
+            .iter()
+            .filter(|&(key, _)| !unclearable.contains(key))
+            .min_by_key(|(_, entry)| entry.last_access)
+            .map(|(key, _)| key)?;
+        return Some(clear_key(shared, index, unclearable, key));
+    }
+
+    // Pass 1: dead segments (0 live keys, not actively writing).
+    if let Some(dead_id) = index
+        .segments
+        .segments
+        .values()
+        .find(|seg| {
+            seg.live_keys.is_empty()
+                && !unclearable_segs.contains(&seg.id)
+                && !index.segments.is_busy_active(seg.id)
+        })
+        .map(|seg| seg.id)
+    {
+        return Some(clear_segment(
+            shared,
+            index,
+            unclearable,
+            unclearable_segs,
+            dead_id,
+        ));
+    }
+
+    // Pass 2: oldest unheld legacy/state file vs oldest unheld sealed segment.
+    let oldest_legacy = index
+        .entries
+        .iter()
+        .filter(|&(key, entry)| entry.segment.is_none() && !unclearable.contains(key))
+        .min_by_key(|(_, entry)| entry.last_access)
+        .map(|(&key, entry)| (key, entry.last_access));
+
+    let oldest_sealed_seg = index
+        .segments
+        .segments
+        .values()
+        .filter(|seg| {
+            seg.sealed
+                && !unclearable_segs.contains(&seg.id)
+                && !index.segments.is_busy_active(seg.id)
+                && seg.live_keys.is_disjoint(unclearable)
+        })
+        .min_by_key(|seg| seg.max_last_access)
+        .map(|seg| (seg.id, seg.max_last_access));
+
+    match (oldest_legacy, oldest_sealed_seg) {
+        (Some((key, leg_ts)), Some((seg_id, seg_ts))) => {
+            if leg_ts <= seg_ts {
+                Some(clear_key(shared, index, unclearable, key))
+            } else {
+                Some(clear_segment(
+                    shared,
+                    index,
+                    unclearable,
+                    unclearable_segs,
+                    seg_id,
+                ))
+            }
+        }
+        (Some((key, _)), None) => Some(clear_key(shared, index, unclearable, key)),
+        (None, Some((seg_id, _))) => Some(clear_segment(
+            shared,
+            index,
+            unclearable,
+            unclearable_segs,
+            seg_id,
+        )),
+        (None, None) => {
+            // Pass 3: tight-quota fallback — seal and reclaim the active segment
+            // if it is not busy and has no held/protected keys.
+            let active_id = index.segments.active_seg_id?;
+            let can_reclaim = index.segments.segments.get(&active_id).is_some_and(|seg| {
+                !unclearable_segs.contains(&seg.id)
+                    && !index.segments.is_busy_active(seg.id)
+                    && seg.live_keys.is_disjoint(unclearable)
+            });
+            if !can_reclaim {
+                return None;
+            }
+            Some(clear_segment(
+                shared,
+                index,
+                unclearable,
+                unclearable_segs,
+                active_id,
+            ))
+        }
+    }
+}
+
 /// Clears the least recently used object not in `unclearable` from the disk
 /// and the index: `None` when there is none, `Some(false)` when its name
 /// could not be cleared (it joins `unclearable`).
+#[cfg(test)]
+#[allow(dead_code)]
 fn clear_oldest(
     shared: &Shared,
     index: &mut CacheIndex,
     unclearable: &mut HashSet<ColdCacheKey>,
 ) -> Option<bool> {
-    let &key = index
-        .entries
-        .iter()
-        .filter(|&(key, _)| !unclearable.contains(key))
-        .min_by_key(|(_, entry)| entry.last_access)
-        .map(|(key, _)| key)?;
-    Some(clear_key(shared, index, unclearable, key))
+    let mut unclearable_segs = HashSet::new();
+    clear_oldest_victim(shared, index, unclearable, &mut unclearable_segs)
 }
 
 /// Cleanup after a failed load, under the same index lock the writer holds
@@ -7542,7 +8626,12 @@ fn payload_checksum<T: AsRef<[u8]>>(tensors: &[(String, T)]) -> String {
 
 fn rebuild_index(root: &RootDir) -> Result<CacheIndex, String> {
     let mut index = CacheIndex::default();
+    let mut segment_files: Vec<(u64, String)> = Vec::new();
     for name in root.entry_names()? {
+        if let Some(seg_id) = segment::parse_segment_file_name(&name) {
+            segment_files.push((seg_id, name));
+            continue;
+        }
         let Some((key, group)) = parse_object_name(&name) else {
             if is_cold_cache_temp_file(&name) || is_retired_gdn_sidecar(&name) {
                 let _ = root.unlink(&name);
@@ -7557,12 +8646,115 @@ fn rebuild_index(root: &RootDir) -> Result<CacheIndex, String> {
             IndexEntry {
                 group,
                 file_name: name,
+                segment: None,
                 size,
                 last_access,
             },
         );
         index.total_bytes = index.total_bytes.saturating_add(size);
     }
+
+    // Recover `.coldseg` segments in ascending `seg_id` order so newer segments
+    // supersede older ones and torn tails are trimmed cleanly.
+    segment_files.sort_by_key(|(id, _)| *id);
+    let mut next_seg_id = 0u64;
+    for (seg_id, name) in segment_files {
+        next_seg_id = next_seg_id.max(seg_id.saturating_add(1));
+        let Ok(file) = root.open_existing(&name) else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        let file_len = meta.len();
+        let Some((created_ns, clean_cursor, records)) =
+            segment::scan_segment_for_recovery(&file, seg_id, file_len)
+        else {
+            drop(file);
+            let _ = root.unlink(&name);
+            continue;
+        };
+        if records.is_empty() {
+            drop(file);
+            let _ = root.unlink(&name);
+            continue;
+        }
+        index.segments.segments.insert(
+            seg_id,
+            segment::SegmentMeta {
+                id: seg_id,
+                file_name: name.clone(),
+                file: Arc::new(file),
+                write_cursor: clean_cursor,
+                sealed: true,
+                max_last_access: created_ns,
+                live_keys: HashSet::new(),
+            },
+        );
+        for rec in records {
+            let supersedes = match index.entries.get(&rec.key) {
+                None => true,
+                Some(existing) => rec.last_access >= existing.last_access,
+            };
+            if !supersedes {
+                continue;
+            }
+            let loc = segment::SegmentLocation {
+                seg_id,
+                offset: rec.offset,
+                payload_len: rec.payload_len,
+                slot_bytes: rec.slot_bytes,
+            };
+            if let Some(old) = index.entries.insert(
+                rec.key,
+                IndexEntry {
+                    group: ColdGroup::Kv,
+                    file_name: name.clone(),
+                    segment: Some(loc),
+                    size: rec.slot_bytes,
+                    last_access: rec.last_access,
+                },
+            ) {
+                match old.segment {
+                    None => {
+                        index.total_bytes = index.total_bytes.saturating_sub(old.size);
+                        let _ = root.unlink(&old.file_name);
+                    }
+                    Some(old_loc) if old_loc.seg_id != seg_id => {
+                        if let Some(old_seg) = index.segments.segments.get_mut(&old_loc.seg_id) {
+                            old_seg.live_keys.remove(&rec.key);
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            index
+                .segments
+                .record_live_key(seg_id, rec.key, rec.last_access);
+        }
+    }
+
+    // Reclaim any recovered segments whose entries were completely superseded,
+    // and add surviving segment footprints to `index.total_bytes`.
+    let dead_ids: Vec<u64> = index
+        .segments
+        .segments
+        .values()
+        .filter(|seg| seg.live_keys.is_empty())
+        .map(|seg| seg.id)
+        .collect();
+    for dead_id in dead_ids {
+        if let Some(seg) = index.segments.segments.remove(&dead_id) {
+            let file_name = seg.file_name.clone();
+            drop(seg);
+            let _ = root.unlink(&file_name);
+        }
+    }
+    for seg in index.segments.segments.values() {
+        index.total_bytes = index.total_bytes.saturating_add(seg.write_cursor);
+    }
+    index.segments.next_seg_id = next_seg_id;
+
     Ok(index)
 }
 
@@ -8523,6 +9715,7 @@ mod write_decomposition_bench {
                 IndexEntry {
                     group,
                     file_name: destination.clone(),
+                    segment: None,
                     size,
                     last_access: now_tick(),
                 },
@@ -17577,6 +18770,530 @@ mod tests {
         for key in &keys {
             assert!(manager.load(*key, fp).is_some());
         }
+
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn segmented_batch_write_rotate_and_coalesced_restore_roundtrip() {
+        let root = temp_root("segmented-batch-rotate-roundtrip");
+        let fp = fingerprint();
+        let manager = ColdCacheManager::open_at_with_mode(
+            root.clone(),
+            64 * 1024 * 1024,
+            0,
+            32,
+            ColdStorageMode::Segmented {
+                segment_bytes: 128 * 1024, // 128 KiB -> forces rotation across multiple segments
+            },
+        )
+        .unwrap();
+
+        let make_block = |id: u32| {
+            let toks = vec![id, id + 1000, id + 2000, id + 3000];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &toks, &[], 0, 0);
+            let mut candidate = block(key);
+            candidate.tokens = toks;
+            for layer in &mut candidate.layers {
+                for (i, b) in layer.keys.iter_mut().enumerate() {
+                    *b = ((id as usize + i) & 0xFF) as u8;
+                }
+                for (i, b) in layer.values.iter_mut().enumerate() {
+                    *b = ((id as usize * 7 + i) & 0xFF) as u8;
+                }
+            }
+            (key, candidate)
+        };
+
+        // Pause writer to force multi-block `pwritev` batching.
+        let pause = manager.pause_writer_for_test().unwrap();
+        let mut expected = Vec::new();
+        for i in 0..24u32 {
+            let (key, blk) = make_block(i);
+            assert!(manager.enqueue(blk.clone()).unwrap());
+            expected.push((key, blk));
+        }
+        drop(pause);
+        assert!(manager.drain(Duration::from_secs(10)));
+        assert_eq!(manager.stats().write_errors, 0);
+
+        let entries: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .collect();
+        let seg_files: Vec<&String> = entries
+            .iter()
+            .filter(|n| segment::parse_segment_file_name(n).is_some())
+            .collect();
+        let legacy_files: Vec<&String> = entries
+            .iter()
+            .filter(|n| parse_object_name(n).is_some())
+            .collect();
+        assert!(
+            seg_files.len() >= 2,
+            "expected rotation across >=2 .coldseg files, got {:?}",
+            seg_files
+        );
+        assert!(
+            legacy_files.is_empty(),
+            "segmented KV mode must not emit per-block .safetensors files: {:?}",
+            legacy_files
+        );
+
+        // Single-block `load()` roundtrip.
+        for (key, orig) in &expected {
+            let got = manager.load(*key, fp).expect("segmented load hit");
+            assert_eq!(got.tokens, orig.tokens);
+            assert_eq!(got.layers, orig.layers);
+        }
+
+        // Coalesced `preadv` restore-run roundtrip.
+        let all_keys: Vec<ColdCacheKey> = expected.iter().map(|(k, _)| *k).collect();
+        let mut cursor = 0usize;
+        let mut max_run = 0usize;
+        while cursor < all_keys.len() {
+            let run = manager.load_restore_run(&all_keys[cursor..], fp, GIB, 16 << 20);
+            assert!(!run.is_empty());
+            max_run = max_run.max(run.len());
+            for blk_opt in run {
+                let got = blk_opt.expect("coalesced restore block hit");
+                assert_eq!(got.tokens, expected[cursor].1.tokens);
+                assert_eq!(got.layers, expected[cursor].1.layers);
+                cursor += 1;
+            }
+        }
+        assert!(
+            max_run >= 2,
+            "expected contiguous segment keys to coalesce into multi-block preadv (max_run={max_run})"
+        );
+
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn segmented_restart_recovery_and_torn_tail_truncation() {
+        let root = temp_root("segmented-restart-torn-tail");
+        let fp = fingerprint();
+        let mode = ColdStorageMode::Segmented {
+            segment_bytes: 512 * 1024,
+        };
+
+        let make_block = |id: u32| {
+            let toks = vec![id + 1, id + 2, id + 3, id + 4];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &toks, &[], 0, 0);
+            let mut candidate = block(key);
+            candidate.tokens = toks;
+            (key, candidate)
+        };
+
+        let mut keys = Vec::new();
+        {
+            let manager =
+                ColdCacheManager::open_at_with_mode(root.clone(), 64 * 1024 * 1024, 0, 16, mode)
+                    .unwrap();
+            for i in 0..6u32 {
+                let (key, blk) = make_block(i);
+                assert!(manager.enqueue(blk).unwrap());
+                keys.push(key);
+            }
+            assert!(manager.drain(Duration::from_secs(10)));
+        }
+
+        // Corrupt the final 16 KiB record's payload bytes inside the segment
+        // to simulate a mid-payload power-loss tear before fsync.
+        let seg_path = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| {
+                e.file_name()
+                    .to_str()
+                    .and_then(segment::parse_segment_file_name)
+                    .is_some()
+            })
+            .expect("segment file present")
+            .path();
+        {
+            let mut f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&seg_path)
+                .unwrap();
+            let len = f.metadata().unwrap().len();
+            assert!(len >= 32 * 1024);
+            // Flip payload bytes inside the final 16 KiB slot (after the 128-byte header).
+            let flip_off = len - (aligned_io::IO_ALIGN as u64) + 200;
+            f.seek(SeekFrom::Start(flip_off)).unwrap();
+            f.write_all(&[0xFF; 32]).unwrap();
+            // Also append a truncated partial garbage tail after the file.
+            f.seek(SeekFrom::End(0)).unwrap();
+            f.write_all(&[0xAB; 512]).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        // Reopen: the first 5 committed blocks must recover intact; the torn
+        // 6th block is dropped cleanly; a new write creates a fresh segment.
+        let manager =
+            ColdCacheManager::open_at_with_mode(root.clone(), 64 * 1024 * 1024, 0, 16, mode)
+                .unwrap();
+        for &key in &keys[..5] {
+            assert!(
+                manager.load(key, fp).is_some(),
+                "committed prefix block must survive torn-tail recovery"
+            );
+        }
+        assert!(
+            manager.load(keys[5], fp).is_none(),
+            "torn final record must be dropped during recovery"
+        );
+
+        let (fresh_key, fresh_blk) = make_block(99);
+        assert!(manager.enqueue(fresh_blk).unwrap());
+        assert!(manager.drain(Duration::from_secs(10)));
+        assert!(manager.load(fresh_key, fp).is_some());
+
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn segmented_mixed_legacy_compat_and_supersede() {
+        let root = temp_root("segmented-legacy-compat");
+        let fp = fingerprint();
+        let make_block = |id: u32, tag: u8| {
+            let toks = vec![id, id + 10, id + 20, id + 30];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &toks, &[], 0, 0);
+            let mut candidate = block(key);
+            candidate.tokens = toks;
+            candidate.layers[0].keys.fill(tag);
+            (key, candidate)
+        };
+
+        let (k0, b0) = make_block(1, 0x11);
+        let (k1, b1) = make_block(2, 0x22);
+        {
+            // Seed legacy per-object `.safetensors` files.
+            let legacy = ColdCacheManager::open_at(root.clone(), 64 * 1024 * 1024, 0, 8).unwrap();
+            assert!(legacy.enqueue(b0).unwrap());
+            assert!(legacy.enqueue(b1).unwrap());
+            assert!(legacy.drain(Duration::from_secs(10)));
+        }
+        let legacy_k1_path = root.join(object_file_name(&k1, ColdGroup::Kv));
+        assert!(legacy_k1_path.exists());
+
+        // Reopen in Segmented mode: both legacy blocks load cleanly.
+        let seg = ColdCacheManager::open_at_with_mode(
+            root.clone(),
+            64 * 1024 * 1024,
+            0,
+            8,
+            ColdStorageMode::Segmented {
+                segment_bytes: 256 * 1024,
+            },
+        )
+        .unwrap();
+        assert_eq!(seg.load(k0, fp).unwrap().layers[0].keys[0], 0x11);
+        assert_eq!(seg.load(k1, fp).unwrap().layers[0].keys[0], 0x22);
+
+        // Superseding k1 writes to a `.coldseg` segment and unlinks the old legacy file.
+        let (_, b1_new) = make_block(2, 0x99);
+        assert!(seg.enqueue(b1_new).unwrap());
+        assert!(seg.drain(Duration::from_secs(10)));
+        assert!(
+            !legacy_k1_path.exists(),
+            "superseded legacy .safetensors file must be unlinked"
+        );
+        assert_eq!(seg.load(k1, fp).unwrap().layers[0].keys[0], 0x99);
+        assert_eq!(seg.load(k0, fp).unwrap().layers[0].keys[0], 0x11);
+
+        drop(seg);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn segmented_eviction_respects_holds_and_reclaims_dead_segments() {
+        let root = temp_root("segmented-evict-holds");
+        let fp = fingerprint();
+        // Segment cap 64 KiB (header 16 KiB + up to 3 × 16 KiB records = 64 KiB).
+        // Quota 192 KiB fits 3 full 64 KiB segments; a 4th segment forces eviction!
+        let manager = ColdCacheManager::open_at_with_mode(
+            root.clone(),
+            192 * 1024,
+            0,
+            16,
+            ColdStorageMode::Segmented {
+                segment_bytes: 64 * 1024,
+            },
+        )
+        .unwrap();
+
+        let make_block = |id: u32| {
+            let toks = vec![id, id + 50, id + 100, id + 150];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &toks, &[], 0, 0);
+            let mut candidate = block(key);
+            candidate.tokens = toks;
+            (key, candidate)
+        };
+
+        // Write 3 segments × 3 blocks = 9 blocks (fills 192 KiB quota cleanly).
+        let mut keys = Vec::new();
+        for i in 0..9u32 {
+            let (k, blk) = make_block(i);
+            assert!(manager.enqueue(blk).unwrap());
+            assert!(manager.drain(Duration::from_secs(10)));
+            keys.push(k);
+        }
+        assert!(manager.total_bytes() <= 192 * 1024);
+
+        // Pin keys[0] (lives in the oldest segment 0) via `hold_keys`.
+        let hold = manager.hold_keys(vec![keys[0]]);
+
+        // Write 3 more blocks (segment 3) -> must evict unheld segment 1, NOT held segment 0!
+        for i in 9..12u32 {
+            let (k, blk) = make_block(i);
+            assert!(manager.enqueue(blk).unwrap());
+            assert!(manager.drain(Duration::from_secs(10)));
+            keys.push(k);
+        }
+        assert!(
+            manager.contains(&keys[0]),
+            "segment containing a held key must never be evicted"
+        );
+        assert!(
+            manager.load(keys[0], fp).is_some(),
+            "held key in protected segment must still load cleanly"
+        );
+        assert!(
+            !manager.contains(&keys[3]),
+            "oldest unheld segment (segment 1) must be evicted instead"
+        );
+        assert!(manager.total_bytes() <= 192 * 1024);
+
+        // Release hold and remove all remaining keys in segment 0 -> dead segment reclaimed!
+        drop(hold);
+        for k in &keys[0..3] {
+            let _ = manager.remove(k);
+        }
+        assert!(!manager.contains(&keys[0]));
+        assert!(
+            manager.total_bytes() <= 128 * 1024,
+            "removing all keys in a sealed segment must reclaim its disk footprint (got {})",
+            manager.total_bytes()
+        );
+
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn segmented_in_flight_batch_bounds_live_staging_to_queue_depth() {
+        let root = temp_root("segmented-batch-staging-bound");
+        let queue_depth = 4usize;
+        let manager = ColdCacheManager::open_at_with_mode(
+            root.clone(),
+            GIB,
+            0,
+            queue_depth,
+            ColdStorageMode::Segmented {
+                segment_bytes: 512 * 1024,
+            },
+        )
+        .unwrap();
+        let fp = fingerprint();
+
+        let make_block = |id: u32| {
+            let toks = vec![id, id + 10_000, id + 20_000, id + 30_000];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &toks, &[], 0, 0);
+            let mut candidate = block(key);
+            candidate.tokens = toks;
+            (key, candidate)
+        };
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let gate = Mutex::new(Some((entered_tx, release_rx)));
+        *manager.shared.persist_fault_hook.lock().unwrap() = Some(Box::new(move |stage| {
+            if stage == PersistFaultStage::SyncPayload
+                && let Some((entered, release)) = gate.lock().unwrap().take()
+            {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            Ok(())
+        }));
+
+        let pause = manager.pause_writer_for_test().unwrap();
+        let mut keys = Vec::new();
+        for i in 0..3u32 {
+            let (key, blk) = make_block(100 + i);
+            assert!(manager.enqueue(blk).unwrap());
+            keys.push(key);
+        }
+        drop(pause);
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("3-block segmented batch must reach SyncPayload");
+        assert_eq!(
+            manager.shared.queued_blocks.load(Ordering::Acquire),
+            3,
+            "all 3 in-flight segmented blocks must remain charged to queued_blocks"
+        );
+        assert!(manager.has_block_room());
+
+        let (k3, b3) = make_block(103);
+        assert!(manager.enqueue(b3).unwrap());
+        keys.push(k3);
+        assert!(!manager.has_block_room());
+        assert_eq!(manager.shared.queued_blocks.load(Ordering::Acquire), 4);
+
+        let drops_before = manager.stats().queue_drops;
+        let (_, overflow) = make_block(104);
+        assert!(
+            !manager.enqueue(overflow).unwrap(),
+            "enqueue must drop-on-full (Ok(false)) once in_flight + queued == queue_depth"
+        );
+        assert_eq!(manager.stats().queue_drops, drops_before + 1);
+
+        // Unblock in background while `drain()` admits its Barrier against full queue_depth.
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            drop(release_tx);
+        });
+        assert!(
+            manager.drain(Duration::from_secs(10)),
+            "drain barrier must never deadlock while an in-flight segmented batch holds queue_depth slots"
+        );
+        *manager.shared.persist_fault_hook.lock().unwrap() = None;
+        assert_eq!(manager.shared.queued_blocks.load(Ordering::Acquire), 0);
+        for key in &keys {
+            assert!(manager.load(*key, fp).is_some());
+        }
+
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn segmented_cold_cache_zero_ubc_mincore() {
+        use std::os::unix::io::AsRawFd;
+
+        fn count_resident_pages(path: &Path) -> (usize, usize) {
+            let file = File::open(path).expect("open segment for mincore");
+            let file_len = file.metadata().expect("segment metadata").len() as usize;
+            assert!(file_len > 0);
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            let n_pages = file_len.div_ceil(page_size);
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    file_len,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(ptr, libc::MAP_FAILED, "mmap failed");
+            let mut vec = vec![0u8; n_pages];
+            let rc = unsafe { libc::mincore(ptr, file_len, vec.as_mut_ptr() as *mut libc::c_char) };
+            assert_eq!(rc, 0, "mincore failed");
+            unsafe {
+                libc::munmap(ptr, file_len);
+            }
+            (vec.iter().filter(|&&b| (b & 1) != 0).count(), n_pages)
+        }
+
+        let root = temp_root("segmented-zero-ubc-mincore");
+        let fp = fingerprint();
+        let manager = ColdCacheManager::open_at_with_mode(
+            root.clone(),
+            64 * 1024 * 1024,
+            0,
+            32,
+            ColdStorageMode::Segmented {
+                segment_bytes: 512 * 1024,
+            },
+        )
+        .unwrap();
+
+        let make_block = |id: u32| {
+            let toks = vec![id, id + 100, id + 200, id + 300];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &toks, &[], 0, 0);
+            let mut candidate = block(key);
+            candidate.tokens = toks;
+            for layer in &mut candidate.layers {
+                layer.keys.fill((id & 0xFF) as u8);
+                layer.values.fill(((id * 3 + 5) & 0xFF) as u8);
+            }
+            (key, candidate)
+        };
+
+        let mut expected = Vec::new();
+        for i in 0..24u32 {
+            let (k, blk) = make_block(i);
+            assert!(manager.enqueue(blk.clone()).unwrap());
+            expected.push((k, blk));
+        }
+        assert!(manager.drain(Duration::from_secs(10)));
+
+        let seg_paths: Vec<PathBuf> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| {
+                let entry = e.ok()?;
+                let name = entry.file_name().into_string().ok()?;
+                segment::parse_segment_file_name(&name)?;
+                Some(entry.path())
+            })
+            .collect();
+        assert!(!seg_paths.is_empty(), "expected at least one .coldseg file");
+
+        // 1. After F_NOCACHE pwritev + fsync: 0 pages resident in UBC.
+        for path in &seg_paths {
+            let (res, pages) = count_resident_pages(path);
+            assert_eq!(
+                res, 0,
+                "segmented write of {} must leave 0/{pages} pages in UBC (got {res})",
+                path.display()
+            );
+        }
+
+        // 2. Read all 24 blocks via both `load()` and coalesced `load_restore_run` (preadv).
+        for (k, orig) in &expected {
+            let got = manager.load(*k, fp).expect("load hit");
+            assert_eq!(got.layers, orig.layers);
+        }
+        let all_keys: Vec<ColdCacheKey> = expected.iter().map(|(k, _)| *k).collect();
+        let mut idx = 0usize;
+        while idx < all_keys.len() {
+            let run = manager.load_restore_run(&all_keys[idx..], fp, GIB, 16 << 20);
+            for blk_opt in run {
+                let got = blk_opt.expect("preadv restore hit");
+                assert_eq!(got.layers, expected[idx].1.layers);
+                idx += 1;
+            }
+        }
+
+        // 3. After F_NOCACHE pread + preadv: STILL 0 pages resident in UBC!
+        for path in &seg_paths {
+            let (res, pages) = count_resident_pages(path);
+            assert_eq!(
+                res, 0,
+                "segmented read/preadv of {} must leave 0/{pages} pages in UBC (got {res})",
+                path.display()
+            );
+        }
+
+        // 4. Positive control: normal cached `fs::read` MUST populate UBC.
+        let ctrl_bytes = fs::read(&seg_paths[0]).expect("cached read control");
+        assert!(!ctrl_bytes.is_empty());
+        let (ctrl_res, ctrl_pages) = count_resident_pages(&seg_paths[0]);
+        assert!(
+            ctrl_res > 0,
+            "positive control cached read must populate UBC (got 0/{ctrl_pages})"
+        );
 
         drop(manager);
         let _ = fs::remove_dir_all(root);

@@ -1,5 +1,6 @@
 #include "mlx_common.h"
 #include "mlx/fft.h"
+#include "mlx_nocache_reader.h"
 #include "mlx_portable_sdpa.h"
 #include "mlx_sampling.h"
 #include <limits>
@@ -903,6 +904,9 @@ bool mlx_safetensor_read_raw(const char* file_path,
   if (!file_path || !out) {
     return false;
   }
+  if (mlx_node::should_use_nocache_reader(file_path, 0)) {
+    return mlx_node::nocache_read_raw_range(file_path, file_offset, out, out_len);
+  }
   try {
     std::ifstream file(file_path, std::ios::binary);
     if (!file) {
@@ -1796,16 +1800,33 @@ mlx_array* mlx_fast_layer_norm(mlx_array* x,
 
 // ── SafeTensors lazy loading ─────────────────────────────────────────────────
 
+/// Active byte-size threshold above which SafeTensors loads use the
+/// `F_NOCACHE` reader on macOS (`UINT64_MAX` when disabled or non-Apple).
+uint64_t mlx_safetensors_nocache_threshold_bytes() {
+    return mlx_node::safetensors_nocache_threshold_bytes();
+}
+
 /// Load safetensors file using MLX's lazy loading (data read on eval, not upfront).
+/// `nocache_mode`: 0 = auto (env + threshold), >0 = force F_NOCACHE (Apple),
+/// <0 = force MLX default cached reader.
 /// Calls `callback` for each tensor with (name, name_len, array_handle).
 /// Returns number of tensors loaded, or -1 on error.
-int32_t mlx_load_safetensors(
+int32_t mlx_load_safetensors_with_nocache(
     const char* path,
+    int32_t nocache_mode,
     void (*callback)(const char* name, size_t name_len, mlx_array* handle, void* ctx),
     void* ctx
 ) {
+    if (!path || !callback) {
+        return -1;
+    }
     try {
-        auto [tensors, metadata] = mlx::core::load_safetensors(std::string(path));
+        auto loaded = mlx_node::should_use_nocache_reader(path, nocache_mode)
+            ? mlx::core::load_safetensors(
+                  mlx_node::make_nocache_fd_reader(std::string(path)))
+            : mlx::core::load_safetensors(std::string(path));
+        auto& [tensors, metadata] = loaded;
+        (void)metadata;
         int32_t count = 0;
         for (auto& [name, arr] : tensors) {
             auto* handle = reinterpret_cast<mlx_array*>(new array(std::move(arr)));
@@ -1817,6 +1838,17 @@ int32_t mlx_load_safetensors(
         std::cerr << "mlx_load_safetensors error: " << e.what() << std::endl;
         return -1;
     }
+}
+
+/// Load safetensors file using MLX's lazy loading (data read on eval, not upfront).
+/// Calls `callback` for each tensor with (name, name_len, array_handle).
+/// Returns number of tensors loaded, or -1 on error.
+int32_t mlx_load_safetensors(
+    const char* path,
+    void (*callback)(const char* name, size_t name_len, mlx_array* handle, void* ctx),
+    void* ctx
+) {
+    return mlx_load_safetensors_with_nocache(path, 0, callback, ctx);
 }
 
 }  // extern "C"

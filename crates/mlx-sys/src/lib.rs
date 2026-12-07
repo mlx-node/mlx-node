@@ -4165,6 +4165,24 @@ unsafe extern "C-unwind" {
         out_g: *mut *mut mlx_array,
     ) -> bool;
 
+    /// Active byte-size threshold above which SafeTensors loads use the
+    /// `F_NOCACHE` reader on macOS (`u64::MAX` when disabled or non-Apple).
+    pub fn mlx_safetensors_nocache_threshold_bytes() -> u64;
+
+    /// Load safetensors file with explicit `F_NOCACHE` mode selection:
+    /// `0` = auto (env + threshold), `>0` = force `F_NOCACHE` (Apple), `<0` = force cached.
+    pub fn mlx_load_safetensors_with_nocache(
+        path: *const std::os::raw::c_char,
+        nocache_mode: i32,
+        callback: unsafe extern "C-unwind" fn(
+            name: *const std::os::raw::c_char,
+            name_len: usize,
+            handle: *mut mlx_array,
+            ctx: *mut std::os::raw::c_void,
+        ),
+        ctx: *mut std::os::raw::c_void,
+    ) -> i32;
+
     /// Load safetensors file using MLX's lazy loading (data read on eval, not upfront).
     /// Calls `callback` for each tensor with (name, name_len, array_handle, ctx).
     /// Returns number of tensors loaded, or -1 on error.
