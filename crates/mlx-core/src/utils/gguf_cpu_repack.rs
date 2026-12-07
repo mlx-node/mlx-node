@@ -317,7 +317,7 @@ fn decode_block(t: GgufTensorType, b: &[u8]) -> ([u32; 32], u16, Option<u16>) {
 /// / Q5_1 / Q8_0 / MXFP4 tensor from `blocks` into `dst`, with
 /// `load_quantized_tensor`'s array contract: `uint32` codes, f16 `.scales`
 /// (uint8 E8M0 for MXFP4), f16 `.biases` only for Q4_1 / Q5_1.
-pub(crate) fn decode_affine_band_into(
+pub fn decode_affine_band_into(
     t: GgufTensorType,
     blocks: &[u8],
     row0: usize,

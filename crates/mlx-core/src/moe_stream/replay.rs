@@ -369,6 +369,3 @@ pub fn replay_hybrid(
     };
     Some(replay_pinned(&mut c, t.experts, &t.steps, &mask))
 }
-
-#[cfg(test)]
-mod tests;

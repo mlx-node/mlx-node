@@ -5,9 +5,6 @@ use std::collections::HashMap;
 // Module declarations
 pub mod adamw;
 
-#[cfg(test)]
-mod optimizers_test;
-
 // Re-exports
 pub use adamw::AdamW;
 

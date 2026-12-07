@@ -197,6 +197,13 @@ impl ShardSet {
         self.shards.get(shard).map(|s| &s.file)
     }
 
+    /// Test hook: inject an `EIO` failure on reads intersecting `(shard, offset)`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_fault(&self, fault: Option<(usize, u64)>) {
+        *lock(&self.fault) = fault;
+    }
+
     /// Fails when any shard changed (size, inode, mtime) since `open`, by
     /// its descriptor or by its path (an atomic replace keeps the old inode
     /// open).
@@ -1003,6 +1010,3 @@ fn run(shared: &Shared, read: &Read, buf: &mut AlignedBuf) -> Result<(u64, u64, 
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

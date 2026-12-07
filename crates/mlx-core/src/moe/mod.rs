@@ -2,10 +2,19 @@
 //! grouped Splash K-quant dispatch, and standard MoE weight normalization.
 pub mod dispatch;
 pub mod router;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod splash;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod splash;
 pub mod switch;
+#[cfg(not(feature = "test-hooks"))]
 #[allow(dead_code)]
 pub(crate) mod weights;
+#[cfg(feature = "test-hooks")]
+#[allow(dead_code)]
+#[doc(hidden)]
+pub mod weights;
 
 pub(crate) use dispatch::{gather_sort, scatter_unsort};
 pub use router::{

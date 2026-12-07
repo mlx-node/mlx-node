@@ -6,6 +6,7 @@ use napi_derive::napi;
 /// (every non-macOS host). A Mac is a laptop when it has an internal battery (`AppleSmartBattery`); a UPS is
 /// not one. Read once per process.
 #[napi(ts_return_type = "'laptop' | 'desktop' | null")]
+#[cfg_attr(test, allow(dead_code))]
 pub fn host_form_factor() -> Option<&'static str> {
     static FORM_FACTOR: OnceLock<Option<&'static str>> = OnceLock::new();
     *FORM_FACTOR.get_or_init(detect)
@@ -44,20 +45,4 @@ fn detect() -> Option<&'static str> {
 #[cfg(not(target_os = "macos"))]
 fn detect() -> Option<&'static str> {
     None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::host_form_factor;
-
-    #[test]
-    fn answers_one_allowed_value_and_keeps_it() {
-        let first = host_form_factor();
-        if cfg!(target_os = "macos") {
-            assert!(matches!(first, Some("laptop" | "desktop")), "{first:?}");
-        } else {
-            assert_eq!(first, None);
-        }
-        assert_eq!(host_form_factor(), first);
-    }
 }

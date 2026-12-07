@@ -46,38 +46,46 @@ use crate::utils::safetensors::load_safetensors_lazy;
 /// via `default_stream(default_device())` and is silently routed to CPU for the
 /// whole conversion. Callers who embed convert inside a long-lived
 /// multi-tenant Node process must serialize their own inference against it.
-pub(crate) struct CpuConvertGuard {
-    saved_device: i32,
-    saved_stream: mlx_sys::mlx_stream,
-}
+mod cpu_convert_guard_vis {
+    pub struct CpuConvertGuard {
+        saved_device: i32,
+        saved_stream: mlx_sys::mlx_stream,
+    }
 
-impl CpuConvertGuard {
-    /// Enter the CPU device + stream. The caller is responsible for holding
-    /// `CONVERT_MUTEX` for the lifetime of the returned guard.
-    pub(crate) fn enter_cpu() -> Self {
-        let saved_device = unsafe { mlx_sys::mlx_default_device() };
-        let saved_stream = unsafe { mlx_sys::mlx_default_stream(saved_device) };
-        crate::accelerator::set_default_device(crate::stream::DeviceType::Cpu);
-        let cpu_stream = unsafe { mlx_sys::mlx_default_stream(0) };
-        unsafe { mlx_sys::mlx_set_default_stream(cpu_stream) };
-        Self {
-            saved_device,
-            saved_stream,
+    impl CpuConvertGuard {
+        /// Enter the CPU device + stream. The caller is responsible for holding
+        /// `CONVERT_MUTEX` for the lifetime of the returned guard.
+        pub fn enter_cpu() -> Self {
+            let saved_device = unsafe { mlx_sys::mlx_default_device() };
+            let saved_stream = unsafe { mlx_sys::mlx_default_stream(saved_device) };
+            crate::accelerator::set_default_device(crate::stream::DeviceType::Cpu);
+            let cpu_stream = unsafe { mlx_sys::mlx_default_stream(0) };
+            unsafe { mlx_sys::mlx_set_default_stream(cpu_stream) };
+            Self {
+                saved_device,
+                saved_stream,
+            }
+        }
+    }
+
+    impl Drop for CpuConvertGuard {
+        fn drop(&mut self) {
+            unsafe { mlx_sys::mlx_set_default_stream(self.saved_stream) };
+            let restored = if self.saved_device == 0 {
+                crate::stream::DeviceType::Cpu
+            } else {
+                crate::stream::DeviceType::Gpu
+            };
+            crate::accelerator::set_default_device(restored);
         }
     }
 }
 
-impl Drop for CpuConvertGuard {
-    fn drop(&mut self) {
-        unsafe { mlx_sys::mlx_set_default_stream(self.saved_stream) };
-        let restored = if self.saved_device == 0 {
-            crate::stream::DeviceType::Cpu
-        } else {
-            crate::stream::DeviceType::Gpu
-        };
-        crate::accelerator::set_default_device(restored);
-    }
-}
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use cpu_convert_guard_vis::CpuConvertGuard;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use cpu_convert_guard_vis::CpuConvertGuard;
 
 /// Process-wide async mutex serializing all conversion calls.
 ///

@@ -14,7 +14,8 @@ mod oom;
 pub(crate) mod status;
 pub(crate) mod wait;
 
-pub(crate) use oom::{is_gpu_out_of_memory, metal_out_of_memory};
+pub use oom::is_gpu_out_of_memory;
+pub(crate) use oom::metal_out_of_memory;
 
 /// The one governor of the process: one Metal device, one MLX allocator.
 pub(crate) fn governor() -> &'static governor::Governor {

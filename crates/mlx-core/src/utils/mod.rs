@@ -23,7 +23,11 @@ pub(crate) mod gguf_planes;
 #[cfg(test)]
 mod gguf_planes_real_tests;
 pub mod gguf_read;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod gguf_source;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod gguf_source;
 #[cfg(any(test, feature = "test-hooks"))]
 #[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::unwrap_used)]

@@ -11,7 +11,7 @@ use super::{ToolCallResult, extract_tag_blocks};
 /// LLMs often generate JSON with raw newlines inside strings for readability.
 /// This function escapes control characters (`\u0000-\u001F`) found inside
 /// quoted string values so that standard JSON parsers can handle them.
-pub(super) fn sanitize_json_string(input: &str) -> String {
+pub fn sanitize_json_string(input: &str) -> String {
     let mut result = String::with_capacity(input.len() + 64);
     let mut in_string = false;
     let mut chars = input.chars().peekable();

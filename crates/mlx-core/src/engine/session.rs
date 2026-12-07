@@ -676,7 +676,11 @@ pub(super) fn live_history_media_matches<B: ChatBackend>(
 /// its provenance shadow, and the completed-history token render. Two of them
 /// disagreeing would reproduce the `cached_tokens = 0` this fixes, in a shape
 /// no template rewrite could bridge.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) const SESSION_PRESERVE_THINKING: bool = true;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const SESSION_PRESERVE_THINKING: bool = true;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct StructuredReasoningBoundary {

@@ -243,6 +243,14 @@ pub(crate) fn q8_prefill_cuda(
 pub mod test_hooks {
     use super::*;
 
+    pub fn bf16_matmul_few(
+        input: &MxArray,
+        weight: &MxArray,
+        out_features: i64,
+    ) -> Result<Option<MxArray>> {
+        super::bf16_matmul_few(input, weight, out_features)
+    }
+
     pub fn kquant_matmul_few(
         x: &MxArray,
         weight: &MxArray,

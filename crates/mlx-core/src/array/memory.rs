@@ -55,8 +55,9 @@ thread_local! {
 
 /// Files whose [`FreeReleasedSources::enable`] ran with `on = true`, so a test
 /// can check that every GGUF loader turns the guard on.
-#[cfg(test)]
-pub(crate) static TEST_FREE_RELEASED_SITES: std::sync::Mutex<std::collections::BTreeSet<&str>> =
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub static TEST_FREE_RELEASED_SITES: std::sync::Mutex<std::collections::BTreeSet<&str>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// While alive, each build eval point on this thread that can free source
@@ -73,7 +74,7 @@ pub struct FreeReleasedSources(bool);
 impl FreeReleasedSources {
     #[track_caller]
     pub fn enable(on: bool) -> Self {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if on {
             TEST_FREE_RELEASED_SITES
                 .lock()
@@ -156,8 +157,21 @@ pub fn synchronize_checked(context: &str) -> napi::Result<()> {
 /// failed GPU command's error (e.g. Metal OOM) once, at the next
 /// synchronize, so a caller that drops it runs on what the command wrote
 /// (Splash `NativeRuntime::executionFailed`).
+#[cfg(not(feature = "test-hooks"))]
 #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
 pub(crate) fn synchronize_and_clear_cache_checked(context: &str) -> napi::Result<()> {
+    synchronize_and_clear_cache_checked_inner(context)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
+pub fn synchronize_and_clear_cache_checked(context: &str) -> napi::Result<()> {
+    synchronize_and_clear_cache_checked_inner(context)
+}
+
+#[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
+fn synchronize_and_clear_cache_checked_inner(context: &str) -> napi::Result<()> {
     #[cfg(any(test, feature = "test-hooks"))]
     super::data::arm_native_failure_at(context);
     #[cfg(any(test, feature = "test-hooks"))]
@@ -314,7 +328,18 @@ pub fn paged_prefill_chunk_size() -> i32 {
 /// Pure parser for the chunk-size env value. Extracted so it can be unit
 /// tested without touching process env state (which `paged_prefill_chunk_size`
 /// reads exactly once via `OnceLock` per process).
+#[cfg(not(feature = "test-hooks"))]
 fn parse_chunk_size(env_value: Option<String>) -> i32 {
+    parse_chunk_size_inner(env_value)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn parse_chunk_size(env_value: Option<String>) -> i32 {
+    parse_chunk_size_inner(env_value)
+}
+
+fn parse_chunk_size_inner(env_value: Option<String>) -> i32 {
     match env_value {
         Some(s) => s
             .trim()
@@ -401,7 +426,18 @@ pub fn privacy_filter_cache_clear_interval() -> i32 {
 /// Extracted so it can be unit tested without touching process env state
 /// (which `privacy_filter_cache_clear_interval` reads exactly once via
 /// `OnceLock` per process).
+#[cfg(not(feature = "test-hooks"))]
 fn parse_privacy_filter_cache_clear_interval(env_value: Option<String>) -> i32 {
+    parse_privacy_filter_cache_clear_interval_inner(env_value)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn parse_privacy_filter_cache_clear_interval(env_value: Option<String>) -> i32 {
+    parse_privacy_filter_cache_clear_interval_inner(env_value)
+}
+
+fn parse_privacy_filter_cache_clear_interval_inner(env_value: Option<String>) -> i32 {
     match env_value {
         Some(s) => s
             .trim()
@@ -418,7 +454,18 @@ fn parse_privacy_filter_cache_clear_interval(env_value: Option<String>) -> i32 {
 /// the given `interval`? Extracted so the cadence boundary logic is
 /// unit-testable without the process-wide atomic counter or a live MLX
 /// context.
+#[cfg(not(feature = "test-hooks"))]
 fn should_clear_for_privacy_filter_call(call_number: i64, interval: i32) -> bool {
+    should_clear_for_privacy_filter_call_inner(call_number, interval)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn should_clear_for_privacy_filter_call(call_number: i64, interval: i32) -> bool {
+    should_clear_for_privacy_filter_call_inner(call_number, interval)
+}
+
+fn should_clear_for_privacy_filter_call_inner(call_number: i64, interval: i32) -> bool {
     interval > 0 && call_number % i64::from(interval) == 0
 }
 
@@ -467,7 +514,18 @@ pub(crate) fn active_memory_bytes() -> u64 {
 
 /// Active MLX allocations that admission cannot reclaim on demand: total
 /// active bytes minus volatile/empty anonymous banks.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn anonymous_active_memory() -> f64 {
+    anonymous_active_memory_inner()
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn anonymous_active_memory() -> f64 {
+    anonymous_active_memory_inner()
+}
+
+fn anonymous_active_memory_inner() -> f64 {
     let reclaimable = crate::array::purgeable::reclaimable_purgeable_bytes();
     (get_active_memory() as u64).saturating_sub(reclaimable) as f64
 }
@@ -737,8 +795,9 @@ impl WeightsResident {
 
     /// Forge a witness with chosen counts so tests can drive the callers that
     /// require one — including the zero-coverage case the fingerprint refuses.
-    #[cfg(test)]
-    pub(crate) fn for_test(arrays: usize, bytes: u64) -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn for_test(arrays: usize, bytes: u64) -> Self {
         Self { arrays, bytes }
     }
 }
@@ -829,243 +888,4 @@ pub fn materialize_weights(arrays: &[&super::MxArray]) -> napi::Result<WeightsRe
         arrays: total,
         bytes: total_bytes as u64,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The empty pass still mints a witness — nothing was read off disk, so its
-    /// counts must be zero. `cold_tier::build_model_fingerprint` keys its
-    /// fail-safe on exactly this value: without it, an
-    /// `materialize_weights(&[])?` placed above a cold-tier attach would satisfy
-    /// the compile-time ordering gate while materializing nothing.
-    #[test]
-    fn empty_materialize_yields_a_zero_witness() {
-        let witness = materialize_weights(&[]).expect("empty materialize cannot fail");
-        assert_eq!(
-            (witness.arrays(), witness.bytes()),
-            (0, 0),
-            "an empty pass read no shard bytes, so its witness must not claim coverage"
-        );
-    }
-
-    #[test]
-    fn materialize_frees_sources_only_under_the_guard() {
-        use crate::array::{DType, MxArray};
-
-        let clears = |guard: bool| {
-            let _free = guard.then(|| FreeReleasedSources::enable(true));
-            let a = MxArray::zeros(&[8], Some(DType::Float32)).unwrap();
-            let lazy = a.add(&a).unwrap();
-            let before = TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get);
-            materialize_weights(&[&lazy]).unwrap();
-            TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get) - before
-        };
-        assert_eq!(clears(false), 0, "lazy-map materialize cleared the cache");
-        assert_eq!(clears(true), 1, "preload materialize kept the cache");
-        assert_eq!(clears(false), 0, "guard leaked past its scope");
-    }
-
-    /// The witness has to describe the pass truthfully: a witness that
-    /// under-reports (or reports zero for a real pass) would make the
-    /// fingerprint's fail-safe fire on a healthy load, and one that over-reports
-    /// would let the empty pass through.
-    #[test]
-    fn witness_counts_every_array_and_byte() {
-        use crate::array::{DType, MxArray};
-
-        let arrays = [
-            MxArray::zeros(&[8], Some(DType::Float32)).expect("zeros f32[8]"),
-            MxArray::zeros(&[4, 4], Some(DType::BFloat16)).expect("zeros bf16[4,4]"),
-            MxArray::zeros(&[3], Some(DType::Float32)).expect("zeros f32[3]"),
-        ];
-        let expected_bytes: u64 = arrays.iter().map(|a| a.nbytes() as u64).sum();
-        assert!(expected_bytes > 0, "fixture must hold real bytes");
-
-        let refs: Vec<&MxArray> = arrays.iter().collect();
-        let witness = materialize_weights(&refs).expect("materialize of tiny arrays");
-
-        assert_eq!(
-            witness.arrays(),
-            arrays.len(),
-            "witness must count every array"
-        );
-        assert_eq!(
-            witness.bytes(),
-            expected_bytes,
-            "witness must count every materialized byte"
-        );
-    }
-
-    /// The VLM loaders materialize twice (text, then vision) and hand ONE
-    /// witness to `build_model_fingerprint`. Shadowing the first with the
-    /// second would leave that function's zero-coverage fail-safe describing
-    /// only the vision tensors on a vision-bearing checkpoint.
-    ///
-    /// Catches, verified by mutation: replacing `weights_resident.and(..)` with
-    /// the bare vision witness at either loader — the combined counts below
-    /// then read as the second pass alone.
-    #[test]
-    fn combining_two_passes_counts_both() {
-        use crate::array::{DType, MxArray};
-
-        let text = [MxArray::zeros(&[8], Some(DType::Float32)).expect("zeros f32[8]")];
-        let vision = [MxArray::zeros(&[4, 4], Some(DType::BFloat16)).expect("zeros bf16[4,4]")];
-        let text_refs: Vec<&MxArray> = text.iter().collect();
-        let vision_refs: Vec<&MxArray> = vision.iter().collect();
-
-        let text_witness = materialize_weights(&text_refs).expect("text pass");
-        let vision_witness = materialize_weights(&vision_refs).expect("vision pass");
-        let text_bytes = text_witness.bytes();
-        let vision_bytes = vision_witness.bytes();
-        assert!(text_bytes > 0 && vision_bytes > 0, "both passes read bytes");
-
-        let combined = text_witness.and(vision_witness);
-        assert_eq!(
-            combined.arrays(),
-            2,
-            "combined witness must count both passes"
-        );
-        assert_eq!(
-            combined.bytes(),
-            text_bytes + vision_bytes,
-            "combined witness must count both passes' bytes"
-        );
-
-        // An empty second pass must not erase the first pass's coverage — that
-        // is what makes the fail-safe survive a text-only checkpoint.
-        let text_only = materialize_weights(&text_refs)
-            .expect("text pass")
-            .and(materialize_weights(&[]).expect("empty pass"));
-        assert_eq!(text_only.bytes(), text_bytes);
-    }
-
-    #[test]
-    fn parse_chunk_size_returns_default_when_env_unset() {
-        assert_eq!(parse_chunk_size(None), PAGED_PREFILL_CHUNK_SIZE_DEFAULT);
-    }
-
-    #[test]
-    fn parse_chunk_size_returns_default_when_empty_string() {
-        assert_eq!(
-            parse_chunk_size(Some("".to_string())),
-            PAGED_PREFILL_CHUNK_SIZE_DEFAULT
-        );
-    }
-
-    #[test]
-    fn parse_chunk_size_returns_default_when_non_integer() {
-        assert_eq!(
-            parse_chunk_size(Some("abc".to_string())),
-            PAGED_PREFILL_CHUNK_SIZE_DEFAULT
-        );
-    }
-
-    #[test]
-    fn parse_chunk_size_returns_default_when_negative() {
-        assert_eq!(
-            parse_chunk_size(Some("-1".to_string())),
-            PAGED_PREFILL_CHUNK_SIZE_DEFAULT
-        );
-        assert_eq!(
-            parse_chunk_size(Some("-1024".to_string())),
-            PAGED_PREFILL_CHUNK_SIZE_DEFAULT
-        );
-    }
-
-    #[test]
-    fn parse_chunk_size_zero_is_zero() {
-        assert_eq!(parse_chunk_size(Some("0".to_string())), 0);
-    }
-
-    #[test]
-    fn parse_chunk_size_positive_returns_value() {
-        assert_eq!(parse_chunk_size(Some("1024".to_string())), 1024);
-        assert_eq!(parse_chunk_size(Some("256".to_string())), 256);
-    }
-
-    #[test]
-    fn parse_chunk_size_trims_whitespace() {
-        assert_eq!(parse_chunk_size(Some("  512  ".to_string())), 512);
-    }
-
-    #[test]
-    fn parse_privacy_filter_cache_clear_interval_returns_default_when_env_unset() {
-        assert_eq!(
-            parse_privacy_filter_cache_clear_interval(None),
-            PRIVACY_FILTER_CACHE_CLEAR_INTERVAL_DEFAULT
-        );
-    }
-
-    #[test]
-    fn parse_privacy_filter_cache_clear_interval_returns_default_when_empty_string() {
-        assert_eq!(
-            parse_privacy_filter_cache_clear_interval(Some("".to_string())),
-            PRIVACY_FILTER_CACHE_CLEAR_INTERVAL_DEFAULT
-        );
-    }
-
-    #[test]
-    fn parse_privacy_filter_cache_clear_interval_returns_default_when_non_integer() {
-        assert_eq!(
-            parse_privacy_filter_cache_clear_interval(Some("abc".to_string())),
-            PRIVACY_FILTER_CACHE_CLEAR_INTERVAL_DEFAULT
-        );
-    }
-
-    #[test]
-    fn parse_privacy_filter_cache_clear_interval_returns_default_when_zero_or_negative() {
-        assert_eq!(
-            parse_privacy_filter_cache_clear_interval(Some("0".to_string())),
-            PRIVACY_FILTER_CACHE_CLEAR_INTERVAL_DEFAULT
-        );
-        assert_eq!(
-            parse_privacy_filter_cache_clear_interval(Some("-8".to_string())),
-            PRIVACY_FILTER_CACHE_CLEAR_INTERVAL_DEFAULT
-        );
-    }
-
-    #[test]
-    fn parse_privacy_filter_cache_clear_interval_positive_returns_value() {
-        assert_eq!(
-            parse_privacy_filter_cache_clear_interval(Some("32".to_string())),
-            32
-        );
-    }
-
-    #[test]
-    fn parse_privacy_filter_cache_clear_interval_trims_whitespace() {
-        assert_eq!(
-            parse_privacy_filter_cache_clear_interval(Some("  16  ".to_string())),
-            16
-        );
-    }
-
-    #[test]
-    fn should_clear_for_privacy_filter_call_fires_on_multiples_of_interval() {
-        let interval = 8;
-        for call in 1..8 {
-            assert!(
-                !should_clear_for_privacy_filter_call(call, interval),
-                "call {call} should not clear at interval {interval}"
-            );
-        }
-        assert!(should_clear_for_privacy_filter_call(8, interval));
-        for call in 9..16 {
-            assert!(
-                !should_clear_for_privacy_filter_call(call, interval),
-                "call {call} should not clear at interval {interval}"
-            );
-        }
-        assert!(should_clear_for_privacy_filter_call(16, interval));
-    }
-
-    #[test]
-    fn should_clear_for_privacy_filter_call_never_fires_for_nonpositive_interval() {
-        for call in 1..20 {
-            assert!(!should_clear_for_privacy_filter_call(call, 0));
-            assert!(!should_clear_for_privacy_filter_call(call, -1));
-        }
-    }
 }

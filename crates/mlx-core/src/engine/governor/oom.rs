@@ -7,7 +7,7 @@
 /// MLX's texts for an allocation or a command that ran out of Metal memory:
 /// `allocator.cpp`'s two `malloc` refusals and `device.cpp`'s command-buffer
 /// failure with `MTLCommandBufferErrorOutOfMemory`'s description.
-pub(crate) fn is_gpu_out_of_memory(text: &str) -> bool {
+pub fn is_gpu_out_of_memory(text: &str) -> bool {
     text.contains("[malloc] Unable to allocate")
         || text.contains("[metal::malloc] Resource limit")
         || (text.contains("[METAL] Command buffer execution failed")

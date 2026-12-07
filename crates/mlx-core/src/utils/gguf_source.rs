@@ -33,20 +33,20 @@ pub(crate) struct GgufSourceSet {
 pub(crate) type GgufPartRef<'a> = (&'a Path, Arc<GgufFile>, &'a GgufFileIdentity);
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) struct GgufFileIdentity {
+pub struct GgufFileIdentity {
     pub path: PathBuf,
     pub source_identity: String,
     pub header_digest: [u8; 32],
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) struct GgufIdentity {
+pub struct GgufIdentity {
     pub files: Vec<GgufFileIdentity>,
     pub contract: &'static str,
 }
 
 impl GgufIdentity {
-    pub(crate) fn new(main: &[GgufFileIdentity], companion: Option<&GgufFileIdentity>) -> Self {
+    pub fn new(main: &[GgufFileIdentity], companion: Option<&GgufFileIdentity>) -> Self {
         Self {
             files: main.iter().chain(companion).cloned().collect(),
             contract: GGUF_IMPORT_CONTRACT,
@@ -577,7 +577,7 @@ pub(crate) fn find_target_ggufs_allowing_missing_last(dir: &Path) -> Result<(Vec
     }
 }
 
-pub(crate) fn file_identity(
+pub fn file_identity(
     path: &Path,
     header: &GgufFile,
     meta: &fs::Metadata,

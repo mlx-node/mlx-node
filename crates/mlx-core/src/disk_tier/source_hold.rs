@@ -15,7 +15,7 @@ use super::{
 
 /// Another namespace of the cache root whose objects this load moves into
 /// its own, with its lock taken.
-pub(crate) struct SourceHold {
+pub struct SourceHold {
     pub dir: PathBuf,
     pub identity: PersistentIdentity,
     /// Its objects' bytes when the hold was taken.
@@ -25,7 +25,19 @@ pub(crate) struct SourceHold {
 
 impl DiskTier {
     /// `read` of the held source namespace; `None` when this tier holds none.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn with_source<R>(&self, read: impl FnOnce(&SourceHold) -> R) -> Option<R> {
+        self.with_source_inner(read)
+    }
+
+    /// `read` of the held source namespace; `None` when this tier holds none.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn with_source<R>(&self, read: impl FnOnce(&SourceHold) -> R) -> Option<R> {
+        self.with_source_inner(read)
+    }
+
+    fn with_source_inner<R>(&self, read: impl FnOnce(&SourceHold) -> R) -> Option<R> {
         self.source
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -36,7 +48,21 @@ impl DiskTier {
     /// Removes the held source namespace under its lock, then lets the lock
     /// go. False when this tier holds none, the lock no longer names the
     /// directory, or the directory could not go; the hold ends either way.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn remove_source(&self) -> bool {
+        self.remove_source_inner()
+    }
+
+    /// Removes the held source namespace under its lock, then lets the lock
+    /// go. False when this tier holds none, the lock no longer names the
+    /// directory, or the directory could not go; the hold ends either way.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn remove_source(&self) -> bool {
+        self.remove_source_inner()
+    }
+
+    fn remove_source_inner(&self) -> bool {
         let Some(hold) = self
             .source
             .lock()
@@ -56,7 +82,7 @@ impl DiskTier {
 /// and its time set to now, so neither this start nor any other removes it.
 /// `source` runs only for a persistent tier; a source nobody made, or one
 /// another process holds, is not held.
-pub(crate) fn open_disk_tier_with_source(
+pub fn open_disk_tier_with_source(
     options: &DiskTierOptions,
     identity: impl FnOnce() -> Option<PersistentIdentity>,
     source: impl FnOnce() -> Option<PersistentIdentity>,
@@ -132,81 +158,4 @@ fn hold_source(root: &Path, identity: PersistentIdentity, own: &str) -> Held {
         bytes,
         _lock: lock,
     })
-}
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod remove_source_tests {
-    use super::*;
-    use crate::disk_tier::{GIB, LOCK_FILE, VOLUMES, Volume};
-    use mlx_paged_attn::ColdCacheFingerprint;
-
-    #[test]
-    fn remove_source_removes_held_directory_and_ends_hold() {
-        let root_path =
-            std::env::temp_dir().join(format!("mlx-source-hold-remove-{}", uuid::Uuid::new_v4()));
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                VOLUMES.with(|volumes| volumes.borrow_mut().clear());
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = Cleanup(root_path.clone());
-        let tmp = root_path.join("tmp");
-        let cache = root_path.join("cache");
-        fs::create_dir_all(&tmp).unwrap();
-        fs::create_dir_all(&cache).unwrap();
-        VOLUMES.with(|volumes| {
-            volumes.borrow_mut().push((
-                root_path.clone(),
-                Some(Volume {
-                    available: 2048 * GIB,
-                    size: 4096 * GIB,
-                    local: true,
-                    mount: "/Volumes/Test".to_string(),
-                }),
-            ));
-        });
-
-        let own = "0123456789abcdef0123456789abcdef";
-        let src = "55555555555555555555555555555555";
-        let src_dir = cache.join(src);
-        fs::create_dir_all(&src_dir).unwrap();
-        File::create(src_dir.join(LOCK_FILE)).unwrap();
-        fs::write(src_dir.join("object.safetensors"), vec![9u8; 4096]).unwrap();
-
-        let id = |ns: &str| {
-            let fp = ColdCacheFingerprint::from_components([ns.as_bytes()]);
-            Some(PersistentIdentity {
-                namespace: ns.to_string(),
-                state: fp,
-                kv: fp,
-            })
-        };
-        let opts = DiskTierOptions {
-            cache_disk: CacheDisk::Bytes(1 << 24),
-            persistent: true,
-            cache_dir: Some(cache),
-            temp_root: Some(tmp),
-        };
-        let tier = open_disk_tier_with_source(&opts, || id(own), || id(src), 160)
-            .expect("persistent tier");
-        assert!(tier.with_source(|hold| hold.bytes == 4096) == Some(true));
-        assert!(
-            tier.remove_source(),
-            "remove_source must remove the held source directory"
-        );
-        assert!(
-            !src_dir.exists(),
-            "source directory must be removed from disk"
-        );
-        assert!(tier.with_source(|_| ()).is_none());
-        assert!(
-            !tier.remove_source(),
-            "a second remove_source after the hold ended must return false"
-        );
-    }
 }

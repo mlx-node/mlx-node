@@ -58,7 +58,11 @@ pub mod pipeline_counter;
 pub mod plan;
 pub mod prerender;
 pub mod progress;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod prompt_parts;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod prompt_parts;
 pub(crate) mod recurrent_state;
 #[cfg(test)]
 mod sampler_law_tests;

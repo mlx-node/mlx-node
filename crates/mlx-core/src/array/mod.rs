@@ -60,6 +60,9 @@ pub use memory::{
 pub use data::fail_native_call_at;
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
+pub use data::fail_next_native_call;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
 pub use data::host_waits;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use data::take_waited_evals;
@@ -167,10 +170,6 @@ impl Clone for MxArray {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "tests.rs"]
-mod array_ops_tests;
 
 /// On Windows CUDA, MLX caches thread-local cuDNN handles and graphs whose C++
 /// TLS destructors run under the Windows Loader Lock (`DllMain` / PE TLS
