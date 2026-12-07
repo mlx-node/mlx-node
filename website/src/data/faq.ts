@@ -57,7 +57,7 @@ export const faq: FaqItem[] = [
   {
     question: 'Can I use my GGUF files?',
     answer:
-      'Yes, for the families that load GGUF directly: Qwen3.5, 3.6 and 3.8, Qwen3.8-Flash-Next, Gemma 4, Muse-Glimmer, Inkling-2, DeepSeek V4.1 Flash and Hy4-flash. Qwen3, LFM2, Nemotron and K2-Horizon load SafeTensors.',
+      'Yes, for the families that load GGUF directly: Qwen3.5, 3.6 and 3.8, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Gemma 4, Muse-Glimmer, Inkling-2, DeepSeek V4.1 Flash and Hy4-flash. Qwen3, LFM2, Nemotron and K2-Horizon load SafeTensors.',
   },
   {
     question: 'How does it compare with llama.cpp?',

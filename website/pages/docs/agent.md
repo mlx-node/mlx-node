@@ -42,7 +42,7 @@ const local = await discoverMlxModels(join(homedir(), '.mlx-node', 'models'));
 console.log(local.map((model) => model.agentModel.id));
 ```
 
-`visibleCatalog()` returns the models the first-run picker offers on a Mac or a machine without CUDA. It hides the entries the machine cannot run, such as the two models that need 96 GiB of RAM. With no GPU argument it also hides the builds that need a CUDA GPU, today the two Hy4-flash Spark builds (96 GiB of GPU memory). On Linux and Windows the picker passes the GPU as the third argument; to get the same list there, call `visibleCatalog(totalmem(), process.platform, getRuntimeCapabilities())` with `getRuntimeCapabilities` from `@mlx-node/lm`. `discoverMlxModels(folder)` reads a models folder and returns the chat models it finds, without loading their weights.
+`visibleCatalog()` returns the models the first-run picker offers on a Mac or a machine without CUDA. It hides the entries the machine cannot run, such as Qwen4-35B-A3B below 32 GiB of RAM and the two models that need 96 GiB. With no GPU argument it also hides the builds that need a CUDA GPU: on Linux and Windows, every Qwen4-35B-A3B build (32 GiB of GPU memory) and the two Hy4-flash Spark builds (96 GiB). On Linux and Windows the picker passes the GPU as the third argument; to get the same list there, call `visibleCatalog(totalmem(), process.platform, getRuntimeCapabilities())` with `getRuntimeCapabilities` from `@mlx-node/lm`. `discoverMlxModels(folder)` reads a models folder and returns the chat models it finds, without loading their weights.
 
 ## Import paths
 

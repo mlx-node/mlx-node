@@ -13,6 +13,8 @@ import { useState } from 'react';
 import l from './landing.module.css';
 import styles from './Models.module.css';
 
+const capitalize = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
+
 const FIRST_COLUMNS: FactColumn[] = [
   { key: 'model', label: 'Model' },
   { key: 'download', label: 'Download' },
@@ -107,7 +109,7 @@ export default function Models() {
           <SectionHeader
             id="models-title"
             title="Models and platforms"
-            lead="Thirteen chat model families run today. Apple Silicon is the main target. CUDA is a preview."
+            lead={`${capitalize(countWord(families.length))} chat model families run today. Apple Silicon is the main target. CUDA is a preview.`}
           />
           <div className={styles.blocks}>
             <div className={styles.block}>

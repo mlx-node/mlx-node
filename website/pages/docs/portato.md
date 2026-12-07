@@ -21,7 +21,7 @@ It uses the CUDA 13 and cuDNN 9 libraries of the system, which DGX OS ships. The
 
 Portato lives in the menu bar. Choose **Open Control Panel** to see its window.
 
-The first screen asks you to pick a model and downloads it. The list is the same as in the CLI: Qwen3.8-27B, Inkling-2-Mini and, on machines with 96 GiB of RAM or more, Qwen3.8-Flash-Next and Hy4-flash. When the download ends you can start a chat.
+The first screen asks you to pick a model and downloads it. The list is the same as in the CLI: Qwen4-35B-A3B on machines with 32 GiB of RAM or more, Inkling-2-Mini, Qwen3.8-27B and, on machines with 96 GiB of RAM or more, Qwen3.8-Flash-Next and Hy4-flash. Qwen4-35B-A3B is the default where it is offered, and Inkling-2-Mini elsewhere. When the download ends you can start a chat.
 
 Already have model files on disk? **Models**, then **Locate**, reuses them without a new download.
 
