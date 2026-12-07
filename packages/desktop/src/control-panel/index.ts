@@ -40,7 +40,6 @@ import {
   createOpenCalls,
   createRemoteScopedRuntime,
   serveRuntimeOverPort,
-  workCommandPath,
   type ApiResponse,
   type DashboardRuntime,
   type RemoteActionRequest,
@@ -350,7 +349,6 @@ runtime = createDashboardRuntime({
   chat: {
     ...(cli ? { installAgent: agentInstaller(cli) } : {}),
     appEnds: readAppEnds(process.env[LEDGER_DIR_ENV]),
-    workPath: workCommandPath,
     // MAIN never holds a turn count older than the turn itself.
     onBusyChange: () => post(pongOf(0, runtime, calls, Date.now())),
   },

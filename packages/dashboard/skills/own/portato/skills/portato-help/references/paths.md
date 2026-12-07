@@ -40,7 +40,7 @@ The models folder can be moved: `modelsDir` in `settings.json` wins, then the va
 | `chat/work-settings.json`              | Claude Code in Work on or off                                              | Yes          |
 | `chat/never-allow.json`                | Never allow rules per folder                                               | Yes          |
 | `chat/plugins/`                        | Skills the app installs, this one included. The app writes them again      | Yes          |
-| `chat/conversations.json`, `chat/composer/`, `chat/web-ledger/` | Conversation titles, drafts, web pages read       | Never        |
+| `chat/conversations.json`, `chat/composer/`, `chat/web-ledger/` | Conversation titles, drafts, web pages read in Chat and Work | Never        |
 | `chat/chat-agent/`, `chat/chat-home/`  | The Chat agent's home and its session transcripts                          | Never        |
 | Other folders in `chat/`               | Permission records, context, PDF pages, temporary files                    | Never        |
 | `desktop/systemone-history.json`       | System One history                                                         | Never        |
@@ -60,7 +60,7 @@ The models folder can be moved: `modelsDir` in `settings.json` wins, then the va
 ## Secrets: never read, never print
 
 - The engine token: in `~/.mlx-node/desktop/inference.json`, in the variable `XAI_API_KEY` of both agents, and in the menu bar's Copy Claude Code Command and Copy Codex Command text.
-- Web search keys and the Hugging Face token: the system keychain, service `mlx-node`. In Work also the variables `EXA_API_KEY`, `DEEPSEEK_API_KEY`, `BRAVE_SEARCH_API_KEY`, `BRAVE_API_KEY`, `FIRECRAWL_API_KEY`, and `HUGGINGFACE_TOKEN` when the user set it.
+- Web search keys and the Hugging Face token: the system keychain, service `mlx-node`. Web search and crawler provider keys live only in the system keychain and the `mlx_web` server environment — they never enter Work's shell environment (`HUGGINGFACE_TOKEN` is in Work only if the user set it in their shell).
 - The gh token: gh's own store.
 - MCP keys: `env`, `headers` and token files of `[mcp_servers.*]` in `config.toml`, and `~/.mlx-agent/mcp_credentials.json`.
 - Anything in the user's shell environment: Work inherits it.

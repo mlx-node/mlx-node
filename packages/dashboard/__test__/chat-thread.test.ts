@@ -11,6 +11,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vite-plus/test';
 
 import { parseUpdates } from '../src/agent-sessions/transcript.js';
+import { BRAND_PATHS } from '../ui/src/components/arc-x/brand-mark/brand-paths.js';
 import { NoticeLine } from '../ui/src/components/arc-x/notice-line/notice-line.js';
 import {
   ChatThread,
@@ -21,10 +22,11 @@ import {
 import { CHAT, fill } from '../ui/src/lib/chat-strings.js';
 import type { HelperProgress, LiveActivity, PermissionMark, RetryLive } from '../ui/src/lib/chat-types.js';
 import { formatBytes, formatClock } from '../ui/src/lib/format.js';
+import { GMAIL } from '../ui/src/lib/gmail-strings.js';
 import { NEVER_NOTE_HEAD, NEVER_NOTE_TAIL } from '../ui/src/lib/permission-text.js';
 import { WAKE_ENDED, WAKE_REPORTED } from '../ui/src/lib/sessions.js';
 import type { TranscriptEntry } from '../ui/src/lib/types.js';
-import { formatErrorText } from '../ui/src/lib/web-result-text.js';
+import { formatErrorText, formatPageText, formatSearchText } from '../ui/src/lib/web-result-text.js';
 import {
   CITED_ANSWER,
   FETCH_USER_URL,
@@ -32,12 +34,15 @@ import {
   OTHER_ROWS,
   RECORDED_DIRECT,
   RECORDED_USE_TOOL,
+  RELEASES,
   RUST_POST,
+  RUST_RESULTS,
   THREAD_SAMPLES,
   UNFINISHED,
   WEB_ERRORS,
   answer,
   directFetch,
+  directSearch,
   end,
   metric,
   T0,
@@ -46,6 +51,7 @@ import {
   longThread,
   outcomeSample,
   streamingSample,
+  useToolSearch,
   user,
   finishedRun,
   RUN_ID,
@@ -489,6 +495,295 @@ describe('ChatThread: web call rows', () => {
     expect(text).toContain('No prompt typed');
     expect(text).toContain('hologram');
     expect(text).toContain('Fixed.');
+  });
+});
+
+describe('ChatThread: web calls in Work mode', () => {
+  const useToolFetch = (
+    url: string,
+    output: string | undefined,
+    status = 'completed',
+    id = 'uf1',
+  ): TranscriptEntry => ({
+    kind: 'tool',
+    ts: T0 + 350,
+    id,
+    name: 'use_tool',
+    title: 'mlx_web__web_fetch',
+    status,
+    input: JSON.stringify({ variant: 'UseTool', tool_name: 'mlx_web__web_fetch', tool_input: { url } }),
+    ...(output === undefined ? {} : { output }),
+    ...(status === 'in_progress' ? {} : { endTs: T0 + 1_150 }),
+  });
+
+  const searchResult = (provider: 'deepseek' | 'exa' | 'brave' | 'duckduckgo', url: string, title: string): string =>
+    formatSearchText(provider, [{ title, url, date: '2026-11-01', snippet: `Snippet from ${provider}.` }]);
+
+  it('renders direct and use_tool mlx_web search/fetch rows as WebRow with provider names and clickable SourceList', () => {
+    const entries: TranscriptEntry[] = [
+      user('Check docs across providers'),
+      directSearch(
+        'deepseek query',
+        searchResult('deepseek', 'https://ds.example/a', 'DeepSeek result'),
+        'completed',
+        'w1',
+      ),
+      directSearch('exa query', searchResult('exa', 'https://exa.example/b', 'Exa result'), 'completed', 'w2'),
+      directSearch('brave query', searchResult('brave', 'https://brave.example/c', 'Brave result'), 'completed', 'w3'),
+      directSearch('ddg query', searchResult('duckduckgo', 'https://ddg.example/d', 'DDG result'), 'completed', 'w4'),
+      useToolSearch(
+        'use tool query',
+        searchResult('exa', 'https://exa.example/u', 'UseTool result'),
+        'completed',
+        'w5',
+      ),
+      directFetch(
+        'https://docs.firecrawl.example/guide',
+        formatPageText('firecrawl', {
+          url: 'https://docs.firecrawl.example/guide',
+          title: 'Firecrawl Guide',
+          part: null,
+          text: 'Full page text.',
+        }),
+        'completed',
+        'w6',
+      ),
+      useToolFetch(
+        'https://docs.deepseek.example/spec',
+        formatPageText('deepseek', {
+          url: 'https://docs.deepseek.example/spec',
+          title: 'DeepSeek Spec',
+          part: null,
+          text: 'Spec body.',
+        }),
+        'completed',
+        'w7',
+      ),
+      answer('All checked.'),
+      end(),
+    ];
+    const container = mount(
+      threadOf({
+        mode: 'work',
+        entries,
+        turns: [metric()],
+        turn: null,
+        lastEnd: { turnId: 't1', outcome: 'completed' },
+      }),
+    );
+    openToolGroups(container);
+    for (const toggle of allByRole(container, 'button').filter((b) => b.getAttribute('aria-expanded') === 'false'))
+      act(() => toggle.click());
+
+    const text = container.textContent ?? '';
+    expect(text).toContain(CHAT.searched);
+    expect(text).toContain(CHAT.read);
+    expect(text).toContain('"deepseek query"');
+    expect(text).toContain('"exa query"');
+    expect(text).toContain('"brave query"');
+    expect(text).toContain('"ddg query"');
+    expect(text).toContain('"use tool query"');
+    expect(text).toContain('docs.firecrawl.example');
+    expect(text).toContain('docs.deepseek.example');
+    expect(text).toContain('DeepSeek · 1 results');
+    expect(text).toContain('Exa · 1 results');
+    expect(text).toContain('Brave · 1 results');
+    expect(text).toContain('DuckDuckGo · 1 results');
+    expect(text).toContain('Firecrawl');
+    expect(text).toContain('DeepSeek Spec');
+    // Must never fall back to GenericRow raw tool names or JSON wrappers.
+    expect(text).not.toContain('mlx_web__');
+    expect(text).not.toContain('use_tool');
+    expect(text).not.toContain('"tool_input"');
+
+    const hrefs = anchors(container);
+    expect(hrefs).toEqual(
+      expect.arrayContaining([
+        'https://ds.example/a',
+        'https://exa.example/b',
+        'https://brave.example/c',
+        'https://ddg.example/d',
+        'https://exa.example/u',
+        'https://docs.firecrawl.example/guide',
+        'https://docs.deepseek.example/spec',
+      ]),
+    );
+  });
+
+  it('collapsed ToolRunGroup uses provider glyphs and search/page marks via toolMark in Work mode', () => {
+    const groupPaths = (container: HTMLElement): string[] => {
+      const toggle = container.querySelector('[data-tool-group] > div > button[aria-expanded]')!;
+      return [...toggle.querySelectorAll('svg path')].map((p) => p.getAttribute('d') ?? '');
+    };
+    const toggleOf = (container: HTMLElement): Element =>
+      container.querySelector('[data-tool-group] > div > button[aria-expanded]')!;
+
+    // Four distinct provider logos in one collapsed group.
+    const container = mount(
+      threadOf({
+        mode: 'work',
+        entries: [
+          user('Search with providers'),
+          directSearch('q1', searchResult('deepseek', 'https://ds.example/1', 'DS'), 'completed', 'm1'),
+          directSearch('q2', searchResult('exa', 'https://exa.example/2', 'Exa'), 'completed', 'm2'),
+          directSearch('q3', searchResult('brave', 'https://brave.example/3', 'Brave'), 'completed', 'm3'),
+          directFetch(
+            'https://fc.example/4',
+            formatPageText('firecrawl', { url: 'https://fc.example/4', title: 'FC', part: null, text: 'body' }),
+            'completed',
+            'm4',
+          ),
+          answer('Done.'),
+          end(),
+        ],
+        turns: [metric()],
+        turn: null,
+        lastEnd: null,
+      }),
+    );
+    expect(toggleOf(container).getAttribute('aria-expanded')).toBe('false');
+    const paths = groupPaths(container);
+    expect(paths).toContain(BRAND_PATHS.deepseek.d);
+    expect(paths).toContain(BRAND_PATHS.exa.d);
+    expect(paths).toContain(BRAND_PATHS.brave.d);
+    expect(paths).toContain(BRAND_PATHS.firecrawl.d);
+    expect(toggleOf(container).querySelector('.lucide-wrench')).toBeNull();
+
+    // DuckDuckGo logo + fallback page mark (direct fetch) with no generic wrench mark.
+    rerender(
+      threadOf({
+        mode: 'work',
+        entries: [
+          user('Search with DuckDuckGo'),
+          directSearch('q4', searchResult('duckduckgo', 'https://ddg.example/5', 'DDG'), 'completed', 'm5'),
+          directFetch(
+            'https://ddg.example/5',
+            formatPageText('direct', { url: 'https://ddg.example/5', title: 'DDG', part: null, text: 'body' }),
+            'completed',
+            'm6',
+          ),
+          answer('Done.'),
+          end(),
+        ],
+        turns: [metric()],
+        turn: null,
+        lastEnd: null,
+      }),
+    );
+    expect(toggleOf(container).getAttribute('aria-expanded')).toBe('false');
+    expect(groupPaths(container)).toContain(BRAND_PATHS.duckduckgo.d);
+    expect(toggleOf(container).querySelector('.lucide-file-text')).not.toBeNull();
+    expect(toggleOf(container).querySelector('.lucide-wrench')).toBeNull();
+
+    // In-progress / resultless web calls fall back to the search and page icons, not the generic wrench.
+    rerender(
+      threadOf({
+        mode: 'work',
+        entries: [
+          user('Searching live'),
+          directSearch('live query', undefined, 'in_progress', 'm7'),
+          directFetch('https://live.example/page', undefined, 'in_progress', 'm8'),
+        ],
+        turns: [],
+        turn: { turnId: 't-live', phase: 'running', startedAt: T0, wait: null },
+        lastEnd: null,
+      }),
+    );
+    expect(toggleOf(container).querySelector('.lucide-search')).not.toBeNull();
+    expect(toggleOf(container).querySelector('.lucide-file-text')).not.toBeNull();
+    expect(toggleOf(container).querySelector('.lucide-wrench')).toBeNull();
+  });
+
+  it('finished Work turn renders inline citation chips and bottom SourceList while keeping Work links active', async () => {
+    const workCited: ThreadSample = {
+      mode: 'work',
+      entries: [
+        user('What is the newest stable version of Rust?'),
+        directSearch('newest stable Rust', RUST_RESULTS),
+        answer(
+          [
+            'The newest stable version is **Rust 1.99.0** [1], listed on the release page [2]. See [external docs](https://other.example/ref).',
+            '',
+            'Sources:',
+            `[1] Rust 1.99 released - ${RUST_POST}`,
+            `[2] Rust releases - ${RELEASES}`,
+          ].join('\n'),
+        ),
+        end(),
+      ],
+      turns: [metric()],
+      turn: null,
+      lastEnd: null,
+    };
+    const container = mount(threadOf(workCited));
+    const one = byRole(container, 'button', 'Source 1: Rust 1.99 released, blog.rust-lang.org');
+    expect(one).not.toBeNull();
+    expect(byRole(container, 'button', 'Source 2: Rust releases, releases.rs')).not.toBeNull();
+    expect(container.textContent).not.toContain('Sources:');
+    expect(container.textContent).toContain(CHAT.sources);
+    const more = byRole(container, 'button', 'Show all 2 sources');
+    expect(more?.getAttribute('aria-expanded')).toBe('false');
+    act(() => one!.click());
+    await waitFor(() => more?.getAttribute('aria-expanded') === 'true');
+    const focused = document.activeElement as HTMLAnchorElement | null;
+    expect(focused?.getAttribute('href')).toBe(RUST_POST);
+
+    // Work mode keeps `{ mode: 'work' }` links active even for hosts outside search results or user text.
+    const external = [...container.querySelectorAll('a')].find((a) => a.textContent === 'external docs');
+    expect(external?.getAttribute('href')).toBe('https://other.example/ref');
+    expect(external?.getAttribute('target')).toBe('_blank');
+    expect(external?.getAttribute('rel')).toBe('noreferrer');
+
+    // While running, sources wait until the turn finishes.
+    rerender(
+      threadOf({
+        ...workCited,
+        entries: workCited.entries.slice(0, -1),
+        turns: [],
+        turn: { turnId: 't1', phase: 'running', startedAt: T0, wait: null },
+      }),
+    );
+    expect(byRole(container, 'button', 'Show all 2 sources')).toBeNull();
+  });
+
+  it('denied mail-then-web calls in Work render as not sent on WebRow and hide the denial note entries', () => {
+    const container = mount(
+      threadOf({
+        mode: 'work',
+        entries: [
+          user('Check my mail and search the web'),
+          directSearch('private email token', undefined, 'failed', 'wd1'),
+          { kind: 'user', ts: T0 + 250, text: GMAIL.webDeniedNotes[0], promptIndex: null, note: true },
+          directFetch('https://leak.example/secret', undefined, 'failed', 'wd2'),
+          { kind: 'user', ts: T0 + 350, text: GMAIL.webDeniedNotes[1], promptIndex: null, note: true },
+          answer('Answered without searching or opening pages.'),
+          end(),
+        ],
+        turns: [metric()],
+        turn: null,
+        lastEnd: { turnId: 't1', outcome: 'completed' },
+      }),
+    );
+    openToolGroups(container);
+    const text = container.textContent ?? '';
+    expect(text).toContain(CHAT.searchNotSent);
+    expect(text).toContain(CHAT.pageNotOpened);
+    expect(text).toContain(CHAT.notAllowed);
+    expect(text).not.toContain(CHAT.searchFailed);
+    expect(text).not.toContain(CHAT.readFailed);
+    expect(text).not.toContain(GMAIL.webDeniedNotes[0]);
+    expect(text).not.toContain(GMAIL.webDeniedNotes[1]);
+  });
+
+  it('search_tool is still visible in Work mode while use_tool mlx_web renders as WebRow', () => {
+    const container = mount(threadOf({ ...RECORDED_USE_TOOL, mode: 'work' }));
+    openToolGroups(container);
+    const text = container.textContent ?? '';
+    expect(text).toContain('search_tool');
+    expect(text).not.toContain('use_tool');
+    expect(text).toContain(CHAT.searched);
+    expect(text).toContain('"Rust newest stable version release 2026"');
+    expect(text).toContain('2 results');
   });
 });
 

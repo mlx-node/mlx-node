@@ -1193,12 +1193,15 @@ describe('Work host', () => {
 
   it('a provider key in a Work permission request is redacted before it reaches the page', async () => {
     const KEY = 'exa-KEY-feedfacecafebeef';
-    const oneKey = noProviders({ workKeys: () => ({ EXA_API_KEY: KEY }), secretNeedles: () => [KEY] });
+    const oneKey = noProviders({
+      chatWeb: () => ({ searchProvider: 'exa', searchKey: KEY, fetchProvider: 'exa', fetchKey: KEY }),
+      secretNeedles: () => [KEY],
+    });
     await withFake(
       'work-permission',
       async (fake) => {
         const created = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
-        expect(fake.records().find((r) => r.kind === 'start')?.envNames).toContain('EXA_API_KEY');
+        expect(fake.records().find((r) => r.kind === 'start')?.envNames).not.toContain('EXA_API_KEY');
         expect(JSON.stringify(fake.records().find((r) => r.kind === 'start'))).not.toContain(KEY);
         const started = fake.host.startTurn(created.sessionId, 'curl', { modelId: MODEL, cwd: fake.project });
         await until(() => fake.events.interactions.length === 1);

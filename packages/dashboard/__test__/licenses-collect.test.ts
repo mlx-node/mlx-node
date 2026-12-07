@@ -451,8 +451,8 @@ describe('collectLicenses', () => {
 describe('the real sources', () => {
   const PACKAGE = fileURLToPath(new URL('..', import.meta.url));
 
-  it('name every LICENSE file the dashboard keeps under ui/src and skills/vendor', () => {
-    const tracked = execFileSync('git', ['ls-files', 'ui/src', 'skills/vendor'], { cwd: PACKAGE, encoding: 'utf8' })
+  it('name every LICENSE file the dashboard keeps under ui/src', () => {
+    const tracked = execFileSync('git', ['ls-files', 'ui/src'], { cwd: PACKAGE, encoding: 'utf8' })
       .split('\n')
       .filter((path) => {
         const name = path.slice(path.lastIndexOf('/') + 1).toLowerCase();

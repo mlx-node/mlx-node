@@ -107,7 +107,6 @@ describe('live smoke: the address-ledger setup', () => {
       paths: chatPaths(join(root, 'chat')),
       secrets: new MemorySecretStore(),
       fetch: () => Promise.reject(new Error('no network')),
-      workPath: () => '',
     });
     const texts = await fetchThrough(
       { command: process.execPath, script: webServerScript() },
@@ -120,7 +119,7 @@ describe('live smoke: the address-ledger setup', () => {
 
   it('on the loopback provider, the user address reaches it and an invented one is blocked before it', async () => {
     const root = mkdtempSync(join(tmpdir(), 'mlx-smoke-ledger-'));
-    open = await startLoopbackWeb(chatPaths(join(root, 'chat')), () => '');
+    open = await startLoopbackWeb(chatPaths(join(root, 'chat')));
     const web = open.providers.chatWeb();
     expect([web.fetchProvider, web.fetchKey.startsWith('loopback-')]).toEqual(['exa', true]);
     const [listed, unlisted] = await fetchThrough(open.webServer, web, ledgerFromUserText(root), [LISTED, UNLISTED]);
@@ -132,7 +131,7 @@ describe('live smoke: the address-ledger setup', () => {
 
   it('closing deletes the throwaway key and the selection', async () => {
     const root = mkdtempSync(join(tmpdir(), 'mlx-smoke-ledger-'));
-    const web = await startLoopbackWeb(chatPaths(join(root, 'chat')), () => '');
+    const web = await startLoopbackWeb(chatPaths(join(root, 'chat')));
     await web.close();
     expect(web.providers.chatWeb()).toEqual({
       searchProvider: 'none',

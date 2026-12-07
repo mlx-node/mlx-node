@@ -26,15 +26,6 @@ export interface ProviderState {
   /** Epoch ms. */
   checkedAt: number | null;
   selected: boolean;
-  /** Variable names used in Work. */
-  keyEnv: readonly string[];
-  skill: {
-    installed: boolean;
-    names: readonly string[];
-    upstream: { repo: string; commit: string; license: string } | null;
-  };
-  /** Whether this provider's skills are usable in Work. */
-  work: { ready: boolean; missing: 'firecrawl-cli' | null };
   facts: ProviderFacts | null;
 }
 

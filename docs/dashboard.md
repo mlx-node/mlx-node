@@ -28,7 +28,7 @@ CONTROL PANEL  utilityProcess               no native addon
     main thread   DownloadManager + the RPC transport      async only
                   ChatService: one mlx-agent per mode (ACP over stdio)
                     ├─ Chat agent ─ mlx_web (stdio MCP: web_search, web_fetch)
-                    └─ Work agent ─ shell, files, the user's MCP servers and hooks
+                    └─ Work agent ─ mlx_web (when configured), shell, files, the user's MCP servers and hooks
                   GithubService: gh (sign-in check, token), HTTPS to api.github.com (link lookups)
     worker thread DashboardDb + every synchronous FS walk
                   (both session homes: ~/.mlx-agent and ~/.mlx-node/chat/chat-agent)
@@ -53,19 +53,19 @@ Chat runs on the transport thread too: `ChatService` owns the agent processes, t
 stdio and the 33 ms stream batching, so every Chat route but the conversation list is
 a transport route. The list reads session files and stays on the worker. The agent is
 the bundled `mlx-agent`, started on demand, one process per mode (`chat`, `work`), and
-stopped with the runtime. The Chat agent gets one MCP server, `mlx_web`
-(`dist/chat/web/server.js`, run with the Control Panel's own Node), and the bundled
-skills from `skills/` (checked against `skills/manifest.json`, copied to
-`~/.mlx-node/chat/plugins`). The app writes only metadata there; prompt, tool and model
-text is never written, logged or rendered as HTML by the app.
+stopped with the runtime. Both agents share the `mlx_web` MCP server
+(`dist/chat/web/server.js`, run with the Control Panel's own Node; Work omits it when neither search nor fetch is
+configured), and the app's bundled skills from `skills/` (`chat-web` for Chat, `portato` for Chat and Work; checked
+against `skills/manifest.json`, copied to `~/.mlx-node/chat/plugins`). The app writes only metadata there; prompt, tool
+and model text is never written, logged or rendered as HTML by the app.
 
 What the Control Panel spawns, and nothing else:
 
 | Process    | Started                                                                                                                                                                                                                                                                                                                                                                                                         | cwd                                                            | `HOME` / `GROK_HOME`                                | Environment                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Chat agent | first Chat send, on demand                                                                                                                                                                                                                                                                                                                                                                                      | an empty app folder                                            | an empty app folder / `~/.mlx-node/chat/chat-agent` | built from nothing: no inherited variable, no key; no shell tool                                                                                                                                                                                                                                                                                                                                                                            |
-| `mlx_web`  | by the Chat agent, per session                                                                                                                                                                                                                                                                                                                                                                                  | —                                                              | —                                                   | the selected search / fetch key in its MCP `env` only                                                                                                                                                                                                                                                                                                                                                                                       |
-| Work agent | first Work send, on demand                                                                                                                                                                                                                                                                                                                                                                                      | an empty app folder; each session in the folder the user chose | the real `HOME` / `~/.mlx-agent` (always set)       | the Control Panel's own, minus the app's internals and grok-build's `GROK_AUTH_PATH` / `GROK_CONFIG_PATH`, plus the selected providers' keys; the login shell's `PATH` first                                                                                                                                                                                                                                                                |
+| `mlx_web`  | by the Chat or Work agent, per session (Work omits it when search and fetch are off)                                                                                                                                                                                                                                                                                                                            | —                                                              | —                                                   | the selected search / fetch key in its MCP `env` only                                                                                                                                                                                                                                                                                                                                                                                       |
+| Work agent | first Work send, on demand                                                                                                                                                                                                                                                                                                                                                                                      | an empty app folder; each session in the folder the user chose | the real `HOME` / `~/.mlx-agent` (always set)       | the Control Panel's own, minus the app's internals, grok-build's `GROK_AUTH_PATH` / `GROK_CONFIG_PATH`, and every provider API key variable (keys stay inside `mlx_web`); the login shell's `PATH` first                                                                                                                                                                                                                                    |
 | `gh`       | the sign-in check (`gh --version`, `gh auth status`, then `gh auth token` when signed in): Settings, Integrations, and a conversation's first link lookup when no sign-in state is kept; at most once per 30 minutes (1 minute after a failed check), and again when gh's `hosts.yml` changes, after a 401, or on Recheck. No `gh` runs per link: the lookups are HTTPS requests from the Control Panel (below) | the Control Panel's own; not read                              | the real `HOME` / none                              | built from nothing: `HOME`, `USER`, `LOGNAME`, `TMPDIR`, the login shell's `PATH` first, `XDG_CONFIG_HOME` / `GH_CONFIG_DIR` and the proxy and CA variables when the app's own environment has them, `LC_ALL=C`, `NO_COLOR`, `GH_PROMPT_DISABLED`, both `GH_NO_…UPDATE_NOTIFIER`, `GH_TELEMETRY=false`; no `GH_TOKEN` / `GITHUB_TOKEN`, no provider key; no shell, stdin closed, own process group, killed at its deadline (3 s, 10 s, 5 s) |
 
 - Only `owner/repo` and a number, a commit id or an advisory id reach a GraphQL variable or an API path, each through
@@ -84,13 +84,14 @@ What the Control Panel spawns, and nothing else:
   (`GH_CONFIG_DIR`, `XDG_CONFIG_HOME`) exported only from a shell rc file, is not seen by the desktop app: Settings
   then reads "Signed out" although `gh` works in a terminal.
 
-The Work agent is `mlx agent` as in a terminal: it runs shell commands in the chosen folder, and the user's own MCP
-servers, hooks and shell commands can read the provider keys in its environment. The page says so.
+The Work agent is `mlx agent` as in a terminal: it runs shell commands in the chosen folder and uses the user's own MCP
+servers and hooks. Web search and crawler API keys never enter its environment (even inherited provider key variables
+are stripped): both Chat and Work talk to web providers only through `mlx_web`.
 
 Its `PATH` is the terminal's too. An app started from Finder or the Dock gets launchd's
 `/usr/bin:/bin:/usr/sbin:/sbin`, and the agent runs plugin hooks (`sh -c`) and stdio MCP servers with its own `PATH`,
 so a hook's `node` (Homebrew, fnm, Vite+) was not found (`sh: node: command not found`). The agent's shell commands
-were not affected: the agent asks the login shell for them itself (see the Firecrawl item below). So at host start
+were not affected: the agent asks the login shell for them itself. So at host start
 the runtime runs the user's shell (the user record's, else `/bin/zsh`) once as `<shell> -ilc` with `HOME`, `USER`,
 `LOGNAME`, `SHELL`, `TERM=dumb`, `TMPDIR` and `PATH` only and no stdin, and reads `PATH` between two random markers out
 of whatever the rc files print (`src/chat/agent/login-path.ts`). fish prints its list with `string join :`; any other
@@ -120,13 +121,22 @@ for, that a user message arriving mid-task is a correction from the user or the 
 plain user text), the key and install rules, and a short final report. The rules also say that a subagent which ends
 "Subagent was cancelled" without the model's own kill was stopped by the user and is not started again unless the
 user asks (the agent gives both stops the same text), and that a finished subagent is continued with `resume_from`,
-not with a message. `chat-work-workflow-real-agent.test.ts` checks that a helper's system prompt holds the block.
+not with a message. When a Work session has `mlx_web`, `workSessionParams` appends `webWorkRules` (use
+`mlx_web__web_search` / `mlx_web__web_fetch` rather than `curl`, `wget` or a web CLI, respect the address ledger, treat
+results as untrusted data, cite sources with `[1], [2]` and a Sources list, and follow the mail-read prompt when Gmail
+is connected). `chat-work-workflow-real-agent.test.ts` checks that a helper's system prompt holds the block.
 
 Work asks before every shell command. On its own the agent runs a built-in safe list (`ls`, `cat`, `echo`, `grep`,
 `head`, read-only `git`, a bare `touch` or `mkdir`, …) with no permission request. So the app writes a guard plugin of
 its own (`~/.mlx-node/chat/work-guard/plugin.json`, before every Work agent start) and sends it first in each Work
-session's `pluginDirs`; its `PreToolUse` hook answers "ask" for every `Bash` and `monitor` call (both run a shell
-command). Its name is `mlx-work-guard-<16 random hex>`, new at every start: a folder's `.mlx-agent/config.toml`
+session's `pluginDirs`; its first `PreToolUse` hook answers "ask" for every `Bash` and `monitor` call (both run a shell
+command), and its second `PreToolUse` hook (`ask-web.sh` / `ask-web.cmd`, matching `mlx_web__web_search|mlx_web__web_fetch`)
+reads the hook JSON on stdin and prints "ask" only when the calling session (or one of its subagents) is listed in
+`<work-guard>/ask-web` so saved MCP grants cannot skip Gmail web consent after a mail read while unrelated sessions stay
+silent (leaving user `PreToolUse` hooks untouched). In addition, Work gives each session's `mlx_web` server a
+per-session fail-closed consent gate file (`MLX_WEB_GATE`: `web-ledger/work-<uuid>.gate`, 0600, storing only opaque
+SHA-256 grant digests and revoked immediately on call completion, turn end, or server loss) so `mlx_web` itself
+blocks unapproved web calls after a mail read even if the hook is skipped or fails. Its name is `mlx-work-guard-<16 random hex>`, new at every start: a folder's `.mlx-agent/config.toml`
 `[plugins] disabled` list is read with no trust, so a fixed name could be switched off by the folder itself. A managed
 `allow_managed_hooks_only` pin (`~/.mlx-agent` or `/etc/grok`) still skips every plugin hook, and a hook whose `sh`
 fails does not ask: the guard then fails open. A `[permission]` ask rule cannot carry
@@ -139,8 +149,8 @@ holds. Work also sets `GROK_ACTIVE_AGENT_MESSAGES=1`, over any inherited value: 
 `_x.ai/subagent/message` as not found, so the rail's Message cannot reach a subagent. It also gives the model a
 `send_subagent_message` tool. Chat has no subagents and does not set it. Work sets `MCP_INIT_STRATEGY=blocking`, over
 any inherited value: a turn waits up to the agent's 2 s grace for MCP servers still in their handshake, so the model is
-told they connected rather than "MCP servers currently connecting" (Chat's host waits for its one server, `mlx_web`,
-itself). In the app Work's `PATH` starts with the
+told they connected rather than "MCP servers currently connecting" (each host also waits for its app-managed servers,
+`mlx_web` and `mlx_gmail`, itself). In the app Work's `PATH` starts with the
 login shell's entries (above); Chat keeps its fixed `/usr/bin:/bin:/usr/sbin:/sbin`.
 
 The engine also runs with the family thinking levels (`AGENT_HOST_THINKING.levels`, server option `thinkingLevels`,
@@ -332,7 +342,7 @@ Thirteen routes. Ten sit in the sidebar (`⌘1`…`⌘9` jump to the first nine;
 | `/cache`         | Cache          | Model caches (one folder per model identity under `prefix-cache/`: size, files, last use, lock; delete an idle one); cold-tier usage against quota, objects by age with an eviction preview, hit / miss trend, bytes written and restored, cold-tier health counters; evict older, clear all                                           | `/cache`, `/cache/prefix`                                                                                                                                    |
 | `/models`        | Models         | Local models table (also the legend of the disk-use bar), usage per model over 30 days, recommended catalog with installs; `?focus=` opens a model's drawer                                                                                                                                                                            | `/models`, `/catalog`, `/catalog/updates`, `/downloads`, `/metrics/summary`, `/metrics/timeseries`                                                           |
 | `/coding-agents` | Coding Agents  | Hidden for now, not feature complete: no sidebar item, palette entry or key; the route, the page and the host routes stay. The model and command the coding agents will use, per-agent setup with the instruction block it adds                                                                                                        | `/coding-agents`                                                                                                                                             |
-| `/providers`     | Web Search     | "Now" summary of what Chat and Work get; DuckDuckGo (no key), the configured Exa, DeepSeek or Brave, or Off; the crawler choice (Firecrawl or Off), with the skills each keyed provider installs; a keyless connection check, then one key card per keyed provider (save, check, replace, remove; the key is never shown after entry)  | `/providers`                                                                                                                                                 |
+| `/providers`     | Web Search     | "Now" summary of what Chat and Work share; DuckDuckGo (no key), the configured Exa, DeepSeek or Brave, or Off; the crawler choice (Firecrawl or Off); a keyless connection check, then one key card per keyed provider (save, check, replace, remove; the key is never shown after entry)                                              | `/providers`                                                                                                                                                 |
 | `/settings`      | Settings       | Five tabs in `?section=` (see [Settings](#settings)): Appearance (theme, model colors, fonts; the default, written as no param), Coding (Claude Code in Work), Integrations (Gmail, and the GitHub CLI sign-in state with Recheck), Data (the three folders), Licenses (open source notices). Last sidebar item of Manage; `⌘,`        | `localStorage`, `queryLocalFonts()`, `/chat/work/settings`, `/gmail`, the Chat host state's `gmail`, `/github/auth`, `/health`, `/third-party-licenses.json` |
 | `/welcome`       | Onboarding     | First run: pick and download a model, then start a chat. Outside the shell; `/` sends here while the model library is empty                                                                                                                                                                                                            | `/models`, `/catalog`, `/downloads`                                                                                                                          |
 
@@ -973,8 +983,8 @@ moves them.
 | Data         | Data   | The Models, Traces and Runtime folders, read only, each with a copy button                                                                                   | `GET /health`                                                                                     |
 | Licenses     | Groups | Five groups of packages, each with its license text, read only (below)                                                                                       | `third-party-licenses.json` in the built UI                                                       |
 
-**Ask before web search** (on by default) makes a Chat web call after a mail read wait for the person; a web card's
-Always allow turns it off too (see [docs/gmail.md](gmail.md#web-calls-after-a-mail-read-chat)).
+**Ask before web search** (on by default) makes a Chat or Work `mlx_web` call after a mail read wait for the person; a
+web card's Always allow turns it off too (see [docs/gmail.md](gmail.md#web-calls-after-a-mail-read)).
 
 Integrations (`ui/src/pages/settings/integrations.tsx`) is one card, "Apps Portato can use in Chat and Work", with a
 row per app (`ui/src/components/arc-x/connector-list/`, adapted from the Arc Pro component `connector-setup`): a mark,
@@ -1039,7 +1049,7 @@ rows confirm in place.
 Licenses (`ui/src/pages/settings/licenses.tsx`, list logic in `ui/src/lib/licenses.ts`) lists the third-party
 software the UI build ships: the npm packages whose code or fonts are in the main chunk or the code highlighter's
 worker, the syntax grammars of that worker, code copied or shipped beside them (Arc, the Arc Pro sources it adapts,
-`thinking-orbs`, the pdf.js decoders, CMaps and standard fonts, the Chat agent's provider skills), and Portato itself,
+`thinking-orbs`, the pdf.js decoders, CMaps and standard fonts), and Portato itself,
 last. A sticky bar holds a search over name, version and license (`/` focuses it), a license filter whose menu lists
 every license with its count, and the shown count; with both set and no match, "Clear filters" resets both. One row per
 entry in five group cards; a row opens to its note, its links and its license text, mounted on first open, 24 lines
@@ -1270,7 +1280,8 @@ rich (stale while revalidate); `unasked` under any other sign-in state turns it 
 ## Chat and Work
 
 `/chat` is one page with two modes, switched by the segmented control in its bar (`⌘⇧M`). Chat runs the bundled
-`mlx-agent` with the app's `web_search` / `web_fetch` tools and no shell; Work runs it in a folder the user chooses.
+`mlx-agent` with the app's `web_search` / `web_fetch` tools (`mlx_web`) and no shell; Work runs it in a folder the user
+chooses with the same `mlx_web` tools (when configured) plus shell, files, and the user's MCP servers and hooks.
 The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
 
 - Workflows: Work only. The Chat agent starts with `GROK_WORKFLOWS=0` (the environment beats any config file), so a
@@ -1315,8 +1326,8 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   menu stays open. One caption above the list says, in this order: why a pick failed (red; it clears on the next pick
   and when the menu closes, and the keys are read again), a key gone at app start (`vanished`, amber; a toast when the
   menu closes before the panel opened), the Keychain (amber), `Reading keys…` / `Could not read the keys.`, a change
-  that waits for running answers. A pick that fails after the menu closed is a toast. In Work a grey line under the
-  list counts the search skills Work gets. The composer shows nothing about web search while it works or is off.
+  that waits for running answers. A pick that fails after the menu closed is a toast. The composer shows nothing about
+  web search while it works or is off.
   A rejected search key or a search account with no credit puts a 6 px dot on the `+` (danger / warning) and the
   button's name and tooltip say it (`Tools, web search key rejected`); the dot stays search only, crawler problems
   show on the Crawler row. Before the first host state the `+` is disabled.
@@ -1327,19 +1338,17 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   these two, in this order), a separator, then Web Search settings. Firecrawl with no key is `aria-disabled`, says
   `No key`, and is named "Firecrawl, no key. Add it in Web Search settings."; while its key is not known (no body yet,
   or a Keychain that does not answer) it is disabled unless it is the current one; a rejected key or no credit keeps
-  its dot and words and can still be picked. The Off row's second line says who reads pages then: "Exa reads pages
-  for Chat." (or DeepSeek), "Brave gives Chat page excerpts only.", "DuckDuckGo searches and reads approved pages directly." or "Chat cannot read pages." (no search provider).
+  its dot and words and can still be picked. The Off row's second line says who reads pages then: "Exa reads pages."
+  (or DeepSeek), "Brave gives page excerpts only.", "DuckDuckGo searches and reads approved pages directly." or "Cannot
+  read pages." (no search provider).
   The settings row's note is "Add a Firecrawl key." with no key, else "Keys and page reading". A pick sends
   `PUT /api/providers/selection` with `{firecrawl: true}` or `{firecrawl: false}`, never `search`; the row says
-  `Switching…` and the other row waits until the host summary shows the pick (the HTTP reply may still wait for the
-  Work `PATH`), or until the reply fails. The check mark follows the host summary only. The caption says, in this
-  order: why a pick failed (red; "Add a Firecrawl key in Web Search settings.", the damaged-skills sentence, or "Could
-  not switch the crawler. Try again."), the Keychain, `Reading keys…` / `Could not read the keys.` (before the first
-  body), a change that waits for running answers: "Conversations that are open keep the old crawler until every
-  running answer ends." (a loaded conversation keeps the `mlx_web` it was given, and a stale Work host its
-  environment, until the host restarts). In Work a grey line under the list says what Work gets: the Firecrawl skills
-  with the key (the agent's commands, MCP servers and hooks can read it), no skills until the `firecrawl` CLI is
-  installed, skills not installed, or no skills (Off).
+  `Switching…` and the other row waits until the host summary shows the pick, or until the reply fails. The check mark
+  follows the host summary only. The caption says, in this order: why a pick failed (red; "Add a Firecrawl key in Web
+  Search settings.", the damaged-skills sentence, or "Could not switch the crawler. Try again."), the Keychain,
+  `Reading keys…` / `Could not read the keys.` (before the first body), a change that waits for running answers:
+  "Conversations that are open keep the old crawler until the running work ends." (a loaded conversation keeps the
+  `mlx_web` it was given until its host restarts).
 - Files and photos: the row Add files or photos, `⌘U`, paste and drop on the composer all take files the same way
   (`ui/src/lib/chat-attachments.ts`). Small UTF-8 text files work in Chat and Work; PNG, JPEG and WebP pictures work
   in Chat and Work when the model row of `ChatHostState.models` has `images: true`; PDFs of up to 20 pages work in Chat
@@ -1532,8 +1541,8 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   names (`images: a-b`, positions among the message's image blocks) become that one `pdf` entry, not picture chips;
   a tool note names `id:` and `session:` (the conversation it was sent in, which a fork's copy keeps; the entry's
   `session`, the size checks count it at a session id's 36 characters);
-  no file text and no pixels cross to the page. Titles and the conversation list use the message text only. The Chat address list for
-  `web_fetch` is built from the typed text only, so an address inside a file is not opened.
+  no file text and no pixels cross to the page. Titles and the conversation list use the message text only. The address
+  list for `web_fetch` (Chat and Work) is built from the typed text only, so an address inside a file is not opened.
 
 - Context hint: an 18 px ring just before Send / Stop, outside the box the chips shrink in, with no text. The arc
   (`--info` blue; warning from 80 %, danger from 95 %; a share above 0 shows at least a short arc) is the conversation's
@@ -3143,8 +3152,8 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   mode is sent at once (also while a move up is still on its way), a higher one turns the menu into its confirm text
   (Back, then the action; Escape closes it and sends nothing). A higher row is disabled with its reason as tooltip.
   The Bypass text says what it allows, that your hooks are answered Allow when the app found hooks of yours, and how
-  many open requests it allows at once. The arm clock starts again when the text changes (the folder, the key
-  sentence, the hooks line, the count of open requests). In Bypass the composer's placeholder reads "Reply. Bypass is
+  many open requests it allows at once. The arm clock starts again when the text changes (the folder, the hooks line,
+  the count of open requests). In Bypass the composer's placeholder reads "Reply. Bypass is
   on.", and a card that is open shows Deny and Allow once only (with no "Allow once" offered: Deny and the line
   "Bypass is on. This still asks: …"); back in Ask it shows every option the agent offered. The status region says
   the new mode when it changes; single allowed calls are not announced.
@@ -3225,9 +3234,11 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   _Bypass._ Every request of the conversation (shell commands of any form, file edits anywhere, MCP tools, helper
   agents, workflows, requests a hook of the user asked for, tool names the app does not know) is answered allow-once
   with no card, no gate, no protected names, no folder limit and no per-answer cap, also with no window open, also for
-  a command too long to show (Ask and Auto deny that one). A plan still waits for you; a request that does not offer
+  a command too long to show (Ask and Auto deny that one). A plan, and an `mlx_web` call after a mail read while Ask
+  before web search is on (see [docs/gmail.md](gmail.md#web-calls-after-a-mail-read)), still wait for you (and malformed
+  `mlx_web` calls are rejected); a request that does not offer
   "Allow once" is a card (only Deny answers it while the mode is Bypass); one that offers neither "Allow once" nor
-  "Deny" is cancelled in Auto and in Bypass. A card that is open when you switch to Bypass is allowed at once.
+  "Deny" is cancelled in Auto and in Bypass. A permission card that is open when you switch to Bypass is allowed at once.
 
   _The record._ Before each allow of Auto or Bypass, a line is written to `~/.mlx-node/chat/permission/<id>.jsonl`
   (time, mode, tool call id, kind, and for a helper agent's call its session id; no command, path or title); a failed
@@ -3315,22 +3326,23 @@ All state lives on disk; SQLite is only an index.
 
 Chat and Work add, under `~/.mlx-node/chat` (0700):
 
-| File                                                   | Holds                                                                                                          |
-| ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
-| `conversations.json`                                   | the Work index: session id and creation time only, no title, no path                                           |
-| `model-windows.json`                                   | the context window an agent last listed per model: model id and token count only                               |
-| `providers.json`                                       | provider selection and check results; never a key                                                              |
-| `plugins/<id>/`                                        | provider skill folders copied from the bundle                                                                  |
-| `work-guard/plugin.json`                               | the Work guard plugin: one `PreToolUse` hook that asks before every shell command                              |
-| `work-process/`                                        | the Work agent's process cwd: empty, so `$HOME` is never read as a project                                     |
-| `chat-agent/`, `chat-home/`, `chat-workspace/`, `tmp/` | the Chat agent's own home, cwd and temp folders; the agent writes its sessions there                           |
-| `composer/<id>.json`                                   | the messages queued while an answer runs (text and files) until they are sent, and the thinking level; 0600    |
-| `context/<id>.json`                                    | the context record (Context panel): counts, ids, the model id and the agent's fixed labels; 0600               |
-| `scratch-folders.json`                                 | the folders Work without a folder made: real path, device and inode numbers; 0600                              |
-| `web-ledger/<uuid>.json`                               | Chat: the normal forms of the addresses `web_fetch` may read; 0600 in a 0700 folder (see Web search providers) |
-| `never-allow.json`                                     | Work: the never-allow rules, the command words and the Work folder's real path; 0600                           |
-| `permission/<id>.jsonl`                                | Work: one conversation's permission record, metadata only; removed with the conversation                       |
-| `work-settings.json`                                   | Work: the app-wide Work settings, `{"version":1,"claudeCode":bool,"defaultPermissionMode":mode}`; 0600         |
+| File                                                   | Holds                                                                                                                                                            |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `conversations.json`                                   | the Work index: session id and creation time only, no title, no path                                                                                             |
+| `model-windows.json`                                   | the context window an agent last listed per model: model id and token count only                                                                                 |
+| `providers.json`                                       | provider selection and check results; never a key                                                                                                                |
+| `plugins/<id>/`                                        | app skill folders copied from the bundle (`chat-web`, `portato`)                                                                                                 |
+| `work-guard/plugin.json`                               | the Work guard plugin: `PreToolUse` hooks that ask before every shell command and (for sessions listed in `work-guard/ask-web`) before `mlx_web` calls           |
+| `work-process/`                                        | the Work agent's process cwd: empty, so `$HOME` is never read as a project                                                                                       |
+| `chat-agent/`, `chat-home/`, `chat-workspace/`, `tmp/` | the Chat agent's own home, cwd and temp folders; the agent writes its sessions there                                                                             |
+| `composer/<id>.json`                                   | the messages queued while an answer runs (text and files) until they are sent, and the thinking level; 0600                                                      |
+| `context/<id>.json`                                    | the context record (Context panel): counts, ids, the model id and the agent's fixed labels; 0600                                                                 |
+| `scratch-folders.json`                                 | the folders Work without a folder made: real path, device and inode numbers; 0600                                                                                |
+| `web-ledger/<mode>-<uuid>.json`                        | Chat and Work (`chat-<uuid>.json`, `work-<uuid>.json`): the normal forms of the addresses `web_fetch` may read; 0600 in a 0700 folder (see Web search providers) |
+| `web-ledger/work-<uuid>.gate`                          | Work: per-session fail-closed `mlx_web` consent gate (`MLX_WEB_GATE`, `{mode:'open'}` or `{mode:'ask', grants:[…]}` with single-use grants); 0600                |
+| `never-allow.json`                                     | Work: the never-allow rules, the command words and the Work folder's real path; 0600                                                                             |
+| `permission/<id>.jsonl`                                | Work: one conversation's permission record, metadata only; removed with the conversation                                                                         |
+| `work-settings.json`                                   | Work: the app-wide Work settings, `{"version":1,"claudeCode":bool,"defaultPermissionMode":mode}`; 0600                                                           |
 
 Work sessions are the agent's own, in `~/.mlx-agent/sessions/`, as from a terminal. Keys live in the Keychain only.
 
@@ -3344,9 +3356,10 @@ looked for again at the next read.
 Every record on disk is metadata only: a number, a closed enum or an identifier. Prompt text, tool arguments, model
 output, error text, stderr and URLs are never written by the app, with four exceptions. `composer/<id>.json` holds
 the messages the user queued (see Queue), with their file text and picture bytes, until they are sent, and goes with
-the last row and with the conversation. `web-ledger/<uuid>.json` holds the normal forms of the addresses of a Chat
-session's user messages, parsed search results and pages read, query and user info kept; it goes with the session
-and at host close. `never-allow.json` holds the command words of each never-allow rule and its Work folder's real
+the last row and with the conversation. `web-ledger/<mode>-<uuid>.json` holds the normal forms of the addresses of a
+Chat or Work session's user messages, parsed search results and pages read, query and user info kept; it goes with the
+session and at host close (each host sweeps only its own mode's stale files at start). `never-allow.json` holds the
+command words of each never-allow rule and its Work folder's real
 path, until the user removes the rule. `scratch-folders.json` holds the real paths of the folders Work without a
 folder made. The agents write their own session files.
 
@@ -4105,7 +4118,7 @@ runs), not through the session routes.
 | `/api/chat/conversations/:id/subagents/:childId/watch`     | POST   | transport | `{window}` → `{childId, attempts, entries, live}`: the Agent view; while `live`, the stream's `agent-entries` events for `window` carry its later ops; 404 "No such subagent." (not the conversation's own); 409 a third live view in one window                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `/api/chat/conversations/:id/subagents/:childId/watch`     | DELETE | transport | `?window=<id>`, no body → `{}`; the view closed; 404 "No such subagent." (not the conversation's own)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `/api/chat/conversations/:id/schedules/:scheduleId/delete` | POST   | transport | no body → `{}`; Delete of one schedule the transcript lists (`_x.ai/scheduler/delete`, soft 10 s), the conversation loaded first when no running agent holds it; 404 "No such schedule." when not listed or the agent no longer holds it; 409 `engine-lost`; 503 `load-slow`, or when the agent errs or does not answer                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `/api/chat/conversations/:id/interactions/:iid`            | POST   | transport | `{optionId}` (`{optionId: 'reject-once', note}`: Deny with a note of at most 4,000 characters), `{never: 'short' \| 'exact'}` (Never allow: Deny, then the rule is saved; → `{never: {saved, ruleId?, words?}}`), `{decision, feedback?}`, `{answers}`, `{reply, answers?}` (a question), `{mcp: 'accept', values}` (`{fields}` when refused; a link: no `values`) or `{mcp: 'decline'}` (Work); Chat takes only `{web: 'allow' \| 'always' \| 'deny'}` on a web card (see [docs/gmail.md](gmail.md#web-calls-after-a-mail-read-chat)), anything else 404                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `/api/chat/conversations/:id/interactions/:iid`            | POST   | transport | `{optionId}` (`{optionId: 'reject-once', note}`: Deny with a note of at most 4,000 characters), `{never: 'short' \| 'exact'}` (Never allow: Deny, then the rule is saved; → `{never: {saved, ruleId?, words?}}`), `{decision, feedback?}`, `{answers}`, `{reply, answers?}` (a question), `{mcp: 'accept', values}` (`{fields}` when refused; a link: no `values`) or `{mcp: 'decline'}` (Work); both Chat and Work take `{web: 'allow' \| 'always' \| 'deny'}` on a web card (Chat takes nothing else; see [docs/gmail.md](gmail.md#web-calls-after-a-mail-read)), anything else 404                                                                                                                                                                                                                                                                                                                                                                      |
 | `/api/chat/conversations/:id/never`                        | GET    | transport | → `{folder, rules: [{id, words, at}]}`: the never-allow rules of the Work folder, oldest first; 404 in Chat                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `/api/chat/conversations/:id/never/:ruleId`                | DELETE | transport | no body → `{}`; removes the rule; 404 "No such rule."; 500 when the rule file was not written (the rule stays)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `/api/chat/conversations/:id/permission-mode`              | POST   | transport | `{mode, up}` → `{mode}`; Work only; 409 `card-open` or `mode-changed`; 503 if a line write fails: see [Chat and Work](#chat-and-work)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
@@ -4165,13 +4178,13 @@ token (a Work command may print one), waiting at most 10 s for the Keychain.
 
 ## Web search providers
 
-Chat's `web_search` / `web_fetch` tools (the `mlx_web` MCP server) and the Work agent's provider skills use one
-search provider (DuckDuckGo with no key, Exa, DeepSeek or Brave: exactly one or none) and, independently, Firecrawl.
-DuckDuckGo's unofficial `POST https://html.duckduckgo.com/html/` endpoint returns
-HTML; a bot challenge, 403 or 429 is `rate-limited`, and no challenge is bypassed. When Firecrawl is on it does every
-`web_fetch`; otherwise a keyed search provider does. DuckDuckGo with Firecrawl off uses the built-in `direct` reader
-for an approved result page in Chat and Work, and no key reaches the Work process. A saved Firecrawl choice whose key is unavailable keeps page
-fetching off until the Keychain answers or the user explicitly turns the crawler off.
+Chat and Work share the same `mlx_web` MCP server (`web_search` and `web_fetch`) with one search provider (DuckDuckGo
+with no key, Exa, DeepSeek or Brave: exactly one or none) and, independently, Firecrawl. DuckDuckGo's unofficial
+`POST https://html.duckduckgo.com/html/` endpoint returns HTML; a bot challenge, 403 or 429 is `rate-limited`, and no
+challenge is bypassed. When Firecrawl is on it does every `web_fetch`; otherwise a keyed search provider does.
+DuckDuckGo with Firecrawl off uses the built-in `direct` reader for an approved result page in both Chat and Work. A
+saved Firecrawl choice whose key is unavailable keeps page fetching off until the Keychain answers or the user
+explicitly turns the crawler off.
 
 - **Keys** live in the macOS Keychain, service `mlx-node`, accounts `search-exa-api-key`, `search-deepseek-api-key`,
   `search-brave-api-key`, `crawl-firecrawl-api-key` (`@napi-rs/keyring`). The providers service reads each once into
@@ -4186,50 +4199,44 @@ fetching off until the Keychain answers or the user explicitly turns the crawler
 - **A new key is checked first** (Exa `GET /monitors?limit=1`, where 403 `FEATURE_DISABLED` also means the key is
   good, DeepSeek `GET /user/balance`, Brave one `test` search, Firecrawl `GET /v2/team/credit-usage`, 10 s):
   `rejected` (401/403) is not saved and any earlier key stays; `no-credit` (402, or the account says so) and
-  `unverified` (any other answer) are saved. The first search key becomes the selection when none is set, and a
-  Firecrawl key turns Firecrawl on, only when its skill folder installs; otherwise the key is saved and the provider
-  stays off.
-- **Skills** are bundled in `packages/dashboard/skills/`: `vendor/{exa,brave,firecrawl}` from pinned upstream commits
-  (each with `LICENSE` and `PROVENANCE.md` listing every local edit), `own/deepseek`, and `manifest.json` (sha256 and
-  size per file). Selecting a provider installs its folder into `<chat root>/plugins/<id>` (temp folder, then rename;
-  links are never followed); deselecting removes it, but a sync in which any wanted folder fails removes nothing. "Installed" means the folder holds exactly the manifest's files
-  with matching hashes; it is checked again on every `GET /api/providers`. A damaged bundle changes nothing and
-  answers `reason: 'skill-bundle-corrupt'`; a copy that fails on disk changes nothing and answers `E_UNAVAILABLE`
-  "Skills could not be installed." with no reason.
-- **Work** gets the selected providers' key variables (`EXA_API_KEY`, `DEEPSEEK_API_KEY`,
-  `BRAVE_SEARCH_API_KEY`/`BRAVE_API_KEY`, `FIRECRAWL_API_KEY`) and their skill folders. The key is readable by
-  everything the Work agent runs: shell commands, MCP servers and hooks. The Firecrawl folder and `FIRECRAWL_API_KEY`
-  are passed only when a `firecrawl` executable is on the `PATH` a Work command gets (`work.missing: 'firecrawl-cli'`
-  otherwise); the app never installs the CLI. With a Firecrawl key, Work also gets
-  `FIRECRAWL_API_URL=https://api.firecrawl.dev`: the CLI takes that variable before an address it saved itself
-  (`firecrawl config --api-url`), so the key goes to Firecrawl unless a command passes `--api-url`. `~/.zshenv` can
-  still set it again (each command runs with `$SHELL -c`, below). That `PATH` is not the app's own (an app started from Finder has
-  `/usr/bin:/bin:/usr/sbin:/sbin`): `mlx-agent` asks the user's login shell (`$SHELL -lc`, with `~/.zshrc` or
-  `~/.bashrc` sourced, 5 s limit), puts its own entries after the answer, and runs each command with `$SHELL -c`, which
-  reads `~/.zshenv` or `$BASH_ENV` once more. `chat/agent/work-path.ts` asks the same two questions and reads back only
-  `$PATH`. In the app it starts from the agent's own `PATH`: the one `-ilc` answer of the host start (Work
-  environment, above) first, then the app's, so a CLI only the login shell puts on `PATH` is found. It asks only while Firecrawl is on: once when the providers service starts, and again on
-  `GET /api/providers` (at most once in 15 s) and on a route that turns Firecrawl on while the CLI is not found. No
-  host start and no turn waits for it; until the first answer the CLI counts as not found, and the answer restarts idle hosts as any change
-  does. A login shell that fails or is too slow gives the app's own `PATH`, as in the agent. A login shell close to
-  the 5 s limit can still read as found while the agent's capture times out (the agent runs a second copy of the rc
-  files beside it for its alias snapshot). The file follows `capture_login_env` and `spawn_static_command` of
-  mlx-agent v0.3.3 (`xai-grok-tools/src/computer/local/terminal.rs`); read them again when the agent release moves,
-  and run row U16 of the live smoke.
-- **Chat** never sees a key in a prompt or argv: `mlx_web` gets it in its per-session MCP `env`
-  (`MLX_WEB_SEARCH_PROVIDER`, `MLX_WEB_SEARCH_KEY`, `MLX_WEB_FETCH_PROVIDER`, `MLX_WEB_FETCH_KEY`). The server talks
-  only to the fixed provider hosts, with no redirects (a 3xx is `provider-error`), a 15 s (search) / 30 s
-  (fetch) timeout and a 2 MiB reply cap. The direct reader resolves the result hostname and refuses the request if
-  any answer is private or special-use, pins its socket to the checked addresses, and reads only HTML, plain text or
-  Markdown. It never runs scripts, loads subresources or follows redirects. `web_fetch` refuses local names, private and special IPv4 ranges, IP literals
-  in brackets, user info, empty host labels, white space, control characters, backslashes and non-ASCII before the
-  path, before any call, and forwards the address without its fragment. It also reads only an address its session's
-  ledger file lists (`MLX_WEB_LEDGER`: `chat/web-ledger/<uuid>.json`, 0600 in a 0700 folder, a JSON array of normal
-  forms): the addresses of user messages, of parsed search results and of the text of pages read. The host rewrites
-  the file (temp and rename, synchronous) at every change, so it is current before the next call's permission
-  request is read; it is removed with the session and at host close, and a start removes the files of sessions the
-  host does not know. Any other address, or no readable file, is `WEB_ERROR blocked`: a tool error, so the answer
-  goes on.
+  `unverified` (any other answer) are saved. The first search key becomes the selection when none is set, and saving a
+  Firecrawl key turns Firecrawl on.
+- **Skills** ship no provider curl/CLI bundles: `packages/dashboard/skills/` holds only the two app bundles
+  (`own/chat-web` for Chat's `web-tools` skill and system prompt suffix, and `own/portato` for `portato-help` in Chat
+  and Work) plus `manifest.json` (sha256 and size per file). Startup syncs both bundles into
+  `<chat root>/plugins/<id>` (temp folder, then rename; links are never followed) and removes every other folder
+  (including legacy provider bundles); `GET /api/providers` re-verifies them against the manifest. A damaged `chat-web`
+  bundle blocks Chat with `reason: 'skill-bundle-corrupt'`.
+- **Chat and Work (`mlx_web`)** never see a provider key in a prompt, argv or shell environment (Work explicitly strips
+  every provider key variable from its inherited environment): `mlx_web` gets the selected provider and key in its
+  per-session MCP `env` only (`MLX_WEB_SEARCH_PROVIDER`, `MLX_WEB_SEARCH_KEY`, `MLX_WEB_FETCH_PROVIDER`,
+  `MLX_WEB_FETCH_KEY`). Chat always attaches `mlx_web`; Work attaches `mlx_web` whenever a search or fetch provider is
+  ready (omitting it when both are off) and appends `webWorkRules` instructing the model to use `mlx_web__web_search` /
+  `mlx_web__web_fetch` instead of `curl`, `wget` or a web CLI. The server talks only to the fixed provider hosts, with
+  no redirects (a 3xx is `provider-error`), a 15 s (search) / 30 s (fetch) timeout and a 2 MiB reply cap. The direct
+  reader resolves the result hostname and refuses the request if any answer is private or special-use, pins its socket
+  to the checked addresses, and reads only HTML, plain text or Markdown. It never runs scripts, loads subresources or
+  follows redirects. `web_fetch` refuses local names, private and special IPv4 ranges, IP literals in brackets, user
+  info, empty host labels, white space, control characters, backslashes and non-ASCII before the path, before any call,
+  and forwards the address without its fragment. It also reads only an address its session's mode-prefixed ledger file
+  lists (`MLX_WEB_LEDGER`: `chat/web-ledger/chat-<uuid>.json` or `chat/web-ledger/work-<uuid>.json`, 0600 in a 0700
+  folder, a JSON array of normal forms): the addresses of user messages (including accepted Work **Send now** / `steer`
+  interjections unless the turn was cancelled or rewound), of parsed search results (including subagent
+  results in Work) and of the text of pages read. The host rewrites the file (temp and rename, synchronous) at every
+  change, so it is current before the next call's permission request is read; it is removed with the session and at host
+  close, and each host sweeps only stale files of its own mode at start (Chat sweeps non-`work-` files, covering legacy
+  bare `<uuid>.json` files too; Work sweeps `work-` files), so the two hosts never delete each other's live ledgers. Any
+  other address, or no readable file, is `WEB_ERROR blocked`: a tool error, so the answer goes on. Work also gives
+  `mlx_web` a per-session fail-closed consent gate file (`MLX_WEB_GATE`: `chat/web-ledger/work-<uuid>.gate`, 0600, swept
+  with `work-` ledgers): `{mode:'open'}` until a mail read with **Ask before web search** on (restored on reload or
+  rewind by also scanning referenced subagent transcripts), then `{mode:'ask', grants:[…]}` where each approved web card
+  writes one single-use SHA-256 digest grant (no plaintext query or URL on disk) that is revoked as soon as the call
+  completes, cancels, the owner finishes, or `mlx_web` is lost (missing/corrupt file blocks every web call). Work allows valid
+  `mlx_web` calls with no card (`decideWorkWebPermission`), except after a mail read while **Ask before web search** is
+  on — when both Chat and Work show the same web approval card (see [docs/gmail.md](gmail.md#web-calls-after-a-mail-read))
+  — or when a user `PreToolUse` hook asks for confirmation (which falls through to the Work permission card), and rejects
+  malformed `mlx_web` calls so Bypass mode cannot approve them. Both Chat and Work render `mlx_web` calls
+  with `WebRow` and show the finished turn's Sources list and inline citations (`turnSources`, `splitAnswerSources`).
 - **A long page is read in parts.** `web_fetch` takes `offset` (a whole number, 0 to 500,000, digits in a string
   too; default 0) and returns at most 12,000 characters and 16,000 bytes of the page from there
   (`src/chat/web/normalize.ts` `pageText`; the page itself is kept to its first 500,000 characters, and Exa is asked
@@ -4239,12 +4246,13 @@ fetching off until the Keychain answers or the user explicitly turns the crawler
   from its own cache). Direct reads prefer the first `<main>` or `[role="main"]`, then `<article>`, with a body
   fallback; navigation, scripts and other non-content elements are omitted. Safe HTTP(S) links retain their label and
   absolute destination as Markdown, so a follow-on address from the returned page can enter the session ledger; unsafe
-  and private destinations remain plain text. The Chat row shows "A–B of N". A transcript stored before `offset` holds
+  and private destinations remain plain text. The web row shows "A–B of N". A transcript stored before `offset` holds
   `note: cut at 12000 characters`; it still reads as a cut page with no part.
-- **The Web Search page**: the Chat web access section offers DuckDuckGo without a key, plus each configured keyed
-  provider and Off. Its Crawler list shows Firecrawl only with a key, and Off (its note says who reads pages then);
-  with no key "Add a Firecrawl key below." stands in place of the list. Keyed controls are locked while the Keychain
-  is down; DuckDuckGo and Off remain usable. A DuckDuckGo Check runs a real search, with no Keychain read.
+- **The Web Search page**: the "Now" summary shows the single configuration shared by Chat and Work; the Web access
+  section offers DuckDuckGo without a key, plus each configured keyed provider and Off. Its Crawler list shows
+  Firecrawl only with a key, and Off (its note says who reads pages then); with no key "Add a Firecrawl key below."
+  stands in place of the list. Keyed controls are locked while the Keychain is down; DuckDuckGo and Off remain usable. A
+  DuckDuckGo Check runs a real search, with no Keychain read.
 - **A change** (key, selection, a late Keychain answer) marks both agent hosts stale: each restarts when no turn is in
   flight (`applyPending` while one is). The selection is also changed from the composer's `+` menu: the Web search
   panel sends `search` only, the Crawler panel `firecrawl` only.
@@ -4259,7 +4267,7 @@ fetching off until the Keychain answers or the user explicitly turns the crawler
 
 All run on the transport thread. Errors: `E_BAD_REQUEST` "That does not look like an API key." (the key is never
 quoted) or an unknown field; `E_NOT_FOUND` for an unknown provider id; `E_CONFLICT` "Add a key for X first.";
-`E_UNAVAILABLE` with `reason: 'keychain-unavailable'` or `'skill-bundle-corrupt'`; `E_INTERNAL` "The key changed, but
+`E_UNAVAILABLE` with `reason: 'keychain-unavailable'`; `E_INTERNAL` "The key changed, but
 the settings could not be saved." when a key PUT or DELETE changed the Keychain but not `providers.json` (the hosts
 are still told). The page's types are
 `ui/src/lib/providers-types.ts`, a copy of `src/chat/providers/types.ts`. The dev harness keeps keys in memory and

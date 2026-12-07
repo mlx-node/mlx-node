@@ -1,18 +1,16 @@
 /**
  * The web search providers: the selection (exactly one search provider or none, Firecrawl independent), the keys,
- * their checks, and the skill folders that follow the selection. Keys live in the Keychain; this service keeps a
+ * their checks, and the app skill bundles (`chat-web`, `portato`). Keys live in the Keychain; this service keeps a
  * cache filled once and refreshed only by the key routes, so no create or load path waits on the Keychain past
  * {@link KEYCHAIN_CALL_MS}. A replaced or removed key stays in memory as a redaction needle until the process exits.
- * Changes run one at a time; after each one the skills are synced and the agent hosts are told to restart when idle.
+ * Changes run one at a time; after each one the agent hosts are told to restart when idle.
  */
 
 import { join } from 'node:path';
 
 import { ApiError } from '../../api/errors.js';
-import { PROVIDER_KEY_ENV } from '../agent/env.js';
 import type { ChatWebEnv } from '../agent/profiles.js';
 import type { ChatPaths } from '../paths.js';
-import { findOnPath } from '../skills/cli-check.js';
 import { SkillsInstaller, type SyncResult } from '../skills/install.js';
 import {
   CHAT_SKILL_BUNDLE,
@@ -50,8 +48,6 @@ import { validateDuckDuckGoProvider, validateKey } from './validate.js';
 
 /** Every Keychain call races this. */
 export const KEYCHAIN_CALL_MS = 8_000;
-/** A providers read asks the shell again at most this often: each ask runs the user's shell start files. */
-export const WORK_PATH_ASK_GAP_MS = 15_000;
 
 const PROVIDER_NAMES: Readonly<Record<ProviderId, string>> = {
   duckduckgo: 'DuckDuckGo',
@@ -78,11 +74,6 @@ export interface ProvidersServiceOptions {
   /** Provider origins for key checks. Production leaves it unset (the fixed provider hosts). */
   baseUrls?: Partial<Record<ProviderId, string>>;
   fetch?: typeof fetch;
-  /**
-   * The `PATH` a Work command gets: where the `firecrawl` CLI is looked for. Asked only while Firecrawl is on: once
-   * at start, then by `GET /api/providers` and by a route that turns Firecrawl on, while the CLI is not found.
-   */
-  workPath: () => string | undefined | Promise<string | undefined>;
   now?: () => number;
   keychainCallMs?: number;
   validateTimeoutMs?: number;
@@ -90,7 +81,7 @@ export interface ProvidersServiceOptions {
 
 /** What the Chat service hears from a change, and what it tells back. */
 export interface ProviderHooks {
-  /** The selection, a key or a skill folder changed: both agent hosts restart when idle. */
+  /** The selection or a key changed: both agent hosts restart when idle. */
   changed(): void;
   /** A key became known that was not a redaction needle yet: what the pages were sent may hold it. */
   keysChanged(): void;
@@ -117,12 +108,6 @@ export class ProvidersService implements ProviderSource {
   private keychainDown = false;
   /** The selected provider whose key was not in the Keychain at start; told to the page once. */
   private vanished: ProviderId | null = null;
-  private cliFound = false;
-  /** The last answer of `workPath`; before the first, the CLI counts as not found. */
-  private workPath: string | undefined;
-  private pathAsked: Promise<void> | null = null;
-  private everAsked = false;
-  private pathAskedAt = Number.NEGATIVE_INFINITY;
   /** Providers whose Keychain write timed out and is still pending: a newer write could land before it. */
   private readonly writing = new Set<ProviderId>();
   private chain: Promise<void> = Promise.resolve();
@@ -157,25 +142,8 @@ export class ProvidersService implements ProviderSource {
     };
   }
 
-  workKeys(): Record<string, string> {
-    const out: Record<string, string> = {};
-    const add = (id: ProviderId): void => {
-      const key = this.keys.get(id);
-      if (typeof key === 'string') for (const name of PROVIDER_KEY_ENV[id]) out[name] = key;
-    };
-    const search = this.selectedSearch();
-    if (search !== null) add(search);
-    if (this.firecrawlInWork()) add('firecrawl');
-    return out;
-  }
-
   workPluginDirs(): string[] {
-    const dirs: string[] = [];
-    if (this.installed.get(HELP_SKILL_BUNDLE) === true) dirs.push(join(this.opts.paths.plugins, HELP_SKILL_BUNDLE));
-    const search = this.selectedSearch();
-    if (search !== null && this.installed.get(search) === true) dirs.push(join(this.opts.paths.plugins, search));
-    if (this.firecrawlInWork()) dirs.push(join(this.opts.paths.plugins, 'firecrawl'));
-    return dirs;
+    return this.installed.get(HELP_SKILL_BUNDLE) === true ? [join(this.opts.paths.plugins, HELP_SKILL_BUNDLE)] : [];
   }
 
   keysKnown(): boolean {
@@ -222,13 +190,9 @@ export class ProvidersService implements ProviderSource {
     }
   }
 
-  /** Never waits for the shell: a Work host that starts before the answer is restarted by it. */
   async settled(): Promise<void> {
     await this.start();
     await this.chain;
-    // Firecrawl may have come on since start (a late Keychain answer).
-    if (!this.everAsked && this.firecrawlOn()) void this.askPath();
-    await this.refreshCli();
   }
 
   async chatSkillReady(): Promise<boolean> {
@@ -252,18 +216,16 @@ export class ProvidersService implements ProviderSource {
   // ── routes ────────────────────────────────────────────────────────────────────────────────────────────────────
 
   /**
-   * `GET /api/providers`: re-verifies the installed skill folders. While the Keychain is marked down, every provider is
-   * read again (each read bounded); keys the cache did not have yet are taken, and the mark clears when all answer.
+   * `GET /api/providers`: re-verifies the installed app skill folders. While the Keychain is marked down, every
+   * provider is read again (each read bounded); keys the cache did not have yet are taken, and the mark clears when
+   * all answer.
    */
   async list(): Promise<ProvidersResponse> {
     await this.start();
     const reread = this.keychainDown ? await this.rereadAll() : null;
-    const due = this.pathAsked !== null || this.now() - this.pathAskedAt >= WORK_PATH_ASK_GAP_MS;
-    if (this.firecrawlOn() && !this.cliFound && due) await this.askPath();
     return this.exclusive(async () => {
       if (reread !== null) await this.applyReread(reread);
       await this.verifyInstalled();
-      await this.refreshCli();
       const reply = this.snapshot();
       this.vanished = null;
       return reply;
@@ -280,7 +242,7 @@ export class ProvidersService implements ProviderSource {
     if (result.check === 'rejected') {
       return { saved: false, check: 'rejected', providers: await this.exclusive(async () => this.snapshot()) };
     }
-    const reply = await this.exclusive(async (): Promise<ProviderKeyReply> => {
+    return this.exclusive(async (): Promise<ProviderKeyReply> => {
       if (this.writing.has(id)) throw keychainError();
       await this.keychainWrite(
         id,
@@ -289,24 +251,14 @@ export class ProvidersService implements ProviderSource {
       );
       this.replaceKey(id, key);
       this.recordCheck(id, result.check, result.facts);
-      const prior = { search: this.settings.search, firecrawl: this.settings.firecrawl };
       if (id === 'firecrawl') this.settings.firecrawl = true;
       else if (this.settings.search === null) this.settings.search = id;
-      const enabled = this.settings.search !== prior.search || this.settings.firecrawl !== prior.firecrawl;
-      await this.afterKeyChange(async () => {
-        const synced = await this.sync().catch(() => null);
-        // As on the select route, a provider is not turned on when its skill folder does not install.
-        if (!enabled || synced?.[id] === 'ok') return;
-        this.settings.search = prior.search;
-        this.settings.firecrawl = prior.firecrawl;
-        await this.sync().catch(() => {});
-      });
+      await this.afterKeyChange();
       return { saved: true, check: result.check, providers: this.snapshot() };
     });
-    return id === 'firecrawl' ? { ...reply, providers: await this.withWorkPath(reply.providers) } : reply;
   }
 
-  /** `DELETE /api/providers/:id/key`: the selection that used the key is cleared and its skills are removed. */
+  /** `DELETE /api/providers/:id/key`: the selection that used the key is cleared. */
   async deleteKey(id: ProviderId): Promise<ProvidersResponse> {
     if (id === 'duckduckgo') throw ApiError.badRequest('DuckDuckGo does not use an API key.');
     await this.start();
@@ -321,9 +273,7 @@ export class ProvidersService implements ProviderSource {
       this.recordCheck(id, null, null);
       if (this.settings.search === id) this.settings.search = null;
       if (id === 'firecrawl') this.settings.firecrawl = false;
-      await this.afterKeyChange(async () => {
-        await this.sync().catch(() => {});
-      });
+      await this.afterKeyChange();
       return this.snapshot();
     });
   }
@@ -368,7 +318,7 @@ export class ProvidersService implements ProviderSource {
       this.recordCheck(id, result?.check ?? null, result?.facts ?? null);
       repairSettings(this.settings, (p) => this.knownConfigured(p));
       try {
-        await this.persistAndSync();
+        await writeSettings(this.opts.paths.providers, this.settings);
       } finally {
         if (changed) this.hooks.changed();
       }
@@ -376,10 +326,10 @@ export class ProvidersService implements ProviderSource {
     });
   }
 
-  /** `PUT /api/providers/selection`: nothing changes unless every wanted skill folder installs. */
+  /** `PUT /api/providers/selection`. */
   async select(input: ProviderSelectionInput): Promise<ProvidersResponse> {
     await this.start();
-    const reply = await this.exclusive(async () => {
+    return this.exclusive(async () => {
       const previous = { ...this.settings, checks: { ...this.settings.checks } };
       const next = { ...previous, checks: { ...previous.checks } };
       if (input.search !== undefined) {
@@ -392,85 +342,31 @@ export class ProvidersService implements ProviderSource {
       }
       const changed = next.search !== previous.search || next.firecrawl !== previous.firecrawl;
       this.settings = next;
-      let failed: 'skill-bundle-corrupt' | 'install-failed' | null;
-      try {
-        const result = await this.sync();
-        const wanted = this.wantedProviders().map((p) => result[p]);
-        failed = wanted.includes('skill-bundle-corrupt')
-          ? 'skill-bundle-corrupt'
-          : wanted.every((r) => r === 'ok')
-            ? null
-            : 'install-failed';
-      } catch {
-        failed = 'install-failed';
-      }
-      if (failed !== null) {
-        this.settings = previous;
-        await this.sync().catch(() => {});
-        if (failed === 'skill-bundle-corrupt') {
-          throw new ApiError(
-            'E_UNAVAILABLE',
-            "The app's skill files are damaged. Reinstall the app.",
-            'skill-bundle-corrupt',
-          );
-        }
-        throw new ApiError('E_UNAVAILABLE', 'Skills could not be installed.');
-      }
       try {
         await writeSettings(this.opts.paths.providers, this.settings);
       } catch (error) {
         this.settings = previous;
-        await this.sync().catch(() => {});
         throw error;
       }
       if (changed) this.hooks.changed();
       return this.snapshot();
     });
-    return input.firecrawl === true ? this.withWorkPath(reply) : reply;
   }
 
   // ── internals ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-  /** First use: settings, the key cache (every read bounded), the invariants, the skill folders. */
+  /** First use: settings, the key cache (every read bounded), the invariants, the app skill folders. */
   private start(): Promise<void> {
     this.started ??= this.exclusive(async () => {
       this.settings = await readSettings(this.opts.paths.providers);
       await Promise.all(KEYED_PROVIDER_IDS.map((id) => this.fill(id)));
-      const wanted = this.wantedProviders();
+      const wanted = this.selectedKeyedProviders();
       const repaired = repairSettings(this.settings, (p) => this.knownConfigured(p));
-      this.vanished = wanted.find((p) => !this.wantedProviders().includes(p)) ?? null;
+      this.vanished = wanted.find((p) => !this.selectedKeyedProviders().includes(p)) ?? null;
       if (repaired) await writeSettings(this.opts.paths.providers, this.settings).catch(() => {});
       await this.sync().catch(() => {});
-      await this.refreshCli();
-      // Not awaited: its answer queues behind this step.
-      if (this.firecrawlOn()) void this.askPath();
     });
     return this.started;
-  }
-
-  /** One question at a time: a caller while one is open joins it. A throw keeps the earlier answer. */
-  private askPath(): Promise<void> {
-    this.everAsked = true;
-    if (this.pathAsked === null) this.pathAskedAt = this.now();
-    this.pathAsked ??= (async () => this.opts.workPath())()
-      .then((path) =>
-        this.exclusive(async () => {
-          this.workPath = path;
-          await this.refreshCli();
-        }),
-      )
-      .catch(() => {})
-      .finally(() => {
-        this.pathAsked = null;
-      });
-    return this.pathAsked;
-  }
-
-  /** A route that turned Firecrawl on: the reply waits for the Work PATH, as `list()` does. */
-  private async withWorkPath(reply: ProvidersResponse): Promise<ProvidersResponse> {
-    if (!this.firecrawlOn() || this.cliFound) return reply;
-    await this.askPath();
-    return this.exclusive(async () => this.snapshot());
   }
 
   private async fill(id: (typeof KEYED_PROVIDER_IDS)[number]): Promise<void> {
@@ -550,7 +446,6 @@ export class ProvidersService implements ProviderSource {
       if (repairSettings(this.settings, (p) => this.knownConfigured(p))) {
         await writeSettings(this.opts.paths.providers, this.settings).catch(() => {});
       }
-      await this.sync().catch(() => {});
     } finally {
       this.hooks.changed();
     }
@@ -620,18 +515,9 @@ export class ProvidersService implements ProviderSource {
     else this.facts.set(id, facts);
   }
 
-  private async persistAndSync(): Promise<void> {
-    await writeSettings(this.opts.paths.providers, this.settings);
-    await this.sync();
-  }
-
-  /**
-   * The key already changed in the Keychain and the cache: the skills follow, then the settings are saved. A skill
-   * failure shows in the installed state; only a failed save is an error. The hosts hear it either way.
-   */
-  private async afterKeyChange(syncSkills: () => Promise<void>): Promise<void> {
+  /** The key already changed in the Keychain and the cache: the settings are saved, and the hosts hear it either way. */
+  private async afterKeyChange(): Promise<void> {
     try {
-      await syncSkills();
       try {
         await writeSettings(this.opts.paths.providers, this.settings);
       } catch {
@@ -642,47 +528,36 @@ export class ProvidersService implements ProviderSource {
     }
   }
 
-  private wantedProviders(): ProviderId[] {
-    const wanted: ProviderId[] = [];
-    if (this.settings.search !== null && this.settings.search !== 'duckduckgo') wanted.push(this.settings.search);
-    if (this.settings.firecrawl) wanted.push('firecrawl');
-    return wanted;
+  private selectedKeyedProviders(): ProviderId[] {
+    const selected: ProviderId[] = [];
+    if (this.settings.search !== null && this.settings.search !== 'duckduckgo') selected.push(this.settings.search);
+    if (this.settings.firecrawl) selected.push('firecrawl');
+    return selected;
   }
 
   /**
-   * Installs the wanted bundles (the Chat skill, the Portato help skill, the selected providers) and removes every
-   * other folder.
+   * Installs the app skill bundles (`chat-web`, `portato`) and removes every other folder (including legacy provider
+   * bundles).
    */
   private async sync(): Promise<SyncResult> {
-    const wanted = [...APP_BUNDLES, ...this.wantedProviders()];
     let result: SyncResult;
     try {
-      result = await this.installer.sync(wanted);
+      result = await this.installer.sync(APP_BUNDLES);
     } catch (error) {
-      for (const id of wanted) this.installed.set(id, false);
+      for (const id of APP_BUNDLES) this.installed.set(id, false);
       throw error;
     }
-    for (const id of [...APP_BUNDLES, ...PROVIDER_IDS]) this.installed.set(id, result[id] === 'ok');
+    for (const id of APP_BUNDLES) this.installed.set(id, result[id] === 'ok');
     return result;
   }
 
-  /** Only wanted bundles count: a folder a failed sync left behind is not installed. */
+  /** Verifies only the app skill bundles. */
   private async verifyInstalled(): Promise<void> {
     const manifest = this.manifest();
-    const wanted = [...APP_BUNDLES, ...this.wantedProviders()];
-    for (const id of [...APP_BUNDLES, ...PROVIDER_IDS]) {
-      const ok =
-        manifest !== null && wanted.includes(id) && (await this.installer.verified(id, manifest).catch(() => false));
+    for (const id of APP_BUNDLES) {
+      const ok = manifest !== null && (await this.installer.verified(id, manifest).catch(() => false));
       this.installed.set(id, ok);
     }
-  }
-
-  /** A change decides whether Work gets the Firecrawl key and skills: the hosts restart when idle. */
-  private async refreshCli(): Promise<void> {
-    const found = (await findOnPath('firecrawl', this.workPath)) !== null;
-    if (found === this.cliFound) return;
-    this.cliFound = found;
-    if (this.firecrawlOn()) this.hooks.changed();
   }
 
   private manifest(): SkillsManifest | null {
@@ -728,11 +603,6 @@ export class ProvidersService implements ProviderSource {
     return this.settings.firecrawl && this.configured('firecrawl');
   }
 
-  /** Work gets the Firecrawl key and skills only together, and only when the `firecrawl` CLI is on its PATH. */
-  private firecrawlInWork(): boolean {
-    return this.firecrawlOn() && this.installed.get('firecrawl') === true && this.cliFound;
-  }
-
   private fetchProvider(): FetchProviderId | null {
     if (this.settings.firecrawl) return this.firecrawlOn() ? 'firecrawl' : null;
     const search = this.selectedSearch();
@@ -744,15 +614,12 @@ export class ProvidersService implements ProviderSource {
   }
 
   private snapshot(): ProvidersResponse {
-    const manifest = this.manifest();
     const search = this.selectedSearch();
     const firecrawl = this.firecrawlOn();
     const providers = PROVIDER_IDS.map((id): ProviderState => {
-      const bundle = manifest?.bundles[id];
       const check = this.settings.checks[id];
       const configured = this.configured(id);
       const selected = id === 'firecrawl' ? firecrawl : search === id;
-      const installed = this.installed.get(id) === true;
       return {
         id,
         auth: id === 'duckduckgo' ? 'none' : 'key',
@@ -761,16 +628,6 @@ export class ProvidersService implements ProviderSource {
         check: configured ? (check?.status ?? null) : null,
         checkedAt: configured ? (check?.at ?? null) : null,
         selected,
-        keyEnv: [...PROVIDER_KEY_ENV[id]],
-        skill: {
-          installed,
-          names: bundle === undefined ? [] : [...bundle.skills],
-          upstream: bundle?.upstream === null || bundle === undefined ? null : { ...bundle.upstream },
-        },
-        work:
-          id === 'firecrawl'
-            ? { ready: this.firecrawlInWork(), missing: this.cliFound ? null : 'firecrawl-cli' }
-            : { ready: id !== 'duckduckgo' && selected && installed, missing: null },
         facts: configured ? (this.facts.get(id) ?? null) : null,
       };
     });

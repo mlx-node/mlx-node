@@ -1,8 +1,9 @@
 /**
- * `mlx_web`: the stdio MCP server the Chat agent starts once per session. It imports only Node built-ins and its own
- * folder; it reads exactly one file, the session's address ledger (`MLX_WEB_LEDGER`, at every `web_fetch`); it never
- * spawns a process, writes a file, opens a listening socket or follows a redirect; and it writes only the fixed lines
- * of `errors.ts` to stderr, because the agent saves stderr to disk.
+ * `mlx_web`: the stdio MCP server the Chat and Work agents start once per session. It imports only Node built-ins and
+ * its own folder; it reads only the session's address ledger (`MLX_WEB_LEDGER`, at every `web_fetch`) and Work's
+ * optional per-session consent gate (`MLX_WEB_GATE`, at every call); it never spawns a process, writes a file, opens a
+ * listening socket or follows a redirect; and it writes only the fixed lines of `errors.ts` to stderr, because the
+ * agent saves stderr to disk.
  */
 
 import { writeStderrLine } from './errors.js';

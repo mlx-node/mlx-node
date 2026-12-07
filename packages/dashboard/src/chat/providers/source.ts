@@ -8,11 +8,9 @@ import type { ChatHostState } from '../types.js';
 import type { ProviderId } from './types.js';
 
 export interface ProviderSource {
-  /** The `mlx_web` server env of a new or loaded Chat session. */
+  /** The `mlx_web` server env of a new or loaded session. */
   chatWeb(): ChatWebEnv;
-  /** Key variables of the selected providers for the Work agent env (name → key). */
-  workKeys(): Record<string, string>;
-  /** Installed and verified skill folders for Work sessions: the Portato help bundle first, then the providers. */
+  /** Installed and verified skill folders for Work sessions: the Portato help bundle. */
   workPluginDirs(): string[];
   /** Redaction needles: every current and retired provider key. */
   secretNeedles(): string[];

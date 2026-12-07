@@ -38,7 +38,7 @@ import {
   subagentAllowedText,
   tempFor,
 } from '../ui/src/lib/permission-text.js';
-import type { ProvidersResponse } from '../ui/src/lib/providers-types.js';
+import type { ProviderId, ProvidersResponse } from '../ui/src/lib/providers-types.js';
 import { toast } from '../ui/src/lib/toast.js';
 import type { TranscriptEntry } from '../ui/src/lib/types.js';
 import Chat from '../ui/src/pages/chat.js';
@@ -53,11 +53,9 @@ import {
 import { chatHostSnapshot } from '../ui/src/pages/chat/use-chat-host.js';
 import {
   folderReason,
-  keySentence,
   permissionModeBlocked,
   permissionModeName,
   permissionModeShown,
-  workKeyProviders,
 } from '../ui/src/pages/chat/work/permission-mode.js';
 import { CARD_ARM_MS, cardButtons, cardReason } from '../ui/src/pages/chat/work/permission.js';
 import { type AppCommand, usePageCommands } from '../ui/src/shell/commands.js';
@@ -392,30 +390,6 @@ describe('rules of the page', () => {
     expect(folderReason(true, `/Users/dev/${'a'.repeat(250)}`, undefined)).toBe(CHAT.folderTooLong);
     expect(folderReason(true, FOLDER, 'missing')).toBeUndefined();
     expect(folderReason(false, FOLDER, 'missing')).toBe(missing);
-  });
-
-  it('names the keys in the Work environment, worded for each confirm', () => {
-    const host: ChatHostState['providers'] = { ...READY_CHAT_HOST.providers, search: 'exa' };
-    expect(workKeyProviders(host, null)).toEqual(['exa']);
-    const list = (ready: boolean): ProvidersResponse =>
-      ({
-        search: 'brave',
-        firecrawl: true,
-        fetch: 'firecrawl',
-        providers: [{ id: 'firecrawl', work: { ready, missing: ready ? null : 'firecrawl-cli' } }],
-      }) as unknown as ProvidersResponse;
-    expect(workKeyProviders(host, list(true))).toEqual(['brave', 'firecrawl']);
-    expect(workKeyProviders(host, list(false))).toEqual(['brave']);
-    const keyless = { ...host, search: 'duckduckgo' as const, fetch: 'direct' as const };
-    expect(workKeyProviders(keyless, null)).toEqual([]);
-    expect(keySentence(workKeyProviders(keyless, null), 'auto')).toBeNull();
-    expect(keySentence([], 'auto')).toBeNull();
-    expect(keySentence([], 'bypass')).toBeNull();
-    expect(keySentence(['exa'], 'auto')).toBe(fill(P.auto.key, { provider: 'Exa' }));
-    expect(keySentence(['exa'], 'bypass')).toBe(fill(P.bypass.key, { provider: 'Exa' }));
-    expect(keySentence(['brave', 'firecrawl'], 'bypass')).toBe(
-      fill(P.bypass.keys, { first: 'Brave', second: 'Firecrawl' }),
-    );
   });
 
   it('the accessible name of each mode', () => {
@@ -831,7 +805,7 @@ describe('the chip', () => {
     expect(switches()).toEqual([]);
   });
 
-  it('the Auto confirm text: with and without a key, with hooks, and the ends line', async () => {
+  it('the Auto confirm text: lines, hooks, and the ends line', async () => {
     await openIn('pm-auto-text', 'ask');
     let text = shown(await openConfirm('auto'));
     expect(text).toContain(P.auto.title);
@@ -847,39 +821,41 @@ describe('the chip', () => {
     expect(text).not.toContain('key.');
     page!.unmount();
     api!();
-    await openIn('pm-auto-key', 'ask', {
+    await openIn('pm-auto-hooks', 'ask', {
       host: { ...READY_CHAT_HOST, providers: { ...READY_CHAT_HOST.providers, search: 'brave' } },
       sync: {},
-      conversations: { 'pm-auto-key': sync('pm-auto-key', {}, { userHooks: true }) },
+      conversations: { 'pm-auto-hooks': sync('pm-auto-hooks', {}, { userHooks: true }) },
     });
     text = shown(await openConfirm('auto'));
-    expect(text).toContain(`${P.auto.line4End} ${fill(P.auto.key, { provider: 'Brave' })}`);
+    expect(text).toContain(`${P.auto.line4Start} ${P.auto.line4Code} ${P.auto.line4End}`);
     expect(text).toContain(P.auto.hooks);
+    expect(text).not.toContain('can read your');
+    expect(calls.some((call) => pathOf(call) === '/providers')).toBe(false);
   });
 
-  it('the Bypass confirm text: keys, hooks, the plan sentence, the ends line and the open requests', async () => {
-    const twoKeys = {
-      search: 'brave',
-      firecrawl: true,
-      fetch: 'firecrawl',
-      providers: [{ id: 'firecrawl', work: { ready: true, missing: null } }],
-    };
-    await openIn('pm-b-text', 'auto', { routes: { '/providers': twoKeys } });
+  it('the Bypass confirm text: lines, hooks, the plan sentence, the ends line and the open requests', async () => {
+    await openIn('pm-b-text', 'auto', {
+      host: {
+        ...READY_CHAT_HOST,
+        providers: { ...READY_CHAT_HOST.providers, search: 'brave', firecrawl: true, fetch: 'firecrawl' },
+      },
+    });
     let view = await openConfirm('bypass');
-    await waitFor(() => shown(view).includes('Firecrawl'));
     let text = shown(view);
     expect(text).toContain(P.bypass.title);
     expect(text).toContain(fill(P.bypass.line1, { folder: 'proj' }));
     expect(text).toContain('A plan, or a request that offers Deny but not "Allow once", still waits for you.');
     expect(text).toContain(P.bypass.line2);
-    expect(text).toContain(`${P.bypass.line3} ${fill(P.bypass.keys, { first: 'Brave', second: 'Firecrawl' })}`);
+    expect(text).toContain(P.bypass.line3);
     expect(text).toContain(P.bypass.line4);
     expect(text).toContain(
       'Bypass ends when you switch back, when the Control Panel restarts (quitting the app does that), or when the app cannot write its record. A new conversation starts in Ask.',
     );
     expect(text).not.toContain(P.bypass.hooks);
+    expect(text).not.toContain('can read your');
     expect(text).not.toContain('allowed at once');
     expect(buttonIn(view, P.bypass.confirm).className).toContain('danger');
+    expect(calls.some((call) => pathOf(call) === '/providers')).toBe(false);
     page!.unmount();
     api!();
 
@@ -890,7 +866,8 @@ describe('the chip', () => {
       },
     });
     text = shown(await openConfirm('bypass'));
-    expect(text).toContain(`${P.bypass.line3} ${fill(P.bypass.key, { provider: 'Exa' })}`);
+    expect(text).toContain(P.bypass.line3);
+    expect(text).not.toContain('can read your');
     expect(text).toContain(P.bypass.hooks);
     expect(text).toContain(P.bypass.cardOpen);
     page!.unmount();
@@ -975,30 +952,6 @@ describe('stale facts', () => {
       }),
     );
     await waitFor(() => shown(confirmView()!).includes(fill(P.bypass.cardsOpen, { n: 2 })));
-    press(action('bypass'), true);
-    await settle();
-    expect(switches()).toEqual([]);
-    advance(CARD_ARM_MS);
-    press(action('bypass'), true);
-    await waitFor(() => switches().length === 1);
-  });
-
-  it('a key sentence that arrives late starts the arm again', async () => {
-    useClock();
-    const id = 'pm-late';
-    const late = deferred({
-      search: 'brave',
-      firecrawl: true,
-      fetch: 'firecrawl',
-      providers: [{ id: 'firecrawl', work: { ready: true, missing: null } }],
-    });
-    await openIn(id, 'ask', {
-      routes: { '/providers': late.body, [`POST /chat/conversations/${id}/permission-mode`]: { mode: 'bypass' } },
-    });
-    await openConfirm('bypass');
-    advance(CARD_ARM_MS);
-    late.release();
-    await waitFor(() => shown(confirmView()!).includes('Firecrawl'));
     press(action('bypass'), true);
     await settle();
     expect(switches()).toEqual([]);
@@ -2281,29 +2234,6 @@ describe('the New Work screen: a mode picked before the first message', () => {
     expect(chip().getAttribute('data-give')).toBeNull();
   });
 
-  it('the Work hero says the agent can read the key only when a key is in the Work environment', async () => {
-    const hero = async (firecrawl: boolean): Promise<string> => {
-      await open('/chat?mode=work', (text) => text.includes(CHAT.heroWorkNoneTitle), {
-        host: { ...READY_CHAT_HOST, providers: { ...READY_CHAT_HOST.providers, firecrawl } },
-      });
-      const text = page!.text();
-      page!.unmount();
-      api?.();
-      page = undefined;
-      api = undefined;
-      return text;
-    };
-    expect(await hero(true)).toContain(CHAT.workKeyNotice);
-    expect(await hero(false)).not.toContain(CHAT.workKeyNotice);
-    await open('/chat?mode=work', (text) => text.includes(CHAT.heroWorkNoneTitle), {
-      host: {
-        ...READY_CHAT_HOST,
-        providers: { ...READY_CHAT_HOST.providers, search: 'duckduckgo', fetch: 'direct' as const },
-      },
-    });
-    expect(page!.text()).not.toContain(CHAT.workKeyNotice);
-  });
-
   it('the tools row once a folder is chosen: the +, the picker, the mode chip', async () => {
     chooseFolder({ kind: 'folder', path: '/tmp/work/a-twenty-char-folder' });
     await open('/chat?mode=work', (text) => text.includes(CHAT.heroWorkTitle), {
@@ -2314,35 +2244,45 @@ describe('the New Work screen: a mode picked before the first message', () => {
     expect(tiers).toEqual([null, '3', null]);
   });
 
-  it('Work: opening the + reads the keys once; the panel has the same rows as Chat and counts the skills under them', async () => {
-    const exa = (names: string[], check: 'ok' | 'rejected' = 'ok') => ({
-      search: 'exa',
-      firecrawl: false,
-      fetch: 'exa',
-      keychain: 'ok',
-      applyPending: false,
-      vanished: null,
-      providers: [
-        {
-          id: 'exa',
-          configured: true,
-          check,
-          skill: { installed: true, names, upstream: null },
-          work: { ready: true, missing: null },
-        },
-      ],
-    });
+  it('Work: opening the + reads the keys once; the Web search panel matches Chat, switches providers, and has no skill footer', async () => {
+    const body = (
+      search: ProvidersResponse['search'],
+      configured: readonly ProviderId[],
+      check: 'ok' | 'rejected' = 'ok',
+    ): ProvidersResponse => {
+      const ids: ProviderId[] = ['duckduckgo', 'exa', 'deepseek', 'brave', 'firecrawl'];
+      return {
+        search,
+        firecrawl: false,
+        fetch: search === 'duckduckgo' ? 'direct' : search,
+        chatSkill: { installed: true },
+        keychain: 'ok',
+        applyPending: false,
+        vanished: null,
+        providers: ids.map((id) => ({
+          id,
+          role: id === 'firecrawl' ? 'crawl' : 'search',
+          auth: id === 'duckduckgo' ? 'none' : 'key',
+          configured: id === 'duckduckgo' || configured.includes(id),
+          check: id === search ? check : configured.includes(id) ? 'ok' : null,
+          checkedAt: null,
+          selected: id === search,
+          facts: null,
+        })),
+      };
+    };
     const panel = async (
       searchCheck: 'ok' | 'rejected',
       row: string,
-      body: unknown = exa(['exa-search', 'exa-fetch']),
+      providers: ProvidersResponse,
+      routes: Record<string, unknown> = {},
     ): Promise<HTMLElement> => {
       await open('/chat?mode=work', (text) => text.includes(CHAT.heroWorkNoneTitle), {
         host: {
           ...READY_CHAT_HOST,
           providers: { ...READY_CHAT_HOST.providers, search: 'exa', searchCheck, fetch: 'exa' },
         },
-        routes: { '/providers': body },
+        routes: { '/providers': providers, ...routes },
       });
       const reads = (): number => calls.filter((call) => call.method === 'GET' && pathOf(call) === '/providers').length;
       expect(reads()).toBe(0);
@@ -2353,9 +2293,12 @@ describe('the New Work screen: a mode picked before the first message', () => {
       await waitFor(() => byRole(document.body, 'dialog', CHAT.webSearch) !== null);
       return byRole(document.body, 'dialog', CHAT.webSearch)!;
     };
-    const ok = await panel('ok', 'Web search, Exa');
-    const skills = fill(CHAT.webWork, { skills: '2 Exa skills' });
-    await waitFor(() => shown(ok).includes(skills));
+
+    const next = body('deepseek', ['exa', 'deepseek']);
+    const ok = await panel('ok', 'Web search, Exa', body('exa', ['exa', 'deepseek']), {
+      'PUT /providers/selection': next,
+    });
+    await waitFor(() => !shown(ok).includes(CHAT.webReading));
     const list = byRole(ok, 'menu', CHAT.webSearch)!;
     expect(allByRole(list, 'menuitemradio').map((row) => row.getAttribute('data-label'))).toEqual([
       'duckduckgo',
@@ -2364,72 +2307,91 @@ describe('the New Work screen: a mode picked before the first message', () => {
       'brave',
       'off',
     ]);
-    expect(list.textContent).not.toContain(skills);
-    expect(shown(ok).indexOf(skills)).toBeGreaterThan(shown(ok).indexOf(CHAT.webSettings));
+    expect([...ok.querySelectorAll('p')]).toEqual([]);
+    expect(byRole(ok, 'menuitem', CHAT.webSettings)).not.toBeNull();
+    click(byRole(ok, 'menuitemradio', 'DeepSeek')!);
+    await waitFor(() => calls.some((call) => call.method === 'PUT' && pathOf(call) === '/providers/selection'));
+    expect(calls.find((call) => call.method === 'PUT' && pathOf(call) === '/providers/selection')?.body).toEqual({
+      search: 'deepseek',
+    });
     page!.unmount();
     api!();
 
-    const rejected = await panel(
-      'rejected',
-      'Web search, Exa, key rejected',
-      exa(['exa-search', 'exa-fetch'], 'rejected'),
-    );
-    await waitFor(() => shown(rejected).includes(skills));
-    expect([...rejected.querySelectorAll('p')].map((p) => p.textContent)).toEqual([skills]);
+    const rejected = await panel('rejected', 'Web search, Exa, key rejected', body('exa', ['exa'], 'rejected'));
+    await waitFor(() => !shown(rejected).includes(CHAT.webReading));
+    expect([...rejected.querySelectorAll('p')]).toEqual([]);
     const row = byRole(rejected, 'menuitemradio', 'Exa, key rejected')!;
     expect(row.textContent).toBe(`Exa${CHAT.webEndRejected}`);
     expect(row.querySelector('[data-tone="danger"]')).not.toBeNull();
     expect(byRole(rejected, 'menuitem', CHAT.webSettings)).not.toBeNull();
-    page!.unmount();
-    api!();
-
-    const base = exa(['exa-search', 'exa-fetch']);
-    const noCli = await panel('ok', 'Web search, Exa', {
-      ...base,
-      firecrawl: true,
-      providers: [
-        ...base.providers,
-        {
-          id: 'firecrawl',
-          skill: { installed: true, names: ['a', 'b', 'c', 'd', 'e'], upstream: null },
-          work: { ready: false, missing: 'firecrawl-cli' },
-        },
-      ],
-    });
-    await waitFor(() => shown(noCli).includes(skills));
-    expect([...noCli.querySelectorAll('p')].map((p) => p.textContent)).toEqual([skills]);
   });
 
-  it('Work: the Crawler panel says what Work gets from Firecrawl; the Web search line counts search skills only', async () => {
-    const body = (place: 'firecrawl' | 'off', missing: 'firecrawl-cli' | null, installed = true) => ({
+  it('Work: the Crawler panel matches Chat, switches Firecrawl on and off, and has no skill footer', async () => {
+    const body = (place: 'firecrawl' | 'off'): ProvidersResponse => ({
       search: 'exa',
       firecrawl: place !== 'off',
       fetch: place === 'off' ? 'exa' : 'firecrawl',
+      chatSkill: { installed: true },
       keychain: 'ok',
       applyPending: false,
       vanished: null,
       providers: [
         {
-          id: 'exa',
+          id: 'duckduckgo',
+          role: 'search',
+          auth: 'none',
           configured: true,
           check: 'ok',
-          skill: { installed: true, names: ['exa-search', 'exa-fetch'], upstream: null },
-          work: { ready: true, missing: null },
+          checkedAt: null,
+          selected: false,
+          facts: null,
+        },
+        {
+          id: 'exa',
+          role: 'search',
+          auth: 'key',
+          configured: true,
+          check: 'ok',
+          checkedAt: null,
+          selected: true,
+          facts: null,
+        },
+        {
+          id: 'deepseek',
+          role: 'search',
+          auth: 'key',
+          configured: false,
+          check: null,
+          checkedAt: null,
+          selected: false,
+          facts: null,
+        },
+        {
+          id: 'brave',
+          role: 'search',
+          auth: 'key',
+          configured: false,
+          check: null,
+          checkedAt: null,
+          selected: false,
+          facts: null,
         },
         {
           id: 'firecrawl',
+          role: 'crawl',
+          auth: 'key',
           configured: true,
           check: 'ok',
-          skill: { installed: installed && place !== 'off', names: ['a', 'b', 'c', 'd', 'e'], upstream: null },
-          work: { ready: missing === null && place !== 'off', missing },
+          checkedAt: null,
+          selected: place !== 'off',
+          facts: null,
         },
       ],
     });
     const panel = async (
       place: 'firecrawl' | 'off',
       row: string,
-      missing: 'firecrawl-cli' | null = null,
-      installed = true,
+      routes: Record<string, unknown> = {},
     ): Promise<HTMLElement> => {
       page?.unmount();
       api?.();
@@ -2444,7 +2406,7 @@ describe('the New Work screen: a mode picked before the first message', () => {
             fetch: place === 'off' ? 'exa' : 'firecrawl',
           },
         },
-        routes: { '/providers': body(place, missing, installed) },
+        routes: { '/providers': body(place), ...routes },
       });
       click(buttonIn(document.body, CHAT.tools));
       await waitFor(() => byRole(document.body, 'menu', CHAT.tools) !== null);
@@ -2452,27 +2414,35 @@ describe('the New Work screen: a mode picked before the first message', () => {
       await waitFor(() => byRole(document.body, 'dialog', CHAT.crawler) !== null);
       return byRole(document.body, 'dialog', CHAT.crawler)!;
     };
-    const line = async (dialog: HTMLElement, text: string): Promise<void> => {
-      await waitFor(() => shown(dialog).includes(text));
-      expect([...dialog.querySelectorAll('p')].map((p) => p.textContent)).toEqual([text]);
-      expect(byRole(dialog, 'menu', CHAT.crawler)!.textContent).not.toContain(text);
-      expect(shown(dialog).indexOf(text)).toBeGreaterThan(shown(dialog).indexOf(CHAT.webSettings));
-    };
 
-    const on = await panel('firecrawl', CHAT.crawlerNameOn);
-    await line(on, fill(CHAT.crawlerWorkKey, { n: 5 }));
+    const on = await panel('firecrawl', CHAT.crawlerNameOn, { 'PUT /providers/selection': body('off') });
+    await waitFor(() => !shown(on).includes(CHAT.webReading));
+    expect([...on.querySelectorAll('p')]).toEqual([]);
+    expect(
+      allByRole(byRole(on, 'menu', CHAT.crawler)!, 'menuitemradio').map((r) => r.getAttribute('data-label')),
+    ).toEqual(['firecrawl', 'off']);
+    expect(shown(on)).toContain('Exa reads pages.');
+    click(byRole(on, 'menuitemradio', CHAT.webEndOff)!);
+    await waitFor(() => calls.some((call) => call.method === 'PUT' && pathOf(call) === '/providers/selection'));
+    expect(calls.find((call) => call.method === 'PUT' && pathOf(call) === '/providers/selection')?.body).toEqual({
+      firecrawl: false,
+    });
     key(on, 'ArrowLeft');
     await waitFor(() => byRole(document.body, 'dialog', CHAT.crawler) === null);
     click(byRole(document.body, 'menuitem', 'Web search, Exa')!);
     await waitFor(() => byRole(document.body, 'dialog', CHAT.webSearch) !== null);
     const web = byRole(document.body, 'dialog', CHAT.webSearch)!;
-    const skills = fill(CHAT.webWork, { skills: '2 Exa skills' });
-    await waitFor(() => shown(web).includes(skills));
-    expect([...web.querySelectorAll('p')].map((p) => p.textContent)).toEqual([skills]);
+    await waitFor(() => !shown(web).includes(CHAT.webReading));
+    expect([...web.querySelectorAll('p')]).toEqual([]);
 
-    await line(await panel('firecrawl', CHAT.crawlerNameOn, 'firecrawl-cli'), CHAT.crawlerWorkNoCli);
-    await line(await panel('firecrawl', CHAT.crawlerNameOn, null, false), CHAT.crawlerWorkMissing);
-    await line(await panel('off', CHAT.crawlerNameOff), CHAT.crawlerWorkOff);
+    const off = await panel('off', CHAT.crawlerNameOff, { 'PUT /providers/selection': body('firecrawl') });
+    await waitFor(() => !shown(off).includes(CHAT.webReading));
+    expect([...off.querySelectorAll('p')]).toEqual([]);
+    click(byRole(off, 'menuitemradio', 'Firecrawl')!);
+    await waitFor(() => calls.some((call) => call.method === 'PUT' && pathOf(call) === '/providers/selection'));
+    expect(calls.find((call) => call.method === 'PUT' && pathOf(call) === '/providers/selection')?.body).toEqual({
+      firecrawl: true,
+    });
   });
 });
 

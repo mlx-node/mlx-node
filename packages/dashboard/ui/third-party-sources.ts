@@ -52,7 +52,6 @@ const PORTATO_SOURCE = 'https://github.com/mlx-node/mlx-node';
 export function licenseSources(): LicenseSources {
   const pdfjs = pdfjsRoot();
   const pdfjsVersion = versionOf(pdfjs);
-  const skills = join(DASHBOARD, 'skills/vendor');
   return {
     app: { name: 'Portato', version: versionOf(DASHBOARD) },
     preface:
@@ -235,30 +234,6 @@ export function licenseSources(): LicenseSources {
         source: 'https://github.com/adobe-type-tools/cmap-resources',
         note: `Ships with pdf.js ${pdfjsVersion}. Character maps the PDF viewer reads to show the text of Chinese, Japanese and Korean PDFs.`,
         files: [join(pdfjs, 'cmaps/LICENSE')],
-      },
-      {
-        group: 'adapted',
-        name: 'Brave Search skills',
-        license: 'MIT',
-        source: 'https://github.com/brave/brave-search-skills',
-        note: 'The Brave Search skills of the Chat agent are copied from this repository.',
-        files: [join(skills, 'brave/LICENSE')],
-      },
-      {
-        group: 'adapted',
-        name: 'Exa agent skills',
-        license: 'MIT',
-        source: 'https://github.com/exa-labs/agent-skills',
-        note: 'The Exa skills of the Chat agent are copied from this repository.',
-        files: [join(skills, 'exa/LICENSE')],
-      },
-      {
-        group: 'adapted',
-        name: 'Firecrawl skills',
-        license: 'ISC',
-        source: 'https://github.com/firecrawl/skills',
-        note: 'The Firecrawl skills of the Chat agent are copied from this repository, with local changes.',
-        files: [join(skills, 'firecrawl/LICENSE')],
       },
       {
         group: 'fonts',

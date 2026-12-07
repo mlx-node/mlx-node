@@ -98,6 +98,7 @@ describe('the shipped bundle', () => {
         ]);
       }
     }
+    expect(Object.keys(manifest.bundles).sort()).toEqual([CHAT_SKILL_BUNDLE, HELP_SKILL_BUNDLE]);
     expect(manifest.bundles[CHAT_SKILL_BUNDLE]!.files.map((f) => f.path)).toContain(CHAT_SKILL_FILE);
     expect(manifest.bundles[HELP_SKILL_BUNDLE]!.files.map((f) => f.path)).toContain(HELP_SKILL_FILE);
     expect(manifest.bundles[HELP_SKILL_BUNDLE]!.files.map((f) => f.path)).toContain(CHAT_HELP_FILE);
@@ -195,10 +196,12 @@ describe('SkillsInstaller', () => {
     }
   });
 
-  it('clears crash leftovers and removes folders nobody wants', async () => {
+  it('clears crash leftovers and removes stale provider and unknown folders', async () => {
     mkdirSync(join(pluginsDir, '.tmp-chat-web-abc'), { recursive: true });
     mkdirSync(join(pluginsDir, '.old-chat-web-abc'), { recursive: true });
-    mkdirSync(join(pluginsDir, 'retired-provider'), { recursive: true });
+    for (const stale of ['retired-provider', 'exa', 'deepseek', 'brave', 'firecrawl']) {
+      mkdirSync(join(pluginsDir, stale), { recursive: true });
+    }
     await installer().sync([CHAT_SKILL_BUNDLE]);
     expect(readdirSync(pluginsDir)).toEqual([CHAT_SKILL_BUNDLE]);
     await installer().sync([CHAT_SKILL_BUNDLE, HELP_SKILL_BUNDLE]);
