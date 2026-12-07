@@ -2399,3 +2399,715 @@ fn dflash2_resident_bytes_matches_35b_geometry_and_handles_dummy_files() {
     );
     std::fs::remove_dir_all(&dir_real).unwrap();
 }
+
+/// 36 GiB M3 Pro (`ws = 28.125 GiB`) with real `Qwen4-35B-A3B UD-Q4_K_XL` +
+/// `mmproj-BF16` (both with `qwen4-35b-a3b-dflash2` and target-only):
+/// SSD-backed KV streaming reaches the full 262,144-token window without
+/// stealing a single byte from `store.whole` (256/256 experts), even when an
+/// explicit `--max-context 262144` is requested, while strictly refusing
+/// `--max-context 524288` (mentioning `262144`) and falling back to the
+/// physical window (`~90,105`) when disabled via `scoped_ssd_kv_override`.
+#[test]
+fn m3_pro_36gb_qwen4_35b_ssd_kv_reaches_256k_without_stealing_expert_ram() {
+    if !mlx_core::accelerator::host_has_metal() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    use mlx_core::models::qwen4_exp::ssd_kv::{
+        SSD_KV_MAX_CONTEXT_TOKENS, SSD_KV_RECORD_BYTES, SSD_KV_WRITE_STAGING_BUDGET_BYTES,
+    };
+
+    const M3_PRO_36G_WS: u64 = 30_198_988_800; // 28.125 GiB
+    let m3_pro_host = memory::HostMemory {
+        physical: 36 * GIB,
+        free: 4 * GIB,
+        file: 2 * GIB,
+        anonymous: 12_000_000_000,
+        purgeable: 0,
+        wired: 5_000_000_000,
+        compressor: 2_015_000_000,
+        ..Default::default()
+    };
+    let _host = memory::scoped_test_host(m3_pro_host);
+    let _ignore = memory::scoped_ignore_other_apps_host_memory(true);
+    let _ssd_on = scoped_ssd_kv_override(Some(true));
+
+    let c = qwen4_35b_ud_q4_k_xl_config();
+    let base_inv = qwen4_35b_ud_q4_k_xl_inventory(&c, true);
+    let cand_inv = qwen4_35b_ud_q4_k_xl_inventory(&c, false);
+
+    let dir = TempDir::new("mlx-qwen4-35b-ssd-kv-36g");
+    let draft_cfg = qwen4_35b_draft_config();
+    let fake_file = std::fs::File::create(dir.join("model.safetensors")).unwrap();
+    fake_file.set_len(800 * MIB).unwrap();
+    let resident_draft =
+        mlx_core::models::qwen3_5::dflash2::dflash2_resident_bytes(&dir, &draft_cfg)
+            .expect("dflash2_resident_bytes");
+
+    memory::with_tiled_metal_prefill_scratch(true, || {
+        let draft_price = DraftPrice::of(&c, &draft_cfg, resident_draft);
+        let live_36g = LiveMemory {
+            working_set_bytes: M3_PRO_36G_WS,
+            active_bytes: 0,
+            registered_pool_bytes: 0,
+        };
+        let cand_live = LiveMemory {
+            active_bytes: draft_price.weights,
+            ..live_36g
+        };
+        let margin = host_margin();
+
+        // --- Case 1: 36 GB + DFlash2 + mmproj ---
+        for max_ctx in [None, Some(SSD_KV_MAX_CONTEXT_TOKENS)] {
+            check_auto_draft_residency(
+                "Qwen4Exp",
+                &c,
+                &base_inv,
+                &cand_inv,
+                live_36g,
+                None,
+                max_ctx,
+                true,
+                true,
+                draft_price,
+                margin,
+                Some(&m3_pro_host),
+            )
+            .unwrap_or_else(|reason| {
+                panic!("36 GiB M3 Pro must admit auto-DFlash2 at max_context={max_ctx:?}: {reason}")
+            });
+
+            let decision = plan_store_with_ssd_kv_policy(
+                "Qwen4Exp",
+                &c,
+                &cand_inv,
+                cand_live,
+                None,
+                max_ctx,
+                false,
+                true,
+                draft_price,
+                margin,
+            )
+            .expect("36 GiB + DFlash2 store plan must succeed");
+            assert!(
+                decision.store.whole,
+                "36 GiB + DFlash2 must keep store.whole at max_context={max_ctx:?}"
+            );
+            assert_eq!(
+                decision.store.expert_cap_bytes, cand_inv.experts.all,
+                "ZERO bytes may be stolen from experts at max_context={max_ctx:?}"
+            );
+
+            let loaded = LiveMemory {
+                active_bytes: cand_live
+                    .active_bytes
+                    .saturating_add(cand_inv.store_fixed_bytes),
+                ..cand_live
+            };
+            let held_back = decision
+                .store
+                .expert_cap_bytes
+                .saturating_add(decision.store.row_cache_bytes)
+                .saturating_add(vision_reserve_bytes(&c, &cand_inv));
+            let plan = plan_engine_with_margin(
+                "Qwen4Exp",
+                &c,
+                loaded,
+                held_back,
+                None,
+                false,
+                true,
+                draft_price,
+                decision.states,
+                margin,
+            )
+            .expect("36 GiB + DFlash2 engine plan must succeed");
+            let pool = plan.pool.as_ref().expect("pool plan");
+            let ssd_kv = SsdKvPlan::resolve(&c, pool, false, true, max_ctx, true)
+                .expect("SsdKvPlan must activate on 36 GiB + DFlash2");
+            assert_eq!(ssd_kv.virtual_window_tokens, SSD_KV_MAX_CONTEXT_TOKENS);
+            assert_eq!(ssd_kv.physical_window_tokens, pool.lane.window.maximum());
+            assert_eq!(ssd_kv.num_layers, 10);
+            assert_eq!(ssd_kv.index_bytes, 160 * MIB);
+            assert!(
+                ssd_kv.hot_slots_per_layer >= 18_000,
+                "expected >= 18,000 hot slots/layer on 36 GiB + DFlash2, got {}",
+                ssd_kv.hot_slots_per_layer
+            );
+            assert!(
+                ssd_kv.index_bytes
+                    + SSD_KV_WRITE_STAGING_BUDGET_BYTES
+                    + u64::from(ssd_kv.hot_slots_per_layer) * 10 * SSD_KV_RECORD_BYTES as u64
+                    <= ssd_kv.budget_bytes,
+                "SSD KV allocations must stay within pool budget"
+            );
+            check_context_with_ssd_kv("Qwen4Exp", &plan, max_ctx, Some(ssd_kv))
+                .expect("check_context_with_ssd_kv must admit max_ctx");
+
+            let est = estimate_with_margin(
+                "Qwen4Exp",
+                &c,
+                &cand_inv,
+                live_36g,
+                None,
+                max_ctx,
+                false,
+                true,
+                draft_price,
+                margin,
+            )
+            .expect("36 GiB + DFlash2 estimate must succeed");
+            assert_eq!(est.window_tokens, SSD_KV_MAX_CONTEXT_TOKENS);
+            assert_eq!(est.bound, "model");
+        }
+
+        // Strict 256K cap: 524,288 is refused with an error mentioning `262144`.
+        let err_512k = estimate_with_margin(
+            "Qwen4Exp",
+            &c,
+            &cand_inv,
+            live_36g,
+            None,
+            Some(524_288),
+            false,
+            true,
+            draft_price,
+            margin,
+        )
+        .expect_err("max_context=524288 must be refused");
+        assert!(
+            err_512k.reason.contains("262144"),
+            "expected error mentioning 262144, got: {}",
+            err_512k.reason
+        );
+
+        // Disabling SSD KV falls back cleanly to the physical window (~90,105).
+        {
+            let _ssd_off = scoped_ssd_kv_override(Some(false));
+            let est_off = estimate_with_margin(
+                "Qwen4Exp",
+                &c,
+                &cand_inv,
+                live_36g,
+                None,
+                None,
+                false,
+                true,
+                draft_price,
+                margin,
+            )
+            .expect("36 GiB + DFlash2 estimate with SSD KV off must succeed");
+            assert!(
+                (88_000..100_000).contains(&est_off.window_tokens),
+                "expected physical fallback window around ~90,105, got {}",
+                est_off.window_tokens
+            );
+            assert_eq!(est_off.bound, "memory");
+        }
+
+        // --- Case 2: 36 GB target-only (inline MTP soft-skipped) ---
+        for max_ctx in [None, Some(SSD_KV_MAX_CONTEXT_TOKENS)] {
+            let (decision, effective_has_mtp) = plan_store_with_inline_mtp_policy(
+                "Qwen4Exp",
+                &c,
+                &base_inv,
+                &cand_inv,
+                live_36g,
+                None,
+                max_ctx,
+                true,
+                true,
+                true,
+                DraftPrice::default(),
+                margin,
+            )
+            .expect("36 GiB target-only inline MTP policy must succeed");
+            assert!(
+                !effective_has_mtp,
+                "36 GiB target-only must soft-skip inline MTP at max_context={max_ctx:?}"
+            );
+            assert!(
+                decision.store.whole,
+                "36 GiB target-only must keep store.whole at max_context={max_ctx:?}"
+            );
+            assert_eq!(decision.store.expert_cap_bytes, cand_inv.experts.all);
+
+            let loaded = LiveMemory {
+                active_bytes: cand_inv.store_fixed_bytes,
+                ..live_36g
+            };
+            let held_back = decision
+                .store
+                .expert_cap_bytes
+                .saturating_add(decision.store.row_cache_bytes)
+                .saturating_add(vision_reserve_bytes(&c, &cand_inv));
+            let plan = plan_engine_with_margin(
+                "Qwen4Exp",
+                &c,
+                loaded,
+                held_back,
+                None,
+                false,
+                true,
+                DraftPrice::default(),
+                decision.states,
+                margin,
+            )
+            .expect("36 GiB target-only engine plan must succeed");
+            let pool = plan.pool.as_ref().expect("pool plan");
+            let ssd_kv = SsdKvPlan::resolve(&c, pool, false, true, max_ctx, true)
+                .expect("SsdKvPlan must activate on 36 GiB target-only");
+            assert_eq!(ssd_kv.virtual_window_tokens, SSD_KV_MAX_CONTEXT_TOKENS);
+            assert!(
+                ssd_kv.hot_slots_per_layer >= 30_000,
+                "expected >= 30,000 hot slots/layer on 36 GiB target-only, got {}",
+                ssd_kv.hot_slots_per_layer
+            );
+
+            let est = estimate_with_margin(
+                "Qwen4Exp",
+                &c,
+                &cand_inv,
+                live_36g,
+                None,
+                max_ctx,
+                false,
+                true,
+                DraftPrice::default(),
+                margin,
+            )
+            .expect("36 GiB target-only estimate must succeed");
+            assert_eq!(est.window_tokens, SSD_KV_MAX_CONTEXT_TOKENS);
+            assert_eq!(est.bound, "model");
+        }
+    });
+}
+
+/// 32 GiB Mac (`ws = 24 GiB`, inline MTP soft-skipped): SSD-backed KV streaming
+/// reaches 262,144 tokens (both `max_context = None` and `Some(262_144)`) with
+/// `>= 14,000` hot slots/layer while keeping partial expert slots bit-for-bit
+/// identical (`>= 195 / 256`, ZERO bytes stolen).
+#[test]
+fn mac_32gb_qwen4_35b_ssd_kv_reaches_256k_preserving_partial_expert_slots() {
+    if !mlx_core::accelerator::host_has_metal() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    use mlx_core::models::qwen4_exp::ssd_kv::SSD_KV_MAX_CONTEXT_TOKENS;
+
+    const MAC_32G_WS: u64 = 24 * GIB;
+    let _host = memory::scoped_test_host(memory::HostMemory {
+        physical: 32 * GIB,
+        free: 4 * GIB,
+        ..Default::default()
+    });
+    let _ignore = memory::scoped_ignore_other_apps_host_memory(true);
+
+    let c = qwen4_35b_ud_q4_k_xl_config();
+    let base_inv = qwen4_35b_ud_q4_k_xl_inventory(&c, true);
+    let cand_inv = qwen4_35b_ud_q4_k_xl_inventory(&c, false);
+    let live_32g = LiveMemory {
+        working_set_bytes: MAC_32G_WS,
+        active_bytes: 0,
+        registered_pool_bytes: 0,
+    };
+    let margin = host_margin();
+    let largest_layer = cand_inv.experts.all / 40;
+    let slots_of = |cap: u64| cap * 256 / (cand_inv.experts.all + largest_layer);
+
+    memory::with_tiled_metal_prefill_scratch(true, || {
+        // Baseline with SSD KV disabled (`max_context = None`).
+        let baseline_cap = {
+            let _ssd_off = scoped_ssd_kv_override(Some(false));
+            let (dec_off, mtp_off) = plan_store_with_inline_mtp_policy(
+                "Qwen4Exp",
+                &c,
+                &base_inv,
+                &cand_inv,
+                live_32g,
+                None,
+                None,
+                true,
+                true,
+                true,
+                DraftPrice::default(),
+                margin,
+            )
+            .expect("32 GiB baseline plan must succeed");
+            assert!(!mtp_off);
+            assert!(!dec_off.store.whole);
+            assert!(slots_of(dec_off.store.expert_cap_bytes) >= 195);
+            dec_off.store.expert_cap_bytes
+        };
+
+        // With SSD KV enabled: both `None` and `Some(262_144)` keep the EXACT same
+        // expert cap & partial slot count while serving 262,144 tokens.
+        let _ssd_on = scoped_ssd_kv_override(Some(true));
+        for max_ctx in [None, Some(SSD_KV_MAX_CONTEXT_TOKENS)] {
+            let (decision, effective_has_mtp) = plan_store_with_inline_mtp_policy(
+                "Qwen4Exp",
+                &c,
+                &base_inv,
+                &cand_inv,
+                live_32g,
+                None,
+                max_ctx,
+                true,
+                true,
+                true,
+                DraftPrice::default(),
+                margin,
+            )
+            .expect("32 GiB SSD KV plan must succeed");
+            assert!(!effective_has_mtp);
+            assert!(!decision.store.whole);
+            assert_eq!(
+                decision.store.expert_cap_bytes, baseline_cap,
+                "32 GiB partial expert cap must be identical with SSD KV on at max_context={max_ctx:?}"
+            );
+            assert!(
+                slots_of(decision.store.expert_cap_bytes) >= 195,
+                "expected >= 195 / 256 partial slots, got {}",
+                slots_of(decision.store.expert_cap_bytes)
+            );
+
+            let loaded = LiveMemory {
+                active_bytes: cand_inv.store_fixed_bytes,
+                ..live_32g
+            };
+            let held_back = decision
+                .store
+                .expert_cap_bytes
+                .saturating_add(decision.store.row_cache_bytes)
+                .saturating_add(vision_reserve_bytes(&c, &cand_inv));
+            let plan = plan_engine_with_margin(
+                "Qwen4Exp",
+                &c,
+                loaded,
+                held_back,
+                None,
+                false,
+                true,
+                DraftPrice::default(),
+                decision.states,
+                margin,
+            )
+            .expect("32 GiB engine plan must succeed");
+            let pool = plan.pool.as_ref().expect("pool plan");
+            let ssd_kv = SsdKvPlan::resolve(&c, pool, false, true, max_ctx, true)
+                .expect("SsdKvPlan must activate on 32 GiB target-only");
+            assert_eq!(ssd_kv.virtual_window_tokens, SSD_KV_MAX_CONTEXT_TOKENS);
+            assert!(
+                ssd_kv.hot_slots_per_layer >= 14_000,
+                "expected >= 14,000 hot slots/layer on 32 GiB, got {}",
+                ssd_kv.hot_slots_per_layer
+            );
+
+            let est = estimate_with_margin(
+                "Qwen4Exp",
+                &c,
+                &cand_inv,
+                live_32g,
+                None,
+                max_ctx,
+                false,
+                true,
+                DraftPrice::default(),
+                margin,
+            )
+            .expect("32 GiB estimate must succeed");
+            assert_eq!(est.window_tokens, SSD_KV_MAX_CONTEXT_TOKENS);
+            assert_eq!(est.bound, "model");
+        }
+    });
+}
+
+/// `SsdKvPlan::resolve` stays inactive (`None`) whenever physical RAM already
+/// covers the full 256K window (64/128 GiB host), when the disk tier is off
+/// (`disk == false`), when native MTP is enabled (`has_mtp == true`), or when
+/// the KV cache format is BF16.
+#[test]
+fn ssd_kv_inactive_when_physical_window_already_covers_256k_or_disk_off_or_mtp_on() {
+    let _ssd_on = scoped_ssd_kv_override(Some(true));
+    let c = qwen4_35b_ud_q4_k_xl_config();
+    let cand_inv = qwen4_35b_ud_q4_k_xl_inventory(&c, false);
+    let margin = mlx_core::engine::memory_plan::Margin::Ledger;
+
+    memory::with_tiled_metal_prefill_scratch(true, || {
+        // 1. 64/128 GiB host where physical_window already covers 262,144 -> None.
+        for ws in [48 * GIB, 96 * GIB] {
+            let live_big = LiveMemory {
+                working_set_bytes: ws,
+                active_bytes: cand_inv.store_fixed_bytes,
+                registered_pool_bytes: 0,
+            };
+            let held_back = cand_inv
+                .experts
+                .all
+                .saturating_add(cand_inv.rows.all)
+                .saturating_add(vision_reserve_bytes(&c, &cand_inv));
+            let states = states_reserve(&c, false, 65_536);
+            let plan = plan_engine_with_margin(
+                "Qwen4Exp",
+                &c,
+                live_big,
+                held_back,
+                None,
+                false,
+                true,
+                DraftPrice::default(),
+                states,
+                margin,
+            )
+            .expect("64/128 GiB engine plan must succeed");
+            let pool = plan.pool.as_ref().expect("pool plan");
+            assert!(
+                pool.lane.window.maximum() >= 262_144,
+                "expected physical window >= 262,144 on ws={} GiB, got {}",
+                ws / GIB,
+                pool.lane.window.maximum()
+            );
+            assert_eq!(
+                SsdKvPlan::resolve(&c, pool, false, true, None, true),
+                None,
+                "SSD KV must be inactive when physical RAM already covers 262,144 (ws={} GiB)",
+                ws / GIB
+            );
+        }
+
+        // Build a 36 GiB pool whose physical window is < 262,144 so eligibility
+        // flags are the sole deciding factor below.
+        let _host = memory::scoped_test_host(memory::HostMemory {
+            physical: 36 * GIB,
+            free: 4 * GIB,
+            ..Default::default()
+        });
+        let _ignore = memory::scoped_ignore_other_apps_host_memory(true);
+        let live_36g = LiveMemory {
+            working_set_bytes: 30_198_988_800,
+            active_bytes: cand_inv.store_fixed_bytes,
+            registered_pool_bytes: 0,
+        };
+        let held_back = cand_inv
+            .experts
+            .all
+            .saturating_add(cand_inv.rows.all)
+            .saturating_add(vision_reserve_bytes(&c, &cand_inv));
+        let states = states_reserve(&c, false, 65_536);
+        let tight_plan = plan_engine_with_margin(
+            "Qwen4Exp",
+            &c,
+            live_36g,
+            held_back,
+            None,
+            false,
+            true,
+            DraftPrice::default(),
+            states,
+            margin,
+        )
+        .expect("36 GiB engine plan must succeed");
+        let tight_pool = tight_plan.pool.as_ref().expect("pool plan");
+        assert!(
+            tight_pool.lane.window.maximum() < 262_144,
+            "fixture pool must have physical window < 262,144"
+        );
+        if cfg!(target_os = "macos")
+            && mlx_core::accelerator::host_has_metal()
+            && !mlx_core::accelerator::cuda_ops_available()
+        {
+            assert!(
+                SsdKvPlan::resolve(&c, tight_pool, false, true, None, true).is_some(),
+                "fixture pool must activate SSD KV when all eligibility conditions hold"
+            );
+        }
+
+        // 2. `disk == false` (`--max-cache-disk 0`) -> None.
+        assert!(!ssd_kv_eligible_config(&c, false, false, true));
+        assert_eq!(
+            SsdKvPlan::resolve(&c, tight_pool, false, false, None, true),
+            None
+        );
+
+        // 3. `has_mtp == true` -> None.
+        assert!(!ssd_kv_eligible_config(&c, true, true, true));
+        assert_eq!(
+            SsdKvPlan::resolve(&c, tight_pool, true, true, None, true),
+            None
+        );
+
+        // 4. BF16 KV format -> None.
+        let mut c_bf16 = c.clone();
+        c_bf16.kv_format = KvFormat::Bf16;
+        assert!(!ssd_kv_eligible_config(&c_bf16, false, true, true));
+        assert_eq!(
+            SsdKvPlan::resolve(&c_bf16, tight_pool, false, true, None, true),
+            None
+        );
+
+        // 5. Non-Metal (`has_metal == false`) and env override disabled -> None.
+        assert!(!ssd_kv_eligible_config(&c, false, true, false));
+        assert_eq!(
+            SsdKvPlan::resolve(&c, tight_pool, false, true, None, false),
+            None
+        );
+        {
+            let _ssd_off = scoped_ssd_kv_override(Some(false));
+            assert!(!ssd_kv_eligible_config(&c, false, true, true));
+            assert_eq!(
+                SsdKvPlan::resolve(&c, tight_pool, false, true, None, true),
+                None
+            );
+        }
+    });
+}
+
+/// Simulating an older 32-token-only `paged_attn.metallib` (missing
+/// `qwen4_sparse_qsa_varpage_v1`) via `scoped_sparse_qsa_varpage_override(Some(false))`
+/// cleanly refuses SSD KV eligibility and `SsdKvPlan::resolve` admission.
+#[test]
+fn ssd_kv_refused_when_metallib_lacks_varpage_capability() {
+    if !mlx_core::accelerator::host_has_metal() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    use mlx_core::engine::memory_plan::{ContextBounds, LanePlan, PoolPlan};
+    use mlx_core::kernels::qwen4::metal::scoped_sparse_qsa_varpage_override;
+    use mlx_core::models::qwen4_exp::ssd_kv::{
+        SSD_KV_INDEX_PAGE_BYTES, SSD_KV_INDEX_ROWS_PER_PAGE, SSD_KV_MAX_CONTEXT_TOKENS,
+        SSD_KV_PAGE_TOKENS, SSD_KV_RECORD_BYTES, SSD_KV_WRITE_STAGING_BUDGET_BYTES,
+    };
+
+    let _ssd_on = scoped_ssd_kv_override(Some(true));
+    let c = qwen4_35b_ud_q4_k_xl_config();
+    let num_layers = full_attention_layers(&c) as u64;
+    let max_logical_blocks = SSD_KV_MAX_CONTEXT_TOKENS.div_ceil(SSD_KV_PAGE_TOKENS as u32);
+    let num_idx_pages = max_logical_blocks.div_ceil(SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+    let index_bytes = num_layers * u64::from(num_idx_pages) * SSD_KV_INDEX_PAGE_BYTES as u64;
+    let budget_bytes = index_bytes
+        + SSD_KV_WRITE_STAGING_BUDGET_BYTES
+        + 4_096 * num_layers * SSD_KV_RECORD_BYTES as u64;
+    let pool = PoolPlan {
+        max_blocks: 1,
+        runway_blocks: 1,
+        bytes_per_block: budget_bytes,
+        lane: LanePlan {
+            window: ContextBounds {
+                window: SSD_KV_MAX_CONTEXT_TOKENS,
+                resident: 65_536,
+            },
+            lane_bytes: 0,
+            extent_pages: 1,
+            capacity_pages: 1,
+            kv_bytes: budget_bytes,
+            transient_bytes: 0,
+            minimum_bytes: 0,
+        },
+        lanes: 1,
+    };
+
+    // Baseline on the rebuilt metallib admits SSD KV.
+    assert!(ssd_kv_eligible_config(&c, false, true, true));
+    assert!(
+        SsdKvPlan::resolve(&c, &pool, false, true, None, true).is_some(),
+        "rebuilt metallib exporting qwen4_sparse_qsa_varpage_v1 must admit SsdKvPlan"
+    );
+
+    // Simulating an older 32-token-only metallib refuses admission cleanly.
+    {
+        let _no_varpage = scoped_sparse_qsa_varpage_override(Some(false));
+        assert!(!ssd_kv_eligible_config(&c, false, true, true));
+        assert_eq!(
+            SsdKvPlan::resolve(&c, &pool, false, true, None, true),
+            None,
+            "SsdKvPlan::resolve must refuse admission without qwen4_sparse_qsa_varpage_v1"
+        );
+    }
+
+    // Dropping the guard restores admission.
+    assert!(ssd_kv_eligible_config(&c, false, true, true));
+    assert!(SsdKvPlan::resolve(&c, &pool, false, true, None, true).is_some());
+}
+
+/// `SsdKvPlan::resolve` requires `hot_slots_per_layer >= tile_rows * (topk + 1)`
+/// so Case B sub-tiling never splits through a native sparse QSA query tile:
+/// - 24-head (`tile_rows = 8`, `topk = 512`): rejects `2048..4104` and admits `>= 4104`.
+/// - 16-head (`tile_rows = 4`, `topk = 512`): rejects `2048..2052` and admits `>= 2052`.
+#[test]
+fn ssd_kv_admission_enforces_full_native_query_tile_hot_slot_floor() {
+    if !mlx_core::accelerator::host_has_metal() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    use mlx_core::engine::memory_plan::{ContextBounds, LanePlan, PoolPlan};
+    use mlx_core::models::qwen4_exp::ssd_kv::{
+        SSD_KV_INDEX_PAGE_BYTES, SSD_KV_INDEX_ROWS_PER_PAGE, SSD_KV_MAX_CONTEXT_TOKENS,
+        SSD_KV_PAGE_TOKENS, SSD_KV_RECORD_BYTES, SSD_KV_WRITE_STAGING_BUDGET_BYTES,
+    };
+
+    let _ssd_on = scoped_ssd_kv_override(Some(true));
+
+    let pool_for_hot_slots = |c: &Config, target_slots: u32| -> PoolPlan {
+        let num_layers = full_attention_layers(c) as u64;
+        let max_logical_blocks = SSD_KV_MAX_CONTEXT_TOKENS.div_ceil(SSD_KV_PAGE_TOKENS as u32);
+        let num_idx_pages = max_logical_blocks.div_ceil(SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+        let index_bytes = num_layers * u64::from(num_idx_pages) * SSD_KV_INDEX_PAGE_BYTES as u64;
+        let bytes_per_slot_all_layers = num_layers * SSD_KV_RECORD_BYTES as u64;
+        let budget_bytes = index_bytes
+            + SSD_KV_WRITE_STAGING_BUDGET_BYTES
+            + u64::from(target_slots) * bytes_per_slot_all_layers;
+        PoolPlan {
+            max_blocks: 1,
+            runway_blocks: 1,
+            bytes_per_block: budget_bytes,
+            lane: LanePlan {
+                window: ContextBounds {
+                    window: SSD_KV_MAX_CONTEXT_TOKENS,
+                    resident: 65_536,
+                },
+                lane_bytes: 0,
+                extent_pages: 1,
+                capacity_pages: 1,
+                kv_bytes: budget_bytes,
+                transient_bytes: 0,
+                minimum_bytes: 0,
+            },
+            lanes: 1,
+        }
+    };
+
+    // 24-head Flash-Next config (`num_attention_heads = 24`, `topk = 512`):
+    // native query tile is `8 * (512 + 1) = 4,104` hot slots/layer.
+    let c24 = int8_config();
+    assert_eq!(c24.num_attention_heads, 24);
+    assert_eq!(c24.indexer_budget / c24.indexer_compress_ratio, 512);
+    for rejected in [2_048u32, 2_052, 3_072, 4_103] {
+        let pool = pool_for_hot_slots(&c24, rejected);
+        assert_eq!(
+            SsdKvPlan::resolve(&c24, &pool, false, true, None, true),
+            None,
+            "24-head config must reject hot_slots={rejected} (< 4104)"
+        );
+    }
+    for admitted in [4_104u32, 4_105, 8_192] {
+        let pool = pool_for_hot_slots(&c24, admitted);
+        let resolved = SsdKvPlan::resolve(&c24, &pool, false, true, None, true)
+            .unwrap_or_else(|| panic!("24-head config must admit hot_slots={admitted} (>= 4104)"));
+        assert_eq!(resolved.hot_slots_per_layer, admitted);
+    }
+
+    // 16-head Qwen4-35B-A3B config (`num_attention_heads = 16`, `topk = 512`):
+    // native query tile is `4 * (512 + 1) = 2,052` hot slots/layer.
+    let c16 = qwen4_35b_ud_q4_k_xl_config();
+    assert_eq!(c16.num_attention_heads, 16);
+    assert_eq!(c16.indexer_budget / c16.indexer_compress_ratio, 512);
+    for rejected in [2_048u32, 2_051] {
+        let pool = pool_for_hot_slots(&c16, rejected);
+        assert_eq!(
+            SsdKvPlan::resolve(&c16, &pool, false, true, None, true),
+            None,
+            "16-head config must reject hot_slots={rejected} (< 2052)"
+        );
+    }
+    let pool_16_ok = pool_for_hot_slots(&c16, 2_052);
+    let resolved_16 = SsdKvPlan::resolve(&c16, &pool_16_ok, false, true, None, true)
+        .expect("16-head config must admit hot_slots=2052");
+    assert_eq!(resolved_16.hot_slots_per_layer, 2_052);
+}

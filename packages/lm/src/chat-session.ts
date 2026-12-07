@@ -1053,6 +1053,25 @@ function mergeDefined(base: ChatConfig, over: ChatConfig): ChatConfig {
   return out;
 }
 
+function stripDefaultMaxNewTokensFlag(config: ChatConfig): ChatConfig {
+  if (config.maxNewTokensIsDefault === undefined) {
+    return config;
+  }
+  const copy: ChatConfig = { ...config };
+  delete copy.maxNewTokensIsDefault;
+  return copy;
+}
+
+function stripSynthesizedMaxNewTokens(config: ChatConfig): ChatConfig {
+  if (config.maxNewTokens === undefined && config.maxNewTokensIsDefault === undefined) {
+    return config;
+  }
+  const copy: ChatConfig = { ...config };
+  delete copy.maxNewTokens;
+  delete copy.maxNewTokensIsDefault;
+  return copy;
+}
+
 /** Mirror the native default used by `resolve_include_reasoning`. */
 function includesReasoning(config: ChatConfig): boolean {
   return config.includeReasoning ?? !isThinkingOffEffort(config.reasoningEffort);
@@ -2737,6 +2756,11 @@ export class ChatSession<M extends SessionCapableModel = SessionCapableModel> {
         }
       }
     }
+    if (overlay?.maxNewTokens != null && overlay.maxNewTokensIsDefault !== true) {
+      delete merged.maxNewTokensIsDefault;
+    } else if (overlay?.maxNewTokens == null && baseDefaults.maxNewTokensIsDefault !== true) {
+      delete merged.maxNewTokensIsDefault;
+    }
     merged.reuseCache = true;
     const requestedOwnerId = merged.cacheOwnerId;
     if (this.cacheOwnerId === null) {
@@ -2797,7 +2821,8 @@ export class ChatSession<M extends SessionCapableModel = SessionCapableModel> {
     }
 
     const promptTokens = await countPromptTokens(this.model, messages, config);
-    const requested = config.maxNewTokens;
+    const isDefaultBudget = config.maxNewTokensIsDefault === true;
+    const requested = isDefaultBudget ? undefined : config.maxNewTokens;
     let maxOutput: number;
     if (limits.restOfWindowOutputBudget === true) {
       if (promptTokens >= capacity) {
@@ -2806,9 +2831,11 @@ export class ChatSession<M extends SessionCapableModel = SessionCapableModel> {
       maxOutput = capacity - promptTokens;
       if (requested == null) {
         if (omittedIsRestOfWindow) {
-          return { ...config, maxNewTokens: maxOutput };
+          return { ...config, maxNewTokens: maxOutput, maxNewTokensIsDefault: true };
         }
-        return maxOutput >= NATIVE_DEFAULT_MAX_NEW_TOKENS ? config : { ...config, maxNewTokens: maxOutput };
+        return maxOutput >= NATIVE_DEFAULT_MAX_NEW_TOKENS
+          ? stripSynthesizedMaxNewTokens(config)
+          : { ...config, maxNewTokens: maxOutput, maxNewTokensIsDefault: true };
       }
     } else {
       if (promptTokens > capacity) {
@@ -2817,8 +2844,10 @@ export class ChatSession<M extends SessionCapableModel = SessionCapableModel> {
       // The final sampled token is returned without another model forward, so N
       // generated tokens consume only N-1 additional KV positions.
       maxOutput = capacity - promptTokens + 1;
-      if (requested === undefined) {
-        return maxOutput >= NATIVE_DEFAULT_MAX_NEW_TOKENS ? config : { ...config, maxNewTokens: maxOutput };
+      if (requested == null) {
+        return maxOutput >= NATIVE_DEFAULT_MAX_NEW_TOKENS
+          ? stripSynthesizedMaxNewTokens(config)
+          : { ...config, maxNewTokens: maxOutput, maxNewTokensIsDefault: true };
       }
     }
     const maxNewTokens = Math.min(requested, maxOutput);
@@ -2839,10 +2868,12 @@ export class ChatSession<M extends SessionCapableModel = SessionCapableModel> {
         (BigInt(budget) * BigInt(maxNewTokens)) / BigInt(Math.min(requested, budget + maxNewTokens)),
       );
       if (scaled < maxNewTokens && scaled !== budget) {
-        return { ...config, maxNewTokens, thinkingTokenBudget: scaled };
+        return stripDefaultMaxNewTokensFlag({ ...config, maxNewTokens, thinkingTokenBudget: scaled });
       }
     }
-    return maxNewTokens === requested ? config : { ...config, maxNewTokens };
+    return maxNewTokens === requested
+      ? stripDefaultMaxNewTokensFlag(config)
+      : stripDefaultMaxNewTokensFlag({ ...config, maxNewTokens });
   }
 
   /** Full history that a pending user/tool turn would render, without mutation. */

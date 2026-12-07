@@ -56,6 +56,7 @@ fn chat_config_default(max_new_tokens: i32) -> ChatConfig {
         // to argmax, and top_k=1 + top_p=1.0 keeps only the argmax token.
         // This is what makes the "matches single-shot" assertion meaningful.
         max_new_tokens: Some(max_new_tokens),
+        max_new_tokens_is_default: None,
         temperature: Some(0.0),
         top_k: Some(1),
         top_p: Some(1.0),

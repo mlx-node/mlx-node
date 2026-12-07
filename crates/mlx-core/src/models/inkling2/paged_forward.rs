@@ -10984,6 +10984,7 @@ mod stream_emitter_tests {
             cache_owner_id: None,
             cache_root_owner_id: None,
             max_new_tokens: None,
+            max_new_tokens_is_default: None,
             temperature: None,
             top_k: None,
             top_p: None,

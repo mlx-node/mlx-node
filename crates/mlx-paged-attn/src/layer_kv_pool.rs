@@ -4643,6 +4643,207 @@ impl LayerKVPool {
     ) -> Result<(), String> {
         self.write_blocks_all_layers(&[(block_id, layers.to_vec())])
     }
+
+    /// Read one 32-token Qwen4 Int8 page (`block_id`) for a single layer
+    /// directly from `StorageModeShared` Metal buffers, splitting its K/V and
+    /// f32 scale planes into eight packed 4-token `SsdKvPlanes` records
+    /// (`out_kv[0..8]`) plus the 2,048-byte BF16 index page (`out_index`).
+    ///
+    /// Acquires `inner_read()` followed by the `restore_staging` host-transfer
+    /// lease (matching [`Self::write_blocks_all_layers`]'s lock order so
+    /// pool resizes and host transfers cannot race or deadlock).
+    ///
+    /// # Safety
+    ///
+    /// Direct CPU reads from `StorageModeShared` Metal buffers bypass GPU
+    /// command-queue ordering. The caller MUST uphold both invariants:
+    ///
+    /// 1. All prior GPU writes to `block_id` on every GPU stream have completed
+    ///    before this call begins.
+    /// 2. No concurrent GPU kernel or host thread mutates `block_id` (or
+    ///    triggers pool reallocation or in-place modification of `block_id`)
+    ///    while this call runs.
+    #[cfg(target_os = "macos")]
+    pub unsafe fn read_page_layer_split_4tok(
+        &self,
+        layer_idx: usize,
+        block_id: u32,
+        out_kv: &mut [[u8; crate::ssd_kv_planes::SSD_KV_RECORD_BYTES]; 8],
+        out_index: &mut [u8; crate::ssd_kv_planes::SSD_KV_INDEX_PAGE_BYTES],
+    ) -> Result<(), String> {
+        use crate::ssd_kv_planes::{
+            SSD_KV_HEAD_DIM, SSD_KV_INDEX_DIM, SSD_KV_INDEX_PAGE_BYTES, SSD_KV_INDEX_ROWS_PER_PAGE,
+            SSD_KV_K_SLOT_BYTES, SSD_KV_NUM_HEADS, SSD_KV_PAGE_TOKENS, SSD_KV_SCALE_SLOT_BYTES,
+            SSD_KV_V_SLOT_BYTES,
+        };
+
+        const CTX: &str = "LayerKVPool::read_page_layer_split_4tok";
+        const PAGE_TOKENS: u32 = 32;
+        const SUB_BLOCKS: usize = (PAGE_TOKENS as usize) / SSD_KV_PAGE_TOKENS;
+        const HEAD_KV_CHUNK_BYTES: usize = SSD_KV_PAGE_TOKENS * SSD_KV_HEAD_DIM;
+        const HEAD_SCALE_CHUNK_BYTES: usize = SSD_KV_PAGE_TOKENS * 4;
+        const RECORD_V_OFFSET: usize = SSD_KV_K_SLOT_BYTES;
+        const RECORD_K_SCALE_OFFSET: usize = RECORD_V_OFFSET + SSD_KV_V_SLOT_BYTES;
+        const RECORD_V_SCALE_OFFSET: usize = RECORD_K_SCALE_OFFSET + SSD_KV_SCALE_SLOT_BYTES;
+
+        if self.cache_dtype != MetalDtype::Int8 {
+            return Err(format!(
+                "{CTX}: requires MetalDtype::Int8, got {:?}",
+                self.cache_dtype
+            ));
+        }
+        if self.config.block_size != PAGE_TOKENS
+            || self.config.num_kv_heads != SSD_KV_NUM_HEADS as u32
+            || self.config.head_size != SSD_KV_HEAD_DIM as u32
+        {
+            return Err(format!(
+                "{CTX}: requires (block_size=32, num_kv_heads=2, head_size=256), got ({}, {}, {})",
+                self.config.block_size, self.config.num_kv_heads, self.config.head_size
+            ));
+        }
+        if !self.layout.values_token_major
+            || self.layout.index_rows != SSD_KV_INDEX_ROWS_PER_PAGE as u32
+            || self.layout.index_dimension != SSD_KV_INDEX_DIM as u32
+        {
+            return Err(format!(
+                "{CTX}: requires token-major values with 8x128 index plane, got {:?}",
+                self.layout
+            ));
+        }
+        if self.index_dtype != MetalDtype::BFloat16 {
+            return Err(format!(
+                "{CTX}: requires BFloat16 index plane, got {:?}",
+                self.index_dtype
+            ));
+        }
+
+        let inner = self.inner_read();
+        let layer = inner.layers.get(layer_idx).ok_or_else(|| {
+            format!(
+                "{CTX}: layer_idx {layer_idx} out of range (num_layers = {})",
+                inner.layers.len()
+            )
+        })?;
+        if block_id >= inner.num_blocks {
+            return Err(format!(
+                "{CTX}: block_id {block_id} >= num_blocks {}",
+                inner.num_blocks
+            ));
+        }
+        if !layer.all_shared() {
+            return Err(format!(
+                "{CTX}: layer {layer_idx} buffers are not StorageModeShared"
+            ));
+        }
+        let (k_scale, v_scale) = layer
+            .scales
+            .as_ref()
+            .ok_or_else(|| format!("{CTX}: layer {layer_idx} has no scale planes"))?;
+        let index = layer
+            .index
+            .as_ref()
+            .ok_or_else(|| format!("{CTX}: layer {layer_idx} has no index plane"))?;
+
+        let bytes = self.plane_bytes()?;
+        Self::check_slot_fits_layer(CTX, layer_idx, layer, block_id, &bytes)?;
+
+        let key_ptr = layer.key.contents() as *const u8;
+        let val_ptr = layer.value.contents() as *const u8;
+        let ks_ptr = k_scale.contents() as *const u8;
+        let vs_ptr = v_scale.contents() as *const u8;
+        let idx_ptr = index.contents() as *const u8;
+        if key_ptr.is_null()
+            || val_ptr.is_null()
+            || ks_ptr.is_null()
+            || vs_ptr.is_null()
+            || idx_ptr.is_null()
+        {
+            return Err(format!(
+                "{CTX}: layer {layer_idx} has a Metal buffer with null contents pointer"
+            ));
+        }
+
+        let page = usize::try_from(block_id)
+            .map_err(|_| format!("{CTX}: block_id {block_id} overflows usize"))?;
+        let idx_offset = page
+            .checked_mul(SSD_KV_INDEX_PAGE_BYTES)
+            .ok_or_else(|| format!("{CTX}: index page offset overflows usize"))?;
+
+        // Lock ordering matches `write_blocks_all_layers`: `inner_read()` first,
+        // `restore_staging` second, preventing AB-BA deadlocks with pool growth
+        // while serializing host copies against `write_blocks_all_layers`.
+        let _staging_guard = self
+            .restore_staging
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        // SAFETY: `inner_read()` pins `layer`, `_staging_guard` serializes
+        // against host writers (`write_blocks_all_layers`), and every plane
+        // buffer is retained with `StorageModeShared` and non-null `contents()`.
+        // The caller upholds GPU completion and no concurrent mutation of
+        // `block_id`. `check_slot_fits_layer` verified that `block_id` fits
+        // completely in every plane:
+        //   - K / V: `((block_id + 1) * 2 * 32 * 256) <= buffer.length()`
+        //   - scales: `((block_id + 1) * 2 * 32 * 4) <= buffer.length()`
+        //   - index: `((block_id + 1) * 2048) <= buffer.length()`
+        // Every destination slice inside `out_kv[sub]` and `out_index` is exact
+        // and disjoint from Metal memory.
+        unsafe {
+            for (sub, dst_rec) in out_kv.iter_mut().enumerate().take(SUB_BLOCKS) {
+                let dst_ptr = dst_rec.as_mut_ptr();
+                for h in 0..SSD_KV_NUM_HEADS {
+                    let tok_base = (page * SSD_KV_NUM_HEADS + h) * (PAGE_TOKENS as usize)
+                        + sub * SSD_KV_PAGE_TOKENS;
+                    let kv_src_off = tok_base * SSD_KV_HEAD_DIM;
+                    let scale_src_off = tok_base * 4;
+
+                    std::ptr::copy_nonoverlapping(
+                        key_ptr.add(kv_src_off),
+                        dst_ptr.add(h * HEAD_KV_CHUNK_BYTES),
+                        HEAD_KV_CHUNK_BYTES,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        val_ptr.add(kv_src_off),
+                        dst_ptr.add(RECORD_V_OFFSET + h * HEAD_KV_CHUNK_BYTES),
+                        HEAD_KV_CHUNK_BYTES,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        ks_ptr.add(scale_src_off),
+                        dst_ptr.add(RECORD_K_SCALE_OFFSET + h * HEAD_SCALE_CHUNK_BYTES),
+                        HEAD_SCALE_CHUNK_BYTES,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        vs_ptr.add(scale_src_off),
+                        dst_ptr.add(RECORD_V_SCALE_OFFSET + h * HEAD_SCALE_CHUNK_BYTES),
+                        HEAD_SCALE_CHUNK_BYTES,
+                    );
+                }
+            }
+            std::ptr::copy_nonoverlapping(
+                idx_ptr.add(idx_offset),
+                out_index.as_mut_ptr(),
+                SSD_KV_INDEX_PAGE_BYTES,
+            );
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    ///
+    /// See the macOS implementation: callers must have completed all prior GPU
+    /// writes to `block_id` on every GPU stream and ensure no concurrent GPU
+    /// kernel or host thread mutates `block_id` (or triggers pool reallocation
+    /// or in-place modification of `block_id`) while this call runs.
+    #[cfg(not(target_os = "macos"))]
+    pub unsafe fn read_page_layer_split_4tok(
+        &self,
+        _layer_idx: usize,
+        _block_id: u32,
+        _out_kv: &mut [[u8; crate::ssd_kv_planes::SSD_KV_RECORD_BYTES]; 8],
+        _out_index: &mut [u8; crate::ssd_kv_planes::SSD_KV_INDEX_PAGE_BYTES],
+    ) -> Result<(), String> {
+        Err("read_page_layer_split_4tok requires macOS Metal unified memory".to_string())
+    }
 }
 
 #[cfg(test)]

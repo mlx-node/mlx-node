@@ -1,0 +1,3434 @@
+//! End-to-end bit-exact parity and lifecycle tests for 256K SSD-streamed KV
+//! (`SsdKvPool`) on Metal QSA native Int8 geometry.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+use mlx_core::array::{DType, MxArray};
+use mlx_core::engine::backend::{
+    ChatBackend, DecodeStep, PagedBackend, PagedPrefix, ResetScope, TurnOutput, WholeTurnArgs,
+};
+use mlx_core::engine::cmd::ChatCmd;
+use mlx_core::engine::hybrid_scheduler::{HybridSchedulerBackend, HybridSchedulerState};
+use mlx_core::engine::memory_plan::{ContextBounds, LanePlan, MemoryPlan, PoolPlan};
+use mlx_core::engine::plan::{DecoderPlan, MediaCapabilities, MediaInputs, TurnPlan};
+use mlx_core::engine::types::ChatConfig;
+use mlx_core::models::qwen4_exp::load_plan::{
+    SsdKvPlan, full_attention_layers, ssd_kv_eligible_config,
+};
+use mlx_core::models::qwen4_exp::ssd_kv::{
+    SSD_KV_INDEX_PAGE_BYTES, SSD_KV_INDEX_ROWS_PER_PAGE, SSD_KV_PAGE_TOKENS, SSD_KV_RECORD_BYTES,
+    SsdKvPool, scoped_hydration_barrier_for_test, scoped_swap_free_space_override,
+};
+use mlx_core::models::qwen4_exp::{
+    Inner, SavedHistory, config, decoder, media, memory, paged, prefix_disk, prefix_state, weights,
+};
+use mlx_core::stream::{DeviceType, Stream};
+use mlx_core::tokenizer::{ChatMessage, Qwen3Tokenizer};
+use mlx_core::transformer::KvFormat;
+
+use super::support::TempDir;
+
+const QSA_NUM_ATTENTION_HEADS: usize = 16;
+const QSA_NUM_KV_HEADS: usize = 2;
+const QSA_HEAD_DIM: usize = 256;
+const QSA_INDEXER_HEADS: usize = 4;
+const QSA_INDEXER_DIM: usize = 128;
+const QSA_COMPRESS_RATIO: usize = 4;
+const QSA_INDEXER_BUDGET: usize = 32; // topk = 8
+const QSA_MAX_POSITIONS: usize = 2048;
+const QSA_NUM_LAYERS: usize = 8; // 2 QSA layers (3, 7) + 6 GDN layers
+
+fn metal_ssd_kv_available() -> bool {
+    mlx_core::accelerator::host_has_metal() && !mlx_core::accelerator::cuda_ops_available()
+}
+
+fn gpu_stream() -> Stream {
+    Stream::default(DeviceType::Gpu)
+}
+
+fn deterministic_bf16_payload(name: &str, count: usize, scale: f32) -> Vec<u8> {
+    let seed = name
+        .bytes()
+        .fold(17u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b.into()));
+    let mut out = Vec::with_capacity(count * 2);
+    for i in 0..count as u64 {
+        let x = (i.wrapping_add(seed)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40;
+        let value = if scale == 0.0 {
+            // Centered HF RMSNorm uses (weight + 1.0); small varied offsets keep norms well-conditioned.
+            ((x % 201) as f32 / 1000.0) - 0.1
+        } else {
+            ((x % 2001) as f32 / 1000.0 - 1.0) * scale
+        };
+        out.extend_from_slice(&half::bf16::from_f32(value).to_bits().to_le_bytes());
+    }
+    out
+}
+
+/// Build a synthetic 8-layer Qwen4 BF16/Int8 checkpoint whose QSA + indexer
+/// geometry hits the real Metal tiled `sparse_qsa_prefill` +
+/// `paged_qsa_attention_gated_batch` kernels (2 full-attention QSA layers).
+fn write_metal_qsa_int8_fixture(dir: &Path) -> config::Config {
+    let source = mlx_core_tests::fixture("qwen4-exp").join("bf16/paged");
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(source.join("config.json")).unwrap()).unwrap();
+    let text = &mut raw["text_config"];
+    text["num_hidden_layers"] = QSA_NUM_LAYERS.into();
+    text["num_attention_heads"] = QSA_NUM_ATTENTION_HEADS.into();
+    text["num_key_value_heads"] = QSA_NUM_KV_HEADS.into();
+    text["head_dim"] = QSA_HEAD_DIM.into();
+    text["indexer_n_heads"] = QSA_INDEXER_HEADS.into();
+    text["indexer_head_dim"] = QSA_INDEXER_DIM.into();
+    text["indexer_compress_ratio"] = QSA_COMPRESS_RATIO.into();
+    text["indexer_budget"] = QSA_INDEXER_BUDGET.into();
+    text["max_position_embeddings"] = QSA_MAX_POSITIONS.into();
+    text["rope_parameters"]["partial_rotary_factor"] = 0.25.into();
+    text["rope_parameters"]["mrope_section"] = serde_json::json!([12, 10, 10]);
+    std::fs::write(dir.join("config.json"), serde_json::to_vec(&raw).unwrap()).unwrap();
+
+    let mut c = config::Config::parse(&raw).unwrap();
+    c.kv_format = KvFormat::Int8;
+    c.activation_bf16 = true;
+    assert_eq!(c.rope_dims(), 64);
+    assert_eq!(full_attention_layers(&c), 2);
+    assert!(
+        ssd_kv_eligible_config(&c, false, true, true),
+        "synthetic fixture must satisfy ssd_kv_eligible_config"
+    );
+    assert!(
+        !memory::with_metal_qsa_native_supported(Some(false), || {
+            ssd_kv_eligible_config(&c, false, true, true)
+        }),
+        "ssd_kv_eligible_config must reject hosts without compiled Metal tiled QSA kernels"
+    );
+
+    let (h, hd) = (c.hidden_size, c.head_dim);
+    let (nh, kh) = (c.num_attention_heads, c.num_key_value_heads);
+    let (ih, id) = (c.indexer_n_heads, c.indexer_head_dim);
+
+    let bytes = std::fs::read(source.join("model.safetensors")).unwrap();
+    let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    let header: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&bytes[8..8 + header_len]).unwrap();
+    let data = &bytes[8 + header_len..];
+
+    let widen_spec = |name: &str| -> Option<(Vec<usize>, f32)> {
+        let specs: [(&str, Vec<usize>, f32); 9] = [
+            ("self_attn.q_proj.weight", vec![nh * 2 * hd, h], 0.25),
+            ("self_attn.k_proj.weight", vec![kh * hd, h], 0.25),
+            ("self_attn.v_proj.weight", vec![kh * hd, h], 0.25),
+            ("self_attn.o_proj.weight", vec![h, nh * hd], 0.0625),
+            ("self_attn.q_norm.weight", vec![hd], 0.0),
+            ("self_attn.k_norm.weight", vec![hd], 0.0),
+            (
+                "self_attn.indexer.index_qk_proj.weight",
+                vec![(ih + 1) * id, h],
+                0.5,
+            ),
+            ("self_attn.indexer.q_layernorm.weight", vec![id], 0.0),
+            ("self_attn.indexer.k_layernorm.weight", vec![id], 0.0),
+        ];
+        specs
+            .into_iter()
+            .find(|(suffix, _, _)| name.ends_with(suffix))
+            .map(|(_, shape, scale)| (shape, scale))
+    };
+
+    let mut tensors: Vec<(String, serde_json::Value, Vec<usize>, Vec<u8>)> = Vec::new();
+    for (name, meta) in &header {
+        if name == "__metadata__" || name.starts_with("mtp.") {
+            continue;
+        }
+        let offsets = meta["data_offsets"].as_array().unwrap();
+        let (a, b) = (
+            offsets[0].as_u64().unwrap() as usize,
+            offsets[1].as_u64().unwrap() as usize,
+        );
+        let orig_shape: Vec<usize> = meta["shape"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d.as_u64().unwrap() as usize)
+            .collect();
+        let orig_dtype = meta["dtype"].clone();
+        let orig_bytes = &data[a..b];
+
+        let emit =
+            |out_name: String,
+             out_tensors: &mut Vec<(String, serde_json::Value, Vec<usize>, Vec<u8>)>| {
+                if let Some((shape, scale)) = widen_spec(&out_name) {
+                    let count: usize = shape.iter().product();
+                    let payload = deterministic_bf16_payload(&out_name, count, scale);
+                    out_tensors.push((out_name, "BF16".into(), shape, payload));
+                } else {
+                    out_tensors.push((
+                        out_name,
+                        orig_dtype.clone(),
+                        orig_shape.clone(),
+                        orig_bytes.to_vec(),
+                    ));
+                }
+            };
+
+        emit(name.clone(), &mut tensors);
+
+        // Clone layers 0..4 into layers 4..8 (skipping layer 1's PLE since `ple_layer_ids = [2]`).
+        if let Some(rest) = name.strip_prefix("model.language_model.layers.")
+            && let Some((idx_str, suffix)) = rest.split_once('.')
+            && let Ok(src_layer) = idx_str.parse::<usize>()
+            && src_layer < 4
+            && !suffix.starts_with("ple.")
+        {
+            let cloned_name = format!("model.language_model.layers.{}.{suffix}", src_layer + 4);
+            emit(cloned_name, &mut tensors);
+        }
+    }
+
+    let mut out_header = serde_json::Map::new();
+    let mut offset = 0usize;
+    for (name, dtype, shape, payload) in &tensors {
+        out_header.insert(
+            name.clone(),
+            serde_json::json!({
+                "dtype": dtype,
+                "shape": shape,
+                "data_offsets": [offset, offset + payload.len()],
+            }),
+        );
+        offset += payload.len();
+    }
+    let mut head = serde_json::to_vec(&out_header).unwrap();
+    while !head.len().is_multiple_of(8) {
+        head.push(b' ');
+    }
+    let mut file = (head.len() as u64).to_le_bytes().to_vec();
+    file.extend(head);
+    for (_, _, _, payload) in &tensors {
+        file.extend(payload);
+    }
+    std::fs::write(dir.join("model.safetensors"), file).unwrap();
+    c
+}
+
+fn metal_qsa_int8_fixture() -> (&'static Path, &'static config::Config) {
+    static FIXTURE: OnceLock<(TempDir, config::Config)> = OnceLock::new();
+    let (dir, config) = FIXTURE.get_or_init(|| {
+        let dir = TempDir::new("qwen4-ssd-kv-fixture");
+        let config = write_metal_qsa_int8_fixture(dir.path());
+        (dir, config)
+    });
+    (dir.path(), config)
+}
+
+fn word_tokenizer(vocab_size: usize) -> Arc<Qwen3Tokenizer> {
+    let dir = TempDir::new("qwen4-ssd-kv-tok");
+    let mut vocab = serde_json::Map::new();
+    for id in 0..vocab_size {
+        vocab.insert(format!("t{id}"), serde_json::json!(id));
+    }
+    vocab.insert("<unk>".into(), serde_json::json!(0));
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        r#"{"chat_template":"{% for m in messages %}{{ m.content }}{% endfor %}"}"#,
+    )
+    .unwrap();
+    let tokenizer_path = dir.path().join("tokenizer.json");
+    std::fs::write(
+        &tokenizer_path,
+        serde_json::to_vec(&serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "WhitespaceSplit"},
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": vocab,
+                "unk_token": "<unk>"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    Arc::new(Qwen3Tokenizer::load_from_file_sync(tokenizer_path.to_str().unwrap()).unwrap())
+}
+
+fn new_decoder(dir: &Path, c: &config::Config) -> decoder::Decoder {
+    let store = weights::Store::open_fixture(dir, None).unwrap();
+    decoder::Decoder::new(c.clone(), store).unwrap()
+}
+
+fn new_in_ram_decoder(dir: &Path, c: &config::Config, blocks: u32) -> decoder::Decoder {
+    let mut dec = new_decoder(dir, c);
+    let mut adapter = paged::create_with_blocks(c, blocks, blocks).unwrap();
+    adapter.begin_request(1).unwrap();
+    dec.paged = Some(adapter);
+    dec
+}
+
+fn new_ssd_kv_decoder(
+    dir: &Path,
+    c: &config::Config,
+    hot_slots: u32,
+    max_tokens: u32,
+) -> decoder::Decoder {
+    let mut dec = new_decoder(dir, c);
+    let num_qsa_layers = full_attention_layers(c);
+    dec.ssd_kv = Some(SsdKvPool::new(num_qsa_layers, hot_slots, max_tokens).unwrap());
+    dec
+}
+
+fn build_inner(
+    dir: &Path,
+    c: &config::Config,
+    initial_blocks: u32,
+    max_blocks: u32,
+    physical_window: u32,
+    ssd_kv_plan: Option<SsdKvPlan>,
+    context_window: usize,
+) -> Inner {
+    let store = weights::Store::open_fixture(dir, None).unwrap();
+    let vision = media::Vision::metadata(&serde_json::Value::Null, &store, c).unwrap();
+    let mut dec = decoder::Decoder::new(c.clone(), store).unwrap();
+    dec.context_window = context_window;
+    let adapter = paged::create_with_blocks(c, initial_blocks, max_blocks).unwrap();
+    let bytes_per_block = adapter.bytes_per_block().unwrap();
+    dec.paged = Some(adapter);
+
+    let mut memory_plan = MemoryPlan::with_dynamic(memory::WORKING_BYTES);
+    memory_plan.pool = Some(PoolPlan {
+        max_blocks,
+        runway_blocks: initial_blocks,
+        bytes_per_block,
+        lane: LanePlan {
+            window: ContextBounds {
+                window: c.served_context_tokens().max(physical_window),
+                resident: physical_window,
+            },
+            lane_bytes: memory::row_state_bytes(c),
+            extent_pages: 0,
+            capacity_pages: u64::from(max_blocks),
+            kv_bytes: u64::from(max_blocks) * bytes_per_block,
+            transient_bytes: 0,
+            minimum_bytes: 0,
+        },
+        lanes: 1,
+    });
+
+    Inner {
+        decoder: dec,
+        tokenizer: word_tokenizer(c.vocab_size),
+        defaults: Default::default(),
+        saved_history: SavedHistory::default(),
+        rows: Default::default(),
+        row_access_seq: 0,
+        row_last_used: Default::default(),
+        evicted_barrier_seqs: Vec::new(),
+        in_chat_barrier: false,
+        pending_turn_salt: std::cell::Cell::new(None),
+        active_seq: None,
+        mtp: Default::default(),
+        has_mtp: false,
+        vision,
+        media_prefill: None,
+        media_specs: HashMap::new(),
+        exclusive_draft_armed: false,
+        _pool_guard: None,
+        memory_plan,
+        max_context: None,
+        open_turns: Default::default(),
+        exclusive_turn: false,
+        wired: None,
+        prefix_states: prefix_state::States::new(Vec::new()),
+        prefill_runs: Default::default(),
+        disk: None,
+        telemetry: Arc::new(prefix_disk::Telemetry::default()),
+        draft: None,
+        ssd_kv_plan,
+        ssd_kv_owner: None,
+        paged_restore_pending: false,
+        preserve_warm_paged_on_abort: false,
+        preserve_warm_ssd_on_abort: None,
+        turn_explicit_max_new_tokens: None,
+    }
+}
+
+fn make_ssd_plan(
+    c: &config::Config,
+    virtual_window_tokens: u32,
+    physical_window_tokens: u32,
+    hot_slots_per_layer: u32,
+) -> SsdKvPlan {
+    let num_layers = full_attention_layers(c);
+    let max_logical_blocks = virtual_window_tokens.div_ceil(SSD_KV_PAGE_TOKENS as u32);
+    let num_idx_pages = max_logical_blocks.div_ceil(SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+    let index_bytes =
+        (num_layers as u64) * u64::from(num_idx_pages) * (SSD_KV_INDEX_PAGE_BYTES as u64);
+    let hot_bytes =
+        (num_layers as u64) * u64::from(hot_slots_per_layer) * (SSD_KV_RECORD_BYTES as u64);
+    SsdKvPlan {
+        virtual_window_tokens,
+        physical_window_tokens,
+        num_layers,
+        hot_slots_per_layer,
+        index_bytes,
+        budget_bytes: index_bytes + hot_bytes + (16 << 20),
+    }
+}
+
+/// Varied deterministic token sequence across `[3, vocab_size)` so indexer
+/// queries pick diverse 4-token blocks across the full sequence.
+fn varied_tokens(len: usize, seed: u64, vocab_size: usize) -> Vec<u32> {
+    let usable = (vocab_size - 3) as u64;
+    let mut state = seed ^ 0xA076_1D64_78BD_642F;
+    (0..len)
+        .map(|i| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407 ^ (i as u64));
+            3 + (((state >> 33) ^ (state >> 17)) % usable) as u32
+        })
+        .collect()
+}
+
+fn assert_logits_bit_exact(actual: &MxArray, expected: &MxArray, label: &str) {
+    let adt = actual.dtype().unwrap();
+    let edt = expected.dtype().unwrap();
+    assert_eq!(adt, edt, "{label}: dtype mismatch ({adt:?} vs {edt:?})");
+    assert_eq!(
+        actual.shape().unwrap().as_ref(),
+        expected.shape().unwrap().as_ref(),
+        "{label}: shape mismatch"
+    );
+
+    if adt == DType::BFloat16 {
+        let ab = actual.to_uint16_native().unwrap();
+        let eb = expected.to_uint16_native().unwrap();
+        assert_eq!(ab.len(), eb.len(), "{label}: bf16 length mismatch");
+        if ab != eb {
+            let first = (0..ab.len()).find(|&i| ab[i] != eb[i]).unwrap();
+            let count = (0..ab.len()).filter(|&i| ab[i] != eb[i]).count();
+            let af = half::bf16::from_bits(ab[first]).to_f32();
+            let ef = half::bf16::from_bits(eb[first]).to_f32();
+            panic!(
+                "{label}: {count}/{} BF16 values differ; first at idx {first}: \
+                 actual={:#06x} ({af}) vs expected={:#06x} ({ef})",
+                ab.len(),
+                ab[first],
+                eb[first]
+            );
+        }
+    }
+
+    let af: Vec<u32> = actual
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            assert!(v.is_finite(), "{label}: non-finite actual value {v}");
+            v.to_bits()
+        })
+        .collect();
+    let ef: Vec<u32> = expected
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            assert!(v.is_finite(), "{label}: non-finite expected value {v}");
+            v.to_bits()
+        })
+        .collect();
+    assert_eq!(af.len(), ef.len(), "{label}: f32 length mismatch");
+    if af != ef {
+        let first = (0..af.len()).find(|&i| af[i] != ef[i]).unwrap();
+        let count = (0..af.len()).filter(|&i| af[i] != ef[i]).count();
+        panic!(
+            "{label}: {count}/{} F32 values differ; first at idx {first}: \
+             actual={:#010x} ({}) vs expected={:#010x} ({})",
+            af.len(),
+            af[first],
+            f32::from_bits(af[first]),
+            ef[first],
+            f32::from_bits(ef[first]),
+        );
+    }
+}
+
+fn greedy_token(logits: &MxArray) -> u32 {
+    let last = logits.shape().unwrap().len() as i32 - 1;
+    logits
+        .argmax(last, Some(false))
+        .unwrap()
+        .item_at_uint32(0)
+        .unwrap()
+}
+
+/// Test 1: End-to-end chunked prefill with heavy SSD spill + Case B query-row
+/// sub-tiling + 16 AR decode steps match in-RAM `LayerKVPool` bit-exact.
+#[test]
+fn ssd_kv_decoder_prefill_subtiling_and_ar_decode_match_in_ram_paged_bit_exact() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    assert!(
+        mlx_core::kernels::qwen4::metal::sparse_qsa_prefill_supported(
+            c.num_attention_heads as i32,
+            true,
+        ),
+        "host Metal metallib must export sparse QSA Int8 kernels"
+    );
+
+    // 640 prompt tokens (160 4-token blocks) + 16 AR decode tokens (164 blocks).
+    // With `hot_slots = 36` (= tile_rows * (topk + 1) = 4 * 9, 144 hot tokens),
+    // > 78% of the sequence spills to SSD while keeping every Case B sub-tile
+    // aligned to the Metal kernel's `tile_rows = 4` query tiles.
+    let prompt = varied_tokens(640, 0x1111_2222_3333_4444, c.vocab_size);
+    let decode_tokens = varied_tokens(16, 0x5555_6666_7777_8888, c.vocab_size);
+    // Non-32-aligned and non-4-aligned chunks (span <= 13 blocks <= hot_slots = 36).
+    let chunk_sizes = [50usize, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 40];
+    assert_eq!(chunk_sizes.iter().sum::<usize>(), prompt.len());
+
+    let mut reference = new_in_ram_decoder(dir, c, 24);
+    let mut candidate = new_ssd_kv_decoder(dir, c, 36, 1024);
+
+    let mut pos = 0usize;
+    let mut ref_prefill_logits = None;
+    let mut cand_prefill_logits = None;
+    for (ci, &sz) in chunk_sizes.iter().enumerate() {
+        let slice = &prompt[pos..pos + sz];
+        let is_last = pos + sz == prompt.len();
+        let rl = reference.prefill_chunk(slice, None, is_last).unwrap();
+        let cl = candidate.prefill_chunk(slice, None, is_last).unwrap();
+        if is_last {
+            ref_prefill_logits = Some(rl);
+            cand_prefill_logits = Some(cl);
+        }
+        assert_eq!(
+            candidate.history.len(),
+            reference.history.len(),
+            "history length mismatch after chunk {ci}"
+        );
+        pos += sz;
+    }
+
+    assert_logits_bit_exact(
+        cand_prefill_logits.as_ref().unwrap(),
+        ref_prefill_logits.as_ref().unwrap(),
+        "Test 1 prefill final logits",
+    );
+
+    for (step_idx, &tok) in decode_tokens.iter().enumerate() {
+        let rl = reference.step(tok).unwrap();
+        let cl = candidate.step(tok).unwrap();
+        assert_logits_bit_exact(&cl, &rl, &format!("Test 1 AR decode step {step_idx}"));
+    }
+
+    let stats = candidate.ssd_kv.as_ref().unwrap().stats().clone();
+    eprintln!("[Test 1] SsdKvStats: {stats:?}");
+    assert!(
+        stats.evictions > 0,
+        "expected evictions > 0, got {:?}",
+        stats
+    );
+    assert!(
+        stats.ssd_reads > 0,
+        "expected ssd_reads > 0, got {:?}",
+        stats
+    );
+    assert!(
+        stats.ssd_writes > 0,
+        "expected ssd_writes > 0, got {:?}",
+        stats
+    );
+    assert!(
+        stats.prefill_sub_tiles > 0,
+        "expected Case B query-row sub-tiling (prefill_sub_tiles > 0), got {:?}",
+        stats
+    );
+}
+
+/// Test 2: Speculative `verify_chunk` (8 rows and 6 rows) + non-4-aligned
+/// rollback (`259` and `261`) + subsequent AR `step()` match in-RAM
+/// `LayerKVPool` bit-exact under heavy SSD spill.
+#[test]
+fn ssd_kv_verify_chunk_and_rollback_match_in_ram_paged_bit_exact() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+
+    // 384 prompt tokens (96 4-token blocks) in chunks of 64 with `hot_slots = 36`
+    // (144 hot tokens -> > 62% spilled to SSD before verify1, with tile-aligned sub-tiling).
+    let prompt = varied_tokens(384, 0xAAAA_BBBB_CCCC_DDDD, c.vocab_size);
+    let verify1 = varied_tokens(8, 0x1357_9BDF_2468_ACE0, c.vocab_size);
+    let verify2 = varied_tokens(6, 0x2468_ACE0_1357_9BDF, c.vocab_size);
+    let ar_tokens = varied_tokens(6, 0x9999_8888_7777_6666, c.vocab_size);
+
+    let mut reference = new_in_ram_decoder(dir, c, 16);
+    let mut candidate = new_ssd_kv_decoder(dir, c, 36, 1024);
+
+    for chunk in prompt.chunks(64) {
+        reference.prefill_chunk(chunk, None, false).unwrap();
+        candidate.prefill_chunk(chunk, None, false).unwrap();
+    }
+
+    // Round 1: verify 8 tokens at position 384.
+    let (ref_v1_logits, ref_v1_states) = reference.verify_chunk(&verify1).unwrap();
+    let (cand_v1_logits, cand_v1_states) = candidate.verify_chunk(&verify1).unwrap();
+    assert_eq!(ref_v1_states.len(), 8);
+    assert_eq!(cand_v1_states.len(), 8);
+    for row in 0..8i64 {
+        let r_row = ref_v1_logits.slice_axis(0, row, row + 1).unwrap();
+        let c_row = cand_v1_logits.slice_axis(0, row, row + 1).unwrap();
+        assert_logits_bit_exact(&c_row, &r_row, &format!("Test 2 verify1 row {row}"));
+    }
+
+    // Roll back to keep = 3 (len = 387, non-4-aligned frontier!).
+    let keep1 = 3usize;
+    reference
+        .paged
+        .as_mut()
+        .unwrap()
+        .rollback_last_tokens((verify1.len() - keep1) as u32)
+        .unwrap();
+    reference.restore_state(ref_v1_states[keep1 - 1].clone());
+
+    candidate
+        .ssd_kv
+        .as_mut()
+        .unwrap()
+        .rollback_to_len(prompt.len() + keep1)
+        .unwrap();
+    candidate.restore_state(cand_v1_states[keep1 - 1].clone());
+    assert_eq!(reference.history.len(), 387);
+    assert_eq!(candidate.history.len(), 387);
+    assert_eq!(
+        candidate.ssd_kv.as_ref().unwrap().request_tokens().len(),
+        387
+    );
+
+    // Round 2: verify 6 tokens starting at non-4-aligned frontier 387.
+    let (ref_v2_logits, ref_v2_states) = reference.verify_chunk(&verify2).unwrap();
+    let (cand_v2_logits, cand_v2_states) = candidate.verify_chunk(&verify2).unwrap();
+    assert_eq!(ref_v2_states.len(), 6);
+    assert_eq!(cand_v2_states.len(), 6);
+    for row in 0..6i64 {
+        let r_row = ref_v2_logits.slice_axis(0, row, row + 1).unwrap();
+        let c_row = cand_v2_logits.slice_axis(0, row, row + 1).unwrap();
+        assert_logits_bit_exact(&c_row, &r_row, &format!("Test 2 verify2 row {row}"));
+    }
+
+    // Roll back to keep = 2 (len = 389, non-4-aligned frontier!).
+    let keep2 = 2usize;
+    reference
+        .paged
+        .as_mut()
+        .unwrap()
+        .rollback_last_tokens((verify2.len() - keep2) as u32)
+        .unwrap();
+    reference.restore_state(ref_v2_states[keep2 - 1].clone());
+
+    candidate
+        .ssd_kv
+        .as_mut()
+        .unwrap()
+        .rollback_to_len(387 + keep2)
+        .unwrap();
+    candidate.restore_state(cand_v2_states[keep2 - 1].clone());
+    assert_eq!(reference.history.len(), 389);
+    assert_eq!(candidate.history.len(), 389);
+    assert_eq!(
+        candidate.ssd_kv.as_ref().unwrap().request_tokens().len(),
+        389
+    );
+
+    // Follow with 6 AR decode steps and verify bit-exact parity on every step.
+    for (step_idx, &tok) in ar_tokens.iter().enumerate() {
+        let rl = reference.step(tok).unwrap();
+        let cl = candidate.step(tok).unwrap();
+        assert_logits_bit_exact(
+            &cl,
+            &rl,
+            &format!("Test 2 post-rollback AR step {step_idx}"),
+        );
+    }
+
+    let stats = candidate.ssd_kv.as_ref().unwrap().stats().clone();
+    eprintln!("[Test 2] SsdKvStats: {stats:?}");
+    assert!(
+        stats.evictions > 0,
+        "expected evictions > 0 in verify+rollback test, got {:?}",
+        stats
+    );
+    assert!(
+        stats.ssd_reads > 0,
+        "expected ssd_reads > 0 in verify+rollback test, got {:?}",
+        stats
+    );
+}
+
+/// Drive one `PagedBackend` turn (prime -> prefill -> 4 decode steps -> finalize -> save)
+/// and return `(cached_len, prefill_logits, generated_tokens, decode_logits)`.
+fn run_paged_turn(
+    inner: &mut Inner,
+    prompt: &[u32],
+    decode_steps: usize,
+    salt: u64,
+) -> (usize, MxArray, Vec<u32>, Vec<MxArray>) {
+    let prefix = inner
+        .prime_prefix_state(prompt, true, 32, &[], salt)
+        .unwrap();
+    let cached = prefix.effective_cached_prefix_len();
+    assert_eq!(prefix.suffix_len(), prompt.len() - cached);
+    let prefill_logits = inner
+        .paged_prefill(&prompt[cached..], &prefix, gpu_stream())
+        .unwrap();
+
+    let mut generated = Vec::with_capacity(decode_steps);
+    let mut step_logits = Vec::with_capacity(decode_steps);
+    let mut next_tok = greedy_token(&prefill_logits);
+    {
+        let mut stepper = inner.begin_paged_decode().unwrap();
+        for _ in 0..decode_steps {
+            let tok_arr = MxArray::from_int32(&[next_tok as i32], &[1]).unwrap();
+            let (logits, _) = stepper.forward_with_token(&tok_arr, next_tok).unwrap();
+            generated.push(next_tok);
+            next_tok = greedy_token(&logits);
+            step_logits.push(logits);
+        }
+        stepper.end_decode().unwrap();
+    }
+    inner.finalize_paged_turn(true, salt);
+    inner
+        .save_paged_history(prompt, &generated, false, true)
+        .unwrap();
+    (cached, prefill_logits, generated, step_logits)
+}
+
+/// Test 3: Live `LayerKVPool -> SsdKvPool` migration (zero re-prefill, zero
+/// double allocation), multi-turn continuation already in `SsdKvPool`,
+/// over-limit rejection without corruption, and clean `reset_caches` restore.
+#[test]
+fn ssd_kv_live_migration_multiturn_continuation_and_restore_parity() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let salt = 42u64;
+
+    // Small physical pool: 6 blocks = 192 physical tokens, physical_window = 185.
+    // `hot_slots_per_layer = 36` (= tile_rows * (topk + 1) = 4 * 9, 144 hot tokens)
+    // keeps Case B sub-tiling tile-aligned for bit-exact parity while spilling
+    // heavily to SSD on Turn 2 (240 tokens) and Turn 3 (380 tokens).
+    let ssd_plan = make_ssd_plan(c, 1024, 185, 36);
+    let mut cand = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
+    cand.in_chat_barrier = true;
+    cand.activate_paged_seq(1).unwrap();
+
+    // Large in-RAM reference (16 blocks = 512 tokens, no SSD KV).
+    let mut reference = build_inner(dir, c, 16, 16, 512, None, 1024);
+    reference.in_chat_barrier = true;
+    reference.activate_paged_seq(1).unwrap();
+
+    // --- Turn 1: 96 tokens (fits in LayerKVPool!) + 4 decode tokens -> history = 100 ---
+    let turn1_prompt = varied_tokens(96, 0x1010_2020_3030_4040, c.vocab_size);
+    let (ref_c1, ref_p1, ref_g1, ref_d1) = run_paged_turn(&mut reference, &turn1_prompt, 4, salt);
+    let (cand_c1, cand_p1, cand_g1, cand_d1) = run_paged_turn(&mut cand, &turn1_prompt, 4, salt);
+    assert_eq!(cand_c1, 0);
+    assert_eq!(ref_c1, 0);
+    assert!(
+        cand.decoder.paged.is_some() && cand.decoder.ssd_kv.is_none(),
+        "Turn 1 (96 <= 185) must remain on in-RAM LayerKVPool"
+    );
+    assert_eq!(cand.decoder.history.len(), 100);
+    assert_eq!(cand_g1, ref_g1);
+    assert_logits_bit_exact(&cand_p1, &ref_p1, "Test 3 Turn 1 prefill logits");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_d1[i],
+            &ref_d1[i],
+            &format!("Test 3 Turn 1 decode {i}"),
+        );
+    }
+
+    // --- Turn 2: warm continuation extending to 240 tokens (> physical_window = 185!) ---
+    // Must migrate live 100-token prefix from LayerKVPool -> SsdKvPool with ZERO re-prefill.
+    let mut turn2_prompt = turn1_prompt.clone();
+    turn2_prompt.extend_from_slice(&cand_g1);
+    assert_eq!(turn2_prompt.len(), 100);
+    turn2_prompt.extend(varied_tokens(140, 0x2020_3030_4040_5050, c.vocab_size));
+    assert_eq!(turn2_prompt.len(), 240);
+
+    let (ref_c2, ref_p2, ref_g2, ref_d2) = run_paged_turn(&mut reference, &turn2_prompt, 4, salt);
+    let (cand_c2, cand_p2, cand_g2, cand_d2) = run_paged_turn(&mut cand, &turn2_prompt, 4, salt);
+    assert_eq!(
+        cand_c2, 100,
+        "Turn 2 must migrate live 100-token prefix with zero re-prefill"
+    );
+    assert_eq!(ref_c2, 100);
+    assert!(
+        cand.decoder.paged.is_none() && cand.decoder.ssd_kv.is_some(),
+        "Turn 2 must drop LayerKVPool and activate SsdKvPool (zero double allocation)"
+    );
+    assert_eq!(cand.decoder.history.len(), 244);
+    assert_eq!(cand_g2, ref_g2);
+    assert_logits_bit_exact(&cand_p2, &ref_p2, "Test 3 Turn 2 prefill logits");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_d2[i],
+            &ref_d2[i],
+            &format!("Test 3 Turn 2 decode {i}"),
+        );
+    }
+
+    // --- Turn 3: warm continuation ALREADY in SsdKvPool extending 244 -> 380 tokens ---
+    let mut turn3_prompt = turn2_prompt.clone();
+    turn3_prompt.extend_from_slice(&cand_g2);
+    assert_eq!(turn3_prompt.len(), 244);
+    turn3_prompt.extend(varied_tokens(136, 0x3030_4040_5050_6060, c.vocab_size));
+    assert_eq!(turn3_prompt.len(), 380);
+
+    let (ref_c3, ref_p3, ref_g3, ref_d3) = run_paged_turn(&mut reference, &turn3_prompt, 4, salt);
+    let (cand_c3, cand_p3, cand_g3, cand_d3) = run_paged_turn(&mut cand, &turn3_prompt, 4, salt);
+    assert_eq!(
+        cand_c3, 244,
+        "Turn 3 must resume warm 244-token SSD KV prefix"
+    );
+    assert_eq!(ref_c3, 244);
+    assert!(cand.decoder.paged.is_none() && cand.decoder.ssd_kv.is_some());
+    assert_eq!(cand.decoder.history.len(), 384);
+    assert_eq!(cand_g3, ref_g3);
+    assert_logits_bit_exact(&cand_p3, &ref_p3, "Test 3 Turn 3 prefill logits");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_d3[i],
+            &ref_d3[i],
+            &format!("Test 3 Turn 3 decode {i}"),
+        );
+    }
+
+    let stats = cand.decoder.ssd_kv.as_ref().unwrap().stats().clone();
+    eprintln!("[Test 3] SsdKvStats after Turn 3: {stats:?}");
+    assert!(
+        stats.evictions > 0,
+        "expected evictions > 0, got {:?}",
+        stats
+    );
+    assert!(
+        stats.ssd_reads > 0,
+        "expected ssd_reads > 0, got {:?}",
+        stats
+    );
+
+    // Verify `prefill_rows_at` caps window size to `hot_slots * 4 - (history % 4)`
+    // so multi-window `paged_prefill` suffixes exceeding `hot_slots` blocks never
+    // fail `prepare_write_blocks`.
+    assert_eq!(cand.decoder.prefill_rows_at(384), 144);
+    assert_eq!(cand.decoder.prefill_rows_at(385), 143);
+    assert_eq!(cand.decoder.prefill_rows_at(387), 141);
+    let mut turn3b_prompt = turn3_prompt.clone();
+    turn3b_prompt.extend_from_slice(&cand_g3);
+    assert_eq!(turn3b_prompt.len(), 384);
+    turn3b_prompt.extend(varied_tokens(200, 0x6060_7070_8080_9090, c.vocab_size));
+    assert_eq!(turn3b_prompt.len(), 584);
+    let (cand_c3b, cand_p3b, _, _) = run_paged_turn(&mut cand, &turn3b_prompt, 0, salt);
+    assert_eq!(cand_c3b, 384);
+    assert_eq!(cand.decoder.history.len(), 584);
+    assert!(
+        cand_p3b
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap()
+            .iter()
+            .all(|v| v.is_finite()),
+        "multi-window SSD KV suffix (> hot_slots * 4) must produce finite logits"
+    );
+
+    // --- Step 4: Over-limit rejection (> virtual_window_tokens = 1024) without corruption ---
+    let over_limit = varied_tokens(1025, 0x7777_8888_9999_AAAA, c.vocab_size);
+    let err = cand
+        .prime_prefix_state(&over_limit, true, 32, &[], salt)
+        .err()
+        .expect("1025 tokens must exceed virtual_window_tokens = 1024");
+    assert!(
+        err.reason.contains("context_length_exceeded"),
+        "expected context_length_exceeded error, got: {}",
+        err.reason
+    );
+    assert!(
+        cand.decoder.ssd_kv.is_some(),
+        "over-limit rejection must not drop or corrupt active SsdKvPool"
+    );
+    assert_eq!(
+        cand.decoder.history.len(),
+        584,
+        "over-limit rejection must preserve decoder history"
+    );
+    assert_eq!(
+        cand.decoder.ssd_kv.as_ref().unwrap().request_tokens().len(),
+        584,
+        "over-limit rejection must preserve SsdKvPool recorded tokens"
+    );
+
+    // --- Step 5: Clean reset_caches restore back to LayerKVPool + fresh short turn ---
+    cand.reset_caches(ResetScope::Command).unwrap();
+    assert!(
+        cand.decoder.paged.is_some() && cand.decoder.ssd_kv.is_none(),
+        "reset_caches(Command) must drop SsdKvPool and restore LayerKVPool"
+    );
+    assert_eq!(cand.ssd_kv_owner, None);
+
+    cand.activate_paged_seq(2).unwrap();
+    let short_prompt = varied_tokens(64, 0x4444_5555_6666_7777, c.vocab_size);
+    let (cand_cs, cand_ps, cand_gs, cand_ds) = run_paged_turn(&mut cand, &short_prompt, 4, salt);
+    assert_eq!(cand_cs, 0);
+    assert!(
+        cand.decoder.paged.is_some() && cand.decoder.ssd_kv.is_none(),
+        "fresh short turn after reset must run on restored LayerKVPool"
+    );
+
+    reference.reset_caches(ResetScope::Command).unwrap();
+    reference.activate_paged_seq(2).unwrap();
+    let (_, ref_ps, ref_gs, ref_ds) = run_paged_turn(&mut reference, &short_prompt, 4, salt);
+    assert_eq!(cand_gs, ref_gs);
+    assert_logits_bit_exact(&cand_ps, &ref_ps, "Test 3 post-reset short turn prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_ds[i],
+            &ref_ds[i],
+            &format!("Test 3 post-reset short turn decode {i}"),
+        );
+    }
+}
+
+fn make_chat_cmd(owner: &str, text: String, max_new_tokens: Option<i32>) -> ChatCmd {
+    let message: ChatMessage =
+        serde_json::from_value(serde_json::json!({"role": "user", "content": text})).unwrap();
+    let (reply, _rx) = tokio::sync::oneshot::channel();
+    ChatCmd::SessionStart {
+        messages: vec![message],
+        config: ChatConfig {
+            cache_owner_id: Some(owner.to_string()),
+            max_new_tokens,
+            temperature: Some(0.0),
+            ..Default::default()
+        },
+        reply,
+        cancelled: Arc::new(AtomicBool::new(false)),
+    }
+}
+
+/// Test 4: `Inner::turn_requires_exclusive_ssd_kv` and `HybridSchedulerState`
+/// routing with `ssd_kv_plan = Some(...)`.
+#[test]
+fn ssd_kv_hybrid_scheduler_routes_long_prompt_exclusively() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+
+    // Physical window = 32,768 tokens (1024 max blocks, only 16 blocks allocated initially),
+    // virtual window = 262,144 tokens (256K).
+    let physical_window = 32_768u32;
+    let virtual_window = 262_144u32;
+    let ssd_plan = make_ssd_plan(c, virtual_window, physical_window, 24);
+    let inner = build_inner(
+        dir,
+        c,
+        16,
+        1024,
+        physical_window,
+        Some(ssd_plan),
+        virtual_window as usize,
+    );
+
+    assert!(inner.supports_exclusive_ssd_kv());
+    assert!(!inner.has_active_ssd_kv());
+
+    // 1. Short prompt (<= physical - 8192) with max_new_tokens: None -> false.
+    assert!(
+        !inner.turn_requires_exclusive_ssd_kv(1, 1024, None),
+        "short prompt with default max_new_tokens must stay on scheduled multi-lane path"
+    );
+    assert!(
+        !inner.turn_requires_exclusive_ssd_kv(1, physical_window - 8_192, None),
+        "prompt at exact physical - 8192 boundary must stay on scheduled path"
+    );
+    assert!(
+        !inner.turn_requires_exclusive_ssd_kv(1, 1024, Some(4_096)),
+        "short prompt + small max_new_tokens within physical window must stay scheduled"
+    );
+
+    // 2. Short prompt with explicit large max_new_tokens crossing physical -> true.
+    assert!(
+        inner.turn_requires_exclusive_ssd_kv(1, 1024, Some(32_000)),
+        "short prompt + explicit max_new_tokens crossing physical must route exclusively"
+    );
+
+    // 3. Long prompt (> physical - 8192) -> true.
+    assert!(
+        inner.turn_requires_exclusive_ssd_kv(1, physical_window - 8_192 + 1, None),
+        "prompt past physical - 8192 headroom must route exclusively"
+    );
+    assert!(
+        inner.turn_requires_exclusive_ssd_kv(1, 40_000, None),
+        "prompt exceeding physical window must route exclusively"
+    );
+
+    // Verify HybridSchedulerState routing directly.
+    let mut state = HybridSchedulerState::new(inner).unwrap();
+    let short_text = "t3 t4 t5 t6 t7 t8".to_string();
+    let short_cmd_check = make_chat_cmd("owner-a", short_text.clone(), None);
+    assert!(
+        !state.chat_requires_barrier_for_test(&short_cmd_check),
+        "short prompt without active SSD KV must not require barrier"
+    );
+    let short_cmd_schedule = make_chat_cmd("owner-a", short_text.clone(), None);
+    assert!(
+        state.park_prepared_in_held_for_test(short_cmd_schedule),
+        "short prompt with max_new_tokens=None must be prepared on scheduled multi-lane path"
+    );
+
+    // Explicit large max_new_tokens crossing physical_window triggers FallbackExclusive.
+    let large_gen_cmd = make_chat_cmd("owner-b", short_text.clone(), Some(40_000));
+    assert!(
+        !state.park_prepared_in_held_for_test(large_gen_cmd),
+        "prompt with explicit max_new_tokens crossing physical must fall back to exclusive lane"
+    );
+
+    // 4. While decoder.ssd_kv.is_some(): has_active_ssd_kv() == true and chat_requires_barrier == true.
+    let num_qsa_layers = full_attention_layers(c);
+    state.inner.decoder.paged = None;
+    state.inner.decoder.ssd_kv = Some(SsdKvPool::new(num_qsa_layers, 16, 1024).unwrap());
+    assert!(state.inner.has_active_ssd_kv());
+    assert!(
+        state.inner.turn_requires_exclusive_ssd_kv(1, 16, None),
+        "any prompt while SsdKvPool is active must route exclusively"
+    );
+    let barrier_cmd = make_chat_cmd("owner-c", short_text, None);
+    assert!(
+        state.chat_requires_barrier_for_test(&barrier_cmd),
+        "chat_requires_barrier must return true while decoder.ssd_kv is active"
+    );
+}
+
+/// Regression Test 5 (Codex Finding #1): A second owner arriving and aborting
+/// before acquiring `SsdKvPool` (e.g. over-context rejection ->
+/// `abort_paged_turn`) must NEVER tear down the current owner's warm
+/// `SsdKvPool` or parked recurrent state. When owner A returns, it resumes
+/// warm at its exact frontier with zero re-prefill and bit-exact logits.
+#[test]
+fn ssd_kv_failed_second_owner_abort_preserves_first_owner_warm_pool() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let salt_a = 101u64;
+    let salt_b = 202u64;
+
+    let ssd_plan = make_ssd_plan(c, 1024, 185, 36);
+    let mut cand = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
+    cand.in_chat_barrier = true;
+
+    let mut reference = build_inner(dir, c, 16, 16, 512, None, 1024);
+    reference.in_chat_barrier = true;
+
+    // Owner A (seq 1) runs a spilled turn (240 tokens > physical 185) + 4 decode steps.
+    cand.activate_paged_seq(1).unwrap();
+    reference.activate_paged_seq(1).unwrap();
+    let a_turn1 = varied_tokens(240, 0x1357_2468_ABCD_EF01, c.vocab_size);
+    let (ref_c1, ref_p1, ref_g1, ref_d1) = run_paged_turn(&mut reference, &a_turn1, 4, salt_a);
+    let (cand_c1, cand_p1, cand_g1, cand_d1) = run_paged_turn(&mut cand, &a_turn1, 4, salt_a);
+    assert_eq!(cand_c1, 0);
+    assert_eq!(ref_c1, 0);
+    assert!(cand.decoder.ssd_kv.is_some() && cand.decoder.paged.is_none());
+    assert_eq!(cand.ssd_kv_owner, Some((1, salt_a)));
+    let a_frontier = a_turn1.len() + cand_g1.len();
+    assert_eq!(cand.decoder.history.len(), a_frontier);
+    assert_eq!(cand_g1, ref_g1);
+    assert_logits_bit_exact(&cand_p1, &ref_p1, "Test 5 owner A turn 1 prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_d1[i],
+            &ref_d1[i],
+            &format!("Test 5 owner A turn 1 decode {i}"),
+        );
+    }
+
+    // Owner B (seq 2) arrives (parking owner A in `cand.rows[1]`), fails
+    // `prime_prefix_state` with an over-context prompt, and calls `abort_paged_turn`.
+    cand.activate_paged_seq(2).unwrap();
+    assert_eq!(cand.active_seq, Some(2));
+    assert!(cand.rows.contains_key(&1));
+    let over_limit = varied_tokens(1025, 0xBEEF_CAFE_1234_5678, c.vocab_size);
+    let err = cand
+        .prime_prefix_state(&over_limit, true, 32, &[], salt_b)
+        .err()
+        .expect("1025-token prompt must exceed virtual_window_tokens = 1024");
+    assert!(
+        err.reason.contains("context_length_exceeded"),
+        "expected context_length_exceeded, got: {}",
+        err.reason
+    );
+    cand.abort_paged_turn();
+
+    // Owner A's warm `SsdKvPool`, ownership tuple, and parked recurrent row must survive intact.
+    assert!(
+        cand.decoder.ssd_kv.is_some() && cand.decoder.paged.is_none(),
+        "non-owner abort must preserve owner A's active SsdKvPool"
+    );
+    assert_eq!(
+        cand.ssd_kv_owner,
+        Some((1, salt_a)),
+        "non-owner abort must preserve ssd_kv_owner"
+    );
+    assert!(
+        cand.rows.contains_key(&1),
+        "non-owner abort must preserve owner A's parked recurrent state"
+    );
+    assert_eq!(
+        cand.active_seq, None,
+        "non-owner abort must clear the aborted non-owner's active_seq"
+    );
+
+    // Owner A returns with a continuation prompt: warm hit at `a_frontier`, zero re-prefill, bit-exact!
+    cand.activate_paged_seq(1).unwrap();
+    let mut a_turn2 = a_turn1.clone();
+    a_turn2.extend_from_slice(&cand_g1);
+    assert_eq!(a_turn2.len(), a_frontier);
+    a_turn2.extend(varied_tokens(80, 0xCAFE_BABE_9876_5432, c.vocab_size));
+
+    let (ref_c2, ref_p2, ref_g2, ref_d2) = run_paged_turn(&mut reference, &a_turn2, 4, salt_a);
+    let (cand_c2, cand_p2, cand_g2, cand_d2) = run_paged_turn(&mut cand, &a_turn2, 4, salt_a);
+    assert_eq!(
+        cand_c2, a_frontier,
+        "owner A must resume warm at exact frontier with zero re-prefill"
+    );
+    assert_eq!(ref_c2, a_frontier);
+    assert_eq!(cand_g2, ref_g2);
+    assert_logits_bit_exact(&cand_p2, &ref_p2, "Test 5 owner A turn 2 prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_d2[i],
+            &ref_d2[i],
+            &format!("Test 5 owner A turn 2 decode {i}"),
+        );
+    }
+}
+
+/// Regression Test 6 (Codex Finding #4): If a `LayerKVPool` restore after
+/// `SsdKvPool` teardown fails (`paged_restore_pending == true`, both pools
+/// `None`), turns MUST refuse to fall through to flat KV, `execution_plan`
+/// stays paged, and once pool restoration succeeds (`reset_caches` or
+/// `prime_prefix_state`), normal paged turns resume bit-exact.
+#[test]
+fn ssd_kv_failed_restore_blocks_flat_kv_fallback_and_recovers_on_retry() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let salt = 77u64;
+
+    let ssd_plan = make_ssd_plan(c, 1024, 185, 36);
+    let mut cand = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
+    cand.in_chat_barrier = true;
+
+    let mut reference = build_inner(dir, c, 16, 16, 512, None, 1024);
+    reference.in_chat_barrier = true;
+
+    // Simulate a failed paged-pool restore after SSD KV teardown.
+    let saved_pool = cand.memory_plan.pool.take();
+    assert!(saved_pool.is_some());
+    cand.decoder.paged = None;
+    cand.decoder.ssd_kv = None;
+    cand.paged_restore_pending = true;
+
+    assert!(
+        cand.has_kv_pool(),
+        "has_kv_pool must stay true while paged_restore_pending"
+    );
+    assert!(
+        cand.execution_plan().paged_attention.is_some(),
+        "execution_plan must not silently fall back to flat KV while paged_restore_pending"
+    );
+    assert!(
+        cand.has_active_ssd_kv(),
+        "scheduler must route through exclusive barrier while paged_restore_pending"
+    );
+    assert!(
+        cand.turn_requires_exclusive_ssd_kv(1, 32, None),
+        "turn_requires_exclusive_ssd_kv must force exclusive recovery while paged_restore_pending"
+    );
+
+    let short_prompt = varied_tokens(64, 0x1234_ABCD_5678_EF01, c.vocab_size);
+    cand.activate_paged_seq(1).unwrap();
+    let err = cand
+        .prime_prefix_state(&short_prompt, true, 32, &[], salt)
+        .err()
+        .expect("prime_prefix_state must fail instead of falling through to flat KV");
+    assert!(
+        err.reason.contains("failed to restore paged pool"),
+        "expected paged restore error, got: {}",
+        err.reason
+    );
+    assert!(cand.paged_restore_pending);
+    assert!(cand.decoder.paged.is_none());
+
+    let reset_err = cand
+        .reset_caches(ResetScope::Command)
+        .expect_err("reset_caches must report restore failure while pool plan is missing");
+    assert!(
+        reset_err.reason.contains("failed to restore paged pool"),
+        "expected paged restore error on reset_caches, got: {}",
+        reset_err.reason
+    );
+    assert!(cand.paged_restore_pending);
+
+    // Restore `memory_plan.pool`: `reset_caches(ResetScope::Command)` recovers `LayerKVPool`.
+    cand.memory_plan.pool = saved_pool;
+    cand.reset_caches(ResetScope::Command).unwrap();
+    assert!(!cand.paged_restore_pending);
+    assert!(cand.decoder.paged.is_some());
+    assert!(cand.decoder.ssd_kv.is_none());
+    assert!(!cand.has_active_ssd_kv());
+
+    // Also verify automatic recovery directly on `prime_prefix_state` retry,
+    // followed by a full bit-exact short turn on the restored `LayerKVPool`.
+    cand.decoder.paged = None;
+    cand.paged_restore_pending = true;
+    cand.activate_paged_seq(2).unwrap();
+    let (cand_c, cand_p, cand_g, cand_d) = run_paged_turn(&mut cand, &short_prompt, 4, salt);
+    assert_eq!(cand_c, 0);
+    assert!(!cand.paged_restore_pending);
+    assert!(cand.decoder.paged.is_some());
+    assert!(cand.decoder.ssd_kv.is_none());
+
+    reference.activate_paged_seq(2).unwrap();
+    let (_, ref_p, ref_g, ref_d) = run_paged_turn(&mut reference, &short_prompt, 4, salt);
+    assert_eq!(cand_g, ref_g);
+    assert_logits_bit_exact(&cand_p, &ref_p, "Test 6 post-recovery short turn prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_d[i],
+            &ref_d[i],
+            &format!("Test 6 post-recovery short turn decode {i}"),
+        );
+    }
+}
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let prev = std::env::var_os(key);
+        // SAFETY: `ssd_kv_tests` runs with `--test-threads=1` and restores on Drop.
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        // SAFETY: `ssd_kv_tests` runs with `--test-threads=1`.
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+/// Regression Test 7 (Codex Round 2 Finding #2): Swap-file/worker preflight AND
+/// pre-drop live-ceiling checks MUST fail BEFORE releasing live requests,
+/// resetting `prefix_states`, evicting parked peers, or dropping `LayerKVPool`.
+/// Peer A's live block table, parked recurrent row, published prefix state, and
+/// warm continuation must survive intact and match reference logits bit-exact.
+#[test]
+fn ssd_kv_preflight_failure_preserves_live_paged_peer_state() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let salt_a = 301u64;
+    let salt_b = 302u64;
+
+    let ssd_plan = make_ssd_plan(c, 1024, 185, 36);
+    let mut cand = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
+    cand.in_chat_barrier = true;
+    cand.prefix_states.open = vec![1, 2];
+    let own_pool_bytes = cand
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .pool_allocated_bytes()
+        .unwrap();
+    cand._pool_guard = Some(mlx_core::cache_limit::coordinator().register_pool(own_pool_bytes));
+
+    let mut reference = build_inner(dir, c, 16, 16, 512, None, 1024);
+    reference.in_chat_barrier = true;
+    reference.prefix_states.open = vec![1, 2];
+
+    // Peer A (seq 1) runs a short turn on LayerKVPool with an assistant-open
+    // marker at offset 70 so a prefix_state is published at row 64.
+    cand.activate_paged_seq(1).unwrap();
+    reference.activate_paged_seq(1).unwrap();
+    let mut peer_a_turn1 = varied_tokens(96, 0x3131_4242_5353_6464, c.vocab_size);
+    peer_a_turn1[70] = 1;
+    peer_a_turn1[71] = 2;
+
+    let (_, ref_p1, ref_g1, ref_d1) = run_paged_turn(&mut reference, &peer_a_turn1, 4, salt_a);
+    let (cand_c1, cand_p1, cand_g1, cand_d1) = run_paged_turn(&mut cand, &peer_a_turn1, 4, salt_a);
+    assert_eq!(cand_c1, 0);
+    assert_eq!(cand_g1, ref_g1);
+    assert_logits_bit_exact(&cand_p1, &ref_p1, "Test 7 Peer A Turn 1 prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_d1[i],
+            &ref_d1[i],
+            &format!("Test 7 Peer A Turn 1 decode {i}"),
+        );
+    }
+    assert!(cand.decoder.paged.is_some() && cand.decoder.ssd_kv.is_none());
+    assert!(
+        cand.decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .block_table_for(1)
+            .is_some(),
+        "Peer A must hold a live block table in LayerKVPool"
+    );
+    let prefix_entries_before = cand.prefix_states.store.bytes().entries;
+    assert!(
+        prefix_entries_before > 0,
+        "Peer A Turn 1 must publish at least one prefix_state entry"
+    );
+
+    let peer_b_long = varied_tokens(240, 0x7171_8282_9393_A4A4, c.vocab_size);
+
+    // (a) Unwritable `MLX_QWEN4_SSD_KV_DIR` (regular file blocks `create_dir_all` even as root).
+    let temp = TempDir::new("qwen4-ssd-kv-preflight-unwritable");
+    let blocker_file = temp.path().join("not-a-directory");
+    std::fs::write(&blocker_file, b"blocker").unwrap();
+    {
+        let _env = EnvVarGuard::set("MLX_QWEN4_SSD_KV_DIR", &blocker_file);
+        cand.activate_paged_seq(2).unwrap();
+        assert!(cand.rows.contains_key(&1), "Peer A must be parked in rows");
+        let err = cand
+            .prime_prefix_state(&peer_b_long, true, 32, &[], salt_b)
+            .err()
+            .expect("unwritable swap directory must fail SSD KV preflight");
+        assert!(
+            err.reason.contains("SwapFile::create"),
+            "expected SwapFile::create error, got: {}",
+            err.reason
+        );
+        cand.abort_paged_turn();
+    }
+
+    assert!(
+        cand.decoder.paged.is_some()
+            && cand.decoder.ssd_kv.is_none()
+            && !cand.paged_restore_pending,
+        "(a) preflight failure must leave LayerKVPool installed"
+    );
+    assert!(
+        cand.decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .block_table_for(1)
+            .is_some(),
+        "(a) preflight failure must preserve Peer A's live block table"
+    );
+    assert!(
+        cand.rows.contains_key(&1),
+        "(a) preflight failure must preserve Peer A's parked recurrent row"
+    );
+    assert_eq!(
+        cand.prefix_states.store.bytes().entries,
+        prefix_entries_before,
+        "(a) preflight failure must not reset prefix_states"
+    );
+
+    // (b) Sibling memory pressure pushing projected post-swap bytes over `ceiling_bytes()`.
+    let live = memory::live_memory().expect("Metal live_memory must be readable");
+    let expected_ssd_bytes = ssd_plan.index_bytes.saturating_add(
+        (ssd_plan.num_layers as u64)
+            .saturating_mul(u64::from(ssd_plan.hot_slots_per_layer))
+            .saturating_mul(SSD_KV_RECORD_BYTES as u64),
+    );
+    // `ceiling_bytes() == hard_budget_bytes - 768 MiB` (256 MiB pipeline + 512 MiB runtime).
+    let reserves = 768u64 << 20;
+    let target_ceiling = live
+        .active_bytes
+        .saturating_add(expected_ssd_bytes)
+        .saturating_add(128 << 20);
+    cand.memory_plan.hard_budget_bytes = target_ceiling.saturating_add(reserves);
+    assert_eq!(cand.memory_plan.ceiling_bytes(), target_ceiling);
+
+    {
+        let _sibling = mlx_core::cache_limit::coordinator().register_pool(256 << 20);
+        cand.activate_paged_seq(2).unwrap();
+        let err = cand
+            .prime_prefix_state(&peer_b_long, true, 32, &[], salt_b)
+            .err()
+            .expect("sibling pool pressure must decline SSD KV activation before drop");
+        assert!(
+            err.reason.contains("exceeds memory ceiling"),
+            "expected ceiling refusal error, got: {}",
+            err.reason
+        );
+        cand.abort_paged_turn();
+    }
+
+    assert!(
+        cand.decoder.paged.is_some()
+            && cand.decoder.ssd_kv.is_none()
+            && !cand.paged_restore_pending,
+        "(b) headroom refusal must leave LayerKVPool installed"
+    );
+    assert!(
+        cand.decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .block_table_for(1)
+            .is_some(),
+        "(b) headroom refusal must preserve Peer A's live block table"
+    );
+    assert!(
+        cand.rows.contains_key(&1),
+        "(b) headroom refusal must preserve Peer A's parked recurrent row"
+    );
+    assert_eq!(
+        cand.prefix_states.store.bytes().entries,
+        prefix_entries_before,
+        "(b) headroom refusal must not reset prefix_states"
+    );
+
+    // Peer A resumes warm on LayerKVPool with zero re-prefill and bit-exact logits.
+    cand.activate_paged_seq(1).unwrap();
+    let mut peer_a_turn2 = peer_a_turn1.clone();
+    peer_a_turn2.extend_from_slice(&cand_g1);
+    let peer_a_frontier = peer_a_turn2.len();
+    assert_eq!(peer_a_frontier, 100);
+    peer_a_turn2.extend(varied_tokens(40, 0xA1A1_B2B2_C3C3_D4D4, c.vocab_size));
+
+    let (ref_c2, ref_p2, ref_g2, ref_d2) = run_paged_turn(&mut reference, &peer_a_turn2, 4, salt_a);
+    let (cand_c2, cand_p2, cand_g2, cand_d2) = run_paged_turn(&mut cand, &peer_a_turn2, 4, salt_a);
+    assert_eq!(
+        cand_c2, peer_a_frontier,
+        "Peer A must still hit warm live prefix after both rejected Peer B activations"
+    );
+    assert_eq!(ref_c2, peer_a_frontier);
+    assert_eq!(cand_g2, ref_g2);
+    assert!(cand.decoder.paged.is_some() && cand.decoder.ssd_kv.is_none());
+    assert_logits_bit_exact(&cand_p2, &ref_p2, "Test 7 Peer A Turn 2 prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_d2[i],
+            &ref_d2[i],
+            &format!("Test 7 Peer A Turn 2 decode {i}"),
+        );
+    }
+}
+
+/// Regression Test 8 (Codex Round 2 Finding #3): A late async write-behind
+/// failure after turn finalization must NEVER strand a dead `SsdKvPool` under
+/// the old owner:
+/// - Owner B handoff tears down the broken pool, creates a fresh healthy
+///   `SsdKvPool`, takes ownership, and completes bit-exact.
+/// - Direct Owner A warm reuse (`activate_ssd_kv(..., true)`) rejects and tears
+///   down the dead pool cleanly so subsequent turns recover.
+/// - Owner A's `prime_prefix_state` warm continuation rejects warm reuse of the
+///   broken pool, rebuilds a fresh healthy `SsdKvPool`, and completes bit-exact.
+/// - Broken-pool handoff when disk is also unwritable still tears down the dead
+///   pool and restores `LayerKVPool` instead of stranding the broken pool.
+#[test]
+fn ssd_kv_late_write_error_recovers_on_handoff_without_stranding_pool() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let salt_a = 401u64;
+    let salt_b = 402u64;
+
+    let ssd_plan = make_ssd_plan(c, 1024, 185, 36);
+    let mut cand = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
+    cand.in_chat_barrier = true;
+
+    let mut reference = build_inner(dir, c, 16, 16, 512, None, 1024);
+    reference.in_chat_barrier = true;
+
+    // 1. Owner A runs a spilled turn (activates SsdKvPool and keeps it warm).
+    cand.activate_paged_seq(1).unwrap();
+    reference.activate_paged_seq(1).unwrap();
+    let prompt_a = varied_tokens(240, 0x1122_3344_5566_7788, c.vocab_size);
+    let (_, ref_pa, ref_ga, ref_da) = run_paged_turn(&mut reference, &prompt_a, 4, salt_a);
+    let (cand_ca, cand_pa, cand_ga, cand_da) = run_paged_turn(&mut cand, &prompt_a, 4, salt_a);
+    assert_eq!(cand_ca, 0);
+    assert_eq!(cand_ga, ref_ga);
+    assert_logits_bit_exact(&cand_pa, &ref_pa, "Test 8 Owner A turn 1 prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_da[i],
+            &ref_da[i],
+            &format!("Test 8 Owner A turn 1 decode {i}"),
+        );
+    }
+    assert!(cand.decoder.ssd_kv.is_some() && cand.decoder.paged.is_none());
+    assert_eq!(cand.ssd_kv_owner, Some((1, salt_a)));
+
+    // Inject late async write-behind failure after Owner A finalized cleanly.
+    cand.decoder
+        .ssd_kv
+        .as_ref()
+        .unwrap()
+        .inject_writer_error_for_test("injected ENOSPC");
+    assert!(
+        cand.decoder
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .check_writer_health()
+            .is_err()
+    );
+
+    // 2. Owner B handoff: `ssd_kv.reset()` hits the sticky error, tears down
+    // the dead pool, creates a brand-new healthy `SsdKvPool`, and completes bit-exact.
+    cand.activate_paged_seq(2).unwrap();
+    reference.activate_paged_seq(2).unwrap();
+    let prompt_b = varied_tokens(240, 0x8877_6655_4433_2211, c.vocab_size);
+    let (_, ref_pb, ref_gb, ref_db) = run_paged_turn(&mut reference, &prompt_b, 4, salt_b);
+    let (cand_cb, cand_pb, cand_gb, cand_db) = run_paged_turn(&mut cand, &prompt_b, 4, salt_b);
+    assert_eq!(cand_cb, 0);
+    assert!(cand.decoder.ssd_kv.is_some() && cand.decoder.paged.is_none());
+    assert!(
+        cand.decoder
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .check_writer_health()
+            .is_ok(),
+        "handoff must replace dead pool with a fresh healthy SsdKvPool"
+    );
+    assert_eq!(cand.ssd_kv_owner, Some((2, salt_b)));
+    assert!(
+        !cand.rows.contains_key(&1),
+        "handoff recovery must release old owner A's stale parked recurrent state"
+    );
+    assert_eq!(cand_gb, ref_gb);
+    assert_logits_bit_exact(&cand_pb, &ref_pb, "Test 8 Owner B handoff prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_db[i],
+            &ref_db[i],
+            &format!("Test 8 Owner B handoff decode {i}"),
+        );
+    }
+
+    // 3. Direct Owner B warm reuse (`activate_ssd_kv(..., true)`) after a late
+    // write error must fail AND tear down the broken pool (never strand it).
+    cand.decoder
+        .ssd_kv
+        .as_ref()
+        .unwrap()
+        .inject_writer_error_for_test("injected ENOSPC warm-reuse");
+    let warm_err = cand
+        .activate_ssd_kv(2, salt_b, true)
+        .expect_err("warm reuse on unhealthy writer must fail");
+    assert!(
+        warm_err.reason.contains("injected ENOSPC warm-reuse"),
+        "expected injected writer error, got: {}",
+        warm_err.reason
+    );
+    assert!(
+        cand.decoder.ssd_kv.is_none()
+            && cand.ssd_kv_owner.is_none()
+            && cand.decoder.paged.is_some()
+            && !cand.paged_restore_pending,
+        "failed warm reuse must tear down the dead pool and restore LayerKVPool"
+    );
+
+    // 4. Subsequent retry succeeds, then another late write error before Owner B's
+    // `prime_prefix_state` warm continuation rejects warm reuse (`cached == 0`),
+    // rebuilds a fresh healthy `SsdKvPool`, and matches reference bit-exact.
+    let (cand_cb2, cand_pb2, cand_gb2, _) = run_paged_turn(&mut cand, &prompt_b, 4, salt_b);
+    assert_eq!(cand_cb2, 0);
+    assert_eq!(cand_gb2, ref_gb);
+    assert_logits_bit_exact(&cand_pb2, &ref_pb, "Test 8 Owner B retry prefill");
+    assert!(cand.decoder.ssd_kv.is_some());
+
+    cand.decoder
+        .ssd_kv
+        .as_ref()
+        .unwrap()
+        .inject_writer_error_for_test("injected ENOSPC continuation");
+    let mut prompt_b_cont = prompt_b.clone();
+    prompt_b_cont.extend_from_slice(&cand_gb2);
+    prompt_b_cont.extend(varied_tokens(56, 0xCAFE_0123_4567_89AB, c.vocab_size));
+
+    // Compare against a fresh cold prefill on `reference` (since `cand` rejects
+    // warm reuse and cold-prefills `prompt_b_cont`, avoiding the 4 prior AR
+    // decode GEMV rows that a warm `reference` would retain).
+    reference.activate_paged_seq(4).unwrap();
+    let (ref_cbc, ref_pbc, ref_gbc, ref_dbc) =
+        run_paged_turn(&mut reference, &prompt_b_cont, 4, salt_b);
+    assert_eq!(ref_cbc, 0);
+    let (cand_cbc, cand_pbc, cand_gbc, cand_dbc) =
+        run_paged_turn(&mut cand, &prompt_b_cont, 4, salt_b);
+    assert_eq!(
+        cand_cbc, 0,
+        "warm continuation on an unhealthy writer must reject warm reuse and rebuild cold"
+    );
+    assert!(cand.decoder.ssd_kv.is_some());
+    assert!(
+        cand.decoder
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .check_writer_health()
+            .is_ok()
+    );
+    assert_eq!(cand_gbc, ref_gbc);
+    assert_logits_bit_exact(
+        &cand_pbc,
+        &ref_pbc,
+        "Test 8 Owner B post-error cold recovery prefill",
+    );
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_dbc[i],
+            &ref_dbc[i],
+            &format!("Test 8 Owner B post-error cold recovery decode {i}"),
+        );
+    }
+
+    // 5. `finalize_paged_turn` with `reuse = true` must also catch an
+    // already-failed writer and immediately tear down the dead pool instead of
+    // keeping it warm.
+    cand.decoder
+        .ssd_kv
+        .as_ref()
+        .unwrap()
+        .inject_writer_error_for_test("injected ENOSPC finalize");
+    cand.finalize_paged_turn(true, salt_b);
+    assert!(
+        cand.decoder.ssd_kv.is_none()
+            && cand.ssd_kv_owner.is_none()
+            && cand.decoder.paged.is_some()
+            && !cand.paged_restore_pending,
+        "finalize_paged_turn must tear down an unhealthy SsdKvPool and restore LayerKVPool"
+    );
+
+    // 6. Broken-pool handoff when swap dir is ALSO unwritable must still drop
+    // the dead pool (never strand it under the old owner) and restore LayerKVPool.
+    cand.activate_paged_seq(2).unwrap();
+    let _ = run_paged_turn(&mut cand, &prompt_b, 2, salt_b);
+    assert!(cand.decoder.ssd_kv.is_some());
+    cand.decoder
+        .ssd_kv
+        .as_ref()
+        .unwrap()
+        .inject_writer_error_for_test("injected ENOSPC unwritable");
+    let temp = TempDir::new("qwen4-ssd-kv-broken-unwritable");
+    let blocker_file = temp.path().join("not-a-directory");
+    std::fs::write(&blocker_file, b"blocker").unwrap();
+    {
+        let _env = EnvVarGuard::set("MLX_QWEN4_SSD_KV_DIR", &blocker_file);
+        cand.activate_paged_seq(3).unwrap();
+        let err = cand
+            .prime_prefix_state(&prompt_a, true, 32, &[], salt_a)
+            .err()
+            .expect("recreating SsdKvPool in unwritable dir must fail");
+        assert!(
+            err.reason.contains("SwapFile::create"),
+            "expected SwapFile::create error, got: {}",
+            err.reason
+        );
+    }
+    assert!(
+        cand.decoder.ssd_kv.is_none() && cand.ssd_kv_owner.is_none(),
+        "dead SsdKvPool must never remain stranded after failed recovery"
+    );
+    assert!(
+        cand.decoder.paged.is_some() && !cand.paged_restore_pending,
+        "LayerKVPool must be restored cleanly when fresh SsdKvPool preflight fails"
+    );
+}
+
+/// Regression Test 9 (Codex Round 2 Finding #4): `restore_paged_pool_locked`
+/// must enforce live headroom against `memory_plan.ceiling_bytes()` before
+/// recreating `LayerKVPool`, keep `paged_restore_pending == true` (blocking
+/// flat-KV fallback) while sibling pressure persists, and restore cleanly to
+/// bit-exact paged execution once the sibling pool releases.
+#[test]
+fn ssd_kv_paged_restore_respects_live_ceiling_and_recovers_after_sibling_release() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let salt = 501u64;
+
+    let ssd_plan = make_ssd_plan(c, 1024, 185, 36);
+    let mut cand = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
+    cand.in_chat_barrier = true;
+    let initial_pool_bytes = cand
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .pool_allocated_bytes()
+        .unwrap();
+    cand._pool_guard = Some(mlx_core::cache_limit::coordinator().register_pool(initial_pool_bytes));
+
+    let mut reference = build_inner(dir, c, 16, 16, 512, None, 1024);
+    reference.in_chat_barrier = true;
+
+    // Activate SsdKvPool on a long turn (240 tokens > physical 185).
+    cand.activate_paged_seq(1).unwrap();
+    let long_prompt = varied_tokens(240, 0x5151_6262_7373_8484, c.vocab_size);
+    let _ = run_paged_turn(&mut cand, &long_prompt, 4, salt);
+    assert!(cand.decoder.ssd_kv.is_some() && cand.decoder.paged.is_none());
+
+    // Set a finite `hard_budget_bytes` so `ceiling_bytes()` leaves enough room
+    // for `active_bytes + runway_bytes`, then register a sibling pool guard
+    // leaving strictly less headroom than `runway_blocks * bytes_per_block + RESTORE_STAGING_BYTES`.
+    let pool_plan = cand.memory_plan.pool.unwrap();
+    let runway_bytes = u64::from(pool_plan.runway_blocks)
+        .saturating_mul(pool_plan.bytes_per_block)
+        .saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES);
+    let live = memory::live_memory().expect("Metal live_memory must be readable");
+    let reserves = 768u64 << 20;
+    let target_ceiling = live
+        .active_bytes
+        .saturating_add(runway_bytes)
+        .saturating_add(128 << 20);
+    cand.memory_plan.hard_budget_bytes = target_ceiling.saturating_add(reserves);
+    assert_eq!(cand.memory_plan.ceiling_bytes(), target_ceiling);
+
+    let sibling_guard = mlx_core::cache_limit::coordinator().register_pool(256 << 20);
+
+    let restore_err = cand
+        .deactivate_ssd_kv_and_restore_paged()
+        .expect_err("restore_paged_pool_locked must decline when sibling pool exceeds ceiling");
+    assert!(
+        restore_err
+            .reason
+            .contains("Qwen4 paged KV pool restore declined"),
+        "expected paged restore ceiling error, got: {}",
+        restore_err.reason
+    );
+    assert!(cand.decoder.ssd_kv.is_none());
+    assert!(cand.decoder.paged.is_none());
+    assert!(cand.paged_restore_pending);
+    assert_eq!(cand.ssd_kv_owner, None);
+    assert!(
+        cand.has_kv_pool() && cand.execution_plan().paged_attention.is_some(),
+        "flat-KV fallback must stay blocked while paged_restore_pending"
+    );
+
+    // Subsequent turn while sibling guard is still held must refuse flat-KV fallback.
+    let short_prompt = varied_tokens(64, 0x9191_A2A2_B3B3_C4C4, c.vocab_size);
+    cand.activate_paged_seq(2).unwrap();
+    let turn_err = cand
+        .prime_prefix_state(&short_prompt, true, 32, &[], salt)
+        .err()
+        .expect("subsequent turn must refuse while sibling pressure blocks paged restore");
+    assert!(
+        turn_err.reason.contains("failed to restore paged pool"),
+        "expected paged restore refusal on turn, got: {}",
+        turn_err.reason
+    );
+    assert!(cand.paged_restore_pending && cand.decoder.paged.is_none());
+
+    // Release sibling pressure -> `reset_caches(Command)` restores LayerKVPool
+    // cleanly and the next short turn matches reference logits bit-exact!
+    drop(sibling_guard);
+    cand.reset_caches(ResetScope::Command).unwrap();
+    assert!(!cand.paged_restore_pending);
+    assert!(cand.decoder.paged.is_some());
+    assert!(cand.decoder.ssd_kv.is_none());
+
+    cand.activate_paged_seq(2).unwrap();
+    reference.activate_paged_seq(2).unwrap();
+    let (cand_c, cand_p, cand_g, cand_d) = run_paged_turn(&mut cand, &short_prompt, 4, salt);
+    let (_, ref_p, ref_g, ref_d) = run_paged_turn(&mut reference, &short_prompt, 4, salt);
+    assert_eq!(cand_c, 0);
+    assert_eq!(cand_g, ref_g);
+    assert_logits_bit_exact(&cand_p, &ref_p, "Test 9 post-recovery short turn prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_d[i],
+            &ref_d[i],
+            &format!("Test 9 post-recovery short turn decode {i}"),
+        );
+    }
+}
+
+/// Regression Test 10 (Codex Round 3 Finding #1): `SwapFile::create` MUST check
+/// free disk space on the swap volume before `activate_ssd_kv` drops
+/// `LayerKVPool`, resets `prefix_states`, or evicts parked peers. When the swap
+/// directory is writable (file open succeeds) but lacks enough free space for
+/// the swap file, both cold Peer B activation and live Peer A migration fail
+/// cleanly, leaving Peer A's live warm continuation bit-exact.
+#[test]
+fn ssd_kv_disk_space_preflight_failure_preserves_live_peer() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let salt_a = 601u64;
+    let salt_b = 602u64;
+
+    let ssd_plan = make_ssd_plan(c, 1024, 185, 36);
+    let mut cand = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
+    cand.in_chat_barrier = true;
+    cand.prefix_states.open = vec![1, 2];
+
+    let mut reference = build_inner(dir, c, 16, 16, 512, None, 1024);
+    reference.in_chat_barrier = true;
+    reference.prefix_states.open = vec![1, 2];
+
+    // Warm up Peer A (seq 1) in `LayerKVPool` with a published prefix state.
+    cand.activate_paged_seq(1).unwrap();
+    reference.activate_paged_seq(1).unwrap();
+    let mut peer_a_turn1 = varied_tokens(96, 0x6161_7272_8383_9494, c.vocab_size);
+    peer_a_turn1[70] = 1;
+    peer_a_turn1[71] = 2;
+
+    let (_, ref_p1, ref_g1, ref_d1) = run_paged_turn(&mut reference, &peer_a_turn1, 4, salt_a);
+    let (cand_c1, cand_p1, cand_g1, cand_d1) = run_paged_turn(&mut cand, &peer_a_turn1, 4, salt_a);
+    assert_eq!(cand_c1, 0);
+    assert_eq!(cand_g1, ref_g1);
+    assert_logits_bit_exact(&cand_p1, &ref_p1, "Test 10 Peer A Turn 1 prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_d1[i],
+            &ref_d1[i],
+            &format!("Test 10 Peer A Turn 1 decode {i}"),
+        );
+    }
+    assert!(cand.decoder.paged.is_some() && cand.decoder.ssd_kv.is_none());
+    let prefix_entries_before = cand.prefix_states.store.bytes().entries;
+    assert!(prefix_entries_before > 0);
+
+    // Park Peer A by activating Peer B, then hold a 1024-byte free-space
+    // override on the real writable temp directory so `OpenOptions::create_new`
+    // succeeds and the `fstatvfs` preflight rejects activation before teardown.
+    cand.activate_paged_seq(2).unwrap();
+    assert!(cand.rows.contains_key(&1), "Peer A must be parked in rows");
+    {
+        let _space = scoped_swap_free_space_override(Some(1024));
+        let err = cand
+            .activate_ssd_kv(2, salt_b, false)
+            .expect_err("Peer B cold activate_ssd_kv must fail when swap volume lacks free space");
+        assert!(
+            err.reason.contains("insufficient free disk space"),
+            "expected insufficient free disk space error, got: {}",
+            err.reason
+        );
+        assert!(
+            cand.decoder.paged.is_some()
+                && cand.decoder.ssd_kv.is_none()
+                && !cand.paged_restore_pending
+        );
+        assert!(cand.rows.contains_key(&1));
+        assert!(
+            cand.decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_table_for(1)
+                .is_some(),
+            "Peer A live block table must survive failed Peer B disk-space preflight"
+        );
+        assert_eq!(
+            cand.prefix_states.store.bytes().entries,
+            prefix_entries_before,
+            "prefix_states must survive failed disk-space preflight"
+        );
+
+        // Also verify the live-migration staging path (`preserve_live_prefix = true`)
+        // fails cleanly on free-space preflight without disturbing Peer A.
+        cand.activate_paged_seq(1).unwrap();
+        let mig_err = cand
+            .activate_ssd_kv(1, salt_a, true)
+            .expect_err("Peer A live migration must fail when swap volume lacks free space");
+        assert!(
+            mig_err.reason.contains("insufficient free disk space"),
+            "expected insufficient free disk space error on migration, got: {}",
+            mig_err.reason
+        );
+    }
+
+    assert!(
+        cand.decoder.paged.is_some()
+            && cand.decoder.ssd_kv.is_none()
+            && !cand.paged_restore_pending
+    );
+    assert!(
+        cand.decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .block_table_for(1)
+            .is_some()
+    );
+    assert_eq!(
+        cand.prefix_states.store.bytes().entries,
+        prefix_entries_before
+    );
+
+    // Peer A resumes warm on `LayerKVPool` with zero re-prefill and bit-exact logits.
+    let mut peer_a_turn2 = peer_a_turn1.clone();
+    peer_a_turn2.extend_from_slice(&cand_g1);
+    let peer_a_frontier = peer_a_turn2.len();
+    assert_eq!(peer_a_frontier, 100);
+    peer_a_turn2.extend(varied_tokens(40, 0xB1B1_C2C2_D3D3_E4E4, c.vocab_size));
+
+    let (ref_c2, ref_p2, ref_g2, ref_d2) = run_paged_turn(&mut reference, &peer_a_turn2, 4, salt_a);
+    let (cand_c2, cand_p2, cand_g2, cand_d2) = run_paged_turn(&mut cand, &peer_a_turn2, 4, salt_a);
+    assert_eq!(
+        cand_c2, peer_a_frontier,
+        "Peer A must still hit warm live prefix after disk-space preflight rejection"
+    );
+    assert_eq!(ref_c2, peer_a_frontier);
+    assert_eq!(cand_g2, ref_g2);
+    assert!(cand.decoder.paged.is_some() && cand.decoder.ssd_kv.is_none());
+    assert_logits_bit_exact(&cand_p2, &ref_p2, "Test 10 Peer A Turn 2 prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_d2[i],
+            &ref_d2[i],
+            &format!("Test 10 Peer A Turn 2 decode {i}"),
+        );
+    }
+}
+
+/// Regression Test 11 (Codex Round 3 Finding #4): Cancellation before migration
+/// staging, mid-staging inside `SsdKvStaging::extract_from_paged_cancellable`,
+/// and right after acquiring `pool_growth_lock()` MUST abort `activate_ssd_kv`
+/// cleanly BEFORE releasing live requests, resetting `prefix_states`, evicting
+/// parked Peer A, or dropping `LayerKVPool`. Both Owner B and parked Peer A
+/// must subsequently resume warm in `LayerKVPool` and match reference bit-exact.
+#[test]
+fn ssd_kv_migration_cancellation_preserves_owner_and_peer_state() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let salt_a = 701u64;
+    let salt_b = 702u64;
+
+    // 10 physical 32-token blocks (320 tokens) lets Peer A and Owner B both
+    // retain live block tables + run warm continuations simultaneously.
+    let ssd_plan = make_ssd_plan(c, 1024, 185, 36);
+    let mut cand = build_inner(dir, c, 10, 10, 185, Some(ssd_plan), 1024);
+    cand.in_chat_barrier = true;
+    cand.prefix_states.open = vec![1, 2];
+
+    let mut reference = build_inner(dir, c, 16, 16, 512, None, 1024);
+    reference.in_chat_barrier = true;
+    reference.prefix_states.open = vec![1, 2];
+
+    // 1. Warm up Peer A (seq 1): 64 prompt + 4 decode = 68 tokens (3 pages).
+    cand.activate_paged_seq(1).unwrap();
+    reference.activate_paged_seq(1).unwrap();
+    let mut peer_a_turn1 = varied_tokens(64, 0x1A1A_2B2B_3C3C_4D4D, c.vocab_size);
+    peer_a_turn1[38] = 1;
+    peer_a_turn1[39] = 2;
+
+    let (_, ref_pa1, ref_ga1, ref_da1) = run_paged_turn(&mut reference, &peer_a_turn1, 4, salt_a);
+    let (cand_ca1, cand_pa1, cand_ga1, cand_da1) =
+        run_paged_turn(&mut cand, &peer_a_turn1, 4, salt_a);
+    assert_eq!(cand_ca1, 0);
+    assert_eq!(cand_ga1, ref_ga1);
+    assert_logits_bit_exact(&cand_pa1, &ref_pa1, "Test 11 Peer A Turn 1 prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_da1[i],
+            &ref_da1[i],
+            &format!("Test 11 Peer A Turn 1 decode {i}"),
+        );
+    }
+
+    // 2. Warm up Owner B (seq 2): 64 prompt + 4 decode = 68 tokens (3 pages),
+    // parking Peer A in `cand.rows[&1]`.
+    cand.activate_paged_seq(2).unwrap();
+    reference.activate_paged_seq(2).unwrap();
+    let owner_b_turn1 = varied_tokens(64, 0x5E5E_6F6F_7070_8181, c.vocab_size);
+
+    let (_, ref_pb1, ref_gb1, ref_db1) = run_paged_turn(&mut reference, &owner_b_turn1, 4, salt_b);
+    let (cand_cb1, cand_pb1, cand_gb1, cand_db1) =
+        run_paged_turn(&mut cand, &owner_b_turn1, 4, salt_b);
+    assert_eq!(cand_cb1, 0);
+    assert_eq!(cand_gb1, ref_gb1);
+    assert_logits_bit_exact(&cand_pb1, &ref_pb1, "Test 11 Owner B Turn 1 prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_db1[i],
+            &ref_db1[i],
+            &format!("Test 11 Owner B Turn 1 decode {i}"),
+        );
+    }
+    assert!(cand.decoder.paged.is_some() && cand.decoder.ssd_kv.is_none());
+    assert!(cand.rows.contains_key(&1), "Peer A must remain parked");
+    let prefix_entries_before = cand.prefix_states.store.bytes().entries;
+    assert!(prefix_entries_before > 0);
+
+    let assert_state_intact = |inner: &Inner, label: &str| {
+        assert!(
+            inner.decoder.paged.is_some()
+                && inner.decoder.ssd_kv.is_none()
+                && !inner.paged_restore_pending,
+            "{label}: LayerKVPool must remain installed and SsdKvPool inactive"
+        );
+        let adapter = inner.decoder.paged.as_ref().unwrap();
+        assert!(
+            adapter.block_table_for(1).is_some(),
+            "{label}: Peer A live block table must remain intact"
+        );
+        assert!(
+            adapter.block_table_for(2).is_some(),
+            "{label}: Owner B live block table must remain intact"
+        );
+        assert!(
+            inner.rows.contains_key(&1),
+            "{label}: Peer A parked recurrent row must remain intact"
+        );
+        assert_eq!(
+            inner.decoder.history.len(),
+            68,
+            "{label}: Owner B history must remain intact"
+        );
+        assert_eq!(
+            inner.prefix_states.store.bytes().entries,
+            prefix_entries_before,
+            "{label}: prefix_states must not be reset"
+        );
+    };
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    cand.decoder.cancelled = Some(Arc::clone(&cancel_flag));
+
+    // (a) Pre-cancelled before entering `activate_ssd_kv`.
+    cancel_flag.store(true, Ordering::Relaxed);
+    let err_pre = cand
+        .activate_ssd_kv(2, salt_b, true)
+        .expect_err("pre-cancelled activate_ssd_kv must return cancellation error");
+    assert!(
+        err_pre.reason.contains("cancelled"),
+        "expected cancellation error, got: {}",
+        err_pre.reason
+    );
+    assert_state_intact(&cand, "(a) pre-cancelled");
+
+    // (b) Cancelled mid-staging inside `extract_from_paged_cancellable`:
+    // check #1 = activate_ssd_kv entry, #2 = pre-SwapFile, #3 = layer 0 start
+    // (trips flag -> layer 0 stages -> #4 at layer 1 start returns Err!).
+    cancel_flag.store(false, Ordering::Relaxed);
+    {
+        let _trip = decoder::trip_cancel_after_checks(3);
+        let err_mid = cand
+            .activate_ssd_kv(2, salt_b, true)
+            .expect_err("mid-staging cancellation must abort activate_ssd_kv");
+        assert!(
+            err_mid.reason.contains("cancelled"),
+            "expected mid-staging cancellation error, got: {}",
+            err_mid.reason
+        );
+        assert!(
+            cancel_flag.load(Ordering::Relaxed),
+            "mid-staging trip_cancel_after_checks(3) must have tripped cancel_flag"
+        );
+    }
+    assert_state_intact(&cand, "(b) mid-staging");
+
+    // (c) Cancelled after staging finishes and right after acquiring
+    // `pool_growth_lock()` (before dropping `LayerKVPool` or evicting Peer A):
+    // checks #1..#4 pass (#4 at layer 1 start trips flag -> staging + worker
+    // preflight finish -> #5 under `pool_growth_lock()` returns Err!).
+    cancel_flag.store(false, Ordering::Relaxed);
+    {
+        let _trip = decoder::trip_cancel_after_checks(4);
+        let err_lock = cand
+            .activate_ssd_kv(2, salt_b, true)
+            .expect_err("under-lock cancellation must abort before peer eviction");
+        assert!(
+            err_lock.reason.contains("cancelled"),
+            "expected under-lock cancellation error, got: {}",
+            err_lock.reason
+        );
+        assert!(
+            cancel_flag.load(Ordering::Relaxed),
+            "under-lock trip_cancel_after_checks(4) must have tripped cancel_flag"
+        );
+    }
+    assert_state_intact(&cand, "(c) under pool_growth_lock");
+
+    // Clear cancellation: BOTH Owner B and parked Peer A must resume warm on
+    // `LayerKVPool` (`cached == 68`) and match reference logits bit-exact!
+    cancel_flag.store(false, Ordering::Relaxed);
+    cand.decoder.cancelled = None;
+
+    let mut owner_b_turn2 = owner_b_turn1.clone();
+    owner_b_turn2.extend_from_slice(&cand_gb1);
+    assert_eq!(owner_b_turn2.len(), 68);
+    owner_b_turn2.extend(varied_tokens(28, 0x9292_A3A3_B4B4_C5C5, c.vocab_size));
+
+    let (ref_cb2, ref_pb2, ref_gb2, ref_db2) =
+        run_paged_turn(&mut reference, &owner_b_turn2, 4, salt_b);
+    let (cand_cb2, cand_pb2, cand_gb2, cand_db2) =
+        run_paged_turn(&mut cand, &owner_b_turn2, 4, salt_b);
+    assert_eq!(
+        cand_cb2, 68,
+        "Owner B must resume warm at 68 tokens after cancelled migrations"
+    );
+    assert_eq!(ref_cb2, 68);
+    assert_eq!(cand_gb2, ref_gb2);
+    assert!(cand.decoder.paged.is_some() && cand.decoder.ssd_kv.is_none());
+    assert_logits_bit_exact(&cand_pb2, &ref_pb2, "Test 11 Owner B Turn 2 prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_db2[i],
+            &ref_db2[i],
+            &format!("Test 11 Owner B Turn 2 decode {i}"),
+        );
+    }
+
+    cand.activate_paged_seq(1).unwrap();
+    reference.activate_paged_seq(1).unwrap();
+    let mut peer_a_turn2 = peer_a_turn1.clone();
+    peer_a_turn2.extend_from_slice(&cand_ga1);
+    assert_eq!(peer_a_turn2.len(), 68);
+    peer_a_turn2.extend(varied_tokens(28, 0xD6D6_E7E7_F8F8_0909, c.vocab_size));
+
+    let (ref_ca2, ref_pa2, ref_ga2, ref_da2) =
+        run_paged_turn(&mut reference, &peer_a_turn2, 4, salt_a);
+    let (cand_ca2, cand_pa2, cand_ga2, cand_da2) =
+        run_paged_turn(&mut cand, &peer_a_turn2, 4, salt_a);
+    assert_eq!(
+        cand_ca2, 68,
+        "Peer A must resume warm at 68 tokens after Owner B cancelled migrations"
+    );
+    assert_eq!(ref_ca2, 68);
+    assert_eq!(cand_ga2, ref_ga2);
+    assert!(cand.decoder.paged.is_some() && cand.decoder.ssd_kv.is_none());
+    assert_logits_bit_exact(&cand_pa2, &ref_pa2, "Test 11 Peer A Turn 2 prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_da2[i],
+            &ref_da2[i],
+            &format!("Test 11 Peer A Turn 2 decode {i}"),
+        );
+    }
+}
+
+/// Regression Test 12 (Codex Round 3 Finding #5): `deactivate_ssd_kv_and_restore_paged`
+/// MUST shut down and join `WriteBehind` + `ReadPool` threads OUTSIDE
+/// `pool_growth_lock()`, so a stalled or slow swap `pwrite` never blocks
+/// concurrent sibling models' pool load/grow/restore operations.
+#[test]
+fn ssd_kv_teardown_joins_writer_outside_pool_growth_lock() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let salt = 801u64;
+
+    let ssd_plan = make_ssd_plan(c, 1024, 185, 36);
+    let mut cand = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
+    cand.in_chat_barrier = true;
+    cand.activate_paged_seq(1).unwrap();
+
+    // Activate `SsdKvPool` on a real spilled turn so `WriteBehind` is active.
+    let long_prompt = varied_tokens(240, 0x8080_9191_A2A2_B3B3, c.vocab_size);
+    let _ = run_paged_turn(&mut cand, &long_prompt, 4, salt);
+    assert!(cand.decoder.ssd_kv.is_some() && cand.decoder.paged.is_none());
+
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    cand.decoder
+        .ssd_kv
+        .as_ref()
+        .unwrap()
+        .set_writer_shutdown_barrier_for_test(Arc::clone(&entered), Arc::clone(&release));
+
+    struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let (mu, cv) = &*self.0;
+            let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+            *go = true;
+            cv.notify_all();
+        }
+    }
+
+    let (teardown_res, lock_was_free) = std::thread::scope(|scope| {
+        let entered_obs = Arc::clone(&entered);
+        let release_obs = Arc::clone(&release);
+        // Run the observer on a scoped thread (`Inner` holds non-`Send` test
+        // hooks in `DraftSlot`) while the main thread runs
+        // `deactivate_ssd_kv_and_restore_paged()`. `ReleaseOnDrop` ensures the
+        // writer is always released even if an assertion panics.
+        let observer = scope.spawn(move || {
+            let _release_guard = ReleaseOnDrop(release_obs);
+            let (mu, cv) = &*entered_obs;
+            let mut reached = mu.lock().unwrap();
+            while !*reached {
+                let (guard, timeout) = cv
+                    .wait_timeout(reached, std::time::Duration::from_secs(10))
+                    .unwrap();
+                assert!(
+                    !timeout.timed_out(),
+                    "timed out waiting for SsdKvPool writer to reach shutdown barrier"
+                );
+                reached = guard;
+            }
+            // Teardown is actively blocked joining `WriteBehind`;
+            // `pool_growth_lock()` MUST remain unlocked for sibling models.
+            paged::try_lock_pool_growth_for_test()
+        });
+
+        let res = cand.deactivate_ssd_kv_and_restore_paged();
+        let unlocked = observer.join().expect("observer thread must not panic");
+        (res, unlocked)
+    });
+
+    assert!(
+        lock_was_free,
+        "pool_growth_lock() must NOT be held while joining SsdKvPool I/O threads during teardown"
+    );
+    teardown_res.expect("deactivate_ssd_kv_and_restore_paged must succeed");
+
+    assert!(cand.decoder.paged.is_some());
+    assert!(cand.decoder.ssd_kv.is_none());
+    assert!(!cand.paged_restore_pending);
+    assert_eq!(cand.ssd_kv_owner, None);
+}
+
+/// Regression Test 13 (Codex Round 4 Finding #2): When a warm `LayerKVPool`
+/// owner fails `activate_ssd_kv` pre-commit during `prime_prefix_state` or
+/// `ChatBackend::run_paged_turn` (cancellation before/during staging or under
+/// `pool_growth_lock`, or disk free-space preflight refusal), the subsequent
+/// `abort_paged_turn()` MUST preserve the owner's live `LayerKVPool` request,
+/// `decoder.history`, `saved_history` (`cached_token_history()` for
+/// `execute_exclusive_owner_barrier`), and parked peers. Clearing the failure
+/// and retrying the long continuation migrates warm with zero re-prefill and
+/// matches reference logits bit-exact.
+#[test]
+fn ssd_kv_whole_turn_migration_cancel_preserves_warm_session_and_retries() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let salt_a = 901u64;
+    let salt_b = 902u64;
+
+    // 10 physical 32-token blocks (320 tokens) lets Peer B and Owner A both
+    // stay warm in `LayerKVPool` simultaneously; `physical_window = 185` forces
+    // `LayerKVPool -> SsdKvPool` live migration on a 240-token continuation.
+    let ssd_plan = make_ssd_plan(c, 1024, 185, 36);
+    let mut cand = build_inner(dir, c, 10, 10, 185, Some(ssd_plan), 1024);
+    cand.in_chat_barrier = true;
+    cand.prefix_states.open = vec![1, 2];
+
+    let mut reference = build_inner(dir, c, 16, 16, 512, None, 1024);
+    reference.in_chat_barrier = true;
+    reference.prefix_states.open = vec![1, 2];
+
+    // 1. Warm up Peer B (seq 2) with a published prefix state.
+    cand.activate_paged_seq(2).unwrap();
+    let mut peer_b_turn1 = varied_tokens(64, 0x2A2A_3B3B_4C4C_5D5D, c.vocab_size);
+    peer_b_turn1[38] = 1;
+    peer_b_turn1[39] = 2;
+    let _ = run_paged_turn(&mut cand, &peer_b_turn1, 4, salt_b);
+
+    // 2. Warm up Owner A (seq 1): 96 prompt + 4 decode = 100 tokens (parks Peer B in `rows[&2]`).
+    cand.activate_paged_seq(1).unwrap();
+    reference.activate_paged_seq(1).unwrap();
+    let owner_a_turn1 = varied_tokens(96, 0x1010_3232_5454_7676, c.vocab_size);
+    let (_, ref_pa1, ref_ga1, ref_da1) = run_paged_turn(&mut reference, &owner_a_turn1, 4, salt_a);
+    let (cand_ca1, cand_pa1, cand_ga1, cand_da1) =
+        run_paged_turn(&mut cand, &owner_a_turn1, 4, salt_a);
+    assert_eq!(cand_ca1, 0);
+    assert_eq!(cand_ga1, ref_ga1);
+    assert_logits_bit_exact(&cand_pa1, &ref_pa1, "Test 13 Owner A Turn 1 prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_da1[i],
+            &ref_da1[i],
+            &format!("Test 13 Owner A Turn 1 decode {i}"),
+        );
+    }
+    let owner_a_frontier = owner_a_turn1.len() + cand_ga1.len();
+    assert_eq!(owner_a_frontier, 100);
+    assert!(cand.decoder.paged.is_some() && cand.decoder.ssd_kv.is_none());
+    assert!(cand.rows.contains_key(&2), "Peer B must remain parked");
+    let prefix_entries_before = cand.prefix_states.store.bytes().entries;
+    assert!(prefix_entries_before > 0);
+
+    // Build long continuation for Owner A (240 tokens > physical_window = 185).
+    let mut owner_a_turn2 = owner_a_turn1.clone();
+    owner_a_turn2.extend_from_slice(&cand_ga1);
+    assert_eq!(owner_a_turn2.len(), owner_a_frontier);
+    owner_a_turn2.extend(varied_tokens(140, 0x9898_7676_5454_3232, c.vocab_size));
+    assert_eq!(owner_a_turn2.len(), 240);
+
+    let assert_warm_session_intact = |inner: &Inner, label: &str| {
+        assert!(
+            inner.decoder.paged.is_some()
+                && inner.decoder.ssd_kv.is_none()
+                && !inner.paged_restore_pending,
+            "{label}: LayerKVPool must stay installed and SsdKvPool inactive"
+        );
+        assert!(
+            !inner.preserve_warm_paged_on_abort,
+            "{label}: preserve_warm_paged_on_abort must be consumed by abort_paged_turn"
+        );
+        let adapter = inner.decoder.paged.as_ref().unwrap();
+        assert!(
+            adapter.is_live_for_continue_for(1),
+            "{label}: Owner A must remain live for continuation in LayerKVPool"
+        );
+        assert!(
+            adapter.block_table_for(2).is_some(),
+            "{label}: parked Peer B live block table must remain intact"
+        );
+        assert!(
+            inner.rows.contains_key(&2),
+            "{label}: parked Peer B recurrent row must remain intact"
+        );
+        assert_eq!(
+            inner.decoder.history.len(),
+            owner_a_frontier,
+            "{label}: Owner A decoder.history must remain intact"
+        );
+        assert_eq!(
+            inner.cached_token_history(),
+            inner.decoder.history.as_slice(),
+            "{label}: saved_history must stay non-empty and match decoder.history for execute_exclusive_owner_barrier"
+        );
+        assert_eq!(
+            inner.prefix_states.store.bytes().entries,
+            prefix_entries_before,
+            "{label}: prefix_states must remain intact"
+        );
+    };
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    cand.decoder.cancelled = Some(Arc::clone(&cancel_flag));
+
+    // (a) Pre-cancelled whole-turn error path (`prime_prefix_state` -> `Err` -> `abort_paged_turn`).
+    cancel_flag.store(true, Ordering::Relaxed);
+    let err_pre = cand
+        .prime_prefix_state(&owner_a_turn2, true, 32, &[], salt_a)
+        .err()
+        .expect("pre-cancelled prime_prefix_state must return cancellation error");
+    assert!(
+        err_pre.reason.contains("cancelled"),
+        "expected cancellation error, got: {}",
+        err_pre.reason
+    );
+    cand.abort_paged_turn();
+    assert_warm_session_intact(&cand, "(a) pre-cancelled prime + abort");
+
+    // (b) Mid-staging cancellation through `prime_prefix_state` -> `abort_paged_turn`:
+    // checks #1/#2 in prime_prefix_state_inner, #3 activate_ssd_kv entry, #4 pre-SwapFile,
+    // #5 layer 0 start (trips flag -> layer 0 stages -> #6 layer 1 start returns Err!).
+    cancel_flag.store(false, Ordering::Relaxed);
+    {
+        let _trip = decoder::trip_cancel_after_checks(5);
+        let err_mid = cand
+            .prime_prefix_state(&owner_a_turn2, true, 32, &[], salt_a)
+            .err()
+            .expect("mid-staging cancellation must fail prime_prefix_state");
+        assert!(
+            err_mid.reason.contains("cancelled"),
+            "expected mid-staging cancellation error, got: {}",
+            err_mid.reason
+        );
+        assert!(cancel_flag.load(Ordering::Relaxed));
+    }
+    cand.abort_paged_turn();
+    assert_warm_session_intact(&cand, "(b) mid-staging cancel prime + abort");
+
+    // (c) Under-`pool_growth_lock` cancellation through `prime_prefix_state` -> `abort_paged_turn`:
+    // #6 layer 1 start trips flag -> staging + worker preflight complete ->
+    // #7 under `pool_growth_lock()` returns Err before dropping `LayerKVPool`.
+    cancel_flag.store(false, Ordering::Relaxed);
+    {
+        let _trip = decoder::trip_cancel_after_checks(6);
+        let err_lock = cand
+            .prime_prefix_state(&owner_a_turn2, true, 32, &[], salt_a)
+            .err()
+            .expect("under-lock cancellation must fail prime_prefix_state");
+        assert!(
+            err_lock.reason.contains("cancelled"),
+            "expected under-lock cancellation error, got: {}",
+            err_lock.reason
+        );
+        assert!(cancel_flag.load(Ordering::Relaxed));
+    }
+    cand.abort_paged_turn();
+    assert_warm_session_intact(&cand, "(c) under-lock cancel prime + abort");
+
+    // (d) Disk free-space preflight refusal through `prime_prefix_state` -> `abort_paged_turn`.
+    cancel_flag.store(false, Ordering::Relaxed);
+    {
+        let _space = scoped_swap_free_space_override(Some(1024));
+        let err_disk = cand
+            .prime_prefix_state(&owner_a_turn2, true, 32, &[], salt_a)
+            .err()
+            .expect("disk free-space preflight failure must fail prime_prefix_state");
+        assert!(
+            err_disk.reason.contains("insufficient free disk space"),
+            "expected insufficient free disk space error, got: {}",
+            err_disk.reason
+        );
+    }
+    cand.abort_paged_turn();
+    assert_warm_session_intact(&cand, "(d) disk-space preflight failure prime + abort");
+
+    // (e) Real `ChatBackend::run_paged_turn` (driving `engine::paged_turn::run_paged_turn`
+    // lines 299-304 directly) cancelled mid-staging!
+    cancel_flag.store(false, Ordering::Relaxed);
+    {
+        let tok = Arc::clone(&cand.tokenizer);
+        let chat_cfg = ChatConfig {
+            cache_owner_id: Some("owner-a".to_string()),
+            max_new_tokens: Some(4),
+            temperature: Some(0.0),
+            reuse_cache: Some(true),
+            ..Default::default()
+        };
+        let mut params = cand.resolve_params(&chat_cfg);
+        params.cache_salt = salt_a;
+        params.reuse_cache = true;
+        params.max_new_tokens = 4;
+        let thinking = cand.thinking_setup(&chat_cfg);
+        let plan = TurnPlan {
+            is_delta: false,
+            input_media: MediaCapabilities::NONE,
+            context_media: MediaCapabilities::NONE,
+            use_paged_attention: true,
+            decoder: DecoderPlan::Autoregressive,
+        };
+        let mut whole_args = WholeTurnArgs {
+            tokens: &owner_a_turn2,
+            tokenizer: &tok,
+            eos_id: 0,
+            config: &chat_cfg,
+            params: &params,
+            thinking,
+            plan,
+            sink: None,
+            cancelled: Some(&cancel_flag),
+            media: MediaInputs {
+                images: &[],
+                audio: &[],
+            },
+        };
+        let _trip = decoder::trip_cancel_after_checks(5);
+        let err_turn = ChatBackend::run_paged_turn(&mut cand, &mut whole_args)
+            .err()
+            .expect("run_paged_turn cancelled mid-staging must return cancellation error");
+        assert!(
+            err_turn.reason.contains("cancelled"),
+            "expected run_paged_turn cancellation error, got: {}",
+            err_turn.reason
+        );
+        assert!(cancel_flag.load(Ordering::Relaxed));
+    }
+    assert_warm_session_intact(
+        &cand,
+        "(e) real ChatBackend::run_paged_turn mid-staging cancel",
+    );
+
+    // Clear cancellation and retry Owner A's long continuation: must hit warm
+    // 100-token prefix, migrate cleanly to SsdKvPool, and match reference bit-exact!
+    cancel_flag.store(false, Ordering::Relaxed);
+    cand.decoder.cancelled = None;
+
+    let (ref_c2, ref_p2, ref_g2, ref_d2) =
+        run_paged_turn(&mut reference, &owner_a_turn2, 4, salt_a);
+    let (cand_c2, cand_p2, cand_g2, cand_d2) = run_paged_turn(&mut cand, &owner_a_turn2, 4, salt_a);
+    assert_eq!(
+        cand_c2, owner_a_frontier,
+        "retry after cancelled whole-turn migrations must hit warm 100-token prefix with zero re-prefill"
+    );
+    assert_eq!(ref_c2, owner_a_frontier);
+    assert!(cand.decoder.ssd_kv.is_some() && cand.decoder.paged.is_none());
+    assert_eq!(cand_g2, ref_g2);
+    assert_logits_bit_exact(&cand_p2, &ref_p2, "Test 13 Owner A retry Turn 2 prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_d2[i],
+            &ref_d2[i],
+            &format!("Test 13 Owner A retry Turn 2 decode {i}"),
+        );
+    }
+}
+
+/// Regression Test 14 (Codex Round 4 Finding #3): `activate_ssd_kv` MUST
+/// hydrate migrated index pages and any incomplete partial frontier block
+/// OUTSIDE `pool_growth_lock()` so disk reads never block concurrent sibling
+/// models' pool load/grow/restore operations, while still producing bit-exact
+/// continuation logits after migration.
+#[test]
+fn ssd_kv_migration_hydrates_staged_pages_outside_pool_growth_lock() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let salt = 951u64;
+
+    let ssd_plan = make_ssd_plan(c, 1024, 185, 36);
+    let mut cand = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
+    cand.in_chat_barrier = true;
+    let initial_pool_bytes = cand
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .pool_allocated_bytes()
+        .unwrap();
+    cand._pool_guard = Some(mlx_core::cache_limit::coordinator().register_pool(initial_pool_bytes));
+    cand.activate_paged_seq(1).unwrap();
+
+    let mut reference = build_inner(dir, c, 16, 16, 512, None, 1024);
+    reference.in_chat_barrier = true;
+    reference.activate_paged_seq(1).unwrap();
+
+    // Warm up Owner A in `LayerKVPool` to a NON-4-aligned frontier (96 + 3 = 99
+    // tokens, 99 % 4 == 3) so `hydrate_from_staging` streams BOTH staged index
+    // pages AND pre-faults the partial frontier block 24 into hot slot 0.
+    let turn1_prompt = varied_tokens(96, 0x3333_4444_5555_6666, c.vocab_size);
+    let (_, ref_p1, ref_g1, ref_d1) = run_paged_turn(&mut reference, &turn1_prompt, 3, salt);
+    let (cand_c1, cand_p1, cand_g1, cand_d1) = run_paged_turn(&mut cand, &turn1_prompt, 3, salt);
+    assert_eq!(cand_c1, 0);
+    assert_eq!(cand_g1, ref_g1);
+    assert_eq!(cand.decoder.history.len(), 99);
+    assert!(cand.decoder.paged.is_some() && cand.decoder.ssd_kv.is_none());
+    assert_logits_bit_exact(&cand_p1, &ref_p1, "Test 14 Turn 1 prefill");
+    for i in 0..3 {
+        assert_logits_bit_exact(
+            &cand_d1[i],
+            &ref_d1[i],
+            &format!("Test 14 Turn 1 decode {i}"),
+        );
+    }
+
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+    struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let (mu, cv) = &*self.0;
+            let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+            *go = true;
+            cv.notify_all();
+        }
+    }
+
+    let (migrate_res, lock_was_free) = std::thread::scope(|scope| {
+        let entered_obs = Arc::clone(&entered);
+        let release_obs = Arc::clone(&release);
+        let observer = scope.spawn(move || {
+            let _release_guard = ReleaseOnDrop(release_obs);
+            let (mu, cv) = &*entered_obs;
+            let mut reached = mu.lock().unwrap();
+            while !*reached {
+                let (guard, timeout) = cv
+                    .wait_timeout(reached, std::time::Duration::from_secs(10))
+                    .unwrap();
+                assert!(
+                    !timeout.timed_out(),
+                    "timed out waiting for SsdKvPool::hydrate_from_staging to reach barrier"
+                );
+                reached = guard;
+            }
+            // Main thread is actively paused inside `hydrate_from_staging`;
+            // `pool_growth_lock()` MUST remain unlocked for sibling models!
+            paged::try_lock_pool_growth_for_test()
+        });
+
+        let _barrier =
+            scoped_hydration_barrier_for_test(Arc::clone(&entered), Arc::clone(&release));
+        let res = cand.activate_ssd_kv(1, salt, true);
+        let unlocked = observer.join().expect("observer thread must not panic");
+        (res, unlocked)
+    });
+
+    assert!(
+        lock_was_free,
+        "pool_growth_lock() must NOT be held while hydrating staged index pages and partial frontier from disk"
+    );
+    migrate_res.expect("activate_ssd_kv live migration must succeed");
+    assert!(cand.decoder.ssd_kv.is_some() && cand.decoder.paged.is_none());
+    assert!(!cand.paged_restore_pending);
+    assert_eq!(cand.ssd_kv_owner, Some((1, salt)));
+
+    // Follow with a warm continuation extending 99 -> 240 tokens + 4 decode steps
+    // and verify exact warm frontier hit + bit-exact logits parity.
+    let mut turn2_prompt = turn1_prompt.clone();
+    turn2_prompt.extend_from_slice(&cand_g1);
+    assert_eq!(turn2_prompt.len(), 99);
+    turn2_prompt.extend(varied_tokens(141, 0x7777_8888_9999_BBBB, c.vocab_size));
+    assert_eq!(turn2_prompt.len(), 240);
+
+    let (ref_c2, ref_p2, ref_g2, ref_d2) = run_paged_turn(&mut reference, &turn2_prompt, 4, salt);
+    let (cand_c2, cand_p2, cand_g2, cand_d2) = run_paged_turn(&mut cand, &turn2_prompt, 4, salt);
+    assert_eq!(
+        cand_c2, 99,
+        "post-migration continuation must hit warm non-4-aligned 99-token frontier"
+    );
+    assert_eq!(ref_c2, 99);
+    assert_eq!(cand_g2, ref_g2);
+    assert_logits_bit_exact(&cand_p2, &ref_p2, "Test 14 Turn 2 prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_d2[i],
+            &ref_d2[i],
+            &format!("Test 14 Turn 2 decode {i}"),
+        );
+    }
+}
+
+/// Regression Test 15 (Codex Round 5 Finding #1): Explicit output budgets
+/// (`prompt_len + explicit_max_new_tokens > physical_limit`) MUST trigger
+/// `SsdKvPool` migration AT `prime_prefix_state_inner` BEFORE prefill mutates
+/// a warm `LayerKVPool` prefix, preserving the intact warm session + parked
+/// peers when pre-commit disk preflight or staging cancellation fails, while
+/// omitted `max_new_tokens` (rest-of-window budget) MUST NOT force SSD KV on a
+/// short prompt.
+#[test]
+fn ssd_kv_explicit_max_new_tokens_migrates_at_prime_and_preserves_warm_session_on_failure() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let salt_a = 981u64;
+    let salt_b = 982u64;
+
+    // 10 physical 32-token blocks (320 tokens) lets Peer B and Owner A both
+    // stay warm in `LayerKVPool`; `physical_window = 185` (headroom = 0) keeps
+    // a 180-token continuation below `physical_limit - headroom`, so ONLY an
+    // explicit `config.max_new_tokens = Some(8)` (`180 + 8 = 188 > 185`)
+    // crosses `physical_limit`.
+    let ssd_plan = make_ssd_plan(c, 1024, 185, 36);
+    let mut cand = build_inner(dir, c, 10, 10, 185, Some(ssd_plan), 1024);
+    cand.in_chat_barrier = true;
+    cand.prefix_states.open = vec![1, 2];
+
+    let mut reference = build_inner(dir, c, 16, 16, 512, None, 1024);
+    reference.in_chat_barrier = true;
+    reference.prefix_states.open = vec![1, 2];
+
+    // 1. Warm up Peer B (seq 2) with a published prefix state.
+    cand.activate_paged_seq(2).unwrap();
+    let mut peer_b_turn1 = varied_tokens(64, 0x3A3A_4B4B_5C5C_6D6D, c.vocab_size);
+    peer_b_turn1[38] = 1;
+    peer_b_turn1[39] = 2;
+    let _ = run_paged_turn(&mut cand, &peer_b_turn1, 4, salt_b);
+
+    // 2. Warm up Owner A (seq 1): 96 prompt + 4 decode = 100 tokens (parks Peer B in `rows[&2]`).
+    cand.activate_paged_seq(1).unwrap();
+    reference.activate_paged_seq(1).unwrap();
+    let owner_a_turn1 = varied_tokens(96, 0x1122_3344_5566_7788, c.vocab_size);
+    let (_, ref_pa1, ref_ga1, ref_da1) = run_paged_turn(&mut reference, &owner_a_turn1, 4, salt_a);
+    let (cand_ca1, cand_pa1, cand_ga1, cand_da1) =
+        run_paged_turn(&mut cand, &owner_a_turn1, 4, salt_a);
+    assert_eq!(cand_ca1, 0);
+    assert_eq!(cand_ga1, ref_ga1);
+    assert_logits_bit_exact(&cand_pa1, &ref_pa1, "Test 15 Owner A Turn 1 prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_da1[i],
+            &ref_da1[i],
+            &format!("Test 15 Owner A Turn 1 decode {i}"),
+        );
+    }
+    let owner_a_frontier = owner_a_turn1.len() + cand_ga1.len();
+    assert_eq!(owner_a_frontier, 100);
+    assert!(cand.decoder.paged.is_some() && cand.decoder.ssd_kv.is_none());
+    assert!(cand.rows.contains_key(&2), "Peer B must remain parked");
+    let prefix_entries_before = cand.prefix_states.store.bytes().entries;
+    assert!(prefix_entries_before > 0);
+
+    // 3. Build a 180-token continuation for Owner A:
+    //    `180 <= physical_limit - headroom (185 - 0)`, so prompt length alone
+    //    fits in `LayerKVPool`; only explicit `max_new_tokens = Some(8)`
+    //    (`180 + 8 = 188 > 185`) crosses `physical_limit`.
+    let mut owner_a_turn2 = owner_a_turn1.clone();
+    owner_a_turn2.extend_from_slice(&cand_ga1);
+    assert_eq!(owner_a_turn2.len(), owner_a_frontier);
+    owner_a_turn2.extend(varied_tokens(80, 0x8877_6655_4433_2211, c.vocab_size));
+    assert_eq!(owner_a_turn2.len(), 180);
+    assert!(
+        !cand.turn_requires_exclusive_ssd_kv(1, owner_a_turn2.len() as u32, None),
+        "180-token prompt alone must stay below physical_limit - headroom"
+    );
+    assert!(
+        cand.turn_requires_exclusive_ssd_kv(1, owner_a_turn2.len() as u32, Some(8)),
+        "180-token prompt + explicit max_new_tokens=8 must require exclusive SSD KV"
+    );
+
+    let assert_warm_session_intact = |inner: &Inner, label: &str| {
+        assert!(
+            inner.decoder.paged.is_some()
+                && inner.decoder.ssd_kv.is_none()
+                && !inner.paged_restore_pending,
+            "{label}: LayerKVPool must stay installed and SsdKvPool inactive"
+        );
+        assert!(
+            !inner.preserve_warm_paged_on_abort,
+            "{label}: preserve_warm_paged_on_abort must be consumed by abort_paged_turn"
+        );
+        assert_eq!(
+            inner.turn_explicit_max_new_tokens, None,
+            "{label}: turn_explicit_max_new_tokens must be cleared on exit"
+        );
+        let adapter = inner.decoder.paged.as_ref().unwrap();
+        assert!(
+            adapter.is_live_for_continue_for(1),
+            "{label}: Owner A must remain live for continuation in LayerKVPool"
+        );
+        assert!(
+            adapter.block_table_for(2).is_some(),
+            "{label}: parked Peer B live block table must remain intact"
+        );
+        assert!(
+            inner.rows.contains_key(&2),
+            "{label}: parked Peer B recurrent row must remain intact"
+        );
+        assert_eq!(
+            inner.decoder.history.len(),
+            owner_a_frontier,
+            "{label}: Owner A decoder.history must remain unmutated at pre-prime frontier"
+        );
+        assert_eq!(
+            inner.cached_token_history(),
+            inner.decoder.history.as_slice(),
+            "{label}: saved_history must stay non-empty and match decoder.history for execute_exclusive_owner_barrier"
+        );
+        assert_eq!(
+            inner.prefix_states.store.bytes().entries,
+            prefix_entries_before,
+            "{label}: prefix_states must remain intact"
+        );
+    };
+
+    let run_whole_turn = |inner: &mut Inner,
+                          tokens: &[u32],
+                          explicit_max_new: Option<i32>,
+                          params_max_new: i32,
+                          eos_id: u32,
+                          cancel: Option<&AtomicBool>| {
+        let tok = Arc::clone(&inner.tokenizer);
+        let chat_cfg = ChatConfig {
+            cache_owner_id: Some("owner-a".to_string()),
+            max_new_tokens: explicit_max_new,
+            temperature: Some(0.0),
+            reuse_cache: Some(true),
+            ..Default::default()
+        };
+        let mut params = inner.resolve_params(&chat_cfg);
+        params.cache_salt = salt_a;
+        params.reuse_cache = true;
+        params.max_new_tokens = params_max_new;
+        let thinking = inner.thinking_setup(&chat_cfg);
+        let plan = TurnPlan {
+            is_delta: false,
+            input_media: MediaCapabilities::NONE,
+            context_media: MediaCapabilities::NONE,
+            use_paged_attention: true,
+            decoder: DecoderPlan::Autoregressive,
+        };
+        let mut whole_args = WholeTurnArgs {
+            tokens,
+            tokenizer: &tok,
+            eos_id,
+            config: &chat_cfg,
+            params: &params,
+            thinking,
+            plan,
+            sink: None,
+            cancelled: cancel,
+            media: MediaInputs {
+                images: &[],
+                audio: &[],
+            },
+        };
+        ChatBackend::run_paged_turn(inner, &mut whole_args)
+    };
+
+    // (a) Disk free-space preflight failure through `ChatBackend::run_paged_turn`:
+    //     MUST fail at `prime_prefix_state_inner` before mutating Owner A's warm prefix!
+    {
+        let _space = scoped_swap_free_space_override(Some(1024));
+        let err_disk = run_whole_turn(&mut cand, &owner_a_turn2, Some(8), 8, 0, None)
+            .err()
+            .expect("explicit-output-crossing turn must fail disk preflight at prime");
+        assert!(
+            err_disk.reason.contains("insufficient free disk space"),
+            "expected insufficient free disk space error, got: {}",
+            err_disk.reason
+        );
+    }
+    assert_warm_session_intact(&cand, "(a) explicit max_new_tokens disk preflight failure");
+
+    // (b) Mid-staging cancellation through `ChatBackend::run_paged_turn`:
+    //     checks #1/#2 in prime_prefix_state_inner, #3 activate_ssd_kv entry,
+    //     #4 pre-SwapFile, #5 layer 0 start (trips -> #6 layer 1 start returns Err).
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    cand.decoder.cancelled = Some(Arc::clone(&cancel_flag));
+    {
+        let _trip = decoder::trip_cancel_after_checks(5);
+        let err_cancel =
+            run_whole_turn(&mut cand, &owner_a_turn2, Some(8), 8, 0, Some(&cancel_flag))
+                .err()
+                .expect("explicit-output-crossing turn cancelled mid-staging must fail at prime");
+        assert!(
+            err_cancel.reason.contains("cancelled"),
+            "expected mid-staging cancellation error, got: {}",
+            err_cancel.reason
+        );
+        assert!(cancel_flag.load(Ordering::Relaxed));
+    }
+    assert_warm_session_intact(&cand, "(b) explicit max_new_tokens mid-staging cancel");
+
+    // (c) Clear failure and retry: MUST migrate warm 100-token prefix at prime
+    //     into `SsdKvPool` and match the in-RAM reference exactly!
+    cancel_flag.store(false, Ordering::Relaxed);
+    cand.decoder.cancelled = None;
+
+    let cand_out = run_whole_turn(&mut cand, &owner_a_turn2, Some(8), 8, 0, None)
+        .expect("retry after clearing failure must migrate cleanly at prime and complete");
+    let ref_out = run_whole_turn(&mut reference, &owner_a_turn2, Some(8), 8, 0, None)
+        .expect("reference turn must complete");
+    let (TurnOutput::Complete(cand_res), TurnOutput::Complete(ref_res)) = (cand_out, ref_out)
+    else {
+        panic!("expected non-streaming TurnOutput::Complete");
+    };
+    assert_eq!(cand.turn_explicit_max_new_tokens, None);
+    assert_eq!(
+        cand_res.cached_tokens, owner_a_frontier as u32,
+        "retry must migrate warm 100-token prefix at prime with zero re-prefill"
+    );
+    assert_eq!(cand_res.cached_tokens, ref_res.cached_tokens);
+    assert_eq!(cand_res.num_tokens, 8);
+    assert_eq!(cand_res.raw_text, ref_res.raw_text);
+    assert!(
+        cand.decoder.ssd_kv.is_some()
+            && cand.decoder.paged.is_none()
+            && !cand.paged_restore_pending,
+        "explicit-output-crossing turn must have migrated to SsdKvPool at prime"
+    );
+    assert_eq!(cand.ssd_kv_owner, Some((1, salt_a)));
+    assert_eq!(
+        cand.decoder.history, reference.decoder.history,
+        "migrated SSD KV turn must match in-RAM reference token-for-token"
+    );
+
+    // (d) Omitted `max_new_tokens = None` (rest-of-window budget clamped to
+    //     `1024 - 96 = 928 > physical_limit = 185`) MUST NOT force SSD KV on a
+    //     short prompt!
+    cand.reset_caches(ResetScope::Command).unwrap();
+    assert!(cand.decoder.paged.is_some() && cand.decoder.ssd_kv.is_none());
+    cand.activate_paged_seq(1).unwrap();
+    let omitted_out = run_whole_turn(&mut cand, &owner_a_turn1, None, i32::MAX, ref_ga1[0], None)
+        .expect("short prompt with omitted max_new_tokens must complete on LayerKVPool");
+    assert!(matches!(omitted_out, TurnOutput::Complete(_)));
+    assert_eq!(cand.turn_explicit_max_new_tokens, None);
+    assert!(
+        cand.decoder.paged.is_some() && cand.decoder.ssd_kv.is_none(),
+        "omitted max_new_tokens (rest-of-window budget) must NOT unnecessarily force SsdKvPool"
+    );
+}
+
+fn encode_test_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(width, height, image::Rgb(rgb));
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .unwrap();
+    out
+}
+
+/// Regression Test 16 (Codex Round 6 Finding #1): A synthesized rest-of-window
+/// `max_new_tokens` budget (`max_new_tokens_is_default: Some(true)`) MUST be
+/// ignored by `ChatConfig::explicit_max_new_tokens()`, `turn_requires_exclusive_ssd_kv`,
+/// and `ChatBackend::run_paged_turn` so short prompts stay on `LayerKVPool`,
+/// while the same budget passed explicitly (`max_new_tokens_is_default: None`)
+/// MUST route exclusively and activate `SsdKvPool`.
+#[test]
+fn ssd_kv_synthesized_default_budget_stays_in_ram_while_explicit_budget_activates_ssd() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let salt = 1001u64;
+
+    let physical_window = 185u32;
+    let effective_window = 1024usize;
+    let ssd_plan = make_ssd_plan(c, effective_window as u32, physical_window, 36);
+    let mut cand = build_inner(
+        dir,
+        c,
+        8,
+        8,
+        physical_window,
+        Some(ssd_plan),
+        effective_window,
+    );
+    cand.in_chat_barrier = true;
+
+    let mut reference = build_inner(dir, c, 16, 16, 512, None, effective_window);
+    reference.in_chat_barrier = true;
+
+    let short_prompt = varied_tokens(96, 0x5151_6262_7373_8484, c.vocab_size);
+    let rest_of_window_budget = (effective_window - short_prompt.len()) as i32;
+    assert!(
+        short_prompt.len() + rest_of_window_budget as usize > physical_window as usize,
+        "rest-of-window budget must cross physical_window"
+    );
+
+    // Run reference to discover the deterministic first generated token as EOS
+    // so `ChatBackend::run_paged_turn` with `max_new_tokens = 928` terminates
+    // cleanly after 1 decode step.
+    reference.activate_paged_seq(1).unwrap();
+    let (_, _, ref_g, _) = run_paged_turn(&mut reference, &short_prompt, 2, salt);
+    let stop_eos = ref_g[0];
+    reference.reset_caches(ResetScope::Command).unwrap();
+    reference.activate_paged_seq(1).unwrap();
+
+    let run_whole = |inner: &mut Inner, chat_cfg: &ChatConfig| {
+        let tok = Arc::clone(&inner.tokenizer);
+        let mut params = inner.resolve_params(chat_cfg);
+        params.cache_salt = salt;
+        params.reuse_cache = true;
+        params.max_new_tokens = rest_of_window_budget;
+        let thinking = inner.thinking_setup(chat_cfg);
+        let plan = TurnPlan {
+            is_delta: false,
+            input_media: MediaCapabilities::NONE,
+            context_media: MediaCapabilities::NONE,
+            use_paged_attention: true,
+            decoder: DecoderPlan::Autoregressive,
+        };
+        let mut whole_args = WholeTurnArgs {
+            tokens: &short_prompt,
+            tokenizer: &tok,
+            eos_id: stop_eos,
+            config: chat_cfg,
+            params: &params,
+            thinking,
+            plan,
+            sink: None,
+            cancelled: None,
+            media: MediaInputs {
+                images: &[],
+                audio: &[],
+            },
+        };
+        ChatBackend::run_paged_turn(inner, &mut whole_args)
+    };
+
+    // (a) Synthesized default rest-of-window budget (`max_new_tokens_is_default: Some(true)`):
+    //     MUST NOT route exclusive and MUST stay on `LayerKVPool`.
+    let synthesized_cfg = ChatConfig {
+        cache_owner_id: Some("owner-a".to_string()),
+        max_new_tokens: Some(rest_of_window_budget),
+        max_new_tokens_is_default: Some(true),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    assert_eq!(synthesized_cfg.explicit_max_new_tokens(), None);
+    assert!(
+        !cand.turn_requires_exclusive_ssd_kv(
+            1,
+            short_prompt.len() as u32,
+            synthesized_cfg.explicit_max_new_tokens(),
+        ),
+        "synthesized default rest-of-window budget must NOT route exclusively to SSD KV"
+    );
+
+    cand.activate_paged_seq(1).unwrap();
+    let ref_out = run_whole(&mut reference, &synthesized_cfg).expect("reference must succeed");
+    let synth_out = run_whole(&mut cand, &synthesized_cfg)
+        .expect("short prompt with synthesized default budget must succeed on LayerKVPool");
+    let (TurnOutput::Complete(ref_res), TurnOutput::Complete(synth_res)) = (ref_out, synth_out)
+    else {
+        panic!("expected non-streaming TurnOutput::Complete");
+    };
+    assert_eq!(cand.turn_explicit_max_new_tokens, None);
+    assert!(
+        cand.decoder.paged.is_some()
+            && cand.decoder.ssd_kv.is_none()
+            && !cand.paged_restore_pending,
+        "synthesized default budget must keep LayerKVPool active and never activate SsdKvPool"
+    );
+    assert_eq!(synth_res.raw_text, ref_res.raw_text);
+    assert_eq!(cand.decoder.history, reference.decoder.history);
+
+    // (b) Identical numeric budget passed explicitly (`max_new_tokens_is_default: None`):
+    //     MUST route exclusively and activate `SsdKvPool`.
+    cand.reset_caches(ResetScope::Command).unwrap();
+    cand.activate_paged_seq(1).unwrap();
+    let explicit_cfg = ChatConfig {
+        cache_owner_id: Some("owner-a".to_string()),
+        max_new_tokens: Some(rest_of_window_budget),
+        max_new_tokens_is_default: None,
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    assert_eq!(
+        explicit_cfg.explicit_max_new_tokens(),
+        Some(rest_of_window_budget)
+    );
+    assert!(
+        cand.turn_requires_exclusive_ssd_kv(
+            1,
+            short_prompt.len() as u32,
+            explicit_cfg.explicit_max_new_tokens(),
+        ),
+        "explicit max_new_tokens crossing physical_window must route exclusively to SSD KV"
+    );
+
+    let explicit_out = run_whole(&mut cand, &explicit_cfg)
+        .expect("short prompt with explicit crossing budget must activate SsdKvPool");
+    let TurnOutput::Complete(explicit_res) = explicit_out else {
+        panic!("expected non-streaming TurnOutput::Complete");
+    };
+    assert_eq!(cand.turn_explicit_max_new_tokens, None);
+    assert!(
+        cand.decoder.ssd_kv.is_some()
+            && cand.decoder.paged.is_none()
+            && !cand.paged_restore_pending,
+        "explicit crossing max_new_tokens must activate SsdKvPool"
+    );
+    assert_eq!(cand.ssd_kv_owner, Some((1, salt)));
+    assert_eq!(explicit_res.raw_text, ref_res.raw_text);
+    assert_eq!(cand.decoder.history, reference.decoder.history);
+}
+
+/// Regression Test 17 (Codex Round 6 Finding #2): Pre-commit errors in
+/// `prime_prefix_state_inner` (early cancellation, `context_length_exceeded`,
+/// or lazy ViT failure) on an active warm `SsdKvPool` owner MUST preserve the
+/// healthy `SsdKvPool`, ownership tuple, and non-empty `cached_token_history()`
+/// across `abort_paged_turn` so `execute_exclusive_owner_barrier` keeps the
+/// owner parked and the next continuation retries warm with zero cold re-prefill.
+#[test]
+fn ssd_kv_early_cancel_on_warm_ssd_continuation_preserves_owner_and_retries_warm() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let salt_a = 1101u64;
+
+    let ssd_plan = make_ssd_plan(c, 1024, 185, 36);
+    let mut cand = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
+    cand.in_chat_barrier = true;
+
+    let mut reference = build_inner(dir, c, 16, 16, 512, None, 1024);
+    reference.in_chat_barrier = true;
+
+    // 1. Establish warm SSD KV session for Owner A (seq 1): 240 prompt + 4 decode = 244 tokens.
+    cand.activate_paged_seq(1).unwrap();
+    reference.activate_paged_seq(1).unwrap();
+    let a_turn1 = varied_tokens(240, 0x2468_1357_AAAA_BBBB, c.vocab_size);
+    let (_, ref_p1, ref_g1, ref_d1) = run_paged_turn(&mut reference, &a_turn1, 4, salt_a);
+    let (cand_c1, cand_p1, cand_g1, cand_d1) = run_paged_turn(&mut cand, &a_turn1, 4, salt_a);
+    assert_eq!(cand_c1, 0);
+    assert_eq!(cand_g1, ref_g1);
+    assert_logits_bit_exact(&cand_p1, &ref_p1, "Test 17 Owner A Turn 1 prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_d1[i],
+            &ref_d1[i],
+            &format!("Test 17 Owner A Turn 1 decode {i}"),
+        );
+    }
+    let a_frontier = a_turn1.len() + cand_g1.len();
+    assert_eq!(a_frontier, 244);
+    assert!(cand.decoder.ssd_kv.is_some() && cand.decoder.paged.is_none());
+    assert_eq!(cand.ssd_kv_owner, Some((1, salt_a)));
+
+    let assert_warm_ssd_owner_intact = |inner: &Inner, label: &str| {
+        assert!(
+            inner.decoder.ssd_kv.is_some()
+                && inner.decoder.paged.is_none()
+                && !inner.paged_restore_pending,
+            "{label}: warm SsdKvPool must remain active"
+        );
+        assert_eq!(
+            inner.ssd_kv_owner,
+            Some((1, salt_a)),
+            "{label}: ssd_kv_owner must remain Owner A"
+        );
+        assert_eq!(
+            inner.preserve_warm_ssd_on_abort, None,
+            "{label}: preserve_warm_ssd_on_abort must be consumed by abort_paged_turn"
+        );
+        assert_eq!(
+            inner.turn_explicit_max_new_tokens, None,
+            "{label}: turn_explicit_max_new_tokens must be cleared on exit"
+        );
+        assert_eq!(
+            inner.decoder.history.len(),
+            a_frontier,
+            "{label}: Owner A decoder.history must remain intact at warm frontier"
+        );
+        assert_eq!(
+            inner.cached_token_history(),
+            inner.decoder.history.as_slice(),
+            "{label}: saved_history must stay non-empty so execute_exclusive_owner_barrier preserves Owner A"
+        );
+        assert_eq!(
+            inner
+                .decoder
+                .ssd_kv
+                .as_ref()
+                .unwrap()
+                .request_tokens()
+                .len(),
+            a_frontier,
+            "{label}: SsdKvPool recorded tokens must remain intact"
+        );
+    };
+
+    // Build Owner A's continuation (244 cached prefix + 80 new tokens = 324 tokens).
+    let mut a_turn2 = a_turn1.clone();
+    a_turn2.extend_from_slice(&cand_g1);
+    assert_eq!(a_turn2.len(), a_frontier);
+    a_turn2.extend(varied_tokens(80, 0x9988_7766_5544_3322, c.vocab_size));
+    assert_eq!(a_turn2.len(), 324);
+
+    // (a) Pre-cancelled continuation through real `ChatBackend::run_paged_turn`
+    //     (drives `prime_prefix_state` -> `Err` -> `abort_paged_turn`).
+    let cancel_flag = Arc::new(AtomicBool::new(true));
+    cand.decoder.cancelled = Some(Arc::clone(&cancel_flag));
+    {
+        let tok = Arc::clone(&cand.tokenizer);
+        let chat_cfg = ChatConfig {
+            cache_owner_id: Some("owner-a".to_string()),
+            max_new_tokens: Some(4),
+            temperature: Some(0.0),
+            reuse_cache: Some(true),
+            ..Default::default()
+        };
+        let mut params = cand.resolve_params(&chat_cfg);
+        params.cache_salt = salt_a;
+        params.reuse_cache = true;
+        params.max_new_tokens = 4;
+        let thinking = cand.thinking_setup(&chat_cfg);
+        let plan = TurnPlan {
+            is_delta: false,
+            input_media: MediaCapabilities::NONE,
+            context_media: MediaCapabilities::NONE,
+            use_paged_attention: true,
+            decoder: DecoderPlan::Autoregressive,
+        };
+        let mut whole_args = WholeTurnArgs {
+            tokens: &a_turn2,
+            tokenizer: &tok,
+            eos_id: 0,
+            config: &chat_cfg,
+            params: &params,
+            thinking,
+            plan,
+            sink: None,
+            cancelled: Some(&cancel_flag),
+            media: MediaInputs {
+                images: &[],
+                audio: &[],
+            },
+        };
+        let err = ChatBackend::run_paged_turn(&mut cand, &mut whole_args)
+            .err()
+            .expect("pre-cancelled warm SSD continuation must return cancellation error");
+        assert!(
+            err.reason.contains("cancelled"),
+            "expected cancellation error, got: {}",
+            err.reason
+        );
+    }
+    assert_warm_ssd_owner_intact(&cand, "(a) early cancel via ChatBackend::run_paged_turn");
+
+    // (b) Over-context rejection (`context_length_exceeded`) on warm SSD owner
+    //     followed by `abort_paged_turn`.
+    cancel_flag.store(false, Ordering::Relaxed);
+    cand.decoder.cancelled = None;
+    let over_limit = varied_tokens(1025, 0xCAFE_1111_2222_3333, c.vocab_size);
+    let err_ctx = cand
+        .prime_prefix_state(&over_limit, true, 32, &[], salt_a)
+        .err()
+        .expect("1025-token prompt must fail context_length_exceeded");
+    assert!(
+        err_ctx.reason.contains("context_length_exceeded"),
+        "expected context_length_exceeded, got: {}",
+        err_ctx.reason
+    );
+    cand.abort_paged_turn();
+    assert_warm_ssd_owner_intact(&cand, "(b) context_length_exceeded prime + abort");
+
+    // (c) Failed media/ViT continuation on warm SSD owner via `run_multimodal_turn_owned`
+    //     (`prepare_media_suffix_embeddings` fails pre-commit before mutating SsdKvPool).
+    {
+        let mut a_turn2_img = a_turn1.clone();
+        a_turn2_img.extend_from_slice(&cand_g1);
+        a_turn2_img.extend_from_slice(&[
+            mlx_core::vision::qwen::prompt::IMAGE_TOKEN_ID as u32,
+            3,
+            4,
+        ]);
+        let png = encode_test_png(32, 32, [20, 40, 60]);
+        let tok = Arc::clone(&cand.tokenizer);
+        let chat_cfg = ChatConfig {
+            cache_owner_id: Some("owner-a".to_string()),
+            max_new_tokens: Some(4),
+            temperature: Some(0.0),
+            reuse_cache: Some(true),
+            ..Default::default()
+        };
+        let mut params = cand.resolve_params(&chat_cfg);
+        params.cache_salt = salt_a;
+        params.reuse_cache = true;
+        params.max_new_tokens = 4;
+        let thinking = cand.thinking_setup(&chat_cfg);
+        let plan = TurnPlan {
+            is_delta: false,
+            input_media: MediaCapabilities::IMAGES,
+            context_media: MediaCapabilities::IMAGES,
+            use_paged_attention: true,
+            decoder: DecoderPlan::Autoregressive,
+        };
+        let whole_args = WholeTurnArgs {
+            tokens: &a_turn2_img,
+            tokenizer: &tok,
+            eos_id: 0,
+            config: &chat_cfg,
+            params: &params,
+            thinking,
+            plan,
+            sink: None,
+            cancelled: None,
+            media: MediaInputs {
+                images: &[],
+                audio: &[],
+            },
+        };
+        let err_media = ChatBackend::run_multimodal_turn_owned(&mut cand, whole_args, vec![png])
+            .err()
+            .expect("missing vision weights must fail prepare_media_suffix_embeddings");
+        assert!(
+            err_media.reason.contains("omits vision weights"),
+            "expected vision load failure inside prime_prefix_state_inner, got: {}",
+            err_media.reason
+        );
+        assert!(cand.media_prefill.is_none());
+    }
+    assert_warm_ssd_owner_intact(&cand, "(c) media/ViT failure via run_multimodal_turn_owned");
+
+    // (d) Retry Owner A's continuation: MUST hit exact 244-token warm SSD KV
+    //     prefix (zero cold re-prefill) and match reference bit-exact!
+    let (ref_c2, ref_p2, ref_g2, ref_d2) = run_paged_turn(&mut reference, &a_turn2, 4, salt_a);
+    let (cand_c2, cand_p2, cand_g2, cand_d2) = run_paged_turn(&mut cand, &a_turn2, 4, salt_a);
+    assert_eq!(
+        cand_c2, a_frontier,
+        "retry after pre-commit aborts must hit warm 244-token SSD KV prefix with zero cold re-prefill"
+    );
+    assert_eq!(ref_c2, a_frontier);
+    assert_eq!(cand_g2, ref_g2);
+    assert_logits_bit_exact(&cand_p2, &ref_p2, "Test 17 Owner A retry Turn 2 prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_d2[i],
+            &ref_d2[i],
+            &format!("Test 17 Owner A retry Turn 2 decode {i}"),
+        );
+    }
+}
+
+/// Regression Test 18 (Codex Round 6 Finding #3): When Owner B submits a short
+/// image turn while Owner A holds an active warm `SsdKvPool`, `prime_prefix_state_inner`
+/// MUST prepare image embeddings and recheck cancellation BEFORE calling
+/// `deactivate_ssd_kv_and_restore_paged()`, so a failing ViT/media turn or early
+/// cancellation from Owner B leaves Owner A's `SsdKvPool`, ownership tuple, and
+/// parked `DecoderState` completely intact.
+#[test]
+fn ssd_kv_failed_short_image_turn_preserves_other_owners_warm_ssd_cache() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let salt_a = 1201u64;
+    let salt_b = 1202u64;
+
+    let ssd_plan = make_ssd_plan(c, 1024, 185, 36);
+    let mut cand = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
+    cand.in_chat_barrier = true;
+
+    let mut reference = build_inner(dir, c, 16, 16, 512, None, 1024);
+    reference.in_chat_barrier = true;
+
+    // 1. Establish warm SSD KV session for Owner A (seq 1): 240 prompt + 4 decode = 244 tokens.
+    cand.activate_paged_seq(1).unwrap();
+    reference.activate_paged_seq(1).unwrap();
+    let a_turn1 = varied_tokens(240, 0x3579_2468_CCCC_DDDD, c.vocab_size);
+    let (_, ref_p1, ref_g1, ref_d1) = run_paged_turn(&mut reference, &a_turn1, 4, salt_a);
+    let (cand_c1, cand_p1, cand_g1, cand_d1) = run_paged_turn(&mut cand, &a_turn1, 4, salt_a);
+    assert_eq!(cand_c1, 0);
+    assert_eq!(cand_g1, ref_g1);
+    assert_logits_bit_exact(&cand_p1, &ref_p1, "Test 18 Owner A Turn 1 prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_d1[i],
+            &ref_d1[i],
+            &format!("Test 18 Owner A Turn 1 decode {i}"),
+        );
+    }
+    let a_frontier = a_turn1.len() + cand_g1.len();
+    assert_eq!(a_frontier, 244);
+    assert!(cand.decoder.ssd_kv.is_some() && cand.decoder.paged.is_none());
+    assert_eq!(cand.ssd_kv_owner, Some((1, salt_a)));
+
+    // 2. Owner B (seq 2) activates (parking Owner A in `cand.rows[&1]`) and
+    //    submits a SHORT image turn (expands to 70 tokens <= physical 185) via
+    //    real `ChatBackend::run_multimodal_turn_owned`, failing deterministically
+    //    in `prepare_media_suffix_embeddings` (missing vision weights).
+    cand.activate_paged_seq(2).unwrap();
+    assert_eq!(cand.active_seq, Some(2));
+    assert!(cand.rows.contains_key(&1), "Owner A must be parked in rows");
+
+    let b_short_img_prompt = vec![
+        3u32,
+        4,
+        5,
+        mlx_core::vision::qwen::prompt::IMAGE_TOKEN_ID as u32,
+        6,
+        7,
+        8,
+    ];
+    let png = encode_test_png(32, 32, [12, 34, 56]);
+    {
+        let tok = Arc::clone(&cand.tokenizer);
+        let chat_cfg = ChatConfig {
+            cache_owner_id: Some("owner-b".to_string()),
+            max_new_tokens: Some(4),
+            temperature: Some(0.0),
+            reuse_cache: Some(true),
+            ..Default::default()
+        };
+        let mut params = cand.resolve_params(&chat_cfg);
+        params.cache_salt = salt_b;
+        params.reuse_cache = true;
+        params.max_new_tokens = 4;
+        let thinking = cand.thinking_setup(&chat_cfg);
+        let plan = TurnPlan {
+            is_delta: false,
+            input_media: MediaCapabilities::IMAGES,
+            context_media: MediaCapabilities::IMAGES,
+            use_paged_attention: true,
+            decoder: DecoderPlan::Autoregressive,
+        };
+        let whole_args = WholeTurnArgs {
+            tokens: &b_short_img_prompt,
+            tokenizer: &tok,
+            eos_id: 0,
+            config: &chat_cfg,
+            params: &params,
+            thinking,
+            plan,
+            sink: None,
+            cancelled: None,
+            media: MediaInputs {
+                images: &[],
+                audio: &[],
+            },
+        };
+        let err = ChatBackend::run_multimodal_turn_owned(&mut cand, whole_args, vec![png])
+            .err()
+            .expect("short image turn without vision weights must fail deterministically");
+        assert!(
+            err.reason.contains("omits vision weights"),
+            "expected vision load failure inside prime_prefix_state_inner, got: {}",
+            err.reason
+        );
+    }
+
+    // Owner A's warm `SsdKvPool`, ownership tuple, and parked state MUST remain intact!
+    assert!(cand.media_prefill.is_none());
+    assert!(
+        cand.decoder.ssd_kv.is_some()
+            && cand.decoder.paged.is_none()
+            && !cand.paged_restore_pending,
+        "failed short image turn from Owner B must NOT deactivate Owner A's warm SsdKvPool"
+    );
+    assert_eq!(
+        cand.ssd_kv_owner,
+        Some((1, salt_a)),
+        "Owner A must remain ssd_kv_owner"
+    );
+    assert!(
+        cand.rows.contains_key(&1),
+        "Owner A's parked DecoderState in rows must remain intact"
+    );
+    assert_eq!(
+        cand.active_seq, None,
+        "aborted non-owner B must have its active_seq cleared"
+    );
+    assert!(
+        cand.cached_token_history().is_empty(),
+        "aborted non-owner B must expose empty saved_history for barrier cleanup"
+    );
+
+    // 3. Owner A resumes (`activate_paged_seq(1)`) with a continuation: MUST hit
+    //    exact 244-token warm SSD KV prefix (zero cold re-prefill) and match
+    //    reference bit-exact!
+    cand.activate_paged_seq(1).unwrap();
+    let mut a_turn2 = a_turn1.clone();
+    a_turn2.extend_from_slice(&cand_g1);
+    assert_eq!(a_turn2.len(), a_frontier);
+    a_turn2.extend(varied_tokens(80, 0xDEAD_BEEF_1122_3344, c.vocab_size));
+
+    let (ref_c2, ref_p2, ref_g2, ref_d2) = run_paged_turn(&mut reference, &a_turn2, 4, salt_a);
+    let (cand_c2, cand_p2, cand_g2, cand_d2) = run_paged_turn(&mut cand, &a_turn2, 4, salt_a);
+    assert_eq!(
+        cand_c2, a_frontier,
+        "Owner A must resume warm from its SSD KV prefix at exact frontier"
+    );
+    assert_eq!(ref_c2, a_frontier);
+    assert_eq!(cand_g2, ref_g2);
+    assert_logits_bit_exact(&cand_p2, &ref_p2, "Test 18 Owner A Turn 2 prefill");
+    for i in 0..4 {
+        assert_logits_bit_exact(
+            &cand_d2[i],
+            &ref_d2[i],
+            &format!("Test 18 Owner A Turn 2 decode {i}"),
+        );
+    }
+}

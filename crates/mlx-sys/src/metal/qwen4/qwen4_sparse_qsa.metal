@@ -110,8 +110,6 @@ namespace {
 constant constexpr uint kSparseNoEntry = 0xffffffffu;
 #endif
 constant constexpr uint kSparseBlockTokens = 4u;
-constant constexpr uint kSparsePageTokens = 32u;
-constant constexpr uint kSparsePageBlocks = kSparsePageTokens / kSparseBlockTokens; // 8
 constant constexpr uint kSparseTileRows = 8u;
 constant constexpr uint kSparseKvHeads = 2u;
 constant constexpr uint kSparseHeadDim = 256u;
@@ -198,6 +196,7 @@ inline void qwen4_sparse_gather_kv(
     uint thread_index) {
   constexpr uint D = kSparseHeadDim;
   constexpr uint RowChunks = D * sizeof(CacheElement) / 16u;
+  const uint page_mask = (page_size >> 2u) - 1u;
   for (uint chunk = thread_index; chunk < Tokens * RowChunks; chunk += 256u) {
     const uint token = chunk / RowChunks;
     const uint slot = token / kSparseBlockTokens;
@@ -206,7 +205,7 @@ inline void qwen4_sparse_gather_kv(
     if (entry != kSparseNoEntry) {
       const uint block = entry >> 8u;
       const uint page_token =
-          (block % kSparsePageBlocks) * kSparseBlockTokens + (token % kSparseBlockTokens);
+          (block & page_mask) * kSparseBlockTokens + (token % kSparseBlockTokens);
       const ulong row_idx =
           (ulong(pages[slot]) * ulong(kSparseKvHeads) + ulong(kv_head)) * ulong(page_size) +
           ulong(page_token);
@@ -407,6 +406,10 @@ inline void qwen4_sparse_attn_split_impl(
     }
   }
 
+  const uint page_blocks = p.page_size >> 2u;
+  const uint page_shift = metal::ctz(page_blocks);
+  const uint page_mask = page_blocks - 1u;
+
   for (uint step = begin; step < end; step += Blocks) {
     if (thread_index < Blocks) {
       const uint idx = step + thread_index;
@@ -417,7 +420,7 @@ inline void qwen4_sparse_attn_split_impl(
       uint phys_page = 0u;
       if (entry != kSparseNoEntry) {
         const uint block = entry >> 8u;
-        const uint page_idx = block / kSparsePageBlocks;
+        const uint page_idx = block >> page_shift;
         if (block >= tile_history || page_idx >= p.max_pages) {
           entry = kSparseNoEntry;
         } else {
@@ -448,7 +451,7 @@ inline void qwen4_sparse_attn_split_impl(
         if (entry != kSparseNoEntry) {
           const uint block = entry >> 8u;
           const uint page_token =
-              (block % kSparsePageBlocks) * kSparseBlockTokens +
+              (block & page_mask) * kSparseBlockTokens +
               (thread_index % kSparseBlockTokens);
           const ulong sc_idx =
               (ulong(scratch.pages[slot_idx]) * ulong(kSparseKvHeads) + ulong(kv_head)) *
@@ -570,6 +573,7 @@ __attribute__((always_inline)) inline void qwen4_sparse_g8_gather_kv(
     uint d_offset,
     uint tid) {
   constexpr uint RowChunks = (DSlice * sizeof(T)) / 16u;
+  const uint page_mask = (page_size >> 2u) - 1u;
   for (uint chunk = tid; chunk < Tokens * RowChunks; chunk += Threads) {
     const uint token = chunk / RowChunks;
     const uint slot = token / kSparseBlockTokens;
@@ -578,7 +582,7 @@ __attribute__((always_inline)) inline void qwen4_sparse_g8_gather_kv(
     if (entry != kSparseNoEntry) {
       const uint block = entry >> 8u;
       const uint page_token =
-          (block % kSparsePageBlocks) * kSparseBlockTokens + (token % kSparseBlockTokens);
+          (block & page_mask) * kSparseBlockTokens + (token % kSparseBlockTokens);
       const ulong row_idx =
           (ulong(pages[slot]) * ulong(kSparseKvHeads) + ulong(kv_head)) * ulong(page_size) +
           ulong(page_token);
@@ -598,6 +602,7 @@ __attribute__((always_inline)) inline void qwen4_sparse_g8_load_entries(
     uint step,
     uint end,
     uint tile_history,
+    uint page_shift,
     uint max_pages,
     uint pool_blocks,
     uint tid) {
@@ -607,7 +612,7 @@ __attribute__((always_inline)) inline void qwen4_sparse_g8_load_entries(
     uint phys_page = 0u;
     if (entry != kSparseNoEntry) {
       const uint block = entry >> 8u;
-      const uint page_idx = block / kSparsePageBlocks;
+      const uint page_idx = block >> page_shift;
       if (block >= tile_history || page_idx >= max_pages) {
         entry = kSparseNoEntry;
       } else {
@@ -858,11 +863,15 @@ __attribute__((always_inline)) inline void qwen4_sparse_attn_q8_g8_nax_impl(
   device const uint* list =
       (p.block_stride > 0u) ? (entries_buf + ulong(tile) * ulong(p.block_stride)) : nullptr;
 
+  const uint page_blocks = p.page_size >> 2u;
+  const uint page_shift = metal::ctz(page_blocks);
+  const uint page_mask = page_blocks - 1u;
+
   uint buf = 0u;
   if (begin < end) {
     qwen4_sparse_g8_load_entries<8u>(
         s.entries[0], s.pages[0], list, block_table, begin, end, tile_history,
-        p.max_pages, p.pool_blocks, tid);
+        page_shift, p.max_pages, p.pool_blocks, tid);
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
@@ -880,7 +889,7 @@ __attribute__((always_inline)) inline void qwen4_sparse_attn_q8_g8_nax_impl(
         const ulong sci =
             (ulong(s.pages[buf][sl]) * ulong(kSparseKvHeads) + ulong(kv_head)) *
                 ulong(p.page_size) +
-            ulong((blk % kSparsePageBlocks) * kSparseBlockTokens + (tid % kSparseBlockTokens));
+            ulong((blk & page_mask) * kSparseBlockTokens + (tid % kSparseBlockTokens));
         ks = k_scales[sci];
         vs = v_scales[sci];
       }
@@ -925,7 +934,7 @@ __attribute__((always_inline)) inline void qwen4_sparse_attn_q8_g8_nax_impl(
     if (step + 8u < end) {
       qwen4_sparse_g8_load_entries<8u>(
           s.entries[next_buf], s.pages[next_buf], list, block_table, step + 8u, end,
-          tile_history, p.max_pages, p.pool_blocks, tid);
+          tile_history, page_shift, p.max_pages, p.pool_blocks, tid);
     }
 
     float resc0 = 1.0f;
@@ -1286,11 +1295,12 @@ __attribute__((always_inline)) inline void qwen4_sparse_attn_bf16_g8_nax_impl(
 
   device const uint* list =
       (p.block_stride > 0u) ? (entries_buf + ulong(tile) * ulong(p.block_stride)) : nullptr;
+  const uint page_shift = metal::ctz(p.page_size >> 2u);
   uint buf = 0u;
   if (begin < end) {
     qwen4_sparse_g8_load_entries<16u>(
         s.entries[0], s.pages[0], list, block_table, begin, end, tile_history,
-        p.max_pages, p.pool_blocks, tid);
+        page_shift, p.max_pages, p.pool_blocks, tid);
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
@@ -1342,7 +1352,7 @@ __attribute__((always_inline)) inline void qwen4_sparse_attn_bf16_g8_nax_impl(
     if (step + 16u < end) {
       qwen4_sparse_g8_load_entries<16u>(
           s.entries[next_buf], s.pages[next_buf], list, block_table, step + 16u, end,
-          tile_history, p.max_pages, p.pool_blocks, tid);
+          tile_history, page_shift, p.max_pages, p.pool_blocks, tid);
     }
 
     float sc0[8];
@@ -1749,13 +1759,17 @@ inline void qwen4_sparse_attn_simd_impl(
   device const uint* list =
       (p.block_stride > 0u) ? (entries_buf + ulong(tile) * ulong(p.block_stride)) : nullptr;
 
+  const uint page_blocks = p.page_size >> 2u;
+  const uint page_shift = metal::ctz(page_blocks);
+  const uint page_mask = page_blocks - 1u;
+
   for (uint idx = sg; idx < count; idx += 8u) {
     const uint entry = list ? list[idx] : ((idx << 8u) | AllRows);
     if (!((entry >> local_row) & 1u)) {
       continue;
     }
     const uint block = entry >> 8u;
-    const uint page_idx = block / kSparsePageBlocks;
+    const uint page_idx = block >> page_shift;
     if (page_idx >= p.max_pages) {
       continue;
     }
@@ -1765,7 +1779,7 @@ inline void qwen4_sparse_attn_simd_impl(
     }
     const uint phys_page = uint(pp);
     const uint tok0 = block * kSparseBlockTokens;
-    const uint page_tok0 = (block % kSparsePageBlocks) * kSparseBlockTokens;
+    const uint page_tok0 = (block & page_mask) * kSparseBlockTokens;
     for (uint off = 0u; off < kSparseBlockTokens; ++off) {
       if (tok0 + off >= causal_end) {
         break;
@@ -2717,4 +2731,11 @@ qwen4_block_indexer_k_pool_store(
       index_plane[ulong(slot) * ulong(D) + ulong(tid)] = out_val;
     }
   }
+}
+
+// Capability marker exported by metallibs whose Qwen4 sparse QSA attention
+// kernels honor dynamic `params.page_size` (including 4-token SSD KV pages)
+// rather than hardcoded 32-token pages.
+kernel void qwen4_sparse_qsa_varpage_v1(device uint* out [[buffer(0)]]) {
+  out[0] = 1u;
 }

@@ -55,6 +55,11 @@ pub struct ChatConfig {
     pub cache_root_owner_id: Option<String>,
     #[napi(ts_type = "number | undefined")]
     pub max_new_tokens: Option<i32>,
+    /// Internal provenance flag set by `ChatSession` when `max_new_tokens` was
+    /// synthesized from `omittedBudgetIsRestOfWindow` rather than explicitly
+    /// requested by the caller.
+    #[napi(ts_type = "boolean | undefined")]
+    pub max_new_tokens_is_default: Option<bool>,
     #[napi(ts_type = "number | undefined")]
     pub temperature: Option<f64>,
     #[napi(ts_type = "number | undefined")]
@@ -206,6 +211,19 @@ pub struct ChatConfig {
     /// `cache_control` block ends or multi-block leading user message splits).
     #[napi(ts_type = "PrefixBreakpointHint[] | undefined")]
     pub prefix_breakpoint_hints: Option<Vec<PrefixBreakpointHint>>,
+}
+
+impl ChatConfig {
+    /// Caller-specified explicit `max_new_tokens`, returning `None` when
+    /// `ChatSession` synthesized `max_new_tokens` from
+    /// `omittedBudgetIsRestOfWindow`.
+    pub fn explicit_max_new_tokens(&self) -> Option<i32> {
+        if self.max_new_tokens_is_default == Some(true) {
+            None
+        } else {
+            self.max_new_tokens
+        }
+    }
 }
 
 /// Unified chat result shared by all model variants (Qwen3, Qwen3.5, Qwen3.5 MoE).

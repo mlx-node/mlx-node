@@ -1217,6 +1217,12 @@ fn open_direct_metal_inner_with_kv(
         disk: None,
         telemetry: Arc::new(prefix_disk::Telemetry::default()),
         draft: None,
+        ssd_kv_plan: None,
+        ssd_kv_owner: None,
+        paged_restore_pending: false,
+        preserve_warm_paged_on_abort: false,
+        preserve_warm_ssd_on_abort: None,
+        turn_explicit_max_new_tokens: None,
     }
 }
 
@@ -1329,6 +1335,12 @@ fn end_to_end_metal_single_pass_ckpt_ram_and_ssd_restart() {
             disk: None,
             telemetry: Arc::new(prefix_disk::Telemetry::default()),
             draft: None,
+            ssd_kv_plan: None,
+            ssd_kv_owner: None,
+            paged_restore_pending: false,
+            preserve_warm_paged_on_abort: false,
+            preserve_warm_ssd_on_abort: None,
+            turn_explicit_max_new_tokens: None,
         };
         assert!(
             !legacy_inner.metal_single_pass_prefix_enabled(),
@@ -1931,6 +1943,12 @@ fn open_direct_metal_mm_inner(gguf_path: &Path, window: usize) -> Inner {
         disk: None,
         telemetry: Arc::new(prefix_disk::Telemetry::default()),
         draft: None,
+        ssd_kv_plan: None,
+        ssd_kv_owner: None,
+        paged_restore_pending: false,
+        preserve_warm_paged_on_abort: false,
+        preserve_warm_ssd_on_abort: None,
+        turn_explicit_max_new_tokens: None,
     };
     assert!(
         inner.metal_single_pass_prefix_enabled(),

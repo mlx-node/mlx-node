@@ -1122,6 +1122,8 @@ impl DsparkStepper for DraftStepper<'_> {
                     adapter
                         .rollback_last_tokens((total_written - keep) as u32)
                         .map_err(Error::from_reason)?;
+                } else if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+                    ssd_kv.rollback_to_len(position + keep)?;
                 }
                 self.decoder.restore_state(state);
                 let fused = self.draft.fuse_context(&rows)?;
@@ -1161,6 +1163,9 @@ impl DsparkStepper for DraftStepper<'_> {
                 self.decoder,
                 self.decoder.history.len().saturating_add(rows),
             )?;
+        }
+        if self.decoder.ssd_kv.is_some() {
+            return Ok(true);
         }
         let Some(adapter) = self.decoder.paged.as_mut() else {
             return Ok(true);

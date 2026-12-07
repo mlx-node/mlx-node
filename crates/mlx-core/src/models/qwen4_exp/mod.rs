@@ -18,6 +18,7 @@ pub mod prefix_disk;
 pub mod prefix_state;
 pub mod route_plan;
 pub mod row_fetch;
+pub mod ssd_kv;
 pub mod weights;
 
 pub const MAX_PREFILL_CHUNK: usize = 1024;
@@ -390,6 +391,35 @@ pub struct Inner {
     /// only in a scheduled turn that `draft_turn` admits at the turn's
     /// start.
     pub draft: Option<decoder::DraftSlot>,
+    /// Planned SSD-backed KV swap pool extending physical RAM capacity up to
+    /// 256K tokens on tight-RAM Metal loads without evicting routed experts.
+    pub ssd_kv_plan: Option<load_plan::SsdKvPlan>,
+    /// Live `(SeqId, cache_salt)` currently owning `decoder.ssd_kv` when active.
+    pub ssd_kv_owner: Option<(crate::transformer::paged_kv_cache_adapter::SeqId, u64)>,
+    /// True after dropping `decoder.paged` or `decoder.ssd_kv` during a pool
+    /// switch until either `decoder.ssd_kv` or `decoder.paged` is installed
+    /// again. Blocks silent fallback to flat KV and forces recovery on the
+    /// next turn or `reset_caches`.
+    pub paged_restore_pending: bool,
+    /// Set by `prime_prefix_state_inner` when an SSD KV pre-commit check or
+    /// activation fails BEFORE releasing live requests or dropping
+    /// `LayerKVPool`. Consumed by `abort_paged_turn` so the error exit of
+    /// `run_paged_turn` preserves the caller's intact warm `LayerKVPool`
+    /// session instead of destroying it.
+    pub preserve_warm_paged_on_abort: bool,
+    /// Set by `prime_prefix_state_inner` when a pre-commit check (such as
+    /// `context_length_exceeded`, early cancellation, or lazy ViT failure)
+    /// fails BEFORE mutating the active owner's healthy warm `SsdKvPool` or
+    /// `decoder.history`. Consumed by `abort_paged_turn` so the error exit
+    /// preserves the owner's warm SSD KV frontier instead of tearing it down.
+    pub preserve_warm_ssd_on_abort: Option<crate::transformer::paged_kv_cache_adapter::SeqId>,
+    /// Caller-specified explicit `max_new_tokens` (> 0) for the active whole
+    /// turn (`ChatBackend::run_paged_turn` / `run_media_owned`), captured
+    /// before rest-of-window budget clamping fills `config.max_new_tokens`.
+    /// Lets `prime_prefix_state_inner` mirror `turn_requires_exclusive_ssd_kv`
+    /// 1:1 (migrating explicit-output-crossing turns at prime before prefill
+    /// mutates a warm prefix) without forcing omitted-budget turns onto SSD KV.
+    pub turn_explicit_max_new_tokens: Option<usize>,
 }
 
 impl Drop for Inner {
@@ -423,6 +453,13 @@ pub fn disk_plan(
 }
 
 impl Inner {
+    /// Whether this model runs with a KV pool (an active `LayerKVPool`, an
+    /// active `SsdKvPool`, or a pending paged-pool restore after a failed pool
+    /// transition so turns never silently fall back to flat KV).
+    #[inline]
+    pub fn has_kv_pool(&self) -> bool {
+        self.decoder.has_kv_pool() || self.paged_restore_pending
+    }
     /// Opens the stored states' tier of `options` and hands its store to the
     /// adapter for the states' KV blocks: persistent, a namespace directory
     /// of the checkpoint `identity` and the math the fingerprint binds, where
@@ -530,6 +567,12 @@ impl Inner {
             .paged
             .as_ref()
             .and_then(|adapter| adapter.pool_allocated_bytes().ok())
+            .or_else(|| {
+                self.decoder
+                    .ssd_kv
+                    .as_ref()
+                    .map(ssd_kv::SsdKvPool::allocated_bytes)
+            })
             .unwrap_or(0);
         let ledgered = self
             .decoder
@@ -693,9 +736,9 @@ impl ChatBackend for Inner {
     }
     fn execution_plan(&self) -> crate::engine::plan::ExecutionPlan {
         use crate::engine::plan::*;
+        let has_kv = self.has_kv_pool();
         let speculative = if self.draft.is_some() {
-            let paged = self.decoder.paged.is_some();
-            let media_caps = if paged {
+            let media_caps = if has_kv {
                 MediaCapabilities::IMAGES
             } else {
                 MediaCapabilities::NONE
@@ -704,7 +747,7 @@ impl ChatBackend for Inner {
                 kind: SpeculativeKind::DraftModel,
                 supported_input_media: media_caps,
                 supported_context_media: media_caps,
-                supports_paged_attention: paged,
+                supports_paged_attention: has_kv,
                 supports_streaming: true,
             })
         } else if self.has_mtp && self.decoder.paged.is_some() {
@@ -727,7 +770,7 @@ impl ChatBackend for Inner {
                 },
                 MediaCapabilities::IMAGES,
             ),
-            paged_attention: self.decoder.paged.as_ref().map(|_| PagedAttentionPlan {
+            paged_attention: has_kv.then_some(PagedAttentionPlan {
                 supports_delta: true,
             }),
             speculative,
@@ -737,7 +780,7 @@ impl ChatBackend for Inner {
         &mut self,
         args: &mut crate::engine::backend::WholeTurnArgs<'_>,
     ) -> Result<crate::engine::backend::TurnOutput> {
-        if self.decoder.paged.is_none()
+        if !self.has_kv_pool()
             && matches!(
                 args.plan.decoder,
                 crate::engine::plan::DecoderPlan::Speculative(
@@ -755,6 +798,7 @@ impl ChatBackend for Inner {
         &mut self,
         args: &mut crate::engine::backend::WholeTurnArgs<'_>,
     ) -> Result<crate::engine::backend::TurnOutput> {
+        self.ensure_kv_pool_restored()?;
         // Native MTP runs only on the scheduled lane; an ownerless MTP request
         // that lands here would otherwise decode AR under `enableMtp: true`.
         if matches!(
@@ -772,6 +816,27 @@ impl ChatBackend for Inner {
                 },
             ));
         }
+        let explicit_max_new = args
+            .config
+            .explicit_max_new_tokens()
+            .filter(|&m| m > 0)
+            .map(|m| m as usize);
+        let clamped_budget = if self.ssd_kv_plan.is_some() {
+            let effective_window = self.effective_context_limit().min(u32::MAX as usize) as u32;
+            let max_output = crate::engine::scheduler::context_output_budget(
+                args.tokens.len(),
+                effective_window,
+            )?;
+            let mut clamped_params = args.params.clone();
+            clamped_params.max_new_tokens = clamped_params
+                .max_new_tokens
+                .min(i32::try_from(max_output).unwrap_or(i32::MAX));
+            let mut clamped_config = args.config.clone();
+            clamped_config.max_new_tokens = Some(clamped_params.max_new_tokens);
+            Some((clamped_params, clamped_config))
+        } else {
+            None
+        };
         let arm_draft = matches!(
             args.plan.decoder,
             crate::engine::plan::DecoderPlan::Speculative(
@@ -782,7 +847,25 @@ impl ChatBackend for Inner {
         if arm_draft {
             self.arm_exclusive_draft_turn()?;
         }
-        let result = crate::engine::paged_turn::run_paged_turn(self, args);
+        self.turn_explicit_max_new_tokens = explicit_max_new;
+        let result = if let Some((ref clamped_params, ref clamped_config)) = clamped_budget {
+            let mut clamped_args = crate::engine::backend::WholeTurnArgs {
+                tokens: args.tokens,
+                tokenizer: args.tokenizer,
+                eos_id: args.eos_id,
+                config: clamped_config,
+                params: clamped_params,
+                thinking: args.thinking,
+                plan: args.plan,
+                sink: args.sink,
+                cancelled: args.cancelled,
+                media: args.media,
+            };
+            crate::engine::paged_turn::run_paged_turn(self, &mut clamped_args)
+        } else {
+            crate::engine::paged_turn::run_paged_turn(self, args)
+        };
+        self.turn_explicit_max_new_tokens = None;
         self.disarm_exclusive_draft_turn();
         result
     }
@@ -793,6 +876,7 @@ impl ChatBackend for Inner {
         &mut self,
         args: &mut crate::engine::backend::WholeTurnArgs<'_>,
     ) -> Result<crate::engine::backend::TurnOutput> {
+        self.ensure_kv_pool_restored()?;
         let images = args.media.images.to_vec();
         self.run_media_owned(args, images)
     }
@@ -801,6 +885,7 @@ impl ChatBackend for Inner {
         mut args: crate::engine::backend::WholeTurnArgs<'_>,
         images: Vec<Vec<u8>>,
     ) -> Result<crate::engine::backend::TurnOutput> {
+        self.ensure_kv_pool_restored()?;
         self.run_media_owned(&mut args, images)
     }
     fn session_media(&self) -> crate::engine::plan::MediaCapabilities {
@@ -818,13 +903,20 @@ impl ChatBackend for Inner {
         if !audio.is_empty() || self.decoder.media_digests != words {
             return false;
         }
-        match (self.pending_turn_salt.get(), self.decoder.paged.as_ref()) {
-            (Some(salt), Some(adapter)) => {
-                let seq = self.active_seq.unwrap_or(0);
-                adapter.is_live_for_continue_for(seq)
-                    && adapter.request_cache_salt_for(seq) == Some(salt)
+        match self.pending_turn_salt.get() {
+            Some(salt) if self.decoder.ssd_kv.is_some() => {
+                self.ssd_kv_owner == Some((self.active_seq.unwrap_or(0), salt))
             }
-            _ => true,
+            Some(_) if self.paged_restore_pending => false,
+            Some(salt) => match self.decoder.paged.as_ref() {
+                Some(adapter) => {
+                    let seq = self.active_seq.unwrap_or(0);
+                    adapter.is_live_for_continue_for(seq)
+                        && adapter.request_cache_salt_for(seq) == Some(salt)
+                }
+                None => true,
+            },
+            None => true,
         }
     }
     fn template_history_comparison_tokens<'a>(
@@ -911,18 +1003,21 @@ impl ChatBackend for Inner {
         v
     }
     fn context_window(&self) -> Option<u32> {
-        self.decoder
-            .paged
-            .is_none()
-            .then(|| self.decoder.context_window.min(u32::MAX as usize) as u32)
+        (!self.has_kv_pool()).then(|| self.decoder.context_window.min(u32::MAX as usize) as u32)
     }
     fn cached_token_history(&self) -> &[u32] {
         self.saved_history_slice()
     }
     fn reset_caches(&mut self, scope: ResetScope) -> Result<()> {
+        self.preserve_warm_paged_on_abort = false;
+        self.preserve_warm_ssd_on_abort = None;
+        self.turn_explicit_max_new_tokens = None;
         if let Some(adapter) = &mut self.decoder.paged {
             paged::drain_paged_writes_before_release(adapter);
         } else {
+            if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
+                ssd_kv.discard_pending_gpu_writes();
+            }
             paged::synchronize_gpu_streams();
         }
         if matches!(scope, ResetScope::Command) {
@@ -949,11 +1044,18 @@ impl ChatBackend for Inner {
                 disk.reset();
             }
             self.telemetry.sync(&self.prefix_states);
-            if let Some(adapter) = &mut self.decoder.paged {
+            self.decoder.reset();
+            self.clear_saved_history();
+            if self.decoder.ssd_kv.is_some() {
+                self.deactivate_ssd_kv_and_restore_paged()?;
+            } else if self.paged_restore_pending {
+                self.ensure_kv_pool_restored()?;
+            } else if let Some(adapter) = &mut self.decoder.paged {
                 adapter
                     .release_request_and_purge_prefix_cache()
                     .map_err(Error::from_reason)?;
             }
+            return Ok(());
         }
         self.decoder.reset();
         self.clear_saved_history();
@@ -1599,6 +1701,7 @@ impl Qwen4ExpModel {
                         has_paged_cache,
                         context_limits,
                         effective_has_mtp,
+                        ssd_kv_plan,
                     ),
                     draft,
                 ) = load_target_with_auto_draft_fallback(
@@ -1675,7 +1778,7 @@ impl Qwen4ExpModel {
                                 }
                             }
                         } else {
-                            match load_plan::plan_store_with_margin(
+                            match load_plan::plan_store_with_ssd_kv_policy(
                                 LABEL,
                                 &config,
                                 &inventory,
@@ -1734,7 +1837,7 @@ impl Qwen4ExpModel {
                         }
                         decoder.weights.prepare_hot()?;
                         decoder.weights.prepare_post_hot_banks()?;
-                        let (pool_guard, memory_plan, pool_bytes) = {
+                        let (pool_guard, memory_plan, pool_bytes, ssd_kv_plan) = {
                             let _growth_guard = crate::cache_limit::pool_growth_lock()
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner());
@@ -1806,10 +1909,26 @@ impl Qwen4ExpModel {
                                                     .ok()
                                                 })
                                                 .is_some_and(|plan| {
-                                                    load_plan::check_context(
+                                                    let q4_ssd_kv = if use_paged {
+                                                        plan.pool.as_ref().and_then(|pool_plan| {
+                                                            load_plan::SsdKvPlan::resolve(
+                                                                &config,
+                                                                pool_plan,
+                                                                effective_has_mtp,
+                                                                disk,
+                                                                max_context,
+                                                                crate::accelerator::host_has_metal(
+                                                                ),
+                                                            )
+                                                        })
+                                                    } else {
+                                                        None
+                                                    };
+                                                    load_plan::check_context_with_ssd_kv(
                                                         LABEL,
                                                         &plan,
                                                         max_context,
+                                                        q4_ssd_kv,
                                                     )
                                                     .is_ok()
                                                         && plan.pool.is_some()
@@ -1871,7 +1990,26 @@ impl Qwen4ExpModel {
                                 decision.allowance,
                                 &mut |bytes| weights.lower_store_cap(bytes),
                             )?;
-                            load_plan::check_context(LABEL, &plan, max_context)?;
+                            let ssd_kv_plan = if use_paged {
+                                plan.pool.as_ref().and_then(|pool_plan| {
+                                    load_plan::SsdKvPlan::resolve(
+                                        &config,
+                                        pool_plan,
+                                        effective_has_mtp,
+                                        disk,
+                                        max_context,
+                                        crate::accelerator::host_has_metal(),
+                                    )
+                                })
+                            } else {
+                                None
+                            };
+                            load_plan::check_context_with_ssd_kv(
+                                LABEL,
+                                &plan,
+                                max_context,
+                                ssd_kv_plan,
+                            )?;
                             let pool_plan = plan.pool.ok_or_else(|| {
                                 Error::from_reason(format!(
                                     "{LABEL} memory plan: the load planned no pool"
@@ -1890,7 +2028,7 @@ impl Qwen4ExpModel {
                                 decoder.paged = Some(adapter);
                                 let guard =
                                     crate::cache_limit::coordinator().register_pool(pool_bytes);
-                                (Some(guard), plan, pool_bytes)
+                                (Some(guard), plan, pool_bytes, ssd_kv_plan)
                             } else {
                                 tracing::info!(
                                     "{LABEL} flat KV cache: kv_format={}, window={} tokens",
@@ -1898,7 +2036,7 @@ impl Qwen4ExpModel {
                                     pool_plan.lane.window.maximum()
                                 );
                                 decoder.paged = None;
-                                (None, plan, 0)
+                                (None, plan, 0, None)
                             }
                         };
                         if let (Some(adapter), Some(guard)) =
@@ -1924,6 +2062,21 @@ impl Qwen4ExpModel {
                         if !has_paged_cache {
                             context_limits.paged_block_capacity = 0;
                         }
+                        if let Some(ssd_plan) = ssd_kv_plan {
+                            let cap = max_context.unwrap_or_else(|| config.served_context_tokens());
+                            context_limits.effective_window_tokens =
+                                ssd_plan.virtual_window_tokens.min(cap);
+                            tracing::info!(
+                                "{LABEL} ssd_kv: virtual_window={} tokens (physical_ram={} tokens, hot_slots={}/layer [~{} tokens], index={:.1} MiB, budget={:.1} MiB)",
+                                context_limits.effective_window_tokens,
+                                ssd_plan.physical_window_tokens,
+                                ssd_plan.hot_slots_per_layer,
+                                u64::from(ssd_plan.hot_slots_per_layer)
+                                    .saturating_mul(ssd_kv::SSD_KV_PAGE_TOKENS as u64),
+                                ssd_plan.index_bytes as f64 / (1024.0 * 1024.0),
+                                ssd_plan.budget_bytes as f64 / (1024.0 * 1024.0),
+                            );
+                        }
                         decoder
                             .weights
                             .set_active_ceiling(memory_plan.ceiling_bytes());
@@ -1945,6 +2098,7 @@ impl Qwen4ExpModel {
                             has_paged_cache,
                             context_limits,
                             effective_has_mtp,
+                            ssd_kv_plan,
                         )))
                     },
                     |dropped| {
@@ -1989,6 +2143,12 @@ impl Qwen4ExpModel {
                     disk: None,
                     telemetry: Arc::clone(&telemetry),
                     draft: None,
+                    ssd_kv_plan,
+                    ssd_kv_owner: None,
+                    paged_restore_pending: false,
+                    preserve_warm_paged_on_abort: false,
+                    preserve_warm_ssd_on_abort: None,
+                    turn_explicit_max_new_tokens: None,
                 };
                 let has_draft = draft.is_some();
                 inner.set_draft(draft)?;
