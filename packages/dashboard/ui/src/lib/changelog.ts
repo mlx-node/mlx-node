@@ -80,7 +80,7 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
       },
       {
         type: 'new',
-        text: 'The Name in Settings › Remote is the name other Macs see. In Saved hosts, a Mac on your network shows Nearby; in Nearby Macs, a Mac that uses this one shows Uses this Mac.',
+        text: 'The Name in Settings › Remote is the name other Macs see, and a new Name reaches your paired Macs. A paired Mac on your network shows Nearby, and in Nearby Macs a Mac that uses this one shows Uses this Mac.',
         pr: 515,
       },
       {
