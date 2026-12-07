@@ -9,25 +9,56 @@ test = false
 doctest = false
 
 [dev-dependencies]
+base64-simd = { workspace = true }
+futures = { workspace = true }
 half = { workspace = true }
 image = { workspace = true }
 libc = { workspace = true }
+memchr = { workspace = true }
+minijinja = { workspace = true }
+mlx-audio = { workspace = true }
+mlx-clairic = { workspace = true }
 # Run with `-p mlx-core-tests`. Cargo merges features per invocation, so in a
 # `--workspace` run every mlx-core test target links the `test-hooks` lib; CI
 # excludes this crate there and runs it in its own job.
 mlx-core = { workspace = true, features = ["test-hooks"] }
+mlx-db = { workspace = true }
 # `mlx-core`'s own unit tests build `mlx-paged-attn` with `test-hooks` (its
 # dev-dependency); its cold-cache paths branch on it.
 mlx-paged-attn = { workspace = true, features = ["test-hooks"] }
 mlx-sys = { workspace = true }
+mlx-tts = { workspace = true }
 napi = { workspace = true }
+parquet = { workspace = true }
 rand = { workspace = true }
+regex = { workspace = true }
+rust_xlsxwriter = { workspace = true }
+rustfft = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+sqlx = { workspace = true }
 tokenizers = { workspace = true }
 tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+unicode-ident = { workspace = true }
+unicode-normalization = { workspace = true }
+unicode-width = { workspace = true }
 uuid = { workspace = true }
+zip = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 mlx-metal = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Security_Cryptography",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+] }
