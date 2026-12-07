@@ -20,11 +20,27 @@ export function dotLabel(index: number, count: number, title: string): string {
   return fill(WHATS_NEW.dotLabel, { n: index + 1, count, title });
 }
 
-/** The highlight that carries `key`'s demo, released or not. */
+/** The site's words for a demo that no changelog highlight carries. */
+const SITE_HIGHLIGHTS: Partial<Record<DemoKey, ChangelogHighlight>> = {
+  'peek-dev-server': {
+    title: 'Your dev server, live in Peek',
+    text: 'When the agent starts a dev server, click its localhost chip to open the page beside the chat. Ask for a change and watch the page update.',
+    demo: 'peek-dev-server',
+  },
+  'code-preview': {
+    title: 'Preview HTML from a code block',
+    text: 'Finished HTML and SVG code blocks get a Preview button. The page runs in its own sandbox, with no access to the app or your sign-ins.',
+    demo: 'code-preview',
+  },
+};
+
+/** The highlight that carries `key`'s demo, released or not, else the site's own words for it. */
 export function highlightOf(key: DemoKey): ChangelogHighlight {
   for (const entry of CHANGELOG) {
     for (const highlight of entry.highlights) if (highlight.demo === key) return highlight;
   }
+  const own = SITE_HIGHLIGHTS[key];
+  if (own !== undefined) return own;
   throw new Error(`portato: no changelog highlight has the ${key} demo`);
 }
 
