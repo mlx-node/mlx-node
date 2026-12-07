@@ -393,6 +393,13 @@ impl CacheLimitCoordinator {
         state.decode_limits.values().copied().min()
     }
 
+    /// Currently applied MLX free-buffer cache cap in bytes, if the
+    /// coordinator has applied a policy or scoped ceiling.
+    pub fn active_cap_bytes(&self) -> Option<usize> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.limit.last_applied
+    }
+
     /// Register a model's weight-byte footprint and return an RAII
     /// guard that unregisters it on drop.
     ///

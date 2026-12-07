@@ -13,9 +13,345 @@ use std::io;
 use std::mem::ManuallyDrop;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
+
+/// Fixed row width (in BF16 `u16` elements = 256 B/row) served by [`PleRowCache`].
+pub const PLE_ROW_CACHE_WIDTH: usize = 128;
+/// Number of independent `RwLock` shards in [`PleRowCache`] (64 shards -> near-zero
+/// contention across 16 concurrent worker threads).
+pub const PLE_ROW_CACHE_SHARDS: usize = 64;
+/// Set associativity per shard in [`PleRowCache`] (8-way CLOCK).
+pub const PLE_ROW_CACHE_WAYS: usize = 8;
+/// Default [`PleRowCache`] payload size on >= 32 GiB hosts (32 MiB = 131,072 rows).
+pub const PLE_ROW_CACHE_DEFAULT_MB: usize = 32;
+
+/// Auto-size [`PleRowCache`] payload (MiB) from host physical memory:
+/// - `>= 32 GiB`: 32 MiB (131,072 rows × 256 B)
+/// - `>= 24 GiB`: 16 MiB (65,536 rows × 256 B)
+/// - `< 24 GiB` (`<= 16 GiB`): 0 MiB (disabled)
+#[inline]
+pub const fn ple_cache_mb_for_physical_bytes(phys_bytes: u64) -> usize {
+    const GIB: u64 = 1u64 << 30;
+    if phys_bytes >= 32 * GIB {
+        PLE_ROW_CACHE_DEFAULT_MB
+    } else if phys_bytes >= 24 * GIB {
+        16
+    } else {
+        0
+    }
+}
+
+/// Resolve [`PleRowCache`] payload budget (MiB), respecting `MLX_QWEN4_PLE_CACHE_MB`
+/// (`0` disables) before falling back to host-RAM auto-sizing.
+pub fn default_ple_cache_mb() -> usize {
+    if let Ok(v) = std::env::var("MLX_QWEN4_PLE_CACHE_MB")
+        && let Ok(mb) = v.trim().parse::<usize>()
+    {
+        return mb.min(4096);
+    }
+    let phys_bytes = crate::utils::host::physical_memory().unwrap_or(32u64 << 30);
+    ple_cache_mb_for_physical_bytes(phys_bytes)
+}
+
+#[inline]
+fn mix_cache_key(table_id: u32, row_id: u32) -> u64 {
+    let mut x = ((table_id as u64) << 32) | (row_id as u64);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+struct CacheSet {
+    /// Packed `(table_id, row_id)` tags (`table_id == 0` marks an empty way).
+    keys: [(u32, u32); PLE_ROW_CACHE_WAYS],
+    /// Per-way CLOCK reference bits (`1 << way`), updated atomically on read hits.
+    ref_bits: AtomicU8,
+    /// CLOCK replacement hand (`0..PLE_ROW_CACHE_WAYS`).
+    hand: u8,
+}
+
+impl CacheSet {
+    fn new() -> Self {
+        Self {
+            keys: [(0, 0); PLE_ROW_CACHE_WAYS],
+            ref_bits: AtomicU8::new(0),
+            hand: 0,
+        }
+    }
+}
+
+struct CacheShard {
+    sets: Vec<CacheSet>,
+    /// Fixed-allocation contiguous BF16 row slab (`sets.len() * 8` rows × 256 B).
+    payload: Vec<[u16; PLE_ROW_CACHE_WIDTH]>,
+}
+
+impl CacheShard {
+    fn new(sets_per_shard: usize) -> Self {
+        let mut sets = Vec::with_capacity(sets_per_shard);
+        for _ in 0..sets_per_shard {
+            sets.push(CacheSet::new());
+        }
+        let payload = vec![[0u16; PLE_ROW_CACHE_WIDTH]; sets_per_shard * PLE_ROW_CACHE_WAYS];
+        Self { sets, payload }
+    }
+
+    fn clear(&mut self) {
+        for set in &mut self.sets {
+            set.keys = [(0, 0); PLE_ROW_CACHE_WAYS];
+            set.ref_bits.store(0, Ordering::Relaxed);
+            set.hand = 0;
+        }
+    }
+}
+
+/// Fixed-allocation 64-shard, 8-way set-associative CLOCK slab cache for decoded
+/// `width == 128` BF16 PLE rows (`256 B/row`), keyed by `(table_id, row_id)`.
+pub struct PleRowCache {
+    shards: Vec<RwLock<CacheShard>>,
+    sets_per_shard: usize,
+    /// Non-zero bitmask (`sets_per_shard - 1`) when `sets_per_shard` is a power of 2.
+    set_mask: usize,
+    /// Registered table identities mapping `TableIdentity -> table_id` (`1..=N`).
+    tables: RwLock<Vec<TableIdentity>>,
+}
+
+impl PleRowCache {
+    /// Allocate a [`PleRowCache`] with `cache_mb` MiB of BF16 row payload
+    /// (`0` disables the cache with zero slab allocation).
+    pub fn new(cache_mb: usize) -> Self {
+        if cache_mb == 0 {
+            return Self::disabled();
+        }
+        let row_bytes = PLE_ROW_CACHE_WIDTH * std::mem::size_of::<u16>();
+        let total_rows = cache_mb.saturating_mul(1024 * 1024) / row_bytes;
+        let sets_per_shard = (total_rows / (PLE_ROW_CACHE_SHARDS * PLE_ROW_CACHE_WAYS)).max(1);
+        Self::with_sets_per_shard(sets_per_shard)
+    }
+
+    pub fn disabled() -> Self {
+        Self {
+            shards: Vec::new(),
+            sets_per_shard: 0,
+            set_mask: 0,
+            tables: RwLock::new(Vec::new()),
+        }
+    }
+
+    /// Allocate a [`PleRowCache`] with an exact number of 8-way sets per shard
+    /// (useful for deterministic CLOCK eviction unit tests).
+    pub fn with_sets_per_shard(sets_per_shard: usize) -> Self {
+        if sets_per_shard == 0 {
+            return Self::disabled();
+        }
+        let mut shards = Vec::with_capacity(PLE_ROW_CACHE_SHARDS);
+        for _ in 0..PLE_ROW_CACHE_SHARDS {
+            shards.push(RwLock::new(CacheShard::new(sets_per_shard)));
+        }
+        let set_mask = if sets_per_shard.is_power_of_two() {
+            sets_per_shard - 1
+        } else {
+            0
+        };
+        Self {
+            shards,
+            sets_per_shard,
+            set_mask,
+            tables: RwLock::new(Vec::new()),
+        }
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.sets_per_shard > 0
+    }
+
+    #[inline]
+    pub fn capacity_rows(&self) -> usize {
+        self.sets_per_shard
+            .saturating_mul(PLE_ROW_CACHE_SHARDS)
+            .saturating_mul(PLE_ROW_CACHE_WAYS)
+    }
+
+    #[inline]
+    fn locate(&self, table_id: u32, row_id: u32) -> (usize, usize) {
+        let h = mix_cache_key(table_id, row_id);
+        let shard_idx = (h as usize) & (PLE_ROW_CACHE_SHARDS - 1);
+        let upper = (h >> 6) as usize;
+        let set_idx = if self.sets_per_shard == 1 {
+            0
+        } else if self.set_mask != 0 {
+            upper & self.set_mask
+        } else {
+            upper % self.sets_per_shard
+        };
+        (shard_idx, set_idx)
+    }
+
+    /// Resolve or assign a non-zero `table_id` for `table`. Returns `0` when the
+    /// cache is disabled or `table.width != PLE_ROW_CACHE_WIDTH`.
+    pub fn register_table(&self, table: &TableIdentity) -> u32 {
+        if !self.is_enabled() || table.width != PLE_ROW_CACHE_WIDTH {
+            return 0;
+        }
+        {
+            let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
+            for (idx, existing) in tables.iter().enumerate() {
+                if existing.table_offset == table.table_offset
+                    && existing.format == table.format
+                    && existing.width == table.width
+                    && existing.row_bytes == table.row_bytes
+                    && existing.path == table.path
+                {
+                    return (idx + 1) as u32;
+                }
+            }
+        }
+        let mut tables = self.tables.write().unwrap_or_else(|e| e.into_inner());
+        for (idx, existing) in tables.iter().enumerate() {
+            if existing.table_offset == table.table_offset
+                && existing.format == table.format
+                && existing.width == table.width
+                && existing.row_bytes == table.row_bytes
+                && existing.path == table.path
+            {
+                return (idx + 1) as u32;
+            }
+        }
+        if tables.len() >= (u32::MAX as usize) - 1 {
+            for shard in &self.shards {
+                shard.write().unwrap_or_else(|e| e.into_inner()).clear();
+            }
+            tables.clear();
+        }
+        tables.push(table.clone());
+        tables.len() as u32
+    }
+
+    /// Look up `(table_id, row_id)` under a shared shard read lock, copying 256 B
+    /// directly into `dst` and setting its CLOCK reference bit atomically on hit.
+    #[inline]
+    pub fn get(&self, table_id: u32, row_id: usize, dst: &mut [u16]) -> bool {
+        if table_id == 0 || !self.is_enabled() || dst.len() != PLE_ROW_CACHE_WIDTH {
+            return false;
+        }
+        let Ok(row_u32) = u32::try_from(row_id) else {
+            return false;
+        };
+        let (shard_idx, set_idx) = self.locate(table_id, row_u32);
+        let shard = self.shards[shard_idx]
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let set = &shard.sets[set_idx];
+        let target = (table_id, row_u32);
+        for w in 0..PLE_ROW_CACHE_WAYS {
+            if set.keys[w] == target {
+                let bit = 1u8 << w;
+                if (set.ref_bits.load(Ordering::Relaxed) & bit) == 0 {
+                    set.ref_bits.fetch_or(bit, Ordering::Relaxed);
+                }
+                let slot = set_idx * PLE_ROW_CACHE_WAYS + w;
+                dst.copy_from_slice(&shard.payload[slot]);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Non-mutating presence check (does not set CLOCK reference bits so
+    /// background page-cache prefetch probes do not mark cold entries hot).
+    #[inline]
+    pub fn contains(&self, table_id: u32, row_id: usize) -> bool {
+        if table_id == 0 || !self.is_enabled() {
+            return false;
+        }
+        let Ok(row_u32) = u32::try_from(row_id) else {
+            return false;
+        };
+        let (shard_idx, set_idx) = self.locate(table_id, row_u32);
+        let shard = self.shards[shard_idx]
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let set = &shard.sets[set_idx];
+        let target = (table_id, row_u32);
+        set.keys.contains(&target)
+    }
+
+    /// Insert one decoded BF16 row into its shard/set using 8-way CLOCK eviction.
+    #[inline]
+    pub fn insert(&self, table_id: u32, row_id: usize, src: &[u16]) {
+        if table_id == 0 || !self.is_enabled() || src.len() != PLE_ROW_CACHE_WIDTH {
+            return;
+        }
+        let Ok(row_u32) = u32::try_from(row_id) else {
+            return;
+        };
+        let (shard_idx, set_idx) = self.locate(table_id, row_u32);
+        let mut shard = self.shards[shard_idx]
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let target = (table_id, row_u32);
+        let base = set_idx * PLE_ROW_CACHE_WAYS;
+        let mut first_empty: Option<usize> = None;
+        {
+            let set = &shard.sets[set_idx];
+            for w in 0..PLE_ROW_CACHE_WAYS {
+                let k = set.keys[w];
+                if k == target {
+                    let bit = 1u8 << w;
+                    set.ref_bits.fetch_or(bit, Ordering::Relaxed);
+                    shard.payload[base + w].copy_from_slice(src);
+                    return;
+                }
+                if k.0 == 0 && first_empty.is_none() {
+                    first_empty = Some(w);
+                }
+            }
+        }
+        let victim = if let Some(empty_w) = first_empty {
+            let set = &mut shard.sets[set_idx];
+            set.keys[empty_w] = target;
+            let cur = set.ref_bits.load(Ordering::Relaxed);
+            set.ref_bits
+                .store(cur & !(1u8 << empty_w), Ordering::Relaxed);
+            empty_w
+        } else {
+            let set = &mut shard.sets[set_idx];
+            let mut ref_bits = set.ref_bits.load(Ordering::Relaxed);
+            let mut hand = set.hand as usize;
+            let chosen = loop {
+                let w = hand;
+                hand = (hand + 1) & (PLE_ROW_CACHE_WAYS - 1);
+                let bit = 1u8 << w;
+                if (ref_bits & bit) != 0 {
+                    ref_bits &= !bit;
+                } else {
+                    break w;
+                }
+            };
+            set.keys[chosen] = target;
+            ref_bits &= !(1u8 << chosen);
+            set.ref_bits.store(ref_bits, Ordering::Relaxed);
+            set.hand = hand as u8;
+            chosen
+        };
+        shard.payload[base + victim].copy_from_slice(src);
+    }
+
+    /// Clear all cached rows and table registrations.
+    pub fn clear(&self) {
+        if !self.is_enabled() {
+            return;
+        }
+        let mut tables = self.tables.write().unwrap_or_else(|e| e.into_inner());
+        for shard in &self.shards {
+            shard.write().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        tables.clear();
+    }
+}
 
 /// Maximum unique rows cached in [`AnchorCache`] (`512 × 128 × 2 B = 128 KiB`).
 pub const MAX_ANCHOR_CACHE_ROWS: usize = 512;
@@ -135,6 +471,8 @@ struct DecodeJob {
     format: InlinePleFormat,
     width: usize,
     row_bytes: usize,
+    table_id: u32,
+    row_cache: Arc<PleRowCache>,
     tasks: Vec<DecodeTask>,
     out_ptr: *mut u16,
     out_len: usize,
@@ -305,6 +643,7 @@ struct PrefetchJob {
     generation: u64,
     file: Arc<File>,
     table: TableIdentity,
+    table_id: u32,
     /// Strictly ascending unique row IDs.
     row_ids: Vec<usize>,
     /// True when `row_ids.len() <= MAX_ANCHOR_CACHE_ROWS` and decoded bytes
@@ -372,6 +711,7 @@ struct PoolShared {
     /// decode arrives without polling the mutex per row.
     has_urgent: AtomicBool,
     anchor_cache: RwLock<Option<Arc<AnchorCache>>>,
+    row_cache: Arc<PleRowCache>,
 }
 
 /// Persistent worker pool serving urgent PLE row decodes ahead of replaceable
@@ -405,8 +745,15 @@ impl Drop for FailPlePoolSpawnGuard {
 
 impl PlePool {
     /// Start a persistent pool of `worker_count` threads (`0` is valid for
-    /// tests where `PleDecodeHandle::join()` executes all tasks inline).
+    /// tests where `PleDecodeHandle::join()` executes all tasks inline),
+    /// auto-sizing the [`PleRowCache`] slab from host RAM / `MLX_QWEN4_PLE_CACHE_MB`.
     pub fn new(worker_count: usize) -> io::Result<Self> {
+        Self::new_with_cache_mb(worker_count, default_ple_cache_mb())
+    }
+
+    /// Start a persistent pool with an explicit [`PleRowCache`] payload size in
+    /// MiB (`0` disables the slab cache).
+    pub fn new_with_cache_mb(worker_count: usize, cache_mb: usize) -> io::Result<Self> {
         #[cfg(any(test, feature = "test-hooks"))]
         if worker_count > 0 && FAIL_PLE_POOL_SPAWN.with(std::cell::Cell::get) {
             return Err(io::Error::new(
@@ -424,6 +771,7 @@ impl PlePool {
             cv: Condvar::new(),
             has_urgent: AtomicBool::new(false),
             anchor_cache: RwLock::new(None),
+            row_cache: Arc::new(PleRowCache::new(cache_mb)),
         });
         // Construct `Self` before spawning so a partial spawn failure joins
         // any already-started workers cleanly via `Drop`.
@@ -439,6 +787,24 @@ impl PlePool {
             pool.workers.push(handle);
         }
         Ok(pool)
+    }
+
+    /// Register `table` in the pool's [`PleRowCache`] (`0` if disabled or width != 128).
+    #[inline]
+    pub fn register_row_cache_table(&self, table: &TableIdentity) -> u32 {
+        self.shared.row_cache.register_table(table)
+    }
+
+    /// Look up one row in the pool's [`PleRowCache`].
+    #[inline]
+    pub fn row_cache_get(&self, table_id: u32, row_id: usize, dst: &mut [u16]) -> bool {
+        self.shared.row_cache.get(table_id, row_id, dst)
+    }
+
+    /// Insert one decoded BF16 row into the pool's [`PleRowCache`].
+    #[inline]
+    pub fn row_cache_insert(&self, table_id: u32, row_id: usize, src: &[u16]) {
+        self.shared.row_cache.insert(table_id, row_id, src);
     }
 
     /// Snapshot the current [`AnchorCache`] (`Arc::clone` under read lock,
@@ -491,10 +857,12 @@ impl PlePool {
         };
 
         let n_rows = row_ids.len();
+        let table_id = self.shared.row_cache.register_table(&table);
         let job = Arc::new(PrefetchJob {
             generation,
             file,
             table,
+            table_id,
             row_ids,
             cache_decoded,
             out_ptr,
@@ -540,6 +908,8 @@ impl PlePool {
         let cache = self
             .anchor_cache_snapshot()
             .filter(|c| c.matches_table(&table));
+        let table_id = self.shared.row_cache.register_table(&table);
+        let width = table.width;
 
         // Sort `(row_id, out_slot)` ascending: deduplicates without a HashMap,
         // orders SSD/page-cache reads sequentially, and assigns strictly unique
@@ -571,7 +941,6 @@ impl PlePool {
         if let Some(c) = active_cache {
             let cache_ids = &c.row_ids;
             let cache_len = cache_ids.len();
-            let width = table.width;
             let mut cache_idx = 0usize;
             for (row_id, out_slot) in order {
                 if let Some((prev_row, canonical_slot)) = prev
@@ -583,12 +952,20 @@ impl PlePool {
                 while cache_idx < cache_len && cache_ids[cache_idx] < row_id {
                     cache_idx += 1;
                 }
+                let dst_start = out_slot * width;
                 if cache_idx < cache_len && cache_ids[cache_idx] == row_id {
                     let src_start = cache_idx * width;
-                    let dst_start = out_slot * width;
                     out_vec[dst_start..dst_start + width]
                         .copy_from_slice(&c.data[src_start..src_start + width]);
                     cache_idx += 1;
+                } else if table_id != 0
+                    && self.shared.row_cache.get(
+                        table_id,
+                        row_id,
+                        &mut out_vec[dst_start..dst_start + width],
+                    )
+                {
+                    // Served directly from the 64-shard CLOCK slab cache.
                 } else {
                     tasks.push(DecodeTask {
                         row_id,
@@ -605,15 +982,24 @@ impl PlePool {
                     dups.push((out_slot, canonical_slot));
                     continue;
                 }
-                tasks.push(DecodeTask {
-                    row_id,
-                    first_out_slot: out_slot,
-                });
+                let dst_start = out_slot * width;
+                if table_id == 0
+                    || !self.shared.row_cache.get(
+                        table_id,
+                        row_id,
+                        &mut out_vec[dst_start..dst_start + width],
+                    )
+                {
+                    tasks.push(DecodeTask {
+                        row_id,
+                        first_out_slot: out_slot,
+                    });
+                }
                 prev = Some((row_id, out_slot));
             }
         }
 
-        // 100% AnchorCache hit: zero mutex locks, zero worker wakeups, zero preads.
+        // 100% AnchorCache + PleRowCache hit: zero mutex locks, zero worker wakeups, zero preads.
         if tasks.is_empty() {
             return Ok(PleDecodeHandle {
                 job: None,
@@ -635,6 +1021,8 @@ impl PlePool {
             format: table.format,
             width: table.width,
             row_bytes: table.row_bytes,
+            table_id,
+            row_cache: Arc::clone(&self.shared.row_cache),
             tasks,
             out_ptr,
             out_len,
@@ -796,6 +1184,9 @@ fn run_decode_job(job: &DecodeJob) {
                         )
                     };
                     job.format.decode_row(raw_buf, dst);
+                    if job.table_id != 0 {
+                        job.row_cache.insert(job.table_id, task.row_id, dst);
+                    }
                     completed += 1;
                 }
                 Err(io_err) => {
@@ -851,6 +1242,9 @@ fn run_prefetch_chunk(job: &PrefetchJob, shared: &PoolShared) {
                 return;
             }
             let row_id = job.row_ids[idx];
+            if job.table_id != 0 && shared.row_cache.contains(job.table_id, row_id) {
+                continue;
+            }
             let off = job.table.table_offset + (row_id as u64) * (row_bytes as u64);
             if job.file.read_exact_at(raw_buf, off).is_err() {
                 job.failed.store(true, Ordering::Release);
@@ -875,17 +1269,22 @@ fn run_prefetch_chunk(job: &PrefetchJob, shared: &PoolShared) {
             return;
         }
         let row_id = job.row_ids[idx];
-        let off = job.table.table_offset + (row_id as u64) * (row_bytes as u64);
-        if job.file.read_exact_at(raw_buf, off).is_err() {
-            job.failed.store(true, Ordering::Release);
-            job.cancelled.store(true, Ordering::Release);
-            return;
-        }
         // SAFETY: Each `idx` in `0..row_ids.len()` is claimed at most once
         // via `next_idx.fetch_add`, giving strictly disjoint slices inside
         // `[out_ptr .. out_ptr + out_len]`.
         let dst = unsafe { std::slice::from_raw_parts_mut(job.out_ptr.add(idx * width), width) };
-        job.table.format.decode_row(raw_buf, dst);
+        if job.table_id == 0 || !shared.row_cache.get(job.table_id, row_id, dst) {
+            let off = job.table.table_offset + (row_id as u64) * (row_bytes as u64);
+            if job.file.read_exact_at(raw_buf, off).is_err() {
+                job.failed.store(true, Ordering::Release);
+                job.cancelled.store(true, Ordering::Release);
+                return;
+            }
+            job.table.format.decode_row(raw_buf, dst);
+            if job.table_id != 0 {
+                shared.row_cache.insert(job.table_id, row_id, dst);
+            }
+        }
         completed += 1;
     }
 
@@ -915,6 +1314,251 @@ fn run_prefetch_chunk(job: &PrefetchJob, shared: &PoolShared) {
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = Some(cache);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn dummy_table(
+        name: &str,
+        offset: u64,
+        format: InlinePleFormat,
+        width: usize,
+    ) -> TableIdentity {
+        TableIdentity {
+            path: PathBuf::from(name),
+            table_offset: offset,
+            format,
+            width,
+            row_bytes: (width / 32) * format.block_bytes(),
+        }
+    }
+
+    fn make_row(seed: u16) -> [u16; PLE_ROW_CACHE_WIDTH] {
+        std::array::from_fn(|i| seed.wrapping_mul(31).wrapping_add(i as u16))
+    }
+
+    #[test]
+    fn ple_row_cache_auto_size_and_disabled_mode() {
+        const GIB: u64 = 1u64 << 30;
+        assert_eq!(ple_cache_mb_for_physical_bytes(8 * GIB), 0);
+        assert_eq!(ple_cache_mb_for_physical_bytes(16 * GIB), 0);
+        assert_eq!(ple_cache_mb_for_physical_bytes(18 * GIB), 0);
+        assert_eq!(ple_cache_mb_for_physical_bytes(24 * GIB), 16);
+        assert_eq!(ple_cache_mb_for_physical_bytes(32 * GIB), 32);
+        assert_eq!(ple_cache_mb_for_physical_bytes(128 * GIB), 32);
+
+        let full = PleRowCache::new(32);
+        assert!(full.is_enabled());
+        assert_eq!(full.capacity_rows(), 131_072);
+
+        let disabled = PleRowCache::new(0);
+        assert!(!disabled.is_enabled());
+        assert_eq!(disabled.capacity_rows(), 0);
+        let t = dummy_table("/tmp/a.gguf", 0, InlinePleFormat::Q8_0, PLE_ROW_CACHE_WIDTH);
+        assert_eq!(disabled.register_table(&t), 0);
+        let mut dst = [0u16; PLE_ROW_CACHE_WIDTH];
+        disabled.insert(1, 0, &make_row(7));
+        assert!(!disabled.get(1, 0, &mut dst));
+    }
+
+    #[test]
+    fn ple_row_cache_hit_miss_parity_and_table_identity_isolation() {
+        let cache = PleRowCache::with_sets_per_shard(4);
+        let t1 = dummy_table(
+            "/tmp/a.gguf",
+            64,
+            InlinePleFormat::Q8_0,
+            PLE_ROW_CACHE_WIDTH,
+        );
+        let t2 = dummy_table(
+            "/tmp/a.gguf",
+            128,
+            InlinePleFormat::Q8_0,
+            PLE_ROW_CACHE_WIDTH,
+        );
+        let t3 = dummy_table(
+            "/tmp/a.gguf",
+            64,
+            InlinePleFormat::Iq4Nl,
+            PLE_ROW_CACHE_WIDTH,
+        );
+        let t4 = dummy_table(
+            "/tmp/b.gguf",
+            64,
+            InlinePleFormat::Q8_0,
+            PLE_ROW_CACHE_WIDTH,
+        );
+        let t_wide = dummy_table("/tmp/a.gguf", 64, InlinePleFormat::Q8_0, 256);
+
+        let id1 = cache.register_table(&t1);
+        let id1_again = cache.register_table(&t1);
+        let id2 = cache.register_table(&t2);
+        let id3 = cache.register_table(&t3);
+        let id4 = cache.register_table(&t4);
+        assert_eq!(id1, id1_again);
+        assert_ne!(id1, 0);
+        assert_ne!(id1, id2);
+        assert_ne!(id1, id3);
+        assert_ne!(id1, id4);
+        assert_eq!(cache.register_table(&t_wide), 0);
+
+        let r1 = make_row(11);
+        let r2 = make_row(22);
+        let r3 = make_row(33);
+        let r4 = make_row(44);
+        cache.insert(id1, 42, &r1);
+        cache.insert(id2, 42, &r2);
+        cache.insert(id3, 42, &r3);
+        cache.insert(id4, 42, &r4);
+
+        let mut dst = [0u16; PLE_ROW_CACHE_WIDTH];
+        assert!(cache.get(id1, 42, &mut dst));
+        assert_eq!(dst, r1);
+        assert!(cache.get(id2, 42, &mut dst));
+        assert_eq!(dst, r2);
+        assert!(cache.get(id3, 42, &mut dst));
+        assert_eq!(dst, r3);
+        assert!(cache.get(id4, 42, &mut dst));
+        assert_eq!(dst, r4);
+        assert!(!cache.get(id1, 43, &mut dst));
+
+        // Verify end-to-end PlePool hit serves synchronously (`is_done() == true`)
+        // from PleRowCache even with an empty AnchorCache.
+        let width = PLE_ROW_CACHE_WIDTH;
+        let row_bytes = (width / 32) * InlinePleFormat::Q8_0.block_bytes();
+        let mut raw = vec![0u8; 32 + 64 * row_bytes];
+        for r in 0..64usize {
+            for b in 0..(width / 32) {
+                let off = 32 + r * row_bytes + b * 34;
+                let s = half::f16::from_f32(((r + b) as f32) * 0.01 - 0.2);
+                raw[off..off + 2].copy_from_slice(&s.to_le_bytes());
+                for j in 2..34 {
+                    raw[off + j] = ((r * 17 + b * 5 + j) & 0xFF) as u8;
+                }
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "mlx-qwen4-ple-row-cache-test-{}.bin",
+            std::process::id()
+        ));
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&raw).unwrap();
+            f.sync_all().unwrap();
+        }
+        let file = Arc::new(File::open(&path).unwrap());
+        let table = TableIdentity {
+            path: path.clone(),
+            table_offset: 32,
+            format: InlinePleFormat::Q8_0,
+            width,
+            row_bytes,
+        };
+        let pool = PlePool::new_with_cache_mb(2, 1).unwrap();
+        let ids = vec![5usize, 17, 3, 17, 41, 0, 5];
+        let first = pool
+            .submit_decode(Arc::clone(&file), table.clone(), &ids)
+            .unwrap()
+            .join()
+            .unwrap();
+        // AnchorCache was never populated, yet the 2nd submit_decode must hit
+        // 100% in PleRowCache and return a synchronously completed handle!
+        assert!(pool.anchor_cache_snapshot().is_none());
+        let second_handle = pool.submit_decode(Arc::clone(&file), table, &ids).unwrap();
+        assert!(
+            second_handle.is_done(),
+            "warm PleRowCache hit must complete synchronously without worker wakeup"
+        );
+        let second = second_handle.join().unwrap();
+        assert_eq!(first, second);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ple_row_cache_clock_eviction_gives_referenced_ways_second_chance() {
+        let cache = PleRowCache::with_sets_per_shard(1);
+        let t = dummy_table(
+            "/tmp/clock.gguf",
+            0,
+            InlinePleFormat::Iq4Nl,
+            PLE_ROW_CACHE_WIDTH,
+        );
+        let tid = cache.register_table(&t);
+
+        // Collect 10 distinct row IDs that hash to shard 0 (set 0).
+        let mut same_set = Vec::new();
+        let mut candidate = 0usize;
+        while same_set.len() < PLE_ROW_CACHE_WAYS + 2 {
+            let (shard, set) = cache.locate(tid, candidate as u32);
+            if shard == 0 && set == 0 {
+                same_set.push(candidate);
+            }
+            candidate += 1;
+        }
+
+        // Fill all 8 ways of (shard=0, set=0) with ref_bits == 0.
+        for (i, &r) in same_set[..PLE_ROW_CACHE_WAYS].iter().enumerate() {
+            cache.insert(tid, r, &make_row((i + 1) as u16));
+        }
+        // Hit way 0 (`same_set[0]`) so CLOCK sets its reference bit.
+        let mut dst = [0u16; PLE_ROW_CACHE_WIDTH];
+        assert!(cache.get(tid, same_set[0], &mut dst));
+        assert_eq!(dst, make_row(1));
+        // `contains()` on way 1 must NOT set its reference bit.
+        assert!(cache.contains(tid, same_set[1]));
+
+        // Inserting a 9th row into the full set must give way 0 a second chance
+        // and evict unreferenced way 1 (`same_set[1]`)!
+        cache.insert(tid, same_set[PLE_ROW_CACHE_WAYS], &make_row(99));
+        assert!(
+            cache.contains(tid, same_set[0]),
+            "referenced way 0 must survive CLOCK eviction via second chance"
+        );
+        assert!(
+            !cache.contains(tid, same_set[1]),
+            "unreferenced way 1 must be evicted by CLOCK"
+        );
+        assert!(cache.get(tid, same_set[PLE_ROW_CACHE_WAYS], &mut dst));
+        assert_eq!(dst, make_row(99));
+    }
+
+    #[test]
+    fn ple_row_cache_concurrent_multithread_safety() {
+        let cache = Arc::new(PleRowCache::with_sets_per_shard(8));
+        let table = dummy_table(
+            "/tmp/mt.gguf",
+            0,
+            InlinePleFormat::Q8_0,
+            PLE_ROW_CACHE_WIDTH,
+        );
+        let tid = cache.register_table(&table);
+
+        let mut handles = Vec::new();
+        for t_idx in 0..16usize {
+            let cache = Arc::clone(&cache);
+            let table = table.clone();
+            handles.push(thread::spawn(move || {
+                let my_tid = cache.register_table(&table);
+                assert_eq!(my_tid, tid);
+                let mut dst = [0u16; PLE_ROW_CACHE_WIDTH];
+                for iter in 0..2000usize {
+                    let row_id = (t_idx * 97 + iter * 13) % 4096;
+                    let expected = make_row((row_id & 0xFFFF) as u16);
+                    if cache.get(tid, row_id, &mut dst) {
+                        assert_eq!(dst, expected, "torn read detected for row {row_id}");
+                    } else {
+                        cache.insert(tid, row_id, &expected);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
         }
     }
 }

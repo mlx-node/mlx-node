@@ -26,6 +26,7 @@ pub struct ResumablePrefill {
     pub(in super::super) pass_cfg: GroupPass,
     pub(in super::super) started: std::time::Instant,
     running_taps: Option<(Vec<Option<MxArray>>, bool)>,
+    pub(in super::super) prefill_ckpt: Option<(usize, Vec<LayerCache>)>,
 }
 
 impl ResumablePrefill {
@@ -34,12 +35,17 @@ impl ResumablePrefill {
     pub(in super::super) fn progress_rows(&self) -> u32 {
         ((self.end.saturating_sub(self.start)) * self.next_layer / self.total_layers.max(1)) as u32
     }
+
+    /// Whether this paused pass carries an armed in-kernel single-pass checkpoint frontier.
+    pub fn has_prefill_ckpt(&self) -> bool {
+        self.prefill_ckpt.is_some()
+    }
 }
 
 /// Outcome of one budgeted layer-sliced prefill pass step.
 pub enum ResumablePrefillOutcome {
     /// Budget expired cleanly at a layer boundary; resume after interleaved decode.
-    Paused(ResumablePrefill),
+    Paused(Box<ResumablePrefill>),
     /// All layers completed; returns the final logits (or mixed hidden when `!project_logits`).
     Done(MxArray),
 }
@@ -186,6 +192,7 @@ impl Decoder {
         *self.rotary_cos_sin_cache.borrow_mut() = None;
         *self.sparse_qsa_meta_cache.borrow_mut() = None;
         if let Err(ref error) = result {
+            self.clear_prefill_ckpt();
             if !crate::engine::scheduler::is_paged_allocation_blocked(&error.reason) {
                 if let Some(adapter) = &mut self.paged {
                     super::super::paged::drain_paged_writes_before_release(adapter);
@@ -443,6 +450,7 @@ impl Decoder {
         let logits = match result {
             Ok(logits) => logits,
             Err(error) => {
+                self.clear_prefill_ckpt();
                 self.group_streams.clear();
                 if !crate::engine::scheduler::is_paged_allocation_blocked(&error.reason) {
                     if let Some(adapter) = &mut self.paged {
@@ -840,7 +848,9 @@ impl Decoder {
             .ok_or_else(|| Error::from_reason("Qwen4 prefill group has no windows"))?;
         let layers = self.config.num_hidden_layers;
         let submit_span = self.decode_submit_span();
-        let async_window = windows.iter().all(|w| w.len() > 8) && self.async_device_prefill();
+        let async_window = (self.device_routes.is_direct_identity()
+            || windows.iter().all(|w| w.len() > 8))
+            && self.async_device_prefill();
         let defer_final = self.deferred_forward_completion();
         let max_chunk = self
             .prefill_slice_size()
@@ -1219,6 +1229,7 @@ impl Decoder {
                 completed.extend(self.pending_state_arrays());
                 completed.extend(pool_writes.iter());
             }
+            completed.extend(self.pending_ckpt_arrays());
             if let Some(taps) = &self.hidden_taps {
                 completed.extend(taps.last_pass_arrays().iter());
             }
@@ -1264,10 +1275,12 @@ impl Decoder {
         budget_ms: f64,
     ) -> Result<ResumablePrefillOutcome> {
         if self.verification.is_some() {
+            self.clear_prefill_ckpt();
             return Err(Error::from_reason(
                 "Qwen4 resumable prefill pass cannot run during verification",
             ));
         }
+        let prefill_ckpt = self.prefill_ckpt.take();
         if tokens.len() <= 1 {
             return self
                 .prefill_chunk_ahead(tokens, next, None, project_logits)
@@ -1344,6 +1357,7 @@ impl Decoder {
             pass_cfg,
             started: std::time::Instant::now(),
             running_taps,
+            prefill_ckpt,
         };
         self.step_resumable_prefill_pass(run, budget_ms)
     }
@@ -1384,6 +1398,7 @@ impl Decoder {
         *self.sparse_qsa_meta_cache.borrow_mut() = None;
         self.paged_chunk_start = run.start;
         self.resume_taps(run.running_taps.take());
+        self.prefill_ckpt = run.prefill_ckpt.take();
 
         let result = self.count_prefill(|decoder| -> Result<ResumablePrefillOutcome> {
             let layers = run.total_layers;
@@ -1454,6 +1469,7 @@ impl Decoder {
                             .map_err(Error::from_reason)?;
                     }
                     let paused_taps = decoder.pause_taps();
+                    let paused_ckpt = decoder.prefill_ckpt.take();
                     let mut flush: Vec<&MxArray> = Vec::new();
                     for s in &run.streams {
                         flush.push(s);
@@ -1464,6 +1480,11 @@ impl Decoder {
                     for c in &decoder.caches[..=i] {
                         flush.extend(c.arrays());
                     }
+                    if let Some((_, ref ckpt)) = paused_ckpt {
+                        for c in &ckpt[..=i] {
+                            flush.extend(c.arrays());
+                        }
+                    }
                     if let Some((ref taps, _)) = paused_taps {
                         for t in taps.iter().flatten() {
                             flush.push(t);
@@ -1473,8 +1494,9 @@ impl Decoder {
                         MxArray::eval_arrays_with_context(&flush, "qwen4::prefill::pause")?;
                     }
                     run.running_taps = paused_taps;
+                    run.prefill_ckpt = paused_ckpt;
                     run.next_layer = i + 1;
-                    return Ok(ResumablePrefillOutcome::Paused(run));
+                    return Ok(ResumablePrefillOutcome::Paused(Box::new(run)));
                 }
             }
             super::super::memory::maintain_freelist(decoder.weights.plan.physical_bytes);
@@ -1548,6 +1570,7 @@ impl Decoder {
                 completed.extend(decoder.pending_state_arrays());
                 completed.extend(pool_writes.iter());
             }
+            completed.extend(decoder.pending_ckpt_arrays());
             if let Some(taps) = &decoder.hidden_taps {
                 completed.extend(taps.last_pass_arrays().iter());
             }
@@ -1566,6 +1589,7 @@ impl Decoder {
         *self.rotary_cos_sin_cache.borrow_mut() = None;
         *self.sparse_qsa_meta_cache.borrow_mut() = None;
         if result.is_err() {
+            self.clear_prefill_ckpt();
             if let Some(adapter) = &mut self.paged {
                 super::super::paged::drain_paged_writes_before_release(adapter);
             } else {

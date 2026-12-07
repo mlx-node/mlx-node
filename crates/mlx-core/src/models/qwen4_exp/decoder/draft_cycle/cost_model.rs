@@ -64,13 +64,42 @@ pub const DEFAULT_TREE_SLOPE_RATIO: f64 =
         / crate::models::qwen3_5::verify_tree::TreeCostModel::QWEN4_MOE_DEFAULT.base_ms;
 /// Cold-start solo-tree marginal-cost ratio (`slope / base ≈ 0.026`) for
 /// compact MoE checkpoints (`num_experts <= 256 && top_k <= 8`, e.g. Qwen4-35B-A3B
-/// on Apple Silicon Metal), preventing narrow `T=4..7` starvation before OLS fits.
+/// on Apple Silicon Metal) in the dense regime (`ctx <= 2048`).
 pub const COMPACT_METAL_TREE_SLOPE_RATIO: f64 =
     crate::models::qwen3_5::verify_tree::TreeCostModel::QWEN4_COMPACT_METAL_DEFAULT.slope_ms
         / crate::models::qwen3_5::verify_tree::TreeCostModel::QWEN4_COMPACT_METAL_DEFAULT.base_ms;
+/// Cold-start solo-tree marginal-cost ratio for compact Metal MoE in the
+/// mid-context sparse QSA regime (`2049..=16384`).
+pub const COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_MID: f64 = 0.045;
+/// Cold-start solo-tree marginal-cost ratio for compact Metal MoE in the
+/// long-context sparse QSA + indexer regime (`> 16384`).
+pub const COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_LONG: f64 = 0.060;
+/// Number of context-length regimes for lane-1 solo Metal verify-tree calibration:
+/// - Bucket 0 (`<= 2048`): dense QSA regime.
+/// - Bucket 1 (`2049..=16384`): mid-context sparse QSA regime.
+/// - Bucket 2 (`> 16384`): long-context sparse QSA + indexer regime.
+pub const NUM_TREE_CTX_BUCKETS: usize = 3;
+pub const TREE_CTX_DENSE_MAX: usize = 2048;
+pub const TREE_CTX_SPARSE_MID_MAX: usize = 16_384;
+/// Relative latency shift threshold (`35%`) that resets stale lane-1 bucket EMAs
+/// when context length or thermal state shifts abruptly within a bucket.
+const TREE_BUCKET_SHIFT_RESET_FRAC: f64 = 0.35;
 /// Minimum span (`max_t - min_t`) between observed lane-1 verify widths before
 /// fitting a live slope for `TreeCostModel`.
 const MIN_TREE_SLOPE_SPAN: usize = 4;
+
+/// Map context length (`anchor_pos = history.len()`) to one of the 3 lane-1
+/// solo verify-tree calibration regimes.
+#[inline]
+pub const fn tree_ctx_bucket(ctx_len: usize) -> usize {
+    if ctx_len <= TREE_CTX_DENSE_MAX {
+        0
+    } else if ctx_len <= TREE_CTX_SPARSE_MID_MAX {
+        1
+    } else {
+        2
+    }
+}
 
 /// Lightweight early-cycle width probe directive for solo Metal verify trees so
 /// `fit_tree_cost_model()` acquires a width span `>= MIN_TREE_SLOPE_SPAN` (with
@@ -195,6 +224,97 @@ struct PendingVerifyWave {
     started_at: Instant,
 }
 
+/// Per-context-bucket prior-free lane-1 verify observation EMAs so dense
+/// short-context turns (`<= 2K`) never contaminate long-context sparse QSA
+/// (`> 16K`) slope fits.
+#[derive(Clone, Copy, Debug)]
+struct TreeCtxBucket {
+    obs_ema_ms: [f64; MAX_WAVE_ROWS + 1],
+    obs_count: [u32; MAX_WAVE_ROWS + 1],
+}
+
+impl TreeCtxBucket {
+    const fn empty() -> Self {
+        Self {
+            obs_ema_ms: [0.0; MAX_WAVE_ROWS + 1],
+            obs_count: [0; MAX_WAVE_ROWS + 1],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.obs_ema_ms.fill(0.0);
+        self.obs_count.fill(0);
+    }
+}
+
+/// Cached env overrides for solo Metal `TreeCostModel` (evaluated once via
+/// `OnceLock` in production; read live in tests so env-var sweeps stay exact).
+#[derive(Clone, Copy, Debug)]
+struct TreeCostEnvOverrides {
+    base_ms: Option<f64>,
+    slope_ms: Option<f64>,
+    min_nodes: Option<usize>,
+    bucketed: Option<bool>,
+}
+
+impl TreeCostEnvOverrides {
+    fn read_live() -> Self {
+        let base_ms = std::env::var("MLX_QWEN4_TREE_COST_BASE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let slope_ms = std::env::var("MLX_QWEN4_TREE_COST_SLOPE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let min_nodes = std::env::var("MLX_QWEN4_TREE_MIN_NODES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, crate::models::qwen3_5::verify_tree::MAX_TREE_NODES));
+        let bucketed = std::env::var("MLX_QWEN4_TREE_BUCKETED").ok().and_then(|v| {
+            let t = v.trim();
+            if t.eq_ignore_ascii_case("0")
+                || t.eq_ignore_ascii_case("false")
+                || t.eq_ignore_ascii_case("off")
+                || t.eq_ignore_ascii_case("no")
+            {
+                Some(false)
+            } else if t.eq_ignore_ascii_case("1")
+                || t.eq_ignore_ascii_case("true")
+                || t.eq_ignore_ascii_case("on")
+                || t.eq_ignore_ascii_case("yes")
+            {
+                Some(true)
+            } else {
+                None
+            }
+        });
+        Self {
+            base_ms,
+            slope_ms,
+            min_nodes,
+            bucketed,
+        }
+    }
+
+    fn get() -> Self {
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            Self::read_live()
+        }
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        {
+            static CACHED: std::sync::OnceLock<TreeCostEnvOverrides> = std::sync::OnceLock::new();
+            *CACHED.get_or_init(Self::read_live)
+        }
+    }
+
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    fn has_any_cost_override(&self) -> bool {
+        self.base_ms.is_some() || self.slope_ms.is_some() || self.min_nodes.is_some()
+    }
+}
+
 /// Per-`L` (`L in 1..=4`) verify & proposal wall-time cost model owned by
 /// [`super::DraftSlot`].
 #[derive(Clone, Debug)]
@@ -213,6 +333,8 @@ pub struct WaveCostModel {
     obs_ema_ms: [[f64; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
     /// Direct verify observation counts at `(L, T)`.
     obs_count: [[u32; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
+    /// Context-regime-bucketed lane-1 verify EMAs (`0: <=2K`, `1: 2K..16K`, `2: >16K`).
+    tree_ctx_buckets: [TreeCtxBucket; NUM_TREE_CTX_BUCKETS],
     /// `propose_ms[L]` for `L in 1..=MAX_LANES`.
     propose_ms: [f64; MAX_LANES + 1],
     /// Prior-free proposal EMA (ms) and count for solo Metal trees (`L = 1`).
@@ -269,6 +391,7 @@ impl WaveCostModel {
             observed: [[false; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
             obs_ema_ms: [[0.0; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
             obs_count: [[0; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
+            tree_ctx_buckets: [TreeCtxBucket::empty(); NUM_TREE_CTX_BUCKETS],
             propose_ms,
             lane1_propose_ema_ms: 0.0,
             lane1_propose_count: 0,
@@ -283,21 +406,34 @@ impl WaveCostModel {
     }
 
     #[inline]
-    fn tree_slope_prior_ratio(&self) -> f64 {
+    fn tree_slope_prior_ratio_for_bucket(&self, bucket: usize) -> f64 {
         if self.is_compact_metal_moe() {
-            COMPACT_METAL_TREE_SLOPE_RATIO
+            match bucket {
+                0 => COMPACT_METAL_TREE_SLOPE_RATIO,
+                1 => COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_MID,
+                _ => COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_LONG,
+            }
         } else {
             DEFAULT_TREE_SLOPE_RATIO
         }
     }
 
     pub fn fit_tree_cost_model(&self) -> crate::models::qwen3_5::verify_tree::TreeCostModel {
+        self.fit_tree_cost_model_for_ctx(0)
+    }
+
+    pub fn fit_tree_cost_model_for_ctx(
+        &self,
+        ctx_len: usize,
+    ) -> crate::models::qwen3_5::verify_tree::TreeCostModel {
+        let bucket_idx = tree_ctx_bucket(ctx_len);
+        let bucket = &self.tree_ctx_buckets[bucket_idx];
         let p1 = if self.lane1_propose_count > 0 {
             self.lane1_propose_ema_ms
         } else {
             self.propose_ms[1]
         };
-        let prior_ratio = self.tree_slope_prior_ratio();
+        let prior_ratio = self.tree_slope_prior_ratio_for_bucket(bucket_idx);
 
         let mut min_t = usize::MAX;
         let mut max_t = 0usize;
@@ -305,7 +441,7 @@ impl WaveCostModel {
         let mut wt_sum = 0.0f64;
         let mut wv_sum = 0.0f64;
         for t in 1..=MAX_WAVE_ROWS {
-            let count = self.obs_count[1][t];
+            let count = bucket.obs_count[t];
             if count == 0 {
                 continue;
             }
@@ -314,13 +450,15 @@ impl WaveCostModel {
             let w = f64::from(count.min(8));
             w_sum += w;
             wt_sum += w * (t as f64);
-            wv_sum += w * self.obs_ema_ms[1][t];
+            wv_sum += w * bucket.obs_ema_ms[t];
         }
 
         let (base, slope) = if w_sum == 0.0 {
-            // Cold start: anchor scale to `verify_ms[1][1] + propose_ms[1]` with
-            // the geometry-calibrated cold slope/base ratio (`~0.026` for compact
-            // <=256E/top-8 Metal checkpoints, `~0.073` for 512E Flash-Next).
+            // Cold start for this context bucket: anchor scale to
+            // `verify_ms[1][1] + propose_ms[1]` with the context- and
+            // geometry-calibrated cold slope/base ratio (`0.026` dense,
+            // `0.045` sparse_mid, `0.060` sparse_long for compact Metal MoE;
+            // `~0.073` for 512E Flash-Next).
             let total_1 = self.verify_ms[1][1] + p1;
             let base = (total_1 / (1.0 + prior_ratio)).max(1.0);
             let slope = (base * prior_ratio).max(0.05);
@@ -332,29 +470,32 @@ impl WaveCostModel {
             let prior_base = (total_bar / (1.0 + prior_ratio * t_bar)).max(1.0);
             let prior_slope = (prior_base * prior_ratio).max(0.05);
             if max_t.saturating_sub(min_t) < MIN_TREE_SLOPE_SPAN {
-                // Fewer than two observed widths >= 4 apart: preserve the
-                // calibrated `slope/base` ratio anchored to the observed mean
-                // instead of fitting `(unvisited_c8 - c1) / 7`.
+                // Fewer than two observed widths >= 4 apart in this context
+                // bucket: preserve the calibrated `slope/base` ratio anchored
+                // to the observed mean.
                 (prior_base, prior_slope)
             } else {
-                // Weighted OLS across all directly observed lane-1 widths.
+                // Weighted OLS across all directly observed widths in this context bucket.
                 let mut s_tt = 0.0f64;
                 let mut s_tv = 0.0f64;
                 for t in min_t..=max_t {
-                    let count = self.obs_count[1][t];
+                    let count = bucket.obs_count[t];
                     if count == 0 {
                         continue;
                     }
                     let w = f64::from(count.min(8));
                     let dt = (t as f64) - t_bar;
-                    let dv = self.obs_ema_ms[1][t] - v_bar;
+                    let dv = bucket.obs_ema_ms[t] - v_bar;
                     s_tt += w * dt * dt;
                     s_tv += w * dt * dv;
                 }
                 let fitted_slope = if s_tt > 0.0 { s_tv / s_tt } else { prior_slope };
-                let min_slope = (prior_base * 0.01).max(0.05);
+                // Floor OLS slope at 40% of the context bucket's prior slope so
+                // noisy negative/flat fits cannot collapse slope to ~0 and lock
+                // trees at T=16 on sparse long contexts.
+                let min_slope = (prior_slope * 0.40).max(0.05);
                 let clamped_fitted = fitted_slope.clamp(min_slope, total_bar.max(1.0));
-                let min_end_count = self.obs_count[1][min_t].min(self.obs_count[1][max_t]);
+                let min_end_count = bucket.obs_count[min_t].min(bucket.obs_count[max_t]);
                 let fit_weight = f64::from(min_end_count.min(2)) / 2.0;
                 let slope =
                     (fit_weight * clamped_fitted + (1.0 - fit_weight) * prior_slope).max(0.05);
@@ -381,35 +522,48 @@ impl WaveCostModel {
     /// `MLX_QWEN4_TREE_MIN_NODES` env override (disables automatic early-width
     /// exploration probes so manual sweeps stay deterministic).
     pub(super) fn tree_cost_model_has_env_override() -> bool {
-        [
-            "MLX_QWEN4_TREE_COST_BASE",
-            "MLX_QWEN4_TREE_COST_SLOPE",
-            "MLX_QWEN4_TREE_MIN_NODES",
-        ]
-        .iter()
-        .any(|var| {
-            std::env::var(var)
-                .ok()
-                .is_some_and(|v| !v.trim().is_empty())
-        })
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            [
+                "MLX_QWEN4_TREE_COST_BASE",
+                "MLX_QWEN4_TREE_COST_SLOPE",
+                "MLX_QWEN4_TREE_MIN_NODES",
+            ]
+            .iter()
+            .any(|var| {
+                std::env::var(var)
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty())
+            })
+        }
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        {
+            TreeCostEnvOverrides::get().has_any_cost_override()
+        }
     }
 
-    /// Lightweight early-width probe hint for solo Metal verify trees.
-    ///
-    /// Fires on at most 3 early cycles (`total_obs in {3, 6, 9}`) while lane-1
-    /// verify observations either span `< MIN_TREE_SLOPE_SPAN` (4) or still
-    /// have `< 2` observations at one span endpoint (`fit_weight < 1.0`),
-    /// nudging a single cycle by `>= MIN_TREE_SLOPE_SPAN` so OLS locks onto
-    /// the true live hardware slope instead of staying on the cold prior.
+    /// Lightweight early-width probe hint for solo Metal verify trees in bucket 0.
     pub fn tree_explore_hint(&self, cap: usize) -> TreeExploreHint {
+        self.tree_explore_hint_for_ctx(cap, 0)
+    }
+
+    /// Per-context-bucket early-width probe hint for solo Metal verify trees.
+    ///
+    /// Fires on at most 3 early cycles per bucket (`total_obs_in_bucket in {2, 5, 8}`)
+    /// while that bucket's observations either span `< MIN_TREE_SLOPE_SPAN` (4)
+    /// or still have `< 2` observations at one span endpoint (`fit_weight < 1.0`).
+    /// When observations clustered high (`min_t >= 11`), probes `AtMost(8)`
+    /// directly so OLS compares `T=8` against `T=14..16` across a `>= 6` span.
+    pub fn tree_explore_hint_for_ctx(&self, cap: usize, ctx_len: usize) -> TreeExploreHint {
         let cap = cap.min(MAX_WAVE_ROWS);
         if cap < 1 + MIN_TREE_SLOPE_SPAN {
             return TreeExploreHint::None;
         }
+        let bucket = &self.tree_ctx_buckets[tree_ctx_bucket(ctx_len)];
         let mut total_obs = 0u32;
         let mut min_t = usize::MAX;
         let mut max_t = 0usize;
-        for (t, &count) in self.obs_count[1].iter().enumerate().skip(1) {
+        for (t, &count) in bucket.obs_count.iter().enumerate().skip(1) {
             if count == 0 {
                 continue;
             }
@@ -417,54 +571,60 @@ impl WaveCostModel {
             min_t = min_t.min(t);
             max_t = max_t.max(t);
         }
-        if !(3..=10).contains(&total_obs) || !total_obs.is_multiple_of(3) {
+        if !matches!(total_obs, 2 | 5 | 8) {
             return TreeExploreHint::None;
         }
         let span = max_t.saturating_sub(min_t);
         if span < MIN_TREE_SLOPE_SPAN {
-            let widen = min_t.saturating_add(MIN_TREE_SLOPE_SPAN);
-            if widen <= cap {
-                TreeExploreHint::AtLeast(widen)
-            } else if max_t > MIN_TREE_SLOPE_SPAN {
-                TreeExploreHint::AtMost(max_t - MIN_TREE_SLOPE_SPAN)
+            if min_t >= 11 {
+                TreeExploreHint::AtMost(8.min(cap))
             } else {
-                TreeExploreHint::None
+                let widen = min_t.saturating_add(MIN_TREE_SLOPE_SPAN);
+                if widen <= cap {
+                    TreeExploreHint::AtLeast(widen)
+                } else if max_t > MIN_TREE_SLOPE_SPAN {
+                    TreeExploreHint::AtMost(max_t - MIN_TREE_SLOPE_SPAN)
+                } else {
+                    TreeExploreHint::None
+                }
             }
-        } else if self.obs_count[1][max_t] < 2 && max_t <= cap {
+        } else if bucket.obs_count[max_t] < 2 && max_t <= cap {
             TreeExploreHint::AtLeast(max_t)
-        } else if self.obs_count[1][min_t] < 2 && min_t >= 1 {
+        } else if bucket.obs_count[min_t] < 2 && min_t >= 1 {
             TreeExploreHint::AtMost(min_t)
         } else {
             TreeExploreHint::None
         }
     }
 
-    /// Build a live-calibrated `TreeCostModel` for Metal solo verify trees from
-    /// this cost model's online 1L verify + propose curve (zero hardcoded GPU
-    /// core counts; respects `MLX_QWEN4_TREE_COST_*` env overrides).
+    /// Build a live-calibrated `TreeCostModel` for Metal solo verify trees in
+    /// context bucket 0 (delegates to [`Self::tree_cost_model_for_ctx`]).
+    #[allow(dead_code)]
     pub(super) fn tree_cost_model(&self) -> crate::models::qwen3_5::verify_tree::TreeCostModel {
-        let mut model = self.fit_tree_cost_model();
-        if let Ok(v) = std::env::var("MLX_QWEN4_TREE_COST_BASE")
-            && let Ok(parsed) = v.trim().parse::<f64>()
-            && parsed.is_finite()
-            && parsed >= 0.0
-        {
-            model.base_ms = parsed;
+        self.tree_cost_model_for_ctx(0)
+    }
+
+    /// Build a live-calibrated `TreeCostModel` for Metal solo verify trees at
+    /// context length `ctx_len` (zero hardcoded GPU core counts; respects
+    /// `MLX_QWEN4_TREE_COST_*` env overrides).
+    pub(super) fn tree_cost_model_for_ctx(
+        &self,
+        ctx_len: usize,
+    ) -> crate::models::qwen3_5::verify_tree::TreeCostModel {
+        let mut model = self.fit_tree_cost_model_for_ctx(ctx_len);
+        let env = TreeCostEnvOverrides::get();
+        if let Some(base_ms) = env.base_ms {
+            model.base_ms = base_ms;
         }
-        if let Ok(v) = std::env::var("MLX_QWEN4_TREE_COST_SLOPE")
-            && let Ok(parsed) = v.trim().parse::<f64>()
-            && parsed.is_finite()
-            && parsed > 0.0
-        {
-            model.slope_ms = parsed;
+        if let Some(slope_ms) = env.slope_ms {
+            model.slope_ms = slope_ms;
         }
-        if let Ok(v) = std::env::var("MLX_QWEN4_TREE_MIN_NODES")
-            && let Ok(parsed) = v.trim().parse::<usize>()
-        {
-            model.min_nodes = parsed.clamp(1, crate::models::qwen3_5::verify_tree::MAX_TREE_NODES);
+        if let Some(min_nodes) = env.min_nodes {
+            model.min_nodes = min_nodes;
         }
-        model.bucketed =
-            super::tree_cuda::env_flag_default("MLX_QWEN4_TREE_BUCKETED", model.bucketed);
+        if let Some(bucketed) = env.bucketed {
+            model.bucketed = bucketed;
+        }
         model
     }
 
@@ -631,13 +791,24 @@ impl WaveCostModel {
             .unwrap_or(0.0)
     }
 
-    /// Record an observed verify wall time (ms) for `(lanes, total_rows)` with
-    /// EMA (`alpha = 0.15`), update prior-free per-`(L, T)` observation EMAs,
-    /// interpolate unvisited widths in row `L` from a live 2-parameter
-    /// `(base, slope)` fit once `L >= 2` widths span `>= MIN_WAVE_SLOPE_SPAN`
-    /// (falling back to bounded `load_ratio` scaling before that), and enforce
-    /// monotonic `verify_ms[L][T] >= verify_ms[L][T - 1]`.
+    /// Record an observed verify wall time (ms) for `(lanes, total_rows)` in
+    /// context bucket 0 (delegates to [`Self::observe_verify_ctx`]).
     pub fn observe_verify(&mut self, lanes: usize, total_rows: usize, elapsed_ms: f64) {
+        self.observe_verify_ctx(lanes, total_rows, elapsed_ms, 0);
+    }
+
+    /// Record an observed verify wall time (ms) for `(lanes, total_rows)` at
+    /// context length `ctx_len`, bucketing lane-1 solo tree observations by
+    /// context regime (`0: <= 2048`, `1: 2049..=16384`, `2: > 16384`) and
+    /// resetting stale bucket EMAs when a new sample shifts `> 35%` from the
+    /// bucket's expected latency at `total_rows`.
+    pub fn observe_verify_ctx(
+        &mut self,
+        lanes: usize,
+        total_rows: usize,
+        elapsed_ms: f64,
+        ctx_len: usize,
+    ) {
         if !(1..=MAX_LANES).contains(&lanes)
             || !elapsed_ms.is_finite()
             || !(MIN_SAMPLE_MS..=MAX_SAMPLE_MS).contains(&elapsed_ms)
@@ -647,6 +818,31 @@ impl WaveCostModel {
         let max_rows = Self::max_rows_for_lanes(lanes);
         if !(1..=max_rows).contains(&total_rows) {
             return;
+        }
+        if lanes == 1 {
+            let bucket_idx = tree_ctx_bucket(ctx_len);
+            let bucket = &mut self.tree_ctx_buckets[bucket_idx];
+            // Only trigger a >35% regime-shift reset against an already-measured
+            // width EMA; comparing a first observation at a new exploratory width
+            // against a cold prior extrapolation can erase valid measurements on
+            // steep cost curves.
+            if bucket.obs_count[total_rows] > 0 {
+                let expected_ms = bucket.obs_ema_ms[total_rows];
+                if expected_ms > MIN_SAMPLE_MS
+                    && ((elapsed_ms - expected_ms).abs() / expected_ms)
+                        > TREE_BUCKET_SHIFT_RESET_FRAC
+                {
+                    bucket.reset();
+                }
+            }
+            let b_count = bucket.obs_count[total_rows];
+            let b_alpha = (1.0 / f64::from(b_count.saturating_add(1))).max(EMA_ALPHA);
+            bucket.obs_ema_ms[total_rows] = if b_count == 0 {
+                elapsed_ms
+            } else {
+                (1.0 - b_alpha) * bucket.obs_ema_ms[total_rows] + b_alpha * elapsed_ms
+            };
+            bucket.obs_count[total_rows] = b_count.saturating_add(1);
         }
         let count = self.obs_count[lanes][total_rows];
         let obs_alpha = (1.0 / f64::from(count.saturating_add(1))).max(EMA_ALPHA);
@@ -960,5 +1156,218 @@ impl WaveCostModel {
         }
 
         best.into_iter().map(|d| d + 1).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn geometric(q: f32) -> [f32; MAX_WAVE_ROWS] {
+        let mut estimates = [0.0f32; MAX_WAVE_ROWS];
+        let mut p = 1.0f32;
+        for slot in &mut estimates {
+            *slot = p;
+            p *= q;
+        }
+        estimates
+    }
+
+    #[test]
+    fn context_buckets_prevent_2k_to_40k_cross_contamination() {
+        let mut model = WaveCostModel::with_moe(256, 8);
+        assert_eq!(tree_ctx_bucket(0), 0);
+        assert_eq!(tree_ctx_bucket(2048), 0);
+        assert_eq!(tree_ctx_bucket(2049), 1);
+        assert_eq!(tree_ctx_bucket(16_384), 1);
+        assert_eq!(tree_ctx_bucket(16_385), 2);
+        assert_eq!(tree_ctx_bucket(40_000), 2);
+
+        // Converge bucket 0 (dense <= 2K) on a very flat short-context curve:
+        // verify(T) = 14.0 + 0.35 * T, propose = 2.0 ms.
+        for _ in 0..8 {
+            model.observe_propose(1, 2.0);
+            model.observe_verify_ctx(1, 6, 16.1, 1_500);
+            model.observe_verify_ctx(1, 14, 18.9, 1_500);
+        }
+        let fit_2k = model.fit_tree_cost_model_for_ctx(1_500);
+        assert!(
+            (fit_2k.slope_ms - 0.35).abs() < 0.05,
+            "2K bucket should fit flat ~0.35 ms/node slope, got {fit_2k:?}"
+        );
+
+        // Entering a 40K-context turn (bucket 2) must start completely clean on
+        // the 0.060 sparse-long prior — ZERO contamination from the 2K bucket!
+        let cold_40k = model.fit_tree_cost_model_for_ctx(40_000);
+        assert!(
+            (cold_40k.slope_ms / cold_40k.base_ms - COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_LONG)
+                .abs()
+                < 1e-6,
+            "40K bucket must start on 0.060 prior ratio without 2K contamination, got {cold_40k:?}"
+        );
+        // Mid-context bucket (8K) uses 0.045 prior cleanly.
+        let cold_8k = model.fit_tree_cost_model_for_ctx(8_000);
+        assert!(
+            (cold_8k.slope_ms / cold_8k.base_ms - COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_MID).abs()
+                < 1e-6,
+            "8K bucket must start on 0.045 prior ratio, got {cold_8k:?}"
+        );
+
+        // Recording 40K observations must never alter bucket 0's converged 2K fit.
+        for _ in 0..4 {
+            model.observe_verify_ctx(1, 8, 36.0, 40_000);
+            model.observe_verify_ctx(1, 14, 48.0, 40_000);
+        }
+        let fit_40k = model.fit_tree_cost_model_for_ctx(40_000);
+        assert!(
+            (fit_40k.slope_ms - 2.0).abs() < 0.1,
+            "40K bucket should fit live ~2.0 ms/node slope, got {fit_40k:?}"
+        );
+        let fit_2k_after = model.fit_tree_cost_model_for_ctx(1_500);
+        assert!(
+            (fit_2k_after.slope_ms - fit_2k.slope_ms).abs() < 1e-9,
+            "40K observations must never contaminate 2K bucket: before={fit_2k:?} after={fit_2k_after:?}"
+        );
+    }
+
+    #[test]
+    fn steep_40k_prior_selects_compact_tree_instead_of_oversized_14_to_16() {
+        let model = WaveCostModel::with_moe(256, 8);
+        let dense_cold = model.fit_tree_cost_model_for_ctx(1_024);
+        let long_cold = model.fit_tree_cost_model_for_ctx(40_000);
+
+        // Realistic bushy/high-confidence estimates (q = 0.82 geometric):
+        // Old flat 0.026 dense prior picks T=12..14, whereas the 40K 0.060
+        // sparse-long prior picks compact T=8..9.
+        let est = geometric(0.82);
+        let t_dense = dense_cold.choose_tree_size(&est);
+        let t_40k = long_cold.choose_tree_size(&est);
+        assert!(
+            t_dense >= 12,
+            "dense 0.026 prior should pick wide T >= 12 on q=0.82, got {t_dense}"
+        );
+        assert!(
+            (8..=9).contains(&t_40k),
+            "40K 0.060 sparse-long prior must pick compact T in 8..=9 instead of 14..16, got {t_40k} ({long_cold:?})"
+        );
+    }
+
+    #[test]
+    fn per_bucket_exploration_probes_at_most_8_when_min_t_ge_11_and_respects_floor_and_shift() {
+        let mut model = WaveCostModel::with_moe(256, 8);
+        let ctx = 40_000;
+
+        // 1. High-cluster observations at T=14..15 in 40K bucket probe AtMost(8) at obs=2.
+        assert_eq!(
+            model.tree_explore_hint_for_ctx(16, ctx),
+            TreeExploreHint::None
+        );
+        model.observe_verify_ctx(1, 14, 46.0, ctx);
+        assert_eq!(
+            model.tree_explore_hint_for_ctx(16, ctx),
+            TreeExploreHint::None
+        );
+        model.observe_verify_ctx(1, 15, 48.0, ctx);
+        assert_eq!(
+            model.tree_explore_hint_for_ctx(16, ctx),
+            TreeExploreHint::AtMost(8),
+            "min_t=14 >= 11 at obs=2 must probe AtMost(8) for span >= 6 comparison"
+        );
+        // Bucket 0 remains independent (0 obs -> None).
+        assert_eq!(
+            model.tree_explore_hint_for_ctx(16, 1000),
+            TreeExploreHint::None
+        );
+
+        // Execute probe at T=8 (obs=3 -> None), then obs=4 (None), then obs=5 probes endpoint with count < 2.
+        model.observe_verify_ctx(1, 8, 34.0, ctx);
+        assert_eq!(
+            model.tree_explore_hint_for_ctx(16, ctx),
+            TreeExploreHint::None
+        );
+        model.observe_verify_ctx(1, 10, 38.0, ctx);
+        assert_eq!(
+            model.tree_explore_hint_for_ctx(16, ctx),
+            TreeExploreHint::None
+        );
+        model.observe_verify_ctx(1, 10, 38.0, ctx);
+        assert_eq!(
+            model.tree_explore_hint_for_ctx(16, ctx),
+            TreeExploreHint::AtLeast(15),
+            "at obs=5 with span=7 and obs_count[15]==1, probes AtLeast(15)"
+        );
+        model.observe_verify_ctx(1, 15, 48.0, ctx);
+        model.observe_verify_ctx(1, 10, 38.0, ctx);
+        model.observe_verify_ctx(1, 10, 38.0, ctx);
+        assert_eq!(
+            model.tree_explore_hint_for_ctx(16, ctx),
+            TreeExploreHint::AtMost(8),
+            "at obs=8 with obs_count[8]==1, probes AtMost(8) to reach full OLS weight"
+        );
+        model.observe_verify_ctx(1, 8, 34.0, ctx);
+        let fit = model.fit_tree_cost_model_for_ctx(ctx);
+        assert!(
+            (fit.slope_ms - 2.0).abs() < 0.05,
+            "converged 40K OLS must lock onto 2.0 ms/node, got {fit:?}"
+        );
+
+        // 2. OLS slope floor >= 0.40 * prior_slope prevents flat/negative noise collapse.
+        let mut noisy = WaveCostModel::with_moe(256, 8);
+        for _ in 0..3 {
+            noisy.observe_propose(1, 2.0);
+            noisy.observe_verify_ctx(1, 8, 36.0, ctx);
+            noisy.observe_verify_ctx(1, 14, 35.0, ctx); // inverted noise!
+        }
+        let noisy_fit = noisy.fit_tree_cost_model_for_ctx(ctx);
+        let expected_t_bar = 11.0;
+        let expected_total_bar = 35.5 + 2.0;
+        let prior_base = expected_total_bar
+            / (1.0 + COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_LONG * expected_t_bar);
+        let prior_slope = prior_base * COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_LONG;
+        let expected_floor = (prior_slope * 0.40).max(0.05);
+        assert!(
+            noisy_fit.slope_ms + 1e-6 >= expected_floor,
+            "OLS slope must not collapse below 0.40 * prior_slope ({expected_floor:.3}), got {noisy_fit:?}"
+        );
+
+        // 3. >35% regime shift within a bucket resets stale EMAs cleanly and re-enables exploration.
+        let mut shifted = WaveCostModel::with_moe(256, 8);
+        for _ in 0..5 {
+            shifted.observe_propose(1, 2.0);
+            shifted.observe_verify_ctx(1, 8, 22.0, ctx);
+            shifted.observe_verify_ctx(1, 14, 28.0, ctx);
+        }
+        assert!((shifted.fit_tree_cost_model_for_ctx(ctx).slope_ms - 1.0).abs() < 0.05);
+        // Sudden +80% latency jump (e.g. context grew from 20K -> 100K inside bucket 2).
+        shifted.observe_verify_ctx(1, 14, 52.0, ctx);
+        let after_shift = shifted.fit_tree_cost_model_for_ctx(ctx);
+        assert!(
+            (after_shift.slope_ms / after_shift.base_ms
+                - COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_LONG)
+                .abs()
+                < 1e-6,
+            ">35% shift must reset stale bucket EMAs back to calibrated prior ratio, got {after_shift:?}"
+        );
+        // One more observation triggers fresh exploration at obs=2!
+        shifted.observe_verify_ctx(1, 14, 52.0, ctx);
+        assert_eq!(
+            shifted.tree_explore_hint_for_ctx(16, ctx),
+            TreeExploreHint::AtMost(8)
+        );
+
+        // 4. Alternating exploratory widths on a stable steep curve (8 -> 20ms,
+        //    14 -> 40ms) must NOT trigger spurious shift resets and must converge
+        //    to the true 20/6 = 3.333 ms/node slope.
+        let mut steep = WaveCostModel::with_moe(256, 8);
+        steep.observe_propose(1, 2.0);
+        for _ in 0..3 {
+            steep.observe_verify_ctx(1, 8, 20.0, ctx);
+            steep.observe_verify_ctx(1, 14, 40.0, ctx);
+        }
+        let steep_fit = steep.fit_tree_cost_model_for_ctx(ctx);
+        assert!(
+            (steep_fit.slope_ms - (20.0 / 6.0)).abs() < 0.05,
+            "steep curve alternating widths must converge to 3.333 ms/node without reset ping-pong, got {steep_fit:?}"
+        );
     }
 }

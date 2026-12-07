@@ -213,3 +213,73 @@ fn direct_identity_prefill_should_submit_before_ple_layer() {
         "DirectIdentity prefill must still skip final-layer mid-pass submit"
     );
 }
+
+#[test]
+fn direct_identity_moe_batch_keeps_grouped_moe_for_small_m_and_matches_off() {
+    if !prefill_moe_fused_enabled() {
+        return;
+    }
+    let path = mlx_core_tests::fixture("qwen4-exp/model.gguf");
+    let store = weights::Store::open_fixture(&path, None).unwrap();
+    let orig_config = gguf::config(&store).unwrap();
+    let mut config = orig_config.clone();
+    const E: usize = 8;
+    const TOP: usize = 2;
+    const H: usize = 256;
+    const D_FF: usize = 64;
+    config.hidden_size = H;
+    config.moe_intermediate_size = D_FF;
+    config.num_experts = E;
+    config.num_experts_per_tok = TOP;
+
+    let mut dec = Decoder::new(orig_config, store).unwrap();
+    dec.config = Arc::new(config);
+    let r_gate = q8_sym(0xE101, E * D_FF, H, 0.001, 0.003);
+    let r_up = q8_sym(0xE102, E * D_FF, H, 0.001, 0.003);
+    let r_down = q8_sym(0xE103, E * H, D_FF, 0.001, 0.003);
+    let s_gate = q8_sym(0x5101, D_FF, H, 0.001, 0.003);
+    let s_up = q8_sym(0x5102, D_FF, H, 0.001, 0.003);
+    let s_down = q8_sym(0x5103, H, D_FF, 0.001, 0.003);
+    let gate_inp = make_bf16_weight(0x9101, E, H);
+    let shexp_gate = make_bf16_weight(0x9102, 1, H);
+
+    dec.weights
+        .install_test_bank("blk.0.ffn_gate_exps.weight", vec![E, D_FF, H], r_gate);
+    dec.weights
+        .install_test_bank("blk.0.ffn_up_exps.weight", vec![E, D_FF, H], r_up);
+    dec.weights
+        .install_test_bank("blk.0.ffn_down_exps.weight", vec![E, H, D_FF], r_down);
+    dec.weights
+        .install_test_bank("blk.0.ffn_gate_shexp.weight", vec![D_FF, H], s_gate);
+    dec.weights
+        .install_test_bank("blk.0.ffn_up_shexp.weight", vec![D_FF, H], s_up);
+    dec.weights
+        .install_test_bank("blk.0.ffn_down_shexp.weight", vec![H, D_FF], s_down);
+    dec.weights
+        .install_test_bank("blk.0.ffn_gate_inp.weight", vec![E, H], gate_inp);
+    dec.weights
+        .install_test_bank("blk.0.ffn_gate_inp_shexp.weight", vec![1, H], shexp_gate);
+
+    // For M <= 32, DirectIdentity must keep `host_grouped_moe_fused` (`Qwen4GroupedMoe`)
+    // and match `DeviceRouteMode::Off` bit-for-bit.
+    for m in [2i64, 16, 29, 32] {
+        let x_vals: Vec<f32> = (0..(m as usize * H))
+            .map(|idx| (((idx * 19 + 5) % 73) as f32 - 36.0) * 0.025)
+            .collect();
+        let x = MxArray::from_float32(&x_vals, &[1, m, H as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+
+        dec.device_routes = DeviceRouteMode::DirectIdentity;
+        let direct_out = dec.moe_batch(&x, 0).unwrap();
+        dec.device_routes = DeviceRouteMode::Off;
+        let off_out = dec.moe_batch(&x, 0).unwrap();
+
+        assert_eq!(
+            max_abs_diff(&direct_out, &off_out),
+            0.0,
+            "DirectIdentity M={m} must keep Qwen4GroupedMoe and match Off bit-for-bit"
+        );
+    }
+}

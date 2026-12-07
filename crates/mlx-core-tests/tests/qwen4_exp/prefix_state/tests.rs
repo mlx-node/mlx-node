@@ -24,6 +24,7 @@ fn turn(prompt_len: usize, ends: Vec<usize>, points: Vec<Point>) -> Turn {
         uses: Vec::new(),
         checkpoint: None,
         replay: None,
+        single_pass_ckpt: false,
     }
 }
 
@@ -662,4 +663,125 @@ fn recurrent_cell_bytes_and_dynamic_coalesce_points() {
     );
     assert!(!turn.unregister_dynamic_point(3_072));
     assert_eq!(turn.cursor, 1);
+}
+
+#[test]
+fn pass_invariant_media_keys_shares_pre_image_text_and_isolates_media_blocks() {
+    let fp_a = 0x1111_2222_3333_4444u64;
+    let fp_b = 0x5555_6666_7777_8888u64;
+
+    // 200 tokens -> 6 full blocks (rows 0..192), trailing partial 8 tokens ignored.
+    // Image at rows 70..102 spans blocks 2 (64..96) and 3 (96..128); blocks 0..2 are pure text.
+    let tokens = vec![1u32; 200];
+    let img_a: Vec<(u32, u64)> = (70..102u32)
+        .flat_map(|pos| [(pos, 0xAAAA_0001u64), (pos, 0xAAAA_0002u64)])
+        .collect();
+    let img_b: Vec<(u32, u64)> = (70..102u32)
+        .flat_map(|pos| [(pos, 0xBBBB_0001u64), (pos, 0xBBBB_0002u64)])
+        .collect();
+
+    let keys_a = pass_invariant_media_keys(&tokens, fp_a, &[(70, 102)], &img_a);
+    assert_eq!(keys_a.len(), 6, "exact floor(len / BLOCK_ROWS) full blocks");
+    assert_eq!(
+        keys_a[0],
+        Vec::<u64>::new(),
+        "pre-image block 0 must match bf16_text_keys"
+    );
+    assert_eq!(
+        keys_a[1],
+        Vec::<u64>::new(),
+        "pre-image block 1 must match bf16_text_keys"
+    );
+    assert!(
+        !is_media_extra_keys(&keys_a[..2]),
+        "pre-image prefix slice must report is_media_extra_keys == false"
+    );
+    assert!(
+        keys_a[2].len() > 2
+            && keys_a[2][0] == IMAGE_TURN_EXTRA_KEY_DOMAIN_V1
+            && keys_a[2][1] == fp_a,
+        "first_image_block must prepend [IMAGE_TURN_EXTRA_KEY_DOMAIN_V1, vision_fingerprint] before image digests"
+    );
+    assert!(is_media_extra_keys(&keys_a[..3]));
+    assert!(is_media_extra_keys(&keys_a));
+    assert!(
+        !keys_a[3].is_empty() && keys_a[3][0] != IMAGE_TURN_EXTRA_KEY_DOMAIN_V1,
+        "subsequent image block carries digests without duplicating domain tag"
+    );
+    assert_eq!(
+        keys_a[4],
+        Vec::<u64>::new(),
+        "post-image pure-text block 4 must be empty"
+    );
+    assert_eq!(
+        keys_a[5],
+        Vec::<u64>::new(),
+        "post-image pure-text block 5 must be empty"
+    );
+
+    // Different projector fingerprint changes first_image_block while keeping pre-image blocks shared.
+    let keys_fp_b = pass_invariant_media_keys(&tokens, fp_b, &[(70, 102)], &img_a);
+    assert_eq!(keys_a[..2], keys_fp_b[..2]);
+    assert_ne!(keys_a[2], keys_fp_b[2]);
+    assert_eq!(keys_a[3], keys_fp_b[3]);
+
+    // Different image digests change blocks 2 and 3 while keeping pre-image blocks shared.
+    let keys_b = pass_invariant_media_keys(&tokens, fp_a, &[(70, 102)], &img_b);
+    assert_eq!(keys_a[..2], keys_b[..2]);
+    assert_ne!(keys_a[2], keys_b[2]);
+    assert_ne!(keys_a[3], keys_b[3]);
+    assert_eq!(keys_a[4..], keys_b[4..]);
+
+    // Follow-up extension preserves all earlier block keys identically (pass-invariant).
+    let mut extended = tokens.clone();
+    extended.resize(260, 2);
+    let keys_ext = pass_invariant_media_keys(&extended, fp_a, &[(70, 102)], &img_a);
+    assert_eq!(keys_ext.len(), 8);
+    assert_eq!(keys_ext[..6], keys_a[..6]);
+    assert_eq!(keys_ext[6], Vec::<u64>::new());
+    assert_eq!(keys_ext[7], Vec::<u64>::new());
+
+    // Multi-image prompt: domain tag lands ONLY on first image block; inter-image text is empty.
+    let mut multi_pos: Vec<(u32, u64)> = (40..56u32).map(|p| (p, 0x1001u64)).collect();
+    multi_pos.extend((135..151u32).map(|p| (p, 0x2002u64)));
+    let multi_keys = pass_invariant_media_keys(&tokens, fp_a, &[(40, 56), (135, 151)], &multi_pos);
+    assert_eq!(multi_keys.len(), 6);
+    assert!(multi_keys[0].is_empty());
+    assert!(!is_media_extra_keys(&multi_keys[..1]));
+    assert_eq!(multi_keys[1][0], IMAGE_TURN_EXTRA_KEY_DOMAIN_V1);
+    assert_eq!(multi_keys[1][1], fp_a);
+    assert!(is_media_extra_keys(&multi_keys[..2]));
+    assert!(multi_keys[2].is_empty());
+    assert!(multi_keys[3].is_empty());
+    assert!(!multi_keys[4].is_empty() && multi_keys[4][0] != IMAGE_TURN_EXTRA_KEY_DOMAIN_V1);
+    assert!(multi_keys[5].is_empty());
+
+    // Trailing partial-block image (>= blocks * BLOCK_ROWS): all full blocks are pure text.
+    let short_tokens = vec![1u32; 100]; // 3 full blocks (0..96)
+    let tail_pos: Vec<(u32, u64)> = (96..100u32).map(|p| (p, 0xCAFEu64)).collect();
+    let tail_keys = pass_invariant_media_keys(&short_tokens, fp_a, &[(96, 100)], &tail_pos);
+    assert_eq!(tail_keys, vec![Vec::<u64>::new(); 3]);
+    assert!(!is_media_extra_keys(&tail_keys));
+
+    // Image at token 0 tags block 0.
+    let zero_pos: Vec<(u32, u64)> = (0..16u32).map(|p| (p, 0xBEEFu64)).collect();
+    let zero_keys = pass_invariant_media_keys(&short_tokens, fp_a, &[(0, 16)], &zero_pos);
+    assert_eq!(zero_keys.len(), 3);
+    assert_eq!(zero_keys[0][0], IMAGE_TURN_EXTRA_KEY_DOMAIN_V1);
+    assert_eq!(zero_keys[0][1], fp_a);
+    assert!(is_media_extra_keys(&zero_keys));
+
+    // Sub-block prompt emits empty key list.
+    assert!(pass_invariant_media_keys(&[1u32; 16], fp_a, &[(0, 8)], &[(0, 1)]).is_empty());
+
+    // `is_media_extra_keys` rejects empty, pure-text, and 1-word pass_keys even if word 0 collides.
+    assert!(!is_media_extra_keys(&[]));
+    assert!(!is_media_extra_keys(&[vec![], vec![]]));
+    assert!(!is_media_extra_keys(&[vec![
+        IMAGE_TURN_EXTRA_KEY_DOMAIN_V1
+    ]]));
+    assert!(is_media_extra_keys(&[
+        vec![],
+        vec![IMAGE_TURN_EXTRA_KEY_DOMAIN_V1, fp_a]
+    ]));
 }

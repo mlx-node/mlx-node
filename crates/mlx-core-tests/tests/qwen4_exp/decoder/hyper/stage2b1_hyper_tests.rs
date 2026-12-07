@@ -401,3 +401,168 @@ fn hc_prefill_prologue_bit_exact_and_e2e_parity() {
     assert!(mix_diff < 0.04, "e2e prologue mix_diff={mix_diff}");
     assert!(gate_diff < 0.03, "e2e prologue gate_diff={gate_diff}");
 }
+
+#[test]
+fn hc_prefill_prologue_closes_m17_to_m64_gap_with_parity() {
+    if !mlx_core::engine::persistence::compiled_forward_backend_available()
+        || mlx_core::accelerator::cuda_ops_available()
+    {
+        return;
+    }
+    let h = 128usize;
+    let width = 4 * h;
+    let eps = 1e-6f64;
+
+    let norm_w_vals: Vec<f32> = (0..width)
+        .map(|idx| 0.85 + ((idx % 19) as f32) * 0.015)
+        .collect();
+    let norm_w = MxArray::from_float32(&norm_w_vals, &[width as i64]).unwrap();
+    let w_inj = make_bf16_weight(0x2009, 4, width);
+    let rm_down = q8_sym(0xD201, 64, width, 0.001, 0.004);
+    let rm_up = q8_sym(0xD202, width, 64, 0.001, 0.004);
+    let down_dense = rm_down.dense().unwrap().astype(DType::Float32).unwrap();
+    let up_dense = rm_up.dense().unwrap().astype(DType::Float32).unwrap();
+    let inj_dense = w_inj.values.astype(DType::Float32).unwrap();
+
+    let path = mlx_core_tests::fixture("qwen4-exp/model.gguf");
+    let store = weights::Store::open_fixture(&path, None).unwrap();
+    let orig_config = gguf::config(&store).unwrap();
+    let mut config = orig_config.clone();
+    config.hidden_size = h;
+    config.hc_count = 4;
+    config.hc_lowrank = 64;
+
+    let mut dec = Decoder::new(orig_config, store).unwrap();
+    dec.config = std::sync::Arc::new(config);
+    dec.weights.install_test_bank(
+        "blk.0.hc_ffn_down.weight",
+        vec![64, width],
+        rm_down.try_into_tiled64().unwrap(),
+    );
+    dec.weights.install_test_bank(
+        "blk.0.hc_ffn_up.weight",
+        vec![width, 64],
+        rm_up.try_into_tiled64().unwrap(),
+    );
+    dec.weights
+        .install_test_bank("blk.0.hc_ffn_inject.weight", vec![4, width], w_inj);
+    dec.weights.install_test_bank(
+        "blk.0.hc_ffn_norm.weight",
+        vec![width],
+        weights::Weight {
+            values: norm_w.reshape(&[1, width as i64]).unwrap(),
+            dense_bf16: None,
+            scales: None,
+            biases: None,
+            group: 0,
+            bits: 0,
+            mode: String::new(),
+            q8_symmetric_128: false,
+            qlinear: None,
+        },
+    );
+
+    let build_inputs = |m: i64| {
+        let x_vals: Vec<f32> = (0..(m as usize * width))
+            .map(|idx| (((idx * 23 + 7) % 89) as f32 - 44.0) * 0.03)
+            .collect();
+        let br_vals: Vec<f32> = (0..(m as usize * h))
+            .map(|idx| (((idx * 17 + 11) % 71) as f32 - 35.0) * 0.025)
+            .collect();
+        let pin_vals: Vec<f32> = (0..(m as usize * 4))
+            .map(|idx| 0.5 + (((idx * 13 + 3) % 41) as f32 - 20.0) * 0.02)
+            .collect();
+        let x = MxArray::from_float32(&x_vals, &[1, m, width as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let branch = MxArray::from_float32(&br_vals, &[1, m, h as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let prev_inj = MxArray::from_float32(&pin_vals, &[1, m, 4])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        (x, branch, prev_inj)
+    };
+
+    // M = 16 stays on `metal_hc_down_inject` (does NOT attach carried prologue).
+    {
+        let (x16, br16, pin16) = build_inputs(16);
+        let (_, carried16) = dec.inject_for_mlp(&x16, &br16, &pin16, 0, true).unwrap();
+        let carried16 = carried16.expect("inject_for_mlp M=16 carries normed");
+        assert!(
+            Decoder::carried_hc_prologue_arrays(&carried16).is_empty(),
+            "M=16 must stay on metal_hc_down_inject without duplicate prologue"
+        );
+    }
+
+    // M = 17, 29, 64 run fused prologue (`inject_norm` + `hc_inject` + scale,
+    // without wasted INT8 quantize buffers) and match `inject_norm` + `hyper_ref`.
+    for m in [17i64, 29, 64] {
+        let (x, branch, prev_inj) = build_inputs(m);
+        let (ref_stream, ref_norm) =
+            mlx_core::kernels::qwen4::metal::inject_norm(&x, &branch, &prev_inj, &norm_w, eps)
+                .unwrap()
+                .expect("inject_norm admitted on Metal");
+
+        let (stream, carried_norm) = dec.inject_for_mlp(&x, &branch, &prev_inj, 0, true).unwrap();
+        let carried_norm = carried_norm.expect("inject_for_mlp must carry normed");
+        let carried_extra = Decoder::carried_hc_prologue_arrays(&carried_norm);
+        assert_eq!(
+            carried_extra.len(),
+            1,
+            "M={m}: prologue in 17..=64 must carry only inject_out (no wasted xq/x_sa)"
+        );
+        assert_eq!(
+            max_abs_diff(&stream, &ref_stream),
+            0.0,
+            "M={m}: prologue stream must match inject_norm bit-for-bit"
+        );
+        assert_eq!(
+            max_abs_diff(&carried_norm, &ref_norm),
+            0.0,
+            "M={m}: prologue normed must match inject_norm bit-for-bit"
+        );
+
+        let (got_mix, got_gate) = dec
+            .hyper_with_norm(
+                &stream,
+                "layers.0.mlp_hyper_connection",
+                "blk.0.hc_ffn",
+                true,
+                Some(&carried_norm),
+            )
+            .unwrap();
+        assert!(
+            Decoder::carried_hc_prologue_arrays(&carried_norm).is_empty(),
+            "M={m}: hyper_with_norm must consume carried prologue entry"
+        );
+
+        let nf = ref_norm.astype(DType::Float32).unwrap();
+        let (mix_ref, g_ref) = hyper_ref(&nf, &down_dense, &up_dense, &inj_dense, m, h as i64);
+        let mix_diff = max_abs_diff(&got_mix, &mix_ref);
+        let gate_diff = max_abs_diff(got_gate.as_ref().unwrap(), &g_ref);
+        assert!(mix_diff < 0.04, "M={m} carried mix_diff={mix_diff}");
+        assert!(gate_diff < 0.03, "M={m} carried gate_diff={gate_diff}");
+
+        // Norm-only (`normed = None`) entry at M in 17..=64 also fuses `norm` + `hc_inject`.
+        let (got_nb_mix, got_nb_gate) = dec
+            .hyper_with_norm(
+                &stream,
+                "layers.0.mlp_hyper_connection",
+                "blk.0.hc_ffn",
+                true,
+                None,
+            )
+            .unwrap();
+        let nb_mix_diff = max_abs_diff(&got_nb_mix, &mix_ref);
+        let nb_gate_diff = max_abs_diff(got_nb_gate.as_ref().unwrap(), &g_ref);
+        assert!(nb_mix_diff < 0.04, "M={m} norm-only mix_diff={nb_mix_diff}");
+        assert!(
+            nb_gate_diff < 0.03,
+            "M={m} norm-only gate_diff={nb_gate_diff}"
+        );
+    }
+}

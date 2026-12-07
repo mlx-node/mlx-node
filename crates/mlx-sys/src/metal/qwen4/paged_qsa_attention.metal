@@ -82,6 +82,90 @@ inline bool tree_key_visible(int key_pos, uint anc_mask, int anchor, int tail_st
   return rel < max_rel && ((anc_mask >> rel) & 1u) != 0u;
 }
 
+inline bool resolve_paged_kv_index(
+    int key_pos,
+    uint kv_head,
+    int lane_id,
+    const device int* block_tables,
+    uint simd_lid,
+    constant PagedQsaParams& params,
+    int per_thread,
+    int d_size,
+    thread ulong& si,
+    thread ulong& ki) {
+  if (key_pos < 0 || lane_id < 0) {
+    return false;
+  }
+  const uint page_idx = uint(key_pos) / params.page_size;
+  if (page_idx >= params.max_pages) {
+    return false;
+  }
+  const int phys_block =
+      block_tables[ulong(lane_id) * ulong(params.max_pages) + ulong(page_idx)];
+  if (phys_block < 0 || uint(phys_block) >= params.pool_blocks) {
+    return false;
+  }
+  const uint page_off = uint(key_pos) - page_idx * params.page_size;
+  si = (ulong(phys_block) * ulong(params.num_kv_heads) + ulong(kv_head)) *
+           ulong(params.page_size) +
+       ulong(page_off);
+  ki = si * ulong(d_size) + ulong(simd_lid) * ulong(per_thread);
+  return true;
+}
+
+template <typename KV_T, bool IS_INT8, int PER_THREAD>
+inline void load_paged_one(
+    const device KV_T* pool,
+    const device float* scales,
+    ulong si,
+    ulong ki,
+    thread float (&reg)[PER_THREAD]) {
+  if constexpr (IS_INT8) {
+    const float sc = scales[si];
+    if constexpr (PER_THREAD == 8) {
+      const char4 c0 = *reinterpret_cast<const device char4*>(pool + ki);
+      const char4 c1 = *reinterpret_cast<const device char4*>(pool + ki + 4ul);
+      // Bit-exact match to gather_window_q8 / dequantize_kv_rows:
+      // round product to bfloat before converting back to float.
+      reg[0] = float(bfloat(float(c0.x) * sc));
+      reg[1] = float(bfloat(float(c0.y) * sc));
+      reg[2] = float(bfloat(float(c0.z) * sc));
+      reg[3] = float(bfloat(float(c0.w) * sc));
+      reg[4] = float(bfloat(float(c1.x) * sc));
+      reg[5] = float(bfloat(float(c1.y) * sc));
+      reg[6] = float(bfloat(float(c1.z) * sc));
+      reg[7] = float(bfloat(float(c1.w) * sc));
+    } else if constexpr (PER_THREAD == 4) {
+      const char4 c0 = *reinterpret_cast<const device char4*>(pool + ki);
+      reg[0] = float(bfloat(float(c0.x) * sc));
+      reg[1] = float(bfloat(float(c0.y) * sc));
+      reg[2] = float(bfloat(float(c0.z) * sc));
+      reg[3] = float(bfloat(float(c0.w) * sc));
+    } else {
+      for (int j = 0; j < PER_THREAD; ++j) {
+        reg[j] = float(bfloat(float(pool[ki + ulong(j)]) * sc));
+      }
+    }
+  } else {
+    if constexpr (PER_THREAD == 8) {
+      const ushort4 u0 = *reinterpret_cast<const device ushort4*>(pool + ki);
+      const ushort4 u1 = *reinterpret_cast<const device ushort4*>(pool + ki + 4ul);
+      const float4 f0 = float4(as_type<bfloat4>(u0));
+      const float4 f1 = float4(as_type<bfloat4>(u1));
+      reg[0] = f0.x; reg[1] = f0.y; reg[2] = f0.z; reg[3] = f0.w;
+      reg[4] = f1.x; reg[5] = f1.y; reg[6] = f1.z; reg[7] = f1.w;
+    } else if constexpr (PER_THREAD == 4) {
+      const ushort4 u0 = *reinterpret_cast<const device ushort4*>(pool + ki);
+      const float4 f0 = float4(as_type<bfloat4>(u0));
+      reg[0] = f0.x; reg[1] = f0.y; reg[2] = f0.z; reg[3] = f0.w;
+    } else {
+      for (int j = 0; j < PER_THREAD; ++j) {
+        reg[j] = float(pool[ki + ulong(j)]);
+      }
+    }
+  }
+}
+
 template <typename KV_T, bool IS_INT8, int D_SIZE, int PER_THREAD>
 inline bool load_paged_kv(
     int key_pos,
@@ -194,6 +278,249 @@ inline bool load_paged_kv(
 //    Grid: (total_rows, num_kv_heads * head_groups, k_splits), TG: (256, 1, 1)
 // ============================================================================
 
+template <typename KV_T, bool IS_INT8>
+inline void paged_qsa_h4_accum_key(
+    ulong si,
+    ulong ki,
+    const device KV_T* k_pool,
+    const device KV_T* v_pool,
+    const device float* k_scales,
+    const device float* v_scales,
+    float scale,
+    const thread bfloat4 (&q)[4][2],
+    thread float (&kvreg)[8],
+    thread float (&o)[4][8],
+    thread float (&max_score)[4],
+    thread float (&sum_exp_score)[4]) {
+  // Split K then V into ONE shared kvreg[8] (halves KV register pressure vs
+  // holding kreg[8] + vreg[8] simultaneously) while keeping Q packed in bfloat4
+  // (16 32-bit regs for 4 heads × D=256).
+  load_paged_one<KV_T, IS_INT8, 8>(k_pool, k_scales, si, ki, kvreg);
+  thread float scores[4];
+#pragma unroll
+  for (int h = 0; h < 4; ++h) {
+    const float4 q0 = float4(q[h][0]);
+    const float4 q1 = float4(q[h][1]);
+    float score =
+        q0.x * kvreg[0] + q0.y * kvreg[1] + q0.z * kvreg[2] + q0.w * kvreg[3] +
+        q1.x * kvreg[4] + q1.y * kvreg[5] + q1.z * kvreg[6] + q1.w * kvreg[7];
+    scores[h] = simd_sum(score) * scale;
+  }
+
+  load_paged_one<KV_T, IS_INT8, 8>(v_pool, v_scales, si, ki, kvreg);
+#pragma unroll
+  for (int h = 0; h < 4; ++h) {
+    const float score = scores[h];
+    const float new_max = max(max_score[h], score);
+    const float factor =
+        (sum_exp_score[h] > 0.0f) ? fast::exp(max_score[h] - new_max) : 0.0f;
+    const float exp_score = fast::exp(score - new_max);
+    max_score[h] = new_max;
+    sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      o[h][j] = o[h][j] * factor + exp_score * kvreg[j];
+    }
+  }
+}
+
+template <typename KV_T, bool IS_INT8, bool HasGate>
+inline void paged_qsa_splitk_h4_impl(
+    const device bfloat* queries,
+    const device KV_T* k_pool,
+    const device KV_T* v_pool,
+    const device float* k_scales,
+    const device float* v_scales,
+    const device int* block_tables,
+    const device int* row_to_lane,
+    const device int* query_ends,
+    const device int* selected_blocks,
+    const device int* dense_mode,
+    const device uint* tree_ancestors,
+    const device int* tree_anchors,
+    device bfloat* out,
+    device float* partial_o,
+    device float* partial_ml,
+    const device bfloat* gate_buf,
+    constant PagedQsaParams& params,
+    threadgroup float* outputs,
+    threadgroup float* max_scores,
+    threadgroup float* sum_exp_scores,
+    uint3 tg_pos,
+    uint tid,
+    uint simd_gid,
+    uint simd_lid) {
+  constexpr int D_SIZE = 256;
+  constexpr int HEADS = 4;
+  constexpr int BN = 8;
+  constexpr int PER_THREAD = 8;
+
+  const uint row = tg_pos.x;
+  const uint kv_head = tg_pos.y / params.head_groups;
+  const uint head_group = tg_pos.y - kv_head * params.head_groups;
+  const uint split_idx = tg_pos.z;
+  if (row >= params.total_rows || kv_head >= params.num_kv_heads ||
+      head_group >= params.head_groups || split_idx >= params.k_splits) {
+    return;
+  }
+
+  typedef float U;
+  thread bfloat4 q[HEADS][2];
+  thread U o[HEADS][PER_THREAD];
+  thread U max_score[HEADS];
+  thread U sum_exp_score[HEADS];
+  thread U kvreg[PER_THREAD];
+
+  const int gqa = int(params.gqa_factor);
+  const int first_head = int(head_group) * HEADS;
+  const int lane_id = row_to_lane[row];
+  const int query_end = query_ends[row];
+  const bool is_dense = dense_mode[row] != 0;
+  const uint anc_mask = (params.has_tree_mask != 0u) ? tree_ancestors[row] : 0u;
+  const int anchor = (params.has_tree_mask != 0u) ? tree_anchors[row] : 0;
+  const U s = U(params.scale);
+
+  for (int h = 0; h < HEADS; ++h) {
+    const int q_head_idx = int(kv_head) * gqa + min(first_head + h, gqa - 1);
+    const ulong q_off =
+        (ulong(q_head_idx) * ulong(params.total_rows) + ulong(row)) *
+            ulong(D_SIZE) +
+        ulong(simd_lid) * ulong(PER_THREAD);
+    const device bfloat* qptr = queries + q_off;
+    q[h][0] = as_type<bfloat4>(*reinterpret_cast<const device ushort4*>(qptr));
+    q[h][1] = as_type<bfloat4>(*reinterpret_cast<const device ushort4*>(qptr + 4ul));
+#pragma unroll
+    for (int i = 0; i < PER_THREAD; ++i) {
+      o[h][i] = 0.0f;
+    }
+    max_score[h] = -3.4028234663852886e38f;
+    sum_exp_score[h] = 0.0f;
+  }
+
+  const uint k_splits = max(1u, params.k_splits);
+
+  if (is_dense) {
+    const int k_start = int((ulong(split_idx) * ulong(max(query_end, 0))) / ulong(k_splits));
+    const int k_end = int((ulong(split_idx + 1u) * ulong(max(query_end, 0))) / ulong(k_splits));
+    for (int key_pos = k_start + int(simd_gid); key_pos < k_end; key_pos += BN) {
+      ulong si = 0ul;
+      ulong ki = 0ul;
+      if (tree_key_visible(key_pos, anc_mask, anchor, anchor) &&
+          resolve_paged_kv_index(
+              key_pos, kv_head, lane_id, block_tables, simd_lid, params, PER_THREAD, D_SIZE,
+              si, ki)) {
+        paged_qsa_h4_accum_key<KV_T, IS_INT8>(
+            si, ki, k_pool, v_pool, k_scales, v_scales, s, q, kvreg, o,
+            max_score, sum_exp_score);
+      }
+    }
+  } else {
+    const int block_size = int(params.block_size);
+    const int tail_base_pos = (anc_mask != 0u) ? anchor : query_end;
+    const int tail_start = (max(tail_base_pos, 0) / block_size) * block_size;
+    const ulong blocks_offset = ulong(row) * ulong(params.topk_blocks);
+    const uint blk_start = (split_idx * params.topk_blocks) / k_splits;
+    const uint blk_end = ((split_idx + 1u) * params.topk_blocks) / k_splits;
+    const int sel_start = int(blk_start) * block_size;
+    const int sel_end = int(blk_end) * block_size;
+
+    for (int selected_idx = sel_start + int(simd_gid); selected_idx < sel_end;
+         selected_idx += BN) {
+      const int block_slot = selected_idx / block_size;
+      const int block_offset = selected_idx - block_slot * block_size;
+      const int block_idx = selected_blocks[blocks_offset + ulong(block_slot)];
+      const int key_pos = block_idx * block_size + block_offset;
+      ulong si = 0ul;
+      ulong ki = 0ul;
+      if (block_idx >= 0 && key_pos < query_end &&
+          tree_key_visible(key_pos, anc_mask, anchor, tail_start) &&
+          resolve_paged_kv_index(
+              key_pos, kv_head, lane_id, block_tables, simd_lid, params, PER_THREAD, D_SIZE,
+              si, ki)) {
+        paged_qsa_h4_accum_key<KV_T, IS_INT8>(
+            si, ki, k_pool, v_pool, k_scales, v_scales, s, q, kvreg, o,
+            max_score, sum_exp_score);
+      }
+    }
+
+    if (split_idx + 1u == k_splits) {
+      for (int tail_pos = tail_start + int(simd_gid); tail_pos < query_end;
+           tail_pos += BN) {
+        ulong si = 0ul;
+        ulong ki = 0ul;
+        if (tree_key_visible(tail_pos, anc_mask, anchor, tail_start) &&
+            resolve_paged_kv_index(
+                tail_pos, kv_head, lane_id, block_tables, simd_lid, params, PER_THREAD, D_SIZE,
+                si, ki)) {
+          paged_qsa_h4_accum_key<KV_T, IS_INT8>(
+              si, ki, k_pool, v_pool, k_scales, v_scales, s, q, kvreg, o,
+              max_score, sum_exp_score);
+        }
+      }
+    }
+  }
+
+  // Merge 8 SIMD-group partial online softmax states reusing the 8,256 B scratchpad.
+  for (int h = 0; h < HEADS; ++h) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_lid == 0u) {
+      max_scores[simd_gid] = max_score[h];
+      sum_exp_scores[simd_gid] = sum_exp_score[h];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const U lane_l = (simd_lid < uint(BN)) ? sum_exp_scores[simd_lid] : U(0);
+    const U lane_m = (lane_l > U(0)) ? max_scores[simd_lid] : -3.4028234663852886e38f;
+    const U new_max = simd_max(lane_m);
+    const U lane_fac = (lane_l > U(0)) ? fast::exp(max_scores[simd_lid] - new_max) : U(0);
+    const U total_sum = simd_sum(lane_l * lane_fac);
+
+    const U sg_fac = (sum_exp_score[h] > U(0)) ? fast::exp(max_score[h] - new_max) : U(0);
+    const uint d_base = simd_lid * uint(PER_THREAD);
+#pragma unroll
+    for (int i = 0; i < PER_THREAD; ++i) {
+      outputs[simd_gid * uint(D_SIZE) + d_base + uint(i)] = o[h][i] * sg_fac;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < uint(D_SIZE) && first_head + h < gqa) {
+      U acc = U(0);
+#pragma unroll
+      for (uint g = 0u; g < uint(BN); ++g) {
+        acc += outputs[g * uint(D_SIZE) + tid];
+      }
+      const int q_head_idx = int(kv_head) * gqa + first_head + h;
+      if (k_splits == 1u) {
+        const U val = (total_sum > U(0)) ? (acc / total_sum) : U(0);
+        if (HasGate) {
+          const bfloat attn_bf = static_cast<bfloat>(val);
+          const ulong g_idx = paged_qsa_gate_index(
+              row, uint(q_head_idx), tid, uint(D_SIZE), params);
+          const ulong out_off =
+              (ulong(row) * ulong(params.num_q_heads) + ulong(q_head_idx)) * ulong(D_SIZE) +
+              ulong(tid);
+          out[out_off] = attn_bf * paged_qsa_sigmoid_bf16(gate_buf[g_idx]);
+        } else {
+          const ulong out_off =
+              (ulong(q_head_idx) * ulong(params.total_rows) + ulong(row)) * ulong(D_SIZE) +
+              ulong(tid);
+          out[out_off] = static_cast<bfloat>(val);
+        }
+      } else {
+        const ulong slot =
+            (ulong(row) * ulong(params.num_q_heads) + ulong(q_head_idx)) * ulong(k_splits) +
+            ulong(split_idx);
+        partial_o[slot * ulong(D_SIZE) + ulong(tid)] = acc;
+        if (tid == 0u) {
+          partial_ml[slot * 2ul + 0ul] =
+              (total_sum > U(0)) ? new_max : -3.4028234663852886e38f;
+          partial_ml[slot * 2ul + 1ul] = total_sum;
+        }
+      }
+    }
+  }
+}
+
 template <typename KV_T, bool IS_INT8, int D_SIZE, int HEADS, bool HasGate = false>
 inline void paged_qsa_splitk_impl(
     const device bfloat* queries,
@@ -223,6 +550,16 @@ inline void paged_qsa_splitk_impl(
   constexpr int BN = 8;
   constexpr int BD = 32;
   constexpr int PER_THREAD = D_SIZE / BD;
+
+  if constexpr (HEADS == 4 && D_SIZE == 256) {
+    paged_qsa_splitk_h4_impl<KV_T, IS_INT8, HasGate>(
+        queries, k_pool, v_pool, k_scales, v_scales, block_tables,
+        row_to_lane, query_ends, selected_blocks, dense_mode,
+        tree_ancestors, tree_anchors, out, partial_o, partial_ml, gate_buf,
+        params, outputs, max_scores, sum_exp_scores, tg_pos, tid, simd_gid,
+        simd_lid);
+    return;
+  }
 
   const uint row = tg_pos.x;
   const uint kv_head = tg_pos.y / params.head_groups;
@@ -506,11 +843,15 @@ inline void paged_qsa_splitk_impl(
 
 DEFINE_PAGED_QSA_SPLITK_KERNEL(qwen4_paged_qsa_attn_splitk_h2_bf16, bfloat, false, 256, 2)
 DEFINE_PAGED_QSA_SPLITK_KERNEL(qwen4_paged_qsa_attn_splitk_h2_q8, char, true, 256, 2)
+DEFINE_PAGED_QSA_SPLITK_KERNEL(qwen4_paged_qsa_attn_splitk_h4_bf16, bfloat, false, 256, 4)
+DEFINE_PAGED_QSA_SPLITK_KERNEL(qwen4_paged_qsa_attn_splitk_h4_q8, char, true, 256, 4)
 DEFINE_PAGED_QSA_SPLITK_KERNEL(qwen4_paged_qsa_attn_splitk_d128_h2_bf16, bfloat, false, 128, 2)
 DEFINE_PAGED_QSA_SPLITK_KERNEL(qwen4_paged_qsa_attn_splitk_d128_h2_q8, char, true, 128, 2)
 
 DEFINE_PAGED_QSA_SPLITK_GATED_KERNEL(qwen4_paged_qsa_attn_splitk_h2_bf16_gated, bfloat, false, 256, 2)
 DEFINE_PAGED_QSA_SPLITK_GATED_KERNEL(qwen4_paged_qsa_attn_splitk_h2_q8_gated, char, true, 256, 2)
+DEFINE_PAGED_QSA_SPLITK_GATED_KERNEL(qwen4_paged_qsa_attn_splitk_h4_bf16_gated, bfloat, false, 256, 4)
+DEFINE_PAGED_QSA_SPLITK_GATED_KERNEL(qwen4_paged_qsa_attn_splitk_h4_q8_gated, char, true, 256, 4)
 DEFINE_PAGED_QSA_SPLITK_GATED_KERNEL(qwen4_paged_qsa_attn_splitk_d128_h2_bf16_gated, bfloat, false, 128, 2)
 DEFINE_PAGED_QSA_SPLITK_GATED_KERNEL(qwen4_paged_qsa_attn_splitk_d128_h2_q8_gated, char, true, 128, 2)
 

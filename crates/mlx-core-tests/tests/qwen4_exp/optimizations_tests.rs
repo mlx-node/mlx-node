@@ -992,11 +992,17 @@ fn codex_p1_abort_and_cancelled_prefill_drain_gpu_before_release() {
         .prime_prefix_state(&short_prompt, false, 32, &[], 0)
         .unwrap();
     let syncs_before_err = TEST_SYNCHRONIZE_CALLS.with(std::cell::Cell::get);
+    let direct_short_prefill = mlx_core::engine::persistence::compiled_forward_backend_available()
+        && unsafe { mlx_sys::mlx_metal_is_nax_available() }
+        && mlx_core::models::qwen4_exp::tf32_enabled();
+    let short_prefill_flush_ctx = if direct_short_prefill {
+        "qwen4::prefill_device_routes::direct"
+    } else {
+        "qwen4::decoder::logits"
+    };
     {
-        let _fail = mlx_core::array::fail_native_call_at(
-            "qwen4::decoder::logits",
-            "injected_short_prefill",
-        );
+        let _fail =
+            mlx_core::array::fail_native_call_at(short_prefill_flush_ctx, "injected_short_prefill");
         let err = err_inner
             .decoder
             .prefill_chunk_ahead(&short_prompt, &[], None, true)
@@ -1035,11 +1041,14 @@ fn codex_p1_abort_and_cancelled_prefill_drain_gpu_before_release() {
     let dirty_prefix = dirty_inner
         .prime_prefix_state(&short_prompt, false, 32, &[], 0)
         .unwrap();
+    let dirty_pool_write_ctx = if direct_short_prefill {
+        "qwen4::prefill_device_routes::direct"
+    } else {
+        "paged_kv_async_pool_writes"
+    };
     {
-        let _fail = mlx_core::array::fail_native_call_at(
-            "paged_kv_async_pool_writes",
-            "injected_async_pool_write",
-        );
+        let _fail =
+            mlx_core::array::fail_native_call_at(dirty_pool_write_ctx, "injected_async_pool_write");
         let err = dirty_inner
             .paged_prefill(&short_prompt, &dirty_prefix, Stream::generation())
             .err()
@@ -1166,7 +1175,7 @@ fn codex_p1_abort_and_cancelled_prefill_drain_gpu_before_release() {
         let syncs_before_gen = TEST_SYNCHRONIZE_CALLS.with(std::cell::Cell::get);
         {
             let _fail = mlx_core::array::fail_native_call_at(
-                "qwen4::decoder::logits",
+                short_prefill_flush_ctx,
                 "injected_gen_stream_prefill",
             );
             let err = gen_err_inner

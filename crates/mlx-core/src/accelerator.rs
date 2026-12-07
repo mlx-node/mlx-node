@@ -298,6 +298,53 @@ pub(crate) fn cuda_cache_clear_threshold_bytes() -> f64 {
     }
 }
 
+/// Pure threshold policy for [`metal_cache_clear_threshold_bytes`].
+///
+/// `CacheLimitCoordinator` already bounds MLX's Metal freelist ceiling and the
+/// memory governor drains under pressure; wiping a small 100–500 MiB freelist
+/// between back-to-back prefill slices or before decode causes multi-ms dead
+/// GPU gaps while MLX releases and immediately re-allocates buffers.
+///
+/// - When `CacheLimitCoordinator` has an applied cap `C`: clear only above
+///   `min(C / 2, 4 GiB)` when `C >= 8 GiB` or `min(C / 2, 2 GiB)` otherwise
+///   (so `C = 0` clears immediately, tight-fit `C = 1 GiB` clears above
+///   `512 MiB`, `C = 6 GiB` clears above `2 GiB`, and large-RAM Macs with
+///   `C >= 8 GiB` clear above `4 GiB` without stalling after long cold prefills).
+/// - When no coordinator cap is applied: `2 GiB` on `>= 64 GiB` hosts,
+///   `1 GiB` on `>= 32 GiB` hosts, and `512 MiB` otherwise.
+pub(crate) fn metal_cache_clear_threshold_for(
+    active_cap: Option<usize>,
+    total_device_bytes: u64,
+) -> f64 {
+    const MIB_512: u64 = 512 << 20;
+    const GIB_1: u64 = 1u64 << 30;
+    const GIB_2: u64 = 2u64 << 30;
+    const GIB_4: u64 = 4u64 << 30;
+    const GIB_8: u64 = 8u64 << 30;
+    const GIB_32: u64 = 32u64 << 30;
+    const GIB_64: u64 = 64u64 << 30;
+    if let Some(cap) = active_cap {
+        let cap = cap as u64;
+        let max_threshold = if cap >= GIB_8 { GIB_4 } else { GIB_2 };
+        (cap / 2).min(max_threshold) as f64
+    } else if total_device_bytes >= GIB_64 {
+        GIB_2 as f64
+    } else if total_device_bytes >= GIB_32 {
+        GIB_1 as f64
+    } else {
+        MIB_512 as f64
+    }
+}
+
+/// Cache-memory threshold above which Metal prefill-slice / first-token
+/// boundaries call `mlx_clear_cache()`.
+pub(crate) fn metal_cache_clear_threshold_bytes() -> f64 {
+    metal_cache_clear_threshold_for(
+        crate::cache_limit::coordinator().active_cap_bytes(),
+        caps().total_device_bytes,
+    )
+}
+
 /// `(active_guard_depth, saved_graphs_enabled)` protected by a mutex so nested
 /// or out-of-order [`CudaGraphsGuard`] scopes never race or prematurely
 /// re-enable CUDA Graphs while another guard is still active.
@@ -940,5 +987,43 @@ mod tests {
             graphs_before,
             "CUDA Graphs state must restore to initial value after all guards drop"
         );
+    }
+
+    #[test]
+    fn metal_cache_clear_threshold_scales_with_cap_and_host_memory() {
+        const MIB: usize = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        assert_eq!(metal_cache_clear_threshold_for(Some(0), 128 * GIB), 0.0);
+        assert_eq!(
+            metal_cache_clear_threshold_for(Some(256 * MIB), 128 * GIB),
+            (128 * MIB) as f64
+        );
+        assert_eq!(
+            metal_cache_clear_threshold_for(Some(1024 * MIB), 16 * GIB),
+            (512 * MIB) as f64
+        );
+        assert_eq!(
+            metal_cache_clear_threshold_for(Some(6 * 1024 * MIB), 128 * GIB),
+            (2 * GIB) as f64
+        );
+        assert_eq!(
+            metal_cache_clear_threshold_for(Some(8 * 1024 * MIB), 128 * GIB),
+            (4 * GIB) as f64
+        );
+        assert_eq!(
+            metal_cache_clear_threshold_for(Some(32 * 1024 * MIB), 128 * GIB),
+            (4 * GIB) as f64
+        );
+        assert_eq!(
+            metal_cache_clear_threshold_for(None, 128 * GIB),
+            (2 * GIB) as f64
+        );
+        assert_eq!(metal_cache_clear_threshold_for(None, 32 * GIB), GIB as f64);
+        assert_eq!(
+            metal_cache_clear_threshold_for(None, 16 * GIB),
+            (512 * MIB) as f64
+        );
+        assert_eq!(metal_cache_clear_threshold_for(None, 0), (512 * MIB) as f64);
     }
 }

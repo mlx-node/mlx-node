@@ -2763,12 +2763,16 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             && !crate::sampling::is_greedy_temperature(
                 config.and_then(|config| config.temperature).unwrap_or(1.0),
             ) {
-            crate::sampling::sampling_distribution(&logits, config)
-                .and_then(|distribution| distribution.astype(crate::array::DType::Float32))
-                .and_then(one_sampling_row)
-                .and_then(|distribution| {
-                    crate::sampling::sample_dense_distribution_array(&distribution, rng)
-                })
+            match try_sample_first_token_device_rows(&logits, config, rng) {
+                Ok(Some(token)) => Ok(token),
+                Ok(None) => crate::sampling::sampling_distribution(&logits, config)
+                    .and_then(|distribution| distribution.astype(crate::array::DType::Float32))
+                    .and_then(one_sampling_row)
+                    .and_then(|distribution| {
+                        crate::sampling::sample_dense_distribution_array(&distribution, rng)
+                    }),
+                Err(error) => Err(error),
+            }
         } else {
             sample(&logits, config)
         };
@@ -3817,10 +3821,12 @@ pub fn prefill_breaks<B: HybridSchedulerBackend>(
 }
 
 /// Synchronize the turn's generation stream plus the active default stream and
-/// clear the allocator cache, gating `clear_cache()` on
-/// `cuda_cache_clear_threshold_bytes()` on CUDA so WDDM/unified-memory hosts do not
-/// pay ~150–500 ms `cudaMemPoolTrimTo(0)` stalls on every prefill slice/turn while
-/// macOS Metal keeps its unconditional clear behavior.
+/// conditionally clear the allocator cache, gating `clear_cache()` on
+/// `cuda_cache_clear_threshold_bytes()` on CUDA and
+/// `metal_cache_clear_threshold_bytes()` on Metal so prefill-slice and
+/// first-token boundaries keep warm transient buffer pools instead of paying
+/// multi-ms `mlx_clear_cache()` stalls when the freelist is well below cap.
+/// Always clears on synchronize failure (e.g. GPU OOM).
 fn synchronize_and_maybe_clear_cache_checked(
     generation_stream: Stream,
     context: &str,
@@ -3840,6 +3846,10 @@ fn synchronize_and_maybe_clear_cache_checked(
             thread_gen, context,
         )?;
     }
+    synchronize_default_and_maybe_clear_cache_checked(context)
+}
+
+fn synchronize_default_and_maybe_clear_cache_checked(context: &str) -> Result<()> {
     if crate::accelerator::cuda_ops_available() {
         let res = crate::array::memory::synchronize_checked(context);
         if res.is_err()
@@ -3849,9 +3859,104 @@ fn synchronize_and_maybe_clear_cache_checked(
             crate::array::clear_cache();
         }
         res
+    } else if crate::accelerator::metal_ops_available() {
+        let res = crate::array::memory::synchronize_checked(context);
+        if res.is_err()
+            || crate::array::get_cache_memory()
+                > crate::accelerator::metal_cache_clear_threshold_bytes()
+        {
+            crate::array::clear_cache();
+        }
+        res
     } else {
         crate::array::memory::synchronize_and_clear_cache_checked(context)
     }
+}
+
+/// Zero-sort single-row device sampling on Metal via `mlx_dflash2_sampled_rows`
+/// (`dflash2_rows_mass_bf16` + `dflash2_rows_select_bf16` for `top_k in 1..=256`,
+/// or the zero-sort full-vocabulary kernels for `top_k == 0`). Avoids casting
+/// BF16 logits to F32 and running a full-vocabulary `argsort` on the first
+/// token of a speculative turn while preserving mlx-node's filter law and
+/// per-lane `StdRng` isolation. Returns `Ok(None)` without touching `rng` when
+/// the input or config falls outside the kernel's contract.
+fn try_sample_first_token_device_rows<R: rand::Rng + ?Sized>(
+    logits: &MxArray,
+    config: Option<crate::sampling::SamplingConfig>,
+    rng: &mut R,
+) -> Result<Option<MxArray>> {
+    use rand::RngExt;
+    if !crate::accelerator::metal_ops_available()
+        || !crate::sampling::default_filter_order()
+        || !unsafe { mlx_sys::mlx_dflash2_sampled_rows_supported() }
+    {
+        return Ok(None);
+    }
+    let cfg = config.unwrap_or_default();
+    let temperature = cfg.temperature.unwrap_or(1.0);
+    let top_k = cfg.top_k.unwrap_or(0);
+    let top_p = cfg.top_p.unwrap_or(1.0);
+    let min_p = cfg.min_p.unwrap_or(0.0);
+    if !temperature.is_finite()
+        || crate::sampling::is_greedy_temperature(temperature)
+        || !(0..=256).contains(&top_k)
+        || !top_p.is_finite()
+        || top_p <= 0.0
+        || top_p > 1.0
+        || !min_p.is_finite()
+        || !(0.0..1.0).contains(&min_p)
+    {
+        return Ok(None);
+    }
+    let dtype = logits.dtype()?;
+    if !matches!(
+        dtype,
+        crate::array::DType::BFloat16 | crate::array::DType::Float32
+    ) {
+        return Ok(None);
+    }
+    let shape = logits.shape()?;
+    let Some((&vocab, leading)) = shape.split_last() else {
+        return Ok(None);
+    };
+    // `mlx_dflash2_sampled_rows` encodes token IDs in float32 records (exact up
+    // to 1 << 24) and requires a single row `[1, V]`.
+    if vocab <= 0 || vocab > (1 << 24) || !leading.iter().all(|&dim| dim == 1) {
+        return Ok(None);
+    }
+    let logits_2d = logits.reshape(&[1, vocab])?;
+    let u = rng.random::<f32>();
+    let uniforms = MxArray::from_float32(&[u], &[1])?;
+    let null = std::ptr::null_mut();
+    let mut output = std::ptr::null_mut();
+    let taken = unsafe {
+        mlx_sys::mlx_dflash2_sampled_rows(
+            logits_2d.handle.0,
+            uniforms.handle.0,
+            null,
+            null,
+            null,
+            temperature as f32,
+            top_k,
+            top_p as f32,
+            min_p as f32,
+            &mut output,
+        )
+    };
+    if taken == 0 {
+        return Ok(None);
+    }
+    if taken != 1 {
+        return Err(Error::from_reason(
+            "prefill sampling: mlx_dflash2_sampled_rows failed",
+        ));
+    }
+    let records = MxArray::from_handle(output, "scheduled_prefill_sampled_row")?;
+    let token = records
+        .slice(&[0, 2], &[1, 3])?
+        .reshape(&[1])?
+        .astype(crate::array::DType::Int32)?;
+    Ok(Some(token))
 }
 
 /// A final prefill slice's sampling distribution as the one row the dense
@@ -19570,6 +19675,211 @@ pub(crate) mod tests {
         );
         synchronize_and_maybe_clear_cache_checked(gen_stream, "test_sched_gen_stream_sync_fail")
             .expect("unarmed synchronize succeeds");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn synchronize_and_maybe_clear_cache_checked_gates_metal_clear_on_threshold() {
+        use crate::array::memory::TEST_CLEAR_CACHE_CALLS;
+
+        if !crate::accelerator::metal_ops_available() {
+            return;
+        }
+        let default_stream = Stream::default(crate::accelerator::default_stream_device());
+        // Start from an empty freelist so `get_cache_memory()` is well below
+        // `metal_cache_clear_threshold_bytes()`.
+        crate::array::clear_cache();
+        assert!(
+            crate::array::get_cache_memory()
+                <= crate::accelerator::metal_cache_clear_threshold_bytes(),
+            "freshly cleared Metal cache must be below clear threshold"
+        );
+        let clears_before = TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get);
+        synchronize_and_maybe_clear_cache_checked(default_stream, "test_metal_below_threshold")
+            .expect("below-threshold Metal sync succeeds");
+        assert_eq!(
+            TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get),
+            clears_before,
+            "below-threshold Metal sync must keep warm freelist without calling clear_cache"
+        );
+
+        // A failing default-stream sync must still clear cache on error.
+        let clears_before_err = TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get);
+        {
+            let _armed = crate::array::fail_native_call_at(
+                "test_metal_sync_err_clears",
+                "synthetic metal oom on default stream",
+            );
+            let err =
+                synchronize_default_and_maybe_clear_cache_checked("test_metal_sync_err_clears")
+                    .expect_err("default-stream sync failure must propagate");
+            assert!(
+                err.reason.contains("synthetic metal oom on default stream"),
+                "unexpected error: {}",
+                err.reason
+            );
+        }
+        assert_eq!(
+            TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get),
+            clears_before_err + 1,
+            "default-stream sync failure must still clear Metal cache"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn first_token_device_rows_preserves_support_determinism_and_fallbacks() {
+        use crate::array::DType;
+        use crate::sampling::SamplingConfig;
+        use rand::{RngExt, SeedableRng};
+
+        if !crate::accelerator::metal_ops_available()
+            || !unsafe { mlx_sys::mlx_dflash2_sampled_rows_supported() }
+            || !crate::sampling::default_filter_order()
+        {
+            return;
+        }
+        let vocab = 1024usize;
+        let mut raw = vec![-12.0f32; vocab];
+        for (idx, val) in [(7, 4.5f32), (42, 4.1), (119, 3.8), (512, 3.4), (999, 2.9)] {
+            raw[idx] = val;
+        }
+        let logits_bf16 = MxArray::from_float32(&raw, &[1, 1, vocab as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let logits_2d = logits_bf16.reshape(&[1, vocab as i64]).unwrap();
+        let logits_1d = logits_bf16.reshape(&[vocab as i64]).unwrap();
+
+        for config in [
+            SamplingConfig {
+                temperature: Some(0.6),
+                top_k: Some(4),
+                top_p: Some(0.95),
+                min_p: Some(0.0),
+            },
+            SamplingConfig {
+                temperature: Some(0.8),
+                top_k: Some(0),
+                top_p: Some(0.9),
+                min_p: Some(0.05),
+            },
+        ] {
+            let ref_dist = crate::sampling::sampling_distribution(&logits_2d, Some(config))
+                .unwrap()
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap();
+            for row in [&logits_bf16, &logits_2d, &logits_1d] {
+                let mut r1 = rand::rngs::StdRng::seed_from_u64(0xCAFE_1234);
+                let mut r2 = rand::rngs::StdRng::seed_from_u64(0xCAFE_1234);
+                let t1 = try_sample_first_token_device_rows(row, Some(config), &mut r1)
+                    .unwrap()
+                    .expect("BF16 single row must take device_rows path");
+                let t2 = try_sample_first_token_device_rows(row, Some(config), &mut r2)
+                    .unwrap()
+                    .expect("BF16 single row must take device_rows path");
+                assert_eq!(t1.dtype().unwrap(), DType::Int32);
+                assert_eq!(t1.shape().unwrap().as_ref(), [1]);
+                let id1 = t1.item_at_int32(0).unwrap();
+                let id2 = t2.item_at_int32(0).unwrap();
+                assert_eq!(id1, id2, "same seed must repeat drawn token");
+                assert!(
+                    (0..vocab as i32).contains(&id1) && ref_dist[id1 as usize] > 0.0,
+                    "drawn token {id1} must lie in positive support (prob={})",
+                    ref_dist.get(id1 as usize).copied().unwrap_or(-1.0)
+                );
+            }
+        }
+
+        // All -inf logits must return -1 (same invalid-mass sentinel as dense draw).
+        let empty = MxArray::from_float32(&vec![f32::NEG_INFINITY; vocab], &[1, vocab as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let mut r_empty = rand::rngs::StdRng::seed_from_u64(7);
+        let invalid = try_sample_first_token_device_rows(
+            &empty,
+            Some(SamplingConfig {
+                temperature: Some(0.7),
+                top_k: Some(20),
+                top_p: Some(0.95),
+                min_p: Some(0.0),
+            }),
+            &mut r_empty,
+        )
+        .unwrap()
+        .expect("empty row still dispatches on device_rows");
+        assert_eq!(invalid.item_at_int32(0).unwrap(), -1);
+
+        // Ineligible shapes/configs must return Ok(None) without advancing RNG.
+        let two_rows = MxArray::from_float32(&vec![1.0f32; 2 * vocab], &[2, vocab as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let ineligible: [(&MxArray, SamplingConfig); 5] = [
+            (
+                &two_rows,
+                SamplingConfig {
+                    temperature: Some(0.6),
+                    top_k: Some(20),
+                    top_p: Some(0.95),
+                    min_p: Some(0.0),
+                },
+            ),
+            (
+                &logits_2d,
+                SamplingConfig {
+                    temperature: Some(0.6),
+                    top_k: Some(300),
+                    top_p: Some(0.95),
+                    min_p: Some(0.0),
+                },
+            ),
+            (
+                &logits_2d,
+                SamplingConfig {
+                    temperature: Some(0.0),
+                    top_k: Some(20),
+                    top_p: Some(0.95),
+                    min_p: Some(0.0),
+                },
+            ),
+            (
+                &logits_2d,
+                SamplingConfig {
+                    temperature: Some(0.6),
+                    top_k: Some(20),
+                    top_p: Some(0.0),
+                    min_p: Some(0.0),
+                },
+            ),
+            (
+                &logits_2d,
+                SamplingConfig {
+                    temperature: Some(0.6),
+                    top_k: Some(20),
+                    top_p: Some(0.95),
+                    min_p: Some(1.0),
+                },
+            ),
+        ];
+        for (arr, cfg) in ineligible {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(0x99);
+            let mut expected = rand::rngs::StdRng::seed_from_u64(0x99);
+            assert!(
+                try_sample_first_token_device_rows(arr, Some(cfg), &mut rng)
+                    .unwrap()
+                    .is_none(),
+                "ineligible input/config must fall back cleanly"
+            );
+            assert_eq!(
+                rng.random::<u64>(),
+                expected.random::<u64>(),
+                "fallback must not consume RNG state"
+            );
+        }
     }
 
     /// Reproducing Qwen4 state reclaim: `reclaim_for_scheduled_state` evicts

@@ -1283,6 +1283,133 @@ pub fn paged_indexer_select(
     }
 }
 
+/// AOT fused paged QSA indexer score + 11-bit radix top-k select returning BOTH
+/// sorted ascending `selected [total_rows, topk] Int32` (`-1` padded when `nb < topk`)
+/// AND their exact `scores [total_rows, topk] Float32` (`-1.0f` padded when `nb < topk`),
+/// eliminating Regime 3's redundant `gather_plane_blocks` + F32 cast + `iq_rot @ old_keys_t`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn paged_indexer_select_with_scores(
+    iq_rot: &MxArray,
+    plane: &MxArray,
+    block_tables: &MxArray,
+    row_to_lane: &MxArray,
+    nb_per_row: &MxArray,
+    topk: usize,
+    max_blocks: usize,
+) -> Result<Option<(MxArray, MxArray)>> {
+    let (mut out_sel, mut out_scores) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let ok = unsafe {
+        sys::mlx_qwen4_paged_indexer_select_with_scores(
+            iq_rot.as_raw_ptr(),
+            plane.as_raw_ptr(),
+            block_tables.as_raw_ptr(),
+            row_to_lane.as_raw_ptr(),
+            nb_per_row.as_raw_ptr(),
+            topk as i32,
+            max_blocks as i32,
+            &mut out_sel,
+            &mut out_scores,
+        )
+    };
+    if !ok {
+        return Ok(None);
+    }
+    Ok(Some((
+        MxArray::from_handle(out_sel, "Qwen4 paged indexer select ids")?,
+        MxArray::from_handle(out_scores, "Qwen4 paged indexer select scores")?,
+    )))
+}
+
+/// Fused 1-TG-per-row Metal Regime 3 sparse tree top-k merge (`mlx_qwen4_merge_sparse_tree_topk`)
+/// taking precomputed `scores_new [T, max_extra] Float32`, `valid_new [T, max_extra]`
+/// (`Int32`, `Bool`, or `UInt8`), `init_ancestors [T] UInt32`, and row-major
+/// `bmasks_new [T, max_extra] UInt32`.
+///
+/// Matches `tree_metal::merge_sparse_tree_topk` bit-for-bit in ONE Metal dispatch.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn merge_sparse_tree_topk(
+    sel_old: &MxArray,
+    scores_old: &MxArray,
+    scores_new: &MxArray,
+    valid_new: &MxArray,
+    init_ancestors: &MxArray,
+    bmasks_new: &MxArray,
+    prefer_latest_on_tie: bool,
+) -> Result<Option<(MxArray, MxArray)>> {
+    let (mut out_sel, mut out_anc) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let ok = unsafe {
+        sys::mlx_qwen4_merge_sparse_tree_topk(
+            sel_old.as_raw_ptr(),
+            scores_old.as_raw_ptr(),
+            scores_new.as_raw_ptr(),
+            valid_new.as_raw_ptr(),
+            init_ancestors.as_raw_ptr(),
+            bmasks_new.as_raw_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0.0f32,
+            prefer_latest_on_tie,
+            &mut out_sel,
+            &mut out_anc,
+        )
+    };
+    if !ok {
+        return Ok(None);
+    }
+    Ok(Some((
+        MxArray::from_handle(out_sel, "Qwen4 merge sparse tree topk selected")?,
+        MxArray::from_handle(out_anc, "Qwen4 merge sparse tree topk ancestors")?,
+    )))
+}
+
+/// Fused 1-TG-per-row Metal Regime 3 new-block BF16 scoring + sparse tree top-k merge
+/// (`mlx_qwen4_merge_sparse_tree_topk`, `score_from_qk = true`): scores `iq_rot [T, 4, 128]`
+/// against `new_block_keys [K_new, 128]` indexed by `row_new_uid [T, max_extra]` and merges
+/// into `(sel_old, scores_old)` in ONE Metal dispatch with ZERO F32 casts or MLX ops.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn merge_sparse_tree_topk_qk(
+    sel_old: &MxArray,
+    scores_old: &MxArray,
+    iq_rot: &MxArray,
+    new_block_keys: &MxArray,
+    row_new_uid: &MxArray,
+    valid_new: &MxArray,
+    init_ancestors: &MxArray,
+    bmasks_new: &MxArray,
+    idx_scale: f32,
+    prefer_latest_on_tie: bool,
+) -> Result<Option<(MxArray, MxArray)>> {
+    let (mut out_sel, mut out_anc) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let ok = unsafe {
+        sys::mlx_qwen4_merge_sparse_tree_topk(
+            sel_old.as_raw_ptr(),
+            scores_old.as_raw_ptr(),
+            std::ptr::null_mut(),
+            valid_new.as_raw_ptr(),
+            init_ancestors.as_raw_ptr(),
+            bmasks_new.as_raw_ptr(),
+            iq_rot.as_raw_ptr(),
+            new_block_keys.as_raw_ptr(),
+            row_new_uid.as_raw_ptr(),
+            idx_scale,
+            prefer_latest_on_tie,
+            &mut out_sel,
+            &mut out_anc,
+        )
+    };
+    if !ok {
+        return Ok(None);
+    }
+    Ok(Some((
+        MxArray::from_handle(out_sel, "Qwen4 merge sparse tree topk qk selected")?,
+        MxArray::from_handle(out_anc, "Qwen4 merge sparse tree topk qk ancestors")?,
+    )))
+}
+
 /// AOT small-row dense BF16 projection `X @ W^T` (`mlx_qwen4_small_dense_bf16`)
 /// with BF16 or FP32 output (zero transpose, zero per-row slicing).
 #[inline]
@@ -1556,6 +1683,63 @@ pub fn ple_gate_conv_metal(
     Ok(Some((
         MxArray::from_handle(out_x, "Qwen4 PLE gate/conv out")?,
         MxArray::from_handle(out_hist, "Qwen4 PLE gate/conv history")?,
+    )))
+}
+
+/// AOT Metal fused PLE gate + dilated causal conv (`k=4, d=3`) + optional
+/// residual add with in-pass checkpoint capture at `ckpt_row` (`0 < ckpt_row < T`),
+/// returning `(out_x, history_out [9, 4H], history_ckpt [9, 4H])`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn ple_gate_conv_metal_ckpt(
+    x: &MxArray,
+    key: &MxArray,
+    value: &MxArray,
+    norm_key_w: &MxArray,
+    norm_query_w: &MxArray,
+    norm_conv_w: &MxArray,
+    conv_w: &MxArray,
+    history: Option<&MxArray>,
+    eps: f32,
+    weight_offset: f32,
+    fuse_residual: bool,
+    ckpt_row: usize,
+) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+    let Ok(ckpt_i32) = i32::try_from(ckpt_row) else {
+        return Ok(None);
+    };
+    let (mut out_x, mut out_hist, mut out_hist_ckpt) = (
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    );
+    let hist_ptr = history.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let ok = unsafe {
+        sys::mlx_qwen4_ple_gate_conv_metal_ckpt(
+            x.as_raw_ptr(),
+            key.as_raw_ptr(),
+            value.as_raw_ptr(),
+            norm_key_w.as_raw_ptr(),
+            norm_query_w.as_raw_ptr(),
+            norm_conv_w.as_raw_ptr(),
+            conv_w.as_raw_ptr(),
+            hist_ptr,
+            eps,
+            weight_offset,
+            fuse_residual,
+            ckpt_i32,
+            &mut out_x,
+            &mut out_hist,
+            &mut out_hist_ckpt,
+        )
+    };
+    if !ok {
+        return Ok(None);
+    }
+    Ok(Some((
+        MxArray::from_handle(out_x, "Qwen4 PLE gate/conv ckpt out")?,
+        MxArray::from_handle(out_hist, "Qwen4 PLE gate/conv ckpt history")?,
+        MxArray::from_handle(out_hist_ckpt, "Qwen4 PLE gate/conv ckpt snapshot")?,
     )))
 }
 
@@ -1986,6 +2170,172 @@ pub fn gdn_prefill_fused_force_non_nax(
         sigmoid_gate,
         true,
     )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn gdn_prefill_fused_ckpt_inner(
+    qkv: &MxArray,
+    z: &MxArray,
+    a: &MxArray,
+    b: &MxArray,
+    conv_w: &MxArray,
+    scale: &MxArray,
+    dt: &MxArray,
+    norm_w: &MxArray,
+    state_in: Option<&MxArray>,
+    history_in: Option<&MxArray>,
+    eps: f32,
+    tiled_heads: bool,
+    sigmoid_gate: bool,
+    force_non_nax: bool,
+    ckpt_row: usize,
+) -> Result<Option<(MxArray, MxArray, MxArray, MxArray, MxArray)>> {
+    let Ok(ckpt_i32) = i32::try_from(ckpt_row) else {
+        return Ok(None);
+    };
+    let (mut out_y, mut out_state, mut out_history, mut out_state_ckpt, mut out_history_ckpt) = (
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    );
+    let state_ptr = state_in.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let hist_ptr = history_in.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let ok = unsafe {
+        sys::mlx_qwen4_gdn_prefill_fused_ckpt(
+            qkv.as_raw_ptr(),
+            z.as_raw_ptr(),
+            a.as_raw_ptr(),
+            b.as_raw_ptr(),
+            conv_w.as_raw_ptr(),
+            scale.as_raw_ptr(),
+            dt.as_raw_ptr(),
+            norm_w.as_raw_ptr(),
+            state_ptr,
+            hist_ptr,
+            eps,
+            tiled_heads,
+            sigmoid_gate,
+            force_non_nax,
+            ckpt_i32,
+            &mut out_y,
+            &mut out_state,
+            &mut out_history,
+            &mut out_state_ckpt,
+            &mut out_history_ckpt,
+        )
+    };
+    if !ok {
+        return Ok(None);
+    }
+    Ok(Some((
+        MxArray::from_handle(out_y, "Qwen4 GDN prefill fused ckpt out")?,
+        MxArray::from_handle(out_state, "Qwen4 GDN prefill fused ckpt state")?,
+        MxArray::from_handle(out_history, "Qwen4 GDN prefill fused ckpt history")?,
+        MxArray::from_handle(out_state_ckpt, "Qwen4 GDN prefill fused state ckpt")?,
+        MxArray::from_handle(out_history_ckpt, "Qwen4 GDN prefill fused history ckpt")?,
+    )))
+}
+
+/// AOT 3-dispatch Metal fused GDN prefill with in-pass checkpoint capture at
+/// `ckpt_row` (`0 < ckpt_row < T`, `ckpt_row % 16 == 0`), returning
+/// `(out_y, out_state, out_history, state_ckpt [1, hv, 128, 128] f32,
+/// history_ckpt [3, qkv_width] bf16)`.
+#[inline]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn gdn_prefill_fused_ckpt(
+    qkv: &MxArray,
+    z: &MxArray,
+    a: &MxArray,
+    b: &MxArray,
+    conv_w: &MxArray,
+    scale: &MxArray,
+    dt: &MxArray,
+    norm_w: &MxArray,
+    state_in: Option<&MxArray>,
+    history_in: Option<&MxArray>,
+    eps: f32,
+    tiled_heads: bool,
+    sigmoid_gate: bool,
+    ckpt_row: usize,
+) -> Result<Option<(MxArray, MxArray, MxArray, MxArray, MxArray)>> {
+    gdn_prefill_fused_ckpt_inner(
+        qkv,
+        z,
+        a,
+        b,
+        conv_w,
+        scale,
+        dt,
+        norm_w,
+        state_in,
+        history_in,
+        eps,
+        tiled_heads,
+        sigmoid_gate,
+        false,
+        ckpt_row,
+    )
+}
+
+/// Test-only variant of [`gdn_prefill_fused_ckpt`] that forces the sequential
+/// non-NAX scan path on `Qwen4GdnPrefill`.
+#[cfg(any(test, feature = "test-hooks"))]
+#[inline]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn gdn_prefill_fused_ckpt_force_non_nax(
+    qkv: &MxArray,
+    z: &MxArray,
+    a: &MxArray,
+    b: &MxArray,
+    conv_w: &MxArray,
+    scale: &MxArray,
+    dt: &MxArray,
+    norm_w: &MxArray,
+    state_in: Option<&MxArray>,
+    history_in: Option<&MxArray>,
+    eps: f32,
+    tiled_heads: bool,
+    sigmoid_gate: bool,
+    ckpt_row: usize,
+) -> Result<Option<(MxArray, MxArray, MxArray, MxArray, MxArray)>> {
+    gdn_prefill_fused_ckpt_inner(
+        qkv,
+        z,
+        a,
+        b,
+        conv_w,
+        scale,
+        dt,
+        norm_w,
+        state_in,
+        history_in,
+        eps,
+        tiled_heads,
+        sigmoid_gate,
+        true,
+        ckpt_row,
+    )
+}
+
+/// Whether the loaded Metal `paged_attn.metallib` exposes all versioned `_ckpt`
+/// kernels required for single-pass GDN + PLE prefill checkpoint capture.
+///
+/// Guards against stale external `MLX_PAGED_ATTN_METALLIB` overrides that
+/// predate in-pass checkpoint support.
+#[inline]
+pub fn qwen4_metal_prefill_ckpt_supported() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::engine::persistence::compiled_forward_backend_available()
+            && unsafe { sys::mlx_qwen4_metal_prefill_ckpt_supported() }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------

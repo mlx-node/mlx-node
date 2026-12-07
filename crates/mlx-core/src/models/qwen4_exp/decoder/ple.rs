@@ -1305,6 +1305,10 @@ impl Decoder {
     ) -> Result<MxArray> {
         let c = self.config.clone();
         let t = x.shape_at(1)?;
+        let ckpt_row = self.prefill_ckpt_row().filter(|&r| r > 0 && r < t as usize);
+        if self.prefill_ckpt.is_some() && ckpt_row.is_none() {
+            self.clear_prefill_ckpt();
+        }
         let use_cuda_ple =
             super::super::cuda_qwen4_fast_enabled() && matches!(c.hidden_size, 2048 | 2560);
         let use_metal_ple = !super::super::cuda_qwen4_fast_enabled()
@@ -1352,38 +1356,64 @@ impl Decoder {
                 )
             };
             let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
-            let fused = if use_cuda_ple {
-                crate::kernels::qwen4::ple_gate_conv_cuda(
-                    x,
-                    key,
-                    value,
-                    &norm_key_w,
-                    &norm_query_w,
-                    &norm_conv_w,
-                    &conv_w,
-                    cache.ple_conv.as_ref(),
-                    c.rms_norm_eps as f32,
-                    weight_offset,
-                    fuse_residual,
-                )?
+            if let Some(ckpt_row) = ckpt_row {
+                if use_metal_ple
+                    && let Some((out, next_hist, ckpt_hist)) =
+                        crate::kernels::qwen4::metal::ple_gate_conv_metal_ckpt(
+                            x,
+                            key,
+                            value,
+                            &norm_key_w,
+                            &norm_query_w,
+                            &norm_conv_w,
+                            &conv_w,
+                            cache.ple_conv.as_ref(),
+                            c.rms_norm_eps as f32,
+                            weight_offset,
+                            fuse_residual,
+                            ckpt_row,
+                        )?
+                {
+                    cache.ple_conv = Some(next_hist);
+                    if let Some((_, ckpt_caches)) = &mut self.prefill_ckpt {
+                        ckpt_caches[i].ple_conv = Some(ckpt_hist);
+                    }
+                    return Ok(out);
+                }
             } else {
-                crate::kernels::qwen4::metal::ple_gate_conv_metal(
-                    x,
-                    key,
-                    value,
-                    &norm_key_w,
-                    &norm_query_w,
-                    &norm_conv_w,
-                    &conv_w,
-                    cache.ple_conv.as_ref(),
-                    c.rms_norm_eps as f32,
-                    weight_offset,
-                    fuse_residual,
-                )?
-            };
-            if let Some((out, next_hist)) = fused {
-                cache.ple_conv = Some(next_hist);
-                return Ok(out);
+                let fused = if use_cuda_ple {
+                    crate::kernels::qwen4::ple_gate_conv_cuda(
+                        x,
+                        key,
+                        value,
+                        &norm_key_w,
+                        &norm_query_w,
+                        &norm_conv_w,
+                        &conv_w,
+                        cache.ple_conv.as_ref(),
+                        c.rms_norm_eps as f32,
+                        weight_offset,
+                        fuse_residual,
+                    )?
+                } else {
+                    crate::kernels::qwen4::metal::ple_gate_conv_metal(
+                        x,
+                        key,
+                        value,
+                        &norm_key_w,
+                        &norm_query_w,
+                        &norm_conv_w,
+                        &conv_w,
+                        cache.ple_conv.as_ref(),
+                        c.rms_norm_eps as f32,
+                        weight_offset,
+                        fuse_residual,
+                    )?
+                };
+                if let Some((out, next_hist)) = fused {
+                    cache.ple_conv = Some(next_hist);
+                    return Ok(out);
+                }
             }
         }
         let p = format!("layers.{i}.ple");
@@ -1427,6 +1457,7 @@ impl Decoder {
             &format!("{p}.conv1d.weight"),
             &format!("{g}.ple_conv1d.weight"),
         )?;
+        let old_ple_conv = ckpt_row.and_then(|_| cache.ple_conv.clone());
         let convolved = math::conv_window(
             &normalized,
             &weight,
@@ -1434,6 +1465,19 @@ impl Decoder {
             c.ple_conv_kernel_size,
             c.ngram_size,
         )?;
+        if let Some(ckpt_row) = ckpt_row {
+            let norm_2d = normalized.reshape(&[t, -1])?;
+            let ckpt_hist = math::advance_conv_history(
+                old_ple_conv.as_ref(),
+                &norm_2d,
+                ckpt_row,
+                c.ple_conv_kernel_size,
+                c.ngram_size,
+            )?;
+            if let Some((_, ckpt_caches)) = &mut self.prefill_ckpt {
+                ckpt_caches[i].ple_conv = ckpt_hist;
+            }
+        }
         let ple = value.add(&convolved)?;
         if fuse_residual { x.add(&ple) } else { Ok(ple) }
     }

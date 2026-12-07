@@ -1736,6 +1736,473 @@ fn metal_paged_qsa_attention_gated_ar_and_tree_parity() {
     }
 }
 
+fn tree_key_visible_cpu(key_pos: i32, anc_mask: u32, anchor: i32, tail_start: i32) -> bool {
+    if anc_mask == 0 {
+        return true;
+    }
+    if key_pos < anchor {
+        if (anc_mask & 0x8000_0000) == 0 || key_pos < tail_start {
+            return true;
+        }
+        let pre_rel = (key_pos - tail_start) as u32;
+        return pre_rel < 15 && ((anc_mask >> (16 + pre_rel)) & 1) != 0;
+    }
+    let rel = (key_pos - anchor) as u32;
+    let max_rel = if (anc_mask & 0x8000_0000) != 0 {
+        16
+    } else {
+        32
+    };
+    rel < max_rel && ((anc_mask >> rel) & 1) != 0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cpu_paged_qsa_ref(
+    q_vals: &[f32],
+    k_deq: &[f32],
+    v_deq: &[f32],
+    bt_vals: &[i32],
+    qends: &[i32],
+    sel_vals: &[i32],
+    dense_flag: i32,
+    tree_anc: Option<&[u32]>,
+    tree_anchors: Option<&[i32]>,
+    hq: usize,
+    hkv: usize,
+    m: usize,
+    head_dim: usize,
+    page_size: usize,
+    block_size: usize,
+    topk_blocks: usize,
+    scale: f32,
+) -> Vec<f32> {
+    let gqa = hq / hkv;
+    let mut out = vec![0.0f32; hq * m * head_dim];
+    let mut positions = Vec::with_capacity(1024);
+    for r in 0..m {
+        let qend = qends[r];
+        let anc_mask = tree_anc.map_or(0u32, |a| a[r]);
+        let anchor = tree_anchors.map_or(0i32, |a| a[r]);
+        positions.clear();
+        if dense_flag != 0 {
+            for kp in 0..qend {
+                if tree_key_visible_cpu(kp, anc_mask, anchor, anchor) {
+                    positions.push(kp);
+                }
+            }
+        } else {
+            let tail_base = if anc_mask != 0 { anchor } else { qend };
+            let tail_start = (tail_base.max(0) / (block_size as i32)) * (block_size as i32);
+            for slot in 0..topk_blocks {
+                let blk = sel_vals[r * topk_blocks + slot];
+                if blk < 0 {
+                    continue;
+                }
+                for off in 0..(block_size as i32) {
+                    let kp = blk * (block_size as i32) + off;
+                    if kp < qend && tree_key_visible_cpu(kp, anc_mask, anchor, tail_start) {
+                        positions.push(kp);
+                    }
+                }
+            }
+            for kp in tail_start..qend {
+                if tree_key_visible_cpu(kp, anc_mask, anchor, tail_start) {
+                    positions.push(kp);
+                }
+            }
+        }
+        for qh in 0..hq {
+            let kvh = qh / gqa;
+            let q_off = (qh * m + r) * head_dim;
+            let q_row = &q_vals[q_off..q_off + head_dim];
+            let mut max_s = f64::NEG_INFINITY;
+            let mut scores = Vec::with_capacity(positions.len());
+            for &kp in &positions {
+                let page_idx = (kp as usize) / page_size;
+                let page_off = (kp as usize) % page_size;
+                let phys_blk = bt_vals[page_idx] as usize;
+                let si = (phys_blk * hkv + kvh) * page_size + page_off;
+                let k_row = &k_deq[si * head_dim..(si + 1) * head_dim];
+                let mut dot = 0.0f64;
+                for d in 0..head_dim {
+                    dot += f64::from(q_row[d]) * f64::from(k_row[d]);
+                }
+                let sc = dot * f64::from(scale);
+                if sc > max_s {
+                    max_s = sc;
+                }
+                scores.push((si, sc));
+            }
+            let mut sum_exp = 0.0f64;
+            let mut acc = vec![0.0f64; head_dim];
+            for (si, sc) in scores {
+                let w = (sc - max_s).exp();
+                sum_exp += w;
+                let v_row = &v_deq[si * head_dim..(si + 1) * head_dim];
+                for d in 0..head_dim {
+                    acc[d] += w * f64::from(v_row[d]);
+                }
+            }
+            let out_off = (qh * m + r) * head_dim;
+            for d in 0..head_dim {
+                let v = if sum_exp > 0.0 {
+                    (acc[d] / sum_exp) as f32
+                } else {
+                    0.0
+                };
+                out[out_off + d] = f32_round_bf16(v);
+            }
+        }
+    }
+    out
+}
+
+// =========================================================================
+// 4B2. `h4` Paged QSA Attention (`HQ=16, HKV=2, D=256`, `gqa=8`, `M=1,8,14`,
+//      Int8 + BF16, dense + sparse, gated + ungated, AR + Tree, arbitrary scale)
+// =========================================================================
+#[test]
+fn metal_paged_qsa_attention_h4_gqa8_d256_parity() {
+    if !metal_available() {
+        return;
+    }
+    let mut rng = Rng::new(0x44A0_0008);
+    const PAGE_SIZE: usize = 32;
+    const BLOCK_SIZE: usize = 4;
+    const HKV: usize = 2;
+    const HQ: usize = 16; // gqa = 8 -> exercises splitk_h4_{bf16,q8}[_gated]
+    const HEAD_DIM: usize = 256;
+
+    for &(is_int8, num_pages, query_len, dense_flag, max_active, scale) in &[
+        (false, 4usize, 98i32, 1i32, 128usize, 0.0625f32), // BF16 k_splits==1 dense (Tree -> h4_gated)
+        (true, 4usize, 98i32, 0i32, 128usize, 0.0625f32), // Int8 k_splits==1 sparse (Tree -> h4_gated)
+        (false, 24usize, 702i32, 1i32, 1024usize, 0.0625f32), // BF16 k_splits>1 dense (AR+Tree -> h4 + reduce)
+        (true, 24usize, 702i32, 0i32, 1024usize, 0.0625f32), // Int8 k_splits>1 sparse (AR+Tree -> h4 + reduce)
+        (true, 24usize, 702i32, 0i32, 1024usize, 0.0713f32), // Int8 arbitrary non-pow2 scale parity
+    ] {
+        // Build KV pool (BF16 or Int8) plus exact BF16-rounded dequantized CPU oracle arrays.
+        let pool_blocks = num_pages;
+        let (k_pool, v_pool, k_scales, v_scales, k_deq, v_deq) = if is_int8 {
+            let total_slots = pool_blocks * HKV * PAGE_SIZE;
+            let mut k_i8 = vec![0i8; total_slots * HEAD_DIM];
+            let mut v_i8 = vec![0i8; total_slots * HEAD_DIM];
+            let mut ks = vec![0.0f32; total_slots];
+            let mut vs = vec![0.0f32; total_slots];
+            let mut k_deq = vec![0.0f32; total_slots * HEAD_DIM];
+            let mut v_deq = vec![0.0f32; total_slots * HEAD_DIM];
+            for si in 0..total_slots {
+                ks[si] = rng.uniform(0.002, 0.006);
+                vs[si] = rng.uniform(0.002, 0.006);
+                for d in 0..HEAD_DIM {
+                    let kq = ((rng.next_u32() % 255) as i32 - 127) as i8;
+                    let vq = ((rng.next_u32() % 255) as i32 - 127) as i8;
+                    k_i8[si * HEAD_DIM + d] = kq;
+                    v_i8[si * HEAD_DIM + d] = vq;
+                    k_deq[si * HEAD_DIM + d] = f32_round_bf16((kq as f32) * ks[si]);
+                    v_deq[si * HEAD_DIM + d] = f32_round_bf16((vq as f32) * vs[si]);
+                }
+            }
+            let kp = MxArray::from_int8(
+                &k_i8,
+                &[
+                    pool_blocks as i64,
+                    HKV as i64,
+                    PAGE_SIZE as i64,
+                    HEAD_DIM as i64,
+                ],
+            )
+            .unwrap();
+            let vp = MxArray::from_int8(
+                &v_i8,
+                &[
+                    pool_blocks as i64,
+                    HKV as i64,
+                    PAGE_SIZE as i64,
+                    HEAD_DIM as i64,
+                ],
+            )
+            .unwrap();
+            let ksa =
+                MxArray::from_float32(&ks, &[pool_blocks as i64, HKV as i64, PAGE_SIZE as i64])
+                    .unwrap();
+            let vsa =
+                MxArray::from_float32(&vs, &[pool_blocks as i64, HKV as i64, PAGE_SIZE as i64])
+                    .unwrap();
+            (kp, vp, ksa, vsa, k_deq, v_deq)
+        } else {
+            let total_elems = pool_blocks * HKV * PAGE_SIZE * HEAD_DIM;
+            let k_bf: Vec<f32> = (0..total_elems)
+                .map(|_| f32_round_bf16(rng.uniform(-0.4, 0.4)))
+                .collect();
+            let v_bf: Vec<f32> = (0..total_elems)
+                .map(|_| f32_round_bf16(rng.uniform(-0.4, 0.4)))
+                .collect();
+            let kp = bf16_array(
+                &k_bf,
+                &[
+                    pool_blocks as i64,
+                    HKV as i64,
+                    PAGE_SIZE as i64,
+                    HEAD_DIM as i64,
+                ],
+            );
+            let vp = bf16_array(
+                &v_bf,
+                &[
+                    pool_blocks as i64,
+                    HKV as i64,
+                    PAGE_SIZE as i64,
+                    HEAD_DIM as i64,
+                ],
+            );
+            let dummy = MxArray::from_float32(&[1.0], &[1]).unwrap();
+            (kp, vp, dummy.clone(), dummy, k_bf, v_bf)
+        };
+
+        // Non-trivial physical block permutation so block_tables indirection is exercised.
+        let bt_vals: Vec<i32> = (0..num_pages as i32)
+            .map(|p| (p * 5 + 1) % (num_pages as i32))
+            .collect();
+        let bt = MxArray::from_int32(&bt_vals, &[1, num_pages as i64]).unwrap();
+
+        let m_cases: &[usize] = if (scale - 0.0625).abs() > 1e-6 {
+            &[8]
+        } else {
+            &[1, 8, 14]
+        };
+
+        for &m in m_cases {
+            let q_vals: Vec<f32> = (0..HQ * m * HEAD_DIM)
+                .map(|_| f32_round_bf16(rng.uniform(-0.4, 0.4)))
+                .collect();
+            let q_arr = bf16_array(&q_vals, &[1, HQ as i64, m as i64, HEAD_DIM as i64]);
+            let r2l = MxArray::from_int32(&vec![0i32; m], &[m as i64]).unwrap();
+            let anchor = query_len - (m as i32);
+            let qends_vals: Vec<i32> = (0..m).map(|r| anchor + (r as i32) + 1).collect();
+            let qends = MxArray::from_int32(&qends_vals, &[m as i64]).unwrap();
+
+            let topk_blocks = 8usize;
+            let max_blk = ((anchor.max(1) as usize) / BLOCK_SIZE).max(1);
+            let mut sel_vals = Vec::with_capacity(m * topk_blocks);
+            for r in 0..m {
+                for b in 0..topk_blocks {
+                    sel_vals.push(((r * 3 + b * 2) % max_blk) as i32);
+                }
+            }
+            let sel = MxArray::from_int32(&sel_vals, &[m as i64, topk_blocks as i64]).unwrap();
+            let dense = MxArray::from_int32(&vec![dense_flag; m], &[m as i64]).unwrap();
+
+            let gate_packed_vals: Vec<f32> = (0..m * HQ * HEAD_DIM)
+                .map(|_| f32_round_bf16(rng.uniform(-2.0, 2.0)))
+                .collect();
+            let mut qg_interleaved_vals = vec![0.0f32; m * HQ * 2 * HEAD_DIM];
+            for r in 0..m {
+                for h in 0..HQ {
+                    let src = (r * HQ + h) * HEAD_DIM;
+                    let dst = (r * HQ + h) * (2 * HEAD_DIM) + HEAD_DIM;
+                    qg_interleaved_vals[dst..dst + HEAD_DIM]
+                        .copy_from_slice(&gate_packed_vals[src..src + HEAD_DIM]);
+                }
+            }
+            let gate_packed = bf16_array(&gate_packed_vals, &[1, m as i64, (HQ * HEAD_DIM) as i64]);
+            let qg_interleaved = bf16_array(
+                &qg_interleaved_vals,
+                &[1, m as i64, (HQ * 2 * HEAD_DIM) as i64],
+            );
+
+            let ref_apply_gate = |ungated: &[f32]| -> Vec<f32> {
+                let mut out = vec![0.0f32; m * HQ * HEAD_DIM];
+                for r in 0..m {
+                    for h in 0..HQ {
+                        for d in 0..HEAD_DIM {
+                            let a_val = ungated[(h * m + r) * HEAD_DIM + d];
+                            let g_idx = (r * HQ + h) * HEAD_DIM + d;
+                            out[g_idx] =
+                                f32_round_bf16(a_val * sigmoid_bf16(gate_packed_vals[g_idx]));
+                        }
+                    }
+                }
+                out
+            };
+
+            // --- 1. AR path (ungated & gated vs independent CPU oracle) ---
+            let want_ar_ungated = cpu_paged_qsa_ref(
+                &q_vals,
+                &k_deq,
+                &v_deq,
+                &bt_vals,
+                &qends_vals,
+                &sel_vals,
+                dense_flag,
+                None,
+                None,
+                HQ,
+                HKV,
+                m,
+                HEAD_DIM,
+                PAGE_SIZE,
+                BLOCK_SIZE,
+                topk_blocks,
+                scale,
+            );
+            let got_ar = metal::paged_qsa_attention_batch(
+                &q_arr, &k_pool, &v_pool, &k_scales, &v_scales, &bt, &r2l, &qends, &sel, &dense,
+                scale, PAGE_SIZE, BLOCK_SIZE,
+            )
+            .unwrap()
+            .expect("h4 ungated AR paged QSA admitted");
+            assert_close(
+                &format!(
+                    "h4_ar_ungated(M={m}, int8={is_int8}, pages={num_pages}, dense={dense_flag}, scale={scale})"
+                ),
+                &read_bf16_f32(&got_ar),
+                &want_ar_ungated,
+                2e-2,
+                2e-3,
+            );
+
+            let want_ar_gated = ref_apply_gate(&want_ar_ungated);
+            for (mode_tag, gbuf, gmode) in [
+                (
+                    "interleaved",
+                    &qg_interleaved,
+                    metal::PAGED_QSA_GATE_INTERLEAVED_QG,
+                ),
+                ("packed", &gate_packed, metal::PAGED_QSA_GATE_PACKED),
+            ] {
+                let got_ar_gated = metal::paged_qsa_attention_gated_batch(
+                    &q_arr, &k_pool, &v_pool, &k_scales, &v_scales, &bt, &r2l, &qends, &sel,
+                    &dense, scale, PAGE_SIZE, BLOCK_SIZE, gbuf, gmode,
+                )
+                .unwrap()
+                .expect("h4 gated AR paged QSA admitted");
+                assert_close(
+                    &format!(
+                        "h4_ar_gated(M={m}, int8={is_int8}, pages={num_pages}, dense={dense_flag}, {mode_tag})"
+                    ),
+                    &read_bf16_f32(&got_ar_gated),
+                    &want_ar_gated,
+                    2e-2,
+                    2e-3,
+                );
+            }
+
+            // --- 2. Tree path (branching tree + HAS_PRE_TAIL_MASK on sparse, ungated & gated vs CPU oracle) ---
+            let mut anc_vals = Vec::with_capacity(m);
+            for r in 0..m {
+                // Build a branching tree mask: root 0 -> chains/branches over 0..m.
+                let base_mask = match r {
+                    0 => 0b1u32,
+                    1 => 0b11u32,
+                    2 => 0b101u32,
+                    _ => (1u32 << r) | (1u32 << (r / 2)) | 1u32,
+                };
+                // On sparse rows, exercise HAS_PRE_TAIL_MASK (bit 31) with pre-tail bits 16..18.
+                let m_val = if dense_flag == 0 && (r % 2 == 1) {
+                    0x8000_0000u32 | (0b01u32 << 16) | base_mask
+                } else {
+                    base_mask
+                };
+                anc_vals.push(m_val);
+            }
+            let anchor_vals = vec![anchor; m];
+            let tree_anc = MxArray::from_uint32(&anc_vals, &[m as i64]).unwrap();
+            let tree_anchors = MxArray::from_int32(&anchor_vals, &[m as i64]).unwrap();
+
+            let want_tree_ungated = cpu_paged_qsa_ref(
+                &q_vals,
+                &k_deq,
+                &v_deq,
+                &bt_vals,
+                &qends_vals,
+                &sel_vals,
+                dense_flag,
+                Some(&anc_vals),
+                Some(&anchor_vals),
+                HQ,
+                HKV,
+                m,
+                HEAD_DIM,
+                PAGE_SIZE,
+                BLOCK_SIZE,
+                topk_blocks,
+                scale,
+            );
+            let got_tree = metal::paged_qsa_attention_tree_batch(
+                &q_arr,
+                &k_pool,
+                &v_pool,
+                &k_scales,
+                &v_scales,
+                &bt,
+                &r2l,
+                &qends,
+                &sel,
+                &dense,
+                &tree_anc,
+                &tree_anchors,
+                scale,
+                PAGE_SIZE,
+                BLOCK_SIZE,
+                max_active,
+            )
+            .unwrap()
+            .expect("h4 ungated Tree paged QSA admitted");
+            assert_close(
+                &format!(
+                    "h4_tree_ungated(M={m}, int8={is_int8}, pages={num_pages}, dense={dense_flag}, scale={scale})"
+                ),
+                &read_bf16_f32(&got_tree),
+                &want_tree_ungated,
+                2e-2,
+                2e-3,
+            );
+
+            let want_tree_gated = ref_apply_gate(&want_tree_ungated);
+            for (mode_tag, gbuf, gmode) in [
+                (
+                    "interleaved",
+                    &qg_interleaved,
+                    metal::PAGED_QSA_GATE_INTERLEAVED_QG,
+                ),
+                ("packed", &gate_packed, metal::PAGED_QSA_GATE_PACKED),
+            ] {
+                let got_tree_gated = metal::paged_qsa_attention_tree_gated_batch(
+                    &q_arr,
+                    &k_pool,
+                    &v_pool,
+                    &k_scales,
+                    &v_scales,
+                    &bt,
+                    &r2l,
+                    &qends,
+                    &sel,
+                    &dense,
+                    &tree_anc,
+                    &tree_anchors,
+                    scale,
+                    PAGE_SIZE,
+                    BLOCK_SIZE,
+                    max_active,
+                    gbuf,
+                    gmode,
+                )
+                .unwrap()
+                .expect("h4 gated Tree paged QSA admitted");
+                assert_close(
+                    &format!(
+                        "h4_tree_gated(M={m}, int8={is_int8}, pages={num_pages}, dense={dense_flag}, {mode_tag})"
+                    ),
+                    &read_bf16_f32(&got_tree_gated),
+                    &want_tree_gated,
+                    2e-2,
+                    2e-3,
+                );
+            }
+        }
+    }
+}
+
 // =========================================================================
 // 4C. Tree PLE Gate + Dilated Conv1d (`ple_gate_conv_tree_metal`) Parity
 // =========================================================================
@@ -1932,6 +2399,406 @@ fn metal_ple_gate_conv_tree_parity() {
                 &ref_f[last_off..last_off + W],
                 2e-2,
                 2e-3,
+            );
+        }
+    }
+}
+
+// =========================================================================
+// 5. Versioned `_ckpt` Metal Prefill Kernels (GDN Scan + WY/NAX & PLE)
+// =========================================================================
+#[test]
+fn metal_prefill_ckpt_versioned_symbols_and_parity() {
+    if !metal_available() {
+        return;
+    }
+
+    assert!(
+        metal::qwen4_metal_prefill_ckpt_supported(),
+        "qwen4_metal_prefill_ckpt_supported() must be true on freshly built metallib"
+    );
+
+    let read_f32 = |arr: &MxArray| -> Vec<f32> {
+        arr.eval();
+        arr.to_float32().unwrap().to_vec()
+    };
+    let assert_bit_exact = |label: &str, got: &[f32], want: &[f32]| {
+        assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            assert_eq!(
+                g.to_bits(),
+                w.to_bits(),
+                "{label}: bit mismatch at {i} (got={g} 0x{:08x}, want={w} 0x{:08x})",
+                g.to_bits(),
+                w.to_bits()
+            );
+        }
+    };
+
+    // 5A. GDN prefill `_ckpt` kernels:
+    //   - T=48 < 64 (ckpt=32): sequential scan (`qwen4_gdn_prefill_scan_ckpt`)
+    //   - T=128 >= 64 (ckpt=64): WY/NAX (`qwen4_gdn_prefill_wy_scan_nax_ckpt` on Apple10+)
+    //   - T=128 >= 64 (ckpt=64, force_non_nax): sequential scan (`qwen4_gdn_prefill_scan_ckpt`)
+    {
+        const HK: usize = 2;
+        const HV: usize = 4;
+        const QKV_W: usize = (2 * HK + HV) * 128;
+        const Z_W: usize = HV * 128;
+        const EPS: f32 = 1e-6;
+
+        let mut rng = Rng::new(0xC4E7_0001);
+        for &(tag, total_t, ckpt_row, force_non_nax) in &[
+            ("gdn_scan_t48_ckpt32", 48usize, 32usize, false),
+            ("gdn_wy_nax_t128_ckpt64", 128usize, 64usize, false),
+            ("gdn_scan_t128_ckpt64_non_nax", 128usize, 64usize, true),
+        ] {
+            let qkv_v: Vec<f32> = (0..total_t * QKV_W)
+                .map(|_| f32_round_bf16(rng.uniform(-0.3, 0.3)))
+                .collect();
+            let z_v: Vec<f32> = (0..total_t * Z_W)
+                .map(|_| f32_round_bf16(rng.uniform(-0.3, 0.3)))
+                .collect();
+            let a_v: Vec<f32> = (0..total_t * HV)
+                .map(|_| f32_round_bf16(rng.uniform(-0.3, 0.1)))
+                .collect();
+            let b_v: Vec<f32> = (0..total_t * HV)
+                .map(|_| f32_round_bf16(rng.uniform(-0.2, 0.2)))
+                .collect();
+            let conv_w_v: Vec<f32> = (0..QKV_W * 4).map(|_| rng.uniform(-0.2, 0.2)).collect();
+            let scale_v: Vec<f32> = (0..HV).map(|_| rng.uniform(-0.7, -0.3)).collect();
+            let dt_v: Vec<f32> = (0..HV).map(|_| rng.uniform(-0.4, 0.0)).collect();
+            let norm_w_v: Vec<f32> = (0..128).map(|_| rng.uniform(0.9, 1.1)).collect();
+            let state_in_v: Vec<f32> = (0..HV * 128 * 128)
+                .map(|_| rng.uniform(-0.15, 0.15))
+                .collect();
+            let hist_in_v: Vec<f32> = (0..3 * QKV_W)
+                .map(|_| f32_round_bf16(rng.uniform(-0.25, 0.25)))
+                .collect();
+
+            let qkv = bf16_array(&qkv_v, &[1, total_t as i64, QKV_W as i64]);
+            let z = bf16_array(&z_v, &[1, total_t as i64, Z_W as i64]);
+            let a = bf16_array(&a_v, &[1, total_t as i64, HV as i64]);
+            let b = bf16_array(&b_v, &[1, total_t as i64, HV as i64]);
+            let conv_w = MxArray::from_float32(&conv_w_v, &[QKV_W as i64, 4]).unwrap();
+            let scale = MxArray::from_float32(&scale_v, &[HV as i64]).unwrap();
+            let dt = MxArray::from_float32(&dt_v, &[HV as i64]).unwrap();
+            let norm_w = MxArray::from_float32(&norm_w_v, &[128]).unwrap();
+            let state_in = MxArray::from_float32(&state_in_v, &[1, HV as i64, 128, 128]).unwrap();
+            let hist_in = bf16_array(&hist_in_v, &[3, QKV_W as i64]);
+
+            let (y_ckpt, st_ckpt_end, hi_ckpt_end, st_ckpt, hi_ckpt) = if force_non_nax {
+                metal::gdn_prefill_fused_ckpt_force_non_nax(
+                    &qkv,
+                    &z,
+                    &a,
+                    &b,
+                    &conv_w,
+                    &scale,
+                    &dt,
+                    &norm_w,
+                    Some(&state_in),
+                    Some(&hist_in),
+                    EPS,
+                    true,
+                    true,
+                    ckpt_row,
+                )
+            } else {
+                metal::gdn_prefill_fused_ckpt(
+                    &qkv,
+                    &z,
+                    &a,
+                    &b,
+                    &conv_w,
+                    &scale,
+                    &dt,
+                    &norm_w,
+                    Some(&state_in),
+                    Some(&hist_in),
+                    EPS,
+                    true,
+                    true,
+                    ckpt_row,
+                )
+            }
+            .unwrap()
+            .unwrap_or_else(|| panic!("{tag}: gdn_prefill_fused_ckpt returned None"));
+
+            // Reference 1: non-ckpt full run [0..total_t)
+            let (y_ref, st_ref, hi_ref) = if force_non_nax {
+                metal::gdn_prefill_fused_force_non_nax(
+                    &qkv,
+                    &z,
+                    &a,
+                    &b,
+                    &conv_w,
+                    &scale,
+                    &dt,
+                    &norm_w,
+                    Some(&state_in),
+                    Some(&hist_in),
+                    EPS,
+                    true,
+                    true,
+                )
+            } else {
+                metal::gdn_prefill_fused(
+                    &qkv,
+                    &z,
+                    &a,
+                    &b,
+                    &conv_w,
+                    &scale,
+                    &dt,
+                    &norm_w,
+                    Some(&state_in),
+                    Some(&hist_in),
+                    EPS,
+                    true,
+                    true,
+                )
+            }
+            .unwrap()
+            .unwrap_or_else(|| panic!("{tag}: non-ckpt full gdn_prefill_fused returned None"));
+
+            assert_bit_exact(
+                &format!("{tag} full y"),
+                &read_bf16_f32(&y_ckpt),
+                &read_bf16_f32(&y_ref),
+            );
+            assert_bit_exact(
+                &format!("{tag} full state"),
+                &read_f32(&st_ckpt_end),
+                &read_f32(&st_ref),
+            );
+            assert_bit_exact(
+                &format!("{tag} full hist"),
+                &read_bf16_f32(&hi_ckpt_end),
+                &read_bf16_f32(&hi_ref),
+            );
+
+            // Reference 2: non-ckpt prefix run [0..ckpt_row)
+            let qkv_pre = bf16_array(
+                &qkv_v[..ckpt_row * QKV_W],
+                &[1, ckpt_row as i64, QKV_W as i64],
+            );
+            let z_pre = bf16_array(&z_v[..ckpt_row * Z_W], &[1, ckpt_row as i64, Z_W as i64]);
+            let a_pre = bf16_array(&a_v[..ckpt_row * HV], &[1, ckpt_row as i64, HV as i64]);
+            let b_pre = bf16_array(&b_v[..ckpt_row * HV], &[1, ckpt_row as i64, HV as i64]);
+            let (_, st_pre_ref, hi_pre_ref) = if force_non_nax {
+                metal::gdn_prefill_fused_force_non_nax(
+                    &qkv_pre,
+                    &z_pre,
+                    &a_pre,
+                    &b_pre,
+                    &conv_w,
+                    &scale,
+                    &dt,
+                    &norm_w,
+                    Some(&state_in),
+                    Some(&hist_in),
+                    EPS,
+                    true,
+                    true,
+                )
+            } else {
+                metal::gdn_prefill_fused(
+                    &qkv_pre,
+                    &z_pre,
+                    &a_pre,
+                    &b_pre,
+                    &conv_w,
+                    &scale,
+                    &dt,
+                    &norm_w,
+                    Some(&state_in),
+                    Some(&hist_in),
+                    EPS,
+                    true,
+                    true,
+                )
+            }
+            .unwrap()
+            .unwrap_or_else(|| panic!("{tag}: non-ckpt prefix gdn_prefill_fused returned None"));
+
+            assert_bit_exact(
+                &format!("{tag} ckpt state"),
+                &read_f32(&st_ckpt),
+                &read_f32(&st_pre_ref),
+            );
+            assert_bit_exact(
+                &format!("{tag} ckpt hist"),
+                &read_bf16_f32(&hi_ckpt),
+                &read_bf16_f32(&hi_pre_ref),
+            );
+
+            // Reference 3: non-ckpt suffix resume [ckpt_row..total_t) from captured checkpoint
+            let suf_t = total_t - ckpt_row;
+            let qkv_suf = bf16_array(&qkv_v[ckpt_row * QKV_W..], &[1, suf_t as i64, QKV_W as i64]);
+            let z_suf = bf16_array(&z_v[ckpt_row * Z_W..], &[1, suf_t as i64, Z_W as i64]);
+            let a_suf = bf16_array(&a_v[ckpt_row * HV..], &[1, suf_t as i64, HV as i64]);
+            let b_suf = bf16_array(&b_v[ckpt_row * HV..], &[1, suf_t as i64, HV as i64]);
+            let (y_suf, st_suf, hi_suf) = if force_non_nax {
+                metal::gdn_prefill_fused_force_non_nax(
+                    &qkv_suf,
+                    &z_suf,
+                    &a_suf,
+                    &b_suf,
+                    &conv_w,
+                    &scale,
+                    &dt,
+                    &norm_w,
+                    Some(&st_ckpt),
+                    Some(&hi_ckpt),
+                    EPS,
+                    true,
+                    true,
+                )
+            } else {
+                metal::gdn_prefill_fused(
+                    &qkv_suf,
+                    &z_suf,
+                    &a_suf,
+                    &b_suf,
+                    &conv_w,
+                    &scale,
+                    &dt,
+                    &norm_w,
+                    Some(&st_ckpt),
+                    Some(&hi_ckpt),
+                    EPS,
+                    true,
+                    true,
+                )
+            }
+            .unwrap()
+            .unwrap_or_else(|| panic!("{tag}: non-ckpt suffix gdn_prefill_fused returned None"));
+
+            assert_bit_exact(
+                &format!("{tag} resumed suffix y"),
+                &read_bf16_f32(&y_suf),
+                &read_bf16_f32(&y_ref)[ckpt_row * Z_W..],
+            );
+            assert_bit_exact(
+                &format!("{tag} resumed state"),
+                &read_f32(&st_suf),
+                &read_f32(&st_ref),
+            );
+            assert_bit_exact(
+                &format!("{tag} resumed hist"),
+                &read_bf16_f32(&hi_suf),
+                &read_bf16_f32(&hi_ref),
+            );
+        }
+    }
+
+    // 5B. PLE prefill `_ckpt` kernel (`qwen4_ple_conv_residual_ckpt_bf16`):
+    //     exercises both `ckpt_row > keep (9)` and `ckpt_row < keep (9)` with history blending.
+    {
+        const H: usize = 256;
+        const HC: usize = 4;
+        const W: usize = H * HC;
+        const KEEP: usize = 9;
+        const EPS: f32 = 1e-6;
+
+        let mut rng = Rng::new(0xC4E7_0002);
+        let nkw: Vec<f32> = (0..W).map(|_| rng.uniform(0.5, 1.5)).collect();
+        let nqw: Vec<f32> = (0..W).map(|_| rng.uniform(0.5, 1.5)).collect();
+        let ncw: Vec<f32> = (0..W).map(|_| rng.uniform(0.5, 1.5)).collect();
+        let cw: Vec<f32> = (0..W * 4).map(|_| rng.uniform(-0.3, 0.3)).collect();
+        let hist_v: Vec<f32> = (0..KEEP * W)
+            .map(|_| f32_round_bf16(rng.uniform(-0.6, 0.6)))
+            .collect();
+
+        let nkw_arr = MxArray::from_float32(&nkw, &[W as i64]).unwrap();
+        let nqw_arr = MxArray::from_float32(&nqw, &[W as i64]).unwrap();
+        let ncw_arr = MxArray::from_float32(&ncw, &[W as i64]).unwrap();
+        let cw_arr = MxArray::from_float32(&cw, &[W as i64, 4]).unwrap();
+        let hist_arr = bf16_array(&hist_v, &[KEEP as i64, W as i64]);
+
+        for &(total_t, ckpt_row, fuse_res) in &[(24usize, 12usize, true), (12usize, 5usize, false)]
+        {
+            let x_v: Vec<f32> = (0..total_t * W)
+                .map(|_| f32_round_bf16(rng.uniform(-0.7, 0.7)))
+                .collect();
+            let k_v: Vec<f32> = (0..total_t * W)
+                .map(|_| f32_round_bf16(rng.uniform(-0.7, 0.7)))
+                .collect();
+            let v_v: Vec<f32> = (0..total_t * H)
+                .map(|_| f32_round_bf16(rng.uniform(-0.7, 0.7)))
+                .collect();
+
+            let x_arr = bf16_array(&x_v, &[1, total_t as i64, W as i64]);
+            let k_arr = bf16_array(&k_v, &[1, total_t as i64, W as i64]);
+            let v_arr = bf16_array(&v_v, &[1, total_t as i64, H as i64]);
+
+            let (got_x, got_hist, got_hist_ckpt) = metal::ple_gate_conv_metal_ckpt(
+                &x_arr,
+                &k_arr,
+                &v_arr,
+                &nkw_arr,
+                &nqw_arr,
+                &ncw_arr,
+                &cw_arr,
+                Some(&hist_arr),
+                EPS,
+                0.0,
+                fuse_res,
+                ckpt_row,
+            )
+            .unwrap()
+            .expect("ple_gate_conv_metal_ckpt admitted");
+
+            let (ref_x, ref_hist) = metal::ple_gate_conv_metal(
+                &x_arr,
+                &k_arr,
+                &v_arr,
+                &nkw_arr,
+                &nqw_arr,
+                &ncw_arr,
+                &cw_arr,
+                Some(&hist_arr),
+                EPS,
+                0.0,
+                fuse_res,
+            )
+            .unwrap()
+            .expect("non-ckpt ple_gate_conv_metal full admitted");
+
+            let x_pre = bf16_array(&x_v[..ckpt_row * W], &[1, ckpt_row as i64, W as i64]);
+            let k_pre = bf16_array(&k_v[..ckpt_row * W], &[1, ckpt_row as i64, W as i64]);
+            let v_pre = bf16_array(&v_v[..ckpt_row * H], &[1, ckpt_row as i64, H as i64]);
+            let (_, ref_hist_ckpt) = metal::ple_gate_conv_metal(
+                &x_pre,
+                &k_pre,
+                &v_pre,
+                &nkw_arr,
+                &nqw_arr,
+                &ncw_arr,
+                &cw_arr,
+                Some(&hist_arr),
+                EPS,
+                0.0,
+                fuse_res,
+            )
+            .unwrap()
+            .expect("non-ckpt ple_gate_conv_metal prefix admitted");
+
+            let tag = format!("ple_ckpt(T={total_t}, ckpt={ckpt_row}, fuse={fuse_res})");
+            assert_bit_exact(
+                &format!("{tag} out_x"),
+                &read_bf16_f32(&got_x),
+                &read_bf16_f32(&ref_x),
+            );
+            assert_bit_exact(
+                &format!("{tag} out_hist"),
+                &read_bf16_f32(&got_hist),
+                &read_bf16_f32(&ref_hist),
+            );
+            assert_bit_exact(
+                &format!("{tag} hist_ckpt"),
+                &read_bf16_f32(&got_hist_ckpt),
+                &read_bf16_f32(&ref_hist_ckpt),
             );
         }
     }

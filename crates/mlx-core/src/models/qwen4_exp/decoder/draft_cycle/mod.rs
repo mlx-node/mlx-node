@@ -2030,6 +2030,7 @@ impl super::super::Inner {
     /// A scheduled turn on `seq` starts: with [`draft_turn`]'s yes its
     /// decode runs the cycle and every pass from here on is tapped.
     pub fn begin_draft_turn(&mut self, seq: SeqId) -> Result<bool> {
+        let fill_done = self.decoder.weights.refresh_direct_fill_ready();
         let open = self.draft.as_ref().map_or(1, |slot| {
             1 + slot
                 .open_draft_turns
@@ -2041,7 +2042,7 @@ impl super::super::Inner {
             && draft_turn(
                 self.draft.is_some(),
                 self.decoder.weights.plan.direct,
-                !self.decoder.weights.direct_fill_pass(),
+                fill_done,
                 open,
             );
         let Some(slot) = self.draft.as_mut() else {
