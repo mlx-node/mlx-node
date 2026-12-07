@@ -1206,7 +1206,8 @@ describe('Work in the docs', () => {
   });
 
   it('says who can read the key in Work, and that the folder dialog is the only main-process surface', () => {
-    expect(doc).toContain("the user's own MCP servers, hooks and shell commands can read the provider keys");
+    expect(doc).toContain('Web search and crawler API keys never enter its environment');
+    expect(doc).toContain('both Chat and Work talk to web providers only through `mlx_web`');
     expect(doc).toContain('The folder dialog is the only main-process surface the page adds.');
     expect(doc).not.toContain('stops at the folder step');
   });

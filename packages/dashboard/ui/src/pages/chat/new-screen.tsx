@@ -109,9 +109,7 @@ function ChatHero({ model, providers, onStarter }: Pick<NewScreenProps, 'model' 
   );
 }
 
-function WorkHero({ providers, onStarter, noFolder }: Pick<NewScreenProps, 'providers' | 'onStarter' | 'noFolder'>) {
-  const keyShared =
-    providers !== null && ((providers.search !== null && providers.search !== 'duckduckgo') || providers.firecrawl);
+function WorkHero({ onStarter, noFolder }: Pick<NewScreenProps, 'onStarter' | 'noFolder'>) {
   const none = noFolder ?? null;
   return (
     <div className="grid justify-items-center gap-4 text-center">
@@ -124,7 +122,6 @@ function WorkHero({ providers, onStarter, noFolder }: Pick<NewScreenProps, 'prov
         </p>
       </div>
       <Starters items={none === null ? CHAT.startersWork : CHAT.startersWorkNone} onStarter={onStarter} />
-      {keyShared ? <p className="m-0 max-w-[34rem] text-caption text-secondary">{CHAT.workKeyNotice}</p> : null}
     </div>
   );
 }
@@ -139,7 +136,7 @@ export function NewScreen(props: NewScreenProps): ReactElement {
     ) : props.mode === 'chat' ? (
       <ChatHero model={props.model} providers={props.providers} onStarter={props.onStarter} />
     ) : (
-      <WorkHero providers={props.providers} onStarter={props.onStarter} noFolder={props.noFolder} />
+      <WorkHero onStarter={props.onStarter} noFolder={props.noFolder} />
     );
   return (
     <div className="grid h-full min-h-0 content-center py-6">

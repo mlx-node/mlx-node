@@ -6,13 +6,14 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vite-plus/test';
 
+import { WORK_WEB_GUARD_FLAG } from '../src/chat/agent/profiles.js';
 import { brokerEndpoint, GmailBroker, parseAsk, SOCKET_PATH_MAX } from '../src/chat/gmail-account/broker.js';
 import { SCOPE_READ, SCOPE_SEND } from '../src/chat/gmail-account/oauth.js';
 import { MemoryGmailSecretStore } from '../src/chat/gmail-account/secrets.js';
@@ -21,6 +22,8 @@ import { defaultGmailSettings, writeGmailSettings } from '../src/chat/gmail-acco
 import { askBroker } from '../src/chat/gmail/broker-client.js';
 import { askLine, REQUEST_MAX_BYTES } from '../src/chat/gmail/broker-wire.js';
 import { formatErrorText, parseGmailResultText } from '../src/chat/gmail/result-text.js';
+import type { ProvidersService } from '../src/chat/providers/service.js';
+import { fakeService, memoryProviders, until, type Json } from './helpers/chat-fake.js';
 
 const OAUTH = 'http://127.0.0.1:9';
 const GMAIL = 'http://127.0.0.1:8';
@@ -82,6 +85,19 @@ async function connectedService(stall = false): Promise<{ service: GmailService;
         threadId: 't1',
         snippet: 'hello',
         payload: { headers: [{ name: 'Subject', value: 'Hi' }] },
+      });
+    }
+    if (url.pathname === '/gmail/v1/users/me/threads/t1') {
+      return reply({
+        id: 't1',
+        messages: [
+          {
+            id: 'm1',
+            threadId: 't1',
+            snippet: 'hello',
+            payload: { headers: [{ name: 'Subject', value: 'Hi' }], body: { data: 'aGVsbG8' } },
+          },
+        ],
       });
     }
     return new Response('{}', { status: 404 });
@@ -199,6 +215,300 @@ describe('the host endpoint', () => {
     expect(Date.now() - started).toBeLessThan(2_000);
     expect(service.endpoint).toBe('');
   });
+
+  it('tracks mail reads per session key on gmail_search and gmail_read (not gmail_draft) and arms Work ask-web through ChatService before replying', async () => {
+    const { service } = await connectedService();
+    const readEvents: string[] = [];
+    service.attach({
+      servedChanged: () => {},
+      stateChanged: () => {},
+      mailRead: (k) => {
+        readEvents.push(k);
+      },
+    });
+    const searchKey = service.issueKey('work')!;
+    const readKey = service.issueKey('work')!;
+    expect(service.hasReadMail(searchKey)).toBe(false);
+    expect(service.hasReadMail(readKey)).toBe(false);
+
+    // Draft does NOT mark mail read.
+    await askBroker(
+      { endpoint: service.endpoint, key: searchKey },
+      { tool: 'gmail_draft', threadId: null, from: null },
+    );
+    expect(service.hasReadMail(searchKey)).toBe(false);
+    expect(readEvents).toEqual([]);
+
+    // gmail_search marks mail read and fires mailRead before returning.
+    await askBroker(
+      { endpoint: service.endpoint, key: searchKey },
+      { tool: 'gmail_search', query: 'hi', max: 5, account: null },
+    );
+    expect(service.hasReadMail(searchKey)).toBe(true);
+    expect(readEvents).toEqual([searchKey]);
+
+    // gmail_read marks mail read and fires mailRead before returning.
+    const thread = await askBroker(
+      { endpoint: service.endpoint, key: readKey },
+      { tool: 'gmail_read', threadId: 't1', account: null },
+    );
+    expect(thread.startsWith('GMAIL_THREAD ')).toBe(true);
+    expect(service.hasReadMail(readKey)).toBe(true);
+    expect(readEvents).toEqual([searchKey, readKey]);
+
+    // clearMailRead resets tracking so a later read fires mailRead again.
+    service.clearMailRead(searchKey);
+    expect(service.hasReadMail(searchKey)).toBe(false);
+    await askBroker(
+      { endpoint: service.endpoint, key: searchKey },
+      { tool: 'gmail_search', query: 'again', max: 5, account: null },
+    );
+    expect(service.hasReadMail(searchKey)).toBe(true);
+    expect(readEvents).toEqual([searchKey, readKey, searchKey]);
+    await service.close();
+
+    // End-to-end wiring through ChatService: broker mail read without ACP permission arms Work's ask-web flag,
+    // and toggling askBeforeWeb clears/restores it immediately.
+    const wired = await connectedService();
+    let providers: ProvidersService | null = null;
+    const svcFake = fakeService('chat-basic', {
+      providers: (p) => (providers = memoryProviders(p)),
+      gmail: wired.service,
+      mutate: (s) => {
+        s.work = {
+          session: { agentName: 'grok-build-plan', toolDefinitionsCount: 20, skills: 1, mcpServers: 2 },
+          prompts: [{ match: '', steps: [{ text: 'Work hi', chunk: 7 }, { end: { stopReason: 'end_turn' } }] }],
+        };
+      },
+    });
+    const project = join(svcFake.root, 'proj');
+    mkdirSync(project, { recursive: true });
+    try {
+      await providers!.select({ search: 'duckduckgo' });
+      const created = await svcFake.service.create({ mode: 'work', text: 'start', cwd: project });
+      await until(() => !svcFake.service.busyConversations().includes(created.conversation.id), 5_000);
+      const sessionNew = svcFake.sent().find((m) => m.method === 'session/new')!;
+      const servers = (sessionNew.params as Json).mcpServers as Array<{
+        name: string;
+        env: Array<{ name: string; value: string }>;
+      }>;
+      const gmailKey = servers.find((s) => s.name === 'mlx_gmail')!.env.find((e) => e.name === 'MLX_GMAIL_KEY')!.value;
+      const gatePath = servers.find((s) => s.name === 'mlx_web')!.env.find((e) => e.name === 'MLX_WEB_GATE')!.value;
+      const flagPath = join(svcFake.paths.workGuard, WORK_WEB_GUARD_FLAG);
+      expect(existsSync(flagPath)).toBe(false);
+      expect(JSON.parse(readFileSync(gatePath, 'utf8'))).toEqual({ mode: 'open' });
+
+      // Broker call directly (simulating mlx_gmail running under a saved MCP grant with no ACP permission request).
+      await askBroker(
+        { endpoint: wired.service.endpoint, key: gmailKey },
+        { tool: 'gmail_search', query: 'hi', max: 5, account: null },
+      );
+      expect(existsSync(flagPath)).toBe(true);
+      expect(readFileSync(flagPath, 'utf8')).toContain(`"sessionId":"${created.conversation.id}"`);
+      expect(JSON.parse(readFileSync(gatePath, 'utf8'))).toEqual({ mode: 'ask', grants: [] });
+
+      // Turning askBeforeWeb off clears the sentinel file and re-opens the gate; turning it on restores both.
+      await wired.service.setSwitches({ askBeforeWeb: false });
+      expect(existsSync(flagPath)).toBe(false);
+      expect(JSON.parse(readFileSync(gatePath, 'utf8'))).toEqual({ mode: 'open' });
+      await wired.service.setSwitches({ askBeforeWeb: true });
+      expect(existsSync(flagPath)).toBe(true);
+      expect(JSON.parse(readFileSync(gatePath, 'utf8'))).toEqual({ mode: 'ask', grants: [] });
+    } finally {
+      await svcFake.close();
+      await wired.service.close();
+    }
+  }, 20_000);
+
+  it('fails closed and refuses mail delivery when onMailRead returns false or throws (or Work gate cannot be locked)', async () => {
+    const { service } = await connectedService();
+    let allowDelivery: boolean | 'throw' = false;
+    service.attach({
+      servedChanged: () => {},
+      stateChanged: () => {},
+      mailRead: () => {
+        if (allowDelivery === 'throw') throw new Error('gate write failed');
+        return allowDelivery;
+      },
+    });
+    const key = service.issueKey('work')!;
+    // Returning false refuses mail text and leaves broker mail-read clear so retries keep checking.
+    expect(
+      await askBroker(
+        { endpoint: service.endpoint, key },
+        { tool: 'gmail_search', query: 'hi', max: 5, account: null },
+      ),
+    ).toBe(formatErrorText('gmail-error'));
+    expect(service.hasReadMail(key)).toBe(false);
+
+    // Throwing also fails closed.
+    allowDelivery = 'throw';
+    expect(
+      await askBroker({ endpoint: service.endpoint, key }, { tool: 'gmail_read', threadId: 't1', account: null }),
+    ).toBe(formatErrorText('gmail-error'));
+    expect(service.hasReadMail(key)).toBe(false);
+
+    // Once onMailRead succeeds, delivery proceeds normally.
+    allowDelivery = true;
+    expect(
+      parseGmailResultText(
+        await askBroker({ endpoint: service.endpoint, key }, { tool: 'gmail_read', threadId: 't1', account: null }),
+      ),
+    ).toMatchObject({ kind: 'thread', threadId: 't1' });
+    expect(service.hasReadMail(key)).toBe(true);
+    await service.close();
+
+    // End-to-end: when webLedger is unwritable (0o500) so the open gate file can neither be updated nor unlinked,
+    // GmailBroker refuses to deliver mail text.
+    const wired = await connectedService();
+    let providers: ProvidersService | null = null;
+    const svcFake = fakeService('chat-basic', {
+      providers: (p) => (providers = memoryProviders(p)),
+      gmail: wired.service,
+      mutate: (s) => {
+        s.work = {
+          session: { agentName: 'grok-build-plan', toolDefinitionsCount: 20, skills: 1, mcpServers: 2 },
+          prompts: [{ match: '', steps: [{ text: 'Work hi', chunk: 7 }, { end: { stopReason: 'end_turn' } }] }],
+        };
+      },
+    });
+    const project = join(svcFake.root, 'proj');
+    mkdirSync(project, { recursive: true });
+    try {
+      await providers!.select({ search: 'duckduckgo' });
+      const created = await svcFake.service.create({ mode: 'work', text: 'start', cwd: project });
+      await until(() => !svcFake.service.busyConversations().includes(created.conversation.id), 5_000);
+      const sessionNew = svcFake.sent().find((m) => m.method === 'session/new')!;
+      const servers = (sessionNew.params as Json).mcpServers as Array<{
+        name: string;
+        env: Array<{ name: string; value: string }>;
+      }>;
+      const gmailKey = servers.find((s) => s.name === 'mlx_gmail')!.env.find((e) => e.name === 'MLX_GMAIL_KEY')!.value;
+      chmodSync(svcFake.paths.webLedger, 0o500);
+      try {
+        expect(
+          await askBroker(
+            { endpoint: wired.service.endpoint, key: gmailKey },
+            { tool: 'gmail_search', query: 'secret', max: 5, account: null },
+          ),
+        ).toBe(formatErrorText('gmail-error'));
+        expect(wired.service.hasReadMail(gmailKey)).toBe(false);
+      } finally {
+        chmodSync(svcFake.paths.webLedger, 0o700);
+      }
+    } finally {
+      await svcFake.close();
+      await wired.service.close();
+    }
+  }, 20_000);
+
+  it('stages setSwitches before mutating in-memory settings so a failed or in-flight askBeforeWeb=false save never opens Work gate', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'mlxgb-stage-'));
+    const cfgDir = join(root, 'cfg');
+    mkdirSync(cfgDir, { recursive: true });
+    const settingsPath = join(cfgDir, 'gmail.json');
+    await writeGmailSettings(settingsPath, {
+      ...defaultGmailSettings(),
+      accounts: [
+        {
+          email: 'dana@example.com',
+          scopes: [SCOPE_READ, SCOPE_SEND],
+          checkedAt: null,
+          useInChat: true,
+          useInWork: true,
+          ended: false,
+          cleanup: false,
+          addedAt: 1,
+        },
+      ],
+    });
+    const secrets = new MemoryGmailSecretStore();
+    secrets.items.set('gmail:dana@example.com', '1//refresh');
+    const reply = (body: unknown): Response =>
+      new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    const fake: typeof fetch = async (input) => {
+      const url = new URL(input instanceof URL ? input.href : typeof input === 'string' ? input : input.url);
+      if (url.origin === OAUTH)
+        return reply({ access_token: TOKEN, expires_in: 3599, scope: `${SCOPE_READ} ${SCOPE_SEND}` });
+      if (url.pathname === '/gmail/v1/users/me/messages') return reply({ messages: [{ id: 'm1', threadId: 't1' }] });
+      if (url.pathname === '/gmail/v1/users/me/messages/m1') {
+        return reply({
+          id: 'm1',
+          threadId: 't1',
+          snippet: 'hello',
+          payload: { headers: [{ name: 'Subject', value: 'Hi' }] },
+        });
+      }
+      return new Response('{}', { status: 404 });
+    };
+    const service = new GmailService({
+      paths: { settings: settingsPath, brokerDir: join(root, 'gmail'), drafts: join(root, 'drafts') },
+      client: { id: 'id.apps.googleusercontent.com', secret: 'GOCSPX-secret' },
+      secrets,
+      fetch: fake,
+      oauthBase: OAUTH,
+      gmailBase: GMAIL,
+      keychainCallMs: 200,
+    });
+    await service.fresh();
+    let providers: ProvidersService | null = null;
+    const svcFake = fakeService('chat-basic', {
+      providers: (p) => (providers = memoryProviders(p)),
+      gmail: service,
+      mutate: (s) => {
+        s.work = {
+          session: { agentName: 'grok-build-plan', toolDefinitionsCount: 20, skills: 1, mcpServers: 2 },
+          prompts: [{ match: '', steps: [{ text: 'Work hi', chunk: 7 }, { end: { stopReason: 'end_turn' } }] }],
+        };
+      },
+    });
+    const project = join(svcFake.root, 'proj');
+    mkdirSync(project, { recursive: true });
+    try {
+      await providers!.select({ search: 'duckduckgo' });
+      const created = await svcFake.service.create({ mode: 'work', text: 'start', cwd: project });
+      await until(() => !svcFake.service.busyConversations().includes(created.conversation.id), 5_000);
+      const sessionNew = svcFake.sent().find((m) => m.method === 'session/new')!;
+      const servers = (sessionNew.params as Json).mcpServers as Array<{
+        name: string;
+        env: Array<{ name: string; value: string }>;
+      }>;
+      const gmailKey = servers.find((s) => s.name === 'mlx_gmail')!.env.find((e) => e.name === 'MLX_GMAIL_KEY')!.value;
+      const gatePath = servers.find((s) => s.name === 'mlx_web')!.env.find((e) => e.name === 'MLX_WEB_GATE')!.value;
+      const flagPath = join(svcFake.paths.workGuard, WORK_WEB_GUARD_FLAG);
+
+      // Make cfgDir unwritable so writeGmailSettings fails asynchronously; concurrently fire a Gmail broker read
+      // and sample asksBeforeWeb() across microtasks while the save is in flight.
+      chmodSync(cfgDir, 0o500);
+      try {
+        const observedAsk: boolean[] = [];
+        const saving = service.setSwitches({ askBeforeWeb: false });
+        const probe = (async () => {
+          for (let i = 0; i < 25; i += 1) {
+            observedAsk.push(service.asksBeforeWeb());
+            await Promise.resolve();
+          }
+        })();
+        const mailRead = askBroker(
+          { endpoint: service.endpoint, key: gmailKey },
+          { tool: 'gmail_search', query: 'invoice', max: 5, account: null },
+        );
+        await expect(saving).rejects.toThrow('The Gmail setting could not be saved.');
+        await probe;
+        expect(parseGmailResultText(await mailRead)).toMatchObject({ kind: 'search' });
+        expect(observedAsk.every((v) => v === true)).toBe(true);
+        expect(service.asksBeforeWeb()).toBe(true);
+        expect(JSON.parse(readFileSync(gatePath, 'utf8'))).toEqual({ mode: 'ask', grants: [] });
+        expect(existsSync(flagPath)).toBe(true);
+        expect(readFileSync(flagPath, 'utf8')).toContain(`"sessionId":"${created.conversation.id}"`);
+      } finally {
+        chmodSync(cfgDir, 0o700);
+      }
+    } finally {
+      await svcFake.close();
+      await service.close();
+    }
+  }, 20_000);
 });
 
 describe('the endpoint folder', () => {

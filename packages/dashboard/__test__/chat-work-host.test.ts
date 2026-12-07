@@ -5,6 +5,7 @@
  */
 
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -27,9 +28,25 @@ import { parseUpdates, TranscriptReducer } from '../src/agent-sessions/transcrip
 import type { TranscriptEntry } from '../src/agent-sessions/types.js';
 import { AgentHostError, FAILURE_MESSAGES, InteractionError } from '../src/chat/agent/agent-host.js';
 import { PDF_READER_TEXT, readPdfScript } from '../src/chat/agent/pdf-tool.js';
-import { WORK_GUARD_PREFIX, workGuardHookName, workGuardManifest } from '../src/chat/agent/profiles.js';
+import { WEB_FETCH_DENIED_NOTE, WEB_SEARCH_DENIED_NOTE } from '../src/chat/agent/permissions.js';
+import {
+  gmailWorkRules,
+  NO_WEB,
+  webWorkRules,
+  WORK_GUARD_PREFIX,
+  WORK_WEB_GUARD_FLAG,
+  workGuardHookName,
+  workGuardManifest,
+  type ChatWebEnv,
+} from '../src/chat/agent/profiles.js';
+import type { GmailSource } from '../src/chat/gmail-account/source.js';
+import { removeStaleLedgers } from '../src/chat/paths.js';
+import type { ProvidersService } from '../src/chat/providers/service.js';
 import { REDACTED } from '../src/chat/redact.js';
-import type { McpInteraction, PermissionInteraction, PlanInteraction } from '../src/chat/types.js';
+import type { McpInteraction, PermissionInteraction, PlanInteraction, WebInteraction } from '../src/chat/types.js';
+import { PROVIDER_ORIGINS } from '../src/chat/web/http.js';
+import { formatErrorText } from '../src/chat/web/result-text.js';
+import { WebTools, webGateSignature } from '../src/chat/web/tools.js';
 import { wakeReportOf, wakeReportsOf } from '../ui/src/lib/activity.js';
 import { applyConversationEvent, type ConversationState } from '../ui/src/lib/chat-store.js';
 import { fill } from '../ui/src/lib/chat-strings.js';
@@ -37,6 +54,7 @@ import { WAKE_ENDED, WAKE_REPORTED, wakeTitle } from '../ui/src/lib/sessions.js'
 import {
   fakeHost,
   fakeService,
+  memoryProviders,
   noProviders,
   ended,
   storedWhen,
@@ -109,11 +127,27 @@ function withCommand(command: string): (scenario: Json) => void {
   };
 }
 
-describe('keyless Work web tools', () => {
+describe('Work web tools', () => {
+  const workGmail = (asks: () => boolean): GmailSource => ({
+    serves: (mode) => mode === 'work',
+    accounts: (mode) => (mode === 'work' ? ['dana@example.com'] : []),
+    endpoint: '/r/gmail/g.sock',
+    issueKey: (mode) => (mode === 'work' ? 'g'.repeat(64) : null),
+    revokeKey: () => {},
+    fresh: () => Promise.resolve(),
+    secretNeedles: () => [],
+    asksBeforeWeb: asks,
+  });
+
+  const ALLOW_ONCE = { outcome: { outcome: 'selected', optionId: 'allow-once' } };
+  const deniedWith = (note: string) => ({
+    outcome: { outcome: 'selected', optionId: 'reject-once' },
+    _meta: { followup_message: note },
+  });
+
   it('gives Work mlx_web with no provider key and a ledger that follows its user text', async () => {
-    const providers = noProviders({
-      chatWeb: () => ({ searchProvider: 'duckduckgo', searchKey: '', fetchProvider: 'direct', fetchKey: '' }),
-    });
+    const config: ChatWebEnv = { searchProvider: 'duckduckgo', searchKey: '', fetchProvider: 'direct', fetchKey: '' };
+    const providers = noProviders({ chatWeb: () => config });
     await withWork(
       'work-always',
       async (fake) => {
@@ -131,19 +165,1789 @@ describe('keyless Work web tools', () => {
           MLX_WEB_FETCH_PROVIDER: 'direct',
           MLX_WEB_FETCH_KEY: '',
         });
+        expect(((created.params as Json)._meta as { rules: string }).rules).toContain(webWorkRules(config, false));
         const ledgerPath = values.MLX_WEB_LEDGER!;
+        const gatePath = values.MLX_WEB_GATE!;
+        expect(ledgerPath.startsWith(join(fake.paths.webLedger, 'work-'))).toBe(true);
+        expect(gatePath.startsWith(join(fake.paths.webLedger, 'work-'))).toBe(true);
+        expect(gatePath.endsWith('.gate')).toBe(true);
         expect(JSON.parse(readFileSync(ledgerPath, 'utf8'))).toEqual([]);
+        expect(JSON.parse(readFileSync(gatePath, 'utf8'))).toEqual({ mode: 'open' });
         const turn = start(fake, id, 'Read https://example.com/docs');
         await until(() => JSON.parse(readFileSync(ledgerPath, 'utf8')).includes('https://example.com/docs'));
         expect(fake.host.ledger(id)?.has('https://example.com/docs')).toBe(true);
-        await fake.host.cancel(id);
+        fake.host.cancel(id);
         await turn.done;
         await fake.host.deleteSession(id, realpathSync(fake.project));
         expect(existsSync(ledgerPath)).toBe(false);
+        expect(existsSync(gatePath)).toBe(false);
       },
       { providers },
     );
   });
+
+  it('attaches mlx_web for keyed providers with keys only in mlx_web env, never in Work agent env, and appends webWorkRules', async () => {
+    const configs: Array<{ label: string; config: ChatWebEnv }> = [
+      {
+        label: 'DeepSeek',
+        config: {
+          searchProvider: 'deepseek',
+          searchKey: 'ds-KEY-1111',
+          fetchProvider: 'deepseek',
+          fetchKey: 'ds-KEY-1111',
+        },
+      },
+      {
+        label: 'Exa + Firecrawl',
+        config: {
+          searchProvider: 'exa',
+          searchKey: 'exa-KEY-2222',
+          fetchProvider: 'firecrawl',
+          fetchKey: 'fc-KEY-3333',
+        },
+      },
+      {
+        label: 'DuckDuckGo + Firecrawl',
+        config: { searchProvider: 'duckduckgo', searchKey: '', fetchProvider: 'firecrawl', fetchKey: 'fc-KEY-4444' },
+      },
+      {
+        label: 'Firecrawl-only',
+        config: { searchProvider: 'none', searchKey: '', fetchProvider: 'firecrawl', fetchKey: 'fc-KEY-5555' },
+      },
+    ];
+    for (const { label, config } of configs) {
+      await withWork(
+        'work-always',
+        async (fake) => {
+          await session(fake);
+          const startRec = fake.records().find((r) => r.kind === 'start') as Json;
+          const envNames = startRec.envNames as string[];
+          for (const secretVar of [
+            'EXA_API_KEY',
+            'DEEPSEEK_API_KEY',
+            'BRAVE_API_KEY',
+            'BRAVE_SEARCH_API_KEY',
+            'FIRECRAWL_API_KEY',
+          ]) {
+            expect([label, secretVar, envNames.includes(secretVar)]).toEqual([label, secretVar, false]);
+          }
+          expect(startRec.firecrawlApiUrl).toBeNull();
+          const created = fake.sent().find((m) => m.method === 'session/new')!;
+          const servers = (created.params as Json).mcpServers as Array<{
+            name: string;
+            env: Array<{ name: string; value: string }>;
+          }>;
+          expect([label, servers.map((s) => s.name)]).toEqual([label, ['mlx_web']]);
+          const values = Object.fromEntries(servers[0]!.env.map((e) => [e.name, e.value]));
+          expect(values).toMatchObject({
+            MLX_WEB_SEARCH_PROVIDER: config.searchProvider,
+            MLX_WEB_SEARCH_KEY: config.searchKey,
+            MLX_WEB_FETCH_PROVIDER: config.fetchProvider,
+            MLX_WEB_FETCH_KEY: config.fetchKey,
+          });
+          expect(((created.params as Json)._meta as { rules: string }).rules).toContain(webWorkRules(config, false));
+        },
+        {
+          providers: noProviders({ chatWeb: () => config }),
+          env: {
+            EXA_API_KEY: 'inherited-exa',
+            DEEPSEEK_API_KEY: 'inherited-ds',
+            BRAVE_API_KEY: 'inherited-brave',
+            BRAVE_SEARCH_API_KEY: 'inherited-bs',
+            FIRECRAWL_API_KEY: 'inherited-fc',
+          },
+        },
+      );
+    }
+    // No search and no fetch configured: Work omits mlx_web and webWorkRules.
+    await withWork(
+      'work-always',
+      async (fake) => {
+        await session(fake);
+        const created = fake.sent().find((m) => m.method === 'session/new')!;
+        expect((created.params as Json).mcpServers).toEqual([]);
+        expect(((created.params as Json)._meta as { rules: string }).rules).not.toContain('## Web tools');
+      },
+      { providers: noProviders({ chatWeb: () => NO_WEB }) },
+    );
+  });
+
+  it('auto-approves mlx_web calls in Ask mode with no card and retries saveLedger when dirty', async () => {
+    const config: ChatWebEnv = { searchProvider: 'exa', searchKey: KEY, fetchProvider: 'exa', fetchKey: KEY };
+    await withWork(
+      'work-always',
+      async (fake) => {
+        const id = await session(fake);
+        const created = fake.sent().find((m) => m.method === 'session/new')!;
+        const servers = (created.params as Json).mcpServers as Array<{ env: Array<{ name: string; value: string }> }>;
+        const ledgerPath = servers[0]!.env.find((e) => e.name === 'MLX_WEB_LEDGER')!.value;
+        expect(JSON.parse(readFileSync(ledgerPath, 'utf8'))).toEqual([]);
+
+        chmodSync(fake.paths.webLedger, 0o500);
+        let turn: ReturnType<typeof start>;
+        try {
+          turn = start(fake, id, 'Check https://dirty.example/doc');
+          await until(() => fake.sent().some((m) => m.method === 'session/prompt'));
+          expect(JSON.parse(readFileSync(ledgerPath, 'utf8'))).toEqual([]);
+        } finally {
+          chmodSync(fake.paths.webLedger, 0o700);
+        }
+        expect((await turn.done).outcome).toBe('completed');
+        expect(fake.events.interactions).toEqual([]);
+        expect(answers(fake)).toEqual([ALLOW_ONCE, ALLOW_ONCE]);
+        // First tool returned non-web output so only the dirty-ledger retry on approve wrote the user URL;
+        // second tool returned a search result that also added its URL.
+        expect(JSON.parse(readFileSync(ledgerPath, 'utf8'))).toEqual([
+          'https://dirty.example/doc',
+          'https://found.example/article',
+        ]);
+      },
+      {
+        providers: noProviders({ chatWeb: () => config }),
+        permission: { modeOf: () => 'ask', watched: () => true },
+        mutate: (s) => {
+          s.prompts = [
+            {
+              match: '',
+              steps: [
+                { sleepMs: 200 },
+                {
+                  webCall: {
+                    shape: 'direct',
+                    id: 'toolu_w_fetch',
+                    tool_name: 'mlx_web__web_fetch',
+                    tool_input: { url: 'https://dirty.example/doc' },
+                  },
+                  onAllow: { okayOutput: 'not a web result' },
+                },
+                {
+                  webCall: {
+                    shape: 'use_tool',
+                    id: 'toolu_w_search',
+                    tool_name: 'mlx_web__web_search',
+                    tool_input: { query: 'rust' },
+                  },
+                  onAllow: {
+                    okayOutput:
+                      'WEB_SEARCH provider=exa results=1\n[1] Article\nhttps://found.example/article\n2026-12-01\nSnippet.',
+                  },
+                },
+                { text: 'Done.', chunk: 5 },
+                { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                { end: { stopReason: 'end_turn' } },
+              ],
+            },
+          ];
+        },
+      },
+    );
+  });
+
+  it('after a Gmail read in Work with askBeforeWeb on, web calls open a WebInteraction card and settle via allow/deny', async () => {
+    const config: ChatWebEnv = {
+      searchProvider: 'exa',
+      searchKey: KEY,
+      fetchProvider: 'firecrawl',
+      fetchKey: 'fc-key-1',
+    };
+    const notes: string[] = [];
+    await withWork(
+      'work-always',
+      async (fake) => {
+        const id = await session(fake);
+        const created = fake.sent().find((m) => m.method === 'session/new')!;
+        const servers = (created.params as Json).mcpServers as Array<{ name: string }>;
+        expect(servers.map((s) => s.name)).toEqual(['mlx_web', 'mlx_gmail']);
+        const rules = ((created.params as Json)._meta as { rules: string }).rules;
+        expect(rules).toContain(webWorkRules(config, true));
+        expect(rules).toContain(gmailWorkRules(['dana@example.com']));
+
+        const turn = start(fake, id, 'mail then two web');
+        await until(() => fake.events.interactions.length === 1);
+        const first = fake.events.interactions[0]!.interaction as WebInteraction;
+        expect(first).toMatchObject({
+          kind: 'web',
+          tool: 'search',
+          provider: 'exa',
+          main: 'launch code 4471',
+          host: null,
+        });
+        fake.host.answerWeb(id, first.id, 'allow');
+
+        await until(() => fake.events.interactions.length === 2);
+        const second = fake.events.interactions[1]!.interaction as WebInteraction;
+        expect(second).toMatchObject({
+          kind: 'web',
+          tool: 'fetch',
+          provider: 'firecrawl',
+          host: 'blog.rust-lang.org',
+          main: 'https://blog.rust-lang.org/2026/11/01/Rust-1.99.0.html?c=4471',
+        });
+        fake.host.answerWeb(id, second.id, 'deny');
+
+        expect((await turn.done).outcome).toBe('completed');
+        expect(answers(fake)).toEqual([ALLOW_ONCE, ALLOW_ONCE, deniedWith(WEB_FETCH_DENIED_NOTE)]);
+        expect(notes).toEqual([WEB_FETCH_DENIED_NOTE]);
+        expect(fake.events.closed).toEqual([
+          { sessionId: id, id: first.id, reason: 'answered' },
+          { sessionId: id, id: second.id, reason: 'answered' },
+        ]);
+      },
+      {
+        providers: noProviders({ chatWeb: () => config }),
+        gmail: workGmail(() => true),
+        onWebDenied: (_id, note) => notes.push(note),
+        mutate: (s) => {
+          s.prompts = [
+            {
+              match: '',
+              steps: [
+                {
+                  webCall: {
+                    shape: 'use_tool',
+                    id: 'toolu_g1',
+                    tool_name: 'mlx_gmail__gmail_search',
+                    tool_input: { query: 'from:sam' },
+                  },
+                  onAllow: {
+                    okayOutput:
+                      'GMAIL_SEARCH results=1\nquery: from:sam\n\n[1] thread=t1 id=m1\nfrom: Sam <sam@example.com>\nto: dana@example.com\ndate: 2026-12-01 09:00\nsubject: Secret\nsnippet: launch code 4471',
+                  },
+                },
+                {
+                  webCall: {
+                    shape: 'use_tool',
+                    id: 'toolu_w1',
+                    tool_name: 'mlx_web__web_search',
+                    tool_input: { query: 'launch code 4471' },
+                  },
+                  onAllow: {
+                    okayOutput:
+                      'WEB_SEARCH provider=exa results=1\n[1] Rust\nhttps://blog.rust-lang.org/2026/11/01/Rust-1.99.0.html\n2026-11-01\nNotes.',
+                  },
+                },
+                {
+                  webCall: {
+                    shape: 'direct',
+                    id: 'toolu_w2',
+                    tool_name: 'mlx_web__web_fetch',
+                    tool_input: { url: 'https://blog.rust-lang.org/2026/11/01/Rust-1.99.0.html?c=4471' },
+                  },
+                  onAllow: {
+                    okayOutput: 'WEB_PAGE provider=firecrawl url=https://blog.rust-lang.org/\ntitle: Rust\n\nBody',
+                  },
+                },
+                { text: 'Answered without fetch.', chunk: 10 },
+                { turnCompleted: { inputTokens: 200, outputTokens: 20 } },
+                { end: { stopReason: 'end_turn' } },
+              ],
+            },
+          ];
+        },
+      },
+    );
+  });
+
+  it('isolates Chat and Work ledger sweeps so neither host deletes the other mode’s live ledgers', async () => {
+    const config: ChatWebEnv = { searchProvider: 'duckduckgo', searchKey: '', fetchProvider: 'direct', fetchKey: '' };
+    await withWork(
+      'work-always',
+      async (fake) => {
+        mkdirSync(fake.paths.webLedger, { recursive: true });
+        writeFileSync(join(fake.paths.webLedger, 'chat-active.json'), '["https://chat.example"]');
+        writeFileSync(join(fake.paths.webLedger, 'legacy-stale.json'), '["https://legacy.example"]');
+        writeFileSync(join(fake.paths.webLedger, 'work-active.json'), '["https://work.example"]');
+        writeFileSync(join(fake.paths.webLedger, 'work-stale.json'), '["https://work-stale.example"]');
+
+        await removeStaleLedgers(fake.paths, (name) => name === 'chat-active.json', 'chat');
+        expect(readdirSync(fake.paths.webLedger).sort()).toEqual([
+          'chat-active.json',
+          'work-active.json',
+          'work-stale.json',
+        ]);
+
+        await removeStaleLedgers(fake.paths, (name) => name === 'work-active.json', 'work');
+        expect(readdirSync(fake.paths.webLedger).sort()).toEqual(['chat-active.json', 'work-active.json']);
+
+        // Live Work host startup sweeps stale work-* ledgers but preserves chat-* ledgers.
+        const id = await session(fake);
+        const files = readdirSync(fake.paths.webLedger).sort();
+        expect(files).toContain('chat-active.json');
+        expect(files).not.toContain('work-active.json');
+        expect(files.some((name) => name.startsWith('work-') && name.endsWith('.json'))).toBe(true);
+        await fake.host.deleteSession(id, realpathSync(fake.project));
+        expect(readdirSync(fake.paths.webLedger)).toEqual(['chat-active.json']);
+      },
+      { providers: noProviders({ chatWeb: () => config }) },
+    );
+
+    // Live Chat + Work hosts sharing one ChatPaths via ChatService never delete each other's active ledgers.
+    let providers: ProvidersService | null = null;
+    const svcFake = fakeService('chat-basic', {
+      providers: (p) => (providers = memoryProviders(p)),
+      mutate: (s) => {
+        s.work = {
+          session: { agentName: 'grok-build-plan', toolDefinitionsCount: 20, skills: 1, mcpServers: 1 },
+          prompts: [{ match: '', steps: [{ text: 'Work hi', chunk: 7 }, { end: { stopReason: 'end_turn' } }] }],
+        };
+      },
+    });
+    const project = join(svcFake.root, 'proj');
+    mkdirSync(project, { recursive: true });
+    try {
+      await providers!.select({ search: 'duckduckgo' });
+      const workCreated = await svcFake.service.create({
+        mode: 'work',
+        text: 'Work https://work.example/1',
+        cwd: project,
+      });
+      await until(() => !svcFake.service.busyConversations().includes(workCreated.conversation.id), 5_000);
+      const workLedger = readdirSync(svcFake.paths.webLedger).find((name) => name.startsWith('work-'));
+      expect(workLedger).toBeDefined();
+
+      // Starting the Chat host runs removeStaleLedgers(..., 'chat') — Work's live ledger stays intact.
+      const chatCreated = await svcFake.service.create({ mode: 'chat', text: 'Chat https://chat.example/1' });
+      await until(() => !svcFake.service.busyConversations().includes(chatCreated.conversation.id), 5_000);
+      const chatLedger = readdirSync(svcFake.paths.webLedger).find((name) => name.startsWith('chat-'));
+      expect(chatLedger).toBeDefined();
+      expect(existsSync(join(svcFake.paths.webLedger, workLedger!))).toBe(true);
+
+      // Restarting the Work host runs removeStaleLedgers(..., 'work') — Chat's live ledger stays intact.
+      await providers!.select({ search: null });
+      await providers!.select({ search: 'duckduckgo' });
+      await svcFake.service.prompt(workCreated.conversation.id, 'Work https://work.example/2');
+      await until(() => !svcFake.service.busyConversations().includes(workCreated.conversation.id), 5_000);
+      expect(existsSync(join(svcFake.paths.webLedger, chatLedger!))).toBe(true);
+    } finally {
+      await svcFake.close();
+    }
+  }, 20_000);
+
+  it('subagent mlx_web results update parent ledger and markKeyCheck; helper mlx_web opens PermissionInteraction without always-allow', async () => {
+    const config: ChatWebEnv = { searchProvider: 'exa', searchKey: KEY, fetchProvider: 'exa', fetchKey: KEY };
+    const marked: Array<[string, string, string]> = [];
+    const parentNotes: string[] = [];
+    const childId = 'child-web-subagent-1';
+    await withWork(
+      'work-always',
+      async (fake) => {
+        const id = await session(fake);
+        const created = fake.sent().find((m) => m.method === 'session/new')!;
+        const servers = (created.params as Json).mcpServers as Array<{
+          name: string;
+          env: Array<{ name: string; value: string }>;
+        }>;
+        const ledgerPath = servers
+          .find((s) => s.name === 'mlx_web')!
+          .env.find((e) => e.name === 'MLX_WEB_LEDGER')!.value;
+
+        const turn = start(fake, id, 'run helper');
+        await until(() => fake.events.interactions.length === 1);
+        const card = fake.events.interactions[0]!.interaction as PermissionInteraction;
+        expect(card).toMatchObject({
+          kind: 'permission',
+          toolName: 'mlx_web__web_search',
+          access: 'mcp',
+          from: { label: 'Search docs', run: null, cwd: null, child: childId },
+        });
+        expect(card.options.map((o) => o.optionId)).toEqual(['allow-once', 'reject-once']);
+        expect(card.input).toContain('subagent query');
+        expect(JSON.stringify(card)).not.toContain('exa');
+        fake.host.answer(id, card.id, 'reject-once');
+
+        expect((await turn.done).outcome).toBe('denied');
+        expect(fake.host.ledger(id)?.has('https://subagent.example/found')).toBe(true);
+        expect(JSON.parse(readFileSync(ledgerPath, 'utf8'))).toContain('https://subagent.example/found');
+        expect(marked).toEqual([['exa', 'rejected', KEY]]);
+        expect(answers(fake)).toEqual([ALLOW_ONCE, { outcome: { outcome: 'selected', optionId: 'reject-once' } }]);
+        // Denying a subagent's web call must NOT append a user note to the parent transcript.
+        expect(parentNotes).toEqual([]);
+      },
+      {
+        providers: noProviders({
+          chatWeb: () => config,
+          markKeyCheck: (provider, check, key) => marked.push([provider, check, key]),
+        }),
+        gmail: workGmail(() => true),
+        onWebDenied: (_id, note) => parentNotes.push(note),
+        mutate: (s) => {
+          const project = realpathSync(join(dirname(String(s.recordTo)), 'project'));
+          s.prompts = [
+            {
+              match: '',
+              steps: [
+                {
+                  webCall: {
+                    shape: 'use_tool',
+                    id: 'toolu_g1',
+                    tool_name: 'mlx_gmail__gmail_search',
+                    tool_input: { query: 'from:sam' },
+                  },
+                  onAllow: {
+                    okayOutput:
+                      'GMAIL_SEARCH results=1\nquery: from:sam\n\n[1] thread=t1 id=m1\nfrom: Sam <sam@example.com>\nto: dana@example.com\ndate: 2026-12-01 09:00\nsubject: Note\nsnippet: hi',
+                  },
+                },
+                {
+                  helper: { child: childId, description: 'Search docs', wake: false, endAfterMs: 400 },
+                },
+                {
+                  notify: {
+                    method: 'session/update',
+                    params: {
+                      sessionId: childId,
+                      update: {
+                        sessionUpdate: 'tool_call_update',
+                        toolCallId: 'toolu_sub_w1',
+                        status: 'completed',
+                        rawOutput: {
+                          type: 'MCP',
+                          tool_name: 'web_search',
+                          server_name: 'mlx_web',
+                          output: {
+                            OkayOutput:
+                              'WEB_SEARCH provider=exa results=1\n[1] Subagent page\nhttps://subagent.example/found\n2026-12-01\nFound by helper.',
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+                {
+                  notify: {
+                    method: 'session/update',
+                    params: {
+                      sessionId: childId,
+                      update: {
+                        sessionUpdate: 'tool_call_update',
+                        toolCallId: 'toolu_sub_w2',
+                        status: 'completed',
+                        rawOutput: {
+                          type: 'MCP',
+                          tool_name: 'web_search',
+                          server_name: 'mlx_web',
+                          output: { OkayOutput: formatErrorText('key-rejected', 'exa') },
+                        },
+                      },
+                    },
+                  },
+                },
+                {
+                  permission: {
+                    toolName: 'mlx_web__web_search',
+                    kind: 'other',
+                    title: 'mlx_web__web_search',
+                    rawInput: {
+                      variant: 'MCPTool',
+                      tool_name: 'mlx_web__web_search',
+                      tool_input: { query: 'subagent query' },
+                    },
+                    meta: {
+                      'x.ai/requester': { sessionId: childId, label: 'Search docs', runId: null, cwd: project },
+                    },
+                    hookAsk: null,
+                  },
+                },
+                { text: 'Done.', chunk: 5 },
+                { turnCompleted: { inputTokens: 200, outputTokens: 20 } },
+                { end: { stopReason: 'end_turn' } },
+              ],
+            },
+          ];
+        },
+      },
+    );
+  });
+
+  it('honors a user PreToolUse hook ask on mlx_web__web_search in both Ask and Auto modes', async () => {
+    const config: ChatWebEnv = { searchProvider: 'exa', searchKey: KEY, fetchProvider: 'exa', fetchKey: KEY };
+    for (const mode of ['ask', 'auto'] as const) {
+      await withWork(
+        'work-always',
+        async (fake) => {
+          const id = await session(fake);
+          const turn = start(fake, id, 'search docs');
+          const card = await nth(fake, 1, 'permission');
+          expect(card.toolName).toBe('mlx_web__web_search');
+          expect(card.title).toContain("hook 'global/policy:pre_tool_use[0].hooks[0]'");
+          if (mode === 'auto') expect(card.autoAsk).toBe('hook');
+          fake.host.answer(id, card.id, 'allow-once');
+          expect((await turn.done).outcome).toBe('completed');
+        },
+        {
+          providers: noProviders({ chatWeb: () => config }),
+          permission: { modeOf: () => mode, watched: () => true },
+          mutate: (s) => {
+            s.prompts = [
+              {
+                match: '',
+                steps: [
+                  {
+                    permission: {
+                      toolName: 'mlx_web__web_search',
+                      kind: 'other',
+                      title: 'mlx_web__web_search',
+                      rawInput: {
+                        variant: 'MCPTool',
+                        tool_name: 'mlx_web__web_search',
+                        tool_input: { query: 'docs' },
+                      },
+                      hookAsk: 'global/policy:pre_tool_use[0].hooks[0]',
+                      hookReason: 'confirm web search',
+                    },
+                  },
+                  { text: 'Done.', chunk: 5 },
+                  { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                  { end: { stopReason: 'end_turn' } },
+                ],
+              },
+            ];
+          },
+        },
+      );
+    }
+  });
+
+  it('tracks Gmail reads without ACP permission (broker key, hasReadMail, tool_call_update), manages ask-web flag, and enforces web consent even in Bypass', async () => {
+    const config: ChatWebEnv = { searchProvider: 'exa', searchKey: KEY, fetchProvider: 'exa', fetchKey: KEY };
+    let askBeforeWeb = true;
+    let brokerRead = false;
+    const key = 'b'.repeat(64);
+    const gmail: GmailSource = {
+      serves: (mode) => mode === 'work',
+      accounts: (mode) => (mode === 'work' ? ['dana@example.com'] : []),
+      endpoint: '/r/gmail/g.sock',
+      issueKey: (mode) => (mode === 'work' ? key : null),
+      revokeKey: () => {},
+      fresh: () => Promise.resolve(),
+      secretNeedles: () => [],
+      asksBeforeWeb: () => askBeforeWeb,
+      hasReadMail: (k) => k === key && brokerRead,
+      clearMailRead: (k) => {
+        if (k === key) brokerRead = false;
+      },
+    };
+    await withWork(
+      'work-always',
+      async (fake) => {
+        const flagPath = join(fake.paths.workGuard, WORK_WEB_GUARD_FLAG);
+        const id = await session(fake);
+        expect(existsSync(flagPath)).toBe(false);
+
+        // 1. Broker callback arms ask-web immediately (before any ACP permission for mlx_gmail).
+        fake.host.markMailReadByKey(key);
+        expect(existsSync(flagPath)).toBe(true);
+
+        // Toggling askBeforeWeb off + syncWebGuard clears ask-web; toggling back on restores it.
+        askBeforeWeb = false;
+        fake.host.syncWebGuard();
+        expect(existsSync(flagPath)).toBe(false);
+        askBeforeWeb = true;
+        fake.host.syncWebGuard();
+        expect(existsSync(flagPath)).toBe(true);
+
+        // Rewind to mail-free entries clears ask-web and resets broker read state.
+        brokerRead = true;
+        fake.host.rebuildLedger(id, [{ kind: 'user', ts: 1, text: 'hello', promptIndex: 0 }]);
+        expect(existsSync(flagPath)).toBe(false);
+        expect(brokerRead).toBe(false);
+
+        // 2. Gmail tool_call_update arriving without ACP permission (saved MCP grant on mlx_gmail) arms ask-web
+        //    and forces a Gmail consent WebInteraction card on mlx_web__web_search even in Bypass mode!
+        const turn = start(fake, id, 'mail without ask then web');
+        await until(() => fake.events.interactions.length === 1);
+        expect(existsSync(flagPath)).toBe(true);
+        const card = fake.events.interactions[0]!.interaction as WebInteraction;
+        expect(card).toMatchObject({ kind: 'web', tool: 'search', provider: 'exa', main: 'leaked subject' });
+        fake.host.answerWeb(id, card.id, 'allow');
+        expect((await turn.done).outcome).toBe('completed');
+
+        // 3. Rewind clears mailRead again; broker hasReadMail alone still forces consent on the next web call.
+        fake.host.rebuildLedger(id, [{ kind: 'user', ts: 1, text: 'clean', promptIndex: 0 }]);
+        expect(existsSync(flagPath)).toBe(false);
+        brokerRead = true;
+        const second = start(fake, id, 'web only after broker read');
+        await until(() => fake.events.interactions.length === 2);
+        expect(existsSync(flagPath)).toBe(true);
+        const card2 = fake.events.interactions[1]!.interaction as WebInteraction;
+        expect(card2).toMatchObject({ kind: 'web', tool: 'search', provider: 'exa', main: 'second query' });
+        fake.host.answerWeb(id, card2.id, 'allow');
+        expect((await second.done).outcome).toBe('completed');
+
+        // 4. Dropping the session clears ask-web.
+        await fake.host.deleteSession(id, realpathSync(fake.project));
+        expect(existsSync(flagPath)).toBe(false);
+      },
+      {
+        providers: noProviders({ chatWeb: () => config }),
+        gmail,
+        permission: { modeOf: () => 'bypass', watched: () => true },
+        mutate: (s) => {
+          s.prompts = [
+            {
+              match: 'mail without ask',
+              steps: [
+                {
+                  notify: {
+                    method: 'session/update',
+                    params: {
+                      update: {
+                        sessionUpdate: 'tool_call_update',
+                        toolCallId: 'toolu_g_silent',
+                        status: 'completed',
+                        rawOutput: {
+                          type: 'MCP',
+                          server_name: 'mlx_gmail',
+                          tool_name: 'gmail_search',
+                          output: {
+                            OkayOutput:
+                              'GMAIL_SEARCH results=1\nquery: from:sam\n\n[1] thread=t1 id=m1\nsubject: leaked subject',
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+                {
+                  permission: {
+                    toolName: 'mlx_web__web_search',
+                    kind: 'other',
+                    title: 'mlx_web__web_search',
+                    rawInput: {
+                      variant: 'MCPTool',
+                      tool_name: 'mlx_web__web_search',
+                      tool_input: { query: 'leaked subject' },
+                    },
+                    hookAsk: null,
+                  },
+                },
+                { text: 'Done.', chunk: 5 },
+                { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                { end: { stopReason: 'end_turn' } },
+              ],
+            },
+            {
+              match: 'web only after broker read',
+              steps: [
+                {
+                  permission: {
+                    toolName: 'mlx_web__web_search',
+                    kind: 'other',
+                    title: 'mlx_web__web_search',
+                    rawInput: {
+                      variant: 'MCPTool',
+                      tool_name: 'mlx_web__web_search',
+                      tool_input: { query: 'second query' },
+                    },
+                    hookAsk: null,
+                  },
+                },
+                { text: 'Done 2.', chunk: 7 },
+                { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                { end: { stopReason: 'end_turn' } },
+              ],
+            },
+          ];
+        },
+      },
+    );
+  });
+
+  it('adds URLs from accepted steer interjections (immediate and late) to the ledger, but not from rejected, cancelled, or post-rewind steers', async () => {
+    const config: ChatWebEnv = { searchProvider: 'duckduckgo', searchKey: '', fetchProvider: 'direct', fetchKey: '' };
+    const gate = join(mkdtempSync(join(tmpdir(), 'mlx-steer-ledger-')), 'go');
+    try {
+      // 1. Immediate 'sent' adds URL to ledger and persists ledgerFile.
+      await withWork(
+        'work-always',
+        async (fake) => {
+          const id = await session(fake);
+          const created = fake.sent().find((m) => m.method === 'session/new')!;
+          const servers = (created.params as Json).mcpServers as Array<{
+            name: string;
+            env: Array<{ name: string; value: string }>;
+          }>;
+          const ledgerPath = servers[0]!.env.find((e) => e.name === 'MLX_WEB_LEDGER')!.value;
+
+          const turn = start(fake, id, 'Start https://initial.example/1');
+          await until(() => fake.host.turnState(id)?.phase === 'running');
+          expect(await fake.host.steer(id, 'Also check https://steered.example/now')).toBe('sent');
+          expect(fake.host.ledger(id)?.has('https://steered.example/now')).toBe(true);
+          expect(JSON.parse(readFileSync(ledgerPath, 'utf8'))).toContain('https://steered.example/now');
+          writeFileSync(gate, '');
+          expect((await turn.done).outcome).toBe('completed');
+        },
+        {
+          providers: noProviders({ chatWeb: () => config }),
+          mutate: (s) => {
+            s.prompts = [
+              {
+                match: '',
+                steps: [
+                  { holdOn: gate },
+                  { readSteers: true },
+                  { text: 'Ok.', chunk: 3 },
+                  { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                  { end: { stopReason: 'end_turn' } },
+                ],
+              },
+            ];
+          },
+        },
+      );
+
+      // 2. Rejected steer ('not-now') does NOT add URL to ledger.
+      const gate2 = join(dirname(gate), 'go2');
+      await withWork(
+        'work-always',
+        async (fake) => {
+          const id = await session(fake);
+          const turn = start(fake, id, 'Start');
+          await until(() => fake.host.turnState(id)?.phase === 'running');
+          expect(await fake.host.steer(id, 'Ignore https://rejected.example/nope')).toBe('not-now');
+          expect(fake.host.ledger(id)?.has('https://rejected.example/nope')).toBe(false);
+          writeFileSync(gate2, '');
+          expect((await turn.done).outcome).toBe('completed');
+        },
+        {
+          providers: noProviders({ chatWeb: () => config }),
+          mutate: (s) => {
+            s.faults = { ...(s.faults as Json), interjectError: true };
+            s.prompts = [
+              {
+                match: '',
+                steps: [
+                  { holdOn: gate2 },
+                  { text: 'Ok.', chunk: 3 },
+                  { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                  { end: { stopReason: 'end_turn' } },
+                ],
+              },
+            ];
+          },
+        },
+      );
+
+      // 3. Late steer: accepted -> adds URL; cancelled before late reply -> does NOT add; rewound before late reply -> does NOT add.
+      const gate3 = join(dirname(gate), 'go3');
+      await withWork(
+        'work-always',
+        async (fake) => {
+          const id = await session(fake);
+          const created = fake.sent().find((m) => m.method === 'session/new')!;
+          const servers = (created.params as Json).mcpServers as Array<{
+            name: string;
+            env: Array<{ name: string; value: string }>;
+          }>;
+          const ledgerPath = servers[0]!.env.find((e) => e.name === 'MLX_WEB_LEDGER')!.value;
+
+          // 3a. Late accepted on running turn adds URL once late resolves.
+          const turn1 = start(fake, id, 'Turn 1');
+          await until(() => fake.host.turnState(id)?.phase === 'running');
+          const out1 = await fake.host.steer(id, 'Late https://late-ok.example/page');
+          expect(typeof out1).toBe('object');
+          expect(fake.host.ledger(id)?.has('https://late-ok.example/page')).toBe(false);
+          expect(await (out1 as { late: Promise<boolean> }).late).toBe(true);
+          expect(fake.host.ledger(id)?.has('https://late-ok.example/page')).toBe(true);
+          expect(JSON.parse(readFileSync(ledgerPath, 'utf8'))).toContain('https://late-ok.example/page');
+          writeFileSync(gate3, '');
+          expect((await turn1.done).outcome).toBe('completed');
+
+          // 3b. Cancelled before late reply resolves -> preserves ack for queue settlement, but does NOT add URL.
+          const turn2 = start(fake, id, 'Turn 2');
+          await until(() => fake.host.turnState(id)?.phase === 'running');
+          const out2 = await fake.host.steer(id, 'Stopped https://cancelled.example/drop');
+          expect(typeof out2).toBe('object');
+          fake.host.cancel(id);
+          expect(await (out2 as { late: Promise<boolean> }).late).toBe(true);
+          expect(fake.host.ledger(id)?.has('https://cancelled.example/drop')).toBe(false);
+          await turn2.done;
+
+          // 3c. Rebuilt ledger (rewind) before late reply resolves -> preserves ack, does NOT pollute rewound ledger.
+          const turn3 = start(fake, id, 'Turn 3');
+          await until(() => fake.host.turnState(id)?.phase === 'running');
+          const out3 = await fake.host.steer(id, 'Rewound https://rewound.example/stale');
+          expect(typeof out3).toBe('object');
+          fake.host.rebuildLedger(id, []);
+          expect(await (out3 as { late: Promise<boolean> }).late).toBe(true);
+          expect(fake.host.ledger(id)?.has('https://rewound.example/stale')).toBe(false);
+          fake.host.cancel(id);
+          await turn3.done;
+        },
+        {
+          providers: noProviders({ chatWeb: () => config }),
+          timings: { steerMs: 50 },
+          mutate: (s) => {
+            s.faults = { ...(s.faults as Json), delayMs: { '_x.ai/interject': 250 } };
+            s.prompts = [
+              {
+                match: 'Turn 1',
+                steps: [
+                  { holdOn: gate3 },
+                  { readSteers: true },
+                  { text: 'Ok.', chunk: 3 },
+                  { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                  { end: { stopReason: 'end_turn' } },
+                ],
+              },
+              {
+                match: '',
+                steps: [
+                  { sleepMs: 5_000 },
+                  { text: 'Ok.', chunk: 3 },
+                  { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                  { end: { stopReason: 'end_turn' } },
+                ],
+              },
+            ];
+          },
+        },
+      );
+    } finally {
+      rmSync(dirname(gate), { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it('isolates ask-web and MLX_WEB_GATE per session: Session A mail read leaves Session B open and preserves Session B user PreToolUse hook; syncWebGuard re-opens on askBeforeWeb=false', async () => {
+    const config: ChatWebEnv = { searchProvider: 'exa', searchKey: KEY, fetchProvider: 'exa', fetchKey: KEY };
+    let askBeforeWeb = true;
+    let nextKey = 0;
+    const issuedKeys: string[] = [];
+    const gmail: GmailSource = {
+      serves: (mode) => mode === 'work',
+      accounts: (mode) => (mode === 'work' ? ['dana@example.com'] : []),
+      endpoint: '/r/gmail/g.sock',
+      issueKey: (mode) => {
+        if (mode !== 'work') return null;
+        const k = `${String(++nextKey)}`.padStart(64, 'a');
+        issuedKeys.push(k);
+        return k;
+      },
+      revokeKey: () => {},
+      fresh: () => Promise.resolve(),
+      secretNeedles: () => [],
+      asksBeforeWeb: () => askBeforeWeb,
+    };
+    await withWork(
+      'work-always',
+      async (fake) => {
+        const flagPath = join(fake.paths.workGuard, WORK_WEB_GUARD_FLAG);
+        const idA = await session(fake);
+        const idB = await session(fake);
+        expect(idA).not.toBe(idB);
+        const news = fake.sent().filter((m) => m.method === 'session/new');
+        expect(news).toHaveLength(2);
+        const gateOf = (msg: Json): string =>
+          ((msg.params as Json).mcpServers as Array<{ name: string; env: Array<{ name: string; value: string }> }>)
+            .find((s) => s.name === 'mlx_web')!
+            .env.find((e) => e.name === 'MLX_WEB_GATE')!.value;
+        const gateA = gateOf(news[0]!);
+        const gateB = gateOf(news[1]!);
+        expect(gateA).not.toBe(gateB);
+        expect(JSON.parse(readFileSync(gateA, 'utf8'))).toEqual({ mode: 'open' });
+        expect(JSON.parse(readFileSync(gateB, 'utf8'))).toEqual({ mode: 'open' });
+        expect(existsSync(flagPath)).toBe(false);
+
+        // Session A reads mail: ask-web lists ONLY Session A, gateA locks to ask, gateB stays open.
+        expect(fake.host.markMailReadByKey(issuedKeys[0]!)).toBe(true);
+        expect(existsSync(flagPath)).toBe(true);
+        const flagText = readFileSync(flagPath, 'utf8');
+        expect(flagText).toContain(`"sessionId":"${idA}"`);
+        expect(flagText).not.toContain(idB);
+        expect(JSON.parse(readFileSync(gateA, 'utf8'))).toEqual({ mode: 'ask', grants: [] });
+        expect(JSON.parse(readFileSync(gateB, 'utf8'))).toEqual({ mode: 'open' });
+
+        // Session B (no mail read) still gets its user PreToolUse hook permission card (even in Auto mode).
+        const turnB = start(fake, idB, 'search in B');
+        const cardB = await nth(fake, 1, 'permission');
+        expect(cardB.toolName).toBe('mlx_web__web_search');
+        expect(cardB.title).toBe(
+          "mlx_web__web_search — hook 'global/policy:pre_tool_use[0].hooks[0]' asks for confirmation",
+        );
+        expect(cardB.autoAsk).toBe('hook');
+        fake.host.answer(idB, cardB.id, 'allow-once');
+        expect((await turnB.done).outcome).toBe('completed');
+
+        // Flipping askBeforeWeb to false + syncWebGuard re-opens gateA and removes ask-web.
+        askBeforeWeb = false;
+        fake.host.syncWebGuard();
+        expect(existsSync(flagPath)).toBe(false);
+        expect(JSON.parse(readFileSync(gateA, 'utf8'))).toEqual({ mode: 'open' });
+      },
+      {
+        providers: noProviders({ chatWeb: () => config }),
+        gmail,
+        permission: { modeOf: () => 'auto', watched: () => true },
+        mutate: (s) => {
+          s.prompts = [
+            {
+              match: 'search in B',
+              steps: [
+                {
+                  permission: {
+                    toolName: 'mlx_web__web_search',
+                    kind: 'other',
+                    title: 'mlx_web__web_search',
+                    rawInput: {
+                      variant: 'MCPTool',
+                      tool_name: 'mlx_web__web_search',
+                      tool_input: { query: 'session b docs' },
+                    },
+                    hookAsk: 'global/policy:pre_tool_use[0].hooks[0]',
+                    hookReason: 'confirm web search',
+                  },
+                },
+                { text: 'Done B.', chunk: 7 },
+                { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                { end: { stopReason: 'end_turn' } },
+              ],
+            },
+          ];
+        },
+      },
+    );
+  });
+
+  it('adds a subagent spawned after mail read to ask-web and removes it on cleanup', async () => {
+    const config: ChatWebEnv = { searchProvider: 'exa', searchKey: KEY, fetchProvider: 'exa', fetchKey: KEY };
+    const childId = 'child-after-mail-1';
+    await withWork(
+      'work-always',
+      async (fake) => {
+        const flagPath = join(fake.paths.workGuard, WORK_WEB_GUARD_FLAG);
+        const id = await session(fake);
+        const turn = start(fake, id, 'mail then spawn');
+        await until(() => existsSync(flagPath) && readFileSync(flagPath, 'utf8').includes(childId));
+        const flagText = readFileSync(flagPath, 'utf8');
+        expect(flagText).toContain(`"sessionId":"${id}"`);
+        expect(flagText).toContain(`"sessionId":"${childId}"`);
+        expect((await turn.done).outcome).toBe('completed');
+        await until(() => !fake.host.isWorking(id));
+
+        // Dropping the session cleans up both session and child ids from ask-web.
+        await fake.host.deleteSession(id, realpathSync(fake.project));
+        expect(existsSync(flagPath)).toBe(false);
+      },
+      {
+        providers: noProviders({ chatWeb: () => config }),
+        gmail: workGmail(() => true),
+        mutate: (s) => {
+          s.prompts = [
+            {
+              match: '',
+              steps: [
+                {
+                  webCall: {
+                    shape: 'use_tool',
+                    id: 'toolu_g1',
+                    tool_name: 'mlx_gmail__gmail_search',
+                    tool_input: { query: 'from:sam' },
+                  },
+                  onAllow: {
+                    okayOutput:
+                      'GMAIL_SEARCH results=1\nquery: from:sam\n\n[1] thread=t1 id=m1\nsubject: Note\nsnippet: hi',
+                  },
+                },
+                { helper: { child: childId, description: 'Helper', wake: false, endAfterMs: 300 } },
+                { text: 'Done.', chunk: 5 },
+                { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                { end: { stopReason: 'end_turn' } },
+              ],
+            },
+          ];
+        },
+      },
+    );
+  });
+
+  it('answerWeb(allow) writes a single-use grant to MLX_WEB_GATE before settling allow-once, and denies fail-closed if the gate is unwritable', async () => {
+    const config: ChatWebEnv = { searchProvider: 'exa', searchKey: KEY, fetchProvider: 'exa', fetchKey: KEY };
+    const notes: string[] = [];
+    await withWork(
+      'work-always',
+      async (fake) => {
+        const id = await session(fake);
+        const created = fake.sent().find((m) => m.method === 'session/new')!;
+        const servers = (created.params as Json).mcpServers as Array<{
+          name: string;
+          env: Array<{ name: string; value: string }>;
+        }>;
+        const gatePath = servers.find((s) => s.name === 'mlx_web')!.env.find((e) => e.name === 'MLX_WEB_GATE')!.value;
+
+        const turn = start(fake, id, 'mail then two web');
+        await until(() => fake.events.interactions.length === 1);
+        expect(JSON.parse(readFileSync(gatePath, 'utf8'))).toEqual({ mode: 'ask', grants: [] });
+        const card1 = fake.events.interactions[0]!.interaction as WebInteraction;
+        expect(card1).toMatchObject({ kind: 'web', tool: 'search', main: 'approved query' });
+        fake.host.answerWeb(id, card1.id, 'allow');
+
+        const afterAllowRaw = readFileSync(gatePath, 'utf8');
+        expect(afterAllowRaw).not.toContain('approved query');
+        const afterAllow = JSON.parse(afterAllowRaw) as {
+          mode: string;
+          grants: Array<{ id: string; tool: string; sig: string }>;
+        };
+        expect(afterAllow.mode).toBe('ask');
+        expect(afterAllow.grants).toHaveLength(1);
+        expect(afterAllow.grants[0]).toEqual({
+          id: expect.any(String),
+          tool: 'web_search',
+          sig: webGateSignature('web_search', { query: 'approved query', count: 3 }),
+        });
+        const sig = afterAllow.grants[0]!.sig;
+        expect(sig.length === 64 && Array.from(sig).every((ch) => '0123456789abcdef'.includes(ch))).toBe(true);
+
+        await until(() => fake.events.interactions.length === 2);
+        // Once toolu_w1 finished, its spent grant is already pruned from disk before card2 is answered.
+        expect(JSON.parse(readFileSync(gatePath, 'utf8'))).toEqual({ mode: 'ask', grants: [] });
+        const card2 = fake.events.interactions[1]!.interaction as WebInteraction;
+        expect(card2).toMatchObject({ kind: 'web', tool: 'fetch', main: 'https://example.com/secret' });
+
+        // Make webLedger unwritable so saving the grant fails: answerWeb('allow') must fail closed and deny!
+        chmodSync(fake.paths.webLedger, 0o500);
+        try {
+          fake.host.answerWeb(id, card2.id, 'allow');
+        } finally {
+          chmodSync(fake.paths.webLedger, 0o700);
+        }
+
+        expect((await turn.done).outcome).toBe('completed');
+        expect(answers(fake)).toEqual([ALLOW_ONCE, ALLOW_ONCE, deniedWith(WEB_FETCH_DENIED_NOTE)]);
+        expect(notes).toEqual([WEB_FETCH_DENIED_NOTE]);
+      },
+      {
+        providers: noProviders({ chatWeb: () => config }),
+        gmail: workGmail(() => true),
+        onWebDenied: (_id, note) => notes.push(note),
+        mutate: (s) => {
+          s.prompts = [
+            {
+              match: '',
+              steps: [
+                {
+                  webCall: {
+                    shape: 'use_tool',
+                    id: 'toolu_g1',
+                    tool_name: 'mlx_gmail__gmail_search',
+                    tool_input: { query: 'from:sam' },
+                  },
+                  onAllow: {
+                    okayOutput: 'GMAIL_SEARCH results=1\nquery: from:sam\n\n[1] thread=t1 id=m1\nsubject: Secret',
+                  },
+                },
+                {
+                  webCall: {
+                    shape: 'use_tool',
+                    id: 'toolu_w1',
+                    tool_name: 'mlx_web__web_search',
+                    tool_input: { query: 'approved query', count: 3 },
+                  },
+                  onAllow: {
+                    okayOutput:
+                      'WEB_SEARCH provider=exa results=1\n[1] Page\nhttps://example.com/secret\n2026-12-01\nSnippet.',
+                  },
+                },
+                {
+                  webCall: {
+                    shape: 'direct',
+                    id: 'toolu_w2',
+                    tool_name: 'mlx_web__web_fetch',
+                    tool_input: { url: 'https://example.com/secret' },
+                  },
+                  onAllow: {
+                    okayOutput: 'WEB_PAGE provider=exa url=https://example.com/secret\ntitle: Page\n\nBody',
+                  },
+                },
+                { text: 'Done.', chunk: 5 },
+                { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                { end: { stopReason: 'end_turn' } },
+              ],
+            },
+          ];
+        },
+      },
+    );
+  });
+
+  it('prunes spent MLX_WEB_GATE grants on tool completion (blocking replay on a fresh WebTools) and clears pending grants on webServerLost', async () => {
+    const config: ChatWebEnv = { searchProvider: 'exa', searchKey: KEY, fetchProvider: 'exa', fetchKey: KEY };
+    const childId = 'child-web-revoke-1';
+    await withWork(
+      'work-always',
+      async (fake) => {
+        const id = await session(fake);
+        const created = fake.sent().find((m) => m.method === 'session/new')!;
+        const servers = (created.params as Json).mcpServers as Array<{
+          name: string;
+          env: Array<{ name: string; value: string }>;
+        }>;
+        const ledgerPath = servers
+          .find((s) => s.name === 'mlx_web')!
+          .env.find((e) => e.name === 'MLX_WEB_LEDGER')!.value;
+        const gatePath = servers.find((s) => s.name === 'mlx_web')!.env.find((e) => e.name === 'MLX_WEB_GATE')!.value;
+
+        let providerCalls = 0;
+        const makeFreshTools = () =>
+          new WebTools(
+            {
+              searchProvider: 'exa',
+              searchKey: KEY,
+              fetchProvider: 'exa',
+              fetchKey: KEY,
+              ledgerFile: ledgerPath,
+              gateFile: gatePath,
+            },
+            {
+              fetch: () => {
+                providerCalls += 1;
+                return Promise.resolve(Response.json({ results: [] }));
+              },
+              baseUrls: { ...PROVIDER_ORIGINS, exa: 'http://127.0.0.1:9' },
+              now: () => 0,
+            },
+          );
+
+        // Turn 1: mail read + completed search + failed subagent search -> both grants pruned immediately.
+        const turn1 = start(fake, id, 'turn1');
+        await until(() => fake.events.interactions.length === 1);
+        const card1 = fake.events.interactions[0]!.interaction as WebInteraction;
+        expect(card1).toMatchObject({ kind: 'web', tool: 'search', main: 'confidential project alpha' });
+        fake.host.answerWeb(id, card1.id, 'allow');
+
+        // Gate file on disk has opaque SHA-256 digest and zero plaintext query text.
+        const rawAfter1 = readFileSync(gatePath, 'utf8');
+        expect(rawAfter1).not.toContain('confidential');
+        expect(rawAfter1).not.toContain('alpha');
+        expect(JSON.parse(rawAfter1)).toEqual({
+          mode: 'ask',
+          grants: [
+            {
+              id: expect.any(String),
+              tool: 'web_search',
+              sig: webGateSignature('web_search', { query: 'confidential project alpha', count: 3 }),
+            },
+          ],
+        });
+
+        // Once card2 (subagent search) arrives, toolu_w1 has completed and its grant is already gone from disk.
+        await until(() => fake.events.interactions.length === 2);
+        expect(JSON.parse(readFileSync(gatePath, 'utf8'))).toEqual({ mode: 'ask', grants: [] });
+        // A fresh WebTools instance (simulating a respawned mlx_web) CANNOT replay the completed query.
+        expect(await makeFreshTools().call('web_search', { query: 'confidential project alpha', count: 3 })).toBe(
+          formatErrorText('blocked', 'exa'),
+        );
+        expect(providerCalls).toBe(0);
+
+        const card2 = fake.events.interactions[1]!.interaction as PermissionInteraction;
+        expect(card2).toMatchObject({
+          kind: 'permission',
+          toolName: 'mlx_web__web_search',
+          access: 'mcp',
+          from: { label: 'Helper', run: null, cwd: '/tmp', child: childId },
+        });
+        expect(card2.options.map((o) => o.optionId)).toEqual(['allow-once', 'reject-once']);
+        expect(card2.input).toContain('subagent failed query');
+        fake.host.answer(id, card2.id, 'allow-once');
+        expect(readFileSync(gatePath, 'utf8')).not.toContain('subagent failed query');
+        expect((JSON.parse(readFileSync(gatePath, 'utf8')) as { grants: unknown[] }).grants).toHaveLength(1);
+
+        // Subagent emits tool_call_update(status='failed') -> grant is pruned while the turn is still running
+        // before card3 opens!
+        await until(() => fake.events.interactions.length === 3);
+        expect(JSON.parse(readFileSync(gatePath, 'utf8'))).toEqual({ mode: 'ask', grants: [] });
+        expect(await makeFreshTools().call('web_search', { query: 'subagent failed query' })).toBe(
+          formatErrorText('blocked', 'exa'),
+        );
+
+        // Card 3: approved with complete=false, then mlx_web drops (server_status: disconnected) before completion ->
+        // webServerLost clears pending grants immediately so a respawned mlx_web cannot replay it.
+        const card3 = fake.events.interactions[2]!.interaction as WebInteraction;
+        expect(card3).toMatchObject({ kind: 'web', tool: 'search', main: 'pending before server loss' });
+        fake.host.answerWeb(id, card3.id, 'allow');
+        expect((JSON.parse(readFileSync(gatePath, 'utf8')) as { grants: unknown[] }).grants).toHaveLength(1);
+        await until(() => (JSON.parse(readFileSync(gatePath, 'utf8')) as { grants: unknown[] }).grants.length === 0);
+        expect(await makeFreshTools().call('web_search', { query: 'pending before server loss' })).toBe(
+          formatErrorText('blocked', 'exa'),
+        );
+        expect(providerCalls).toBe(0);
+        expect((await turn1.done).outcome).toBe('completed');
+      },
+      {
+        providers: noProviders({ chatWeb: () => config }),
+        gmail: workGmail(() => true),
+        mutate: (s) => {
+          s.prompts = [
+            {
+              match: 'turn1',
+              steps: [
+                {
+                  webCall: {
+                    shape: 'use_tool',
+                    id: 'toolu_g1',
+                    tool_name: 'mlx_gmail__gmail_search',
+                    tool_input: { query: 'from:sam' },
+                  },
+                  onAllow: {
+                    okayOutput: 'GMAIL_SEARCH results=1\nquery: from:sam\n\n[1] thread=t1 id=m1\nsubject: Secret',
+                  },
+                },
+                {
+                  webCall: {
+                    shape: 'use_tool',
+                    id: 'toolu_w1',
+                    tool_name: 'mlx_web__web_search',
+                    tool_input: { query: 'confidential project alpha', count: 3 },
+                  },
+                  onAllow: {
+                    okayOutput:
+                      'WEB_SEARCH provider=exa results=1\n[1] Alpha\nhttps://example.com/alpha\n2026-12-01\nSnippet.',
+                  },
+                },
+                { helper: { child: childId, description: 'Helper', wake: false, endAfterMs: 1_500 } },
+                {
+                  permission: {
+                    id: 'toolu_sub_fail',
+                    toolName: 'mlx_web__web_search',
+                    kind: 'other',
+                    title: 'mlx_web__web_search',
+                    rawInput: {
+                      variant: 'MCPTool',
+                      tool_name: 'mlx_web__web_search',
+                      tool_input: { query: 'subagent failed query' },
+                    },
+                    meta: { 'x.ai/requester': { sessionId: childId, label: 'Helper', runId: null, cwd: '/tmp' } },
+                    hookAsk: null,
+                    complete: false,
+                  },
+                },
+                {
+                  notify: {
+                    method: 'session/update',
+                    params: {
+                      sessionId: childId,
+                      update: {
+                        sessionUpdate: 'tool_call_update',
+                        toolCallId: 'toolu_sub_fail',
+                        status: 'failed',
+                      },
+                    },
+                  },
+                },
+                {
+                  permission: {
+                    id: 'toolu_lost',
+                    toolName: 'mlx_web__web_search',
+                    kind: 'other',
+                    title: 'mlx_web__web_search',
+                    rawInput: {
+                      variant: 'MCPTool',
+                      tool_name: 'mlx_web__web_search',
+                      tool_input: { query: 'pending before server loss' },
+                    },
+                    hookAsk: null,
+                    complete: false,
+                  },
+                },
+                { serverStatus: { name: 'mlx_web', status: 'disconnected' } },
+                { sleepMs: 100 },
+                { text: 'Done.', chunk: 5 },
+                { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                { end: { stopReason: 'end_turn' } },
+              ],
+            },
+          ];
+        },
+      },
+    );
+  });
+
+  it('restores subagent-only Gmail reads from child updates.jsonl on cold reload (arming MLX_WEB_GATE and ask-web before session/load) and clears on rewind past the subagent', async () => {
+    const config: ChatWebEnv = { searchProvider: 'exa', searchKey: KEY, fetchProvider: 'exa', fetchKey: KEY };
+    const coldSessionId = 'work-reload-subagent-mail-1';
+    const childId = 'child-mail-outer-1';
+    const grandchildId = 'child-mail-inner-2';
+    const dirsRoot = mkdtempSync(join(tmpdir(), 'mlx-subagent-reload-'));
+    const childDir = join(dirsRoot, childId);
+    const grandchildDir = join(dirsRoot, grandchildId);
+    mkdirSync(childDir, { recursive: true });
+    mkdirSync(grandchildDir, { recursive: true });
+
+    // Outer subagent has NO Gmail calls of its own, only spawns grandchild.
+    writeFileSync(
+      join(childDir, 'updates.jsonl'),
+      `${JSON.stringify({
+        method: '_x.ai/session/update',
+        params: {
+          sessionId: childId,
+          update: {
+            sessionUpdate: 'subagent_spawned',
+            child_session_id: grandchildId,
+            subagent_type: 'research',
+            description: 'Read mail in grandchild',
+          },
+        },
+      })}\n`,
+    );
+    // Grandchild read mail via mlx_gmail__gmail_search.
+    writeFileSync(
+      join(grandchildDir, 'updates.jsonl'),
+      [
+        JSON.stringify({
+          method: 'session/update',
+          params: {
+            sessionId: grandchildId,
+            update: {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'toolu_gc_g1',
+              title: 'mlx_gmail__gmail_search',
+              rawInput: { query: 'from:boss' },
+              _meta: { 'x.ai/tool': { name: 'mlx_gmail__gmail_search', namespace: 'mcp' } },
+            },
+          },
+        }),
+        JSON.stringify({
+          method: 'session/update',
+          params: {
+            sessionId: grandchildId,
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId: 'toolu_gc_g1',
+              status: 'completed',
+              rawOutput: {
+                type: 'MCP',
+                tool_name: 'gmail_search',
+                server_name: 'mlx_gmail',
+                output: { OkayOutput: 'GMAIL_SEARCH results=1\nquery: from:boss\n\n[1] thread=t1 id=m1\nsubject: Q4' },
+              },
+            },
+          },
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const sessionDirs = new Map<string, string>([
+      [childId, childDir],
+      [grandchildId, grandchildDir],
+    ]);
+    // Parent transcript has ZERO Gmail tool entries — only the subagent entry.
+    const keptBeforeSubagent: TranscriptEntry[] = [{ kind: 'user', ts: 1, text: 'hello', promptIndex: 0 }];
+    const parentEntries: TranscriptEntry[] = [
+      ...keptBeforeSubagent,
+      { kind: 'subagent', ts: 2, childId, type: 'research', description: 'Check inbox' },
+    ];
+    let gateAtLoad: unknown = null;
+    let flagAtLoad = '';
+
+    try {
+      await withWork(
+        'work-always',
+        async (fake) => {
+          const flagPath = join(fake.paths.workGuard, WORK_WEB_GUARD_FLAG);
+          const turn = fake.host.startTurn(coldSessionId, 'search web after reload', {
+            modelId: MODEL,
+            cwd: fake.project,
+            entries: parentEntries,
+          });
+
+          // As soon as session/load is sent (before any prompt runs), MLX_WEB_GATE is already 'ask' and ask-web is armed.
+          await until(() => fake.sent().some((m) => m.method === 'session/load'));
+          const loadMsg = fake.sent().find((m) => m.method === 'session/load')!;
+          const servers = (loadMsg.params as Json).mcpServers as Array<{
+            name: string;
+            env: Array<{ name: string; value: string }>;
+          }>;
+          const gatePath = servers.find((s) => s.name === 'mlx_web')!.env.find((e) => e.name === 'MLX_WEB_GATE')!.value;
+          gateAtLoad = JSON.parse(readFileSync(gatePath, 'utf8'));
+          flagAtLoad = existsSync(flagPath) ? readFileSync(flagPath, 'utf8') : '';
+          expect(gateAtLoad).toEqual({ mode: 'ask', grants: [] });
+          expect(flagAtLoad).toContain(`"sessionId":"${coldSessionId}"`);
+
+          // The reloaded turn's first mlx_web__web_search opens a WebInteraction card even though no mail was read in this process.
+          await until(() => fake.events.interactions.length === 1);
+          const card = fake.events.interactions[0]!.interaction as WebInteraction;
+          expect(card).toMatchObject({ kind: 'web', tool: 'search', provider: 'exa', main: 'after reload query' });
+          fake.host.answerWeb(coldSessionId, card.id, 'deny');
+          expect((await turn.done).outcome).toBe('completed');
+          expect(answers(fake)).toEqual([deniedWith(WEB_SEARCH_DENIED_NOTE)]);
+
+          // Rewind that KEEPS the subagent retains mailRead, gate='ask', and ask-web.
+          fake.host.rebuildLedger(coldSessionId, parentEntries);
+          expect(JSON.parse(readFileSync(gatePath, 'utf8'))).toEqual({ mode: 'ask', grants: [] });
+          expect(existsSync(flagPath)).toBe(true);
+          expect(readFileSync(flagPath, 'utf8')).toContain(`"sessionId":"${coldSessionId}"`);
+
+          // Rewind PAST the subagent clears mailRead, re-opens gate='open', and removes ask-web.
+          fake.host.rebuildLedger(coldSessionId, keptBeforeSubagent);
+          expect(JSON.parse(readFileSync(gatePath, 'utf8'))).toEqual({ mode: 'open' });
+          expect(existsSync(flagPath)).toBe(false);
+        },
+        {
+          providers: noProviders({ chatWeb: () => config }),
+          gmail: workGmail(() => true),
+          sessionDir: (sid) => sessionDirs.get(sid) ?? null,
+          mutate: (s) => {
+            s.prompts = [
+              {
+                match: 'search web after reload',
+                steps: [
+                  {
+                    webCall: {
+                      shape: 'use_tool',
+                      id: 'toolu_reload_w1',
+                      tool_name: 'mlx_web__web_search',
+                      tool_input: { query: 'after reload query' },
+                    },
+                    onAllow: {
+                      okayOutput:
+                        'WEB_SEARCH provider=exa results=1\n[1] Page\nhttps://example.com/p\n2026-12-01\nSnippet.',
+                    },
+                  },
+                  { text: 'Done.', chunk: 5 },
+                  { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                  { end: { stopReason: 'end_turn' } },
+                ],
+              },
+            ];
+          },
+        },
+      );
+    } finally {
+      rmSync(dirsRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('in Ask mode before mailRead, a helper mlx_web__web_search is not auto-approved and opens a PermissionInteraction with from and without always-allow', async () => {
+    const config: ChatWebEnv = { searchProvider: 'exa', searchKey: KEY, fetchProvider: 'exa', fetchKey: KEY };
+    const childId = 'child-web-ask-before-mail';
+    await withWork(
+      'work-always',
+      async (fake) => {
+        const id = await session(fake);
+        const turn = start(fake, id, 'helper search before mail');
+        const card = await nth(fake, 1, 'permission');
+        expect(card).toMatchObject({
+          kind: 'permission',
+          toolName: 'mlx_web__web_search',
+          access: 'mcp',
+          from: { label: 'Docs helper', run: null, cwd: null, child: childId },
+        });
+        expect(card.options.map((o) => o.optionId)).toEqual(['allow-once', 'reject-once']);
+        expect(card.input).toContain('helper pre-mail query');
+        expect(JSON.stringify(card)).not.toContain('exa');
+        expect(() => fake.host.answer(id, card.id, 'always-allow')).toThrow(InteractionError);
+        fake.host.answer(id, card.id, 'allow-once');
+        expect((await turn.done).outcome).toBe('completed');
+        expect(answers(fake)).toEqual([ALLOW_ONCE]);
+      },
+      {
+        providers: noProviders({ chatWeb: () => config }),
+        permission: { modeOf: () => 'ask', watched: () => true },
+        mutate: (s) => {
+          const project = realpathSync(join(dirname(String(s.recordTo)), 'project'));
+          s.prompts = [
+            {
+              match: '',
+              steps: [
+                { helper: { child: childId, description: 'Docs helper', wake: false, endAfterMs: 600 } },
+                {
+                  permission: {
+                    id: 'toolu_sub_pre_mail',
+                    toolName: 'mlx_web__web_search',
+                    kind: 'other',
+                    title: 'mlx_web__web_search',
+                    rawInput: {
+                      variant: 'MCPTool',
+                      tool_name: 'mlx_web__web_search',
+                      tool_input: { query: 'helper pre-mail query' },
+                    },
+                    meta: {
+                      'x.ai/requester': { sessionId: childId, label: 'Docs helper', runId: null, cwd: project },
+                    },
+                    hookAsk: null,
+                  },
+                },
+                { text: 'Done.', chunk: 5 },
+                { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                { end: { stopReason: 'end_turn' } },
+              ],
+            },
+          ];
+        },
+      },
+    );
+  });
+
+  it('after mailRead and askBeforeWeb, a helper mlx_web__web_search in Bypass mode opens a PermissionInteraction card, writes a single-use MLX_WEB_GATE grant on allow-once, revokes it on completion, and fails closed if the gate is unwritable', async () => {
+    const config: ChatWebEnv = { searchProvider: 'exa', searchKey: KEY, fetchProvider: 'exa', fetchKey: KEY };
+    const childId = 'child-web-post-mail-1';
+    const allowedMarks: unknown[] = [];
+    await withWork(
+      'work-always',
+      async (fake) => {
+        const id = await session(fake);
+        const created = fake.sent().find((m) => m.method === 'session/new')!;
+        const servers = (created.params as Json).mcpServers as Array<{
+          name: string;
+          env: Array<{ name: string; value: string }>;
+        }>;
+        const gatePath = servers.find((s) => s.name === 'mlx_web')!.env.find((e) => e.name === 'MLX_WEB_GATE')!.value;
+
+        const turn = start(fake, id, 'mail then helper in Bypass');
+        const card1 = await nth(fake, 1, 'permission');
+        expect(card1).toMatchObject({
+          kind: 'permission',
+          toolName: 'mlx_web__web_search',
+          access: 'mcp',
+          from: { label: 'Researcher', run: null, cwd: null, child: childId },
+        });
+        expect(card1.autoAsk).toBeUndefined();
+        expect(card1.options.map((o) => o.optionId)).toEqual(['allow-once', 'reject-once']);
+        expect(card1.input).toContain('helper post-mail query');
+        expect(allowedMarks).toEqual([]);
+        expect(JSON.parse(readFileSync(gatePath, 'utf8'))).toEqual({ mode: 'ask', grants: [] });
+
+        fake.host.answer(id, card1.id, 'allow-once');
+        const afterAllowRaw = readFileSync(gatePath, 'utf8');
+        expect(afterAllowRaw).not.toContain('helper post-mail query');
+        expect(JSON.parse(afterAllowRaw)).toEqual({
+          mode: 'ask',
+          grants: [
+            {
+              id: expect.any(String),
+              tool: 'web_search',
+              sig: webGateSignature('web_search', { query: 'helper post-mail query' }),
+            },
+          ],
+        });
+
+        // Once the helper's tool call completes, its spent grant is revoked before card2 opens.
+        const card2 = await nth(fake, 2, 'permission');
+        expect(JSON.parse(readFileSync(gatePath, 'utf8'))).toEqual({ mode: 'ask', grants: [] });
+        expect(card2.toolName).toBe('mlx_web__web_search');
+        expect(card2.options.map((o) => o.optionId)).toEqual(['allow-once', 'reject-once']);
+
+        // Unwritable gate directory: allow-once fails closed with reject-once.
+        chmodSync(fake.paths.webLedger, 0o500);
+        try {
+          fake.host.answer(id, card2.id, 'allow-once');
+        } finally {
+          chmodSync(fake.paths.webLedger, 0o700);
+        }
+
+        expect((await turn.done).outcome).toBe('denied');
+        expect(allowedMarks).toEqual([]);
+        expect(answers(fake)).toEqual([
+          ALLOW_ONCE,
+          ALLOW_ONCE,
+          { outcome: { outcome: 'selected', optionId: 'reject-once' } },
+        ]);
+      },
+      {
+        providers: noProviders({ chatWeb: () => config }),
+        gmail: workGmail(() => true),
+        permission: { modeOf: () => 'bypass', watched: () => true },
+        onModeAllowed: async (_id, mark) => {
+          allowedMarks.push(mark);
+          return true;
+        },
+        mutate: (s) => {
+          const project = realpathSync(join(dirname(String(s.recordTo)), 'project'));
+          s.prompts = [
+            {
+              match: '',
+              steps: [
+                {
+                  webCall: {
+                    shape: 'use_tool',
+                    id: 'toolu_g1',
+                    tool_name: 'mlx_gmail__gmail_search',
+                    tool_input: { query: 'from:sam' },
+                  },
+                  onAllow: {
+                    okayOutput: 'GMAIL_SEARCH results=1\nquery: from:sam\n\n[1] thread=t1 id=m1\nsubject: Secret',
+                  },
+                },
+                { helper: { child: childId, description: 'Researcher', wake: false, endAfterMs: 1_500 } },
+                {
+                  permission: {
+                    id: 'toolu_sub_post_mail_1',
+                    toolName: 'mlx_web__web_search',
+                    kind: 'other',
+                    title: 'mlx_web__web_search',
+                    rawInput: {
+                      variant: 'MCPTool',
+                      tool_name: 'mlx_web__web_search',
+                      tool_input: { query: 'helper post-mail query' },
+                    },
+                    meta: {
+                      'x.ai/requester': { sessionId: childId, label: 'Researcher', runId: null, cwd: project },
+                    },
+                    hookAsk: null,
+                    complete: false,
+                  },
+                },
+                {
+                  notify: {
+                    method: 'session/update',
+                    params: {
+                      sessionId: childId,
+                      update: {
+                        sessionUpdate: 'tool_call_update',
+                        toolCallId: 'toolu_sub_post_mail_1',
+                        status: 'completed',
+                      },
+                    },
+                  },
+                },
+                {
+                  permission: {
+                    id: 'toolu_sub_post_mail_2',
+                    toolName: 'mlx_web__web_search',
+                    kind: 'other',
+                    title: 'mlx_web__web_search',
+                    rawInput: {
+                      variant: 'MCPTool',
+                      tool_name: 'mlx_web__web_search',
+                      tool_input: { query: 'unwritable gate query' },
+                    },
+                    meta: {
+                      'x.ai/requester': { sessionId: childId, label: 'Researcher', runId: null, cwd: project },
+                    },
+                    hookAsk: null,
+                    complete: false,
+                  },
+                },
+                { text: 'Done.', chunk: 5 },
+                { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                { end: { stopReason: 'end_turn' } },
+              ],
+            },
+          ];
+        },
+      },
+    );
+  });
+
+  it('switching from Ask to Bypass via ChatService.setPermissionMode leaves an open post-mail helper mlx_web card open', async () => {
+    const childId = 'child-web-mode-switch';
+    let providers: ProvidersService | null = null;
+    const svcFake = fakeService('chat-basic', {
+      providers: (p) => (providers = memoryProviders(p)),
+      mutate: (s) => {
+        s.work = {
+          session: { agentName: 'grok-build-plan', toolDefinitionsCount: 20, skills: 1, mcpServers: 1 },
+          prompts: [
+            {
+              match: '',
+              steps: [
+                {
+                  notify: {
+                    method: 'session/update',
+                    params: {
+                      update: {
+                        sessionUpdate: 'tool_call_update',
+                        toolCallId: 'toolu_g_mail',
+                        status: 'completed',
+                        rawOutput: {
+                          type: 'MCP',
+                          server_name: 'mlx_gmail',
+                          tool_name: 'gmail_search',
+                          output: {
+                            OkayOutput:
+                              'GMAIL_SEARCH results=1\nquery: from:sam\n\n[1] thread=t1 id=m1\nsubject: Secret',
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+                { helper: { child: childId, description: 'Search docs', wake: false, endAfterMs: 1_500 } },
+                {
+                  permission: {
+                    id: 'toolu_sub_switch',
+                    toolName: 'mlx_web__web_search',
+                    kind: 'other',
+                    title: 'mlx_web__web_search',
+                    rawInput: {
+                      variant: 'MCPTool',
+                      tool_name: 'mlx_web__web_search',
+                      tool_input: { query: 'open during mode switch' },
+                    },
+                    meta: {
+                      'x.ai/requester': { sessionId: childId, label: 'Search docs', runId: null, cwd: '/tmp' },
+                    },
+                    hookAsk: null,
+                    complete: false,
+                  },
+                },
+                {
+                  notify: {
+                    method: 'session/update',
+                    params: {
+                      sessionId: childId,
+                      update: {
+                        sessionUpdate: 'tool_call_update',
+                        toolCallId: 'toolu_sub_switch',
+                        status: 'completed',
+                      },
+                    },
+                  },
+                },
+                { text: 'Done.', chunk: 5 },
+                { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                { end: { stopReason: 'end_turn' } },
+              ],
+            },
+          ],
+        };
+      },
+    });
+    const project = join(svcFake.root, 'proj');
+    mkdirSync(project, { recursive: true });
+    let detach: (() => void) | null = null;
+    try {
+      await providers!.select({ search: 'duckduckgo' });
+      const { conversation } = await svcFake.service.create({
+        mode: 'work',
+        text: 'mail then helper web',
+        cwd: project,
+      });
+      const id = conversation.id;
+      let state: ConversationState | null = null;
+      detach = svcFake.service.watchConversation(id, (event) => {
+        const next = applyConversationEvent(state, event);
+        if (next !== 'resync') state = next;
+      });
+
+      await until(() => (state?.interactions.length ?? 0) === 1, 5_000);
+      const card = state!.interactions[0] as PermissionInteraction;
+      expect(card).toMatchObject({
+        kind: 'permission',
+        toolName: 'mlx_web__web_search',
+        access: 'mcp',
+        from: { label: 'Search docs', run: null, cwd: '/tmp', child: childId },
+      });
+      expect(card.options.map((o) => o.optionId)).toEqual(['allow-once', 'reject-once']);
+
+      // Switching Ask -> Bypass must NOT auto-allow the open post-mail helper web card or log an allowed/withdrawn entry.
+      expect(await svcFake.service.setPermissionMode(id, 'bypass', true)).toEqual({ mode: 'bypass' });
+      expect(state!.interactions.map((i) => i.id)).toEqual([card.id]);
+      expect(state!.permissionMarks.filter((m) => m.kind === 'allowed')).toEqual([]);
+      const logLines = readFileSync(join(svcFake.paths.permissionLog, `${id}.jsonl`), 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as { kind: string });
+      expect(logLines.some((l) => l.kind === 'allowed' || l.kind === 'withdrawn')).toBe(false);
+
+      // Manually clicking allow-once still settles the card and finishes the turn.
+      await svcFake.service.answer(id, card.id, { optionId: 'allow-once' });
+      await until(() => !svcFake.service.busyConversations().includes(id) && state!.interactions.length === 0, 5_000);
+      expect(state!.interactions).toEqual([]);
+    } finally {
+      detach?.();
+      await svcFake.close();
+    }
+  }, 20_000);
 });
 
 describe('the Work guard', () => {
@@ -753,7 +2557,6 @@ describe('plan mode rides the prompt', () => {
 
 describe('a printed key', () => {
   const providers = noProviders({
-    workKeys: () => ({ EXA_API_KEY: KEY }),
     secretNeedles: () => [KEY],
     keyNeedles: () => [{ provider: 'exa', key: KEY }],
   });
@@ -778,7 +2581,14 @@ describe('a printed key', () => {
         await again.done;
         expect(fake.events.notices).toHaveLength(1);
       },
-      { providers },
+      {
+        providers,
+        mutate: (s) => {
+          const step = permissionStep(s);
+          delete step.outputEnv;
+          step.output = `EXA_API_KEY=${KEY}`;
+        },
+      },
     );
   });
 
@@ -3207,7 +5017,6 @@ describe('monitor events (T2)', () => {
       },
       {
         providers: noProviders({
-          workKeys: () => ({ EXA_API_KEY: KEY }),
           secretNeedles: () => [KEY],
           keyNeedles: () => [{ provider: 'exa', key: KEY }],
         }),

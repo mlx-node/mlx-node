@@ -291,16 +291,13 @@ describe('dashboard npm pack ships the SPA', () => {
 
     expect(packed).toContain('web/index.html');
     expect(packed.some((p) => p.startsWith('web/assets/') && p.length > 'web/assets/'.length)).toBe(true);
-    // The Chat skills bundle and the web tool server the Chat agent starts.
+    // The app skills bundles and the web tool server the Chat and Work agents start.
     expect(packed).toContain('skills/manifest.json');
     expect(packed).toContain('skills/own/chat-web/skills/web-tools/SKILL.md');
-    expect(packed).toContain('skills/own/deepseek/skills/deepseek-search/SKILL.md');
     expect(packed).toContain('skills/own/portato/skills/portato-help/SKILL.md');
     expect(packed.some((p) => p.startsWith('skills/own/portato/skills/portato-help/references/'))).toBe(true);
-    for (const vendor of ['exa', 'brave', 'firecrawl']) {
-      expect(packed).toContain(`skills/vendor/${vendor}/LICENSE`);
-      expect(packed).toContain(`skills/vendor/${vendor}/PROVENANCE.md`);
-    }
+    expect(packed).not.toContain('skills/own/deepseek/skills/deepseek-search/SKILL.md');
+    expect(packed.some((p) => p.startsWith('skills/vendor/'))).toBe(false);
     expect(packed).toContain('dist/chat/web/server.js');
     expect(packed).toContain('dist/chat/web/adapters/firecrawl.js');
   });

@@ -23,7 +23,6 @@ export function permissionChip(place: 'composer' | 'header'): ReactNode {
       mode={work.permissionMode}
       block={{ chip: null, auto: null, bypass: null }}
       facts={{ folder: work.folder, userHooks: false, draft: false, openAllowOnce: 0, temp: null, start: 'ask' }}
-      providers={null}
       pending={false}
       onSet={async () => false}
     />

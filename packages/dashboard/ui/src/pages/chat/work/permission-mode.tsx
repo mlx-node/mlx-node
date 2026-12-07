@@ -20,9 +20,7 @@ import { DashboardApiError, getJson, mutate } from '../../../lib/api';
 import { CHAT, fill } from '../../../lib/chat-strings';
 import type { ChatHostState, ConversationInfo, CwdProblem, PermissionMode } from '../../../lib/chat-types';
 import { folderName, modeRank, placeWords } from '../../../lib/permission-text';
-import type { ProviderId, ProvidersResponse } from '../../../lib/providers-types';
 import { toast } from '../../../lib/toast';
-import { providerName } from '../../../lib/web-tools';
 import { conversationPath } from '../conversation-actions';
 import { folderTooLong } from '../drafts';
 import { NeverChipRow, NeverRules, type NeverRulesControl } from './never';
@@ -43,8 +41,6 @@ export const ICONS: Record<PermissionMode, ReactElement> = {
 /** What the confirm text says about this conversation. */
 export interface PermissionFacts {
   folder: string | null;
-  /** Providers whose key is in the Work environment. */
-  keys: readonly ProviderId[];
   /** A tool hook of the user was found; null on the New screen, where the confirm reads it when it opens. */
   userHooks: boolean | null;
   /** The New screen: the mode is for the conversation its first message makes. */
@@ -111,47 +107,6 @@ export function folderReason(
 ): string | undefined {
   if (!isNew) return problem === undefined ? undefined : CHAT.cwdProblems[problem];
   return folder !== null && folderTooLong(folder) ? CHAT.folderTooLong : undefined;
-}
-
-/** Providers whose key the Work agent gets: the selected search provider, and Firecrawl when its Work skills are ready. */
-export function workKeyProviders(
-  host: ChatHostState['providers'] | null,
-  list: ProvidersResponse | null,
-): ProviderId[] {
-  const out: ProviderId[] = [];
-  const search = list !== null ? list.search : (host?.search ?? null);
-  if (search !== null && search !== 'duckduckgo') out.push(search);
-  if (list?.providers.find((provider) => provider.id === 'firecrawl')?.work.ready === true) out.push('firecrawl');
-  return out;
-}
-
-/** The key sentence of a confirm, or null with no key in the Work environment. */
-export function keySentence(keys: readonly ProviderId[], target: Raised): string | null {
-  const words = CHAT.permission[target];
-  if (keys.length === 0) return null;
-  if (keys.length === 1) return fill(words.key, { provider: providerName(keys[0]!) });
-  return fill(words.keys, { first: providerName(keys[0]!), second: providerName(keys[1]!) });
-}
-
-/** The keys in the Work environment, read again when the confirm text opens. */
-export function useWorkKeys(open: boolean, host: ChatHostState['providers'] | null): ProviderId[] {
-  const [list, setList] = useState<ProvidersResponse | null>(null);
-  useEffect(() => {
-    if (!open) return;
-    let active = true;
-    getJson<ProvidersResponse>('/providers').then(
-      (body) => {
-        if (active) setList(body);
-      },
-      () => {
-        if (active) setList(null);
-      },
-    );
-    return () => {
-      active = false;
-    };
-  }, [open]);
-  return workKeyProviders(host, list);
 }
 
 /** The note of a mode in the menu and the tooltip: Auto names the temp folder it covers. */
@@ -271,8 +226,7 @@ export function usePermissionMode(
  */
 function ConfirmView(props: {
   target: Raised;
-  facts: Omit<PermissionFacts, 'keys'>;
-  providers: ChatHostState['providers'] | null;
+  facts: PermissionFacts;
   pending: boolean;
   heading: boolean;
   textRef: RefObject<HTMLDivElement | null>;
@@ -284,8 +238,6 @@ function ConfirmView(props: {
   const folder = facts.folder === null ? p.theFolder : folderName(facts.folder);
   const temp = target === 'auto' ? facts.temp : null;
   const place = placeWords(facts.folder, temp);
-  const keys = useWorkKeys(true, props.providers);
-  const key = keySentence(keys, target);
   const read = useWorkHooks(facts.draft, facts.folder);
   const userHooks = facts.draft ? read : facts.userHooks;
   const hooks = userHooks === true ? p[target].hooks : null;
@@ -294,7 +246,7 @@ function ConfirmView(props: {
   const shownAt = useRef<number | null>(null);
   useLayoutEffect(() => {
     shownAt.current = known ? performance.now() : null;
-  }, [folder, temp, key, hooks, open, known]);
+  }, [folder, temp, hooks, open, known]);
   const press = (event: MouseEvent<HTMLButtonElement>): void => {
     if (event.nativeEvent.isTrusted !== true) return;
     if (shownAt.current === null || event.timeStamp - shownAt.current < CARD_ARM_MS) return;
@@ -324,7 +276,6 @@ function ConfirmView(props: {
         {`${a.line4Start} `}
         <code className={styles.code}>{a.line4Code}</code>
         {` ${a.line4End}`}
-        {key !== null ? ` ${key}` : null}
       </p>,
     );
     line('hooks', hooks);
@@ -333,7 +284,7 @@ function ConfirmView(props: {
     const b = p.bypass;
     line('1', fill(b.line1, { folder }));
     line('2', b.line2);
-    line('3', key !== null ? `${b.line3} ${key}` : b.line3);
+    line('3', b.line3);
     line('hooks', hooks);
     line('4', b.line4);
     line('ends', ends);
@@ -369,8 +320,7 @@ export interface PermissionModeChipProps {
   /** The mode the stream says. */
   mode: PermissionMode;
   block: PermissionBlock;
-  facts: Omit<PermissionFacts, 'keys'>;
-  providers: ChatHostState['providers'] | null;
+  facts: PermissionFacts;
   /** A move up is in flight. */
   pending: boolean;
   onSet: (target: PermissionMode, up: boolean, temp?: string | null) => Promise<boolean>;
@@ -537,7 +487,6 @@ export function PermissionModeChip(props: PermissionModeChipProps): ReactElement
             key={shown.target}
             target={shown.target}
             facts={props.facts}
-            providers={props.providers}
             pending={props.pending}
             heading
             textRef={textRef}
@@ -567,8 +516,7 @@ export interface PermissionModeDialogProps {
   /** The mode the stream says. */
   mode: PermissionMode;
   onClose: () => void;
-  facts: Omit<PermissionFacts, 'keys'>;
-  providers: ChatHostState['providers'] | null;
+  facts: PermissionFacts;
   pending: boolean;
   onSet: (target: PermissionMode, up: boolean, temp?: string | null) => Promise<boolean>;
 }
@@ -603,7 +551,6 @@ export function PermissionModeDialog(props: PermissionModeDialogProps): ReactEle
           key={target}
           target={target}
           facts={props.facts}
-          providers={props.providers}
           pending={props.pending}
           heading={false}
           textRef={textRef}

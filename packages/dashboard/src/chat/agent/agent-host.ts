@@ -7,7 +7,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { unlinkSync } from 'node:fs';
+import { existsSync, unlinkSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import { homedir, userInfo } from 'node:os';
 import { basename, join } from 'node:path';
@@ -18,6 +18,7 @@ import { readRunState, type RunState } from '../../agent-sessions/run-state.js';
 import {
   findRun,
   NOTICE_TEXT_CHARS,
+  parseUpdates,
   promptModels,
   runsNamed,
   truncateField,
@@ -94,6 +95,7 @@ import {
   removeStaleLedgers,
   writeFileAtomic,
   writeWorkGuard,
+  writeWorkWebGuardFlag,
   type ChatPaths,
 } from '../paths.js';
 import type { ProviderSource } from '../providers/source.js';
@@ -137,12 +139,14 @@ import {
   type TurnOutcome,
   type TurnState,
 } from '../types.js';
+import type { WebGateGrant, WebGateTool } from '../web/gate-file.js';
 import { parseWebResultText, type WebResult } from '../web/result-text.js';
+import { webGateSignature } from '../web/tools.js';
 import { editLanding, type WorkFolderCheck } from '../work-folder.js';
 import { aboutSession, machineFacts, modelSwitchNote, type MachineFacts, type ModelFacts } from './about.js';
 import { ActivityTracker, type ScheduleDeleting, wakeDueOf, type WakeDue } from './activity-tracker.js';
-import { AddressLedger, writeLedgerFile } from './address-ledger.js';
-import { type AgentEntriesEvent, AgentWatches, readAgentUpdates } from './agent-watch.js';
+import { AddressLedger, saveGateFile, writeLedgerFile } from './address-ledger.js';
+import { type AgentEntriesEvent, AgentWatches, readAgentUpdates, readAgentUpdatesSync } from './agent-watch.js';
 import { foldName } from './auto-scan.js';
 import {
   autoFacts,
@@ -184,6 +188,7 @@ import {
 import { appReadPdfPaths, installPdfTool, READ_PDF_WORKFLOW } from './pdf-tool.js';
 import {
   decideChatPermission,
+  decideWorkWebPermission,
   entriesReadMail,
   mailReadCall,
   noteAnswer,
@@ -199,10 +204,13 @@ import {
   shellCommand,
   showableWhole,
   shownCut,
+  targetsWebTool,
+  webCall,
   webDeniedNote,
   webInteraction,
   type WebAsk,
   turnOutcome,
+  updateReadsMail,
   workGmailAnswer,
   workInteraction,
   type PdfFacts,
@@ -229,6 +237,8 @@ import {
   REJECT_ONCE_OPTION_ID,
   WEB_SERVER_NAME,
   WEB_TOOL_KEYS,
+  webFetchReady,
+  webSearchReady,
   workGuardHookName,
   workGuardManifest,
   workGuardName,
@@ -630,7 +640,7 @@ export interface AgentHostListener {
   onMcpDone?(sessionId: string, server: string): void;
   /** These sessions are no longer loaded in a running process. */
   onCold?(sessionIds: string[]): void;
-  /** A parsed `mlx_web` result of a Chat turn. */
+  /** A parsed `mlx_web` result of a turn. */
   onWebResult?(sessionId: string, result: WebResult): void;
   /** Work: a provider key appeared in tool output. */
   onNotice?(sessionId: string, notice: ConversationNotice): void;
@@ -653,7 +663,7 @@ export interface AgentHostListener {
   onModeWithdrawn?(sessionId: string, mark: AllowedMark): void;
   /** Work: a never-allow rule denied a call with no card; `noted`: the agent got the rule's note and goes on. */
   onRuleDenied?(sessionId: string, denied: RuleDeny): void;
-  /** Chat: the user did not allow a web call of a conversation that read mail; the agent got `note` and goes on. */
+  /** The user did not allow a web call of a conversation that read mail; the agent got `note` and goes on. */
   onWebDenied?(sessionId: string, note: string): void;
 }
 
@@ -668,7 +678,7 @@ export interface AgentHostOptions {
   chatSkills?: ChatPromptSkills;
   /** The machine facts of the About block; read from `node:os` once when absent. */
   machine?: MachineFacts;
-  /** How the agent starts `mlx_web`; Work uses it only for the keyless direct provider. */
+  /** How the agent starts `mlx_web` for Chat and Work sessions. */
   webServer?: { command: string; script: string };
   /** Gmail: whether a session of this mode gets `mlx_gmail`, its token file, and a fresh token before a start. */
   gmail?: GmailSource;
@@ -742,6 +752,8 @@ interface WakeRecord {
   turnId: string;
   startedAt: number;
   phase: 'running' | 'cancelling';
+  /** Set when cancelled/stopped/interrupted so a late steer ack cannot add URLs to the ledger. */
+  cancelled?: true;
   /** The run whose wake the host took this one for; null for any other wake. */
   runId: string | null;
 }
@@ -818,6 +830,17 @@ const QUESTION_CANCELLED = { outcome: 'cancelled' };
 export const ASKS_PER_TURN_MAX = 3;
 /** Opened link requests a session keeps waiting for their server's "done". */
 const LINKS_OPENED_MAX = 32;
+/** Work: single-use `mlx_web` consent grants kept in a session's gate file (`MLX_WEB_GATE`). */
+const GATE_GRANTS_MAX = 64;
+/** Work: bounds on subagent transcript scanning when restoring mail-read state on reload or rewind. */
+const SUBAGENT_MAIL_SCAN_MAX = 64;
+const SUBAGENT_MAIL_SCAN_DEPTH = 4;
+
+/** Work: a single-use `MLX_WEB_GATE` grant tracked in memory alongside the tool call and owner that created it. */
+interface TrackedGateGrant extends WebGateGrant {
+  callId: string;
+  owner: Owner;
+}
 
 interface TurnRecord {
   turnId: string;
@@ -827,6 +850,8 @@ interface TurnRecord {
   /** The model select call in flight. */
   select: AbortController | null;
   recorded: TurnEndCause | null;
+  /** Set when cancelled/stopped/interrupted so a late steer ack cannot add URLs to the ledger. */
+  cancelled?: true;
   /** The agent's `model_auto_switched` during this turn. */
   model: ModelSwitch | null;
   /** Calls allowed in this turn since the user's last allow; Auto counts a call at its decision. */
@@ -891,10 +916,16 @@ interface HostSession {
   /** A turn waits on the load in flight: a soft `session/load` sent after that gets the hard deadline as it goes. */
   loadHard: boolean;
   ledger: AddressLedger;
+  /** Bumped on `rebuildLedger` so a late steer ack from before a rewind cannot pollute the rewound ledger. */
+  ledgerEpoch: number;
   /** Where the host keeps the session's address ledger for its `mlx_web` server. */
   ledgerFile: string | null;
   /** The last write of `ledgerFile` failed: the file may miss members, so the next permission request writes it. */
   ledgerDirty: boolean;
+  /** Work: per-session fail-closed consent gate file read by `mlx_web` (`MLX_WEB_GATE`). */
+  gateFile: string | null;
+  /** Work: single-use grants written to `gateFile` while Gmail web consent is active. */
+  gateGrants: TrackedGateGrant[];
   /** The `mlx_web` keys this session's server was started with: a key failure it reports is about these keys. */
   web: ChatWebEnv;
   /** The session was started or loaded with `mlx_gmail`: its calls are allowed with no card. */
@@ -1106,6 +1137,11 @@ export class AgentHost {
   private readonly questionRequests = new WeakMap<Interaction, QuestionRequest>();
   /** Chat: the call each open web card is about. */
   private readonly webAsks = new WeakMap<Interaction, WebAsk>();
+  /** Work: the `mlx_web` call behind an open helper permission card (null when its input is not a valid object). */
+  private readonly helperWebCalls = new WeakMap<
+    PermissionInteraction,
+    { tool: WebGateTool; input: Record<string, unknown> } | null
+  >();
   /** Work: the words a never-allow answer to an open command card would keep, as the command holds them. */
   private readonly neverOffers = new WeakMap<Interaction, NeverOffer>();
   /** Work: never-allow rule hits of each typed turn, wake turn or run so far. */
@@ -1321,7 +1357,7 @@ export class AgentHost {
     return this.sessions.get(sessionId)?.modelId ?? null;
   }
 
-  /** The Chat address ledger of a session the host knows. */
+  /** The address ledger of a session the host knows. */
   ledger(sessionId: string): AddressLedger | null {
     return this.sessions.get(sessionId)?.ledger ?? null;
   }
@@ -1671,7 +1707,8 @@ export class AgentHost {
   /**
    * Work: Send now. The text goes to the running answer through `_x.ai/interject` (soft), and the agent reads it at
    * its next step. Only while a prompt of the session is open ({@link steerable}): sent with none, the agent would run
-   * it as a turn the host did not start. A Stop before the model read it drops it in the agent.
+   * it as a turn the host did not start. A Stop before the model read it drops it in the agent. Accepted steers add
+   * their URLs to the session address ledger unless the turn/wake was cancelled or the ledger was rebuilt since.
    */
   async steer(sessionId: string, text: string): Promise<SteerOutcome> {
     const session = this.sessions.get(sessionId);
@@ -1679,6 +1716,30 @@ export class AgentHost {
     if (this.mode !== 'work' || session === undefined || running === null || !steerable(session, running)) {
       return 'not-now';
     }
+    const turn = session.turn;
+    const wake = session.wake;
+    const epoch = session.ledgerEpoch;
+    const recordSteered = (accepted: boolean): boolean => {
+      if (!accepted) return false;
+      const live =
+        this.sessions.get(sessionId) === session &&
+        this.running === running &&
+        session.ledgerEpoch === epoch &&
+        !(turn !== null && (turn.cancelled === true || turn.phase === 'cancelling' || turn.recorded === 'cancelled')) &&
+        !(wake !== null && (wake.cancelled === true || wake.phase === 'cancelling')) &&
+        !(
+          turn === null &&
+          wake === null &&
+          session.wake !== null &&
+          (session.wake.cancelled === true || session.wake.phase === 'cancelling')
+        );
+      if (live) {
+        const before = session.ledger.size;
+        session.ledger.addUserText(text);
+        if (session.ledger.size !== before || session.ledgerDirty) this.saveLedger(session);
+      }
+      return true;
+    };
     let reply: unknown;
     try {
       reply = await running.process.client.requestSoft(
@@ -1687,10 +1748,17 @@ export class AgentHost {
         this.timings.steerMs,
       );
     } catch (error) {
-      if (error instanceof AcpSoftTimeoutError) return { late: error.late.then(readInterject, () => false) };
+      if (error instanceof AcpSoftTimeoutError) {
+        return {
+          late: error.late.then(
+            (lateReply) => recordSteered(readInterject(lateReply)),
+            () => false,
+          ),
+        };
+      }
       return 'not-now';
     }
-    return readInterject(reply) ? 'sent' : 'not-now';
+    return recordSteered(readInterject(reply)) ? 'sent' : 'not-now';
   }
 
   private stopAllRuns(): void {
@@ -1718,22 +1786,25 @@ export class AgentHost {
     const web = this.sessionWeb();
     const gmail = this.sessionGmail();
     const ledgerFile = this.newLedgerFile();
+    const gateFile = this.gateFileFor(ledgerFile);
     let reply: ReturnType<typeof readSessionReply>;
     saveLedgerFile(ledgerFile, []);
+    if (gateFile !== null) saveGateFile(gateFile, { mode: 'open' });
     this.sessionsNew += 1;
     try {
-      const params = this.newParams(running, cwd, input.modelId, web, ledgerFile, gmail);
+      const params = this.newParams(running, cwd, input.modelId, web, ledgerFile, gateFile, gmail);
       reply = readSessionReply(await this.call(running, 'session/new', params, ACP_TIMEOUTS['session/new']));
       if (reply.sessionId === null) throw new AgentHostError('agent-protocol-error');
     } catch (error) {
       removeLedgerFile(ledgerFile);
+      removeLedgerFile(gateFile);
       this.opts.gmail?.revokeKey(gmail?.key ?? null);
       throw error;
     } finally {
       this.sessionsNew -= 1;
       if (this.sessionsNew === 0) this.startedEarly.clear();
     }
-    const session = this.register(reply.sessionId, cwd, input.modelId, false, ledgerFile);
+    const session = this.register(reply.sessionId, cwd, input.modelId, false, ledgerFile, gateFile);
     session.models = { start: input.modelId, heard: input.modelId };
     session.web = web;
     session.gmail = gmail !== null;
@@ -1837,6 +1908,7 @@ export class AgentHost {
     const wake = session.wake;
     if (wake === null) return this.stopCompact(session);
     if (wake.phase === 'cancelling') return true;
+    wake.cancelled = true;
     wake.phase = 'cancelling';
     this.closeOwned(session, (o) => o.kind === 'wake', 'cancelled');
     this.emitTurn(session);
@@ -1884,6 +1956,38 @@ export class AgentHost {
     }
     if (optionId === REJECT_ONCE_OPTION_ID) this.recordDenied(session, open.owner);
     if (optionId !== REJECT_ONCE_OPTION_ID) {
+      if (this.helperWebCalls.has(open.interaction)) {
+        if (session.ledgerDirty) this.saveLedger(session);
+        if (session.gateFile !== null) {
+          if (this.requiresWebConsent(session)) {
+            const call = this.helperWebCalls.get(open.interaction) ?? null;
+            const sig = call === null ? null : webGateSignature(call.tool, call.input);
+            if (call !== null && sig !== null) {
+              const prevGrants = session.gateGrants;
+              session.gateGrants = [
+                ...prevGrants,
+                { id: randomUUID(), tool: call.tool, sig, callId: open.callId, owner: open.owner },
+              ].slice(-GATE_GRANTS_MAX);
+              if (!this.writeGate(session)) {
+                session.gateGrants = prevGrants;
+                this.recordDenied(session, open.owner);
+                const deny = open.interaction.options.some(
+                  (o) => o.optionId === REJECT_ONCE_OPTION_ID && o.kind === 'reject_once',
+                );
+                this.settleInteraction(
+                  session,
+                  interactionId,
+                  deny ? { outcome: { outcome: 'selected', optionId: REJECT_ONCE_OPTION_ID } } : open.withdrawn,
+                  'answered',
+                );
+                return null;
+              }
+            }
+          } else if (!existsSync(session.gateFile)) {
+            this.writeGate(session);
+          }
+        }
+      }
       const count = this.countOf(session, open.owner);
       if (count !== null) {
         count.approvals = 0;
@@ -1933,14 +2037,32 @@ export class AgentHost {
   }
 
   /**
-   * Work, the move to Bypass: an open permission card that offers `allow-once` is answered with it, as Bypass answers
-   * a new request. The caller wrote its history line first. False when the card is gone or offers no `allow-once`.
+   * Work, the move to Bypass: whether an open permission card may be answered `allow-once` automatically. False for
+   * non-permission cards, cards without `allow-once`, and helper `mlx_web` cards waiting for post-mail consent.
    */
-  allowOpen(sessionId: string, interactionId: string): boolean {
+  canAllowOpen(sessionId: string, interactionId: string): boolean {
     const session = this.sessions.get(sessionId);
     const open = session?.interactions.get(interactionId);
     if (session === undefined || open === undefined || open.interaction.kind !== 'permission') return false;
     if (!open.interaction.options.some((o) => o.optionId === ALLOW_ONCE_OPTION_ID)) return false;
+    if (this.helperWebCalls.has(open.interaction) && this.requiresWebConsent(session)) return false;
+    return true;
+  }
+
+  /**
+   * Work, the move to Bypass: an open permission card that offers `allow-once` is answered with it, as Bypass answers
+   * a new request. The caller wrote its history line first. False when the card is gone, offers no `allow-once`, or is
+   * a helper `mlx_web` card waiting for post-mail consent.
+   */
+  allowOpen(sessionId: string, interactionId: string): boolean {
+    if (!this.canAllowOpen(sessionId, interactionId)) return false;
+    const session = this.sessions.get(sessionId)!;
+    const open = session.interactions.get(interactionId)!;
+    if (open.interaction.kind !== 'permission') return false;
+    if (this.helperWebCalls.has(open.interaction)) {
+      if (session.ledgerDirty) this.saveLedger(session);
+      if (session.gateFile !== null && !existsSync(session.gateFile)) this.writeGate(session);
+    }
     this.callStarted(session, open.callSession, open.interaction.toolCallId, {
       changes: true,
       wide: true,
@@ -2026,8 +2148,9 @@ export class AgentHost {
   }
 
   /**
-   * Chat: the user's answer to a web card. `allow`: `allow-once` (the `mlx_web` server still checks a fetch address
-   * against the ledger); `deny`: `reject-once` with the note that the user did not allow it, so the turn goes on.
+   * The user's answer to a web card (Chat or Work). `allow`: `allow-once` (the `mlx_web` server still checks a fetch
+   * address against the ledger); `deny`: `reject-once` with the note that the user did not allow it, so the turn goes
+   * on.
    */
   answerWeb(sessionId: string, interactionId: string, choice: 'allow' | 'deny'): void {
     const session = this.sessions.get(sessionId);
@@ -2039,11 +2162,35 @@ export class AgentHost {
       this.denyWeb(session, interactionId, open, 'answered');
       return;
     }
+    if (
+      this.mode === 'work' &&
+      session.gateFile !== null &&
+      session.mailRead &&
+      (this.opts.gmail?.asksBeforeWeb() ?? true)
+    ) {
+      const ask = this.webAsks.get(open.interaction);
+      const tool: WebGateTool | null = ask === undefined ? null : ask.tool === 'search' ? 'web_search' : 'web_fetch';
+      const sig = tool === null || ask === undefined ? null : webGateSignature(tool, ask.input);
+      if (tool === null || sig === null) {
+        this.denyWeb(session, interactionId, open, 'answered');
+        return;
+      }
+      const prevGrants = session.gateGrants;
+      session.gateGrants = [
+        ...prevGrants,
+        { id: randomUUID(), tool, sig, callId: open.callId, owner: open.owner },
+      ].slice(-GATE_GRANTS_MAX);
+      if (!this.writeGate(session)) {
+        session.gateGrants = prevGrants;
+        this.denyWeb(session, interactionId, open, 'answered');
+        return;
+      }
+    }
     if (session.ledgerDirty) this.saveLedger(session);
     this.settleInteraction(session, interactionId, ALLOW_ONCE_ANSWER, 'answered');
   }
 
-  /** Chat: the web card is answered "not allowed": the agent skips the call, reads the note and goes on. */
+  /** The web card is answered "not allowed": the agent skips the call, reads the note and goes on. */
   private denyWeb(
     session: HostSession,
     interactionId: string,
@@ -2058,13 +2205,13 @@ export class AgentHost {
       return;
     }
     this.settleInteraction(session, interactionId, answer, reason);
-    this.opts.listener?.onWebDenied?.(session.id, note);
+    if (open.callSession === session.id) this.opts.listener?.onWebDenied?.(session.id, note);
   }
 
   /**
    * Nobody can answer (the window is gone): every open permission request is denied, which ends a typed turn that
-   * owns it as `denied`, a Chat web card is denied with its note (the answer goes on without it), and every open plan
-   * is withdrawn.
+   * owns it as `denied`, every open web card is denied with its note (the answer goes on without it), and every open
+   * plan is withdrawn.
    */
   denyOpen(): void {
     for (const session of this.sessions.values()) {
@@ -2519,14 +2666,118 @@ export class AgentHost {
   rebuildLedger(sessionId: string, entries: readonly TranscriptEntry[]): void {
     const session = this.sessions.get(sessionId);
     if (session === undefined) return;
+    session.ledgerEpoch += 1;
     session.ledger = new AddressLedger();
     session.mailRead = false;
+    session.gateGrants = [];
     this.seedLedger(session, entries);
+    this.seedSubagentMailReadSync(session, entries);
+    if (!session.mailRead) this.opts.gmail?.clearMailRead?.(session.gmailKey);
+    this.writeGate(session);
+    this.syncWebGuardFlag();
+  }
+
+  /**
+   * Broker callback: the live session holding `gmailKey` just answered a Gmail search or thread read (fires before the
+   * socket reply reaches `mlx_gmail`), so web consent, Work's per-session gate file, and `<workGuard>/ask-web` are
+   * armed first. Returns `false` when the gate file could neither be locked nor removed (fail closed).
+   */
+  markMailReadByKey(gmailKey: string): boolean {
+    for (const session of this.sessions.values()) {
+      if (session.gmailKey === gmailKey) {
+        return this.markMailRead(session);
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Work: syncs every live Work session's `MLX_WEB_GATE` file and `<workGuard>/ask-web` with current `mailRead` and
+   * `askBeforeWeb` state. Silent (session absent from `ask-web`) otherwise so user `PreToolUse` hooks keep working.
+   */
+  syncWebGuard(): void {
+    if (this.mode !== 'work') return;
+    for (const session of this.sessions.values()) {
+      if (session.gateFile !== null) this.writeGate(session);
+    }
+    this.syncWebGuardFlag();
+  }
+
+  private syncWebGuardFlag(): void {
+    if (this.mode !== 'work') return;
+    if (this.closed || !(this.opts.gmail?.asksBeforeWeb() ?? true)) {
+      writeWorkWebGuardFlag(this.opts.paths, []);
+      return;
+    }
+    const active = new Set<HostSession>();
+    const ids: string[] = [];
+    for (const session of this.sessions.values()) {
+      if (session.mailRead && this.hasWorkWeb(session)) {
+        active.add(session);
+        ids.push(session.id);
+      }
+    }
+    if (active.size > 0) {
+      for (const [childId, parent] of this.children) {
+        if (active.has(parent)) ids.push(childId);
+      }
+    }
+    writeWorkWebGuardFlag(this.opts.paths, ids);
+  }
+
+  private writeGate(session: HostSession): boolean {
+    if (session.gateFile === null) return true;
+    const needsAsk = session.mailRead && (this.opts.gmail?.asksBeforeWeb() ?? true);
+    if (!needsAsk) {
+      session.gateGrants = [];
+      return saveGateFile(session.gateFile, { mode: 'open' });
+    }
+    const grants: WebGateGrant[] = session.gateGrants.map(({ id, tool, sig }) => ({ id, tool, sig }));
+    if (saveGateFile(session.gateFile, { mode: 'ask', grants })) return true;
+    // Fail closed: removing the gate file makes `mlx_web` read null and block every web call.
+    removeLedgerFile(session.gateFile);
+    return false;
+  }
+
+  private revokeGateGrant(session: HostSession, callId: string): void {
+    if (session.gateGrants.length === 0) return;
+    const next = session.gateGrants.filter((g) => g.callId !== callId);
+    if (next.length === session.gateGrants.length) return;
+    session.gateGrants = next;
+    this.writeGate(session);
+  }
+
+  private revokeOwnedGrants(session: HostSession, match: (owner: Owner) => boolean): void {
+    if (session.gateGrants.length === 0) return;
+    const idle = session.runs.size === 0 && session.turn === null && session.wake === null;
+    const next = idle ? [] : session.gateGrants.filter((g) => !match(g.owner));
+    if (next.length === session.gateGrants.length) return;
+    session.gateGrants = next;
+    this.writeGate(session);
+  }
+
+  private pruneGateGrantForUpdate(session: HostSession, update: Record<string, unknown>, hasWebResult: boolean): void {
+    if (session.gateGrants.length === 0) return;
+    if (update.sessionUpdate !== 'tool_call_update' && update.sessionUpdate !== 'tool_call') return;
+    const callId = typeof update.toolCallId === 'string' ? update.toolCallId : null;
+    if (callId === null) return;
+    const status = update.status;
+    const terminal = status === 'completed' || status === 'failed' || status === 'cancelled';
+    if (terminal || hasWebResult) this.revokeGateGrant(session, callId);
+  }
+
+  private markMailRead(session: HostSession): boolean {
+    session.mailRead = true;
+    const gateOk = this.writeGate(session);
+    this.syncWebGuardFlag();
+    if (!this.hasWorkWeb(session)) return true;
+    return gateOk || session.gateFile === null || !existsSync(session.gateFile);
   }
 
   /** Control Panel exit: cancel every turn, then the stop ladder. The host takes no more work. */
   async close(): Promise<void> {
     this.closed = true;
+    this.syncWebGuardFlag();
     this.clearIdle();
     this.watches?.clear();
     for (const s of this.sessions.values()) {
@@ -2538,7 +2789,10 @@ export class AgentHost {
       if (s.turn !== null) this.cancelTurn(s, 'app-closed');
     }
     await Promise.all([this.abandonLaunch(), this.stopProcess()]);
-    for (const s of this.sessions.values()) removeLedgerFile(s.ledgerFile);
+    for (const s of this.sessions.values()) {
+      removeLedgerFile(s.ledgerFile);
+      removeLedgerFile(s.gateFile);
+    }
     this.state = 'stopped';
   }
 
@@ -2617,7 +2871,9 @@ export class AgentHost {
     if (guardName === null) await this.prepareChatHome();
     else {
       await writeWorkGuard(this.opts.paths, workGuardManifest(guardName));
+      this.syncWebGuard();
       await ensureWorkProcessDir(this.opts.paths);
+      await removeStaleLedgers(this.opts.paths, (name) => this.knowsLedger(name), 'work');
       this.pdfToolOpen = await installPdfTool(this.opts.agentHome, this.opts.paths.workPdf).catch(() => false);
       const appPaths = await appReadPdfPaths(this.opts.agentHome).catch(() => []);
       this.appWorkflow = appPaths.length === 0 ? null : { name: READ_PDF_WORKFLOW, paths: appPaths };
@@ -2633,7 +2889,6 @@ export class AgentHost {
             base: this.opts.baseEnv ?? process.env,
             endpoint,
             agentHome: this.opts.agentHome,
-            providerKeys: this.opts.providers.workKeys(),
             loginPath,
             claudeCode: this.opts.claudeCode?.() ?? true,
           });
@@ -2704,12 +2959,15 @@ export class AgentHost {
     await writeFileAtomic(paths.chatRequirements, CHAT_REQUIREMENTS_TOML);
     await removeChatSearchIndex(paths);
     await removeChatPromptHistory(paths);
-    await removeStaleLedgers(paths, (name) => this.knowsLedger(name));
+    await removeStaleLedgers(paths, (name) => this.knowsLedger(name), 'chat');
   }
 
-  /** A ledger file name of a session the host knows. */
+  /** A ledger or gate file name of a session the host knows. */
   private knowsLedger(name: string): boolean {
-    for (const s of this.sessions.values()) if (s.ledgerFile !== null && basename(s.ledgerFile) === name) return true;
+    for (const s of this.sessions.values()) {
+      if (s.ledgerFile !== null && basename(s.ledgerFile) === name) return true;
+      if (s.gateFile !== null && basename(s.gateFile) === name) return true;
+    }
     return false;
   }
 
@@ -2763,11 +3021,13 @@ export class AgentHost {
       if (s.hot) cold.push(s.id);
       s.hot = false;
       s.guarded = false;
+      s.gateGrants = [];
       if (s.commands !== null) this.opts.listener?.onCommands?.(s.id, null);
       s.commands = null;
       s.commandsPull = null;
       s.goal = null;
     }
+    this.syncWebGuard();
     this.readyServers.clear();
     this.mcpOpened.clear();
     this.clearIdle();
@@ -2799,7 +3059,11 @@ export class AgentHost {
     }
     this.running = null;
     this.retiring = running;
-    for (const s of this.sessions.values()) this.closeInteractions(s, 'cancelled');
+    for (const s of this.sessions.values()) {
+      if (s.turn !== null) s.turn.cancelled = true;
+      if (s.wake !== null) s.wake.cancelled = true;
+      this.closeInteractions(s, 'cancelled');
+    }
     await running.process.stop(this.timings.stopEofMs, this.timings.stopTermMs);
   }
 
@@ -2948,6 +3212,7 @@ export class AgentHost {
     modelId: string,
     hot = true,
     ledgerFile: string | null = this.newLedgerFile(),
+    gateFile: string | null = this.gateFileFor(ledgerFile),
   ): HostSession {
     const session: HostSession = {
       id,
@@ -2960,8 +3225,11 @@ export class AgentHost {
       loadCall: null,
       loadHard: false,
       ledger: new AddressLedger(),
+      ledgerEpoch: 0,
       ledgerFile,
       ledgerDirty: false,
+      gateFile,
+      gateGrants: [],
       web: NO_WEB,
       gmail: false,
       gmailKey: null,
@@ -3003,6 +3271,7 @@ export class AgentHost {
   private drop(sessionId: string): void {
     const session = this.sessions.get(sessionId);
     if (session !== undefined) {
+      session.gateGrants = [];
       this.closeInteractions(session, 'cancelled');
       if (session.activityTimer !== null) clearTimeout(session.activityTimer);
       if (session.recap?.timer != null) clearTimeout(session.recap.timer);
@@ -3016,12 +3285,22 @@ export class AgentHost {
     this.readyServers.delete(sessionId);
     this.mcpOpened.delete(sessionId);
     this.readyWaiters.delete(sessionId);
-    if (session !== undefined) removeLedgerFile(session.ledgerFile);
+    if (session !== undefined) {
+      removeLedgerFile(session.ledgerFile);
+      removeLedgerFile(session.gateFile);
+    }
+    this.syncWebGuardFlag();
   }
 
   /** A new ledger file path; the file is written before the session's `mlx_web` can start. */
   private newLedgerFile(): string | null {
-    return join(this.opts.paths.webLedger, `${randomUUID()}.json`);
+    return join(this.opts.paths.webLedger, `${this.mode}-${randomUUID()}.json`);
+  }
+
+  /** Work: the per-session gate file sharing the ledger's `work-<uuid>` stem so stale sweeps match both. */
+  private gateFileFor(ledgerFile: string | null): string | null {
+    if (this.mode !== 'work' || ledgerFile === null) return null;
+    return ledgerFile.endsWith('.json') ? `${ledgerFile.slice(0, -5)}.gate` : `${ledgerFile}.gate`;
   }
 
   /**
@@ -3035,7 +3314,7 @@ export class AgentHost {
 
   private seedLedger(session: HostSession, entries: readonly TranscriptEntry[] | undefined): void {
     if (entries === undefined) return;
-    if (entriesReadMail(entries)) session.mailRead = true;
+    if (entriesReadMail(entries)) this.markMailRead(session);
     for (const entry of entries) {
       if (entry.kind === 'user') session.ledger.addUserText(entry.text);
       else if (entry.kind === 'tool' && entry.output !== undefined && isWebToolName(entry.name)) {
@@ -3044,6 +3323,66 @@ export class AgentHost {
       }
     }
     this.saveLedger(session);
+  }
+
+  /**
+   * Work: restores `mailRead` on reload when Gmail was read only inside a subagent (bounded BFS over child
+   * `updates.jsonl` files, max {@link SUBAGENT_MAIL_SCAN_MAX} children and depth {@link SUBAGENT_MAIL_SCAN_DEPTH}).
+   */
+  private async seedSubagentMailRead(
+    session: HostSession,
+    entries: readonly TranscriptEntry[] | undefined,
+  ): Promise<void> {
+    if (this.mode !== 'work' || session.mailRead || entries === undefined || this.opts.sessionDir === undefined) return;
+    const seen = new Set<string>();
+    const queue: Array<{ childId: string; depth: number }> = [];
+    const enqueue = (list: readonly TranscriptEntry[], depth: number): void => {
+      for (const childId of childIdsOf(list)) {
+        if (seen.has(childId) || seen.size >= SUBAGENT_MAIL_SCAN_MAX) continue;
+        seen.add(childId);
+        queue.push({ childId, depth });
+      }
+    };
+    enqueue(entries, 1);
+    for (let i = 0; i < queue.length; i += 1) {
+      if (session.mailRead || this.sessions.get(session.id) !== session) return;
+      const { childId, depth } = queue[i]!;
+      const text = await readAgentUpdates(this.opts.sessionDir(childId));
+      if (text === '' || this.sessions.get(session.id) !== session) continue;
+      const childEntries = parseUpdates(text, { helper: true, sessionId: childId }).transcript;
+      if (entriesReadMail(childEntries)) {
+        this.markMailRead(session);
+        return;
+      }
+      if (depth < SUBAGENT_MAIL_SCAN_DEPTH) enqueue(childEntries, depth + 1);
+    }
+  }
+
+  /** Synchronous sibling of {@link seedSubagentMailRead} for {@link rebuildLedger} after a rewind. */
+  private seedSubagentMailReadSync(session: HostSession, entries: readonly TranscriptEntry[] | undefined): void {
+    if (this.mode !== 'work' || session.mailRead || entries === undefined || this.opts.sessionDir === undefined) return;
+    const seen = new Set<string>();
+    const queue: Array<{ childId: string; depth: number }> = [];
+    const enqueue = (list: readonly TranscriptEntry[], depth: number): void => {
+      for (const childId of childIdsOf(list)) {
+        if (seen.has(childId) || seen.size >= SUBAGENT_MAIL_SCAN_MAX) continue;
+        seen.add(childId);
+        queue.push({ childId, depth });
+      }
+    };
+    enqueue(entries, 1);
+    for (let i = 0; i < queue.length; i += 1) {
+      if (session.mailRead) return;
+      const { childId, depth } = queue[i]!;
+      const text = readAgentUpdatesSync(this.opts.sessionDir(childId));
+      if (text === '') continue;
+      const childEntries = parseUpdates(text, { helper: true, sessionId: childId }).transcript;
+      if (entriesReadMail(childEntries)) {
+        this.markMailRead(session);
+        return;
+      }
+      if (depth < SUBAGENT_MAIL_SCAN_DEPTH) enqueue(childEntries, depth + 1);
+    }
   }
 
   private async sessionCwd(requested: string | undefined): Promise<string> {
@@ -3092,6 +3431,7 @@ export class AgentHost {
     modelId: string,
     web: ChatWebEnv,
     ledgerFile: string | null,
+    gateFile: string | null,
     gmail: GmailServerInput | null,
   ): Record<string, unknown> {
     this.machine ??= this.opts.machine ?? machineFacts();
@@ -3117,7 +3457,7 @@ export class AgentHost {
         helpSkill: pluginDirs.includes(help) ? join(help, ...HELP_SKILL_FILE.split('/')) : null,
         web:
           server !== undefined && ledgerFile !== null && workWebEnabled(web)
-            ? { server, config: web, ledgerFile, extraCaCerts: this.opts.extraCaCerts }
+            ? { server, config: web, ledgerFile, gateFile, extraCaCerts: this.opts.extraCaCerts }
             : null,
         gmail,
       });
@@ -3152,8 +3492,9 @@ export class AgentHost {
     fresh: boolean,
     soft = false,
   ): Promise<GuardResult> {
+    const servers = sessionServers(session, this.mode, this.opts.webServer !== undefined);
     let mcpReady = false;
-    mcpReady = await this.waitReady(session.id, sessionServers(session, this.mode));
+    mcpReady = await this.waitReady(session.id, servers);
     let info: SessionInfoFacts | null = null;
     try {
       const params = { sessionId: session.id };
@@ -3174,7 +3515,7 @@ export class AgentHost {
       reply,
       info,
       mcpReady,
-      mcpServers: sessionServers(session, this.mode).length,
+      mcpServers: servers.length,
       requestedModelId: modelId,
       cwd: session.cwd,
     });
@@ -3243,12 +3584,17 @@ export class AgentHost {
     if (!running.models.some((m) => m.modelId === load.modelId)) throw new AgentHostError('model-unavailable');
     const web = this.sessionWeb();
     session.web = web;
+    if (!session.mailRead && load.entries !== undefined && entriesReadMail(load.entries)) session.mailRead = true;
+    await this.seedSubagentMailRead(session, load.entries);
     const gmail = this.sessionGmail();
     session.gmail = gmail !== null;
     this.setGmailKey(session, gmail?.key ?? null);
     this.saveLedger(session);
+    session.gateGrants = [];
+    this.writeGate(session);
+    this.syncWebGuardFlag();
     const params = loadSessionParams(
-      this.newParams(running, cwd, load.modelId, web, session.ledgerFile, gmail),
+      this.newParams(running, cwd, load.modelId, web, session.ledgerFile, session.gateFile, gmail),
       session.id,
     );
     let answer: unknown;
@@ -3639,6 +3985,9 @@ export class AgentHost {
   }
 
   private finishTurn(session: HostSession, turn: TurnRecord, result: TurnResult): void {
+    if (result.outcome === 'cancelled' || result.outcome === 'interrupted' || result.outcome === 'agent-crashed') {
+      turn.cancelled = true;
+    }
     if (turn.capTimer !== null) clearTimeout(turn.capTimer);
     if (turn.graceTimer !== null) clearTimeout(turn.graceTimer);
     if (session.turn === turn) session.turn = null;
@@ -3911,6 +4260,7 @@ export class AgentHost {
   private cancelTurn(session: HostSession, cause: TurnEndCause): void {
     const turn = session.turn;
     if (turn === null) return;
+    turn.cancelled = true;
     if (turn.recorded === null) turn.recorded = cause;
     this.closeOwned(session, (o) => o.kind === 'turn' && o.turn === turn, 'cancelled');
     // No prompt is in flight: nothing goes to the agent, and the turn ends on its length reply.
@@ -3986,7 +4336,7 @@ export class AgentHost {
     this.closeOwned(session, () => true, reason);
   }
 
-  /** Withdraws the open requests whose owner matches. */
+  /** Withdraws the open requests and revokes pending Work web grants whose owner matches. */
   private closeOwned(session: HostSession, match: (owner: Owner) => boolean, reason: 'cancelled' | 'expired'): void {
     for (const [id, open] of session.interactions) {
       if (!match(open.owner)) continue;
@@ -3995,6 +4345,7 @@ export class AgentHost {
       this.opts.listener?.onInteractionClosed?.(session.id, id, reason);
       this.mcpClosed(session, open.interaction, open.withdrawn, reason);
     }
+    this.revokeOwnedGrants(session, match);
   }
 
   /** A typed turn that owns an answered or withdrawn card ends as `denied`; a run or the wake records nothing. */
@@ -4251,7 +4602,11 @@ export class AgentHost {
   }
 
   private endWake(session: HostSession, result: TurnResult): void {
-    if (session.wake === null) return;
+    const wake = session.wake;
+    if (wake === null) return;
+    if (result.outcome === 'cancelled' || result.outcome === 'interrupted' || result.outcome === 'agent-crashed') {
+      wake.cancelled = true;
+    }
     session.wake = null;
     this.endHookRun(session);
     this.closeOwned(session, (o) => o.kind === 'wake', 'cancelled');
@@ -4370,6 +4725,8 @@ export class AgentHost {
       if (parent !== undefined) {
         this.trackCall(parent, message.update, message.sessionId);
         this.checkPrinted(parent, message.update);
+        if (updateReadsMail(message.update)) this.markMailRead(parent);
+        this.recordWebResult(parent, message.update);
         if (parent.tracker.childLine(message.sessionId, message.update)) this.activityChanged(parent);
         const line: UpdateLine = { xai: message.xai, update: message.update, meta: message.meta };
         if (liveFilter(line, { turnRunning: false, modelId: '' }) === 'pass') {
@@ -4524,7 +4881,10 @@ export class AgentHost {
         this.idleStep();
       }
       const child = this.mode === 'work' ? readSpawnedChild(line.update) : null;
-      if (child !== null) this.children.set(child, session);
+      if (child !== null) {
+        this.children.set(child, session);
+        if (session.mailRead) this.syncWebGuardFlag();
+      }
     }
     if (turn !== null && line.xai && line.update.sessionUpdate === 'turn_completed') {
       turn.endSeen = true;
@@ -4536,17 +4896,22 @@ export class AgentHost {
       this.endWake(session, { turnId: wake.turnId, outcome });
     }
     if (this.mode === 'work') this.checkPrinted(session, line.update);
-    const result = readWebToolResult(line.update);
-    if (result !== null) {
-      const before = session.ledger.size;
-      applyWebResult(result, {
-        ledger: session.ledger,
-        onKeyCheck: (provider, check) =>
-          this.opts.providers.markKeyCheck(provider, check, keyOf(session.web, provider)),
-      });
-      if (session.ledger.size !== before || session.ledgerDirty) this.saveLedger(session);
-      this.opts.listener?.onWebResult?.(session.id, result);
-    }
+    if (updateReadsMail(line.update)) this.markMailRead(session);
+    this.recordWebResult(session, line.update);
+  }
+
+  /** Updates the session's address ledger and provider key checks from a parsed `mlx_web` result. */
+  private recordWebResult(session: HostSession, update: Record<string, unknown>): void {
+    const result = readWebToolResult(update);
+    this.pruneGateGrantForUpdate(session, update, result !== null);
+    if (result === null) return;
+    const before = session.ledger.size;
+    applyWebResult(result, {
+      ledger: session.ledger,
+      onKeyCheck: (provider, check) => this.opts.providers.markKeyCheck(provider, check, keyOf(session.web, provider)),
+    });
+    if (session.ledger.size !== before || session.ledgerDirty) this.saveLedger(session);
+    this.opts.listener?.onWebResult?.(session.id, result);
   }
 
   /**
@@ -4567,7 +4932,14 @@ export class AgentHost {
    * A session's `mlx_web` or `mlx_gmail` stopped after it was ready: the host restarts before its next use.
    */
   private webServerLost(sessionId: string, name: string): void {
-    if (!sessionServers(this.sessions.get(sessionId), this.mode).includes(name)) return;
+    const session = this.sessions.get(sessionId);
+    if (!sessionServers(session, this.mode, this.opts.webServer !== undefined).includes(name)) {
+      return;
+    }
+    if (name === WEB_SERVER_NAME && session !== undefined && session.gateGrants.length > 0) {
+      session.gateGrants = [];
+      this.writeGate(session);
+    }
     const ready = this.readyServers.get(sessionId);
     if (ready?.has(name) !== true) return;
     ready.delete(name);
@@ -4610,40 +4982,63 @@ export class AgentHost {
     queueMicrotask(() => queueMicrotask(() => this.cancelTurn(session, cause)));
   }
 
+  private hasWorkWeb(session: HostSession | undefined): boolean {
+    return (
+      this.mode === 'work' &&
+      this.opts.webServer !== undefined &&
+      session !== undefined &&
+      session.ledgerFile !== null &&
+      workWebEnabled(session.web)
+    );
+  }
+
+  private isHelperWebRequest(session: HostSession, req: PermissionRequest): boolean {
+    return req.requester !== null && this.hasWorkWeb(session) && targetsWebTool(req);
+  }
+
+  private requiresWebConsent(session: HostSession): boolean {
+    const mailRead = session.mailRead || (this.opts.gmail?.hasReadMail?.(session.gmailKey) ?? false);
+    if (mailRead && !session.mailRead) this.markMailRead(session);
+    return mailRead && (this.opts.gmail?.asksBeforeWeb() ?? true);
+  }
+
+  private activeWebProviders(web: ChatWebEnv | undefined): { search: string; fetch: string } {
+    return {
+      search: web !== undefined && webSearchReady(web) ? web.searchProvider : 'none',
+      fetch: web !== undefined && webFetchReady(web) ? web.fetchProvider : 'none',
+    };
+  }
+
   /**
-   * The reply to a Chat permission request: `{outcome}`, or the user's answer to a web card ({@link chatWebAsk}).
+   * The reply to a Chat permission request: `{outcome}`, or the user's answer to a web card ({@link openWebAsk}).
    */
   private chatPermission(req: PermissionRequest): Record<string, unknown> | Promise<unknown> {
     const session = this.sessions.get(req.sessionId);
-    const web = session?.web;
+    const mailRead =
+      session?.mailRead === true ||
+      (session !== undefined && (this.opts.gmail?.hasReadMail?.(session.gmailKey) ?? false));
+    if (session !== undefined && mailRead && !session.mailRead) this.markMailRead(session);
     const decision = decideChatPermission(req, {
       sessionGuarded: session?.guarded === true && session.turn !== null,
       approvals: session?.turn?.approvals ?? 0,
       gmailApprovals: session?.turn?.gmailApprovals ?? 0,
-      mailRead: session?.mailRead === true,
+      mailRead,
       askBeforeWeb: this.opts.gmail?.asksBeforeWeb() ?? true,
-      web: {
-        search:
-          web === undefined || (web.searchProvider !== 'duckduckgo' && web.searchKey === '')
-            ? 'none'
-            : web.searchProvider,
-        fetch:
-          web === undefined || (web.fetchProvider !== 'direct' && web.fetchKey === '') ? 'none' : web.fetchProvider,
-      },
+      web: this.activeWebProviders(session?.web),
     });
     if (decision.kind === 'approve') {
       if (session?.turn != null) {
         if (gmailCall(req) !== null) session.turn.gmailApprovals += 1;
         else session.turn.approvals += 1;
         // From the approval on, the result can be in the context: no later web call may carry it out unasked.
-        if (mailReadCall(req)) session.mailRead = true;
+        if (mailReadCall(req)) this.markMailRead(session);
       }
       if (session?.ledgerDirty === true) this.saveLedger(session);
       return { outcome: decision.answer };
     }
     if (decision.kind === 'ask' && session?.turn != null) {
       session.turn.approvals += 1;
-      return this.chatWebAsk(session, session.turn, req, decision.ask);
+      return this.openWebAsk(session, { kind: 'turn', turn: session.turn }, req, decision.ask);
     }
     if (decision.kind === 'ask') return PERMISSION_CANCELLED;
     if (session?.turn != null) {
@@ -4665,27 +5060,27 @@ export class AgentHost {
   }
 
   /**
-   * Chat: a web call of a conversation that read mail opens a card owned by the typed turn and waits for the user
+   * A web call of a conversation that read mail opens a card owned by `owner` and waits for the user
    * ({@link answerWeb}). Nothing allows it by default: Stop, the turn's cap, the session going, the process stopping
    * and the agent no longer waiting withdraw it (`cancelled`); no window for {@link denyOpen} denies it with the note.
    * Each call opens its own card.
    */
-  private chatWebAsk(session: HostSession, turn: TurnRecord, req: PermissionRequest, ask: WebAsk): Promise<unknown> {
+  private openWebAsk(
+    session: HostSession,
+    owner: Owner,
+    req: PermissionRequest,
+    ask: WebAsk,
+    callSession = session.id,
+  ): Promise<unknown> {
     const interaction: WebInteraction = {
       ...webInteraction(randomUUID(), req.toolCallId, ask, this.cardNeedles()),
       openedAt: this.now(),
     };
     this.webAsks.set(interaction, ask);
-    return this.openInteraction(
-      session,
-      interaction,
-      PERMISSION_CANCELLED,
-      { kind: 'turn', turn },
-      {
-        session: session.id,
-        id: req.toolCallId,
-      },
-    );
+    return this.openInteraction(session, interaction, PERMISSION_CANCELLED, owner, {
+      session: callSession,
+      id: req.toolCallId,
+    });
   }
 
   /**
@@ -4700,12 +5095,45 @@ export class AgentHost {
       return Promise.resolve(PERMISSION_CANCELLED);
     }
     const gmail = workGmailAnswer(req, session.gmail);
-    if (gmail !== null) return Promise.resolve({ outcome: gmail });
+    if (gmail !== null) {
+      if (mailReadCall(req) && !this.markMailRead(session)) {
+        return Promise.resolve(PERMISSION_CANCELLED);
+      }
+      return Promise.resolve({ outcome: gmail });
+    }
+    const mailRead = session.mailRead || (this.opts.gmail?.hasReadMail?.(session.gmailKey) ?? false);
+    if (mailRead && !session.mailRead) this.markMailRead(session);
+    const webDecision = decideWorkWebPermission(req, {
+      sessionHasWeb: this.hasWorkWeb(session),
+      mailRead,
+      askBeforeWeb: this.opts.gmail?.asksBeforeWeb() ?? true,
+      web: this.activeWebProviders(session.web),
+    });
+    if (webDecision !== null) {
+      if (webDecision.kind === 'approve') {
+        if (session.ledgerDirty) this.saveLedger(session);
+        if (session.gateFile !== null && !existsSync(session.gateFile)) this.writeGate(session);
+        return Promise.resolve({ outcome: webDecision.answer });
+      }
+      if (webDecision.kind === 'ask') {
+        return this.openWebAsk(session, owner, req, webDecision.ask, req.requester?.sessionId ?? session.id);
+      }
+      return Promise.resolve({ outcome: webDecision.answer });
+    }
     const requester = req.requester;
     const elsewhere = requester !== null && folderKey(requester.cwd) !== folderKey(session.cwd);
     // A helper in another folder names its paths from there.
     const place = { cwd: elsewhere ? requester.cwd : session.cwd, home: this.opts.homeDir ?? homedir() };
-    const ask: Ask = { proc, session, owner, req, place, callSession: requester?.sessionId ?? session.id, elsewhere };
+    const ask: Ask = {
+      proc,
+      session,
+      owner,
+      req,
+      place,
+      callSession: requester?.sessionId ?? session.id,
+      elsewhere,
+      ...(this.isHelperWebRequest(session, req) ? { helperWeb: true as const } : {}),
+    };
     const seen: Seen = { work: this.folderCalls(session.cwd).gen, temps: new Map() };
     for (const top of tempRoots(this.gatePlace(place)).map((r) => r.top)) {
       seen.temps.set(top, this.folderCalls(top).gen);
@@ -4818,6 +5246,10 @@ export class AgentHost {
         this.recordDenied(session, owner);
         return PERMISSION_CANCELLED;
       }
+      if (ask.helperWeb === true && this.requiresWebConsent(session)) {
+        if (!showableWhole(req)) return this.tooLong(ask);
+        return this.workCard(ask, this.card(ask, landing));
+      }
       if (mode === 'bypass') {
         if (ask.neverUnread === true) {
           if (!showableWhole(req)) return this.tooLong(ask);
@@ -4855,6 +5287,16 @@ export class AgentHost {
       ...workInteraction(randomUUID(), req, this.cardNeedles(), ask.place, landing, from),
       openedAt: this.now(),
     };
+    if (ask.helperWeb === true) {
+      card.options = card.options.filter((o) => o.optionId !== ALWAYS_ALLOW_OPTION_ID);
+      const call = webCall(req);
+      this.helperWebCalls.set(
+        card,
+        call !== null && call.input.kind === 'object'
+          ? { tool: call.toolName === 'mlx_web__web_fetch' ? 'web_fetch' : 'web_search', input: call.input.value }
+          : null,
+      );
+    }
     const pdf = pdfLaunchRow(req, ask.pdf ?? null);
     if (pdf !== null) card.pdfRead = { ...pdf, name: shownCut(pdf.name, CARD_NAME_MAX, this.cardNeedles()) };
     const command = requestTarget(req).command;
@@ -4915,7 +5357,11 @@ export class AgentHost {
       if (written) this.withdraw(session, mark);
       return PERMISSION_CANCELLED;
     }
-    if (!written || this.modeOf(session.id) !== 'bypass') {
+    if (
+      !written ||
+      this.modeOf(session.id) !== 'bypass' ||
+      (ask.helperWeb === true && this.requiresWebConsent(session))
+    ) {
       if (written) this.withdraw(session, mark);
       return MOVED;
     }
@@ -4924,6 +5370,10 @@ export class AgentHost {
       wide: true,
       ...(staysBehind(req) ? { stays: true as const } : {}),
     });
+    if (ask.helperWeb === true) {
+      if (session.ledgerDirty) this.saveLedger(session);
+      if (session.gateFile !== null && !existsSync(session.gateFile)) this.writeGate(session);
+    }
     this.opts.listener?.onModeMarked?.(session.id, mark);
     return ALLOW_ONCE_ANSWER;
   }
@@ -5575,6 +6025,8 @@ interface Ask {
   neverUnread?: true;
   /** A `read-pdf` launch: what the host read for its `pdf`. */
   pdf?: PdfFacts | null;
+  /** A helper's `mlx_web` request in a Work session that has `mlx_web`. */
+  helperWeb?: true;
 }
 
 /** Update kinds that mean the agent is working. */
@@ -5673,15 +6125,35 @@ function keyOf(web: ChatWebEnv, provider: ProviderId): string {
   return '';
 }
 
-/** The MCP servers a session was given: Work may omit the web server when a keyed provider handles web through skills. */
-function sessionServers(session: HostSession | undefined, mode: ChatMode = 'chat'): string[] {
-  const workWeb = mode === 'work' && session !== undefined && workWebEnabled(session.web);
+/** The MCP servers a session was given: Work omits `mlx_web` when neither search nor fetch is configured. */
+function sessionServers(session: HostSession | undefined, mode: ChatMode = 'chat', hasWebServer = true): string[] {
+  const workWeb =
+    mode === 'work' &&
+    hasWebServer &&
+    session !== undefined &&
+    session.ledgerFile !== null &&
+    workWebEnabled(session.web);
   const web = mode === 'chat' || workWeb;
   return [...(web ? [WEB_SERVER_NAME] : []), ...(session?.gmail === true ? [GMAIL_SERVER_NAME] : [])];
 }
 
 function isWebToolName(name: string): boolean {
   return name === 'use_tool' || (WEB_TOOL_KEYS as readonly string[]).includes(name);
+}
+
+/** Child session ids referenced by subagent rows or subagent wakes in `entries`. */
+function childIdsOf(entries: readonly TranscriptEntry[]): string[] {
+  const out: string[] = [];
+  for (const entry of entries) {
+    if (entry.kind === 'subagent') {
+      if (entry.childId !== '') out.push(entry.childId);
+      if (entry.resumedFrom !== undefined && entry.resumedFrom !== '') out.push(entry.resumedFrom);
+      if (entry.retryOf !== undefined && entry.retryOf !== '') out.push(entry.retryOf);
+    } else if (entry.kind === 'wake' && entry.subagent !== undefined && entry.subagent.childId !== '') {
+      out.push(entry.subagent.childId);
+    }
+  }
+  return out;
 }
 
 /** Whether any string inside `value` holds `needle` (bounded depth: agent JSON is untrusted). */

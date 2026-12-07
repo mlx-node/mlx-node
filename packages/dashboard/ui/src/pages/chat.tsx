@@ -3566,7 +3566,6 @@ export default function Chat(): ReactElement {
           mode={permissionMode}
           block={permissionBlock}
           facts={permissionFacts}
-          providers={host?.providers ?? null}
           pending={permissionSwitch.pending}
           onSet={setPermissionMode}
           never={neverControl}
@@ -3705,7 +3704,6 @@ export default function Chat(): ReactElement {
                   mode={permissionMode}
                   block={permissionBlock}
                   facts={permissionFacts}
-                  providers={host?.providers ?? null}
                   pending={permissionSwitch.pending}
                   onSet={setPermissionMode}
                   never={neverControl}
@@ -3984,7 +3982,6 @@ export default function Chat(): ReactElement {
           mode={permissionMode}
           onClose={() => setPermissionAsked(null)}
           facts={permissionFacts}
-          providers={host?.providers ?? null}
           pending={permissionSwitch.pending}
           onSet={setPermissionMode}
         />

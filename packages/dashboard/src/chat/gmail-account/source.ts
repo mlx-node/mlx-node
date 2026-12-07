@@ -24,8 +24,12 @@ export interface GmailSource {
   /** Redaction needles: the refresh and access tokens, current and replaced, and the client secret. */
   secretNeedles(): string[];
   /**
-   * Chat: a web call of a conversation that read mail waits for the user (the setting "Ask before web search"; on by
-   * default, and again after the last account is disconnected).
+   * Chat and Work: a web call of a conversation that read mail waits for the user (the setting "Ask before web search";
+   * on by default, and again after the last account is disconnected).
    */
   asksBeforeWeb(): boolean;
+  /** Whether the live `mlx_gmail` session key has answered a mail search or thread read through the broker. */
+  hasReadMail?(key: string | null): boolean;
+  /** Clears broker mail-read state for `key` (after a rewind removes earlier mail reads). */
+  clearMailRead?(key: string | null): void;
 }

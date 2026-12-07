@@ -31,7 +31,12 @@ export function applyWebResult(result: WebResult, effects: WebResultEffects): vo
     effects.ledger.addPageText(result.text);
     return;
   }
-  if (result.kind === 'error' && result.provider !== 'none' && result.provider !== 'duckduckgo' && result.provider !== 'direct') {
+  if (
+    result.kind === 'error' &&
+    result.provider !== 'none' &&
+    result.provider !== 'duckduckgo' &&
+    result.provider !== 'direct'
+  ) {
     if (result.code === 'key-rejected') effects.onKeyCheck?.(result.provider, 'rejected');
     else if (result.code === 'no-credit') effects.onKeyCheck?.(result.provider, 'no-credit');
   }

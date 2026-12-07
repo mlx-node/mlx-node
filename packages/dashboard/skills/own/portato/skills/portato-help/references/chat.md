@@ -10,7 +10,7 @@ Sidebar in Control Panel (menu bar / tray icon > Open Control Panel…); `⌘K`/
 - Composer model menu: model and thinking effort (Off–Max, as offered).
 - Models: Install, Locate…, Delete model (in model panel).
 - Engine: start/stop, state, errors.
-- Web Search: DuckDuckGo without a key, Exa, DeepSeek, Brave, or Off; Firecrawl crawler or Off. DuckDuckGo with the crawler off reads approved result pages directly in Chat and Work. Provider keys in system keychain.
+- Web Search: DuckDuckGo without a key, Exa, DeepSeek, Brave, or Off; Firecrawl crawler or Off. Chat and Work share the same search provider and page reader: with DuckDuckGo and the crawler off, both read approved result pages directly; Firecrawl reads full pages in both. Provider keys stay in the system keychain.
 - Settings: Appearance (theme, colors, fonts), Data (Models, Traces, Runtime), Updates; version in header.
 - `settings.json` only: `autoStartInference` (`true`/`false`), `modelsDir` (full path, no `~`, or `null`). Edit only while Portato is quit (overwritten while running; existing models do not move).
 

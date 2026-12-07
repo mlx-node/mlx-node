@@ -1,6 +1,6 @@
 /**
  * The app data folder of Chat and Work (`~/.mlx-node/chat`). Every file the app writes here is metadata or a fixed
- * text, except `web-ledger/`, which holds the web addresses of live Chat sessions, `composer/<id>.json`, which holds
+ * text, except `web-ledger/`, which holds the web addresses of live Chat and Work sessions, `composer/<id>.json`, which holds
  * the messages the user queued (with their files) until they are sent, `never-allow.json`, which holds the words of
  * the commands the user never allows in a Work folder, `scratch-folders.json`, which holds the paths of the folders
  * Work without a folder made, `pdf-stage/` and `work-pdf/`, which hold the page images of the PDFs the PDF tool
@@ -10,11 +10,21 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { mlxNodeHome } from '../paths.js';
-import { WORK_GUARD_WIN_COMMAND, WORK_GUARD_WIN_SCRIPT } from './agent/profiles.js';
+import { renameSyncWithWinRetry } from './agent/address-ledger.js';
+import {
+  WORK_GUARD_WIN_COMMAND,
+  WORK_GUARD_WIN_SCRIPT,
+  WORK_WEB_GUARD_FLAG,
+  WORK_WEB_GUARD_POSIX_COMMAND,
+  WORK_WEB_GUARD_POSIX_SCRIPT,
+  WORK_WEB_GUARD_WIN_COMMAND,
+  WORK_WEB_GUARD_WIN_SCRIPT,
+} from './agent/profiles.js';
 
 export function defaultChatRoot(): string {
   return join(mlxNodeHome(), 'chat');
@@ -43,7 +53,7 @@ export interface ChatPaths {
   tmp: string;
   /** Work: the permission history files, one per conversation (metadata only; MCP lines name the server, never a value). */
   permissionLog: string;
-  /** Chat: one address ledger file per session the host knows, read by that session's `mlx_web` server. */
+  /** One address ledger file per session each host knows, read by that session's `mlx_web` server. */
   webLedger: string;
   /** One file per conversation with queued messages (`composer-store.ts`): the user's words, mode 0600. */
   composer: string;
@@ -120,7 +130,7 @@ export async function ensureChatDirs(paths: ChatPaths): Promise<void> {
   }
 }
 
-/** Creates the Work agent's process folder and the keyless web tools' private ledger directory before every start. */
+/** Creates the Work agent's process folder and the `mlx_web` private ledger directory before every start. */
 export async function ensureWorkProcessDir(paths: ChatPaths): Promise<void> {
   for (const dir of [paths.workProcess, paths.webLedger]) {
     await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -128,7 +138,10 @@ export async function ensureWorkProcessDir(paths: ChatPaths): Promise<void> {
   }
 }
 
-/** Writes the Work guard plugin (`plugin.json`, plus `ask.cmd` on Windows) before every Work agent start; a failure stops the start. */
+/**
+ * Writes the Work guard plugin (`plugin.json`, `ask-web.sh` on POSIX, `ask.cmd` + `ask-web.cmd` on Windows) before
+ * every Work agent start; a failure stops the start.
+ */
 export async function writeWorkGuard(
   paths: ChatPaths,
   manifest: string,
@@ -140,15 +153,57 @@ export async function writeWorkGuard(
   }
   if (platform === 'win32') {
     await writeFileAtomic(join(paths.workGuard, WORK_GUARD_WIN_COMMAND), WORK_GUARD_WIN_SCRIPT);
+    await writeFileAtomic(join(paths.workGuard, WORK_WEB_GUARD_WIN_COMMAND), WORK_WEB_GUARD_WIN_SCRIPT);
+  } else {
+    const webScript = join(paths.workGuard, WORK_WEB_GUARD_POSIX_COMMAND);
+    await writeFileAtomic(webScript, WORK_WEB_GUARD_POSIX_SCRIPT, 0o700);
+    await chmod(webScript, 0o700);
   }
   await writeFileAtomic(join(paths.workGuard, 'plugin.json'), manifest);
 }
 
-/** Temp file and rename in the same folder, mode 0600. */
-export async function writeFileAtomic(path: string, text: string): Promise<void> {
+/**
+ * Updates `<workGuard>/ask-web` synchronously with the session ids (and their subagents) whose `mlx_web` calls need
+ * Gmail web consent right now, or removes it when none do. Matching per session keeps unrelated Work sessions silent
+ * so user `PreToolUse` hooks keep working unimpeded.
+ */
+export function writeWorkWebGuardFlag(paths: ChatPaths, sessionIds: readonly string[]): void {
+  const flag = join(paths.workGuard, WORK_WEB_GUARD_FLAG);
+  const ids = [...new Set(sessionIds.filter((id) => id !== '' && !id.includes('\n') && !id.includes('\r')))];
+  if (ids.length === 0) {
+    try {
+      unlinkSync(flag);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        // Best effort: ignore unlink failure.
+      }
+    }
+    return;
+  }
+  const content = `${ids.flatMap((id) => [`"sessionId":${JSON.stringify(id)}`, `"session_id":${JSON.stringify(id)}`]).join('\n')}\n`;
+  const temp = `${flag}.${randomUUID()}.tmp`;
+  try {
+    mkdirSync(paths.workGuard, { recursive: true, mode: 0o700 });
+    writeFileSync(temp, content, { mode: 0o600, flag: 'wx' });
+    renameSyncWithWinRetry(temp, flag);
+  } catch {
+    // Best effort: the host's permission decision and `mlx_web`'s fail-closed gate still enforce consent.
+  } finally {
+    try {
+      unlinkSync(temp);
+    } catch {
+      // Renamed or never created.
+    }
+  }
+}
+
+/** Temp file and rename in the same folder, mode `mode` (default 0600). */
+export async function writeFileAtomic(path: string, text: string, mode = 0o600): Promise<void> {
   const temp = `${path}.${randomUUID()}.tmp`;
   try {
-    await writeFile(temp, text, { mode: 0o600, flag: 'wx' });
+    await writeFile(temp, text, { mode, flag: 'wx' });
+    if (mode !== 0o600) await chmod(temp, mode);
     await rename(temp, path);
   } finally {
     await unlink(temp).catch(() => {});
@@ -182,8 +237,17 @@ export async function removeChatPromptHistory(paths: ChatPaths): Promise<void> {
   for (const name of names) await unlinkQuiet(join(paths.chatSessions, name, 'prompt_history.jsonl'));
 }
 
-/** Every file of `web-ledger/` whose name `keep` refuses: ledgers of sessions an earlier run knew, and temp files. */
-export async function removeStaleLedgers(paths: ChatPaths, keep: (name: string) => boolean): Promise<void> {
+/**
+ * Every file of `web-ledger/` whose name `keep` refuses: ledgers of sessions an earlier run knew, and temp files.
+ * When `mode` is given, only files belonging to that mode are swept (`'work'` sweeps `'work-'` files; `'chat'` sweeps
+ * non-`'work-'` files, covering both `'chat-'` and legacy bare `<uuid>.json` files), so the two hosts never delete
+ * each other's live ledgers.
+ */
+export async function removeStaleLedgers(
+  paths: ChatPaths,
+  keep: (name: string) => boolean,
+  mode?: 'chat' | 'work',
+): Promise<void> {
   let names: string[];
   try {
     names = await readdir(paths.webLedger);
@@ -191,5 +255,9 @@ export async function removeStaleLedgers(paths: ChatPaths, keep: (name: string) 
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
     throw error;
   }
-  for (const name of names) if (!keep(name)) await unlinkQuiet(join(paths.webLedger, name));
+  for (const name of names) {
+    if (mode === 'work' && !name.startsWith('work-')) continue;
+    if (mode === 'chat' && name.startsWith('work-')) continue;
+    if (!keep(name)) await unlinkQuiet(join(paths.webLedger, name));
+  }
 }

@@ -106,8 +106,9 @@ through Portato this way.
 
 More accounts change none of this: a key reaches the accounts on for its mode, and nothing more.
 
-Chat: mail text leaves the computer only in a web call the person allowed on its card ([below](#web-calls-after-a-mail-read-chat)),
-or in any web call after a mail read once the person turned **Ask before web search** off.
+Chat and Work (`mlx_web`): mail text leaves the computer through `mlx_web` only in a web call the person allowed on its
+card ([below](#web-calls-after-a-mail-read)), or after the person turned **Ask before web search** off. In Work, shell
+commands and other tools still follow the Work permission mode.
 
 ## Platforms
 
@@ -249,22 +250,27 @@ Account rules (host, `GmailService.answer`; "on" = on for the session's mode now
 There is no send tool. Reads and drafts need no click: Chat approves them like the web tools, and Work allows them
 with no card for a session that has `mlx_gmail` (`workGmailAnswer` in `permissions.ts`).
 
-## Web calls after a mail read (Chat)
+## Web calls after a mail read
 
 An email is untrusted text. A prompt injection in it can make the model put mail text into a search query or a page
-address, and `mlx_web` would then send it to the search or crawl provider. So once a Chat conversation has Gmail search
-or read results in its context, of any account (approved in this run, or found in the entries it was loaded with; a
-rewind reads the kept entries again), each of its `mlx_web` calls waits for the person while **Ask before web search** is on (the
-default):
+address, and `mlx_web` would then send it to the search or crawl provider. So once a Chat or Work conversation has Gmail
+search or read results in its context, of any account (approved in this run, or found in the entries it was loaded with;
+a rewind reads the kept entries again), each of its `mlx_web` calls waits for the person while **Ask before web search**
+is on (the default):
 
 ```
 session/request_permission (web_search / web_fetch)
-  │ decideChatPermission: rows 1-4, row 8 (fetch text unreadable), then row 9:
+  │ Chat — decideChatPermission: rows 1-4, row 8 (fetch text unreadable), then row 9:
   │   mail read + askBeforeWeb + the provider of the tool is set
   │   input not an object, or longer than 100,000 characters ─▶ refused (arguments-unreadable), no card
   │   no reject-once offered ─▶ cancelled, session/cancel (row 2)
+  │ Work — decideWorkWebPermission (runs before Ask / Auto / Bypass):
+  │   mail read + askBeforeWeb + the provider of the tool is set
+  │   malformed call, unreadable/oversized input, or missing allow-once / reject-once ─▶ rejected/cancelled, no card
   ▼
-host: approvals + 1 (same cap as web calls), card { kind: 'web' } in session.interactions, owned by the typed turn
+host: Chat increments approvals + 1 (same cap as web calls);
+  │ card { kind: 'web' } in session.interactions, owned by the typed turn (Chat) or the calling owner —
+  │ typed turn, wake, or workflow run (Work, including subagent calls)
   │ pushed to the page: onInteraction ─▶ the conversation stream (`interaction`), and in the snapshot
   ▼
 POST /api/chat/conversations/:id/interactions/:iid  { web: 'allow' | 'always' | 'deny' }
@@ -279,15 +285,26 @@ POST /api/chat/conversations/:id/interactions/:iid  { web: 'allow' | 'always' | 
 - The notes the model gets: "The user did not allow this web search. Do not try it again. Answer without it." and
   "The user did not allow opening this page. …" (`WEB_SEARCH_DENIED_NOTE`, `WEB_FETCH_DENIED_NOTE`). The agent stores
   them as the user's message; the thread shows the web row as not sent, with no row for the note.
-- Nothing allows a call by default. Stop, the turn's 10 minute cap, the conversation's session going, the agent
+- Nothing allows a call by default. Stop, the turn's 10 minute cap (Chat), the conversation's session going, the agent
   stopping (app quit, restart) and the agent no longer waiting withdraw the card (`cancelled`). No window on the host
   stream for 60 s denies it with the note. Two calls open two cards; each needs its own answer.
 - No card, as before the mail read: the setting is off, or the tool's provider is not set (the tool sends nothing).
 - **Ask before web search** is in Settings › Integrations › Gmail (one switch for all accounts) and in
-  `GmailState.askBeforeWeb`. Always allow on a card turns it off for every Chat conversation. The first account added,
-  the last one disconnected, the end of access of the last connected one, and the v1 reset set it on again. The model
-  has no way to change it: only the switch (`PUT /api/gmail/switches {askBeforeWeb}`) and the card route do.
+  `GmailState.askBeforeWeb`. Always allow on a card turns it off for every Chat and Work conversation. The first account
+  added, the last one disconnected, the end of access of the last connected one, and the v1 reset set it on again. The
+  model has no way to change it: only the switch (`PUT /api/gmail/switches {askBeforeWeb}`) and the card route do.
 - With the setting off, a harmful email can make the model send mail text to the search or crawl provider. The
   person accepts that risk when they turn it off; the card and the switch say so.
 
-Work is not changed: its egress follows the permission mode the person picked.
+In Work, `mlx_web` calls are protected by **Ask before web search** in every permission mode (Ask, Auto, and Bypass
+alike; switching to Bypass also leaves open web cards waiting for approval). The Gmail broker tracks mail reads per
+session key before replying to `mlx_gmail`, switches that session's fail-closed `MLX_WEB_GATE` file
+(`web-ledger/work-<uuid>.gate`) to `ask` (failing closed with `GMAIL_ERROR gmail-error` if the gate file can neither be
+updated nor removed), and adds only that session and its subagents to the Work guard plugin's per-session `ask-web`
+matcher so unrelated Work sessions stay silent and user `PreToolUse` hooks keep working. Reloading or rewinding a Work
+session also scans referenced subagent transcripts (bounded BFS) so subagent-only mail reads restore `ask` and `ask-web`
+before `session/load`. Approving a Work web card writes one single-use SHA-256 digest grant (no plaintext query or URL on
+disk) into the session's gate file before settling `allow-once`, revokes it as soon as the call finishes, cancels, its
+turn/wake/run ends, or `mlx_web` is lost, and `mlx_web` itself rejects any unapproved, replayed, or unreadable-gate call
+with `WEB_ERROR blocked`. Work shell
+commands, user MCP servers, and other tools still follow the Work permission mode the person picked.

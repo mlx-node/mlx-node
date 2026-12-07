@@ -74,7 +74,7 @@ export interface Line {
   tone?: 'danger' | 'warning';
 }
 
-/** The "Chat" sentence of the Now panel, plus a line per selected provider whose key failed its check. */
+/** The summary sentence of the Now panel (Chat and Work), plus a line per selected provider whose key failed its check. */
 export function chatLines(data: ProvidersResponse): Line[] {
   const search = data.search;
   const fetch = data.fetch;
@@ -100,49 +100,6 @@ export function chatLines(data: ProvidersResponse): Line[] {
       lines.push({ text: fill(PROVIDERS.nowNoCredit, { provider: providerName(p.id) }), tone: 'warning' });
   }
   return lines;
-}
-
-export interface WorkPart {
-  text: string;
-  /** The selected bundle is not installed. */
-  missing: boolean;
-}
-
-/** The parts of the "Work" sentence: one per selected bundle, or the one "No web skills." part. */
-export function workParts(data: ProvidersResponse): WorkPart[] {
-  const parts: WorkPart[] = [];
-  for (const p of data.providers) {
-    if (!p.selected || p.auth === 'none') continue;
-    const provider = providerName(p.id);
-    if (p.id === 'firecrawl' && p.work.missing === 'firecrawl-cli') {
-      parts.push({ text: PROVIDERS.workNoCli, missing: true });
-      continue;
-    }
-    if (!p.skill.installed) {
-      parts.push({ text: fill(PROVIDERS.workMissing, { provider }), missing: true });
-      continue;
-    }
-    const n = p.skill.names.length;
-    parts.push({
-      text: n === 1 ? fill(PROVIDERS.workOneSkill, { provider }) : fill(PROVIDERS.workSkills, { n, provider }),
-      missing: false,
-    });
-  }
-  if (parts.length === 0 && data.search === 'duckduckgo' && data.fetch === 'direct') {
-    return [{ text: PROVIDERS.workDirect, missing: false }];
-  }
-  return parts.length === 0 ? [{ text: PROVIDERS.workNone, missing: false }] : parts;
-}
-
-/** The Work sentence as one string: parts joined with commas, one full stop. */
-export function workSentence(parts: readonly WorkPart[]): string {
-  const text = parts.map((part) => part.text).join(', ');
-  return text.endsWith('.') ? text : `${text}.`;
-}
-
-export function skillsForWork(p: ProviderState): string {
-  const n = p.skill.names.length;
-  return n === 1 ? PROVIDERS.oneSkillForWork : fill(PROVIDERS.skillsForWork, { n });
 }
 
 export type BadgeState = 'no-key' | 'ready' | 'checking' | 'valid' | 'unverified' | 'rejected' | 'no-credit';
@@ -187,20 +144,6 @@ export function checkedLine(p: ProviderState): string | null {
   return p.checkedAt === null ? null : fill(PROVIDERS.checked, { when: formatRelativeTime(p.checkedAt) });
 }
 
-/** `{repo} @ {7 chars} · {license}`, or "written by Portato" for an own bundle. */
-export function skillSource(p: ProviderState): string {
-  const up = p.skill.upstream;
-  if (up === null) return PROVIDERS.skillsOwn;
-  return fill(PROVIDERS.skillsSource, { repo: up.repo, commit: up.commit.slice(0, 7), license: up.license });
-}
-
-/** Whether this provider's key reaches the Work agent now: the selected search provider; Firecrawl when its skills do. */
-export function keyReachesWork(p: ProviderState): boolean {
-  if (p.auth === 'none') return false;
-  if (p.id === 'firecrawl') return p.configured && p.selected && p.work.ready;
-  return p.configured && p.selected;
-}
-
 /** The option of the Crawler list in use. */
 export type CrawlerValue = 'firecrawl' | 'off';
 
@@ -215,7 +158,7 @@ export function crawlerValue(data: Pick<ProvidersResponse, 'firecrawl'>): Crawle
   return data.firecrawl ? 'firecrawl' : 'off';
 }
 
-/** Who reads pages for Chat when the crawler is off: the search provider, Brave's excerpts, or nobody. */
+/** Who reads pages when the crawler is off: the search provider, Brave's excerpts, or nobody. */
 export function crawlerOffNote(search: SearchProviderId | null): string {
   if (search === null) return PROVIDERS.crawlerOffNone;
   if (search === 'brave') return PROVIDERS.crawlerOffExcerpts;
@@ -227,66 +170,28 @@ export interface Progress {
   /** Which part of the Use panel changed. */
   area: 'search' | 'firecrawl';
   text: string;
-  /** Skill names that were installed. */
+  /** Kept empty: web providers use the built-in MCP server rather than installed skills. */
   names: readonly string[];
   /** One sentence for the status region. */
   status: string;
 }
 
-function installedText(p: ProviderState, named: boolean): string {
-  const n = p.skill.names.length;
-  if (named) {
-    return fill(n === 1 ? PROVIDERS.installedNamedOne : PROVIDERS.installedNamed, { n, provider: providerName(p.id) });
-  }
-  return n === 1 ? PROVIDERS.installedOne : fill(PROVIDERS.installed, { n });
-}
-
-function removedText(p: ProviderState): string {
-  const n = p.skill.names.length;
-  return fill(n === 1 ? PROVIDERS.removedOne : PROVIDERS.removed, { n, provider: providerName(p.id) });
-}
-
-/**
- * The progress line of a change, read from the replies before and after it. "Installed" is said only when the reply
- * after the change reports the bundle installed.
- */
+/** The progress line of a change, read from the replies before and after it. */
 export function progressOf(before: ProvidersResponse, after: ProvidersResponse): Progress | null {
   if (before.search !== after.search) {
-    const old = before.search === null ? undefined : providerById(before, before.search);
-    const next = after.search === null ? undefined : providerById(after, after.search);
-    if (next?.auth === 'none') {
-      return {
-        area: 'search',
-        text: fill(PROVIDERS.keylessStatus, { provider: providerName(next.id) }),
-        names: [],
-        status: fill(PROVIDERS.keylessStatus, { provider: providerName(next.id) }),
-      };
+    if (after.search === null) {
+      return { area: 'search', text: PROVIDERS.offStatus, names: [], status: PROVIDERS.offStatus };
     }
-    if (next !== undefined && next.skill.installed) {
-      const names = next.skill.names;
-      const text = old === undefined ? installedText(next, false) : `${installedText(next, true)}. ${removedText(old)}`;
-      const status = fill(names.length === 1 ? PROVIDERS.selectedStatusOne : PROVIDERS.selectedStatus, {
-        provider: providerName(next.id),
-        n: names.length,
-      });
-      return { area: 'search', text, names, status };
-    }
-    if (next === undefined && old !== undefined) {
-      return { area: 'search', text: removedText(old), names: [], status: PROVIDERS.offStatus };
-    }
-    return null;
+    const next = providerById(after, after.search);
+    const text =
+      next?.auth === 'none'
+        ? fill(PROVIDERS.keylessStatus, { provider: providerName(next.id) })
+        : fill(PROVIDERS.selectedStatus, { provider: providerName(after.search) });
+    return { area: 'search', text, names: [], status: text };
   }
   if (before.firecrawl !== after.firecrawl) {
-    const fire = providerById(after, 'firecrawl');
-    const was = providerById(before, 'firecrawl');
-    if (after.firecrawl && fire !== undefined && fire.skill.installed) {
-      const text = installedText(fire, true);
-      return { area: 'firecrawl', text, names: fire.skill.names, status: `${text}.` };
-    }
-    if (!after.firecrawl && was !== undefined) {
-      const text = removedText(was);
-      return { area: 'firecrawl', text, names: [], status: text };
-    }
+    const text = after.firecrawl ? PROVIDERS.firecrawlOnStatus : PROVIDERS.firecrawlOffStatus;
+    return { area: 'firecrawl', text, names: [], status: text };
   }
   return null;
 }

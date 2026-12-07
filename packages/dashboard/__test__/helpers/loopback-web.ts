@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import type { ChatPaths } from '../../src/chat/paths.js';
 import { MemorySecretStore } from '../../src/chat/providers/secrets.js';
-import { ProvidersService, type ProvidersServiceOptions } from '../../src/chat/providers/service.js';
+import { ProvidersService } from '../../src/chat/providers/service.js';
 import { CHECK_OK, type FakeAnswer, type FakeRequest, startFakeProvider } from './fake-providers.js';
 
 const WEB_DIR = realpathSync(fileURLToPath(new URL('../../src/chat/web/', import.meta.url)));
@@ -70,16 +70,12 @@ function fetchedUrls(request: FakeRequest): string[] {
 }
 
 /** Writes the entry to `<paths.root>/tmp/loopback-web-server.mjs`; throws when the key is not taken. */
-export async function startLoopbackWeb(
-  paths: ChatPaths,
-  workPath: ProvidersServiceOptions['workPath'],
-): Promise<LoopbackWeb> {
+export async function startLoopbackWeb(paths: ChatPaths): Promise<LoopbackWeb> {
   const fake = await startFakeProvider(answer);
   const providers = new ProvidersService({
     paths,
     secrets: new MemorySecretStore(),
     baseUrls: { exa: fake.baseUrl, deepseek: fake.baseUrl, brave: fake.baseUrl, firecrawl: fake.baseUrl },
-    workPath,
   });
   const reply = await providers.putKey('exa', `loopback-${randomBytes(12).toString('hex')}`);
   if (!reply.saved || providers.chatWeb().fetchProvider !== 'exa') {

@@ -6,6 +6,7 @@
  * is redacted, and an open text holds back an end that could start a key.
  */
 
+import { lstatSync, readFileSync } from 'node:fs';
 import { lstat, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -67,6 +68,19 @@ export async function readAgentUpdates(dir: string | null): Promise<string> {
     const st = await lstat(path);
     if (!st.isFile() || st.size > MAX_UPDATES_BYTES) return '';
     return await readFile(path, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+/** Synchronous sibling of {@link readAgentUpdates}, used when rebuilding a rewound Work session's mail-read state. */
+export function readAgentUpdatesSync(dir: string | null): string {
+  if (dir === null) return '';
+  const path = join(dir, 'updates.jsonl');
+  try {
+    const st = lstatSync(path);
+    if (!st.isFile() || st.size > MAX_UPDATES_BYTES) return '';
+    return readFileSync(path, 'utf8');
   } catch {
     return '';
   }

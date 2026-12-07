@@ -35,7 +35,6 @@ export {
   type AppUpdateState,
   type AppUpdateStatus,
 } from './app-update.js';
-export { workCommandPath } from './chat/agent/work-path.js';
 export type {
   MetricsDistributions,
   MetricsModels,

@@ -17,23 +17,14 @@ export interface ProviderFacts {
 export interface ProviderState {
   id: ProviderId;
   role: 'search' | 'crawl';
-  /** Keyless providers are always ready to select. */
+  /** Whether this provider needs a Keychain secret. */
   auth: 'key' | 'none';
-  /** A key is in the Keychain, or this provider needs no key. */
+  /** A key is in the Keychain, or the provider is keyless. */
   configured: boolean;
   check: KeyCheck | null;
   /** Epoch ms. */
   checkedAt: number | null;
   selected: boolean;
-  /** Variable names used in Work. */
-  keyEnv: readonly string[];
-  skill: {
-    installed: boolean;
-    names: readonly string[];
-    upstream: { repo: string; commit: string; license: string } | null;
-  };
-  /** Whether this provider's skills are usable in Work. */
-  work: { ready: boolean; missing: 'firecrawl-cli' | null };
   facts: ProviderFacts | null;
 }
 

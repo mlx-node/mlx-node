@@ -194,18 +194,10 @@ describe('resolveLoginPath', () => {
     const base = { PATH: LAUNCHD_PATH, HOME: home, EXA_API_KEY: 'app-key' };
     const loginPath = await resolveLoginPath({ base, home, shell: '/bin/zsh', log: () => {} });
     expect(loginPath?.startsWith(`${join(home, 'rc')}:`)).toBe(true);
-    const env = workAgentEnv({ base, endpoint, agentHome: '/Users/dev/.mlx-agent', providerKeys: {}, loginPath });
+    const env = workAgentEnv({ base, endpoint, agentHome: '/Users/dev/.mlx-agent', loginPath });
     expect(env).not.toHaveProperty('EXA_API_KEY');
     expect(JSON.stringify(env)).not.toContain('rc-key');
     expect(env.PATH).toBe(mergePath(loginPath!, LAUNCHD_PATH));
-    const chosen = workAgentEnv({
-      base,
-      endpoint,
-      agentHome: '/Users/dev/.mlx-agent',
-      providerKeys: { EXA_API_KEY: 'sel' },
-      loginPath,
-    });
-    expect(chosen.EXA_API_KEY).toBe('sel');
   });
 
   // Mutations: no timeout (the call hangs), or only the shell killed (its `sleep` child lives on).

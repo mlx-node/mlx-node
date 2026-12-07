@@ -1,14 +1,16 @@
 /**
  * Permission answers. A "reject" answer ends the agent's whole turn, so Chat approves every call that can only reach
- * the `mlx_web` and `mlx_gmail` servers and rejects only what must stop the answer. Once a Chat conversation has read
- * mail, each of its `mlx_web` calls waits for the user ({@link WebAsk}) while the Gmail setting asks before web search:
- * an email is untrusted text, and a call could carry mail text to a provider. Work allows the `mlx_gmail` reads and
- * drafts with no card ({@link gmailCall}): there is no send tool. Options are always chosen by exact `optionId`, never
- * by kind: the agent offers `enable-always-approve` with kind `allow_once`.
+ * the `mlx_web` and `mlx_gmail` servers and rejects only what must stop the answer. Once a Chat or Work conversation
+ * has read mail, each of its `mlx_web` calls waits for the user ({@link WebAsk}) while the Gmail setting asks before
+ * web search: an email is untrusted text, and a call could carry mail text to a provider. Work allows `mlx_gmail`
+ * reads and drafts ({@link gmailCall}) and valid `mlx_web` calls ({@link decideWorkWebPermission}) with no card.
+ * Options are always chosen by exact `optionId`, never by kind: the agent offers `enable-always-approve` with kind
+ * `allow_once`.
  */
 
 import { posix, win32 } from 'node:path';
 
+import { mcpOutputText } from '../../agent-sessions/mcp-output.js';
 import type { TranscriptEntry } from '../../agent-sessions/types.js';
 import type { PermissionRequest, PromptResultFacts } from '../acp/messages.js';
 import { parsePages, PDF_READER_PAGES } from '../attachment-rule.js';
@@ -194,6 +196,40 @@ export function mailReadCall(req: PermissionRequest): boolean {
 }
 
 /**
+ * Whether a live `tool_call` or `tool_call_update` is a Gmail search/read call or carries a Gmail search/read result
+ * (covers `mlx_gmail` calls that skipped ACP permission through a saved MCP grant).
+ */
+export function updateReadsMail(update: Record<string, unknown>): boolean {
+  const kind = update.sessionUpdate;
+  if (kind !== 'tool_call' && kind !== 'tool_call_update') return false;
+  const meta = isPlainObject(update._meta) ? update._meta : null;
+  const tool = meta !== null && isPlainObject(meta['x.ai/tool']) ? meta['x.ai/tool'] : null;
+  const toolName = tool !== null && typeof tool.name === 'string' ? tool.name : null;
+  if (toolName !== null && MAIL_READ_TOOLS.includes(toolName)) return true;
+  const rawInput = isPlainObject(update.rawInput) ? update.rawInput : null;
+  if (rawInput !== null && typeof rawInput.tool_name === 'string' && MAIL_READ_TOOLS.includes(rawInput.tool_name)) {
+    return true;
+  }
+  const output = mcpOutputText(update.rawOutput);
+  if (output !== null && (output.text.startsWith('GMAIL_SEARCH ') || output.text.startsWith('GMAIL_THREAD '))) {
+    return true;
+  }
+  if (Array.isArray(update.content)) {
+    for (const block of update.content) {
+      if (!isPlainObject(block)) continue;
+      const text =
+        typeof block.text === 'string'
+          ? block.text
+          : isPlainObject(block.content) && typeof block.content.text === 'string'
+            ? block.content.text
+            : null;
+      if (text !== null && (text.startsWith('GMAIL_SEARCH ') || text.startsWith('GMAIL_THREAD '))) return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Whether a conversation's entries hold mail: a Gmail search or read result, or a call of either (its result may be in
  * the context even when the entry has none). A false match only makes web calls ask first.
  */
@@ -206,6 +242,12 @@ export function entriesReadMail(entries: readonly TranscriptEntry[]): boolean {
     if (entry.name === 'use_tool' && MAIL_READ_TOOLS.some((tool) => (entry.input ?? '').includes(tool))) return true;
   }
   return false;
+}
+
+/** A call, in either shape, of one of the two `mlx_web` tools; null for anything else. */
+export function webCall(req: PermissionRequest): WebCallShape | null {
+  const call = webCallShape(req);
+  return call !== null && (WEB_TOOL_KEYS as readonly string[]).includes(call.toolName) ? call : null;
 }
 
 /** A call, in either shape, of one of the three `mlx_gmail` tools; null for anything else. */
@@ -222,6 +264,77 @@ export function workGmailAnswer(req: PermissionRequest, sessionHasGmail: boolean
   if (!sessionHasGmail || gmailCall(req) === null) return null;
   const once = req.options.some((o) => o.optionId === ALLOW_ONCE_OPTION_ID && o.kind === 'allow_once');
   return once ? { outcome: 'selected', optionId: ALLOW_ONCE_OPTION_ID } : null;
+}
+
+export interface WorkWebPermissionContext {
+  /** The Work session has `mlx_web` enabled. */
+  sessionHasWeb: boolean;
+  /** The conversation has Gmail search or read results in its context (this run or its history). */
+  mailRead: boolean;
+  /** The Gmail setting: a web call after a mail read waits for the user. */
+  askBeforeWeb: boolean;
+  /** The session's `mlx_web` providers; `none` when a keyed provider has no key. */
+  web: { search: string; fetch: string };
+}
+
+export type WorkWebPermissionDecision =
+  | { kind: 'approve'; answer: PermissionAnswer }
+  | { kind: 'reject'; answer: PermissionAnswer }
+  | { kind: 'ask'; ask: WebAsk };
+
+export function targetsWebTool(req: PermissionRequest): boolean {
+  const webTools = WEB_TOOL_KEYS as readonly string[];
+  if (req.tool?.name != null && webTools.includes(req.tool.name)) return true;
+  return (
+    isPlainObject(req.rawInput) &&
+    typeof req.rawInput.tool_name === 'string' &&
+    webTools.includes(req.rawInput.tool_name)
+  );
+}
+
+function isOwnWorkGuardAsk(req: PermissionRequest): boolean {
+  return req.hookAsk !== undefined && isWorkGuardHook(req.hookAsk.hookName) && req.hookAsk.reason === null;
+}
+
+/**
+ * Work: the decision for an `mlx_web` call of a session that has the server. Valid calls get `allow-once` with no
+ * card, unless the session has read mail and `askBeforeWeb` is on (then a {@link WebAsk} card waits for the user), or
+ * a user `PreToolUse` hook asked for confirmation (then null lets Work's permission card show the hook's reason).
+ * Malformed `mlx_web` calls and unreadable `web_fetch` inputs are rejected so Bypass mode cannot silently approve
+ * them. Null for non-`mlx_web` calls, sessions without `mlx_web`, helper requests (`req.requester !== null`, because a
+ * custom helper can shadow `mlx_web` with its own MCP server), user hook asks, or valid calls where `allow-once` is
+ * not offered.
+ */
+export function decideWorkWebPermission(
+  req: PermissionRequest,
+  ctx: WorkWebPermissionContext,
+): WorkWebPermissionDecision | null {
+  if (!ctx.sessionHasWeb || req.requester !== null) return null;
+  const canReject = req.options.some((o) => o.optionId === REJECT_ONCE_OPTION_ID);
+  const rejectOrCancel: PermissionAnswer = canReject ? selected(REJECT_ONCE_OPTION_ID) : CANCELLED;
+  const call = webCall(req);
+  if (call === null) {
+    return targetsWebTool(req) ? { kind: 'reject', answer: rejectOrCancel } : null;
+  }
+  if (call.toolName === 'mlx_web__web_fetch' && call.input.kind === 'unreadable') {
+    return { kind: 'reject', answer: rejectOrCancel };
+  }
+  const canAllow = req.options.some((o) => o.optionId === ALLOW_ONCE_OPTION_ID && o.kind === 'allow_once');
+  if (ctx.mailRead && ctx.askBeforeWeb) {
+    const tool = call.toolName === 'mlx_web__web_fetch' ? 'fetch' : 'search';
+    const provider = tool === 'search' ? ctx.web.search : ctx.web.fetch;
+    if (provider !== 'none') {
+      // The card must show what the tool receives: anything it cannot show whole is refused, never asked.
+      if (call.input.kind !== 'object' || !webArgsShowable(call.input.value) || !canReject || !canAllow) {
+        return { kind: 'reject', answer: rejectOrCancel };
+      }
+      return { kind: 'ask', ask: { tool, provider, input: call.input.value } };
+    }
+  }
+  if (req.hookAsk !== undefined && !isOwnWorkGuardAsk(req)) {
+    return null;
+  }
+  return canAllow ? { kind: 'approve', answer: selected(ALLOW_ONCE_OPTION_ID) } : null;
 }
 
 const selected = (optionId: string): PermissionAnswer => ({ outcome: 'selected', optionId });
@@ -484,10 +597,10 @@ export function showableWhole(req: PermissionRequest): boolean {
 
 /** The request title without the line the agent appends for the app's own guard hook; any other hook's line stays. */
 function cardTitle(req: PermissionRequest): string {
-  if (req.hookAsk === undefined || !isWorkGuardHook(req.hookAsk.hookName) || req.hookAsk.reason !== null) {
+  if (!isOwnWorkGuardAsk(req)) {
     return req.title;
   }
-  const line = ` — hook '${req.hookAsk.hookName}' asks for confirmation`;
+  const line = ` — hook '${req.hookAsk!.hookName}' asks for confirmation`;
   return req.title.endsWith(line) ? req.title.slice(0, req.title.length - line.length) : req.title;
 }
 

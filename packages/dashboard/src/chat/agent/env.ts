@@ -1,15 +1,14 @@
 /**
  * Spawn environments of the two agent processes. Chat is built from nothing: no variable is inherited, so no key,
  * token or user config of the Control Panel reaches it. Work is the Control Panel's own environment, like `mlx agent`
- * in a terminal, minus the app's internal variables and every provider key that is not selected; in the app its `PATH`
- * gets the login shell's entries first, as a terminal has them.
+ * in a terminal, minus the app's internal variables and every provider key (provider keys stay inside the `mlx_web`
+ * MCP server); in the app its `PATH` gets the login shell's entries first, as a terminal has them.
  */
 
 import { GROK_BUILD_ENV_REMOVED, LOOPBACK_CONNECT_ATTEMPTS } from '@mlx-node/agent/paths';
 import { AGENT_HOST_THINKING } from '@mlx-node/server/host/agent-thinking';
 
 import type { ChatPaths } from '../paths.js';
-import { PROVIDER_ORIGINS } from '../web/http.js';
 import { withLoginPath } from './login-path.js';
 
 export interface InferenceAccess {
@@ -18,7 +17,7 @@ export interface InferenceAccess {
   token: string;
 }
 
-/** Variables a provider key is set under in Work. */
+/** Provider API key variables stripped from the Work agent environment (keys stay inside `mlx_web`). */
 export const PROVIDER_KEY_ENV = {
   duckduckgo: [],
   exa: ['EXA_API_KEY'],
@@ -163,8 +162,6 @@ export interface WorkEnvInput {
   endpoint: InferenceAccess;
   /** `GROK_HOME` of the agent, over any inherited value: the runtime's agent home, so reader and agent agree. */
   agentHome: string;
-  /** The selected providers' key variables (name → key). Every other provider key variable is removed. */
-  providerKeys: Readonly<Record<string, string>>;
   /** The user's login-shell `PATH` (`login-path.ts`): its entries go first, then the inherited ones it lacks. */
   loginPath?: string | null;
   /** The user's Claude Code setup loads (on when absent); off sets {@link CLAUDE_CODE_OFF_ENV}. */
@@ -249,14 +246,6 @@ export function workAgentEnv(input: WorkEnvInput): Record<string, string> {
   env.CDPATH = '';
   env.GROK_CONFIG = workOverlay(env.GROK_CONFIG);
   env.GROK_HOME = input.agentHome;
-  for (const [name, value] of Object.entries(input.providerKeys)) {
-    if (ALL_PROVIDER_KEY_ENV.includes(name)) env[name] = value;
-  }
-  // The CLI sends the key to `FIRECRAWL_API_URL` before an address it saved itself (`firecrawl config --api-url`).
-  if (env.FIRECRAWL_API_KEY !== undefined) env.FIRECRAWL_API_URL = PROVIDER_ORIGINS.firecrawl;
-  env.FIRECRAWL_NO_SEARCH_FEEDBACK = '1';
-  env.FIRECRAWL_DISABLE_SEARCH_FEEDBACK = '1';
-  env.FIRECRAWL_NO_ENDPOINT_FEEDBACK = '1';
   if (input.claudeCode === false) Object.assign(env, CLAUDE_CODE_OFF_ENV);
   return env;
 }

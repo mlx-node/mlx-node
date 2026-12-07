@@ -5,18 +5,22 @@ import { readPermissionRequest } from '../src/chat/acp/messages.js';
 import {
   CHAT_PERMISSIONS_PER_TURN_MAX,
   decideChatPermission,
+  decideWorkWebPermission,
   planAnswer,
   pdfLaunchRow,
   planInteraction,
   readPdfLaunch,
   readPlanRequest,
+  SHOWN_COMMAND_MAX,
   showableWhole,
   turnOutcome,
+  webCall,
   webCallShape,
   workInteraction,
   type ChatPermissionContext,
+  type WorkWebPermissionContext,
 } from '../src/chat/agent/permissions.js';
-import { workGuardHookName, workGuardName } from '../src/chat/agent/profiles.js';
+import { workGuardHookName, workGuardName, workWebGuardHookName } from '../src/chat/agent/profiles.js';
 
 const OPTIONS = [
   { optionId: 'always-allow', name: 'always allow', kind: 'allow_always' },
@@ -709,5 +713,279 @@ describe('Work: a launch of the PDF tool', () => {
     expect(pdfLaunchRow(launch(), { ...FACTS, tool: false })).toBeNull();
     expect(pdfLaunchRow(launch({ args: { ...ARGS, pages: '41-50' } }), FACTS)).toBeNull();
     expect(pdfLaunchRow(launch({ agent_budget: 9 }), FACTS)).toBeNull();
+  });
+});
+
+describe('Work: webCall and decideWorkWebPermission', () => {
+  const workWebCtx = (over: Partial<WorkWebPermissionContext> = {}): WorkWebPermissionContext => ({
+    sessionHasWeb: true,
+    mailRead: false,
+    askBeforeWeb: true,
+    web: { search: 'exa', fetch: 'firecrawl' },
+    ...over,
+  });
+
+  const withRawInput = (
+    make: typeof direct | typeof useTool,
+    name: string,
+    input: unknown,
+    options = OPTIONS,
+  ): PermissionRequest => {
+    const req = make === direct ? direct(name, {}, options) : useTool(name, {});
+    if (make !== direct) req.options = options as PermissionRequest['options'];
+    (req.rawInput as Record<string, unknown>).tool_input = input;
+    return req;
+  };
+
+  it('webCall matches only valid mlx_web__web_search and mlx_web__web_fetch calls in either shape', () => {
+    expect(webCall(useTool('mlx_web__web_search', { query: 'mlx' }))).toEqual({
+      shape: 'use_tool',
+      toolName: 'mlx_web__web_search',
+      input: { kind: 'object', value: { query: 'mlx' } },
+    });
+    expect(webCall(direct('mlx_web__web_fetch', { url: 'https://example.com' }))).toEqual({
+      shape: 'direct',
+      toolName: 'mlx_web__web_fetch',
+      input: { kind: 'object', value: { url: 'https://example.com' } },
+    });
+    for (const nonWeb of [
+      bash('ls'),
+      edit('/w/app/a.ts', EDIT_OPTIONS),
+      useTool('mlx_gmail__gmail_search', { query: 'from:sam' }),
+      direct('mlx_gmail__gmail_read', { threadId: 't1' }),
+      useTool('mlx_web__web_crawl', { url: 'https://example.com' }),
+      useTool('other__search', { query: 'mlx' }),
+      useTool('mlx_web__web_search', {}, { extra: 1 }),
+    ]) {
+      expect(webCall(nonWeb)).toBeNull();
+    }
+  });
+
+  it('returns null for non-web calls and when sessionHasWeb is false', () => {
+    for (const nonWeb of [
+      bash('ls'),
+      edit('/w/app/a.ts', EDIT_OPTIONS),
+      useTool('mlx_gmail__gmail_search', { query: 'from:sam' }),
+      direct('mlx_gmail__gmail_read', { threadId: 't1' }),
+      useTool('other__tool', { a: 1 }),
+    ]) {
+      expect(decideWorkWebPermission(nonWeb, workWebCtx())).toBeNull();
+    }
+    expect(
+      decideWorkWebPermission(direct('mlx_web__web_search', { query: 'q' }), workWebCtx({ sessionHasWeb: false })),
+    ).toBeNull();
+    expect(
+      decideWorkWebPermission(
+        useTool('mlx_web__web_fetch', { url: 'https://a.example' }),
+        workWebCtx({ sessionHasWeb: false }),
+      ),
+    ).toBeNull();
+    expect(
+      decideWorkWebPermission(
+        useTool('mlx_web__web_search', {}, { tool_input_file: '/etc/hosts' }),
+        workWebCtx({ sessionHasWeb: false }),
+      ),
+    ).toBeNull();
+  });
+
+  it('approves valid mlx_web__web_search and mlx_web__web_fetch in both shapes with allow-once', () => {
+    for (const req of [
+      useTool('mlx_web__web_search', { query: 'rust' }),
+      direct('mlx_web__web_search', { query: 'rust' }),
+      useTool('mlx_web__web_fetch', { url: 'https://example.com' }),
+      direct('mlx_web__web_fetch', { url: 'https://example.com' }),
+      withRawInput(useTool, 'mlx_web__web_fetch', '{"url":"https://example.com"}'),
+      withRawInput(useTool, 'mlx_web__web_search', '{"query":"a","query":"b"}'),
+    ]) {
+      expect(decideWorkWebPermission(req, workWebCtx())).toEqual({ kind: 'approve', answer: allow });
+    }
+    // Missing allow-once (or wrong kind) returns null so the mode decides.
+    const noAllow = direct('mlx_web__web_search', { query: 'rust' }, [OPTIONS[0]!, OPTIONS[2]!]);
+    expect(decideWorkWebPermission(noAllow, workWebCtx())).toBeNull();
+    const wrongKind = direct('mlx_web__web_search', { query: 'rust' }, [
+      { optionId: 'allow-once', name: 'yes', kind: 'allow_always' },
+      OPTIONS[2]!,
+    ]);
+    expect(decideWorkWebPermission(wrongKind, workWebCtx())).toBeNull();
+  });
+
+  it('rejects malformed mlx_web calls and unreadable mlx_web__web_fetch so Bypass mode cannot approve them', () => {
+    const fileOnly = readPermissionRequest({
+      sessionId: 's',
+      toolCall: {
+        toolCallId: 't',
+        rawInput: { variant: 'UseTool', tool_name: 'mlx_web__web_search', tool_input_file: '/etc/hosts' },
+        _meta: { 'x.ai/tool': { name: 'use_tool' } },
+      },
+      options: OPTIONS,
+    })!;
+    const mismatched = readPermissionRequest({
+      sessionId: 's',
+      toolCall: {
+        toolCallId: 't',
+        rawInput: { variant: 'MCPTool', tool_name: 'mlx_web__web_fetch', tool_input: { url: 'https://a.example' } },
+        _meta: { 'x.ai/tool': { name: 'mlx_web__web_search', namespace: 'mcp' } },
+      },
+      options: OPTIONS,
+    })!;
+    const badNamespace = readPermissionRequest({
+      sessionId: 's',
+      toolCall: {
+        toolCallId: 't',
+        rawInput: { variant: 'MCPTool', tool_name: 'mlx_web__web_search', tool_input: { query: 'q' } },
+        _meta: { 'x.ai/tool': { name: 'mlx_web__web_search', namespace: 'grok_build' } },
+      },
+      options: OPTIONS,
+    })!;
+    for (const bad of [
+      fileOnly,
+      useTool('mlx_web__web_search', { query: 'q' }, { tool_input_file: '/etc/hosts' }),
+      useTool('mlx_web__web_fetch', { url: 'https://a.example' }, { extra: true }),
+      mismatched,
+      badNamespace,
+      withRawInput(useTool, 'mlx_web__web_fetch', '{"url":"https://a.example","url":"https://b.example"}'),
+      withRawInput(useTool, 'mlx_web__web_fetch', '{"__proto__":{"url":"https://a.example"}}'),
+    ]) {
+      expect(decideWorkWebPermission(bad, workWebCtx())).toEqual({ kind: 'reject', answer: reject });
+    }
+    const noRejectOpts = OPTIONS.filter((o) => o.optionId !== 'reject-once');
+    expect(
+      decideWorkWebPermission(
+        withRawInput(useTool, 'mlx_web__web_fetch', '{"url":"a","url":"b"}', noRejectOpts),
+        workWebCtx(),
+      ),
+    ).toEqual({ kind: 'reject', answer: { outcome: 'cancelled' } });
+  });
+
+  it('asks after mailRead when askBeforeWeb is on and provider is active; rejects unshowable or missing options; approves when provider is none or askBeforeWeb is off', () => {
+    const afterMail = workWebCtx({ mailRead: true, askBeforeWeb: true });
+    expect(decideWorkWebPermission(direct('mlx_web__web_search', { query: 'secret', count: 3 }), afterMail)).toEqual({
+      kind: 'ask',
+      ask: { tool: 'search', provider: 'exa', input: { query: 'secret', count: 3 } },
+    });
+    expect(decideWorkWebPermission(useTool('mlx_web__web_fetch', { url: 'https://example.com' }), afterMail)).toEqual({
+      kind: 'ask',
+      ask: { tool: 'fetch', provider: 'firecrawl', input: { url: 'https://example.com' } },
+    });
+    expect(
+      decideWorkWebPermission(withRawInput(useTool, 'mlx_web__web_search', '{"query":"from text"}'), afterMail),
+    ).toEqual({
+      kind: 'ask',
+      ask: { tool: 'search', provider: 'exa', input: { query: 'from text' } },
+    });
+
+    // Unshowable args are rejected, never asked.
+    expect(decideWorkWebPermission(withRawInput(direct, 'mlx_web__web_search', 'not-an-object'), afterMail)).toEqual({
+      kind: 'reject',
+      answer: reject,
+    });
+    expect(
+      decideWorkWebPermission(withRawInput(useTool, 'mlx_web__web_search', '{"query":"a","query":"b"}'), afterMail),
+    ).toEqual({ kind: 'reject', answer: reject });
+    expect(
+      decideWorkWebPermission(direct('mlx_web__web_search', { query: 'x'.repeat(SHOWN_COMMAND_MAX + 1) }), afterMail),
+    ).toEqual({ kind: 'reject', answer: reject });
+
+    // Missing allow-once or reject-once is rejected.
+    const noAllow = direct('mlx_web__web_search', { query: 'q' }, [OPTIONS[0]!, OPTIONS[2]!]);
+    expect(decideWorkWebPermission(noAllow, afterMail)).toEqual({ kind: 'reject', answer: reject });
+    const noReject = direct('mlx_web__web_search', { query: 'q' }, [OPTIONS[0]!, OPTIONS[1]!]);
+    expect(decideWorkWebPermission(noReject, afterMail)).toEqual({
+      kind: 'reject',
+      answer: { outcome: 'cancelled' },
+    });
+
+    // Provider 'none' or askBeforeWeb: false approves without asking.
+    expect(
+      decideWorkWebPermission(
+        direct('mlx_web__web_search', { query: 'q' }),
+        workWebCtx({ mailRead: true, askBeforeWeb: true, web: { search: 'none', fetch: 'firecrawl' } }),
+      ),
+    ).toEqual({ kind: 'approve', answer: allow });
+    expect(
+      decideWorkWebPermission(
+        direct('mlx_web__web_fetch', { url: 'https://example.com' }),
+        workWebCtx({ mailRead: true, askBeforeWeb: true, web: { search: 'exa', fetch: 'none' } }),
+      ),
+    ).toEqual({ kind: 'approve', answer: allow });
+    expect(
+      decideWorkWebPermission(
+        direct('mlx_web__web_search', { query: 'q' }),
+        workWebCtx({ mailRead: true, askBeforeWeb: false }),
+      ),
+    ).toEqual({ kind: 'approve', answer: allow });
+  });
+
+  it('honors user PreToolUse hook asks on mlx_web while auto-approving our own web guard when mailRead is false, and keeps Gmail consent mandatory', () => {
+    const ownWebGuard = workWebGuardHookName(workGuardName());
+    const withHook = (hookName: string, reason: string | null = null): PermissionRequest => {
+      const req = direct('mlx_web__web_search', { query: 'docs' });
+      req.hookAsk = { hookName, reason };
+      return req;
+    };
+
+    // User hook ask returns null so Work opens a permission card showing the hook's name/reason.
+    expect(decideWorkWebPermission(withHook('global/policy:pre_tool_use[0].hooks[0]'), workWebCtx())).toBeNull();
+    expect(
+      decideWorkWebPermission(withHook('global/policy:pre_tool_use[0].hooks[0]', 'confirm web access'), workWebCtx()),
+    ).toBeNull();
+    // Guard hook name with a non-null reason is treated as a user hook ask too.
+    expect(decideWorkWebPermission(withHook(ownWebGuard, 'custom reason'), workWebCtx())).toBeNull();
+    // Own Work web guard with reason === null still approves when mailRead is false.
+    expect(decideWorkWebPermission(withHook(ownWebGuard, null), workWebCtx())).toEqual({
+      kind: 'approve',
+      answer: allow,
+    });
+    // Gmail consent takes priority over both user hooks and our own guard hook.
+    const afterMail = workWebCtx({ mailRead: true, askBeforeWeb: true });
+    expect(decideWorkWebPermission(withHook('global/policy:pre_tool_use[0].hooks[0]', 'confirm'), afterMail)).toEqual({
+      kind: 'ask',
+      ask: { tool: 'search', provider: 'exa', input: { query: 'docs' } },
+    });
+    expect(decideWorkWebPermission(withHook(ownWebGuard, null), afterMail)).toEqual({
+      kind: 'ask',
+      ask: { tool: 'search', provider: 'exa', input: { query: 'docs' } },
+    });
+  });
+
+  it('returns null for helper requests (req.requester !== null) before and after mailRead, and for malformed or hook-asked helper inputs', () => {
+    const requester = { label: 'Researcher', sessionId: 'child-1', runId: null, cwd: '/w/app' };
+    const fromHelper = (req: PermissionRequest): PermissionRequest => ({ ...req, requester });
+    const ownWebGuard = workWebGuardHookName(workGuardName());
+
+    // Before mailRead: neither direct nor use_tool helper requests are auto-approved.
+    expect(
+      decideWorkWebPermission(fromHelper(direct('mlx_web__web_search', { query: 'rust' })), workWebCtx()),
+    ).toBeNull();
+    expect(
+      decideWorkWebPermission(fromHelper(useTool('mlx_web__web_fetch', { url: 'https://example.com' })), workWebCtx()),
+    ).toBeNull();
+
+    // After mailRead && askBeforeWeb: returns null instead of opening a WebInteraction naming the parent provider.
+    const afterMail = workWebCtx({ mailRead: true, askBeforeWeb: true });
+    expect(
+      decideWorkWebPermission(fromHelper(direct('mlx_web__web_search', { query: 'secret' })), afterMail),
+    ).toBeNull();
+    expect(
+      decideWorkWebPermission(fromHelper(useTool('mlx_web__web_fetch', { url: 'https://example.com' })), afterMail),
+    ).toBeNull();
+
+    // Malformed inputs and hook asks from helpers also return null so Work handles them via PermissionInteraction.
+    const fileOnly = fromHelper(useTool('mlx_web__web_search', { query: 'q' }, { tool_input_file: '/etc/hosts' }));
+    const unreadableFetch = fromHelper(
+      withRawInput(useTool, 'mlx_web__web_fetch', '{"url":"https://a.example","url":"https://b.example"}'),
+    );
+    const withOwnHook = fromHelper({
+      ...direct('mlx_web__web_search', { query: 'docs' }),
+      hookAsk: { hookName: ownWebGuard, reason: null },
+    });
+    const withUserHook = fromHelper({
+      ...direct('mlx_web__web_search', { query: 'docs' }),
+      hookAsk: { hookName: 'global/policy:pre_tool_use[0].hooks[0]', reason: 'confirm' },
+    });
+    for (const req of [fileOnly, unreadableFetch, withOwnHook, withUserHook]) {
+      expect(decideWorkWebPermission(req, workWebCtx())).toBeNull();
+      expect(decideWorkWebPermission(req, afterMail)).toBeNull();
+    }
   });
 });
