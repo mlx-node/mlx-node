@@ -3910,10 +3910,10 @@ mod tests {
         let hydration = hydration.expect("non-empty staged migration must return SsdKvHydration");
 
         // Before `hydrate_from_staging`: no blocks marked on_disk or pre-faulted.
-        for layer in 0..NUM_LAYERS {
-            assert!(pool.layers[layer].on_disk.iter().all(|&b| b == 0));
-            assert_eq!(pool.layers[layer].logical_to_slot[8], -1);
-            assert!(!pool.layers[layer].evicted_any);
+        for layer_slots in &pool.layers {
+            assert!(layer_slots.on_disk.iter().all(|&b| b == 0));
+            assert_eq!(layer_slots.logical_to_slot[8], -1);
+            assert!(!layer_slots.evicted_any);
         }
 
         // Verify the deterministic hydration barrier triggers during `hydrate_from_staging`.
@@ -3938,12 +3938,12 @@ mod tests {
             obs.join().unwrap();
         });
 
-        for layer in 0..NUM_LAYERS {
-            assert!(pool.layers[layer].on_disk[..9].iter().all(|&b| b == 1));
-            assert_eq!(pool.layers[layer].logical_to_slot[8], 0);
-            assert_eq!(pool.layers[layer].slot_to_logical[0], 8);
-            assert_eq!(pool.layers[layer].dirty[0], 1);
-            assert!(pool.layers[layer].evicted_any);
+        for layer_slots in &pool.layers {
+            assert!(layer_slots.on_disk[..9].iter().all(|&b| b == 1));
+            assert_eq!(layer_slots.logical_to_slot[8], 0);
+            assert_eq!(layer_slots.slot_to_logical[0], 8);
+            assert_eq!(layer_slots.dirty[0], 1);
+            assert!(layer_slots.evicted_any);
         }
     }
 }

@@ -3432,3 +3432,472 @@ fn ssd_kv_failed_short_image_turn_preserves_other_owners_warm_ssd_cache() {
         );
     }
 }
+
+fn synthetic_ssd_kv_draft(
+    cfg: &config::Config,
+) -> Arc<mlx_core::models::qwen3_5::dflash2::DFlash2Model> {
+    let target = mlx_core::models::qwen3_5::config::Qwen3_5Config {
+        rope_scaling: None,
+        qwen35_gguf_gdn_layout: None,
+        kv_format: None,
+        vocab_size: cfg.vocab_size as i32,
+        hidden_size: cfg.hidden_size as i32,
+        num_layers: cfg.num_hidden_layers as i32,
+        num_heads: 4,
+        num_kv_heads: 2,
+        intermediate_size: 64,
+        rms_norm_eps: cfg.rms_norm_eps,
+        head_dim: 8,
+        tie_word_embeddings: false,
+        attention_bias: false,
+        max_position_embeddings: cfg.max_position_embeddings as i32,
+        pad_token_id: 0,
+        eos_token_id: 2,
+        bos_token_id: 1,
+        linear_num_value_heads: 2,
+        linear_num_key_heads: 2,
+        linear_key_head_dim: 8,
+        linear_value_head_dim: 8,
+        linear_conv_kernel_dim: 4,
+        full_attention_interval: 4,
+        partial_rotary_factor: 0.25,
+        rope_theta: 10_000.0,
+        paged_cache_memory_mb: None,
+        paged_block_size: None,
+        n_mtp_layers: 0,
+    };
+    unsafe { mlx_sys::mlx_seed(0x55D0_F1A5) };
+    Arc::new(
+        mlx_core::models::qwen3_5::dflash2::tiny_dflash2_model_with_block(
+            &target,
+            mlx_core::models::qwen3_5::dflash2::DFLASH2_DRAFT_PROPOSALS,
+        )
+        .unwrap(),
+    )
+}
+
+/// Regression Test 19 (PR #517 Codex P2): When a short exclusive DFlash2
+/// speculative turn starts on in-RAM `LayerKVPool` (e.g., an image turn or
+/// omitted rest-of-window budget turn) and generation crosses `LayerKVPool`'s
+/// physical ceiling mid-speculation, `BarrierKvReclaimer::ensure_kv_headroom`
+/// MUST migrate live KV to `SsdKvPool` (instead of letting
+/// `reserve_cycle_lookahead` return `Ok(false)` / exhaust), disable tree verify
+/// near the physical boundary and once on `SsdKvPool`, record evicted parked
+/// peers in `evicted_barrier_seqs`, and continue DFlash2 verify/commit/decode
+/// past `physical_limit` with 100% bit-exact parity against an in-RAM reference.
+#[test]
+fn ssd_kv_speculative_barrier_migrates_mid_turn_when_outgrowing_ram_pool() {
+    use mlx_core::engine::backend::DsparkStepper;
+    use mlx_core::engine::plan::SpeculativeKind;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let (dir, c) = metal_qsa_int8_fixture();
+    let salt_a = 1301u64;
+    let salt_b = 1302u64;
+    let draft = synthetic_ssd_kv_draft(c);
+
+    // Part A: Direct `DraftStepper` + `BarrierKvReclaimer` boundary & migration
+    // parity (`physical_window = 185`, `virtual_window = 512`, `hot_slots = 36`).
+    let physical_window = 185u32;
+    let virtual_window = 512u32;
+    let ssd_plan = make_ssd_plan(c, virtual_window, physical_window, 36);
+    // 10 physical blocks (320 tokens) lets parked Peer B (seq 2, 3 blocks) and
+    // Owner A (seq 1, 6 blocks = 181 tokens) both stay live in `LayerKVPool`
+    // simultaneously before Owner A crosses `physical_window = 185`.
+    let mut cand = build_inner(
+        dir,
+        c,
+        10,
+        10,
+        physical_window,
+        Some(ssd_plan),
+        virtual_window as usize,
+    );
+    cand.in_chat_barrier = true;
+    cand.set_draft(Some(Arc::clone(&draft))).unwrap();
+
+    let mut reference = build_inner(
+        dir,
+        c,
+        16,
+        16,
+        virtual_window,
+        None,
+        virtual_window as usize,
+    );
+    reference.in_chat_barrier = true;
+    reference.set_draft(Some(Arc::clone(&draft))).unwrap();
+
+    // Park idle Peer B (seq 2, 64 prompt + 4 decode = 68 tokens) in `cand.rows`.
+    cand.activate_paged_seq(2).unwrap();
+    let peer_b_prompt = varied_tokens(64, 0x2B2B_3C3C_4D4D_5E5E, c.vocab_size);
+    let _ = run_paged_turn(&mut cand, &peer_b_prompt, 4, salt_b);
+    assert!(cand.decoder.paged.is_some() && cand.decoder.ssd_kv.is_none());
+
+    // Activate Owner A (seq 1) with DFlash2 taps armed, parking Peer B in `rows[&2]`.
+    cand.activate_paged_seq(1).unwrap();
+    reference.activate_paged_seq(1).unwrap();
+    assert!(cand.rows.contains_key(&2), "Peer B must be parked in rows");
+    cand.decoder.draft_taps_on(&draft).unwrap();
+    reference.decoder.draft_taps_on(&draft).unwrap();
+
+    // Prefill 160 tokens (`160 + 16 = 176 <= 185`) first to verify tree verify
+    // stays eligible while > 16 tokens below `physical_limit`.
+    let prompt_160 = varied_tokens(160, 0x1919_2A2A_3B3B_4C4C, c.vocab_size);
+    let prefix_c1 = cand
+        .prime_prefix_state(&prompt_160, true, 32, &[], salt_a)
+        .unwrap();
+    let prefix_r1 = reference
+        .prime_prefix_state(&prompt_160, true, 32, &[], salt_a)
+        .unwrap();
+    assert_eq!(prefix_c1.effective_cached_prefix_len(), 0);
+    assert_eq!(prefix_r1.effective_cached_prefix_len(), 0);
+    let p1_c = cand
+        .paged_prefill(&prompt_160, &prefix_c1, gpu_stream())
+        .unwrap();
+    let p1_r = reference
+        .paged_prefill(&prompt_160, &prefix_r1, gpu_stream())
+        .unwrap();
+    assert_logits_bit_exact(&p1_c, &p1_r, "Test 19 Part A initial 160-token prefill");
+    assert!(cand.decoder.paged.is_some() && cand.decoder.ssd_kv.is_none());
+    {
+        let mut stepper = cand
+            .draft_stepper(decoder::DRAFT_VERIFY_ROWS)
+            .unwrap()
+            .expect("draft_stepper must be Some");
+        stepper.set_tree_enabled_for_test(true);
+        assert!(
+            stepper.supports_tree_verify(),
+            "tree verify must remain allowed when 160 + 16 <= physical_limit (185)"
+        );
+    }
+
+    // Advance Owner A to `181` tokens (`physical_limit - 4`, 21 more tokens)
+    // still inside `LayerKVPool`, right next to `physical_limit = 185`.
+    cand.finalize_paged_turn(true, salt_a);
+    reference.finalize_paged_turn(true, salt_a);
+    let mut prompt_181 = prompt_160.clone();
+    prompt_181.extend(varied_tokens(21, 0x5D5D_6E6E_7F7F_8080, c.vocab_size));
+    assert_eq!(prompt_181.len(), 181);
+    cand.decoder.draft_taps_on(&draft).unwrap();
+    reference.decoder.draft_taps_on(&draft).unwrap();
+    let prefix_c2 = cand
+        .prime_prefix_state(&prompt_181, true, 32, &[], salt_a)
+        .unwrap();
+    let prefix_r2 = reference
+        .prime_prefix_state(&prompt_181, true, 32, &[], salt_a)
+        .unwrap();
+    assert_eq!(prefix_c2.effective_cached_prefix_len(), 160);
+    assert_eq!(prefix_r2.effective_cached_prefix_len(), 160);
+    let p2_c = cand
+        .paged_prefill(&prompt_181[160..], &prefix_c2, gpu_stream())
+        .unwrap();
+    let p2_r = reference
+        .paged_prefill(&prompt_181[160..], &prefix_r2, gpu_stream())
+        .unwrap();
+    assert_logits_bit_exact(&p2_c, &p2_r, "Test 19 Part A 181-token boundary prefill");
+    assert!(
+        cand.decoder.paged.is_some() && cand.decoder.ssd_kv.is_none(),
+        "181-token prompt (<= physical_limit 185) must stay on in-RAM LayerKVPool before speculation"
+    );
+    assert!(
+        cand.rows.contains_key(&2),
+        "Peer B must still be parked before migration"
+    );
+
+    // Cross `physical_limit` mid-speculation inside `DraftStepper`:
+    // 1. Boundary guard disables tree verify (`181 + 16 = 197 > 185`) while still in RAM.
+    // 2. `reserve_cycle_lookahead(8)` (`181 + 8 = 189 > 185 <= 512`) triggers live
+    //    migration `LayerKVPool -> SsdKvPool` and returns `Ok(true)` (NOT `Ok(false)`!).
+    // 3. `supports_tree_verify()` stays `false` on `SsdKvPool`.
+    // 4. 8-row `verify` (`181..189`, crossing `physical_limit`) + `commit(5, 8)`
+    //    (rolling back to `186`) matches large in-RAM reference bit-exact!
+    let verify_tokens = varied_tokens(8, 0x9191_A2A2_B3B3_C4C4, c.vocab_size);
+    {
+        let mut cand_stepper = cand
+            .draft_stepper(decoder::DRAFT_VERIFY_ROWS)
+            .unwrap()
+            .expect("cand draft_stepper");
+        let mut ref_stepper = reference
+            .draft_stepper(decoder::DRAFT_VERIFY_ROWS)
+            .unwrap()
+            .expect("ref draft_stepper");
+
+        cand_stepper.set_tree_enabled_for_test(true);
+        assert!(
+            !cand_stepper.supports_tree_verify(),
+            "tree verify must be disabled within 16 tokens of physical_limit when ssd_kv_plan is active"
+        );
+        assert!(
+            !cand_stepper.supports_sampled_tree_verify(),
+            "sampled tree verify must be disabled within 16 tokens of physical_limit"
+        );
+
+        let cand_reserved = cand_stepper
+            .reserve_cycle_lookahead(decoder::DRAFT_VERIFY_ROWS)
+            .expect("reserve_cycle_lookahead must migrate cleanly to SsdKvPool");
+        let ref_reserved = ref_stepper
+            .reserve_cycle_lookahead(decoder::DRAFT_VERIFY_ROWS)
+            .unwrap();
+        assert!(
+            cand_reserved,
+            "reserve_cycle_lookahead crossing physical_limit must migrate and return Ok(true), not exhaust"
+        );
+        assert!(ref_reserved);
+        assert!(
+            cand_stepper.decoder().paged.is_none() && cand_stepper.decoder().ssd_kv.is_some(),
+            "reserve_cycle_lookahead must have migrated live KV from LayerKVPool to SsdKvPool"
+        );
+        assert!(
+            !cand_stepper.supports_tree_verify(),
+            "supports_tree_verify must stay false once migrated onto SsdKvPool"
+        );
+        assert!(
+            !cand_stepper.supports_sampled_tree_verify(),
+            "supports_sampled_tree_verify must stay false once migrated onto SsdKvPool"
+        );
+
+        let cand_out = cand_stepper.verify(&verify_tokens).unwrap();
+        let ref_out = ref_stepper.verify(&verify_tokens).unwrap();
+        for row in 0..8i64 {
+            let c_row = cand_out.logits.slice_axis(1, row, row + 1).unwrap();
+            let r_row = ref_out.logits.slice_axis(1, row, row + 1).unwrap();
+            assert_logits_bit_exact(&c_row, &r_row, &format!("Test 19 Part A verify row {row}"));
+        }
+
+        // Roll back 8 -> keep 5 (`181 + 5 = 186 > physical_limit = 185`).
+        cand_stepper.commit(5, 8).unwrap();
+        ref_stepper.commit(5, 8).unwrap();
+    }
+
+    assert!(
+        cand.decoder.paged.is_none()
+            && cand.decoder.ssd_kv.is_some()
+            && !cand.paged_restore_pending,
+        "SsdKvPool must stay installed after speculative migration + commit"
+    );
+    assert_eq!(
+        cand.ssd_kv_owner,
+        Some((1, salt_a)),
+        "mid-speculation migration must bind ssd_kv_owner to (active_seq, salt)"
+    );
+    assert!(
+        !cand.rows.contains_key(&2),
+        "parked Peer B must be evicted from rows during mid-speculation SSD KV migration"
+    );
+    assert!(
+        cand.evicted_barrier_seqs.contains(&2),
+        "evicted parked Peer B must be recorded in evicted_barrier_seqs for draft-lane cleanup"
+    );
+    assert_eq!(cand.decoder.history.len(), 186);
+    assert_eq!(reference.decoder.history.len(), 186);
+    assert_eq!(
+        cand.decoder.ssd_kv.as_ref().unwrap().request_tokens().len(),
+        186
+    );
+
+    // Follow with 6 AR decode steps past `physical_limit` (`186..192`) and verify
+    // 100% bit-exact BF16/F32 parity on every single step.
+    let ar_tokens = varied_tokens(6, 0xD5D5_E6E6_F7F7_0808, c.vocab_size);
+    for (step_idx, &tok) in ar_tokens.iter().enumerate() {
+        let cl = cand.decoder.step(tok).unwrap();
+        let rl = reference.decoder.step(tok).unwrap();
+        assert_logits_bit_exact(
+            &cl,
+            &rl,
+            &format!("Test 19 Part A post-migration AR step {step_idx}"),
+        );
+    }
+
+    // Part B: Full end-to-end `ChatBackend::run_paged_turn` with DFlash2
+    // speculative decoding + synthesized rest-of-window budget (`max_new_tokens_is_default: Some(true)`)
+    // starting in `LayerKVPool` near `physical_limit` and generating past
+    // `physical_limit` through real `run_paged_speculative_decode` -> `run_dspark_turn`.
+    let mut cand_e2e = build_inner(
+        dir,
+        c,
+        10,
+        10,
+        physical_window,
+        Some(ssd_plan),
+        virtual_window as usize,
+    );
+    cand_e2e.decoder.weights.plan.direct = true;
+    cand_e2e.in_chat_barrier = true;
+    cand_e2e.set_draft(Some(Arc::clone(&draft))).unwrap();
+
+    let mut ref_e2e = build_inner(
+        dir,
+        c,
+        16,
+        16,
+        virtual_window,
+        None,
+        virtual_window as usize,
+    );
+    ref_e2e.decoder.weights.plan.direct = true;
+    ref_e2e.in_chat_barrier = true;
+    ref_e2e.set_draft(Some(Arc::clone(&draft))).unwrap();
+
+    // Park Peer B (seq 2) with a live draft lane so we verify
+    // `run_paged_speculative_decode` cleans up Peer B's draft lane after migration!
+    cand_e2e.activate_paged_seq(2).unwrap();
+    cand_e2e.begin_draft_turn(2).unwrap();
+    let _ = run_paged_turn(&mut cand_e2e, &peer_b_prompt, 4, salt_b);
+    assert!(cand_e2e.draft_lane_context(2).is_some());
+
+    // Prompt of 176 tokens (`176 + 8 = 184 <= physical_limit = 185`, so BOTH
+    // `prime_prefix_state` AND `admit_paged_speculative_decode` stay in RAM),
+    // generating 16 tokens (`176 + 16 = 192 > 185`) with synthesized default
+    // rest-of-window budget so migration triggers strictly mid-speculation
+    // inside `DraftStepper` -> `BarrierKvReclaimer`.
+    let e2e_prompt = varied_tokens(176, 0xCAFE_5555_6666_7777, c.vocab_size);
+    assert!(
+        e2e_prompt.len() + decoder::DRAFT_VERIFY_ROWS <= physical_window as usize,
+        "initial admission lookahead must fit in LayerKVPool so migration happens mid-speculation"
+    );
+    cand_e2e.activate_paged_seq(1).unwrap();
+    ref_e2e.activate_paged_seq(1).unwrap();
+    assert!(cand_e2e.decoder.paged.is_some() && cand_e2e.decoder.ssd_kv.is_none());
+    assert!(cand_e2e.rows.contains_key(&2));
+
+    let run_spec_turn = |inner: &mut Inner| {
+        let tok = Arc::clone(&inner.tokenizer);
+        let chat_cfg = ChatConfig {
+            cache_owner_id: Some("owner-a".to_string()),
+            max_new_tokens: Some(16),
+            max_new_tokens_is_default: Some(true),
+            temperature: Some(0.0),
+            reuse_cache: Some(true),
+            enable_mtp: Some(true),
+            report_performance: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(chat_cfg.explicit_max_new_tokens(), None);
+        let mut params = inner.resolve_params(&chat_cfg);
+        params.cache_salt = salt_a;
+        params.reuse_cache = true;
+        params.max_new_tokens = 16;
+        let thinking = inner.thinking_setup(&chat_cfg);
+        let plan = TurnPlan {
+            is_delta: false,
+            input_media: MediaCapabilities::NONE,
+            context_media: MediaCapabilities::NONE,
+            use_paged_attention: true,
+            decoder: DecoderPlan::Speculative(SpeculativeKind::DraftModel),
+        };
+        let mut whole_args = WholeTurnArgs {
+            tokens: &e2e_prompt,
+            tokenizer: &tok,
+            eos_id: 0,
+            config: &chat_cfg,
+            params: &params,
+            thinking,
+            plan,
+            sink: None,
+            cancelled: None,
+            media: MediaInputs {
+                images: &[],
+                audio: &[],
+            },
+        };
+        ChatBackend::run_paged_turn(inner, &mut whole_args)
+    };
+
+    let cand_out = run_spec_turn(&mut cand_e2e)
+        .expect("end-to-end speculative barrier turn crossing physical_limit must migrate cleanly");
+    let ref_out = run_spec_turn(&mut ref_e2e).expect("reference speculative turn must succeed");
+    let (TurnOutput::Complete(cand_res), TurnOutput::Complete(ref_res)) = (cand_out, ref_out)
+    else {
+        panic!("expected non-streaming TurnOutput::Complete");
+    };
+
+    assert!(
+        cand_res
+            .performance
+            .as_ref()
+            .and_then(|p| p.mtp_cycles)
+            .unwrap_or(0)
+            > 0,
+        "end-to-end turn must execute DFlash2 speculative verify cycles across physical_limit"
+    );
+    assert_eq!(cand_res.num_tokens, 16);
+    assert_eq!(cand_res.raw_text, ref_res.raw_text);
+    assert!(
+        cand_e2e.decoder.history.len() > physical_window as usize,
+        "end-to-end speculative generation must cross physical_limit ({physical_window})"
+    );
+    assert_eq!(
+        cand_e2e.decoder.history, ref_e2e.decoder.history,
+        "mid-speculation migrated SSD KV turn must match large in-RAM reference token-for-token"
+    );
+    assert!(
+        cand_e2e.decoder.paged.is_none()
+            && cand_e2e.decoder.ssd_kv.is_some()
+            && !cand_e2e.paged_restore_pending,
+        "end-to-end speculative turn must finish migrated onto SsdKvPool"
+    );
+    assert_eq!(cand_e2e.ssd_kv_owner, Some((1, salt_a)));
+    assert!(
+        !cand_e2e.rows.contains_key(&2),
+        "parked Peer B must be evicted on mid-speculation SSD KV migration"
+    );
+    assert!(
+        cand_e2e.draft_lane_context(2).is_none(),
+        "run_paged_speculative_decode must clean up evicted Peer B's draft lane"
+    );
+
+    // Part C: Dynamic `LayerKVPool` capped by host headroom BELOW `physical_limit`
+    // (`initial = 6` blocks = 192 tokens, `max = 10` blocks = 320 tokens,
+    // `physical_window = 320`, headroom probe capped at 6 blocks): when
+    // `plan_barrier_kv_step` returns `BarrierHeadroom::Unfulfillable` at
+    // `target_tokens = 196 <= 320`, `BarrierKvReclaimer::ensure_kv_headroom`
+    // MUST still migrate live KV to `SsdKvPool` and return `Ok(true)`.
+    let dyn_physical = 320u32;
+    let dyn_plan = make_ssd_plan(c, virtual_window, dyn_physical, 36);
+    let mut cand_dyn = build_inner(
+        dir,
+        c,
+        6,
+        10,
+        dyn_physical,
+        Some(dyn_plan),
+        virtual_window as usize,
+    );
+    {
+        let adapter = cand_dyn.decoder.paged.as_mut().unwrap();
+        adapter.set_extent_growth(1);
+        adapter.set_grow_headroom_probe_override(Some(Arc::new(|req| Ok(req.min(6)))));
+    }
+    cand_dyn.in_chat_barrier = true;
+    cand_dyn.set_draft(Some(Arc::clone(&draft))).unwrap();
+    cand_dyn.activate_paged_seq(1).unwrap();
+    cand_dyn.decoder.draft_taps_on(&draft).unwrap();
+    let dyn_prompt = varied_tokens(188, 0xABCD_1234_5678_90EF, c.vocab_size);
+    let dyn_prefix = cand_dyn
+        .prime_prefix_state(&dyn_prompt, true, 32, &[], salt_a)
+        .unwrap();
+    assert_eq!(dyn_prefix.effective_cached_prefix_len(), 0);
+    let _ = cand_dyn
+        .paged_prefill(&dyn_prompt, &dyn_prefix, gpu_stream())
+        .unwrap();
+    assert!(cand_dyn.decoder.paged.is_some() && cand_dyn.decoder.ssd_kv.is_none());
+    {
+        let mut stepper = cand_dyn
+            .draft_stepper(decoder::DRAFT_VERIFY_ROWS)
+            .unwrap()
+            .expect("dyn draft_stepper");
+        let reserved = stepper
+            .reserve_cycle_lookahead(decoder::DRAFT_VERIFY_ROWS)
+            .expect("headroom-capped dynamic pool must fall back to SSD KV migration");
+        assert!(
+            reserved,
+            "Unfulfillable dynamic RAM growth with active ssd_kv_plan must migrate and return Ok(true)"
+        );
+        assert!(stepper.decoder().paged.is_none() && stepper.decoder().ssd_kv.is_some());
+    }
+    assert_eq!(cand_dyn.ssd_kv_owner, Some((1, salt_a)));
+}

@@ -386,6 +386,7 @@ impl PagedBackend for Inner {
         params.extra_eos_ids = crate::engine::backend::ChatBackend::extra_eos_ids(self);
         let mut rng = rand::rng();
         let turn_token_observer = crate::engine::backend::ChatBackend::turn_token_observer(self);
+        self.pending_turn_salt.set(Some(args.params.cache_salt));
         let evicted_before = self.evicted_barrier_seqs.len();
         let outcome = crate::engine::dspark_turn::run_dspark_turn(
             self,
@@ -1301,6 +1302,7 @@ impl Inner {
         self.decoder.check_cancelled()?;
         // Commit point: validation, context-window check, SSD state read, and
         // any fallback ViT materialization have all succeeded.
+        self.pending_turn_salt.set(Some(salt));
         self.evict_excess_idle_rows(seq)?;
         self.activate_paged_seq(seq)?;
         self.prefill_runs.remove(&seq);
@@ -1361,6 +1363,13 @@ impl Inner {
                 self.preserve_warm_paged_on_abort = true;
             }
             return Err(err);
+        }
+        if warm && self.decoder.ssd_kv.is_some() {
+            let cached = self.decoder.history.len();
+            return Ok(PrimePrefixOutcome::Ready(Prefix {
+                cached,
+                suffix: tokens.len() - cached,
+            }));
         }
         // Without a stored state the lookup stays off: GDN, indexer and PLE
         // state cannot be rebuilt from attention pages. Inside an exclusive
@@ -1735,89 +1744,23 @@ impl Inner {
     /// Recreate the paged `LayerKVPool` from `self.memory_plan.pool`.
     /// Caller MUST hold `crate::cache_limit::pool_growth_lock()`.
     fn restore_paged_pool_locked(&mut self) -> Result<()> {
-        let Some(pool_plan) = self.memory_plan.pool else {
-            return Err(Error::from_reason(
-                "Qwen4 paged KV pool plan missing; cannot restore LayerKVPool after SSD KV teardown",
-            ));
-        };
-        let ceiling = self.memory_plan.ceiling_bytes();
-        if ceiling > 0
-            && let Some(live) = super::memory::live_memory()
-        {
-            let runway_bytes = u64::from(pool_plan.runway_blocks)
-                .saturating_mul(pool_plan.bytes_per_block)
-                .saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES);
-            let sibling_pools = crate::cache_limit::coordinator()
-                .registered_pool_bytes_excluding(self._pool_guard.as_ref().map(|g| g.id()));
-            let projected = live
-                .active_bytes
-                .saturating_add(sibling_pools)
-                .saturating_add(runway_bytes);
-            if projected > ceiling {
-                return Err(Error::from_reason(format!(
-                    "Qwen4 paged KV pool restore declined: projected GPU memory ({:.1} MiB = active {:.1} MiB + sibling pools {:.1} MiB + runway+staging {:.1} MiB) exceeds memory ceiling ({:.1} MiB)",
-                    projected as f64 / (1024.0 * 1024.0),
-                    live.active_bytes as f64 / (1024.0 * 1024.0),
-                    sibling_pools as f64 / (1024.0 * 1024.0),
-                    runway_bytes as f64 / (1024.0 * 1024.0),
-                    ceiling as f64 / (1024.0 * 1024.0),
-                )));
-            }
-        }
-        let mut adapter = create(&self.decoder.config, &pool_plan, ceiling)?;
-        if let Some(guard) = self._pool_guard.as_ref() {
-            let pool_id = guard.id();
-            adapter.set_pool_growth_notifier(Some(Arc::new(move |bytes| {
-                crate::cache_limit::coordinator().update_pool(pool_id, bytes);
-            })));
-        }
-        adapter
-            .layer_kv_pool()
-            .hold_resident()
-            .map_err(Error::from_reason)?;
-        if let Some(disk) = &self.disk {
-            disk.attach(&mut adapter);
-        }
-        let pool_bytes = adapter.pool_allocated_bytes().map_err(Error::from_reason)?;
-        if let Some(guard) = self._pool_guard.as_ref() {
-            crate::cache_limit::coordinator().update_pool(guard.id(), pool_bytes);
-        }
-        self.decoder.paged = Some(adapter);
-        self.paged_restore_pending = false;
-        Ok(())
-    }
-
-    fn check_ssd_kv_headroom(&self, expected_ssd_bytes: u64) -> Option<Error> {
-        let ceiling = self.memory_plan.ceiling_bytes();
-        if ceiling == 0 {
-            return None;
-        }
-        let live = super::memory::live_memory()?;
-        let sibling_pools = crate::cache_limit::coordinator()
-            .registered_pool_bytes_excluding(self._pool_guard.as_ref().map(|g| g.id()));
-        let projected = live
-            .active_bytes
-            .saturating_add(sibling_pools)
-            .saturating_add(expected_ssd_bytes);
-        if projected > ceiling {
-            Some(Error::from_reason(format!(
-                "Qwen4 SSD KV activation declined: projected GPU memory ({:.1} MiB = active {:.1} MiB + sibling pools {:.1} MiB + SSD KV {:.1} MiB) exceeds memory ceiling ({:.1} MiB)",
-                projected as f64 / (1024.0 * 1024.0),
-                live.active_bytes as f64 / (1024.0 * 1024.0),
-                sibling_pools as f64 / (1024.0 * 1024.0),
-                expected_ssd_bytes as f64 / (1024.0 * 1024.0),
-                ceiling as f64 / (1024.0 * 1024.0),
-            )))
-        } else {
-            None
-        }
+        restore_paged_pool_locked_parts(
+            &mut self.decoder,
+            &self.memory_plan,
+            &self._pool_guard,
+            &self.disk,
+            &mut self.paged_restore_pending,
+        )
     }
 
     fn restore_paged_pool(&mut self) -> Result<()> {
-        let _growth_guard = crate::cache_limit::pool_growth_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        self.restore_paged_pool_locked()
+        restore_paged_pool_parts(
+            &mut self.decoder,
+            &self.memory_plan,
+            &self._pool_guard,
+            &self.disk,
+            &mut self.paged_restore_pending,
+        )
     }
 
     /// If a prior `LayerKVPool` <-> `SsdKvPool` transition left both pools
@@ -1961,264 +1904,44 @@ impl Inner {
         }
 
         // Case B: switch from `LayerKVPool` (or broken `SsdKvPool` teardown) to
-        // a fresh `SsdKvPool` with zero double-allocation.
-        if plan.hot_slots_per_layer == 0 {
-            let err = Error::from_reason("Qwen4 SSD KV plan has hot_slots_per_layer == 0");
-            if tore_down_broken_ssd_kv && let Err(restore_err) = self.restore_paged_pool() {
-                tracing::warn!(
-                    "Qwen4Exp ssd_kv: best-effort LayerKVPool restore after invalid plan also failed: {restore_err}"
-                );
-            }
-            return Err((err, had_live_paged && !tore_down_broken_ssd_kv));
-        }
-        let flush_res = self
-            .decoder
-            .flush_pending_tree_commit("qwen4::ssd_kv::activate")
-            .and_then(|()| self.decoder.settle_metal_pending_gdn())
-            .and_then(|()| self.decoder.settle_cuda_pending_gdn());
-        if let Err(err) = flush_res {
-            if tore_down_broken_ssd_kv && let Err(restore_err) = self.restore_paged_pool() {
-                tracing::warn!(
-                    "Qwen4Exp ssd_kv: best-effort LayerKVPool restore after broken-pool recovery flush failure also failed: {restore_err}"
-                );
-            }
-            return Err((err, false));
-        }
-
-        let migrated =
-            !tore_down_broken_ssd_kv && preserve_live_prefix && !self.decoder.history.is_empty();
-        // Preflight swap file + worker threads BEFORE acquiring `pool_growth_lock()`
-        // or touching `LayerKVPool`, live requests, `prefix_states`, or parked peers.
-        let preflight_res: std::result::Result<super::ssd_kv::SsdKvPreflight, (Error, bool)> =
-            if migrated {
-                (|| -> std::result::Result<super::ssd_kv::SsdKvPreflight, (Error, bool)> {
-                    let page_ids: Vec<u32> = {
-                        let adapter = self.decoder.paged.as_mut().ok_or_else(|| {
-                            (
-                                Error::from_reason("Qwen4 SSD KV migration missing paged adapter"),
-                                false,
-                            )
-                        })?;
-                        crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
-                            "qwen4::ssd_kv::migrate_pre_flush",
-                        )
-                        .map_err(|err| (err, false))?;
-                        if let Err(err) = adapter.eval_pending_pool_writes() {
-                            adapter.discard_pending_pool_writes();
-                            return Err((Error::from_reason(err), false));
-                        }
-                        crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
-                            "qwen4::ssd_kv::migrate",
-                        )
-                        .map_err(|err| (err, false))?;
-                        adapter
-                            .block_table_for(seq)
-                            .ok_or_else(|| {
-                                (
-                                    Error::from_reason(
-                                        "Qwen4 SSD KV migration missing live block table",
-                                    ),
-                                    had_live_paged,
-                                )
-                            })?
-                            .block_ids()
-                    };
-                    let source_pool = self
-                        .decoder
-                        .paged
-                        .as_ref()
-                        .ok_or_else(|| {
-                            (
-                                Error::from_reason("Qwen4 SSD KV migration missing paged adapter"),
-                                false,
-                            )
-                        })?
-                        .layer_kv_pool();
-                    // SAFETY: `eval_pending_pool_writes` and `synchronize_gpu_streams_checked`
-                    // just completed all prior GPU writes to `source_pool`'s pages on every GPU
-                    // stream, and `&mut self` guarantees no concurrent GPU or host thread
-                    // mutates `page_ids` while staging reads them.
-                    let staging = unsafe {
-                        super::ssd_kv::SsdKvStaging::extract_from_paged_cancellable(
-                            source_pool,
-                            &page_ids,
-                            self.decoder.history.len(),
-                            plan.virtual_window_tokens,
-                            || self.decoder.check_cancelled(),
-                        )
-                    }
-                    .map_err(|err| (err, had_live_paged))?;
-                    super::ssd_kv::SsdKvPreflight::from_staging(staging)
-                        .map_err(|err| (err, had_live_paged))
-                })()
-            } else {
-                super::ssd_kv::SsdKvPreflight::prepare_empty(
-                    plan.num_layers,
-                    plan.virtual_window_tokens,
-                )
-                .map_err(|err| (err, had_live_paged && !tore_down_broken_ssd_kv))
+        // a fresh `SsdKvPool` with zero double-allocation via the shared helper.
+        let mut evicted_peers = Vec::new();
+        let res = {
+            let mut ctx = SsdKvMigrationCtx {
+                decoder: &mut self.decoder,
+                memory_plan: &self.memory_plan,
+                pool_guard: &self._pool_guard,
+                ssd_kv_owner: &mut self.ssd_kv_owner,
+                paged_restore_pending: &mut self.paged_restore_pending,
+                rows: &mut self.rows,
+                row_last_used: &mut self.row_last_used,
+                mtp: &mut self.mtp,
+                prefix_states: &mut self.prefix_states,
+                disk: &mut self.disk,
+                telemetry: &self.telemetry,
+                evicted_barrier_seqs: &mut self.evicted_barrier_seqs,
+                saved_history: &mut self.saved_history,
+                media_specs: &mut self.media_specs,
+                prefill_runs: &mut self.prefill_runs,
+                in_chat_barrier: self.in_chat_barrier,
             };
-        let preflight = match preflight_res {
-            Ok(p) => p,
-            Err((err, pre_commit_paged_intact)) => {
-                if tore_down_broken_ssd_kv && let Err(restore_err) = self.restore_paged_pool() {
-                    tracing::warn!(
-                        "Qwen4Exp ssd_kv: best-effort LayerKVPool restore after broken-pool recovery preflight failure also failed: {restore_err}"
-                    );
-                }
-                return Err((err, pre_commit_paged_intact));
-            }
+            migrate_paged_to_ssd_kv(
+                &mut ctx,
+                SsdKvMigrationRequest {
+                    plan,
+                    seq,
+                    salt,
+                    preserve_live_prefix,
+                    had_live_paged,
+                    tore_down_broken_ssd_kv,
+                },
+                &mut evicted_peers,
+            )
         };
-
-        let expected_ssd_bytes = plan.index_bytes.saturating_add(
-            (plan.num_layers as u64)
-                .saturating_mul(u64::from(plan.hot_slots_per_layer))
-                .saturating_mul(super::ssd_kv::SSD_KV_RECORD_BYTES as u64),
-        );
-
-        // Serialize pre-drop cancellation/headroom checks -> drop-LayerKVPool ->
-        // defensive post-drop headroom check -> pure-GPU `allocate_from_preflight`
-        // (ZERO disk reads!) with `pool_growth_lock()` so no sibling model can
-        // steal unified-memory headroom in between. `preflight` is declared
-        // OUTSIDE the lock scope so early returns drop `_growth_guard` before
-        // joining preflight workers, and `_growth_guard` drops BEFORE
-        // `hydrate_from_staging` streams staged index pages + frontier off disk.
-        let mut preflight = Some(preflight);
-        let (mut ssd_kv, hydration, allocated) = {
-            let _growth_guard = crate::cache_limit::pool_growth_lock()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-
-            // Final cancellation check under `pool_growth_lock()` BEFORE releasing
-            // any live request, resetting `prefix_states`, evicting parked peers,
-            // or dropping `LayerKVPool`.
-            if let Err(err) = self.decoder.check_cancelled() {
-                if tore_down_broken_ssd_kv
-                    && let Err(restore_err) = self.restore_paged_pool_locked()
-                {
-                    tracing::warn!(
-                        "Qwen4Exp ssd_kv: best-effort LayerKVPool restore after broken-pool recovery cancellation also failed: {restore_err}"
-                    );
-                }
-                return Err((err, had_live_paged && !tore_down_broken_ssd_kv));
-            }
-
-            // Pre-drop live headroom check BEFORE releasing any live request,
-            // resetting `prefix_states`, evicting parked peers, or dropping
-            // `LayerKVPool`.
-            if let Some(err) = self.check_ssd_kv_headroom(expected_ssd_bytes) {
-                if tore_down_broken_ssd_kv
-                    && let Err(restore_err) = self.restore_paged_pool_locked()
-                {
-                    tracing::warn!(
-                        "Qwen4Exp ssd_kv: best-effort LayerKVPool restore after broken-pool recovery headroom failure also failed: {restore_err}"
-                    );
-                }
-                return Err((err, had_live_paged && !tore_down_broken_ssd_kv));
-            }
-
-            if let Some(adapter) = &mut self.decoder.paged {
-                drain_paged_writes_before_release(adapter);
-                let live_seqs = adapter.live_seq_ids();
-                if let Some(disk) = &mut self.disk {
-                    for s in &live_seqs {
-                        disk.close(*s);
-                    }
-                    for &s in self.prefix_states.turns.keys() {
-                        disk.close(s);
-                    }
-                }
-                self.prefix_states.reset(self.disk.is_some());
-                self.telemetry.sync(&self.prefix_states);
-                for s in live_seqs {
-                    let _ = adapter.release_request_for(s);
-                }
-                let _ = adapter.release_request_and_purge_prefix_cache();
-            }
-            self.paged_restore_pending = true;
-            self.decoder.paged = None;
-            self.decoder.clear_gather_block_cache();
-            self.evict_parked_peers_for_ssd_kv(seq);
-            if let Some(guard) = &self._pool_guard {
-                crate::cache_limit::coordinator().update_pool(guard.id(), 0);
-            }
-            synchronize_gpu_streams();
-            crate::array::memory::clear_cache();
-
-            // Defensive post-drop live headroom check (also excluding our own guard).
-            let alloc_res = if let Some(err) = self.check_ssd_kv_headroom(expected_ssd_bytes) {
-                Err(err)
-            } else if let Some(pf) = preflight.take() {
-                super::ssd_kv::SsdKvPool::allocate_from_preflight(
-                    pf,
-                    plan.hot_slots_per_layer,
-                    if migrated {
-                        self.decoder.history.clone()
-                    } else {
-                        Vec::new()
-                    },
-                )
-            } else {
-                Err(Error::from_reason("Qwen4 SSD KV preflight missing"))
-            };
-            let (ssd_kv, hydration) = match alloc_res {
-                Ok(pair) => pair,
-                Err(err) => {
-                    self.decoder.reset();
-                    self.clear_saved_history();
-                    if let Err(restore_err) = self.restore_paged_pool_locked() {
-                        tracing::warn!(
-                            "Qwen4Exp ssd_kv: best-effort LayerKVPool restore after SsdKvPool creation failure also failed: {restore_err}"
-                        );
-                    }
-                    return Err((err, false));
-                }
-            };
-            let allocated = ssd_kv.allocated_bytes();
-            if let Some(guard) = &self._pool_guard {
-                crate::cache_limit::coordinator().update_pool(guard.id(), allocated);
-            }
-            (ssd_kv, hydration, allocated)
-        };
-
-        // Hydrate staged index pages + any incomplete partial frontier block
-        // OUTSIDE `pool_growth_lock()` so disk reads never block concurrent
-        // sibling models' pool load/grow/restore operations.
-        if let Some(hydration) = hydration
-            && let Err(err) = ssd_kv.hydrate_from_staging(hydration)
-        {
-            ssd_kv.shutdown_io();
-            {
-                let _growth_guard = crate::cache_limit::pool_growth_lock()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                drop(ssd_kv);
-                if let Some(guard) = &self._pool_guard {
-                    crate::cache_limit::coordinator().update_pool(guard.id(), 0);
-                }
-                synchronize_gpu_streams();
-                crate::array::memory::clear_cache();
-                self.decoder.reset();
-                self.clear_saved_history();
-                if let Err(restore_err) = self.restore_paged_pool_locked() {
-                    tracing::warn!(
-                        "Qwen4Exp ssd_kv: best-effort LayerKVPool restore after SsdKvPool hydration failure also failed: {restore_err}"
-                    );
-                }
-            }
-            return Err((err, false));
+        for peer in evicted_peers {
+            self.reset_draft_lane(peer);
         }
-
-        self.decoder.ssd_kv = Some(ssd_kv);
-        self.ssd_kv_owner = Some((seq, salt));
-        self.paged_restore_pending = false;
-        tracing::info!(
-            "Qwen4Exp ssd_kv: activated (migrated={}, hot_slots={}/layer, allocated={:.1} MiB)",
-            migrated,
-            plan.hot_slots_per_layer,
-            allocated as f64 / (1024.0 * 1024.0),
-        );
-        Ok(())
+        res
     }
 
     /// Drop `SsdKvPool` and cleanly restore `LayerKVPool` at runway with zero
@@ -2375,17 +2098,22 @@ impl Inner {
         if target_tokens > max_tokens {
             return Ok(());
         }
-        if self.ssd_kv_plan.is_some() && target_tokens > self.physical_context_limit() {
+        if self.ssd_kv_plan.is_some()
+            && target_tokens > self.physical_context_limit()
+            && self.open_turns.iter().all(|&id| id == keep_seq)
+        {
             let salt = self
                 .decoder
                 .paged
                 .as_ref()
                 .and_then(|adapter| adapter.request_cache_salt_for(keep_seq))
+                .or_else(|| self.pending_turn_salt.get())
                 .unwrap_or(0);
             self.activate_ssd_kv_checked(keep_seq, salt, true)?;
             return Ok(());
         }
         let mut prev_shortfall = None;
+        let mut unfulfillable = false;
         loop {
             let step = {
                 let adapter = self.decoder.paged.as_mut().ok_or_else(|| {
@@ -2416,7 +2144,11 @@ impl Inner {
                 plan_barrier_kv_step(adapter, &victims, required, &mut prev_shortfall)
             };
             match step {
-                BarrierHeadroom::Ready | BarrierHeadroom::Unfulfillable => break,
+                BarrierHeadroom::Ready => break,
+                BarrierHeadroom::Unfulfillable => {
+                    unfulfillable = true;
+                    break;
+                }
                 BarrierHeadroom::Evict(victim) => {
                     if !self.evict_idle_row(victim) {
                         break;
@@ -2430,6 +2162,21 @@ impl Inner {
                     }
                 }
             }
+        }
+        if unfulfillable
+            && self.ssd_kv_plan.is_some()
+            && self.decoder.paged.is_some()
+            && self.open_turns.iter().all(|&id| id == keep_seq)
+        {
+            let salt = self
+                .decoder
+                .paged
+                .as_ref()
+                .and_then(|adapter| adapter.request_cache_salt_for(keep_seq))
+                .or_else(|| self.pending_turn_salt.get())
+                .unwrap_or(0);
+            self.activate_ssd_kv_checked(keep_seq, salt, true)?;
+            return Ok(());
         }
         if let Some(adapter) = self.decoder.paged.as_mut()
             && adapter.block_table_for(keep_seq).is_some()
@@ -6153,32 +5900,601 @@ fn plan_barrier_kv_step(
     BarrierHeadroom::Evict(victims[0])
 }
 
-/// Disjoint borrow of `Inner`'s barrier eviction fields held by [`DraftStepper`]
-/// during exclusive-barrier DFlash2 speculative verification so verify /
-/// lookahead reservation can reclaim LRU idle parked peers when crossing a KV
-/// block boundary without conflicting with `Inner::draft`'s active lane borrow.
+struct SsdKvMigrationCtx<'a> {
+    decoder: &'a mut super::decoder::Decoder,
+    memory_plan: &'a crate::engine::memory_plan::MemoryPlan,
+    pool_guard: &'a Option<crate::cache_limit::PoolCacheLimitGuard>,
+    ssd_kv_owner: &'a mut Option<(SeqId, u64)>,
+    paged_restore_pending: &'a mut bool,
+    rows: &'a mut std::collections::HashMap<SeqId, super::decoder::DecoderState>,
+    row_last_used: &'a mut std::collections::HashMap<SeqId, u64>,
+    mtp: &'a mut super::mtp::State,
+    prefix_states: &'a mut prefix_state::States,
+    disk: &'a mut Option<super::prefix_disk::Disk>,
+    telemetry: &'a Arc<super::prefix_disk::Telemetry>,
+    evicted_barrier_seqs: &'a mut Vec<SeqId>,
+    saved_history: &'a mut super::SavedHistory,
+    media_specs: &'a mut std::collections::HashMap<SeqId, super::media::MediaPrefixSpec>,
+    prefill_runs: &'a mut std::collections::HashMap<SeqId, super::decoder::ResumablePrefill>,
+    in_chat_barrier: bool,
+}
+
+struct SsdKvMigrationRequest {
+    plan: super::load_plan::SsdKvPlan,
+    seq: SeqId,
+    salt: u64,
+    preserve_live_prefix: bool,
+    had_live_paged: bool,
+    tore_down_broken_ssd_kv: bool,
+}
+
+fn invalidate_parked_saved_history_slot(saved_history: &mut super::SavedHistory, seq: SeqId) {
+    if matches!(
+        *saved_history,
+        super::SavedHistory::ParkedSeq { seq: s, .. } if s == seq
+    ) {
+        *saved_history = super::SavedHistory::DecoderPrefix(0);
+    }
+}
+
+fn check_ssd_kv_headroom_parts(
+    memory_plan: &crate::engine::memory_plan::MemoryPlan,
+    pool_guard: &Option<crate::cache_limit::PoolCacheLimitGuard>,
+    expected_ssd_bytes: u64,
+) -> Option<Error> {
+    let ceiling = memory_plan.ceiling_bytes();
+    if ceiling == 0 {
+        return None;
+    }
+    let live = super::memory::live_memory()?;
+    let sibling_pools = crate::cache_limit::coordinator()
+        .registered_pool_bytes_excluding(pool_guard.as_ref().map(|g| g.id()));
+    let projected = live
+        .active_bytes
+        .saturating_add(sibling_pools)
+        .saturating_add(expected_ssd_bytes);
+    if projected > ceiling {
+        Some(Error::from_reason(format!(
+            "Qwen4 SSD KV activation declined: projected GPU memory ({:.1} MiB = active {:.1} MiB + sibling pools {:.1} MiB + SSD KV {:.1} MiB) exceeds memory ceiling ({:.1} MiB)",
+            projected as f64 / (1024.0 * 1024.0),
+            live.active_bytes as f64 / (1024.0 * 1024.0),
+            sibling_pools as f64 / (1024.0 * 1024.0),
+            expected_ssd_bytes as f64 / (1024.0 * 1024.0),
+            ceiling as f64 / (1024.0 * 1024.0),
+        )))
+    } else {
+        None
+    }
+}
+
+/// Recreate the paged `LayerKVPool` from `memory_plan.pool`.
+/// Caller MUST hold `crate::cache_limit::pool_growth_lock()`.
+fn restore_paged_pool_locked_parts(
+    decoder: &mut super::decoder::Decoder,
+    memory_plan: &crate::engine::memory_plan::MemoryPlan,
+    pool_guard: &Option<crate::cache_limit::PoolCacheLimitGuard>,
+    disk: &Option<super::prefix_disk::Disk>,
+    paged_restore_pending: &mut bool,
+) -> Result<()> {
+    let Some(pool_plan) = memory_plan.pool else {
+        return Err(Error::from_reason(
+            "Qwen4 paged KV pool plan missing; cannot restore LayerKVPool after SSD KV teardown",
+        ));
+    };
+    let ceiling = memory_plan.ceiling_bytes();
+    if ceiling > 0
+        && let Some(live) = super::memory::live_memory()
+    {
+        let runway_bytes = u64::from(pool_plan.runway_blocks)
+            .saturating_mul(pool_plan.bytes_per_block)
+            .saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES);
+        let sibling_pools = crate::cache_limit::coordinator()
+            .registered_pool_bytes_excluding(pool_guard.as_ref().map(|g| g.id()));
+        let projected = live
+            .active_bytes
+            .saturating_add(sibling_pools)
+            .saturating_add(runway_bytes);
+        if projected > ceiling {
+            return Err(Error::from_reason(format!(
+                "Qwen4 paged KV pool restore declined: projected GPU memory ({:.1} MiB = active {:.1} MiB + sibling pools {:.1} MiB + runway+staging {:.1} MiB) exceeds memory ceiling ({:.1} MiB)",
+                projected as f64 / (1024.0 * 1024.0),
+                live.active_bytes as f64 / (1024.0 * 1024.0),
+                sibling_pools as f64 / (1024.0 * 1024.0),
+                runway_bytes as f64 / (1024.0 * 1024.0),
+                ceiling as f64 / (1024.0 * 1024.0),
+            )));
+        }
+    }
+    let mut adapter = create(&decoder.config, &pool_plan, ceiling)?;
+    if let Some(guard) = pool_guard.as_ref() {
+        let pool_id = guard.id();
+        adapter.set_pool_growth_notifier(Some(Arc::new(move |bytes| {
+            crate::cache_limit::coordinator().update_pool(pool_id, bytes);
+        })));
+    }
+    adapter
+        .layer_kv_pool()
+        .hold_resident()
+        .map_err(Error::from_reason)?;
+    if let Some(disk) = disk {
+        disk.attach(&mut adapter);
+    }
+    let pool_bytes = adapter.pool_allocated_bytes().map_err(Error::from_reason)?;
+    if let Some(guard) = pool_guard.as_ref() {
+        crate::cache_limit::coordinator().update_pool(guard.id(), pool_bytes);
+    }
+    decoder.paged = Some(adapter);
+    *paged_restore_pending = false;
+    Ok(())
+}
+
+fn restore_paged_pool_parts(
+    decoder: &mut super::decoder::Decoder,
+    memory_plan: &crate::engine::memory_plan::MemoryPlan,
+    pool_guard: &Option<crate::cache_limit::PoolCacheLimitGuard>,
+    disk: &Option<super::prefix_disk::Disk>,
+    paged_restore_pending: &mut bool,
+) -> Result<()> {
+    let _growth_guard = crate::cache_limit::pool_growth_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    restore_paged_pool_locked_parts(
+        decoder,
+        memory_plan,
+        pool_guard,
+        disk,
+        paged_restore_pending,
+    )
+}
+
+/// Shared zero-double-allocation switch from `LayerKVPool` (or a torn-down
+/// broken `SsdKvPool`) to `SsdKvPool`, used by both
+/// [`Inner::activate_ssd_kv_checked`] and [`BarrierKvReclaimer::ensure_kv_headroom`].
+///
+/// Appends every evicted parked peer `SeqId` to `evicted_peers` (including when
+/// post-commit allocation/hydration subsequently fails) so callers with access
+/// to `Inner::draft` can immediately reset their draft lanes.
+fn migrate_paged_to_ssd_kv(
+    ctx: &mut SsdKvMigrationCtx<'_>,
+    req: SsdKvMigrationRequest,
+    evicted_peers: &mut Vec<SeqId>,
+) -> std::result::Result<(), (Error, bool)> {
+    let SsdKvMigrationRequest {
+        plan,
+        seq,
+        salt,
+        preserve_live_prefix,
+        had_live_paged,
+        tore_down_broken_ssd_kv,
+    } = req;
+    if plan.hot_slots_per_layer == 0 {
+        let err = Error::from_reason("Qwen4 SSD KV plan has hot_slots_per_layer == 0");
+        if tore_down_broken_ssd_kv
+            && let Err(restore_err) = restore_paged_pool_parts(
+                ctx.decoder,
+                ctx.memory_plan,
+                ctx.pool_guard,
+                ctx.disk,
+                ctx.paged_restore_pending,
+            )
+        {
+            tracing::warn!(
+                "Qwen4Exp ssd_kv: best-effort LayerKVPool restore after invalid plan also failed: {restore_err}"
+            );
+        }
+        return Err((err, had_live_paged && !tore_down_broken_ssd_kv));
+    }
+    let flush_res = ctx
+        .decoder
+        .flush_pending_tree_commit("qwen4::ssd_kv::activate")
+        .and_then(|()| ctx.decoder.settle_metal_pending_gdn())
+        .and_then(|()| ctx.decoder.settle_cuda_pending_gdn());
+    if let Err(err) = flush_res {
+        if tore_down_broken_ssd_kv
+            && let Err(restore_err) = restore_paged_pool_parts(
+                ctx.decoder,
+                ctx.memory_plan,
+                ctx.pool_guard,
+                ctx.disk,
+                ctx.paged_restore_pending,
+            )
+        {
+            tracing::warn!(
+                "Qwen4Exp ssd_kv: best-effort LayerKVPool restore after broken-pool recovery flush failure also failed: {restore_err}"
+            );
+        }
+        return Err((err, false));
+    }
+
+    let migrated =
+        !tore_down_broken_ssd_kv && preserve_live_prefix && !ctx.decoder.history.is_empty();
+    // Preflight swap file + worker threads BEFORE acquiring `pool_growth_lock()`
+    // or touching `LayerKVPool`, live requests, `prefix_states`, or parked peers.
+    let preflight_res: std::result::Result<super::ssd_kv::SsdKvPreflight, (Error, bool)> =
+        if migrated {
+            (|| -> std::result::Result<super::ssd_kv::SsdKvPreflight, (Error, bool)> {
+                let page_ids: Vec<u32> = {
+                    let adapter = ctx.decoder.paged.as_mut().ok_or_else(|| {
+                        (
+                            Error::from_reason("Qwen4 SSD KV migration missing paged adapter"),
+                            false,
+                        )
+                    })?;
+                    crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                        "qwen4::ssd_kv::migrate_pre_flush",
+                    )
+                    .map_err(|err| (err, false))?;
+                    if let Err(err) = adapter.eval_pending_pool_writes() {
+                        adapter.discard_pending_pool_writes();
+                        return Err((Error::from_reason(err), false));
+                    }
+                    crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                        "qwen4::ssd_kv::migrate",
+                    )
+                    .map_err(|err| (err, false))?;
+                    adapter
+                        .block_table_for(seq)
+                        .ok_or_else(|| {
+                            (
+                                Error::from_reason(
+                                    "Qwen4 SSD KV migration missing live block table",
+                                ),
+                                had_live_paged,
+                            )
+                        })?
+                        .block_ids()
+                };
+                let source_pool = ctx
+                    .decoder
+                    .paged
+                    .as_ref()
+                    .ok_or_else(|| {
+                        (
+                            Error::from_reason("Qwen4 SSD KV migration missing paged adapter"),
+                            false,
+                        )
+                    })?
+                    .layer_kv_pool();
+                // SAFETY: `eval_pending_pool_writes` and `synchronize_gpu_streams_checked`
+                // just completed all prior GPU writes to `source_pool`'s pages on every GPU
+                // stream, and `&mut Decoder` guarantees no concurrent GPU or host thread
+                // mutates `page_ids` while staging reads them.
+                let staging = unsafe {
+                    super::ssd_kv::SsdKvStaging::extract_from_paged_cancellable(
+                        source_pool,
+                        &page_ids,
+                        ctx.decoder.history.len(),
+                        plan.virtual_window_tokens,
+                        || ctx.decoder.check_cancelled(),
+                    )
+                }
+                .map_err(|err| (err, had_live_paged))?;
+                super::ssd_kv::SsdKvPreflight::from_staging(staging)
+                    .map_err(|err| (err, had_live_paged))
+            })()
+        } else {
+            super::ssd_kv::SsdKvPreflight::prepare_empty(
+                plan.num_layers,
+                plan.virtual_window_tokens,
+            )
+            .map_err(|err| (err, had_live_paged && !tore_down_broken_ssd_kv))
+        };
+    let preflight = match preflight_res {
+        Ok(p) => p,
+        Err((err, pre_commit_paged_intact)) => {
+            if tore_down_broken_ssd_kv
+                && let Err(restore_err) = restore_paged_pool_parts(
+                    ctx.decoder,
+                    ctx.memory_plan,
+                    ctx.pool_guard,
+                    ctx.disk,
+                    ctx.paged_restore_pending,
+                )
+            {
+                tracing::warn!(
+                    "Qwen4Exp ssd_kv: best-effort LayerKVPool restore after broken-pool recovery preflight failure also failed: {restore_err}"
+                );
+            }
+            return Err((err, pre_commit_paged_intact));
+        }
+    };
+
+    let expected_ssd_bytes = plan.index_bytes.saturating_add(
+        (plan.num_layers as u64)
+            .saturating_mul(u64::from(plan.hot_slots_per_layer))
+            .saturating_mul(super::ssd_kv::SSD_KV_RECORD_BYTES as u64),
+    );
+
+    // Serialize pre-drop cancellation/headroom checks -> drop-LayerKVPool ->
+    // defensive post-drop headroom check -> pure-GPU `allocate_from_preflight`
+    // (ZERO disk reads!) with `pool_growth_lock()` so no sibling model can
+    // steal unified-memory headroom in between. `preflight` is declared
+    // OUTSIDE the lock scope so early returns drop `_growth_guard` before
+    // joining preflight workers, and `_growth_guard` drops BEFORE
+    // `hydrate_from_staging` streams staged index pages + frontier off disk.
+    let mut preflight = Some(preflight);
+    let (mut ssd_kv, hydration, allocated) = {
+        let _growth_guard = crate::cache_limit::pool_growth_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        // Final cancellation check under `pool_growth_lock()` BEFORE releasing
+        // any live request, resetting `prefix_states`, evicting parked peers,
+        // or dropping `LayerKVPool`.
+        if let Err(err) = ctx.decoder.check_cancelled() {
+            if tore_down_broken_ssd_kv
+                && let Err(restore_err) = restore_paged_pool_locked_parts(
+                    ctx.decoder,
+                    ctx.memory_plan,
+                    ctx.pool_guard,
+                    ctx.disk,
+                    ctx.paged_restore_pending,
+                )
+            {
+                tracing::warn!(
+                    "Qwen4Exp ssd_kv: best-effort LayerKVPool restore after broken-pool recovery cancellation also failed: {restore_err}"
+                );
+            }
+            return Err((err, had_live_paged && !tore_down_broken_ssd_kv));
+        }
+
+        // Pre-drop live headroom check BEFORE releasing any live request,
+        // resetting `prefix_states`, evicting parked peers, or dropping
+        // `LayerKVPool`.
+        if let Some(err) =
+            check_ssd_kv_headroom_parts(ctx.memory_plan, ctx.pool_guard, expected_ssd_bytes)
+        {
+            if tore_down_broken_ssd_kv
+                && let Err(restore_err) = restore_paged_pool_locked_parts(
+                    ctx.decoder,
+                    ctx.memory_plan,
+                    ctx.pool_guard,
+                    ctx.disk,
+                    ctx.paged_restore_pending,
+                )
+            {
+                tracing::warn!(
+                    "Qwen4Exp ssd_kv: best-effort LayerKVPool restore after broken-pool recovery headroom failure also failed: {restore_err}"
+                );
+            }
+            return Err((err, had_live_paged && !tore_down_broken_ssd_kv));
+        }
+
+        let mut released_live_seqs = Vec::new();
+        if let Some(adapter) = &mut ctx.decoder.paged {
+            drain_paged_writes_before_release(adapter);
+            let live_seqs = adapter.live_seq_ids();
+            if let Some(disk) = ctx.disk.as_mut() {
+                for s in &live_seqs {
+                    disk.close(*s);
+                }
+                for &s in ctx.prefix_states.turns.keys() {
+                    disk.close(s);
+                }
+            }
+            ctx.prefix_states.reset(ctx.disk.is_some());
+            ctx.telemetry.sync(ctx.prefix_states);
+            for &s in &live_seqs {
+                let _ = adapter.release_request_for(s);
+            }
+            released_live_seqs = live_seqs;
+            let _ = adapter.release_request_and_purge_prefix_cache();
+        }
+        *ctx.paged_restore_pending = true;
+        ctx.decoder.paged = None;
+        ctx.decoder.clear_gather_block_cache();
+
+        let mut peers: Vec<SeqId> = ctx.rows.keys().copied().filter(|&id| id != seq).collect();
+        for s in released_live_seqs {
+            if s != seq && !peers.contains(&s) {
+                peers.push(s);
+            }
+        }
+        ctx.rows.retain(|&id, _| id == seq);
+        ctx.row_last_used.retain(|&id, _| id == seq);
+        ctx.media_specs.clear();
+        ctx.prefill_runs.clear();
+        for peer in peers {
+            invalidate_parked_saved_history_slot(ctx.saved_history, peer);
+            ctx.mtp.release(peer);
+            if ctx.in_chat_barrier {
+                ctx.evicted_barrier_seqs.push(peer);
+            }
+            evicted_peers.push(peer);
+        }
+
+        if let Some(guard) = ctx.pool_guard.as_ref() {
+            crate::cache_limit::coordinator().update_pool(guard.id(), 0);
+        }
+        synchronize_gpu_streams();
+        crate::array::memory::clear_cache();
+
+        // Defensive post-drop live headroom check (also excluding our own guard).
+        let alloc_res = if let Some(err) =
+            check_ssd_kv_headroom_parts(ctx.memory_plan, ctx.pool_guard, expected_ssd_bytes)
+        {
+            Err(err)
+        } else if let Some(pf) = preflight.take() {
+            super::ssd_kv::SsdKvPool::allocate_from_preflight(
+                pf,
+                plan.hot_slots_per_layer,
+                if migrated {
+                    ctx.decoder.history.clone()
+                } else {
+                    Vec::new()
+                },
+            )
+        } else {
+            Err(Error::from_reason("Qwen4 SSD KV preflight missing"))
+        };
+        let (ssd_kv, hydration) = match alloc_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                ctx.decoder.reset();
+                *ctx.saved_history = super::SavedHistory::DecoderPrefix(0);
+                if let Err(restore_err) = restore_paged_pool_locked_parts(
+                    ctx.decoder,
+                    ctx.memory_plan,
+                    ctx.pool_guard,
+                    ctx.disk,
+                    ctx.paged_restore_pending,
+                ) {
+                    tracing::warn!(
+                        "Qwen4Exp ssd_kv: best-effort LayerKVPool restore after SsdKvPool creation failure also failed: {restore_err}"
+                    );
+                }
+                return Err((err, false));
+            }
+        };
+        let allocated = ssd_kv.allocated_bytes();
+        if let Some(guard) = ctx.pool_guard.as_ref() {
+            crate::cache_limit::coordinator().update_pool(guard.id(), allocated);
+        }
+        (ssd_kv, hydration, allocated)
+    };
+
+    // Hydrate staged index pages + any incomplete partial frontier block
+    // OUTSIDE `pool_growth_lock()` so disk reads never block concurrent
+    // sibling models' pool load/grow/restore operations.
+    if let Some(hydration) = hydration
+        && let Err(err) = ssd_kv.hydrate_from_staging(hydration)
+    {
+        ssd_kv.shutdown_io();
+        {
+            let _growth_guard = crate::cache_limit::pool_growth_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            drop(ssd_kv);
+            if let Some(guard) = ctx.pool_guard.as_ref() {
+                crate::cache_limit::coordinator().update_pool(guard.id(), 0);
+            }
+            synchronize_gpu_streams();
+            crate::array::memory::clear_cache();
+            ctx.decoder.reset();
+            *ctx.saved_history = super::SavedHistory::DecoderPrefix(0);
+            if let Err(restore_err) = restore_paged_pool_locked_parts(
+                ctx.decoder,
+                ctx.memory_plan,
+                ctx.pool_guard,
+                ctx.disk,
+                ctx.paged_restore_pending,
+            ) {
+                tracing::warn!(
+                    "Qwen4Exp ssd_kv: best-effort LayerKVPool restore after SsdKvPool hydration failure also failed: {restore_err}"
+                );
+            }
+        }
+        return Err((err, false));
+    }
+
+    ctx.decoder.ssd_kv = Some(ssd_kv);
+    *ctx.ssd_kv_owner = Some((seq, salt));
+    *ctx.paged_restore_pending = false;
+    tracing::info!(
+        "Qwen4Exp ssd_kv: activated (migrated={}, hot_slots={}/layer, allocated={:.1} MiB)",
+        migrated,
+        plan.hot_slots_per_layer,
+        allocated as f64 / (1024.0 * 1024.0),
+    );
+    Ok(())
+}
+
+/// Disjoint borrow of `Inner`'s barrier eviction + SSD KV migration fields held
+/// by [`DraftStepper`] during exclusive-barrier DFlash2 speculative verification
+/// so verify / lookahead reservation can reclaim LRU idle parked peers when
+/// crossing a KV block boundary — or migrate live KV to `SsdKvPool` when
+/// crossing `LayerKVPool`'s physical ceiling — without conflicting with
+/// `Inner::draft`'s active lane borrow.
 pub(super) struct BarrierKvReclaimer<'a> {
     pub(super) keep_seq: SeqId,
     pub(super) effective_context: usize,
+    pub(super) physical_limit: usize,
+    pub(super) ssd_kv_plan: Option<super::load_plan::SsdKvPlan>,
+    pub(super) turn_salt: u64,
     pub(super) open_turns: &'a std::collections::HashSet<SeqId>,
     pub(super) rows: &'a mut std::collections::HashMap<SeqId, super::decoder::DecoderState>,
     pub(super) row_last_used: &'a mut std::collections::HashMap<SeqId, u64>,
     pub(super) mtp: &'a mut super::mtp::State,
     pub(super) prefix_states: &'a mut prefix_state::States,
     pub(super) disk: &'a mut Option<super::prefix_disk::Disk>,
+    pub(super) telemetry: &'a Arc<super::prefix_disk::Telemetry>,
     pub(super) evicted_barrier_seqs: &'a mut Vec<SeqId>,
+    pub(super) ssd_kv_owner: &'a mut Option<(SeqId, u64)>,
+    pub(super) paged_restore_pending: &'a mut bool,
+    pub(super) memory_plan: &'a crate::engine::memory_plan::MemoryPlan,
+    pub(super) pool_guard: &'a Option<crate::cache_limit::PoolCacheLimitGuard>,
+    pub(super) saved_history: &'a mut super::SavedHistory,
+    pub(super) media_specs: &'a mut std::collections::HashMap<SeqId, super::media::MediaPrefixSpec>,
+    pub(super) prefill_runs:
+        &'a mut std::collections::HashMap<SeqId, super::decoder::ResumablePrefill>,
 }
 
 impl BarrierKvReclaimer<'_> {
+    fn migrate_to_ssd_kv(
+        &mut self,
+        decoder: &mut super::decoder::Decoder,
+        plan: super::load_plan::SsdKvPlan,
+    ) -> Result<()> {
+        decoder.check_cancelled()?;
+        let salt = decoder
+            .paged
+            .as_ref()
+            .and_then(|adapter| adapter.request_cache_salt_for(self.keep_seq))
+            .unwrap_or(self.turn_salt);
+        let had_live_paged = decoder.paged.is_some();
+        let mut evicted_peers = Vec::new();
+        let mut ctx = SsdKvMigrationCtx {
+            decoder,
+            memory_plan: self.memory_plan,
+            pool_guard: self.pool_guard,
+            ssd_kv_owner: self.ssd_kv_owner,
+            paged_restore_pending: self.paged_restore_pending,
+            rows: self.rows,
+            row_last_used: self.row_last_used,
+            mtp: self.mtp,
+            prefix_states: self.prefix_states,
+            disk: self.disk,
+            telemetry: self.telemetry,
+            evicted_barrier_seqs: self.evicted_barrier_seqs,
+            saved_history: self.saved_history,
+            media_specs: self.media_specs,
+            prefill_runs: self.prefill_runs,
+            in_chat_barrier: true,
+        };
+        migrate_paged_to_ssd_kv(
+            &mut ctx,
+            SsdKvMigrationRequest {
+                plan,
+                seq: self.keep_seq,
+                salt,
+                preserve_live_prefix: true,
+                had_live_paged,
+                tore_down_broken_ssd_kv: false,
+            },
+            &mut evicted_peers,
+        )
+        .map_err(|(err, _)| err)
+    }
+
     pub(super) fn ensure_kv_headroom(
         &mut self,
         decoder: &mut super::decoder::Decoder,
         target_tokens: usize,
     ) -> Result<()> {
-        if decoder.paged.is_none() || target_tokens > self.effective_context {
+        if decoder.ssd_kv.is_some()
+            || decoder.paged.is_none()
+            || target_tokens > self.effective_context
+        {
             return Ok(());
         }
+        if let Some(plan) = self.ssd_kv_plan
+            && target_tokens > self.physical_limit
+            && self.open_turns.iter().all(|&id| id == self.keep_seq)
+        {
+            return self.migrate_to_ssd_kv(decoder, plan);
+        }
         let mut prev_shortfall = None;
+        let mut unfulfillable = false;
         loop {
             let step = {
                 let adapter = decoder.paged.as_mut().ok_or_else(|| {
@@ -6206,7 +6522,11 @@ impl BarrierKvReclaimer<'_> {
                 plan_barrier_kv_step(adapter, &victims, required, &mut prev_shortfall)
             };
             match step {
-                BarrierHeadroom::Ready | BarrierHeadroom::Unfulfillable => break,
+                BarrierHeadroom::Ready => break,
+                BarrierHeadroom::Unfulfillable => {
+                    unfulfillable = true;
+                    break;
+                }
                 BarrierHeadroom::Evict(victim) => {
                     let had_table = decoder
                         .paged
@@ -6229,7 +6549,10 @@ impl BarrierKvReclaimer<'_> {
                         }
                     }
                     let had_row = self.rows.remove(&victim).is_some();
+                    invalidate_parked_saved_history_slot(self.saved_history, victim);
                     self.row_last_used.remove(&victim);
+                    self.media_specs.remove(&victim);
+                    self.prefill_runs.remove(&victim);
                     self.prefix_states.end_turn(victim);
                     if let Some(disk) = self.disk.as_mut() {
                         disk.close(victim);
@@ -6249,6 +6572,13 @@ impl BarrierKvReclaimer<'_> {
                     }
                 }
             }
+        }
+        if unfulfillable
+            && let Some(plan) = self.ssd_kv_plan
+            && decoder.paged.is_some()
+            && self.open_turns.iter().all(|&id| id == self.keep_seq)
+        {
+            return self.migrate_to_ssd_kv(decoder, plan);
         }
         if let Some(adapter) = decoder.paged.as_mut()
             && adapter.block_table_for(self.keep_seq).is_some()
