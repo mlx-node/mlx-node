@@ -109,16 +109,16 @@ codegen-units = 16
 # The test suite's cost is host-side f64 reference loops and synthetic weight
 # generation (K-quant parity gates, int8 SDPA references, retention
 # simulations), not GPU work: the MLX C++ side is always built Release. At
-# opt-level 0 those loops dominate CI; at opt-level 2 compiling mlx-core's
-# ~858k LOC (`--lib` incl. ~391k test LOC) burns ~1017 CPU-s (~18-25 min on a
-# 3-vCPU macOS runner). Using opt-level 1 for workspace crates while keeping
-# cached third-party dependencies at opt-level 2 cuts mlx-core --lib compile
-# CPU time nearly in half (1017s -> 531s) for only a few seconds on the trimmed
-# hot tests. Debug assertions and overflow checks stay on (inherited from `dev`).
+# opt-level 0 those loops dominate CI; at opt-level 2 compiling `mlx-core` and
+# the out-of-crate suites in `crates/mlx-core-tests` burns nearly 2× the CPU
+# time. Using opt-level 1 for workspace crates while keeping cached third-party
+# dependencies at opt-level 2 cuts compile CPU time nearly in half for only a
+# few seconds on the trimmed hot tests. Debug assertions and overflow checks
+# stay on (inherited from `dev`).
 [profile.test]
 opt-level = 1
-# Above opt-level 0 rustc defaults to local ThinLTO, which reruns over all of
-# mlx-core on every incremental rebuild of a test binary.
+# Above opt-level 0 rustc defaults to local ThinLTO, which dominates incremental
+# rebuilds of test binaries.
 lto = "off"
 
 [profile.test.package."*"]

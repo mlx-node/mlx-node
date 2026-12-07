@@ -14,7 +14,6 @@ futures = { workspace = true }
 half = { workspace = true }
 image = { workspace = true }
 libc = { workspace = true }
-memchr = { workspace = true }
 minijinja = { workspace = true }
 mlx-audio = { workspace = true }
 mlx-clairic = { workspace = true }
@@ -22,29 +21,20 @@ mlx-clairic = { workspace = true }
 # `--workspace` run every mlx-core test target links the `test-hooks` lib; CI
 # excludes this crate there and runs it in its own job.
 mlx-core = { workspace = true, features = ["test-hooks"] }
-mlx-db = { workspace = true }
-# `mlx-core`'s own unit tests build `mlx-paged-attn` with `test-hooks` (its
-# dev-dependency); its cold-cache paths branch on it.
+# `mlx-paged-attn`'s cold-cache test paths branch on `test-hooks`.
 mlx-paged-attn = { workspace = true, features = ["test-hooks"] }
 mlx-sys = { workspace = true }
-mlx-tts = { workspace = true }
 napi = { workspace = true }
-parquet = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
-rust_xlsxwriter = { workspace = true }
 rustfft = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-sqlx = { workspace = true }
 tokenizers = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-unicode-ident = { workspace = true }
-unicode-normalization = { workspace = true }
-unicode-width = { workspace = true }
 uuid = { workspace = true }
 zip = { workspace = true }
 

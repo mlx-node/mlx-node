@@ -7,10 +7,14 @@
 // boundary aborts the host process. Production code propagates `Result`;
 // `#[cfg(test)]` code keeps unwrap/expect.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
-// Many unit-test helpers are exercised only by `#[cfg(target_os = "macos")]`
-// Metal tests. Keep full dead-code / unused-import lints on macOS and on every
-// non-test build across all platforms while keeping non-macOS test builds clean.
-#![cfg_attr(all(test, not(target_os = "macos")), allow(dead_code, unused_imports))]
+// Many test-hook helpers are exercised only by `#[cfg(target_os = "macos")]`
+// Metal tests in `crates/mlx-core-tests`. Keep full dead-code / unused-import
+// lints on macOS and on every non-test-hooks build across all platforms while
+// keeping non-macOS `--all-features` builds clean.
+#![cfg_attr(
+    all(any(test, feature = "test-hooks"), not(target_os = "macos")),
+    allow(dead_code, unused_imports)
+)]
 
 pub mod accelerator;
 pub use accelerator::{RuntimeCapabilities, get_runtime_capabilities};
