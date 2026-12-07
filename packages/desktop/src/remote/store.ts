@@ -1633,6 +1633,17 @@ export class RemoteStore {
     return true;
   }
 
+  /** Takes the Name a saved host reports, with the pairing name rules; true when it changed. */
+  async renameSavedHost(hostId: string, name: string): Promise<boolean> {
+    const host = this._config.savedHosts.find((entry) => entry.hostId === hostId);
+    const nextName = normalizeDeviceName(name);
+    if (host === undefined || nextName === null || nextName === host.name) return false;
+
+    host.name = nextName;
+    await this._persistConfig();
+    return true;
+  }
+
   // -------------------------------------------------------------------------
   // Host Config & Active Preference
   // -------------------------------------------------------------------------

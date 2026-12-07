@@ -2321,8 +2321,8 @@ export async function cancelRemotePairRequest(opts: RemotePairRequestTarget): Pr
   }
 }
 
-/** One authenticated `GET /remote/ping`, so the host reads this Mac's current labels without waiting. */
-export async function pingRemoteHost(opts: PingRemoteHostOptions): Promise<void> {
+/** One authenticated `GET /remote/ping`: the host reads this Mac's current labels, and answers with its own id and Name. */
+export async function pingRemoteHost(opts: PingRemoteHostOptions): Promise<RemotePingResponse> {
   const response = await requestOverPqTls({
     host: opts.host,
     port: opts.port,
@@ -2339,4 +2339,32 @@ export async function pingRemoteHost(opts: PingRemoteHostOptions): Promise<void>
       `Remote ping failed with HTTP ${String(response.statusCode)}`,
     );
   }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(response.body.toString('utf8'));
+  } catch {
+    throw new Error('Remote host returned invalid JSON for /remote/ping');
+  }
+  if (
+    !isRecord(parsed) ||
+    parsed.ok !== true ||
+    typeof parsed.hostId !== 'string' ||
+    parsed.hostId.length === 0 ||
+    typeof parsed.name !== 'string' ||
+    parsed.name.length === 0 ||
+    !isRemoteScopeValue(parsed.scope) ||
+    typeof parsed.pqGroup !== 'string' ||
+    typeof parsed.engineRunning !== 'boolean'
+  ) {
+    throw new Error('Remote host /remote/ping response is missing required fields');
+  }
+  return {
+    ok: true,
+    hostId: parsed.hostId,
+    name: parsed.name,
+    scope: parsed.scope,
+    pqGroup: parsed.pqGroup,
+    engineRunning: parsed.engineRunning,
+  };
 }

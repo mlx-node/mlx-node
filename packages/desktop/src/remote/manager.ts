@@ -66,6 +66,7 @@ import {
   type RemoteGateway,
   type RemotePairRequestAccepted,
   type RemotePairRequestStatusResponse,
+  type RemotePingResponse,
 } from './gateway.js';
 import {
   listLocalLanAddresses,
@@ -858,6 +859,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
 
   let discovering = false;
   let discoveredPeers: DiscoveredMdnsPeer[] = [];
+  const hostNamePings = new Set<string>();
 
   let activeMode: ActiveConnectionMode = 'local';
   let activeStatus: RemoteConnectionStatus = 'disconnected';
@@ -1518,6 +1520,43 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     activeLocalProxyUrl = null;
   };
 
+  const followHostName = async (hostId: string, reply: RemotePingResponse): Promise<void> => {
+    if (disposed || store === null || reply.hostId !== hostId) return;
+    const before = store.getSavedHost(hostId)?.name;
+    await store.renameSavedHost(hostId, reply.name).catch(() => false);
+    const name = store.getSavedHost(hostId)?.name;
+    if (disposed || name === undefined || name === before) return;
+    if (activeHostId === hostId) activeHostName = name;
+    emitState();
+  };
+
+  const pingSavedHost = (hostId: string): Promise<void> | null => {
+    if (store === null) return null;
+    const saved = store.getSavedHost(hostId);
+    const token = store.getHostToken(hostId);
+    if (saved?.kind !== 'portato' || saved.certFingerprint256 === undefined || token === null) return null;
+    return pingRemoteHost({
+      host: saved.host,
+      port: saved.port,
+      certFingerprint256: saved.certFingerprint256,
+      deviceToken: token,
+      labels: getDeviceLabels(),
+      timeoutMs: pairTimeoutMs,
+    }).then((reply) => followHostName(hostId, reply));
+  };
+
+  const refreshSavedHostName = (hostId: string): void => {
+    if (hostNamePings.has(hostId)) return;
+    const ping = pingSavedHost(hostId);
+    if (ping === null) return;
+    hostNamePings.add(hostId);
+    void ping
+      .catch(() => {})
+      .finally(() => {
+        hostNamePings.delete(hostId);
+      });
+  };
+
   const startRemoteEngineForHost = async (
     savedHost: SavedRemoteHost,
     token: string | null,
@@ -1747,6 +1786,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     } finally {
       emitState();
     }
+    refreshSavedHostName(savedHost.hostId);
     return { ok: true };
   };
 
@@ -1765,6 +1805,9 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       } catch {
         continue;
       }
+
+      // Bonjour is unauthenticated: a different name only prompts the pinned ping, whose reply renames.
+      if (peer.name !== saved.name) refreshSavedHostName(peer.hostId);
 
       // `store.updateHostAddresses` mutates the in-memory savedHost before awaiting
       // disk persistence; sync active transport immediately so state never diverges.
@@ -1806,18 +1849,8 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   // -------------------------------------------------------------------------
 
   const announceNameToActiveHost = (): void => {
-    if (store === null || activeMode === 'local' || activeStatus !== 'connected' || activeHostId === null) return;
-    const saved = store.getSavedHost(activeHostId);
-    const token = store.getHostToken(activeHostId);
-    if (saved?.kind !== 'portato' || saved.certFingerprint256 === undefined || token === null) return;
-    void pingRemoteHost({
-      host: saved.host,
-      port: saved.port,
-      certFingerprint256: saved.certFingerprint256,
-      deviceToken: token,
-      labels: getDeviceLabels(),
-      timeoutMs: pairTimeoutMs,
-    }).catch(() => {});
+    if (activeMode === 'local' || activeStatus !== 'connected' || activeHostId === null) return;
+    void pingSavedHost(activeHostId)?.catch(() => {});
   };
 
   const handleUpdateHost = async (payload: UpdateHostConfigRequest): Promise<ApiResponse> => {
@@ -2814,6 +2847,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     bridge.pushLocalRemoteState(nextState);
     opts.attachRemoteControlRenderer(createRemoteControlConnector(bridge));
     emitState();
+    refreshSavedHostName(savedHost.hostId);
     return okResponse(nextState);
   };
 

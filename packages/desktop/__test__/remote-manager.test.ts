@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import net, { type AddressInfo } from 'node:net';
@@ -23,7 +23,7 @@ import {
   readDesktopEndpoint,
   type DesktopEndpoint,
 } from '@mlx-node/server/host/desktop-endpoint';
-import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { createRemoteScopedRuntime } from '../../dashboard/src/remote/scope.js';
 import { isRemoteState } from '../../dashboard/src/remote/types.js';
@@ -39,12 +39,39 @@ import {
   type RemoteManager,
   type RemoteManagerOptions,
 } from '../src/remote/manager.js';
-import { MDNS_PORT, type LocalLanAddresses, type MdnsMessageHandler, type MdnsSocket } from '../src/remote/mdns.js';
+import {
+  MDNS_PORT,
+  MdnsAdvertiser,
+  type LocalLanAddresses,
+  type MdnsMessageHandler,
+  type MdnsSocket,
+} from '../src/remote/mdns.js';
 import { createPqTlsServerOptions, loadOrCreateHostIdentity, PQ_TLS_GROUP } from '../src/remote/pq-tls.js';
 import { atomicWritePrivateFile, encodePairingCode, openRemoteStore, type SecretBox } from '../src/remote/store.js';
 import type { WsOptions } from '../src/remote/ws.js';
 
 const NO_KEEPALIVE: WsOptions = { pingIntervalMs: 0, pongTimeoutMs: 0 };
+
+/** Every host ping the manager sends, so a test can wait for its reply to be handled. */
+const pings = vi.hoisted(() => ({ calls: [] as Array<{ port: number; settled: Promise<void> }> }));
+
+vi.mock('../src/remote/gateway.js', async (importActual) => {
+  const actual = await importActual<typeof import('../src/remote/gateway.js')>();
+  return {
+    ...actual,
+    pingRemoteHost: (opts: Parameters<typeof actual.pingRemoteHost>[0]) => {
+      const reply = actual.pingRemoteHost(opts);
+      pings.calls.push({
+        port: opts.port,
+        settled: reply.then(
+          () => undefined,
+          () => undefined,
+        ),
+      });
+      return reply;
+    },
+  };
+});
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -3648,8 +3675,9 @@ function outgoingOf(peer: TestPeerHarness): OutgoingPairRequest | null {
 async function startHostSharing(
   peer: TestPeerHarness,
   mode: 'control' | 'inference',
+  advertiseMdns = true,
 ): Promise<{ hostId: string; shortCode: string; boundPort: number }> {
-  const res = await peer.manager.handleAction({ action: 'update-host', payload: { mode, advertiseMdns: true } });
+  const res = await peer.manager.handleAction({ action: 'update-host', payload: { mode, advertiseMdns } });
   expect(res.ok).toBe(true);
   const host = peer.manager.getState().host;
   expect(host.boundPort).not.toBeNull();
@@ -4213,5 +4241,232 @@ describe('RemoteManager: the Name other Macs see', () => {
       expect(headers['x-portato-device-name']).toBeUndefined();
       expect(headers['x-portato-device-host-id']).toBeUndefined();
     }
+  });
+});
+
+// ===========================================================================
+// A saved host follows the Name its host reports over the pinned ping
+// ===========================================================================
+
+function savedNameOf(peer: TestPeerHarness, hostId: string): string | undefined {
+  return peer.manager.getState().savedHosts.find((saved) => saved.hostId === hostId)?.name;
+}
+
+function discoveredNameOf(peer: TestPeerHarness, hostId: string): string | undefined {
+  return peer.manager.getState().discovered.find((found) => found.hostId === hostId)?.name;
+}
+
+async function renameHost(peer: TestPeerHarness, hostName: string): Promise<void> {
+  expect((await peer.manager.handleAction({ action: 'update-host', payload: { hostName } })).ok).toBe(true);
+}
+
+async function pairWithCode(
+  host: TestPeerHarness,
+  client: TestPeerHarness,
+  scope: 'control' | 'inference',
+): Promise<void> {
+  const started = await host.manager.handleAction({ action: 'start-pairing', payload: { scope } });
+  const { pairingCode } = (started as { ok: true; body: PairingSessionInfo }).body;
+  expect((await client.manager.handleAction({ action: 'pair-host', payload: { pairingCode } })).ok).toBe(true);
+}
+
+/** Lets every ping sent so far come back and its reply be handled. */
+async function settlePings(): Promise<void> {
+  await Promise.all(pings.calls.map((call) => call.settled));
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+/** Any LAN device can announce any id and name over Bonjour. */
+async function announceOverBonjour(
+  bus: MockMdnsBus,
+  hostId: string,
+  instanceName: string,
+  port: number,
+): Promise<MdnsAdvertiser> {
+  const advertiser = new MdnsAdvertiser({
+    hostId,
+    instanceName,
+    port,
+    certFpPrefix: '00'.repeat(8),
+    capabilities: ['control'],
+    socketFactory: bus.createSocketFactory(),
+    getAddresses: () => ({ ipv4: ['127.0.0.1'], ipv6: [] }),
+    goodbyeDelayMs: 0,
+  });
+  cleanups.push(() => advertiser.stop());
+  await advertiser.start();
+  return advertiser;
+}
+
+interface PingForger {
+  port: number;
+  reply: { hostId: string; name: string };
+  hold: boolean;
+  held: Array<() => void>;
+}
+
+/** Answers `/remote/ping` with Mac Studio's own certificate and whatever `reply` says. */
+async function startPingForger(studio: TestPeerHarness, reply: PingForger['reply']): Promise<PingForger> {
+  const identity = await loadOrCreateHostIdentity(studio.remoteDir);
+  const forger: PingForger = { port: 0, reply, hold: false, held: [] };
+  const server = https.createServer(createPqTlsServerOptions(identity), (req, res) => {
+    if (req.url !== '/remote/ping') {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    const answer = (): void => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({ ok: true, ...forger.reply, scope: 'control', pqGroup: PQ_TLS_GROUP, engineRunning: false }),
+      );
+    };
+    if (forger.hold) forger.held.push(answer);
+    else answer();
+  });
+  forger.port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve((server.address() as AddressInfo).port);
+    });
+  });
+  cleanups.push(
+    () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  );
+  return forger;
+}
+
+describe("RemoteManager: a saved host follows its host's Name", () => {
+  beforeEach(() => {
+    pings.calls.length = 0;
+  });
+
+  it('takes the new Name from the ping after a connect in either mode, for the title bar and on disk', async () => {
+    const bus = createMockMdnsBus();
+    const sidecar = await createMockSidecar();
+    const studio = await createPeerHarness('Mac Studio', bus, {
+      getInferenceTarget: () => ({ url: sidecar.url, authToken: sidecar.authToken }),
+    });
+    const air = await createPeerHarness('MacBook Air', bus);
+    const host = await startHostSharing(studio, 'control', false);
+    await pairWithCode(studio, air, 'control');
+    expect(savedNameOf(air, host.hostId)).toBe('Mac Studio');
+
+    await renameHost(studio, 'Studio 2');
+    const control = await air.manager.handleAction({
+      action: 'connect',
+      payload: { mode: 'remote-control', hostId: host.hostId },
+    });
+    expect(control.ok).toBe(true);
+    await waitFor(() => air.manager.getState().active.hostName === 'Studio 2', 3_000, 'the control title to follow');
+    expect(savedNameOf(air, host.hostId)).toBe('Studio 2');
+    const onDisk = JSON.parse(await readFile(join(air.remoteDir, 'config.json'), 'utf8')) as {
+      savedHosts: Array<{ hostId: string; name: string }>;
+    };
+    expect(onDisk.savedHosts.find((saved) => saved.hostId === host.hostId)?.name).toBe('Studio 2');
+
+    await renameHost(studio, 'Studio 3');
+    const engine = await air.manager.handleAction({
+      action: 'connect',
+      payload: { mode: 'remote-engine', hostId: host.hostId },
+    });
+    expect(engine.ok).toBe(true);
+    await waitFor(() => air.manager.getState().active.hostName === 'Studio 3', 3_000, 'the engine title to follow');
+    expect(savedNameOf(air, host.hostId)).toBe('Studio 3');
+    expect(air.manager.getRemoteEngineSnapshot()?.hostName).toBe('Studio 3');
+    expect(pings.calls.map((call) => call.port)).toEqual([host.boundPort, host.boundPort]);
+  });
+
+  it('asks the host when its Bonjour name changes, and renames from the reply', async () => {
+    const bus = createMockMdnsBus();
+    const studio = await createPeerHarness('Mac Studio', bus);
+    const air = await createPeerHarness('MacBook Air', bus);
+    const host = await startHostSharing(studio, 'control');
+    await pairWithCode(studio, air, 'control');
+    const pairingOpen = () =>
+      air.manager.getState().discovered.find((peer) => peer.hostId === host.hostId)?.pairingOpen;
+    await waitFor(() => pairingOpen() === false, 3_000, 'Air to see pairing closed');
+
+    await studio.manager.handleAction({ action: 'start-pairing', payload: { scope: 'inference' } });
+    await waitFor(() => pairingOpen() === true, 3_000, 'Air to see the same name announced again');
+    expect(pings.calls).toEqual([]);
+
+    await renameHost(studio, 'Studio 2');
+    await waitFor(
+      () => air.states.some((state) => state.savedHosts.some((saved) => saved.name === 'Studio 2')),
+      3_000,
+      'Air to follow the new Name',
+    );
+    expect(pings.calls.map((call) => call.port)).toEqual([host.boundPort]);
+    expect(air.manager.getState().active.hostName).toBeNull();
+  });
+
+  it('keeps the name when the pinned reply does not confirm the Bonjour name', async () => {
+    const bus = createMockMdnsBus();
+    const studio = await createPeerHarness('Mac Studio', bus);
+    const air = await createPeerHarness('MacBook Air', bus);
+    const host = await startHostSharing(studio, 'control', false);
+    await pairWithCode(studio, air, 'control');
+
+    await announceOverBonjour(bus, host.hostId, 'Evil Studio', host.boundPort);
+    await waitFor(() => pings.calls.length > 0, 3_000, 'Air to ask the host');
+    const emitted = air.states.length;
+    await settlePings();
+    expect(air.states).toHaveLength(emitted);
+    expect(discoveredNameOf(air, host.hostId)).toBe('Evil Studio');
+    expect(savedNameOf(air, host.hostId)).toBe('Mac Studio');
+    expect(air.states.some((state) => state.savedHosts.some((saved) => saved.name === 'Evil Studio'))).toBe(false);
+  });
+
+  it('ignores a reply that names another host id, and keeps one ping in flight per host', async () => {
+    const bus = createMockMdnsBus();
+    const studio = await createPeerHarness('Mac Studio', bus);
+    const air = await createPeerHarness('MacBook Air', bus);
+    const host = await startHostSharing(studio, 'control', false);
+    await pairWithCode(studio, air, 'control');
+    const forger = await startPingForger(studio, { hostId: 'b'.repeat(32), name: 'Studio 2' });
+
+    const spoof = await announceOverBonjour(bus, host.hostId, 'Studio 2', forger.port);
+    await waitFor(() => pings.calls.length > 0, 3_000, 'Air to ask the moved host');
+    await settlePings();
+    expect(pings.calls.every((call) => call.port === forger.port)).toBe(true);
+    expect(savedNameOf(air, host.hostId)).toBe('Mac Studio');
+
+    const sent = pings.calls.length;
+    forger.reply = { hostId: host.hostId, name: 'Studio 2' };
+    forger.hold = true;
+    spoof.update({ instanceName: 'Studio 3' });
+    await waitFor(() => forger.held.length === 1, 3_000, 'the held ping');
+    spoof.update({ instanceName: 'Studio 4' });
+    await waitFor(() => discoveredNameOf(air, host.hostId) === 'Studio 4', 3_000, 'Air to see the next name');
+    expect(pings.calls).toHaveLength(sent + 1);
+
+    forger.hold = false;
+    for (const answer of forger.held.splice(0)) answer();
+    await waitFor(() => savedNameOf(air, host.hostId) === 'Studio 2', 3_000, 'Air to take the confirmed Name');
+  });
+
+  it('never pings an mlx-serve server', async () => {
+    const bus = createMockMdnsBus();
+    const mlxServe = await createMockSidecar({ authToken: 'manual-token', authHeader: 'authorization' });
+    const air = await createPeerHarness('MacBook Air', bus);
+    const added = await air.manager.handleAction({
+      action: 'add-manual-host',
+      payload: { name: 'Lab MLX Serve', url: mlxServe.url, token: 'manual-token' },
+    });
+    const manual = (added as { ok: true; body: SavedRemoteHost }).body;
+
+    const connected = await air.manager.handleAction({
+      action: 'connect',
+      payload: { mode: 'remote-engine', hostId: manual.hostId },
+    });
+    expect(connected.ok).toBe(true);
+    expect(pings.calls).toEqual([]);
+    expect(savedNameOf(air, manual.hostId)).toBe('Lab MLX Serve');
   });
 });

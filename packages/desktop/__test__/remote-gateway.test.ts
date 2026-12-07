@@ -3096,3 +3096,123 @@ describe('device labels', () => {
     expect(byId.get(malformed.deviceId)).toBeNull();
   });
 });
+
+// ---------------------------------------------------------------------------
+// A saved host's Name: the ping reply and the store's rename
+// ---------------------------------------------------------------------------
+
+async function startPqServer(identity: HostIdentity, body: string): Promise<number> {
+  const server = https.createServer(createPqTlsServerOptions(identity), (_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(body);
+  });
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      const addr = server.address();
+      if (addr === null || typeof addr === 'string') {
+        reject(new Error('Expected TCP address'));
+        return;
+      }
+      resolve(addr.port);
+    });
+  });
+  cleanups.push(
+    () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  );
+  return port;
+}
+
+describe("a saved host's Name", () => {
+  it('reads the host id and Name from the ping reply, and refuses a reply it cannot read', async () => {
+    const host = await createHostFixture({ initialMode: 'inference', hostName: 'Mac Studio' });
+    const session = host.store.startPairing(pairingStartOptions(host, 'inference'));
+    const paired = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: session.pin,
+      deviceName: 'MacBook Air',
+      expectedShortCode: host.identity.shortCode,
+    });
+    const target = {
+      host: '127.0.0.1',
+      certFingerprint256: host.identity.certFingerprint256,
+      deviceToken: paired.deviceToken,
+      labels: { name: 'MacBook Air', hostId: CLIENT_HOST_ID },
+    };
+
+    await expect(pingRemoteHost({ ...target, port: host.port })).resolves.toEqual({
+      ok: true,
+      hostId: host.identity.hostId,
+      name: 'Mac Studio',
+      scope: 'inference',
+      pqGroup: PQ_TLS_GROUP,
+      engineRunning: false,
+    });
+
+    const good = {
+      ok: true,
+      hostId: host.identity.hostId,
+      name: 'Mac Studio',
+      scope: 'inference',
+      pqGroup: PQ_TLS_GROUP,
+      engineRunning: false,
+    };
+    const readable = await startPqServer(host.identity, JSON.stringify(good));
+    await expect(pingRemoteHost({ ...target, port: readable })).resolves.toEqual(good);
+    const notJson = await startPqServer(host.identity, '{"ok":true');
+    await expect(pingRemoteHost({ ...target, port: notJson })).rejects.toThrow('invalid JSON for /remote/ping');
+    const unreadable = [
+      { ...good, name: '' },
+      { ...good, hostId: 7 },
+      { ...good, scope: 'root' },
+      { ...good, ok: false },
+      { ...good, engineRunning: 'yes' },
+    ];
+    for (const body of unreadable) {
+      const port = await startPqServer(host.identity, JSON.stringify(body));
+      await expect(pingRemoteHost({ ...target, port })).rejects.toThrow(
+        '/remote/ping response is missing required fields',
+      );
+    }
+  });
+
+  it('renames a saved host with the pairing name rules and keeps the new Name on disk', async () => {
+    const dir = join(await makeTempDir('portato-store-'), 'remote');
+    const secretBox = createXorSecretBox();
+    const store = await openRemoteStore({ dir, secretBox });
+    const saved: SavedRemoteHost = {
+      hostId: 'c'.repeat(32),
+      name: 'Mac Studio',
+      kind: 'portato',
+      host: '127.0.0.1',
+      port: 7443,
+      addresses: ['127.0.0.1'],
+      certFingerprint256: `${'AB:'.repeat(31)}AB`,
+      scope: 'control',
+      pqVerified: true,
+      lastConnectedAt: null,
+      addedAt: 1700000000000,
+    };
+    await store.upsertSavedHost(saved, 'device-token');
+
+    for (const rejected of ['', '   ', 'x'.repeat(129), 'Line\nbreak', 'Tab\there', 'Mac Studio', '  Mac Studio  ']) {
+      expect(await store.renameSavedHost(saved.hostId, rejected)).toBe(false);
+    }
+    expect(await store.renameSavedHost('d'.repeat(32), 'Studio 2')).toBe(false);
+    expect(store.getSavedHost(saved.hostId)?.name).toBe('Mac Studio');
+
+    expect(await store.renameSavedHost(saved.hostId, '  Ylong 的 Mac Studio  ')).toBe(true);
+    expect(store.getSavedHost(saved.hostId)?.name).toBe('Ylong 的 Mac Studio');
+    expect(await store.renameSavedHost(saved.hostId, 'x'.repeat(128))).toBe(true);
+
+    const reopened = await openRemoteStore({ dir, secretBox });
+    expect(reopened.getSavedHost(saved.hostId)).toEqual({ ...saved, name: 'x'.repeat(128) });
+    expect(reopened.getHostToken(saved.hostId)).toBe('device-token');
+  });
+});
