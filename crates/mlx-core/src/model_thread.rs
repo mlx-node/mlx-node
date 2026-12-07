@@ -726,14 +726,24 @@ impl Drop for PrerenderSlotGuard {
 pub(crate) fn register_current_thread_prerenderer(
     prerenderer: Option<crate::engine::prerender::PromptPrerenderer>,
 ) {
-    let Some(prerenderer) = prerenderer else {
+    register_current_thread_prerenderer_with(|| prerenderer);
+}
+
+/// Lazily build and register the off-GPU-thread prompt prerenderer only when
+/// the current thread is inside a `ModelThread::spawn_with_*` `init_fn`.
+///
+/// Outside `ModelThread` (e.g. direct unit tests driving `HybridSchedulerState`
+/// with mock backends whose `tokenizer()` is unimplemented), `make` is skipped.
+pub(crate) fn register_current_thread_prerenderer_with(
+    make: impl FnOnce() -> Option<crate::engine::prerender::PromptPrerenderer>,
+) {
+    let slot = PRERENDERER_INSTALL_SLOT.with(|cell| cell.borrow().clone());
+    let Some(slot) = slot else {
         return;
     };
-    PRERENDERER_INSTALL_SLOT.with(|cell| {
-        if let Some(slot) = cell.borrow().as_ref() {
-            let _ = slot.set(prerenderer);
-        }
-    });
+    if let Some(prerenderer) = make() {
+        let _ = slot.set(prerenderer);
+    }
 }
 
 impl<Cmd: Send + 'static> ModelThread<Cmd> {

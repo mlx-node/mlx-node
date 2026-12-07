@@ -4118,7 +4118,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         let mut scheduler =
             Scheduler::new(max_num_seqs, PREFILL_CHUNK_ROWS).map_err(Error::from_reason)?;
         if !scratch {
-            crate::model_thread::register_current_thread_prerenderer(inner.prompt_prerenderer());
+            crate::model_thread::register_current_thread_prerenderer_with(|| {
+                inner.prompt_prerenderer()
+            });
             if let Some(config) = inner.measured_prefill_cut() {
                 scheduler = scheduler.with_measured_prefill_cut(config);
             }
@@ -24956,6 +24958,7 @@ mod dual_lane_session_start_tests {
         reset_calls: usize,
         ssd_kv_threshold: Option<i32>,
         ssd_kv_explicit_max_new_seen: std::cell::RefCell<Vec<Option<i32>>>,
+        mock_paged_cache: bool,
     }
 
     impl DualLaneMockBackend {
@@ -24975,6 +24978,7 @@ mod dual_lane_session_start_tests {
                 reset_calls: 0,
                 ssd_kv_threshold: None,
                 ssd_kv_explicit_max_new_seen: std::cell::RefCell::new(Vec::new()),
+                mock_paged_cache: false,
             }
         }
     }
@@ -25151,6 +25155,34 @@ mod dual_lane_session_start_tests {
         }
         fn paged_adapter_mut(&mut self) -> Option<&mut PagedKVCacheAdapter> {
             None
+        }
+        fn scheduler_cache_available(&self) -> bool {
+            self.mock_paged_cache
+        }
+        fn scheduler_block_size(&self) -> Result<u32> {
+            if self.mock_paged_cache {
+                Ok(16)
+            } else {
+                Err(Error::from_reason(
+                    "DualLaneMock cache manager is unavailable",
+                ))
+            }
+        }
+        fn scheduler_cache_snapshot(&self) -> Result<Option<SchedulerCacheSnapshot>> {
+            if self.mock_paged_cache {
+                Ok(Some(SchedulerCacheSnapshot {
+                    blocks: BlockTelemetry {
+                        total_blocks: 64,
+                        free_blocks: 64,
+                        reclaimable_blocks: 0,
+                        allocated_blocks: 0,
+                    },
+                    max_total_blocks: 64,
+                    bytes_per_block: 1024,
+                }))
+            } else {
+                Ok(None)
+            }
         }
         fn max_position_embeddings(&self) -> i32 {
             1024
@@ -25700,6 +25732,7 @@ mod dual_lane_session_start_tests {
 
         let mut backend = DualLaneMockBackend::new();
         backend.in_flat_lane = false;
+        backend.mock_paged_cache = true;
         let mut state = HybridSchedulerState::new(backend).expect("construct mock scheduler");
 
         // Build two streaming lanes: lane A (tiny soft_capacity=2) and lane B (healthy).
