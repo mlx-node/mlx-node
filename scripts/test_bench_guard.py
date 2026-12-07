@@ -193,8 +193,9 @@ class WatchdogAndDarwinProbeTests(unittest.TestCase):
                 worker_alive = False
 
         with mock.patch.object(bench_guard.os, "killpg", side_effect=_fake_killpg):
-            bench_guard._terminate_pgrp(42424, _FakeProc(), grace_sec=0.05)  # type: ignore[arg-type]
+            ok = bench_guard._terminate_pgrp(42424, _FakeProc(), grace_sec=0.05)  # type: ignore[arg-type]
 
+        self.assertTrue(ok)
         self.assertEqual(signals_sent, [signal.SIGTERM, signal.SIGKILL])
         self.assertFalse(worker_alive)
 
@@ -220,8 +221,9 @@ class WatchdogAndDarwinProbeTests(unittest.TestCase):
                 group_alive = False
 
         with mock.patch.object(bench_guard.os, "killpg", side_effect=_fake_killpg):
-            bench_guard._terminate_pgrp(51515, _FakeProc(), grace_sec=0.2)  # type: ignore[arg-type]
+            ok = bench_guard._terminate_pgrp(51515, _FakeProc(), grace_sec=0.2)  # type: ignore[arg-type]
 
+        self.assertTrue(ok)
         self.assertEqual(signals_sent, [signal.SIGTERM])
 
     def test_run_guarded_escalates_to_sigkill_for_sigterm_ignoring_worker(self) -> None:
@@ -269,6 +271,68 @@ class WatchdogAndDarwinProbeTests(unittest.TestCase):
             # GPU lease must be released and immediately re-acquirable.
             with bench_guard.GpuLease(lock_path=lock_path, timeout_sec=0.05, poll_sec=0.01):
                 pass
+
+    def test_run_guarded_fails_and_marks_lease_dirty_when_group_survives_sigkill(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = os.path.join(td, "gpu.lock")
+            stuck_pgid = 62626
+            group_still_alive = True
+            signals_sent: list[int] = []
+
+            class _FakeLauncher:
+                pid = stuck_pgid
+
+                def poll(self) -> int:
+                    # Launcher itself exited cleanly with 0, leaving an unkillable worker in pgid.
+                    return 0
+
+            def _fake_killpg(pgid: int, sig: int) -> None:
+                self.assertEqual(pgid, stuck_pgid)
+                if sig == 0:
+                    if not group_still_alive:
+                        raise ProcessLookupError()
+                    return
+                signals_sent.append(sig)
+                # Group stays alive even after SIGKILL (e.g. uninterruptible D-state worker).
+
+            with (
+                mock.patch.object(bench_guard.subprocess, "Popen", return_value=_FakeLauncher()),
+                mock.patch.object(bench_guard.os, "killpg", side_effect=_fake_killpg),
+            ):
+                summary = bench_guard.run_guarded(
+                    ["fake-benchmark"],
+                    lock_path=lock_path,
+                    lock_timeout_sec=1.0,
+                    kill_grace_sec=0.05,
+                    post_kill_wait_sec=0.1,
+                    poll_sec=0.01,
+                )
+
+            self.assertEqual(signals_sent, [signal.SIGTERM, signal.SIGKILL])
+            self.assertTrue(summary.aborted)
+            self.assertEqual(summary.abort_reason, "cleanup_failed_group_still_alive")
+            self.assertEqual(summary.returncode, bench_guard.EXIT_RESOURCE_ABORT)
+            self.assertNotEqual(summary.returncode, 0)
+
+            # Lock metadata must record the dirty surviving group, and a subsequent
+            # GpuLease.acquire must refuse to hand out the GPU while that group lives.
+            with open(lock_path, "r", encoding="utf-8") as fh:
+                meta = json.load(fh)
+            self.assertEqual(meta["status"], "cleanup_failed")
+            self.assertEqual(meta["surviving_pgid"], stuck_pgid)
+
+            with mock.patch.object(bench_guard.os, "killpg", side_effect=_fake_killpg):
+                with self.assertRaises(bench_guard.LeaseTimeoutError):
+                    with bench_guard.GpuLease(lock_path=lock_path, timeout_sec=0.06, poll_sec=0.01):
+                        pass
+
+                # Once the stuck worker finally exits, future acquisitions recover cleanly
+                # with no permanent wedge.
+                group_still_alive = False
+                with bench_guard.GpuLease(lock_path=lock_path, timeout_sec=0.5, poll_sec=0.01):
+                    with open(lock_path, "r", encoding="utf-8") as fh:
+                        recovered = json.load(fh)
+                    self.assertEqual(recovered["status"], "active")
 
 
 if __name__ == "__main__":

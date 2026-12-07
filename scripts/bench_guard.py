@@ -303,6 +303,29 @@ class GpuLease:
                         sleep_for = min(sleep_for, max(0.0, deadline - now))
                     if sleep_for > 0:
                         time.sleep(sleep_for)
+            # If the previous run failed cleanup and recorded a still-live
+            # process group, refuse to hand out the GPU lease until that group
+            # is actually dead (or we hit timeout_sec).
+            prev_meta = self._read_holder_json(fd)
+            if (
+                prev_meta is not None
+                and prev_meta.get("status") == "cleanup_failed"
+                and isinstance(prev_meta.get("surviving_pgid"), int)
+            ):
+                dirty_pgid = prev_meta["surviving_pgid"]
+                if dirty_pgid > 0 and dirty_pgid != os.getpgrp():
+                    while _pgid_alive(dirty_pgid):
+                        now = time.monotonic()
+                        if deadline is not None and now >= deadline:
+                            raise LeaseTimeoutError(
+                                f"timed out after {now - start:.2f}s waiting for stuck GPU "
+                                f"process group {dirty_pgid} recorded in {self.lock_path!r}"
+                            )
+                        sleep_for = self.poll_sec
+                        if deadline is not None:
+                            sleep_for = min(sleep_for, max(0.0, deadline - now))
+                        if sleep_for > 0:
+                            time.sleep(sleep_for)
             self.wait_sec = time.monotonic() - start
             self._fd = fd
             self._write_holder(fd)
@@ -321,8 +344,32 @@ class GpuLease:
         finally:
             os.close(fd)
 
+    def mark_dirty(self, surviving_pgid: int) -> None:
+        """Record a failed group cleanup in the lock metadata before release so
+        subsequent callers will wait/fail while `surviving_pgid` remains alive."""
+        fd = self._fd
+        if fd is None:
+            return
+        payload = {
+            "status": "cleanup_failed",
+            "surviving_pgid": surviving_pgid,
+            "pid": os.getpid(),
+            "cwd": os.getcwd(),
+            "host": socket.gethostname(),
+            "dirty_at": time.time(),
+            **self.metadata,
+        }
+        raw = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+        try:
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, raw)
+        except OSError:
+            pass
+
     def _write_holder(self, fd: int) -> None:
         payload = {
+            "status": "active",
             "pid": os.getpid(),
             "cwd": os.getcwd(),
             "host": socket.gethostname(),
@@ -336,6 +383,18 @@ class GpuLease:
             os.write(fd, raw)
         except OSError:
             pass
+
+    @staticmethod
+    def _read_holder_json(fd: int) -> dict[str, Any] | None:
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            data = os.read(fd, 4096).decode("utf-8", errors="replace").strip()
+            if not data:
+                return None
+            parsed = json.loads(data)
+            return parsed if isinstance(parsed, dict) else None
+        except (OSError, ValueError):
+            return None
 
     @staticmethod
     def _read_holder(fd: int) -> str:
@@ -452,14 +511,18 @@ def _terminate_pgrp(
     grace_sec: float,
     *,
     post_kill_wait_sec: float = 2.0,
-) -> None:
+) -> bool:
     """Send SIGTERM to process group `pgid`, wait up to `grace_sec` for the
-    entire group to exit, then escalate to SIGKILL and wait until dead."""
+    entire group to exit, then escalate to SIGKILL and wait until dead.
+
+    Returns True iff `proc` is reaped and no member remains alive in `pgid`;
+    returns False if the process group still appears alive past SIGKILL +
+    `post_kill_wait_sec`.
+    """
     try:
         os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
-        proc.poll()
-        return
+        return proc.poll() is not None and not _pgid_alive(pgid)
 
     # Wait until BOTH the direct child is reaped (so its zombie cannot keep
     # `os.killpg(pgid, 0)` alive) AND no other member survives in `pgid`.
@@ -467,7 +530,7 @@ def _terminate_pgrp(
     while True:
         reaped = proc.poll() is not None
         if reaped and not _pgid_alive(pgid):
-            return
+            return True
         if time.monotonic() >= deadline:
             break
         time.sleep(0.02)
@@ -475,17 +538,18 @@ def _terminate_pgrp(
     try:
         os.killpg(pgid, signal.SIGKILL)
     except ProcessLookupError:
-        proc.poll()
-        return
+        return proc.poll() is not None and not _pgid_alive(pgid)
 
     kill_deadline = time.monotonic() + max(0.1, post_kill_wait_sec)
     while True:
         reaped = proc.poll() is not None
         if reaped and not _pgid_alive(pgid):
-            return
+            return True
         if time.monotonic() >= kill_deadline:
             break
         time.sleep(0.02)
+
+    return proc.poll() is not None and not _pgid_alive(pgid)
 
 
 def run_guarded(
@@ -496,6 +560,7 @@ def run_guarded(
     timeout_sec: float | None = None,
     poll_sec: float = 0.1,
     kill_grace_sec: float = 3.0,
+    post_kill_wait_sec: float = 2.0,
     lock_path: str | None = DEFAULT_LOCK_PATH,
     lock_timeout_sec: float | None = 600.0,
     decode_intervals_json: str | None = None,
@@ -526,6 +591,8 @@ def run_guarded(
     aborted = False
     abort_reason: str | None = None
     returncode = 0
+    terminated_tried = False
+    cleanup_ok = True
 
     start = time.monotonic()
     proc: subprocess.Popen[Any] | None = None
@@ -534,11 +601,17 @@ def run_guarded(
     prev_sigterm = signal.getsignal(signal.SIGTERM)
 
     def _on_signal(signum: int, _frame: Any) -> None:
-        nonlocal aborted, abort_reason
+        nonlocal aborted, abort_reason, terminated_tried, cleanup_ok
         aborted = True
         abort_reason = f"signal:{signum}"
         if proc is not None and (proc.poll() is None or _pgid_alive(proc.pid)):
-            _terminate_pgrp(proc.pid, proc, min(1.0, kill_grace_sec))
+            terminated_tried = True
+            cleanup_ok = _terminate_pgrp(
+                proc.pid,
+                proc,
+                min(1.0, kill_grace_sec),
+                post_kill_wait_sec=post_kill_wait_sec,
+            )
 
     try:
         signal.signal(signal.SIGINT, _on_signal)
@@ -581,7 +654,10 @@ def run_guarded(
                 abort_reason = (
                     f"footprint_exceeded:{group.phys_footprint}>{max_footprint_bytes}"
                 )
-                _terminate_pgrp(pgid, proc, kill_grace_sec)
+                terminated_tried = True
+                cleanup_ok = _terminate_pgrp(
+                    pgid, proc, kill_grace_sec, post_kill_wait_sec=post_kill_wait_sec
+                )
                 returncode = EXIT_RESOURCE_ABORT
                 break
 
@@ -594,14 +670,20 @@ def run_guarded(
                 abort_reason = (
                     f"swap_delta_exceeded:{swap_delta}>{max_swap_delta_bytes}"
                 )
-                _terminate_pgrp(pgid, proc, kill_grace_sec)
+                terminated_tried = True
+                cleanup_ok = _terminate_pgrp(
+                    pgid, proc, kill_grace_sec, post_kill_wait_sec=post_kill_wait_sec
+                )
                 returncode = EXIT_RESOURCE_ABORT
                 break
 
             if timeout_sec is not None and elapsed >= timeout_sec:
                 aborted = True
                 abort_reason = f"timeout:{elapsed:.2f}s>={timeout_sec:.2f}s"
-                _terminate_pgrp(pgid, proc, kill_grace_sec)
+                terminated_tried = True
+                cleanup_ok = _terminate_pgrp(
+                    pgid, proc, kill_grace_sec, post_kill_wait_sec=post_kill_wait_sec
+                )
                 returncode = EXIT_TIMEOUT
                 break
 
@@ -609,8 +691,32 @@ def run_guarded(
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
         signal.signal(signal.SIGTERM, prev_sigterm)
-        if proc is not None and (proc.poll() is None or _pgid_alive(proc.pid)):
-            _terminate_pgrp(proc.pid, proc, min(1.0, kill_grace_sec))
+        if proc is not None:
+            if not terminated_tried and (proc.poll() is None or _pgid_alive(proc.pid)):
+                cleanup_ok = _terminate_pgrp(
+                    proc.pid,
+                    proc,
+                    min(1.0, kill_grace_sec),
+                    post_kill_wait_sec=post_kill_wait_sec,
+                )
+            elif terminated_tried and (proc.poll() is None or _pgid_alive(proc.pid)):
+                cleanup_ok = proc.poll() is not None and not _pgid_alive(proc.pid)
+        if not cleanup_ok:
+            aborted = True
+            if abort_reason is None:
+                abort_reason = "cleanup_failed_group_still_alive"
+            elif "cleanup_failed_group_still_alive" not in abort_reason:
+                abort_reason = f"{abort_reason};cleanup_failed_group_still_alive"
+            if returncode == 0:
+                returncode = EXIT_RESOURCE_ABORT
+            surviving_pgid = proc.pid if proc is not None else 0
+            print(
+                f"bench_guard: ERROR: process group {surviving_pgid} still alive after SIGKILL; "
+                "marking run aborted and GPU lease dirty",
+                file=sys.stderr,
+            )
+            if lease is not None and surviving_pgid > 0:
+                lease.mark_dirty(surviving_pgid)
         if lease is not None:
             lease.release()
 

@@ -2188,6 +2188,9 @@ enum PersistFaultStage {
 type PersistFaultHook =
     Mutex<Option<Box<dyn FnMut(PersistFaultStage) -> std::io::Result<()> + Send>>>;
 
+#[cfg(test)]
+type SegmentUnlinkFaultHook = Mutex<Option<Box<dyn Fn(&str) -> bool + Send>>>;
+
 struct Shared {
     root: RootDir,
     quota_bytes: u64,
@@ -2246,6 +2249,11 @@ struct Shared {
     /// a new `.coldseg` file (asserted by reserve/headroom regression tests).
     #[cfg(test)]
     last_segment_prealloc_bytes: AtomicU64,
+    /// When set and returning `true` for a segment filename, simulates a
+    /// transient unlink failure in `try_unlink_verified_segment` / `clear_segment`
+    /// so tests can verify dead-segment reaping preserves covering tombstones.
+    #[cfg(test)]
+    segment_unlink_fault_hook: SegmentUnlinkFaultHook,
     /// Jobs sitting in the block lane (blocks, sidecars, barriers): taken
     /// before the send, given back on a refused send, taken off by the writer
     /// as it receives one.
@@ -2538,6 +2546,8 @@ impl ColdCacheManager {
             capture_reads: AtomicU64::new(0),
             #[cfg(test)]
             last_segment_prealloc_bytes: AtomicU64::new(0),
+            #[cfg(test)]
+            segment_unlink_fault_hook: Mutex::new(None),
             queued_blocks: AtomicUsize::new(0),
             queue_depth,
             storage_mode,
@@ -3164,20 +3174,25 @@ impl ColdCacheManager {
 
     /// Drops `key`'s object from the index and the disk (Splash
     /// `StateCache::discardDisk` with its slot). False when it is not indexed
-    /// or its name could not be cleared.
+    /// or its name/tombstone could not be persisted within quota and reserve.
     pub fn remove(&self, key: &ColdCacheKey) -> bool {
-        let seg_loc = {
+        // Fast path ONLY for pure standalone per-object files with NO surviving
+        // `.coldseg` physical copies anywhere on disk. Any segmented entry OR
+        // standalone file shadowing an older `.coldseg` copy MUST serialize
+        // under `seg_append_mu` so concurrent segment appends/tombstones cannot
+        // race and older segment copies can never resurrect across restarts.
+        {
             let Ok(mut index) = self.shared.index.lock() else {
                 return false;
             };
-            let Some((name, seg_loc)) = index
+            let Some((name, is_standalone)) = index
                 .entries
                 .get(key)
-                .map(|entry| (entry.file_name.clone(), entry.segment))
+                .map(|entry| (entry.file_name.clone(), entry.segment.is_none()))
             else {
                 return false;
             };
-            let Some(loc) = seg_loc else {
+            if is_standalone && !index.segments.has_any_data_seg(key) {
                 let cleared = match self.shared.root.stat_identity(&name) {
                     Some((_, kind)) => clear_entry(&self.shared.root, &name, kind),
                     None => entry_gone(self.shared.root.unlink(&name)),
@@ -3189,52 +3204,12 @@ impl ColdCacheManager {
                     index.total_bytes = index.total_bytes.saturating_sub(entry.size);
                 }
                 return true;
-            };
-            // Fast path: unlink the segment directly ONLY if:
-            // - `key` is the sole live key in `loc.seg_id`,
-            // - `loc.seg_id` is not busy and has no live tombstone deps,
-            // - NO other surviving segment holds an older physical copy of `key`
-            //   (otherwise unlinking `loc.seg_id` without a tombstone would
-            //   revive the predecessor on restart!), AND
-            // - no external manager holds an active exclusive lock on `loc.seg_id`.
-            let can_unlink_structurally = index
-                .segments
-                .tombstone_deps_for_key(key, loc.seg_id)
-                .is_empty()
-                && index.segments.segments.get(&loc.seg_id).is_some_and(|seg| {
-                    seg.live_keys.len() == 1
-                        && seg.live_keys.contains(key)
-                        && !index.segments.is_busy_active(loc.seg_id)
-                        && !seg.has_live_tombstone_deps(&index.segments.segments)
-                });
-            let can_unlink_directly = can_unlink_structurally
-                && index
-                    .segments
-                    .segments
-                    .get_mut(&loc.seg_id)
-                    .is_some_and(segment::SegmentMeta::try_acquire_exclusive_lock);
-            if can_unlink_directly {
-                index.entries.remove(key);
-                let dead = index
-                    .segments
-                    .remove_live_key_and_reap_dead(loc.seg_id, key);
-                for &(_, bytes) in &dead {
-                    index.total_bytes = index.total_bytes.saturating_sub(bytes);
-                }
-                drop(index);
-                for (seg_name, _) in dead {
-                    let _ = self.shared.root.unlink(&seg_name);
-                }
-                return true;
             }
-            loc
-        };
+        }
 
-        // Shared, busy, externally-locked, or predecessor-shadowing segment:
-        // persist a 16 KiB-aligned durable tombstone (`REC_FLAG_TOMBSTONE`) +
-        // `fsync` before removing from the index so `rebuild_index` never
-        // resurrects `key` (or any older copy of `key`) across restarts.
-        // Lock order: `seg_append_mu -> index -> held`.
+        // Shared, busy, externally-locked, stale-grown, or predecessor-shadowing
+        // entries serialize under `seg_append_mu`.
+        // Canonical lock order: `seg_append_mu -> index -> held`.
         let Ok(_append_guard) = self.shared.seg_append_mu.lock() else {
             return false;
         };
@@ -3243,108 +3218,231 @@ impl ColdCacheManager {
             ColdStorageMode::PerObject => DEFAULT_SEGMENT_BYTES,
         };
 
-        // Re-check under `index` lock after acquiring `seg_append_mu` in case a
-        // concurrent writer/evictor changed `key` in the meantime.
-        let plan = {
-            let Ok(mut index) = self.shared.index.lock() else {
-                return false;
-            };
-            let Some((name, cur_loc, old_ts)) = index
+        enum RemoveDecision {
+            Done(bool),
+            NeedTombstone {
+                old_ts: u128,
+                try_active_append: bool,
+            },
+        }
+
+        let inspect_or_resolve = |index: &mut CacheIndex,
+                                  allow_missing_if_no_data_seg: bool,
+                                  fallback_ts: u128|
+         -> RemoveDecision {
+            let entry_info = index
                 .entries
                 .get(key)
-                .map(|entry| (entry.file_name.clone(), entry.segment, entry.last_access))
-            else {
-                return false;
-            };
-            let Some(loc) = cur_loc else {
-                let cleared = match self.shared.root.stat_identity(&name) {
-                    Some((_, kind)) => clear_entry(&self.shared.root, &name, kind),
-                    None => entry_gone(self.shared.root.unlink(&name)),
+                .map(|e| (e.file_name.clone(), e.segment, e.last_access));
+
+            // 1. No surviving `.coldseg` holds any physical copy of `key`.
+            if !index.segments.has_any_data_seg(key) {
+                return match entry_info {
+                    None => RemoveDecision::Done(allow_missing_if_no_data_seg),
+                    Some((name, None, _)) => {
+                        let cleared = match self.shared.root.stat_identity(&name) {
+                            Some((_, kind)) => clear_entry(&self.shared.root, &name, kind),
+                            None => entry_gone(self.shared.root.unlink(&name)),
+                        };
+                        if !cleared {
+                            return RemoveDecision::Done(false);
+                        }
+                        if let Some(entry) = index.entries.remove(key) {
+                            index.total_bytes = index.total_bytes.saturating_sub(entry.size);
+                        }
+                        RemoveDecision::Done(true)
+                    }
+                    Some((_, Some(_), _)) => {
+                        index.entries.remove(key);
+                        RemoveDecision::Done(true)
+                    }
                 };
-                if !cleared {
-                    return false;
-                }
-                if let Some(entry) = index.entries.remove(key) {
-                    index.total_bytes = index.total_bytes.saturating_sub(entry.size);
-                }
-                return true;
-            };
-            // Re-test direct unlink now that we hold `seg_append_mu`, STILL
-            // checking both older physical copies in `data_segs_by_key` and
-            // external active-segment locks.
-            let can_unlink_structurally = index
-                .segments
-                .tombstone_deps_for_key(key, loc.seg_id)
-                .is_empty()
-                && index.segments.segments.get(&loc.seg_id).is_some_and(|seg| {
-                    seg.live_keys.len() == 1
-                        && seg.live_keys.contains(key)
-                        && !seg.has_live_tombstone_deps(&index.segments.segments)
-                });
-            let can_unlink_directly = can_unlink_structurally
-                && index
-                    .segments
-                    .segments
-                    .get_mut(&loc.seg_id)
-                    .is_some_and(segment::SegmentMeta::try_acquire_exclusive_lock);
-            if can_unlink_directly {
-                index.entries.remove(key);
-                let dead = index
-                    .segments
-                    .remove_live_key_and_reap_dead(loc.seg_id, key);
-                for &(_, bytes) in &dead {
-                    index.total_bytes = index.total_bytes.saturating_sub(bytes);
-                }
-                drop(index);
-                for (seg_name, _) in dead {
-                    let _ = self.shared.root.unlink(&seg_name);
-                }
-                return true;
             }
-            let _ = seg_loc;
-            let deleted_at = now_tick().max(old_ts.saturating_add(1));
-            let active_append = if let Some(aid) = index.segments.active_seg_id {
-                let intact_target = index.segments.segments.get(&aid).and_then(|seg| {
+
+            // 2. If `key` was absent even before any quota eviction, nothing to remove.
+            let old_ts = match entry_info {
+                Some((_, _, ts)) => ts,
+                None if !allow_missing_if_no_data_seg => return RemoveDecision::Done(false),
+                None => fallback_ts,
+            };
+
+            // 3. Direct-unlink fast path (serialized under `seg_append_mu`):
+            //    ONLY when `key` is the sole live key in `loc.seg_id`, no other
+            //    surviving segment carries an older physical copy of `key`,
+            //    `loc.seg_id` has no live tombstone deps and is not busy, AND
+            //    `try_unlink_verified_segment` confirms lock + canonical inode +
+            //    no appended tail records + on-disk unlink!
+            if let Some((_, Some(loc), _)) = entry_info {
+                let can_unlink_structurally = index
+                    .segments
+                    .tombstone_deps_for_key(key, loc.seg_id)
+                    .is_empty()
+                    && index.segments.segments.get(&loc.seg_id).is_some_and(|seg| {
+                        seg.live_keys.len() == 1
+                            && seg.live_keys.contains(key)
+                            && !index.segments.is_busy_active(loc.seg_id)
+                            && !seg.has_live_tombstone_deps(&index.segments.segments)
+                    });
+                if can_unlink_structurally
+                    && index
+                        .segments
+                        .segments
+                        .get_mut(&loc.seg_id)
+                        .is_some_and(|seg| {
+                            try_unlink_verified_segment(Some(&self.shared), &self.shared.root, seg)
+                        })
+                {
+                    index.entries.remove(key);
+                    if let Some(removed_seg) = index.segments.segments.remove(&loc.seg_id) {
+                        if index.segments.active_seg_id == Some(loc.seg_id) {
+                            index.segments.active_seg_id = None;
+                        }
+                        index.segments.on_segment_removed(loc.seg_id);
+                        index.total_bytes =
+                            index.total_bytes.saturating_sub(removed_seg.write_cursor);
+                    }
+                    let reclaimed = index.segments.reap_dead_segments(|seg| {
+                        try_unlink_verified_segment(Some(&self.shared), &self.shared.root, seg)
+                    });
+                    index.total_bytes = index.total_bytes.saturating_sub(reclaimed);
+                    return RemoveDecision::Done(true);
+                }
+            }
+
+            // 4. Check whether the current active segment can fit a 16 KiB
+            //    tombstone append (and is still intact on disk).
+            let try_active_append = if let Some(aid) = index.segments.active_seg_id {
+                let target = index.segments.segments.get(&aid).and_then(|seg| {
                     if !seg.sealed
                         && seg
                             .write_cursor
                             .saturating_add(segment::TOMBSTONE_SLOT_BYTES)
                             <= seg_target_bytes
                     {
-                        Some((
-                            seg.file_name.clone(),
-                            Arc::clone(&seg.file),
-                            seg.write_cursor,
-                        ))
+                        Some((seg.file_name.clone(), Arc::clone(&seg.file)))
                     } else {
                         None
                     }
                 });
-                match intact_target {
-                    Some((file_name, file, cursor))
+                match target {
+                    Some((file_name, file))
                         if active_segment_is_intact(&self.shared, &file_name, &file) =>
                     {
-                        Some((aid, file, cursor))
+                        true
                     }
                     Some(_) => {
-                        abandon_unlinked_active_segment(&mut index, aid);
-                        None
+                        abandon_unlinked_active_segment(index, aid);
+                        false
                     }
-                    None => None,
+                    None => false,
                 }
             } else {
-                None
+                false
             };
-            (loc, deleted_at, active_append)
+
+            RemoveDecision::NeedTombstone {
+                old_ts,
+                try_active_append,
+            }
         };
 
-        let (loc, deleted_at, active_append) = plan;
-        let Ok(tomb_buf) = segment::encode_tombstone_aligned(*key, deleted_at) else {
-            return false;
+        let (mut old_ts, mut try_active_append) = {
+            let Ok(mut index) = self.shared.index.lock() else {
+                return false;
+            };
+            match inspect_or_resolve(&mut index, false, 0) {
+                RemoveDecision::Done(res) => return res,
+                RemoveDecision::NeedTombstone {
+                    old_ts,
+                    try_active_append,
+                } => (old_ts, try_active_append),
+            }
         };
 
-        let mut dead_to_unlink: Vec<String> = Vec::new();
-        if let Some((aid, seg_file, start_cursor)) = active_append {
+        // Phase A: If an active-segment 16 KiB tombstone append is feasible,
+        // admit 16 KiB against quota & reserve BEFORE writing, then re-verify
+        // under `index` lock and pin `active_seg_busy` via `ActiveSegBusyGuard`
+        // so no concurrent path can reap/evict the segment while I/O runs.
+        let mut active_append_target = None;
+        if try_active_append {
+            if evict_for_write_for(&self.shared, None, segment::TOMBSTONE_SLOT_BYTES).is_err() {
+                return false;
+            }
+            let Ok(mut index) = self.shared.index.lock() else {
+                return false;
+            };
+            match inspect_or_resolve(&mut index, true, old_ts) {
+                RemoveDecision::Done(res) => return res,
+                RemoveDecision::NeedTombstone {
+                    old_ts: updated_ts,
+                    try_active_append: still_active,
+                } => {
+                    old_ts = old_ts.max(updated_ts);
+                    try_active_append = still_active;
+                }
+            }
+            if try_active_append
+                && let Some(aid) = index.segments.active_seg_id
+                && let Some((file, cursor)) = index
+                    .segments
+                    .segments
+                    .get(&aid)
+                    .filter(|seg| {
+                        !seg.sealed
+                            && seg
+                                .write_cursor
+                                .saturating_add(segment::TOMBSTONE_SLOT_BYTES)
+                                <= seg_target_bytes
+                    })
+                    .map(|seg| (Arc::clone(&seg.file), seg.write_cursor))
+            {
+                let busy_guard = ActiveSegBusyGuard::new(&self.shared, &mut index);
+                active_append_target = Some((aid, file, cursor, busy_guard));
+            }
+        }
+
+        // Finalize in-memory index removal (standalone OR segmented) and reap
+        // any dead segments once the durable tombstone is on disk & accounted.
+        let finalize_removed_key = |index: &mut CacheIndex| -> bool {
+            let mut removed_ok = true;
+            let current_entry = index
+                .entries
+                .get(key)
+                .map(|e| (e.file_name.clone(), e.segment, e.size));
+            match current_entry {
+                Some((name, None, size)) => {
+                    let cleared = match self.shared.root.stat_identity(&name) {
+                        Some((_, kind)) => clear_entry(&self.shared.root, &name, kind),
+                        None => entry_gone(self.shared.root.unlink(&name)),
+                    };
+                    if cleared {
+                        index.entries.remove(key);
+                        index.total_bytes = index.total_bytes.saturating_sub(size);
+                    } else {
+                        removed_ok = false;
+                    }
+                }
+                Some((_, Some(cur_loc), _)) => {
+                    index.entries.remove(key);
+                    if let Some(seg) = index.segments.segments.get_mut(&cur_loc.seg_id) {
+                        seg.live_keys.remove(key);
+                    }
+                }
+                None => {}
+            }
+            let reclaimed = index.segments.reap_dead_segments(|seg| {
+                try_unlink_verified_segment(Some(&self.shared), &self.shared.root, seg)
+            });
+            index.total_bytes = index.total_bytes.saturating_sub(reclaimed);
+            removed_ok
+        };
+
+        if let Some((aid, seg_file, start_cursor, busy_guard)) = active_append_target {
+            let deleted_at = now_tick().max(old_ts.saturating_add(1));
+            let Ok(tomb_buf) = segment::encode_tombstone_aligned(*key, deleted_at) else {
+                drop(busy_guard);
+                return false;
+            };
             aligned_io::preallocate_segment_range(
                 &seg_file,
                 start_cursor,
@@ -3354,113 +3452,129 @@ impl ColdCacheManager {
                 || sync_payload(&seg_file).is_err()
             {
                 let _ = seg_file.set_len(start_cursor);
+                drop(seg_file);
                 if let Ok(mut index) = self.shared.index.lock() {
+                    busy_guard.clear_with_index(&mut index);
                     if let Some(seg) = index.segments.segments.get_mut(&aid) {
                         seg.seal();
                     }
                     if index.segments.active_seg_id == Some(aid) {
                         index.segments.active_seg_id = None;
                     }
+                    let reclaimed = index.segments.reap_dead_segments(|seg| {
+                        try_unlink_verified_segment(Some(&self.shared), &self.shared.root, seg)
+                    });
+                    index.total_bytes = index.total_bytes.saturating_sub(reclaimed);
                 }
                 return false;
             }
             aligned_io::fadvise_dontneed(&seg_file, start_cursor, segment::TOMBSTONE_SLOT_BYTES);
-            if let Ok(mut index) = self.shared.index.lock() {
-                let new_cursor = start_cursor.saturating_add(segment::TOMBSTONE_SLOT_BYTES);
-                // Pin this tombstone segment ONLY to surviving segments that
-                // actually hold an on-disk data record for `key`.
-                let dep_seg_ids = index.segments.tombstone_deps_for_key(key, aid);
-                if let Some(seg) = index.segments.segments.get_mut(&aid) {
-                    seg.write_cursor = new_cursor;
-                    if deleted_at > seg.max_last_access {
-                        seg.max_last_access = deleted_at;
-                    }
-                    for dep in dep_seg_ids {
-                        seg.tombstone_deps.insert(dep);
-                    }
-                    if new_cursor >= seg_target_bytes {
-                        seg.seal();
-                    }
+            let Ok(mut index) = self.shared.index.lock() else {
+                return false;
+            };
+            busy_guard.clear_with_index(&mut index);
+            let new_cursor = start_cursor.saturating_add(segment::TOMBSTONE_SLOT_BYTES);
+            // Pin this tombstone segment ONLY to surviving segments that
+            // actually hold an on-disk data record for `key`.
+            let dep_seg_ids = index.segments.tombstone_deps_for_key(key, aid);
+            if let Some(seg) = index.segments.segments.get_mut(&aid) {
+                seg.write_cursor = new_cursor;
+                if deleted_at > seg.max_last_access {
+                    seg.max_last_access = deleted_at;
                 }
-                if new_cursor >= seg_target_bytes && index.segments.active_seg_id == Some(aid) {
-                    index.segments.active_seg_id = None;
+                for dep in dep_seg_ids {
+                    seg.tombstone_deps.insert(dep);
                 }
-                index.total_bytes = index
-                    .total_bytes
-                    .saturating_add(segment::TOMBSTONE_SLOT_BYTES);
-                index.entries.remove(key);
-                let dead = index
-                    .segments
-                    .remove_live_key_and_reap_dead(loc.seg_id, key);
-                for (seg_name, bytes) in dead {
-                    index.total_bytes = index.total_bytes.saturating_sub(bytes);
-                    dead_to_unlink.push(seg_name);
+                if new_cursor >= seg_target_bytes {
+                    seg.seal();
                 }
             }
-        } else {
-            // No active segment with room: seal any old active segment, then
-            // stage + atomically publish a fresh segment containing Page 0 +
-            // the 16 KiB tombstone (preallocating ONLY the 32 KiB needed!).
-            if let Ok(mut index) = self.shared.index.lock()
-                && let Some(old_id) = index.segments.active_seg_id.take()
+            if new_cursor >= seg_target_bytes && index.segments.active_seg_id == Some(aid) {
+                index.segments.active_seg_id = None;
+            }
+            index.total_bytes = index
+                .total_bytes
+                .saturating_add(segment::TOMBSTONE_SLOT_BYTES);
+            return finalize_removed_key(&mut index);
+        }
+
+        // Phase B: No active segment with room — admit a new 32 KiB tombstone
+        // segment (Page 0 + 16 KiB tombstone) against quota & reserve BEFORE
+        // staging or sealing.
+        let needed = segment::SEGMENT_HEADER_BYTES.saturating_add(segment::TOMBSTONE_SLOT_BYTES);
+        if evict_for_write_for(&self.shared, None, needed).is_err() {
+            return false;
+        }
+        {
+            let Ok(mut index) = self.shared.index.lock() else {
+                return false;
+            };
+            match inspect_or_resolve(&mut index, true, old_ts) {
+                RemoveDecision::Done(res) => return res,
+                RemoveDecision::NeedTombstone {
+                    old_ts: updated_ts, ..
+                } => {
+                    old_ts = old_ts.max(updated_ts);
+                }
+            }
+            if let Some(old_id) = index.segments.active_seg_id.take()
                 && let Some(old_seg) = index.segments.segments.get_mut(&old_id)
             {
                 old_seg.seal();
             }
-            let needed =
-                segment::SEGMENT_HEADER_BYTES.saturating_add(segment::TOMBSTONE_SLOT_BYTES);
-            let slices = [tomb_buf.as_slice()];
-            let Ok((new_seg_id, file_name, file, created_ns)) = stage_and_publish_segment(
-                &self.shared,
-                needed,
-                &slices,
-                segment::TOMBSTONE_SLOT_BYTES,
-                false,
-            ) else {
-                return false;
-            };
-            if let Ok(mut index) = self.shared.index.lock() {
-                let dep_seg_ids: HashSet<u64> = index
-                    .segments
-                    .tombstone_deps_for_key(key, new_seg_id)
-                    .into_iter()
-                    .collect();
-                let sealed = needed >= seg_target_bytes;
-                if sealed {
-                    aligned_io::unlock_segment(&file);
-                }
-                index.segments.segments.insert(
-                    new_seg_id,
-                    segment::SegmentMeta {
-                        id: new_seg_id,
-                        file_name,
-                        file: Arc::new(file),
-                        write_cursor: needed,
-                        sealed,
-                        holds_lock: !sealed,
-                        max_last_access: created_ns.max(deleted_at),
-                        live_keys: HashSet::new(),
-                        tombstone_deps: dep_seg_ids,
-                    },
-                );
-                if !sealed {
-                    index.segments.active_seg_id = Some(new_seg_id);
-                }
-                index.total_bytes = index.total_bytes.saturating_add(needed);
-                index.entries.remove(key);
-                let dead = index
-                    .segments
-                    .remove_live_key_and_reap_dead(loc.seg_id, key);
-                for (seg_name, bytes) in dead {
-                    index.total_bytes = index.total_bytes.saturating_sub(bytes);
-                    dead_to_unlink.push(seg_name);
-                }
+        }
+
+        let deleted_at = now_tick().max(old_ts.saturating_add(1));
+        let Ok(tomb_buf) = segment::encode_tombstone_aligned(*key, deleted_at) else {
+            return false;
+        };
+        let slices = [tomb_buf.as_slice()];
+        let Ok((new_seg_id, file_name, file, created_ns, holds_lock)) = stage_and_publish_segment(
+            &self.shared,
+            needed,
+            &slices,
+            segment::TOMBSTONE_SLOT_BYTES,
+            false,
+        ) else {
+            return false;
+        };
+        let Ok(mut index) = self.shared.index.lock() else {
+            if holds_lock {
+                aligned_io::unlock_segment(&file);
             }
+            return false;
+        };
+        let dep_seg_ids: HashSet<u64> = index
+            .segments
+            .tombstone_deps_for_key(key, new_seg_id)
+            .into_iter()
+            .collect();
+        // In `PerObject` mode, seal the tombstone segment immediately so it
+        // never stays locked as an unused active writer segment.
+        let sealed = needed >= seg_target_bytes
+            || matches!(self.shared.storage_mode, ColdStorageMode::PerObject);
+        if sealed && holds_lock {
+            aligned_io::unlock_segment(&file);
         }
-        for name in dead_to_unlink {
-            let _ = self.shared.root.unlink(&name);
+        index.segments.segments.insert(
+            new_seg_id,
+            segment::SegmentMeta {
+                id: new_seg_id,
+                file_name,
+                file: Arc::new(file),
+                write_cursor: needed,
+                sealed,
+                holds_lock: holds_lock && !sealed,
+                max_last_access: created_ns.max(deleted_at),
+                live_keys: HashSet::new(),
+                tombstone_deps: dep_seg_ids,
+            },
+        );
+        if !sealed {
+            index.segments.active_seg_id = Some(new_seg_id);
         }
-        true
+        index.total_bytes = index.total_bytes.saturating_add(needed);
+        finalize_removed_key(&mut index)
     }
 
     /// Drops `key`'s object from disk and the index ONLY when the canonical
@@ -3983,7 +4097,6 @@ impl ColdCacheManager {
     }
 
     fn prune_corrupt_segment_key(&self, key: ColdCacheKey, loc: segment::SegmentLocation) {
-        let mut dead_segs = Vec::new();
         if let Ok(mut index) = self.shared.index.lock()
             && index
                 .entries
@@ -3991,16 +4104,12 @@ impl ColdCacheManager {
                 .is_some_and(|entry| entry.segment == Some(loc))
         {
             index.entries.remove(&key);
-            let dead = index
+            let reclaimed = index
                 .segments
-                .remove_live_key_and_reap_dead(loc.seg_id, &key);
-            for (seg_name, seg_bytes) in dead {
-                index.total_bytes = index.total_bytes.saturating_sub(seg_bytes);
-                dead_segs.push(seg_name);
-            }
-        }
-        for seg_name in dead_segs {
-            let _ = self.shared.root.unlink(&seg_name);
+                .remove_live_key_and_reap_dead(loc.seg_id, &key, |seg| {
+                    try_unlink_verified_segment(Some(&self.shared), &self.shared.root, seg)
+                });
+            index.total_bytes = index.total_bytes.saturating_sub(reclaimed);
         }
     }
 
@@ -5571,7 +5680,6 @@ fn persist_with_checked(
         if let Ok(mut log) = shared.commit_log.lock() {
             log.push(key);
         }
-        let mut dead_segs_to_unlink: Vec<String> = Vec::new();
         if let Some(old) = index.entries.insert(
             key,
             IndexEntry {
@@ -5583,22 +5691,19 @@ fn persist_with_checked(
             },
         ) {
             if let Some(old_loc) = old.segment {
-                let dead = index
-                    .segments
-                    .remove_live_key_and_reap_dead(old_loc.seg_id, &key);
-                for (seg_name, seg_bytes) in dead {
-                    index.total_bytes = index.total_bytes.saturating_sub(seg_bytes);
-                    dead_segs_to_unlink.push(seg_name);
-                }
+                let reclaimed =
+                    index
+                        .segments
+                        .remove_live_key_and_reap_dead(old_loc.seg_id, &key, |seg| {
+                            try_unlink_verified_segment(Some(shared), &shared.root, seg)
+                        });
+                index.total_bytes = index.total_bytes.saturating_sub(reclaimed);
             } else {
                 index.total_bytes = index.total_bytes.saturating_sub(old.size);
             }
         }
         index.total_bytes = index.total_bytes.saturating_add(size);
         drop(index);
-        for seg_name in dead_segs_to_unlink {
-            let _ = shared.root.unlink(&seg_name);
-        }
         {
             #[cfg(test)]
             let injected = shared.maybe_fail_persist(PersistFaultStage::SyncDir);
@@ -6821,18 +6926,134 @@ struct PreparedSegmentRecord {
     slot: QueuedSlotGuard,
 }
 
+/// RAII guard keeping `index.segments.active_seg_busy = true` across
+/// lock-dropped active-segment I/O (`pwritev` / `pwrite` + `fsync`),
+/// guaranteeing the flag is always cleared on normal completion, early return,
+/// or panic unwind.
+struct ActiveSegBusyGuard<'a> {
+    shared: &'a Shared,
+    active: bool,
+}
+
+impl<'a> ActiveSegBusyGuard<'a> {
+    fn new(shared: &'a Shared, index: &mut CacheIndex) -> Self {
+        index.segments.active_seg_busy = true;
+        Self {
+            shared,
+            active: true,
+        }
+    }
+
+    fn clear_with_index(mut self, index: &mut CacheIndex) {
+        index.segments.active_seg_busy = false;
+        self.active = false;
+    }
+}
+
+impl Drop for ActiveSegBusyGuard<'_> {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(mut index) = self.shared.index.lock()
+        {
+            index.segments.active_seg_busy = false;
+        }
+    }
+}
+
 /// Verifies that an active segment handle is still linked at its expected
-/// canonical name in `shared.root` (protecting against appending into an
-/// externally unlinked or replaced inode).
-fn active_segment_is_intact(shared: &Shared, file_name: &str, file: &File) -> bool {
+/// canonical name in `root` (protecting against appending into an externally
+/// unlinked or replaced inode).
+fn active_segment_is_intact_in(root: &RootDir, file_name: &str, file: &File) -> bool {
     if !aligned_io::file_is_still_linked(file) {
         return false;
     }
-    match (open_identity(file), shared.root.stat_identity(file_name)) {
+    match (open_identity(file), root.stat_identity(file_name)) {
         (Some(open_id), Some((path_id, EntryKind::Regular))) => open_id == path_id,
         (None, _) => true,
         (Some(_), _) => false,
     }
+}
+
+fn active_segment_is_intact(shared: &Shared, file_name: &str, file: &File) -> bool {
+    active_segment_is_intact_in(&shared.root, file_name, file)
+}
+
+/// Safely unlink a `.coldseg` segment ONLY after verifying:
+/// 1. We hold the per-open-file-description exclusive lock (`flock`/`LockFileEx`),
+/// 2. If the file is already absent (`ErrorKind::NotFound`), treat as cleared,
+/// 3. Otherwise, the canonical path still names our exact open inode AND no
+///    committed record was appended past `seg.write_cursor` by another manager,
+/// 4. The on-disk unlink actually succeeds (`clear_entry`) BEFORE releasing
+///    the lock or returning `true`.
+///
+/// On failure (`false`), any lock newly acquired by this call is released so
+/// sealed segments stay unlocked while active segments retain their lock.
+fn try_unlink_verified_segment(
+    shared_opt: Option<&Shared>,
+    root: &RootDir,
+    seg: &mut segment::SegmentMeta,
+) -> bool {
+    let had_lock = seg.holds_lock;
+    if !seg.try_acquire_exclusive_lock() {
+        return false;
+    }
+    let release_if_acquired = |seg: &mut segment::SegmentMeta| {
+        if !had_lock {
+            seg.release_exclusive_lock();
+        }
+    };
+
+    let kind = match root.stat_identity_result(&seg.file_name) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            seg.seal();
+            return true;
+        }
+        Err(_) => {
+            release_if_acquired(seg);
+            return false;
+        }
+        Ok((path_id, EntryKind::Regular)) => {
+            if !aligned_io::file_is_still_linked(&seg.file)
+                || open_identity(&seg.file).is_some_and(|open_id| open_id != path_id)
+            {
+                release_if_acquired(seg);
+                return false;
+            }
+            EntryKind::Regular
+        }
+        Ok(_) => {
+            release_if_acquired(seg);
+            return false;
+        }
+    };
+
+    let Ok(meta) = seg.file.metadata() else {
+        release_if_acquired(seg);
+        return false;
+    };
+    if !segment::tail_has_no_committed_record(&seg.file, seg.write_cursor, meta.len()) {
+        release_if_acquired(seg);
+        return false;
+    }
+
+    #[cfg(test)]
+    if let Some(shared) = shared_opt
+        && let Ok(hook) = shared.segment_unlink_fault_hook.lock()
+        && let Some(hook) = hook.as_ref()
+        && hook(&seg.file_name)
+    {
+        release_if_acquired(seg);
+        return false;
+    }
+    #[cfg(not(test))]
+    let _ = shared_opt;
+
+    if !clear_entry(root, &seg.file_name, kind) {
+        release_if_acquired(seg);
+        return false;
+    }
+    seg.seal();
+    true
 }
 
 /// Drops an externally unlinked/replaced active segment from the in-memory
@@ -6877,7 +7098,7 @@ fn stage_and_publish_segment(
     record_slices: &[&[u8]],
     payload_slot_bytes: u64,
     #[allow(unused_variables)] fire_sync_hook: bool,
-) -> Result<(u64, String, File, u128), PersistError> {
+) -> Result<(u64, String, File, u128, bool), PersistError> {
     let created_ns = now_tick();
     let (mut seg_id, nonce) = {
         let mut index = shared
@@ -6895,11 +7116,12 @@ fn stage_and_publish_segment(
         .create_segment_exclusive(&temp_name)
         .map_err(|e| PersistError::io("create staged cold-cache segment", e))?;
 
+    // Acquire exclusive per-open-file-description lock BEFORE publishing
+    // under `.coldseg` so no concurrent manager/process can ever evict this
+    // segment while we remain its active writer.
+    let holds_lock = aligned_io::try_lock_segment_exclusive(&file);
+
     let publish_res: Result<(u64, String), PersistError> = (|| {
-        // Acquire exclusive per-open-file-description lock BEFORE publishing
-        // under `.coldseg` so no concurrent manager/process can ever evict this
-        // segment while we remain its active writer.
-        let _ = aligned_io::try_lock_segment_exclusive(&file);
         #[cfg(test)]
         shared
             .last_segment_prealloc_bytes
@@ -6958,9 +7180,27 @@ fn stage_and_publish_segment(
                 .into());
         };
         let _ = shared.root.unlink(&temp_name);
-        shared
-            .sync()
-            .map_err(|e| PersistError::io("sync cold-cache directory for segment", e))?;
+        let dir_sync_res = {
+            #[cfg(test)]
+            let injected = if fire_sync_hook {
+                shared.maybe_fail_persist(PersistFaultStage::SyncDir)
+            } else {
+                Ok(())
+            };
+            #[cfg(not(test))]
+            let injected: std::io::Result<()> = Ok(());
+            injected.and_then(|()| shared.sync())
+        };
+        if let Err(err) = dir_sync_res {
+            // Roll back the published `.coldseg` name while we still hold the
+            // exclusive lock on `file`, so a failed directory sync never leaves
+            // an unindexed segment behind on disk to reappear on restart.
+            let _ = shared.root.unlink(&final_name);
+            return Err(PersistError::io(
+                "sync cold-cache directory for segment",
+                err,
+            ));
+        }
         aligned_io::fadvise_dontneed(
             &file,
             0,
@@ -6970,8 +7210,11 @@ fn stage_and_publish_segment(
     })();
 
     match publish_res {
-        Ok((final_id, final_name)) => Ok((final_id, final_name, file, created_ns)),
+        Ok((final_id, final_name)) => Ok((final_id, final_name, file, created_ns, holds_lock)),
         Err(err) => {
+            if holds_lock {
+                aligned_io::unlock_segment(&file);
+            }
             drop(file);
             let _ = shared.root.unlink(&temp_name);
             Err(err)
@@ -7229,93 +7472,91 @@ fn persist_segment_batch(
         }
     }
 
-    let (seg_id, seg_file_name, start_cursor, newly_created) = if use_existing_active {
-        let target = shared.index.lock().ok().and_then(|mut index| {
-            let seg_id = index.segments.active_seg_id?;
-            let (file_name, file, cursor) = {
-                let seg = index.segments.segments.get(&seg_id)?;
-                (
-                    seg.file_name.clone(),
-                    Arc::clone(&seg.file),
-                    seg.write_cursor,
-                )
+    let (seg_id, seg_file_name, start_cursor, newly_created, active_busy_guard) =
+        if use_existing_active {
+            let target = shared.index.lock().ok().and_then(|mut index| {
+                let seg_id = index.segments.active_seg_id?;
+                let (file_name, file, cursor) = {
+                    let seg = index.segments.segments.get(&seg_id)?;
+                    (
+                        seg.file_name.clone(),
+                        Arc::clone(&seg.file),
+                        seg.write_cursor,
+                    )
+                };
+                let busy_guard = ActiveSegBusyGuard::new(shared, &mut index);
+                Some((seg_id, file_name, file, cursor, busy_guard))
+            });
+            let Some((seg_id, seg_file_name, seg_file, start_cursor, busy_guard)) = target else {
+                fail_prepared(prepared, false, failed);
+                return;
             };
-            index.segments.active_seg_busy = true;
-            Some((seg_id, file_name, file, cursor))
-        });
-        let Some((seg_id, seg_file_name, seg_file, start_cursor)) = target else {
-            fail_prepared(prepared, false, failed);
-            return;
-        };
 
-        let io_res: std::io::Result<()> = (|| {
-            // Preallocate ONLY the admitted `batch_bytes` extent right before writing.
-            aligned_io::preallocate_segment_range(&seg_file, start_cursor, batch_bytes);
-            aligned_io::pwritev_all(&seg_file, start_cursor, &slices)?;
-            {
-                #[cfg(test)]
-                shared.maybe_fail_persist(PersistFaultStage::SyncPayload)?;
-            }
-            sync_payload(&seg_file)?;
-            aligned_io::fadvise_dontneed(&seg_file, start_cursor, batch_bytes);
-            Ok(())
-        })();
+            let io_res: std::io::Result<()> = (|| {
+                // Preallocate ONLY the admitted `batch_bytes` extent right before writing.
+                aligned_io::preallocate_segment_range(&seg_file, start_cursor, batch_bytes);
+                aligned_io::pwritev_all(&seg_file, start_cursor, &slices)?;
+                {
+                    #[cfg(test)]
+                    shared.maybe_fail_persist(PersistFaultStage::SyncPayload)?;
+                }
+                sync_payload(&seg_file)?;
+                aligned_io::fadvise_dontneed(&seg_file, start_cursor, batch_bytes);
+                Ok(())
+            })();
 
-        if let Err(err) = io_res {
-            let _ = seg_file.set_len(start_cursor);
-            let mut dead_unlink = Vec::new();
-            if let Ok(mut index) = shared.index.lock() {
-                index.segments.active_seg_busy = false;
-                if index.segments.active_seg_id == Some(seg_id) {
-                    index.segments.active_seg_id = None;
+            if let Err(err) = io_res {
+                let _ = seg_file.set_len(start_cursor);
+                drop(seg_file);
+                if let Ok(mut index) = shared.index.lock() {
+                    busy_guard.clear_with_index(&mut index);
+                    if index.segments.active_seg_id == Some(seg_id) {
+                        index.segments.active_seg_id = None;
+                    }
+                    if let Some(seg) = index.segments.segments.get_mut(&seg_id) {
+                        seg.seal();
+                    }
+                    let reclaimed = index.segments.reap_dead_segments(|seg| {
+                        try_unlink_verified_segment(Some(shared), &shared.root, seg)
+                    });
+                    index.total_bytes = index.total_bytes.saturating_sub(reclaimed);
                 }
-                if let Some(seg) = index.segments.segments.get_mut(&seg_id) {
-                    seg.seal();
-                }
-                for (name, bytes) in index.segments.take_all_dead_reclaimable() {
-                    index.total_bytes = index.total_bytes.saturating_sub(bytes);
-                    dead_unlink.push(name);
-                }
-            }
-            drop(seg_file);
-            for name in dead_unlink {
-                let _ = shared.root.unlink(&name);
-            }
-            fail_prepared(prepared, is_space_io_error(&err), failed);
-            return;
-        }
-        (seg_id, seg_file_name, start_cursor, None)
-    } else {
-        if let Ok(mut index) = shared.index.lock()
-            && let Some(old_id) = index.segments.active_seg_id.take()
-            && let Some(old_seg) = index.segments.segments.get_mut(&old_id)
-        {
-            old_seg.seal();
-        }
-        let needed = segment::SEGMENT_HEADER_BYTES.saturating_add(batch_bytes);
-        let room_res = match batch_room {
-            MakeRoom::Evict => evict_for_write_for(shared, None, needed),
-            MakeRoom::Refuse => refuse_unless_room_for(shared, None, needed),
-        };
-        if room_res.is_err() {
-            fail_prepared(prepared, true, failed);
-            return;
-        }
-        // Preallocate ONLY `needed` (the exact bytes admitted above quota & reserve),
-        // never an uncharged full `segment_bytes` (e.g. 256 MiB) extent!
-        match stage_and_publish_segment(shared, needed, &slices, batch_bytes, true) {
-            Ok((seg_id, file_name, file, created_ns)) => (
-                seg_id,
-                file_name,
-                segment::SEGMENT_HEADER_BYTES,
-                Some((file, created_ns)),
-            ),
-            Err(err) => {
-                fail_prepared(prepared, err.space, failed);
+                fail_prepared(prepared, is_space_io_error(&err), failed);
                 return;
             }
-        }
-    };
+            (seg_id, seg_file_name, start_cursor, None, Some(busy_guard))
+        } else {
+            if let Ok(mut index) = shared.index.lock()
+                && let Some(old_id) = index.segments.active_seg_id.take()
+                && let Some(old_seg) = index.segments.segments.get_mut(&old_id)
+            {
+                old_seg.seal();
+            }
+            let needed = segment::SEGMENT_HEADER_BYTES.saturating_add(batch_bytes);
+            let room_res = match batch_room {
+                MakeRoom::Evict => evict_for_write_for(shared, None, needed),
+                MakeRoom::Refuse => refuse_unless_room_for(shared, None, needed),
+            };
+            if room_res.is_err() {
+                fail_prepared(prepared, true, failed);
+                return;
+            }
+            // Preallocate ONLY `needed` (the exact bytes admitted above quota & reserve),
+            // never an uncharged full `segment_bytes` (e.g. 256 MiB) extent!
+            match stage_and_publish_segment(shared, needed, &slices, batch_bytes, true) {
+                Ok((seg_id, file_name, file, created_ns, holds_lock)) => (
+                    seg_id,
+                    file_name,
+                    segment::SEGMENT_HEADER_BYTES,
+                    Some((file, created_ns, holds_lock)),
+                    None,
+                ),
+                Err(err) => {
+                    fail_prepared(prepared, err.space, failed);
+                    return;
+                }
+            }
+        };
 
     let mut files_to_unlink: Vec<String> = Vec::new();
     let mut tracked_acks: Vec<(ColdCacheKey, Sender<Landed>)> = Vec::new();
@@ -7323,9 +7564,12 @@ fn persist_segment_batch(
 
     if let Ok(mut index) = shared.index.lock() {
         let new_cursor = start_cursor.saturating_add(batch_bytes);
-        if let Some((file, created_ns)) = newly_created {
+        if let Some(guard) = active_busy_guard {
+            guard.clear_with_index(&mut index);
+        }
+        if let Some((file, created_ns, holds_lock)) = newly_created {
             let sealed = new_cursor >= segment_bytes;
-            if sealed {
+            if sealed && holds_lock {
                 aligned_io::unlock_segment(&file);
             }
             index.segments.segments.insert(
@@ -7336,7 +7580,7 @@ fn persist_segment_batch(
                     file: Arc::new(file),
                     write_cursor: new_cursor,
                     sealed,
-                    holds_lock: !sealed,
+                    holds_lock: holds_lock && !sealed,
                     max_last_access: created_ns,
                     live_keys: HashSet::new(),
                     tombstone_deps: HashSet::new(),
@@ -7347,7 +7591,6 @@ fn persist_segment_batch(
             }
             index.total_bytes = index.total_bytes.saturating_add(new_cursor);
         } else {
-            index.segments.active_seg_busy = false;
             if let Some(seg) = index.segments.segments.get_mut(&seg_id) {
                 seg.write_cursor = new_cursor;
             }
@@ -7382,13 +7625,12 @@ fn persist_segment_batch(
                         files_to_unlink.push(old_entry.file_name);
                     }
                     Some(old_loc) if old_loc.seg_id != seg_id => {
-                        for (dead_name, dead_bytes) in index
-                            .segments
-                            .remove_live_key_and_reap_dead(old_loc.seg_id, &rec.key)
-                        {
-                            index.total_bytes = index.total_bytes.saturating_sub(dead_bytes);
-                            files_to_unlink.push(dead_name);
-                        }
+                        let reclaimed = index.segments.remove_live_key_and_reap_dead(
+                            old_loc.seg_id,
+                            &rec.key,
+                            |seg| try_unlink_verified_segment(Some(shared), &shared.root, seg),
+                        );
+                        index.total_bytes = index.total_bytes.saturating_sub(reclaimed);
                     }
                     Some(_) => {}
                 }
@@ -8343,11 +8585,11 @@ fn clear_segment(
         unclearable_segs.insert(seg_id);
         return false;
     }
-    let Some((file_name, was_sealed)) = index
+    let Some((file_name, had_lock)) = index
         .segments
         .segments
         .get(&seg_id)
-        .map(|seg| (seg.file_name.clone(), seg.sealed))
+        .map(|seg| (seg.file_name.clone(), seg.holds_lock))
     else {
         return false;
     };
@@ -8365,6 +8607,21 @@ fn clear_segment(
         unclearable_segs.insert(seg_id);
         return false;
     }
+    // Under LOCK_EX, confirm no sibling manager appended committed blocks or
+    // tombstones past our indexed `write_cursor` (preventing stale managers
+    // from silently deleting unseen committed records or covering tombstones).
+    let tail_unchanged = index.segments.segments.get(&seg_id).is_some_and(|seg| {
+        seg.file.metadata().ok().is_some_and(|meta| {
+            segment::tail_has_no_committed_record(&seg.file, seg.write_cursor, meta.len())
+        })
+    });
+    if !tail_unchanged {
+        if !had_lock && let Some(seg) = index.segments.segments.get_mut(&seg_id) {
+            seg.release_exclusive_lock();
+        }
+        unclearable_segs.insert(seg_id);
+        return false;
+    }
     let held = shared
         .held
         .lock()
@@ -8379,12 +8636,24 @@ fn clear_segment(
         }
         if any_held {
             drop(held);
-            if was_sealed && let Some(seg) = index.segments.segments.get_mut(&seg_id) {
+            if !had_lock && let Some(seg) = index.segments.segments.get_mut(&seg_id) {
                 seg.release_exclusive_lock();
             }
             unclearable_segs.insert(seg_id);
             return false;
         }
+    }
+    #[cfg(test)]
+    if let Ok(hook) = shared.segment_unlink_fault_hook.lock()
+        && let Some(hook) = hook.as_ref()
+        && hook(&file_name)
+    {
+        drop(held);
+        if !had_lock && let Some(seg) = index.segments.segments.get_mut(&seg_id) {
+            seg.release_exclusive_lock();
+        }
+        unclearable_segs.insert(seg_id);
+        return false;
     }
     let cleared = match shared.root.stat_identity(&file_name) {
         Some((_, kind)) => clear_entry(&shared.root, &file_name, kind),
@@ -8392,7 +8661,7 @@ fn clear_segment(
     };
     if !cleared {
         drop(held);
-        if was_sealed && let Some(seg) = index.segments.segments.get_mut(&seg_id) {
+        if !had_lock && let Some(seg) = index.segments.segments.get_mut(&seg_id) {
             seg.release_exclusive_lock();
         }
         unclearable_segs.insert(seg_id);
@@ -9158,7 +9427,6 @@ fn rebuild_index(root: &RootDir) -> Result<CacheIndex, String> {
     segment_files.sort_by_key(|(id, _)| *id);
     let mut max_seg_id = 0u64;
     let mut events: Vec<(u128, u64, u64, String, segment::RecoveredRecord)> = Vec::new();
-    let mut data_segs_for_key: HashMap<ColdCacheKey, Vec<u64>> = HashMap::new();
     let now = SystemTime::now();
 
     for (seg_id, name) in segment_files {
@@ -9208,10 +9476,6 @@ fn rebuild_index(root: &RootDir) -> Result<CacheIndex, String> {
             },
         );
         for rec in records {
-            if !rec.is_tombstone {
-                index.segments.record_data_key(seg_id, rec.key);
-                data_segs_for_key.entry(rec.key).or_default().push(seg_id);
-            }
             events.push((rec.last_access, seg_id, rec.offset, name.clone(), rec));
         }
     }
@@ -9223,8 +9487,29 @@ fn rebuild_index(root: &RootDir) -> Result<CacheIndex, String> {
         .map(|(&k, e)| (k, e.last_access))
         .collect();
 
+    // Build `tombstone_deps` incrementally in strict `(ts, seg_id, offset)`
+    // causal order so a tombstone only depends on segments that carried data
+    // records for `key` STRICTLY BEFORE the tombstone — never later
+    // reinsertions (preventing tombstone dependency cycles across restarts).
+    let mut seen_data_segs_by_key: HashMap<ColdCacheKey, HashSet<u64>> = HashMap::new();
+
     events.sort_by_key(|(ts, seg_id, offset, _, _)| (*ts, *seg_id, *offset));
     for (ts, seg_id, _offset, name, rec) in events {
+        if !rec.is_tombstone {
+            index.segments.record_data_key(seg_id, rec.key);
+            seen_data_segs_by_key
+                .entry(rec.key)
+                .or_default()
+                .insert(seg_id);
+        } else if let Some(holder_segs) = seen_data_segs_by_key.get(&rec.key)
+            && let Some(tomb_seg) = index.segments.segments.get_mut(&seg_id)
+        {
+            for &dep_id in holder_segs {
+                if dep_id != seg_id {
+                    tomb_seg.tombstone_deps.insert(dep_id);
+                }
+            }
+        }
         if latest_ts.get(&rec.key).is_some_and(|&prev| ts < prev) {
             continue;
         }
@@ -9232,9 +9517,7 @@ fn rebuild_index(root: &RootDir) -> Result<CacheIndex, String> {
         index.segments.touch_segment(seg_id, ts);
 
         if rec.is_tombstone {
-            // Suppress any older indexed copy (legacy or segment) and pin this
-            // tombstone segment to every older segment carrying an on-disk data
-            // record for `rec.key` so `rec.key` never resurrects across restarts.
+            // Suppress any older indexed copy (legacy or segment).
             if let Some(old) = index.entries.remove(&rec.key) {
                 match old.segment {
                     None => {
@@ -9245,15 +9528,6 @@ fn rebuild_index(root: &RootDir) -> Result<CacheIndex, String> {
                         if let Some(old_seg) = index.segments.segments.get_mut(&old_loc.seg_id) {
                             old_seg.live_keys.remove(&rec.key);
                         }
-                    }
-                }
-            }
-            if let Some(holder_segs) = data_segs_for_key.get(&rec.key)
-                && let Some(tomb_seg) = index.segments.segments.get_mut(&seg_id)
-            {
-                for &dep_id in holder_segs {
-                    if dep_id != seg_id {
-                        tomb_seg.tombstone_deps.insert(dep_id);
                     }
                 }
             }
@@ -9293,13 +9567,12 @@ fn rebuild_index(root: &RootDir) -> Result<CacheIndex, String> {
         }
     }
 
-    // Reap only genuinely dead recovered segments (0 live keys AND 0 surviving
-    // tombstone deps), cascading cleanly while preserving tombstone segments
-    // that still shield older surviving segments.
-    let dead_segs = index.segments.take_all_dead_reclaimable();
-    for (file_name, _) in dead_segs {
-        let _ = root.unlink(&file_name);
-    }
+    // Reap only genuinely dead recovered segments (0 live keys, 0 surviving
+    // tombstone deps, unlocked, and unchanged on disk), confirming each unlink
+    // before cascading so failed unlinks never drop covering tombstones.
+    let _ = index
+        .segments
+        .reap_dead_segments(|seg| try_unlink_verified_segment(None, root, seg));
     for seg in index.segments.segments.values() {
         index.total_bytes = index.total_bytes.saturating_add(seg.write_cursor);
     }
@@ -20349,6 +20622,602 @@ mod tests {
         }
 
         drop(m);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn segmented_recovery_reinsert_tombstone_is_acyclic_and_evictable() {
+        let root = temp_root("segmented-recovery-tombstone-acyclic");
+        let fp = fingerprint();
+        // 80 KiB segment holds Header (16 KiB) + 4 × 16 KiB slots = 80 KiB,
+        // so S1 fits {A, B, C, tomb(A)} and seals; S2 gets {A_new, tomb(B)}.
+        let mode = ColdStorageMode::Segmented {
+            segment_bytes: 80 * 1024,
+        };
+        let make_block = |id: u32, tag: u8| {
+            let toks = vec![id, id + 501, id + 1001, id + 1501];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &toks, &[], 0, 0);
+            let mut candidate = block(key);
+            candidate.tokens = toks;
+            candidate.layers[0].keys.fill(tag);
+            (key, candidate)
+        };
+
+        let (key_a, blk_a1) = make_block(1, 0xA1);
+        let (key_b, blk_b) = make_block(2, 0xB1);
+        let (key_c, blk_c) = make_block(3, 0xC1);
+        let (_, blk_a2) = make_block(1, 0xA2);
+
+        {
+            let m =
+                ColdCacheManager::open_at_with_mode(root.clone(), 64 * 1024 * 1024, 0, 16, mode)
+                    .unwrap();
+            assert!(m.enqueue(blk_a1).unwrap());
+            assert!(m.enqueue(blk_b).unwrap());
+            assert!(m.enqueue(blk_c).unwrap());
+            assert!(m.drain(Duration::from_secs(10)));
+            // Appends tomb(A) to S1 (reaches 80 KiB and seals S1).
+            assert!(m.remove(&key_a));
+            // Rotates to S2 and writes A_new (32 KiB).
+            assert!(m.enqueue(blk_a2).unwrap());
+            assert!(m.drain(Duration::from_secs(10)));
+            // Appends tomb(B) to S2 (48 KiB), covering B in S1.
+            assert!(m.remove(&key_b));
+            assert_eq!(m.total_bytes(), 80 * 1024 + 48 * 1024);
+        }
+
+        // Reopen with tight 64 KiB quota (< 128 KiB total): S1 must NOT depend
+        // on S2, so `fit_quota` breaks out cleanly by evicting S1 first!
+        {
+            let m =
+                ColdCacheManager::open_at_with_mode(root.clone(), 64 * 1024, 0, 16, mode).unwrap();
+            assert_eq!(
+                m.load(key_a, fp).expect("A_new intact").layers[0].keys[0],
+                0xA2
+            );
+            assert!(m.load(key_b, fp).is_none(), "B stays deleted");
+            assert_eq!(m.load(key_c, fp).expect("C intact").layers[0].keys[0], 0xC1);
+
+            let evicted = m.fit_quota();
+            assert!(
+                evicted >= 1,
+                "acyclic recovery tombstone deps must allow fit_quota to evict S1"
+            );
+            assert!(
+                m.total_bytes() <= 64 * 1024,
+                "fit_quota must shrink total_bytes within 64 KiB (got {})",
+                m.total_bytes()
+            );
+            assert_eq!(
+                m.load(key_a, fp).expect("newer S2 survives").layers[0].keys[0],
+                0xA2
+            );
+        }
+
+        // Reopen with 32 KiB quota: S2 (48 KiB) must also be evictable down to 0!
+        {
+            let m =
+                ColdCacheManager::open_at_with_mode(root.clone(), 32 * 1024, 0, 16, mode).unwrap();
+            assert!(m.fit_quota() >= 1);
+            assert_eq!(m.total_bytes(), 0);
+        }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn segmented_concurrent_remove_preserves_in_flight_tombstone() {
+        let fp = fingerprint();
+        let mode = ColdStorageMode::Segmented {
+            segment_bytes: 64 * 1024,
+        };
+        let make_block = |id: u32, tag: u8| {
+            let toks = vec![id, id + 601, id + 1201, id + 1801];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &toks, &[], 0, 0);
+            let mut candidate = block(key);
+            candidate.tokens = toks;
+            candidate.layers[0].keys.fill(tag);
+            (key, candidate)
+        };
+
+        // Run multiple barrier-synchronized concurrent remove rounds where
+        // S1 holds {A, B, C} (sealed) and active S2 holds sole key {D}.
+        // Concurrent `remove(&A)` (tombstone append to S2) and `remove(&D)`
+        // (would direct-unlink S2 if unserialized) must NEVER lose tomb(A).
+        for round in 0..8u32 {
+            let root = temp_root(&format!("segmented-concurrent-remove-{round}"));
+            let (key_a, blk_a) = make_block(round * 10 + 1, 0x11);
+            let (key_b, blk_b) = make_block(round * 10 + 2, 0x22);
+            let (key_c, blk_c) = make_block(round * 10 + 3, 0x33);
+            let (key_d, blk_d) = make_block(round * 10 + 4, 0x44);
+
+            {
+                let m = Arc::new(
+                    ColdCacheManager::open_at_with_mode(
+                        root.clone(),
+                        64 * 1024 * 1024,
+                        0,
+                        16,
+                        mode,
+                    )
+                    .unwrap(),
+                );
+                assert!(m.enqueue(blk_a).unwrap());
+                assert!(m.enqueue(blk_b).unwrap());
+                assert!(m.enqueue(blk_c).unwrap());
+                assert!(m.drain(Duration::from_secs(10)));
+                assert!(m.enqueue(blk_d).unwrap());
+                assert!(m.drain(Duration::from_secs(10)));
+
+                // Verify ActiveSegBusyGuard blocks reaping/eviction while held
+                // and restores `active_seg_busy = false` on drop.
+                {
+                    let mut idx = m.shared.index.lock().unwrap();
+                    let active_id = idx.segments.active_seg_id.expect("S2 is active");
+                    let guard = ActiveSegBusyGuard::new(&m.shared, &mut idx);
+                    assert!(idx.segments.is_busy_active(active_id));
+                    drop(idx);
+                    drop(guard);
+                    let idx = m.shared.index.lock().unwrap();
+                    assert!(!idx.segments.is_busy_active(active_id));
+                }
+
+                let barrier = Arc::new(std::sync::Barrier::new(2));
+                let m1 = Arc::clone(&m);
+                let b1 = Arc::clone(&barrier);
+                let t1 = std::thread::spawn(move || {
+                    b1.wait();
+                    m1.remove(&key_a)
+                });
+                let m2 = Arc::clone(&m);
+                let b2 = Arc::clone(&barrier);
+                let t2 = std::thread::spawn(move || {
+                    b2.wait();
+                    m2.remove(&key_d)
+                });
+                assert!(
+                    t1.join().unwrap(),
+                    "remove(A) must succeed in round {round}"
+                );
+                assert!(
+                    t2.join().unwrap(),
+                    "remove(D) must succeed in round {round}"
+                );
+            }
+
+            let reopened =
+                ColdCacheManager::open_at_with_mode(root.clone(), 64 * 1024 * 1024, 0, 16, mode)
+                    .unwrap();
+            assert!(
+                reopened.load(key_a, fp).is_none(),
+                "tombstone for A must survive concurrent remove(D) on restart (round {round})"
+            );
+            assert!(
+                reopened.load(key_d, fp).is_none(),
+                "D must stay deleted on restart (round {round})"
+            );
+            assert_eq!(
+                reopened.load(key_b, fp).expect("B intact").layers[0].keys[0],
+                0x22
+            );
+            assert_eq!(
+                reopened.load(key_c, fp).expect("C intact").layers[0].keys[0],
+                0x33
+            );
+
+            drop(reopened);
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn segmented_stale_manager_remove_preserves_concurrently_appended_block() {
+        let root = temp_root("segmented-stale-manager-remove");
+        let fp = fingerprint();
+        let mode = ColdStorageMode::Segmented {
+            segment_bytes: 256 * 1024,
+        };
+        let make_block = |id: u32, tag: u8| {
+            let toks = vec![id, id + 701, id + 1401, id + 2101];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &toks, &[], 0, 0);
+            let mut candidate = block(key);
+            candidate.tokens = toks;
+            candidate.layers[0].keys.fill(tag);
+            (key, candidate)
+        };
+
+        let (key_x, blk_x) = make_block(1, 0x11);
+        let (key_y, blk_y) = make_block(2, 0x22);
+
+        // Manager A writes X into active seg1 (32 KiB) and stays open.
+        let m_a = ColdCacheManager::open_at_with_mode(root.clone(), 64 * 1024 * 1024, 0, 16, mode)
+            .unwrap();
+        assert!(m_a.enqueue(blk_x).unwrap());
+        assert!(m_a.drain(Duration::from_secs(10)));
+
+        // Manager B opens the same directory and indexes seg1 with only {X} (32 KiB).
+        let m_b = ColdCacheManager::open_at_with_mode(root.clone(), 64 * 1024 * 1024, 0, 16, mode)
+            .unwrap();
+        assert!(m_b.contains(&key_x));
+
+        // Manager A appends Y into seg1 (48 KiB), drains, and closes (releasing flock).
+        assert!(m_a.enqueue(blk_y).unwrap());
+        assert!(m_a.drain(Duration::from_secs(10)));
+        drop(m_a);
+
+        // Stale Manager B deletes X: MUST detect seg1 grew past 32 KiB, refuse
+        // direct unlink, and persist a durable tombstone instead so Y survives!
+        assert!(
+            m_b.remove(&key_x),
+            "stale manager remove(X) must fall back to durable tombstone"
+        );
+        drop(m_b);
+
+        // Fresh Manager C must observe X deleted AND Y intact!
+        let m_c = ColdCacheManager::open_at_with_mode(root.clone(), 64 * 1024 * 1024, 0, 16, mode)
+            .unwrap();
+        assert!(
+            m_c.load(key_x, fp).is_none(),
+            "X must remain deleted after reopen"
+        );
+        assert_eq!(
+            m_c.load(key_y, fp)
+                .expect("Manager A's committed block Y must NOT be destroyed by stale Manager B")
+                .layers[0]
+                .keys[0],
+            0x22
+        );
+
+        drop(m_c);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn segmented_failed_older_unlink_preserves_covering_tombstone_segment() {
+        let root = temp_root("segmented-failed-unlink-preserves-tombstone");
+        let fp = fingerprint();
+        let mode = ColdStorageMode::Segmented {
+            segment_bytes: 64 * 1024,
+        };
+        let make_block = |id: u32, tag: u8| {
+            let toks = vec![id, id + 801, id + 1601, id + 2401];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &toks, &[], 0, 0);
+            let mut candidate = block(key);
+            candidate.tokens = toks;
+            candidate.layers[0].keys.fill(tag);
+            (key, candidate)
+        };
+
+        let (key_a, blk_a) = make_block(1, 0xAA);
+        let (key_b, blk_b) = make_block(2, 0xBB);
+        let (key_c, blk_c) = make_block(3, 0xCC);
+
+        {
+            let m =
+                ColdCacheManager::open_at_with_mode(root.clone(), 64 * 1024 * 1024, 0, 16, mode)
+                    .unwrap();
+            // Fill and seal seg_old with {A, B, C}.
+            assert!(m.enqueue(blk_a).unwrap());
+            assert!(m.enqueue(blk_b).unwrap());
+            assert!(m.enqueue(blk_c).unwrap());
+            assert!(m.drain(Duration::from_secs(10)));
+
+            let seg_old_name = {
+                let idx = m.shared.index.lock().unwrap();
+                assert_eq!(idx.segments.segments.len(), 1);
+                idx.segments
+                    .segments
+                    .values()
+                    .next()
+                    .unwrap()
+                    .file_name
+                    .clone()
+            };
+
+            // Remove A and B -> creates seg_tomb depending on seg_old.
+            assert!(m.remove(&key_a));
+            assert!(m.remove(&key_b));
+            let seg_tomb_name = {
+                let idx = m.shared.index.lock().unwrap();
+                assert_eq!(idx.segments.segments.len(), 2);
+                idx.segments
+                    .segments
+                    .values()
+                    .find(|s| s.file_name != seg_old_name)
+                    .unwrap()
+                    .file_name
+                    .clone()
+            };
+
+            // Inject unlink failure ONLY on seg_old while allowing seg_tomb unlink.
+            let fail_target = seg_old_name.clone();
+            *m.shared.segment_unlink_fault_hook.lock().unwrap() =
+                Some(Box::new(move |name| name == fail_target));
+
+            // Remove C -> seg_old becomes dead (0 live keys), reap attempts to
+            // unlink seg_old and fails; seg_tomb MUST stay intact on disk!
+            assert!(m.remove(&key_c));
+            assert!(
+                root.join(&seg_old_name).exists(),
+                "fault-injected seg_old remains on disk"
+            );
+            assert!(
+                root.join(&seg_tomb_name).exists(),
+                "covering seg_tomb must NOT be cascade-unlinked when seg_old unlink fails"
+            );
+            *m.shared.segment_unlink_fault_hook.lock().unwrap() = None;
+        }
+
+        // Reopen with fault cleared: A, B, C must NOT resurrect, and startup
+        // recovery now cleanly reaps both dead segments down to 0 bytes!
+        let m2 = ColdCacheManager::open_at_with_mode(root.clone(), 64 * 1024 * 1024, 0, 16, mode)
+            .unwrap();
+        assert!(m2.load(key_a, fp).is_none(), "A must not resurrect");
+        assert!(m2.load(key_b, fp).is_none(), "B must not resurrect");
+        assert!(m2.load(key_c, fp).is_none(), "C must not resurrect");
+        assert_eq!(
+            m2.total_bytes(),
+            0,
+            "clean restart must cascade-reap dead seg_old and seg_tomb"
+        );
+
+        drop(m2);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn per_object_mode_remove_does_not_revive_segmented_predecessor() {
+        let root = temp_root("per-object-remove-no-seg-revival");
+        let fp = fingerprint();
+        let seg_mode = ColdStorageMode::Segmented {
+            segment_bytes: 64 * 1024,
+        };
+        let make_block = |id: u32, tag: u8| {
+            let toks = vec![id, id + 901, id + 1801, id + 2701];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &toks, &[], 0, 0);
+            let mut candidate = block(key);
+            candidate.tokens = toks;
+            candidate.layers[0].keys.fill(tag);
+            (key, candidate)
+        };
+
+        let (key_a, blk_a_seg) = make_block(1, 0xAA);
+        let (key_b, blk_b) = make_block(2, 0xBB);
+        let (key_c, blk_c) = make_block(3, 0xCC);
+        let (_, blk_a_per_obj) = make_block(1, 0xDD);
+
+        // 1. Write {A, B, C} in Segmented mode (fills & seals seg1).
+        {
+            let m = ColdCacheManager::open_at_with_mode(
+                root.clone(),
+                64 * 1024 * 1024,
+                0,
+                16,
+                seg_mode,
+            )
+            .unwrap();
+            assert!(m.enqueue(blk_a_seg).unwrap());
+            assert!(m.enqueue(blk_b).unwrap());
+            assert!(m.enqueue(blk_c).unwrap());
+            assert!(m.drain(Duration::from_secs(10)));
+        }
+
+        // 2. Switch to PerObject mode, overwrite A with a standalone file
+        //    (seg1 stays on disk for B & C), then delete A!
+        {
+            let m = ColdCacheManager::open_at(root.clone(), 64 * 1024 * 1024, 0, 16).unwrap();
+            assert!(m.enqueue(blk_a_per_obj).unwrap());
+            assert!(m.drain(Duration::from_secs(10)));
+            assert_eq!(
+                m.load(key_a, fp).expect("A_v2 loads").layers[0].keys[0],
+                0xDD
+            );
+
+            assert!(
+                m.remove(&key_a),
+                "PerObject remove of key shadowing a segment copy must persist a tombstone"
+            );
+            assert!(!m.contains(&key_a));
+        }
+
+        // 3. Reopen in BOTH PerObject and Segmented modes: A must never revive!
+        for reopen_mode in [ColdStorageMode::PerObject, seg_mode] {
+            let m = ColdCacheManager::open_at_with_mode(
+                root.clone(),
+                64 * 1024 * 1024,
+                0,
+                16,
+                reopen_mode,
+            )
+            .unwrap();
+            assert!(
+                m.load(key_a, fp).is_none(),
+                "deleted key A must NOT revive from seg1 in mode {reopen_mode:?}"
+            );
+            assert_eq!(m.load(key_b, fp).expect("B intact").layers[0].keys[0], 0xBB);
+            assert_eq!(m.load(key_c, fp).expect("C intact").layers[0].keys[0], 0xCC);
+        }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn segmented_remove_tombstone_respects_quota_and_reserve_floor() {
+        let fp = fingerprint();
+        let make_block = |id: u32, tag: u8| {
+            let toks = vec![id, id + 1101, id + 2201, id + 3301];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &toks, &[], 0, 0);
+            let mut candidate = block(key);
+            candidate.tokens = toks;
+            candidate.layers[0].keys.fill(tag);
+            (key, candidate)
+        };
+
+        // Case A: Quota enforcement — sealed 64 KiB segment pinned by a held key
+        // at exact 64 KiB quota cannot allocate a 32 KiB tombstone segment.
+        {
+            let root = temp_root("segmented-remove-quota-cap");
+            let mode = ColdStorageMode::Segmented {
+                segment_bytes: 64 * 1024,
+            };
+            let m =
+                ColdCacheManager::open_at_with_mode(root.clone(), 64 * 1024, 0, 16, mode).unwrap();
+            let (key_a, blk_a) = make_block(1, 0xA1);
+            let (key_b, blk_b) = make_block(2, 0xB1);
+            let (_key_c, blk_c) = make_block(3, 0xC1);
+            assert!(m.enqueue(blk_a).unwrap());
+            assert!(m.enqueue(blk_b).unwrap());
+            assert!(m.enqueue(blk_c).unwrap());
+            assert!(m.drain(Duration::from_secs(10)));
+            assert_eq!(m.total_bytes(), 64 * 1024);
+
+            let _hold = m.hold_keys(vec![key_b]);
+            assert!(
+                !m.remove(&key_a),
+                "tombstone write must fail when quota is pinned by held segment"
+            );
+            assert_eq!(
+                m.total_bytes(),
+                64 * 1024,
+                "failed tombstone remove must not exceed quota_bytes"
+            );
+            assert!(
+                m.contains(&key_a),
+                "failed tombstone remove must keep key indexed"
+            );
+            let seg_count = fs::read_dir(&root)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .and_then(segment::parse_segment_file_name)
+                        .is_some()
+                })
+                .count();
+            assert_eq!(seg_count, 1, "no extra tombstone segment may be created");
+
+            drop(_hold);
+            drop(m);
+            let _ = fs::remove_dir_all(root);
+        }
+
+        // Case B: Reserve floor enforcement — active 48 KiB segment pinned by a
+        // held key with only 8 KiB above reserve (< 16 KiB tombstone slot) must
+        // refuse the tombstone append without breaching reserve_bytes.
+        {
+            let root = temp_root("segmented-remove-reserve-floor");
+            let reserve = 10 * GIB;
+            let mode = ColdStorageMode::Segmented {
+                segment_bytes: 256 * 1024,
+            };
+            let m = ColdCacheManager::open_at_with_mode(
+                root.clone(),
+                64 * 1024 * 1024,
+                reserve,
+                16,
+                mode,
+            )
+            .unwrap();
+            *m.shared.space_override.lock().unwrap() = Some(Box::new(move || {
+                Ok((100 * GIB, reserve + 100 * 1024 * 1024))
+            }));
+
+            let (key_a, blk_a) = make_block(10, 0xA2);
+            let (key_b, blk_b) = make_block(11, 0xB2);
+            assert!(m.enqueue(blk_a).unwrap());
+            assert!(m.enqueue(blk_b).unwrap());
+            assert!(m.drain(Duration::from_secs(10)));
+            assert_eq!(m.total_bytes(), 48 * 1024);
+
+            let _hold = m.hold_keys(vec![key_b]);
+            *m.shared.space_override.lock().unwrap() =
+                Some(Box::new(move || Ok((100 * GIB, reserve + 8 * 1024))));
+
+            assert!(
+                !m.remove(&key_a),
+                "tombstone append must fail when disk headroom above reserve is < 16 KiB"
+            );
+            assert_eq!(m.total_bytes(), 48 * 1024);
+            assert!(m.contains(&key_a));
+
+            let seg_len = fs::read_dir(&root)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .find(|e| {
+                    e.file_name()
+                        .to_str()
+                        .and_then(segment::parse_segment_file_name)
+                        .is_some()
+                })
+                .expect("active segment exists")
+                .metadata()
+                .unwrap()
+                .len();
+            assert_eq!(
+                seg_len,
+                48 * 1024,
+                "active segment must not grow on disk when reserve check refuses tombstone"
+            );
+
+            drop(_hold);
+            drop(m);
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn segmented_failed_dir_sync_rolls_back_published_segment() {
+        let root = temp_root("segmented-failed-dir-sync-rollback");
+        let fp = fingerprint();
+        let mode = ColdStorageMode::Segmented {
+            segment_bytes: 256 * 1024,
+        };
+        let toks = vec![77, 88, 99, 111];
+        let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &toks, &[], 0, 0);
+        let mut blk = block(key);
+        blk.tokens = toks;
+        blk.layers[0].keys.fill(0x5A);
+
+        {
+            let m =
+                ColdCacheManager::open_at_with_mode(root.clone(), 64 * 1024 * 1024, 0, 16, mode)
+                    .unwrap();
+            *m.shared.dir_sync_override.lock().unwrap() = Some(Box::new(|| {
+                Err(std::io::Error::other("injected dir sync failure"))
+            }));
+
+            assert!(m.enqueue(blk).unwrap());
+            assert!(
+                !m.drain(Duration::from_secs(10)),
+                "drain must report failure when segment directory sync fails"
+            );
+            assert!(!m.contains(&key));
+            assert_eq!(m.total_bytes(), 0);
+            assert_eq!(m.stats().write_errors, 1);
+
+            let leftover: Vec<String> = fs::read_dir(&root)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|name| {
+                    segment::parse_segment_file_name(name).is_some()
+                        || segment::parse_segment_temp_pid(name).is_some()
+                })
+                .collect();
+            assert!(
+                leftover.is_empty(),
+                "failed dir-sync must roll back published segment and temp files (leftover: {leftover:?})"
+            );
+        }
+
+        // Reopen fresh: nothing may reappear from the rolled-back write!
+        let m2 = ColdCacheManager::open_at_with_mode(root.clone(), 64 * 1024 * 1024, 0, 16, mode)
+            .unwrap();
+        assert!(m2.load(key, fp).is_none());
+        assert_eq!(m2.total_bytes(), 0);
+
+        drop(m2);
         let _ = fs::remove_dir_all(root);
     }
 }

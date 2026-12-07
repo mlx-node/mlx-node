@@ -1542,6 +1542,9 @@ impl Qwen4ExpModel {
         let leased_assets_init = std::sync::Arc::clone(&leased_assets);
         let (thread, ready) = ModelThread::spawn_with_scheduler(
             move || {
+                // Propagate `MLX_QWEN4_PLAN` (including MLX thread TF32) onto the
+                // dedicated model thread before any weight load or forward ops.
+                let _ = precision::Plan::current();
                 let path = PathBuf::from(model_path);
                 let mut weights = weights::Store::open(&path)?;
                 let mut config = load_plan::checkpoint_config(&weights, &path)?;

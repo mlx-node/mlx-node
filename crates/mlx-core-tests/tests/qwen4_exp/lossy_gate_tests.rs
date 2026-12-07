@@ -418,6 +418,7 @@ fn lossy_gate_math_and_negative_controls() {
     //    BM64, INT8-prefill, TF32, and prefix-state route predicates (pure CPU).
     with_plan(Plan::EXACT, || {
         assert!(!tf32_enabled());
+        assert!(!mlx_core::array::enable_tf32());
         assert!(prefix_state_fp32_enabled());
         assert!(cpp_nax_disabled());
         assert_eq!(cpp_moe_bm64_policy(), 0);
@@ -425,6 +426,7 @@ fn lossy_gate_math_and_negative_controls() {
     });
     with_plan(Plan::DEFAULT_FAST, || {
         assert!(tf32_enabled());
+        assert!(mlx_core::array::enable_tf32());
         assert!(!prefix_state_fp32_enabled());
         assert!(!cpp_nax_disabled());
         assert_eq!(cpp_moe_bm64_policy(), -1);

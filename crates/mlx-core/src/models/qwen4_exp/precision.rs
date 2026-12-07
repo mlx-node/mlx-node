@@ -314,28 +314,36 @@ impl Plan {
     /// Current active [`Plan`]:
     /// 1. Honors any active thread-local [`with_plan`] override (~2 ns TLS read).
     /// 2. Otherwise resolves from the process environment (cached once in a
-    ///    `OnceLock<Plan>` in non-test builds so hot dispatch paths pay zero
-    ///    `getenv` calls after startup, while tests read env dynamically).
+    ///    `OnceLock` in non-test builds so hot dispatch paths pay zero `getenv`
+    ///    calls after startup, while tests read env dynamically).
+    /// 3. When `MLX_QWEN4_PLAN` is explicitly set in the environment, applies
+    ///    its TF32 setting once per calling thread via MLX's `set_thread_tf32`
+    ///    so generic MLX ops (e.g. FP32 matmul / sparse indexer) honor
+    ///    `MLX_QWEN4_PLAN=exact` even without `MLX_ENABLE_TF32=0`.
     #[inline]
     pub fn current() -> Self {
         if let Some(plan) = PLAN_OVERRIDE.with(std::cell::Cell::get) {
             return plan;
         }
         #[cfg(not(any(test, feature = "test-hooks")))]
-        {
-            static CACHED: std::sync::OnceLock<Plan> = std::sync::OnceLock::new();
+        let (plan, explicit) = {
+            static CACHED: std::sync::OnceLock<(Plan, bool)> = std::sync::OnceLock::new();
             *CACHED.get_or_init(|| {
                 let plan = Self::from_env();
-                sync_env_plan_to_cpp(plan);
-                plan
+                let explicit = env_plan_explicitly_set();
+                sync_env_plan_to_cpp(plan, explicit);
+                (plan, explicit)
             })
-        }
+        };
         #[cfg(any(test, feature = "test-hooks"))]
-        {
+        let (plan, explicit) = {
             let plan = Self::from_env();
-            sync_env_plan_to_cpp(plan);
-            plan
-        }
+            let explicit = env_plan_explicitly_set();
+            sync_env_plan_to_cpp(plan, explicit);
+            (plan, explicit)
+        };
+        sync_thread_tf32_from_env_plan(plan, explicit);
+        plan
     }
 }
 
@@ -411,23 +419,48 @@ fn is_non_zero_set(raw: Option<&str>) -> bool {
     })
 }
 
+fn env_plan_explicitly_set() -> bool {
+    std::env::var_os("MLX_QWEN4_PLAN").is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+}
+
 /// Push `MLX_QWEN4_PLAN` (when explicitly configured) into C++'s process-wide
 /// default plan override so Metal C++ primitives honor `MLX_QWEN4_PLAN=exact`
 /// even outside a thread-local [`with_plan`] scope. When `MLX_QWEN4_PLAN` is
 /// unset, C++ stays at `-1` and reads legacy env vars directly.
-fn sync_env_plan_to_cpp(plan: Plan) {
-    let bits = if std::env::var_os("MLX_QWEN4_PLAN")
-        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
-    {
-        plan.bits() as i32
-    } else {
-        -1
-    };
+fn sync_env_plan_to_cpp(plan: Plan, explicit: bool) {
+    let bits = if explicit { plan.bits() as i32 } else { -1 };
     unsafe { mlx_sys::mlx_qwen4_set_default_plan(bits) };
+}
+
+/// Apply `MLX_QWEN4_PLAN`'s TF32 setting to the calling thread's MLX
+/// `thread_tf32` flag so generic MLX ops (e.g. FP32 matmul / SDPA / sparse
+/// indexer) observe `enable_tf32() == plan.allow_tf32()` even when
+/// `MLX_ENABLE_TF32` is unset. When `MLX_QWEN4_PLAN` is unset, leaves MLX's
+/// thread TF32 state untouched (preserving legacy `MLX_ENABLE_TF32` and any
+/// explicit caller `set_thread_tf32(...)`).
+#[inline]
+fn sync_thread_tf32_from_env_plan(plan: Plan, explicit: bool) {
+    if explicit {
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        {
+            if !THREAD_TF32_FROM_ENV_PLAN.with(std::cell::Cell::get) {
+                crate::array::memory::set_thread_tf32(Some(plan.allow_tf32()));
+                THREAD_TF32_FROM_ENV_PLAN.with(|c| c.set(true));
+            }
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            crate::array::memory::set_thread_tf32(Some(plan.allow_tf32()));
+            THREAD_TF32_FROM_ENV_PLAN.with(|c| c.set(true));
+        }
+    } else if THREAD_TF32_FROM_ENV_PLAN.with(|c| c.replace(false)) {
+        crate::array::memory::set_thread_tf32(None);
+    }
 }
 
 thread_local! {
     static PLAN_OVERRIDE: std::cell::Cell<Option<Plan>> = const { std::cell::Cell::new(None) };
+    static THREAD_TF32_FROM_ENV_PLAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Temporarily override [`Plan::current`] on the current thread — propagating
@@ -437,6 +470,7 @@ pub fn with_plan<R>(plan: Plan, f: impl FnOnce() -> R) -> R {
     struct Guard {
         prev_plan: Option<Plan>,
         prev_cpp_bits: i32,
+        prev_tf32: Option<bool>,
     }
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -444,15 +478,17 @@ pub fn with_plan<R>(plan: Plan, f: impl FnOnce() -> R) -> R {
             unsafe {
                 mlx_sys::mlx_qwen4_set_thread_plan(self.prev_cpp_bits);
             }
-            crate::array::memory::set_thread_tf32(self.prev_plan.map(Plan::allow_tf32));
+            crate::array::memory::set_thread_tf32(self.prev_tf32);
         }
     }
     let prev_plan = PLAN_OVERRIDE.with(|c| c.replace(Some(plan)));
     let prev_cpp_bits = unsafe { mlx_sys::mlx_qwen4_set_thread_plan(plan.bits() as i32) };
+    let prev_tf32 = crate::array::memory::thread_tf32_override();
     crate::array::memory::set_thread_tf32(Some(plan.allow_tf32()));
     let _guard = Guard {
         prev_plan,
         prev_cpp_bits,
+        prev_tf32,
     };
     f()
 }
@@ -576,6 +612,10 @@ mod tests {
         with_plan(Plan::EXACT, || {
             assert!(!tf32_enabled(), "Plan::EXACT must disable tf32_enabled");
             assert!(
+                !crate::array::enable_tf32(),
+                "Plan::EXACT must disable MLX env::enable_tf32() on the calling thread"
+            );
+            assert!(
                 !cuda_qwen4_fast_enabled_for(true),
                 "Plan::EXACT must disable cuda_qwen4_fast_enabled"
             );
@@ -614,6 +654,7 @@ mod tests {
         // Plan::DEFAULT_FAST must re-enable the fast routes cleanly.
         with_plan(Plan::DEFAULT_FAST, || {
             assert!(tf32_enabled());
+            assert!(crate::array::enable_tf32());
             assert!(cuda_qwen4_fast_enabled_for(true));
             assert!(!cuda_qwen4_fast_enabled_for(false));
             assert!(metal_nax_active_for(true));
@@ -643,5 +684,86 @@ mod tests {
             assert!(!cpp_nax_disabled());
             assert_eq!(cpp_moe_bm64_policy(), -1);
         });
+    }
+
+    #[test]
+    fn env_plan_exact_disables_mlx_tf32_across_threads_without_mlx_enable_tf32() {
+        // When invoked as the isolated child process, verify the real startup path:
+        // `MLX_QWEN4_PLAN=exact` with `MLX_ENABLE_TF32` unset must flip MLX's actual
+        // `mlx::core::env::enable_tf32()` to `false` on both the main thread and a
+        // freshly spawned worker thread (simulating Qwen4's dedicated ModelThread),
+        // and `with_plan(Plan::DEFAULT_FAST, ...)` must restore `false` on exit.
+        if std::env::var_os("MLX_QWEN4_PRECISION_CHILD_CHECK").is_some() {
+            assert_eq!(Plan::current(), Plan::EXACT);
+            assert!(
+                !crate::array::enable_tf32(),
+                "MLX_QWEN4_PLAN=exact must disable mlx::core::env::enable_tf32() on main thread"
+            );
+            assert!(cpp_nax_disabled());
+            assert_eq!(cpp_moe_bm64_policy(), 0);
+            assert!(cpp_int8_prefill_disabled());
+
+            // Verify a separate worker thread (like ModelThread) also observes TF32=false
+            // on its first Plan::current() read, and preserves it across nested with_plan.
+            std::thread::spawn(|| {
+                assert_eq!(Plan::current(), Plan::EXACT);
+                assert!(
+                    !crate::array::enable_tf32(),
+                    "MLX_QWEN4_PLAN=exact must disable mlx::core::env::enable_tf32() on worker thread"
+                );
+                with_plan(Plan::DEFAULT_FAST, || {
+                    assert!(crate::array::enable_tf32());
+                    assert!(!cpp_nax_disabled());
+                });
+                // Restored to Plan::EXACT's TF32=false after leaving with_plan!
+                assert!(
+                    !crate::array::enable_tf32(),
+                    "leaving with_plan must restore MLX_QWEN4_PLAN=exact's TF32=false"
+                );
+                assert!(cpp_nax_disabled());
+            })
+            .join()
+            .expect("worker thread panicked");
+            return;
+        }
+
+        // Parent test: verify legacy behavior first on an isolated thread (when
+        // MLX_QWEN4_PLAN is unset and caller explicitly sets thread TF32, with_plan
+        // restores the caller's previous thread TF32 mode).
+        std::thread::spawn(|| {
+            crate::array::set_thread_tf32(Some(false));
+            assert!(!crate::array::enable_tf32());
+            with_plan(Plan::DEFAULT_FAST, || {
+                assert!(crate::array::enable_tf32());
+            });
+            assert!(
+                !crate::array::enable_tf32(),
+                "with_plan must restore prior explicit thread_tf32(Some(false))"
+            );
+            crate::array::set_thread_tf32(None);
+        })
+        .join()
+        .expect("restore check thread panicked");
+
+        // Spawn a clean child running only this test with `MLX_QWEN4_PLAN=exact`
+        // and `MLX_ENABLE_TF32` explicitly removed. Pure CPU, zero GPU calls.
+        let exe = std::env::current_exe().expect("current_exe");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "models::qwen4_exp::precision::tests::env_plan_exact_disables_mlx_tf32_across_threads_without_mlx_enable_tf32",
+                "--nocapture",
+            ])
+            .env("MLX_QWEN4_PRECISION_CHILD_CHECK", "1")
+            .env("MLX_QWEN4_PLAN", "exact")
+            .env_remove("MLX_ENABLE_TF32")
+            .output()
+            .expect("spawn child test");
+        assert!(
+            output.status.success(),
+            "child test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

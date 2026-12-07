@@ -48,11 +48,12 @@ pub fn page_size() -> usize {
 // Re-exports from memory submodule (used across the crate)
 pub use memory::{
     PAGED_DECODE_CACHE_CLEAR_INTERVAL_DEFAULT, PAGED_PREFILL_CHUNK_SIZE_DEFAULT,
-    PAGED_PREFILL_EVAL_INTERVAL_DEFAULT, clear_cache, compile_clear_cache, get_active_memory,
-    get_cache_memory, get_peak_memory, heavy_cleanup, maybe_clear_cache_for_paged_step,
-    maybe_eval_clear_for_paged_prefill_layer, paged_decode_cache_clear_interval,
-    paged_prefill_chunk_size, paged_prefill_eval_interval, reset_peak_memory, set_cache_limit,
-    set_memory_limit, set_thread_tf32, synchronize, synchronize_and_clear_cache,
+    PAGED_PREFILL_EVAL_INTERVAL_DEFAULT, clear_cache, compile_clear_cache, enable_tf32,
+    get_active_memory, get_cache_memory, get_peak_memory, heavy_cleanup,
+    maybe_clear_cache_for_paged_step, maybe_eval_clear_for_paged_prefill_layer,
+    paged_decode_cache_clear_interval, paged_prefill_chunk_size, paged_prefill_eval_interval,
+    reset_peak_memory, set_cache_limit, set_memory_limit, set_thread_tf32, synchronize,
+    synchronize_and_clear_cache, thread_tf32_override,
 };
 
 #[cfg(any(test, feature = "test-hooks"))]

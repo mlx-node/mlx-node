@@ -222,6 +222,14 @@ impl SegmentTable {
         }
     }
 
+    /// Returns `true` if any surviving `.coldseg` segment still carries an
+    /// on-disk data record for `key` (including superseded older copies).
+    pub(super) fn has_any_data_seg(&self, key: &ColdCacheKey) -> bool {
+        self.data_segs_by_key
+            .get(key)
+            .is_some_and(|segs| segs.iter().any(|id| self.segments.contains_key(id)))
+    }
+
     /// Return all surviving segment IDs (excluding `tomb_seg_id`) that hold an
     /// on-disk data record for `key`.
     pub(super) fn tombstone_deps_for_key(&self, key: &ColdCacheKey, tomb_seg_id: u64) -> Vec<u64> {
@@ -254,22 +262,30 @@ impl SegmentTable {
         });
     }
 
-    /// Reap all non-busy, unlocked segments with zero live keys and zero
-    /// surviving `tombstone_deps` (cascading until fixed point). Returns
-    /// `(file_name, write_cursor)` pairs removed from `self.segments`.
+    /// Reap all non-busy, unlocked, unchanged dead segments (0 live keys, 0
+    /// surviving `tombstone_deps`), cascading until fixed point.
     ///
-    /// Checks `try_lock_segment_exclusive` before removing so a second manager
-    /// can never reap a segment actively owned by another writer.
-    pub(super) fn take_all_dead_reclaimable(&mut self) -> Vec<(String, u64)> {
-        let mut reclaimed = Vec::new();
-        let mut locked_elsewhere = HashSet::new();
+    /// `try_unlink` MUST acquire the exclusive lock, revalidate canonical
+    /// identity & exact on-disk length (`file_len == write_cursor`), and confirm
+    /// the on-disk unlink succeeded BEFORE returning `true`. A segment is removed
+    /// from `self.segments` and cleared from dependent `tombstone_deps` ONLY
+    /// after `try_unlink` returns `true` — so a failed unlink on an older
+    /// segment can never cascade-unlink a newer covering tombstone segment.
+    ///
+    /// Returns the total reclaimed disk bytes (`sum(write_cursor)`).
+    pub(super) fn reap_dead_segments(
+        &mut self,
+        mut try_unlink: impl FnMut(&mut SegmentMeta) -> bool,
+    ) -> u64 {
+        let mut reclaimed_bytes = 0u64;
+        let mut unreapable = HashSet::new();
         loop {
             let next_dead = self
                 .segments
                 .values()
                 .find(|seg| {
                     seg.live_keys.is_empty()
-                        && !locked_elsewhere.contains(&seg.id)
+                        && !unreapable.contains(&seg.id)
                         && !self.is_busy_active(seg.id)
                         && !seg.has_live_tombstone_deps(&self.segments)
                 })
@@ -277,38 +293,35 @@ impl SegmentTable {
             let Some(dead_id) = next_dead else {
                 break;
             };
-            let lock_ok = self
-                .segments
-                .get_mut(&dead_id)
-                .is_some_and(SegmentMeta::try_acquire_exclusive_lock);
-            if !lock_ok {
-                locked_elsewhere.insert(dead_id);
+            let unlinked = self.segments.get_mut(&dead_id).is_some_and(&mut try_unlink);
+            if !unlinked {
+                unreapable.insert(dead_id);
                 continue;
             }
-            if let Some(mut seg) = self.segments.remove(&dead_id) {
-                seg.seal();
+            if let Some(seg) = self.segments.remove(&dead_id) {
                 if self.active_seg_id == Some(dead_id) {
                     self.active_seg_id = None;
                 }
                 self.on_segment_removed(dead_id);
-                reclaimed.push((seg.file_name, seg.write_cursor));
+                reclaimed_bytes = reclaimed_bytes.saturating_add(seg.write_cursor);
             }
         }
-        reclaimed
+        reclaimed_bytes
     }
 
-    /// Removes `key` from `seg_id`'s live set and cascades cleanup of any
-    /// segments that are now dead (zero live keys, zero live tombstone deps,
-    /// and not busy). Returns all reclaimed `(file_name, write_cursor)` pairs.
+    /// Removes `key` from `seg_id`'s live set and reaps any segments that are
+    /// now dead (confirming each on-disk unlink via `try_unlink` before
+    /// cascading). Returns total reclaimed disk bytes.
     pub(super) fn remove_live_key_and_reap_dead(
         &mut self,
         seg_id: u64,
         key: &ColdCacheKey,
-    ) -> Vec<(String, u64)> {
+        try_unlink: impl FnMut(&mut SegmentMeta) -> bool,
+    ) -> u64 {
         if let Some(seg) = self.segments.get_mut(&seg_id) {
             seg.live_keys.remove(key);
         }
-        self.take_all_dead_reclaimable()
+        self.reap_dead_segments(try_unlink)
     }
 }
 
@@ -613,4 +626,51 @@ pub(super) fn scan_segment_for_recovery(
 
     let out = records.into_iter().map(|(rec, _)| rec).collect();
     Some((created_ns, offset, out))
+}
+
+/// Returns `true` ONLY when `[write_cursor..file_len)` contains no committed
+/// valid record (either `file_len == write_cursor`, or any bytes beyond
+/// `write_cursor` are an incomplete/corrupt torn tail).
+///
+/// Fails closed (`false`) on unexpected file shrinkage, allocation failure, or
+/// read error so a stale manager never unlinks a segment that another manager
+/// appended committed blocks or tombstones to.
+pub(super) fn tail_has_no_committed_record(file: &File, write_cursor: u64, file_len: u64) -> bool {
+    if file_len == write_cursor {
+        return true;
+    }
+    if file_len < write_cursor {
+        return false;
+    }
+    if file_len.saturating_sub(write_cursor) < IO_ALIGN as u64 {
+        return true;
+    }
+    let Ok(mut page) = AlignedIoBuf::new(IO_ALIGN) else {
+        return false;
+    };
+    if pread_exact(file, write_cursor, page.as_mut_slice()).is_err() {
+        return false;
+    }
+    let Some(hdr) = parse_record_header(page.as_slice()) else {
+        return true;
+    };
+    let Some(record_end) = write_cursor.checked_add(hdr.slot_bytes) else {
+        return true;
+    };
+    if record_end > file_len {
+        return true;
+    }
+    if hdr.slot_bytes == IO_ALIGN as u64 {
+        return verify_record_payload(&hdr, page.as_slice()).is_none();
+    }
+    let Ok(slot_usize) = usize::try_from(hdr.slot_bytes) else {
+        return false;
+    };
+    let Ok(mut full) = AlignedIoBuf::new(slot_usize) else {
+        return false;
+    };
+    if pread_exact(file, write_cursor, &mut full.as_mut_slice()[..slot_usize]).is_err() {
+        return false;
+    }
+    verify_record_payload(&hdr, &full.as_slice()[..slot_usize]).is_none()
 }
