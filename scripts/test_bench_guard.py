@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import signal
@@ -82,10 +83,11 @@ class GpuLeaseTests(unittest.TestCase):
                 # Generous timeout must wait until holder exits and then acquire cleanly.
                 with bench_guard.GpuLease(lock_path=lock_path, timeout_sec=3.0, poll_sec=0.02) as lease:
                     self.assertGreater(lease.wait_sec, 0.05)
-                    # Lock file still exists after acquisition with valid JSON metadata.
-                    with open(lock_path, "r", encoding="utf-8") as fh:
+                    # Atomic sibling state file holds valid bounded JSON metadata.
+                    with open(lease.state_path, "r", encoding="utf-8") as fh:
                         meta = json.load(fh)
                     self.assertEqual(meta["pid"], os.getpid())
+                    self.assertEqual(meta["status"], "active")
                 # Lock file inode is preserved after release.
                 self.assertTrue(os.path.exists(lock_path))
             finally:
@@ -314,12 +316,13 @@ class WatchdogAndDarwinProbeTests(unittest.TestCase):
             self.assertEqual(summary.returncode, bench_guard.EXIT_RESOURCE_ABORT)
             self.assertNotEqual(summary.returncode, 0)
 
-            # Lock metadata must record the dirty surviving group, and a subsequent
+            # Atomic state file must record the dirty surviving group, and a subsequent
             # GpuLease.acquire must refuse to hand out the GPU while that group lives.
-            with open(lock_path, "r", encoding="utf-8") as fh:
+            state_path = f"{lock_path}.state"
+            with open(state_path, "r", encoding="utf-8") as fh:
                 meta = json.load(fh)
             self.assertEqual(meta["status"], "cleanup_failed")
-            self.assertEqual(meta["surviving_pgid"], stuck_pgid)
+            self.assertEqual(meta["pgid"], stuck_pgid)
 
             with mock.patch.object(bench_guard.os, "killpg", side_effect=_fake_killpg):
                 with self.assertRaises(bench_guard.LeaseTimeoutError):
@@ -329,10 +332,155 @@ class WatchdogAndDarwinProbeTests(unittest.TestCase):
                 # Once the stuck worker finally exits, future acquisitions recover cleanly
                 # with no permanent wedge.
                 group_still_alive = False
-                with bench_guard.GpuLease(lock_path=lock_path, timeout_sec=0.5, poll_sec=0.01):
-                    with open(lock_path, "r", encoding="utf-8") as fh:
+                with bench_guard.GpuLease(lock_path=lock_path, timeout_sec=0.5, poll_sec=0.01) as lease:
+                    with open(lease.state_path, "r", encoding="utf-8") as fh:
                         recovered = json.load(fh)
                     self.assertEqual(recovered["status"], "active")
+
+    def test_dirty_lease_survives_enospc_during_mark_dirty(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = os.path.join(td, "gpu.lock")
+            state_path = f"{lock_path}.state"
+            stuck_pgid = 73737
+            group_still_alive = True
+
+            class _FakeLauncher:
+                pid = stuck_pgid
+
+                def poll(self) -> int:
+                    return 0
+
+            def _fake_killpg(pgid: int, sig: int) -> None:
+                self.assertEqual(pgid, stuck_pgid)
+                if sig == 0 and not group_still_alive:
+                    raise ProcessLookupError()
+
+            real_write = bench_guard.os.write
+            enospc_active = False
+
+            def _enospc_on_dirty(fd: int, data: object) -> int:
+                if enospc_active:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return real_write(fd, data)  # type: ignore[arg-type]
+
+            real_mark_dirty = bench_guard.GpuLease.mark_dirty
+
+            def _mark_dirty_with_enospc(self_lease: bench_guard.GpuLease, pgid: int) -> bool:
+                nonlocal enospc_active
+                enospc_active = True
+                try:
+                    return real_mark_dirty(self_lease, pgid)
+                finally:
+                    enospc_active = False
+
+            with (
+                mock.patch.object(bench_guard.subprocess, "Popen", return_value=_FakeLauncher()),
+                mock.patch.object(bench_guard.os, "killpg", side_effect=_fake_killpg),
+                mock.patch.object(bench_guard.os, "write", side_effect=_enospc_on_dirty),
+                mock.patch.object(
+                    bench_guard.GpuLease, "mark_dirty", autospec=True, side_effect=_mark_dirty_with_enospc
+                ),
+            ):
+                summary = bench_guard.run_guarded(
+                    ["fake-benchmark"],
+                    lock_path=lock_path,
+                    lock_timeout_sec=1.0,
+                    kill_grace_sec=0.05,
+                    post_kill_wait_sec=0.1,
+                    poll_sec=0.01,
+                )
+
+            self.assertTrue(summary.aborted)
+            self.assertEqual(summary.abort_reason, "cleanup_failed_group_still_alive")
+            # No leftover temp files after failed atomic write.
+            leftovers = [name for name in os.listdir(td) if ".tmp." in name]
+            self.assertEqual(leftovers, [])
+            # Even though `mark_dirty` hit ENOSPC inside os.write, the earlier atomic
+            # `running` state file with `stuck_pgid` MUST remain intact on disk.
+            with open(state_path, "r", encoding="utf-8") as fh:
+                preserved = json.load(fh)
+            self.assertEqual(preserved["status"], "running")
+            self.assertEqual(preserved["pgid"], stuck_pgid)
+
+            with mock.patch.object(bench_guard.os, "killpg", side_effect=_fake_killpg):
+                with self.assertRaises(bench_guard.LeaseTimeoutError):
+                    with bench_guard.GpuLease(lock_path=lock_path, timeout_sec=0.06, poll_sec=0.01):
+                        pass
+
+    def test_corrupted_state_file_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = os.path.join(td, "gpu.lock")
+            state_path = f"{lock_path}.state"
+
+            # Empty/truncated state file must fail closed.
+            with open(state_path, "w", encoding="utf-8") as fh:
+                fh.write("")
+            with self.assertRaises(bench_guard.LeaseStateError):
+                with bench_guard.GpuLease(lock_path=lock_path, timeout_sec=0.1):
+                    pass
+
+            # Unparseable JSON must fail closed.
+            with open(state_path, "w", encoding="utf-8") as fh:
+                fh.write("{corrupted json")
+            with self.assertRaises(bench_guard.LeaseStateError):
+                with bench_guard.GpuLease(lock_path=lock_path, timeout_sec=0.1):
+                    pass
+
+            # Invalid schema (missing pgid) must fail closed.
+            with open(state_path, "w", encoding="utf-8") as fh:
+                json.dump({"status": "cleanup_failed"}, fh)
+            with self.assertRaises(bench_guard.LeaseStateError):
+                with bench_guard.GpuLease(lock_path=lock_path, timeout_sec=0.1):
+                    pass
+
+            # Oversized state file (> _MAX_STATE_BYTES) must fail closed.
+            with open(state_path, "w", encoding="utf-8") as fh:
+                fh.write(" " * (bench_guard._MAX_STATE_BYTES + 128))
+            with self.assertRaises(bench_guard.LeaseStateError):
+                with bench_guard.GpuLease(lock_path=lock_path, timeout_sec=0.1):
+                    pass
+
+    def test_oversized_command_stays_bounded_and_enforces_stuck_pgid(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = os.path.join(td, "gpu.lock")
+            state_path = f"{lock_path}.state"
+            stuck_pgid = 84848
+            huge_cmd = ["python3", "bench.py", "--payload", "A" * (2 * 1024 * 1024)]
+
+            class _FakeLauncher:
+                pid = stuck_pgid
+
+                def poll(self) -> int:
+                    return 0
+
+            def _fake_killpg(pgid: int, sig: int) -> None:
+                self.assertEqual(pgid, stuck_pgid)
+
+            with (
+                mock.patch.object(bench_guard.subprocess, "Popen", return_value=_FakeLauncher()),
+                mock.patch.object(bench_guard.os, "killpg", side_effect=_fake_killpg),
+            ):
+                summary = bench_guard.run_guarded(
+                    huge_cmd,
+                    lock_path=lock_path,
+                    lock_timeout_sec=1.0,
+                    kill_grace_sec=0.05,
+                    post_kill_wait_sec=0.1,
+                    poll_sec=0.01,
+                )
+
+            self.assertTrue(summary.aborted)
+            state_size = os.path.getsize(state_path)
+            self.assertLess(state_size, 1024, f"state file too large: {state_size} bytes")
+            with open(state_path, "r", encoding="utf-8") as fh:
+                meta = json.load(fh)
+            self.assertEqual(meta["status"], "cleanup_failed")
+            self.assertEqual(meta["pgid"], stuck_pgid)
+
+            with mock.patch.object(bench_guard.os, "killpg", side_effect=_fake_killpg):
+                with self.assertRaises(bench_guard.LeaseTimeoutError):
+                    with bench_guard.GpuLease(lock_path=lock_path, timeout_sec=0.06, poll_sec=0.01):
+                        pass
 
     def test_gpu_lease_reads_large_dirty_metadata_past_4k(self) -> None:
         with tempfile.TemporaryDirectory() as td:

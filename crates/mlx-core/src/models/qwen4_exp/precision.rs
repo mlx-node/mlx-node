@@ -603,7 +603,9 @@ mod tests {
     #[test]
     fn with_plan_governs_nax_bm64_tf32_int8_and_cuda_fast_routes_pure_cpu() {
         use super::super::decoder::prefix_state_fp32_enabled;
-        use super::super::weights::linear::{CudaQ8PrefillMode, cuda_q8_prefill_mode};
+        use super::super::weights::linear::{
+            CudaQ8PrefillMode, cuda_q8_prefill_mode, should_bypass_sym_q8_nax_fallback,
+        };
         use super::super::weights::residency::{metal_nax_active, metal_nax_active_for};
         use super::super::{cuda_qwen4_fast_enabled_for, tf32_enabled};
 
@@ -649,6 +651,22 @@ mod tests {
                 cpp_int8_prefill_disabled(),
                 "Plan::EXACT must disable INT8 prefill act in C++ Metal primitives"
             );
+            assert!(
+                should_bypass_sym_q8_nax_fallback("affine", 8, 32, true, true),
+                "Plan::EXACT must bypass symmetric Q8_0 Metal NAX fallback (q8_symmetric_128)"
+            );
+            assert!(
+                should_bypass_sym_q8_nax_fallback("affine", 8, 32, false, false),
+                "Plan::EXACT must bypass symmetric Q8_0 Metal NAX fallback (biases == None)"
+            );
+            assert!(
+                !should_bypass_sym_q8_nax_fallback("affine", 8, 32, false, true),
+                "General affine Q8_0 with explicit biases does not trigger symmetric NAX bypass"
+            );
+            assert!(
+                !should_bypass_sym_q8_nax_fallback("q4k", 4, 32, true, true),
+                "Non-affine modes do not trigger symmetric Q8_0 NAX bypass"
+            );
         });
 
         // Plan::DEFAULT_FAST must re-enable the fast routes cleanly.
@@ -663,6 +681,12 @@ mod tests {
             assert!(!cpp_nax_disabled());
             assert_eq!(cpp_moe_bm64_policy(), -1);
             assert!(!cpp_int8_prefill_disabled());
+            assert!(!should_bypass_sym_q8_nax_fallback(
+                "affine", 8, 32, true, true
+            ));
+            assert!(!should_bypass_sym_q8_nax_fallback(
+                "affine", 8, 32, false, false
+            ));
         });
 
         // Selective bit clearing: disable ONLY MOE_BM64 while keeping NAX_ACCUM on.

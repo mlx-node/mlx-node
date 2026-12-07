@@ -323,6 +323,94 @@ impl SegmentTable {
         }
         self.reap_dead_segments(try_unlink)
     }
+
+    /// Finds all sink strongly-connected components of size `>= 2` in the
+    /// surviving `tombstone_deps` graph (iterative Kosaraju's algorithm).
+    ///
+    /// A sink cycle `C` (`|C| >= 2`) has no outgoing `tombstone_deps` edge to
+    /// any surviving segment outside `C`. Such cycles can only arise when two
+    /// concurrent managers append interleaved data + tombstones to overlapping
+    /// active segments; acyclic reaping/eviction cannot make progress on `C`
+    /// one segment at a time without crash-safely publishing a covering
+    /// tombstone segment first.
+    pub(super) fn find_sink_tombstone_cycles(&self) -> Vec<Vec<u64>> {
+        if self.segments.len() < 2 {
+            return Vec::new();
+        }
+        let nodes: Vec<u64> = self.segments.keys().copied().collect();
+        let mut adj: HashMap<u64, Vec<u64>> = HashMap::with_capacity(nodes.len());
+        let mut rev_adj: HashMap<u64, Vec<u64>> = HashMap::with_capacity(nodes.len());
+        for (&id, seg) in &self.segments {
+            let mut deps: Vec<u64> = seg
+                .tombstone_deps
+                .iter()
+                .copied()
+                .filter(|&dep| dep != id && self.segments.contains_key(&dep))
+                .collect();
+            deps.sort_unstable();
+            for &dep in &deps {
+                rev_adj.entry(dep).or_default().push(id);
+            }
+            adj.insert(id, deps);
+        }
+
+        // Pass 1: iterative DFS on `adj` to record finishing order.
+        let mut visited: HashSet<u64> = HashSet::with_capacity(nodes.len());
+        let mut order: Vec<u64> = Vec::with_capacity(nodes.len());
+        for &start in &nodes {
+            if !visited.insert(start) {
+                continue;
+            }
+            let mut stack: Vec<(u64, usize)> = vec![(start, 0)];
+            while let Some((u, idx)) = stack.last_mut() {
+                let u_val = *u;
+                let next_v = adj.get(&u_val).and_then(|ns| ns.get(*idx).copied());
+                if let Some(v) = next_v {
+                    *idx += 1;
+                    if visited.insert(v) {
+                        stack.push((v, 0));
+                    }
+                } else {
+                    order.push(u_val);
+                    stack.pop();
+                }
+            }
+        }
+
+        // Pass 2: iterative DFS on `rev_adj` in reverse finishing order to
+        // extract SCCs, keeping only sink SCCs of size >= 2.
+        let mut assigned: HashSet<u64> = HashSet::with_capacity(nodes.len());
+        let mut sink_cycles: Vec<Vec<u64>> = Vec::new();
+        for start in order.into_iter().rev() {
+            if !assigned.insert(start) {
+                continue;
+            }
+            let mut comp: Vec<u64> = Vec::new();
+            let mut stack: Vec<u64> = vec![start];
+            while let Some(u) = stack.pop() {
+                comp.push(u);
+                if let Some(rev_ns) = rev_adj.get(&u) {
+                    for &prev in rev_ns {
+                        if assigned.insert(prev) {
+                            stack.push(prev);
+                        }
+                    }
+                }
+            }
+            if comp.len() >= 2 {
+                let comp_set: HashSet<u64> = comp.iter().copied().collect();
+                let is_sink = comp.iter().all(|u| {
+                    adj.get(u)
+                        .is_none_or(|ns| ns.iter().all(|dep| comp_set.contains(dep)))
+                });
+                if is_sink {
+                    comp.sort_unstable();
+                    sink_cycles.push(comp);
+                }
+            }
+        }
+        sink_cycles
+    }
 }
 
 pub(super) fn segment_file_name(seg_id: u64) -> String {

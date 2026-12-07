@@ -255,11 +255,188 @@ class LeaseTimeoutError(TimeoutError):
     """Raised when the cross-worktree GPU lease cannot be acquired in time."""
 
 
+class LeaseStateError(RuntimeError):
+    """Raised when the GPU lease state file is unreadable, corrupted, or unwriteable."""
+
+
+_MAX_STATE_BYTES = 4096
+_CMD_PREVIEW_MAX = 200
+_CWD_PREVIEW_MAX = 200
+_HOST_PREVIEW_MAX = 64
+_VALID_STATE_STATUSES = frozenset({"active", "running", "cleanup_failed", "clean"})
+
+
+def _preview_command(
+    command: Sequence[str] | None,
+    metadata: dict[str, Any] | None = None,
+) -> str:
+    """Return a strictly bounded single-line preview of the benchmark command."""
+    seq: Sequence[Any] | None = command
+    if seq is None and metadata:
+        for key in ("command", "cmd"):
+            val = metadata.get(key)
+            if isinstance(val, (list, tuple)):
+                seq = val
+                break
+            if isinstance(val, str):
+                return val[:_CMD_PREVIEW_MAX]
+    if not seq:
+        return ""
+    parts: list[str] = []
+    remaining = _CMD_PREVIEW_MAX
+    for arg in seq:
+        s = str(arg)
+        if parts:
+            if remaining <= 1:
+                break
+            parts.append(" ")
+            remaining -= 1
+        if len(s) >= remaining:
+            parts.append(s[:remaining])
+            break
+        parts.append(s)
+        remaining -= len(s)
+    return "".join(parts)
+
+
+def _build_state_payload(
+    *,
+    status: str,
+    pgid: int,
+    cmd_preview: str,
+) -> dict[str, Any]:
+    cwd = os.getcwd()
+    if len(cwd) > _CWD_PREVIEW_MAX:
+        cwd = "..." + cwd[-(_CWD_PREVIEW_MAX - 3) :]
+    host = socket.gethostname()[:_HOST_PREVIEW_MAX]
+    return {
+        "cmd_preview": cmd_preview[:_CMD_PREVIEW_MAX],
+        "cwd": cwd,
+        "host": host,
+        "pgid": int(pgid),
+        "pid": os.getpid(),
+        "status": status,
+        "ts": round(time.time(), 3),
+    }
+
+
+def _write_state_atomic(state_path: str, payload: dict[str, Any]) -> bool:
+    """Atomically write bounded JSON state via temp file + fsync + os.replace.
+
+    On any error (including ENOSPC), unlinks the temp file and returns False
+    without modifying any existing `state_path`.
+    """
+    raw = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+    if len(raw) > _MAX_STATE_BYTES:
+        return False
+    parent = os.path.dirname(os.path.abspath(state_path))
+    if parent:
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except OSError:
+            return False
+    tmp_path = f"{state_path}.tmp.{os.getpid()}.{time.monotonic_ns()}"
+    fd: int | None = None
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        view = memoryview(raw)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError(errno.EIO, "short write to lease state temp file")
+            written += n
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(tmp_path, state_path)
+        return True
+    except OSError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        return False
+
+
+def _read_state_strict(state_path: str) -> dict[str, Any] | None:
+    """Read and validate `<lock_path>.state` with fail-closed semantics.
+
+    Returns None ONLY when `state_path` does not exist yet. Empty, oversized,
+    unreadable, corrupted, or schema-invalid state files raise `LeaseStateError`.
+    """
+    try:
+        fd = os.open(state_path, os.O_RDONLY)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise LeaseStateError(f"failed to open lease state {state_path!r}: {exc}") from exc
+
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        while total <= _MAX_STATE_BYTES:
+            chunk = os.read(fd, min(4096, _MAX_STATE_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    except OSError as exc:
+        raise LeaseStateError(f"failed to read lease state {state_path!r}: {exc}") from exc
+    finally:
+        os.close(fd)
+
+    if total > _MAX_STATE_BYTES:
+        raise LeaseStateError(
+            f"lease state file {state_path!r} exceeds maximum size ({_MAX_STATE_BYTES} bytes)"
+        )
+    raw = b"".join(chunks)
+    try:
+        text = raw.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise LeaseStateError(
+            f"lease state file {state_path!r} is not valid UTF-8: {exc}"
+        ) from exc
+    if not text:
+        raise LeaseStateError(f"lease state file {state_path!r} is empty")
+    try:
+        parsed = json.loads(text)
+    except ValueError as exc:
+        raise LeaseStateError(
+            f"lease state file {state_path!r} contains invalid JSON: {exc}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise LeaseStateError(f"lease state file {state_path!r} must contain a JSON object")
+
+    status = parsed.get("status")
+    if not isinstance(status, str) or status not in _VALID_STATE_STATUSES:
+        raise LeaseStateError(
+            f"lease state file {state_path!r} has invalid status {status!r}"
+        )
+    pgid = parsed.get("pgid")
+    if isinstance(pgid, bool) or not isinstance(pgid, int) or pgid < 0:
+        raise LeaseStateError(
+            f"lease state file {state_path!r} has invalid pgid {pgid!r}"
+        )
+    if status in ("running", "cleanup_failed") and pgid <= 0:
+        raise LeaseStateError(
+            f"lease state file {state_path!r} has status={status!r} with non-positive pgid={pgid!r}"
+        )
+    return parsed
+
+
 class GpuLease:
     """Cross-worktree exclusive advisory file lock via POSIX `flock`.
 
-    The lock file is deliberately never unlinked on release so concurrent
-    processes always lock the same inode.
+    The lock file (`lock_path`) is deliberately never unlinked or truncated so
+    concurrent processes always lock the same inode. Mutable lease state is
+    persisted in an atomic sibling file (`<lock_path>.state`) protected by the
+    lock and validated fail-closed on acquisition.
     """
 
     def __init__(
@@ -267,13 +444,17 @@ class GpuLease:
         lock_path: str = DEFAULT_LOCK_PATH,
         timeout_sec: float | None = 600.0,
         poll_sec: float = 0.05,
+        command: Sequence[str] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
         self.lock_path = lock_path
+        self.state_path = f"{lock_path}.state"
         self.timeout_sec = timeout_sec
         self.poll_sec = max(0.005, poll_sec)
-        self.metadata = metadata or {}
+        self._cmd_preview = _preview_command(command, metadata)
         self._fd: int | None = None
+        self._dirty: bool = False
+        self._running_pgid: int | None = None
         self.wait_sec: float = 0.0
 
     def acquire(self) -> float:
@@ -293,7 +474,7 @@ class GpuLease:
                         raise
                     now = time.monotonic()
                     if deadline is not None and now >= deadline:
-                        holder = self._read_holder(fd)
+                        holder = self._describe_holder()
                         raise LeaseTimeoutError(
                             f"timed out after {now - start:.2f}s waiting for GPU lease "
                             f"{self.lock_path!r} (holder: {holder})"
@@ -303,123 +484,117 @@ class GpuLease:
                         sleep_for = min(sleep_for, max(0.0, deadline - now))
                     if sleep_for > 0:
                         time.sleep(sleep_for)
-            # If the previous run failed cleanup and recorded a still-live
+
+            # Fail closed if the sibling state file is corrupt, empty, oversized,
+            # or schema-invalid; if a previous run left a running or uncleaned
             # process group, refuse to hand out the GPU lease until that group
-            # is actually dead (or we hit timeout_sec).
-            prev_meta = self._read_holder_json(fd)
-            if (
-                prev_meta is not None
-                and prev_meta.get("status") == "cleanup_failed"
-                and isinstance(prev_meta.get("surviving_pgid"), int)
-            ):
-                dirty_pgid = prev_meta["surviving_pgid"]
+            # exits (or we hit timeout_sec).
+            prev_state = _read_state_strict(self.state_path)
+            if prev_state is not None and prev_state["status"] in ("running", "cleanup_failed"):
+                dirty_pgid = prev_state["pgid"]
                 if dirty_pgid > 0 and dirty_pgid != os.getpgrp():
                     while _pgid_alive(dirty_pgid):
                         now = time.monotonic()
                         if deadline is not None and now >= deadline:
                             raise LeaseTimeoutError(
                                 f"timed out after {now - start:.2f}s waiting for stuck GPU "
-                                f"process group {dirty_pgid} recorded in {self.lock_path!r}"
+                                f"process group {dirty_pgid} (status={prev_state['status']!r}) "
+                                f"recorded in {self.state_path!r}"
                             )
                         sleep_for = self.poll_sec
                         if deadline is not None:
                             sleep_for = min(sleep_for, max(0.0, deadline - now))
                         if sleep_for > 0:
                             time.sleep(sleep_for)
+
+            active_payload = _build_state_payload(
+                status="active",
+                pgid=0,
+                cmd_preview=self._cmd_preview,
+            )
+            if not _write_state_atomic(self.state_path, active_payload):
+                raise LeaseStateError(
+                    f"failed to persist active GPU lease state to {self.state_path!r}"
+                )
+
             self.wait_sec = time.monotonic() - start
             self._fd = fd
-            self._write_holder(fd)
+            self._dirty = False
+            self._running_pgid = None
             return self.wait_sec
         except BaseException:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
             os.close(fd)
             raise
+
+    def record_running_pgid(self, pgid: int) -> bool:
+        """Atomically record the launched child process group while holding the lease."""
+        if self._fd is None or pgid <= 0:
+            return False
+        payload = _build_state_payload(
+            status="running",
+            pgid=pgid,
+            cmd_preview=self._cmd_preview,
+        )
+        ok = _write_state_atomic(self.state_path, payload)
+        if ok:
+            self._running_pgid = pgid
+        return ok
+
+    def mark_clean(self) -> bool:
+        """Atomically mark the lease clean after confirming no child group survives."""
+        if self._fd is None:
+            return False
+        payload = _build_state_payload(
+            status="clean",
+            pgid=0,
+            cmd_preview=self._cmd_preview,
+        )
+        ok = _write_state_atomic(self.state_path, payload)
+        if ok:
+            self._dirty = False
+            self._running_pgid = None
+        return ok
+
+    def mark_dirty(self, surviving_pgid: int) -> bool:
+        """Atomically record a failed group cleanup before release so subsequent
+        callers wait/fail while `surviving_pgid` remains alive.
+
+        Even if the atomic write fails (e.g. ENOSPC), marks this lease handle
+        dirty so `release()` will not overwrite the prior `running` state with
+        `clean`.
+        """
+        self._dirty = True
+        if self._fd is None or surviving_pgid <= 0:
+            return False
+        payload = _build_state_payload(
+            status="cleanup_failed",
+            pgid=surviving_pgid,
+            cmd_preview=self._cmd_preview,
+        )
+        return _write_state_atomic(self.state_path, payload)
 
     def release(self) -> None:
         fd = self._fd
         if fd is None:
             return
+        if not self._dirty and self._running_pgid is None:
+            self.mark_clean()
         self._fd = None
+        self._dirty = False
+        self._running_pgid = None
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
 
-    @staticmethod
-    def _write_all(fd: int, raw: bytes) -> None:
-        os.ftruncate(fd, 0)
-        os.lseek(fd, 0, os.SEEK_SET)
-        view = memoryview(raw)
-        written = 0
-        while written < len(view):
-            n = os.write(fd, view[written:])
-            if n <= 0:
-                break
-            written += n
-
-    def mark_dirty(self, surviving_pgid: int) -> None:
-        """Record a failed group cleanup in the lock metadata before release so
-        subsequent callers will wait/fail while `surviving_pgid` remains alive."""
-        fd = self._fd
-        if fd is None:
-            return
-        payload = {
-            **self.metadata,
-            "status": "cleanup_failed",
-            "surviving_pgid": surviving_pgid,
-            "pid": os.getpid(),
-            "cwd": os.getcwd(),
-            "host": socket.gethostname(),
-            "dirty_at": time.time(),
-        }
-        raw = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+    def _describe_holder(self) -> str:
         try:
-            self._write_all(fd, raw)
-        except OSError:
-            pass
-
-    def _write_holder(self, fd: int) -> None:
-        payload = {
-            **self.metadata,
-            "status": "active",
-            "pid": os.getpid(),
-            "cwd": os.getcwd(),
-            "host": socket.gethostname(),
-            "acquired_at": time.time(),
-        }
-        raw = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
-        try:
-            self._write_all(fd, raw)
-        except OSError:
-            pass
-
-    @staticmethod
-    def _read_all_text(fd: int, max_bytes: int = 1024 * 1024) -> str:
-        os.lseek(fd, 0, os.SEEK_SET)
-        chunks: list[bytes] = []
-        total = 0
-        while total < max_bytes:
-            chunk = os.read(fd, min(65536, max_bytes - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-        return b"".join(chunks).decode("utf-8", errors="replace").strip()
-
-    @classmethod
-    def _read_holder_json(cls, fd: int) -> dict[str, Any] | None:
-        try:
-            data = cls._read_all_text(fd)
-            if not data:
-                return None
-            parsed = json.loads(data)
-            return parsed if isinstance(parsed, dict) else None
-        except (OSError, ValueError):
-            return None
-
-    @classmethod
-    def _read_holder(cls, fd: int) -> str:
-        try:
-            data = cls._read_all_text(fd)
+            with open(self.state_path, "rb") as fh:
+                data = fh.read(_MAX_STATE_BYTES).decode("utf-8", errors="replace").strip()
             return data or "unknown"
         except OSError:
             return "unknown"
@@ -594,7 +769,7 @@ def run_guarded(
         lease = GpuLease(
             lock_path=lock_path,
             timeout_sec=lock_timeout_sec,
-            metadata={"command": list(command)},
+            command=command,
         )
         lease_wait = lease.acquire()
 
@@ -638,75 +813,88 @@ def run_guarded(
 
         proc = subprocess.Popen(list(command), start_new_session=True)
         pgid = proc.pid
+        if lease is not None and not lease.record_running_pgid(pgid):
+            aborted = True
+            abort_reason = "lease_state_write_failed"
+            terminated_tried = True
+            cleanup_ok = _terminate_pgrp(
+                pgid, proc, kill_grace_sec, post_kill_wait_sec=post_kill_wait_sec
+            )
+            returncode = EXIT_RESOURCE_ABORT
+        else:
+            while True:
+                polled = proc.poll()
+                now = time.monotonic()
+                elapsed = now - start
 
-        while True:
-            polled = proc.poll()
-            now = time.monotonic()
-            elapsed = now - start
+                group = sample_pgrp_memory(pgid, proc.pid)
+                samples += 1
+                if group.phys_footprint > peak_phys:
+                    peak_phys = group.phys_footprint
+                if group.resident_size > peak_res:
+                    peak_res = group.resident_size
 
-            group = sample_pgrp_memory(pgid, proc.pid)
-            samples += 1
-            if group.phys_footprint > peak_phys:
-                peak_phys = group.phys_footprint
-            if group.resident_size > peak_res:
-                peak_res = group.resident_size
+                swap = read_swap_usage()
+                swap_delta: int | None = None
+                if swap is not None:
+                    if peak_swap_used is None or swap.used > peak_swap_used:
+                        peak_swap_used = swap.used
+                    if baseline_swap_used is not None:
+                        swap_delta = max(0, swap.used - baseline_swap_used)
+                        if peak_swap_delta is None or swap_delta > peak_swap_delta:
+                            peak_swap_delta = swap_delta
 
-            swap = read_swap_usage()
-            swap_delta: int | None = None
-            if swap is not None:
-                if peak_swap_used is None or swap.used > peak_swap_used:
-                    peak_swap_used = swap.used
-                if baseline_swap_used is not None:
-                    swap_delta = max(0, swap.used - baseline_swap_used)
-                    if peak_swap_delta is None or swap_delta > peak_swap_delta:
-                        peak_swap_delta = swap_delta
+                if polled is not None:
+                    returncode = polled
+                    break
 
-            if polled is not None:
-                returncode = polled
-                break
+                if aborted and terminated_tried:
+                    if returncode == 0:
+                        returncode = EXIT_RESOURCE_ABORT
+                    break
 
-            if (
-                max_footprint_bytes is not None
-                and group.phys_footprint > max_footprint_bytes
-            ):
-                aborted = True
-                abort_reason = (
-                    f"footprint_exceeded:{group.phys_footprint}>{max_footprint_bytes}"
-                )
-                terminated_tried = True
-                cleanup_ok = _terminate_pgrp(
-                    pgid, proc, kill_grace_sec, post_kill_wait_sec=post_kill_wait_sec
-                )
-                returncode = EXIT_RESOURCE_ABORT
-                break
+                if (
+                    max_footprint_bytes is not None
+                    and group.phys_footprint > max_footprint_bytes
+                ):
+                    aborted = True
+                    abort_reason = (
+                        f"footprint_exceeded:{group.phys_footprint}>{max_footprint_bytes}"
+                    )
+                    terminated_tried = True
+                    cleanup_ok = _terminate_pgrp(
+                        pgid, proc, kill_grace_sec, post_kill_wait_sec=post_kill_wait_sec
+                    )
+                    returncode = EXIT_RESOURCE_ABORT
+                    break
 
-            if (
-                max_swap_delta_bytes is not None
-                and swap_delta is not None
-                and swap_delta > max_swap_delta_bytes
-            ):
-                aborted = True
-                abort_reason = (
-                    f"swap_delta_exceeded:{swap_delta}>{max_swap_delta_bytes}"
-                )
-                terminated_tried = True
-                cleanup_ok = _terminate_pgrp(
-                    pgid, proc, kill_grace_sec, post_kill_wait_sec=post_kill_wait_sec
-                )
-                returncode = EXIT_RESOURCE_ABORT
-                break
+                if (
+                    max_swap_delta_bytes is not None
+                    and swap_delta is not None
+                    and swap_delta > max_swap_delta_bytes
+                ):
+                    aborted = True
+                    abort_reason = (
+                        f"swap_delta_exceeded:{swap_delta}>{max_swap_delta_bytes}"
+                    )
+                    terminated_tried = True
+                    cleanup_ok = _terminate_pgrp(
+                        pgid, proc, kill_grace_sec, post_kill_wait_sec=post_kill_wait_sec
+                    )
+                    returncode = EXIT_RESOURCE_ABORT
+                    break
 
-            if timeout_sec is not None and elapsed >= timeout_sec:
-                aborted = True
-                abort_reason = f"timeout:{elapsed:.2f}s>={timeout_sec:.2f}s"
-                terminated_tried = True
-                cleanup_ok = _terminate_pgrp(
-                    pgid, proc, kill_grace_sec, post_kill_wait_sec=post_kill_wait_sec
-                )
-                returncode = EXIT_TIMEOUT
-                break
+                if timeout_sec is not None and elapsed >= timeout_sec:
+                    aborted = True
+                    abort_reason = f"timeout:{elapsed:.2f}s>={timeout_sec:.2f}s"
+                    terminated_tried = True
+                    cleanup_ok = _terminate_pgrp(
+                        pgid, proc, kill_grace_sec, post_kill_wait_sec=post_kill_wait_sec
+                    )
+                    returncode = EXIT_TIMEOUT
+                    break
 
-            time.sleep(max(0.01, poll_sec))
+                time.sleep(max(0.01, poll_sec))
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
         signal.signal(signal.SIGTERM, prev_sigterm)
@@ -736,6 +924,8 @@ def run_guarded(
             )
             if lease is not None and surviving_pgid > 0:
                 lease.mark_dirty(surviving_pgid)
+        elif lease is not None:
+            lease.mark_clean()
         if lease is not None:
             lease.release()
 
@@ -890,7 +1080,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             decode_intervals_json=args.decode_intervals_json,
             events_jsonl=args.events_jsonl,
         )
-    except LeaseTimeoutError as exc:
+    except (LeaseTimeoutError, LeaseStateError) as exc:
         print(f"bench_guard: {exc}", file=sys.stderr)
         return EXIT_LEASE_TIMEOUT
 

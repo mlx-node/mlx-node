@@ -64,6 +64,24 @@ fn dense_sym_nax_worthwhile(n: i64, rows: i64) -> bool {
         && n > 1024
 }
 
+/// Whether `Weight::linear`'s common `QuantizedLinear::forward` fallback must
+/// bypass symmetric Q8_0 Metal NAX (`try_metal_sym_q8_bf16_prefill` ->
+/// `mlx_inkling2_q8_sym_matmul_bf16`) under the active [`Plan`].
+#[inline]
+pub(in super::super) fn should_bypass_sym_q8_nax_fallback(
+    mode: &str,
+    bits: i32,
+    group: i32,
+    q8_symmetric_128: bool,
+    has_biases: bool,
+) -> bool {
+    !super::super::precision::Plan::current().allow_nax_accum()
+        && mode == "affine"
+        && bits == 8
+        && group == 32
+        && (q8_symmetric_128 || !has_biases)
+}
+
 impl Weight {
     pub fn with_cached_qlinear(mut self) -> Self {
         let cache_on_metal = crate::accelerator::host_has_metal() && self.mode != "affine";
@@ -665,20 +683,62 @@ impl Weight {
             }
         }
         // --- Common quantized / dense fallback ---
-        let y = if let Some(qlinear) = &self.qlinear {
+        let allow_nax = super::super::precision::Plan::current().allow_nax_accum();
+        let bypass_sym_q8_nax = !on_cuda
+            && should_bypass_sym_q8_nax_fallback(
+                &self.mode,
+                self.bits,
+                self.group,
+                self.q8_symmetric_128,
+                self.biases.is_some(),
+            );
+        let needs_metal_exact_f32_qmm = !allow_nax
+            && !on_cuda
+            && self.mode == "affine"
+            && self.scales.as_ref().is_some_and(|s| {
+                s.dtype()
+                    .ok()
+                    .is_some_and(|sd| sd != DType::Float32 && x.dtype().ok() == Some(sd))
+            });
+        let y = if let Some(qlinear) = &self.qlinear
+            && !bypass_sym_q8_nax
+            && !needs_metal_exact_f32_qmm
+        {
             qlinear.forward(x)?
         } else if let Some(scales) = &self.scales {
-            QuantizedLinear::new(
+            let biases = if bypass_sym_q8_nax {
+                match &self.biases {
+                    Some(b) => Some(b.clone()),
+                    None => Some(scales.mul_scalar(-128.0)?.astype(scales.dtype()?)?),
+                }
+            } else {
+                self.biases.clone()
+            };
+            let ql = QuantizedLinear::new(
                 self.values.clone(),
                 scales.clone(),
-                self.biases.clone(),
+                biases,
                 None,
                 self.group,
                 self.bits,
                 self.mode.clone(),
             )
-            .with_q8_symmetric_128(self.q8_symmetric_128)
-            .forward(x)?
+            .with_q8_symmetric_128(if bypass_sym_q8_nax {
+                false
+            } else {
+                self.q8_symmetric_128
+            });
+            // On Metal with NAX disabled (`Plan::EXACT`), MLX's own `qmm_nax`
+            // still runs for matching BF16 `x` × BF16 `scales` even when TF32
+            // is off (`quantized.cpp:1384`: `enable_tf32() || x.dtype() != f32`).
+            // Promoting `x` to Float32 forces non-NAX FP32 SIMD `qmm`, then
+            // restores the input activation dtype.
+            if needs_metal_exact_f32_qmm {
+                let act_dtype = x.dtype()?;
+                ql.forward(&x.astype(DType::Float32)?)?.astype(act_dtype)?
+            } else {
+                ql.forward(x)?
+            }
         } else {
             let values = if x.dtype()? == DType::BFloat16
                 && let Some(dense) = &self.dense_bf16
