@@ -566,3 +566,179 @@ fn hc_prefill_prologue_closes_m17_to_m64_gap_with_parity() {
         );
     }
 }
+
+#[test]
+fn hc_decode_m1_fused_inject_norm_down_inject_bit_exact() {
+    if !mlx_core::engine::persistence::compiled_forward_backend_available()
+        || mlx_core::accelerator::cuda_ops_available()
+    {
+        return;
+    }
+    let h = 128usize;
+    let width = 4 * h;
+    let eps = 1e-6f64;
+
+    let norm_w_vals: Vec<f32> = (0..width)
+        .map(|idx| 0.85 + ((idx % 19) as f32) * 0.015)
+        .collect();
+    let norm_w = MxArray::from_float32(&norm_w_vals, &[width as i64]).unwrap();
+    let w_inj = make_bf16_weight(0x3009, 4, width);
+    let rm_down = q8_sym(0xD301, 64, width, 0.001, 0.004);
+    let rm_up = q8_sym(0xD302, width, 64, 0.001, 0.004);
+
+    let x_vals: Vec<f32> = (0..width)
+        .map(|idx| (((idx * 23 + 7) % 89) as f32 - 44.0) * 0.03)
+        .collect();
+    let br_vals: Vec<f32> = (0..h)
+        .map(|idx| (((idx * 17 + 11) % 71) as f32 - 35.0) * 0.025)
+        .collect();
+    let pin_vals: Vec<f32> = (0..4)
+        .map(|idx| 0.5 + (((idx * 13 + 3) % 41) as f32 - 20.0) * 0.02)
+        .collect();
+    let x = MxArray::from_float32(&x_vals, &[1, 1, width as i64])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+    let branch = MxArray::from_float32(&br_vals, &[1, 1, h as i64])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+    let prev_inj = MxArray::from_float32(&pin_vals, &[1, 1, 4])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+
+    let path = mlx_core_tests::fixture("qwen4-exp/model.gguf");
+    let store = weights::Store::open_fixture(&path, None).unwrap();
+    let orig_config = gguf::config(&store).unwrap();
+    let mut config = orig_config.clone();
+    config.hidden_size = h;
+    config.hc_count = 4;
+    config.hc_lowrank = 64;
+    config.rms_norm_eps = eps;
+
+    let mut dec = Decoder::new(orig_config, store).unwrap();
+    dec.config = std::sync::Arc::new(config);
+    dec.weights.install_test_bank(
+        "blk.0.hc_ffn_down.weight",
+        vec![64, width],
+        rm_down.try_into_tiled64().unwrap(),
+    );
+    dec.weights.install_test_bank(
+        "blk.0.hc_ffn_up.weight",
+        vec![width, 64],
+        rm_up.try_into_tiled64().unwrap(),
+    );
+    dec.weights
+        .install_test_bank("blk.0.hc_ffn_inject.weight", vec![4, width], w_inj);
+    dec.weights.install_test_bank(
+        "blk.0.hc_ffn_norm.weight",
+        vec![width],
+        weights::Weight {
+            values: norm_w.reshape(&[1, width as i64]).unwrap(),
+            dense_bf16: None,
+            scales: None,
+            biases: None,
+            group: 0,
+            bits: 0,
+            mode: String::new(),
+            q8_symmetric_128: false,
+            qlinear: None,
+        },
+    );
+
+    // Unfused reference (`Plan` disabling `FUSED_DECODE_HC`).
+    dec.set_precision_plan(
+        mlx_core::models::qwen4_exp::precision::Plan::DEFAULT_FAST
+            .without(mlx_core::models::qwen4_exp::precision::Plan::FUSED_DECODE_HC),
+    );
+    let (ref_stream, ref_norm) = dec.inject_for_mlp(&x, &branch, &prev_inj, 0, true).unwrap();
+    let ref_norm = ref_norm.expect("unfused inject_for_mlp carries normed");
+    assert!(
+        Decoder::carried_hc_prologue_arrays(&ref_norm).is_empty(),
+        "unfused M=1 must not attach carried decode prologue"
+    );
+    let (ref_mix, ref_gate) = dec
+        .hyper_with_norm(
+            &ref_stream,
+            "layers.0.mlp_hyper_connection",
+            "blk.0.hc_ffn",
+            true,
+            Some(&ref_norm),
+        )
+        .unwrap();
+    let (ref_nb_mix, ref_nb_gate) = dec
+        .hyper_with_norm(
+            &ref_stream,
+            "layers.0.mlp_hyper_connection",
+            "blk.0.hc_ffn",
+            true,
+            None,
+        )
+        .unwrap();
+
+    // Fused single-dispatch decode HC (`Plan::DEFAULT_FAST`).
+    dec.set_precision_plan(mlx_core::models::qwen4_exp::precision::Plan::DEFAULT_FAST);
+    let (got_stream, carried_norm) = dec.inject_for_mlp(&x, &branch, &prev_inj, 0, true).unwrap();
+    let carried_norm = carried_norm.expect("fused M=1 inject_for_mlp must carry normed");
+    assert_eq!(
+        Decoder::carried_hc_prologue_arrays(&carried_norm).len(),
+        2,
+        "fused M=1 decode prologue must carry (down_out, inject_out)"
+    );
+    assert_eq!(
+        max_abs_diff(&got_stream, &ref_stream),
+        0.0,
+        "fused M=1 stream must match unfused bit-for-bit"
+    );
+    assert_eq!(
+        max_abs_diff(&carried_norm, &ref_norm),
+        0.0,
+        "fused M=1 normed must match unfused bit-for-bit"
+    );
+
+    let (got_mix, got_gate) = dec
+        .hyper_with_norm(
+            &got_stream,
+            "layers.0.mlp_hyper_connection",
+            "blk.0.hc_ffn",
+            true,
+            Some(&carried_norm),
+        )
+        .unwrap();
+    assert!(
+        Decoder::carried_hc_prologue_arrays(&carried_norm).is_empty(),
+        "hyper_with_norm must consume carried M=1 decode prologue"
+    );
+    assert_eq!(
+        max_abs_diff(&got_mix, &ref_mix),
+        0.0,
+        "fused M=1 mixed output must match unfused bit-for-bit"
+    );
+    assert_eq!(
+        max_abs_diff(got_gate.as_ref().unwrap(), ref_gate.as_ref().unwrap()),
+        0.0,
+        "fused M=1 inject gate must match unfused bit-for-bit"
+    );
+
+    // Norm-only (`normed = None`) fused M=1 path (layer 0 / PLE layers).
+    let (got_nb_mix, got_nb_gate) = dec
+        .hyper_with_norm(
+            &got_stream,
+            "layers.0.mlp_hyper_connection",
+            "blk.0.hc_ffn",
+            true,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        max_abs_diff(&got_nb_mix, &ref_nb_mix),
+        0.0,
+        "fused M=1 norm-only mixed output must match unfused bit-for-bit"
+    );
+    assert_eq!(
+        max_abs_diff(got_nb_gate.as_ref().unwrap(), ref_nb_gate.as_ref().unwrap()),
+        0.0,
+        "fused M=1 norm-only gate must match unfused bit-for-bit"
+    );
+}

@@ -14,7 +14,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 // Registered ceilings feed the shared process-wide MLX free pool, so this
 // limit applies to every loaded model in the process, not just TTS.
@@ -67,7 +67,7 @@ struct Packet {
 struct Control {
     cancelled: AtomicBool,
     notify: Notify,
-    receiver: AsyncMutex<mpsc::Receiver<Result<Packet>>>,
+    receiver: AsyncMutex<crate::model_thread::StreamRx<Packet>>,
     pulling: AtomicBool,
     finished: AtomicBool,
     ended: Notify,
@@ -412,6 +412,14 @@ impl TtsNativeModel {
             rx.await
                 .map_err(|_| Error::from_reason("TTS worker exited during voice release"))?
         })
+    }
+    #[napi]
+    pub fn is_model_thread_healthy(&self) -> bool {
+        self.thread.is_healthy()
+    }
+    #[napi]
+    pub fn model_thread_panic_reason(&self) -> Option<String> {
+        self.thread.panic_reason()
     }
     #[napi]
     pub fn dispose<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, ()>> {

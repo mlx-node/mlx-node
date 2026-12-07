@@ -918,6 +918,38 @@ export class ModelRegistry {
     return out;
   }
 
+  /**
+   * Inspect every distinct resident model (chat, decision, audio, rerank) via
+   * its lock-free `isModelThreadHealthy()` atomic check. Never touches the MLX
+   * allocator or blocks on a wedged model thread.
+   */
+  unhealthyModels(): { id: string; reason: string | null }[] {
+    const unhealthy: { id: string; reason: string | null }[] = [];
+    const probe = (names: string[], candidate: unknown): void => {
+      if (candidate === null || typeof candidate !== 'object') return;
+      const check = (candidate as { isModelThreadHealthy?: unknown }).isModelThreadHealthy;
+      if (typeof check !== 'function') return;
+      if (check.call(candidate) !== false) return;
+      const reasonFn = (candidate as { modelThreadPanicReason?: unknown }).modelThreadPanicReason;
+      let reason: string | null = null;
+      if (typeof reasonFn === 'function') {
+        const raw = reasonFn.call(candidate);
+        if (typeof raw === 'string') reason = raw;
+      }
+      unhealthy.push({ id: names[0] ?? 'unknown', reason });
+    };
+    for (const resident of this.listResidentModels()) {
+      probe(resident.names, resident.model);
+    }
+    for (const resident of this.audio.listResidentModels()) {
+      probe(resident.names, resident.model.model);
+    }
+    for (const resident of this.rerank.listResidentModels()) {
+      probe(resident.names, resident.model);
+    }
+    return unhealthy;
+  }
+
   /** One entry per resident binding (chat and decision), with every registered name that resolves to it. */
   listResidentModels(): ResidentModel[] {
     const out: ResidentModel[] = [];

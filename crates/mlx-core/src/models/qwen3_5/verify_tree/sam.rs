@@ -47,6 +47,12 @@ pub(crate) struct LookupIndex {
     capped: u32,
     match_len: usize,
     match_end: usize,
+    /// Logical count of tokens appended since `new()` / `reset()`, monotonic
+    /// across sliding-window compactions so `sync_history` tracks exact stream
+    /// progress without re-ingesting compacted prefixes.
+    total_len: usize,
+    /// Maximum trailing tokens retained across compactions (`MAX_WINDOW_TOKENS`).
+    max_window: usize,
 }
 
 impl Default for LookupIndex {
@@ -60,11 +66,23 @@ impl LookupIndex {
     pub(crate) const MIN_MATCH: usize = 3;
     /// Maximum tracked suffix length (bounds per-token walk on repeated tokens).
     pub(crate) const MAX_MATCH: usize = 64;
+    /// Maximum trailing context window retained by the SAM (`128K` tokens),
+    /// bounding heap residency to ~16-25 MiB/lane even at 1M context.
+    pub(crate) const MAX_WINDOW_TOKENS: usize = 131_072;
 
     const INITIAL_SLOTS: usize = 1024;
     const NONE: u32 = u32::MAX;
 
     pub(crate) fn new() -> Self {
+        Self::with_max_window_inner(Self::MAX_WINDOW_TOKENS)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_window(max_window: usize) -> Self {
+        Self::with_max_window_inner(max_window.max(Self::MIN_MATCH + 1))
+    }
+
+    fn with_max_window_inner(max_window: usize) -> Self {
         Self {
             tokens: Vec::new(),
             states: Vec::new(),
@@ -74,7 +92,17 @@ impl LookupIndex {
             capped: 0,
             match_len: 0,
             match_end: 0,
+            total_len: 0,
+            max_window,
         }
+    }
+
+    /// Compaction threshold (`1.5 * max_window`): compact back to trailing
+    /// `max_window` tokens once `tokens.len()` exceeds this bound so rebuilds
+    /// amortize to O(1) per token while capping peak heap strictly.
+    #[inline]
+    fn rebuild_threshold(&self) -> usize {
+        self.max_window.saturating_add((self.max_window / 2).max(1))
     }
 
     /// Total heap allocation capacity (in bytes) currently retained by this index.
@@ -97,48 +125,129 @@ impl LookupIndex {
     /// Clear all indexed tokens and automaton states, keeping backing allocations
     /// bounded at the initial hash table size.
     pub(crate) fn reset(&mut self) {
-        self.tokens.clear();
-        self.states.clear();
-        self.states.push(SamState {
+        self.tokens = Vec::new();
+        self.states = vec![SamState {
             length: 0,
             link: Self::NONE,
             edges: Self::NONE,
             recent: 0,
-        });
-        self.edges.clear();
-        if self.slots.len() > Self::INITIAL_SLOTS {
-            self.slots.truncate(Self::INITIAL_SLOTS);
-        }
-        self.slots.fill(0);
-        if self.slots.len() < Self::INITIAL_SLOTS {
-            self.slots.resize(Self::INITIAL_SLOTS, 0);
-        }
+        }];
+        self.edges = Vec::new();
+        self.slots = vec![0; Self::INITIAL_SLOTS];
         self.last = 0;
         self.capped = 0;
         self.match_len = 0;
         self.match_end = 0;
+        self.total_len = 0;
     }
 
     pub(crate) fn len(&self) -> usize {
         self.tokens.len()
     }
 
+    /// Logical number of tokens observed since `new()` / `reset()`, including
+    /// tokens evicted by sliding-window compactions.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn total_len(&self) -> usize {
+        self.total_len
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.tokens.is_empty()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn tokens(&self) -> &[u32] {
         &self.tokens
     }
 
-    pub(crate) fn append(&mut self, tokens: &[u32]) {
-        self.tokens.reserve(tokens.len());
-        for &token in tokens {
-            self.push(token);
+    /// Synchronize this index with a request's full logical `history`,
+    /// resetting on divergence (truncation or different prefix tail) and
+    /// appending only the unseen suffix (compacted to trailing `max_window`).
+    pub(crate) fn sync_history(&mut self, history: &[u32]) {
+        let synced = self.total_len;
+        let diverged = synced > history.len()
+            || (synced > 0 && self.tokens.last().copied() != Some(history[synced - 1]));
+        if diverged {
+            self.reset();
+        }
+        let synced = self.total_len;
+        if synced < history.len() {
+            self.append(&history[synced..]);
         }
     }
 
+    /// Rebuild the automaton from `tail` (`tail.len() <= self.max_window`) and
+    /// restore logical stream length `new_total`, releasing any oversized
+    /// allocations from before compaction.
+    fn rebuild_from_tail(&mut self, tail: &[u32], new_total: usize) {
+        self.tokens = Vec::with_capacity(tail.len());
+        self.states = Vec::with_capacity(tail.len().saturating_mul(2).saturating_add(1));
+        self.states.push(SamState {
+            length: 0,
+            link: Self::NONE,
+            edges: Self::NONE,
+            recent: 0,
+        });
+        self.edges = Vec::with_capacity(tail.len().saturating_mul(2));
+        let slot_cap = (tail.len().saturating_mul(4))
+            .next_power_of_two()
+            .max(Self::INITIAL_SLOTS);
+        self.slots = vec![0; slot_cap];
+        self.last = 0;
+        self.capped = 0;
+        self.match_len = 0;
+        self.match_end = 0;
+        for &token in tail {
+            self.push_unchecked(token);
+        }
+        self.total_len = new_total;
+    }
+
+    pub(crate) fn append(&mut self, tokens: &[u32]) {
+        if tokens.is_empty() {
+            return;
+        }
+        let new_total = self.total_len.saturating_add(tokens.len());
+        // Bulk prefill longer than `max_window`: skip indexing evicted prefix
+        // tokens entirely and build the SAM directly over the trailing window.
+        if tokens.len() >= self.max_window {
+            let tail = &tokens[tokens.len() - self.max_window..];
+            self.rebuild_from_tail(tail, new_total);
+            return;
+        }
+        if self.tokens.len().saturating_add(tokens.len()) > self.rebuild_threshold() {
+            let keep_old = self.max_window.saturating_sub(tokens.len());
+            let old_start = self.tokens.len().saturating_sub(keep_old);
+            let mut tail = Vec::with_capacity(self.tokens.len() - old_start + tokens.len());
+            tail.extend_from_slice(&self.tokens[old_start..]);
+            tail.extend_from_slice(tokens);
+            self.rebuild_from_tail(&tail, new_total);
+            return;
+        }
+        self.tokens.reserve(tokens.len());
+        for &token in tokens {
+            self.push_unchecked(token);
+        }
+        self.total_len = new_total;
+    }
+
     pub(crate) fn push(&mut self, token: u32) {
+        if self.tokens.len() >= self.rebuild_threshold() {
+            let keep_old = self.max_window.saturating_sub(1);
+            let old_start = self.tokens.len().saturating_sub(keep_old);
+            let mut tail = Vec::with_capacity(self.tokens.len() - old_start + 1);
+            tail.extend_from_slice(&self.tokens[old_start..]);
+            tail.push(token);
+            let new_total = self.total_len.saturating_add(1);
+            self.rebuild_from_tail(&tail, new_total);
+            return;
+        }
+        self.push_unchecked(token);
+        self.total_len = self.total_len.saturating_add(1);
+    }
+
+    fn push_unchecked(&mut self, token: u32) {
         if self.states.is_empty() {
             self.states.push(SamState {
                 length: 0,

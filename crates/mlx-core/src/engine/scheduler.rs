@@ -98,6 +98,10 @@ pub struct TurnState<P> {
     pub status: TurnStatus,
     pub cancelled: Option<Arc<AtomicBool>>,
     pub cancel_snapshot: bool,
+    /// True while this turn's per-lane streaming mailbox is above its soft
+    /// backpressure watermark. The scheduler skips paused lanes so sibling
+    /// lanes continue decoding and prefilling at full speed.
+    pub stream_paused: bool,
     /// Full-ISL KV reservation for this request. Zero means the model does
     /// not participate in block-watermark admission.
     pub block_reservation_total: u32,
@@ -259,6 +263,7 @@ impl<P> TurnState<P> {
             status: TurnStatus::Waiting,
             cancelled,
             cancel_snapshot: false,
+            stream_paused: false,
             block_reservation_total: 0,
             block_materialized_blocks: 0,
             block_size: 0,
@@ -1742,6 +1747,9 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
                 if turn.status != TurnStatus::Running {
                     continue;
                 }
+                if turn.stream_paused && !turn.cancel_snapshot {
+                    continue;
+                }
                 let pending = turn.num_tokens.saturating_sub(turn.num_computed_tokens);
                 if pending == 0 {
                     continue;
@@ -1824,12 +1832,13 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
     }
 
     /// Splash `Scheduler::contended`: a lane decodes, planned or not. A
-    /// cancelled lane is not decoding.
+    /// cancelled or stream-paused lane is not actively decoding.
     fn contended(&self) -> bool {
         self.running.iter().any(|turn| {
             turn.status == TurnStatus::Running
                 && turn.num_computed_tokens >= turn.prompt_tokens
                 && !turn.cancel_snapshot
+                && !turn.stream_paused
         })
     }
 
@@ -1852,7 +1861,8 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
             if turn.status != TurnStatus::Running
                 || turn.num_computed_tokens < turn.prompt_tokens
                 || turn.num_tokens <= turn.num_computed_tokens
-                || (!turn.cancel_snapshot && excluded.contains(&turn.seq_id))
+                || (!turn.cancel_snapshot
+                    && (turn.stream_paused || excluded.contains(&turn.seq_id)))
             {
                 continue;
             }
@@ -1920,7 +1930,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
     }
 
     /// Splash `Scheduler::readyLanes`: the running prefill lanes, neither
-    /// cancelled nor excluded.
+    /// cancelled, stream-paused, nor excluded.
     fn ready_lanes(&self, excluded: &[SeqId]) -> Vec<PrefillLane> {
         self.running
             .iter()
@@ -1929,6 +1939,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
                     && turn.num_computed_tokens < turn.prompt_tokens
                     && turn.num_tokens > turn.num_computed_tokens
                     && !turn.cancel_snapshot
+                    && !turn.stream_paused
                     && !excluded.contains(&turn.seq_id)
             })
             .map(prefill_lane)
@@ -2510,6 +2521,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
             turn.status == TurnStatus::Running
                 && turn.num_computed_tokens >= turn.prompt_tokens
                 && !turn.cancel_snapshot
+                && !turn.stream_paused
                 && !excluded.contains(&turn.seq_id)
         });
         if prefill_ran && prefill_wall_micros > 0 && owes && *decode_share > 0.0 {
@@ -2566,6 +2578,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
             turn.status == TurnStatus::Running
                 && turn.num_computed_tokens >= turn.prompt_tokens
                 && !turn.cancel_snapshot
+                && !turn.stream_paused
         });
         if !decoding {
             *decode_debt_ms = 0.0;
@@ -5154,5 +5167,58 @@ mod tests {
         assert_eq!(after.decode_draft_allowance, 7);
         assert_eq!(after.token_history.len(), 16);
         assert_eq!(after.token_history.last(), Some(&110));
+    }
+
+    #[test]
+    fn stream_paused_lane_is_skipped_and_does_not_contend_sibling_prefill() {
+        let mut scheduler = Scheduler::<(), (), ()>::new(4, 256).expect("scheduler");
+        // Lane 1: decoding (num_computed == prompt_tokens == 4, num_tokens == 5).
+        let cancel1 = Arc::new(AtomicBool::new(false));
+        let mut turn1 = TurnState::new(
+            1,
+            vec![1, 2, 3, 4],
+            4,
+            Vec::new(),
+            Some(cancel1.clone()),
+            (),
+        )
+        .expect("turn 1");
+        turn1.num_tokens = 5;
+        turn1.token_history.push(5);
+        // Lane 2: prefilling (0 / 8 tokens computed).
+        let turn2 = TurnState::new(2, vec![10; 8], 0, Vec::new(), None, ()).expect("turn 2");
+
+        scheduler.enqueue_turn(turn1).unwrap();
+        scheduler.enqueue_turn(turn2).unwrap();
+        scheduler.admit_waiting().unwrap();
+
+        // While lane 1 is active, scheduler is contended and plans lane 1 decode.
+        assert!(scheduler.contended());
+        let plan_active = scheduler.build_plan(None);
+        assert!(plan_active.rows.iter().any(|r| r.seq_id == 1));
+        assert!(plan_active.contended);
+
+        // Pausing lane 1 removes it from planning AND contention; lane 2 still plans!
+        scheduler.running_turn_mut(1).unwrap().stream_paused = true;
+        assert!(!scheduler.contended());
+        let plan_paused = scheduler.build_plan(None);
+        assert!(!plan_paused.contended);
+        assert!(plan_paused.rows.iter().all(|r| r.seq_id != 1));
+        assert!(plan_paused.rows.iter().any(|r| r.seq_id == 2));
+
+        // Pausing both lanes yields empty plan -> SchedulerAction::Idle (no busy work).
+        scheduler.running_turn_mut(2).unwrap().stream_paused = true;
+        assert!(scheduler.build_plan(None).rows.is_empty());
+
+        // Cancelling paused lane 1 overrides stream_paused so finalization runs immediately.
+        cancel1.store(true, Ordering::Release);
+        let plan_cancel = scheduler.build_plan(None);
+        assert!(
+            plan_cancel
+                .rows
+                .iter()
+                .any(|r| r.seq_id == 1 && r.cancel_snapshot),
+            "cancelled paused lane must be planned immediately for finalization"
+        );
     }
 }

@@ -62,6 +62,11 @@ export interface ModelLoadRecord {
   error: string | null;
 }
 
+export interface UnhealthyModelStatus {
+  id: string;
+  reason: string | null;
+}
+
 /** Inputs to the pure status ladder. Deliberately primitive so tests can fixture them. */
 export interface HealthStatusInputs {
   /** True while a load holds the coordinator's exclusive writer slot. */
@@ -76,6 +81,8 @@ export interface HealthStatusInputs {
   queueSaturated: boolean;
   /** Most recent load bracket, or `null` if none has settled. */
   lastLoad: ModelLoadRecord | null;
+  /** Count of resident models whose dedicated model thread panicked or exited. */
+  unhealthyModels?: number;
 }
 
 /** Full readiness body. `{ status: 'ok' }` remains a strict subset of this. */
@@ -122,6 +129,8 @@ export interface ServerHealth {
    * on it is resident: as the last poll of the native status left it.
    */
   memory_governor?: MemoryGovernorHealth;
+  /** Resident models whose native model thread panicked or exited abnormally. */
+  unhealthyModels?: UnhealthyModelStatus[];
 }
 
 interface GapCauseHealth {
@@ -391,6 +400,9 @@ export interface ServerHealthMinimal {
  * writer slot means the supervisor should wait, not restart the process.
  */
 export function deriveHealthStatus(input: HealthStatusInputs): ServerHealthStatus {
+  // A panicked or dead resident model thread immediately makes the server
+  // unhealthy so `/readyz` returns 503 even if a load or other models exist.
+  if ((input.unhealthyModels ?? 0) > 0) return 'error';
   if (input.writerActive) return 'loading';
   if (input.lastLoad?.ok === false && input.residentModelCount === 0) return 'error';
   if (input.queueSaturated) return 'degraded';
@@ -496,6 +508,7 @@ export function createHealthReporter(deps: HealthReporterDeps): () => ServerHeal
               return model === undefined ? scheduler : { model, ...scheduler };
             }),
           };
+    const unhealthyModels = deps.registry.unhealthyModels();
     const status = deriveHealthStatus({
       writerActive,
       waitingWriters,
@@ -503,6 +516,7 @@ export function createHealthReporter(deps: HealthReporterDeps): () => ServerHeal
       residentModelCount: resident.length,
       queueSaturated: saturated,
       lastLoad,
+      unhealthyModels: unhealthyModels.length,
     });
 
     return {
@@ -518,6 +532,7 @@ export function createHealthReporter(deps: HealthReporterDeps): () => ServerHeal
       kv,
       ...(deps.weights ? { weights: deps.weights.snapshot() } : {}),
       ...(memoryGovernor !== null ? { memory_governor: memoryGovernor } : {}),
+      ...(unhealthyModels.length > 0 ? { unhealthyModels } : {}),
     };
   };
 }

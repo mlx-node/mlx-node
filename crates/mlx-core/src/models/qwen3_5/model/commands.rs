@@ -1055,6 +1055,10 @@ impl HybridSchedulerBackend for Qwen35Inner {
             crate::engine::model_command::ModelCommand::Chat(chat) => {
                 self.execute_chat_barrier(*chat, owners);
             }
+            crate::engine::model_command::ModelCommand::PrerenderedChat { cmd, prerendered } => {
+                let _scope = crate::engine::cmd::BarrierPrerenderScope::enter(prerendered);
+                self.execute_chat_barrier(*cmd, owners);
+            }
             other => crate::engine::model_command::handle_model_command(self, other),
         }
     }

@@ -279,9 +279,14 @@ impl Decoder {
                 &format!("{g}.hc_attn"),
                 head,
             )?;
-            let mut started = vec![&input];
-            started.extend(inject.iter());
-            self.submit(&started, "qwen4::mtp::draft_input")?;
+            // Inline MTP decode drafts (`head && inline_mtp_active.is_some()`)
+            // carry only 1..=16 rows: keep the whole blk.40 + lm_head pass in
+            // ONE Metal command buffer instead of flushing a mid-layer barrier.
+            if !(head && self.inline_mtp_active.is_some()) {
+                let mut started = vec![&input];
+                started.extend(inject.iter());
+                self.submit(&started, "qwen4::mtp::draft_input")?;
+            }
             let history = n - usize::from(head);
             let rows = |a: &MxArray, start: usize, end: usize| {
                 if start == 0 && end == n {
@@ -385,6 +390,36 @@ impl Decoder {
                 )?
                 .linear(input)?
         };
+        self.extend_draft_history_from_k_v_ik(
+            &k,
+            &v,
+            &ik,
+            input.dtype()?,
+            position,
+            count,
+            cache,
+            mtp_layer,
+        )
+    }
+
+    /// Append pre-projected `k` (`[1, Hkv, count, D]` post-RoPE), `v`
+    /// (`[1, Hkv, count, D]`), and raw `ik` (`[1, count, indexer_head_dim]`)
+    /// rows into a flat draft `LayerCache`.
+    #[allow(clippy::too_many_arguments)]
+    fn extend_draft_history_from_k_v_ik(
+        &mut self,
+        k: &MxArray,
+        v: &MxArray,
+        ik: &MxArray,
+        dtype: DType,
+        position: usize,
+        count: usize,
+        cache: &mut LayerCache,
+        mtp_layer: usize,
+    ) -> Result<()> {
+        let c = self.config.clone();
+        let n = count as i64;
+        let g = format!("blk.{mtp_layer}");
         let tail = cache.index_tail.len();
         let mut raw = cache.index_tail.clone();
         raw.push(ik.reshape(&[n, c.indexer_head_dim as i64])?);
@@ -397,7 +432,7 @@ impl Decoder {
                 .reshape(&[-1, ratio as i64, c.indexer_head_dim as i64])?
                 .astype(DType::Float32)?
                 .mean(Some(&[1]), Some(false))?
-                .astype(input.dtype()?)?;
+                .astype(dtype)?;
             let means = self.norm(
                 &means,
                 "layers.0.self_attn.indexer.k_layernorm.weight",
@@ -428,7 +463,232 @@ impl Decoder {
         cache.index_tail = (used..tail + count)
             .map(|r| raw.slice_axis(0, r as i64, r as i64 + 1))
             .collect::<Result<_>>()?;
-        cache.append_draft_kv(&k, &v)?;
+        cache.append_draft_kv(k, v)?;
         Ok(())
     }
+
+    /// Batched greedy inline MTP draft step across `W >= 2` concurrent lanes.
+    ///
+    /// Shares ONE set of `blk.{L}` projection, MoE (`metal_fused_router` +
+    /// `rows::routed_shared_experts`), and `lm_head_greedy` weight reads across
+    /// all `W` lanes, while advancing each lane's flat draft KV cache at its
+    /// own position and length. Returns lazy `(next_hidden_cat, ids, drafts)`
+    /// where `next_hidden_cat` is `[1, W, hc_count * hidden_size]`, `ids` is
+    /// `Int32 [W]`, and `drafts[j]` is lane `j`'s speculative cache after its
+    /// anchor row (for subsequent neural draft steps `1..depth`).
+    pub(in super::super) fn draft_step_greedy_window_batch(
+        &mut self,
+        lanes: &mut [InlineMtpBatchLane<'_>],
+    ) -> Result<(MxArray, MxArray, Vec<LayerCache>)> {
+        let Some(block) = self.weights.inline_mtp_block else {
+            return Err(Error::from_reason(
+                "Qwen4 batched inline MTP requires an inline MTP block",
+            ));
+        };
+        if lanes.len() < 2 {
+            return Err(Error::from_reason(
+                "Qwen4 batched inline MTP requires at least 2 lanes",
+            ));
+        }
+        let mut total_rows = 0usize;
+        for lane in lanes.iter_mut() {
+            if lane.tokens.is_empty()
+                || lane.hidden.ndim()? != 3
+                || lane.hidden.shape_at(0)? != 1
+                || lane.hidden.shape_at(1)? as usize != lane.tokens.len()
+            {
+                return Err(Error::from_reason(
+                    "Qwen4 MTP history window exceeds admission",
+                ));
+            }
+            let rows = match (lane.cache.draft_rows, &lane.cache.keys) {
+                (Some(rows), _) => rows,
+                (None, None) => 0,
+                (None, Some(_)) => {
+                    return Err(Error::from_reason(
+                        "Qwen4 MTP history is not a draft history",
+                    ));
+                }
+            };
+            if rows != lane.position {
+                return Err(Error::from_reason(
+                    "Qwen4 MTP history does not end at the window start",
+                ));
+            }
+            lane.cache.draft_rows = Some(rows);
+            total_rows += lane.tokens.len();
+        }
+        if total_rows > self.prefill_chunk_size {
+            return Err(Error::from_reason(
+                "Qwen4 batched MTP history window exceeds admission",
+            ));
+        }
+        self.check_cancelled()?;
+        let mut all_tokens = Vec::with_capacity(total_rows);
+        let mut hidden_parts = Vec::with_capacity(lanes.len());
+        for lane in lanes.iter() {
+            all_tokens.extend_from_slice(&lane.tokens);
+            hidden_parts.push(lane.hidden.clone());
+        }
+        let all_hidden = concatenate_hidden_axis1(&hidden_parts)?;
+        let embedding = self.embed_tokens(&all_tokens)?;
+
+        let pages = self.paged.take();
+        let ssd = self.ssd_kv.take();
+        let old_position = self.position_override.take();
+        self.inline_mtp_active = Some(block);
+        let result: Result<(MxArray, MxArray, Vec<LayerCache>)> = (|| {
+            let c = self.config.clone();
+            let g = format!("blk.{block}");
+            let n = total_rows;
+            let e = self.norm(
+                &embedding,
+                "",
+                &format!("{g}.nextn.enorm.weight"),
+                c.hidden_size,
+                true,
+            )?;
+            let h = self
+                .norm(
+                    &all_hidden,
+                    "",
+                    &format!("{g}.nextn.hnorm.weight"),
+                    c.hidden_size,
+                    true,
+                )?
+                .reshape(&[1, n as i64, c.hc_count as i64, c.hidden_size as i64])?;
+            let e = e.astype(h.dtype()?)?.expand_dims(2)?.broadcast_to(&[
+                1,
+                n as i64,
+                c.hc_count as i64,
+                c.hidden_size as i64,
+            ])?;
+            let eh = MxArray::concatenate(&e, &h, 3)?.reshape(&[
+                1,
+                (n * c.hc_count) as i64,
+                (2 * c.hidden_size) as i64,
+            ])?;
+            let x_all = self
+                .linear(&eh, "", &format!("{g}.nextn.eh_proj.weight"))?
+                .reshape(&[1, n as i64, (c.hc_count * c.hidden_size) as i64])?;
+            let (attn_in_all, attn_inject_all) =
+                self.hyper(&x_all, "", &format!("{g}.hc_attn"), true)?;
+            let attn_inject_all = attn_inject_all.ok_or_else(|| {
+                Error::from_reason("Qwen4 MTP attention is missing its injection gate")
+            })?;
+            let any_sparse = lanes
+                .iter()
+                .any(|l| l.position + l.tokens.len() > c.indexer_budget);
+            let proj_all =
+                self.attention_projections_with_indexer_q(&attn_in_all, block, any_sparse)?;
+            let dtype = attn_in_all.dtype()?;
+            let kh = c.num_key_value_heads as i64;
+            let hd = c.head_dim as i64;
+
+            let mut attn_outs = Vec::with_capacity(lanes.len());
+            let mut x_anchors = Vec::with_capacity(lanes.len());
+            let mut inj_anchors = Vec::with_capacity(lanes.len());
+            let mut draft_caches = Vec::with_capacity(lanes.len());
+            let mut offset = 0usize;
+            for lane in lanes.iter_mut() {
+                let len = lane.tokens.len();
+                let history = len - 1;
+                if history > 0 {
+                    let s = offset as i64;
+                    let e_idx = (offset + history) as i64;
+                    let k_raw = proj_all.k.slice_axis(1, s, e_idx)?.reshape(&[
+                        1,
+                        history as i64,
+                        kh,
+                        hd,
+                    ])?;
+                    let k = self
+                        .norm(
+                            &k_raw,
+                            "layers.0.self_attn.k_norm.weight",
+                            &format!("{g}.attn_k_norm.weight"),
+                            c.head_dim,
+                            true,
+                        )?
+                        .transpose(Some(&[0, 2, 1, 3]))?;
+                    let k = self.rope_window(&k, lane.position, history)?;
+                    let v = proj_all
+                        .v
+                        .slice_axis(1, s, e_idx)?
+                        .reshape(&[1, history as i64, kh, hd])?
+                        .transpose(Some(&[0, 2, 1, 3]))?;
+                    let ik = proj_all.ik.slice_axis(1, s, e_idx)?;
+                    self.extend_draft_history_from_k_v_ik(
+                        &k,
+                        &v,
+                        &ik,
+                        dtype,
+                        lane.position,
+                        history,
+                        lane.cache,
+                        block,
+                    )?;
+                }
+                let anchor_row = offset + history;
+                let mut draft = lane.cache.clone();
+                self.position_override = Some(lane.position + history);
+                let anchor_proj = proj_all.row(anchor_row)?;
+                let attn_in_anchor =
+                    attn_in_all.slice_axis(1, anchor_row as i64, anchor_row as i64 + 1)?;
+                let attn_out = self.attention_projected(
+                    &attn_in_anchor,
+                    block,
+                    &mut draft,
+                    &anchor_proj,
+                    false,
+                    true,
+                )?;
+                draft_caches.push(draft);
+                attn_outs.push(attn_out);
+                x_anchors.push(x_all.slice_axis(1, anchor_row as i64, anchor_row as i64 + 1)?);
+                inj_anchors.push(attn_inject_all.slice_axis(
+                    1,
+                    anchor_row as i64,
+                    anchor_row as i64 + 1,
+                )?);
+                offset += len;
+            }
+            let attn_cat = concatenate_hidden_axis1(&attn_outs)?;
+            let x_cat = concatenate_hidden_axis1(&x_anchors)?;
+            let inj_cat = concatenate_hidden_axis1(&inj_anchors)?;
+            let attn_proj = self.linear(&attn_cat, "", &format!("{g}.attn_output.weight"))?;
+            let x = Self::inject(&x_cat, &attn_proj, &inj_cat)?;
+            let (ffn_in, ffn_inject) = self.hyper(&x, "", &format!("{g}.hc_ffn"), true)?;
+            let mlp = self.moe(&ffn_in, block)?;
+            let ffn_inject = ffn_inject
+                .ok_or_else(|| Error::from_reason("Qwen4 MTP MLP is missing its injection gate"))?;
+            let x = Self::inject(&x, &mlp, &ffn_inject)?;
+            let (mixed, _) = self.hyper(&x, "", &format!("{g}.nextn.hc_head"), false)?;
+            Ok((x, mixed, draft_caches))
+        })();
+        self.scope.clear();
+        self.inline_mtp_active = None;
+        self.paged = pages;
+        self.ssd_kv = ssd;
+        self.position_override = old_position;
+        let (next_hidden_cat, mixed, draft_caches) = result?;
+        let ids = if let Some(ids) = self.lm_head_greedy(&mixed)? {
+            ids
+        } else {
+            self.linear(&mixed, "lm_head.weight", "output.weight")?
+                .argmax(-1, None)?
+                .reshape(&[-1])?
+                .astype(DType::Int32)?
+        };
+        Ok((next_hidden_cat, ids, draft_caches))
+    }
+}
+
+/// One lane's input window and flat draft cache for
+/// [`Decoder::draft_step_greedy_window_batch`].
+pub(in super::super) struct InlineMtpBatchLane<'a> {
+    pub hidden: MxArray,
+    pub tokens: Vec<u32>,
+    pub position: usize,
+    pub cache: &'a mut LayerCache,
 }

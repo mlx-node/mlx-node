@@ -2244,10 +2244,9 @@ pub fn gdn_prefill_fused(
     )
 }
 
-/// Test-only variant of [`gdn_prefill_fused`] that forces the sequential
-/// non-NAX scan path on the `Qwen4GdnPrefill` primitive without mutating
-/// process-wide environment variables.
-#[cfg(any(test, feature = "test-hooks"))]
+/// Variant of [`gdn_prefill_fused`] that forces the sequential non-NAX scan
+/// path on the `Qwen4GdnPrefill` primitive (used by `Plan::EXACT` and parity
+/// tests without mutating process-wide environment variables).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn gdn_prefill_fused_force_non_nax(
@@ -2391,9 +2390,8 @@ pub fn gdn_prefill_fused_ckpt(
     )
 }
 
-/// Test-only variant of [`gdn_prefill_fused_ckpt`] that forces the sequential
-/// non-NAX scan path on `Qwen4GdnPrefill`.
-#[cfg(any(test, feature = "test-hooks"))]
+/// Variant of [`gdn_prefill_fused_ckpt`] that forces the sequential non-NAX
+/// scan path on `Qwen4GdnPrefill` (used by `Plan::EXACT` and parity tests).
 #[inline]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn gdn_prefill_fused_ckpt_force_non_nax(
@@ -2617,6 +2615,102 @@ pub fn hc_down_inject_fused(
         )?)
     };
     Ok(Some((down, inject)))
+}
+
+/// Output bundle returned by [`inject_norm_hc_down_inject`].
+pub struct FusedDecodeHcOutput {
+    pub stream: Option<MxArray>,
+    pub normed: MxArray,
+    pub down: MxArray,
+    pub inject_out: Option<MxArray>,
+}
+
+/// Single-dispatch decode (`M == 1`) fused `inject_norm` + `hc_down` (Tiled64
+/// or row-major Q8_0) + optional BF16 `hc_inject` (`mlx_qwen4_inject_norm_hc_down_inject`).
+///
+/// Keeps `normed` in threadgroup SRAM across Phase 1 -> Phase 2 while writing
+/// `normed` (needed by `hyper_up`) and optional `stream` once from TG 0.
+/// 0-ULP bit-identical to `inject_norm_opt` + `hc_down_inject_fused`.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn inject_norm_hc_down_inject(
+    x: &MxArray,
+    branch_gate: Option<(&MxArray, &MxArray)>,
+    norm_w: &MxArray,
+    eps: f64,
+    w_down: &MxArray,
+    scales_down: &MxArray,
+    biases_down: Option<&MxArray>,
+    is_tiled64: bool,
+    w_inject: Option<&MxArray>,
+    post_scale: f32,
+) -> Result<Option<FusedDecodeHcOutput>> {
+    let (branch_ptr, prev_inj_ptr) = match branch_gate {
+        Some((branch, gate)) => (branch.as_raw_ptr(), gate.as_raw_ptr()),
+        None => (std::ptr::null_mut(), std::ptr::null_mut()),
+    };
+    let b_ptr = biases_down.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let inj_ptr = w_inject.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let mut out_stream: *mut sys::mlx_array = std::ptr::null_mut();
+    let mut out_normed: *mut sys::mlx_array = std::ptr::null_mut();
+    let mut out_down: *mut sys::mlx_array = std::ptr::null_mut();
+    let mut out_inject: *mut sys::mlx_array = std::ptr::null_mut();
+    let out_stream_ptr = if branch_gate.is_some() {
+        &mut out_stream as *mut *mut sys::mlx_array
+    } else {
+        std::ptr::null_mut()
+    };
+    let out_inject_ptr = if w_inject.is_some() {
+        &mut out_inject as *mut *mut sys::mlx_array
+    } else {
+        std::ptr::null_mut()
+    };
+    let ok = unsafe {
+        sys::mlx_qwen4_inject_norm_hc_down_inject(
+            x.as_raw_ptr(),
+            branch_ptr,
+            prev_inj_ptr,
+            norm_w.as_raw_ptr(),
+            eps,
+            w_down.as_raw_ptr(),
+            scales_down.as_raw_ptr(),
+            b_ptr,
+            is_tiled64,
+            inj_ptr,
+            post_scale,
+            out_stream_ptr,
+            &mut out_normed,
+            &mut out_down,
+            out_inject_ptr,
+        )
+    };
+    if !ok {
+        return Ok(None);
+    }
+    let stream = if out_stream.is_null() {
+        None
+    } else {
+        Some(MxArray::from_handle(
+            out_stream,
+            "Qwen4 inject_norm_hc_down_inject stream",
+        )?)
+    };
+    let normed = MxArray::from_handle(out_normed, "Qwen4 inject_norm_hc_down_inject normed")?;
+    let down = MxArray::from_handle(out_down, "Qwen4 inject_norm_hc_down_inject down")?;
+    let inject_out = if out_inject.is_null() {
+        None
+    } else {
+        Some(MxArray::from_handle(
+            out_inject,
+            "Qwen4 inject_norm_hc_down_inject inject",
+        )?)
+    };
+    Ok(Some(FusedDecodeHcOutput {
+        stream,
+        normed,
+        down,
+        inject_out,
+    }))
 }
 
 /// Fused elementwise `2 * sigmoid(bf16(w * inv_hc))` (`mlx_qwen4_hc_inject_scale_bf16`).

@@ -14,6 +14,7 @@
 // dense weights prevent forced mid-chunk command-buffer flushes.
 
 #include "mlx_common.h"
+#include "mlx_qwen4_precision.h"
 #include "mlx/allocator.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/primitives.h"
@@ -130,6 +131,11 @@ namespace {
 enum class Int8ActMode { Auto, On, Off };
 
 Int8ActMode int8_act_env_mode() {
+  if (mlx::core::qwen4_precision::effective_plan_bits() >= 0) {
+    return mlx::core::qwen4_precision::int8_prefill_disabled_by_plan()
+        ? Int8ActMode::Off
+        : Int8ActMode::Auto;
+  }
   const char* raw = std::getenv("MLX_QWEN4_INT8_ACT");
   if (!raw || raw[0] == '\0') {
     return Int8ActMode::Auto;
@@ -148,11 +154,7 @@ Int8ActMode int8_act_env_mode() {
 }
 
 bool force_non_nax_env() {
-  static const bool force_non_nax = [] {
-    const char* v = std::getenv("MLX_QWEN4_FORCE_NON_NAX");
-    return v && v[0] != '\0' && v[0] != '0';
-  }();
-  return force_non_nax;
+  return mlx::core::qwen4_precision::nax_disabled();
 }
 
 bool metal_gpu_ready() {
@@ -345,8 +347,11 @@ const char* sparse_qsa_simd_symbol(uint32_t group, bool is_int8) {
                  : "qwen4_sparse_attn_bf16_simd_kv2_g12_d256";
 }
 
-inline bool sparse_qsa_mpp_supported(metal::Device& d, uint32_t group) {
-  if (force_non_nax_env()) {
+inline bool sparse_qsa_mpp_supported(
+    metal::Device& d,
+    uint32_t group,
+    bool allow_nax = true) {
+  if (!allow_nax) {
     return false;
   }
   if (group == 8u) {
@@ -370,7 +375,7 @@ inline bool sparse_qsa_mpp_supported(metal::Device& d, uint32_t group) {
 }
 
 inline bool gdn_wy_nax_supported(metal::Device& d, bool want_ckpt = false) {
-  if (force_non_nax_env() || !metal::is_nax_available() ||
+  if (!metal::is_nax_available() ||
       d.get_architecture_gen() < 17 ||
       !d.mtl_device()->supportsFamily(MTL::GPUFamilyApple10)) {
     return false;
@@ -729,7 +734,8 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
         has_gate_(has_gate),
         scale_(scale),
         split_base_(split_base),
-        split_rows_(split_rows) {}
+        split_rows_(split_rows),
+        allow_nax_(!force_non_nax_env()) {}
 
   Qwen4SparseQsaPrefill(
       Stream stream,
@@ -766,7 +772,8 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
         page_size_ == o.page_size_ && ratio_ == o.ratio_ && topk_ == o.topk_ &&
         is_int8_ == o.is_int8_ && is_sparse_ == o.is_sparse_ &&
         has_gate_ == o.has_gate_ && scale_ == o.scale_ &&
-        split_base_ == o.split_base_ && split_rows_ == o.split_rows_;
+        split_base_ == o.split_base_ && split_rows_ == o.split_rows_ &&
+        allow_nax_ == o.allow_nax_;
   }
 
   std::vector<Shape> output_shapes(const std::vector<array>&) override {
@@ -856,7 +863,7 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
           MTL::Size(total_tiles, 1, 1), MTL::Size(bl_threads, 1, 1));
     }
 
-    const bool use_mpp = sparse_qsa_mpp_supported(d, group_);
+    const bool use_mpp = sparse_qsa_mpp_supported(d, group_, allow_nax_);
     const uint32_t num_q_heads = 2u * group_;
     const uint32_t tile_m = tile_rows * group_;
     uint32_t splits = 1u;
@@ -1030,6 +1037,7 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
   float scale_;
   uint32_t split_base_;
   uint32_t split_rows_;
+  bool allow_nax_;
 };
 
 // ============================================================================
@@ -1276,7 +1284,7 @@ class Qwen4GdnPrefill final : public fast::Custom {
         sigmoid_gate_(sigmoid_gate),
         a_is_bf16_(a_is_bf16),
         eps_(eps),
-        force_non_nax_(force_non_nax),
+        force_non_nax_(force_non_nax || force_non_nax_env()),
         ckpt_row_(ckpt_row) {}
 
   DEFINE_NAME(Qwen4GdnPrefill)

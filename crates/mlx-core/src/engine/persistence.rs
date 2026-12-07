@@ -715,18 +715,52 @@ fn collect_safetensors(dirs: &[PathBuf], extra_files: &[PathBuf]) -> Vec<PathBuf
     files
 }
 
+/// Partition `files` into those to prewarm into the OS page cache versus those
+/// skipped because `F_NOCACHE` SafeTensors loading will bypass the page cache
+/// for them (`len >= threshold`).
+fn partition_prewarm_files(files: &[PathBuf], nocache_threshold: u64) -> (Vec<PathBuf>, usize) {
+    if nocache_threshold == u64::MAX {
+        return (files.to_vec(), 0);
+    }
+    let mut to_warm = Vec::with_capacity(files.len());
+    let mut skipped = 0usize;
+    for p in files {
+        match fs::metadata(p) {
+            Ok(meta) if meta.len() >= nocache_threshold => skipped += 1,
+            _ => to_warm.push(p.clone()),
+        }
+    }
+    (to_warm, skipped)
+}
+
 /// Sequentially read each file on the CPU into a throwaway buffer. Best-effort:
 /// open/read errors are logged and ignored.
+///
+/// Shards that will be loaded via `NocacheFdReader` (`F_NOCACHE=1`, i.e.
+/// `file.len() >= safetensors_nocache_threshold_bytes()`) are skipped so we do
+/// not double disk I/O or fill the unified buffer cache with pages that the
+/// `F_NOCACHE` loader will never read from UBC.
 fn prewarm_files(files: &[PathBuf]) {
     use std::io::Read;
 
     if files.is_empty() {
         return;
     }
+    let nocache_threshold = crate::utils::safetensors::safetensors_nocache_threshold_bytes();
+    let (to_warm, skipped) = partition_prewarm_files(files, nocache_threshold);
+    if to_warm.is_empty() {
+        if skipped > 0 {
+            info!(
+                "Skipped page-cache prewarm for {} checkpoint shard(s) (F_NOCACHE SafeTensors loader active, threshold={} B)",
+                skipped, nocache_threshold,
+            );
+        }
+        return;
+    }
     let start = std::time::Instant::now();
     let mut buf = vec![0u8; 32 << 20];
     let mut total: u64 = 0;
-    for p in files {
+    for p in &to_warm {
         match fs::File::open(p) {
             Ok(mut f) => loop {
                 match f.read(&mut buf) {
@@ -742,10 +776,15 @@ fn prewarm_files(files: &[PathBuf]) {
         }
     }
     info!(
-        "Pre-warmed {} checkpoint shard(s) ({:.1} GB) into the page cache in {:.1}s",
-        files.len(),
+        "Pre-warmed {} checkpoint shard(s) ({:.1} GB) into the page cache in {:.1}s{}",
+        to_warm.len(),
         total as f64 / (1u64 << 30) as f64,
         start.elapsed().as_secs_f64(),
+        if skipped > 0 {
+            format!(" (skipped {} F_NOCACHE shard(s))", skipped)
+        } else {
+            String::new()
+        },
     );
 }
 
@@ -1703,6 +1742,37 @@ mod prewarm_tests {
             1,
             "top-level shard duplicated"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn partition_prewarm_files_skips_nocache_shards_above_threshold() {
+        let root =
+            std::env::temp_dir().join(format!("prewarm_nocache_part_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let tiny = root.join("tiny.safetensors");
+        let big = root.join("big.safetensors");
+        fs::write(&tiny, vec![0u8; 512]).unwrap();
+        fs::write(&big, vec![0u8; 4096]).unwrap();
+        let all = vec![tiny.clone(), big.clone()];
+
+        // Disabled (u64::MAX): all files warmed.
+        let (warm, skipped) = partition_prewarm_files(&all, u64::MAX);
+        assert_eq!(warm, all);
+        assert_eq!(skipped, 0);
+
+        // Threshold 1024: big skipped, tiny warmed.
+        let (warm, skipped) = partition_prewarm_files(&all, 1024);
+        assert_eq!(warm, vec![tiny.clone()]);
+        assert_eq!(skipped, 1);
+
+        // Forced (0): all files skipped.
+        let (warm, skipped) = partition_prewarm_files(&all, 0);
+        assert!(warm.is_empty());
+        assert_eq!(skipped, 2);
 
         let _ = fs::remove_dir_all(&root);
     }

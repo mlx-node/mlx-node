@@ -33,7 +33,7 @@ import type { TurnJournal } from './turn-journal.js';
  * contentless probe would 401 every other client's liveness check for no
  * security gain.
  */
-const UNAUTHENTICATED_PATHS = new Set(['/', '/health', '/v1/health']);
+const UNAUTHENTICATED_PATHS = new Set(['/', '/health', '/v1/health', '/healthz', '/readyz']);
 
 /**
  * Entry in the list returned by `GET /v1/models`. Matches the shape

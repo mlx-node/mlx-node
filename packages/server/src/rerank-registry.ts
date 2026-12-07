@@ -63,6 +63,15 @@ export class RerankRegistry {
   get queueDepth(): number {
     return Math.max(0, ...[...new Set(this.entries.values())].map((b) => b.pending - 1));
   }
+  listResidentModels(): { names: string[]; model: RerankerModel }[] {
+    const grouped = new Map<Binding, string[]>();
+    for (const [name, binding] of this.entries) {
+      const list = grouped.get(binding);
+      if (list === undefined) grouped.set(binding, [name]);
+      else list.push(name);
+    }
+    return [...grouped.entries()].map(([binding, names]) => ({ names, model: binding.model }));
+  }
   list(): PublicModelEntry[] {
     return [...this.entries.keys()].map((id) => ({
       id,

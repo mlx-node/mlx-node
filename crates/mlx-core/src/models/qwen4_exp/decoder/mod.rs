@@ -16,6 +16,7 @@ pub mod device_routes;
 pub mod draft_cycle;
 mod draft_view;
 mod draft_window;
+pub(super) use draft_window::InlineMtpBatchLane;
 pub mod hidden_taps;
 pub mod hyper;
 pub mod lanes;
@@ -125,6 +126,9 @@ pub fn prefix_state_fp32_enabled() -> bool {
     if let Some(override_val) = TEST_PREFIX_STATE_FP32.with(std::cell::Cell::get) {
         return override_val;
     }
+    if !super::precision::Plan::current().allow_int8_prefix_state() {
+        return true;
+    }
     parse_prefix_state_fp32(std::env::var("MLX_QWEN4_PREFIX_STATE_FP32").ok().as_deref())
 }
 
@@ -177,6 +181,10 @@ pub struct LayerCache {
     paged_kv_prewritten: bool,
 }
 impl LayerCache {
+    /// Current GDN recurrent state tensor (if initialized on a linear-attention layer).
+    pub fn recurrent(&self) -> Option<&MxArray> {
+        self.recurrent.as_ref()
+    }
     /// The rows of a draft history.
     pub(super) fn draft_row_count(&self) -> usize {
         self.draft_rows.unwrap_or(0)
@@ -404,6 +412,8 @@ pub struct Decoder {
     // Like TrackFastModel's retained configuration, share immutable metadata
     // across forward helpers instead of copying its strings/lists per layer.
     pub config: Arc<Config>,
+    /// Active precision & fast-path governance plan (`Plan::current()` at load).
+    pub precision: super::precision::Plan,
     pub weights: Store,
     pub caches: Vec<LayerCache>,
     pub history: Vec<u32>,
@@ -718,6 +728,10 @@ impl Decoder {
         }
     }
 
+    pub fn set_precision_plan(&mut self, plan: super::precision::Plan) {
+        self.precision = plan;
+    }
+
     pub fn new(config: Config, weights: Store) -> Result<Self> {
         // Validate the checkpoint topology before the first tensor payload read.
         let context_window = config.served_context_tokens() as usize;
@@ -765,6 +779,7 @@ impl Decoder {
             cuda_verify_final_normed: None,
             cuda_ar_lazy_logits: false,
             config: Arc::new(config),
+            precision: super::precision::Plan::current(),
             weights,
             history: Vec::new(),
             positions: Vec::new(),
@@ -2158,9 +2173,9 @@ impl Decoder {
                 (k, v)
             } else if cache.draft_rows.is_some() {
                 let (keys, values) = cache.append_draft_kv(&k, &v)?;
-                self.submit_state(&[&keys, &values], "qwen4::decoder::kv")?;
-                cache.keys = Some(keys.clone());
-                cache.values = Some(values.clone());
+                if self.inline_mtp_active.is_none() {
+                    self.submit_state(&[&keys, &values], "qwen4::decoder::kv")?;
+                }
                 (keys, values)
             } else if !self.has_kv_pool() {
                 let (keys, values) = cache.append_flat_kv(&k, &v)?;
@@ -2247,29 +2262,6 @@ impl Decoder {
             )? {
             direct_gated
         } else {
-            let selected = if let Some(indices) = selected_blocks.as_ref() {
-                let offsets = MxArray::arange(
-                    0.,
-                    c.indexer_compress_ratio as f64,
-                    None,
-                    Some(DType::Int32),
-                )?;
-                let ids = indices
-                    .expand_dims(-1)?
-                    .mul_scalar(c.indexer_compress_ratio as f64)?
-                    .astype(DType::Int32)?
-                    .add(&offsets)?
-                    .reshape(&[-1])?;
-                let tail = MxArray::arange(
-                    (nb * c.indexer_compress_ratio) as f64,
-                    (pos + 1) as f64,
-                    None,
-                    Some(DType::Int32),
-                )?;
-                MxArray::concatenate(&ids, &tail, 0)?
-            } else {
-                MxArray::arange(0., (pos + 1) as f64, None, Some(DType::Int32))?
-            };
             let (keys, values) = match keys_values {
                 Some(pair) => pair,
                 None => {
@@ -2282,23 +2274,55 @@ impl Decoder {
                     (v_4d.clone(), v_4d)
                 }
             };
-            let (keys, values) = if let Some(adapter) = &self.paged {
-                let base = if stored {
-                    pos + 1
-                } else {
-                    self.paged_chunk_start
-                };
-                super::paged::gather_window_cached(
-                    adapter,
-                    layer,
-                    &selected,
-                    &keys,
-                    &values,
-                    base,
-                    &mut self.gather_block_cache.borrow_mut(),
-                )?
+            let (keys, values) = if self.paged.is_none() && selected_blocks.is_none() {
+                // Flat non-sparse attention (e.g., MTP draft KV <= indexer_budget):
+                // zero-copy strided slice instead of `arange` + full-KV `take` copy.
+                (
+                    keys.slice_axis(2, 0, (pos + 1) as i64)?,
+                    values.slice_axis(2, 0, (pos + 1) as i64)?,
+                )
             } else {
-                (keys.take(&selected, 2)?, values.take(&selected, 2)?)
+                let selected = if let Some(indices) = selected_blocks.as_ref() {
+                    let offsets = MxArray::arange(
+                        0.,
+                        c.indexer_compress_ratio as f64,
+                        None,
+                        Some(DType::Int32),
+                    )?;
+                    let ids = indices
+                        .expand_dims(-1)?
+                        .mul_scalar(c.indexer_compress_ratio as f64)?
+                        .astype(DType::Int32)?
+                        .add(&offsets)?
+                        .reshape(&[-1])?;
+                    let tail = MxArray::arange(
+                        (nb * c.indexer_compress_ratio) as f64,
+                        (pos + 1) as f64,
+                        None,
+                        Some(DType::Int32),
+                    )?;
+                    MxArray::concatenate(&ids, &tail, 0)?
+                } else {
+                    MxArray::arange(0., (pos + 1) as f64, None, Some(DType::Int32))?
+                };
+                if let Some(adapter) = &self.paged {
+                    let base = if stored {
+                        pos + 1
+                    } else {
+                        self.paged_chunk_start
+                    };
+                    super::paged::gather_window_cached(
+                        adapter,
+                        layer,
+                        &selected,
+                        &keys,
+                        &values,
+                        base,
+                        &mut self.gather_block_cache.borrow_mut(),
+                    )?
+                } else {
+                    (keys.take(&selected, 2)?, values.take(&selected, 2)?)
+                }
             };
             let attn = scaled_dot_product_attention(
                 &q,
@@ -2658,7 +2682,7 @@ impl Decoder {
     ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
         let c = &self.config;
         if !self.gguf()
-            || self.in_mtp()
+            || (self.in_mtp() && self.inline_mtp_active != Some(i))
             || super::cuda_qwen4_fast_enabled()
             || !crate::engine::persistence::compiled_forward_backend_available()
             || x.dtype()? != DType::BFloat16
@@ -2714,6 +2738,18 @@ impl Decoder {
             (selected, scores, None, Some(logits))
         };
         if self.in_mtp() {
+            if let Some(block) = self.inline_mtp_active
+                && block == i
+                && let Some(out) = self.mtp_fused_routed_shared_experts(
+                    x,
+                    &selected,
+                    &scores,
+                    block,
+                    fused_shared_gate.as_ref(),
+                )?
+            {
+                return Ok(out);
+            }
             let sum = if let Some(sum) = self.mtp_resident_experts(x, &selected, &scores)? {
                 sum
             } else {
@@ -3891,24 +3927,26 @@ impl Decoder {
             || (self.gguf() && crate::engine::persistence::compiled_forward_backend_available());
         let (stream, next_normed) = if fuse_fast && next_layer < self.config.num_hidden_layers {
             if !self.config.ple_layer_ids.contains(&(next_layer + 1)) {
-                self.inject_for_hyper(
+                self.inject_for_hc_prologue(
                     &x,
                     &branch,
                     &gate,
-                    &format!("layers.{next_layer}.attn_hyper_connection.hc_norm.weight"),
-                    &format!("blk.{next_layer}.hc_attn_norm.weight"),
+                    &format!("layers.{next_layer}.attn_hyper_connection"),
+                    &format!("blk.{next_layer}.hc_attn"),
+                    true,
                     true,
                 )?
             } else {
                 (Self::inject(&x, &branch, &gate)?, None)
             }
         } else if fuse_fast && next_layer == self.config.num_hidden_layers && !self.in_mtp() {
-            self.inject_for_hyper(
+            self.inject_for_hc_prologue(
                 &x,
                 &branch,
                 &gate,
-                "hyper_connection_mixer.hc_norm.weight",
-                "output_hc_norm.weight",
+                "hyper_connection_mixer",
+                "output_hc",
+                false,
                 true,
             )?
         } else {
@@ -4120,22 +4158,24 @@ impl Decoder {
             let next_layer = i + 1;
             if next_layer < self.config.num_hidden_layers {
                 if !self.config.ple_layer_ids.contains(&(next_layer + 1)) {
-                    return self.inject_for_hyper(
+                    return self.inject_for_hc_prologue(
                         &x,
                         &branch,
                         &gate,
-                        &format!("layers.{next_layer}.attn_hyper_connection.hc_norm.weight"),
-                        &format!("blk.{next_layer}.hc_attn_norm.weight"),
+                        &format!("layers.{next_layer}.attn_hyper_connection"),
+                        &format!("blk.{next_layer}.hc_attn"),
+                        true,
                         true,
                     );
                 }
             } else if !self.in_mtp() {
-                return self.inject_for_hyper(
+                return self.inject_for_hc_prologue(
                     &x,
                     &branch,
                     &gate,
-                    "hyper_connection_mixer.hc_norm.weight",
-                    "output_hc_norm.weight",
+                    "hyper_connection_mixer",
+                    "output_hc",
+                    false,
                     true,
                 );
             }

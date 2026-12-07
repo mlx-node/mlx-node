@@ -115,6 +115,16 @@ pub fn session_start<B: ChatBackend>(
     config: ChatConfig,
     cancelled: &Arc<AtomicBool>,
 ) -> Result<ChatResult> {
+    session_start_with_prerendered(backend, messages, config, cancelled, None)
+}
+
+pub(crate) fn session_start_with_prerendered<B: ChatBackend>(
+    backend: &mut B,
+    messages: Vec<ChatMessage>,
+    config: ChatConfig,
+    cancelled: &Arc<AtomicBool>,
+    prerendered: Option<Box<crate::engine::prerender::PrerenderedPrompt>>,
+) -> Result<ChatResult> {
     if cancelled.load(Ordering::Relaxed) {
         return Err(Error::from_reason(CHAT_SESSION_CANCELLED));
     }
@@ -131,6 +141,7 @@ pub fn session_start<B: ChatBackend>(
         TurnKind::Start,
         None,
         Some(cancelled.as_ref()),
+        prerendered,
     );
     backend.set_turn_cancel_flag(None);
     sync_turn_reply(turn, cancelled)
@@ -149,6 +160,16 @@ pub fn session_continue<B: ChatBackend>(
     messages: Vec<ChatMessage>,
     config: ChatConfig,
     cancelled: &Arc<AtomicBool>,
+) -> Result<ChatResult> {
+    session_continue_with_prerendered(backend, messages, config, cancelled, None)
+}
+
+pub(crate) fn session_continue_with_prerendered<B: ChatBackend>(
+    backend: &mut B,
+    messages: Vec<ChatMessage>,
+    config: ChatConfig,
+    cancelled: &Arc<AtomicBool>,
+    prerendered: Option<Box<crate::engine::prerender::PrerenderedPrompt>>,
 ) -> Result<ChatResult> {
     if cancelled.load(Ordering::Relaxed) {
         return Err(Error::from_reason(CHAT_SESSION_CANCELLED));
@@ -172,6 +193,7 @@ pub fn session_continue<B: ChatBackend>(
         TurnKind::Continue,
         None,
         Some(cancelled.as_ref()),
+        prerendered,
     );
     backend.set_turn_cancel_flag(None);
     sync_turn_reply(turn, cancelled)
@@ -182,11 +204,22 @@ pub fn session_continue<B: ChatBackend>(
 /// Like [`session_continue`], the caller supplies the complete history,
 /// now ending in the pending tool-role message. The loaded chat template is
 /// the sole authority for the appended tool-call/result layout.
+#[allow(dead_code)]
 pub(crate) fn session_continue_tool<B: ChatBackend>(
     backend: &mut B,
     messages: Vec<ChatMessage>,
     config: ChatConfig,
     cancelled: &Arc<AtomicBool>,
+) -> Result<ChatResult> {
+    session_continue_tool_with_prerendered(backend, messages, config, cancelled, None)
+}
+
+pub(crate) fn session_continue_tool_with_prerendered<B: ChatBackend>(
+    backend: &mut B,
+    messages: Vec<ChatMessage>,
+    config: ChatConfig,
+    cancelled: &Arc<AtomicBool>,
+    prerendered: Option<Box<crate::engine::prerender::PrerenderedPrompt>>,
 ) -> Result<ChatResult> {
     if cancelled.load(Ordering::Relaxed) {
         return Err(Error::from_reason(CHAT_SESSION_CANCELLED));
@@ -210,6 +243,7 @@ pub(crate) fn session_continue_tool<B: ChatBackend>(
         TurnKind::Continue,
         None,
         Some(cancelled.as_ref()),
+        prerendered,
     );
     backend.set_turn_cancel_flag(None);
     sync_turn_reply(turn, cancelled)
@@ -231,12 +265,24 @@ pub(crate) fn session_continue_tool<B: ChatBackend>(
 /// every guard (nothing to clear on a guard exit); the epilogue clears
 /// it on BOTH the success and error path — a stale flag would spuriously
 /// cancel the next turn.
+#[allow(dead_code)]
 pub(crate) fn session_start_stream<B: ChatBackend>(
     backend: &mut B,
     messages: Vec<ChatMessage>,
     config: ChatConfig,
     sink: &dyn ChunkSink,
     cancelled: &Arc<AtomicBool>,
+) {
+    session_start_stream_with_prerendered(backend, messages, config, sink, cancelled, None);
+}
+
+pub(crate) fn session_start_stream_with_prerendered<B: ChatBackend>(
+    backend: &mut B,
+    messages: Vec<ChatMessage>,
+    config: ChatConfig,
+    sink: &dyn ChunkSink,
+    cancelled: &Arc<AtomicBool>,
+    prerendered: Option<Box<crate::engine::prerender::PrerenderedPrompt>>,
 ) {
     if cancelled.load(Ordering::Relaxed) {
         sink.send(Err(Error::from_reason(
@@ -263,6 +309,7 @@ pub(crate) fn session_start_stream<B: ChatBackend>(
             cancelled: cancelled.as_ref(),
         }),
         Some(cancelled.as_ref()),
+        prerendered,
     );
     backend.set_turn_cancel_flag(None);
     if let Err(e) = turn {
@@ -273,12 +320,24 @@ pub(crate) fn session_start_stream<B: ChatBackend>(
 /// Streaming twin of [`session_continue`]. Cancel-flag lifecycle as on
 /// [`session_start_stream`]: install after the guards, clear on every
 /// exit of the core.
+#[allow(dead_code)]
 pub(crate) fn session_continue_stream<B: ChatBackend>(
     backend: &mut B,
     messages: Vec<ChatMessage>,
     config: ChatConfig,
     sink: &dyn ChunkSink,
     cancelled: &Arc<AtomicBool>,
+) {
+    session_continue_stream_with_prerendered(backend, messages, config, sink, cancelled, None);
+}
+
+pub(crate) fn session_continue_stream_with_prerendered<B: ChatBackend>(
+    backend: &mut B,
+    messages: Vec<ChatMessage>,
+    config: ChatConfig,
+    sink: &dyn ChunkSink,
+    cancelled: &Arc<AtomicBool>,
+    prerendered: Option<Box<crate::engine::prerender::PrerenderedPrompt>>,
 ) {
     if cancelled.load(Ordering::Relaxed) {
         sink.send(Err(Error::from_reason(
@@ -311,6 +370,7 @@ pub(crate) fn session_continue_stream<B: ChatBackend>(
             cancelled: cancelled.as_ref(),
         }),
         Some(cancelled.as_ref()),
+        prerendered,
     );
     backend.set_turn_cancel_flag(None);
     if let Err(e) = turn {
@@ -321,12 +381,24 @@ pub(crate) fn session_continue_stream<B: ChatBackend>(
 /// Streaming twin of [`session_continue_tool`]. Cancel-flag lifecycle
 /// as on [`session_start_stream`]: install after the guards, clear on
 /// every exit of the core.
+#[allow(dead_code)]
 pub(crate) fn session_continue_tool_stream<B: ChatBackend>(
     backend: &mut B,
     messages: Vec<ChatMessage>,
     config: ChatConfig,
     sink: &dyn ChunkSink,
     cancelled: &Arc<AtomicBool>,
+) {
+    session_continue_tool_stream_with_prerendered(backend, messages, config, sink, cancelled, None);
+}
+
+pub(crate) fn session_continue_tool_stream_with_prerendered<B: ChatBackend>(
+    backend: &mut B,
+    messages: Vec<ChatMessage>,
+    config: ChatConfig,
+    sink: &dyn ChunkSink,
+    cancelled: &Arc<AtomicBool>,
+    prerendered: Option<Box<crate::engine::prerender::PrerenderedPrompt>>,
 ) {
     if cancelled.load(Ordering::Relaxed) {
         sink.send(Err(Error::from_reason(
@@ -359,6 +431,7 @@ pub(crate) fn session_continue_tool_stream<B: ChatBackend>(
             cancelled: cancelled.as_ref(),
         }),
         Some(cancelled.as_ref()),
+        prerendered,
     );
     backend.set_turn_cancel_flag(None);
     if let Err(e) = turn {
@@ -589,10 +662,10 @@ pub(super) fn live_history_media_matches<B: ChatBackend>(
 pub(crate) const SESSION_PRESERVE_THINKING: bool = true;
 
 #[derive(Debug, PartialEq, Eq)]
-struct StructuredReasoningBoundary {
-    ordinal: usize,
-    reasoning: String,
-    content: String,
+pub(crate) struct StructuredReasoningBoundary {
+    pub(crate) ordinal: usize,
+    pub(crate) reasoning: String,
+    pub(crate) content: String,
 }
 
 fn copy_message_with_reasoning(
@@ -629,7 +702,7 @@ fn copy_message_with_reasoning(
 /// exact sentinel spans, the following close tags have role/template
 /// provenance. A template that transforms the reasoning field in any other way
 /// fails closed instead of authorizing a looser history comparison.
-fn structured_reasoning_boundary_ordinals(
+pub(crate) fn structured_reasoning_boundary_ordinals(
     tokenizer: &crate::tokenizer::Qwen3Tokenizer,
     completed_history: &[ChatMessage],
     config: &ChatConfig,
@@ -824,7 +897,7 @@ fn cached_structured_reasoning_matches(
 /// `close_tag` is the family's own tag ([`ChatBackend::REASONING_CLOSE_TAG`]);
 /// Gemma4 closes with `<channel|>` and its template always writes the newline
 /// before it that the model may not have generated.
-fn normalize_reasoning_boundaries(
+pub(crate) fn normalize_reasoning_boundaries(
     text: &str,
     reasoning_boundary_ordinals: &[usize],
     require_all_boundaries: bool,
@@ -900,6 +973,7 @@ fn render_live_continuation<B: ChatBackend>(
     config: &ChatConfig,
     full_tokens: &[u32],
     preserve_thinking: bool,
+    prerendered: Option<&crate::engine::prerender::PrerenderedContinuation>,
 ) -> Result<
     Option<(
         Vec<u32>,
@@ -920,58 +994,99 @@ fn render_live_continuation<B: ChatBackend>(
         return Ok(None);
     }
 
-    let completed_tokens = tokenizer.apply_chat_template_with_config(
-        completed_history,
-        false,
-        config,
-        preserve_thinking,
-    )?;
     let cached_comparison_tokens = backend.template_history_comparison_tokens(cached_tokens);
     let cached_text = tokenizer.decode_sync(&cached_comparison_tokens, false)?;
-    let completed_text = tokenizer.decode_sync(&completed_tokens, false)?;
-    let full_text = tokenizer.decode_sync(full_tokens, false)?;
     let close_tag = B::REASONING_CLOSE_TAG;
-    let Some(reasoning_boundaries) = structured_reasoning_boundary_ordinals(
-        tokenizer,
-        completed_history,
-        config,
-        close_tag,
-        preserve_thinking,
-    )?
-    else {
-        return Ok(None);
+
+    let (
+        owned_full_text,
+        owned_boundaries,
+        owned_ordinals,
+        owned_completed_comparison,
+        owned_full_comparison,
+        owned_full_source_boundaries,
+    );
+    let (
+        full_text,
+        reasoning_boundaries,
+        reasoning_boundary_ordinals,
+        completed_comparison_text,
+        full_comparison_text,
+        full_source_boundaries,
+    ): (
+        &str,
+        &[StructuredReasoningBoundary],
+        &[usize],
+        &str,
+        &str,
+        &[usize],
+    ) = if let Some(pre) = prerendered {
+        (
+            &pre.full_text,
+            &pre.reasoning_boundaries,
+            &pre.reasoning_boundary_ordinals,
+            &pre.completed_comparison_text,
+            &pre.full_comparison_text,
+            &pre.full_source_boundaries,
+        )
+    } else {
+        let completed_tokens = tokenizer.apply_chat_template_with_config(
+            completed_history,
+            false,
+            config,
+            preserve_thinking,
+        )?;
+        let completed_text = tokenizer.decode_sync(&completed_tokens, false)?;
+        owned_full_text = tokenizer.decode_sync(full_tokens, false)?;
+        let Some(boundaries) = structured_reasoning_boundary_ordinals(
+            tokenizer,
+            completed_history,
+            config,
+            close_tag,
+            preserve_thinking,
+        )?
+        else {
+            return Ok(None);
+        };
+        owned_boundaries = boundaries;
+        owned_ordinals = owned_boundaries
+            .iter()
+            .map(|boundary| boundary.ordinal)
+            .collect::<Vec<_>>();
+        let Some((completed_comp, _)) =
+            normalize_reasoning_boundaries(&completed_text, &owned_ordinals, true, close_tag)
+        else {
+            return Ok(None);
+        };
+        owned_completed_comparison = completed_comp;
+        let Some((full_comp, full_src)) =
+            normalize_reasoning_boundaries(&owned_full_text, &owned_ordinals, true, close_tag)
+        else {
+            return Ok(None);
+        };
+        owned_full_comparison = full_comp;
+        owned_full_source_boundaries = full_src;
+        (
+            &owned_full_text,
+            &owned_boundaries,
+            &owned_ordinals,
+            &owned_completed_comparison,
+            &owned_full_comparison,
+            &owned_full_source_boundaries,
+        )
     };
-    if !cached_structured_reasoning_matches(&cached_text, &reasoning_boundaries, close_tag) {
+
+    if !cached_structured_reasoning_matches(&cached_text, reasoning_boundaries, close_tag) {
         return Ok(None);
     }
-    let reasoning_boundary_ordinals = reasoning_boundaries
-        .iter()
-        .map(|boundary| boundary.ordinal)
-        .collect::<Vec<_>>();
-    let Some((cached_comparison_text, _)) = normalize_reasoning_boundaries(
-        &cached_text,
-        &reasoning_boundary_ordinals,
-        false,
-        close_tag,
-    ) else {
-        return Ok(None);
-    };
-    let Some((completed_comparison_text, _)) = normalize_reasoning_boundaries(
-        &completed_text,
-        &reasoning_boundary_ordinals,
-        true,
-        close_tag,
-    ) else {
-        return Ok(None);
-    };
-    let Some((full_comparison_text, full_source_boundaries)) =
-        normalize_reasoning_boundaries(&full_text, &reasoning_boundary_ordinals, true, close_tag)
+    let Some((cached_comparison_text, _)) =
+        normalize_reasoning_boundaries(&cached_text, reasoning_boundary_ordinals, false, close_tag)
     else {
         return Ok(None);
     };
 
     if !completed_comparison_text.starts_with(&cached_comparison_text)
-        || !full_comparison_text.starts_with(&completed_comparison_text)
+        || !full_comparison_text.starts_with(completed_comparison_text)
     {
         return Ok(None);
     }
@@ -991,7 +1106,7 @@ fn render_live_continuation<B: ChatBackend>(
     let continuation_text = tokenizer.decode_sync(&continuation_comparison_tokens, false)?;
     let Some((continuation_comparison_text, _)) = normalize_reasoning_boundaries(
         &continuation_text,
-        &reasoning_boundary_ordinals,
+        reasoning_boundary_ordinals,
         true,
         close_tag,
     ) else {
@@ -1044,6 +1159,19 @@ pub(crate) fn admit_paged_turn_ref<B: ChatBackend>(
     turn_kind: TurnKind,
     streaming: bool,
 ) -> Result<AdmittedPagedTurn> {
+    admit_paged_turn_ref_with_prerendered(backend, messages, config, turn_kind, streaming, None)
+}
+
+/// Borrowed-messages form of [`admit_paged_turn`] that optionally consumes an
+/// off-GPU-thread [`crate::engine::prerender::PrerenderedPrompt`].
+pub(crate) fn admit_paged_turn_ref_with_prerendered<B: ChatBackend>(
+    backend: &mut B,
+    messages: &[ChatMessage],
+    config: ChatConfig,
+    turn_kind: TurnKind,
+    streaming: bool,
+    prerendered: Option<Box<crate::engine::prerender::PrerenderedPrompt>>,
+) -> Result<AdmittedPagedTurn> {
     let setup = AdmissionSetup::resolve(backend, &config)?;
     let execution = backend.execution_plan();
     let admitted_media = execution.media.admitted();
@@ -1074,12 +1202,29 @@ pub(crate) fn admit_paged_turn_ref<B: ChatBackend>(
         )));
     }
 
-    let (full_tokens, mut prefix_breakpoints, prompt_parts) = backend.render_prompt_counted(
-        &setup.tokenizer,
-        messages,
-        &config,
-        SESSION_PRESERVE_THINKING,
-    )?;
+    let usable_prerendered = prerendered.filter(|pre| {
+        Arc::ptr_eq(&setup.tokenizer, &pre.tokenizer)
+            && setup.tokenizer.turn_history_generation() == pre.turn_history_gen
+    });
+    let (full_tokens, mut prefix_breakpoints, prompt_parts, pre_continuation, pre_pin) =
+        if let Some(pre) = usable_prerendered {
+            backend.accept_prerendered_prompt(&setup.tokenizer, &pre.full_tokens)?;
+            (
+                pre.full_tokens,
+                pre.prefix_breakpoints,
+                pre.prompt_parts,
+                pre.continuation,
+                pre.pending_pin,
+            )
+        } else {
+            let (tokens, breakpoints, parts) = backend.render_prompt_counted(
+                &setup.tokenizer,
+                messages,
+                &config,
+                SESSION_PRESERVE_THINKING,
+            )?;
+            (tokens, breakpoints, parts, None, None)
+        };
     let live_continuation = if turn_kind == TurnKind::Continue {
         render_live_continuation(
             backend,
@@ -1088,6 +1233,7 @@ pub(crate) fn admit_paged_turn_ref<B: ChatBackend>(
             &config,
             &full_tokens,
             SESSION_PRESERVE_THINKING,
+            pre_continuation.as_ref(),
         )?
     } else {
         None
@@ -1095,9 +1241,11 @@ pub(crate) fn admit_paged_turn_ref<B: ChatBackend>(
     let (tokens, is_delta, turn_history_pin) = match live_continuation {
         Some((continuation, continuation_pin)) => (continuation, true, continuation_pin),
         None => {
-            let pin = setup
-                .tokenizer
-                .pin_pending_prompt(setup.params.cache_salt, &full_tokens);
+            let pin = pre_pin.or_else(|| {
+                setup
+                    .tokenizer
+                    .pin_pending_prompt(setup.params.cache_salt, &full_tokens)
+            });
             (full_tokens, false, pin)
         }
     };
@@ -1294,8 +1442,16 @@ fn chat_turn_core<B: ChatBackend>(
     turn_kind: TurnKind,
     streaming: Option<StreamingHooks<'_>>,
     turn_cancel: Option<&AtomicBool>,
+    prerendered: Option<Box<crate::engine::prerender::PrerenderedPrompt>>,
 ) -> Result<Option<ChatResult>> {
-    let mut admitted = admit_paged_turn(backend, messages, config, turn_kind, streaming.is_some())?;
+    let mut admitted = admit_paged_turn_ref_with_prerendered(
+        backend,
+        &messages,
+        config,
+        turn_kind,
+        streaming.is_some(),
+        prerendered,
+    )?;
     let prompt_parts = admitted.prompt_parts.take();
     if let Some(progress) = streaming.as_ref().and_then(|hooks| hooks.sink.progress()) {
         progress.set_prompt_parts(prompt_parts.clone());

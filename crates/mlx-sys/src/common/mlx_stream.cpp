@@ -23,6 +23,8 @@ mlx_stream to_mlx_stream_helper(const mlx::core::Stream& s) {
 mlx::core::Stream from_mlx_stream_helper(mlx_stream s) {
   return mlx::core::Stream(s.index, to_device_helper(s.device_type));
 }
+
+thread_local int32_t g_thread_tf32_mirror = -1;
 }  // End helpers namespace
 
 extern "C" {
@@ -291,7 +293,18 @@ int32_t mlx_set_cache_limit(uint64_t limit, uint64_t* out_old_limit) {
 // TF32 for f32 GEMM/SDPA dispatch encoded on the calling thread:
 // -1 follows MLX_ENABLE_TF32, 0 forces true f32, 1 allows TF32.
 void mlx_set_thread_tf32(int32_t mode) {
+  g_thread_tf32_mirror = mode < 0 ? -1 : (mode != 0 ? 1 : 0);
   mlx::core::env::set_thread_tf32(mode);
+}
+
+// Last thread-local TF32 mode set via `mlx_set_thread_tf32` (-1, 0, or 1).
+int32_t mlx_get_thread_tf32() {
+  return g_thread_tf32_mirror;
+}
+
+// Current effective MLX TF32 setting on the calling thread (`mlx::core::env::enable_tf32()`).
+bool mlx_enable_tf32() {
+  return mlx::core::env::enable_tf32();
 }
 
 // Get the number of bytes in an array without evaluating it

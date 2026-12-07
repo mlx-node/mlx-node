@@ -49,6 +49,9 @@ pub fn prefill_moe_fused_enabled() -> bool {
     {
         return false;
     }
+    if !super::super::precision::Plan::current().allow_unified_prefill_moe() {
+        return false;
+    }
     !matches!(
         std::env::var("MLX_QWEN4_PREFILL_MOE_LEGACY")
             .ok()
@@ -782,6 +785,67 @@ impl Decoder {
         Ok(Some(reduced))
     }
 
+    /// Fused `Qwen4GroupedMoe` (`math::routed_shared_experts` /
+    /// `math::rows::routed_shared_experts`) for inline MTP `blk.{block}` when
+    /// both the 3 routed expert banks and the 3 row-major Q8 shared expert
+    /// banks are resident in `self.weights.banks`.
+    pub(super) fn mtp_fused_routed_shared_experts(
+        &mut self,
+        x: &MxArray,
+        selected: &MxArray,
+        scores: &MxArray,
+        block: usize,
+        precomputed_shared_gate: Option<&MxArray>,
+    ) -> Result<Option<MxArray>> {
+        if !self.gguf() || x.dtype()? != DType::BFloat16 {
+            return Ok(None);
+        }
+        let rows = x.shape_at(1)?;
+        if !(1..=32).contains(&rows) {
+            return Ok(None);
+        }
+        let [Some(rg), Some(ru), Some(rd)] = ["gate", "up", "down"].map(|part| {
+            self.weights
+                .resident_bank(&format!("blk.{block}.ffn_{part}_exps.weight"))
+        }) else {
+            return Ok(None);
+        };
+        let [Some(sg), Some(su), Some(sd)] = ["gate", "up", "down"].map(|part| {
+            self.weights
+                .resident_bank(&format!("blk.{block}.ffn_{part}_shexp.weight"))
+        }) else {
+            return Ok(None);
+        };
+        let shared_gate_owned;
+        let shared_gate = match precomputed_shared_gate {
+            Some(g) if g.dtype()? == DType::BFloat16 => g,
+            Some(g) => {
+                shared_gate_owned = g.astype(DType::BFloat16)?;
+                &shared_gate_owned
+            }
+            None => {
+                let raw = self.linear(
+                    x,
+                    &format!("layers.{block}.mlp.shared_expert_gate.weight"),
+                    &format!("blk.{block}.ffn_gate_inp_shexp.weight"),
+                )?;
+                shared_gate_owned = if raw.dtype()? == DType::BFloat16 {
+                    raw
+                } else {
+                    raw.astype(DType::BFloat16)?
+                };
+                &shared_gate_owned
+            }
+        };
+        let banks = [rg, ru, rd];
+        let shared = [sg, su, sd];
+        if rows == 1 {
+            math::routed_shared_experts(x, selected, scores, &banks, &shared, shared_gate)
+        } else {
+            math::rows::routed_shared_experts(x, selected, scores, &banks, &shared, shared_gate)
+        }
+    }
+
     /// The MTP head's experts live in resident banks (2-bank HF `gate_up|down`
     /// or 3-bank inline GGUF `gate|up|down`) built at load; route them on the
     /// device like the target's.
@@ -1045,8 +1109,9 @@ impl Decoder {
             && conv.dtype()? == DType::Float32
         {
             let z_flat = z.reshape(&[1, t, nh * vd])?;
+            let allow_nax = super::super::precision::Plan::current().allow_nax_accum();
             if let Some(local_ckpt) = ckpt_row {
-                if let Some((y, next_state, next_hist, ckpt_state, ckpt_hist)) =
+                let ckpt_res = if allow_nax {
                     crate::kernels::qwen4::metal::gdn_prefill_fused_ckpt(
                         &qkv,
                         &z_flat,
@@ -1063,7 +1128,25 @@ impl Decoder {
                         c.output_gate_type == "sigmoid",
                         local_ckpt,
                     )?
-                {
+                } else {
+                    crate::kernels::qwen4::metal::gdn_prefill_fused_ckpt_force_non_nax(
+                        &qkv,
+                        &z_flat,
+                        &a,
+                        &b,
+                        &conv,
+                        &scale,
+                        &dt,
+                        &norm,
+                        cache.recurrent.as_ref(),
+                        cache.conv.as_ref(),
+                        c.rms_norm_eps as f32,
+                        self.gguf(),
+                        c.output_gate_type == "sigmoid",
+                        local_ckpt,
+                    )?
+                };
+                if let Some((y, next_state, next_hist, ckpt_state, ckpt_hist)) = ckpt_res {
                     self.submit_state(
                         &[&next_state, &next_hist, &ckpt_state, &ckpt_hist],
                         "qwen4::batch::recurrent_state",
@@ -1080,31 +1163,50 @@ impl Decoder {
                         &format!("{g}.ssm_out.weight"),
                     );
                 }
-            } else if let Some((y, next_state, next_hist)) =
-                crate::kernels::qwen4::metal::gdn_prefill_fused(
-                    &qkv,
-                    &z_flat,
-                    &a,
-                    &b,
-                    &conv,
-                    &scale,
-                    &dt,
-                    &norm,
-                    cache.recurrent.as_ref(),
-                    cache.conv.as_ref(),
-                    c.rms_norm_eps as f32,
-                    self.gguf(),
-                    c.output_gate_type == "sigmoid",
-                )?
-            {
-                self.submit_state(&[&next_state, &next_hist], "qwen4::batch::recurrent_state")?;
-                cache.recurrent = Some(next_state);
-                cache.conv = Some(next_hist);
-                return self.linear(
-                    &y,
-                    &format!("{p}.out_proj.weight"),
-                    &format!("{g}.ssm_out.weight"),
-                );
+            } else {
+                let fused_res = if allow_nax {
+                    crate::kernels::qwen4::metal::gdn_prefill_fused(
+                        &qkv,
+                        &z_flat,
+                        &a,
+                        &b,
+                        &conv,
+                        &scale,
+                        &dt,
+                        &norm,
+                        cache.recurrent.as_ref(),
+                        cache.conv.as_ref(),
+                        c.rms_norm_eps as f32,
+                        self.gguf(),
+                        c.output_gate_type == "sigmoid",
+                    )?
+                } else {
+                    crate::kernels::qwen4::metal::gdn_prefill_fused_force_non_nax(
+                        &qkv,
+                        &z_flat,
+                        &a,
+                        &b,
+                        &conv,
+                        &scale,
+                        &dt,
+                        &norm,
+                        cache.recurrent.as_ref(),
+                        cache.conv.as_ref(),
+                        c.rms_norm_eps as f32,
+                        self.gguf(),
+                        c.output_gate_type == "sigmoid",
+                    )?
+                };
+                if let Some((y, next_state, next_hist)) = fused_res {
+                    self.submit_state(&[&next_state, &next_hist], "qwen4::batch::recurrent_state")?;
+                    cache.recurrent = Some(next_state);
+                    cache.conv = Some(next_hist);
+                    return self.linear(
+                        &y,
+                        &format!("{p}.out_proj.weight"),
+                        &format!("{g}.ssm_out.weight"),
+                    );
+                }
             }
         }
         if self.prefill_ckpt.is_some() {

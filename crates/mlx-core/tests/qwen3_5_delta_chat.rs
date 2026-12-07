@@ -394,7 +394,7 @@ async fn session_path_keeps_ttft_flat_across_turns() {
 /// helper panics — a partial stream would break the delta-cache
 /// invariants expected by subsequent turns.
 async fn drain_stream_turn(
-    mut rx: tokio::sync::mpsc::Receiver<napi::Result<mlx_core::engine::types::ChatStreamChunk>>,
+    mut rx: mlx_core::model_thread::StreamRx<mlx_core::engine::types::ChatStreamChunk>,
 ) -> (Vec<mlx_core::engine::types::ChatStreamChunk>, f64, bool) {
     let start = Instant::now();
     let mut chunks = Vec::new();

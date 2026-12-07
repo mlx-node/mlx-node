@@ -14,6 +14,7 @@ import { readFile, readdir, mkdir, rename, unlink, writeFile } from 'node:fs/pro
 import { cpus, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 
+import * as core from '@mlx-node/core';
 import { hostFormFactor, memoryStats, type SchedulerStats } from '@mlx-node/core';
 import { MODEL_FAMILY_DATA } from '@mlx-node/lm/family-data';
 
@@ -132,6 +133,8 @@ export interface RuntimeSamplerDeps {
   trace?: RuntimeTrace;
   now?: () => number;
   memory?: () => { activeBytes: number; peakBytes: number; cacheBytes: number };
+  /** Process-level OS footprint (`ri_phys_footprint`) and host swap usage; defaults to the native addon. */
+  processMemory?: () => ProcessMemorySample | null;
   wiredLimit?: () => number;
   /** Laptop or desktop; defaults to the native addon, read once per sampler. */
   formFactor?: () => HostFormFactor | null;
@@ -206,6 +209,54 @@ function safeWiredLimit(): number {
     return memoryStats().wiredLimit;
   } catch {
     return 0;
+  }
+}
+
+/** Process-level Darwin footprint and host swap sample. */
+export interface ProcessMemorySample {
+  physFootprint: number;
+  peakPhysFootprint: number;
+  swapUsed: number | null;
+}
+
+interface CoreProcessMemoryModule {
+  processMemoryStats?: () => {
+    physFootprint: number;
+    peakPhysFootprint: number;
+    swapUsed?: number | null;
+  };
+}
+
+function safeProcessMemory(): ProcessMemorySample | null {
+  try {
+    const read = (core as unknown as CoreProcessMemoryModule).processMemoryStats;
+    if (typeof read !== 'function') return null;
+    const stats = read();
+    if (
+      !stats ||
+      typeof stats.physFootprint !== 'number' ||
+      !Number.isFinite(stats.physFootprint) ||
+      stats.physFootprint <= 0
+    ) {
+      return null;
+    }
+    const peakPhysFootprint =
+      typeof stats.peakPhysFootprint === 'number' &&
+      Number.isFinite(stats.peakPhysFootprint) &&
+      stats.peakPhysFootprint >= 0
+        ? stats.peakPhysFootprint
+        : stats.physFootprint;
+    const swapUsed =
+      typeof stats.swapUsed === 'number' && Number.isFinite(stats.swapUsed) && stats.swapUsed >= 0
+        ? stats.swapUsed
+        : null;
+    return {
+      physFootprint: stats.physFootprint,
+      peakPhysFootprint,
+      swapUsed,
+    };
+  } catch {
+    return null;
   }
 }
 
@@ -480,6 +531,7 @@ interface TickSnapshot {
   inFlight: number;
   queued: number;
   mem?: { activeBytes: number; peakBytes: number; cacheBytes: number };
+  procMem?: ProcessMemorySample | null;
   rss?: number;
   rejected?: number;
   health?: SamplerHealth | null;
@@ -500,6 +552,7 @@ class Sampler implements RuntimeSampler {
   private readonly dir: string;
   private readonly startedAt: number;
   private readonly memory: () => { activeBytes: number; peakBytes: number; cacheBytes: number };
+  private readonly processMemory: () => ProcessMemorySample | null;
   private readonly wiredLimit: number;
   private readonly formFactor: HostFormFactor | null;
   private readonly discovered: Map<string, { modelType: string; contextWindow: number }>;
@@ -543,6 +596,7 @@ class Sampler implements RuntimeSampler {
     this.startedAt = this.now();
     this.dir = deps.dir ?? metricsRuntimeDir();
     this.memory = deps.memory ?? safeMemory;
+    this.processMemory = deps.processMemory ?? safeProcessMemory;
     this.wiredLimit = finiteOr0((deps.wiredLimit ?? safeWiredLimit)());
     this.formFactor = (deps.formFactor ?? safeFormFactor)();
     this.discovered = new Map(
@@ -723,6 +777,17 @@ class Sampler implements RuntimeSampler {
     return snap.mem;
   }
 
+  private procMemOf(snap: TickSnapshot): ProcessMemorySample | null {
+    if (snap.procMem === undefined) {
+      try {
+        snap.procMem = this.processMemory();
+      } catch {
+        snap.procMem = null;
+      }
+    }
+    return snap.procMem;
+  }
+
   private rssOf(snap: TickSnapshot): number {
     snap.rss ??= process.memoryUsage.rss();
     return snap.rss;
@@ -814,6 +879,12 @@ class Sampler implements RuntimeSampler {
     };
     const dropped = this.trace.takeDropped();
     if (dropped > 0) rec.dropped = dropped;
+    const procMem = this.procMemOf(snap);
+    if (procMem !== null) {
+      rec.physFootprint = procMem.physFootprint;
+      rec.peakPhysFootprint = procMem.peakPhysFootprint;
+      if (procMem.swapUsed !== null) rec.swapUsed = procMem.swapUsed;
+    }
     const pipelines = this.pipelineStats();
     if (pipelines !== null) rec.pipelinesCreatedWhileServing = pipelines.createdServing;
     this.prevCounters = counters;
@@ -1022,6 +1093,7 @@ class Sampler implements RuntimeSampler {
     rates: WorkRates,
   ): RuntimeLiveFile {
     const mem = this.memOf(snap);
+    const procMem = this.procMemOf(snap);
     const counters = snap.counters;
     const health = this.healthOf(snap);
     const models = views.map((view) => this.liveModel(view, now, busy));
@@ -1051,6 +1123,13 @@ class Sampler implements RuntimeSampler {
         cache: finiteOr0(mem.cacheBytes),
         wiredLimit: this.wiredLimit,
         rss: this.rssOf(snap),
+        ...(procMem === null
+          ? {}
+          : {
+              physFootprint: procMem.physFootprint,
+              peakPhysFootprint: procMem.peakPhysFootprint,
+              ...(procMem.swapUsed === null ? {} : { swapUsed: procMem.swapUsed }),
+            }),
       },
       governor: liveGovernor(health?.memory_governor),
       work: { ms: roundedWorkMs(work.ms) },

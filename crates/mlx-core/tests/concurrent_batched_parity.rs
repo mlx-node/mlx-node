@@ -121,7 +121,7 @@ fn assert_same(expected: &ChatResult, actual: &ChatResult, prompt: &str) {
 }
 
 async fn drain_stream(
-    receiver: tokio::sync::mpsc::Receiver<napi::Result<ChatStreamChunk>>,
+    receiver: mlx_core::model_thread::StreamRx<ChatStreamChunk>,
 ) -> ChatStreamChunk {
     drain_stream_outcome(receiver)
         .await
@@ -129,7 +129,7 @@ async fn drain_stream(
 }
 
 async fn drain_stream_outcome(
-    mut receiver: tokio::sync::mpsc::Receiver<napi::Result<ChatStreamChunk>>,
+    mut receiver: mlx_core::model_thread::StreamRx<ChatStreamChunk>,
 ) -> Result<ChatStreamChunk, String> {
     while let Some(chunk) = receiver.recv().await {
         let chunk = chunk.map_err(|error| error.reason.clone())?;

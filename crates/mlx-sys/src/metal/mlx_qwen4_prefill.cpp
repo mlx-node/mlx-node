@@ -1,5 +1,6 @@
 #include "mlx_common.h"
 #include "mlx_kquant.h"
+#include "mlx_qwen4_precision.h"
 #include <cstdlib>
 #ifdef MLX_NODE_METAL_ENABLED
 #include "mlx/backend/metal/device.h"
@@ -111,6 +112,7 @@ static mlx_array *qwen4_dense_prefill_impl(mlx_array *input, mlx_array *weight,
     int rows = x.size() / k;
     int min_rows = activate ? 256 : 5;
     if (rows < min_rows || rows > 65536 ||
+        mlx::core::qwen4_precision::nax_disabled() ||
         !mlx::core::metal::is_nax_available() || !mlx::core::env::enable_tf32())
       return nullptr;
     const auto &w = *reinterpret_cast<array *>(weight);
@@ -295,7 +297,8 @@ mlx_array *mlx_qwen4_expert_prefill(mlx_array *x, mlx_array *ids,
 #ifdef MLX_NODE_METAL_ENABLED
   try {
     if (!x || !ids || !tile_table || !weight || !scales || !biases || !mode ||
-        experts <= 0 || !mlx::core::metal::is_nax_available())
+        experts <= 0 || mlx::core::qwen4_precision::nax_disabled() ||
+        !mlx::core::metal::is_nax_available())
       return nullptr;
     auto input = *reinterpret_cast<array *>(x),
          selected = *reinterpret_cast<array *>(ids);
@@ -380,6 +383,7 @@ extern "C" mlx_array *mlx_qwen4_prefill_indirect(
   try {
     if (!input || !indices || !token_rows || !wg || !sg || !bg || !wu || !su ||
         !bu || !wd || !sd || !bd || experts <= 0 || experts > 1024 ||
+        mlx::core::qwen4_precision::nax_disabled() ||
         !mlx::core::metal::is_nax_available() || !mlx::core::env::enable_tf32())
       return nullptr;
     auto x = *reinterpret_cast<array *>(input),

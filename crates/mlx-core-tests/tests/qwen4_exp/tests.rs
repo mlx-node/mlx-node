@@ -1148,7 +1148,7 @@ fn finish_turn(
 struct TurnReply {
     kind: TurnKind,
     rx: tokio::sync::oneshot::Receiver<Result<mlx_core::engine::types::ChatResult>>,
-    stream_rx: tokio::sync::mpsc::Receiver<Result<mlx_core::engine::types::ChatStreamChunk>>,
+    stream_rx: mlx_core::model_thread::StreamRx<mlx_core::engine::types::ChatStreamChunk>,
     streamed: String,
 }
 
@@ -2695,7 +2695,11 @@ fn tiny_tokenizer() -> Arc<Qwen3Tokenizer> {
 
 /// The load's last step: the draft banks are built (fixture stores have no
 /// pack stream).
-fn inner_over(mut decoder: decoder::Decoder, vision: media::Vision, has_mtp: bool) -> Inner {
+pub(super) fn inner_over(
+    mut decoder: decoder::Decoder,
+    vision: media::Vision,
+    has_mtp: bool,
+) -> Inner {
     if has_mtp {
         decoder.weights.finish_fixture_load().unwrap();
     }

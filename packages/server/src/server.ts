@@ -534,7 +534,7 @@ export async function createServer(config?: ServerConfig): Promise<ServerInstanc
   if (!disableStore) {
     const storePath = config?.storePath ?? join(homedir(), '.mlx-node', 'responses.db');
     const storeDir = join(storePath, '..');
-    await mkdir(storeDir, { recursive: true });
+    await mkdir(storeDir, { recursive: true, mode: 0o700 });
     const { ResponseStore } = await import('@mlx-node/core');
     store = await ResponseStore.open(storePath);
   }

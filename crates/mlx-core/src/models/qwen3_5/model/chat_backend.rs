@@ -61,6 +61,16 @@ impl ChatBackend for Qwen35Inner {
         tok.apply_chat_template_with_breakpoints_counted(messages, config, preserve_thinking)
     }
 
+    fn prompt_prerenderer(&self) -> Option<crate::engine::prerender::PromptPrerenderer> {
+        let tok = self.tokenizer().ok()?;
+        Some(crate::engine::prerender::PromptPrerenderer::new(
+            tok,
+            crate::engine::prerender::PromptDialect::JinjaBreakpointsCounted,
+            self.uses_jinja_continuation(),
+            Self::REASONING_CLOSE_TAG,
+        ))
+    }
+
     fn set_turn_cancel_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
         self.turn_cancel = flag;
     }

@@ -11,6 +11,7 @@
 // `reason="size"` command-buffer splits.
 
 #include "mlx_common.h"
+#include "mlx_qwen4_precision.h"
 #include "mlx/allocator.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/primitives.h"
@@ -115,6 +116,11 @@ namespace {
 enum class Int8ActMode { Auto, On, Off };
 
 Int8ActMode int8_act_env_mode() {
+  if (mlx::core::qwen4_precision::effective_plan_bits() >= 0) {
+    return mlx::core::qwen4_precision::int8_prefill_disabled_by_plan()
+        ? Int8ActMode::Off
+        : Int8ActMode::Auto;
+  }
   const char* raw = std::getenv("MLX_QWEN4_INT8_ACT");
   if (!raw || raw[0] == '\0') {
     return Int8ActMode::Auto;
@@ -133,11 +139,7 @@ Int8ActMode int8_act_env_mode() {
 }
 
 bool force_non_nax_env() {
-  static const bool force_non_nax = [] {
-    const char* v = std::getenv("MLX_QWEN4_FORCE_NON_NAX");
-    return v && v[0] != '\0' && v[0] != '0';
-  }();
-  return force_non_nax;
+  return mlx::core::qwen4_precision::nax_disabled();
 }
 
 bool metal_gpu_ready() {
@@ -224,12 +226,16 @@ inline array make_temp_array(
   return tmp;
 }
 
-inline bool nax_hw_supported(metal::Device& d) {
-  return !force_non_nax_env() && metal::is_nax_available() &&
+inline bool nax_hw_capable(metal::Device& d) {
+  return metal::is_nax_available() &&
       d.get_architecture_gen() >= 17 &&
       d.mtl_device()->supportsFamily(MTL::GPUFamilyApple10) &&
       metallib_has_symbol(d, "qwen4_tiled64_q8_mat_nax_bf16_m16") &&
       metallib_has_symbol(d, "qwen4_tiled64_q8_prefill_int8_nax_bf16");
+}
+
+inline bool nax_hw_supported(metal::Device& d) {
+  return !force_non_nax_env() && nax_hw_capable(d);
 }
 
 // Splash `kColumnLaw` for Q8_0 (bits16 = 136 = 8.5 bits/weight):
@@ -426,7 +432,9 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
         prequantized_(prequantized),
         rows_(rows),
         epilogue_(epilogue),
-        out_ndim_(out_ndim) {}
+        out_ndim_(out_ndim),
+        allow_nax_(!force_non_nax_env()),
+        allow_int8_act_(int8_act_env_mode() != Int8ActMode::Off) {}
 
   DEFINE_NAME(Qwen4Tiled64Q8Linear)
 
@@ -436,7 +444,8 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
     }
     const auto& o = static_cast<const Qwen4Tiled64Q8Linear&>(other);
     return prequantized_ == o.prequantized_ && rows_ == o.rows_ &&
-        epilogue_ == o.epilogue_ && out_ndim_ == o.out_ndim_;
+        epilogue_ == o.epilogue_ && out_ndim_ == o.out_ndim_ &&
+        allow_nax_ == o.allow_nax_ && allow_int8_act_ == o.allow_int8_act_;
   }
 
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
@@ -516,7 +525,7 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
     const uint32_t N = static_cast<uint32_t>(plane0.shape(0)) * 64u;
     out.set_data(allocator::malloc(out.nbytes()));
 
-    const bool nax_ok = nax_hw_supported(d);
+    const bool nax_ok = allow_nax_ && nax_hw_capable(d);
     const uint32_t cores = dynamic_gpu_cores();
 
     // Regime 1: M = 1..=2 (Splash Column Kernel, universal across M1-M5+)
@@ -598,8 +607,8 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
       return;
     }
 
-    // Regime 3: M > 64 on NAX (INT8-act prefill, unless MLX_QWEN4_INT8_ACT=0)
-    if (M > 64u && nax_ok && int8_act_env_mode() != Int8ActMode::Off) {
+    // Regime 3: M > 64 on NAX (INT8-act prefill, unless disabled by Plan or MLX_QWEN4_INT8_ACT=0)
+    if (M > 64u && nax_ok && allow_int8_act_) {
       const uint32_t M_pad = ((M + 31u) / 32u) * 32u;
       array xq = make_temp_array(
           enc, Shape{static_cast<int>(M_pad), static_cast<int>(K)}, int8);
@@ -903,6 +912,8 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
   uint32_t rows_;
   int epilogue_;
   int out_ndim_;
+  bool allow_nax_;
+  bool allow_int8_act_;
 };
 
 #endif  // MLX_NODE_METAL_ENABLED

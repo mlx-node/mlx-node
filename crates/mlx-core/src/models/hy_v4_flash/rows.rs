@@ -12,7 +12,7 @@
 //! - Type 8 (`GgufTensorType::Q8_0`): `(head_dim / 32) * 34` bytes/row, located
 //!   anywhere in the shard (`base + rows * row_bytes <= file_len`, not EOF).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 #[cfg(test)]
 use std::path::Path;
@@ -29,14 +29,16 @@ use super::scan::Scan;
 use super::scan::{ENGRAM_TABLE, Located};
 use crate::models::engram_hash::EngramConfig;
 use crate::moe_stream::io::{AlignedBuf, Extent, ShardSet};
+pub(crate) use crate::moe_stream::row_io::RowLruCache as F8RowCache;
+pub(super) use crate::moe_stream::row_io::coalesce_spans;
+#[cfg(test)]
+pub(super) use crate::moe_stream::row_io::{MAX_COALESCE_BYTES, MAX_COALESCE_GAP, PageSpan};
 use crate::utils::gguf::GgufTensorType;
 
-const ALIGN: u64 = 16 << 10;
 #[cfg(not(target_os = "macos"))]
 const MMAP_PAGE: u64 = 4 << 10;
 #[cfg(not(target_os = "macos"))]
 const MIN_AUTO_MMAP_BYTES: u64 = 4 << 20;
-pub(crate) const MAX_COALESCE_BYTES: u64 = 256 << 10;
 pub const DEFAULT_ENGRAM_THREADS: usize = 16;
 pub const ENGRAM_CACHE_ENV: &str = "MLX_HY4_ENGRAM_CACHE_MB";
 pub const DEFAULT_ENGRAM_CACHE_MB: usize = 256;
@@ -419,11 +421,6 @@ const HIT_OFFLOAD_MIN_ROWS: usize = 16;
 /// Rows per worker hit-decode chunk.
 const HIT_CHUNK_ROWS: usize = 32;
 
-const NONE: u32 = u32::MAX;
-/// Per-entry index budget alongside `head_dim` raw bytes and `LruNode` (12 B):
-/// at `head_dim = 96`, 128 B/entry fits 2,097,152 rows inside 256 MiB.
-const CACHE_INDEX_OVERHEAD: usize = 20;
-
 fn bad(msg: impl std::fmt::Display) -> Error {
     Error::from_reason(format!("Hy4 Engram rows: {msg}"))
 }
@@ -576,200 +573,6 @@ pub fn prove_f8_extent(extent: u64, n_rows: u64, head_dim: usize) -> Result<()> 
     Err(bad(format!(
         "{extent} bytes to the end of the shard; F8_E4M3 [{n_rows}, {head_dim}] is {f8}"
     )))
-}
-
-/// One coalesced 16 KiB-aligned page read covering one or more sorted unique
-/// miss row IDs.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PageSpan {
-    pub(crate) start: u64,
-    pub(crate) end: u64,
-    pub(crate) rows: Vec<u32>,
-}
-
-/// Coalesces unique miss row IDs into 16 KiB-aligned windows clipped at
-/// `file_len`, merging consecutive windows whenever `next_start <= cur_end`
-/// and the merged length is at most `MAX_COALESCE_BYTES`. `row_bytes` is the
-/// byte stride per row (`head_dim` for F8_E4M3, `(head_dim / 32) * 34` for Q8_0).
-pub(crate) fn coalesce_spans(
-    miss_ids: &[u32],
-    base: u64,
-    row_bytes: usize,
-    file_len: u64,
-) -> Vec<PageSpan> {
-    if miss_ids.is_empty() || row_bytes == 0 {
-        return Vec::new();
-    }
-    let mut sorted = miss_ids.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-    let stride = row_bytes as u64;
-    let mut spans: Vec<PageSpan> = Vec::new();
-    for id in sorted {
-        let off = base + u64::from(id) * stride;
-        let win_start = off & !(ALIGN - 1);
-        let win_end = (off + stride)
-            .checked_next_multiple_of(ALIGN)
-            .unwrap_or(file_len)
-            .min(file_len);
-        if let Some(cur) = spans.last_mut()
-            && win_start <= cur.end
-        {
-            let merged_end = cur.end.max(win_end);
-            if merged_end - cur.start <= MAX_COALESCE_BYTES {
-                cur.end = merged_end;
-                cur.rows.push(id);
-                continue;
-            }
-        }
-        spans.push(PageSpan {
-            start: win_start,
-            end: win_end,
-            rows: vec![id],
-        });
-    }
-    spans
-}
-
-struct LruNode {
-    key: u32,
-    prev: u32,
-    next: u32,
-}
-
-/// Bounded raw-F8 LRU cache backed by a flat byte slab + intrusive doubly-linked
-/// list. Only NaN-validated raw rows are inserted.
-pub(crate) struct F8RowCache {
-    head_dim: usize,
-    cap: usize,
-    head: u32,
-    tail: u32,
-    nodes: Vec<LruNode>,
-    slab: Vec<u8>,
-    index: HashMap<u32, u32>,
-}
-
-impl F8RowCache {
-    pub(crate) fn new(cap_rows: usize, head_dim: usize) -> Self {
-        let cap = if head_dim == 0 {
-            0
-        } else {
-            cap_rows.min((NONE - 1) as usize)
-        };
-        Self {
-            head_dim,
-            cap,
-            head: NONE,
-            tail: NONE,
-            nodes: Vec::new(),
-            slab: Vec::new(),
-            index: HashMap::new(),
-        }
-    }
-
-    pub(crate) fn from_budget_bytes(budget_bytes: usize, head_dim: usize) -> Self {
-        if budget_bytes == 0 || head_dim == 0 {
-            return Self::new(0, head_dim);
-        }
-        let entry_bytes = head_dim + std::mem::size_of::<LruNode>() + CACHE_INDEX_OVERHEAD;
-        Self::new(budget_bytes / entry_bytes, head_dim)
-    }
-
-    pub(crate) fn capacity(&self) -> usize {
-        self.cap
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.index.len()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.index.is_empty()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn contains(&self, row_id: u32) -> bool {
-        self.index.contains_key(&row_id)
-    }
-
-    fn move_to_front(&mut self, slot: u32) {
-        if self.head == slot {
-            return;
-        }
-        let prev = self.nodes[slot as usize].prev;
-        let next = self.nodes[slot as usize].next;
-        if prev != NONE {
-            self.nodes[prev as usize].next = next;
-        }
-        if next != NONE {
-            self.nodes[next as usize].prev = prev;
-        } else {
-            self.tail = prev;
-        }
-        let old_head = self.head;
-        self.nodes[slot as usize].prev = NONE;
-        self.nodes[slot as usize].next = old_head;
-        if old_head != NONE {
-            self.nodes[old_head as usize].prev = slot;
-        }
-        self.head = slot;
-    }
-
-    pub(crate) fn get(&mut self, row_id: u32) -> Option<&[u8]> {
-        if self.cap == 0 {
-            return None;
-        }
-        let &slot = self.index.get(&row_id)?;
-        self.move_to_front(slot);
-        let off = slot as usize * self.head_dim;
-        Some(&self.slab[off..off + self.head_dim])
-    }
-
-    pub(crate) fn insert(&mut self, row_id: u32, raw: &[u8]) {
-        if self.cap == 0 || raw.len() != self.head_dim {
-            return;
-        }
-        if let Some(&slot) = self.index.get(&row_id) {
-            let off = slot as usize * self.head_dim;
-            self.slab[off..off + self.head_dim].copy_from_slice(raw);
-            self.move_to_front(slot);
-            return;
-        }
-        if self.nodes.len() < self.cap {
-            if self.nodes.len() == self.nodes.capacity() {
-                // Bounded geometric growth avoids both eager allocation on small tables
-                // and Vec 2x overshoot past the configured MiB cap.
-                let next_cap = (self.nodes.capacity().max(64) * 2).min(self.cap);
-                let add = next_cap - self.nodes.len();
-                self.nodes.reserve_exact(add);
-                self.slab.reserve_exact(add * self.head_dim);
-            }
-            let slot = self.nodes.len() as u32;
-            let old_head = self.head;
-            self.nodes.push(LruNode {
-                key: row_id,
-                prev: NONE,
-                next: old_head,
-            });
-            self.slab.extend_from_slice(raw);
-            if old_head != NONE {
-                self.nodes[old_head as usize].prev = slot;
-            } else {
-                self.tail = slot;
-            }
-            self.head = slot;
-            self.index.insert(row_id, slot);
-            return;
-        }
-        let slot = self.tail;
-        let evicted = self.nodes[slot as usize].key;
-        self.index.remove(&evicted);
-        self.nodes[slot as usize].key = row_id;
-        let off = slot as usize * self.head_dim;
-        self.slab[off..off + self.head_dim].copy_from_slice(raw);
-        self.index.insert(row_id, slot);
-        self.move_to_front(slot);
-    }
 }
 
 pub(crate) fn parse_cache_mb(raw: Option<&str>) -> Result<usize> {
@@ -1592,6 +1395,12 @@ impl F8Table {
         )
     }
 
+    /// Evict cached rows under memory pressure down to `target_bytes`
+    /// (`0` releases all backing slab/index allocations).
+    pub fn evict_cache_to(&self, target_bytes: usize) -> usize {
+        lock(&self.shared.cache).evict_to(target_bytes)
+    }
+
     #[cfg(test)]
     pub(crate) fn cache_len(&self) -> usize {
         lock(&self.shared.cache).len()
@@ -1835,6 +1644,9 @@ impl F8Table {
         }
 
         let miss_ids: Vec<u32> = misses.iter().map(|&(_, id)| id).collect();
+        if !miss_ids.is_empty() {
+            self.shared.shards.verify_shard_fd(self.shared.shard)?;
+        }
         let raw_spans = coalesce_spans(&miss_ids, self.shared.base, rb, self.shared.file_len);
         let n_spans = raw_spans.len();
         let mut spans = Vec::with_capacity(n_spans);
@@ -2105,7 +1917,7 @@ mod unit_tests {
         threads: usize,
         cache_rows: usize,
     ) -> (Temp, Vec<u8>, EngramConfig, F8Table, Arc<ShardSet>) {
-        let stride = 2 * (PAGE / HD as u64);
+        let stride = 4 * (PAGE / HD as u64);
         let sizes = [stride; 16];
         let mut acc = 0u64;
         let offsets: Vec<u64> = sizes

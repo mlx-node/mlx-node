@@ -1529,7 +1529,12 @@ impl Inner {
             // The state's draft history replaces whatever an earlier turn of
             // this sequence left: the restored turn drafts as a cold one.
             match (&cell.draft, self.has_mtp) {
-                (Some(draft), true) => self.mtp.restore(seq, draft, &tokens[..hit.depth], grid)?,
+                (Some(draft), true) => {
+                    self.mtp.restore(seq, draft, &tokens[..hit.depth], grid)?;
+                    if self.decoder.weights.inline_mtp_block.is_some() {
+                        self.mtp.seed_copy_history(seq, &tokens[..hit.depth]);
+                    }
+                }
                 _ => self.mtp.forget(seq),
             }
             let mark = entry.mark();
@@ -4550,6 +4555,21 @@ impl HybridSchedulerBackend for Inner {
     }
     fn supports_scheduled_speculation(&self) -> bool {
         self.has_mtp || self.draft.is_some()
+    }
+    fn scheduled_draft_allowance(&self, params: &crate::engine::params::ChatParams) -> u32 {
+        if self.draft.is_none()
+            && self.decoder.weights.inline_mtp_block.is_some()
+            && !params.mtp_adaptive_depth
+            && crate::sampling::is_greedy_temperature(
+                params
+                    .sampling_config
+                    .and_then(|c| c.temperature)
+                    .unwrap_or(1.0),
+            )
+        {
+            return (super::decoder::DRAFT_VERIFY_ROWS - 1) as u32;
+        }
+        params.mtp_depth as u32
     }
     fn ownerless_session_in_owner_tables(&self) -> bool {
         true

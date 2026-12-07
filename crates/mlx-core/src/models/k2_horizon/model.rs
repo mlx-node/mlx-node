@@ -1214,6 +1214,16 @@ impl ChatBackend for K2Inner {
         tok.apply_chat_template_with_config(messages, true, &config, preserve_thinking)
     }
 
+    fn prompt_prerenderer(&self) -> Option<crate::engine::prerender::PromptPrerenderer> {
+        let tok = self.tokenizer().ok()?;
+        Some(crate::engine::prerender::PromptPrerenderer::new(
+            tok,
+            crate::engine::prerender::PromptDialect::K2Horizon,
+            self.uses_jinja_continuation(),
+            Self::REASONING_CLOSE_TAG,
+        ))
+    }
+
     /// K2's canonical close tag — the one history replays land on
     /// (`reasoning_content` always re-renders inside `<ifm|think>`).
     /// Turns generated under `think_fast`/`think_faster` carry a different
@@ -1562,7 +1572,7 @@ impl K2HorizonModel {
         config: Option<ChatConfig>,
     ) -> Result<(
         ChatStreamHandle,
-        tokio::sync::mpsc::Receiver<Result<ChatStreamChunk>>,
+        crate::model_thread::StreamRx<ChatStreamChunk>,
     )> {
         let config = config.unwrap_or_default();
         let (plumbing, stream_rx) = crate::engine::napi_glue::chat_stream_plumbing();
@@ -1589,7 +1599,7 @@ impl K2HorizonModel {
         config: Option<ChatConfig>,
     ) -> Result<(
         ChatStreamHandle,
-        tokio::sync::mpsc::Receiver<Result<ChatStreamChunk>>,
+        crate::model_thread::StreamRx<ChatStreamChunk>,
     )> {
         let config = config.unwrap_or_default();
         let (plumbing, stream_rx) = crate::engine::napi_glue::chat_stream_plumbing();

@@ -110,6 +110,22 @@ impl Runtime {
             receiver: Mutex::new(Some(receiver)),
         })
     }
+    pub fn is_healthy(&self) -> bool {
+        self.handle
+            .thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|t| t.is_healthy())
+    }
+    pub fn panic_reason(&self) -> Option<String> {
+        self.handle
+            .thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|t| t.panic_reason())
+    }
     pub fn dispose<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, ()>> {
         let handle = self.handle.clone();
         handle.shutdown.store(true, Ordering::Release);

@@ -78,6 +78,17 @@ export declare class ChatStreamHandle {
    * flag the decode loops read.
    */
   stop(): void;
+  /**
+   * Enable pull-based credit flow control between the JS async generator
+   * and the Tokio-to-NAPI forwarding pump. Until called, legacy direct NAPI
+   * consumers keep unbounded credit so they never stall waiting for acks.
+   */
+  enableFlowControl(window: number): void;
+  /**
+   * Return `count` event credits after the JS consumer finishes yielding
+   * delta events, waking the forwarding pump if it was paused on backpressure.
+   */
+  ackEvents(count: number): void;
   /** Snapshot of the turn's prefill/decode progress. */
   progress(): ChatStreamProgress;
 }
@@ -138,6 +149,16 @@ export declare class DeepseekV41Model {
   /** Prompt and generated ids of the last completed turn, if any. */
   lastTurnTokenIds(): DeepseekV41TurnTokenIds | null;
   residencyInfo(): DeepseekV41ResidencyInfo;
+  /**
+   * Lock-free model-thread health probe for `/readyz` and `/health`.
+   * Never touches the MLX allocator, locks, or model-thread channel.
+   */
+  isModelThreadHealthy(): boolean;
+  /**
+   * Diagnostic reason if the model thread panicked or exited
+   * unexpectedly, else `null`.
+   */
+  modelThreadPanicReason(): string | null;
   /** Snapshot scheduler occupancy and paged-pool admission telemetry. */
   schedulerStats(): Promise<SchedulerStats>;
   /**
@@ -362,6 +383,16 @@ export declare class Gemma4Model {
   hasMtpWeights(): boolean;
   /** Load a Gemma4 model from a directory. */
   static load(modelPath: string, options?: Gemma4LoadOptions | undefined | null): Promise<Gemma4Model>;
+  /**
+   * Lock-free model-thread health probe for `/readyz` and `/health`.
+   * Never touches the MLX allocator, locks, or model-thread channel.
+   */
+  isModelThreadHealthy(): boolean;
+  /**
+   * Diagnostic reason if the model thread panicked or exited
+   * unexpectedly, else `null`.
+   */
+  modelThreadPanicReason(): string | null;
   /** Snapshot scheduler occupancy and paged-pool admission telemetry. */
   schedulerStats(): Promise<SchedulerStats>;
   /**
@@ -749,6 +780,16 @@ export declare class HyV4FlashModel {
   /** Prompt and generated ids of the last completed turn, if any. */
   lastTurnTokenIds(): HyV4FlashTurnTokenIds | null;
   residencyInfo(): HyV4FlashResidencyInfo;
+  /**
+   * Lock-free model-thread health probe for `/readyz` and `/health`.
+   * Never touches the MLX allocator, locks, or model-thread channel.
+   */
+  isModelThreadHealthy(): boolean;
+  /**
+   * Diagnostic reason if the model thread panicked or exited
+   * unexpectedly, else `null`.
+   */
+  modelThreadPanicReason(): string | null;
   /** Snapshot scheduler occupancy and paged-pool admission telemetry. */
   schedulerStats(): Promise<SchedulerStats>;
   /**
@@ -893,6 +934,16 @@ export declare class Inkling2Model {
    * and exits before this promise resolves; every later call fails.
    */
   dispose(): Promise<void>;
+  /**
+   * Lock-free model-thread health probe for `/readyz` and `/health`.
+   * Never touches the MLX allocator, locks, or model-thread channel.
+   */
+  isModelThreadHealthy(): boolean;
+  /**
+   * Diagnostic reason if the model thread panicked or exited
+   * unexpectedly, else `null`.
+   */
+  modelThreadPanicReason(): string | null;
   /** Snapshot scheduler occupancy and paged-pool admission telemetry. */
   schedulerStats(): Promise<SchedulerStats>;
   /**
@@ -977,6 +1028,8 @@ export declare class JinaRerankerModel {
   static load(modelPath: string, optionsJson?: string | undefined | null): Promise<JinaRerankerModel>;
   get infoJson(): string;
   startRerank(requestJson: string): JinaRerankerTask;
+  isModelThreadHealthy(): boolean;
+  modelThreadPanicReason(): string | null;
   dispose(): Promise<undefined>;
 }
 
@@ -1012,6 +1065,16 @@ export declare class K2HorizonModel {
   maxConcurrentSequences(): number;
   /** Estimated number of model parameters. */
   numParameters(): number;
+  /**
+   * Lock-free model-thread health probe for `/readyz` and `/health`.
+   * Never touches the MLX allocator, locks, or model-thread channel.
+   */
+  isModelThreadHealthy(): boolean;
+  /**
+   * Diagnostic reason if the model thread panicked or exited
+   * unexpectedly, else `null`.
+   */
+  modelThreadPanicReason(): string | null;
   /** Snapshot scheduler occupancy and paged-pool admission telemetry. */
   schedulerStats(): Promise<SchedulerStats>;
   /**
@@ -1128,6 +1191,16 @@ export declare class Lfm2Model {
   maxConcurrentSequences(): number;
   /** Estimated number of model parameters. */
   numParameters(): number;
+  /**
+   * Lock-free model-thread health probe for `/readyz` and `/health`.
+   * Never touches the MLX allocator, locks, or model-thread channel.
+   */
+  isModelThreadHealthy(): boolean;
+  /**
+   * Diagnostic reason if the model thread panicked or exited
+   * unexpectedly, else `null`.
+   */
+  modelThreadPanicReason(): string | null;
   /** Snapshot scheduler occupancy and paged-pool admission telemetry. */
   schedulerStats(): Promise<SchedulerStats>;
   /**
@@ -1220,6 +1293,16 @@ export declare class MuseGlimmerModel {
    * `effective_window_tokens` is min(trained, live pool).
    */
   contextLimits(): MuseGlimmerContextLimits;
+  /**
+   * Lock-free model-thread health probe for `/readyz` and `/health`.
+   * Never touches the MLX allocator, locks, or model-thread channel.
+   */
+  isModelThreadHealthy(): boolean;
+  /**
+   * Diagnostic reason if the model thread panicked or exited
+   * unexpectedly, else `null`.
+   */
+  modelThreadPanicReason(): string | null;
   /** Snapshot scheduler occupancy and paged-pool admission telemetry. */
   schedulerStats(): Promise<SchedulerStats>;
   /**
@@ -1594,6 +1677,16 @@ export declare class NemotronHModel {
   maxConcurrentSequences(): number;
   /** Estimated number of model parameters. */
   numParameters(): number;
+  /**
+   * Lock-free model-thread health probe for `/readyz` and `/health`.
+   * Never touches the MLX allocator, locks, or model-thread channel.
+   */
+  isModelThreadHealthy(): boolean;
+  /**
+   * Diagnostic reason if the model thread panicked or exited
+   * unexpectedly, else `null`.
+   */
+  modelThreadPanicReason(): string | null;
   /** Snapshot scheduler occupancy and paged-pool admission telemetry. */
   schedulerStats(): Promise<SchedulerStats>;
   /**
@@ -1878,6 +1971,8 @@ export declare class QianfanOCRModel {
     maxNewTokens?: number | undefined | null,
     temperature?: number | undefined | null,
   ): Promise<Array<number>>;
+  isModelThreadHealthy(): boolean;
+  modelThreadPanicReason(): string | null;
   /**
    * Reset KV caches and token history. Async so a reset queued behind
    * an in-flight turn parks a tokio future, never the Node event loop
@@ -2057,6 +2152,16 @@ export declare class Qwen35Model {
    * and exits; every later call fails.
    */
   dispose(): Promise<void>;
+  /**
+   * Lock-free model-thread health probe for `/readyz` and `/health`.
+   * Never touches the MLX allocator, locks, or model-thread channel.
+   */
+  isModelThreadHealthy(): boolean;
+  /**
+   * Diagnostic reason if the model thread panicked or exited
+   * unexpectedly, else `null`.
+   */
+  modelThreadPanicReason(): string | null;
   /** Snapshot scheduler occupancy and paged-pool admission telemetry. */
   schedulerStats(): Promise<SchedulerStats>;
   /**
@@ -2244,6 +2349,16 @@ export declare class Qwen35MoeModel {
    * Dispatches to model thread.
    */
   closeCache(deadlineMs: number): Promise<boolean>;
+  /**
+   * Lock-free model-thread health probe for `/readyz` and `/health`.
+   * Never touches the MLX allocator, locks, or model-thread channel.
+   */
+  isModelThreadHealthy(): boolean;
+  /**
+   * Diagnostic reason if the model thread panicked or exited
+   * unexpectedly, else `null`.
+   */
+  modelThreadPanicReason(): string | null;
   /** Snapshot scheduler occupancy and paged-pool admission telemetry. */
   schedulerStats(): Promise<SchedulerStats>;
   /**
@@ -2343,6 +2458,8 @@ export declare class Qwen3AsrModel {
    * observe native completion before releasing an inference lease.
    */
   startTranscription(audio: Float32Array, options?: Qwen3AsrTranscribeOptions | undefined | null): Qwen3AsrTask;
+  isModelThreadHealthy(): boolean;
+  modelThreadPanicReason(): string | null;
   dispose(): Promise<undefined>;
   createStream(options?: Qwen3AsrStreamOptions | undefined | null): Promise<Qwen3AsrStream>;
 }
@@ -2496,6 +2613,16 @@ export declare class Qwen3Model {
     enableThinking?: boolean | undefined | null,
     reasoningEffort?: string | undefined | null,
   ): Promise<Uint32Array>;
+  /**
+   * Lock-free model-thread health probe for `/readyz` and `/health`.
+   * Never touches the MLX allocator, locks, or model-thread channel.
+   */
+  isModelThreadHealthy(): boolean;
+  /**
+   * Diagnostic reason if the model thread panicked or exited
+   * unexpectedly, else `null`.
+   */
+  modelThreadPanicReason(): string | null;
   /** Snapshot scheduler occupancy and paged-pool admission telemetry. */
   schedulerStats(): Promise<SchedulerStats>;
   /**
@@ -2658,6 +2785,16 @@ export declare class Qwen3MoeModel {
    * router gates, routed experts, and any dense MLP layers.
    */
   numParameters(): number;
+  /**
+   * Lock-free model-thread health probe for `/readyz` and `/health`.
+   * Never touches the MLX allocator, locks, or model-thread channel.
+   */
+  isModelThreadHealthy(): boolean;
+  /**
+   * Diagnostic reason if the model thread panicked or exited
+   * unexpectedly, else `null`.
+   */
+  modelThreadPanicReason(): string | null;
   /** Snapshot scheduler occupancy and paged-pool admission telemetry. */
   schedulerStats(): Promise<SchedulerStats>;
   /**
@@ -2936,6 +3073,16 @@ export declare class Qwen4ExpModel {
   maxConcurrentSequences(): number;
   contextLimits(): Qwen4ExpContextLimits;
   getConfig(): any;
+  /**
+   * Lock-free model-thread health probe for `/readyz` and `/health`.
+   * Never touches the MLX allocator, locks, or model-thread channel.
+   */
+  isModelThreadHealthy(): boolean;
+  /**
+   * Diagnostic reason if the model thread panicked or exited
+   * unexpectedly, else `null`.
+   */
+  modelThreadPanicReason(): string | null;
   /** Snapshot scheduler occupancy and paged-pool admission telemetry. */
   schedulerStats(): Promise<SchedulerStats>;
   /**
@@ -3177,6 +3324,8 @@ export declare class TtsNativeModel {
   hasVoice(id: string): Promise<boolean>;
   cancelVoicePreparation(): void;
   releaseVoice(id: string): Promise<undefined>;
+  isModelThreadHealthy(): boolean;
+  modelThreadPanicReason(): string | null;
   dispose(): Promise<undefined>;
 }
 
@@ -3290,12 +3439,16 @@ export declare class VLModel {
    * ```
    */
   static load(modelPath: string): Promise<VLModel>;
+  isModelThreadHealthy(): boolean;
+  modelThreadPanicReason(): string | null;
 }
 
 export declare class XlmRobertaRerankerModel {
   static load(modelPath: string, optionsJson?: string | undefined | null): Promise<XlmRobertaRerankerModel>;
   get infoJson(): string;
   startRerank(requestJson: string): XlmRobertaRerankerTask;
+  isModelThreadHealthy(): boolean;
+  modelThreadPanicReason(): string | null;
   dispose(): Promise<undefined>;
 }
 
@@ -6266,6 +6419,34 @@ export interface PrivacyToken {
   score: number;
   start: number;
   end: number;
+}
+
+/**
+ * Read-only snapshot of OS-level process footprint (`proc_pid_rusage`),
+ * host swap usage (`vm.swapusage`), memorystatus level, and `iogpu.wired_limit_mb`.
+ */
+export declare function processMemoryStats(): ProcessMemoryStats;
+
+/**
+ * Snapshot of the process's OS-reported memory footprint and host swap/wired
+ * limits. All byte values are returned as `f64` to avoid BigInt round-trips
+ * in JS (matching `MemoryStats`).
+ */
+export interface ProcessMemoryStats {
+  /** Darwin `ri_phys_footprint` in bytes (0 when unsupported or unavailable). */
+  physFootprint: number;
+  /** Darwin `ri_lifetime_max_phys_footprint` in bytes (0 when unsupported or unavailable). */
+  peakPhysFootprint: number;
+  /** Darwin `ri_diskio_bytesread` in bytes (0 when unsupported or unavailable). */
+  diskReadBytes: number;
+  /** Host `vm.swapusage` used bytes (`None` off macOS or if unreadable). */
+  swapUsed?: number;
+  /** Host `vm.swapusage` total bytes (`None` off macOS or if unreadable). */
+  swapTotal?: number;
+  /** Host `kern.memorystatus_level` percentage (`None` off macOS or if unreadable). */
+  memorystatusLevel?: number;
+  /** Host `iogpu.wired_limit_mb` in bytes when > 0 (`None` when unset/0/off macOS). */
+  iogpuWiredLimit?: number;
 }
 
 export interface ProfilingSession {

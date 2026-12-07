@@ -560,6 +560,21 @@ pub fn set_thread_tf32(mode: Option<bool>) {
     unsafe { sys::mlx_set_thread_tf32(m) }
 }
 
+/// Last thread-local TF32 mode set on this thread via [`set_thread_tf32`].
+pub fn thread_tf32_override() -> Option<bool> {
+    match unsafe { sys::mlx_get_thread_tf32() } {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// Current effective MLX TF32 setting on the calling thread
+/// (`mlx::core::env::enable_tf32()`). Pure CPU; does not touch the GPU.
+pub fn enable_tf32() -> bool {
+    unsafe { sys::mlx_enable_tf32() }
+}
+
 /// Clear MLX's compiler cache (traced computation graphs)
 /// Call this after autograd operations to release traced graph memory
 /// Returns true on success, false on failure (error details printed to stderr)

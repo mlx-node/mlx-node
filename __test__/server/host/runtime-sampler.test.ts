@@ -1392,4 +1392,36 @@ describe('runtime sampler', () => {
     expect(records).toEqual([]);
     expect(readdirSync(dir)).toEqual([]);
   });
+
+  it('includes Darwin physFootprint, peakPhysFootprint, and swapUsed when available', async () => {
+    const records = start([], {
+      processMemory: () => ({
+        physFootprint: 4_000_000_000,
+        peakPhysFootprint: 5_000_000_000,
+        swapUsed: 128_000_000,
+      }),
+    });
+    await landed();
+    const live = readLive();
+    expect(live.mem.physFootprint).toBe(4_000_000_000);
+    expect(live.mem.peakPhysFootprint).toBe(5_000_000_000);
+    expect(live.mem.swapUsed).toBe(128_000_000);
+    const first = samples(records)[0]!;
+    expect(first.physFootprint).toBe(4_000_000_000);
+    expect(first.peakPhysFootprint).toBe(5_000_000_000);
+    expect(first.swapUsed).toBe(128_000_000);
+  });
+
+  it('omits Darwin physFootprint, peakPhysFootprint, and swapUsed when processMemory is unavailable', async () => {
+    const records = start([], { processMemory: () => null });
+    await landed();
+    const live = readLive();
+    expect('physFootprint' in live.mem).toBe(false);
+    expect('peakPhysFootprint' in live.mem).toBe(false);
+    expect('swapUsed' in live.mem).toBe(false);
+    const first = samples(records)[0]!;
+    expect('physFootprint' in first).toBe(false);
+    expect('peakPhysFootprint' in first).toBe(false);
+    expect('swapUsed' in first).toBe(false);
+  });
 });

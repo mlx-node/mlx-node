@@ -921,18 +921,7 @@ impl super::super::super::Inner {
                     return Ok(None);
                 }
                 if slot.lookup_enabled {
-                    let synced = lane.lookup_index.len();
-                    let diverged = synced > token_history.len()
-                        || (synced > 0
-                            && lane.lookup_index.tokens()[synced - 1]
-                                != token_history[synced - 1]);
-                    if diverged {
-                        lane.lookup_index.reset();
-                    }
-                    let synced = lane.lookup_index.len();
-                    if synced < token_history.len() {
-                        lane.lookup_index.append(&token_history[synced..]);
-                    }
+                    lane.lookup_index.sync_history(token_history);
                 }
                 (
                     slot.model.clone(),

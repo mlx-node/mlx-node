@@ -8,6 +8,11 @@ use super::ledger::ClaimClass;
 pub(crate) const HOST_MARGIN_BYTES: u64 = 1 << 30;
 /// Splash `kHostSettleMilliseconds`: host passes are this far apart.
 pub(crate) const HOST_SETTLE_SECONDS: f64 = 1.0;
+/// Maximum time the governor waits for IOGPU/Metal pages to unpin from
+/// `ri_phys_footprint` after draining MLX's free pool or reclaiming memory.
+pub(crate) const IOGPU_UNPIN_SETTLE_MAX_SECONDS: f64 = 0.050;
+/// Poll step while waiting for IOGPU unpin settlement.
+pub(crate) const IOGPU_UNPIN_SETTLE_POLL_SECONDS: f64 = 0.010;
 
 const GIB: u64 = 1 << 30;
 
@@ -236,6 +241,18 @@ pub(crate) fn query_host_memory(pressure: Option<Pressure>) -> Option<HostMemory
 pub(crate) fn query_host_memory(_pressure: Option<Pressure>) -> Option<HostMemory> {
     let host = crate::utils::host::host_memory()?;
     Some(host_memory_from_snapshot(&host))
+}
+
+/// Host `iogpu.wired_limit_mb` converted to bytes when configured (> 0).
+pub(crate) fn query_iogpu_wired_limit() -> Option<u64> {
+    crate::utils::host::iogpu_wired_limit_bytes()
+}
+
+/// Process physical memory footprint (`ri_phys_footprint`) in bytes when
+/// measurable (> 0).
+pub(crate) fn query_phys_footprint() -> Option<u64> {
+    let (phys, _, _) = crate::utils::host::rusage();
+    (phys > 0).then_some(phys)
 }
 
 /// Splash `MemoryGovernor::HostRule`: the host's one rule at its latest

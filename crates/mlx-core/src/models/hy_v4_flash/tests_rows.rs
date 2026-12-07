@@ -9,7 +9,8 @@ use serde_json::Value;
 use super::f8::{decode, decode_f8_rows, is_nan_code};
 use super::rows::{
     DEFAULT_ENGRAM_CACHE_MB, DEFAULT_ENGRAM_THREADS, EngramRows, F8RowCache, F8Table,
-    MAX_COALESCE_BYTES, PageSpan, ResidentF8Table, coalesce_spans, parse_cache_mb, prove_f8_extent,
+    MAX_COALESCE_BYTES, MAX_COALESCE_GAP, PageSpan, ResidentF8Table, coalesce_spans,
+    parse_cache_mb, prove_f8_extent,
 };
 use super::scan::{ENGRAM_TABLE, Located};
 use super::store::unchanged_since_open;
@@ -396,12 +397,22 @@ fn coalesce_spans_merges_across_16k_straddling_and_splits_at_max_bytes() {
     let s = coalesce_spans(&[2, 0, 1, 2, 0], base, HD, base + 512 * 1024);
     assert_eq!(s, [span(0, 2 * P, &[0, 1, 2])]);
 
+    // Gap = 16 KiB (<= 32 KiB MAX_COALESCE_GAP) bridges [0, 2P] and [3P, 4P];
+    // Gap = 48 KiB (> 32 KiB) between [0, 4P] and [7P, 8P] splits into a 2nd span.
+    assert_eq!(MAX_COALESCE_GAP, 2 * P);
     let rpp = (P / HD as u64) as u32;
-    let s = coalesce_spans(&[3 * rpp, rpp, 0], 0, HD, 8 * P);
+    let s = coalesce_spans(&[7 * rpp, 3 * rpp, rpp, 0], 0, HD, 10 * P);
     assert_eq!(
         s,
-        [span(0, 2 * P, &[0, rpp]), span(3 * P, 4 * P, &[3 * rpp])]
+        [
+            span(0, 4 * P, &[0, rpp, 3 * rpp]),
+            span(7 * P, 8 * P, &[7 * rpp])
+        ]
     );
+
+    // Exact 32 KiB gap ([0, P] to [3P, 4P]) bridges cleanly into [0, 4P].
+    let s32 = coalesce_spans(&[3 * rpp, 0], 0, HD, 8 * P);
+    assert_eq!(s32, [span(0, 4 * P, &[0, 3 * rpp])]);
 
     let p17: Vec<u32> = (0..17).map(|p| p * rpp).collect();
     let s = coalesce_spans(&p17, 0, HD, 32 * P);
@@ -535,8 +546,9 @@ fn prefetch_take_matches_rows_cancel_drop_and_4_layer_fifo() {
     );
     assert!(t.prefetch_rows(&[]).unwrap().wait().unwrap().is_empty());
 
-    // 4-Engram-layer table spanning 64 distinct 16 KiB pages (1 MiB) for cancel drop + FIFO.
-    let stride = 2 * (PAGE / HD as u64);
+    // 4-Engram-layer table spanning 64 distinct 16 KiB pages (1 MiB) with 48 KiB
+    // gaps (> MAX_COALESCE_GAP = 32 KiB) between head offsets for cancel drop + FIFO.
+    let stride = 4 * (PAGE / HD as u64);
     let cfg_4 = engram_cfg(&[1, 11, 21, 31], &[stride; 16]);
     let (n4, codes_4) = (16 * stride, codes_for(16 * stride, 77));
     let path_4 = tmp.write("table4.gguf", &codes_4);
@@ -590,4 +602,36 @@ fn prefetch_take_matches_rows_cancel_drop_and_4_layer_fifo() {
             assert_eq!(t4.cache_len(), 16);
         }
     }
+}
+
+#[test]
+fn f8_table_evict_to_zero_and_in_place_overwrite_fail_fast() {
+    use std::io::Write;
+    let (tmp, codes, path, t) = open_tmp(89);
+    let ids = layer_ids(0);
+    assert_eq_rows(&t.rows(0, &ids).unwrap(), &codes, &ids);
+    assert!(t.cache_len() > 0);
+    let freed = t.evict_cache_to(0);
+    assert!(freed > 0);
+    assert_eq!(t.cache_len(), 0);
+    // Refills cleanly after evict_to(0).
+    let bytes_before = t.read_stats().0;
+    assert_eq_rows(&t.rows(0, &ids).unwrap(), &codes, &ids);
+    assert!(t.read_stats().0 > bytes_before);
+    assert!(t.cache_len() > 0);
+
+    // Clear cache so next read hits disk, then modify shard in place (fstat changes).
+    t.evict_cache_to(0);
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_len(path.metadata().unwrap().len() - 1).unwrap();
+        f.write_all(&[0x55]).unwrap();
+        f.sync_all().unwrap();
+    }
+    let msg = err(t.rows(0, &ids));
+    assert!(
+        msg.contains("modified in place"),
+        "expected in-place overwrite error, got: {msg}"
+    );
+    drop(tmp);
 }

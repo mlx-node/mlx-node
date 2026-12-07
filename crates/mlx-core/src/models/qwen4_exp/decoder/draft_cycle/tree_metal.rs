@@ -2474,17 +2474,7 @@ impl Inner {
                 return Ok(None);
             }
             if lookup_enabled {
-                let synced = lane.lookup_index.len();
-                let diverged = synced > req.token_history.len()
-                    || (synced > 0
-                        && lane.lookup_index.tokens()[synced - 1] != req.token_history[synced - 1]);
-                if diverged {
-                    lane.lookup_index.reset();
-                }
-                let synced = lane.lookup_index.len();
-                if synced < req.token_history.len() {
-                    lane.lookup_index.append(&req.token_history[synced..]);
-                }
+                lane.lookup_index.sync_history(req.token_history);
             }
             prepare_tree_lookup(&lane.lookup_index, lookup_enabled, req.max_depth)
         };

@@ -1799,6 +1799,7 @@ pub(super) mod tests {
             turn_history_pin: None,
             clock: Default::default(),
             prompt_parts: None,
+            stream_stalled_since: None,
         };
         let cached = if reuse {
             payload.prefix.effective_cached_prefix_len() as u32

@@ -3,6 +3,7 @@
 
 pub mod auxiliary;
 pub mod config;
+pub mod copy_history;
 pub mod decoder;
 pub mod gguf;
 pub mod live;
@@ -14,6 +15,7 @@ pub mod mtp;
 #[cfg(unix)]
 pub mod packed_cache;
 pub mod paged;
+pub mod precision;
 pub mod prefix_disk;
 pub mod prefix_state;
 pub mod route_plan;
@@ -47,11 +49,12 @@ pub use load_plan::{Qwen4ExpContextEstimate, estimate_qwen4_exp_context_window};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use memory::{draft_state_bytes, flash_next_config, prefill_scratch, row_state_bytes};
 
-/// MLX's own `MLX_ENABLE_TF32` (default on). The NAX kernels refuse TF32-off
-/// processes in C++; the Rust callers check the same setting first so a
-/// refused window is never entered tentatively.
+/// MLX's own `MLX_ENABLE_TF32` (default on), governed by [`precision::Plan`].
+/// The NAX kernels refuse TF32-off processes in C++; the Rust callers check
+/// the same setting first so a refused window is never entered tentatively.
+#[inline]
 pub fn tf32_enabled() -> bool {
-    std::env::var_os("MLX_ENABLE_TF32").is_none_or(|value| value != "0")
+    precision::Plan::current().allow_tf32()
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -74,28 +77,28 @@ pub fn with_cuda_qwen4_fast<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Whether Wave A fused CUDA kernels for `qwen4_exp` are enabled.
-///
-/// Default on whenever CUDA GPU execution is active; set `MLX_QWEN4_CUDA_FAST=0`
-/// to fall back to the Phase 0 generic MLX path for A/B parity testing.
+/// Pure-CPU route predicate backing [`cuda_qwen4_fast_enabled`]: honors the
+/// test override [`with_cuda_qwen4_fast`], then [`precision::Plan::current`]
+/// (which mirrors `MLX_QWEN4_CUDA_FAST` and caches in a `OnceLock` outside tests).
 #[inline]
-pub fn cuda_qwen4_fast_enabled() -> bool {
-    if !crate::accelerator::cuda_ops_available() {
+pub(crate) fn cuda_qwen4_fast_enabled_for(cuda_available: bool) -> bool {
+    if !cuda_available {
         return false;
     }
     #[cfg(any(test, feature = "test-hooks"))]
     if let Some(val) = CUDA_QWEN4_FAST_OVERRIDE.with(|c| c.get()) {
         return val;
     }
-    #[cfg(any(test, feature = "test-hooks"))]
-    {
-        std::env::var_os("MLX_QWEN4_CUDA_FAST").is_none_or(|v| v != "0")
-    }
-    #[cfg(not(any(test, feature = "test-hooks")))]
-    {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| std::env::var_os("MLX_QWEN4_CUDA_FAST").is_none_or(|v| v != "0"))
-    }
+    precision::Plan::current().allow_cuda_fast()
+}
+
+/// Whether Wave A fused CUDA kernels for `qwen4_exp` are enabled.
+///
+/// Default on whenever CUDA GPU execution is active; set `MLX_QWEN4_CUDA_FAST=0`
+/// or `MLX_QWEN4_PLAN=exact` to fall back to the Phase 0 generic MLX path.
+#[inline]
+pub fn cuda_qwen4_fast_enabled() -> bool {
+    cuda_qwen4_fast_enabled_for(crate::accelerator::cuda_ops_available())
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -962,12 +965,22 @@ impl ChatBackend for Inner {
         crate::engine::params::apply_generation_defaults(&mut config, &self.defaults);
         let mut params = crate::engine::params::extract_chat_params(&config);
         let drafted = self.draft.is_some();
+        let inline_mtp = !drafted && self.decoder.weights.inline_mtp_block.is_some();
         let max_depth = if drafted {
             decoder::DRAFT_VERIFY_ROWS - 1
         } else {
             3
         };
-        let unset_depth = if drafted { max_depth } else { 2 };
+        let unset_depth = if drafted {
+            max_depth
+        } else if inline_mtp {
+            // Updated Dec-7 official Qwen4 inline `blk.40` MTP weights sustain
+            // ~3.0-3.3 tok/step at depth = 3 (+18.5% at 8K, +10.6% at 128K vs
+            // depth = 1 once `blk.40` runs in direct residency with flat draft KV).
+            3
+        } else {
+            2
+        };
         // Clamp from the RAW `config.mtp_depth` (not `params.mtp_depth`, which
         // `extract_chat_params` caps at 5 for native MTP verify-FFI), matching
         // `gemma4`, `inkling2`, and `hy_v4_flash` so DFlash2 `mtpDepth = 7`
@@ -1532,6 +1545,9 @@ impl Qwen4ExpModel {
         let leased_assets_init = std::sync::Arc::clone(&leased_assets);
         let (thread, ready) = ModelThread::spawn_with_scheduler(
             move || {
+                // Propagate `MLX_QWEN4_PLAN` (including MLX thread TF32) onto the
+                // dedicated model thread before any weight load or forward ops.
+                let _ = precision::Plan::current();
                 let path = PathBuf::from(model_path);
                 let mut weights = weights::Store::open(&path)?;
                 let mut config = load_plan::checkpoint_config(&weights, &path)?;

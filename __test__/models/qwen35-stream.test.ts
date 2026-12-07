@@ -396,6 +396,77 @@ describe('_runChatStream bridge', () => {
     expect(cancel).toHaveBeenCalledTimes(1);
   });
 
+  it('uses credit-based flow control without aborting when the handle exposes enableFlowControl/ackEvents', async () => {
+    const cancel = vi.fn();
+    let windowSize = Number.POSITIVE_INFINITY;
+    let inFlight = 0;
+    const enableFlowControl = vi.fn((w: number) => {
+      windowSize = w;
+    });
+    let callback!: (err: Error | null, chunk: ChatStreamChunk) => void;
+    let nextToSend = 0;
+    const totalDeltas = 120;
+    const pumpMore = (): void => {
+      while (nextToSend < totalDeltas && inFlight < windowSize) {
+        inFlight += 1;
+        const idx = nextToSend;
+        nextToSend += 1;
+        callback(null, { text: String(idx), done: false } as ChatStreamChunk);
+      }
+      if (nextToSend === totalDeltas) {
+        nextToSend += 1;
+        callback(null, {
+          text: '',
+          done: true,
+          finishReason: 'stop',
+          toolCalls: [],
+          thinkingEnabled: false,
+          numTokens: totalDeltas,
+          rawText: '',
+        } as ChatStreamChunk);
+      }
+    };
+    const ackEvents = vi.fn((count: number) => {
+      inFlight = Math.max(0, inFlight - count);
+      pumpMore();
+    });
+
+    const gen = _runChatStream((cb) => {
+      callback = cb;
+      return Promise.resolve({
+        cancel,
+        enableFlowControl,
+        ackEvents,
+      } as unknown as ChatStreamHandle);
+    });
+
+    const first = gen.next();
+    await Promise.resolve();
+    expect(enableFlowControl).toHaveBeenCalledWith(64);
+
+    // Fill the initial 64-event window while consumer is paused.
+    pumpMore();
+    expect(nextToSend).toBe(64);
+    expect(inFlight).toBe(64);
+    expect(cancel).not.toHaveBeenCalled();
+
+    // Now drain all 120 deltas + terminal event cleanly.
+    const received: string[] = [];
+    const firstResult = await first;
+    expect(firstResult.done).toBe(false);
+    received.push(firstResult.value.text);
+    for await (const event of gen) {
+      if (!event.done) {
+        received.push(event.text);
+      } else {
+        expect(event.numTokens).toBe(totalDeltas);
+      }
+    }
+    expect(received.length).toBe(totalDeltas);
+    expect(ackEvents).toHaveBeenCalledTimes(totalDeltas);
+    expect(cancel).toHaveBeenCalledTimes(1); // finally cleanup
+  });
+
   it('fills the progress ref once the native handle resolves and clears it when the stream ends', async () => {
     const snapshot = { phase: 'prefill', prefillTotal: 10, prefillDone: 4 } as ChatStreamProgress;
     const progress = vi.fn(() => snapshot);

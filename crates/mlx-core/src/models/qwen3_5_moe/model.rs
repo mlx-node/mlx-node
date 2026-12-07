@@ -328,7 +328,7 @@ impl Qwen3_5MoeModel {
         config: Option<ChatConfig>,
     ) -> Result<(
         ChatStreamHandle,
-        tokio::sync::mpsc::Receiver<Result<ChatStreamChunk>>,
+        crate::model_thread::StreamRx<ChatStreamChunk>,
     )> {
         let config = config.unwrap_or_default();
         let (plumbing, stream_rx) = crate::engine::napi_glue::chat_stream_plumbing();
@@ -356,7 +356,7 @@ impl Qwen3_5MoeModel {
         config: Option<ChatConfig>,
     ) -> Result<(
         ChatStreamHandle,
-        tokio::sync::mpsc::Receiver<Result<ChatStreamChunk>>,
+        crate::model_thread::StreamRx<ChatStreamChunk>,
     )> {
         let config = config.unwrap_or_default();
         let (plumbing, stream_rx) = crate::engine::napi_glue::chat_stream_plumbing();

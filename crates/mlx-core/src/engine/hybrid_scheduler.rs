@@ -63,6 +63,41 @@ use crate::engine::types::{ChatConfig, ChatResult, ChatStreamChunk};
 use crate::model_thread::{LoopControl, ResponseTx, StreamTx};
 use crate::sampling::{check_repetition_cutoff, sample};
 use crate::stream::{DeviceType, Stream, StreamContext, WiredResidency};
+
+/// Default per-lane backpressure stall timeout (`35_000 ms` = server's 30s
+/// `DEFAULT_SSE_DRAIN_TIMEOUT_MS` + 5s grace so the HTTP SSE writer closes
+/// cleanly first while direct JS/native consumers still get a hard backstop).
+const DEFAULT_STREAM_STALL_TIMEOUT_MS: u64 = 35_000;
+const SSE_DRAIN_GRACE_MS: u64 = 5_000;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_STREAM_STALL_TIMEOUT: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Resolve the maximum duration a single streaming lane may remain
+/// backpressure-paused before the scheduler aborts ONLY that lane and reclaims
+/// its KV/recurrent/governor resources.
+pub(crate) fn stream_stall_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(override_timeout) = TEST_STREAM_STALL_TIMEOUT.with(|cell| cell.get()) {
+        return override_timeout;
+    }
+    if let Ok(raw) = std::env::var("MLX_STREAM_STALL_TIMEOUT_MS")
+        && let Ok(ms) = raw.trim().parse::<u64>()
+        && ms > 0
+    {
+        return Duration::from_millis(ms);
+    }
+    if let Ok(raw) = std::env::var("MLX_SSE_DRAIN_TIMEOUT_MS")
+        && let Ok(ms) = raw.trim().parse::<u64>()
+        && ms > 0
+    {
+        return Duration::from_millis(ms.saturating_add(SSE_DRAIN_GRACE_MS));
+    }
+    Duration::from_millis(DEFAULT_STREAM_STALL_TIMEOUT_MS)
+}
 use crate::tokenizer::Qwen3Tokenizer;
 use crate::transformer::paged_kv_cache_adapter::BlockRefusal;
 use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, RestoreUploadBudget, SeqId};
@@ -621,6 +656,14 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
     fn run_paged_decode_step_batched(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray>;
     fn supports_scheduled_speculation(&self) -> bool {
         false
+    }
+    /// Maximum total draft tokens this backend may propose on a speculative
+    /// decode step (default: `params.mtp_depth`). Models that extend neural
+    /// MTP drafts with bounded zero-cost n-gram copy continuations return a
+    /// higher verify-width ceiling while keeping `params.mtp_depth` as the
+    /// neural pass count.
+    fn scheduled_draft_allowance(&self, params: &engine::params::ChatParams) -> u32 {
+        params.mtp_depth as u32
     }
     fn supports_adaptive_scheduled_speculation(&self) -> bool {
         false
@@ -1263,6 +1306,10 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
     ) {
         match command {
             ModelCommand::Chat(chat) => self.execute_chat_barrier(*chat, owners),
+            ModelCommand::PrerenderedChat { cmd, prerendered } => {
+                let _scope = crate::engine::cmd::BarrierPrerenderScope::enter(prerendered);
+                self.execute_chat_barrier(*cmd, owners);
+            }
             other => handle_model_command(self, other),
         }
     }
@@ -2008,6 +2055,13 @@ impl ScheduledReply {
         }
     }
 
+    pub(crate) fn stream_tx(&self) -> Option<&StreamTx<ChatStreamChunk>> {
+        match self {
+            Self::Sync(_) => None,
+            Self::Stream(stream) => Some(stream),
+        }
+    }
+
     pub(crate) fn send_error(self, error: Error, cancelled: &AtomicBool) {
         match self {
             Self::Sync(reply) => {
@@ -2090,6 +2144,9 @@ pub struct ScheduledTurn<P> {
     pub(crate) clock: TurnClock,
     /// The admitted render's count; a sync reply settles it.
     pub(crate) prompt_parts: Option<engine::prompt_parts::PendingPromptParts>,
+    /// When this streaming lane first paused on downstream backpressure;
+    /// cleared once the mailbox drains below its low-water mark.
+    pub(crate) stream_stalled_since: Option<Instant>,
 }
 
 /// A scheduled request's clocks: what held it before its first tokens
@@ -4061,6 +4118,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         let mut scheduler =
             Scheduler::new(max_num_seqs, PREFILL_CHUNK_ROWS).map_err(Error::from_reason)?;
         if !scratch {
+            crate::model_thread::register_current_thread_prerenderer_with(|| {
+                inner.prompt_prerenderer()
+            });
             if let Some(config) = inner.measured_prefill_cut() {
                 scheduler = scheduler.with_measured_prefill_cut(config);
             }
@@ -4495,9 +4555,20 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         }
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     fn prepare_chat(
         &mut self,
         command: ChatCmd,
+        arrival: Arrival,
+        allow_concurrent_speculative: bool,
+    ) -> PrepareOutcome {
+        self.prepare_chat_with_prerendered(command, None, arrival, allow_concurrent_speculative)
+    }
+
+    fn prepare_chat_with_prerendered(
+        &mut self,
+        command: ChatCmd,
+        prerendered: Option<Box<engine::prerender::PrerenderedPrompt>>,
         arrival: Arrival,
         allow_concurrent_speculative: bool,
     ) -> PrepareOutcome {
@@ -4667,12 +4738,13 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         let owner_state = self.owner_states.entry(owner_id.clone()).or_default();
         self.inner.install_owner_state(seq_id, owner_state);
         let streaming = matches!(response, ScheduledReply::Stream(_));
-        let mut admitted = match engine::session::admit_paged_turn_ref(
+        let mut admitted = match engine::session::admit_paged_turn_ref_with_prerendered(
             &mut self.inner,
             &messages,
             config,
             kind,
             streaming,
+            prerendered,
         ) {
             Ok(admitted) => admitted,
             Err(error) => {
@@ -6268,6 +6340,84 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         self.wanted_signature = signature;
         self.memory_governor()
             .set_wanted_chains(self.inner.memory_model(), WantedChains::new(prompts));
+    }
+
+    /// Synchronize per-lane streaming backpressure before planning the next
+    /// step:
+    /// - closed receivers flip the lane's cancel flag immediately,
+    /// - backpressured lanes pause (`stream_paused = true`) so sibling lanes
+    ///   keep decoding and prefilling at full speed,
+    /// - lanes stalled beyond [`stream_stall_timeout`] are cancelled and their
+    ///   KV/recurrent/governor resources are reclaimed without disturbing any
+    ///   sibling lane.
+    fn sync_stream_backpressure(&mut self) {
+        let now = Instant::now();
+        let timeout = stream_stall_timeout();
+        let mut timed_out: Vec<SeqId> = Vec::new();
+
+        for turn in self.scheduler.turns_mut() {
+            let Some(tx) = turn.payload.response.stream_tx() else {
+                turn.stream_paused = false;
+                turn.payload.stream_stalled_since = None;
+                continue;
+            };
+            if tx.is_closed() {
+                if let Some(flag) = turn.cancelled.as_ref() {
+                    flag.store(true, Ordering::Release);
+                }
+                turn.stream_paused = false;
+                turn.payload.stream_stalled_since = None;
+                continue;
+            }
+            if is_cancelled(turn) {
+                // Honour hard cancel or graceful stop immediately so the turn
+                // finalizes instead of lingering in paused state.
+                turn.stream_paused = false;
+                turn.payload.stream_stalled_since = None;
+                continue;
+            }
+            if tx.is_backpressured() {
+                turn.stream_paused = true;
+                let started = *turn.payload.stream_stalled_since.get_or_insert(now);
+                if now.saturating_duration_since(started) >= timeout {
+                    timed_out.push(turn.seq_id);
+                }
+            } else {
+                turn.stream_paused = false;
+                turn.payload.stream_stalled_since = None;
+            }
+        }
+
+        for seq_id in timed_out {
+            let turn = match self.scheduler.take_running(seq_id) {
+                Some(turn) => Some(turn),
+                None => {
+                    if self.pending_restores.remove(&seq_id).is_some() {
+                        self.restore_landed();
+                    }
+                    self.scheduler.take_waiting(seq_id)
+                }
+            };
+            if let Some(turn) = turn {
+                let stalled_tx = turn.payload.response.stream_tx().cloned();
+                tracing::warn!(
+                    "{} cancelling stalled streaming lane seq_id={} after {}ms backpressure timeout",
+                    B::SCHEDULER_NAME,
+                    seq_id,
+                    timeout.as_millis()
+                );
+                self.fail_preempted(
+                    turn,
+                    format!(
+                        "stream_backpressure_timeout: consumer stalled for {}ms",
+                        timeout.as_millis()
+                    ),
+                );
+                if let Some(tx) = stalled_tx {
+                    tx.abort_stalled();
+                }
+            }
+        }
     }
 
     /// Splash `Engine::syncClaims` and `Engine::tick`'s waits, once per
@@ -8639,6 +8789,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         if let Some(progress) = response.sink().and_then(|sink| sink.progress()) {
             progress.set_prompt_parts(prompt_parts.clone());
         }
+        if let ScheduledReply::Stream(stream_tx) = &response {
+            stream_tx.mark_scheduled_lane();
+        }
         let payload = ScheduledTurn {
             owner_id,
             scheduled_speculation: matches!(
@@ -8706,6 +8859,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 ..TurnClock::default()
             },
             prompt_parts,
+            stream_stalled_since: None,
         };
         let prompt_len = admitted.tokens.len() as u32;
         let cached_prefix = payload.prefix.effective_cached_prefix_len() as u32;
@@ -8717,7 +8871,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             plan_prefill_breaks(&self.inner, seq_id, cached_prefix, prompt_len, extra_breaks);
         let turn_cancelled = Arc::clone(&cancelled);
         let draft_allowance = if payload.scheduled_speculation.is_some() {
-            payload.params.mtp_depth as u32
+            self.inner.scheduled_draft_allowance(&payload.params)
         } else {
             0
         };
@@ -10117,13 +10271,17 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                         else {
                             break;
                         };
-                        if let Ok(chat) = command.into_chat() {
+                        if let Ok((chat, prerendered)) = command.into_chat_with_prerendered() {
                             if let Some(wired) = wired.as_mut() {
                                 wired.mark();
                             }
                             let started = self.prefix_clock();
-                            let fallback = match self.prepare_chat(chat, arrival, concurrent_demand)
-                            {
+                            let fallback = match self.prepare_chat_with_prerendered(
+                                chat,
+                                prerendered,
+                                arrival,
+                                concurrent_demand,
+                            ) {
                                 PrepareOutcome::Prepared(prepared) => {
                                     match self.start_prepared_outcome(prepared) {
                                         StartPreparedOutcome::Started => None,
@@ -10205,7 +10363,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                             forced_exclusive,
                             ..
                         } = queued;
-                        if let Ok(chat) = command.into_chat() {
+                        if let Ok((chat, prerendered)) = command.into_chat_with_prerendered() {
                             if forced_exclusive
                                 || !self.inner.scheduler_cache_available()
                                 || !(Self::chat_has_explicit_owner(&chat)
@@ -10216,7 +10374,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                                     mark(chat.progress(), Waiting::Drain);
                                 }
                                 self.scheduler.enqueue_exclusive(Queued::new(
-                                    ModelCommand::from_chat(chat),
+                                    ModelCommand::from_chat_with_prerendered(chat, prerendered),
                                     arrival,
                                     forced_exclusive,
                                 ));
@@ -10226,8 +10384,12 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                                 wired.mark();
                             }
                             let started = self.prefix_clock();
-                            let fallback = match self.prepare_chat(chat, arrival, concurrent_demand)
-                            {
+                            let fallback = match self.prepare_chat_with_prerendered(
+                                chat,
+                                prerendered,
+                                arrival,
+                                concurrent_demand,
+                            ) {
                                 PrepareOutcome::Prepared(prepared) => {
                                     match self.start_prepared_outcome(prepared) {
                                         StartPreparedOutcome::Started => None,
@@ -10318,6 +10480,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         self.restore_uploads = RestoreUploadBudget::per_pass();
         let mut wired = self.inner.wired_residency().map(|r| r.begin());
         self.reap_cancelled_waiters();
+        self.sync_stream_backpressure();
         self.poll_restores();
         self.tick_waits();
         let command_pages = next_command_pages(
@@ -11230,7 +11393,7 @@ pub(crate) mod tests {
         config: ChatConfig,
     ) -> (
         ChatCmd,
-        tokio::sync::mpsc::Receiver<Result<crate::engine::types::ChatStreamChunk>>,
+        crate::model_thread::StreamRx<crate::engine::types::ChatStreamChunk>,
     ) {
         let (stream_tx, rx) = crate::model_thread::stream_channel(4);
         (
@@ -24795,6 +24958,7 @@ mod dual_lane_session_start_tests {
         reset_calls: usize,
         ssd_kv_threshold: Option<i32>,
         ssd_kv_explicit_max_new_seen: std::cell::RefCell<Vec<Option<i32>>>,
+        mock_paged_cache: bool,
     }
 
     impl DualLaneMockBackend {
@@ -24814,6 +24978,7 @@ mod dual_lane_session_start_tests {
                 reset_calls: 0,
                 ssd_kv_threshold: None,
                 ssd_kv_explicit_max_new_seen: std::cell::RefCell::new(Vec::new()),
+                mock_paged_cache: false,
             }
         }
     }
@@ -24990,6 +25155,34 @@ mod dual_lane_session_start_tests {
         }
         fn paged_adapter_mut(&mut self) -> Option<&mut PagedKVCacheAdapter> {
             None
+        }
+        fn scheduler_cache_available(&self) -> bool {
+            self.mock_paged_cache
+        }
+        fn scheduler_block_size(&self) -> Result<u32> {
+            if self.mock_paged_cache {
+                Ok(16)
+            } else {
+                Err(Error::from_reason(
+                    "DualLaneMock cache manager is unavailable",
+                ))
+            }
+        }
+        fn scheduler_cache_snapshot(&self) -> Result<Option<SchedulerCacheSnapshot>> {
+            if self.mock_paged_cache {
+                Ok(Some(SchedulerCacheSnapshot {
+                    blocks: BlockTelemetry {
+                        total_blocks: 64,
+                        free_blocks: 64,
+                        reclaimable_blocks: 0,
+                        allocated_blocks: 0,
+                    },
+                    max_total_blocks: 64,
+                    bytes_per_block: 1024,
+                }))
+            } else {
+                Ok(None)
+            }
         }
         fn max_position_embeddings(&self) -> i32 {
             1024
@@ -25529,6 +25722,172 @@ mod dual_lane_session_start_tests {
         assert_eq!(
             *state.inner.ssd_kv_explicit_max_new_seen.borrow(),
             vec![None, Some(120_000), Some(120_000)]
+        );
+    }
+
+    #[test]
+    fn sync_stream_backpressure_pauses_and_times_out_only_stalled_lane() {
+        use crate::engine::progress::TurnProgress;
+        use crate::model_thread::stream_channel_with_limits;
+
+        let mut backend = DualLaneMockBackend::new();
+        backend.in_flat_lane = false;
+        backend.mock_paged_cache = true;
+        let mut state = HybridSchedulerState::new(backend).expect("construct mock scheduler");
+
+        // Build two streaming lanes: lane A (tiny soft_capacity=2) and lane B (healthy).
+        let (tx_a, mut rx_a) = stream_channel_with_limits::<ChatStreamChunk>(
+            2,
+            1,
+            usize::MAX,
+            usize::MAX,
+            Arc::new(TurnProgress::new()),
+        );
+        let (tx_b, _rx_b) = stream_channel_with_limits::<ChatStreamChunk>(
+            64,
+            32,
+            usize::MAX,
+            usize::MAX,
+            Arc::new(TurnProgress::new()),
+        );
+        let arrival = Arrival {
+            at: Instant::now(),
+            mark: state.timeline,
+        };
+        let prep_a = state.prepare_chat(
+            ChatCmd::StreamSessionStart {
+                messages: mock_msg("1,2,3"),
+                config: ChatConfig {
+                    cache_owner_id: Some("owner-a".to_string()),
+                    reuse_cache: Some(true),
+                    max_new_tokens: Some(8),
+                    ..ChatConfig::default()
+                },
+                stream_tx: tx_a.clone(),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+            arrival,
+            false,
+        );
+        let prep_b = state.prepare_chat(
+            ChatCmd::StreamSessionStart {
+                messages: mock_msg("4,5,6"),
+                config: ChatConfig {
+                    cache_owner_id: Some("owner-b".to_string()),
+                    reuse_cache: Some(true),
+                    max_new_tokens: Some(8),
+                    ..ChatConfig::default()
+                },
+                stream_tx: tx_b,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+            arrival,
+            false,
+        );
+        let PrepareOutcome::Prepared(prep_a) = prep_a else {
+            panic!("expected lane A prepared");
+        };
+        let PrepareOutcome::Prepared(prep_b) = prep_b else {
+            panic!("expected lane B prepared");
+        };
+        let seq_a = prep_a.seq_id;
+        let seq_b = prep_b.seq_id;
+        assert!(matches!(
+            state.start_prepared_outcome(prep_a),
+            StartPreparedOutcome::Started
+        ));
+        assert!(matches!(
+            state.start_prepared_outcome(prep_b),
+            StartPreparedOutcome::Started
+        ));
+
+        let delta = || ChatStreamChunk {
+            text: "tok".to_string(),
+            done: false,
+            finish_reason: None,
+            tool_calls: None,
+            thinking: None,
+            thinking_enabled: None,
+            num_tokens: None,
+            prompt_tokens: None,
+            reasoning_tokens: None,
+            reasoning_close: None,
+            reasoning_cut_at: None,
+            reasoning_cycle_period: None,
+            reasoning_stray_closes: None,
+            raw_text: None,
+            public_raw_text: None,
+            text_authoritative: None,
+            cached_tokens: None,
+            performance: None,
+            is_reasoning: None,
+            prompt_parts: None,
+        };
+
+        // 1. Fill lane A's mailbox past soft_capacity=2 -> pauses ONLY lane A.
+        ChunkSink::send(&tx_a, Ok(delta()));
+        ChunkSink::send(&tx_a, Ok(delta()));
+        assert!(tx_a.is_backpressured());
+
+        TEST_STREAM_STALL_TIMEOUT.with(|c| c.set(Some(Duration::from_secs(60))));
+        state.sync_stream_backpressure();
+        let a_paused = state
+            .scheduler
+            .turns()
+            .find(|t| t.seq_id == seq_a)
+            .expect("lane A present")
+            .stream_paused;
+        let b_paused = state
+            .scheduler
+            .turns()
+            .find(|t| t.seq_id == seq_b)
+            .expect("lane B present")
+            .stream_paused;
+        assert!(a_paused, "backpressured lane A must pause");
+        assert!(!b_paused, "sibling lane B must stay runnable");
+
+        // 2. Drain lane A down to low_water -> lane A resumes cleanly.
+        let _ = rx_a.try_recv().expect("delta 1");
+        assert!(!tx_a.is_backpressured());
+        state.sync_stream_backpressure();
+        assert!(
+            !state
+                .scheduler
+                .turns()
+                .find(|t| t.seq_id == seq_a)
+                .unwrap()
+                .stream_paused,
+            "lane A must resume once mailbox drains below low-water"
+        );
+
+        // 3. Re-fill lane A and expire stall timeout -> cancels ONLY lane A; lane B survives.
+        ChunkSink::send(&tx_a, Ok(delta()));
+        assert!(tx_a.is_backpressured());
+        TEST_STREAM_STALL_TIMEOUT.with(|c| c.set(Some(Duration::from_millis(15))));
+        state.sync_stream_backpressure();
+        std::thread::sleep(Duration::from_millis(25));
+        state.sync_stream_backpressure();
+        TEST_STREAM_STALL_TIMEOUT.with(|c| c.set(None));
+
+        assert!(
+            state.scheduler.turns().all(|t| t.seq_id != seq_a),
+            "stalled lane A must be removed after backpressure timeout"
+        );
+        assert!(
+            state.scheduler.turns().any(|t| t.seq_id == seq_b),
+            "sibling lane B must remain alive untouched"
+        );
+        assert!(rx_a.is_stalled_aborted());
+        let mut saw_timeout_err = false;
+        while let Ok(item) = rx_a.try_recv() {
+            if let Err(err) = item {
+                assert!(err.reason.contains("stream_backpressure_timeout"));
+                saw_timeout_err = true;
+            }
+        }
+        assert!(
+            saw_timeout_err,
+            "lane A must receive stream_backpressure_timeout error"
         );
     }
 }

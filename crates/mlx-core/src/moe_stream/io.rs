@@ -215,6 +215,28 @@ impl ShardSet {
         Ok(())
     }
 
+    /// Lightweight `fstat` verification on one shard's open descriptor
+    /// (`dev`, `ino`, `len`, `mtime`, `mtime_nsec`): fails fast on in-place
+    /// checkpoint overwrites/truncations while preserving POSIX unlinked-inode
+    /// reads across atomic rename replacement.
+    pub fn verify_shard_fd(&self, shard: usize) -> Result<()> {
+        let s = self
+            .shards
+            .get(shard)
+            .ok_or_else(|| bad(format!("shard {} of {}", shard, self.shards.len())))?;
+        let meta = s
+            .file
+            .metadata()
+            .map_err(|e| bad(format!("fstat '{}': {e}", s.path.display())))?;
+        if ShardIdentity::from_metadata(&meta) != s.stat {
+            return Err(bad(format!(
+                "'{}' modified in place since it was opened",
+                s.path.display()
+            )));
+        }
+        Ok(())
+    }
+
     fn check(&self, e: &Extent) -> Result<()> {
         let s = self
             .shards

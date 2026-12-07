@@ -290,6 +290,16 @@ impl ChatBackend for Inner {
         crate::engine::backend::render_jinja_counted(tok, messages, config, preserve_thinking)
     }
 
+    fn prompt_prerenderer(&self) -> Option<crate::engine::prerender::PromptPrerenderer> {
+        let tok = self.tokenizer().ok()?;
+        Some(crate::engine::prerender::PromptPrerenderer::new(
+            tok,
+            crate::engine::prerender::PromptDialect::JinjaCounted,
+            self.uses_jinja_continuation(),
+            Self::REASONING_CLOSE_TAG,
+        ))
+    }
+
     fn session_eos_id(&self, _tok: &Qwen3Tokenizer) -> Result<u32> {
         Ok(self.eos)
     }
@@ -470,6 +480,9 @@ impl DeepseekV41Model {
         let (thread, ready) = ModelThread::spawn_with_scheduler(
             move || {
                 let inner = Inner::load(Path::new(&model_path), shared)?;
+                crate::model_thread::register_current_thread_prerenderer(
+                    inner.prompt_prerenderer(),
+                );
                 let s = &inner.store;
                 let limits = (s.size.ctx as u32, s.model.cfg.context_length as u32);
                 let dense = s.dense_bytes;

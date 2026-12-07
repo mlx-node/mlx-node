@@ -100,7 +100,15 @@ impl LayerCache {
             .index_keys
             .as_mut()
             .ok_or_else(|| Error::from_reason("Qwen4 flat indexer cache lost its buffer"))?;
-        buf.slice_assign_axis_inplace(0, rows as i64, end as i64, &keys)?;
+        if let Some(updated) = crate::kernels::kv::store_rows_2d(buf, &keys, rows as i32)? {
+            *buf = updated;
+        } else {
+            // Fresh handle so `slice_assign_axis_inplace` never mutates a sibling
+            // `LayerCache` clone's shared `Arc<MxHandle>` descriptor.
+            let mut owned = buf.reshape(&[buf.shape_at(0)?, buf.shape_at(1)?])?;
+            owned.slice_assign_axis_inplace(0, rows as i64, end as i64, &keys)?;
+            *buf = owned;
+        }
         self.flat_index_blocks = Some(end);
         Ok(buf)
     }
@@ -279,8 +287,37 @@ impl LayerCache {
                 "Qwen4 MTP draft history lost its buffer",
             ));
         };
-        keys.slice_assign_axis_inplace(2, rows as i64, end as i64, k)?;
-        values.slice_assign_axis_inplace(2, rows as i64, end as i64, v)?;
+        // On Metal/CUDA, `store_kv_pair` writes only `[rows..end)` in place via
+        // `copy_shared_buffer` and returns new alias handles — eliminating both
+        // full-KV COW copies when prior CBs are retiring and shared-`Arc<MxHandle>`
+        // descriptor overwrites across `LayerCache` clones.
+        if let Some((new_k, new_v)) =
+            crate::kernels::kv::store_kv_pair(keys, values, k, v, rows as i32)?
+        {
+            *keys = new_k;
+            *values = new_v;
+        } else {
+            // CPU fallback: build fresh handles so `slice_assign_axis_inplace`
+            // never overwrites another `LayerCache` clone's `Arc<MxHandle>`.
+            let k_shape = [
+                keys.shape_at(0)?,
+                keys.shape_at(1)?,
+                keys.shape_at(2)?,
+                keys.shape_at(3)?,
+            ];
+            let v_shape = [
+                values.shape_at(0)?,
+                values.shape_at(1)?,
+                values.shape_at(2)?,
+                values.shape_at(3)?,
+            ];
+            let mut owned_k = keys.reshape(&k_shape)?;
+            let mut owned_v = values.reshape(&v_shape)?;
+            owned_k.slice_assign_axis_inplace(2, rows as i64, end as i64, k)?;
+            owned_v.slice_assign_axis_inplace(2, rows as i64, end as i64, v)?;
+            *keys = owned_k;
+            *values = owned_v;
+        }
         self.draft_rows = Some(end);
         Ok((keys.clone(), values.clone()))
     }
@@ -898,7 +935,10 @@ impl Decoder {
         g: &str,
     ) -> Result<GdnProjections> {
         let rows = x.shape_at(1)?;
-        let q_in = if self.verification.is_none() {
+        let q_in = if self.verification.is_none()
+            && self.precision.allow_int8_prefill()
+            && super::super::precision::Plan::current().allow_int8_prefill()
+        {
             crate::kernels::qwen4::metal::QuantizedPrefillInput::try_new(x)?
         } else {
             None
@@ -1076,10 +1116,9 @@ impl Decoder {
             };
             table_blocks > topk || needed_blocks > topk
         });
+        let effective_end = self.position_override.unwrap_or(self.history.len()) + rows;
         let need_indexer_q = self.verification.is_some()
-            || self.position_override.is_some()
-            || self.in_mtp()
-            || self.history.len() + rows > self.config.indexer_budget
+            || effective_end > self.config.indexer_budget
             || paged_needs_indexer;
         self.attention_projections_with_indexer_q(x, i, need_indexer_q)
     }
@@ -1092,7 +1131,10 @@ impl Decoder {
     ) -> Result<AttentionProjections> {
         let p = format!("layers.{i}.self_attn");
         let g = format!("blk.{i}");
-        let q_in = if self.verification.is_none() {
+        let q_in = if self.verification.is_none()
+            && self.precision.allow_int8_prefill()
+            && super::super::precision::Plan::current().allow_int8_prefill()
+        {
             crate::kernels::qwen4::metal::QuantizedPrefillInput::try_new(x)?
         } else {
             None
@@ -1218,7 +1260,10 @@ impl Decoder {
     ) -> Result<(MxArray, MxArray)> {
         let p = format!("layers.{i}.mlp");
         let g = format!("blk.{i}");
-        let q_in = if self.verification.is_none() {
+        let q_in = if self.verification.is_none()
+            && self.precision.allow_int8_prefill()
+            && super::super::precision::Plan::current().allow_int8_prefill()
+        {
             crate::kernels::qwen4::metal::QuantizedPrefillInput::try_new(x)?
         } else {
             None

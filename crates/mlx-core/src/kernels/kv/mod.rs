@@ -48,6 +48,42 @@ pub(crate) fn store_kv_pair(
     }
 }
 
+/// Write a single 2D `[cap, D]` table slice `[add, D]` at `offset` in place
+/// into a preallocated cache buffer without COW copies or mutating sibling
+/// `Arc<MxHandle>` clones.
+#[inline]
+pub(crate) fn store_rows_2d(dst: &MxArray, src: &MxArray, offset: i32) -> Result<Option<MxArray>> {
+    match active_backend() {
+        ActiveBackend::MetalGpu | ActiveBackend::CudaGpu => {
+            let cap = dst.shape_at(0)?;
+            let dim = dst.shape_at(1)?;
+            let add = src.shape_at(0)?;
+            let dst4 = dst.reshape(&[1, 1, cap, dim])?;
+            let src4 = src.reshape(&[1, 1, add, dim])?;
+            let dst_ptrs = [dst4.as_raw_ptr()];
+            let src_ptrs = [src4.as_raw_ptr()];
+            let offsets = [offset];
+            let mut out = [std::ptr::null_mut()];
+            let ok = unsafe {
+                sys::mlx_kv_store_rows(
+                    1,
+                    dst_ptrs.as_ptr(),
+                    src_ptrs.as_ptr(),
+                    offsets.as_ptr(),
+                    out.as_mut_ptr(),
+                )
+            };
+            if ok && !out[0].is_null() {
+                let updated = MxArray::from_handle(out[0], "kv_store_rows:index_keys")?;
+                Ok(Some(updated.reshape(&[cap, dim])?))
+            } else {
+                Ok(None)
+            }
+        }
+        ActiveBackend::Cpu => Ok(None),
+    }
+}
+
 /// Write new K/V rows into the compiled draft ring-window tail in place.
 /// `window` holds `[full_k, full_v, view_k, view_v]`.
 #[inline]

@@ -18,6 +18,8 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -174,6 +176,121 @@ fn query_swap_available_bytes(
     }
 }
 
+/// 16 KiB alignment required for true `F_NOCACHE` direct I/O on Apple Silicon.
+#[cfg(target_os = "macos")]
+const SWAP_IO_ALIGN: usize = 16 * 1024;
+
+/// Number of striped page locks serializing partial-page 16 KiB edge RMWs in
+/// `SwapFile::write_all_at` against concurrent `ReadPool` reads on sibling
+/// 4,160-byte blocks sharing the same 16 KiB page.
+#[cfg(target_os = "macos")]
+const SWAP_PAGE_LOCK_STRIPES: usize = 64;
+
+/// Reusable 16 KiB-aligned scratch buffer for `F_NOCACHE` swap I/O.
+struct AlignedSwapBuf {
+    #[cfg(target_os = "macos")]
+    alloc: Option<(std::ptr::NonNull<u8>, std::alloc::Layout)>,
+    #[cfg(not(target_os = "macos"))]
+    buf: Vec<u8>,
+}
+
+#[cfg(target_os = "macos")]
+// SAFETY: `AlignedSwapBuf` owns a uniquely allocated heap buffer with no
+// interior mutability or thread-local state.
+unsafe impl Send for AlignedSwapBuf {}
+
+impl AlignedSwapBuf {
+    fn new() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self { alloc: None }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self { buf: Vec::new() }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ensure_aligned_len(&mut self, needed: usize) -> io::Result<&mut [u8]> {
+        let aligned = needed.max(SWAP_IO_ALIGN).next_multiple_of(SWAP_IO_ALIGN);
+        let cap = self.alloc.map_or(0, |(_, layout)| layout.size());
+        let ptr = if aligned > cap {
+            let new_layout = std::alloc::Layout::from_size_align(aligned, SWAP_IO_ALIGN)
+                .map_err(|e| io::Error::other(format!("AlignedSwapBuf layout: {e}")))?;
+            let raw = unsafe { std::alloc::alloc_zeroed(new_layout) };
+            let new_ptr = std::ptr::NonNull::new(raw)
+                .ok_or_else(|| io::Error::other("AlignedSwapBuf allocation failed"))?;
+            if let Some((old_ptr, old_layout)) = self.alloc.replace((new_ptr, new_layout)) {
+                unsafe {
+                    std::alloc::dealloc(old_ptr.as_ptr(), old_layout);
+                }
+            }
+            new_ptr
+        } else {
+            let Some((ptr, _)) = self.alloc else {
+                return Err(io::Error::other("AlignedSwapBuf unallocated"));
+            };
+            ptr
+        };
+        Ok(unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), aligned) })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn ensure_len(&mut self, needed: usize) -> &mut [u8] {
+        if self.buf.len() < needed {
+            self.buf.resize(needed, 0);
+        }
+        &mut self.buf[..needed]
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for AlignedSwapBuf {
+    fn drop(&mut self) {
+        if let Some((ptr, layout)) = self.alloc.take() {
+            unsafe {
+                std::alloc::dealloc(ptr.as_ptr(), layout);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn pread_up_to_aligned(file: &File, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    let mut total = 0usize;
+    while total < dst.len() {
+        match file.read_at(&mut dst[total..], offset + total as u64) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(target_os = "macos")]
+fn pwrite_all_aligned(file: &File, offset: u64, src: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut total = 0usize;
+    while total < src.len() {
+        match file.write_at(&src[total..], offset + total as u64) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "SwapFile pwrite returned 0 bytes",
+                ));
+            }
+            Ok(n) => total += n,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 struct SwapFile {
     #[cfg(unix)]
     file: File,
@@ -181,6 +298,8 @@ struct SwapFile {
     file: Mutex<File>,
     #[cfg(not(unix))]
     path: PathBuf,
+    #[cfg(target_os = "macos")]
+    page_locks: Box<[RwLock<()>; SWAP_PAGE_LOCK_STRIPES]>,
     max_logical_blocks: u32,
     num_idx_pages: u32,
     index_area_base: u64,
@@ -199,13 +318,20 @@ impl SwapFile {
             .ok_or_else(|| {
                 Error::from_reason("SwapFile::create: KV area byte size overflows u64")
             })?;
+        // Align the index staging base to 16 KiB so KV records and index pages
+        // never share a 16 KiB page during `F_NOCACHE` aligned I/O.
+        let index_area_base = kv_area_bytes
+            .checked_next_multiple_of(16 * 1024)
+            .ok_or_else(|| {
+                Error::from_reason("SwapFile::create: aligned index area base overflows u64")
+            })?;
         let idx_area_bytes = (num_layers as u64)
             .checked_mul(u64::from(num_idx_pages))
             .and_then(|pages| pages.checked_mul(SSD_KV_INDEX_PAGE_BYTES as u64))
             .ok_or_else(|| {
                 Error::from_reason("SwapFile::create: index staging area byte size overflows u64")
             })?;
-        let required_bytes = kv_area_bytes.checked_add(idx_area_bytes).ok_or_else(|| {
+        let required_bytes = index_area_base.checked_add(idx_area_bytes).ok_or_else(|| {
             Error::from_reason("SwapFile::create: total swap offset overflows u64")
         })?;
 
@@ -273,12 +399,20 @@ impl SwapFile {
         #[cfg(target_os = "macos")]
         {
             use std::os::unix::io::AsRawFd;
-            // Suppress 128 KiB kernel speculative sequential readahead on random
-            // 4,160-byte block preads (best-effort).
+            // Bypass macOS UBC (`F_NOCACHE = 1`) and suppress 128 KiB kernel
+            // speculative sequential readahead (`F_RDAHEAD = 0`) on random
+            // 4,160-byte swap I/O (best-effort). Paired with 16 KiB-aligned
+            // bounce-buffered `pread`/`pwrite` below so XNU keeps direct I/O.
             unsafe {
-                let _ = libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 0);
+                let fd = file.as_raw_fd();
+                let _ = libc::fcntl(fd, libc::F_NOCACHE, 1);
+                let _ = libc::fcntl(fd, libc::F_RDAHEAD, 0);
             }
         }
+
+        #[cfg(target_os = "macos")]
+        let page_locks: Box<[RwLock<()>; SWAP_PAGE_LOCK_STRIPES]> =
+            Box::new(std::array::from_fn(|_| RwLock::new(())));
 
         Ok(Self {
             #[cfg(unix)]
@@ -287,9 +421,11 @@ impl SwapFile {
             file: Mutex::new(file),
             #[cfg(not(unix))]
             path,
+            #[cfg(target_os = "macos")]
+            page_locks,
             max_logical_blocks,
             num_idx_pages,
-            index_area_base: kv_area_bytes,
+            index_area_base,
         })
     }
 
@@ -306,13 +442,208 @@ impl SwapFile {
                 * (SSD_KV_INDEX_PAGE_BYTES as u64)
     }
 
-    #[cfg(unix)]
+    /// Read `len` bytes at `offset` into `scratch` and return the exact slice.
+    /// On macOS, performs 16 KiB-aligned `F_NOCACHE` `pread` under ascending
+    /// striped page read locks so sibling-block RMWs on edge pages never race.
+    #[cfg(target_os = "macos")]
+    fn read_exact_at_aligned<'a>(
+        &self,
+        offset: u64,
+        len: usize,
+        scratch: &'a mut AlignedSwapBuf,
+    ) -> io::Result<&'a [u8]> {
+        if len == 0 {
+            return Ok(&[]);
+        }
+        let align_mask = (SWAP_IO_ALIGN as u64) - 1;
+        let aligned_start = offset & !align_mask;
+        let head = (offset - aligned_start) as usize;
+        let needed = head
+            .checked_add(len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "SwapFile read overflow"))?;
+        let aligned_len = needed.next_multiple_of(SWAP_IO_ALIGN);
+        let first_page = aligned_start >> 14;
+        let last_page = (aligned_start + aligned_len as u64 - 1) >> 14;
+
+        let mut stripes = [false; SWAP_PAGE_LOCK_STRIPES];
+        for p in first_page..=last_page {
+            stripes[(p as usize) & (SWAP_PAGE_LOCK_STRIPES - 1)] = true;
+            if (p - first_page) as usize >= SWAP_PAGE_LOCK_STRIPES {
+                break;
+            }
+        }
+        let mut guards = Vec::with_capacity(4);
+        for (idx, &need) in stripes.iter().enumerate() {
+            if need {
+                guards.push(
+                    self.page_locks[idx]
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
+            }
+        }
+
+        let buf = scratch.ensure_aligned_len(aligned_len)?;
+        let got = pread_up_to_aligned(&self.file, aligned_start, &mut buf[..aligned_len])?;
+        drop(guards);
+        if got < needed {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "SwapFile short pread at offset {offset} (aligned {aligned_start}): got {got} < {needed}"
+                ),
+            ));
+        }
+        Ok(&buf[head..head + len])
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn read_exact_at_aligned<'a>(
+        &self,
+        offset: u64,
+        len: usize,
+        scratch: &'a mut AlignedSwapBuf,
+    ) -> io::Result<&'a [u8]> {
+        use std::os::unix::fs::FileExt;
+        let dst = scratch.ensure_len(len);
+        self.file.read_exact_at(dst, offset)?;
+        Ok(dst)
+    }
+
+    #[cfg(not(unix))]
+    fn read_exact_at_aligned<'a>(
+        &self,
+        offset: u64,
+        len: usize,
+        scratch: &'a mut AlignedSwapBuf,
+    ) -> io::Result<&'a [u8]> {
+        let dst = scratch.ensure_len(len);
+        self.read_exact_at(offset, dst)?;
+        Ok(dst)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut scratch = AlignedSwapBuf::new();
+        let slice = self.read_exact_at_aligned(offset, buf.len(), &mut scratch)?;
+        buf.copy_from_slice(slice);
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         use std::os::unix::fs::FileExt;
         self.file.read_exact_at(buf, offset)
     }
 
-    #[cfg(unix)]
+    /// Write `buf` at `offset` using `scratch` as a 16 KiB-aligned bounce buffer
+    /// on macOS. Partial head/tail 16 KiB edge pages perform aligned RMW under
+    /// ascending striped page write locks (sparse holes zero-filled).
+    #[cfg(target_os = "macos")]
+    fn write_all_at_with_buf(
+        &self,
+        offset: u64,
+        buf: &[u8],
+        scratch: &mut AlignedSwapBuf,
+    ) -> io::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let align_u64 = SWAP_IO_ALIGN as u64;
+        let align_mask = align_u64 - 1;
+        let aligned_start = offset & !align_mask;
+        let end = offset.checked_add(buf.len() as u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "SwapFile write overflow")
+        })?;
+        let aligned_end = end.checked_next_multiple_of(align_u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "SwapFile align overflow")
+        })?;
+        let aligned_len = (aligned_end - aligned_start) as usize;
+        let head = (offset - aligned_start) as usize;
+
+        let has_head_rmw = offset > aligned_start;
+        let has_tail_rmw = end < aligned_end;
+        let head_page = aligned_start >> 14;
+        let tail_page = (aligned_end - align_u64) >> 14;
+
+        // Acquire write locks ONLY on partial edge pages (at most 2 stripes),
+        // strictly in ascending stripe order to preclude deadlocks.
+        let mut s0: Option<usize> = None;
+        let mut s1: Option<usize> = None;
+        if has_head_rmw {
+            s0 = Some((head_page as usize) & (SWAP_PAGE_LOCK_STRIPES - 1));
+        }
+        if has_tail_rmw {
+            let ts = (tail_page as usize) & (SWAP_PAGE_LOCK_STRIPES - 1);
+            match s0 {
+                None => s0 = Some(ts),
+                Some(hs) if hs == ts => {}
+                Some(hs) if ts < hs => {
+                    s1 = Some(hs);
+                    s0 = Some(ts);
+                }
+                Some(_) => s1 = Some(ts),
+            }
+        }
+        let _g0 = s0.map(|i| {
+            self.page_locks[i]
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+        });
+        let _g1 = s1.map(|i| {
+            self.page_locks[i]
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+        });
+
+        let aligned_buf = &mut scratch.ensure_aligned_len(aligned_len)?[..aligned_len];
+        if has_head_rmw {
+            let got =
+                pread_up_to_aligned(&self.file, aligned_start, &mut aligned_buf[..SWAP_IO_ALIGN])?;
+            if got < SWAP_IO_ALIGN {
+                aligned_buf[got..SWAP_IO_ALIGN].fill(0);
+            }
+        }
+        if has_tail_rmw && (tail_page != head_page || !has_head_rmw) {
+            let tail_off = aligned_end - align_u64;
+            let tail_slice = &mut aligned_buf[aligned_len - SWAP_IO_ALIGN..aligned_len];
+            let got = pread_up_to_aligned(&self.file, tail_off, tail_slice)?;
+            if got < SWAP_IO_ALIGN {
+                tail_slice[got..SWAP_IO_ALIGN].fill(0);
+            }
+        }
+        aligned_buf[head..head + buf.len()].copy_from_slice(buf);
+        pwrite_all_aligned(&self.file, aligned_start, aligned_buf)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn write_all_at_with_buf(
+        &self,
+        offset: u64,
+        buf: &[u8],
+        _scratch: &mut AlignedSwapBuf,
+    ) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        self.file.write_all_at(buf, offset)
+    }
+
+    #[cfg(not(unix))]
+    fn write_all_at_with_buf(
+        &self,
+        offset: u64,
+        buf: &[u8],
+        _scratch: &mut AlignedSwapBuf,
+    ) -> io::Result<()> {
+        self.write_all_at(offset, buf)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn write_all_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        let mut scratch = AlignedSwapBuf::new();
+        self.write_all_at_with_buf(offset, buf, &mut scratch)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn write_all_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
         use std::os::unix::fs::FileExt;
         self.file.write_all_at(buf, offset)
@@ -767,6 +1098,7 @@ impl Drop for WriteBehind {
 
 fn writer_loop(shared: Arc<WriteBehindShared>) {
     let _panic_guard = WriterPanicGuard { shared: &shared };
+    let mut write_scratch = AlignedSwapBuf::new();
     loop {
         let batch = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -844,7 +1176,11 @@ fn writer_loop(shared: Arc<WriteBehindShared>) {
             let offset = shared
                 .swap_file
                 .kv_offset(batch.layer as usize, run.start_block);
-            if let Err(err) = shared.swap_file.write_all_at(offset, slice) {
+            if let Err(err) =
+                shared
+                    .swap_file
+                    .write_all_at_with_buf(offset, slice, &mut write_scratch)
+            {
                 write_err = Some(format!(
                     "pwrite failed (layer={}, block={}, count={}): {err}",
                     batch.layer, run.start_block, run.count
@@ -971,7 +1307,7 @@ impl Drop for WorkerJobGuard<'_> {
 struct ReadPool {
     shared: Arc<ReadPoolShared>,
     workers: Vec<JoinHandle<()>>,
-    inline_buf: Vec<u8>,
+    inline_buf: AlignedSwapBuf,
 }
 
 impl ReadPool {
@@ -995,7 +1331,7 @@ impl ReadPool {
         let mut pool = Self {
             shared: Arc::clone(&shared),
             workers: Vec::with_capacity(num_workers),
-            inline_buf: Vec::new(),
+            inline_buf: AlignedSwapBuf::new(),
         };
         for idx in 0..num_workers {
             let worker_shared = Arc::clone(&shared);
@@ -1122,7 +1458,7 @@ impl Drop for ReadPool {
 
 fn reader_worker_loop(shared: Arc<ReadPoolShared>) {
     let mut last_job_id = 0u64;
-    let mut scratch = Vec::new();
+    let mut scratch = AlignedSwapBuf::new();
     loop {
         let job = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1154,7 +1490,7 @@ fn reader_worker_loop(shared: Arc<ReadPoolShared>) {
     }
 }
 
-fn execute_read_job(job: &ReadJob, scratch: &mut Vec<u8>) {
+fn execute_read_job(job: &ReadJob, scratch: &mut AlignedSwapBuf) {
     let total = job.runs.len();
     loop {
         if job.next_run.load(Ordering::Acquire) >= total {
@@ -1185,25 +1521,23 @@ fn read_single_run(
     planes: &SsdKvPlanes,
     layer: usize,
     run: &ReadRun,
-    scratch: &mut Vec<u8>,
+    scratch: &mut AlignedSwapBuf,
 ) -> std::result::Result<(), String> {
     let total_bytes = run
         .slots
         .len()
         .checked_mul(SSD_KV_RECORD_BYTES)
         .ok_or_else(|| "SSD KV read run byte size overflow".to_string())?;
-    if scratch.len() < total_bytes {
-        scratch.resize(total_bytes, 0);
-    }
-    let buf = &mut scratch[..total_bytes];
     let offset = swap_file.kv_offset(layer, run.start_block);
-    swap_file.read_exact_at(offset, buf).map_err(|e| {
-        format!(
-            "SSD KV pread failed (layer={layer}, block={}, count={}): {e}",
-            run.start_block,
-            run.slots.len()
-        )
-    })?;
+    let buf = swap_file
+        .read_exact_at_aligned(offset, total_bytes, scratch)
+        .map_err(|e| {
+            format!(
+                "SSD KV pread failed (layer={layer}, block={}, count={}): {e}",
+                run.start_block,
+                run.slots.len()
+            )
+        })?;
     for (i, &slot) in run.slots.iter().enumerate() {
         let start = i * SSD_KV_RECORD_BYTES;
         let rec: &[u8; SSD_KV_RECORD_BYTES] = buf[start..start + SSD_KV_RECORD_BYTES]
@@ -4322,5 +4656,150 @@ mod tests {
             drop(detached);
             obs.join().expect("observer thread must not panic");
         });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ssd_kv_swap_file_zero_ubc_mincore_and_concurrent_rmw_hygiene() {
+        use std::os::unix::io::AsRawFd;
+
+        fn count_resident_pages_fd(fd: std::os::unix::io::RawFd, len: usize) -> (usize, usize) {
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            let n_pages = len.div_ceil(page_size);
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    fd,
+                    0,
+                )
+            };
+            assert_ne!(ptr, libc::MAP_FAILED, "mmap failed");
+            let mut vec = vec![0u8; n_pages];
+            let rc = unsafe { libc::mincore(ptr, len, vec.as_mut_ptr() as *mut libc::c_char) };
+            assert_eq!(rc, 0, "mincore failed");
+            unsafe {
+                libc::munmap(ptr, len);
+            }
+            (vec.iter().filter(|&&b| (b & 1) != 0).count(), n_pages)
+        }
+
+        // 1. Write 64 packed 4,160-byte records individually (exercising partial
+        //    16 KiB head/tail RMW on shared pages) + read all 64 back -> 0 UBC pages!
+        let swap = Arc::new(SwapFile::create(1, 64, 4).expect("SwapFile::create"));
+        assert_eq!(
+            swap.index_area_base % (SWAP_IO_ALIGN as u64),
+            0,
+            "index_area_base must be 16 KiB-aligned"
+        );
+        let mut scratch = AlignedSwapBuf::new();
+        for b in 0..64u32 {
+            let rec = make_tagged_record(0, b, 11);
+            let off = swap.kv_offset(0, b);
+            swap.write_all_at_with_buf(off, &rec, &mut scratch)
+                .expect("aligned swap write");
+        }
+        // Verify bit-exact read back via aligned scratch.
+        for b in 0..64u32 {
+            let expected = make_tagged_record(0, b, 11);
+            let off = swap.kv_offset(0, b);
+            let got = swap
+                .read_exact_at_aligned(off, SSD_KV_RECORD_BYTES, &mut scratch)
+                .expect("aligned swap read");
+            assert_eq!(got, &expected[..], "block {b} mismatch after RMW");
+        }
+        let swap_len = swap.file.metadata().expect("swap metadata").len() as usize;
+        assert_eq!(swap_len % SWAP_IO_ALIGN, 0);
+        let (swap_resident, swap_pages) = count_resident_pages_fd(swap.file.as_raw_fd(), swap_len);
+        assert_eq!(
+            swap_resident, 0,
+            "SwapFile F_NOCACHE aligned RMW + read must leave 0/{swap_pages} pages in UBC (got {swap_resident})"
+        );
+
+        // 2. Positive control: normal cached temp file write+read MUST populate UBC.
+        let ctrl_path = std::env::temp_dir().join(format!(
+            "ssd_kv_mincore_ctrl_{}_{}.tmp",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            let mut ctrl = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&ctrl_path)
+                .unwrap();
+            let blob = vec![0x5Au8; swap_len];
+            ctrl.write_all(&blob).unwrap();
+            ctrl.seek(SeekFrom::Start(0)).unwrap();
+            let mut back = vec![0u8; swap_len];
+            ctrl.read_exact(&mut back).unwrap();
+            let (ctrl_res, ctrl_pages) = count_resident_pages_fd(ctrl.as_raw_fd(), swap_len);
+            assert!(
+                ctrl_res > 0,
+                "positive control cached file must populate UBC (got 0/{ctrl_pages})"
+            );
+        }
+        let _ = std::fs::remove_file(&ctrl_path);
+
+        // 3. Concurrent stress: writer thread updates odd blocks via WriteBehind
+        //    RMW while reader threads continuously read even sibling blocks
+        //    sharing the exact same 16 KiB pages!
+        let done = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            for r_id in 0..3usize {
+                let swap_r = Arc::clone(&swap);
+                let done_r = Arc::clone(&done);
+                scope.spawn(move || {
+                    let mut r_scratch = AlignedSwapBuf::new();
+                    let mut iter = 0usize;
+                    while !done_r.load(Ordering::Acquire) || iter < 10 {
+                        for b in (0..64u32).step_by(2) {
+                            let expected = make_tagged_record(0, b, 11);
+                            let off = swap_r.kv_offset(0, b);
+                            let got = swap_r
+                                .read_exact_at_aligned(off, SSD_KV_RECORD_BYTES, &mut r_scratch)
+                                .expect("concurrent reader pread");
+                            assert_eq!(
+                                got,
+                                &expected[..],
+                                "reader {r_id} observed corruption on even block {b}"
+                            );
+                        }
+                        iter += 1;
+                    }
+                });
+            }
+
+            let mut w_scratch = AlignedSwapBuf::new();
+            for round in 0..8u8 {
+                for b in (1..64u32).step_by(2) {
+                    let rec = make_tagged_record(0, b, 100 + round);
+                    let off = swap.kv_offset(0, b);
+                    swap.write_all_at_with_buf(off, &rec, &mut w_scratch)
+                        .expect("concurrent writer RMW");
+                }
+            }
+            done.store(true, Ordering::Release);
+        });
+
+        // Verify final state of both even (untouched) and odd (round 7) blocks.
+        for b in 0..64u32 {
+            let tag = if b.is_multiple_of(2) { 11 } else { 107 };
+            let expected = make_tagged_record(0, b, tag);
+            let got = swap
+                .read_exact_at_aligned(swap.kv_offset(0, b), SSD_KV_RECORD_BYTES, &mut scratch)
+                .unwrap();
+            assert_eq!(got, &expected[..], "final mismatch on block {b}");
+        }
+        let (final_resident, _) = count_resident_pages_fd(swap.file.as_raw_fd(), swap_len);
+        assert_eq!(
+            final_resident, 0,
+            "SwapFile must remain 0-UBC after concurrent RMW stress (got {final_resident})"
+        );
     }
 }

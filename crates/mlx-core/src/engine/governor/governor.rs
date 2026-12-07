@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 use super::host::{
-    HOST_MARGIN_BYTES, HOST_SETTLE_SECONDS, HostMemory, HostRule, Pressure,
-    available_reserve_bytes, query_host_memory, query_pressure, spare_headroom,
+    HOST_MARGIN_BYTES, HOST_SETTLE_SECONDS, HostMemory, HostRule, IOGPU_UNPIN_SETTLE_MAX_SECONDS,
+    IOGPU_UNPIN_SETTLE_POLL_SECONDS, Pressure, available_reserve_bytes, query_host_memory,
+    query_iogpu_wired_limit, query_phys_footprint, query_pressure, spare_headroom,
     spare_reserve_bytes,
 };
 use super::ledger::{
@@ -64,6 +65,15 @@ pub(crate) trait GovernorIo: Send + Sync {
     /// MLX's memory limit; returns the previous one.
     fn set_memory_limit(&self, bytes: u64) -> u64;
     fn physical_memory(&self) -> u64;
+    /// Process `ri_phys_footprint` in bytes when measurable. Defaults to `None`
+    /// so lightweight test/subsystem mocks do not need to supply it.
+    fn phys_footprint(&self) -> Option<u64> {
+        None
+    }
+    /// Host `iogpu.wired_limit_mb` in bytes when set (> 0).
+    fn iogpu_wired_limit(&self) -> Option<u64> {
+        None
+    }
 }
 
 pub(crate) struct SystemIo {
@@ -113,6 +123,14 @@ impl GovernorIo for SystemIo {
 
     fn physical_memory(&self) -> u64 {
         crate::utils::host::physical_memory().unwrap_or(0)
+    }
+
+    fn phys_footprint(&self) -> Option<u64> {
+        query_phys_footprint()
+    }
+
+    fn iogpu_wired_limit(&self) -> Option<u64> {
+        query_iogpu_wired_limit()
     }
 }
 
@@ -416,6 +434,10 @@ pub(crate) struct HostStatus {
     pub headroom: u64,
     pub system_pressure: Pressure,
     pub growth_allowed: bool,
+    /// Host `iogpu.wired_limit_mb` converted to bytes when set (> 0).
+    pub iogpu_wired_limit: Option<u64>,
+    /// Process `ri_phys_footprint` in bytes when measurable.
+    pub phys_footprint: Option<u64>,
 }
 
 /// Splash `MemoryGovernorSnapshot`.
@@ -679,6 +701,29 @@ struct Books {
     limit_before: Option<u64>,
     spare_reserve: u64,
     available_reserve: u64,
+    /// Opt-in Darwin `phys_footprint` dual-gate (`MLX_GOVERNOR_PHYS_FOOTPRINT_GATE=1`).
+    phys_gate_enabled: bool,
+    /// `(base_phys_footprint, base_mlx_resident)` captured on first model
+    /// registration so overlapping unified-memory growth is never double-counted.
+    phys_baseline: Option<(u64, u64)>,
+}
+
+fn phys_footprint_gate_from_env() -> bool {
+    std::env::var("MLX_GOVERNOR_PHYS_FOOTPRINT_GATE")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+}
+
+fn mlx_resident_bytes(stats: &MemoryStats) -> u64 {
+    stats
+        .active
+        .saturating_add(stats.pools)
+        .saturating_add(stats.cache)
 }
 
 impl Books {
@@ -853,8 +898,15 @@ impl Governor {
                 limit_before: None,
                 spare_reserve: spare_reserve_bytes(physical),
                 available_reserve: available_reserve_bytes(physical),
+                phys_gate_enabled: phys_footprint_gate_from_env(),
+                phys_baseline: None,
             }),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_phys_footprint_gate(&self, enabled: bool) {
+        self.lock().phys_gate_enabled = enabled;
     }
 
     fn lock(&self) -> MutexGuard<'_, Books> {
@@ -896,6 +948,7 @@ impl Governor {
     }
 
     fn try_register(&self, model: ModelRegistration) -> Result<ModelGuard<'_>, (Failure, String)> {
+        let phys_now = self.io.phys_footprint();
         let (stats, host, mut books) = self.sample_locked();
         let limit = books.limit().min(model.hard_budget);
         let charged = Charge {
@@ -923,6 +976,11 @@ impl Governor {
                     books.available_reserve / MIB
                 ),
             ));
+        }
+        if books.models.is_empty()
+            && let Some(phys) = phys_now
+        {
+            books.phys_baseline = Some((phys, mlx_resident_bytes(&stats)));
         }
         let accounts = Arc::new(PublishedAccounts::default());
         books.models.push(ModelEntry {
@@ -1034,6 +1092,9 @@ impl Governor {
         };
         books.models.remove(at);
         books.ledger.remove_model(model_id);
+        if books.models.is_empty() {
+            books.phys_baseline = None;
+        }
         self.registered.fetch_sub(1, Ordering::AcqRel);
         books.apply_memory_limit(&*self.io, stats.pools);
     }
@@ -1072,6 +1133,8 @@ impl Governor {
         let Some(claim) = self.scope_claim() else {
             return Err(Failure::OutsideScope);
         };
+        let phys_now = self.io.phys_footprint();
+        let iogpu_wired_limit = self.io.iogpu_wired_limit();
         let (stats, host, mut books) = self.sample_locked();
         books.sample_host_rule(&host);
         let Some(state) = books.ledger.claim(claim) else {
@@ -1080,11 +1143,46 @@ impl Governor {
         let (cls, exempt) = (state.spec.cls, state.host_exempt);
         let limit = books.limit();
         let observed = books.charge(&stats).charged();
+        let mut effective_observed = observed;
+        if books.phys_gate_enabled
+            && let Some(phys) = phys_now
+        {
+            let mlx_now = mlx_resident_bytes(&stats);
+            let (base_phys, base_mlx) = *books.phys_baseline.get_or_insert((phys, mlx_now));
+            // On unified-memory hosts, MLX allocations also raise Darwin
+            // `ri_phys_footprint`. Subtract the shared overlap `min(delta_phys,
+            // delta_mlx)` so unified-memory growth is never double-counted,
+            // while hidden non-MLX growth (`delta_phys > delta_mlx`) is charged
+            // and lazy GPU pages (`delta_phys < delta_mlx`) still obey the
+            // full MLX ledger.
+            let delta_phys = phys.saturating_sub(base_phys);
+            let delta_mlx = mlx_now.saturating_sub(base_mlx);
+            let overlap = delta_phys.min(delta_mlx);
+            let non_mlx_growth = delta_phys.saturating_sub(overlap);
+            effective_observed = observed.saturating_add(non_mlx_growth);
+        }
+        let effective_limit = iogpu_wired_limit.map_or(limit, |cap| limit.min(cap));
         let requested = books.reserved.checked_add(bytes);
-        let engine_fits =
-            requested.is_some_and(|requested| observed <= limit && requested <= limit - observed);
+        let phys_wired_ok = match (
+            books.phys_gate_enabled,
+            phys_now,
+            iogpu_wired_limit,
+            requested,
+        ) {
+            (true, Some(phys), Some(cap), Some(req)) => {
+                phys.checked_add(req).is_some_and(|total| total <= cap)
+            }
+            (true, Some(_), Some(_), None) => false,
+            _ => true,
+        };
+        let engine_fits = phys_wired_ok
+            && requested.is_some_and(|requested| {
+                effective_observed <= effective_limit
+                    && requested <= effective_limit - effective_observed
+            });
         let held = books.ledger.held_bytes(claim);
-        let fits = engine_fits && held <= limit - observed - requested.unwrap_or(0);
+        let fits =
+            engine_fits && held <= effective_limit - effective_observed - requested.unwrap_or(0);
         let host_admits = books.host_rule.admits(cls, bytes, exempt);
         if !fits || !host_admits {
             let failure = if host_admits {
@@ -1111,13 +1209,48 @@ impl Governor {
         })
     }
 
+    /// Briefly poll `io.phys_footprint()` after draining MLX's free pool or
+    /// reclaiming memory so Darwin/IOGPU asynchronous unpin accounting has a
+    /// chance to reflect freed pages before the next admission decision.
+    ///
+    /// Returns immediately when `before_phys` is `None`, exits as soon as
+    /// `phys_footprint` drops below `before`, and bounds total wait at
+    /// `IOGPU_UNPIN_SETTLE_MAX_SECONDS` (50 ms).
+    pub(crate) fn settle_iogpu_unpin(&self, before_phys: Option<u64>) -> Option<u64> {
+        let before = before_phys?;
+        let start = self.io.now();
+        let mut latest = self.io.phys_footprint()?;
+        if latest < before {
+            return Some(latest);
+        }
+        let deadline = start + IOGPU_UNPIN_SETTLE_MAX_SECONDS;
+        while self.io.now() < deadline {
+            let remaining = deadline - self.io.now();
+            let step = remaining.min(IOGPU_UNPIN_SETTLE_POLL_SECONDS);
+            if step <= 0.0 {
+                break;
+            }
+            self.io.sleep(step);
+            let Some(now_phys) = self.io.phys_footprint() else {
+                return Some(latest);
+            };
+            latest = now_phys;
+            if latest < before {
+                break;
+            }
+        }
+        Some(latest)
+    }
+
     /// Empties MLX's free pool, which the charge counts although its
     /// buffers hold no live array. True when it held bytes.
     pub(crate) fn clear_free_pool(&self) -> bool {
         if self.io.stats().cache == 0 {
             return false;
         }
+        let before_phys = self.io.phys_footprint();
         self.io.clear_cache();
+        self.settle_iogpu_unpin(before_phys);
         true
     }
 
@@ -1273,6 +1406,7 @@ impl Governor {
         critical: bool,
         sources: &mut [&mut dyn VictimSource],
     ) -> FreeResult {
+        let before_phys = self.io.phys_footprint();
         let stats = self.io.stats();
         let spec = host_spec();
         let need = Need {
@@ -1295,15 +1429,23 @@ impl Governor {
             Some(0),
             sources,
         );
-        let mut books = self.lock();
-        books.ledger.close(claim);
-        let waits = take_rights(&spec, &need, critical).waits_for_writes;
-        if result.outcome == FreeOutcome::Met && result.now_bytes == 0 && result.later_bytes == 0 {
-            result.outcome = if waits && books.ledger.returning().landing_bytes > 0 {
-                FreeOutcome::Pending
-            } else {
-                FreeOutcome::Short
-            };
+        {
+            let mut books = self.lock();
+            books.ledger.close(claim);
+            let waits = take_rights(&spec, &need, critical).waits_for_writes;
+            if result.outcome == FreeOutcome::Met
+                && result.now_bytes == 0
+                && result.later_bytes == 0
+            {
+                result.outcome = if waits && books.ledger.returning().landing_bytes > 0 {
+                    FreeOutcome::Pending
+                } else {
+                    FreeOutcome::Short
+                };
+            }
+        }
+        if result.now_bytes > 0 {
+            self.settle_iogpu_unpin(before_phys);
         }
         result
     }
@@ -1386,6 +1528,8 @@ impl Governor {
     pub(crate) fn snapshot(&self) -> GovernorSnapshot {
         let stats = self.io.stats();
         let host = self.io.host();
+        let phys_footprint = self.io.phys_footprint();
+        let iogpu_wired_limit = self.io.iogpu_wired_limit();
         let books = self.lock();
         let system = host.pressure.unwrap_or(books.system_pressure);
         let mut rule = books.host_rule;
@@ -1422,6 +1566,8 @@ impl Governor {
                 headroom: rule.headroom(),
                 system_pressure: system,
                 growth_allowed: rule.admits(ClaimClass::Growth, 0, false),
+                iogpu_wired_limit,
+                phys_footprint,
             },
             ledger: books.ledger.fill(charged, &[("free_pool", stats.cache)]),
         }

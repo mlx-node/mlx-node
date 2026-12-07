@@ -146,6 +146,83 @@ fn lookup_index_caps_repeated_run_at_max_match() {
     assert_eq!(idx.proposals(MAX_LOOKUP_CHAIN), vec![7]);
 }
 
+#[test]
+fn lookup_index_sliding_window_compacts_and_bounds_memory() {
+    let mut idx = LookupIndex::with_max_window(64);
+    // Unique early motif [100, 101, 102, 103, 104] that will be evicted once
+    // >64 newer tokens follow.
+    idx.append(&[100, 101, 102, 103, 104]);
+    // Push 600 unique tokens to trigger multiple compactions (threshold = 96 -> 64).
+    let mut peak_bytes = 0u64;
+    for t in 1000u32..1600u32 {
+        idx.push(t);
+        assert!(
+            idx.len() <= 96,
+            "len exceeded compaction threshold: {}",
+            idx.len()
+        );
+        peak_bytes = peak_bytes.max(idx.heap_bytes());
+    }
+    assert_eq!(idx.total_len(), 605);
+    // Early evicted motif no longer matches.
+    idx.append(&[100, 101, 102]);
+    assert_eq!(idx.match_info().match_len, 0);
+    // Recent motif inside the trailing 64-token window matches and proposes accurately.
+    idx.append(&[1580, 1581, 1582]);
+    let info = idx.match_info();
+    assert_eq!(info.match_len, 3);
+    assert_eq!(idx.proposals(4), vec![1583, 1584, 1585, 1586]);
+    // Heap stays strictly bounded well under 64 KiB for a 64-token window.
+    assert!(
+        peak_bytes < 64 * 1024,
+        "unexpected SAM heap bloat with 64-token window: {peak_bytes} B"
+    );
+}
+
+#[test]
+fn lookup_index_bulk_append_longer_than_window_matches_tail() {
+    let mut seq: Vec<u32> = (0..200).map(|i| 500 + (i % 17)).collect();
+    // Place a distinct repeating pattern in the trailing 64 tokens.
+    seq[150..156].copy_from_slice(&[9001, 9002, 9003, 9004, 9005, 9006]);
+    seq[197..200].copy_from_slice(&[9001, 9002, 9003]);
+
+    let mut bulk = LookupIndex::with_max_window(64);
+    bulk.append(&seq);
+
+    let mut tail_only = LookupIndex::with_max_window(64);
+    tail_only.append(&seq[seq.len() - 64..]);
+
+    assert_eq!(bulk.total_len(), 200);
+    assert_eq!(bulk.len(), 64);
+    assert_eq!(bulk.tokens(), tail_only.tokens());
+    assert_eq!(bulk.match_info(), tail_only.match_info());
+    assert_eq!(bulk.proposals(3), vec![9004, 9005, 9006]);
+}
+
+#[test]
+fn lookup_index_sync_history_across_compaction_and_divergence() {
+    let mut idx = LookupIndex::with_max_window(64);
+    let mut history: Vec<u32> = (10..210).collect(); // 200 tokens (> 64)
+    idx.sync_history(&history);
+    assert_eq!(idx.total_len(), 200);
+    assert_eq!(idx.len(), 64);
+
+    // Incremental appends after compaction do not panic or reset.
+    history.extend_from_slice(&[200, 201, 202]);
+    idx.sync_history(&history);
+    assert_eq!(idx.total_len(), 203);
+    assert_eq!(idx.len(), 67);
+    assert_eq!(idx.match_info().match_len, 3);
+    assert_eq!(idx.proposals(2), vec![203, 204]);
+
+    // Divergence (history truncated / replaced) resets cleanly.
+    let short_history = vec![1, 2, 3, 4, 1, 2, 3];
+    idx.sync_history(&short_history);
+    assert_eq!(idx.total_len(), 7);
+    assert_eq!(idx.len(), 7);
+    assert_eq!(idx.proposals(1), vec![4]);
+}
+
 // --- LookupAcceptance & VerifyBudget tests ---
 
 #[test]

@@ -632,31 +632,98 @@ fn sysctl_u64(name: &str) -> Option<u64> {
     }
 }
 
-/// (`kern.memorystatus_level`, `vm.swapusage` used bytes).
+/// Host `iogpu.wired_limit_mb` converted to bytes when set (> 0) on macOS.
 #[cfg(target_os = "macos")]
-pub fn host_pressure() -> (Option<u64>, Option<u64>) {
-    let swap = {
-        // SAFETY: xsw_usage is plain integers; all-zero is valid.
-        let mut s: libc::xsw_usage = unsafe { std::mem::zeroed() };
-        let mut len = std::mem::size_of::<libc::xsw_usage>();
-        // SAFETY: `s` is writable for `len` bytes; the name is NUL-terminated.
-        let rc = unsafe {
-            libc::sysctlbyname(
-                c"vm.swapusage".as_ptr(),
-                (&raw mut s).cast(),
-                &raw mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        (rc == 0).then_some(s.xsu_used)
-    };
-    (sysctl_u64("kern.memorystatus_level"), swap)
+pub fn iogpu_wired_limit_bytes() -> Option<u64> {
+    sysctl_u64("iogpu.wired_limit_mb")
+        .filter(|&mb| mb > 0)
+        .map(|mb| mb.saturating_mul(1 << 20))
 }
 
 #[cfg(not(target_os = "macos"))]
+pub fn iogpu_wired_limit_bytes() -> Option<u64> {
+    None
+}
+
+/// Host `vm.swapusage` `(used_bytes, total_bytes)` on macOS.
+#[cfg(target_os = "macos")]
+pub fn swap_usage_bytes() -> Option<(u64, u64)> {
+    // SAFETY: xsw_usage is plain integers; all-zero is valid.
+    let mut s: libc::xsw_usage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::xsw_usage>();
+    // SAFETY: `s` is writable for `len` bytes; the name is NUL-terminated.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"vm.swapusage".as_ptr(),
+            (&raw mut s).cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0).then_some((s.xsu_used, s.xsu_total))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn swap_usage_bytes() -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn memorystatus_level() -> Option<u64> {
+    sysctl_u64("kern.memorystatus_level")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn memorystatus_level() -> Option<u64> {
+    None
+}
+
+/// (`kern.memorystatus_level`, `vm.swapusage` used bytes).
 pub fn host_pressure() -> (Option<u64>, Option<u64>) {
-    (None, None)
+    (
+        memorystatus_level(),
+        swap_usage_bytes().map(|(used, _)| used),
+    )
+}
+
+/// Snapshot of the process's OS-reported memory footprint and host swap/wired
+/// limits. All byte values are returned as `f64` to avoid BigInt round-trips
+/// in JS (matching `MemoryStats`).
+#[napi_derive::napi(object, js_name = "ProcessMemoryStats")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcessMemoryStats {
+    /// Darwin `ri_phys_footprint` in bytes (0 when unsupported or unavailable).
+    pub phys_footprint: f64,
+    /// Darwin `ri_lifetime_max_phys_footprint` in bytes (0 when unsupported or unavailable).
+    pub peak_phys_footprint: f64,
+    /// Darwin `ri_diskio_bytesread` in bytes (0 when unsupported or unavailable).
+    pub disk_read_bytes: f64,
+    /// Host `vm.swapusage` used bytes (`None` off macOS or if unreadable).
+    pub swap_used: Option<f64>,
+    /// Host `vm.swapusage` total bytes (`None` off macOS or if unreadable).
+    pub swap_total: Option<f64>,
+    /// Host `kern.memorystatus_level` percentage (`None` off macOS or if unreadable).
+    pub memorystatus_level: Option<f64>,
+    /// Host `iogpu.wired_limit_mb` in bytes when > 0 (`None` when unset/0/off macOS).
+    pub iogpu_wired_limit: Option<f64>,
+}
+
+/// Read-only snapshot of OS-level process footprint (`proc_pid_rusage`),
+/// host swap usage (`vm.swapusage`), memorystatus level, and `iogpu.wired_limit_mb`.
+#[napi_derive::napi]
+pub fn process_memory_stats() -> ProcessMemoryStats {
+    let (phys_footprint, peak_phys_footprint, disk_read_bytes) = rusage();
+    let swap = swap_usage_bytes();
+    ProcessMemoryStats {
+        phys_footprint: phys_footprint as f64,
+        peak_phys_footprint: peak_phys_footprint as f64,
+        disk_read_bytes: disk_read_bytes as f64,
+        swap_used: swap.map(|(used, _)| used as f64),
+        swap_total: swap.map(|(_, total)| total as f64),
+        memorystatus_level: memorystatus_level().map(|level| level as f64),
+        iogpu_wired_limit: iogpu_wired_limit_bytes().map(|bytes| bytes as f64),
+    }
 }
 
 #[cfg(test)]
@@ -1328,5 +1395,34 @@ active_file 5383471104
             .compressible_spare_credit(),
             0
         );
+    }
+
+    #[test]
+    fn process_memory_stats_reports_darwin_footprint_and_swap() {
+        let stats = process_memory_stats();
+        if cfg!(target_os = "macos") {
+            assert!(
+                stats.phys_footprint > 0.0,
+                "expected positive phys_footprint on macOS, got {stats:?}"
+            );
+            assert!(
+                stats.peak_phys_footprint >= stats.phys_footprint,
+                "expected peak >= current phys_footprint, got {stats:?}"
+            );
+            assert!(
+                stats.swap_used.is_some() && stats.swap_total.is_some(),
+                "expected vm.swapusage on macOS, got {stats:?}"
+            );
+            if let (Some(used), Some(total)) = (stats.swap_used, stats.swap_total) {
+                assert!(used >= 0.0 && total >= used, "{stats:?}");
+            }
+            if let Some(limit) = stats.iogpu_wired_limit {
+                assert!(limit >= (1u64 << 20) as f64, "{stats:?}");
+            }
+        } else {
+            assert_eq!(stats.phys_footprint, 0.0);
+            assert_eq!(stats.swap_used, None);
+            assert_eq!(stats.iogpu_wired_limit, None);
+        }
     }
 }
