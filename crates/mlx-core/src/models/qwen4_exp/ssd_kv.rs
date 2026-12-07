@@ -389,6 +389,8 @@ struct WriteBehindState {
     peak_reserved_bytes: u64,
     #[cfg(any(test, feature = "test-hooks"))]
     shutdown_barrier: Option<WriterShutdownBarrier>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    drain_hook: Option<Box<dyn FnOnce() + Send>>,
 }
 
 struct WriteBehindShared {
@@ -476,6 +478,8 @@ impl WriteBehind {
                 peak_reserved_bytes: 0,
                 #[cfg(any(test, feature = "test-hooks"))]
                 shutdown_barrier: None,
+                #[cfg(any(test, feature = "test-hooks"))]
+                drain_hook: None,
             }),
             cv_work: Condvar::new(),
             cv_space: Condvar::new(),
@@ -657,6 +661,13 @@ impl WriteBehind {
                 "SsdKvPool async write-behind is shut down".to_string(),
             ));
         }
+        #[cfg(any(test, feature = "test-hooks"))]
+        let drain_hook = state.drain_hook.take();
+        drop(state);
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(hook) = drain_hook {
+            hook();
+        }
         Ok(())
     }
 
@@ -687,6 +698,12 @@ impl WriteBehind {
     fn set_shutdown_barrier_for_test(&self, barrier: WriterShutdownBarrier) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.shutdown_barrier = Some(barrier);
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn set_drain_hook_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.drain_hook = Some(hook);
     }
 
     /// Signal the background writer thread to stop and join it. Idempotent:
@@ -923,11 +940,32 @@ struct ReadPoolState {
     shutdown: bool,
     job_id: u64,
     active_job: Option<Arc<ReadJob>>,
+    busy_workers: usize,
 }
 
 struct ReadPoolShared {
     state: Mutex<ReadPoolState>,
     cv_work: Condvar,
+    cv_idle: Condvar,
+}
+
+/// Drops a worker's `Arc<ReadJob>` (and therefore its `Arc<SsdKvPlanes>`)
+/// BEFORE decrementing `busy_workers` and notifying `cv_idle`, even on panic,
+/// so no completed parallel read can retain Metal planes past `wait_idle()`.
+struct WorkerJobGuard<'a> {
+    shared: &'a ReadPoolShared,
+    job: Option<Arc<ReadJob>>,
+}
+
+impl Drop for WorkerJobGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.job.take());
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.busy_workers = state.busy_workers.saturating_sub(1);
+        if state.busy_workers == 0 {
+            self.shared.cv_idle.notify_all();
+        }
+    }
 }
 
 struct ReadPool {
@@ -946,8 +984,10 @@ impl ReadPool {
                 shutdown: false,
                 job_id: 0,
                 active_job: None,
+                busy_workers: 0,
             }),
             cv_work: Condvar::new(),
+            cv_idle: Condvar::new(),
         });
 
         // Build `Self` first so a partial thread-spawn error shuts down and joins
@@ -1025,12 +1065,38 @@ impl ReadPool {
         {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             state.active_job = None;
+            // Wait for every participating worker to exit `execute_read_job`
+            // and drop its `Arc<ReadJob>` (releasing `Arc<SsdKvPlanes>`) before
+            // returning to the caller.
+            while state.busy_workers > 0 {
+                state = self
+                    .shared
+                    .cv_idle
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
         }
 
-        if let Some(err) = job.error.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let err = job.error.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(job);
+        if let Some(err) = err {
             return Err(Error::from_reason(err));
         }
         Ok(())
+    }
+
+    /// Wait until every reader worker has dropped its `Arc<ReadJob>` so no
+    /// worker holds a strong reference to `SsdKvPlanes`.
+    fn wait_idle(&self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_job = None;
+        while state.busy_workers > 0 {
+            state = self
+                .shared
+                .cv_idle
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     /// Signal all reader worker threads to exit and join them. Idempotent:
@@ -1070,10 +1136,20 @@ fn reader_worker_loop(shared: Arc<ReadPoolShared>) {
                 break;
             }
             last_job_id = state.job_id;
-            state.active_job.clone()
+            let job = state.active_job.clone();
+            if job.is_some() {
+                state.busy_workers = state.busy_workers.saturating_add(1);
+            }
+            job
         };
         if let Some(job) = job {
-            execute_read_job(&job, &mut scratch);
+            let guard = WorkerJobGuard {
+                shared: &shared,
+                job: Some(job),
+            };
+            if let Some(job_ref) = guard.job.as_deref() {
+                execute_read_job(job_ref, &mut scratch);
+            }
         }
     }
 }
@@ -1449,6 +1525,17 @@ impl LayerSlots {
     }
 }
 
+/// Outcome of [`SsdKvPool::reset_cancellable`], distinguishing cancellation
+/// observed after GPU sync / `writer.drain()` (before any destructive plane
+/// zeroing or layer metadata reset) from GPU sync or async writer I/O errors.
+pub enum SsdKvResetOutcome {
+    /// Pool was quiesced, zeroed, and reset cleanly for reuse.
+    Reset,
+    /// `check_cancelled` tripped before destructive plane zeroing or metadata
+    /// reset; the pool remains completely intact for its current owner.
+    Cancelled(Error),
+}
+
 /// Deferred disk-hydration descriptor returned by
 /// [`SsdKvPool::allocate_from_preflight`] so callers can drop
 /// `pool_growth_lock()` BEFORE reading staged index pages and any partial
@@ -1456,6 +1543,17 @@ impl LayerSlots {
 pub struct SsdKvHydration {
     staged_idx_pages: u32,
     seq_tokens: usize,
+}
+
+/// Detached background I/O workers (`WriteBehind` + `ReadPool`) split out of
+/// [`SsdKvPool`] via [`SsdKvPool::detach_io`] after releasing Metal GPU planes.
+///
+/// Dropping `SsdKvDetachedIo` shuts down and joins both worker pools so callers
+/// can drop GPU planes under `pool_growth_lock()` and join threads strictly
+/// OUTSIDE the lock.
+pub struct SsdKvDetachedIo {
+    _writer: WriteBehind,
+    _readers: ReadPool,
 }
 
 /// SSD-tiered 4-token-block KV swap pool with Clock eviction, FIFO async
@@ -1695,6 +1793,49 @@ impl SsdKvPool {
         self.readers.shutdown();
     }
 
+    /// Immediately release Metal GPU planes (`SsdKvPlanes`), `MxArray` views,
+    /// layer/token tables, and this pool's `SwapFile` handle WITHOUT joining
+    /// background I/O threads, returning [`SsdKvDetachedIo`] whose `Drop` shuts
+    /// down and joins `WriteBehind` and `ReadPool`.
+    ///
+    /// Safe because `WriteBehind` only holds `Arc<SwapFile>` (never touches
+    /// `SsdKvPlanes`), and taking `self` by value guarantees no `ReadJob` is
+    /// actively running in `ReadPool`. Callers should quiesce GPU streams first
+    /// (e.g. via [`Self::quiesce_for_reset`]) and drop the returned
+    /// [`SsdKvDetachedIo`] strictly OUTSIDE `pool_growth_lock()`.
+    pub fn detach_io(self) -> SsdKvDetachedIo {
+        let Self {
+            planes,
+            swap_file,
+            writer,
+            readers,
+            layers,
+            index_block_table,
+            tokens,
+            seen_stamp,
+            hot_slots: _,
+            max_tokens: _,
+            max_logical_blocks: _,
+            stamp_counter: _,
+            stats: _,
+        } = self;
+        // Ensure no reader worker still holds an `Arc<ReadJob>` referencing
+        // `planes`, then drop `MxArray` views before dropping `SsdKvPlanes` so
+        // Metal buffer retain counts drop to zero immediately inside `detach_io`.
+        readers.wait_idle();
+        drop(layers);
+        drop(index_block_table);
+        debug_assert_eq!(Arc::strong_count(&planes), 1);
+        drop(planes);
+        drop(swap_file);
+        drop(tokens);
+        drop(seen_stamp);
+        SsdKvDetachedIo {
+            _writer: writer,
+            _readers: readers,
+        }
+    }
+
     /// Test hook: inject a sticky async write-behind error to simulate a late
     /// `pwrite` failure (e.g. `ENOSPC`) after turn finalization.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1715,6 +1856,15 @@ impl SsdKvPool {
     ) {
         self.writer
             .set_shutdown_barrier_for_test((entered, release));
+    }
+
+    /// Test hook: install a one-shot callback invoked inside `WriteBehind::drain`
+    /// right before `drain()` returns `Ok(())` (with `WriteBehind`'s mutex dropped),
+    /// allowing deterministic tests to trip cancellation while `writer.drain()` is
+    /// executing during [`Self::reset_cancellable`].
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_writer_drain_hook_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        self.writer.set_drain_hook_for_test(Box::new(hook));
     }
 
     pub fn allocated_bytes(&self) -> u64 {
@@ -2477,14 +2627,44 @@ impl SsdKvPool {
         }
     }
 
-    /// Sync GPU, drain async write-behind, zero all Metal planes, and reset all
-    /// layer tables and tokens for reuse on a fresh sequence.
-    pub fn reset(&mut self) -> Result<()> {
-        self.sync_all_layers_gpu(true, "qwen4::ssd_kv::reset")?;
-        self.writer.drain()?;
-        // SAFETY: `sync_all_layers_gpu` completed all GPU work across every layer,
-        // `writer.drain()` quiesced async write-behind, and `&mut self` guarantees
-        // no `ReadPool` job or other CPU thread accesses `self.planes`.
+    /// Sync GPU streams across all layers and drain async write-behind without
+    /// zeroing Metal planes, clearing `index_array` views, clearing `tokens`, or
+    /// mutating layer tables.
+    pub fn quiesce_for_reset(&mut self) -> Result<()> {
+        self.sync_all_layers_gpu(false, "qwen4::ssd_kv::quiesce")?;
+        self.readers.wait_idle();
+        self.writer.drain()
+    }
+
+    /// Sync GPU and drain async write-behind via [`Self::quiesce_for_reset`],
+    /// then re-check `check_cancelled` BEFORE zeroing Metal planes or resetting
+    /// tokens and layer tables.
+    ///
+    /// Returns:
+    /// - `Ok(SsdKvResetOutcome::Reset)` when the reset committed cleanly.
+    /// - `Ok(SsdKvResetOutcome::Cancelled(err))` when `check_cancelled` tripped
+    ///   before destructive zeroing; `planes`, `tokens`, `layers`, and
+    ///   `index_array` views remain completely untouched for the current owner.
+    /// - `Err(err)` when GPU sync or `writer.drain()` failed (e.g. sticky
+    ///   background `pwrite` error).
+    pub fn reset_cancellable<F: Fn() -> Result<()>>(
+        &mut self,
+        check_cancelled: F,
+    ) -> Result<SsdKvResetOutcome> {
+        if let Err(cancel_err) = check_cancelled() {
+            return Ok(SsdKvResetOutcome::Cancelled(cancel_err));
+        }
+        self.quiesce_for_reset()?;
+        if let Err(cancel_err) = check_cancelled() {
+            return Ok(SsdKvResetOutcome::Cancelled(cancel_err));
+        }
+        for state in &mut self.layers {
+            state.index_array = None;
+        }
+        // SAFETY: `quiesce_for_reset` completed all GPU work across every layer
+        // and drained async write-behind, all `index_array` views were dropped,
+        // and `&mut self` guarantees no `ReadPool` job or other CPU thread
+        // accesses `self.planes`.
         unsafe {
             self.planes.zero_all();
         }
@@ -2493,7 +2673,16 @@ impl SsdKvPool {
         for state in &mut self.layers {
             state.reset(hot);
         }
-        Ok(())
+        Ok(SsdKvResetOutcome::Reset)
+    }
+
+    /// Sync GPU, drain async write-behind, zero all Metal planes, and reset all
+    /// layer tables and tokens for reuse on a fresh sequence.
+    pub fn reset(&mut self) -> Result<()> {
+        match self.reset_cancellable(|| Ok(()))? {
+            SsdKvResetOutcome::Reset => Ok(()),
+            SsdKvResetOutcome::Cancelled(err) => Err(err),
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -3945,5 +4134,193 @@ mod tests {
             assert_eq!(layer_slots.dirty[0], 1);
             assert!(layer_slots.evicted_any);
         }
+    }
+
+    #[test]
+    fn ssd_kv_reset_cancellable_preserves_state_on_cancel_during_drain() {
+        if !crate::accelerator::host_has_metal() {
+            return;
+        }
+
+        let mut pool = SsdKvPool::new(2, 4, 64).unwrap();
+        let tokens: Vec<u32> = (10..58).collect();
+        pool.record_tokens(&tokens).unwrap();
+
+        // Populate 12 blocks across both layers so blocks 0..8 spill to SSD and
+        // blocks 8..12 stay hot in `planes`.
+        for wave in (0..12u32).step_by(4) {
+            for layer in 0..2 {
+                pool.prepare_write_blocks(
+                    layer,
+                    (wave as usize) * SSD_KV_PAGE_TOKENS,
+                    4 * SSD_KV_PAGE_TOKENS,
+                )
+                .unwrap();
+                for b in wave..(wave + 4) {
+                    let s = pool.layers[layer].logical_to_slot[b as usize];
+                    // SAFETY: Single-threaded test with exclusive ownership of `pool`.
+                    unsafe {
+                        pool.planes
+                            .write_kv_slot(layer, s as u32, &make_tagged_record(layer, b, 7))
+                            .unwrap();
+                    }
+                }
+            }
+        }
+        // Populate `index_array` views so we verify `quiesce_for_reset` keeps them intact.
+        for layer in 0..2 {
+            let _ = pool.index_pool_array(layer).unwrap();
+            assert!(pool.layers[layer].index_array.is_some());
+        }
+
+        // Trip cancellation DURING `writer.drain()`.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        {
+            let c_hook = Arc::clone(&cancelled);
+            let f_hook = Arc::clone(&hook_fired);
+            pool.set_writer_drain_hook_for_test(move || {
+                f_hook.store(true, Ordering::Release);
+                c_hook.store(true, Ordering::Release);
+            });
+        }
+        let outcome = pool
+            .reset_cancellable(|| {
+                if cancelled.load(Ordering::Acquire) {
+                    Err(Error::from_reason("prefill cancelled"))
+                } else {
+                    Ok(())
+                }
+            })
+            .expect("post-drain cancellation must return Ok(Cancelled), not writer Err");
+        assert!(hook_fired.load(Ordering::Acquire));
+        assert!(
+            matches!(outcome, SsdKvResetOutcome::Cancelled(ref err) if err.reason.contains("cancelled"))
+        );
+
+        // Tokens, layer metadata, index_array views, hot slots, and spilled cold
+        // blocks MUST all remain completely intact!
+        assert_eq!(pool.request_tokens(), tokens.as_slice());
+        for layer in 0..2 {
+            assert!(pool.has_cold_blocks(layer));
+            assert!(pool.layers[layer].index_array.is_some());
+            for b in 8..12u32 {
+                let s = pool.layers[layer].logical_to_slot[b as usize];
+                assert!(s >= 0, "hot block {b} must stay resident after cancel");
+                let mut actual = [0u8; SSD_KV_RECORD_BYTES];
+                // SAFETY: Single-threaded test with exclusive ownership of `pool`.
+                unsafe {
+                    pool.planes
+                        .read_kv_slot(layer, s as u32, &mut actual)
+                        .unwrap();
+                }
+                assert_eq!(actual, make_tagged_record(layer, b, 7));
+            }
+            // Verify cold blocks fault back bit-exact from SSD too.
+            pool.ensure_blocks_resident_and_build_table(layer, &[0, 1, 2, 3], 12)
+                .unwrap();
+            for b in 0..4u32 {
+                let s = pool.layers[layer].logical_to_slot[b as usize];
+                assert!(s >= 0);
+                let mut actual = [0u8; SSD_KV_RECORD_BYTES];
+                // SAFETY: Single-threaded test with exclusive ownership of `pool`.
+                unsafe {
+                    pool.planes
+                        .read_kv_slot(layer, s as u32, &mut actual)
+                        .unwrap();
+                }
+                assert_eq!(actual, make_tagged_record(layer, b, 7));
+            }
+        }
+
+        // Clearing cancellation lets `reset_cancellable` commit cleanly.
+        cancelled.store(false, Ordering::Release);
+        let ok_outcome = pool.reset_cancellable(|| Ok(())).unwrap();
+        assert!(matches!(ok_outcome, SsdKvResetOutcome::Reset));
+        assert!(pool.request_tokens().is_empty());
+        for layer_slots in &pool.layers {
+            assert!(!layer_slots.evicted_any);
+            assert!(layer_slots.index_array.is_none());
+            assert_eq!(layer_slots.free_slots.len(), 4);
+        }
+
+        // A sticky writer I/O error still surfaces as `Err`, NOT `Cancelled`.
+        pool.inject_writer_error_for_test("simulated drain failure");
+        let io_err = pool
+            .reset_cancellable(|| Ok(()))
+            .err()
+            .expect("writer I/O error must return Err from reset_cancellable");
+        assert!(io_err.reason.contains("simulated drain failure"));
+    }
+
+    #[test]
+    fn ssd_kv_detach_io_releases_planes_without_joining_workers_until_dropped() {
+        if !SsdKvPlanes::is_supported() {
+            return;
+        }
+        let mut pool = SsdKvPool::new(2, 8, 128).unwrap();
+        let _ = pool.index_pool_array(0).unwrap();
+
+        // Exercise a parallel multi-run `ReadPool` dispatch (>2 non-contiguous
+        // runs) before `detach_io` to verify no reader worker retains `planes`.
+        for wave in (0..16u32).step_by(4) {
+            pool.prepare_write_blocks(0, (wave as usize) * SSD_KV_PAGE_TOKENS, 16)
+                .unwrap();
+            for b in wave..(wave + 4) {
+                let s = pool.layers[0].logical_to_slot[b as usize];
+                // SAFETY: Single-threaded test with exclusive ownership of `pool`.
+                unsafe {
+                    pool.planes
+                        .write_kv_slot(0, s as u32, &make_tagged_record(0, b, 3))
+                        .unwrap();
+                }
+            }
+        }
+        pool.writer.drain().unwrap();
+        pool.ensure_blocks_resident_and_build_table(0, &[0, 2, 4, 6], 16)
+            .unwrap();
+        let planes_weak = Arc::downgrade(&pool.planes);
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        pool.set_writer_shutdown_barrier_for_test(Arc::clone(&entered), Arc::clone(&release));
+
+        // `detach_io` must release Metal planes/views immediately (refcount -> 0)
+        // WITHOUT signaling shutdown or joining the writer thread.
+        let detached = pool.detach_io();
+        assert!(
+            planes_weak.upgrade().is_none(),
+            "detach_io must release the final Arc<SsdKvPlanes> immediately before workers join"
+        );
+        assert!(
+            !*entered.0.lock().unwrap(),
+            "detach_io must not signal or join WriteBehind before SsdKvDetachedIo is dropped"
+        );
+
+        // Dropping `SsdKvDetachedIo` must signal shutdown and join the writer.
+        std::thread::scope(|scope| {
+            let entered_obs = Arc::clone(&entered);
+            let release_obs = Arc::clone(&release);
+            let obs = scope.spawn(move || {
+                let (mu, cv) = &*entered_obs;
+                let mut reached = mu.lock().unwrap();
+                while !*reached {
+                    let (guard, timeout) = cv
+                        .wait_timeout(reached, std::time::Duration::from_secs(10))
+                        .unwrap();
+                    assert!(
+                        !timeout.timed_out(),
+                        "timed out waiting for detached WriteBehind to reach shutdown barrier"
+                    );
+                    reached = guard;
+                }
+                let (rmu, rcv) = &*release_obs;
+                let mut go = rmu.lock().unwrap();
+                *go = true;
+                rcv.notify_all();
+            });
+            drop(detached);
+            obs.join().expect("observer thread must not panic");
+        });
     }
 }
