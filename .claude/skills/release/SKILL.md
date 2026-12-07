@@ -258,3 +258,8 @@ The previous entry is released, so it leaves the app. Move it and its demos to t
 3. Look for cut text, a stage that jumps in height between steps, and a demo that does not end on the new state.
 4. The window shows only the new version. Check `/changelog` on the website build too: the moved entry is still
    there, with its demos.
+5. Check the new demos' stills. The website draws an entry only once it has a date, so PR CI never checks them, and
+   the release commit's Website run is the first to see them (0.0.31 failed there). Set the new entry's `date` to
+   today in your working tree only, then run `cd website && vp run build && node scripts/check-site.mjs`. It must
+   pass: a still must hold no inline `opacity: 0`, so a demo mounts a part only while it shows. Put `date: null`
+   back before you commit.

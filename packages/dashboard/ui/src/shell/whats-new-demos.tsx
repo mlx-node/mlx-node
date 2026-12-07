@@ -1,7 +1,7 @@
 // The newest version's demos. Older versions' demos live on the website (website/src/portato/past-demos.tsx), built
 // from the parts this file exports.
 import { AppWindow, Compass, Globe, Link as LinkIcon, PanelRight, Server, Sparkles } from 'lucide-react';
-import { animate, motion, useMotionValue, useTransform } from 'motion/react';
+import { AnimatePresence, animate, motion, useMotionValue, useTransform } from 'motion/react';
 import { useEffect, type ReactElement, type ReactNode } from 'react';
 
 import { motionX } from '../components/arc-x/motion/motion';
@@ -126,7 +126,6 @@ const LINK_BAR = {
 function PeekLinks({ time }: { time: number }): ReactElement {
   const still = useStaticMotion();
   const bar = time < 900 ? 'before' : time < 1900 ? 'shown' : 'after';
-  const target = still ? { ...LINK_BAR[bar], y: 0 } : LINK_BAR[bar];
   return (
     <PeekWindow
       open={time >= 1900}
@@ -138,24 +137,35 @@ function PeekLinks({ time }: { time: number }): ReactElement {
           <p className={styles.chatText}>{DEMO.docsAnswer}</p>
           <div className={styles.linkLine}>
             <span className={styles.chatLink}>{DEMO.docsLink}</span>
-            <motion.div className={styles.linkBar} initial={false} animate={target}>
-              <span className={styles.linkHost}>{DEMO.docsHost}</span>
-              <span className={styles.linkRule} aria-hidden="true" />
-              <motion.div
-                className={styles.linkPress}
-                initial={false}
-                animate={{ '--press': pressedAt(time, 1700) ? 0.97 : 1 }}
-                transition={still ? INSTANT : motionTokens.spring.snappy}
-              >
-                <ExpandingButtonGroup
-                  className={styles.linkGroup}
-                  label={WEB.linkActions}
-                  size="sm"
-                  items={LINK_ITEMS}
-                  defaultExpanded="peek"
-                />
-              </motion.div>
-            </motion.div>
+            {/* Mounted only while it shows: a still's HTML holds no hidden part (the site's mock check). */}
+            <AnimatePresence initial={false}>
+              {bar === 'shown' && (
+                <motion.div
+                  key="bar"
+                  className={styles.linkBar}
+                  initial={still ? false : LINK_BAR.before}
+                  animate={LINK_BAR.shown}
+                  exit={LINK_BAR.after}
+                >
+                  <span className={styles.linkHost}>{DEMO.docsHost}</span>
+                  <span className={styles.linkRule} aria-hidden="true" />
+                  <motion.div
+                    className={styles.linkPress}
+                    initial={false}
+                    animate={{ '--press': pressedAt(time, 1700) ? 0.97 : 1 }}
+                    transition={still ? INSTANT : motionTokens.spring.snappy}
+                  >
+                    <ExpandingButtonGroup
+                      className={styles.linkGroup}
+                      label={WEB.linkActions}
+                      size="sm"
+                      items={LINK_ITEMS}
+                      defaultExpanded="peek"
+                    />
+                  </motion.div>
+                </motion.div>
+              )}
+            </AnimatePresence>
           </div>
         </>
       }
