@@ -54,6 +54,7 @@ mod load_plan {
     mod step5c_load_plan_tests;
     pub(crate) mod tests;
 }
+mod lossy_gate_tests;
 mod math {
     mod metal {
         mod step5a_kquant_moe_tests;

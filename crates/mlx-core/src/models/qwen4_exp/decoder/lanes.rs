@@ -1254,22 +1254,24 @@ impl Decoder {
         let next_layer = i + 1;
         if fuse_fast && next_layer < self.config.num_hidden_layers {
             if !self.config.ple_layer_ids.contains(&(next_layer + 1)) {
-                return self.inject_for_hyper(
+                return self.inject_for_hc_prologue(
                     x,
                     branch,
                     gate,
-                    &format!("layers.{next_layer}.attn_hyper_connection.hc_norm.weight"),
-                    &format!("blk.{next_layer}.hc_attn_norm.weight"),
+                    &format!("layers.{next_layer}.attn_hyper_connection"),
+                    &format!("blk.{next_layer}.hc_attn"),
+                    true,
                     true,
                 );
             }
         } else if fuse_fast && next_layer == self.config.num_hidden_layers && !self.in_mtp() {
-            return self.inject_for_hyper(
+            return self.inject_for_hc_prologue(
                 x,
                 branch,
                 gate,
-                "hyper_connection_mixer.hc_norm.weight",
-                "output_hc_norm.weight",
+                "hyper_connection_mixer",
+                "output_hc",
+                false,
                 true,
             );
         }

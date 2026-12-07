@@ -21,6 +21,9 @@ enum CudaQ8PrefillMode {
 }
 
 fn cuda_q8_prefill_mode() -> CudaQ8PrefillMode {
+    if !super::super::precision::Plan::current().allow_cuda_int8_q8_prefill() {
+        return CudaQ8PrefillMode::Bf16;
+    }
     static MODE: std::sync::OnceLock<CudaQ8PrefillMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         match std::env::var("MLX_QWEN4_Q8_PREFILL_MODE")
@@ -368,6 +371,7 @@ impl Weight {
             && x.dtype()? == DType::BFloat16
             && scales.dtype()? == DType::Float16
             && self.values.dtype()? == DType::Uint32
+            && super::super::precision::Plan::current().allow_int8_prefill()
             && crate::kernels::qwen4::metal::prefill_int8_available()
             && let Some(out) =
                 crate::kernels::qwen4::metal::q8_prefill_int8(x, &self.values, scales, None, 1)?
@@ -586,6 +590,7 @@ impl Weight {
                     && x.dtype()? == DType::BFloat16
                     && scales.dtype()? == DType::Float16
                     && self.values.dtype()? == DType::Uint32
+                    && super::super::precision::Plan::current().allow_int8_prefill()
                     && crate::kernels::qwen4::metal::prefill_int8_available()
                 {
                     let flat_in;

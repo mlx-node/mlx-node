@@ -15,6 +15,7 @@ pub mod mtp;
 #[cfg(unix)]
 pub mod packed_cache;
 pub mod paged;
+pub mod precision;
 pub mod prefix_disk;
 pub mod prefix_state;
 pub mod route_plan;

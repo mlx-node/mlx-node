@@ -11,3 +11,4 @@ pub mod io;
 pub mod repack;
 #[cfg(test)]
 pub mod replay;
+pub mod row_io;

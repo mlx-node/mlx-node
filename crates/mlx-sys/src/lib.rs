@@ -5401,6 +5401,24 @@ unsafe extern "C" {
         out_inject: *mut *mut mlx_array,
     ) -> bool;
 
+    pub fn mlx_qwen4_inject_norm_hc_down_inject(
+        x: *mut mlx_array,
+        branch: *mut mlx_array,
+        prev_inj: *mut mlx_array,
+        norm_w: *mut mlx_array,
+        eps: f64,
+        w_down: *mut mlx_array,
+        scales_down: *mut mlx_array,
+        biases_down: *mut mlx_array,
+        is_tiled64: bool,
+        w_inject: *mut mlx_array,
+        post_scale: f32,
+        out_stream: *mut *mut mlx_array,
+        out_normed: *mut *mut mlx_array,
+        out_down: *mut *mut mlx_array,
+        out_inject: *mut *mut mlx_array,
+    ) -> bool;
+
     pub fn mlx_qwen4_hc_inject_scale_bf16(w: *mut mlx_array, inv_hc: f32) -> *mut mlx_array;
 
     pub fn mlx_qwen4_hc_prefill_prologue(

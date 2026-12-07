@@ -86,8 +86,7 @@ pub(super) fn preallocate_segment(_file: &File, _bytes: u64) {}
 pub(super) fn fadvise_dontneed(file: &File, offset: u64, len: u64) {
     use std::os::unix::io::AsRawFd;
     if let (Ok(off), Ok(l)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) {
-        let _ =
-            unsafe { libc::posix_fadvise(file.as_raw_fd(), off, l, libc::POSIX_FADV_DONTNEED) };
+        let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), off, l, libc::POSIX_FADV_DONTNEED) };
     }
 }
 
@@ -112,7 +111,9 @@ impl AlignedIoBuf {
         let len = min_bytes
             .max(IO_ALIGN)
             .checked_next_multiple_of(IO_ALIGN)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "aligned buffer overflow"))?;
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "aligned buffer overflow")
+            })?;
         let layout = Layout::from_size_align(len, IO_ALIGN)
             .map_err(|e| io::Error::other(format!("aligned buffer layout: {e}")))?;
         // SAFETY: `layout.size() >= IO_ALIGN > 0`.
@@ -327,9 +328,9 @@ pub(super) fn pwritev_all(file: &File, offset: u64, bufs: &[&[u8]]) -> io::Resul
             ));
         }
         let mut adv = written as usize;
-        cur_off = cur_off
-            .checked_add(adv as u64)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pwritev offset overflow"))?;
+        cur_off = cur_off.checked_add(adv as u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "pwritev offset overflow")
+        })?;
         while adv > 0 && buf_idx < bufs.len() {
             let rem = bufs[buf_idx].len() - inner_off;
             if adv >= rem {
@@ -350,9 +351,9 @@ pub(super) fn pwritev_all(file: &File, offset: u64, bufs: &[&[u8]]) -> io::Resul
     let mut cur_off = offset;
     for buf in bufs {
         pwrite_all(file, cur_off, buf)?;
-        cur_off = cur_off
-            .checked_add(buf.len() as u64)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pwritev offset overflow"))?;
+        cur_off = cur_off.checked_add(buf.len() as u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "pwritev offset overflow")
+        })?;
     }
     Ok(())
 }

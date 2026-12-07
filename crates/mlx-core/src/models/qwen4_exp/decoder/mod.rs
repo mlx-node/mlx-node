@@ -126,6 +126,9 @@ pub fn prefix_state_fp32_enabled() -> bool {
     if let Some(override_val) = TEST_PREFIX_STATE_FP32.with(std::cell::Cell::get) {
         return override_val;
     }
+    if !super::precision::Plan::current().allow_int8_prefix_state() {
+        return true;
+    }
     parse_prefix_state_fp32(std::env::var("MLX_QWEN4_PREFIX_STATE_FP32").ok().as_deref())
 }
 
@@ -178,6 +181,10 @@ pub struct LayerCache {
     paged_kv_prewritten: bool,
 }
 impl LayerCache {
+    /// Current GDN recurrent state tensor (if initialized on a linear-attention layer).
+    pub fn recurrent(&self) -> Option<&MxArray> {
+        self.recurrent.as_ref()
+    }
     /// The rows of a draft history.
     pub(super) fn draft_row_count(&self) -> usize {
         self.draft_rows.unwrap_or(0)
@@ -405,6 +412,8 @@ pub struct Decoder {
     // Like TrackFastModel's retained configuration, share immutable metadata
     // across forward helpers instead of copying its strings/lists per layer.
     pub config: Arc<Config>,
+    /// Active precision & fast-path governance plan (`Plan::current()` at load).
+    pub precision: super::precision::Plan,
     pub weights: Store,
     pub caches: Vec<LayerCache>,
     pub history: Vec<u32>,
@@ -719,6 +728,10 @@ impl Decoder {
         }
     }
 
+    pub fn set_precision_plan(&mut self, plan: super::precision::Plan) {
+        self.precision = plan;
+    }
+
     pub fn new(config: Config, weights: Store) -> Result<Self> {
         // Validate the checkpoint topology before the first tensor payload read.
         let context_window = config.served_context_tokens() as usize;
@@ -766,6 +779,7 @@ impl Decoder {
             cuda_verify_final_normed: None,
             cuda_ar_lazy_logits: false,
             config: Arc::new(config),
+            precision: super::precision::Plan::current(),
             weights,
             history: Vec::new(),
             positions: Vec::new(),
@@ -3913,24 +3927,26 @@ impl Decoder {
             || (self.gguf() && crate::engine::persistence::compiled_forward_backend_available());
         let (stream, next_normed) = if fuse_fast && next_layer < self.config.num_hidden_layers {
             if !self.config.ple_layer_ids.contains(&(next_layer + 1)) {
-                self.inject_for_hyper(
+                self.inject_for_hc_prologue(
                     &x,
                     &branch,
                     &gate,
-                    &format!("layers.{next_layer}.attn_hyper_connection.hc_norm.weight"),
-                    &format!("blk.{next_layer}.hc_attn_norm.weight"),
+                    &format!("layers.{next_layer}.attn_hyper_connection"),
+                    &format!("blk.{next_layer}.hc_attn"),
+                    true,
                     true,
                 )?
             } else {
                 (Self::inject(&x, &branch, &gate)?, None)
             }
         } else if fuse_fast && next_layer == self.config.num_hidden_layers && !self.in_mtp() {
-            self.inject_for_hyper(
+            self.inject_for_hc_prologue(
                 &x,
                 &branch,
                 &gate,
-                "hyper_connection_mixer.hc_norm.weight",
-                "output_hc_norm.weight",
+                "hyper_connection_mixer",
+                "output_hc",
+                false,
                 true,
             )?
         } else {
@@ -4142,22 +4158,24 @@ impl Decoder {
             let next_layer = i + 1;
             if next_layer < self.config.num_hidden_layers {
                 if !self.config.ple_layer_ids.contains(&(next_layer + 1)) {
-                    return self.inject_for_hyper(
+                    return self.inject_for_hc_prologue(
                         &x,
                         &branch,
                         &gate,
-                        &format!("layers.{next_layer}.attn_hyper_connection.hc_norm.weight"),
-                        &format!("blk.{next_layer}.hc_attn_norm.weight"),
+                        &format!("layers.{next_layer}.attn_hyper_connection"),
+                        &format!("blk.{next_layer}.hc_attn"),
+                        true,
                         true,
                     );
                 }
             } else if !self.in_mtp() {
-                return self.inject_for_hyper(
+                return self.inject_for_hc_prologue(
                     &x,
                     &branch,
                     &gate,
-                    "hyper_connection_mixer.hc_norm.weight",
-                    "output_hc_norm.weight",
+                    "hyper_connection_mixer",
+                    "output_hc",
+                    false,
                     true,
                 );
             }

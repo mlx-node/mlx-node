@@ -1181,6 +1181,10 @@ pub struct Store {
     /// speculative sequential readahead).
     #[cfg(unix)]
     pub ple_files: HashMap<PathBuf, Arc<File>>,
+    /// Captured `fstat` identity guards for [`Self::ple_files`] so in-place
+    /// checkpoint overwrites fail fast instead of decoding corrupt PLE rows.
+    #[cfg(unix)]
+    ple_file_guards: HashMap<PathBuf, Arc<crate::moe_stream::row_io::FileIdentityGuard>>,
     /// Persistent parallel `pread` + NEON worker pool for async PLE decoding.
     #[cfg(unix)]
     ple_pool: Option<Arc<ple_pool::PlePool>>,
@@ -1541,6 +1545,8 @@ impl Store {
             #[cfg(unix)]
             ple_files: self.ple_files.clone(),
             #[cfg(unix)]
+            ple_file_guards: self.ple_file_guards.clone(),
+            #[cfg(unix)]
             ple_pool: None,
             #[cfg(unix)]
             ple_prefetch_gen: 0,
@@ -1603,10 +1609,18 @@ impl Store {
     #[cfg(unix)]
     pub(super) fn ple_file_for(&mut self, path: &Path) -> Result<Arc<File>> {
         if let Some(file) = self.ple_files.get(path) {
+            if let Some(guard) = self.ple_file_guards.get(path) {
+                guard.verify_fd(file).map_err(err)?;
+            }
             return Ok(Arc::clone(file));
         }
         let file = Self::open_ple_file(path).map_err(err)?;
+        let guard =
+            crate::moe_stream::row_io::FileIdentityGuard::capture(path.to_path_buf(), &file)
+                .map_err(err)?;
         self.ple_files.insert(path.to_path_buf(), Arc::clone(&file));
+        self.ple_file_guards
+            .insert(path.to_path_buf(), Arc::new(guard));
         Ok(file)
     }
 
@@ -1660,6 +1674,13 @@ impl Store {
             {
                 match Self::open_ple_file(entry.key()) {
                     Ok(file) => {
+                        if let Ok(guard) = crate::moe_stream::row_io::FileIdentityGuard::capture(
+                            entry.key().clone(),
+                            &file,
+                        ) {
+                            self.ple_file_guards
+                                .insert(entry.key().clone(), Arc::new(guard));
+                        }
                         entry.insert(file);
                     }
                     Err(error) => {
@@ -1898,6 +1919,8 @@ impl Store {
             #[cfg(unix)]
             ple_files: HashMap::new(),
             #[cfg(unix)]
+            ple_file_guards: HashMap::new(),
+            #[cfg(unix)]
             ple_pool: None,
             #[cfg(unix)]
             ple_prefetch_gen: 0,
@@ -1943,6 +1966,12 @@ impl Store {
         }
     }
     pub fn evict_to(&mut self, target: u64) -> Result<()> {
+        if target == 0 {
+            #[cfg(unix)]
+            if let Some(pool) = &self.ple_pool {
+                pool.evict_to(0);
+            }
+        }
         while self.cache_bytes > target {
             let Some((old, stamp)) = self.order.pop_front() else {
                 return Err(err(

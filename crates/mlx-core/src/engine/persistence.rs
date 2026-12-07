@@ -1748,7 +1748,8 @@ mod prewarm_tests {
 
     #[test]
     fn partition_prewarm_files_skips_nocache_shards_above_threshold() {
-        let root = std::env::temp_dir().join(format!("prewarm_nocache_part_{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("prewarm_nocache_part_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
 
@@ -1941,7 +1942,8 @@ mod generation_defaults_tests {
 
     #[test]
     fn partition_prewarm_files_skips_nocache_shards_above_threshold() {
-        let root = std::env::temp_dir().join(format!("prewarm_nocache_part_{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("prewarm_nocache_part_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
 

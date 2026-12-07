@@ -1213,7 +1213,11 @@ fn configure_digest_nocache(_file: &File) {}
 /// Read the next chunk at `offset` into a 16 KiB-aligned buffer without ever
 /// issuing an unaligned `pread`. Returns `Ok(n)` bytes read (`0` on EOF).
 #[cfg(unix)]
-fn read_aligned_chunk(file: &File, offset: u64, buf: &mut AlignedDigestBuf) -> std::io::Result<usize> {
+fn read_aligned_chunk(
+    file: &File,
+    offset: u64,
+    buf: &mut AlignedDigestBuf,
+) -> std::io::Result<usize> {
     use std::os::unix::fs::FileExt;
     loop {
         match file.read_at(buf.as_mut_slice(), offset) {
@@ -2165,7 +2169,10 @@ mod tests {
         let small_path = base.join("small.safetensors");
         let small_expected = write_clean_aligned_file(&small_path, 2 * 1024 * 1024, 0x3A);
         let (pre_small, small_pages) = count_resident_pages(&small_path);
-        assert_eq!(pre_small, 0, "small fixture must start with 0 resident pages");
+        assert_eq!(
+            pre_small, 0,
+            "small fixture must start with 0 resident pages"
+        );
         let (sz_s, dig_s) = full_shard_digest(&small_path).expect("small digest");
         assert_eq!(sz_s, 2 * 1024 * 1024);
         assert_eq!(dig_s, small_expected);
@@ -2179,7 +2186,10 @@ mod tests {
         let large_path = base.join("large.safetensors");
         let large_expected = write_clean_aligned_file(&large_path, 20 * 1024 * 1024, 0x7C);
         let (pre_large, large_pages) = count_resident_pages(&large_path);
-        assert_eq!(pre_large, 0, "large fixture must start with 0 resident pages");
+        assert_eq!(
+            pre_large, 0,
+            "large fixture must start with 0 resident pages"
+        );
         let (sz_l, dig_l) = full_shard_digest(&large_path).expect("large digest");
         assert_eq!(sz_l, 20 * 1024 * 1024);
         assert_eq!(dig_l, large_expected);

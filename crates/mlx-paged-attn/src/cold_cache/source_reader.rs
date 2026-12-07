@@ -119,8 +119,7 @@ impl ColdSourceReader {
     ) -> Option<ColdCacheBlock> {
         let bound = block_bound(expected)?;
         self.read_object(key, ColdGroup::Kv, |file| {
-            let bytes = aligned_io::read_bounded_aligned(file, bound, || Ok(()))
-                .ok()??;
+            let bytes = aligned_io::read_bounded_aligned(file, bound, || Ok(())).ok()??;
             decode_block(&bytes, key, fingerprint)
                 .ok()
                 .filter(|block| block.layout == *expected)

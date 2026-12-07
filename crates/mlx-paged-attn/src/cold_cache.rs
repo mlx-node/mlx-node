@@ -2724,7 +2724,12 @@ impl ColdCacheManager {
         let mut unclearable_segs = HashSet::new();
         let mut evicted = 0;
         while index.total_bytes > self.shared.quota_bytes {
-            match clear_oldest_victim(&self.shared, &mut index, &mut unclearable, &mut unclearable_segs) {
+            match clear_oldest_victim(
+                &self.shared,
+                &mut index,
+                &mut unclearable,
+                &mut unclearable_segs,
+            ) {
                 Some(true) => evicted += 1,
                 Some(false) => {}
                 None => break,
@@ -3649,7 +3654,8 @@ impl ColdCacheManager {
             self.shared.stats.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
-        let read_res = aligned_io::pread_exact(seg_file, loc.offset, &mut buf.as_mut_slice()[..slot_usize]);
+        let read_res =
+            aligned_io::pread_exact(seg_file, loc.offset, &mut buf.as_mut_slice()[..slot_usize]);
         aligned_io::fadvise_dontneed(seg_file, loc.offset, loc.slot_bytes);
         if read_res.is_err() {
             self.shared.stats.misses.fetch_add(1, Ordering::Relaxed);
@@ -3785,7 +3791,13 @@ impl ColdCacheManager {
             if run.len() < 2 {
                 return None;
             }
-            Some((Arc::clone(&seg.file), first_loc.seg_id, first_loc.offset, total_slots, run))
+            Some((
+                Arc::clone(&seg.file),
+                first_loc.seg_id,
+                first_loc.offset,
+                total_slots,
+                run,
+            ))
         });
 
         let Some((seg_file, seg_id, start_off, total_slots, run)) = planned else {
@@ -6529,10 +6541,7 @@ struct PreparedSegmentRecord {
     slot: QueuedSlotGuard,
 }
 
-fn create_and_activate_segment(
-    shared: &Shared,
-    prealloc_bytes: u64,
-) -> Result<(), PersistError> {
+fn create_and_activate_segment(shared: &Shared, prealloc_bytes: u64) -> Result<(), PersistError> {
     let seg_id = {
         let mut index = shared
             .index
@@ -6746,31 +6755,30 @@ fn persist_segment_batch(
         return;
     }
 
-    let fail_prepared = |prepared: Vec<PreparedSegmentRecord>,
-                         is_space_err: bool,
-                         failed: &mut bool| {
-        let mut tracked_notified = false;
-        let mut notifications = Vec::new();
-        for rec in prepared {
-            shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
-            *failed = true;
-            if let Some(done) = rec.tracked_done {
-                if !is_space_err {
-                    shared.tracked_failed.store(true, Ordering::Release);
+    let fail_prepared =
+        |prepared: Vec<PreparedSegmentRecord>, is_space_err: bool, failed: &mut bool| {
+            let mut tracked_notified = false;
+            let mut notifications = Vec::new();
+            for rec in prepared {
+                shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
+                *failed = true;
+                if let Some(done) = rec.tracked_done {
+                    if !is_space_err {
+                        shared.tracked_failed.store(true, Ordering::Release);
+                    }
+                    notifications.push((rec.key, done));
                 }
-                notifications.push((rec.key, done));
+                drop(rec.buf);
+                drop(rec.slot);
             }
-            drop(rec.buf);
-            drop(rec.slot);
-        }
-        for (key, done) in notifications {
-            let _ = done.send(Landed::Block { key, ok: false });
-            tracked_notified = true;
-        }
-        if tracked_notified {
-            wake_after_landing(shared);
-        }
-    };
+            for (key, done) in notifications {
+                let _ = done.send(Landed::Block { key, ok: false });
+                tracked_notified = true;
+            }
+            if tracked_notified {
+                wake_after_landing(shared);
+            }
+        };
 
     let batch_bytes: u64 = prepared
         .iter()
@@ -6784,13 +6792,7 @@ fn persist_segment_batch(
         .and_then(|index| {
             let id = index.segments.active_seg_id?;
             let seg = index.segments.segments.get(&id)?;
-            Some(
-                !seg.sealed
-                    && seg
-                        .write_cursor
-                        .saturating_add(batch_bytes)
-                        <= segment_bytes,
-            )
+            Some(!seg.sealed && seg.write_cursor.saturating_add(batch_bytes) <= segment_bytes)
         })
         .unwrap_or(false);
 
@@ -6852,7 +6854,11 @@ fn persist_segment_batch(
         let seg_id = index.segments.active_seg_id?;
         let (file_name, file, cursor) = {
             let seg = index.segments.segments.get(&seg_id)?;
-            (seg.file_name.clone(), Arc::clone(&seg.file), seg.write_cursor)
+            (
+                seg.file_name.clone(),
+                Arc::clone(&seg.file),
+                seg.write_cursor,
+            )
         };
         index.segments.active_seg_busy = true;
         Some((seg_id, file_name, file, cursor))
@@ -19254,7 +19260,8 @@ mod tests {
         for path in &seg_paths {
             let (res, pages) = count_resident_pages(path);
             assert_eq!(
-                res, 0,
+                res,
+                0,
                 "segmented write of {} must leave 0/{pages} pages in UBC (got {res})",
                 path.display()
             );
@@ -19280,7 +19287,8 @@ mod tests {
         for path in &seg_paths {
             let (res, pages) = count_resident_pages(path);
             assert_eq!(
-                res, 0,
+                res,
+                0,
                 "segmented read/preadv of {} must leave 0/{pages} pages in UBC (got {res})",
                 path.display()
             );

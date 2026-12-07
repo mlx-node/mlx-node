@@ -1,0 +1,499 @@
+//! Precision & fast-path governance for `qwen4_exp`.
+//!
+//! Centralizes the scattered `MLX_QWEN4_*` / `MLX_ENABLE_TF32` toggles into an
+//! explicit, auditable bitmask ([`Plan`]) separating **lossy** numerical
+//! approximations (`LOSSY_MASK`) from **lossless** 0-ULP structural fusions
+//! (`LOSSLESS_MASK`).
+//!
+//! Backward compatibility: when `MLX_QWEN4_PLAN` is unset, [`Plan::from_env`]
+//! maps every existing environment variable with identical default semantics.
+
+use std::fmt;
+
+/// Bitmask controlling precision approximations and structural fast paths in
+/// `qwen4_exp`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Plan(u32);
+
+impl Plan {
+    // ------------------------------------------------------------------------
+    // Lossy approximation bits (bits 0..7)
+    // ------------------------------------------------------------------------
+
+    /// TF32 tensor-core math (`MLX_ENABLE_TF32 != 0`).
+    pub const TF32: u32 = 1 << 0;
+    /// Per-64 symmetric INT8 activation quantization on Metal prefill `M > 64`
+    /// (`MLX_QWEN4_INT8_ACT != 0`).
+    pub const INT8_PREFILL_ACT: u32 = 1 << 1;
+    /// Per-32 symmetric INT8 + BF16 scale compression of cached GDN recurrent
+    /// prefix states (`MLX_QWEN4_PREFIX_STATE_FP32 != 1/true/yes`).
+    pub const INT8_PREFIX_STATE: u32 = 1 << 2;
+    /// CUDA Q8 prefill grouped/row INT8 activation quantization
+    /// (`MLX_QWEN4_Q8_PREFILL_MODE not in {bf16, cublas, off, 0}`).
+    pub const CUDA_INT8_Q8_PREFILL: u32 = 1 << 3;
+    /// Apple10+ NAX cooperative-tensor accumulation
+    /// (`MLX_QWEN4_FORCE_NON_NAX` unset / `0`).
+    pub const NAX_ACCUM: u32 = 1 << 4;
+    /// Metal NAX BM64 MoE prefill kernel (`MLX_QWEN4_MOE_BM64 != 0`).
+    pub const MOE_BM64: u32 = 1 << 5;
+    /// Wave A fused CUDA fast kernels (`MLX_QWEN4_CUDA_FAST != 0`).
+    pub const CUDA_FAST: u32 = 1 << 6;
+
+    /// Mask of every bit that may introduce non-zero ULP drift vs FP32/BF16
+    /// reference math.
+    pub const LOSSY_MASK: u32 = Self::TF32
+        | Self::INT8_PREFILL_ACT
+        | Self::INT8_PREFIX_STATE
+        | Self::CUDA_INT8_Q8_PREFILL
+        | Self::NAX_ACCUM
+        | Self::MOE_BM64
+        | Self::CUDA_FAST;
+
+    // ------------------------------------------------------------------------
+    // Lossless / structural fusion bits (bits 8..15)
+    // ------------------------------------------------------------------------
+
+    /// Single-dispatch fused `inject_norm` + `hc_down_inject` for Metal `M == 1`
+    /// decode (0-ULP bit-identical; `MLX_QWEN4_FUSED_DECODE_HC != 0`).
+    pub const FUSED_DECODE_HC: u32 = 1 << 8;
+    /// Unified AOT Metal prefill MoE dispatch
+    /// (`MLX_QWEN4_PREFILL_MOE_LEGACY not in {1, true, yes, on}`).
+    pub const UNIFIED_PREFILL_MOE: u32 = 1 << 9;
+    /// Tiled64 Q8_0 repacked weight layout (`MLX_QWEN4_TILED64 != 0`, read-only mirror).
+    pub const TILED64: u32 = 1 << 10;
+
+    /// Mask of structural fusions that preserve bit-exact arithmetic.
+    pub const LOSSLESS_MASK: u32 =
+        Self::FUSED_DECODE_HC | Self::UNIFIED_PREFILL_MOE | Self::TILED64;
+
+    /// All bits recognized by [`Plan`].
+    pub const ALL_MASK: u32 = Self::LOSSY_MASK | Self::LOSSLESS_MASK;
+
+    /// Exact preset: zero lossy approximations (`is_exact() == true`), while
+    /// retaining bit-identical structural fusions.
+    pub const EXACT: Self = Self(Self::LOSSLESS_MASK);
+
+    /// Strict reference preset: every approximation and optional fusion off.
+    pub const STRICT_REFERENCE: Self = Self(0);
+
+    /// Default production fast-path preset matching historical defaults when no
+    /// env overrides are set.
+    pub const DEFAULT_FAST: Self = Self(Self::ALL_MASK);
+
+    #[inline]
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits & Self::ALL_MASK)
+    }
+
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn contains(self, mask: u32) -> bool {
+        (self.0 & mask) == mask
+    }
+
+    #[inline]
+    pub const fn with(self, mask: u32) -> Self {
+        Self((self.0 | mask) & Self::ALL_MASK)
+    }
+
+    #[inline]
+    pub const fn without(self, mask: u32) -> Self {
+        Self(self.0 & !mask)
+    }
+
+    /// Returns `true` when zero lossy approximation bits are enabled.
+    #[inline]
+    pub const fn is_exact(self) -> bool {
+        (self.0 & Self::LOSSY_MASK) == 0
+    }
+
+    #[inline]
+    pub const fn lossy_bits(self) -> u32 {
+        self.0 & Self::LOSSY_MASK
+    }
+
+    #[inline]
+    pub const fn allow_tf32(self) -> bool {
+        self.contains(Self::TF32)
+    }
+
+    #[inline]
+    pub const fn allow_int8_prefill(self) -> bool {
+        self.contains(Self::INT8_PREFILL_ACT)
+    }
+
+    #[inline]
+    pub const fn allow_int8_prefix_state(self) -> bool {
+        self.contains(Self::INT8_PREFIX_STATE)
+    }
+
+    #[inline]
+    pub const fn allow_cuda_int8_q8_prefill(self) -> bool {
+        self.contains(Self::CUDA_INT8_Q8_PREFILL)
+    }
+
+    #[inline]
+    pub const fn allow_nax_accum(self) -> bool {
+        self.contains(Self::NAX_ACCUM)
+    }
+
+    #[inline]
+    pub const fn allow_moe_bm64(self) -> bool {
+        self.contains(Self::MOE_BM64)
+    }
+
+    #[inline]
+    pub const fn allow_cuda_fast(self) -> bool {
+        self.contains(Self::CUDA_FAST)
+    }
+
+    #[inline]
+    pub const fn allow_fused_decode_hc(self) -> bool {
+        self.contains(Self::FUSED_DECODE_HC)
+    }
+
+    #[inline]
+    pub const fn allow_unified_prefill_moe(self) -> bool {
+        self.contains(Self::UNIFIED_PREFILL_MOE)
+    }
+
+    #[inline]
+    pub const fn allow_tiled64(self) -> bool {
+        self.contains(Self::TILED64)
+    }
+
+    /// Names of enabled lossy flags in deterministic bit order.
+    pub fn lossy_flags(self) -> Vec<&'static str> {
+        const NAMES: &[(u32, &str)] = &[
+            (Plan::TF32, "tf32"),
+            (Plan::INT8_PREFILL_ACT, "int8_prefill_act"),
+            (Plan::INT8_PREFIX_STATE, "int8_prefix_state"),
+            (Plan::CUDA_INT8_Q8_PREFILL, "cuda_int8_q8_prefill"),
+            (Plan::NAX_ACCUM, "nax_accum"),
+            (Plan::MOE_BM64, "moe_bm64"),
+            (Plan::CUDA_FAST, "cuda_fast"),
+        ];
+        NAMES
+            .iter()
+            .filter_map(|&(bit, name)| self.contains(bit).then_some(name))
+            .collect()
+    }
+
+    /// Compact auditable summary string (e.g. `"exact"` or `"fast[tf32,...]"`).
+    pub fn summary(self) -> String {
+        if self == Self::STRICT_REFERENCE {
+            return "strict_reference".to_string();
+        }
+        let lossy = self.lossy_flags();
+        if lossy.is_empty() {
+            return "exact".to_string();
+        }
+        format!("fast[{}]", lossy.join(","))
+    }
+
+    /// Resolve a [`Plan`] from an arbitrary key/value lookup function (pure,
+    /// deterministic, unit-testable without mutating process environment).
+    ///
+    /// Precedence:
+    /// 1. Individual `MLX_QWEN4_*` / `MLX_ENABLE_TF32` env vars are mapped onto
+    ///    [`Plan::DEFAULT_FAST`].
+    /// 2. If `MLX_QWEN4_PLAN` is non-empty, it selects a base preset
+    ///    (`exact`, `strict`, `default`/`fast`, or comma-separated flag names
+    ///    with optional `+flag`/`-flag` modifiers).
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let mut plan = Self::DEFAULT_FAST;
+
+        if let Some(raw) = get("MLX_QWEN4_PLAN") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Self::parse_plan_spec(trimmed);
+            }
+        }
+
+        if is_explicit_zero(get("MLX_ENABLE_TF32").as_deref()) {
+            plan = plan.without(Self::TF32);
+        }
+        if is_explicit_zero(get("MLX_QWEN4_INT8_ACT").as_deref()) {
+            plan = plan.without(Self::INT8_PREFILL_ACT);
+        }
+        if is_truthy_opt(get("MLX_QWEN4_PREFIX_STATE_FP32").as_deref()) {
+            plan = plan.without(Self::INT8_PREFIX_STATE);
+        }
+        if let Some(mode) = get("MLX_QWEN4_Q8_PREFILL_MODE") {
+            let lower = mode.trim().to_ascii_lowercase();
+            if matches!(lower.as_str(), "bf16" | "cublas" | "off" | "0") {
+                plan = plan.without(Self::CUDA_INT8_Q8_PREFILL);
+            }
+        }
+        if is_non_zero_set(get("MLX_QWEN4_FORCE_NON_NAX").as_deref()) {
+            plan = plan.without(Self::NAX_ACCUM);
+        }
+        if is_explicit_zero(get("MLX_QWEN4_MOE_BM64").as_deref()) {
+            plan = plan.without(Self::MOE_BM64);
+        }
+        if is_explicit_zero(get("MLX_QWEN4_CUDA_FAST").as_deref()) {
+            plan = plan.without(Self::CUDA_FAST);
+        }
+        if is_falsy_opt(get("MLX_QWEN4_FUSED_DECODE_HC").as_deref()) {
+            plan = plan.without(Self::FUSED_DECODE_HC);
+        }
+        if is_truthy_on(get("MLX_QWEN4_PREFILL_MOE_LEGACY").as_deref()) {
+            plan = plan.without(Self::UNIFIED_PREFILL_MOE);
+        }
+        if is_explicit_zero(get("MLX_QWEN4_TILED64").as_deref()) {
+            plan = plan.without(Self::TILED64);
+        }
+
+        plan
+    }
+
+    fn parse_plan_spec(spec: &str) -> Self {
+        let lower = spec.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "exact" => return Self::EXACT,
+            "strict" | "strict_reference" | "reference" => return Self::STRICT_REFERENCE,
+            "default" | "fast" | "default_fast" => return Self::DEFAULT_FAST,
+            _ => {}
+        }
+        let mut plan = Self::STRICT_REFERENCE;
+        let mut saw_base = false;
+        for token in lower.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            match token {
+                "exact" => {
+                    plan = Self::EXACT;
+                    saw_base = true;
+                }
+                "strict" | "strict_reference" | "reference" => {
+                    plan = Self::STRICT_REFERENCE;
+                    saw_base = true;
+                }
+                "default" | "fast" | "default_fast" => {
+                    plan = Self::DEFAULT_FAST;
+                    saw_base = true;
+                }
+                _ => {
+                    let (neg, name) = if let Some(rest) = token.strip_prefix('-') {
+                        if !saw_base {
+                            plan = Self::DEFAULT_FAST;
+                            saw_base = true;
+                        }
+                        (true, rest)
+                    } else if let Some(rest) = token.strip_prefix('+') {
+                        (false, rest)
+                    } else {
+                        (false, token)
+                    };
+                    if let Some(bit) = flag_bit_by_name(name) {
+                        plan = if neg {
+                            plan.without(bit)
+                        } else {
+                            plan.with(bit)
+                        };
+                    }
+                }
+            }
+        }
+        plan
+    }
+
+    /// Resolve a [`Plan`] from the current process environment.
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Current active [`Plan`]: honors any thread-local [`with_plan`] override
+    /// in test builds, else reads [`Plan::from_env`].
+    #[inline]
+    pub fn current() -> Self {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(plan) = PLAN_OVERRIDE.with(std::cell::Cell::get) {
+            return plan;
+        }
+        Self::from_env()
+    }
+}
+
+impl Default for Plan {
+    fn default() -> Self {
+        Self::DEFAULT_FAST
+    }
+}
+
+impl fmt::Debug for Plan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Plan(0x{:04x}: {})", self.0, self.summary())
+    }
+}
+
+impl fmt::Display for Plan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.summary())
+    }
+}
+
+fn flag_bit_by_name(name: &str) -> Option<u32> {
+    match name {
+        "tf32" => Some(Plan::TF32),
+        "int8_prefill" | "int8_prefill_act" | "int8_act" => Some(Plan::INT8_PREFILL_ACT),
+        "int8_prefix_state" | "prefix_state_int8" => Some(Plan::INT8_PREFIX_STATE),
+        "cuda_int8_q8_prefill" | "q8_prefill_int8" => Some(Plan::CUDA_INT8_Q8_PREFILL),
+        "nax" | "nax_accum" => Some(Plan::NAX_ACCUM),
+        "moe_bm64" => Some(Plan::MOE_BM64),
+        "cuda_fast" => Some(Plan::CUDA_FAST),
+        "fused_decode_hc" => Some(Plan::FUSED_DECODE_HC),
+        "unified_prefill_moe" => Some(Plan::UNIFIED_PREFILL_MOE),
+        "tiled64" => Some(Plan::TILED64),
+        _ => None,
+    }
+}
+
+fn is_explicit_zero(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "0")
+}
+
+fn is_falsy_opt(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        let t = v.trim();
+        t == "0"
+            || t.eq_ignore_ascii_case("false")
+            || t.eq_ignore_ascii_case("off")
+            || t.eq_ignore_ascii_case("no")
+    })
+}
+
+fn is_truthy_opt(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        let t = v.trim();
+        t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+    })
+}
+
+fn is_truthy_on(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        let t = v.trim();
+        t == "1"
+            || t.eq_ignore_ascii_case("true")
+            || t.eq_ignore_ascii_case("yes")
+            || t.eq_ignore_ascii_case("on")
+    })
+}
+
+fn is_non_zero_set(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        let t = v.trim();
+        !t.is_empty() && t != "0"
+    })
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static PLAN_OVERRIDE: std::cell::Cell<Option<Plan>> = const { std::cell::Cell::new(None) };
+}
+
+/// Temporarily override [`Plan::current`] on the current thread (used by
+/// deterministic A/B parity tests and offline `lossy_gate` probes).
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_plan<R>(plan: Plan, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<Plan>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            PLAN_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = PLAN_OVERRIDE.with(|c| c.replace(Some(plan)));
+    let _guard = Guard(prev);
+    f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn lookup_map(pairs: &[(&str, &str)]) -> Plan {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        Plan::from_lookup(|k| map.get(k).cloned())
+    }
+
+    #[test]
+    fn presets_and_lossy_classification() {
+        assert!(Plan::EXACT.is_exact());
+        assert_eq!(Plan::EXACT.lossy_bits(), 0);
+        assert!(Plan::EXACT.lossy_flags().is_empty());
+        assert_eq!(Plan::EXACT.summary(), "exact");
+        assert!(Plan::EXACT.allow_fused_decode_hc());
+        assert!(Plan::EXACT.allow_unified_prefill_moe());
+        assert!(Plan::EXACT.allow_tiled64());
+
+        assert!(Plan::STRICT_REFERENCE.is_exact());
+        assert_eq!(Plan::STRICT_REFERENCE.bits(), 0);
+        assert_eq!(Plan::STRICT_REFERENCE.summary(), "strict_reference");
+        assert!(!Plan::STRICT_REFERENCE.allow_fused_decode_hc());
+
+        assert!(!Plan::DEFAULT_FAST.is_exact());
+        assert_eq!(Plan::DEFAULT_FAST.lossy_bits(), Plan::LOSSY_MASK);
+        assert_eq!(Plan::DEFAULT_FAST.lossy_flags().len(), 7);
+        assert!(Plan::DEFAULT_FAST.summary().starts_with("fast["));
+    }
+
+    #[test]
+    fn env_mapping_preserves_legacy_toggles() {
+        assert_eq!(lookup_map(&[]), Plan::DEFAULT_FAST);
+        assert!(!lookup_map(&[("MLX_ENABLE_TF32", "0")]).allow_tf32());
+        assert!(!lookup_map(&[("MLX_QWEN4_INT8_ACT", "0")]).allow_int8_prefill());
+        assert!(!lookup_map(&[("MLX_QWEN4_PREFIX_STATE_FP32", "1")]).allow_int8_prefix_state());
+        assert!(!lookup_map(&[("MLX_QWEN4_Q8_PREFILL_MODE", "bf16")]).allow_cuda_int8_q8_prefill());
+        assert!(!lookup_map(&[("MLX_QWEN4_FORCE_NON_NAX", "1")]).allow_nax_accum());
+        assert!(!lookup_map(&[("MLX_QWEN4_MOE_BM64", "0")]).allow_moe_bm64());
+        assert!(!lookup_map(&[("MLX_QWEN4_CUDA_FAST", "0")]).allow_cuda_fast());
+        assert!(!lookup_map(&[("MLX_QWEN4_FUSED_DECODE_HC", "0")]).allow_fused_decode_hc());
+        assert!(!lookup_map(&[("MLX_QWEN4_PREFILL_MOE_LEGACY", "1")]).allow_unified_prefill_moe());
+        assert!(!lookup_map(&[("MLX_QWEN4_TILED64", "0")]).allow_tiled64());
+
+        // Turning off all lossy legacy env vars yields EXACT.
+        let exact_via_legacy = lookup_map(&[
+            ("MLX_ENABLE_TF32", "0"),
+            ("MLX_QWEN4_INT8_ACT", "0"),
+            ("MLX_QWEN4_PREFIX_STATE_FP32", "1"),
+            ("MLX_QWEN4_Q8_PREFILL_MODE", "bf16"),
+            ("MLX_QWEN4_FORCE_NON_NAX", "1"),
+            ("MLX_QWEN4_MOE_BM64", "0"),
+            ("MLX_QWEN4_CUDA_FAST", "0"),
+        ]);
+        assert_eq!(exact_via_legacy, Plan::EXACT);
+        assert!(exact_via_legacy.is_exact());
+    }
+
+    #[test]
+    fn unified_plan_override_and_scoped_with_plan() {
+        assert_eq!(lookup_map(&[("MLX_QWEN4_PLAN", "exact")]), Plan::EXACT);
+        assert_eq!(
+            lookup_map(&[("MLX_QWEN4_PLAN", "strict")]),
+            Plan::STRICT_REFERENCE
+        );
+        assert_eq!(
+            lookup_map(&[("MLX_QWEN4_PLAN", "exact,+tf32,-fused_decode_hc")]),
+            Plan::EXACT.with(Plan::TF32).without(Plan::FUSED_DECODE_HC)
+        );
+        assert_eq!(
+            lookup_map(&[("MLX_QWEN4_PLAN", "-int8_prefill_act,-moe_bm64")]),
+            Plan::DEFAULT_FAST
+                .without(Plan::INT8_PREFILL_ACT)
+                .without(Plan::MOE_BM64)
+        );
+
+        let observed = with_plan(Plan::EXACT, || {
+            let inner = Plan::current();
+            let nested = with_plan(Plan::STRICT_REFERENCE, Plan::current);
+            (inner, nested, Plan::current())
+        });
+        assert_eq!(observed, (Plan::EXACT, Plan::STRICT_REFERENCE, Plan::EXACT));
+    }
+}

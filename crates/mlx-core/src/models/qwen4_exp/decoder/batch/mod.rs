@@ -49,6 +49,9 @@ pub fn prefill_moe_fused_enabled() -> bool {
     {
         return false;
     }
+    if !super::super::precision::Plan::current().allow_unified_prefill_moe() {
+        return false;
+    }
     !matches!(
         std::env::var("MLX_QWEN4_PREFILL_MOE_LEGACY")
             .ok()

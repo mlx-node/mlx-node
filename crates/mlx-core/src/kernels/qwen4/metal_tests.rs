@@ -647,6 +647,139 @@ fn metal_hc_down_inject_scale_and_null_inject_norm_parity() {
             );
         }
     }
+
+    // 2D. Single-dispatch fused `inject_norm_hc_down_inject` (`M == 1`):
+    //     assert EXACT 0-ULP bit-for-bit equality against sequential
+    //     `inject_norm_opt` + `hc_down_inject_fused` across Tiled64 (8 cols/TG),
+    //     Tiled64_c4 (4 cols/TG), RowMajor affine, and RowMajor symmetric.
+    for &(h, n_down) in &[
+        (128usize, 64usize),
+        (2048usize, 256usize),
+        (2560usize, 320usize),
+    ] {
+        const HC: usize = 4;
+        const EPS: f64 = 1e-6;
+        let k = h * HC;
+        let (wd_aff, sd_aff, bd_aff, _) = build_affine_bank(&mut rng, 8, 1, n_down, k, false);
+        let (wd_sym, sd_sym, _) = build_q8_sym_matrix(&mut rng, n_down, k);
+        let (p0_down, meta_down) = metal::repack_q8_to_tiled64(&wd_sym, &sd_sym)
+            .unwrap()
+            .expect("repack hc_down admitted");
+        let winj_vals: Vec<f32> = (0..HC * k)
+            .map(|_| f32_round_bf16(rng.uniform(-0.2, 0.2)))
+            .collect();
+        let winj_arr = bf16_array(&winj_vals, &[HC as i64, k as i64]);
+        let nw_vals: Vec<f32> = (0..k).map(|_| rng.uniform(0.5, 1.5)).collect();
+        let nw_arr = MxArray::from_float32(&nw_vals, &[k as i64]).unwrap();
+
+        let x_vals: Vec<f32> = (0..k)
+            .map(|_| f32_round_bf16(rng.uniform(-1.0, 1.0)))
+            .collect();
+        let br_vals: Vec<f32> = (0..h)
+            .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+            .collect();
+        let g_vals: Vec<f32> = (0..HC)
+            .map(|_| f32_round_bf16(rng.uniform(0.0, 2.0)))
+            .collect();
+        let x_arr = bf16_array(&x_vals, &[1, 1, k as i64]);
+        let br_arr = bf16_array(&br_vals, &[1, 1, h as i64]);
+        let g_arr = bf16_array(&g_vals, &[1, 1, HC as i64]);
+
+        for has_branch in [true, false] {
+            let bg = has_branch.then_some((&br_arr, &g_arr));
+            let (ref_stream, ref_norm) = metal::inject_norm_opt(&x_arr, bg, &nw_arr, EPS)
+                .unwrap()
+                .expect("reference inject_norm_opt admitted");
+
+            for has_inject in [true, false] {
+                let winj_opt = has_inject.then_some(&winj_arr);
+
+                // Tiled64 (covers both c4 when n_down=64/256 and c8 when n_down=320)
+                let (ref_down_t64, ref_inj_t64) = metal::hc_down_inject_fused(
+                    &ref_norm, &p0_down, &meta_down, None, true, winj_opt, POST_SCALE,
+                )
+                .unwrap()
+                .expect("reference tiled64 hc_down_inject_fused admitted");
+                let fused_t64 = metal::inject_norm_hc_down_inject(
+                    &x_arr, bg, &nw_arr, EPS, &p0_down, &meta_down, None, true, winj_opt,
+                    POST_SCALE,
+                )
+                .unwrap()
+                .expect("fused tiled64 inject_norm_hc_down_inject admitted");
+                if has_branch {
+                    assert_eq!(
+                        read_bf16_f32(fused_t64.stream.as_ref().unwrap()),
+                        read_bf16_f32(&ref_stream),
+                        "fused Tiled64 stream 0-ULP (H={h}, N={n_down}, inj={has_inject})"
+                    );
+                } else {
+                    assert!(fused_t64.stream.is_none());
+                }
+                assert_eq!(
+                    read_bf16_f32(&fused_t64.normed),
+                    read_bf16_f32(&ref_norm),
+                    "fused Tiled64 normed 0-ULP (H={h}, N={n_down}, br={has_branch}, inj={has_inject})"
+                );
+                assert_eq!(
+                    read_bf16_f32(&fused_t64.down),
+                    read_bf16_f32(&ref_down_t64),
+                    "fused Tiled64 down 0-ULP (H={h}, N={n_down}, br={has_branch}, inj={has_inject})"
+                );
+                if has_inject {
+                    assert_eq!(
+                        read_bf16_f32(fused_t64.inject_out.as_ref().unwrap()),
+                        read_bf16_f32(ref_inj_t64.as_ref().unwrap()),
+                        "fused Tiled64 inject 0-ULP (H={h}, N={n_down}, br={has_branch})"
+                    );
+                } else {
+                    assert!(fused_t64.inject_out.is_none());
+                }
+
+                // RowMajor affine + symmetric
+                for (label, wd, sd, bd) in [
+                    ("RM affine", &wd_aff, &sd_aff, Some(&bd_aff)),
+                    ("RM sym", &wd_sym, &sd_sym, None),
+                ] {
+                    let (ref_down_rm, ref_inj_rm) = metal::hc_down_inject_fused(
+                        &ref_norm, wd, sd, bd, false, winj_opt, POST_SCALE,
+                    )
+                    .unwrap()
+                    .expect("reference RM hc_down_inject_fused admitted");
+                    let fused_rm = metal::inject_norm_hc_down_inject(
+                        &x_arr, bg, &nw_arr, EPS, wd, sd, bd, false, winj_opt, POST_SCALE,
+                    )
+                    .unwrap()
+                    .expect("fused RM inject_norm_hc_down_inject admitted");
+                    if has_branch {
+                        assert_eq!(
+                            read_bf16_f32(fused_rm.stream.as_ref().unwrap()),
+                            read_bf16_f32(&ref_stream),
+                            "fused {label} stream 0-ULP (H={h}, N={n_down}, inj={has_inject})"
+                        );
+                    }
+                    assert_eq!(
+                        read_bf16_f32(&fused_rm.normed),
+                        read_bf16_f32(&ref_norm),
+                        "fused {label} normed 0-ULP (H={h}, N={n_down}, br={has_branch}, inj={has_inject})"
+                    );
+                    assert_eq!(
+                        read_bf16_f32(&fused_rm.down),
+                        read_bf16_f32(&ref_down_rm),
+                        "fused {label} down 0-ULP (H={h}, N={n_down}, br={has_branch}, inj={has_inject})"
+                    );
+                    if has_inject {
+                        assert_eq!(
+                            read_bf16_f32(fused_rm.inject_out.as_ref().unwrap()),
+                            read_bf16_f32(ref_inj_rm.as_ref().unwrap()),
+                            "fused {label} inject 0-ULP (H={h}, N={n_down}, br={has_branch})"
+                        );
+                    } else {
+                        assert!(fused_rm.inject_out.is_none());
+                    }
+                }
+            }
+        }
+    }
 }
 
 // =========================================================================

@@ -75,6 +75,12 @@ export interface RuntimeSampleRecord extends RuntimeBase {
   memCache: number;
   /** `process.memoryUsage.rss()`. */
   rss: number;
+  /** Darwin `ri_phys_footprint` in bytes; absent off macOS or when unavailable. */
+  physFootprint?: number;
+  /** Darwin `ri_lifetime_max_phys_footprint` in bytes; absent off macOS or when unavailable. */
+  peakPhysFootprint?: number;
+  /** Host `vm.swapusage` used bytes; absent off macOS or when unavailable. */
+  swapUsed?: number;
   /** Turns in native flight, all models. */
   inFlight: number;
   /** Requests parked in admission lanes, all models. */
@@ -294,7 +300,16 @@ export interface RuntimeLiveFile {
   /** The stored states' cache folder (`--cache-dir`, null for the default) and one open tier's limit, else null. */
   stateCache: { dir: string | null; limitBytes: number | null };
   health: RuntimeHealth;
-  mem: { active: number; peak: number; cache: number; wiredLimit: number; rss: number };
+  mem: {
+    active: number;
+    peak: number;
+    cache: number;
+    wiredLimit: number;
+    rss: number;
+    physFootprint?: number;
+    peakPhysFootprint?: number;
+    swapUsed?: number;
+  };
   /** Memory governor pressure and publication counters from the last health poll; null while inactive. */
   governor: RuntimeLiveGovernor | null;
   /** Lane-ms per state since the process started, rounded; `loading` is wall ms with a load in flight. */

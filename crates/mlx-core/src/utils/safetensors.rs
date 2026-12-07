@@ -1903,12 +1903,18 @@ mod tests {
         let (pre_nc, n_pages) = count_resident_pages(&nocache_path);
         assert_eq!(pre_nc, 0, "fixture must start with 0 resident pages");
         let (pre_cached, _) = count_resident_pages(&cached_path);
-        assert_eq!(pre_cached, 0, "control fixture must start with 0 resident pages");
+        assert_eq!(
+            pre_cached, 0,
+            "control fixture must start with 0 resident pages"
+        );
 
         // Target: load with forced F_NOCACHE reader (mode = 1) + eval every tensor.
         let tensors = load_safetensors_lazy_mode(&nocache_path, 1).expect("nocache load");
         assert_eq!(tensors.len(), 4);
-        assert_eq!(tensors["small"].to_uint32().unwrap().as_ref(), small.as_slice());
+        assert_eq!(
+            tensors["small"].to_uint32().unwrap().as_ref(),
+            small.as_slice()
+        );
         assert_eq!(tensors["big"].to_uint32().unwrap().as_ref(), big.as_slice());
         assert_eq!(tensors["empty"].size().unwrap(), 0);
         assert_eq!(tensors["tail"].to_uint8().unwrap(), tail_bytes);
@@ -1939,7 +1945,10 @@ mod tests {
 
         // Positive control: forced cached reader (mode = -1) MUST populate UBC.
         let ctrl_tensors = load_safetensors_lazy_mode(&cached_path, -1).expect("cached load");
-        assert_eq!(ctrl_tensors["big"].to_uint32().unwrap().as_ref(), big.as_slice());
+        assert_eq!(
+            ctrl_tensors["big"].to_uint32().unwrap().as_ref(),
+            big.as_slice()
+        );
         drop(ctrl_tensors);
         let (post_ctrl, _) = count_resident_pages(&cached_path);
         assert!(
@@ -1949,10 +1958,17 @@ mod tests {
 
         // Also verify unaligned non-16 KiB-multiple EOF safetensors files load bit-exactly
         // through NocacheFdReader (checks short pread at partial EOF page).
-        let unaligned_tail: Vec<u8> = (0..1234usize).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+        let unaligned_tail: Vec<u8> = (0..1234usize)
+            .map(|i| ((i * 17 + 3) & 0xFF) as u8)
+            .collect();
         let unaligned_blob = build_safetensors_bytes(&[
             ("small", "U32", &[small.len()], &small_bytes),
-            ("unaligned_tail", "U8", &[unaligned_tail.len()], &unaligned_tail),
+            (
+                "unaligned_tail",
+                "U8",
+                &[unaligned_tail.len()],
+                &unaligned_tail,
+            ),
         ]);
         assert_ne!(unaligned_blob.len() % 16384, 0);
         let unaligned_path = dir.join("unaligned_eof.safetensors");

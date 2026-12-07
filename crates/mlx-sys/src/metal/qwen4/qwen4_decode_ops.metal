@@ -16,6 +16,9 @@
 //      4-stream BF16 -> FP32 stream-order mean -> BF16 (bit-exact `stream_mean`).
 //   7. `qwen4_hc_down_inject_{rowmajor,tiled64,tiled64_c4}` + `qwen4_hc_inject_scale_bf16`:
 //      single-dispatch fused hc_down + hc_inject.
+//   7b. `qwen4_inject_norm_hc_down_inject_{tiled64,tiled64_c4,rowmajor}`:
+//      single-dispatch decode (`M == 1`) fused inject_norm + hc_down + hc_inject
+//      keeping `xn` in threadgroup SRAM (0-ULP bit-identical).
 //   8. `qwen4_hc_prefill_prologue_bf16`:
 //      single-dispatch bit-exact prefill HC prologue fusing residual injection +
 //      per-stream RMSNorm + per-64 symmetric INT8 activation quantization +
@@ -68,6 +71,21 @@ struct Qwen4HcDownInjectParams {
   uint32_t has_biases; // 1 = affine (u8*s + b); 0 = q8_symmetric_128 ((u8^0x80)*s)
   uint32_t _pad0;
   uint32_t _pad1;
+};
+
+struct Qwen4InjectNormHcDownInjectParams {
+  uint32_t hidden;     // H (multiple of 128, <= 3584)
+  uint32_t hc;         // 4
+  uint32_t N_down;     // 320 / 256 / ...
+  uint32_t N_inj;      // 4 (0 if no inject)
+  uint32_t K;          // 4 * H
+  uint32_t has_branch; // 1 = inject branch*prev_inj + norm; 0 = norm-only
+  uint32_t has_biases; // 1 = affine (u8*s + b); 0 = q8_symmetric_128
+  uint32_t _pad0;
+  float    eps;
+  float    post_scale; // 0.25f (1 / hc_count)
+  uint32_t _pad1;
+  uint32_t _pad2;
 };
 
 struct Qwen4HcInjectScaleParams {
@@ -1861,6 +1879,446 @@ qwen4_hc_inject_scale_bf16(
   }
   const bfloat scaled = bfloat(float(in[gid]) * p.inv_hc);
   out[gid] = bfloat(float(q4_dec_sigmoid_bf16(scaled)) * p.mul_scale);
+}
+
+// ============================================================================
+// 7b. Single-Dispatch Decode (`M == 1`) Fused `inject_norm` + `hc_down_inject`
+//     Keeps per-stream RMSNorm output `xn` (`K * 2` B <= 28 KiB) hot in
+//     threadgroup SRAM across Phase 1 -> Phase 2. `group.x == 0` writes
+//     `stream` (when `has_branch != 0`) and `normed` (needed by `hyper_up`)
+//     once to DRAM with zero write races. 0-ULP bit-identical to
+//     `qwen4_inject_norm_bf16` + `qwen4_hc_down_inject_{tiled64[_c4],rowmajor}`.
+// ============================================================================
+
+inline void q4_dec_inject_norm_to_tg(
+    const device bfloat* residual,
+    const device bfloat* branch,
+    const device bfloat* prev_inj,
+    const device float* norm_scale,
+    device bfloat* stream_out,
+    device bfloat* normed_out,
+    threadgroup bfloat* xn,
+    threadgroup float (*local_sums)[32],
+    uint H,
+    float eps,
+    bool has_branch,
+    bool write_outputs,
+    uint sg,
+    uint lane) {
+  const uint stream_s = sg >> 1u;
+  const uint local_sg = sg & 1u;
+  const uint num_slices = H >> 7u; // H / 128 (H is a multiple of 128, <= 3584 -> <= 28)
+  if (local_sg == 0u && lane >= num_slices) {
+    local_sums[stream_s][lane] = 0.0f;
+  }
+
+  const ulong base4 = (ulong(stream_s) * ulong(H)) >> 2u;
+  const uint stream_off4 = (stream_s * H) >> 2u;
+  const device bfloat4* residual4 = reinterpret_cast<const device bfloat4*>(residual);
+  const device bfloat4* branch4 = reinterpret_cast<const device bfloat4*>(branch);
+  const device float4* scale4 = reinterpret_cast<const device float4*>(norm_scale);
+  device bfloat4* stream4 = reinterpret_cast<device bfloat4*>(stream_out);
+  device bfloat4* normed4 = reinterpret_cast<device bfloat4*>(normed_out);
+  threadgroup bfloat4* xn4 = reinterpret_cast<threadgroup bfloat4*>(xn);
+
+  const bfloat4 inj4 = bfloat4(has_branch ? prev_inj[stream_s] : bfloat(0.0f));
+
+  {
+    #pragma clang fp contract(off)
+    #pragma clang fp reassociate(off)
+    for (uint g = local_sg; g < num_slices; g += 2u) {
+      const uint lid = g * 32u + lane;
+      bfloat4 r = residual4[base4 + lid];
+      if (has_branch) {
+        const bfloat4 sp = branch4[lid] * inj4;
+        r = r + sp;
+        if (write_outputs) {
+          stream4[base4 + lid] = r;
+        }
+      }
+      xn4[stream_off4 + lid] = r;
+      const float4 xf = float4(r);
+      const float4 sq = xf * xf;
+      float acc = 0.0f;
+      acc = sq.x + acc;
+      acc = sq.y + acc;
+      acc = sq.z + acc;
+      acc = sq.w + acc;
+      acc = simd_sum(acc);
+      if (lane == 0u) {
+        local_sums[stream_s][g] = acc;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float denom;
+  {
+    #pragma clang fp contract(off)
+    #pragma clang fp reassociate(off)
+    const float total = simd_sum(local_sums[stream_s][lane]);
+    const float mean = total * (1.0f / float(H));
+    denom = metal::precise::sqrt(mean + eps);
+  }
+
+  for (uint g = local_sg; g < num_slices; g += 2u) {
+    const uint lid = g * 32u + lane;
+    const float4 sc = scale4[base4 + lid];
+    bfloat4 n4;
+    {
+      #pragma clang fp contract(off)
+      #pragma clang fp reassociate(off)
+      const float4 n = float4(xn4[stream_off4 + lid]) / denom;
+      n4 = bfloat4(n * sc);
+    }
+    xn4[stream_off4 + lid] = n4;
+    if (write_outputs) {
+      normed4[base4 + lid] = n4;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+inline float q4_dec_tiled64_dot32_packed_tg(
+    uint4 cur_a,
+    uint4 cur_b,
+    const threadgroup uint4* xr) {
+  const uint4 q0 = xr[0];
+  const uint4 q1 = xr[1];
+  const uint4 q2 = xr[2];
+  const uint4 q3 = xr[3];
+  float acc = dot(float4(as_type<char4>(cur_a.x)), float4(as_type<bfloat4>(q0.xy)));
+  acc += dot(float4(as_type<char4>(cur_a.z)), float4(as_type<bfloat4>(q0.zw)));
+  acc += dot(float4(as_type<char4>(cur_b.x)), float4(as_type<bfloat4>(q1.xy)));
+  acc += dot(float4(as_type<char4>(cur_b.z)), float4(as_type<bfloat4>(q1.zw)));
+  acc += dot(float4(as_type<char4>(cur_a.y)), float4(as_type<bfloat4>(q2.xy)));
+  acc += dot(float4(as_type<char4>(cur_a.w)), float4(as_type<bfloat4>(q2.zw)));
+  acc += dot(float4(as_type<char4>(cur_b.y)), float4(as_type<bfloat4>(q3.xy)));
+  acc += dot(float4(as_type<char4>(cur_b.w)), float4(as_type<bfloat4>(q3.zw)));
+  return acc;
+}
+
+inline void q4_dec_hc_inject_bf16_col1_tg(
+    const threadgroup bfloat* xn,
+    const device bfloat* w_inject,
+    device bfloat* out_inject,
+    threadgroup float* sg_buf,
+    uint inj_col,
+    uint K,
+    float post_scale,
+    uint sg,
+    uint lane) {
+  const uint tid = sg * 32u + lane;
+  const uint K8 = K >> 3u;
+  const device uint4* w_u4 =
+      reinterpret_cast<const device uint4*>(w_inject + ulong(inj_col) * ulong(K));
+  const threadgroup uint4* x_u4 = reinterpret_cast<const threadgroup uint4*>(xn);
+
+  float acc = 0.0f;
+  for (uint k8 = tid; k8 < K8; k8 += 256u) {
+    const uint4 wv = w_u4[k8];
+    const float4 w0 = float4(as_type<bfloat4>(wv.xy));
+    const float4 w1 = float4(as_type<bfloat4>(wv.zw));
+    acc = q4_bf16_fma8(acc, w0, w1, x_u4[k8]);
+  }
+  const float s = simd_sum(acc);
+  if (lane == 0u) {
+    sg_buf[sg] = s;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u && lane == 0u) {
+    float total = 0.0f;
+#pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {
+      total += sg_buf[i];
+    }
+    out_inject[inj_col] = q4_dec_inject_scale_bf16(total, post_scale);
+  }
+}
+
+inline float q4_dec_kquant_load_q8_8_tg(
+    const threadgroup bfloat* x,
+    thread float (&x_thread)[8]) {
+  float sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float v = float(x[i]);
+    sum += v;
+    x_thread[i] = v;
+  }
+  return sum;
+}
+
+// Single-dispatch decode (`M == 1`) fused `inject_norm` + Tiled64 Q8_0 `hc_down`
+// (8 cols/TG) + optional BF16 `hc_inject`. Grid: (N_down / 8 + N_inj, 1, 1), TG: (256, 1, 1).
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+qwen4_inject_norm_hc_down_inject_tiled64(
+    const device bfloat* residual [[buffer(0)]],
+    const device bfloat* branch [[buffer(1)]],
+    const device bfloat* prev_inj [[buffer(2)]],
+    const device float* norm_scale [[buffer(3)]],
+    const device uchar* plane0 [[buffer(4)]],
+    const device half* meta [[buffer(5)]],
+    const device bfloat* w_inject [[buffer(6)]],
+    device bfloat* stream_out [[buffer(7)]],
+    device bfloat* normed_out [[buffer(8)]],
+    device bfloat* out_down [[buffer(9)]],
+    device bfloat* out_inject [[buffer(10)]],
+    constant Qwen4InjectNormHcDownInjectParams& p [[buffer(11)]],
+    threadgroup bfloat* xn [[threadgroup(0)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float local_sums[4][32];
+  threadgroup float tg_parts[8][8];
+
+  const uint tiles_down = p.N_down >> 3u;
+  if (tgid >= tiles_down + p.N_inj) {
+    return;
+  }
+
+  q4_dec_inject_norm_to_tg(
+      residual, branch, prev_inj, norm_scale, stream_out, normed_out,
+      xn, local_sums, p.hidden, p.eps, p.has_branch != 0u, tgid == 0u, sg, lane);
+
+  if (tgid >= tiles_down) {
+    q4_dec_hc_inject_bf16_col1_tg(
+        xn, w_inject, out_inject, &tg_parts[0][0], tgid - tiles_down, p.K, p.post_scale, sg, lane);
+    return;
+  }
+
+  const uint G = p.K >> 5u;
+  const uint col_local = lane & 7u;
+  const uint col = tgid * 8u + col_local;
+  const uint plane_tile = col >> 6u;
+  const uint plane_row = col & 63u;
+  const ulong base_idx = ulong(plane_tile) * ulong(G) * 64ul + ulong(plane_row);
+  const device uint4* p0_base =
+      reinterpret_cast<const device uint4*>(plane0) + base_idx * 2ul;
+  const device half* m_base = meta + base_idx;
+  const uint g_lane = sg * 4u + (lane >> 3u);
+
+  float acc = 0.0f;
+  if (g_lane < G) {
+    uint4 cur_a = p0_base[ulong(g_lane) * 128ul];
+    uint4 cur_b = p0_base[ulong(g_lane) * 128ul + 1ul];
+    float cur_d = float(m_base[ulong(g_lane) * 64ul]);
+    for (uint g = g_lane; g < G; g += 32u) {
+      const uint g_next = g + 32u;
+      uint4 nxt_a = uint4(0u), nxt_b = uint4(0u);
+      float nxt_d = 0.0f;
+      if (g_next < G) {
+        nxt_a = p0_base[ulong(g_next) * 128ul];
+        nxt_b = p0_base[ulong(g_next) * 128ul + 1ul];
+        nxt_d = float(m_base[ulong(g_next) * 64ul]);
+      }
+      const threadgroup uint4* xr =
+          reinterpret_cast<const threadgroup uint4*>(xn + g * 32u);
+      acc = fma(cur_d, q4_dec_tiled64_dot32_packed_tg(cur_a, cur_b, xr), acc);
+      cur_a = nxt_a;
+      cur_b = nxt_b;
+      cur_d = nxt_d;
+    }
+  }
+  float v = acc;
+  v += simd_shuffle_xor(v, 8u);
+  v += simd_shuffle_xor(v, 16u);
+  if (lane < 8u) {
+    tg_parts[sg][lane] = v;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u && lane < 8u) {
+    float total = 0.0f;
+#pragma unroll
+    for (uint s = 0u; s < 8u; ++s) {
+      total += tg_parts[s][lane];
+    }
+    out_down[tgid * 8u + lane] = q4_dec_silu_div4_bf16(total, p.post_scale);
+  }
+}
+
+// 4-cols/TG occupancy variant for narrower `N_down` (e.g. `N_down = 256` -> 68 TGs).
+// Grid: (N_down / 4 + N_inj, 1, 1), TG: (256, 1, 1).
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+qwen4_inject_norm_hc_down_inject_tiled64_c4(
+    const device bfloat* residual [[buffer(0)]],
+    const device bfloat* branch [[buffer(1)]],
+    const device bfloat* prev_inj [[buffer(2)]],
+    const device float* norm_scale [[buffer(3)]],
+    const device uchar* plane0 [[buffer(4)]],
+    const device half* meta [[buffer(5)]],
+    const device bfloat* w_inject [[buffer(6)]],
+    device bfloat* stream_out [[buffer(7)]],
+    device bfloat* normed_out [[buffer(8)]],
+    device bfloat* out_down [[buffer(9)]],
+    device bfloat* out_inject [[buffer(10)]],
+    constant Qwen4InjectNormHcDownInjectParams& p [[buffer(11)]],
+    threadgroup bfloat* xn [[threadgroup(0)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float local_sums[4][32];
+  threadgroup float tg_parts[8][4];
+
+  const uint tiles_down = p.N_down >> 2u;
+  if (tgid >= tiles_down + p.N_inj) {
+    return;
+  }
+
+  q4_dec_inject_norm_to_tg(
+      residual, branch, prev_inj, norm_scale, stream_out, normed_out,
+      xn, local_sums, p.hidden, p.eps, p.has_branch != 0u, tgid == 0u, sg, lane);
+
+  if (tgid >= tiles_down) {
+    q4_dec_hc_inject_bf16_col1_tg(
+        xn, w_inject, out_inject, &tg_parts[0][0], tgid - tiles_down, p.K, p.post_scale, sg, lane);
+    return;
+  }
+
+  const uint G = p.K >> 5u;
+  const uint col_local = lane & 3u;
+  const uint col = tgid * 4u + col_local;
+  const uint plane_tile = col >> 6u;
+  const uint plane_row = col & 63u;
+  const ulong base_idx = ulong(plane_tile) * ulong(G) * 64ul + ulong(plane_row);
+  const device uint4* p0_base =
+      reinterpret_cast<const device uint4*>(plane0) + base_idx * 2ul;
+  const device half* m_base = meta + base_idx;
+  const uint g_lane = sg * 8u + (lane >> 2u);
+
+  float acc = 0.0f;
+  if (g_lane < G) {
+    uint4 cur_a = p0_base[ulong(g_lane) * 128ul];
+    uint4 cur_b = p0_base[ulong(g_lane) * 128ul + 1ul];
+    float cur_d = float(m_base[ulong(g_lane) * 64ul]);
+    for (uint g = g_lane; g < G; g += 64u) {
+      const uint g_next = g + 64u;
+      uint4 nxt_a = uint4(0u), nxt_b = uint4(0u);
+      float nxt_d = 0.0f;
+      if (g_next < G) {
+        nxt_a = p0_base[ulong(g_next) * 128ul];
+        nxt_b = p0_base[ulong(g_next) * 128ul + 1ul];
+        nxt_d = float(m_base[ulong(g_next) * 64ul]);
+      }
+      const threadgroup uint4* xr =
+          reinterpret_cast<const threadgroup uint4*>(xn + g * 32u);
+      acc = fma(cur_d, q4_dec_tiled64_dot32_packed_tg(cur_a, cur_b, xr), acc);
+      cur_a = nxt_a;
+      cur_b = nxt_b;
+      cur_d = nxt_d;
+    }
+  }
+  float v = acc;
+  v += simd_shuffle_xor(v, 4u);
+  v += simd_shuffle_xor(v, 8u);
+  v += simd_shuffle_xor(v, 16u);
+  if (lane < 4u) {
+    tg_parts[sg][lane] = v;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u && lane < 4u) {
+    float total = 0.0f;
+#pragma unroll
+    for (uint s = 0u; s < 8u; ++s) {
+      total += tg_parts[s][lane];
+    }
+    out_down[tgid * 4u + lane] = q4_dec_silu_div4_bf16(total, p.post_scale);
+  }
+}
+
+// Single-dispatch decode (`M == 1`) fused `inject_norm` + Row-Major Q8_0
+// (affine or q8_symmetric_128) `hc_down` + optional BF16 `hc_inject`.
+// Grid: (N_down + N_inj, 1, 1), TG: (256, 1, 1), dynamic TG mem:
+//   threadgroup(0): `K * sizeof(bfloat)`
+//   threadgroup(1): `40 * 32 * sizeof(float)` (5120 B)
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+qwen4_inject_norm_hc_down_inject_rowmajor(
+    const device bfloat* residual [[buffer(0)]],
+    const device bfloat* branch [[buffer(1)]],
+    const device bfloat* prev_inj [[buffer(2)]],
+    const device float* norm_scale [[buffer(3)]],
+    const device uint32_t* w_down [[buffer(4)]],
+    const device half* scales_down [[buffer(5)]],
+    const device half* biases_down [[buffer(6)]],
+    const device bfloat* w_inject [[buffer(7)]],
+    device bfloat* stream_out [[buffer(8)]],
+    device bfloat* normed_out [[buffer(9)]],
+    device bfloat* out_down [[buffer(10)]],
+    device bfloat* out_inject [[buffer(11)]],
+    constant Qwen4InjectNormHcDownInjectParams& p [[buffer(12)]],
+    threadgroup bfloat* xn [[threadgroup(0)]],
+    threadgroup float* terms [[threadgroup(1)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint kVP = 8u;
+  constexpr uint kBlock = kVP * 32u;  // 256
+  constexpr uint kChunk = 40u;        // 40 * 256 = 10240 (1 pass)
+  constexpr uint kPer = kChunk / 8u;  // 5 blocks per SG
+
+  threadgroup float local_sums[4][32];
+
+  if (tgid >= p.N_down + p.N_inj) {
+    return;
+  }
+
+  q4_dec_inject_norm_to_tg(
+      residual, branch, prev_inj, norm_scale, stream_out, normed_out,
+      xn, local_sums, p.hidden, p.eps, p.has_branch != 0u, tgid == 0u, sg, lane);
+
+  if (tgid >= p.N_down) {
+    q4_dec_hc_inject_bf16_col1_tg(
+        xn, w_inject, out_inject, terms, tgid - p.N_down, p.K, p.post_scale, sg, lane);
+    return;
+  }
+
+  const uint col_out = tgid;
+  const uint K = p.K;
+  const uint nb = K >> 8u;
+  const uint n_groups = K >> 5u;
+  const bool has_biases = (p.has_biases != 0u);
+  const device uint8_t* w_row =
+      reinterpret_cast<const device uint8_t*>(w_down) + ulong(col_out) * ulong(K);
+  const device half* s_row = scales_down + ulong(col_out) * ulong(n_groups);
+  const device half* b_row =
+      has_biases ? (biases_down + ulong(col_out) * ulong(n_groups)) : nullptr;
+
+  float acc = 0.0f;
+  for (uint blk_base = 0u; blk_base < nb; blk_base += kChunk) {
+    const uint chunk_blocks = min(kChunk, nb - blk_base);
+    for (uint j = 0u; j < kPer; ++j) {
+      const uint b = sg * kPer + j;
+      if (b < chunk_blocks) {
+        const uint col = (blk_base + b) * kBlock + lane * kVP;
+        float values[8];
+        const float sum = q4_dec_kquant_load_q8_8_tg(xn + col, values);
+        const uint grp = col >> 5u;
+        const float sc = float(s_row[grp]);
+        const device uint8_t* codes = w_row + col;
+        if (has_biases) {
+          const float bi = float(b_row[grp]);
+          terms[b * 32u + lane] = q4_dec_kquant_qdot_q8_8(codes, values, sc, bi, sum);
+        } else {
+          terms[b * 32u + lane] = q4_dec_kquant_qdot_q8_8_sym(codes, values, sc);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      for (uint b = 0u; b < chunk_blocks; ++b) {
+        acc += terms[b * 32u + lane];
+      }
+    }
+    if (blk_base + kChunk < nb) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+  if (sg == 0u) {
+    const float value = simd_sum(acc);
+    if (lane == 0u) {
+      out_down[col_out] = q4_dec_silu_div4_bf16(value, p.post_scale);
+    }
+  }
 }
 
 // ============================================================================

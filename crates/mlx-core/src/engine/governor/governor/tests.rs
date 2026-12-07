@@ -18,6 +18,8 @@ pub(crate) struct FakeState {
     pub mlx_limit: u64,
     pub limits: Vec<u64>,
     pub physical: u64,
+    pub phys_footprint: Option<u64>,
+    pub iogpu_wired_limit: Option<u64>,
     /// Runs at every sleep, after the clock moved.
     pub on_sleep: Option<Box<dyn FnMut(&mut FakeState) + Send>>,
     /// Runs once, at the next stats read, after the sample was taken.
@@ -41,6 +43,8 @@ impl FakeIo {
                 mlx_limit: 50 * G,
                 limits: Vec::new(),
                 physical: PHYSICAL,
+                phys_footprint: None,
+                iogpu_wired_limit: None,
                 on_sleep: None,
                 after_stats: None,
             }),
@@ -95,6 +99,14 @@ impl GovernorIo for FakeIo {
 
     fn physical_memory(&self) -> u64 {
         self.with(|state| state.physical)
+    }
+
+    fn phys_footprint(&self) -> Option<u64> {
+        self.with(|state| state.phys_footprint)
+    }
+
+    fn iogpu_wired_limit(&self) -> Option<u64> {
+        self.with(|state| state.iogpu_wired_limit)
     }
 }
 
@@ -599,4 +611,125 @@ fn another_models_refusals_leave_a_models_books() {
     governor.capacity_exhausted();
     governor.resource_timed_out();
     assert_eq!(governor.model_books(guard.model_id()), before);
+}
+
+#[test]
+fn phys_footprint_dual_gate_avoids_double_counting_and_catches_non_mlx_growth() {
+    let io = FakeIo::new(stats(2 * G), host(16 * G, Pressure::Normal));
+    io.with(|state| {
+        state.phys_footprint = Some(2 * G);
+    });
+    let governor = Governor::new(io.clone());
+    governor.set_phys_footprint_gate(true);
+    let _guard = governor.register_model(model(6 * G, 0)).expect("register");
+    let claim = governor.open(lane(ClaimClass::InService, 1, 0), 7);
+    let _scope = Scope::enter(claim.claim());
+
+    // Case 1: unified-memory MLX growth (+2 GiB MLX active AND +2 GiB phys_footprint).
+    // Must NOT double-count (effective observed = 4 GiB, NOT 6 GiB), so a 2 GiB
+    // reservation still fits under the 6 GiB limit.
+    io.with(|state| {
+        state.stats.active = 4 * G;
+        state.phys_footprint = Some(4 * G);
+    });
+    let r = governor
+        .try_reserve(2 * G)
+        .expect("unified MLX growth must not be double-counted");
+    drop(r);
+
+    // Case 2: hidden non-MLX growth (+2 GiB phys_footprint while MLX stays at 4 GiB).
+    // non_mlx_growth = 2 GiB => effective_observed = 6 GiB => any new reservation
+    // must be refused with EngineBudget.
+    io.with(|state| {
+        state.phys_footprint = Some(6 * G);
+    });
+    assert_eq!(
+        governor.try_reserve(G / 2).err(),
+        Some(Failure::EngineBudget)
+    );
+
+    // Case 3: lazy GPU pages (MLX active = 5 GiB, phys_footprint only grew to 3 GiB).
+    // overlap = min(1 GiB, 3 GiB) = 1 GiB, non_mlx_growth = 0, but MLX ledger still
+    // enforces observed = 5 GiB, so 1 GiB fits and 2 GiB is refused.
+    io.with(|state| {
+        state.stats.active = 5 * G;
+        state.phys_footprint = Some(3 * G);
+    });
+    assert!(governor.try_reserve(G).is_ok());
+    assert_eq!(
+        governor.try_reserve(2 * G).err(),
+        Some(Failure::EngineBudget)
+    );
+}
+
+#[test]
+fn iogpu_wired_limit_caps_reservations_and_reports_in_snapshot() {
+    let io = FakeIo::new(stats(2 * G), host(16 * G, Pressure::Normal));
+    io.with(|state| {
+        state.iogpu_wired_limit = Some(5 * G);
+        state.phys_footprint = Some(3 * G);
+    });
+    let governor = Governor::new(io.clone());
+    let _guard = governor.register_model(model(10 * G, 0)).expect("register");
+
+    let snap = governor.snapshot();
+    assert_eq!(snap.host.iogpu_wired_limit, Some(5 * G));
+    assert_eq!(snap.host.phys_footprint, Some(3 * G));
+
+    let claim = governor.open(lane(ClaimClass::InService, 1, 0), 7);
+    let _scope = Scope::enter(claim.claim());
+
+    // Without phys gate enabled: MLX observed (2 GiB) + 3 GiB <= 5 GiB cap fits,
+    // while +4 GiB exceeds the 5 GiB iogpu_wired_limit despite hard_budget = 10 GiB.
+    assert!(governor.try_reserve(3 * G).is_ok());
+    assert_eq!(
+        governor.try_reserve(4 * G).err(),
+        Some(Failure::EngineBudget)
+    );
+
+    // With phys gate enabled: phys_footprint (3 GiB) + 3 GiB > 5 GiB cap -> refused,
+    // while +2 GiB <= 5 GiB cap fits.
+    governor.set_phys_footprint_gate(true);
+    assert_eq!(
+        governor.try_reserve(3 * G).err(),
+        Some(Failure::EngineBudget)
+    );
+    assert!(governor.try_reserve(2 * G).is_ok());
+}
+
+#[test]
+fn settle_iogpu_unpin_exits_early_on_drop_and_caps_wait() {
+    let io = FakeIo::new(
+        MemoryStats {
+            active: 2 * G,
+            pools: 0,
+            cache: G,
+        },
+        host(16 * G, Pressure::Normal),
+    );
+    io.with(|state| {
+        state.phys_footprint = Some(3 * G);
+        state.on_sleep = Some(Box::new(|state| {
+            // Simulate IOGPU unpin completing on the 2nd poll (20 ms).
+            if state.sleeps == 2 {
+                state.phys_footprint = Some(2 * G);
+            }
+        }));
+    });
+    let governor = Governor::new(io.clone());
+    assert!(governor.clear_free_pool());
+    assert_eq!(io.with(|state| state.sleeps), 2);
+    assert!(io.with(|state| state.now) < 0.030);
+
+    // If phys_footprint never drops, settle caps at 50 ms (5 polls of 10 ms).
+    io.with(|state| {
+        state.now = 0.0;
+        state.sleeps = 0;
+        state.stats.cache = G;
+        state.phys_footprint = Some(3 * G);
+        state.on_sleep = None;
+    });
+    assert!(governor.clear_free_pool());
+    assert_eq!(io.with(|state| state.sleeps), 5);
+    assert!((io.with(|state| state.now) - 0.050).abs() < 1e-9);
 }
