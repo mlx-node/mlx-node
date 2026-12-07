@@ -31,6 +31,7 @@ export function defaultUnavailableRemoteState(): RemoteState {
       pqGroup: PQ_TLS_GROUP,
       identityAlgorithm: 'ML-DSA-65',
       activePairing: null,
+      pairRequests: [],
       devices: [],
       activeConnections: 0,
       error: null,
@@ -48,6 +49,7 @@ export function defaultUnavailableRemoteState(): RemoteState {
     discovered: [],
     savedHosts: [],
     discovering: false,
+    outgoingPair: null,
   };
 }
 

@@ -5,6 +5,9 @@
  * Host endpoints:
  * - `GET  /remote/info`  — public PQ-bound host identity & capabilities
  * - `POST /remote/pair`  — single-use PIN exchange for a scoped device token
+ * - `POST /remote/pair/request` — ask this Mac's user to approve pairing (shows the PIN on approve)
+ * - `GET  /remote/pair/request?wait=<s>` — long-poll the request's status (secret in a header)
+ * - `DELETE /remote/pair/request` — the client withdraws its request
  * - `GET  /remote/ping`  — authenticated health/scope/engine status check
  * - `GET  /remote/engine/live` — authenticated read-only host engine live telemetry
  * - `GET  /remote/engine/series` — authenticated read-only host engine telemetry series
@@ -27,7 +30,7 @@ import type net from 'node:net';
 import type { Duplex } from 'node:stream';
 import tls from 'node:tls';
 
-import type { HostSharingMode, RemoteScope, RpcPort } from '@mlx-node/dashboard';
+import type { HostSharingMode, PairRequestStatus, RemoteScope, RpcPort } from '@mlx-node/dashboard';
 
 import {
   computePairingPinProof,
@@ -42,7 +45,7 @@ import {
   verifyPqSocket,
   type HostIdentity,
 } from './pq-tls.js';
-import type { RemoteStore } from './store.js';
+import type { AuthenticatedDevice, PairRequestClientView, RemoteStore } from './store.js';
 import { acceptWebSocketUpgrade, createWsRpcPort, rejectHttpUpgrade, type WsOptions } from './ws.js';
 
 const MAX_PAIR_BODY_BYTES = 16 * 1024;
@@ -53,6 +56,28 @@ const SERVER_HEADERS_TIMEOUT_MS = 30_000;
 const MAX_ENGINE_SERIES_BUCKETS = 2000;
 const MAX_CONCURRENT_ENGINE_TELEMETRY = 8;
 const INTEGER_QUERY_RE = /^-?\d+$/;
+
+/** The request secret travels only in this header, never in a URL, so it never lands in a log. */
+export const PAIR_REQUEST_SECRET_HEADER = 'x-portato-pair-request';
+/** The client's current Name, UTF-8 percent-encoded, on every authenticated call. */
+export const DEVICE_NAME_HEADER = 'x-portato-device-name';
+/** The client's own host id on every authenticated call. A label only: never used to decide access. */
+export const DEVICE_HOST_ID_HEADER = 'x-portato-device-host-id';
+/** Answers before common idle cutoffs on the way; the client simply polls again. */
+export const MAX_PAIR_REQUEST_WAIT_S = 25;
+/** The client polls one at a time; two allow a retry overlap. Bounds sockets an unauthenticated caller holds. */
+const MAX_WAITS_PER_PAIR_REQUEST = 2;
+/** Store and timer clocks can differ by a millisecond; wake just after the expiry, not before it. */
+const PAIR_REQUEST_DEADLINE_SLACK_MS = 5;
+const MAX_PAIR_REQUEST_BODY_BYTES = 4 * 1024;
+const PAIR_REQUEST_STATUSES: readonly PairRequestStatus[] = [
+  'pending',
+  'approved',
+  'denied',
+  'expired',
+  'cancelled',
+  'paired',
+];
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -74,6 +99,12 @@ const HOP_BY_HOP_HEADERS = new Set([
 export interface InferenceTarget {
   url: string;
   authToken: string;
+}
+
+/** What this Mac tells a Portato host about itself, read when each request is sent. */
+export interface DeviceLabels {
+  name: string;
+  hostId: string | null;
 }
 
 export interface RemoteHostInfoResponse {
@@ -165,6 +196,7 @@ export interface PqTlsHttpRequestOptions {
   servername?: string;
   timeoutMs?: number;
   maxResponseBytes?: number;
+  signal?: AbortSignal;
 }
 
 export interface PqTlsHttpResponse {
@@ -187,10 +219,57 @@ export interface PairWithRemoteHostOptions {
   port: number;
   pin: string;
   deviceName: string;
+  deviceHostId?: string;
   scope?: RemoteScope;
   expectedShortCode?: string;
   expectedHostId?: string;
   expectedFingerprint256?: string;
+  timeoutMs?: number;
+  /** The secret of the approved pair request the PIN was shown for. */
+  requestSecret?: string;
+}
+
+export interface RequestRemotePairingOptions {
+  host: string;
+  port: number;
+  deviceName: string;
+  deviceHostId?: string;
+  requestSecret: string;
+  expectedHostId?: string;
+  timeoutMs?: number;
+  /** Called with the verified certificate just before the request is sent, so a lost answer can still be withdrawn. */
+  onSend?: (certFingerprint256: string) => void;
+}
+
+/** A verified host that accepted the request. Carries no verification code: the user must type it. */
+export interface RemotePairRequestAccepted {
+  hostId: string;
+  name: string;
+  certFingerprint256: string;
+  expiresAt: number;
+}
+
+export interface RemotePairRequestTarget {
+  host: string;
+  port: number;
+  /** From the verified `/remote/info` the request was sent after. */
+  certFingerprint256: string;
+  requestSecret: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface RemotePairRequestStatusResponse {
+  status: PairRequestStatus;
+  pinExpiresAt: number | null;
+}
+
+export interface PingRemoteHostOptions {
+  host: string;
+  port: number;
+  certFingerprint256: string;
+  deviceToken: string;
+  labels: DeviceLabels;
   timeoutMs?: number;
 }
 
@@ -214,6 +293,35 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isRemoteScopeValue(value: unknown): value is RemoteScope {
   return value === 'inference' || value === 'control';
+}
+
+function isPairRequestStatusValue(value: unknown): value is PairRequestStatus {
+  return typeof value === 'string' && PAIR_REQUEST_STATUSES.includes(value as PairRequestStatus);
+}
+
+function isOpenPairRequestStatus(status: PairRequestStatus): boolean {
+  return status === 'pending' || status === 'approved';
+}
+
+/** The peer address as a user reads it: IPv4-mapped IPv6 (`::ffff:192.168.1.20`) becomes plain IPv4. */
+function formatPeerAddress(raw: string | undefined): string {
+  if (typeof raw !== 'string' || raw.length === 0) return 'unknown';
+  const mappedPrefix = '::ffff:';
+  if (raw.toLowerCase().startsWith(mappedPrefix) && raw.includes('.')) {
+    return raw.slice(mappedPrefix.length);
+  }
+  return raw;
+}
+
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal !== undefined && signal.aborted;
+}
+
+function pairRequestStatusBody(view: PairRequestClientView): Record<string, unknown> {
+  return {
+    status: view.status,
+    ...(view.pinExpiresAt !== null ? { pinExpiresAt: view.pinExpiresAt } : {}),
+  };
 }
 
 function sendJson(res: ServerResponse, statusCode: number, payload: unknown, extraHeaders?: OutgoingHttpHeaders): void {
@@ -251,6 +359,26 @@ function extractDeviceToken(headers: IncomingHttpHeaders): string | null {
   return null;
 }
 
+/** The bearer credential of a paired device plus the labels the host keeps up to date from it. */
+export function deviceAuthHeaders(deviceToken: string, labels: DeviceLabels | null): Record<string, string> {
+  const headers: Record<string, string> = { authorization: `Bearer ${deviceToken}` };
+  if (labels !== null) {
+    headers[DEVICE_NAME_HEADER] = encodeURIComponent(labels.name);
+    if (labels.hostId !== null) headers[DEVICE_HOST_ID_HEADER] = labels.hostId;
+  }
+  return headers;
+}
+
+function percentDecodedHeader(value: string | string[] | undefined): string | null {
+  const raw = singleHeaderValue(value);
+  if (raw === null) return null;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 function parseConnectionHeaderTokens(headerValue: string | string[] | undefined): Set<string> {
   const tokens = new Set<string>();
   const combined = Array.isArray(headerValue) ? headerValue.join(',') : headerValue;
@@ -276,6 +404,8 @@ function buildProxyRequestHeaders(
       lower === 'host' ||
       lower === 'authorization' ||
       lower === 'x-api-key' ||
+      lower === DEVICE_NAME_HEADER ||
+      lower === DEVICE_HOST_ID_HEADER ||
       HOP_BY_HOP_HEADERS.has(lower) ||
       connectionListed.has(lower)
     ) {
@@ -485,12 +615,24 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
     return [];
   };
 
+  const authenticateRequest = (headers: IncomingHttpHeaders): { token: string; device: AuthenticatedDevice } | null => {
+    const token = extractDeviceToken(headers);
+    const device = token === null ? null : store.authenticateDevice(token);
+    if (token === null || device === null) return null;
+    store.updateDeviceLabels(device.id, {
+      name: percentDecodedHeader(headers[DEVICE_NAME_HEADER]),
+      peerHostId: singleHeaderValue(headers[DEVICE_HOST_ID_HEADER]),
+    });
+    return { token, device };
+  };
+
   const handleInfoRequest = (req: IncomingMessage, res: ServerResponse): void => {
     if ((req.method ?? 'GET').toUpperCase() !== 'GET') {
       sendJson(res, 405, { error: { type: 'method_not_allowed', message: 'Method not allowed.' } });
       return;
     }
     const mode = getMode();
+    const activePairing = store.getActivePairing();
     const payload: RemoteHostInfoResponse = {
       version: 1,
       hostId: identity.hostId,
@@ -501,7 +643,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       shortCode: identity.shortCode,
       pqGroup: PQ_TLS_GROUP,
       capabilities: capabilitiesForMode(mode),
-      pairingOpen: mode !== 'off' && store.getActivePairing() !== null,
+      pairingOpen: mode !== 'off' && activePairing !== null && activePairing.requestId === null,
     };
     sendJson(res, 200, payload);
   };
@@ -538,7 +680,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       return;
     }
 
-    const { pinProof, deviceName, scope } = bodyResult.data;
+    const { pinProof, deviceName, deviceHostId, scope, requestSecret } = bodyResult.data;
     if (typeof pinProof !== 'string' || pinProof.trim().length === 0 || typeof deviceName !== 'string') {
       sendJson(res, 400, {
         error: { type: 'invalid_request', message: 'Fields "pinProof" and "deviceName" are required.' },
@@ -547,6 +689,10 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
     }
     if (scope !== undefined && !isRemoteScopeValue(scope)) {
       sendJson(res, 400, { error: { type: 'invalid_request', message: 'Invalid "scope" value.' } });
+      return;
+    }
+    if (requestSecret !== undefined && typeof requestSecret !== 'string') {
+      sendJson(res, 400, { error: { type: 'invalid_request', message: 'Invalid "requestSecret" value.' } });
       return;
     }
 
@@ -562,8 +708,10 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       hostId: identity.hostId,
       certFingerprint256: identity.certFingerprint256,
       deviceName,
+      deviceHostId,
       requestedScope: scope,
       maxAllowedScope,
+      ...(requestSecret !== undefined ? { requestSecret } : {}),
     });
 
     if (!consumed.ok) {
@@ -589,14 +737,177 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
     });
   };
 
+  const pairRequestWaits = new Map<string, number>();
+
+  const handlePairRequestCreate = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    if (getMode() === 'off') {
+      sendJson(res, 403, { error: { type: 'sharing_disabled', message: 'Remote access is disabled on this host.' } });
+      return;
+    }
+
+    const bodyResult = await readJsonBody(req, MAX_PAIR_REQUEST_BODY_BYTES);
+    if (!bodyResult.ok) {
+      sendJson(
+        res,
+        bodyResult.status,
+        {
+          error: {
+            type: bodyResult.status === 413 ? 'payload_too_large' : 'invalid_request',
+            message: bodyResult.error,
+          },
+        },
+        bodyResult.status === 413 ? { connection: 'close' } : undefined,
+      );
+      return;
+    }
+    if (!isRecord(bodyResult.data)) {
+      sendJson(res, 400, { error: { type: 'invalid_request', message: 'Request body must be a JSON object.' } });
+      return;
+    }
+    const { requestSecret, deviceName, deviceHostId } = bodyResult.data;
+    if (typeof requestSecret !== 'string' || typeof deviceName !== 'string') {
+      sendJson(res, 400, {
+        error: { type: 'invalid_request', message: 'Fields "requestSecret" and "deviceName" are required.' },
+      });
+      return;
+    }
+    if (getMode() === 'off') {
+      sendJson(res, 403, { error: { type: 'sharing_disabled', message: 'Remote access is disabled on this host.' } });
+      return;
+    }
+
+    const created = store.createPairRequest({
+      requestSecret,
+      deviceName,
+      deviceHostId,
+      address: formatPeerAddress(req.socket.remoteAddress),
+    });
+    if (!created.ok) {
+      const type = created.status === 429 ? 'rate_limited' : created.status === 409 ? 'conflict' : 'invalid_request';
+      sendJson(res, created.status, { error: { type, message: created.error } });
+      return;
+    }
+    sendJson(res, 202, { status: 'pending', expiresAt: created.request.expiresAt });
+  };
+
+  const handlePairRequestPoll = (req: IncomingMessage, res: ServerResponse, parsedUrl: URL): void => {
+    if (getMode() === 'off') {
+      sendJson(res, 403, { error: { type: 'sharing_disabled', message: 'Remote access is disabled on this host.' } });
+      return;
+    }
+    const secret = singleHeaderValue(req.headers[PAIR_REQUEST_SECRET_HEADER]);
+    if (secret === null) {
+      sendJson(res, 400, {
+        error: { type: 'invalid_request', message: `Header "${PAIR_REQUEST_SECRET_HEADER}" is required.` },
+      });
+      return;
+    }
+
+    let waitSeconds = 0;
+    if (parsedUrl.searchParams.has('wait')) {
+      const parsed = parseStrictQueryInt(parsedUrl.searchParams, 'wait');
+      if (parsed === null || parsed < 0) {
+        sendJson(res, 400, {
+          error: { type: 'invalid_request', message: 'Query param "wait" must be a whole number of seconds.' },
+        });
+        return;
+      }
+      waitSeconds = Math.min(parsed, MAX_PAIR_REQUEST_WAIT_S);
+    }
+    const knownValues = parsedUrl.searchParams.getAll('status');
+    if (knownValues.length > 1 || (knownValues.length === 1 && !isPairRequestStatusValue(knownValues[0]))) {
+      sendJson(res, 400, { error: { type: 'invalid_request', message: 'Invalid "status" query param.' } });
+      return;
+    }
+    const known: PairRequestStatus = knownValues.length === 1 ? (knownValues[0] as PairRequestStatus) : 'pending';
+
+    const view = store.findPairRequest(secret);
+    if (view === null) {
+      sendJson(res, 404, { error: { type: 'not_found', message: 'Pair request not found.' } });
+      return;
+    }
+
+    const answer = (current: PairRequestClientView | null): void => {
+      if (current === null) {
+        sendJson(res, 404, { error: { type: 'not_found', message: 'Pair request not found.' } });
+        return;
+      }
+      if (!isOpenPairRequestStatus(current.status)) {
+        store.acknowledgePairRequest(current.id);
+      }
+      sendJson(res, 200, pairRequestStatusBody(current));
+    };
+
+    if (view.status !== known || !isOpenPairRequestStatus(view.status) || waitSeconds === 0) {
+      answer(view);
+      return;
+    }
+
+    const waits = pairRequestWaits.get(view.id) ?? 0;
+    if (waits >= MAX_WAITS_PER_PAIR_REQUEST) {
+      sendJson(res, 429, { error: { type: 'rate_limited', message: 'Too many waits on this pair request.' } });
+      return;
+    }
+    pairRequestWaits.set(view.id, waits + 1);
+
+    let finished = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let unsubscribe: (() => void) | null = null;
+    const finish = (current: PairRequestClientView | null | undefined): void => {
+      if (finished) return;
+      finished = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      unsubscribe?.();
+      unsubscribe = null;
+      const left = (pairRequestWaits.get(view.id) ?? 1) - 1;
+      if (left <= 0) pairRequestWaits.delete(view.id);
+      else pairRequestWaits.set(view.id, left);
+      if (current !== undefined) answer(current);
+    };
+
+    unsubscribe = store.subscribePairRequests(() => {
+      if (finished) return;
+      const current = store.getPairRequestClientView(view.id);
+      if (current === null || current.status !== known) finish(current);
+    });
+    const waitMs = waitSeconds * 1000;
+    const deadlineMs = store.msUntilPairRequestDeadline(view.id);
+    const delayMs = deadlineMs === null ? waitMs : Math.min(waitMs, deadlineMs + PAIR_REQUEST_DEADLINE_SLACK_MS);
+    timer = setTimeout(() => {
+      timer = null;
+      finish(store.getPairRequestClientView(view.id));
+    }, delayMs);
+    timer.unref();
+    res.once('close', () => finish(undefined));
+  };
+
+  const handlePairRequestCancel = (req: IncomingMessage, res: ServerResponse): void => {
+    const secret = singleHeaderValue(req.headers[PAIR_REQUEST_SECRET_HEADER]);
+    if (secret === null) {
+      sendJson(res, 400, {
+        error: { type: 'invalid_request', message: `Header "${PAIR_REQUEST_SECRET_HEADER}" is required.` },
+      });
+      return;
+    }
+    const view = store.cancelPairRequest(secret);
+    if (view === null) {
+      sendJson(res, 404, { error: { type: 'not_found', message: 'Pair request not found.' } });
+      return;
+    }
+    store.acknowledgePairRequest(view.id);
+    sendJson(res, 200, pairRequestStatusBody(view));
+  };
+
   const handlePingRequest = (req: IncomingMessage, res: ServerResponse): void => {
     if ((req.method ?? 'GET').toUpperCase() !== 'GET') {
       sendJson(res, 405, { error: { type: 'method_not_allowed', message: 'Method not allowed.' } });
       return;
     }
-    const token = extractDeviceToken(req.headers);
-    const device = token !== null ? store.authenticateDevice(token) : null;
-    if (device === null) {
+    const authed = authenticateRequest(req.headers);
+    if (authed === null) {
       sendJson(res, 401, { error: { type: 'unauthorized', message: 'Valid paired device token is required.' } });
       return;
     }
@@ -605,7 +916,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       ok: true,
       hostId: identity.hostId,
       name: getHostName(),
-      scope: device.scope,
+      scope: authed.device.scope,
       pqGroup: PQ_TLS_GROUP,
       engineRunning: getInferenceTarget() !== null,
     };
@@ -621,9 +932,8 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       sendJson(res, 403, { error: { type: 'sharing_disabled', message: 'Remote access is disabled on this host.' } });
       return;
     }
-    const token = extractDeviceToken(req.headers);
-    const device = token !== null ? store.authenticateDevice(token) : null;
-    if (device === null) {
+    const authed = authenticateRequest(req.headers);
+    if (authed === null) {
       sendJson(res, 401, { error: { type: 'unauthorized', message: 'Valid paired device token is required.' } });
       return;
     }
@@ -655,7 +965,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       sendJson(res, 403, { error: { type: 'sharing_disabled', message: 'Remote access is disabled on this host.' } });
       return;
     }
-    if (store.authenticateDevice(token!) === null) {
+    if (store.authenticateDevice(authed.token) === null) {
       sendJson(res, 401, { error: { type: 'unauthorized', message: 'Valid paired device token is required.' } });
       return;
     }
@@ -688,9 +998,8 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       sendJson(res, 403, { error: { type: 'sharing_disabled', message: 'Remote access is disabled on this host.' } });
       return;
     }
-    const token = extractDeviceToken(req.headers);
-    const device = token !== null ? store.authenticateDevice(token) : null;
-    if (device === null) {
+    const authed = authenticateRequest(req.headers);
+    if (authed === null) {
       sendJson(res, 401, { error: { type: 'unauthorized', message: 'Valid paired device token is required.' } });
       return;
     }
@@ -744,7 +1053,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       sendJson(res, 403, { error: { type: 'sharing_disabled', message: 'Remote access is disabled on this host.' } });
       return;
     }
-    if (store.authenticateDevice(token!) === null) {
+    if (store.authenticateDevice(authed.token) === null) {
       sendJson(res, 401, { error: { type: 'unauthorized', message: 'Valid paired device token is required.' } });
       return;
     }
@@ -772,8 +1081,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       return;
     }
 
-    const token = extractDeviceToken(req.headers);
-    const device = token !== null ? store.authenticateDevice(token) : null;
+    const device = authenticateRequest(req.headers)?.device ?? null;
     if (device === null) {
       sendJson(res, 401, { error: { type: 'unauthorized', message: 'Valid paired device token is required.' } });
       return;
@@ -973,6 +1281,23 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       });
       return;
     }
+    if (pathname === '/remote/pair/request') {
+      const method = (req.method ?? 'GET').toUpperCase();
+      if (method === 'POST') {
+        void handlePairRequestCreate(req, res).catch(() => {
+          if (!res.headersSent && !res.destroyed) {
+            sendJson(res, 500, { error: { type: 'internal_error', message: 'Internal pairing error.' } });
+          }
+        });
+      } else if (method === 'GET') {
+        handlePairRequestPoll(req, res, parsedUrl);
+      } else if (method === 'DELETE') {
+        handlePairRequestCancel(req, res);
+      } else {
+        sendJson(res, 405, { error: { type: 'method_not_allowed', message: 'Method not allowed.' } });
+      }
+      return;
+    }
     if (pathname === '/remote/ping') {
       handlePingRequest(req, res);
       return;
@@ -1031,16 +1356,12 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       return;
     }
 
-    const token = extractDeviceToken(req.headers);
-    if (token === null) {
+    const authed = authenticateRequest(req.headers);
+    if (authed === null) {
       rejectHttpUpgrade(socket, 401, 'Unauthorized');
       return;
     }
-    const device = store.authenticateDevice(token);
-    if (device === null) {
-      rejectHttpUpgrade(socket, 401, 'Unauthorized');
-      return;
-    }
+    const { token, device } = authed;
 
     if (getMode() !== 'control' || device.scope !== 'control') {
       rejectHttpUpgrade(socket, 403, 'Remote control not permitted');
@@ -1504,6 +1825,10 @@ export async function requestOverPqTls(opts: PqTlsHttpRequestOptions): Promise<P
   const timeoutMs = opts.timeoutMs ?? DEFAULT_CLIENT_TIMEOUT_MS;
   const maxResponseBytes = opts.maxResponseBytes ?? DEFAULT_CLIENT_MAX_RESPONSE_BYTES;
   const startedAt = Date.now();
+  const signal = opts.signal;
+  if (isAborted(signal)) {
+    throw new Error('PQ HTTPS request aborted');
+  }
 
   const verified = await openVerifiedPqTlsSocket({
     host: opts.host,
@@ -1515,6 +1840,10 @@ export async function requestOverPqTls(opts: PqTlsHttpRequestOptions): Promise<P
 
   if (verified.socket.destroyed) {
     throw new Error('PQ TLS socket closed before request could be sent');
+  }
+  if (isAborted(signal)) {
+    verified.socket.destroy();
+    throw new Error('PQ HTTPS request aborted');
   }
 
   const remainingMs = timeoutMs > 0 ? Math.max(1, timeoutMs - (Date.now() - startedAt)) : 0;
@@ -1534,11 +1863,16 @@ export async function requestOverPqTls(opts: PqTlsHttpRequestOptions): Promise<P
 
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let onAbort: (() => void) | null = null;
 
     const cleanupTimer = (): void => {
       if (timer !== null) {
         clearTimeout(timer);
         timer = null;
+      }
+      if (onAbort !== null) {
+        signal?.removeEventListener('abort', onAbort);
+        onAbort = null;
       }
     };
 
@@ -1570,6 +1904,14 @@ export async function requestOverPqTls(opts: PqTlsHttpRequestOptions): Promise<P
     req.on('error', (err) => {
       fail(err);
     });
+
+    if (signal !== undefined) {
+      onAbort = () => {
+        req.destroy();
+        fail(new Error('PQ HTTPS request aborted'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     req.on('response', (res) => {
       const chunks: Buffer[] = [];
@@ -1766,7 +2108,9 @@ export async function pairWithRemoteHost(opts: PairWithRemoteHostOptions): Promi
   const requestBody = JSON.stringify({
     pinProof,
     deviceName: opts.deviceName,
+    ...(opts.deviceHostId !== undefined ? { deviceHostId: opts.deviceHostId } : {}),
     ...(opts.scope !== undefined ? { scope: opts.scope } : {}),
+    ...(opts.requestSecret !== undefined ? { requestSecret: opts.requestSecret } : {}),
   });
 
   const response = await requestOverPqTls({
@@ -1845,5 +2189,182 @@ export async function pairWithRemoteHost(opts: PairWithRemoteHostOptions): Promi
     certBindingSignature: parsed.certBindingSignature,
     shortCode: info.shortCode,
     pqGroup: info.verifiedPqGroup,
+  };
+}
+
+/**
+ * Ask a host's user to approve pairing: verifies `/remote/info` (PQ TLS + ML-DSA-65 binding), then
+ * sends `POST /remote/pair/request` pinned to that certificate. No PIN-derived data is sent.
+ */
+export async function requestRemotePairing(opts: RequestRemotePairingOptions): Promise<RemotePairRequestAccepted> {
+  const startedAt = Date.now();
+  const info = await fetchRemoteHostInfo({ host: opts.host, port: opts.port, timeoutMs: opts.timeoutMs });
+  if (opts.expectedHostId !== undefined && info.hostId !== opts.expectedHostId) {
+    throw new Error('Remote host ID does not match expected host ID');
+  }
+
+  let remainingMs = opts.timeoutMs;
+  if (opts.timeoutMs !== undefined && opts.timeoutMs > 0) {
+    remainingMs = opts.timeoutMs - (Date.now() - startedAt);
+    if (remainingMs <= 0) {
+      throw new Error(`Remote pair request timed out after ${String(opts.timeoutMs)} ms`);
+    }
+  }
+
+  opts.onSend?.(info.certFingerprint256);
+  const response = await requestOverPqTls({
+    host: opts.host,
+    port: opts.port,
+    method: 'POST',
+    path: '/remote/pair/request',
+    headers: { 'content-type': 'application/json; charset=utf-8' },
+    body: JSON.stringify({
+      requestSecret: opts.requestSecret,
+      deviceName: opts.deviceName,
+      ...(opts.deviceHostId !== undefined ? { deviceHostId: opts.deviceHostId } : {}),
+    }),
+    expectedFingerprint256: info.certFingerprint256,
+    timeoutMs: remainingMs,
+    maxResponseBytes: MAX_CLIENT_INFO_BYTES,
+  });
+  if (response.statusCode !== 202) {
+    const message = parseErrorMessageFromBody(
+      response.body,
+      `Remote pair request failed with HTTP ${String(response.statusCode)}`,
+    );
+    throw new RemoteGatewayHttpError(response.statusCode, message);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(response.body.toString('utf8'));
+  } catch {
+    throw new Error('Remote host returned invalid JSON for /remote/pair/request');
+  }
+  if (!isRecord(parsed) || parsed.status !== 'pending' || typeof parsed.expiresAt !== 'number') {
+    throw new Error('Remote host /remote/pair/request response is missing required fields');
+  }
+
+  return {
+    hostId: info.hostId,
+    name: info.name,
+    certFingerprint256: info.certFingerprint256,
+    expiresAt: parsed.expiresAt,
+  };
+}
+
+/**
+ * Long-poll a pair request: the host answers at once when the status differs from `knownStatus`
+ * or is final, else after `waitSeconds` (at most {@link MAX_PAIR_REQUEST_WAIT_S}).
+ */
+export async function pollRemotePairRequest(
+  opts: RemotePairRequestTarget & { waitSeconds: number; knownStatus: PairRequestStatus },
+): Promise<RemotePairRequestStatusResponse> {
+  const query = new URLSearchParams({ wait: String(opts.waitSeconds), status: opts.knownStatus }).toString();
+  const response = await requestOverPqTls({
+    host: opts.host,
+    port: opts.port,
+    method: 'GET',
+    path: `/remote/pair/request?${query}`,
+    headers: { [PAIR_REQUEST_SECRET_HEADER]: opts.requestSecret },
+    expectedFingerprint256: opts.certFingerprint256,
+    timeoutMs: opts.timeoutMs,
+    maxResponseBytes: MAX_CLIENT_INFO_BYTES,
+    ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+  });
+  if (response.statusCode !== 200) {
+    const message = parseErrorMessageFromBody(
+      response.body,
+      `Remote pair request poll failed with HTTP ${String(response.statusCode)}`,
+    );
+    throw new RemoteGatewayHttpError(response.statusCode, message);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(response.body.toString('utf8'));
+  } catch {
+    throw new Error('Remote host returned invalid JSON for /remote/pair/request');
+  }
+  if (
+    !isRecord(parsed) ||
+    !isPairRequestStatusValue(parsed.status) ||
+    (parsed.pinExpiresAt !== undefined && typeof parsed.pinExpiresAt !== 'number')
+  ) {
+    throw new Error('Remote host /remote/pair/request response is missing required fields');
+  }
+  return {
+    status: parsed.status,
+    pinExpiresAt: typeof parsed.pinExpiresAt === 'number' ? parsed.pinExpiresAt : null,
+  };
+}
+
+/** Withdraw a pair request. A request the host no longer knows counts as withdrawn. */
+export async function cancelRemotePairRequest(opts: RemotePairRequestTarget): Promise<void> {
+  const response = await requestOverPqTls({
+    host: opts.host,
+    port: opts.port,
+    method: 'DELETE',
+    path: '/remote/pair/request',
+    headers: { [PAIR_REQUEST_SECRET_HEADER]: opts.requestSecret },
+    expectedFingerprint256: opts.certFingerprint256,
+    timeoutMs: opts.timeoutMs,
+    maxResponseBytes: MAX_CLIENT_INFO_BYTES,
+    ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+  });
+  if (response.statusCode !== 200 && response.statusCode !== 404) {
+    const message = parseErrorMessageFromBody(
+      response.body,
+      `Remote pair request cancel failed with HTTP ${String(response.statusCode)}`,
+    );
+    throw new RemoteGatewayHttpError(response.statusCode, message);
+  }
+}
+
+/** One authenticated `GET /remote/ping`: the host reads this Mac's current labels, and answers with its own id and Name. */
+export async function pingRemoteHost(opts: PingRemoteHostOptions): Promise<RemotePingResponse> {
+  const response = await requestOverPqTls({
+    host: opts.host,
+    port: opts.port,
+    method: 'GET',
+    path: '/remote/ping',
+    headers: deviceAuthHeaders(opts.deviceToken, opts.labels),
+    expectedFingerprint256: opts.certFingerprint256,
+    timeoutMs: opts.timeoutMs,
+    maxResponseBytes: MAX_CLIENT_INFO_BYTES,
+  });
+  if (response.statusCode !== 200) {
+    throw new RemoteGatewayHttpError(
+      response.statusCode,
+      `Remote ping failed with HTTP ${String(response.statusCode)}`,
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(response.body.toString('utf8'));
+  } catch {
+    throw new Error('Remote host returned invalid JSON for /remote/ping');
+  }
+  if (
+    !isRecord(parsed) ||
+    parsed.ok !== true ||
+    typeof parsed.hostId !== 'string' ||
+    parsed.hostId.length === 0 ||
+    typeof parsed.name !== 'string' ||
+    parsed.name.length === 0 ||
+    !isRemoteScopeValue(parsed.scope) ||
+    typeof parsed.pqGroup !== 'string' ||
+    typeof parsed.engineRunning !== 'boolean'
+  ) {
+    throw new Error('Remote host /remote/ping response is missing required fields');
+  }
+  return {
+    ok: true,
+    hostId: parsed.hostId,
+    name: parsed.name,
+    scope: parsed.scope,
+    pqGroup: parsed.pqGroup,
+    engineRunning: parsed.engineRunning,
   };
 }

@@ -12,7 +12,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync 
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, parse, resolve } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import type { EngineAction, IngestSummary } from '../src/api/context.js';
 import { routeThreadFor } from '../src/api/dispatch.js';
@@ -25,6 +25,7 @@ import { MemorySecretStore } from '../src/chat/providers/secrets.js';
 import { NO_REVEAL } from '../src/export/types.js';
 import {
   createLiveWatcher,
+  LIVE_POLL_MS,
   type LiveEvent,
   type LiveWatcher,
   type RuntimeLive,
@@ -64,6 +65,8 @@ function sampleRemoteState(overrides: Partial<RemoteState> = {}): RemoteState {
         expiresAt: 1_800_000_000_000,
         pairingCode: 'portato://pair?host=192.168.1.42&port=8443',
         shortCode: 'ABCD-1234',
+        requestId: null,
+        deviceName: null,
       },
     },
     ...overrides,
@@ -76,9 +79,14 @@ describe('remote routes — thread ownership', () => {
     ['PUT', '/api/remote/host'],
     ['POST', '/api/remote/host/pair/start'],
     ['POST', '/api/remote/host/pair/cancel'],
+    ['POST', '/api/remote/host/pair/requests/req-1/approve'],
+    ['POST', '/api/remote/host/pair/requests/req-1/deny'],
     ['DELETE', '/api/remote/host/devices/dev-1'],
     ['POST', '/api/remote/discover'],
     ['POST', '/api/remote/pair'],
+    ['POST', '/api/remote/pair/request'],
+    ['POST', '/api/remote/pair/request/cancel'],
+    ['POST', '/api/remote/pair/request/clear'],
     ['POST', '/api/remote/hosts/manual'],
     ['DELETE', '/api/remote/hosts/host-1'],
     ['POST', '/api/remote/connect'],
@@ -91,6 +99,9 @@ describe('remote routes — thread ownership', () => {
     expect(routeThreadFor('POST', '/api/remote/state')).toBe(null);
     expect(routeThreadFor('GET', '/api/remote/host')).toBe(null);
     expect(routeThreadFor('POST', '/api/remote/fs')).toBe(null);
+    expect(routeThreadFor('GET', '/api/remote/pair/request')).toBe(null);
+    expect(routeThreadFor('DELETE', '/api/remote/pair/request')).toBe(null);
+    expect(routeThreadFor('GET', '/api/remote/host/pair/requests/req-1/approve')).toBe(null);
   });
 });
 
@@ -297,6 +308,11 @@ describe('remote routes — runtime integration', () => {
       { method: 'POST', path: '/api/remote/hosts/manual', body: { name: 'Studio', url: 'https://studio.local:8443' } },
       { method: 'DELETE', path: '/api/remote/hosts/host-1' },
       { method: 'POST', path: '/api/remote/connect', body: { mode: 'local' } },
+      { method: 'POST', path: '/api/remote/host/pair/requests/req-1/approve', body: { scope: 'control' } },
+      { method: 'POST', path: '/api/remote/host/pair/requests/req-1/deny' },
+      { method: 'POST', path: '/api/remote/pair/request', body: { id: 'out-1', hostId: 'host-studio-1' } },
+      { method: 'POST', path: '/api/remote/pair/request/cancel', body: { id: 'out-1' } },
+      { method: 'POST', path: '/api/remote/pair/request/clear', body: { id: 'out-1' } },
     ];
     for (const call of mutations) {
       expect(await rt.call(call)).toEqual({
@@ -322,7 +338,7 @@ describe('remote routes — runtime integration', () => {
     });
   });
 
-  it('forwards all 10 remoteControl endpoints and propagates structured errors', async () => {
+  it('forwards all 15 remoteControl endpoints and propagates structured errors', async () => {
     const received: RemoteActionRequest[] = [];
     const liveState = sampleRemoteState();
     const rt = start(async (request): Promise<ApiResponse> => {
@@ -402,6 +418,57 @@ describe('remote routes — runtime integration', () => {
       }),
     ).toEqual({ ok: true, status: 200, body: { handled: 'connect' } });
 
+    expect(
+      await rt.call({
+        method: 'POST',
+        path: '/api/remote/host/pair/requests/req%2F7/approve',
+        body: { scope: 'control' },
+      }),
+    ).toEqual({ ok: true, status: 200, body: { handled: 'approve-pair-request' } });
+
+    expect(await rt.call({ method: 'POST', path: '/api/remote/host/pair/requests/req-7/deny' })).toEqual({
+      ok: true,
+      status: 200,
+      body: { handled: 'deny-pair-request' },
+    });
+
+    expect(
+      await rt.call({
+        method: 'POST',
+        path: '/api/remote/pair/request',
+        body: { id: 'out-1', hostId: '  host-studio-1  ' },
+      }),
+    ).toEqual({ ok: true, status: 200, body: { handled: 'request-pair' } });
+
+    expect(
+      await rt.call({
+        method: 'POST',
+        path: '/api/remote/pair/request',
+        body: { id: 'out-2', host: ' 192.168.1.42 ', port: 9443 },
+      }),
+    ).toEqual({ ok: true, status: 200, body: { handled: 'request-pair' } });
+
+    expect(await rt.call({ method: 'POST', path: '/api/remote/pair/request/cancel', body: { id: 'out-2' } })).toEqual({
+      ok: true,
+      status: 200,
+      body: { handled: 'cancel-pair-request' },
+    });
+
+    expect(await rt.call({ method: 'POST', path: '/api/remote/pair/request/clear', body: { id: 'out-2' } })).toEqual({
+      ok: true,
+      status: 200,
+      body: { handled: 'clear-pair-request' },
+    });
+
+    // The PIN of an approved request needs no host: the desktop sends it to the Mac that approved.
+    expect(
+      await rt.call({
+        method: 'POST',
+        path: '/api/remote/pair',
+        body: { pin: '482913', expectedShortCode: 'a1b2c3d4' },
+      }),
+    ).toEqual({ ok: true, status: 200, body: { handled: 'pair-host' } });
+
     // Error propagation from remoteControl.
     expect(await rt.call({ method: 'DELETE', path: '/api/remote/host/devices/missing-dev' })).toEqual({
       ok: false,
@@ -437,6 +504,13 @@ describe('remote routes — runtime integration', () => {
       },
       { action: 'forget-host', hostId: 'host-99' },
       { action: 'connect', payload: { mode: 'remote-control', hostId: 'host-studio-1' } },
+      { action: 'approve-pair-request', id: 'req/7', scope: 'control' },
+      { action: 'deny-pair-request', id: 'req-7' },
+      { action: 'request-pair', payload: { id: 'out-1', hostId: 'host-studio-1' } },
+      { action: 'request-pair', payload: { id: 'out-2', host: '192.168.1.42', port: 9443 } },
+      { action: 'cancel-pair-request', id: 'out-2' },
+      { action: 'clear-pair-request', id: 'out-2' },
+      { action: 'pair-host', payload: { pin: '482913', expectedShortCode: 'A1B2-C3D4' } },
       { action: 'revoke-device', deviceId: 'missing-dev' },
     ]);
   });
@@ -514,6 +588,42 @@ describe('remote routes — runtime integration', () => {
       { method: 'POST', path: '/api/remote/connect', body: { mode: 'invalid' } },
       { method: 'POST', path: '/api/remote/connect', body: { mode: 'remote-control' } },
       { method: 'POST', path: '/api/remote/connect', body: { mode: 'remote-engine', hostId: '   ' } },
+      // POST /api/remote/host/pair/requests/:id/approve and /deny
+      { method: 'POST', path: '/api/remote/host/pair/requests/req-1/approve', body: {} },
+      { method: 'POST', path: '/api/remote/host/pair/requests/req-1/approve', body: { scope: 'off' } },
+      {
+        method: 'POST',
+        path: '/api/remote/host/pair/requests/req-1/approve',
+        body: { scope: 'control', requestSecret: 'a'.repeat(32) },
+      },
+      { method: 'POST', path: '/api/remote/host/pair/requests/%20/approve', body: { scope: 'control' } },
+      { method: 'POST', path: '/api/remote/host/pair/requests/req-1/deny', body: { reason: 'no' } },
+      // POST /api/remote/pair/request
+      { method: 'POST', path: '/api/remote/pair/request', body: { id: 'out-1' } },
+      { method: 'POST', path: '/api/remote/pair/request', body: { hostId: 'host-1' } },
+      { method: 'POST', path: '/api/remote/pair/request', body: { id: '', hostId: 'host-1' } },
+      { method: 'POST', path: '/api/remote/pair/request', body: { id: 'out-1', hostId: '   ' } },
+      { method: 'POST', path: '/api/remote/pair/request', body: { id: 'out-1', hostId: 42 } },
+      { method: 'POST', path: '/api/remote/pair/request', body: { id: 'out-1', host: '' } },
+      { method: 'POST', path: '/api/remote/pair/request', body: { id: 'out-1', port: 8443 } },
+      {
+        method: 'POST',
+        path: '/api/remote/pair/request',
+        body: { id: 'out-1', hostId: 'host-1', host: '192.168.1.2' },
+      },
+      { method: 'POST', path: '/api/remote/pair/request', body: { id: 'out-1', hostId: 'host-1', port: 8443 } },
+      { method: 'POST', path: '/api/remote/pair/request', body: { id: 'out-1', host: '192.168.1.2', port: 0 } },
+      {
+        method: 'POST',
+        path: '/api/remote/pair/request',
+        body: { id: 'out-1', host: '192.168.1.2', requestSecret: 'x' },
+      },
+      // POST /api/remote/pair/request/cancel and /clear name the request and nothing else
+      { method: 'POST', path: '/api/remote/pair/request/cancel' },
+      { method: 'POST', path: '/api/remote/pair/request/cancel', body: { id: 'out-1', extra: true } },
+      { method: 'POST', path: '/api/remote/pair/request/clear', body: { id: 7 } },
+      // POST /api/remote/pair without host: the PIN still needs the typed code
+      { method: 'POST', path: '/api/remote/pair', body: { pin: '123456', expectedShortCode: 'ABCD-123' } },
       // bodyError propagation
       { method: 'POST', path: '/api/remote/connect', body: null, bodyError: 'Malformed JSON body' },
     ];
@@ -724,6 +834,18 @@ describe('createRemoteScopedRuntime', () => {
       code: 'E_FORBIDDEN',
       status: 403,
     });
+    // A paired remote client can neither answer this Mac's pair requests nor send its own from here.
+    for (const path of [
+      '/api/remote/host/pair/requests/req-1/approve',
+      '/api/remote/host/pair/requests/req-1/deny',
+      '/api/remote/pair/request',
+    ]) {
+      expect(await scoped.call({ method: 'POST', path, body: { scope: 'control' } })).toMatchObject({
+        ok: false,
+        code: 'E_FORBIDDEN',
+        status: 403,
+      });
+    }
     // Normalized path traversal attempts must also be blocked.
     expect(await scoped.call({ method: 'GET', path: '/api//remote/state' })).toMatchObject({
       ok: false,
@@ -947,10 +1069,20 @@ function sampleRemoteEngineState(status: RemoteConnectionStatus = 'connected', h
 }
 
 async function waitFor(check: () => boolean, timeoutMs = 3000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
+  const deadline = performance.now() + timeoutMs;
   while (!check()) {
-    if (Date.now() > deadline) throw new Error('timed out waiting');
-    await new Promise((r) => setTimeout(r, 10));
+    if (performance.now() > deadline) throw new Error('timed out waiting');
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+/** Fires due fake timers and runs real I/O turns until `check` holds; the fake clock does not move. */
+async function settle(check: () => boolean): Promise<void> {
+  const deadline = performance.now() + 3_000;
+  while (!check()) {
+    if (performance.now() > deadline) throw new Error('timed out settling');
+    await vi.advanceTimersByTimeAsync(0);
+    await new Promise((resolve) => setImmediate(resolve));
   }
 }
 
@@ -968,6 +1100,7 @@ describe('LiveWatcher external source', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     watcher?.close();
     watcher = undefined;
     rmSync(base, { recursive: true, force: true });
@@ -1088,6 +1221,7 @@ describe('LiveWatcher external source', () => {
   });
 
   it('emits { type: "data" } directly when remote counters or processes move without invoking local ingest()', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const t = 1_700_000_000_000;
     let ingestCalls = 0;
     let okCount = 1;
@@ -1118,13 +1252,14 @@ describe('LiveWatcher external source', () => {
 
     const events: LiveEvent[] = [];
     const stop = watcher.subscribe((e) => events.push(e));
-    await waitFor(() => events.some((e) => e.type === 'runtime'));
+    await settle(() => events.some((e) => e.type === 'runtime'));
     expect(events.filter((e) => e.type === 'data')).toEqual([]);
     expect(ingestCalls).toBe(0);
 
     // Remote turn finishes -> counters.ok increments -> emits { type: 'data' } directly, no local ingest.
     okCount = 2;
-    await waitFor(() => events.filter((e) => e.type === 'data').length === 1);
+    await vi.advanceTimersByTimeAsync(10);
+    await settle(() => events.filter((e) => e.type === 'data').length === 1);
     expect(events.filter((e) => e.type === 'data')).toEqual([
       { type: 'data', version: 1, traces: false, runtime: true },
     ]);
@@ -1132,7 +1267,8 @@ describe('LiveWatcher external source', () => {
 
     // Remote process exits -> process list changes -> emits another { type: 'data' }, still no local ingest.
     includeProcess = false;
-    await waitFor(() => events.filter((e) => e.type === 'data').length === 2);
+    await vi.advanceTimersByTimeAsync(10);
+    await settle(() => events.filter((e) => e.type === 'data').length === 2);
     expect(events.filter((e) => e.type === 'data')[1]).toEqual({
       type: 'data',
       version: 2,
@@ -1144,6 +1280,7 @@ describe('LiveWatcher external source', () => {
   });
 
   it('emits { type: "data" } when a remote model pool.at timestamp settles without invoking local ingest()', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const t = 1_700_000_000_000;
     let ingestCalls = 0;
     let poolAt = t - 5000;
@@ -1187,13 +1324,14 @@ describe('LiveWatcher external source', () => {
 
     const events: LiveEvent[] = [];
     const stop = watcher.subscribe((e) => events.push(e));
-    await waitFor(() => events.some((e) => e.type === 'runtime'));
+    await settle(() => events.some((e) => e.type === 'runtime'));
     expect(events.filter((e) => e.type === 'data')).toEqual([]);
     expect(ingestCalls).toBe(0);
 
     // Idle block-pool settle snapshot moves `pool.at` while counters & process statuses stay unchanged.
     poolAt = t;
-    await waitFor(() => events.filter((e) => e.type === 'data').length === 1);
+    await vi.advanceTimersByTimeAsync(10);
+    await settle(() => events.filter((e) => e.type === 'data').length === 1);
     expect(events.filter((e) => e.type === 'data')).toEqual([
       { type: 'data', version: 1, traces: false, runtime: true },
     ]);
@@ -1248,6 +1386,7 @@ describe('remote-engine live telemetry and series routing', () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     await runtime?.close();
     runtime = undefined;
     rmSync(base, { recursive: true, force: true });
@@ -1772,6 +1911,7 @@ describe('remote-engine live telemetry and series routing', () => {
   });
 
   it('coalesces concurrent scoped GET /api/runtime/series ingests and enforces the 1s throttle window', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const nowMs = Date.now();
     const t0 = Math.floor(nowMs / 5000) * 5000 - 20_000;
     const rt = start();
@@ -1848,8 +1988,12 @@ describe('remote-engine live telemetry and series routing', () => {
     expect(throttled.ok).toBe(true);
     expect(throttled.ok ? (throttled.body as RuntimeSeries).procs.map((p) => p.pid) : []).toEqual([6101]);
 
+    vi.advanceTimersByTime(999);
+    const stillThrottled = await scoped.call({ method: 'GET', path: seriesPath });
+    expect(stillThrottled.ok ? (stillThrottled.body as RuntimeSeries).procs.map((p) => p.pid) : []).toEqual([6101]);
+
     // After the 1s throttle window expires, the next scoped call runs a fresh ingest and picks up [6101, 6202].
-    await new Promise((r) => setTimeout(r, 1_050));
+    vi.advanceTimersByTime(1);
     const refreshed = await scoped.call({ method: 'GET', path: seriesPath });
     expect(refreshed.ok).toBe(true);
     const refreshedPids = refreshed.ok
@@ -1917,13 +2061,14 @@ describe('remote-engine live telemetry and series routing', () => {
     // Let boot ingest settle on the empty JSONL directory.
     expect((await rt.call({ method: 'GET', path: seriesPath })).ok).toBe(true);
 
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const localEvents: LiveEvent[] = [];
     const peerEvents: LiveEvent[] = [];
     const stopLocal = rt.watchLive((e) => localEvents.push(e));
     const stopPeer = scoped.watchLive((e) => peerEvents.push(e));
 
-    await waitFor(() => localEvents.some((e) => e.type === 'runtime'));
-    await waitFor(() => peerEvents.some((e) => e.type === 'runtime'));
+    await settle(() => localEvents.some((e) => e.type === 'runtime'));
+    await settle(() => peerEvents.some((e) => e.type === 'runtime'));
     expect(localEvents.filter((e) => e.type === 'data')).toEqual([]);
     expect(peerEvents.filter((e) => e.type === 'data')).toEqual([]);
 
@@ -1970,13 +2115,27 @@ describe('remote-engine live telemetry and series routing', () => {
         }),
       ].join('\n') + '\n',
     );
-    writeLocalLiveHeartbeat(join(base, 'runtime'), process.pid, Date.now(), {
+    const beatAt = Date.now();
+    writeLocalLiveHeartbeat(join(base, 'runtime'), process.pid, beatAt, {
       counters: { ok: 2, error: 0, cancelled: 0, outputTokens: 180, loads: 1, rejected: 0 },
     });
 
-    await waitFor(() => localEvents.some((e) => e.type === 'data') && peerEvents.some((e) => e.type === 'data'), 4000);
-    // Brief settle to ensure neither watcher double-emits on the second watcher's tick.
-    await new Promise((r) => setTimeout(r, 150));
+    await vi.advanceTimersByTimeAsync(LIVE_POLL_MS);
+    await settle(() => localEvents.some((e) => e.type === 'data') && peerEvents.some((e) => e.type === 'data'));
+    // Both watchers poll once more over the same counters (a fresh heartbeat time marks each tick): neither double-emits.
+    const runtimeEventsBefore = [localEvents, peerEvents].map(
+      (events) => events.filter((e) => e.type === 'runtime').length,
+    );
+    writeLocalLiveHeartbeat(join(base, 'runtime'), process.pid, beatAt + 1, {
+      startedAt: beatAt - 60_000,
+      counters: { ok: 2, error: 0, cancelled: 0, outputTokens: 180, loads: 1, rejected: 0 },
+    });
+    await vi.advanceTimersByTimeAsync(LIVE_POLL_MS);
+    await settle(() =>
+      [localEvents, peerEvents].every(
+        (events, i) => events.filter((e) => e.type === 'runtime').length > runtimeEventsBefore[i]!,
+      ),
+    );
 
     expect(localEvents.filter((e) => e.type === 'data')).toEqual([
       { type: 'data', version: 1, traces: false, runtime: true },

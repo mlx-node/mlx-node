@@ -1,0 +1,170 @@
+/* Two classes so the width wins over the dialog's own 440 px: the 8-cell verification code needs the room. */
+.dialog.dialog {
+  width: min(calc(100vw - var(--space-8)), 480px);
+}
+
+.stage {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-5);
+}
+
+.copy {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-1-5);
+}
+
+.lead {
+  margin: 0;
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+.quiet {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+.fields {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-4);
+}
+
+.timeLine {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--leading-body);
+  transition: color var(--duration-fast) var(--ease-standard);
+}
+
+.timeLine[data-warn] {
+  color: var(--warning);
+}
+
+.raw {
+  display: block;
+  margin-top: var(--space-1);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+.result {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+.resultIcon {
+  flex: none;
+  margin-top: calc((1lh - 16px) / 2);
+}
+
+.result[data-tone='warning'] .resultIcon {
+  color: var(--warning);
+}
+
+.result[data-tone='danger'] .resultIcon {
+  color: var(--danger);
+}
+
+.doneRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.choices {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2-5);
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.legend {
+  margin-bottom: var(--space-2-5);
+  padding: 0;
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+/* Stacked cards: no tall minimum, no empty badge row, and the whole description shows. */
+.choices > label {
+  min-height: 0;
+}
+
+.choices > label > div:empty {
+  display: none;
+}
+
+.choices > label p {
+  display: block;
+  overflow: visible;
+  -webkit-line-clamp: none;
+  line-clamp: none;
+}
+
+.footer {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.footerEnd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-inline-start: auto;
+}
+
+.link {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-strong);
+  font: inherit;
+  font-size: var(--text-sm);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .timeLine {
+    transition: none;
+  }
+}

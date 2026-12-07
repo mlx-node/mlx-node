@@ -42,7 +42,7 @@ export const faq: FaqItem[] = [
   {
     question: "Can my laptop use a bigger Mac's GPU?",
     answer:
-      "Yes. Turn on sharing in Settings › Remote on the bigger Mac and pair the laptop with the 6-digit PIN it shows. The laptop then uses the bigger Mac's engine, or controls its whole Portato, over TLS 1.3 with a post-quantum key exchange.",
+      "Yes. Turn on sharing in Settings › Remote on the bigger Mac. Your laptop asks to pair, you approve on the bigger Mac, then type the PIN it shows. The laptop then uses the bigger Mac's engine, or controls its whole Portato, over TLS 1.3 with a post-quantum key exchange.",
   },
   {
     question: 'Does it need Python?',

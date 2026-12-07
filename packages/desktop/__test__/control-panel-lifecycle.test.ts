@@ -219,11 +219,16 @@ describe('remote access parent-port messages', () => {
     expect(readRemoteReplyPost({ type: REMOTE_STATE_MESSAGE, state: null })).toBe(undefined);
   });
 
-  it('validates all 10 mlx-remote-call request shapes and rejects invalid ones', () => {
+  it('validates all 15 mlx-remote-call request shapes and rejects invalid ones', () => {
     const validRequests = [
       { action: 'get-state' },
       { action: 'cancel-pairing' },
       { action: 'discover' },
+      { action: 'approve-pair-request', id: 'req-1', scope: 'inference' },
+      { action: 'deny-pair-request', id: 'req-1' },
+      { action: 'request-pair', payload: { id: 'out-1', hostId: 'host-1' } },
+      { action: 'cancel-pair-request', id: 'out-1' },
+      { action: 'clear-pair-request', id: 'out-1' },
       { action: 'revoke-device', deviceId: 'dev-1' },
       { action: 'forget-host', hostId: 'host-1' },
       { action: 'update-host', payload: { mode: 'control' } },
@@ -249,6 +254,15 @@ describe('remote access parent-port messages', () => {
       { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'connect', payload: null } },
       { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'connect', payload: [] } },
       { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'discover' }, extra: 1 },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'approve-pair-request', id: 'req-1' } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'approve-pair-request', id: 'req-1', scope: 'admin' } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'approve-pair-request', id: '', scope: 'control' } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'deny-pair-request', id: 7 } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'request-pair', payload: null } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'cancel-pair-request' } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'cancel-pair-request', requestSecret: 'x' } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'clear-pair-request', id: '' } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'clear-pair-request', id: 'out-1', extra: true } },
     ];
     for (const bad of invalidMessages) {
       expect(readRemoteCallMessage(bad)).toBe('invalid');

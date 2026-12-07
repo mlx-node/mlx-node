@@ -16,8 +16,10 @@ import { join } from 'node:path';
 import type {
   ActiveConnectionMode,
   HostSharingMode,
+  IncomingPairRequest,
   PairedClientDevice,
   PairingSessionInfo,
+  PairRequestStatus,
   RemoteScope,
   SavedRemoteHost,
   UpdateHostConfigRequest,
@@ -29,6 +31,23 @@ export const DEFAULT_REMOTE_PORT = 8443;
 export const PAIRING_TTL_MS = 120_000;
 export const MAX_PAIRING_ATTEMPTS = 5;
 export const PAIRING_CODE_PREFIX = 'portato-pair-v1:';
+
+export const PAIR_REQUEST_TTL_MS = 60_000;
+/** An answered request stays this long so the client's last long-poll can still read the answer. */
+export const PAIR_REQUEST_RETENTION_MS = 60_000;
+/** The host user answers one popup at a time; more open requests than this is spam. */
+export const MAX_OPEN_PAIR_REQUESTS = 3;
+/** After Deny, the same address may not ask again at once, so Deny actually stops the popups. */
+export const PAIR_REQUEST_DENY_COOLDOWN_MS = 30_000;
+/** Every new request counts, whatever became of it: withdrawing one does not buy a fresh popup. */
+export const PAIR_REQUEST_WINDOW_MS = 60_000;
+export const MAX_PAIR_REQUESTS_PER_ADDRESS = 3;
+export const MAX_PAIR_REQUESTS_TOTAL = 10;
+/** 128 bits of client randomness as lowercase hex. */
+export const PAIR_REQUEST_SECRET_HEX_CHARS = 32;
+const HOST_ID_HEX_CHARS = 32;
+/** Bounds memory when a peer creates and cancels requests in a loop; the oldest answered ones go first. */
+const MAX_RETAINED_PAIR_REQUESTS = 32;
 
 const DEFAULT_LAST_SEEN_DEBOUNCE_MS = 5_000;
 const CONFIG_FILE = 'config.json';
@@ -120,6 +139,14 @@ export interface StoredDeviceRecord {
   tokenHash: string;
   createdAt: number;
   lastSeenAt: number | null;
+  /** What the client says its own host id is. A label for the UI only: never use it to decide access. */
+  peerHostId: string | null;
+}
+
+/** What a paired client says about itself on an authenticated call; null when it did not say. */
+export interface DeviceLabelsUpdate {
+  name: string | null;
+  peerHostId: string | null;
 }
 
 export interface AuthenticatedDevice {
@@ -157,9 +184,36 @@ export interface ConsumePairingPinOptions {
   hostId: string;
   certFingerprint256: string;
   deviceName: string;
+  deviceHostId?: unknown;
   requestedScope?: RemoteScope;
   maxAllowedScope: RemoteScope;
+  /** Required when the active session was made by approving a pair request. */
+  requestSecret?: string;
 }
+
+export interface CreatePairRequestOptions {
+  requestSecret: unknown;
+  deviceName: unknown;
+  deviceHostId?: unknown;
+  address: string;
+}
+
+export type CreatePairRequestResult =
+  | { ok: true; request: IncomingPairRequest }
+  | { ok: false; status: 400 | 409 | 429; error: string };
+
+/** What the requesting client may read about its own request. */
+export interface PairRequestClientView {
+  id: string;
+  status: PairRequestStatus;
+  pinExpiresAt: number | null;
+}
+
+export type ApprovePairRequestResult =
+  | { ok: true; session: PairingSessionInfo }
+  | { ok: false; status: 404 | 409; error: string };
+
+export type DenyPairRequestResult = { ok: true } | { ok: false; status: 404 | 409; error: string };
 
 export type ConsumePairingResult =
   | { ok: true; device: PairedClientDevice; deviceToken: string }
@@ -172,6 +226,7 @@ export interface RemoteStoreOptions {
   secretBox?: SecretBox;
   now?: () => number;
   pairingTtlMs?: number;
+  pairRequestTtlMs?: number;
   lastSeenDebounceMs?: number;
   /** Custom atomic private file writer seam for tests; defaults to {@link atomicWritePrivateFile}. */
   writePrivateFile?: PrivateFileWriter;
@@ -195,10 +250,72 @@ interface PersistedRemoteSecrets {
   tokens: Record<string, StoredSecretEntry>;
 }
 
-interface ActivePairingInternal extends PairingSessionInfo {
+interface ActivePairingInternal extends Omit<PairingSessionInfo, 'requestId' | 'deviceName'> {
   hostId: string;
   certFingerprint256: string;
   failedAttempts: number;
+  boundRequestId: string | null;
+}
+
+interface PairRequestRecord {
+  id: string;
+  secretDigest: Buffer;
+  deviceName: string;
+  peerHostId: string | null;
+  address: string;
+  createdAt: number;
+  expiresAt: number;
+  status: PairRequestStatus;
+  scope?: RemoteScope;
+  pairedDeviceId?: string;
+  endedAt: number | null;
+  /** The client read the final status once; its secret no longer finds the record. */
+  clientRead: boolean;
+}
+
+const OPEN_PAIR_REQUEST_STATUSES: readonly PairRequestStatus[] = ['pending', 'approved'];
+
+function isOpenPairRequestStatus(status: PairRequestStatus): boolean {
+  return OPEN_PAIR_REQUEST_STATUSES.includes(status);
+}
+
+function isHexChar(code: number): boolean {
+  return (code >= 0x30 && code <= 0x39) || (code >= 0x61 && code <= 0x66) || (code >= 0x41 && code <= 0x46);
+}
+
+function parseHex(value: unknown, chars: number): string | null {
+  if (typeof value !== 'string' || value.length !== chars) return null;
+  for (let i = 0; i < value.length; i += 1) {
+    if (!isHexChar(value.charCodeAt(i))) return null;
+  }
+  return value.toLowerCase();
+}
+
+/** The request secret as lowercase hex, or null unless it is exactly 32 hex characters. */
+export function parsePairRequestSecret(value: unknown): string | null {
+  return parseHex(value, PAIR_REQUEST_SECRET_HEX_CHARS);
+}
+
+export function parsePeerHostId(value: unknown): string | null {
+  return parseHex(value, HOST_ID_HEX_CHARS);
+}
+
+function digestPairRequestSecret(secret: string): Buffer {
+  return createHash('sha256').update(secret, 'utf8').digest();
+}
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function normalizeDeviceName(value: unknown): string | null {
+  const name = typeof value === 'string' ? value.trim() : '';
+  if (name.length === 0 || name.length > MAX_DEVICE_NAME_LENGTH || hasControlChar(name)) return null;
+  return name;
 }
 
 // ---------------------------------------------------------------------------
@@ -359,6 +476,7 @@ function parseDeviceRecord(raw: unknown): StoredDeviceRecord | null {
     tokenHash: raw.tokenHash.toLowerCase(),
     createdAt: raw.createdAt,
     lastSeenAt: raw.lastSeenAt,
+    peerHostId: parsePeerHostId(raw.peerHostId),
   };
 }
 
@@ -591,6 +709,7 @@ export class RemoteStore {
   private readonly _secretBox: SecretBox;
   private readonly _now: () => number;
   private readonly _pairingTtlMs: number;
+  private readonly _pairRequestTtlMs: number;
   private readonly _lastSeenDebounceMs: number;
   private readonly _writePrivateFile: PrivateFileWriter;
 
@@ -599,6 +718,15 @@ export class RemoteStore {
   private readonly _deviceHashMap = new Map<string, Buffer>();
   private readonly _pendingRevocations = new Map<string, StoredDeviceRecord>();
   private _activePairing: ActivePairingInternal | null = null;
+
+  private readonly _pairRequests = new Map<string, PairRequestRecord>();
+  private readonly _deniedAddresses = new Map<string, number>();
+  private readonly _admittedPairRequests: Array<{ address: string; at: number }> = [];
+  /** Bound requests whose device record is being written; they read `paired` only once it is on disk. */
+  private readonly _committingRequestIds = new Set<string>();
+  private readonly _pairRequestListeners = new Set<() => void>();
+  private _pairRequestsChanged = false;
+  private _notifyingPairRequests = false;
 
   private _persistChain: Promise<void> = Promise.resolve();
   private _lastSeenDirty = false;
@@ -611,6 +739,7 @@ export class RemoteStore {
     this._secretBox = opts.secretBox ?? createPlainSecretBox();
     this._now = opts.now ?? Date.now;
     this._pairingTtlMs = opts.pairingTtlMs ?? PAIRING_TTL_MS;
+    this._pairRequestTtlMs = opts.pairRequestTtlMs ?? PAIR_REQUEST_TTL_MS;
     this._lastSeenDebounceMs = opts.lastSeenDebounceMs ?? DEFAULT_LAST_SEEN_DEBOUNCE_MS;
     this._writePrivateFile = opts.writePrivateFile ?? atomicWritePrivateFile;
     this._config = config;
@@ -698,6 +827,10 @@ export class RemoteStore {
   // -------------------------------------------------------------------------
 
   startPairing(opts: StartPairingOptions): PairingSessionInfo {
+    return this._startPairing(opts, null);
+  }
+
+  private _startPairing(opts: StartPairingOptions, bound: PairRequestRecord | null): PairingSessionInfo {
     if (!isValidScope(opts.scope)) {
       throw new RangeError(`Invalid pairing scope: ${String(opts.scope)}`);
     }
@@ -723,6 +856,7 @@ export class RemoteStore {
       expiresAt,
     });
 
+    this._endActivePairing('denied');
     this._activePairing = {
       pin,
       scope: opts.scope,
@@ -732,32 +866,40 @@ export class RemoteStore {
       hostId: opts.hostId,
       certFingerprint256: opts.certFingerprint256,
       failedAttempts: 0,
+      boundRequestId: bound?.id ?? null,
     };
-
-    return {
-      pin,
-      scope: opts.scope,
-      expiresAt,
-      pairingCode,
-      shortCode: opts.shortCode,
-    };
+    if (bound !== null) {
+      bound.status = 'approved';
+      bound.scope = opts.scope;
+      bound.expiresAt = expiresAt;
+      this._pairRequestsChanged = true;
+    }
+    const view = this._sessionView(this._activePairing);
+    this._flushPairRequestChanges();
+    return view;
   }
 
   getActivePairing(): PairingSessionInfo | null {
-    if (this._activePairing === null) return null;
-    if (this._now() >= this._activePairing.expiresAt) {
-      this._activePairing = null;
-      return null;
-    }
-    const { pin, scope, expiresAt, pairingCode, shortCode } = this._activePairing;
-    return { pin, scope, expiresAt, pairingCode, shortCode };
+    this._expireActivePairing();
+    const active = this._activePairing;
+    this._flushPairRequestChanges();
+    return active === null ? null : this._sessionView(active);
   }
 
   cancelPairing(): void {
-    this._activePairing = null;
+    this._endActivePairing('denied');
+    this._flushPairRequestChanges();
   }
 
   async consumePairingPin(opts: ConsumePairingPinOptions): Promise<ConsumePairingResult> {
+    try {
+      return await this._consumePairingPin(opts);
+    } finally {
+      this._flushPairRequestChanges();
+    }
+  }
+
+  private async _consumePairingPin(opts: ConsumePairingPinOptions): Promise<ConsumePairingResult> {
     const deviceName = typeof opts.deviceName === 'string' ? opts.deviceName.trim() : '';
     if (deviceName.length === 0 || deviceName.length > MAX_DEVICE_NAME_LENGTH) {
       return { ok: false, status: 400, error: 'Device name must be between 1 and 128 characters.' };
@@ -791,12 +933,25 @@ export class RemoteStore {
       return { ok: false, status: 401, error: 'No active pairing session.' };
     }
     if (this._now() >= active.expiresAt) {
-      this._activePairing = null;
+      this._endActivePairing('expired');
       return { ok: false, status: 401, error: 'Pairing PIN has expired.' };
     }
 
     if (opts.hostId !== active.hostId || !fingerprintsEqual(opts.certFingerprint256, active.certFingerprint256)) {
       return { ok: false, status: 401, error: 'Pairing session is no longer valid for this host certificate.' };
+    }
+
+    // Checked before the PIN and never counted as a PIN attempt: another device on the LAN
+    // can neither use a PIN shown for someone else nor lock that PIN out.
+    const boundRecord = active.boundRequestId === null ? undefined : this._pairRequests.get(active.boundRequestId);
+    if (active.boundRequestId !== null) {
+      const secret = parsePairRequestSecret(opts.requestSecret);
+      const submittedDigest = digestPairRequestSecret(secret ?? '');
+      const secretMatches =
+        boundRecord !== undefined && timingSafeEqual(submittedDigest, boundRecord.secretDigest) && secret !== null;
+      if (!secretMatches) {
+        return { ok: false, status: 401, error: 'This PIN was issued for another device.' };
+      }
     }
 
     const expectedProof = computePairingPinProof(active.pin, opts.hostId, opts.certFingerprint256);
@@ -807,7 +962,7 @@ export class RemoteStore {
     if (!proofMatches) {
       active.failedAttempts += 1;
       if (active.failedAttempts >= MAX_PAIRING_ATTEMPTS) {
-        this._activePairing = null;
+        this._endActivePairing('expired');
         return {
           ok: false,
           status: 429,
@@ -828,15 +983,17 @@ export class RemoteStore {
     }
 
     const effectiveScope: RemoteScope = opts.requestedScope ?? ceilingScope;
+    const id = randomUUID();
 
     // Consume immediately before any `await` so concurrent requests cannot reuse the PIN.
     this._activePairing = null;
+    const boundRequestId = active.boundRequestId;
+    if (boundRequestId !== null) this._committingRequestIds.add(boundRequestId);
 
     const deviceToken = randomBytes(32).toString('base64url');
     const tokenDigest = createHash('sha256').update(deviceToken, 'utf8').digest();
     const tokenHash = tokenDigest.toString('hex');
     const createdAt = this._now();
-    const id = randomUUID();
 
     const record: StoredDeviceRecord = {
       id,
@@ -845,11 +1002,22 @@ export class RemoteStore {
       tokenHash,
       createdAt,
       lastSeenAt: null,
+      peerHostId: parsePeerHostId(opts.deviceHostId) ?? boundRecord?.peerHostId ?? null,
     };
     this._config.devices.push(record);
     this._deviceHashMap.set(id, tokenDigest);
 
-    await this._persistConfig();
+    try {
+      await this._persistConfig();
+    } catch (err) {
+      // The client never gets this token, so the device must not stay listed or usable.
+      const index = this._config.devices.indexOf(record);
+      if (index !== -1) this._config.devices.splice(index, 1);
+      this._deviceHashMap.delete(id);
+      this._settleCommittingRequest(boundRequestId, 'expired');
+      throw err;
+    }
+    this._settleCommittingRequest(boundRequestId, 'paired', { deviceId: id, scope: effectiveScope });
 
     return {
       ok: true,
@@ -859,9 +1027,381 @@ export class RemoteStore {
         scope: record.scope,
         createdAt: record.createdAt,
         lastSeenAt: record.lastSeenAt,
+        peerHostId: record.peerHostId,
         connected: false,
       },
       deviceToken,
+    };
+  }
+
+  private _sessionView(active: ActivePairingInternal): PairingSessionInfo {
+    const bound = active.boundRequestId === null ? undefined : this._pairRequests.get(active.boundRequestId);
+    return {
+      pin: active.pin,
+      scope: active.scope,
+      expiresAt: active.expiresAt,
+      pairingCode: active.pairingCode,
+      shortCode: active.shortCode,
+      requestId: active.boundRequestId,
+      deviceName: bound?.deviceName ?? null,
+    };
+  }
+
+  private _expireActivePairing(): void {
+    if (this._activePairing !== null && this._now() >= this._activePairing.expiresAt) {
+      this._endActivePairing('expired');
+    }
+  }
+
+  /** Clears the active session; the request it was bound to ends with `outcome`. */
+  private _endActivePairing(outcome: PairRequestStatus): void {
+    const active = this._activePairing;
+    if (active === null) return;
+    this._activePairing = null;
+    this._finishBoundRequest(active.boundRequestId, outcome);
+  }
+
+  private _settleCommittingRequest(
+    requestId: string | null,
+    outcome: PairRequestStatus,
+    paired?: { deviceId: string; scope: RemoteScope },
+  ): void {
+    if (requestId === null) return;
+    this._committingRequestIds.delete(requestId);
+    this._finishBoundRequest(requestId, outcome, paired);
+  }
+
+  private _finishBoundRequest(
+    requestId: string | null,
+    outcome: PairRequestStatus,
+    paired?: { deviceId: string; scope: RemoteScope },
+  ): void {
+    if (requestId === null) return;
+    const record = this._pairRequests.get(requestId);
+    if (record === undefined || record.status !== 'approved') return;
+    this._finishPairRequest(record, outcome);
+    if (paired !== undefined) {
+      record.pairedDeviceId = paired.deviceId;
+      record.scope = paired.scope;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Pair Requests (a client asks, this Mac's user approves or denies)
+  // -------------------------------------------------------------------------
+
+  /** Called synchronously after any change to the pair requests or a bound session. */
+  subscribePairRequests(listener: () => void): () => void {
+    this._pairRequestListeners.add(listener);
+    return () => {
+      this._pairRequestListeners.delete(listener);
+    };
+  }
+
+  createPairRequest(opts: CreatePairRequestOptions): CreatePairRequestResult {
+    const secret = parsePairRequestSecret(opts.requestSecret);
+    if (secret === null) {
+      return {
+        ok: false,
+        status: 400,
+        error: `Field "requestSecret" must be ${String(PAIR_REQUEST_SECRET_HEX_CHARS)} hex characters.`,
+      };
+    }
+    const deviceName = normalizeDeviceName(opts.deviceName);
+    if (deviceName === null) {
+      return { ok: false, status: 400, error: 'Device name must be between 1 and 128 characters.' };
+    }
+
+    this._sweepPairRequests();
+    try {
+      const digest = digestPairRequestSecret(secret);
+      const existing = this._findPairRequestByDigest(digest, true);
+      if (existing !== null) {
+        // The client sends again when it lost the answer: the same request, and no second popup.
+        if (isOpenPairRequestStatus(existing.status)) return { ok: true, request: this._pairRequestView(existing) };
+        return { ok: false, status: 409, error: 'This pair request already ended.' };
+      }
+
+      let openCount = 0;
+      let openFromAddress = false;
+      for (const record of this._pairRequests.values()) {
+        if (!isOpenPairRequestStatus(record.status)) continue;
+        openCount += 1;
+        if (record.address === opts.address) openFromAddress = true;
+      }
+      if (openFromAddress) {
+        return { ok: false, status: 429, error: 'This device already has a pair request open on this Mac.' };
+      }
+      if (openCount >= MAX_OPEN_PAIR_REQUESTS) {
+        return { ok: false, status: 429, error: 'Too many pair requests are open on this Mac. Try again later.' };
+      }
+      const now = this._now();
+      const deniedAt = this._deniedAddresses.get(opts.address);
+      if (deniedAt !== undefined && now - deniedAt < PAIR_REQUEST_DENY_COOLDOWN_MS) {
+        return { ok: false, status: 429, error: 'This Mac declined a moment ago. Try again later.' };
+      }
+      let fromAddress = 0;
+      for (const admitted of this._admittedPairRequests) {
+        if (admitted.address === opts.address) fromAddress += 1;
+      }
+      if (fromAddress >= MAX_PAIR_REQUESTS_PER_ADDRESS) {
+        return { ok: false, status: 429, error: 'This device asked too often. Try again in a minute.' };
+      }
+      if (this._admittedPairRequests.length >= MAX_PAIR_REQUESTS_TOTAL) {
+        return { ok: false, status: 429, error: 'Too many pair requests. Try again in a minute.' };
+      }
+      this._admittedPairRequests.push({ address: opts.address, at: now });
+
+      const record: PairRequestRecord = {
+        id: randomUUID(),
+        secretDigest: digest,
+        deviceName,
+        peerHostId: parsePeerHostId(opts.deviceHostId),
+        address: opts.address,
+        createdAt: now,
+        expiresAt: now + this._pairRequestTtlMs,
+        status: 'pending',
+        endedAt: null,
+        clientRead: false,
+      };
+      this._pairRequests.set(record.id, record);
+      this._pairRequestsChanged = true;
+      this._trimPairRequests();
+      return { ok: true, request: this._pairRequestView(record) };
+    } finally {
+      this._flushPairRequestChanges();
+    }
+  }
+
+  /** The request this secret made, unless its final status was already read once. */
+  findPairRequest(requestSecret: unknown): PairRequestClientView | null {
+    const secret = parsePairRequestSecret(requestSecret);
+    this._sweepPairRequests();
+    try {
+      if (secret === null) return null;
+      const record = this._findPairRequestByDigest(digestPairRequestSecret(secret), false);
+      return record === null ? null : this._pairRequestClientView(record);
+    } finally {
+      this._flushPairRequestChanges();
+    }
+  }
+
+  getPairRequestClientView(id: string): PairRequestClientView | null {
+    this._sweepPairRequests();
+    try {
+      const record = this._pairRequests.get(id);
+      return record === undefined || record.clientRead ? null : this._pairRequestClientView(record);
+    } finally {
+      this._flushPairRequestChanges();
+    }
+  }
+
+  /** After the client read a final status once, its secret no longer finds the record. */
+  acknowledgePairRequest(id: string): void {
+    const record = this._pairRequests.get(id);
+    if (record !== undefined && !isOpenPairRequestStatus(record.status)) {
+      record.clientRead = true;
+    }
+  }
+
+  /** Milliseconds until this request changes by time alone (expiry), or null when nothing is due. */
+  msUntilPairRequestDeadline(id: string): number | null {
+    const record = this._pairRequests.get(id);
+    if (record === undefined || !isOpenPairRequestStatus(record.status)) return null;
+    return Math.max(0, record.expiresAt - this._now());
+  }
+
+  /** The client withdrew its request; an approved request's PIN ends with it. */
+  cancelPairRequest(requestSecret: unknown): PairRequestClientView | null {
+    const secret = parsePairRequestSecret(requestSecret);
+    this._sweepPairRequests();
+    try {
+      if (secret === null) return null;
+      const record = this._findPairRequestByDigest(digestPairRequestSecret(secret), false);
+      if (record === null) return null;
+      if (record.status === 'approved') {
+        if (this._activePairing?.boundRequestId === record.id) this._endActivePairing('cancelled');
+      } else if (record.status === 'pending') {
+        this._finishPairRequest(record, 'cancelled');
+      }
+      return this._pairRequestClientView(record);
+    } finally {
+      this._flushPairRequestChanges();
+    }
+  }
+
+  approvePairRequest(id: string, opts: StartPairingOptions): ApprovePairRequestResult {
+    this._sweepPairRequests();
+    try {
+      const record = this._pairRequests.get(id);
+      if (record === undefined) {
+        return { ok: false, status: 404, error: 'Pair request not found.' };
+      }
+      if (record.status !== 'pending') {
+        return { ok: false, status: 409, error: 'This pair request is no longer waiting for an answer.' };
+      }
+      return { ok: true, session: this._startPairing(opts, record) };
+    } finally {
+      this._flushPairRequestChanges();
+    }
+  }
+
+  denyPairRequest(id: string): DenyPairRequestResult {
+    this._sweepPairRequests();
+    try {
+      const record = this._pairRequests.get(id);
+      if (record === undefined) {
+        return { ok: false, status: 404, error: 'Pair request not found.' };
+      }
+      if (record.status === 'pending') {
+        this._finishPairRequest(record, 'denied');
+      } else if (record.status === 'approved' && this._activePairing?.boundRequestId === record.id) {
+        this._endActivePairing('denied');
+      } else {
+        return { ok: false, status: 409, error: 'This pair request already ended.' };
+      }
+      this._deniedAddresses.set(record.address, this._now());
+      return { ok: true };
+    } finally {
+      this._flushPairRequestChanges();
+    }
+  }
+
+  listPairRequests(): IncomingPairRequest[] {
+    this._sweepPairRequests();
+    try {
+      return Array.from(this._pairRequests.values(), (record) => this._pairRequestView(record));
+    } finally {
+      this._flushPairRequestChanges();
+    }
+  }
+
+  sweepPairRequests(): void {
+    this._sweepPairRequests();
+    this._flushPairRequestChanges();
+  }
+
+  /** The next time a request or the bound session changes by time alone (store clock), or null. */
+  nextPairRequestDeadline(): number | null {
+    this._sweepPairRequests();
+    this._flushPairRequestChanges();
+    const deadlines: number[] = [];
+    if (this._activePairing !== null && this._activePairing.boundRequestId !== null) {
+      deadlines.push(this._activePairing.expiresAt);
+    }
+    for (const record of this._pairRequests.values()) {
+      if (record.status === 'pending') deadlines.push(record.expiresAt);
+      if (record.endedAt !== null) deadlines.push(record.endedAt + PAIR_REQUEST_RETENTION_MS);
+    }
+    return deadlines.length === 0 ? null : Math.min(...deadlines);
+  }
+
+  /** Sharing stopped: every request and its bound session go. */
+  clearPairRequests(): void {
+    const active = this._activePairing;
+    if (active !== null && active.boundRequestId !== null) {
+      this._activePairing = null;
+    }
+    if (this._pairRequests.size > 0) {
+      this._pairRequests.clear();
+      this._pairRequestsChanged = true;
+    }
+    this._deniedAddresses.clear();
+    this._flushPairRequestChanges();
+  }
+
+  private _finishPairRequest(record: PairRequestRecord, status: PairRequestStatus): void {
+    record.status = status;
+    record.endedAt = this._now();
+    this._pairRequestsChanged = true;
+  }
+
+  /** Scans every record so the time taken does not depend on which one matches. */
+  private _findPairRequestByDigest(digest: Buffer, includeRead: boolean): PairRequestRecord | null {
+    let matched: PairRequestRecord | null = null;
+    for (const record of this._pairRequests.values()) {
+      if (timingSafeEqual(digest, record.secretDigest) && (includeRead || !record.clientRead)) {
+        matched = record;
+      }
+    }
+    return matched;
+  }
+
+  private _sweepPairRequests(): void {
+    const now = this._now();
+    this._expireActivePairing();
+    const boundId = this._activePairing?.boundRequestId ?? null;
+    for (const [id, record] of this._pairRequests) {
+      if (record.status === 'pending' && now >= record.expiresAt) {
+        this._finishPairRequest(record, 'expired');
+      } else if (record.status === 'approved' && record.id !== boundId && !this._committingRequestIds.has(record.id)) {
+        this._finishPairRequest(record, 'expired');
+      } else if (record.endedAt !== null && now - record.endedAt >= PAIR_REQUEST_RETENTION_MS) {
+        this._pairRequests.delete(id);
+        this._pairRequestsChanged = true;
+      }
+    }
+    for (const [address, deniedAt] of this._deniedAddresses) {
+      if (now - deniedAt >= PAIR_REQUEST_DENY_COOLDOWN_MS) {
+        this._deniedAddresses.delete(address);
+      }
+    }
+    while (this._admittedPairRequests.length > 0 && now - this._admittedPairRequests[0]!.at >= PAIR_REQUEST_WINDOW_MS) {
+      this._admittedPairRequests.shift();
+    }
+  }
+
+  private _trimPairRequests(): void {
+    while (this._pairRequests.size > MAX_RETAINED_PAIR_REQUESTS) {
+      let oldest: PairRequestRecord | null = null;
+      for (const record of this._pairRequests.values()) {
+        if (record.endedAt !== null && (oldest === null || record.endedAt < oldest.endedAt!)) {
+          oldest = record;
+        }
+      }
+      if (oldest === null) return;
+      this._pairRequests.delete(oldest.id);
+      this._pairRequestsChanged = true;
+    }
+  }
+
+  private _flushPairRequestChanges(): void {
+    if (this._notifyingPairRequests) return;
+    this._notifyingPairRequests = true;
+    try {
+      while (this._pairRequestsChanged) {
+        this._pairRequestsChanged = false;
+        for (const listener of Array.from(this._pairRequestListeners)) {
+          try {
+            listener();
+          } catch {
+            // A listener fault must not stop delivery to the others.
+          }
+        }
+      }
+    } finally {
+      this._notifyingPairRequests = false;
+    }
+  }
+
+  private _pairRequestView(record: PairRequestRecord): IncomingPairRequest {
+    return {
+      id: record.id,
+      deviceName: record.deviceName,
+      address: record.address,
+      createdAt: record.createdAt,
+      expiresAt: record.expiresAt,
+      status: record.status,
+      ...(record.scope !== undefined ? { scope: record.scope } : {}),
+      ...(record.pairedDeviceId !== undefined ? { pairedDeviceId: record.pairedDeviceId } : {}),
+    };
+  }
+
+  private _pairRequestClientView(record: PairRequestRecord): PairRequestClientView {
+    return {
+      id: record.id,
+      status: record.status,
+      pinExpiresAt: record.status === 'approved' ? record.expiresAt : null,
     };
   }
 
@@ -900,6 +1440,25 @@ export class RemoteStore {
     };
   }
 
+  /** Changes only the name and the host id label of an authenticated device; true when either changed. */
+  updateDeviceLabels(deviceId: string, labels: DeviceLabelsUpdate): boolean {
+    const device = this._config.devices.find((candidate) => candidate.id === deviceId);
+    if (device === undefined) return false;
+    const name = normalizeDeviceName(labels.name);
+    const peerHostId = parsePeerHostId(labels.peerHostId);
+    let changed = false;
+    if (name !== null && name !== device.name) {
+      device.name = name;
+      changed = true;
+    }
+    if (peerHostId !== null && peerHostId !== device.peerHostId) {
+      device.peerHostId = peerHostId;
+      changed = true;
+    }
+    if (changed) this._scheduleLastSeenPersist();
+    return changed;
+  }
+
   listDevices(connectedIds?: ReadonlySet<string>): PairedClientDevice[] {
     const devices: PairedClientDevice[] = this._config.devices.map((device) => ({
       id: device.id,
@@ -907,6 +1466,7 @@ export class RemoteStore {
       scope: device.scope,
       createdAt: device.createdAt,
       lastSeenAt: device.lastSeenAt,
+      peerHostId: device.peerHostId,
       connected: connectedIds !== undefined ? connectedIds.has(device.id) : false,
     }));
     for (const device of this._pendingRevocations.values()) {
@@ -916,6 +1476,7 @@ export class RemoteStore {
         scope: device.scope,
         createdAt: device.createdAt,
         lastSeenAt: device.lastSeenAt,
+        peerHostId: device.peerHostId,
         connected: false,
       });
     }
@@ -1068,6 +1629,17 @@ export class RemoteStore {
     host.port = nextPort;
     host.host = nextHost;
 
+    await this._persistConfig();
+    return true;
+  }
+
+  /** Takes the Name a saved host reports, with the pairing name rules; true when it changed. */
+  async renameSavedHost(hostId: string, name: string): Promise<boolean> {
+    const host = this._config.savedHosts.find((entry) => entry.hostId === hostId);
+    const nextName = normalizeDeviceName(name);
+    if (host === undefined || nextName === null || nextName === host.name) return false;
+
+    host.name = nextName;
     await this._persistConfig();
     return true;
   }

@@ -1,0 +1,84 @@
+/* Two classes so the width wins over the dialog's own 440 px: the 8-cell verification code needs the room. */
+.dialog.dialog {
+  width: min(calc(100vw - var(--space-8)), 480px);
+}
+
+.stage {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-5);
+}
+
+.askRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.mark {
+  display: grid;
+  width: 44px;
+  height: 44px;
+  flex: none;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+}
+
+.access {
+  display: grid;
+  min-width: 0;
+  justify-items: start;
+  gap: var(--space-1-5);
+}
+
+.accessLabel {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: 500;
+}
+
+.footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.doneRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.endedLine {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+.endedIcon {
+  flex: none;
+  margin-top: calc((1lh - 16px) / 2);
+  color: var(--warning);
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

@@ -25,6 +25,53 @@ export interface PairingSessionInfo {
   expiresAt: number;
   pairingCode: string;
   shortCode: string;
+  /** The approved pair request this PIN is bound to; null for a PIN this Mac made on its own. */
+  requestId: string | null;
+  deviceName: string | null;
+}
+
+export type PairRequestStatus = 'pending' | 'approved' | 'denied' | 'expired' | 'cancelled' | 'paired';
+
+/** Host side: a request waiting for this Mac's user. */
+export interface IncomingPairRequest {
+  /** Host-side id, safe to show to the UI. Never the client's request secret. */
+  id: string;
+  deviceName: string;
+  /** Source address as the host saw it. */
+  address: string;
+  createdAt: number;
+  /** When a pending request expires; once approved, when its PIN expires. */
+  expiresAt: number;
+  status: PairRequestStatus;
+  /** Set once approved. */
+  scope?: RemoteScope;
+  /** Set once paired. */
+  pairedDeviceId?: string;
+}
+
+export type OutgoingPairStatus =
+  | 'requesting'
+  | 'waiting'
+  | 'approved'
+  | 'denied'
+  | 'expired'
+  | 'cancelled'
+  | 'error'
+  | 'paired';
+
+/** Client side: this Mac's one outgoing request. */
+export interface OutgoingPairRequest {
+  /** Named by the caller of `request-pair`; cancel and clear act only on this id. */
+  id: string;
+  hostId: string | null;
+  hostName: string;
+  /** host:port, IPv6 in brackets. */
+  address: string;
+  status: OutgoingPairStatus;
+  pinExpiresAt: number | null;
+  error: string | null;
+  /** Set when paired. */
+  savedHostId: string | null;
 }
 
 export interface PairedClientDevice {
@@ -33,6 +80,8 @@ export interface PairedClientDevice {
   scope: RemoteScope;
   createdAt: number;
   lastSeenAt: number | null;
+  /** The host id the device says it has, to match it with a Nearby Mac. Never proof of who it is. */
+  peerHostId: string | null;
   connected: boolean;
 }
 
@@ -79,6 +128,7 @@ export interface RemoteHostState {
   pqGroup: string;
   identityAlgorithm: 'ML-DSA-65';
   activePairing: PairingSessionInfo | null;
+  pairRequests: IncomingPairRequest[];
   devices: PairedClientDevice[];
   activeConnections: number;
   error: string | null;
@@ -103,6 +153,7 @@ export interface RemoteState {
   discovered: DiscoveredPeer[];
   savedHosts: SavedRemoteHost[];
   discovering: boolean;
+  outgoingPair: OutgoingPairRequest | null;
 }
 
 export interface UpdateHostConfigRequest {
@@ -123,6 +174,14 @@ export interface PairHostRequest {
   pairingCode?: string;
   scope?: RemoteScope;
   expectedShortCode?: string;
+}
+
+/** Ask a Mac to pair: a nearby Mac by `hostId`, or an address. */
+export interface RequestPairRequest {
+  id: string;
+  hostId?: string;
+  host?: string;
+  port?: number;
 }
 
 export interface AddManualServerRequest {
@@ -155,9 +214,14 @@ export type RemoteActionRequest =
   | { action: 'update-host'; payload: UpdateHostConfigRequest }
   | { action: 'start-pairing'; payload: StartPairingRequest }
   | { action: 'cancel-pairing' }
+  | { action: 'approve-pair-request'; id: string; scope: RemoteScope }
+  | { action: 'deny-pair-request'; id: string }
   | { action: 'revoke-device'; deviceId: string }
   | { action: 'discover' }
   | { action: 'pair-host'; payload: PairHostRequest }
+  | { action: 'request-pair'; payload: RequestPairRequest }
+  | { action: 'cancel-pair-request'; id: string }
+  | { action: 'clear-pair-request'; id: string }
   | { action: 'add-manual-host'; payload: AddManualServerRequest }
   | { action: 'forget-host'; hostId: string }
   | { action: 'connect'; payload: ConnectRemoteRequest }
@@ -174,6 +238,24 @@ const REMOTE_CONNECTION_STATUSES: readonly RemoteConnectionStatus[] = [
   'reconnecting',
   'error',
 ];
+const PAIR_REQUEST_STATUSES: readonly PairRequestStatus[] = [
+  'pending',
+  'approved',
+  'denied',
+  'expired',
+  'cancelled',
+  'paired',
+];
+const OUTGOING_PAIR_STATUSES: readonly OutgoingPairStatus[] = [
+  'requesting',
+  'waiting',
+  'approved',
+  'denied',
+  'expired',
+  'cancelled',
+  'error',
+  'paired',
+];
 
 export function isHostSharingMode(value: unknown): value is HostSharingMode {
   return typeof value === 'string' && HOST_SHARING_MODES.includes(value as HostSharingMode);
@@ -189,6 +271,14 @@ export function isActiveConnectionMode(value: unknown): value is ActiveConnectio
 
 export function isRemoteConnectionStatus(value: unknown): value is RemoteConnectionStatus {
   return typeof value === 'string' && REMOTE_CONNECTION_STATUSES.includes(value as RemoteConnectionStatus);
+}
+
+export function isPairRequestStatus(value: unknown): value is PairRequestStatus {
+  return typeof value === 'string' && PAIR_REQUEST_STATUSES.includes(value as PairRequestStatus);
+}
+
+export function isOutgoingPairStatus(value: unknown): value is OutgoingPairStatus {
+  return typeof value === 'string' && OUTGOING_PAIR_STATUSES.includes(value as OutgoingPairStatus);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -226,7 +316,37 @@ function isPairingSessionInfo(value: unknown): value is PairingSessionInfo {
     isRemoteScope(value.scope) &&
     isFiniteNumber(value.expiresAt) &&
     typeof value.pairingCode === 'string' &&
-    typeof value.shortCode === 'string'
+    typeof value.shortCode === 'string' &&
+    isStringOrNull(value.requestId) &&
+    isStringOrNull(value.deviceName)
+  );
+}
+
+function isIncomingPairRequest(value: unknown): value is IncomingPairRequest {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.id === 'string' &&
+    typeof value.deviceName === 'string' &&
+    typeof value.address === 'string' &&
+    isFiniteNumber(value.createdAt) &&
+    isFiniteNumber(value.expiresAt) &&
+    isPairRequestStatus(value.status) &&
+    (value.scope === undefined || isRemoteScope(value.scope)) &&
+    isOptionalString(value.pairedDeviceId)
+  );
+}
+
+function isOutgoingPairRequest(value: unknown): value is OutgoingPairRequest {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.id === 'string' &&
+    isStringOrNull(value.hostId) &&
+    typeof value.hostName === 'string' &&
+    typeof value.address === 'string' &&
+    isOutgoingPairStatus(value.status) &&
+    isFiniteNumberOrNull(value.pinExpiresAt) &&
+    isStringOrNull(value.error) &&
+    isStringOrNull(value.savedHostId)
   );
 }
 
@@ -238,6 +358,7 @@ function isPairedClientDevice(value: unknown): value is PairedClientDevice {
     isRemoteScope(value.scope) &&
     isFiniteNumber(value.createdAt) &&
     isFiniteNumberOrNull(value.lastSeenAt) &&
+    isStringOrNull(value.peerHostId) &&
     typeof value.connected === 'boolean'
   );
 }
@@ -300,6 +421,8 @@ function isRemoteHostState(value: unknown): value is RemoteHostState {
     typeof value.pqGroup === 'string' &&
     value.identityAlgorithm === 'ML-DSA-65' &&
     (value.activePairing === null || isPairingSessionInfo(value.activePairing)) &&
+    Array.isArray(value.pairRequests) &&
+    value.pairRequests.every(isIncomingPairRequest) &&
     Array.isArray(value.devices) &&
     value.devices.every(isPairedClientDevice) &&
     typeof value.activeConnections === 'number' &&
@@ -334,6 +457,7 @@ export function isRemoteState(value: unknown): value is RemoteState {
     value.discovered.every(isDiscoveredPeer) &&
     Array.isArray(value.savedHosts) &&
     value.savedHosts.every(isSavedRemoteHost) &&
-    typeof value.discovering === 'boolean'
+    typeof value.discovering === 'boolean' &&
+    (value.outgoingPair === null || isOutgoingPairRequest(value.outgoingPair))
   );
 }

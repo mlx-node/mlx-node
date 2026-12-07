@@ -47,6 +47,7 @@ import { GmailConnectDialog } from './gmail-connect-dialog';
 import { type Hotkey, focusPageSearch, useHotkeys } from './hotkeys';
 import { LinkBar } from './link-bar';
 import { type LiveLocation, readLiveLocation } from './live-location';
+import { PairRequestDialog } from './pair-request-dialog';
 import { NAV_ROUTES } from './routes';
 import { ScrollRootContext, useScrollMemory } from './scroll-root';
 import { Sidebar } from './sidebar';
@@ -433,6 +434,7 @@ export function AppShell(): ReactElement {
       <WhatsNew paletteOpen={paletteOpen} />
       <GmailConnectDialog />
       <RemoteFolderDialog />
+      <PairRequestDialog />
       <LinkBar />
     </ScrollRootContext.Provider>
   );

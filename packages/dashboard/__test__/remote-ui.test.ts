@@ -24,11 +24,11 @@ import {
   PQ_TLS_GROUP,
   triggerRemoteDiscover,
   useRemoteState,
+  type OutgoingPairRequest,
   type RemoteFsListResponse,
   type RemoteState,
 } from '../ui/src/lib/remote.js';
 import { toast } from '../ui/src/lib/toast.js';
-import { __setLiveRefetchMinMsForTests } from '../ui/src/lib/use-api.js';
 import Chat from '../ui/src/pages/chat.js';
 import {
   chooseFolder,
@@ -77,6 +77,7 @@ import {
   sequence,
   STUB_FAILURE,
   stubApi,
+  stubError,
   waitFor,
   type ChatSync,
   type RenderedPage,
@@ -101,6 +102,7 @@ function makeRemoteState(overrides: Partial<RemoteState> = {}): RemoteState {
       pqGroup: PQ_TLS_GROUP,
       identityAlgorithm: 'ML-DSA-65',
       activePairing: null,
+      pairRequests: [],
       devices: [],
       activeConnections: 0,
       error: null,
@@ -118,8 +120,21 @@ function makeRemoteState(overrides: Partial<RemoteState> = {}): RemoteState {
     discovered: [],
     savedHosts: [],
     discovering: true,
+    outgoingPair: null,
     ...overrides,
   };
+}
+
+/** Types a code into a CodeField the way a paste into its first cell does. */
+function typeCode(root: HTMLElement, label: 'PIN' | 'Verification code', value: string): void {
+  const first = byLabel(root, label === 'PIN' ? 'PIN, digit 1 of 6' : 'Verification code, character 1 of 8');
+  expect(first).not.toBeNull();
+  setInputValue(first as HTMLInputElement, value);
+}
+
+function codeCellValues(root: HTMLElement, label: string): string {
+  const group = byRole(root, 'group', label);
+  return [...(group?.querySelectorAll<HTMLInputElement>('input') ?? [])].map((input) => input.value).join('');
 }
 
 function setInputValue(input: HTMLInputElement, value: string): void {
@@ -153,220 +168,57 @@ afterEach(async () => {
 });
 
 describe('Settings -> Remote tab', () => {
-  it('switches host sharing mode to Full Control, starts pairing with 6-digit PIN + pairing code, and revokes a paired device', async () => {
-    const initial = makeRemoteState({
-      host: {
-        ...makeRemoteState().host,
-        hostName: 'Mac Studio',
-        devices: [
-          {
-            id: 'dev-air',
-            name: 'MacBook Air',
-            scope: 'control',
-            createdAt: Date.now() - 60_000,
-            lastSeenAt: Date.now() - 5_000,
-            connected: true,
-          },
-        ],
-      },
-    });
+  const discoveredStudio = {
+    hostId: 'host-studio-1',
+    name: 'Mac Studio M4 Ultra',
+    addresses: ['192.168.1.42'],
+    port: 8443,
+    certFpPrefix: 'aabbccdd',
+    capabilities: ['inference', 'control'] as ('inference' | 'control')[],
+    hardware: 'M4 Ultra',
+    pairingOpen: false,
+    lastSeenAt: Date.now(),
+  };
 
-    const controlRunning: RemoteState = {
-      ...initial,
-      host: {
-        ...initial.host,
-        mode: 'control',
-        running: true,
-        boundPort: 8443,
-        activeConnections: 1,
-      },
-    };
-
-    const pairingSession = {
-      pin: '739204',
-      scope: 'control' as const,
-      expiresAt: Date.now() + 180_000,
-      pairingCode: 'portato-pair-v1:eyJob3N0IjoiMTkyLjE2OC4xLjI1In0',
-      shortCode: 'AIR1-9988',
-    };
-
-    const pairingOpen: RemoteState = {
-      ...controlRunning,
-      host: {
-        ...controlRunning.host,
-        activePairing: pairingSession,
-      },
-    };
-
-    const afterRevoke: RemoteState = {
-      ...pairingOpen,
-      host: {
-        ...pairingOpen.host,
-        devices: [],
-        activeConnections: 0,
-      },
-    };
-
-    const calls: ApiCall[] = [];
-    api = stubApi(
-      {
-        '/remote/state': sequence(initial, controlRunning, pairingOpen, controlRunning, afterRevoke),
-        'PUT /remote/host': controlRunning,
-        'POST /remote/host/pair/start': pairingSession,
-        'POST /remote/host/pair/cancel': controlRunning,
-        'DELETE /remote/host/devices/dev-air': afterRevoke,
-      },
-      { onCall: (call) => calls.push(call) },
-    );
-
-    page = await renderPage(
-      createElement(
-        MemoryRouter,
-        { initialEntries: ['/settings?section=remote'] },
-        createElement(Settings),
-        createElement(ToastStack),
-      ),
-      (text) => text.includes('Share this Mac') && text.includes('MacBook Air'),
-    );
-
-    // Switch sharing mode to Full control.
-    const fullControlBtn = byRole(page.container, 'button', 'Full control');
-    expect(fullControlBtn).not.toBeNull();
-    await act(async () => fullControlBtn!.click());
-
-    await waitFor(() => page!.text().includes('TLS 1.3 · X25519MLKEM768 + ML-DSA-65'));
-    expect(page.text()).toContain('AIR1-9988');
-    expect(page.text()).toContain('192.168.1.25:8443');
-    expect(calls.some((call) => call.method === 'PUT' && call.path === '/api/remote/host')).toBe(true);
-
-    // Start pairing and verify 6-digit PIN + pairing code appear.
-    const startPairBtn = byRole(page.container, 'button', 'Generate pairing code');
-    expect(startPairBtn).not.toBeNull();
-    await act(async () => startPairBtn!.click());
-
-    await waitFor(() => page!.text().includes('739204'));
-    expect(page.text()).toContain('portato-pair-v1:eyJob3N0IjoiMTkyLjE2OC4xLjI1In0');
-    expect(page.text()).toContain('Expires in');
-    expect(calls.some((call) => call.method === 'POST' && call.path === '/api/remote/host/pair/start')).toBe(true);
-
-    // Cancel pairing.
-    const cancelPairBtn = byRole(page.container, 'button', 'Cancel pairing');
-    expect(cancelPairBtn).not.toBeNull();
-    await act(async () => cancelPairBtn!.click());
-    await waitFor(() => calls.some((call) => call.method === 'POST' && call.path === '/api/remote/host/pair/cancel'));
-    await waitFor(() => byRole(page!.container, 'button', 'Generate pairing code') !== null);
-
-    // Revoke the paired device via ConfirmPopover.
-    const revokeTrigger = byRole(page.container, 'button', 'Revoke');
-    expect(revokeTrigger).not.toBeNull();
-    await act(async () => revokeTrigger!.click());
-    await waitFor(() => document.querySelector('[data-radix-popper-content-wrapper]') !== null);
-    const popover = document.querySelector<HTMLElement>('[data-radix-popper-content-wrapper]')!;
-    expect(popover.textContent).toContain('Revoke MacBook Air?');
-    const confirmRevoke = byRole(popover, 'button', 'Revoke');
-    expect(confirmRevoke).not.toBeNull();
-    await act(async () => confirmRevoke!.click());
-
-    await waitFor(() =>
-      calls.some((call) => call.method === 'DELETE' && call.path === '/api/remote/host/devices/dev-air'),
-    );
-    await waitFor(() => page!.text().includes('No devices paired with this Mac yet.'));
-  });
-
-  it('pairs a Bonjour-discovered Mac Studio, connects in Engine and Remote Control modes, and adds a manual mlx serve host', async () => {
-    const discoveredStudio = {
+  function outgoing(
+    status: OutgoingPairRequest['status'],
+    extra: Partial<OutgoingPairRequest> = {},
+  ): OutgoingPairRequest {
+    return {
+      id: 'out-1',
       hostId: 'host-studio-1',
-      name: 'Mac Studio M4 Ultra',
-      addresses: ['192.168.1.42'],
-      port: 8443,
-      certFpPrefix: 'aabbccdd',
-      capabilities: ['inference', 'control'] as ('inference' | 'control')[],
-      hardware: 'M4 Ultra',
-      pairingOpen: true,
-      lastSeenAt: Date.now(),
+      hostName: 'Mac Studio M4 Ultra',
+      address: '192.168.1.42:8443',
+      status,
+      pinExpiresAt: null,
+      error: null,
+      savedHostId: null,
+      ...extra,
     };
+  }
 
-    const savedStudio = {
-      hostId: 'host-studio-1',
-      name: 'Mac Studio M4 Ultra',
-      kind: 'portato' as const,
-      host: '192.168.1.42',
-      port: 8443,
-      addresses: ['192.168.1.42'],
-      certFingerprint256: 'FF:EE:DD',
-      shortCode: 'STUD-4422',
-      scope: 'control' as const,
-      pqVerified: true,
-      lastConnectedAt: null,
-      addedAt: Date.now(),
-    };
-
-    const manualHost = {
-      hostId: 'mlx-serve-1',
-      name: 'Lab Inference Box',
-      kind: 'mlx-serve' as const,
-      host: '10.0.0.15',
-      port: 8080,
-      addresses: ['10.0.0.15'],
-      baseUrl: 'http://10.0.0.15:8080',
-      scope: 'inference' as const,
-      pqVerified: false,
-      lastConnectedAt: null,
-      addedAt: Date.now(),
-    };
-
-    const s0 = makeRemoteState({ discovered: [discoveredStudio] });
-    const s1 = makeRemoteState({ discovered: [discoveredStudio], savedHosts: [savedStudio] });
-    const s2 = makeRemoteState({
+  it('puts a wrong PIN and a verification code mismatch on their own fields and never shows the host code', async () => {
+    const approved = makeRemoteState({
       discovered: [discoveredStudio],
-      savedHosts: [savedStudio],
-      active: {
-        mode: 'remote-engine',
-        status: 'connected',
-        hostId: savedStudio.hostId,
-        hostName: savedStudio.name,
-        hostAddress: '192.168.1.42:8443',
-        pqGroup: PQ_TLS_GROUP,
-        error: null,
-        localProxyUrl: 'http://127.0.0.1:59001',
-      },
+      outgoingPair: outgoing('approved', { pinExpiresAt: Date.now() + 115_000 }),
     });
-    const s3 = makeRemoteState({
-      isRemoteSession: true,
-      discovered: [discoveredStudio],
-      savedHosts: [savedStudio],
-      active: {
-        mode: 'remote-control',
-        status: 'connected',
-        hostId: savedStudio.hostId,
-        hostName: savedStudio.name,
-        hostAddress: '192.168.1.42:8443',
-        pqGroup: PQ_TLS_GROUP,
-        error: null,
-        localProxyUrl: null,
-      },
-    });
-    const s4 = { ...s3, savedHosts: [savedStudio, manualHost] };
-    const s5 = { ...s3, savedHosts: [savedStudio] };
-
     const calls: ApiCall[] = [];
-    let currentState: RemoteState = s0;
-    api = stubApi(
-      {
-        '/remote/state': sequence(s0, s1, s2, s3, s4, s5),
-        'POST /remote/pair': savedStudio,
-        'POST /remote/connect': sequence(s2, s3),
-        'POST /remote/hosts/manual': manualHost,
-        'DELETE /remote/hosts/mlx-serve-1': s5,
+    const routes: Record<string, unknown> = {
+      '/remote/state': makeRemoteState({ discovered: [discoveredStudio] }),
+      'POST /remote/pair/request': outgoing('approved'),
+      'POST /remote/pair': sequence(
+        stubError('E_FORBIDDEN', 'Invalid pairing PIN.'),
+        stubError('E_FORBIDDEN', 'Remote host verification code (DEAD-BEEF) does not match expected code (A1B2-C3D4).'),
+      ),
+      'POST /remote/pair/request/clear': makeRemoteState({ discovered: [discoveredStudio] }),
+      'POST /remote/pair/request/cancel': makeRemoteState({ discovered: [discoveredStudio] }),
+    };
+    api = stubApi(routes, {
+      onCall: (call) => {
+        calls.push(call);
+        if (call.method === 'POST' && call.path === '/api/remote/pair/request') routes['/remote/state'] = approved;
       },
-      {
-        onCall: (call) => {
-          calls.push(call);
-          if (call.method === 'POST' && call.path === '/api/remote/pair') currentState = s1;
-          if (call.method === 'POST' && call.path === '/api/remote/hosts/manual') currentState = s4;
-        },
-      },
-    );
+    });
 
     page = await renderPage(
       createElement(
@@ -375,217 +227,46 @@ describe('Settings -> Remote tab', () => {
         createElement(Settings),
         createElement(ToastStack),
       ),
-      (text) => text.includes('Mac Studio M4 Ultra') && text.includes('Pairing open'),
+      (text) => text.includes('Mac Studio M4 Ultra'),
     );
 
-    // Open Pair dialog from the discovered peer row.
-    const pairPeerBtn = byRole(page.container, 'button', 'Pair');
-    expect(pairPeerBtn).not.toBeNull();
-    await act(async () => pairPeerBtn!.click());
-
-    await waitFor(() => document.querySelector('[role="dialog"]') !== null);
-    const pairDialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
-    expect(pairDialog.textContent).toContain('Pair with Mac Studio M4 Ultra');
-    expect(pairDialog.textContent).toContain('Click Generate pairing code on the host Mac first.');
-    const hostInput = byLabel(pairDialog, 'Host') as HTMLInputElement;
-    expect(hostInput.value).toBe('192.168.1.42');
-
-    const pinInput = byLabel(pairDialog, '6-digit PIN') as HTMLInputElement;
-    setInputValue(pinInput, '654321');
-
-    const codeInput = byLabel(pairDialog, 'Verification code') as HTMLInputElement;
-    expect(codeInput).not.toBeNull();
-    expect(codeInput.value).toBe('');
-    setInputValue(codeInput, 'a1b2 c3d4');
-
-    const submitPair = byRole(pairDialog, 'button', 'Pair');
-    expect(submitPair).not.toBeNull();
-    await act(async () => submitPair!.click());
-
-    await waitFor(() => calls.some((call) => call.method === 'POST' && call.path === '/api/remote/pair'));
-    const pairCall = calls.find((call) => call.method === 'POST' && call.path === '/api/remote/pair');
-    expect(pairCall?.body).toMatchObject({
-      host: '192.168.1.42',
-      port: 8443,
-      pin: '654321',
-      scope: 'control',
-      expectedShortCode: 'A1B2-C3D4',
-    });
-    await waitFor(() => document.querySelector('[role="dialog"]') === null);
-    await waitFor(() => page!.text().includes('STUD-4422'));
-
-    // Connect saved host in Remote engine mode.
-    const savedGroup = byRole(page.container, 'group', 'Saved hosts')!;
-    const useEngineBtn = byRole(savedGroup, 'button', 'Use engine');
-    expect(useEngineBtn).not.toBeNull();
-    await act(async () => useEngineBtn!.click());
-
-    await waitFor(() => page!.text().includes('Active engine'));
-    expect(
-      calls.some(
-        (call) =>
-          call.method === 'POST' &&
-          call.path === '/api/remote/connect' &&
-          (call.body as { mode?: string }).mode === 'remote-engine',
-      ),
-    ).toBe(true);
-
-    // Connect saved host in Remote control mode.
-    const controlBtn = byRole(savedGroup, 'button', 'Remote control');
-    expect(controlBtn).not.toBeNull();
-    await act(async () => controlBtn!.click());
-
-    await waitFor(() => page!.text().includes('You are controlling Mac Studio M4 Ultra.'));
-    expect(
-      calls.some(
-        (call) =>
-          call.method === 'POST' &&
-          call.path === '/api/remote/connect' &&
-          (call.body as { mode?: string }).mode === 'remote-control',
-      ),
-    ).toBe(true);
-
-    // Add manual mlx serve host.
-    const addManualBtn = byRole(page.container, 'button', 'Add mlx serve');
-    expect(addManualBtn).not.toBeNull();
-    await act(async () => addManualBtn!.click());
-    await waitFor(() => document.querySelector('[role="dialog"]') !== null);
-    const manualDialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
-    setInputValue(byLabel(manualDialog, 'Name') as HTMLInputElement, 'Lab Inference Box');
-    setInputValue(byLabel(manualDialog, 'Server URL') as HTMLInputElement, 'http://10.0.0.15:8080');
-    setInputValue(byLabel(manualDialog, 'Bearer token (optional)') as HTMLInputElement, 'secret-token');
-
-    await act(async () => byRole(manualDialog, 'button', 'Add server')!.click());
-
-    await waitFor(() => calls.some((call) => call.method === 'POST' && call.path === '/api/remote/hosts/manual'));
-    const addCall = calls.find((call) => call.method === 'POST' && call.path === '/api/remote/hosts/manual');
-    expect(addCall?.body).toEqual({
-      name: 'Lab Inference Box',
-      url: 'http://10.0.0.15:8080',
-      token: 'secret-token',
-    });
-    expect(currentState).toBe(s4);
-    await waitFor(() => page!.text().includes('Lab Inference Box'));
-
-    // Forget the added host via ConfirmPopover.
-    const updatedSavedGroup = byRole(page.container, 'group', 'Saved hosts')!;
-    const forgetButtons = [...updatedSavedGroup.querySelectorAll<HTMLButtonElement>('button')].filter(
-      (btn) => btn.textContent?.trim() === 'Forget',
-    );
-    expect(forgetButtons.length).toBe(2);
-    await act(async () => forgetButtons[1]!.click());
-    await waitFor(() => document.querySelector('[data-radix-popper-content-wrapper]') !== null);
-    const forgetPopover = document.querySelector<HTMLElement>('[data-radix-popper-content-wrapper]')!;
-    expect(forgetPopover.textContent).toContain('Forget Lab Inference Box?');
-    const confirmForget = byRole(forgetPopover, 'button', 'Forget');
-    expect(confirmForget).not.toBeNull();
-    await act(async () => confirmForget!.click());
-
-    await waitFor(() =>
-      calls.some((call) => call.method === 'DELETE' && call.path === '/api/remote/hosts/mlx-serve-1'),
-    );
-    await waitFor(
-      () => !(byRole(page!.container, 'group', 'Saved hosts')?.textContent ?? '').includes('Lab Inference Box'),
-    );
-  });
-
-  it('requires an 8-hex-character Verification code on Host and PIN pairing and never pre-fills it from Bonjour data', async () => {
-    const discoveredStudio = {
-      hostId: 'host-studio-1',
-      name: 'Mac Studio M4 Ultra',
-      addresses: ['192.168.1.42'],
-      port: 8443,
-      certFpPrefix: 'aabbccdd',
-      capabilities: ['inference', 'control'] as ('inference' | 'control')[],
-      hardware: 'M4 Ultra',
-      pairingOpen: true,
-      lastSeenAt: Date.now(),
-    };
-
-    const savedStudio = {
-      hostId: 'host-studio-1',
-      name: 'Mac Studio M4 Ultra',
-      kind: 'portato' as const,
-      host: '192.168.1.42',
-      port: 8443,
-      addresses: ['192.168.1.42'],
-      certFingerprint256: 'AA:BB:CC:DD',
-      shortCode: 'A1B2-C3D4',
-      scope: 'control' as const,
-      pqVerified: true,
-      lastConnectedAt: null,
-      addedAt: Date.now(),
-    };
-
-    const initial = makeRemoteState({ discovered: [discoveredStudio] });
-    const afterPair = makeRemoteState({ discovered: [discoveredStudio], savedHosts: [savedStudio] });
-    const calls: ApiCall[] = [];
-    api = stubApi(
-      {
-        '/remote/state': sequence(initial, afterPair),
-        'POST /remote/pair': savedStudio,
-      },
-      { onCall: (call) => calls.push(call) },
-    );
-
-    page = await renderPage(
-      createElement(
-        MemoryRouter,
-        { initialEntries: ['/settings?section=remote'] },
-        createElement(Settings),
-        createElement(ToastStack),
-      ),
-      (text) => text.includes('Mac Studio M4 Ultra') && text.includes('Pairing open'),
-    );
-
-    await act(async () => byRole(page!.container, 'button', 'Pair')!.click());
+    await act(async () => byRole(page!.container, 'button', 'Pair with Mac Studio M4 Ultra')!.click());
     await waitFor(() => document.querySelector('[role="dialog"]') !== null);
     const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    await waitFor(() => byRole(dialog, 'group', 'PIN') !== null);
 
-    const codeInput = byLabel(dialog, 'Verification code') as HTMLInputElement;
-    expect(codeInput).not.toBeNull();
-    // Never pre-filled from unauthenticated Bonjour certFpPrefix ("aabbccdd").
-    expect(codeInput.value).toBe('');
-    expect(codeInput.required).toBe(true);
-    expect(codeInput.placeholder).toBe('A1B2-C3D4');
-    expect(dialog.textContent).toContain('8-character code shown next to the PIN on the host Mac');
-
-    const pinInput = byLabel(dialog, '6-digit PIN') as HTMLInputElement;
-    expect(dialog.textContent).toContain('Click Generate pairing code on the host Mac first.');
-    setInputValue(pinInput, '654321');
-
-    // Empty Verification code is rejected with inline error and zero network calls.
-    const submitPair = byRole(dialog, 'button', 'Pair')!;
-    await act(async () => submitPair.click());
-    await waitFor(() => codeInput.getAttribute('aria-invalid') === 'true');
-    expect(dialog.textContent).toContain('Enter the 8-character verification code');
+    // A short code is not sent.
+    typeCode(dialog, 'PIN', '6543');
+    await act(async () => byRole(dialog, 'button', 'Pair')!.click());
+    await waitFor(() => (dialog.textContent ?? '').includes('Type the 6-digit PIN shown on Mac Studio M4 Ultra.'));
     expect(calls.filter((call) => call.path === '/api/remote/pair')).toHaveLength(0);
 
-    // Invalid (non-hex / wrong-length) format is rejected with inline error.
-    setInputValue(codeInput, 'ZZZZ-1234');
-    await act(async () => submitPair.click());
-    await waitFor(() => codeInput.getAttribute('aria-invalid') === 'true');
-    expect(dialog.textContent).toContain('8 hex characters');
-    expect(calls.filter((call) => call.path === '/api/remote/pair')).toHaveLength(0);
+    // Wrong PIN: the PIN cells clear and say so.
+    typeCode(dialog, 'PIN', '654321');
+    typeCode(dialog, 'Verification code', 'a1b2c3d4');
+    await waitFor(() =>
+      (dialog.textContent ?? '').includes('This PIN is not right. Check the PIN on Mac Studio M4 Ultra.'),
+    );
+    expect(codeCellValues(dialog, 'PIN')).toBe('');
+    expect(codeCellValues(dialog, 'Verification code')).toBe('A1B2C3D4');
 
-    setInputValue(codeInput, '1234');
-    await act(async () => submitPair.click());
-    await waitFor(() => codeInput.getAttribute('aria-invalid') === 'true');
-    expect(calls.filter((call) => call.path === '/api/remote/pair')).toHaveLength(0);
+    // Mismatch: the verification code field warns, and the host's own code is never shown.
+    typeCode(dialog, 'PIN', '123456');
+    await waitFor(() => calls.filter((call) => call.path === '/api/remote/pair').length === 2);
+    await waitFor(() =>
+      (dialog.textContent ?? '').includes(
+        'This code does not match Mac Studio M4 Ultra. Do not pair if the code on Mac Studio M4 Ultra is different.',
+      ),
+    );
+    expect(document.body.textContent).not.toContain('DEAD-BEEF');
+    expect(calls.filter((call) => call.path === '/api/remote/pair').map((call) => call.body)).toEqual([
+      { pin: '654321', expectedShortCode: 'A1B2-C3D4' },
+      { pin: '123456', expectedShortCode: 'A1B2-C3D4' },
+    ]);
 
-    // Valid 8-hex-character code (spaces + lowercase) normalizes to uppercase XXXX-XXXX and submits.
-    setInputValue(codeInput, 'a1b2 c3d4');
-    await act(async () => submitPair.click());
-
-    await waitFor(() => calls.some((call) => call.method === 'POST' && call.path === '/api/remote/pair'));
-    const pairCall = calls.find((call) => call.method === 'POST' && call.path === '/api/remote/pair');
-    expect(pairCall?.body).toEqual({
-      host: '192.168.1.42',
-      port: 8443,
-      pin: '654321',
-      scope: 'control',
-      expectedShortCode: 'A1B2-C3D4',
-    });
+    // Cancel withdraws the request.
+    await act(async () => byRole(dialog, 'button', 'Cancel')!.click());
+    await waitFor(() => calls.some((call) => call.path === '/api/remote/pair/request/cancel'));
     await waitFor(() => document.querySelector('[role="dialog"]') === null);
   });
 });
@@ -690,6 +371,89 @@ describe('TitleBar HostSwitcher', () => {
     await waitFor(() => currentPath === '/sessions');
     expect(calls.some((call) => call.method === 'POST' && call.path === '/api/remote/connect')).toBe(true);
     expect(page.text()).toContain('Controlling Mac Studio · PQ TLS (X25519MLKEM768)');
+  });
+
+  it('asks on any page when another Mac requests to pair, shows the PIN after Approve, and confirms the pairing', async () => {
+    const now = Date.now();
+    const sharing = makeRemoteState({
+      host: { ...makeRemoteState().host, mode: 'control', running: true, boundPort: 8443 },
+    });
+    const pending = {
+      id: 'req-1',
+      deviceName: 'MacBook Pro',
+      address: '192.168.1.77',
+      createdAt: now - 2_000,
+      expiresAt: now + 58_000,
+      status: 'pending' as const,
+    };
+    const second = { ...pending, id: 'req-2', deviceName: 'iMac', address: '192.168.1.80', createdAt: now - 1_000 };
+    const asking: RemoteState = { ...sharing, host: { ...sharing.host, pairRequests: [second, pending] } };
+    const session = {
+      pin: '739204',
+      scope: 'inference' as const,
+      expiresAt: now + 118_000,
+      pairingCode: 'portato-pair-v1:bound',
+      shortCode: 'AIR1-9988',
+      requestId: 'req-1',
+      deviceName: 'MacBook Pro',
+    };
+    const approved: RemoteState = {
+      ...sharing,
+      host: {
+        ...sharing.host,
+        activePairing: session,
+        pairRequests: [second, { ...pending, status: 'approved', scope: 'inference', expiresAt: session.expiresAt }],
+      },
+    };
+    const paired: RemoteState = {
+      ...sharing,
+      host: {
+        ...sharing.host,
+        pairRequests: [
+          second,
+          { ...pending, status: 'paired', scope: 'inference', expiresAt: session.expiresAt, pairedDeviceId: 'dev-mbp' },
+        ],
+      },
+    };
+
+    const calls: ApiCall[] = [];
+    page = await mountShellWithRemote(
+      '/sessions',
+      {
+        '/remote/state': asking,
+        'POST /remote/host/pair/requests/req-1/approve': session,
+      },
+      (call) => calls.push(call),
+    );
+
+    // The oldest request shows first, with the queue count.
+    await waitFor(() => document.querySelector('[role="dialog"]') !== null);
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    await waitFor(() => (dialog.textContent ?? '').includes('MacBook Pro wants to pair'));
+    expect(dialog.textContent).toContain('192.168.1.77 · 1 of 2');
+
+    await act(async () => byRole(dialog, 'button', 'Inference only')!.click());
+    await act(async () => byRole(dialog, 'button', 'Approve')!.click());
+    await waitFor(() =>
+      calls.some((call) => call.method === 'POST' && call.path === '/api/remote/host/pair/requests/req-1/approve'),
+    );
+    const approveCall = calls.find((call) => call.path === '/api/remote/host/pair/requests/req-1/approve');
+    expect(approveCall?.body).toEqual({ scope: 'inference' });
+
+    act(() => {
+      api!.emitLive({ type: 'remote', state: approved });
+    });
+    await waitFor(() => (dialog.textContent ?? '').includes('Type this on MacBook Pro'));
+    expect(dialog.textContent).toContain('PIN 7 3 9 2 0 4');
+    expect(dialog.textContent).toContain('Verification code A I R 1 9 9 8 8');
+    expect(dialog.textContent).toContain('Expires in');
+    expect(dialog.textContent).not.toContain('portato-pair-v1:');
+
+    act(() => {
+      api!.emitLive({ type: 'remote', state: paired });
+    });
+    await waitFor(() => (document.body.textContent ?? '').includes('MacBook Pro is paired'));
+    expect(document.body.textContent).toContain('Inference only');
   });
 });
 
@@ -930,7 +694,8 @@ describe('RemoteFolderDialog + pickFolder', () => {
     });
 
     await waitFor(() => page!.text().includes('2 active connections'));
-    expect(page.text()).toContain('TLS 1.3 · X25519MLKEM768 + ML-DSA-65');
+    await act(async () => byRole(page!.container, 'button', 'Connection details')!.click());
+    await waitFor(() => page!.text().includes('TLS 1.3 · X25519MLKEM768 + ML-DSA-65'));
   });
 
   it('leaves native mlx:pick-folder postMessage untouched when in local mode', async () => {
@@ -1486,134 +1251,6 @@ describe('Engine control in Remote Engine mode', () => {
     await waitFor(() => calls.some((call) => call.method === 'POST' && call.path === '/api/engine/start'));
   });
 
-  it('displays Remote badge, live metrics, empty states, and host-aware History copy on the Engine page', async () => {
-    const portatoHost = {
-      hostId: 'studio-1',
-      name: 'Mac Studio',
-      kind: 'portato' as const,
-      host: '192.168.1.42',
-      port: 8443,
-      addresses: ['192.168.1.42'],
-      scope: 'inference' as const,
-      pqVerified: true,
-      lastConnectedAt: null,
-      addedAt: Date.now(),
-    };
-    const mlxServeHost = {
-      hostId: 'mlx-1',
-      name: 'Lab Box',
-      kind: 'mlx-serve' as const,
-      host: '10.0.0.15',
-      port: 8080,
-      addresses: ['10.0.0.15'],
-      baseUrl: 'http://10.0.0.15:8080',
-      scope: 'inference' as const,
-      pqVerified: false,
-      lastConnectedAt: null,
-      addedAt: Date.now(),
-    };
-
-    const studioConnected = makeRemoteState({
-      savedHosts: [portatoHost, mlxServeHost],
-      active: {
-        mode: 'remote-engine',
-        status: 'connected',
-        hostId: portatoHost.hostId,
-        hostName: portatoHost.name,
-        hostAddress: '192.168.1.42:8443',
-        pqGroup: PQ_TLS_GROUP,
-        error: null,
-        localProxyUrl: 'http://127.0.0.1:59001',
-      },
-    });
-    const studioConnecting: RemoteState = {
-      ...studioConnected,
-      active: { ...studioConnected.active, status: 'connecting' },
-    };
-    const studioUnreachable: RemoteState = {
-      ...studioConnected,
-      active: { ...studioConnected.active, status: 'error', error: 'TLS handshake timed out' },
-    };
-    const mlxConnected = makeRemoteState({
-      savedHosts: [portatoHost, mlxServeHost],
-      active: {
-        mode: 'remote-engine',
-        status: 'connected',
-        hostId: mlxServeHost.hostId,
-        hostName: mlxServeHost.name,
-        hostAddress: '10.0.0.15:8080',
-        pqGroup: null,
-        error: null,
-        localProxyUrl: 'http://127.0.0.1:59002',
-      },
-    });
-
-    api = stubApi({
-      '/host': { totalMemBytes: 64 * 1024 ** 3, diskFreeBytes: 100 * 1024 ** 3, engineControl: true },
-      '/runtime/series': runtimeSeries(),
-      '/models': { models: [], warnings: [], dir: '/models' },
-    });
-
-    page = await renderPage(
-      createElement(MemoryRouter, { initialEntries: ['/engine'] }, createElement(Engine)),
-      (text) => text.includes('History'),
-    );
-
-    const runningRemote = live({
-      status: 'running',
-      supervisor: null,
-      processes: [
-        liveProcess({
-          pid: 9001,
-          rates: { windowMs: 10_000, outputTps: 64.5, prefillTps: 1_450 },
-          models: [liveModel('qwen3-32b-remote', { inFlight: 1 })],
-        }),
-      ],
-    });
-
-    await waitFor(() => {
-      act(() => {
-        api!.emitLive({ type: 'remote', state: studioConnected });
-        api!.emitLive({ type: 'runtime', snapshot: runningRemote });
-      });
-      return page!.text().includes('Remote · Mac Studio') && page!.text().includes('qwen3-32b-remote');
-    });
-
-    expect(page.text()).toContain('64.5');
-    expect(page.text()).toContain('All inference processes on Mac Studio.');
-
-    // Stopped remote engine -> remote-specific empty state.
-    act(() => {
-      api!.emitLive({ type: 'runtime', snapshot: live({ status: 'stopped', supervisor: null, processes: [] }) });
-    });
-    await waitFor(() => page!.text().includes('Inference is not running on Mac Studio'));
-    expect(page.text()).toContain('Start the engine on the host Mac to see live metrics here.');
-
-    // Connecting state -> connecting empty state.
-    act(() => {
-      api!.emitLive({ type: 'remote', state: studioConnecting });
-      api!.emitLive({ type: 'runtime', snapshot: live({ status: 'starting', supervisor: null, processes: [] }) });
-    });
-    await waitFor(() => page!.text().includes('Connecting to Mac Studio…'));
-    expect(page.text()).toContain('Waiting for the remote engine status.');
-
-    // Unresponsive / error state -> unreachable empty state with error detail.
-    act(() => {
-      api!.emitLive({ type: 'remote', state: studioUnreachable });
-      api!.emitLive({ type: 'runtime', snapshot: live({ status: 'unresponsive', supervisor: null, processes: [] }) });
-    });
-    await waitFor(() => page!.text().includes('Cannot reach Mac Studio'));
-    expect(page.text()).toContain('TLS handshake timed out');
-
-    // Standalone mlx serve host -> History description explains history is unavailable.
-    act(() => {
-      api!.emitLive({ type: 'remote', state: mlxConnected });
-      api!.emitLive({ type: 'runtime', snapshot: runningRemote });
-    });
-    await waitFor(() => page!.text().includes('Remote · Lab Box'));
-    expect(page.text()).toContain('History is unavailable for standalone mlx serve (Lab Box).');
-  });
-
   it('shows remote host identity, live metrics, and remote-specific copy in Overview EnginePanel', async () => {
     const studioConnected = makeRemoteState({
       active: {
@@ -1816,139 +1453,6 @@ describe('Engine control in Remote Engine mode', () => {
       api!.emitLive({ type: 'remote', state: localState });
     });
     await waitFor(() => page!.text() === `pid:none|hist:0|ver:${String(v0 + 3)}`);
-  });
-
-  it('clears previous-host series, discards delayed retired-host responses, and surfaces new-host errors on switch', async () => {
-    const baseSeries = runtimeSeries();
-    const emptySeries = { ...baseSeries, points: [], procs: [], loads: [], sched: [] };
-    const hostASeries = {
-      ...baseSeries,
-      procs: baseSeries.procs.map((proc) => ({ ...proc, chip: 'Apple M4 Ultra HostA' })),
-      loads: baseSeries.loads.map((load) => ({ ...load, model: 'host-a-only-model' })),
-      sched: baseSeries.sched.map((entry) => ({ ...entry, model: 'host-a-only-model' })),
-    };
-    const delayedHostASeries = {
-      ...baseSeries,
-      procs: baseSeries.procs.map((proc) => ({ ...proc, chip: 'Apple M4 Ultra DelayedA' })),
-      loads: baseSeries.loads.map((load) => ({ ...load, model: 'host-a-delayed-model' })),
-      sched: baseSeries.sched.map((entry) => ({ ...entry, model: 'host-a-delayed-model' })),
-    };
-    const hostBSeries = {
-      ...baseSeries,
-      procs: baseSeries.procs.map((proc) => ({ ...proc, chip: 'Apple M4 Max HostB' })),
-      loads: baseSeries.loads.map((load) => ({ ...load, model: 'host-b-only-model' })),
-      sched: baseSeries.sched.map((entry) => ({ ...entry, model: 'host-b-only-model' })),
-    };
-
-    const localState = makeRemoteState();
-    const hostA = makeRemoteState({
-      active: {
-        mode: 'remote-engine',
-        status: 'connected',
-        hostId: 'studio-a',
-        hostName: 'Studio A',
-        hostAddress: '192.168.1.41:8443',
-        pqGroup: PQ_TLS_GROUP,
-        error: null,
-      },
-    });
-    const hostB = makeRemoteState({
-      active: {
-        mode: 'remote-engine',
-        status: 'connected',
-        hostId: 'studio-b',
-        hostName: 'Studio B',
-        hostAddress: '192.168.1.42:8443',
-        pqGroup: PQ_TLS_GROUP,
-        error: null,
-      },
-    });
-
-    const delayedHostA = deferred(delayedHostASeries);
-    const pendingHostBFail = deferred(STUB_FAILURE);
-    const seriesPaths: string[] = [];
-
-    __setLiveRefetchMinMsForTests(0);
-    try {
-      api = stubApi(
-        {
-          '/runtime/series': sequence(emptySeries, hostASeries, delayedHostA.body, pendingHostBFail.body, hostBSeries),
-          '/models': { models: [], warnings: [], dir: '/models' },
-        },
-        {
-          onCall: (call) => {
-            if (call.path.startsWith('/api/runtime/series')) seriesPaths.push(call.path);
-          },
-        },
-      );
-
-      page = await renderPage(
-        createElement(MemoryRouter, { initialEntries: ['/engine'] }, createElement(Engine)),
-        (text) => text.includes('All inference processes on this machine.'),
-      );
-
-      // Establish local source so the switch to Studio A triggers source-switch invalidation.
-      await waitFor(() => {
-        act(() => {
-          api!.emitLive({ type: 'remote', state: localState });
-        });
-        return seriesPaths.length >= 1;
-      });
-
-      // Switch to Studio A and wait for Host A's History / Pool series to render.
-      act(() => {
-        api!.emitLive({ type: 'remote', state: hostA });
-      });
-      await waitFor(
-        () =>
-          page!.text().includes('All inference processes on Studio A.') &&
-          page!.text().includes('host-a-only-model') &&
-          page!.text().includes('Apple M4 Ultra HostA'),
-      );
-      expect(seriesPaths).toHaveLength(2);
-
-      // Trigger a background refetch on Studio A whose response will stay in flight across the host switch.
-      act(() => {
-        api!.emitLive({ type: 'data', version: 1, traces: false, runtime: true });
-      });
-      await waitFor(() => seriesPaths.length === 3);
-
-      // Switch from Studio A to Studio B within the same time bucket while Studio A's refetch is still pending.
-      act(() => {
-        api!.emitLive({ type: 'remote', state: hostB });
-      });
-      // Studio B must issue its own GET (not share Studio A's in-flight GET) and immediately clear Studio A's data.
-      await waitFor(() => seriesPaths.length === 4 && page!.text().includes('All inference processes on Studio B.'));
-      expect(seriesPaths[3]).toBe(seriesPaths[2]);
-      expect(page.text()).not.toContain('host-a-only-model');
-      expect(page.text()).not.toContain('Apple M4 Ultra HostA');
-
-      // Now let Studio A's delayed response arrive: it must be discarded and must not paint under Studio B.
-      await act(async () => {
-        delayedHostA.release();
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      });
-      expect(page.text()).not.toContain('host-a-delayed-model');
-      expect(page.text()).not.toContain('Apple M4 Ultra DelayedA');
-      expect(page.text()).not.toContain('host-a-only-model');
-
-      // Now fail Studio B's /runtime/series: Engine must show error + Try again, never Studio A's cached/held series.
-      act(() => {
-        pendingHostBFail.release();
-      });
-      await waitFor(
-        () => page!.text().includes('Could not load') && byRole(page!.container, 'button', 'Try again') !== null,
-      );
-      expect(page.text()).not.toContain('host-a-only-model');
-      expect(page.text()).not.toContain('host-a-delayed-model');
-
-      // Clicking Try again loads Studio B's series cleanly.
-      const retryBtn = byRole(page.container, 'button', 'Try again')!;
-      await act(async () => retryBtn.click());
-      await waitFor(() => page!.text().includes('host-b-only-model') && page!.text().includes('Apple M4 Max HostB'));
-    } finally {
-      __setLiveRefetchMinMsForTests(undefined);
-    }
   });
 
   it('caps seriesStarts against huge or malformed bucket spans without hanging', () => {

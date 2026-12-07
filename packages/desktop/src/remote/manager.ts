@@ -8,7 +8,7 @@
  * to `@mlx-node/dashboard`.
  */
 
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { access } from 'node:fs/promises';
 import { isIPv4, isIPv6 } from 'node:net';
 import { join } from 'node:path';
@@ -22,11 +22,16 @@ import type {
   ConnectRemoteRequest,
   DiscoveredPeer,
   HostSharingMode,
+  IncomingPairRequest,
+  OutgoingPairRequest,
+  OutgoingPairStatus,
   PairHostRequest,
+  PairRequestStatus,
   RemoteActionRequest,
   RemoteConnectionStatus,
   RemoteScope,
   RemoteState,
+  RequestPairRequest,
   RpcPort,
   RpcPortEvents,
   SavedRemoteHost,
@@ -47,12 +52,21 @@ import {
   type RemoteEngineTarget,
 } from './engine-proxy.js';
 import {
+  cancelRemotePairRequest,
   createRemoteGateway,
+  MAX_PAIR_REQUEST_WAIT_S,
   pairWithRemoteHost,
+  pingRemoteHost,
+  pollRemotePairRequest,
   RemoteGatewayHttpError,
+  requestRemotePairing,
+  type DeviceLabels,
   type InferenceTarget,
   type PairCompletionResult,
   type RemoteGateway,
+  type RemotePairRequestAccepted,
+  type RemotePairRequestStatusResponse,
+  type RemotePingResponse,
 } from './gateway.js';
 import {
   listLocalLanAddresses,
@@ -88,6 +102,16 @@ const MAX_PAIR_CANDIDATES = 8;
 const MAX_HOST_NAME_LENGTH = 128;
 const HOST_TELEMETRY_TIMEOUT_MS = 5_000;
 const MAX_ENGINE_SERIES_BUCKETS = 2000;
+/** The host answers a long-poll at the wait cap; this covers TLS setup on top. */
+const PAIR_REQUEST_POLL_SLACK_MS = 10_000;
+/** A Wi-Fi blip should not end a request the host user may still approve. */
+const MAX_PAIR_REQUEST_POLL_FAILURES = 3;
+const PAIR_REQUEST_POLL_RETRY_MS = 1_000;
+/** A paired outgoing request stays this long so the dialog can show its done stage. */
+const OUTGOING_PAIR_CLEAR_MS = 60_000;
+/** One system notice covers every request that arrives within this long; the in-app popup lists them all. */
+const PAIR_NOTICE_INTERVAL_MS = 10_000;
+const MAX_OUTGOING_PAIR_ID_LENGTH = 256;
 
 const STATUS_BY_CODE: Readonly<Record<ApiErrorCode, number>> = {
   E_BAD_REQUEST: 400,
@@ -123,6 +147,8 @@ export interface RemoteManagerOptions {
   onRemoteEngineModeChange?: (active: boolean) => Promise<void> | void;
   onHostSharingChange?: (running: boolean) => void;
   onStateChange?: (state: RemoteState) => void;
+  /** Called for a new pending pair request from another device, at most once per 10 s. */
+  onPairRequest?: (request: IncomingPairRequest) => void;
 
   // Optional host metadata & test seams
   mdnsSocketFactory?: () => Promise<MdnsSocket>;
@@ -138,6 +164,7 @@ export interface RemoteManagerOptions {
   pairTimeoutMs?: number;
   maxPairBudgetMs?: number;
   pairingTtlMs?: number;
+  pairRequestTtlMs?: number;
   mdnsGoodbyeDelayMs?: number;
   mdnsQueryIntervalMs?: number;
   mdnsSweepIntervalMs?: number;
@@ -193,6 +220,20 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+function isOutgoingPairOpen(status: OutgoingPairStatus): boolean {
+  return status === 'requesting' || status === 'waiting' || status === 'approved';
+}
+
+function isOutgoingPairPolling(status: OutgoingPairStatus): boolean {
+  return status === 'waiting' || status === 'approved';
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms).unref();
+  });
+}
+
 function formatHostAddress(host: string, port: number): string {
   const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
   return bare.includes(':') ? `[${bare}]:${String(port)}` : `${bare}:${String(port)}`;
@@ -246,8 +287,26 @@ function isSecurityOrProtocolPairingError(err: unknown): boolean {
   );
 }
 
-function mapPairingError(err: unknown): ApiResponse {
-  const msg = errorMessage(err);
+function isOutgoingPairId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_OUTGOING_PAIR_ID_LENGTH;
+}
+
+/** The host is not verified by the typed code yet, so its own error text is never shown or kept. */
+function pairRequestFailureText(err: unknown, hostName: string): string {
+  if (!(err instanceof RemoteGatewayHttpError)) return errorMessage(err);
+  switch (err.statusCode) {
+    case 403:
+      return `${hostName} is not sharing right now.`;
+    case 404:
+      return `${hostName} no longer has this request.`;
+    case 429:
+      return `${hostName} cannot take a pair request right now. Try again in a minute.`;
+    default:
+      return `Pairing with ${hostName} failed (HTTP ${String(err.statusCode)}).`;
+  }
+}
+
+function mapPairingError(err: unknown, msg = errorMessage(err)): ApiResponse {
   if (err instanceof RemoteGatewayHttpError) {
     if (err.statusCode === 400) return failResponse('E_BAD_REQUEST', msg);
     if (err.statusCode === 401 || err.statusCode === 403) return failResponse('E_FORBIDDEN', msg);
@@ -493,6 +552,44 @@ function parsePairHostPayload(body: unknown): { ok: true; payload: PairHostReque
   return { ok: true, payload };
 }
 
+function parseApprovePairRequestPayload(
+  body: unknown,
+): { ok: true; scope: RemoteScope } | { ok: false; message: string } {
+  if (!isRecord(body)) {
+    return { ok: false, message: 'Request body must be a JSON object.' };
+  }
+  if (!isValidScope(body.scope)) {
+    return { ok: false, message: 'Field "scope" must be "inference" or "control".' };
+  }
+  return { ok: true, scope: body.scope };
+}
+
+function parseRequestPairPayload(
+  body: unknown,
+): { ok: true; payload: RequestPairRequest } | { ok: false; message: string } {
+  if (!isRecord(body)) {
+    return { ok: false, message: 'Request body must be a JSON object.' };
+  }
+  if (!isOutgoingPairId(body.id)) return { ok: false, message: 'Field "id" must be a non-empty string.' };
+  const payload: RequestPairRequest = { id: body.id };
+  if (body.hostId !== undefined) {
+    if (typeof body.hostId !== 'string') return { ok: false, message: 'Field "hostId" must be a string.' };
+    payload.hostId = body.hostId;
+  }
+  if (body.host !== undefined) {
+    if (typeof body.host !== 'string') return { ok: false, message: 'Field "host" must be a string.' };
+    payload.host = body.host;
+  }
+  if (body.port !== undefined) {
+    if (!isValidPort(body.port, false)) return { ok: false, message: 'Field "port" must be a valid TCP port.' };
+    payload.port = body.port;
+  }
+  if (payload.hostId === undefined && payload.host === undefined) {
+    return { ok: false, message: 'Either "hostId" or "host" is required.' };
+  }
+  return { ok: true, payload };
+}
+
 function parseAddManualPayload(
   body: unknown,
 ): { ok: true; payload: AddManualServerRequest } | { ok: false; message: string } {
@@ -539,14 +636,19 @@ function parseConnectPayload(
  * Translate a local `/api/remote/*` {@link ApiCall} into a typed
  * {@link RemoteActionRequest} and invoke `handleAction`.
  *
- * Covers the exact 10 local remote routes:
+ * Covers the exact 15 local remote routes:
  * - `GET    /api/remote/state`
  * - `PUT    /api/remote/host`
  * - `POST   /api/remote/host/pair/start`
  * - `POST   /api/remote/host/pair/cancel`
+ * - `POST   /api/remote/host/pair/requests/:id/approve`
+ * - `POST   /api/remote/host/pair/requests/:id/deny`
  * - `DELETE /api/remote/host/devices/:id`
  * - `POST   /api/remote/discover`
  * - `POST   /api/remote/pair`
+ * - `POST   /api/remote/pair/request`
+ * - `POST   /api/remote/pair/request/cancel`
+ * - `POST   /api/remote/pair/request/clear`
  * - `POST   /api/remote/hosts/manual`
  * - `DELETE /api/remote/hosts/:id`
  * - `POST   /api/remote/connect`
@@ -602,6 +704,26 @@ export async function dispatchLocalRemoteCall(
     return await handleAction({ action: 'cancel-pairing' });
   }
 
+  // POST /api/remote/host/pair/requests/:id/approve and /deny
+  if (
+    segs.length === 7 &&
+    segs[2] === 'host' &&
+    segs[3] === 'pair' &&
+    segs[4] === 'requests' &&
+    (segs[6] === 'approve' || segs[6] === 'deny')
+  ) {
+    if (method !== 'POST') return failResponse('E_METHOD_NOT_ALLOWED', `Method ${method} not allowed for ${pathname}`);
+    const decoded = decodePathParam(segs[5]!);
+    if (!decoded.ok) return decoded.response;
+    if (segs[6] === 'deny') {
+      return await handleAction({ action: 'deny-pair-request', id: decoded.value });
+    }
+    if (call.bodyError !== undefined) return failResponse('E_BAD_REQUEST', call.bodyError);
+    const parsed = parseApprovePairRequestPayload(call.body);
+    if (!parsed.ok) return failResponse('E_BAD_REQUEST', parsed.message);
+    return await handleAction({ action: 'approve-pair-request', id: decoded.value, scope: parsed.scope });
+  }
+
   // DELETE /api/remote/host/devices/:id
   if (segs.length === 5 && segs[2] === 'host' && segs[3] === 'devices') {
     if (method !== 'DELETE')
@@ -624,6 +746,29 @@ export async function dispatchLocalRemoteCall(
     const parsed = parsePairHostPayload(call.body);
     if (!parsed.ok) return failResponse('E_BAD_REQUEST', parsed.message);
     return await handleAction({ action: 'pair-host', payload: parsed.payload });
+  }
+
+  // POST /api/remote/pair/request
+  if (segs.length === 4 && segs[2] === 'pair' && segs[3] === 'request') {
+    if (method !== 'POST') return failResponse('E_METHOD_NOT_ALLOWED', `Method ${method} not allowed for ${pathname}`);
+    if (call.bodyError !== undefined) return failResponse('E_BAD_REQUEST', call.bodyError);
+    const parsed = parseRequestPairPayload(call.body);
+    if (!parsed.ok) return failResponse('E_BAD_REQUEST', parsed.message);
+    return await handleAction({ action: 'request-pair', payload: parsed.payload });
+  }
+
+  // POST /api/remote/pair/request/cancel and /clear
+  if (
+    segs.length === 5 &&
+    segs[2] === 'pair' &&
+    segs[3] === 'request' &&
+    (segs[4] === 'cancel' || segs[4] === 'clear')
+  ) {
+    if (method !== 'POST') return failResponse('E_METHOD_NOT_ALLOWED', `Method ${method} not allowed for ${pathname}`);
+    if (call.bodyError !== undefined) return failResponse('E_BAD_REQUEST', call.bodyError);
+    const id = isRecord(call.body) ? call.body.id : undefined;
+    if (!isOutgoingPairId(id)) return failResponse('E_BAD_REQUEST', 'Field "id" must be a non-empty string.');
+    return await handleAction({ action: segs[4] === 'cancel' ? 'cancel-pair-request' : 'clear-pair-request', id });
   }
 
   // POST /api/remote/hosts/manual
@@ -660,6 +805,20 @@ export async function dispatchLocalRemoteCall(
 // RemoteManager Implementation
 // ---------------------------------------------------------------------------
 
+interface OutgoingPairEntry {
+  view: OutgoingPairRequest;
+  port: number;
+  /** The address the host accepted the request on; null until then. */
+  host: string | null;
+  /** Pinned from the verified `/remote/info` of that address. */
+  certFingerprint256: string | null;
+  /** Never leaves this closure except in request bodies and the request header. */
+  secret: string;
+  posted: boolean;
+  poll: AbortController | null;
+  clearTimer: ReturnType<typeof setTimeout> | null;
+}
+
 export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   const bindHost = opts.bindHost ?? '::';
   const localDeviceName = (opts.deviceName?.trim() || defaultHostName()).slice(0, MAX_HOST_NAME_LENGTH);
@@ -692,9 +851,15 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   let hostError: string | null = null;
   let liveModeCeiling: HostSharingMode | null = null;
   let pairingTimer: ReturnType<typeof setTimeout> | null = null;
+  let pairRequestTimer: ReturnType<typeof setTimeout> | null = null;
+  let unsubscribePairRequests: (() => void) | null = null;
+  const announcedPairRequestIds = new Set<string>();
+  let lastPairNoticeAt = Number.NEGATIVE_INFINITY;
+  let outgoingPair: OutgoingPairEntry | null = null;
 
   let discovering = false;
   let discoveredPeers: DiscoveredMdnsPeer[] = [];
+  const hostNamePings = new Set<string>();
 
   let activeMode: ActiveConnectionMode = 'local';
   let activeStatus: RemoteConnectionStatus = 'disconnected';
@@ -901,6 +1066,11 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     return HOST_MODE_RANK[liveModeCeiling] < HOST_MODE_RANK[persisted] ? liveModeCeiling : persisted;
   };
 
+  const getDeviceLabels = (): DeviceLabels => ({
+    name: store?.getHostConfig().hostName ?? localDeviceName,
+    hostId: identity?.hostId ?? null,
+  });
+
   const enqueueHostOp = <T>(fn: () => Promise<T>): Promise<T> => {
     const next = hostOpChain.then(fn, fn);
     hostOpChain = next.then(
@@ -968,6 +1138,56 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     pairingTimer.unref();
   };
 
+  /** Bonjour's "ready to pair": a PIN any device may use. A PIN bound to one request is not. */
+  const isPairingOpen = (): boolean => {
+    const active = store?.getActivePairing() ?? null;
+    return active !== null && active.requestId === null;
+  };
+
+  const armPairRequestTimer = (): void => {
+    if (disposed || store === null) return;
+    const deadline = store.nextPairRequestDeadline();
+    if (pairRequestTimer !== null) {
+      clearTimeout(pairRequestTimer);
+      pairRequestTimer = null;
+    }
+    if (deadline === null) return;
+    pairRequestTimer = setTimeout(
+      () => {
+        pairRequestTimer = null;
+        if (disposed || store === null) return;
+        store.sweepPairRequests();
+        armPairRequestTimer();
+      },
+      Math.max(1, deadline - Date.now()),
+    );
+    pairRequestTimer.unref();
+  };
+
+  const handlePairRequestsChange = (): void => {
+    if (disposed || store === null) return;
+    armPairRequestTimer();
+    const listed = new Set<string>();
+    for (const request of store.listPairRequests()) {
+      listed.add(request.id);
+      if (request.status === 'pending' && !announcedPairRequestIds.has(request.id)) {
+        announcedPairRequestIds.add(request.id);
+        const now = Date.now();
+        if (now - lastPairNoticeAt < PAIR_NOTICE_INTERVAL_MS) continue;
+        lastPairNoticeAt = now;
+        try {
+          opts.onPairRequest?.(request);
+        } catch {
+          // A notification fault must not break pairing.
+        }
+      }
+    }
+    for (const id of announcedPairRequestIds) {
+      if (!listed.has(id)) announcedPairRequestIds.delete(id);
+    }
+    emitState();
+  };
+
   const notifyHostSharingChange = (running: boolean): void => {
     if (hostSharingReported === running) return;
     hostSharingReported = running;
@@ -997,6 +1217,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
           pqGroup: PQ_TLS_GROUP,
           identityAlgorithm: 'ML-DSA-65',
           activePairing: null,
+          pairRequests: [],
           devices: [],
           activeConnections: 0,
           error: hostError,
@@ -1014,6 +1235,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         discovered: [],
         savedHosts: [],
         discovering: false,
+        outgoingPair: null,
       };
     }
 
@@ -1048,6 +1270,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         pqGroup: PQ_TLS_GROUP,
         identityAlgorithm: 'ML-DSA-65',
         activePairing: store.getActivePairing(),
+        pairRequests: store.listPairRequests(),
         devices: store.listDevices(connectedDeviceIds),
         activeConnections: gateway?.getActiveConnectionCount() ?? 0,
         error: hostError,
@@ -1065,6 +1288,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       discovered,
       savedHosts: store.listSavedHosts(),
       discovering,
+      outgoingPair: outgoingPair === null ? null : { ...outgoingPair.view },
     };
   };
 
@@ -1095,6 +1319,13 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
             return result;
           };
         }
+        if (prop === 'updateDeviceLabels') {
+          return (...args: Parameters<RemoteStore['updateDeviceLabels']>): boolean => {
+            const changed = target.updateDeviceLabels(...args);
+            if (changed && !disposed) emitState();
+            return changed;
+          };
+        }
         const value: unknown = Reflect.get(target, prop, target);
         return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
       },
@@ -1119,7 +1350,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     }
 
     const capabilities = capabilitiesForMode(hostConfig.mode);
-    const pairingOpen = store.getActivePairing() !== null;
+    const pairingOpen = isPairingOpen();
     if (mdnsAdvertiser !== null) {
       mdnsAdvertiser.update({
         instanceName: hostConfig.hostName,
@@ -1159,6 +1390,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   const stopHostServices = async (): Promise<void> => {
     clearPairingTimer();
     store?.cancelPairing();
+    store?.clearPairRequests();
     await stopMdnsAdvertiser();
     const gw = gateway;
     gateway = null;
@@ -1288,6 +1520,43 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     activeLocalProxyUrl = null;
   };
 
+  const followHostName = async (hostId: string, reply: RemotePingResponse): Promise<void> => {
+    if (disposed || store === null || reply.hostId !== hostId) return;
+    const before = store.getSavedHost(hostId)?.name;
+    await store.renameSavedHost(hostId, reply.name).catch(() => false);
+    const name = store.getSavedHost(hostId)?.name;
+    if (disposed || name === undefined || name === before) return;
+    if (activeHostId === hostId) activeHostName = name;
+    emitState();
+  };
+
+  const pingSavedHost = (hostId: string): Promise<void> | null => {
+    if (store === null) return null;
+    const saved = store.getSavedHost(hostId);
+    const token = store.getHostToken(hostId);
+    if (saved?.kind !== 'portato' || saved.certFingerprint256 === undefined || token === null) return null;
+    return pingRemoteHost({
+      host: saved.host,
+      port: saved.port,
+      certFingerprint256: saved.certFingerprint256,
+      deviceToken: token,
+      labels: getDeviceLabels(),
+      timeoutMs: pairTimeoutMs,
+    }).then((reply) => followHostName(hostId, reply));
+  };
+
+  const refreshSavedHostName = (hostId: string): void => {
+    if (hostNamePings.has(hostId)) return;
+    const ping = pingSavedHost(hostId);
+    if (ping === null) return;
+    hostNamePings.add(hostId);
+    void ping
+      .catch(() => {})
+      .finally(() => {
+        hostNamePings.delete(hostId);
+      });
+  };
+
   const startRemoteEngineForHost = async (
     savedHost: SavedRemoteHost,
     token: string | null,
@@ -1343,6 +1612,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         ...(opts.publishEndpoint !== undefined ? { publishEndpoint: opts.publishEndpoint } : {}),
         ...(opts.healthIntervalMs !== undefined ? { healthIntervalMs: opts.healthIntervalMs } : {}),
         ...(opts.probeTimeoutMs !== undefined ? { probeTimeoutMs: opts.probeTimeoutMs } : {}),
+        getDeviceLabels,
         onStatus: (update) => {
           if (engineProxy !== proxy || disposed) return;
           activeStatus = update.status;
@@ -1516,6 +1786,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     } finally {
       emitState();
     }
+    refreshSavedHostName(savedHost.hostId);
     return { ok: true };
   };
 
@@ -1534,6 +1805,9 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       } catch {
         continue;
       }
+
+      // Bonjour is unauthenticated: a different name only prompts the pinned ping, whose reply renames.
+      if (peer.name !== saved.name) refreshSavedHostName(peer.hostId);
 
       // `store.updateHostAddresses` mutates the in-memory savedHost before awaiting
       // disk persistence; sync active transport immediately so state never diverges.
@@ -1573,6 +1847,11 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   // -------------------------------------------------------------------------
   // Action Handlers
   // -------------------------------------------------------------------------
+
+  const announceNameToActiveHost = (): void => {
+    if (activeMode === 'local' || activeStatus !== 'connected' || activeHostId === null) return;
+    void pingSavedHost(activeHostId)?.catch(() => {});
+  };
 
   const handleUpdateHost = async (payload: UpdateHostConfigRequest): Promise<ApiResponse> => {
     if (store === null || identity === null) {
@@ -1635,6 +1914,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         }
         return failResponse('E_INTERNAL', errorMessage(err));
       }
+      if (store.getHostConfig().hostName !== prevConfig.hostName) announceNameToActiveHost();
 
       if (payload.mode !== undefined) {
         liveModeCeiling = null;
@@ -1707,6 +1987,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       }
       return failResponse('E_UNAVAILABLE', 'Remote manager has been disposed.');
     }
+    if (nextConfig.hostName !== prevConfig.hostName) announceNameToActiveHost();
 
     if (payload.mode !== undefined) {
       liveModeCeiling = null;
@@ -1772,10 +2053,65 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       shortCode: identity.shortCode,
     });
 
-    mdnsAdvertiser?.update({ pairingOpen: true });
+    mdnsAdvertiser?.update({ pairingOpen: isPairingOpen() });
     armPairingTimer(session.expiresAt);
     emitState();
     return okResponse(session);
+  };
+
+  const handleApprovePairRequest = (id: string, scope: RemoteScope): ApiResponse => {
+    if (store === null || identity === null) {
+      return failResponse('E_UNAVAILABLE', 'Remote manager is not initialized.');
+    }
+    const trimmed = typeof id === 'string' ? id.trim() : '';
+    if (trimmed.length === 0) {
+      return failResponse('E_BAD_REQUEST', 'Pair request ID is required.');
+    }
+    if (!isValidScope(scope)) {
+      return failResponse('E_BAD_REQUEST', 'Pairing scope must be "inference" or "control".');
+    }
+    const mode = getEffectiveHostMode();
+    const boundPort = gateway?.getBoundPort() ?? null;
+    if (!hostRunning || mode === 'off' || boundPort === null) {
+      return failResponse('E_CONFLICT', 'Host sharing must be running before approving a pair request.');
+    }
+
+    const result = store.approvePairRequest(trimmed, {
+      scope: mode === 'control' ? scope : 'inference',
+      hostId: identity.hostId,
+      hostName: store.getHostConfig().hostName,
+      addresses: getLocalAddressesList(),
+      port: boundPort,
+      certFingerprint256: identity.certFingerprint256,
+      shortCode: identity.shortCode,
+    });
+    if (!result.ok) {
+      return failResponse(result.status === 404 ? 'E_NOT_FOUND' : 'E_CONFLICT', result.error);
+    }
+
+    mdnsAdvertiser?.update({ pairingOpen: isPairingOpen() });
+    armPairingTimer(result.session.expiresAt);
+    emitState();
+    return okResponse(result.session);
+  };
+
+  const handleDenyPairRequest = (id: string): ApiResponse => {
+    if (store === null) {
+      return failResponse('E_UNAVAILABLE', 'Remote manager is not initialized.');
+    }
+    const trimmed = typeof id === 'string' ? id.trim() : '';
+    if (trimmed.length === 0) {
+      return failResponse('E_BAD_REQUEST', 'Pair request ID is required.');
+    }
+    const result = store.denyPairRequest(trimmed);
+    if (!result.ok) {
+      return failResponse(result.status === 404 ? 'E_NOT_FOUND' : 'E_CONFLICT', result.error);
+    }
+    if (store.getActivePairing() === null) {
+      clearPairingTimer();
+    }
+    emitState();
+    return okResponse(getState());
   };
 
   const handleCancelPairing = (): ApiResponse => {
@@ -1864,11 +2200,13 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
           return failResponse('E_TIMEOUT', `Pairing timed out after ${String(totalBudgetMs)} ms.`);
         }
         try {
+          const labels = getDeviceLabels();
           pairResult = await pairWithRemoteHost({
             host: addr,
             port: parsed.port,
             pin: parsed.pin,
-            deviceName: localDeviceName,
+            deviceName: labels.name,
+            ...(labels.hostId !== null ? { deviceHostId: labels.hostId } : {}),
             scope: payload.scope ?? parsed.scope,
             expectedShortCode: parsed.shortCode,
             expectedHostId: parsed.hostId,
@@ -1914,8 +2252,19 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       return okResponse(savedHost);
     }
 
-    const host = typeof payload.host === 'string' ? payload.host.trim() : '';
+    const requestedHost = typeof payload.host === 'string' ? payload.host.trim() : '';
     const pin = typeof payload.pin === 'string' ? payload.pin.trim() : '';
+    const approved = outgoingPair;
+    const bound =
+      approved !== null &&
+      approved.view.status === 'approved' &&
+      approved.host !== null &&
+      approved.certFingerprint256 !== null &&
+      (requestedHost.length === 0 ||
+        (requestedHost === approved.host && (payload.port ?? approved.port) === approved.port))
+        ? approved
+        : null;
+    const host = bound?.host ?? requestedHost;
     if (host.length === 0) {
       return failResponse('E_BAD_REQUEST', 'Either "pairingCode" or "host" and "pin" are required.');
     }
@@ -1930,7 +2279,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         'Verification code (XXXX-XXXX) shown on the host Mac is required to pair safely.',
       );
     }
-    const port = payload.port ?? DEFAULT_REMOTE_PORT;
+    const port = bound?.port ?? payload.port ?? DEFAULT_REMOTE_PORT;
     if (!isValidPort(port, false)) {
       return failResponse('E_BAD_REQUEST', 'Port must be an integer between 1 and 65535.');
     }
@@ -1942,14 +2291,23 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
 
     let pairResult: PairCompletionResult;
     try {
+      const labels = getDeviceLabels();
       pairResult = await pairWithRemoteHost({
         host,
         port,
         pin,
-        deviceName: localDeviceName,
+        deviceName: labels.name,
+        ...(labels.hostId !== null ? { deviceHostId: labels.hostId } : {}),
         ...(payload.scope !== undefined ? { scope: payload.scope } : {}),
         expectedShortCode: normalizedShortCode,
         timeoutMs: Math.min(pairTimeoutMs, totalBudgetMs),
+        ...(bound !== null
+          ? {
+              requestSecret: bound.secret,
+              expectedFingerprint256: bound.certFingerprint256!,
+              ...(bound.view.hostId !== null ? { expectedHostId: bound.view.hostId } : {}),
+            }
+          : {}),
       });
     } catch (err) {
       return mapPairingError(err);
@@ -1974,8 +2332,255 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     };
 
     await store.upsertSavedHost(savedHost, pairResult.deviceToken);
+    if (bound !== null && outgoingPair === bound) {
+      bound.view.savedHostId = savedHost.hostId;
+      setOutgoingPairStatus(bound, 'paired', null);
+    }
     emitState();
     return okResponse(savedHost);
+  };
+
+  const setOutgoingPairStatus = (entry: OutgoingPairEntry, status: OutgoingPairStatus, error: string | null): void => {
+    entry.view.status = status;
+    entry.view.error = error;
+    if (!isOutgoingPairPolling(status)) {
+      entry.poll?.abort();
+      entry.poll = null;
+    }
+    if (status === 'paired' && entry.clearTimer === null) {
+      entry.clearTimer = setTimeout(() => {
+        entry.clearTimer = null;
+        if (outgoingPair === entry) {
+          outgoingPair = null;
+          emitState();
+        }
+      }, OUTGOING_PAIR_CLEAR_MS);
+      entry.clearTimer.unref();
+    }
+    emitState();
+  };
+
+  const releaseOutgoingPair = (entry: OutgoingPairEntry): void => {
+    entry.poll?.abort();
+    entry.poll = null;
+    if (entry.clearTimer !== null) {
+      clearTimeout(entry.clearTimer);
+      entry.clearTimer = null;
+    }
+  };
+
+  /** Best effort: the host also drops an unanswered request after its TTL. */
+  const withdrawOutgoingPair = async (entry: OutgoingPairEntry): Promise<void> => {
+    if (!entry.posted || entry.host === null || entry.certFingerprint256 === null) return;
+    try {
+      await cancelRemotePairRequest({
+        host: entry.host,
+        port: entry.port,
+        certFingerprint256: entry.certFingerprint256,
+        requestSecret: entry.secret,
+        timeoutMs: pairTimeoutMs,
+      });
+    } catch {
+      // The host may be gone; nothing else to withdraw.
+    }
+  };
+
+  const pollOutgoingPair = async (entry: OutgoingPairEntry): Promise<void> => {
+    let failures = 0;
+    while (!disposed && outgoingPair === entry && isOutgoingPairPolling(entry.view.status)) {
+      const controller = new AbortController();
+      entry.poll = controller;
+      let result: RemotePairRequestStatusResponse;
+      try {
+        result = await pollRemotePairRequest({
+          host: entry.host!,
+          port: entry.port,
+          certFingerprint256: entry.certFingerprint256!,
+          requestSecret: entry.secret,
+          waitSeconds: MAX_PAIR_REQUEST_WAIT_S,
+          knownStatus: entry.view.status === 'approved' ? 'approved' : 'pending',
+          timeoutMs: MAX_PAIR_REQUEST_WAIT_S * 1000 + PAIR_REQUEST_POLL_SLACK_MS,
+          signal: controller.signal,
+        });
+      } catch (err) {
+        if (entry.poll === controller) entry.poll = null;
+        if (disposed || outgoingPair !== entry || !isOutgoingPairPolling(entry.view.status)) return;
+        const statusCode = err instanceof RemoteGatewayHttpError ? err.statusCode : null;
+        if (statusCode === 404) {
+          setOutgoingPairStatus(entry, 'error', pairRequestFailureText(err, entry.view.hostName));
+          return;
+        }
+        failures += 1;
+        const retryable = statusCode === null || statusCode === 429 || statusCode >= 500;
+        if (!retryable || failures >= MAX_PAIR_REQUEST_POLL_FAILURES) {
+          setOutgoingPairStatus(entry, 'error', pairRequestFailureText(err, entry.view.hostName));
+          return;
+        }
+        await sleep(PAIR_REQUEST_POLL_RETRY_MS);
+        continue;
+      }
+      if (entry.poll === controller) entry.poll = null;
+      if (disposed || outgoingPair !== entry || !isOutgoingPairPolling(entry.view.status)) return;
+      failures = 0;
+
+      const answered: PairRequestStatus = result.status;
+      if (answered === 'pending') continue;
+      if (answered === 'approved') {
+        if (entry.view.status !== 'approved') {
+          entry.view.pinExpiresAt = result.pinExpiresAt;
+          setOutgoingPairStatus(entry, 'approved', null);
+        }
+        continue;
+      }
+      // `paired` is recorded by the pair-host call that made it, with the saved host id.
+      if (answered === 'paired') return;
+      setOutgoingPairStatus(entry, answered, null);
+      return;
+    }
+  };
+
+  const handleRequestPair = async (payload: RequestPairRequest): Promise<ApiResponse> => {
+    if (store === null) {
+      return failResponse('E_UNAVAILABLE', 'Remote manager is not initialized.');
+    }
+    if (!isOutgoingPairId(payload.id)) {
+      return failResponse('E_BAD_REQUEST', 'Field "id" must be a non-empty string.');
+    }
+    if (outgoingPair !== null && isOutgoingPairOpen(outgoingPair.view.status)) {
+      return failResponse('E_CONFLICT', 'A pair request is already open. Cancel it first.');
+    }
+
+    const hostId = typeof payload.hostId === 'string' ? payload.hostId.trim() : '';
+    let candidates: string[];
+    let port: number;
+    let hostName: string;
+    if (hostId.length > 0) {
+      const peer = discoveredPeers.find((candidate) => candidate.hostId === hostId);
+      if (peer === undefined) {
+        return failResponse('E_NOT_FOUND', `Mac "${hostId}" is not nearby.`);
+      }
+      candidates = dedupeStrings(peer.addresses).slice(0, MAX_PAIR_CANDIDATES);
+      port = peer.port;
+      hostName = peer.name;
+    } else {
+      const host = typeof payload.host === 'string' ? payload.host.trim() : '';
+      if (host.length === 0) {
+        return failResponse('E_BAD_REQUEST', 'Either "hostId" or "host" is required.');
+      }
+      candidates = [host];
+      port = payload.port ?? DEFAULT_REMOTE_PORT;
+      hostName = host;
+    }
+    if (!isValidPort(port, false)) {
+      return failResponse('E_BAD_REQUEST', 'Port must be an integer between 1 and 65535.');
+    }
+    if (candidates.length === 0) {
+      return failResponse('E_BAD_REQUEST', `${hostName} has no reachable address.`);
+    }
+
+    if (outgoingPair !== null) {
+      releaseOutgoingPair(outgoingPair);
+    }
+    const entry: OutgoingPairEntry = {
+      view: {
+        id: payload.id,
+        hostId: hostId.length > 0 ? hostId : null,
+        hostName,
+        address: formatHostAddress(candidates[0]!, port),
+        status: 'requesting',
+        pinExpiresAt: null,
+        error: null,
+        savedHostId: null,
+      },
+      port,
+      host: null,
+      certFingerprint256: null,
+      secret: randomBytes(16).toString('hex'),
+      posted: false,
+      poll: null,
+      clearTimer: null,
+    };
+    outgoingPair = entry;
+    emitState();
+
+    const totalBudgetMs = Math.min(MAX_PAIR_BUDGET_MS, opts.maxPairBudgetMs ?? MAX_PAIR_BUDGET_MS);
+    const deadline = Date.now() + totalBudgetMs;
+    let accepted: RemotePairRequestAccepted | null = null;
+    let lastError: unknown = null;
+    for (const addr of candidates) {
+      if (disposed || outgoingPair !== entry || entry.view.status !== 'requesting') break;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        lastError = new Error(`Pair request timed out after ${String(totalBudgetMs)} ms.`);
+        break;
+      }
+      try {
+        const labels = getDeviceLabels();
+        accepted = await requestRemotePairing({
+          host: addr,
+          port,
+          deviceName: labels.name,
+          ...(labels.hostId !== null ? { deviceHostId: labels.hostId } : {}),
+          requestSecret: entry.secret,
+          ...(hostId.length > 0 ? { expectedHostId: hostId } : {}),
+          timeoutMs: Math.min(pairTimeoutMs, remaining),
+          onSend: (certFingerprint256) => {
+            entry.host = addr;
+            entry.certFingerprint256 = certFingerprint256;
+            entry.posted = true;
+          },
+        });
+        break;
+      } catch (err) {
+        lastError = err;
+        if (isSecurityOrProtocolPairingError(err)) break;
+      }
+    }
+
+    if (disposed || outgoingPair !== entry || entry.view.status !== 'requesting') {
+      await withdrawOutgoingPair(entry);
+      return okResponse({ ...entry.view });
+    }
+    if (accepted === null || entry.host === null) {
+      const err = lastError ?? new Error('Failed to reach the remote host.');
+      const text = pairRequestFailureText(err, entry.view.hostName);
+      setOutgoingPairStatus(entry, 'error', text);
+      void withdrawOutgoingPair(entry);
+      return mapPairingError(err, text);
+    }
+
+    entry.view.hostId = accepted.hostId;
+    entry.view.hostName = accepted.name;
+    entry.view.address = formatHostAddress(entry.host, port);
+    setOutgoingPairStatus(entry, 'waiting', null);
+    void pollOutgoingPair(entry).catch((err: unknown) => {
+      if (!disposed && outgoingPair === entry && isOutgoingPairOpen(entry.view.status)) {
+        setOutgoingPairStatus(entry, 'error', pairRequestFailureText(err, entry.view.hostName));
+      }
+    });
+    return okResponse({ ...entry.view });
+  };
+
+  const handleCancelPairRequest = async (id: string): Promise<ApiResponse> => {
+    const entry = outgoingPair;
+    if (entry !== null && entry.view.id === id && isOutgoingPairOpen(entry.view.status)) {
+      setOutgoingPairStatus(entry, 'cancelled', null);
+      await withdrawOutgoingPair(entry);
+    }
+    return okResponse(getState());
+  };
+
+  const handleClearPairRequest = async (id: string): Promise<ApiResponse> => {
+    const entry = outgoingPair;
+    if (entry !== null && entry.view.id === id) {
+      const wasOpen = isOutgoingPairOpen(entry.view.status);
+      if (wasOpen) entry.view.status = 'cancelled';
+      outgoingPair = null;
+      releaseOutgoingPair(entry);
+      emitState();
+      if (wasOpen) await withdrawOutgoingPair(entry);
+    }
+    return okResponse(getState());
   };
 
   const handleAddManualHost = async (payload: AddManualServerRequest): Promise<ApiResponse> => {
@@ -2173,6 +2778,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       ...(opts.reconnectMaxMs !== undefined ? { reconnectMaxMs: opts.reconnectMaxMs } : {}),
       connectTimeoutMs: pairTimeoutMs,
       ...(opts.wsOptions !== undefined ? { wsOptions: opts.wsOptions } : {}),
+      getDeviceLabels,
       onStatus: (update) => {
         statusBox.latest = update;
         if (controlBridge !== bridge || disposed) return;
@@ -2241,6 +2847,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     bridge.pushLocalRemoteState(nextState);
     opts.attachRemoteControlRenderer(createRemoteControlConnector(bridge));
     emitState();
+    refreshSavedHostName(savedHost.hostId);
     return okResponse(nextState);
   };
 
@@ -2269,6 +2876,21 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
 
         case 'cancel-pairing':
           return await enqueueHostOp(async () => handleCancelPairing());
+
+        case 'approve-pair-request':
+          return await enqueueHostOp(async () => handleApprovePairRequest(request.id, request.scope));
+
+        case 'deny-pair-request':
+          return await enqueueHostOp(async () => handleDenyPairRequest(request.id));
+
+        case 'request-pair':
+          return await handleRequestPair(request.payload);
+
+        case 'cancel-pair-request':
+          return await handleCancelPairRequest(request.id);
+
+        case 'clear-pair-request':
+          return await handleClearPairRequest(request.id);
 
         case 'revoke-device':
           return await enqueueHostOp(() => handleRevokeDevice(request.deviceId));
@@ -2414,6 +3036,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
             dir: opts.remoteDir,
             secretBox: opts.secretBox,
             ...(opts.pairingTtlMs !== undefined ? { pairingTtlMs: opts.pairingTtlMs } : {}),
+            ...(opts.pairRequestTtlMs !== undefined ? { pairRequestTtlMs: opts.pairRequestTtlMs } : {}),
             ...(opts.writePrivateFile !== undefined ? { writePrivateFile: opts.writePrivateFile } : {}),
           });
 
@@ -2423,6 +3046,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
             return getState();
           }
           initialized = true;
+          unsubscribePairRequests = loadedStore.subscribePairRequests(handlePairRequestsChange);
 
           if (!hadConfigFile && opts.deviceName !== undefined && opts.deviceName.trim().length > 0) {
             try {
@@ -2590,6 +3214,15 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       disposed = true;
       connectGeneration += 1;
       clearPairingTimer();
+      if (pairRequestTimer !== null) {
+        clearTimeout(pairRequestTimer);
+        pairRequestTimer = null;
+      }
+      unsubscribePairRequests?.();
+      unsubscribePairRequests = null;
+      if (outgoingPair !== null) {
+        releaseOutgoingPair(outgoingPair);
+      }
 
       disposePromise = (async () => {
         stopControlBridgeInternal();

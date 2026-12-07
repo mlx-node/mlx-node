@@ -237,6 +237,21 @@ It is not vendored: only the divider is taken, and it follows the app's rules (C
 | `resizable-panels.tsx` | `pane-divider.tsx` | Kept: the handle that follows the pointer 1:1, the rubber band past the limits (`STRETCH`, `rubber`, `band`), the release velocity and momentum projection (`velocityOf`, `project`), the snappy spring to rest, the separator role with its value, arrow steps of 16 px and 64 px with Shift, Home and End, Escape that puts a drag back. Gone: the panel group, its layout and storage, collapse to a rail, the chevron buttons and all copy. Added: one pane on the divider's right whose width is a motion value the caller owns; a drag or flick 96 px past the minimum hides the pane, Enter hides it, a double-click springs back to the default width; the caller hears when a drag starts and ends (to shield `<webview>` pages). |
 | `resizable-panels.module.css` | `pane-divider.module.css` | The handle only: an 8 px grab area over a 1 px `--border` line, 2 px of `--border-strong` on hover and while dragged, `col-resize`; tokens and `var()` durations. |
 
+`components/arc-x/code-field/` is adapted from the free Arc block `otp-input` (MIT, like the vendored items above). It
+is not vendored: most of the file changed, and it follows the app's rules (CSS modules, tokens, springs from
+`arc/motion-tokens.ts`, `useStaticMotion`, no regex).
+
+| | |
+|---|---|
+| Source | Arc block `otp-input` (https://uiarc.dev/r/otp-input.json): `otp-input.tsx`, `otp-input.module.css` |
+| Taken | 2026-12-07 |
+| License | MIT |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `otp-input.tsx` | `code-field.tsx` | Kept: one input per cell with transparent text and a copy of the character that rises in and unblurs, the wave of a paste, the one focus border that glides between cells, one shake on a new error, the helper and error rows that spring open word by word, the labelled `role=group`, arrow keys, Backspace and Delete, the reduced-motion branch. Changed: `inputMode` is replaced by `charset` (`digits`, or `hex` that turns lower case to upper case); the `/\D/g` strip is a hand-written scanner that keeps only the charset's characters, so a paste of `a1b2 c3d4` or `482-913` fills the cells; a focused filled cell selects its character so typing replaces it; a cell emptied by Backspace or Delete keeps its place instead of the later characters moving left (upstream joins the cells into one string, so `123456` less its third digit became `12456`), and the value reaches `length` only when every cell holds a character; the shake's duration is `standard + instant` from the tokens (0.36 s, as upstream). Added: `groups` (cells per group, drawn with a gap), `separator` (a decorative character between groups), `readOnly` (the same cells with no inputs, read out as the label and the characters, rising in one after another), `size` (`sm`, `md`, `lg`), and a `ref` handle with `focus(index)`. |
+| `otp-input.module.css` | `code-field.module.css` | Cell size and type size as custom properties per `size`; group, separator and read-only box rules; mono tabular characters; the description in `--text-secondary`; tokens for every space and color. |
+
 `components/arc-x/agent-timeline/` is adapted from the Arc Pro component `agent-timeline`. Like `update-card` it is
 Arc Pro source, licensed with the owner's Arc Pro plan, not MIT, and not vendored here; it follows the app's rules (CSS
 modules, tokens, springs from `arc-x/motion/motion.ts`).

@@ -233,9 +233,14 @@ export type RemoteActionName =
   | 'update-host'
   | 'start-pairing'
   | 'cancel-pairing'
+  | 'approve-pair-request'
+  | 'deny-pair-request'
   | 'revoke-device'
   | 'discover'
   | 'pair-host'
+  | 'request-pair'
+  | 'cancel-pair-request'
+  | 'clear-pair-request'
   | 'add-manual-host'
   | 'forget-host'
   | 'connect'
@@ -354,6 +359,15 @@ function isValidRemoteActionRequest(value: unknown): value is Record<string, unk
     case 'cancel-pairing':
     case 'discover':
       return keys === 1;
+    case 'cancel-pair-request':
+    case 'clear-pair-request':
+      return keys === 2 && isValidRemoteEntityId(value.id);
+    case 'approve-pair-request':
+      return (
+        keys === 3 && isValidRemoteEntityId(value.id) && (value.scope === 'inference' || value.scope === 'control')
+      );
+    case 'deny-pair-request':
+      return keys === 2 && isValidRemoteEntityId(value.id);
     case 'remote-engine-live':
       return keys === 1 || (keys === 2 && isValidRemoteEntityId(value.hostId));
     case 'remote-engine-series':
@@ -385,6 +399,7 @@ function isValidRemoteActionRequest(value: unknown): value is Record<string, unk
     case 'update-host':
     case 'start-pairing':
     case 'pair-host':
+    case 'request-pair':
     case 'add-manual-host':
     case 'connect':
       return keys === 2 && isPlainRecord(value.payload);

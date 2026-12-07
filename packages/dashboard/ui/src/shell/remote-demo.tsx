@@ -2,10 +2,14 @@ import { ArrowUp, Check, ChevronDown, Laptop, Monitor, ShieldCheck } from 'lucid
 import { AnimatePresence, motion } from 'motion/react';
 import type { ReactElement, ReactNode } from 'react';
 
-import { LiveDot } from '../components/arc-x/live-dot/live-dot';
+import { CodeField } from '../components/arc-x/code-field/code-field';
+import { DrawnCheck } from '../components/arc-x/drawn-check/drawn-check';
+import { LiveDot, type LiveDotProps } from '../components/arc-x/live-dot/live-dot';
 import { ModelBadge } from '../components/arc-x/model-badge/model-badge';
 import { motionX } from '../components/arc-x/motion/motion';
 import { useStaticMotion } from '../components/arc-x/motion/use-static-motion';
+import { StageSwap } from '../components/arc-x/stage-swap/stage-swap';
+import { Badge } from '../components/arc/badge/badge';
 import { Button } from '../components/arc/button/button';
 import { motionTokens } from '../components/arc/motion-tokens';
 import { CHAT, fill } from '../lib/chat-strings';
@@ -23,25 +27,39 @@ const DEMO = WHATS_NEW.demo;
 const INSTANT = { duration: 0 } as const;
 const PRESS_MS = 160;
 /** The host's pairing PIN lives this long (`PAIRING_TTL_MS` in packages/desktop/src/remote/store.ts). */
-const PIN_SECONDS = 120;
+const PIN_MS = 120_000;
+/** The verification code as its cells hold it, without the `-` between the groups. */
+const CODE_CELLS = DEMO.shortCode.split('-').join('');
 
 /** The still frame under reduced motion, and the frame the website rests on. */
-export const REMOTE_PAIR_POSTER = 4600;
-export const REMOTE_PAIR_END = 4600;
+export const REMOTE_PAIR_POSTER = 4800;
+export const REMOTE_PAIR_END = 4800;
 export const REMOTE_SWITCH_POSTER = 5400;
 export const REMOTE_SWITCH_END = 5400;
 
-/** ms: the laptop types the PIN, checks the code and pairs; the line between the Macs is drawn. */
+/**
+ * ms: the laptop asks, the Mac Studio approves and shows a PIN and its verification code, the laptop types both (one
+ * character per step, the PIN first) and pairs; the line between the Macs is drawn.
+ */
 const PAIR = {
-  typeFrom: 900,
-  typeStep: 200,
+  press: 700,
+  waiting: 860,
+  ask: 1100,
+  approve: 1900,
+  pin: 2060,
   code: 2300,
-  press: 2900,
-  loading: 3060,
-  paired: 3600,
-  host: 3800,
-  sealed: 3900,
+  typeFrom: 2400,
+  typeStep: 80,
+  loading: 3520,
+  paired: 3920,
+  sealed: 4040,
 } as const;
+
+type HostStage = 'ask' | 'pin' | 'done';
+type ClientStage = 'nearby' | 'code' | 'done';
+
+const HOST_ORDER: Record<HostStage, number> = { ask: 0, pin: 1, done: 2 };
+const CLIENT_ORDER: Record<ClientStage, number> = { nearby: 0, code: 1, done: 2 };
 
 /** ms: the pill opens the switcher, Engine is picked, then a prompt runs on the host's engine. */
 const SWITCH = {
@@ -126,52 +144,35 @@ function Reveal({
   );
 }
 
-function twoDigits(value: number): string {
-  return value < 10 ? `0${value}` : String(value);
+/** A dot and its words, the dot on the middle of the words' cap height (as Settings › Remote draws its states). */
+function State({
+  tone,
+  pulse = false,
+  text,
+}: {
+  tone: LiveDotProps['tone'];
+  pulse?: boolean;
+  text: string;
+}): ReactElement {
+  return (
+    <span className={styles.state}>
+      <span className={styles.stateDot} aria-hidden="true">
+        <LiveDot tone={tone} pulse={pulse} size={6} label={text} />
+      </span>
+      {text}
+    </span>
+  );
 }
 
-/** The host's countdown, as Settings › Remote words it, ticking down by the seconds of the demo. */
-function expiresText(time: number): string {
-  const left = Math.max(0, PIN_SECONDS - Math.floor(time / 1000));
-  return fill(DEMO.expiresIn, { m: Math.floor(left / 60), s: twoDigits(left % 60) });
-}
-
-/** The PIN as the host shows it: two groups of three digits. */
-function groupedPin(): string {
-  return `${DEMO.pinDigits.slice(0, 3)} ${DEMO.pinDigits.slice(3)}`;
-}
-
-function CardHead({ icon, name, end }: { icon: ReactNode; name: string; end: ReactNode }): ReactElement {
+function CardHead({ icon, name, end }: { icon: ReactNode; name: string; end?: ReactNode }): ReactElement {
   return (
     <div className={styles.cardHead}>
       <span className={styles.cardName}>
         {icon}
         <span>{name}</span>
       </span>
-      <span className={styles.cardEnd}>{end}</span>
+      {end !== undefined ? <span className={styles.cardEnd}>{end}</span> : null}
     </div>
-  );
-}
-
-/** One slot of the PIN field: its digit rises in as it is typed; the next empty slot has the focus border. */
-function PinSlot({ digit, typed, focus }: { digit: string; typed: boolean; focus: boolean }): ReactElement {
-  const still = useStaticMotion();
-  return (
-    <span className={styles.slot} data-focus={focus || undefined}>
-      <AnimatePresence initial={false}>
-        {typed ? (
-          <motion.span
-            key="digit"
-            initial={{ opacity: 0, y: still ? 0 : 2 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, transition: INSTANT }}
-            transition={still ? INSTANT : { duration: motionTokens.duration.fast, ease: motionTokens.ease.enter }}
-          >
-            {digit}
-          </motion.span>
-        ) : null}
-      </AnimatePresence>
-    </span>
   );
 }
 
@@ -213,56 +214,227 @@ function Wire({ paired, sealed }: { paired: boolean; sealed: boolean }): ReactEl
   );
 }
 
+/** The outcome on both Macs: the check draws itself beside the words and the access the host granted. */
+function PairedNote({ text }: { text: string }): ReactElement {
+  return (
+    <div className={styles.done}>
+      <DrawnCheck size={24} />
+      <span className={styles.doneText}>
+        <span className={styles.doneTitle}>{text}</span>
+        <Badge size="sm" tone="info">
+          {DEMO.fullControl}
+        </Badge>
+      </span>
+    </div>
+  );
+}
+
+/** The PIN's time drains from the hairline as the demo's time passes. */
+function PinHairline({ time }: { time: number }): ReactElement {
+  const left = Math.max(0, 1 - (time - PAIR.pin) / PIN_MS);
+  return (
+    <span className={styles.track} aria-hidden="true">
+      <span className={styles.trackFill} style={{ transform: `scaleX(${left})` }} />
+    </span>
+  );
+}
+
 /**
- * Pairing: the Mac Studio shares and shows its PIN and code; the MacBook Air types the PIN, sees the same code and
- * pairs. The line between them turns solid, and the host lists the laptop as a paired device.
+ * The Mac Studio's pair request dialog, over its Settings › Remote: the question, then the PIN and verification code
+ * to type on the laptop, then the outcome. It rises in on the smooth spring; its stages slide.
+ */
+function RequestDialog({ time }: { time: number }): ReactElement {
+  const still = useStaticMotion();
+  const stage: HostStage = time < PAIR.pin ? 'ask' : time < PAIR.paired ? 'pin' : 'done';
+  let body: ReactElement;
+  if (stage === 'ask') {
+    body = (
+      <div className={styles.stage}>
+        <p className={styles.dialogTitle}>{fill(DEMO.wantsToPair, { device: DEMO.clientName })}</p>
+        <div className={styles.access}>
+          <span className={styles.mark} aria-hidden="true">
+            <Laptop size={12} strokeWidth={1.75} />
+          </span>
+          <span className={styles.label}>{DEMO.access}</span>
+          <Badge size="sm" tone="info">
+            {DEMO.fullControl}
+          </Badge>
+        </div>
+        <div className={styles.footer}>
+          <Button tabIndex={-1} size="sm" variant="ghost">
+            {DEMO.deny}
+          </Button>
+          <Press down={pressedAt(time, PAIR.approve)}>
+            <Button tabIndex={-1} size="sm" variant="primary">
+              {DEMO.approve}
+            </Button>
+          </Press>
+        </div>
+      </div>
+    );
+  } else if (stage === 'pin') {
+    body = (
+      <div className={styles.stage}>
+        <p className={styles.dialogTitle}>{fill(DEMO.typeThisOn, { device: DEMO.clientName })}</p>
+        <CodeField
+          className={styles.code}
+          label={DEMO.pin}
+          length={6}
+          groups={[3, 3]}
+          value={DEMO.pinDigits}
+          readOnly
+          size="lg"
+        />
+        <CodeField
+          className={styles.code}
+          label={DEMO.verificationCode}
+          length={8}
+          groups={[4, 4]}
+          separator="-"
+          charset="hex"
+          value={CODE_CELLS}
+          readOnly
+        />
+        <PinHairline time={time} />
+      </div>
+    );
+  } else {
+    body = <PairedNote text={fill(DEMO.isPaired, { device: DEMO.clientName })} />;
+  }
+  return (
+    <motion.div
+      className={styles.dialog}
+      style={{ originY: 0 }}
+      initial={
+        still
+          ? { opacity: 0 }
+          : {
+              opacity: 0,
+              y: motionX.layer.in.y,
+              scale: motionX.layer.in.scale,
+              filter: `blur(${motionTokens.blur.subtle}px)`,
+            }
+      }
+      animate={{ opacity: 1, y: 0, scale: 1, filter: 'blur(0px)' }}
+      exit={{ opacity: 0, transition: still ? INSTANT : motionX.swap.out }}
+      transition={still ? INSTANT : motionTokens.spring.smooth}
+    >
+      <StageSwap stage={stage} order={HOST_ORDER[stage]}>
+        {body}
+      </StageSwap>
+    </motion.div>
+  );
+}
+
+/** The laptop's Settings › Remote: Pair on the nearby Mac, the code it shows typed in, then the outcome. */
+function ClientBody({ time }: { time: number }): ReactElement {
+  const stage: ClientStage = time < PAIR.code ? 'nearby' : time < PAIR.paired ? 'code' : 'done';
+  const typed =
+    time < PAIR.typeFrom
+      ? 0
+      : Math.min(DEMO.pinDigits.length + CODE_CELLS.length, Math.floor((time - PAIR.typeFrom) / PAIR.typeStep) + 1);
+  let body: ReactElement;
+  if (stage === 'nearby') {
+    body = (
+      <div className={styles.stage}>
+        <span className={styles.label}>{DEMO.nearbyMacs}</span>
+        <div className={styles.peer}>
+          <Monitor size={14} strokeWidth={1.75} className={styles.peerIcon} aria-hidden="true" />
+          <span className={styles.peerName}>{DEMO.hostName}</span>
+          <Press down={pressedAt(time, PAIR.press)}>
+            <Button tabIndex={-1} size="sm" variant="primary">
+              {DEMO.pair}
+            </Button>
+          </Press>
+          <span className={styles.peerLine}>
+            {time >= PAIR.waiting ? (
+              <Swap id="waiting" className={styles.layer}>
+                <State tone="accent" pulse text={fill(DEMO.waitingFor, { host: DEMO.hostName })} />
+              </Swap>
+            ) : (
+              <Swap id="address" className={styles.layer}>
+                <span className={styles.address}>{DEMO.hostAddress}</span>
+              </Swap>
+            )}
+          </span>
+        </div>
+      </div>
+    );
+  } else if (stage === 'code') {
+    body = (
+      <div className={styles.stage}>
+        <CodeField
+          className={styles.code}
+          label={DEMO.pin}
+          length={6}
+          groups={[3, 3]}
+          value={DEMO.pinDigits.slice(0, typed)}
+          size="lg"
+        />
+        <CodeField
+          className={styles.code}
+          label={DEMO.verificationCode}
+          length={8}
+          groups={[4, 4]}
+          separator="-"
+          charset="hex"
+          value={CODE_CELLS.slice(0, Math.max(0, typed - DEMO.pinDigits.length))}
+        />
+        <div className={styles.footer}>
+          <Button tabIndex={-1} size="sm" variant="primary" loading={time >= PAIR.loading}>
+            {DEMO.pair}
+          </Button>
+        </div>
+      </div>
+    );
+  } else {
+    body = <PairedNote text={fill(DEMO.pairedWith, { host: DEMO.hostName })} />;
+  }
+  return (
+    <StageSwap stage={stage} order={CLIENT_ORDER[stage]}>
+      {body}
+    </StageSwap>
+  );
+}
+
+/**
+ * Pairing: the MacBook Air asks the Mac Studio to pair; the Mac Studio approves and shows a PIN and its verification
+ * code; the MacBook Air types both and pairs. The line between them turns solid, and the host lists the laptop as a
+ * paired device.
  */
 export function RemotePair({ time }: { time: number }): ReactElement {
-  const still = useStaticMotion();
-  const digits = DEMO.pinDigits;
-  const typed =
-    time < PAIR.typeFrom ? 0 : Math.min(digits.length, Math.floor((time - PAIR.typeFrom) / PAIR.typeStep) + 1);
   const paired = time >= PAIR.paired;
   return (
     <div className={styles.fit}>
       <div className={styles.panel} data-pair="" inert>
         <div className={styles.pairRow}>
           <div className={styles.card} data-side="host">
-            <CardHead
-              icon={<Monitor size={14} strokeWidth={1.75} aria-hidden="true" />}
-              name={DEMO.hostName}
-              end={
-                <>
-                  <LiveDot tone="accent" size={6} label={DEMO.sharing} />
-                  {DEMO.sharing}
-                </>
-              }
-            />
-            <div className={styles.cell}>
-              {time < PAIR.host ? (
-                <Swap id="pin" className={styles.layer}>
-                  <span className={styles.label}>{DEMO.pairingPin}</span>
-                  <span className={styles.pinCode}>{groupedPin()}</span>
-                  <span className={styles.meta}>
-                    <span>{fill(DEMO.code, { code: DEMO.shortCode })}</span>
-                    <span>{expiresText(time)}</span>
-                  </span>
-                </Swap>
-              ) : (
-                <Swap id="devices" className={styles.layer}>
-                  <span className={styles.label}>{DEMO.pairedDevices}</span>
-                  <span className={styles.device}>
-                    <span className={styles.deviceId}>
-                      <Laptop size={12} strokeWidth={1.75} aria-hidden="true" />
-                      <span className={styles.deviceName}>{DEMO.clientName}</span>
-                    </span>
-                    <span className={styles.online}>
-                      <LiveDot tone="success" size={6} label={DEMO.online} />
-                      {DEMO.online}
-                    </span>
-                  </span>
-                </Swap>
-              )}
+            <CardHead icon={<Monitor size={14} strokeWidth={1.75} aria-hidden="true" />} name={DEMO.hostName} />
+            <div className={styles.hostBody}>
+              <State tone="success" text={fill(DEMO.sharing, { mode: DEMO.fullControl })} />
+              <div className={styles.devices}>
+                <span className={styles.label}>{DEMO.pairedDevices}</span>
+                <div className={styles.cell}>
+                  {paired ? (
+                    <Swap id="device" className={styles.layer}>
+                      <span className={styles.device}>
+                        <Laptop size={12} strokeWidth={1.75} aria-hidden="true" />
+                        <span className={styles.deviceName}>{DEMO.clientName}</span>
+                        <span className={styles.online}>
+                          <State tone="success" text={DEMO.online} />
+                        </span>
+                      </span>
+                    </Swap>
+                  ) : (
+                    <Swap id="none" className={styles.layer}>
+                      <span className={styles.quiet}>{DEMO.noDevices}</span>
+                    </Swap>
+                  )}
+                </div>
+              </div>
+              <AnimatePresence initial={false}>
+                {time >= PAIR.ask ? <RequestDialog key="request" time={time} /> : null}
+              </AnimatePresence>
             </div>
           </div>
           <Wire paired={paired} sealed={time >= PAIR.sealed} />
@@ -272,63 +444,9 @@ export function RemotePair({ time }: { time: number }): ReactElement {
               name={DEMO.clientName}
               end={DEMO.thisMac}
             />
-            <div className={styles.layer}>
-              <span className={styles.label}>{DEMO.pin}</span>
-              <span className={styles.slots}>
-                {Array.from({ length: digits.length }, (_, index) => (
-                  <PinSlot key={index} digit={digits.charAt(index)} typed={index < typed} focus={index === typed} />
-                ))}
-              </span>
-              <div className={styles.confirmRow}>
-                <Reveal shown={time >= PAIR.code} className={styles.codeMatch}>
-                  <span>{fill(DEMO.code, { code: DEMO.shortCode })}</span>
-                  <Check size={12} strokeWidth={2} aria-hidden="true" />
-                </Reveal>
-                <span className={styles.action}>
-                  <AnimatePresence initial={false}>
-                    {paired ? (
-                      <motion.span
-                        key="paired"
-                        className={styles.actionLayer}
-                        initial={{ opacity: 0, scale: still ? 1 : 0.96 }}
-                        animate={{ opacity: 1, scale: 1 }}
-                        exit={{ opacity: 0, transition: still ? INSTANT : motionX.swap.out }}
-                        transition={still ? INSTANT : motionX.spring.morph}
-                      >
-                        <span className={styles.paired}>
-                          <LiveDot tone="success" size={6} label={DEMO.paired} />
-                          {DEMO.paired}
-                        </span>
-                      </motion.span>
-                    ) : (
-                      <motion.span
-                        key="pair"
-                        className={styles.actionLayer}
-                        initial={{ opacity: 0 }}
-                        animate={{ opacity: 1, transition: still ? INSTANT : motionX.swap.in }}
-                        exit={{ opacity: 0, transition: still ? INSTANT : motionX.swap.out }}
-                      >
-                        <Press down={pressedAt(time, PAIR.press)}>
-                          <Button
-                            tabIndex={-1}
-                            size="sm"
-                            variant="primary"
-                            loading={time >= PAIR.loading && time < PAIR.paired}
-                          >
-                            {DEMO.pair}
-                          </Button>
-                        </Press>
-                      </motion.span>
-                    )}
-                  </AnimatePresence>
-                </span>
-              </div>
-            </div>
+            <ClientBody time={time} />
           </div>
         </div>
-        <Reveal as="p" shown={time >= PAIR.sealed} className={styles.note}>
-          {fill(DEMO.pairNote, { group: DEMO.pqGroup })}
-        </Reveal>
       </div>
     </div>
   );
