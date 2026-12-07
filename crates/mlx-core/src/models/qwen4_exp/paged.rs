@@ -1062,7 +1062,12 @@ impl Inner {
                     }
                     return Err(err);
                 }
-                self.deactivate_ssd_kv_and_restore_paged()?;
+                if let Err(err) = self.deactivate_ssd_kv_for_incoming_turn() {
+                    if healthy_warm_ssd_owner && self.decoder.ssd_kv.is_some() {
+                        self.preserve_warm_ssd_on_abort = Some(seq);
+                    }
+                    return Err(err);
+                }
                 warm = false;
                 self.decoder.reset();
                 self.clear_saved_history();
@@ -1853,16 +1858,31 @@ impl Inner {
             {
                 return Err((err, false));
             }
-            let reset_res = self
-                .decoder
-                .ssd_kv
-                .as_mut()
-                .map_or(Ok(()), super::ssd_kv::SsdKvPool::reset);
+            let cancel_flag = self.decoder.cancelled.clone();
+            let decode_pass = self.decoder.decode_pass;
+            let reset_res = self.decoder.ssd_kv.as_mut().map_or(
+                Ok(super::ssd_kv::SsdKvResetOutcome::Reset),
+                |ssd_kv| {
+                    ssd_kv.reset_cancellable(|| {
+                        if !decode_pass
+                            && cancel_flag
+                                .as_ref()
+                                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+                        {
+                            return Err(Error::from_reason("prefill cancelled"));
+                        }
+                        Ok(())
+                    })
+                },
+            );
             match reset_res {
-                Ok(()) => {
+                Ok(super::ssd_kv::SsdKvResetOutcome::Reset) => {
                     self.ssd_kv_owner = Some((seq, salt));
                     self.evict_parked_peers_for_ssd_kv(seq);
                     return Ok(());
+                }
+                Ok(super::ssd_kv::SsdKvResetOutcome::Cancelled(cancel_err)) => {
+                    return Err((cancel_err, true));
                 }
                 Err(reset_err) => {
                     tracing::warn!(
@@ -1944,6 +1964,98 @@ impl Inner {
         res
     }
 
+    /// Atomic, preflighted teardown of `SsdKvPool` for an incoming short turn in
+    /// `prime_prefix_state_inner`.
+    ///
+    /// When `self.decoder.ssd_kv` is healthy:
+    /// 1. Quiesces GPU streams and drains async write-behind OUTSIDE
+    ///    `pool_growth_lock()` via [`super::ssd_kv::SsdKvPool::quiesce_for_reset`]
+    ///    while keeping `SsdKvPool`, `WriteBehind`, `ReadPool`, Metal planes,
+    ///    and `index_array` views completely alive and reusable. If quiesce
+    ///    fails (e.g. sticky background `pwrite` error), falls back to
+    ///    [`Self::deactivate_ssd_kv_and_restore_paged`] to discard the broken
+    ///    pool.
+    /// 2. Acquires `pool_growth_lock()` ONCE and atomically checks cancellation
+    ///    and projected RAM runway headroom via
+    ///    [`check_paged_restore_headroom_parts`]. If a sibling model grew during
+    ///    `quiesce_for_reset()` and occupies the ceiling (or cancellation
+    ///    tripped), returns `Err` immediately while leaving `SsdKvPool`,
+    ///    `ssd_kv_owner`, workers, and parked owner state completely intact.
+    /// 3. Still holding the SAME `pool_growth_lock()` guard (zero TOCTOU window),
+    ///    detaches I/O workers via [`super::ssd_kv::SsdKvPool::detach_io`]
+    ///    (releasing Metal GPU planes immediately with zero thread joins),
+    ///    releases any parked owner's recurrent state, zeroes the coordinator
+    ///    pool charge, clears MLX's cache, and restores `LayerKVPool`.
+    /// 4. Drops `pool_growth_lock()` FIRST, and ONLY THEN drops
+    ///    [`super::ssd_kv::SsdKvDetachedIo`] to join `WriteBehind` + `ReadPool`
+    ///    strictly OUTSIDE `pool_growth_lock()`.
+    ///
+    /// Explicit teardown paths (`reset_caches`, `finalize_paged_turn`,
+    /// `abort_paged_turn`, `release_owner_resources`) continue calling
+    /// [`Self::deactivate_ssd_kv_and_restore_paged`] directly so they still
+    /// drop `SsdKvPool` even under sibling pressure.
+    fn deactivate_ssd_kv_for_incoming_turn(&mut self) -> Result<()> {
+        if self.decoder.ssd_kv.is_none() {
+            self.ssd_kv_owner = None;
+            return self.ensure_kv_pool_restored();
+        }
+        let healthy = self
+            .decoder
+            .ssd_kv
+            .as_ref()
+            .is_some_and(|s| s.check_writer_health().is_ok());
+        if !healthy {
+            return self.deactivate_ssd_kv_and_restore_paged();
+        }
+        // Step 1 (OUTSIDE `pool_growth_lock()`): quiesce GPU streams and drain
+        // async write-behind while keeping `SsdKvPool` and its I/O workers
+        // alive and reusable if headroom or cancellation declines.
+        if let Some(ssd_kv) = &mut self.decoder.ssd_kv
+            && let Err(err) = ssd_kv.quiesce_for_reset()
+        {
+            tracing::warn!(
+                target: "mlx_core::qwen4_exp::ssd_kv",
+                error = %err,
+                "SsdKvPool::quiesce_for_reset failed before short-turn handoff; tearing down broken pool"
+            );
+            return self.deactivate_ssd_kv_and_restore_paged();
+        }
+        // Step 2 (SINGLE `pool_growth_lock()` critical section): declare
+        // `detached_io` BEFORE `_growth_guard` so `_growth_guard` is guaranteed
+        // to drop first (even on early return or panic), joining `WriteBehind`
+        // + `ReadPool` strictly OUTSIDE `pool_growth_lock()`.
+        let detached_io;
+        let restore_res = {
+            let _growth_guard = crate::cache_limit::pool_growth_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.decoder.check_cancelled()?;
+            check_paged_restore_headroom_parts(&self.memory_plan, &self._pool_guard)?;
+            let old_ssd = self.decoder.ssd_kv.take();
+            if let Some(ssd_kv) = old_ssd.as_ref() {
+                log_ssd_kv_deactivating(ssd_kv.stats());
+            }
+            let prev_owner = self.ssd_kv_owner.take();
+            self.paged_restore_pending = true;
+            detached_io = old_ssd.map(super::ssd_kv::SsdKvPool::detach_io);
+            if let Some((owner_seq, _)) = prev_owner
+                && self.active_seq != Some(owner_seq)
+            {
+                self.release_scheduled_recurrent_for(owner_seq);
+                if self.in_chat_barrier {
+                    self.evicted_barrier_seqs.push(owner_seq);
+                }
+            }
+            if let Some(guard) = &self._pool_guard {
+                crate::cache_limit::coordinator().update_pool(guard.id(), 0);
+            }
+            crate::array::memory::clear_cache();
+            self.restore_paged_pool_locked()
+        };
+        drop(detached_io);
+        restore_res
+    }
+
     /// Drop `SsdKvPool` and cleanly restore `LayerKVPool` at runway with zero
     /// double-allocation so multi-lane concurrent scheduling resumes.
     pub fn deactivate_ssd_kv_and_restore_paged(&mut self) -> Result<()> {
@@ -1955,24 +2067,7 @@ impl Inner {
         // OUTSIDE `pool_growth_lock()` so a slow or stalled swap `pwrite` never
         // blocks concurrent sibling models' pool load/grow/restore paths.
         if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
-            let stats = ssd_kv.stats().clone();
-            if stats.ssd_reads > 0 || stats.ssd_writes > 0 {
-                tracing::info!(
-                    "Qwen4Exp ssd_kv: deactivating (hot_hits={}, inflight_hits={}, ssd_reads={} [{} blocks, {:.1} MiB, {:.1} ms], evictions={}, ssd_writes={} [{} blocks, {:.1} MiB], gpu_syncs={}, sub_tiles={})",
-                    stats.hot_hits,
-                    stats.inflight_hits,
-                    stats.ssd_reads,
-                    stats.ssd_read_blocks,
-                    stats.ssd_read_bytes as f64 / (1024.0 * 1024.0),
-                    stats.ssd_read_micros as f64 / 1000.0,
-                    stats.evictions,
-                    stats.ssd_writes,
-                    stats.ssd_write_blocks,
-                    stats.ssd_write_bytes as f64 / (1024.0 * 1024.0),
-                    stats.gpu_syncs,
-                    stats.prefill_sub_tiles,
-                );
-            }
+            log_ssd_kv_deactivating(ssd_kv.stats());
             ssd_kv.discard_pending_gpu_writes();
             synchronize_gpu_streams();
             ssd_kv.shutdown_io();
@@ -5967,14 +6062,33 @@ fn check_ssd_kv_headroom_parts(
     }
 }
 
-/// Recreate the paged `LayerKVPool` from `memory_plan.pool`.
+fn log_ssd_kv_deactivating(stats: &super::ssd_kv::SsdKvStats) {
+    if stats.ssd_reads > 0 || stats.ssd_writes > 0 {
+        tracing::info!(
+            "Qwen4Exp ssd_kv: deactivating (hot_hits={}, inflight_hits={}, ssd_reads={} [{} blocks, {:.1} MiB, {:.1} ms], evictions={}, ssd_writes={} [{} blocks, {:.1} MiB], gpu_syncs={}, sub_tiles={})",
+            stats.hot_hits,
+            stats.inflight_hits,
+            stats.ssd_reads,
+            stats.ssd_read_blocks,
+            stats.ssd_read_bytes as f64 / (1024.0 * 1024.0),
+            stats.ssd_read_micros as f64 / 1000.0,
+            stats.evictions,
+            stats.ssd_writes,
+            stats.ssd_write_blocks,
+            stats.ssd_write_bytes as f64 / (1024.0 * 1024.0),
+            stats.gpu_syncs,
+            stats.prefill_sub_tiles,
+        );
+    }
+}
+
+/// Verify `memory_plan.pool` exists and projected GPU memory for restoring
+/// `LayerKVPool` at runway (`active_bytes + sibling_pools + runway_bytes +
+/// RESTORE_STAGING_BYTES`) fits within `memory_plan.ceiling_bytes()`.
 /// Caller MUST hold `crate::cache_limit::pool_growth_lock()`.
-fn restore_paged_pool_locked_parts(
-    decoder: &mut super::decoder::Decoder,
+fn check_paged_restore_headroom_parts(
     memory_plan: &crate::engine::memory_plan::MemoryPlan,
     pool_guard: &Option<crate::cache_limit::PoolCacheLimitGuard>,
-    disk: &Option<super::prefix_disk::Disk>,
-    paged_restore_pending: &mut bool,
 ) -> Result<()> {
     let Some(pool_plan) = memory_plan.pool else {
         return Err(Error::from_reason(
@@ -6005,6 +6119,25 @@ fn restore_paged_pool_locked_parts(
             )));
         }
     }
+    Ok(())
+}
+
+/// Recreate the paged `LayerKVPool` from `memory_plan.pool`.
+/// Caller MUST hold `crate::cache_limit::pool_growth_lock()`.
+fn restore_paged_pool_locked_parts(
+    decoder: &mut super::decoder::Decoder,
+    memory_plan: &crate::engine::memory_plan::MemoryPlan,
+    pool_guard: &Option<crate::cache_limit::PoolCacheLimitGuard>,
+    disk: &Option<super::prefix_disk::Disk>,
+    paged_restore_pending: &mut bool,
+) -> Result<()> {
+    check_paged_restore_headroom_parts(memory_plan, pool_guard)?;
+    let Some(pool_plan) = memory_plan.pool else {
+        return Err(Error::from_reason(
+            "Qwen4 paged KV pool plan missing; cannot restore LayerKVPool after SSD KV teardown",
+        ));
+    };
+    let ceiling = memory_plan.ceiling_bytes();
     let mut adapter = create(&decoder.config, &pool_plan, ceiling)?;
     if let Some(guard) = pool_guard.as_ref() {
         let pool_id = guard.id();

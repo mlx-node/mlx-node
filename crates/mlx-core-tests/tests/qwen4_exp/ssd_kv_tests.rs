@@ -3901,3 +3901,948 @@ fn ssd_kv_speculative_barrier_migrates_mid_turn_when_outgrowing_ram_pool() {
     }
     assert_eq!(cand_dyn.ssd_kv_owner, Some((1, salt_a)));
 }
+
+/// Regression Test 20 (R7 #2): When a healthy `SsdKvPool` is active for Owner A
+/// and a sibling model leaves insufficient RAM runway headroom to restore
+/// `LayerKVPool`, an incoming short turn (from peer Owner B via both
+/// `prime_prefix_state` + `abort_paged_turn` and `ChatBackend::run_paged_turn`,
+/// or a non-warm short turn from Owner A itself) MUST be declined BEFORE
+/// shutting down or dropping `SsdKvPool`. Owner A keeps its healthy warm
+/// `SsdKvPool` + parked state intact and resumes bit-exact; meanwhile explicit
+/// `reset_caches(ResetScope::Command)` still drops `SsdKvPool` under sibling
+/// pressure (setting `paged_restore_pending = true`).
+#[test]
+fn ssd_kv_short_peer_turn_headroom_refusal_preserves_healthy_ssd_owner() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let salt_a = 1401u64;
+    let salt_b = 1402u64;
+
+    let ssd_plan = make_ssd_plan(c, 1024, 185, 36);
+    let mut cand = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
+    cand.in_chat_barrier = true;
+    let initial_pool_bytes = cand
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .pool_allocated_bytes()
+        .unwrap();
+    cand._pool_guard = Some(mlx_core::cache_limit::coordinator().register_pool(initial_pool_bytes));
+
+    let mut reference = build_inner(dir, c, 16, 16, 512, None, 1024);
+    reference.in_chat_barrier = true;
+
+    // 1. Establish a warm SsdKvPool session for Owner A (seq 1): 240 prompt + 4 decode = 244 tokens.
+    cand.activate_paged_seq(1).unwrap();
+    reference.activate_paged_seq(1).unwrap();
+    let a_turn1 = varied_tokens(240, 0x1401_2502_3603_4704, c.vocab_size);
+    let (_, ref_p1, ref_g1, ref_d1) = run_paged_turn(&mut reference, &a_turn1, 4, salt_a);
+    let (cand_c1, cand_p1, cand_g1, cand_d1) = run_paged_turn(&mut cand, &a_turn1, 4, salt_a);
+    assert_eq!(cand_c1, 0);
+    assert_eq!(cand_g1, ref_g1);
+    assert_logits_bit_exact(&cand_p1, &ref_p1, "Test 20 Owner A Turn 1 prefill");
+    for (i, (cl, rl)) in cand_d1.iter().zip(ref_d1.iter()).enumerate() {
+        assert_logits_bit_exact(cl, rl, &format!("Test 20 Owner A Turn 1 decode {i}"));
+    }
+    let a_frontier = a_turn1.len() + cand_g1.len();
+    assert_eq!(a_frontier, 244);
+    assert!(
+        cand.decoder.ssd_kv.is_some()
+            && cand.decoder.paged.is_none()
+            && !cand.paged_restore_pending
+    );
+    assert_eq!(cand.ssd_kv_owner, Some((1, salt_a)));
+
+    // 2. Configure a finite `hard_budget_bytes` (`ceiling_bytes() > 0`) and
+    //    register a sibling pool guard leaving strictly less headroom than
+    //    `runway_blocks * bytes_per_block + RESTORE_STAGING_BYTES`.
+    mlx_core::array::memory::clear_cache();
+    let pool_plan = cand.memory_plan.pool.unwrap();
+    let runway_bytes = u64::from(pool_plan.runway_blocks)
+        .saturating_mul(pool_plan.bytes_per_block)
+        .saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES);
+    let live = memory::live_memory().expect("Metal live_memory must be readable");
+    let reserves = 768u64 << 20;
+    let target_ceiling = live
+        .active_bytes
+        .saturating_add(runway_bytes)
+        .saturating_add(128 << 20);
+    cand.memory_plan.hard_budget_bytes = target_ceiling.saturating_add(reserves);
+    assert_eq!(cand.memory_plan.ceiling_bytes(), target_ceiling);
+
+    let sibling_guard = mlx_core::cache_limit::coordinator().register_pool(512 << 20);
+
+    let short_prompt = varied_tokens(64, 0x5805_6906_7A07_8B08, c.vocab_size);
+
+    // 3(a). Owner B (seq 2) parks Owner A in `cand.rows[&1]` and submits a short
+    //       turn via `prime_prefix_state` + `abort_paged_turn`.
+    cand.activate_paged_seq(2).unwrap();
+    assert_eq!(cand.active_seq, Some(2));
+    assert!(cand.rows.contains_key(&1), "Owner A must be parked in rows");
+
+    let err_prime = cand
+        .prime_prefix_state(&short_prompt, true, 32, &[], salt_b)
+        .err()
+        .expect("short peer turn under sibling pressure must decline before dropping SsdKvPool");
+    assert!(
+        err_prime
+            .reason
+            .contains("Qwen4 paged KV pool restore declined"),
+        "expected paged restore headroom refusal, got: {}",
+        err_prime.reason
+    );
+    cand.abort_paged_turn();
+
+    assert!(
+        cand.decoder.ssd_kv.is_some()
+            && cand.decoder.paged.is_none()
+            && !cand.paged_restore_pending,
+        "(a) headroom refusal on short peer turn must keep Owner A's SsdKvPool intact"
+    );
+    assert!(
+        cand.decoder
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .check_writer_health()
+            .is_ok(),
+        "(a) Owner A's SsdKvPool writer must remain healthy (not shut down)"
+    );
+    assert_eq!(cand.ssd_kv_owner, Some((1, salt_a)));
+    assert!(cand.rows.contains_key(&1));
+    assert_eq!(cand.active_seq, None);
+
+    // 3(b). Owner B (seq 2) submits a short turn through real `ChatBackend::run_paged_turn`.
+    cand.activate_paged_seq(2).unwrap();
+    assert!(cand.rows.contains_key(&1));
+    {
+        let tok = Arc::clone(&cand.tokenizer);
+        let chat_cfg = ChatConfig {
+            cache_owner_id: Some("owner-b".to_string()),
+            max_new_tokens: Some(4),
+            temperature: Some(0.0),
+            reuse_cache: Some(true),
+            ..Default::default()
+        };
+        let mut params = cand.resolve_params(&chat_cfg);
+        params.cache_salt = salt_b;
+        params.reuse_cache = true;
+        params.max_new_tokens = 4;
+        let thinking = cand.thinking_setup(&chat_cfg);
+        let plan = TurnPlan {
+            is_delta: false,
+            input_media: MediaCapabilities::NONE,
+            context_media: MediaCapabilities::NONE,
+            use_paged_attention: true,
+            decoder: DecoderPlan::Autoregressive,
+        };
+        let mut whole_args = WholeTurnArgs {
+            tokens: &short_prompt,
+            tokenizer: &tok,
+            eos_id: 0,
+            config: &chat_cfg,
+            params: &params,
+            thinking,
+            plan,
+            sink: None,
+            cancelled: None,
+            media: MediaInputs {
+                images: &[],
+                audio: &[],
+            },
+        };
+        let err_turn = ChatBackend::run_paged_turn(&mut cand, &mut whole_args)
+            .err()
+            .expect("run_paged_turn for short peer turn must decline under sibling pressure");
+        assert!(
+            err_turn
+                .reason
+                .contains("Qwen4 paged KV pool restore declined"),
+            "expected paged restore headroom refusal on run_paged_turn, got: {}",
+            err_turn.reason
+        );
+    }
+    assert!(
+        cand.decoder.ssd_kv.is_some()
+            && cand.decoder.paged.is_none()
+            && !cand.paged_restore_pending,
+        "(b) run_paged_turn refusal must preserve Owner A's SsdKvPool"
+    );
+    assert!(
+        cand.decoder
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .check_writer_health()
+            .is_ok()
+    );
+    assert_eq!(cand.ssd_kv_owner, Some((1, salt_a)));
+    assert!(cand.rows.contains_key(&1));
+    assert_eq!(cand.active_seq, None);
+
+    // 3(c). Owner A (seq 1) submits a non-warm short turn (`reuse_cache = false`)
+    //       under sibling pressure: `preserve_warm_ssd_on_abort` must ALSO keep
+    //       Owner A's warm `SsdKvPool` and `decoder.history` intact!
+    cand.activate_paged_seq(1).unwrap();
+    assert_eq!(cand.decoder.history.len(), a_frontier);
+    {
+        let tok = Arc::clone(&cand.tokenizer);
+        let chat_cfg = ChatConfig {
+            cache_owner_id: Some("owner-a".to_string()),
+            max_new_tokens: Some(4),
+            temperature: Some(0.0),
+            reuse_cache: Some(false),
+            ..Default::default()
+        };
+        let mut params = cand.resolve_params(&chat_cfg);
+        params.cache_salt = salt_a;
+        params.reuse_cache = false;
+        params.max_new_tokens = 4;
+        let thinking = cand.thinking_setup(&chat_cfg);
+        let plan = TurnPlan {
+            is_delta: false,
+            input_media: MediaCapabilities::NONE,
+            context_media: MediaCapabilities::NONE,
+            use_paged_attention: true,
+            decoder: DecoderPlan::Autoregressive,
+        };
+        let mut whole_args = WholeTurnArgs {
+            tokens: &short_prompt,
+            tokenizer: &tok,
+            eos_id: 0,
+            config: &chat_cfg,
+            params: &params,
+            thinking,
+            plan,
+            sink: None,
+            cancelled: None,
+            media: MediaInputs {
+                images: &[],
+                audio: &[],
+            },
+        };
+        let err_self_short = ChatBackend::run_paged_turn(&mut cand, &mut whole_args)
+            .err()
+            .expect(
+                "owner A short turn under sibling pressure must decline before dropping SsdKvPool",
+            );
+        assert!(
+            err_self_short
+                .reason
+                .contains("Qwen4 paged KV pool restore declined"),
+            "expected paged restore headroom refusal on owner A short turn, got: {}",
+            err_self_short.reason
+        );
+    }
+    assert!(
+        cand.decoder.ssd_kv.is_some()
+            && cand.decoder.paged.is_none()
+            && !cand.paged_restore_pending,
+        "(c) refused short turn from Owner A must preserve warm SsdKvPool"
+    );
+    assert_eq!(cand.ssd_kv_owner, Some((1, salt_a)));
+    assert_eq!(cand.decoder.history.len(), a_frontier);
+
+    // 4. Owner A resumes warm directly from `SsdKvPool` with zero re-prefill and
+    //    100% bit-exact logits against the in-RAM reference!
+    let mut a_turn2 = a_turn1.clone();
+    a_turn2.extend_from_slice(&cand_g1);
+    assert_eq!(a_turn2.len(), a_frontier);
+    a_turn2.extend(varied_tokens(80, 0x9C09_AD0A_BE0B_CF0C, c.vocab_size));
+
+    let (ref_c2, ref_p2, ref_g2, ref_d2) = run_paged_turn(&mut reference, &a_turn2, 4, salt_a);
+    let (cand_c2, cand_p2, cand_g2, cand_d2) = run_paged_turn(&mut cand, &a_turn2, 4, salt_a);
+    assert_eq!(
+        cand_c2, a_frontier,
+        "Owner A must resume warm from preserved SsdKvPool at exact frontier"
+    );
+    assert_eq!(ref_c2, a_frontier);
+    assert_eq!(cand_g2, ref_g2);
+    assert_logits_bit_exact(&cand_p2, &ref_p2, "Test 20 Owner A Turn 2 prefill");
+    for (i, (cl, rl)) in cand_d2.iter().zip(ref_d2.iter()).enumerate() {
+        assert_logits_bit_exact(cl, rl, &format!("Test 20 Owner A Turn 2 decode {i}"));
+    }
+
+    // 5. Explicit `reset_caches(ResetScope::Command)` MUST STILL drop `SsdKvPool`
+    //    even under sibling pressure (setting `paged_restore_pending = true`).
+    let reset_err = cand.reset_caches(ResetScope::Command).expect_err(
+        "explicit reset_caches must still report restore refusal under sibling pressure",
+    );
+    assert!(
+        reset_err
+            .reason
+            .contains("Qwen4 paged KV pool restore declined"),
+        "expected paged restore refusal from reset_caches, got: {}",
+        reset_err.reason
+    );
+    assert!(
+        cand.decoder.ssd_kv.is_none()
+            && cand.decoder.paged.is_none()
+            && cand.ssd_kv_owner.is_none()
+            && cand.paged_restore_pending,
+        "explicit reset_caches must still tear down SsdKvPool and mark paged_restore_pending under sibling pressure"
+    );
+
+    // Releasing sibling pressure lets `reset_caches(Command)` restore `LayerKVPool`.
+    drop(sibling_guard);
+    cand.reset_caches(ResetScope::Command).unwrap();
+    assert!(
+        cand.decoder.paged.is_some()
+            && cand.decoder.ssd_kv.is_none()
+            && !cand.paged_restore_pending
+    );
+}
+
+/// Regression Test 21 (R7 #3): When Owner B initiates an `SsdKvPool` handoff
+/// while Owner A holds a warm session with spilled/dirty blocks and cancellation
+/// trips DURING `writer.drain()` inside `SsdKvPool::reset_cancellable`,
+/// `activate_ssd_kv_checked` MUST return the cancellation error pre-commit
+/// WITHOUT zeroing `planes`, clearing `tokens`, resetting layers, or switching
+/// `ssd_kv_owner`. After clearing cancellation, Owner A resumes warm from
+/// `SsdKvPool` with 100% bit-exact logits.
+#[test]
+fn ssd_kv_handoff_cancel_during_writer_drain_preserves_current_owner() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let salt_a = 1501u64;
+    let salt_b = 1502u64;
+
+    let ssd_plan = make_ssd_plan(c, 1024, 185, 36);
+    let mut cand = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
+    cand.in_chat_barrier = true;
+
+    let mut reference = build_inner(dir, c, 16, 16, 512, None, 1024);
+    reference.in_chat_barrier = true;
+
+    // 1. Establish warm SsdKvPool session for Owner A (seq 1) with heavy spill
+    //    (240 prompt + 4 decode = 244 tokens; hot_slots = 36 -> 144 hot tokens).
+    cand.activate_paged_seq(1).unwrap();
+    reference.activate_paged_seq(1).unwrap();
+    let a_turn1 = varied_tokens(240, 0x1501_2602_3703_4804, c.vocab_size);
+    let (_, ref_p1, ref_g1, ref_d1) = run_paged_turn(&mut reference, &a_turn1, 4, salt_a);
+    let (cand_c1, cand_p1, cand_g1, cand_d1) = run_paged_turn(&mut cand, &a_turn1, 4, salt_a);
+    assert_eq!(cand_c1, 0);
+    assert_eq!(cand_g1, ref_g1);
+    assert_logits_bit_exact(&cand_p1, &ref_p1, "Test 21 Owner A Turn 1 prefill");
+    for (i, (cl, rl)) in cand_d1.iter().zip(ref_d1.iter()).enumerate() {
+        assert_logits_bit_exact(cl, rl, &format!("Test 21 Owner A Turn 1 decode {i}"));
+    }
+    let a_frontier = a_turn1.len() + cand_g1.len();
+    assert_eq!(a_frontier, 244);
+    assert!(cand.decoder.ssd_kv.is_some() && cand.decoder.paged.is_none());
+    assert_eq!(cand.ssd_kv_owner, Some((1, salt_a)));
+    assert!(
+        cand.decoder.ssd_kv.as_ref().unwrap().stats().evictions > 0,
+        "Owner A session must have spilled/dirty blocks on SSD"
+    );
+
+    // Snapshot Owner A's BF16 index rows from `planes` to prove `planes` are NOT zeroed.
+    let index_snapshot_before: Vec<u16> = cand
+        .decoder
+        .ssd_kv
+        .as_ref()
+        .unwrap()
+        .index_rows_ref(0, 8)
+        .unwrap()
+        .to_uint16_native()
+        .unwrap();
+    assert!(
+        index_snapshot_before.iter().any(|&bits| bits != 0),
+        "Owner A's index plane must be non-zero before handoff"
+    );
+
+    let b_long = varied_tokens(240, 0x5905_6A06_7B07_8C08, c.vocab_size);
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+
+    // 2(a). Owner B (seq 2) parks Owner A in `cand.rows[&1]` and submits a long
+    //       turn via `prime_prefix_state` + `abort_paged_turn`, with cancellation
+    //       tripped deterministically DURING `writer.drain()`.
+    cand.activate_paged_seq(2).unwrap();
+    assert_eq!(cand.active_seq, Some(2));
+    assert!(cand.rows.contains_key(&1), "Owner A must be parked in rows");
+    cand.decoder.cancelled = Some(Arc::clone(&cancel_flag));
+
+    let drain_hook_fired = Arc::new(AtomicBool::new(false));
+    {
+        let flag_for_hook = Arc::clone(&cancel_flag);
+        let fired_for_hook = Arc::clone(&drain_hook_fired);
+        cand.decoder
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .set_writer_drain_hook_for_test(move || {
+                fired_for_hook.store(true, Ordering::Release);
+                flag_for_hook.store(true, Ordering::Release);
+            });
+    }
+
+    let err_prime = cand
+        .prime_prefix_state(&b_long, true, 32, &[], salt_b)
+        .err()
+        .expect("cancel during writer.drain must abort Owner B's SSD KV handoff");
+    assert!(
+        drain_hook_fired.load(Ordering::Acquire),
+        "cancellation must have been tripped inside writer.drain()"
+    );
+    assert!(
+        err_prime.reason.contains("cancelled"),
+        "expected cancellation error, got: {}",
+        err_prime.reason
+    );
+    cand.abort_paged_turn();
+    cand.decoder.cancelled = None;
+
+    assert!(
+        cand.decoder.ssd_kv.is_some()
+            && cand.decoder.paged.is_none()
+            && !cand.paged_restore_pending,
+        "(a) cancel during writer.drain must preserve Owner A's SsdKvPool"
+    );
+    assert_eq!(
+        cand.ssd_kv_owner,
+        Some((1, salt_a)),
+        "(a) cancel during writer.drain must not switch ssd_kv_owner"
+    );
+    assert!(
+        cand.rows.contains_key(&1),
+        "(a) cancel during writer.drain must preserve Owner A's parked DecoderState"
+    );
+    assert_eq!(cand.active_seq, None);
+    assert_eq!(
+        cand.decoder.ssd_kv.as_ref().unwrap().request_tokens().len(),
+        a_frontier,
+        "(a) SsdKvPool recorded tokens must stay untouched"
+    );
+    assert!(
+        cand.decoder.ssd_kv.as_ref().unwrap().has_cold_blocks(0),
+        "(a) SsdKvPool layer cold metadata must stay untouched"
+    );
+    let index_snapshot_after_a: Vec<u16> = cand
+        .decoder
+        .ssd_kv
+        .as_ref()
+        .unwrap()
+        .index_rows_ref(0, 8)
+        .unwrap()
+        .to_uint16_native()
+        .unwrap();
+    assert_eq!(
+        index_snapshot_after_a, index_snapshot_before,
+        "(a) SsdKvPool Metal planes must NOT be zeroed when cancelled during writer.drain()"
+    );
+
+    // 2(b). Also verify Owner B's long turn through real `ChatBackend::run_paged_turn`
+    //       cancelled during `writer.drain()` preserves Owner A identically.
+    cancel_flag.store(false, Ordering::Release);
+    drain_hook_fired.store(false, Ordering::Release);
+    cand.activate_paged_seq(2).unwrap();
+    assert!(cand.rows.contains_key(&1));
+    cand.decoder.cancelled = Some(Arc::clone(&cancel_flag));
+    {
+        let flag_for_hook = Arc::clone(&cancel_flag);
+        let fired_for_hook = Arc::clone(&drain_hook_fired);
+        cand.decoder
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .set_writer_drain_hook_for_test(move || {
+                fired_for_hook.store(true, Ordering::Release);
+                flag_for_hook.store(true, Ordering::Release);
+            });
+    }
+    {
+        let tok = Arc::clone(&cand.tokenizer);
+        let chat_cfg = ChatConfig {
+            cache_owner_id: Some("owner-b".to_string()),
+            max_new_tokens: Some(4),
+            temperature: Some(0.0),
+            reuse_cache: Some(true),
+            ..Default::default()
+        };
+        let mut params = cand.resolve_params(&chat_cfg);
+        params.cache_salt = salt_b;
+        params.reuse_cache = true;
+        params.max_new_tokens = 4;
+        let thinking = cand.thinking_setup(&chat_cfg);
+        let plan = TurnPlan {
+            is_delta: false,
+            input_media: MediaCapabilities::NONE,
+            context_media: MediaCapabilities::NONE,
+            use_paged_attention: true,
+            decoder: DecoderPlan::Autoregressive,
+        };
+        let mut whole_args = WholeTurnArgs {
+            tokens: &b_long,
+            tokenizer: &tok,
+            eos_id: 0,
+            config: &chat_cfg,
+            params: &params,
+            thinking,
+            plan,
+            sink: None,
+            cancelled: Some(&cancel_flag),
+            media: MediaInputs {
+                images: &[],
+                audio: &[],
+            },
+        };
+        let err_turn = ChatBackend::run_paged_turn(&mut cand, &mut whole_args)
+            .err()
+            .expect("run_paged_turn cancelled during writer.drain must fail");
+        assert!(drain_hook_fired.load(Ordering::Acquire));
+        assert!(
+            err_turn.reason.contains("cancelled"),
+            "expected cancellation error on run_paged_turn, got: {}",
+            err_turn.reason
+        );
+    }
+    cand.decoder.cancelled = None;
+    assert!(
+        cand.decoder.ssd_kv.is_some()
+            && cand.decoder.paged.is_none()
+            && !cand.paged_restore_pending
+    );
+    assert_eq!(cand.ssd_kv_owner, Some((1, salt_a)));
+    assert!(cand.rows.contains_key(&1));
+    assert_eq!(cand.active_seq, None);
+
+    // 2(c). Also verify Owner A (seq 1) submitting a non-warm long turn
+    //       (`reuse = false`) cancelled during `writer.drain()` preserves its
+    //       own warm `SsdKvPool` and `decoder.history` via `preserve_warm_ssd_on_abort`.
+    cancel_flag.store(false, Ordering::Release);
+    drain_hook_fired.store(false, Ordering::Release);
+    cand.activate_paged_seq(1).unwrap();
+    assert_eq!(cand.decoder.history.len(), a_frontier);
+    cand.decoder.cancelled = Some(Arc::clone(&cancel_flag));
+    {
+        let flag_for_hook = Arc::clone(&cancel_flag);
+        let fired_for_hook = Arc::clone(&drain_hook_fired);
+        cand.decoder
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .set_writer_drain_hook_for_test(move || {
+                fired_for_hook.store(true, Ordering::Release);
+                flag_for_hook.store(true, Ordering::Release);
+            });
+    }
+    let err_self = cand
+        .prime_prefix_state(&b_long, false, 32, &[], salt_a)
+        .err()
+        .expect("Owner A non-warm long turn cancelled during writer.drain must fail");
+    assert!(drain_hook_fired.load(Ordering::Acquire));
+    assert!(err_self.reason.contains("cancelled"));
+    cand.abort_paged_turn();
+    cand.decoder.cancelled = None;
+
+    assert!(
+        cand.decoder.ssd_kv.is_some()
+            && cand.decoder.paged.is_none()
+            && !cand.paged_restore_pending
+    );
+    assert_eq!(cand.ssd_kv_owner, Some((1, salt_a)));
+    assert_eq!(cand.decoder.history.len(), a_frontier);
+    let index_snapshot_after_c: Vec<u16> = cand
+        .decoder
+        .ssd_kv
+        .as_ref()
+        .unwrap()
+        .index_rows_ref(0, 8)
+        .unwrap()
+        .to_uint16_native()
+        .unwrap();
+    assert_eq!(index_snapshot_after_c, index_snapshot_before);
+
+    // 3. Clear cancellation and resume Owner A warm from `SsdKvPool`:
+    //    MUST hit exact 244-token frontier (zero re-prefill) and match reference bit-exact!
+    let mut a_turn2 = a_turn1.clone();
+    a_turn2.extend_from_slice(&cand_g1);
+    assert_eq!(a_turn2.len(), a_frontier);
+    a_turn2.extend(varied_tokens(80, 0x9D09_AE0A_BF0B_C00C, c.vocab_size));
+
+    let (ref_c2, ref_p2, ref_g2, ref_d2) = run_paged_turn(&mut reference, &a_turn2, 4, salt_a);
+    let (cand_c2, cand_p2, cand_g2, cand_d2) = run_paged_turn(&mut cand, &a_turn2, 4, salt_a);
+    assert_eq!(
+        cand_c2, a_frontier,
+        "Owner A must resume warm from SsdKvPool at exact frontier after cancelled handoffs"
+    );
+    assert_eq!(ref_c2, a_frontier);
+    assert_eq!(cand_g2, ref_g2);
+    assert_logits_bit_exact(&cand_p2, &ref_p2, "Test 21 Owner A Turn 2 prefill");
+    for (i, (cl, rl)) in cand_d2.iter().zip(ref_d2.iter()).enumerate() {
+        assert_logits_bit_exact(cl, rl, &format!("Test 21 Owner A Turn 2 decode {i}"));
+    }
+}
+
+/// Regression Test 22: Zero-TOCTOU atomic `deactivate_ssd_kv_for_incoming_turn`
+/// + out-of-lock `SsdKvDetachedIo` thread join.
+///
+/// 1. Establishes a warm `SsdKvPool` session for Owner A with finite
+///    `memory_plan.hard_budget_bytes` and plenty of initial headroom (so any
+///    pre-quiesce check WOULD pass).
+/// 2. Uses `set_writer_drain_hook_for_test` to register a large sibling pool
+///    guard **DURING `quiesce_for_reset()`** (between quiesce and acquiring
+///    `pool_growth_lock()`): both `prime_prefix_state` + `abort_paged_turn` and
+///    `ChatBackend::run_paged_turn` for Owner B MUST decline under the single
+///    `pool_growth_lock()` critical section while leaving Owner A's `SsdKvPool`,
+///    `WriteBehind`, `ReadPool`, `ssd_kv_owner`, and parked row 100% alive and
+///    usable.
+/// 3. Owner A immediately continues warm on its STILL-LIVE `SsdKvPool` across
+///    additional evictions/writes through the still-running `WriteBehind` with
+///    100% bit-exact logits against the in-RAM reference.
+/// 4. Once sibling pressure clears so headroom DOES pass, verifies with
+///    `set_writer_shutdown_barrier_for_test` that
+///    `deactivate_ssd_kv_for_incoming_turn` drops `SsdKvDetachedIo` (joining
+///    `WriteBehind` + `ReadPool`) strictly OUTSIDE `pool_growth_lock()`
+///    (`paged::try_lock_pool_growth_for_test() == true` at the barrier) and
+///    restores `LayerKVPool` cleanly for Owner B's short turn (bit-exact).
+#[test]
+fn ssd_kv_short_peer_turn_sibling_growth_during_quiesce_preserves_healthy_ssd_owner() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let salt_a = 1601u64;
+    let salt_b = 1602u64;
+
+    let ssd_plan = make_ssd_plan(c, 1024, 185, 36);
+    let mut cand = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
+    cand.in_chat_barrier = true;
+    let initial_pool_bytes = cand
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .pool_allocated_bytes()
+        .unwrap();
+    cand._pool_guard = Some(mlx_core::cache_limit::coordinator().register_pool(initial_pool_bytes));
+
+    let mut reference = build_inner(dir, c, 16, 16, 512, None, 1024);
+    reference.in_chat_barrier = true;
+
+    // 1. Establish a warm SsdKvPool session for Owner A (seq 1): 240 prompt + 4 decode = 244 tokens.
+    cand.activate_paged_seq(1).unwrap();
+    reference.activate_paged_seq(1).unwrap();
+    let a_turn1 = varied_tokens(240, 0x1601_2702_3803_4904, c.vocab_size);
+    let (_, ref_p1, ref_g1, ref_d1) = run_paged_turn(&mut reference, &a_turn1, 4, salt_a);
+    let (cand_c1, cand_p1, cand_g1, cand_d1) = run_paged_turn(&mut cand, &a_turn1, 4, salt_a);
+    assert_eq!(cand_c1, 0);
+    assert_eq!(cand_g1, ref_g1);
+    assert_logits_bit_exact(&cand_p1, &ref_p1, "Test 22 Owner A Turn 1 prefill");
+    for (i, (cl, rl)) in cand_d1.iter().zip(ref_d1.iter()).enumerate() {
+        assert_logits_bit_exact(cl, rl, &format!("Test 22 Owner A Turn 1 decode {i}"));
+    }
+    let a_frontier = a_turn1.len() + cand_g1.len();
+    assert_eq!(a_frontier, 244);
+    assert!(
+        cand.decoder.ssd_kv.is_some()
+            && cand.decoder.paged.is_none()
+            && !cand.paged_restore_pending
+    );
+    assert_eq!(cand.ssd_kv_owner, Some((1, salt_a)));
+    assert!(
+        cand.decoder.ssd_kv.as_ref().unwrap().stats().evictions > 0,
+        "Owner A session must have spilled blocks onto SSD"
+    );
+
+    // 2. Configure finite `hard_budget_bytes` with 128 MiB spare headroom
+    //    (so pre-quiesce headroom WOULD pass before sibling growth arrives).
+    mlx_core::array::memory::clear_cache();
+    let pool_plan = cand.memory_plan.pool.unwrap();
+    let runway_bytes = u64::from(pool_plan.runway_blocks)
+        .saturating_mul(pool_plan.bytes_per_block)
+        .saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES);
+    let live = memory::live_memory().expect("Metal live_memory must be readable");
+    let reserves = 768u64 << 20;
+    let target_ceiling = live
+        .active_bytes
+        .saturating_add(runway_bytes)
+        .saturating_add(128 << 20);
+    cand.memory_plan.hard_budget_bytes = target_ceiling.saturating_add(reserves);
+    assert_eq!(cand.memory_plan.ceiling_bytes(), target_ceiling);
+
+    let short_prompt = varied_tokens(64, 0x5A05_6B06_7C07_8D08, c.vocab_size);
+    let injected_sibling: Arc<Mutex<Option<mlx_core::cache_limit::PoolCacheLimitGuard>>> =
+        Arc::new(Mutex::new(None));
+    let drain_hook_fired = Arc::new(AtomicBool::new(false));
+
+    // 3(a). Owner B (seq 2) via `prime_prefix_state` + `abort_paged_turn`:
+    //       sibling pool registers 512 MiB DURING `quiesce_for_reset()`!
+    cand.activate_paged_seq(2).unwrap();
+    assert_eq!(cand.active_seq, Some(2));
+    assert!(cand.rows.contains_key(&1), "Owner A must be parked in rows");
+    {
+        let sibling_slot = Arc::clone(&injected_sibling);
+        let fired_slot = Arc::clone(&drain_hook_fired);
+        cand.decoder
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .set_writer_drain_hook_for_test(move || {
+                let guard = mlx_core::cache_limit::coordinator().register_pool(512 << 20);
+                *sibling_slot.lock().unwrap() = Some(guard);
+                fired_slot.store(true, Ordering::Release);
+            });
+    }
+
+    let err_prime = cand
+        .prime_prefix_state(&short_prompt, true, 32, &[], salt_b)
+        .err()
+        .expect("sibling growth during quiesce_for_reset must decline short peer turn");
+    assert!(
+        drain_hook_fired.load(Ordering::Acquire),
+        "(a) sibling growth must have been injected inside quiesce_for_reset"
+    );
+    assert!(
+        err_prime
+            .reason
+            .contains("Qwen4 paged KV pool restore declined"),
+        "expected paged restore headroom refusal, got: {}",
+        err_prime.reason
+    );
+    cand.abort_paged_turn();
+
+    assert!(
+        cand.decoder.ssd_kv.is_some()
+            && cand.decoder.paged.is_none()
+            && !cand.paged_restore_pending,
+        "(a) TOCTOU sibling growth refusal must preserve Owner A's SsdKvPool"
+    );
+    assert!(
+        cand.decoder
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .check_writer_health()
+            .is_ok(),
+        "(a) Owner A's WriteBehind worker must remain alive and healthy"
+    );
+    assert_eq!(cand.ssd_kv_owner, Some((1, salt_a)));
+    assert!(cand.rows.contains_key(&1));
+    assert_eq!(cand.active_seq, None);
+
+    // Clear the sibling guard so pre-quiesce headroom passes again for 3(b).
+    *injected_sibling.lock().unwrap() = None;
+    drain_hook_fired.store(false, Ordering::Release);
+
+    // 3(b). Owner B (seq 2) via real `ChatBackend::run_paged_turn`:
+    //       sibling pool registers 512 MiB DURING `quiesce_for_reset()`!
+    cand.activate_paged_seq(2).unwrap();
+    assert!(cand.rows.contains_key(&1));
+    {
+        let sibling_slot = Arc::clone(&injected_sibling);
+        let fired_slot = Arc::clone(&drain_hook_fired);
+        cand.decoder
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .set_writer_drain_hook_for_test(move || {
+                let guard = mlx_core::cache_limit::coordinator().register_pool(512 << 20);
+                *sibling_slot.lock().unwrap() = Some(guard);
+                fired_slot.store(true, Ordering::Release);
+            });
+    }
+    {
+        let tok = Arc::clone(&cand.tokenizer);
+        let chat_cfg = ChatConfig {
+            cache_owner_id: Some("owner-b".to_string()),
+            max_new_tokens: Some(4),
+            temperature: Some(0.0),
+            reuse_cache: Some(true),
+            ..Default::default()
+        };
+        let mut params = cand.resolve_params(&chat_cfg);
+        params.cache_salt = salt_b;
+        params.reuse_cache = true;
+        params.max_new_tokens = 4;
+        let thinking = cand.thinking_setup(&chat_cfg);
+        let plan = TurnPlan {
+            is_delta: false,
+            input_media: MediaCapabilities::NONE,
+            context_media: MediaCapabilities::NONE,
+            use_paged_attention: true,
+            decoder: DecoderPlan::Autoregressive,
+        };
+        let mut whole_args = WholeTurnArgs {
+            tokens: &short_prompt,
+            tokenizer: &tok,
+            eos_id: 0,
+            config: &chat_cfg,
+            params: &params,
+            thinking,
+            plan,
+            sink: None,
+            cancelled: None,
+            media: MediaInputs {
+                images: &[],
+                audio: &[],
+            },
+        };
+        let err_turn = ChatBackend::run_paged_turn(&mut cand, &mut whole_args)
+            .err()
+            .expect("run_paged_turn must decline when sibling grows during quiesce_for_reset");
+        assert!(
+            drain_hook_fired.load(Ordering::Acquire),
+            "(b) sibling growth must have been injected inside quiesce_for_reset"
+        );
+        assert!(
+            err_turn
+                .reason
+                .contains("Qwen4 paged KV pool restore declined"),
+            "expected paged restore headroom refusal on run_paged_turn, got: {}",
+            err_turn.reason
+        );
+    }
+
+    assert!(
+        cand.decoder.ssd_kv.is_some()
+            && cand.decoder.paged.is_none()
+            && !cand.paged_restore_pending,
+        "(b) run_paged_turn TOCTOU refusal must preserve Owner A's SsdKvPool"
+    );
+    assert!(
+        cand.decoder
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .check_writer_health()
+            .is_ok(),
+        "(b) Owner A's WriteBehind worker must remain alive and healthy"
+    );
+    assert_eq!(cand.ssd_kv_owner, Some((1, salt_a)));
+    assert!(cand.rows.contains_key(&1));
+    assert_eq!(cand.active_seq, None);
+
+    // 4. Owner A immediately continues warm on its STILL-LIVE `SsdKvPool`
+    //    (with +160 new tokens -> 404 tokens, forcing additional evictions and
+    //    async writes through the still-running `WriteBehind`) while matching
+    //    reference logits 100% bit-exact!
+    let evictions_before = cand.decoder.ssd_kv.as_ref().unwrap().stats().evictions;
+    let writes_before = cand.decoder.ssd_kv.as_ref().unwrap().stats().ssd_writes;
+
+    cand.activate_paged_seq(1).unwrap();
+    let mut a_turn2 = a_turn1.clone();
+    a_turn2.extend_from_slice(&cand_g1);
+    assert_eq!(a_turn2.len(), a_frontier);
+    a_turn2.extend(varied_tokens(160, 0x9E09_AF0A_B00B_C10C, c.vocab_size));
+
+    let (ref_c2, ref_p2, ref_g2, ref_d2) = run_paged_turn(&mut reference, &a_turn2, 4, salt_a);
+    let (cand_c2, cand_p2, cand_g2, cand_d2) = run_paged_turn(&mut cand, &a_turn2, 4, salt_a);
+    assert_eq!(
+        cand_c2, a_frontier,
+        "Owner A must resume warm from preserved SsdKvPool at exact frontier"
+    );
+    assert_eq!(ref_c2, a_frontier);
+    assert_eq!(cand_g2, ref_g2);
+    assert_logits_bit_exact(&cand_p2, &ref_p2, "Test 22 Owner A Turn 2 prefill");
+    for (i, (cl, rl)) in cand_d2.iter().zip(ref_d2.iter()).enumerate() {
+        assert_logits_bit_exact(cl, rl, &format!("Test 22 Owner A Turn 2 decode {i}"));
+    }
+    let stats_after = cand.decoder.ssd_kv.as_ref().unwrap().stats();
+    assert!(
+        stats_after.evictions > evictions_before && stats_after.ssd_writes > writes_before,
+        "Owner A continuation must exercise live evictions and async WriteBehind writes (evictions {} -> {}, writes {} -> {})",
+        evictions_before,
+        stats_after.evictions,
+        writes_before,
+        stats_after.ssd_writes
+    );
+    assert!(
+        cand.decoder
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .check_writer_health()
+            .is_ok()
+    );
+
+    // 5. Release sibling guard so headroom DOES pass, and verify via
+    //    `set_writer_shutdown_barrier_for_test` that
+    //    `deactivate_ssd_kv_for_incoming_turn` joins `SsdKvDetachedIo`
+    //    strictly OUTSIDE `pool_growth_lock()`, then runs Owner B's short turn
+    //    bit-exact on the restored `LayerKVPool`.
+    *injected_sibling.lock().unwrap() = None;
+    mlx_core::array::memory::clear_cache();
+    let live_after = memory::live_memory().expect("Metal live_memory must be readable");
+    let passing_ceiling = live_after
+        .active_bytes
+        .saturating_add(runway_bytes)
+        .saturating_add(128 << 20);
+    cand.memory_plan.hard_budget_bytes = passing_ceiling.saturating_add(reserves);
+
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    cand.decoder
+        .ssd_kv
+        .as_ref()
+        .unwrap()
+        .set_writer_shutdown_barrier_for_test(Arc::clone(&entered), Arc::clone(&release));
+
+    struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let (mu, cv) = &*self.0;
+            let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+            *go = true;
+            cv.notify_all();
+        }
+    }
+
+    cand.activate_paged_seq(2).unwrap();
+    reference.activate_paged_seq(2).unwrap();
+    let ((b_cached, b_prefill, b_gen, b_decode), lock_was_free) = std::thread::scope(|scope| {
+        let entered_obs = Arc::clone(&entered);
+        let release_obs = Arc::clone(&release);
+        let observer = scope.spawn(move || {
+            let _release_guard = ReleaseOnDrop(release_obs);
+            let (mu, cv) = &*entered_obs;
+            let mut reached = mu.lock().unwrap();
+            while !*reached {
+                let (guard, timeout) = cv
+                    .wait_timeout(reached, std::time::Duration::from_secs(10))
+                    .unwrap();
+                assert!(
+                    !timeout.timed_out(),
+                    "timed out waiting for detached SsdKvPool writer to reach shutdown barrier"
+                );
+                reached = guard;
+            }
+            // `deactivate_ssd_kv_for_incoming_turn` is actively joining
+            // `SsdKvDetachedIo`; `pool_growth_lock()` MUST already be unlocked.
+            paged::try_lock_pool_growth_for_test()
+        });
+
+        let turn_out = run_paged_turn(&mut cand, &short_prompt, 4, salt_b);
+        let unlocked = observer.join().expect("observer thread must not panic");
+        (turn_out, unlocked)
+    });
+
+    assert!(
+        lock_was_free,
+        "pool_growth_lock() must NOT be held while joining SsdKvDetachedIo in deactivate_ssd_kv_for_incoming_turn"
+    );
+    assert!(
+        cand.decoder.paged.is_some()
+            && cand.decoder.ssd_kv.is_none()
+            && !cand.paged_restore_pending
+            && cand.ssd_kv_owner.is_none(),
+        "passing short peer turn must cleanly restore LayerKVPool and drop SsdKvPool"
+    );
+    assert!(
+        !cand.rows.contains_key(&1),
+        "Owner A parked recurrent state must be released after committing SSD->paged swap"
+    );
+
+    let (_, ref_bp, ref_bg, ref_bd) = run_paged_turn(&mut reference, &short_prompt, 4, salt_b);
+    assert_eq!(b_cached, 0);
+    assert_eq!(b_gen, ref_bg);
+    assert_logits_bit_exact(&b_prefill, &ref_bp, "Test 22 Owner B restored prefill");
+    for (i, (cl, rl)) in b_decode.iter().zip(ref_bd.iter()).enumerate() {
+        assert_logits_bit_exact(cl, rl, &format!("Test 22 Owner B restored decode {i}"));
+    }
+}
