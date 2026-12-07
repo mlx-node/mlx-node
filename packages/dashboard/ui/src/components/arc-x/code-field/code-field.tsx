@@ -38,7 +38,7 @@ export interface CodeFieldProps {
   separator?: string;
   /** digits: 0-9. hex: 0-9 and A-F, typed or pasted lower case becomes upper case. Default digits. */
   charset?: CodeFieldCharset;
-  /** Controlled value without the separator. */
+  /** Controlled value, no separator: the typed characters in order, `length` long only once every cell holds one. */
   value: string;
   onChange?: (value: string) => void;
   description?: string;
@@ -66,6 +66,10 @@ function cleanCode(raw: string, charset: CodeFieldCharset): string {
     if (upper.length === 1 && (isAsciiDigit(upper) || (upper >= 'A' && upper <= 'F'))) out += upper;
   }
   return out;
+}
+
+function cellsOf(value: string, length: number): string[] {
+  return Array.from({ length }, (_, index) => value[index] ?? '');
 }
 
 /** Splits `length` cells into the given groups; a short or missing list puts the rest in a last group. */
@@ -263,7 +267,10 @@ export function CodeField({
   const still = useStaticMotion();
   const [scope, animate] = useAnimate<HTMLDivElement>();
   const inputRefs = useRef<(HTMLInputElement | null)[]>([]);
-  const values = Array.from({ length }, (_, index) => value[index] ?? '');
+  // An emptied cell keeps its place while `value` is still what these cells make; any other value fills from the start.
+  const [typed, setTyped] = useState<readonly string[]>(() => cellsOf(value, length));
+  const values = typed.length === length && typed.join('') === value.slice(0, length) ? typed : cellsOf(value, length);
+  if (values !== typed) setTyped(values);
   const sizes = groupSizes(length, groups);
   const hintId = description !== undefined && description.length > 0 ? `${generatedId}-description` : undefined;
   const hasError = error !== undefined && error.length > 0;
@@ -278,12 +285,12 @@ export function CodeField({
   // when it arrives from outside.
   const [ring, setRing] = useState({ x: 0, width: 0, shown: false, glide: false });
   // A paste fills several cells in one update; those characters land as a short left to right wave.
-  const [fill, setFill] = useState({ value, wave: false });
-  if (fill.value !== value) {
+  const [fill, setFill] = useState({ cells: values, wave: false });
+  if (fill.cells !== values) {
     let changed = 0;
     for (let index = 0; index < length; index += 1)
-      if ((fill.value[index] ?? '') !== (value[index] ?? '')) changed += 1;
-    setFill({ value, wave: changed > 1 });
+      if ((fill.cells[index] ?? '') !== (values[index] ?? '')) changed += 1;
+    setFill({ cells: values, wave: changed > 1 });
   }
   const lastError = useRef(error);
 
@@ -324,11 +331,16 @@ export function CodeField({
     lastError.current = error;
   }, [error, hasError, still, animate, scope]);
 
+  const commit = (next: string[]): void => {
+    setTyped(next);
+    onChange?.(next.join(''));
+  };
+
   const fillFrom = (index: number, characters: string): void => {
     const next = values.slice();
     const taken = characters.slice(0, length - index);
     for (let offset = 0; offset < taken.length; offset += 1) next[index + offset] = taken[offset];
-    onChange?.(next.join(''));
+    commit(next);
     focusAt(Math.min(index + taken.length, length - 1));
   };
 
@@ -337,7 +349,7 @@ export function CodeField({
     if (raw.length <= 1) {
       const next = values.slice();
       next[index] = raw;
-      onChange?.(next.join(''));
+      commit(next);
       if (raw.length === 1 && index < length - 1) focusAt(index + 1);
       return;
     }
@@ -363,13 +375,13 @@ export function CodeField({
       event.preventDefault();
       const next = values.slice();
       next[index - 1] = '';
-      onChange?.(next.join(''));
+      commit(next);
       focusAt(index - 1);
     }
     if (event.key === 'Delete' && values[index] !== '') {
       const next = values.slice();
       next[index] = '';
-      onChange?.(next.join(''));
+      commit(next);
     }
   };
 

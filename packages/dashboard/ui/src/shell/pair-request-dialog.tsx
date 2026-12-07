@@ -55,6 +55,14 @@ function oldestPending(requests: readonly IncomingPairRequest[]): IncomingPairRe
   return oldest;
 }
 
+/** The approved request whose PIN this Mac shows now, with that PIN. */
+function boundRequest(requests: readonly IncomingPairRequest[], session: PairingSessionInfo | null): Shown | null {
+  const id = session?.requestId ?? null;
+  if (session === null || id === null) return null;
+  const request = requests.find((item) => item.id === id && item.status === 'approved');
+  return request === undefined ? null : { request, session };
+}
+
 function sameRequest(a: IncomingPairRequest, b: IncomingPairRequest): boolean {
   return (
     a.status === b.status &&
@@ -128,7 +136,11 @@ export function PairRequestDialog(): ReactElement | null {
     closedId !== next.request.id &&
     !(liveStage === 'ended' && pending !== undefined);
   if (!open) {
-    if (pending !== undefined && pending.id !== next?.request.id) {
+    // A window made again after Approve opens on the PIN it showed: the request is no longer pending.
+    const bound = boundRequest(requests, host?.activePairing ?? null);
+    if (bound !== null && bound.request.id !== next?.request.id) {
+      next = bound;
+    } else if (pending !== undefined && pending.id !== next?.request.id) {
       next = { request: pending, session: null };
       setScope(host?.mode === 'control' ? 'control' : 'inference');
     }
