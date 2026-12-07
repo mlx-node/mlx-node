@@ -26,7 +26,7 @@ const FEATURES: BentoFeature[] = [
     size: 'tall',
     title: 'Chat with a local model',
     description: 'Attach text files, pictures and PDFs. Here the model reads a photo of a letter in Japanese.',
-    href: '/portato',
+    href: '#chat-work',
     visual: 'flow',
   },
   {
@@ -34,7 +34,7 @@ const FEATURES: BentoFeature[] = [
     size: 'regular',
     title: 'Every turn is measured',
     description: 'Speed, token use and failures, by model and time range.',
-    href: '/portato#control-panel',
+    href: '#control-panel',
     visual: 'flow',
   },
   {
@@ -42,7 +42,7 @@ const FEATURES: BentoFeature[] = [
     size: 'regular',
     title: 'It runs on your machine',
     description: 'The engine listens on 127.0.0.1 and asks for a token. The Control Panel opens no port.',
-    href: '/portato#local',
+    href: '#privacy',
     visual: 'flow',
   },
   {
@@ -108,7 +108,7 @@ export default function PortatoBento() {
   return (
     <FeatureBento
       title="Chat, coding work and a control panel in one app"
-      description="Portato bundles the engine, the mlx command and a coding agent. You need no Node.js and no terminal to start. Connect Gmail, and the local model can search, read and draft your mail; only you can send it. Each picture is Portato's own interface replaying data recorded from real sessions, not a benchmark. The answer arrives at its recorded speed; the thinking time and the download are shortened."
+      description="Each picture is Portato's own interface replaying data recorded from real sessions, not a benchmark. The answer arrives at its recorded speed; the thinking time and the download are shortened."
       features={FEATURES}
       visuals={VISUALS}
       animateIn={false}

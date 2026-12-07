@@ -1,4 +1,4 @@
-/** Model and platform tables of the landing page (C7) and the Portato builds of /portato (C'7). */
+/** Model and platform tables of the landing page (C7) and the Portato builds (C'7). */
 
 import type { MarkId } from '@/components/lobe-icons/marks';
 

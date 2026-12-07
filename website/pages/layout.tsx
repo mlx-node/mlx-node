@@ -11,12 +11,12 @@ import type { ReactNode } from 'react';
 // inside one is the app's own. Controls that only a script can run are hidden too, so nothing on the page is dead: the
 // header menu buttons (every page they open is in the footer and the docs nav), the package tab strip (the ten panels
 // stack, each under its own name, with a rule between two), the copy buttons and the theme switch, whose room at the end
-// of the footer bar goes back to the bar.
+// of the footer bar goes back to the bar. The footer of / shows its word still, without the marquee and its buttons.
 const NO_SCRIPT = `<style>
 [style*="opacity:0"]:not([data-portato-mock] *),[style*="opacity: 0"]:not([data-portato-mock] *){opacity:1!important;transform:none!important}
 .panel[data-state="inactive"]{display:block!important}
 .panel~.panel{margin-top:40px!important;padding-top:40px;border-top:1px solid var(--border)}
-[data-js-only],#repository [data-overflow],.site-top nav button,.theme-row,button[aria-label^="Copy"]:not([data-portato-mock] *),.void-md div[class*="language-"]>.copy{display:none!important}
+[data-js-only],#libraries [data-overflow],.site-top nav button,.theme-row,button[aria-label^="Copy"]:not([data-portato-mock] *),.void-md div[class*="language-"]>.copy{display:none!important}
 [data-nojs-only]{display:block!important}
 .site-bottom footer [class*="_bottom_"]{padding-right:0!important}
 </style>`;

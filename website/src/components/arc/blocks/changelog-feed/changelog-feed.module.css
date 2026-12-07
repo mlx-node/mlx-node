@@ -54,6 +54,7 @@
 .highlights li { display: grid; gap: 3px; }
 .highlightTitle { margin: 0; color: var(--foreground); font-size: var(--text-base); font-weight: 500; line-height: var(--leading-body); }
 .highlightText { margin: 0; color: var(--text-secondary); font-size: var(--text-sm); line-height: var(--leading-body); text-wrap: pretty; }
+.highlightMedia { margin-top: 10px; min-width: 0; }
 
 /* The change list opens in place: a native details element, so it opens without a script too. */
 .changes { min-width: 0; }

@@ -2,7 +2,7 @@ import { TypewriterTerminal } from '@/components/arc/typewriter-terminal/typewri
 import { quickstartCommands, quickstartSession } from '@/data/terminal-session';
 import type { CSSProperties } from 'react';
 
-import styles from './EngineIntro.module.css';
+import styles from './Terminal.module.css';
 
 /**
  * The terminal reads the app's code palette through its five color variables (E8), set on its root through the
@@ -18,7 +18,7 @@ const PALETTE = {
 } as CSSProperties;
 
 /**
- * The recorded quickstart session (C4). Sixteen rows hold the whole session at rest (three commands, their output with
+ * The recorded quickstart session. Sixteen rows hold the whole session at rest (three commands, their output with
  * one wrapped line, and the last prompt), so the npm install line stays in view after the replay. Its lines are typed
  * by script, so the window is empty in the server HTML: without JavaScript the <noscript> rule hides the terminal and
  * the three commands show as plain text instead.

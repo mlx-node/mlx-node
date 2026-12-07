@@ -1,5 +1,5 @@
 // Draws public/og.png, the one share image of the site (spec E6): satori lays it out as SVG, resvg renders the PNG.
-// Run from website/ after changing the text, the app icon or the logo: `node scripts/og.mjs`. Commit the PNG.
+// Run from website/ after changing the text or the app icon: `node scripts/og.mjs`. Commit the PNG.
 // No screenshot is used, so new captures do not need a new image.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -9,7 +9,6 @@ import satori from 'satori';
 
 const WIDTH = 1200;
 const HEIGHT = 630;
-const LOGO_HEIGHT = 40;
 
 const require = createRequire(import.meta.url);
 const file = (path) => readFileSync(new URL(path, import.meta.url));
@@ -19,11 +18,8 @@ const dataUri = (type, bytes) => `data:${type};base64,${Buffer.from(bytes).toStr
 const geist = readFileSync(require.resolve('@fontsource/geist/files/geist-latin-500-normal.woff'));
 const inter = readFileSync(require.resolve('@fontsource/inter/files/inter-latin-400-normal.woff'));
 
-// The app icon (a copy of packages/desktop/build/icon.png) and the wordmark drawn for dark pages (M and L in #f2f2f2).
+// The app icon, a copy of packages/desktop/build/icon.png.
 const icon = dataUri('image/png', file('../public/portato-icon.png'));
-const logoSvg = file('../../images/logo-dark.svg');
-const logo = dataUri('image/svg+xml', logoSvg);
-const logoWidth = Math.round((LOGO_HEIGHT * 828) / 226);
 
 const h = (type, style, children) => ({ type, props: { style, children } });
 const img = (src, width, height, style) => ({ type: 'img', props: { src, width, height, style } });
@@ -70,9 +66,8 @@ const tree = h(
         lineHeight: 1.4,
         color: '#b4b4b4',
       },
-      'A menu bar app for chat and coding work, built on the open source mlx-node engine.',
+      'A menu bar app for chat and coding work with models that run on your own Mac.',
     ),
-    img(logo, logoWidth, LOGO_HEIGHT, { position: 'absolute', left: 72, top: 500 }),
   ],
 );
 

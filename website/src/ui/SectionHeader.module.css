@@ -1,0 +1,50 @@
+.header {
+  display: grid;
+  gap: var(--space-4);
+  margin-bottom: var(--space-12);
+}
+
+.title {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-5);
+  min-width: 0;
+}
+
+/* With large text the icon goes above the title instead of pushing it past the edge. */
+.inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.aside {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+@media (min-width: 960px) {
+  .header {
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    align-items: end;
+    column-gap: var(--space-8);
+  }
+  .title {
+    grid-column: 1 / span 6;
+  }
+  .aside {
+    grid-column: 7 / span 6;
+  }
+  /* Beside the title the lead fills its six tracks; stacked, it keeps the 60ch of the landing's lead. */
+  .aside > p {
+    max-width: none;
+  }
+}
+
+@media (max-width: 559px) {
+  .header {
+    margin-bottom: var(--space-10);
+  }
+}

@@ -3,6 +3,43 @@
   color: var(--foreground);
 }
 
+/* The band's header in the split form of the page's other sections (ui/SectionHeader): from 960 px the h2 takes
+   tracks 1-6 and the description tracks 7-12, both on the row's last line; below, they stack with the lead at 60ch.
+   The selectors name the band's own header; the Arc file stays as installed. */
+.measured section > div > header {
+  grid-template-columns: minmax(0, 1fr);
+  align-items: end;
+  gap: var(--space-4);
+  margin-bottom: var(--space-12);
+}
+.measured section > div > header > h2 {
+  max-width: none;
+  font-size: clamp(var(--text-3xl), 4vw, var(--text-4xl));
+}
+.measured section > div > header > p {
+  max-width: 60ch;
+  justify-self: start;
+  line-height: var(--leading-body);
+}
+@media (min-width: 960px) {
+  .measured section > div > header {
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    column-gap: var(--space-8);
+  }
+  .measured section > div > header > h2 {
+    grid-column: 1 / span 6;
+  }
+  .measured section > div > header > p {
+    grid-column: 7 / span 6;
+    max-width: none;
+  }
+}
+@media (max-width: 559px) {
+  .measured section > div > header {
+    margin-bottom: var(--space-10);
+  }
+}
+
 /* Only drawn without JavaScript, where the band (and its heading) is hidden. */
 .plainHeader {
   display: grid;

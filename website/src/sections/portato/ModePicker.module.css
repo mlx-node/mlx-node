@@ -1,0 +1,22 @@
+/* The control above its note, as the Default permission mode row of the app's Settings › Coding. The wrapper takes
+   the app's body rules (its page color, the full height); this rule, one class stronger, clears them. */
+.picker:global(.portato) {
+  display: grid;
+  height: auto;
+  gap: var(--space-3);
+  min-width: 0;
+  background: none;
+}
+
+/* On a phone the control spans the column and its three modes share it, as in the app's narrow Settings page. */
+@media (max-width: 559.98px) {
+  .picker [role='group'] {
+    width: 100%;
+  }
+  .picker [role='group'] > div {
+    flex: 1;
+  }
+  .picker [role='group'] button {
+    flex: 1 1 0;
+  }
+}

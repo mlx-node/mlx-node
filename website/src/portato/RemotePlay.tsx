@@ -42,52 +42,65 @@ function Demos(props: { pair: Element; change: Element; at: number }) {
  */
 export default function RemotePlay() {
   useEffect(() => {
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-    const picture = document.querySelector<HTMLElement>(`[${PICTURE}]`);
-    if (picture === null || picture.getBoundingClientRect().top < window.innerHeight) return;
-    const pair = picture.querySelector(`[${SLOT}="pair"]`);
-    const change = picture.querySelector(`[${SLOT}="switch"]`);
-    if (pair === null || change === null) return;
-
-    const served = [pair, change].map((slot) => ({ slot, nodes: [...slot.childNodes] }));
-    for (const { slot } of served) slot.replaceChildren();
-    const root = createRoot(document.createElement('div'));
-    const draw = (at: number): void => root.render(<Demos pair={pair} change={change} at={at} />);
-    flushSync(() => draw(0));
-
-    let raf = 0;
-    let settle = 0;
-    let stopped = false;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (!entries.some((entry) => entry.isIntersecting)) return;
-        observer.disconnect();
-        picture.setAttribute(MOVING, '');
-        const start = performance.now();
-        let drawn = 0;
-        const tick = (now: number): void => {
-          if (stopped) return;
-          const at = Math.min(PLAY_MS, Math.floor((now - start) / TICK) * TICK);
-          if (at !== drawn) draw((drawn = at));
-          if (at < PLAY_MS) raf = requestAnimationFrame(tick);
-          else settle = window.setTimeout(() => picture.removeAttribute(MOVING), SETTLE_MS);
-        };
-        raf = requestAnimationFrame(tick);
-      },
-      // A picture taller than the window never shows 30 % of itself in a short window, so the share is of the smaller.
-      { threshold: Math.min(SEEN, (SEEN * window.innerHeight) / Math.max(1, picture.offsetHeight)) },
-    );
-    observer.observe(picture);
-
+    let stop: (() => void) | undefined;
+    let gone = false;
+    // A microtask, still before the next paint: flushSync inside an effect does not flush.
+    queueMicrotask(() => {
+      if (!gone) stop = play();
+    });
     return () => {
-      stopped = true;
-      observer.disconnect();
-      cancelAnimationFrame(raf);
-      clearTimeout(settle);
-      root.unmount();
-      for (const { slot, nodes } of served) slot.replaceChildren(...nodes);
-      picture.removeAttribute(MOVING);
+      gone = true;
+      stop?.();
     };
   }, []);
   return null;
+}
+
+function play(): (() => void) | undefined {
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return undefined;
+  const picture = document.querySelector<HTMLElement>(`[${PICTURE}]`);
+  if (picture === null || picture.getBoundingClientRect().top < window.innerHeight) return undefined;
+  const pair = picture.querySelector(`[${SLOT}="pair"]`);
+  const change = picture.querySelector(`[${SLOT}="switch"]`);
+  if (pair === null || change === null) return undefined;
+
+  const served = [pair, change].map((slot) => ({ slot, nodes: [...slot.childNodes] }));
+  for (const { slot } of served) slot.replaceChildren();
+  const root = createRoot(document.createElement('div'));
+  const draw = (at: number): void => root.render(<Demos pair={pair} change={change} at={at} />);
+  flushSync(() => draw(0));
+
+  let raf = 0;
+  let settle = 0;
+  let stopped = false;
+  const observer = new IntersectionObserver(
+    (entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      observer.disconnect();
+      picture.setAttribute(MOVING, '');
+      const start = performance.now();
+      let drawn = 0;
+      const tick = (now: number): void => {
+        if (stopped) return;
+        const at = Math.min(PLAY_MS, Math.floor((now - start) / TICK) * TICK);
+        if (at !== drawn) draw((drawn = at));
+        if (at < PLAY_MS) raf = requestAnimationFrame(tick);
+        else settle = window.setTimeout(() => picture.removeAttribute(MOVING), SETTLE_MS);
+      };
+      raf = requestAnimationFrame(tick);
+    },
+    // A picture taller than the window never shows 30 % of itself in a short window, so the share is of the smaller.
+    { threshold: Math.min(SEEN, (SEEN * window.innerHeight) / Math.max(1, picture.offsetHeight)) },
+  );
+  observer.observe(picture);
+
+  return () => {
+    stopped = true;
+    observer.disconnect();
+    cancelAnimationFrame(raf);
+    clearTimeout(settle);
+    root.unmount();
+    for (const { slot, nodes } of served) slot.replaceChildren(...nodes);
+    picture.removeAttribute(MOVING);
+  };
 }

@@ -3,7 +3,7 @@
    what changed: one entry per release, the page scrolls instead of a box, no subscribe form, and the server HTML holds
    every release and every change, so the page reads without a script. */
 
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { AnimatePresence, motion, useReducedMotion, type Transition, type Variants } from "motion/react";
 import { Check, ChevronDown } from "lucide-react";
 import { motionTokens } from "../../lib/motion-tokens";
@@ -17,7 +17,8 @@ export type ChangelogChange = {
   /** A link after the text, such as the pull request. */
   link?: { href: string; label: string; name: string };
 };
-export type ChangelogHighlight = { title: string; text: string };
+/** `media`: drawn under the text (the app's What's new demo of the highlight). */
+export type ChangelogHighlight = { title: string; text: string; media?: ReactNode };
 export type ChangelogRelease = {
   /** The element id of the release, also its anchor. */
   id: string;
@@ -110,6 +111,7 @@ function ReleaseRow({ release, filters, open, onToggle, fadeIn, reduce }: { rele
               {release.highlights.map((highlight) => <li key={highlight.title}>
                 <p className={styles.highlightTitle}>{highlight.title}</p>
                 <p className={styles.highlightText}>{highlight.text}</p>
+                {highlight.media !== undefined && <div className={styles.highlightMedia}>{highlight.media}</div>}
               </li>)}
             </ul>}
             <details className={styles.changes} open={open} onToggle={(event) => onToggle(release.id, event.currentTarget.open)}>

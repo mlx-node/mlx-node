@@ -1,14 +1,26 @@
-.tabs {
-  container-type: inline-size;
-  margin-top: var(--space-10);
+/* The recorded quickstart across the column, then what the engine does below it, then the packages. Beside the
+   terminal, the six features stood twice its height. */
+.engine {
+  display: grid;
+  gap: var(--space-16);
 }
 
-/* After a click (Repository.tsx marks it), a tab takes focus without the ring; keyboard focus keeps it. */
+.packages {
+  display: grid;
+  gap: var(--space-6);
+  margin-top: var(--space-16);
+}
+
+.tabs {
+  container-type: inline-size;
+}
+
+/* After a click (Libraries.tsx marks it), a tab takes focus without the ring; keyboard focus keeps it. */
 .tabs[data-pointer] [role='tab'] {
   --focus-outline: transparent;
 }
 
-/* The tab strip spans the column, so it ends where the map above and the code below end. Arc's strip is an inline
+/* The tab strip spans the column, so it ends where the code below ends. Arc's strip is an inline
    shell (it carries data-overflow) around a scroll viewport around the tablist; all three grow. From 940 px, where the
    ten tabs fit without scrolling. */
 /* Under 940 px the ten tabs do not fit one row. Instead of a strip that scrolls (and cuts a name at its edge), they

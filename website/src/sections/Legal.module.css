@@ -1,5 +1,11 @@
 /* The privacy policy and the terms of service: the changelog's reading column (Changelog.module.css) with prose
    sections. Lists and paragraphs take their roles from portato/portato.module.css. */
+
+/* The column is as wide as the prose (72ch), so the title and every section share both edges and no empty band sits
+   to the right of the text. The doubled class outranks the changelog column's width. */
+.column.column {
+  max-width: calc(72ch + 2 * var(--space-8));
+}
 .body {
   display: grid;
   gap: var(--space-12);

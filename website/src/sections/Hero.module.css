@@ -15,8 +15,8 @@
 }
 
 /* The hero's own gutter is 32 px, the sections' 24: from 560 to 1183 px the window reaches 8 px into it on each side,
-   so its frame starts on the same edge as every section below. From 1184 px it is 1120 wide, as the Work window on
-   /portato is. */
+   so its frame starts on the same edge as every section below. From 1184 px it is 1120 wide, as the Work window below
+   is. */
 @media (min-width: 560px) and (max-width: 1183.98px) {
   .shot {
     margin-inline: -8px;

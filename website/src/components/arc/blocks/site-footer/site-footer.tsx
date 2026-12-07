@@ -21,6 +21,8 @@ export interface SiteFooterLink {
 export interface SiteFooterColumn {
   title: string;
   links: SiteFooterLink[];
+  /** mlx-node local change (G1): columns next to each other with the same group sit under one shared title. */
+  group?: string;
 }
 
 export interface SiteFooterNewsletter {
@@ -179,11 +181,24 @@ export const SiteFooter = forwardRef<HTMLElement, SiteFooterProps>(function Site
     </div>
     <div className={styles.bottomEnd}>{statusNode}{socialNode}</div>
   </div>;
+  // mlx-node local change (G1): neighbouring columns of one group render under one title.
+  const units: { group?: string; columns: SiteFooterColumn[] }[] = [];
+  for (const column of columns) {
+    const last = units[units.length - 1];
+    if (column.group && last?.group === column.group) last.columns.push(column);
+    else units.push({ group: column.group, columns: [column] });
+  }
+  const columnBlock = (column: SiteFooterColumn, Title: "h2" | "h3") => <div key={column.title} className={styles.column}>
+    <Title>{column.title}</Title>
+    <ul>{column.links.map(link => <li key={link.label}><FooterLink link={link} onNavigate={onNavigate} /></li>)}</ul>
+  </div>;
   const columnNav = <nav className={styles.columns} aria-label="Footer">
-    {columns.map(column => <div key={column.title} className={styles.column}>
-      <h2>{column.title}</h2>
-      <ul>{column.links.map(link => <li key={link.label}><FooterLink link={link} onNavigate={onNavigate} /></li>)}</ul>
-    </div>)}
+    {units.map(unit => unit.group
+      ? <div key={unit.group} className={styles.group} style={{ gridColumn: `span ${unit.columns.length}` }}>
+        <h2 className={styles.groupTitle}>{unit.group}</h2>
+        {unit.columns.map(column => columnBlock(column, "h3"))}
+      </div>
+      : columnBlock(unit.columns[0], "h2"))}
   </nav>;
 
   if (variant === "minimal") {

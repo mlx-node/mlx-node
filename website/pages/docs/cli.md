@@ -9,7 +9,7 @@ description: 'The mlx command: download, convert and serve models, and run codin
 npm install --global @mlx-node/cli
 ```
 
-This gives you the `mlx` command. You need Node.js 22.19 or newer. [Portato](/portato) brings its own copy of the command at `~/.mlx-node/bin/mlx`.
+This gives you the `mlx` command. You need Node.js 22.19 or newer. [Portato](/) brings its own copy of the command at `~/.mlx-node/bin/mlx`.
 
 The shell samples on these pages use macOS and Linux shell syntax. On Windows, put each command on one line and write the model path in full.
 

@@ -9,7 +9,7 @@ description: 'Install the mlx command, download a small model and get a first an
 - On a Mac: Apple Silicon and macOS 26.2 or newer. The prebuilt binary does not load on older versions of macOS.
 - Linux arm64 and Windows ARM64 with an NVIDIA GPU are a preview. See [Platforms](/docs/platforms).
 
-If you want an app and not a terminal, [Portato](/portato) bundles everything on this page.
+If you want an app and not a terminal, [Portato](/) bundles everything on this page.
 
 ## Install
 
@@ -107,7 +107,7 @@ The repository is a monorepo: one app, ten packages and the native engine. Each 
 
 `@mlx-node/core` holds the internal native bindings. The packages above load it for you, so you do not install it yourself.
 
-[Portato](/portato) is the desktop app built from the same repository.
+[Portato](/) is the desktop app built from the same repository.
 
 ## Go deeper
 

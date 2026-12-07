@@ -1,10 +1,5 @@
-/* Parts of the /portato sections that the landing does not have. The box, the h2 and the text roles come from
-   ../landing.module.css. */
-
-/* The hero's media row has no gap above it in the centered layout; this spaces the capture from the meta line. */
-.heroShot {
-  margin-top: var(--space-16);
-}
+/* Parts of the Portato sections of / (and the prose of /privacy and /terms). The box, the h2 and the text roles come
+   from ../landing.module.css. */
 
 .stack {
   display: grid;
@@ -14,8 +9,25 @@
 
 .block {
   display: grid;
+  align-content: start;
   gap: var(--space-4);
   min-width: 0;
+}
+
+/* Two columns from 960 px, on the split header's tracks (1-6 and 7-12); stacked below. */
+.modes,
+.pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-10);
+}
+
+@media (min-width: 960px) {
+  .modes,
+  .pair {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: var(--space-8);
+  }
 }
 
 .list {
@@ -64,14 +76,6 @@
   }
 }
 
-/* With large text the icon goes above the title instead of pushing it past the edge. */
-.downloadTitle {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-5);
-}
-
 .icon {
   flex: none;
   width: 64px;
@@ -89,27 +93,10 @@ a.action {
   white-space: normal;
 }
 
-/* As on the landing hero (Hero.module.css): the window starts on the sections' 24 px edge from 560 to 1183 px. */
-@media (min-width: 560px) and (max-width: 1183.98px) {
-  .heroShot {
-    margin-inline: -8px;
-  }
-}
-
-/* The Work window is 1120 wide from 1184 px, like the hero window above it: it reaches 24 px past the 1072 px column
-   on each side, so both windows are drawn at the same size and scale. */
+/* The Work window is 1120 wide from 1184 px, like the hero's window: it reaches 24 px past the 1072 px column on each
+   side, so both windows are drawn at the same size and scale. */
 @media (min-width: 1184px) {
   .outdent {
     margin-inline: -24px;
-  }
-}
-
-@media (max-width: 559px) {
-  .heroShot {
-    margin-top: var(--space-10);
-  }
-
-  .downloadTitle {
-    gap: var(--space-4);
   }
 }

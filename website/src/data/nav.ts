@@ -3,9 +3,9 @@ import { packagesIn, type PackageRow } from './packages.ts';
 import type { HeaderSection } from './routes.ts';
 
 /**
- * The header's destinations (B2), as data. SiteTop turns the icon keys into icons and adds the app icon to the feature
- * card; scripts/check-site.mjs reads every href here, because a closed menu is not in the built HTML (J6). The `.ts`
- * extensions let plain node import this file.
+ * The header's destinations (B2), as data. SiteTop turns the icon keys into icons and the mark keys into the feature
+ * card's picture; scripts/check-site.mjs reads every href here, because a closed menu is not in the built HTML (J6). The
+ * `.ts` extensions let plain node import this file.
  */
 export interface NavLink {
   label: string;
@@ -19,7 +19,8 @@ export interface NavMenu {
   value: HeaderSection;
   label: string;
   groups: { title: string; links: NavLink[] }[];
-  feature?: { title: string; description: string; cta: string; href: string };
+  /** `mark` picks the card's picture in SiteTop: the app icon or the mlx-node mark. */
+  feature?: { title: string; description: string; cta: string; href: string; mark: 'app' | 'engine' };
 }
 
 export interface NavPage {
@@ -37,22 +38,45 @@ const packageLink = (row: PackageRow): NavLink => ({
 
 export const navItems: (NavMenu | NavPage)[] = [
   {
-    value: 'portato',
-    label: 'Portato',
+    value: 'product',
+    label: 'Product',
     groups: [
       {
-        title: 'The app',
+        title: 'Features',
         links: [
           {
-            label: 'What Portato does',
-            description: 'Chat, Work and the Control Panel',
-            href: '/portato',
-            icon: 'app',
+            label: 'Chat and Work',
+            description: 'A local model, or an agent in a folder',
+            href: '/#chat-work',
+            icon: 'chat',
           },
+          {
+            label: 'Control Panel',
+            description: 'Speed, sessions, models and caches',
+            href: '/#control-panel',
+            icon: 'panel',
+          },
+          {
+            label: 'Remote',
+            description: 'Use your bigger Mac from your laptop',
+            href: '/#remote',
+            icon: 'remote',
+          },
+          {
+            label: 'Privacy',
+            description: 'What stays on your Mac, and what leaves it',
+            href: '/#privacy',
+            icon: 'local',
+          },
+        ],
+      },
+      {
+        title: 'Get started',
+        links: [
           {
             label: 'Download',
             description: 'macOS, and two preview builds',
-            href: '/portato#download',
+            href: '/#download',
             icon: 'download',
           },
           {
@@ -75,6 +99,7 @@ export const navItems: (NavMenu | NavPage)[] = [
       description: 'Apple Silicon, macOS 26.2 or newer.',
       cta: 'Open the latest release',
       href: RELEASE,
+      mark: 'app',
     },
   },
   {
@@ -84,8 +109,15 @@ export const navItems: (NavMenu | NavPage)[] = [
       { title: 'Run models', links: packagesIn('run').map(packageLink) },
       { title: 'More jobs', links: packagesIn('more').map(packageLink) },
     ],
+    feature: {
+      title: 'mlx-node',
+      description: 'The open source engine inside Portato. Use it from the terminal, over HTTP or from TypeScript.',
+      cta: 'Read the quickstart',
+      href: '/docs',
+      mark: 'engine',
+    },
   },
-  { value: 'docs', label: 'Docs', href: '/docs' },
+  { value: 'docs', label: 'Docs', href: '/docs/portato' },
   { value: 'models', label: 'Models', href: '/docs/models' },
   { value: 'performance', label: 'Performance', href: '/docs/performance' },
 ];

@@ -1,25 +1,33 @@
-import { MlxMark } from '@/brand/MlxMark';
+import { FooterMarquee } from '@/components/arc/blocks/footer-marquee/footer-marquee';
 import { SiteFooter, type SiteFooterColumn } from '@/components/arc/blocks/site-footer/site-footer';
 import { ThemeSwitch, type Theme } from '@/components/arc/theme-switch/theme-switch';
-import { CONTRIBUTING, DOWNLOAD, ISSUES, LICENSE, NPM_ORG, RELEASES, REPO } from '@/data/links';
+import { CONTRIBUTING, ISSUES, LICENSE, NPM_ORG, RELEASES, REPO } from '@/data/links';
 import { packagesIn } from '@/data/packages';
+import { IslandIds } from '@/ui/IslandIds';
 import { useSyncExternalStore } from 'react';
 
 const pkg = (group: 'run' | 'more') => packagesIn(group).map((row) => ({ label: row.name, href: row.docs }));
 
+const NAME = 'Portato';
+const TAGLINE = 'Local models in your menu bar.';
+const ICON = <img src="/portato-icon.png" width={22} height={22} alt="" />;
+
 /** Every link of the header menus is here too, as static HTML, because a closed menu is not in the page (B3). */
 const COLUMNS: SiteFooterColumn[] = [
   {
-    title: 'Portato',
+    title: 'Product',
     links: [
-      { label: 'The app', href: '/portato' },
-      { label: 'Download', href: DOWNLOAD },
+      { label: 'Chat and Work', href: '/#chat-work' },
+      { label: 'Control Panel', href: '/#control-panel' },
+      { label: 'Remote', href: '/#remote' },
+      { label: 'Privacy', href: '/#privacy' },
+      { label: 'Download', href: '/#download' },
       { label: 'Guide', href: '/docs/portato' },
       { label: 'Changelog', href: '/changelog' },
     ],
   },
-  { title: 'Run models', links: pkg('run') },
-  { title: 'More jobs', links: pkg('more') },
+  { title: 'Run models', group: 'Libraries', links: pkg('run') },
+  { title: 'More jobs', group: 'Libraries', links: pkg('more') },
   {
     title: 'Reference',
     links: [
@@ -51,9 +59,16 @@ const LEGAL = [
   { label: 'Terms of service', href: '/terms' },
 ];
 
+const GITHUB = { label: 'GitHub', href: REPO, external: true };
+
+/** The marquee footer has no social links, so GitHub leads its Project column. */
+const MARQUEE_COLUMNS = COLUMNS.map((column) =>
+  column.title === 'Project' ? { ...column, links: [GITHUB, ...column.links] } : column,
+);
+
 /** GitHub is the social link beside these, so it is not repeated here or in the Project column. */
 const MINIMAL_LINKS = [
-  { label: 'Portato', href: '/portato' },
+  { label: 'Portato guide', href: '/docs/portato' },
   { label: 'Changelog', href: '/changelog' },
   { label: 'Quickstart', href: '/docs' },
   { label: 'npm', href: NPM_ORG },
@@ -84,33 +99,55 @@ function applyTheme(next: Theme) {
 }
 
 /**
- * The footer of every page, and under it the theme switch: neither Arc block has a slot for a control. Both sit in the
- * page's column (style.css); `wide` gives them the docs column instead.
+ * The footer of every page. On / it is Arc's footer-marquee, with the theme switch in its bottom row. Elsewhere it is
+ * Arc's site-footer with the theme switch under it, as that block has no slot for a control; both sit in the page's
+ * column (style.css), and `wide` gives them the docs column instead.
  */
-export default function SiteBottom({ variant, wide = false }: { variant: 'columns' | 'minimal'; wide?: boolean }) {
+export default function SiteBottom({
+  variant,
+  wide = false,
+}: {
+  variant: 'marquee' | 'columns' | 'minimal';
+  wide?: boolean;
+}) {
   const theme = useSyncExternalStore(subscribe, readTheme, serverTheme);
+  const switcher = <ThemeSwitch theme={theme} variant="rise" onThemeChange={applyTheme} />;
+  if (variant === 'marquee')
+    return (
+      <IslandIds name="site-bottom">
+        <div className="site-bottom-marquee">
+          <FooterMarquee
+            wordmark={NAME}
+            mark={ICON}
+            tagline={TAGLINE}
+            columns={MARQUEE_COLUMNS}
+            legal={LEGAL}
+            company={NAME}
+            location={null}
+            year={__YEAR__}
+            tools={switcher}
+          />
+        </div>
+      </IslandIds>
+    );
   return (
-    <div className="site-bottom" data-wide={wide || undefined}>
-      <SiteFooter
-        variant={variant}
-        brand={{
-          name: 'mlx-node',
-          href: '/',
-          // The same lockup as the header: the mark, then the name link, which carries the name (the mark is hidden).
-          mark: <MlxMark height={22} />,
-        }}
-        tagline="Portato, and the engine and libraries behind it."
-        columns={COLUMNS}
-        links={MINIMAL_LINKS}
-        legal={LEGAL}
-        socials={[{ label: 'GitHub', href: REPO, external: true }]}
-        newsletter={null}
-        status={null}
-        year={__YEAR__}
-      />
-      <div className="theme-row">
-        <ThemeSwitch theme={theme} variant="rise" onThemeChange={applyTheme} />
+    <IslandIds name="site-bottom">
+      <div className="site-bottom" data-wide={wide || undefined}>
+        <SiteFooter
+          variant={variant}
+          // The same lockup as the header: the icon, then the name link, which carries the name.
+          brand={{ name: NAME, href: '/', mark: ICON }}
+          tagline={TAGLINE}
+          columns={COLUMNS}
+          links={MINIMAL_LINKS}
+          legal={LEGAL}
+          socials={[GITHUB]}
+          newsletter={null}
+          status={null}
+          year={__YEAR__}
+        />
+        <div className="theme-row">{switcher}</div>
       </div>
-    </div>
+    </IslandIds>
   );
 }

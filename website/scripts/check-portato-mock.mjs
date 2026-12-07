@@ -23,17 +23,18 @@
 //    and is in dist/client as public/ holds it. The whole photo (FULL_PICTURES, the hover card's and the viewer's) is
 //    in dist/client as public/ holds it, is named by a client script and by no HTML file, so no page loads it up front.
 // 4. Budget (design section 6). The main CSS (every stylesheet but the frame's), raw and gzip, against today's
-//    182,032 B and 32,400 B plus the budget; the mocks' share of the HTML of / and /portato (the page against itself
+//    182,032 B and 32,400 B plus the budget; the mocks' share of the HTML of / (the page against itself
 //    with its mocks removed); no highlighter worker or Shiki file in dist/client. No client script holds a mock but the
 //    Control Panel frame's chunk (PanelViews-*.js), and only the frame page's island (PanelFrame-*.js) names that
 //    chunk, so no other page loads the frame's code. The frame's chunk, its stylesheet and panel-frame.html have
-//    budgets of their own. Two other scripts hold code of the app. The picture island (src/portato/LivePictures.tsx,
-//    the live photo tile): on / and /portato, the chunks it loads that the page's other islands do not (read from the
+//    budgets of their own. Other scripts hold code of the app. The picture island (src/portato/LivePictures.tsx,
+//    the live photo tile): on /, the chunks it loads that the page's other islands do not (read from the
 //    build manifest; the bento island is not counted among those others) have a budget. The bento island
 //    (src/portato/BentoPlay.tsx, which plays the bento's pictures and draws the app's NumberValue for the count-up):
 //    on /, the chunks it loads that no other island of the page does have a budget, and no other page has it.
-//    The tour island of /portato (src/sections/portato/ControlPanel.tsx: the control, the frame's box and what the
-//    two say to each other) has a budget for the chunks it loads that no other island of the page does.
+//    The tour island of / (src/sections/portato/ControlPanel.tsx: the control, the frame's box and what the
+//    two say to each other) has a budget for the chunks it loads that no other island of the page does, and so do
+//    the What's new island of / (the app's tour and demos) and the changelog island of /changelog.
 // 5. The Control Panel's data (src/data/control-panel.json, design 3 and 5). The glue that puts the Metrics and
 //    session pages and the shell together (src/portato/cp) holds the labels and the motion lines the app's files
 //    hold, and the app's session facts are the 13 the glue knows. Every label the frame turns off (limits.ts) is in
@@ -633,8 +634,15 @@ const CSS_TODAY = { raw: 182_032, gzip: 32_400 };
 // section's own, 1,072 B), which left 1,708 B of room; gzip was 85.2 kB, under its limit, and stays.
 // 2026-12-07: raw raised by 6,000 B for the Chat thread's look (#509): the tool-call, reasoning-block and event-row
 // styles the Chat mock draws add 5,595 B, to 515,767 B in all, 2,265 B under the limit; gzip is 86.0 kB and stays.
-const CSS_BUDGET = { raw: 336_000, gzip: 55_000 };
-const HTML_BUDGET = { '/index.html': { raw: 180_000, gzip: 30_000 }, '/portato.html': { raw: 260_000, gzip: 40_000 } };
+// 2026-12-07: / became the one Portato page (it took /portato's sections) and gained the What's new tour, the
+// permission modes' edit example (the app's permission card), the changelog's demos and the Arc Pro footer-marquee:
+// 548,676 B (91,285 B gzip), from 515,767 B (86.0 kB). Raw raised by 34,000 B (3,356 B of room left), gzip by 4,500 B
+// (615 B left).
+const CSS_BUDGET = { raw: 370_000, gzip: 59_500 };
+// 2026-12-07: /portato's limits (260,000 B raw, 40,000 B gzip) are gone with the page; / holds its pictures now, and
+// the edit example's three frames: 256,413 B raw (30,254 B gzip), from 154,337 B (19.1 kB). Raised from 180,000 B and
+// 30,000 B.
+const HTML_BUDGET = { '/index.html': { raw: 270_000, gzip: 32_000 } };
 
 const assets = readdirSync(join(DIST, 'assets'));
 /** The Control Panel frame's own files: they load only inside /panel-frame (design 5 B). */
@@ -759,7 +767,7 @@ const BENTO_ISLAND = 'src/portato/BentoPlay.tsx';
 const BENTO_BUDGET = { raw: 18_500, gzip: 7_600 };
 const pictureSizes = [];
 if (manifest[PICTURE_ISLAND] === undefined) fail('budget', `the build manifest has no ${PICTURE_ISLAND}`);
-for (const where of ['/index.html', '/portato.html']) {
+for (const where of ['/index.html']) {
   const page = pages.find((item) => item.where === where);
   if (page === undefined) continue;
   const ids = islandIds(page.html);
@@ -801,8 +809,9 @@ for (const { where, html } of pages) {
     fail('budget', `the bento island adds ${gzip} B gzip to ${where}, over ${BENTO_BUDGET.gzip}`);
 }
 
-// The tour island's own script on /portato: the chunks it loads that no other island of the page loads (the control,
-// the frame's box and its height spring, protocol.ts). Measured on 2026-12-01 at 8,384 B raw and 3,647 B gzip, plus
+// The tour island's own script on / (on /portato until 2026-12-07): the chunks it loads that no other island of the
+// page loads (the control, the frame's box and its height spring, protocol.ts). Measured on 2026-12-01 at 8,384 B raw
+// and 3,647 B gzip, plus
 // about 8 %; the still tour before it was 7,592 B and 3,192 B. All island script of /portato together grew by 859 B
 // (494 B gzip): motion and Arc's SegmentedControl were on the page already.
 const TOUR_ISLAND = 'src/sections/portato/ControlPanel.tsx';
@@ -812,8 +821,8 @@ if (manifest[TOUR_ISLAND] === undefined) fail('budget', `the build manifest has 
 for (const { where, html } of pages) {
   const keys = islandIds(html).map((id) => [`${id}.tsx`, `${id}.ts`].find((key) => manifest[key] !== undefined));
   const has = keys.includes(TOUR_ISLAND);
-  if (where !== '/portato.html') {
-    if (has) fail('budget', `${where} has the tour island: only /portato frames the Control Panel`);
+  if (where !== '/index.html') {
+    if (has) fail('budget', `${where} has the tour island: only / frames the Control Panel`);
     continue;
   }
   if (!has) {
@@ -828,6 +837,33 @@ for (const { where, html } of pages) {
   if (raw > TOUR_BUDGET.raw) fail('budget', `the tour island adds ${raw} B raw to ${where}, over ${TOUR_BUDGET.raw}`);
   if (gzip > TOUR_BUDGET.gzip)
     fail('budget', `the tour island adds ${gzip} B gzip to ${where}, over ${TOUR_BUDGET.gzip}`);
+}
+
+// The app's What's new demos: the What's new island of / (its tour and five demos, loaded when the section comes into
+// view) and the changelog island, which plays them under their highlights. Each one's own script on its page: the
+// chunks it loads that no other island of the page loads. Measured on 2026-12-07 at 100,917 B raw and 35.9 kB gzip
+// (the tour) and 23,366 B and 9,016 B (the changelog), plus about 8 %. The changelog's player and the demos
+// (highlight-play.tsx, 307,345 B raw, 109,598 B gzip) load on demand, only when a stage is below the window and
+// motion is allowed, so they are not counted.
+const DEMO_ISLANDS = [
+  { where: '/index.html', key: 'src/sections/portato/WhatsNewTour.tsx', raw: 109_000, gzip: 38_800 },
+  { where: '/changelog.html', key: 'src/sections/Changelog.tsx', raw: 25_300, gzip: 9_800 },
+];
+const demoSizes = [];
+for (const island of DEMO_ISLANDS) {
+  const page = pages.find((item) => item.where === island.where);
+  if (manifest[island.key] === undefined || page === undefined) {
+    fail('budget', `no ${island.key} on ${island.where}`);
+    continue;
+  }
+  const keys = islandIds(page.html).map((id) => [`${id}.tsx`, `${id}.ts`].find((key) => manifest[key] !== undefined));
+  const { raw, gzip } = ownScript(
+    island.key,
+    keys.filter((key) => key !== island.key),
+  );
+  demoSizes.push(`${island.key} on ${island.where} ${raw} B (${kB(gzip)} gzip)`);
+  if (raw > island.raw) fail('budget', `${island.key} adds ${raw} B raw to ${island.where}, over ${island.raw}`);
+  if (gzip > island.gzip) fail('budget', `${island.key} adds ${gzip} B gzip to ${island.where}, over ${island.gzip}`);
 }
 
 const FRAME_HTML_BUDGET = 6_000;
@@ -1682,7 +1718,8 @@ console.log(
 for (const line of frameSizes) console.log(`check-portato-mock: frame ${line}`);
 for (const line of pictureSizes) console.log(`check-portato-mock: picture island on ${line}`);
 if (bentoSize !== '') console.log(`check-portato-mock: bento island on /index.html ${bentoSize}`);
-if (tourSize !== '') console.log(`check-portato-mock: tour island on /portato.html ${tourSize}`);
+if (tourSize !== '') console.log(`check-portato-mock: tour island on /index.html ${tourSize}`);
+for (const line of demoSizes) console.log(`check-portato-mock: demo island ${line}`);
 console.log(
   `check-portato-mock: control panel: ${needleCount} glue labels and ${SESSION_FACTS} session facts equal to the ` +
     `app's; ${modelStrings} model strings name only the two models; ${speedCount} speeds in their bands`,

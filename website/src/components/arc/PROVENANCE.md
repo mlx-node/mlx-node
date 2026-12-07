@@ -86,10 +86,11 @@ Do not copy them out of this project. Each file keeps its Arc Pro notice.
 | typewriter-terminal | `typewriter-terminal/typewriter-terminal.tsx`, `typewriter-terminal/typewriter-terminal.module.css` |
 | toc-progress | `toc-progress/toc-progress.tsx`, `toc-progress/toc-progress.module.css` |
 | orbit-logos | `orbit-logos/orbit-logos.tsx`, `orbit-logos/orbit-logos.module.css` |
+| footer-marquee (block) | `blocks/footer-marquee/footer-marquee.tsx`, `blocks/footer-marquee/footer-marquee-data.ts`, `blocks/footer-marquee/footer-marquee.module.css` (fetched 2026-12-07) |
 
 One Pro item also ships a file under `lib/`: `feature-bento` ships `lib/media.ts`, the same file the free registry
 ships (compared by reading with the free `hero-section` item), so the free copy above stays and no Pro file lives
-outside the five Pro folders.
+outside the six Pro folders.
 
 ## Local changes
 
@@ -112,7 +113,7 @@ outside the five Pro folders.
   | `.punctuation` | `color: var(--text-secondary);` | `color: var(--syn-punctuation);` |
   | the seven `:global(:root[data-theme="dark"]) .<class>` lines | one `oklch(...)` color each | removed |
 
-- None of the eleven Pro files came with a notice, so each got this comment as its first line, or as its second line
+- None of the fourteen Pro files came with a notice, so each got this comment as its first line, or as its second line
   after a `"use client";` directive:
 
   ```
@@ -131,6 +132,26 @@ outside the five Pro folders.
     .columns { grid-template-columns: repeat(5, minmax(0, 1fr)); }
   }
   ```
+
+- `blocks/site-footer/site-footer.tsx` and `.module.css` (G1): a column takes an optional `group`. Columns next to each
+  other with the same group render as one `.group` box spanning their tracks, with the group as its `<h2>` and each
+  column's title as an `<h3>`. The columns become row subgrids, so every top-level title sits in the first row and a
+  group's column titles in the second; below 960 px of footer width the grid packs `dense`. Without `group` the footer
+  renders as shipped, apart from the subgrid rows. The rules are at the end of the stylesheet under a `G1` comment.
+
+- `blocks/changelog-feed/changelog-feed.tsx` and `.module.css`: a highlight takes an optional `media?: ReactNode`,
+  drawn under its text in a `.highlightMedia` box (`margin-top: 10px; min-width: 0`). `/changelog` puts a highlight's
+  What's new demo there. Without `media` the block renders as shipped.
+
+- `blocks/footer-marquee/` (Arc Pro): the footer of `/`. Each change carries a `Local (Fn)` comment; the CSS ones are
+  at the end of the stylesheet, after `---- Local changes, listed in PROVENANCE.md ----`.
+
+  | | Kind | Upstream | Here |
+  | --- | --- | --- | --- |
+  | F1 | TSX + CSS | the brand name has the star before it | new prop `mark?: ReactNode`, drawn in its place (the star when unset) |
+  | F2 | TSX + CSS | four columns of `<h3>` titles beside the brand | `group` on a column, as G1 above (group `<h3>`, column `<h4>`); the brand sits above five columns at every width, three below 880 px and two below 560 px, packed `dense` |
+  | F3 | TSX | the bottom row's actions are the pause button and Back to top | new prop `tools?: ReactNode`, drawn first among the actions (the site's theme switch) |
+  | F4 | TSX | without a script the marquee shows its first frame and dead buttons | the still word is in the HTML too, `data-nojs-only`; the marquee and the actions are `data-js-only` (the layout's `<noscript>` rules show and hide them) |
 
 - `blocks/feature-bento/feature-bento.tsx` (Arc Pro): one new prop, `animateIn?: boolean` (default `true`), so the
   landing's bento can be static HTML with no script. With `false` a cell passes `initial={false}` and no `animate`, so
@@ -196,11 +217,11 @@ Nothing else in this folder differs from what the registry and the Arc MCP tool 
 
 ## Portato's own components
 
-The Portato pictures on `/` and `/portato` (`src/portato/`) are drawn at build time with the Control Panel's own
+The Portato pictures on `/` (`src/portato/`) are drawn at build time with the Control Panel's own
 components, imported from `packages/dashboard/ui/src/`, not copied here. The Arc files they reach are the Control
 Panel's free (MIT) copies in `packages/dashboard/ui/src/components/arc/`, listed in that folder's `PROVENANCE.md`. Of
-those pictures only the HTML and CSS ship, except the photo tile of a sent picture: the picture island of `/` and
-`/portato` (`src/portato/LivePictures.tsx`) draws the app's live tile, with its hover card and picture viewer, so it
+those pictures only the HTML and CSS ship, except the photo tile of a sent picture: the picture island of `/`
+(`src/portato/LivePictures.tsx`) draws the app's live tile, with its hover card and picture viewer, so it
 ships as client script:
 
 | From `packages/dashboard/ui/src/components/` | License |
@@ -217,7 +238,33 @@ part of the app live, the value of a stat tile while it counts up, so that part 
 | `arc/`: `animated-counter`, `motion-tokens.ts` | Arc free items, MIT (that folder's `LICENSE`) |
 | `arc-x/`: `number-value` (with `parse-numeric.ts`), `swap-text`, `motion/use-entrance.ts`, `motion/use-static-motion.ts` | the Control Panel's own code, MIT |
 
-The Control Panel of `/portato`'s tour (Overview, three Metrics tabs, a session, Models and Engine) is different: it
+The permission mode picker of `/` (`src/sections/portato/ModePicker.tsx`) is the control and note of the app's
+Settings › Coding, live, so it ships as client script with the app's mode words (`lib/chat-strings.ts`) and the
+settings stylesheet:
+
+| From `packages/dashboard/ui/src/components/` | License |
+| --- | --- |
+| `arc/`: `segmented-control`, `motion-tokens.ts` | Arc free items, MIT (that folder's `LICENSE`) |
+| `arc-x/`: `motion/motion.ts`, `motion/use-static-motion.ts` | the Control Panel's own code, MIT |
+
+The What's new section of `/` (`src/sections/portato/WhatsNewTour.tsx`) is the app's What's new window, live: its
+tour and five of its demos, so it ships as client script. `/changelog` (`src/portato/HighlightDemo.tsx`) plays the
+same demos once under their highlights, from the same chunk:
+
+| From `packages/dashboard/ui/src/` | License |
+| --- | --- |
+| `components/arc/`: `badge`, `button`, `expanding-button-group`, `lib/arc-provider.tsx`, `motion-tokens.ts` | Arc free items, MIT (that folder's `LICENSE`) |
+| `components/arc-x/feature-tour/`: `feature-tour.tsx`, `feature-tour.module.css` | adapted from the Arc Pro block `ai-feature-launch` (the file's own comment): Arc Pro license, not MIT |
+| `components/arc-x/`: `code-panel`, `load-card`, `model-badge`, `route-line`, `server-chip`, `motion/`; `shell/whats-new-demos.tsx`, `shell/remote-demo.tsx` | the Control Panel's own code, MIT |
+
+The code in the code preview demo is colored at build time (`src/build/code-tokens.ts`, with the app's Shiki theme),
+so no highlighter ships.
+
+The permission modes of `/` show one edit in each mode with the app's Chat thread and permission card
+(`src/portato/ModeExamples.tsx`). Those are pictures: only their HTML and CSS ship, and the mode picker's script
+only shows one and hides the others.
+
+The Control Panel of the tour on `/` (Overview, three Metrics tabs, a session, Models and Engine) is different: it
 runs in the browser, live on example data, inside the page `/panel-frame` (`src/portato/cp/`), so its script ships in
 one chunk, `PanelViews-*.js`, which only that page loads. It holds, as client script:
 

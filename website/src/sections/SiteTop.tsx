@@ -2,14 +2,18 @@ import { MlxMark } from '@/brand/MlxMark';
 import { MegaMenuMorph, type MegaMenuItem, type MegaMenuLink } from '@/components/arc/mega-menu-morph/mega-menu-morph';
 import { navActions, navItems, type NavLink } from '@/data/nav';
 import type { HeaderSection } from '@/data/routes';
+import { IslandIds } from '@/ui/IslandIds';
 import {
-  AppWindow,
   BookOpen,
   Bot,
   Download,
+  Gauge,
   GraduationCap,
   History,
+  LaptopMinimal,
   ListOrdered,
+  LockKeyhole,
+  MessageSquareCode,
   MessagesSquare,
   Mic,
   ScanText,
@@ -22,7 +26,10 @@ import {
 import { type FocusEvent, useEffect, useState } from 'react';
 
 const ICONS: Record<string, LucideIcon> = {
-  app: AppWindow,
+  chat: MessageSquareCode,
+  panel: Gauge,
+  remote: LaptopMinimal,
+  local: LockKeyhole,
   download: Download,
   guide: BookOpen,
   changelog: History,
@@ -48,7 +55,12 @@ const withIcon = (link: NavLink): MegaMenuLink => {
   };
 };
 
-/** The destinations come from data/nav.ts; the icons and the app icon on the feature card are added here. */
+const MARKS = {
+  app: <img src="/portato-icon.png" width={48} height={48} alt="" />,
+  engine: <MlxMark height={28} className="nav-mark" />,
+};
+
+/** The destinations come from data/nav.ts; the icons and the feature cards' pictures are added here. */
 const ITEMS: MegaMenuItem[] = navItems.map((item) =>
   'href' in item
     ? item
@@ -57,15 +69,20 @@ const ITEMS: MegaMenuItem[] = navItems.map((item) =>
         label: item.label,
         groups: item.groups.map((group) => ({ title: group.title, links: group.links.map(withIcon) })),
         feature: item.feature
-          ? { ...item.feature, media: <img src="/portato-icon.png" width={48} height={48} alt="" /> }
+          ? {
+              title: item.feature.title,
+              description: item.feature.description,
+              cta: item.feature.cta,
+              href: item.feature.href,
+              media: MARKS[item.feature.mark],
+            }
           : undefined,
       },
 );
 
-const MLX_BRAND = { name: 'mlx-node', href: '/', mark: <MlxMark height={22} className="site-mark" /> };
-const PORTATO_BRAND = {
+const BRAND = {
   name: 'Portato',
-  href: '/portato',
+  href: '/',
   mark: <img src="/portato-icon.png" width={22} height={22} alt="" />,
 };
 
@@ -83,7 +100,7 @@ const closeSheetOnLeave = (event: FocusEvent<HTMLDivElement>) => {
 
 /**
  * The header of every page: Arc mega-menu-morph with the app and library menus. The island boundary carries a string
- * and a boolean; the icons and the mark are built here. No onNavigate is passed, so every destination is a plain link.
+ * and a boolean; the icons and the marks are built here. No onNavigate is passed, so every destination is a plain link.
  * The bar sits in the page's column (style.css); `wide` gives it the docs column instead.
  */
 export default function SiteTop({ current, wide = false }: { current?: HeaderSection; wide?: boolean }) {
@@ -92,15 +109,22 @@ export default function SiteTop({ current, wide = false }: { current?: HeaderSec
   const [ready, setReady] = useState(false);
   useEffect(() => setReady(true), []);
   return (
-    <div className="site-top" data-ready={ready || undefined} data-wide={wide || undefined} onBlur={closeSheetOnLeave}>
-      <MegaMenuMorph
-        brand={current === 'portato' ? PORTATO_BRAND : MLX_BRAND}
-        items={ITEMS}
-        current={current}
-        actions={navActions}
-        collapseBelow="auto"
-        label="Main"
-      />
-    </div>
+    <IslandIds name="site-top">
+      <div
+        className="site-top"
+        data-ready={ready || undefined}
+        data-wide={wide || undefined}
+        onBlur={closeSheetOnLeave}
+      >
+        <MegaMenuMorph
+          brand={BRAND}
+          items={ITEMS}
+          current={current}
+          actions={navActions}
+          collapseBelow="auto"
+          label="Main"
+        />
+      </div>
+    </IslandIds>
   );
 }

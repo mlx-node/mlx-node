@@ -437,12 +437,17 @@ Arc Pro (https://uiarc.dev)
 The Arc Pro license is at https://uiarc.dev/license.
 
 The website components in website/src/components/arc/mega-menu-morph,
-typewriter-terminal, toc-progress, orbit-logos and blocks/feature-bento
-are Arc Pro source, used as part of the project website. The Control
+typewriter-terminal, toc-progress, orbit-logos, blocks/feature-bento and
+blocks/footer-marquee are Arc Pro source, used as part of the project
+website. The Control
 Panel chart in packages/dashboard/ui/src/components/arc-x/activity-terrain/
 is adapted from the Arc Pro block activity-terrain and ships in the
 Portato app and, as client script, in the Control Panel tour of the
-project website (its /panel-frame page).
+project website (its /panel-frame page). The feature tour in
+packages/dashboard/ui/src/components/arc-x/feature-tour/ is adapted from
+the Arc Pro block ai-feature-launch and ships in the Portato app's What's
+new window and, as client script, on the project website's home page and
+changelog.
 These files are not covered by this repository's MIT license and may not
 be redistributed apart from this project. Each website file keeps its Arc
 Pro notice. The files are listed in website/src/components/arc/PROVENANCE.md

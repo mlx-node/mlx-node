@@ -1,0 +1,238 @@
+/* Arc Pro (https://uiarc.dev). Licensed under the Arc Pro license, https://uiarc.dev/license.
+   Not covered by this repository's MIT license. */
+.root {
+  container: marquee-footer / inline-size;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+  color: var(--foreground);
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
+  letter-spacing: var(--tracking-body);
+  line-height: var(--leading-body);
+}
+
+.top {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: 48px;
+  padding: 56px 56px 8px;
+}
+
+.brand { display: grid; align-content: start; gap: 14px; }
+
+.brandName {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-lg);
+  font-weight: 500;
+  letter-spacing: var(--tracking-body);
+}
+
+.brandName .star { width: 16px; height: 16px; }
+
+.brand p {
+  max-width: 28ch;
+  margin: 0;
+  color: var(--text-secondary);
+  text-wrap: pretty;
+}
+
+.columns {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 24px;
+}
+
+.column h3 {
+  margin: 0 0 14px;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  font-weight: 400;
+}
+
+.column ul { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+
+.link,
+.legalLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--foreground);
+  font: inherit;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.link span,
+.legalLink span {
+  background: linear-gradient(currentColor, currentColor) 0 100% / 0 1px no-repeat;
+  transition: background-size var(--duration-standard) var(--ease-standard);
+}
+
+.external { color: var(--text-muted); transition: transform var(--duration-fast) var(--ease-standard); }
+
+@media (hover: hover) and (pointer: fine) {
+  .link:hover span,
+  .legalLink:hover span { background-size: 100% 1px; }
+  .link:hover .external { transform: translate(1px, -1px); }
+}
+
+/* The marquee bleeds across the card edges. Only transform changes per frame. */
+.marquee {
+  position: relative;
+  overflow: hidden;
+  padding: 28px 0 20px;
+  cursor: grab;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.marquee[data-dragging] { cursor: grabbing; }
+
+.track {
+  display: flex;
+  width: max-content;
+  will-change: transform;
+}
+
+.copy { display: flex; flex: none; }
+
+.item {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: .16em;
+  padding-right: .16em;
+  font-family: var(--font-display);
+  font-size: 17cqi;
+  font-weight: 500;
+  line-height: .9;
+  letter-spacing: -.055em;
+  white-space: nowrap;
+}
+
+.solid { display: inline-block; color: var(--foreground); }
+
+/* Every other word recedes, so the loop reads as one word passing rather than a repeated block. */
+.ghost { color: color-mix(in oklab, var(--foreground) 16%, var(--surface)); }
+
+.star {
+  display: block;
+  flex: none;
+  width: .42em;
+  height: .42em;
+  color: var(--accent);
+}
+
+.staticMark {
+  overflow: hidden;
+  text-align: center;
+  padding: 28px 56px 20px;
+  font-family: var(--font-display);
+  font-size: 17cqi;
+  font-weight: 500;
+  line-height: .9;
+  letter-spacing: -.055em;
+  white-space: nowrap;
+}
+
+.bottom {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 24px;
+  margin: 0 56px;
+  border-top: 1px solid var(--border);
+  padding: 18px 0 22px;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+.bottom p { margin: 0; }
+
+.legal { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0; padding: 0; list-style: none; }
+.legalLink { color: var(--text-secondary); }
+
+.clock { font-variant-numeric: tabular-nums; }
+/* Holds the clock's width until the first tick, so the bottom row never shifts after mount. */
+.clock time[data-pending] { visibility: hidden; }
+
+.actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+
+.iconButton,
+.pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font: inherit;
+  cursor: pointer;
+  transition: color var(--duration-fast) var(--ease-standard), background-color var(--duration-fast) var(--ease-standard), transform var(--duration-fast) var(--ease-standard);
+}
+
+.iconButton { width: 30px; padding: 0; }
+.pill { padding: 0 12px; }
+
+.iconButton:hover,
+.pill:hover { background: var(--surface-muted); color: var(--foreground); }
+.iconButton:active,
+.pill:active { transform: scale(.96); }
+
+@container marquee-footer (max-width: 879px) {
+  .top { grid-template-columns: 1fr; gap: 36px; padding: 40px 32px 4px; }
+  .bottom { margin: 0 32px; }
+  .staticMark { padding-inline: 32px; }
+}
+
+@container marquee-footer (max-width: 559px) {
+  .top { padding: 32px 20px 0; }
+  .columns { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 28px; }
+  .item, .staticMark { font-size: 26cqi; }
+  .marquee { padding: 20px 0 14px; }
+  .bottom { margin: 0 20px; }
+  .staticMark { padding-inline: 20px; }
+  .staticMark span { display: inline-block; }
+  .actions { margin-left: 0; width: 100%; justify-content: space-between; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .track { will-change: auto; }
+}
+
+/* ---- Local changes, listed in PROVENANCE.md ---- */
+/* F1: the brand picture keeps its own size. */
+.brandName > img { flex: none; }
+/* F2: the brand sits above five columns. Top-level titles share the first row; a group's title spans its columns, which
+   carry their own titles in the second row. */
+.top { grid-template-columns: minmax(0, 1fr); gap: 36px; }
+.columns { grid-template-columns: repeat(5, minmax(0, 1fr)); row-gap: 0; }
+.column, .group { display: grid; grid-row: span 3; grid-template-rows: subgrid; align-content: start; }
+.column > h3 { grid-row: 1; }
+.column > ul { grid-row: 2 / span 2; align-self: start; }
+.group { grid-template-columns: subgrid; }
+.groupTitle { grid-row: 1; grid-column: 1 / -1; margin: 0 0 14px; color: var(--text-muted); font-size: var(--text-sm); font-weight: 400; }
+.group > .column { grid-row: 2 / span 2; }
+.group > .column > h4 { grid-row: 1; margin: 0 0 10px; color: var(--text-secondary); font-size: var(--text-xs); font-weight: 500; }
+.group > .column > ul { grid-row: 2; }
+@container marquee-footer (max-width: 879px) {
+  .columns { grid-template-columns: repeat(3, minmax(0, 1fr)); grid-auto-flow: dense; }
+  .column > ul { padding-bottom: 28px; }
+}
+@container marquee-footer (max-width: 559px) {
+  .columns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

@@ -1,6 +1,7 @@
 import { StatsBand, type Stat } from '@/components/arc/blocks/stats-band/stats-band';
 import benchmarks from '@/data/benchmarks.json';
 import { CONCURRENT_NOTES, DEEPSEEK_NOTES, I142 } from '@/data/links';
+import { IslandIds } from '@/ui/IslandIds';
 import { SourceLines, type SourceLine } from '@/ui/SourceLines';
 
 import l from './landing.module.css';
@@ -92,29 +93,31 @@ const SOURCES: SourceLine[] = [
  */
 export default function Measured() {
   return (
-    <div id="measured" className={styles.measured}>
-      <div data-js-only="">
-        <StatsBand layout="divided" title={TITLE} description={DESCRIPTION} stats={STATS} />
-      </div>
-      <noscript>
-        <div className={`${l.inner} ${styles.plainHeader}`}>
-          <h2 className={l.heading}>{TITLE}</h2>
-          <p className={l.lead}>{DESCRIPTION}</p>
+    <IslandIds name="measured">
+      <div id="measured" className={styles.measured}>
+        <div data-js-only="">
+          <StatsBand layout="divided" title={TITLE} description={DESCRIPTION} stats={STATS} />
         </div>
-      </noscript>
-      <div className={`${l.inner} ${styles.sources}`}>
-        <SourceLines items={SOURCES} />
-        <p className={l.note}>
-          Not every row wins. Gemma 4 12B prefill ran at {fixed(gemmaShort.prefillRatio, 3)}x of llama.cpp at{' '}
-          {int(gemmaShort.promptTokens)} prompt tokens, and Qwen3.8-27B decode at {fixed(qwenLong.decodeRatio, 3)}x at{' '}
-          {int(qwenLong.promptTokens)}.
-        </p>
-        <p className={l.note}>
-          <a className={l.link} href="/docs/performance">
-            See every measurement
-          </a>
-        </p>
+        <noscript>
+          <div className={`${l.inner} ${styles.plainHeader}`}>
+            <h2 className={l.heading}>{TITLE}</h2>
+            <p className={l.lead}>{DESCRIPTION}</p>
+          </div>
+        </noscript>
+        <div className={`${l.inner} ${styles.sources}`}>
+          <SourceLines items={SOURCES} />
+          <p className={l.note}>
+            Not every row wins. Gemma 4 12B prefill ran at {fixed(gemmaShort.prefillRatio, 3)}x of llama.cpp at{' '}
+            {int(gemmaShort.promptTokens)} prompt tokens, and Qwen3.8-27B decode at {fixed(qwenLong.decodeRatio, 3)}x at{' '}
+            {int(qwenLong.promptTokens)}.
+          </p>
+          <p className={l.note}>
+            <a className={l.link} href="/docs/performance">
+              See every measurement
+            </a>
+          </p>
+        </div>
       </div>
-    </div>
+    </IslandIds>
   );
 }

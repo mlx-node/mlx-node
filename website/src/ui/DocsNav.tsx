@@ -10,16 +10,16 @@ interface NavLink {
   code?: boolean;
 }
 
-/** The docs groups follow the monorepo: the app, then the libraries, then reference (B4). */
+/** The docs groups: the app first, then its engine and the engine's libraries, then reference (B4). */
 const GROUPS: { title: string; links: NavLink[] }[] = [
+  { title: 'Portato', links: [{ label: 'Portato guide', href: '/docs/portato' }] },
   {
-    title: 'Start',
+    title: 'mlx-node',
     links: [
       { label: 'Quickstart', href: '/docs' },
       { label: 'Platforms', href: '/docs/platforms' },
     ],
   },
-  { title: 'App', links: [{ label: 'Portato guide', href: '/docs/portato' }] },
   { title: 'Libraries', links: packages.map((row) => ({ label: row.name, href: row.docs, code: true })) },
   {
     title: 'Reference',

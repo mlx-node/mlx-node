@@ -2,25 +2,35 @@ import BentoPlay from '../src/portato/BentoPlay' with { island: 'idle' };
 import LivePictures from '../src/portato/LivePictures' with { island: 'idle' };
 import RemotePlay from '../src/portato/RemotePlay' with { island: 'idle' };
 import Closing from '../src/sections/Closing' with { island: 'visible' };
-import EngineIntro from '../src/sections/EngineIntro' with { island: 'visible' };
 import Faq from '../src/sections/Faq' with { island: 'visible' };
 import Hero from '../src/sections/Hero';
 import HeroBackdrop from '../src/sections/HeroBackdrop' with { island: 'idle' };
+import Libraries from '../src/sections/Libraries' with { island: 'visible' };
 import Measured from '../src/sections/Measured' with { island: 'visible' };
 import Models from '../src/sections/Models' with { island: 'visible' };
+import ChatWork from '../src/sections/portato/ChatWork';
+import ControlPanel from '../src/sections/portato/ControlPanel' with { island: 'idle' };
+import Download from '../src/sections/portato/Download';
+import InTheBox from '../src/sections/portato/InTheBox';
+import MenuBarCommand from '../src/sections/portato/MenuBarCommand' with { island: 'visible' };
+import ModePicker from '../src/sections/portato/ModePicker' with { island: 'visible' };
+import Privacy from '../src/sections/portato/Privacy';
+import WhatsNew from '../src/sections/portato/WhatsNew';
+import WhatsNewTour from '../src/sections/portato/WhatsNewTour' with { island: 'visible' };
 import PortatoBento from '../src/sections/PortatoBento';
 import Remote from '../src/sections/Remote';
-import Repository from '../src/sections/Repository' with { island: 'visible' };
 import SiteBottom from '../src/sections/SiteBottom' with { island: 'idle' };
 import SiteTop from '../src/sections/SiteTop' with { island: 'load' };
 
 /**
- * The landing page (C0): Portato first, then the engine, the repository and the proof. One island per section, each
- * with its content baked in and no props, so nothing but plain data crosses an island boundary. The hero and the
- * bento are static HTML: their pictures are Portato's own components rendered at build time. Two islands touch them
- * once the page is idle: the picture island draws the photo tile of the bento's chat picture again, live, and the
- * bento island plays each bento picture once as it scrolls into view. The Remote section is static HTML too; its island
- * plays its two pictures once in the same way.
+ * The Portato page: the app first, then mlx-node, the engine inside it, and the proof. Islands carry only plain data
+ * across their boundary; the mode picker, the What's new tour and the menu bar command are islands placed inside static
+ * sections. The hero, the bento and most sections are static HTML: their pictures are Portato's own components
+ * rendered at build time.
+ * Three islands touch them once the page is idle: the picture island draws the photo tile of the bento's chat picture
+ * again, live, the bento island plays each bento picture once as it scrolls into view, and the Remote island plays its
+ * two pictures once. The Control Panel tour hydrates when the browser is idle, so its frame is sized before a reader
+ * scrolls to it.
  */
 export default function Landing() {
   return (
@@ -32,15 +42,22 @@ export default function Landing() {
           <Hero />
         </div>
         <PortatoBento />
+        <ChatWork picker={<ModePicker />} />
+        <WhatsNew tour={<WhatsNewTour />} />
+        <ControlPanel />
         <Remote />
-        <EngineIntro />
-        <Repository />
+        <Privacy />
+        <InTheBox command={<MenuBarCommand />} />
+        <Download />
+        <Libraries />
         <Measured />
         <Models />
-        <Faq />
+        <div id="faq">
+          <Faq />
+        </div>
         <Closing />
       </main>
-      <SiteBottom variant="columns" />
+      <SiteBottom variant="marquee" />
       <LivePictures />
       <BentoPlay />
       <RemotePlay />

@@ -78,7 +78,7 @@ A new conversation starts in Ask. Moving up a mode asks you to confirm. The mode
 
 ## Remote {#remote}
 
-Your laptop can use the engine of a bigger Mac, or its whole Portato. Both Macs need Portato 0.0.31 or newer, on the same network or reachable by address.
+Your laptop can use the engine of a bigger Mac, or its whole Portato. Both Macs must be on the same network, or reachable by address.
 
 1. On the Mac that shares, open **Settings › Remote**. Under **Sharing mode**, pick **Inference only** or **Full control**.
 2. Under **Pair a new device**, pick the access for the new Mac and click **Generate pairing code**. The PIN, the verification code and a pairing code show for 2 minutes.

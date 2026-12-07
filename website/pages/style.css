@@ -181,8 +181,8 @@ body {
 }
 
 /* The island wrapper around the header is only as tall as the header, which would leave the sticky bar no room to
-   stay. Without its box, the bar sticks to the whole page. */
-[data-island]:has(> .site-top) {
+   stay. Without its box (IslandIds adds none), the bar sticks to the whole page. */
+[data-island]:has(> * > .site-top) {
   display: contents;
 }
 
@@ -205,13 +205,9 @@ body {
   --site-top-max: 1284px;
 }
 
-/* Arc's brand box is a 22 px square, made for a square mark; the mlx mark is wider, so its box follows the mark. */
-.site-top span:has(> svg.site-mark) {
-  width: auto;
-}
-.site-top svg.site-mark {
-  width: auto;
-  height: 22px;
+/* The mlx-node mark on the Libraries card sits on its own line, as the app icon does on the Product card. */
+.site-top svg.nav-mark {
+  display: block;
 }
 
 /* Before the header script runs, the block shows its full row at every width; it folds the row only once it has
@@ -289,15 +285,48 @@ body {
   }
 }
 
+/* The footer of /: Arc's footer-marquee is a card, so it sits in the page's column with the gutter below it too. */
+.site-bottom-marquee {
+  max-width: 1120px;
+  margin-inline: auto;
+  padding: 0 var(--space-8) var(--space-8);
+}
+@media (max-width: 559px) {
+  .site-bottom-marquee {
+    padding: 0 var(--space-4) var(--space-4);
+  }
+}
+
+/* In the bottom row of the footer of /, the theme switch takes the look of the row's own pills (Back to top). */
+.site-bottom-marquee footer button[aria-label^='Switch to'] {
+  height: 30px;
+  min-height: 30px;
+  padding-inline: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  box-shadow: none;
+  color: var(--text-secondary);
+  font: inherit;
+}
+@media (hover: hover) and (pointer: fine) {
+  .site-bottom-marquee footer button[aria-label^='Switch to']:hover {
+    background: var(--surface-muted);
+    color: var(--foreground);
+  }
+}
+
 /* Footer links are 44 px rows on a touch screen. Inline-flex centers the brand's name on its mark too (the brand link is
    inline in the block). The rows lose their gap; the links in one row keep theirs. */
 @media (pointer: coarse) {
-  .site-bottom footer a {
+  .site-bottom footer a,
+  .site-bottom-marquee footer a {
     display: inline-flex;
     min-height: 44px;
     align-items: center;
   }
-  .site-bottom footer ul {
+  .site-bottom footer ul,
+  .site-bottom-marquee footer ul {
     row-gap: 0;
   }
 }
@@ -532,6 +561,14 @@ table.measure .bar[data-runtime='mlx-node'] {
   overflow-wrap: anywhere;
 }
 
+/* Inline code and its punctuation (doc-tables.ts) stay on one line; the code itself still wraps inside its box. */
+.void-md.void-md .code-glue {
+  white-space: nowrap;
+}
+.void-md.void-md .code-glue > code {
+  white-space: normal;
+}
+
 /* In a table cell the code is set at the small text size, never under it. */
 .void-md.void-md :is(td, th) code {
   font-size: var(--text-xs);
@@ -732,6 +769,12 @@ table.measure .bar[data-runtime='mlx-node'] {
 .hero-band .site-hero [class*='_copy_'] > ul {
   border-top-color: var(--border);
   color: var(--text-secondary);
+}
+
+/* The FAQ ends with less padding than a section, so the closing card takes the rest: the gap then matches the one
+   between two Arc blocks (112 px on a phone, 160 px at 1440). */
+.site-closing {
+  margin-top: clamp(40px, 4vw, 56px);
 }
 
 /* On phones every section heading is 28px. The measured band and the closing card clamp their titles to 30px on their

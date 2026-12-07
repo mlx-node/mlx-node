@@ -15,9 +15,9 @@ const CONTACT = 'feedback@portato.si';
 export default function TermsPage() {
   return (
     <>
-      <SiteTop current="portato" />
+      <SiteTop current="product" />
       <main id="content" className={c.page}>
-        <div className={c.column}>
+        <div className={`${c.column} ${s.column}`}>
           <header className={c.header}>
             <h1 className={c.heading}>Terms of service</h1>
             <p className={c.lead}>Last updated: December 4, 2026</p>

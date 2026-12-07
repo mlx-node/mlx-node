@@ -27,10 +27,10 @@ export default function Hero() {
       className="site-hero"
       announcement={null}
       title="Run local models on your Mac"
-      description="Portato is a menu bar app for chat and coding work with models that run on your own machine. It is built on mlx-node, an open source engine you can also use from the terminal, over HTTP or from TypeScript."
+      description="Portato is a menu bar app for chat and coding work with models that run on your own machine. The engine, the mlx command and a coding agent come in one download, so you need no Node.js and no terminal."
       // Same tab and the same arrow as the closing card's Download for Mac (Arc cta-section opens no new tab).
       primaryAction={{ label: 'Download for Mac', href: DOWNLOAD }}
-      secondaryAction={{ label: 'See all builds', href: '/portato#download' }}
+      secondaryAction={{ label: 'See all builds', href: '#download' }}
       meta={[
         'macOS 26.2 or newer on Apple Silicon',
         'Preview builds for Windows ARM64 and Linux arm64',
