@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vite-plus/test';
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { chatPaths } from '../src/chat/paths.js';
 import type { SecretStore } from '../src/chat/providers/secrets.js';
@@ -139,22 +139,31 @@ describe('DuckDuckGo provider service', () => {
   });
 
   it('uses the health-check timeout for its real search', async () => {
-    const server = await startFakeProvider({ body: DUCKDUCKGO_HTML, delayMs: 30 });
-    servers.push(server);
-    const started = Date.now();
-    const result = await validateDuckDuckGoProvider({
-      baseUrl: server.baseUrl,
-      fetch: (input, init) => fetch(input, init),
-      timeoutMs: 5,
-    });
-    const elapsed = Date.now() - started;
-    expect(result).toEqual({ check: 'unverified', facts: null });
-    expect(elapsed).toBeLessThan(500);
-    const receivedAt = Date.now();
-    while (server.requests.length === 0 && Date.now() - receivedAt < 500) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const sent: { url: string; method: string | undefined; signal: AbortSignal }[] = [];
+      const pending = validateDuckDuckGoProvider({
+        baseUrl: 'http://127.0.0.1:9/',
+        fetch: (input, init) => {
+          const signal = init!.signal!;
+          sent.push({ url: String(input), method: init?.method, signal });
+          return new Promise<Response>((_, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
+        },
+        timeoutMs: 5,
+      });
+      await vi.advanceTimersByTimeAsync(4);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.method).toBe('POST');
+      expect(new URL(sent[0]!.url).pathname).toBe('/html/');
+      expect(sent[0]!.signal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sent[0]!.signal.aborted).toBe(true);
+      await expect(pending).resolves.toEqual({ check: 'unverified', facts: null });
+    } finally {
+      vi.useRealTimers();
     }
-    expect(server.requests).toHaveLength(1);
   });
 
   it('maps validation network errors, challenges and 403 to unverified, and valid HTML to ok', async () => {
