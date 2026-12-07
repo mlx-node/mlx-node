@@ -42,7 +42,10 @@ export interface FeatureTourStep {
 
 export interface FeatureTourProps {
   steps: readonly FeatureTourStep[];
-  /** Plays the steps one after another until the user picks one. Pauses while hovered and off screen. Default true. */
+  /**
+   * Plays the steps one after another until the user picks one. Holds while hovered or while focus is inside (a
+   * focused dot stays the current one), and pauses off screen. Default true.
+   */
   autoPlay?: boolean;
   /** One loop of a step, ms. Default 6400. */
   stepDuration?: number;
@@ -122,6 +125,7 @@ export function FeatureTour({
   const controlsRef = useRef<AnimationPlaybackControls | null>(null);
   const visibleRef = useRef(true);
   const hoverRef = useRef(false);
+  const focusRef = useRef(false);
 
   const go = useCallback(
     (index: number, fromUser: boolean) => {
@@ -134,7 +138,7 @@ export function FeatureTour({
   const onLoopEnd = useRef(() => {});
   useEffect(() => {
     onLoopEnd.current = () => {
-      if (playing && !hoverRef.current) go(step + 1, false);
+      if (playing && !hoverRef.current && !focusRef.current) go(step + 1, false);
       else setLoop((value) => value + 1);
     };
   }, [go, playing, step]);
@@ -188,6 +192,12 @@ export function FeatureTour({
       }}
       onPointerLeave={() => {
         hoverRef.current = false;
+      }}
+      onFocus={() => {
+        focusRef.current = true;
+      }}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) focusRef.current = false;
       }}
     >
       <div className={styles.stage}>

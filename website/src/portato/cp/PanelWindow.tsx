@@ -2,6 +2,7 @@
 // the page with the app's `page` motion, the sidebar's width glide and an announcer. The shell itself is not drawn:
 // it holds the command palette, the hotkeys and the Chat host. check-portato-mock compares the shared motion lines.
 import { motionX } from '@dashboard/components/arc-x/motion/motion';
+import { TimedExit } from '@dashboard/components/arc-x/motion/timed-exit';
 import { MotionGate } from '@dashboard/components/arc-x/motion/use-entrance';
 import { useStaticMotion } from '@dashboard/components/arc-x/motion/use-static-motion';
 import { ArcProvider } from '@dashboard/components/arc/lib/arc-provider';
@@ -11,21 +12,12 @@ import { useCurrentCrumbs } from '@dashboard/shell/crumbs';
 import { Sidebar } from '@dashboard/shell/sidebar';
 import { TitleBar } from '@dashboard/shell/title-bar';
 import type { ShellStatus } from '@dashboard/shell/use-shell-status';
-import {
-  AnimatePresence,
-  animate,
-  motion,
-  PresenceContext,
-  useMotionValue,
-  usePresence,
-  useTransform,
-} from 'motion/react';
+import { AnimatePresence, animate, motion, useMotionValue, useTransform } from 'motion/react';
 import {
   createContext,
   useContext,
   useEffect,
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
   type ComponentProps,
@@ -88,46 +80,6 @@ function Held({ page, children }: { page: string; children: ReactNode }): ReactE
   return <UNSAFE_LocationContext.Provider value={current ? now : held}>{children}</UNSAFE_LocationContext.Provider>;
 }
 
-const joinNothing = (): (() => void) => noop;
-
-/**
- * One page of the swap, with the app's `PageFrame` motion. The swap goes on when the exit's time is up, not when its
- * composited fade reports the end, which can come long after: the page and its parts see the presence without joining
- * it, so this timer is all the swap waits for.
- */
-function PageLayer({ page, children }: { page: string; children: ReactNode }): ReactElement {
-  const presence = useContext(PresenceContext);
-  const [present, safeToRemove] = usePresence();
-  const apart = useMemo(
-    () => (presence === null ? null : { ...presence, register: joinNothing, onExitComplete: undefined }),
-    [presence],
-  );
-  const { in: enter, out } = motionX.page;
-  useLayoutEffect(() => {
-    if (present || safeToRemove === undefined) return;
-    const timer = window.setTimeout(safeToRemove, out.duration * 1000);
-    return () => window.clearTimeout(timer);
-  }, [present, safeToRemove, out.duration]);
-  return (
-    <PresenceContext.Provider value={apart}>
-      <motion.div
-        className={shellStyles.pageFrame}
-        initial={{ opacity: 0, y: enter.y }}
-        animate={{ opacity: 1, y: 0 }}
-        exit={{
-          opacity: 0,
-          y: out.y,
-          filter: `blur(${out.blur}px)`,
-          transition: { duration: out.duration, ease: [...out.ease] },
-        }}
-        transition={{ duration: enter.duration, ease: [...enter.ease] }}
-      >
-        <Held page={page}>{children}</Held>
-      </motion.div>
-    </PresenceContext.Provider>
-  );
-}
-
 /**
  * `PageFrame` of the app's shell: the old page leaves, then the new one mounts and enters. `page` is the key of the
  * swap; two views of one page (the Metrics tabs) share it.
@@ -141,11 +93,25 @@ function PageSwap({ page, children }: { page: string; children: ReactNode }): Re
       </div>
     );
   }
+  const { in: enter, out } = motionX.page;
   return (
     <AnimatePresence mode="wait" initial={false}>
-      <PageLayer key={page} page={page}>
-        {children}
-      </PageLayer>
+      <TimedExit key={page} seconds={out.duration}>
+        <motion.div
+          className={shellStyles.pageFrame}
+          initial={{ opacity: 0, y: enter.y }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{
+            opacity: 0,
+            y: out.y,
+            filter: `blur(${out.blur}px)`,
+            transition: { duration: out.duration, ease: [...out.ease] },
+          }}
+          transition={{ duration: enter.duration, ease: [...enter.ease] }}
+        >
+          <Held page={page}>{children}</Held>
+        </motion.div>
+      </TimedExit>
     </AnimatePresence>
   );
 }

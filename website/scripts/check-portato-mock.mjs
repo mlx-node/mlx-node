@@ -1001,6 +1001,7 @@ const GLUE = [
       'const controls = animate(width, target, motionX.spring.glide);',
       'const { in: enter, out } = motionX.page;',
       '<AnimatePresence mode="wait" initial={false}',
+      'seconds={out.duration}>',
       'initial={{ opacity: 0, y: enter.y }}',
       'animate={{ opacity: 1, y: 0 }}',
       'filter: `blur(${out.blur}px)`,',

@@ -1,7 +1,7 @@
 import { Button } from '@/components/arc/button/button';
 import { FeatureTour } from '@dashboard/components/arc-x/feature-tour/feature-tour';
 import { Pause, Play } from 'lucide-react';
-import { useState, useSyncExternalStore, type FocusEvent } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import { render } from 'virtual:island-html';
 
 import { LiveScope } from '../../portato/LiveScope';
@@ -31,9 +31,8 @@ function stillHtml(): string {
  * its first frame, and the browser keeps it unhydrated (the app's motion draws other styles there under reduced
  * motion); then the live tour takes its place and plays as in the app, only while it is on screen. With reduced motion
  * it shows each demo's poster frame and does not advance by itself.
- * The tour does not move on while focus is in it (the app's tour holds only for the pointer), so a dot that has focus
- * stays the current one. "Pause motion" holds every demo at its poster frame; it sits outside the tour, as the orbit's
- * does, so pressing it is not a focus that holds the tour by itself.
+ * The tour holds while focus or the pointer is in it (FeatureTour). "Pause motion" holds every demo at its poster
+ * frame; it sits outside the tour, as the orbit's does.
  */
 export default function WhatsNewTour() {
   const live = useSyncExternalStore(
@@ -42,21 +41,12 @@ export default function WhatsNewTour() {
     () => false,
   );
   const [paused, setPaused] = useState(false);
-  const [focused, setFocused] = useState(false);
-  const onBlur = (event: FocusEvent<HTMLDivElement>): void => {
-    if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false);
-  };
   return (
     <IslandIds name="whats-new">
-      <div className={styles.tour} data-js-only="" onFocus={() => setFocused(true)} onBlur={onBlur}>
+      <div className={styles.tour} data-js-only="">
         {live ? (
           <LiveScope>
-            <FeatureTour
-              steps={paused ? PAUSED : LIVE}
-              autoPlay={!paused && !focused}
-              dotsLabel={DOTS_LABEL}
-              dotLabel={dotLabel}
-            />
+            <FeatureTour steps={paused ? PAUSED : LIVE} autoPlay={!paused} dotsLabel={DOTS_LABEL} dotLabel={dotLabel} />
           </LiveScope>
         ) : (
           <div style={CONTENTS} suppressHydrationWarning dangerouslySetInnerHTML={{ __html: stillHtml() }} />
