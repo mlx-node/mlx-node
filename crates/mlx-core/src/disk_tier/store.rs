@@ -222,26 +222,47 @@ fn keys_at(keys: &[Vec<u64>], index: usize) -> &[u64] {
 struct PromptKey<'a> {
     tokens: &'a [u32],
     extra_keys: &'a [Vec<u64>],
-    chain: Vec<u64>,
+    chain: &'a [u64],
     block_size: u32,
     salt: u64,
 }
 
 fn block_chain(lineage: Lineage<'_>, block_size: u32) -> Vec<u64> {
     let bs = block_size as usize;
+    if bs == 0 {
+        return Vec::new();
+    }
     let blocks = lineage.tokens.len() / bs;
     if blocks == 0 || u32::try_from(blocks * bs).is_err() {
         return Vec::new();
     }
-    let extra_keys: Vec<Vec<u64>> = (0..blocks)
-        .map(|block| lineage.extra_keys.get(block).cloned().unwrap_or_default())
-        .collect();
-    mlx_paged_attn::chain_hashes_per_block(
-        &lineage.tokens[..blocks * bs],
+    let whole_tokens = &lineage.tokens[..blocks * bs];
+    if lineage.extra_keys.len() >= blocks {
+        return mlx_paged_attn::chain_hashes_per_block(
+            whole_tokens,
+            block_size,
+            &lineage.extra_keys[..blocks],
+            lineage.salt,
+        );
+    }
+    if lineage.extra_keys.is_empty() {
+        return mlx_paged_attn::chain_hashes(whole_tokens, block_size, &[], lineage.salt);
+    }
+    let prefix_blocks = lineage.extra_keys.len();
+    let mut hashes = mlx_paged_attn::chain_hashes_per_block(
+        &whole_tokens[..prefix_blocks * bs],
         block_size,
-        &extra_keys,
+        lineage.extra_keys,
         lineage.salt,
-    )
+    );
+    hashes.reserve(blocks - prefix_blocks);
+    let mut parent = hashes.last().copied().unwrap_or(0);
+    for block_tokens in whole_tokens[prefix_blocks * bs..].chunks_exact(bs) {
+        let hash = mlx_paged_attn::hash_tokens(block_tokens, parent, &[]);
+        hashes.push(hash);
+        parent = hash;
+    }
+    hashes
 }
 
 /// The bytes an entry's lineage vectors hold.
@@ -348,14 +369,21 @@ impl<S: StateBytes> HybridStateStore<S> {
         self.entries.iter_mut().find(|entry| entry.id == id)
     }
 
-    fn prompt_key<'a>(&self, lineage: Lineage<'a>) -> PromptKey<'a> {
+    fn prompt_key_with_chain<'a>(&self, lineage: Lineage<'a>, chain: &'a [u64]) -> PromptKey<'a> {
         PromptKey {
             tokens: lineage.tokens,
             extra_keys: lineage.extra_keys,
-            chain: block_chain(lineage, self.block_size),
+            chain,
             block_size: self.block_size,
             salt: lineage.salt,
         }
+    }
+
+    /// Compute the chained block hashes for `prompt`'s whole blocks, as the
+    /// store keys them. Callers can reuse the returned chain across
+    /// [`Self::deepest_accepted_within_with_chain`] and paged prefix lookups.
+    pub fn compute_chain(&self, prompt: Lineage<'_>) -> Vec<u64> {
+        block_chain(prompt, self.block_size)
     }
 
     /// Publishes `state` at the end of `lineage`, which must be a whole
@@ -377,7 +405,8 @@ impl<S: StateBytes> HybridStateStore<S> {
                 "DFlash2 state at row {row} is not a complete KV block (block size {bs})"
             )));
         }
-        let key = self.prompt_key(lineage);
+        let chain = block_chain(lineage, self.block_size);
+        let key = self.prompt_key_with_chain(lineage, &chain);
         if let Some(id) = self.entry_on(&key) {
             let upgraded = class == StateClass::Ordinary && self.make_ordinary(id);
             self.restamp(id);
@@ -388,7 +417,7 @@ impl<S: StateBytes> HybridStateStore<S> {
             });
         }
         let cached_bytes = state.state_bytes();
-        Ok(self.push_entry(lineage, key, Some(state), cached_bytes, class, None))
+        Ok(self.push_entry(lineage, chain, Some(state), cached_bytes, class, None))
     }
 
     /// Like [`Self::insert`], reusing a precomputed block hash `chain` so
@@ -420,13 +449,7 @@ impl<S: StateBytes> HybridStateStore<S> {
             block_chain(lineage, self.block_size),
             "precomputed block chain must match HybridStateStore::block_chain"
         );
-        let key = PromptKey {
-            tokens: lineage.tokens,
-            extra_keys: lineage.extra_keys,
-            chain,
-            block_size: self.block_size,
-            salt: lineage.salt,
-        };
+        let key = self.prompt_key_with_chain(lineage, &chain);
         if let Some(id) = self.entry_on(&key) {
             let upgraded = class == StateClass::Ordinary && self.make_ordinary(id);
             self.restamp(id);
@@ -437,7 +460,7 @@ impl<S: StateBytes> HybridStateStore<S> {
             });
         }
         let cached_bytes = state.state_bytes();
-        Ok(self.push_entry(lineage, key, Some(state), cached_bytes, class, None))
+        Ok(self.push_entry(lineage, chain, Some(state), cached_bytes, class, None))
     }
 
     /// Publishes a state whose only copy is `disk`, `cached_bytes` long,
@@ -456,14 +479,15 @@ impl<S: StateBytes> HybridStateStore<S> {
                 "DFlash2 state at row {row} is not a complete KV block"
             )));
         }
-        let key = self.prompt_key(lineage);
+        let chain = block_chain(lineage, self.block_size);
+        let key = self.prompt_key_with_chain(lineage, &chain);
         if self.entry_on(&key).is_some() {
             return Err(Error::from_reason(
                 "a block's state is published once; reuse it instead",
             ));
         }
         Ok(self
-            .push_entry(lineage, key, None, cached_bytes, class, Some(disk))
+            .push_entry(lineage, chain, None, cached_bytes, class, Some(disk))
             .id)
     }
 
@@ -505,14 +529,15 @@ impl<S: StateBytes> HybridStateStore<S> {
                  {block}-token blocks"
             )));
         }
-        let key = self.prompt_key(lineage);
+        let chain = block_chain(lineage, self.block_size);
+        let key = self.prompt_key_with_chain(lineage, &chain);
         if self.entry_on(&key).is_some() {
             return Err(Error::from_reason(
                 "a block's state is published once; reuse it instead",
             ));
         }
         let id = self
-            .push_entry(lineage, key, None, cached_bytes, class, Some(disk))
+            .push_entry(lineage, chain, None, cached_bytes, class, Some(disk))
             .id;
         if let Some(entry) = self.get_mut(id) {
             entry.last_used = last_used;
@@ -535,15 +560,15 @@ impl<S: StateBytes> HybridStateStore<S> {
     fn push_entry(
         &mut self,
         lineage: Lineage<'_>,
-        key: PromptKey<'_>,
+        chain: Vec<u64>,
         ram: Option<S>,
         cached_bytes: u64,
         class: StateClass,
         disk: Option<DiskCopy>,
     ) -> Inserted {
-        let mark = key.chain.last().copied().unwrap_or_default();
+        let mark = chain.last().copied().unwrap_or_default();
         let checkpoint = class == StateClass::Checkpoint && !self.in_use(mark);
-        let lineage_bytes = lineage_bytes(lineage.tokens.len(), key.chain.len());
+        let lineage_bytes = lineage_bytes(lineage.tokens.len(), chain.len());
         let part_page = usize::from(
             !lineage
                 .tokens
@@ -553,7 +578,7 @@ impl<S: StateBytes> HybridStateStore<S> {
         let mut extra_keys: Vec<Vec<u64>> = lineage
             .extra_keys
             .iter()
-            .take(key.chain.len() + part_page)
+            .take(chain.len() + part_page)
             .cloned()
             .collect();
         while extra_keys.last().is_some_and(Vec::is_empty) {
@@ -570,7 +595,7 @@ impl<S: StateBytes> HybridStateStore<S> {
             salt: lineage.salt,
             tokens: lineage.tokens.to_vec(),
             extra_keys,
-            chain: key.chain,
+            chain,
             ram,
             cached_bytes,
             lineage_bytes,
@@ -620,7 +645,7 @@ impl<S: StateBytes> HybridStateStore<S> {
             .find(|old| {
                 old.salt == key.salt
                     && old.block_size == key.block_size
-                    && old.chain == key.chain
+                    && old.chain.as_slice() == key.chain
                     && old.tokens[..] == key.tokens[..]
                     && (!part_page
                         || keys_at(&old.extra_keys, blocks) == keys_at(key.extra_keys, blocks))
@@ -631,9 +656,10 @@ impl<S: StateBytes> HybridStateStore<S> {
     /// The block `lineage` ends on and the state there, if any (Splash
     /// `Cache::blockAt`, `StateCache::stateResident`).
     pub(crate) fn locate(&self, lineage: Lineage<'_>) -> (u64, Option<EntryId>) {
-        let key = self.prompt_key(lineage);
+        let chain = block_chain(lineage, self.block_size);
+        let key = self.prompt_key_with_chain(lineage, &chain);
         (
-            key.chain.last().copied().unwrap_or_default(),
+            chain.last().copied().unwrap_or_default(),
             self.entry_on(&key),
         )
     }
@@ -691,7 +717,8 @@ impl<S: StateBytes> HybridStateStore<S> {
     /// The deepest state `b < |P|` whose lineage equals `P[..b]`; on a tie
     /// the most recently used (Splash `StateCache::acquireDeepest`).
     pub(crate) fn lookup(&self, prompt: Lineage<'_>) -> Option<StoreHit> {
-        let key = self.prompt_key(prompt);
+        let chain = block_chain(prompt, self.block_size);
+        let key = self.prompt_key_with_chain(prompt, &chain);
         self.entries
             .iter()
             .filter(|entry| entry.resumes(&key))
@@ -706,7 +733,8 @@ impl<S: StateBytes> HybridStateStore<S> {
     /// composite state serves a request that needs no draft (Splash
     /// `QwenStateStorage::restore` with `restoreDraftState` false).
     pub(crate) fn lookup_within(&self, prompt: Lineage<'_>, depth: usize) -> Option<StoreHit> {
-        let key = self.prompt_key(prompt);
+        let chain = block_chain(prompt, self.block_size);
+        let key = self.prompt_key_with_chain(prompt, &chain);
         self.entries
             .iter()
             .filter(|entry| entry.depth() <= depth && entry.resumes(&key))
@@ -723,9 +751,31 @@ impl<S: StateBytes> HybridStateStore<S> {
         &self,
         prompt: Lineage<'_>,
         depth: usize,
+        accept: impl FnMut(EntryId) -> bool,
+    ) -> Option<StoreHit> {
+        let chain = self.compute_chain(prompt);
+        self.deepest_accepted_within_with_chain(prompt, &chain, depth, accept)
+    }
+
+    /// Like [`Self::deepest_accepted_within`], reusing a precomputed block hash
+    /// `chain` (from [`Self::compute_chain`]) so callers do not re-hash the
+    /// prompt across repeated probes or lookups.
+    pub(crate) fn deepest_accepted_within_with_chain(
+        &self,
+        prompt: Lineage<'_>,
+        chain: &[u64],
+        depth: usize,
         mut accept: impl FnMut(EntryId) -> bool,
     ) -> Option<StoreHit> {
-        let key = self.prompt_key(prompt);
+        #[cfg(debug_assertions)]
+        {
+            let expected = block_chain(prompt, self.block_size);
+            debug_assert!(
+                chain.get(..expected.len()) == Some(expected.as_slice()),
+                "precomputed block chain must match HybridStateStore::compute_chain"
+            );
+        }
+        let key = self.prompt_key_with_chain(prompt, chain);
         let mut hits: Vec<&Entry<S>> = self
             .entries
             .iter()
@@ -1522,5 +1572,89 @@ mod tests {
         assert!(store.replace_ram(id, reinstalled));
         assert_eq!(store.get(id).unwrap().state_bytes(), 310 + lin);
         assert_eq!(store.bytes().state_bytes, 310 + lin);
+    }
+
+    #[test]
+    fn block_chain_zero_clone_matches_padded_reference_and_with_chain_lookup() {
+        let tokens: Vec<u32> = (0..(BS * 4 + 5)).collect();
+        let blocks = 4usize;
+        let reference = |extra_keys: &[Vec<u64>], salt: u64| -> Vec<u64> {
+            let padded: Vec<Vec<u64>> = (0..blocks)
+                .map(|b| extra_keys.get(b).cloned().unwrap_or_default())
+                .collect();
+            mlx_paged_attn::chain_hashes_per_block(
+                &tokens[..blocks * BS as usize],
+                BS,
+                &padded,
+                salt,
+            )
+        };
+
+        let cases: &[Vec<Vec<u64>>] = &[
+            vec![],
+            vec![vec![101]],
+            vec![vec![101, 202], vec![]],
+            vec![vec![], vec![303], vec![404], vec![]],
+            vec![vec![1], vec![2], vec![3], vec![4], vec![5]],
+        ];
+        for keys in cases {
+            for salt in [0u64, 0xDEAD_BEEF_CAFE_BABE] {
+                let lineage = Lineage {
+                    tokens: &tokens,
+                    extra_keys: keys,
+                    salt,
+                };
+                assert_eq!(
+                    block_chain(lineage, BS),
+                    reference(keys, salt),
+                    "mismatch for keys={keys:?} salt={salt}"
+                );
+            }
+        }
+
+        let fx = Fixture::new();
+        let mut store = HybridStateStore::new(BS);
+        let keys = vec![vec![11], vec![22]];
+        let id1 = store
+            .insert(
+                Lineage {
+                    tokens: &tokens[..BS as usize * 2],
+                    extra_keys: &keys,
+                    salt: 9,
+                },
+                fx.state("b2"),
+                StateClass::Ordinary,
+            )
+            .unwrap()
+            .id;
+        let id2 = store
+            .insert(
+                Lineage {
+                    tokens: &tokens[..BS as usize * 3],
+                    extra_keys: &keys,
+                    salt: 9,
+                },
+                fx.state("b3"),
+                StateClass::Ordinary,
+            )
+            .unwrap()
+            .id;
+
+        let prompt = Lineage {
+            tokens: &tokens,
+            extra_keys: &keys,
+            salt: 9,
+        };
+        let chain = store.compute_chain(prompt);
+        assert_eq!(chain, reference(&keys, 9));
+        let hit = store
+            .deepest_accepted_within_with_chain(prompt, &chain, BS as usize * 3, |id| id != id2)
+            .expect("must fall back to id1 when id2 is rejected");
+        assert_eq!(hit.id, id1);
+        assert_eq!(hit.depth, BS as usize * 2);
+        assert_eq!(
+            Some(hit),
+            store.deepest_accepted_within(prompt, BS as usize * 3, |id| id != id2)
+        );
     }
 }

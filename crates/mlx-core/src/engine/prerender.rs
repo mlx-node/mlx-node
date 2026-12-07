@@ -122,6 +122,14 @@ fn messages_have_any_media(messages: &[ChatMessage]) -> bool {
     })
 }
 
+struct ClearStashedPromptHashGuard;
+
+impl Drop for ClearStashedPromptHashGuard {
+    fn drop(&mut self) {
+        Qwen3Tokenizer::clear_stashed_prompt_hash();
+    }
+}
+
 /// Synchronously render a prompt for `prerenderer` (called on Tokio's blocking
 /// pool or in unit tests).
 pub(crate) fn prerender_sync(
@@ -130,6 +138,9 @@ pub(crate) fn prerender_sync(
     config: &ChatConfig,
     turn_kind: TurnKind,
 ) -> Result<PrerenderedPrompt> {
+    // Ensure pooled Tokio blocking worker threads never retain a stashed
+    // `tokens_ptr` across tasks, even on early errors or panic unwinds.
+    let _clear_stashed_hash = ClearStashedPromptHashGuard;
     let tok = &prerenderer.tokenizer;
     let turn_history_gen = tok.turn_history_generation();
     let preserve_thinking = SESSION_PRESERVE_THINKING;
@@ -424,6 +435,10 @@ mod tests {
             );
             let pre = prerender_sync(&prerenderer, &messages, &config, TurnKind::Start)
                 .expect("prerender dialect");
+            assert!(
+                !Qwen3Tokenizer::has_stashed_prompt_hash_for_test(),
+                "prerender_sync must clear thread-local stashed prompt hash before returning"
+            );
             let inline = tok
                 .apply_chat_template_with_config(
                     &messages,

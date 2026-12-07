@@ -2220,6 +2220,179 @@ inline void qwen4_moe_combine_run(
   }
 }
 
+// Versioned Split COL/NAX M = 1..=32 Planner (`qwen4_moe_plan_m16_split`, kFlagSplitColNax = 64u):
+// Partitions live tiles using `p.col_cutoff` into:
+//   - heavy tiles (`live > p.col_cutoff`, shared first) -> `tile_lists[0 .. n_heavy)` -> NAX
+//   - light tiles (`live <= p.col_cutoff`, shared first) -> `tile_lists[n_heavy .. live_tiles)` -> COL
+// Emits separate indirect grids for concurrent `nax_gu || col_gu` and `nax_dn || col_dn` execution.
+[[kernel, max_total_threads_per_threadgroup(512)]] void qwen4_moe_plan_m16_split(
+    device const uint* selected [[buffer(0)]],
+    device Q4MoeTile* tiles [[buffer(1)]],
+    device Q4MoeTileCount* tile_count [[buffer(2)]],
+    device uint* routes [[buffer(3)]],
+    device uint* inverse [[buffer(4)]],
+    device uint* tile_lists [[buffer(5)]],
+    constant Q4MoeParams& p [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup atomic_uint counts[512];
+  threadgroup uint totals_t[16];
+  threadgroup uint totals_s[16];
+  threadgroup uint totals_h[16];
+  threadgroup uint totals_l[16];
+  threadgroup uint16_t tg_sel[512];
+  threadgroup uint tile_meta[2];
+
+  atomic_store_explicit(counts + tid, 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint total_routes = p.rows * p.top_k;
+  const bool use_tg_sel = total_routes <= 512u;
+  for (uint r = tid; r < total_routes; r += 512u) {
+    const uint e = selected[r];
+    if (use_tg_sel) {
+      tg_sel[r] = uint16_t(e < p.experts ? e : 0xFFFFu);
+    }
+    if (e < p.experts) {
+      atomic_fetch_add_explicit(counts + e, 1u, memory_order_relaxed);
+    } else {
+      inverse[r] = ~0u;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint cutoff = p.col_cutoff;
+  const uint count = tid < p.experts
+      ? atomic_load_explicit(counts + tid, memory_order_relaxed)
+      : 0u;
+  const uint nt = (count + p.tile_rows - 1u) / p.tile_rows;
+  const uint my_light = (nt == 0u)
+      ? 0u
+      : ((cutoff >= p.tile_rows)
+             ? nt
+             : (((count - (nt - 1u) * p.tile_rows) <= cutoff) ? 1u : 0u));
+  const uint my_heavy = nt - my_light;
+
+  uint tile_start = simd_prefix_exclusive_sum(nt);
+  uint slot_start = simd_prefix_exclusive_sum(count);
+  uint heavy_start = simd_prefix_exclusive_sum(my_heavy);
+  uint light_start = simd_prefix_exclusive_sum(my_light);
+  if (lane == 31u) {
+    totals_t[sg] = tile_start + nt;
+    totals_s[sg] = slot_start + count;
+    totals_h[sg] = heavy_start + my_heavy;
+    totals_l[sg] = light_start + my_light;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint i = 0u; i < sg; ++i) {
+    tile_start += totals_t[i];
+    slot_start += totals_s[i];
+    heavy_start += totals_h[i];
+    light_start += totals_l[i];
+  }
+  if (tid == 511u) {
+    tile_meta[0] = tile_start + nt;
+    tile_meta[1] = heavy_start + my_heavy;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint routed_tiles = tile_meta[0];
+  const uint routed_heavy = tile_meta[1];
+  const uint shared_tiles = p.shared_active != 0u
+      ? ((p.rows + p.tile_rows - 1u) / p.tile_rows)
+      : 0u;
+  const uint shared_light = (shared_tiles == 0u)
+      ? 0u
+      : ((cutoff >= p.tile_rows)
+             ? shared_tiles
+             : (((p.rows - (shared_tiles - 1u) * p.tile_rows) <= cutoff) ? 1u : 0u));
+  const uint shared_heavy = shared_tiles - shared_light;
+  const uint n_heavy = shared_heavy + routed_heavy;
+
+  for (uint t = 0u; t < nt; ++t) {
+    const uint tile_idx = tile_start + t;
+    const uint live = min(p.tile_rows, count - t * p.tile_rows);
+    const uint sbase = slot_start + t * p.tile_rows;
+    tiles[tile_idx] = {tid, live, sbase, sbase};
+    if (live > cutoff) {
+      tile_lists[shared_heavy + heavy_start + t] = tile_idx;
+    } else {
+      tile_lists[n_heavy + shared_light + light_start + (t - my_heavy)] = tile_idx;
+    }
+  }
+
+  if (tid < p.experts && count > 0u) {
+    uint slot = 0u;
+    if (use_tg_sel) {
+      for (uint r = 0u; r < total_routes; ++r) {
+        if (uint(tg_sel[r]) == tid) {
+          const uint pos = slot_start + slot;
+          routes[pos] = r / p.top_k;
+          inverse[r] = pos;
+          ++slot;
+        }
+      }
+    } else {
+      for (uint r = 0u; r < total_routes; ++r) {
+        if (selected[r] == tid) {
+          const uint pos = slot_start + slot;
+          routes[pos] = r / p.top_k;
+          inverse[r] = pos;
+          ++slot;
+        }
+      }
+    }
+  }
+
+  for (uint t = tid; t < shared_tiles; t += 512u) {
+    const uint tile_idx = routed_tiles + t;
+    const uint live = min(p.tile_rows, p.rows - t * p.tile_rows);
+    const uint sbase = total_routes + t * p.tile_rows;
+    tiles[tile_idx] = {p.experts, live, sbase, sbase};
+    if (live > cutoff) {
+      tile_lists[t] = tile_idx;
+    } else {
+      tile_lists[n_heavy + (t - shared_heavy)] = tile_idx;
+    }
+  }
+  for (uint r = tid; r < p.rows; r += 512u) {
+    routes[total_routes + r] = r;
+    inverse[total_routes + r] = total_routes + r;
+  }
+
+  if (tid == 0u) {
+    const uint live_tiles = routed_tiles + shared_tiles;
+    const uint n_light = live_tiles - n_heavy;
+    tile_count->total_tiles = live_tiles;
+    tile_count->nax_tiles = n_heavy;
+    tile_count->col_tiles = n_light;
+
+    tile_count->gather_grid[0] = 0u;
+    tile_count->gather_grid[1] = 0u;
+    tile_count->gather_grid[2] = 0u;
+
+    const bool gu_t64 = (p.flags & 16u) != 0u;
+    tile_count->col_gu_grid[0] = n_light > 0u
+        ? (gu_t64 ? ((p.intermediate + 31u) / 32u) : ((p.intermediate + 15u) / 16u))
+        : 0u;
+    tile_count->col_gu_grid[1] = n_light;
+    tile_count->col_gu_grid[2] = 1u;
+
+    tile_count->nax_gu_grid[0] = n_heavy > 0u ? ((p.intermediate + 31u) / 32u) : 0u;
+    tile_count->nax_gu_grid[1] = n_heavy;
+    tile_count->nax_gu_grid[2] = 1u;
+
+    tile_count->col_dn_grid[0] = n_light > 0u ? ((p.hidden + 31u) / 32u) : 0u;
+    tile_count->col_dn_grid[1] = n_light;
+    tile_count->col_dn_grid[2] = 1u;
+
+    tile_count->nax_dn_grid[0] = n_heavy > 0u ? ((p.hidden + 63u) / 64u) : 0u;
+    tile_count->nax_dn_grid[1] = n_heavy;
+    tile_count->nax_dn_grid[2] = 1u;
+  }
+}
+
 // ============================================================================
 // Unified Direct-Gather NAX Gate/Up (`m8k1`, `m8k2`, `m16_unified`)
 //   - Direct-gather from `x[routes[...]]` (ZERO `qwen4_moe_gather` dispatch!)
@@ -2259,7 +2432,7 @@ inline void qwen4_moe_nax_gu_unified_run(
     uint tid,
     uint lane,
     uint sg) {
-  if (group.y >= count->total_tiles) return;
+  if (group.y >= (((p.flags & 64u) != 0u) ? count->nax_tiles : count->total_tiles)) return;
   const uint K = p.hidden;
   const uint I = p.intermediate;
   const uint origin = group.x * 32u;
@@ -2702,7 +2875,7 @@ inline void qwen4_moe_nax_gu_q6k_unified_run(
     uint tid,
     uint lane,
     uint sg) {
-  if (group.y >= count->total_tiles) return;
+  if (group.y >= (((p.flags & 64u) != 0u) ? count->nax_tiles : count->total_tiles)) return;
   const uint K = p.hidden;
   const uint I = p.intermediate;
   const uint origin = group.x * 32u;
@@ -3096,7 +3269,7 @@ inline void qwen4_moe_nax_dn_unified_run(
     uint tid,
     uint lane,
     uint sg) {
-  if (group.y >= count->total_tiles) return;
+  if (group.y >= (((p.flags & 64u) != 0u) ? count->nax_tiles : count->total_tiles)) return;
   const uint D = p.hidden;
   const uint K = p.intermediate;
   const uint origin_tg = group.x * 64u;
@@ -3444,7 +3617,7 @@ inline void qwen4_moe_nax_dn_kquant_unified_run(
     uint tid,
     uint lane,
     uint sg) {
-  if (group.y >= count->total_tiles) return;
+  if (group.y >= (((p.flags & 64u) != 0u) ? count->nax_tiles : count->total_tiles)) return;
   const uint D = p.hidden;
   const uint K = p.intermediate;
   const uint origin_tg = group.x * 64u;
@@ -4798,6 +4971,9 @@ inline void qwen4_moe_col_gu_unified_run(
     const uint eid = shared_slot ? p.experts : routes[slot];
     if (!shared_slot && eid >= p.experts) return;
     t = {eid, 1u, slot, slot};
+  } else if ((p.flags & 64u) != 0u) {
+    if (group.y >= count->col_tiles) return;
+    t = tiles[tile_lists[count->nax_tiles + group.y]];
   } else {
     if (group.y >= count->total_tiles) return;
     t = tiles[tile_lists[group.y]];
@@ -5040,6 +5216,9 @@ inline void qwen4_moe_col_gu_unified_run(
     const uint eid = shared_slot ? p.experts : routes[slot];
     if (!shared_slot && eid >= p.experts) return;
     t = {eid, 1u, slot, slot};
+  } else if ((p.flags & 64u) != 0u) {
+    if (group.y >= count->col_tiles) return;
+    t = tiles[tile_lists[count->nax_tiles + group.y]];
   } else {
     if (group.y >= count->total_tiles) return;
     t = tiles[tile_lists[group.y]];
@@ -5091,6 +5270,9 @@ inline void qwen4_moe_col_dn_unified_run(
     const uint eid = shared_slot ? p.experts : tile_lists[slot];
     if (!shared_slot && eid >= p.experts) return;
     t = {eid, 1u, slot, slot};
+  } else if ((p.flags & 64u) != 0u) {
+    if (group.y >= count->col_tiles) return;
+    t = tiles[tile_lists[count->nax_tiles + group.y]];
   } else {
     if (group.y >= count->total_tiles) return;
     t = tiles[tile_lists[group.y]];
@@ -5430,6 +5612,9 @@ inline void qwen4_moe_col_dn_kquant_unified_run(
     const uint eid = shared_slot ? p.experts : tile_lists[slot];
     if (!shared_slot && eid >= p.experts) return;
     t = {eid, 1u, slot, slot};
+  } else if ((p.flags & 64u) != 0u) {
+    if (group.y >= count->col_tiles) return;
+    t = tiles[tile_lists[count->nax_tiles + group.y]];
   } else {
     if (group.y >= count->total_tiles) return;
     t = tiles[tile_lists[group.y]];

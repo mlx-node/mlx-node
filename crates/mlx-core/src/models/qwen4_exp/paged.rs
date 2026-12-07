@@ -54,11 +54,10 @@ pub fn create(
     let cfg = pool_config(config, plan.max_blocks)?;
     let mut adapter = build(config, cfg, plan.runway_blocks, plan.max_blocks)?;
     if plan.runway_blocks < plan.max_blocks {
-        adapter.set_extent_growth(
-            crate::models::qwen3_5::dflash2_decode::runway_pool_extent_blocks(
-                adapter.bytes_per_block().map_err(Error::from_reason)?,
-            ),
+        let extent = crate::models::qwen3_5::dflash2_decode::runway_pool_extent_blocks(
+            adapter.bytes_per_block().map_err(Error::from_reason)?,
         );
+        adapter.set_extent_growth_geometric(extent, extent.saturating_mul(8));
     }
     adapter.set_memory_ceiling(ceiling);
     Ok(adapter)
@@ -725,10 +724,19 @@ impl Inner {
         publish: bool,
     ) -> (Vec<usize>, Vec<usize>, Vec<Vec<u64>>) {
         let mut cuts = prefix_state::boundaries(tokens, &self.prefix_states.open);
-        for &(_, end) in image_runs {
-            let aligned = end.next_multiple_of(prefix_state::BLOCK_ROWS);
-            if aligned > 0 && aligned < tokens.len() {
-                cuts.push(aligned);
+        if self.pass_invariant_text_keys_enabled() {
+            if let Some(last_image_end) = image_runs.iter().map(|&(_, end)| end).max() {
+                let aligned = last_image_end.next_multiple_of(prefix_state::BLOCK_ROWS);
+                if aligned > 0 && aligned < tokens.len() {
+                    cuts.push(aligned);
+                }
+            }
+        } else {
+            for &(_, end) in image_runs {
+                let aligned = end.next_multiple_of(prefix_state::BLOCK_ROWS);
+                if aligned > 0 && aligned < tokens.len() {
+                    cuts.push(aligned);
+                }
             }
         }
         cuts.sort_unstable();
@@ -758,48 +766,7 @@ impl Inner {
         (cuts, ends, keys)
     }
 
-    fn probe_stored_media_ram(
-        &self,
-        tokens: &[u32],
-        salt: u64,
-        spec: &super::media::MediaPrefixSpec,
-    ) -> Option<usize> {
-        if tokens.len() < prefix_state::BLOCK_ROWS {
-            return None;
-        }
-        let adapter = self.decoder.paged.as_ref()?;
-        let grid = self.decoder.prefill_slice_size();
-        let (_, _, keys) = self.media_pass_plan_and_keys(
-            tokens,
-            &spec.image_runs,
-            &spec.image_token_positions,
-            true,
-        );
-        self.prefix_states
-            .match_media_ram(
-                adapter,
-                tokens,
-                &keys,
-                salt,
-                grid,
-                spec.last_image_end,
-                &spec.digests,
-            )
-            .or_else(|| {
-                self.prefix_states.match_partial_media_ram(
-                    adapter,
-                    tokens,
-                    &keys,
-                    salt,
-                    grid,
-                    spec,
-                    |depth| self.vision_cache_covers_from(spec, depth, salt),
-                )
-            })
-            .map(|hit| hit.depth)
-    }
-
-    fn probe_covering_media_prefix(
+    fn probe_live_covering_media_prefix(
         &self,
         seq: SeqId,
         tokens: &[u32],
@@ -807,7 +774,6 @@ impl Inner {
         spec: &super::media::MediaPrefixSpec,
     ) -> Option<usize> {
         let adapter = self.decoder.paged.as_ref()?;
-        // 1. Live warm continuation on `seq` covering all images.
         if adapter.is_live_for_continue_for(seq)
             && adapter.request_cache_salt_for(seq) == Some(salt)
         {
@@ -831,45 +797,120 @@ impl Inner {
                 return Some(history.len());
             }
         }
+        None
+    }
+
+    fn probe_stored_media_ram(
+        &self,
+        tokens: &[u32],
+        salt: u64,
+        spec: &super::media::MediaPrefixSpec,
+    ) -> Option<usize> {
         if tokens.len() < prefix_state::BLOCK_ROWS {
             return None;
         }
+        let adapter = self.decoder.paged.as_ref()?;
         let grid = self.decoder.prefill_slice_size();
+        let pass_invariant = self.pass_invariant_text_keys_enabled();
+        let vision_fingerprint = self.vision.fingerprint();
+        let media_tiled_qsa = self.decoder.metal_media_tiled_qsa_eligible();
+        if let Some(plan) = spec.prepared_plan.as_deref().filter(|plan| {
+            plan.matches(
+                tokens,
+                salt,
+                grid,
+                pass_invariant,
+                vision_fingerprint,
+                media_tiled_qsa,
+            )
+        }) {
+            let probe_gen = self.prefix_states.probe_generation();
+            let store_gen = self.prefix_states.store.generation();
+            let allocator_id = adapter.allocator_identity();
+            if let Some(cached) = spec.cached_ram_probe.get()
+                && cached.probe_gen == probe_gen
+                && cached.store_gen == store_gen
+                && cached.allocator_id == allocator_id
+                && cached.removal_epoch == adapter.prefix_cache_removal_epoch()
+            {
+                let vision_still_valid = match cached.ram_depth {
+                    Some(depth) if depth < spec.last_image_end => {
+                        self.vision_cache_covers_from(spec, depth, salt)
+                    }
+                    _ => true,
+                };
+                if vision_still_valid {
+                    return cached.ram_depth;
+                }
+            }
+            let (hit, removal_epoch) = self
+                .prefix_states
+                .match_media_or_partial_ram_with_chain_and_epoch(
+                    adapter,
+                    tokens,
+                    &plan.keys,
+                    &plan.chain,
+                    salt,
+                    grid,
+                    spec,
+                    |depth| self.vision_cache_covers_from(spec, depth, salt),
+                );
+            let ram_depth = hit.map(|h| h.depth);
+            spec.cached_ram_probe
+                .set(Some(super::media::CachedRamProbe {
+                    probe_gen,
+                    store_gen,
+                    allocator_id,
+                    removal_epoch,
+                    ram_depth,
+                }));
+            return ram_depth;
+        }
         let (_, _, keys) = self.media_pass_plan_and_keys(
             tokens,
             &spec.image_runs,
             &spec.image_token_positions,
             true,
         );
-        // 2. RAM-resident covering media prefix cell with hot KV chain.
-        //    Disk-only media prefixes route to the exclusive barrier so SSD
-        //    staging/validation always runs BEFORE any unrelated idle peer can
-        //    be evicted (and restores promote into RAM for subsequent turns).
-        if let Some(hit) = self.prefix_states.match_media_ram(
-            adapter,
-            tokens,
-            &keys,
-            salt,
-            grid,
-            spec.last_image_end,
-            &spec.digests,
-        ) {
-            return Some(hit.depth);
+        let chain = self
+            .prefix_states
+            .store
+            .compute_chain(crate::disk_tier::store::Lineage {
+                tokens,
+                extra_keys: &keys,
+                salt,
+            });
+        self.prefix_states
+            .match_media_or_partial_ram_with_chain_and_epoch(
+                adapter,
+                tokens,
+                &keys,
+                &chain,
+                salt,
+                grid,
+                spec,
+                |depth| self.vision_cache_covers_from(spec, depth, salt),
+            )
+            .0
+            .map(|hit| hit.depth)
+    }
+
+    fn probe_covering_media_prefix(
+        &self,
+        seq: SeqId,
+        tokens: &[u32],
+        salt: u64,
+        spec: &super::media::MediaPrefixSpec,
+    ) -> Option<usize> {
+        // 1. Live warm continuation on `seq` covering all images.
+        if let Some(live_depth) = self.probe_live_covering_media_prefix(seq, tokens, salt, spec) {
+            return Some(live_depth);
         }
-        // 3. Partial-image RAM media cell bridged via pre-encoded `vision.cache`
-        //    features (zero pixel decode, zero `Vision::load`, zero ViT).
-        if let Some(hit) = self.prefix_states.match_partial_media_ram(
-            adapter,
-            tokens,
-            &keys,
-            salt,
-            grid,
-            spec,
-            |depth| self.vision_cache_covers_from(spec, depth, salt),
-        ) {
-            return Some(hit.depth);
-        }
-        None
+        // 2 & 3. RAM-resident covering or partial-image media prefix cell with
+        //        hot KV chain (disk-only media prefixes route to the exclusive
+        //        barrier so SSD staging/validation runs before any idle peer
+        //        eviction).
+        self.probe_stored_media_ram(tokens, salt, spec)
     }
 
     fn prime_prefix_state_inner(
@@ -888,7 +929,7 @@ impl Inner {
         if let Some(media) = self.media_prefill.as_mut() {
             media.cache_salt = salt;
         }
-        let media_spec = self.media_specs.get(&seq).cloned();
+        let mut media_spec = self.media_specs.get(&seq).cloned();
         let healthy_warm_ssd_owner = self.ssd_kv_owner.is_some_and(|(owner, _)| owner == seq)
             && self
                 .decoder
@@ -1141,6 +1182,7 @@ impl Inner {
         // boundaries (assistant openings plus each image run's block-aligned
         // end strictly below `tokens.len()`), never a length-dependent tail.
         let text_single_pass_eligible = text && self.metal_single_pass_prefix_enabled();
+        let mut precomputed_chain: Option<Vec<u64>> = None;
         let (cuts, anchors, mut ends, keys) = if text {
             let cuts = prefix_state::boundaries(tokens, &self.prefix_states.open);
             let anchors = self.prefix_states.structural_anchors(tokens);
@@ -1164,26 +1206,87 @@ impl Inner {
             };
             (cuts, anchors, ends, keys)
         } else if is_media {
-            let (runs, positions) = if let Some(media) = &self.media_prefill {
-                (
-                    media.image_runs.as_slice(),
-                    media.image_token_positions.as_slice(),
-                )
-            } else if let Some(spec) = &media_spec {
-                (
-                    spec.image_runs.as_slice(),
-                    spec.image_token_positions.as_slice(),
-                )
+            let matched_plan = if publish && self.media_prefill.is_none() {
+                let pass_invariant = self.pass_invariant_text_keys_enabled();
+                let vision_fingerprint = self.vision.fingerprint();
+                let media_tiled_qsa = self.decoder.metal_media_tiled_qsa_eligible();
+                let plan_matches = media_spec
+                    .as_ref()
+                    .and_then(|spec| spec.prepared_plan.as_deref())
+                    .is_some_and(|plan| {
+                        plan.matches(
+                            tokens,
+                            salt,
+                            grid,
+                            pass_invariant,
+                            vision_fingerprint,
+                            media_tiled_qsa,
+                        )
+                    });
+                if plan_matches {
+                    if let Some(spec) = self.media_specs.get_mut(&seq) {
+                        spec.prepared_plan = None;
+                    }
+                    media_spec
+                        .as_mut()
+                        .and_then(|spec| spec.prepared_plan.take())
+                } else {
+                    None
+                }
             } else {
-                (&[][..], &[][..])
+                None
             };
-            let (cuts, ends, keys) =
-                self.media_pass_plan_and_keys(tokens, runs, positions, publish);
-            (cuts, Vec::new(), ends, keys)
+            if let Some(plan_arc) = matched_plan {
+                match Arc::try_unwrap(plan_arc) {
+                    Ok(plan) => {
+                        precomputed_chain = Some(plan.chain);
+                        (plan.cuts, Vec::new(), plan.ends, plan.keys)
+                    }
+                    Err(plan_arc) => {
+                        precomputed_chain = Some(plan_arc.chain.clone());
+                        (
+                            plan_arc.cuts.clone(),
+                            Vec::new(),
+                            plan_arc.ends.clone(),
+                            plan_arc.keys.clone(),
+                        )
+                    }
+                }
+            } else {
+                let (runs, positions) = if let Some(media) = &self.media_prefill {
+                    (
+                        media.image_runs.as_slice(),
+                        media.image_token_positions.as_slice(),
+                    )
+                } else if let Some(spec) = &media_spec {
+                    (
+                        spec.image_runs.as_slice(),
+                        spec.image_token_positions.as_slice(),
+                    )
+                } else {
+                    (&[][..], &[][..])
+                };
+                let (cuts, ends, keys) =
+                    self.media_pass_plan_and_keys(tokens, runs, positions, publish);
+                (cuts, Vec::new(), ends, keys)
+            }
         } else {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
-        let mut hit = if publish {
+        let chain = if publish {
+            Some(precomputed_chain.unwrap_or_else(|| {
+                self.prefix_states
+                    .store
+                    .compute_chain(crate::disk_tier::store::Lineage {
+                        tokens,
+                        extra_keys: &keys,
+                        salt,
+                    })
+            }))
+        } else {
+            None
+        };
+        let mut hit = if let Some(chain_ref) = chain.as_deref() {
             let adapter =
                 self.decoder.paged.as_ref().ok_or_else(|| {
                     Error::from_reason("Qwen4 prefix preparation has no paged cache")
@@ -1196,15 +1299,17 @@ impl Inner {
             // restorable through `prefix_disk` + `ColdGroup::Kv`.
             self.prefix_states.prune(adapter, grid);
             if scheduled_media && let Some(spec) = &media_spec {
-                self.prefix_states.lookup_media_ram(
+                self.prefix_states.lookup_media_ram_with_chain(
                     tokens,
                     &keys,
+                    chain_ref,
                     salt,
                     spec.last_image_end,
                     &spec.digests,
                 )
             } else {
-                self.prefix_states.lookup_ram(tokens, &keys, salt)
+                self.prefix_states
+                    .lookup_ram_with_chain(tokens, &keys, chain_ref, salt)
             }
         } else {
             None
@@ -1220,7 +1325,11 @@ impl Inner {
             .disk
             .as_ref()
             .is_some_and(super::prefix_disk::Disk::skips);
-        let staged_disk = if publish && allow_disk && !skip_disk && self.disk.is_some() {
+        let staged_disk = if let Some(chain_ref) = chain.as_deref()
+            && allow_disk
+            && !skip_disk
+            && self.disk.is_some()
+        {
             let (min_depth, required_digests) = if scheduled_media && let Some(spec) = &media_spec {
                 (spec.last_image_end, Some(spec.digests.as_slice()))
             } else {
@@ -1230,6 +1339,7 @@ impl Inner {
                 seq,
                 tokens,
                 &keys,
+                chain_ref,
                 salt,
                 hit,
                 is_media,
@@ -1242,17 +1352,20 @@ impl Inner {
         // If neither full RAM nor staged SSD covered `last_image_end` for a
         // scheduled cached-media turn, check for a partial-image RAM cell whose
         // remaining image tail is already cached in `vision.cache`.
-        if publish
+        if let Some(chain_ref) = chain.as_deref()
             && scheduled_media
             && hit.is_none()
             && staged_disk.is_none()
             && let Some(spec) = &media_spec
         {
-            hit = self
-                .prefix_states
-                .lookup_partial_media_ram(tokens, &keys, salt, spec, |depth| {
-                    self.vision_cache_covers_from(spec, depth, salt)
-                });
+            hit = self.prefix_states.lookup_partial_media_ram_with_chain(
+                tokens,
+                &keys,
+                chain_ref,
+                salt,
+                spec,
+                |depth| self.vision_cache_covers_from(spec, depth, salt),
+            );
         }
         let expected_cached = if warm {
             self.decoder.history.len()
@@ -1328,7 +1441,14 @@ impl Inner {
         }
         let mut from_disk = None;
         let hit = if let Some(staged) = staged_disk {
-            match self.commit_staged_disk_resume(seq, tokens, &keys, salt, staged) {
+            match self.commit_staged_disk_resume(
+                seq,
+                tokens,
+                &keys,
+                chain.as_deref().unwrap_or(&[]),
+                salt,
+                staged,
+            ) {
                 Some((deeper, id)) => {
                     from_disk = Some(id);
                     Some(deeper)
@@ -1390,7 +1510,7 @@ impl Inner {
                 let adapter = self.decoder.paged.as_mut().ok_or_else(|| {
                     Error::from_reason("Qwen4 prefix preparation has no paged cache")
                 })?;
-                adapter.prepare_turn_per_block_with_max_cache_hit_tokens(
+                adapter.prepare_turn_per_block_with_max_cache_hit_tokens_and_chain(
                     seq,
                     tokens,
                     tokens.len() as u32,
@@ -1399,6 +1519,7 @@ impl Inner {
                     salt,
                     hit.is_none(),
                     hit.map_or(tokens.len().saturating_sub(1), |hit| hit.depth) as u32,
+                    chain.as_deref(),
                 )
             };
             match attempt {
@@ -1591,7 +1712,8 @@ impl Inner {
             // ends and at most one interior `replay` point lies inside a pass.
             ends = if is_media {
                 prefix_state::pass_ends_from(cached, tokens.len(), &[], |row| {
-                    self.decoder.prefill_rows_at_mode(row, false)
+                    self.decoder
+                        .prefill_rows_at_mode(row, self.decoder.metal_media_tiled_qsa_eligible())
                 })
             } else {
                 prefix_state::pass_ends_from(cached, tokens.len(), &anchors, |row| {
@@ -1618,6 +1740,7 @@ impl Inner {
                     keys,
                     single_pass_ckpt,
                 },
+                chain,
                 salt,
                 cached,
                 resumed,
@@ -2770,6 +2893,7 @@ impl Inner {
         seq: SeqId,
         tokens: &[u32],
         passes: prefix_state::PassPlan,
+        precomputed_chain: Option<Vec<u64>>,
         salt: u64,
         resume: usize,
         resumed: Option<u64>,
@@ -2816,6 +2940,27 @@ impl Inner {
         keys.truncate(blocks);
         let chain = if blocks == 0 || keys.len() < blocks {
             Vec::new()
+        } else if let Some(mut precomputed) = precomputed_chain
+            && precomputed.len() >= blocks
+        {
+            precomputed.truncate(blocks);
+            #[cfg(debug_assertions)]
+            {
+                let expected =
+                    crate::models::qwen3_5::gdn_checkpoint_store::compute_paged_prefix_block_hashes(
+                        tokens,
+                        last as u32,
+                        prefix_state::BLOCK_ROWS as u32,
+                        &keys,
+                        salt,
+                    )
+                    .unwrap_or_default();
+                debug_assert_eq!(
+                    precomputed, expected,
+                    "precomputed turn chain must match compute_paged_prefix_block_hashes"
+                );
+            }
+            precomputed
         } else {
             crate::models::qwen3_5::gdn_checkpoint_store::compute_paged_prefix_block_hashes(
                 tokens,
@@ -3064,6 +3209,7 @@ impl Inner {
         seq: SeqId,
         tokens: &[u32],
         keys: &[Vec<u64>],
+        chain: &[u64],
         salt: u64,
         hit: Option<StoreHit>,
         is_media: bool,
@@ -3076,7 +3222,7 @@ impl Inner {
             .max(min_depth.saturating_sub(1));
         let found = self
             .prefix_states
-            .disk_only_above(tokens, keys, salt, floor);
+            .disk_only_above_with_chain(tokens, keys, chain, salt, floor);
         for found in found.into_iter().take(2) {
             let id = found.id;
             let row = found.depth;
@@ -3159,6 +3305,7 @@ impl Inner {
         seq: SeqId,
         tokens: &[u32],
         keys: &[Vec<u64>],
+        chain: &[u64],
         salt: u64,
         mut staged: StagedDiskResume,
     ) -> Option<(StoreHit, EntryId)> {
@@ -3184,7 +3331,7 @@ impl Inner {
             return None;
         }
         self.prefix_states.bump_probe_generation();
-        self.grow_for_restore(tokens, keys, salt, row)?;
+        self.grow_for_restore(tokens, keys, chain, salt, row)?;
         if let Some(disk) = self.disk.as_ref() {
             disk.note_restored();
         }
@@ -3204,23 +3351,29 @@ impl Inner {
         &mut self,
         tokens: &[u32],
         keys: &[Vec<u64>],
+        chain: &[u64],
         salt: u64,
         row: usize,
     ) -> Option<()> {
         let blocks = row / prefix_state::BLOCK_ROWS;
+        if keys.len() < blocks {
+            return None;
+        }
         let adapter = self.decoder.paged.as_mut()?;
-        let hot = crate::models::qwen3_5::gdn_checkpoint_store::compute_paged_prefix_block_hashes(
-            tokens,
-            row as u32,
-            prefix_state::BLOCK_ROWS as u32,
-            keys.get(..blocks)?,
-            salt,
-        )
-        .unwrap_or_default();
-        let cached = hot
-            .iter()
-            .take_while(|&&hash| adapter.prefix_cached(hash))
-            .count();
+        let cached = if let Some(hot) = chain.get(..blocks) {
+            adapter.prefix_cached_len(hot)
+        } else {
+            let hot =
+                crate::models::qwen3_5::gdn_checkpoint_store::compute_paged_prefix_block_hashes(
+                    tokens,
+                    row as u32,
+                    prefix_state::BLOCK_ROWS as u32,
+                    &keys[..blocks],
+                    salt,
+                )
+                .unwrap_or_default();
+            adapter.prefix_cached_len(&hot)
+        };
         adapter.grow_for(u32::try_from(blocks - cached.min(blocks)).unwrap_or(u32::MAX));
         Some(())
     }
@@ -3423,9 +3576,7 @@ impl Inner {
             let registered = adapter
                 .register_committed_blocks(row, &turn.keys[..blocks], turn.salt)
                 .is_ok()
-                && turn.chain[..blocks]
-                    .iter()
-                    .all(|&hash| adapter.prefix_cached(hash));
+                && adapter.all_prefix_cached(&turn.chain[..blocks]);
             if !registered {
                 states.counters.refused_register += 1;
                 turn.canonical = false;
@@ -3791,7 +3942,7 @@ impl Inner {
                 adapter
                     .register_committed_blocks(depth, &keys, track.salt)
                     .is_ok()
-                    && chain.iter().all(|&hash| adapter.prefix_cached(hash))
+                    && adapter.all_prefix_cached(&chain)
             });
             if !registered {
                 self.prefix_states.counters.refused_register += 1;
@@ -3833,7 +3984,7 @@ impl Inner {
             let registered = adapter
                 .register_committed_blocks(depth, &keys, track.salt)
                 .is_ok()
-                && chain.iter().all(|&hash| adapter.prefix_cached(hash));
+                && adapter.all_prefix_cached(&chain);
             if !registered {
                 self.prefix_states.counters.refused_register += 1;
                 return;
@@ -4095,7 +4246,7 @@ impl Inner {
             adapter
                 .register_committed_blocks(depth, &extra_keys, salt)
                 .is_ok()
-                && chain.iter().all(|&hash| adapter.prefix_cached(hash))
+                && adapter.all_prefix_cached(&chain)
         });
         if !registered {
             self.retire_rolling_decode_checkpoint(cp_id, cp_pub);
@@ -4798,7 +4949,10 @@ impl HybridSchedulerBackend for Inner {
         self.prefix_states.probe_generation
     }
     fn scheduled_prefix_probe(&self, tokens: &[u32], cache_salt: u64) -> u32 {
-        if tokens.len() < prefix_state::BLOCK_ROWS || tokens.contains(&(IMAGE_TOKEN_ID as u32)) {
+        if tokens.len() < prefix_state::BLOCK_ROWS
+            || self.prefix_states.store.entries().next().is_none()
+            || tokens.contains(&(IMAGE_TOKEN_ID as u32))
+        {
             return 0;
         }
         let Some(adapter) = self.decoder.paged.as_ref() else {
@@ -4967,7 +5121,7 @@ impl HybridSchedulerBackend for Inner {
         {
             return Ok(false);
         }
-        let Ok((expanded_tokens, spec)) =
+        let Ok((expanded_tokens, mut spec)) =
             super::media::plan_cached_media_prefix(&admitted.tokens, &admitted.images)
         else {
             return Ok(false);
@@ -4993,24 +5147,62 @@ impl HybridSchedulerBackend for Inner {
             .params
             .max_new_tokens
             .min(i32::try_from(max_output).unwrap_or(i32::MAX));
-        let Some(cached_depth) = self.probe_covering_media_prefix(
-            seq,
+        let salt = admitted.params.cache_salt;
+        let live_depth = self.probe_live_covering_media_prefix(seq, &expanded_tokens, salt, &spec);
+        let grid = self.decoder.prefill_slice_size();
+        let pass_invariant = self.pass_invariant_text_keys_enabled();
+        let vision_fingerprint = self.vision.fingerprint();
+        let media_tiled_qsa = self.decoder.metal_media_tiled_qsa_eligible();
+        let (cuts, ends, keys) = self.media_pass_plan_and_keys(
             &expanded_tokens,
-            admitted.params.cache_salt,
-            &spec,
-        ) else {
+            &spec.image_runs,
+            &spec.image_token_positions,
+            true,
+        );
+        let chain = self
+            .prefix_states
+            .store
+            .compute_chain(crate::disk_tier::store::Lineage {
+                tokens: &expanded_tokens,
+                extra_keys: &keys,
+                salt,
+            });
+        let Some(adapter) = self.decoder.paged.as_ref() else {
+            return Ok(false);
+        };
+        let allocator_id = adapter.allocator_identity();
+        let (ram_depth, removal_epoch) = if expanded_tokens.len() >= prefix_state::BLOCK_ROWS {
+            let (hit, epoch) = self
+                .prefix_states
+                .match_media_or_partial_ram_with_chain_and_epoch(
+                    adapter,
+                    &expanded_tokens,
+                    &keys,
+                    &chain,
+                    salt,
+                    grid,
+                    &spec,
+                    |depth| self.vision_cache_covers_from(&spec, depth, salt),
+                );
+            (hit.map(|h| h.depth), epoch)
+        } else {
+            (None, adapter.prefix_cache_removal_epoch())
+        };
+        let Some(cached_depth) = live_depth.or(ram_depth) else {
             return Ok(false);
         };
         if cached_depth == 0
             || (cached_depth < spec.last_image_end
-                && !self.vision_cache_covers_from(&spec, cached_depth, admitted.params.cache_salt))
+                && !self.vision_cache_covers_from(&spec, cached_depth, salt))
         {
             return Ok(false);
         }
         for digest in &spec.raw_digests {
             self.vision.record_validated_digest(*digest);
         }
+        let guard = Arc::new(());
         admitted.tokens = expanded_tokens;
+        admitted.tokens_identity = Some(Arc::clone(&guard));
         admitted.images.clear();
         admitted.params.max_new_tokens = clamped_max_new;
         admitted.config.max_new_tokens = Some(clamped_max_new);
@@ -5024,6 +5216,28 @@ impl HybridSchedulerBackend for Inner {
                 streaming,
             },
         );
+        spec.prepared_plan = Some(Arc::new(super::media::PreparedMediaPlan {
+            tokens_guard: Arc::downgrade(&guard),
+            tokens_ptr: admitted.tokens.as_ptr() as usize,
+            tokens_len: admitted.tokens.len(),
+            salt,
+            grid,
+            pass_invariant,
+            vision_fingerprint,
+            media_tiled_qsa,
+            cuts,
+            ends,
+            keys,
+            chain,
+        }));
+        spec.cached_ram_probe
+            .set(Some(super::media::CachedRamProbe {
+                probe_gen: self.prefix_states.probe_generation(),
+                store_gen: self.prefix_states.store.generation(),
+                allocator_id,
+                removal_epoch,
+                ram_depth,
+            }));
         self.media_specs.insert(seq, spec);
         Ok(true)
     }
@@ -6589,6 +6803,10 @@ impl BarrierKvReclaimer<'_> {
         plan: super::load_plan::SsdKvPlan,
     ) -> Result<()> {
         decoder.check_cancelled()?;
+        decoder.eval_and_quarantine_pending_tree_commit(
+            self.keep_seq,
+            "qwen4::decoder::barrier_migrate",
+        )?;
         let salt = decoder
             .paged
             .as_ref()
@@ -6685,6 +6903,12 @@ impl BarrierKvReclaimer<'_> {
                         .paged
                         .as_ref()
                         .is_some_and(|adapter| adapter.block_table_for(victim).is_some());
+                    if had_table {
+                        decoder.eval_and_quarantine_pending_tree_commit(
+                            self.keep_seq,
+                            "qwen4::decoder::barrier_evict",
+                        )?;
+                    }
                     if let Some(adapter) = decoder.paged.as_mut()
                         && had_table
                     {

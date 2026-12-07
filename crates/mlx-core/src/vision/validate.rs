@@ -34,12 +34,12 @@ pub(crate) fn image_processing_error(detail: impl std::fmt::Display) -> Error {
     )
 }
 
-/// Validate encoded image bytes in Rust:
+/// Validate encoded image bytes in Rust and return the decoded [`DynamicImage`]:
 /// - Non-empty and `<= 32 MiB`
 /// - Format strictly in `{JPEG, PNG, GIF, WebP}` (rejects BMP, TIFF, HEIC, etc.)
 /// - Dimensions `w > 0`, `h > 0`, and `w * h <= 32 MP`
 /// - Full decode under bounded `image::Limits` so truncated/corrupt bodies fail
-pub fn validate_image_bytes_slice(bytes: &[u8]) -> Result<()> {
+pub fn validate_and_decode_image_bytes_slice(bytes: &[u8]) -> Result<DynamicImage> {
     if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
         return Err(Error::new(
             Status::InvalidArg,
@@ -78,9 +78,16 @@ pub fn validate_image_bytes_slice(bytes: &[u8]) -> Result<()> {
     }
 
     DynamicImage::from_decoder(decoder)
-        .map_err(|_| Error::new(Status::InvalidArg, IMAGE_PROCESSING_ERROR_MESSAGE))?;
+        .map_err(|_| Error::new(Status::InvalidArg, IMAGE_PROCESSING_ERROR_MESSAGE))
+}
 
-    Ok(())
+/// Validate encoded image bytes in Rust:
+/// - Non-empty and `<= 32 MiB`
+/// - Format strictly in `{JPEG, PNG, GIF, WebP}` (rejects BMP, TIFF, HEIC, etc.)
+/// - Dimensions `w > 0`, `h > 0`, and `w * h <= 32 MP`
+/// - Full decode under bounded `image::Limits` so truncated/corrupt bodies fail
+pub fn validate_image_bytes_slice(bytes: &[u8]) -> Result<()> {
+    validate_and_decode_image_bytes_slice(bytes).map(|_| ())
 }
 
 /// Validate raw encoded image bytes before starting inference or committing SSE
@@ -160,6 +167,15 @@ mod tests {
         validate_image_bytes_slice(&jpeg).expect("valid JPEG");
         validate_image_bytes_slice(ONE_PIXEL_GIF).expect("valid GIF");
         validate_image_bytes_slice(&webp).expect("valid WebP");
+        assert_eq!(
+            (
+                validate_and_decode_image_bytes_slice(&png).unwrap().width(),
+                validate_and_decode_image_bytes_slice(&png)
+                    .unwrap()
+                    .height(),
+            ),
+            (4, 4)
+        );
         validate_image_bytes(Uint8Array::from(png)).expect("NAPI wrapper accepts valid PNG");
     }
 

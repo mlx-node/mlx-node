@@ -2306,6 +2306,7 @@ fn prefill_multimodal_logits(
         .collect();
     inner.media_prefill = Some(media::Prepared {
         raw_images: admitted.images,
+        decoded_images: Vec::new(),
         grids_thw,
         counts,
         encoded_features: None,

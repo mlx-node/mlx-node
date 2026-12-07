@@ -862,6 +862,10 @@ pub struct States {
     /// (`publish_prefix_point`, `reclaim_with`, `prune`, `release`, `reset`)
     /// so `HybridSchedulerState::stored_prefix` re-probes waiting turns.
     pub(super) probe_generation: u64,
+    /// Memoized `(allocator_identity, removal_epoch, store_generation, grid)`
+    /// of the last completed [`Self::prune`] sweep so repeated calls when
+    /// neither the KV prefix cache nor the state store changed exit in O(1).
+    last_pruned: Option<(usize, u64, u64, usize)>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub min_anchor_tokens: usize,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -884,11 +888,17 @@ impl States {
             interval: CHECKPOINT_INTERVAL,
             counters: Counters::default(),
             probe_generation: 0,
+            last_pruned: None,
             #[cfg(any(test, feature = "test-hooks"))]
             min_anchor_tokens: crate::tools::inkling::MIN_STRUCTURAL_PREFIX_BREAKPOINT_TOKENS,
             #[cfg(any(test, feature = "test-hooks"))]
             room_override: None,
         }
+    }
+
+    /// Current RAM-state probe generation.
+    pub(super) fn probe_generation(&self) -> u64 {
+        self.probe_generation
     }
 
     /// Advance the probe generation after any mutation to RAM-resident states.
@@ -926,6 +936,7 @@ impl States {
     /// disk keeps its disk copy alone when `keep_durable`, every other one
     /// goes.
     pub fn reset(&mut self, keep_durable: bool) {
+        self.last_pruned = None;
         self.decode_tracks.clear();
         let seqs: Vec<SeqId> = self.turns.keys().copied().collect();
         for seq in seqs {
@@ -962,21 +973,30 @@ impl States {
     /// other goes. A state made with another prefill window goes; one on
     /// disk only stays.
     pub fn prune(&mut self, adapter: &PagedKVCacheAdapter, grid: usize) {
-        let stale: Vec<(EntryId, bool)> = self
-            .store
-            .entries()
-            .filter_map(|entry| {
-                let cell = entry.ram()?;
-                if cell.grid != grid {
-                    return Some((entry.id(), false));
-                }
-                let cached = entry
-                    .chain()
-                    .iter()
-                    .all(|&hash| adapter.prefix_cached(hash));
-                (!cached).then(|| (entry.id(), durable(entry)))
-            })
-            .collect();
+        let alloc_id = adapter.allocator_identity();
+        let store_gen = self.store.generation();
+        let (removal_epoch, stale) = adapter.with_prefix_cache_probe(|alloc| {
+            let epoch = alloc.prefix_cache_removal_epoch();
+            if self.last_pruned == Some((alloc_id, epoch, store_gen, grid)) {
+                return (epoch, None);
+            }
+            let stale: Vec<(EntryId, bool)> = self
+                .store
+                .entries()
+                .filter_map(|entry| {
+                    let cell = entry.ram()?;
+                    if cell.grid != grid {
+                        return Some((entry.id(), false));
+                    }
+                    let cached = alloc.all_cached(entry.chain());
+                    (!cached).then(|| (entry.id(), durable(entry)))
+                })
+                .collect();
+            (epoch, Some(stale))
+        });
+        let Some(stale) = stale else {
+            return;
+        };
         let mut changed = false;
         for (id, kept) in stale {
             if kept {
@@ -990,6 +1010,38 @@ impl States {
         if changed {
             self.bump_probe_generation();
         }
+        self.last_pruned = Some((alloc_id, removal_epoch, self.store.generation(), grid));
+    }
+
+    /// Like [`Self::match_ram`], reusing a precomputed block hash `chain` (from
+    /// `self.store.compute_chain`) and holding a single allocator lock across
+    /// candidate checks.
+    pub(super) fn match_ram_with_chain(
+        &self,
+        adapter: &PagedKVCacheAdapter,
+        tokens: &[u32],
+        keys: &[Vec<u64>],
+        chain: &[u64],
+        salt: u64,
+        grid: usize,
+    ) -> Option<StoreHit> {
+        let lineage = Lineage {
+            tokens,
+            extra_keys: keys,
+            salt,
+        };
+        adapter.with_prefix_cache_probe(|alloc| {
+            self.store
+                .deepest_accepted_within_with_chain(lineage, chain, usize::MAX, |id| {
+                    let Some(entry) = self.store.get(id) else {
+                        return false;
+                    };
+                    let Some(cell) = entry.ram() else {
+                        return false;
+                    };
+                    cell.grid == grid && !cell.is_media() && alloc.all_cached(entry.chain())
+                })
+        })
     }
 
     /// The deepest RAM-resident text state whose lineage is a strict prefix of
@@ -1004,28 +1056,14 @@ impl States {
         salt: u64,
         grid: usize,
     ) -> Option<StoreHit> {
+        self.store.entries().next()?;
         let lineage = Lineage {
             tokens,
             extra_keys: keys,
             salt,
         };
-        let mut hit = self.store.lookup(lineage)?;
-        loop {
-            if let Some(entry) = self.store.get(hit.id)
-                && let Some(cell) = entry.ram()
-                && cell.grid == grid
-                && !cell.is_media()
-                && entry
-                    .chain()
-                    .iter()
-                    .all(|&hash| adapter.prefix_cached(hash))
-            {
-                return Some(hit);
-            }
-            hit = self
-                .store
-                .lookup_within(lineage, hit.depth.checked_sub(1)?)?;
-        }
+        let chain = self.store.compute_chain(lineage);
+        self.match_ram_with_chain(adapter, tokens, keys, &chain, salt, grid)
     }
 
     /// Whether any stored state in RAM (or on disk when `include_disk`) is a
@@ -1081,17 +1119,13 @@ impl States {
         })
     }
 
-    /// The deepest RAM-resident media state at `depth >= min_depth` whose
-    /// lineage is a strict prefix of `tokens` under `keys` and `salt`, matching
-    /// `grid` and `digests`, AND whose entire KV block chain is currently hot
-    /// in `adapter`. Pure read-only probe suitable for `scheduled_prefix_probe_for`
-    /// and `try_prepare_cached_media_turn`.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn match_media_ram(
+    fn match_media_ram_in_alloc(
         &self,
-        adapter: &PagedKVCacheAdapter,
+        alloc: &mlx_paged_attn::BlockAllocator,
         tokens: &[u32],
         keys: &[Vec<u64>],
+        chain: &[u64],
         salt: u64,
         grid: usize,
         min_depth: usize,
@@ -1102,71 +1136,26 @@ impl States {
             extra_keys: keys,
             salt,
         };
-        let mut hit = self.store.lookup(lineage)?;
-        while hit.depth >= min_depth {
-            if let Some(entry) = self.store.get(hit.id)
-                && let Some(cell) = entry.ram()
-                && cell.grid == grid
-                && cell.is_media()
-                && cell.media_digests == digests
-                && entry
-                    .chain()
-                    .iter()
-                    .all(|&hash| adapter.prefix_cached(hash))
-            {
-                return Some(hit);
-            }
-            hit = self
-                .store
-                .lookup_within(lineage, hit.depth.checked_sub(1)?)?;
-        }
-        None
+        self.store
+            .deepest_accepted_within_with_chain(lineage, chain, usize::MAX, |id| {
+                let Some(entry) = self.store.get(id) else {
+                    return false;
+                };
+                entry.depth() >= min_depth
+                    && entry.ram().is_some_and(|cell| {
+                        cell.grid == grid && cell.is_media() && cell.media_digests == digests
+                    })
+                    && alloc.all_cached(entry.chain())
+            })
     }
 
-    /// The deepest RAM-resident media state at `depth >= min_depth` matching
-    /// `digests` (called after `prune` during `prime_prefix_state`).
-    pub(super) fn lookup_media_ram(
-        &self,
-        tokens: &[u32],
-        keys: &[Vec<u64>],
-        salt: u64,
-        min_depth: usize,
-        digests: &[super::media::MediaDigest],
-    ) -> Option<StoreHit> {
-        let lineage = Lineage {
-            tokens,
-            extra_keys: keys,
-            salt,
-        };
-        let mut hit = self.store.lookup(lineage)?;
-        while hit.depth >= min_depth {
-            if let Some(entry) = self.store.get(hit.id)
-                && let Some(cell) = entry.ram()
-                && cell.is_media()
-                && cell.media_digests == digests
-            {
-                return Some(hit);
-            }
-            hit = self
-                .store
-                .lookup_within(lineage, hit.depth.checked_sub(1)?)?;
-        }
-        None
-    }
-
-    /// The deepest RAM-resident media state at `0 < depth < spec.last_image_end`
-    /// whose lineage is a strict prefix of `tokens` under `keys` and `salt`,
-    /// matching `grid` and `spec.digests_at(depth)`, whose entire KV block chain
-    /// is currently hot in `adapter`, and satisfying `vision_covers(depth)`
-    /// (every remaining image extending past `depth` is cached in `vision.cache`).
-    /// Pure read-only probe suitable for `probe_stored_media_ram` and
-    /// `probe_covering_media_prefix`.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn match_partial_media_ram(
+    fn match_partial_media_ram_in_alloc(
         &self,
-        adapter: &PagedKVCacheAdapter,
+        alloc: &mlx_paged_attn::BlockAllocator,
         tokens: &[u32],
         keys: &[Vec<u64>],
+        chain: &[u64],
         salt: u64,
         grid: usize,
         spec: &super::media::MediaPrefixSpec,
@@ -1182,7 +1171,7 @@ impl States {
             salt,
         };
         self.store
-            .deepest_accepted_within(lineage, max_depth, |id| {
+            .deepest_accepted_within_with_chain(lineage, chain, max_depth, |id| {
                 let Some(entry) = self.store.get(id) else {
                     return false;
                 };
@@ -1194,20 +1183,226 @@ impl States {
                             && cell.media_digests == spec.digests_at(depth)
                     })
                     && vision_covers(depth)
-                    && entry
-                        .chain()
-                        .iter()
-                        .all(|&hash| adapter.prefix_cached(hash))
+                    && alloc.all_cached(entry.chain())
             })
     }
 
-    /// The deepest RAM-resident media state at `0 < depth < spec.last_image_end`
-    /// matching `spec.digests_at(depth)` and `vision_covers(depth)` (called
-    /// after `prune` during `prime_prefix_state`).
-    pub(super) fn lookup_partial_media_ram(
+    /// Probe full-covering and partial-image RAM media states under a single
+    /// allocator lock acquisition, returning the hit together with the exact
+    /// `prefix_cache_removal_epoch` observed under that lock.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn match_media_or_partial_ram_with_chain_and_epoch(
+        &self,
+        adapter: &PagedKVCacheAdapter,
+        tokens: &[u32],
+        keys: &[Vec<u64>],
+        chain: &[u64],
+        salt: u64,
+        grid: usize,
+        spec: &super::media::MediaPrefixSpec,
+        vision_covers: impl Fn(usize) -> bool,
+    ) -> (Option<StoreHit>, u64) {
+        adapter.with_prefix_cache_probe(|alloc| {
+            let epoch = alloc.prefix_cache_removal_epoch();
+            let hit = self
+                .match_media_ram_in_alloc(
+                    alloc,
+                    tokens,
+                    keys,
+                    chain,
+                    salt,
+                    grid,
+                    spec.last_image_end,
+                    &spec.digests,
+                )
+                .or_else(|| {
+                    self.match_partial_media_ram_in_alloc(
+                        alloc,
+                        tokens,
+                        keys,
+                        chain,
+                        salt,
+                        grid,
+                        spec,
+                        vision_covers,
+                    )
+                });
+            (hit, epoch)
+        })
+    }
+
+    /// Like [`Self::match_media_ram`], reusing a precomputed block hash `chain`
+    /// and holding a single allocator lock across candidate checks.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(super) fn match_media_ram_with_chain(
+        &self,
+        adapter: &PagedKVCacheAdapter,
+        tokens: &[u32],
+        keys: &[Vec<u64>],
+        chain: &[u64],
+        salt: u64,
+        grid: usize,
+        min_depth: usize,
+        digests: &[super::media::MediaDigest],
+    ) -> Option<StoreHit> {
+        adapter.with_prefix_cache_probe(|alloc| {
+            self.match_media_ram_in_alloc(
+                alloc, tokens, keys, chain, salt, grid, min_depth, digests,
+            )
+        })
+    }
+
+    /// The deepest RAM-resident media state at `depth >= min_depth` whose
+    /// lineage is a strict prefix of `tokens` under `keys` and `salt`, matching
+    /// `grid` and `digests`, AND whose entire KV block chain is currently hot
+    /// in `adapter`. Pure read-only probe suitable for `scheduled_prefix_probe_for`
+    /// and `try_prepare_cached_media_turn`.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(super) fn match_media_ram(
+        &self,
+        adapter: &PagedKVCacheAdapter,
+        tokens: &[u32],
+        keys: &[Vec<u64>],
+        salt: u64,
+        grid: usize,
+        min_depth: usize,
+        digests: &[super::media::MediaDigest],
+    ) -> Option<StoreHit> {
+        self.store.entries().next()?;
+        let lineage = Lineage {
+            tokens,
+            extra_keys: keys,
+            salt,
+        };
+        let chain = self.store.compute_chain(lineage);
+        self.match_media_ram_with_chain(
+            adapter, tokens, keys, &chain, salt, grid, min_depth, digests,
+        )
+    }
+
+    /// Like [`Self::lookup_media_ram`], reusing a precomputed block hash
+    /// `chain` (called after `prune` during `prime_prefix_state`).
+    pub(super) fn lookup_media_ram_with_chain(
         &self,
         tokens: &[u32],
         keys: &[Vec<u64>],
+        chain: &[u64],
+        salt: u64,
+        min_depth: usize,
+        digests: &[super::media::MediaDigest],
+    ) -> Option<StoreHit> {
+        let lineage = Lineage {
+            tokens,
+            extra_keys: keys,
+            salt,
+        };
+        self.store
+            .deepest_accepted_within_with_chain(lineage, chain, usize::MAX, |id| {
+                let Some(entry) = self.store.get(id) else {
+                    return false;
+                };
+                entry.depth() >= min_depth
+                    && entry
+                        .ram()
+                        .is_some_and(|cell| cell.is_media() && cell.media_digests == digests)
+            })
+    }
+
+    /// The deepest RAM-resident media state at `depth >= min_depth` matching
+    /// `digests` (called after `prune` during `prime_prefix_state`).
+    #[allow(dead_code)]
+    pub(super) fn lookup_media_ram(
+        &self,
+        tokens: &[u32],
+        keys: &[Vec<u64>],
+        salt: u64,
+        min_depth: usize,
+        digests: &[super::media::MediaDigest],
+    ) -> Option<StoreHit> {
+        self.store.entries().next()?;
+        let lineage = Lineage {
+            tokens,
+            extra_keys: keys,
+            salt,
+        };
+        let chain = self.store.compute_chain(lineage);
+        self.lookup_media_ram_with_chain(tokens, keys, &chain, salt, min_depth, digests)
+    }
+
+    /// Like [`Self::match_partial_media_ram`], reusing a precomputed block hash
+    /// `chain` and holding a single allocator lock across candidate checks.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(super) fn match_partial_media_ram_with_chain(
+        &self,
+        adapter: &PagedKVCacheAdapter,
+        tokens: &[u32],
+        keys: &[Vec<u64>],
+        chain: &[u64],
+        salt: u64,
+        grid: usize,
+        spec: &super::media::MediaPrefixSpec,
+        vision_covers: impl Fn(usize) -> bool,
+    ) -> Option<StoreHit> {
+        adapter.with_prefix_cache_probe(|alloc| {
+            self.match_partial_media_ram_in_alloc(
+                alloc,
+                tokens,
+                keys,
+                chain,
+                salt,
+                grid,
+                spec,
+                vision_covers,
+            )
+        })
+    }
+
+    /// The deepest RAM-resident media state at `0 < depth < spec.last_image_end`
+    /// whose lineage is a strict prefix of `tokens` under `keys` and `salt`,
+    /// matching `grid` and `spec.digests_at(depth)`, whose entire KV block chain
+    /// is currently hot in `adapter`, and satisfying `vision_covers(depth)`
+    /// (every remaining image extending past `depth` is cached in `vision.cache`).
+    /// Pure read-only probe suitable for `probe_stored_media_ram` and
+    /// `probe_covering_media_prefix`.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(super) fn match_partial_media_ram(
+        &self,
+        adapter: &PagedKVCacheAdapter,
+        tokens: &[u32],
+        keys: &[Vec<u64>],
+        salt: u64,
+        grid: usize,
+        spec: &super::media::MediaPrefixSpec,
+        vision_covers: impl Fn(usize) -> bool,
+    ) -> Option<StoreHit> {
+        if self.store.entries().next().is_none() || spec.last_image_end <= 1 {
+            return None;
+        }
+        let lineage = Lineage {
+            tokens,
+            extra_keys: keys,
+            salt,
+        };
+        let chain = self.store.compute_chain(lineage);
+        self.match_partial_media_ram_with_chain(
+            adapter,
+            tokens,
+            keys,
+            &chain,
+            salt,
+            grid,
+            spec,
+            vision_covers,
+        )
+    }
+
+    /// Like [`Self::lookup_partial_media_ram`], reusing a precomputed block
+    /// hash `chain` (called after `prune` during `prime_prefix_state`).
+    pub(super) fn lookup_partial_media_ram_with_chain(
+        &self,
+        tokens: &[u32],
+        keys: &[Vec<u64>],
+        chain: &[u64],
         salt: u64,
         spec: &super::media::MediaPrefixSpec,
         vision_covers: impl Fn(usize) -> bool,
@@ -1222,7 +1417,7 @@ impl States {
             salt,
         };
         self.store
-            .deepest_accepted_within(lineage, max_depth, |id| {
+            .deepest_accepted_within_with_chain(lineage, chain, max_depth, |id| {
                 let Some(entry) = self.store.get(id) else {
                     return false;
                 };
@@ -1235,12 +1430,36 @@ impl States {
             })
     }
 
-    /// The deepest state with a RAM copy whose lineage is a strict prefix of
-    /// `tokens`, whose blocks carry `keys` ([`pass_keys`]).
-    pub(super) fn lookup_ram(
+    /// The deepest RAM-resident media state at `0 < depth < spec.last_image_end`
+    /// matching `spec.digests_at(depth)` and `vision_covers(depth)` (called
+    /// after `prune` during `prime_prefix_state`).
+    #[allow(dead_code)]
+    pub(super) fn lookup_partial_media_ram(
         &self,
         tokens: &[u32],
         keys: &[Vec<u64>],
+        salt: u64,
+        spec: &super::media::MediaPrefixSpec,
+        vision_covers: impl Fn(usize) -> bool,
+    ) -> Option<StoreHit> {
+        if self.store.entries().next().is_none() || spec.last_image_end <= 1 {
+            return None;
+        }
+        let lineage = Lineage {
+            tokens,
+            extra_keys: keys,
+            salt,
+        };
+        let chain = self.store.compute_chain(lineage);
+        self.lookup_partial_media_ram_with_chain(tokens, keys, &chain, salt, spec, vision_covers)
+    }
+
+    /// Like [`Self::lookup_ram`], reusing a precomputed block hash `chain`.
+    pub(super) fn lookup_ram_with_chain(
+        &self,
+        tokens: &[u32],
+        keys: &[Vec<u64>],
+        chain: &[u64],
         salt: u64,
     ) -> Option<StoreHit> {
         let lineage = Lineage {
@@ -1248,27 +1467,39 @@ impl States {
             extra_keys: keys,
             salt,
         };
-        let mut hit = self.store.lookup(lineage)?;
-        loop {
-            if self
-                .store
-                .get(hit.id)
-                .is_some_and(|entry| entry.ram().is_some())
-            {
-                return Some(hit);
-            }
-            hit = self
-                .store
-                .lookup_within(lineage, hit.depth.checked_sub(1)?)?;
-        }
+        self.store
+            .deepest_accepted_within_with_chain(lineage, chain, usize::MAX, |id| {
+                self.store
+                    .get(id)
+                    .is_some_and(|entry| entry.ram().is_some())
+            })
     }
 
-    /// The states of `tokens` on disk only, deeper than `floor`, the deepest
-    /// first.
-    pub(super) fn disk_only_above(
+    /// The deepest state with a RAM copy whose lineage is a strict prefix of
+    /// `tokens`, whose blocks carry `keys` ([`pass_keys`]).
+    #[allow(dead_code)]
+    pub(super) fn lookup_ram(
         &self,
         tokens: &[u32],
         keys: &[Vec<u64>],
+        salt: u64,
+    ) -> Option<StoreHit> {
+        self.store.entries().next()?;
+        let lineage = Lineage {
+            tokens,
+            extra_keys: keys,
+            salt,
+        };
+        let chain = self.store.compute_chain(lineage);
+        self.lookup_ram_with_chain(tokens, keys, &chain, salt)
+    }
+
+    /// Like [`Self::disk_only_above`], reusing a precomputed block hash `chain`.
+    pub(super) fn disk_only_above_with_chain(
+        &self,
+        tokens: &[u32],
+        keys: &[Vec<u64>],
+        chain: &[u64],
         salt: u64,
         floor: usize,
     ) -> Vec<StoreHit> {
@@ -1278,18 +1509,43 @@ impl States {
             salt,
         };
         let mut out = Vec::new();
-        let mut hit = self.store.lookup(lineage);
-        while let Some(found) = hit.filter(|found| found.depth > floor) {
-            if self
-                .store
-                .get(found.id)
-                .is_some_and(|entry| entry.ram().is_none())
-            {
-                out.push(found);
-            }
-            hit = self.store.lookup_within(lineage, found.depth - 1);
-        }
+        let _ = self
+            .store
+            .deepest_accepted_within_with_chain(lineage, chain, usize::MAX, |id| {
+                if let Some(entry) = self.store.get(id)
+                    && entry.depth() > floor
+                    && entry.ram().is_none()
+                {
+                    out.push(StoreHit {
+                        id,
+                        depth: entry.depth(),
+                    });
+                }
+                false
+            });
         out
+    }
+
+    /// The states of `tokens` on disk only, deeper than `floor`, the deepest
+    /// first.
+    #[allow(dead_code)]
+    pub(super) fn disk_only_above(
+        &self,
+        tokens: &[u32],
+        keys: &[Vec<u64>],
+        salt: u64,
+        floor: usize,
+    ) -> Vec<StoreHit> {
+        if self.store.entries().next().is_none() {
+            return Vec::new();
+        }
+        let lineage = Lineage {
+            tokens,
+            extra_keys: keys,
+            salt,
+        };
+        let chain = self.store.compute_chain(lineage);
+        self.disk_only_above_with_chain(tokens, keys, &chain, salt, floor)
     }
 
     /// Ends `seq`'s turn: the states it used become the newest of their

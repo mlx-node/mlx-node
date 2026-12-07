@@ -2600,19 +2600,31 @@ impl Qwen3Tokenizer {
         minijinja::Value::from(JinjaSerde(&map))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_chat_template_jinja2_with_content_order(
+    fn compiled_chat_template(
         template_str: &str,
-        messages: &[ChatMessage],
-        tools: Option<&[ToolDefinition]>,
-        add_generation_prompt: bool,
-        enable_thinking: Option<bool>,
-        bos_token: &str,
-        eos_token: &str,
-        content_order: MultimodalContentOrder,
-        existing_image_placeholder: Option<&str>,
-        render_ctx: RenderContextOptions,
-    ) -> std::result::Result<String, String> {
+    ) -> std::result::Result<Arc<CompiledChatTemplate>, String> {
+        const COMPILED_TEMPLATE_CACHE_CAP: usize = 16;
+        static CACHE: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::VecDeque<(String, Arc<CompiledChatTemplate>)>>,
+        > = std::sync::OnceLock::new();
+
+        let cache = CACHE.get_or_init(|| {
+            std::sync::Mutex::new(std::collections::VecDeque::with_capacity(
+                COMPILED_TEMPLATE_CACHE_CAP,
+            ))
+        });
+
+        {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard.iter().position(|(key, _)| key == template_str)
+                && let Some(entry) = guard.remove(pos)
+            {
+                let compiled = Arc::clone(&entry.1);
+                guard.push_back(entry);
+                return Ok(compiled);
+            }
+        }
+
         let mut env = Environment::new();
         env.set_syntax(
             SyntaxConfig::builder()
@@ -2638,19 +2650,66 @@ impl Qwen3Tokenizer {
         // block tags before parsing — minijinja doesn't implement them, and
         // they never alter the rendered output (LFM2.5 et al. use them only to
         // mark assistant-generated token spans for training masks).
-        let template_str = Self::enable_legacy_preserve_thinking(template_str);
-        let template_str = Self::enable_gemma4_preserve_thinking(&template_str);
-        let template_str = Self::neutralize_generation_tags(&template_str);
+        let rewritten = Self::enable_legacy_preserve_thinking(template_str);
+        let rewritten = Self::enable_gemma4_preserve_thinking(&rewritten);
+        let rewritten = Self::neutralize_generation_tags(&rewritten);
         // Parenthesize any call kwarg whose value is a bare ternary — minijinja
         // parses that value with `parse_expr_noif` and hard-fails at PARSE time,
         // where Python Jinja2 accepts it. Muse-Glimmer's tool-name fallback is one,
         // so without this NO Muse-Glimmer prompt renders at all.
-        let template_str = Self::parenthesize_ternary_call_kwargs(&template_str);
+        let rewritten = Self::parenthesize_ternary_call_kwargs(&rewritten);
+        // Qwen3.8 templates accept low/medium/xhigh. Preserve legacy UI
+        // high/max and minimal as explicit aliases only for that template.
+        let qwen38 = rewritten.contains("resolved_reasoning_effort") && rewritten.contains("xhigh");
 
-        env.add_template("chat", &template_str)
+        env.add_template_owned("chat", rewritten)
             .map_err(|e| format!("Template parse error: {}", e))?;
 
-        let tmpl = env
+        let compiled = Arc::new(CompiledChatTemplate {
+            env,
+            ds41,
+            hy4,
+            qwen4,
+            qwen38,
+        });
+        {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard.iter().position(|(key, _)| key == template_str)
+                && let Some(entry) = guard.remove(pos)
+            {
+                let existing = Arc::clone(&entry.1);
+                guard.push_back(entry);
+                return Ok(existing);
+            }
+            while guard.len() >= COMPILED_TEMPLATE_CACHE_CAP {
+                guard.pop_front();
+            }
+            guard.push_back((template_str.to_string(), Arc::clone(&compiled)));
+        }
+        Ok(compiled)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_chat_template_jinja2_with_content_order(
+        template_str: &str,
+        messages: &[ChatMessage],
+        tools: Option<&[ToolDefinition]>,
+        add_generation_prompt: bool,
+        enable_thinking: Option<bool>,
+        bos_token: &str,
+        eos_token: &str,
+        content_order: MultimodalContentOrder,
+        existing_image_placeholder: Option<&str>,
+        render_ctx: RenderContextOptions,
+    ) -> std::result::Result<String, String> {
+        let compiled = Self::compiled_chat_template(template_str)?;
+        let ds41 = compiled.ds41;
+        let hy4 = compiled.hy4;
+        let qwen4 = compiled.qwen4;
+        let qwen38 = compiled.qwen38;
+
+        let tmpl = compiled
+            .env
             .get_template("chat")
             .map_err(|e| format!("Template not found: {}", e))?;
 
@@ -2772,10 +2831,6 @@ impl Qwen3Tokenizer {
             ) {
                 return Err(format!("Unsupported reasoning effort: {effort}"));
             }
-            // Qwen3.8 templates accept low/medium/xhigh. Preserve legacy UI
-            // high/max and minimal as explicit aliases only for that template.
-            let qwen38 = template_str.contains("resolved_reasoning_effort")
-                && template_str.contains("xhigh");
             // DeepSeek-V4.1 scores efforts 50 / 75 / 100 (deepseek-recipe:
             // minimal|low, medium|high|xhigh, max); the template's own
             // `medium` = 62 is not the model's. `none`/`off` is its chat mode,
@@ -3912,6 +3967,17 @@ pub(crate) struct RenderContextOptions {
     /// (PR #109); see the comment on that key in
     /// [`Qwen3Tokenizer::render_chat_template_jinja2_with_content_order`].
     pub preserve_thinking: bool,
+}
+
+/// Precompiled Jinja2 chat template environment + dialect flags derived
+/// strictly from the raw `template_str`, cached globally so repeated renders
+/// skip string rewrites, environment setup, and bytecode compilation.
+struct CompiledChatTemplate {
+    env: Environment<'static>,
+    ds41: bool,
+    hy4: bool,
+    qwen4: bool,
+    qwen38: bool,
 }
 
 /// Everything except the messages and the tools that a config-driven render
@@ -11457,5 +11523,104 @@ Found in foo.rs and bar.rs.<|im_end|>
                  agreeing table above and PythonDefaultFormatter's caveat should go",
             );
         }
+    }
+
+    #[test]
+    fn compiled_chat_template_cache_returns_bit_identical_renders_across_calls() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<CompiledChatTemplate>();
+
+        let template = "{%- for m in messages -%}\
+            <|im_start|>{{ m.role }}\n{% generation %}{{ m.content }}{% endgeneration %}<|im_end|>\n\
+            {%- endfor -%}\
+            {%- if add_generation_prompt -%}<|im_start|>assistant\n\
+            {%- if enable_thinking is defined and enable_thinking == false -%}<think>\n\n</think>\n\n{%- endif -%}\
+            {%- if reasoning_effort is defined -%}E={{ reasoning_effort }}|{%- endif -%}\
+            {%- endif -%}";
+
+        let first_compiled = Qwen3Tokenizer::compiled_chat_template(template).unwrap();
+        let second_compiled = Qwen3Tokenizer::compiled_chat_template(template).unwrap();
+        assert!(
+            Arc::ptr_eq(&first_compiled, &second_compiled),
+            "repeat lookup for identical template_str must hit the compiled cache"
+        );
+
+        let msgs = [user_msg("hello world", 0)];
+        for (enable_thinking, effort) in [
+            (Some(true), None),
+            (Some(false), None),
+            (Some(true), Some("low")),
+        ] {
+            let render_once = || {
+                Qwen3Tokenizer::render_chat_template_jinja2_with_content_order(
+                    template,
+                    &msgs,
+                    None,
+                    true,
+                    enable_thinking,
+                    "<bos>",
+                    "<eos>",
+                    MultimodalContentOrder::TextThenMedia,
+                    None,
+                    RenderContextOptions {
+                        reasoning_effort: effort.map(str::to_string),
+                        ..RenderContextOptions::default()
+                    },
+                )
+                .unwrap()
+            };
+            let first = render_once();
+            let second = render_once();
+            let third = render_once();
+            assert_eq!(first, second);
+            assert_eq!(second, third);
+        }
+
+        // Exercise bounded eviction (>16 distinct templates) and confirm re-rendering
+        // the original template remains bit-identical.
+        let baseline = Qwen3Tokenizer::render_chat_template_jinja2_with_content_order(
+            template,
+            &msgs,
+            None,
+            true,
+            Some(false),
+            "<bos>",
+            "<eos>",
+            MultimodalContentOrder::TextThenMedia,
+            None,
+            RenderContextOptions::default(),
+        )
+        .unwrap();
+        for i in 0..20usize {
+            let unique_tmpl = format!("T{i}:{{{{ messages[0].content }}}}");
+            let out = Qwen3Tokenizer::render_chat_template_jinja2_with_content_order(
+                &unique_tmpl,
+                &msgs,
+                None,
+                false,
+                None,
+                "",
+                "",
+                MultimodalContentOrder::TextThenMedia,
+                None,
+                RenderContextOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(out, format!("T{i}:hello world"));
+        }
+        let after_eviction = Qwen3Tokenizer::render_chat_template_jinja2_with_content_order(
+            template,
+            &msgs,
+            None,
+            true,
+            Some(false),
+            "<bos>",
+            "<eos>",
+            MultimodalContentOrder::TextThenMedia,
+            None,
+            RenderContextOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(baseline, after_eviction);
     }
 }

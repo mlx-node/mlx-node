@@ -611,16 +611,16 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(test)]
 thread_local! {
     /// Optional test observer receiving `(live_plus_staged_bytes, batch_len)`
-    /// right before each CUDA `grow_to` / `shrink_to` batch D2D copy.
+    /// right before each Metal / CUDA `grow_to` / `shrink_to` batch copy.
     static RESIZE_BATCH_OBSERVER: std::cell::RefCell<Option<Vec<(u64, usize)>>> =
         const { std::cell::RefCell::new(None) };
 
-    /// Layer at which a CUDA `grow_to` / `shrink_to` allocation injects one
-    /// transient OOM error (auto-cleared on trigger) to exercise mid-batch
-    /// flush + single-layer retry recovery.
+    /// Layer at which a Metal / CUDA `grow_to` / `shrink_to` allocation
+    /// injects one transient OOM error (auto-cleared on trigger) to exercise
+    /// mid-batch flush + single-layer retry recovery.
     static RESIZE_TRANSIENT_OOM_ONCE_AT_LAYER: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
 }
@@ -634,7 +634,6 @@ thread_local! {
 /// (`needs_replace[i] = old > target`), every swapped layer strictly reduces
 /// live bytes, so the peak is `initial_total + new_layer_bytes` whenever at
 /// least one layer shrinks.
-#[cfg(any(not(target_os = "macos"), test))]
 fn sequential_resize_peak_bytes(
     layer_bytes: &[u64],
     new_layer_bytes: u64,
@@ -668,7 +667,6 @@ fn sequential_resize_peak_bytes(
 /// progress while still coalescing multiple layers per sync whenever headroom
 /// within the admitted peak allows (e.g., O(log L) batches for 2x grows and
 /// 2x shrinks, and only a few batches for large prefill jumps).
-#[cfg(any(not(target_os = "macos"), test))]
 fn plan_resize_batches(
     layer_bytes: &[u64],
     new_layer_bytes: u64,
@@ -703,15 +701,13 @@ fn plan_resize_batches(
     batches
 }
 
-#[cfg(not(target_os = "macos"))]
-#[derive(Clone, Copy)]
-enum CudaResizeOp {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResizeOp {
     Grow,
     Shrink,
 }
 
-#[cfg(not(target_os = "macos"))]
-impl CudaResizeOp {
+impl ResizeOp {
     fn name(self) -> &'static str {
         match self {
             Self::Grow => "LayerKVPool::grow_to",
@@ -719,10 +715,19 @@ impl CudaResizeOp {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "test-hooks", target_os = "macos")))]
     fn injected_fail_layer(self) -> Option<usize> {
         match self {
-            Self::Grow => GROW_FAIL_AT_LAYER.with(std::cell::Cell::get),
+            Self::Grow => {
+                #[cfg(test)]
+                {
+                    GROW_FAIL_AT_LAYER.with(std::cell::Cell::get)
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            }
             Self::Shrink => SHRINK_FAIL_AT_LAYER.with(std::cell::Cell::get),
         }
     }
@@ -1649,15 +1654,201 @@ impl LayerKVPool {
         }
     }
 
+    /// Execute peak-bounded Metal layer resize batches for `grow_to` / `shrink_to`.
+    ///
+    /// Each batch allocates its replacement planes, encodes every staged layer's
+    /// plane copies (and zero-fill of newly added slots on grow) into ONE
+    /// `MTLCommandBuffer` + ONE `MTLBlitCommandEncoder`, waits for completion,
+    /// swaps residency in one `PoolResidency::swap` call, and drops the replaced
+    /// old layers before the next batch allocates. Because `batches` is planned
+    /// against [`sequential_resize_peak_bytes`], simultaneous live + staged bytes
+    /// never exceed `new_total + 1 * old_layer` (or `initial_total + new_layer`
+    /// on shrink).
+    ///
+    /// If a Metal allocation fails mid-batch while earlier layers in that batch
+    /// are already staged, those staged layers are blitted and swapped first
+    /// (freeing their old Metal buffers), then the failed layer is retried alone
+    /// and remaining layers proceed one at a time.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    fn resize_metal_layers(
+        &self,
+        inner: &mut PoolInner,
+        state: &crate::metal::MetalState,
+        bytes: &PlaneBytes,
+        storage: metal::MTLResourceOptions,
+        new_num_blocks: u32,
+        copy_blocks: u32,
+        batches: Vec<Vec<usize>>,
+        op: ResizeOp,
+    ) -> Result<bool, String> {
+        use crate::metal::command_buffer::observe;
+
+        let op_name = op.name();
+        let copy_len_for = |plane: Plane| -> Result<u64, String> {
+            bytes
+                .of(plane)
+                .checked_mul(u64::from(copy_blocks))
+                .ok_or_else(|| {
+                    format!(
+                        "{op_name}: cache size overflows u64 ({} bytes per \
+                         block x {copy_blocks} blocks)",
+                        bytes.of(plane)
+                    )
+                })
+        };
+        let key_copy = copy_len_for(Plane::Key)?;
+        let value_copy = copy_len_for(Plane::Value)?;
+        let scale_copy = copy_len_for(Plane::KeyScale)?;
+        let index_copy = copy_len_for(Plane::Index)?;
+
+        let flush_staged = |inner: &mut PoolInner,
+                            staged: &mut Vec<(usize, LayerPlanes)>,
+                            swapped: &mut bool|
+         -> Result<(), String> {
+            if staged.is_empty() {
+                return Ok(());
+            }
+            #[cfg(test)]
+            RESIZE_BATCH_OBSERVER.with(|obs| {
+                if let Some(log) = obs.borrow_mut().as_mut() {
+                    let existing_bytes: u64 = inner
+                        .layers
+                        .iter()
+                        .fold(0u64, |acc, l| acc.saturating_add(l.length()));
+                    let staged_bytes: u64 = staged
+                        .iter()
+                        .fold(0u64, |acc, (_, l)| acc.saturating_add(l.length()));
+                    log.push((existing_bytes.saturating_add(staged_bytes), staged.len()));
+                }
+            });
+            let Some(command_buffer) = state.command_queue.try_new_command_buffer() else {
+                staged.clear();
+                return Err("Metal command queue returned no command buffer".to_string());
+            };
+            let Some(blit) = command_buffer.try_new_blit_command_encoder() else {
+                staged.clear();
+                return Err("Metal command buffer returned no blit encoder".to_string());
+            };
+            for &(layer, ref replacement) in staged.iter() {
+                let old = &inner.layers[layer];
+                for ((plane, from), (_, to)) in old.planes().zip(replacement.planes()) {
+                    let len = match plane {
+                        Plane::Key => key_copy,
+                        Plane::Value => value_copy,
+                        Plane::KeyScale | Plane::ValueScale => scale_copy,
+                        Plane::Index => index_copy,
+                    };
+                    if len > 0 {
+                        blit.copy_from_buffer(from, 0, to, 0, len);
+                    }
+                }
+                if op == ResizeOp::Grow {
+                    replacement.zero_from(&blit, bytes, copy_blocks);
+                }
+            }
+            blit.end_encoding();
+            command_buffer.commit();
+            command_buffer.wait_until_completed();
+            if let Err(err) = observe(&command_buffer, op_name) {
+                staged.clear();
+                return Err(err);
+            }
+            let old_refs: Vec<&LayerPlanes> = staged
+                .iter()
+                .map(|&(layer, _)| &inner.layers[layer])
+                .collect();
+            let new_refs: Vec<&LayerPlanes> =
+                staged.iter().map(|(_, replacement)| replacement).collect();
+            self.swap_resident_batch(&old_refs, &new_refs);
+            for (layer, replacement) in staged.drain(..) {
+                inner.layers[layer] = replacement;
+            }
+            *swapped = true;
+            Ok(())
+        };
+
+        let allocate_layer = |layer: usize| -> Result<LayerPlanes, String> {
+            let _ = layer;
+            #[cfg(test)]
+            if RESIZE_TRANSIENT_OOM_ONCE_AT_LAYER.with(std::cell::Cell::get) == Some(layer) {
+                RESIZE_TRANSIENT_OOM_ONCE_AT_LAYER.with(|c| c.set(None));
+                return Err(format!("injected transient OOM at layer {layer}"));
+            }
+            // Metal hands out nil buffers when an allocation cannot be
+            // backed; `new_buffer` would panic here while the caller holds
+            // the pool write lock.
+            LayerPlanes::allocate(&state.device, bytes, new_num_blocks, storage)
+        };
+
+        let mut swapped = false;
+        let mut single_layer_fallback = false;
+        let mut outcome: Result<(), String> = Ok(());
+
+        'outer: for batch in batches {
+            let mut staged: Vec<(usize, LayerPlanes)> = Vec::with_capacity(batch.len());
+            for layer in batch {
+                #[cfg(any(test, feature = "test-hooks"))]
+                if op.injected_fail_layer() == Some(layer) {
+                    let err = format!("{op_name}: injected failure at layer {layer}");
+                    if let Err(copy_err) = flush_staged(inner, &mut staged, &mut swapped) {
+                        outcome = Err(copy_err);
+                    } else {
+                        outcome = Err(err);
+                    }
+                    break 'outer;
+                }
+                let allocated = match allocate_layer(layer) {
+                    Ok(planes) => planes,
+                    Err(_) if !staged.is_empty() => {
+                        if let Err(copy_err) = flush_staged(inner, &mut staged, &mut swapped) {
+                            outcome = Err(copy_err);
+                            break 'outer;
+                        }
+                        single_layer_fallback = true;
+                        match allocate_layer(layer) {
+                            Ok(planes) => planes,
+                            Err(retry_err) => {
+                                outcome = Err(format!("{op_name}: layer {layer}: {retry_err}"));
+                                break 'outer;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        outcome = Err(format!("{op_name}: layer {layer}: {error}"));
+                        break 'outer;
+                    }
+                };
+                staged.push((layer, allocated));
+                if single_layer_fallback
+                    && let Err(copy_err) = flush_staged(inner, &mut staged, &mut swapped)
+                {
+                    outcome = Err(copy_err);
+                    break 'outer;
+                }
+            }
+            if let Err(copy_err) = flush_staged(inner, &mut staged, &mut swapped) {
+                outcome = Err(copy_err);
+                break 'outer;
+            }
+        }
+
+        if swapped {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        outcome.map(|()| swapped)
+    }
+
     /// Grow the pool's per-layer K/V buffers to hold `new_num_blocks` block
     /// slots, preserving every byte of the existing blocks.
     ///
-    /// One layer at a time: allocate the layer's larger planes, blit each
-    /// plane's old bytes to offset 0 (block `i` stays at byte offset
-    /// `i * block_bytes`), wait for the copy, swap the planes in and drop the
-    /// old one, then move to the next layer. The peak is the new pool plus
-    /// one old layer, not old plus new. [`Self::generation`] is bumped once
-    /// per call that swapped any layer.
+    /// In peak-bounded batches planned by [`plan_resize_batches`]: allocate the
+    /// batch's larger planes, blit each plane's old bytes to offset 0 (block `i`
+    /// stays at byte offset `i * block_bytes`) and zero-fill the newly added
+    /// slots in one command buffer, wait for the copy, swap the planes in and
+    /// drop the old ones, then move to the next batch. The peak never exceeds
+    /// the new pool plus one old layer (not old plus new). [`Self::generation`]
+    /// is bumped once per call that swapped any layer.
     ///
     /// A failure part way returns `Err`: the layers already swapped hold the
     /// old bytes at the same offsets inside a larger buffer, and
@@ -1683,7 +1874,6 @@ impl LayerKVPool {
     ///   only reallocates physical storage.
     #[cfg(target_os = "macos")]
     pub fn grow_to(&self, new_num_blocks: u32) -> Result<bool, String> {
-        use crate::metal::command_buffer::observe;
         use crate::metal::{MetalState, is_metal_extraction_supported};
         use metal::MTLResourceOptions;
 
@@ -1716,13 +1906,24 @@ impl LayerKVPool {
         }
         let old_num_blocks = inner.num_blocks;
         let size = |per_block: u64, blocks: u32| {
-            per_block.checked_mul(blocks as u64).ok_or_else(|| {
+            per_block.checked_mul(u64::from(blocks)).ok_or_else(|| {
                 format!(
                     "LayerKVPool::grow_to: cache size overflows u64 ({per_block} bytes per \
                      block x {blocks} blocks)"
                 )
             })
         };
+        let new_layer_bytes = size(bytes.total(), new_num_blocks)?;
+        let mut layer_bytes = Vec::with_capacity(inner.layers.len());
+        let mut needs_replace = Vec::with_capacity(inner.layers.len());
+        for old in &inner.layers {
+            let mut at_target = true;
+            for (plane, buffer) in old.planes() {
+                at_target &= buffer.length() == size(bytes.of(plane), new_num_blocks)?;
+            }
+            layer_bytes.push(old.length());
+            needs_replace.push(!at_target);
+        }
 
         let state = MetalState::get()?;
         // Preserve the original allocation's CPU accessibility across growth.
@@ -1731,52 +1932,17 @@ impl LayerKVPool {
         } else {
             MTLResourceOptions::StorageModePrivate
         };
-        let mut swapped = false;
-        let mut grow_layer = |layer: usize, inner: &mut PoolInner| -> Result<(), String> {
-            let old = &inner.layers[layer];
-            let mut at_target = true;
-            for (plane, buffer) in old.planes() {
-                at_target &= buffer.length() == size(bytes.of(plane), new_num_blocks)?;
-            }
-            if at_target {
-                return Ok(());
-            }
-            #[cfg(test)]
-            if GROW_FAIL_AT_LAYER.with(std::cell::Cell::get) == Some(layer) {
-                return Err(format!(
-                    "LayerKVPool::grow_to: injected failure at layer {layer}"
-                ));
-            }
-            // Metal hands out nil buffers when an allocation cannot be
-            // backed; `new_buffer` would panic here while the caller holds
-            // the pool write lock.
-            let grown = LayerPlanes::allocate(&state.device, &bytes, new_num_blocks, storage)
-                .map_err(|error| format!("LayerKVPool::grow_to: layer {layer}: {error}"))?;
-            let command_buffer = state
-                .command_queue
-                .try_new_command_buffer()
-                .ok_or_else(|| "Metal command queue returned no command buffer".to_string())?;
-            let blit = command_buffer
-                .try_new_blit_command_encoder()
-                .ok_or_else(|| "Metal command buffer returned no blit encoder".to_string())?;
-            for ((plane, from), (_, to)) in old.planes().zip(grown.planes()) {
-                blit.copy_from_buffer(from, 0, to, 0, size(bytes.of(plane), old_num_blocks)?);
-            }
-            grown.zero_from(&blit, &bytes, old_num_blocks);
-            blit.end_encoding();
-            command_buffer.commit();
-            command_buffer.wait_until_completed();
-            observe(&command_buffer, "LayerKVPool::grow_to")?;
-            self.swap_resident(&inner.layers[layer], &grown);
-            inner.layers[layer] = grown;
-            swapped = true;
-            Ok(())
-        };
-        let grown = (0..inner.layers.len()).try_for_each(|layer| grow_layer(layer, &mut inner));
-        if swapped {
-            self.generation.fetch_add(1, Ordering::AcqRel);
-        }
-        grown?;
+        let batches = plan_resize_batches(&layer_bytes, new_layer_bytes, &needs_replace);
+        self.resize_metal_layers(
+            &mut inner,
+            state,
+            &bytes,
+            storage,
+            new_num_blocks,
+            old_num_blocks,
+            batches,
+            ResizeOp::Grow,
+        )?;
         inner.num_blocks = new_num_blocks;
         Ok(true)
     }
@@ -1803,7 +1969,7 @@ impl LayerKVPool {
         new_num_blocks: u32,
         copy_blocks: u32,
         batches: Vec<Vec<usize>>,
-        op: CudaResizeOp,
+        op: ResizeOp,
     ) -> Result<bool, String> {
         let op_name = op.name();
         let copy_size = |per_block: u64| {
@@ -2017,7 +2183,7 @@ impl LayerKVPool {
             new_num_blocks,
             old_num_blocks,
             batches,
-            CudaResizeOp::Grow,
+            ResizeOp::Grow,
         )?;
         inner.num_blocks = new_num_blocks;
         Ok(true)
@@ -2246,7 +2412,6 @@ impl LayerKVPool {
     /// shrunk separately (`BlockAllocator::apply_shrink`).
     #[cfg(target_os = "macos")]
     pub fn shrink_to(&self, new_num_blocks: u32) -> Result<bool, String> {
-        use crate::metal::command_buffer::observe;
         use crate::metal::{MetalState, is_metal_extraction_supported};
         use metal::MTLResourceOptions;
 
@@ -2269,18 +2434,30 @@ impl LayerKVPool {
             return Err("Metal GPU not available".to_string());
         }
         let bytes = self.plane_bytes()?;
-        let size = |per_block: u64| {
-            per_block.checked_mul(new_num_blocks as u64).ok_or_else(|| {
+        let size =
+            |per_block: u64| {
+                per_block.checked_mul(u64::from(new_num_blocks)).ok_or_else(|| {
                 format!(
                     "LayerKVPool::shrink_to: cache size overflows u64 ({per_block} bytes per \
                      block x {new_num_blocks} blocks)"
                 )
             })
-        };
+            };
 
         let mut inner = self.inner_write();
         if new_num_blocks > inner.num_blocks {
             return Ok(false);
+        }
+        let new_layer_bytes = size(bytes.total())?;
+        let mut layer_bytes = Vec::with_capacity(inner.layers.len());
+        let mut needs_replace = Vec::with_capacity(inner.layers.len());
+        for old in &inner.layers {
+            let mut within = true;
+            for (plane, buffer) in old.planes() {
+                within &= buffer.length() <= size(bytes.of(plane))?;
+            }
+            layer_bytes.push(old.length());
+            needs_replace.push(!within);
         }
         let state = MetalState::get()?;
         let storage = if inner.layers.iter().all(LayerPlanes::all_shared) {
@@ -2289,49 +2466,17 @@ impl LayerKVPool {
             MTLResourceOptions::StorageModePrivate
         };
         inner.num_blocks = new_num_blocks;
-        let mut swapped = false;
-        let mut shrink_layer = |layer: usize, inner: &mut PoolInner| -> Result<(), String> {
-            let old = &inner.layers[layer];
-            let mut within = true;
-            for (plane, buffer) in old.planes() {
-                within &= buffer.length() <= size(bytes.of(plane))?;
-            }
-            if within {
-                return Ok(());
-            }
-            #[cfg(any(test, feature = "test-hooks"))]
-            if SHRINK_FAIL_AT_LAYER.with(std::cell::Cell::get) == Some(layer) {
-                return Err(format!(
-                    "LayerKVPool::shrink_to: injected failure at layer {layer}"
-                ));
-            }
-            let shrunk = LayerPlanes::allocate(&state.device, &bytes, new_num_blocks, storage)
-                .map_err(|error| format!("LayerKVPool::shrink_to: layer {layer}: {error}"))?;
-            let command_buffer = state
-                .command_queue
-                .try_new_command_buffer()
-                .ok_or_else(|| "Metal command queue returned no command buffer".to_string())?;
-            let blit = command_buffer
-                .try_new_blit_command_encoder()
-                .ok_or_else(|| "Metal command buffer returned no blit encoder".to_string())?;
-            for ((plane, from), (_, to)) in old.planes().zip(shrunk.planes()) {
-                blit.copy_from_buffer(from, 0, to, 0, size(bytes.of(plane))?);
-            }
-            blit.end_encoding();
-            command_buffer.commit();
-            command_buffer.wait_until_completed();
-            observe(&command_buffer, "LayerKVPool::shrink_to")?;
-            self.swap_resident(&inner.layers[layer], &shrunk);
-            inner.layers[layer] = shrunk;
-            swapped = true;
-            Ok(())
-        };
-        let shrunk = (0..inner.layers.len()).try_for_each(|layer| shrink_layer(layer, &mut inner));
-        if swapped {
-            self.generation.fetch_add(1, Ordering::AcqRel);
-        }
-        shrunk?;
-        Ok(swapped)
+        let batches = plan_resize_batches(&layer_bytes, new_layer_bytes, &needs_replace);
+        self.resize_metal_layers(
+            &mut inner,
+            state,
+            &bytes,
+            storage,
+            new_num_blocks,
+            new_num_blocks,
+            batches,
+            ResizeOp::Shrink,
+        )
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -2388,7 +2533,7 @@ impl LayerKVPool {
             new_num_blocks,
             new_num_blocks,
             batches,
-            CudaResizeOp::Shrink,
+            ResizeOp::Shrink,
         )
     }
 
@@ -2490,12 +2635,17 @@ impl LayerKVPool {
     }
 
     #[cfg(target_os = "macos")]
-    fn swap_resident(&self, old: &LayerPlanes, new: &LayerPlanes) {
+    fn swap_resident_batch(&self, old_layers: &[&LayerPlanes], new_layers: &[&LayerPlanes]) {
         if let Some(residency) = self.residency.get() {
-            fn members(layer: &LayerPlanes) -> Vec<&metal::BufferRef> {
-                layer.planes().map(|(_, buffer)| &**buffer).collect()
-            }
-            residency.swap(&members(old), &members(new));
+            let old: Vec<&metal::BufferRef> = old_layers
+                .iter()
+                .flat_map(|layer| layer.planes().map(|(_, buffer)| &**buffer))
+                .collect();
+            let new: Vec<&metal::BufferRef> = new_layers
+                .iter()
+                .flat_map(|layer| layer.planes().map(|(_, buffer)| &**buffer))
+                .collect();
+            residency.swap(&old, &new);
         }
     }
 
@@ -6228,6 +6378,169 @@ mod tests {
                 &pool.read_block_all_layers(block as u32).expect("readback"),
                 seed,
                 "block {block} after the retry"
+            );
+        }
+    }
+
+    /// Peak-bounded batched Metal grow & shrink: verifies batch coalescing
+    /// obeys `sequential_resize_peak_bytes`, preserves every byte, zero-fills
+    /// newly grown slots, updates residency sets cleanly, and recovers from a
+    /// transient mid-batch allocation failure via single-layer fallback.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_grow_and_shrink_batched_peak_bounded_and_oom_recovery() {
+        const LAYERS: u32 = 16;
+        let pool = match LayerKVPool::new(base_config(LAYERS), 4, 16, MetalDtype::BFloat16) {
+            Ok(pool) => pool,
+            Err(e) if e.contains("No Metal device found") => {
+                eprintln!(
+                    "skipping metal_grow_and_shrink_batched_peak_bounded_and_oom_recovery: {e}"
+                );
+                return;
+            }
+            Err(e) => panic!("unexpected LayerKVPool::new failure: {e}"),
+        };
+
+        fn observe_resize<F: FnOnce() -> Result<bool, String>>(
+            f: F,
+        ) -> (Result<bool, String>, Vec<(u64, usize)>) {
+            RESIZE_BATCH_OBSERVER.with(|obs| *obs.borrow_mut() = Some(Vec::new()));
+            let res = f();
+            let log = RESIZE_BATCH_OBSERVER
+                .with(|obs| obs.borrow_mut().take())
+                .unwrap_or_default();
+            (res, log)
+        }
+
+        let per_side = 2 * 64 * 8 * 2u64;
+        let mut seeds: Vec<Vec<BlockLayerBytes>> = Vec::new();
+        for block in 0..4u32 {
+            let payload = distinct_layer_bytes(LAYERS as usize, per_side as usize)
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        k.iter().map(|b| b ^ (block as u8 + 1)).collect::<Vec<u8>>(),
+                        v.iter().map(|b| b ^ (block as u8 + 1)).collect::<Vec<u8>>(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let borrowed: Vec<(&[u8], &[u8])> = payload
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect();
+            pool.write_block_all_layers(block, &borrowed)
+                .expect("seed write");
+            seeds.push(payload);
+        }
+
+        let clock = crate::residency::Clock::new(600.0).expect("residency clock");
+        let residency = pool.attach_residency(clock).expect("attach residency");
+        let check_residency = |pool: &LayerKVPool| {
+            if let Some(residency) = residency.as_ref() {
+                let inner = pool.inner_read();
+                assert_eq!(residency.allocation_count(), 2 * inner.layers.len() as u64);
+                for layer in &inner.layers {
+                    for (plane, buffer) in layer.planes() {
+                        assert!(residency.contains(buffer), "{plane:?} must stay resident");
+                    }
+                }
+                drop(inner);
+                assert_eq!(residency.members_bytes(), pool.total_bytes());
+            }
+        };
+        check_residency(&pool);
+
+        let unit = pool.layer_bytes_for(1).expect("unit bytes");
+
+        // 1. 2x grow (4 -> 8): batches [8, 4, 2, 1, 1], peak <= (16*8 + 4) * unit.
+        let old_layers = pool.inner_read().layers.clone();
+        let (res, log) = observe_resize(|| pool.grow_to(8));
+        assert!(res.expect("batched grow 4->8"));
+        let batch_lens: Vec<usize> = log.iter().map(|&(_, n)| n).collect();
+        assert_eq!(batch_lens, vec![8, 4, 2, 1, 1]);
+        let max_live = log.iter().map(|&(bytes, _)| bytes).max().unwrap();
+        assert!(
+            max_live <= (16 * 8 + 4) * unit,
+            "4->8 peak {max_live} exceeded admitted peak {}",
+            (16 * 8 + 4) * unit
+        );
+        assert_eq!(pool.num_blocks(), 8);
+        assert_eq!(pool.generation(), 1);
+        check_residency(&pool);
+        if let Some(residency) = residency.as_ref() {
+            for layer in &old_layers {
+                assert!(layer.planes().all(|(_, buf)| !residency.contains(buf)));
+            }
+        }
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(
+                &pool.read_block_all_layers(b as u32).expect("readback"),
+                seed,
+                "block {b} preserved across batched grow"
+            );
+        }
+        for layer in 0..LAYERS {
+            let (k, v) = pool
+                .read_blocks_to_host(layer, &[4, 5, 6, 7])
+                .expect("zero check");
+            assert!(
+                k.iter().chain(&v).all(|&byte| byte == 0),
+                "grown slots 4..8 on layer {layer} must be zero-filled"
+            );
+        }
+
+        // 2. Transient mid-batch OOM at layer 3 during 8 -> 16:
+        //    must flush layers 0..3 first, retry layer 3 alone, then go 1-by-1.
+        RESIZE_TRANSIENT_OOM_ONCE_AT_LAYER.with(|c| c.set(Some(3)));
+        let (res, log) = observe_resize(|| pool.grow_to(16));
+        RESIZE_TRANSIENT_OOM_ONCE_AT_LAYER.with(|c| c.set(None));
+        assert!(res.expect("mid-batch OOM must recover"));
+        let batch_lens: Vec<usize> = log.iter().map(|&(_, n)| n).collect();
+        assert_eq!(batch_lens[0], 3, "layers 0..3 must flush before retry");
+        assert!(
+            batch_lens[1..].iter().all(|&n| n == 1),
+            "remaining layers must proceed one at a time after OOM: {batch_lens:?}"
+        );
+        let admitted_peak = (16 * 16 + 8) * unit;
+        assert!(
+            log.iter().all(|&(bytes, _)| bytes <= admitted_peak),
+            "mid-batch OOM recovery exceeded admitted peak"
+        );
+        assert_eq!(pool.num_blocks(), 16);
+        assert_eq!(pool.generation(), 2);
+        check_residency(&pool);
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(
+                &pool.read_block_all_layers(b as u32).expect("readback"),
+                seed,
+                "block {b} preserved across OOM fallback grow"
+            );
+        }
+
+        // 3. Batched shrink (16 -> 4): starts with 1 layer, coalesces later batches,
+        //    and stays within single-layer peak (16*16 + 4) * unit.
+        let (res, log) = observe_resize(|| pool.shrink_to(4));
+        assert!(res.expect("batched shrink 16->4"));
+        assert_eq!(log[0].1, 1, "first shrink batch must stage at most 1 layer");
+        assert!(
+            log.len() < 16,
+            "shrink 16->4 must coalesce later batches (got {} batches)",
+            log.len()
+        );
+        let max_live = log.iter().map(|&(bytes, _)| bytes).max().unwrap();
+        assert!(
+            max_live <= (16 * 16 + 4) * unit,
+            "16->4 shrink peak {max_live} exceeded single-layer peak {}",
+            (16 * 16 + 4) * unit
+        );
+        assert_eq!(pool.num_blocks(), 4);
+        assert_eq!(pool.generation(), 3);
+        check_residency(&pool);
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(
+                &pool.read_block_all_layers(b as u32).expect("readback"),
+                seed,
+                "block {b} preserved across batched shrink"
             );
         }
     }

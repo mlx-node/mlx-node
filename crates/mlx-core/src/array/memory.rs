@@ -503,6 +503,19 @@ pub fn reset_peak_memory() {
     let _ = unsafe { sys::mlx_reset_peak_memory() };
 }
 
+/// Get current memory limit in bytes, or 0.0 if the shim caught an exception.
+/// Internal Rust-only function.
+pub fn get_memory_limit() -> f64 {
+    memory_limit_bytes() as f64
+}
+
+/// [`get_memory_limit`] in bytes.
+pub(crate) fn memory_limit_bytes() -> u64 {
+    let mut v: u64 = 0;
+    let rc = unsafe { sys::mlx_get_memory_limit(&mut v) };
+    if rc != 0 { 0 } else { v }
+}
+
 /// Set memory limit (guideline for max memory use).
 /// Returns the previous limit, or 0.0 if the shim caught an exception.
 /// Internal Rust-only function.

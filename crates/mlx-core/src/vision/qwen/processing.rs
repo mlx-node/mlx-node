@@ -109,6 +109,27 @@ impl QwenImageProcessor {
         aggregate_processed_images(processed)
     }
 
+    /// Process a single already-decoded [`DynamicImage`] without re-decoding raw bytes.
+    pub(crate) fn process_dynamic_image(&self, img: DynamicImage) -> Result<ProcessedImage> {
+        self.process_image(img)
+    }
+
+    /// Process multiple images, reusing already-decoded [`DynamicImage`]s when
+    /// present and falling back to decoding raw bytes when `None`.
+    pub(crate) fn process_many_with_decoded<'a>(
+        &self,
+        images: impl IntoIterator<Item = (&'a [u8], Option<DynamicImage>)>,
+    ) -> Result<ProcessedImages> {
+        let processed: Vec<ProcessedImage> = images
+            .into_iter()
+            .map(|(raw, decoded)| match decoded {
+                Some(img) => self.process_dynamic_image(img),
+                None => self.process_bytes(raw),
+            })
+            .collect::<Result<_>>()?;
+        aggregate_processed_images(processed)
+    }
+
     /// Plan the exact merged language-token count for each encoded image
     /// without decoding pixels into f32 patches or allocating any MLX arrays.
     ///

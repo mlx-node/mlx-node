@@ -406,12 +406,19 @@ pub(crate) fn run_paged_turn<B: PagedBackend>(
 
     // ---- post-prefill cache clear (== forked core's
     // synchronize_and_clear_cache after the first sample) ----
-    // On CUDA/WDDM, gate `clear_cache()` (`cudaMemPoolTrimTo(0)`) on the backend
-    // cache threshold to avoid ~150–500 ms stalls after every prefill; Metal stays
-    // unconditional.
+    // Gate `clear_cache()` on the backend cache threshold (CUDA/WDDM avoids
+    // ~150–500 ms `cudaMemPoolTrimTo(0)` stalls; Metal avoids wiping small
+    // recycled freelists before decode while still draining above threshold).
     if crate::accelerator::cuda_ops_available() {
         crate::array::synchronize();
         if crate::array::get_cache_memory() > crate::accelerator::cuda_cache_clear_threshold_bytes()
+        {
+            crate::array::clear_cache();
+        }
+    } else if crate::accelerator::metal_ops_available() {
+        crate::array::synchronize();
+        if crate::array::get_cache_memory()
+            > crate::accelerator::metal_cache_clear_threshold_bytes()
         {
             crate::array::clear_cache();
         }
