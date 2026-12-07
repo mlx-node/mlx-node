@@ -64,6 +64,8 @@ function sampleRemoteState(overrides: Partial<RemoteState> = {}): RemoteState {
         expiresAt: 1_800_000_000_000,
         pairingCode: 'portato://pair?host=192.168.1.42&port=8443',
         shortCode: 'ABCD-1234',
+        requestId: null,
+        deviceName: null,
       },
     },
     ...overrides,
@@ -76,9 +78,14 @@ describe('remote routes — thread ownership', () => {
     ['PUT', '/api/remote/host'],
     ['POST', '/api/remote/host/pair/start'],
     ['POST', '/api/remote/host/pair/cancel'],
+    ['POST', '/api/remote/host/pair/requests/req-1/approve'],
+    ['POST', '/api/remote/host/pair/requests/req-1/deny'],
     ['DELETE', '/api/remote/host/devices/dev-1'],
     ['POST', '/api/remote/discover'],
     ['POST', '/api/remote/pair'],
+    ['POST', '/api/remote/pair/request'],
+    ['POST', '/api/remote/pair/request/cancel'],
+    ['POST', '/api/remote/pair/request/clear'],
     ['POST', '/api/remote/hosts/manual'],
     ['DELETE', '/api/remote/hosts/host-1'],
     ['POST', '/api/remote/connect'],
@@ -91,6 +98,9 @@ describe('remote routes — thread ownership', () => {
     expect(routeThreadFor('POST', '/api/remote/state')).toBe(null);
     expect(routeThreadFor('GET', '/api/remote/host')).toBe(null);
     expect(routeThreadFor('POST', '/api/remote/fs')).toBe(null);
+    expect(routeThreadFor('GET', '/api/remote/pair/request')).toBe(null);
+    expect(routeThreadFor('DELETE', '/api/remote/pair/request')).toBe(null);
+    expect(routeThreadFor('GET', '/api/remote/host/pair/requests/req-1/approve')).toBe(null);
   });
 });
 
@@ -297,6 +307,11 @@ describe('remote routes — runtime integration', () => {
       { method: 'POST', path: '/api/remote/hosts/manual', body: { name: 'Studio', url: 'https://studio.local:8443' } },
       { method: 'DELETE', path: '/api/remote/hosts/host-1' },
       { method: 'POST', path: '/api/remote/connect', body: { mode: 'local' } },
+      { method: 'POST', path: '/api/remote/host/pair/requests/req-1/approve', body: { scope: 'control' } },
+      { method: 'POST', path: '/api/remote/host/pair/requests/req-1/deny' },
+      { method: 'POST', path: '/api/remote/pair/request', body: { id: 'out-1', hostId: 'host-studio-1' } },
+      { method: 'POST', path: '/api/remote/pair/request/cancel', body: { id: 'out-1' } },
+      { method: 'POST', path: '/api/remote/pair/request/clear', body: { id: 'out-1' } },
     ];
     for (const call of mutations) {
       expect(await rt.call(call)).toEqual({
@@ -322,7 +337,7 @@ describe('remote routes — runtime integration', () => {
     });
   });
 
-  it('forwards all 10 remoteControl endpoints and propagates structured errors', async () => {
+  it('forwards all 15 remoteControl endpoints and propagates structured errors', async () => {
     const received: RemoteActionRequest[] = [];
     const liveState = sampleRemoteState();
     const rt = start(async (request): Promise<ApiResponse> => {
@@ -402,6 +417,57 @@ describe('remote routes — runtime integration', () => {
       }),
     ).toEqual({ ok: true, status: 200, body: { handled: 'connect' } });
 
+    expect(
+      await rt.call({
+        method: 'POST',
+        path: '/api/remote/host/pair/requests/req%2F7/approve',
+        body: { scope: 'control' },
+      }),
+    ).toEqual({ ok: true, status: 200, body: { handled: 'approve-pair-request' } });
+
+    expect(await rt.call({ method: 'POST', path: '/api/remote/host/pair/requests/req-7/deny' })).toEqual({
+      ok: true,
+      status: 200,
+      body: { handled: 'deny-pair-request' },
+    });
+
+    expect(
+      await rt.call({
+        method: 'POST',
+        path: '/api/remote/pair/request',
+        body: { id: 'out-1', hostId: '  host-studio-1  ' },
+      }),
+    ).toEqual({ ok: true, status: 200, body: { handled: 'request-pair' } });
+
+    expect(
+      await rt.call({
+        method: 'POST',
+        path: '/api/remote/pair/request',
+        body: { id: 'out-2', host: ' 192.168.1.42 ', port: 9443 },
+      }),
+    ).toEqual({ ok: true, status: 200, body: { handled: 'request-pair' } });
+
+    expect(await rt.call({ method: 'POST', path: '/api/remote/pair/request/cancel', body: { id: 'out-2' } })).toEqual({
+      ok: true,
+      status: 200,
+      body: { handled: 'cancel-pair-request' },
+    });
+
+    expect(await rt.call({ method: 'POST', path: '/api/remote/pair/request/clear', body: { id: 'out-2' } })).toEqual({
+      ok: true,
+      status: 200,
+      body: { handled: 'clear-pair-request' },
+    });
+
+    // The PIN of an approved request needs no host: the desktop sends it to the Mac that approved.
+    expect(
+      await rt.call({
+        method: 'POST',
+        path: '/api/remote/pair',
+        body: { pin: '482913', expectedShortCode: 'a1b2c3d4' },
+      }),
+    ).toEqual({ ok: true, status: 200, body: { handled: 'pair-host' } });
+
     // Error propagation from remoteControl.
     expect(await rt.call({ method: 'DELETE', path: '/api/remote/host/devices/missing-dev' })).toEqual({
       ok: false,
@@ -437,6 +503,13 @@ describe('remote routes — runtime integration', () => {
       },
       { action: 'forget-host', hostId: 'host-99' },
       { action: 'connect', payload: { mode: 'remote-control', hostId: 'host-studio-1' } },
+      { action: 'approve-pair-request', id: 'req/7', scope: 'control' },
+      { action: 'deny-pair-request', id: 'req-7' },
+      { action: 'request-pair', payload: { id: 'out-1', hostId: 'host-studio-1' } },
+      { action: 'request-pair', payload: { id: 'out-2', host: '192.168.1.42', port: 9443 } },
+      { action: 'cancel-pair-request', id: 'out-2' },
+      { action: 'clear-pair-request', id: 'out-2' },
+      { action: 'pair-host', payload: { pin: '482913', expectedShortCode: 'A1B2-C3D4' } },
       { action: 'revoke-device', deviceId: 'missing-dev' },
     ]);
   });
@@ -514,6 +587,42 @@ describe('remote routes — runtime integration', () => {
       { method: 'POST', path: '/api/remote/connect', body: { mode: 'invalid' } },
       { method: 'POST', path: '/api/remote/connect', body: { mode: 'remote-control' } },
       { method: 'POST', path: '/api/remote/connect', body: { mode: 'remote-engine', hostId: '   ' } },
+      // POST /api/remote/host/pair/requests/:id/approve and /deny
+      { method: 'POST', path: '/api/remote/host/pair/requests/req-1/approve', body: {} },
+      { method: 'POST', path: '/api/remote/host/pair/requests/req-1/approve', body: { scope: 'off' } },
+      {
+        method: 'POST',
+        path: '/api/remote/host/pair/requests/req-1/approve',
+        body: { scope: 'control', requestSecret: 'a'.repeat(32) },
+      },
+      { method: 'POST', path: '/api/remote/host/pair/requests/%20/approve', body: { scope: 'control' } },
+      { method: 'POST', path: '/api/remote/host/pair/requests/req-1/deny', body: { reason: 'no' } },
+      // POST /api/remote/pair/request
+      { method: 'POST', path: '/api/remote/pair/request', body: { id: 'out-1' } },
+      { method: 'POST', path: '/api/remote/pair/request', body: { hostId: 'host-1' } },
+      { method: 'POST', path: '/api/remote/pair/request', body: { id: '', hostId: 'host-1' } },
+      { method: 'POST', path: '/api/remote/pair/request', body: { id: 'out-1', hostId: '   ' } },
+      { method: 'POST', path: '/api/remote/pair/request', body: { id: 'out-1', hostId: 42 } },
+      { method: 'POST', path: '/api/remote/pair/request', body: { id: 'out-1', host: '' } },
+      { method: 'POST', path: '/api/remote/pair/request', body: { id: 'out-1', port: 8443 } },
+      {
+        method: 'POST',
+        path: '/api/remote/pair/request',
+        body: { id: 'out-1', hostId: 'host-1', host: '192.168.1.2' },
+      },
+      { method: 'POST', path: '/api/remote/pair/request', body: { id: 'out-1', hostId: 'host-1', port: 8443 } },
+      { method: 'POST', path: '/api/remote/pair/request', body: { id: 'out-1', host: '192.168.1.2', port: 0 } },
+      {
+        method: 'POST',
+        path: '/api/remote/pair/request',
+        body: { id: 'out-1', host: '192.168.1.2', requestSecret: 'x' },
+      },
+      // POST /api/remote/pair/request/cancel and /clear name the request and nothing else
+      { method: 'POST', path: '/api/remote/pair/request/cancel' },
+      { method: 'POST', path: '/api/remote/pair/request/cancel', body: { id: 'out-1', extra: true } },
+      { method: 'POST', path: '/api/remote/pair/request/clear', body: { id: 7 } },
+      // POST /api/remote/pair without host: the PIN still needs the typed code
+      { method: 'POST', path: '/api/remote/pair', body: { pin: '123456', expectedShortCode: 'ABCD-123' } },
       // bodyError propagation
       { method: 'POST', path: '/api/remote/connect', body: null, bodyError: 'Malformed JSON body' },
     ];
@@ -724,6 +833,18 @@ describe('createRemoteScopedRuntime', () => {
       code: 'E_FORBIDDEN',
       status: 403,
     });
+    // A paired remote client can neither answer this Mac's pair requests nor send its own from here.
+    for (const path of [
+      '/api/remote/host/pair/requests/req-1/approve',
+      '/api/remote/host/pair/requests/req-1/deny',
+      '/api/remote/pair/request',
+    ]) {
+      expect(await scoped.call({ method: 'POST', path, body: { scope: 'control' } })).toMatchObject({
+        ok: false,
+        code: 'E_FORBIDDEN',
+        status: 403,
+      });
+    }
     // Normalized path traversal attempts must also be blocked.
     expect(await scoped.call({ method: 'GET', path: '/api//remote/state' })).toMatchObject({
       ok: false,

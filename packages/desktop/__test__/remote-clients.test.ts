@@ -131,6 +131,7 @@ function makeSampleRemoteState(overrides: Partial<RemoteState> = {}): RemoteStat
       pqGroup: PQ_TLS_GROUP,
       identityAlgorithm: 'ML-DSA-65',
       activePairing: null,
+      pairRequests: [],
       devices: [],
       activeConnections: 0,
       error: null,
@@ -148,6 +149,7 @@ function makeSampleRemoteState(overrides: Partial<RemoteState> = {}): RemoteStat
     discovered: [],
     savedHosts: [],
     discovering: false,
+    outgoingPair: null,
   };
   return { ...base, ...overrides };
 }

@@ -146,6 +146,8 @@ let updates: DesktopUpdater | null = null;
 let updateNotice: UpdateNotice | null = null;
 /** Held so a shown notification is not collected with its click handler. */
 let shownNotification: Notification | null = null;
+/** Same, for "{device} wants to pair"; separate so one notice never drops the other's handler. */
+let shownPairNotification: Notification | null = null;
 let agentUpdates: AgentUpdater | null = null;
 const launchVisibility = createLaunchVisibility();
 
@@ -921,6 +923,23 @@ async function bootstrap(): Promise<void> {
     onStateChange: (state) => {
       broker?.sendRemoteState(state);
       refreshTray();
+    },
+    onPairRequest: (request) => {
+      if (quitting) return;
+      if (controlPanel?.current()?.isFocused() === true && broker?.running() === true) return;
+      if (Notification.isSupported()) {
+        const notification = new Notification({
+          title: `${request.deviceName} wants to pair with this Mac`,
+          body: `From ${request.address}. Approve or deny it in ${APP_NAME}.`,
+        });
+        notification.on('click', () => controlPanel?.show());
+        notification.on('close', () => {
+          if (shownPairNotification === notification) shownPairNotification = null;
+        });
+        shownPairNotification = notification;
+        notification.show();
+      }
+      app.dock?.bounce('informational');
     },
   });
   broker.sendRemoteState(remoteManager.getState());

@@ -553,7 +553,20 @@ describe('remote dashboard types and guards', () => {
           expiresAt: Date.now() + 60_000,
           pairingCode: 'portato://pair?...',
           shortCode: 'ABCD-1234',
+          requestId: 'req-1',
+          deviceName: 'MacBook Air',
         },
+        pairRequests: [
+          {
+            id: 'req-1',
+            deviceName: 'MacBook Air',
+            address: '192.168.1.20',
+            createdAt: Date.now(),
+            expiresAt: Date.now() + 60_000,
+            status: 'approved',
+            scope: 'control',
+          },
+        ],
         devices: [
           {
             id: 'dev-1',
@@ -608,9 +621,40 @@ describe('remote dashboard types and guards', () => {
         },
       ],
       discovering: false,
+      outgoingPair: {
+        id: 'out-1',
+        hostId: 'b'.repeat(32),
+        hostName: 'Mac mini',
+        address: '192.168.1.20:8443',
+        status: 'waiting',
+        pinExpiresAt: null,
+        error: null,
+        savedHostId: null,
+      },
     };
 
     expect(isRemoteState(validState)).toBe(true);
+    expect(isRemoteState({ ...validState, outgoingPair: null })).toBe(true);
+    const withoutOutgoing: Record<string, unknown> = { ...validState };
+    delete withoutOutgoing.outgoingPair;
+    expect(isRemoteState(withoutOutgoing)).toBe(false);
+    expect(isRemoteState({ ...validState, outgoingPair: { ...validState.outgoingPair, status: 'pending' } })).toBe(
+      false,
+    );
+    expect(isRemoteState({ ...validState, outgoingPair: { ...validState.outgoingPair, id: undefined } })).toBe(false);
+    expect(isRemoteState({ ...validState, host: { ...validState.host, pairRequests: undefined } })).toBe(false);
+    expect(
+      isRemoteState({
+        ...validState,
+        host: { ...validState.host, pairRequests: [{ ...validState.host.pairRequests[0], status: 'waiting' }] },
+      }),
+    ).toBe(false);
+    expect(
+      isRemoteState({
+        ...validState,
+        host: { ...validState.host, activePairing: { ...validState.host.activePairing, requestId: undefined } },
+      }),
+    ).toBe(false);
     expect(isRemoteState(null)).toBe(false);
     expect(isRemoteState({})).toBe(false);
     expect(isRemoteState({ ...validState, host: { ...validState.host, identityAlgorithm: 'Ed25519' } })).toBe(false);

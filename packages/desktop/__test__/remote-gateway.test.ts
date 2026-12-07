@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
@@ -20,14 +21,19 @@ import { createRpcClient } from '../../dashboard/src/rpc/client.js';
 import { serveRuntimeOverPort, type RpcRuntime } from '../../dashboard/src/rpc/host.js';
 import { bindEventTargetPort } from '../../dashboard/src/rpc/port.js';
 import {
+  cancelRemotePairRequest,
   createRemoteGateway,
   fetchRemoteHostInfo,
   openVerifiedPqTlsSocket,
+  PAIR_REQUEST_SECRET_HEADER,
   pairWithRemoteHost,
+  pollRemotePairRequest,
   RemoteGatewayHttpError,
   requestOverPqTls,
+  requestRemotePairing,
   type InferenceTarget,
   type RemoteGateway,
+  type RemotePairRequestTarget,
 } from '../src/remote/gateway.js';
 import {
   computePairingPinProof,
@@ -44,8 +50,15 @@ import {
   createPlainSecretBox,
   createSafeStorageSecretBox,
   encodePairingCode,
+  MAX_OPEN_PAIR_REQUESTS,
+  MAX_PAIR_REQUESTS_PER_ADDRESS,
+  MAX_PAIR_REQUESTS_TOTAL,
   MAX_PAIRING_ATTEMPTS,
   openRemoteStore,
+  PAIR_REQUEST_DENY_COOLDOWN_MS,
+  PAIR_REQUEST_RETENTION_MS,
+  PAIR_REQUEST_TTL_MS,
+  PAIR_REQUEST_WINDOW_MS,
   PAIRING_CODE_PREFIX,
   PAIRING_TTL_MS,
   parsePairingCode,
@@ -333,6 +346,7 @@ describe('RemoteStore, pairing code codec, and SecretBox persistence', () => {
         pqGroup: PQ_TLS_GROUP,
         identityAlgorithm: 'ML-DSA-65',
         activePairing: null,
+        pairRequests: [],
         devices: [],
         activeConnections: 0,
         error: null,
@@ -349,6 +363,7 @@ describe('RemoteStore, pairing code codec, and SecretBox persistence', () => {
       discovered: [],
       savedHosts: [savedHost],
       discovering: false,
+      outgoingPair: null,
     };
     expect(isRemoteState(sampleState)).toBe(true);
   });
@@ -2404,5 +2419,449 @@ describe('GET /remote/engine/live and GET /remote/engine/series', () => {
     waiters[8]!.resolve({ now: 2, status: 'stopped', supervisor: null, processes: [] });
     const nextRes = await nextPromise;
     expect(nextRes.statusCode).toBe(200);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Request to pair: POST / GET (long-poll) / DELETE /remote/pair/request
+// ---------------------------------------------------------------------------
+
+function newRequestSecret(): string {
+  return randomBytes(16).toString('hex');
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function pairingStartOptions(
+  host: { identity: HostIdentity; port: number },
+  scope: RemoteScope,
+): Parameters<RemoteStore['startPairing']>[0] {
+  return {
+    scope,
+    hostId: host.identity.hostId,
+    hostName: 'Mac Studio Host',
+    addresses: ['127.0.0.1'],
+    port: host.port,
+    certFingerprint256: host.identity.certFingerprint256,
+    shortCode: host.identity.shortCode,
+  };
+}
+
+async function askToPair(
+  host: { identity: HostIdentity; port: number },
+  deviceName = 'MacBook Air',
+): Promise<RemotePairRequestTarget> {
+  const requestSecret = newRequestSecret();
+  const accepted = await requestRemotePairing({ host: '127.0.0.1', port: host.port, deviceName, requestSecret });
+  expect(accepted.hostId).toBe(host.identity.hostId);
+  expect(accepted.certFingerprint256).toBe(host.identity.certFingerprint256);
+  return { host: '127.0.0.1', port: host.port, certFingerprint256: accepted.certFingerprint256, requestSecret };
+}
+
+describe('request to pair', () => {
+  it('wakes the long-poll on approve and binds the PIN to the request: a wrong or missing secret is refused and never locks the PIN', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+    const target = await askToPair(host);
+
+    const listed = host.store.listPairRequests();
+    expect(listed).toHaveLength(1);
+    const incoming = listed[0]!;
+    expect(incoming).toMatchObject({ deviceName: 'MacBook Air', address: '127.0.0.1', status: 'pending' });
+    expect(incoming.expiresAt - incoming.createdAt).toBe(PAIR_REQUEST_TTL_MS);
+    expect(JSON.stringify(listed)).not.toContain(target.requestSecret);
+
+    const startedAt = Date.now();
+    const waiting = pollRemotePairRequest({ ...target, waitSeconds: 20, knownStatus: 'pending', timeoutMs: 30_000 });
+    await delay(300);
+    const approved = host.store.approvePairRequest(incoming.id, pairingStartOptions(host, 'control'));
+    expect(approved.ok).toBe(true);
+    const session = approved.ok ? approved.session : null;
+    expect(session).toMatchObject({ requestId: incoming.id, deviceName: 'MacBook Air', scope: 'control' });
+    expect(await waiting).toEqual({ status: 'approved', pinExpiresAt: session!.expiresAt });
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
+    expect(host.store.listPairRequests()[0]).toMatchObject({ status: 'approved', expiresAt: session!.expiresAt });
+
+    // A PIN bound to one request is not open to every Mac on the network.
+    expect((await fetchRemoteHostInfo({ host: '127.0.0.1', port: host.port })).pairingOpen).toBe(false);
+
+    const pairOptions = {
+      host: '127.0.0.1',
+      port: host.port,
+      pin: session!.pin,
+      deviceName: 'Someone Else',
+      expectedShortCode: host.identity.shortCode,
+    };
+    await expect(pairWithRemoteHost(pairOptions)).rejects.toMatchObject({
+      statusCode: 401,
+      message: 'This PIN was issued for another device.',
+    });
+    for (let attempt = 0; attempt <= MAX_PAIRING_ATTEMPTS; attempt += 1) {
+      await expect(pairWithRemoteHost({ ...pairOptions, requestSecret: newRequestSecret() })).rejects.toMatchObject({
+        statusCode: 401,
+      });
+    }
+    expect(host.store.getActivePairing()?.pin).toBe(session!.pin);
+
+    const wrongPin = session!.pin === '000000' ? '999999' : '000000';
+    await expect(
+      pairWithRemoteHost({ ...pairOptions, pin: wrongPin, requestSecret: target.requestSecret }),
+    ).rejects.toMatchObject({ statusCode: 401, message: 'Invalid pairing PIN.' });
+
+    const paired = await pairWithRemoteHost({
+      ...pairOptions,
+      deviceName: 'MacBook Air',
+      requestSecret: target.requestSecret.toUpperCase(),
+    });
+    expect(paired.scope).toBe('control');
+    expect(host.store.getActivePairing()).toBeNull();
+    expect(host.store.listPairRequests()[0]).toMatchObject({
+      status: 'paired',
+      pairedDeviceId: paired.deviceId,
+      scope: 'control',
+    });
+
+    // The final status is readable once, then the secret no longer finds the request.
+    expect(await pollRemotePairRequest({ ...target, waitSeconds: 0, knownStatus: 'approved' })).toEqual({
+      status: 'paired',
+      pinExpiresAt: null,
+    });
+    await expect(pollRemotePairRequest({ ...target, waitSeconds: 0, knownStatus: 'approved' })).rejects.toMatchObject({
+      statusCode: 404,
+    });
+    expect(host.store.listPairRequests()[0]?.status).toBe('paired');
+  });
+
+  it('rate limits: one open request per address, three open in total, and a 30 s cooldown after Deny', async () => {
+    let clock = 1_700_000_000_000;
+    const host = await createHostFixture({ initialMode: 'control', now: () => clock });
+
+    const first = await askToPair(host);
+    await expect(
+      requestRemotePairing({
+        host: '127.0.0.1',
+        port: host.port,
+        deviceName: 'Again',
+        requestSecret: newRequestSecret(),
+      }),
+    ).rejects.toMatchObject({ statusCode: 429 });
+
+    for (let i = 1; i < MAX_OPEN_PAIR_REQUESTS; i += 1) {
+      const created = host.store.createPairRequest({
+        requestSecret: newRequestSecret(),
+        deviceName: `Mac ${String(i)}`,
+        address: `10.0.0.${String(i)}`,
+      });
+      expect(created.ok).toBe(true);
+    }
+    expect(
+      host.store.createPairRequest({
+        requestSecret: newRequestSecret(),
+        deviceName: 'One too many',
+        address: '10.0.0.9',
+      }),
+    ).toMatchObject({ ok: false, status: 429 });
+
+    // The same secret again (the client lost the answer) is the same request, not a second popup.
+    const openBefore = host.store.listPairRequests();
+    expect(
+      host.store.createPairRequest({ requestSecret: first.requestSecret, deviceName: 'Copy', address: '10.0.0.10' }),
+    ).toMatchObject({ ok: true, request: { id: openBefore[0]!.id, deviceName: 'MacBook Air', status: 'pending' } });
+    await requestRemotePairing({
+      host: '127.0.0.1',
+      port: host.port,
+      deviceName: 'MacBook Air',
+      requestSecret: first.requestSecret,
+    });
+    expect(host.store.listPairRequests()).toEqual(openBefore);
+    // A malformed secret or name is a bad request.
+    const badRequests = [
+      { requestSecret: 'abc', deviceName: 'MacBook Air' },
+      { requestSecret: `${'g'.repeat(32)}`, deviceName: 'MacBook Air' },
+      { requestSecret: newRequestSecret(), deviceName: '   ' },
+      { requestSecret: newRequestSecret(), deviceName: 'Line\nbreak' },
+      { requestSecret: newRequestSecret(), deviceName: 'x'.repeat(129) },
+      { requestSecret: 42, deviceName: 'MacBook Air' },
+    ];
+    for (const body of badRequests) {
+      const res = await requestOverPqTls({
+        host: '127.0.0.1',
+        port: host.port,
+        method: 'POST',
+        path: '/remote/pair/request',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        expectedFingerprint256: host.identity.certFingerprint256,
+      });
+      expect(res.statusCode).toBe(400);
+    }
+
+    const fromLoopback = host.store.listPairRequests().find((request) => request.address === '127.0.0.1')!;
+    expect(host.store.denyPairRequest(fromLoopback.id)).toEqual({ ok: true });
+    expect(host.store.denyPairRequest(fromLoopback.id)).toMatchObject({ ok: false, status: 409 });
+    expect(
+      host.store.createPairRequest({
+        requestSecret: first.requestSecret,
+        deviceName: 'MacBook Air',
+        address: '10.0.0.10',
+      }),
+    ).toMatchObject({ ok: false, status: 409 });
+    expect(await pollRemotePairRequest({ ...first, waitSeconds: 0, knownStatus: 'pending' })).toEqual({
+      status: 'denied',
+      pinExpiresAt: null,
+    });
+
+    await expect(
+      requestRemotePairing({
+        host: '127.0.0.1',
+        port: host.port,
+        deviceName: 'Again',
+        requestSecret: newRequestSecret(),
+      }),
+    ).rejects.toMatchObject({ statusCode: 429, message: 'This Mac declined a moment ago. Try again later.' });
+    clock += PAIR_REQUEST_DENY_COOLDOWN_MS - 1;
+    await expect(
+      requestRemotePairing({
+        host: '127.0.0.1',
+        port: host.port,
+        deviceName: 'Again',
+        requestSecret: newRequestSecret(),
+      }),
+    ).rejects.toMatchObject({ statusCode: 429 });
+    clock += 1;
+    await askToPair(host, 'Again');
+
+    // Sharing off refuses new requests.
+    host.setMode('off');
+    await expect(
+      requestRemotePairing({
+        host: '127.0.0.1',
+        port: host.port,
+        deviceName: 'Off',
+        requestSecret: newRequestSecret(),
+      }),
+    ).rejects.toMatchObject({ statusCode: 403 });
+  });
+
+  it('expires after 60 s, answers a long-poll at its wait cap, and lets the client cancel a pending or approved request', async () => {
+    let clock = 1_700_000_000_000;
+    const host = await createHostFixture({ initialMode: 'control', now: () => clock });
+
+    const expiring = await askToPair(host);
+    const capStartedAt = Date.now();
+    expect(await pollRemotePairRequest({ ...expiring, waitSeconds: 1, knownStatus: 'pending' })).toEqual({
+      status: 'pending',
+      pinExpiresAt: null,
+    });
+    expect(Date.now() - capStartedAt).toBeGreaterThanOrEqual(900);
+
+    clock += PAIR_REQUEST_TTL_MS - 1;
+    expect(host.store.listPairRequests()[0]?.status).toBe('pending');
+    clock += 1;
+    expect(host.store.listPairRequests()[0]?.status).toBe('expired');
+    expect(await pollRemotePairRequest({ ...expiring, waitSeconds: 5, knownStatus: 'pending' })).toEqual({
+      status: 'expired',
+      pinExpiresAt: null,
+    });
+    await expect(pollRemotePairRequest({ ...expiring, waitSeconds: 0, knownStatus: 'pending' })).rejects.toMatchObject({
+      statusCode: 404,
+    });
+    clock += PAIR_REQUEST_RETENTION_MS;
+    expect(host.store.listPairRequests()).toEqual([]);
+
+    // Client cancel while pending: the waiting long-poll returns at once and the host request closes.
+    const pending = await askToPair(host);
+    const waiting = pollRemotePairRequest({ ...pending, waitSeconds: 20, knownStatus: 'pending', timeoutMs: 30_000 });
+    await delay(300);
+    const cancelStartedAt = Date.now();
+    await cancelRemotePairRequest(pending);
+    expect((await waiting).status).toBe('cancelled');
+    expect(Date.now() - cancelStartedAt).toBeLessThan(5_000);
+    expect(host.store.listPairRequests().find((request) => request.status === 'cancelled')).toBeDefined();
+    await cancelRemotePairRequest(pending);
+
+    // Client cancel after approval ends the PIN shown for it.
+    const approvedTarget = await askToPair(host);
+    const request = host.store.listPairRequests().find((entry) => entry.status === 'pending')!;
+    expect(host.store.approvePairRequest(request.id, pairingStartOptions(host, 'control')).ok).toBe(true);
+    expect(host.store.getActivePairing()?.requestId).toBe(request.id);
+    await cancelRemotePairRequest(approvedTarget);
+    expect(host.store.getActivePairing()).toBeNull();
+    expect(host.store.listPairRequests().find((entry) => entry.id === request.id)?.status).toBe('cancelled');
+  });
+
+  it('takes the request secret from the header only, never from the URL', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+    const target = await askToPair(host);
+
+    const pollWith = (path: string, headers?: Record<string, string>) =>
+      requestOverPqTls({
+        host: '127.0.0.1',
+        port: host.port,
+        method: 'GET',
+        path,
+        ...(headers !== undefined ? { headers } : {}),
+        expectedFingerprint256: host.identity.certFingerprint256,
+      });
+
+    expect((await pollWith(`/remote/pair/request?wait=0&requestSecret=${target.requestSecret}`)).statusCode).toBe(400);
+    expect(
+      (await pollWith('/remote/pair/request?wait=0', { [PAIR_REQUEST_SECRET_HEADER]: newRequestSecret() })).statusCode,
+    ).toBe(404);
+    expect(
+      (await pollWith('/remote/pair/request?wait=soon', { [PAIR_REQUEST_SECRET_HEADER]: target.requestSecret }))
+        .statusCode,
+    ).toBe(400);
+    expect(
+      (await pollWith('/remote/pair/request?status=later', { [PAIR_REQUEST_SECRET_HEADER]: target.requestSecret }))
+        .statusCode,
+    ).toBe(400);
+    const ok = await pollWith('/remote/pair/request?wait=0', { [PAIR_REQUEST_SECRET_HEADER]: target.requestSecret });
+    expect(ok.statusCode).toBe(200);
+    expect(JSON.parse(ok.body.toString('utf8'))).toEqual({ status: 'pending' });
+
+    const wrongMethod = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'PUT',
+      path: '/remote/pair/request',
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(wrongMethod.statusCode).toBe(405);
+  });
+
+  it('keeps a PIN this Mac made on its own unbound: it pairs without a secret, ignores a stray one, and opens pairing for all', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+    const session = host.store.startPairing(pairingStartOptions(host, 'inference'));
+    expect(session.requestId).toBeNull();
+    expect(session.deviceName).toBeNull();
+    expect((await fetchRemoteHostInfo({ host: '127.0.0.1', port: host.port })).pairingOpen).toBe(true);
+
+    const paired = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: session.pin,
+      deviceName: 'MacBook Air',
+      expectedShortCode: session.shortCode,
+      requestSecret: newRequestSecret(),
+    });
+    expect(paired.scope).toBe('inference');
+
+    // Approving a request replaces any other session, and that request ends as declined.
+    const replaced = await askToPair(host, 'First');
+    const firstId = host.store.listPairRequests().find((entry) => entry.deviceName === 'First')!.id;
+    expect(host.store.approvePairRequest(firstId, pairingStartOptions(host, 'control')).ok).toBe(true);
+    host.store.startPairing(pairingStartOptions(host, 'control'));
+    expect(host.store.getActivePairing()?.requestId).toBeNull();
+    expect(await pollRemotePairRequest({ ...replaced, waitSeconds: 0, knownStatus: 'approved' })).toEqual({
+      status: 'denied',
+      pinExpiresAt: null,
+    });
+    expect(host.store.approvePairRequest(firstId, pairingStartOptions(host, 'control'))).toMatchObject({
+      ok: false,
+      status: 409,
+    });
+    expect(host.store.approvePairRequest('missing', pairingStartOptions(host, 'control'))).toMatchObject({
+      ok: false,
+      status: 404,
+    });
+  });
+
+  it('counts every new request for a minute, so withdrawing one does not buy a fresh popup', async () => {
+    let clock = 1_700_000_000_000;
+    const store = await openRemoteStore({
+      dir: await makeTempDir(),
+      secretBox: createXorSecretBox(),
+      now: () => clock,
+    });
+    const askAndWithdraw = (address: string): boolean => {
+      const requestSecret = newRequestSecret();
+      const created = store.createPairRequest({ requestSecret, deviceName: 'MacBook Air', address });
+      if (!created.ok) return false;
+      expect(store.cancelPairRequest(requestSecret)?.status).toBe('cancelled');
+      return true;
+    };
+
+    for (let i = 0; i < MAX_PAIR_REQUESTS_PER_ADDRESS; i += 1) expect(askAndWithdraw('10.0.0.1')).toBe(true);
+    expect(
+      store.createPairRequest({ requestSecret: newRequestSecret(), deviceName: 'MacBook Air', address: '10.0.0.1' }),
+    ).toMatchObject({ ok: false, status: 429 });
+
+    for (let i = MAX_PAIR_REQUESTS_PER_ADDRESS; i < MAX_PAIR_REQUESTS_TOTAL; i += 1) {
+      expect(askAndWithdraw(`10.0.1.${String(i)}`)).toBe(true);
+    }
+    expect(askAndWithdraw('10.0.2.1')).toBe(false);
+
+    clock += PAIR_REQUEST_WINDOW_MS;
+    expect(askAndWithdraw('10.0.0.1')).toBe(true);
+  });
+
+  it('reads paired only once the device record is on disk, and a failed write takes the device back', async () => {
+    let gate: Promise<void> | null = null;
+    let failWrite = false;
+    const store = await openRemoteStore({
+      dir: await makeTempDir(),
+      secretBox: createXorSecretBox(),
+      writePrivateFile: async (filePath, content) => {
+        if (gate !== null) await gate;
+        if (failWrite) throw new Error('disk full');
+        await atomicWritePrivateFile(filePath, content);
+      },
+    });
+    const start = {
+      scope: 'control' as const,
+      hostId: 'host-1',
+      hostName: 'Mac Studio',
+      addresses: ['127.0.0.1'],
+      port: 8443,
+      certFingerprint256: 'ab'.repeat(32),
+      shortCode: 'ABCD-1234',
+    };
+    const approveNew = (address: string): { id: string; requestSecret: string; pin: string } => {
+      const requestSecret = newRequestSecret();
+      const created = store.createPairRequest({ requestSecret, deviceName: 'MacBook Air', address });
+      if (!created.ok) throw new Error(created.error);
+      const approved = store.approvePairRequest(created.request.id, start);
+      if (!approved.ok) throw new Error(approved.error);
+      return { id: created.request.id, requestSecret, pin: approved.session.pin };
+    };
+    const consume = (asked: { requestSecret: string; pin: string }) =>
+      store.consumePairingPin({
+        pin: asked.pin,
+        hostId: start.hostId,
+        certFingerprint256: start.certFingerprint256,
+        deviceName: 'MacBook Air',
+        maxAllowedScope: 'control',
+        requestSecret: asked.requestSecret,
+      });
+    const statusOf = (id: string) => store.listPairRequests().find((request) => request.id === id)?.status;
+
+    failWrite = true;
+    const failed = approveNew('10.0.0.1');
+    await expect(consume(failed)).rejects.toThrow('disk full');
+    expect(statusOf(failed.id)).toBe('expired');
+    expect(store.listDevices()).toEqual([]);
+    expect(store.getActivePairing()).toBeNull();
+
+    failWrite = false;
+    let release: () => void = () => undefined;
+    gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const slow = approveNew('10.0.0.2');
+    const committing = consume(slow);
+    await delay(20);
+    expect(store.getActivePairing()).toBeNull();
+    expect(statusOf(slow.id)).toBe('approved');
+    gate = null;
+    release();
+    const result = await committing;
+    expect(result.ok).toBe(true);
+    expect(store.listPairRequests().find((request) => request.id === slow.id)).toMatchObject({
+      status: 'paired',
+      pairedDeviceId: result.ok ? result.device.id : 'none',
+    });
+    expect(store.listDevices().map((device) => device.name)).toEqual(['MacBook Air']);
   });
 });

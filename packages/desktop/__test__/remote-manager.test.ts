@@ -1,5 +1,6 @@
 import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
+import https from 'node:https';
 import net, { type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,7 +8,9 @@ import { join } from 'node:path';
 import type {
   ApiCall,
   ApiResponse,
+  IncomingPairRequest,
   LiveEvent,
+  OutgoingPairRequest,
   PairingSessionInfo,
   RemoteState,
   RpcPort,
@@ -27,7 +30,7 @@ import { isRemoteState } from '../../dashboard/src/remote/types.js';
 import { createRpcClient } from '../../dashboard/src/rpc/client.js';
 import { serveRuntimeOverPort, type RpcRuntime } from '../../dashboard/src/rpc/host.js';
 import { createDashboardRuntime } from '../../dashboard/src/runtime.js';
-import { fetchRemoteHostInfo } from '../src/remote/gateway.js';
+import { fetchRemoteHostInfo, PAIR_REQUEST_SECRET_HEADER, requestOverPqTls } from '../src/remote/gateway.js';
 import {
   createPairedRpcPorts,
   createRemoteManager,
@@ -37,7 +40,7 @@ import {
   type RemoteManagerOptions,
 } from '../src/remote/manager.js';
 import { MDNS_PORT, type LocalLanAddresses, type MdnsMessageHandler, type MdnsSocket } from '../src/remote/mdns.js';
-import { PQ_TLS_GROUP } from '../src/remote/pq-tls.js';
+import { createPqTlsServerOptions, loadOrCreateHostIdentity, PQ_TLS_GROUP } from '../src/remote/pq-tls.js';
 import { atomicWritePrivateFile, encodePairingCode, openRemoteStore, type SecretBox } from '../src/remote/store.js';
 import type { WsOptions } from '../src/remote/ws.js';
 
@@ -1186,7 +1189,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
     expect(restricted.manager.getState().host.error).toBeTruthy();
   });
 
-  it('dispatches all 10 local /api/remote/* routes accurately via dispatchLocalRemoteCall', async () => {
+  it('dispatches all 15 local /api/remote/* routes accurately via dispatchLocalRemoteCall', async () => {
     const seen: unknown[] = [];
     const fakeHandle = async (req: unknown): Promise<ApiResponse> => {
       seen.push(req);
@@ -1198,9 +1201,18 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       { method: 'PUT', path: '/api/remote/host', body: { mode: 'control', port: 8443 } },
       { method: 'POST', path: '/api/remote/host/pair/start', body: { scope: 'control' } },
       { method: 'POST', path: '/api/remote/host/pair/cancel' },
+      {
+        method: 'POST',
+        path: '/api/remote/host/pair/requests/req%201/approve',
+        body: { scope: 'inference' },
+      },
+      { method: 'POST', path: '/api/remote/host/pair/requests/req%201/deny' },
       { method: 'DELETE', path: '/api/remote/host/devices/dev%201' },
       { method: 'POST', path: '/api/remote/discover' },
       { method: 'POST', path: '/api/remote/pair', body: { host: '127.0.0.1', port: 8443, pin: '123456' } },
+      { method: 'POST', path: '/api/remote/pair/request', body: { id: 'out-1', host: '192.168.1.10', port: 8443 } },
+      { method: 'POST', path: '/api/remote/pair/request/cancel', body: { id: 'out-1' } },
+      { method: 'POST', path: '/api/remote/pair/request/clear', body: { id: 'out-1' } },
       { method: 'POST', path: '/api/remote/hosts/manual', body: { name: 'Lab', url: 'http://127.0.0.1:8080' } },
       { method: 'DELETE', path: '/api/remote/hosts/host%2F1' },
       { method: 'POST', path: '/api/remote/connect', body: { mode: 'local' } },
@@ -1216,9 +1228,14 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       { action: 'update-host', payload: { mode: 'control', port: 8443 } },
       { action: 'start-pairing', payload: { scope: 'control' } },
       { action: 'cancel-pairing' },
+      { action: 'approve-pair-request', id: 'req 1', scope: 'inference' },
+      { action: 'deny-pair-request', id: 'req 1' },
       { action: 'revoke-device', deviceId: 'dev 1' },
       { action: 'discover' },
       { action: 'pair-host', payload: { host: '127.0.0.1', port: 8443, pin: '123456' } },
+      { action: 'request-pair', payload: { id: 'out-1', host: '192.168.1.10', port: 8443 } },
+      { action: 'cancel-pair-request', id: 'out-1' },
+      { action: 'clear-pair-request', id: 'out-1' },
       { action: 'add-manual-host', payload: { name: 'Lab', url: 'http://127.0.0.1:8080' } },
       { action: 'forget-host', hostId: 'host/1' },
       { action: 'connect', payload: { mode: 'local' } },
@@ -1251,6 +1268,25 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       expect(badEscape.code).toBe('E_BAD_REQUEST');
       expect(badEscape.status).toBe(400);
     }
+
+    const badPairRequests: ApiCall[] = [
+      { method: 'POST', path: '/api/remote/host/pair/requests/req-1/approve', body: { scope: 'admin' } },
+      { method: 'POST', path: '/api/remote/host/pair/requests/req-1/approve' },
+      { method: 'POST', path: '/api/remote/pair/request', body: { id: 'out-1', port: 8443 } },
+      { method: 'POST', path: '/api/remote/pair/request', body: { id: 'out-1', hostId: 7 } },
+      { method: 'POST', path: '/api/remote/pair/request', body: { host: '192.168.1.10' } },
+      { method: 'POST', path: '/api/remote/pair/request/cancel' },
+      { method: 'POST', path: '/api/remote/pair/request/clear', body: { id: '' } },
+    ];
+    for (const call of badPairRequests) {
+      const res = await dispatchLocalRemoteCall(call, fakeHandle);
+      expect(res).toMatchObject({ ok: false, code: 'E_BAD_REQUEST', status: 400 });
+    }
+    const getPairRequest = await dispatchLocalRemoteCall(
+      { method: 'GET', path: '/api/remote/pair/request' },
+      fakeHandle,
+    );
+    expect(getPairRequest).toMatchObject({ ok: false, status: 405 });
 
     // Parse error carried in bodyError -> 400
     const badBody = await dispatchLocalRemoteCall(
@@ -3546,5 +3582,473 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
     });
     expect(seriesB.ok).toBe(true);
     expect(seriesB.ok ? (seriesB.body as RuntimeSeries).procs[0]?.procKey : null).toBe('host-b-proc');
+  });
+});
+
+// ===========================================================================
+// Request to pair: MacBook Air asks, Mac Studio approves with a bound PIN
+// ===========================================================================
+
+function outgoingOf(peer: TestPeerHarness): OutgoingPairRequest | null {
+  return peer.manager.getState().outgoingPair;
+}
+
+async function startHostSharing(
+  peer: TestPeerHarness,
+  mode: 'control' | 'inference',
+): Promise<{ hostId: string; shortCode: string; boundPort: number }> {
+  const res = await peer.manager.handleAction({ action: 'update-host', payload: { mode, advertiseMdns: true } });
+  expect(res.ok).toBe(true);
+  const host = peer.manager.getState().host;
+  expect(host.boundPort).not.toBeNull();
+  return { hostId: host.hostId, shortCode: host.shortCode, boundPort: host.boundPort! };
+}
+
+type ProxyPlan = 'forward' | 'drop-answer' | { status: number; message: string };
+
+/** A host with Mac Studio's own identity in front of it, so the client's checks pass; `plan` decides each answer. */
+async function startPairProxy(
+  studio: TestPeerHarness,
+  upstreamPort: number,
+  plan: (method: string, url: string, secret: string | null) => ProxyPlan,
+): Promise<number> {
+  const identity = await loadOrCreateHostIdentity(studio.remoteDir);
+  const proxy = https.createServer(createPqTlsServerOptions(identity), (req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      const header = req.headers[PAIR_REQUEST_SECRET_HEADER];
+      const bodySecret = body.length > 0 ? (JSON.parse(body) as { requestSecret?: string }).requestSecret : undefined;
+      const answer = plan(req.method ?? '', req.url ?? '', typeof header === 'string' ? header : (bodySecret ?? null));
+      if (typeof answer === 'object') {
+        res.writeHead(answer.status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { type: 'rate_limited', message: answer.message } }));
+        return;
+      }
+      const headers: Record<string, string> = {};
+      for (const name of ['content-type', PAIR_REQUEST_SECRET_HEADER]) {
+        const value = req.headers[name];
+        if (typeof value === 'string') headers[name] = value;
+      }
+      requestOverPqTls({
+        host: '127.0.0.1',
+        port: upstreamPort,
+        method: req.method ?? 'GET',
+        path: req.url ?? '/',
+        headers,
+        ...(body.length > 0 ? { body } : {}),
+        expectedFingerprint256: identity.certFingerprint256,
+        timeoutMs: 40_000,
+      }).then(
+        (upstream) => {
+          if (res.destroyed) return;
+          if (answer === 'drop-answer') {
+            res.socket?.destroy();
+            return;
+          }
+          res.writeHead(upstream.statusCode, { 'content-type': 'application/json' });
+          res.end(upstream.body);
+        },
+        () => {
+          if (res.destroyed) return;
+          res.writeHead(502);
+          res.end();
+        },
+      );
+    });
+  });
+  const port = await new Promise<number>((resolve, reject) => {
+    proxy.once('error', reject);
+    proxy.listen(0, '127.0.0.1', () => {
+      proxy.off('error', reject);
+      resolve((proxy.address() as AddressInfo).port);
+    });
+  });
+  cleanups.push(
+    () =>
+      new Promise<void>((resolve) => {
+        proxy.closeAllConnections();
+        proxy.close(() => resolve());
+      }),
+  );
+  return port;
+}
+
+describe('RemoteManager: request to pair', () => {
+  it('pairs end to end: request, host approval with a bound PIN, then the typed code and PIN', async () => {
+    const bus = createMockMdnsBus();
+    const incoming: IncomingPairRequest[] = [];
+    const studio = await createPeerHarness('Mac Studio', bus, { onPairRequest: (request) => incoming.push(request) });
+    const air = await createPeerHarness('MacBook Air', bus);
+    const host = await startHostSharing(studio, 'control');
+    await waitFor(
+      () => air.manager.getState().discovered.some((peer) => peer.hostId === host.hostId),
+      3_000,
+      'mDNS discovery of Mac Studio',
+    );
+
+    const requested = await air.manager.handleAction({
+      action: 'request-pair',
+      payload: { id: 'out-1', hostId: host.hostId },
+    });
+    expect(requested.ok).toBe(true);
+    expect(outgoingOf(air)).toEqual({
+      id: 'out-1',
+      hostId: host.hostId,
+      hostName: 'Mac Studio',
+      address: `127.0.0.1:${String(host.boundPort)}`,
+      status: 'waiting',
+      pinExpiresAt: null,
+      error: null,
+      savedHostId: null,
+    });
+    expect(
+      await air.manager.handleAction({ action: 'request-pair', payload: { id: 'out-2', hostId: host.hostId } }),
+    ).toMatchObject({
+      ok: false,
+      status: 409,
+    });
+
+    expect(incoming).toHaveLength(1);
+    expect(incoming[0]).toMatchObject({ deviceName: 'MacBook Air', address: '127.0.0.1', status: 'pending' });
+    const requestId = incoming[0]!.id;
+    expect(studio.manager.getState().host.pairRequests).toEqual([incoming[0]]);
+    expect(isRemoteState(studio.manager.getState())).toBe(true);
+    expect(isRemoteState(air.manager.getState())).toBe(true);
+
+    const approved = await studio.manager.handleAction({
+      action: 'approve-pair-request',
+      id: requestId,
+      scope: 'control',
+    });
+    expect(approved.ok).toBe(true);
+    const session = (approved as { ok: true; body: PairingSessionInfo }).body;
+    expect(session).toMatchObject({
+      requestId,
+      deviceName: 'MacBook Air',
+      scope: 'control',
+      shortCode: host.shortCode,
+    });
+    expect(studio.manager.getState().host.activePairing).toEqual(session);
+    await waitFor(() => outgoingOf(air)?.status === 'approved', 3_000, 'client sees the approval');
+    expect(outgoingOf(air)?.pinExpiresAt).toBe(session.expiresAt);
+    // A PIN bound to one request is not advertised as open pairing.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(air.manager.getState().discovered.find((peer) => peer.hostId === host.hostId)?.pairingOpen).toBe(false);
+
+    // A typed code that does not match stops the client before any PIN-derived data is sent.
+    const wrongCode = await air.manager.handleAction({
+      action: 'pair-host',
+      payload: { pin: session.pin, expectedShortCode: air.manager.getState().host.shortCode },
+    });
+    expect(wrongCode.ok).toBe(false);
+    expect(studio.manager.getState().host.activePairing?.pin).toBe(session.pin);
+
+    const paired = await air.manager.handleAction({
+      action: 'pair-host',
+      payload: { pin: session.pin, expectedShortCode: host.shortCode },
+    });
+    expect(paired.ok).toBe(true);
+    expect((paired as { ok: true; body: SavedRemoteHost }).body).toMatchObject({
+      hostId: host.hostId,
+      scope: 'control',
+    });
+    expect(outgoingOf(air)).toMatchObject({ status: 'paired', savedHostId: host.hostId, error: null });
+    expect(studio.manager.getState().host.activePairing).toBeNull();
+    expect(studio.manager.getState().host.pairRequests[0]).toMatchObject({
+      id: requestId,
+      status: 'paired',
+      scope: 'control',
+    });
+    expect(studio.manager.getState().host.devices.map((device) => device.name)).toEqual(['MacBook Air']);
+    expect(incoming).toHaveLength(1);
+
+    // Clear acts only on the request it names.
+    expect((await air.manager.handleAction({ action: 'clear-pair-request', id: 'out-2' })).ok).toBe(true);
+    expect(outgoingOf(air)?.id).toBe('out-1');
+    expect((await air.manager.handleAction({ action: 'clear-pair-request', id: 'out-1' })).ok).toBe(true);
+    expect(outgoingOf(air)).toBeNull();
+  });
+
+  it('caps approval at the inference ceiling, and Deny ends the request with a cooldown for that address', async () => {
+    const bus = createMockMdnsBus();
+    const studio = await createPeerHarness('Mac Studio', bus);
+    const air = await createPeerHarness('MacBook Air', bus);
+    const host = await startHostSharing(studio, 'inference');
+
+    const requested = await air.manager.handleAction({
+      action: 'request-pair',
+      payload: { id: 'out-1', host: '127.0.0.1', port: host.boundPort },
+    });
+    expect(requested.ok).toBe(true);
+    expect(outgoingOf(air)).toMatchObject({ hostId: host.hostId, hostName: 'Mac Studio', status: 'waiting' });
+    const requestId = studio.manager.getState().host.pairRequests[0]!.id;
+
+    const approved = await studio.manager.handleAction({
+      action: 'approve-pair-request',
+      id: requestId,
+      scope: 'control',
+    });
+    expect(approved.ok).toBe(true);
+    expect((approved as { ok: true; body: PairingSessionInfo }).body.scope).toBe('inference');
+    expect(studio.manager.getState().host.pairRequests[0]).toMatchObject({ status: 'approved', scope: 'inference' });
+    await waitFor(() => outgoingOf(air)?.status === 'approved', 3_000, 'client sees the approval');
+
+    const denied = await studio.manager.handleAction({ action: 'deny-pair-request', id: requestId });
+    expect(denied.ok).toBe(true);
+    expect(studio.manager.getState().host.activePairing).toBeNull();
+    expect(studio.manager.getState().host.pairRequests[0]?.status).toBe('denied');
+    await waitFor(() => outgoingOf(air)?.status === 'denied', 3_000, 'client sees the denial');
+
+    expect(await studio.manager.handleAction({ action: 'deny-pair-request', id: requestId })).toMatchObject({
+      ok: false,
+      status: 409,
+    });
+    expect(
+      await studio.manager.handleAction({ action: 'approve-pair-request', id: requestId, scope: 'inference' }),
+    ).toMatchObject({ ok: false, status: 409 });
+    expect(
+      await studio.manager.handleAction({ action: 'approve-pair-request', id: 'missing', scope: 'inference' }),
+    ).toMatchObject({ ok: false, status: 404 });
+
+    const again = await air.manager.handleAction({
+      action: 'request-pair',
+      payload: { id: 'out-2', host: '127.0.0.1', port: host.boundPort },
+    });
+    // The host's own words are not shown: it is not verified by the typed code yet.
+    const refused = '127.0.0.1 cannot take a pair request right now. Try again in a minute.';
+    expect(again).toMatchObject({ ok: false, message: refused });
+    expect(outgoingOf(air)).toMatchObject({ id: 'out-2', status: 'error', error: refused });
+
+    // Turning sharing off drops every request and refuses approval.
+    expect((await studio.manager.handleAction({ action: 'update-host', payload: { mode: 'off' } })).ok).toBe(true);
+    expect(studio.manager.getState().host.pairRequests).toEqual([]);
+  });
+
+  it('closes the host request when the client cancels, before or after approval, and expires an unanswered one', async () => {
+    const bus = createMockMdnsBus();
+    const studio = await createPeerHarness('Mac Studio', bus, { pairRequestTtlMs: 1_500 });
+    const air = await createPeerHarness('MacBook Air', bus);
+    const host = await startHostSharing(studio, 'control');
+    const target = { host: '127.0.0.1', port: host.boundPort };
+
+    expect((await air.manager.handleAction({ action: 'request-pair', payload: { id: 'a', ...target } })).ok).toBe(true);
+    expect((await air.manager.handleAction({ action: 'cancel-pair-request', id: 'a' })).ok).toBe(true);
+    expect(outgoingOf(air)?.status).toBe('cancelled');
+    expect(studio.manager.getState().host.pairRequests[0]?.status).toBe('cancelled');
+    expect((await air.manager.handleAction({ action: 'clear-pair-request', id: 'a' })).ok).toBe(true);
+    expect(outgoingOf(air)).toBeNull();
+
+    expect((await air.manager.handleAction({ action: 'request-pair', payload: { id: 'b', ...target } })).ok).toBe(true);
+    const pending = studio.manager.getState().host.pairRequests.find((request) => request.status === 'pending')!;
+    expect(
+      (await studio.manager.handleAction({ action: 'approve-pair-request', id: pending.id, scope: 'control' })).ok,
+    ).toBe(true);
+    await waitFor(() => outgoingOf(air)?.status === 'approved', 3_000, 'client sees the approval');
+    // A cancel that names an older request leaves this one alone.
+    expect((await air.manager.handleAction({ action: 'cancel-pair-request', id: 'a' })).ok).toBe(true);
+    expect(outgoingOf(air)).toMatchObject({ id: 'b', status: 'approved' });
+    expect(studio.manager.getState().host.activePairing).not.toBeNull();
+    expect((await air.manager.handleAction({ action: 'cancel-pair-request', id: 'b' })).ok).toBe(true);
+    expect(studio.manager.getState().host.activePairing).toBeNull();
+    expect(studio.manager.getState().host.pairRequests.find((request) => request.id === pending.id)?.status).toBe(
+      'cancelled',
+    );
+    expect((await air.manager.handleAction({ action: 'clear-pair-request', id: 'b' })).ok).toBe(true);
+
+    expect((await air.manager.handleAction({ action: 'request-pair', payload: { id: 'c', ...target } })).ok).toBe(true);
+    await waitFor(() => outgoingOf(air)?.status === 'expired', 5_000, 'client sees the expiry');
+    expect(studio.manager.getState().host.pairRequests.some((request) => request.status === 'expired')).toBe(true);
+  });
+
+  it('sends the request secret only in a request body or header, never in a URL, and never in UI state', async () => {
+    const bus = createMockMdnsBus();
+    const studio = await createPeerHarness('Mac Studio', bus);
+    const air = await createPeerHarness('MacBook Air', bus);
+    const host = await startHostSharing(studio, 'control');
+    const identity = await loadOrCreateHostIdentity(studio.remoteDir);
+    expect(identity.hostId).toBe(host.hostId);
+
+    // Same identity as Mac Studio, so the client's checks pass; it records each request and forwards it.
+    const seen: Array<{ method: string; url: string; secretHeader: string | null; body: string }> = [];
+    const proxy = https.createServer(createPqTlsServerOptions(identity), (req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        const secretHeader = req.headers[PAIR_REQUEST_SECRET_HEADER];
+        seen.push({
+          method: req.method ?? '',
+          url: req.url ?? '',
+          secretHeader: typeof secretHeader === 'string' ? secretHeader : null,
+          body,
+        });
+        const headers: Record<string, string> = {};
+        for (const name of ['content-type', PAIR_REQUEST_SECRET_HEADER]) {
+          const value = req.headers[name];
+          if (typeof value === 'string') headers[name] = value;
+        }
+        requestOverPqTls({
+          host: '127.0.0.1',
+          port: host.boundPort,
+          method: req.method ?? 'GET',
+          path: req.url ?? '/',
+          headers,
+          ...(body.length > 0 ? { body } : {}),
+          expectedFingerprint256: identity.certFingerprint256,
+          timeoutMs: 40_000,
+        }).then(
+          (upstream) => {
+            if (res.destroyed) return;
+            res.writeHead(upstream.statusCode, { 'content-type': 'application/json' });
+            res.end(upstream.body);
+          },
+          () => {
+            if (res.destroyed) return;
+            res.writeHead(502);
+            res.end();
+          },
+        );
+      });
+    });
+    const proxyPort = await new Promise<number>((resolve, reject) => {
+      proxy.once('error', reject);
+      proxy.listen(0, '127.0.0.1', () => {
+        proxy.off('error', reject);
+        resolve((proxy.address() as AddressInfo).port);
+      });
+    });
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          proxy.closeAllConnections();
+          proxy.close(() => resolve());
+        }),
+    );
+    const target = { host: '127.0.0.1', port: proxyPort };
+
+    const requested = await air.manager.handleAction({ action: 'request-pair', payload: { id: 'a', ...target } });
+    expect(requested.ok).toBe(true);
+    const requestId = studio.manager.getState().host.pairRequests[0]!.id;
+    const approved = await studio.manager.handleAction({
+      action: 'approve-pair-request',
+      id: requestId,
+      scope: 'control',
+    });
+    const session = (approved as { ok: true; body: PairingSessionInfo }).body;
+    await waitFor(() => outgoingOf(air)?.status === 'approved', 3_000, 'client sees the approval');
+    const paired = await air.manager.handleAction({
+      action: 'pair-host',
+      payload: { pin: session.pin, expectedShortCode: host.shortCode },
+    });
+    expect(paired.ok).toBe(true);
+    expect((await air.manager.handleAction({ action: 'clear-pair-request', id: 'a' })).ok).toBe(true);
+
+    expect((await air.manager.handleAction({ action: 'request-pair', payload: { id: 'b', ...target } })).ok).toBe(true);
+    const cancelled = await air.manager.handleAction({ action: 'cancel-pair-request', id: 'b' });
+    expect(cancelled.ok).toBe(true);
+
+    const secrets = [...new Set(seen.flatMap((entry) => (entry.secretHeader === null ? [] : [entry.secretHeader])))];
+    expect(secrets).toHaveLength(2);
+    for (const secret of secrets) expect(secret).toHaveLength(32);
+    const [firstSecret, secondSecret] = secrets as [string, string];
+    const posts = seen.filter((entry) => entry.method === 'POST');
+    expect(
+      posts
+        .filter((entry) => entry.url === '/remote/pair/request')
+        .map((entry) => JSON.parse(entry.body).requestSecret),
+    ).toEqual([firstSecret, secondSecret]);
+    expect(
+      posts.filter((entry) => entry.url === '/remote/pair').map((entry) => JSON.parse(entry.body).requestSecret),
+    ).toEqual([firstSecret]);
+    expect(seen.some((entry) => entry.method === 'GET' && entry.secretHeader === firstSecret)).toBe(true);
+    expect(seen.some((entry) => entry.method === 'DELETE' && entry.secretHeader === secondSecret)).toBe(true);
+
+    const uiPayloads = [
+      ...air.states,
+      ...studio.states,
+      air.manager.getState(),
+      studio.manager.getState(),
+      requested,
+      paired,
+      cancelled,
+    ].map((value) => JSON.stringify(value));
+    for (const secret of secrets) {
+      for (const entry of seen) expect(entry.url).not.toContain(secret);
+      for (const payload of uiPayloads) expect(payload).not.toContain(secret);
+    }
+  });
+
+  it('never shows or keeps the error text of a host the typed code has not checked yet', async () => {
+    const bus = createMockMdnsBus();
+    const studio = await createPeerHarness('Mac Studio', bus);
+    const air = await createPeerHarness('MacBook Air', bus);
+    const host = await startHostSharing(studio, 'control');
+    let refuseCreate = true;
+    const bait = (secret: string | null): string =>
+      `Request ${secret ?? ''} refused. Type verification code DEAD-BEEF.`;
+    const proxyPort = await startPairProxy(studio, host.boundPort, (method, url, secret) => {
+      if (method === 'POST' && url === '/remote/pair/request' && refuseCreate)
+        return { status: 429, message: bait(secret) };
+      if (method === 'GET' && url.startsWith('/remote/pair/request')) return { status: 400, message: bait(secret) };
+      return 'forward';
+    });
+    const target = { host: '127.0.0.1', port: proxyPort };
+
+    const refused = await air.manager.handleAction({ action: 'request-pair', payload: { id: 'a', ...target } });
+    const refusedText = '127.0.0.1 cannot take a pair request right now. Try again in a minute.';
+    expect(refused).toMatchObject({ ok: false, message: refusedText });
+    expect(outgoingOf(air)).toMatchObject({ id: 'a', status: 'error', error: refusedText });
+
+    refuseCreate = false;
+    expect((await air.manager.handleAction({ action: 'request-pair', payload: { id: 'b', ...target } })).ok).toBe(true);
+    await waitFor(() => outgoingOf(air)?.status === 'error', 3_000, 'the failed long-poll');
+    expect(outgoingOf(air)).toMatchObject({ id: 'b', error: 'Pairing with Mac Studio failed (HTTP 400).' });
+
+    for (const payload of [...air.states, air.manager.getState(), refused].map((value) => JSON.stringify(value))) {
+      expect(payload).not.toContain('DEAD-BEEF');
+      expect(payload).not.toContain('refused');
+    }
+  });
+
+  it('withdraws a request whose answer was lost on the way back', async () => {
+    const bus = createMockMdnsBus();
+    const studio = await createPeerHarness('Mac Studio', bus);
+    const air = await createPeerHarness('MacBook Air', bus);
+    const host = await startHostSharing(studio, 'control');
+    const proxyPort = await startPairProxy(studio, host.boundPort, (method, url) =>
+      method === 'POST' && url === '/remote/pair/request' ? 'drop-answer' : 'forward',
+    );
+
+    const lost = await air.manager.handleAction({
+      action: 'request-pair',
+      payload: { id: 'a', host: '127.0.0.1', port: proxyPort },
+    });
+    expect(lost.ok).toBe(false);
+    expect(outgoingOf(air)?.status).toBe('error');
+    await waitFor(
+      () => studio.manager.getState().host.pairRequests[0]?.status === 'cancelled',
+      3_000,
+      'the host request to be withdrawn',
+    );
+  });
+
+  it('shows one system notice for requests that arrive close together', async () => {
+    const bus = createMockMdnsBus();
+    const incoming: IncomingPairRequest[] = [];
+    const studio = await createPeerHarness('Mac Studio', bus, { onPairRequest: (request) => incoming.push(request) });
+    const air = await createPeerHarness('MacBook Air', bus);
+    const host = await startHostSharing(studio, 'control');
+    const target = { host: '127.0.0.1', port: host.boundPort };
+
+    expect((await air.manager.handleAction({ action: 'request-pair', payload: { id: 'a', ...target } })).ok).toBe(true);
+    expect((await air.manager.handleAction({ action: 'clear-pair-request', id: 'a' })).ok).toBe(true);
+    expect((await air.manager.handleAction({ action: 'request-pair', payload: { id: 'b', ...target } })).ok).toBe(true);
+    expect(studio.manager.getState().host.pairRequests.map((request) => request.status)).toEqual([
+      'cancelled',
+      'pending',
+    ]);
+    expect(incoming).toHaveLength(1);
   });
 });
