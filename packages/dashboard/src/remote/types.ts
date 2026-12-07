@@ -80,6 +80,8 @@ export interface PairedClientDevice {
   scope: RemoteScope;
   createdAt: number;
   lastSeenAt: number | null;
+  /** The host id the device says it has, to match it with a Nearby Mac. Never proof of who it is. */
+  peerHostId: string | null;
   connected: boolean;
 }
 
@@ -356,6 +358,7 @@ function isPairedClientDevice(value: unknown): value is PairedClientDevice {
     isRemoteScope(value.scope) &&
     isFiniteNumber(value.createdAt) &&
     isFiniteNumberOrNull(value.lastSeenAt) &&
+    isStringOrNull(value.peerHostId) &&
     typeof value.connected === 'boolean'
   );
 }

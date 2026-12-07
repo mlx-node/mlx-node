@@ -23,10 +23,14 @@ import { bindEventTargetPort } from '../../dashboard/src/rpc/port.js';
 import {
   cancelRemotePairRequest,
   createRemoteGateway,
+  DEVICE_HOST_ID_HEADER,
+  DEVICE_NAME_HEADER,
+  deviceAuthHeaders,
   fetchRemoteHostInfo,
   openVerifiedPqTlsSocket,
   PAIR_REQUEST_SECRET_HEADER,
   pairWithRemoteHost,
+  pingRemoteHost,
   pollRemotePairRequest,
   RemoteGatewayHttpError,
   requestOverPqTls,
@@ -2863,5 +2867,193 @@ describe('request to pair', () => {
       pairedDeviceId: result.ok ? result.device.id : 'none',
     });
     expect(store.listDevices().map((device) => device.name)).toEqual(['MacBook Air']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Device labels: a paired client's current Name and its own host id
+// ---------------------------------------------------------------------------
+
+const CLIENT_HOST_ID = 'a'.repeat(32);
+const OTHER_HOST_ID = '0123456789abcdef0123456789abcdef';
+
+describe('device labels', () => {
+  it('takes a new Name and host id from an authenticated ping, and ignores bad or unauthenticated ones', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+    const session = host.store.startPairing(pairingStartOptions(host, 'control'));
+    const paired = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: session.pin,
+      deviceName: 'JYTVH93H6Y',
+      deviceHostId: CLIENT_HOST_ID,
+      scope: 'inference',
+      expectedShortCode: host.identity.shortCode,
+    });
+    const before = host.store.listDevices()[0]!;
+    expect(before).toMatchObject({ name: 'JYTVH93H6Y', peerHostId: CLIENT_HOST_ID, scope: 'inference' });
+
+    const ping = (headers: Record<string, string>) =>
+      requestOverPqTls({
+        host: '127.0.0.1',
+        port: host.port,
+        method: 'GET',
+        path: '/remote/ping',
+        headers,
+        expectedFingerprint256: host.identity.certFingerprint256,
+      });
+    const labelsOf = () => {
+      const device = host.store.listDevices()[0]!;
+      return { id: device.id, name: device.name, peerHostId: device.peerHostId, scope: device.scope };
+    };
+
+    await pingRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      certFingerprint256: host.identity.certFingerprint256,
+      deviceToken: paired.deviceToken,
+      labels: { name: 'Ylong 的 MacBook', hostId: OTHER_HOST_ID },
+    });
+    expect(labelsOf()).toEqual({
+      id: before.id,
+      name: 'Ylong 的 MacBook',
+      peerHostId: OTHER_HOST_ID,
+      scope: 'inference',
+    });
+
+    const auth = deviceAuthHeaders(paired.deviceToken, null);
+    const badLabels: Array<Record<string, string>> = [
+      { [DEVICE_NAME_HEADER]: '%E0%A4%A' },
+      { [DEVICE_NAME_HEADER]: encodeURIComponent('x'.repeat(129)) },
+      { [DEVICE_NAME_HEADER]: encodeURIComponent('   ') },
+      { [DEVICE_NAME_HEADER]: encodeURIComponent('Line\nbreak') },
+      { [DEVICE_HOST_ID_HEADER]: 'not-a-host-id' },
+      { [DEVICE_HOST_ID_HEADER]: `${OTHER_HOST_ID}0` },
+    ];
+    for (const bad of badLabels) {
+      expect((await ping({ ...auth, ...bad })).statusCode).toBe(200);
+      expect(labelsOf()).toEqual({
+        id: before.id,
+        name: 'Ylong 的 MacBook',
+        peerHostId: OTHER_HOST_ID,
+        scope: 'inference',
+      });
+    }
+
+    const stranger = await ping(deviceAuthHeaders('not-a-device-token', { name: 'Intruder', hostId: CLIENT_HOST_ID }));
+    expect(stranger.statusCode).toBe(401);
+    expect(labelsOf().name).toBe('Ylong 的 MacBook');
+
+    // Labels never widen access: the device stays inference-only, so Remote Control is still refused.
+    const renamed = deviceAuthHeaders(paired.deviceToken, { name: 'Ylong', hostId: CLIENT_HOST_ID });
+    await expect(
+      connectWebSocket({
+        host: '127.0.0.1',
+        port: host.port,
+        path: '/remote/rpc',
+        tls: createPqTlsClientOptions({
+          host: '127.0.0.1',
+          port: host.port,
+          expectedFingerprint256: host.identity.certFingerprint256,
+        }),
+        headers: renamed,
+        verifyTlsSocket(sock) {
+          const check = verifyPqSocket(sock, host.identity.certFingerprint256);
+          if (!check.ok) throw new Error(check.reason);
+        },
+        wsOptions: NO_KEEPALIVE,
+      }),
+    ).rejects.toThrow('403');
+    expect(labelsOf()).toEqual({ id: before.id, name: 'Ylong', peerHostId: CLIENT_HOST_ID, scope: 'inference' });
+    const pong = await ping(renamed);
+    expect(JSON.parse(pong.body.toString('utf8'))).toMatchObject({ scope: 'inference' });
+
+    await host.store.flush();
+    const reopened = await openRemoteStore({ dir: join(host.dir, 'store') });
+    expect(reopened.listDevices()[0]).toMatchObject({ name: 'Ylong', peerHostId: CLIENT_HOST_ID, scope: 'inference' });
+  });
+
+  it('reads the labels on proxied engine calls and never forwards them to the engine', async () => {
+    const seen: http.IncomingHttpHeaders[] = [];
+    const sidecar = await startHttpServer((req, res) => {
+      seen.push({ ...req.headers });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ object: 'list', data: [] }));
+    });
+    const host = await createHostFixture({ initialMode: 'inference' });
+    host.setInferenceTarget({ url: sidecar.url, authToken: 'sidecar-token' });
+    const session = host.store.startPairing(pairingStartOptions(host, 'inference'));
+    const paired = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: session.pin,
+      deviceName: 'MacBook Air',
+      expectedShortCode: host.identity.shortCode,
+    });
+    expect(host.store.listDevices()[0]).toMatchObject({ name: 'MacBook Air', peerHostId: null });
+
+    const res = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/v1/models',
+      headers: deviceAuthHeaders(paired.deviceToken, { name: 'Ylong', hostId: CLIENT_HOST_ID }),
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]![DEVICE_NAME_HEADER]).toBeUndefined();
+    expect(seen[0]![DEVICE_HOST_ID_HEADER]).toBeUndefined();
+    expect(seen[0]!['x-api-key']).toBe('sidecar-token');
+    expect(host.store.listDevices()[0]).toMatchObject({ name: 'Ylong', peerHostId: CLIENT_HOST_ID });
+  });
+
+  it('keeps the host id from the pair body, else from the approved request, and ignores a malformed one', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+
+    const requestSecret = newRequestSecret();
+    await requestRemotePairing({
+      host: '127.0.0.1',
+      port: host.port,
+      deviceName: 'MacBook Air',
+      deviceHostId: CLIENT_HOST_ID,
+      requestSecret,
+    });
+    const requestId = host.store.listPairRequests()[0]!.id;
+    const approved = host.store.approvePairRequest(requestId, pairingStartOptions(host, 'control'));
+    const pin = approved.ok ? approved.session.pin : '';
+    const viaRequest = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin,
+      deviceName: 'MacBook Air',
+      expectedShortCode: host.identity.shortCode,
+      requestSecret,
+    });
+
+    const session = host.store.startPairing(pairingStartOptions(host, 'control'));
+    const viaBody = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: session.pin,
+      deviceName: 'MacBook Pro',
+      deviceHostId: OTHER_HOST_ID.toUpperCase(),
+      expectedShortCode: host.identity.shortCode,
+    });
+
+    const session2 = host.store.startPairing(pairingStartOptions(host, 'control'));
+    const malformed = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: session2.pin,
+      deviceName: 'iMac',
+      deviceHostId: 'not-a-host-id',
+      expectedShortCode: host.identity.shortCode,
+    });
+
+    const byId = new Map(host.store.listDevices().map((device) => [device.id, device.peerHostId]));
+    expect(byId.get(viaRequest.deviceId)).toBe(CLIENT_HOST_ID);
+    expect(byId.get(viaBody.deviceId)).toBe(OTHER_HOST_ID);
+    expect(byId.get(malformed.deviceId)).toBeNull();
   });
 });

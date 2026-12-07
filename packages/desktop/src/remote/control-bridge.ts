@@ -35,6 +35,7 @@ import type {
   RpcRequest,
 } from '@mlx-node/dashboard';
 
+import { deviceAuthHeaders, type DeviceLabels } from './gateway.js';
 import { createPqTlsClientOptions, verifyPqSocket } from './pq-tls.js';
 import { connectWebSocket, createWsRpcPort, type RemoteWebSocket, type WsOptions } from './ws.js';
 
@@ -61,6 +62,8 @@ export interface RemoteControlBridgeOptions {
   wsOptions?: WsOptions;
   onStatus?: (status: RemoteControlBridgeStatusUpdate) => void;
   onReconnected?: () => void;
+  /** Read for every connect and reconnect. */
+  getDeviceLabels?: () => DeviceLabels;
 }
 
 export interface RemoteControlBridge {
@@ -693,9 +696,7 @@ export function createRemoteControlBridge(opts: RemoteControlBridgeOptions): Rem
           port,
           expectedFingerprint256: opts.certFingerprint256,
         }),
-        headers: {
-          Authorization: `Bearer ${opts.deviceToken}`,
-        },
+        headers: deviceAuthHeaders(opts.deviceToken, opts.getDeviceLabels?.() ?? null),
         timeoutMs: opts.connectTimeoutMs,
         verifyTlsSocket: (socket) => {
           const check = verifyPqSocket(socket, opts.certFingerprint256);

@@ -402,6 +402,14 @@ export function classifyPairError(message: string): PairErrorKind {
 }
 
 /** Format a host/IP and port, bracketing IPv6 literals. */
+export function pairedPeerHostIds(host: RemoteHostState): ReadonlySet<string> {
+  const ids = new Set<string>();
+  for (const device of host.devices) {
+    if (device.peerHostId !== null) ids.add(device.peerHostId);
+  }
+  return ids;
+}
+
 export function formatHostPort(host: string, port: number): string {
   const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
   return bare.includes(':') ? `[${bare}]:${port}` : `${bare}:${port}`;

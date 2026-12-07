@@ -45,7 +45,7 @@ import {
   verifyPqSocket,
   type HostIdentity,
 } from './pq-tls.js';
-import type { PairRequestClientView, RemoteStore } from './store.js';
+import type { AuthenticatedDevice, PairRequestClientView, RemoteStore } from './store.js';
 import { acceptWebSocketUpgrade, createWsRpcPort, rejectHttpUpgrade, type WsOptions } from './ws.js';
 
 const MAX_PAIR_BODY_BYTES = 16 * 1024;
@@ -59,6 +59,10 @@ const INTEGER_QUERY_RE = /^-?\d+$/;
 
 /** The request secret travels only in this header, never in a URL, so it never lands in a log. */
 export const PAIR_REQUEST_SECRET_HEADER = 'x-portato-pair-request';
+/** The client's current Name, UTF-8 percent-encoded, on every authenticated call. */
+export const DEVICE_NAME_HEADER = 'x-portato-device-name';
+/** The client's own host id on every authenticated call. A label only: never used to decide access. */
+export const DEVICE_HOST_ID_HEADER = 'x-portato-device-host-id';
 /** Answers before common idle cutoffs on the way; the client simply polls again. */
 export const MAX_PAIR_REQUEST_WAIT_S = 25;
 /** The client polls one at a time; two allow a retry overlap. Bounds sockets an unauthenticated caller holds. */
@@ -95,6 +99,12 @@ const HOP_BY_HOP_HEADERS = new Set([
 export interface InferenceTarget {
   url: string;
   authToken: string;
+}
+
+/** What this Mac tells a Portato host about itself, read when each request is sent. */
+export interface DeviceLabels {
+  name: string;
+  hostId: string | null;
 }
 
 export interface RemoteHostInfoResponse {
@@ -209,6 +219,7 @@ export interface PairWithRemoteHostOptions {
   port: number;
   pin: string;
   deviceName: string;
+  deviceHostId?: string;
   scope?: RemoteScope;
   expectedShortCode?: string;
   expectedHostId?: string;
@@ -222,6 +233,7 @@ export interface RequestRemotePairingOptions {
   host: string;
   port: number;
   deviceName: string;
+  deviceHostId?: string;
   requestSecret: string;
   expectedHostId?: string;
   timeoutMs?: number;
@@ -250,6 +262,15 @@ export interface RemotePairRequestTarget {
 export interface RemotePairRequestStatusResponse {
   status: PairRequestStatus;
   pinExpiresAt: number | null;
+}
+
+export interface PingRemoteHostOptions {
+  host: string;
+  port: number;
+  certFingerprint256: string;
+  deviceToken: string;
+  labels: DeviceLabels;
+  timeoutMs?: number;
 }
 
 export class RemoteGatewayHttpError extends Error {
@@ -338,6 +359,26 @@ function extractDeviceToken(headers: IncomingHttpHeaders): string | null {
   return null;
 }
 
+/** The bearer credential of a paired device plus the labels the host keeps up to date from it. */
+export function deviceAuthHeaders(deviceToken: string, labels: DeviceLabels | null): Record<string, string> {
+  const headers: Record<string, string> = { authorization: `Bearer ${deviceToken}` };
+  if (labels !== null) {
+    headers[DEVICE_NAME_HEADER] = encodeURIComponent(labels.name);
+    if (labels.hostId !== null) headers[DEVICE_HOST_ID_HEADER] = labels.hostId;
+  }
+  return headers;
+}
+
+function percentDecodedHeader(value: string | string[] | undefined): string | null {
+  const raw = singleHeaderValue(value);
+  if (raw === null) return null;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 function parseConnectionHeaderTokens(headerValue: string | string[] | undefined): Set<string> {
   const tokens = new Set<string>();
   const combined = Array.isArray(headerValue) ? headerValue.join(',') : headerValue;
@@ -363,6 +404,8 @@ function buildProxyRequestHeaders(
       lower === 'host' ||
       lower === 'authorization' ||
       lower === 'x-api-key' ||
+      lower === DEVICE_NAME_HEADER ||
+      lower === DEVICE_HOST_ID_HEADER ||
       HOP_BY_HOP_HEADERS.has(lower) ||
       connectionListed.has(lower)
     ) {
@@ -572,6 +615,17 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
     return [];
   };
 
+  const authenticateRequest = (headers: IncomingHttpHeaders): { token: string; device: AuthenticatedDevice } | null => {
+    const token = extractDeviceToken(headers);
+    const device = token === null ? null : store.authenticateDevice(token);
+    if (token === null || device === null) return null;
+    store.updateDeviceLabels(device.id, {
+      name: percentDecodedHeader(headers[DEVICE_NAME_HEADER]),
+      peerHostId: singleHeaderValue(headers[DEVICE_HOST_ID_HEADER]),
+    });
+    return { token, device };
+  };
+
   const handleInfoRequest = (req: IncomingMessage, res: ServerResponse): void => {
     if ((req.method ?? 'GET').toUpperCase() !== 'GET') {
       sendJson(res, 405, { error: { type: 'method_not_allowed', message: 'Method not allowed.' } });
@@ -626,7 +680,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       return;
     }
 
-    const { pinProof, deviceName, scope, requestSecret } = bodyResult.data;
+    const { pinProof, deviceName, deviceHostId, scope, requestSecret } = bodyResult.data;
     if (typeof pinProof !== 'string' || pinProof.trim().length === 0 || typeof deviceName !== 'string') {
       sendJson(res, 400, {
         error: { type: 'invalid_request', message: 'Fields "pinProof" and "deviceName" are required.' },
@@ -654,6 +708,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       hostId: identity.hostId,
       certFingerprint256: identity.certFingerprint256,
       deviceName,
+      deviceHostId,
       requestedScope: scope,
       maxAllowedScope,
       ...(requestSecret !== undefined ? { requestSecret } : {}),
@@ -709,7 +764,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       sendJson(res, 400, { error: { type: 'invalid_request', message: 'Request body must be a JSON object.' } });
       return;
     }
-    const { requestSecret, deviceName } = bodyResult.data;
+    const { requestSecret, deviceName, deviceHostId } = bodyResult.data;
     if (typeof requestSecret !== 'string' || typeof deviceName !== 'string') {
       sendJson(res, 400, {
         error: { type: 'invalid_request', message: 'Fields "requestSecret" and "deviceName" are required.' },
@@ -724,6 +779,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
     const created = store.createPairRequest({
       requestSecret,
       deviceName,
+      deviceHostId,
       address: formatPeerAddress(req.socket.remoteAddress),
     });
     if (!created.ok) {
@@ -850,9 +906,8 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       sendJson(res, 405, { error: { type: 'method_not_allowed', message: 'Method not allowed.' } });
       return;
     }
-    const token = extractDeviceToken(req.headers);
-    const device = token !== null ? store.authenticateDevice(token) : null;
-    if (device === null) {
+    const authed = authenticateRequest(req.headers);
+    if (authed === null) {
       sendJson(res, 401, { error: { type: 'unauthorized', message: 'Valid paired device token is required.' } });
       return;
     }
@@ -861,7 +916,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       ok: true,
       hostId: identity.hostId,
       name: getHostName(),
-      scope: device.scope,
+      scope: authed.device.scope,
       pqGroup: PQ_TLS_GROUP,
       engineRunning: getInferenceTarget() !== null,
     };
@@ -877,9 +932,8 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       sendJson(res, 403, { error: { type: 'sharing_disabled', message: 'Remote access is disabled on this host.' } });
       return;
     }
-    const token = extractDeviceToken(req.headers);
-    const device = token !== null ? store.authenticateDevice(token) : null;
-    if (device === null) {
+    const authed = authenticateRequest(req.headers);
+    if (authed === null) {
       sendJson(res, 401, { error: { type: 'unauthorized', message: 'Valid paired device token is required.' } });
       return;
     }
@@ -911,7 +965,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       sendJson(res, 403, { error: { type: 'sharing_disabled', message: 'Remote access is disabled on this host.' } });
       return;
     }
-    if (store.authenticateDevice(token!) === null) {
+    if (store.authenticateDevice(authed.token) === null) {
       sendJson(res, 401, { error: { type: 'unauthorized', message: 'Valid paired device token is required.' } });
       return;
     }
@@ -944,9 +998,8 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       sendJson(res, 403, { error: { type: 'sharing_disabled', message: 'Remote access is disabled on this host.' } });
       return;
     }
-    const token = extractDeviceToken(req.headers);
-    const device = token !== null ? store.authenticateDevice(token) : null;
-    if (device === null) {
+    const authed = authenticateRequest(req.headers);
+    if (authed === null) {
       sendJson(res, 401, { error: { type: 'unauthorized', message: 'Valid paired device token is required.' } });
       return;
     }
@@ -1000,7 +1053,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       sendJson(res, 403, { error: { type: 'sharing_disabled', message: 'Remote access is disabled on this host.' } });
       return;
     }
-    if (store.authenticateDevice(token!) === null) {
+    if (store.authenticateDevice(authed.token) === null) {
       sendJson(res, 401, { error: { type: 'unauthorized', message: 'Valid paired device token is required.' } });
       return;
     }
@@ -1028,8 +1081,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       return;
     }
 
-    const token = extractDeviceToken(req.headers);
-    const device = token !== null ? store.authenticateDevice(token) : null;
+    const device = authenticateRequest(req.headers)?.device ?? null;
     if (device === null) {
       sendJson(res, 401, { error: { type: 'unauthorized', message: 'Valid paired device token is required.' } });
       return;
@@ -1304,16 +1356,12 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       return;
     }
 
-    const token = extractDeviceToken(req.headers);
-    if (token === null) {
+    const authed = authenticateRequest(req.headers);
+    if (authed === null) {
       rejectHttpUpgrade(socket, 401, 'Unauthorized');
       return;
     }
-    const device = store.authenticateDevice(token);
-    if (device === null) {
-      rejectHttpUpgrade(socket, 401, 'Unauthorized');
-      return;
-    }
+    const { token, device } = authed;
 
     if (getMode() !== 'control' || device.scope !== 'control') {
       rejectHttpUpgrade(socket, 403, 'Remote control not permitted');
@@ -2060,6 +2108,7 @@ export async function pairWithRemoteHost(opts: PairWithRemoteHostOptions): Promi
   const requestBody = JSON.stringify({
     pinProof,
     deviceName: opts.deviceName,
+    ...(opts.deviceHostId !== undefined ? { deviceHostId: opts.deviceHostId } : {}),
     ...(opts.scope !== undefined ? { scope: opts.scope } : {}),
     ...(opts.requestSecret !== undefined ? { requestSecret: opts.requestSecret } : {}),
   });
@@ -2169,7 +2218,11 @@ export async function requestRemotePairing(opts: RequestRemotePairingOptions): P
     method: 'POST',
     path: '/remote/pair/request',
     headers: { 'content-type': 'application/json; charset=utf-8' },
-    body: JSON.stringify({ requestSecret: opts.requestSecret, deviceName: opts.deviceName }),
+    body: JSON.stringify({
+      requestSecret: opts.requestSecret,
+      deviceName: opts.deviceName,
+      ...(opts.deviceHostId !== undefined ? { deviceHostId: opts.deviceHostId } : {}),
+    }),
     expectedFingerprint256: info.certFingerprint256,
     timeoutMs: remainingMs,
     maxResponseBytes: MAX_CLIENT_INFO_BYTES,
@@ -2265,5 +2318,25 @@ export async function cancelRemotePairRequest(opts: RemotePairRequestTarget): Pr
       `Remote pair request cancel failed with HTTP ${String(response.statusCode)}`,
     );
     throw new RemoteGatewayHttpError(response.statusCode, message);
+  }
+}
+
+/** One authenticated `GET /remote/ping`, so the host reads this Mac's current labels without waiting. */
+export async function pingRemoteHost(opts: PingRemoteHostOptions): Promise<void> {
+  const response = await requestOverPqTls({
+    host: opts.host,
+    port: opts.port,
+    method: 'GET',
+    path: '/remote/ping',
+    headers: deviceAuthHeaders(opts.deviceToken, opts.labels),
+    expectedFingerprint256: opts.certFingerprint256,
+    timeoutMs: opts.timeoutMs,
+    maxResponseBytes: MAX_CLIENT_INFO_BYTES,
+  });
+  if (response.statusCode !== 200) {
+    throw new RemoteGatewayHttpError(
+      response.statusCode,
+      `Remote ping failed with HTTP ${String(response.statusCode)}`,
+    );
   }
 }

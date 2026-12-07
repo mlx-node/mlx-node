@@ -181,6 +181,7 @@ describe('Settings -> Remote tab', () => {
             scope: 'control',
             createdAt: Date.now() - 60_000,
             lastSeenAt: Date.now() - 5_000,
+            peerHostId: null,
             connected: true,
           },
         ],

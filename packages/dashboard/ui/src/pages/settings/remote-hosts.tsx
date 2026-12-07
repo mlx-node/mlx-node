@@ -17,6 +17,7 @@ import {
   type DiscoveredPeer,
   forgetRemoteHost,
   formatHostPort,
+  pairedPeerHostIds,
   type RemoteState,
   type SavedRemoteHost,
   triggerRemoteDiscover,
@@ -199,6 +200,7 @@ export function RemoteHostsSection({
   const savedIds = new Set(remote.savedHosts.map((item) => item.hostId));
   const discoveredIds = new Set(remote.discovered.map((peer) => peer.hostId));
   const nearbyPeers = remote.discovered.filter((peer) => !savedIds.has(peer.hostId));
+  const clientIds = pairedPeerHostIds(remote.host);
   const looking = remote.discovering && scanOpen;
 
   const handleDiscover = async (): Promise<void> => {
@@ -373,7 +375,9 @@ export function RemoteHostsSection({
                     <Radio size={18} strokeWidth={1.75} className={styles.peerIcon} aria-hidden="true" />
                     <div className={styles.peerInfo}>
                       <span className={styles.peerName}>{peer.name}</span>
-                      <span className={styles.peerSub}>{peerLine(peer)}</span>
+                      <span className={styles.peerSub}>
+                        {clientIds.has(peer.hostId) ? `${peerLine(peer)} · Uses this Mac` : peerLine(peer)}
+                      </span>
                     </div>
                   </div>
                   <div className={shared.rowActions}>

@@ -12,6 +12,7 @@ import {
   type ActiveConnectionMode,
   connectRemoteHost,
   formatHostPort,
+  pairedPeerHostIds,
   PQ_TLS_GROUP,
   type RemoteConnectionStatus,
   type RemoteState,
@@ -116,6 +117,7 @@ function HostSwitcherView({ remote, pathname, search, navigate, onRefresh }: Hos
   const savedIds = new Set(remote.savedHosts.map((item) => item.hostId));
   const discoveredIds = new Set(remote.discovered.map((peer) => peer.hostId));
   const unpairedPeers = remote.discovered.filter((peer) => !savedIds.has(peer.hostId));
+  const clientIds = pairedPeerHostIds(remote.host);
   const showPqBadge = remote.active.mode !== 'local' && remote.active.pqGroup !== null;
 
   const switchTarget = async (mode: ActiveConnectionMode, hostId?: string): Promise<void> => {
@@ -261,8 +263,9 @@ function HostSwitcherView({ remote, pathname, search, navigate, onRefresh }: Hos
                 {unpairedPeers.map((peer) => {
                   const addr =
                     peer.addresses[0] !== undefined ? formatHostPort(peer.addresses[0], peer.port) : `:${peer.port}`;
-                  const line =
+                  const base =
                     peer.hardware !== undefined && peer.hardware.length > 0 ? `${peer.hardware} · ${addr}` : addr;
+                  const line = clientIds.has(peer.hostId) ? `${base} · Uses this Mac` : base;
                   return (
                     <li key={peer.hostId} className={styles.hostRow}>
                       <Radio size={15} strokeWidth={1.75} className={styles.rowIcon} aria-hidden="true" />

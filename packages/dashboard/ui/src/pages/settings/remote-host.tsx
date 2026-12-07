@@ -58,13 +58,14 @@ const FRESH_DEVICE_MS = 2000;
 
 const NO_IDS: ReadonlySet<string> = new Set();
 
-function deviceLine(device: PairedClientDevice): string {
+function deviceLine(device: PairedClientDevice, nearby: boolean): string {
   const seen = device.connected
     ? 'Online'
     : device.lastSeenAt !== null
       ? `Last seen ${formatRelativeTime(device.lastSeenAt)}`
       : 'Not connected yet';
-  return `${seen} · ${scopeLabel(device.scope)}`;
+  const line = `${seen} · ${scopeLabel(device.scope)}`;
+  return nearby ? `${line} · Nearby` : line;
 }
 
 /** A PIN this Mac made on its own, for the pairing code path (another network, Tailscale). */
@@ -164,6 +165,7 @@ export function RemoteHostSection({ remote, refresh }: RemoteHostSectionProps): 
   const [pairingScope, setPairingScope] = useState<RemoteScope>('control');
   const [pairingBusy, setPairingBusy] = useState(false);
   const freshIds = useFreshDeviceIds(host.devices);
+  const nearbyIds = new Set(remote.discovered.map((peer) => peer.hostId));
 
   useEffect(() => {
     if (!nameDirty) setNameDraft(host.hostName);
@@ -403,7 +405,10 @@ export function RemoteHostSection({ remote, refresh }: RemoteHostSectionProps): 
                         <Laptop size={18} strokeWidth={1.75} />
                       </span>
                     }
-                    line={{ text: deviceLine(device), tone: 'quiet' }}
+                    line={{
+                      text: deviceLine(device, device.peerHostId !== null && nearbyIds.has(device.peerHostId)),
+                      tone: 'quiet',
+                    }}
                     actionKey={`${device.id}:${device.connected ? 'on' : 'off'}`}
                     detailsId={`paired-device-${device.id}`}
                     open={false}

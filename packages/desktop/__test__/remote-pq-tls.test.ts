@@ -574,6 +574,7 @@ describe('remote dashboard types and guards', () => {
             scope: 'control',
             createdAt: Date.now(),
             lastSeenAt: null,
+            peerHostId: null,
             connected: true,
           },
         ],

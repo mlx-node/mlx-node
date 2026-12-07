@@ -45,6 +45,7 @@ export const MAX_PAIR_REQUESTS_PER_ADDRESS = 3;
 export const MAX_PAIR_REQUESTS_TOTAL = 10;
 /** 128 bits of client randomness as lowercase hex. */
 export const PAIR_REQUEST_SECRET_HEX_CHARS = 32;
+const HOST_ID_HEX_CHARS = 32;
 /** Bounds memory when a peer creates and cancels requests in a loop; the oldest answered ones go first. */
 const MAX_RETAINED_PAIR_REQUESTS = 32;
 
@@ -138,6 +139,14 @@ export interface StoredDeviceRecord {
   tokenHash: string;
   createdAt: number;
   lastSeenAt: number | null;
+  /** What the client says its own host id is. A label for the UI only: never use it to decide access. */
+  peerHostId: string | null;
+}
+
+/** What a paired client says about itself on an authenticated call; null when it did not say. */
+export interface DeviceLabelsUpdate {
+  name: string | null;
+  peerHostId: string | null;
 }
 
 export interface AuthenticatedDevice {
@@ -175,6 +184,7 @@ export interface ConsumePairingPinOptions {
   hostId: string;
   certFingerprint256: string;
   deviceName: string;
+  deviceHostId?: unknown;
   requestedScope?: RemoteScope;
   maxAllowedScope: RemoteScope;
   /** Required when the active session was made by approving a pair request. */
@@ -184,6 +194,7 @@ export interface ConsumePairingPinOptions {
 export interface CreatePairRequestOptions {
   requestSecret: unknown;
   deviceName: unknown;
+  deviceHostId?: unknown;
   address: string;
 }
 
@@ -250,6 +261,7 @@ interface PairRequestRecord {
   id: string;
   secretDigest: Buffer;
   deviceName: string;
+  peerHostId: string | null;
   address: string;
   createdAt: number;
   expiresAt: number;
@@ -271,13 +283,21 @@ function isHexChar(code: number): boolean {
   return (code >= 0x30 && code <= 0x39) || (code >= 0x61 && code <= 0x66) || (code >= 0x41 && code <= 0x46);
 }
 
-/** The request secret as lowercase hex, or null unless it is exactly 32 hex characters. */
-export function parsePairRequestSecret(value: unknown): string | null {
-  if (typeof value !== 'string' || value.length !== PAIR_REQUEST_SECRET_HEX_CHARS) return null;
+function parseHex(value: unknown, chars: number): string | null {
+  if (typeof value !== 'string' || value.length !== chars) return null;
   for (let i = 0; i < value.length; i += 1) {
     if (!isHexChar(value.charCodeAt(i))) return null;
   }
   return value.toLowerCase();
+}
+
+/** The request secret as lowercase hex, or null unless it is exactly 32 hex characters. */
+export function parsePairRequestSecret(value: unknown): string | null {
+  return parseHex(value, PAIR_REQUEST_SECRET_HEX_CHARS);
+}
+
+export function parsePeerHostId(value: unknown): string | null {
+  return parseHex(value, HOST_ID_HEX_CHARS);
 }
 
 function digestPairRequestSecret(secret: string): Buffer {
@@ -290,6 +310,12 @@ function hasControlChar(value: string): boolean {
     if (code < 0x20 || code === 0x7f) return true;
   }
   return false;
+}
+
+function normalizeDeviceName(value: unknown): string | null {
+  const name = typeof value === 'string' ? value.trim() : '';
+  if (name.length === 0 || name.length > MAX_DEVICE_NAME_LENGTH || hasControlChar(name)) return null;
+  return name;
 }
 
 // ---------------------------------------------------------------------------
@@ -450,6 +476,7 @@ function parseDeviceRecord(raw: unknown): StoredDeviceRecord | null {
     tokenHash: raw.tokenHash.toLowerCase(),
     createdAt: raw.createdAt,
     lastSeenAt: raw.lastSeenAt,
+    peerHostId: parsePeerHostId(raw.peerHostId),
   };
 }
 
@@ -916,12 +943,12 @@ export class RemoteStore {
 
     // Checked before the PIN and never counted as a PIN attempt: another device on the LAN
     // can neither use a PIN shown for someone else nor lock that PIN out.
+    const boundRecord = active.boundRequestId === null ? undefined : this._pairRequests.get(active.boundRequestId);
     if (active.boundRequestId !== null) {
-      const record = this._pairRequests.get(active.boundRequestId);
       const secret = parsePairRequestSecret(opts.requestSecret);
       const submittedDigest = digestPairRequestSecret(secret ?? '');
       const secretMatches =
-        record !== undefined && timingSafeEqual(submittedDigest, record.secretDigest) && secret !== null;
+        boundRecord !== undefined && timingSafeEqual(submittedDigest, boundRecord.secretDigest) && secret !== null;
       if (!secretMatches) {
         return { ok: false, status: 401, error: 'This PIN was issued for another device.' };
       }
@@ -975,6 +1002,7 @@ export class RemoteStore {
       tokenHash,
       createdAt,
       lastSeenAt: null,
+      peerHostId: parsePeerHostId(opts.deviceHostId) ?? boundRecord?.peerHostId ?? null,
     };
     this._config.devices.push(record);
     this._deviceHashMap.set(id, tokenDigest);
@@ -999,6 +1027,7 @@ export class RemoteStore {
         scope: record.scope,
         createdAt: record.createdAt,
         lastSeenAt: record.lastSeenAt,
+        peerHostId: record.peerHostId,
         connected: false,
       },
       deviceToken,
@@ -1078,8 +1107,8 @@ export class RemoteStore {
         error: `Field "requestSecret" must be ${String(PAIR_REQUEST_SECRET_HEX_CHARS)} hex characters.`,
       };
     }
-    const deviceName = typeof opts.deviceName === 'string' ? opts.deviceName.trim() : '';
-    if (deviceName.length === 0 || deviceName.length > MAX_DEVICE_NAME_LENGTH || hasControlChar(deviceName)) {
+    const deviceName = normalizeDeviceName(opts.deviceName);
+    if (deviceName === null) {
       return { ok: false, status: 400, error: 'Device name must be between 1 and 128 characters.' };
     }
 
@@ -1127,6 +1156,7 @@ export class RemoteStore {
         id: randomUUID(),
         secretDigest: digest,
         deviceName,
+        peerHostId: parsePeerHostId(opts.deviceHostId),
         address: opts.address,
         createdAt: now,
         expiresAt: now + this._pairRequestTtlMs,
@@ -1410,6 +1440,25 @@ export class RemoteStore {
     };
   }
 
+  /** Changes only the name and the host id label of an authenticated device; true when either changed. */
+  updateDeviceLabels(deviceId: string, labels: DeviceLabelsUpdate): boolean {
+    const device = this._config.devices.find((candidate) => candidate.id === deviceId);
+    if (device === undefined) return false;
+    const name = normalizeDeviceName(labels.name);
+    const peerHostId = parsePeerHostId(labels.peerHostId);
+    let changed = false;
+    if (name !== null && name !== device.name) {
+      device.name = name;
+      changed = true;
+    }
+    if (peerHostId !== null && peerHostId !== device.peerHostId) {
+      device.peerHostId = peerHostId;
+      changed = true;
+    }
+    if (changed) this._scheduleLastSeenPersist();
+    return changed;
+  }
+
   listDevices(connectedIds?: ReadonlySet<string>): PairedClientDevice[] {
     const devices: PairedClientDevice[] = this._config.devices.map((device) => ({
       id: device.id,
@@ -1417,6 +1466,7 @@ export class RemoteStore {
       scope: device.scope,
       createdAt: device.createdAt,
       lastSeenAt: device.lastSeenAt,
+      peerHostId: device.peerHostId,
       connected: connectedIds !== undefined ? connectedIds.has(device.id) : false,
     }));
     for (const device of this._pendingRevocations.values()) {
@@ -1426,6 +1476,7 @@ export class RemoteStore {
         scope: device.scope,
         createdAt: device.createdAt,
         lastSeenAt: device.lastSeenAt,
+        peerHostId: device.peerHostId,
         connected: false,
       });
     }

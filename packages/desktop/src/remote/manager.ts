@@ -56,9 +56,11 @@ import {
   createRemoteGateway,
   MAX_PAIR_REQUEST_WAIT_S,
   pairWithRemoteHost,
+  pingRemoteHost,
   pollRemotePairRequest,
   RemoteGatewayHttpError,
   requestRemotePairing,
+  type DeviceLabels,
   type InferenceTarget,
   type PairCompletionResult,
   type RemoteGateway,
@@ -1062,6 +1064,11 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     return HOST_MODE_RANK[liveModeCeiling] < HOST_MODE_RANK[persisted] ? liveModeCeiling : persisted;
   };
 
+  const getDeviceLabels = (): DeviceLabels => ({
+    name: store?.getHostConfig().hostName ?? localDeviceName,
+    hostId: identity?.hostId ?? null,
+  });
+
   const enqueueHostOp = <T>(fn: () => Promise<T>): Promise<T> => {
     const next = hostOpChain.then(fn, fn);
     hostOpChain = next.then(
@@ -1308,6 +1315,13 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
               emitState();
             }
             return result;
+          };
+        }
+        if (prop === 'updateDeviceLabels') {
+          return (...args: Parameters<RemoteStore['updateDeviceLabels']>): boolean => {
+            const changed = target.updateDeviceLabels(...args);
+            if (changed && !disposed) emitState();
+            return changed;
           };
         }
         const value: unknown = Reflect.get(target, prop, target);
@@ -1559,6 +1573,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         ...(opts.publishEndpoint !== undefined ? { publishEndpoint: opts.publishEndpoint } : {}),
         ...(opts.healthIntervalMs !== undefined ? { healthIntervalMs: opts.healthIntervalMs } : {}),
         ...(opts.probeTimeoutMs !== undefined ? { probeTimeoutMs: opts.probeTimeoutMs } : {}),
+        getDeviceLabels,
         onStatus: (update) => {
           if (engineProxy !== proxy || disposed) return;
           activeStatus = update.status;
@@ -1790,6 +1805,21 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   // Action Handlers
   // -------------------------------------------------------------------------
 
+  const announceNameToActiveHost = (): void => {
+    if (store === null || activeMode === 'local' || activeStatus !== 'connected' || activeHostId === null) return;
+    const saved = store.getSavedHost(activeHostId);
+    const token = store.getHostToken(activeHostId);
+    if (saved?.kind !== 'portato' || saved.certFingerprint256 === undefined || token === null) return;
+    void pingRemoteHost({
+      host: saved.host,
+      port: saved.port,
+      certFingerprint256: saved.certFingerprint256,
+      deviceToken: token,
+      labels: getDeviceLabels(),
+      timeoutMs: pairTimeoutMs,
+    }).catch(() => {});
+  };
+
   const handleUpdateHost = async (payload: UpdateHostConfigRequest): Promise<ApiResponse> => {
     if (store === null || identity === null) {
       return failResponse('E_UNAVAILABLE', 'Remote manager is not initialized.');
@@ -1851,6 +1881,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         }
         return failResponse('E_INTERNAL', errorMessage(err));
       }
+      if (store.getHostConfig().hostName !== prevConfig.hostName) announceNameToActiveHost();
 
       if (payload.mode !== undefined) {
         liveModeCeiling = null;
@@ -1923,6 +1954,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       }
       return failResponse('E_UNAVAILABLE', 'Remote manager has been disposed.');
     }
+    if (nextConfig.hostName !== prevConfig.hostName) announceNameToActiveHost();
 
     if (payload.mode !== undefined) {
       liveModeCeiling = null;
@@ -2135,11 +2167,13 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
           return failResponse('E_TIMEOUT', `Pairing timed out after ${String(totalBudgetMs)} ms.`);
         }
         try {
+          const labels = getDeviceLabels();
           pairResult = await pairWithRemoteHost({
             host: addr,
             port: parsed.port,
             pin: parsed.pin,
-            deviceName: localDeviceName,
+            deviceName: labels.name,
+            ...(labels.hostId !== null ? { deviceHostId: labels.hostId } : {}),
             scope: payload.scope ?? parsed.scope,
             expectedShortCode: parsed.shortCode,
             expectedHostId: parsed.hostId,
@@ -2224,11 +2258,13 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
 
     let pairResult: PairCompletionResult;
     try {
+      const labels = getDeviceLabels();
       pairResult = await pairWithRemoteHost({
         host,
         port,
         pin,
-        deviceName: localDeviceName,
+        deviceName: labels.name,
+        ...(labels.hostId !== null ? { deviceHostId: labels.hostId } : {}),
         ...(payload.scope !== undefined ? { scope: payload.scope } : {}),
         expectedShortCode: normalizedShortCode,
         timeoutMs: Math.min(pairTimeoutMs, totalBudgetMs),
@@ -2446,10 +2482,12 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         break;
       }
       try {
+        const labels = getDeviceLabels();
         accepted = await requestRemotePairing({
           host: addr,
           port,
-          deviceName: localDeviceName,
+          deviceName: labels.name,
+          ...(labels.hostId !== null ? { deviceHostId: labels.hostId } : {}),
           requestSecret: entry.secret,
           ...(hostId.length > 0 ? { expectedHostId: hostId } : {}),
           timeoutMs: Math.min(pairTimeoutMs, remaining),
@@ -2707,6 +2745,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       ...(opts.reconnectMaxMs !== undefined ? { reconnectMaxMs: opts.reconnectMaxMs } : {}),
       connectTimeoutMs: pairTimeoutMs,
       ...(opts.wsOptions !== undefined ? { wsOptions: opts.wsOptions } : {}),
+      getDeviceLabels,
       onStatus: (update) => {
         statusBox.latest = update;
         if (controlBridge !== bridge || disposed) return;

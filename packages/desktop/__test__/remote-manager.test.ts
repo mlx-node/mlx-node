@@ -4052,3 +4052,109 @@ describe('RemoteManager: request to pair', () => {
     expect(incoming).toHaveLength(1);
   });
 });
+
+describe('RemoteManager: the Name other Macs see', () => {
+  it('pairs with the current Name and host id after a rename, and a rename reaches a connected host at once', async () => {
+    const bus = createMockMdnsBus();
+    const incoming: IncomingPairRequest[] = [];
+    const studio = await createPeerHarness('Mac Studio', bus, { onPairRequest: (request) => incoming.push(request) });
+    const air = await createPeerHarness('JYTVH93H6Y', bus);
+    const pro = await createPeerHarness('MacBook Pro', bus);
+    const host = await startHostSharing(studio, 'control');
+    const airHostId = air.manager.getState().host.hostId;
+    const proHostId = pro.manager.getState().host.hostId;
+    const deviceNamed = (name: string) => studio.manager.getState().host.devices.find((device) => device.name === name);
+
+    expect((await air.manager.handleAction({ action: 'update-host', payload: { hostName: 'Ylong' } })).ok).toBe(true);
+    expect(
+      (
+        await air.manager.handleAction({
+          action: 'request-pair',
+          payload: { id: 'a', host: '127.0.0.1', port: host.boundPort },
+        })
+      ).ok,
+    ).toBe(true);
+    expect(incoming[0]?.deviceName).toBe('Ylong');
+    const approved = await studio.manager.handleAction({
+      action: 'approve-pair-request',
+      id: incoming[0]!.id,
+      scope: 'control',
+    });
+    const session = (approved as { ok: true; body: PairingSessionInfo }).body;
+    await waitFor(() => outgoingOf(air)?.status === 'approved', 3_000, 'client sees the approval');
+    expect(
+      (
+        await air.manager.handleAction({
+          action: 'pair-host',
+          payload: { pin: session.pin, expectedShortCode: host.shortCode },
+        })
+      ).ok,
+    ).toBe(true);
+    expect(deviceNamed('Ylong')?.peerHostId).toBe(airHostId);
+
+    expect((await pro.manager.handleAction({ action: 'update-host', payload: { hostName: 'Pro 2' } })).ok).toBe(true);
+    const pinRes = await studio.manager.handleAction({ action: 'start-pairing', payload: { scope: 'inference' } });
+    const { pairingCode } = (pinRes as { ok: true; body: PairingSessionInfo }).body;
+    expect((await pro.manager.handleAction({ action: 'pair-host', payload: { pairingCode } })).ok).toBe(true);
+    expect(deviceNamed('Pro 2')?.peerHostId).toBe(proHostId);
+
+    // Renamed while not connected: the control session's handshake carries the new Name.
+    expect((await air.manager.handleAction({ action: 'update-host', payload: { hostName: 'Ylong 1' } })).ok).toBe(true);
+    expect(deviceNamed('Ylong')).toBeDefined();
+    const connected = await air.manager.handleAction({
+      action: 'connect',
+      payload: { mode: 'remote-control', hostId: host.hostId },
+    });
+    expect(connected.ok).toBe(true);
+    await waitFor(() => deviceNamed('Ylong 1')?.connected === true, 3_000, 'studio sees the control session');
+
+    const emittedBefore = studio.states.length;
+    expect((await air.manager.handleAction({ action: 'update-host', payload: { hostName: 'Ylong 2' } })).ok).toBe(true);
+    await waitFor(() => deviceNamed('Ylong 2') !== undefined, 3_000, 'studio to take the new Name');
+    expect(deviceNamed('Ylong 2')).toMatchObject({ peerHostId: airHostId, scope: 'control' });
+    expect(
+      studio.states
+        .slice(emittedBefore)
+        .some((state) => state.host.devices.some((device) => device.name === 'Ylong 2')),
+    ).toBe(true);
+    expect(isRemoteState(studio.manager.getState())).toBe(true);
+  });
+
+  it('sends the current Name on Remote Engine calls, where a local tool cannot set it, and the engine never sees it', async () => {
+    const bus = createMockMdnsBus();
+    const sidecar = await createMockSidecar({ authToken: 'studio-secret-xyz' });
+    const studio = await createPeerHarness('Mac Studio', bus, {
+      getInferenceTarget: () => ({ url: sidecar.url, authToken: sidecar.authToken }),
+    });
+    const air = await createPeerHarness('JYTVH93H6Y', bus);
+    const host = await startHostSharing(studio, 'inference');
+    const airHostId = air.manager.getState().host.hostId;
+    const pinRes = await studio.manager.handleAction({ action: 'start-pairing', payload: { scope: 'inference' } });
+    const { pairingCode } = (pinRes as { ok: true; body: PairingSessionInfo }).body;
+    expect((await air.manager.handleAction({ action: 'pair-host', payload: { pairingCode } })).ok).toBe(true);
+    expect(studio.manager.getState().host.devices[0]?.name).toBe('JYTVH93H6Y');
+
+    expect((await air.manager.handleAction({ action: 'update-host', payload: { hostName: 'Ylong' } })).ok).toBe(true);
+    const connected = await air.manager.handleAction({
+      action: 'connect',
+      payload: { mode: 'remote-engine', hostId: host.hostId },
+    });
+    expect(connected.ok).toBe(true);
+    expect(studio.manager.getState().host.devices[0]).toMatchObject({ name: 'Ylong', peerHostId: airHostId });
+
+    const engine = air.manager.getRemoteEngineSnapshot()!;
+    const res = await httpRequest(`${engine.localUrl!}/v1/models`, {
+      headers: {
+        Authorization: `Bearer ${engine.localToken!}`,
+        'X-Portato-Device-Name': 'Evil',
+        'X-Portato-Device-Host-Id': 'b'.repeat(32),
+      },
+    });
+    expect(res.status).toBe(200);
+    expect(studio.manager.getState().host.devices[0]).toMatchObject({ name: 'Ylong', peerHostId: airHostId });
+    for (const headers of sidecar.receivedHeaders) {
+      expect(headers['x-portato-device-name']).toBeUndefined();
+      expect(headers['x-portato-device-host-id']).toBeUndefined();
+    }
+  });
+});

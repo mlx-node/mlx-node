@@ -33,6 +33,7 @@ import {
   type DesktopEndpointReasoningEffort,
 } from '@mlx-node/server/host/desktop-endpoint';
 
+import { deviceAuthHeaders, type DeviceLabels } from './gateway.js';
 import { createPqTlsClientOptions, PQ_TLS_GROUP, verifyPqSocket } from './pq-tls.js';
 
 export type RemoteEngineTarget =
@@ -81,6 +82,8 @@ export interface RemoteEngineProxyOptions {
   /** Timeout in ms for health/models probe requests (proxied inference requests never time out). Defaults to `10_000`. */
   probeTimeoutMs?: number;
   onStatus?: (update: RemoteEngineProxyStatusUpdate) => void;
+  /** Read for every request to a Portato host. */
+  getDeviceLabels?: () => DeviceLabels;
 }
 
 export interface RemoteEngineProxyStartOptions {
@@ -1029,7 +1032,7 @@ function connectionHeaderTokens(headers: IncomingHttpHeaders): Set<string> {
 function filterRequestHeaders(
   incoming: IncomingHttpHeaders,
   hostHeader: string,
-  upstreamAuthToken: string | null,
+  authHeaders: Record<string, string>,
 ): OutgoingHttpHeaders {
   const dynamicHopByHop = connectionHeaderTokens(incoming);
   const out: OutgoingHttpHeaders = {};
@@ -1049,10 +1052,7 @@ function filterRequestHeaders(
   }
   out.host = hostHeader;
   out.connection = 'close';
-  if (upstreamAuthToken !== null && upstreamAuthToken.length > 0) {
-    out.authorization = `Bearer ${upstreamAuthToken}`;
-  }
-  return out;
+  return { ...out, ...authHeaders };
 }
 
 function filterResponseHeaders(incoming: IncomingHttpHeaders): OutgoingHttpHeaders {
@@ -1404,7 +1404,7 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
       const filteredHeaders = filterRequestHeaders(
         params.headers,
         formatHostHeader(targetHost, targetPort, 443),
-        opts.target.deviceToken,
+        deviceAuthHeaders(opts.target.deviceToken, opts.getDeviceLabels?.() ?? null),
       );
 
       const upstreamReq = http.request({
@@ -1435,7 +1435,7 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
     const filteredHeaders = filterRequestHeaders(
       params.headers,
       formatHostHeader(baseUrl.hostname, effectivePort, defaultPort),
-      upstreamToken,
+      upstreamToken === null ? {} : { authorization: `Bearer ${upstreamToken}` },
     );
     const fullPath = joinBasePath(baseUrl.pathname, params.pathWithQuery);
     const requestOptions: http.RequestOptions = {
