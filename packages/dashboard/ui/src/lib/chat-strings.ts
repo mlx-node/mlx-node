@@ -79,8 +79,6 @@ export const CHAT = {
   webNameOff: 'Web search, off',
   webNameRejected: 'Web search, {provider}, key rejected',
   webNameNoCredit: 'Web search, {provider}, no credit',
-  webWork: "Work has {skills}. The agent's commands, MCP servers and hooks can read the key.",
-  webWorkNone: 'No web skills are installed.',
   /**
    * The web search panel: one row per search provider, then Off (`webEndOff`), then the settings row. The `webRow*`
    * names are the {provider} rows of the Web search and Crawler panels.
@@ -117,20 +115,15 @@ export const CHAT = {
   crawlerNameOff: 'Crawler, off',
   crawlerNameRejected: 'Crawler, Firecrawl, key rejected',
   crawlerNameNoCredit: 'Crawler, Firecrawl, no credit',
-  crawlerOffReads: '{provider} reads pages for Chat.',
-  crawlerOffExcerpts: 'Brave gives Chat page excerpts only.',
+  crawlerOffReads: '{provider} reads pages.',
+  crawlerOffExcerpts: 'Brave gives page excerpts only.',
   crawlerOffNoReader: 'DuckDuckGo searches and reads approved pages directly.',
-  crawlerOffNone: 'Chat cannot read pages.',
+  crawlerOffNone: 'Cannot read pages.',
   crawlerAddKey: 'Add a Firecrawl key.',
   crawlerNeedKey: 'Add a Firecrawl key in Web Search settings.',
   crawlerSwitchFailed: 'Could not switch the crawler. Try again.',
   /** The Crawler panel's caption for a change that waits (the Web search panel's is `webPending`). */
   crawlerPending: 'Conversations that are open keep the old crawler until the running work ends.',
-  /** Work only: the line under the crawler list. */
-  crawlerWorkKey: "Work has {n} Firecrawl skills. The agent's commands, MCP servers and hooks can read the key.",
-  crawlerWorkNoCli: 'Work has no Firecrawl skills until the firecrawl CLI is installed.',
-  crawlerWorkMissing: 'Firecrawl skills are not installed.',
-  crawlerWorkOff: 'Work has no Firecrawl skills.',
 
   /** Files and pictures on a message: the "+" menu row, the composer strip and the thread chips. */
   attach: {
@@ -367,8 +360,6 @@ export const CHAT = {
     'Check which versions of Node, Python and Rust are installed.',
     'Write a script that renames photos by date, and test it on sample files.',
   ],
-  workKeyNotice:
-    "In Work, the agent's shell commands, MCP servers and hooks can read this key. In Chat, the key never reaches a shell.",
 
   pendingStarting: 'Starting…',
   pendingStopping: 'Stopping…',
@@ -916,8 +907,6 @@ export const CHAT = {
       line4Start: 'Reading files never asks.',
       line4Code: 'git push',
       line4End: 'and package installs run without asking.',
-      key: 'Commands can read your {provider} key.',
-      keys: 'Commands can read your {first} and {second} keys.',
       hooks:
         'You have hooks that can ask before a tool runs. In Auto you do not see their requests for the commands that Auto allows.',
       confirm: 'Switch to Auto',
@@ -929,8 +918,6 @@ export const CHAT = {
       line2:
         'This covers everything the agent asks for: shell commands, file edits, MCP tools and the agents it starts.',
       line3: 'Commands, your hooks and your MCP servers run as you.',
-      key: 'They can read your {provider} key, as in every Work conversation.',
-      keys: 'They can read your {first} and {second} keys, as in every Work conversation.',
       hooks:
         'You have hooks that can ask before a tool runs. In Bypass the app answers them with Allow, and you do not see them.',
       line4:

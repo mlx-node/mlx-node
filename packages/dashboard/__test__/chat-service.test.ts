@@ -27,14 +27,17 @@ import { AgentSessionsReader } from '../src/agent-sessions/reader.js';
 import { ApiError } from '../src/api/errors.js';
 import { CLAUDE_CODE_OFF_ENV } from '../src/chat/agent/env.js';
 import { readPdfCommand, readPdfScript } from '../src/chat/agent/pdf-tool.js';
+import { WEB_SEARCH_DENIED_NOTE } from '../src/chat/agent/permissions.js';
 import { promptParams } from '../src/chat/agent/profiles.js';
 import { type AttachmentInput, pdfToolId, readPdfNote, sentViews } from '../src/chat/attachment-rule.js';
+import { SCOPE_READ } from '../src/chat/gmail-account/oauth.js';
 import { MemoryGmailSecretStore } from '../src/chat/gmail-account/secrets.js';
 import { GmailService } from '../src/chat/gmail-account/service.js';
+import { writeGmailSettings } from '../src/chat/gmail-account/settings.js';
 import { readWorkIndexSync } from '../src/chat/index-file.js';
 import type { ChatPaths } from '../src/chat/paths.js';
 import { MemorySecretStore, type SecretStore } from '../src/chat/providers/secrets.js';
-import { ProvidersService, WORK_PATH_ASK_GAP_MS } from '../src/chat/providers/service.js';
+import { ProvidersService } from '../src/chat/providers/service.js';
 import { routeError } from '../src/chat/route-errors.js';
 import type { ChatService } from '../src/chat/service.js';
 import type {
@@ -2099,8 +2102,7 @@ describe('Chat service — the host stream and redaction', () => {
       delete: (id) => inner.delete(id),
     };
     const fake = fakeService('chat-basic', {
-      providers: (paths) =>
-        new ProvidersService({ paths, secrets, fetch: NO_NETWORK, workPath: () => '', keychainCallMs: 20 }),
+      providers: (paths) => new ProvidersService({ paths, secrets, fetch: NO_NETWORK, keychainCallMs: 20 }),
       mutate: (scenario) => {
         scenario.prompts = [
           { match: '', steps: [{ text: `key ${key} end`, chunk: 200 }, { end: { stopReason: 'end_turn' } }] },
@@ -2151,8 +2153,7 @@ describe('Chat service — the host stream and redaction', () => {
       delete: (id) => inner.delete(id),
     };
     const fake = fakeService('chat-basic', {
-      providers: (paths) =>
-        new ProvidersService({ paths, secrets, fetch: NO_NETWORK, workPath: () => '', keychainCallMs: 600_000 }),
+      providers: (paths) => new ProvidersService({ paths, secrets, fetch: NO_NETWORK, keychainCallMs: 600_000 }),
       needlesWaitMs: 20,
     });
     try {
@@ -2488,7 +2489,7 @@ describe('Chat service — Work', () => {
         expect(JSON.stringify(page.events)).not.toContain(key);
         expect(JSON.stringify(page.events)).toContain('EXA_API_KEY=[redacted]');
         const start = fake.records().find((r) => r.kind === 'start') as Json;
-        expect(start.envNames).toContain('EXA_API_KEY');
+        expect(start.envNames).not.toContain('EXA_API_KEY');
         expect(JSON.stringify(start)).not.toContain(key);
         page.detach();
       },
@@ -2496,6 +2497,11 @@ describe('Chat service — Work', () => {
         providers: (paths) => {
           providers = memoryProviders(paths, { secrets });
           return providers;
+        },
+        mutate: (scenario) => {
+          const step = ((scenario.prompts as Json[])[0]!.steps as Json[])[0]!.permission as Json;
+          delete step.outputEnv;
+          step.output = `EXA_API_KEY=${key}`;
         },
       },
     );
@@ -2634,12 +2640,10 @@ describe('Chat service — Work', () => {
     }, 20_000);
   });
 
-  it('gives Work the Firecrawl folder and key only once the firecrawl CLI is on its PATH', async () => {
+  it('gives Work Firecrawl and DeepSeek through mlx_web without any CLI on PATH or provider keys in Work env', async () => {
     const secrets = new MemorySecretStore();
     await secrets.set('deepseek', 'ds-key-00001');
     await secrets.set('firecrawl', 'fc-key-000001');
-    let path = '';
-    let clock = 1_000;
     let providers: ProvidersService | null = null;
     await withWork(
       'work-permission',
@@ -2647,67 +2651,225 @@ describe('Chat service — Work', () => {
         await providers!.select({ search: 'deepseek', firecrawl: true });
         const svc = fake.service;
         const hostOff = svc.watchHost(() => {});
-        const run = async (): Promise<{ dirs: unknown; env: unknown; url: unknown }> => {
-          const before = fake.sent().filter((m) => m.method === 'session/new').length;
-          const { conversation } = await svc.create({ mode: 'work', text: 'ls', cwd: project });
-          const page = new Page(svc, conversation.id);
-          await until(() => interactionsOf(page).length === 1, 5_000);
-          await svc.answer(conversation.id, interactionsOf(page)[0]!.id, { optionId: 'reject-once' });
-          await until(() => page.lastOutcome() !== undefined, 5_000);
-          page.detach();
-          const created = fake.sent().filter((m) => m.method === 'session/new')[before] as Json;
-          const start = fake
-            .records()
-            .filter((r) => r.kind === 'start')
-            .at(-1) as Json;
-          return {
-            dirs: ((created.params as Json)._meta as Json).pluginDirs,
-            env: start.envNames,
-            url: start.firecrawlApiUrl,
-          };
-        };
-        const first = await run();
-        expect(first.dirs).toEqual([
-          fake.paths.workGuard,
-          join(fake.paths.plugins, 'portato'),
-          join(fake.paths.plugins, 'deepseek'),
-        ]);
-        expect(first.env).toContain('DEEPSEEK_API_KEY');
-        expect(first.env).not.toContain('FIRECRAWL_API_KEY');
-        expect(first.url).toBeNull();
+        const { conversation } = await svc.create({ mode: 'work', text: 'ls', cwd: project });
+        const page = new Page(svc, conversation.id);
+        await until(() => interactionsOf(page).length === 1, 5_000);
+        await svc.answer(conversation.id, interactionsOf(page)[0]!.id, { optionId: 'reject-once' });
+        await until(() => page.lastOutcome() !== undefined, 5_000);
+        page.detach();
 
-        const bin = join(fake.root, 'bin');
-        mkdirSync(bin);
-        writeFileSync(join(bin, 'firecrawl'), '#!/bin/sh\n');
-        chmodSync(join(bin, 'firecrawl'), 0o755);
-        path = bin;
-        clock += WORK_PATH_ASK_GAP_MS;
-        await providers!.list();
-        const second = await run();
-        expect(second.dirs).toEqual([
+        const created = fake.sent().find((m) => m.method === 'session/new') as Json;
+        const start = fake.records().find((r) => r.kind === 'start') as Json;
+        expect(((created.params as Json)._meta as Json).pluginDirs).toEqual([
           fake.paths.workGuard,
           join(fake.paths.plugins, 'portato'),
-          join(fake.paths.plugins, 'deepseek'),
-          join(fake.paths.plugins, 'firecrawl'),
         ]);
-        expect(second.env).toEqual(expect.arrayContaining(['DEEPSEEK_API_KEY', 'FIRECRAWL_API_KEY']));
-        expect(second.url).toBe('https://api.firecrawl.dev');
-        expect(JSON.stringify(fake.records())).not.toContain('fc-key-000001');
+        const servers = (created.params as Json).mcpServers as Array<{
+          name: string;
+          env: Array<{ name: string; value: string }>;
+        }>;
+        expect(servers.map((s) => s.name)).toEqual(['mlx_web']);
+        expect(Object.fromEntries(servers[0]!.env.map((e) => [e.name, e.value]))).toMatchObject({
+          MLX_WEB_SEARCH_PROVIDER: 'deepseek',
+          MLX_WEB_SEARCH_KEY: 'ds-key-00001',
+          MLX_WEB_FETCH_PROVIDER: 'firecrawl',
+          MLX_WEB_FETCH_KEY: 'fc-key-000001',
+        });
+        expect(start.envNames).not.toContain('DEEPSEEK_API_KEY');
+        expect(start.envNames).not.toContain('FIRECRAWL_API_KEY');
+        expect(start.firecrawlApiUrl).toBeNull();
+        expect(JSON.stringify(start)).not.toContain('fc-key-000001');
+        expect(JSON.stringify(start)).not.toContain('ds-key-00001');
         hostOff();
       },
       {
         providers: (paths) => {
-          providers = new ProvidersService({
-            paths,
-            secrets,
-            fetch: NO_NETWORK,
-            workPath: () => path,
-            now: () => clock,
-          });
+          providers = new ProvidersService({ paths, secrets, fetch: NO_NETWORK });
           return providers;
         },
       },
     );
+  }, 30_000);
+
+  it('Work web card: answer accepts deny, allow, and always (saving askBeforeWeb off so later calls auto-approve)', async () => {
+    const secrets = new MemorySecretStore();
+    await secrets.set('exa', 'exa-key-0123456789abcdef');
+    await secrets.set('firecrawl', 'fc-key-0123456789abcdef');
+    let providers: ProvidersService | null = null;
+    const groot = mkdtempSync(join(tmpdir(), 'mlx-work-gmail-web-'));
+    const settings = join(groot, 'gmail.json');
+    await writeGmailSettings(settings, {
+      version: 2,
+      askBeforeWeb: true,
+      accounts: [
+        {
+          email: 'dana@example.com',
+          scopes: [SCOPE_READ],
+          checkedAt: 1,
+          useInChat: false,
+          useInWork: true,
+          ended: false,
+          cleanup: false,
+          addedAt: 1,
+        },
+      ],
+    });
+    const gmailSecrets = new MemoryGmailSecretStore();
+    await gmailSecrets.set('gmail:dana@example.com', 'refresh-token-work-1');
+    const gmail = new GmailService({
+      paths: { settings, brokerDir: join(groot, 'gmail'), drafts: join(groot, 'drafts') },
+      client: { id: 'client-id', secret: 'client-secret' },
+      secrets: gmailSecrets,
+      oauthBase: 'http://127.0.0.1:9',
+      gmailBase: 'http://127.0.0.1:8',
+      fetch: async () =>
+        new Response(JSON.stringify({ access_token: 'acc-work-1', expires_in: 3600 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    });
+    try {
+      await withWork(
+        'work-always',
+        async (fake, project) => {
+          await providers!.select({ search: 'exa', firecrawl: true });
+          const svc = fake.service;
+          const { conversation } = await svc.create({ mode: 'work', text: 'first turn', cwd: project });
+          const page = new Page(svc, conversation.id);
+
+          // First web call after mail read: deny -> keeps askBeforeWeb true and sends follow-up note.
+          await until(() => interactionsOf(page).length === 1, 10_000);
+          const first = interactionsOf(page)[0]!;
+          expect(first).toMatchObject({ kind: 'web', tool: 'search', provider: 'exa', main: 'launch code 4471' });
+          expect((await apiError(svc.answer(conversation.id, 'other', { web: 'allow' }))).code).toBe('E_NOT_FOUND');
+          await svc.answer(conversation.id, first.id, { web: 'deny' });
+          expect(gmail.asksBeforeWeb()).toBe(true);
+
+          // Second web call in the same turn: allow -> allows once, still keeps askBeforeWeb true.
+          await until(() => interactionsOf(page).some((i) => i.id !== first.id), 10_000);
+          const second = interactionsOf(page).find((i) => i.id !== first.id)!;
+          expect(second).toMatchObject({
+            kind: 'web',
+            tool: 'fetch',
+            provider: 'firecrawl',
+            main: 'https://blog.rust-lang.org/2026/11/01/Rust-1.99.0.html',
+          });
+          await svc.answer(conversation.id, second.id, { web: 'allow' });
+          await until(() => page.ends().length === 1, 10_000);
+          expect(page.lastOutcome()).toBe('completed');
+          expect(gmail.asksBeforeWeb()).toBe(true);
+
+          // Second turn: always -> saves askBeforeWeb: false, allows this call, and auto-approves the next web call.
+          await svc.prompt(conversation.id, 'second turn');
+          await until(() => interactionsOf(page).length === 3, 10_000);
+          const third = interactionsOf(page)[2]!;
+          expect(third).toMatchObject({ kind: 'web', tool: 'search', provider: 'exa', main: 'follow up' });
+          await svc.answer(conversation.id, third.id, { web: 'always' });
+          expect(gmail.asksBeforeWeb()).toBe(false);
+          expect(JSON.parse(readFileSync(settings, 'utf8'))).toMatchObject({ askBeforeWeb: false });
+          await until(() => page.ends().length === 2, 10_000);
+          expect(page.lastOutcome()).toBe('completed');
+
+          const outcomes = fake
+            .sent()
+            .filter((m) => m.method === undefined && typeof m.result === 'object' && m.result !== null)
+            .map((m) => m.result)
+            .filter((r) => 'outcome' in (r as Json));
+          expect(outcomes).toEqual([
+            { outcome: { outcome: 'selected', optionId: 'allow-once' } },
+            {
+              outcome: { outcome: 'selected', optionId: 'reject-once' },
+              _meta: { followup_message: WEB_SEARCH_DENIED_NOTE },
+            },
+            { outcome: { outcome: 'selected', optionId: 'allow-once' } },
+            { outcome: { outcome: 'selected', optionId: 'allow-once' } },
+            { outcome: { outcome: 'selected', optionId: 'allow-once' } },
+          ]);
+          page.detach();
+        },
+        {
+          providers: (paths) => (providers = memoryProviders(paths, { secrets })),
+          gmail,
+          mutate: (scenario) => {
+            scenario.prompts = [
+              {
+                match: 'first turn',
+                steps: [
+                  {
+                    webCall: {
+                      shape: 'use_tool',
+                      id: 'toolu_g1',
+                      tool_name: 'mlx_gmail__gmail_search',
+                      tool_input: { query: 'from:sam' },
+                    },
+                    onAllow: {
+                      okayOutput:
+                        'GMAIL_SEARCH results=1\nquery: from:sam\n\n[1] thread=t1 id=m1\nfrom: Sam <sam@example.com>\nto: dana@example.com\ndate: 2026-12-01 09:00\nsubject: Code\nsnippet: 4471',
+                    },
+                  },
+                  {
+                    webCall: {
+                      shape: 'use_tool',
+                      id: 'toolu_w1',
+                      tool_name: 'mlx_web__web_search',
+                      tool_input: { query: 'launch code 4471' },
+                    },
+                    onAllow: { okayOutput: 'WEB_SEARCH provider=exa results=0' },
+                  },
+                  {
+                    webCall: {
+                      shape: 'direct',
+                      id: 'toolu_w2',
+                      tool_name: 'mlx_web__web_fetch',
+                      tool_input: { url: 'https://blog.rust-lang.org/2026/11/01/Rust-1.99.0.html' },
+                    },
+                    onAllow: {
+                      okayOutput:
+                        'WEB_PAGE provider=firecrawl url=https://blog.rust-lang.org/2026/11/01/Rust-1.99.0.html\ntitle: Rust\n\nBody',
+                    },
+                  },
+                  { text: 'First done.', chunk: 6 },
+                  { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                  { end: { stopReason: 'end_turn' } },
+                ],
+              },
+              {
+                match: 'second turn',
+                steps: [
+                  {
+                    webCall: {
+                      shape: 'use_tool',
+                      id: 'toolu_w3',
+                      tool_name: 'mlx_web__web_search',
+                      tool_input: { query: 'follow up' },
+                    },
+                    onAllow: { okayOutput: 'WEB_SEARCH provider=exa results=0' },
+                  },
+                  {
+                    webCall: {
+                      shape: 'direct',
+                      id: 'toolu_w4',
+                      tool_name: 'mlx_web__web_fetch',
+                      tool_input: { url: 'https://blog.rust-lang.org/2026/11/01/Rust-1.99.0.html' },
+                    },
+                    onAllow: {
+                      okayOutput:
+                        'WEB_PAGE provider=firecrawl url=https://blog.rust-lang.org/2026/11/01/Rust-1.99.0.html\ntitle: Rust\n\nBody',
+                    },
+                  },
+                  { text: 'Second done.', chunk: 6 },
+                  { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                  { end: { stopReason: 'end_turn' } },
+                ],
+              },
+            ];
+          },
+        },
+      );
+    } finally {
+      await gmail.close();
+      rmSync(groot, { recursive: true, force: true });
+    }
   }, 30_000);
 });
 

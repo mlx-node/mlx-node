@@ -13,13 +13,11 @@ import {
   crawlerOffNote,
   type CrawlerValue,
   crawlerValue,
-  fill,
   type Progress,
   providerById,
   providerName,
   roleWords,
   SEARCH_IDS,
-  skillsForWork,
 } from '../../lib/providers-view';
 import { PageSection } from '../../shell/page';
 
@@ -75,18 +73,14 @@ export function UsePanel({ data, selecting, locked, lockedReason, progress, onSe
 
   const options: OptionItem[] = configured.map((p) => {
     const working = busySearch && selecting.search === p!.id;
+    const badge = p!.auth === 'none' ? null : checkBadge(p!.check);
     return {
       value: p!.id,
       title: providerName(p!.id),
       note: roleWords(p!.id),
-      trailing: (
-        <>
-          {p!.auth === 'none' ? null : checkBadge(p!.check)}
-          <span>{p!.auth === 'none' ? PROVIDERS.noKeyNeeded : skillsForWork(p!)}</span>
-        </>
-      ),
+      trailing: p!.auth === 'none' ? <span>{PROVIDERS.noKeyNeeded}</span> : (badge ?? undefined),
       working,
-      workingLabel: p!.auth === 'none' ? PROVIDERS.selecting : PROVIDERS.installing,
+      workingLabel: PROVIDERS.selecting,
       disabledReason: lockedReason,
     };
   });
@@ -96,27 +90,21 @@ export function UsePanel({ data, selecting, locked, lockedReason, progress, onSe
       title: PROVIDERS.off,
       note: PROVIDERS.offNote,
       working: busySearch && selecting.search === null,
-      workingLabel: PROVIDERS.removing,
+      workingLabel: PROVIDERS.selecting,
       disabledReason: lockedReason,
     });
   }
 
   const current = crawlerValue(data);
-  const fireCount = firecrawl?.skill.names.length ?? 0;
   const crawler: OptionItem[] = [];
   if (firecrawl?.configured === true) {
     crawler.push({
       value: 'firecrawl',
       title: providerName('firecrawl'),
       note: roleWords('firecrawl'),
-      trailing: (
-        <>
-          {checkBadge(firecrawl.check)}
-          <span>{skillsForWork(firecrawl)}</span>
-        </>
-      ),
+      trailing: checkBadge(firecrawl.check) ?? undefined,
       working: target === 'firecrawl',
-      workingLabel: PROVIDERS.installing,
+      workingLabel: PROVIDERS.selecting,
       disabledReason: lockedReason,
     });
     crawler.push({
@@ -124,25 +112,24 @@ export function UsePanel({ data, selecting, locked, lockedReason, progress, onSe
       title: PROVIDERS.off,
       note: crawlerOffNote(data.search),
       working: target === 'off',
-      workingLabel: PROVIDERS.removing,
+      workingLabel: PROVIDERS.selecting,
       disabledReason: lockedReason,
     });
   }
 
   let fireText: string | null = null;
-  if (target !== null) fireText = target === 'off' ? PROVIDERS.removing : PROVIDERS.installing;
-  else if (current !== 'off') {
-    fireText =
-      firecrawl?.work.missing === 'firecrawl-cli'
-        ? PROVIDERS.firecrawlOnNoCli
-        : fill(PROVIDERS.firecrawlOn, { n: fireCount });
-  }
+  if (target !== null) fireText = PROVIDERS.selecting;
+  else if (current !== 'off') fireText = PROVIDERS.firecrawlOn;
 
   const proof = (area: Progress['area']): ReactElement | null =>
     progress !== null && progress.area === area ? (
       <ProofLine
         key={progress.text}
-        kind={progress.names.length === 0 && progress.text === PROVIDERS.offStatus ? 'removed' : 'installed'}
+        kind={
+          progress.text === PROVIDERS.offStatus || progress.text === PROVIDERS.firecrawlOffStatus
+            ? 'removed'
+            : 'installed'
+        }
         text={progress.text}
         chips={progress.names}
       />

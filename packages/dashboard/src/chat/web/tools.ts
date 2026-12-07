@@ -5,12 +5,15 @@
  * it only in the provider's auth header.
  */
 
+import { createHash } from 'node:crypto';
+
 import { braveFetch, braveSearch } from './adapters/brave.js';
 import { deepseekFetch, deepseekSearch } from './adapters/deepseek.js';
 import { directFetch } from './adapters/direct.js';
 import { duckduckgoSearch } from './adapters/duckduckgo.js';
 import { exaFetch, exaSearch } from './adapters/exa.js';
 import { firecrawlFetch } from './adapters/firecrawl.js';
+import { readGateFile, type WebGateTool } from './gate-file.js';
 import { type AdapterContext, httpDirectText, PROVIDER_ORIGINS, type SearchArgs } from './http.js';
 import { ledgerAllows, readLedgerFile } from './ledger-file.js';
 import { PAGE_MAX_CHARS, redactKeys } from './normalize.js';
@@ -73,12 +76,14 @@ export interface WebConfig {
   fetchKey: string;
   /** The session's address ledger file, read at every `web_fetch`; '' allows no address. */
   ledgerFile: string;
+  /** Work: optional per-session fail-closed consent gate file (`MLX_WEB_GATE`); absent/'' disables the gate. */
+  gateFile?: string;
 }
 
 const SEARCH_IDS: readonly string[] = ['duckduckgo', 'exa', 'deepseek', 'brave'];
 const FETCH_IDS: readonly string[] = ['direct', 'exa', 'deepseek', 'brave', 'firecrawl'];
 
-/** The five `MLX_WEB_*` variables; an unknown provider reads as `none`. */
+/** The six `MLX_WEB_*` variables; an unknown provider reads as `none`. */
 export function readWebConfig(env: NodeJS.ProcessEnv): WebConfig {
   const search = env.MLX_WEB_SEARCH_PROVIDER ?? '';
   const fetch = env.MLX_WEB_FETCH_PROVIDER ?? '';
@@ -88,6 +93,7 @@ export function readWebConfig(env: NodeJS.ProcessEnv): WebConfig {
     fetchProvider: FETCH_IDS.includes(fetch) ? (fetch as WebFetchProvider) : 'none',
     fetchKey: env.MLX_WEB_FETCH_KEY ?? '',
     ledgerFile: env.MLX_WEB_LEDGER ?? '',
+    gateFile: env.MLX_WEB_GATE ?? '',
   };
 }
 
@@ -151,6 +157,24 @@ export function fetchArgs(args: unknown): { url: string; offset: number } | null
   return offset === null ? null : { url, offset };
 }
 
+/**
+ * Opaque SHA-256 hex digest of a gated `mlx_web` call's canonical arguments; shared by the host and `mlx_web` so
+ * grants match without writing plaintext queries, URLs, or mail-derived text to disk.
+ */
+export function webGateSignature(tool: WebGateTool, args: unknown): string | null {
+  let canonical: string;
+  if (tool === 'web_search') {
+    const p = searchArgs(args);
+    if (p === null) return null;
+    canonical = JSON.stringify([p.query, p.count, p.recency]);
+  } else {
+    const p = fetchArgs(args);
+    if (p === null) return null;
+    canonical = JSON.stringify([p.url, p.offset]);
+  }
+  return createHash('sha256').update(`${tool}\0${canonical}`).digest('hex');
+}
+
 /** A whole number from 0 to {@link PAGE_MAX_CHARS}, also when a model writes it as digits in a string; absent is 0. */
 function offsetOf(value: unknown): number | null {
   if (value === undefined || value === null) return 0;
@@ -203,6 +227,7 @@ const FETCH: Readonly<Record<WebFetchProvider, (url: string, ctx: AdapterContext
 
 export class WebTools {
   private inFlight = 0;
+  private readonly usedGrants = new Set<string>();
   private readonly config: WebConfig;
   private readonly deps: WebDeps;
 
@@ -222,6 +247,7 @@ export class WebTools {
       const parsed = searchArgs(args);
       if (parsed === null) return formatErrorText('bad-request', provider);
       if (provider === 'none' || (provider !== 'duckduckgo' && this.config.searchKey === '')) return notConfigured();
+      if (!this.gateAllows('web_search', args)) return formatErrorText('blocked', provider);
       const ctx = this.context(provider, this.config.searchKey);
       return this.run(provider, () => SEARCH[provider](parsed, ctx));
     }
@@ -232,8 +258,24 @@ export class WebTools {
     if (provider === 'direct' && this.config.searchProvider !== 'duckduckgo') return notConfigured();
     if (!fetchAllowed(parsed.url)) return formatErrorText('blocked', provider);
     if (!ledgerAllows(readLedgerFile(this.config.ledgerFile), parsed.url)) return formatErrorText('blocked', provider);
+    if (!this.gateAllows('web_fetch', args)) return formatErrorText('blocked', provider);
     const ctx = this.context(provider, this.config.fetchKey);
     return this.run(provider, () => FETCH[provider](parsed.url, ctx, parsed.offset));
+  }
+
+  /** Work's per-session fail-closed consent gate: open allows; ask requires an unused single-use grant; missing/corrupt blocks. */
+  private gateAllows(tool: WebGateTool, args: unknown): boolean {
+    const gateFile = this.config.gateFile ?? '';
+    if (gateFile === '') return true;
+    const gate = readGateFile(gateFile);
+    if (gate === null) return false;
+    if (gate.mode === 'open') return true;
+    const sig = webGateSignature(tool, args);
+    if (sig === null) return false;
+    const grant = gate.grants.find((g) => g.tool === tool && g.sig === sig && !this.usedGrants.has(g.id));
+    if (grant === undefined) return false;
+    this.usedGrants.add(grant.id);
+    return true;
   }
 
   private context(provider: WebSearchProvider | 'firecrawl' | 'direct', key: string): AdapterContext {

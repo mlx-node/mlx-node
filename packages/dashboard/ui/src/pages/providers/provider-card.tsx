@@ -1,4 +1,4 @@
-import { Check, ExternalLink, Info, TriangleAlert } from 'lucide-react';
+import { Check, ExternalLink } from 'lucide-react';
 import { type ReactElement, useEffect, useRef, useState } from 'react';
 
 import { ProviderMark } from '../../components/arc-x/brand-mark/brand-mark';
@@ -10,7 +10,6 @@ import { SecretField } from '../../components/arc-x/secret-field/secret-field';
 import { SwapCell } from '../../components/arc-x/swap-cell/swap-cell';
 import { Badge } from '../../components/arc/badge/badge';
 import { Button } from '../../components/arc/button/button';
-import { CopyButton } from '../../components/arc/copy-button/copy-button';
 import { Tooltip } from '../../components/arc/tooltip/tooltip';
 import { PROVIDERS } from '../../lib/providers-strings';
 import type { ProviderState } from '../../lib/providers-types';
@@ -21,9 +20,7 @@ import {
   factsLine,
   fill,
   KEY_PAGES,
-  keyReachesWork,
   providerName,
-  skillSource,
 } from '../../lib/providers-view';
 
 export interface ProviderCardProps {
@@ -158,7 +155,7 @@ function KeylessProviderCard(props: ProviderCardProps): ReactElement {
   );
 }
 
-/** One keyed provider: its key (entered, saved, checked, replaced, removed), its skills and what reaches Work. */
+/** One keyed provider: its key (entered, saved, checked, replaced, removed). */
 export function ProviderCard(props: ProviderCardProps): ReactElement {
   const p = props.provider;
   const name = providerName(p.id);
@@ -402,34 +399,6 @@ export function ProviderCard(props: ProviderCardProps): ReactElement {
       <Rule />
       <div className={LABEL_GRID}>
         <SwapCell active={entering ? 'form' : 'key'} items={{ form, key: keyRow }} className="col-span-2" />
-        {keyReachesWork(p) ? (
-          <p className="m-0 flex items-start gap-1.5 text-caption text-secondary col-start-2">
-            <Info size={12} aria-hidden="true" className="mt-0.5 shrink-0" />
-            <span>{PROVIDERS.workKeyNotice}</span>
-          </p>
-        ) : null}
-        {p.skill.installed ? (
-          <>
-            <span className="text-body text-secondary">{PROVIDERS.skills}</span>
-            <span className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5">
-              <span className="font-mono text-caption text-foreground">{p.skill.names.join(' · ')}</span>
-              <span className="text-caption text-secondary">{skillSource(p)}</span>
-            </span>
-          </>
-        ) : null}
-        {p.skill.installed && p.work.missing === 'firecrawl-cli' ? (
-          <div className="grid gap-1 text-caption col-start-2">
-            <p className="m-0 flex items-start gap-1.5 text-warning">
-              <TriangleAlert size={12} aria-hidden="true" className="mt-0.5 shrink-0" />
-              <span>{PROVIDERS.firecrawlCli}</span>
-            </p>
-            <span className="flex flex-wrap items-center gap-2">
-              <code className="font-mono text-foreground">{PROVIDERS.firecrawlCliCommand}</code>
-              <CopyButton value={PROVIDERS.firecrawlCliCommand} label="Copy command" iconOnly variant="plain" />
-            </span>
-            <span className="text-secondary">{PROVIDERS.firecrawlCliChat}</span>
-          </div>
-        ) : null}
       </div>
     </section>
   );

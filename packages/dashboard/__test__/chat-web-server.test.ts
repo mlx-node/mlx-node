@@ -13,8 +13,9 @@ import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vite-plus/test';
 
-import { AddressLedger, writeLedgerFile } from '../src/chat/agent/address-ledger.js';
+import { AddressLedger, writeGateFile, writeLedgerFile } from '../src/chat/agent/address-ledger.js';
 import { STDERR_LINES } from '../src/chat/web/errors.js';
+import { parseGateFile, readGateFile } from '../src/chat/web/gate-file.js';
 import { PROVIDER_ORIGINS } from '../src/chat/web/http.js';
 import { forwardsAsWritten } from '../src/chat/web/ledger-file.js';
 import { MAX_FRAME_BYTES } from '../src/chat/web/mcp.js';
@@ -25,6 +26,7 @@ import {
   WebTools,
   scrubEnv,
   searchArgs,
+  webGateSignature,
   type WebConfig,
   type WebDeps,
 } from '../src/chat/web/tools.js';
@@ -496,6 +498,7 @@ describe('web tools', () => {
       PATH: '/bin',
       MLX_WEB_SEARCH_KEY: KEY,
       MLX_WEB_SEARCH_PROVIDER: 'exa',
+      MLX_WEB_GATE: '/tmp/work.gate',
       XAI_API_KEY: 'x',
       OPENAI_API_KEY: 'y',
       HF_TOKEN: 'z',
@@ -503,6 +506,119 @@ describe('web tools', () => {
     };
     scrubEnv(env);
     expect(env).toEqual({ PATH: '/bin', HOME: '/h' });
+  });
+
+  it('enforces a fail-closed per-session MLX_WEB_GATE for both web_search and web_fetch with single-use grants', async () => {
+    const fake = fakeFetch((url) =>
+      Promise.resolve(
+        url.endsWith('/search')
+          ? Response.json({ results: [{ title: 'T', url: 'https://example.com/docs', text: 'Snippet' }] })
+          : Response.json({ results: [{ title: 'Docs', url: 'https://example.com/docs', text: 'Body' }] }),
+      ),
+    );
+    const gatePath = join(LEDGER_DIR, 'work-session.gate');
+    const tools = new WebTools({ ...CONFIG, gateFile: gatePath }, deps(fake.fetch));
+
+    // 1. Missing gate file fails closed for both tools.
+    expect(readGateFile(gatePath)).toBeNull();
+    expect(await tools.call('web_search', { query: 'rust' })).toBe(formatErrorText('blocked', 'exa'));
+    expect(await tools.call('web_fetch', { url: 'https://example.com/docs' })).toBe(formatErrorText('blocked', 'exa'));
+    expect(fake.urls).toEqual([]);
+
+    // 2. Corrupt or wrong-shape gate files fail closed for both tools.
+    for (const bad of [
+      '{not json',
+      '{"mode":"open","extra":1}',
+      '{"mode":"allow"}',
+      '{"mode":"ask"}',
+      '{"mode":"ask","grants":[{"id":"","tool":"web_search","sig":"x"}]}',
+      '{"mode":"ask","grants":[{"id":"g1","tool":"bash","sig":"x"}]}',
+      '{"mode":"ask","grants":[{"id":"g1","tool":"web_search","sig":"x","extra":1}]}',
+      '{"mode":"ask","grants":[{"id":"g1","tool":"web_search","sig":"not-a-sha256"}]}',
+    ]) {
+      expect(parseGateFile(bad)).toBeNull();
+      writeFileSync(gatePath, bad);
+      expect(await tools.call('web_search', { query: 'rust' })).toBe(formatErrorText('blocked', 'exa'));
+      expect(await tools.call('web_fetch', { url: 'https://example.com/docs' })).toBe(
+        formatErrorText('blocked', 'exa'),
+      );
+    }
+    expect(fake.urls).toEqual([]);
+
+    // 3. { mode: 'open' } allows both web_search and web_fetch.
+    writeGateFile(gatePath, { mode: 'open' });
+    expect(parseWebResultText(await tools.call('web_search', { query: 'rust' }))).toMatchObject({ kind: 'search' });
+    expect(parseWebResultText(await tools.call('web_fetch', { url: 'https://example.com/docs' }))).toMatchObject({
+      kind: 'page',
+    });
+    expect(fake.urls).toHaveLength(2);
+
+    // 4. { mode: 'ask', grants: [] } blocks both web_search and web_fetch.
+    writeGateFile(gatePath, { mode: 'ask', grants: [] });
+    expect(await tools.call('web_search', { query: 'rust' })).toBe(formatErrorText('blocked', 'exa'));
+    expect(await tools.call('web_fetch', { url: 'https://example.com/docs' })).toBe(formatErrorText('blocked', 'exa'));
+    expect(fake.urls).toHaveLength(2);
+
+    // 5. Single-use search grant uses an opaque 64-char hex SHA-256 digest (no plaintext query on disk), allows
+    // matching normalized args once, and rejects replay and different queries/tools.
+    const isHex64 = (s: string): boolean =>
+      s.length === 64 && Array.from(s).every((ch) => '0123456789abcdef'.includes(ch));
+    const searchSig = webGateSignature('web_search', { query: 'mlx release', count: 5 })!;
+    expect(isHex64(searchSig)).toBe(true);
+    expect(searchSig).not.toContain('mlx');
+    expect(searchSig).not.toContain('release');
+    writeGateFile(gatePath, { mode: 'ask', grants: [{ id: 'grant-s1', tool: 'web_search', sig: searchSig }] });
+    const searchGateRaw = readFileSync(gatePath, 'utf8');
+    expect(searchGateRaw).not.toContain('mlx release');
+    expect(searchGateRaw).not.toContain('release');
+    expect(await tools.call('web_search', { query: 'other query' })).toBe(formatErrorText('blocked', 'exa'));
+    expect(await tools.call('web_fetch', { url: 'https://example.com/docs' })).toBe(formatErrorText('blocked', 'exa'));
+    expect(parseWebResultText(await tools.call('web_search', { query: '  mlx release  ', count: '5' }))).toMatchObject({
+      kind: 'search',
+    });
+    expect(fake.urls).toHaveLength(3);
+    // Replay with the same grant id is rejected.
+    expect(await tools.call('web_search', { query: 'mlx release', count: 5 })).toBe(formatErrorText('blocked', 'exa'));
+    expect(fake.urls).toHaveLength(3);
+
+    // 6. Single-use fetch grant uses an opaque 64-char hex SHA-256 digest (no plaintext URL on disk), allows
+    // matching url + offset once, and rejects replay and different offset.
+    const fetchSig = webGateSignature('web_fetch', { url: 'https://example.com/docs', offset: 0 })!;
+    expect(isHex64(fetchSig)).toBe(true);
+    expect(fetchSig).not.toContain('example.com');
+    expect(fetchSig).not.toContain('docs');
+    expect(webGateSignature('web_search', { query: 'https://example.com/docs' })).not.toBe(fetchSig);
+    writeGateFile(gatePath, { mode: 'ask', grants: [{ id: 'grant-f1', tool: 'web_fetch', sig: fetchSig }] });
+    const fetchGateRaw = readFileSync(gatePath, 'utf8');
+    expect(fetchGateRaw).not.toContain('example.com');
+    expect(fetchGateRaw).not.toContain('docs');
+    expect(await tools.call('web_fetch', { url: 'https://example.com/docs', offset: 100 })).toBe(
+      formatErrorText('blocked', 'exa'),
+    );
+    expect(parseWebResultText(await tools.call('web_fetch', { url: 'https://example.com/docs#top' }))).toMatchObject({
+      kind: 'page',
+    });
+    expect(fake.urls).toHaveLength(4);
+    expect(await tools.call('web_fetch', { url: 'https://example.com/docs' })).toBe(formatErrorText('blocked', 'exa'));
+    expect(fake.urls).toHaveLength(4);
+
+    // 7. Stdio server enforces MLX_WEB_GATE fail-closed too.
+    const stdioOut = await run(
+      [callTool(1, 'web_search', { query: 'rust' }), callTool(2, 'web_fetch', { url: 'https://example.com/docs' })],
+      {
+        MLX_WEB_SEARCH_PROVIDER: 'exa',
+        MLX_WEB_SEARCH_KEY: KEY,
+        MLX_WEB_FETCH_PROVIDER: 'exa',
+        MLX_WEB_FETCH_KEY: KEY,
+        MLX_WEB_LEDGER: CONFIG.ledgerFile,
+        MLX_WEB_GATE: join(LEDGER_DIR, 'missing.gate'),
+      },
+    );
+    expect(stdioOut.stderr).toBe('');
+    expect(stdioOut.replies.map((r) => textOf(r))).toEqual([
+      formatErrorText('blocked', 'exa'),
+      formatErrorText('blocked', 'exa'),
+    ]);
   });
 });
 

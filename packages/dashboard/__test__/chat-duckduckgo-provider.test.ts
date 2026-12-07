@@ -1,4 +1,4 @@
-/** The keyless provider: no Keychain or Work access, a real validation search, and direct reads when Firecrawl is off. */
+/** The keyless provider: no Keychain access, a real validation search, and direct reads when Firecrawl is off. */
 
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -53,12 +53,11 @@ function service(
     secrets,
     baseUrls: { duckduckgo: baseUrl },
     fetch: fetchImpl,
-    workPath: () => '',
   });
 }
 
 describe('DuckDuckGo provider service', () => {
-  it('selects without a key or Keychain access and gives Work the keyless tools without a key', async () => {
+  it('selects without a key or Keychain access and feeds mlx_web without a key', async () => {
     const root = mkdtempSync(join(tmpdir(), 'mlx-duckduckgo-'));
     roots.push(root);
     const server = await provider(DUCKDUCKGO_HTML);
@@ -76,12 +75,10 @@ describe('DuckDuckGo provider service', () => {
     const state = reply.providers.find((p) => p.id === 'duckduckgo')!;
     expect(reply).toMatchObject({ search: 'duckduckgo', fetch: 'direct', firecrawl: false });
     expect(state).toMatchObject({
+      auth: 'none',
       role: 'search',
       configured: true,
       selected: true,
-      keyEnv: [],
-      skill: { installed: false, names: [] },
-      work: { ready: false, missing: null },
     });
     expect(svc.chatWeb()).toEqual({
       searchProvider: 'duckduckgo',
@@ -89,7 +86,6 @@ describe('DuckDuckGo provider service', () => {
       fetchProvider: 'direct',
       fetchKey: '',
     });
-    expect(svc.workKeys()).toEqual({});
     expect(svc.workPluginDirs()).toEqual([join(root, 'chat/plugins/portato')]);
     expect(svc.summary()).toMatchObject({ search: 'duckduckgo', fetch: 'direct' });
     expect(calls.filter((call) => call.includes('duckduckgo'))).toEqual([]);
@@ -106,8 +102,12 @@ describe('DuckDuckGo provider service', () => {
     await svc.putKey('firecrawl', 'firecrawl-key-123');
     const crawls = await svc.list();
     expect(crawls).toMatchObject({ search: 'duckduckgo', fetch: 'firecrawl', firecrawl: true });
-    expect(svc.chatWeb()).toMatchObject({ searchProvider: 'duckduckgo', searchKey: '', fetchProvider: 'firecrawl' });
-    expect(svc.workKeys()).toEqual({});
+    expect(svc.chatWeb()).toEqual({
+      searchProvider: 'duckduckgo',
+      searchKey: '',
+      fetchProvider: 'firecrawl',
+      fetchKey: 'firecrawl-key-123',
+    });
     expect(providerSelectionInput({ search: 'duckduckgo' })).toEqual({ search: 'duckduckgo' });
     expect(
       readWebConfig({ MLX_WEB_SEARCH_PROVIDER: 'duckduckgo', MLX_WEB_FETCH_PROVIDER: 'duckduckgo' }),
@@ -130,7 +130,6 @@ describe('DuckDuckGo provider service', () => {
       },
       baseUrls: { duckduckgo: server.baseUrl },
       fetch: (input, init) => fetch(input, init),
-      workPath: () => '',
     });
     const selected = await svc.select({ search: 'duckduckgo' });
     expect(selected).toMatchObject({ search: 'duckduckgo', keychain: 'unavailable' });

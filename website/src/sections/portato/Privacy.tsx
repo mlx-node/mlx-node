@@ -24,14 +24,17 @@ const LEAVES: { to: string; when: string }[] = [
   { to: 'Hugging Face', when: 'Models download from it.' },
   { to: 'GitHub Releases', when: 'The app checks it for updates on macOS and Linux.' },
   { to: 'Agent updates', when: 'The app checks for a new version of the agent at launch and every 6 hours.' },
-  { to: 'Web search', when: 'It uses the provider you pick with your own key, or stays off.' },
+  {
+    to: 'Web search',
+    when: 'It stays off until you pick a provider (DuckDuckGo needs no key; other providers use your own key).',
+  },
   {
     to: 'GitHub link previews',
     when: 'Only the repository and the issue, pull request, commit or advisory id, never message text.',
   },
   {
     to: 'Gmail',
-    when: 'If you connect it, the app gets your mail from Google directly, with no server of ours between, and the model reads it on your machine. After Chat reads mail, each web search shows what it sends and waits for you, until you pick Always allow.',
+    when: 'If you connect it, the app gets your mail from Google directly, with no server of ours between, and the model reads it on your machine. After Chat or Work reads mail, each web search shows what it sends and waits for you, until you pick Always allow.',
   },
   { to: 'Your local network', when: 'Portato looks for Macs that share on it with Bonjour.' },
   {

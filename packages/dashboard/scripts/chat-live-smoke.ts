@@ -2,21 +2,19 @@
  * The live Chat smoke: a real `mlx-agent` and a real model, on a throwaway home, one trial per row, one PASS / FAIL /
  * INFO / SKIP line per row. Opt-in, never part of a test run. This file holds the rows that need no search provider
  * key; the address-ledger rows run on a loopback provider with a throwaway key (`__test__/helpers/loopback-web.ts`,
- * proven by `chat-live-smoke-ledger.test.ts`). The packaged-build rows run only with `--app` (the executable inside a packaged `.app`) and `--finder-path` (the
- * `PATH` of an app started from Finder, `/usr/bin:/bin:/usr/sbin:/sbin` on macOS); without them they print SKIP. U16
- * gives Work that `PATH`, zsh and a `~/.zshenv` that puts a stub `firecrawl` first, and passes when the `PATH` a Work
- * command prints holds the `PATH` the app's check predicted (`workCommandPath`) and that `PATH` finds the stub.
+ * proven by `chat-live-smoke-ledger.test.ts`). The packaged-build row runs only with `--app` (the executable inside a
+ * packaged `.app`); without it, it prints SKIP.
  *
  *   MLX_CHAT_LIVE=1 MLX_CHAT_SMOKE_TOKEN=<token> oxnode packages/dashboard/scripts/chat-live-smoke.ts \
  *     --agent <mlx-agent binary> --url <http://127.0.0.1:port of a throwaway server> --model <id> \
- *     [--model2 <id>] [--app <packaged app executable>] [--finder-path <PATH>] --home <new empty folder>
+ *     [--model2 <id>] [--app <packaged app executable>] --home <new empty folder>
  *
  * The inference token comes only from the environment. The home must be new or empty and must not be or hold the
  * real `~/.mlx-node` or `~/.mlx-agent`; the script never deletes it, so the run can be inspected afterwards.
  */
 
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 
@@ -25,7 +23,6 @@ import { RECENT_WRITE_MS } from '../src/agent-sessions/liveness.js';
 import { AgentSessionsReader } from '../src/agent-sessions/reader.js';
 import type { TranscriptEntry, TurnMetric } from '../src/agent-sessions/types.js';
 import { AGENT_ARGS } from '../src/chat/agent/profiles.js';
-import { workCommandPath } from '../src/chat/agent/work-path.js';
 import { applyOp } from '../src/chat/conversation.js';
 import { chatPaths } from '../src/chat/paths.js';
 import { MemorySecretStore } from '../src/chat/providers/secrets.js';
@@ -33,7 +30,6 @@ import { ProvidersService } from '../src/chat/providers/service.js';
 import { routeError } from '../src/chat/route-errors.js';
 import { createConversationInput, promptInput } from '../src/chat/route-input.js';
 import { ChatService, webServerScript } from '../src/chat/service.js';
-import { findOnPath } from '../src/chat/skills/cli-check.js';
 import type { ChatFailure, ConversationEvent, Interaction, TurnOutcome } from '../src/chat/types.js';
 import { parseWebResultText } from '../src/chat/web/result-text.js';
 
@@ -47,7 +43,6 @@ interface Args {
   model: string;
   model2: string | null;
   app: string | null;
-  finderPath: string | null;
   home: string;
 }
 
@@ -78,7 +73,6 @@ function readArgs(argv: string[]): Args {
     model: need('model'),
     model2: values.get('model2') ?? null,
     app: values.has('app') ? resolve(values.get('app')!) : null,
-    finderPath: values.get('finder-path') ?? null,
     home: resolve(need('home', 'MLX_CHAT_SMOKE_HOME')),
   };
 }
@@ -350,7 +344,6 @@ async function main(): Promise<void> {
     providers = new ProvidersService({
       paths,
       secrets: new MemorySecretStore(),
-      workPath: () => workCommandPath(base, userHome),
     }),
   ): ChatService =>
     new ChatService({
@@ -499,7 +492,7 @@ async function main(): Promise<void> {
     // Address ledger, on a loopback provider with a throwaway key: a user address reaches the provider; an invented one
     // is the blocked tool error, never reaches it, and the answer goes on.
     await service.close();
-    const web = await startLoopbackWeb(paths, () => workCommandPath(workEnv(), userHome));
+    const web = await startLoopbackWeb(paths);
     service = make(web.webServer, workEnv(), web.providers);
     try {
       const own = (url: string): boolean => url.toLowerCase().includes(marker.toLowerCase());
@@ -702,19 +695,6 @@ async function main(): Promise<void> {
     service = make();
     await workRows(args, () => service, marker);
     await service.close();
-    if (args.finderPath === null) {
-      row('SKIP', 'packaged build: the Work PATH of an app started from Finder (U16)', 'no --finder-path');
-    } else {
-      const stubDir = join(args.home, 'smoke-bin');
-      mkdirSync(stubDir, { recursive: true });
-      writeFileSync(join(stubDir, 'firecrawl'), '#!/bin/sh\n');
-      chmodSync(join(stubDir, 'firecrawl'), 0o755);
-      writeFileSync(join(userHome, '.zshenv'), `export PATH="${stubDir}:$PATH"\n`);
-      const base = workEnv({ PATH: args.finderPath, SHELL: '/bin/zsh' });
-      service = make(undefined, base);
-      await finderPathRow(args, service, base, stubDir);
-      await service.close();
-    }
 
     // The inference token: every 8-character window, anywhere under the home.
     const windows: string[] = [];
@@ -839,48 +819,6 @@ async function workTurns(
     } catch (error) {
       row('FAIL', 'Work delete', codeOf(error));
     }
-  }
-}
-
-/** U16: the `PATH` the app predicts for a Work command, against the one a Work command prints. */
-async function finderPathRow(
-  args: Args,
-  service: ChatService,
-  base: NodeJS.ProcessEnv,
-  stubDir: string,
-): Promise<void> {
-  const predicted = await workCommandPath(base, join(args.home, 'user-home'));
-  const found = await findOnPath('firecrawl', predicted);
-  const folder = join(args.home, 'user-home', 'project');
-  try {
-    const { conversation } = await service.create({
-      mode: 'work',
-      text: 'Run the shell command `echo "$PATH"` and show me its output.',
-      cwd: folder,
-      modelId: args.model,
-    });
-    const view = await runTurn(
-      service,
-      conversation.id,
-      async () => {},
-      TURN_MS,
-      (card) =>
-        card.kind === 'permission' && card.command !== null && card.command.includes('PATH')
-          ? { optionId: 'allow-once' }
-          : { optionId: 'reject-once' },
-    );
-    const output = toolsOf(view)
-      .map((t) => t.output ?? '')
-      .join(' ');
-    const held = predicted !== undefined && output.includes(predicted);
-    const stubOn = predicted !== undefined && predicted.split(':').includes(stubDir);
-    check(
-      held && stubOn && found === join(stubDir, 'firecrawl'),
-      'packaged build: the Work PATH of an app started from Finder (U16)',
-      `predicted ${held ? 'in' : 'not in'} the printed PATH; stub folder ${stubOn ? 'on' : 'off'} it; firecrawl ${found === null ? 'not found' : found === join(stubDir, 'firecrawl') ? 'the stub' : 'elsewhere'}; outcome ${view.outcome ?? 'none'}`,
-    );
-  } catch (error) {
-    row('FAIL', 'packaged build: the Work PATH (U16)', codeOf(error));
   }
 }
 

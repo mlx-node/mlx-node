@@ -604,8 +604,6 @@ function durationOf(entry: { ts: number; endTs?: number }): number | null {
   return entry.endTs !== undefined && entry.ts > 0 ? entry.endTs - entry.ts : null;
 }
 
-const NONE_NOT_ALLOWED: ReadonlySet<TranscriptEntry> = new Set();
-
 const SEARCH_MARK = <Search size={14} strokeWidth={1.75} />;
 const PAGE_MARK = <FileText size={14} strokeWidth={1.75} />;
 const PROVIDER_GLYPHS: Readonly<Record<string, ReactElement>> = {
@@ -1404,7 +1402,7 @@ interface ToolRowProps {
   tempRoot: string | null;
   /** Why the app refused this call; null for any call but the turn's refused one. */
   refusal: Refusal | null;
-  /** Chat: the user did not allow this web call on its card. */
+  /** The user did not allow this web call on its card. */
   notAllowed: boolean;
   allowed: AllowedMark | undefined;
   denied: DeniedMark | undefined;
@@ -1434,7 +1432,7 @@ function sameToolRow(a: ToolRowProps, b: ToolRowProps): boolean {
 const ToolRow = memo(function ToolRow(props: ToolRowProps): ReactElement {
   const { entry, at, mode, refusal, folder, names } = props;
   const gmail = useMemo(() => gmailCallOf(entry), [entry]);
-  const web = useMemo(() => (mode === 'chat' ? webCallOf(entry) : null), [mode, entry]);
+  const web = useMemo(() => webCallOf(entry), [entry]);
   const work = useMemo(() => (mode === 'work' ? workCallOf(entry, folder) : null), [mode, entry, folder]);
   const form = useMemo(
     () => (mode === 'work' && refusal === null ? workflowFormOf(entry, names) : null),
@@ -1521,7 +1519,7 @@ function toolMark(row: ToolRowProps): { key: string; icon: ReactNode } {
     const brand = program === null ? null : programBrand(program);
     return { key: brand === null ? 'run' : `run:${brand}`, icon: <CommandMark command={command} /> };
   }
-  const web = mode === 'chat' ? webCallOf(entry) : null;
+  const web = webCallOf(entry);
   if (web !== null) return webMark(web.call, web.result);
   return { key: `tool:${entry.name}`, icon: GENERIC_MARK };
 }
@@ -1834,10 +1832,7 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
   });
 
   const finished = !running;
-  const sources = useMemo(
-    () => (finished && mode === 'chat' ? turnSources(turn.entries) : []),
-    [finished, mode, turn.entries],
-  );
+  const sources = useMemo(() => (finished ? turnSources(turn.entries) : []), [finished, turn.entries]);
   const lastAnswer = useMemo(() => {
     for (let i = turn.entries.length - 1; i >= 0; i -= 1) if (turn.entries[i]!.kind === 'assistant') return i;
     return -1;
@@ -1877,10 +1872,7 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
   );
 
   const refused = useMemo(() => refusedCall(turn.entries, props.endOutcome), [props.endOutcome, turn.entries]);
-  const notAllowed = useMemo(
-    () => (mode === 'chat' ? notAllowedCalls(turn.entries) : NONE_NOT_ALLOWED),
-    [mode, turn.entries],
-  );
+  const notAllowed = useMemo(() => notAllowedCalls(turn.entries), [turn.entries]);
   const places = useContext(RunsAtContext);
   const pdfThread = useContext(PdfContext);
   const folds = useMemo(() => pictureFolds(turn.entries, turn.start), [turn.entries, turn.start]);

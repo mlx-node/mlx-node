@@ -10,6 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import { renameSync, unlinkSync, writeFileSync } from 'node:fs';
 
+import { webGateFileText, type WebGateState } from '../web/gate-file.js';
 import { ledgerFileText, normalizeAddress } from '../web/ledger-file.js';
 
 const TRAILING_PUNCTUATION = '.,;:!?)]';
@@ -179,5 +180,31 @@ export function writeLedgerFile(path: string, members: Iterable<string>): void {
     } catch {
       // Renamed: nothing left.
     }
+  }
+}
+
+/** Temp file and rename in the same folder, mode 0600, synchronous: the next `mlx_web` call may read it right after. */
+export function writeGateFile(path: string, state: WebGateState): void {
+  const temp = `${path}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temp, webGateFileText(state), { mode: 0o600, flag: 'wx' });
+    renameSyncWithWinRetry(temp, path);
+  } finally {
+    try {
+      unlinkSync(temp);
+    } catch {
+      // Renamed: nothing left.
+    }
+  }
+}
+
+/** False when the gate write failed; callers must fail closed. */
+export function saveGateFile(path: string | null, state: WebGateState): boolean {
+  if (path === null) return true;
+  try {
+    writeGateFile(path, state);
+    return true;
+  } catch {
+    return false;
   }
 }

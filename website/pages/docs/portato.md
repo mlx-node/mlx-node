@@ -34,7 +34,7 @@ Chat talks to a local model. It has no shell and no file access. It sees only wh
 - Attach text files, pictures and PDFs of up to 20 pages with ⌘U, paste or drop. Pictures and PDFs need a model that takes images.
 - Code in an answer is colored by language.
 - Pick the thinking level (Off, Low, Medium, High) in the model picker, for models that have one.
-- Web search is off until you choose a provider under **Web Search** and enter your own key.
+- Web search is off until you choose a provider under **Web Search** (DuckDuckGo needs no key; other providers use your own key).
 
 ## Work {#work}
 
@@ -43,6 +43,7 @@ Work runs the same agent in a folder you choose. There it can read and edit file
 - The agent can propose a plan first. You approve it or send feedback.
 - Each edit is shown as a diff.
 - You can queue messages while an answer is running.
+- Web search uses the same provider as Chat; API keys stay out of the shell.
 
 ## Permission modes
 

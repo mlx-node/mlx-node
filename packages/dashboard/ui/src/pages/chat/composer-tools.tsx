@@ -407,7 +407,7 @@ export interface CrawlerChoices {
   caption: Caption;
 }
 
-/** Who reads pages for Chat when the crawler is off. */
+/** Who reads pages when the crawler is off. */
 function offNote(search: SearchProviderId | null): string {
   if (search === null) return CHAT.crawlerOffNone;
   if (search === 'brave') return CHAT.crawlerOffExcerpts;
@@ -468,25 +468,6 @@ export function crawlerChoices(providers: ChatHostState['providers'], panel: Cra
       ? { text: panel.error, tone: 'danger' }
       : readCaption(providers, body, panel.read, CHAT.crawlerPending);
   return { rows: [firecrawl, off], note, caption };
-}
-
-/** Work: the search provider's skills, or its keyless built-in tools. */
-function searchWork(data: ProvidersResponse): string {
-  if (data.search === 'duckduckgo' && data.fetch === 'direct') return PROVIDERS.workDirect;
-  const provider = data.search === null ? undefined : data.providers.find((p) => p.id === data.search);
-  if (provider === undefined || !provider.skill.installed || provider.skill.names.length === 0) return CHAT.webWorkNone;
-  const n = provider.skill.names.length;
-  return fill(CHAT.webWork, { skills: `${n} ${providerName(provider.id)} ${n === 1 ? 'skill' : 'skills'}` });
-}
-
-/** Work: the Firecrawl skills, or the keyless built-in page reader. */
-function crawlerWork(data: ProvidersResponse): string {
-  if (!data.firecrawl && data.search === 'duckduckgo' && data.fetch === 'direct') return PROVIDERS.workDirect;
-  if (!data.firecrawl) return CHAT.crawlerWorkOff;
-  const state = firecrawlState(data);
-  if (state === undefined || !state.skill.installed || state.skill.names.length === 0) return CHAT.crawlerWorkMissing;
-  if (state.work.missing !== null) return CHAT.crawlerWorkNoCli;
-  return fill(CHAT.crawlerWorkKey, { n: state.skill.names.length });
 }
 
 function useMounted(): { readonly current: boolean } {
@@ -585,8 +566,6 @@ function switchFailure(error: unknown, search: SearchProviderId | null): string 
 
 interface WebPanel {
   choices: WebChoices | null;
-  /** Work: the skills Work gets, from the same body. */
-  work: string | null;
   pick: (search: SearchProviderId | null) => void;
   setPanelOpen: (open: boolean) => void;
 }
@@ -596,7 +575,6 @@ function useWebPanel(
   providersRead: ProvidersRead,
   open: boolean,
   providers: ChatHostState['providers'] | null,
-  mode: ChatMode,
 ): WebPanel {
   const { body, read, vanished, clearVanished, load, begin, take } = providersRead;
   /** `seen`: the host summary when the reply landed; absent while the write runs. */
@@ -667,7 +645,7 @@ function useWebPanel(
           error,
           vanished,
         });
-  return { choices, work: mode === 'work' && body !== null ? searchWork(body) : null, pick, setPanelOpen };
+  return { choices, pick, setPanelOpen };
 }
 
 function crawlerFailure(error: unknown, target: CrawlerValue): string {
@@ -680,20 +658,17 @@ function crawlerFailure(error: unknown, target: CrawlerValue): string {
 
 interface CrawlerPanel {
   choices: CrawlerChoices | null;
-  /** Work: the Firecrawl skills Work gets, from the same body. */
-  work: string | null;
   pick: (target: CrawlerValue) => void;
 }
 
 /**
  * The crawler panel on top of the shared read. A pick writes `firecrawl`, never `search`, and is busy until the host
- * summary shows it, because the reply can wait seconds for the Work PATH.
+ * summary shows it.
  */
 function useCrawlerPanel(
   providersRead: ProvidersRead,
   open: boolean,
   providers: ChatHostState['providers'] | null,
-  mode: ChatMode,
 ): CrawlerPanel {
   const { body, read, load, begin, take } = providersRead;
   const [busy, setBusy] = useState<CrawlerValue | null>(null);
@@ -728,7 +703,7 @@ function useCrawlerPanel(
   };
 
   const choices = providers === null ? null : crawlerChoices(providers, { body, read, busy, error });
-  return { choices, work: mode === 'work' && body !== null ? crawlerWork(body) : null, pick };
+  return { choices, pick };
 }
 
 const CAPTION_TONE = { danger: 'text-danger', warning: 'text-warning', secondary: 'text-secondary' } as const;
@@ -752,13 +727,8 @@ function PanelCaption({ caption }: { caption: Caption }): ReactElement {
   );
 }
 
-/** Work: what Work gets, under a panel's list. */
-function WorkLine({ text }: { text: string | null }): ReactElement | null {
-  return text !== null ? <p className="m-0 px-2.5 py-1.5 text-caption text-secondary">{text}</p> : null;
-}
-
-/** The web search panel: a caption, the provider list with the settings row, and in Work the skills line. */
-function WebSearchPanel({ choices, work, pick, setPanelOpen }: WebPanel & { choices: WebChoices }): ReactElement {
+/** The web search panel: a caption and the provider list with the settings row. */
+function WebSearchPanel({ choices, pick, setPanelOpen }: WebPanel & { choices: WebChoices }): ReactElement {
   const navigate = useNavigate();
   usePanelOpen(setPanelOpen);
   return (
@@ -782,13 +752,12 @@ function WebSearchPanel({ choices, work, pick, setPanelOpen }: WebPanel & { choi
         <MenuSeparator />
         <MenuItem label={CHAT.webSettings} note={choices.note} onSelect={() => navigate('/providers')} />
       </MenuList>
-      <WorkLine text={work} />
     </>
   );
 }
 
-/** The crawler panel: a caption, Firecrawl and Off with the settings row, and in Work the Firecrawl line. */
-function CrawlerPanelView({ choices, work, pick }: CrawlerPanel & { choices: CrawlerChoices }): ReactElement {
+/** The crawler panel: a caption, Firecrawl and Off with the settings row. */
+function CrawlerPanelView({ choices, pick }: CrawlerPanel & { choices: CrawlerChoices }): ReactElement {
   const navigate = useNavigate();
   return (
     <>
@@ -812,7 +781,6 @@ function CrawlerPanelView({ choices, work, pick }: CrawlerPanel & { choices: Cra
         <MenuSeparator />
         <MenuItem label={CHAT.webSettings} note={choices.note} onSelect={() => navigate('/providers')} />
       </MenuList>
-      <WorkLine text={work} />
     </>
   );
 }
@@ -1043,8 +1011,8 @@ export function ComposerMenu({
   const view = providers === null ? null : webRow(providers);
   const shown = open && view !== null;
   const providersRead = useProvidersRead(shown, providers);
-  const web = useWebPanel(providersRead, shown, providers, mode);
-  const crawler = useCrawlerPanel(providersRead, shown, providers, mode);
+  const web = useWebPanel(providersRead, shown, providers);
+  const crawler = useCrawlerPanel(providersRead, shown, providers);
   const crawl = providers === null ? null : crawlerRow(providers, providersRead.body);
   const mail = gmail === null ? null : gmailRow(gmail, mode);
   useHotkeys([

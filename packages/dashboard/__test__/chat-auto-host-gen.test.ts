@@ -399,7 +399,6 @@ describe('what ps shows of the app', () => {
       mode: 'chat',
       providers: noProviders({
         chatWeb: () => ({ searchProvider: 'brave', searchKey: key, fetchProvider: 'none', fetchKey: '' }),
-        workKeys: () => ({ BRAVE_API_KEY: key }),
         secretNeedles: () => [key],
       }),
       spawn: (command) => {

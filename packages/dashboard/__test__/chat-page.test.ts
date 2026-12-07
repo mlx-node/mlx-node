@@ -280,9 +280,6 @@ function providersBody(
       check: id === 'firecrawl' ? null : (keys[id] ?? null),
       checkedAt: null,
       selected: id === search,
-      keyEnv: [],
-      skill: { installed: id === search, names: [], upstream: null },
-      work: { ready: id === search, missing: null },
       facts: null,
     })),
     chatSkill: { installed: true },
@@ -3052,8 +3049,8 @@ describe('Chat page: the crawler', () => {
     // The Off note follows the search provider of the host summary, with the Web Search page's words.
     const offNote = (search: SearchProviderId | null): string | undefined =>
       crawlerChoices(crawlSummary('off', search), idle).rows[1]!.note;
-    expect(offNote('exa')).toBe('Exa reads pages for Chat.');
-    expect(offNote('deepseek')).toBe('DeepSeek reads pages for Chat.');
+    expect(offNote('exa')).toBe('Exa reads pages.');
+    expect(offNote('deepseek')).toBe('DeepSeek reads pages.');
     expect(offNote('brave')).toBe(CHAT.crawlerOffExcerpts);
     expect(offNote(null)).toBe(CHAT.crawlerOffNone);
     expect([CHAT.crawlerOffReads, CHAT.crawlerOffExcerpts, CHAT.crawlerOffNone]).toEqual([

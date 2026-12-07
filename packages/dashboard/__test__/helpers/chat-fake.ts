@@ -172,11 +172,10 @@ export interface FakeHost {
   close(): Promise<void>;
 }
 
-/** A provider source with no provider: the web tools answer `not-configured`, Work gets no key. */
+/** A provider source with no provider: the web tools answer `not-configured`. */
 export function noProviders(overrides: Partial<ProviderSource> = {}): ProviderSource {
   return {
     chatWeb: () => ({ searchProvider: 'none', searchKey: '', fetchProvider: 'none', fetchKey: '' }),
-    workKeys: () => ({}),
     workPluginDirs: () => [],
     secretNeedles: () => [],
     keysKnown: () => true,
@@ -193,17 +192,16 @@ export function noProviders(overrides: Partial<ProviderSource> = {}): ProviderSo
 /** A fetch that never reaches the network: unit tests have none. */
 export const NO_NETWORK: typeof fetch = () => Promise.reject(new Error('no network in tests'));
 
-/** The real providers service on a memory store, with no network and an empty `PATH`. */
+/** The real providers service on a memory store, with no network. */
 export function memoryProviders(
   paths: ChatPaths,
-  options: { secrets?: SecretStore; skillsDir?: string; fetch?: typeof fetch; workPath?: string } = {},
+  options: { secrets?: SecretStore; skillsDir?: string; fetch?: typeof fetch } = {},
 ): ProvidersService {
   return new ProvidersService({
     paths,
     secrets: options.secrets ?? new MemorySecretStore(),
     skillsDir: options.skillsDir,
     fetch: options.fetch ?? NO_NETWORK,
-    workPath: () => options.workPath ?? '',
   });
 }
 

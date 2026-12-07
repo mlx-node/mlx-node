@@ -112,6 +112,8 @@ export interface GmailHooks {
   servedChanged(): void;
   /** Anything in {@link GmailState} changed: the host state is pushed to the page. */
   stateChanged(): void;
+  /** A live `mlx_gmail` session key just read mail (fires before the broker sends the reply; false refuses delivery). */
+  mailRead?(key: string): boolean | void;
 }
 
 interface ActiveSignIn {
@@ -232,6 +234,7 @@ export class GmailService implements GmailSource {
       dir: options.paths.brokerDir,
       platform: options.platform,
       answer: (session, request, signal) => this.answer(session, request, signal),
+      onMailRead: (key) => this.hooks.mailRead?.(key),
     });
   }
 
@@ -258,6 +261,14 @@ export class GmailService implements GmailSource {
 
   asksBeforeWeb(): boolean {
     return this.settings.askBeforeWeb;
+  }
+
+  hasReadMail(key: string | null): boolean {
+    return this.broker.hasReadMail(key);
+  }
+
+  clearMailRead(key: string | null): void {
+    this.broker.clearMailRead(key);
   }
 
   /**
@@ -453,25 +464,30 @@ export class GmailService implements GmailSource {
     await this.start();
     return this.exclusive(async () => {
       if (this.held().length === 0) throw sendError('not-connected');
-      let targets = this.held().filter((entry) => !entry.ended);
+      let targetEmail: string | null = null;
       if (input.account !== undefined) {
         const entry = this.entry(input.account);
         if (entry === undefined) throw sendError('not-connected');
-        targets = entry.ended ? [] : [entry];
+        targetEmail = entry.email;
       }
       const before = this.servedKey();
-      const previous = this.snapshot();
+      const next = this.snapshot();
+      const targets =
+        targetEmail === null
+          ? next.accounts.filter((entry) => isAccount(entry) && !entry.ended)
+          : next.accounts.filter((entry) => isAccount(entry) && !entry.ended && entry.email === targetEmail);
       for (const entry of targets) {
         if (input.useInChat !== undefined) entry.useInChat = input.useInChat;
         if (input.useInWork !== undefined) entry.useInWork = input.useInWork;
       }
-      if (input.askBeforeWeb !== undefined) this.settings.askBeforeWeb = input.askBeforeWeb;
+      if (input.askBeforeWeb !== undefined) next.askBeforeWeb = input.askBeforeWeb;
       try {
-        await writeGmailSettings(this.opts.paths.settings, this.settings);
+        await writeGmailSettings(this.opts.paths.settings, next);
       } catch {
-        this.settings = previous;
         throw new ApiError('E_INTERNAL', 'The Gmail setting could not be saved.');
       }
+      this.settings = next;
+      if (input.askBeforeWeb !== undefined) this.hooks.stateChanged();
       for (const email of this.dueAccounts(FRESH_MARGIN_MS)) await this.refreshNow(email);
       for (const entry of this.held()) this.scheduleRefresh(entry.email, this.opts.refreshEveryMs ?? REFRESH_EVERY_MS);
       this.afterServed(before);
@@ -1313,7 +1329,10 @@ export class GmailService implements GmailSource {
         signal: callSignal,
       });
       if (!this.accounts(session.mode).includes(account)) return formatErrorText('needs-token');
-      if (text.startsWith('GMAIL_THREAD ')) session.remember(request.threadId, account);
+      if (text.startsWith('GMAIL_THREAD ')) {
+        session.remember(request.threadId, account);
+        session.markMailRead();
+      }
       return text;
     }
     if (request.account !== null && !on.includes(request.account)) return formatErrorText('unknown-account', on);
@@ -1346,6 +1365,7 @@ export class GmailService implements GmailSource {
     }
     const kept = found.slice(0, request.max);
     for (const { account, hit } of kept) session.remember(hit.threadId, account);
+    session.markMailRead();
     return searchText(
       request.query,
       kept.map(({ account, hit: { at: _at, ...hit } }) => ({ ...hit, account: several ? account : null })),

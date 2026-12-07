@@ -659,7 +659,15 @@ export class ChatService {
         this.hosts.work.markStale();
         this.scheduleState();
       },
-      stateChanged: () => this.scheduleState(),
+      stateChanged: () => {
+        this.hosts.work.syncWebGuard();
+        this.scheduleState();
+      },
+      mailRead: (key) => {
+        const chatOk = this.hosts.chat.markMailReadByKey(key);
+        const workOk = this.hosts.work.markMailReadByKey(key);
+        return chatOk && workOk;
+      },
     });
     const skillsDir = options.skillsDir ?? defaultSkillsDir();
     let chatSkills: ChatPromptSkills | undefined;
@@ -2390,25 +2398,27 @@ export class ChatService {
   }
 
   /**
-   * An MCP form the host refused comes back as `fields`; its card stays open. Chat has only web cards: Always allow
-   * saves the Gmail setting first (a failed save leaves the card open), then allows the call.
+   * An MCP form the host refused comes back as `fields`; its card stays open. Always allow on a web card (Chat or
+   * Work) saves the Gmail setting first (a failed save leaves the card open), then allows the call. Chat has only web
+   * cards.
    */
   async answer(id: string, interactionId: string, input: InteractionAnswerInput): Promise<InteractionAnswerResult> {
     const conversation = await this.known(id);
-    if (conversation.info.mode === 'chat') {
-      const host = this.hosts.chat;
-      if (!('web' in input) || !host.openInteractions(id).some((i) => i.id === interactionId && i.kind === 'web')) {
+    if ('web' in input) {
+      const host = this.hosts[conversation.info.mode];
+      if (!host.openInteractions(id).some((i) => i.id === interactionId && i.kind === 'web')) {
         throw ApiError.notFound('No such request.');
       }
       if (input.web === 'always') {
         const gmail = this.opts.gmail;
         if (gmail === undefined) throw ApiError.notFound('No such request.');
         await gmail.allowWebAlways();
+        this.hosts.work.syncWebGuard();
       }
       host.answerWeb(id, interactionId, input.web === 'deny' ? 'deny' : 'allow');
       return {};
     }
-    if ('web' in input) throw ApiError.notFound('No such request.');
+    if (conversation.info.mode === 'chat') throw ApiError.notFound('No such request.');
     if ('never' in input) return this.answerNever(conversation, interactionId, input.never);
     if ('mcp' in input) {
       const fields = this.hosts.work.answerElicit(id, interactionId, input);
@@ -2742,8 +2752,9 @@ export class ChatService {
 
   /**
    * The move to Bypass answers each open permission card it covers, one at a time: its history line, then the
-   * reply, then its mark. A card that offers neither `allow-once` nor `reject-once` is withdrawn; a plan card and a
-   * card with `reject-once` only stay. A failed line moves the conversation to Ask; a move down stops the loop.
+   * reply, then its mark. A card that offers neither `allow-once` nor `reject-once` is withdrawn; a plan card, a
+   * card with `reject-once` only, and a helper `mlx_web` card waiting for post-mail consent stay. A failed line moves
+   * the conversation to Ask; a move down stops the loop.
    */
   private async allowOpenCards(conversation: Conversation, cards: Interaction[], epoch: number): Promise<void> {
     const id = conversation.info.id;
@@ -2756,6 +2767,7 @@ export class ChatService {
         continue;
       }
       if (!once) continue;
+      if (!host.canAllowOpen(id, card.id)) continue;
       const mark: AllowedMark = {
         kind: 'allowed',
         at: this.now(),
@@ -3916,8 +3928,8 @@ export class ChatService {
       onModeMarked: (id, mark) => this.modeMarked(id, mark),
       onModeWithdrawn: (id, mark) => this.modeWithdrawn(id, mark),
       onRuleDenied: (id, denied) => void this.ruleDenied(id, denied),
-      // Chat: what the model was told of a web call the user did not allow; the agent keeps the note in the session
-      // and sends no live copy.
+      // What the model was told of a web call the user did not allow (Chat or Work); the agent keeps the note in the
+      // session and sends no live copy.
       onWebDenied: (id, note) => conv(id)?.noteSent(note),
       onCold: (ids) => {
         for (const id of ids) {

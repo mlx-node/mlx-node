@@ -44,7 +44,7 @@ import { MAX_BUCKETS, runtimeBucketSql } from './api/sql.js';
 import { AppUpdateFeed, readAppUpdateState, type AppUpdateAction } from './app-update.js';
 import { launchFromProbe, type HostTimings } from './chat/agent/agent-host.js';
 import type { EndpointReader } from './chat/agent/endpoint.js';
-import { needsLoginPath, resolveLoginPath, withLoginPath } from './chat/agent/login-path.js';
+import { needsLoginPath, resolveLoginPath } from './chat/agent/login-path.js';
 import type { AllowedRoot } from './chat/agent/roots.js';
 import { createMessage } from './chat/agent/select-model.js';
 import { readGoogleClient, type GoogleClient } from './chat/gmail-account/oauth.js';
@@ -57,7 +57,6 @@ import type { ProviderId } from './chat/providers/types.js';
 import { redactDeep, redactEntry } from './chat/redact.js';
 import { noBody } from './chat/route-input.js';
 import { ChatService, webServerScript, type AgentResolution } from './chat/service.js';
-import { readPathEnv } from './chat/skills/cli-check.js';
 import type { AppEnd, ChatHostEvent, ConversationEvent } from './chat/types.js';
 import type { GitDeps } from './chat/work-git.js';
 import { CodingAgentsService } from './coding-agents.js';
@@ -167,12 +166,6 @@ export interface ChatRuntimeOptions {
   homeDir?: string;
   /** Work: the environment the agent inherits. Default: this process's. Tests and the dev harness pass a throwaway home. */
   baseEnv?: NodeJS.ProcessEnv;
-  /**
-   * Work: the `PATH` a command of the agent gets, for `baseEnv` (with the login `PATH` first in the app, as the agent
-   * gets it) and `homeDir`. Default: the `PATH` of that env. The
-   * Control Panel passes `workCommandPath`, which asks the user's login shell.
-   */
-  workPath?: (base: NodeJS.ProcessEnv, home: string) => string | undefined | Promise<string | undefined>;
   /** Work: the shell asked for the login `PATH` in the app. Default: the user record's. Tests pass a fake. */
   loginShell?: string;
   /** Work: the temp roots Auto covers. Default: `/tmp` when the resolver accepts it. Tests pass `[]` or a throwaway root. */
@@ -618,10 +611,6 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     paths,
     secrets: chatOpts.secrets ?? new KeyringSecretStore(),
     baseUrls: chatOpts.providerBaseUrls,
-    workPath: async () => {
-      const base = withLoginPath(workBase, await workLoginPath);
-      return chatOpts.workPath === undefined ? readPathEnv(base) : chatOpts.workPath(base, workHome);
-    },
   });
   const gmailOpts = chatOpts.gmail ?? {};
   const gmailControl = opts.gmailControl;

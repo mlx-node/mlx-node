@@ -121,13 +121,27 @@ function keyHash(key: string): string {
   return createHash('sha256').update(key, 'ascii').digest('hex');
 }
 
-/** What the host knows of one session's `mlx_gmail`: its mode, and the account of each thread it found or read. */
+/** What the host knows of one session's `mlx_gmail`: its mode, whether it read mail, and the account of each thread it found or read. */
 export class BrokerSession {
   readonly mode: ChatMode;
   private readonly threads = new Map<string, string>();
+  private readMail = false;
 
   constructor(mode: ChatMode) {
     this.mode = mode;
+  }
+
+  /** Whether this session has read mail (a search or thread read) since it started or last cleared. */
+  get hasReadMail(): boolean {
+    return this.readMail;
+  }
+
+  markMailRead(): void {
+    this.readMail = true;
+  }
+
+  clearMailRead(): void {
+    this.readMail = false;
   }
 
   /** The account a search or read of this session found `threadId` in. */
@@ -151,6 +165,11 @@ export interface BrokerOptions {
   platform?: NodeJS.Platform;
   /** One call for a live key; `signal` aborts when the client goes, the budget ends, or the host quits. */
   answer: (session: BrokerSession, request: BrokerRequest, signal: AbortSignal) => Promise<string>;
+  /**
+   * Called right after a session's mail read succeeds, before the socket reply reaches `mlx_gmail`.
+   * Returning `false` (or throwing) refuses to deliver the mail text (fail closed).
+   */
+  onMailRead?: (key: string) => boolean | void;
 }
 
 export class GmailBroker {
@@ -201,6 +220,18 @@ export class GmailBroker {
   /** The live keys: redaction needles. */
   liveKeys(): string[] {
     return [...this.keys.values()].map((entry) => entry.key);
+  }
+
+  /** Whether the live session holding `key` has read mail through the broker. */
+  hasReadMail(key: string | null): boolean {
+    if (key === null) return false;
+    return this.keys.get(keyHash(key))?.session.hasReadMail === true;
+  }
+
+  /** Clears broker-level mail-read state for `key` (e.g. after a rewind removes earlier mail reads). */
+  clearMailRead(key: string | null): void {
+    if (key === null) return;
+    this.keys.get(keyHash(key))?.session.clearMailRead();
   }
 
   /** Revokes every key, ends every connection (aborting its Google calls), and removes the endpoint. */
@@ -300,6 +331,7 @@ export class GmailBroker {
     else if (entry === undefined) text = formatErrorText('needs-token');
     else if (this.reads >= READS_IN_FLIGHT_MAX) text = formatErrorText('rate-limited');
     else {
+      const wasRead = entry.session.hasReadMail;
       this.reads += 1;
       try {
         const signal = AbortSignal.any([gone, AbortSignal.timeout(HOST_READ_MS)]);
@@ -309,6 +341,18 @@ export class GmailBroker {
       }
       // A key revoked while Google answered (Gmail turned off, Disconnect, quit) gets no mail.
       if (!this.keys.has(keyHash(ask.key))) text = formatErrorText('needs-token');
+      else if (!wasRead && entry.session.hasReadMail) {
+        let allowed = true;
+        try {
+          allowed = this.opts.onMailRead?.(entry.key) !== false;
+        } catch {
+          allowed = false;
+        }
+        if (!allowed) {
+          entry.session.clearMailRead();
+          text = formatErrorText('gmail-error');
+        }
+      }
     }
     if (!socket.destroyed) socket.end(replyLine(text));
   }

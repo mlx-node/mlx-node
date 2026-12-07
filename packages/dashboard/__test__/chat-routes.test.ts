@@ -1022,7 +1022,10 @@ describe('Chat routes — Work', () => {
     }
 
     it('a whole provider key, in the output and in the title the list routes carry', async () => {
-      const { id, detail } = await printed(() => {}, `print ${KEY}`);
+      const { id, detail } = await printed((p) => {
+        delete p.outputEnv;
+        p.output = `EXA_API_KEY=${KEY}`;
+      }, `print ${KEY}`);
       expect(detail.session.title).toBe('print [redacted]');
       expect(JSON.stringify(detail)).not.toContain(KEY);
       expect(JSON.stringify(detail)).toContain('EXA_API_KEY=[redacted]');

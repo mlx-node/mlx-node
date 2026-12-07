@@ -197,10 +197,10 @@ export default function PrivacyPage() {
                   Portato server.
                 </li>
                 <li>
-                  Web search after a mail read, in Chat. After a conversation has read mail, each web search or page
-                  read waits for you. A card shows exactly what will be sent and the provider it goes to. If you click
-                  Allow, it goes to the web provider that you picked. If you click Always allow, these checks stop for
-                  every Chat conversation. You can turn them on again with Ask before web search in Settings ›
+                  Web search after a mail read, in Chat and Work. After a conversation has read mail, each web search or
+                  page read waits for you. A card shows exactly what will be sent and the provider it goes to. If you
+                  click Allow, it goes to the web provider that you picked. If you click Always allow, these checks stop
+                  for every conversation. You can turn them on again with Ask before web search in Settings ›
                   Integrations › Gmail. With the checks off, a harmful email could make the model put mail text in a web
                   search.
                 </li>

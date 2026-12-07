@@ -77,7 +77,6 @@ export default function Providers(): ReactElement {
   const data = state.data;
   const [busy, setBusy] = useState<Busy>(null);
   const [progress, setProgress] = useState<Progress | null>(null);
-  const [installFailed, setInstallFailed] = useState<{ corrupt: boolean; input: ProviderSelectionInput } | null>(null);
   const [gone, setGone] = useState<ProviderId | null>(null);
   const [status, setStatus] = useState('');
   const [checkingAll, setCheckingAll] = useState(false);
@@ -197,7 +196,6 @@ export default function Providers(): ReactElement {
   const select = useCallback(
     async (input: ProviderSelectionInput): Promise<void> => {
       setBusy({ kind: 'select', input });
-      setInstallFailed(null);
       try {
         const reply = await mutate<ProvidersResponse>('PUT', '/providers/selection', input);
         if (active.current) apply(reply);
@@ -208,7 +206,7 @@ export default function Providers(): ReactElement {
           const id: ProviderId | null = input.search ?? (input.firecrawl === true ? 'firecrawl' : null);
           toast.error(id === null ? PROVIDERS.failed : fill(PROVIDERS.needKey, { provider: providerName(id) }));
         } else if (reasonOf(error) !== 'keychain-unavailable') {
-          setInstallFailed({ corrupt: reasonOf(error) === 'skill-bundle-corrupt', input });
+          toast.error(PROVIDERS.failed);
         }
       } finally {
         settle();
@@ -330,25 +328,6 @@ export default function Providers(): ReactElement {
             progress={progress}
             onSelect={(input) => void select(input)}
           />
-
-          {installFailed !== null ? (
-            <Alert tone="danger" title={PROVIDERS.installFailedTitle}>
-              <span className="grid justify-items-start gap-2">
-                <span>{installFailed.corrupt ? PROVIDERS.installCorrupt : PROVIDERS.installOther}</span>
-                {installFailed.corrupt ? null : (
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    disabled={!idle}
-                    onClick={() => void select(installFailed.input)}
-                  >
-                    {PROVIDERS.tryAgain}
-                  </Button>
-                )}
-              </span>
-            </Alert>
-          ) : null}
 
           <Alert tone="info" title={PROVIDERS.leavesTitle}>
             {PROVIDERS.leavesText}
