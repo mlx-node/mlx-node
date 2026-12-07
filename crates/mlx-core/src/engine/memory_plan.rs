@@ -24,9 +24,17 @@ pub(crate) const RUNTIME_OVERHEAD_RESERVE_BYTES: u64 = 512 * MIB;
 #[doc(hidden)]
 pub const RUNTIME_OVERHEAD_RESERVE_BYTES: u64 = 512 * MIB;
 /// Splash `ExecutionLimits::speculativeScratchTokens`.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) const SPECULATIVE_SCRATCH_TOKENS: u64 = 7;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const SPECULATIVE_SCRATCH_TOKENS: u64 = 7;
 /// Tokens of one KV page (Splash `kv::kPageTokens`).
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) const KV_PAGE_TOKENS: u64 = 32;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const KV_PAGE_TOKENS: u64 = 32;
 /// Splash `ExecutionLimits::warmupKvPages`.
 const WARMUP_KV_PAGES: u64 = 64;
 /// Splash `kExtentRegionAlignmentBytes`.
@@ -38,7 +46,11 @@ pub(crate) const EXTENT_TARGET_BYTES: u64 = 128 * MIB;
 const ATTENTION_BLOCK_TOKENS: u64 = 4;
 /// Splash `kResidentAllowanceTokens`: the context a target keeps resident
 /// before its streamed stores take the rest of the budget.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) const RESIDENT_ALLOWANCE_TOKENS: u32 = 65_536;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const RESIDENT_ALLOWANCE_TOKENS: u32 = 65_536;
 /// Splash `kTableShareTokens`: the prompt whose table rows an automatic row
 /// cache holds.
 pub(crate) const TABLE_SHARE_TOKENS: u64 = 128 * 1024;
@@ -253,7 +265,28 @@ pub(crate) fn resolve_kv_format(
 /// Resolve the GPU working-set bound from the backend's recommended working
 /// set, falling back to `cuda_total_bytes` on non-Metal CUDA hosts when the
 /// recommended working set query reports `None`/0.
+#[cfg(not(feature = "test-hooks"))]
 fn resolve_working_set(
+    recommended: Option<u64>,
+    has_metal: bool,
+    has_cuda: bool,
+    cuda_total_bytes: u64,
+) -> Option<u64> {
+    resolve_working_set_inner(recommended, has_metal, has_cuda, cuda_total_bytes)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn resolve_working_set(
+    recommended: Option<u64>,
+    has_metal: bool,
+    has_cuda: bool,
+    cuda_total_bytes: u64,
+) -> Option<u64> {
+    resolve_working_set_inner(recommended, has_metal, has_cuda, cuda_total_bytes)
+}
+
+fn resolve_working_set_inner(
     recommended: Option<u64>,
     has_metal: bool,
     has_cuda: bool,
@@ -269,7 +302,18 @@ fn resolve_working_set(
     })
 }
 
+#[cfg(not(feature = "test-hooks"))]
 fn effective_working_set() -> Option<u64> {
+    effective_working_set_inner()
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn effective_working_set() -> Option<u64> {
+    effective_working_set_inner()
+}
+
+fn effective_working_set_inner() -> Option<u64> {
     resolve_working_set(
         recommended_working_set(),
         crate::accelerator::host_has_metal(),
@@ -439,7 +483,18 @@ impl KvLayout {
 
     /// The layout with a block index of `dimension` per page
     /// (`Layout::indexDimension`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn with_index(self, dimension: u64) -> Self {
+        self.with_index_inner(dimension)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn with_index(self, dimension: u64) -> Self {
+        self.with_index_inner(dimension)
+    }
+
+    fn with_index_inner(self, dimension: u64) -> Self {
         Self {
             index_dimension: dimension,
             ..self
@@ -509,7 +564,18 @@ impl KvLayout {
     }
 
     /// `maximumExtentPages`.
+    #[cfg(not(feature = "test-hooks"))]
     fn maximum_extent_pages(&self) -> u64 {
+        self.maximum_extent_pages_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn maximum_extent_pages(&self) -> u64 {
+        self.maximum_extent_pages_inner()
+    }
+
+    fn maximum_extent_pages_inner(&self) -> u64 {
         let unit = self.extent_alignment_pages() * self.page_bytes();
         if unit == 0 {
             return 0;
@@ -543,7 +609,18 @@ impl KvLayout {
 
     /// The extent and the whole-extent capacity, in pages, of `bytes`
     /// (`kvCapacityPagesFor` of `kvPagesWithin(bytes, 1)`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn capacity_of(&self, bytes: u64) -> (u64, u64) {
+        self.capacity_of_inner(bytes)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn capacity_of(&self, bytes: u64) -> (u64, u64) {
+        self.capacity_of_inner(bytes)
+    }
+
+    fn capacity_of_inner(&self, bytes: u64) -> (u64, u64) {
         let page = self.page_bytes();
         if page == 0 {
             return (0, 0);
@@ -766,7 +843,14 @@ impl PoolPlan {
     /// The pool config's `gpu_memory_mb`: `validate` refuses one under
     /// [`mlx_paged_attn::MIN_GPU_MEMORY_MB`] though the pool allocates by
     /// blocks, so a planned pool below it must still construct.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn config_mib(&self) -> u32 {
+        self.max_mib().max(mlx_paged_attn::MIN_GPU_MEMORY_MB)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn config_mib(&self) -> u32 {
         self.max_mib().max(mlx_paged_attn::MIN_GPU_MEMORY_MB)
     }
 }
@@ -921,7 +1005,18 @@ impl PlanError {
 
 /// Splash `resident`: the rows `kv_bytes` hold in whole extents, less the
 /// scratch rows.
+#[cfg(not(feature = "test-hooks"))]
 fn resident_tokens(layout: &KvLayout, kv_bytes: u64, scratch_rows: u64) -> u64 {
+    resident_tokens_inner(layout, kv_bytes, scratch_rows)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn resident_tokens(layout: &KvLayout, kv_bytes: u64, scratch_rows: u64) -> u64 {
+    resident_tokens_inner(layout, kv_bytes, scratch_rows)
+}
+
+fn resident_tokens_inner(layout: &KvLayout, kv_bytes: u64, scratch_rows: u64) -> u64 {
     let (_, capacity) = layout.capacity_of(kv_bytes);
     (capacity * KV_PAGE_TOKENS).saturating_sub(scratch_rows)
 }
@@ -956,7 +1051,8 @@ enum LaneKv<'a> {
     },
     /// Splash `KvExtent` arithmetic with no grow copy and no state: the
     /// dynamic budget less the lane and the transient.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
     Extents,
 }
 
@@ -965,7 +1061,7 @@ impl LaneKv<'_> {
     fn state_bytes(&self, window: u32) -> u64 {
         match *self {
             Self::Pool { state, .. } => state(window),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             Self::Extents => 0,
         }
     }
@@ -999,7 +1095,7 @@ impl LaneKv<'_> {
                     .saturating_sub(in_pool);
                 (blocks, kv)
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             Self::Extents => (
                 0,
                 dynamic
@@ -1048,6 +1144,12 @@ fn plan_lane(dynamic: u64, shape: &LaneShape<'_>, kv: LaneKv<'_>) -> (LanePlan, 
         minimum_bytes,
     };
     (plan, blocks)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn plan_lane_extents(dynamic: u64, shape: &LaneShape<'_>) -> (LanePlan, u64) {
+    plan_lane(dynamic, shape, LaneKv::Extents)
 }
 
 impl MemoryPlan {
@@ -1265,7 +1367,18 @@ impl MemoryPlan {
     }
 
     /// Splash's log line for a `--max-memory` above the automatic budget.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn max_memory_ignored(&self) -> Option<String> {
+        self.max_memory_ignored_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn max_memory_ignored(&self) -> Option<String> {
+        self.max_memory_ignored_inner()
+    }
+
+    fn max_memory_ignored_inner(&self) -> Option<String> {
         let max = self.footprint.max_memory_bytes?;
         (max > self.hard_budget_bytes).then(|| {
             format!(
@@ -1502,23 +1615,33 @@ impl StreamedPart {
     }
 }
 
-/// Splash `StreamedMemoryInputs` of a target that cannot spill, before any
-/// store is read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StreamedInputs {
-    pub hard: u64,
-    pub bound: MemoryBound,
-    /// What loads besides the stores, with the other models' pools and the
-    /// restore staging; the reserves are added here.
-    pub fixed: u64,
-    /// [`allowance_dynamic_bytes`] of the lanes the load serves.
-    pub allowance: u64,
-    /// The largest of those lanes' minimum dynamic bytes.
-    pub minimum_dynamic: u64,
-    pub experts: StreamedPart,
-    /// The row cache: `all` is its share, `minimum` its read staging.
-    pub rows: StreamedPart,
+mod streamed_inputs_vis {
+    use super::*;
+
+    /// Splash `StreamedMemoryInputs` of a target that cannot spill, before any
+    /// store is read.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct StreamedInputs {
+        pub hard: u64,
+        pub bound: MemoryBound,
+        /// What loads besides the stores, with the other models' pools and the
+        /// restore staging; the reserves are added here.
+        pub fixed: u64,
+        /// [`allowance_dynamic_bytes`] of the lanes the load serves.
+        pub allowance: u64,
+        /// The largest of those lanes' minimum dynamic bytes.
+        pub minimum_dynamic: u64,
+        pub experts: StreamedPart,
+        /// The row cache: `all` is its share, `minimum` its read staging.
+        pub rows: StreamedPart,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use streamed_inputs_vis::StreamedInputs;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use streamed_inputs_vis::StreamedInputs;
 
 /// Splash `StreamedMemoryPlan` of the stores: the experts whole, or the
 /// store's cap, and the row cache's bytes.
@@ -1533,7 +1656,19 @@ pub struct StorePlan {
 /// allowance; the experts load whole only where they leave it and the row
 /// share, and otherwise stream through what the allowance and the share
 /// leave; the row cache takes what the allowance leaves of its share.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn plan_streamed_store(inputs: &StreamedInputs) -> Result<StorePlan, PlanError> {
+    plan_streamed_store_inner(inputs)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[allow(private_interfaces)]
+pub fn plan_streamed_store(inputs: &StreamedInputs) -> Result<StorePlan, PlanError> {
+    plan_streamed_store_inner(inputs)
+}
+
+fn plan_streamed_store_inner(inputs: &StreamedInputs) -> Result<StorePlan, PlanError> {
     let loaded = inputs
         .fixed
         .saturating_add(PIPELINE_RESERVE_BYTES)
@@ -1565,57 +1700,4 @@ pub(crate) fn plan_streamed_store(inputs: &StreamedInputs) -> Result<StorePlan, 
         expert_cap_bytes: inputs.experts.minimum + experts_extra as u64,
         row_cache_bytes: inputs.rows.minimum + rows_extra as u64,
     })
-}
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod working_set_tests {
-    use super::*;
-
-    #[test]
-    fn resolve_working_set_uses_cuda_fallback_only_off_metal() {
-        // Metal uses recommended working set directly and never falls back to CUDA total.
-        assert_eq!(
-            resolve_working_set(Some(96 * GIB), true, false, 128 * GIB),
-            Some(96 * GIB)
-        );
-        assert_eq!(resolve_working_set(None, true, false, 128 * GIB), None);
-
-        // Non-Metal CUDA prefers recommended working set, and falls back to total_device_bytes.
-        assert_eq!(
-            resolve_working_set(Some(120 * GIB), false, true, 128 * GIB),
-            Some(120 * GIB)
-        );
-        assert_eq!(
-            resolve_working_set(None, false, true, 128 * GIB),
-            Some(128 * GIB)
-        );
-        assert_eq!(resolve_working_set(None, false, true, 0), None);
-
-        // CPU-only host has no GPU working set.
-        assert_eq!(resolve_working_set(None, false, false, 64 * GIB), None);
-    }
-
-    #[test]
-    fn automatic_hard_budget_succeeds_on_gpu_hosts() {
-        let has_metal = crate::accelerator::host_has_metal();
-        let has_cuda = crate::accelerator::host_has_cuda();
-        if has_metal || has_cuda {
-            let ws = effective_working_set().expect("GPU host should expose a working set");
-            assert!(ws > 0);
-            let budget = automatic_hard_budget().expect("automatic_hard_budget should succeed");
-            assert_eq!(budget, hard_budget_bytes(ws, None, Margin::Unguarded));
-            assert!(budget > 0);
-            if has_cuda && !has_metal {
-                assert!(
-                    recommended_working_set().is_some_and(|v| v > 0),
-                    "CUDA mlx_max_recommended_working_set_size should report device memory"
-                );
-            }
-        } else {
-            assert!(automatic_hard_budget().is_err());
-        }
-    }
 }

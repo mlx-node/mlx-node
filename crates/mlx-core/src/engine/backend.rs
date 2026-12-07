@@ -32,7 +32,11 @@ use crate::tokenizer::{ChatMessage, Qwen3Tokenizer};
 
 /// The reasoning-close tag used by every family whose template writes
 /// `</think>`; [`ChatBackend::REASONING_CLOSE_TAG`] overrides it per family.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) const REASONING_CLOSE_TAG_DEFAULT: &str = "</think>";
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const REASONING_CLOSE_TAG_DEFAULT: &str = "</think>";
 
 /// Per-step decode operations for one generation turn.
 ///
@@ -395,7 +399,15 @@ pub trait TurnTokenObserver {
 /// Default [`StreamEmitter`]: the raw ChatML streaming emission — raw
 /// per-token text gated by `include_reasoning`, plus a full-result
 /// done-chunk.
-pub(crate) struct DefaultStreamEmitter;
+mod default_stream_emitter_vis {
+    pub struct DefaultStreamEmitter;
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use default_stream_emitter_vis::DefaultStreamEmitter;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use default_stream_emitter_vis::DefaultStreamEmitter;
 
 impl DefaultStreamEmitter {
     fn emit_text(text: String, is_reasoning: bool, include_reasoning: bool, sink: &dyn ChunkSink) {
@@ -611,7 +623,18 @@ pub struct ThinkEndResolution {
 impl ThinkEndResolution {
     /// Construct a dynamic open-token resolution (starts outside thinking,
     /// enters on `open_id`, closes on `thinking_end`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn with_open_token(open_id: u32, thinking_end: Arc<[u32]>) -> Self {
+        Self::with_open_token_inner(open_id, thinking_end)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn with_open_token(open_id: u32, thinking_end: Arc<[u32]>) -> Self {
+        Self::with_open_token_inner(open_id, thinking_end)
+    }
+
+    fn with_open_token_inner(open_id: u32, thinking_end: Arc<[u32]>) -> Self {
         Self {
             think_end_id: thinking_end.last().copied(),
             think_end_str: None,
@@ -1491,7 +1514,18 @@ pub trait ChatBackend {
 /// implements no paged speculative core, so it fails the turn instead of
 /// degrading: a silent decline would ship the flag as a permanent, invisible
 /// autoregressive fallback that no test could see.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn paged_speculative_core_missing<T>() -> Result<T> {
+    paged_speculative_core_missing_inner()
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn paged_speculative_core_missing<T>() -> Result<T> {
+    paged_speculative_core_missing_inner()
+}
+
+fn paged_speculative_core_missing_inner<T>() -> Result<T> {
     Err(Error::from_reason(
         "paged speculative decode: this family's speculative plan publishes \
          supports_paged_attention but it implements no paged speculative core",
@@ -1500,7 +1534,28 @@ pub(crate) fn paged_speculative_core_missing<T>() -> Result<T> {
 
 /// [`ChatBackend::render_prompt_counted`] for a family on the default Jinja
 /// render: the same tokens, counted from the same tokenize.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn render_jinja_counted(
+    tok: &Qwen3Tokenizer,
+    messages: &[ChatMessage],
+    config: &ChatConfig,
+    preserve_thinking: bool,
+) -> Result<(Vec<u32>, Vec<u32>, Option<PendingPromptParts>)> {
+    render_jinja_counted_inner(tok, messages, config, preserve_thinking)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn render_jinja_counted(
+    tok: &Qwen3Tokenizer,
+    messages: &[ChatMessage],
+    config: &ChatConfig,
+    preserve_thinking: bool,
+) -> Result<(Vec<u32>, Vec<u32>, Option<PendingPromptParts>)> {
+    render_jinja_counted_inner(tok, messages, config, preserve_thinking)
+}
+
+fn render_jinja_counted_inner(
     tok: &Qwen3Tokenizer,
     messages: &[ChatMessage],
     config: &ChatConfig,
@@ -2678,108 +2733,3 @@ pub(crate) use train_backend_vis::TrainBackend;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use train_backend_vis::TrainBackend;
-
-#[cfg(test)]
-mod tests {
-    use super::DsparkProposal;
-    use crate::array::MxArray;
-
-    fn host_proposal(draft_ids: Vec<i32>) -> DsparkProposal {
-        DsparkProposal {
-            draft_ids,
-            device_draft_ids: None,
-            device_draft_sparse: None,
-            draft_dists: Vec::new(),
-            draft_sparse_dists: Vec::new(),
-            keep_probabilities: None,
-        }
-    }
-
-    #[test]
-    fn device_proposal_reports_len_without_materializing() {
-        let mut proposal = host_proposal(Vec::new());
-        proposal.device_draft_ids =
-            Some(MxArray::from_int32(&[10, 11, 12], &[3]).expect("device ids"));
-        assert_eq!(proposal.draft_len().unwrap(), 3);
-        assert!(proposal.draft_ids.is_empty());
-    }
-
-    #[test]
-    fn materialize_backfills_host_ids_once() {
-        let mut proposal = host_proposal(Vec::new());
-        proposal.device_draft_ids =
-            Some(MxArray::from_int32(&[10, 11, 12], &[3]).expect("device ids"));
-        proposal.materialize_draft_ids().unwrap();
-        assert_eq!(proposal.draft_ids, vec![10, 11, 12]);
-        assert!(proposal.device_draft_ids.is_none());
-        // Second call is a no-op on the host-resident proposal.
-        proposal.materialize_draft_ids().unwrap();
-        assert_eq!(proposal.draft_len().unwrap(), 3);
-    }
-
-    #[test]
-    fn truncate_slices_device_and_host_variants() {
-        let mut device = host_proposal(Vec::new());
-        device.device_draft_ids =
-            Some(MxArray::from_int32(&[10, 11, 12], &[3]).expect("device ids"));
-        device.truncate(2);
-        assert_eq!(device.draft_len().unwrap(), 2);
-        device.materialize_draft_ids().unwrap();
-        assert_eq!(device.draft_ids, vec![10, 11]);
-
-        let mut host = host_proposal(vec![1, 2, 3]);
-        host.truncate(2);
-        assert_eq!(host.draft_ids, vec![1, 2]);
-    }
-
-    #[test]
-    fn draft_len_rejects_non_vector_device_path() {
-        let mut proposal = host_proposal(Vec::new());
-        proposal.device_draft_ids =
-            Some(MxArray::from_int32(&[1, 2, 3, 4], &[2, 2]).expect("device ids"));
-        assert!(proposal.draft_len().is_err());
-    }
-
-    #[test]
-    fn materialize_draft_ids_only_preserves_device_draft_sparse_and_rejects_negative() {
-        use super::DeviceSparseRows;
-
-        let sparse_ids = MxArray::from_int32(&[10, 11, 12, 13], &[2, 2]).expect("sparse ids");
-        let sparse_probs =
-            MxArray::from_float32(&[0.7, 0.3, 0.6, 0.4], &[2, 2]).expect("sparse probs");
-        let sparse_ids_ptr = sparse_ids.as_raw_ptr();
-        let sparse_probs_ptr = sparse_probs.as_raw_ptr();
-
-        let mut proposal = host_proposal(Vec::new());
-        proposal.device_draft_ids = Some(MxArray::from_int32(&[10, 12], &[2]).expect("device ids"));
-        proposal.device_draft_sparse = Some(DeviceSparseRows {
-            ids: sparse_ids,
-            probs: sparse_probs,
-            vocab_size: 32,
-        });
-
-        proposal.materialize_draft_ids_only().unwrap();
-        assert_eq!(proposal.draft_ids, vec![10, 12]);
-        assert!(proposal.device_draft_ids.is_none());
-        assert!(
-            proposal.draft_sparse_dists.is_empty(),
-            "materialize_draft_ids_only must not bounce device_draft_sparse to host"
-        );
-        let kept_sparse = proposal
-            .device_draft_sparse
-            .as_ref()
-            .expect("device_draft_sparse must remain intact on device");
-        assert_eq!(kept_sparse.ids.as_raw_ptr(), sparse_ids_ptr);
-        assert_eq!(kept_sparse.probs.as_raw_ptr(), sparse_probs_ptr);
-
-        // Idempotent no-op when called again.
-        proposal.materialize_draft_ids_only().unwrap();
-        assert_eq!(proposal.draft_ids, vec![10, 12]);
-        assert!(proposal.device_draft_sparse.is_some());
-
-        // Rejects negative device draft IDs.
-        let mut bad = host_proposal(Vec::new());
-        bad.device_draft_ids = Some(MxArray::from_int32(&[10, -1], &[2]).expect("bad device ids"));
-        assert!(bad.materialize_draft_ids_only().is_err());
-    }
-}

@@ -60,6 +60,7 @@ thread_local! {
 
 /// Test-only: block restores the synchronous walk tried on this thread.
 #[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
 pub fn sync_restore_blocks() -> u64 {
     SYNC_RESTORE_BLOCKS.with(std::cell::Cell::get)
 }

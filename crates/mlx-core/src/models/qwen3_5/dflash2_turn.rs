@@ -4769,11 +4769,13 @@ pub fn take_resume_booked() -> Vec<(u32, u32)> {
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
 pub fn grow_reclaim_log() -> Vec<GrowReclaim> {
     GROW_RECLAIM_LOG.with(|log| log.borrow().clone())
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
 pub fn clear_grow_reclaim_log() {
     GROW_RECLAIM_LOG.with(|log| log.borrow_mut().clear());
 }

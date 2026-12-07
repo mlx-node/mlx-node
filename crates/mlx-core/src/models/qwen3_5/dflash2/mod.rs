@@ -90,8 +90,6 @@ use selector::CandidateSelector;
 #[doc(hidden)]
 pub use selector::CandidateSelector;
 pub use selector::SelectorPath;
-#[cfg(all(test, not(feature = "test-hooks")))]
-pub(crate) use selector::device_sampled_path;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use selector::{device_sampled_path, normalized_selector_probs};

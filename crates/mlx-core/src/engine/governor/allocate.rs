@@ -295,6 +295,3 @@ pub fn allocate<C: UnitSources, A: Admission>(
     }
     result
 }
-
-#[cfg(test)]
-mod tests;

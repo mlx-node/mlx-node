@@ -987,7 +987,18 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
     /// The writer wakes `model`'s thread after each tracked landing, so an
     /// idle model moves its owed chain with no request (Splash
     /// `Engine::tick` → `pollTransfers` → `signalResourceProgress`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn wake_model_on_landing(&self, model: u64) {
+        self.wake_model_on_landing_inner(model);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn wake_model_on_landing(&self, model: u64) {
+        self.wake_model_on_landing_inner(model);
+    }
+
+    fn wake_model_on_landing_inner(&self, model: u64) {
         if model == 0 {
             return;
         }

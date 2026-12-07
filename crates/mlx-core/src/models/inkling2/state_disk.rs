@@ -7581,6 +7581,7 @@ pub fn compute_persistent_identity(
 /// Compute a deterministic test/path-based `PersistentIdentity` (for direct `load_from_dir` or
 /// unit tests without a `CheckpointLoadGuard`).
 #[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
 pub fn compute_path_identity(
     model_dir: &Path,
     config: &Inkling2Config,
@@ -7601,6 +7602,7 @@ pub fn compute_path_identity(
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
 pub fn compute_path_identity_with_arith(
     model_dir: &Path,
     config: &Inkling2Config,

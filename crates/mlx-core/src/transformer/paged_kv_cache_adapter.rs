@@ -11062,7 +11062,18 @@ impl PagedKVCacheAdapter {
     /// Counts `(newly_free, newly_cache_only)` blocks that releasing every
     /// table of `seq_ids` together would return to `free_blocks` vs
     /// `reclaimable_blocks`, without mutating the allocator or request tables.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn releasable_block_counts_of(&self, seq_ids: &[SeqId]) -> (u32, u32) {
+        self.releasable_block_counts_of_inner(seq_ids)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn releasable_block_counts_of(&self, seq_ids: &[SeqId]) -> (u32, u32) {
+        self.releasable_block_counts_of_inner(seq_ids)
+    }
+
+    fn releasable_block_counts_of_inner(&self, seq_ids: &[SeqId]) -> (u32, u32) {
         let null_id = self.null_block.as_ref().map(|block| block.block_id);
         let mut refs = HashMap::new();
         for &seq_id in seq_ids {

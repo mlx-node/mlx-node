@@ -12705,7 +12705,7 @@ mod tests {
             .get("subagent-0")
             .expect("leader subagent-0 seq");
         assert_eq!(
-            sched.active_turn_count(),
+            sched.live_turns(),
             1,
             "only 1 leader lane may be admitted while 3 followers coalesce"
         );
@@ -12747,7 +12747,7 @@ mod tests {
         let mut max_concurrent_after_wake = 1usize;
         for step_idx in 0..512 {
             let _ = sched.drive(&mut rx);
-            let active = sched.active_turn_count();
+            let active = sched.live_turns();
             max_concurrent_after_wake = max_concurrent_after_wake.max(active);
             {
                 let rt = sched.inner.paged.as_ref().expect("paged");

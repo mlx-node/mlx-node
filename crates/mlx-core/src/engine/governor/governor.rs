@@ -356,6 +356,7 @@ impl<'g> Reservation<'g> {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -938,6 +939,7 @@ impl Governor {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
     #[doc(hidden)]
     /// Splash `MemoryGovernor`'s constructor checks: charged must fit the
     /// new limit, and macOS must have more than its reserve available. The
@@ -1309,6 +1311,7 @@ impl Governor {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
     pub fn reserved_bytes(&self) -> u64 {
         self.lock().reserved
     }
@@ -1507,6 +1510,7 @@ impl Governor {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
     /// What the host lacks of M and of what host-refused claims wait for,
     /// beyond what lands, at a fresh sample.
     pub fn deficit_bytes(&self) -> u64 {
@@ -1589,7 +1593,7 @@ impl Governor {
         self.metrics_lock().first_tokens(parts);
     }
 
-    pub(crate) fn decode_gap(&self, gap: &Gap) {
+    pub fn decode_gap(&self, gap: &Gap) {
         self.metrics_lock().gap(gap);
     }
 
@@ -1613,7 +1617,7 @@ impl Governor {
         }
     }
 
-    pub(crate) fn metrics(&self) -> Metrics {
+    pub fn metrics(&self) -> Metrics {
         self.metrics_lock().clone()
     }
 
@@ -1759,6 +1763,7 @@ impl Governor {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
     pub fn allocation_failed(&self, model: u64) -> bool {
         self.lock()
             .model(model)
@@ -1784,6 +1789,7 @@ impl Governor {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
     /// Splash `resourceSuspensions` of the model.
     pub fn suspensions(&self, model: u64) -> u64 {
         self.lock()
@@ -1799,6 +1805,7 @@ impl Governor {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
     pub fn resumptions(&self, model: u64) -> u64 {
         self.lock()
             .model(model)
@@ -1899,6 +1906,7 @@ impl Governor {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
     pub fn publications_refused(&self, model: u64) -> u64 {
         self.lock()
             .model(model)
@@ -1974,6 +1982,7 @@ impl Governor {
 
     /// The accounts `model`'s thread last published.
     #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
     pub fn published_accounts(&self, model: u64) -> Option<MemoryAccounts> {
         let published = self
             .lock()
@@ -1987,6 +1996,7 @@ impl Governor {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
     pub fn metal_out_of_memory(&self, model: u64) -> u64 {
         self.lock()
             .model(model)
@@ -2098,6 +2108,3 @@ impl crate::transformer::paged_kv_cache_adapter::PoolAdmission for &'static Gove
 #[cfg_attr(not(test), allow(clippy::unwrap_used, clippy::expect_used))]
 #[doc(hidden)]
 pub mod harness;
-
-#[cfg(test)]
-pub(crate) mod tests;

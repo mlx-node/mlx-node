@@ -2138,7 +2138,8 @@ fn gated_delta_split_at_impl(
 /// Non-test helpers retained for remaining in-crate `engine/` tests and shared
 /// with `mlx-core-tests` under `test-hooks`.
 #[cfg(any(test, feature = "test-hooks"))]
-#[cfg_attr(not(test), allow(dead_code, clippy::unwrap_used, clippy::expect_used))]
+#[allow(dead_code)]
+#[cfg_attr(not(test), allow(clippy::unwrap_used, clippy::expect_used))]
 #[doc(hidden)]
 pub mod tests {
     use super::*;

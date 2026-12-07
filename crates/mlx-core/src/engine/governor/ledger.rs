@@ -426,10 +426,10 @@ pub fn take_rights(spec: &ClaimSpec, need: &Need, critical: bool) -> TakeRights 
 /// MLX free pool, which the refused allocation reuses in place (Splash
 /// state buffers, `Cache::walkFor` `statesOnly`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Lacking {
-    bytes: u64,
-    pages: u32,
-    in_place: bool,
+pub struct Lacking {
+    pub bytes: u64,
+    pub pages: u32,
+    pub in_place: bool,
 }
 
 impl Lacking {
@@ -606,7 +606,7 @@ fn bound(sources: &[&mut dyn VictimSource], query: &VictimQuery, lack: &Lacking)
 /// they freed covers the lack. A unit whose take gives nothing is passed
 /// over; once a unit is pending for a claim that waits, nothing past the
 /// writes is taken.
-fn take(sources: &mut [&mut dyn VictimSource], query: &VictimQuery, lack: &Lacking) -> Run {
+pub fn take(sources: &mut [&mut dyn VictimSource], query: &VictimQuery, lack: &Lacking) -> Run {
     let mut order = Order::new(sources, query);
     let mut run = Run::default();
     let mut ceiling = Stage::LaneStart;
@@ -655,6 +655,7 @@ fn take(sources: &mut [&mut dyn VictimSource], query: &VictimQuery, lack: &Lacki
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
 /// The room a `free` or `available` asks with: the governor's room under
 /// its limit (Host passes 0), macOS's critical pressure, and whether a
 /// host-refused need that stays short passes the host (InService).
@@ -975,6 +976,7 @@ impl Ledger {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
     /// What transfers return when they land: all of them, and one
     /// request's owed copies.
     pub fn set_returning(&mut self, all: ReturningFn, of_request: ReturningForFn) {
@@ -1103,6 +1105,7 @@ impl Ledger {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
     pub fn claims(&self) -> impl Iterator<Item = (ClaimId, &ClaimState)> {
         self.claims.iter().map(|(id, state)| (ClaimId(*id), state))
     }
@@ -1295,6 +1298,7 @@ impl Ledger {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
     /// Splash `MemoryLedger::free`, all three steps on the caller's
     /// thread.
     pub fn free(
@@ -1336,6 +1340,7 @@ impl Ledger {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
     /// Splash `MemoryLedger::available` on one thread.
     pub fn available(
         &self,
@@ -1457,6 +1462,3 @@ fn decision_line(
     );
     line
 }
-
-#[cfg(test)]
-mod tests;

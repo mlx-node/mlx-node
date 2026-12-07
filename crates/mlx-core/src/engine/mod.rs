@@ -6,9 +6,17 @@
 //! and session layers, so each model family only implements its forward
 //! pass.
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod adaptive_depth;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod adaptive_depth;
 pub mod backend;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod batch_sampling;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod batch_sampling;
 pub mod cache;
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) mod checkpoint_source;
@@ -17,12 +25,16 @@ pub(crate) mod checkpoint_source;
 pub mod checkpoint_source;
 pub mod cmd;
 pub(crate) mod compiled_lock;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod decode;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod decode;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod decode_tuning;
-#[cfg(test)]
-mod dspark_device_sampled_tests;
-#[cfg(test)]
-mod dspark_sampled_rows_tests;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod decode_tuning;
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) mod dspark_timeline;
 #[cfg(feature = "test-hooks")]
@@ -45,7 +57,11 @@ pub(crate) mod governor;
 #[doc(hidden)]
 pub mod governor;
 pub mod hybrid_scheduler;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod latency;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod latency;
 pub mod load_progress;
 pub mod memory_plan;
 pub mod model_command;
@@ -60,13 +76,21 @@ pub(crate) mod mtp_turn;
 #[doc(hidden)]
 pub mod mtp_turn;
 pub mod napi_glue;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod paged_epilogue;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod paged_epilogue;
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) mod paged_stepper;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod paged_stepper;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod paged_turn;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod paged_turn;
 pub mod params;
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) mod penalties;
@@ -88,8 +112,6 @@ pub(crate) mod recurrent_state;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod recurrent_state;
-#[cfg(test)]
-mod sampler_law_tests;
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) mod scheduled_verify;
 #[cfg(feature = "test-hooks")]
@@ -107,9 +129,17 @@ pub(crate) mod spec_paged;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod spec_paged;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod tf_research;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod tf_research;
 pub mod types;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod verification_budget;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod verification_budget;
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) mod vision;
 #[cfg(feature = "test-hooks")]

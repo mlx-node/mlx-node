@@ -10,6 +10,10 @@ use super::*;
 pub const G: u64 = 1 << 30;
 pub const PHYSICAL: u64 = 32 * G;
 
+pub fn pool_growth_lock() -> &'static Mutex<()> {
+    crate::cache_limit::pool_growth_lock()
+}
+
 pub struct FakeState {
     pub stats: MemoryStats,
     pub host: HostSample,

@@ -139,9 +139,7 @@ pub fn tick(governor: &Governor) {
 
 /// Drops `model`'s waker.
 #[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
 pub fn forget_waker(model: u64) {
     lock().retain(|waker| waker.model != model);
 }
-
-#[cfg(test)]
-mod tests;

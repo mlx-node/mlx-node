@@ -44,8 +44,6 @@ use super::config::Qwen3_5Config;
 use super::decoder_layer::{AttentionType, MLPType};
 use super::model::Qwen35FamilyCommand;
 use super::model::{Qwen3_5Model, Qwen35Inner};
-#[cfg(all(test, not(feature = "test-hooks")))]
-pub(crate) use super::persistence_moe::load_moe_tool_source;
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) use super::persistence_moe::load_moe_with_source;
 #[cfg(not(feature = "test-hooks"))]
@@ -5221,7 +5219,7 @@ impl LoadKind {
 }
 
 /// The caller releases `source`'s lease when this fails.
-pub(crate) async fn load_tool_source(
+pub async fn load_tool_source(
     source: &CheckpointSource,
     kv_format: Option<crate::transformer::KvFormat>,
     activations: crate::transformer::Activations,

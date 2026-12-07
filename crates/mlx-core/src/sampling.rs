@@ -331,7 +331,14 @@ impl SparseDistributionRef<'_> {
         best
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> Result<i32> {
+        sample_sparse_slices(self.token_ids, self.probs, rng)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> Result<i32> {
         sample_sparse_slices(self.token_ids, self.probs, rng)
     }
 }

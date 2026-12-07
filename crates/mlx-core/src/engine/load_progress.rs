@@ -92,32 +92,56 @@ fn loads() -> std::sync::MutexGuard<'static, Loads> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Removes its load's entry when the load ends, ok or not.
-pub(crate) struct LoadProgressGuard {
-    path: String,
-    cell: Arc<LoadProgressCell>,
-}
+mod guard_vis {
+    use super::*;
 
-impl LoadProgressGuard {
-    pub(crate) fn cell(&self) -> Arc<LoadProgressCell> {
-        Arc::clone(&self.cell)
+    /// Removes its load's entry when the load ends, ok or not.
+    pub struct LoadProgressGuard {
+        pub(super) path: String,
+        pub(super) cell: Arc<LoadProgressCell>,
     }
-}
 
-impl Drop for LoadProgressGuard {
-    fn drop(&mut self) {
-        let mut loads = loads();
-        if let Some(cells) = loads.get_mut(&self.path) {
-            cells.retain(|cell| !Arc::ptr_eq(cell, &self.cell));
-            if cells.is_empty() {
-                loads.remove(&self.path);
+    impl LoadProgressGuard {
+        #[cfg_attr(feature = "test-hooks", allow(private_interfaces))]
+        pub fn cell(&self) -> Arc<LoadProgressCell> {
+            Arc::clone(&self.cell)
+        }
+    }
+
+    impl Drop for LoadProgressGuard {
+        fn drop(&mut self) {
+            let mut loads = loads();
+            if let Some(cells) = loads.get_mut(&self.path) {
+                cells.retain(|cell| !Arc::ptr_eq(cell, &self.cell));
+                if cells.is_empty() {
+                    loads.remove(&self.path);
+                }
             }
         }
     }
 }
 
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use guard_vis::LoadProgressGuard;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use guard_vis::LoadProgressGuard;
+
 /// Registers a load of `path` in the weights phase.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn begin(path: &str) -> LoadProgressGuard {
+    begin_inner(path)
+}
+
+/// Registers a load of `path` in the weights phase.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[allow(private_interfaces)]
+pub fn begin(path: &str) -> LoadProgressGuard {
+    begin_inner(path)
+}
+
+fn begin_inner(path: &str) -> LoadProgressGuard {
     let cell = LoadProgressCell::detached();
     loads()
         .entry(path.to_string())
@@ -137,38 +161,4 @@ pub fn load_progress(path: String) -> Option<LoadProgress> {
         .get(&path)
         .and_then(|cells| cells.first())
         .map(|cell| cell.snapshot())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Two loads keep their own counts; a guard's drop removes only its
-    /// own entry.
-    #[test]
-    fn loads_report_by_path_until_they_end() {
-        let first = begin("/models/progress-a");
-        let second = begin("/models/progress-b");
-        assert_eq!(
-            load_progress("/models/progress-a".into()).unwrap().phase,
-            "weights"
-        );
-        first.cell().begin_kernels(5);
-        first.cell().step_done();
-        second.cell().begin_kernels(9);
-        let a = load_progress("/models/progress-a".into()).unwrap();
-        let b = load_progress("/models/progress-b".into()).unwrap();
-        assert_eq!((a.phase.as_str(), a.steps, a.steps_done), ("kernels", 5, 1));
-        assert_eq!((b.phase.as_str(), b.steps, b.steps_done), ("kernels", 9, 0));
-        let again = begin("/models/progress-a");
-        drop(first);
-        assert_eq!(
-            load_progress("/models/progress-a".into()).unwrap().phase,
-            "weights"
-        );
-        drop(again);
-        drop(second);
-        assert_eq!(load_progress("/models/progress-a".into()), None);
-        assert_eq!(load_progress("/models/progress-b".into()), None);
-    }
 }

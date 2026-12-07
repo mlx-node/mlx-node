@@ -10,7 +10,11 @@ pub mod host;
 pub mod ledger;
 pub mod metrics;
 pub mod monitor;
+#[cfg(not(feature = "test-hooks"))]
 mod oom;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod oom;
 pub mod status;
 pub mod wait;
 

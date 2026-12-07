@@ -16,18 +16,18 @@ use super::governor::Governor;
 
 /// Splash `TtftPart`, without `Rest`, which is never accumulated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TtftPart {
+pub enum TtftPart {
     OwnPrefill,
     ClaimWait,
     Decode,
     OtherPrefill,
 }
 
-pub(crate) const TTFT_PARTS: usize = 4;
+pub const TTFT_PARTS: usize = 4;
 
 /// What one drive pass ran: Splash's command in flight.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct PassWork {
+pub struct PassWork {
     /// The requests whose prefill rows ran.
     pub prefill: Vec<SeqId>,
     /// Decode rows ran, or a whole turn.
@@ -39,7 +39,7 @@ pub(crate) struct PassWork {
 impl PassWork {
     /// Splash `Engine::holderOf`: the request's own prefill, then its
     /// claim's wait, then the command's kind; `None` is Rest.
-    pub(crate) fn holder_of(&self, request: Option<SeqId>, claim_waits: bool) -> Option<TtftPart> {
+    pub fn holder_of(&self, request: Option<SeqId>, claim_waits: bool) -> Option<TtftPart> {
         if request.is_some_and(|id| self.prefill.contains(&id)) {
             return Some(TtftPart::OwnPrefill);
         }
@@ -55,7 +55,7 @@ impl PassWork {
     /// The prefill units' time `lane` waited through without a row in them
     /// (Splash's batch completion adds a prefill command's wall to every
     /// lane outside it).
-    pub(crate) fn prefill_beside(&self, lane: SeqId) -> f64 {
+    pub fn prefill_beside(&self, lane: SeqId) -> f64 {
         if self.prefill.contains(&lane) {
             0.0
         } else {
@@ -65,22 +65,22 @@ impl PassWork {
 }
 
 /// Seconds by [`TtftPart`].
-pub(crate) type TtftParts = [f64; TTFT_PARTS];
+pub type TtftParts = [f64; TTFT_PARTS];
 
 /// A request's time before its first tokens (Splash `Request::held`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct TtftClock {
-    held: TtftParts,
+pub struct TtftClock {
+    pub held: TtftParts,
     sent: bool,
 }
 
 impl TtftClock {
     /// A clock that starts with what held the request while it queued.
-    pub(crate) fn queued(held: TtftParts) -> Self {
+    pub fn queued(held: TtftParts) -> Self {
         Self { held, sent: false }
     }
 
-    pub(crate) fn hold(&mut self, seconds: f64, part: Option<TtftPart>) {
+    pub fn hold(&mut self, seconds: f64, part: Option<TtftPart>) {
         if !self.sent
             && let Some(part) = part
         {
@@ -90,7 +90,7 @@ impl TtftClock {
 
     /// The first tokens went out (Splash `Engine::firstTokens`): the parts,
     /// once.
-    pub(crate) fn first_tokens(&mut self) -> Option<TtftParts> {
+    pub fn first_tokens(&mut self) -> Option<TtftParts> {
         (!std::mem::replace(&mut self.sent, true)).then_some(self.held)
     }
 }
@@ -100,25 +100,25 @@ impl TtftClock {
 /// started. A queued request's parts are the difference between now and
 /// its arrival's mark.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct Timeline {
+pub struct Timeline {
     held: TtftParts,
 }
 
 impl Timeline {
-    pub(crate) fn hold(&mut self, seconds: f64, part: Option<TtftPart>) {
+    pub fn hold(&mut self, seconds: f64, part: Option<TtftPart>) {
         if let Some(part) = part {
             self.held[part as usize] += seconds.max(0.0);
         }
     }
 
-    pub(crate) fn since(&self, mark: &Timeline) -> TtftParts {
+    pub fn since(&self, mark: &Timeline) -> TtftParts {
         std::array::from_fn(|part| (self.held[part] - mark.held[part]).max(0.0))
     }
 }
 
 /// Splash `GapCause`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GapCause {
+pub enum GapCause {
     PrefillUnit,
     ClaimWait,
     SsdRead,
@@ -127,11 +127,11 @@ pub(crate) enum GapCause {
     Other,
 }
 
-pub(crate) const GAP_CAUSES: usize = 6;
+pub const GAP_CAUSES: usize = 6;
 
 /// A gap between two token events of a lane.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Gap {
+pub struct Gap {
     pub seconds: f64,
     /// Past the target: the first cause that held in it.
     pub cause: Option<GapCause>,
@@ -141,7 +141,7 @@ pub(crate) struct Gap {
 /// A lane's last token event and what happened since (Splash
 /// `Request::gapSince`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct GapClock {
+pub struct GapClock {
     last_token: Option<f64>,
     prefill_seconds: f64,
     claim_waited: bool,
@@ -152,27 +152,29 @@ pub(crate) struct GapClock {
 
 impl GapClock {
     /// Prefill units ran for `prefill_seconds`, or the lane's claim waited.
-    pub(crate) fn worked(&mut self, prefill_seconds: f64, claim_waited: bool) {
+    pub fn worked(&mut self, prefill_seconds: f64, claim_waited: bool) {
         self.prefill_seconds += prefill_seconds.max(0.0);
         self.claim_waited |= claim_waited;
     }
 
     /// The prefill units' time since the last token event.
-    #[cfg(test)]
-    pub(crate) fn prefill_seconds(&self) -> f64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
+    pub fn prefill_seconds(&self) -> f64 {
         self.prefill_seconds
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
     /// A cold-tier restore poll ran.
-    pub(crate) fn read_ssd(&mut self) {
+    pub fn read_ssd(&mut self) {
         self.ssd_read = true;
     }
 
     /// Splash `Engine::decodeGap`: a token event at `now`. The gap since the
     /// lane's last one, past the target with the first cause that held in
     /// it, in Splash's order.
-    pub(crate) fn token(&mut self, now: f64, pool_releases: u64, replans: u64) -> Option<Gap> {
+    pub fn token(&mut self, now: f64, pool_releases: u64, replans: u64) -> Option<Gap> {
         let since = *self;
         *self = Self {
             last_token: Some(now),
@@ -210,7 +212,7 @@ impl GapClock {
 
 /// The process's counters the model threads add to.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Metrics {
+pub struct Metrics {
     pub ttft_parts: TtftParts,
     pub gaps: [u64; GAP_CAUSES],
     pub gap_seconds: [f64; GAP_CAUSES],
@@ -222,13 +224,13 @@ pub(crate) struct Metrics {
 }
 
 impl Metrics {
-    pub(crate) fn first_tokens(&mut self, parts: &TtftParts) {
+    pub fn first_tokens(&mut self, parts: &TtftParts) {
         for (sum, part) in self.ttft_parts.iter_mut().zip(parts) {
             *sum += part;
         }
     }
 
-    pub(crate) fn gap(&mut self, gap: &Gap) {
+    pub fn gap(&mut self, gap: &Gap) {
         self.gap_histogram.add(gap.seconds);
         if let Some(cause) = gap.cause {
             self.gaps[cause as usize] += 1;
@@ -240,7 +242,7 @@ impl Metrics {
 
 /// A whole turn the model thread runs: when its command arrived, when its
 /// first token went out, and its decode gaps.
-pub(crate) struct WholeTurn {
+pub struct WholeTurn {
     pub enqueued_at: Instant,
     pub first_token: Option<Instant>,
     /// Seconds its claim waited before its first token.
@@ -254,12 +256,12 @@ thread_local! {
 
 /// While one lives, this thread runs one whole turn that arrived at
 /// `enqueued_at`.
-pub(crate) struct WholeTurnScope {
+pub struct WholeTurnScope {
     _thread: PhantomData<*const ()>,
 }
 
 impl WholeTurnScope {
-    pub(crate) fn enter(enqueued_at: Instant) -> Self {
+    pub fn enter(enqueued_at: Instant) -> Self {
         WHOLE_TURN.with(|turn| {
             *turn.borrow_mut() = Some(WholeTurn {
                 enqueued_at,
@@ -275,7 +277,7 @@ impl WholeTurnScope {
 
     /// The turn's first token, when one went out, and the seconds its
     /// claim waited before it.
-    pub(crate) fn finish(self) -> Option<(Instant, f64)> {
+    pub fn finish(self) -> Option<(Instant, f64)> {
         WHOLE_TURN.with(|turn| {
             turn.borrow_mut()
                 .take()
@@ -291,11 +293,11 @@ impl Drop for WholeTurnScope {
 }
 
 /// The arrival of the whole turn this thread runs: its TTFT starts there.
-pub(crate) fn whole_turn_enqueued_at() -> Option<Instant> {
+pub fn whole_turn_enqueued_at() -> Option<Instant> {
     WHOLE_TURN.with(|turn| turn.borrow().as_ref().map(|turn| turn.enqueued_at))
 }
 
-pub(crate) fn whole_turn_first_token(at: Instant) {
+pub fn whole_turn_first_token(at: Instant) {
     WHOLE_TURN.with(|turn| {
         if let Some(turn) = turn.borrow_mut().as_mut() {
             turn.first_token.get_or_insert(at);
@@ -304,7 +306,7 @@ pub(crate) fn whole_turn_first_token(at: Instant) {
 }
 
 /// The whole turn's claim waited `seconds` for memory.
-pub(crate) fn whole_turn_claim_waited(seconds: f64) {
+pub fn whole_turn_claim_waited(seconds: f64) {
     WHOLE_TURN.with(|turn| {
         if let Some(turn) = turn.borrow_mut().as_mut() {
             turn.gap.worked(0.0, true);
@@ -318,7 +320,7 @@ pub(crate) fn whole_turn_claim_waited(seconds: f64) {
 /// A whole turn's TTFT (Splash `holderOf` over a turn alone on its model):
 /// what held it while it queued, then its claim's waits, then its own
 /// prefill for the rest of the `run` seconds to its first token.
-pub(crate) fn whole_turn_ttft(queued: TtftParts, run: f64, claim_wait: f64) -> TtftClock {
+pub fn whole_turn_ttft(queued: TtftParts, run: f64, claim_wait: f64) -> TtftClock {
     let claim_wait = claim_wait.min(run);
     let mut clock = TtftClock::queued(queued);
     clock.hold(claim_wait, Some(TtftPart::ClaimWait));
@@ -327,7 +329,7 @@ pub(crate) fn whole_turn_ttft(queued: TtftParts, run: f64, claim_wait: f64) -> T
 }
 
 /// A decode step of the whole turn this thread runs: a token event.
-pub(crate) fn whole_turn_token(governor: &Governor) {
+pub fn whole_turn_token(governor: &Governor) {
     let now = governor.now();
     let releases = governor.pool_releases();
     let gap = WHOLE_TURN.with(|turn| {
@@ -339,6 +341,3 @@ pub(crate) fn whole_turn_token(governor: &Governor) {
         governor.decode_gap(&gap);
     }
 }
-
-#[cfg(test)]
-mod tests;

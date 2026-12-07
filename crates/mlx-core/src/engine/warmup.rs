@@ -33,7 +33,7 @@ use crate::engine::scheduler::PREFILL_CHUNK_ROWS;
 use crate::engine::session::CHAT_SESSION_CANCELLED;
 use crate::transformer::paged_kv_cache_adapter::SeqId;
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "test-hooks")))]
 thread_local! {
     /// The warm-up's first prefix preparation fails with this text.
     pub(crate) static FAIL_PREFIX: std::cell::Cell<Option<&'static str>> =
@@ -72,23 +72,86 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    /// The warm-up's first prefix preparation fails with this text.
+    #[doc(hidden)]
+    pub static FAIL_PREFIX: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+    /// The warm-up's first step that plans rows fails in its executor with
+    /// this text.
+    #[doc(hidden)]
+    pub static FAIL_STEP: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+    /// The first decode row's turn is preempted once.
+    #[doc(hidden)]
+    pub static PREEMPT_FIRST_DECODE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// The preempted turn's blocks leave the prefix cache before its replay.
+    #[doc(hidden)]
+    pub static PURGE_AFTER_PREEMPT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// The next scratch turn ends after one token instead of by its cancel.
+    #[doc(hidden)]
+    pub static FINISH_NEXT_TURN: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Step A admits its full rows without checking that they fit.
+    #[doc(hidden)]
+    pub static OVERSIZE_MAX_PREFILL: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Accounts no serving model has are published before the warm-up's
+    /// end.
+    #[doc(hidden)]
+    pub static STALE_ACCOUNTS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// A claim for the model is opened after the steps and never closed.
+    #[doc(hidden)]
+    pub static LEAK_CLAIM: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// A lane of the model is suspended after the steps.
+    #[doc(hidden)]
+    pub static SUSPEND_AFTER_STEPS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// The model's next control pass time, read after the steps.
+    #[doc(hidden)]
+    pub static CONTROL_AFTER_STEPS: std::cell::Cell<Option<f64>> =
+        const { std::cell::Cell::new(None) };
+    /// Runs as each step begins, with the step.
+    #[doc(hidden)]
+    #[allow(private_interfaces)]
+    pub static BEFORE_STEP: std::cell::RefCell<Option<Box<dyn FnMut(Step)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn oversize_max_prefill() -> bool {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     {
         OVERSIZE_MAX_PREFILL.take()
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-hooks")))]
     {
         false
     }
 }
 
 /// Decode steps (or verify cycles) each width runs.
+#[cfg(not(feature = "test-hooks"))]
 const GOAL_STEPS: usize = 2;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const GOAL_STEPS: usize = 2;
 /// Drive passes one goal may take before its step counts as memory-limited.
 const MAX_PASSES: usize = 256;
+#[cfg(not(feature = "test-hooks"))]
 const LONG_DRAFTS: u32 = 7;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const LONG_DRAFTS: u32 = 7;
+#[cfg(not(feature = "test-hooks"))]
 const SHORT_DRAFTS: u32 = 1;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const SHORT_DRAFTS: u32 = 1;
 /// Rows past a 64-row multiple a ragged row class runs.
 const RAGGED_ROWS: u32 = 32;
 
@@ -114,282 +177,310 @@ pub struct WarmupReport {
     pub peak_bytes: f64,
 }
 
-/// One progress step of the plan.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Step {
-    /// One turn of `slice_rows` prompt rows in one slice, then two decode
-    /// steps.
-    MaxPrefill,
-    /// A prefix hit's state restore copy on that turn's GDN cell.
-    RestoreCopy,
-    /// One more 1-row turn: two decode steps with `width` rows.
-    Widen(u32),
-    /// Lanes cancelled down to `width`: two decode steps at short history.
-    Narrow(u32),
-    /// One prefill slice of this many rows.
-    Class(u32),
-    /// Two verify cycles of `width` speculative rows at `drafts` drafts.
-    Speculative { width: u32, drafts: u32 },
-}
+mod warmup_vis {
+    use super::*;
 
-impl Step {
-    /// A step the serving model needs (Splash's required warm-up): the
-    /// largest prefill, each row class and width 1. A refusal of its claim
-    /// fails the load; any other step's is skipped.
-    pub(crate) fn required(self) -> bool {
-        matches!(
-            self,
-            Step::MaxPrefill
-                | Step::Class(_)
-                | Step::Narrow(1)
-                | Step::Speculative {
+    /// One progress step of the plan.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Step {
+        /// One turn of `slice_rows` prompt rows in one slice, then two decode
+        /// steps.
+        MaxPrefill,
+        /// A prefix hit's state restore copy on that turn's GDN cell.
+        RestoreCopy,
+        /// One more 1-row turn: two decode steps with `width` rows.
+        Widen(u32),
+        /// Lanes cancelled down to `width`: two decode steps at short history.
+        Narrow(u32),
+        /// One prefill slice of this many rows.
+        Class(u32),
+        /// Two verify cycles of `width` speculative rows at `drafts` drafts.
+        Speculative { width: u32, drafts: u32 },
+    }
+
+    impl Step {
+        /// A step the serving model needs (Splash's required warm-up): the
+        /// largest prefill, each row class and width 1. A refusal of its claim
+        /// fails the load; any other step's is skipped.
+        pub fn required(self) -> bool {
+            matches!(
+                self,
+                Step::MaxPrefill
+                    | Step::Class(_)
+                    | Step::Narrow(1)
+                    | Step::Speculative {
+                        width: 1,
+                        drafts: LONG_DRAFTS,
+                    }
+            )
+        }
+    }
+
+    /// The steps of one load's warm-up.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct WarmupPlan {
+        pub lanes: u32,
+        pub slice_rows: u32,
+        pub steps: Vec<Step>,
+    }
+
+    impl WarmupPlan {
+        /// The plan for `inner`: its granted lanes, its row classes up to
+        /// `slice_rows`, and the speculative widths when it drafts on the
+        /// scheduled lane.
+        pub fn for_backend<B: HybridSchedulerBackend>(inner: &B, slice_rows: u32) -> Self {
+            let lanes = Self::lanes(
+                inner.scheduler_capacity(),
+                HybridSchedulerState::<B>::force_serial(),
+            );
+            Self::new(lanes, slice_rows, inner.supports_scheduled_speculation())
+        }
+
+        pub fn minimal_for_backend<B: HybridSchedulerBackend>(inner: &B, slice_rows: u32) -> Self {
+            let lanes = Self::lanes(
+                inner.scheduler_capacity(),
+                HybridSchedulerState::<B>::force_serial(),
+            );
+            Self::minimal(lanes, slice_rows, inner.supports_scheduled_speculation())
+        }
+
+        pub fn minimal(lanes: u32, slice_rows: u32, speculative: bool) -> Self {
+            let mut steps = vec![Step::MaxPrefill, Step::RestoreCopy];
+            steps.extend((2..=lanes).map(Step::Widen));
+            if speculative {
+                steps.push(Step::Speculative {
                     width: 1,
-                    drafts: LONG_DRAFTS,
-                }
-        )
-    }
-}
-
-/// The steps of one load's warm-up.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct WarmupPlan {
-    pub lanes: u32,
-    pub slice_rows: u32,
-    pub steps: Vec<Step>,
-}
-
-impl WarmupPlan {
-    /// The plan for `inner`: its granted lanes, its row classes up to
-    /// `slice_rows`, and the speculative widths when it drafts on the
-    /// scheduled lane.
-    pub(crate) fn for_backend<B: HybridSchedulerBackend>(inner: &B, slice_rows: u32) -> Self {
-        let lanes = Self::lanes(
-            inner.scheduler_capacity(),
-            HybridSchedulerState::<B>::force_serial(),
-        );
-        Self::new(lanes, slice_rows, inner.supports_scheduled_speculation())
-    }
-
-    pub(crate) fn minimal_for_backend<B: HybridSchedulerBackend>(
-        inner: &B,
-        slice_rows: u32,
-    ) -> Self {
-        let lanes = Self::lanes(
-            inner.scheduler_capacity(),
-            HybridSchedulerState::<B>::force_serial(),
-        );
-        Self::minimal(lanes, slice_rows, inner.supports_scheduled_speculation())
-    }
-
-    pub(crate) fn minimal(lanes: u32, slice_rows: u32, speculative: bool) -> Self {
-        let mut steps = vec![Step::MaxPrefill, Step::RestoreCopy];
-        steps.extend((2..=lanes).map(Step::Widen));
-        if speculative {
-            steps.push(Step::Speculative {
-                width: 1,
-                drafts: SHORT_DRAFTS,
-            });
-        }
-        Self {
-            lanes,
-            slice_rows,
-            steps,
-        }
-    }
-
-    /// The granted lanes; one when every turn runs whole.
-    pub(crate) fn lanes(capacity: usize, force_serial: bool) -> u32 {
-        if force_serial {
-            return 1;
-        }
-        scheduler_max_num_seqs_for(capacity).max(1) as u32
-    }
-
-    pub(crate) fn new(lanes: u32, slice_rows: u32, speculative: bool) -> Self {
-        let mut steps = vec![Step::MaxPrefill, Step::RestoreCopy];
-        steps.extend((2..=lanes).map(Step::Widen));
-        if lanes > 1 {
-            steps.extend((1..lanes).rev().map(Step::Narrow));
-        } else {
-            steps.push(Step::Narrow(1));
-        }
-        steps.extend((1..=33).filter(|&rows| rows <= slice_rows).map(Step::Class));
-        for rows in [64, 128, 256, 512, 1024] {
-            if rows > slice_rows {
-                break;
+                    drafts: SHORT_DRAFTS,
+                });
             }
-            steps.push(Step::Class(rows));
-            // A slice past 64 rows that leaves a ragged gemm tile selects
-            // its own pipelines; serving cuts slices at block multiples.
-            let ragged = if rows + RAGGED_ROWS <= slice_rows {
-                rows + RAGGED_ROWS
+            Self {
+                lanes,
+                slice_rows,
+                steps,
+            }
+        }
+
+        /// The granted lanes; one when every turn runs whole.
+        pub fn lanes(capacity: usize, force_serial: bool) -> u32 {
+            if force_serial {
+                return 1;
+            }
+            scheduler_max_num_seqs_for(capacity).max(1) as u32
+        }
+
+        pub fn new(lanes: u32, slice_rows: u32, speculative: bool) -> Self {
+            let mut steps = vec![Step::MaxPrefill, Step::RestoreCopy];
+            steps.extend((2..=lanes).map(Step::Widen));
+            if lanes > 1 {
+                steps.extend((1..lanes).rev().map(Step::Narrow));
             } else {
-                rows - RAGGED_ROWS
-            };
-            if ragged > 64 {
-                steps.push(Step::Class(ragged));
+                steps.push(Step::Narrow(1));
+            }
+            steps.extend((1..=33).filter(|&rows| rows <= slice_rows).map(Step::Class));
+            for rows in [64, 128, 256, 512, 1024] {
+                if rows > slice_rows {
+                    break;
+                }
+                steps.push(Step::Class(rows));
+                // A slice past 64 rows that leaves a ragged gemm tile selects
+                // its own pipelines; serving cuts slices at block multiples.
+                let ragged = if rows + RAGGED_ROWS <= slice_rows {
+                    rows + RAGGED_ROWS
+                } else {
+                    rows - RAGGED_ROWS
+                };
+                if ragged > 64 {
+                    steps.push(Step::Class(ragged));
+                }
+            }
+            if speculative {
+                steps.extend((1..=lanes).map(|width| Step::Speculative {
+                    width,
+                    drafts: LONG_DRAFTS,
+                }));
+                steps.push(Step::Speculative {
+                    width: 1,
+                    drafts: SHORT_DRAFTS,
+                });
+            }
+            Self {
+                lanes,
+                slice_rows,
+                steps,
             }
         }
-        if speculative {
-            steps.extend((1..=lanes).map(|width| Step::Speculative {
-                width,
-                drafts: LONG_DRAFTS,
-            }));
-            steps.push(Step::Speculative {
-                width: 1,
-                drafts: SHORT_DRAFTS,
-            });
-        }
-        Self {
-            lanes,
-            slice_rows,
-            steps,
+
+        pub fn classes(&self) -> Vec<u32> {
+            self.steps
+                .iter()
+                .filter_map(|step| match step {
+                    Step::Class(rows) => Some(*rows),
+                    _ => None,
+                })
+                .collect()
         }
     }
 
-    pub(crate) fn classes(&self) -> Vec<u32> {
-        self.steps
-            .iter()
-            .filter_map(|step| match step {
-                Step::Class(rows) => Some(*rows),
-                _ => None,
-            })
-            .collect()
+    /// The model's state a warm-up must leave as it found it.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Snapshot {
+        pub total_blocks: u32,
+        pub allocated_blocks: u32,
+        pub evictable_blocks: u32,
+        pub reclaimable_blocks: u32,
+        pub cold_enqueued: u64,
+        pub cold_bytes_written: u64,
+        pub cold_total_bytes: u64,
+        pub recurrent_bytes: u64,
+        pub retained_states: usize,
+        pub per_sequence_entries: usize,
+        pub store: Option<[u64; 5]>,
+        /// The SSD state tier: its mode, limits, the states it took back and
+        /// its write-behind, the disk copies and the writes the model counted.
+        pub state_tier: Option<(
+            crate::engine::governor::governor::DFlash2DiskStatus,
+            [u64; 8],
+        )>,
+        pub speculation_owners: usize,
+        /// [`HybridSchedulerBackend::warmup_state_rows`].
+        pub family: Vec<(&'static str, Vec<u64>)>,
+        pub books: ModelBooks,
     }
-}
 
-/// The model's state a warm-up must leave as it found it.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Snapshot {
-    pub total_blocks: u32,
-    pub allocated_blocks: u32,
-    pub evictable_blocks: u32,
-    pub reclaimable_blocks: u32,
-    pub cold_enqueued: u64,
-    pub cold_bytes_written: u64,
-    pub cold_total_bytes: u64,
-    pub recurrent_bytes: u64,
-    pub retained_states: usize,
-    pub per_sequence_entries: usize,
-    pub store: Option<[u64; 5]>,
-    /// The SSD state tier: its mode, limits, the states it took back and
-    /// its write-behind, the disk copies and the writes the model counted.
-    pub state_tier: Option<(
-        crate::engine::governor::governor::DFlash2DiskStatus,
-        [u64; 8],
-    )>,
-    pub speculation_owners: usize,
-    /// [`HybridSchedulerBackend::warmup_state_rows`].
-    pub family: Vec<(&'static str, Vec<u64>)>,
-    pub books: ModelBooks,
-}
-
-impl Snapshot {
-    pub(crate) fn take<B: HybridSchedulerBackend>(inner: &B) -> Self {
-        let adapter = inner.paged_adapter();
-        let blocks = adapter.and_then(|adapter| adapter.block_telemetry().ok());
-        let cold = adapter
-            .and_then(|adapter| adapter.cold_tier())
-            .map(|tier| tier.manager.stats());
-        let status = inner.dflash2_state_status();
-        Self {
-            total_blocks: blocks.as_ref().map_or(0, |blocks| blocks.total_blocks),
-            allocated_blocks: blocks.as_ref().map_or(0, |blocks| blocks.allocated_blocks),
-            evictable_blocks: blocks.as_ref().map_or(0, |blocks| blocks.evictable_blocks),
-            reclaimable_blocks: blocks
-                .as_ref()
-                .map_or(0, |blocks| blocks.reclaimable_blocks),
-            cold_enqueued: cold.as_ref().map_or(0, |cold| cold.enqueued),
-            cold_bytes_written: cold.as_ref().map_or(0, |cold| cold.bytes_written),
-            cold_total_bytes: adapter
+    impl Snapshot {
+        pub fn take<B: HybridSchedulerBackend>(inner: &B) -> Self {
+            let adapter = inner.paged_adapter();
+            let blocks = adapter.and_then(|adapter| adapter.block_telemetry().ok());
+            let cold = adapter
                 .and_then(|adapter| adapter.cold_tier())
-                .map_or(0, |tier| tier.manager.total_bytes()),
-            recurrent_bytes: inner.scheduled_recurrent_bytes(),
-            retained_states: inner.retained_state_entries(),
-            per_sequence_entries: inner.per_sequence_entries(),
-            store: status.map(|store| {
-                [
-                    store.entries,
-                    store.bytes,
-                    store.checkpoint_entries,
-                    store.checkpoint_bytes,
-                    store.in_use,
-                ]
-            }),
-            state_tier: status.map(|status| {
-                (
-                    status.disk,
+                .map(|tier| tier.manager.stats());
+            let status = inner.dflash2_state_status();
+            Self {
+                total_blocks: blocks.as_ref().map_or(0, |blocks| blocks.total_blocks),
+                allocated_blocks: blocks.as_ref().map_or(0, |blocks| blocks.allocated_blocks),
+                evictable_blocks: blocks.as_ref().map_or(0, |blocks| blocks.evictable_blocks),
+                reclaimable_blocks: blocks
+                    .as_ref()
+                    .map_or(0, |blocks| blocks.reclaimable_blocks),
+                cold_enqueued: cold.as_ref().map_or(0, |cold| cold.enqueued),
+                cold_bytes_written: cold.as_ref().map_or(0, |cold| cold.bytes_written),
+                cold_total_bytes: adapter
+                    .and_then(|adapter| adapter.cold_tier())
+                    .map_or(0, |tier| tier.manager.total_bytes()),
+                recurrent_bytes: inner.scheduled_recurrent_bytes(),
+                retained_states: inner.retained_state_entries(),
+                per_sequence_entries: inner.per_sequence_entries(),
+                store: status.map(|store| {
                     [
-                        status.disk_entries,
-                        status.disk_bytes,
-                        status.disk_state_publications,
-                        status.offloads,
-                        status.offload_failures,
-                        status.invalidations,
-                        status.disk_promotions,
-                        status.disk_promotions_skipped,
-                    ],
-                )
-            }),
-            speculation_owners: inner.scheduled_speculation_owners(),
-            family: inner.warmup_state_rows(),
-            books: inner
-                .memory_governor()
-                .map(|governor| governor.model_books(inner.memory_model()))
-                .unwrap_or_default(),
+                        store.entries,
+                        store.bytes,
+                        store.checkpoint_entries,
+                        store.checkpoint_bytes,
+                        store.in_use,
+                    ]
+                }),
+                state_tier: status.map(|status| {
+                    (
+                        status.disk,
+                        [
+                            status.disk_entries,
+                            status.disk_bytes,
+                            status.disk_state_publications,
+                            status.offloads,
+                            status.offload_failures,
+                            status.invalidations,
+                            status.disk_promotions,
+                            status.disk_promotions_skipped,
+                        ],
+                    )
+                }),
+                speculation_owners: inner.scheduled_speculation_owners(),
+                family: inner.warmup_state_rows(),
+                books: inner
+                    .memory_governor()
+                    .map(|governor| governor.model_books(inner.memory_model()))
+                    .unwrap_or_default(),
+            }
+        }
+
+        /// The rows of the model's state that differ from `before`; the
+        /// governor's books are not rows: the warm-up puts them back.
+        pub(super) fn differs(&self, before: &Self) -> Vec<&'static str> {
+            let mut rows = Vec::new();
+            let mut row = |name: &'static str, same: bool| {
+                if !same {
+                    rows.push(name);
+                }
+            };
+            row("pool size", self.total_blocks == before.total_blocks);
+            row(
+                "allocated blocks",
+                self.allocated_blocks == before.allocated_blocks,
+            );
+            row(
+                "prefix cache",
+                self.evictable_blocks == before.evictable_blocks
+                    && self.reclaimable_blocks == before.reclaimable_blocks,
+            );
+            row(
+                "disk cache",
+                self.cold_enqueued == before.cold_enqueued
+                    && self.cold_bytes_written == before.cold_bytes_written
+                    && self.cold_total_bytes == before.cold_total_bytes,
+            );
+            row(
+                "recurrent state",
+                self.recurrent_bytes == before.recurrent_bytes
+                    && self.retained_states == before.retained_states,
+            );
+            row(
+                "per-sequence tables",
+                self.per_sequence_entries == before.per_sequence_entries,
+            );
+            row("state store", self.store == before.store);
+            row("state tier", self.state_tier == before.state_tier);
+            row(
+                "speculation owners",
+                self.speculation_owners == before.speculation_owners,
+            );
+            if self.family.len() == before.family.len() {
+                for (now, was) in self.family.iter().zip(&before.family) {
+                    row(now.0, now == was);
+                }
+            } else {
+                row("family state", false);
+            }
+            rows
         }
     }
 
-    /// The rows of the model's state that differ from `before`; the
-    /// governor's books are not rows: the warm-up puts them back.
-    fn differs(&self, before: &Self) -> Vec<&'static str> {
-        let mut rows = Vec::new();
-        let mut row = |name: &'static str, same: bool| {
-            if !same {
-                rows.push(name);
-            }
-        };
-        row("pool size", self.total_blocks == before.total_blocks);
-        row(
-            "allocated blocks",
-            self.allocated_blocks == before.allocated_blocks,
-        );
-        row(
-            "prefix cache",
-            self.evictable_blocks == before.evictable_blocks
-                && self.reclaimable_blocks == before.reclaimable_blocks,
-        );
-        row(
-            "disk cache",
-            self.cold_enqueued == before.cold_enqueued
-                && self.cold_bytes_written == before.cold_bytes_written
-                && self.cold_total_bytes == before.cold_total_bytes,
-        );
-        row(
-            "recurrent state",
-            self.recurrent_bytes == before.recurrent_bytes
-                && self.retained_states == before.retained_states,
-        );
-        row(
-            "per-sequence tables",
-            self.per_sequence_entries == before.per_sequence_entries,
-        );
-        row("state store", self.store == before.store);
-        row("state tier", self.state_tier == before.state_tier);
-        row(
-            "speculation owners",
-            self.speculation_owners == before.speculation_owners,
-        );
-        if self.family.len() == before.family.len() {
-            for (now, was) in self.family.iter().zip(&before.family) {
-                row(now.0, now == was);
-            }
-        } else {
-            row("family state", false);
-        }
-        rows
+    /// What the warm-up ran, for its tests.
+    #[derive(Clone, Debug, Default)]
+    pub struct WarmupTrace {
+        /// The prefill slices the row-class turns ran, in order.
+        pub class_rows: Vec<u32>,
+        /// Each step's decode rows.
+        pub decode_widths: Vec<usize>,
+        /// Every sequence a scratch turn ran as.
+        pub seq_ids: Vec<SeqId>,
+        /// The steps counted skipped, in order.
+        pub skipped: Vec<Step>,
+    }
+
+    /// A warmed model, the sequence id serving continues from, and the report.
+    pub struct Warmed<B> {
+        pub inner: B,
+        pub next_seq_id: SeqId,
+        pub report: WarmupReport,
+        pub trace: WarmupTrace,
     }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use warmup_vis::{Snapshot, Step, Warmed, WarmupPlan, WarmupTrace};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use warmup_vis::{Snapshot, Step, Warmed, WarmupPlan, WarmupTrace};
 
 /// Puts back what the scratch turns moved in `inner`'s governor books and
 /// republishes the serving model's accounts and states over the last
@@ -399,7 +490,7 @@ fn put_back_books<B: HybridSchedulerBackend>(inner: &B, attached: &ModelBooks, a
     let Some(governor) = inner.memory_governor().filter(|_| model != 0) else {
         return;
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if STALE_ACCOUNTS.take() {
         governor.publish_accounts(
             model,
@@ -421,29 +512,19 @@ fn put_back_books<B: HybridSchedulerBackend>(inner: &B, attached: &ModelBooks, a
     }
 }
 
-/// What the warm-up ran, for its tests.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct WarmupTrace {
-    /// The prefill slices the row-class turns ran, in order.
-    pub class_rows: Vec<u32>,
-    /// Each step's decode rows.
-    pub decode_widths: Vec<usize>,
-    /// Every sequence a scratch turn ran as.
-    pub seq_ids: Vec<SeqId>,
-    /// The steps counted skipped, in order.
-    pub skipped: Vec<Step>,
-}
-
-/// A warmed model, the sequence id serving continues from, and the report.
-pub(crate) struct Warmed<B> {
-    pub inner: B,
-    pub next_seq_id: SeqId,
-    pub report: WarmupReport,
-    pub trace: WarmupTrace,
-}
-
 /// The load's error when the model's state reads changed in `rows`.
+#[cfg(not(feature = "test-hooks"))]
 fn left_changed(when: &str, rows: &[&str]) -> Error {
+    left_changed_inner(when, rows)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn left_changed(when: &str, rows: &[&str]) -> Error {
+    left_changed_inner(when, rows)
+}
+
+fn left_changed_inner(when: &str, rows: &[&str]) -> Error {
     Error::from_reason(format!(
         "load warm-up left the model changed {when}: {}",
         rows.join(", ")
@@ -461,7 +542,27 @@ fn memory_limited(error: &Error) -> bool {
 /// The serving scheduler of a load: a paged load that will serve chat
 /// turns (`warm`) warms up first; a load with no pool, or one whose model a
 /// tool drives directly, starts at once and reports no warm-up.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn serving_scheduler<B: HybridSchedulerBackend>(
+    inner: B,
+    progress: &LoadProgressCell,
+    warm: bool,
+) -> Result<(HybridSchedulerState<B>, Option<WarmupReport>)> {
+    serving_scheduler_inner(inner, progress, warm)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[allow(private_interfaces)]
+pub fn serving_scheduler<B: HybridSchedulerBackend>(
+    inner: B,
+    progress: &LoadProgressCell,
+    warm: bool,
+) -> Result<(HybridSchedulerState<B>, Option<WarmupReport>)> {
+    serving_scheduler_inner(inner, progress, warm)
+}
+
+fn serving_scheduler_inner<B: HybridSchedulerBackend>(
     inner: B,
     progress: &LoadProgressCell,
     warm: bool,
@@ -472,7 +573,29 @@ pub(crate) fn serving_scheduler<B: HybridSchedulerBackend>(
     finish_serving_scheduler(run(inner, progress)?)
 }
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn serving_scheduler_minimal<B: HybridSchedulerBackend>(
+    inner: B,
+    progress: &LoadProgressCell,
+    warm: bool,
+    slice_rows: u32,
+) -> Result<(HybridSchedulerState<B>, Option<WarmupReport>)> {
+    serving_scheduler_minimal_inner(inner, progress, warm, slice_rows)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[allow(private_interfaces)]
+pub fn serving_scheduler_minimal<B: HybridSchedulerBackend>(
+    inner: B,
+    progress: &LoadProgressCell,
+    warm: bool,
+    slice_rows: u32,
+) -> Result<(HybridSchedulerState<B>, Option<WarmupReport>)> {
+    serving_scheduler_minimal_inner(inner, progress, warm, slice_rows)
+}
+
+fn serving_scheduler_minimal_inner<B: HybridSchedulerBackend>(
     inner: B,
     progress: &LoadProgressCell,
     warm: bool,
@@ -532,7 +655,27 @@ enum Attempt<B> {
 /// warm-up again after a poll while the start's window retries its
 /// failure (the host or the Metal driver, 30 s); otherwise it fails the
 /// load.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn run_with<B: HybridSchedulerBackend>(
+    inner: B,
+    progress: &LoadProgressCell,
+    slice_rows: u32,
+) -> Result<Warmed<B>> {
+    run_with_inner(inner, progress, slice_rows)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[allow(private_interfaces)]
+pub fn run_with<B: HybridSchedulerBackend>(
+    inner: B,
+    progress: &LoadProgressCell,
+    slice_rows: u32,
+) -> Result<Warmed<B>> {
+    run_with_inner(inner, progress, slice_rows)
+}
+
+fn run_with_inner<B: HybridSchedulerBackend>(
     inner: B,
     progress: &LoadProgressCell,
     slice_rows: u32,
@@ -541,7 +684,27 @@ pub(crate) fn run_with<B: HybridSchedulerBackend>(
     run_plan(inner, progress, plan)
 }
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn run_plan<B: HybridSchedulerBackend>(
+    inner: B,
+    progress: &LoadProgressCell,
+    plan: WarmupPlan,
+) -> Result<Warmed<B>> {
+    run_plan_inner(inner, progress, plan)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[allow(private_interfaces)]
+pub fn run_plan<B: HybridSchedulerBackend>(
+    inner: B,
+    progress: &LoadProgressCell,
+    plan: WarmupPlan,
+) -> Result<Warmed<B>> {
+    run_plan_inner(inner, progress, plan)
+}
+
+fn run_plan_inner<B: HybridSchedulerBackend>(
     mut inner: B,
     progress: &LoadProgressCell,
     plan: WarmupPlan,
@@ -637,16 +800,16 @@ fn attempt<B: HybridSchedulerBackend>(
         refused: None,
         trace: WarmupTrace::default(),
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(reason) = FAIL_PREFIX.take() {
         run.scratch.fail_next_prefix(reason);
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(reason) = FAIL_STEP.take() {
         run.scratch.fail_next_step(reason);
     }
     run.all_steps()?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     run.after_steps_hooks();
     let preempted = run.scratch.preemptions() > 0;
     let (finalized, refused, trace) = (run.finalized, run.refused, std::mem::take(&mut run.trace));
@@ -729,7 +892,7 @@ struct Run<'a, B: HybridSchedulerBackend> {
 }
 
 impl<B: HybridSchedulerBackend> Run<'_, B> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     fn after_steps_hooks(&self) {
         let model = self.scratch.inner.memory_model();
         let Some(governor) = self.scratch.inner.memory_governor() else {
@@ -834,7 +997,7 @@ impl<B: HybridSchedulerBackend> Run<'_, B> {
 
     /// A step begins: no turn of it has met a memory limit yet.
     fn begin(&mut self, _step: Step) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         BEFORE_STEP.with_borrow_mut(|hook| {
             if let Some(hook) = hook {
                 hook(_step);
@@ -1100,7 +1263,7 @@ impl<B: HybridSchedulerBackend> Run<'_, B> {
         }
         self.check_replies()?;
         let steps = self.scratch.take_scratch_steps();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if PREEMPT_FIRST_DECODE.get()
             && let Some(seq_id) = steps
                 .iter()
@@ -1115,7 +1278,7 @@ impl<B: HybridSchedulerBackend> Run<'_, B> {
                 adapter
                     .allocator()
                     .lock()
-                    .expect("allocator")
+                    .unwrap_or_else(|p| p.into_inner())
                     .purge_prefix_cache();
             }
         }
@@ -1211,7 +1374,3 @@ impl<B: HybridSchedulerBackend> Run<'_, B> {
         ))
     }
 }
-
-#[cfg(all(test, target_os = "macos"))]
-#[path = "warmup/tests.rs"]
-mod tests;

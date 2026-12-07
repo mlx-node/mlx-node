@@ -149,7 +149,8 @@ impl ScheduledMtpTarget for Qwen35Inner {
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
-#[cfg_attr(not(test), allow(dead_code, clippy::unwrap_used, clippy::expect_used))]
+#[allow(dead_code)]
+#[cfg_attr(not(test), allow(clippy::unwrap_used, clippy::expect_used))]
 mod test_fixtures {
     use super::*;
     use crate::array::DType;
@@ -505,6 +506,7 @@ mod test_fixtures {
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(all(test, not(feature = "test-hooks")), allow(unused_imports))]
 #[doc(hidden)]
 pub use test_fixtures::{
     seeded_inner, seeded_inner_with_config, seeded_moe_inner, seeded_moe_inner_with_config,

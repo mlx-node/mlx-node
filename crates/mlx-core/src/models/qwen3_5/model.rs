@@ -112,8 +112,6 @@ pub(crate) mod restore;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod restore;
-#[cfg(all(test, not(feature = "test-hooks")))]
-pub(crate) use restore::{AWAIT_READERS, COLD_LANDINGS, REFUSED_LANDINGS, RETRIES};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use restore::{AWAIT_READERS, COLD_LANDINGS, REFUSED_LANDINGS, RETRIES};

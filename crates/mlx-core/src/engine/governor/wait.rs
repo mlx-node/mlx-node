@@ -229,6 +229,3 @@ pub fn sync_claims(governor: &Governor, waiters: &mut [Waiter<'_>], now: f64, ep
         });
     }
 }
-
-#[cfg(test)]
-mod tests;

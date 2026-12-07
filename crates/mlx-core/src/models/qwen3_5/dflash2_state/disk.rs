@@ -248,6 +248,7 @@ pub fn reclaim<T: DFlash2Target>(target: &mut T, id: EntryId) -> Reclaimed {
 /// staging buffer and hands it to the tier's writer; its disk copy is in
 /// flight from then on. Without `keep_ram` the RAM copy goes at once.
 #[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
 pub fn stage<T: DFlash2Target>(
     target: &mut T,
     id: EntryId,
@@ -553,12 +554,14 @@ pub fn publish_from_lane<T: DFlash2Target>(
 
 /// Takes the staging buffer as a write in flight would.
 #[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
 pub fn hold_staging(states: &mut DFlash2States) -> Option<Vec<u8>> {
     states.disk.as_mut()?.staging.take()
 }
 
 /// Gives back a buffer [`hold_staging`] took.
 #[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
 pub fn return_staging(states: &mut DFlash2States, staging: Vec<u8>) {
     if let Some(disk) = states.disk.as_mut() {
         disk.staging = Some(staging);
@@ -601,6 +604,7 @@ thread_local! {
 
 /// Test-only: the state reads this thread started.
 #[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
 pub fn state_reads() -> u64 {
     STATE_READS.with(std::cell::Cell::get)
 }

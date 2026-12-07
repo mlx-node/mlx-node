@@ -440,6 +440,12 @@ impl MuseGlimmerInner {
         self.remember_sliding_cold_checkpoints_at_frontier(seq_id, None)
     }
 
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn has_scheduled_dflash_state(&self, seq_id: SeqId) -> bool {
+        self.scheduled_dflash_states.contains_key(&seq_id)
+    }
+
     /// [`Self::remember_sliding_cold_checkpoints`] with the rung walk capped
     /// at a COMMITTED frontier. `None` keeps the write-cursor basis (every
     /// recorded token is committed — the autoregressive shape);

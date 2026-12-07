@@ -17,7 +17,7 @@ pub(crate) struct ScheduledDFlashState {
     context: DFlashContextCache,
 }
 
-pub(crate) struct MuseSpecPagedCache<'a>(&'a mut MuseGlimmerInner);
+pub struct MuseSpecPagedCache<'a>(&'a mut MuseGlimmerInner);
 
 impl<'a> MuseSpecPagedCache<'a> {
     pub(crate) fn new(inner: &'a mut MuseGlimmerInner) -> Self {
@@ -341,7 +341,8 @@ impl ScheduledDraftVerify for MuseGlimmerInner {
 }
 
 #[cfg(all(any(test, feature = "test-hooks"), target_os = "macos"))]
-#[cfg_attr(not(test), allow(dead_code, clippy::unwrap_used, clippy::expect_used))]
+#[allow(dead_code)]
+#[cfg_attr(not(test), allow(clippy::unwrap_used, clippy::expect_used))]
 #[doc(hidden)]
 pub mod tests {
     use super::*;

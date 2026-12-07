@@ -849,6 +849,7 @@ pub mod hooks {
     }
 
     /// The converter calls this thread's runs made; reset by the read.
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
     pub fn take_conversions() -> u64 {
         CONVERSIONS.with(Cell::take)
     }

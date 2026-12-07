@@ -26,8 +26,6 @@ pub mod persistence {
 
     use super::config::Qwen3_5MoeConfig;
 
-    #[cfg(all(test, not(feature = "test-hooks")))]
-    pub(crate) use crate::models::qwen3_5::persistence::load_moe_tool_source as load_tool_source;
     #[cfg(not(feature = "test-hooks"))]
     pub(crate) use crate::models::qwen3_5::persistence::load_moe_with_source as load_with_source;
     pub use crate::models::qwen3_5::persistence::{

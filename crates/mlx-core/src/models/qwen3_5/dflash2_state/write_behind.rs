@@ -17,12 +17,10 @@ pub(crate) use crate::disk_tier::state_disk::WriteBehind;
 pub use crate::disk_tier::state_disk::{
     DELAY_SECONDS, MINIMUM_TOKENS, Stop, WriteBehind, WriteBehindSnapshot,
 };
-#[cfg(all(test, not(feature = "test-hooks")))]
-pub(crate) use crate::disk_tier::state_disk::{DELAY_SECONDS, Stop};
 
 /// Splash `WriteBehind::published`: an ordinary point published or reused
 /// `tokens` deep at `now`. Nothing while the tier takes no writes.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
 pub fn published(states: &mut DFlash2States, id: EntryId, tokens: u32, now: f64) {
     published_with_head(states, id, tokens, now, false);
 }

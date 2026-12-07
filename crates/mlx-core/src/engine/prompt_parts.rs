@@ -15,7 +15,7 @@ use crate::engine::types::{ChatConfig, PromptMessageTokens, PromptParts};
 use crate::tokenizer::{ChatMessage, Qwen3Tokenizer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PromptRole {
+pub enum PromptRole {
     System,
     User,
     Assistant,
@@ -88,7 +88,7 @@ pub struct PendingPromptParts {
 }
 
 impl PendingPromptParts {
-    pub(crate) fn new(
+    pub fn new(
         roles: Vec<PromptRole>,
         tallies: Vec<MessageTally>,
         image_messages: Vec<usize>,
@@ -735,7 +735,3 @@ pub(crate) fn count_jinja(
     let pending = if listed { pending } else { pending.unlisted() };
     (pending.rendered() as usize == ids.len()).then_some(pending)
 }
-
-#[cfg(test)]
-#[path = "prompt_parts_tests.rs"]
-mod tests;
