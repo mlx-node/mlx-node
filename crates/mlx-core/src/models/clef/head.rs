@@ -18,7 +18,7 @@ use std::{
 const GELU_EXACT_FN_ID: u64 = 0xDFC7_0000_0000_0000;
 
 #[derive(Deserialize)]
-pub(crate) struct HeadConfig {
+pub struct HeadConfig {
     pub hidden_size: i64,
     pub width: i64,
     pub routing_layers: usize,
@@ -27,7 +27,7 @@ pub(crate) struct HeadConfig {
     pub feedforward: i64,
 }
 
-pub(crate) struct JointHead {
+pub struct JointHead {
     config: HeadConfig,
     weights: HashMap<String, MxArray>,
     /// Weight-derived tensors materialized once at load: baked scalars
@@ -584,7 +584,7 @@ impl JointHead {
             None => Activations::gelu_exact(x),
         }
     }
-    pub fn forward(
+    pub(crate) fn forward(
         &self,
         hidden: &MxArray,
         record: &EncodedRecord,

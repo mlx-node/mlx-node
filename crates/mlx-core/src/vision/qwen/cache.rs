@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 /// Hard cap on inactive per-image feature entries retained by the vision LRU.
 /// The active request is protected from eviction even when it is larger than
 /// this cap; this prevents scan thrash while one large prompt is being built.
-pub(crate) const VISION_CACHE_MAX_ENTRIES: usize = 128;
+pub const VISION_CACHE_MAX_ENTRIES: usize = 128;
 
 const VISION_GIB: u64 = 1024 * 1024 * 1024;
 
@@ -285,7 +285,7 @@ fn probe_vision_memory() -> VisionMemorySnapshot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct VisionFeatureCacheKey {
+pub struct VisionFeatureCacheKey {
     image_hash: engine::ImageCacheDigest,
     grid_thw: [i32; 3],
 }
@@ -313,7 +313,7 @@ impl VisionCacheEviction {
 /// content hash makes features reusable when a later cumulative turn appends
 /// new images; including the processed grid prevents reuse across a different
 /// resize/processor geometry.
-pub(crate) struct VisionCacheInner {
+pub struct VisionCacheInner {
     entries: HashMap<VisionFeatureCacheKey, VisionFeatureCacheEntry>,
     /// Monotonically increasing counter for LRU generation tracking.
     generation: u64,
@@ -321,7 +321,8 @@ pub(crate) struct VisionCacheInner {
 }
 
 impl VisionCacheInner {
-    pub(crate) fn new() -> Self {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
         Self {
             entries: HashMap::new(),
             generation: 0,
@@ -397,7 +398,7 @@ impl VisionCacheInner {
 
     /// `(lru generation, bytes)` of every entry nothing outside the cache
     /// holds.
-    pub(crate) fn unheld_units(&self) -> Vec<(u64, u64)> {
+    pub fn unheld_units(&self) -> Vec<(u64, u64)> {
         self.entries
             .values()
             .filter(|entry| Self::unheld(entry))
@@ -406,7 +407,7 @@ impl VisionCacheInner {
     }
 
     /// Drops the unheld entry of `generation`; its bytes.
-    pub(crate) fn release_unheld(&mut self, generation: u64) -> Option<usize> {
+    pub fn release_unheld(&mut self, generation: u64) -> Option<usize> {
         let key = self
             .entries
             .iter()
@@ -417,8 +418,8 @@ impl VisionCacheInner {
         Some(entry.bytes)
     }
 
-    #[cfg(test)]
-    pub(crate) fn insert_for_test(&mut self, word: u64, features: MxArray, bytes: usize) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn insert_for_test(&mut self, word: u64, features: MxArray, bytes: usize) {
         let key = VisionFeatureCacheKey {
             image_hash: engine::ImageCacheDigest::from_test_word(word),
             grid_thw: [1, 1, 1],
@@ -427,20 +428,20 @@ impl VisionCacheInner {
     }
 }
 
-pub(crate) type VisionCache = Arc<Mutex<VisionCacheInner>>;
+pub type VisionCache = Arc<Mutex<VisionCacheInner>>;
 
 /// [`VisionCacheInner::unheld_units`] of `cache`; none while it is locked.
-pub(crate) fn unheld_vision_units(cache: &VisionCache) -> Vec<(u64, u64)> {
+pub fn unheld_vision_units(cache: &VisionCache) -> Vec<(u64, u64)> {
     lock_now(cache).map_or_else(Vec::new, |cache| cache.unheld_units())
 }
 
 /// The bytes `cache` retains; 0 while another thread holds it.
-pub(crate) fn vision_cache_bytes(cache: &VisionCache) -> u64 {
+pub fn vision_cache_bytes(cache: &VisionCache) -> u64 {
     lock_now(cache).map_or(0, |cache| cache.retained_bytes as u64)
 }
 
 /// [`VisionCacheInner::release_unheld`] of `cache`.
-pub(crate) fn release_unheld_vision(cache: &VisionCache, generation: u64) -> bool {
+pub fn release_unheld_vision(cache: &VisionCache, generation: u64) -> bool {
     lock_now(cache).is_some_and(|mut cache| cache.release_unheld(generation).is_some())
 }
 
@@ -668,7 +669,7 @@ fn projected_vision_feature_bytes(
 /// caller holds them no reclaim takes their entries. Used by both dense and
 /// MoE VLM prefill.
 #[allow(clippy::too_many_arguments, dead_code)]
-pub(crate) fn vlm_prepare_vision_features(
+pub fn vlm_prepare_vision_features(
     input_ids: &MxArray,
     per_image_hashes: &[engine::ImageCacheDigest],
     pre_processed: &ProcessedImages,
@@ -694,7 +695,7 @@ pub(crate) fn vlm_prepare_vision_features(
 /// Like [`vlm_prepare_vision_features`], using a caller-specified `image_token_id`
 /// when merging vision embeddings and computing M-RoPE positions.
 #[allow(clippy::too_many_arguments, dead_code)]
-pub(crate) fn vlm_prepare_vision_features_with_token_id(
+pub fn vlm_prepare_vision_features_with_token_id(
     input_ids: &MxArray,
     per_image_hashes: &[engine::ImageCacheDigest],
     pre_processed: &ProcessedImages,
@@ -754,8 +755,8 @@ pub(crate) fn vlm_prepare_vision_features_with_token_id(
     ))
 }
 
-#[cfg(test)]
-pub(crate) static SUFFIX_VISION_ENCODE_CALLS: std::sync::atomic::AtomicUsize =
+#[cfg(any(test, feature = "test-hooks"))]
+pub static SUFFIX_VISION_ENCODE_CALLS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 /// Prepare suffix-only vision embeddings and `[3, 1, suffix_len]` M-RoPE
@@ -766,7 +767,7 @@ pub(crate) static SUFFIX_VISION_ENCODE_CALLS: std::sync::atomic::AtomicUsize =
 /// cached prefix tokens incur zero pixel decoding, zero ViT compute, and zero
 /// token embedding / merge work.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn vlm_prepare_suffix_vision_features(
+pub fn vlm_prepare_suffix_vision_features(
     suffix_tokens: &[u32],
     cached_prefix_len: usize,
     images: &[&[u8]],
@@ -779,7 +780,7 @@ pub(crate) fn vlm_prepare_suffix_vision_features(
     generation_stream: Stream,
     vision_cache: &VisionCache,
 ) -> Result<(VisionMerge, Vec<MxArray>)> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     SUFFIX_VISION_ENCODE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     let needed_indices: Vec<usize> = rope_plan
@@ -869,7 +870,7 @@ pub(crate) fn vlm_prepare_suffix_vision_features(
 /// `vision_cache`, returning its feature tensor `[num_tokens, hidden_size]`
 /// in `cache_feature_dtype`.
 #[allow(clippy::too_many_arguments, dead_code)]
-pub(crate) fn encode_single_image_cached(
+pub fn encode_single_image_cached(
     image_hash: engine::ImageCacheDigest,
     pre_processed: &ProcessedImage,
     vision_encoder: &QwenVisionEncoder,
@@ -899,7 +900,7 @@ pub(crate) fn encode_single_image_cached(
 /// Returns `(concatenated_features, held_per_image_features)` cast to
 /// `cache_feature_dtype`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_images_cached(
+pub fn encode_images_cached(
     per_image_hashes: &[engine::ImageCacheDigest],
     pre_processed: &ProcessedImages,
     vision_encoder: &QwenVisionEncoder,

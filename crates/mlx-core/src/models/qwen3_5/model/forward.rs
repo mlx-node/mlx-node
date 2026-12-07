@@ -6,7 +6,7 @@ use crate::models::forward as fwd;
 
 /// Default prefill chunk size (tokens per chunk).
 /// Matches Python mlx-lm's `prefill_step_size` default of 2048.
-pub(crate) const PREFILL_STEP_SIZE: i64 = 2048;
+pub const PREFILL_STEP_SIZE: i64 = 2048;
 
 /// Metal allocator pool size above which a decide drains the free pool.
 /// Below this the pool's own reuse is cheaper than a sync+wipe, and the
@@ -18,8 +18,8 @@ const CLEF_CLEAR_CACHE_THRESHOLD_BYTES: u64 = 512 * 1024 * 1024;
 /// false` puts each prompt length on its own tape inside the entry's compile
 /// cache. `Qwen35Inner`'s Drop erases `COMPILED_DECIDE_TAG | model_id << 8`
 /// under `...FFFF_FF00` so an unload releases the captured weights.
-pub(crate) const COMPILED_DECIDE_TAG: u64 = 0xC1EF_3500_0000_0000;
-pub(crate) const COMPILED_DECIDE_ERASE_MASK: u64 = 0xFFFF_FFFF_FFFF_FF00;
+pub const COMPILED_DECIDE_TAG: u64 = 0xC1EF_3500_0000_0000;
+pub const COMPILED_DECIDE_ERASE_MASK: u64 = 0xFFFF_FFFF_FFFF_FF00;
 
 /// Cap on distinct prompt lengths a model may give a compiled decide tape.
 /// `shapeless = false` keeps one tape per T in the process-global compile
@@ -31,7 +31,7 @@ const CLEF_COMPILED_DECIDE_MAX_TAPES: usize = 32;
 
 /// Evaluate all cache arrays across all layers to materialize them on GPU.
 /// Must be called between prefill chunks to break lazy dependency chains.
-pub(crate) fn eval_layer_caches(caches: &Option<Vec<Qwen3_5LayerCache>>) -> Result<()> {
+pub fn eval_layer_caches(caches: &Option<Vec<Qwen3_5LayerCache>>) -> Result<()> {
     fwd::eval_layer_caches(caches)
 }
 
@@ -39,7 +39,7 @@ pub(crate) fn eval_layer_caches(caches: &Option<Vec<Qwen3_5LayerCache>>) -> Resu
 /// but does NOT block the CPU. Used between prefill chunks so the CPU can
 /// start building the next chunk's graph while the previous chunk's cache
 /// writes are still in flight.
-pub(crate) fn async_eval_layer_caches(caches: &Option<Vec<Qwen3_5LayerCache>>) {
+pub fn async_eval_layer_caches(caches: &Option<Vec<Qwen3_5LayerCache>>) {
     fwd::async_eval_layer_caches(caches);
 }
 
@@ -49,7 +49,7 @@ pub(crate) fn async_eval_layer_caches(caches: &Option<Vec<Qwen3_5LayerCache>>) {
 /// Accepts `&MxArray` shaped `[1, seq_len]`. Slices on GPU — no data roundtrip.
 /// For `&[u32]` inputs (from tokenizer), callers convert with `MxArray::from_uint32` first.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn chunked_prefill(
+pub fn chunked_prefill(
     prompt: &MxArray,
     embedding: &Embedding,
     layers: &mut [DecoderLayer],
@@ -73,7 +73,7 @@ pub(super) fn chunked_prefill(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn chunked_prefill_with_size(
+pub fn chunked_prefill_with_size(
     prompt: &MxArray,
     embedding: &Embedding,
     layers: &mut [DecoderLayer],
@@ -127,7 +127,7 @@ fn shape_dbg(arr: &MxArray) -> String {
     format!("{:?}", dims)
 }
 
-pub(super) fn forward_inner(
+pub fn forward_inner(
     input_ids: &MxArray,
     embedding: &Embedding,
     layers: &mut [DecoderLayer],
@@ -148,7 +148,7 @@ pub(super) fn forward_inner(
     fwd::project_logits(&h, lm_head.as_ref(), embedding)
 }
 
-pub(super) fn forward_pre_norm_inner(
+pub fn forward_pre_norm_inner(
     input_ids: &MxArray,
     embedding: &Embedding,
     layers: &mut [DecoderLayer],
@@ -197,7 +197,7 @@ pub(super) fn forward_pre_norm_inner(
 
 /// How much of the sequence an external-draft target forward must project.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DFlash2LogitsSpan {
+pub enum DFlash2LogitsSpan {
     None,
     All,
     LastRow,
@@ -206,7 +206,7 @@ pub(crate) enum DFlash2LogitsSpan {
 /// Device-agnostic DFlash2 target forward. It captures the draft's residual
 /// taps and, for a verify block, the GDN tape needed to keep only accepted
 /// rows. The Metal pool path has its own fused implementation.
-pub(crate) fn forward_dflash2_eager_with_taps(
+pub fn forward_dflash2_eager_with_taps(
     inner: &mut Qwen35Inner,
     input_ids: &MxArray,
     tap_layers: &[usize],
@@ -233,7 +233,7 @@ pub(crate) fn forward_dflash2_eager_with_taps(
 /// `pending[index]` immediately afterward so `cache[i][1] + pending[i]` stays
 /// exact at every layer boundary. Uses cross-layer `AddRMSNorm` fusion across
 /// all decoder layers and into `inner.final_norm`.
-pub(crate) fn forward_dflash2_eager_with_taps_deferred(
+pub fn forward_dflash2_eager_with_taps_deferred(
     inner: &mut Qwen35Inner,
     input_ids: &MxArray,
     tap_layers: &[usize],
@@ -261,7 +261,7 @@ pub(crate) fn forward_dflash2_eager_with_taps_deferred(
 /// `sdpa_tree_few` and GDN layers through `prepare_tree` + `tree_step_deferred`
 /// while preserving cross-layer `AddRMSNorm` fusion (`tree_len <= 16`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn forward_dflash2_eager_with_taps_deferred_tree(
+pub fn forward_dflash2_eager_with_taps_deferred_tree(
     inner: &mut Qwen35Inner,
     input_ids: &MxArray,
     tap_layers: &[usize],
@@ -476,7 +476,7 @@ pub(crate) fn forward_dflash2_eager_with_taps_deferred_tree(
     }
 }
 
-pub(super) fn project_logits_from_hidden(
+pub fn project_logits_from_hidden(
     hidden: &MxArray,
     lm_head: &Option<LinearProj>,
     embedding: &Embedding,
@@ -507,10 +507,10 @@ fn project_last_logits_from_pre_norm_hidden(
 /// Precondition: `total >= 1`. For `total in {1..7}` the single chunk is
 /// `total` itself.
 ///
-/// `pub(crate)`: also used by `MoeMtpStepper::begin_mtp_decode`'s
+/// `pub`: also used by `MoeMtpStepper::begin_mtp_decode`'s
 /// committed-history v2 prompt-prefix seed
 /// (`crate::models::qwen3_5_moe::model`), which mirrors this dense chunking.
-pub(crate) fn partition_prefill_chunks(total: usize) -> Vec<usize> {
+pub fn partition_prefill_chunks(total: usize) -> Vec<usize> {
     debug_assert!(total >= 1, "partition_prefill_chunks: total must be >= 1");
     const CHUNK: usize = 6;
     if total == 1 {

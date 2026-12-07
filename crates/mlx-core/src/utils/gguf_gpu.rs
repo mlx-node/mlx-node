@@ -124,11 +124,29 @@ impl CudaDeviceBudget {
         }
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn is_unlimited(&self) -> bool {
         self.unlimited
     }
 
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn is_unlimited(&self) -> bool {
+        self.unlimited
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn align_bytes(bytes: u64) -> Option<u64> {
+        Self::align_bytes_inner(bytes)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn align_bytes(bytes: u64) -> Option<u64> {
+        Self::align_bytes_inner(bytes)
+    }
+
+    fn align_bytes_inner(bytes: u64) -> Option<u64> {
         if bytes == 0 {
             Some(0)
         } else {

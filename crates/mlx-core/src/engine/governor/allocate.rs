@@ -9,7 +9,7 @@ use crate::transformer::paged_kv_cache_adapter::BlockRefusal;
 
 /// What a refused allocation leaves (Splash `Refusal`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Refusal {
+pub enum Refusal {
     /// The request waits: its failure counts for the recovery drain.
     Waits,
     /// The caller goes on without it.
@@ -20,7 +20,7 @@ pub(crate) enum Refusal {
 }
 
 /// An attempt's result as the loop reads it.
-pub(crate) trait Admission {
+pub trait Admission {
     fn granted(&self) -> bool;
     fn failure(&self) -> Option<Failure>;
     /// Splash `inPlace`: the part of the need memory already allocated
@@ -43,7 +43,7 @@ pub(crate) trait Admission {
 
 /// A KV step or prefill booking (Splash `TokenAdmission`): its result, the
 /// adapter's refusal record, and what refused the scope's growth.
-pub(crate) struct KvAdmission<R> {
+pub struct KvAdmission<R> {
     pub result: napi::Result<R>,
     pub refusal: Option<BlockRefusal>,
     pub failure: Option<Failure>,
@@ -87,7 +87,7 @@ impl<R> Admission for KvAdmission<R> {
 /// An explicit reservation for a lazy MLX allocation (a GDN cell, draft
 /// state, a publication's copy): bytes only. Granted, the caller keeps the
 /// reservation until the eval that allocates the bytes has run.
-pub(crate) struct StateAdmission<'g>(pub Result<Reservation<'g>, Failure>);
+pub struct StateAdmission<'g>(pub Result<Reservation<'g>, Failure>);
 
 impl Admission for StateAdmission<'_> {
     fn granted(&self) -> bool {
@@ -105,7 +105,7 @@ impl Admission for StateAdmission<'_> {
 
 /// The caller's victim sources, borrowed from the same state the attempt
 /// borrows, one after the other.
-pub(crate) trait UnitSources {
+pub trait UnitSources {
     fn sources(&mut self) -> Vec<&mut dyn VictimSource>;
 
     /// Takes the landings of the owner's SSD writes before the attempt
@@ -127,7 +127,7 @@ pub struct Denial {
 
 /// Splash `Engine::Verdict`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Verdict {
+pub enum Verdict {
     Wait,
     Yield,
     Fail,
@@ -137,7 +137,7 @@ pub(crate) enum Verdict {
 /// resident lanes hold come back when they finish, and memory the host
 /// refuses when its pressure lifts; only a lane that cannot fit on its own
 /// has hit the capacity.
-pub(crate) fn judge(denial: &Denial, another_resident: bool) -> Verdict {
+pub fn judge(denial: &Denial, another_resident: bool) -> Verdict {
     if denial.settled {
         return Verdict::Fail;
     }
@@ -151,7 +151,7 @@ pub(crate) fn judge(denial: &Denial, another_resident: bool) -> Verdict {
 }
 
 /// Splash `Engine::capacityExhausted`: the lone lane's judge failed.
-pub(crate) fn capacity_exhausted(what: &str, failure: Option<Failure>, detail: &str) -> String {
+pub fn capacity_exhausted(what: &str, failure: Option<Failure>, detail: &str) -> String {
     let detail = if detail.is_empty() {
         String::new()
     } else {
@@ -167,7 +167,7 @@ pub(crate) fn capacity_exhausted(what: &str, failure: Option<Failure>, detail: &
 }
 
 /// Splash `pageShortfall`.
-pub(crate) fn page_shortfall(blocks: Option<BlockRefusal>) -> String {
+pub fn page_shortfall(blocks: Option<BlockRefusal>) -> String {
     blocks.map_or_else(String::new, |blocks| {
         format!(
             "additional_pages={}, free_pages={}",
@@ -176,7 +176,7 @@ pub(crate) fn page_shortfall(blocks: Option<BlockRefusal>) -> String {
     })
 }
 
-pub(crate) struct Allocation<A> {
+pub struct Allocation<A> {
     pub admission: A,
     pub denial: Denial,
     /// A free took memory for it, or the host's exemption let it pass.
@@ -189,7 +189,7 @@ pub(crate) struct Allocation<A> {
 /// [`super::governor::StartScope`] the claim is the start's: `Floor` and
 /// one attempt, always both (`take_rights` panics on a `Floor` claim), and
 /// its refusal is settled; only MLX's free pool is emptied for it.
-pub(crate) fn allocate<C: UnitSources, A: Admission>(
+pub fn allocate<C: UnitSources, A: Admission>(
     claim: ClaimRef<'_>,
     spec: ClaimSpec,
     refusal: Refusal,

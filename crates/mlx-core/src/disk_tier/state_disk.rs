@@ -185,15 +185,15 @@ mod types {
     /// buffer, in-flight state write tracking, KV chain persistence cursor,
     /// read-before-write waiter guard, and landing channel.
     pub struct StateDiskEngine<C: StateDiskCodec> {
-        pub(crate) tier: Arc<DiskTier>,
-        pub(crate) spans: Vec<u64>,
-        pub(crate) geometry: String,
+        pub tier: Arc<DiskTier>,
+        pub spans: Vec<u64>,
+        pub geometry: String,
         pub(crate) block_bytes: u64,
         pub(crate) codec: C,
         /// `None` while the write in flight holds it.
-        pub(crate) staging: Option<Vec<u8>>,
-        pub(crate) landed_tx: Sender<Landed>,
-        pub(crate) landed_rx: Receiver<Landed>,
+        pub staging: Option<Vec<u8>>,
+        pub landed_tx: Sender<Landed>,
+        pub landed_rx: Receiver<Landed>,
         /// Dedicated channel for off-thread `ColdCacheManager::enqueue_state_relabel`
         /// completions (kept separate from `landed_tx` so relabels do not borrow
         /// `self.staging`).
@@ -236,7 +236,7 @@ mod types {
         pub(crate) preserve_entry_on_state_failure: Option<EntryId>,
         /// The chain the tier copies under a disk state (Splash
         /// `Cache::persisting_`).
-        pub(crate) chain: Option<ChainCursor>,
+        pub chain: Option<ChainCursor>,
         /// Parked restores whose state read waits for the staging buffer.
         pub(crate) read_waiters: Arc<AtomicU32>,
         /// The state writes that landed, in landing order.
@@ -277,8 +277,6 @@ mod types {
     }
 }
 
-#[cfg(all(test, not(feature = "test-hooks")))]
-pub(crate) use types::ChainStep;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use types::{
@@ -381,48 +379,68 @@ struct PendingRelabel {
     discarded: bool,
 }
 
-/// A disk state's chain on its way to the tier (Splash
-/// `Cache::PersistCursor`): taken once, walked from the first block whose
-/// copy has not landed.
-pub(crate) struct ChainCursor {
-    pub(crate) id: EntryId,
-    /// The chain's KV objects, in block order.
-    pub(crate) keys: Vec<ColdCacheKey>,
-    /// Every block below it is on the tier.
-    pub(crate) landed: usize,
-    pub(crate) in_flight: HashSet<ColdCacheKey>,
-    pub(crate) room: MakeRoom,
-    /// Eviction hold pinning the anchor's full KV chain (plus optional
-    /// part-page fragment) and state blob until the chain finishes or is
-    /// aborted/dropped.
-    pub(crate) _hold: Option<ColdKeyHold>,
-}
+mod cursor_vis {
+    use super::*;
 
-/// A parked restore whose state read waits for the staging buffer; while
-/// one lives, new state writes yield to reads (reads before writes, Splash
-/// `SlotFile`).
-pub(crate) struct ReadWait(Arc<AtomicU32>);
-
-impl Drop for ReadWait {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+    /// A disk state's chain on its way to the tier (Splash
+    /// `Cache::PersistCursor`): taken once, walked from the first block whose
+    /// copy has not landed.
+    pub struct ChainCursor {
+        pub id: EntryId,
+        /// The chain's KV objects, in block order.
+        pub keys: Vec<ColdCacheKey>,
+        /// Every block below it is on the tier.
+        pub landed: usize,
+        pub in_flight: HashSet<ColdCacheKey>,
+        pub room: MakeRoom,
+        /// Eviction hold pinning the anchor's full KV chain (plus optional
+        /// part-page fragment) and state blob until the chain finishes or is
+        /// aborted/dropped.
+        pub _hold: Option<ColdKeyHold>,
     }
 }
 
-/// What a reclaim of one state did (Splash `StateEviction`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Reclaimed {
-    /// Its RAM copy left through a write that is now in flight.
-    Written,
-    /// Its RAM copy left; its disk copy stays.
-    RamDropped,
-    /// The state left with no copy.
-    Erased,
-    /// It frees nothing until a write in flight lands.
-    Pending,
-    /// No RAM copy to take.
-    Nothing,
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use cursor_vis::ChainCursor;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use cursor_vis::ChainCursor;
+
+mod reclaim_vis {
+    use super::*;
+
+    /// A parked restore whose state read waits for the staging buffer; while
+    /// one lives, new state writes yield to reads (reads before writes, Splash
+    /// `SlotFile`).
+    pub struct ReadWait(pub(super) Arc<AtomicU32>);
+
+    impl Drop for ReadWait {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// What a reclaim of one state did (Splash `StateEviction`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Reclaimed {
+        /// Its RAM copy left through a write that is now in flight.
+        Written,
+        /// Its RAM copy left; its disk copy stays.
+        RamDropped,
+        /// The state left with no copy.
+        Erased,
+        /// It frees nothing until a write in flight lands.
+        Pending,
+        /// No RAM copy to take.
+        Nothing,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use reclaim_vis::{ReadWait, Reclaimed};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use reclaim_vis::{ReadWait, Reclaimed};
 
 /// Result of [`StateDiskEngine::reclaim`], including whether state marks must
 /// be resynced and whether a state offload was started or failed.
@@ -502,7 +520,31 @@ pub fn lineage_keys(
 /// The keys of `lineage` at `block` pages: one per whole page, and one for
 /// the part page past the last whole one, chained on it. A key hashes its
 /// token count, so the part page's key is never a whole page's.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn part_page_keys(
+    group: ColdGroup,
+    fingerprint: ColdCacheFingerprint,
+    lineage: Lineage<'_>,
+    block: u32,
+) -> (Vec<ColdCacheKey>, Option<ColdCacheKey>) {
+    part_page_keys_inner(group, fingerprint, lineage, block)
+}
+
+/// The keys of `lineage` at `block` pages: one per whole page, and one for
+/// the part page past the last whole one, chained on it. A key hashes its
+/// token count, so the part page's key is never a whole page's.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn part_page_keys(
+    group: ColdGroup,
+    fingerprint: ColdCacheFingerprint,
+    lineage: Lineage<'_>,
+    block: u32,
+) -> (Vec<ColdCacheKey>, Option<ColdCacheKey>) {
+    part_page_keys_inner(group, fingerprint, lineage, block)
+}
+
+fn part_page_keys_inner(
     group: ColdGroup,
     fingerprint: ColdCacheFingerprint,
     lineage: Lineage<'_>,
@@ -678,7 +720,32 @@ pub(crate) fn adopt_states<S: StateBytes>(
 /// left on a part page comes back too: its rows are whole blocks and
 /// [`PART_PAGE_ROWS`] more, its key is chained once more over those rows,
 /// and the fragment that holds them is on the tier with its whole chain.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn adopt_states_on<S: StateBytes>(
+    store: &mut HybridStateStore<S>,
+    tier: &DiskTier,
+    spans: &[u64],
+    geometry: &str,
+    part_pages: bool,
+    copy: impl FnMut(&ColdStateLabel) -> Option<(u64, u32)>,
+) -> u64 {
+    adopt_states_on_impl(store, tier, spans, geometry, part_pages, copy)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn adopt_states_on<S: StateBytes>(
+    store: &mut HybridStateStore<S>,
+    tier: &DiskTier,
+    spans: &[u64],
+    geometry: &str,
+    part_pages: bool,
+    copy: impl FnMut(&ColdStateLabel) -> Option<(u64, u32)>,
+) -> u64 {
+    adopt_states_on_impl(store, tier, spans, geometry, part_pages, copy)
+}
+
+fn adopt_states_on_impl<S: StateBytes>(
     store: &mut HybridStateStore<S>,
     tier: &DiskTier,
     spans: &[u64],
@@ -789,7 +856,18 @@ pub(crate) fn seed_adopted_history<S: StateBytes>(
 
 /// The instant `deadline_ms` names on the Unix-epoch millisecond clock
 /// (`Date.now()`); now once it has passed.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn instant_at(deadline_ms: f64) -> Instant {
+    instant_at_impl(deadline_ms)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn instant_at(deadline_ms: f64) -> Instant {
+    instant_at_impl(deadline_ms)
+}
+
+fn instant_at_impl(deadline_ms: f64) -> Instant {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -801,7 +879,18 @@ pub(crate) fn instant_at(deadline_ms: f64) -> Instant {
 
 /// The adapter's view of a state tier: keeps no per-turn KV on disk, so only
 /// a state object backs a cold prefix.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn state_context(tier: &DiskTier) -> ColdTierContext {
+    state_context_impl(tier)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn state_context(tier: &DiskTier) -> ColdTierContext {
+    state_context_impl(tier)
+}
+
+fn state_context_impl(tier: &DiskTier) -> ColdTierContext {
     ColdTierContext {
         manager: Arc::clone(&tier.manager),
         fingerprint: tier.kv_fingerprint,
@@ -813,7 +902,28 @@ pub(crate) fn state_context(tier: &DiskTier) -> ColdTierContext {
 /// that frees memory only once its copy lands within the copy demand's
 /// window; then twice the pages the running lanes' next commands add, so
 /// the next command finds them copied too.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn copy_demand_bytes(
+    governor: &crate::engine::governor::governor::Governor,
+    now: f64,
+    command_pages: u64,
+    page_bytes: u64,
+) -> u64 {
+    copy_demand_bytes_impl(governor, now, command_pages, page_bytes)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn copy_demand_bytes(
+    governor: &crate::engine::governor::governor::Governor,
+    now: f64,
+    command_pages: u64,
+    page_bytes: u64,
+) -> u64 {
+    copy_demand_bytes_impl(governor, now, command_pages, page_bytes)
+}
+
+fn copy_demand_bytes_impl(
     governor: &crate::engine::governor::governor::Governor,
     now: f64,
     command_pages: u64,
@@ -897,7 +1007,7 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
 
     /// Whether `id` still has a queued or in-flight checkpoint->ordinary SSD
     /// label relabel (excluding explicitly discarded relabels).
-    pub(crate) fn has_pending_relabel(&self, id: EntryId) -> bool {
+    pub fn has_pending_relabel(&self, id: EntryId) -> bool {
         self.pending_relabel
             .as_ref()
             .is_some_and(|relabel| !relabel.discarded && relabel.id == id)
@@ -942,7 +1052,7 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
     /// Earliest backoff retry deadline among queued checkpoint->ordinary SSD
     /// relabels still in `relabel_wanted` that have not exhausted
     /// [`MAX_RELABEL_RETRIES`].
-    pub(crate) fn next_relabel_retry_at(&self) -> Option<Instant> {
+    pub fn next_relabel_retry_at(&self) -> Option<Instant> {
         if !self.tier.persistent || !self.writable() {
             return None;
         }
@@ -1030,7 +1140,7 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
 
     /// Whether any deferred identity-checked cleanup for a discarded relabel is
     /// still waiting on backoff retry.
-    pub(crate) fn has_pending_discard_cleanups(&self) -> bool {
+    pub fn has_pending_discard_cleanups(&self) -> bool {
         !self.pending_discard_cleanups.is_empty()
     }
 
@@ -1300,7 +1410,7 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
     }
 
     /// A state object's layout at `depth`.
-    pub(crate) fn layout(&self, depth: usize) -> Option<ColdStateLayout> {
+    pub fn layout(&self, depth: usize) -> Option<ColdStateLayout> {
         Some(ColdStateLayout {
             boundary_tokens: u32::try_from(depth).ok()?,
             spans: self.spans.clone(),
@@ -2863,7 +2973,7 @@ impl WriteBehind {
 
     /// Splash `WriteBehind::nextWakeup`: when a step next has work no
     /// landing wakes the model for, the next point not in use falling due.
-    pub(crate) fn next_wakeup<S: StateBytes>(
+    pub fn next_wakeup<S: StateBytes>(
         &self,
         store: &HybridStateStore<S>,
         persistent: bool,

@@ -21,8 +21,8 @@ use crate::engine::persistence::{
 };
 use crate::models::mtp_drafter::{DrafterBodyVariant, MTP_MOE_LAYER_LINEAR_SUFFIXES};
 use crate::models::paged_config::PagedCacheConfig;
-#[cfg(test)]
-use crate::models::quant_dispatch::{PlainFp8Residency, default_per_layer_quant};
+#[cfg(feature = "test-hooks")]
+use crate::models::quant_dispatch::PlainFp8Residency;
 use crate::models::quant_dispatch::{
     defer_plain_fp8_materialization, has_kquant_mode, has_sym8_mode, parse_quant_settings,
     select_quantization_block,
@@ -51,7 +51,7 @@ use super::persistence::{
 };
 
 /// Sanitize weights from HuggingFace format (MoE variant).
-pub(crate) fn sanitize_weights_moe(
+pub fn sanitize_weights_moe(
     params: HashMap<String, MxArray>,
     config: &Qwen3_5MoeConfig,
     per_layer_quant: &HashMap<String, PerLayerQuant>,
@@ -107,7 +107,7 @@ fn split_moe_expert_suffix(name: &str) -> (&'static str, bool) {
 /// collection and stacking, fused `gate_up_proj` splitting,
 /// `experts.down_proj` → `switch_mlp.down_proj` renames, conv1d axis fix, and
 /// the LM-body +1.0 norm shift.
-fn normalize_moe_weight_map(
+pub fn normalize_moe_weight_map(
     params: HashMap<String, MxArray>,
     has_individual_experts: bool,
     needs_norm_fix: bool,
@@ -248,7 +248,7 @@ fn normalize_moe_weight_map(
 
 /// The keys [`normalize_moe_weight_map`] gives the renamed `mtp.*` key `name`,
 /// from the name alone.
-pub(crate) fn mtp_expert_keys(name: &str, has_individual_experts: bool) -> Vec<String> {
+pub fn mtp_expert_keys(name: &str, has_individual_experts: bool) -> Vec<String> {
     let Some((prefix, rest)) = name
         .split_once(".mlp.experts.")
         .filter(|_| name.starts_with("mtp."))
@@ -278,8 +278,8 @@ pub(crate) fn mtp_expert_keys(name: &str, has_individual_experts: bool) -> Vec<S
 pub(crate) use crate::models::quant_dispatch::compute_moe_gate_default;
 
 /// Test helper matching the historical `apply_weights_moe_inner` signature.
-#[cfg(test)]
-pub(crate) fn apply_weights_moe_inner(
+#[cfg(feature = "test-hooks")]
+pub fn apply_weights_moe_inner(
     inner: &mut Qwen35Inner,
     params: &HashMap<String, MxArray>,
     config: &Qwen3_5MoeConfig,
@@ -305,9 +305,9 @@ pub(crate) fn apply_weights_moe_inner(
 
 /// Test helper matching the historical `apply_weights_moe_inner_with_residency`
 /// signature: counts pre-release text bytes and installs weights into `inner`.
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_weights_moe_inner_with_residency(
+pub fn apply_weights_moe_inner_with_residency(
     inner: &mut Qwen35Inner,
     params: &mut HashMap<String, MxArray>,
     _config: &Qwen3_5MoeConfig,
@@ -338,7 +338,7 @@ pub(crate) fn apply_weights_moe_inner_with_residency(
 
 /// Load the vision encoder onto a MoE `Qwen35Inner` when the checkpoint ships
 /// one — unless the checkpoint is sym8.
-fn load_vision_encoder_moe(
+pub fn load_vision_encoder_moe(
     inner: &mut Qwen35Inner,
     vision_params: Option<HashMap<String, MxArray>>,
     raw: &Value,
@@ -390,7 +390,7 @@ fn load_vision_encoder_moe(
     Ok(vision_params)
 }
 
-fn declared_residual_dtype(raw: &Value) -> Option<DType> {
+pub fn declared_residual_dtype(raw: &Value) -> Option<DType> {
     for level in [raw.get("text_config"), Some(raw)].into_iter().flatten() {
         let Some(declared) = level
             .get("dtype")
@@ -408,10 +408,7 @@ fn declared_residual_dtype(raw: &Value) -> Option<DType> {
     None
 }
 
-pub(crate) fn residual_stream_dtype(
-    raw: &Value,
-    params: &HashMap<String, MxArray>,
-) -> Option<DType> {
+pub fn residual_stream_dtype(raw: &Value, params: &HashMap<String, MxArray>) -> Option<DType> {
     residual_dtype_of(raw, &params_dtype(params))
 }
 
@@ -439,15 +436,12 @@ fn affine_embedding_cast(
 
 /// The compute dtype [`settle_compute_dtype`] leaves the load with, over
 /// `dtype_of`, a sanitized key's dtype before alignment.
-pub(crate) fn settled_compute_dtype(
-    raw: &Value,
-    dtype_of: &dyn Fn(&str) -> Option<DType>,
-) -> DType {
+pub fn settled_compute_dtype(raw: &Value, dtype_of: &dyn Fn(&str) -> Option<DType>) -> DType {
     affine_embedding_cast(dtype_of, residual_dtype_of(raw, dtype_of))
         .unwrap_or_else(|| compute_dtype_of(dtype_of))
 }
 
-pub(crate) fn align_affine_embedding_dtype(
+pub fn align_affine_embedding_dtype(
     params: &mut HashMap<String, MxArray>,
     target: Option<DType>,
 ) -> Result<bool> {
@@ -463,7 +457,7 @@ pub(crate) fn align_affine_embedding_dtype(
     Ok(true)
 }
 
-pub(crate) fn settle_compute_dtype(
+pub fn settle_compute_dtype(
     raw: &Value,
     params: &mut HashMap<String, MxArray>,
     config: &mut Qwen3_5MoeConfig,
@@ -517,7 +511,7 @@ pub async fn load_moe_for_tool(
 }
 
 /// The caller releases `source`'s lease when this fails.
-pub(crate) async fn load_moe_tool_source(
+pub async fn load_moe_tool_source(
     source: &CheckpointSource,
     kv_format: Option<crate::transformer::KvFormat>,
     activations: crate::transformer::Activations,
@@ -537,7 +531,7 @@ pub(crate) async fn load_moe_tool_source(
     .await
 }
 
-fn load_moe_weights(
+pub fn load_moe_weights(
     path: &Path,
     preload_input: Option<&PreloadInput>,
 ) -> Result<HashMap<String, MxArray>> {
@@ -547,7 +541,7 @@ fn load_moe_weights(
 
 /// The caller releases `source`'s lease when this fails.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn load_moe_with_source(
+pub async fn load_moe_with_source(
     source: &CheckpointSource,
     draft_model_path: Option<String>,
     kv_format: Option<crate::transformer::KvFormat>,
@@ -946,7 +940,7 @@ async fn load_moe_with_source_impl(
 }
 
 /// Parse Qwen3.5 MoE config from JSON.
-pub(crate) fn parse_moe_config(raw: &Value) -> Result<Qwen3_5MoeConfig> {
+pub fn parse_moe_config(raw: &Value) -> Result<Qwen3_5MoeConfig> {
     let text_cfg = raw.get("text_config");
     let paged = PagedCacheConfig::from_raw_json(raw);
 
@@ -1085,124 +1079,4 @@ pub fn create_random_qwen35_moe_checkpoint_sync(
         inner.mtp_weights_loaded = true;
     }
     inner.save_model_sync(save_path)
-}
-
-#[cfg(test)]
-#[path = "persistence_moe_tests.rs"]
-mod persistence_moe_tests;
-
-#[cfg(test)]
-mod outer_scale_tests {
-    use super::*;
-
-    #[test]
-    fn normalize_moe_weight_map_preserves_outer_scales_on_fused_and_down_proj() {
-        let mut params = HashMap::new();
-        // Fused gate_up_proj with [E] .scale, .global_scale, .weight_scale_2 + weight [E, 4, 8]
-        params.insert(
-            "layers.0.mlp.experts.gate_up_proj.weight".to_string(),
-            MxArray::zeros(&[2, 4, 8], Some(DType::BFloat16)).unwrap(),
-        );
-        params.insert(
-            "layers.0.mlp.experts.gate_up_proj.scale".to_string(),
-            MxArray::from_float32(&[0.5, 1.5], &[2]).unwrap(),
-        );
-        params.insert(
-            "layers.0.mlp.experts.gate_up_proj.global_scale".to_string(),
-            MxArray::from_float32(&[10.0, 20.0], &[2]).unwrap(),
-        );
-        params.insert(
-            "layers.0.mlp.experts.down_proj.weight".to_string(),
-            MxArray::zeros(&[2, 8, 2], Some(DType::BFloat16)).unwrap(),
-        );
-        params.insert(
-            "layers.0.mlp.experts.down_proj.scale".to_string(),
-            MxArray::from_float32(&[0.25, 0.75], &[2]).unwrap(),
-        );
-        params.insert(
-            "layers.0.mlp.experts.down_proj.weight_scale_2".to_string(),
-            MxArray::from_float32(&[0.125, 0.375], &[2]).unwrap(),
-        );
-
-        let out = normalize_moe_weight_map(params, false, false, false, 2).unwrap();
-        assert!(out.contains_key("layers.0.mlp.switch_mlp.gate_proj.weight"));
-        assert!(out.contains_key("layers.0.mlp.switch_mlp.up_proj.weight"));
-        assert_eq!(
-            out["layers.0.mlp.switch_mlp.gate_proj.scale"]
-                .to_float32()
-                .unwrap()
-                .as_ref(),
-            &[0.5f32, 1.5]
-        );
-        assert_eq!(
-            out["layers.0.mlp.switch_mlp.up_proj.scale"]
-                .to_float32()
-                .unwrap()
-                .as_ref(),
-            &[0.5f32, 1.5]
-        );
-        assert_eq!(
-            out["layers.0.mlp.switch_mlp.gate_proj.global_scale"]
-                .to_float32()
-                .unwrap()
-                .as_ref(),
-            &[10.0f32, 20.0]
-        );
-        assert_eq!(
-            out["layers.0.mlp.switch_mlp.up_proj.global_scale"]
-                .to_float32()
-                .unwrap()
-                .as_ref(),
-            &[10.0f32, 20.0]
-        );
-        assert!(out.contains_key("layers.0.mlp.switch_mlp.down_proj.scale"));
-        assert!(out.contains_key("layers.0.mlp.switch_mlp.down_proj.weight_scale_2"));
-        assert!(!out.contains_key("layers.0.mlp.switch_mlp.down_proj.scale.weight"));
-    }
-
-    #[test]
-    fn merge_split_projections_keeps_scaled_nvfp4_gdn_projections_split() {
-        let mut params = HashMap::new();
-        for (name, rows) in [
-            ("layers.0.linear_attn.in_proj_qkv", 16i64),
-            ("layers.0.linear_attn.in_proj_z", 8i64),
-            ("layers.0.linear_attn.in_proj_b", 4i64),
-            ("layers.0.linear_attn.in_proj_a", 4i64),
-        ] {
-            params.insert(
-                format!("{name}.weight"),
-                MxArray::zeros(&[rows, 8], Some(DType::Uint32)).unwrap(),
-            );
-            params.insert(
-                format!("{name}.scales"),
-                MxArray::zeros(&[rows, 4], Some(DType::Uint8)).unwrap(),
-            );
-        }
-        params.insert(
-            "layers.0.linear_attn.in_proj_qkv.global_scale".to_string(),
-            MxArray::from_float32(&[2688.0], &[1]).unwrap(),
-        );
-        params.insert(
-            "layers.0.linear_attn.in_proj_z.global_scale".to_string(),
-            MxArray::from_float32(&[5376.0], &[1]).unwrap(),
-        );
-        params.insert(
-            "layers.0.linear_attn.in_proj_b.weight_scale_2".to_string(),
-            MxArray::from_float32(&[0.5], &[1]).unwrap(),
-        );
-
-        let plq = HashMap::new();
-        super::merge_split_projections(&mut params, &plq).unwrap();
-
-        // Both pairs MUST stay split so neither outer scale is orphaned/dropped!
-        assert!(!params.contains_key("layers.0.linear_attn.in_proj_qkvz.weight"));
-        assert!(!params.contains_key("layers.0.linear_attn.in_proj_ba.weight"));
-        assert!(params.contains_key("layers.0.linear_attn.in_proj_qkv.weight"));
-        assert!(params.contains_key("layers.0.linear_attn.in_proj_qkv.global_scale"));
-        assert!(params.contains_key("layers.0.linear_attn.in_proj_z.weight"));
-        assert!(params.contains_key("layers.0.linear_attn.in_proj_z.global_scale"));
-        assert!(params.contains_key("layers.0.linear_attn.in_proj_b.weight"));
-        assert!(params.contains_key("layers.0.linear_attn.in_proj_b.weight_scale_2"));
-        assert!(params.contains_key("layers.0.linear_attn.in_proj_a.weight"));
-    }
 }

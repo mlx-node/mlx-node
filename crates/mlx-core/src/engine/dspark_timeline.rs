@@ -15,8 +15,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
-pub(crate) const TIMELINE_ENV: &str = "MLX_DFLASH2_CYCLE_TIMELINE";
-pub(crate) const TIMELINE_PATH_ENV: &str = "MLX_DFLASH2_CYCLE_TIMELINE_PATH";
+pub const TIMELINE_ENV: &str = "MLX_DFLASH2_CYCLE_TIMELINE";
+pub const TIMELINE_PATH_ENV: &str = "MLX_DFLASH2_CYCLE_TIMELINE_PATH";
 
 static ON: AtomicBool = AtomicBool::new(false);
 static PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -27,7 +27,7 @@ static TURNS: AtomicU64 = AtomicU64::new(0);
 /// its own mark.
 #[derive(Clone, Copy)]
 #[repr(usize)]
-pub(crate) enum Mark {
+pub enum Mark {
     /// Loop-top stop checks: observer, EOS, cancel, repetition, length.
     StopChecks,
     /// Draft cap, lookahead row reservation, thinking-budget cut.
@@ -192,7 +192,7 @@ fn micros(from: Instant, to: Instant) -> u64 {
 }
 
 /// Load-time read of the two env vars.
-pub(crate) fn configure_from_env() {
+pub fn configure_from_env() {
     let on = std::env::var(TIMELINE_ENV).is_ok_and(|v| v == "1");
     let path = std::env::var_os(TIMELINE_PATH_ENV)
         .filter(|p| !p.is_empty())
@@ -212,7 +212,7 @@ pub(crate) fn configure_from_env() {
 
 /// Starts this thread's timeline for one decode turn.
 #[inline]
-pub(crate) fn begin_turn() {
+pub fn begin_turn() {
     if ON.load(Ordering::Relaxed) {
         begin_turn_slow();
     }
@@ -225,7 +225,7 @@ fn path() -> Option<PathBuf> {
 #[cold]
 #[inline(never)]
 fn begin_turn_slow() {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     test_hooks::slow_call();
     let Some(path) = path() else {
         return;
@@ -236,7 +236,7 @@ fn begin_turn_slow() {
 }
 
 #[inline]
-pub(crate) fn cycle_start(context: usize) {
+pub fn cycle_start(context: usize) {
     if ON.load(Ordering::Relaxed) {
         cycle_start_slow(context);
     }
@@ -245,21 +245,21 @@ pub(crate) fn cycle_start(context: usize) {
 #[cold]
 #[inline(never)]
 fn cycle_start_slow(context: usize) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     test_hooks::slow_call();
     let now = Instant::now();
     ACTIVE.with(|active| {
         if let Some(t) = active.borrow_mut().as_mut() {
             t.close_open();
             t.open = Some(Cycle::new(now, context));
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             test_hooks::ORDER.with(|order| order.borrow_mut().push(Vec::new()));
         }
     });
 }
 
 #[inline]
-pub(crate) fn mark(mark: Mark) {
+pub fn mark(mark: Mark) {
     if ON.load(Ordering::Relaxed) {
         mark_slow(mark);
     }
@@ -268,7 +268,7 @@ pub(crate) fn mark(mark: Mark) {
 #[cold]
 #[inline(never)]
 fn mark_slow(mark: Mark) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     test_hooks::slow_call();
     let now = Instant::now();
     if let Some(seq) = FOCUS.with(Cell::get)
@@ -279,7 +279,7 @@ fn mark_slow(mark: Mark) {
     ACTIVE.with(|active| {
         if let Some(cycle) = active.borrow_mut().as_mut().and_then(|t| t.open.as_mut()) {
             cycle.marks[mark as usize] = Some(now);
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             test_hooks::ORDER.with(|order| {
                 if let Some(cycle) = order.borrow_mut().last_mut() {
                     cycle.push(NAMES[mark as usize]);
@@ -290,7 +290,7 @@ fn mark_slow(mark: Mark) {
 }
 
 #[inline]
-pub(crate) fn cycle_counts(drafted: usize, accepted: usize, emitted: usize) {
+pub fn cycle_counts(drafted: usize, accepted: usize, emitted: usize) {
     if ON.load(Ordering::Relaxed) {
         cycle_counts_slow(drafted, accepted, emitted);
     }
@@ -299,7 +299,7 @@ pub(crate) fn cycle_counts(drafted: usize, accepted: usize, emitted: usize) {
 #[cold]
 #[inline(never)]
 fn cycle_counts_slow(drafted: usize, accepted: usize, emitted: usize) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     test_hooks::slow_call();
     ACTIVE.with(|active| {
         if let Some(cycle) = active.borrow_mut().as_mut().and_then(|t| t.open.as_mut()) {
@@ -312,7 +312,7 @@ fn cycle_counts_slow(drafted: usize, accepted: usize, emitted: usize) {
 
 /// Ends this thread's timeline and appends it to the file.
 #[inline]
-pub(crate) fn end_turn() {
+pub fn end_turn() {
     if ON.load(Ordering::Relaxed) {
         end_turn_slow();
     }
@@ -321,7 +321,7 @@ pub(crate) fn end_turn() {
 #[cold]
 #[inline(never)]
 fn end_turn_slow() {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     test_hooks::slow_call();
     let Some(t) = ACTIVE.with(|active| active.borrow_mut().take()) else {
         return;
@@ -336,7 +336,7 @@ fn lane_on() -> bool {
 
 /// Starts the next cycle of `seq`'s scheduled lane at its row of a step.
 #[inline]
-pub(crate) fn lane_cycle_start(seq: u32, context: usize) {
+pub fn lane_cycle_start(seq: u32, context: usize) {
     if lane_on() {
         lane_cycle_start_slow(seq, context);
     }
@@ -345,7 +345,7 @@ pub(crate) fn lane_cycle_start(seq: u32, context: usize) {
 #[cold]
 #[inline(never)]
 fn lane_cycle_start_slow(seq: u32, context: usize) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     test_hooks::slow_call();
     let now = Instant::now();
     LANES.with(|lanes| {
@@ -369,14 +369,14 @@ fn lane_cycle_start_slow(seq: u32, context: usize) {
             lane.timeline.close_open();
         }
         lane.timeline.open = Some(Cycle::new(now, context));
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         test_hooks::LANE_ORDER.with(|order| order.borrow_mut().push((seq, Vec::new())));
     });
 }
 
 /// `seq`'s lane is a DFlash2 lane: its cycles keep their rows.
 #[inline]
-pub(crate) fn claim_lane(seq: u32) {
+pub fn claim_lane(seq: u32) {
     if lane_on() {
         claim_lane_slow(seq);
     }
@@ -385,7 +385,7 @@ pub(crate) fn claim_lane(seq: u32) {
 #[cold]
 #[inline(never)]
 fn claim_lane_slow(seq: u32) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     test_hooks::slow_call();
     LANES.with(|lanes| {
         if let Some(lane) = lanes.borrow_mut().iter_mut().find(|lane| lane.seq == seq)
@@ -398,7 +398,7 @@ fn claim_lane_slow(seq: u32) {
 }
 
 #[inline]
-pub(crate) fn lane_mark(seq: u32, mark: Mark) {
+pub fn lane_mark(seq: u32, mark: Mark) {
     if lane_on() {
         lane_mark_slow(seq, mark);
     }
@@ -407,7 +407,7 @@ pub(crate) fn lane_mark(seq: u32, mark: Mark) {
 #[cold]
 #[inline(never)]
 fn lane_mark_slow(seq: u32, mark: Mark) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     test_hooks::slow_call();
     lane_mark_at(seq, mark, Instant::now());
 }
@@ -421,7 +421,7 @@ fn lane_mark_at(seq: u32, mark: Mark, now: Instant) -> bool {
         };
         if let Some(cycle) = lane.timeline.open.as_mut() {
             cycle.marks[mark as usize] = Some(now);
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             test_hooks::LANE_ORDER.with(|order| {
                 if let Some((_, cycle)) = order
                     .borrow_mut()
@@ -438,7 +438,7 @@ fn lane_mark_at(seq: u32, mark: Mark, now: Instant) -> bool {
 }
 
 #[inline]
-pub(crate) fn lane_counts(seq: u32, drafted: usize, accepted: usize, emitted: usize) {
+pub fn lane_counts(seq: u32, drafted: usize, accepted: usize, emitted: usize) {
     if lane_on() {
         lane_counts_slow(seq, drafted, accepted, emitted);
     }
@@ -447,7 +447,7 @@ pub(crate) fn lane_counts(seq: u32, drafted: usize, accepted: usize, emitted: us
 #[cold]
 #[inline(never)]
 fn lane_counts_slow(seq: u32, drafted: usize, accepted: usize, emitted: usize) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     test_hooks::slow_call();
     LANES.with(|lanes| {
         if let Some(cycle) = lanes
@@ -465,7 +465,7 @@ fn lane_counts_slow(seq: u32, drafted: usize, accepted: usize, emitted: usize) {
 
 /// Routes the plain [`mark`]s to `seq`'s lane cycle until the guard drops.
 #[inline]
-pub(crate) fn focus_lane(seq: u32) -> LaneFocus {
+pub fn focus_lane(seq: u32) -> LaneFocus {
     if lane_on() {
         return focus_lane_slow(seq);
     }
@@ -475,13 +475,13 @@ pub(crate) fn focus_lane(seq: u32) -> LaneFocus {
 #[cold]
 #[inline(never)]
 fn focus_lane_slow(seq: u32) -> LaneFocus {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     test_hooks::slow_call();
     FOCUS.with(|focus| focus.set(Some(seq)));
     LaneFocus { set: true }
 }
 
-pub(crate) struct LaneFocus {
+pub struct LaneFocus {
     set: bool,
 }
 
@@ -495,7 +495,7 @@ impl Drop for LaneFocus {
 
 /// Ends `seq`'s lane timeline; a claimed lane appends its rows to the file.
 #[inline]
-pub(crate) fn end_lane(seq: u32) {
+pub fn end_lane(seq: u32) {
     if lane_on() {
         end_lane_slow(seq);
     }
@@ -504,7 +504,7 @@ pub(crate) fn end_lane(seq: u32) {
 #[cold]
 #[inline(never)]
 fn end_lane_slow(seq: u32) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     test_hooks::slow_call();
     let lane = LANES.with(|lanes| {
         let mut lanes = lanes.borrow_mut();
@@ -570,18 +570,18 @@ fn write_block(mut t: Timeline, seq: Option<u32>) {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod test_hooks {
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod test_hooks {
     use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 
     thread_local! {
         /// The marks of each cycle of this thread, in the order reached.
-        pub(crate) static ORDER: RefCell<Vec<Vec<&'static str>>> = const { RefCell::new(Vec::new()) };
+        pub static ORDER: RefCell<Vec<Vec<&'static str>>> = const { RefCell::new(Vec::new()) };
         /// Each lane cycle of this thread: its lane and its marks in the
         /// order reached.
-        pub(crate) static LANE_ORDER: RefCell<Vec<(u32, Vec<&'static str>)>> =
+        pub static LANE_ORDER: RefCell<Vec<(u32, Vec<&'static str>)>> =
             const { RefCell::new(Vec::new()) };
         /// Calls of this thread that took a timeline's slow path.
         static SLOW_CALLS: Cell<usize> = const { Cell::new(0) };
@@ -592,17 +592,19 @@ pub(crate) mod test_hooks {
     }
 
     /// The section names, in the order of a cycle.
-    pub(crate) fn names() -> &'static [&'static str] {
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
+    pub fn names() -> &'static [&'static str] {
         &super::NAMES
     }
 
     /// The slow-path calls of this thread since the last take.
-    pub(crate) fn take_slow_calls() -> usize {
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
+    pub fn take_slow_calls() -> usize {
         SLOW_CALLS.with(|calls| calls.replace(0))
     }
 
     /// Turns the timeline on into `path`, as the two env vars do at load.
-    pub(crate) fn enable(path: PathBuf) {
+    pub fn enable(path: PathBuf) {
         if let Ok(mut slot) = super::PATH.lock() {
             *slot = Some(path);
         }
@@ -612,7 +614,7 @@ pub(crate) mod test_hooks {
     }
 
     /// The row buffer of `seq`'s lane timeline on this thread.
-    pub(crate) fn lane_row_capacity(seq: u32) -> Option<usize> {
+    pub fn lane_row_capacity(seq: u32) -> Option<usize> {
         super::LANES.with(|lanes| {
             lanes
                 .borrow()
@@ -622,7 +624,7 @@ pub(crate) mod test_hooks {
         })
     }
 
-    pub(crate) fn disable() {
+    pub fn disable() {
         super::ON.store(false, Ordering::Relaxed);
         if let Ok(mut slot) = super::PATH.lock() {
             *slot = None;

@@ -12,9 +12,17 @@ const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
 /// Splash `kPipelineReserveBytes`.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) const PIPELINE_RESERVE_BYTES: u64 = 256 * MIB;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const PIPELINE_RESERVE_BYTES: u64 = 256 * MIB;
 /// Splash `kRuntimeOverheadReserveBytes`.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) const RUNTIME_OVERHEAD_RESERVE_BYTES: u64 = 512 * MIB;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const RUNTIME_OVERHEAD_RESERVE_BYTES: u64 = 512 * MIB;
 /// Splash `ExecutionLimits::speculativeScratchTokens`.
 pub(crate) const SPECULATIVE_SCRATCH_TOKENS: u64 = 7;
 /// Tokens of one KV page (Splash `kv::kPageTokens`).
@@ -78,7 +86,18 @@ fn working_set_margin_bytes_inner(working_set: u64, margin: Margin) -> u64 {
 
 /// Splash `EngineMemoryPolicy::hardBudgetBytes`: `--max-memory` only lowers
 /// the automatic budget.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn hard_budget_bytes(working_set: u64, max_memory: Option<u64>, margin: Margin) -> u64 {
+    hard_budget_bytes_impl(working_set, max_memory, margin)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn hard_budget_bytes(working_set: u64, max_memory: Option<u64>, margin: Margin) -> u64 {
+    hard_budget_bytes_impl(working_set, max_memory, margin)
+}
+
+fn hard_budget_bytes_impl(working_set: u64, max_memory: Option<u64>, margin: Margin) -> u64 {
     let automatic = working_set.saturating_sub(working_set_margin_bytes(working_set, margin));
     match max_memory {
         Some(max) if max > 0 && max < automatic => max,
@@ -87,7 +106,18 @@ pub(crate) fn hard_budget_bytes(working_set: u64, max_memory: Option<u64>, margi
 }
 
 /// Metal's recommended working set, `None` when unreadable.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn recommended_working_set() -> Option<u64> {
+    recommended_working_set_impl()
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn recommended_working_set() -> Option<u64> {
+    recommended_working_set_impl()
+}
+
+fn recommended_working_set_impl() -> Option<u64> {
     match crate::stream::WiredLimitContext::get_max_working_set_size() as u64 {
         0 => None,
         bytes => Some(bytes),
@@ -106,11 +136,12 @@ pub struct LiveMemory {
 #[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// Stands in for the device on this thread.
-    pub(crate) static LIVE_MEMORY_OVERRIDE: std::cell::Cell<Option<LiveMemory>> =
+    #[doc(hidden)]
+    pub static LIVE_MEMORY_OVERRIDE: std::cell::Cell<Option<LiveMemory>> =
         const { std::cell::Cell::new(None) };
     /// Makes the device unreadable on this thread.
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub(crate) static LIVE_MEMORY_UNREADABLE: std::cell::Cell<bool> =
+    #[doc(hidden)]
+    pub static LIVE_MEMORY_UNREADABLE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
 
@@ -161,7 +192,19 @@ pub(crate) fn select_max_lanes_preserving_window<T, E>(
 }
 
 /// The `maxMemoryBytes` load option: a positive byte count.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn max_memory_option(label: &str, value: Option<i64>) -> napi::Result<Option<u64>> {
+    max_memory_option_inner(label, value)
+}
+
+/// The `maxMemoryBytes` load option: a positive byte count.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn max_memory_option(label: &str, value: Option<i64>) -> napi::Result<Option<u64>> {
+    max_memory_option_inner(label, value)
+}
+
+fn max_memory_option_inner(label: &str, value: Option<i64>) -> napi::Result<Option<u64>> {
     match value {
         None => Ok(None),
         Some(bytes) if bytes > 0 => Ok(Some(bytes as u64)),
@@ -291,7 +334,18 @@ pub enum MemoryBound {
 }
 
 impl MemoryBound {
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn of(max_memory: Option<u64>, hard_budget: u64) -> Self {
+        Self::of_inner(max_memory, hard_budget)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn of(max_memory: Option<u64>, hard_budget: u64) -> Self {
+        Self::of_inner(max_memory, hard_budget)
+    }
+
+    fn of_inner(max_memory: Option<u64>, hard_budget: u64) -> Self {
         match max_memory {
             Some(max) if max > 0 && max == hard_budget => Self::MaxMemory,
             _ => Self::DeviceMemory,
@@ -343,7 +397,30 @@ pub struct KvLayout {
 }
 
 impl KvLayout {
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn of(
+        full_attention_layers: usize,
+        kv_heads: i32,
+        head_dim: i32,
+        dtype: DType,
+        format: KvFormat,
+    ) -> Self {
+        Self::of_inner(full_attention_layers, kv_heads, head_dim, dtype, format)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn of(
+        full_attention_layers: usize,
+        kv_heads: i32,
+        head_dim: i32,
+        dtype: DType,
+        format: KvFormat,
+    ) -> Self {
+        Self::of_inner(full_attention_layers, kv_heads, head_dim, dtype, format)
+    }
+
+    fn of_inner(
         full_attention_layers: usize,
         kv_heads: i32,
         head_dim: i32,
@@ -492,7 +569,14 @@ impl KvLayout {
 /// Splash `CompositeStateLayout::laneBytes` beyond the pool lane's cell: the
 /// second GDN cell (the blob spare a verify writes), the draft KV rings and
 /// the 4-bit context window, constant in the window.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn dflash2_lane_state_bytes(recurrent_state_bytes: u64, draft_lane_bytes: u64) -> u64 {
+    recurrent_state_bytes.saturating_add(draft_lane_bytes)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn dflash2_lane_state_bytes(recurrent_state_bytes: u64, draft_lane_bytes: u64) -> u64 {
     recurrent_state_bytes.saturating_add(draft_lane_bytes)
 }
 
@@ -599,7 +683,28 @@ impl ContextBounds {
 
 /// Splash `ServingRuntime::start` over the default turn's `lane`: an explicit
 /// `max_context` it does not hold fails the load.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn check_max_context(
+    lane: ContextBounds,
+    bound: MemoryBound,
+    max_context: Option<u32>,
+) -> Result<(), PlanError> {
+    check_max_context_inner(lane, bound, max_context)
+}
+
+/// Splash `ServingRuntime::start` over the default turn's `lane`: an explicit
+/// `max_context` it does not hold fails the load.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn check_max_context(
+    lane: ContextBounds,
+    bound: MemoryBound,
+    max_context: Option<u32>,
+) -> Result<(), PlanError> {
+    check_max_context_inner(lane, bound, max_context)
+}
+
+fn check_max_context_inner(
     lane: ContextBounds,
     bound: MemoryBound,
     max_context: Option<u32>,
@@ -643,7 +748,18 @@ pub struct PoolPlan {
 
 impl PoolPlan {
     /// The pool's ceiling in whole MiB, as `paged_cache_memory_mb` reads it.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn max_mib(&self) -> u32 {
+        self.max_mib_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn max_mib(&self) -> u32 {
+        self.max_mib_inner()
+    }
+
+    fn max_mib_inner(&self) -> u32 {
         (u64::from(self.max_blocks) * self.bytes_per_block / MIB).min(u64::from(u32::MAX)) as u32
     }
 
@@ -1055,7 +1171,7 @@ impl MemoryPlan {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     fn bare_lane(resident: u32, lane_bytes: u64, extent_pages: u64) -> LanePlan {
         LanePlan {
             window: ContextBounds {
@@ -1084,8 +1200,9 @@ impl MemoryPlan {
 
     /// A plan whose pool of `max_blocks` blocks gives its lane of
     /// `lane_bytes` a `resident`-token window, for scheduler tests.
-    #[cfg(test)]
-    pub(crate) fn with_pool_window(
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn with_pool_window(
         max_blocks: u32,
         bytes_per_block: u64,
         lane_bytes: u64,
@@ -1107,7 +1224,18 @@ impl MemoryPlan {
     /// the pipeline and runtime reserves, the SSD tier's state staging (a
     /// host buffer) and the lane's transient, MLX allocations no claim
     /// admits.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn untracked_reserve_bytes(&self) -> u64 {
+        self.untracked_reserve_bytes_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn untracked_reserve_bytes(&self) -> u64 {
+        self.untracked_reserve_bytes_inner()
+    }
+
+    fn untracked_reserve_bytes_inner(&self) -> u64 {
         PIPELINE_RESERVE_BYTES
             .saturating_add(RUNTIME_OVERHEAD_RESERVE_BYTES)
             .saturating_add(self.footprint.state_staging_bytes)
@@ -1139,7 +1267,18 @@ impl MemoryPlan {
     }
 
     /// Splash `EngineMemoryBreakdown::describe`.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn describe(&self) -> String {
+        self.describe_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn describe(&self) -> String {
+        self.describe_inner()
+    }
+
+    fn describe_inner(&self) -> String {
         let footprint = &self.footprint;
         let mut out = String::new();
         let _ = writeln!(
@@ -1245,17 +1384,37 @@ impl MemoryPlan {
 }
 
 /// What the end of a load measured, for [`audit`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MeasuredMemory {
-    pub active_bytes: u64,
-    /// This pool's allocated blocks, without its staging.
-    pub pool_bytes: u64,
-    pub other_pool_bytes: u64,
+mod measured_memory_vis {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct MeasuredMemory {
+        pub active_bytes: u64,
+        /// This pool's allocated blocks, without its staging.
+        pub pool_bytes: u64,
+        pub other_pool_bytes: u64,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use measured_memory_vis::MeasuredMemory;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use measured_memory_vis::MeasuredMemory;
 
 /// Splash `auditActualMemory` on the current footprint: the KV pool within
 /// its plan, and everything with the reserves within the hard budget.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn audit(plan: &MemoryPlan, measured: MeasuredMemory) -> Result<(), String> {
+    audit_impl(plan, measured)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[allow(private_interfaces)]
+pub fn audit(plan: &MemoryPlan, measured: MeasuredMemory) -> Result<(), String> {
+    audit_impl(plan, measured)
+}
+
+fn audit_impl(plan: &MemoryPlan, measured: MeasuredMemory) -> Result<(), String> {
     if let Some(pool) = &plan.pool {
         let planned = u64::from(pool.max_blocks).saturating_mul(pool.bytes_per_block);
         if measured.pool_bytes > planned {

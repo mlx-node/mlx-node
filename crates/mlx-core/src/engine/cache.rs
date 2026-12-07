@@ -43,8 +43,9 @@ impl ImageCacheDigest {
         words
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_test_word(word: u64) -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn from_test_word(word: u64) -> Self {
         let mut bytes = [0u8; 32];
         bytes[..8].copy_from_slice(&word.to_le_bytes());
         Self(bytes)
@@ -73,13 +74,23 @@ pub(crate) const IMAGE_CHANGE_RESTART_PREFIX: &str = "IMAGE_CHANGE_REQUIRES_SESS
 /// only effective when the matching GDN sidecar was restored; otherwise the
 /// caller must restart the adapter cold while retaining the already prepared
 /// vision embeddings for a position-zero prefill.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct VlmPagedPrefixResolution {
-    pub candidate_cached_prefix_len: u32,
-    pub effective_plan: PagedTurnPlan,
-    pub gdn_prefix_already_primed: bool,
-    pub downgraded_to_cold: bool,
+mod vlm_prefix_res_vis {
+    use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct VlmPagedPrefixResolution {
+        pub candidate_cached_prefix_len: u32,
+        pub effective_plan: PagedTurnPlan,
+        pub gdn_prefix_already_primed: bool,
+        pub downgraded_to_cold: bool,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use vlm_prefix_res_vis::VlmPagedPrefixResolution;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use vlm_prefix_res_vis::VlmPagedPrefixResolution;
 
 pub(crate) fn vlm_prefix_requires_cold_restart(
     candidate_cached_prefix_len: u32,
@@ -161,7 +172,15 @@ fn combine_image_hashes(digests: &[ImageCacheDigest]) -> u64 {
 }
 
 /// Compute a combined cache key from raw image bytes.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn compute_image_cache_key(all_images: &[Vec<u8>]) -> u64 {
+    compute_image_cache_keys(all_images).0
+}
+
+/// Compute a combined cache key from raw image bytes.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn compute_image_cache_key(all_images: &[Vec<u8>]) -> u64 {
     compute_image_cache_keys(all_images).0
 }
 
@@ -303,7 +322,26 @@ pub fn map_expanded_image_token_positions(
 /// hashes (the helper preserves input order; reordered inputs would
 /// produce different hashes). [`map_expanded_image_token_positions`] produces
 /// this sorted form directly for Qwen-style expanded placeholder runs.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn build_paged_extra_keys(
+    total_tokens: usize,
+    block_size: u32,
+    token_image_positions: &[(u32, u64)],
+) -> Vec<Vec<u64>> {
+    build_paged_extra_keys_impl(total_tokens, block_size, token_image_positions)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn build_paged_extra_keys(
+    total_tokens: usize,
+    block_size: u32,
+    token_image_positions: &[(u32, u64)],
+) -> Vec<Vec<u64>> {
+    build_paged_extra_keys_impl(total_tokens, block_size, token_image_positions)
+}
+
+fn build_paged_extra_keys_impl(
     total_tokens: usize,
     block_size: u32,
     token_image_positions: &[(u32, u64)],

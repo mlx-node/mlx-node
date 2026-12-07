@@ -39,36 +39,36 @@ const LANDING_WAIT: Duration = Duration::from_secs(60);
 const UNLINK_BATCH: usize = 2 * DEFAULT_QUEUE_DEPTH;
 
 /// What the move needs of the load besides its tier.
-pub(crate) struct MoveShape<'a> {
+pub struct MoveShape<'a> {
     /// The spans and geometry text of the load's state objects.
-    pub(crate) spans: &'a [u64],
-    pub(crate) geometry: &'a str,
+    pub spans: &'a [u64],
+    pub geometry: &'a str,
     /// The layout of the source store's KV blocks ([`super::source_layout`]).
-    pub(crate) source_layout: ColdCacheLayout,
+    pub source_layout: ColdCacheLayout,
 }
 
 /// What one run of the move did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Moved {
+pub struct Moved {
     /// States whose object is in the own store and left the source.
-    pub(crate) states: u64,
+    pub states: u64,
     /// Pages and fragments this run wrote.
-    pub(crate) pages: u64,
-    pub(crate) fragments: u64,
+    pub pages: u64,
+    pub fragments: u64,
     /// States past the own store's limit: they go with the source.
-    pub(crate) refused: u64,
+    pub refused: u64,
     /// States one of whose source objects is absent or damaged: no load
     /// takes them back.
-    pub(crate) unreadable: u64,
+    pub unreadable: u64,
     /// States the old load takes back and this move cannot convert, and
     /// source objects that are not what the move takes them for: the source
     /// stays, whole from the first one on.
-    pub(crate) held_back: u64,
+    pub held_back: u64,
     /// Writes the writer's queue did not take.
-    pub(crate) dropped: u64,
+    pub dropped: u64,
     /// The run stopped early; what it did not move is still in the source.
-    pub(crate) stopped: bool,
-    pub(crate) source_removed: bool,
+    pub stopped: bool,
+    pub source_removed: bool,
 }
 
 struct SourceObject {
@@ -98,7 +98,7 @@ enum Standing {
     Not,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 fn cut(step: hooks::Step) -> bool {
     hooks::at(step) == hooks::Act::Cut
 }
@@ -138,7 +138,7 @@ struct Move<'a> {
 /// state object. A run that ends with no state the old load takes back
 /// left in the source removes the source directory. Nothing happens for a
 /// tier that holds no source.
-pub(crate) fn move_source(tier: &DiskTier, shape: &MoveShape<'_>) -> Moved {
+pub fn move_source(tier: &DiskTier, shape: &MoveShape<'_>) -> Moved {
     if !tier.persistent {
         return Moved::default();
     }
@@ -499,7 +499,7 @@ impl Move<'_> {
                 manager.remove(&page.key);
                 return Err(Stop);
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             if cut(hooks::Step::ReadBack(page.key)) {
                 return Err(Stop);
             }
@@ -515,7 +515,7 @@ impl Move<'_> {
             else {
                 return Err(self.hold());
             };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             hooks::converted();
             self.write_block(block, time)?;
             self.moved.pages += 1;
@@ -561,7 +561,7 @@ impl Move<'_> {
                 manager.remove(&fragment.key);
                 return Err(Stop);
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             if cut(hooks::Step::ReadBack(fragment.key)) {
                 return Err(Stop);
             }
@@ -573,7 +573,7 @@ impl Move<'_> {
         let Some(block) = convert_fragment(fragment, tokens, &tail, &self.fingerprints) else {
             return Err(self.hold());
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         hooks::converted();
         self.write_block(block, time)?;
         self.moved.fragments += 1;
@@ -598,7 +598,7 @@ impl Move<'_> {
         if manager.contains_in(&key, ColdGroup::DFlash2State)
             && manager.state_reads_back(key, fingerprints.state, &state.layout, label, None)
         {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             if cut(hooks::Step::ReadBack(key)) {
                 return Err(Stop);
             }
@@ -615,7 +615,7 @@ impl Move<'_> {
             else {
                 return Ok(Outcome::Unreadable);
             };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             hooks::converted();
             manager.remove(&key);
             let (done, landed) = mpsc::channel();
@@ -640,7 +640,7 @@ impl Move<'_> {
                 manager.remove(&key);
                 return Err(Stop);
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             if cut(hooks::Step::ReadBack(key)) {
                 return Err(Stop);
             }
@@ -693,7 +693,7 @@ impl Move<'_> {
             manager.remove(&key);
             return Err(Stop);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if cut(hooks::Step::ReadBack(key)) {
             return Err(Stop);
         }
@@ -703,7 +703,7 @@ impl Move<'_> {
 
     /// False when the writer's queue took no job: nothing is written.
     fn hand_block(&self, block: ColdCacheBlock, done: mpsc::Sender<Landed>) -> Result<bool, Stop> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         match hooks::at(hooks::Step::Write(block.key)) {
             hooks::Act::Go => {}
             hooks::Act::Cut => return Err(Stop),
@@ -723,7 +723,7 @@ impl Move<'_> {
     }
 
     fn hand_state(&self, object: ColdStateObject, done: mpsc::Sender<Landed>) -> Result<(), Stop> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         match hooks::at(hooks::Step::Write(object.key)) {
             hooks::Act::Go => {}
             hooks::Act::Cut | hooks::Act::Drop => return Err(Stop),
@@ -750,7 +750,7 @@ impl Move<'_> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if cut(hooks::Step::Flush) {
             return Err(Stop);
         }
@@ -758,7 +758,7 @@ impl Move<'_> {
             return Err(Stop);
         }
         for (key, group) in std::mem::take(&mut self.pending) {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             if cut(hooks::Step::Unlink(key)) {
                 return Err(Stop);
             }
@@ -787,7 +787,7 @@ impl Move<'_> {
         if !whole || !manager.flush_device() {
             return false;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if cut(hooks::Step::Remove) {
             return false;
         }
@@ -795,8 +795,8 @@ impl Move<'_> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod hooks {
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod hooks {
     use std::cell::{Cell, RefCell};
 
     use mlx_paged_attn::ColdCacheKey;
@@ -805,7 +805,7 @@ pub(crate) mod hooks {
     /// writer, an object that read back, a device flush about to be asked
     /// for, a source object about to go, the source directory about to go.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum Step {
+    pub enum Step {
         Write(ColdCacheKey),
         ReadBack(ColdCacheKey),
         Flush,
@@ -816,7 +816,8 @@ pub(crate) mod hooks {
     /// What the run does at a step: go on; end as a killed process does;
     /// at a write, find the queue full or have the write fail.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum Act {
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
+    pub enum Act {
         Go,
         Cut,
         Drop,
@@ -830,11 +831,12 @@ pub(crate) mod hooks {
         static CONVERSIONS: Cell<u64> = const { Cell::new(0) };
     }
 
-    pub(crate) fn observe(observer: Option<Observer>) {
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
+    pub fn observe(observer: Option<Observer>) {
         OBSERVER.with(|slot| *slot.borrow_mut() = observer);
     }
 
-    pub(super) fn at(step: Step) -> Act {
+    pub fn at(step: Step) -> Act {
         OBSERVER.with(|slot| {
             slot.borrow_mut()
                 .as_mut()
@@ -842,12 +844,12 @@ pub(crate) mod hooks {
         })
     }
 
-    pub(super) fn converted() {
+    pub fn converted() {
         CONVERSIONS.with(|count| count.set(count.get() + 1));
     }
 
     /// The converter calls this thread's runs made; reset by the read.
-    pub(crate) fn take_conversions() -> u64 {
+    pub fn take_conversions() -> u64 {
         CONVERSIONS.with(Cell::take)
     }
 }

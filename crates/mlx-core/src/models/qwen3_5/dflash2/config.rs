@@ -37,7 +37,7 @@ struct RawDFlashConfig {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub(super) struct RawConfig {
+pub struct RawConfig {
     architectures: Vec<String>,
     hidden_size: usize,
     intermediate_size: usize,
@@ -80,42 +80,42 @@ pub struct DFlash2Config {
     pub block_size: usize,
     pub mask_token_id: usize,
     pub target_layers: Vec<usize>,
-    pub(super) target_num_layers: Option<usize>,
+    pub target_num_layers: Option<usize>,
     pub hidden_size: usize,
-    pub(super) intermediate_size: usize,
-    pub(crate) num_hidden_layers: usize,
-    pub(super) num_attention_heads: usize,
-    pub(super) num_key_value_heads: usize,
-    pub(super) head_dim: usize,
-    pub(super) vocab_size: usize,
-    pub(super) rms_norm_eps: f64,
+    pub intermediate_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub vocab_size: usize,
+    pub rms_norm_eps: f64,
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) max_position_embeddings: usize,
+    pub max_position_embeddings: usize,
     pub sliding_window: usize,
     pub is_causal: bool,
-    pub(super) conv_group_size: usize,
-    pub(super) conv_kernel_size: usize,
-    pub(super) selector_rank: usize,
-    pub(super) selector_top_k: usize,
-    pub(super) rope_theta: f64,
-    pub(crate) final_logit_softcapping: Option<f32>,
-    pub(crate) selector_softcap_mode: Option<String>,
-    pub(crate) valid_vocab_size: Option<usize>,
-    pub(crate) capture_final_norm: Option<bool>,
-    pub(crate) embedding_normalization: Option<String>,
+    pub conv_group_size: usize,
+    pub conv_kernel_size: usize,
+    pub selector_rank: usize,
+    pub selector_top_k: usize,
+    pub rope_theta: f64,
+    pub final_logit_softcapping: Option<f32>,
+    pub selector_softcap_mode: Option<String>,
+    pub valid_vocab_size: Option<usize>,
+    pub capture_final_norm: Option<bool>,
+    pub embedding_normalization: Option<String>,
 }
 
 impl DFlash2Config {
     /// Active vocabulary width visible to the selector (`valid_vocab_size` when
     /// narrower than padded `vocab_size`, otherwise `vocab_size`).
     #[allow(dead_code)]
-    pub(crate) fn effective_valid_vocab_size(&self) -> usize {
+    pub fn effective_valid_vocab_size(&self) -> usize {
         self.valid_vocab_size.unwrap_or(self.vocab_size)
     }
 
     /// Post-correction selector softcap (`Some(cap)` when `cap > 0.0` and
     /// `selector_softcap_mode` is `"after_correction"` or unset).
-    pub(crate) fn post_edge_softcap(&self) -> Option<f32> {
+    pub fn post_edge_softcap(&self) -> Option<f32> {
         if self
             .selector_softcap_mode
             .as_deref()
@@ -127,7 +127,7 @@ impl DFlash2Config {
         }
     }
 
-    pub(crate) fn validate_target(&self, target: impl Into<DFlash2TargetShape>) -> Result<()> {
+    pub fn validate_target(&self, target: impl Into<DFlash2TargetShape>) -> Result<()> {
         let target = target.into();
         let readable_layers = target.readable_layers();
         let invalid_tap = self
@@ -196,7 +196,7 @@ impl DFlash2Config {
         Ok(())
     }
 
-    pub(super) fn from_raw(raw: RawConfig) -> Result<Self> {
+    pub fn from_raw(raw: RawConfig) -> Result<Self> {
         if !raw
             .architectures
             .iter()
@@ -428,7 +428,7 @@ impl DFlash2Config {
 impl DFlash2Config {
     /// Bytes of every layer's BF16 K and V draft ring: `sliding_window`
     /// slots and the rows a proposal's block lands in past them.
-    pub(crate) fn kv_ring_bytes(&self) -> u64 {
+    pub fn kv_ring_bytes(&self) -> u64 {
         let rows = (self.sliding_window as u64)
             .max(2)
             .saturating_add(self.block_size as u64 + 1);
@@ -443,20 +443,20 @@ impl DFlash2Config {
     /// A lane's draft buffers beyond its GDN cells: the K/V ring and the
     /// 4-bit context window (Splash `CompositeStateLayout::laneBytes`
     /// without the cells).
-    pub(crate) fn lane_bytes(&self) -> u64 {
+    pub fn lane_bytes(&self) -> u64 {
         self.kv_ring_bytes()
             .saturating_add(self.context_window_bytes())
     }
 
     /// Bytes of the 4-bit context window a state holds (Splash
     /// `DraftStateLayout::windowBytes`).
-    pub(crate) fn context_window_bytes(&self) -> u64 {
+    pub fn context_window_bytes(&self) -> u64 {
         DraftContextWindow::bytes(self.hidden_size as u32, self.sliding_window as u32)
     }
 
     /// The namespace's `draft` line: layers, KV heads, head size and sliding
     /// window (Splash `persistentCacheNamespace`).
-    pub(crate) fn namespace_geometry(&self) -> (u32, u32, u32, u32) {
+    pub fn namespace_geometry(&self) -> (u32, u32, u32, u32) {
         (
             self.num_hidden_layers as u32,
             self.num_key_value_heads as u32,
@@ -466,16 +466,16 @@ impl DFlash2Config {
     }
 
     /// The context window's row width (the namespace's `context` line).
-    pub(crate) fn context_width(&self) -> u32 {
+    pub fn context_width(&self) -> u32 {
         self.hidden_size as u32
     }
 
     /// An empty context window of this draft's geometry.
-    pub(crate) fn context_window(&self) -> Result<DraftContextWindow> {
+    pub fn context_window(&self) -> Result<DraftContextWindow> {
         DraftContextWindow::new(self.hidden_size as u32, self.sliding_window as u32)
     }
 
-    pub(super) fn supports_moe_execution_defaults(&self, target: [i32; 5]) -> bool {
+    pub fn supports_moe_execution_defaults(&self, target: [i32; 5]) -> bool {
         target == [2048, 40, 256, 8, 512]
             && self.hidden_size == 2048
             && self.intermediate_size == 6144
@@ -496,7 +496,7 @@ impl DFlash2Config {
     /// Geometry eligibility for DFlash2 Metal NAX attention and compiled
     /// draft-body defaults (`32Q/8KV/128D` and `16Q/2KV/128D`, 8-row block,
     /// 2048 window).
-    pub(super) fn supports_inkling2_execution_defaults(&self) -> bool {
+    pub fn supports_inkling2_execution_defaults(&self) -> bool {
         matches!(
             (self.num_attention_heads, self.num_key_value_heads),
             (32, 8) | (16, 2)
@@ -510,8 +510,8 @@ impl DFlash2Config {
 /// measured structural profile before publishing the model; later environment
 /// changes cannot alter a cached graph or another model's execution policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct DraftExecutionPolicy {
-    pub(super) compile_override: Option<bool>,
+pub struct DraftExecutionPolicy {
+    pub compile_override: Option<bool>,
     attention_override: Option<bool>,
     supported_moe: bool,
     dense_cuda: bool,
@@ -520,8 +520,8 @@ pub(super) struct DraftExecutionPolicy {
 }
 
 impl DraftExecutionPolicy {
-    #[cfg(test)]
-    pub(super) fn from_values(compile: Option<&str>, attention: Option<&str>) -> Self {
+    #[cfg(feature = "test-hooks")]
+    pub fn from_values(compile: Option<&str>, attention: Option<&str>) -> Self {
         Self {
             compile_override: compile.map(|value| value == "1"),
             attention_override: attention.map(|value| value == "1"),
@@ -532,7 +532,7 @@ impl DraftExecutionPolicy {
         }
     }
 
-    pub(super) fn capture() -> Self {
+    pub fn capture() -> Self {
         Self {
             compile_override: std::env::var_os("MLX_DFLASH2_COMPILE_DRAFT")
                 .map(|value| value == "1"),
@@ -549,7 +549,7 @@ impl DraftExecutionPolicy {
     /// attention when the checkpoint matches the supported `32Q/8KV/128D`,
     /// 8-row block, 2048-window draft geometry (both Inkling-2-Mini and dense
     /// Qwen3.8 27B).
-    pub(super) fn default_for_config(config: &DFlash2Config) -> Self {
+    pub fn default_for_config(config: &DFlash2Config) -> Self {
         let policy = Self::capture();
         if config.supports_inkling2_execution_defaults() && unsafe { sys::mlx_metal_is_available() }
         {
@@ -560,171 +560,29 @@ impl DraftExecutionPolicy {
         }
     }
 
-    pub(super) fn with_moe_profile(mut self, supported: bool) -> Self {
+    pub fn with_moe_profile(mut self, supported: bool) -> Self {
         self.supported_moe = supported;
         self
     }
 
-    pub(super) fn with_dense_cuda_profile(mut self, supported: bool) -> Self {
+    pub fn with_dense_cuda_profile(mut self, supported: bool) -> Self {
         self.dense_cuda = supported;
         self
     }
 
-    pub(super) fn with_inkling2_metal_profile(mut self, compile: bool, nax: bool) -> Self {
+    pub fn with_inkling2_metal_profile(mut self, compile: bool, nax: bool) -> Self {
         self.inkling2_compile = compile;
         self.inkling2_nax = nax;
         self
     }
 
-    pub(super) fn compile_draft(self) -> bool {
+    pub fn compile_draft(self) -> bool {
         self.compile_override
             .unwrap_or(self.supported_moe || self.dense_cuda || self.inkling2_compile)
     }
 
-    pub(super) fn tensor_attention(self) -> bool {
+    pub fn tensor_attention(self) -> bool {
         self.attention_override
             .unwrap_or(self.supported_moe || self.inkling2_nax)
-    }
-}
-
-#[cfg(test)]
-mod default_policy_tests {
-    use super::*;
-
-    #[test]
-    fn dense_qwen38_geometry_auto_enables_metal_compile_and_nax_defaults() {
-        if std::env::var_os("MLX_DFLASH2_COMPILE_DRAFT").is_some()
-            || std::env::var_os("MLX_DFLASH2_ATTENTION_NAX").is_some()
-        {
-            return;
-        }
-        let qwen38 = DFlash2Config {
-            block_size: DFLASH2_DRAFT_PROPOSALS,
-            mask_token_id: 248_070,
-            target_layers: vec![1, 16, 31, 46, 61],
-            target_num_layers: Some(64),
-            hidden_size: 5120,
-            intermediate_size: 17_408,
-            num_hidden_layers: 5,
-            num_attention_heads: 32,
-            num_key_value_heads: 8,
-            head_dim: 128,
-            vocab_size: 248_320,
-            rms_norm_eps: 1e-6,
-            max_position_embeddings: 262_144,
-            sliding_window: 2048,
-            is_causal: false,
-            conv_group_size: 16,
-            conv_kernel_size: 2,
-            selector_rank: 256,
-            selector_top_k: 16,
-            rope_theta: 10_000_000.0,
-            final_logit_softcapping: None,
-            selector_softcap_mode: None,
-            valid_vocab_size: None,
-            capture_final_norm: None,
-            embedding_normalization: None,
-        };
-        let policy = DraftExecutionPolicy::default_for_config(&qwen38);
-        let metal = unsafe { sys::mlx_metal_is_available() };
-        let nax = metal && unsafe { sys::mlx_metal_is_nax_available() };
-        assert_eq!(policy.compile_draft(), metal);
-        assert_eq!(policy.tensor_attention(), nax);
-    }
-
-    #[test]
-    fn radixark_qwen4_35b_dflash2_json_config_parses_and_enables_metal_defaults() {
-        let json = serde_json::json!({
-            "architectures": ["DFlash2DraftModel"],
-            "attention_bias": false,
-            "attention_dropout": 0.0,
-            "attention_value_scale": null,
-            "dflash_config": {
-                "block_size": 8,
-                "conv_group_size": 16,
-                "conv_kernel_size": 2,
-                "mask_token_id": 248_070,
-                "num_target_layers": null,
-                "selector_rank": 256,
-                "selector_top_k": 16,
-                "target_layer_ids": [1, 8, 16, 24, 32]
-            },
-            "dtype": "bfloat16",
-            "head_dim": 128,
-            "hidden_act": "silu",
-            "hidden_size": 2048,
-            "intermediate_size": 6144,
-            "is_causal": true,
-            "layer_types": [
-                "sliding_attention",
-                "sliding_attention",
-                "sliding_attention",
-                "sliding_attention",
-                "sliding_attention"
-            ],
-            "max_position_embeddings": 262_144,
-            "model_type": "qwen3",
-            "num_attention_heads": 16,
-            "num_hidden_layers": 5,
-            "num_key_value_heads": 2,
-            "num_target_layers": null,
-            "projector_type": null,
-            "rms_norm_eps": 1e-6,
-            "rope_parameters": {"rope_theta": 10_000_000, "rope_type": "default"},
-            "sliding_window": 2048,
-            "vocab_size": 248_320
-        });
-        let raw: RawConfig = serde_json::from_value(json.clone()).unwrap();
-        let cfg = DFlash2Config::from_raw(raw).unwrap();
-        assert_eq!(cfg.target_num_layers, None);
-        assert!(cfg.is_causal);
-        assert_eq!(cfg.num_attention_heads, 16);
-        assert_eq!(cfg.num_key_value_heads, 2);
-        assert_eq!(cfg.head_dim, 128);
-        assert_eq!(cfg.target_layers, vec![1, 8, 16, 24, 32]);
-        assert!(cfg.supports_inkling2_execution_defaults());
-        cfg.validate_target(DFlash2TargetShape::new(2048, 248_320, 40))
-            .unwrap();
-        // Out-of-range layer still fails even when `target_num_layers` is `None`.
-        assert!(
-            cfg.validate_target(DFlash2TargetShape::new(2048, 248_320, 32))
-                .is_err()
-        );
-        assert!(
-            cfg.validate_target(DFlash2TargetShape::new(2560, 248_320, 40))
-                .is_err()
-        );
-
-        if std::env::var_os("MLX_DFLASH2_COMPILE_DRAFT").is_none()
-            && std::env::var_os("MLX_DFLASH2_ATTENTION_NAX").is_none()
-        {
-            let policy = DraftExecutionPolicy::default_for_config(&cfg);
-            let metal = unsafe { sys::mlx_metal_is_available() };
-            let nax = metal && unsafe { sys::mlx_metal_is_nax_available() };
-            assert_eq!(policy.compile_draft(), metal);
-            assert_eq!(policy.tensor_attention(), nax);
-        }
-
-        // Non-null `projector_type` and `attention_value_scale` must fail loudly.
-        let mut bad_proj = json.clone();
-        bad_proj["projector_type"] = serde_json::json!("mlp");
-        let err = DFlash2Config::from_raw(serde_json::from_value(bad_proj).unwrap()).unwrap_err();
-        assert!(err.reason.contains("projector_type"), "{}", err.reason);
-
-        let mut bad_scale = json.clone();
-        bad_scale["attention_value_scale"] = serde_json::json!(0.5);
-        let err = DFlash2Config::from_raw(serde_json::from_value(bad_scale).unwrap()).unwrap_err();
-        assert!(
-            err.reason.contains("attention_value_scale"),
-            "{}",
-            err.reason
-        );
-
-        // Conflicting `num_target_layers` must be rejected.
-        let mut conflict = json;
-        conflict["num_target_layers"] = serde_json::json!(40);
-        conflict["dflash_config"]["num_target_layers"] = serde_json::json!(48);
-        let err = DFlash2Config::from_raw(serde_json::from_value(conflict).unwrap()).unwrap_err();
-        assert!(err.reason.contains("conflicting"), "{}", err.reason);
     }
 }

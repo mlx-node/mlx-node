@@ -9,7 +9,11 @@ pub mod clairic;
 pub mod clef;
 pub mod deepseek_v41;
 pub(crate) mod engram_hash;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod forward;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod forward;
 pub mod gemma4;
 pub(crate) mod gguf_chat;
 pub mod harrier;

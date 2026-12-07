@@ -87,7 +87,7 @@ pub(crate) const MTP_ACCEPT_GATE_REPROBE_TURNS: u32 = 3;
 /// preserved, sample bounded), so the gate's confidence bound reflects
 /// roughly the most recent ~512-1024 depth-1 drafts and reacts to a
 /// sustained degradation within a turn or two.
-pub(crate) const MTP_ACCEPT_GATE_HISTORY_CAP: u64 = 512;
+pub const MTP_ACCEPT_GATE_HISTORY_CAP: u64 = 512;
 
 /// Bound the aggregated gate history: halve both counters until the
 /// sample fits under [`MTP_ACCEPT_GATE_HISTORY_CAP`], preserving the
@@ -154,7 +154,7 @@ pub(crate) fn mtp_accept_gate_enabled() -> bool {
 /// behavior: 0-of-1/2/3 and 1-of-4, 2-of-4, 1-of-5, 2-of-5 never gate
 /// (p-value >= 0.064); 0-of-4 (0.0256) and 0-of-5+ gate — the false
 /// rate for the documented 0.756 head stays ~0.35% and below.
-pub(crate) fn mtp_accept_gate_blocks(accepted: u64, attempted: u64) -> bool {
+pub fn mtp_accept_gate_blocks(accepted: u64, attempted: u64) -> bool {
     if attempted == 0 {
         return false;
     }

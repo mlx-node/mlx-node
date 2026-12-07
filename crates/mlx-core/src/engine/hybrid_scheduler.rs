@@ -1662,7 +1662,26 @@ pub(crate) fn scheduled_window(
     }
 }
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn scheduled_turn_context(
+    trained_context: u32,
+    pool_tokens: u32,
+    override_cap: Option<u32>,
+) -> u32 {
+    scheduled_turn_context_impl(trained_context, pool_tokens, override_cap)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn scheduled_turn_context(
+    trained_context: u32,
+    pool_tokens: u32,
+    override_cap: Option<u32>,
+) -> u32 {
+    scheduled_turn_context_impl(trained_context, pool_tokens, override_cap)
+}
+
+fn scheduled_turn_context_impl(
     trained_context: u32,
     pool_tokens: u32,
     override_cap: Option<u32>,
@@ -1678,7 +1697,38 @@ pub(crate) fn scheduled_turn_context(
 
 /// Tokens one sequence can actually use after charging recurrent state
 /// (Mamba/GDN) against the same unified-memory pool as paged KV blocks.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn pool_tokens_after_recurrent(
+    pool_tokens: u32,
+    block_size: u32,
+    bytes_per_block: u64,
+    recurrent_state_bytes: u64,
+) -> u32 {
+    pool_tokens_after_recurrent_impl(
+        pool_tokens,
+        block_size,
+        bytes_per_block,
+        recurrent_state_bytes,
+    )
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn pool_tokens_after_recurrent(
+    pool_tokens: u32,
+    block_size: u32,
+    bytes_per_block: u64,
+    recurrent_state_bytes: u64,
+) -> u32 {
+    pool_tokens_after_recurrent_impl(
+        pool_tokens,
+        block_size,
+        bytes_per_block,
+        recurrent_state_bytes,
+    )
+}
+
+fn pool_tokens_after_recurrent_impl(
     pool_tokens: u32,
     block_size: u32,
     bytes_per_block: u64,
@@ -1861,7 +1911,28 @@ fn compute_chat_image_digests(
 /// Blocks a scheduled turn books at admission, and the tokens they cover.
 /// On demand: the prompt plus one growth block, never more than the whole
 /// turn. Otherwise the whole turn.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn scheduled_booking(
+    on_demand: bool,
+    prompt_tokens: u32,
+    max_new_tokens: u32,
+    block_size: u32,
+) -> (u32, u32) {
+    scheduled_booking_impl(on_demand, prompt_tokens, max_new_tokens, block_size)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn scheduled_booking(
+    on_demand: bool,
+    prompt_tokens: u32,
+    max_new_tokens: u32,
+    block_size: u32,
+) -> (u32, u32) {
+    scheduled_booking_impl(on_demand, prompt_tokens, max_new_tokens, block_size)
+}
+
+fn scheduled_booking_impl(
     on_demand: bool,
     prompt_tokens: u32,
     max_new_tokens: u32,
@@ -2094,8 +2165,16 @@ thread_local! {
 
 pub struct ScheduledTurn<P> {
     pub(crate) owner_id: String,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) scheduled_speculation: Option<rand::rngs::StdRng>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub scheduled_speculation: Option<rand::rngs::StdRng>,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) pending_token_emitted: bool,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub pending_token_emitted: bool,
     pub(crate) tokenizer: Arc<Qwen3Tokenizer>,
     pub(crate) eos_id: u32,
     pub(crate) config: ChatConfig,
@@ -2109,7 +2188,11 @@ pub struct ScheduledTurn<P> {
     pub(crate) response: ScheduledReply,
     pub generated_tokens: Vec<u32>,
     pub(crate) finish_reason: String,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) reasoning_tracker: engine::penalties::ReasoningTracker,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub reasoning_tracker: engine::penalties::ReasoningTracker,
     pub(crate) extra_eos_ids: Vec<u32>,
     pub(crate) generation_start: Option<Instant>,
     pub(crate) first_token_instant: Option<Instant>,
@@ -2143,7 +2226,11 @@ pub struct ScheduledTurn<P> {
     /// The lane state its admission reserved
     /// ([`HybridSchedulerBackend::scheduled_lane_state_bytes`]), held from
     /// its first step until its first decode step ran.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) draft_lane: Option<Reservation<'static>>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub draft_lane: Option<Reservation<'static>>,
     /// RAII pin keeping this turn's prompt metadata alive in
     /// `TurnTokenHistory` across queuing, preemption, and decode until the
     /// turn finishes or is dropped.
@@ -5221,8 +5308,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
 
     /// Every turn runs whole in the exclusive lane, as under
     /// `MLX_SERVE_FORCE_SERIAL=1`.
-    #[cfg(test)]
-    pub(crate) fn serve_whole_turns(&mut self) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn serve_whole_turns(&mut self) {
         self.enabled = false;
     }
 
@@ -10707,7 +10795,16 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
     }
 
     /// Turns this scheduler preempted.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn preemptions(&self) -> u64 {
+        let stats = self.scheduler.stats();
+        stats.preemptions_recompute + stats.preemptions_ssd
+    }
+
+    /// Turns this scheduler preempted.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn preemptions(&self) -> u64 {
         let stats = self.scheduler.stats();
         stats.preemptions_recompute + stats.preemptions_ssd
     }

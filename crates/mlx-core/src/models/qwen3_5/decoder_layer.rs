@@ -21,17 +21,25 @@ use crate::models::quantized_linear::{MLPVariant, QuantizedLinear};
 /// (GDN) layers continue to use `Qwen3_5LayerCache::Linear(ArraysCache)`
 /// with no cross-request prefix reuse — vLLM's `MambaManager`-style "no
 /// prefix reuse for recurrent layers" stance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Qwen3_5LayerKind {
-    /// GDN linear-attention layer that stays on the existing flat
-    /// `Qwen3_5LayerCache::Linear` path.
-    Linear,
-    /// Full-attention layer routed through the paged adapter.
-    /// `paged_idx` is the FULL-ATTENTION ORDINAL into the adapter's
-    /// `LayerKVPool` (NOT the absolute decoder index). The pool is
-    /// sized for `Qwen3_5Config::full_attention_layer_count()` slots.
-    FullAttentionPaged { paged_idx: u32 },
+mod layer_kind_vis {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Qwen3_5LayerKind {
+        /// GDN linear-attention layer that stays on the existing flat
+        /// `Qwen3_5LayerCache::Linear` path.
+        Linear,
+        /// Full-attention layer routed through the paged adapter.
+        /// `paged_idx` is the FULL-ATTENTION ORDINAL into the adapter's
+        /// `LayerKVPool` (NOT the absolute decoder index). The pool is
+        /// sized for `Qwen3_5Config::full_attention_layer_count()` slots.
+        FullAttentionPaged { paged_idx: u32 },
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use layer_kind_vis::Qwen3_5LayerKind;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use layer_kind_vis::Qwen3_5LayerKind;
 
 /// Attention type for a decoder layer.
 ///
@@ -52,7 +60,24 @@ pub enum AttentionType {
 ///   where `paged_idx` is the ordinal index counting only
 ///   full-attention layers (i.e. the index into the paged adapter's
 ///   `LayerKVPool`).
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn compute_layer_kinds(
+    num_layers: usize,
+    is_linear: impl Fn(usize) -> bool,
+) -> Vec<Qwen3_5LayerKind> {
+    compute_layer_kinds_impl(num_layers, is_linear)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn compute_layer_kinds(
+    num_layers: usize,
+    is_linear: impl Fn(usize) -> bool,
+) -> Vec<Qwen3_5LayerKind> {
+    compute_layer_kinds_impl(num_layers, is_linear)
+}
+
+fn compute_layer_kinds_impl(
     num_layers: usize,
     is_linear: impl Fn(usize) -> bool,
 ) -> Vec<Qwen3_5LayerKind> {
@@ -69,15 +94,25 @@ pub(crate) fn compute_layer_kinds(
     kinds
 }
 
-/// Input to a decoder layer when cross-layer `AddRMSNorm` fusion is active:
-/// either a materialized hidden state (layer 0 after embedding) or a deferred
-/// `(h, delta)` pair from the previous layer's MLP whose sum is fused with
-/// this layer's `input_layernorm` (or `final_norm` after the last layer).
-#[derive(Clone)]
-pub(crate) enum LayerResidual {
-    Hidden(MxArray),
-    Pending { h: MxArray, delta: MxArray },
+mod residual_vis {
+    use super::*;
+
+    /// Input to a decoder layer when cross-layer `AddRMSNorm` fusion is active:
+    /// either a materialized hidden state (layer 0 after embedding) or a deferred
+    /// `(h, delta)` pair from the previous layer's MLP whose sum is fused with
+    /// this layer's `input_layernorm` (or `final_norm` after the last layer).
+    #[derive(Clone)]
+    pub enum LayerResidual {
+        Hidden(MxArray),
+        Pending { h: MxArray, delta: MxArray },
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use residual_vis::LayerResidual;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use residual_vis::LayerResidual;
 
 enum ResolvedInputNorm {
     Normed(MxArray),
@@ -121,7 +156,7 @@ impl LayerResidual {
         }
     }
 
-    pub(crate) fn shares_handle(&self, arr: &MxArray) -> bool {
+    pub fn shares_handle(&self, arr: &MxArray) -> bool {
         match self {
             Self::Hidden(x) => std::sync::Arc::ptr_eq(&x.handle, &arr.handle),
             Self::Pending { h, delta } => {
@@ -251,7 +286,26 @@ impl MLPType {
         }
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn attach_planes(
+        &mut self,
+        array: MxArray,
+        tensor: crate::utils::gguf_planes::PlanesTensor,
+    ) -> Result<()> {
+        self.attach_planes_inner(array, tensor)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn attach_planes(
+        &mut self,
+        array: MxArray,
+        tensor: crate::utils::gguf_planes::PlanesTensor,
+    ) -> Result<()> {
+        self.attach_planes_inner(array, tensor)
+    }
+
+    fn attach_planes_inner(
         &mut self,
         array: MxArray,
         tensor: crate::utils::gguf_planes::PlanesTensor,
@@ -317,8 +371,9 @@ impl MLPType {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_hadamard(&self) -> Option<(bool, bool, bool)> {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn has_hadamard(&self) -> Option<(bool, bool, bool)> {
         match self {
             Self::Dense(mlp) => mlp.has_hadamard(),
             Self::MoE(_) => None,
@@ -353,7 +408,26 @@ impl DecoderLayer {
     /// The fused kernel is bit-identical to `x.add(res)` + `norm.forward(h)`
     /// (same element mapping as `rms_single_row`/`rms_looped`), so this is
     /// safe on every path — eager, paged, prefill and compiled verify alike.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn add_residual_norm(
+        norm: &RMSNorm,
+        x: &MxArray,
+        res: &MxArray,
+    ) -> Result<(MxArray, MxArray)> {
+        Self::add_residual_norm_inner(norm, x, res)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn add_residual_norm(
+        norm: &RMSNorm,
+        x: &MxArray,
+        res: &MxArray,
+    ) -> Result<(MxArray, MxArray)> {
+        Self::add_residual_norm_inner(norm, x, res)
+    }
+
+    fn add_residual_norm_inner(
         norm: &RMSNorm,
         x: &MxArray,
         res: &MxArray,
@@ -577,8 +651,17 @@ impl DecoderLayer {
 
     /// Set the rotary position embedding mode for full-attention layers.
     /// Linear (GDN) layers ignore this setting.
+    #[cfg(not(feature = "test-hooks"))]
     #[allow(dead_code)]
     pub(crate) fn set_rope_mode(&mut self, mode: RopeMode) {
+        if let AttentionType::Full(attn) = &mut self.attn {
+            attn.set_rope_mode(mode);
+        }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_rope_mode(&mut self, mode: RopeMode) {
         if let AttentionType::Full(attn) = &mut self.attn {
             attn.set_rope_mode(mode);
         }
@@ -591,8 +674,50 @@ impl DecoderLayer {
     /// Routes `attn_mask` + `position_ids` to `Qwen3_5Attention::forward`, and
     /// `linear_mask` + `linear_lengths` to
     /// `GatedDeltaNet::forward_batched_masked`.
+    #[cfg(not(feature = "test-hooks"))]
     #[allow(dead_code)]
     pub(crate) fn forward_batched_flat(
+        &self,
+        x: &MxArray,
+        attn_mask: Option<&MxArray>,
+        linear_mask: Option<&MxArray>,
+        linear_lengths: Option<&[i32]>,
+        cache: Option<&mut Qwen3_5LayerCache>,
+        position_ids: Option<&MxArray>,
+    ) -> Result<MxArray> {
+        self.forward_batched_flat_inner(
+            x,
+            attn_mask,
+            linear_mask,
+            linear_lengths,
+            cache,
+            position_ids,
+        )
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn forward_batched_flat(
+        &self,
+        x: &MxArray,
+        attn_mask: Option<&MxArray>,
+        linear_mask: Option<&MxArray>,
+        linear_lengths: Option<&[i32]>,
+        cache: Option<&mut Qwen3_5LayerCache>,
+        position_ids: Option<&MxArray>,
+    ) -> Result<MxArray> {
+        self.forward_batched_flat_inner(
+            x,
+            attn_mask,
+            linear_mask,
+            linear_lengths,
+            cache,
+            position_ids,
+        )
+    }
+
+    #[allow(dead_code)]
+    fn forward_batched_flat_inner(
         &self,
         x: &MxArray,
         attn_mask: Option<&MxArray>,
@@ -730,7 +855,26 @@ impl DecoderLayer {
         Self::new_with_moe(config, None, layer_idx)
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn new_with_moe(
+        config: &Qwen3_5Config,
+        moe: Option<&Qwen35MoeParams>,
+        layer_idx: usize,
+    ) -> Result<Self> {
+        Self::new_with_moe_inner(config, moe, layer_idx)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn new_with_moe(
+        config: &Qwen3_5Config,
+        moe: Option<&Qwen35MoeParams>,
+        layer_idx: usize,
+    ) -> Result<Self> {
+        Self::new_with_moe_inner(config, moe, layer_idx)
+    }
+
+    fn new_with_moe_inner(
         config: &Qwen3_5Config,
         moe: Option<&Qwen35MoeParams>,
         layer_idx: usize,
@@ -1025,8 +1169,71 @@ impl DecoderLayer {
     /// mismatch (e.g. `FullAttentionPaged` on a Linear operator)
     /// returns a descriptive error rather than panicking — matches
     /// the LFM2 dispatch pattern.
+    #[cfg(not(feature = "test-hooks"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_paged_or_flat(
+        &mut self,
+        x: &MxArray,
+        kind: Qwen3_5LayerKind,
+        adapter: &mut PagedKVCacheAdapter,
+        first_logical_position: u32,
+        pass: PagedPass,
+        mask: Option<&MxArray>,
+        flat_cache: Option<&mut Qwen3_5LayerCache>,
+        position_ids: Option<&MxArray>,
+        use_kernel: bool,
+        rope_position_offset: i32,
+        mrope_cache: &mut Option<(MxArray, MxArray)>,
+    ) -> Result<MxArray> {
+        self.forward_paged_or_flat_inner(
+            x,
+            kind,
+            adapter,
+            first_logical_position,
+            pass,
+            mask,
+            flat_cache,
+            position_ids,
+            use_kernel,
+            rope_position_offset,
+            mrope_cache,
+        )
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_paged_or_flat(
+        &mut self,
+        x: &MxArray,
+        kind: Qwen3_5LayerKind,
+        adapter: &mut PagedKVCacheAdapter,
+        first_logical_position: u32,
+        pass: PagedPass,
+        mask: Option<&MxArray>,
+        flat_cache: Option<&mut Qwen3_5LayerCache>,
+        position_ids: Option<&MxArray>,
+        use_kernel: bool,
+        rope_position_offset: i32,
+        mrope_cache: &mut Option<(MxArray, MxArray)>,
+    ) -> Result<MxArray> {
+        self.forward_paged_or_flat_inner(
+            x,
+            kind,
+            adapter,
+            first_logical_position,
+            pass,
+            mask,
+            flat_cache,
+            position_ids,
+            use_kernel,
+            rope_position_offset,
+            mrope_cache,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_paged_or_flat_inner(
         &mut self,
         x: &MxArray,
         kind: Qwen3_5LayerKind,
@@ -1307,8 +1514,59 @@ impl DecoderLayer {
     /// the epilogue GEMM (else a separate add + post-attention norm), and
     /// the MLP runs its SwiGLU and residual add in the GEMM stores where they
     /// apply. The bits of [`Self::forward_paged_or_flat`].
+    #[cfg(not(feature = "test-hooks"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_paged_prefill(
+        &mut self,
+        x: &MxArray,
+        kind: Qwen3_5LayerKind,
+        adapter: &mut PagedKVCacheAdapter,
+        first_logical_position: u32,
+        flat_cache: Option<&mut Qwen3_5LayerCache>,
+        position_ids: Option<&MxArray>,
+        rope_position_offset: i32,
+        mrope_cache: &mut Option<(MxArray, MxArray)>,
+    ) -> Result<MxArray> {
+        self.forward_paged_prefill_inner(
+            x,
+            kind,
+            adapter,
+            first_logical_position,
+            flat_cache,
+            position_ids,
+            rope_position_offset,
+            mrope_cache,
+        )
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_paged_prefill(
+        &mut self,
+        x: &MxArray,
+        kind: Qwen3_5LayerKind,
+        adapter: &mut PagedKVCacheAdapter,
+        first_logical_position: u32,
+        flat_cache: Option<&mut Qwen3_5LayerCache>,
+        position_ids: Option<&MxArray>,
+        rope_position_offset: i32,
+        mrope_cache: &mut Option<(MxArray, MxArray)>,
+    ) -> Result<MxArray> {
+        self.forward_paged_prefill_inner(
+            x,
+            kind,
+            adapter,
+            first_logical_position,
+            flat_cache,
+            position_ids,
+            rope_position_offset,
+            mrope_cache,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_paged_prefill_inner(
         &mut self,
         x: &MxArray,
         kind: Qwen3_5LayerKind,
@@ -1524,7 +1782,48 @@ impl DecoderLayer {
     /// When `preserve_singleton_projection_graphs` is `true` (used by row-exact
     /// MoE loads and MoE scheduled MTP verify), every projection, GDN layer,
     /// and MLP/MoE block runs on each row's own graph.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn forward_paged_batched(
+        &mut self,
+        x: &MxArray,
+        kind: Qwen3_5LayerKind,
+        adapter: &mut PagedKVCacheAdapter,
+        rows: &[(SeqId, u32)],
+        flat_cache: Option<&mut Qwen3_5LayerCache>,
+        preserve_singleton_projection_graphs: bool,
+    ) -> Result<MxArray> {
+        self.forward_paged_batched_inner(
+            x,
+            kind,
+            adapter,
+            rows,
+            flat_cache,
+            preserve_singleton_projection_graphs,
+        )
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn forward_paged_batched(
+        &mut self,
+        x: &MxArray,
+        kind: Qwen3_5LayerKind,
+        adapter: &mut PagedKVCacheAdapter,
+        rows: &[(SeqId, u32)],
+        flat_cache: Option<&mut Qwen3_5LayerCache>,
+        preserve_singleton_projection_graphs: bool,
+    ) -> Result<MxArray> {
+        self.forward_paged_batched_inner(
+            x,
+            kind,
+            adapter,
+            rows,
+            flat_cache,
+            preserve_singleton_projection_graphs,
+        )
+    }
+
+    fn forward_paged_batched_inner(
         &mut self,
         x: &MxArray,
         kind: Qwen3_5LayerKind,
@@ -1949,130 +2248,5 @@ impl DecoderLayer {
             AttentionType::Full(attn) => attn.is_quantized(),
         };
         attention || self.mlp.is_quantized()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_compute_layer_kinds_dense_qwen35_default_interval() {
-        // Default `full_attention_interval = 4` makes layer 3, 7, 11,
-        // ... full-attention; everything else is GDN.
-        let n = 12usize;
-        let kinds = compute_layer_kinds(n, |i| (i + 1) % 4 != 0);
-
-        let mut paged_idx = 0u32;
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..n {
-            let expected_full = (i + 1).is_multiple_of(4);
-            match kinds[i] {
-                Qwen3_5LayerKind::Linear => {
-                    assert!(!expected_full, "layer {i} should be Linear");
-                }
-                Qwen3_5LayerKind::FullAttentionPaged { paged_idx: pidx } => {
-                    assert!(expected_full, "layer {i} should be FullAttentionPaged");
-                    assert_eq!(pidx, paged_idx, "paged_idx mismatch at layer {i}");
-                    paged_idx += 1;
-                }
-            }
-        }
-        // 12/4 = 3 full attention layers expected
-        assert_eq!(paged_idx, 3);
-    }
-
-    #[test]
-    fn test_compute_layer_kinds_all_linear() {
-        // full_attention_interval <= 0 → all linear
-        let n = 5usize;
-        let kinds = compute_layer_kinds(n, |_| true);
-        for k in &kinds {
-            assert!(matches!(k, Qwen3_5LayerKind::Linear));
-        }
-    }
-
-    #[test]
-    fn test_compute_layer_kinds_all_full_attention() {
-        // is_linear always false → all paged
-        let n = 4usize;
-        let kinds = compute_layer_kinds(n, |_| false);
-        for (i, k) in kinds.iter().enumerate() {
-            match k {
-                Qwen3_5LayerKind::FullAttentionPaged { paged_idx } => {
-                    assert_eq!(*paged_idx, i as u32);
-                }
-                _ => panic!("expected FullAttentionPaged at {i}"),
-            }
-        }
-    }
-
-    #[test]
-    fn forward_batched_flat_routes_linear_and_full_masks() {
-        let cfg = Qwen3_5Config {
-            rope_scaling: None,
-            qwen35_gguf_gdn_layout: None,
-            kv_format: None,
-            vocab_size: 32,
-            hidden_size: 64,
-            num_layers: 2,
-            num_heads: 4,
-            num_kv_heads: 2,
-            intermediate_size: 128,
-            rms_norm_eps: 1e-6,
-            head_dim: 16,
-            tie_word_embeddings: true,
-            attention_bias: false,
-            max_position_embeddings: 128,
-            pad_token_id: 0,
-            eos_token_id: 1,
-            bos_token_id: 2,
-            linear_num_value_heads: 4,
-            linear_num_key_heads: 2,
-            linear_key_head_dim: 16,
-            linear_value_head_dim: 16,
-            linear_conv_kernel_dim: 4,
-            full_attention_interval: 2,
-            partial_rotary_factor: 0.5,
-            rope_theta: 10_000.0,
-            paged_cache_memory_mb: None,
-            paged_block_size: None,
-            n_mtp_layers: 0,
-        };
-        let mut linear_layer = DecoderLayer::new(&cfg, 0).unwrap();
-        let mut full_layer = DecoderLayer::new(&cfg, 1).unwrap();
-        assert!(linear_layer.is_linear());
-        assert!(!full_layer.is_linear());
-
-        // set_rope_mode is a no-op on linear layers and updates full layers.
-        linear_layer.set_rope_mode(RopeMode::Temporal);
-        full_layer.set_rope_mode(RopeMode::Temporal);
-
-        let x_data: Vec<f32> = (0..(2 * 4 * 64))
-            .map(|i| ((i as f32) * 0.031).sin() * 0.2)
-            .collect();
-        let x = MxArray::from_float32(&x_data, &[2, 4, 64]).unwrap();
-        let linear_mask = MxArray::from_int32(&[1, 1, 1, 0, 1, 1, 1, 1], &[2, 4])
-            .unwrap()
-            .greater(&MxArray::scalar_int(0).unwrap())
-            .unwrap();
-
-        let mut linear_cache = Qwen3_5LayerCache::new_linear();
-        let mut full_cache = Qwen3_5LayerCache::new_full_attention();
-        let out_lin = linear_layer
-            .forward_batched_flat(
-                &x,
-                None,
-                Some(&linear_mask),
-                Some(&[3, 4]),
-                Some(&mut linear_cache),
-                None,
-            )
-            .unwrap();
-        let out_full = full_layer
-            .forward_batched_flat(&out_lin, None, None, None, Some(&mut full_cache), None)
-            .unwrap();
-        assert_eq!(out_full.shape().unwrap().as_ref(), &[2, 4, 64]);
-        assert_eq!(full_cache.as_kv_cache_mut().unwrap().get_offset(), 4);
     }
 }

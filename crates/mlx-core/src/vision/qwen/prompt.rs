@@ -422,32 +422,40 @@ pub fn get_rope_index(
     Ok((position_ids, rope_deltas))
 }
 
-/// Pure-CPU deterministic M-RoPE plan computed from header-probed image grids
-/// and expanded token IDs, without decoding image pixels or allocating any
-/// full-prompt MLX position tensor.
-#[derive(Debug, Clone)]
-pub(crate) struct ImageRopePlan {
-    /// `[run_start, run_end)` token span in `expanded_tokens` for each image.
-    pub(crate) image_spans: Vec<(usize, usize)>,
-    /// Global M-RoPE delta (`max_position + 1 - seq_len`), bit-identical to
-    /// [`get_rope_index`].
-    pub(crate) rope_deltas: i64,
-    /// Validated `(run_start, (llm_grid_t, llm_grid_h, llm_grid_w, count))`
-    /// per image in token order.
-    per_image_offsets: Vec<(usize, (i64, i64, i64, usize))>,
-    seq_len: usize,
+mod rope_plan_vis {
+    /// Pure-CPU deterministic M-RoPE plan computed from header-probed image grids
+    /// and expanded token IDs, without decoding image pixels or allocating any
+    /// full-prompt MLX position tensor.
+    #[derive(Debug, Clone)]
+    pub struct ImageRopePlan {
+        /// `[run_start, run_end)` token span in `expanded_tokens` for each image.
+        pub image_spans: Vec<(usize, usize)>,
+        /// Global M-RoPE delta (`max_position + 1 - seq_len`), bit-identical to
+        /// [`super::get_rope_index`].
+        pub rope_deltas: i64,
+        /// Validated `(run_start, (llm_grid_t, llm_grid_h, llm_grid_w, count))`
+        /// per image in token order.
+        pub(super) per_image_offsets: Vec<(usize, (i64, i64, i64, usize))>,
+        pub(super) seq_len: usize,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use rope_plan_vis::ImageRopePlan;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use rope_plan_vis::ImageRopePlan;
 
 impl ImageRopePlan {
     /// Whether any image placeholder token lies at or after `suffix_start`.
-    pub(crate) fn suffix_has_image(&self, suffix_start: usize) -> bool {
+    pub fn suffix_has_image(&self, suffix_start: usize) -> bool {
         self.image_spans.iter().any(|&(_, end)| end > suffix_start)
     }
 
     /// Build `[3, 1, suffix_len]` M-RoPE `position_ids` for the uncached suffix
     /// `[suffix_start..seq_len)`, bit-identical to slicing [`get_rope_index`]'s
     /// output along axis 2 at `suffix_start..seq_len`.
-    pub(crate) fn build_suffix_position_ids(&self, suffix_start: usize) -> Result<MxArray> {
+    pub fn build_suffix_position_ids(&self, suffix_start: usize) -> Result<MxArray> {
         if suffix_start >= self.seq_len {
             return Err(Error::new(
                 Status::InvalidArg,
@@ -540,7 +548,28 @@ impl ImageRopePlan {
 /// from `expanded_tokens` and header-probed `grids` (`[t, h, w]` per image) on
 /// CPU, matching [`get_rope_index`] without pixel decode or full-prompt tensor
 /// allocation.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn plan_rope_index_from_grids(
+    expanded_tokens: &[u32],
+    grids: &[[i32; 3]],
+    spatial_merge_size: i32,
+    image_token_id: i32,
+) -> Result<ImageRopePlan> {
+    plan_rope_index_from_grids_impl(expanded_tokens, grids, spatial_merge_size, image_token_id)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn plan_rope_index_from_grids(
+    expanded_tokens: &[u32],
+    grids: &[[i32; 3]],
+    spatial_merge_size: i32,
+    image_token_id: i32,
+) -> Result<ImageRopePlan> {
+    plan_rope_index_from_grids_impl(expanded_tokens, grids, spatial_merge_size, image_token_id)
+}
+
+fn plan_rope_index_from_grids_impl(
     expanded_tokens: &[u32],
     grids: &[[i32; 3]],
     spatial_merge_size: i32,
@@ -691,7 +720,38 @@ pub(crate) fn plan_rope_index_from_grids(
 }
 
 /// Merge image features into input embeddings at image token positions
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn merge_input_ids_with_image_features(
+    image_token_id: i32,
+    image_features: &MxArray,
+    inputs_embeds: &MxArray,
+    input_ids: &MxArray,
+) -> Result<MxArray> {
+    merge_input_ids_with_image_features_impl(
+        image_token_id,
+        image_features,
+        inputs_embeds,
+        input_ids,
+    )
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn merge_input_ids_with_image_features(
+    image_token_id: i32,
+    image_features: &MxArray,
+    inputs_embeds: &MxArray,
+    input_ids: &MxArray,
+) -> Result<MxArray> {
+    merge_input_ids_with_image_features_impl(
+        image_token_id,
+        image_features,
+        inputs_embeds,
+        input_ids,
+    )
+}
+
+fn merge_input_ids_with_image_features_impl(
     image_token_id: i32,
     image_features: &MxArray,
     inputs_embeds: &MxArray,

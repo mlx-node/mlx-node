@@ -18,7 +18,7 @@ use super::{
 
 /// Snapshot of suffix-automaton lookup candidates and depth cap for one
 /// speculative verification tree cycle.
-pub(crate) struct TreeLookupQuery {
+pub struct TreeLookupQuery {
     pub eff_max_depth: usize,
     pub match_len: usize,
     pub proposals: Vec<u32>,
@@ -27,7 +27,7 @@ pub(crate) struct TreeLookupQuery {
 
 /// Query `lookup_index` and compute the effective depth cap and usable lookup
 /// prefix length for one speculative verification tree cycle.
-pub(crate) fn prepare_tree_lookup(
+pub fn prepare_tree_lookup(
     lookup_index: &LookupIndex,
     lookup_enabled: bool,
     max_depth: usize,
@@ -59,7 +59,7 @@ pub(crate) fn prepare_tree_lookup(
 /// Leaves all returned [`SelectTreeOutputs`] tensors lazy so callers retain
 /// full control over GPU eval timing.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn select_tree_gpu(
+pub fn select_tree_gpu(
     candidates: &MxArray,
     scores: &MxArray,
     lookup: &TreeLookupQuery,
@@ -112,7 +112,7 @@ pub(crate) fn select_tree_gpu(
 
 /// Source of per-node [`LookupAgreement`] classifications for
 /// [`finalize_tree_greedy_walk`].
-pub(crate) enum TreeLookupSource<'a> {
+pub enum TreeLookupSource<'a> {
     /// Host-built tree: compute agreements from the draft lattice.
     Lattice(&'a DraftLattice),
     /// GPU-selected tree: reuse agreements unpacked from `node_meta`.
@@ -122,7 +122,7 @@ pub(crate) enum TreeLookupSource<'a> {
 /// Run [`VerifyTree::greedy_walk`] on `target_argmax` (length `tree.len()`),
 /// update `verify_budget` and `lookup_acceptance` online estimators, and return
 /// `(walk, lookup_accepted)`.
-pub(crate) fn finalize_tree_greedy_walk(
+pub fn finalize_tree_greedy_walk(
     tree: &VerifyTree,
     target_argmax: &[u32],
     lookup: &TreeLookupQuery,

@@ -123,10 +123,11 @@ fn accept_device_budgeted_greedy(
     ))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// Sampled acceptances on this thread: (device graph, host walk).
-    pub(crate) static TEST_SAMPLED_ACCEPTS: std::cell::Cell<(usize, usize)> =
+    #[doc(hidden)]
+    pub static TEST_SAMPLED_ACCEPTS: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
 }
 
@@ -215,7 +216,7 @@ pub fn accept_dspark_proposal(
     } else {
         // Sampled path: per-position Leviathan accept + residual
         // resample against the stepper's proposal densities.
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         TEST_SAMPLED_ACCEPTS.with(|c| c.set((c.get().0, c.get().1 + 1)));
         (|| {
             // Sampled accept consumes host proposal ids and rows at graph-build
@@ -349,7 +350,28 @@ pub fn accept_dspark_proposal(
 /// no mass), and a fully accepted block emits the bonus row's draw from
 /// `p_L`. Every coin and draw key is taken from `rng` before the graph, the
 /// same count each cycle; unused ones are discarded.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn accept_device_sampled(
+    logits: &MxArray,
+    proposal: &mut DsparkProposal,
+    p: &ChatParams,
+    rng: &mut dyn rand::Rng,
+) -> Result<(usize, u32)> {
+    accept_device_sampled_impl(logits, proposal, p, rng)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn accept_device_sampled(
+    logits: &MxArray,
+    proposal: &mut DsparkProposal,
+    p: &ChatParams,
+    rng: &mut dyn rand::Rng,
+) -> Result<(usize, u32)> {
+    accept_device_sampled_impl(logits, proposal, p, rng)
+}
+
+fn accept_device_sampled_impl(
     logits: &MxArray,
     proposal: &mut DsparkProposal,
     p: &ChatParams,
@@ -412,7 +434,7 @@ pub(crate) fn accept_device_sampled(
             &host_ids
         }
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     TEST_SAMPLED_ACCEPTS.with(|c| c.set((c.get().0 + 1, c.get().1)));
     let len = draft_len as i64;
     let rows_2d = logits.squeeze(Some(&[0]))?;
@@ -518,10 +540,20 @@ fn sampled_rows_take_inner(p: &ChatParams) -> bool {
 
 /// A cycle's target rows, queued on the device: one record per verify row
 /// and the cycle's acceptance coins.
-pub(crate) struct SampledRows {
-    records: MxArray,
-    coins: Vec<f64>,
+mod sampled_rows_vis {
+    use super::*;
+
+    pub struct SampledRows {
+        pub(super) records: MxArray,
+        pub(super) coins: Vec<f64>,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use sampled_rows_vis::SampledRows;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use sampled_rows_vis::SampledRows;
 
 /// Extracts `(draft_ids, candidate_ids, candidate_probs)` for a proposal if it
 /// fits the `mlx_dflash2_sampled_rows` contract.
@@ -613,7 +645,29 @@ fn extract_sampled_rows_drafts(
 /// `1 + L` rows of the cycle. One draw uniform per row and one coin per
 /// drafted row come from `rng` before the dispatch, the same count each
 /// cycle. `None`: the kernels do not take the cycle and `rng` is untouched.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn submit_sampled_rows(
+    logits: &MxArray,
+    proposal: &DsparkProposal,
+    p: &ChatParams,
+    rng: &mut dyn rand::Rng,
+) -> Result<Option<SampledRows>> {
+    submit_sampled_rows_impl(logits, proposal, p, rng)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[allow(private_interfaces)]
+pub fn submit_sampled_rows(
+    logits: &MxArray,
+    proposal: &DsparkProposal,
+    p: &ChatParams,
+    rng: &mut dyn rand::Rng,
+) -> Result<Option<SampledRows>> {
+    submit_sampled_rows_impl(logits, proposal, p, rng)
+}
+
+fn submit_sampled_rows_impl(
     logits: &MxArray,
     proposal: &DsparkProposal,
     p: &ChatParams,
@@ -865,7 +919,26 @@ impl SampledRows {
     /// emits its residual draw, a fully accepted block the last row's draw.
     /// `cut` decides its rows with no coin. Reads the records, which forces
     /// them and the verify graph when the caller has not.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn accept(
+        self,
+        proposal: &mut DsparkProposal,
+        cut: Option<&ThinkingCut>,
+    ) -> Result<(usize, u32)> {
+        self.accept_inner(proposal, cut)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn accept(
+        self,
+        proposal: &mut DsparkProposal,
+        cut: Option<&ThinkingCut>,
+    ) -> Result<(usize, u32)> {
+        self.accept_inner(proposal, cut)
+    }
+
+    fn accept_inner(
         self,
         proposal: &mut DsparkProposal,
         cut: Option<&ThinkingCut>,
@@ -992,7 +1065,26 @@ impl GreedyLane {
 
     /// Read `(k, boundary)` on CPU after the caller has evaluated
     /// [`Self::push_eval_arrays`].
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn accept(
+        self,
+        proposal: &mut DsparkProposal,
+        cut: Option<&ThinkingCut>,
+    ) -> Result<(usize, u32)> {
+        self.accept_inner(proposal, cut)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn accept(
+        self,
+        proposal: &mut DsparkProposal,
+        cut: Option<&ThinkingCut>,
+    ) -> Result<(usize, u32)> {
+        self.accept_inner(proposal, cut)
+    }
+
+    fn accept_inner(
         self,
         proposal: &mut DsparkProposal,
         cut: Option<&ThinkingCut>,
@@ -1116,7 +1208,7 @@ pub(crate) fn submit_dense_sampled_lane(
     let forced_at = |row: usize| forced.as_ref().and_then(|f| f.at(row));
 
     if draft_len == 0 {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         TEST_SAMPLED_ACCEPTS.with(|c| c.set((c.get().0 + 1, c.get().1)));
         let accepted = MxArray::from_int32(&[0], &[1])?;
         if let Some(token) = forced_at(0) {
@@ -1232,7 +1324,7 @@ pub(crate) fn submit_dense_sampled_lane(
         }
     };
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     TEST_SAMPLED_ACCEPTS.with(|c| c.set((c.get().0 + 1, c.get().1)));
 
     let any_unforced_draft = (0..draft_len).any(|i| forced_at(i).is_none());
@@ -2951,43 +3043,54 @@ pub(crate) fn run_dspark_turn<B: DsparkBackend, R: rand::Rng>(
 /// target's PAGED KV state: [`PagedBackend`]'s turn lifecycle (prime →
 /// prefill → reconcile → finalize → save) with [`DsparkBackend`]'s
 /// propose/verify stepper in place of the autoregressive decode loop.
-///
-/// Production implementation: gemma4 (`models::gemma4::dspark_decode`).
-pub(crate) trait PagedDsparkBackend: PagedBackend + DsparkBackend {
-    /// [`PagedBackend::paged_prefill`] with the draft's per-turn state built
-    /// alongside it, stashed for [`DsparkBackend::begin_dspark_decode`] to
-    /// take.
+mod paged_dspark_vis {
+    use super::*;
+
+    /// Target-side paged-KV speculative hooks shared by `run_paged_dspark_turn`.
     ///
-    /// Target-side compute must be byte-identical to the plain paged
-    /// prefill — the T=0 oracle compares the speculative and autoregressive
-    /// lanes on the same prompt — so the draft side rides the SAME chunk
-    /// walk rather than a second one.
-    fn paged_prefill_with_draft_state(
-        &mut self,
-        suffix_tokens: &[u32],
-        prefix: &Self::PrefixState,
-        stream: Stream,
-    ) -> Result<MxArray>;
+    /// Production implementation: gemma4 (`models::gemma4::dspark_decode`).
+    pub trait PagedDsparkBackend: PagedBackend + DsparkBackend {
+        /// [`PagedBackend::paged_prefill`] with the draft's per-turn state built
+        /// alongside it, stashed for [`DsparkBackend::begin_dspark_decode`] to
+        /// take.
+        ///
+        /// Target-side compute must be byte-identical to the plain paged
+        /// prefill — the T=0 oracle compares the speculative and autoregressive
+        /// lanes on the same prompt — so the draft side rides the SAME chunk
+        /// walk rather than a second one.
+        fn paged_prefill_with_draft_state(
+            &mut self,
+            suffix_tokens: &[u32],
+            prefix: &Self::PrefixState,
+            stream: Stream,
+        ) -> Result<MxArray>;
 
-    /// The per-cycle drafted-block cap (the drafter's own block width), and
-    /// the quantity the turn's lookahead reservation is sized from.
-    fn dspark_block_size(&self) -> Result<usize>;
+        /// The per-cycle drafted-block cap (the drafter's own block width), and
+        /// the quantity the turn's lookahead reservation is sized from.
+        fn dspark_block_size(&self) -> Result<usize>;
 
-    /// The paged sequence this turn owns. Diagnostic only: it names the
-    /// sequence in the abandoned-epilogue report.
-    fn paged_spec_seq_id(&self) -> u32;
+        /// The paged sequence this turn owns. Diagnostic only: it names the
+        /// sequence in the abandoned-epilogue report.
+        fn paged_spec_seq_id(&self) -> u32;
 
-    /// The turn's prime: [`PagedBackend::prime_prefix_state`] unless the
-    /// family reuses a prefix only together with its draft state.
-    fn prime_dspark_prefix_state(
-        &mut self,
-        tokens: &[u32],
-        reuse_cache: bool,
-        cache_salt: u64,
-    ) -> Result<Self::PrefixState> {
-        self.prime_prefix_state(tokens, reuse_cache, 0, &[], cache_salt)
+        /// The turn's prime: [`PagedBackend::prime_prefix_state`] unless the
+        /// family reuses a prefix only together with its draft state.
+        fn prime_dspark_prefix_state(
+            &mut self,
+            tokens: &[u32],
+            reuse_cache: bool,
+            cache_salt: u64,
+        ) -> Result<Self::PrefixState> {
+            self.prime_prefix_state(tokens, reuse_cache, 0, &[], cache_salt)
+        }
     }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use paged_dspark_vis::PagedDsparkBackend;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use paged_dspark_vis::PagedDsparkBackend;
 
 /// Drive one PAGED DSpark speculative whole turn.
 ///
@@ -3235,7 +3338,18 @@ pub(crate) fn run_paged_dspark_turn<B: PagedDsparkBackend>(
 
 /// Build parallel-infill query token ids: `[anchor, mask, ..., mask]` with
 /// `1 + draft_len` entries for DFlash / DFlash2 drafters.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn parallel_query_ids(anchor: u32, mask: usize, draft_len: usize) -> Vec<i32> {
+    parallel_query_ids_impl(anchor, mask, draft_len)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn parallel_query_ids(anchor: u32, mask: usize, draft_len: usize) -> Vec<i32> {
+    parallel_query_ids_impl(anchor, mask, draft_len)
+}
+
+fn parallel_query_ids_impl(anchor: u32, mask: usize, draft_len: usize) -> Vec<i32> {
     let mut ids = Vec::with_capacity(draft_len.saturating_add(1));
     ids.push(anchor as i32);
     ids.resize(draft_len.saturating_add(1), mask as i32);
@@ -3245,7 +3359,20 @@ pub(crate) fn parallel_query_ids(anchor: u32, mask: usize, draft_len: usize) -> 
 /// Non-causal sliding-window attention mask `[1, 1, query_len, key_len]` for
 /// parallel-infill drafters whose keys span `key_base..key_base+key_len`.
 /// Returns `Ok(None)` when every key already falls inside `window`.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn non_causal_sliding_mask(
+    query_base: i32,
+    query_len: i64,
+    key_base: i32,
+    key_len: i64,
+    window: i64,
+) -> Result<Option<MxArray>> {
+    sliding_window_mask(query_base, query_len, key_base, key_len, window, false)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn non_causal_sliding_mask(
     query_base: i32,
     query_len: i64,
     key_base: i32,
@@ -3264,7 +3391,32 @@ pub(crate) fn non_causal_sliding_mask(
 ///   Whenever `query_len > 1`, an explicit lower-triangular causal sliding mask
 ///   is ALWAYS built, even when `key_len <= window` or the window is empty
 ///   (`BlockKeys::Alone`, `key_len = 8`).
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn sliding_window_mask(
+    query_base: i32,
+    query_len: i64,
+    key_base: i32,
+    key_len: i64,
+    window: i64,
+    causal: bool,
+) -> Result<Option<MxArray>> {
+    sliding_window_mask_impl(query_base, query_len, key_base, key_len, window, causal)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn sliding_window_mask(
+    query_base: i32,
+    query_len: i64,
+    key_base: i32,
+    key_len: i64,
+    window: i64,
+    causal: bool,
+) -> Result<Option<MxArray>> {
+    sliding_window_mask_impl(query_base, query_len, key_base, key_len, window, causal)
+}
+
+fn sliding_window_mask_impl(
     query_base: i32,
     query_len: i64,
     key_base: i32,

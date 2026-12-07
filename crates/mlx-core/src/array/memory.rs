@@ -92,7 +92,18 @@ impl Drop for FreeReleasedSources {
 }
 
 /// Call after a build eval point that may have freed source arrays.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn free_released_sources() {
+    free_released_sources_impl();
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn free_released_sources() {
+    free_released_sources_impl();
+}
+
+fn free_released_sources_impl() {
     if FREE_RELEASED_SOURCES.with(std::cell::Cell::get) {
         clear_cache();
     }
@@ -506,7 +517,18 @@ pub fn get_active_memory() -> f64 {
 }
 
 /// [`get_active_memory`] in bytes.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn active_memory_bytes() -> u64 {
+    active_memory_bytes_impl()
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn active_memory_bytes() -> u64 {
+    active_memory_bytes_impl()
+}
+
+fn active_memory_bytes_impl() -> u64 {
     let mut v: u64 = 0;
     let rc = unsafe { sys::mlx_get_active_memory(&mut v) };
     if rc != 0 { 0 } else { v }

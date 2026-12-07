@@ -475,7 +475,11 @@ fn expect_sync_result(out: Result<Option<ChatResult>>) -> Result<ChatResult> {
 /// The distinguished non-streaming cancellation reply (H2). Load-bearing
 /// exact string: the TS `ChatSession` / server endpoints treat this
 /// rejection as "turn cancelled, nothing committed to the client".
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) const CHAT_SESSION_CANCELLED: &str = "chat session cancelled";
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const CHAT_SESSION_CANCELLED: &str = "chat session cancelled";
 
 /// A serial turn's cancel or stop after its lane was vacated (Splash
 /// `Engine::release` → `vacateLane`): its KV is the cache's, its live

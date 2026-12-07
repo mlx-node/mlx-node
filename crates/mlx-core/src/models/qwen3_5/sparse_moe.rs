@@ -296,7 +296,7 @@ impl SparseMoeBlock {
         self.shared_expert_gate.set_weight(w, "shared_expert_gate")
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn switch_mlp_mut(&mut self) -> &mut SwitchGLU {
         &mut self.switch_mlp
     }

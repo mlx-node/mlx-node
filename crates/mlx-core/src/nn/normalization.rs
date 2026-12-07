@@ -189,7 +189,15 @@ impl RMSNorm {
     }
 
     /// Whether this layer evaluates RMSNorm in Float32 (`PreciseF32` policy).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn is_precise_f32(&self) -> bool {
+        matches!(self.output_policy, RmsNormOutputPolicy::PreciseF32)
+    }
+
+    /// Whether this layer evaluates RMSNorm in Float32 (`PreciseF32` policy).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn is_precise_f32(&self) -> bool {
         matches!(self.output_policy, RmsNormOutputPolicy::PreciseF32)
     }
 

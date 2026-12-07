@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) fn fresh_dense_layer_caches(config: &Qwen3_5Config) -> Vec<Qwen3_5LayerCache> {
+pub fn fresh_dense_layer_caches(config: &Qwen3_5Config) -> Vec<Qwen3_5LayerCache> {
     Qwen3_5LayerCache::fresh_layer_caches(config)
 }
 
@@ -10,7 +10,7 @@ pub(super) fn fresh_dense_layer_caches(config: &Qwen3_5Config) -> Vec<Qwen3_5Lay
 /// Shared by dense and MoE so every native executor uses the same prompt
 /// rejection marker. Splash's budget: a prompt must leave room for one new
 /// token, and `prompt + max_new` never passes the window.
-pub(crate) fn constrain_paged_context_params(
+pub fn constrain_paged_context_params(
     family: &str,
     prompt_tokens: usize,
     capacity: u32,
@@ -29,16 +29,16 @@ pub(crate) fn constrain_paged_context_params(
     Ok(())
 }
 
-pub(super) struct DenseGdnPrefixCheckpoint {
-    pub(super) owner_id: String,
-    pub(super) prefix_len: u32,
-    pub(super) block_size: u32,
-    pub(super) final_block_hash: u64,
-    pub(super) block_hashes: Vec<u64>,
-    pub(super) tokens: Vec<u32>,
-    pub(super) caches: Vec<Qwen3_5LayerCache>,
+pub struct DenseGdnPrefixCheckpoint {
+    pub owner_id: String,
+    pub prefix_len: u32,
+    pub block_size: u32,
+    pub final_block_hash: u64,
+    pub block_hashes: Vec<u64>,
+    pub tokens: Vec<u32>,
+    pub caches: Vec<Qwen3_5LayerCache>,
     /// Stamp of the shared cache clock at publish, lookup hit or use end.
-    pub(super) last_used: u64,
+    pub last_used: u64,
 }
 
 impl GdnCheckpointLineage for DenseGdnPrefixCheckpoint {
@@ -67,13 +67,13 @@ impl GdnCheckpointLineage for DenseGdnPrefixCheckpoint {
     }
 }
 
-pub(super) struct DenseGdnHistoryCheckpoint {
-    pub(super) owner_id: String,
-    pub(super) image_key: Option<u64>,
-    pub(super) tokens: Vec<u32>,
-    pub(super) caches: Vec<Qwen3_5LayerCache>,
+pub struct DenseGdnHistoryCheckpoint {
+    pub owner_id: String,
+    pub image_key: Option<u64>,
+    pub tokens: Vec<u32>,
+    pub caches: Vec<Qwen3_5LayerCache>,
     /// Stamp of the shared cache clock at the turn-end write or use end.
-    pub(super) last_used: u64,
+    pub last_used: u64,
 }
 
 /// Complete barrier seq 0 live session state stashed while scheduled text
@@ -81,52 +81,52 @@ pub(super) struct DenseGdnHistoryCheckpoint {
 /// `gdn_last_history_checkpoint`, and active owner metadata. Restored before
 /// barrier admission so unrelated scheduled turns never overwrite or wipe
 /// barrier seq 0's live session.
-pub(super) struct ParkedBarrierSession {
-    pub(super) caches: Option<Vec<Qwen3_5LayerCache>>,
-    pub(super) cached_token_history: Vec<u32>,
-    pub(super) cached_image_key: Option<u64>,
-    pub(super) cached_paged_image_token_positions: Vec<(u32, u64)>,
-    pub(super) cached_rope_deltas: Option<i32>,
-    pub(super) dflash2_context: Option<crate::models::qwen3_5::dflash2::DFlash2ContextCache>,
-    pub(super) gdn_last_history_checkpoint: Option<DenseGdnHistoryCheckpoint>,
-    pub(super) active_cache_owner_id: String,
-    pub(super) gdn_root_cache_owner_id: Option<String>,
-    pub(super) gdn_root_cache_owner_is_explicit: bool,
-    pub(super) paged_gdn_state_dirty: bool,
+pub struct ParkedBarrierSession {
+    pub caches: Option<Vec<Qwen3_5LayerCache>>,
+    pub cached_token_history: Vec<u32>,
+    pub cached_image_key: Option<u64>,
+    pub cached_paged_image_token_positions: Vec<(u32, u64)>,
+    pub cached_rope_deltas: Option<i32>,
+    pub dflash2_context: Option<crate::models::qwen3_5::dflash2::DFlash2ContextCache>,
+    pub gdn_last_history_checkpoint: Option<DenseGdnHistoryCheckpoint>,
+    pub active_cache_owner_id: String,
+    pub gdn_root_cache_owner_id: Option<String>,
+    pub gdn_root_cache_owner_is_explicit: bool,
+    pub paged_gdn_state_dirty: bool,
 }
 
-pub(crate) struct DenseGdnPrefixPreparation {
-    pub(crate) state: &'static str,
+pub struct DenseGdnPrefixPreparation {
+    pub state: &'static str,
     /// The KV prefix the turn resumes from: the prepare's, or 0 once a
     /// disk state's KV without its GDN state restarted the turn cold.
-    pub(crate) cached_prefix_len: u32,
-    pub(crate) already_primed: bool,
-    pub(crate) restored_prefix_tokens: u32,
-    pub(crate) replayed_prefix_tokens: u32,
+    pub cached_prefix_len: u32,
+    pub already_primed: bool,
+    pub restored_prefix_tokens: u32,
+    pub replayed_prefix_tokens: u32,
 }
 
 #[derive(Default)]
-pub(super) struct DenseGdnCheckpointStoreTrace {
-    pub(super) stored: bool,
-    pub(super) eval_ms: f64,
-    pub(super) clone_ms: f64,
-    pub(super) token_clone_ms: f64,
-    pub(super) update_ms: f64,
-    pub(super) total_ms: f64,
+pub struct DenseGdnCheckpointStoreTrace {
+    pub stored: bool,
+    pub eval_ms: f64,
+    pub clone_ms: f64,
+    pub token_clone_ms: f64,
+    pub update_ms: f64,
+    pub total_ms: f64,
 }
 
 impl DenseGdnCheckpointStoreTrace {
-    pub(super) fn finish(mut self, start: Option<std::time::Instant>) -> Self {
+    pub fn finish(mut self, start: Option<std::time::Instant>) -> Self {
         self.total_ms = start.map(elapsed_ms).unwrap_or(0.0);
         self
     }
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct TokenPrefixMismatchTrace {
-    pub(crate) index: i64,
-    pub(crate) prompt_token: i64,
-    pub(crate) cached_token: i64,
+pub struct TokenPrefixMismatchTrace {
+    pub index: i64,
+    pub prompt_token: i64,
+    pub cached_token: i64,
 }
 
 impl Default for TokenPrefixMismatchTrace {
@@ -139,10 +139,7 @@ impl Default for TokenPrefixMismatchTrace {
     }
 }
 
-pub(crate) fn token_prefix_mismatch_trace(
-    prompt: &[u32],
-    cached: &[u32],
-) -> TokenPrefixMismatchTrace {
+pub fn token_prefix_mismatch_trace(prompt: &[u32], cached: &[u32]) -> TokenPrefixMismatchTrace {
     let common_len = prompt.len().min(cached.len());
     for i in 0..common_len {
         if prompt[i] != cached[i] {
@@ -161,7 +158,7 @@ pub(crate) fn token_prefix_mismatch_trace(
     }
 }
 
-pub(super) fn dense_paged_linear_caches_ready(
+pub fn dense_paged_linear_caches_ready(
     config: &Qwen3_5Config,
     caches: Option<&[Qwen3_5LayerCache]>,
 ) -> bool {
@@ -191,10 +188,7 @@ pub(super) fn dense_paged_linear_caches_ready(
 /// loop never forwards the last sampled token, and the saved history drops it
 /// too), so agreement is STRICT equality — any ±1 tolerance here would either
 /// mask a real one-token skew or arm the refuse-to-persist latch forever.
-pub(super) fn dense_paged_frontier_skew(
-    adapter_recorded_len: usize,
-    history_len: usize,
-) -> Option<i64> {
+pub fn dense_paged_frontier_skew(adapter_recorded_len: usize, history_len: usize) -> Option<i64> {
     let skew = adapter_recorded_len as i64 - history_len as i64;
     (skew != 0).then_some(skew)
 }
@@ -204,7 +198,7 @@ pub(super) fn dense_paged_frontier_skew(
 /// else round-trips through f32 and compares `to_bits`, so `-0.0 != 0.0` and
 /// differing NaN payloads count as differences — exactly what a
 /// state-equals-its-key audit needs.
-pub(crate) fn arrays_bits_equal_for_test(a: &MxArray, b: &MxArray) -> Result<bool> {
+pub fn arrays_bits_equal_for_test(a: &MxArray, b: &MxArray) -> Result<bool> {
     a.eval();
     b.eval();
     let (da, db) = (a.dtype()?, b.dtype()?);
@@ -229,7 +223,7 @@ pub(crate) fn arrays_bits_equal_for_test(a: &MxArray, b: &MxArray) -> Result<boo
     }
 }
 
-pub(super) fn clone_dense_linear_layer_caches(
+pub fn clone_dense_linear_layer_caches(
     config: &Qwen3_5Config,
     caches: &[Qwen3_5LayerCache],
 ) -> Option<Vec<Qwen3_5LayerCache>> {
@@ -256,7 +250,7 @@ pub(super) fn clone_dense_linear_layer_caches(
 /// Image execution needs all three pieces. Missing combinations remain
 /// backend-validated so the family core preserves its established diagnostic
 /// instead of the engine replacing it with a generic unsupported-media error.
-pub(crate) const fn qwen35_dense_vision_active(
+pub const fn qwen35_dense_vision_active(
     has_vision_encoder: bool,
     has_image_processor: bool,
     has_paged_adapter: bool,
@@ -264,7 +258,7 @@ pub(crate) const fn qwen35_dense_vision_active(
     has_vision_encoder && has_image_processor && has_paged_adapter
 }
 
-pub(super) const fn qwen35_dense_media_plan(
+pub const fn qwen35_dense_media_plan(
     has_vision_encoder: bool,
     has_image_processor: bool,
     has_paged_adapter: bool,
@@ -291,7 +285,7 @@ pub(super) const fn qwen35_dense_media_plan(
 /// while they keep extending the same live image-derived KV prefix. Treat
 /// either signal as image context so request planning stays truthful across
 /// every successive text continuation.
-pub(super) const fn qwen35_dense_session_media(
+pub const fn qwen35_dense_session_media(
     has_cached_image_key: bool,
     has_cached_rope_delta: bool,
 ) -> MediaCapabilities {
@@ -302,7 +296,7 @@ pub(super) const fn qwen35_dense_session_media(
     }
 }
 
-pub(super) fn qwen35_dense_session_media_matches_payloads(
+pub fn qwen35_dense_session_media_matches_payloads(
     cached_image_key: Option<u64>,
     images: &[Vec<u8>],
     audio: &[Vec<u8>],
@@ -314,10 +308,7 @@ pub(super) fn qwen35_dense_session_media_matches_payloads(
 
 /// Make the resolved decoder authoritative for legacy Qwen3.5 whole-turn
 /// cores, which still derive their local `ChatParams` from a `ChatConfig`.
-pub(super) fn apply_qwen35_dense_planned_decoder(
-    config: &mut ChatConfig,
-    decoder: DecoderPlan,
-) -> bool {
+pub fn apply_qwen35_dense_planned_decoder(config: &mut ChatConfig, decoder: DecoderPlan) -> bool {
     let planned_mtp = matches!(
         decoder,
         DecoderPlan::Speculative(SpeculativeKind::NativeMtp)

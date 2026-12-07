@@ -52,14 +52,14 @@ const WAVE_LANES: usize = 4;
 /// tier on this device, every GDN in-projection takes the lane tier, and
 /// every GDN layer meets the complete kernel's contract. Logs one line
 /// either way.
-pub(crate) fn wave_ready_at_load(inner: &Qwen35Inner) -> bool {
+pub fn wave_ready_at_load(inner: &Qwen35Inner) -> bool {
     let (ready, line) = wave_load_line(inner);
     tracing::info!("{line}");
     ready
 }
 
 /// [`wave_ready_at_load`]'s answer and the load line it logs.
-pub(crate) fn wave_load_line(inner: &Qwen35Inner) -> (bool, String) {
+pub fn wave_load_line(inner: &Qwen35Inner) -> (bool, String) {
     let reason = match wave_unready(&inner.layers, i64::from(inner.config.hidden_size)) {
         Ok(None) => {
             return (
@@ -80,7 +80,7 @@ pub(crate) fn wave_load_line(inner: &Qwen35Inner) -> (bool, String) {
 
 /// Why `layers` on `hidden`-wide lanes cannot verify in waves on this
 /// device, naming the first layer that fails; `None` when they can.
-pub(crate) fn wave_unready(layers: &[DecoderLayer], hidden: i64) -> Result<Option<String>> {
+pub fn wave_unready(layers: &[DecoderLayer], hidden: i64) -> Result<Option<String>> {
     // A lane alone then splits K by its mixed projections' joint width; the
     // wave splits each projection by its own, so the lane's FP32 sums differ.
     // SAFETY: a nullary FFI query.
@@ -286,7 +286,7 @@ fn wave_forward(
 /// `recurrent_state_bytes`: the second cell, the draft ring and context
 /// window (`draft_lane_bytes`) and the pending GDN tape between its cycles
 /// (Splash `CompositeStateLayout::laneBytes` and `DecodeTensor::GdnTape`).
-pub(crate) fn lane_state_bytes(
+pub fn lane_state_bytes(
     config: &super::config::Qwen3_5Config,
     recurrent_state_bytes: u64,
     draft_lane_bytes: u64,
@@ -298,7 +298,7 @@ pub(crate) fn lane_state_bytes(
 /// [`lane_state_bytes`] of `inner`'s load: the draft state a scheduled
 /// speculative turn on a draft load books, whole, from its admission.
 /// `None` without a draft.
-pub(crate) fn sequence_lane_bytes(inner: &Qwen35Inner) -> Option<u64> {
+pub fn sequence_lane_bytes(inner: &Qwen35Inner) -> Option<u64> {
     let draft = inner.dflash2.as_ref()?;
     Some(lane_state_bytes(
         &inner.config,
@@ -311,7 +311,7 @@ pub(crate) fn sequence_lane_bytes(inner: &Qwen35Inner) -> Option<u64> {
 /// for a decode command: committed + 8), inside the window and its 7
 /// scratch rows; `Ok(false)` when they do not fit. The engine's query
 /// count would leave the verify's page table short.
-pub(crate) fn reserve_lane(inner: &mut Qwen35Inner, seq: u32) -> Result<bool> {
+pub fn reserve_lane(inner: &mut Qwen35Inner, seq: u32) -> Result<bool> {
     timeline::claim_lane(seq);
     let window = inner.pool_context_limit();
     let adapter = inner
@@ -334,7 +334,7 @@ pub(crate) fn reserve_lane(inner: &mut Qwen35Inner, seq: u32) -> Result<bool> {
 
 /// The cycle's whole draft from the lane's ring with the turn's `rng`; the
 /// block stays on the lane, the driver gets `cap` proposals.
-pub(crate) fn propose(
+pub fn propose(
     inner: &mut Qwen35Inner,
     seq: u32,
     anchor: u32,
@@ -371,7 +371,7 @@ pub(crate) fn propose(
 /// Batched multi-lane draft proposal across up to `WAVE_LANES` (4) eligible
 /// DFlash2 lanes in ONE shared draft forward (`DFlash2Model::propose_with_batched`),
 /// cutting 4-lane draft `lm_head` weight streaming by 4×.
-pub(crate) fn propose_batch(
+pub fn propose_batch(
     inner: &mut Qwen35Inner,
     requests: &mut [ScheduledProposalRequest<'_>],
 ) -> Vec<Result<DsparkProposal>> {
@@ -652,7 +652,7 @@ pub(crate) fn propose_batch(
 /// before retrying solo `propose_scheduled` after a failed batched draft
 /// evaluation, ensuring solo propose never re-evaluates arrays from a failed
 /// Metal command buffer.
-pub(crate) fn restore_draft_handles(inner: &mut Qwen35Inner, seq: u32) {
+pub fn restore_draft_handles(inner: &mut Qwen35Inner, seq: u32) {
     if let Some(lane) = inner.dflash2_states.seq_lanes.get_mut(&seq) {
         lane.ring.restore_pre_propose_handles();
         lane.drafted = None;
@@ -665,7 +665,7 @@ pub(crate) fn restore_draft_handles(inner: &mut Qwen35Inner, seq: u32) {
 /// with the rest of the lane's draft; an autoregressive peer's row is its
 /// one token. Returns each row's `tokens.len()` logits rows, packed on
 /// axis 0.
-pub(crate) fn verify(inner: &mut Qwen35Inner, rows: &[ScheduledVerifyRow]) -> Result<MxArray> {
+pub fn verify(inner: &mut Qwen35Inner, rows: &[ScheduledVerifyRow]) -> Result<MxArray> {
     let window = inner.pool_context_limit();
     let mut full_rows = Vec::with_capacity(rows.len());
     for row in rows {
@@ -753,7 +753,7 @@ pub(crate) fn verify(inner: &mut Qwen35Inner, rows: &[ScheduledVerifyRow]) -> Re
 /// IDs live on GPU stay device-resident through `[N, 8]` `embed` and the target
 /// forward, recording `u32::MAX` placeholders into the paged cache that
 /// [`patch_verify_tokens`] overwrites after the single verify+accept sync.
-pub(crate) fn verify_device(
+pub fn verify_device(
     inner: &mut Qwen35Inner,
     rows: &[ScheduledVerifyRow],
     device_draft_ids: &[Option<&MxArray>],
@@ -988,11 +988,7 @@ pub(crate) fn verify_device(
 /// host token IDs (`[anchor, draft_0, ...]`) after the single verify+accept
 /// sync and before [`commit`]. Short rows (`len < 8`) are completed from the
 /// lane's saved full draft block so all 8 open-ticket placeholder slots match.
-pub(crate) fn patch_verify_tokens(
-    inner: &mut Qwen35Inner,
-    seq_id: u32,
-    tokens: &[u32],
-) -> Result<()> {
+pub fn patch_verify_tokens(inner: &mut Qwen35Inner, seq_id: u32, tokens: &[u32]) -> Result<()> {
     if tokens.len() == DFLASH2_VERIFY_ROWS {
         if let Some(lane) = inner.dflash2_states.seq_lanes.get_mut(&seq_id) {
             lane.drafted = None;
@@ -1065,7 +1061,7 @@ fn crossed_decode_boundary(inner: &Qwen35Inner, seq: u32, keep: usize) -> Option
 /// separate from the mandatory GDN + draft-ring commit barrier. If the batched
 /// flush fails, isolate the fault per lane so healthy peers keep their windows
 /// and decode waves never fail because of optional checkpoint window state.
-pub(crate) fn flush_optional_decode_windows(inner: &mut Qwen35Inner, seqs: &[u32]) {
+pub fn flush_optional_decode_windows(inner: &mut Qwen35Inner, seqs: &[u32]) {
     if seqs.is_empty() {
         return;
     }
@@ -1128,10 +1124,7 @@ pub(crate) fn flush_optional_decode_windows(inner: &mut Qwen35Inner, seqs: &[u32
 /// append of the kept taps), then flushes all kept lanes' newly mutated cache
 /// and ring arrays in ONE checked batched graph barrier (safe on CUDA and
 /// propagates Metal errors).
-pub(crate) fn commit(
-    inner: &mut Qwen35Inner,
-    rows: &[ScheduledVerifyCommit],
-) -> Result<Vec<Result<()>>> {
+pub fn commit(inner: &mut Qwen35Inner, rows: &[ScheduledVerifyCommit]) -> Result<Vec<Result<()>>> {
     // In a multi-lane wave, pre-lease any already-stored boundary checkpoint
     // that a lane is about to deduplicate BEFORE any earlier lane in the wave
     // runs governor reservation/retry retirement.
@@ -1187,7 +1180,7 @@ pub(crate) fn commit(
 /// goes idle. Whatever reads those cells next (the turn end's history
 /// checkpoint and parked owner state, or a scheduled AR continuation) reads
 /// the frontier.
-pub(crate) fn end_lane(inner: &mut Qwen35Inner, seq: u32) {
+pub fn end_lane(inner: &mut Qwen35Inner, seq: u32) {
     timeline::end_lane(seq);
     super::dflash2_turn::release_pending_dedup_checkpoint(inner, seq);
     if !inner.dflash2_states.seq_lanes.contains_key(&seq) {
@@ -1212,7 +1205,7 @@ pub(crate) fn end_lane(inner: &mut Qwen35Inner, seq: u32) {
 }
 
 /// Retracts the lanes' open verify wave: every row keeps 0.
-pub(crate) fn retract_open_wave(inner: &mut Qwen35Inner) -> Result<()> {
+pub fn retract_open_wave(inner: &mut Qwen35Inner) -> Result<()> {
     match inner.dflash2_states.lane_batch.take() {
         Some(batch) => LaneVerify(inner).retract_verify_batch(batch),
         None => Ok(()),
@@ -1500,11 +1493,11 @@ fn record_decode_window_and_checkpoint(
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// Test-only one-shot fault injection for the optional window tap slice in
     /// `append_single_lane_taps` after the ring append has already committed.
-    pub(crate) static FAIL_OPTIONAL_TAP_SLICE: std::cell::Cell<bool> =
+    pub static FAIL_OPTIONAL_TAP_SLICE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
 
@@ -1534,13 +1527,13 @@ fn append_single_lane_taps(
         lane.next_position = lane.next_position.saturating_add(keep as i32);
         let kept_fused = if return_fused {
             let slice_res = {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 if FAIL_OPTIONAL_TAP_SLICE.with(|f| f.replace(false)) {
                     Err(Error::from_reason("injected optional tap slice failure"))
                 } else {
                     fused.slice_axis(1, 0, keep as i64)
                 }
-                #[cfg(not(test))]
+                #[cfg(not(any(test, feature = "test-hooks")))]
                 {
                     fused.slice_axis(1, 0, keep as i64)
                 }

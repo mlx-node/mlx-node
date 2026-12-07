@@ -7,13 +7,13 @@ use super::*;
 /// ([`ChatBackend::begin_decode`]).
 ///
 /// Drives the pure-Rust eager `forward_inner` over the flat caches.
-pub(crate) struct Qwen35Decode<'a> {
-    pub(super) inner: &'a mut Qwen35Inner,
-    pub(super) embedding: Embedding,
+pub struct Qwen35Decode<'a> {
+    pub inner: &'a mut Qwen35Inner,
+    pub embedding: Embedding,
     /// Decode-path profiler relabel (`chat_rust` and its
     /// `chat_stream[_delta]_*` streaming variants), resolved in
     /// `begin_decode` from the turn's streaming-ness.
-    pub(super) relabel: &'static str,
+    pub relabel: &'static str,
 }
 
 impl DecodeStep for Qwen35Decode<'_> {
@@ -57,7 +57,7 @@ impl DecodeStep for Qwen35Decode<'_> {
 /// borrows it back through [`SpecOwner::resolve`], which refuses once the
 /// adapter's active request is no longer this turn's. That refusal is what
 /// makes the borrow-back sound, so nothing has to be moved out and restored.
-pub(crate) struct DenseMtpStepper<'a> {
+pub struct DenseMtpStepper<'a> {
     /// The model — owns layers / caches / mtp / final_norm / lm_head.
     inner: &'a mut Qwen35Inner,
     /// Drafter K/V caches. Committed-history mode holds the persistent
@@ -91,7 +91,7 @@ pub(crate) struct DenseMtpStepper<'a> {
     /// conformance surface. `None` between cycles, and when
     /// the adapter names no active sequence (the verify core then fails on
     /// its own `record_tokens` and the turn never reaches a rollback).
-    pub(super) open_cycle: Option<crate::engine::spec_paged::VerifyTicket>,
+    pub open_cycle: Option<crate::engine::spec_paged::VerifyTicket>,
     /// Absolute tokens the GDN recurrent state has consumed, reported by
     /// [`MtpStepper::frontier`] against the ATTENTION side's ground truth
     /// (adapter recorded rows). Seeded from the
@@ -114,7 +114,7 @@ pub(crate) struct DenseMtpStepper<'a> {
     config: Qwen3_5Config,
     /// The sequence this turn's paged main-forwards belong to, claimed at
     /// `begin_mtp_decode`.
-    pub(super) owner: SpecOwner,
+    pub owner: SpecOwner,
     /// Per-layer attention/linear classification consumed by the paged
     /// forwards.
     layer_kinds: Vec<crate::models::qwen3_5::decoder_layer::Qwen3_5LayerKind>,
@@ -258,7 +258,7 @@ impl DenseMtpStepper<'_> {
     /// error semantics stand.
     /// Strict MoE cycle opener: fails the verify instead of falling back to
     /// an unticketed rollback outside the facade.
-    pub(super) fn open_verify_cycle_strict(&mut self, owner: SpecOwner, rows: usize) -> Result<()> {
+    pub fn open_verify_cycle_strict(&mut self, owner: SpecOwner, rows: usize) -> Result<()> {
         self.close_abandoned_cycle();
         let seq_id = owner.seq_id();
         let ticket =
@@ -295,15 +295,17 @@ impl DenseMtpStepper<'_> {
     /// The turn's paged adapter, borrowed back through the owner. Tests
     /// assert on adapter state across a whole turn; production reaches it
     /// through `paged_cache_for` or an inline `owner.resolve`.
-    #[cfg(test)]
-    pub(super) fn owned_adapter(&self) -> &PagedKVCacheAdapter {
+    #[cfg(feature = "test-hooks")]
+    #[allow(clippy::expect_used)]
+    pub fn owned_adapter(&self) -> &PagedKVCacheAdapter {
         self.owner
             .resolve_ref(&self.inner.paged_adapter, DENSE_PAGED_MTP)
             .expect("the paged adapter must still answer to the turn's owner")
     }
 
-    #[cfg(test)]
-    pub(super) fn owned_adapter_mut(&mut self) -> &mut PagedKVCacheAdapter {
+    #[cfg(feature = "test-hooks")]
+    #[allow(clippy::expect_used)]
+    pub fn owned_adapter_mut(&mut self) -> &mut PagedKVCacheAdapter {
         self.owner
             .resolve(&mut self.inner.paged_adapter, DENSE_PAGED_MTP)
             .expect("the paged adapter must still answer to the turn's owner")
@@ -1102,7 +1104,7 @@ impl MtpBackend for Qwen35Inner {
 }
 
 impl Qwen35Inner {
-    pub(super) fn mtp_gate_allows(&mut self, requested_depth: u32) -> bool {
+    pub fn mtp_gate_allows(&mut self, requested_depth: u32) -> bool {
         mtp_decode::mtp_gate_allows(
             &mut self.mtp_draft_accepted,
             &mut self.mtp_draft_attempted,

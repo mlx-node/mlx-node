@@ -34,7 +34,15 @@ pub fn compiled_forward_backend_available() -> bool {
 /// both Metal and CUDA, while [`compiled_forward_backend_available`] remains
 /// Metal-only for genuinely Metal-specific kernels and async-overlap paths.
 #[inline]
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn paged_kv_backend_available() -> bool {
+    crate::accelerator::host_has_metal() || crate::accelerator::cuda_ops_available()
+}
+
+#[inline]
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn paged_kv_backend_available() -> bool {
     crate::accelerator::host_has_metal() || crate::accelerator::cuda_ops_available()
 }
 
@@ -94,10 +102,21 @@ mod qwen35_vision_weight_prefix_tests {
 ///
 /// When `load_vision` is true, also loads `vision.safetensors` if present (for VLM models),
 /// regardless of whether the main checkpoint is a single file or sharded.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn load_all_safetensors(
     dir: &Path,
     load_vision: bool,
 ) -> Result<HashMap<String, MxArray>> {
+    load_all_safetensors_impl(dir, load_vision)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn load_all_safetensors(dir: &Path, load_vision: bool) -> Result<HashMap<String, MxArray>> {
+    load_all_safetensors_impl(dir, load_vision)
+}
+
+fn load_all_safetensors_impl(dir: &Path, load_vision: bool) -> Result<HashMap<String, MxArray>> {
     let files = checkpoint_safetensors_files(dir)?;
     if files.is_empty() {
         return Err(Error::from_reason(format!(
@@ -218,7 +237,17 @@ fn append_vision_safetensors(
 /// A checkpoint whose config declares no zero point is untouched — the map comes
 /// back with zero insertions and behaves exactly as it did before the field
 /// existed. Returns how many companions were rebuilt.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn expand_symmetric_affine_biases(
+    dir: &Path,
+    params: &mut HashMap<String, MxArray>,
+) -> Result<usize> {
+    expand_symmetric_affine_biases_with_host_policy(dir, params, false)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn expand_symmetric_affine_biases(
     dir: &Path,
     params: &mut HashMap<String, MxArray>,
 ) -> Result<usize> {

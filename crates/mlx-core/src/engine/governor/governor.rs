@@ -34,8 +34,8 @@ const MIB: u64 = 1 << 20;
 /// Splash `MemoryStatusReporter`'s decision log length.
 const DECISIONS_KEPT: usize = 64;
 /// Splash `supervision::kStartRetryWindow` and `kStartupMemoryRecoveryPoll`.
-pub(crate) const START_RETRY_SECONDS: f64 = 30.0;
-pub(crate) const START_POLL_SECONDS: f64 = 1.0;
+pub const START_RETRY_SECONDS: f64 = 30.0;
+pub const START_POLL_SECONDS: f64 = 1.0;
 
 /// The counters `charged` is made of: MLX active and free-pool bytes, and
 /// the paged pools registered with the cache-limit coordinator, which sit
@@ -76,12 +76,13 @@ pub trait GovernorIo: Send + Sync {
     }
 }
 
-pub(crate) struct SystemIo {
+pub struct SystemIo {
     start: Instant,
 }
 
 impl SystemIo {
-    pub(crate) fn new() -> Self {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
         Self {
             start: Instant::now(),
         }
@@ -148,7 +149,7 @@ pub enum Failure {
 
 impl Failure {
     /// Splash `allocationFailureName`.
-    pub(crate) fn name(failure: Option<Failure>) -> &'static str {
+    pub fn name(failure: Option<Failure>) -> &'static str {
         match failure {
             None => "none",
             Some(Failure::EngineBudget) => "engine memory budget exceeded",
@@ -177,13 +178,13 @@ thread_local! {
 
 /// While one lives, a wait for memory on this thread ends when `flag` is
 /// set: the whole turn's cancel.
-pub(crate) struct CancelScope {
+pub struct CancelScope {
     previous: Option<Arc<AtomicBool>>,
     _thread: PhantomData<*const ()>,
 }
 
 impl CancelScope {
-    pub(crate) fn enter(flag: Arc<AtomicBool>) -> Self {
+    pub fn enter(flag: Arc<AtomicBool>) -> Self {
         Self {
             previous: CANCEL.with(|cancel| cancel.replace(Some(flag))),
             _thread: PhantomData,
@@ -202,13 +203,13 @@ impl Drop for CancelScope {
 /// `Floor`, one attempt, nothing freed, and a refused one fails its request
 /// (Splash's start claim around its runway, arenas and warm-up). It
 /// restores the value it replaced.
-pub(crate) struct StartScope {
+pub struct StartScope {
     previous: bool,
     _thread: PhantomData<*const ()>,
 }
 
 impl StartScope {
-    pub(crate) fn enter() -> Self {
+    pub fn enter() -> Self {
         Self {
             previous: START.replace(true),
             _thread: PhantomData,
@@ -223,12 +224,12 @@ impl Drop for StartScope {
 }
 
 /// Whether this thread's allocations are the start's.
-pub(crate) fn starting() -> bool {
+pub fn starting() -> bool {
     START.get()
 }
 
 /// A turn the start runs failed for `failure`: left for the start's retry.
-pub(crate) fn start_refused(failure: Option<Failure>) {
+pub fn start_refused(failure: Option<Failure>) {
     if starting()
         && let Some(failure) = failure
     {
@@ -237,12 +238,12 @@ pub(crate) fn start_refused(failure: Option<Failure>) {
 }
 
 /// What failed a turn of the start since the last take.
-pub(crate) fn take_start_refusal() -> Option<(Failure, u8)> {
+pub fn take_start_refusal() -> Option<(Failure, u8)> {
     START_REFUSAL.take()
 }
 
 /// The turn this thread runs was cancelled.
-pub(crate) fn cancelled() -> bool {
+pub fn cancelled() -> bool {
     CANCEL.with(|cancel| {
         cancel
             .borrow()
@@ -267,7 +268,7 @@ impl Scope {
     /// allocation under it neither waits nor judges; it leaves its refusal
     /// for the scheduler ([`take_lane_denial`]), which judges it beside the
     /// resident lanes and defers the request.
-    pub(crate) fn enter_lane(claim: ClaimRef<'_>) -> Self {
+    pub fn enter_lane(claim: ClaimRef<'_>) -> Self {
         LANE_DENIAL.with(|denial| denial.set(None));
         Self::enter_with(claim, true)
     }
@@ -282,17 +283,17 @@ impl Scope {
 }
 
 /// This thread's scope is a scheduled lane's admission or resume.
-pub(crate) fn scheduler_judges() -> bool {
+pub fn scheduler_judges() -> bool {
     SCOPE.with(Cell::get).is_some_and(|(_, _, lane)| lane)
 }
 
 /// An allocation under a scheduled lane's scope was refused.
-pub(crate) fn note_lane_denial(denial: super::allocate::Denial) {
+pub fn note_lane_denial(denial: super::allocate::Denial) {
     LANE_DENIAL.with(|slot| slot.set(Some(denial)));
 }
 
 /// The refusal the latest allocation under a scheduled lane's scope left.
-pub(crate) fn take_lane_denial() -> Option<super::allocate::Denial> {
+pub fn take_lane_denial() -> Option<super::allocate::Denial> {
     LANE_DENIAL.with(Cell::take)
 }
 
@@ -345,7 +346,7 @@ pub struct Reservation<'g> {
 impl<'g> Reservation<'g> {
     /// `bytes` of this reservation (at most all of it) as a reservation of
     /// their own; the books do not move.
-    pub(crate) fn split_off(&mut self, bytes: u64) -> Reservation<'g> {
+    pub fn split_off(&mut self, bytes: u64) -> Reservation<'g> {
         let bytes = bytes.min(self.bytes);
         self.bytes -= bytes;
         Reservation {
@@ -354,8 +355,8 @@ impl<'g> Reservation<'g> {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn bytes(&self) -> u64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn bytes(&self) -> u64 {
         self.bytes
     }
 }
@@ -388,11 +389,11 @@ pub struct ModelGuard<'g> {
 }
 
 impl<'g> ModelGuard<'g> {
-    pub(crate) fn model_id(&self) -> u64 {
+    pub fn model_id(&self) -> u64 {
         self.model_id
     }
 
-    pub(crate) fn governor(&self) -> &'g Governor {
+    pub fn governor(&self) -> &'g Governor {
         self.governor
     }
 }
@@ -404,21 +405,21 @@ impl Drop for ModelGuard<'_> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct HostPass {
+pub struct HostPass {
     pub target: u64,
     pub result: FreeResult,
 }
 
 /// What a control pass did: the host's claim, when one ran.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ControlPass {
+pub struct ControlPass {
     pub pass: Option<HostPass>,
 }
 
 impl ControlPass {
     /// The host's claim waits for what lands: run the pass again at the
     /// next iteration.
-    pub(crate) fn again(&self) -> bool {
+    pub fn again(&self) -> bool {
         self.pass
             .is_some_and(|pass| pass.result.outcome == FreeOutcome::Pending)
     }
@@ -475,7 +476,7 @@ struct PublishedAccounts {
 
 /// Splash `ResourceWaitSnapshot` of one model.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct ResourceWaitStatus {
+pub struct ResourceWaitStatus {
     pub memory: u32,
     pub concurrency: u32,
     pub suspended: u32,
@@ -498,7 +499,7 @@ impl ResourceWaitStatus {
 /// Splash's engine counters, summed over the registered models and the
 /// process.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Counters {
+pub struct Counters {
     pub replans: u64,
     pub resource_suspensions: u64,
     pub resource_resumptions: u64,
@@ -551,7 +552,7 @@ pub enum DiskMode {
 }
 
 impl DiskMode {
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             DiskMode::Off => "off",
             DiskMode::Temp => "temp",
@@ -661,7 +662,7 @@ struct ModelEntry {
 /// scratch scheduler. A field a request moves that is added to the model's
 /// entry belongs here and in [`Governor::restore_model_books`].
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct ModelBooks {
+pub struct ModelBooks {
     pub metal_out_of_memory: u64,
     pub gpu_oom: bool,
     pub suspensions: u64,
@@ -679,9 +680,9 @@ pub(crate) struct ModelBooks {
 
 /// One model's scheduler as the status reads it.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct SchedulerStatus {
+pub struct SchedulerStatus {
     pub model_id: u64,
-    pub counters: SchedulerCounterSnapshot,
+    pub(crate) counters: SchedulerCounterSnapshot,
     pub replans: u64,
 }
 
@@ -842,7 +843,7 @@ pub fn whole_turn_spec(request_id: u64) -> ClaimSpec {
 }
 
 /// A request id for a claim, from 1, never reused.
-pub(crate) fn next_request_id() -> u64 {
+pub fn next_request_id() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
@@ -1099,7 +1100,7 @@ impl Governor {
 
     /// A pool's bytes changed: MLX's limit follows. Call only after the
     /// coordinator's lock is released.
-    pub(crate) fn pools_changed(&self) {
+    pub fn pools_changed(&self) {
         if self.registered.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -1108,7 +1109,7 @@ impl Governor {
     }
 
     /// This thread's scope claim, when it is one of this governor's.
-    pub(crate) fn scope_claim(&self) -> Option<ClaimId> {
+    pub fn scope_claim(&self) -> Option<ClaimId> {
         SCOPE
             .with(Cell::get)
             .filter(|(governor, _, _)| *governor == std::ptr::from_ref(self) as usize)
@@ -1242,7 +1243,7 @@ impl Governor {
 
     /// Empties MLX's free pool, which the charge counts although its
     /// buffers hold no live array. True when it held bytes.
-    pub(crate) fn clear_free_pool(&self) -> bool {
+    pub fn clear_free_pool(&self) -> bool {
         if self.io.stats().cache == 0 {
             return false;
         }
@@ -1255,7 +1256,7 @@ impl Governor {
     /// Metal returned no buffer for `bytes` the scope's claim was admitted:
     /// a refusal of the same bytes (Splash `allocationAdmission` catching
     /// `MetalAllocationError`).
-    pub(crate) fn driver_rejected(&self, bytes: u64) {
+    pub fn driver_rejected(&self, bytes: u64) {
         let Some(claim) = self.scope_claim() else {
             return;
         };
@@ -1277,13 +1278,13 @@ impl Governor {
     }
 
     /// The claim's spec, while it is open.
-    pub(crate) fn spec(&self, claim: ClaimId) -> Option<ClaimSpec> {
+    pub fn spec(&self, claim: ClaimId) -> Option<ClaimSpec> {
         self.ledger(|ledger| ledger.claim(claim).map(|state| state.spec))
     }
 
     /// The blocks held against an allocation in this thread's scope; 0
     /// outside one, or while no claim waits.
-    pub(crate) fn held_blocks(&self) -> u32 {
+    pub fn held_blocks(&self) -> u32 {
         let Some(claim) = self.scope_claim() else {
             return 0;
         };
@@ -1295,7 +1296,7 @@ impl Governor {
 
     /// `(limit, charged)` when this thread's scope is a registered model's
     /// claim.
-    pub(crate) fn scope_budget(&self) -> Option<(u64, u64)> {
+    pub fn scope_budget(&self) -> Option<(u64, u64)> {
         let claim = self.scope_claim()?;
         let stats = self.io.stats();
         let books = self.lock();
@@ -1307,23 +1308,23 @@ impl Governor {
             .then(|| (books.limit(), books.charge(&stats).charged()))
     }
 
-    #[cfg(test)]
-    pub(crate) fn reserved_bytes(&self) -> u64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn reserved_bytes(&self) -> u64 {
         self.lock().reserved
     }
 
     /// Seconds on the governor's clock.
-    pub(crate) fn now(&self) -> f64 {
+    pub fn now(&self) -> f64 {
         self.io.now()
     }
 
-    pub(crate) fn sleep(&self, seconds: f64) {
+    pub fn sleep(&self, seconds: f64) {
         self.io.sleep(seconds);
     }
 
     /// The need its scope's refusals recorded, with the caller's in-place
     /// part (Splash `MemoryGovernor::need`).
-    pub(crate) fn need(&self, claim: ClaimId, in_place: Need) -> Need {
+    pub fn need(&self, claim: ClaimId, in_place: Need) -> Need {
         let refusal = self.ledger(|ledger| {
             ledger
                 .claim(claim)
@@ -1339,7 +1340,7 @@ impl Governor {
 
     /// Splash `MemoryGovernor::heldPages`: the blocks held against
     /// `claim`'s, beside the room admission grants in-service work now.
-    pub(crate) fn held_pages(&self, claim: ClaimId) -> u32 {
+    pub fn held_pages(&self, claim: ClaimId) -> u32 {
         let stats = self.io.stats();
         let host = self.io.host();
         let books = self.lock();
@@ -1358,7 +1359,7 @@ impl Governor {
 
     /// Splash `MemoryGovernor::free`: an InService claim the host refused
     /// passes the host once nothing in place meets it.
-    pub(crate) fn free(
+    pub fn free(
         &self,
         claim: ClaimId,
         need: Need,
@@ -1453,11 +1454,7 @@ impl Governor {
     /// pressure: one host claim of the margin plus what host-refused claims
     /// wait for, once per settle time. Otherwise, with a deficit, the host
     /// claim frees the lesser of the margin and the deficit.
-    pub(crate) fn control_pass(
-        &self,
-        model: u64,
-        sources: &mut [&mut dyn VictimSource],
-    ) -> ControlPass {
+    pub fn control_pass(&self, model: u64, sources: &mut [&mut dyn VictimSource]) -> ControlPass {
         let now = self.io.now();
         let host = self.io.host();
         let (target, critical) = {
@@ -1509,10 +1506,10 @@ impl Governor {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     /// What the host lacks of M and of what host-refused claims wait for,
     /// beyond what lands, at a fresh sample.
-    pub(crate) fn deficit_bytes(&self) -> u64 {
+    pub fn deficit_bytes(&self) -> u64 {
         let host = self.io.host();
         let mut books = self.lock();
         books.sample_host_rule(&host);
@@ -1571,12 +1568,12 @@ impl Governor {
         }
     }
 
-    pub(crate) fn registered_models(&self) -> usize {
+    pub fn registered_models(&self) -> usize {
         self.registered.load(Ordering::Acquire)
     }
 
     /// Splash `MemoryLedger::poolReleases`.
-    pub(crate) fn pool_releases(&self) -> u64 {
+    pub fn pool_releases(&self) -> u64 {
         self.lock().ledger.pool_releases()
     }
 
@@ -1588,7 +1585,7 @@ impl Governor {
 
     /// A request's first tokens went out (Splash
     /// `EngineEventSink::firstTokenParts`).
-    pub(crate) fn first_tokens(&self, parts: &TtftParts) {
+    pub fn first_tokens(&self, parts: &TtftParts) {
         self.metrics_lock().first_tokens(parts);
     }
 
@@ -1596,19 +1593,19 @@ impl Governor {
         self.metrics_lock().gap(gap);
     }
 
-    pub(crate) fn resource_timed_out(&self) {
+    pub fn resource_timed_out(&self) {
         let mut metrics = self.metrics_lock();
         metrics.resource_timeouts = metrics.resource_timeouts.saturating_add(1);
     }
 
-    pub(crate) fn capacity_exhausted(&self) {
+    pub fn capacity_exhausted(&self) {
         let mut metrics = self.metrics_lock();
         metrics.capacity_exhausted = metrics.capacity_exhausted.saturating_add(1);
     }
 
     /// A turn failed `capacity_exhausted` for `failure`. A turn the start
     /// runs is not a request: its failure is left for the start's retry.
-    pub(crate) fn turn_exhausted(&self, failure: Option<Failure>) {
+    pub fn turn_exhausted(&self, failure: Option<Failure>) {
         if starting() {
             start_refused(failure);
         } else {
@@ -1621,7 +1618,7 @@ impl Governor {
     }
 
     /// The last decision-log lines, oldest first.
-    pub(crate) fn decisions(&self) -> Vec<String> {
+    pub fn decisions(&self) -> Vec<String> {
         self.decisions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1631,7 +1628,7 @@ impl Governor {
     }
 
     /// The model thread's accounts, read at the next fill.
-    pub(crate) fn publish_accounts(&self, model: u64, accounts: MemoryAccounts) {
+    pub fn publish_accounts(&self, model: u64, accounts: MemoryAccounts) {
         let Some(published) = self
             .lock()
             .model(model)
@@ -1648,7 +1645,7 @@ impl Governor {
 
     /// The blocks the model thread's tracked SSD writes free once they land
     /// (Splash `Cache::returningOf`), read at each decision.
-    pub(crate) fn publish_landing_pages(&self, model: u64, pages: u32) {
+    pub fn publish_landing_pages(&self, model: u64, pages: u32) {
         if let Some(published) = self
             .lock()
             .model(model)
@@ -1661,14 +1658,14 @@ impl Governor {
     }
 
     /// The model thread's DFlash2 states, read by the status.
-    pub(crate) fn publish_dflash2_states(&self, model: u64, states: DFlash2StateStatus) {
+    pub fn publish_dflash2_states(&self, model: u64, states: DFlash2StateStatus) {
         if let Some(entry) = self.lock().model(model) {
             entry.dflash2_states = states;
         }
     }
 
     /// The registered models' DFlash2 states, summed.
-    pub(crate) fn dflash2_states(&self) -> DFlash2StateStatus {
+    pub fn dflash2_states(&self) -> DFlash2StateStatus {
         let books = self.lock();
         let mut states = DFlash2StateStatus::default();
         for entry in &books.models {
@@ -1678,7 +1675,7 @@ impl Governor {
     }
 
     /// The model thread's waits and replans, as its last pass left them.
-    pub(crate) fn publish_waits(&self, model: u64, waits: ResourceWaitStatus, replans: u64) {
+    pub fn publish_waits(&self, model: u64, waits: ResourceWaitStatus, replans: u64) {
         if let Some(entry) = self.lock().model(model) {
             entry.waits = waits;
             entry.replans = replans;
@@ -1686,7 +1683,7 @@ impl Governor {
     }
 
     /// The registered models' waits, merged.
-    pub(crate) fn resource_waits(&self) -> ResourceWaitStatus {
+    pub fn resource_waits(&self) -> ResourceWaitStatus {
         let books = self.lock();
         let mut waits = ResourceWaitStatus::default();
         for entry in &books.models {
@@ -1695,7 +1692,7 @@ impl Governor {
         waits
     }
 
-    pub(crate) fn counters(&self) -> Counters {
+    pub fn counters(&self) -> Counters {
         let mut counters = {
             let books = self.lock();
             books
@@ -1718,14 +1715,14 @@ impl Governor {
 
     /// The model's scheduler counters, read by the status until the model
     /// unregisters.
-    pub(crate) fn register_scheduler(&self, model: u64, counters: Arc<SchedulerCounters>) {
+    pub fn register_scheduler(&self, model: u64, counters: Arc<SchedulerCounters>) {
         if let Some(entry) = self.lock().model(model) {
             entry.scheduler = Some(counters);
         }
     }
 
     /// Each registered model's scheduler, in registration order.
-    pub(crate) fn schedulers(&self) -> Vec<SchedulerStatus> {
+    pub fn schedulers(&self) -> Vec<SchedulerStatus> {
         let registered: Vec<(u64, Arc<SchedulerCounters>, u64)> = {
             let books = self.lock();
             books
@@ -1750,25 +1747,25 @@ impl Governor {
     }
 
     /// The model's wait epoch.
-    pub(crate) fn epoch(&self, model: u64) -> u64 {
+    pub fn epoch(&self, model: u64) -> u64 {
         self.lock().model(model).map_or(0, |entry| entry.epoch)
     }
 
     /// Splash `Engine::signalResourceProgress`.
-    pub(crate) fn signal_progress(&self, model: u64) {
+    pub fn signal_progress(&self, model: u64) {
         if let Some(entry) = self.lock().model(model) {
             entry.epoch = entry.epoch.saturating_add(1);
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn allocation_failed(&self, model: u64) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn allocation_failed(&self, model: u64) -> bool {
         self.lock()
             .model(model)
             .is_some_and(|entry| entry.allocation_failed)
     }
 
-    pub(crate) fn note_allocation_failed(&self, model: u64) {
+    pub fn note_allocation_failed(&self, model: u64) {
         if let Some(entry) = self.lock().model(model) {
             entry.allocation_failed = true;
         }
@@ -1778,7 +1775,7 @@ impl Governor {
     /// resident lanes drain for the wait limit before admission resumes,
     /// and a limit the host did not set counts as a failure the drain
     /// waits out. The epoch does not move.
-    pub(crate) fn lane_suspended(&self, model: u64, now: f64, failure: Option<Failure>) {
+    pub fn lane_suspended(&self, model: u64, now: f64, failure: Option<Failure>) {
         if let Some(entry) = self.lock().model(model) {
             entry.drain_end = now + super::wait::RESOURCE_WAIT_SECONDS;
             entry.allocation_failed = failure != Some(Failure::HostPressure);
@@ -1786,23 +1783,23 @@ impl Governor {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     /// Splash `resourceSuspensions` of the model.
-    pub(crate) fn suspensions(&self, model: u64) -> u64 {
+    pub fn suspensions(&self, model: u64) -> u64 {
         self.lock()
             .model(model)
             .map_or(0, |entry| entry.suspensions)
     }
 
     /// A suspended lane resumed (Splash `resourceResumptions`).
-    pub(crate) fn lane_resumed(&self, model: u64) {
+    pub fn lane_resumed(&self, model: u64) {
         if let Some(entry) = self.lock().model(model) {
             entry.resumptions = entry.resumptions.saturating_add(1);
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn resumptions(&self, model: u64) -> u64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn resumptions(&self, model: u64) -> u64 {
         self.lock()
             .model(model)
             .map_or(0, |entry| entry.resumptions)
@@ -1810,20 +1807,20 @@ impl Governor {
 
     /// Splash `Cache::setWantedChains`: the chains the model's requests
     /// without a lane restore once they start.
-    pub(crate) fn set_wanted_chains(&self, model: u64, wanted: WantedChains) {
+    pub fn set_wanted_chains(&self, model: u64, wanted: WantedChains) {
         if let Some(entry) = self.lock().model(model) {
             entry.wanted = Arc::new(wanted);
         }
     }
 
-    pub(crate) fn wanted_chains(&self, model: u64) -> Arc<WantedChains> {
+    pub fn wanted_chains(&self, model: u64) -> Arc<WantedChains> {
         self.lock()
             .model(model)
             .map_or_else(Arc::default, |entry| Arc::clone(&entry.wanted))
     }
 
     /// The drain ends once no lane is suspended.
-    pub(crate) fn end_drain(&self, model: u64) {
+    pub fn end_drain(&self, model: u64) {
         if let Some(entry) = self.lock().model(model) {
             entry.drain_end = 0.0;
         }
@@ -1832,7 +1829,7 @@ impl Governor {
     /// Splash `Engine::drainingForRecovery`: a drain set by a suspension
     /// lasts while `lanes` (some lane exists) and the failure stands or
     /// the host refuses growth; it ends at its time.
-    pub(crate) fn draining_for_recovery(&self, model: u64, now: f64, lanes: bool) -> bool {
+    pub fn draining_for_recovery(&self, model: u64, now: f64, lanes: bool) -> bool {
         let mut books = self.lock();
         let growth = books.host_rule.admits(ClaimClass::Growth, 0, false);
         let Some(entry) = books.model(model) else {
@@ -1846,20 +1843,20 @@ impl Governor {
 
     /// A lane gave its memory back (Splash `Engine::release`): what failed
     /// for want of it may fit now.
-    pub(crate) fn lane_released(&self, model: u64) {
+    pub fn lane_released(&self, model: u64) {
         if let Some(entry) = self.lock().model(model) {
             entry.allocation_failed = false;
             entry.epoch = entry.epoch.saturating_add(1);
         }
     }
 
-    pub(crate) fn is_registered(&self, model: u64) -> bool {
+    pub fn is_registered(&self, model: u64) -> bool {
         model != 0 && self.lock().models.iter().any(|entry| entry.id == model)
     }
 
     /// The host is short or macOS warns: the model threads run their
     /// control pass (Splash `MemoryPressureMonitor`).
-    pub(crate) fn needs_control(&self) -> bool {
+    pub fn needs_control(&self) -> bool {
         if self.registered.load(Ordering::Acquire) == 0 {
             return false;
         }
@@ -1875,7 +1872,7 @@ impl Governor {
     /// Whether `model`'s control pass is due: once per monitor period, or
     /// at once when `forced`. The pass's own host passes keep their settle
     /// time.
-    pub(crate) fn control_due(&self, model: u64, forced: bool) -> bool {
+    pub fn control_due(&self, model: u64, forced: bool) -> bool {
         let now = self.io.now();
         let mut books = self.lock();
         let Some(entry) = books.model(model) else {
@@ -1889,20 +1886,20 @@ impl Governor {
     }
 
     /// The last pass waits for what lands: the next one runs at once.
-    pub(crate) fn control_again(&self, model: u64) {
+    pub fn control_again(&self, model: u64) {
         if let Some(entry) = self.lock().model(model) {
             entry.next_control = 0.0;
         }
     }
 
-    pub(crate) fn publication_refused(&self, model: u64) {
+    pub fn publication_refused(&self, model: u64) {
         if let Some(entry) = self.lock().model(model) {
             entry.publications_refused = entry.publications_refused.saturating_add(1);
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn publications_refused(&self, model: u64) -> u64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn publications_refused(&self, model: u64) -> u64 {
         self.lock()
             .model(model)
             .map_or(0, |entry| entry.publications_refused)
@@ -1910,14 +1907,14 @@ impl Governor {
 
     /// A command of `model` exhausted Metal memory: its caches reset at the
     /// model thread's next pass.
-    pub(crate) fn note_gpu_oom(&self, model: u64) {
+    pub fn note_gpu_oom(&self, model: u64) {
         if let Some(entry) = self.lock().model(model) {
             entry.gpu_oom = true;
         }
     }
 
     /// Takes the note; a taken note counts one reset.
-    pub(crate) fn take_gpu_oom(&self, model: u64) -> bool {
+    pub fn take_gpu_oom(&self, model: u64) -> bool {
         let mut books = self.lock();
         let Some(entry) = books.model(model) else {
             return false;
@@ -1930,7 +1927,7 @@ impl Governor {
     }
 
     /// The books a request of `model` can move, as numbers.
-    pub(crate) fn model_books(&self, model: u64) -> ModelBooks {
+    pub fn model_books(&self, model: u64) -> ModelBooks {
         let mut books = self.lock();
         let open_claims = books.ledger.open_claims(model);
         let mut out = ModelBooks {
@@ -1956,7 +1953,7 @@ impl Governor {
 
     /// Writes `books` back as `model`'s, all but its open claims (the
     /// ledger's). The epoch keeps moving: a wait only needs it to differ.
-    pub(crate) fn restore_model_books(&self, model: u64, books: &ModelBooks) {
+    pub fn restore_model_books(&self, model: u64, books: &ModelBooks) {
         let mut guard = self.lock();
         let Some(entry) = guard.model(model) else {
             return;
@@ -1976,8 +1973,8 @@ impl Governor {
     }
 
     /// The accounts `model`'s thread last published.
-    #[cfg(test)]
-    pub(crate) fn published_accounts(&self, model: u64) -> Option<MemoryAccounts> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn published_accounts(&self, model: u64) -> Option<MemoryAccounts> {
         let published = self
             .lock()
             .model(model)
@@ -1989,8 +1986,8 @@ impl Governor {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn metal_out_of_memory(&self, model: u64) -> u64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn metal_out_of_memory(&self, model: u64) -> u64 {
         self.lock()
             .model(model)
             .map_or(0, |entry| entry.metal_out_of_memory)
@@ -2000,13 +1997,13 @@ impl Governor {
 /// The stages a start reaches, in order (Splash `RuntimeResourceStage`).
 const START_REGISTER: u8 = 1;
 const START_RUNWAY: u8 = 2;
-pub(crate) const START_WARMUP: u8 = 3;
+pub const START_WARMUP: u8 = 3;
 
 /// Splash `StartupRetryWindow`: a start the host or the Metal driver
 /// refused is retried for 30 s from its first refusal, and again from a
 /// refusal at a later stage; one the engine's budget refused fails at once.
 #[derive(Default)]
-pub(crate) struct StartupRetryWindow {
+pub struct StartupRetryWindow {
     deadline: Option<f64>,
     stage: u8,
     logged: bool,
@@ -2014,7 +2011,7 @@ pub(crate) struct StartupRetryWindow {
 
 impl StartupRetryWindow {
     /// Whether the start refused `refusal` at `now` is retried.
-    pub(crate) fn retry(&mut self, refusal: Option<(Failure, u8)>, now: f64, text: &str) -> bool {
+    pub fn retry(&mut self, refusal: Option<(Failure, u8)>, now: f64, text: &str) -> bool {
         let Some((failure, stage)) = refusal else {
             return false;
         };
@@ -2040,7 +2037,7 @@ impl StartupRetryWindow {
 /// `StartupRetryWindow`): each attempt runs inside the process-wide
 /// pool-growth lock, and the wait between attempts outside it, so the
 /// other models' pools grow and shrink meanwhile.
-pub(crate) fn start_under_growth_lock<R>(
+pub fn start_under_growth_lock<R>(
     governor: &Governor,
     mut attempt: impl FnMut() -> napi::Result<R>,
 ) -> napi::Result<R> {
@@ -2095,6 +2092,12 @@ impl crate::transformer::paged_kv_cache_adapter::PoolAdmission for &'static Gove
         Governor::held_blocks(self)
     }
 }
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[allow(dead_code)]
+#[cfg_attr(not(test), allow(clippy::unwrap_used, clippy::expect_used))]
+#[doc(hidden)]
+pub mod harness;
 
 #[cfg(test)]
 pub(crate) mod tests;

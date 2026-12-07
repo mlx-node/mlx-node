@@ -12,7 +12,7 @@ use crate::transformer::paged_kv_cache_adapter::SeqId;
 
 /// Most live recurrent units, and so decode lanes, a hybrid load holds.
 /// The load's memory plan grants 1 to this many from the device's memory.
-pub(crate) const HYBRID_LIVE_STATE_UNITS: usize = 8;
+pub const HYBRID_LIVE_STATE_UNITS: usize = 8;
 
 struct LiveState<S> {
     bytes: u64,
@@ -20,47 +20,47 @@ struct LiveState<S> {
 }
 
 /// Bounded request-owned recurrent state.
-pub(crate) struct RecurrentStateTable<S> {
+pub struct RecurrentStateTable<S> {
     live: BTreeMap<SeqId, LiveState<S>>,
     max_live_units: usize,
 }
 
 impl<S> RecurrentStateTable<S> {
-    pub(crate) fn new(max_live_units: usize) -> Self {
+    pub fn new(max_live_units: usize) -> Self {
         Self {
             live: BTreeMap::new(),
             max_live_units: max_live_units.max(1),
         }
     }
 
-    pub(crate) fn max_live_units(&self) -> usize {
+    pub fn max_live_units(&self) -> usize {
         self.max_live_units
     }
 
     /// Lowers or raises the cap; rows already live stay.
-    pub(crate) fn set_max_live_units(&mut self, max_live_units: usize) {
+    pub fn set_max_live_units(&mut self, max_live_units: usize) {
         self.max_live_units = max_live_units.max(1);
     }
 
-    pub(crate) fn live_len(&self) -> usize {
+    pub fn live_len(&self) -> usize {
         self.live.len()
     }
 
-    pub(crate) fn live_bytes(&self) -> u64 {
+    pub fn live_bytes(&self) -> u64 {
         self.live
             .values()
             .fold(0u64, |total, entry| total.saturating_add(entry.bytes))
     }
 
-    pub(crate) fn contains_live(&self, seq_id: SeqId) -> bool {
+    pub fn contains_live(&self, seq_id: SeqId) -> bool {
         self.live.contains_key(&seq_id)
     }
 
-    pub(crate) fn can_insert_live(&self, seq_id: SeqId) -> bool {
+    pub fn can_insert_live(&self, seq_id: SeqId) -> bool {
         self.contains_live(seq_id) || self.live.len() < self.max_live_units
     }
 
-    pub(crate) fn insert_live(
+    pub fn insert_live(
         &mut self,
         seq_id: SeqId,
         bytes: u64,
@@ -84,26 +84,26 @@ impl<S> RecurrentStateTable<S> {
             .map(|entry| entry.state))
     }
 
-    pub(crate) fn live(&self, seq_id: SeqId) -> Option<&S> {
+    pub fn live(&self, seq_id: SeqId) -> Option<&S> {
         self.live.get(&seq_id).map(|entry| &entry.state)
     }
 
-    pub(crate) fn live_mut(&mut self, seq_id: SeqId) -> Option<&mut S> {
+    pub fn live_mut(&mut self, seq_id: SeqId) -> Option<&mut S> {
         self.live.get_mut(&seq_id).map(|entry| &mut entry.state)
     }
 
-    pub(crate) fn take_live(&mut self, seq_id: SeqId) -> Option<S> {
+    pub fn take_live(&mut self, seq_id: SeqId) -> Option<S> {
         self.live.remove(&seq_id).map(|entry| entry.state)
     }
 
-    pub(crate) fn remove_live(&mut self, seq_id: SeqId) -> bool {
+    pub fn remove_live(&mut self, seq_id: SeqId) -> bool {
         self.live.remove(&seq_id).is_some()
     }
 }
 
 /// A hybrid prefix is usable only through the deepest boundary every cache
 /// group backs. Empty input means no reusable hybrid prefix.
-pub(crate) fn reconcile_hybrid_prefix(group_hits: &[u32]) -> u32 {
+pub fn reconcile_hybrid_prefix(group_hits: &[u32]) -> u32 {
     group_hits.iter().copied().min().unwrap_or(0)
 }
 

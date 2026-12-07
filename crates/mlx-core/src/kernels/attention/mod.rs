@@ -255,7 +255,7 @@ pub fn sdpa_draft_masked(
 /// Returns `Ok(None)` when unsupported or on non-Metal backends so callers
 /// fall back cleanly to the per-lane loop.
 #[inline]
-pub(crate) fn sdpa_draft_masked_batched(
+pub fn sdpa_draft_masked_batched(
     queries: &MxArray,
     keys: &[&MxArray],
     values: &[&MxArray],

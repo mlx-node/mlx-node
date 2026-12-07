@@ -61,7 +61,11 @@ pub type EntryId = u64;
 /// The rows a state may hold past its last whole 32-token block: the 16-row
 /// part page a state moved from a 16-token store ends on. Its KV is a
 /// fragment object of that many rows on the tier, not a block.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) const PART_PAGE_ROWS: usize = 16;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const PART_PAGE_ROWS: usize = 16;
 
 /// A publication's class (Splash `StateClass` as `StateCache` keeps it): a
 /// checkpoint is disposable and goes before ordinary states.
@@ -94,12 +98,20 @@ pub struct Inserted {
 pub struct DiskCopy {
     pub key: mlx_paged_attn::ColdCacheKey,
     /// The object's file size, what the tier's quota is charged.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) bytes: u64,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub bytes: u64,
     /// The write landed; until then the copy is in flight.
     pub landed: bool,
     /// The first row the copy's context window holds (Splash
     /// `QwenLogicalLengths`, which the entry keeps beside its slot).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) window_begin: u32,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub window_begin: u32,
     /// Some block of the state's chain is not on the tier yet: the chain
     /// stays marked (Splash `StateCache::marks`: a disk state needs its KV
     /// as it is).
@@ -679,7 +691,32 @@ impl<S: StateBytes> HybridStateStore<S> {
     /// 32-token blocks and [`PART_PAGE_ROWS`] more rows. Its chain is the
     /// whole blocks'; it keeps the image keys of its part page too, which
     /// its object's key and label carry.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn adopt_disk_on_part_page(
+        &mut self,
+        lineage: Lineage<'_>,
+        cached_bytes: u64,
+        class: StateClass,
+        disk: DiskCopy,
+        last_used: u64,
+    ) -> Result<EntryId> {
+        self.adopt_disk_on_part_page_inner(lineage, cached_bytes, class, disk, last_used)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn adopt_disk_on_part_page(
+        &mut self,
+        lineage: Lineage<'_>,
+        cached_bytes: u64,
+        class: StateClass,
+        disk: DiskCopy,
+        last_used: u64,
+    ) -> Result<EntryId> {
+        self.adopt_disk_on_part_page_inner(lineage, cached_bytes, class, disk, last_used)
+    }
+
+    fn adopt_disk_on_part_page_inner(
         &mut self,
         lineage: Lineage<'_>,
         cached_bytes: u64,
@@ -715,12 +752,6 @@ impl<S: StateBytes> HybridStateStore<S> {
     /// (Splash `CacheRecency::continueAfter`).
     pub(crate) fn continue_after(&self, stamp: u64) {
         self.recency.continue_after(stamp);
-    }
-
-    /// The clock's next stamp.
-    #[cfg(all(test, not(feature = "test-hooks")))]
-    pub(crate) fn next_stamp(&self) -> u64 {
-        self.recency.next()
     }
 
     /// The clock's next stamp.
@@ -842,7 +873,18 @@ impl<S: StateBytes> HybridStateStore<S> {
 
     /// The block `lineage` ends on and the state there, if any (Splash
     /// `Cache::blockAt`, `StateCache::stateResident`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn locate(&self, lineage: Lineage<'_>) -> (u64, Option<EntryId>) {
+        self.locate_inner(lineage)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn locate(&self, lineage: Lineage<'_>) -> (u64, Option<EntryId>) {
+        self.locate_inner(lineage)
+    }
+
+    fn locate_inner(&self, lineage: Lineage<'_>) -> (u64, Option<EntryId>) {
         let chain = block_chain(lineage, self.block_size);
         let key = self.prompt_key_with_chain(lineage, &chain);
         (
@@ -946,7 +988,18 @@ impl<S: StateBytes> HybridStateStore<S> {
     /// [`Self::lookup`] among states at most `depth` deep: the GDN half of a
     /// composite state serves a request that needs no draft (Splash
     /// `QwenStateStorage::restore` with `restoreDraftState` false).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn lookup_within(&self, prompt: Lineage<'_>, depth: usize) -> Option<StoreHit> {
+        self.lookup_within_inner(prompt, depth)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn lookup_within(&self, prompt: Lineage<'_>, depth: usize) -> Option<StoreHit> {
+        self.lookup_within_inner(prompt, depth)
+    }
+
+    fn lookup_within_inner(&self, prompt: Lineage<'_>, depth: usize) -> Option<StoreHit> {
         let chain = block_chain(prompt, self.block_size);
         let key = self.prompt_key_with_chain(prompt, &chain);
         self.entries

@@ -2,8 +2,8 @@
 
 use super::*;
 
-#[cfg(test)]
-pub(super) fn resolve_qwen35_chat_params(
+#[cfg(feature = "test-hooks")]
+pub fn resolve_qwen35_chat_params(
     config: &ChatConfig,
     defaults: &crate::engine::ModelGenerationDefaults,
     dflash_block_size: Option<usize>,
@@ -11,7 +11,7 @@ pub(super) fn resolve_qwen35_chat_params(
     resolve_qwen35_chat_params_for_family(config, defaults, dflash_block_size, false)
 }
 
-pub(super) fn resolve_qwen35_chat_params_for_family(
+pub fn resolve_qwen35_chat_params_for_family(
     config: &ChatConfig,
     defaults: &crate::engine::ModelGenerationDefaults,
     dflash_block_size: Option<usize>,

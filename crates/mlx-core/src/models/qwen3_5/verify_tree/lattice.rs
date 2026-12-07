@@ -13,7 +13,7 @@ use super::sam::LookupAgreement;
 /// - `probs[(pos * K + pred) * K + j]` is `P(slot pos = ids[pos, j] | slot pos-1 = ids[pos-1, pred])`.
 ///   For `pos == 0`, `pred == 0` conditions on the anchor token.
 #[derive(Clone, Debug)]
-pub(crate) struct DraftLattice {
+pub struct DraftLattice {
     pub slots: usize,
     pub top_k: usize,
     pub ids: Vec<u32>,
@@ -29,7 +29,7 @@ pub(crate) struct DraftLattice {
 
 impl DraftLattice {
     /// Empty lattice (for lookup-only tree construction without a draft step).
-    pub(crate) fn empty() -> Self {
+    pub fn empty() -> Self {
         Self {
             slots: 0,
             top_k: 0,
@@ -47,7 +47,7 @@ impl DraftLattice {
     ///
     /// Computes temperature-1 softmax probabilities and top-`MAX_BRANCH_CHILDREN`
     /// transitions per `(pos, pred)` matching Splash's `draft_select_tree`.
-    pub(crate) fn from_selector_scores(
+    pub fn from_selector_scores(
         candidates: &[u32],
         scores: &[f32],
         slots: usize,
@@ -162,7 +162,7 @@ impl DraftLattice {
 
     /// Build from independent per-slot candidate IDs `[slots * top_k]` and
     /// probabilities `[slots * top_k]` (broadcast across all predecessor indices).
-    pub(crate) fn from_slot_probs(
+    pub fn from_slot_probs(
         candidates: &[u32],
         slot_probs: &[f32],
         slots: usize,
@@ -257,7 +257,7 @@ impl DraftLattice {
 
     /// Mark index `top_k - 1` as each slot's unary top-1 candidate (matching
     /// `fused_topk16`, which stores candidates ascending by unary logit).
-    pub(crate) fn with_ascending_unary_top(mut self) -> Self {
+    pub fn with_ascending_unary_top(mut self) -> Self {
         if self.top_k > 0 {
             self.top_candidate.fill(self.top_k - 1);
         }
@@ -265,18 +265,18 @@ impl DraftLattice {
     }
 
     #[inline]
-    pub(crate) fn token(&self, pos: usize, cand: usize) -> u32 {
+    pub fn token(&self, pos: usize, cand: usize) -> u32 {
         self.ids[pos * self.top_k + cand]
     }
 
     #[inline]
-    pub(crate) fn prob(&self, pos: usize, pred: usize, cand: usize) -> f32 {
+    pub fn prob(&self, pos: usize, pred: usize, cand: usize) -> f32 {
         let p = if pos == 0 { 0 } else { pred };
         self.probs[(pos * self.top_k + p) * self.top_k + cand]
     }
 
     #[inline]
-    pub(super) fn likeliest_slice(&self, pos: usize, pred: usize) -> &[u8] {
+    pub fn likeliest_slice(&self, pos: usize, pred: usize) -> &[u8] {
         let p = if pos == 0 { 0 } else { pred };
         let row_idx = pos * self.top_k + p;
         let len = self.likeliest_len[row_idx] as usize;
@@ -284,7 +284,7 @@ impl DraftLattice {
     }
 
     /// Classify how `token` at 0-based proposal `depth` agrees with this lattice.
-    pub(crate) fn lookup_agreement(&self, token: u32, depth: usize) -> LookupAgreement {
+    pub fn lookup_agreement(&self, token: u32, depth: usize) -> LookupAgreement {
         if depth >= self.slots || self.top_k == 0 {
             return LookupAgreement::Unknown;
         }

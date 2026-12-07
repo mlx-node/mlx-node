@@ -33,7 +33,7 @@ pub(crate) fn partition_verify_wave_groups<T>(
         .collect()
 }
 
-pub(crate) struct ScheduledVerifyBatch {
+pub struct ScheduledVerifyBatch {
     entries: Vec<VerifyEntry>,
 }
 

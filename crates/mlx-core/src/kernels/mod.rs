@@ -12,11 +12,19 @@ pub(crate) mod attention;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod attention;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod dflash2;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod dflash2;
 pub mod gdn;
 pub mod hy4;
 pub mod inkling2;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod kv;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod kv;
 pub mod linear;
 pub mod qwen4;
 pub mod sym8;

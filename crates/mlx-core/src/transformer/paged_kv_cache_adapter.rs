@@ -209,7 +209,18 @@ const PAGED_ATTENTION_VARLEN_WORKSPACE_ROWS: u64 = 2048;
 /// `PAGED_ATTENTION_VARLEN_WORKSPACE_ROWS` row-partitions. A piece is never
 /// 2 rows unless `rows` is: a 2-row varlen launch takes the grouped kernel,
 /// whose partitions differ from one launch of the chunk.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn portable_prefill_pieces(committed: u32, rows: u32) -> Vec<(u32, u32)> {
+    portable_prefill_pieces_impl(committed, rows)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn portable_prefill_pieces(committed: u32, rows: u32) -> Vec<(u32, u32)> {
+    portable_prefill_pieces_impl(committed, rows)
+}
+
+fn portable_prefill_pieces_impl(committed: u32, rows: u32) -> Vec<(u32, u32)> {
     let partitions =
         (u64::from(committed) + u64::from(rows)).div_ceil(PAGED_ATTENTION_V2_PARTITION_SIZE);
     let chunk = (PAGED_ATTENTION_VARLEN_WORKSPACE_ROWS / partitions.max(1))
@@ -1728,7 +1739,15 @@ impl PagedKVCacheAdapter {
     }
 
     /// The planes id the load's attached planes add to the identity.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn set_planes_route(&mut self, route: Option<String>) {
+        self.planes_route = route;
+    }
+
+    /// The planes id the load's attached planes add to the identity.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_planes_route(&mut self, route: Option<String>) {
         self.planes_route = route;
     }
 
@@ -1741,7 +1760,18 @@ impl PagedKVCacheAdapter {
     /// and both modes write the same page layout, but rows past the int8
     /// query start hold other values (Splash's namespace names no mode,
     /// `RuntimeResources`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn cache_identity(&self) -> String {
+        self.cache_identity_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn cache_identity(&self) -> String {
+        self.cache_identity_inner()
+    }
+
+    fn cache_identity_inner(&self) -> String {
         let mut identity = format!("{:?}", self.layer_kv_pool.cache_dtype());
         let ktm = self.layer_kv_pool.layout().keys_token_major;
         if ktm {
@@ -4644,7 +4674,18 @@ impl PagedKVCacheAdapter {
     /// The bytes cutting this pool's empty extents gives back without
     /// evicting a block, above the runway or, with `keep_one`, above one
     /// empty extent more (Splash `Cache::walkFor` `keepRunway`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn free_extent_bytes(&self, keep_one: bool) -> u64 {
+        self.free_extent_bytes_inner(keep_one)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn free_extent_bytes(&self, keep_one: bool) -> u64 {
+        self.free_extent_bytes_inner(keep_one)
+    }
+
+    fn free_extent_bytes_inner(&self, keep_one: bool) -> u64 {
         let Some(extent) = self.extent_growth_blocks else {
             return 0;
         };
@@ -10793,12 +10834,32 @@ impl PagedKVCacheAdapter {
     }
 
     /// Free blocks plus the cached blocks `allocate` may take.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn takeable_blocks(&self) -> u32 {
         self.allocator_guard().free_or_evictable_blocks()
     }
 
+    /// Free blocks plus the cached blocks `allocate` may take.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn takeable_blocks(&self) -> u32 {
+        self.allocator_guard().free_or_evictable_blocks()
+    }
+
     /// Cache-only blocks inside a marked chain.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn marked_blocks(&self) -> u32 {
+        self.marked_blocks_inner()
+    }
+
+    /// Cache-only blocks inside a marked chain.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn marked_blocks(&self) -> u32 {
+        self.marked_blocks_inner()
+    }
+
+    fn marked_blocks_inner(&self) -> u32 {
         let guard = self.allocator_guard();
         let (reusable, evictable) = guard.reusable_and_evictable_blocks();
         reusable.saturating_sub(evictable)

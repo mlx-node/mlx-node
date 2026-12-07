@@ -20,7 +20,22 @@ use napi_derive::napi;
 /// window, or the `context_length_exceeded` rejection when it leaves none.
 /// Splash's budget (frontend.py:1212-1222): a prompt must leave room for one
 /// new token, and `prompt + max_new` never passes the window.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn context_output_budget(prompt_tokens: usize, capacity: u32) -> napi::Result<u32> {
+    context_output_budget_inner(prompt_tokens, capacity)
+}
+
+/// Largest output budget a `prompt_tokens` prompt leaves in a `capacity`
+/// window, or the `context_length_exceeded` rejection when it leaves none.
+/// Splash's budget (frontend.py:1212-1222): a prompt must leave room for one
+/// new token, and `prompt + max_new` never passes the window.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn context_output_budget(prompt_tokens: usize, capacity: u32) -> napi::Result<u32> {
+    context_output_budget_inner(prompt_tokens, capacity)
+}
+
+fn context_output_budget_inner(prompt_tokens: usize, capacity: u32) -> napi::Result<u32> {
     let prompt = u32::try_from(prompt_tokens).unwrap_or(u32::MAX);
     if prompt >= capacity {
         return Err(napi::Error::from_reason(format!(
@@ -506,13 +521,24 @@ pub(crate) const MAX_OVERTAKES: u32 = PREFILL_MAX_LANES as u32 - 1;
 /// classifier's threshold (Splash `Engine::decodeGap`).
 pub(crate) const DECODE_GAP_MS: f64 = 500.0;
 /// Splash `EngineConfig::decodeShare`.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) const DEFAULT_DECODE_SHARE: f64 = 0.5;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const DEFAULT_DECODE_SHARE: f64 = 0.5;
 /// The wall a contended prefill pass aims at: about one decode step, so a
 /// stream's gap is at most a decode step and a pass.
 pub(crate) const PREFILL_PASS_MS: u32 = 100;
 
 /// Splash `model::denseAttentionPairs`.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn dense_attention_pairs(position: u64, rows: u64) -> u64 {
+    rows * position + rows * (rows + 1) / 2
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn dense_attention_pairs(position: u64, rows: u64) -> u64 {
     rows * position + rows * (rows + 1) / 2
 }
 
@@ -826,7 +852,18 @@ pub enum PreemptionMode {
     Ssd,
 }
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn is_paged_allocation_blocked(reason: &str) -> bool {
+    is_paged_allocation_blocked_impl(reason)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn is_paged_allocation_blocked(reason: &str) -> bool {
+    is_paged_allocation_blocked_impl(reason)
+}
+
+fn is_paged_allocation_blocked_impl(reason: &str) -> bool {
     reason.contains("paged decode could not reserve")
         || reason.contains("paged cache could not reserve")
         || reason.contains("could allocate only")

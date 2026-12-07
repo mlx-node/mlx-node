@@ -1511,7 +1511,8 @@ impl DsparkStepper for Inkling2CudaDsparkStepper<'_> {
 
 /// Unified Inkling-2-Mini speculative stepper across Metal paged DSpark, CUDA DFlash2+Tree+SAM,
 /// and CUDA native DSpark.
-pub(crate) enum Inkling2SpecStepper<'a> {
+#[allow(private_interfaces)]
+pub enum Inkling2SpecStepper<'a> {
     PagedDspark(Box<Inkling2DsparkStepper<'a>>),
     CudaDFlash2(Box<Inkling2CudaDFlash2Stepper<'a>>),
     CudaDspark(Box<Inkling2CudaDsparkStepper<'a>>),

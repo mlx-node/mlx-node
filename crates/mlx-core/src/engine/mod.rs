@@ -23,10 +23,22 @@ pub(crate) mod decode_tuning;
 mod dspark_device_sampled_tests;
 #[cfg(test)]
 mod dspark_sampled_rows_tests;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod dspark_timeline;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod dspark_timeline;
 pub mod dspark_turn;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod finalize;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod finalize;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod gen_prompt;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod gen_prompt;
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) mod governor;
 #[cfg(feature = "test-hooks")]
@@ -67,26 +79,52 @@ pub(crate) mod prompt_parts;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod prompt_parts;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod recurrent_state;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod recurrent_state;
 #[cfg(test)]
 mod sampler_law_tests;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod scheduled_verify;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod scheduled_verify;
 pub mod scheduler;
 pub mod session;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod spec_owner;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod spec_owner;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod spec_paged;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod spec_paged;
 pub(crate) mod tf_research;
 pub mod types;
 pub(crate) mod verification_budget;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod vision;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod vision;
 pub mod warmup;
 
 // Flat re-exports of the focused submodules' items so family code and
 // engine-internal callers can import everything through a single
 // `crate::engine::<item>` path.
 pub(crate) use cache::*;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use cache::{build_paged_extra_keys, compute_image_cache_key};
 pub(crate) use finalize::*;
 pub use governor::status::{MemoryGovernorStatus, memory_governor_status};
 pub(crate) use params::*;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use params::{ChatParams, ModelGenerationDefaults, extract_chat_params};
 pub(crate) use penalties::*;
 pub use scheduler::{DecodeBatchOccupancyBucketJs, SchedulerStatsJs};

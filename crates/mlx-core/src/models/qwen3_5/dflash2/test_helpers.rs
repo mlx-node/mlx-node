@@ -14,7 +14,7 @@ use crate::array::{DType, MxArray};
 use crate::models::quantized_linear::LinearProj;
 use crate::nn::{Embedding, Linear, RMSNorm, RoPE};
 
-pub(crate) fn tiny_dflash2_model_for_stepper_test(
+pub fn tiny_dflash2_model_for_stepper_test(
     target: &super::super::config::Qwen3_5Config,
 ) -> Result<DFlash2Model> {
     tiny_dflash2_model_with_block(target, 2)
@@ -36,7 +36,7 @@ pub fn write_test_checkpoint(dir: &Path, config: &serde_json::Value) -> Result<(
 }
 
 /// A one-layer draft geometry for window-only tests.
-pub(crate) fn tiny_dflash2_config() -> DFlash2Config {
+pub fn tiny_dflash2_config() -> DFlash2Config {
     DFlash2Config {
         block_size: 2,
         mask_token_id: 0,
@@ -68,7 +68,7 @@ pub(crate) fn tiny_dflash2_config() -> DFlash2Config {
 
 /// The tiny draft geometry with a context row `hidden` wide and `window`
 /// sliding rows.
-pub(crate) fn dflash2_config_with_context(hidden: usize, window: usize) -> DFlash2Config {
+pub fn dflash2_config_with_context(hidden: usize, window: usize) -> DFlash2Config {
     DFlash2Config {
         hidden_size: hidden,
         sliding_window: window,

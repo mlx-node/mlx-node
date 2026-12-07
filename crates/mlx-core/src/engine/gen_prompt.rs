@@ -22,7 +22,7 @@ pub(crate) fn generation_suffix_from_renders(
 
 /// The last whole block before the generation suffix: `floor(len - suffix, bs)`.
 /// `None` unless `tokens` ends with the (non-empty) suffix.
-pub(crate) fn replay_point(tokens: &[u32], suffix: &[u32], block_size: usize) -> Option<usize> {
+pub fn replay_point(tokens: &[u32], suffix: &[u32], block_size: usize) -> Option<usize> {
     if suffix.is_empty() || block_size == 0 || !tokens.ends_with(suffix) {
         return None;
     }
@@ -33,11 +33,7 @@ pub(crate) fn replay_point(tokens: &[u32], suffix: &[u32], block_size: usize) ->
 /// Splash `Engine::promptReplayBoundary`: the last whole block before the
 /// generation prompt, `(len - max(suffix, 1)) / bs * bs`. A prompt that does
 /// not end with the suffix has a one-token tail.
-pub(crate) fn prompt_replay_boundary(
-    tokens: &[u32],
-    suffix: Option<&[u32]>,
-    block_size: usize,
-) -> usize {
+pub fn prompt_replay_boundary(tokens: &[u32], suffix: Option<&[u32]>, block_size: usize) -> usize {
     let tail = suffix
         .filter(|suffix| !suffix.is_empty() && tokens.ends_with(suffix))
         .map_or(1, <[u32]>::len);

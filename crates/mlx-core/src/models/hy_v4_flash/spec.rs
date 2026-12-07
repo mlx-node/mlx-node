@@ -1476,11 +1476,22 @@ impl DsparkStepper for Dfly2Flat<'_> {
     }
 }
 
-/// Unified per-turn DFly2 DSpark stepper: paged or flat.
-pub(crate) enum Dfly2Stepper<'a> {
-    Paged(Dfly2Paged<'a>),
-    Flat(Dfly2Flat<'a>),
+mod dfly2_stepper_vis {
+    use super::*;
+
+    /// Unified per-turn DFly2 DSpark stepper: paged or flat.
+    #[allow(private_interfaces)]
+    pub enum Dfly2Stepper<'a> {
+        Paged(Dfly2Paged<'a>),
+        Flat(Dfly2Flat<'a>),
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use dfly2_stepper_vis::Dfly2Stepper;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use dfly2_stepper_vis::Dfly2Stepper;
 
 impl DsparkStepper for Dfly2Stepper<'_> {
     fn device_sampled_rows(&self) -> bool {

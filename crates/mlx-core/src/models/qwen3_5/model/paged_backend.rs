@@ -13,19 +13,15 @@ use crate::models::qwen3_5::paged_forward::PrefillTapSink;
 /// The engine owns the channel and hands the probes a `&dyn ChunkSink`,
 /// so the wrapper forwards `.call()` to [`ChunkSink::send`]; the call
 /// mode is meaningless on the mpsc path and is dropped.
-pub(super) struct StreamSender<'a>(pub(super) &'a dyn ChunkSink);
+pub struct StreamSender<'a>(pub &'a dyn ChunkSink);
 
 impl StreamSender<'_> {
-    pub(super) fn call(
-        &self,
-        result: napi::Result<ChatStreamChunk>,
-        _mode: ThreadsafeFunctionCallMode,
-    ) {
+    pub fn call(&self, result: napi::Result<ChatStreamChunk>, _mode: ThreadsafeFunctionCallMode) {
         self.0.send(result);
     }
 
     /// Count one kept token on the request's progress.
-    pub(super) fn count_token(&self) {
+    pub fn count_token(&self) {
         if let Some(progress) = self.0.progress() {
             progress.add_generated(1);
         }
@@ -40,7 +36,7 @@ impl StreamSender<'_> {
 /// post-prefill adapter pools + GDN caches. Created by
 /// `<Qwen35Inner as PagedBackend>::begin_paged_decode`, consumed across
 /// the whole decode loop.
-pub(crate) struct Qwen35PagedDecode<'a> {
+pub struct Qwen35PagedDecode<'a> {
     inner: &'a mut Qwen35Inner,
 }
 
@@ -66,7 +62,7 @@ impl PagedStepModel for Qwen35PagedDecode<'_> {
     const FINAL_TOKEN_POLICY: FinalTokenPolicy = FinalTokenPolicy::AlwaysDrop;
 
     fn paged_step(&mut self, token_id: u32) -> Result<MxArray> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         PAGED_STEPS.with(|steps| steps.set(steps.get() + 1));
         // Pure-Rust eager paged decode step.
         //
@@ -113,23 +109,23 @@ impl PagedStepModel for Qwen35PagedDecode<'_> {
 /// prime resolves (the GDN recurrent state was already populated live / from a
 /// checkpoint / via replay) and `paged_prefill` threads into
 /// `run_paged_prefill_chunk` so the prefill skips re-priming the GDN prefix.
-pub(crate) struct Qwen35PrefixState {
-    pub(super) effective_cached_prefix_len: usize,
-    pub(super) suffix_len: usize,
-    pub(super) full_tokens: Vec<u32>,
-    pub(super) cache_salt: u64,
-    pub(super) gdn_prefix_already_primed: bool,
+pub struct Qwen35PrefixState {
+    pub effective_cached_prefix_len: usize,
+    pub suffix_len: usize,
+    pub full_tokens: Vec<u32>,
+    pub cache_salt: u64,
+    pub gdn_prefix_already_primed: bool,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// Eager paged decode steps run on this thread.
-    pub(crate) static PAGED_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub static PAGED_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl Qwen35PrefixState {
     /// The turn's whole prompt.
-    pub(crate) fn tokens(&self) -> &[u32] {
+    pub fn tokens(&self) -> &[u32] {
         &self.full_tokens
     }
 }
@@ -147,7 +143,7 @@ impl Qwen35Inner {
     /// Normalize and install per-sequence explicit structural prefix
     /// breakpoints for `seq_id`, flooring raw offsets to `block_size` and
     /// retaining strictly positive offsets up to `((prompt_tokens - 1) / bs) * bs`.
-    pub(crate) fn set_seq_prefix_breakpoints_inner(
+    pub fn set_seq_prefix_breakpoints_inner(
         &mut self,
         seq_id: SeqId,
         prompt_tokens: u32,
@@ -171,7 +167,7 @@ impl Qwen35Inner {
 
     /// Return normalized per-sequence structural prefix breakpoints strictly
     /// inside `(cached_prefix, prompt_tokens)` in ascending order.
-    pub(crate) fn extra_prefill_breaks_for_seq(
+    pub fn extra_prefill_breaks_for_seq(
         &self,
         seq_id: SeqId,
         prompt_tokens: u32,
@@ -188,7 +184,7 @@ impl Qwen35Inner {
     /// The `prepare_turn_…` + `prepare_dense_gdn_prefix_state` block that
     /// opens a dense paged turn. `dflash2_hit` is a DFlash2 turn's reusable
     /// prefix: the prepare then books nothing past it.
-    pub(crate) fn prime_dense_prefix(
+    pub fn prime_dense_prefix(
         &mut self,
         plan: &[u32],
         cache_salt: u64,
@@ -350,7 +346,7 @@ impl Qwen35Inner {
     /// `tokens`, as at a turn start; a DFlash2 lane's prefill is tapped and
     /// leaves its draft window in the turn state. Returns the last row's
     /// logits, evaluated.
-    pub(crate) fn replay_dense_serial_lane(
+    pub fn replay_dense_serial_lane(
         &mut self,
         tokens: &[u32],
         cache_salt: u64,
@@ -393,7 +389,7 @@ impl Qwen35Inner {
     /// is released: the live GDN cell goes, the draft ring and context
     /// window go back to the idle lane, the GDN state use ends. Nothing is
     /// published.
-    pub(crate) fn vacate_dense_lane(&mut self) {
+    pub fn vacate_dense_lane(&mut self) {
         self.end_gdn_use(0);
         self.caches = None;
         self.idle_dflash2_lane();
@@ -402,7 +398,7 @@ impl Qwen35Inner {
     /// The prime after the adapter's prepare: the GDN state over
     /// `turn_plan`'s cached prefix, the turn's session state, and the
     /// prefix the prefill continues from.
-    pub(crate) fn finish_dense_prime(
+    pub fn finish_dense_prime(
         &mut self,
         plan: &[u32],
         cache_salt: u64,
@@ -504,14 +500,14 @@ impl Qwen35Inner {
     /// states carry the draft window, and its lane is released at its end.
     /// Live image-derived AR continuations bypass this so they keep seq 0 live
     /// instead of releasing it to restore a parked state.
-    pub(crate) fn draft_lane_turn(&self) -> bool {
+    pub fn draft_lane_turn(&self) -> bool {
         self.dflash2.is_some() && self.active_scheduled_seq.is_none() && !self.live_image_ar_turn
     }
 
     /// Opens the lane's state points once the prime put it at `cached`, on
     /// its image lineage, on a load without a draft (a draft load's turns
     /// open their own).
-    pub(crate) fn open_dense_lane_turn(
+    pub fn open_dense_lane_turn(
         &mut self,
         tokens: &[u32],
         cached: usize,
@@ -541,7 +537,7 @@ impl Qwen35Inner {
 
     /// Whether `seq`'s scheduled text prefill takes the draft-lane path of
     /// [`Self::dense_paged_prefill`], the one that can stop between layers.
-    pub(crate) fn prefill_takes_passes(&self, seq: u32) -> bool {
+    pub fn prefill_takes_passes(&self, seq: u32) -> bool {
         !self.is_moe()
             && self.dflash2.is_some()
             && !self.scheduled_mtp.owners.contains_key(&seq)
@@ -553,7 +549,7 @@ impl Qwen35Inner {
     /// unit with no run and no budget is the one call of
     /// [`Self::dense_paged_prefill_unit`]. A unit short of the prompt's end
     /// gives no logits.
-    pub(crate) fn dense_paged_prefill_pass(
+    pub fn dense_paged_prefill_pass(
         &mut self,
         prefix: &Qwen35PrefixState,
         start: usize,
@@ -667,7 +663,7 @@ impl Qwen35Inner {
     }
 
     /// [`Self::end_prefill_run`] on a path that cannot fail.
-    pub(crate) fn drop_prefill_run(&mut self, seq: u32) {
+    pub fn drop_prefill_run(&mut self, seq: u32) {
         if let Err(error) = self.end_prefill_run(seq) {
             tracing::warn!("Qwen3.5 sequence {seq}: held prefill unit not rolled back: {error}");
             self.paged_gdn_state_dirty = true;
@@ -677,7 +673,7 @@ impl Qwen35Inner {
     /// Drops `seq`'s held prefill unit: a launch in flight goes back to its
     /// start, the lane window and ring back to the sequence. Nothing of the
     /// launch is registered or published.
-    pub(crate) fn end_prefill_run(&mut self, seq: u32) -> Result<()> {
+    pub fn end_prefill_run(&mut self, seq: u32) -> Result<()> {
         let Some(run) = self.prefill_runs.remove(&seq) else {
             return Ok(());
         };
@@ -693,7 +689,7 @@ impl Qwen35Inner {
     /// The paged prefill; with `draft`, the draft context advanced over the
     /// prompt from the same forward's taps. Without one, on a load without
     /// a draft, the turn's state points publish as the chunks reach them.
-    pub(crate) fn dense_paged_prefill(
+    pub fn dense_paged_prefill(
         &mut self,
         suffix_tokens: &[u32],
         prefix: &Qwen35PrefixState,
@@ -715,7 +711,7 @@ impl Qwen35Inner {
 
     /// [`Self::dense_paged_prefill`] whose draft lane unit gives no logits
     /// when `end_output` is unread and it stops short of the prompt's end.
-    pub(crate) fn dense_paged_prefill_unit(
+    pub fn dense_paged_prefill_unit(
         &mut self,
         suffix_tokens: &[u32],
         prefix: &Qwen35PrefixState,
@@ -1590,7 +1586,7 @@ impl Qwen35Inner {
     /// The tokenizer, params and perf flag an image turn decodes with: the
     /// request config under the checkpoint's generation defaults, with the
     /// planned decoder projected in.
-    pub(super) fn vision_turn_params(
+    pub fn vision_turn_params(
         &self,
         args: &WholeTurnArgs<'_>,
     ) -> Result<(Arc<Qwen3Tokenizer>, engine::ChatParams, bool)> {
@@ -1608,10 +1604,7 @@ impl Qwen35Inner {
 
     /// A DFlash2 turn on the pool: the pool window clamps a copy of the
     /// params, then the paged DSpark driver runs it.
-    pub(super) fn paged_dflash2_turn(
-        &mut self,
-        args: &mut WholeTurnArgs<'_>,
-    ) -> Result<TurnOutput> {
+    pub fn paged_dflash2_turn(&mut self, args: &mut WholeTurnArgs<'_>) -> Result<TurnOutput> {
         // When continuing a live image session with a text-only turn, DFlash2
         // releases seq 0 and resumes from an image-keyed parked state. Pre-verify,
         // claim memory for, and stage a covering image-keyed parked state (KV +
@@ -1722,7 +1715,7 @@ impl Qwen35Inner {
     /// hidden states for `begin_mtp_decode`'s committed-history seed; turns
     /// blocked by the MTP acceptance gate leave the speculative lane before
     /// prefill so no prompt hidden buffer is retained.
-    pub(super) fn paged_whole_turn(&mut self, args: &mut WholeTurnArgs<'_>) -> Result<TurnOutput> {
+    pub fn paged_whole_turn(&mut self, args: &mut WholeTurnArgs<'_>) -> Result<TurnOutput> {
         let mut constrained_params = args.params.clone();
         constrained_params.extra_eos_ids = self.gen_defaults.eos_token_ids.clone();
         // MTP acceptance gate: check before prefill so a gated turn neither

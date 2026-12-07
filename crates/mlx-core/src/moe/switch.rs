@@ -325,9 +325,21 @@ impl SwitchProj {
 /// Expert-indexed SwiGLU MLP using [`SwitchLinear`] (`gather_mm`) or
 /// [`QuantizedSwitchLinear`] (`gather_qmm`).
 pub struct SwitchGLU {
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) gate_proj: SwitchProj,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub gate_proj: SwitchProj,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) up_proj: SwitchProj,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub up_proj: SwitchProj,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) down_proj: SwitchProj,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub down_proj: SwitchProj,
 }
 
 impl SwitchGLU {

@@ -16,8 +16,9 @@ use crate::tokenizer::ChatMessage;
 use crate::vision::qwen::processing::QwenImageProcessor;
 use crate::vision::qwen::prompt::expanded_prompt_token_count;
 
-#[cfg(test)]
-pub(crate) type Qwen35MoeInner = crate::models::qwen3_5::model::Qwen35Inner;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub type Qwen35MoeInner = crate::models::qwen3_5::model::Qwen35Inner;
 
 /// Test-only between-turn snapshot of the MoE paged-MTP GDN bookkeeping, read
 /// via [`Qwen35FamilyCommand::MtpPagedGdnStateForTest`]. Serialized behind the

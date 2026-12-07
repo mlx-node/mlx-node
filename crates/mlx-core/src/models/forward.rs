@@ -42,7 +42,7 @@ pub(crate) const PREFILL_STEP_SIZE: i64 = 2048;
 /// Rows one Qwen3.5 paged prefill chunk feeds: `MLX_PAGED_PREFILL_CHUNK_SIZE`
 /// capped at the backend's paged prefill row cap (4096 on CUDA, 2048 on
 /// Metal/Splash).
-pub(crate) fn paged_prefill_chunk_rows() -> usize {
+pub fn paged_prefill_chunk_rows() -> usize {
     let step =
         mlx_paged_attn::prefill_plan::max_prefill_rows(crate::accelerator::cuda_ops_available())
             as usize;

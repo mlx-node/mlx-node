@@ -43,8 +43,8 @@ static ABANDONED_SPEC_TURN_EPILOGUES: AtomicU64 = AtomicU64::new(0);
 /// Observation hook for [`ABANDONED_SPEC_TURN_EPILOGUES`] — the counter a
 /// forked epilogue bumps, so L-EPILOGUE has a reader that does not depend on
 /// `debug_assertions`.
-#[cfg(test)]
-pub(crate) fn abandoned_spec_turn_epilogues() -> u64 {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn abandoned_spec_turn_epilogues() -> u64 {
     ABANDONED_SPEC_TURN_EPILOGUES.load(Ordering::Relaxed)
 }
 
@@ -60,7 +60,7 @@ pub(crate) fn abandoned_spec_turn_epilogues() -> u64 {
 ///
 /// # Scope: this observes the drivers that TAKE a token
 ///
-/// `finish_paged_turn` is `pub(crate)` and is reached directly by
+/// `finish_paged_turn` is `pub` and is reached directly by
 /// `engine::paged_turn::run_paged_turn` and by the continuous-batching
 /// scheduler's per-row epilogue, so holding a token is opt-in rather than a
 /// type-system seal: a driver that mints none still compiles and stays
@@ -77,13 +77,13 @@ pub(crate) fn abandoned_spec_turn_epilogues() -> u64 {
 /// driver, which is a change to those cores, not to this type.
 #[must_use = "a paged speculative turn must exit through SpecTurnEpilogue::{finish, abort}"]
 #[derive(Debug)]
-pub(crate) struct SpecTurnEpilogue {
+pub struct SpecTurnEpilogue {
     seq_id: u32,
     discharged: bool,
 }
 
 impl SpecTurnEpilogue {
-    pub(crate) fn begin(seq_id: u32) -> Self {
+    pub fn begin(seq_id: u32) -> Self {
         Self {
             seq_id,
             discharged: false,
@@ -113,7 +113,7 @@ impl SpecTurnEpilogue {
     }
 
     /// Error exit: release the live request instead of publishing anything.
-    pub(crate) fn abort<B: PagedBackend>(mut self, backend: &mut B) {
+    pub fn abort<B: PagedBackend>(mut self, backend: &mut B) {
         self.discharged = true;
         backend.abort_paged_turn();
     }
@@ -153,7 +153,7 @@ impl Drop for SpecTurnEpilogue {
 /// Not `Clone`/`Copy`: one cycle, one close.
 #[must_use = "an open verify cycle must be closed by SpecPagedCache::commit_cycle"]
 #[derive(Debug)]
-pub(crate) struct VerifyTicket {
+pub struct VerifyTicket {
     seq_id: u32,
     pre_attn_tokens: u64,
     rows: usize,
@@ -169,7 +169,7 @@ impl VerifyTicket {
     /// It takes the pre-cycle frontier as an argument, and both openers
     /// ([`SpecPagedCache::record_verify`] and
     /// [`SpecPagedCache::open_core_write_cycle`]) read that frontier off the
-    /// cache before calling it. Widening this to `pub(crate)` would let a
+    /// cache before calling it. Widening this to `pub` would let a
     /// driver supply a REMEMBERED basis instead, and a basis whose staleness
     /// the row width absorbs passes every check the commit can make — the
     /// commit only ever sees their sum. The test named for this constructor
@@ -184,19 +184,19 @@ impl VerifyTicket {
         }
     }
 
-    pub(crate) fn seq_id(&self) -> u32 {
+    pub fn seq_id(&self) -> u32 {
         self.seq_id
     }
 
     /// The attention frontier the cycle opened at — where a reject-all
     /// commit returns the cursor to.
-    #[cfg(test)]
-    pub(crate) fn pre_attn_tokens(&self) -> u64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn pre_attn_tokens(&self) -> u64 {
         self.pre_attn_tokens
     }
 
     /// Rows the verify write added. The commit's `keep` may not exceed it.
-    pub(crate) fn rows(&self) -> usize {
+    pub fn rows(&self) -> usize {
         self.rows
     }
 }
@@ -321,7 +321,7 @@ impl Drop for VerifyTicket {
 /// on [`SpecTurnEpilogue`] names which paths are observed and which fork is
 /// still live.
 #[allow(dead_code)]
-pub(crate) trait SpecPagedCache {
+pub trait SpecPagedCache {
     /// Reserve block capacity for `rows` rows past `seq_id`'s current
     /// committed frontier WITHOUT advancing any token cursor — the
     /// speculative lookahead region. Called once per cycle: every committed
@@ -540,23 +540,23 @@ fn committed_attn_tokens<C: SpecPagedCache + ?Sized>(
 /// cycle, whatever its basis. Conformance harness for a driver that settles
 /// only post-commit; a driver that settles per chunk at the committed basis
 /// is lawful (see L-SETTLE) and belongs in [`NoDurableSettleInCycle`].
-#[cfg(test)]
-pub(crate) struct NoSettleInCycle<C> {
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct NoSettleInCycle<C> {
     inner: C,
     /// Sequences with an open verify cycle.
     open_cycles: std::collections::HashSet<u32>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl<C> NoSettleInCycle<C> {
-    pub(crate) fn new(inner: C) -> Self {
+    pub fn new(inner: C) -> Self {
         Self {
             inner,
             open_cycles: std::collections::HashSet::new(),
         }
     }
 
-    pub(crate) fn inner(&self) -> &C {
+    pub fn inner(&self) -> &C {
         &self.inner
     }
 
@@ -565,16 +565,18 @@ impl<C> NoSettleInCycle<C> {
     /// family's own core performs it, so it cannot go through the facade.
     /// Only calls made THROUGH the wrapper are checked — a settle issued on
     /// the inner cache escapes the bookkeeping.
-    pub(crate) fn inner_mut(&mut self) -> &mut C {
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
+    pub fn inner_mut(&mut self) -> &mut C {
         &mut self.inner
     }
 
-    pub(crate) fn into_inner(self) -> C {
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
+    pub fn into_inner(self) -> C {
         self.inner
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl<C: SpecPagedCache> SpecPagedCache for NoSettleInCycle<C> {
     fn reserve_lookahead(&mut self, seq_id: u32, rows: usize) -> Result<bool, String> {
         self.inner.reserve_lookahead(seq_id, rows)
@@ -650,33 +652,33 @@ impl<C: SpecPagedCache> SpecPagedCache for NoSettleInCycle<C> {
 ///
 /// A committed-basis settle from a non-durable cache passes through, with
 /// the L-SETTLE proof behind it.
-#[cfg(test)]
-pub(crate) struct NoDurableSettleInCycle<C> {
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct NoDurableSettleInCycle<C> {
     inner: C,
     /// Open cycles, each mapped to the committed frontier it opened at —
     /// the highest basis a settle may name while the cycle is open.
     open_cycles: std::collections::HashMap<u32, u64>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl<C> NoDurableSettleInCycle<C> {
-    pub(crate) fn new(inner: C) -> Self {
+    pub fn new(inner: C) -> Self {
         Self {
             inner,
             open_cycles: std::collections::HashMap::new(),
         }
     }
 
-    pub(crate) fn inner(&self) -> &C {
+    pub fn inner(&self) -> &C {
         &self.inner
     }
 
-    pub(crate) fn into_inner(self) -> C {
+    pub fn into_inner(self) -> C {
         self.inner
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl<C: SpecPagedCache> SpecPagedCache for NoDurableSettleInCycle<C> {
     fn reserve_lookahead(&mut self, seq_id: u32, rows: usize) -> Result<bool, String> {
         self.inner.reserve_lookahead(seq_id, rows)

@@ -298,10 +298,10 @@ pub(crate) fn raw_text_with_reasoning_suppressed(
     )
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// The token ids the last result finalized on this thread decoded.
-    pub(crate) static LAST_GENERATED: std::cell::RefCell<Vec<u32>> =
+    pub static LAST_GENERATED: std::cell::RefCell<Vec<u32>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -358,7 +358,7 @@ pub(crate) fn finalize_chat_result_with(
     parse: impl FnOnce(&str, &FinalizeArgs<'_>) -> (String, Vec<tools::ToolCallResult>, Option<String>),
     scrub: impl FnOnce(&str, &FinalizeArgs<'_>) -> String,
 ) -> Result<ChatResult> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     LAST_GENERATED.with(|last| *last.borrow_mut() = args.generated_tokens.to_vec());
     let text = args
         .tokenizer

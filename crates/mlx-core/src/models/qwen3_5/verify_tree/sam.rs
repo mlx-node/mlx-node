@@ -4,7 +4,7 @@
 
 /// Match metadata reported by [`LookupIndex::match_info`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct LookupMatchInfo {
+pub struct LookupMatchInfo {
     /// Length of the matched suffix (`0` if no match, else `MIN_MATCH..=MAX_MATCH`).
     pub match_len: usize,
     /// Zero-based token index of the earlier occurrence's last token (`0` if no match).
@@ -36,7 +36,7 @@ struct SamEdge {
 /// `[MIN_MATCH, MAX_MATCH]` in amortized O(1) per token (bounded walk of at
 /// most `MAX_MATCH` states even on long runs of one repeated token).
 #[derive(Clone, Debug)]
-pub(crate) struct LookupIndex {
+pub struct LookupIndex {
     tokens: Vec<u32>,
     states: Vec<SamState>,
     edges: Vec<SamEdge>,
@@ -63,22 +63,22 @@ impl Default for LookupIndex {
 
 impl LookupIndex {
     /// Minimum suffix length required to propose lookup continuations.
-    pub(crate) const MIN_MATCH: usize = 3;
+    pub const MIN_MATCH: usize = 3;
     /// Maximum tracked suffix length (bounds per-token walk on repeated tokens).
-    pub(crate) const MAX_MATCH: usize = 64;
+    pub const MAX_MATCH: usize = 64;
     /// Maximum trailing context window retained by the SAM (`128K` tokens),
     /// bounding heap residency to ~16-25 MiB/lane even at 1M context.
-    pub(crate) const MAX_WINDOW_TOKENS: usize = 131_072;
+    pub const MAX_WINDOW_TOKENS: usize = 131_072;
 
     const INITIAL_SLOTS: usize = 1024;
     const NONE: u32 = u32::MAX;
 
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::with_max_window_inner(Self::MAX_WINDOW_TOKENS)
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_max_window(max_window: usize) -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn with_max_window(max_window: usize) -> Self {
         Self::with_max_window_inner(max_window.max(Self::MIN_MATCH + 1))
     }
 
@@ -106,7 +106,7 @@ impl LookupIndex {
     }
 
     /// Total heap allocation capacity (in bytes) currently retained by this index.
-    pub(crate) fn heap_bytes(&self) -> u64 {
+    pub fn heap_bytes(&self) -> u64 {
         (self.tokens.capacity() as u64)
             .saturating_mul(std::mem::size_of::<u32>() as u64)
             .saturating_add(
@@ -124,7 +124,7 @@ impl LookupIndex {
 
     /// Clear all indexed tokens and automaton states, keeping backing allocations
     /// bounded at the initial hash table size.
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.tokens = Vec::new();
         self.states = vec![SamState {
             length: 0,
@@ -141,30 +141,30 @@ impl LookupIndex {
         self.total_len = 0;
     }
 
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.tokens.len()
     }
 
     /// Logical number of tokens observed since `new()` / `reset()`, including
     /// tokens evicted by sliding-window compactions.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn total_len(&self) -> usize {
+    #[allow(dead_code)]
+    pub fn total_len(&self) -> usize {
         self.total_len
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.tokens.is_empty()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn tokens(&self) -> &[u32] {
+    #[allow(dead_code)]
+    pub fn tokens(&self) -> &[u32] {
         &self.tokens
     }
 
     /// Synchronize this index with a request's full logical `history`,
     /// resetting on divergence (truncation or different prefix tail) and
     /// appending only the unseen suffix (compacted to trailing `max_window`).
-    pub(crate) fn sync_history(&mut self, history: &[u32]) {
+    pub fn sync_history(&mut self, history: &[u32]) {
         let synced = self.total_len;
         let diverged = synced > history.len()
             || (synced > 0 && self.tokens.last().copied() != Some(history[synced - 1]));
@@ -180,7 +180,7 @@ impl LookupIndex {
     /// Synchronize this index with `history ++ [anchor]` while preserving O(1)
     /// steady-state behavior across sliding-window compactions past
     /// [`Self::MAX_WINDOW_TOKENS`].
-    pub(crate) fn sync_history_with_anchor(&mut self, history: &[u32], anchor: u32) {
+    pub fn sync_history_with_anchor(&mut self, history: &[u32], anchor: u32) {
         let expected_len = history.len().saturating_add(1);
         let exact_match = self.total_len() == expected_len
             && self.tokens.last().copied() == Some(anchor)
@@ -227,7 +227,7 @@ impl LookupIndex {
         self.total_len = new_total;
     }
 
-    pub(crate) fn append(&mut self, tokens: &[u32]) {
+    pub fn append(&mut self, tokens: &[u32]) {
         if tokens.is_empty() {
             return;
         }
@@ -255,7 +255,7 @@ impl LookupIndex {
         self.total_len = new_total;
     }
 
-    pub(crate) fn push(&mut self, token: u32) {
+    pub fn push(&mut self, token: u32) {
         if self.tokens.len() >= self.rebuild_threshold() {
             let keep_old = self.max_window.saturating_sub(1);
             let old_start = self.tokens.len().saturating_sub(keep_old);
@@ -385,7 +385,7 @@ impl LookupIndex {
         }
     }
 
-    pub(crate) fn match_info(&self) -> LookupMatchInfo {
+    pub fn match_info(&self) -> LookupMatchInfo {
         if self.match_len == 0 {
             return LookupMatchInfo::default();
         }
@@ -399,7 +399,7 @@ impl LookupIndex {
 
     /// Borrow up to `max_count` predicted continuation tokens following the
     /// matched earlier occurrence. Empty when no match exists.
-    pub(crate) fn proposal_slice(&self, max_count: usize) -> &[u32] {
+    pub fn proposal_slice(&self, max_count: usize) -> &[u32] {
         if self.match_len == 0 || max_count == 0 {
             return &[];
         }
@@ -412,7 +412,7 @@ impl LookupIndex {
     }
 
     /// Up to `max_count` predicted continuation tokens following the current suffix.
-    pub(crate) fn proposals(&self, max_count: usize) -> Vec<u32> {
+    pub fn proposals(&self, max_count: usize) -> Vec<u32> {
         self.proposal_slice(max_count).to_vec()
     }
 
@@ -478,7 +478,7 @@ impl LookupIndex {
 /// How a lookup proposal compares with the draft's top-K candidates at its depth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub(crate) enum LookupAgreement {
+pub enum LookupAgreement {
     /// Matches the draft's most likely candidate at this depth.
     Top = 0,
     /// Appears among the draft's other top-K candidates at this depth.
@@ -492,7 +492,7 @@ pub(crate) enum LookupAgreement {
 /// Outcome of a lookup chain verified in one decode cycle, fed to
 /// [`LookupAcceptance::observe`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct LookupOutcome {
+pub struct LookupOutcome {
     /// Agreement of each lookup chain token that was verified, in depth order.
     pub verified: Vec<LookupAgreement>,
     /// Number of verified lookup tokens accepted before the first rejection.
@@ -509,7 +509,7 @@ struct AcceptanceCount {
 /// combining Splash's trace-fitted prior table with exponentially decayed
 /// online counts (greedy and sampled lanes tracked separately).
 #[derive(Clone, Debug)]
-pub(crate) struct LookupAcceptance {
+pub struct LookupAcceptance {
     counts: [[[[AcceptanceCount; Self::AGREEMENTS]; Self::DEPTH_BUCKETS]; Self::LENGTH_BUCKETS]; 2],
 }
 
@@ -520,15 +520,15 @@ impl Default for LookupAcceptance {
 }
 
 impl LookupAcceptance {
-    pub(crate) const LENGTH_BUCKETS: usize = 6;
-    pub(crate) const DEPTH_BUCKETS: usize = 6;
-    pub(crate) const AGREEMENTS: usize = 4;
-    pub(crate) const PRIOR_LABELS: f64 = 4.0;
-    pub(crate) const HALF_LIFE: f64 = 4096.0;
+    pub const LENGTH_BUCKETS: usize = 6;
+    pub const DEPTH_BUCKETS: usize = 6;
+    pub const AGREEMENTS: usize = 4;
+    pub const PRIOR_LABELS: f64 = 4.0;
+    pub const HALF_LIFE: f64 = 4096.0;
 
     /// Splash `LookupAcceptance::kPrior` (`[length_bucket][depth_bucket][agreement]`),
     /// fitted on 161,360 greedy decode labels across Qwen3.8-27B and Qwen3.6-35B-A3B.
-    pub(crate) const PRIOR: [[[f32; Self::AGREEMENTS]; Self::DEPTH_BUCKETS]; Self::LENGTH_BUCKETS] = [
+    pub const PRIOR: [[[f32; Self::AGREEMENTS]; Self::DEPTH_BUCKETS]; Self::LENGTH_BUCKETS] = [
         // length = 3
         [
             [0.966, 0.214, 0.125, 0.648],
@@ -585,7 +585,7 @@ impl LookupAcceptance {
         ],
     ];
 
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             counts: [[[[AcceptanceCount::default(); Self::AGREEMENTS]; Self::DEPTH_BUCKETS];
                 Self::LENGTH_BUCKETS]; 2],
@@ -594,7 +594,7 @@ impl LookupAcceptance {
 
     /// Bucket index for match length (`3`, `4..=7`, `8..=15`, `16..=31`, `32..=63`, `>=64`).
     #[inline]
-    pub(crate) fn length_bucket(length: usize) -> usize {
+    pub fn length_bucket(length: usize) -> usize {
         debug_assert!(length >= LookupIndex::MIN_MATCH);
         let bit_width = (usize::BITS - length.leading_zeros()) as usize;
         bit_width.saturating_sub(2).min(Self::LENGTH_BUCKETS - 1)
@@ -602,14 +602,14 @@ impl LookupAcceptance {
 
     /// Bucket index for 0-based proposal depth (`0`, `1`, `2..=3`, `4..=7`, `8..=15`, `>=16`).
     #[inline]
-    pub(crate) fn depth_bucket(depth: usize) -> usize {
+    pub fn depth_bucket(depth: usize) -> usize {
         let bit_width = (usize::BITS - depth.leading_zeros()) as usize;
         bit_width.min(Self::DEPTH_BUCKETS - 1)
     }
 
     /// Estimated conditional acceptance rate for a lookup token at 0-based
     /// `depth` past the anchor, copied from a match of `match_len` tokens.
-    pub(crate) fn rate(
+    pub fn rate(
         &self,
         samples: bool,
         match_len: usize,
@@ -628,7 +628,7 @@ impl LookupAcceptance {
     }
 
     /// Update decayed online counts from one verified lookup chain outcome.
-    pub(crate) fn observe(
+    pub fn observe(
         &mut self,
         samples: bool,
         match_len: usize,

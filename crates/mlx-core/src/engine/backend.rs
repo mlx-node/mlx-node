@@ -1787,39 +1787,48 @@ pub trait PagedBackend: ChatBackend {
     }
 }
 
-/// Per-turn setup the engine hands to [`MtpBackend::begin_mtp_decode`].
-///
-/// MTP propose/verify turn constants used to construct its per-turn stepper. The
-/// per-cycle scratch (snapshot / GDN tape / stashed replay error) does
-/// NOT live here: it becomes STRUCT FIELDS of the concrete
-/// [`MtpStepper`], so the GDN tape never crosses the trait boundary.
-///
-pub(crate) struct MtpTurnSetup<'a> {
-    /// Post-final-norm hidden state for every prefilled prompt token,
-    /// `[1, prefill_len, hidden]`. `Some` only when the MTP prefill ran the
-    /// hidden-emitting forward; consumed ONCE by
-    /// [`MtpBackend::begin_mtp_decode`] to commit the prompt prefix into the
-    /// drafter's committed-history cache (v2). `None` ⇒ no prompt seed.
-    pub prompt_hidden: Option<&'a MxArray>,
-    /// The exact prompt token ids whose hiddens `prompt_hidden` holds —
-    /// `prompt_hidden.shape(1) == prompt_hidden_ids.len()`. `Some` iff
-    /// `prompt_hidden` is `Some`.
-    pub prompt_hidden_ids: Option<&'a [u32]>,
-    /// The first generated token (sampled from the prefill logits BEFORE the
-    /// turn). Already materialized — the prompt seed appends it to the
-    /// committed run `[prompt_ids[1..], y]`. == the eager block's
-    /// `y.item_at_int32(0)` read.
-    pub first_sampled_token: u32,
-    /// Speculative lookahead margin, in target-cache rows:
-    /// `engine::mtp_turn::turn_lookahead_rows` of the backend's
-    /// [`crate::engine::plan::SpeculativePlan`] (I1 — the plan property is
-    /// the single source; consumers never re-derive `depth + 1`). A paged
-    /// stepper reserves this many rows past the prompt cursor in
-    /// `begin_mtp_decode` so verify writes land in pre-reserved blocks. `0`
-    /// ⇒ the backend declares no speculative plan: no margin is defined and
-    /// nothing is reserved (flat steppers ignore the field entirely).
-    pub lookahead_rows: usize,
+mod mtp_turn_setup_vis {
+    use super::*;
+
+    /// Per-turn setup the engine hands to [`MtpBackend::begin_mtp_decode`].
+    ///
+    /// MTP propose/verify turn constants used to construct its per-turn stepper. The
+    /// per-cycle scratch (snapshot / GDN tape / stashed replay error) does
+    /// NOT live here: it becomes STRUCT FIELDS of the concrete
+    /// [`MtpStepper`], so the GDN tape never crosses the trait boundary.
+    pub struct MtpTurnSetup<'a> {
+        /// Post-final-norm hidden state for every prefilled prompt token,
+        /// `[1, prefill_len, hidden]`. `Some` only when the MTP prefill ran the
+        /// hidden-emitting forward; consumed ONCE by
+        /// [`MtpBackend::begin_mtp_decode`] to commit the prompt prefix into the
+        /// drafter's committed-history cache (v2). `None` ⇒ no prompt seed.
+        pub prompt_hidden: Option<&'a MxArray>,
+        /// The exact prompt token ids whose hiddens `prompt_hidden` holds —
+        /// `prompt_hidden.shape(1) == prompt_hidden_ids.len()`. `Some` iff
+        /// `prompt_hidden` is `Some`.
+        pub prompt_hidden_ids: Option<&'a [u32]>,
+        /// The first generated token (sampled from the prefill logits BEFORE the
+        /// turn). Already materialized — the prompt seed appends it to the
+        /// committed run `[prompt_ids[1..], y]`. == the eager block's
+        /// `y.item_at_int32(0)` read.
+        pub first_sampled_token: u32,
+        /// Speculative lookahead margin, in target-cache rows:
+        /// `engine::mtp_turn::turn_lookahead_rows` of the backend's
+        /// [`crate::engine::plan::SpeculativePlan`] (I1 — the plan property is
+        /// the single source; consumers never re-derive `depth + 1`). A paged
+        /// stepper reserves this many rows past the prompt cursor in
+        /// `begin_mtp_decode` so verify writes land in pre-reserved blocks. `0`
+        /// ⇒ the backend declares no speculative plan: no margin is defined and
+        /// nothing is reserved (flat steppers ignore the field entirely).
+        pub lookahead_rows: usize,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use mtp_turn_setup_vis::MtpTurnSetup;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use mtp_turn_setup_vis::MtpTurnSetup;
 
 /// Sub-trait of [`ChatBackend`] for families whose MTP speculative-decode
 /// whole turn flows through the engine-owned propose/verify loop.
@@ -1836,30 +1845,33 @@ pub(crate) struct MtpTurnSetup<'a> {
 /// The stepper borrows `&mut self` for the whole turn (the analog of
 /// [`PagedBackend::PagedDecode`] / [`ChatBackend::Decode`]) and holds the
 /// per-cycle snapshot/tape/replay-error as its own fields.
-pub(crate) trait MtpBackend: ChatBackend {
-    /// Per-turn MTP propose/verify stepper. Borrows `&mut self` for the
-    /// whole decode loop. The per-cycle GDN tape / linear-cache snapshot /
-    /// stashed replay error live as STRUCT FIELDS of the concrete stepper
-    /// (declaration order == teardown order).
-    type MtpDecode<'a>: MtpStepper
-    where
-        Self: 'a;
+mod mtp_backend_vis {
+    use super::*;
 
-    /// Build the per-turn MTP stepper (the analog of
-    /// [`PagedBackend::begin_paged_decode`]). Captures the turn constants
-    /// (embedding weight, requested depth, the per-cycle scratch cells)
-    /// into the returned stepper, which then drives the engine-owned
-    /// `run_mtp_turn` propose/verify loop.
-    fn begin_mtp_decode(&mut self, setup: &MtpTurnSetup<'_>) -> Result<Self::MtpDecode<'_>>;
+    /// Sub-trait of [`ChatBackend`] for families whose MTP speculative-decode
+    /// whole turn flows through the engine-owned propose/verify loop.
+    ///
+    /// Split out of [`ChatBackend`] because the GAT (`type MtpDecode<'a>`) has
+    /// no stable trait-level default — a family opts in by implementing this
+    /// trait (+ [`MtpStepper`] for its stepper) and delegating
+    /// `ChatBackend::run_speculative_turn` to `run_mtp_turn(self, args)`;
+    /// MTP-less families do not implement it.
+    pub trait MtpBackend: ChatBackend {
+        type MtpDecode<'a>: MtpStepper
+        where
+            Self: 'a;
 
-    /// Record a completed depth-1 turn's first-draft acceptance COUNTS
-    /// (accepted / attempted at draft slot 0). The engine's `run_mtp_turn`
-    /// calls this on the normal completion path for depth-1 turns only
-    /// (see `mtp_decode::mtp_accept_gate_enabled`); the family AGGREGATES
-    /// the counts across turns so the gate's confidence-aware decision has
-    /// a growing sample. Default: no-op.
-    fn record_turn_mtp_acceptance(&mut self, _accepted: u64, _attempted: u64) {}
+        fn begin_mtp_decode(&mut self, setup: &MtpTurnSetup<'_>) -> Result<Self::MtpDecode<'_>>;
+
+        fn record_turn_mtp_acceptance(&mut self, _accepted: u64, _attempted: u64) {}
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use mtp_backend_vis::MtpBackend;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use mtp_backend_vis::MtpBackend;
 
 mod spec_traits_vis {
     use super::*;
@@ -2096,19 +2108,26 @@ pub use spec_traits_vis::{MtpStepper, SpecFrontier};
 /// and overriding `ChatBackend::run_speculative_turn` to call `run_dspark_turn`;
 /// DSpark-less families do not implement it. Production implementation:
 /// gemma4 (`models::gemma4::dspark_decode`).
-pub(crate) trait DsparkBackend: ChatBackend {
-    /// Per-turn DSpark propose/verify stepper. Borrows `&mut self` for the
-    /// whole decode loop (the analog of [`MtpBackend::MtpDecode`]).
-    type DsparkDecode<'a>: DsparkStepper
-    where
-        Self: 'a;
+mod dspark_backend_vis {
+    use super::*;
 
-    /// Build the per-turn DSpark stepper (the analog of
-    /// [`MtpBackend::begin_mtp_decode`]). Captures the turn constants (draft
-    /// model handle, target tap, block size) into the returned stepper,
-    /// which then drives the engine-owned `run_dspark_turn` loop.
-    fn begin_dspark_decode(&mut self, block_size: usize) -> Result<Self::DsparkDecode<'_>>;
+    /// Sub-trait of [`ChatBackend`] for families whose DSpark (draft-model)
+    /// speculative-decode whole turn flows through the engine-owned
+    /// propose/verify loop [`crate::engine::dspark_turn::run_dspark_turn`].
+    pub trait DsparkBackend: ChatBackend {
+        type DsparkDecode<'a>: DsparkStepper
+        where
+            Self: 'a;
+
+        fn begin_dspark_decode(&mut self, block_size: usize) -> Result<Self::DsparkDecode<'_>>;
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use dspark_backend_vis::DsparkBackend;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use dspark_backend_vis::DsparkBackend;
 
 /// The selector rows a device draw used, one per proposal: candidate ids
 /// `[L, K]` i32 and their probabilities `[L, K]` f32.
@@ -2590,58 +2609,71 @@ pub trait DsparkStepper {
 /// Implemented only by the trainable families' `*Inner` structs;
 /// inference-only families carry no training arm.
 ///
-/// The `Bump`/`Set`/`Reset` commands need NO trait method — they operate
-/// directly on [`Self::training_state_mut`] in the handler.
-pub(crate) trait TrainBackend {
-    /// Mutable access to the model thread's training state — the
-    /// `Option<ModelThreadTrainingState>` field every trainable `*Inner`
-    /// owns. Drives the inline `Bump`/`Set`/`Reset` command arms.
-    fn training_state_mut(
-        &mut self,
-    ) -> &mut Option<crate::training_state::ModelThreadTrainingState>;
+mod train_backend_vis {
+    use super::*;
 
-    /// Set up optimizer + training state on the model thread.
-    fn init_training_sync(
-        &mut self,
-        config: Box<crate::grpo::engine::GRPOEngineConfig>,
-        model_type: crate::training_model::ModelType,
-    ) -> Result<()>;
+    /// The `Bump`/`Set`/`Reset` commands need NO trait method — they operate
+    /// directly on [`Self::training_state_mut`] in the handler.
+    pub trait TrainBackend {
+        /// Mutable access to the model thread's training state — the
+        /// `Option<ModelThreadTrainingState>` field every trainable `*Inner`
+        /// owns. Drives the inline `Bump`/`Set`/`Reset` command arms.
+        fn training_state_mut(
+            &mut self,
+        ) -> &mut Option<crate::training_state::ModelThreadTrainingState>;
 
-    /// Generate a group of completions for the next GRPO training step.
-    fn generate_for_training_thread_sync(
-        &mut self,
-        prompts: Vec<Vec<crate::tokenizer::ChatMessage>>,
-        group_size: usize,
-        gen_config: crate::models::qwen3::GenerationConfig,
-        enable_thinking: Option<bool>,
-        tools: Option<Vec<crate::tokenizer::ToolDefinition>>,
-    ) -> Result<crate::training_model::GenerationPlainData>;
+        /// Set up optimizer + training state on the model thread.
+        fn init_training_sync(
+            &mut self,
+            config: Box<crate::grpo::engine::GRPOEngineConfig>,
+            model_type: crate::training_model::ModelType,
+        ) -> Result<()>;
 
-    /// Run one GRPO training step.
-    fn train_step_grpo_sync(
-        &mut self,
-        rewards: Vec<f64>,
-        group_size: i32,
-        loss_config: crate::grpo::loss::GRPOLossConfig,
-        valid_indices: Option<Vec<usize>>,
-    ) -> Result<crate::training_model::TrainStepPlainMetrics>;
+        /// Generate a group of completions for the next GRPO training step.
+        #[cfg_attr(feature = "test-hooks", allow(private_interfaces))]
+        fn generate_for_training_thread_sync(
+            &mut self,
+            prompts: Vec<Vec<crate::tokenizer::ChatMessage>>,
+            group_size: usize,
+            gen_config: crate::models::qwen3::GenerationConfig,
+            enable_thinking: Option<bool>,
+            tools: Option<Vec<crate::tokenizer::ToolDefinition>>,
+        ) -> Result<crate::training_model::GenerationPlainData>;
 
-    /// Run one SFT training step.
-    fn train_step_sft_sync(
-        &mut self,
-        input_ids: Vec<i32>,
-        input_shape: Vec<i64>,
-        labels: Vec<i32>,
-        labels_shape: Vec<i64>,
-        config: crate::sft::engine::SftEngineConfig,
-    ) -> Result<crate::training_model::TrainStepPlainMetrics>;
+        /// Run one GRPO training step.
+        #[cfg_attr(feature = "test-hooks", allow(private_interfaces))]
+        fn train_step_grpo_sync(
+            &mut self,
+            rewards: Vec<f64>,
+            group_size: i32,
+            loss_config: crate::grpo::loss::GRPOLossConfig,
+            valid_indices: Option<Vec<usize>>,
+        ) -> Result<crate::training_model::TrainStepPlainMetrics>;
 
-    /// Persist the optimizer state.
-    fn save_optimizer_state_sync(&self, path: String) -> Result<()>;
+        /// Run one SFT training step.
+        #[cfg_attr(feature = "test-hooks", allow(private_interfaces))]
+        fn train_step_sft_sync(
+            &mut self,
+            input_ids: Vec<i32>,
+            input_shape: Vec<i64>,
+            labels: Vec<i32>,
+            labels_shape: Vec<i64>,
+            config: crate::sft::engine::SftEngineConfig,
+        ) -> Result<crate::training_model::TrainStepPlainMetrics>;
 
-    /// Restore the optimizer state.
-    fn load_optimizer_state_sync(&mut self, path: String) -> Result<()>;
+        /// Persist the optimizer state.
+        fn save_optimizer_state_sync(&self, path: String) -> Result<()>;
+
+        /// Restore the optimizer state.
+        fn load_optimizer_state_sync(&mut self, path: String) -> Result<()>;
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use train_backend_vis::TrainBackend;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use train_backend_vis::TrainBackend;
 
 #[cfg(test)]
 mod tests {

@@ -16,7 +16,7 @@ use crate::transformer::paged_kv_cache_adapter::{
 };
 
 /// A parked turn's restore.
-pub(crate) struct Qwen35Restore {
+pub struct Qwen35Restore {
     phase: Phase,
     cache_salt: u64,
     /// A second read was started (one at most).
@@ -50,13 +50,13 @@ enum Landing {
 
 impl Qwen35Restore {
     /// The data the landing needs is in place.
-    pub(crate) fn lands(&self) -> bool {
+    pub fn lands(&self) -> bool {
         !matches!(self.phase, Phase::Reading(_))
     }
 
     /// Test-only: the blocks uploaded so far, and whether the chain landed.
-    #[cfg(test)]
-    pub(crate) fn progress_for_test(&self) -> (usize, bool) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn progress_for_test(&self) -> (usize, bool) {
         match &self.phase {
             Phase::Reading(prefetch) => (prefetch.stats().uploaded_blocks, false),
             Phase::Landed(prefetch) => (prefetch.restored_blocks(), true),
@@ -64,7 +64,7 @@ impl Qwen35Restore {
         }
     }
 
-    pub(crate) fn held_blocks(&self) -> u32 {
+    pub fn held_blocks(&self) -> u32 {
         match &self.phase {
             Phase::Reading(prefetch) | Phase::Landed(prefetch) => prefetch.held_blocks(),
             Phase::Lost | Phase::Cold => 0,
@@ -72,25 +72,25 @@ impl Qwen35Restore {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// Each restore poll waits for its reader's last chunk first.
-    pub(crate) static AWAIT_READERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub static AWAIT_READERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The next landings are refused memory, as a claim the ledger makes
     /// wait for what lands.
-    pub(crate) static REFUSED_LANDINGS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub static REFUSED_LANDINGS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Second reads started, and landings that primed cold.
-    pub(crate) static RETRIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    pub(crate) static COLD_LANDINGS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub static RETRIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub static COLD_LANDINGS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 fn count(counter: &'static std::thread::LocalKey<std::cell::Cell<u32>>) {
     counter.with(|count| count.set(count.get() + 1));
 }
 
 /// A landing [`REFUSED_LANDINGS`] refuses, as its prime's claim would be.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 fn scripted_landing_refusal() -> Result<()> {
     let refused = REFUSED_LANDINGS.with(|left| {
         let refused = left.get() > 0;
@@ -117,7 +117,7 @@ impl Qwen35Inner {
     /// the tier parks while the chain is read. Anything else primes as a
     /// lone start does: no reuse, a whole-turn draft prime, media or
     /// rope-delta lineage, a live continuation, no state tier.
-    pub(crate) fn prepare_parked_prefix(
+    pub fn prepare_parked_prefix(
         &mut self,
         seq_id: SeqId,
         tokens: &[u32],
@@ -313,12 +313,12 @@ impl Qwen35Inner {
         prefetch.mark_retried();
         restore.retried = true;
         restore.phase = Phase::Reading(prefetch);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         count(&RETRIES);
     }
 
     /// One poll of a parked restore's read within the pass's `uploads`.
-    pub(crate) fn poll_parked_restore(
+    pub fn poll_parked_restore(
         &mut self,
         restore: &mut Qwen35Restore,
         uploads: &mut RestoreUploadBudget,
@@ -326,7 +326,7 @@ impl Qwen35Inner {
         let Phase::Reading(prefetch) = &mut restore.phase else {
             return Ok(None);
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if AWAIT_READERS.with(std::cell::Cell::get) {
             prefetch.await_reader_for_test();
         }
@@ -354,7 +354,7 @@ impl Qwen35Inner {
     /// sequence active and its admission context installed. `Ok(None)`:
     /// it stays parked (a second read started, or the state read would
     /// wait for the staging buffer).
-    pub(crate) fn land_parked_restore(
+    pub fn land_parked_restore(
         &mut self,
         seq_id: SeqId,
         restore: &mut Qwen35Restore,
@@ -406,7 +406,7 @@ impl Qwen35Inner {
             .ok_or_else(|| Error::from_reason("a parked restore lost its paged adapter"))?;
         let (path, prefix) = match landing {
             Landing::Cold => {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 {
                     scripted_landing_refusal()?;
                     count(&COLD_LANDINGS);
@@ -426,7 +426,7 @@ impl Qwen35Inner {
                 ("armed", primed?)
             }
             Landing::Plain | Landing::Read(_) => {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 scripted_landing_refusal()?;
                 let prefix =
                     self.prime_prefix_state(tokens, true, block_size as usize, &[], salt)?;
@@ -474,7 +474,7 @@ impl Qwen35Inner {
         block_size: usize,
         cache_salt: u64,
     ) -> Result<Qwen35PrefixState> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         scripted_landing_refusal()?;
         self.prime_prefix_state(tokens, true, block_size, &[], cache_salt)
     }

@@ -134,6 +134,7 @@ const REQUIRED_PER_LAYER_MOE_MLP: [&str; 8] = [
 /// projections are shared verbatim with the dense set
 /// ([`crate::models::qwen3_5::persistence::MTP_LAYER_LINEAR_SUFFIXES`]); the MLP
 /// entries are the MoE expert/router/shared-expert linears.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) const MTP_MOE_LAYER_LINEAR_SUFFIXES: [&str; 12] = [
     // Attention (same as dense MTP).
     "self_attn.q_proj",
@@ -141,6 +142,22 @@ pub(crate) const MTP_MOE_LAYER_LINEAR_SUFFIXES: [&str; 12] = [
     "self_attn.v_proj",
     "self_attn.o_proj",
     // MoE MLP: experts, router gate, shared expert + its gate.
+    "mlp.switch_mlp.gate_proj",
+    "mlp.switch_mlp.up_proj",
+    "mlp.switch_mlp.down_proj",
+    "mlp.gate",
+    "mlp.shared_expert.gate_proj",
+    "mlp.shared_expert.up_proj",
+    "mlp.shared_expert.down_proj",
+    "mlp.shared_expert_gate",
+];
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const MTP_MOE_LAYER_LINEAR_SUFFIXES: [&str; 12] = [
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
     "mlp.switch_mlp.gate_proj",
     "mlp.switch_mlp.up_proj",
     "mlp.switch_mlp.down_proj",
@@ -204,7 +221,18 @@ pub fn reprefix_drafter_key(key: &str) -> String {
 /// re-prefixed). Longest-first is strictly safe for the generic body strips
 /// too: a longer match is only attempted before the shorter ones, so the
 /// existing double-wrap `model.language_model.` handling is preserved.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn strip_wrapper_prefix(key: &str) -> &str {
+    strip_wrapper_prefix_impl(key)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn strip_wrapper_prefix(key: &str) -> &str {
+    strip_wrapper_prefix_impl(key)
+}
+
+fn strip_wrapper_prefix_impl(key: &str) -> &str {
     key.strip_prefix("model.language_model.model.")
         .or_else(|| key.strip_prefix("model.language_model."))
         .or_else(|| key.strip_prefix("language_model.model."))
@@ -385,7 +413,26 @@ fn validate_drafter_text_config_variant(
 /// `.weight`s no `.scales` is required, so plain dense checkpoints are
 /// unaffected. If a `.weight`'s dtype cannot be read, it is treated
 /// conservatively as non-quantized (no extra `.scales` requirement).
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn missing_required_mtp_keys(
+    params: &HashMap<String, MxArray>,
+    body: DrafterBodyVariant,
+    n_mtp_layers: i32,
+) -> Vec<String> {
+    missing_required_mtp_keys_impl(params, body, n_mtp_layers)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn missing_required_mtp_keys(
+    params: &HashMap<String, MxArray>,
+    body: DrafterBodyVariant,
+    n_mtp_layers: i32,
+) -> Vec<String> {
+    missing_required_mtp_keys_impl(params, body, n_mtp_layers)
+}
+
+fn missing_required_mtp_keys_impl(
     params: &HashMap<String, MxArray>,
     body: DrafterBodyVariant,
     n_mtp_layers: i32,

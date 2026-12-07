@@ -10,21 +10,25 @@ use super::disk::{copying_ahead_bytes, persist_point};
 use super::paged::DFlash2States;
 use super::store::EntryId;
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) use crate::disk_tier::state_disk::WriteBehind;
-#[cfg(test)]
-pub(crate) use crate::disk_tier::state_disk::{
-    DELAY_SECONDS, MINIMUM_TOKENS, Stop, WriteBehindSnapshot,
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use crate::disk_tier::state_disk::{
+    DELAY_SECONDS, MINIMUM_TOKENS, Stop, WriteBehind, WriteBehindSnapshot,
 };
+#[cfg(all(test, not(feature = "test-hooks")))]
+pub(crate) use crate::disk_tier::state_disk::{DELAY_SECONDS, Stop};
 
 /// Splash `WriteBehind::published`: an ordinary point published or reused
 /// `tokens` deep at `now`. Nothing while the tier takes no writes.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn published(states: &mut DFlash2States, id: EntryId, tokens: u32, now: f64) {
+pub fn published(states: &mut DFlash2States, id: EntryId, tokens: u32, now: f64) {
     published_with_head(states, id, tokens, now, false);
 }
 
 /// [`published`] with persistent prompt-head flag `head`.
-pub(crate) fn published_with_head(
+pub fn published_with_head(
     states: &mut DFlash2States,
     id: EntryId,
     tokens: u32,
@@ -43,7 +47,7 @@ pub(crate) fn published_with_head(
 
 /// Splash `WriteBehind::run`: steps the points due at `now` and not in use,
 /// in publication order, unless a claim waits for memory on its way back.
-pub(crate) fn run<T: DFlash2Target>(
+pub fn run<T: DFlash2Target>(
     target: &mut T,
     now: f64,
     demand_bytes: u64,
@@ -73,7 +77,7 @@ pub(crate) fn run<T: DFlash2Target>(
 /// Splash `WriteBehind::flush` at a clean stop: a persistent tier copies
 /// every waiting point, newest first, whether due, in use or demanded,
 /// until each is durable or given up.
-pub(crate) fn flush<T: DFlash2Target>(target: &mut T) -> bool {
+pub fn flush<T: DFlash2Target>(target: &mut T) -> bool {
     let Some(disk) = target.dflash2_states_mut().disk.as_mut() else {
         return true;
     };
@@ -119,6 +123,3 @@ fn demanded<T: DFlash2Target>(target: &T, demand_bytes: u64) -> bool {
     }
     true
 }
-
-#[cfg(test)]
-mod tests;

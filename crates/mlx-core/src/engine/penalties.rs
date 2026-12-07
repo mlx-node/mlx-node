@@ -590,7 +590,7 @@ impl ReasoningTracker {
     }
 
     /// The turn's thinking as it stands.
-    pub(crate) fn outcome(&self) -> ReasoningOutcome {
+    pub fn outcome(&self) -> ReasoningOutcome {
         let close = if !self.started_in_thinking || self.end.is_empty() {
             None
         } else if self.in_thinking {

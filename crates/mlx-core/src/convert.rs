@@ -7926,10 +7926,21 @@ fn sym8_eligible(array: &MxArray) -> Result<bool> {
 /// that at load time. Also used by the CLEF loader's sym8 residency pre-pass
 /// (`qwen3_5::persistence::apply_clef_residency`), so the two emit the same
 /// storage.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn sym8_quantize_store(
     array: &MxArray,
     key_for_error: &str,
 ) -> Result<(MxArray, MxArray)> {
+    sym8_quantize_store_impl(array, key_for_error)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn sym8_quantize_store(array: &MxArray, key_for_error: &str) -> Result<(MxArray, MxArray)> {
+    sym8_quantize_store_impl(array, key_for_error)
+}
+
+fn sym8_quantize_store_impl(array: &MxArray, key_for_error: &str) -> Result<(MxArray, MxArray)> {
     let mut out_q: *mut mlx_sys::mlx_array = std::ptr::null_mut();
     let mut out_s: *mut mlx_sys::mlx_array = std::ptr::null_mut();
     let ok =

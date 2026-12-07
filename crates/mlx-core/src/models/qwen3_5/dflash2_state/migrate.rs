@@ -17,13 +17,13 @@ use super::disk::{TierLoad, lineage_keys, tier_identity};
 use super::store::Lineage;
 
 /// The page of the source store.
-pub(crate) const SOURCE_BLOCK: u32 = 16;
+pub const SOURCE_BLOCK: u32 = 16;
 
 /// The cache identity text of the source store's pool.
-pub(crate) const SOURCE_CACHE_IDENTITY: &str = "Int8";
+pub const SOURCE_CACHE_IDENTITY: &str = "Int8";
 
 /// The page of the new store: two source blocks.
-pub(crate) const PAGE_BLOCK: u32 = 32;
+pub const PAGE_BLOCK: u32 = 32;
 
 /// The `cache_dtype` of an int8 block's layout.
 const INT8_LAYOUT: &str = "Int8";
@@ -37,48 +37,48 @@ const SCALE_BYTES: usize = 4;
 /// The persistent identity of the store the same load wrote with a
 /// block-16 pool of identity `Int8`: the load's own files and config bytes
 /// as they are hashed, only the page and the identity text changed.
-pub(crate) fn source_identity(load: &TierLoad<'_>) -> Option<PersistentIdentity> {
+pub fn source_identity(load: &TierLoad<'_>) -> Option<PersistentIdentity> {
     tier_identity(load, SOURCE_BLOCK, SOURCE_CACHE_IDENTITY)
 }
 
 /// The fingerprints a conversion reads and writes under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Fingerprints {
+pub struct Fingerprints {
     /// The source store's KV blocks.
-    pub(crate) source_kv: ColdCacheFingerprint,
+    pub source_kv: ColdCacheFingerprint,
     /// The new store's pages and fragments.
-    pub(crate) kv: ColdCacheFingerprint,
+    pub kv: ColdCacheFingerprint,
     /// The new store's state objects.
-    pub(crate) state: ColdCacheFingerprint,
+    pub state: ColdCacheFingerprint,
 }
 
 /// One page of the new store and the two source blocks it is made of.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PagePlan {
-    pub(crate) key: ColdCacheKey,
-    pub(crate) sources: [ColdCacheKey; 2],
+pub struct PagePlan {
+    pub key: ColdCacheKey,
+    pub sources: [ColdCacheKey; 2],
     /// The page's first row in the state.
-    pub(crate) row: usize,
+    pub row: usize,
 }
 
 /// The 16 rows of a state past its last whole page, from the state's last
 /// source block.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FragmentPlan {
-    pub(crate) key: ColdCacheKey,
-    pub(crate) source: ColdCacheKey,
-    pub(crate) row: usize,
+pub struct FragmentPlan {
+    pub key: ColdCacheKey,
+    pub source: ColdCacheKey,
+    pub row: usize,
 }
 
 /// What one source state becomes in the new store.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct StatePlan {
-    pub(crate) rows: usize,
+pub struct StatePlan {
+    pub rows: usize,
     /// The label's image keys per 32-token page (the part page included).
-    pub(crate) extra_keys: Vec<Vec<u64>>,
-    pub(crate) pages: Vec<PagePlan>,
-    pub(crate) fragment: Option<FragmentPlan>,
-    pub(crate) state_key: ColdCacheKey,
+    pub extra_keys: Vec<Vec<u64>>,
+    pub pages: Vec<PagePlan>,
+    pub fragment: Option<FragmentPlan>,
+    pub state_key: ColdCacheKey,
 }
 
 pub(crate) use crate::disk_tier::state_disk::part_page_keys;
@@ -131,7 +131,7 @@ fn page_extra_keys(source: &[Vec<u64>], rows: usize) -> Option<Vec<Vec<u64>>> {
 /// The pages, fragment and state key a source state of `label` becomes.
 /// `None` when its rows are not whole source blocks or its image keys are
 /// not in the source's form.
-pub(crate) fn plan_state(label: &ColdStateLabel, fingerprints: &Fingerprints) -> Option<StatePlan> {
+pub fn plan_state(label: &ColdStateLabel, fingerprints: &Fingerprints) -> Option<StatePlan> {
     let rows = label.tokens.len();
     let source_block = SOURCE_BLOCK as usize;
     if rows == 0 || !rows.is_multiple_of(source_block) {
@@ -212,7 +212,7 @@ fn source_geometry(layout: &ColdCacheLayout) -> Option<(usize, usize)> {
 
 /// The layout of an int8 block of the source store of a pool with
 /// `num_layers` layers and `num_kv_heads` heads of `head_size`.
-pub(crate) fn source_layout(
+pub fn source_layout(
     num_layers: u32,
     num_kv_heads: u32,
     head_size: u32,
@@ -236,7 +236,7 @@ pub(crate) fn source_layout(
 }
 
 /// The layout of the page two blocks of `source` make.
-pub(crate) fn page_layout(source: &ColdCacheLayout) -> ColdCacheLayout {
+pub fn page_layout(source: &ColdCacheLayout) -> ColdCacheLayout {
     ColdCacheLayout {
         block_size: PAGE_BLOCK,
         key_bytes_per_layer: source.key_bytes_per_layer * 2,
@@ -337,7 +337,7 @@ fn repack(
 
 /// The page `plan` names, from its two source blocks as read; `tokens` are
 /// the state's.
-pub(crate) fn convert_page(
+pub fn convert_page(
     plan: &PagePlan,
     tokens: &[u32],
     first: &ColdCacheBlock,
@@ -356,7 +356,7 @@ pub(crate) fn convert_page(
 
 /// The fragment `plan` names: the 16 rows of `tail` with K token-major
 /// (`[KV][16][D]`), V and scales as stored; `tokens` are the state's.
-pub(crate) fn convert_fragment(
+pub fn convert_fragment(
     plan: &FragmentPlan,
     tokens: &[u32],
     tail: &ColdCacheBlock,
@@ -372,7 +372,7 @@ pub(crate) fn convert_fragment(
 /// The source state object of `label` under the new store's key and
 /// fingerprint: the same layout, tokens, salt, stamp, class and payload,
 /// its image keys per 32-token page. `plan` is [`plan_state`] of `label`.
-pub(crate) fn convert_state(
+pub fn convert_state(
     plan: &StatePlan,
     layout: ColdStateLayout,
     label: ColdStateLabel,
@@ -401,7 +401,7 @@ pub(crate) fn convert_state(
 /// page. A newer state may hold that block as the first half of one of its
 /// pages; the older state's fragment still needs it, so it stays in the
 /// source until the end.
-pub(crate) fn tail_keys<'a>(
+pub fn tail_keys<'a>(
     labels: impl IntoIterator<Item = &'a ColdStateLabel>,
     source_kv: ColdCacheFingerprint,
 ) -> HashSet<ColdCacheKey> {
@@ -429,13 +429,8 @@ pub(crate) fn tail_keys<'a>(
         .collect()
 }
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod move_source;
-
-#[cfg(all(test, target_os = "macos"))]
-mod move_tests;
-
-#[cfg(test)]
-mod source_tests;
-
-#[cfg(all(test, target_os = "macos"))]
-mod tests;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod move_source;

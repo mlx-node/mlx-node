@@ -13,18 +13,18 @@ use crate::engine::latency::LatencyStats;
 use crate::engine::scheduler::DECODE_GAP_MS;
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct GovernorStatus {
+pub struct GovernorStatus {
     pub snapshot: GovernorSnapshot,
     pub waits: ResourceWaitStatus,
     pub counters: Counters,
-    pub metrics: Metrics,
+    pub(crate) metrics: Metrics,
     pub decisions: Vec<String>,
     pub scheduler: Vec<SchedulerStatus>,
     pub dflash2_states: DFlash2StateStatus,
 }
 
 /// `None` while no model is registered.
-pub(crate) fn status(governor: &Governor) -> Option<GovernorStatus> {
+pub fn status(governor: &Governor) -> Option<GovernorStatus> {
     if governor.registered_models() == 0 {
         return None;
     }

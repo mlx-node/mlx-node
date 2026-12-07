@@ -113,7 +113,24 @@ fn cuda_mixed_projection_forward(
     Ok(Some(results.into_iter().map(Option::unwrap).collect()))
 }
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn mixed_projection_forward(
+    x: &MxArray,
+    projections: &[&LinearProj],
+) -> Result<Option<Vec<MxArray>>> {
+    mixed_projection_forward_impl(x, projections)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn mixed_projection_forward(
+    x: &MxArray,
+    projections: &[&LinearProj],
+) -> Result<Option<Vec<MxArray>>> {
+    mixed_projection_forward_impl(x, projections)
+}
+
+fn mixed_projection_forward_impl(
     x: &MxArray,
     projections: &[&LinearProj],
 ) -> Result<Option<Vec<MxArray>>> {
@@ -500,7 +517,14 @@ thread_local! {
     static PLANES_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn planes_calls() -> u64 {
+    PLANES_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn planes_calls() -> u64 {
     PLANES_CALLS.with(std::cell::Cell::get)
 }
 
@@ -1109,6 +1133,7 @@ impl LinearProj {
     }
 
     /// Packed weight row count (output features) of the underlying linear.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn packed_out_features(&self) -> Result<i64> {
         match self {
             LinearProj::Standard(l) => Ok(l.get_weight().shape()?[0]),
@@ -1116,7 +1141,24 @@ impl LinearProj {
         }
     }
 
+    /// Packed weight row count (output features) of the underlying linear.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn packed_out_features(&self) -> Result<i64> {
+        match self {
+            LinearProj::Standard(l) => Ok(l.get_weight().shape()?[0]),
+            LinearProj::Quantized(ql) => Ok(ql.get_weight().shape()?[0]),
+        }
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn has_q_gate_block_layout(&self) -> bool {
+        matches!(self, LinearProj::Quantized(ql) if ql.has_q_gate_block_layout())
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn has_q_gate_block_layout(&self) -> bool {
         matches!(self, LinearProj::Quantized(ql) if ql.has_q_gate_block_layout())
     }
 
@@ -1143,7 +1185,14 @@ impl LinearProj {
         }
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn has_hadamard(&self) -> bool {
+        matches!(self, LinearProj::Quantized(ql) if ql.has_hadamard())
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn has_hadamard(&self) -> bool {
         matches!(self, LinearProj::Quantized(ql) if ql.has_hadamard())
     }
 
@@ -1448,11 +1497,22 @@ impl MLPVariant {
     /// `residual + forward(x)`, with the SwiGLU and the residual add in the
     /// K-quant GEMM stores where the shapes take the epilogue GEMM (the dense
     /// prefill); the separate ops elsewhere. Same bits either way.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn forward_store_residual(
         &self,
         x: &MxArray,
         residual: &MxArray,
     ) -> Result<MxArray> {
+        self.forward_store_residual_inner(x, residual)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn forward_store_residual(&self, x: &MxArray, residual: &MxArray) -> Result<MxArray> {
+        self.forward_store_residual_inner(x, residual)
+    }
+
+    fn forward_store_residual_inner(&self, x: &MxArray, residual: &MxArray) -> Result<MxArray> {
         let MLPVariant::Quantized {
             gate_proj,
             up_proj,
@@ -1785,7 +1845,18 @@ impl MLPVariant {
     /// planes run their planes kernels (the down projection adds `residual`
     /// in its `_r` store); every other projection runs as in
     /// [`Self::forward`], with its bits.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn forward_verify(&self, x: &MxArray, residual: &MxArray) -> Result<MxArray> {
+        self.forward_verify_inner(x, residual)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn forward_verify(&self, x: &MxArray, residual: &MxArray) -> Result<MxArray> {
+        self.forward_verify_inner(x, residual)
+    }
+
+    fn forward_verify_inner(&self, x: &MxArray, residual: &MxArray) -> Result<MxArray> {
         let MLPVariant::Quantized {
             gate_proj,
             up_proj,
@@ -4098,7 +4169,14 @@ impl QuantizedLinear {
         Ok(self)
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn has_hadamard(&self) -> bool {
+        self.hadamard.is_some()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn has_hadamard(&self) -> bool {
         self.hadamard.is_some()
     }
 
@@ -4134,7 +4212,18 @@ impl QuantizedLinear {
     /// up to the int8 rounding — now of an outlier-spread activation.
     /// sym8-only, one transform per projection, sign width must equal K,
     /// `block_size == 1024`, and `K % 1024 == 0`.
-    pub(crate) fn with_sym8_hadamard(mut self, transform: HadamardTransform) -> Result<Self> {
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn with_sym8_hadamard(self, transform: HadamardTransform) -> Result<Self> {
+        self.with_sym8_hadamard_inner(transform)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn with_sym8_hadamard(self, transform: HadamardTransform) -> Result<Self> {
+        self.with_sym8_hadamard_inner(transform)
+    }
+
+    fn with_sym8_hadamard_inner(mut self, transform: HadamardTransform) -> Result<Self> {
         if self.mode != SYM8_MODE || self.s_w.is_none() {
             return Err(Error::from_reason(format!(
                 "sym8 hadamard rotation requires a sym8 projection; '{}' is mode={}",
@@ -6519,7 +6608,14 @@ pub struct QuantizedSwitchLinear {
 }
 
 impl QuantizedSwitchLinear {
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn mode(&self) -> &str {
+        &self.mode
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn mode(&self) -> &str {
         &self.mode
     }
 

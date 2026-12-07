@@ -139,22 +139,41 @@ fn default_norm_topk_prob() -> bool {
 
 impl Qwen3_5MoeConfig {
     /// Splash `servedContextTokens`: the native window, or the YaRN window.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn served_context_tokens(&self) -> u32 {
+        self.scaling()
+            .served_context_tokens(self.max_position_embeddings.max(0) as u32)
+    }
+
+    /// Splash `servedContextTokens`: the native window, or the YaRN window.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn served_context_tokens(&self) -> u32 {
         self.scaling()
             .served_context_tokens(self.max_position_embeddings.max(0) as u32)
     }
 
     /// The YaRN this load serves; none without `maxContextTokens` past the
     /// native window.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn scaling(&self) -> crate::nn::rope_scaling::RopeScaling {
+        self.rope_scaling.unwrap_or_default()
+    }
+
+    /// The YaRN this load serves; none without `maxContextTokens` past the
+    /// native window.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn scaling(&self) -> crate::nn::rope_scaling::RopeScaling {
         self.rope_scaling.unwrap_or_default()
     }
 
     /// BF16 bytes for one request's complete GDN conv + recurrent state.
     /// The MoE feed-forward layers are stateless; full-attention K/V is
     /// accounted independently by the paged allocator.
-    #[cfg(test)]
-    pub(crate) fn recurrent_state_bytes(&self) -> u64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn recurrent_state_bytes(&self) -> u64 {
         self.to_dense_config().recurrent_state_bytes()
     }
 
@@ -163,8 +182,9 @@ impl Qwen3_5MoeConfig {
     /// outputs with their unsort and weighting copies, the shared expert's
     /// gate / up / SwiGLU (all bf16), and the router's bf16 logits and f32
     /// probabilities.
-    #[cfg(test)]
-    pub(crate) fn decode_row_expert_bytes(&self) -> u64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn decode_row_expert_bytes(&self) -> u64 {
         let dim = |v: i32| v.max(0) as u64;
         let top_k = dim(self.num_experts_per_tok);
         let hidden = dim(self.hidden_size);
@@ -200,8 +220,17 @@ impl Qwen3_5MoeConfig {
 
     /// Split this MoE config into its dense base [`Qwen3_5Config`] plus
     /// [`Qwen35MoeParams`].
+    #[cfg(not(feature = "test-hooks"))]
     #[allow(dead_code)]
     pub(crate) fn split(&self) -> (crate::models::qwen3_5::Qwen3_5Config, Qwen35MoeParams) {
+        (self.to_dense_config(), self.moe_params())
+    }
+
+    /// Split this MoE config into its dense base [`Qwen3_5Config`] plus
+    /// [`Qwen35MoeParams`].
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn split(&self) -> (crate::models::qwen3_5::Qwen3_5Config, Qwen35MoeParams) {
         (self.to_dense_config(), self.moe_params())
     }
 
@@ -246,7 +275,27 @@ impl Qwen3_5MoeConfig {
     }
 
     /// See `Qwen3_5Config::pin_kv_format`.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn pin_kv_format(
+        &mut self,
+        requested: Option<crate::transformer::KvFormat>,
+        compute: crate::array::DType,
+    ) -> crate::transformer::KvFormat {
+        self.pin_kv_format_inner(requested, compute)
+    }
+
+    /// See `Qwen3_5Config::pin_kv_format`.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn pin_kv_format(
+        &mut self,
+        requested: Option<crate::transformer::KvFormat>,
+        compute: crate::array::DType,
+    ) -> crate::transformer::KvFormat {
+        self.pin_kv_format_inner(requested, compute)
+    }
+
+    fn pin_kv_format_inner(
         &mut self,
         requested: Option<crate::transformer::KvFormat>,
         compute: crate::array::DType,

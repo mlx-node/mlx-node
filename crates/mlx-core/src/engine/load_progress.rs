@@ -9,58 +9,68 @@ use napi_derive::napi;
 
 const KERNELS: u8 = 1;
 
-/// One load's phase (weights until the warm-up begins) and steps. The
-/// model thread writes, any thread reads.
-#[derive(Debug, Default)]
-pub(crate) struct LoadProgressCell {
-    phase: AtomicU8,
-    steps: AtomicU32,
-    steps_done: AtomicU32,
-    /// Every `steps_done` a step left, in order.
-    #[cfg(test)]
-    pub(crate) done_history: Mutex<Vec<u32>>,
-}
+mod cell_vis {
+    use super::*;
 
-impl LoadProgressCell {
-    /// A cell no path reads, for loads that do not report.
-    pub(crate) fn detached() -> Arc<Self> {
-        Arc::new(Self::default())
+    /// One load's phase (weights until the warm-up begins) and steps. The
+    /// model thread writes, any thread reads.
+    #[derive(Debug, Default)]
+    pub struct LoadProgressCell {
+        phase: AtomicU8,
+        steps: AtomicU32,
+        steps_done: AtomicU32,
+        /// Every `steps_done` a step left, in order.
+        #[cfg(any(test, feature = "test-hooks"))]
+        pub done_history: Mutex<Vec<u32>>,
     }
 
-    /// The warm-up starts: `steps` steps, none done.
-    pub(crate) fn begin_kernels(&self, steps: u32) {
-        self.steps_done.store(0, Ordering::Relaxed);
-        self.steps.store(steps, Ordering::Relaxed);
-        self.phase.store(KERNELS, Ordering::Relaxed);
-    }
+    impl LoadProgressCell {
+        /// A cell no path reads, for loads that do not report.
+        pub fn detached() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
 
-    /// One warm-up step ended, run or skipped.
-    pub(crate) fn step_done(&self) {
-        let _done = self.steps_done.fetch_add(1, Ordering::Relaxed) + 1;
-        #[cfg(test)]
-        self.done_history
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(_done);
-    }
+        /// The warm-up starts: `steps` steps, none done.
+        pub fn begin_kernels(&self, steps: u32) {
+            self.steps_done.store(0, Ordering::Relaxed);
+            self.steps.store(steps, Ordering::Relaxed);
+            self.phase.store(KERNELS, Ordering::Relaxed);
+        }
 
-    pub(crate) fn snapshot(&self) -> LoadProgress {
-        let kernels = self.phase.load(Ordering::Relaxed) == KERNELS;
-        LoadProgress {
-            phase: if kernels { "kernels" } else { "weights" }.to_string(),
-            steps: if kernels {
-                self.steps.load(Ordering::Relaxed)
-            } else {
-                0
-            },
-            steps_done: if kernels {
-                self.steps_done.load(Ordering::Relaxed)
-            } else {
-                0
-            },
+        /// One warm-up step ended, run or skipped.
+        pub fn step_done(&self) {
+            let _done = self.steps_done.fetch_add(1, Ordering::Relaxed) + 1;
+            #[cfg(any(test, feature = "test-hooks"))]
+            self.done_history
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(_done);
+        }
+
+        pub fn snapshot(&self) -> LoadProgress {
+            let kernels = self.phase.load(Ordering::Relaxed) == KERNELS;
+            LoadProgress {
+                phase: if kernels { "kernels" } else { "weights" }.to_string(),
+                steps: if kernels {
+                    self.steps.load(Ordering::Relaxed)
+                } else {
+                    0
+                },
+                steps_done: if kernels {
+                    self.steps_done.load(Ordering::Relaxed)
+                } else {
+                    0
+                },
+            }
         }
     }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use cell_vis::LoadProgressCell;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use cell_vis::LoadProgressCell;
 
 /// A model load in flight.
 #[napi(object, js_name = "LoadProgress")]

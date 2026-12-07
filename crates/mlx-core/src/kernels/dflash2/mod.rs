@@ -11,7 +11,7 @@ use crate::array::MxArray;
 /// Fused top-16 candidate scan over `[1, rows, vocab]` logits.
 /// Returns `(ids, f32_values)` on GPU backends, or `None` on decline/CPU.
 #[inline]
-pub(crate) fn topk16(logits: &MxArray) -> Option<(MxArray, MxArray)> {
+pub fn topk16(logits: &MxArray) -> Option<(MxArray, MxArray)> {
     match active_backend() {
         ActiveBackend::MetalGpu => metal::topk16(logits),
         ActiveBackend::CudaGpu => cuda::topk16(logits),
@@ -23,7 +23,7 @@ pub(crate) fn topk16(logits: &MxArray) -> Option<(MxArray, MxArray)> {
 /// tanh softcap (`softcap > 0.0`). Returns `None` on decline/CPU.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn selector_edges(
+pub fn selector_edges(
     candidates: &MxArray,
     unary: &MxArray,
     hidden: &MxArray,
@@ -57,7 +57,7 @@ pub(crate) fn selector_edges(
 
 /// Fused device-resident greedy predecessor path walk.
 #[inline]
-pub(crate) fn greedy_path(candidates: &MxArray, scores: &MxArray) -> Option<MxArray> {
+pub fn greedy_path(candidates: &MxArray, scores: &MxArray) -> Option<MxArray> {
     match active_backend() {
         ActiveBackend::MetalGpu => metal::greedy_path(candidates, scores),
         ActiveBackend::CudaGpu => cuda::greedy_path(candidates, scores),
@@ -67,7 +67,7 @@ pub(crate) fn greedy_path(candidates: &MxArray, scores: &MxArray) -> Option<MxAr
 
 /// Fused greedy predecessor path + temperature-1 confidence.
 #[inline]
-pub(crate) fn greedy_path_confidence(
+pub fn greedy_path_confidence(
     candidates: &MxArray,
     scores: &MxArray,
 ) -> Option<(MxArray, MxArray)> {
@@ -80,7 +80,7 @@ pub(crate) fn greedy_path_confidence(
 
 /// Fused device-resident sampled predecessor path walk returning `(path [L] i32, q [L, K] f32)`.
 #[inline]
-pub(crate) fn sampled_path(
+pub fn sampled_path(
     candidates: &MxArray,
     scores: &MxArray,
     uniforms: &MxArray,
@@ -94,7 +94,7 @@ pub(crate) fn sampled_path(
 }
 
 /// Outputs of GPU-resident [`select_tree_cuda`] (`T = max_nodes`).
-pub(crate) struct SelectTreeOutputs {
+pub struct SelectTreeOutputs {
     /// `[1, T]` Uint32 — DFS-preorder token IDs (`tree_tokens[0, 0] == anchor`).
     pub tree_tokens: MxArray,
     /// `[T]` Int32 — DFS-preorder parent index (`parent[0] == -1`, `0 <= parent[i] < i`).
@@ -124,7 +124,7 @@ pub(crate) struct SelectTreeOutputs {
 /// exact parity with `verify_tree::build_verify_tree`) or `[16]` f32 (flat per-depth).
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn select_tree_cuda(
+pub fn select_tree_cuda(
     candidates: &MxArray,
     scores: &MxArray,
     lookup_tokens: &MxArray,

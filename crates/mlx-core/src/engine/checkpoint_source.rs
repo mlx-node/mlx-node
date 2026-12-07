@@ -128,7 +128,7 @@ impl CheckpointSource {
 /// Splash `GgufImage`: a Qwen target GGUF whose `rope.scaling.type` is set
 /// and not `none` is already scaled. Checked from the header on every load,
 /// so a cached asset directory cannot hide it.
-pub(crate) fn refuse_scaled_gguf_rope(
+pub fn refuse_scaled_gguf_rope(
     metadata: &std::collections::HashMap<String, crate::utils::gguf::GgufMetaValue>,
     path: &Path,
 ) -> Result<()> {
@@ -167,7 +167,7 @@ fn is_clairic_fp32_norm_hf_key(key: &str) -> bool {
 }
 
 impl GgufCheckpoint {
-    pub(crate) fn preload_input(&self, load_companion: bool) -> PreloadInput {
+    pub fn preload_input(&self, load_companion: bool) -> PreloadInput {
         self.preload_input_with_preserved_norms(load_companion, false)
     }
 
