@@ -52,7 +52,7 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
     highlights: [
       {
         title: 'Pair your Macs',
-        text: 'Turn on sharing on one Mac, then pair another with the 6-digit PIN it shows. Macs on the same network find each other.',
+        text: 'Turn on sharing on one Mac. Click Pair on another Mac, approve the request on the first, then type the PIN it shows.',
         demo: 'remote-pair',
       },
       {
@@ -84,7 +84,7 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
       },
       {
         type: 'new',
-        text: 'Pair with a Mac found on your network, with a pairing code, or by address and PIN, for example over Tailscale. You can also use the engine of an mlx serve server.',
+        text: 'Click Pair on a Mac found on your network, then approve the request on that Mac. You can also pair by address, for example over Tailscale, or with a pairing code, and use the engine of an mlx serve server.',
         pr: 505,
       },
       {

@@ -32,18 +32,15 @@
   flex: none;
 }
 
-/* Pairing: two Macs side by side, the line between them, the note under them. */
-.panel[data-pair] {
-  justify-content: center;
-  gap: var(--space-2-5);
-}
-
+/* Pairing: two Macs side by side, the line between them. Each card keeps the stage's height, so no stage moves it. */
 .pairRow {
   display: flex;
   min-width: 0;
+  flex: 1 1 auto;
   align-items: stretch;
 }
 
+/* Every line of a card is one line. The stages slide in from the side; the card clips them at its edge. */
 .card {
   display: flex;
   min-width: 0;
@@ -51,190 +48,206 @@
   flex-direction: column;
   gap: var(--space-2);
   padding: var(--space-2-5);
+  overflow: clip;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-inset);
   background: var(--surface);
+  white-space: nowrap;
 }
 
-/* The laptop's card holds the wider rows (six PIN slots, the code beside Pair), so it takes more of the row. */
-.card[data-side='client'] {
-  flex-grow: 1.2;
-}
-
-/* The host's two states, "Sharing" in its head and "Online" on the device row, share the card's end
-   column through subgrid: their dots line up, and the wider word ends on the card's edge. A subgrid's
-   own column gap would move the column line, so each level keeps the card's gap. */
-.card[data-side='host'] {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-rows: auto 1fr;
-}
-
-.card[data-side='host'] > .cardHead,
-.card[data-side='host'] > .cell,
-.card[data-side='host'] .layer,
-.card[data-side='host'] .device {
-  display: grid;
-  grid-column: 1 / -1;
-  grid-template-columns: subgrid;
-  align-content: start;
-  column-gap: normal;
-}
-
-.card[data-side='host'] .layer > * {
-  grid-column: 1 / -1;
+.cardHead,
+.done {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-2);
 }
 
 .cardHead {
+  justify-content: space-between;
+}
+
+.cardName,
+.device,
+.access {
   display: flex;
   min-width: 0;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  white-space: nowrap;
-}
-
-.cardName {
-  display: inline-flex;
-  align-items: center;
   gap: var(--space-1-5);
-  font-weight: 500;
 }
 
-.cardName svg {
+.cardName svg,
+.device > svg,
+.peerIcon,
+.rowIcon {
   flex: none;
   color: var(--text-secondary);
 }
 
-/* A state, as a dot and its word, at the end of its row. */
+.cardName,
+.deviceName,
+.dialogTitle,
+.doneTitle,
+.peerName,
+.rowName {
+  font-weight: 500;
+}
+
+.label,
+.address,
+.rowSub {
+  color: var(--text-secondary);
+}
+
+.address,
+.rowSub {
+  font-variant-numeric: tabular-nums;
+}
+
 .cardEnd,
 .online,
-.paired {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1-5);
+.quiet {
   color: var(--text-muted);
 }
 
-/* One grid cell for every state of a card's body. */
-.cell {
-  display: grid;
-  flex: 1 1 auto;
+/* Online ends on the card's right edge. */
+.online {
+  margin-left: auto;
 }
 
-.layer {
-  display: flex;
-  min-width: 0;
-  grid-area: 1 / 1;
-  flex-direction: column;
-  gap: var(--space-1);
-}
-
-.label {
-  color: var(--text-secondary);
-}
-
-/* The host's PIN, as Settings › Remote prints it, at the stage's size. */
-.pinCode {
-  font-family: var(--font-code);
-  font-size: var(--text-lg);
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: 0.18em;
-  line-height: 1.25;
-  white-space: nowrap;
-}
-
-.meta {
-  display: flex;
-  flex-direction: column;
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.device {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  margin-top: var(--space-0-5);
-  white-space: nowrap;
-}
-
-.deviceId {
+/* A state, as a dot and its words. The dot's bottom sits on the baseline, then it moves up so its middle is on the
+   middle of the cap height. */
+.state {
   display: inline-flex;
   min-width: 0;
-  align-items: center;
+  align-items: baseline;
   gap: var(--space-1-5);
 }
 
-.device > svg {
+.stateDot {
+  display: inline-flex;
   flex: none;
-  color: var(--text-secondary);
+  translate: 0 calc(3px - 0.5cap);
 }
 
-.deviceName {
-  font-weight: 500;
-}
-
-.slots {
+.devices,
+.layer,
+.stage,
+.doneText {
   display: flex;
+  min-width: 0;
+  flex-direction: column;
   gap: var(--space-1);
 }
 
-.slot {
+/* One grid cell for every state of a row. */
+.cell,
+.peerLine {
   display: grid;
-  width: 20px;
-  height: 24px;
-  box-sizing: border-box;
-  place-items: center;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-mark);
-  background: var(--background);
-  font-family: var(--font-code);
-  font-variant-numeric: tabular-nums;
-  transition: border-color var(--duration-fast) var(--ease-standard);
 }
 
-.slot[data-focus] {
-  border-color: var(--accent);
+.layer {
+  grid-area: 1 / 1;
 }
 
-.confirmRow {
+.doneText {
+  align-items: flex-start;
+}
+
+/* The host's Settings › Remote: its state on top, its paired devices at the bottom, the request dialog over both. */
+.hostBody {
+  position: relative;
   display: flex;
-  min-width: 0;
-  align-items: center;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
   justify-content: space-between;
-  gap: var(--space-2);
+}
+
+/* The request dialog: a raised layer a little wider than the card's body, its corners concentric with the card's. */
+.dialog {
+  position: absolute;
+  top: calc(var(--space-1) * -1);
+  right: calc(var(--space-1-5) * -1);
+  left: calc(var(--space-1-5) * -1);
+  z-index: 1;
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius-inset) - var(--space-1));
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-raised);
+}
+
+.dialogTitle {
+  margin: 0;
+}
+
+.mark {
+  display: inline-grid;
+  width: 20px;
+  height: 20px;
+  box-sizing: border-box;
+  flex: none;
+  place-items: center;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-mark);
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+}
+
+.footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-1-5);
   margin-top: var(--space-1);
 }
 
-.codeMatch {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+/* The app's code cells (arc-x/code-field) at the stage's size: the field reads its cell sizes, its gaps and its
+   label's size from these. */
+.card .code[data-size] {
+  --cell-width: 15px;
+  --cell-height: 20px;
+  --cell-text: var(--text-xs);
+  --text-sm: var(--text-xs);
+  --space-2: var(--space-1);
+  --space-1-5: var(--space-1);
+  --radius-control: var(--radius-mark);
 }
 
-.codeMatch > svg {
-  flex: none;
-  color: var(--success);
+.card .code[data-size='lg'] {
+  --cell-width: 18px;
+  --cell-height: 22px;
+  --cell-text: var(--text-mono);
 }
 
-/* The Pair button and the Paired badge share one cell at the row's end, as tall as the button. */
-.action {
+/* The PIN's time left, as Settings › Remote draws it. */
+.track {
+  display: block;
+  height: 2px;
+  margin-top: var(--space-1);
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: var(--border-subtle);
+}
+
+.trackFill {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transform-origin: left center;
+}
+
+/* A nearby Mac: its name and Pair on one line, its address (then the wait) under the name. */
+.peer {
   display: grid;
-  min-height: var(--control-height-sm);
-  flex: none;
+  min-width: 0;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  justify-items: end;
+  column-gap: var(--space-2);
 }
 
-.actionLayer {
-  display: inline-flex;
-  grid-area: 1 / 1;
+.peerLine {
+  grid-column: 2 / -1;
 }
 
 /* The line between the Macs: two ports, a dashed line, the solid line drawn from the laptop's side, the shield. */
@@ -296,13 +309,6 @@
   border-radius: 50%;
   background: color-mix(in oklab, var(--info) 10%, var(--surface));
   color: var(--info);
-}
-
-.note {
-  margin: 0;
-  color: var(--text-secondary);
-  text-align: center;
-  white-space: nowrap;
 }
 
 /* Switching: a small window with the title bar's host pill, the switcher under it and the chat. */
@@ -394,25 +400,11 @@
   background: color-mix(in oklab, var(--surface-muted) 75%, transparent);
 }
 
-.rowIcon {
-  flex: none;
-  color: var(--text-secondary);
-}
-
 .rowText {
   display: grid;
   min-width: 0;
   flex: 1 1 auto;
   white-space: nowrap;
-}
-
-.rowName {
-  font-weight: 500;
-}
-
-.rowSub {
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
 }
 
 .check {
@@ -536,7 +528,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .slot,
   .trigger,
   .hostRow,
   .answer > span,
