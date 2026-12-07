@@ -925,7 +925,10 @@ jobs:
             qwen4_exp
             transformer_utils
           )
-          actual_sorted="$(printf '%s\n' "${suites[@]}")"
+          actual_sorted=""
+          if [ "${#suites[@]}" -gt 0 ]; then
+            actual_sorted="$(printf '%s\n' "${suites[@]}")"
+          fi
           expected_sorted="$(printf '%s\n' "${expected_suites[@]}")"
           if [ "$actual_sorted" != "$expected_sorted" ]; then
             echo "::error::mlx-core-tests suite mismatch."
@@ -1349,15 +1352,16 @@ jobs:
             lfm2_concurrent_batched_parity
             lfm2_cold_tier_parity
           )
-          gemma4_tests=()
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            gemma4_tests+=(gemma4_grouped_cold_tier_parity)
-          fi
-
           args=()
-          for t in "${qwen3_tests[@]}" "${qwen3_5_tests[@]}" "${lfm2_tests[@]}" "${gemma4_tests[@]}"; do
+          for t in "${qwen3_tests[@]}" "${qwen3_5_tests[@]}" "${lfm2_tests[@]}"; do
             args+=(--test "$t")
           done
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            gemma4_tests=(gemma4_grouped_cold_tier_parity)
+            for t in "${gemma4_tests[@]}"; do
+              args+=(--test "$t")
+            done
+          fi
 
           cargo test --locked -p mlx-core --features e2e-tests --no-run \
             "${args[@]}" \
@@ -1366,7 +1370,7 @@ jobs:
           stage_root="$RUNNER_TEMP/mlx-core-e2e"
           rm -rf "$stage_root"
           mkdir -p "$stage_root/metallibs" "$stage_root/qwen3" "$stage_root/qwen3_5-dense" "$stage_root/lfm2"
-          if [ "${#gemma4_tests[@]}" -gt 0 ]; then
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
             mkdir -p "$stage_root/gemma4"
           fi
 
@@ -1394,7 +1398,7 @@ jobs:
           stage_leg qwen3 "${qwen3_tests[@]}"
           stage_leg qwen3_5-dense "${qwen3_5_tests[@]}"
           stage_leg lfm2 "${lfm2_tests[@]}"
-          if [ "${#gemma4_tests[@]}" -gt 0 ]; then
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
             stage_leg gemma4 "${gemma4_tests[@]}"
           fi
 
