@@ -512,13 +512,7 @@ fn build_config(decoder: &GgufFile, mmproj: &GgufFile) -> Result<Qwen3AsrCheckpo
     )?
     .unwrap_or(num_attention_heads);
     let head_dim = meta_opt_usize(&decoder.metadata, &format!("{arch}.attention.key_length"))?
-        .unwrap_or_else(|| {
-            if num_attention_heads > 0 {
-                hidden_size / num_attention_heads
-            } else {
-                0
-            }
-        });
+        .unwrap_or_else(|| hidden_size.checked_div(num_attention_heads).unwrap_or(0));
     let rope_theta =
         meta_opt_f64(&decoder.metadata, &format!("{arch}.rope.freq_base")).unwrap_or(1_000_000.0);
     let rms_norm_eps = meta_opt_f64(
@@ -1048,7 +1042,7 @@ fn verify_tied_output_weight(
 fn repack_q8_0_blocks(raw: &[u8], words: &mut [u32], scales: &mut [u16]) {
     debug_assert_eq!(raw.len(), scales.len() * Q8_0_BLOCK_BYTES);
     debug_assert_eq!(words.len(), scales.len() * 8);
-    for (b, blk) in raw.chunks_exact(Q8_0_BLOCK_BYTES).enumerate() {
+    for (b, blk) in raw.as_chunks::<Q8_0_BLOCK_BYTES>().0.iter().enumerate() {
         scales[b] = u16::from_le_bytes([blk[0], blk[1]]);
         let base = b * 8;
         for j in 0..8 {
@@ -1070,8 +1064,8 @@ fn raw_dense_to_bf16(raw: &[u8], tensor_type: GgufTensorType, name: &str) -> Res
                 )));
             }
             let mut out = Vec::with_capacity(raw.len() / 2);
-            for chunk in raw.chunks_exact(2) {
-                out.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            for &chunk in raw.as_chunks::<2>().0 {
+                out.push(u16::from_le_bytes(chunk));
             }
             Ok(out)
         }
@@ -1083,8 +1077,8 @@ fn raw_dense_to_bf16(raw: &[u8], tensor_type: GgufTensorType, name: &str) -> Res
                 )));
             }
             let mut out = Vec::with_capacity(raw.len() / 2);
-            for chunk in raw.chunks_exact(2) {
-                let f = half::f16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]])).to_f32();
+            for &chunk in raw.as_chunks::<2>().0 {
+                let f = half::f16::from_bits(u16::from_le_bytes(chunk)).to_f32();
                 out.push(half::bf16::from_f32(f).to_bits());
             }
             Ok(out)
@@ -1097,8 +1091,8 @@ fn raw_dense_to_bf16(raw: &[u8], tensor_type: GgufTensorType, name: &str) -> Res
                 )));
             }
             let mut out = Vec::with_capacity(raw.len() / 4);
-            for chunk in raw.chunks_exact(4) {
-                let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            for &chunk in raw.as_chunks::<4>().0 {
+                let f = f32::from_le_bytes(chunk);
                 out.push(half::bf16::from_f32(f).to_bits());
             }
             Ok(out)
@@ -2441,8 +2435,7 @@ mod tests {
             );
         }
         let ambig_err = resolve_gguf_pair(&decoder_path)
-            .err()
-            .expect("ambiguous compatible projectors must fail cleanly");
+            .expect_err("ambiguous compatible projectors must fail cleanly");
         assert!(
             ambig_err.reason.contains("Ambiguous"),
             "unexpected ambiguity error: {}",

@@ -1049,6 +1049,10 @@ bool mlx_causal_transpose_overlap_add(mlx_array* y_handle,
     const auto& y = *reinterpret_cast<array*>(y_handle);
     const auto* tail = tail_handle ? reinterpret_cast<const array*>(tail_handle) : nullptr;
     const auto* bias = bias_handle ? reinterpret_cast<const array*>(bias_handle) : nullptr;
+    if (bias != nullptr &&
+        (y.ndim() != 5 || bias->ndim() != 1 || bias->shape(0) != y.shape(4))) {
+      return false;
+    }
     (void)y;
     (void)tail;
     (void)bias;
