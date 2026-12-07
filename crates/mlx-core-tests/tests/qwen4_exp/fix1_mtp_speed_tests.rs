@@ -1141,3 +1141,342 @@ fn area4_propose_mtp_batch_falls_back_when_wave_rows_exceed_prefill_chunk_size()
         );
     }
 }
+
+/// Multi-step batched inline MTP (`depth = 1..=3`) regression test:
+/// 1. `W = 3` lanes at default `depth = 3` where lane 0 hits `CopyHistory` at
+///    step 0 (short-circuiting steps 1..3) while lanes 1 & 2 continue batched
+///    through steps 1 & 2 -> exact token-for-token & draft-cache parity vs
+///    serial `propose_mtp`.
+/// 2. `W = 3` lanes with heterogeneous depths `[1, 3, 2]` (exercises `M = 3`
+///    at step 0 -> `M = 2` at step 1 -> solo `M = 1` at step 2) -> exact
+///    token-for-token & draft-cache parity vs serial `propose_mtp`.
+/// 3. Cancellation on step 0 restores pre-step-0 caches & waiting rows, while
+///    cancellation on step 1 preserves step-0-committed caches & cleared
+///    waiting rows (matching `propose_mtp_owner`).
+#[test]
+fn area4_propose_mtp_batch_multi_step_depth3_mixed_copy_history_and_cancel() {
+    use rand::SeedableRng;
+
+    let dir = TempDir::new("qwen4-fix1-multistep-batch");
+    let mtp_path = write_inline_mtp_test_gguf(dir.path());
+    let mut serial = open_inline_mtp_inner(&mtp_path);
+    let mut batched = open_inline_mtp_inner(&mtp_path);
+
+    let greedy_d3 = serial.resolve_params(&ChatConfig {
+        temperature: Some(0.0),
+        ..Default::default()
+    });
+    assert_eq!(greedy_d3.mtp_depth, 3);
+    let greedy_d1 = serial.resolve_params(&ChatConfig {
+        temperature: Some(0.0),
+        mtp_depth: Some(1),
+        ..Default::default()
+    });
+    let greedy_d2 = serial.resolve_params(&ChatConfig {
+        temperature: Some(0.0),
+        mtp_depth: Some(2),
+        ..Default::default()
+    });
+
+    let hc = serial.decoder.config.hc_count * serial.decoder.config.hidden_size;
+    let make_hidden = |seed: u64, n: usize| -> Vec<MxArray> {
+        (0..n)
+            .map(|j| {
+                let h =
+                    MxArray::from_float32(&det_f32(seed + j as u64, hc, 0.03), &[1, 1, hc as i64])
+                        .unwrap()
+                        .astype(DType::BFloat16)
+                        .unwrap();
+                h.eval();
+                h
+            })
+            .collect()
+    };
+
+    // Build a deterministic CopyHistory-matching prompt for lane 0 (anchor = 13).
+    let anchor0 = 13u32;
+    let mut copy_prompt0 = vec![2, 3, 4, 5, 6, anchor0, 0, 14, 15, 16, 17, 1, 2, 3, 4, 5, 6];
+    let copy_h0 = make_hidden(500, copy_prompt0.len());
+    let mut rng_probe = rand::rngs::StdRng::seed_from_u64(7);
+    let mut converged = None;
+    for _ in 0..8 {
+        let mut probe = open_inline_mtp_inner(&mtp_path);
+        assert!(probe.begin_mtp(99, 0).unwrap());
+        probe.observe_mtp(99, &copy_prompt0, &copy_h0).unwrap();
+        let pred = probe
+            .propose_mtp(99, anchor0, 1, &greedy_d1, &mut rng_probe, false)
+            .unwrap()
+            .draft_ids[0] as u32;
+        if copy_prompt0[6] == pred {
+            converged = Some(pred);
+            break;
+        }
+        copy_prompt0[6] = pred;
+    }
+    let exact_draft1 = converged.expect("CopyHistory draft1 fixed point should converge");
+
+    // Part 1: W = 3 at depth = 3, lane 0 hits CopyHistory at step 0 while
+    // lanes 1 & 2 miss CopyHistory and continue batched through steps 1 and 2.
+    let prompts_p1: [(u32, Vec<u32>, Vec<MxArray>, u32); 3] = [
+        (1, copy_prompt0, copy_h0, anchor0),
+        (2, vec![5, 6, 7], make_hidden(610, 3), 8),
+        (3, vec![9, 10, 11, 12], make_hidden(620, 4), 1),
+    ];
+    for (seq, prompt, h, _) in &prompts_p1 {
+        assert!(serial.begin_mtp(*seq, 0).unwrap());
+        assert!(batched.begin_mtp(*seq, 0).unwrap());
+        serial.observe_mtp(*seq, prompt, h).unwrap();
+        batched.observe_mtp(*seq, prompt, h).unwrap();
+    }
+
+    let mut rng_s = rand::rngs::StdRng::seed_from_u64(42);
+    let serial_p1: Vec<Vec<i32>> = prompts_p1
+        .iter()
+        .map(|(seq, _, _, anchor)| {
+            // Match wave_lanes = 3 CopyHistory cap (`16 / 3 = 5` rows -> max 4 drafts;
+            // rung 0 returns +2 extra = 3 drafts, identical to `cap = 7` on both).
+            serial
+                .propose_mtp(*seq, *anchor, 7, &greedy_d3, &mut rng_s, false)
+                .unwrap()
+                .draft_ids
+        })
+        .collect();
+    // Confirm lane 0 actually hit CopyHistory (`[draft1, 14, 15]`) and lanes 1 & 2
+    // produced 3 neural drafts each.
+    assert_eq!(serial_p1[0], vec![exact_draft1 as i32, 14, 15]);
+    assert_eq!(serial_p1[1].len(), 3);
+    assert_eq!(serial_p1[2].len(), 3);
+
+    let mut rngs = [
+        rand::rngs::StdRng::seed_from_u64(42),
+        rand::rngs::StdRng::seed_from_u64(42),
+        rand::rngs::StdRng::seed_from_u64(42),
+    ];
+    let (r0, rest) = rngs.split_at_mut(1);
+    let (r1, r2) = rest.split_at_mut(1);
+    let mut reqs_p1 = vec![
+        ScheduledProposalRequest {
+            seq_id: prompts_p1[0].0,
+            anchor: prompts_p1[0].3,
+            max_drafts: 7,
+            params: &greedy_d3,
+            rng: &mut r0[0],
+            confidence: false,
+        },
+        ScheduledProposalRequest {
+            seq_id: prompts_p1[1].0,
+            anchor: prompts_p1[1].3,
+            max_drafts: 7,
+            params: &greedy_d3,
+            rng: &mut r1[0],
+            confidence: false,
+        },
+        ScheduledProposalRequest {
+            seq_id: prompts_p1[2].0,
+            anchor: prompts_p1[2].3,
+            max_drafts: 7,
+            params: &greedy_d3,
+            rng: &mut r2[0],
+            confidence: false,
+        },
+    ];
+    let batched_p1: Vec<Vec<i32>> = batched
+        .propose_mtp_batch(&mut reqs_p1)
+        .into_iter()
+        .map(|r| r.unwrap().draft_ids)
+        .collect();
+    assert_eq!(
+        batched_p1, serial_p1,
+        "W=3 depth=3 batch with CopyHistory short-circuit on lane 0 must match serial token-for-token"
+    );
+    for (seq, _, _, _) in &prompts_p1 {
+        assert_eq!(
+            batched.mtp.draft_bits(*seq).unwrap(),
+            serial.mtp.draft_bits(*seq).unwrap(),
+            "Part 1 lane {seq} draft cache bits must match serial bit-for-bit"
+        );
+    }
+
+    // Part 2: W = 3 with heterogeneous neural depths [1, 3, 2]
+    // (step 0: M=3 batched -> step 1: M=2 batched -> step 2: M=1 solo).
+    let mut serial2 = open_inline_mtp_inner(&mtp_path);
+    let mut batched2 = open_inline_mtp_inner(&mtp_path);
+    let prompts_p2: [(u32, Vec<u32>, Vec<MxArray>, u32); 3] = [
+        (11, vec![1, 2], make_hidden(710, 2), 3),
+        (12, vec![4, 5, 6], make_hidden(720, 3), 7),
+        (13, vec![8, 9, 10, 11], make_hidden(730, 4), 12),
+    ];
+    let params_p2 = [&greedy_d1, &greedy_d3, &greedy_d2];
+    for (seq, prompt, h, _) in &prompts_p2 {
+        assert!(serial2.begin_mtp(*seq, 0).unwrap());
+        assert!(batched2.begin_mtp(*seq, 0).unwrap());
+        serial2.observe_mtp(*seq, prompt, h).unwrap();
+        batched2.observe_mtp(*seq, prompt, h).unwrap();
+    }
+    let serial_p2: Vec<Vec<i32>> = prompts_p2
+        .iter()
+        .zip(params_p2)
+        .map(|((seq, _, _, anchor), p)| {
+            serial2
+                .propose_mtp(*seq, *anchor, p.mtp_depth, p, &mut rng_s, false)
+                .unwrap()
+                .draft_ids
+        })
+        .collect();
+    assert_eq!(
+        serial_p2.iter().map(Vec::len).collect::<Vec<_>>(),
+        vec![1, 3, 2]
+    );
+    let mut reqs_p2 = vec![
+        ScheduledProposalRequest {
+            seq_id: prompts_p2[0].0,
+            anchor: prompts_p2[0].3,
+            max_drafts: 1,
+            params: params_p2[0],
+            rng: &mut r0[0],
+            confidence: false,
+        },
+        ScheduledProposalRequest {
+            seq_id: prompts_p2[1].0,
+            anchor: prompts_p2[1].3,
+            max_drafts: 3,
+            params: params_p2[1],
+            rng: &mut r1[0],
+            confidence: false,
+        },
+        ScheduledProposalRequest {
+            seq_id: prompts_p2[2].0,
+            anchor: prompts_p2[2].3,
+            max_drafts: 2,
+            params: params_p2[2],
+            rng: &mut r2[0],
+            confidence: false,
+        },
+    ];
+    let batched_p2: Vec<Vec<i32>> = batched2
+        .propose_mtp_batch(&mut reqs_p2)
+        .into_iter()
+        .map(|r| r.unwrap().draft_ids)
+        .collect();
+    assert_eq!(
+        batched_p2, serial_p2,
+        "W=3 heterogeneous depths [1, 3, 2] must match serial token-for-token"
+    );
+    for (seq, _, _, _) in &prompts_p2 {
+        assert_eq!(
+            batched2.mtp.draft_bits(*seq).unwrap(),
+            serial2.mtp.draft_bits(*seq).unwrap(),
+            "Part 2 lane {seq} draft cache bits must match serial bit-for-bit"
+        );
+    }
+
+    // Part 3: Cancellation on step 0 vs step 1.
+    // (a) Step-0 cancel before step 0 commits -> restores pre-step-0 caches & waiting rows.
+    let mut c0 = open_inline_mtp_inner(&mtp_path);
+    for (seq, prompt, h, _) in &prompts_p2[..2] {
+        assert!(c0.begin_mtp(*seq, 0).unwrap());
+        c0.observe_mtp(*seq, prompt, h).unwrap();
+    }
+    let c0_before: Vec<_> = prompts_p2[..2]
+        .iter()
+        .map(|(seq, _, _, _)| c0.mtp.draft_bits(*seq).unwrap())
+        .collect();
+    c0.decoder.cancelled = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+        false,
+    )));
+    {
+        // Check #1 (propose_mtp_batch step 0 entry) passes and trips flag ->
+        // check #2 (draft_step_greedy_window_batch entry) aborts BEFORE step 0 commits.
+        let _guard = decoder::trip_cancel_after_checks(1);
+        let mut reqs = vec![
+            ScheduledProposalRequest {
+                seq_id: prompts_p2[0].0,
+                anchor: prompts_p2[0].3,
+                max_drafts: 3,
+                params: &greedy_d3,
+                rng: &mut r0[0],
+                confidence: false,
+            },
+            ScheduledProposalRequest {
+                seq_id: prompts_p2[1].0,
+                anchor: prompts_p2[1].3,
+                max_drafts: 3,
+                params: &greedy_d3,
+                rng: &mut r1[0],
+                confidence: false,
+            },
+        ];
+        let res = c0.propose_mtp_batch(&mut reqs);
+        assert!(res.iter().all(Result::is_err));
+    }
+    c0.decoder.cancelled = None;
+    for ((seq, _, _, _), expected) in prompts_p2[..2].iter().zip(c0_before) {
+        assert_eq!(
+            c0.mtp.draft_bits(*seq).unwrap(),
+            expected,
+            "step-0 cancel must roll back lane {seq} cache & waiting rows"
+        );
+    }
+
+    // (b) Step-1 cancel AFTER step 0 commits -> preserves step-0-committed
+    // caches & cleared waiting rows (never reverting `owner.cache` to pre-step-0).
+    let mut c1 = open_inline_mtp_inner(&mtp_path);
+    let mut c1_ref = open_inline_mtp_inner(&mtp_path);
+    for (seq, prompt, h, _) in &prompts_p2[..2] {
+        assert!(c1.begin_mtp(*seq, 0).unwrap());
+        assert!(c1_ref.begin_mtp(*seq, 0).unwrap());
+        c1.observe_mtp(*seq, prompt, h).unwrap();
+        c1_ref.observe_mtp(*seq, prompt, h).unwrap();
+    }
+    // Reference: step 0 only (`max_drafts = 1`) leaves the exact committed step-0 state.
+    for (seq, _, _, anchor) in &prompts_p2[..2] {
+        c1_ref
+            .propose_mtp(*seq, *anchor, 1, &greedy_d1, &mut rng_s, false)
+            .unwrap();
+    }
+    c1.decoder.cancelled = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+        false,
+    )));
+    {
+        // Check #1 (step 0 entry) passes; check #2 (draft_step_greedy_window_batch
+        // step 0 entry) passes and trips flag -> step 0 finishes & commits ->
+        // check #3 (step 1 loop entry) aborts cleanly!
+        let _guard = decoder::trip_cancel_after_checks(2);
+        let mut reqs = vec![
+            ScheduledProposalRequest {
+                seq_id: prompts_p2[0].0,
+                anchor: prompts_p2[0].3,
+                max_drafts: 3,
+                params: &greedy_d3,
+                rng: &mut r0[0],
+                confidence: false,
+            },
+            ScheduledProposalRequest {
+                seq_id: prompts_p2[1].0,
+                anchor: prompts_p2[1].3,
+                max_drafts: 3,
+                params: &greedy_d3,
+                rng: &mut r1[0],
+                confidence: false,
+            },
+        ];
+        let res = c1.propose_mtp_batch(&mut reqs);
+        assert!(
+            res.iter().all(Result::is_err),
+            "step-1 cancel must fail the wave"
+        );
+    }
+    c1.decoder.cancelled = None;
+    for (seq, _, _, _) in &prompts_p2[..2] {
+        assert_eq!(
+            c1.mtp.draft_rows(*seq),
+            c1_ref.mtp.draft_rows(*seq),
+            "step-1 cancel must preserve step-0 committed rows & cleared waiting rows on lane {seq}"
+        );
+        assert_eq!(
+            c1.mtp.draft_bits(*seq).unwrap(),
+            c1_ref.mtp.draft_bits(*seq).unwrap(),
+            "step-1 cancel must preserve step-0 committed cache bits on lane {seq}"
+        );
+    }
+}

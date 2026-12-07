@@ -467,17 +467,19 @@ impl Decoder {
         Ok(())
     }
 
-    /// Batched greedy inline MTP-1 draft step across `W >= 2` concurrent lanes.
+    /// Batched greedy inline MTP draft step across `W >= 2` concurrent lanes.
     ///
     /// Shares ONE set of `blk.{L}` projection, MoE (`metal_fused_router` +
     /// `rows::routed_shared_experts`), and `lm_head_greedy` weight reads across
     /// all `W` lanes, while advancing each lane's flat draft KV cache at its
-    /// own position and length. Returns lazy `Int32 [W]` draft token IDs; the
-    /// caller evaluates `[&ids]` + modified caches in ONE single GPU sync.
+    /// own position and length. Returns lazy `(next_hidden_cat, ids, drafts)`
+    /// where `next_hidden_cat` is `[1, W, hc_count * hidden_size]`, `ids` is
+    /// `Int32 [W]`, and `drafts[j]` is lane `j`'s speculative cache after its
+    /// anchor row (for subsequent neural draft steps `1..depth`).
     pub(in super::super) fn draft_step_greedy_window_batch(
         &mut self,
         lanes: &mut [InlineMtpBatchLane<'_>],
-    ) -> Result<MxArray> {
+    ) -> Result<(MxArray, MxArray, Vec<LayerCache>)> {
         let Some(block) = self.weights.inline_mtp_block else {
             return Err(Error::from_reason(
                 "Qwen4 batched inline MTP requires an inline MTP block",
@@ -535,7 +537,7 @@ impl Decoder {
         let ssd = self.ssd_kv.take();
         let old_position = self.position_override.take();
         self.inline_mtp_active = Some(block);
-        let result: Result<MxArray> = (|| {
+        let result: Result<(MxArray, MxArray, Vec<LayerCache>)> = (|| {
             let c = self.config.clone();
             let g = format!("blk.{block}");
             let n = total_rows;
@@ -586,6 +588,7 @@ impl Decoder {
             let mut attn_outs = Vec::with_capacity(lanes.len());
             let mut x_anchors = Vec::with_capacity(lanes.len());
             let mut inj_anchors = Vec::with_capacity(lanes.len());
+            let mut draft_caches = Vec::with_capacity(lanes.len());
             let mut offset = 0usize;
             for lane in lanes.iter_mut() {
                 let len = lane.tokens.len();
@@ -640,6 +643,7 @@ impl Decoder {
                     false,
                     true,
                 )?;
+                draft_caches.push(draft);
                 attn_outs.push(attn_out);
                 x_anchors.push(x_all.slice_axis(1, anchor_row as i64, anchor_row as i64 + 1)?);
                 inj_anchors.push(attn_inject_all.slice_axis(
@@ -660,14 +664,14 @@ impl Decoder {
                 .ok_or_else(|| Error::from_reason("Qwen4 MTP MLP is missing its injection gate"))?;
             let x = Self::inject(&x, &mlp, &ffn_inject)?;
             let (mixed, _) = self.hyper(&x, "", &format!("{g}.nextn.hc_head"), false)?;
-            Ok(mixed)
+            Ok((x, mixed, draft_caches))
         })();
         self.scope.clear();
         self.inline_mtp_active = None;
         self.paged = pages;
         self.ssd_kv = ssd;
         self.position_override = old_position;
-        let mixed = result?;
+        let (next_hidden_cat, mixed, draft_caches) = result?;
         let ids = if let Some(ids) = self.lm_head_greedy(&mixed)? {
             ids
         } else {
@@ -676,7 +680,7 @@ impl Decoder {
                 .reshape(&[-1])?
                 .astype(DType::Int32)?
         };
-        Ok(ids)
+        Ok((next_hidden_cat, ids, draft_caches))
     }
 }
 

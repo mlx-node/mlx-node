@@ -858,14 +858,17 @@ impl Inner {
         })
     }
 
-    /// Batched inline MTP proposal for `W = 2..=4` concurrent lanes.
+    /// Batched inline MTP proposal for `W = 2..=4` concurrent lanes at
+    /// `depth = 1..=3`.
     ///
-    /// When all lanes are greedy, non-confidence, `mtp_depth == 1` inline MTP
-    /// turns with valid owners, runs ONE batched `blk.40` + `lm_head_greedy`
-    /// pass and ONE `eval_arrays_with_context` across all `W` lanes, then
-    /// extends each lane with `CopyHistory` capped so total verify rows stay
-    /// within `VERIFY_LANE_MAX_TOTAL_ROWS` (`16`). Falls back cleanly to
-    /// per-lane [`Self::propose_mtp`] for mixed/sampled/depth>1 waves.
+    /// Runs step 0 batched across all `W` lanes (ONE `blk.40` + `lm_head_greedy`
+    /// pass + ONE GPU sync), applies per-lane `CopyHistory` short-circuiting
+    /// capped so total verify rows stay within `VERIFY_LANE_MAX_TOTAL_ROWS`
+    /// (`16`), and runs steps `1..max_neural_steps` batched across only the
+    /// subset of lanes that still need further neural drafts (or solo
+    /// `draft_step_greedy_window` when 1 lane remains). Falls back cleanly to
+    /// per-lane [`Self::propose_mtp_owner`] for mixed/sampled/confidence waves
+    /// or waves whose aggregate waiting rows exceed `prefill_chunk_size`.
     pub fn propose_mtp_batch(
         &mut self,
         requests: &mut [ScheduledProposalRequest<'_>],
@@ -887,7 +890,7 @@ impl Inner {
                     total_rows = total_rows.saturating_add(lane_rows);
                     seen.insert(req.seq_id)
                         && req.max_drafts >= 1
-                        && neural_steps == 1
+                        && (1..=3).contains(&neural_steps)
                         && greedy
                         && !req.confidence
                         && owner.hidden.is_some()
@@ -922,8 +925,16 @@ impl Inner {
         }
 
         // Remove all participating owners and snapshot their caches for atomic
-        // rollback if batched forward or eval fails.
+        // rollback if step 0 forward or eval fails.
         let seqs: Vec<u32> = requests.iter().map(|r| r.seq_id).collect();
+        let lane_neural_steps: Vec<usize> = requests
+            .iter()
+            .map(|r| r.max_drafts.min(r.params.mtp_depth.max(1)).min(3))
+            .collect();
+        let max_neural_steps = lane_neural_steps.iter().copied().max().unwrap_or(1);
+        let lane_row_cap = super::decoder::DRAFT_VERIFY_ROWS
+            .min(super::decoder::VERIFY_LANE_MAX_TOTAL_ROWS / wave_lanes.max(1));
+
         let mut owners: Vec<Owner> = Vec::with_capacity(wave_lanes);
         let mut saved_caches: Vec<LayerCache> = Vec::with_capacity(wave_lanes);
         let mut had_waiting: Vec<bool> = Vec::with_capacity(wave_lanes);
@@ -941,11 +952,14 @@ impl Inner {
             owners.push(owner);
         }
 
-        let batch_result = (|| -> Result<Vec<i32>> {
+        let mut step0_committed = false;
+        let batch_result = (|| -> Result<Vec<Vec<i32>>> {
+            self.decoder.check_cancelled()?;
             let mut active_caches: Vec<LayerCache> = owners
                 .iter_mut()
                 .map(|o| std::mem::take(&mut o.cache))
                 .collect();
+            let mut starts = Vec::with_capacity(wave_lanes);
             let mut batch_inputs: Vec<(MxArray, Vec<u32>, usize)> = Vec::with_capacity(wave_lanes);
             for (owner, req) in owners.iter().zip(requests.iter()) {
                 let seed = owner
@@ -961,9 +975,12 @@ impl Inner {
                 tokens.extend_from_slice(&owner.rows.tokens);
                 tokens.push(req.anchor);
                 let position = start + 1 - tokens.len();
+                starts.push(start);
                 batch_inputs.push((hidden, tokens, position));
             }
-            let ids = {
+
+            // Step 0: batched across all `W` lanes.
+            let (next_cat0, ids0, draft_caches0) = {
                 let mut lanes: Vec<super::decoder::InlineMtpBatchLane<'_>> = batch_inputs
                     .into_iter()
                     .zip(active_caches.iter_mut())
@@ -978,51 +995,172 @@ impl Inner {
                     .collect();
                 self.decoder.draft_step_greedy_window_batch(&mut lanes)?
             };
-            let mut ready: Vec<&MxArray> = vec![&ids];
+            let mut ready0: Vec<&MxArray> = vec![&ids0];
+            if max_neural_steps > 1 {
+                ready0.push(&next_cat0);
+            }
             for (cache, &waiting) in active_caches.iter().zip(had_waiting.iter()) {
                 if waiting {
-                    ready.extend(cache.arrays());
+                    ready0.extend(cache.arrays());
                 }
             }
-            MxArray::eval_arrays_with_context(&ready, "qwen4::mtp::draft_batch")?;
+            MxArray::eval_arrays_with_context(&ready0, "qwen4::mtp::draft_batch")?;
 
-            // Batch eval succeeded: commit every lane's updated draft cache
-            // and clear its consumed waiting rows.
-            let mut draft1_ids = Vec::with_capacity(wave_lanes);
-            for (idx, (owner, cache)) in owners.iter_mut().zip(active_caches).enumerate() {
+            // Step 0 eval succeeded: atomically commit every lane's updated
+            // draft cache and clear its consumed waiting rows BEFORE any
+            // fallible post-step-0 reads/slices so `step0_committed` holds for
+            // all lanes together or none.
+            for (owner, cache) in owners.iter_mut().zip(active_caches) {
                 owner.cache = cache;
                 owner.rows.clear();
                 owner.aligned = false;
                 owner.segments.clear();
                 owner.last_copy_extra = 0;
-                draft1_ids.push(ids.item_at_int32(idx)?);
             }
-            Ok(draft1_ids)
+            step0_committed = true;
+
+            let mut all_draft_ids: Vec<Vec<i32>> =
+                (0..wave_lanes).map(|_| Vec::with_capacity(7)).collect();
+            let mut lane_done = vec![false; wave_lanes];
+            let mut prev_tokens = vec![0u32; wave_lanes];
+            let mut next_hiddens: Vec<Option<MxArray>> = (0..wave_lanes).map(|_| None).collect();
+            let mut step_caches: Vec<Option<LayerCache>> = (0..wave_lanes).map(|_| None).collect();
+
+            for (idx, (owner, draft_cache)) in owners.iter_mut().zip(draft_caches0).enumerate() {
+                let draft1 = ids0.item_at_int32(idx)?;
+                all_draft_ids[idx].push(draft1);
+                prev_tokens[idx] = draft1 as u32;
+
+                // Per-lane step-0 `CopyHistory` short-circuit: on a verified
+                // 6-gram + draft1 match, extend `[anchor, draft1]` up to
+                // 4/6/8 rows (capped by `VERIFY_LANE_MAX_TOTAL_ROWS / W`) and
+                // skip neural draft steps `1..depth` for this lane.
+                let req = &requests[idx];
+                if !req.params.mtp_adaptive_depth && req.max_drafts > 1 {
+                    let max_extra = (req.max_drafts - 1).min(lane_row_cap.saturating_sub(2));
+                    if max_extra > 0 {
+                        let extra = owner.copy_history.extend_from_mtp(
+                            req.anchor,
+                            draft1 as u32,
+                            max_extra,
+                        );
+                        if !extra.is_empty() {
+                            owner.last_copy_extra = extra.len();
+                            all_draft_ids[idx].extend(extra);
+                            lane_done[idx] = true;
+                        }
+                    }
+                }
+                if all_draft_ids[idx].len() >= lane_neural_steps[idx] {
+                    lane_done[idx] = true;
+                }
+                if !lane_done[idx] {
+                    next_hiddens[idx] =
+                        Some(next_cat0.slice_axis(1, idx as i64, idx as i64 + 1)?);
+                    step_caches[idx] = Some(draft_cache);
+                }
+            }
+
+            // Steps `1..max_neural_steps`: run batched across only the subset
+            // of lanes still needing further neural drafts (or solo when 1
+            // lane remains).
+            for step in 1..max_neural_steps {
+                let active_indices: Vec<usize> = (0..wave_lanes)
+                    .filter(|&j| !lane_done[j] && all_draft_ids[j].len() < lane_neural_steps[j])
+                    .collect();
+                if active_indices.is_empty() {
+                    break;
+                }
+                self.decoder.check_cancelled()?;
+                let any_need_more = active_indices
+                    .iter()
+                    .any(|&j| all_draft_ids[j].len() + 1 < lane_neural_steps[j]);
+
+                if active_indices.len() == 1 {
+                    let j = active_indices[0];
+                    let hidden_j = next_hiddens[j].take().ok_or_else(|| {
+                        Error::from_reason("Qwen4 MTP batched step missing lane hidden")
+                    })?;
+                    let mut cache_j = step_caches[j].take().ok_or_else(|| {
+                        Error::from_reason("Qwen4 MTP batched step missing lane cache")
+                    })?;
+                    let (next_j, id_j, draft_j) = self.decoder.draft_step_greedy_window(
+                        &hidden_j,
+                        &[prev_tokens[j]],
+                        starts[j] + step,
+                        &mut cache_j,
+                    )?;
+                    let mut ready = vec![&id_j];
+                    if any_need_more {
+                        ready.push(&next_j);
+                    }
+                    MxArray::eval_arrays_with_context(&ready, "qwen4::mtp::draft")?;
+                    let tok = id_j.item_at_int32(0)?;
+                    all_draft_ids[j].push(tok);
+                    prev_tokens[j] = tok as u32;
+                    if all_draft_ids[j].len() >= lane_neural_steps[j] {
+                        lane_done[j] = true;
+                    } else {
+                        next_hiddens[j] = Some(next_j);
+                        step_caches[j] = Some(draft_j);
+                    }
+                } else {
+                    let mut sub_caches: Vec<LayerCache> = Vec::with_capacity(active_indices.len());
+                    let mut sub_inputs: Vec<(MxArray, Vec<u32>, usize)> =
+                        Vec::with_capacity(active_indices.len());
+                    for &j in &active_indices {
+                        let hidden_j = next_hiddens[j].take().ok_or_else(|| {
+                            Error::from_reason("Qwen4 MTP batched step missing lane hidden")
+                        })?;
+                        let cache_j = step_caches[j].take().ok_or_else(|| {
+                            Error::from_reason("Qwen4 MTP batched step missing lane cache")
+                        })?;
+                        sub_caches.push(cache_j);
+                        sub_inputs.push((hidden_j, vec![prev_tokens[j]], starts[j] + step));
+                    }
+                    let (next_cat, ids, next_drafts) = {
+                        let mut lanes: Vec<super::decoder::InlineMtpBatchLane<'_>> = sub_inputs
+                            .into_iter()
+                            .zip(sub_caches.iter_mut())
+                            .map(|((hidden, tokens, position), cache)| {
+                                super::decoder::InlineMtpBatchLane {
+                                    hidden,
+                                    tokens,
+                                    position,
+                                    cache,
+                                }
+                            })
+                            .collect();
+                        self.decoder.draft_step_greedy_window_batch(&mut lanes)?
+                    };
+                    let mut ready: Vec<&MxArray> = vec![&ids];
+                    if any_need_more {
+                        ready.push(&next_cat);
+                    }
+                    MxArray::eval_arrays_with_context(&ready, "qwen4::mtp::draft_batch")?;
+                    for (k, (&j, next_draft)) in active_indices.iter().zip(next_drafts).enumerate()
+                    {
+                        let tok = ids.item_at_int32(k)?;
+                        all_draft_ids[j].push(tok);
+                        prev_tokens[j] = tok as u32;
+                        if all_draft_ids[j].len() >= lane_neural_steps[j] {
+                            lane_done[j] = true;
+                        } else {
+                            next_hiddens[j] =
+                                Some(next_cat.slice_axis(1, k as i64, k as i64 + 1)?);
+                            step_caches[j] = Some(next_draft);
+                        }
+                    }
+                }
+            }
+
+            Ok(all_draft_ids)
         })();
 
         match batch_result {
-            Ok(draft1_ids) => {
-                let lane_row_cap = super::decoder::DRAFT_VERIFY_ROWS
-                    .min(super::decoder::VERIFY_LANE_MAX_TOTAL_ROWS / wave_lanes.max(1));
+            Ok(all_draft_ids) => {
                 let mut out = Vec::with_capacity(wave_lanes);
-                for ((seq, mut owner), (req, draft1)) in seqs
-                    .into_iter()
-                    .zip(owners)
-                    .zip(requests.iter().zip(draft1_ids))
-                {
-                    let mut draft_ids = vec![draft1];
-                    if !req.params.mtp_adaptive_depth && req.max_drafts > 1 {
-                        let max_extra = (req.max_drafts - 1).min(lane_row_cap.saturating_sub(2));
-                        if max_extra > 0 {
-                            let extra = owner.copy_history.extend_from_mtp(
-                                req.anchor,
-                                draft1 as u32,
-                                max_extra,
-                            );
-                            owner.last_copy_extra = extra.len();
-                            draft_ids.extend(extra);
-                        }
-                    }
+                for ((seq, owner), draft_ids) in seqs.into_iter().zip(owners).zip(all_draft_ids) {
                     self.mtp.owners.insert(seq, owner);
                     out.push(Ok(DsparkProposal {
                         draft_ids,
@@ -1036,10 +1174,15 @@ impl Inner {
                 out
             }
             Err(error) => {
-                // Restore every lane's pre-batch cache cleanly so the
-                // scheduler can solo-retry healthy peers.
+                // If step 0 did not commit, restore every lane's pre-batch cache
+                // so the scheduler can solo-retry healthy peers. Once step 0
+                // committed `owner.cache` and cleared `owner.rows`, keep each
+                // owner's committed step-0 cache intact (matching
+                // `propose_mtp_owner`).
                 for ((seq, mut owner), saved) in seqs.into_iter().zip(owners).zip(saved_caches) {
-                    owner.cache = saved;
+                    if !step0_committed {
+                        owner.cache = saved;
+                    }
                     owner.last_copy_extra = 0;
                     self.mtp.owners.insert(seq, owner);
                 }
