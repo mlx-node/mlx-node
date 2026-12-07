@@ -1619,7 +1619,7 @@ impl DsparkStepper for Qwen35DFlash2Stepper<'_> {
         if self.verified_ids.is_none()
             && let Some(device) = self.verified_device_ids.as_ref()
         {
-            #[cfg(any(debug_assertions, test))]
+            #[cfg(any(debug_assertions, feature = "test-hooks"))]
             {
                 let expected = DraftedProposals::Device(device.clone()).host()?;
                 if expected.as_slice() != verified_ids {

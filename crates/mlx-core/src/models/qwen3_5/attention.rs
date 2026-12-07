@@ -599,7 +599,7 @@ pub fn paged_attend(
 }
 
 impl Qwen3_5Attention {
-    pub fn clear_cuda_dense_prefill(&self) {
+    pub(crate) fn clear_cuda_dense_prefill(&self) {
         self.q_proj.clear_cuda_dense_prefill();
         self.k_proj.clear_cuda_dense_prefill();
         self.v_proj.clear_cuda_dense_prefill();
@@ -1039,7 +1039,7 @@ impl Qwen3_5Attention {
     /// Whether this attention layer can consume pre-quantized `(x_i8, s_x)`
     /// from a fused `(Add +) RMSNorm + Hadamard-1024 + INT8 quant` kernel on
     /// CUDA, returning the shared `signs` (`Option<&MxArray>`) when eligible.
-    pub fn can_fuse_norm_sym8_cuda(&self) -> Result<Option<Option<&MxArray>>> {
+    pub(crate) fn can_fuse_norm_sym8_cuda(&self) -> Result<Option<Option<&MxArray>>> {
         Ok(self
             .sym8_mixer_targets()?
             .map(|(q_ql, _)| q_ql.sym8_signs()))
@@ -1208,19 +1208,33 @@ impl Qwen3_5Attention {
         Ok(())
     }
 
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn has_q_gate_block_layout(&self) -> bool {
+        self.q_proj.has_q_gate_block_layout()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn has_q_gate_block_layout(&self) -> bool {
         self.q_proj.has_q_gate_block_layout()
     }
 
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn has_merged_kv_proj(&self) -> bool {
+        self.kv_proj.is_some()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn has_merged_kv_proj(&self) -> bool {
         self.kv_proj.is_some()
     }
 
-    pub fn q_proj_has_settled_cuda_host_storage(&self) -> bool {
+    pub(crate) fn q_proj_has_settled_cuda_host_storage(&self) -> bool {
         self.q_proj.has_settled_cuda_host_storage()
     }
 
-    pub fn kv_proj_has_settled_cuda_host_storage(&self) -> bool {
+    pub(crate) fn kv_proj_has_settled_cuda_host_storage(&self) -> bool {
         self.k_proj.has_settled_cuda_host_storage() || self.v_proj.has_settled_cuda_host_storage()
     }
 
@@ -1228,6 +1242,7 @@ impl Qwen3_5Attention {
     /// `k_proj`, `v_proj`, `o_proj`, including Sym8 fused mixer and q/gate
     /// block / merged KV layouts) without invoking cuDNN SDPA.
     #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn forward_projections_no_sdpa(
         &self,
         x: &MxArray,
@@ -1268,6 +1283,19 @@ impl Qwen3_5Attention {
 
     /// Internal variant of [`Self::forward`] with explicit [`AttentionMask`]
     /// semantics (such as compact `CausalValid` right-padded prefill masks).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn forward_with_mask(
+        &self,
+        x: &MxArray,
+        mask: Option<AttentionMask<'_>>,
+        cache: Option<&mut KVCache>,
+        position_ids: Option<&MxArray>,
+    ) -> Result<MxArray> {
+        self.forward_impl(AttnInput::Normed(x), mask, cache, position_ids, None)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn forward_with_mask(
         &self,
         x: &MxArray,
@@ -1280,7 +1308,7 @@ impl Qwen3_5Attention {
 
     /// CUDA Sym8 pre-quantized variant of [`Self::forward_with_mask`] consuming
     /// `(x_i8, s_x)` directly from `sym8::add_rmsnorm_hadamard_quant`.
-    pub fn forward_with_mask_prequant_sym8(
+    pub(crate) fn forward_with_mask_prequant_sym8(
         &self,
         x_i8: &MxArray,
         s_x: &MxArray,
@@ -1299,7 +1327,7 @@ impl Qwen3_5Attention {
 
     /// Tree-verification variant of [`Self::forward`] with per-node RoPE depths
     /// and ancestor-bitmask SDPA.
-    pub fn forward_tree(
+    pub(crate) fn forward_tree(
         &self,
         x: &MxArray,
         mask: Option<&MxArray>,
@@ -1318,7 +1346,7 @@ impl Qwen3_5Attention {
 
     /// CUDA Sym8 pre-quantized variant of [`Self::forward_tree`] consuming
     /// `(x_i8, s_x)` directly from `sym8::add_rmsnorm_hadamard_quant`.
-    pub fn forward_tree_prequant_sym8(
+    pub(crate) fn forward_tree_prequant_sym8(
         &self,
         x_i8: &MxArray,
         s_x: &MxArray,
@@ -1338,7 +1366,7 @@ impl Qwen3_5Attention {
 
     /// Prefill tail pruning (non-final chunk, final FullAttn layer):
     /// updates the KV cache for all rows and skips Q/SDPA/gate/O completely.
-    pub fn forward_kv_only(&self, x: &MxArray, cache: Option<&mut KVCache>) -> Result<()> {
+    pub(crate) fn forward_kv_only(&self, x: &MxArray, cache: Option<&mut KVCache>) -> Result<()> {
         let Some(c) = cache else {
             return Ok(());
         };
@@ -1369,7 +1397,7 @@ impl Qwen3_5Attention {
     /// Prefill tail pruning (final chunk, final FullAttn layer):
     /// updates the KV cache for all rows, then runs Q/SDPA/gate/O on ONLY the
     /// last row `[B, 1, hidden]`.
-    pub fn forward_last_row_prefill(
+    pub(crate) fn forward_last_row_prefill(
         &self,
         x: &MxArray,
         cache: Option<&mut KVCache>,
@@ -2055,6 +2083,34 @@ impl Qwen3_5Attention {
     /// gather. Callers outside the per-layer VLM prefill loop (decode / MTP
     /// steps, which always pass `position_ids = None`) can pass `&mut None`
     /// — it is never touched on that path.
+    #[cfg(not(feature = "test-hooks"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_paged(
+        &self,
+        x: &MxArray,
+        adapter: &mut PagedKVCacheAdapter,
+        attn_layer_idx: u32,
+        first_logical_position: u32,
+        pass: PagedPass,
+        position_ids: Option<&MxArray>,
+        rope_position_offset: i32,
+        mrope_cache: &mut Option<(MxArray, MxArray)>,
+    ) -> Result<MxArray> {
+        self.forward_paged_impl(
+            AttnInput::Normed(x),
+            adapter,
+            attn_layer_idx,
+            first_logical_position,
+            pass,
+            position_ids,
+            rope_position_offset,
+            mrope_cache,
+            None,
+        )
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn forward_paged(
         &self,
@@ -2083,7 +2139,7 @@ impl Qwen3_5Attention {
     /// CUDA Sym8 pre-quantized variant of [`Self::forward_paged`] consuming
     /// `(x_i8, s_x)` directly from `sym8::add_rmsnorm_hadamard_quant`.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_paged_prequant_sym8(
+    pub(crate) fn forward_paged_prequant_sym8(
         &self,
         x_i8: &MxArray,
         s_x: &MxArray,
@@ -2113,7 +2169,7 @@ impl Qwen3_5Attention {
     /// ([`Self::o_proj_store_route`]); residual-inclusive output, the bits of
     /// `residual + forward_paged(x)`.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_paged_store_residual(
+    pub(crate) fn forward_paged_store_residual(
         &self,
         x: &MxArray,
         adapter: &mut PagedKVCacheAdapter,
@@ -2142,7 +2198,7 @@ impl Qwen3_5Attention {
     /// projection adds `residual` in its planes `_r` store
     /// ([`Self::o_proj_verify_route`]); residual-inclusive output.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_paged_verify_residual(
+    pub(crate) fn forward_paged_verify_residual(
         &self,
         x: &MxArray,
         adapter: &mut PagedKVCacheAdapter,
@@ -2166,22 +2222,36 @@ impl Qwen3_5Attention {
 
     /// Whether a DFlash2 verify's `rows` rows reach the output projection's
     /// planes.
-    pub fn o_proj_verify_route(&self, rows: i64) -> bool {
+    pub(crate) fn o_proj_verify_route(&self, rows: i64) -> bool {
         self.o_proj.verify_residual_route(rows)
     }
 
     /// The output projection, where a load attaches its planes.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn o_proj_mut(&mut self) -> &mut LinearProj {
+        &mut self.o_proj
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn o_proj_mut(&mut self) -> &mut LinearProj {
         &mut self.o_proj
     }
 
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn o_proj(&self) -> &LinearProj {
+        &self.o_proj
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn o_proj(&self) -> &LinearProj {
         &self.o_proj
     }
 
     /// Whether the output projection of `rows` rows takes the store-epilogue
     /// GEMM.
-    pub fn o_proj_store_route(&self, rows: i64) -> Result<bool> {
+    pub(crate) fn o_proj_store_route(&self, rows: i64) -> Result<bool> {
         self.o_proj
             .store_epilogue_route(rows, (self.num_heads * self.head_dim) as i64)
     }
@@ -2837,7 +2907,7 @@ impl Qwen3_5Attention {
     /// output is the whole hidden state, the output projection adding it in
     /// its planes `_r` store over the lanes where
     /// [`Self::o_proj_verify_lanes_route`] holds.
-    pub fn forward_paged_wave_residual(
+    pub(crate) fn forward_paged_wave_residual(
         &self,
         x: &MxArray,
         adapter: &mut PagedKVCacheAdapter,
@@ -2924,7 +2994,7 @@ impl Qwen3_5Attention {
 
     /// Whether a verify wave of `lanes` lanes reaches the output
     /// projection's planes.
-    pub fn o_proj_verify_lanes_route(&self, lanes: i64) -> bool {
+    pub(crate) fn o_proj_verify_lanes_route(&self, lanes: i64) -> bool {
         self.o_proj.verify_lanes_residual_route(lanes)
     }
 
@@ -2933,7 +3003,7 @@ impl Qwen3_5Attention {
     /// `QwenTarget::planOutputRows`: a last layer no one reads stores only).
     /// The fused mixer route stays when it applies: its K/V are siblings of
     /// one dispatch, so only that route gives their bits.
-    pub fn store_paged_kv(
+    pub(crate) fn store_paged_kv(
         &self,
         x: &MxArray,
         adapter: &mut PagedKVCacheAdapter,
@@ -2951,7 +3021,7 @@ impl Qwen3_5Attention {
     }
 
     /// CUDA Sym8 pre-quantized variant of [`Self::store_paged_kv`].
-    pub fn store_paged_kv_prequant_sym8(
+    pub(crate) fn store_paged_kv_prequant_sym8(
         &self,
         x_i8: &MxArray,
         s_x: &MxArray,
@@ -3065,7 +3135,7 @@ impl Qwen3_5Attention {
     /// Q/gate, `q_norm`, scalar RoPE, `paged_attend`, sigmoid gate, and `o_proj`
     /// on ONLY the last row (`seq_len - 1`), returning `[1, 1, hidden_size]`.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_paged_last_row_prefill(
+    pub(crate) fn forward_paged_last_row_prefill(
         &self,
         x: &MxArray,
         adapter: &mut PagedKVCacheAdapter,
@@ -3084,7 +3154,7 @@ impl Qwen3_5Attention {
 
     /// CUDA Sym8 pre-quantized variant of [`Self::forward_paged_last_row_prefill`].
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_paged_last_row_prefill_prequant_sym8(
+    pub(crate) fn forward_paged_last_row_prefill_prequant_sym8(
         &self,
         x_i8: &MxArray,
         s_x: &MxArray,
@@ -3200,7 +3270,7 @@ impl Qwen3_5Attention {
 
     /// Uniform-width hybrid decode and MTP verification. GDN keeps [N,T,H];
     /// only attention packs the time axis into per-request paged query rows.
-    pub fn forward_paged_batched(
+    pub(crate) fn forward_paged_batched(
         &self,
         x: &MxArray,
         adapter: &mut PagedKVCacheAdapter,
@@ -3387,13 +3457,20 @@ impl Qwen3_5Attention {
     }
 
     /// Whether M-RoPE (`mrope_section`) has been initialized on this layer.
-    pub fn has_mrope(&self) -> bool {
+    pub(crate) fn has_mrope(&self) -> bool {
         self.mrope.is_some()
     }
 
     /// Set the rotary position embedding mode used when 3D `position_ids` +
     /// `mrope` are active.
     #[allow(dead_code)]
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn set_rope_mode(&mut self, mode: RopeMode) {
+        self.rope_mode = mode;
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn set_rope_mode(&mut self, mode: RopeMode) {
         self.rope_mode = mode;
     }
@@ -3442,7 +3519,7 @@ impl Qwen3_5Attention {
     }
 
     /// Enable Float32 RMSNorm evaluation on `q_norm` and `k_norm`.
-    pub fn set_precise_f32_norms(&mut self) {
+    pub(crate) fn set_precise_f32_norms(&mut self) {
         self.q_norm.set_precise_f32();
         self.k_norm.set_precise_f32();
     }
@@ -3556,6 +3633,7 @@ impl Qwen3_5Attention {
     /// `PerLayerQuant::input_amax` from config through to the built
     /// `QuantizedLinear` on this attention block.
     #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn q_proj_input_amax(&self) -> Option<f32> {
         self.q_proj.input_amax()
     }
@@ -3563,6 +3641,7 @@ impl Qwen3_5Attention {
     /// Test-only: the q_proj quantization mode (`None` when dense) and
     /// whether its q/gate block was merged (packed reorder or dense cache).
     #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn q_proj_mode_and_block(&self) -> (Option<String>, bool) {
         let mode = match &self.q_proj {
             LinearProj::Quantized(ql) => Some(ql.mode().to_string()),
@@ -3575,6 +3654,7 @@ impl Qwen3_5Attention {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn prism_hadamard_sites(&self) -> (bool, bool, bool, bool) {
         (
             self.q_proj.has_hadamard(),

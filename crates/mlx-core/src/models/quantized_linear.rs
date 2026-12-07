@@ -261,7 +261,7 @@ pub use test_exposed_types::{
 mod test_exposed_types {
     use crate::array::MxArray;
     use mlx_sys as sys;
-    use napi::bindgen_prelude::{Error, Result};
+    use napi::bindgen_prelude::Result;
 
     /// Native SG8 operand packing produced alongside one exact BF16 activation.
     /// It must travel with that producer's output; never reuse it for another x.
@@ -292,6 +292,7 @@ mod test_exposed_types {
             #[cfg(target_os = "macos")]
             {
                 use crate::array::DType;
+                use napi::bindgen_prelude::Error;
                 // SAFETY: nullary Metal capability / default-device predicates.
                 let metal_nax = unsafe {
                     sys::mlx_metal_is_available()

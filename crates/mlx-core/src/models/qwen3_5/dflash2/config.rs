@@ -80,28 +80,104 @@ pub struct DFlash2Config {
     pub block_size: usize,
     pub mask_token_id: usize,
     pub target_layers: Vec<usize>,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(super) target_num_layers: Option<usize>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub target_num_layers: Option<usize>,
     pub hidden_size: usize,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(super) intermediate_size: usize,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub intermediate_size: usize,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) num_hidden_layers: usize,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub num_hidden_layers: usize,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(super) num_attention_heads: usize,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub num_attention_heads: usize,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(super) num_key_value_heads: usize,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub num_key_value_heads: usize,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(super) head_dim: usize,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub head_dim: usize,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(super) vocab_size: usize,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub vocab_size: usize,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(super) rms_norm_eps: f64,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub rms_norm_eps: f64,
+    #[cfg(not(feature = "test-hooks"))]
     #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) max_position_embeddings: usize,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub max_position_embeddings: usize,
     pub sliding_window: usize,
     pub is_causal: bool,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(super) conv_group_size: usize,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub conv_group_size: usize,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(super) conv_kernel_size: usize,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub conv_kernel_size: usize,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(super) selector_rank: usize,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub selector_rank: usize,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(super) selector_top_k: usize,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub selector_top_k: usize,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(super) rope_theta: f64,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub rope_theta: f64,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) final_logit_softcapping: Option<f32>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub final_logit_softcapping: Option<f32>,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) selector_softcap_mode: Option<String>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub selector_softcap_mode: Option<String>,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) valid_vocab_size: Option<usize>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub valid_vocab_size: Option<usize>,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) capture_final_norm: Option<bool>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub capture_final_norm: Option<bool>,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) embedding_normalization: Option<String>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub embedding_normalization: Option<String>,
 }
 
@@ -109,13 +185,31 @@ impl DFlash2Config {
     /// Active vocabulary width visible to the selector (`valid_vocab_size` when
     /// narrower than padded `vocab_size`, otherwise `vocab_size`).
     #[allow(dead_code)]
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn effective_valid_vocab_size(&self) -> usize {
+        self.valid_vocab_size.unwrap_or(self.vocab_size)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn effective_valid_vocab_size(&self) -> usize {
         self.valid_vocab_size.unwrap_or(self.vocab_size)
     }
 
     /// Post-correction selector softcap (`Some(cap)` when `cap > 0.0` and
     /// `selector_softcap_mode` is `"after_correction"` or unset).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn post_edge_softcap(&self) -> Option<f32> {
+        self.post_edge_softcap_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn post_edge_softcap(&self) -> Option<f32> {
+        self.post_edge_softcap_inner()
+    }
+
+    fn post_edge_softcap_inner(&self) -> Option<f32> {
         if self
             .selector_softcap_mode
             .as_deref()
@@ -127,7 +221,18 @@ impl DFlash2Config {
         }
     }
 
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn validate_target(&self, target: impl Into<DFlash2TargetShape>) -> Result<()> {
+        self.validate_target_inner(target)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn validate_target(&self, target: impl Into<DFlash2TargetShape>) -> Result<()> {
+        self.validate_target_inner(target)
+    }
+
+    fn validate_target_inner(&self, target: impl Into<DFlash2TargetShape>) -> Result<()> {
         let target = target.into();
         let readable_layers = target.readable_layers();
         let invalid_tap = self
@@ -196,7 +301,18 @@ impl DFlash2Config {
         Ok(())
     }
 
+    #[cfg(not(feature = "test-hooks"))]
+    pub(super) fn from_raw(raw: RawConfig) -> Result<Self> {
+        Self::from_raw_inner(raw)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn from_raw(raw: RawConfig) -> Result<Self> {
+        Self::from_raw_inner(raw)
+    }
+
+    fn from_raw_inner(raw: RawConfig) -> Result<Self> {
         if !raw
             .architectures
             .iter()
@@ -428,7 +544,18 @@ impl DFlash2Config {
 impl DFlash2Config {
     /// Bytes of every layer's BF16 K and V draft ring: `sliding_window`
     /// slots and the rows a proposal's block lands in past them.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn kv_ring_bytes(&self) -> u64 {
+        self.kv_ring_bytes_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn kv_ring_bytes(&self) -> u64 {
+        self.kv_ring_bytes_inner()
+    }
+
+    fn kv_ring_bytes_inner(&self) -> u64 {
         let rows = (self.sliding_window as u64)
             .max(2)
             .saturating_add(self.block_size as u64 + 1);
@@ -443,6 +570,14 @@ impl DFlash2Config {
     /// A lane's draft buffers beyond its GDN cells: the K/V ring and the
     /// 4-bit context window (Splash `CompositeStateLayout::laneBytes`
     /// without the cells).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn lane_bytes(&self) -> u64 {
+        self.kv_ring_bytes()
+            .saturating_add(self.context_window_bytes())
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn lane_bytes(&self) -> u64 {
         self.kv_ring_bytes()
             .saturating_add(self.context_window_bytes())
@@ -450,13 +585,20 @@ impl DFlash2Config {
 
     /// Bytes of the 4-bit context window a state holds (Splash
     /// `DraftStateLayout::windowBytes`).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn context_window_bytes(&self) -> u64 {
+        DraftContextWindow::bytes(self.hidden_size as u32, self.sliding_window as u32)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn context_window_bytes(&self) -> u64 {
         DraftContextWindow::bytes(self.hidden_size as u32, self.sliding_window as u32)
     }
 
     /// The namespace's `draft` line: layers, KV heads, head size and sliding
     /// window (Splash `persistentCacheNamespace`).
-    pub fn namespace_geometry(&self) -> (u32, u32, u32, u32) {
+    pub(crate) fn namespace_geometry(&self) -> (u32, u32, u32, u32) {
         (
             self.num_hidden_layers as u32,
             self.num_key_value_heads as u32,
@@ -466,16 +608,41 @@ impl DFlash2Config {
     }
 
     /// The context window's row width (the namespace's `context` line).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn context_width(&self) -> u32 {
+        self.hidden_size as u32
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn context_width(&self) -> u32 {
         self.hidden_size as u32
     }
 
     /// An empty context window of this draft's geometry.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn context_window(&self) -> Result<DraftContextWindow> {
+        DraftContextWindow::new(self.hidden_size as u32, self.sliding_window as u32)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn context_window(&self) -> Result<DraftContextWindow> {
         DraftContextWindow::new(self.hidden_size as u32, self.sliding_window as u32)
     }
 
+    #[cfg(not(feature = "test-hooks"))]
+    pub(super) fn supports_moe_execution_defaults(&self, target: [i32; 5]) -> bool {
+        self.supports_moe_execution_defaults_inner(target)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn supports_moe_execution_defaults(&self, target: [i32; 5]) -> bool {
+        self.supports_moe_execution_defaults_inner(target)
+    }
+
+    fn supports_moe_execution_defaults_inner(&self, target: [i32; 5]) -> bool {
         target == [2048, 40, 256, 8, 512]
             && self.hidden_size == 2048
             && self.intermediate_size == 6144
@@ -496,7 +663,18 @@ impl DFlash2Config {
     /// Geometry eligibility for DFlash2 Metal NAX attention and compiled
     /// draft-body defaults (`32Q/8KV/128D` and `16Q/2KV/128D`, 8-row block,
     /// 2048 window).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(super) fn supports_inkling2_execution_defaults(&self) -> bool {
+        self.supports_inkling2_execution_defaults_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn supports_inkling2_execution_defaults(&self) -> bool {
+        self.supports_inkling2_execution_defaults_inner()
+    }
+
+    fn supports_inkling2_execution_defaults_inner(&self) -> bool {
         matches!(
             (self.num_attention_heads, self.num_key_value_heads),
             (32, 8) | (16, 2)

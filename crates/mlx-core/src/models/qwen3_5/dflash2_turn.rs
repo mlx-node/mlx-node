@@ -2769,7 +2769,7 @@ impl<'a> DraftTapSink<'a> {
     /// so subsequent decode cycles can keep updating `lane` and snapshot an
     /// exact turn-end `Ordinary` state covering `prompt + reply` full blocks.
     #[allow(clippy::too_many_arguments)]
-    pub fn new_with_tail(
+    pub(crate) fn new_with_tail(
         draft: &'a DFlash2Model,
         context: DFlash2ContextCache,
         mut lane: DraftContextWindow,
@@ -2835,7 +2835,7 @@ impl<'a> DraftTapSink<'a> {
 
     /// The sink of a request that decodes autoregressively: only the
     /// lane's window takes rows, the K/V ring none.
-    pub fn without_ring(mut self) -> Self {
+    pub(crate) fn without_ring(mut self) -> Self {
         self.kv_from = usize::MAX;
         self
     }
@@ -2847,7 +2847,7 @@ impl<'a> DraftTapSink<'a> {
 
     /// The sink without its draft, held between the passes of a unit while
     /// the draft serves verify waves.
-    pub fn detach(self) -> DetachedDraftTapSink {
+    pub(crate) fn detach(self) -> DetachedDraftTapSink {
         DetachedDraftTapSink {
             context: self.context,
             kv_from: self.kv_from,
@@ -2862,7 +2862,7 @@ impl<'a> DraftTapSink<'a> {
     }
 
     /// The sink `detached` with `draft` again.
-    pub fn attach(draft: &'a DFlash2Model, detached: DetachedDraftTapSink) -> Self {
+    pub(crate) fn attach(draft: &'a DFlash2Model, detached: DetachedDraftTapSink) -> Self {
         Self {
             draft,
             context: detached.context,

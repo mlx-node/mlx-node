@@ -16,7 +16,18 @@ pub enum Qwen3_5LayerCache {
 
 impl Qwen3_5LayerCache {
     /// Bytes of every linear layer's arrays in `caches`, by their real dtype.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn linear_state_bytes(caches: &[Self]) -> u64 {
+        Self::linear_state_bytes_inner(caches)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn linear_state_bytes(caches: &[Self]) -> u64 {
+        Self::linear_state_bytes_inner(caches)
+    }
+
+    fn linear_state_bytes_inner(caches: &[Self]) -> u64 {
         caches
             .iter()
             .filter_map(|cache| match cache {
@@ -80,6 +91,7 @@ impl Qwen3_5LayerCache {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn offset(&self) -> i32 {
         match self {
             Self::Linear(_) => 0,
@@ -134,7 +146,18 @@ impl Qwen3_5LayerCache {
     /// allocating a new one), this API MUST first create independent copies
     /// and evaluate them before the mutation. Evaluating an alias alone does
     /// not detach its storage or protect the snapshot against mutation.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn snapshot(&self) -> Result<Qwen3_5LayerSnapshot> {
+        self.snapshot_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn snapshot(&self) -> Result<Qwen3_5LayerSnapshot> {
+        self.snapshot_inner()
+    }
+
+    fn snapshot_inner(&self) -> Result<Qwen3_5LayerSnapshot> {
         match self {
             Self::FullAttention(_) => Ok(Qwen3_5LayerSnapshot::FullAttention),
             Self::Linear(c) => {
@@ -164,6 +187,7 @@ impl Qwen3_5LayerCache {
     /// Returns an error if the snapshot variant does not match the cache
     /// variant — speculative decoding code must keep the two in lock-step.
     #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn restore(&mut self, snap: &Qwen3_5LayerSnapshot) -> Result<()> {
         match (self, snap) {
             (Self::FullAttention(_), Qwen3_5LayerSnapshot::FullAttention) => Ok(()),

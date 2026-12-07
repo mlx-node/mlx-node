@@ -632,7 +632,7 @@ struct CompleteRun {
 }
 
 impl GatedDeltaNet {
-    pub fn clear_cuda_dense_prefill(&self) {
+    pub(crate) fn clear_cuda_dense_prefill(&self) {
         self.in_proj_qkvz.clear_cuda_dense_prefill();
         self.in_proj_ba.clear_cuda_dense_prefill();
         self.out_proj.clear_cuda_dense_prefill();
@@ -778,7 +778,7 @@ impl GatedDeltaNet {
     /// `true`, skips GPU row-concatenation merges on projections that have
     /// settled CUDA host-backed storage (`device < 0`) so overflow layers stay
     /// host-backed instead of being re-promoted into VRAM.
-    pub fn finalize_after_load_with_host_policy(
+    pub(crate) fn finalize_after_load_with_host_policy(
         &mut self,
         preserve_host_backed: bool,
     ) -> Result<()> {
@@ -927,7 +927,7 @@ impl GatedDeltaNet {
     /// rollback replay. When `None`, behavior is byte-identical to
     /// [`GatedDeltaNet::forward`]. All recording is by lazy `.clone()` (no
     /// eval), so it stays inside the fused MLX graph.
-    pub fn is_cuda_deferred_eligible(&self) -> bool {
+    pub(crate) fn is_cuda_deferred_eligible(&self) -> bool {
         self.key_head_dim == 128
             && self.value_head_dim == 128
             && self.num_k_heads > 0
@@ -936,6 +936,22 @@ impl GatedDeltaNet {
             && self.norm.weight().dtype().ok() == Some(DType::BFloat16)
     }
 
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn forward_with_tape(
+        &self,
+        x: &MxArray,
+        mask: Option<&MxArray>,
+        cache: Option<&mut ArraysCache>,
+        use_kernel: bool,
+        tape_sink: Option<&mut Option<GdnLayerTape>>,
+    ) -> Result<MxArray> {
+        self.forward_with_tape_impl(
+            x, mask, None, cache, use_kernel, tape_sink, None, None, None, None,
+        )
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn forward_with_tape(
         &self,
         x: &MxArray,
@@ -949,7 +965,7 @@ impl GatedDeltaNet {
         )
     }
 
-    pub fn forward_with_tape_int8(
+    pub(crate) fn forward_with_tape_int8(
         &self,
         x: &MxArray,
         mask: Option<&MxArray>,
@@ -965,7 +981,7 @@ impl GatedDeltaNet {
 
     /// CUDA deferred-fold variant of [`Self::forward_with_tape`].
     #[allow(dead_code, clippy::too_many_arguments)]
-    pub fn forward_with_tape_deferred(
+    pub(crate) fn forward_with_tape_deferred(
         &self,
         x: &MxArray,
         mask: Option<&MxArray>,
@@ -995,7 +1011,18 @@ impl GatedDeltaNet {
     /// Returns `Some(signs)` (`in_proj_qkvz.sym8_signs()`) when `in_proj_qkvz`
     /// is unmerged `Sym8` (no `in_proj_qkvz_ba_q`, `in_proj_qkvz_ba_t`, or
     /// `split_in_proj_qkv_z`, and no GDN permutation).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn can_fuse_norm_sym8_cuda(&self) -> Option<Option<&MxArray>> {
+        self.can_fuse_norm_sym8_cuda_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn can_fuse_norm_sym8_cuda(&self) -> Option<Option<&MxArray>> {
+        self.can_fuse_norm_sym8_cuda_inner()
+    }
+
+    fn can_fuse_norm_sym8_cuda_inner(&self) -> Option<Option<&MxArray>> {
         if !crate::accelerator::cuda_sym8_available()
             || self.in_proj_qkvz_ba_t.is_some()
             || self.in_proj_qkvz_ba_q.is_some()
@@ -1015,6 +1042,36 @@ impl GatedDeltaNet {
     }
 
     /// Tree-verification + CUDA deferred-fold variant of [`Self::forward_with_tape`].
+    #[cfg(not(feature = "test-hooks"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_with_tape_deferred_tree(
+        &self,
+        x: &MxArray,
+        mask: Option<&MxArray>,
+        cache: Option<&mut ArraysCache>,
+        use_kernel: bool,
+        tape_sink: Option<&mut Option<GdnLayerTape>>,
+        cuda_deferred: Option<Option<&super::layer_cache::CudaPendingGdn>>,
+        tree: Option<&super::verify_tree::TreeDeviceViews>,
+    ) -> Result<MxArray> {
+        self.forward_with_tape_core(
+            x,
+            None,
+            mask,
+            None,
+            cache,
+            use_kernel,
+            tape_sink,
+            None,
+            None,
+            cuda_deferred,
+            tree,
+            false,
+        )
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn forward_with_tape_deferred_tree(
         &self,
@@ -1046,7 +1103,7 @@ impl GatedDeltaNet {
     /// feeds `prequant_sym8` straight to `in_proj_qkvz.forward_prequantized_sym8`
     /// and `x` (`normed`) to `in_proj_ba`.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_with_tape_deferred_tree_prequant_sym8(
+    pub(crate) fn forward_with_tape_deferred_tree_prequant_sym8(
         &self,
         x: &MxArray,
         prequant_sym8: (&MxArray, &MxArray),
@@ -1086,6 +1143,32 @@ impl GatedDeltaNet {
     ///   cached `conv_state` is taken from `conv_input[b, lengths[b] .. lengths[b] + (K - 1), :]`.
     /// * `cache` - Optional `ArraysCache` (`[conv_state, recurrent_state]`)
     #[allow(dead_code)]
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn forward_batched_masked(
+        &self,
+        x: &MxArray,
+        mask: Option<&MxArray>,
+        valid_lengths: Option<&[i32]>,
+        cache: Option<&mut ArraysCache>,
+    ) -> Result<MxArray> {
+        self.forward_with_tape_core(
+            x,
+            None,
+            mask,
+            valid_lengths,
+            cache,
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn forward_batched_masked(
         &self,
         x: &MxArray,
@@ -1110,7 +1193,7 @@ impl GatedDeltaNet {
     }
 
     /// CUDA Sym8 pre-quantized variant of [`Self::forward_batched_masked`].
-    pub fn forward_batched_masked_prequant_sym8(
+    pub(crate) fn forward_batched_masked_prequant_sym8(
         &self,
         x: &MxArray,
         prequant_sym8: (&MxArray, &MxArray),
@@ -1139,7 +1222,7 @@ impl GatedDeltaNet {
     /// ([`Self::out_proj_store_route`]); residual-inclusive output, the bits
     /// of `residual + forward(x)` (or INT8-activation NAX prefill when
     /// `int8_act` is enabled).
-    pub fn forward_store_residual_int8(
+    pub(crate) fn forward_store_residual_int8(
         &self,
         x: &MxArray,
         cache: Option<&mut ArraysCache>,
@@ -1167,7 +1250,7 @@ impl GatedDeltaNet {
     /// adds `residual` in its planes `_r` store
     /// ([`Self::out_proj_verify_route`]); residual-inclusive output, same
     /// cache and tape as [`Self::forward_with_tape`].
-    pub fn forward_verify_residual_with_tape(
+    pub(crate) fn forward_verify_residual_with_tape(
         &self,
         x: &MxArray,
         cache: Option<&mut ArraysCache>,
@@ -1190,13 +1273,13 @@ impl GatedDeltaNet {
 
     /// Whether a DFlash2 verify's `rows` rows reach the output projection's
     /// planes.
-    pub fn out_proj_verify_route(&self, rows: i64) -> bool {
+    pub(crate) fn out_proj_verify_route(&self, rows: i64) -> bool {
         self.out_proj.verify_residual_route(rows)
     }
 
     /// Whether the output projection of `rows` rows takes the store-epilogue
     /// GEMM.
-    pub fn out_proj_store_route(&self, rows: i64) -> Result<bool> {
+    pub(crate) fn out_proj_store_route(&self, rows: i64) -> Result<bool> {
         self.out_proj
             .store_epilogue_route(rows, self.value_dim as i64)
     }
@@ -1260,7 +1343,7 @@ impl GatedDeltaNet {
     /// pre-quantized input and INT8 activation flag, capturing the layer state
     /// at every row of `plan` (including single-pass mid-chunk capture on CUDA).
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_captured_with_options(
+    pub(crate) fn forward_captured_with_options(
         &self,
         x: &MxArray,
         prequant_sym8: Option<(&MxArray, &MxArray)>,
@@ -2616,7 +2699,7 @@ impl GatedDeltaNet {
     /// in-projection weights once on this device: the complete kernel's
     /// static contract for a deferred cell fails, or the q|k|v(|z) projection
     /// misses the lane tier. `None` when it would.
-    pub fn wave_unready(&self, hidden: i64) -> Result<Option<&'static str>> {
+    pub(crate) fn wave_unready(&self, hidden: i64) -> Result<Option<&'static str>> {
         let heads = self.tiled_gguf_layout
             || self.num_k_heads == self.num_v_heads
             || (self.num_k_heads > 0 && self.num_v_heads % self.num_k_heads == 0);
@@ -2654,7 +2737,28 @@ impl GatedDeltaNet {
     /// hidden state, the output projection adding it in its planes `_r`
     /// store over the lanes where [`Self::out_proj_verify_lanes_route`]
     /// holds.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn forward_wave(
+        &self,
+        x: &MxArray,
+        lanes: &mut [GdnWaveLane<'_>],
+        residual: Option<&MxArray>,
+    ) -> Result<MxArray> {
+        self.forward_wave_inner(x, lanes, residual)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn forward_wave(
+        &self,
+        x: &MxArray,
+        lanes: &mut [GdnWaveLane<'_>],
+        residual: Option<&MxArray>,
+    ) -> Result<MxArray> {
+        self.forward_wave_inner(x, lanes, residual)
+    }
+
+    fn forward_wave_inner(
         &self,
         x: &MxArray,
         lanes: &mut [GdnWaveLane<'_>],
@@ -2695,7 +2799,7 @@ impl GatedDeltaNet {
 
     /// Whether a verify wave of `lanes` lanes reaches the output
     /// projection's planes.
-    pub fn out_proj_verify_lanes_route(&self, lanes: i64) -> bool {
+    pub(crate) fn out_proj_verify_lanes_route(&self, lanes: i64) -> bool {
         self.out_proj.verify_lanes_residual_route(lanes)
     }
 
@@ -3927,7 +4031,18 @@ impl GatedDeltaNet {
     /// complete kernel would decline this layer. Checked when a draft is
     /// attached, so a turn never fails after its prefill. The gated-norm
     /// weight carries the compute dtype (`set_norm_weight`).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn deferred_verify_refusal(&self) -> Option<&'static str> {
+        self.deferred_verify_refusal_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn deferred_verify_refusal(&self) -> Option<&'static str> {
+        self.deferred_verify_refusal_inner()
+    }
+
+    fn deferred_verify_refusal_inner(&self) -> Option<&'static str> {
         if self.conv_kernel_dim != 4 || self.key_head_dim != 128 || self.value_head_dim != 128 {
             return Some("4 conv taps and 128-wide key and value heads");
         }
@@ -4025,6 +4140,7 @@ impl GatedDeltaNet {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn split_in_proj_quantized_sides(&self) -> (Option<(bool, bool)>, Option<(bool, bool)>) {
         let qkv_z = self
             .split_in_proj_qkv_z
@@ -4040,6 +4156,7 @@ impl GatedDeltaNet {
     /// The quantization modes of `in_proj_qkvz`, `in_proj_ba` and the merged
     /// `[qkvz; ba]` projection (`None` when unmerged or dense).
     #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn in_proj_modes(&self) -> (Option<String>, Option<String>, Option<String>) {
         let mode = |proj: &LinearProj| match proj {
             LinearProj::Quantized(ql) => Some(ql.mode().to_string()),
@@ -4053,16 +4170,31 @@ impl GatedDeltaNet {
     }
 
     /// The output projection, where a load attaches its planes.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn out_proj_mut(&mut self) -> &mut LinearProj {
+        &mut self.out_proj
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn out_proj_mut(&mut self) -> &mut LinearProj {
         &mut self.out_proj
     }
 
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn out_proj(&self) -> &LinearProj {
+        &self.out_proj
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn out_proj(&self) -> &LinearProj {
         &self.out_proj
     }
 
     /// The quantization mode of `out_proj` (`None` when dense).
     #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn out_proj_mode(&self) -> Option<&str> {
         match &self.out_proj {
             LinearProj::Quantized(ql) => Some(ql.mode()),
@@ -4071,6 +4203,7 @@ impl GatedDeltaNet {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn prism_hadamard_sites(&self) -> (bool, bool, bool, bool) {
         let qkv = self
             .split_in_proj_qkv_z

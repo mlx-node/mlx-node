@@ -561,7 +561,18 @@ impl DFlash2AppendRollback {
     /// Collect every saved overwritten-slot array across all layers that must
     /// be materialized before in-place `append` / `append_batched` mutates the
     /// ring buffers.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn collect_saved_arrays<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
+        self.collect_saved_arrays_inner(out);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn collect_saved_arrays<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
+        self.collect_saved_arrays_inner(out);
+    }
+
+    fn collect_saved_arrays_inner<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
         for layer in &self.layers {
             for (_, k, v) in &layer.saved_segments {
                 out.push(k);
@@ -572,10 +583,18 @@ impl DFlash2AppendRollback {
 }
 
 pub struct DFlash2ContextCache {
+    #[cfg(not(feature = "test-hooks"))]
+    pub(super) layers: Vec<DraftKvWindow>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub layers: Vec<DraftKvWindow>,
     /// The sliding mask depends only on the window/block geometry, which
     /// repeats once the window is full, so it is built once and reused.
-    pub mask_memo: SlidingMaskMemo,
+    pub(super) mask_memo: SlidingMaskMemo,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(super) logical_len: i32,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub logical_len: i32,
     /// Position one past the newest row the windows hold. `record_only`
     /// advances `logical_len` alone, so the windows do not end at
@@ -590,6 +609,10 @@ pub struct DFlash2ContextCache {
     /// A length alone is not cache provenance: an unrelated paged request can
     /// end at the same position. Keep the ids beside the draft K/V so a warm
     /// DFlash2 continuation is admitted only for the prefix that produced it.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(super) token_history: Vec<u32>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub token_history: Vec<u32>,
     /// Target vocabulary size (`config.vocab_size`), used to select the
     /// model-appropriate adaptive spanned vocabulary range.
@@ -606,6 +629,10 @@ pub struct DFlash2ContextCache {
     /// `propose_with_batched` call mutates `DraftKvWindow` in place via
     /// `with_block`. Restoring them drops any lazy `KvStoreRows` handles whose
     /// inputs depend on a failed shared batched forward graph before solo retry.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(super) pre_propose_handles: Option<Vec<(Option<MxArray>, Option<MxArray>)>>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub pre_propose_handles: Option<Vec<(Option<MxArray>, Option<MxArray>)>>,
 }
 
@@ -636,7 +663,18 @@ impl DFlash2ContextCache {
     /// Leaving at least `block_size + 1 + guard_slots + 1` dead slots ahead of
     /// `start % slots` ensures normal decode appends never overwrite live slots
     /// across wraparound, eliminating the pre-append rollback GPU sync.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn new_with_guard_slots(config: &DFlash2Config, guard_slots: usize) -> Self {
+        Self::new_with_guard_slots_inner(config, guard_slots)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn new_with_guard_slots(config: &DFlash2Config, guard_slots: usize) -> Self {
+        Self::new_with_guard_slots_inner(config, guard_slots)
+    }
+
+    fn new_with_guard_slots_inner(config: &DFlash2Config, guard_slots: usize) -> Self {
         let reserve = config.block_size as i64 + 1;
         let extra = if guard_slots > 0 {
             reserve + guard_slots as i64
@@ -659,7 +697,18 @@ impl DFlash2ContextCache {
         }
     }
 
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn save_pre_propose_handles(&mut self) {
+        self.save_pre_propose_handles_inner();
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn save_pre_propose_handles(&mut self) {
+        self.save_pre_propose_handles_inner();
+    }
+
+    fn save_pre_propose_handles_inner(&mut self) {
         self.pre_propose_handles = Some(
             self.layers
                 .iter()
@@ -668,7 +717,18 @@ impl DFlash2ContextCache {
         );
     }
 
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn restore_pre_propose_handles(&mut self) {
+        self.restore_pre_propose_handles_inner();
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn restore_pre_propose_handles(&mut self) {
+        self.restore_pre_propose_handles_inner();
+    }
+
+    fn restore_pre_propose_handles_inner(&mut self) {
         if let Some(saved) = self.pre_propose_handles.take() {
             for (window, (keys, values)) in self.layers.iter_mut().zip(saved) {
                 window.keys = keys;
@@ -677,7 +737,7 @@ impl DFlash2ContextCache {
         }
     }
 
-    pub fn clear_pre_propose_handles(&mut self) {
+    pub(crate) fn clear_pre_propose_handles(&mut self) {
         self.pre_propose_handles = None;
     }
 
@@ -712,7 +772,21 @@ impl DFlash2ContextCache {
     /// that ring buffer in the next command buffer can race on Apple Silicon.
     /// Batching all lanes into one synchronous eval preserves WAR safety while
     /// reducing N per-lane blocking GPU waits to 1 (and 0 waits when pre-wrap).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn snapshot_for_append_lazy(
+        &self,
+        append_rows: usize,
+    ) -> Result<DFlash2AppendRollback> {
+        self.snapshot_for_append_lazy_inner(append_rows)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn snapshot_for_append_lazy(&self, append_rows: usize) -> Result<DFlash2AppendRollback> {
+        self.snapshot_for_append_lazy_inner(append_rows)
+    }
+
+    fn snapshot_for_append_lazy_inner(&self, append_rows: usize) -> Result<DFlash2AppendRollback> {
         let rows = i64::try_from(append_rows).map_err(|_| {
             Error::from_reason(format!(
                 "DFlash2 rollback append_rows {append_rows} exceeds i64"
@@ -738,7 +812,24 @@ impl DFlash2ContextCache {
     /// so in-place `KvStoreRows` cannot overwrite live ring storage before the
     /// snapshot copies finish reading it. No-op (zero GPU waits) when every
     /// snapshot is pre-wrap.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn materialize_append_rollbacks(
+        rollbacks: &[&DFlash2AppendRollback],
+        context: &str,
+    ) -> Result<()> {
+        Self::materialize_append_rollbacks_inner(rollbacks, context)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn materialize_append_rollbacks(
+        rollbacks: &[&DFlash2AppendRollback],
+        context: &str,
+    ) -> Result<()> {
+        Self::materialize_append_rollbacks_inner(rollbacks, context)
+    }
+
+    fn materialize_append_rollbacks_inner(
         rollbacks: &[&DFlash2AppendRollback],
         context: &str,
     ) -> Result<()> {
@@ -760,7 +851,16 @@ impl DFlash2ContextCache {
     /// is full and wrapping, only the `<= append_rows` overwritten live ring
     /// rows per layer are deep-copied and eagerly materialized in one eval
     /// barrier before the append mutates the buffers in place.
+    #[cfg(not(feature = "test-hooks"))]
     #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn snapshot_for_append(&self, append_rows: usize) -> Result<DFlash2AppendRollback> {
+        let rollback = self.snapshot_for_append_lazy(append_rows)?;
+        Self::materialize_append_rollbacks(&[&rollback], "dflash2::snapshot_for_append")?;
+        Ok(rollback)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn snapshot_for_append(&self, append_rows: usize) -> Result<DFlash2AppendRollback> {
         let rollback = self.snapshot_for_append_lazy(append_rows)?;
         Self::materialize_append_rollbacks(&[&rollback], "dflash2::snapshot_for_append")?;
@@ -771,7 +871,21 @@ impl DFlash2ContextCache {
     /// append, writing back any overwritten wrapped ring slots and evaluating
     /// the restore barrier so GPU buffers are bit-exact before the next
     /// proposal. On error, resets the cache so no half-restored state remains.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn restore_append_rollback(
+        &mut self,
+        rollback: DFlash2AppendRollback,
+    ) -> Result<()> {
+        self.restore_append_rollback_inner(rollback)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn restore_append_rollback(&mut self, rollback: DFlash2AppendRollback) -> Result<()> {
+        self.restore_append_rollback_inner(rollback)
+    }
+
+    fn restore_append_rollback_inner(&mut self, rollback: DFlash2AppendRollback) -> Result<()> {
         if rollback.layers.len() != self.layers.len() {
             self.reset();
             return Err(Error::from_reason(format!(
@@ -818,13 +932,35 @@ impl DFlash2ContextCache {
         Ok(())
     }
 
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn observe_token(&mut self, token: u32) {
+        self.observe_token_inner(token);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn observe_token(&mut self, token: u32) {
+        self.observe_token_inner(token);
+    }
+
+    fn observe_token_inner(&mut self, token: u32) {
         if !self.wide_vocab && is_wide_vocab_token_for(self.vocab_size, token) {
             self.wide_vocab = true;
         }
     }
 
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn observe_tokens(&mut self, token_ids: &[u32]) {
+        self.observe_tokens_inner(token_ids);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn observe_tokens(&mut self, token_ids: &[u32]) {
+        self.observe_tokens_inner(token_ids);
+    }
+
+    fn observe_tokens_inner(&mut self, token_ids: &[u32]) {
         if !self.wide_vocab
             && token_ids
                 .iter()
@@ -834,6 +970,13 @@ impl DFlash2ContextCache {
         }
     }
 
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn wide_vocab(&self) -> bool {
+        self.wide_vocab
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn wide_vocab(&self) -> bool {
         self.wide_vocab
     }
@@ -844,7 +987,26 @@ impl DFlash2ContextCache {
     /// `layout`'s narrow span `[0, low_end) U [high_start, valid_vocab_size)`.
     /// Once 64 consecutive tokens stay in the subset, the draft automatically
     /// recovers the fast spanned head.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn wide_vocab_window(
+        &self,
+        layout: super::spanned_head::SpannedVocabLayout,
+        anchor: u32,
+    ) -> bool {
+        self.wide_vocab_window_inner(layout, anchor)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn wide_vocab_window(
+        &self,
+        layout: super::spanned_head::SpannedVocabLayout,
+        anchor: u32,
+    ) -> bool {
+        self.wide_vocab_window_inner(layout, anchor)
+    }
+
+    fn wide_vocab_window_inner(
         &self,
         layout: super::spanned_head::SpannedVocabLayout,
         anchor: u32,
@@ -872,7 +1034,28 @@ impl DFlash2ContextCache {
 
     /// Every layer's draft K/V for `fused_context` rows at `base`, the
     /// context's next position; `append_projected` stores them.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn project(
+        &self,
+        model: &DFlash2Model,
+        fused_context: &MxArray,
+        base: i32,
+    ) -> Result<ProjectedContext> {
+        self.project_inner(model, fused_context, base)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn project(
+        &self,
+        model: &DFlash2Model,
+        fused_context: &MxArray,
+        base: i32,
+    ) -> Result<ProjectedContext> {
+        self.project_inner(model, fused_context, base)
+    }
+
+    fn project_inner(
         &self,
         model: &DFlash2Model,
         fused_context: &MxArray,
@@ -898,7 +1081,7 @@ impl DFlash2ContextCache {
         })
     }
 
-    pub fn append_projected(
+    pub(crate) fn append_projected(
         &mut self,
         projected: ProjectedContext,
         token_ids: &[u32],
@@ -946,7 +1129,26 @@ impl DFlash2ContextCache {
     /// provenance, and layer count BEFORE mutating any ring, projects all lanes'
     /// concatenated `fused_all` (`[1, sum(token_ids_i.len()), H]`) in one batched
     /// K/V pass, and appends each lane's slice into its own sliding window.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn append_batched(
+        model: &DFlash2Model,
+        fused_all: &MxArray,
+        lanes: &mut [(&mut DFlash2ContextCache, &[u32])],
+    ) -> Result<()> {
+        Self::append_batched_inner(model, fused_all, lanes)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn append_batched(
+        model: &DFlash2Model,
+        fused_all: &MxArray,
+        lanes: &mut [(&mut DFlash2ContextCache, &[u32])],
+    ) -> Result<()> {
+        Self::append_batched_inner(model, fused_all, lanes)
+    }
+
+    fn append_batched_inner(
         model: &DFlash2Model,
         fused_all: &MxArray,
         lanes: &mut [(&mut DFlash2ContextCache, &[u32])],
@@ -1017,7 +1219,30 @@ impl DFlash2ContextCache {
     /// Project a full eight-row verifier block, then store only its retained
     /// prefix. This schedule keeps FC and merged K/V on the M8 kernels;
     /// unretained rows never enter a cache or its token provenance.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn append_full_width_prefix(
+        &mut self,
+        model: &DFlash2Model,
+        fused_context: &MxArray,
+        base: i32,
+        token_ids: &[u32],
+    ) -> Result<()> {
+        self.append_full_width_prefix_inner(model, fused_context, base, token_ids)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn append_full_width_prefix(
+        &mut self,
+        model: &DFlash2Model,
+        fused_context: &MxArray,
+        base: i32,
+        token_ids: &[u32],
+    ) -> Result<()> {
+        self.append_full_width_prefix_inner(model, fused_context, base, token_ids)
+    }
+
+    fn append_full_width_prefix_inner(
         &mut self,
         model: &DFlash2Model,
         fused_context: &MxArray,
@@ -1095,20 +1320,49 @@ impl DFlash2ContextCache {
     }
 
     /// Bytes of every layer's ring buffers allocated so far.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn buffer_bytes(&self) -> u64 {
+        self.buffer_bytes_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn buffer_bytes(&self) -> u64 {
+        self.buffer_bytes_inner()
+    }
+
+    fn buffer_bytes_inner(&self) -> u64 {
         self.layers.iter().fold(0u64, |sum, window| {
             sum.saturating_add(window.buffer_bytes())
         })
     }
 
     /// Host heap capacity (in bytes) held by the token provenance history.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn host_bytes(&self) -> u64 {
+        (self.token_history.capacity() as u64).saturating_mul(std::mem::size_of::<u32>() as u64)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn host_bytes(&self) -> u64 {
         (self.token_history.capacity() as u64).saturating_mul(std::mem::size_of::<u32>() as u64)
     }
 
     /// Drops every row and the provenance; the ring buffers stay for the
     /// next lane (Splash `QwenStateStorage::releaseLane`).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn reset(&mut self) {
+        self.reset_inner();
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn reset(&mut self) {
+        self.reset_inner();
+    }
+
+    fn reset_inner(&mut self) {
         for window in &mut self.layers {
             window.reset();
         }
@@ -1120,6 +1374,7 @@ impl DFlash2ContextCache {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn window_views(&self) -> Vec<Option<(MxArray, MxArray)>> {
         self.layers.iter().map(DraftKvWindow::view).collect()
     }
@@ -1148,7 +1403,28 @@ impl DFlash2ContextCache {
     /// of a state at `lineage.len()`, whose newest rows (at most the ring's
     /// `sliding_window - 1`) are projected again from `window`'s 4-bit rows
     /// into `ring`'s buffers.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn restore(
+        ring: DFlash2ContextCache,
+        model: &DFlash2Model,
+        window: &DraftContextWindow,
+        lineage: &[u32],
+    ) -> Result<DFlash2ContextCache> {
+        Self::restore_inner(ring, model, window, lineage)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn restore(
+        ring: DFlash2ContextCache,
+        model: &DFlash2Model,
+        window: &DraftContextWindow,
+        lineage: &[u32],
+    ) -> Result<DFlash2ContextCache> {
+        Self::restore_inner(ring, model, window, lineage)
+    }
+
+    fn restore_inner(
         mut ring: DFlash2ContextCache,
         model: &DFlash2Model,
         window: &DraftContextWindow,

@@ -59,7 +59,18 @@ pub struct DraftContextWindow {
 
 impl DraftContextWindow {
     /// Bytes of a window (Splash `DraftAttention::contextWindowBytes`).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn bytes(width: u32, slots: u32) -> u64 {
+        Self::bytes_inner(width, slots)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn bytes(width: u32, slots: u32) -> u64 {
+        Self::bytes_inner(width, slots)
+    }
+
+    fn bytes_inner(width: u32, slots: u32) -> u64 {
         let groups = (width / DRAFT_CONTEXT_GROUP) as u64;
         slots as u64 * (width as u64 / 2) + slots as u64 * groups * 4
     }
@@ -84,24 +95,60 @@ impl DraftContextWindow {
         })
     }
 
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn begin(&self) -> u32 {
+        self.begin
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn begin(&self) -> u32 {
         self.begin
     }
 
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn end(&self) -> u32 {
+        self.end
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn end(&self) -> u32 {
         self.end
     }
 
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn width(&self) -> u32 {
+        self.width
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn width(&self) -> u32 {
         self.width
     }
 
     /// The rows the window holds at most.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn slots(&self) -> u32 {
+        self.slots
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn slots(&self) -> u32 {
         self.slots
     }
 
     /// Empties the window at `row` (a capture span with `reset`).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn restart(&mut self, row: u32) {
+        self.begin = row;
+        self.end = row;
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn restart(&mut self, row: u32) {
         self.begin = row;
         self.end = row;
@@ -110,7 +157,18 @@ impl DraftContextWindow {
     /// Stores bf16 `rows` (`[n, width]`, or `[1, n, width]`) as rows
     /// `first_row..`, which must continue the window. Only the newest
     /// `slots` rows stay.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn store_rows(&mut self, rows: &MxArray, first_row: u32) -> Result<()> {
+        self.store_rows_inner(rows, first_row)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn store_rows(&mut self, rows: &MxArray, first_row: u32) -> Result<()> {
+        self.store_rows_inner(rows, first_row)
+    }
+
+    fn store_rows_inner(&mut self, rows: &MxArray, first_row: u32) -> Result<()> {
         if first_row != self.end {
             return Err(Error::from_reason(format!(
                 "draft context rows at {first_row} do not continue the window ending at {}",
@@ -171,7 +229,18 @@ impl DraftContextWindow {
 
     /// Rows `[first_row, first_row + n)` as bf16 `[n, width]`, dequantized
     /// (Splash `prefill_draft_context_load`).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn load_rows(&self, first_row: u32, n: u32) -> Result<MxArray> {
+        self.load_rows_inner(first_row, n)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn load_rows(&self, first_row: u32, n: u32) -> Result<MxArray> {
+        self.load_rows_inner(first_row, n)
+    }
+
+    fn load_rows_inner(&self, first_row: u32, n: u32) -> Result<MxArray> {
         if n == 0 || first_row < self.begin || first_row + n > self.end {
             return Err(Error::from_reason(format!(
                 "draft context rows [{first_row}, {}) are not in the window [{}, {})",
@@ -207,7 +276,18 @@ impl DraftContextWindow {
     /// An evaluated copy: later stores to either never reach the other. A
     /// failed copy is an error, never a state (Splash
     /// `NativeRuntime::executionFailed` publishes nothing).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn snapshot(&self) -> Result<Self> {
+        self.snapshot_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn snapshot(&self) -> Result<Self> {
+        self.snapshot_inner()
+    }
+
+    fn snapshot_inner(&self) -> Result<Self> {
         let buffer = self.buffer.deep_copy()?;
         MxArray::eval_arrays_with_context(&[&buffer], "draft_context_snapshot")?;
         Ok(Self {
@@ -226,7 +306,18 @@ impl DraftContextWindow {
     /// the frozen buffer, so subsequent in-place `store_rows` writes target the
     /// fresh buffer and MLX's DAG orders the copy after prior stores and before
     /// later stores (even across streams) with zero host synchronization stalls.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn detach_snapshot(&mut self) -> Result<Self> {
+        self.detach_snapshot_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn detach_snapshot(&mut self) -> Result<Self> {
+        self.detach_snapshot_inner()
+    }
+
+    fn detach_snapshot_inner(&mut self) -> Result<Self> {
         let next = self.buffer.deep_copy()?;
         let frozen = std::mem::replace(&mut self.buffer, next);
         Ok(Self {
@@ -241,7 +332,18 @@ impl DraftContextWindow {
     /// Takes `other`'s rows by an in-place copy into this window's buffer
     /// (Splash's restore writes into the lane's window). The bounds move
     /// only after the copy ran.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn copy_from(&mut self, other: &Self) -> Result<()> {
+        self.copy_from_inner(other)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn copy_from(&mut self, other: &Self) -> Result<()> {
+        self.copy_from_inner(other)
+    }
+
+    fn copy_from_inner(&mut self, other: &Self) -> Result<()> {
         if other.width != self.width || other.slots != self.slots {
             return Err(Error::from_reason(
                 "draft context windows of different geometry",
@@ -272,18 +374,43 @@ impl DraftContextWindow {
         Ok(())
     }
 
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn nbytes(&self) -> u64 {
+        Self::bytes(self.width, self.slots)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn nbytes(&self) -> u64 {
         Self::bytes(self.width, self.slots)
     }
 
     /// Materializes the buffer, so its bytes are real storage.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn eval(&self) -> Result<()> {
+        MxArray::eval_arrays_with_context(&[&self.buffer], "draft_context_window")
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn eval(&self) -> Result<()> {
         MxArray::eval_arrays_with_context(&[&self.buffer], "draft_context_window")
     }
 
     /// Copies the window's bytes into `out`; false unless `out` is exactly
     /// [`Self::nbytes`] long.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn write_bytes(&self, out: &mut [u8]) -> Result<bool> {
+        self.write_bytes_inner(out)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn write_bytes(&self, out: &mut [u8]) -> Result<bool> {
+        self.write_bytes_inner(out)
+    }
+
+    fn write_bytes_inner(&self, out: &mut [u8]) -> Result<bool> {
         if out.len() as u64 != self.nbytes() {
             return Ok(false);
         }
@@ -299,7 +426,18 @@ impl DraftContextWindow {
     /// (Splash `beginRestore` reads a disk state's window into the lane's);
     /// false unless `bytes` is exactly [`Self::nbytes`] long and the rows
     /// fit the slots.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn read_bytes(&mut self, bytes: &[u8], begin: u32, end: u32) -> Result<bool> {
+        self.read_bytes_inner(bytes, begin, end)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn read_bytes(&mut self, bytes: &[u8], begin: u32, end: u32) -> Result<bool> {
+        self.read_bytes_inner(bytes, begin, end)
+    }
+
+    fn read_bytes_inner(&mut self, bytes: &[u8], begin: u32, end: u32) -> Result<bool> {
         if bytes.len() as u64 != self.nbytes() || begin > end || end - begin > self.slots {
             return Ok(false);
         }
@@ -335,10 +473,24 @@ impl DraftContextWindow {
         Ok(true)
     }
 
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn collect_arrays<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
+        out.push(&self.buffer);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn collect_arrays<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
         out.push(&self.buffer);
     }
 
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn host_bytes(&self) -> Result<Vec<u8>> {
+        self.buffer.to_uint8()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn host_bytes(&self) -> Result<Vec<u8>> {
         self.buffer.to_uint8()
     }
