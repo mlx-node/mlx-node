@@ -98,9 +98,7 @@ export default function Remote() {
               Turn on sharing on the Mac with the most memory, then pair your laptop with the 6-digit PIN it shows. Chat
               and Work on the laptop run on the bigger Mac&apos;s engine, or you control its whole Portato.
             </p>
-            <p className={l.muted}>
-              Needs Portato 0.0.31 or newer on both Macs, on the same network or reachable by address.
-            </p>
+            <p className={l.muted}>Both Macs must be on the same network, or reachable by address.</p>
             <p className={styles.more}>
               <a className={l.link} href="/docs/portato#remote">
                 How to pair

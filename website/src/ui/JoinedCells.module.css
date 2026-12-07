@@ -44,3 +44,13 @@
     padding: var(--space-10);
   }
 }
+
+@media (min-width: 1024px) {
+  .group[data-row] {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .group[data-row] .cell {
+    padding: var(--space-6);
+  }
+}

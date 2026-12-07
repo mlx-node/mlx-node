@@ -1,10 +1,48 @@
+/* The block's header in the split form of the page's other sections (ui/SectionHeader): from 960 px the h2 takes
+   tracks 1-6 and the description tracks 7-12, both on the row's last line; below, they stack. */
+/* The hero's caption ends the hero block with less padding than a section, so the bento takes the rest: the gap then
+   matches the one between two Arc blocks (112 px on a phone, 160 px at 1440). */
+.bento {
+  margin-top: clamp(24px, 3vw, 40px);
+}
+.bento > div > header {
+  max-width: none;
+  gap: var(--space-4);
+  margin-bottom: var(--space-12);
+}
+.bento > div > header > h2 {
+  font-size: clamp(var(--text-3xl), 4vw, var(--text-4xl));
+}
+.bento > div > header > p {
+  max-width: 60ch;
+}
+@media (min-width: 960px) {
+  .bento > div > header {
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    align-items: end;
+    column-gap: var(--space-8);
+  }
+  .bento > div > header > h2 {
+    grid-column: 1 / span 6;
+  }
+  .bento > div > header > p {
+    grid-column: 7 / span 6;
+    max-width: none;
+  }
+}
+@media (max-width: 559px) {
+  .bento > div > header {
+    margin-bottom: var(--space-10);
+  }
+}
+
 /* Tiers. The block has one column, two from 560 px and six from 880 px. This bento has one column up to 900 px of
-   its own width and twelve from there: two groups, each a pane seven columns wide and two rows tall beside two cards
-   five columns wide, the second group mirrored. Two equal columns are never used: a regular picture would be drawn
+   its own width and twelve from there: two groups, each a pane seven columns wide and two rows tall with two cards
+   five columns wide on its right, so the cells of both groups share their edges. Two equal columns are never used: a regular picture would be drawn
    under 0.75 of its size (Memory's sheet is 388 px wide), and a row of two cards has no pane to take up the
    difference in their heights. The block names its own container `bento`. The selectors name the block's own grid
    (section > .inner > ul) so they never reach a list inside a picture; the cells are named by their place in FEATURES
-   (PortatoBento.tsx): chat, metrics, local, models, speculation, work. */
+   (PortatoBento.tsx): chat, metrics, local, work, models, speculation. */
 @container bento (min-width: 560px) {
   .bento > div > ul {
     grid-template-columns: minmax(0, 1fr);
@@ -38,13 +76,13 @@
     grid-area: 2 / 8 / 3 / 13;
   }
   .bento > div > ul > li:nth-child(4) {
-    grid-area: 3 / 1 / 4 / 6;
+    grid-area: 3 / 1 / 5 / 8;
   }
   .bento > div > ul > li:nth-child(5) {
-    grid-area: 4 / 1 / 5 / 6;
+    grid-area: 3 / 8 / 4 / 13;
   }
   .bento > div > ul > li:nth-child(6) {
-    grid-area: 3 / 6 / 5 / 13;
+    grid-area: 4 / 8 / 5 / 13;
   }
 }
 

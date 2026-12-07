@@ -17,9 +17,9 @@ const CONTACT = 'feedback@portato.si';
 export default function PrivacyPage() {
   return (
     <>
-      <SiteTop current="portato" />
+      <SiteTop current="product" />
       <main id="content" className={c.page}>
-        <div className={c.column}>
+        <div className={`${c.column} ${s.column}`}>
           <header className={c.header}>
             <h1 className={c.heading}>Privacy policy</h1>
             <p className={c.lead}>Last updated: December 6, 2026</p>

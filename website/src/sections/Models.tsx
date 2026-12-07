@@ -4,12 +4,16 @@ import { Button } from '@/components/arc/button/button';
 import { OrbitLogos, type OrbitLogo } from '@/components/arc/orbit-logos/orbit-logos';
 import { countWord, families, firstModels, makers, platforms, statusLabel, type SupportStatus } from '@/data/models';
 import { FactTable, type FactColumn } from '@/ui/FactTable';
+import { IslandIds } from '@/ui/IslandIds';
 import { MakerMark } from '@/ui/MakerMark';
+import { SectionHeader } from '@/ui/SectionHeader';
 import { Pause, Play } from 'lucide-react';
 import { useState } from 'react';
 
 import l from './landing.module.css';
 import styles from './Models.module.css';
+
+const capitalize = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
 
 const FIRST_COLUMNS: FactColumn[] = [
   { key: 'model', label: 'Model' },
@@ -99,94 +103,93 @@ export default function Models() {
   const [paused, setPaused] = useState(false);
   const [chosen, setChosen] = useState<string | null>(null);
   return (
-    <section id="models" className={l.section} aria-labelledby="models-title">
-      <div className={l.inner}>
-        <header className={l.header}>
-          <h2 id="models-title" className={l.heading}>
-            Models and platforms
-          </h2>
-          <p className={l.lead}>
-            Thirteen chat model families run today. Apple Silicon is the main target. CUDA is a preview.
-          </p>
-        </header>
-        <div className={styles.blocks}>
-          <div className={styles.block}>
-            <h3 className={l.subheading}>A first model</h3>
-            <p className={l.lead}>Portato and the mlx agent offer these four chat models on first run.</p>
-            <FactTable
-              caption="Models the first-run picker offers"
-              columns={FIRST_COLUMNS}
-              rows={firstModels.map((row) => ({ ...row }))}
-            />
-          </div>
-          <div className={styles.block}>
-            <h3 className={l.subheading}>Every chat model family</h3>
-            <div className={styles.leadRow}>
-              <p className={l.lead}>These families come from {countWord(makers.length)} makers.</p>
-              <Button
-                type="button"
-                data-js-only=""
-                className={styles.pause}
-                variant="ghost"
-                size="sm"
-                onClick={() => setPaused((value) => !value)}
-              >
-                {paused ? (
-                  <Play size={14} strokeWidth={1.75} aria-hidden="true" />
-                ) : (
-                  <Pause size={14} strokeWidth={1.75} aria-hidden="true" />
-                )}
-                {paused ? 'Resume motion' : 'Pause motion'}
-              </Button>
-            </div>
-            <div data-js-only="">
-              <OrbitLogos
-                logos={ORBIT_LOGOS}
-                center={<MlxMark className={styles.centerMark} />}
-                label="Model makers"
-                paused={paused}
-                selected={chosen}
-                onSelect={(logo) => setChosen(logo?.id ?? null)}
-                stackedCard={false}
-                stepLabels={{ previous: 'Previous maker', next: 'Next maker' }}
-                idle={
-                  <div className={styles.idle}>
-                    <Hint chosen={chosen} />
-                    <MakerGroups marks chosen={chosen} />
-                  </div>
-                }
+    <IslandIds name="models">
+      <section id="models" className={l.section} aria-labelledby="models-title">
+        <div className={l.inner}>
+          <SectionHeader
+            id="models-title"
+            title="Models and platforms"
+            lead={`${capitalize(countWord(families.length))} chat model families run today. Apple Silicon is the main target. CUDA is a preview.`}
+          />
+          <div className={styles.blocks}>
+            <div className={styles.block}>
+              <h3 className={l.subheading}>A first model</h3>
+              <p className={l.lead}>Portato and the mlx agent offer these four chat models on first run.</p>
+              <FactTable
+                caption="Models the first-run picker offers"
+                columns={FIRST_COLUMNS}
+                rows={firstModels.map((row) => ({ ...row }))}
               />
             </div>
-            <noscript>
-              <MakerGroups />
-            </noscript>
-            <p className={`${l.note} ${styles.guide}`}>
-              The model guide lists what each family supports, with sizes and context limits.{' '}
-              <a className={`${l.link} ${styles.nowrap}`} href="/docs/models#chat-models">
-                Open the model guide
-              </a>
-            </p>
-            <p className={l.muted} data-js-only="">
-              The marks are trademarks of their makers. Showing one does not mean its maker endorses{' '}
-              <span className={styles.nowrap}>mlx-node.</span>
-            </p>
-          </div>
-          <div className={styles.block}>
-            <h3 className={l.subheading}>Platforms</h3>
-            <FactTable
-              caption="Platform support"
-              columns={PLATFORM_COLUMNS}
-              rows={platforms.map((row) => ({ ...row, status: badge(row.status) }))}
-            />
-            <p className={l.note}>
-              x86_64 and Intel Macs are not supported.{' '}
-              <a className={l.link} href="/docs/platforms">
-                Read the platform notes
-              </a>
-            </p>
+            <div className={styles.block}>
+              <h3 className={l.subheading}>Every chat model family</h3>
+              <div className={styles.leadRow}>
+                <p className={l.lead}>These families come from {countWord(makers.length)} makers.</p>
+                <Button
+                  type="button"
+                  data-js-only=""
+                  className={styles.pause}
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setPaused((value) => !value)}
+                >
+                  {paused ? (
+                    <Play size={14} strokeWidth={1.75} aria-hidden="true" />
+                  ) : (
+                    <Pause size={14} strokeWidth={1.75} aria-hidden="true" />
+                  )}
+                  {paused ? 'Resume motion' : 'Pause motion'}
+                </Button>
+              </div>
+              <div data-js-only="">
+                <OrbitLogos
+                  logos={ORBIT_LOGOS}
+                  center={<MlxMark className={styles.centerMark} />}
+                  label="Model makers"
+                  paused={paused}
+                  selected={chosen}
+                  onSelect={(logo) => setChosen(logo?.id ?? null)}
+                  stackedCard={false}
+                  stepLabels={{ previous: 'Previous maker', next: 'Next maker' }}
+                  idle={
+                    <div className={styles.idle}>
+                      <Hint chosen={chosen} />
+                      <MakerGroups marks chosen={chosen} />
+                    </div>
+                  }
+                />
+              </div>
+              <noscript>
+                <MakerGroups />
+              </noscript>
+              <p className={`${l.note} ${styles.guide}`}>
+                The model guide lists what each family supports, with sizes and context limits.{' '}
+                <a className={`${l.link} ${styles.nowrap}`} href="/docs/models#chat-models">
+                  Open the model guide
+                </a>
+              </p>
+              <p className={l.muted} data-js-only="">
+                The marks are trademarks of their makers. Showing one does not mean its maker endorses{' '}
+                <span className={styles.nowrap}>mlx-node.</span>
+              </p>
+            </div>
+            <div className={styles.block}>
+              <h3 className={l.subheading}>Platforms</h3>
+              <FactTable
+                caption="Platform support"
+                columns={PLATFORM_COLUMNS}
+                rows={platforms.map((row) => ({ ...row, status: badge(row.status) }))}
+              />
+              <p className={l.note}>
+                x86_64 and Intel Macs are not supported.{' '}
+                <a className={l.link} href="/docs/platforms">
+                  Read the platform notes
+                </a>
+              </p>
+            </div>
           </div>
         </div>
-      </div>
-    </section>
+      </section>
+    </IslandIds>
   );
 }

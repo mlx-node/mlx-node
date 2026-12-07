@@ -20,21 +20,24 @@ export default defineConfig({
   inference: { build: 'node scripts/syntax-palette.mjs && vp build' },
   head: {
     htmlAttrs: { lang: 'en' },
-    titleTemplate: '%s · mlx-node',
+    titleTemplate: '%s · Portato',
     meta: [
       { charset: 'utf-8' },
       { name: 'viewport', content: 'width=device-width, initial-scale=1' },
-      { property: 'og:site_name', content: 'mlx-node' },
+      { property: 'og:site_name', content: 'Portato' },
       { property: 'og:type', content: 'website' },
       { property: 'og:image', content: `${SITE_URL}/og.png` },
       { property: 'og:image:width', content: '1200' },
       { property: 'og:image:height', content: '630' },
-      { property: 'og:image:alt', content: 'Portato: run local models on your Mac. Built on mlx-node.' },
+      {
+        property: 'og:image:alt',
+        content:
+          'Portato: run local models on your Mac. A menu bar app for chat and coding work with models that run on your own Mac.',
+      },
       { name: 'twitter:card', content: 'summary_large_image' },
       { name: 'twitter:image', content: `${SITE_URL}/og.png` },
     ],
     link: [
-      { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' },
       { rel: 'icon', type: 'image/png', sizes: '32x32', href: '/favicon-32.png' },
       { rel: 'apple-touch-icon', href: '/apple-touch-icon.png' },
     ],

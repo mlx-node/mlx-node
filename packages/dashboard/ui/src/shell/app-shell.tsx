@@ -23,6 +23,7 @@ import {
 } from 'react-router-dom';
 
 import { motionX } from '../components/arc-x/motion/motion';
+import { TimedExit } from '../components/arc-x/motion/timed-exit';
 import { useStaticMotion } from '../components/arc-x/motion/use-static-motion';
 import { RemoteFolderDialog } from '../components/remote-folder-dialog';
 import { mutate } from '../lib/api';
@@ -233,7 +234,10 @@ function FrozenLocation({ pathname, children }: { pathname: string; children: Re
   );
 }
 
-/** The route element, swapped with the `page` motion: the old page leaves, then the new one mounts and enters. */
+/**
+ * The route element, swapped with the `page` motion: the old page leaves, then the new one mounts and enters. The swap
+ * waits for the exit's time, not for its fade to report the end (TimedExit).
+ */
 function PageFrame({ pathname, onSwap }: { pathname: string; onSwap: () => void }): ReactElement {
   const outlet = useOutlet();
   const still = useStaticMotion();
@@ -247,21 +251,22 @@ function PageFrame({ pathname, onSwap }: { pathname: string; onSwap: () => void 
   const { in: enter, out } = motionX.page;
   return (
     <AnimatePresence mode="wait" initial={false} onExitComplete={onSwap}>
-      <motion.div
-        key={pathname}
-        className={styles.pageFrame}
-        initial={{ opacity: 0, y: enter.y }}
-        animate={{ opacity: 1, y: 0 }}
-        exit={{
-          opacity: 0,
-          y: out.y,
-          filter: `blur(${out.blur}px)`,
-          transition: { duration: out.duration, ease: [...out.ease] },
-        }}
-        transition={{ duration: enter.duration, ease: [...enter.ease] }}
-      >
-        <FrozenLocation pathname={pathname}>{outlet}</FrozenLocation>
-      </motion.div>
+      <TimedExit key={pathname} seconds={out.duration}>
+        <motion.div
+          className={styles.pageFrame}
+          initial={{ opacity: 0, y: enter.y }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{
+            opacity: 0,
+            y: out.y,
+            filter: `blur(${out.blur}px)`,
+            transition: { duration: out.duration, ease: [...out.ease] },
+          }}
+          transition={{ duration: enter.duration, ease: [...enter.ease] }}
+        >
+          <FrozenLocation pathname={pathname}>{outlet}</FrozenLocation>
+        </motion.div>
+      </TimedExit>
     </AnimatePresence>
   );
 }

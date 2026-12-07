@@ -1,0 +1,21 @@
+/* A changelog highlight's demo: the What's new stage, smaller. The frame takes the mock frames' look (MockFigure). */
+.frame {
+  max-width: 400px;
+  overflow: hidden;
+  border-radius: 10px;
+  box-shadow:
+    0 0 0 1px var(--shot-border),
+    var(--shadow-resting);
+}
+
+/* Inside the app's scope, so its tokens apply: the demo on the muted surface, 172 px tall as on the tour's stage. */
+.stage {
+  padding: 16px;
+  background: var(--surface-muted);
+}
+
+.slot {
+  display: flex;
+  height: 172px;
+  justify-content: center;
+}

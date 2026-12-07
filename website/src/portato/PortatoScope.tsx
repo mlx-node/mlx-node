@@ -1,21 +1,8 @@
-import { MotionGate } from '@dashboard/components/arc-x/motion/use-entrance';
-import { ArcProvider } from '@dashboard/components/arc/lib/arc-provider';
-import { ArcLink } from '@dashboard/shell/arc-link';
-import type { ComponentProps, CSSProperties, ReactNode } from 'react';
-import { Router } from 'react-router-dom';
+import type { CSSProperties, ReactNode } from 'react';
 
+import { PortatoContext } from './PortatoContext';
 import styles from './PortatoScope.module.css';
 import './portato.css';
-
-const noop = (): void => {};
-
-/** A router that never moves: every router link inside a mock renders `href="#"`. */
-const STILL: ComponentProps<typeof Router>['navigator'] = {
-  createHref: () => '#',
-  go: noop,
-  push: noop,
-  replace: noop,
-};
 
 export interface PortatoScopeProps {
   children: ReactNode;
@@ -37,20 +24,16 @@ export interface PortatoScopeProps {
 export function PortatoScope({ children, sheet = false, fill = false, vh, path = '/chat' }: PortatoScopeProps) {
   const style = vh === undefined ? undefined : ({ '--portato-vh': `${vh}px` } as CSSProperties);
   return (
-    <Router location={path} navigator={STILL} static>
-      <ArcProvider link={ArcLink}>
-        <MotionGate open={false}>
-          <div
-            className={sheet ? `portato ${styles.sheet}` : 'portato'}
-            inert
-            data-portato-mock=""
-            data-fill={fill ? '' : undefined}
-            style={style}
-          >
-            {children}
-          </div>
-        </MotionGate>
-      </ArcProvider>
-    </Router>
+    <PortatoContext path={path}>
+      <div
+        className={sheet ? `portato ${styles.sheet}` : 'portato'}
+        inert
+        data-portato-mock=""
+        data-fill={fill ? '' : undefined}
+        style={style}
+      >
+        {children}
+      </div>
+    </PortatoContext>
   );
 }

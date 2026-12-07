@@ -1,0 +1,47 @@
+.root {
+  display: contents;
+}
+
+/* The wrapper takes the app's body rules (its page color, the full height); this rule, one class stronger, clears
+   them, as the mode picker's does. */
+.scope:global(.portato) {
+  height: auto;
+  background: none;
+}
+
+/* Narrow page: the pane has no bar, so the switch sits above it, centered. */
+.narrow:global(.portato) {
+  display: flex;
+  justify-content: center;
+  margin-bottom: var(--space-3);
+}
+
+.wide {
+  display: none;
+}
+
+/* Wide page: over the windows at their scale (the same Fit in the same width), on top of the window's own switch. */
+@container mock (min-width: 840px) {
+  .narrow:global(.portato) {
+    display: none;
+  }
+
+  .wide {
+    position: absolute;
+    z-index: 2;
+    top: 0;
+    right: 0;
+    left: 0;
+    display: block;
+    pointer-events: none;
+  }
+}
+
+.anchor {
+  position: relative;
+}
+
+.place:global(.portato) {
+  position: absolute;
+  pointer-events: auto;
+}

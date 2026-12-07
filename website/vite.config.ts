@@ -6,7 +6,10 @@ import { voidReact } from '@void/react/plugin';
 import { defineConfig } from 'vite-plus';
 import { voidPlugin } from 'void';
 
+import { codeTokens } from './src/build/code-tokens';
+import { crawlFiles } from './src/build/crawl-files';
 import { docTables } from './src/build/doc-tables';
+import { islandHtml } from './src/build/island-html';
 import { portatoClock } from './src/build/portato-clock';
 import { portatoScope } from './src/build/portato-scope';
 import { portatoSwap } from './src/build/portato-swap';
@@ -53,6 +56,8 @@ export default defineConfig({
       // The app's hover cards, dialogs and tooltips portal into a `.portato` layer, where the app's styles apply.
       packages: { '@radix-ui/react-portal': at('./src/portato/portal.site.tsx') },
     }),
+    islandHtml(),
+    codeTokens(`${DASH}/shell/whats-new-demos.tsx`),
     portatoClock({
       root: DASH,
       files: ['lib/format.ts', 'lib/range.ts', 'pages/overview.tsx', 'pages/overview/token-activity.tsx'],
@@ -63,12 +68,13 @@ export default defineConfig({
     voidMarkdown({ copyLabel: 'Copy code' }),
     syntaxRoles(),
     docTables(),
+    crawlFiles(SITE_URL),
     tailwindcss(),
     thirdPartyNotices(
       [
         {
           title:
-            'Arc free components (https://uiarc.dev), in src/components/arc/, the Control Panel styles, the Control Panel components of /panel-frame, the photo tile of / and /portato and the counting stat tiles of /',
+            'Arc free components (https://uiarc.dev), in src/components/arc/, the Control Panel styles, the Control Panel components of /panel-frame, the photo tile, the permission mode picker and the counting stat tiles of /',
           file: at('./src/components/arc/LICENSE'),
         },
         // Vendored as path data, not bundled as a package, so the bundle scan cannot find it.

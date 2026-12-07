@@ -1,4 +1,4 @@
-/** Model and platform tables of the landing page (C7) and the Portato builds of /portato (C'7). */
+/** Model and platform tables of the landing page (C7) and the Portato builds (C'7). */
 
 import type { MarkId } from '@/components/lobe-icons/marks';
 
@@ -15,16 +15,22 @@ export interface FirstModel {
 /** The chat models the first-run picker offers. Sizes from packages/agent/src/catalog.ts. */
 export const firstModels: FirstModel[] = [
   {
-    model: 'Qwen3.8-27B',
-    download: '17.5 to 18.6 GB',
-    offeredOn: 'Every supported machine',
-    notes: 'The default. A 3.85 GB draft model comes with it',
+    model: 'Qwen4-35B-A3B',
+    download: '46.9 to 51.9 GB',
+    offeredOn: '32 GiB of RAM or more. On Windows and Linux, also an NVIDIA GPU with 32 GiB or more',
+    notes: 'The default. The 51.9 GB build needs 64 GiB of RAM. A 0.79 GB draft model comes with it',
   },
   {
     model: 'Inkling-2-Mini',
     download: '17.7 to 20.2 GB',
     offeredOn: 'Every supported machine',
-    notes: 'A 1.0 GB draft model comes with it',
+    notes: 'The default where Qwen4-35B-A3B is not offered. A 1.0 GB draft model comes with it',
+  },
+  {
+    model: 'Qwen3.8-27B',
+    download: '17.5 to 18.6 GB',
+    offeredOn: 'Every supported machine',
+    notes: 'A 3.85 GB draft model comes with it',
   },
   {
     model: 'Qwen3.8-Flash-Next',
@@ -77,12 +83,13 @@ export interface FamilyRow {
   maker: MakerId;
 }
 
-/** The thirteen chat model families, in the order shown. Their names equal the Model column of /docs/models. */
+/** The chat model families, in the order shown. Their names equal the Model column of /docs/models. */
 export const families: FamilyRow[] = [
   { id: 'qwen3', model: 'Qwen3', maker: 'qwen' },
   { id: 'qwen35', model: 'Qwen3.5, 3.6, 3.8 dense', maker: 'qwen' },
   { id: 'qwen35moe', model: 'Qwen3.5, 3.6 MoE', maker: 'qwen' },
   { id: 'flashnext', model: 'Qwen3.8-Flash-Next', maker: 'qwen' },
+  { id: 'qwen4', model: 'Qwen4-35B-A3B', maker: 'qwen' },
   { id: 'gemma4', model: 'Gemma 4', maker: 'google' },
   { id: 'muse', model: 'Muse-Glimmer 30B', maker: 'meta' },
   { id: 'lfm2', model: 'LFM2, LFM2.5', maker: 'liquid' },

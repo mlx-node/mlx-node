@@ -1,0 +1,105 @@
+import { SectionHeader } from '@/ui/SectionHeader';
+import { Gauge, KeyRound, LaptopMinimal, Server, type LucideIcon } from 'lucide-react';
+
+import l from '../landing.module.css';
+import styles from './Privacy.module.css';
+
+const STAYS: { icon: LucideIcon; text: string }[] = [
+  {
+    icon: Server,
+    text: 'The inference server binds 127.0.0.1 only, and every inference route needs a token.',
+  },
+  { icon: Gauge, text: 'The Control Panel has no HTTP server and opens no port.' },
+  {
+    icon: KeyRound,
+    text: 'On a Mac, search and page reader keys are stored in the Keychain and are not shown again after you enter them.',
+  },
+  {
+    icon: LaptopMinimal,
+    text: 'Other Macs can connect to this one only after you turn on sharing in Settings › Remote and pair them, over TLS 1.3 with a post-quantum key exchange.',
+  },
+];
+
+const LEAVES: { to: string; when: string }[] = [
+  { to: 'Hugging Face', when: 'Models download from it.' },
+  { to: 'GitHub Releases', when: 'The app checks it for updates on macOS and Linux.' },
+  { to: 'Agent updates', when: 'The app checks for a new version of the agent at launch and every 6 hours.' },
+  { to: 'Web search', when: 'It uses the provider you pick with your own key, or stays off.' },
+  {
+    to: 'GitHub link previews',
+    when: 'Only the repository and the issue, pull request, commit or advisory id, never message text.',
+  },
+  {
+    to: 'Gmail',
+    when: 'If you connect it, the app gets your mail from Google directly, with no server of ours between, and the model reads it on your machine. After Chat reads mail, each web search shows what it sends and waits for you, until you pick Always allow.',
+  },
+  { to: 'Your local network', when: 'Portato looks for Macs that share on it with Bonjour.' },
+  {
+    to: 'A paired Mac',
+    when: 'Prompts and replies go between the two Macs directly, with no server of ours between.',
+  },
+  {
+    to: 'An mlx serve server you add',
+    when: 'Prompts, replies and the token you enter go to that server when you use its engine.',
+  },
+  {
+    to: 'Work commands',
+    when: 'A command that you allow, or that your allow rules let run, can send data to other places.',
+  },
+];
+
+/**
+ * Only what was checked in the code: no "no telemetry" and no "fully offline" line. `local` and `local-title` are the
+ * ids of the old /portato page's section of the same content: /portato redirects here with its hash.
+ */
+export default function Privacy() {
+  return (
+    <section id="privacy" className={l.section} aria-labelledby="privacy-title">
+      <div id="local" className={l.inner}>
+        <SectionHeader
+          id="privacy-title"
+          title="What stays on your Mac, and what leaves it"
+          lead="Inference runs on your machine. These are the main things that reach the network, and when."
+        >
+          <a className={l.link} href="/privacy#leaves">
+            What leaves your computer, in the privacy policy
+          </a>
+        </SectionHeader>
+        <div className={styles.cards}>
+          <div className={styles.card}>
+            <h3 id="local-title" className={styles.title}>
+              Stays on your machine
+            </h3>
+            <ul className={`${styles.rows} ${styles.stays}`}>
+              {STAYS.map(({ icon: Icon, text }) => (
+                <li key={text} className={styles.stay}>
+                  <Icon className={styles.icon} size={18} strokeWidth={1.75} aria-hidden="true" />
+                  <span>{text}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+          <div className={styles.card}>
+            <h3 className={styles.title}>Leaves it, and when</h3>
+            <dl className={styles.rows}>
+              {LEAVES.map((row) => (
+                <div key={row.to} className={styles.leave}>
+                  <dt className={styles.to}>{row.to}</dt>
+                  <dd className={styles.when}>{row.when}</dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+        </div>
+        <p className={styles.links}>
+          <a className={l.link} href="/privacy#google">
+            How Portato uses Gmail data
+          </a>
+          <a className={l.link} href="/privacy">
+            Privacy policy
+          </a>
+        </p>
+      </div>
+    </section>
+  );
+}

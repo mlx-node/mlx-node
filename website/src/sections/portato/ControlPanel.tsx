@@ -1,3 +1,5 @@
+import { IslandIds } from '@/ui/IslandIds';
+import { SectionHeader } from '@/ui/SectionHeader';
 import { TermList, type Term } from '@/ui/TermList';
 
 import l from '../landing.module.css';
@@ -33,37 +35,41 @@ const PAGES: Term[] = [
   },
 ];
 
-/** C'3. The Control Panel's pages, then the Control Panel itself on example data: seven views of the app's pages. */
+/**
+ * The Control Panel itself on example data: seven views of the app's pages. Without JavaScript the list of its six
+ * pages stands in for it.
+ */
 export default function ControlPanel() {
   return (
-    <section id="control-panel" className={l.section} aria-labelledby="control-panel-title">
-      <div className={l.inner}>
-        <header className={l.header}>
-          <h2 id="control-panel-title" className={l.heading}>
-            See what the engine is doing
-          </h2>
-          <p className={l.lead}>The Control Panel is Portato&apos;s window. These are its pages.</p>
-        </header>
-        <div className={styles.stack}>
-          <TermList items={PAGES} />
-          <div className={styles.block}>
-            <h3 className={l.subheading} data-js-only="">
-              Try it here, on example data
-            </h3>
-            <p className={l.lead} data-js-only="">
-              This is the app&apos;s own interface, running in your browser. Use its sidebar, tabs and charts as you
-              would in the app. The numbers are example data, made from speeds measured on an Apple M5 Max with 128 GB.
-              The engine&apos;s activity is a replay, and the session is a recorded one. Nothing here installs, deletes
-              or changes anything.
-            </p>
-            <PanelTour />
-            <p className={l.note} data-nojs-only="">
-              With JavaScript on, the Control Panel itself runs here on example data. With it off, the list above says
-              what each page shows.
-            </p>
+    <IslandIds name="control-panel">
+      <section id="control-panel" className={l.section} aria-labelledby="control-panel-title">
+        <div className={l.inner}>
+          <SectionHeader
+            id="control-panel-title"
+            title="See what the engine is doing"
+            lead={
+              <>
+                The Control Panel is Portato&apos;s window.{' '}
+                <span data-js-only="">
+                  This is its own interface, running in your browser on example data, made from speeds measured on an
+                  Apple M5 Max with 128 GB. The engine&apos;s activity is a replay, and the session is a recorded one.
+                  Nothing here installs, deletes or changes anything.
+                </span>
+              </>
+            }
+          />
+          <PanelTour />
+          <div data-nojs-only="">
+            <div className={styles.block}>
+              <TermList items={PAGES} />
+              <p className={l.note}>
+                With JavaScript on, the Control Panel itself runs here on example data. With it off, the list above says
+                what each page shows.
+              </p>
+            </div>
           </div>
         </div>
-      </div>
-    </section>
+      </section>
+    </IslandIds>
   );
 }

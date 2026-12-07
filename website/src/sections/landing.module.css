@@ -1,8 +1,9 @@
-/* Shared parts of the landing sections (C0): the 1120 px box with its 24 px gutter (16 px on phones), so every custom
-   section sits on the same edge as the Arc blocks, and the h2 and text roles of E2. */
+/* Shared parts of the sections of /: the 1120 px box with its 24 px gutter (16 px on phones), so every custom section
+   sits on the same edge as the Arc blocks, and the h2 and text roles of E2. */
 .section {
-  /* Two custom sections in a row leave about 160 px between them at 1280, in step with the gaps around Arc blocks. */
-  padding-block: clamp(48px, 6vw, 80px);
+  /* Capped at 96 px, the stats band's own padding: two custom sections in a row then leave 192 px between them, a
+     custom section and an Arc block 176, two Arc blocks 160. */
+  padding-block: clamp(64px, 8vw, 96px);
   background: var(--background);
   color: var(--foreground);
 }
@@ -17,13 +18,6 @@
   .inner {
     padding-inline: var(--space-4);
   }
-}
-
-.header {
-  display: grid;
-  gap: var(--space-3);
-  max-width: 40rem;
-  margin-bottom: var(--space-10);
 }
 
 .heading {

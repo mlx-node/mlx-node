@@ -1,4 +1,5 @@
 import { RELEASES } from '../src/data/links';
+import { highlightStills } from '../src/portato/highlight-stills';
 import Changelog from '../src/sections/Changelog' with { island: 'load' };
 import styles from '../src/sections/Changelog.module.css';
 import SiteBottom from '../src/sections/SiteBottom' with { island: 'idle' };
@@ -7,12 +8,12 @@ import SiteTop from '../src/sections/SiteTop' with { island: 'load' };
 /**
  * The changelog: every released version, newest first, from the app's own changelog data. The list is an island for its
  * filters and the month bar; its server HTML holds every release and every change, and each change list is a details
- * element, so the page reads the same without a script.
+ * element, so the page reads the same without a script. Highlight demos come to the island as HTML made here.
  */
 export default function ChangelogPage() {
   return (
     <>
-      <SiteTop current="portato" />
+      <SiteTop current="product" />
       <main id="content" className={styles.page}>
         <div className={styles.column}>
           <header className={styles.header}>
@@ -26,7 +27,7 @@ export default function ChangelogPage() {
               .
             </p>
           </header>
-          <Changelog />
+          <Changelog stills={highlightStills()} />
         </div>
       </main>
       <SiteBottom variant="columns" />

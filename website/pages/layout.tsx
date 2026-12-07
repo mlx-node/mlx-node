@@ -16,7 +16,7 @@ const NO_SCRIPT = `<style>
 [style*="opacity:0"]:not([data-portato-mock] *),[style*="opacity: 0"]:not([data-portato-mock] *){opacity:1!important;transform:none!important}
 .panel[data-state="inactive"]{display:block!important}
 .panel~.panel{margin-top:40px!important;padding-top:40px;border-top:1px solid var(--border)}
-[data-js-only],#repository [data-overflow],.site-top nav button,.theme-row,button[aria-label^="Copy"]:not([data-portato-mock] *),.void-md div[class*="language-"]>.copy{display:none!important}
+[data-js-only],#libraries [data-overflow],.site-top nav button,.theme-row,button[aria-label^="Copy"]:not([data-portato-mock] *),.void-md div[class*="language-"]>.copy{display:none!important}
 [data-nojs-only]{display:block!important}
 .site-bottom footer [class*="_bottom_"]{padding-right:0!important}
 </style>`;

@@ -3,7 +3,7 @@
 //   node scripts/check-site.mjs                      (in website/, after `vp run build`)
 //   SITE_URL=https://example.test node scripts/check-site.mjs   (after a build with that SITE_URL)
 //
-// J8 head tags: one title (the route's title, "· mlx-node" after it except on /), one description, one charset, one
+// J8 head tags: one title (the route's title, "· Portato" after it except on /), one description, one charset, one
 //    viewport, og:title, og:description, an absolute og:image, canonical and og:url on SITE_URL (none on /404, which
 //    has robots noindex), lang="en", a non-empty theme script in <head>.
 // J9 one h1 per page; heading levels never skip (except /404); every package page has 4 or more h2; every img has alt
@@ -17,9 +17,12 @@
 //    src is /panel-frame with a hash; it is live, so it has a title and loading="lazy" and is not inert, not
 //    aria-hidden and not taken out of the tab order; it sits in a <figure> with a <figcaption>, a link that skips it
 //    comes before it in that figure and points at an id of the page, and an ancestor is [data-js-only]. /panel-frame
-//    itself links nowhere but the skip link and holds no mock in its HTML (its pages are drawn by script). /portato
-//    frames it once, and its #control-panel section holds no <img>: the Control Panel is drawn with the app's
-//    components, never captured.
+//    itself links nowhere but the skip link and holds no mock in its HTML (its pages are drawn by script). / frames it
+//    once, and its #control-panel section holds no <img>: the Control Panel is drawn with the app's components, never
+//    captured.
+// Crawl files: robots.txt keeps crawlers off /download and names the sitemap on SITE_URL; sitemap.xml lists every
+//    route without noindex on SITE_URL, and nothing else. /portato, the old page, is a 301 in the built Worker, and
+//    every id it had has a target on / (the redirect keeps the hash).
 // Screenshots: dist/client has no shots/ folder, and no built HTML, CSS or JS file names "/shots/".
 // J6 every internal link and #anchor resolves, the pinned ids of D0 exist, the header menu links (src/data/nav.ts,
 //    not in the HTML while a menu is closed) and the footer links resolve, no heading or outline label holds "{#",
@@ -65,6 +68,19 @@ const MOCK_LINK_PREFIX = 'https://huggingface.co/';
 
 /** D0's pinned heading ids, and the six the docs stage pinned because the default slugs kept punctuation. */
 const PINNED = {
+  '/': [
+    'chat-work',
+    'work',
+    'control-panel',
+    'remote',
+    'privacy',
+    'in-the-box',
+    'download',
+    'libraries',
+    'measured',
+    'models',
+    'faq',
+  ],
   '/docs': ['libraries'],
   '/docs/portato': ['install', 'work', 'keyboard'],
   '/docs/cli': ['coding-agents', 'speech-reranking-and-redaction'],
@@ -349,7 +365,7 @@ for (const route of routes) {
   // J8
   const meta = (key, value) => byTag(doc, 'meta').filter((element) => element.attrs[key] === value);
   const titles = byTag(doc, 'title');
-  const expected = route.home ? route.title : `${route.title} · mlx-node`;
+  const expected = route.home ? route.title : `${route.title} · Portato`;
   if (titles.length !== 1) fail(where, 'J8', `${titles.length} title elements`);
   else if (clean(textOf(titles[0])) !== expected)
     fail(where, 'J8', `title "${clean(textOf(titles[0]))}", expected "${expected}"`);
@@ -490,7 +506,7 @@ for (const route of routes) {
     if (!hasAncestor(iframe, (node) => 'data-js-only' in node.attrs))
       fail(where, 'frames', `iframe ${src} is shown without JavaScript`);
   }
-  if (route.path === '/portato') {
+  if (route.path === '/') {
     const frames = byTag(body, 'iframe').length;
     if (frames !== 1) fail(where, 'frames', `${frames} iframes, expected the one Control Panel tour`);
     const section = all(body, (element) => element.attrs.id === 'control-panel')[0];
@@ -790,6 +806,62 @@ for (const [path, ids] of Object.entries(PINNED)) {
 
 if (!existsSync(join(REPO, 'docs/cuda.md'))) fail('repo', 'J6', 'docs/cuda.md does not exist');
 
+// ---------- crawl files ----------
+
+const ROBOTS_FILE = join(DIST, 'robots.txt');
+const SITEMAP_FILE = join(DIST, 'sitemap.xml');
+if (!existsSync(ROBOTS_FILE)) fail('/robots.txt', 'crawl', 'missing');
+else {
+  const lines = readFileSync(ROBOTS_FILE, 'utf8')
+    .split('\n')
+    .map((line) => line.trim());
+  if (!lines.includes(`Disallow: ${DOWNLOAD}`)) fail('/robots.txt', 'crawl', `no "Disallow: ${DOWNLOAD}"`);
+  if (!lines.includes(`Sitemap: ${SITE_URL}/sitemap.xml`))
+    fail('/robots.txt', 'crawl', `no "Sitemap: ${SITE_URL}/sitemap.xml"`);
+}
+let sitemapCount = 0;
+if (!existsSync(SITEMAP_FILE)) fail('/sitemap.xml', 'crawl', 'missing');
+else {
+  const listed = [];
+  for (const part of readFileSync(SITEMAP_FILE, 'utf8').split('<loc>').slice(1)) {
+    const end = part.indexOf('</loc>');
+    if (end < 0) fail('/sitemap.xml', 'crawl', 'a <loc> without its end');
+    else listed.push(part.slice(0, end));
+  }
+  sitemapCount = listed.length;
+  const wanted = routes.filter((route) => !route.noindex).map((route) => `${SITE_URL}${route.path}`);
+  for (const url of wanted) if (!listed.includes(url)) fail('/sitemap.xml', 'crawl', `${url} is not listed`);
+  for (const url of listed) if (!wanted.includes(url)) fail('/sitemap.xml', 'crawl', `${url} is not an indexed route`);
+}
+if (!(existsSync(WORKER) && readFileSync(WORKER, 'utf8').includes('.get("/portato",')))
+  fail('/portato', 'crawl', 'the redirect to / is not in dist/ssr/index.js');
+
+// Every id the old /portato page had (its build of 2026-12-06, React's generated ids left out): the redirect keeps a
+// link's hash, so each one needs a target on /.
+const OLD_PORTATO_IDS = [
+  'app',
+  'content',
+  'chat-work-title',
+  'work',
+  'control-panel',
+  'control-panel-title',
+  'control-panel-caption',
+  'remote',
+  'remote-title',
+  'in-the-box-title',
+  'menu-bar-title',
+  'local',
+  'local-title',
+  'download',
+  'download-title',
+  'places-title',
+];
+{
+  const present = idsOf('/');
+  for (const id of OLD_PORTATO_IDS)
+    if (!present.has(id)) fail('/portato', 'crawl', `the old page's #${id} has no target on /`);
+}
+
 // ---------- assets ----------
 // Every image, icon, og:image, stylesheet and script URL in the built HTML, and every url() in the stylesheets it
 // links, is a file in dist/client. An asset on another host fails too: the site serves its own files.
@@ -989,6 +1061,7 @@ else {
 console.log(
   `check-site: ${routes.length} routes, ${linkCount} links, ${navLinks.length} header menu links, ` +
     `${Object.values(PINNED).flat().length} pinned ids, ${titlesSeen.size} docs pages, ${assetCount} asset URLs ` +
+    `${sitemapCount} sitemap URLs, ` +
     `(${stylesheets.size} stylesheets), ${mockCount} mocks with ${mockLinkCount} links, ${frameCount} frames, ` +
     `${shotFilesScanned} files free of ${SHOTS}, ` +
     `${familyCount} families of ` +

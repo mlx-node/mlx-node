@@ -1,5 +1,5 @@
 /** The header section that holds a page. `SiteTop` marks it; unset on `/` and `/404`. */
-export type HeaderSection = 'portato' | 'libraries' | 'docs' | 'models' | 'performance';
+export type HeaderSection = 'product' | 'libraries' | 'docs' | 'models' | 'performance';
 
 export interface RouteMeta {
   path: string;
@@ -7,7 +7,7 @@ export interface RouteMeta {
   description?: string;
   /** The landing page: its title already names the site. */
   home?: boolean;
-  /** `/404`, and `/panel-frame`, which only exists to be framed by `/portato`. */
+  /** `/404`, and `/panel-frame`, which only exists to be framed by the Control Panel tour on `/`. */
   noindex?: boolean;
   section?: HeaderSection;
 }
@@ -19,43 +19,36 @@ export const routes: RouteMeta[] = [
     home: true,
     title: 'Portato: run local models on your Mac',
     description:
-      'Portato is a menu bar app for chat and coding work with local models. It is built on mlx-node, an open source engine with a CLI, an HTTP server and TypeScript libraries.',
-  },
-  {
-    path: '/portato',
-    section: 'portato',
-    title: 'Portato',
-    description:
-      'A menu bar app for local models. Chat, let an agent work in a folder, and watch the engine. Built on mlx-node.',
+      'Portato is a menu bar app for chat and coding work with models that run on your own machine. The engine, the mlx command and a coding agent come in one download, so you need no Node.js and no terminal.',
   },
   {
     path: '/changelog',
-    section: 'portato',
+    section: 'product',
     title: 'Changelog',
     description: 'What changed in Portato and mlx-node, release by release.',
   },
   {
     path: '/privacy',
-    section: 'portato',
+    section: 'product',
     title: 'Privacy policy',
     description:
       'What Portato keeps on your computer, what leaves it, and how it accesses, uses, stores and shares Gmail data.',
   },
   {
     path: '/terms',
-    section: 'portato',
+    section: 'product',
     title: 'Terms of service',
     description: 'The terms for using Portato and this website.',
   },
   {
     path: '/docs',
-    section: 'docs',
+    section: 'libraries',
     title: 'Quickstart',
     description: 'Install the mlx command, download a small model and get a first answer.',
   },
   {
     path: '/docs/portato',
-    section: 'portato',
+    section: 'docs',
     title: 'Portato guide',
     description: 'Install Portato, pick a model, and learn Chat, Work and the Control Panel.',
   },

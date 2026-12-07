@@ -1,19 +1,17 @@
-import { motionTokens } from '@/components/arc/lib/motion-tokens';
 import SegmentedControl from '@/components/arc/segmented-control/segmented-control';
 import {
   cpHash,
-  HEIGHT_GUESS,
-  HEIGHT_SLACK,
   isCpView,
+  PAGE_HEIGHT_MAX,
   PAGE_MAX,
   PAGE_MIN,
+  PAGE_TALL,
   WINDOW_FROM,
+  WINDOW_HEIGHT,
   WINDOW_WIDTH,
   type CpForm,
-  type CpSize,
   type CpView,
 } from '@/portato/cp/protocol';
-import { animate, motion, useMotionValue, useReducedMotion } from 'motion/react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { flushSync } from 'react-dom';
 
@@ -75,13 +73,6 @@ function layoutWidth(view: CpView, form: CpForm, box: number): number {
   return Math.min(Math.max(PAGE_MAX, PAGE_MIN[view]), Math.max(PAGE_MIN[view], Math.floor(box)));
 }
 
-/** The width HEIGHT_GUESS was measured at. */
-function guessWidth(view: CpView, form: CpForm): number {
-  return form === 'window' ? WINDOW_WIDTH : PAGE_MIN[view];
-}
-
-const sizeKey = (view: CpView, form: CpForm, width: number): string => `${view}-${form}-${String(width)}`;
-
 /** The frame's window when it holds /panel-frame (not the empty document a lazy frame starts with). */
 function frameWindow(frame: HTMLIFrameElement | null): Window | null {
   const win = frame?.contentWindow ?? null;
@@ -94,33 +85,29 @@ function frameWindow(frame: HTMLIFrameElement | null): Window | null {
  * scaled as a whole (the charts and the heatmap measure themselves, and a scaled box would make them draw at the
  * wrong size). The frame takes the pointer and the keyboard like any part of the page.
  * The control above and the app's sidebar inside show one choice: a press here writes the frame's hash, and a
- * navigation inside comes back as a `cp-view` event. The frame is always as tall as its page, so nothing scrolls
- * inside; the box follows that height with Arc's `smooth` spring (panels), at once under reduced motion.
+ * navigation inside comes back as a `cp-view` event. The window has one size for every view (WINDOW_HEIGHT), so it
+ * fits one screen and the page around it never moves; a taller page scrolls inside, as in the app.
  */
 export function PanelTour() {
   /** The view asked for (the control, the caption), and the one the frame draws now: a swap takes a moment. */
   const [view, setView] = useState<CpView>('overview');
   const [drawn, setDrawn] = useState<CpView>('overview');
   const [box, setBox] = useState<number | null>(null);
-  const [heights, setHeights] = useState<Partial<Record<string, number>>>({});
   const [loaded, setLoaded] = useState(false);
-  /** While the box shrinks, the frame still fills the height it leaves. */
-  const [cover, setCover] = useState(0);
-  const reduced = useReducedMotion() === true;
   const stage = useRef<HTMLDivElement>(null);
   const frame = useRef<HTMLIFrameElement>(null);
 
   const form: CpForm = box === null || box >= WINDOW_FROM ? 'window' : 'page';
   const widthOf = (item: CpView): number => layoutWidth(item, form, box ?? WINDOW_WIDTH);
   const scaleOf = (item: CpView): number => (box === null ? 1 : Math.min(1, box / widthOf(item)));
-  const heightOf = (item: CpView): number => heights[sizeKey(item, form, widthOf(item))] ?? HEIGHT_GUESS[form][item];
   const at = VIEWS.find((item) => item.value === view)!;
 
-  const boxHeight = heightOf(view) * scaleOf(view);
   const boxWidth = widthOf(view) * scaleOf(view);
+  const boxHeight = form === 'window' ? WINDOW_HEIGHT * scaleOf(view) : Math.min(boxWidth * PAGE_TALL, PAGE_HEIGHT_MAX);
   const width = widthOf(drawn);
   const scale = scaleOf(drawn);
-  const height = Math.max(heightOf(drawn), Math.ceil(Math.max(boxHeight, cover) / scale));
+  const height = Math.ceil(boxHeight / scale);
+  const ready = box !== null;
 
   useLayoutEffect(() => {
     const node = stage.current;
@@ -132,54 +119,11 @@ export function PanelTour() {
     return () => observer.disconnect();
   }, []);
 
-  // The box follows its height with Arc's `smooth` spring. The first height (the box is measured) and every height
-  // under reduced motion are set at once. While the box shrinks, the frame keeps covering what it leaves.
-  const ready = box !== null;
-  const tall = useMotionValue(boxHeight);
-  const placed = useRef(false);
-  useLayoutEffect(() => {
-    if (!ready) return;
-    if (!placed.current || reduced) {
-      placed.current = true;
-      tall.jump(boxHeight);
-      setCover(0);
-      return;
-    }
-    const from = tall.get();
-    if (boxHeight < from) setCover((now) => Math.max(now, from));
-    const controls = animate(tall, boxHeight, { ...motionTokens.spring.smooth, onComplete: () => setCover(0) });
-    return () => controls.stop();
-  }, [ready, boxHeight, reduced, tall]);
-
-  const record = useCallback((size: CpSize) => {
-    setDrawn(size.view);
-    setHeights((current) => {
-      const key = sizeKey(size.view, size.form, size.width);
-      const tallest = size.width === guessWidth(size.view, size.form) ? HEIGHT_GUESS[size.form][size.view] : undefined;
-      const had = current[key];
-      let height = size.height;
-      // A live row is out for a moment: the page will be as tall as measured again, so the box stays.
-      if (tallest !== undefined && height <= tallest && tallest - height <= HEIGHT_SLACK) height = tallest;
-      else if (!size.settling && had !== undefined && height <= had && had - height <= HEIGHT_SLACK) height = had;
-      return had === height ? current : { ...current, [key]: height };
-    });
-  }, []);
-
   // What the frame drew before this script listened (it may load before the page hydrates).
   const pull = useCallback(() => {
-    const win = frameWindow(frame.current);
-    const drawnNow = win?.document.querySelector<HTMLElement>('[data-cp-root]')?.dataset;
-    if (win == null || drawnNow === undefined || drawnNow.cpHeight === undefined || drawnNow.cpView === undefined)
-      return;
-    if (!isCpView(drawnNow.cpView)) return;
-    record({
-      view: drawnNow.cpView,
-      form: drawnNow.cpForm === 'page' ? 'page' : 'window',
-      width: Number(drawnNow.cpWidth),
-      height: Number(drawnNow.cpHeight),
-      settling: true,
-    });
-  }, [record]);
+    const now = frameWindow(frame.current)?.document.querySelector<HTMLElement>('[data-cp-root]')?.dataset.cpView;
+    if (now !== undefined && isCpView(now)) setDrawn(now);
+  }, []);
 
   const theme = useCallback(() => {
     const doc = frameWindow(frame.current)?.document;
@@ -191,11 +135,11 @@ export function PanelTour() {
   useEffect(() => {
     const node = frame.current;
     if (!node) return;
-    const onSize = (event: Event): void => {
-      const detail = (event as CustomEvent<CpSize>).detail;
+    const onDrawn = (event: Event): void => {
+      const detail = (event as CustomEvent<string>).detail;
       // Before the next paint: a new page mounts unseen (its entrance starts at opacity 0), and the frame has its
-      // width and height by the time it shows.
-      if (detail !== null && typeof detail === 'object' && isCpView(detail.view)) flushSync(() => record(detail));
+      // width by the time it shows.
+      if (isCpView(detail)) flushSync(() => setDrawn(detail));
     };
     const onView = (event: Event): void => {
       const detail = (event as CustomEvent<string>).detail;
@@ -206,19 +150,19 @@ export function PanelTour() {
       theme();
       pull();
     };
-    node.addEventListener('cp-size', onSize);
+    node.addEventListener('cp-drawn', onDrawn);
     node.addEventListener('cp-view', onView);
     node.addEventListener('load', onLoad);
     if (frameWindow(node)) onLoad();
     const observer = new MutationObserver(theme);
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
     return () => {
-      node.removeEventListener('cp-size', onSize);
+      node.removeEventListener('cp-drawn', onDrawn);
       node.removeEventListener('cp-view', onView);
       node.removeEventListener('load', onLoad);
       observer.disconnect();
     };
-  }, [pull, record, theme]);
+  }, [pull, theme]);
 
   // A replace of the hash alone: the frame's document stays, and a switch adds no entry to the page's history.
   useEffect(() => {
@@ -243,13 +187,13 @@ export function PanelTour() {
           Skip the Control Panel window
         </a>
         <div ref={stage} className={styles.stage}>
-          <motion.div
+          <div
             className={`${figure.frame} ${styles.box}`}
             data-ready={ready ? '' : undefined}
             style={
               ready
-                ? { width: boxWidth, height: tall }
-                : ({ '--h': HEIGHT_GUESS.window[view], '--w': WINDOW_WIDTH } as CSSProperties)
+                ? { width: boxWidth, height: boxHeight }
+                : ({ '--h': WINDOW_HEIGHT, '--w': WINDOW_WIDTH } as CSSProperties)
             }
           >
             <iframe
@@ -260,7 +204,7 @@ export function PanelTour() {
               className={styles.frame}
               style={{ width, height, transform: `scale(${String(scale)})` }}
             />
-          </motion.div>
+          </div>
         </div>
         <figcaption id={CAPTION_ID} tabIndex={-1} className={figure.caption}>
           {at.caption}

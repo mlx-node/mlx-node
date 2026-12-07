@@ -1,0 +1,35 @@
+/* The permission modes' example: the three pictures share one cell, so the mode picker can cross-fade them. */
+.figure {
+  min-width: 0;
+  margin: 0;
+}
+
+.examples {
+  display: grid;
+  min-width: 0;
+}
+
+/* The look of the mock frames (MockFigure): a hairline drawn as a shadow, the resting shadow, the page background. */
+.example {
+  grid-area: 1 / 1;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: 10px;
+  background: var(--background);
+  box-shadow:
+    0 0 0 1px var(--shot-border),
+    var(--shadow-resting);
+}
+
+.example[hidden] {
+  display: none;
+}
+
+.caption {
+  margin-top: var(--space-3);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  text-align: center;
+  text-wrap: balance;
+}

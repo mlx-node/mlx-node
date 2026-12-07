@@ -8,6 +8,8 @@
 //    ", " in it: it gets data-wrap and one nobr span per argument, so a long call breaks only after a comma.
 // And one change to every heading: its `#` anchor leaves the tab order. The anchor is aria-hidden, so a keyboard stop
 // on it would be a stop with no name; every heading is reachable from the outline.
+// And inline code with the punctuation right after it goes in one <span class="code-glue">: the code is an inline
+// block (style.css), and a line could otherwise start with its comma.
 
 const MARKER = '<!-- caption:';
 const MARKER_END = '-->';
@@ -209,8 +211,32 @@ function cellLabels(html: string): string {
   }
 }
 
+const GLUED = ',.:;)!?';
+const CODE_CLOSE = '</code>';
+
+/** A code block ends in `</code></pre>`, so only inline code is followed by punctuation. */
+function glueCodePunctuation(html: string): string {
+  let out = '';
+  let from = 0;
+  while (true) {
+    const close = html.indexOf(CODE_CLOSE, from);
+    if (close < 0) return out + html.slice(from);
+    const after = close + CODE_CLOSE.length;
+    let end = after;
+    while (end < html.length && GLUED.includes(html[end])) end++;
+    const open = html.lastIndexOf('<code', close);
+    if (end === after || open < from || !opensTag(html, open, 'code')) {
+      out += html.slice(from, after);
+      from = after;
+      continue;
+    }
+    out += `${html.slice(from, open)}<span class="code-glue">${html.slice(open, end)}</span>`;
+    from = end;
+  }
+}
+
 export function applyDocTables(html: string, where: string): string {
-  return anchorsOutOfTabOrder(cellLabels(captionMarkers(html, where)));
+  return glueCodePunctuation(anchorsOutOfTabOrder(cellLabels(captionMarkers(html, where))));
 }
 
 /** The end of the JSON string literal that starts at `quote` (the index of its opening quote). */

@@ -1,6 +1,7 @@
 import { FaqSection } from '@/components/arc/blocks/faq-section/faq-section';
 import arc from '@/components/arc/blocks/faq-section/faq-section.module.css';
 import { faq, faqContact, faqTitle } from '@/data/faq';
+import { IslandIds } from '@/ui/IslandIds';
 import { ArrowRight, Plus } from 'lucide-react';
 
 import styles from './Faq.module.css';
@@ -15,7 +16,7 @@ import styles from './Faq.module.css';
  */
 export default function Faq() {
   return (
-    <>
+    <IslandIds name="faq">
       <div data-js-only="">
         <FaqSection
           variant="accordion"
@@ -57,6 +58,6 @@ export default function Faq() {
           </div>
         </section>
       </noscript>
-    </>
+    </IslandIds>
   );
 }

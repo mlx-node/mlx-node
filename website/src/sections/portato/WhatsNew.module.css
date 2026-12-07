@@ -1,0 +1,87 @@
+/* #more: the copy on tracks 1-5 and the tour on 6-12 from 960 px; stacked below, copy first. */
+.grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-12);
+}
+
+@media (min-width: 960px) {
+  .grid {
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    align-items: center;
+    column-gap: var(--space-8);
+  }
+
+  .copy {
+    grid-column: 1 / span 5;
+  }
+
+  .side {
+    grid-column: 6 / span 7;
+  }
+}
+
+.copy {
+  display: grid;
+  align-content: start;
+  gap: var(--space-4);
+}
+
+.more {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-base);
+}
+
+.side {
+  container: tour / inline-size;
+  min-width: 0;
+}
+
+/* The tour at the width the What's new window gives it (492 px), scaled to the column: up to 1.25 times on a wide
+   page, so its demos read at the column's size. Under 492 px it takes the column's width as it is. */
+.scale,
+.tour {
+  width: 100%;
+}
+
+@container tour (min-width: 492px) {
+  .scale,
+  .tour {
+    width: 492px;
+    margin-inline: auto;
+    zoom: min(1.25, tan(atan2(100cqw, 492px)));
+  }
+}
+
+/* The app's body rules (its page color, the full height) stop at the wrapper. */
+.scale :global(.portato),
+.tour :global(.portato) {
+  height: auto;
+  background: none;
+}
+
+.list {
+  display: grid;
+  gap: var(--space-4);
+  margin: var(--space-6) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.item {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.title {
+  color: var(--foreground);
+  font-size: var(--text-base);
+  font-weight: 500;
+  line-height: var(--leading-body);
+}
+
+.text {
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+}

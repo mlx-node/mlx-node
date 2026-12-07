@@ -3,6 +3,7 @@ import { ActionLink } from '@/components/arc/blocks/hero-section/hero-content';
 import { RELEASE } from '@/data/links';
 import { portatoBuilds, statusLabel, type SupportStatus } from '@/data/models';
 import { FactTable, type FactColumn } from '@/ui/FactTable';
+import { SectionHeader } from '@/ui/SectionHeader';
 
 import l from '../landing.module.css';
 import styles from './portato.module.css';
@@ -22,30 +23,26 @@ const badge = (status: SupportStatus) => (
 );
 
 /**
- * C'7. Every download link is the latest release page, never a file: file names carry a version (O14). The table names
- * the kind of file only.
+ * Every download link is the latest release page, never a file: file names carry a version (O14). The table names the
+ * kind of file only.
  */
 export default function Download() {
   return (
     <section id="download" className={l.section} aria-labelledby="download-title">
       <div className={l.inner}>
-        <header className={l.header}>
-          <div className={styles.downloadTitle}>
-            <img className={styles.icon} src="/portato-icon.png" width={64} height={64} alt="" decoding="async" />
-            <h2 id="download-title" className={l.heading}>
-              Download Portato
-            </h2>
-          </div>
-          <p className={l.lead}>
-            Builds are on GitHub Releases. The Mac build is the main one. The Windows and Linux builds are previews for
-            two NVIDIA machines. Pick the file for your system on the release page.
-          </p>
+        <SectionHeader
+          id="download-title"
+          title="Download Portato"
+          inline
+          mark={<img className={styles.icon} src="/portato-icon.png" width={64} height={64} alt="" decoding="async" />}
+          lead="Builds are on GitHub Releases. The Mac build is the main one. The Windows and Linux builds are previews for two NVIDIA machines. Pick the file for your system on the release page."
+        >
           <ActionLink
             className={styles.action}
             kind="primary"
             action={{ label: 'Open the latest release', href: RELEASE, external: true }}
           />
-        </header>
+        </SectionHeader>
         <div className={styles.block}>
           <FactTable
             caption="Portato builds"

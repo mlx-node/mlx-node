@@ -4,7 +4,7 @@ import { routeFor } from './data/routes';
 export function pageHead(path: string) {
   const route = routeFor(path);
   const url = `${__SITE_URL__}${path}`;
-  const shared = route.home ? route.title : `${route.title} · mlx-node`;
+  const shared = route.home ? route.title : `${route.title} · Portato`;
   return {
     title: route.title,
     ...(route.home ? { titleTemplate: '' } : {}),

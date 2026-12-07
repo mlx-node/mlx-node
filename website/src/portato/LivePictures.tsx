@@ -28,7 +28,7 @@ function openPath(list: Element): void {
 }
 
 /**
- * The picture island of / and /portato. It draws nothing itself: once the page is idle it draws the app's live
+ * The picture island of /. It draws nothing itself: once the page is idle it draws the app's live
  * `ImageTiles` (hover card, viewer, Copy) in each list where a mock drew static ones (image-tile.site.tsx), with the
  * props those were drawn with, and removes the static ones in the same frame. The other items of the list stay inert.
  * The bytes behind Copy are read on the first pointer or focus in the list.
@@ -36,33 +36,44 @@ function openPath(list: Element): void {
 export default function LivePictures() {
   useEffect(() => {
     const roots: Root[] = [];
-    for (const marker of document.querySelectorAll<HTMLTemplateElement>(`template[${TILES_ATTRIBUTE}]`)) {
-      const list = marker.parentElement;
-      // An earlier frame of a bento picture (Stage.tsx) shows only while its play runs: its tile stays a picture.
-      if (list === null || marker.closest('[data-frame]:not([data-frame="final"])') !== null) continue;
-      const props = JSON.parse(marker.getAttribute(TILES_ATTRIBUTE)!) as ImageTilesProps;
-      const drawn: Element[] = [];
-      for (let at = marker.nextElementSibling; drawn.length < props.images.length; at = at.nextElementSibling) {
-        if (at?.getAttribute('role') !== 'listitem')
-          throw new Error('portato: a tile marker is not followed by its tiles');
-        drawn.push(at);
-      }
-      openPath(list);
-      for (const item of list.children) if (item !== marker) item.setAttribute('inert', '');
-      list.setAttribute(LIVE_ATTRIBUTE, '');
-      const read = (): void => {
-        for (const image of props.images) sitePictures.read(image.bytes);
-      };
-      list.addEventListener('pointerover', read, { once: true });
-      list.addEventListener('focusin', read, { once: true });
-      const root = createRoot(document.createElement('div'));
-      flushSync(() => root.render(createPortal(<AppImageTiles {...props} />, list)));
-      for (const item of drawn) item.remove();
-      roots.push(root);
-    }
+    let gone = false;
+    // A microtask, still before the next paint: flushSync inside an effect does not flush.
+    queueMicrotask(() => {
+      if (!gone) roots.push(...drawLive());
+    });
     return () => {
+      gone = true;
       for (const root of roots) root.unmount();
     };
   }, []);
   return null;
+}
+
+function drawLive(): Root[] {
+  const roots: Root[] = [];
+  for (const marker of document.querySelectorAll<HTMLTemplateElement>(`template[${TILES_ATTRIBUTE}]`)) {
+    const list = marker.parentElement;
+    // An earlier frame of a bento picture (Stage.tsx) shows only while its play runs: its tile stays a picture.
+    if (list === null || marker.closest('[data-frame]:not([data-frame="final"])') !== null) continue;
+    const props = JSON.parse(marker.getAttribute(TILES_ATTRIBUTE)!) as ImageTilesProps;
+    const drawn: Element[] = [];
+    for (let at = marker.nextElementSibling; drawn.length < props.images.length; at = at.nextElementSibling) {
+      if (at?.getAttribute('role') !== 'listitem')
+        throw new Error('portato: a tile marker is not followed by its tiles');
+      drawn.push(at);
+    }
+    openPath(list);
+    for (const item of list.children) if (item !== marker) item.setAttribute('inert', '');
+    list.setAttribute(LIVE_ATTRIBUTE, '');
+    const read = (): void => {
+      for (const image of props.images) sitePictures.read(image.bytes);
+    };
+    list.addEventListener('pointerover', read, { once: true });
+    list.addEventListener('focusin', read, { once: true });
+    const root = createRoot(document.createElement('div'));
+    flushSync(() => root.render(createPortal(<AppImageTiles {...props} />, list)));
+    for (const item of drawn) item.remove();
+    roots.push(root);
+  }
+  return roots;
 }
