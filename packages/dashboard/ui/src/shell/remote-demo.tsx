@@ -252,8 +252,10 @@ export function RemotePair({ time }: { time: number }): ReactElement {
                 <Swap id="devices" className={styles.layer}>
                   <span className={styles.label}>{DEMO.pairedDevices}</span>
                   <span className={styles.device}>
-                    <Laptop size={12} strokeWidth={1.75} aria-hidden="true" />
-                    <span className={styles.deviceName}>{DEMO.clientName}</span>
+                    <span className={styles.deviceId}>
+                      <Laptop size={12} strokeWidth={1.75} aria-hidden="true" />
+                      <span className={styles.deviceName}>{DEMO.clientName}</span>
+                    </span>
                     <span className={styles.online}>
                       <LiveDot tone="success" size={6} label={DEMO.online} />
                       {DEMO.online}

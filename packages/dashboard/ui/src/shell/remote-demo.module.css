@@ -61,6 +61,30 @@
   flex-grow: 1.2;
 }
 
+/* The host's two states, "Sharing" in its head and "Online" on the device row, share the card's end
+   column through subgrid: their dots line up, and the wider word ends on the card's edge. A subgrid's
+   own column gap would move the column line, so each level keeps the card's gap. */
+.card[data-side='host'] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: auto 1fr;
+}
+
+.card[data-side='host'] > .cardHead,
+.card[data-side='host'] > .cell,
+.card[data-side='host'] .layer,
+.card[data-side='host'] .device {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-content: start;
+  column-gap: normal;
+}
+
+.card[data-side='host'] .layer > * {
+  grid-column: 1 / -1;
+}
+
 .cardHead {
   display: flex;
   min-width: 0;
@@ -82,7 +106,7 @@
   color: var(--text-secondary);
 }
 
-/* A state, as a dot and its word: each ends on the card's right edge, so the states of a card line up. */
+/* A state, as a dot and its word, at the end of its row. */
 .cardEnd,
 .online,
 .paired {
@@ -133,9 +157,15 @@
   display: flex;
   min-width: 0;
   align-items: center;
-  gap: var(--space-1-5);
   margin-top: var(--space-0-5);
   white-space: nowrap;
+}
+
+.deviceId {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-1-5);
 }
 
 .device > svg {
@@ -145,10 +175,6 @@
 
 .deviceName {
   font-weight: 500;
-}
-
-.online {
-  margin-left: auto;
 }
 
 .slots {
