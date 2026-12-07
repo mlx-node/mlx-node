@@ -37,12 +37,12 @@
 }
 
 /* Tiers. The block has one column, two from 560 px and six from 880 px. This bento has one column up to 900 px of
-   its own width and twelve from there: two groups, each a pane seven columns wide and two rows tall beside two cards
-   five columns wide, the second group mirrored. Two equal columns are never used: a regular picture would be drawn
+   its own width and twelve from there: two groups, each a pane seven columns wide and two rows tall with two cards
+   five columns wide on its right, so the cells of both groups share their edges. Two equal columns are never used: a regular picture would be drawn
    under 0.75 of its size (Memory's sheet is 388 px wide), and a row of two cards has no pane to take up the
    difference in their heights. The block names its own container `bento`. The selectors name the block's own grid
    (section > .inner > ul) so they never reach a list inside a picture; the cells are named by their place in FEATURES
-   (PortatoBento.tsx): chat, metrics, local, models, speculation, work. */
+   (PortatoBento.tsx): chat, metrics, local, work, models, speculation. */
 @container bento (min-width: 560px) {
   .bento > div > ul {
     grid-template-columns: minmax(0, 1fr);
@@ -76,13 +76,13 @@
     grid-area: 2 / 8 / 3 / 13;
   }
   .bento > div > ul > li:nth-child(4) {
-    grid-area: 3 / 1 / 4 / 6;
+    grid-area: 3 / 1 / 5 / 8;
   }
   .bento > div > ul > li:nth-child(5) {
-    grid-area: 4 / 1 / 5 / 6;
+    grid-area: 3 / 8 / 4 / 13;
   }
   .bento > div > ul > li:nth-child(6) {
-    grid-area: 3 / 6 / 5 / 13;
+    grid-area: 4 / 8 / 5 / 13;
   }
 }
 

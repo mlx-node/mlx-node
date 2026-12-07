@@ -30,6 +30,20 @@
   }
 }
 
+/* The edit example sits under the Work cell (JoinedCells, just above): its frame starts on the cells' hairline and
+   ends on their border. The cells have a 1 px border on each side and a 1 px gap, so the hairline starts at half the
+   width less 0.5 px and the example's column is half the width plus 0.5 px. The modes keep the space on their side. */
+@media (min-width: 960px) {
+  .modes {
+    grid-template-columns: minmax(0, 1fr) calc(50% + 0.5px);
+    column-gap: 0;
+  }
+
+  .modes > :first-child {
+    padding-inline-end: var(--space-8);
+  }
+}
+
 .list {
   display: grid;
   gap: var(--space-3);

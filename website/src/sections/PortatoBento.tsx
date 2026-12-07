@@ -46,6 +46,14 @@ const FEATURES: BentoFeature[] = [
     visual: 'flow',
   },
   {
+    id: 'work',
+    size: 'tall',
+    title: 'Let an agent work in a folder',
+    description: 'It reads, edits and runs commands in the folder you point it at. Each command shows its output.',
+    href: '/docs/portato#work',
+    visual: 'flow',
+  },
+  {
     id: 'models',
     size: 'regular',
     title: 'Install models from a catalog',
@@ -59,14 +67,6 @@ const FEATURES: BentoFeature[] = [
     title: 'Watch speculative decoding',
     description: 'See how many drafted tokens each step keeps.',
     href: '/docs/models#speculative-decoding',
-    visual: 'flow',
-  },
-  {
-    id: 'work',
-    size: 'tall',
-    title: 'Let an agent work in a folder',
-    description: 'It reads, edits and runs commands in the folder you point it at. Each command shows its output.',
-    href: '/docs/portato#work',
     visual: 'flow',
   },
 ];
