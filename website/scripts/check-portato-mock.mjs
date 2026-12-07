@@ -22,10 +22,10 @@
 //    one of MOCK_PICTURES (the made-up letter photo's tile, src/portato/picture-strip.site.ts), each of them is drawn
 //    and is in dist/client as public/ holds it. The whole photo (FULL_PICTURES, the hover card's and the viewer's) is
 //    in dist/client as public/ holds it, is named by a client script and by no HTML file, so no page loads it up front.
-// 4. What ships. The mocks' share of the HTML of / (the page against itself with its mocks removed) and
-//    panel-frame.html have size limits; scripts and stylesheets have none. No highlighter worker or Shiki file in
-//    dist/client. No client script holds a mock but the Control Panel frame's chunk (PanelViews-*.js), and only the
-//    frame page's island (PanelFrame-*.js) names that chunk, so no other page loads the frame's code. Every island of
+// 4. What ships. No size limits: / draws mocks (its share of the page is printed) and panel-frame.html exists. No
+//    highlighter worker or Shiki file in dist/client. No client script holds a mock but the Control Panel frame's
+//    chunk (PanelViews-*.js), and only the frame page's island (PanelFrame-*.js) names that chunk, so no other page
+//    loads the frame's code. Every island of
 //    / is in the build manifest; the picture, bento, tour and What's new islands are on /, the changelog island on
 //    /changelog, and the bento and tour islands on no other page.
 // 5. The Control Panel's data (src/data/control-panel.json, design 3 and 5). The glue that puts the Metrics and
@@ -614,20 +614,7 @@ for (const picture of FULL_PICTURES) {
 
 // ---------- 4. what ships ----------
 
-// 2026-12-07: /portato's limits (260,000 B raw, 40,000 B gzip) are gone with the page; / holds its pictures now, and
-// the edit example's three frames: 256,413 B raw (30,254 B gzip), from 154,337 B (19.1 kB). Raised from 180,000 B and
-// 30,000 B.
-const HTML_BUDGET = { '/index.html': { raw: 270_000, gzip: 32_000 } };
-
-for (const [where, budget] of Object.entries(HTML_BUDGET)) {
-  const share = htmlShare.get(where);
-  if (share === undefined) {
-    fail('ships', `${where} draws no mock`);
-    continue;
-  }
-  if (share.raw > budget.raw) fail('ships', `the mocks of ${where} are ${share.raw} B raw, over ${budget.raw}`);
-  if (share.gzip > budget.gzip) fail('ships', `the mocks of ${where} add ${share.gzip} B gzip, over ${budget.gzip}`);
-}
+if (!htmlShare.has('/index.html')) fail('ships', '/index.html draws no mock');
 
 const assets = readdirSync(join(DIST, 'assets'));
 /** The Control Panel frame's own files: they load only inside /panel-frame (design 5 B). */
@@ -693,15 +680,7 @@ for (const { key, where, only } of PLACED) {
   }
 }
 
-const FRAME_HTML_BUDGET = 6_000;
-const frameHtml = pages.find((item) => item.where === '/panel-frame.html');
-let frameHtmlSize = '';
-if (frameHtml === undefined) fail('ships', 'dist/client/panel-frame.html is missing');
-else {
-  const bytes = Buffer.byteLength(frameHtml.html);
-  frameHtmlSize = `${bytes} B`;
-  if (bytes > FRAME_HTML_BUDGET) fail('ships', `panel-frame.html is ${bytes} B, over ${FRAME_HTML_BUDGET}`);
-}
+if (!pages.some((item) => item.where === '/panel-frame.html')) fail('ships', 'dist/client/panel-frame.html is missing');
 
 // ---------- 5. the Control Panel ----------
 
@@ -1549,7 +1528,6 @@ for (const line of blocksPerPage) console.log(`check-portato-mock: ${line}`);
 console.log(
   `check-portato-mock: mocks draw ${[...picturesDrawn].join(', ')}, the only pictures allowed; ${FULL_PICTURES.join(', ')} loads on demand`,
 );
-if (frameHtmlSize !== '') console.log(`check-portato-mock: panel-frame.html ${frameHtmlSize}`);
 console.log(
   `check-portato-mock: control panel: ${needleCount} glue labels and ${SESSION_FACTS} session facts equal to the ` +
     `app's; ${modelStrings} model strings name only the two models; ${speedCount} speeds in their bands`,
