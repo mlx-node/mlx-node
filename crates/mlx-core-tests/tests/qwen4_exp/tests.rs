@@ -9460,17 +9460,27 @@ fn real_model_group_matches_window_at_a_time_during_direct_fill() {
         let elapsed = started.elapsed();
         let (windows, tail) = decoder.group_windows(&prompt);
         let commits = decoder.tentative_commits.clone();
+        let tail_commit = usize::from(
+            tail.len() >= 2
+                && decoder
+                    .weights
+                    .direct_identity_ready(config.num_hidden_layers)
+                && !decoder.weights.direct_fill_pending(),
+        );
         if group {
+            let mut expected = vec![windows.len()];
+            if tail_commit > 0 {
+                expected.push(1);
+            }
             assert_eq!(
-                commits,
-                vec![windows.len()],
-                "{run}: one tentative commit over every window"
+                commits, expected,
+                "{run}: one tentative commit over every window (+ DirectIdentity tail)"
             );
         } else {
             assert_eq!(
                 commits,
-                vec![1; windows.len()],
-                "{run}: one tentative commit per full window"
+                vec![1; windows.len() + tail_commit],
+                "{run}: one commit per full window (+ DirectIdentity tail)"
             );
         }
         eprintln!(

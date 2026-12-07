@@ -28,7 +28,7 @@ struct PagedIndexerParams {
   uint32_t num_pages;            // plane.shape(0) bounds guard
   uint32_t tg_threads;           // dynamic tg_threads for radix11 select (power of 2 <= 1024)
   uint32_t num_inline_tiles;     // >0: tile_spans[group.y] encodes (r_local0 | (n_rows << 16))
-  uint32_t _pad0;
+  uint32_t emit_scores;          // >0: score dense rows too & write out_scores [all_rows, topk]
   uint32_t _pad1;
   uint32_t _pad2;
   uint32_t tile_spans[16];
@@ -126,11 +126,12 @@ inline bool load_paged_index_key_ptr(
     }
     const int nb_i = nb_per_row[row0 + r];
     if (nb_i > 0) {
-      max_nb = max(max_nb, uint(nb_i));
+      max_nb = max(max_nb, min(uint(nb_i), p.max_blocks));
     }
   }
-  // If every row in this tile is dense (nb <= topk) or past its blocks, skip.
-  if (max_nb <= p.topk || block0 >= max_nb) {
+  // If every row in this tile is dense (nb <= topk, unless emit_scores is set)
+  // or past its blocks, skip.
+  if ((p.emit_scores == 0u && max_nb <= p.topk) || max_nb == 0u || block0 >= max_nb) {
     return;
   }
 
@@ -188,7 +189,9 @@ inline bool load_paged_index_key_ptr(
       if (r >= n_rows) continue;
       const uint blk = block0 + b;
       const int nb_r = nb_per_row[row0 + r];
-      if (nb_r <= int(p.topk) || blk >= uint(nb_r)) continue;
+      if ((p.emit_scores == 0u && nb_r <= int(p.topk)) || nb_r <= 0) continue;
+      const uint nb_u = min(uint(nb_r), p.max_blocks);
+      if (blk >= nb_u) continue;
       float s = 0.0f;
 #pragma unroll
       for (uint h = 0u; h < kIdxHeads; ++h) {
@@ -203,10 +206,13 @@ inline bool load_paged_index_key_ptr(
   for (uint r = 0u; r < n_rows; ++r) {
     const uint row = row0 + r;
     const int nb_i = nb_per_row[row];
-    if (nb_i <= int(p.topk) || block0 >= uint(nb_i)) {
+    if ((p.emit_scores == 0u && nb_i <= int(p.topk)) || nb_i <= 0) {
       continue;
     }
-    const uint nb = uint(nb_i);
+    const uint nb = min(uint(nb_i), p.max_blocks);
+    if (block0 >= nb) {
+      continue;
+    }
     const int row_lane = row_to_lane[row];
     const device bfloat* qbase = iq_rot + ulong(row) * ulong(kIdxHeads * kIdxDim);
     const float4 q0 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 0u * kIdxDim + lane * 4u));
@@ -257,10 +263,13 @@ inline bool load_paged_index_key_ptr(
   }
   const uint row = p.row_offset + r_local;
   const int nb_i = nb_per_row[row];
-  if (nb_i <= int(p.topk) || block0 >= uint(nb_i)) {
+  if ((p.emit_scores == 0u && nb_i <= int(p.topk)) || nb_i <= 0) {
     return;
   }
-  const uint nb = uint(nb_i);
+  const uint nb = min(uint(nb_i), p.max_blocks);
+  if (block0 >= nb) {
+    return;
+  }
   const int row_lane = row_to_lane[row];
 
   const device bfloat* qbase = iq_rot + ulong(row) * ulong(kIdxHeads * kIdxDim);
@@ -329,7 +338,8 @@ inline bool load_paged_index_key_ptr(
 }
 
 // ============================================================================
-// 3. 3-Pass 11-Bit Radix Top-K Select (`qwen4_paged_indexer_select_radix11`)
+// 3. 3-Pass 11-Bit Radix Top-K Select (`qwen4_paged_indexer_select_radix11`
+//    and versioned score-emitting `qwen4_paged_indexer_select_radix11_scores`)
 //    Grid: (tile_rows, 1, 1), TG: (tg_threads, 1, 1) (power of 2 <= 1024)
 //    Produces inherently ascending-sorted `int32[total_rows, topk]` output
 //    with earliest-ID tie-breaking and `-1` padding when `nb < topk`.
@@ -338,7 +348,10 @@ inline bool load_paged_index_key_ptr(
 constant constexpr uint kRadixBits = 11u;
 constant constexpr uint kRadixBins = 1u << kRadixBits; // 2048
 constant constexpr uint kRadixCandidates = 4096u;
-constant constexpr uint kPass1CacheElems = 4u;
+// 16 elements/thread * 1024 threads = 16,384 blocks (65,536 tokens = 64K ctx)
+// kept resident in Pass 1 without re-reading scores during compaction/passes 2-3.
+// Scoped disjointly from `gt_masks`/`eq_masks` (24 uints) so peak footprint is unchanged.
+constant constexpr uint kPass1CacheElems = 16u;
 constant constexpr uint kScatterCacheWords = 12u;
 
 inline uint indexer_score_key(float v) {
@@ -383,6 +396,305 @@ inline void radix11_hist_add_simd(
   }
 }
 
+struct Radix11SelectShared {
+  atomic_uint hist[kRadixBins];       // 8 KB
+  uint candidates[kRadixCandidates];  // 16 KB
+  atomic_uint cand_count;
+  uint sg_counts_a[32];
+  uint sg_counts_b[32];
+  uint thresh_meta[3];                // [bin, rem_wanted, all_flag]
+};
+
+template <bool EmitScores>
+__attribute__((always_inline)) inline void qwen4_paged_indexer_select_radix11_impl(
+    const device float* scores,
+    const device int* nb_per_row,
+    device int* out_selected,
+    device float* out_scores,
+    constant PagedIndexerParams& p,
+    threadgroup Radix11SelectShared& sh,
+    uint r_local,
+    uint tid,
+    uint lane,
+    uint sg) {
+  if (r_local >= p.total_rows) {
+    return;
+  }
+  const uint row = p.row_offset + r_local;
+  const uint topk = p.topk;
+  const uint tg_threads = p.tg_threads;
+  const uint num_sgs = tg_threads >> 5u;
+  const int nb_i = nb_per_row[row];
+  const uint nb_raw = (nb_i > 0) ? uint(nb_i) : 0u;
+  device int* out_row = out_selected + ulong(row) * ulong(topk);
+  const device float* s = scores + ulong(r_local) * ulong(p.score_stride);
+
+  // Fast path: dense row (nb <= topk) -> emit [0..nb-1, -1..-1] directly
+  // (plus exact per-slot scores and -1.0f padding when EmitScores is true).
+  if (nb_raw <= topk) {
+    for (uint i = tid; i < topk; i += tg_threads) {
+      out_row[i] = (i < nb_raw) ? int(i) : -1;
+      if constexpr (EmitScores) {
+        out_scores[ulong(row) * ulong(topk) + ulong(i)] =
+            (i < nb_raw && i < p.max_blocks) ? s[i] : -1.0f;
+      }
+    }
+    return;
+  }
+  const uint nb = min(nb_raw, p.max_blocks);
+  if (nb <= topk) {
+    for (uint i = tid; i < topk; i += tg_threads) {
+      out_row[i] = (i < nb) ? int(i) : -1;
+      if constexpr (EmitScores) {
+        out_scores[ulong(row) * ulong(topk) + ulong(i)] =
+            (i < nb) ? s[i] : -1.0f;
+      }
+    }
+    return;
+  }
+
+  threadgroup atomic_uint* hist = sh.hist;
+  threadgroup uint* candidates = sh.candidates;
+  threadgroup atomic_uint& cand_count = sh.cand_count;
+  threadgroup uint* sg_counts_a = sh.sg_counts_a;
+  threadgroup uint* sg_counts_b = sh.sg_counts_b;
+  threadgroup uint* thresh_meta = sh.thresh_meta;
+
+  uint prefix = 0u;
+  uint prefix_mask = 0u;
+  uint wanted = topk;
+  bool all = false;
+
+  // Scope `pass1_keys` strictly to the radix passes so its lifetime ends
+  // before `gt_masks`/`eq_masks` (24 uints) begin in the scatter phase.
+  {
+    uint pass1_keys[kPass1CacheElems];
+    const bool cache_pass1 = nb <= (kPass1CacheElems * tg_threads);
+    bool gathered = false;
+
+    for (int high = 30; high >= 0 && !all; high -= int(kRadixBits)) {
+      const uint width = min(kRadixBits, uint(high) + 1u);
+      const uint shift = uint(high) + 1u - width;
+      const uint bins = 1u << width;
+      const uint bin_mask = bins - 1u;
+
+      for (uint i = tid; i < bins; i += tg_threads) {
+        atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      if (gathered) {
+        const uint count = atomic_load_explicit(&cand_count, memory_order_relaxed);
+        for (uint base = 0u; base < count; base += tg_threads) {
+          const uint idx = base + tid;
+          const bool in_range = idx < count;
+          const uint v = in_range ? candidates[idx] : 0u;
+          const bool active = in_range && ((v & prefix_mask) == prefix);
+          radix11_hist_add_simd(hist, active, (v >> shift) & bin_mask, lane);
+        }
+      } else if (high == 30 && cache_pass1) {
+        uint slot = 0u;
+        for (uint base = 0u; base < nb; base += tg_threads, ++slot) {
+          const uint b = base + tid;
+          const bool in_range = b < nb;
+          const uint v = in_range ? indexer_score_key(s[b]) : 0u;
+          pass1_keys[slot] = v;
+          radix11_hist_add_simd(hist, in_range, (v >> shift) & bin_mask, lane);
+        }
+      } else if (cache_pass1) {
+        uint slot = 0u;
+        for (uint base = 0u; base < nb; base += tg_threads, ++slot) {
+          const uint b = base + tid;
+          const bool in_range = b < nb;
+          const uint v = in_range ? pass1_keys[slot] : 0u;
+          const bool active = in_range && ((v & prefix_mask) == prefix);
+          radix11_hist_add_simd(hist, active, (v >> shift) & bin_mask, lane);
+        }
+      } else {
+        for (uint base = 0u; base < nb; base += tg_threads) {
+          const uint b = base + tid;
+          const bool in_range = b < nb;
+          const uint v = in_range ? indexer_score_key(s[b]) : 0u;
+          const bool active = in_range && ((v & prefix_mask) == prefix);
+          radix11_hist_add_simd(hist, active, (v >> shift) & bin_mask, lane);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      // Descending prefix sum over `bins` (works for any power-of-2 tg_threads <= 1024).
+      const uint run_len = (bins + tg_threads - 1u) / tg_threads;
+      uint local = 0u;
+      for (uint j = 0u; j < run_len; ++j) {
+        const uint below = tid * run_len + j;
+        if (below < bins) {
+          local += atomic_load_explicit(&hist[bins - 1u - below], memory_order_relaxed);
+        }
+      }
+      const uint inclusive = simd_prefix_inclusive_sum(local);
+      if (lane == 31u) {
+        sg_counts_a[sg] = inclusive;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sg == 0u) {
+        const uint c = (lane < num_sgs) ? sg_counts_a[lane] : 0u;
+        const uint exc = simd_prefix_exclusive_sum(c);
+        if (lane < num_sgs) {
+          sg_counts_a[lane] = exc;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      uint above = (inclusive - local) + sg_counts_a[sg];
+      if (above < wanted && above + local >= wanted) {
+        for (uint j = 0u; j < run_len; ++j) {
+          const uint below = tid * run_len + j;
+          if (below < bins) {
+            const uint c = atomic_load_explicit(&hist[bins - 1u - below], memory_order_relaxed);
+            if (above + c >= wanted) {
+              thresh_meta[0] = bins - 1u - below;
+              thresh_meta[1] = wanted - above;
+              thresh_meta[2] = (c == wanted - above) ? 1u : 0u;
+              break;
+            }
+            above += c;
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      const uint t_bin = thresh_meta[0];
+      prefix |= t_bin << shift;
+      prefix_mask |= bin_mask << shift;
+      wanted = thresh_meta[1];
+      all = thresh_meta[2] != 0u;
+
+      // After Pass 1, compact matching threshold-bin keys into TG SRAM if <= 4096
+      // using SIMD-aggregated `cand_count` atomics (32x less atomic contention).
+      if (high == 30 && !all &&
+          atomic_load_explicit(&hist[t_bin], memory_order_relaxed) <= kRadixCandidates) {
+        if (tid == 0u) {
+          atomic_store_explicit(&cand_count, 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint slot = 0u;
+        for (uint base = 0u; base < nb; base += tg_threads, ++slot) {
+          const uint b = base + tid;
+          const bool in_range = b < nb;
+          const uint v = in_range
+              ? (cache_pass1 ? pass1_keys[slot] : indexer_score_key(s[b]))
+              : 0u;
+          const bool match = in_range && ((v & prefix_mask) == prefix);
+          const uint m_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(match)));
+          if (m_mask != 0u) {
+            const uint leader = ctz(m_mask);
+            uint sg_pos = 0u;
+            if (lane == leader) {
+              sg_pos = atomic_fetch_add_explicit(
+                  &cand_count, popcount(m_mask), memory_order_relaxed);
+            }
+            sg_pos = simd_shuffle(sg_pos, ushort(leader));
+            if (match) {
+              const uint pos = sg_pos + popcount(m_mask & ((1u << lane) - 1u));
+              if (pos < kRadixCandidates) {
+                candidates[pos] = v;
+              }
+            }
+          }
+        }
+        gathered = true;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  // Final ascending scatter: each SG owns a contiguous ascending range of
+  // 32-block words -> strictly ascending `out_row[0..topk]` with earliest-ID
+  // tie-breaking and ZERO sort kernel! Caches gt/eq ballots in registers when
+  // `w1 - w0 <= 12` (covers up to 196K ctx at 1024 threads with 0 re-reads!).
+  {
+    const uint num_words = (nb + 31u) >> 5u;
+    const uint per = (num_words + num_sgs - 1u) / num_sgs;
+    const uint w0 = min(sg * per, num_words);
+    const uint w1 = min(w0 + per, num_words);
+    const uint n_words = w1 - w0;
+    const bool cache_scatter = n_words <= kScatterCacheWords;
+
+    uint gt_masks[kScatterCacheWords];
+    uint eq_masks[kScatterCacheWords];
+    uint sg_gt = 0u;
+    uint sg_eq = 0u;
+    for (uint wi = 0u; wi < n_words; ++wi) {
+      const uint b = ((w0 + wi) << 5u) + lane;
+      const bool valid = b < nb;
+      const uint v = valid ? (indexer_score_key(s[b]) & prefix_mask) : 0u;
+      const bool is_gt = valid && (v > prefix);
+      const bool is_eq = valid && (v == prefix);
+      const uint g_m = uint(static_cast<simd_vote::vote_t>(simd_ballot(is_gt)));
+      const uint e_m = uint(static_cast<simd_vote::vote_t>(simd_ballot(is_eq)));
+      sg_gt += popcount(g_m);
+      sg_eq += popcount(e_m);
+      if (cache_scatter) {
+        gt_masks[wi] = g_m;
+        eq_masks[wi] = e_m;
+      }
+    }
+    if (lane == 0u) {
+      sg_counts_a[sg] = sg_gt;
+      sg_counts_b[sg] = sg_eq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      const uint ca = (lane < num_sgs) ? sg_counts_a[lane] : 0u;
+      const uint cb = (lane < num_sgs) ? sg_counts_b[lane] : 0u;
+      const uint exc_a = simd_prefix_exclusive_sum(ca);
+      const uint exc_b = simd_prefix_exclusive_sum(cb);
+      if (lane < num_sgs) {
+        sg_counts_a[lane] = exc_a;
+        sg_counts_b[lane] = exc_b;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint gt_before = sg_counts_a[sg];
+    const uint eq_before = sg_counts_b[sg];
+    const uint eq_taken_before = all ? eq_before : min(eq_before, wanted);
+    uint out_pos = gt_before + eq_taken_before;
+    uint eq_seen = eq_before;
+
+    for (uint wi = 0u; wi < n_words; ++wi) {
+      const uint b = ((w0 + wi) << 5u) + lane;
+      bool is_gt;
+      bool is_eq;
+      uint eq_mask;
+      if (cache_scatter) {
+        const uint g_m = gt_masks[wi];
+        eq_mask = eq_masks[wi];
+        is_gt = ((g_m >> lane) & 1u) != 0u;
+        is_eq = ((eq_mask >> lane) & 1u) != 0u;
+      } else {
+        const bool valid = b < nb;
+        const uint v = valid ? (indexer_score_key(s[b]) & prefix_mask) : 0u;
+        is_gt = valid && (v > prefix);
+        is_eq = valid && (v == prefix);
+        eq_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(is_eq)));
+      }
+      const uint eq_rank = popcount(eq_mask & ((1u << lane) - 1u));
+      const bool take = is_gt || (is_eq && (all || (eq_seen + eq_rank < wanted)));
+      const uint take_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(take)));
+      if (take) {
+        const uint dst_idx = out_pos + popcount(take_mask & ((1u << lane) - 1u));
+        if (dst_idx < topk) {
+          out_row[dst_idx] = int(b);
+          if constexpr (EmitScores) {
+            out_scores[ulong(row) * ulong(topk) + ulong(dst_idx)] = s[b];
+          }
+        }
+      }
+      out_pos += popcount(take_mask);
+      eq_seen += popcount(eq_mask);
+    }
+  }
+}
+
 [[kernel]] void qwen4_paged_indexer_select_radix11(
     const device float* scores [[buffer(0)]],        // [tile_rows, score_stride]
     const device int* nb_per_row [[buffer(1)]],      // [all_rows]
@@ -392,246 +704,292 @@ inline void radix11_hist_add_simd(
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-  if (r_local >= p.total_rows) {
+  threadgroup Radix11SelectShared sh;
+  qwen4_paged_indexer_select_radix11_impl<false>(
+      scores, nb_per_row, out_selected, nullptr, p, sh, r_local, tid, lane, sg);
+}
+
+[[kernel]] void qwen4_paged_indexer_select_radix11_scores(
+    const device float* scores [[buffer(0)]],        // [tile_rows, score_stride]
+    const device int* nb_per_row [[buffer(1)]],      // [all_rows]
+    device int* out_selected [[buffer(2)]],          // [all_rows, topk]
+    constant PagedIndexerParams& p [[buffer(3)]],
+    device float* out_scores [[buffer(4)]],          // [all_rows, topk]
+    uint r_local [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup Radix11SelectShared sh;
+  qwen4_paged_indexer_select_radix11_impl<true>(
+      scores, nb_per_row, out_selected, out_scores, p, sh, r_local, tid, lane, sg);
+}
+
+// ============================================================================
+// 4. Fused 1-TG Sparse Tree Top-K Merge (`qwen4_merge_sparse_tree_topk`)
+//    Grid: (total_rows, 1, 1), TG: (256, 1, 1)
+//    Dynamic TG memory `[[threadgroup(0)]]`: 2 * topk uint32s (tg_scores, tg_meta)
+//    Replaces Regime 3's 25-80 MLX merge ops (and optional new-block BF16 scoring)
+//    with a single Metal dispatch while matching `merge_sparse_tree_topk` bit-for-bit
+//    (earliest/latest tie-breaking, NaN propagation, +/-INF, ancestor bitmasks).
+// ============================================================================
+struct MergeSparseTreeTopkParams {
+  uint32_t total_rows;           // T
+  uint32_t topk;                 // K (1..=3840)
+  uint32_t max_extra;            // E (1..=32)
+  uint32_t prefer_latest_on_tie; // 0 = earliest wins (radix11), 1 = latest wins (argpartition)
+  uint32_t score_from_qk;        // 0 = read scores_new, 1 = score iq_rot x new_block_keys
+  uint32_t k_new;                // K_new (only used when score_from_qk != 0)
+  float    idx_scale;            // 1.0f / sqrt(128.0f) (only used when score_from_qk != 0)
+  uint32_t valid_is_u8;          // 0 = int32 row_new_valid, 1 = bool/uint8 row_new_valid
+};
+static_assert(sizeof(MergeSparseTreeTopkParams) == 32, "MergeSparseTreeTopkParams ABI");
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_merge_sparse_tree_topk(
+    const device int* sel_old [[buffer(0)]],             // [T, topk]
+    const device float* scores_old [[buffer(1)]],        // [T, topk]
+    const device float* scores_new [[buffer(2)]],        // [T, max_extra] (score_from_qk == 0)
+    const device uchar* row_new_valid [[buffer(3)]],     // [T, max_extra] (int32 or bool/u8)
+    const device uint* init_ancestors [[buffer(4)]],     // [T]
+    const device uint* bmasks_new [[buffer(5)]],         // [T, max_extra]
+    const device bfloat* iq_rot [[buffer(6)]],           // [T, 4, 128] (score_from_qk != 0)
+    const device bfloat* new_block_keys [[buffer(7)]],   // [K_new, 128] (score_from_qk != 0)
+    const device int* row_new_uid [[buffer(8)]],         // [T, max_extra] (score_from_qk != 0)
+    device int* out_selected [[buffer(9)]],              // [T, topk]
+    device uint* out_ancestors [[buffer(10)]],           // [T]
+    constant MergeSparseTreeTopkParams& p [[buffer(11)]],
+    threadgroup uint* tg_buf [[threadgroup(0)]],         // [2 * topk]: scores_f32 + meta_u32
+    uint r [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  if (r >= p.total_rows) {
     return;
   }
-  const uint row = p.row_offset + r_local;
   const uint topk = p.topk;
-  const uint tg_threads = p.tg_threads;
-  const uint num_sgs = tg_threads >> 5u;
-  const int nb_i = nb_per_row[row];
-  const uint nb = (nb_i > 0) ? uint(nb_i) : 0u;
-  device int* out_row = out_selected + ulong(row) * ulong(topk);
+  const uint max_extra = p.max_extra;
+  const bool prefer_latest = (p.prefer_latest_on_tie != 0u);
 
-  // Fast path: dense row (nb <= topk) -> emit [0..nb-1, -1..-1] directly.
-  if (nb <= topk) {
-    for (uint i = tid; i < topk; i += tg_threads) {
-      out_row[i] = (i < nb) ? int(i) : -1;
+  threadgroup float tg_cand_scores[32];
+  threadgroup uint tg_cand_bmasks[32];
+  threadgroup uchar tg_cand_valid[32];
+  threadgroup uint tg_any_work[1];
+  threadgroup float tg_sg_min[8];
+  threadgroup uint tg_sg_rank[8];
+  threadgroup uint tg_sg_idx[8];
+  threadgroup atomic_uint tg_survived_mask;
+
+  if (sg == 0u) {
+    bool e_active = false;
+    if (lane < max_extra) {
+      const uint c_off = r * max_extra + lane;
+      const bool valid = (p.valid_is_u8 != 0u)
+          ? (row_new_valid[c_off] != 0u)
+          : (reinterpret_cast<const device int*>(row_new_valid)[c_off] != 0);
+      const uint bmask = bmasks_new[c_off];
+      tg_cand_valid[lane] = valid ? 1u : 0u;
+      tg_cand_bmasks[lane] = bmask;
+      if (p.score_from_qk == 0u) {
+        tg_cand_scores[lane] = scores_new[c_off];
+      }
+      e_active = valid || (bmask != 0u);
+    }
+    const bool any_work = simd_any(e_active);
+    if (lane == 0u) {
+      tg_any_work[0] = any_work ? 1u : 0u;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const device int* sel_row = sel_old + ulong(r) * ulong(topk);
+  device int* out_row = out_selected + ulong(r) * ulong(topk);
+
+  // Fast path: dense row or sparse row with zero new blocks & zero clear masks.
+  if (tg_any_work[0] == 0u) {
+    for (uint k = tid; k < topk; k += 256u) {
+      out_row[k] = sel_row[k];
+    }
+    if (tid == 0u) {
+      out_ancestors[r] = init_ancestors[r];
     }
     return;
   }
 
-  threadgroup atomic_uint hist[kRadixBins];       // 8 KB
-  threadgroup uint candidates[kRadixCandidates];  // 16 KB
-  threadgroup atomic_uint cand_count;
-  threadgroup uint sg_counts_a[32];
-  threadgroup uint sg_counts_b[32];
-  threadgroup uint thresh_meta[3];                // [bin, rem_wanted, all_flag]
-
-  const device float* s = scores + ulong(r_local) * ulong(p.score_stride);
-  uint pass1_keys[kPass1CacheElems];
-  const bool cache_pass1 = nb <= (kPass1CacheElems * tg_threads);
-
-  uint prefix = 0u;
-  uint prefix_mask = 0u;
-  uint wanted = topk;
-  bool gathered = false;
-  bool all = false;
-
-  for (int high = 30; high >= 0 && !all; high -= int(kRadixBits)) {
-    const uint width = min(kRadixBits, uint(high) + 1u);
-    const uint shift = uint(high) + 1u - width;
-    const uint bins = 1u << width;
-    const uint bin_mask = bins - 1u;
-
-    for (uint i = tid; i < bins; i += tg_threads) {
-      atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (gathered) {
-      const uint count = atomic_load_explicit(&cand_count, memory_order_relaxed);
-      for (uint base = 0u; base < count; base += tg_threads) {
-        const uint idx = base + tid;
-        const bool in_range = idx < count;
-        const uint v = in_range ? candidates[idx] : 0u;
-        const bool active = in_range && ((v & prefix_mask) == prefix);
-        radix11_hist_add_simd(hist, active, (v >> shift) & bin_mask, lane);
-      }
-    } else if (high == 30 && cache_pass1) {
-      uint slot = 0u;
-      for (uint base = 0u; base < nb; base += tg_threads, ++slot) {
-        const uint b = base + tid;
-        const bool in_range = b < nb;
-        const uint v = in_range ? indexer_score_key(s[b]) : 0u;
-        pass1_keys[slot] = v;
-        radix11_hist_add_simd(hist, in_range, (v >> shift) & bin_mask, lane);
-      }
-    } else {
-      for (uint base = 0u; base < nb; base += tg_threads) {
-        const uint b = base + tid;
-        const bool in_range = b < nb;
-        const uint v = in_range ? indexer_score_key(s[b]) : 0u;
-        const bool active = in_range && ((v & prefix_mask) == prefix);
-        radix11_hist_add_simd(hist, active, (v >> shift) & bin_mask, lane);
+  // Optional fused BF16 dot-product + ReLU + scale for newly completed blocks.
+  if (p.score_from_qk != 0u) {
+    const device bfloat* qbase = iq_rot + ulong(r) * ulong(kIdxHeads * kIdxDim);
+    const float4 q0 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 0u * kIdxDim + lane * 4u));
+    const float4 q1 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 1u * kIdxDim + lane * 4u));
+    const float4 q2 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 2u * kIdxDim + lane * 4u));
+    const float4 q3 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 3u * kIdxDim + lane * 4u));
+    for (uint e = sg; e < max_extra; e += 8u) {
+      if (tg_cand_valid[e] != 0u) {
+        const int uid = row_new_uid[r * max_extra + e];
+        float score = 0.0f;
+        if (uid >= 0 && uint(uid) < p.k_new) {
+          const device bfloat* kptr = new_block_keys + ulong(uid) * ulong(kIdxDim);
+          const float4 kf = float4(*reinterpret_cast<const device bfloat4*>(kptr + lane * 4u));
+          const float d0 = simd_sum(dot(q0, kf));
+          const float d1 = simd_sum(dot(q1, kf));
+          const float d2 = simd_sum(dot(q2, kf));
+          const float d3 = simd_sum(dot(q3, kf));
+          score = (max(d0, 0.0f) + max(d1, 0.0f) + max(d2, 0.0f) + max(d3, 0.0f)) * p.idx_scale;
+        }
+        if (lane == 0u) {
+          tg_cand_scores[e] = score;
+        }
+      } else if (lane == 0u) {
+        tg_cand_scores[e] = -1.0f;
       }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
 
-    // Descending prefix sum over `bins` (works for any power-of-2 tg_threads <= 1024).
-    const uint run_len = (bins + tg_threads - 1u) / tg_threads;
-    uint local = 0u;
-    for (uint j = 0u; j < run_len; ++j) {
-      const uint below = tid * run_len + j;
-      if (below < bins) {
-        local += atomic_load_explicit(&hist[bins - 1u - below], memory_order_relaxed);
-      }
+  // Load old scores into dynamic TG buffer and initialize meta = (rank << 8) | (origin + 1).
+  threadgroup float* tg_scores = reinterpret_cast<threadgroup float*>(tg_buf);
+  threadgroup uint* tg_meta = tg_buf + topk;
+  const device float* scores_row = scores_old + ulong(r) * ulong(topk);
+  for (uint k = tid; k < topk; k += 256u) {
+    tg_scores[k] = scores_row[k];
+    tg_meta[k] = (k << 8u);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Exact sequential replacement over e = 0..max_extra-1.
+  for (uint e = 0u; e < max_extra; ++e) {
+    if (tg_cand_valid[e] == 0u) {
+      continue;
     }
-    const uint inclusive = simd_prefix_inclusive_sum(local);
-    if (lane == 31u) {
-      sg_counts_a[sg] = inclusive;
+    const float cand_s = tg_cand_scores[e];
+    if (isnan(cand_s)) {
+      continue;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-      const uint c = (lane < num_sgs) ? sg_counts_a[lane] : 0u;
-      const uint exc = simd_prefix_exclusive_sum(c);
-      if (lane < num_sgs) {
-        sg_counts_a[lane] = exc;
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint above = (inclusive - local) + sg_counts_a[sg];
-    if (above < wanted && above + local >= wanted) {
-      for (uint j = 0u; j < run_len; ++j) {
-        const uint below = tid * run_len + j;
-        if (below < bins) {
-          const uint c = atomic_load_explicit(&hist[bins - 1u - below], memory_order_relaxed);
-          if (above + c >= wanted) {
-            thresh_meta[0] = bins - 1u - below;
-            thresh_meta[1] = wanted - above;
-            thresh_meta[2] = (c == wanted - above) ? 1u : 0u;
-            break;
+
+    bool local_has_nan = false;
+    float local_min = INFINITY;
+    uint local_rank = 0u;
+    uint local_idx = 0xFFFFFFFFu;
+    for (uint k = tid; k < topk; k += 256u) {
+      const float s = tg_scores[k];
+      if (isnan(s)) {
+        local_has_nan = true;
+      } else {
+        const uint rk = tg_meta[k] >> 8u;
+        if (local_idx == 0xFFFFFFFFu || s < local_min) {
+          local_min = s;
+          local_rank = rk;
+          local_idx = k;
+        } else if (s == local_min) {
+          const bool pick_k = prefer_latest
+              ? (rk < local_rank || (rk == local_rank && k < local_idx))
+              : (rk > local_rank || (rk == local_rank && k < local_idx));
+          if (pick_k) {
+            local_rank = rk;
+            local_idx = k;
           }
-          above += c;
+        }
+      }
+    }
+
+    const bool sg_nan = simd_any(local_has_nan);
+#pragma unroll
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+      const float o_min = simd_shuffle_xor(local_min, ushort(off));
+      const uint o_rank = simd_shuffle_xor(local_rank, ushort(off));
+      const uint o_idx = simd_shuffle_xor(local_idx, ushort(off));
+      if (o_idx != 0xFFFFFFFFu) {
+        if (local_idx == 0xFFFFFFFFu || o_min < local_min) {
+          local_min = o_min;
+          local_rank = o_rank;
+          local_idx = o_idx;
+        } else if (o_min == local_min) {
+          const bool pick_o = prefer_latest
+              ? (o_rank < local_rank || (o_rank == local_rank && o_idx < local_idx))
+              : (o_rank > local_rank || (o_rank == local_rank && o_idx < local_idx));
+          if (pick_o) {
+            local_rank = o_rank;
+            local_idx = o_idx;
+          }
+        }
+      }
+    }
+
+    if (lane == 0u) {
+      tg_sg_min[sg] = sg_nan ? NAN : local_min;
+      tg_sg_rank[sg] = local_rank;
+      tg_sg_idx[sg] = local_idx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+      bool any_nan = false;
+      float best_min = INFINITY;
+      uint best_rank = 0u;
+      uint best_idx = 0xFFFFFFFFu;
+      for (uint g = 0u; g < 8u; ++g) {
+        const float gm = tg_sg_min[g];
+        if (isnan(gm)) {
+          any_nan = true;
+          break;
+        }
+        const uint gi = tg_sg_idx[g];
+        if (gi == 0xFFFFFFFFu) {
+          continue;
+        }
+        const uint gr = tg_sg_rank[g];
+        if (best_idx == 0xFFFFFFFFu || gm < best_min) {
+          best_min = gm;
+          best_rank = gr;
+          best_idx = gi;
+        } else if (gm == best_min) {
+          const bool pick_g = prefer_latest
+              ? (gr < best_rank || (gr == best_rank && gi < best_idx))
+              : (gr > best_rank || (gr == best_rank && gi < best_idx));
+          if (pick_g) {
+            best_rank = gr;
+            best_idx = gi;
+          }
+        }
+      }
+      if (!any_nan && best_idx != 0xFFFFFFFFu) {
+        const bool beats = prefer_latest ? (cand_s >= best_min) : (cand_s > best_min);
+        if (beats) {
+          tg_scores[best_idx] = cand_s;
+          tg_meta[best_idx] = ((topk + e) << 8u) | (e + 1u);
         }
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint t_bin = thresh_meta[0];
-    prefix |= t_bin << shift;
-    prefix_mask |= bin_mask << shift;
-    wanted = thresh_meta[1];
-    all = thresh_meta[2] != 0u;
-
-    // After Pass 1, compact matching threshold-bin keys into TG SRAM if <= 4096
-    // using SIMD-aggregated `cand_count` atomics (32x less atomic contention).
-    if (high == 30 && !all &&
-        atomic_load_explicit(&hist[t_bin], memory_order_relaxed) <= kRadixCandidates) {
-      if (tid == 0u) {
-        atomic_store_explicit(&cand_count, 0u, memory_order_relaxed);
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      uint slot = 0u;
-      for (uint base = 0u; base < nb; base += tg_threads, ++slot) {
-        const uint b = base + tid;
-        const bool in_range = b < nb;
-        const uint v = in_range
-            ? (cache_pass1 ? pass1_keys[slot] : indexer_score_key(s[b]))
-            : 0u;
-        const bool match = in_range && ((v & prefix_mask) == prefix);
-        const uint m_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(match)));
-        if (m_mask != 0u) {
-          const uint leader = ctz(m_mask);
-          uint sg_pos = 0u;
-          if (lane == leader) {
-            sg_pos = atomic_fetch_add_explicit(
-                &cand_count, popcount(m_mask), memory_order_relaxed);
-          }
-          sg_pos = simd_shuffle(sg_pos, ushort(leader));
-          if (match) {
-            const uint pos = sg_pos + popcount(m_mask & ((1u << lane) - 1u));
-            if (pos < kRadixCandidates) {
-              candidates[pos] = v;
-            }
-          }
-        }
-      }
-      gathered = true;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  // Final ascending scatter: each SG owns a contiguous ascending range of
-  // 32-block words -> strictly ascending `out_row[0..topk]` with earliest-ID
-  // tie-breaking and ZERO sort kernel! Caches gt/eq ballots in registers when
-  // `w1 - w0 <= 12` (covers up to 196K ctx at 1024 threads with 0 re-reads!).
-  const uint num_words = (nb + 31u) >> 5u;
-  const uint per = (num_words + num_sgs - 1u) / num_sgs;
-  const uint w0 = min(sg * per, num_words);
-  const uint w1 = min(w0 + per, num_words);
-  const uint n_words = w1 - w0;
-  const bool cache_scatter = n_words <= kScatterCacheWords;
-
-  uint gt_masks[kScatterCacheWords];
-  uint eq_masks[kScatterCacheWords];
-  uint sg_gt = 0u;
-  uint sg_eq = 0u;
-  for (uint wi = 0u; wi < n_words; ++wi) {
-    const uint b = ((w0 + wi) << 5u) + lane;
-    const bool valid = b < nb;
-    const uint v = valid ? (indexer_score_key(s[b]) & prefix_mask) : 0u;
-    const bool is_gt = valid && (v > prefix);
-    const bool is_eq = valid && (v == prefix);
-    const uint g_m = uint(static_cast<simd_vote::vote_t>(simd_ballot(is_gt)));
-    const uint e_m = uint(static_cast<simd_vote::vote_t>(simd_ballot(is_eq)));
-    sg_gt += popcount(g_m);
-    sg_eq += popcount(e_m);
-    if (cache_scatter) {
-      gt_masks[wi] = g_m;
-      eq_masks[wi] = e_m;
-    }
-  }
-  if (lane == 0u) {
-    sg_counts_a[sg] = sg_gt;
-    sg_counts_b[sg] = sg_eq;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg == 0u) {
-    const uint ca = (lane < num_sgs) ? sg_counts_a[lane] : 0u;
-    const uint cb = (lane < num_sgs) ? sg_counts_b[lane] : 0u;
-    const uint exc_a = simd_prefix_exclusive_sum(ca);
-    const uint exc_b = simd_prefix_exclusive_sum(cb);
-    if (lane < num_sgs) {
-      sg_counts_a[lane] = exc_a;
-      sg_counts_b[lane] = exc_b;
-    }
+  // Write final_selected (-1 where evicted) and collect surviving new-block mask.
+  if (tid == 0u) {
+    atomic_store_explicit(&tg_survived_mask, 0u, memory_order_relaxed);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const uint gt_before = sg_counts_a[sg];
-  const uint eq_before = sg_counts_b[sg];
-  const uint eq_taken_before = all ? eq_before : min(eq_before, wanted);
-  uint out_pos = gt_before + eq_taken_before;
-  uint eq_seen = eq_before;
-
-  for (uint wi = 0u; wi < n_words; ++wi) {
-    const uint b = ((w0 + wi) << 5u) + lane;
-    bool is_gt;
-    bool is_eq;
-    uint eq_mask;
-    if (cache_scatter) {
-      const uint g_m = gt_masks[wi];
-      eq_mask = eq_masks[wi];
-      is_gt = ((g_m >> lane) & 1u) != 0u;
-      is_eq = ((eq_mask >> lane) & 1u) != 0u;
+  uint local_survived = 0u;
+  for (uint k = tid; k < topk; k += 256u) {
+    const uint orig_plus1 = tg_meta[k] & 0xFFu;
+    if (orig_plus1 == 0u) {
+      out_row[k] = sel_row[k];
     } else {
-      const bool valid = b < nb;
-      const uint v = valid ? (indexer_score_key(s[b]) & prefix_mask) : 0u;
-      is_gt = valid && (v > prefix);
-      is_eq = valid && (v == prefix);
-      eq_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(is_eq)));
+      out_row[k] = -1;
+      local_survived |= (1u << (orig_plus1 - 1u));
     }
-    const uint eq_rank = popcount(eq_mask & ((1u << lane) - 1u));
-    const bool take = is_gt || (is_eq && (all || (eq_seen + eq_rank < wanted)));
-    const uint take_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(take)));
-    if (take) {
-      const uint dst_idx = out_pos + popcount(take_mask & ((1u << lane) - 1u));
-      if (dst_idx < topk) {
-        out_row[dst_idx] = int(b);
+  }
+  const uint sg_survived = simd_or(local_survived);
+  if (lane == 0u && sg_survived != 0u) {
+    atomic_fetch_or_explicit(&tg_survived_mask, sg_survived, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid == 0u) {
+    const uint survived = atomic_load_explicit(&tg_survived_mask, memory_order_relaxed);
+    uint eff_anc = init_ancestors[r];
+    for (uint e = 0u; e < max_extra; ++e) {
+      if (((survived >> e) & 1u) == 0u) {
+        eff_anc -= tg_cand_bmasks[e];
       }
     }
-    out_pos += popcount(take_mask);
-    eq_seen += popcount(eq_mask);
+    out_ancestors[r] = eff_anc;
   }
 }

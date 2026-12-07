@@ -1083,7 +1083,8 @@ impl Inner {
             crate::engine::plan::DecoderPlan::Speculative(
                 crate::engine::plan::SpeculativeKind::DraftModel
             )
-        ) && self.exclusive_draft_eligible();
+        ) && self.decoder.weights.refresh_direct_fill_ready()
+            && self.exclusive_draft_eligible();
         if arm_draft && let Err(error) = self.arm_exclusive_draft_turn() {
             self.media_prefill = None;
             return Err(error);

@@ -72,13 +72,29 @@ pub(crate) fn sampled_tree_enabled() -> bool {
     if let Some(v) = TEST_SAMPLED_TREE_OVERRIDE.with(std::cell::Cell::get) {
         return v;
     }
-    !matches!(
-        std::env::var("MLX_INKLING2_SAMPLED_TREE")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("0" | "false" | "FALSE" | "off" | "OFF")
-    )
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        !matches!(
+            std::env::var("MLX_INKLING2_SAMPLED_TREE")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("0" | "false" | "FALSE" | "off" | "OFF")
+        )
+    }
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    {
+        static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CACHED.get_or_init(|| {
+            !matches!(
+                std::env::var("MLX_INKLING2_SAMPLED_TREE")
+                    .ok()
+                    .as_deref()
+                    .map(str::trim),
+                Some("0" | "false" | "FALSE" | "off" | "OFF")
+            )
+        })
+    }
 }
 
 /// Whether the GPU multi-child tree rejection sampling kernels launch on this GPU.
@@ -212,22 +228,32 @@ fn compute_conv_taps(parent: &[i32]) -> Vec<[i32; 4]> {
 /// `sampling.metal:1545-1552`: `w_i = exp((ln(q_i) - ln(q_max)) / T)`.
 /// Preserves lattice candidate slot indices so `cand_index` indexes both
 /// `cand_ids` and the next slot's `predecessor`.
+///
+/// Writes directly into fixed-size stack arrays (`<= SAMPLED_TREE_MAX_CANDIDATES`)
+/// with zero heap allocations per node.
 fn temperature_scaled_candidates(
     lattice: &DraftLattice,
     position: usize,
     predecessor: usize,
     temperature: f32,
     cand_width: usize,
-) -> (Vec<i32>, Vec<f32>) {
-    let mut ids = vec![-1i32; cand_width];
-    let mut probs = vec![0.0f32; cand_width];
+) -> (
+    [i32; SAMPLED_TREE_MAX_CANDIDATES],
+    [f32; SAMPLED_TREE_MAX_CANDIDATES],
+) {
+    let mut ids = [-1i32; SAMPLED_TREE_MAX_CANDIDATES];
+    let mut probs = [0.0f32; SAMPLED_TREE_MAX_CANDIDATES];
     if position >= lattice.slots || lattice.top_k == 0 || cand_width == 0 {
         return (ids, probs);
     }
-    let k = lattice.top_k.min(cand_width);
-    let mut raw_q = vec![0.0f32; k];
+    let k = lattice
+        .top_k
+        .min(cand_width)
+        .min(SAMPLED_TREE_MAX_CANDIDATES);
+    let mut raw_q = [0.0f32; SAMPLED_TREE_MAX_CANDIDATES];
     let mut top = 0.0f32;
-    let mut seen: Vec<u32> = Vec::with_capacity(k);
+    let mut seen = [0u32; SAMPLED_TREE_MAX_CANDIDATES];
+    let mut seen_len = 0usize;
 
     for i in 0..k {
         let q1 = lattice.prob(position, predecessor, i);
@@ -235,10 +261,11 @@ fn temperature_scaled_candidates(
             continue;
         }
         let tok = lattice.token(position, i);
-        if tok > i32::MAX as u32 || seen.contains(&tok) {
+        if tok > i32::MAX as u32 || seen[..seen_len].contains(&tok) {
             continue;
         }
-        seen.push(tok);
+        seen[seen_len] = tok;
+        seen_len += 1;
         ids[i] = tok as i32;
         raw_q[i] = q1;
         if q1 > top {
@@ -252,7 +279,7 @@ fn temperature_scaled_candidates(
     let unit_temp = (temperature - 1.0).abs() <= 1.0e-6;
     let log_top = f64::from(top).ln();
     let inv_t = 1.0 / f64::from(temperature);
-    let mut weights = vec![0.0f64; k];
+    let mut weights = [0.0f64; SAMPLED_TREE_MAX_CANDIDATES];
     let mut sum = 0.0f64;
     for i in 0..k {
         let q1 = raw_q[i];
@@ -270,7 +297,7 @@ fn temperature_scaled_candidates(
         }
     }
     if !sum.is_finite() || sum <= 0.0 {
-        ids.fill(-1);
+        ids[..k].fill(-1);
         return (ids, probs);
     }
     let inv_sum = 1.0 / sum;
@@ -434,7 +461,7 @@ fn choose_deterministic_sampled_tree_size(
 
         for _ in 0..SAMPLED_TREE_MAX_CHILDREN {
             let mut best_i: Option<usize> = None;
-            for (i, &p) in probs.iter().enumerate() {
+            for (i, &p) in probs[..cand_width].iter().enumerate() {
                 if taken[i] || ids[i] < 0 || !p.is_finite() || p <= 0.0 {
                     continue;
                 }
@@ -576,8 +603,13 @@ fn choose_deterministic_sampled_tree_size(
         }
     }
 
-    let estimates: Vec<f32> = grown.iter().map(|n| n.estimate).collect();
-    cost_model.choose_tree_size(&estimates).clamp(1, most)
+    let mut estimates = [0.0f32; MAX_TREE_NODES];
+    for (slot, node) in estimates.iter_mut().zip(grown.iter()) {
+        *slot = node.estimate;
+    }
+    cost_model
+        .choose_tree_size(&estimates[..grown.len()])
+        .clamp(1, most)
 }
 
 /// Draw up to `SAMPLED_TREE_MAX_CHILDREN` distinct candidate indices sequentially
@@ -587,17 +619,27 @@ fn draw_children_without_replacement(
     probs: &[f32],
     rng: &mut dyn rand::Rng,
 ) -> [i32; SAMPLED_TREE_MAX_CHILDREN] {
-    let mut rem: Vec<f64> = ids
-        .iter()
-        .zip(probs.iter())
-        .map(|(&id, &p)| {
-            if id >= 0 && p.is_finite() && p > 0.0 {
-                f64::from(p)
-            } else {
-                0.0
-            }
-        })
-        .collect();
+    let n = ids.len().min(probs.len());
+    let mut stack_rem = [0.0f64; SAMPLED_TREE_MAX_CANDIDATES];
+    let mut heap_rem = if n > SAMPLED_TREE_MAX_CANDIDATES {
+        vec![0.0f64; n]
+    } else {
+        Vec::new()
+    };
+    let rem: &mut [f64] = if n <= SAMPLED_TREE_MAX_CANDIDATES {
+        &mut stack_rem[..n]
+    } else {
+        &mut heap_rem
+    };
+    for i in 0..n {
+        let id = ids[i];
+        let p = probs[i];
+        rem[i] = if id >= 0 && p.is_finite() && p > 0.0 {
+            f64::from(p)
+        } else {
+            0.0
+        };
+    }
     let mut draws = [SAMPLED_TREE_NO_DRAW; SAMPLED_TREE_MAX_CHILDREN];
     for slot in &mut draws {
         let mass: f64 = rem.iter().sum();
@@ -625,6 +667,103 @@ fn draw_children_without_replacement(
     draws
 }
 
+/// Precomputed SAM lookup chain acceptance rates shared across deterministic
+/// Step 1 sizing ([`plan_sampled_verify_tree_size_with_rates`]) and Step 2
+/// unbiased tree growth ([`build_sampled_verify_tree_with_budget_and_rates`])
+/// so `compute_chain_rates` never runs twice per cycle.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SampledChainRates {
+    pub(crate) rates: [f32; MAX_LOOKUP_CHAIN],
+    pub(crate) max_chained: usize,
+}
+
+pub(crate) fn precompute_sampled_chain_rates(
+    lattice: &DraftLattice,
+    lookup: &TreeLookupQuery,
+    max_nodes: usize,
+    lookup_acc: &LookupAcceptance,
+) -> SampledChainRates {
+    let hard_cap = max_nodes.clamp(1, MAX_TREE_NODES);
+    let deepest_cap = lookup
+        .eff_max_depth
+        .min(MAX_LOOKUP_CHAIN)
+        .min(hard_cap.saturating_sub(1));
+    let max_chained = if lookup.match_len >= LookupIndex::MIN_MATCH {
+        lookup
+            .proposals
+            .len()
+            .min(MAX_LOOKUP_CHAIN)
+            .min(deepest_cap)
+    } else {
+        0
+    };
+    let rates = compute_chain_rates(
+        lattice,
+        &lookup.proposals,
+        lookup.match_len,
+        max_chained,
+        lookup_acc,
+    );
+    SampledChainRates { rates, max_chained }
+}
+
+/// Step 1 (100% deterministic, ZERO RNG) reusing precomputed [`SampledChainRates`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_sampled_verify_tree_size_with_rates(
+    anchor: u32,
+    lattice: &DraftLattice,
+    lookup: &TreeLookupQuery,
+    max_nodes: usize,
+    temperature: f32,
+    budget: &VerifyBudget,
+    lookup_acc: &LookupAcceptance,
+    cost_model: Option<&TreeCostModel>,
+    chain: &SampledChainRates,
+) -> usize {
+    let hard_cap = max_nodes.clamp(1, MAX_TREE_NODES);
+    let Some(cost) = cost_model else {
+        return hard_cap;
+    };
+    let deepest_cap = lookup
+        .eff_max_depth
+        .min(MAX_LOOKUP_CHAIN)
+        .min(hard_cap.saturating_sub(1));
+    let chained_cap = if lookup.match_len >= LookupIndex::MIN_MATCH {
+        lookup
+            .proposals
+            .len()
+            .min(MAX_LOOKUP_CHAIN)
+            .min(deepest_cap)
+    } else {
+        0
+    };
+    let recomputed;
+    let rates = if chained_cap <= chain.max_chained {
+        &chain.rates
+    } else {
+        recomputed = compute_chain_rates(
+            lattice,
+            &lookup.proposals,
+            lookup.match_len,
+            chained_cap,
+            lookup_acc,
+        );
+        &recomputed
+    };
+    choose_deterministic_sampled_tree_size(
+        anchor,
+        lattice,
+        &lookup.proposals,
+        chained_cap,
+        rates,
+        hard_cap,
+        deepest_cap,
+        temperature,
+        budget,
+        cost,
+    )
+}
+
 /// Step 1 (100% deterministic, ZERO RNG): plan the target node budget `T*`
 /// in `1..=max_nodes.clamp(1, MAX_TREE_NODES)` for a sampled verify tree.
 ///
@@ -644,40 +783,20 @@ pub(crate) fn plan_sampled_verify_tree_size(
     cost_model: Option<&TreeCostModel>,
 ) -> usize {
     let hard_cap = max_nodes.clamp(1, MAX_TREE_NODES);
-    let Some(cost) = cost_model else {
+    if cost_model.is_none() {
         return hard_cap;
-    };
-    let deepest_cap = lookup
-        .eff_max_depth
-        .min(MAX_LOOKUP_CHAIN)
-        .min(hard_cap.saturating_sub(1));
-    let chained_cap = if lookup.match_len >= LookupIndex::MIN_MATCH {
-        lookup
-            .proposals
-            .len()
-            .min(MAX_LOOKUP_CHAIN)
-            .min(deepest_cap)
-    } else {
-        0
-    };
-    let chain_rates = compute_chain_rates(
-        lattice,
-        &lookup.proposals,
-        lookup.match_len,
-        chained_cap,
-        lookup_acc,
-    );
-    choose_deterministic_sampled_tree_size(
+    }
+    let chain = precompute_sampled_chain_rates(lattice, lookup, hard_cap, lookup_acc);
+    plan_sampled_verify_tree_size_with_rates(
         anchor,
         lattice,
-        &lookup.proposals,
-        chained_cap,
-        &chain_rates,
+        lookup,
         hard_cap,
-        deepest_cap,
         temperature,
         budget,
-        cost,
+        lookup_acc,
+        cost_model,
+        &chain,
     )
 }
 
@@ -697,6 +816,33 @@ pub(crate) fn build_sampled_verify_tree_with_budget(
     lookup_acc: &LookupAcceptance,
     rng: &mut dyn rand::Rng,
 ) -> SampledVerifyTree {
+    let chain = precompute_sampled_chain_rates(lattice, lookup, target_nodes, lookup_acc);
+    build_sampled_verify_tree_with_budget_and_rates(
+        anchor,
+        lattice,
+        lookup,
+        target_nodes,
+        temperature,
+        budget,
+        lookup_acc,
+        &chain,
+        rng,
+    )
+}
+
+/// Step 2 (unbiased multi-child growth) reusing precomputed [`SampledChainRates`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_sampled_verify_tree_with_budget_and_rates(
+    anchor: u32,
+    lattice: &DraftLattice,
+    lookup: &TreeLookupQuery,
+    target_nodes: usize,
+    temperature: f32,
+    budget: &VerifyBudget,
+    lookup_acc: &LookupAcceptance,
+    chain: &SampledChainRates,
+    rng: &mut dyn rand::Rng,
+) -> SampledVerifyTree {
     let most = target_nodes.clamp(1, MAX_TREE_NODES);
     let deepest = lookup
         .eff_max_depth
@@ -707,13 +853,19 @@ pub(crate) fn build_sampled_verify_tree_with_budget(
     } else {
         0
     };
-    let chain_rates = compute_chain_rates(
-        lattice,
-        &lookup.proposals,
-        lookup.match_len,
-        chained,
-        lookup_acc,
-    );
+    let recomputed;
+    let chain_rates = if chained <= chain.max_chained {
+        &chain.rates
+    } else {
+        recomputed = compute_chain_rates(
+            lattice,
+            &lookup.proposals,
+            lookup.match_len,
+            chained,
+            lookup_acc,
+        );
+        &recomputed
+    };
     let cand_width = lattice.top_k.clamp(1, SAMPLED_TREE_MAX_CANDIDATES);
     let acceptance = budget.acceptance(true);
 
@@ -724,8 +876,8 @@ pub(crate) fn build_sampled_verify_tree_with_budget(
         q: f32,
         estimate: f32,
         cap: f32,
-        cand_ids: Vec<i32>,
-        cand_probs: Vec<f32>,
+        cand_ids: [i32; SAMPLED_TREE_MAX_CANDIDATES],
+        cand_probs: [f32; SAMPLED_TREE_MAX_CANDIDATES],
         child_draws: [i32; SAMPLED_TREE_MAX_CHILDREN],
         expanded_draft: bool,
     }
@@ -739,8 +891,8 @@ pub(crate) fn build_sampled_verify_tree_with_budget(
                 q,
                 estimate,
                 cap,
-                cand_ids: vec![-1; cand_width],
-                cand_probs: vec![0.0; cand_width],
+                cand_ids: [-1; SAMPLED_TREE_MAX_CANDIDATES],
+                cand_probs: [0.0; SAMPLED_TREE_MAX_CANDIDATES],
                 child_draws: [SAMPLED_TREE_NO_DRAW; SAMPLED_TREE_MAX_CHILDREN],
                 expanded_draft: false,
             }
@@ -768,7 +920,8 @@ pub(crate) fn build_sampled_verify_tree_with_budget(
         node.expanded_draft = true;
         let (ids, probs) =
             temperature_scaled_candidates(lattice, position, predecessor, temperature, cand_width);
-        let draws = draw_children_without_replacement(&ids, &probs, rng);
+        let draws =
+            draw_children_without_replacement(&ids[..cand_width], &probs[..cand_width], rng);
         node.cand_ids = ids;
         node.cand_probs = probs;
         node.child_draws = draws;
@@ -940,28 +1093,41 @@ pub(crate) fn build_sampled_verify_tree_with_budget(
     // DFS preorder renumbering with highest-estimate child visited first
     // (guarantees topological `0 <= parent[i] < i` and contiguous hot path).
     let n = grown.len();
-    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut children = [[0usize; MAX_TREE_NODES]; MAX_TREE_NODES];
+    let mut child_counts = [0usize; MAX_TREE_NODES];
     for (idx, node) in grown.iter().enumerate().skip(1) {
-        children[node.parent as usize].push(idx);
+        let p = node.parent as usize;
+        children[p][child_counts[p]] = idx;
+        child_counts[p] += 1;
     }
-    for kids in &mut children {
-        kids.sort_by(|&a, &b| {
-            grown[b]
-                .estimate
-                .total_cmp(&grown[a].estimate)
-                .then_with(|| a.cmp(&b))
-        });
+    for p in 0..n {
+        let len = child_counts[p];
+        if len > 1 {
+            children[p][..len].sort_by(|&a, &b| {
+                grown[b]
+                    .estimate
+                    .total_cmp(&grown[a].estimate)
+                    .then_with(|| a.cmp(&b))
+            });
+        }
     }
 
-    let mut order = Vec::with_capacity(n);
-    let mut placed = vec![0usize; n];
-    let mut stack = Vec::with_capacity(n);
-    stack.push(0usize);
-    while let Some(row) = stack.pop() {
-        placed[row] = order.len();
-        order.push(row);
-        for &child in children[row].iter().rev() {
-            stack.push(child);
+    let mut order = [0usize; MAX_TREE_NODES];
+    let mut order_len = 0usize;
+    let mut placed = [0usize; MAX_TREE_NODES];
+    let mut stack = [0usize; MAX_TREE_NODES];
+    let mut stack_len = 1usize;
+    stack[0] = 0;
+    while stack_len > 0 {
+        stack_len -= 1;
+        let row = stack[stack_len];
+        placed[row] = order_len;
+        order[order_len] = row;
+        order_len += 1;
+        let len = child_counts[row];
+        for &child in children[row][..len].iter().rev() {
+            stack[stack_len] = child;
+            stack_len += 1;
         }
     }
 
@@ -977,7 +1143,7 @@ pub(crate) fn build_sampled_verify_tree_with_budget(
     let mut candidate_probs = Vec::with_capacity(n * cand_width);
     let mut child_draws = Vec::with_capacity(n * SAMPLED_TREE_MAX_CHILDREN);
 
-    for (new_idx, &old_idx) in order.iter().enumerate() {
+    for (new_idx, &old_idx) in order[..order_len].iter().enumerate() {
         let node = &grown[old_idx];
         let new_parent = if new_idx == 0 {
             -1
@@ -1002,8 +1168,8 @@ pub(crate) fn build_sampled_verify_tree_with_budget(
         estimates.push(node.estimate);
         caps.push(node.cap);
         on_chain.push(node.on_chain);
-        candidate_ids.extend_from_slice(&node.cand_ids);
-        candidate_probs.extend_from_slice(&node.cand_probs);
+        candidate_ids.extend_from_slice(&node.cand_ids[..cand_width]);
+        candidate_probs.extend_from_slice(&node.cand_probs[..cand_width]);
         child_draws.extend_from_slice(&node.child_draws);
     }
 
@@ -1044,7 +1210,8 @@ pub(crate) fn build_sampled_verify_tree(
     cost_model: Option<&TreeCostModel>,
     rng: &mut dyn rand::Rng,
 ) -> SampledVerifyTree {
-    let target_nodes = plan_sampled_verify_tree_size(
+    let chain = precompute_sampled_chain_rates(lattice, lookup, max_nodes, lookup_acc);
+    let target_nodes = plan_sampled_verify_tree_size_with_rates(
         anchor,
         lattice,
         lookup,
@@ -1053,8 +1220,9 @@ pub(crate) fn build_sampled_verify_tree(
         budget,
         lookup_acc,
         cost_model,
+        &chain,
     );
-    build_sampled_verify_tree_with_budget(
+    build_sampled_verify_tree_with_budget_and_rates(
         anchor,
         lattice,
         lookup,
@@ -1062,6 +1230,7 @@ pub(crate) fn build_sampled_verify_tree(
         temperature,
         budget,
         lookup_acc,
+        &chain,
         rng,
     )
 }

@@ -519,6 +519,7 @@ impl PagedBackend for Inner {
             synchronize_gpu_streams();
         }
         self.reset_draft_lane(seq);
+        let _ = self.decoder.take_prefill_ckpt();
         self.decoder.reset();
         self.clear_saved_history();
     }
@@ -574,7 +575,16 @@ impl Inner {
             self.decoder
                 .prefill_rows_at_mode(row, self.decoder.metal_media_tiled_qsa_eligible())
         });
-        let keys = if publish {
+        let keys = if !publish {
+            Vec::new()
+        } else if self.pass_invariant_text_keys_enabled() {
+            prefix_state::pass_invariant_media_keys(
+                tokens,
+                self.vision.fingerprint(),
+                image_runs,
+                image_token_positions,
+            )
+        } else {
             prefix_state::image_block_keys(
                 tokens,
                 &ends,
@@ -582,8 +592,6 @@ impl Inner {
                 self.vision.fingerprint(),
                 image_token_positions,
             )
-        } else {
-            Vec::new()
         };
         (cuts, ends, keys)
     }
@@ -810,16 +818,24 @@ impl Inner {
         // prefill of it does. Image turns use only prompt-prefix-invariant
         // boundaries (assistant openings plus each image run's block-aligned
         // end strictly below `tokens.len()`), never a length-dependent tail.
-        let (cuts, anchors, ends, keys) = if text {
+        let text_single_pass_eligible = text && self.metal_single_pass_prefix_enabled();
+        let (cuts, anchors, mut ends, keys) = if text {
             let cuts = prefix_state::boundaries(tokens, &self.prefix_states.open);
             let anchors = self.prefix_states.structural_anchors(tokens);
-            let pass_cuts = prefix_state::merge_cuts(&cuts, &anchors);
-            let ends = prefix_state::pass_ends(tokens.len(), &pass_cuts, |row| {
-                self.decoder.prefill_rows_at(row)
-            });
+            let ends = if text_single_pass_eligible {
+                // Recomputed below once prefix lookup, pool allocation, and
+                // checkpoint headroom resolve; pass-invariant text keys do not
+                // depend on `ends`.
+                Vec::new()
+            } else {
+                let pass_cuts = prefix_state::merge_cuts(&cuts, &anchors);
+                prefix_state::pass_ends(tokens.len(), &pass_cuts, |row| {
+                    self.decoder.prefill_rows_at(row)
+                })
+            };
             let keys = if !publish {
                 Vec::new()
-            } else if self.design_b_bf16_enabled() {
+            } else if self.pass_invariant_text_keys_enabled() {
                 prefix_state::bf16_text_keys(tokens)
             } else {
                 prefix_state::pass_keys(tokens, &ends, grid)
@@ -971,6 +987,7 @@ impl Inner {
         // any fallback ViT materialization have all succeeded.
         self.evict_excess_idle_rows(seq)?;
         self.activate_paged_seq(seq)?;
+        self.prefill_runs.remove(&seq);
         self.close_prefix_turn(seq);
         if !warm {
             self.decoder.reset();
@@ -1214,6 +1231,40 @@ impl Inner {
                 self.mtp.forget(seq);
             }
         }
+        let media_last_image_end = self
+            .media_prefill
+            .as_ref()
+            .map(|media| media.last_image_end)
+            .or_else(|| media_spec.as_ref().map(|spec| spec.last_image_end));
+        let media_single_pass_eligible = is_media
+            && self.metal_single_pass_prefix_enabled()
+            && media_last_image_end.is_some_and(|end| end > 0 && cached >= end)
+            && self.decoder.positions.is_empty();
+        let single_pass_ckpt = (text_single_pass_eligible || media_single_pass_eligible)
+            && self.has_prefill_ckpt_headroom_for(seq);
+        if single_pass_ckpt {
+            // Keep only structural anchors (not `<|im_start|>assistant` cuts)
+            // in pass boundaries and walk from `cached`, so incremental turns
+            // run in a single pass while `BP1`/`BP2`/rolling-4096 stay on pass
+            // ends and at most one interior `replay` point lies inside a pass.
+            ends = if is_media {
+                prefix_state::pass_ends_from(cached, tokens.len(), &[], |row| {
+                    self.decoder.prefill_rows_at_mode(row, false)
+                })
+            } else {
+                prefix_state::pass_ends_from(cached, tokens.len(), &anchors, |row| {
+                    self.decoder.prefill_rows_at(row)
+                })
+            };
+        } else if text_single_pass_eligible {
+            // Tight-fit host fallback: split at assistant openings and anchors
+            // so checkpoints publish at pass boundaries with zero extra
+            // `prefill_ckpt` frontier retained.
+            let pass_cuts = prefix_state::merge_cuts(&cuts, &anchors);
+            ends = prefix_state::pass_ends(tokens.len(), &pass_cuts, |row| {
+                self.decoder.prefill_rows_at(row)
+            });
+        }
         if tracked {
             self.open_prefix_turn(
                 seq,
@@ -1223,6 +1274,7 @@ impl Inner {
                     anchors,
                     ends,
                     keys,
+                    single_pass_ckpt,
                 },
                 salt,
                 cached,
@@ -1270,7 +1322,7 @@ impl Inner {
         self.draft.is_some()
             && self.decoder.paged.is_some()
             && self.decoder.weights.plan.direct
-            && !self.decoder.weights.direct_fill_pass()
+            && !self.decoder.weights.direct_fill_pending()
     }
 
     pub(super) fn arm_exclusive_draft_turn(&mut self) -> Result<()> {
@@ -1588,6 +1640,82 @@ impl Inner {
         Ok(())
     }
 
+    fn seq_holds_prefill_ckpt(&self, seq: SeqId) -> bool {
+        self.prefix_states
+            .turns
+            .get(&seq)
+            .is_some_and(prefix_state::Turn::has_pending_interior_point)
+            || self
+                .prefill_runs
+                .get(&seq)
+                .is_some_and(|run| run.prefill_ckpt.is_some())
+            || (self.active_seq == Some(seq) && self.decoder.has_prefill_ckpt())
+    }
+
+    fn prefill_ckpt_held_bytes_excluding(&self, excluded: &[SeqId]) -> u64 {
+        let mut count = 0usize;
+        for (&seq, turn) in &self.prefix_states.turns {
+            if turn.has_pending_interior_point() && !excluded.contains(&seq) {
+                count += 1;
+            }
+        }
+        for (&seq, run) in &self.prefill_runs {
+            if run.prefill_ckpt.is_some()
+                && !excluded.contains(&seq)
+                && !self
+                    .prefix_states
+                    .turns
+                    .get(&seq)
+                    .is_some_and(prefix_state::Turn::has_pending_interior_point)
+            {
+                count += 1;
+            }
+        }
+        if self.decoder.has_prefill_ckpt() {
+            match self.active_seq {
+                Some(seq) => {
+                    if !excluded.contains(&seq)
+                        && !self
+                            .prefix_states
+                            .turns
+                            .get(&seq)
+                            .is_some_and(prefix_state::Turn::has_pending_interior_point)
+                        && !self
+                            .prefill_runs
+                            .get(&seq)
+                            .is_some_and(|run| run.prefill_ckpt.is_some())
+                    {
+                        count += 1;
+                    }
+                }
+                None => count += 1,
+            }
+        }
+        count as u64 * super::memory::row_state_bytes(&self.decoder.config)
+    }
+
+    /// Bytes held or reserved by single-pass `prefill_ckpt` recurrent frontiers
+    /// (planned turns with a pending interior checkpoint, paused
+    /// `ResumablePrefill::prefill_ckpt`, and an active in-flight
+    /// `decoder.prefill_ckpt`, counted once per distinct sequence).
+    pub fn prefill_ckpt_held_bytes(&self) -> u64 {
+        self.prefill_ckpt_held_bytes_excluding(&[])
+    }
+
+    /// Whether the scheduler state budget has headroom for `seq`'s single-pass
+    /// `prefill_ckpt` frontier (without double-charging `seq` when it already
+    /// holds a planned or live `prefill_ckpt` reservation).
+    pub(super) fn has_prefill_ckpt_headroom_for(&self, seq: SeqId) -> bool {
+        self.scheduled_state_capacity().is_none_or(|cap| {
+            let extra = if self.seq_holds_prefill_ckpt(seq) {
+                0
+            } else {
+                super::memory::row_state_bytes(&self.decoder.config)
+            };
+            cap.held.saturating_add(extra) <= cap.budget
+        })
+    }
+
     /// Exact projected `state_room` after evicting `excluded` idle rows
     /// (without mutating `self.rows`, `self.mtp`, or `self.draft`).
     pub fn projected_state_room_excluding(&self, excluded: &[SeqId]) -> u64 {
@@ -1609,7 +1737,8 @@ impl Inner {
         let held = remaining_rows as u64 * super::memory::row_state_bytes(c)
             + self.mtp.held_bytes(c).saturating_sub(removed_mtp)
             + self.reserved_draft_lane_bytes()
-            + self.extra_draft_state_bytes_excluding(excluded);
+            + self.extra_draft_state_bytes_excluding(excluded)
+            + self.prefill_ckpt_held_bytes_excluding(excluded);
         super::memory::state_room(
             self.memory_plan.dynamic_budget_bytes,
             super::memory::prefill_scratch(
@@ -1861,6 +1990,7 @@ impl Inner {
             anchors,
             ends,
             mut keys,
+            single_pass_ckpt,
         } = passes;
         let points = if publish {
             let replay = prefix_state::replay_row(&cuts, &ends, tokens.len());
@@ -1928,6 +2058,7 @@ impl Inner {
                 uses,
                 checkpoint: None,
                 replay: None,
+                single_pass_ckpt,
             },
         );
         if publish
@@ -2147,7 +2278,6 @@ impl Inner {
         required_digests: Option<&[super::media::MediaDigest]>,
     ) -> Option<StagedDiskResume> {
         let grid = self.decoder.prefill_slice_size();
-        let expect_draft = self.has_mtp && !is_media;
         let floor = hit
             .map_or(0, |hit| hit.depth)
             .max(min_depth.saturating_sub(1));
@@ -2164,6 +2294,12 @@ impl Inner {
                 let entry = self.prefix_states.store.get(id)?;
                 (entry.disk()?.key, entry.extra_keys().to_vec())
             };
+            let lineage_is_media = prefix_state::is_media_extra_keys(&extra_keys);
+            if !is_media && lineage_is_media {
+                continue;
+            }
+            let expected_cell_media = is_media && lineage_is_media;
+            let expect_draft = self.has_mtp && !expected_cell_media;
             let segments = {
                 let disk = self.disk.as_ref()?;
                 let adapter = self.decoder.paged.as_ref()?;
@@ -2182,7 +2318,7 @@ impl Inner {
                     .discard(&mut self.prefix_states.store, id);
                 continue;
             };
-            let need = self.plan_room_for_state(seq, row, is_media)?;
+            let need = self.plan_room_for_state(seq, row, expected_cell_media)?;
             let read = self.disk.as_mut()?.read_state(
                 &mut self.prefix_states.store,
                 key,
@@ -2200,7 +2336,7 @@ impl Inner {
                     continue;
                 }
             };
-            if cell.is_media() != is_media {
+            if cell.is_media() != expected_cell_media {
                 self.disk
                     .as_mut()?
                     .discard(&mut self.prefix_states.store, id);
@@ -2307,7 +2443,8 @@ impl Inner {
             * super::memory::row_state_bytes(c)
             + self.mtp.held_bytes(c)
             + self.reserved_draft_lane_bytes()
-            + self.extra_draft_state_bytes();
+            + self.extra_draft_state_bytes()
+            + self.prefill_ckpt_held_bytes();
         super::memory::state_room(
             self.memory_plan.dynamic_budget_bytes,
             super::memory::prefill_scratch(
@@ -2337,6 +2474,28 @@ impl Inner {
         self.publish_prefix_point(seq, point);
     }
 
+    /// An interior point of `seq` captured in-kernel during a single-pass
+    /// Metal prefill (`row < pass_end`) is published using `ckpt_caches`.
+    fn reach_interior_prefix_point(
+        &mut self,
+        seq: SeqId,
+        row: usize,
+        cut_ok: bool,
+        ckpt_caches: Vec<super::decoder::LayerCache>,
+    ) {
+        let Some(turn) = self.prefix_states.turns.get_mut(&seq) else {
+            return;
+        };
+        let Some(point) = turn.reach(row, cut_ok) else {
+            return;
+        };
+        if !turn.canonical {
+            self.prefix_states.counters.refused_off_grid += 1;
+            return;
+        }
+        self.publish_prefix_point_with_caches(seq, point, Some(&ckpt_caches));
+    }
+
     /// Splash `Engine::publishReachedStateBoundaries` for one point: the
     /// states to drop for room are chosen (checkpoints first), the request's
     /// blocks below the point are registered, then those states go and the
@@ -2346,6 +2505,15 @@ impl Inner {
     /// pass key came from the same pass over the same tokens, so the cache
     /// keeping the first one gives this state the rows it was computed on.
     fn publish_prefix_point(&mut self, seq: SeqId, point: prefix_state::Point) {
+        self.publish_prefix_point_with_caches(seq, point, None);
+    }
+
+    fn publish_prefix_point_with_caches(
+        &mut self,
+        seq: SeqId,
+        point: prefix_state::Point,
+        pre_captured: Option<&[super::decoder::LayerCache]>,
+    ) {
         use crate::models::qwen3_5::dflash2_state::store::{Lineage, StateClass, lineage_bytes};
         let row = point.row;
         let blocks = row / prefix_state::BLOCK_ROWS;
@@ -2365,7 +2533,14 @@ impl Inner {
             turn.canonical = false;
             return;
         }
-        let expect_draft = self.has_mtp && !is_media;
+        // Under pass-invariant media keys, a checkpoint strictly before the
+        // first image block carries pure-text `extra_keys` (all empty), so its
+        // stored `Cell` MUST be pure-text (`is_media = false`) to preserve the
+        // `is_media_extra_keys(&lineage.extra_keys) == cell.is_media()` invariant
+        // across RAM and SSD adoption.
+        let cell_is_media = is_media && prefix_state::is_media_extra_keys(&turn.keys[..blocks]);
+        let pre_image_text_on_media_turn = is_media && !cell_is_media;
+        let expect_draft = self.has_mtp && !cell_is_media;
         let cell_bytes =
             super::memory::state_bytes(&self.decoder.config, row as u64, grid as u64, expect_draft);
         let need = cell_bytes.saturating_add(lineage_bytes(row, blocks));
@@ -2395,7 +2570,29 @@ impl Inner {
         } else {
             None
         };
-        let media_meta = if is_media {
+        if pre_image_text_on_media_turn {
+            let valid_pre_image = pre_captured.is_none()
+                && self.decoder.history.len() == row
+                && if let Some(media) = self.media_prefill.as_ref() {
+                    media.image_runs.iter().all(|&(start, _)| start >= row)
+                        && media.media_metadata_at(row).is_some_and(
+                            |(delta, digests, prompt_len, splits)| {
+                                delta == 0 && digests.is_empty() && prompt_len == 0 && !splits
+                            },
+                        )
+                } else if let Some(spec) = self.media_specs.get(&seq) {
+                    spec.image_runs.iter().all(|&(start, _)| start >= row)
+                        && self.decoder.rope_delta == 0
+                        && self.decoder.media_digests.is_empty()
+                } else {
+                    false
+                };
+            if !valid_pre_image {
+                self.prefix_states.counters.refused_register += 1;
+                return;
+            }
+        }
+        let media_meta = if cell_is_media {
             if self.media_prefill.is_none() && row < self.decoder.media_prompt_len {
                 return;
             }
@@ -2453,8 +2650,46 @@ impl Inner {
         let Some(turn) = states.turns.get_mut(&seq) else {
             return;
         };
-        let cell_res = match media_meta {
-            Some((rope_delta, digests, media_prompt_len, media_splits_image)) => {
+        let cell_res = match (pre_captured, media_meta) {
+            (Some(caches), None) => {
+                if self.decoder.paged.is_none()
+                    || self.decoder.has_media_rope()
+                    || !self.decoder.media_digests.is_empty()
+                    || caches.len() != self.decoder.config.num_hidden_layers
+                {
+                    Ok(None)
+                } else {
+                    super::decoder::Decoder::cell_from_caches(
+                        caches,
+                        grid,
+                        false,
+                        0,
+                        Vec::new(),
+                        0,
+                        false,
+                    )
+                }
+            }
+            (Some(caches), Some((rope_delta, digests, media_prompt_len, media_splits_image))) => {
+                if self.decoder.paged.is_none()
+                    || !self.decoder.positions.is_empty()
+                    || media_splits_image
+                    || caches.len() != self.decoder.config.num_hidden_layers
+                {
+                    Ok(None)
+                } else {
+                    super::decoder::Decoder::cell_from_caches(
+                        caches,
+                        grid,
+                        true,
+                        rope_delta,
+                        digests,
+                        media_prompt_len,
+                        false,
+                    )
+                }
+            }
+            (None, Some((rope_delta, digests, media_prompt_len, media_splits_image))) => {
                 self.decoder.cell_with_media(
                     grid,
                     rope_delta,
@@ -2463,7 +2698,8 @@ impl Inner {
                     media_splits_image,
                 )
             }
-            None => self.decoder.cell(grid),
+            (None, None) if pre_image_text_on_media_turn => self.decoder.cell_pre_image_text(grid),
+            (None, None) => self.decoder.cell(grid),
         };
         let cell = match cell_res {
             Ok(Some(cell)) => prefix_state::Cell { draft, ..cell },
@@ -2552,7 +2788,7 @@ impl Inner {
             row,
             checkpoint = point.checkpoint,
             head = point.head,
-            is_media,
+            is_media = cell_is_media,
             states = states.store.bytes().entries,
             bytes = states.store.bytes().state_bytes,
             "published a stored state"
@@ -2563,8 +2799,8 @@ impl Inner {
     /// checkpoint capture + turn-end promotion to RAM/SSD) is active.
     ///
     /// Enabled on direct BF16 paged CUDA (`!host_has_metal() && cuda_ops_available()`)
-    /// when native MTP is off (`!self.has_mtp`). Metal paths keep `pass_keys`
-    /// and prefill-only state publication 100% unchanged.
+    /// when native MTP is off (`!self.has_mtp`). Metal keeps prefill-only state
+    /// publication (see [`Self::metal_single_pass_prefix_enabled`]).
     pub fn design_b_bf16_enabled(&self) -> bool {
         !crate::accelerator::host_has_metal()
             && crate::accelerator::cuda_ops_available()
@@ -2581,6 +2817,56 @@ impl Inner {
             && self.decoder.host_prefill_scratch.is_none()
             && self.decoder.config.kv_format == crate::transformer::KvFormat::Bf16
             && !self.has_mtp
+    }
+
+    /// Whether single-pass Metal prefill checkpointing is active: omits
+    /// `<|im_start|>assistant` cuts from pass boundaries, walks pass ends from
+    /// `cached`, uses pass-invariant block keys, and captures any interior
+    /// `replay` checkpoint in-kernel via versioned `*_ckpt` Metal entrypoints.
+    ///
+    /// Metal `KvFormat::Int8` quantizes each token/head independently (no
+    /// cross-token block quantization), so pass-invariant prefix reuse across
+    /// kernel widths has bounded ~1 BF16-ULP equivalence (matching `qwen3_5`,
+    /// `inkling2`, and CUDA Design B; verified by
+    /// `metal_int8_cross_width_shared_leading_block_restore_parity`).
+    pub fn metal_single_pass_prefix_enabled(&self) -> bool {
+        let c = &self.decoder.config;
+        crate::accelerator::host_has_metal()
+            && crate::engine::persistence::compiled_forward_backend_available()
+            && crate::kernels::qwen4::metal::qwen4_metal_prefill_ckpt_supported()
+            && self.decoder.paged.is_some()
+            && self.decoder.weights.plan.direct
+            && !self.decoder.weights.plan.partial_direct_gate
+            && self
+                .decoder
+                .weights
+                .live
+                .promotions
+                .load(std::sync::atomic::Ordering::Acquire)
+                == 0
+            && self.decoder.host_prefill_scratch.is_none()
+            && !self.has_mtp
+            && self.decoder.gguf()
+            && self.decoder.weights.embedding_is_bf16()
+            && self.decoder.prefill_slice_size() > 0
+            && self
+                .decoder
+                .prefill_slice_size()
+                .is_multiple_of(prefix_state::BLOCK_ROWS)
+            && c.linear_conv_kernel_dim == 4
+            && c.gdn_metal_heads_supported()
+            && c.hc_count == 4
+            && c.ple_conv_kernel_size == 4
+            && c.ngram_size == 3
+            && c.hidden_size > 0
+            && c.hidden_size <= 4096
+            && c.hidden_size.is_multiple_of(64)
+            && c.indexer_compress_ratio > 0
+            && prefix_state::BLOCK_ROWS.is_multiple_of(c.indexer_compress_ratio)
+    }
+
+    fn pass_invariant_text_keys_enabled(&self) -> bool {
+        self.design_b_bf16_enabled() || self.metal_single_pass_prefix_enabled()
     }
 
     fn rolling_checkpoint_referenced(
@@ -3187,6 +3473,10 @@ impl Inner {
         self.decoder.set_capture_chunk_hidden(prev_capture);
         self.decoder.set_hidden_taps_skip_before_row(None);
         if result.is_err() {
+            let _ = self.decoder.take_prefill_ckpt();
+            if let Some(turn) = self.prefix_states.turns.get_mut(&seq) {
+                turn.single_pass_ckpt = false;
+            }
             stream.synchronize();
             if let Some(adapter) = &mut self.decoder.paged {
                 drain_paged_writes_before_release(adapter);
@@ -3361,12 +3651,28 @@ impl Inner {
                 }
                 None
             };
-            logits = Some(self.decoder.prefill_chunk_ahead(
+            let planned_end = base + chunk.len();
+            let interior = if embeddings.is_none() {
+                self.prefix_states
+                    .turns
+                    .get(&seq)
+                    .and_then(|turn| turn.interior_point(base, planned_end))
+            } else {
+                None
+            };
+            if let Some(point) = interior
+                && self.has_prefill_ckpt_headroom_for(seq)
+            {
+                self.decoder.arm_prefill_ckpt(point.row - base);
+            }
+            let pass_res = self.decoder.prefill_chunk_ahead(
                 chunk,
                 next,
                 embeddings.as_ref(),
                 project_final && end == tokens.len(),
-            )?);
+            );
+            let ckpt_caches = self.decoder.take_prefill_ckpt();
+            logits = Some(pass_res?);
             if self.mtp_tracking(seq) {
                 let hidden = self.decoder.last_chunk_hidden.clone();
                 self.observe_mtp_chunk(seq, chunk, &hidden)?;
@@ -3398,6 +3704,9 @@ impl Inner {
                 .turns
                 .get(&seq)
                 .is_some_and(|turn| turn.cold_pass(base, reached));
+            if let (Some(point), Some(ckpt_caches)) = (interior, ckpt_caches) {
+                self.reach_interior_prefix_point(seq, point.row, cut_ok, ckpt_caches);
+            }
             self.reach_prefix_point(seq, reached, cut_ok);
             start = end;
         }
@@ -3636,14 +3945,19 @@ impl HybridSchedulerBackend for Inner {
     }
     fn scheduled_turn_opened(&mut self, seq: SeqId) {
         self.draft_peer_opened(seq);
-        let first = self.open_turns.is_empty() && !self.exclusive_turn;
         if self.open_turns.insert(seq) {
-            self.open_turn(first);
+            self.open_turn();
         }
     }
     fn scheduled_turn_closed(&mut self, seq: SeqId) {
         self.media_specs.remove(&seq);
         self.prefill_runs.remove(&seq);
+        if self.active_seq == Some(seq) {
+            let _ = self.decoder.take_prefill_ckpt();
+        }
+        if let Some(turn) = self.prefix_states.turns.get_mut(&seq) {
+            turn.single_pass_ckpt = false;
+        }
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
         self.end_draft_turn(seq);
@@ -3677,15 +3991,15 @@ impl HybridSchedulerBackend for Inner {
             return 0;
         };
         let grid = self.decoder.prefill_slice_size();
-        let cuts = prefix_state::boundaries(tokens, &self.prefix_states.open);
-        let anchors = self.prefix_states.structural_anchors(tokens);
-        let pass_cuts = prefix_state::merge_cuts(&cuts, &anchors);
-        let ends = prefix_state::pass_ends(tokens.len(), &pass_cuts, |row| {
-            self.decoder.prefill_rows_at(row)
-        });
-        let keys = if self.design_b_bf16_enabled() {
+        let keys = if self.pass_invariant_text_keys_enabled() {
             prefix_state::bf16_text_keys(tokens)
         } else {
+            let cuts = prefix_state::boundaries(tokens, &self.prefix_states.open);
+            let anchors = self.prefix_states.structural_anchors(tokens);
+            let pass_cuts = prefix_state::merge_cuts(&cuts, &anchors);
+            let ends = prefix_state::pass_ends(tokens.len(), &pass_cuts, |row| {
+                self.decoder.prefill_rows_at(row)
+            });
             prefix_state::pass_keys(tokens, &ends, grid)
         };
         self.prefix_states
@@ -4108,6 +4422,15 @@ impl HybridSchedulerBackend for Inner {
                         .min(end.saturating_add(self.decoder.prefill_slice_size()));
                     let next = &source[end..next_end];
                     let project_logits = end == source.len();
+                    if let Some(point) = self
+                        .prefix_states
+                        .turns
+                        .get(&seq)
+                        .and_then(|turn| turn.interior_point(start, end))
+                        && self.has_prefill_ckpt_headroom_for(seq)
+                    {
+                        self.decoder.arm_prefill_ckpt(point.row - start);
+                    }
                     self.decoder.begin_resumable_prefill_pass(
                         chunk,
                         next,
@@ -4117,10 +4440,16 @@ impl HybridSchedulerBackend for Inner {
                 };
                 match run_outcome {
                     super::decoder::ResumablePrefillOutcome::Paused(run) => {
-                        self.prefill_runs.insert(seq, run);
+                        self.prefill_runs.insert(seq, *run);
                         Ok(ScheduledPrefillPass::Paused)
                     }
                     super::decoder::ResumablePrefillOutcome::Done(logits) => {
+                        let ckpt_caches = self.decoder.take_prefill_ckpt();
+                        let interior = self
+                            .prefix_states
+                            .turns
+                            .get(&seq)
+                            .and_then(|turn| turn.interior_point(start, end));
                         let chunk = &source[start..end];
                         if self.mtp_tracking(seq) {
                             let hidden = self.decoder.last_chunk_hidden.clone();
@@ -4133,6 +4462,9 @@ impl HybridSchedulerBackend for Inner {
                             .turns
                             .get(&seq)
                             .is_some_and(|turn| turn.cold_pass(start, end));
+                        if let (Some(point), Some(ckpt_caches)) = (interior, ckpt_caches) {
+                            self.reach_interior_prefix_point(seq, point.row, cut_ok, ckpt_caches);
+                        }
                         self.reach_prefix_point(seq, end, cut_ok);
                         self.close_prefill_owner(seq);
                         if end == source.len() {
@@ -4149,7 +4481,11 @@ impl HybridSchedulerBackend for Inner {
         self.decoder.set_capture_chunk_hidden(prev_capture);
         self.decoder.set_hidden_taps_skip_before_row(None);
         if outcome.is_err() {
+            let _ = self.decoder.take_prefill_ckpt();
             self.prefill_runs.remove(&seq);
+            if let Some(turn) = self.prefix_states.turns.get_mut(&seq) {
+                turn.single_pass_ckpt = false;
+            }
             let _ = self.decoder.pause_taps();
             stream.synchronize();
             if let Some(adapter) = &mut self.decoder.paged {
@@ -4239,6 +4575,7 @@ impl HybridSchedulerBackend for Inner {
             held: (self.rows.len() + usize::from(self.active_seq.is_some())) as u64 * row
                 + self.mtp.held_bytes(c)
                 + self.extra_draft_state_bytes()
+                + self.prefill_ckpt_held_bytes()
                 + self.prefix_states.bytes(),
         })
     }
@@ -4360,6 +4697,9 @@ impl HybridSchedulerBackend for Inner {
     }
     fn release_scheduled_cache(&mut self, seq: SeqId) -> Result<()> {
         self.prefill_runs.remove(&seq);
+        if self.active_seq == Some(seq) {
+            let _ = self.decoder.take_prefill_ckpt();
+        }
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
         if self.decoder.pending_tree_commit_owner() == Some(seq) {
@@ -4430,6 +4770,9 @@ impl HybridSchedulerBackend for Inner {
     ) -> Result<()> {
         self.media_specs.remove(&seq);
         self.prefill_runs.remove(&seq);
+        if self.active_seq == Some(seq) {
+            let _ = self.decoder.take_prefill_ckpt();
+        }
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
         if self.decoder.pending_tree_commit_owner() == Some(seq) {
@@ -4518,6 +4861,7 @@ impl HybridSchedulerBackend for Inner {
         self.mtp.release(seq);
         self.decoder.clear_gather_block_cache();
         if self.active_seq == Some(seq) {
+            let _ = self.decoder.take_prefill_ckpt();
             self.decoder.reset();
             self.active_seq = None;
             self.clear_saved_history();

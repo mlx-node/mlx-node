@@ -3156,21 +3156,33 @@ impl Store {
             }
         }
         slots.publish_identity();
+        if self.direct_fill_remaining == 0
+            && self.direct_error.is_none()
+            && !self.direct_fill_pending()
+        {
+            self.direct_fill = None;
+        }
     }
 
-    fn poll_direct_fills(&mut self) {
+    pub fn poll_direct_fills(&mut self) {
         loop {
             let Some(fill) = &self.direct_fill else {
                 return;
             };
             match fill.receiver.try_recv() {
                 Ok(message) => self.accept_direct_message(message),
-                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.direct_fill = None;
                     return;
                 }
             }
+        }
+        if self.direct_fill_remaining == 0
+            && self.direct_error.is_none()
+            && !self.direct_fill_pending()
+        {
+            self.direct_fill = None;
         }
     }
 
@@ -3181,6 +3193,10 @@ impl Store {
             return Ok(());
         }
         self.poll_direct_fills();
+        if self.direct_fill.is_none() && self.direct_error.is_none() && !self.direct_fill_pending()
+        {
+            return Ok(());
+        }
         if self.direct_fill.is_some()
             && self.direct_error.is_none()
             && self.direct_fill_remaining > 0
@@ -3297,6 +3313,27 @@ impl Store {
         self.plan.direct && self.direct_fill_pass
     }
 
+    /// Live readiness check: true when direct residency is active and either a
+    /// direct-fill error is latched or at least one allocated direct layer has
+    /// not yet published identity order. Returns `false` on partial stores,
+    /// NVFP4 direct stores with empty `slots`, and empty-slot unit fixtures.
+    pub fn direct_fill_pending(&self) -> bool {
+        self.plan.direct
+            && (self.direct_error.is_some()
+                || self.slots.values().any(|slots| !slots.identity_ready()))
+    }
+
+    /// Poll completed direct-fill messages and return whether direct fill is
+    /// no longer pending, clearing `direct_fill_pass` once ready.
+    pub fn refresh_direct_fill_ready(&mut self) -> bool {
+        self.poll_direct_fills();
+        let ready = !self.direct_fill_pending();
+        if ready {
+            self.direct_fill_pass = false;
+        }
+        ready
+    }
+
     /// The routed experts run on per-layer slots that can miss: a partial
     /// GGUF store whose slot count is settled above zero.
     pub fn slot_store(&self) -> bool {
@@ -3309,6 +3346,11 @@ impl Store {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn set_direct_fill_pass_for_test(&mut self, active: bool) {
         self.direct_fill_pass = active;
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_direct_error_for_test(&mut self, error: Option<String>) {
+        self.direct_error = error;
     }
 
     /// The load settled on its residency and read the dense banks: load any
@@ -3339,7 +3381,6 @@ impl Store {
         }
         Ok(())
     }
-
     /// The load settled on its residency and read the dense banks: build the
     /// MTP head's draft banks, then start any direct expert fill. A head the
     /// host cannot stage keeps its drafts on the row reader for the process.
@@ -3365,10 +3406,9 @@ impl Store {
     /// allocated and non-volatile until the model is released (Splash
     /// `ExpertStore` has no purgeable state and no timed purge).
     pub fn begin_turn(&mut self) -> Result<()> {
-        self.start_direct_fill()?;
-        self.direct_fill_pass =
-            self.plan.direct && self.slots.values().any(|slots| !slots.identity_ready());
-        Ok(())
+        let res = self.start_direct_fill();
+        self.direct_fill_pass = self.direct_fill_pending();
+        res
     }
 
     pub fn expert_slot_capacity(&mut self, experts: usize, top: usize) -> Result<usize> {

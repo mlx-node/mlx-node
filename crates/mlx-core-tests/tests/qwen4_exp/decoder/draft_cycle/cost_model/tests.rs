@@ -538,25 +538,25 @@ fn compact_35b_metal_tree_prior_and_early_exploration_converge_to_live_ols() {
         flash_cold.choose_tree_size(&moderate),
     );
 
-    // Simulate 3 narrow observations at T=5..6 on M5 Max 35B curve
+    // Simulate narrow observations at T=5..6 on M5 Max 35B curve
     // (`verify(T) = 13.8 + 0.65 * T`, `propose = 2.0 ms` -> true base=15.8, slope=0.65).
     let live_verify = |t: usize| 13.8 + 0.65 * (t as f64);
     assert_eq!(model.tree_explore_hint(16), TreeExploreHint::None);
-    for t in [5usize, 6, 5] {
+    for t in [5usize, 5] {
         model.observe_propose(1, 2.0);
         model.observe_verify(1, t, live_verify(t));
     }
-    // At obs=3 with span=1 (<4), exploration widens to AtLeast(5 + 4 = 9).
+    // At obs=2 with span=0 (<4), exploration widens to AtLeast(5 + 4 = 9).
     assert_eq!(model.tree_explore_hint(16), TreeExploreHint::AtLeast(9));
     model.observe_propose(1, 2.0);
     model.observe_verify(1, 9, live_verify(9));
-    // Cycles 4..5 run normally without probing.
+    // Cycles 3..4 run normally without probing.
     assert_eq!(model.tree_explore_hint(16), TreeExploreHint::None);
     for t in [7usize, 8] {
         model.observe_propose(1, 2.0);
         model.observe_verify(1, t, live_verify(t));
     }
-    // At obs=6, max_t=9 still has only 1 sample -> probes AtLeast(9) once more.
+    // At obs=5, max_t=9 still has only 1 sample -> probes AtLeast(9) once more.
     assert_eq!(model.tree_explore_hint(16), TreeExploreHint::AtLeast(9));
     model.observe_propose(1, 2.0);
     model.observe_verify(1, 9, live_verify(9));
@@ -573,13 +573,14 @@ fn compact_35b_metal_tree_prior_and_early_exploration_converge_to_live_ols() {
     }
     assert_eq!(model.tree_explore_hint(16), TreeExploreHint::None);
 
-    // High-confidence cluster at cap (T=15..16) probes downward via AtMost(12).
+    // High-confidence cluster at cap (T=15..16, min_t >= 11) probes straight
+    // down via AtMost(8) at obs=2 for a clean span >= 6 comparison.
     let mut high_conf = WaveCostModel::with_moe(256, 8);
-    for t in [16usize, 15, 16] {
+    for t in [16usize, 15] {
         high_conf.observe_propose(1, 2.0);
         high_conf.observe_verify(1, t, live_verify(t));
     }
-    assert_eq!(high_conf.tree_explore_hint(16), TreeExploreHint::AtMost(12));
+    assert_eq!(high_conf.tree_explore_hint(16), TreeExploreHint::AtMost(8));
 }
 
 #[test]

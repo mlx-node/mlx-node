@@ -109,7 +109,7 @@ impl Decoder {
         }
         let rows = x.shape_at(1)?;
         let width = c.hc_count * c.hidden_size;
-        if !(65..=65535).contains(&rows) || x.shape_at(2)? != width as i64 {
+        if !(17..=65535).contains(&rows) || x.shape_at(2)? != width as i64 {
             return Ok(None);
         }
         let down_key = self.key(
@@ -120,7 +120,8 @@ impl Decoder {
             &format!("{hc_hf}.block_inject_weight.weight"),
             &format!("{hc_gg}_inject.weight"),
         );
-        let want_quant = crate::kernels::qwen4::metal::prefill_int8_available()
+        let want_quant = rows > 64
+            && crate::kernels::qwen4::metal::prefill_int8_available()
             && self
                 .weights
                 .resident_bank(&down_key)
@@ -325,7 +326,7 @@ impl Decoder {
         let mut pre_quant: Option<crate::kernels::qwen4::metal::QuantizedPrefillInput> = None;
         let mut pre_inject: Option<MxArray> = None;
         let n = if let Some(normed) = normed {
-            if rows > 64
+            if rows >= 17
                 && self.gguf()
                 && c.hc_count == 4
                 && !crate::accelerator::cuda_ops_available()
@@ -694,8 +695,9 @@ impl Decoder {
     }
 
     /// Fuses residual injection with the next hyper-connection's prefill
-    /// prologue (`inject_norm` + per-64 INT8 quantize + BF16 `hc_inject + scale`)
-    /// when `M > 64` on Metal, falling back seamlessly to [`Self::inject_for_hyper`].
+    /// prologue (`inject_norm` + BF16 `hc_inject + scale`, plus per-64 INT8
+    /// quantize when `M > 64`) for `M >= 17` on Metal, falling back seamlessly
+    /// to [`Self::inject_for_hyper`].
     #[allow(clippy::too_many_arguments)]
     pub(super) fn inject_for_hc_prologue(
         &mut self,

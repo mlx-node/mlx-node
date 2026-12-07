@@ -494,6 +494,9 @@ pub struct Decoder {
     cuda_verify_gdn_tape: Option<Vec<Option<VerifyGdnLayerTape>>>,
     /// Armed during `verify_chunk_deferred`; populated by `prefill_group_inner`.
     cuda_verify_row_caches: Option<Vec<Vec<LayerCache>>>,
+    /// Armed during single-pass Metal prefill checkpointing: `(local_ckpt, ckpt_caches)`
+    /// populated per-layer in-kernel at `local_ckpt = point.row - base`.
+    prefill_ckpt: Option<(usize, Vec<LayerCache>)>,
     /// Carried final window + fused `output_hc_norm` output from a verify pass
     /// so `verify_chunk*` avoids slicing+re-concatenating `last_chunk_hidden`.
     cuda_verify_final_window: Option<MxArray>,
@@ -746,6 +749,7 @@ impl Decoder {
             metal_pending_gdn: vec![None; config.num_hidden_layers],
             cuda_verify_gdn_tape: None,
             cuda_verify_row_caches: None,
+            prefill_ckpt: None,
             cuda_gdn_scale_dt: Default::default(),
             ple_meta: Vec::new(),
             ple_chain_parents: [const { None }; 8],
@@ -856,6 +860,39 @@ impl Decoder {
         capture: ChunkHiddenCapture,
     ) -> ChunkHiddenCapture {
         std::mem::replace(&mut self.capture_chunk_hidden, capture)
+    }
+
+    pub(super) fn arm_prefill_ckpt(&mut self, local_ckpt: usize) {
+        self.prefill_ckpt = Some((
+            local_ckpt,
+            (0..self.config.num_hidden_layers)
+                .map(|_| LayerCache::default())
+                .collect(),
+        ));
+    }
+
+    pub(super) fn take_prefill_ckpt(&mut self) -> Option<Vec<LayerCache>> {
+        self.prefill_ckpt.take().map(|(_, caches)| caches)
+    }
+
+    pub(super) fn clear_prefill_ckpt(&mut self) {
+        self.prefill_ckpt = None;
+    }
+
+    pub(super) fn prefill_ckpt_row(&self) -> Option<usize> {
+        self.prefill_ckpt.as_ref().map(|(row, _)| *row)
+    }
+
+    pub(super) fn has_prefill_ckpt(&self) -> bool {
+        self.prefill_ckpt.is_some()
+    }
+
+    pub(super) fn pending_ckpt_arrays(&self) -> Vec<&MxArray> {
+        self.prefill_ckpt
+            .as_ref()
+            .map_or_else(Vec::new, |(_, caches)| {
+                caches.iter().flat_map(LayerCache::arrays).collect()
+            })
     }
 
     /// Borrowed static embedding tensor name when `self.scope` is empty,
@@ -1025,6 +1062,7 @@ impl Decoder {
         *self.rotary_cos_sin_cache.borrow_mut() = None;
         *self.sparse_qsa_meta_cache.borrow_mut() = None;
         self.clear_cuda_deferred_gdn();
+        self.prefill_ckpt = None;
         self.caches = state.caches;
         self.history = state.history;
         self.positions = state.positions;
@@ -1134,6 +1172,26 @@ impl Decoder {
             return Ok(None);
         }
         self.flush_pending_tree_commit("qwen4::decoder::cell")?;
+        self.settle_cuda_pending_gdn()?;
+        self.settle_metal_pending_gdn()?;
+        Self::cell_from_caches(&self.caches, grid, false, 0, Vec::new(), 0, false)
+    }
+
+    /// Snapshot a pure-text prefix cell during a media turn at a block
+    /// boundary strictly before `first_image_start`, where `self.positions`,
+    /// `self.rope_delta`, and `self.media_digests` may already be pre-populated
+    /// for upcoming image passes even though every processed row in
+    /// `[0..self.history.len())` was pure text with 1D `[pos; 3]` positions.
+    ///
+    /// Caller MUST verify that no image token lies in `[0..self.history.len())`.
+    pub(super) fn cell_pre_image_text(
+        &mut self,
+        grid: usize,
+    ) -> Result<Option<super::prefix_state::Cell>> {
+        if self.paged.is_none() {
+            return Ok(None);
+        }
+        self.flush_pending_tree_commit("qwen4::decoder::cell_pre_image_text")?;
         self.settle_cuda_pending_gdn()?;
         self.settle_metal_pending_gdn()?;
         Self::cell_from_caches(&self.caches, grid, false, 0, Vec::new(), 0, false)
@@ -1278,7 +1336,7 @@ impl Decoder {
     }
 
     /// macOS forward-headroom check throttled on fully resident direct loads:
-    /// checks wave 0 and every 64th wave when `plan.direct && !direct_fill_pass()`
+    /// checks wave 0 and every 64th wave when `plan.direct && !direct_fill_pending()`
     /// so verify waves do not invoke Mach VM syscalls (`host_statistics64` +
     /// `sysctl`) while the GPU is idle. Non-direct and direct-fill loads still
     /// check every wave.
@@ -1286,7 +1344,7 @@ impl Decoder {
         if !cfg!(target_os = "macos") {
             return Ok(());
         }
-        if self.weights.plan.direct && !self.weights.direct_fill_pass() {
+        if self.weights.plan.direct && !self.weights.direct_fill_pending() {
             if !self.verify_headroom_wave.is_multiple_of(64) {
                 self.verify_headroom_wave = self.verify_headroom_wave.wrapping_add(1);
                 return Ok(());
@@ -1386,7 +1444,7 @@ impl Decoder {
 
     /// Flush any deferred Metal solo tree-commit arrays and dirty KV/index pool
     /// writes in one barrier before crossing any boundary.
-    pub(in super::super) fn flush_pending_tree_commit(&mut self, ctx: &str) -> Result<()> {
+    pub fn flush_pending_tree_commit(&mut self, ctx: &str) -> Result<()> {
         self.drain_pending_tree_commit(ctx, false)
     }
 
@@ -1450,6 +1508,7 @@ impl Decoder {
         *self.rotary_cos_sin_cache.borrow_mut() = None;
         *self.sparse_qsa_meta_cache.borrow_mut() = None;
         self.clear_cuda_deferred_gdn();
+        self.prefill_ckpt = None;
         self.cuda_pending_gdn = vec![None; self.config.num_hidden_layers];
         self.metal_pending_gdn = vec![None; self.config.num_hidden_layers];
         self.verification = None;

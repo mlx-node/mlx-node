@@ -81,6 +81,7 @@ mod prefix_disk {
 mod prefix_state {
     mod tests;
 }
+mod regime3_fused_topk_tests;
 mod route_plan {
     mod tests;
 }
@@ -88,6 +89,7 @@ mod route_replay;
 mod row_fetch {
     mod tests;
 }
+mod single_pass_ckpt_tests;
 mod step5c_mtp_auto_tests;
 mod support;
 mod tests;

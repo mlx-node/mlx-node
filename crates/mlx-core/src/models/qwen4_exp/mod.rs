@@ -497,10 +497,11 @@ impl Inner {
         self.max_context
             .unwrap_or_else(|| self.decoder.config.served_context_tokens())
     }
-    /// The first turn after an idle gap resumes the banks' direct fill.
-    /// Admissions beside an open turn share it.
-    fn open_turn(&mut self, first: bool) {
-        if first && let Err(error) = self.decoder.weights.begin_turn() {
+    /// Every newly opened turn polls/resumes direct fill and refreshes
+    /// `direct_fill_pass` and the prefill window so an overlapping turn opened
+    /// after direct fill finishes never inherits a sticky `direct_fill_pass`.
+    fn open_turn(&mut self) {
+        if let Err(error) = self.decoder.weights.begin_turn() {
             tracing::warn!("qwen4 residency: direct fill not resumed: {error}");
         }
         self.decoder.refresh_prefill_window();
@@ -776,7 +777,8 @@ impl ChatBackend for Inner {
             crate::engine::plan::DecoderPlan::Speculative(
                 crate::engine::plan::SpeculativeKind::DraftModel
             )
-        ) && self.exclusive_draft_eligible();
+        ) && self.decoder.weights.refresh_direct_fill_ready()
+            && self.exclusive_draft_eligible();
         if arm_draft {
             self.arm_exclusive_draft_turn()?;
         }
@@ -995,7 +997,7 @@ impl ChatBackend for Inner {
             self.close_turns();
         } else if self.open_turns.is_empty() && !self.exclusive_turn {
             self.exclusive_turn = true;
-            self.open_turn(true);
+            self.open_turn();
         }
         self.decoder.cancelled = flag;
     }

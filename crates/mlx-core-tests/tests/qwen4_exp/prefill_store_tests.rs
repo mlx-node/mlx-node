@@ -2444,3 +2444,72 @@ fn compact_f32_embedding_gguf_stays_on_ordinary_prefill_with_ready_expert_banks(
         "ordinary prefill logits must be finite"
     );
 }
+
+/// Direct-identity prefill lowers its minimum window from 256 down to 2 so
+/// short prefills and Pass-2 tails (`2..=255`) skip per-layer attention/MLP
+/// command-buffer barriers while matching the ordinary (`DeviceRouteMode::Off`)
+/// path bit-for-bit. Partial-slot (`Tentative`) stores retain the 256 floor.
+#[test]
+fn direct_identity_prefill_admits_short_windows_and_matches_ordinary_bits() {
+    if !tentative_kernels_available() {
+        eprintln!("skipped: no tentative prefill kernels on this machine");
+        return;
+    }
+    use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
+    let _host = memory::scoped_fixture_host();
+
+    for len in [2usize, 16, 29, 64] {
+        let tokens = prompt(len);
+        let mut direct = super::lanes::direct_inner();
+        let mut partial = super::route_step::moe_shape_inner(12);
+        let c = direct.decoder.config.clone();
+        let all: Vec<u32> = (0..c.num_experts as u32).collect();
+        direct.activate_paged_seq(1).unwrap();
+        partial.activate_paged_seq(1).unwrap();
+        super::route_step::fill_slots(&mut partial.decoder, &all);
+        assert!(
+            direct
+                .decoder
+                .weights
+                .direct_identity_ready(c.num_hidden_layers)
+                && !direct.decoder.weights.direct_fill_pending()
+        );
+        assert!(
+            partial
+                .decoder
+                .weights
+                .prefill_device_slots_ready(c.num_hidden_layers)
+                && !partial.decoder.weights.plan.direct
+        );
+
+        direct.decoder.tentative_commits.clear();
+        partial.decoder.tentative_commits.clear();
+        direct.decoder.submit_log.borrow_mut().clear();
+        partial.decoder.submit_log.borrow_mut().clear();
+
+        let got = direct.decoder.prefill_chunk(&tokens, None, true).unwrap();
+        let want = partial.decoder.prefill_chunk(&tokens, None, true).unwrap();
+
+        assert_eq!(
+            direct.decoder.tentative_commits,
+            [1],
+            "M={len}: direct-identity prefill must enter DirectIdentity below 256"
+        );
+        assert!(
+            partial.decoder.tentative_commits.is_empty(),
+            "M={len}: partial-slot tentative prefill must retain the 256 floor"
+        );
+        let direct_submits = direct.decoder.submit_log.borrow().len();
+        let partial_submits = partial.decoder.submit_log.borrow().len();
+        assert!(
+            direct_submits < partial_submits,
+            "M={len}: DirectIdentity must eliminate per-layer submits ({direct_submits} vs {partial_submits})"
+        );
+        assert_same_bits(&got, &want, &format!("DirectIdentity M={len} logits"));
+        super::route_step::assert_same_decoder_state(
+            &mut direct.decoder,
+            &mut partial.decoder,
+            &format!("DirectIdentity M={len} state"),
+        );
+    }
+}

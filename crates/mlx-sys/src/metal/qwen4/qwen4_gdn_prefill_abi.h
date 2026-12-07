@@ -22,6 +22,7 @@ struct Qwen4GdnPrefillParams {
   uint32_t z_stride_t;     // token stride in elements for z
   uint32_t a_is_bf16;      // 1 = BF16 a/b (skip F32 casts), 0 = FP32 a/b
   float eps;               // rms_norm_eps (1e-6)
-  uint32_t pad[2];
+  uint32_t use_wy_nax;     // 1 = emit raw g_log for wy_scan_nax, 0 = exp(g_log) for scan
+  uint32_t ckpt_row;       // 0 = off; else in-pass checkpoint row (0 < ckpt_row < T, ckpt_row % 16 == 0)
 };
 static_assert(sizeof(Qwen4GdnPrefillParams) == 64, "Qwen4GdnPrefillParams ABI");

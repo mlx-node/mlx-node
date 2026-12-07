@@ -24,6 +24,7 @@ struct Qwen4PleConvParams {
   uint32_t fuse_residual; // 0 or 1 (+ x[t, c])
   uint32_t kernel_size;   // 4
   uint32_t dilation;      // 3 (keep = (4 - 1) * 3 = 9)
-  uint32_t pad[2];
+  uint32_t ckpt_row;      // 0 = off; else in-pass checkpoint row (0 < ckpt_row < rows)
+  uint32_t pad;
 };
 static_assert(sizeof(Qwen4PleConvParams) == 32, "Qwen4PleConvParams ABI");

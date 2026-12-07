@@ -2,7 +2,7 @@
 // Compiled into `paged_attn.metallib` with `-fno-fast-math` (0 JIT).
 //
 // Exact `qwen4_exp` math contract (matches `gdn_verify_batch.metal:4-20`):
-//   1. `qwen4_gdn_prefill_prologue_conv`:
+//   1. `qwen4_gdn_prefill_prologue_conv` (`_ckpt` for in-pass checkpointing):
 //      - 4-tap causal depthwise conv (`vec` outer, `t` inner for `conv_w` L1 reuse)
 //        with `#pragma clang fp contract(off)` + `reassociate(off)`, BF16 SiLU
 //      - Q/K L2 norm: `divisor = precise::sqrt(acc + 1e-6f)`,
@@ -11,7 +11,7 @@
 //        `decay = precise::exp(softplus * scale)`, FP32 `beta = precise_sigmoid_f32(b)`
 //      - Accepts BF16 or FP32 `a`/`b` (`a_is_bf16`) and strided `qkv`/`a`/`b` views
 //      - Writes `history_out [3, W]` directly at `t == 0` (handles `T < 3` cleanly)
-//   2. `qwen4_gdn_prefill_scan`:
+//   2. `qwen4_gdn_prefill_scan` / `qwen4_gdn_prefill_wy_scan_nax` (`_ckpt` variants):
 //      - 16 state rows/TG (128 threads = 4 SGs, 384 TGs for Hv=48, Dv=128)
 //      - `Block = 16` double-buffered TG staging (17,536 B TG SRAM), overlapped prefetch
 //      - FP32 `beta`, bit-exact `(s0+s1)+(s2+s3)` + 3 XOR-shuffles (`1, 2, 4`)
@@ -78,30 +78,35 @@ __attribute__((always_inline)) inline bfloat4 qwen4_gdn_load_bf4(
   return bfloat4(base[idx], base[idx + 1ul], base[idx + 2ul], base[idx + 3ul]);
 }
 
-} // namespace
+struct GdnScanShared {
+  // 17,536 B threadgroup staging: pre-widened float4 k/q (16 KiB), float4 v
+  // (1 KiB), and scalar FP32 gates (128 B).
+  float4 k_sh[kGdnScanBlock * (kGdnDk / 4u)];
+  float4 q_sh[kGdnScanBlock * (kGdnDk / 4u)];
+  float4 v_sh[kGdnScanBlock * (kGdnScanRows / 4u)];
+  float g_sh[kGdnScanBlock];
+  float beta_sh[kGdnScanBlock];
+};
 
-// Grid: (ceil(max((2*Hk + Hv) * ceil(T / kGdnPrologueTileT) * 32, T * Hv) / 256), 1, 1), TG: (256, 1, 1).
-// Each simdgroup streams a contiguous temporal tile of `kGdnPrologueTileT` tokens
-// over 4 contiguous channels/lane (`bfloat4`), keeping the 3-tap causal history
-// window in registers so `qkv` is read 1x coalesced instead of 4x strided.
-[[kernel, max_total_threads_per_threadgroup(256)]] void
-qwen4_gdn_prefill_prologue_conv(
-    const device bfloat* qkv [[buffer(0)]],
-    const device float* conv_w [[buffer(1)]],
-    const device bfloat* history [[buffer(2)]],
-    const device uchar* a_raw [[buffer(3)]],
-    const device uchar* b_raw [[buffer(4)]],
-    const device float* scale [[buffer(5)]],
-    const device float* dt [[buffer(6)]],
-    device bfloat* qn [[buffer(7)]],
-    device bfloat* kn [[buffer(8)]],
-    device bfloat* v_out [[buffer(9)]],
-    device float* g [[buffer(10)]],
-    device float* beta [[buffer(11)]],
-    device bfloat* history_out [[buffer(12)]],
-    constant Qwen4GdnPrefillParams& p [[buffer(13)]],
-    uint gid [[thread_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]) {
+template <bool EmitCkpt>
+__attribute__((always_inline)) inline void qwen4_gdn_prefill_prologue_conv_impl(
+    const device bfloat* qkv,
+    const device float* conv_w,
+    const device bfloat* history,
+    const device uchar* a_raw,
+    const device uchar* b_raw,
+    const device float* scale,
+    const device float* dt,
+    device bfloat* qn,
+    device bfloat* kn,
+    device bfloat* v_out,
+    device float* g,
+    device float* beta,
+    device bfloat* history_out,
+    device bfloat* history_ckpt,
+    constant Qwen4GdnPrefillParams& p,
+    uint gid,
+    uint lane) {
   const uint T = p.T;
   const uint Hk = p.hk;
   const uint Hv = p.hv;
@@ -214,6 +219,15 @@ qwen4_gdn_prefill_prologue_conv(
       *reinterpret_cast<device bfloat4*>(history_out + 1ul * ulong(W) + ulong(ch0)) = x1;
       *reinterpret_cast<device bfloat4*>(history_out + 2ul * ulong(W) + ulong(ch0)) = x2;
     }
+    if constexpr (EmitCkpt) {
+      if (p.ckpt_row != 0u && t_end == p.ckpt_row) {
+        *reinterpret_cast<device bfloat4*>(history_ckpt + 0ul * ulong(W) + ulong(ch0)) = x0;
+        *reinterpret_cast<device bfloat4*>(history_ckpt + 1ul * ulong(W) + ulong(ch0)) = x1;
+        *reinterpret_cast<device bfloat4*>(history_ckpt + 2ul * ulong(W) + ulong(ch0)) = x2;
+      }
+    } else {
+      (void)history_ckpt;
+    }
   }
 
   if (gid < T * Hv) {
@@ -231,27 +245,28 @@ qwen4_gdn_prefill_prologue_conv(
     const float softplus = metal::max(ax, 0.0f) +
         qwen4_gdn_log1p(metal::precise::exp(-metal::abs(ax)));
     const float g_log = softplus * scale[hv_idx];
-    g[gid] = (p.pad[0] != 0u) ? g_log : metal::precise::exp(g_log);
+    g[gid] = (p.use_wy_nax != 0u) ? g_log : metal::precise::exp(g_log);
     beta[gid] = qwen4_gdn_precise_sigmoid_f32(b_val);
   }
 }
 
-// Grid: (Hv * (128 / 16), 1, 1) = (384, 1, 1), TG: (128, 1, 1) (4 SGs).
-[[kernel, max_total_threads_per_threadgroup(128)]] void
-qwen4_gdn_prefill_scan(
-    const device bfloat* qn [[buffer(0)]],
-    const device bfloat* kn [[buffer(1)]],
-    const device bfloat* v [[buffer(2)]],
-    const device float* g [[buffer(3)]],
-    const device float* beta [[buffer(4)]],
-    const device float* state_in [[buffer(5)]],
-    device bfloat* out [[buffer(6)]],
-    device float* state_out [[buffer(7)]],
-    constant Qwen4GdnPrefillParams& p [[buffer(8)]],
-    uint group [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+template <bool EmitCkpt>
+__attribute__((always_inline)) inline void qwen4_gdn_prefill_scan_impl(
+    const device bfloat* qn,
+    const device bfloat* kn,
+    const device bfloat* v,
+    const device float* g,
+    const device float* beta,
+    const device float* state_in,
+    device bfloat* out,
+    device float* state_out,
+    device float* state_ckpt,
+    constant Qwen4GdnPrefillParams& p,
+    threadgroup GdnScanShared& sh,
+    uint group,
+    uint tid,
+    uint sg,
+    uint lane) {
   constexpr uint Rows = kGdnScanRows;
   constexpr uint Threads = kGdnScanThreads;
   constexpr uint Block = kGdnScanBlock;
@@ -268,13 +283,11 @@ qwen4_gdn_prefill_scan(
       Block * Rows == 32u * 8u,
       "first simdgroup stages the value block");
 
-  // 17,536 B threadgroup staging: pre-widened float4 k/q (16 KiB), float4 v
-  // (1 KiB), and scalar FP32 gates (128 B).
-  threadgroup float4 k_sh[Block * (kGdnDk / 4u)];
-  threadgroup float4 q_sh[Block * (kGdnDk / 4u)];
-  threadgroup float4 v_sh[Block * (Rows / 4u)];
-  threadgroup float g_sh[Block];
-  threadgroup float beta_sh[Block];
+  threadgroup float4* k_sh = sh.k_sh;
+  threadgroup float4* q_sh = sh.q_sh;
+  threadgroup float4* v_sh = sh.v_sh;
+  threadgroup float* g_sh = sh.g_sh;
+  threadgroup float* beta_sh = sh.beta_sh;
 
   const uint T = p.T;
   const uint Hk = p.hk;
@@ -458,6 +471,18 @@ qwen4_gdn_prefill_scan(
             ulong(row_base + row)] = bfloat(out_val);
       }
     }
+    if constexpr (EmitCkpt) {
+      if (p.ckpt_row != 0u && (start + count) == p.ckpt_row) {
+        device float4* st_ckpt =
+            reinterpret_cast<device float4*>(state_ckpt + state_offset);
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+          st_ckpt[c] = state[c];
+        }
+      }
+    } else {
+      (void)state_ckpt;
+    }
     if (more) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
       stage();
@@ -471,6 +496,103 @@ qwen4_gdn_prefill_scan(
   for (uint c = 0u; c < 4u; ++c) {
     st_out[c] = state[c];
   }
+}
+
+} // namespace
+
+// Grid: (ceil(max((2*Hk + Hv) * ceil(T / kGdnPrologueTileT) * 32, T * Hv) / 256), 1, 1), TG: (256, 1, 1).
+// Each simdgroup streams a contiguous temporal tile of `kGdnPrologueTileT` tokens
+// over 4 contiguous channels/lane (`bfloat4`), keeping the 3-tap causal history
+// window in registers so `qkv` is read 1x coalesced instead of 4x strided.
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+qwen4_gdn_prefill_prologue_conv(
+    const device bfloat* qkv [[buffer(0)]],
+    const device float* conv_w [[buffer(1)]],
+    const device bfloat* history [[buffer(2)]],
+    const device uchar* a_raw [[buffer(3)]],
+    const device uchar* b_raw [[buffer(4)]],
+    const device float* scale [[buffer(5)]],
+    const device float* dt [[buffer(6)]],
+    device bfloat* qn [[buffer(7)]],
+    device bfloat* kn [[buffer(8)]],
+    device bfloat* v_out [[buffer(9)]],
+    device float* g [[buffer(10)]],
+    device float* beta [[buffer(11)]],
+    device bfloat* history_out [[buffer(12)]],
+    constant Qwen4GdnPrefillParams& p [[buffer(13)]],
+    uint gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  qwen4_gdn_prefill_prologue_conv_impl<false>(
+      qkv, conv_w, history, a_raw, b_raw, scale, dt, qn, kn, v_out, g, beta,
+      history_out, nullptr, p, gid, lane);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+qwen4_gdn_prefill_prologue_conv_ckpt(
+    const device bfloat* qkv [[buffer(0)]],
+    const device float* conv_w [[buffer(1)]],
+    const device bfloat* history [[buffer(2)]],
+    const device uchar* a_raw [[buffer(3)]],
+    const device uchar* b_raw [[buffer(4)]],
+    const device float* scale [[buffer(5)]],
+    const device float* dt [[buffer(6)]],
+    device bfloat* qn [[buffer(7)]],
+    device bfloat* kn [[buffer(8)]],
+    device bfloat* v_out [[buffer(9)]],
+    device float* g [[buffer(10)]],
+    device float* beta [[buffer(11)]],
+    device bfloat* history_out [[buffer(12)]],
+    constant Qwen4GdnPrefillParams& p [[buffer(13)]],
+    device bfloat* history_ckpt [[buffer(14)]],
+    uint gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  qwen4_gdn_prefill_prologue_conv_impl<true>(
+      qkv, conv_w, history, a_raw, b_raw, scale, dt, qn, kn, v_out, g, beta,
+      history_out, history_ckpt, p, gid, lane);
+}
+
+// Grid: (Hv * (128 / 16), 1, 1) = (384, 1, 1), TG: (128, 1, 1) (4 SGs).
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+qwen4_gdn_prefill_scan(
+    const device bfloat* qn [[buffer(0)]],
+    const device bfloat* kn [[buffer(1)]],
+    const device bfloat* v [[buffer(2)]],
+    const device float* g [[buffer(3)]],
+    const device float* beta [[buffer(4)]],
+    const device float* state_in [[buffer(5)]],
+    device bfloat* out [[buffer(6)]],
+    device float* state_out [[buffer(7)]],
+    constant Qwen4GdnPrefillParams& p [[buffer(8)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup GdnScanShared sh;
+  qwen4_gdn_prefill_scan_impl<false>(
+      qn, kn, v, g, beta, state_in, out, state_out, nullptr, p, sh, group, tid,
+      sg, lane);
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+qwen4_gdn_prefill_scan_ckpt(
+    const device bfloat* qn [[buffer(0)]],
+    const device bfloat* kn [[buffer(1)]],
+    const device bfloat* v [[buffer(2)]],
+    const device float* g [[buffer(3)]],
+    const device float* beta [[buffer(4)]],
+    const device float* state_in [[buffer(5)]],
+    device bfloat* out [[buffer(6)]],
+    device float* state_out [[buffer(7)]],
+    constant Qwen4GdnPrefillParams& p [[buffer(8)]],
+    device float* state_ckpt [[buffer(9)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup GdnScanShared sh;
+  qwen4_gdn_prefill_scan_impl<true>(
+      qn, kn, v, g, beta, state_in, out, state_out, state_ckpt, p, sh, group,
+      tid, sg, lane);
 }
 
 // ============================================================================
@@ -494,7 +616,7 @@ qwen4_gdn_prefill_scan(
 //     M5 Max, cutting 30-layer GDN prefill by ~1.80x (`17.7 ms -> 9.8 ms` at
 //     `T=2048`, `36.2 ms -> 19.9 ms` at `T=4096`, `71.6 ms -> 39.7 ms` at `T=8192`).
 //
-// ABI: `p.pad[0] != 0` makes `prologue_conv` emit raw `g_log` directly.
+// ABI: `p.use_wy_nax != 0` makes `prologue_conv` emit raw `g_log` directly.
 // ============================================================================
 #if __METAL_VERSION__ >= 400
 constant constexpr uint kGdnWyBt = 16u;
@@ -927,23 +1049,35 @@ GDN_INLINE GdnF32Frag gdn_inv16_raw_f32(
   return T_raw;
 }
 
-} // namespace
+struct GdnWyScanShared {
+  // 15,200 B (14.84 KiB < 16 KiB) TG SRAM -> 2 TGs/core = 80 concurrent TGs on 40 cores.
+  alignas(16) float Red_sh[4u * 3u * 256u]; // 12,288 B (4 slots x 3 non-owner SGs)
+  alignas(16) half Mat_sh[5u * 256u];       //  2,560 B (T, Td, QKt, dh0, dh1)
+  float g_sh[kGdnWyBt];
+  float gamma_rel_sh[kGdnWyBt];
+  float beta_sh[kGdnWyBt];
+  float exp_grel_sh[kGdnWyBt];
+  float exp_suf_sh[kGdnWyBt];
+  // [0]=exp_g0, [1]=d_end, [2]=g_rel_end, [3]=d_s0, [4]=d_s1
+  float chunk_meta_sh[8u];
+};
 
-// Grid: (1, 4, Hv), TG: (32, 4, 1) (4 cooperative SGs = 32 Dv rows x 128 Dk cols per TG).
-[[kernel, max_total_threads_per_threadgroup(128)]] void
-qwen4_gdn_prefill_wy_scan_nax(
-    const device bfloat* qn [[buffer(0)]],
-    const device bfloat* kn [[buffer(1)]],
-    const device bfloat* v [[buffer(2)]],
-    const device float* g_log [[buffer(3)]],
-    const device float* beta [[buffer(4)]],
-    const device float* state_in [[buffer(5)]],
-    device bfloat* out [[buffer(6)]],
-    device float* state_out [[buffer(7)]],
-    constant Qwen4GdnPrefillParams& p [[buffer(8)]],
-    uint3 group [[threadgroup_position_in_grid]],
-    uint3 lid [[thread_position_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+template <bool EmitCkpt>
+GDN_INLINE void qwen4_gdn_prefill_wy_scan_nax_impl(
+    const device bfloat* qn,
+    const device bfloat* kn,
+    const device bfloat* v,
+    const device float* g_log,
+    const device float* beta,
+    const device float* state_in,
+    device bfloat* out,
+    device float* state_out,
+    device float* state_ckpt,
+    constant Qwen4GdnPrefillParams& p,
+    threadgroup GdnWyScanShared& sh,
+    uint3 group,
+    uint3 lid,
+    uint lane) {
   const uint sg = lid.y; // 0..3 -> owns Dk columns [sg*32 .. sg*32 + 31]
   const uint hv_idx = group.z;
   const uint dv_tg = group.y * 32u; // 0, 32, 64, 96 (v_slices = 4)
@@ -961,16 +1095,14 @@ qwen4_gdn_prefill_wy_scan_nax(
   const ushort fm0 = sc.y;
   const uint fm1 = uint(fm0) + 8u;
 
-  // 15,200 B (14.84 KiB < 16 KiB) TG SRAM -> 2 TGs/core = 80 concurrent TGs on 40 cores.
-  alignas(16) threadgroup float Red_sh[4u * 3u * 256u]; // 12,288 B (4 slots x 3 non-owner SGs)
-  alignas(16) threadgroup half Mat_sh[5u * 256u];       //  2,560 B (T, Td, QKt, dh0, dh1)
-  threadgroup float g_sh[kGdnWyBt];
-  threadgroup float gamma_rel_sh[kGdnWyBt];
-  threadgroup float beta_sh[kGdnWyBt];
-  threadgroup float exp_grel_sh[kGdnWyBt];
-  threadgroup float exp_suf_sh[kGdnWyBt];
-  // [0]=exp_g0, [1]=d_end, [2]=g_rel_end, [3]=d_s0, [4]=d_s1
-  threadgroup float chunk_meta_sh[8u];
+  threadgroup float* Red_sh = sh.Red_sh;
+  threadgroup half* Mat_sh = sh.Mat_sh;
+  threadgroup float* g_sh = sh.g_sh;
+  threadgroup float* gamma_rel_sh = sh.gamma_rel_sh;
+  threadgroup float* beta_sh = sh.beta_sh;
+  threadgroup float* exp_grel_sh = sh.exp_grel_sh;
+  threadgroup float* exp_suf_sh = sh.exp_suf_sh;
+  threadgroup float* chunk_meta_sh = sh.chunk_meta_sh;
 
   // Load exact FP32 state slice S[2][2] (32 V-rows x 32 K-cols = 4 frags = 32 floats/lane).
   GdnF32Frag S[2][2];
@@ -1238,6 +1370,26 @@ qwen4_gdn_prefill_wy_scan_nax(
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     process_chunk(t, kGdnWyBt, metal::false_type{});
+    if constexpr (EmitCkpt) {
+      if (p.ckpt_row != 0u && (t + kGdnWyBt) == p.ckpt_row) {
+        #pragma unroll
+        for (uint vb = 0u; vb < 2u; ++vb) {
+          const ulong row_base =
+              (ulong(hv_idx) * ulong(kGdnDv) + ulong(dv_tg + vb * 16u)) * ulong(kGdnDk);
+          #pragma unroll
+          for (uint kb = 0u; kb < 2u; ++kb) {
+            const ulong col = ulong(k_sg + kb * 16u + fn0);
+            device float* s_dst = state_ckpt + row_base + col;
+            *reinterpret_cast<device float4*>(s_dst + ulong(fm0) * ulong(kGdnDk)) =
+                float4(S[vb][kb][0], S[vb][kb][1], S[vb][kb][2], S[vb][kb][3]);
+            *reinterpret_cast<device float4*>(s_dst + ulong(fm1) * ulong(kGdnDk)) =
+                float4(S[vb][kb][4], S[vb][kb][5], S[vb][kb][6], S[vb][kb][7]);
+          }
+        }
+      }
+    } else {
+      (void)state_ckpt;
+    }
   }
   if (t < T) {
     if (t > 0u) {
@@ -1261,6 +1413,50 @@ qwen4_gdn_prefill_wy_scan_nax(
           float4(S[vb][kb][4], S[vb][kb][5], S[vb][kb][6], S[vb][kb][7]);
     }
   }
+}
+
+} // namespace
+
+// Grid: (1, 4, Hv), TG: (32, 4, 1) (4 cooperative SGs = 32 Dv rows x 128 Dk cols per TG).
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+qwen4_gdn_prefill_wy_scan_nax(
+    const device bfloat* qn [[buffer(0)]],
+    const device bfloat* kn [[buffer(1)]],
+    const device bfloat* v [[buffer(2)]],
+    const device float* g_log [[buffer(3)]],
+    const device float* beta [[buffer(4)]],
+    const device float* state_in [[buffer(5)]],
+    device bfloat* out [[buffer(6)]],
+    device float* state_out [[buffer(7)]],
+    constant Qwen4GdnPrefillParams& p [[buffer(8)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup GdnWyScanShared sh;
+  qwen4_gdn_prefill_wy_scan_nax_impl<false>(
+      qn, kn, v, g_log, beta, state_in, out, state_out, nullptr, p, sh, group,
+      lid, lane);
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+qwen4_gdn_prefill_wy_scan_nax_ckpt(
+    const device bfloat* qn [[buffer(0)]],
+    const device bfloat* kn [[buffer(1)]],
+    const device bfloat* v [[buffer(2)]],
+    const device float* g_log [[buffer(3)]],
+    const device float* beta [[buffer(4)]],
+    const device float* state_in [[buffer(5)]],
+    device bfloat* out [[buffer(6)]],
+    device float* state_out [[buffer(7)]],
+    constant Qwen4GdnPrefillParams& p [[buffer(8)]],
+    device float* state_ckpt [[buffer(9)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup GdnWyScanShared sh;
+  qwen4_gdn_prefill_wy_scan_nax_impl<true>(
+      qn, kn, v, g_log, beta, state_in, out, state_out, state_ckpt, p, sh,
+      group, lid, lane);
 }
 
 #undef GDN_INLINE

@@ -6914,6 +6914,28 @@ impl PagedKVCacheAdapter {
         )
     }
 
+    /// Adopt the dependency-carrying index-plane array produced by a fused native
+    /// index write kernel (such as `block_indexer_k_pool_store`) so subsequent
+    /// readers observe the MLX dataflow edge and [`Self::eval_pending_pool_writes`]
+    /// (including [`Self::try_grow_pool`]) drains it before reallocating pool buffers.
+    pub fn commit_native_index_write(
+        &mut self,
+        layer_idx: u32,
+        written_index: MxArray,
+    ) -> Result<(), String> {
+        if self.layer_kv_pool.layout().index_rows == 0 {
+            return Err("the pool has no index plane".to_string());
+        }
+        self.native_pool_arrays_for_layer(layer_idx)?;
+        let idx = layer_idx as usize;
+        let state = self.native_pool_arrays[idx]
+            .as_mut()
+            .ok_or_else(|| "native pool arrays initialized above".to_string())?;
+        state.index = Some(written_index);
+        state.dirty = true;
+        Ok(())
+    }
+
     /// Compact accepted speculative tree KV slots in-place across all layers of this KV group:
     /// copies `[anchor + accepted_rows[d]] -> [anchor + d]` in ascending `d` order (skipping
     /// positions where `accepted_rows[d] == d`, so contiguous prefixes perform zero GPU work).

@@ -149,6 +149,84 @@ inline void qwen4_ple_row_stream_stats(
   out_inv_conv = metal::precise::rsqrt((gs * gs * val_sq) * inv_H + eps);
 }
 
+template <bool EmitCkpt>
+__attribute__((always_inline)) inline void qwen4_ple_conv_residual_bf16_impl(
+    const device bfloat* conv_in,
+    const device bfloat* history_in,
+    const device float* conv_w,
+    const device bfloat* gated,
+    const device bfloat* x,
+    device bfloat* out,
+    device bfloat* history_out,
+    device bfloat* history_ckpt,
+    constant Qwen4PleConvParams& p,
+    uint2 tg_pos,
+    uint tid,
+    uint2 tg_size) {
+  const uint c = tg_pos.x * tg_size.x + tid;
+  const uint t = tg_pos.y;
+  if (c >= p.width || t >= p.rows) {
+    return;
+  }
+
+  const uint W = p.width;
+  const uint K = p.kernel_size;
+  const uint D = p.dilation;
+  const uint keep = (K - 1u) * D;
+
+  float acc = 0.0f;
+  {
+    #pragma clang fp contract(off)
+    #pragma clang fp reassociate(off)
+    for (uint j = 0u; j < K; ++j) {
+      const uint src_row = t + j * D;
+      const bfloat tap_val = (src_row < keep)
+          ? (p.has_history
+                 ? history_in[ulong(src_row) * ulong(W) + ulong(c)]
+                 : bfloat(0.0f))
+          : conv_in[ulong(src_row - keep) * ulong(W) + ulong(c)];
+      const float product =
+          float(tap_val) * conv_w[ulong(c) * ulong(K) + ulong(j)];
+      acc = product + acc;
+    }
+  }
+
+  const bfloat raw = bfloat(acc);
+  const bfloat act = raw * qwen4_ple_precise_sigmoid_bf16(raw);
+  const ulong idx = ulong(t) * ulong(W) + ulong(c);
+  const bfloat ple = act + gated[idx];
+  out[idx] = p.fuse_residual ? (x[idx] + ple) : ple;
+
+  // Directly write `history_out [keep, W]` from `t == 0`, handling `T < keep`
+  // (mixing old `history_in` tail with `conv_in`) and `T >= keep` uniformly.
+  if (t == 0u) {
+    for (uint r = 0u; r < keep; ++r) {
+      const uint src = p.rows + r;
+      const bfloat hval = (src < keep)
+          ? (p.has_history
+                 ? history_in[ulong(src) * ulong(W) + ulong(c)]
+                 : bfloat(0.0f))
+          : conv_in[ulong(src - keep) * ulong(W) + ulong(c)];
+      history_out[ulong(r) * ulong(W) + ulong(c)] = hval;
+    }
+    if constexpr (EmitCkpt) {
+      if (p.ckpt_row != 0u) {
+        for (uint r = 0u; r < keep; ++r) {
+          const uint src = p.ckpt_row + r;
+          const bfloat hval = (src < keep)
+              ? (p.has_history
+                     ? history_in[ulong(src) * ulong(W) + ulong(c)]
+                     : bfloat(0.0f))
+              : conv_in[ulong(src - keep) * ulong(W) + ulong(c)];
+          history_ckpt[ulong(r) * ulong(W) + ulong(c)] = hval;
+        }
+      }
+    } else {
+      (void)history_ckpt;
+    }
+  }
+}
+
 } // namespace
 
 // Grid: (T, 1, 1), TG: (256, 1, 1) (8 simdgroups).
@@ -267,53 +345,28 @@ qwen4_ple_conv_residual_bf16(
     uint2 tg_pos [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint2 tg_size [[threads_per_threadgroup]]) {
-  const uint c = tg_pos.x * tg_size.x + tid;
-  const uint t = tg_pos.y;
-  if (c >= p.width || t >= p.rows) {
-    return;
-  }
+  qwen4_ple_conv_residual_bf16_impl<false>(
+      conv_in, history_in, conv_w, gated, x, out, history_out, nullptr, p,
+      tg_pos, tid, tg_size);
+}
 
-  const uint W = p.width;
-  const uint K = p.kernel_size;
-  const uint D = p.dilation;
-  const uint keep = (K - 1u) * D;
-
-  float acc = 0.0f;
-  {
-    #pragma clang fp contract(off)
-    #pragma clang fp reassociate(off)
-    for (uint j = 0u; j < K; ++j) {
-      const uint src_row = t + j * D;
-      const bfloat tap_val = (src_row < keep)
-          ? (p.has_history
-                 ? history_in[ulong(src_row) * ulong(W) + ulong(c)]
-                 : bfloat(0.0f))
-          : conv_in[ulong(src_row - keep) * ulong(W) + ulong(c)];
-      const float product =
-          float(tap_val) * conv_w[ulong(c) * ulong(K) + ulong(j)];
-      acc = product + acc;
-    }
-  }
-
-  const bfloat raw = bfloat(acc);
-  const bfloat act = raw * qwen4_ple_precise_sigmoid_bf16(raw);
-  const ulong idx = ulong(t) * ulong(W) + ulong(c);
-  const bfloat ple = act + gated[idx];
-  out[idx] = p.fuse_residual ? (x[idx] + ple) : ple;
-
-  // Directly write `history_out [keep, W]` from `t == 0`, handling `T < keep`
-  // (mixing old `history_in` tail with `conv_in`) and `T >= keep` uniformly.
-  if (t == 0u) {
-    for (uint r = 0u; r < keep; ++r) {
-      const uint src = p.rows + r;
-      const bfloat hval = (src < keep)
-          ? (p.has_history
-                 ? history_in[ulong(src) * ulong(W) + ulong(c)]
-                 : bfloat(0.0f))
-          : conv_in[ulong(src - keep) * ulong(W) + ulong(c)];
-      history_out[ulong(r) * ulong(W) + ulong(c)] = hval;
-    }
-  }
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+qwen4_ple_conv_residual_ckpt_bf16(
+    const device bfloat* conv_in [[buffer(0)]],
+    const device bfloat* history_in [[buffer(1)]],
+    const device float* conv_w [[buffer(2)]],
+    const device bfloat* gated [[buffer(3)]],
+    const device bfloat* x [[buffer(4)]],
+    device bfloat* out [[buffer(5)]],
+    device bfloat* history_out [[buffer(6)]],
+    constant Qwen4PleConvParams& p [[buffer(7)]],
+    device bfloat* history_ckpt [[buffer(8)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_size [[threads_per_threadgroup]]) {
+  qwen4_ple_conv_residual_bf16_impl<true>(
+      conv_in, history_in, conv_w, gated, x, out, history_out, history_ckpt, p,
+      tg_pos, tid, tg_size);
 }
 
 // Single-dispatch Fused Tree PLE Gate + Dilated Depthwise Conv1d + SiLU + Residual.

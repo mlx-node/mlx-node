@@ -56,6 +56,7 @@ const std::vector<std::string>& ple_kernel_names() {
   static const std::vector<std::string> names = {
       "qwen4_ple_gate_bf16",
       "qwen4_ple_conv_residual_bf16",
+      "qwen4_ple_conv_residual_ckpt_bf16",
       "qwen4_ple_gate_conv_tree_bf16",
   };
   return names;
@@ -64,8 +65,11 @@ const std::vector<std::string>& ple_kernel_names() {
 const std::vector<std::string>& gdn_prefill_kernel_names() {
   static const std::vector<std::string> names = {
       "qwen4_gdn_prefill_prologue_conv",
+      "qwen4_gdn_prefill_prologue_conv_ckpt",
       "qwen4_gdn_prefill_scan",
+      "qwen4_gdn_prefill_scan_ckpt",
       "qwen4_gdn_prefill_wy_scan_nax",
+      "qwen4_gdn_prefill_wy_scan_nax_ckpt",
       "qwen4_gdn_prefill_tail",
   };
   return names;
@@ -364,17 +368,18 @@ inline bool sparse_qsa_mpp_supported(metal::Device& d, uint32_t group) {
   return try_get_cached_pipe(d, "sparse_qsa", probe) != nullptr;
 }
 
-inline bool gdn_wy_nax_supported(metal::Device& d) {
+inline bool gdn_wy_nax_supported(metal::Device& d, bool want_ckpt = false) {
   if (force_non_nax_env() || !metal::is_nax_available() ||
       d.get_architecture_gen() < 17 ||
       !d.mtl_device()->supportsFamily(MTL::GPUFamilyApple10)) {
     return false;
   }
-  if (!metallib_has_symbol(d, "qwen4_gdn_prefill_wy_scan_nax")) {
+  const char* sym = want_ckpt ? "qwen4_gdn_prefill_wy_scan_nax_ckpt"
+                              : "qwen4_gdn_prefill_wy_scan_nax";
+  if (!metallib_has_symbol(d, sym)) {
     return false;
   }
-  return try_get_cached_pipe(d, "gdn_prefill", "qwen4_gdn_prefill_wy_scan_nax") !=
-      nullptr;
+  return try_get_cached_pipe(d, "gdn_prefill", sym) != nullptr;
 }
 
 // ============================================================================
@@ -389,7 +394,8 @@ class Qwen4PleGateConv final : public fast::Custom {
       float eps,
       float weight_offset,
       bool has_history,
-      bool fuse_residual)
+      bool fuse_residual,
+      uint32_t ckpt_row = 0u)
       : Custom(
             stream,
             [](std::vector<array>) -> std::vector<array> {
@@ -400,7 +406,8 @@ class Qwen4PleGateConv final : public fast::Custom {
         eps_(eps),
         weight_offset_(weight_offset),
         has_history_(has_history),
-        fuse_residual_(fuse_residual) {}
+        fuse_residual_(fuse_residual),
+        ckpt_row_(ckpt_row) {}
 
   DEFINE_NAME(Qwen4PleGateConv)
 
@@ -408,12 +415,17 @@ class Qwen4PleGateConv final : public fast::Custom {
     const auto& o = static_cast<const Qwen4PleGateConv&>(other);
     return hidden_size_ == o.hidden_size_ && hc_count_ == o.hc_count_ &&
         eps_ == o.eps_ && weight_offset_ == o.weight_offset_ &&
-        has_history_ == o.has_history_ && fuse_residual_ == o.fuse_residual_;
+        has_history_ == o.has_history_ && fuse_residual_ == o.fuse_residual_ &&
+        ckpt_row_ == o.ckpt_row_;
   }
 
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
     const int width = static_cast<int>(hc_count_ * hidden_size_);
-    return {inputs[0].shape(), Shape{9, width}};
+    std::vector<Shape> out{inputs[0].shape(), Shape{9, width}};
+    if (ckpt_row_ > 0u) {
+      out.push_back(Shape{9, width});
+    }
+    return out;
   }
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
@@ -446,8 +458,12 @@ class Qwen4PleGateConv final : public fast::Custom {
     const uint32_t width = hc_count_ * hidden_size_;
     const uint32_t rows = static_cast<uint32_t>(x.size() / width);
 
+    const bool want_ckpt = (ckpt_row_ > 0u);
     outputs[0].set_data(allocator::malloc(outputs[0].nbytes()));
     outputs[1].set_data(allocator::malloc(outputs[1].nbytes()));
+    if (want_ckpt) {
+      outputs[2].set_data(allocator::malloc(outputs[2].nbytes()));
+    }
 
     array gated = make_temp_array(
         enc, Shape{static_cast<int>(rows), static_cast<int>(width)}, bfloat16);
@@ -484,9 +500,11 @@ class Qwen4PleGateConv final : public fast::Custom {
     cp.fuse_residual = fuse_residual_ ? 1u : 0u;
     cp.kernel_size = 4u;
     cp.dilation = 3u;
+    cp.ckpt_row = ckpt_row_;
 
-    auto* conv_pipe =
-        get_cached_pipe(d, "ple", "qwen4_ple_conv_residual_bf16");
+    const char* conv_sym = want_ckpt ? "qwen4_ple_conv_residual_ckpt_bf16"
+                                     : "qwen4_ple_conv_residual_bf16";
+    auto* conv_pipe = get_cached_pipe(d, "ple", conv_sym);
     const uint32_t conv_threads = clamp_tg_threads(conv_pipe, 256u);
     enc.set_compute_pipeline_state(conv_pipe);
     enc.set_input_array(conv_in, 0);
@@ -497,6 +515,9 @@ class Qwen4PleGateConv final : public fast::Custom {
     enc.set_output_array(outputs[0], 5);
     enc.set_output_array(outputs[1], 6);
     enc.set_bytes(cp, 7);
+    if (want_ckpt) {
+      enc.set_output_array(outputs[2], 8);
+    }
     enc.dispatch_threadgroups(
         MTL::Size((width + conv_threads - 1u) / conv_threads, rows, 1),
         MTL::Size(conv_threads, 1, 1));
@@ -517,6 +538,7 @@ class Qwen4PleGateConv final : public fast::Custom {
   float weight_offset_;
   bool has_history_;
   bool fuse_residual_;
+  uint32_t ckpt_row_;
 };
 
 // ============================================================================
@@ -1197,7 +1219,8 @@ class Qwen4GdnPrefill final : public fast::Custom {
       bool sigmoid_gate,
       bool a_is_bf16,
       float eps,
-      bool force_non_nax = false)
+      bool force_non_nax = false,
+      uint32_t ckpt_row = 0u)
       : Custom(
             stream,
             [](std::vector<array>) -> std::vector<array> {
@@ -1211,7 +1234,8 @@ class Qwen4GdnPrefill final : public fast::Custom {
         sigmoid_gate_(sigmoid_gate),
         a_is_bf16_(a_is_bf16),
         eps_(eps),
-        force_non_nax_(force_non_nax) {}
+        force_non_nax_(force_non_nax),
+        ckpt_row_(ckpt_row) {}
 
   DEFINE_NAME(Qwen4GdnPrefill)
 
@@ -1220,17 +1244,23 @@ class Qwen4GdnPrefill final : public fast::Custom {
     return hk_ == o.hk_ && hv_ == o.hv_ && tiled_heads_ == o.tiled_heads_ &&
         has_state_ == o.has_state_ && has_history_ == o.has_history_ &&
         sigmoid_gate_ == o.sigmoid_gate_ && a_is_bf16_ == o.a_is_bf16_ &&
-        eps_ == o.eps_ && force_non_nax_ == o.force_non_nax_;
+        eps_ == o.eps_ && force_non_nax_ == o.force_non_nax_ &&
+        ckpt_row_ == o.ckpt_row_;
   }
 
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
     const int T = inputs[0].shape(1);
     const int W = inputs[0].shape(2);
-    return {
+    std::vector<Shape> out{
         Shape{1, T, static_cast<int>(hv_ * 128u)},
         Shape{1, static_cast<int>(hv_), 128, 128},
         Shape{3, W},
     };
+    if (ckpt_row_ > 0u) {
+      out.push_back(Shape{1, static_cast<int>(hv_), 128, 128});
+      out.push_back(Shape{3, W});
+    }
+    return out;
   }
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
@@ -1308,9 +1338,14 @@ class Qwen4GdnPrefill final : public fast::Custom {
       return bh;
     }();
 
+    const bool want_ckpt = (ckpt_row_ > 0u);
     outputs[0].set_data(allocator::malloc(outputs[0].nbytes()));
     outputs[1].set_data(allocator::malloc(outputs[1].nbytes()));
     outputs[2].set_data(allocator::malloc(outputs[2].nbytes()));
+    if (want_ckpt) {
+      outputs[3].set_data(allocator::malloc(outputs[3].nbytes()));
+      outputs[4].set_data(allocator::malloc(outputs[4].nbytes()));
+    }
 
     array qn = make_temp_array(
         enc, Shape{T, static_cast<int>(hk_), 128}, bfloat16);
@@ -1324,7 +1359,7 @@ class Qwen4GdnPrefill final : public fast::Custom {
         enc, Shape{T, static_cast<int>(hv_)}, float32);
 
     const bool use_wy_nax =
-        !force_non_nax_ && (T >= 64) && gdn_wy_nax_supported(d);
+        !force_non_nax_ && (T >= 64) && gdn_wy_nax_supported(d, want_ckpt);
 
     Qwen4GdnPrefillParams p{};
     p.T = static_cast<uint32_t>(T);
@@ -1341,7 +1376,8 @@ class Qwen4GdnPrefill final : public fast::Custom {
     p.z_stride_t = static_cast<uint32_t>(bound_z.strides(1));
     p.a_is_bf16 = a_is_bf16_ ? 1u : 0u;
     p.eps = eps_;
-    p.pad[0] = use_wy_nax ? 1u : 0u;
+    p.use_wy_nax = use_wy_nax ? 1u : 0u;
+    p.ckpt_row = ckpt_row_;
 
     const size_t Tu = static_cast<size_t>(T);
     const size_t Hku = static_cast<size_t>(hk_);
@@ -1349,8 +1385,9 @@ class Qwen4GdnPrefill final : public fast::Custom {
 
     // Stage 1: prologue_conv (16-token rolling bfloat4 tile per simdgroup)
     constexpr size_t kGdnPrologueTileT = 16;
-    auto* pro_pipe = get_cached_pipe(
-        d, "gdn_prefill", "qwen4_gdn_prefill_prologue_conv");
+    const char* pro_sym = want_ckpt ? "qwen4_gdn_prefill_prologue_conv_ckpt"
+                                    : "qwen4_gdn_prefill_prologue_conv";
+    auto* pro_pipe = get_cached_pipe(d, "gdn_prefill", pro_sym);
     const uint32_t pro_threads = clamp_tg_threads(pro_pipe, 256u);
     const size_t num_t_tiles = (Tu + kGdnPrologueTileT - 1) / kGdnPrologueTileT;
     const size_t pro_total =
@@ -1370,6 +1407,9 @@ class Qwen4GdnPrefill final : public fast::Custom {
     enc.set_output_array(beta, 11);
     enc.set_output_array(outputs[2], 12);
     enc.set_bytes(p, 13);
+    if (want_ckpt) {
+      enc.set_output_array(outputs[4], 14);
+    }
     enc.dispatch_threadgroups(
         MTL::Size((pro_total + pro_threads - 1) / pro_threads, 1, 1),
         MTL::Size(pro_threads, 1, 1));
@@ -1378,10 +1418,10 @@ class Qwen4GdnPrefill final : public fast::Custom {
     // -> 128 TGs for Hv=32, 192 TGs for Hv=48, fused 32x32x32 / 32x32x16 NAX,
     // zero K_sh/W_sh/temp DRAM) on Apple10+ for T >= 64; sequential scan otherwise.
     if (use_wy_nax) {
-      auto* wy_scan_pipe = get_cached_pipe(
-          d, "gdn_prefill", "qwen4_gdn_prefill_wy_scan_nax");
-      require_tg_threads(
-          wy_scan_pipe, 128u, "qwen4_gdn_prefill_wy_scan_nax");
+      const char* wy_sym = want_ckpt ? "qwen4_gdn_prefill_wy_scan_nax_ckpt"
+                                     : "qwen4_gdn_prefill_wy_scan_nax";
+      auto* wy_scan_pipe = get_cached_pipe(d, "gdn_prefill", wy_sym);
+      require_tg_threads(wy_scan_pipe, 128u, wy_sym);
       enc.set_compute_pipeline_state(wy_scan_pipe);
       enc.set_input_array(qn, 0);
       enc.set_input_array(kn, 1);
@@ -1392,13 +1432,16 @@ class Qwen4GdnPrefill final : public fast::Custom {
       enc.set_output_array(outputs[0], 6);
       enc.set_output_array(outputs[1], 7);
       enc.set_bytes(p, 8);
+      if (want_ckpt) {
+        enc.set_output_array(outputs[3], 9);
+      }
       enc.dispatch_threadgroups(
           MTL::Size(1, 4, Hvu), MTL::Size(32, 4, 1));
     } else {
-      auto* scan_pipe =
-          get_cached_pipe(d, "gdn_prefill", "qwen4_gdn_prefill_scan");
-      const uint32_t scan_threads =
-          require_tg_threads(scan_pipe, 128u, "qwen4_gdn_prefill_scan");
+      const char* scan_sym = want_ckpt ? "qwen4_gdn_prefill_scan_ckpt"
+                                       : "qwen4_gdn_prefill_scan";
+      auto* scan_pipe = get_cached_pipe(d, "gdn_prefill", scan_sym);
+      const uint32_t scan_threads = require_tg_threads(scan_pipe, 128u, scan_sym);
       enc.set_compute_pipeline_state(scan_pipe);
       enc.set_input_array(qn, 0);
       enc.set_input_array(kn, 1);
@@ -1409,6 +1452,9 @@ class Qwen4GdnPrefill final : public fast::Custom {
       enc.set_output_array(outputs[0], 6);
       enc.set_output_array(outputs[1], 7);
       enc.set_bytes(p, 8);
+      if (want_ckpt) {
+        enc.set_output_array(outputs[3], 9);
+      }
       enc.dispatch_threadgroups(
           MTL::Size(Hvu * 8, 1, 1), MTL::Size(scan_threads, 1, 1));
     }
@@ -1446,6 +1492,7 @@ class Qwen4GdnPrefill final : public fast::Custom {
   bool a_is_bf16_;
   float eps_;
   bool force_non_nax_;
+  uint32_t ckpt_row_;
 };
 
 // ============================================================================
@@ -2258,7 +2305,7 @@ class Qwen4BlockIndexerKPoolStore final : public fast::Custom {
 // C FFI Entrypoints (with clean non-Metal stubs returning false / nullptr)
 // ============================================================================
 
-extern "C" bool mlx_qwen4_ple_gate_conv_metal(
+static bool qwen4_ple_gate_conv_metal_impl(
     mlx_array* x_h,
     mlx_array* key_h,
     mlx_array* value_h,
@@ -2270,22 +2317,30 @@ extern "C" bool mlx_qwen4_ple_gate_conv_metal(
     float eps,
     float weight_offset,
     bool fuse_residual,
+    int32_t ckpt_row,
     mlx_array** out_x,
-    mlx_array** out_hist) {
+    mlx_array** out_hist,
+    mlx_array** out_hist_ckpt,
+    const char* op_name) {
   if (out_x) *out_x = nullptr;
   if (out_hist) *out_hist = nullptr;
+  if (out_hist_ckpt) *out_hist_ckpt = nullptr;
 #ifdef MLX_NODE_METAL_ENABLED
   try {
     using namespace mlx::core;
     using namespace mlx::core::qwen4_prefill;
+    const bool want_ckpt = (out_hist_ckpt != nullptr);
     if (!x_h || !key_h || !value_h || !norm_key_w_h || !norm_query_w_h ||
         !norm_conv_w_h || !conv_w_h || !out_x || !out_hist ||
+        (want_ckpt && ckpt_row <= 0) || (!want_ckpt && ckpt_row != 0) ||
         !metal_gpu_ready()) {
       return false;
     }
     auto& d = metal::device(Device::gpu);
+    const char* conv_sym = want_ckpt ? "qwen4_ple_conv_residual_ckpt_bf16"
+                                     : "qwen4_ple_conv_residual_bf16";
     if (!metallib_has_symbol(d, "qwen4_ple_gate_bf16") ||
-        !metallib_has_symbol(d, "qwen4_ple_conv_residual_bf16")) {
+        !metallib_has_symbol(d, conv_sym)) {
       return false;
     }
 
@@ -2312,6 +2367,7 @@ extern "C" bool mlx_qwen4_ple_gate_conv_metal(
     }
     const int64_t rows = static_cast<int64_t>(x.size()) / width;
     if (rows < 1 || rows > 65535 ||
+        (want_ckpt && static_cast<int64_t>(ckpt_row) >= rows) ||
         key.size() != static_cast<size_t>(rows) * width ||
         value.size() != static_cast<size_t>(rows) * hidden) {
       return false;
@@ -2342,10 +2398,17 @@ extern "C" bool mlx_qwen4_ple_gate_conv_metal(
       inputs.push_back(hist);
     }
 
+    std::vector<Shape> out_shapes{x.shape(), Shape{9, width}};
+    std::vector<Dtype> out_dtypes{bfloat16, bfloat16};
+    if (want_ckpt) {
+      out_shapes.push_back(Shape{9, width});
+      out_dtypes.push_back(bfloat16);
+    }
+
     auto stream = default_stream(Device::gpu);
     auto results = array::make_arrays(
-        {x.shape(), Shape{9, width}},
-        {bfloat16, bfloat16},
+        std::move(out_shapes),
+        std::move(out_dtypes),
         std::make_shared<Qwen4PleGateConv>(
             stream,
             static_cast<uint32_t>(hidden),
@@ -2353,13 +2416,18 @@ extern "C" bool mlx_qwen4_ple_gate_conv_metal(
             eps,
             weight_offset,
             has_history,
-            fuse_residual),
+            fuse_residual,
+            want_ckpt ? static_cast<uint32_t>(ckpt_row) : 0u),
         std::move(inputs));
     *out_x = reinterpret_cast<mlx_array*>(new array(std::move(results[0])));
     *out_hist = reinterpret_cast<mlx_array*>(new array(std::move(results[1])));
+    if (want_ckpt) {
+      *out_hist_ckpt =
+          reinterpret_cast<mlx_array*>(new array(std::move(results[2])));
+    }
     return true;
   } catch (const std::exception& e) {
-    std::cerr << "mlx_qwen4_ple_gate_conv_metal: " << e.what() << std::endl;
+    std::cerr << op_name << ": " << e.what() << std::endl;
   }
 #else
   (void)x_h;
@@ -2373,8 +2441,83 @@ extern "C" bool mlx_qwen4_ple_gate_conv_metal(
   (void)eps;
   (void)weight_offset;
   (void)fuse_residual;
+  (void)ckpt_row;
+  (void)op_name;
 #endif
   return false;
+}
+
+extern "C" bool mlx_qwen4_ple_gate_conv_metal(
+    mlx_array* x_h,
+    mlx_array* key_h,
+    mlx_array* value_h,
+    mlx_array* norm_key_w_h,
+    mlx_array* norm_query_w_h,
+    mlx_array* norm_conv_w_h,
+    mlx_array* conv_w_h,
+    mlx_array* history_h,
+    float eps,
+    float weight_offset,
+    bool fuse_residual,
+    mlx_array** out_x,
+    mlx_array** out_hist) {
+  return qwen4_ple_gate_conv_metal_impl(
+      x_h,
+      key_h,
+      value_h,
+      norm_key_w_h,
+      norm_query_w_h,
+      norm_conv_w_h,
+      conv_w_h,
+      history_h,
+      eps,
+      weight_offset,
+      fuse_residual,
+      0,
+      out_x,
+      out_hist,
+      nullptr,
+      "mlx_qwen4_ple_gate_conv_metal");
+}
+
+extern "C" bool mlx_qwen4_ple_gate_conv_metal_ckpt(
+    mlx_array* x_h,
+    mlx_array* key_h,
+    mlx_array* value_h,
+    mlx_array* norm_key_w_h,
+    mlx_array* norm_query_w_h,
+    mlx_array* norm_conv_w_h,
+    mlx_array* conv_w_h,
+    mlx_array* history_h,
+    float eps,
+    float weight_offset,
+    bool fuse_residual,
+    int32_t ckpt_row,
+    mlx_array** out_x,
+    mlx_array** out_hist,
+    mlx_array** out_hist_ckpt) {
+  if (!out_hist_ckpt) {
+    if (out_x) *out_x = nullptr;
+    if (out_hist) *out_hist = nullptr;
+    return false;
+  }
+  return qwen4_ple_gate_conv_metal_impl(
+      x_h,
+      key_h,
+      value_h,
+      norm_key_w_h,
+      norm_query_w_h,
+      norm_conv_w_h,
+      conv_w_h,
+      history_h,
+      eps,
+      weight_offset,
+      fuse_residual,
+      ckpt_row,
+      out_x,
+      out_hist,
+      out_hist_ckpt,
+      "mlx_qwen4_ple_gate_conv_metal_ckpt");
 }
 
 extern "C" bool mlx_qwen4_sparse_qsa_qkv_prep_store(
@@ -3010,7 +3153,7 @@ extern "C" mlx_array* mlx_qwen4_q8_prefill_int8(
   return nullptr;
 }
 
-extern "C" bool mlx_qwen4_gdn_prefill_fused(
+static bool qwen4_gdn_prefill_fused_impl(
     mlx_array* qkv_h,
     mlx_array* z_h,
     mlx_array* a_h,
@@ -3025,24 +3168,39 @@ extern "C" bool mlx_qwen4_gdn_prefill_fused(
     bool tiled_heads,
     bool sigmoid_gate,
     bool force_non_nax,
+    int32_t ckpt_row,
     mlx_array** out_y,
     mlx_array** out_state,
-    mlx_array** out_history) {
+    mlx_array** out_history,
+    mlx_array** out_state_ckpt,
+    mlx_array** out_history_ckpt,
+    const char* op_name) {
   if (out_y) *out_y = nullptr;
   if (out_state) *out_state = nullptr;
   if (out_history) *out_history = nullptr;
+  if (out_state_ckpt) *out_state_ckpt = nullptr;
+  if (out_history_ckpt) *out_history_ckpt = nullptr;
 #ifdef MLX_NODE_METAL_ENABLED
   try {
     using namespace mlx::core;
     using namespace mlx::core::qwen4_prefill;
+    const bool want_ckpt =
+        (out_state_ckpt != nullptr || out_history_ckpt != nullptr);
     if (!qkv_h || !z_h || !a_h || !b_h || !conv_w_h || !scale_h || !dt_h ||
         !norm_w_h || !out_y || !out_state || !out_history ||
-        !metal_gpu_ready()) {
+        (want_ckpt &&
+         (!out_state_ckpt || !out_history_ckpt || ckpt_row <= 0 ||
+          (ckpt_row % 16) != 0)) ||
+        (!want_ckpt && ckpt_row != 0) || !metal_gpu_ready()) {
       return false;
     }
     auto& d = metal::device(Device::gpu);
-    if (!metallib_has_symbol(d, "qwen4_gdn_prefill_prologue_conv") ||
-        !metallib_has_symbol(d, "qwen4_gdn_prefill_scan") ||
+    const char* pro_sym = want_ckpt ? "qwen4_gdn_prefill_prologue_conv_ckpt"
+                                    : "qwen4_gdn_prefill_prologue_conv";
+    const char* scan_sym = want_ckpt ? "qwen4_gdn_prefill_scan_ckpt"
+                                     : "qwen4_gdn_prefill_scan";
+    if (!metallib_has_symbol(d, pro_sym) ||
+        !metallib_has_symbol(d, scan_sym) ||
         !metallib_has_symbol(d, "qwen4_gdn_prefill_tail")) {
       return false;
     }
@@ -3065,7 +3223,8 @@ extern "C" bool mlx_qwen4_gdn_prefill_fused(
     const int hv = a.shape(2);
     const int z_width = z.shape(2);
     const int qkv_width = qkv.shape(2);
-    if (T < 1 || hv < 1 || (z_width != hv * 128) || (qkv_width <= z_width) ||
+    if (T < 1 || (want_ckpt && ckpt_row >= T) || hv < 1 ||
+        (z_width != hv * 128) || (qkv_width <= z_width) ||
         ((qkv_width - z_width) % 256) != 0) {
       return false;
     }
@@ -3115,10 +3274,23 @@ extern "C" bool mlx_qwen4_gdn_prefill_fused(
       inputs.push_back(hist);
     }
 
+    std::vector<Shape> out_shapes{
+        Shape{1, T, z_width},
+        Shape{1, hv, 128, 128},
+        Shape{3, qkv_width},
+    };
+    std::vector<Dtype> out_dtypes{bfloat16, float32, bfloat16};
+    if (want_ckpt) {
+      out_shapes.push_back(Shape{1, hv, 128, 128});
+      out_shapes.push_back(Shape{3, qkv_width});
+      out_dtypes.push_back(float32);
+      out_dtypes.push_back(bfloat16);
+    }
+
     auto stream = default_stream(Device::gpu);
     auto results = array::make_arrays(
-        {Shape{1, T, z_width}, Shape{1, hv, 128, 128}, Shape{3, qkv_width}},
-        {bfloat16, float32, bfloat16},
+        std::move(out_shapes),
+        std::move(out_dtypes),
         std::make_shared<Qwen4GdnPrefill>(
             stream,
             static_cast<uint32_t>(hk),
@@ -3129,14 +3301,21 @@ extern "C" bool mlx_qwen4_gdn_prefill_fused(
             sigmoid_gate,
             a_is_bf16,
             eps,
-            force_non_nax),
+            force_non_nax,
+            want_ckpt ? static_cast<uint32_t>(ckpt_row) : 0u),
         std::move(inputs));
     *out_y = reinterpret_cast<mlx_array*>(new array(std::move(results[0])));
     *out_state = reinterpret_cast<mlx_array*>(new array(std::move(results[1])));
     *out_history = reinterpret_cast<mlx_array*>(new array(std::move(results[2])));
+    if (want_ckpt) {
+      *out_state_ckpt =
+          reinterpret_cast<mlx_array*>(new array(std::move(results[3])));
+      *out_history_ckpt =
+          reinterpret_cast<mlx_array*>(new array(std::move(results[4])));
+    }
     return true;
   } catch (const std::exception& e) {
-    std::cerr << "mlx_qwen4_gdn_prefill_fused: " << e.what() << std::endl;
+    std::cerr << op_name << ": " << e.what() << std::endl;
   }
 #else
   (void)qkv_h;
@@ -3153,8 +3332,127 @@ extern "C" bool mlx_qwen4_gdn_prefill_fused(
   (void)tiled_heads;
   (void)sigmoid_gate;
   (void)force_non_nax;
+  (void)ckpt_row;
+  (void)op_name;
 #endif
   return false;
+}
+
+extern "C" bool mlx_qwen4_gdn_prefill_fused(
+    mlx_array* qkv_h,
+    mlx_array* z_h,
+    mlx_array* a_h,
+    mlx_array* b_h,
+    mlx_array* conv_w_h,
+    mlx_array* scale_h,
+    mlx_array* dt_h,
+    mlx_array* norm_w_h,
+    mlx_array* state_in_h,
+    mlx_array* history_in_h,
+    float eps,
+    bool tiled_heads,
+    bool sigmoid_gate,
+    bool force_non_nax,
+    mlx_array** out_y,
+    mlx_array** out_state,
+    mlx_array** out_history) {
+  return qwen4_gdn_prefill_fused_impl(
+      qkv_h,
+      z_h,
+      a_h,
+      b_h,
+      conv_w_h,
+      scale_h,
+      dt_h,
+      norm_w_h,
+      state_in_h,
+      history_in_h,
+      eps,
+      tiled_heads,
+      sigmoid_gate,
+      force_non_nax,
+      0,
+      out_y,
+      out_state,
+      out_history,
+      nullptr,
+      nullptr,
+      "mlx_qwen4_gdn_prefill_fused");
+}
+
+extern "C" bool mlx_qwen4_gdn_prefill_fused_ckpt(
+    mlx_array* qkv_h,
+    mlx_array* z_h,
+    mlx_array* a_h,
+    mlx_array* b_h,
+    mlx_array* conv_w_h,
+    mlx_array* scale_h,
+    mlx_array* dt_h,
+    mlx_array* norm_w_h,
+    mlx_array* state_in_h,
+    mlx_array* history_in_h,
+    float eps,
+    bool tiled_heads,
+    bool sigmoid_gate,
+    bool force_non_nax,
+    int32_t ckpt_row,
+    mlx_array** out_y,
+    mlx_array** out_state,
+    mlx_array** out_history,
+    mlx_array** out_state_ckpt,
+    mlx_array** out_history_ckpt) {
+  if (!out_state_ckpt || !out_history_ckpt) {
+    if (out_y) *out_y = nullptr;
+    if (out_state) *out_state = nullptr;
+    if (out_history) *out_history = nullptr;
+    if (out_state_ckpt) *out_state_ckpt = nullptr;
+    if (out_history_ckpt) *out_history_ckpt = nullptr;
+    return false;
+  }
+  return qwen4_gdn_prefill_fused_impl(
+      qkv_h,
+      z_h,
+      a_h,
+      b_h,
+      conv_w_h,
+      scale_h,
+      dt_h,
+      norm_w_h,
+      state_in_h,
+      history_in_h,
+      eps,
+      tiled_heads,
+      sigmoid_gate,
+      force_non_nax,
+      ckpt_row,
+      out_y,
+      out_state,
+      out_history,
+      out_state_ckpt,
+      out_history_ckpt,
+      "mlx_qwen4_gdn_prefill_fused_ckpt");
+}
+
+extern "C" bool mlx_qwen4_metal_prefill_ckpt_supported() {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::qwen4_prefill;
+    if (!metal_gpu_ready()) {
+      return false;
+    }
+    auto& d = metal::device(Device::gpu);
+    return metallib_has_symbol(d, "qwen4_gdn_prefill_prologue_conv_ckpt") &&
+        metallib_has_symbol(d, "qwen4_gdn_prefill_scan_ckpt") &&
+        metallib_has_symbol(d, "qwen4_gdn_prefill_tail") &&
+        metallib_has_symbol(d, "qwen4_ple_gate_bf16") &&
+        metallib_has_symbol(d, "qwen4_ple_conv_residual_ckpt_bf16");
+  } catch (const std::exception&) {
+    return false;
+  }
+#else
+  return false;
+#endif
 }
 
 extern "C" bool mlx_qwen4_ple_gate_conv_tree_metal(

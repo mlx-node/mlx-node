@@ -978,6 +978,22 @@ impl Decoder {
                         self.history.push(token);
                     }
                     self.history.truncate(base);
+                    if let Some(local_ckpt) = self.prefill_ckpt_row() {
+                        let ratio = self.config.indexer_compress_ratio;
+                        let ckpt_global = base + local_ckpt;
+                        if ratio > 0
+                            && local_ckpt > 0
+                            && local_ckpt < tokens.len()
+                            && ckpt_global.is_multiple_of(ratio)
+                        {
+                            if let Some((_, ckpt_caches)) = &mut self.prefill_ckpt {
+                                ckpt_caches[i].index_blocks = ckpt_global / ratio;
+                                ckpt_caches[i].index_tail.clear();
+                            }
+                        } else {
+                            self.clear_prefill_ckpt();
+                        }
+                    }
                     MxArray::concatenate_many(outputs.iter().collect(), Some(1))?
                 };
             self.linear(
@@ -1017,6 +1033,9 @@ impl Decoder {
         )?;
         let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
         let norm = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
+        let ckpt_row = self
+            .prefill_ckpt_row()
+            .filter(|&r| r > 0 && r < t as usize && r.is_multiple_of(16));
         if !super::super::cuda_qwen4_fast_enabled()
             && crate::engine::persistence::compiled_forward_backend_available()
             && c.linear_conv_kernel_dim == 4
@@ -1026,7 +1045,42 @@ impl Decoder {
             && conv.dtype()? == DType::Float32
         {
             let z_flat = z.reshape(&[1, t, nh * vd])?;
-            if let Some((y, next_state, next_hist)) =
+            if let Some(local_ckpt) = ckpt_row {
+                if let Some((y, next_state, next_hist, ckpt_state, ckpt_hist)) =
+                    crate::kernels::qwen4::metal::gdn_prefill_fused_ckpt(
+                        &qkv,
+                        &z_flat,
+                        &a,
+                        &b,
+                        &conv,
+                        &scale,
+                        &dt,
+                        &norm,
+                        cache.recurrent.as_ref(),
+                        cache.conv.as_ref(),
+                        c.rms_norm_eps as f32,
+                        self.gguf(),
+                        c.output_gate_type == "sigmoid",
+                        local_ckpt,
+                    )?
+                {
+                    self.submit_state(
+                        &[&next_state, &next_hist, &ckpt_state, &ckpt_hist],
+                        "qwen4::batch::recurrent_state",
+                    )?;
+                    cache.recurrent = Some(next_state);
+                    cache.conv = Some(next_hist);
+                    if let Some((_, ckpt_caches)) = &mut self.prefill_ckpt {
+                        ckpt_caches[i].recurrent = Some(ckpt_state);
+                        ckpt_caches[i].conv = Some(ckpt_hist);
+                    }
+                    return self.linear(
+                        &y,
+                        &format!("{p}.out_proj.weight"),
+                        &format!("{g}.ssm_out.weight"),
+                    );
+                }
+            } else if let Some((y, next_state, next_hist)) =
                 crate::kernels::qwen4::metal::gdn_prefill_fused(
                     &qkv,
                     &z_flat,
@@ -1052,6 +1106,11 @@ impl Decoder {
                     &format!("{g}.ssm_out.weight"),
                 );
             }
+        }
+        if self.prefill_ckpt.is_some() {
+            // Fail closed: do not publish an incomplete interior checkpoint if
+            // GDN fell back off the fused Metal checkpoint kernel.
+            self.clear_prefill_ckpt();
         }
         let (a_prep, b_prep) = if !super::super::cuda_qwen4_fast_enabled()
             && (a.dtype()? != DType::Float32 || b.dtype()? != DType::Float32)
@@ -1241,7 +1300,7 @@ impl Decoder {
     ///
     /// - CUDA direct prefill: every 6 layers (plus before PLE layers) to bound
     ///   transient activation memory.
-    /// - Metal direct identity-ready prefill (`!direct_fill_pass`): before PLE
+    /// - Metal direct identity-ready prefill (`!direct_fill_pending`): before PLE
     ///   layers plus relaxed memory-aware cadence (every 20 layers on >= 64 GiB
     ///   unified memory, every 6 layers on < 64 GiB Macs), skipping the final
     ///   layer (already flushed at the chunk barrier).
@@ -1251,7 +1310,7 @@ impl Decoder {
         if self.cuda_deferred_state() {
             return (i + 1).is_multiple_of(6) || self.ple_meta_for(i + 1).is_some();
         }
-        if self.device_routes.is_direct_identity() && !self.weights.direct_fill_pass() {
+        if self.device_routes.is_direct_identity() && !self.weights.direct_fill_pending() {
             let last_layer = i + 1 >= self.config.num_hidden_layers;
             if last_layer {
                 return false;
@@ -1821,7 +1880,12 @@ impl Decoder {
 
     pub fn moe_batch(&mut self, x: &MxArray, i: usize) -> Result<MxArray> {
         let (selected, scores, logits) = self.route_window_with_logits(x, i)?;
+        let small_direct = self.device_routes.is_direct_identity() && x.shape_at(1)? <= 32;
+        if small_direct && let Some(out) = self.host_grouped_moe_fused(x, &selected, &scores, i)? {
+            return Ok(out);
+        }
         if self.device_routes.is_active()
+            && !small_direct
             && let Some(out) = self.tentative_prefill_moe_fused(x, &selected, &scores, i)?
         {
             return Ok(out);
@@ -1909,7 +1973,9 @@ impl Decoder {
         let c = self.config.clone();
         let tokens = x.shape()?[1] as usize;
         let top = c.num_experts_per_tok;
-        let resident = if self.device_routes.is_active() {
+        let resident = if self.device_routes.is_active()
+            && (!self.device_routes.is_direct_identity() || tokens > 32)
+        {
             Some(self.tentative_prefill_experts(x, selected, scores, i)?)
         } else {
             self.resident_experts(x, selected, scores, i)?

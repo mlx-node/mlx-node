@@ -516,6 +516,9 @@ impl Decoder {
             if let Some(gated) =
                 self.cuda_paged_attention_window(x, i, cache, projections, &qg, base, t, sparse)?
             {
+                if self.prefill_ckpt.is_some() {
+                    self.clear_prefill_ckpt();
+                }
                 return Ok(Some(gated));
             }
         }
@@ -612,6 +615,17 @@ impl Decoder {
         cache.index_tail = (used..tail + t)
             .map(|r| raw.slice_axis(0, r as i64, r as i64 + 1))
             .collect::<Result<_>>()?;
+        if let Some(local_ckpt) = self.prefill_ckpt_row() {
+            let ckpt_global = base + local_ckpt;
+            if local_ckpt > 0 && local_ckpt < t && ckpt_global.is_multiple_of(ratio) {
+                if let Some((_, ckpt_caches)) = &mut self.prefill_ckpt {
+                    ckpt_caches[i].index_blocks = ckpt_global / ratio;
+                    ckpt_caches[i].index_tail.clear();
+                }
+            } else {
+                self.clear_prefill_ckpt();
+            }
+        }
         let scale = (c.head_dim as f64).powf(-0.5);
         // Metal paged write-before-attention + AOT Sparse/Dense QSA prefill:
         // writes the current window directly into the paged KV pool (zero

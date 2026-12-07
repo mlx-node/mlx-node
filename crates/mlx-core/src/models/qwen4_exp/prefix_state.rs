@@ -203,9 +203,22 @@ pub fn boundaries(tokens: &[u32], open: &[u32]) -> Vec<usize> {
 /// first of the window `rows_at(end)` admits there, the next boundary, and
 /// `len`. A cold prefill and every warm resume of the prompt cut there.
 pub fn pass_ends(len: usize, boundaries: &[usize], rows_at: impl Fn(usize) -> usize) -> Vec<usize> {
+    pass_ends_from(0, len, boundaries, rows_at)
+}
+
+/// Every pass end of a `len`-token prompt starting at `start`: walks from
+/// `start` instead of `0` so incremental resumes do not split needlessly on
+/// a cold-grid boundary when pass-invariant keys + single-pass checkpointing
+/// are active.
+pub fn pass_ends_from(
+    start: usize,
+    len: usize,
+    boundaries: &[usize],
+    rows_at: impl Fn(usize) -> usize,
+) -> Vec<usize> {
     let mut ends = Vec::new();
     let mut next = 0;
-    let mut at = 0;
+    let mut at = start.min(len);
     while at < len {
         while boundaries.get(next).is_some_and(|&row| row <= at) {
             next += 1;
@@ -307,12 +320,18 @@ fn pass_keys_inner(
 /// strictly disjoint.
 pub const IMAGE_TURN_EXTRA_KEY_DOMAIN_V1: u64 = u64::from_le_bytes(*b"Q4IMG001");
 
-/// Whether `extra_keys` came from [`image_block_keys`] (a media-bearing turn
-/// whose stored cell carries no inline MTP draft history).
+/// Whether `extra_keys` came from [`image_block_keys`] or
+/// [`pass_invariant_media_keys`] (a media-bearing lineage whose stored cell
+/// carries media metadata and no inline MTP draft history).
+///
+/// Pure-text keys emit 0 words per block ([`bf16_text_keys`]) or 1 word per
+/// block ([`pass_keys`]), so any block carrying `[IMAGE_TURN_EXTRA_KEY_DOMAIN_V1,
+/// vision_fingerprint, ...]` (`len() >= 2`) is strictly disjoint from all
+/// text namespaces.
 pub fn is_media_extra_keys(extra_keys: &[Vec<u64>]) -> bool {
     extra_keys
-        .first()
-        .is_some_and(|keys| keys.len() >= 3 && keys[0] == IMAGE_TURN_EXTRA_KEY_DOMAIN_V1)
+        .iter()
+        .any(|keys| keys.len() >= 2 && keys[0] == IMAGE_TURN_EXTRA_KEY_DOMAIN_V1)
 }
 
 /// Per-block extra keys for an image-bearing prompt with pass ends `ends`
@@ -344,6 +363,51 @@ pub fn image_block_keys(
     }
     keys[0].insert(0, vision_fingerprint);
     keys[0].insert(0, IMAGE_TURN_EXTRA_KEY_DOMAIN_V1);
+    keys
+}
+
+/// Pass-invariant per-block extra keys for BF16/Metal single-pass media turns.
+///
+/// Full blocks strictly before `first_image_start` (`0 .. first_image_start / BLOCK_ROWS`)
+/// emit `vec![]`, matching [`bf16_text_keys`] verbatim so the first image turn
+/// reuses any cached pure-text prefix without cold re-prefill. The full block
+/// containing `first_image_start` prepends `[IMAGE_TURN_EXTRA_KEY_DOMAIN_V1,
+/// vision_fingerprint]` before its per-block image digests so post-image chains
+/// stay strictly disjoint from text chains and across vision projectors. Every
+/// post-image pure-text block emits `vec![]`, allowing pass-invariant single-pass
+/// checkpointing on subsequent cached-media turns.
+pub fn pass_invariant_media_keys(
+    tokens: &[u32],
+    vision_fingerprint: u64,
+    image_runs: &[(usize, usize)],
+    image_token_positions: &[(u32, u64)],
+) -> Vec<Vec<u64>> {
+    let blocks = tokens.len() / BLOCK_ROWS;
+    if blocks == 0 {
+        return Vec::new();
+    }
+    let mut keys = crate::engine::cache::build_paged_extra_keys(
+        blocks * BLOCK_ROWS,
+        BLOCK_ROWS as u32,
+        image_token_positions,
+    );
+    let first_image_start = image_runs
+        .iter()
+        .map(|&(start, _)| start)
+        .min()
+        .or_else(|| {
+            image_token_positions
+                .iter()
+                .map(|&(pos, _)| pos as usize)
+                .min()
+        });
+    if let Some(first_image_start) = first_image_start {
+        let first_image_block = first_image_start / BLOCK_ROWS;
+        if first_image_block < keys.len() {
+            keys[first_image_block].insert(0, vision_fingerprint);
+            keys[first_image_block].insert(0, IMAGE_TURN_EXTRA_KEY_DOMAIN_V1);
+        }
+    }
     keys
 }
 
@@ -456,6 +520,7 @@ pub(super) struct PassPlan {
     pub(super) anchors: Vec<usize>,
     pub(super) ends: Vec<usize>,
     pub(super) keys: Vec<Vec<u64>>,
+    pub(super) single_pass_ckpt: bool,
 }
 
 /// What the store published, refused and dropped since load. A refusal
@@ -532,6 +597,9 @@ pub struct Turn {
     /// The turn's replay state and its row, which its end parks for the
     /// disk.
     pub replay: Option<(EntryId, usize)>,
+    /// Single-pass Metal prefill checkpointing active: `replay` may lie
+    /// strictly inside a prefill pass and is captured in-kernel at `ckpt_row`.
+    pub single_pass_ckpt: bool,
 }
 
 impl Turn {
@@ -548,6 +616,44 @@ impl Turn {
     /// Whether a pass over `[start, end)` is one a cold prefill runs.
     pub fn cold_pass(&self, start: usize, end: usize) -> bool {
         (start == self.resume || start == 0 || self.is_end(start)) && self.is_end(end)
+    }
+
+    /// An unreached block-aligned point strictly inside `(start, end)` eligible
+    /// for single-pass Metal in-kernel checkpointing (`(point.row - start) % 16 == 0`).
+    pub fn interior_point(&self, start: usize, end: usize) -> Option<Point> {
+        if !self.single_pass_ckpt || end <= start {
+            return None;
+        }
+        self.points
+            .get(self.cursor..)?
+            .iter()
+            .copied()
+            .find(|point| {
+                point.row > start
+                    && point.row < end
+                    && point.row.is_multiple_of(BLOCK_ROWS)
+                    && (point.row - start).is_multiple_of(16)
+            })
+    }
+
+    /// Whether this single-pass turn still has an unreached interior point
+    /// strictly inside one of its remaining planned passes (and thus reserves
+    /// one `row_state_bytes` checkpoint frontier until reached or closed).
+    pub fn has_pending_interior_point(&self) -> bool {
+        if !self.single_pass_ckpt || self.cursor >= self.points.len() {
+            return false;
+        }
+        let mut at = self.last_end.max(self.resume);
+        for &end in &self.ends {
+            if end <= at {
+                continue;
+            }
+            if self.interior_point(at, end).is_some() {
+                return true;
+            }
+            at = end;
+        }
+        false
     }
 
     /// The passes over `[from, to)`, grouped into the runs a layer-major
@@ -569,7 +675,9 @@ impl Turn {
         while at < to {
             let end = self.next_end(at).map_or(to, |end| end.min(to));
             let rows = end - at;
-            let fits = self.cold_pass(at, end) && (rows == grid || rows >= 256);
+            let fits = self.cold_pass(at, end)
+                && (rows == grid || rows >= 256)
+                && self.interior_point(at, end).is_none();
             match runs.last_mut() {
                 Some(run) if open && fits => run.push((at, end)),
                 _ => runs.push(vec![(at, end)]),

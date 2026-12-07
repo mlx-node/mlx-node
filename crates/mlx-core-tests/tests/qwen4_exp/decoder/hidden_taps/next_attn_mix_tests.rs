@@ -208,7 +208,7 @@ fn next_attn_mix_parity_across_prefill_ar_verify_lanes_and_tree() {
         .begin_resumable_prefill_pass(&all_tokens, &[], false, 0.0001)
         .unwrap();
     while let ResumablePrefillOutcome::Paused(run) = outcome {
-        outcome = resumable.step_resumable_prefill_pass(run, 0.0001).unwrap();
+        outcome = resumable.step_resumable_prefill_pass(*run, 0.0001).unwrap();
     }
     let res_taps = resumable.take_hidden_taps();
     assert_eq!(res_taps.len(), 1);

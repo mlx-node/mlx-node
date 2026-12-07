@@ -5035,6 +5035,34 @@ unsafe extern "C" {
         max_blocks: i32,
     ) -> *mut mlx_array;
 
+    pub fn mlx_qwen4_paged_indexer_select_with_scores(
+        iq_rot: *mut mlx_array,
+        plane: *mut mlx_array,
+        block_tables: *mut mlx_array,
+        row_to_lane: *mut mlx_array,
+        nb_per_row: *mut mlx_array,
+        topk: i32,
+        max_blocks: i32,
+        out_selected: *mut *mut mlx_array,
+        out_scores: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_merge_sparse_tree_topk(
+        sel_old: *mut mlx_array,
+        scores_old: *mut mlx_array,
+        scores_new: *mut mlx_array,
+        valid_new: *mut mlx_array,
+        init_ancestors: *mut mlx_array,
+        bmasks_new: *mut mlx_array,
+        iq_rot: *mut mlx_array,
+        new_block_keys: *mut mlx_array,
+        row_new_uid: *mut mlx_array,
+        idx_scale: f32,
+        prefer_latest_on_tie: bool,
+        out_selected: *mut *mut mlx_array,
+        out_ancestors: *mut *mut mlx_array,
+    ) -> bool;
+
     pub fn mlx_qwen4_small_dense_bf16(
         x: *mut mlx_array,
         w: *mut mlx_array,
@@ -5145,6 +5173,24 @@ unsafe extern "C" {
         out_hist: *mut *mut mlx_array,
     ) -> bool;
 
+    pub fn mlx_qwen4_ple_gate_conv_metal_ckpt(
+        x: *mut mlx_array,
+        key: *mut mlx_array,
+        value: *mut mlx_array,
+        norm_key_w: *mut mlx_array,
+        norm_query_w: *mut mlx_array,
+        norm_conv_w: *mut mlx_array,
+        conv_w: *mut mlx_array,
+        history: *mut mlx_array,
+        eps: f32,
+        weight_offset: f32,
+        fuse_residual: bool,
+        ckpt_row: i32,
+        out_x: *mut *mut mlx_array,
+        out_hist: *mut *mut mlx_array,
+        out_hist_ckpt: *mut *mut mlx_array,
+    ) -> bool;
+
     pub fn mlx_qwen4_sparse_qsa_qkv_prep_store(
         qg: *mut mlx_array,
         k_in: *mut mlx_array,
@@ -5235,6 +5281,31 @@ unsafe extern "C" {
         out_state: *mut *mut mlx_array,
         out_history: *mut *mut mlx_array,
     ) -> bool;
+
+    pub fn mlx_qwen4_gdn_prefill_fused_ckpt(
+        qkv: *mut mlx_array,
+        z: *mut mlx_array,
+        a: *mut mlx_array,
+        b: *mut mlx_array,
+        conv_w: *mut mlx_array,
+        scale: *mut mlx_array,
+        dt: *mut mlx_array,
+        norm_w: *mut mlx_array,
+        state_in: *mut mlx_array,
+        history_in: *mut mlx_array,
+        eps: f32,
+        tiled_heads: bool,
+        sigmoid_gate: bool,
+        force_non_nax: bool,
+        ckpt_row: i32,
+        out_y: *mut *mut mlx_array,
+        out_state: *mut *mut mlx_array,
+        out_history: *mut *mut mlx_array,
+        out_state_ckpt: *mut *mut mlx_array,
+        out_history_ckpt: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_metal_prefill_ckpt_supported() -> bool;
 
     // Qwen3.8-Flash-Next Wave 3 Metal AOT primitives (`mlx_qwen4_tiled64.cpp`,
     // `mlx_qwen4_moe_prefill.cpp`, `mlx_qwen4_ops_metal.cpp`, `mlx_qwen4_prefill_ops.cpp`).

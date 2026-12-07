@@ -660,3 +660,213 @@ fn a_store_that_moves_up_drafts_the_turn_after_its_fill() {
     }
     assert_eq!(state.inner.decoder.hidden_tap_layers(), None);
 }
+
+/// Build a 4-layer direct `Inner` whose background `DirectFill` worker is
+/// paused on `fill_hold` so layers start unpublished (`direct_fill_pending() == true`).
+fn filling_direct_inner() -> Inner {
+    let _host = memory::scoped_fixture_host();
+    let (mut decoder, _) =
+        super::route_step::moe_shape_decoder(super::route_step::moe_shape_fixture());
+    decoder.weights.live.fill_hold.hold();
+    go_live(&mut decoder, 0);
+    assert!(
+        decoder.weights.plan.direct,
+        "fixture host must admit direct banks"
+    );
+    assert!(
+        decoder.weights.direct_fill_pending(),
+        "direct fill held on fill_hold must report direct_fill_pending == true"
+    );
+    let c = (*decoder.config).clone();
+    let vision = media::Vision::metadata(&serde_json::Value::Null, &decoder.weights, &c).unwrap();
+    decoder.paged = Some(paged::create_fixture(&c).unwrap());
+    decoder.register_cache_limit();
+    decoder.weights.publish_live();
+    decoder.residency_changed();
+    inner_over(decoder, vision, false)
+}
+
+/// Complete every unpublished direct layer via `device_expert_slots` (simulating
+/// Turn A finishing its prefill while remaining in `open_turns`).
+fn complete_direct_fill_via_slots(inner: &mut Inner) {
+    let probe = MxArray::from_uint32(&[0], &[1]).unwrap();
+    for layer in 0..inner.decoder.config.num_hidden_layers {
+        inner
+            .decoder
+            .weights
+            .device_expert_slots(layer, &probe)
+            .unwrap()
+            .expect("direct layer bank must publish");
+    }
+}
+
+/// Regression suite for the sticky `direct_fill_pass` lifecycle bug:
+/// - (a) overlapping Turn B opens after Turn A finished direct fill while
+///   Turn A is still in `open_turns` -> Turn B gets `begin_draft_turn == true`,
+///   `direct_fill_pass == false`, and Turn A's decode gets fast L0+L3
+///   `decode_should_submit`;
+/// - (a') both Turn A and Turn B open during fill, Turn A completes fill ->
+///   Turn B's `begin_draft_turn` returns `true`;
+/// - (b2) background fill finishes after `open_turn` before `begin_draft_turn`
+///   -> `begin_draft_turn` polls messages and returns `true`;
+/// - (d) `direct_error.is_some()` fails closed (`direct_fill_pending == true`,
+///   `begin_draft_turn == false`), and `begin_turn` still latches
+///   `direct_fill_pass = true` even when `start_direct_fill` returns `Err`.
+#[test]
+fn overlapping_turns_and_live_direct_fill_readiness_never_stick_direct_fill_pass() {
+    use mlx_core::models::qwen4_exp::decoder::device_routes::DeviceRouteMode;
+
+    let _host = memory::scoped_fixture_host();
+    let c = super::route_step::moe_shape_config();
+    let draft = || moe_draft(c.hidden_size, c.vocab_size, c.num_hidden_layers);
+
+    // (a) Turn A opens during fill, completes fill while still in `open_turns`,
+    //     gets fast L0+L3 decode schedule immediately, and overlapping Turn B
+    //     clears `direct_fill_pass` and drafts.
+    {
+        let mut inner = drafted(filling_direct_inner(), draft());
+        inner.scheduled_turn_opened(1);
+        assert!(inner.decoder.weights.direct_fill_pass());
+        assert!(inner.decoder.weights.direct_fill_pending());
+        assert!(
+            !inner.begin_draft_turn(1).unwrap(),
+            "(a) Turn A opening while fill is held stays plain"
+        );
+
+        complete_direct_fill_via_slots(&mut inner);
+        assert!(
+            !inner.decoder.weights.direct_fill_pending(),
+            "(a) live direct_fill_pending clears as soon as every layer publishes"
+        );
+        assert!(
+            inner.decoder.weights.direct_fill.is_none(),
+            "(a) completed DirectFill worker handle drops after last layer publishes"
+        );
+        assert!(
+            inner.decoder.weights.direct_fill_pass(),
+            "(a) accept_direct_message preserves direct_fill_pass for the in-flight turn"
+        );
+        // Turn A's decode gets fast L0+L3 `decode_should_submit` right away.
+        inner.decoder.device_routes = DeviceRouteMode::DirectIdentity;
+        let submitted: Vec<usize> = (1..=48)
+            .filter(|&completed| inner.decoder.decode_should_submit(completed))
+            .collect();
+        assert_eq!(
+            submitted,
+            vec![1, 4],
+            "(a) Turn A decode must use fast L0+L3 schedule once fill completes"
+        );
+        inner.decoder.device_routes = DeviceRouteMode::Off;
+
+        // Turn B opens while Turn A is still in `open_turns`.
+        assert!(inner.open_turns.contains(&1));
+        inner.scheduled_turn_opened(2);
+        assert!(
+            !inner.decoder.weights.direct_fill_pass(),
+            "(a) overlapping Turn B must refresh direct_fill_pass to false"
+        );
+        assert!(
+            inner.begin_draft_turn(2).unwrap(),
+            "(a) overlapping Turn B must admit DFlash2 drafting"
+        );
+        inner.scheduled_turn_closed(2);
+        inner.scheduled_turn_closed(1);
+    }
+
+    // (a') Both Turn A and Turn B open during fill; Turn A completes fill ->
+    //      Turn B's `begin_draft_turn` returns `true`.
+    {
+        let mut inner = drafted(filling_direct_inner(), draft());
+        inner.scheduled_turn_opened(1);
+        inner.scheduled_turn_opened(2);
+        assert!(inner.decoder.weights.direct_fill_pass());
+        assert!(inner.decoder.weights.direct_fill_pending());
+        assert!(!inner.begin_draft_turn(1).unwrap());
+
+        complete_direct_fill_via_slots(&mut inner);
+        assert!(
+            inner.begin_draft_turn(2).unwrap(),
+            "(a') Turn B opened during fill must admit drafting once Turn A finishes fill"
+        );
+        assert!(
+            !inner.decoder.weights.direct_fill_pass(),
+            "(a') refresh_direct_fill_ready clears stale direct_fill_pass"
+        );
+        inner.scheduled_turn_closed(2);
+        inner.scheduled_turn_closed(1);
+    }
+
+    // (b2) Background worker finishes after `open_turn` before `begin_draft_turn`
+    //      -> `begin_draft_turn` polls completed messages and returns `true`.
+    {
+        let mut inner = drafted(filling_direct_inner(), draft());
+        inner.scheduled_turn_opened(1);
+        assert!(inner.decoder.weights.direct_fill_pass());
+        assert!(inner.decoder.weights.direct_fill_pending());
+
+        inner.decoder.weights.live.fill_hold.release();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while inner
+            .decoder
+            .weights
+            .live
+            .direct_fill_in_progress
+            .load(Ordering::Acquire)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "(b2) background direct fill worker did not complete"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            inner.begin_draft_turn(1).unwrap(),
+            "(b2) begin_draft_turn must poll background fill and admit drafting"
+        );
+        assert!(!inner.decoder.weights.direct_fill_pass());
+        assert!(!inner.decoder.weights.direct_fill_pending());
+        assert!(inner.decoder.weights.direct_fill.is_none());
+        inner.scheduled_turn_closed(1);
+    }
+
+    // (d) `direct_error.is_some()` fails closed, and `begin_turn` still latches
+    //     `direct_fill_pass = true` when `start_direct_fill` returns `Err`.
+    {
+        let mut ready = drafted(direct_inner(), draft());
+        assert!(!ready.decoder.weights.direct_fill_pending());
+        ready
+            .decoder
+            .weights
+            .set_direct_error_for_test(Some("synthetic last-layer fill failure".into()));
+        assert!(
+            ready.decoder.weights.direct_fill_pending(),
+            "(d) latched direct_error must keep direct_fill_pending == true"
+        );
+        ready.open_turns.insert(1);
+        assert!(
+            !ready.begin_draft_turn(1).unwrap(),
+            "(d) latched direct_error must block begin_draft_turn"
+        );
+        ready.scheduled_turn_closed(1);
+
+        let mut broken = drafted(filling_direct_inner(), draft());
+        broken.decoder.weights.direct_fill = None;
+        broken.decoder.weights.gguf_source = None;
+        broken.decoder.weights.set_direct_fill_pass_for_test(false);
+        let err = broken
+            .decoder
+            .weights
+            .begin_turn()
+            .expect_err("(d) missing gguf_source must fail start_direct_fill");
+        assert!(
+            err.reason.contains("no main source"),
+            "unexpected begin_turn error: {}",
+            err.reason
+        );
+        assert!(
+            broken.decoder.weights.direct_fill_pass(),
+            "(d) begin_turn must latch direct_fill_pass = true even when start_direct_fill errs"
+        );
+        assert!(broken.decoder.weights.direct_fill_pending());
+    }
+}

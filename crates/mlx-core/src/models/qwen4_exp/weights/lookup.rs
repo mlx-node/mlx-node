@@ -1105,11 +1105,17 @@ impl Store {
         }
 
         let file = self.ple_file_for(&table.path)?;
-        let cache = self
-            .ple_pool
+        if table.width == super::ple_pool::PLE_ROW_CACHE_WIDTH && self.ple_pool.is_none() {
+            let _ = self.ple_pool();
+        }
+        let pool = self.ple_pool.as_ref().cloned();
+        let cache = pool
             .as_ref()
-            .and_then(|pool| pool.anchor_cache_snapshot())
+            .and_then(|p| p.anchor_cache_snapshot())
             .filter(|c| c.matches_table(&table));
+        let row_cache_tid = pool
+            .as_ref()
+            .map_or(0, |p| p.register_row_cache_table(&table));
         let row_bytes = table.row_bytes;
         let shape = [ids.len() as i64, width as i64];
 
@@ -1136,9 +1142,20 @@ impl Store {
                     dst_slice.copy_from_slice(cached);
                     continue;
                 }
+                if row_cache_tid != 0
+                    && let Some(p) = pool.as_deref()
+                    && p.row_cache_get(row_cache_tid, row_id, dst_slice)
+                {
+                    continue;
+                }
                 let off = table.table_offset + (row_id as u64) * (row_bytes as u64);
                 file.read_exact_at(raw_buf, off).map_err(err)?;
                 table.format.decode_row(raw_buf, dst_slice);
+                if row_cache_tid != 0
+                    && let Some(p) = pool.as_deref()
+                {
+                    p.row_cache_insert(row_cache_tid, row_id, dst_slice);
+                }
             }
             Ok(())
         };

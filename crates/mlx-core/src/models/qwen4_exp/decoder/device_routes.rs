@@ -273,18 +273,20 @@ impl Decoder {
         project: bool,
         keep_hidden_views: bool,
     ) -> Result<MxArray> {
-        let direct_identity_now = self
+        let direct_identity = self
             .weights
-            .direct_identity_ready(self.config.num_hidden_layers);
+            .direct_identity_ready(self.config.num_hidden_layers)
+            && !self.weights.direct_fill_pending();
         let prefill_shape_ok = prefill_device_routes_eligible(
             &self.config,
             super::batch::prefill_moe_fused_enabled(),
             super::super::weights::residency::metal_nax_active(),
-            direct_identity_now,
+            direct_identity,
         );
+        let min_window = if direct_identity { 2 } else { 256 };
         if windows
             .iter()
-            .any(|tokens| !(256..=4096).contains(&tokens.len()))
+            .any(|tokens| !(min_window..=4096).contains(&tokens.len()))
             || embeddings.is_some()
             || !self.gguf()
             || !self.weights.embedding_is_bf16()
@@ -300,9 +302,6 @@ impl Decoder {
             return self.prefill_group_inner(windows, next, embeddings, project, keep_hidden_views);
         }
         self.weights.complete_device_readers()?;
-        let direct_identity = self
-            .weights
-            .direct_identity_ready(self.config.num_hidden_layers);
         if direct_identity {
             // Direct mode with every layer identity-ready: route misses cannot happen.
             // Skip `snapshot()`, route tape concat/readback, and 48 HashSet commits.
@@ -325,6 +324,7 @@ impl Decoder {
                 }
                 flush_list.extend(streams.iter());
                 flush_list.extend(self.pending_state_arrays());
+                flush_list.extend(self.pending_ckpt_arrays());
                 if let Some(taps) = &self.hidden_taps {
                     flush_list.extend(taps.last_pass_arrays().iter());
                 }
@@ -412,6 +412,7 @@ impl Decoder {
         let mut completed = outputs.to_vec();
         completed.push(&tape);
         completed.extend(self.pending_state_arrays());
+        completed.extend(self.pending_ckpt_arrays());
         if let Some(taps) = &self.hidden_taps {
             completed.extend(taps.last_pass_arrays().iter());
         }
@@ -452,6 +453,7 @@ impl Decoder {
         embeddings: Option<&MxArray>,
         project: bool,
     ) -> Result<MxArray> {
+        let ckpt_local = self.prefill_ckpt_row();
         if let Some(adapter) = &mut self.paged {
             adapter
                 .eval_pending_pool_writes()
@@ -463,6 +465,9 @@ impl Decoder {
                 .map_err(Error::from_reason)?;
         }
         self.restore_state(base);
+        if let Some(local) = ckpt_local {
+            self.arm_prefill_ckpt(local);
+        }
         self.weights
             .live
             .route_replays
@@ -497,7 +502,7 @@ impl Decoder {
         // Layer 3 (matching CUDA's L0+L3 schedule) so Metal starts executing
         // immediately while CPU builds Layer 1 (PLE)..Layer 39 in parallel, and
         // skip all later mid-pass flushes until the unified end-of-step barrier.
-        if self.device_routes.is_direct_identity() && !self.weights.direct_fill_pass() {
+        if self.device_routes.is_direct_identity() && !self.weights.direct_fill_pending() {
             return matches!(completed_layers, 1 | 4);
         }
         // Match the upstream overlap schedule for partial-slot tentative passes:
