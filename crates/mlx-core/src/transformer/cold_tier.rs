@@ -1377,8 +1377,7 @@ impl ChainPrefetch {
     }
 
     /// Test-only: waits up to 5 s for the reader's last chunk.
-    #[cfg(any(test, feature = "test-hooks"))]
-    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+    #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn await_reader_for_test(&self) {
         for _ in 0..5000 {

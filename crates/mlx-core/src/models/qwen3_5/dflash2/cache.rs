@@ -138,7 +138,8 @@ pub enum BlockKeys {
 }
 
 impl DraftKvWindow {
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn new(slots: i64, reserve: i64) -> Self {
         Self::new_with_guard(slots, reserve, 0)
     }
@@ -851,14 +852,6 @@ impl DFlash2ContextCache {
     /// is full and wrapping, only the `<= append_rows` overwritten live ring
     /// rows per layer are deep-copied and eagerly materialized in one eval
     /// barrier before the append mutates the buffers in place.
-    #[cfg(not(feature = "test-hooks"))]
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn snapshot_for_append(&self, append_rows: usize) -> Result<DFlash2AppendRollback> {
-        let rollback = self.snapshot_for_append_lazy(append_rows)?;
-        Self::materialize_append_rollbacks(&[&rollback], "dflash2::snapshot_for_append")?;
-        Ok(rollback)
-    }
-
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn snapshot_for_append(&self, append_rows: usize) -> Result<DFlash2AppendRollback> {

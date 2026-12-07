@@ -72,10 +72,14 @@ impl Qwen35Restore {
     }
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 thread_local! {
     /// Each restore poll waits for its reader's last chunk first.
     pub static AWAIT_READERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
     /// The next landings are refused memory, as a claim the ledger makes
     /// wait for what lands.
     pub static REFUSED_LANDINGS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -326,7 +330,7 @@ impl Qwen35Inner {
         let Phase::Reading(prefetch) = &mut restore.phase else {
             return Ok(None);
         };
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(feature = "test-hooks")]
         if AWAIT_READERS.with(std::cell::Cell::get) {
             prefetch.await_reader_for_test();
         }

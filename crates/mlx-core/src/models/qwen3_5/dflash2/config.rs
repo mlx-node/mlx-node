@@ -122,7 +122,7 @@ pub struct DFlash2Config {
     #[doc(hidden)]
     pub rms_norm_eps: f64,
     #[cfg(not(feature = "test-hooks"))]
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub(super) max_position_embeddings: usize,
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
