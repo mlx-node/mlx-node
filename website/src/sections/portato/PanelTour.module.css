@@ -22,7 +22,8 @@
   min-width: 0;
 }
 
-/* Before the script measures, the box keeps the window's height for its width, so the page does not jump. */
+/* Before the script measures, the box has the size the script gives it (protocol.ts: WINDOW_HEIGHT for the window,
+   PAGE_TALL and PAGE_HEIGHT_MAX for the page alone below WINDOW_FROM), so the page does not jump. */
 .box {
   margin-inline: auto;
   background: var(--surface);
@@ -32,6 +33,11 @@
 }
 .box:not([data-ready]) {
   height: calc(var(--h) * 100cqw / var(--w));
+}
+@container (width < 840px) {
+  .box:not([data-ready]) {
+    height: min(140cqw, 640px);
+  }
 }
 .box:not([data-ready]) .frame {
   visibility: hidden;

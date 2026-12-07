@@ -36,7 +36,9 @@ import '../portato.css';
 const noop = (): void => {};
 const EXPANDED_WIDTH_PX = 208;
 const RAIL_WIDTH_PX = 52;
-const MAIN_STYLE: CSSProperties = { overflow: 'hidden', scrollbarGutter: 'auto' };
+// The app's page scroller, except that its end hands the wheel on to the site's page around the frame.
+const MAIN_STYLE: CSSProperties = { overscrollBehavior: 'auto' };
+const PAGE_STYLE: CSSProperties = { height: '100vh', overflowY: 'auto', background: 'var(--background)' };
 
 export type PanelForm = 'window' | 'page';
 export type PanelLocation = ComponentProps<typeof Router>['location'];
@@ -121,7 +123,7 @@ export interface PanelWindowProps {
   page: string;
   /** False: nothing moves (reduced motion). */
   moving: boolean;
-  /** The element whose bottom edge is the end of the page: the frame is made that tall. */
+  /** The element that holds the drawn page: a swap changes its children. */
   measure: Ref<HTMLDivElement>;
   /** Whether a link of the app leads somewhere in the tour: `inPage` for a link of the page, not of the sidebar. */
   goes: (href: string, inPage: boolean) => boolean;
@@ -164,8 +166,13 @@ function Shell({
       <PageSwap page={page}>{children}</PageSwap>
     </div>
   );
-  if (form === 'page') return <div style={{ minHeight: '100vh', background: 'var(--background)' }}>{pages}</div>;
-  const shellStyle = { '--sidebar-w': sidebarWidth, height: 'auto', minHeight: '100vh' } as unknown as CSSProperties;
+  if (form === 'page')
+    return (
+      <div data-scroll-root="" style={PAGE_STYLE}>
+        {pages}
+      </div>
+    );
+  const shellStyle = { '--sidebar-w': sidebarWidth } as unknown as CSSProperties;
   return (
     <motion.div
       data-shell=""

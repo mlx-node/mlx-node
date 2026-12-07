@@ -3,7 +3,8 @@
 // file agree on protocol.ts:
 // - the hash (`#view=metrics&frame=page`) is the view and the form the tour asks for; a change of it is a navigation;
 // - a navigation made inside (the sidebar, a Metrics tab, a link of a page) writes the hash back and sends `cp-view`;
-// - `cp-size` carries the drawn height of the page shown, so the tour can make the frame that tall.
+// - `cp-drawn` says which view is drawn, so the tour sizes the frame for it only once it shows.
+// The frame has the window's size; a taller page scrolls inside, from its top after each swap.
 // Only PanelFrame imports this file, and only lazily: its chunk (`PanelViews-*.js`) is the one client script that may
 // hold the app's pages, and check-portato-mock holds it to that.
 import { ensureModelColors, resetModelColors } from '@dashboard/lib/model-colors';
@@ -18,7 +19,7 @@ import { seedLiveHistory, watchFeed } from './live.mock';
 import { MetricsView } from './MetricsView';
 import { ModelsView } from './ModelsView';
 import { PanelWindow, type PanelForm, type PanelNavigator } from './PanelWindow';
-import { cpHash, readHash, type CpSize, type CpView } from './protocol';
+import { cpHash, readHash, type CpView } from './protocol';
 import { SessionView } from './SessionView';
 import './PanelViews.css';
 
@@ -114,8 +115,6 @@ function Page({ view }: { view: CpView }) {
 }
 
 const noop = (): void => {};
-/** A page settles within this long of a switch or a press: the app's longest motion here is 0.6 s. */
-const SETTLE_MS = 1500;
 export default function PanelViews() {
   const [form, setForm] = useState<PanelForm>(() => readHash(location.hash).form);
   const [place, setPlace] = useState<Place>(() => placeOf(readHash(location.hash).view));
@@ -162,59 +161,24 @@ export default function PanelViews() {
     window.frameElement?.dispatchEvent(new CustomEvent<CpView>('cp-view', { detail: view }));
   }, [view, form]);
 
-  // The height of the page shown. While a page leaves, the one drawn is still the old one: `data-cp-drawn` on it says
-  // which, so the tour never takes one view's height for another's.
-  const acted = useRef(performance.now());
+  // The view drawn. While a page leaves, the one drawn is still the old one: `data-cp-drawn` on it says which.
   const report = useCallback((): void => {
     const node = measure.current;
     const root = node?.closest<HTMLElement>('[data-cp-root]');
     const drawn = node?.querySelector<HTMLElement>('[data-cp-drawn]')?.dataset.cpDrawn as CpView | undefined;
-    if (node == null || root == null || drawn === undefined) return;
-    const height = Math.ceil(node.getBoundingClientRect().bottom - root.getBoundingClientRect().top);
-    const width = window.innerWidth;
-    if (
-      root.dataset.cpView === drawn &&
-      root.dataset.cpHeight === String(height) &&
-      root.dataset.cpWidth === String(width)
-    )
-      return;
+    if (node == null || root == null || drawn === undefined || root.dataset.cpView === drawn) return;
     root.dataset.cpView = drawn;
-    root.dataset.cpWidth = String(width);
-    root.dataset.cpHeight = String(height);
-    const detail: CpSize = {
-      view: drawn,
-      form: root.dataset.cpForm === 'page' ? 'page' : 'window',
-      width,
-      height,
-      settling: performance.now() - acted.current < SETTLE_MS,
-    };
-    window.frameElement?.dispatchEvent(new CustomEvent('cp-size', { detail }));
-  }, []);
-  // What the reader does, and what the tour asks for: a height that changes right after is theirs, not the replay's.
-  useEffect(() => {
-    const act = (): void => {
-      acted.current = performance.now();
-    };
-    const events = ['pointerdown', 'keydown', 'hashchange', 'resize'] as const;
-    for (const name of events) window.addEventListener(name, act, true);
-    return () => {
-      for (const name of events) window.removeEventListener(name, act, true);
-    };
+    root.querySelector('[data-scroll-root]')?.scrollTo(0, 0);
+    window.frameElement?.dispatchEvent(new CustomEvent<CpView>('cp-drawn', { detail: drawn }));
   }, []);
   useLayoutEffect(() => {
     const node = measure.current;
     if (!node) return;
     report();
-    const sizes = new ResizeObserver(report);
-    sizes.observe(node);
-    // A swap changes which view is drawn, and two pages can be as tall as each other: the swapped pages are this
-    // node's children.
+    // A swap of pages changes this node's children.
     const swaps = new MutationObserver(report);
     swaps.observe(node, { childList: true });
-    return () => {
-      sizes.disconnect();
-      swaps.disconnect();
-    };
+    return () => swaps.disconnect();
   }, [report, form, view]);
 
   useEffect(() => (MOVING ? watchFeed() : undefined), []);
