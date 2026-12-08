@@ -1344,7 +1344,6 @@ jobs:
             qwen3_5_delta_chat
             p2_paged_thinking_honors_enable
             qwen3_5_state_tier_restart
-            qwen3_5_concurrent_batched_parity
           )
           lfm2_tests=(
             lfm2_paged_vs_flat_parity
@@ -1477,7 +1476,13 @@ jobs:
   # precompiled test binaries from `e2e-build` (and `rust-tests-build` for the
   # synthetic MoE gate) with zero Rust compilation inside the matrix legs.
   #
-  # Excluded families on hosted runners:
+  # Excluded families / gates on 7 GB hosted runners:
+  # - qwen3_5 Stage 2 concurrent parity (`qwen3_5_concurrent_batched_parity`):
+  #   Qwen3.5-0.8B bf16 (~2.44 GiB spare drop) plus `HostRule`'s 3 GiB reserve
+  #   and margin exceeds a 7 GB `macos-26` VM; run locally on 16 GB+ Apple
+  #   Silicon with `QWEN35_STAGE2_MODEL_PATH=<ckpt> cargo test -p mlx-core
+  #   --features e2e-tests --test qwen3_5_concurrent_batched_parity --
+  #   --ignored --test-threads=1 --nocapture`.
   # - qwen3_5 MoE (smallest published checkpoint is 35B-A3B, ~70 GB)
   # - nemotron_h (only published checkpoint is 30B-A3B, needs ~38 GB disk / ~42 GB RAM;
   #   run locally on 48 GB+ Apple Silicon with:
@@ -1523,7 +1528,6 @@ jobs:
             # TS paged gate keyed on QWEN3_PAGED_PARITY_MODEL_PATH (opt-in by
             # design; zero-delta has no Rust twin).
             paged_ts: __test__/models/qwen3-paged-zero-delta.test.ts
-            stage2_rust: ''
             suite_bin: ''
             suite_tests: ''
             # `*_metallib_names` also carry the `#[ignore]`d build-every-
@@ -1546,7 +1550,6 @@ jobs:
             stage1_rust: ''
             stage1_ts: ''
             paged_ts: ''
-            stage2_rust: qwen3_5_concurrent_batched_parity
             tests: >-
               qwen3_5_session
               qwen3_5_delta_chat
@@ -1568,7 +1571,6 @@ jobs:
             stage1_rust: ''
             stage1_ts: ''
             paged_ts: ''
-            stage2_rust: ''
             suite_bin: ''
             suite_tests: ''
             tests: >-
@@ -1641,22 +1643,6 @@ jobs:
             # qwen3_prefill_cancel reads this before its test binary starts.
             # CI=true makes a missing/wrong value fail instead of self-skip.
             export MLX_PAGED_PREFILL_CHUNK_SIZE=512
-          fi
-          # Run Stage 2 concurrent parity BEFORE heavy SSD/restart suites so
-          # `HostRule::admits(ClaimClass::Start)` runs on a clean 7 GB VM.
-          # Reclaim cold OS compressor pages first (mirroring the memory wash
-          # that in-job `rustc` used to trigger before `e2e-build` existed).
-          if [ -n "${{ matrix.stage2_rust }}" ]; then
-            t="${{ matrix.stage2_rust }}"
-            chmod +x "$e2e_bundle/$t"
-            node "$GITHUB_WORKSPACE/.github/scripts/reclaim-macos-host-memory.ts"
-            echo "==> Host VM state before $t"
-            sysctl hw.memsize kern.memorystatus_vm_pressure_level kern.memorystatus_level vm.swapusage 2>/dev/null || true
-            vm_stat || true
-            echo "==> Running e2e binary: $t"
-            (cd crates/mlx-core && CARGO_MANIFEST_DIR="$GITHUB_WORKSPACE/crates/mlx-core" \
-              QWEN35_STAGE2_MODEL_PATH="$ckpt" MLX_SCHED_MAX_NUM_SEQS=2 \
-              "$e2e_bundle/$t" --ignored --test-threads=1 --nocapture)
           fi
           for t in ${{ matrix.tests }}; do
             chmod +x "$e2e_bundle/$t"
