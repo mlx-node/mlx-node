@@ -2627,6 +2627,11 @@ describe('P-2: the deadline of an op whose input went keeps that it may have gon
     await vi.advanceTimersByTimeAsync(5_000);
     expect(await next).toMatchObject({ ok: true });
   });
+
+  it('P-2: the host keeps the reason line of a deadline timeout whose step was sent, so the model reads it may have gone through', () => {
+    expect(isBrowserReason('timeout', SENT_TIMEOUT_REASON)).toBe(true);
+    expect(formatErrorText('timeout', SENT_TIMEOUT_REASON).split('\n')[2]).toBe(`reason: ${SENT_TIMEOUT_REASON}`);
+  });
 });
 
 describe('an open past its budget starts no page', () => {
