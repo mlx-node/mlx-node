@@ -36,6 +36,7 @@
     "@types/node": "catalog:",
     "app-builder-lib": "26.18.0",
     "electron": "45.5.0",
+    "happy-dom": "21.0.4",
     "vite-plus": "catalog:"
   },
   "engines": {

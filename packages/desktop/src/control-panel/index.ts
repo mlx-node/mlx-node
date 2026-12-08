@@ -46,6 +46,7 @@ import {
 } from '@mlx-node/dashboard';
 
 import { createCliLauncher, type DesktopCliConfig } from '../cli-launcher.js';
+import { createPanelBrowser, readBrowserEventMessage, readBrowserReplyMessage } from './browser-messages.js';
 import {
   firstClosing,
   LEDGER_DIR_ENV,
@@ -109,6 +110,9 @@ const earlyRemotePorts: Array<{ port: unknown; portId: string }> = [];
 const earlyAppUpdates: unknown[] = [];
 /** MAIN's remote access states that arrived before the runtime existed. */
 const earlyRemoteStates: unknown[] = [];
+
+/** MAIN's agent tabs in Peek: one call per op, answered by MAIN or by the call's own timer. */
+const browser = createPanelBrowser((message) => toMain.postMessage(message));
 
 const REMOTE_CALL_TIMEOUT_MS = 30_000;
 let nextRemoteCallId = 0;
@@ -279,6 +283,24 @@ toMain.on('message', (event) => {
     }
     return;
   }
+  const browserReply = readBrowserReplyMessage(event.data);
+  if (browserReply === 'invalid') {
+    logError('[mlx] dropped a browser reply message of unknown shape');
+    return;
+  }
+  if (browserReply !== null) {
+    browser.reply(browserReply.id, browserReply.reply);
+    return;
+  }
+  const browserEvent = readBrowserEventMessage(event.data);
+  if (browserEvent === 'invalid') {
+    logError('[mlx] dropped a browser event message of unknown shape');
+    return;
+  }
+  if (browserEvent !== null) {
+    browser.event(browserEvent.event);
+    return;
+  }
   const remotePortMsg = readRemotePortMessage(event.data);
   if (remotePortMsg === 'invalid') {
     logError('[mlx] dropped a remote port message of unknown shape');
@@ -310,6 +332,7 @@ const closing = firstClosing();
 function teardown(code: number): void {
   shuttingDown = true;
   failAllPendingRemoteCalls('Control panel is shutting down.');
+  browser.close();
   for (const entry of earlyRemotePorts.splice(0)) {
     closeRawPort(entry.port);
     post({ type: REMOTE_PORT_READY_MESSAGE, portId: entry.portId, ok: false });
@@ -365,6 +388,8 @@ runtime = createDashboardRuntime({
   gmailControl: (message) => post({ type: 'mlx-gmail', ...message }),
   // Remote Access actions; MAIN's broker forwards to RemoteManager and replies on the parent port.
   remoteControl: (request) => sendRemoteCall(request),
+  // Chat and Work drive agent tabs in Peek; MAIN checks every op before it touches a page.
+  browserControl: browser.control,
   // A worker restart is told to MAIN; it never ends this process or a turn.
   onLifecycle: (event) => onRuntimeLifecycle(event, post, () => runtime?.busyConversations().length ?? 0, logError),
 });

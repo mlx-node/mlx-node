@@ -1,0 +1,815 @@
+/**
+ * One agent tab's page over CDP (`webContents.debugger`, protocol 1.3): every op of section 4.4 of the spec, each CDP
+ * command under a timer, the page agent in its isolated world, the settle after an act, and the page events an op
+ * reports. Electron-free: the window code hands in the debugger and the guest as the two small interfaces below.
+ */
+
+import type {
+  AgentTabErrorCode,
+  AgentTabOp,
+  AgentTabReply,
+  BrowserKey,
+  PageEvent,
+  PageFacts,
+  Walk,
+} from '@mlx-node/dashboard';
+
+import { type AgentNavigation, classifyAgentNavigation } from '../window-policy.js';
+import { keyEvents, pageKeyOf, realKeyAllowed } from './keys.js';
+import {
+  AGENT_WORLD,
+  CAPTURE_WAIT_MS,
+  CDP_COMMAND_MS,
+  HIGHLIGHT_AFTER_MS,
+  HIGHLIGHT_BEFORE_MS,
+  HURRIED_SETTLE_MS,
+  LOAD_WAIT_MS,
+  NAVIGATION_START_MS,
+  PAGE_EVENTS_MAX,
+  QUIET_CAP_MS,
+  QUIET_MS,
+  READ_HTML_MAX_CHARS,
+  READ_TEXT_MAX_CHARS,
+  SHOT_MAX_BYTES,
+  SHOT_QUALITY,
+  SHOT_RETRY_QUALITY,
+  SHOT_WIDTH_MAX,
+  WALK_ITEMS_MAX,
+  WALK_SECTIONS_MAX,
+  WALK_VISIT_MAX,
+} from './limits.js';
+import { type PageCaps, pageAgent, type PointResult, type Target, type TypeResult } from './page-agent.js';
+
+/** The debugger as the driver uses it: one command at a time, answered or rejected. */
+export interface Cdp {
+  send(method: string, params?: Record<string, unknown>): Promise<unknown>;
+}
+
+/** The guest `webContents` as the driver uses it. */
+export interface GuestPage {
+  url(): string;
+  title(): string;
+  loading(): boolean;
+  load(url: string): Promise<void>;
+  canGoBack(): boolean;
+  /** The address one step back, or null. */
+  backUrl(): string | null;
+  goBack(): void;
+}
+
+/** What the tab manager lends one op. */
+export interface OpControl {
+  /** Before any input: the code that ends the op now, or null. */
+  gate(): 'stopped' | 'user-control' | null;
+  /** The input reached the page; from now on the op finishes. */
+  acted(): void;
+  /** The user took over after the input: settle for at most a second. */
+  hurried(): boolean;
+  /** What the agent is doing, for the agent bar. */
+  action(verb: AgentActionVerb, target: string | null): void;
+  /** Ask the SPA to focus the tab for a real key: the request id while its key guard is on, or null. */
+  focus(): Promise<string | null>;
+  keyDone(id: string): void;
+  /** `Date.now()` by which the op must answer. */
+  deadline: number;
+  /** The tab's next ref, read and moved forward by the op. */
+  next: number;
+}
+
+export type AgentActionVerb = 'open' | 'read' | 'click' | 'type' | 'pick' | 'press' | 'scroll' | 'screenshot' | 'back';
+
+export interface Driver {
+  /** Turn on the CDP domains the ops use. */
+  start(): Promise<void>;
+  run(op: AgentTabOp, control: OpControl): Promise<AgentTabReply>;
+  /** A CDP event of the guest. */
+  message(method: string, params: unknown): void;
+  /** The main frame started a new document. */
+  navigationStarted(): void;
+  /** The guest stopped loading. */
+  loadStopped(): void;
+  /** A page event the window code saw: a pop-up, a download, a blocked address. */
+  event(event: PageEvent): void;
+  /** A navigation the policy refused. */
+  blocked(url: string, why: Exclude<AgentNavigation, 'allow'>): void;
+  crashed(): void;
+  hideHighlight(): void;
+}
+
+export interface DriverDeps {
+  cdp: Cdp;
+  page: GuestPage;
+  mode(): 'chat' | 'work';
+  /** The app's dark scheme, for the highlight colour. */
+  dark(): boolean;
+}
+
+class CdpTimeout extends Error {}
+
+/** The page agent's caps, from `limits.ts`. */
+export const PAGE_CAPS: PageCaps = {
+  itemsMax: WALK_ITEMS_MAX,
+  sectionsMax: WALK_SECTIONS_MAX,
+  visitMax: WALK_VISIT_MAX,
+  htmlMaxChars: READ_HTML_MAX_CHARS,
+  textMaxChars: READ_TEXT_MAX_CHARS,
+};
+
+/** Installs `globalThis.__mlx` in the isolated world and yields its document id. */
+export function installExpression(): string {
+  return `(() => { globalThis.__mlx = (${pageAgent.toString()})(window, ${JSON.stringify(PAGE_CAPS)}); return globalThis.__mlx.doc; })()`;
+}
+
+const BLOCK_REASON: Readonly<Record<Exclude<AgentNavigation, 'allow'>, string>> = {
+  'not-https': 'not https',
+  local: 'local address',
+  'not-web': 'not a web address',
+};
+
+export function blockReason(why: Exclude<AgentNavigation, 'allow'>): string {
+  return BLOCK_REASON[why];
+}
+
+/** A Chromium net error name as `ERR_` + A-Z 0-9 `_`, at most 64 characters; anything else is `ERR_FAILED`. */
+export function netError(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (typeof code !== 'string' || !code.startsWith('ERR_') || code.length < 5 || code.length > 64) return 'ERR_FAILED';
+  for (let i = 4; i < code.length; i += 1) {
+    const c = code.charCodeAt(i);
+    if (!((c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95)) return 'ERR_FAILED';
+  }
+  return code;
+}
+
+function isSpaceCode(code: number): boolean {
+  return (
+    code === 32 || (code >= 9 && code <= 13) || code === 0x85 || code === 0xa0 || code === 0x2028 || code === 0x2029
+  );
+}
+
+function isRemovedCode(code: number): boolean {
+  return (
+    code <= 0x1f ||
+    (code >= 0x7f && code <= 0x9f) ||
+    code === 0x061c ||
+    (code >= 0x200b && code <= 0x200f) ||
+    (code >= 0x202a && code <= 0x202e) ||
+    (code >= 0x2066 && code <= 0x2069) ||
+    code === 0xfeff ||
+    (code >= 0xd800 && code <= 0xdfff)
+  );
+}
+
+/** As `cleanLine` of the dashboard's `result-text.ts`: one line, at most 80 code points + `…`. */
+function cleanName(text: string): string {
+  const max = 80;
+  let out = '';
+  let count = 0;
+  let space = false;
+  let cut = false;
+  for (const ch of text) {
+    const code = ch.codePointAt(0)!;
+    if (isSpaceCode(code)) {
+      space = true;
+      continue;
+    }
+    if (isRemovedCode(code)) continue;
+    if (space && out !== '') {
+      if (count >= max) {
+        cut = true;
+        break;
+      }
+      out += ' ';
+      count += 1;
+    }
+    space = false;
+    if (count >= max) {
+      cut = true;
+      break;
+    }
+    out += ch;
+    count += 1;
+  }
+  return cut ? `${out.trimEnd()}…` : out;
+}
+
+const LINE_ROLES = new Set([
+  'button',
+  'link',
+  'textbox',
+  'searchbox',
+  'password',
+  'checkbox',
+  'radio',
+  'switch',
+  'combobox',
+  'listbox',
+  'menuitem',
+  'menuitemcheckbox',
+  'menuitemradio',
+  'tab',
+  'slider',
+  'spinbutton',
+  'treeitem',
+  'option',
+  'clickable',
+]);
+
+/** The `reason:` of a covered target, written the way the Control Panel reads it back. */
+export function coveredText(ref: number, role: string, name: string): string {
+  const clean = cleanName(name);
+  return `covered by [e${ref}] ${LINE_ROLES.has(role) ? role : 'clickable'} ${clean === '' ? '(no name)' : JSON.stringify(clean)}`;
+}
+
+function originOf(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return 'null';
+  }
+}
+
+/** Raw bytes of a base64 text. */
+function base64Bytes(data: string): number {
+  let pad = 0;
+  if (data.endsWith('==')) pad = 2;
+  else if (data.endsWith('=')) pad = 1;
+  return Math.floor((data.length * 3) / 4) - pad;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+}
+
+/**
+ * A Chromium capture of a guest that is not drawn (a tab behind, a hidden window, an opaque app layer over it) never
+ * answers. After {@link CAPTURE_WAIT_MS} this answers null (covered) and drops the late result.
+ */
+export function captureWithin(cdp: Cdp, params: Record<string, unknown>, ms: number): Promise<{ data: string } | null> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(null);
+    }, ms);
+    cdp.send('Page.captureScreenshot', params).then(
+      (result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const data = (result as { data?: unknown } | null)?.data;
+        if (typeof data === 'string') resolve({ data });
+        else reject(new Error('no image data'));
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
+}
+
+interface Before {
+  url: string;
+  title: string;
+  doc: string | null;
+}
+
+interface Extra {
+  target?: { ref: number; role: string; name: string } | null;
+  picked?: string | null;
+  pressed?: 'Enter' | 'Tab' | null;
+  stayed?: boolean;
+}
+
+export function createDriver(deps: DriverDeps): Driver {
+  const { cdp, page } = deps;
+  let world: { context: number; doc: string } | null = null;
+  let events: PageEvent[] = [];
+  let blockedWhy: Exclude<AgentNavigation, 'allow'> | null = null;
+  let crashed = false;
+  let navigations = 0;
+  let stops = 0;
+  let stopsAtNavigation = 0;
+  let navigationWaiters: Array<() => void> = [];
+  let loadWaiters: Array<() => void> = [];
+  let highlightTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function send<T>(method: string, params: Record<string, unknown> = {}, ms = CDP_COMMAND_MS): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new CdpTimeout(method));
+      }, ms);
+      cdp.send(method, params).then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(value as T);
+        },
+        (error: unknown) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(error instanceof Error ? error : new Error(String(error)));
+        },
+      );
+    });
+  }
+
+  interface EvalResult {
+    result?: { value?: unknown; objectId?: string };
+    exceptionDetails?: { text?: string; exception?: { description?: string } };
+  }
+
+  async function evaluateIn(
+    context: number,
+    expression: string,
+    options: { byValue?: boolean; awaitPromise?: boolean; ms?: number } = {},
+  ): Promise<unknown> {
+    const ms = options.ms ?? CDP_COMMAND_MS;
+    const awaitPromise = options.awaitPromise === true;
+    const result = await send<EvalResult>(
+      'Runtime.evaluate',
+      {
+        expression,
+        contextId: context,
+        returnByValue: options.byValue !== false,
+        awaitPromise,
+        ...(awaitPromise ? {} : { timeout: ms }),
+      },
+      ms + 500,
+    ).catch((error: unknown) => {
+      if (error instanceof CdpTimeout) void cdp.send('Runtime.terminateExecution').catch(() => undefined);
+      throw error;
+    });
+    if (result.exceptionDetails !== undefined) {
+      const text = result.exceptionDetails.exception?.description ?? result.exceptionDetails.text ?? 'page error';
+      if (text.includes('Execution was terminated')) throw new CdpTimeout('Runtime.evaluate');
+      throw new Error(text);
+    }
+    return options.byValue === false ? (result.result?.objectId ?? null) : result.result?.value;
+  }
+
+  async function ensureWorld(): Promise<{ context: number; doc: string }> {
+    if (world !== null) return world;
+    const tree = await send<{ frameTree: { frame: { id: string } } }>('Page.getFrameTree');
+    const made = await send<{ executionContextId: number }>('Page.createIsolatedWorld', {
+      frameId: tree.frameTree.frame.id,
+      worldName: AGENT_WORLD,
+    });
+    const doc = await evaluateIn(made.executionContextId, installExpression());
+    if (typeof doc !== 'string') throw new Error('the page agent did not start');
+    world = { context: made.executionContextId, doc };
+    return world;
+  }
+
+  /** Runs one expression in the world; a world that died with its document is made again once. */
+  async function call<T>(
+    expression: string,
+    options: { byValue?: boolean; awaitPromise?: boolean; ms?: number } = {},
+  ): Promise<T> {
+    for (let attempt = 0; ; attempt += 1) {
+      const current = await ensureWorld();
+      try {
+        return (await evaluateIn(current.context, expression, options)) as T;
+      } catch (error) {
+        const text = error instanceof Error ? error.message : '';
+        const gone = text.includes('Cannot find context') || text.includes('__mlx is not defined');
+        if (!gone || attempt > 0) throw error;
+        world = null;
+      }
+    }
+  }
+
+  function wake(list: Array<() => void>): void {
+    for (const resolve of list) resolve();
+  }
+
+  function waitFor(kind: 'navigation' | 'load', ms: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      if (ms <= 0) {
+        resolve(false);
+        return;
+      }
+      let done = false;
+      const finish = (value: boolean): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(value);
+      };
+      const timer = setTimeout(() => finish(false), ms);
+      (kind === 'navigation' ? navigationWaiters : loadWaiters).push(() => finish(true));
+    });
+  }
+
+  function pushEvent(event: PageEvent): void {
+    if (events.length < PAGE_EVENTS_MAX) events.push(event);
+  }
+
+  function hideHighlight(): void {
+    if (highlightTimer !== null) {
+      clearTimeout(highlightTimer);
+      highlightTimer = null;
+    }
+    void send('Overlay.hideHighlight').catch(() => undefined);
+  }
+
+  async function highlight(ref: number): Promise<void> {
+    try {
+      const objectId = await call<string | null>(`__mlx.el(${ref})`, { byValue: false });
+      if (objectId === null) return;
+      const c = deps.dark() ? { r: 190, g: 190, b: 190 } : { r: 53, g: 53, b: 53 };
+      await send('Overlay.highlightNode', {
+        objectId,
+        highlightConfig: { contentColor: { ...c, a: 0.18 }, paddingColor: { ...c, a: 0.1 }, showInfo: false },
+      });
+    } catch {
+      // The highlight is for the user's eyes; an act goes on without it.
+    }
+  }
+
+  function hideLater(): void {
+    if (highlightTimer !== null) clearTimeout(highlightTimer);
+    highlightTimer = setTimeout(() => {
+      highlightTimer = null;
+      void send('Overlay.hideHighlight').catch(() => undefined);
+    }, HIGHLIGHT_AFTER_MS);
+  }
+
+  function left(control: OpControl): number {
+    return control.deadline - Date.now();
+  }
+
+  async function quiet(cap: number): Promise<void> {
+    const bounded = Math.max(0, Math.min(QUIET_CAP_MS, cap));
+    if (bounded <= 0) return;
+    await call(`__mlx.quiet(${QUIET_MS}, ${bounded})`, { awaitPromise: true, ms: bounded + 1_000 }).catch(
+      () => undefined,
+    );
+  }
+
+  /** 300 ms to see a navigation start; a navigation waits for its load, the same page for quiet. */
+  async function settle(from: number, control: OpControl): Promise<void> {
+    const end = (): number =>
+      control.hurried() ? Math.min(left(control), HURRIED_SETTLE_MS) : Math.max(0, left(control) - 500);
+    if (navigations === from) await waitFor('navigation', Math.min(NAVIGATION_START_MS, end()));
+    if (navigations !== from) {
+      if (stops === stopsAtNavigation || page.loading()) await waitFor('load', Math.min(LOAD_WAIT_MS, end()));
+      return;
+    }
+    await quiet(Math.min(QUIET_CAP_MS, end()));
+  }
+
+  async function walk(control: OpControl): Promise<Walk> {
+    const result = await call<{ walk: Walk; next: number }>(`__mlx.walk(${control.next})`);
+    control.next = Math.max(control.next, result.next);
+    return result.walk;
+  }
+
+  function before(): Before {
+    return { url: page.url(), title: page.title(), doc: world?.doc ?? null };
+  }
+
+  function facts(from: Before, extra: Extra = {}): PageFacts {
+    const url = page.url();
+    const title = page.title();
+    const taken = events;
+    events = [];
+    return {
+      url,
+      title,
+      loading: page.loading(),
+      newDocument: world !== null && world.doc !== from.doc,
+      urlChanged: url !== from.url,
+      titleChanged: title !== from.title,
+      target: extra.target ?? null,
+      picked: extra.picked ?? null,
+      pressed: extra.pressed ?? null,
+      stayed: extra.stayed ?? false,
+      events: taken,
+    };
+  }
+
+  function ok(from: Before, walked: Walk | null, extra: Extra = {}): AgentTabReply {
+    return { ok: true, page: facts(from, extra), walk: walked, read: null, image: null };
+  }
+
+  function fail(code: AgentTabErrorCode, reason: string | null, from: Before | null, walked: Walk | null = null) {
+    return { ok: false as const, code, reason, page: from === null ? null : facts(from), walk: walked };
+  }
+
+  /** An error the model fixes from a fresh list. */
+  async function failWithList(code: AgentTabErrorCode, reason: string | null, from: Before, control: OpControl) {
+    let walked: Walk | null = null;
+    try {
+      walked = await walk(control);
+    } catch {
+      walked = null;
+    }
+    return fail(code, reason, from, walked);
+  }
+
+  async function key(name: BrowserKey, control: OpControl): Promise<void> {
+    if (realKeyAllowed(name)) {
+      const id = await control.focus();
+      if (id !== null) {
+        try {
+          for (const params of keyEvents(name)) await send('Input.dispatchKeyEvent', params);
+        } finally {
+          control.keyDone(id);
+        }
+        return;
+      }
+    }
+    await call(`__mlx.pageKey(${JSON.stringify(pageKeyOf(name))})`);
+  }
+
+  function target(ref: number, t: Target): { ref: number; role: string; name: string } {
+    return { ref, role: t.role, name: t.name };
+  }
+
+  async function open(url: string, control: OpControl): Promise<AgentTabReply> {
+    const from = before();
+    control.action('open', originOf(url) === 'null' ? null : new URL(url).host);
+    const gate = control.gate();
+    if (gate !== null) return fail(gate, null, from);
+    control.acted();
+    blockedWhy = null;
+    crashed = false;
+    world = null;
+    const load = page.load(url).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    const outcome = await Promise.race([load, sleep(Math.min(LOAD_WAIT_MS, left(control) - 1_000)).then(() => 'slow')]);
+    if (blockedWhy !== null) return fail('blocked', blockReason(blockedWhy), from);
+    if (outcome !== null && outcome !== 'slow') {
+      const code = netError(outcome);
+      if (code !== 'ERR_ABORTED') return fail('load-failed', code, from);
+    }
+    return ok(from, await walk(control));
+  }
+
+  async function back(control: OpControl): Promise<AgentTabReply> {
+    const from = before();
+    control.action('back', null);
+    if (!page.canGoBack()) return ok(from, await walk(control), { stayed: true });
+    const to = page.backUrl();
+    const verdict = to === null ? 'not-web' : classifyAgentNavigation(to, deps.mode());
+    if (verdict !== 'allow') return fail('blocked', blockReason(verdict), from);
+    const gate = control.gate();
+    if (gate !== null) return fail(gate, null, from);
+    control.acted();
+    const at = navigations;
+    blockedWhy = null;
+    page.goBack();
+    await settle(at, control);
+    if (blockedWhy !== null) return fail('blocked', blockReason(blockedWhy), from);
+    return ok(from, await walk(control));
+  }
+
+  async function scroll(direction: 'down' | 'up', control: OpControl): Promise<AgentTabReply> {
+    const from = before();
+    control.action('scroll', direction);
+    const gate = control.gate();
+    if (gate !== null) return fail(gate, null, from);
+    control.acted();
+    await call('__mlx.scroll(' + JSON.stringify(direction) + ')');
+    await quiet(Math.min(QUIET_CAP_MS, left(control) - 500));
+    return ok(from, await walk(control));
+  }
+
+  async function screenshot(control: OpControl): Promise<AgentTabReply> {
+    const from = before();
+    control.action('screenshot', null);
+    const info = await call<{ visibility: string; dpr: number }>('__mlx.info()');
+    if (info.visibility === 'hidden') return fail('hidden', null, from);
+    hideHighlight();
+    const metrics = await send<{
+      cssVisualViewport: { pageX: number; pageY: number; clientWidth: number; clientHeight: number };
+    }>('Page.getLayoutMetrics');
+    const view = metrics.cssVisualViewport;
+    const fit = view.clientWidth > 0 ? Math.min(1, SHOT_WIDTH_MAX / view.clientWidth) : 1;
+    const dpr = info.dpr > 0 ? info.dpr : 1;
+    const clip = { x: view.pageX, y: view.pageY, width: view.clientWidth, height: view.clientHeight, scale: fit / dpr };
+    let shot = await captureWithin(cdp, { format: 'jpeg', quality: SHOT_QUALITY, clip }, CAPTURE_WAIT_MS);
+    if (shot === null) return fail('hidden', 'the tab is covered', from);
+    if (base64Bytes(shot.data) > SHOT_MAX_BYTES) {
+      shot = await captureWithin(cdp, { format: 'jpeg', quality: SHOT_RETRY_QUALITY, clip }, CAPTURE_WAIT_MS);
+      if (shot === null) return fail('hidden', 'the tab is covered', from);
+      if (base64Bytes(shot.data) > SHOT_MAX_BYTES) return fail('failed', 'image too large', from);
+    }
+    const data = shot.data;
+    return {
+      ok: true,
+      page: facts(from),
+      walk: null,
+      read: null,
+      image: { data, width: Math.round(view.clientWidth * fit), height: Math.round(view.clientHeight * fit) },
+    };
+  }
+
+  /** The checks before acting on a ref: issued, same site as the grant, still there. */
+  async function aim(
+    ref: number,
+    origin: string,
+    from: Before,
+    control: OpControl,
+  ): Promise<AgentTabReply | { x: number; y: number; target: Target }> {
+    if (ref >= control.next) return failWithList('unknown-ref', null, from, control);
+    if (originOf(page.url()) !== origin) return failWithList('page-changed', null, from, control);
+    const point = await call<PointResult>(`__mlx.point(${ref}, ${control.next})`);
+    control.next = Math.max(control.next, point.next);
+    if (point.ok) return { x: point.x, y: point.y, target: point.target };
+    if (point.error === 'gone') return failWithList('stale-ref', null, from, control);
+    if (point.error === 'covered') {
+      return failWithList('not-clickable', coveredText(point.by.ref, point.by.role, point.by.name), from, control);
+    }
+    return failWithList('not-clickable', point.error, from, control);
+  }
+
+  async function click(ref: number, origin: string, control: OpControl): Promise<AgentTabReply> {
+    const from = before();
+    control.action('click', null);
+    const aimed = await aim(ref, origin, from, control);
+    if ('ok' in aimed) return aimed;
+    control.action('click', aimed.target.name === '' ? null : aimed.target.name);
+    await highlight(ref);
+    await sleep(HIGHLIGHT_BEFORE_MS);
+    const gate = control.gate();
+    if (gate !== null) {
+      hideHighlight();
+      return fail(gate, null, from);
+    }
+    if (originOf(page.url()) !== origin) {
+      hideHighlight();
+      return failWithList('page-changed', null, from, control);
+    }
+    const info = await call<{ visibility: string }>('__mlx.info()');
+    control.acted();
+    const at = navigations;
+    const mouse = { x: aimed.x, y: aimed.y, button: 'left', clickCount: 1 };
+    try {
+      // A hidden guest never answers a mouse move; press and release still land.
+      if (info.visibility !== 'hidden') await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...mouse });
+      await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...mouse });
+      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...mouse });
+    } catch (error) {
+      // A page handler that runs long holds the answer; the click went in.
+      if (!(error instanceof CdpTimeout)) throw error;
+    }
+    hideLater();
+    await settle(at, control);
+    return ok(from, await walk(control), { target: target(ref, aimed.target) });
+  }
+
+  async function type(
+    ref: number,
+    text: string,
+    press: 'Enter' | 'Tab' | null,
+    origin: string,
+    control: OpControl,
+  ): Promise<AgentTabReply> {
+    const from = before();
+    control.action('type', null);
+    if (ref >= control.next) return failWithList('unknown-ref', null, from, control);
+    if (originOf(page.url()) !== origin) return failWithList('page-changed', null, from, control);
+    await highlight(ref);
+    await sleep(HIGHLIGHT_BEFORE_MS);
+    const gate = control.gate();
+    if (gate !== null) {
+      hideHighlight();
+      return fail(gate, null, from);
+    }
+    if (originOf(page.url()) !== origin) {
+      hideHighlight();
+      return failWithList('page-changed', null, from, control);
+    }
+    const at = navigations;
+    control.acted();
+    const typed = await call<TypeResult>(`__mlx.type(${ref}, ${JSON.stringify(text)})`);
+    if (!typed.ok) {
+      hideHighlight();
+      if (typed.error === 'gone') return failWithList('stale-ref', null, from, control);
+      if (typed.error === 'disabled') return failWithList('not-clickable', 'disabled', from, control);
+      return fail(typed.error, null, from);
+    }
+    control.action(typed.picked === null ? 'type' : 'pick', typed.picked ?? (typed.target.name || null));
+    if (press !== null) await key(press, control);
+    hideLater();
+    await settle(at, control);
+    return ok(from, await walk(control), { target: target(ref, typed.target), picked: typed.picked, pressed: press });
+  }
+
+  async function pressKey(name: BrowserKey, origin: string, control: OpControl): Promise<AgentTabReply> {
+    const from = before();
+    control.action('press', name);
+    if (originOf(page.url()) !== origin) return failWithList('page-changed', null, from, control);
+    const gate = control.gate();
+    if (gate !== null) return fail(gate, null, from);
+    control.acted();
+    const at = navigations;
+    await key(name, control);
+    await settle(at, control);
+    return ok(from, await walk(control));
+  }
+
+  async function runOp(op: AgentTabOp, control: OpControl): Promise<AgentTabReply> {
+    switch (op.kind) {
+      case 'open':
+        return open(op.url, control);
+      case 'snapshot': {
+        const from = before();
+        control.action('read', null);
+        return ok(from, await walk(control));
+      }
+      case 'read': {
+        const from = before();
+        control.action('read', null);
+        const read = await call<{ html: string; text: string }>('__mlx.html()');
+        return { ok: true, page: facts(from), walk: null, read, image: null };
+      }
+      case 'screenshot':
+        return screenshot(control);
+      case 'scroll':
+        return scroll(op.direction, control);
+      case 'back':
+        return back(control);
+      case 'click':
+        return click(op.ref, op.origin, control);
+      case 'type':
+        return type(op.ref, op.text, op.press, op.origin, control);
+      case 'press':
+        return pressKey(op.key, op.origin, control);
+      case 'release':
+      case 'close':
+        return ok(before(), null);
+    }
+  }
+
+  return {
+    async start() {
+      await send('Page.enable');
+      await send('Page.setInterceptFileChooserDialog', { enabled: true });
+      await send('DOM.enable');
+      await send('Overlay.enable');
+    },
+    async run(op, control) {
+      if (highlightTimer !== null) hideHighlight();
+      if (crashed && op.kind !== 'open') return fail('load-failed', 'the page crashed', null);
+      try {
+        return await runOp(op, control);
+      } catch (error) {
+        if (crashed) return fail('load-failed', 'the page crashed', null);
+        return fail(error instanceof CdpTimeout ? 'timeout' : 'failed', null, null);
+      }
+    },
+    message(method, params) {
+      const p = (params ?? {}) as Record<string, unknown>;
+      if (method === 'Page.javascriptDialogOpening') {
+        const kind = p.type;
+        if (kind === 'alert' || kind === 'confirm' || kind === 'prompt') {
+          pushEvent({ kind, text: (typeof p.message === 'string' ? p.message : '').slice(0, 200) });
+        }
+      } else if (method === 'Page.fileChooserOpened') {
+        pushEvent({ kind: 'file-picker' });
+      } else if (method === 'Page.frameNavigated') {
+        const frame = p.frame as { parentId?: unknown } | undefined;
+        if (frame !== undefined && frame.parentId === undefined) world = null;
+      }
+    },
+    navigationStarted() {
+      navigations += 1;
+      stopsAtNavigation = stops;
+      const waiting = navigationWaiters;
+      navigationWaiters = [];
+      wake(waiting);
+    },
+    loadStopped() {
+      stops += 1;
+      const waiting = loadWaiters;
+      loadWaiters = [];
+      wake(waiting);
+    },
+    event(event) {
+      pushEvent(event);
+    },
+    blocked(url, why) {
+      blockedWhy = why;
+      pushEvent({ kind: 'blocked', url: url.slice(0, 2_048) });
+    },
+    crashed() {
+      crashed = true;
+      world = null;
+    },
+    hideHighlight,
+  };
+}

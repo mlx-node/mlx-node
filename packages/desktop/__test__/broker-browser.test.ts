@@ -1,0 +1,377 @@
+/**
+ * Agent tab calls through MAIN's Control Panel broker: a call runs only for the live child and its reply goes only
+ * to that child; a child's exit aborts its ops and leaves every tab idle but kept; tab events reach the live child.
+ * The last block runs the whole hop: the Control Panel's calls, the broker and MAIN's real tab manager.
+ */
+
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
+
+import type {
+  AgentTabEvent,
+  AgentTabOp,
+  AgentTabReply,
+  AgentTabRequest,
+} from '../../dashboard/src/chat/browser/main-wire.js';
+import {
+  BROWSER_ABORT_MESSAGE,
+  BROWSER_CALL_MESSAGE,
+  createPanelBrowser,
+  NO_ANSWER,
+} from '../src/control-panel/browser-messages.js';
+import type { Driver, OpControl } from '../src/main/agent-tabs/driver.js';
+import { type AgentTabMessage, createAgentTabs } from '../src/main/agent-tabs/tabs.js';
+import {
+  createControlPanelBroker,
+  type BrokerAgentTabs,
+  type BrokerDeps,
+  type BrokerEvent,
+  type BrokerPort,
+  type ControlPanelBroker,
+  type ControlPanelChild,
+} from '../src/main/broker.js';
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+interface Spawn {
+  replies: Array<{ id: string; reply: AgentTabReply }>;
+  events: AgentTabEvent[];
+  refuseEvents: boolean;
+  exit(code: number | null): void;
+  say(message: unknown): void;
+}
+
+function harness(agentTabs?: BrokerAgentTabs) {
+  const spawns: Spawn[] = [];
+  const reports: BrokerEvent[] = [];
+  const timers: Array<{ fn: () => void; cancelled: boolean }> = [];
+  const deps: BrokerDeps<string> = {
+    spawn(handlers): ControlPanelChild {
+      const spawn: Spawn = {
+        replies: [],
+        events: [],
+        refuseEvents: false,
+        exit: (code) => handlers.onExit(code),
+        say: (message) => handlers.onMessage(message),
+      };
+      spawns.push(spawn);
+      return {
+        sendPort(): void {},
+        kill(): void {},
+        forceKill(): void {},
+        ping(): void {},
+        sendAppUpdate(): void {},
+        sendBrowserReply(id, reply): void {
+          spawn.replies.push({ id, reply });
+        },
+        sendBrowserEvent(event): void {
+          if (spawn.refuseEvents) throw new Error('channel closed');
+          spawn.events.push(event);
+        },
+        pid: () => 4_242,
+      };
+    },
+    createChannel: () => ({ port1: { close() {} } as BrokerPort, port2: { close() {} } as BrokerPort }),
+    sendToRenderer(): void {},
+    isRendererAlive: () => true,
+    report: (event) => reports.push(event),
+    engine(): void {},
+    appUpdate(): void {},
+    ...(agentTabs === undefined ? {} : { agentTabs }),
+    record: () => null,
+    now: () => 1_000,
+    delay(fn): () => void {
+      const timer = { fn, cancelled: false };
+      timers.push(timer);
+      return () => {
+        timer.cancelled = true;
+      };
+    },
+  };
+  return {
+    deps,
+    spawns,
+    reports,
+    /** Runs the restart timer, and nothing else that is due. */
+    restart(): void {
+      for (const timer of timers.splice(0)) if (!timer.cancelled) timer.fn();
+    },
+  };
+}
+
+/** Agent tabs that record every call and answer when the test says so. */
+function fakeTabs() {
+  const calls: Array<{ id: string; request: AgentTabRequest; answer(reply: AgentTabReply): void }> = [];
+  const aborts: string[] = [];
+  let gone = 0;
+  const tabs: BrokerAgentTabs = {
+    call: (id, request) => new Promise((resolve) => calls.push({ id, request, answer: resolve })),
+    abort: (id) => aborts.push(id),
+    childGone: () => {
+      gone += 1;
+    },
+  };
+  return { tabs, calls, aborts, gone: () => gone };
+}
+
+const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
+const snapshot = (owner = 't-1', conv = 'c1'): AgentTabRequest => ({
+  conv,
+  mode: 'chat',
+  owner,
+  op: { kind: 'snapshot' },
+});
+const callOf = (id: string, request: unknown): unknown => ({ type: BROWSER_CALL_MESSAGE, id, request });
+const fail = (code: 'no-window' | 'failed' | 'stopped'): AgentTabReply => ({
+  ok: false,
+  code,
+  reason: null,
+  page: null,
+  walk: null,
+});
+
+describe('agent tab calls through the broker', () => {
+  it('runs a call of the live child and replies to that child with the same id', async () => {
+    const t = fakeTabs();
+    const h = harness(t.tabs);
+    createControlPanelBroker(h.deps).attach('win');
+    h.spawns[0]!.say(callOf('b-1', snapshot()));
+    await flush();
+    expect(t.calls.map((c) => c.request)).toEqual([snapshot()]);
+    t.calls[0]!.answer(fail('stopped'));
+    await flush();
+    expect(h.spawns[0]!.replies).toEqual([{ id: 'b-1', reply: fail('stopped') }]);
+  });
+
+  it('answers no-window with no agent tabs, and failed when the tabs throw', async () => {
+    const h = harness();
+    createControlPanelBroker(h.deps).attach('win');
+    h.spawns[0]!.say(callOf('b-1', snapshot()));
+    await flush();
+    expect(h.spawns[0]!.replies).toEqual([{ id: 'b-1', reply: fail('no-window') }]);
+
+    const throwing = harness({
+      call: () => Promise.reject(new Error('boom')),
+      abort: () => undefined,
+      childGone: () => undefined,
+    });
+    createControlPanelBroker(throwing.deps).attach('win');
+    throwing.spawns[0]!.say(callOf('b-2', snapshot()));
+    await flush();
+    expect(throwing.spawns[0]!.replies).toEqual([{ id: 'b-2', reply: fail('failed') }]);
+  });
+
+  it('refuses a call or abort of another shape, and reports it', async () => {
+    const t = fakeTabs();
+    const h = harness(t.tabs);
+    createControlPanelBroker(h.deps).attach('win');
+    h.spawns[0]!.say(callOf('b-1', { ...snapshot(), extra: 1 }));
+    h.spawns[0]!.say(callOf('b 1', snapshot()));
+    h.spawns[0]!.say({ type: BROWSER_ABORT_MESSAGE, id: 'b-1', now: true });
+    await flush();
+    expect(t.calls).toEqual([]);
+    expect(t.aborts).toEqual([]);
+    expect(h.spawns[0]!.replies).toEqual([]);
+    expect(h.reports.filter((e) => e.type === 'browser-message-ignored')).toHaveLength(3);
+  });
+
+  it('hands an abort to the tabs under the id of its call', async () => {
+    const t = fakeTabs();
+    const h = harness(t.tabs);
+    createControlPanelBroker(h.deps).attach('win');
+    h.spawns[0]!.say(callOf('b-1', snapshot()));
+    h.spawns[0]!.say({ type: BROWSER_ABORT_MESSAGE, id: 'b-1' });
+    await flush();
+    expect(t.aborts).toEqual([t.calls[0]!.id]);
+  });
+
+  it('ends the ops of an exited child, drops its late replies, and keeps the next child apart', async () => {
+    const t = fakeTabs();
+    const h = harness(t.tabs);
+    createControlPanelBroker(h.deps, { restart: { backoffBaseMs: 10 } }).attach('win');
+    h.spawns[0]!.say(callOf('b-1', snapshot()));
+    await flush();
+    h.spawns[0]!.exit(1);
+    expect(t.gone()).toBe(1);
+    h.restart();
+    expect(h.spawns).toHaveLength(2);
+    h.spawns[1]!.say(callOf('b-1', snapshot('t-2')));
+    await flush();
+    expect(t.calls).toHaveLength(2);
+    expect(t.calls[1]!.id).not.toBe(t.calls[0]!.id);
+    t.calls[0]!.answer(fail('stopped'));
+    t.calls[1]!.answer(fail('stopped'));
+    await flush();
+    expect(h.spawns[0]!.replies).toEqual([]);
+    expect(h.spawns[1]!.replies).toEqual([{ id: 'b-1', reply: fail('stopped') }]);
+    // A stray message of the dead child changes nothing.
+    h.spawns[0]!.say(callOf('b-9', snapshot()));
+    await flush();
+    expect(t.calls).toHaveLength(2);
+  });
+
+  it('restarts the child even when the tabs fail to wind down', () => {
+    const h = harness({
+      call: () => Promise.resolve(fail('failed')),
+      abort: () => undefined,
+      childGone: () => {
+        throw new Error('boom');
+      },
+    });
+    createControlPanelBroker(h.deps, { restart: { backoffBaseMs: 10 } }).attach('win');
+    expect(() => h.spawns[0]!.exit(1)).not.toThrow();
+    h.restart();
+    expect(h.spawns).toHaveLength(2);
+  });
+
+  it('sends tab events to the live child only, and never throws', () => {
+    const h = harness(fakeTabs().tabs);
+    const broker = createControlPanelBroker(h.deps, { restart: { backoffBaseMs: 10 } });
+    const idle: AgentTabEvent = { conv: 'c1', kind: 'state', state: 'idle' };
+    broker.sendBrowserEvent(idle);
+    broker.attach('win');
+    broker.sendBrowserEvent({ conv: 'c1', kind: 'closed' });
+    expect(h.spawns[0]!.events).toEqual([{ conv: 'c1', kind: 'closed' }]);
+    h.spawns[0]!.refuseEvents = true;
+    expect(() => broker.sendBrowserEvent(idle)).not.toThrow();
+    h.spawns[0]!.exit(1);
+    broker.sendBrowserEvent(idle);
+    h.restart();
+    expect(h.spawns[1]!.events).toEqual([]);
+  });
+});
+
+describe('the whole hop: Control Panel, broker and agent tabs', () => {
+  const ok = (): AgentTabReply => ({
+    ok: true,
+    page: {
+      url: 'https://example.com/',
+      title: 'Example',
+      loading: false,
+      newDocument: false,
+      urlChanged: false,
+      titleChanged: false,
+      target: null,
+      picked: null,
+      pressed: null,
+      stayed: false,
+      events: [],
+    },
+    walk: null,
+    read: null,
+    image: null,
+  });
+
+  function driver(run: (op: AgentTabOp, control: OpControl) => Promise<AgentTabReply>): Driver {
+    return {
+      start: async () => undefined,
+      run,
+      message: () => undefined,
+      navigationStarted: () => undefined,
+      loadStopped: () => undefined,
+      event: () => undefined,
+      blocked: () => undefined,
+      crashed: () => undefined,
+      hideHighlight: () => undefined,
+    };
+  }
+
+  /** MAIN's tab manager with a window that plays the SPA, a broker over it, and a Control Panel per child. */
+  function world(run: (op: AgentTabOp, control: OpControl) => Promise<AgentTabReply>) {
+    const sent: AgentTabMessage[] = [];
+    let broker: ControlPanelBroker<string> | null = null;
+    let tickets = 0;
+    const tabs = createAgentTabs({
+      window: () => 'ok',
+      send: (message) => {
+        sent.push(message);
+        if (message.type !== 'open') return;
+        queueMicrotask(() => {
+          const partition = tabs.takeTicket(message.ticket);
+          if (partition !== null)
+            tabs.attach(
+              (p) => p === partition,
+              () => driver(run),
+            );
+        });
+      },
+      emit: (event) => broker?.sendBrowserEvent(event),
+      ticket: () => (tickets++).toString(16).padStart(32, '0'),
+      clear: () => undefined,
+    });
+    const h = harness(tabs);
+    broker = createControlPanelBroker(h.deps, { restart: { backoffBaseMs: 10 } });
+    broker.attach('win');
+    /** The Control Panel of the newest child: its posts reach the broker, the broker's replies reach it. */
+    const panel = () => {
+      const spawn = h.spawns.at(-1)!;
+      const browser = createPanelBrowser((message) => spawn.say(message));
+      const heard: AgentTabEvent[] = [];
+      browser.control.onEvent((event) => heard.push(event));
+      let replied = 0;
+      let told = 0;
+      const pump = setInterval(() => {
+        for (const { id, reply } of spawn.replies.slice(replied)) browser.reply(id, reply);
+        replied = spawn.replies.length;
+        for (const event of spawn.events.slice(told)) browser.event(event);
+        told = spawn.events.length;
+      }, 1);
+      return { browser, heard, stop: () => clearInterval(pump) };
+    };
+    return { h, sent, panel };
+  }
+
+  it('opens a tab and reads it, with state events back at the Control Panel', async () => {
+    const w = world(async () => ok());
+    const p = w.panel();
+    const open: AgentTabRequest = {
+      conv: 'c1',
+      mode: 'chat',
+      owner: 't-1',
+      op: { kind: 'open', url: 'https://example.com/' },
+    };
+    expect(await p.browser.control.call('b-1', open)).toEqual(ok());
+    expect(await p.browser.control.call('b-2', snapshot())).toEqual(ok());
+    await vi.waitFor(() => expect(p.heard).toEqual([{ conv: 'c1', kind: 'state', state: 'driving' }]));
+    expect(w.sent.filter((m) => m.type === 'open')).toHaveLength(1);
+    p.stop();
+  });
+
+  it('leaves the tab idle and kept when the child dies mid-op, and the next child reuses it', async () => {
+    let hold: (() => void) | null = null;
+    const w = world(async (op, control) => {
+      if (op.kind === 'read') {
+        await new Promise<void>((resolve) => {
+          hold = resolve;
+        });
+      }
+      const gate = control.gate();
+      return gate === null ? ok() : fail('stopped');
+    });
+    const first = w.panel();
+    const open: AgentTabRequest = {
+      conv: 'c1',
+      mode: 'chat',
+      owner: 't-1',
+      op: { kind: 'open', url: 'https://example.com/' },
+    };
+    expect(await first.browser.control.call('b-1', open)).toEqual(ok());
+    const reading = first.browser.control.call('b-2', { ...snapshot(), op: { kind: 'read' } });
+    await vi.waitFor(() => expect(hold).not.toBeNull());
+    w.h.spawns[0]!.exit(1);
+    first.browser.close();
+    expect(await reading).toEqual(NO_ANSWER);
+    hold!();
+    first.stop();
+
+    w.h.restart();
+    const second = w.panel();
+    expect(await second.browser.control.call('b-1', snapshot('t-2'))).toEqual(ok());
+    expect(w.sent.filter((m) => m.type === 'open')).toHaveLength(1);
+    expect(w.sent.filter((m) => m.type === 'state' && m.state === 'idle').length).toBeGreaterThan(0);
+    expect(w.h.spawns[0]!.replies.map((r) => r.id)).toEqual(['b-1']);
+    second.stop();
+  });
+});

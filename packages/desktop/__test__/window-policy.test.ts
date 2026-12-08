@@ -26,6 +26,12 @@ import {
 } from '../../dashboard/ui/src/lib/web-commands.js';
 import { createPreviewStore, PREVIEW_PARTITION, type Preview } from '../src/main/preview.js';
 import {
+  AGENT_TAB_ACTION_CHANNEL,
+  AGENT_TAB_ACTION_MESSAGE,
+  AGENT_TAB_CHANNEL,
+  AGENT_TAB_FOCUS_CHANNEL,
+  AGENT_TAB_FOCUS_MESSAGE,
+  AGENT_TAB_MESSAGE,
   BROWSER_FALLBACK_NAME,
   BROWSER_MESSAGE,
   BROWSER_REQUEST_MESSAGE,
@@ -804,6 +810,28 @@ describe('the preload contract', () => {
     expect(UI_PREVIEW_OPEN_MESSAGE).toBe(PREVIEW_OPEN_MESSAGE);
   });
 
+  it('hard-codes the agent tab channels and page messages, and checks each value before it crosses', () => {
+    for (const name of [
+      AGENT_TAB_CHANNEL,
+      AGENT_TAB_MESSAGE,
+      AGENT_TAB_ACTION_CHANNEL,
+      AGENT_TAB_FOCUS_CHANNEL,
+      AGENT_TAB_ACTION_MESSAGE,
+      AGENT_TAB_FOCUS_MESSAGE,
+    ]) {
+      expect(source).toContain(`'${name}'`);
+    }
+    expect(source).toContain(`const AGENT_TAB_CHANNEL = '${AGENT_TAB_CHANNEL}';`);
+    expect(source).toContain(`const AGENT_TAB_MESSAGE = '${AGENT_TAB_MESSAGE}';`);
+    expect(source).toContain(`const AGENT_TAB_ACTION_CHANNEL = '${AGENT_TAB_ACTION_CHANNEL}';`);
+    expect(source).toContain(`const AGENT_TAB_FOCUS_CHANNEL = '${AGENT_TAB_FOCUS_CHANNEL}';`);
+    expect(source).toContain(`const AGENT_TAB_ACTION_MESSAGE = '${AGENT_TAB_ACTION_MESSAGE}';`);
+    expect(source).toContain(`const AGENT_TAB_FOCUS_MESSAGE = '${AGENT_TAB_FOCUS_MESSAGE}';`);
+    expect(source).toContain(`window.postMessage({ type: AGENT_TAB_MESSAGE, event }, '*')`);
+    expect(source).toContain(`ipcRenderer.send(AGENT_TAB_ACTION_CHANNEL, message.ticket, message.action)`);
+    expect(source).toContain(`ipcRenderer.send(AGENT_TAB_FOCUS_CHANNEL, message.ticket, message.id, message.ok)`);
+  });
+
   it('passes only the request id and a fixed purpose word of a folder request to MAIN', () => {
     expect(source).toContain(`ipcRenderer.send(CONTROL_PANEL_PICK_FOLDER_CHANNEL, message.requestId, message.purpose)`);
     expect(source).toContain(
@@ -815,10 +843,10 @@ describe('the preload contract', () => {
 
   /*
    * No page message can stop or restart the Control Panel: only MAIN's broker
-   * judges whether it is alive. The preload forwards exactly five page requests,
+   * judges whether it is alive. The preload forwards exactly seven page requests,
    * and none carries that power.
    */
-  it('forwards only the port, folder, browser and two preview requests to MAIN', () => {
+  it('forwards only the port, folder, browser, two preview and two agent tab requests to MAIN', () => {
     const sends: string[] = [];
     let at = source.indexOf('ipcRenderer.send(');
     while (at >= 0) {
@@ -834,6 +862,8 @@ describe('the preload contract', () => {
       'CONTROL_PANEL_BROWSER_REQUEST_CHANNEL',
       'CONTROL_PANEL_PREVIEW_REQUEST_CHANNEL',
       'CONTROL_PANEL_PREVIEW_OPEN_CHANNEL',
+      'AGENT_TAB_ACTION_CHANNEL',
+      'AGENT_TAB_FOCUS_CHANNEL',
     ]);
   });
 });

@@ -6,6 +6,8 @@
  * `BrowserWindow` and nothing else.
  */
 
+import { createHash } from 'node:crypto';
+
 import {
   isPreviewId,
   type Preview,
@@ -239,9 +241,183 @@ export function webviewPartition(src: string, knownPreview: (id: string) => bool
   }
 }
 
-/** A guest may open DevTools unless it is a web page; `debug` is `MLX_DEVTOOLS=1`, which opens them for every page. */
+/** A guest may open DevTools unless it is a web page or an agent tab; `debug` is `MLX_DEVTOOLS=1`, which opens them for every page. */
 export function webviewDevTools(partition: string, debug: boolean): boolean {
-  return partition !== WEB_PARTITION || debug;
+  return debug || (partition !== WEB_PARTITION && !isAgentPartition(partition));
+}
+
+/**
+ * The session of one conversation's agent tab: `agent-` + the first 16 hex of sha256 of the conversation id. In
+ * memory (no `persist:`), so a sign-in the user makes during Take over serves no other conversation and no later launch.
+ */
+export function agentPartition(conv: string): string {
+  return `agent-${createHash('sha256').update(conv, 'utf8').digest('hex').slice(0, 16)}`;
+}
+
+function isLowerHex(text: string, length: number): boolean {
+  if (text.length !== length) return false;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (!((code >= 0x30 && code <= 0x39) || (code >= 0x61 && code <= 0x66))) return false;
+  }
+  return true;
+}
+
+export function isAgentPartition(partition: string): boolean {
+  return partition.startsWith('agent-') && isLowerHex(partition.slice('agent-'.length), 16);
+}
+
+/** A ticket MAIN mints for one agent tab attach: 32 lower-case hex, used once. */
+export function isAgentTicket(value: unknown): value is string {
+  return typeof value === 'string' && isLowerHex(value, 32);
+}
+
+/** The `partition` attribute an agent `<webview>` carries: `agent:<ticket>`. It names the ticket, never the session. */
+export const AGENT_TICKET_PREFIX = 'agent:';
+
+/**
+ * What `will-attach-webview` does with a `<webview>`. An agent tab names a pending ticket in its `partition` attribute
+ * and starts at `about:blank`; it gets its conversation's session. Any other tab gets the session its `src` earns
+ * ({@link webviewPartition}), whatever its attribute says. Both set `prefs.partition`: `params.partition` alone moves
+ * nothing.
+ */
+export type AttachPlan =
+  | { kind: 'refuse' }
+  | { kind: 'agent'; ticket: string; partition: string }
+  | { kind: 'page'; partition: string };
+
+export function attachPlan(
+  params: { src?: string; partition?: string },
+  ticketPartition: (ticket: string) => string | null,
+  knownPreview: (id: string) => boolean,
+): AttachPlan {
+  const attribute = params.partition ?? '';
+  if (attribute.startsWith(AGENT_TICKET_PREFIX)) {
+    const ticket = attribute.slice(AGENT_TICKET_PREFIX.length);
+    if (!isAgentTicket(ticket) || params.src !== 'about:blank') return { kind: 'refuse' };
+    const partition = ticketPartition(ticket);
+    return partition === null ? { kind: 'refuse' } : { kind: 'agent', ticket, partition };
+  }
+  const partition = webviewPartition(params.src ?? '', knownPreview);
+  return partition === null ? { kind: 'refuse' } : { kind: 'page', partition };
+}
+
+/** What `will-attach-webview` writes for a plan it keeps: the session (prefs and params both), DevTools, dialogs. */
+export function applyAttachPlan(
+  plan: Exclude<AttachPlan, { kind: 'refuse' }>,
+  prefs: { partition?: string; devTools?: boolean; disableDialogs?: boolean },
+  params: { partition?: string },
+  debug: boolean,
+): void {
+  prefs.partition = plan.partition;
+  params.partition = plan.partition;
+  prefs.devTools = webviewDevTools(plan.partition, debug);
+  if (plan.kind === 'agent') prefs.disableDialogs = true;
+}
+
+/** Same list as `chat/web/url-policy.ts`. */
+const LOCAL_SUFFIXES = ['.localhost', '.local', '.internal', '.lan', '.home.arpa'];
+
+function isDigits(text: string): boolean {
+  if (text === '') return false;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x30 || code > 0x39) return false;
+  }
+  return true;
+}
+
+/** `new URL` writes every IPv4 spelling as four decimal octets; anything else here is not a public address. */
+function isPrivateIpv4(host: string): boolean {
+  const parts = host.split('.');
+  if (parts.length !== 4 || !parts.every(isDigits)) return true;
+  const [a, b] = parts.map(Number) as [number, number, number, number];
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  return a === 192 && b === 168;
+}
+
+/** The eight groups of a bracketed IPv6 host as `new URL` writes it (lower case, `::` at most once), or null. */
+function ipv6Groups(bracketed: string): number[] | null {
+  const inner = bracketed.slice(1, -1);
+  const gap = inner.indexOf('::');
+  const head = gap === -1 ? inner : inner.slice(0, gap);
+  const tail = gap === -1 ? '' : inner.slice(gap + 2);
+  const read = (part: string): number[] | null => {
+    if (part === '') return [];
+    const groups: number[] = [];
+    for (const group of part.split(':')) {
+      if (group === '' || group.length > 4) return null;
+      let value = 0;
+      for (const ch of group) {
+        const digit = '0123456789abcdef'.indexOf(ch);
+        if (digit === -1) return null;
+        value = value * 16 + digit;
+      }
+      groups.push(value);
+    }
+    return groups;
+  };
+  const left = read(head);
+  const right = read(tail);
+  if (left === null || right === null) return null;
+  const missing = 8 - left.length - right.length;
+  if (gap === -1 ? missing !== 0 : missing < 1) return null;
+  return [...left, ...Array.from({ length: missing }, () => 0), ...right];
+}
+
+/**
+ * An IPv6 host that is not a public address: unspecified, loopback, IPv4-mapped and IPv4-compatible (the first 80
+ * bits zero), NAT64 and 6to4 (both carry an IPv4 address the name check cannot see), unique local, link-local and
+ * multicast. An unreadable one counts as private.
+ */
+function isPrivateIpv6(bracketed: string): boolean {
+  const g = ipv6Groups(bracketed);
+  if (g === null) return true;
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0) return true;
+  if (g[0] === 0x64 && g[1] === 0xff9b) return true;
+  if (g[0] === 0x2002) return true;
+  const first = g[0]!;
+  return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80 || (first & 0xff00) === 0xff00;
+}
+
+/**
+ * A host the agent tab never opens: a private or special IP address, a single-label name (`intranet`, `router`) or
+ * a name under a local suffix. Loopback is read before this, by {@link isLoopbackHost}.
+ */
+export function isLocalHost(hostname: string): boolean {
+  let host = hostname.toLowerCase();
+  if (host.startsWith('[')) return isPrivateIpv6(host);
+  if (host.endsWith('.')) host = host.slice(0, -1);
+  if (host === '') return true;
+  const labels = host.split('.');
+  if (labels.includes('')) return true;
+  if (isDigits(labels[labels.length - 1]!)) return isPrivateIpv4(host);
+  if (labels.length === 1) return true;
+  for (const suffix of LOCAL_SUFFIXES) if (host.endsWith(suffix)) return true;
+  return false;
+}
+
+/** Why an agent tab may not open an address, or `allow`. */
+export type AgentNavigation = 'allow' | 'not-https' | 'local' | 'not-web';
+
+/**
+ * Where an agent tab may go, whoever asks (the agent, a link, a redirect, a pop-up): Chat opens public `https:` only;
+ * Work also opens a server on this machine over `http:` or `https:`. Neither opens a private address or a local name.
+ */
+export function classifyAgentNavigation(target: string, mode: 'chat' | 'work'): AgentNavigation {
+  let url: URL;
+  try {
+    url = new URL(target);
+  } catch {
+    return 'not-web';
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return 'not-web';
+  if (isLoopbackHost(url.hostname)) return mode === 'work' ? 'allow' : 'local';
+  if (url.protocol === 'http:') return 'not-https';
+  return isLocalHost(url.hostname) ? 'local' : 'allow';
 }
 
 /**
@@ -402,10 +578,11 @@ export type WebMenuAction =
 export type WebMenuItem = { action: WebMenuAction; label: string; enabled: boolean } | 'separator';
 
 /**
- * What a guest shows, read from its session: a web page, a server on this machine, or a code-block preview, which has
- * no history and no page link (its `preview://` address means nothing outside the app).
+ * What a guest shows, read from its session: a web page, a server on this machine, a code-block preview, which has
+ * no history and no page link (its `preview://` address means nothing outside the app), or an agent tab, which never
+ * hands an address to the user's browser.
  */
-export type GuestKind = 'web' | 'local' | 'preview';
+export type GuestKind = 'web' | 'local' | 'preview' | 'agent';
 
 /** The fields of Electron's `ContextMenuParams` that {@link webContextMenu} reads, plus the page's history. */
 export interface WebMenuInput {
@@ -440,7 +617,11 @@ export function webContextMenu(input: WebMenuInput): WebMenuItem[] {
   const item = (action: WebMenuAction, label: string, enabled = true): WebMenuItem => ({ action, label, enabled });
   const link = classifyGuestNavigation(input.linkURL);
   if (link === 'allow' || link === 'external') {
-    group([item('open-link', 'Open link in browser'), item('copy-link', 'Copy link')]);
+    group(
+      input.kind === 'agent'
+        ? [item('copy-link', 'Copy link')]
+        : [item('open-link', 'Open link in browser'), item('copy-link', 'Copy link')],
+    );
   }
   if (input.mediaType === 'image' && input.srcURL !== '') {
     group([item('copy-image', 'Copy image'), item('copy-image-address', 'Copy image address')]);
@@ -468,9 +649,13 @@ export function webContextMenu(input: WebMenuInput): WebMenuItem[] {
       item('forward', 'Forward', input.canGoForward),
       item('reload', 'Reload'),
     ]);
-    group([item('open-page', 'Open page in browser'), item('copy-page', 'Copy page link')]);
+    group(
+      input.kind === 'agent'
+        ? [item('copy-page', 'Copy page link')]
+        : [item('open-page', 'Open page in browser'), item('copy-page', 'Copy page link')],
+    );
   }
-  if (input.kind !== 'web' || input.devtools) group([item('inspect', 'Inspect')]);
+  if ((input.kind !== 'web' && input.kind !== 'agent') || input.devtools) group([item('inspect', 'Inspect')]);
   return items;
 }
 
@@ -480,6 +665,24 @@ export function webContextMenu(input: WebMenuInput): WebMenuItem[] {
  */
 export const WEB_PEEK_CHANNEL = 'mlx:web-peek';
 export const WEB_PEEK_MESSAGE = 'mlx:web-peek';
+
+/**
+ * MAIN → renderer: one agent tab message (`agent-tabs/tabs.ts` `AgentTabMessage`). The preload checks its shape and
+ * posts `{ type: AGENT_TAB_MESSAGE, event }`. Renderer → MAIN: `(ticket, action)` on {@link AGENT_TAB_ACTION_CHANNEL}
+ * and `(ticket, id, ok)` on {@link AGENT_TAB_FOCUS_CHANNEL}. Duplicated as literals in the preload.
+ */
+export const AGENT_TAB_CHANNEL = 'mlx:agent-tab';
+export const AGENT_TAB_MESSAGE = 'mlx:agent-tab';
+export const AGENT_TAB_ACTION_CHANNEL = 'mlx:agent-tab-action';
+export const AGENT_TAB_FOCUS_CHANNEL = 'mlx:agent-tab-focus';
+/** The page's window messages the preload turns into {@link AGENT_TAB_ACTION_CHANNEL} and {@link AGENT_TAB_FOCUS_CHANNEL}. */
+export const AGENT_TAB_ACTION_MESSAGE = 'mlx:agent-tab-action';
+export const AGENT_TAB_FOCUS_MESSAGE = 'mlx:agent-tab-focus';
+
+/** A focus request id MAIN minted: 1-64 characters. */
+export function isFocusId(value: unknown): value is string {
+  return typeof value === 'string' && value.length >= 1 && value.length <= 64;
+}
 
 /**
  * Renderer → MAIN: "which browser opens links", with a request id. MAIN answers on

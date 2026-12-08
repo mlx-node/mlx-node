@@ -1,0 +1,706 @@
+/**
+ * MAIN's agent tabs: one per conversation, at most four. MAIN is the authority for tab state (`driving`, `user`,
+ * `stopped`, `idle`): it keeps who uses each tab (owners: a turn, a wake or a run), which owners the user stopped,
+ * the ticket that pairs a new `<webview>` with its conversation, and one op at a time per tab. Electron-free: the
+ * window code is the {@link AgentTabsHost} and makes the CDP driver of each guest it binds.
+ */
+
+import type {
+  AgentTabErrorCode,
+  AgentTabEvent,
+  AgentTabOp,
+  AgentTabReply,
+  AgentTabRequest,
+  AgentTabState,
+  PageFacts,
+} from '@mlx-node/dashboard';
+
+import { agentPartition, type AgentNavigation, classifyAgentNavigation } from '../window-policy.js';
+import { type AgentActionVerb, blockReason, type Driver, type OpControl } from './driver.js';
+import {
+  ACTION_TARGET_MAX_CHARS,
+  AGENT_TABS_MAX,
+  ATTACH_WAIT_MS,
+  FOCUS_ANSWER_MS,
+  KEY_NOTICE_GAP_MS,
+  NOTICE_URL_MAX_CHARS,
+  opBudgetMs,
+} from './limits.js';
+
+export interface AgentAction {
+  verb: AgentActionVerb;
+  /** A name, host, key or option; at most {@link ACTION_TARGET_MAX_CHARS} characters. */
+  target: string | null;
+}
+
+/** MAIN → SPA, on the `mlx:agent-tab` channel. */
+export type AgentTabMessage =
+  | { type: 'open'; ticket: string; conv: string; mode: 'chat' | 'work' }
+  | { type: 'front'; ticket: string; conv: string }
+  | { type: 'state'; ticket: string; state: AgentTabState; action: AgentAction | null; busy: boolean }
+  | { type: 'close'; ticket: string }
+  | { type: 'notice'; ticket: string; notice: 'blocked' | 'key-blocked' | 'crashed'; url: string | null }
+  | { type: 'focus'; ticket: string; id: string }
+  | { type: 'key-done'; ticket: string; id: string };
+
+/** What the user does in the agent bar or the tab strip. */
+export type UserAction = 'take-over' | 'hand-back' | 'stop' | 'close';
+
+export function isUserAction(value: unknown): value is UserAction {
+  return value === 'take-over' || value === 'hand-back' || value === 'stop' || value === 'close';
+}
+
+/** Who uses one tab, and in what state it is. */
+export interface OwnerState {
+  state: AgentTabState;
+  /** Owners that used the tab and have not ended. */
+  owners: Set<string>;
+  /** Owners the user stopped; their calls answer `stopped` until they end. */
+  stopped: Set<string>;
+}
+
+export function ownerState(): OwnerState {
+  return { state: 'idle', owners: new Set(), stopped: new Set() };
+}
+
+/** `go` runs the call (`front`: its owner is new, so the SPA brings the tab forward); `held` waits for Hand back. */
+export type Admission = { kind: 'go'; front: boolean } | { kind: 'stopped' } | { kind: 'held' };
+
+/** A call of `owner` arrives. */
+export function admit(s: OwnerState, owner: string): Admission {
+  if (s.stopped.has(owner)) return { kind: 'stopped' };
+  const known = s.owners.has(owner);
+  s.owners.add(owner);
+  if (s.state === 'user') return { kind: 'held' };
+  s.state = 'driving';
+  return { kind: 'go', front: !known };
+}
+
+/** Stop in the agent bar: every owner of the tab is stopped; the turns go on. */
+export function stopAll(s: OwnerState): void {
+  for (const owner of s.owners) s.stopped.add(owner);
+  s.state = 'stopped';
+}
+
+function anyActive(s: OwnerState): boolean {
+  for (const owner of s.owners) if (!s.stopped.has(owner)) return true;
+  return false;
+}
+
+/** The owner ended (turn, wake, run), or the composer Stop: it leaves both sets; no owner left is `idle`. */
+export function releaseOwner(s: OwnerState, owner: string): void {
+  s.owners.delete(owner);
+  s.stopped.delete(owner);
+  if (s.owners.size === 0) s.state = 'idle';
+}
+
+export function takeOver(s: OwnerState): void {
+  s.state = 'user';
+}
+
+export function handBack(s: OwnerState): void {
+  if (s.state !== 'user') return;
+  s.state = anyActive(s) ? 'driving' : s.owners.size === 0 ? 'idle' : 'stopped';
+}
+
+/** The one agent tab waiting for its `<webview>` to attach. */
+export interface PendingAttach {
+  ticket: string;
+  partition: string;
+  conv: string;
+  /** `will-attach-webview` took the ticket; it is good once. */
+  taken: boolean;
+}
+
+/**
+ * Pairs a new guest with the ticket that asked for it. `did-attach-webview` fires for every `<webview>`, user tabs
+ * too, and carries nothing that names a ticket; the guest's session does, since each conversation has its own.
+ */
+export interface AttachQueue {
+  pending(): PendingAttach | null;
+  /** Starts waiting for `ticket`; false while another attach is pending. */
+  begin(attach: Omit<PendingAttach, 'taken'>): boolean;
+  /** `will-attach-webview` with this ticket: its partition, once; null for any other ticket. */
+  take(ticket: string): string | null;
+  /** `did-attach-webview`: the pending attach when this guest is in its session, else null and it keeps waiting. */
+  pair(inSession: (partition: string) => boolean): PendingAttach | null;
+  /** Gives up the pending attach of `ticket`. */
+  cancel(ticket: string): void;
+}
+
+export function createAttachQueue(): AttachQueue {
+  let current: PendingAttach | null = null;
+  return {
+    pending: () => current,
+    begin(attach) {
+      if (current !== null) return false;
+      current = { ...attach, taken: false };
+      return true;
+    },
+    take(ticket) {
+      if (current === null || current.ticket !== ticket || current.taken) return null;
+      current.taken = true;
+      return current.partition;
+    },
+    pair(inSession) {
+      if (current === null || !current.taken || !inSession(current.partition)) return null;
+      const paired = current;
+      current = null;
+      return paired;
+    },
+    cancel(ticket) {
+      if (current !== null && current.ticket === ticket) current = null;
+    },
+  };
+}
+
+/** The tab LRU closes when a fifth is asked for: the least recently used one that is idle or stopped and not busy. */
+export function pickEvictable<T extends { state: AgentTabState; usedAt: number; busy: boolean }>(
+  tabs: readonly T[],
+): T | null {
+  let best: T | null = null;
+  for (const tab of tabs) {
+    if (tab.busy || (tab.state !== 'idle' && tab.state !== 'stopped')) continue;
+    if (best === null || tab.usedAt < best.usedAt) best = tab;
+  }
+  return best;
+}
+
+/** The guest hooks the window code calls for one bound agent tab. */
+export interface BoundTab {
+  conv: string;
+  ticket: string;
+  mode(): 'chat' | 'work';
+  /** The agent drives the tab now: user keys and the right-click menu are held back. */
+  driving(): boolean;
+  /** A navigation the policy refused. */
+  blocked(url: string, why: Exclude<AgentNavigation, 'allow'>): void;
+  /** A pop-up: loaded here when the policy allowed it. */
+  window(url: string, opened: boolean): void;
+  download(file: string): void;
+  /** A user key arrived while the agent drives. */
+  keyBlocked(): void;
+  crashed(): void;
+  /** The guest is gone without a close from the SPA. */
+  gone(): void;
+  driver: Driver;
+}
+
+export interface AgentTabsHost {
+  /** Whether a window can host agent tabs: `external` while it shows a paired computer. */
+  window(): 'ok' | 'none' | 'external';
+  send(message: AgentTabMessage): void;
+  emit(event: AgentTabEvent): void;
+  /** 32 lower-case hex, never used before. */
+  ticket(): string;
+  /** Drop the session's cookies, storage and cache. */
+  clear(partition: string): void;
+}
+
+export interface AgentTabs {
+  /** One op of the Control Panel. Always answers, `stopped` for an op the Control Panel aborted. */
+  call(id: string, request: AgentTabRequest): Promise<AgentTabReply>;
+  abort(id: string): void;
+  /** The Control Panel exited: in-flight ops end, every tab goes idle and stays for the next one. */
+  childGone(): void;
+  /** `will-attach-webview` for `agent:<ticket>`: the conversation's partition, once, or null. */
+  takeTicket(ticket: string): string | null;
+  /** `did-attach-webview`: binds the guest when it is in the pending ticket's session. */
+  attach(inSession: (partition: string) => boolean, bind: (pending: PendingAttach) => Driver): BoundTab | null;
+  /** The work mode of the conversation that owns a partition, or null. */
+  modeOf(partition: string): 'chat' | 'work' | null;
+  userAction(ticket: string, action: UserAction): void;
+  focusAnswer(ticket: string, id: string, ok: boolean): void;
+}
+
+interface Turn {
+  id: string;
+  owner: string;
+  acted: boolean;
+  aborted: boolean;
+}
+
+interface Waiting {
+  id: string;
+  go(): void;
+  drop(): void;
+}
+
+interface Tab {
+  conv: string;
+  mode: 'chat' | 'work';
+  partition: string;
+  /** The live tab's ticket, pending or bound. */
+  ticket: string | null;
+  bound: BoundTab | null;
+  owners: OwnerState;
+  next: number;
+  usedAt: number;
+  busy: boolean;
+  turn: Turn | null;
+  waiting: Waiting[];
+  action: AgentAction | null;
+  focusWaits: Map<string, (ok: boolean) => void>;
+  keyNoticeAt: number;
+  attached: ((bound: boolean) => void) | null;
+}
+
+function cut(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+/** The SPA shows only a web address; a `file:` or `javascript:` one goes as null. */
+function noticeUrl(url: string): string | null {
+  return url.startsWith('https://') || url.startsWith('http://') ? cut(url, NOTICE_URL_MAX_CHARS) : null;
+}
+
+function blankFacts(url: string): PageFacts {
+  return {
+    url,
+    title: '',
+    loading: false,
+    newDocument: false,
+    urlChanged: false,
+    titleChanged: false,
+    target: null,
+    picked: null,
+    pressed: null,
+    stayed: false,
+    events: [],
+  };
+}
+
+function fail(code: AgentTabErrorCode, reason: string | null = null): AgentTabReply {
+  return { ok: false, code, reason, page: null, walk: null };
+}
+
+export function createAgentTabs(host: AgentTabsHost): AgentTabs {
+  const tabs = new Map<string, Tab>();
+  const attachQueue = createAttachQueue();
+  const attachWaiters: Array<() => void> = [];
+  const calls = new Map<string, Tab>();
+  let focusSeq = 0;
+
+  function record(conv: string, mode: 'chat' | 'work'): Tab {
+    let tab = tabs.get(conv);
+    if (tab === undefined) {
+      tab = {
+        conv,
+        mode,
+        partition: agentPartition(conv),
+        ticket: null,
+        bound: null,
+        owners: ownerState(),
+        next: 1,
+        usedAt: Date.now(),
+        busy: false,
+        turn: null,
+        waiting: [],
+        action: null,
+        focusWaits: new Map(),
+        keyNoticeAt: 0,
+        attached: null,
+      };
+      tabs.set(conv, tab);
+    }
+    return tab;
+  }
+
+  function byTicket(ticket: string): Tab | null {
+    for (const tab of tabs.values()) if (tab.ticket === ticket) return tab;
+    return null;
+  }
+
+  function sendState(tab: Tab): void {
+    if (tab.ticket === null) return;
+    host.send({
+      type: 'state',
+      ticket: tab.ticket,
+      state: tab.owners.state,
+      action: tab.action,
+      busy: tab.turn !== null,
+    });
+  }
+
+  function setState(tab: Tab, change: (s: OwnerState) => void): void {
+    const before = tab.owners.state;
+    change(tab.owners);
+    if (tab.owners.state !== before) host.emit({ conv: tab.conv, kind: 'state', state: tab.owners.state });
+    if (tab.owners.state === 'idle' || tab.owners.state === 'stopped') tab.bound?.driver.hideHighlight();
+    sendState(tab);
+  }
+
+  function forgetIfEmpty(tab: Tab): void {
+    if (tab.ticket === null && tab.owners.owners.size === 0 && !tab.busy && tab.waiting.length === 0) {
+      tabs.delete(tab.conv);
+    }
+  }
+
+  /** Stop, drop the binding and the session's data. The record and its stopped owners stay unless `forget`. */
+  function closeTab(tab: Tab, tellSpa: boolean, forget: boolean): void {
+    setState(tab, stopAll);
+    const ticket = tab.ticket;
+    if (ticket !== null) attachQueue.cancel(ticket);
+    tab.attached?.(false);
+    tab.attached = null;
+    tab.ticket = null;
+    tab.bound = null;
+    tab.action = null;
+    for (const resolve of tab.focusWaits.values()) resolve(false);
+    tab.focusWaits.clear();
+    host.clear(tab.partition);
+    if (ticket !== null) {
+      if (tellSpa) host.send({ type: 'close', ticket });
+      host.emit({ conv: tab.conv, kind: 'closed' });
+    }
+    if (forget) {
+      setState(tab, (s) => {
+        s.owners.clear();
+        s.stopped.clear();
+        s.state = 'idle';
+      });
+      if (!tab.busy && tab.waiting.length === 0) tabs.delete(tab.conv);
+    }
+  }
+
+  function acquire(tab: Tab, id: string): Promise<boolean> {
+    if (!tab.busy && tab.waiting.length === 0) {
+      tab.busy = true;
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      tab.waiting.push({ id, go: () => resolve(true), drop: () => resolve(false) });
+    });
+  }
+
+  function releaseTurn(tab: Tab): void {
+    tab.turn = null;
+    const next = tab.waiting.shift();
+    if (next === undefined) {
+      tab.busy = false;
+      forgetIfEmpty(tab);
+      return;
+    }
+    next.go();
+  }
+
+  function attachSlot(): Promise<void> {
+    if (attachQueue.pending() === null) return Promise.resolve();
+    return new Promise((resolve) => attachWaiters.push(resolve));
+  }
+
+  function attachDone(): void {
+    const next = attachWaiters.shift();
+    next?.();
+  }
+
+  function live(): Tab[] {
+    return [...tabs.values()].filter((tab) => tab.ticket !== null);
+  }
+
+  /** Opens a new agent tab for the conversation: an error reply, or null once its guest is bound and ready. */
+  async function openTab(tab: Tab): Promise<AgentTabReply | null> {
+    const others = live().filter((other) => other !== tab);
+    if (others.length >= AGENT_TABS_MAX) {
+      const victim = pickEvictable(others.map((other) => ({ ...other, state: other.owners.state, tab: other })));
+      if (victim === null) return fail('failed', 'four agent tabs are busy');
+      closeTab(victim.tab, true, false);
+    }
+    while (attachQueue.pending() !== null) await attachSlot();
+    const ticket = host.ticket();
+    attachQueue.begin({ ticket, partition: tab.partition, conv: tab.conv });
+    tab.ticket = ticket;
+    const bound = await new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => {
+        tab.attached = null;
+        resolve(false);
+      }, ATTACH_WAIT_MS);
+      tab.attached = (ok) => {
+        clearTimeout(timer);
+        resolve(ok);
+      };
+      host.send({ type: 'open', ticket, conv: tab.conv, mode: tab.mode });
+    });
+    tab.attached = null;
+    if (!bound || tab.bound === null) {
+      attachQueue.cancel(ticket);
+      attachDone();
+      if (tab.ticket === ticket) {
+        tab.ticket = null;
+        host.send({ type: 'close', ticket });
+      }
+      return fail('failed', 'the tab did not start');
+    }
+    attachDone();
+    try {
+      await tab.bound.driver.start();
+    } catch {
+      closeTab(tab, true, false);
+      return fail('failed', 'the tab did not start');
+    }
+    return null;
+  }
+
+  function control(tab: Tab, turn: Turn, deadline: number): OpControl {
+    return {
+      gate() {
+        if (turn.aborted || tab.owners.stopped.has(turn.owner) || !tab.owners.owners.has(turn.owner)) return 'stopped';
+        if (tab.bound === null) return 'stopped';
+        return tab.owners.state === 'user' ? 'user-control' : null;
+      },
+      acted() {
+        turn.acted = true;
+      },
+      hurried() {
+        return tab.owners.state === 'user';
+      },
+      action(verb, target) {
+        tab.action = { verb, target: target === null || target === '' ? null : cut(target, ACTION_TARGET_MAX_CHARS) };
+        sendState(tab);
+      },
+      focus() {
+        const ticket = tab.ticket;
+        if (ticket === null) return Promise.resolve(null);
+        focusSeq += 1;
+        const id = `f-${focusSeq}`;
+        return new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            tab.focusWaits.delete(id);
+            resolve(null);
+          }, FOCUS_ANSWER_MS);
+          tab.focusWaits.set(id, (ok) => {
+            clearTimeout(timer);
+            tab.focusWaits.delete(id);
+            resolve(ok ? id : null);
+          });
+          host.send({ type: 'focus', ticket, id });
+        });
+      },
+      keyDone(id) {
+        if (tab.ticket !== null) host.send({ type: 'key-done', ticket: tab.ticket, id });
+      },
+      deadline,
+      next: tab.next,
+    };
+  }
+
+  /**
+   * The op under its budget. Past it the reply is `timeout`; `done` settles when the op itself has wound down, and the
+   * next op of the tab waits for that.
+   */
+  function runOp(
+    tab: Tab,
+    turn: Turn,
+    op: AgentTabOp,
+    deadline: number,
+  ): { reply: Promise<AgentTabReply>; done: Promise<void> } {
+    const bound = tab.bound;
+    if (bound === null) return { reply: Promise.resolve(fail('no-tab')), done: Promise.resolve() };
+    const ctl = control(tab, turn, deadline);
+    const running = bound.driver.run(op, ctl).finally(() => {
+      tab.next = Math.max(tab.next, ctl.next);
+    });
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const late = new Promise<AgentTabReply>((resolve) => {
+      timer = setTimeout(() => resolve(fail('timeout')), Math.max(0, deadline - Date.now()));
+    });
+    const reply = Promise.race([running, late]).finally(() => {
+      if (timer !== null) clearTimeout(timer);
+    });
+    return {
+      reply,
+      done: running.then(
+        () => undefined,
+        () => undefined,
+      ),
+    };
+  }
+
+  async function run(id: string, request: AgentTabRequest): Promise<AgentTabReply> {
+    const { conv, owner, op } = request;
+    const existing = tabs.get(conv);
+    if (op.kind === 'release') {
+      if (existing === undefined)
+        return { ok: true, page: blankFacts('about:blank'), walk: null, read: null, image: null };
+      setState(existing, (s) => releaseOwner(s, owner));
+      forgetIfEmpty(existing);
+      return { ok: true, page: blankFacts('about:blank'), walk: null, read: null, image: null };
+    }
+    if (op.kind === 'close') {
+      if (existing !== undefined) closeTab(existing, true, true);
+      return { ok: true, page: blankFacts('about:blank'), walk: null, read: null, image: null };
+    }
+    const where = host.window();
+    if (where === 'none') return fail('no-window');
+    if (where === 'external') return fail('no-window', 'the window shows another computer');
+    if (existing === undefined && op.kind !== 'open') return fail('no-tab');
+    const tab = record(conv, request.mode);
+    tab.mode = request.mode;
+    calls.set(id, tab);
+    const deadline = Date.now() + opBudgetMs(op);
+    const turnGranted = await acquire(tab, id);
+    if (!turnGranted) {
+      calls.delete(id);
+      forgetIfEmpty(tab);
+      return fail('stopped');
+    }
+    const turn: Turn = { id, owner, acted: false, aborted: false };
+    tab.turn = turn;
+    let done: Promise<void> = Promise.resolve();
+    try {
+      if (tab.owners.stopped.has(owner)) return fail('stopped');
+      if (tab.ticket === null && op.kind !== 'open') return fail('no-tab');
+      if (op.kind === 'open') {
+        const verdict = classifyAgentNavigation(op.url, tab.mode);
+        if (verdict !== 'allow') {
+          if (tab.ticket !== null) {
+            host.send({
+              type: 'notice',
+              ticket: tab.ticket,
+              notice: 'blocked',
+              url: noticeUrl(op.url),
+            });
+          }
+          return fail('blocked', blockReason(verdict));
+        }
+      }
+      const admission = admitAndTell(tab, owner);
+      if (admission.kind === 'stopped') return fail('stopped');
+      if (admission.kind === 'held') return fail('user-control');
+      tab.usedAt = Date.now();
+      if (tab.ticket === null) {
+        const failed = await openTab(tab);
+        if (failed !== null) return failed;
+        if (tab.ticket !== null) host.send({ type: 'front', ticket: tab.ticket, conv });
+      } else if (admission.front) {
+        host.send({ type: 'front', ticket: tab.ticket, conv });
+      }
+      if (turn.aborted) return fail('stopped');
+      sendState(tab);
+      const started = runOp(tab, turn, op, deadline);
+      done = started.done;
+      const reply = await started.reply;
+      if (!reply.ok && (reply.code === 'failed' || reply.code === 'timeout') && tab.bound === null) {
+        return fail(tab.owners.stopped.has(owner) ? 'stopped' : 'no-tab');
+      }
+      return turn.aborted ? fail('stopped') : reply;
+    } finally {
+      calls.delete(id);
+      void done.then(() => {
+        releaseTurn(tab);
+        sendState(tab);
+      });
+    }
+  }
+
+  function admitAndTell(tab: Tab, owner: string): Admission {
+    let admission: Admission = { kind: 'go', front: false };
+    setState(tab, (s) => {
+      admission = admit(s, owner);
+    });
+    return admission;
+  }
+
+  return {
+    call(id, request) {
+      return run(id, request).catch(() => fail('failed'));
+    },
+    abort(id) {
+      const tab = calls.get(id);
+      if (tab === undefined) return;
+      if (tab.turn !== null && tab.turn.id === id) {
+        tab.turn.aborted = true;
+        return;
+      }
+      const at = tab.waiting.findIndex((waiting) => waiting.id === id);
+      if (at !== -1) {
+        const [waiting] = tab.waiting.splice(at, 1);
+        waiting!.drop();
+      }
+    },
+    childGone() {
+      for (const tab of tabs.values()) {
+        if (tab.turn !== null) tab.turn.aborted = true;
+        for (const waiting of tab.waiting.splice(0)) waiting.drop();
+        setState(tab, (s) => {
+          s.owners.clear();
+          s.stopped.clear();
+          s.state = 'idle';
+        });
+        forgetIfEmpty(tab);
+      }
+    },
+    takeTicket(ticket) {
+      return attachQueue.take(ticket);
+    },
+    attach(inSession, bind) {
+      const pending = attachQueue.pair(inSession);
+      if (pending === null) return null;
+      const tab = tabs.get(pending.conv);
+      if (tab === undefined || tab.ticket !== pending.ticket) return null;
+      const driver = bind(pending);
+      const bound: BoundTab = {
+        conv: tab.conv,
+        ticket: pending.ticket,
+        mode: () => tab.mode,
+        driving: () => tab.bound === bound && tab.owners.state === 'driving',
+        blocked(url, why) {
+          if (tab.bound !== bound) return;
+          driver.blocked(url, why);
+          host.send({ type: 'notice', ticket: bound.ticket, notice: 'blocked', url: noticeUrl(url) });
+        },
+        window(url, opened) {
+          if (tab.bound === bound) driver.event({ kind: 'window', url: cut(url, NOTICE_URL_MAX_CHARS), opened });
+        },
+        download(file) {
+          if (tab.bound === bound) driver.event({ kind: 'download', file: cut(file, 200) });
+        },
+        keyBlocked() {
+          if (tab.bound !== bound) return;
+          const now = Date.now();
+          if (now - tab.keyNoticeAt < KEY_NOTICE_GAP_MS) return;
+          tab.keyNoticeAt = now;
+          host.send({ type: 'notice', ticket: bound.ticket, notice: 'key-blocked', url: null });
+        },
+        crashed() {
+          if (tab.bound !== bound) return;
+          driver.crashed();
+          host.send({ type: 'notice', ticket: bound.ticket, notice: 'crashed', url: null });
+        },
+        gone() {
+          if (tab.bound === bound) closeTab(tab, false, false);
+        },
+        driver,
+      };
+      tab.bound = bound;
+      tab.attached?.(true);
+      return bound;
+    },
+    modeOf(partition) {
+      for (const tab of tabs.values()) if (tab.partition === partition) return tab.mode;
+      return null;
+    },
+    userAction(ticket, action) {
+      const tab = byTicket(ticket);
+      if (tab === null) return;
+      switch (action) {
+        case 'stop':
+          setState(tab, stopAll);
+          return;
+        case 'take-over':
+          setState(tab, takeOver);
+          return;
+        case 'hand-back':
+          setState(tab, handBack);
+          return;
+        case 'close':
+          closeTab(tab, false, false);
+          return;
+      }
+    },
+    focusAnswer(ticket, id, ok) {
+      const tab = byTicket(ticket);
+      tab?.focusWaits.get(id)?.(ok);
+    },
+  };
+}
