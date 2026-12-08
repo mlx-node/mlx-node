@@ -366,6 +366,24 @@ describe('browser format: changed', () => {
     expect(changedOf(still)).toEqual([]);
   });
 
+  it('R7 M-2: a form pop-up MAIN refused says the form was not sent, not only that a window was blocked', () => {
+    const text = list(walk([c(1, 'Open')]), {
+      prev: walk([c(1, 'Open')]),
+      facts: facts({
+        events: [
+          { kind: 'window', url: 'https://b.example/', opened: false },
+          { kind: 'form-window', url: 'https://shop.example/pay' },
+          { kind: 'blocked', url: 'http://10.0.0.1/' },
+        ],
+      }),
+    });
+    expect(changedOf(text)).toEqual([
+      'new window blocked',
+      'the page opened a form in a new window; it was not sent',
+      'address blocked',
+    ]);
+  });
+
   it('writes did lines from MAIN target, else the newest list, and never echoes typed text', () => {
     const refs = (ref: number): { role: string; name: string } | null =>
       ref === 3 ? { role: 'textbox', name: 'Email' } : null;

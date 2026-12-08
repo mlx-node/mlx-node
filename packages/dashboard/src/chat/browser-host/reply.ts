@@ -124,7 +124,7 @@ function readEvent(value: unknown, budget: Budget): PageEvent | null {
     return r !== null && str(r.file, budget) ? { kind, file: r.file } : null;
   }
   if (kind === 'file-picker') return exact(value, ['kind']) === null ? null : { kind };
-  if (kind === 'blocked') {
+  if (kind === 'blocked' || kind === 'form-window') {
     const r = exact(value, ['kind', 'url']);
     return r !== null && str(r.url, budget) ? { kind, url: r.url } : null;
   }

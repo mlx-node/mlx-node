@@ -2967,10 +2967,29 @@ describe('S-2: what happens while the user has the tab never reaches the agent',
     const { h, ticket, bound, driver } = await realTab();
     h.tabs.userAction(ticket, 'take-over');
     bound.download('statement.pdf');
-    bound.window('https://example.com/pop', true);
+    bound.window('https://example.com/pop', 'load');
     alert(driver);
     h.tabs.userAction(ticket, 'hand-back');
     expect(await h.call('t1', snapshot)).toMatchObject({ ok: true, page: { events: [] } });
+  });
+
+  it('R7 M-2: a form pop-up the tab refused reaches the host as a form that was not sent, not as a blocked window', async () => {
+    const { h, bound } = await realTab();
+    bound.window('https://shop.example/pay', 'form');
+    bound.window('https://example.com/pop', 'load');
+    bound.window('http://example.com/pop', 'refused');
+    const reply = await h.call('t1', snapshot);
+    expect(reply).toMatchObject({
+      ok: true,
+      page: {
+        events: [
+          { kind: 'form-window', url: 'https://shop.example/pay' },
+          WINDOW,
+          { kind: 'window', url: 'http://example.com/pop', opened: false },
+        ],
+      },
+    });
+    expect(readAgentTabReply(reply)).toEqual(reply);
   });
 
   it('S-2: an event no op reported before a Take over is not in the reply after Hand back', async () => {
@@ -2997,7 +3016,7 @@ describe('S-2: what happens while the user has the tab never reaches the agent',
     const walks = held.sent.filter((s) => isWalk(s.method, s.params)).length;
     const look = h.call('t1', snapshot);
     await vi.waitFor(() => expect(held.sent.filter((s) => isWalk(s.method, s.params))).toHaveLength(walks + 1));
-    bound.window('https://example.com/pop', true);
+    bound.window('https://example.com/pop', 'load');
     release();
     expect(await look).toMatchObject({ ok: true, page: { events: [WINDOW] } });
   });

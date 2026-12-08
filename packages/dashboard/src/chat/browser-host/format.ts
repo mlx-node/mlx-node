@@ -242,6 +242,8 @@ function eventChange(event: PageEvent): BrowserChange {
       return { kind: event.kind, text: event.text };
     case 'window':
       return { kind: event.opened ? 'window-opened' : 'window-blocked' };
+    case 'form-window':
+      return { kind: 'form-window-blocked' };
     case 'download':
       return { kind: 'download-blocked', file: event.file };
     case 'file-picker':
@@ -328,6 +330,7 @@ function dropEvents(changes: BrowserChange[]): BrowserChange[] | null {
     kind === 'prompt' ||
     kind === 'window-opened' ||
     kind === 'window-blocked' ||
+    kind === 'form-window-blocked' ||
     kind === 'address-blocked' ||
     kind === 'download-blocked' ||
     kind === 'file-picker-blocked';

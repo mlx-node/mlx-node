@@ -461,9 +461,9 @@ function guardAgentGuest(
   };
   guest.on('will-prevent-unload', (event) => event.preventDefault());
   guest.setWindowOpenHandler((details) => {
-    const opened = agentPopup(details, mode()) === 'load';
-    if (opened) void guest.loadURL(details.url).catch(() => undefined);
-    bound?.window(details.url, opened);
+    const popup = agentPopup(details, mode());
+    if (popup === 'load') void guest.loadURL(details.url).catch(() => undefined);
+    bound?.window(details.url, popup);
     return { action: 'deny' };
   });
   guest.on('will-frame-navigate', (details) => {

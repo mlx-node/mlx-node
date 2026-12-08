@@ -15,7 +15,7 @@ import type {
   PageFacts,
 } from '@mlx-node/dashboard';
 
-import { agentPartition, type AgentNavigation, classifyAgentNavigation } from '../window-policy.js';
+import { agentPartition, type AgentNavigation, type AgentPopup, classifyAgentNavigation } from '../window-policy.js';
 import { type AgentActionVerb, blockReason, type Driver, type OpControl } from './driver.js';
 import {
   ACTION_TARGET_MAX_CHARS,
@@ -183,8 +183,8 @@ export interface BoundTab {
   driving(): boolean;
   /** A navigation the policy refused. */
   blocked(url: string, why: Exclude<AgentNavigation, 'allow'>): void;
-  /** A pop-up: loaded here when the policy allowed it. */
-  window(url: string, opened: boolean): void;
+  /** A pop-up: loaded here when the policy allowed it; a form that posts is refused. */
+  window(url: string, popup: AgentPopup): void;
   download(file: string): void;
   /** A user key arrived while the agent drives. */
   keyBlocked(): void;
@@ -815,9 +815,14 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
           driver.blocked(url, why);
           host.send({ type: 'notice', ticket: bound.ticket, notice: 'blocked', url: noticeUrl(url) });
         },
-        window(url, opened) {
+        window(url, popup) {
           if (tab.bound !== bound || tab.owners.state === 'user') return;
-          driver.event({ kind: 'window', url: cut(url, NOTICE_URL_MAX_CHARS), opened });
+          const short = cut(url, NOTICE_URL_MAX_CHARS);
+          driver.event(
+            popup === 'form'
+              ? { kind: 'form-window', url: short }
+              : { kind: 'window', url: short, opened: popup === 'load' },
+          );
         },
         download(file) {
           if (tab.bound !== bound || tab.owners.state === 'user') return;

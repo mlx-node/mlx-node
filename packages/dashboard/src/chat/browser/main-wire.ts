@@ -111,6 +111,8 @@ export interface Walk {
 export type PageEvent =
   | { kind: 'alert' | 'confirm' | 'prompt'; text: string }
   | { kind: 'window'; url: string; opened: boolean }
+  /** A form that posts to a new window: refused, its body never sent. */
+  | { kind: 'form-window'; url: string }
   | { kind: 'download'; file: string }
   | { kind: 'file-picker' }
   | { kind: 'blocked'; url: string };

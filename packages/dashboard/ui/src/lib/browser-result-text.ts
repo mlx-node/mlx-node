@@ -249,7 +249,7 @@ export type BrowserChange =
   | { kind: 'message'; text: string }
   | { kind: 'dialog-opened'; name: string }
   | { kind: 'alert' | 'confirm' | 'prompt'; text: string }
-  | { kind: 'window-opened' | 'window-blocked' | 'address-blocked' | 'file-picker-blocked' }
+  | { kind: 'window-opened' | 'window-blocked' | 'form-window-blocked' | 'address-blocked' | 'file-picker-blocked' }
   | { kind: 'download-blocked'; file: string };
 
 /** `from` is 1-based and `to` inclusive; `cut`: the walk stopped at its cap, so more items exist. */
@@ -478,6 +478,7 @@ const CHANGE_ORDER: ReadonlyArray<BrowserChange['kind']> = [
   'prompt',
   'window-opened',
   'window-blocked',
+  'form-window-blocked',
   'address-blocked',
   'download-blocked',
   'file-picker-blocked',
@@ -524,6 +525,8 @@ function changeWords(c: BrowserChange): string | null {
       return 'new window opened here';
     case 'window-blocked':
       return 'new window blocked';
+    case 'form-window-blocked':
+      return 'the page opened a form in a new window; it was not sent';
     case 'address-blocked':
       return 'address blocked';
     case 'download-blocked':
@@ -919,6 +922,7 @@ const FIXED_CHANGES: Readonly<Record<string, BrowserChange>> = {
   'dialog closed': { kind: 'dialog-closed' },
   'new window opened here': { kind: 'window-opened' },
   'new window blocked': { kind: 'window-blocked' },
+  'the page opened a form in a new window; it was not sent': { kind: 'form-window-blocked' },
   'address blocked': { kind: 'address-blocked' },
   'file picker blocked': { kind: 'file-picker-blocked' },
 };

@@ -193,7 +193,7 @@ function factsChars(page: PageFacts): number {
   let n = page.url.length + page.title.length + (page.picked?.length ?? 0);
   if (page.target !== null) n += page.target.role.length + page.target.name.length;
   for (const event of page.events) {
-    if (event.kind === 'window' || event.kind === 'blocked') n += event.url.length;
+    if (event.kind === 'window' || event.kind === 'blocked' || event.kind === 'form-window') n += event.url.length;
     else if (event.kind === 'download') n += event.file.length;
     else if (event.kind !== 'file-picker') n += event.text.length;
   }

@@ -291,6 +291,7 @@ describe('browser result text: page', () => {
       { kind: 'download-blocked', file: 'a, b.pdf' },
       { kind: 'window-opened' },
       { kind: 'window-blocked' },
+      { kind: 'form-window-blocked' },
       { kind: 'address-blocked' },
       { kind: 'same-page' },
       { kind: 'address-changed' },
@@ -300,15 +301,17 @@ describe('browser result text: page', () => {
     expect(text).toBe(
       'same page, address changed, title changed, 2 items gone, message "One", message "Two", ' +
         'dialog opened "Cookies", dialog closed, alert "Hi", confirm "Delete?" answered Cancel, ' +
-        'prompt "Name?" answered Cancel, new window opened here, new window blocked, address blocked, ' +
+        'prompt "Name?" answered Cancel, new window opened here, new window blocked, ' +
+        'the page opened a form in a new window; it was not sent, address blocked, ' +
         'download blocked "a, b.pdf", file picker blocked',
     );
     const parsed = parseBrowserResultText(formatPageText(page({ changed: all })));
     expect(parsed).toMatchObject({ kind: 'page' });
-    expect(parsed?.kind === 'page' ? parsed.changed : null).toHaveLength(16);
+    expect(parsed?.kind === 'page' ? parsed.changed : null).toHaveLength(17);
     expect(changedText([...all, { kind: 'new-page' }])).toBe(
       'new page, alert "Hi", confirm "Delete?" answered Cancel, prompt "Name?" answered Cancel, ' +
-        'new window opened here, new window blocked, address blocked, download blocked "a, b.pdf", file picker blocked',
+        'new window opened here, new window blocked, the page opened a form in a new window; it was not sent, ' +
+        'address blocked, download blocked "a, b.pdf", file picker blocked',
     );
     expect(changedText([])).toBe('nothing');
     expect(changedText([{ kind: 'new-items', count: 0 }])).toBe('nothing');
