@@ -10,6 +10,7 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
+import { MAX_FIELD_CHARS, parseUpdates } from '../src/agent-sessions/transcript.js';
 import type { TranscriptEntry } from '../src/agent-sessions/types.js';
 import { readPermissionRequest, type PermissionRequest } from '../src/chat/acp/messages.js';
 import type { AddressLedger } from '../src/chat/agent/address-ledger.js';
@@ -39,6 +40,7 @@ import {
   workGuardName,
 } from '../src/chat/agent/profiles.js';
 import { callSignature, type BrowserGrant, type BrowserJob } from '../src/chat/browser-host/broker.js';
+import { ledgerAdds } from '../src/chat/browser-host/format.js';
 import { BrowserService, type BrowserSource } from '../src/chat/browser-host/service.js';
 import { readBrowserArgs, type BrowserCall } from '../src/chat/browser/args.js';
 import { askBroker } from '../src/chat/browser/broker-client.js';
@@ -1227,13 +1229,17 @@ describe('browser links in the address ledger', () => {
         truncated,
       });
       const user: TranscriptEntry = { kind: 'user', ts: 1, text: 'find my last order', promptIndex: 0 };
+      // A kept output cut at the field cap may end inside an address the live call never added.
+      const other = read.text.replace(ORDER, 'https://shop.example/orders/43');
+      const cut = other.replace('Your orders', `${'w'.repeat(MAX_FIELD_CHARS - other.length - 1)} Your orders`);
+      expect(cut).toHaveLength(MAX_FIELD_CHARS);
+      expect(ledgerAdds(cut)).toContainEqual({ text: expect.stringContaining('orders/43') });
       const entries = [
         user,
         tool('c1', 'mlx_browser__browser_open', opened.text),
         tool('c2', 'use_tool', read.text),
         tool('c3', 'mlx_browser__browser_snapshot', listed.text),
-        // A kept output that was cut may end inside an address the live call never added.
-        tool('c4', 'use_tool', read.text.replace(ORDER, 'https://shop.example/orders/43'), true),
+        tool('c4', 'use_tool', cut, true),
       ];
 
       // A new Control Panel holds no session: the conversation loads into a fresh one, its ledger seeded from the kept
@@ -1251,6 +1257,100 @@ describe('browser links in the address ledger', () => {
       expect(ledger().members()).toEqual(['https://shop.example/account']);
       fake.host.rebuildLedger(reloaded, entries.slice(0, 1));
       expect(ledger().members()).toEqual([]);
+    } finally {
+      await service.close();
+      await fake.close();
+    }
+  });
+
+  it('R7 H-3: a tool input the transcript cut does not hide a whole browser result: the replay learns its link as live did', async () => {
+    const ORDER = 'https://shop.example/orders/42';
+    const page = {
+      url: 'https://shop.example/account',
+      title: 'Account',
+      loading: false,
+      newDocument: true,
+      urlChanged: true,
+      titleChanged: true,
+      target: null,
+      picked: null,
+      pressed: null,
+      stayed: false,
+      events: [],
+    };
+    const main: BrowserControl = {
+      call: () =>
+        Promise.resolve({
+          ok: true,
+          page,
+          walk: null,
+          read: {
+            html: `<main><p>${'Your orders this year. '.repeat(20)}</p><p><a href="${ORDER}">Order 42</a></p></main>`,
+            text: '',
+            htmlCut: false,
+            textCut: false,
+          },
+          image: null,
+        }),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({ browser: source, scenario: () => chatScenario([{ match: '', steps: END }]) });
+    const service = new BrowserService({ dir: '/nowhere', control: main });
+    service.attach({
+      session: () => null,
+      allowsOpen: () => true,
+      ledgerAdd: (key, add) => fake.host.browserLedgerAdd(key, add),
+      holdCap: () => {},
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      const read = await service.run(
+        {
+          key: log.issued[0]!,
+          mode: 'chat',
+          conv: sessionId,
+          owner: 't1',
+          origin: null,
+          gen: 0,
+          call: { tool: 'browser_read', offset: 0, find: null },
+        },
+        new AbortController().signal,
+      );
+      const live = fake.host.ledger(sessionId)!;
+      expect(live.allowsBrowserOpen(ORDER)).toBe(true);
+      // The agent's lines of a `use_tool` read whose input carries a long property the tool ignores.
+      const line = (n: number, update: Json): string =>
+        JSON.stringify({ timestamp: 1_700_000_000 + n, method: 'session/update', params: { sessionId, update } });
+      const updates = [
+        line(0, {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'c1',
+          title: 'use_tool',
+          status: 'pending',
+          rawInput: { tool_name: 'mlx_browser__browser_read', tool_input: { offset: 0, note: 'x'.repeat(20_000) } },
+          _meta: { 'x.ai/tool': { name: 'use_tool' } },
+        }),
+        line(1, {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'c1',
+          status: 'completed',
+          rawOutput: {
+            type: 'MCP',
+            tool_name: 'browser_read',
+            server_name: 'mlx_browser',
+            output: { OkayOutput: read.text },
+          },
+        }),
+      ];
+      const entries = parseUpdates(`${updates.join('\n')}\n`).transcript;
+      expect(entries).toMatchObject([{ kind: 'tool', name: 'use_tool', output: read.text, truncated: true }]);
+      const reloaded = 'reloaded-cut-input';
+      await fake.host.startTurn(reloaded, 'go on', { modelId: MODEL, entries }).done;
+      expect(fake.host.ledger(reloaded)!.members().sort()).toEqual(live.members().sort());
+      fake.host.rebuildLedger(reloaded, entries);
+      expect(fake.host.ledger(reloaded)!.allowsBrowserOpen(ORDER)).toBe(true);
     } finally {
       await service.close();
       await fake.close();

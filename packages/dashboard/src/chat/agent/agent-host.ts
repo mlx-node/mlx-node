@@ -21,6 +21,7 @@ import {
   parseUpdates,
   promptModels,
   runsNamed,
+  toolOutputCut,
   truncateField,
   WAKE_PROMPT_ID,
   workflowCommand,
@@ -3502,7 +3503,8 @@ export class AgentHost {
 
   /**
    * The ledger entries of kept `mlx_web` and `mlx_browser` results. A browser result goes through the same reader as
-   * the live call ({@link ledgerAdds}); a cut one is skipped, as a cut address would be one the live call never added.
+   * the live call ({@link ledgerAdds}); one whose output was cut is skipped, as a cut address would be one the live call
+   * never added. A cut input alone does not skip it.
    */
   private seedResults(session: HostSession, entries: readonly TranscriptEntry[]): void {
     for (const entry of entries) {
@@ -3511,7 +3513,7 @@ export class AgentHost {
         const result = parseWebResultText(entry.output);
         if (result !== null) applyWebResult(result, { ledger: session.ledger });
       }
-      if (isBrowserToolName(entry.name) && entry.truncated !== true) {
+      if (isBrowserToolName(entry.name) && !toolOutputCut(entry)) {
         for (const add of ledgerAdds(entry.output)) learnBrowser(session.ledger, add);
       }
     }

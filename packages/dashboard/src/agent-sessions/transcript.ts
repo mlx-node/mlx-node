@@ -461,6 +461,14 @@ export function describeBinary(text: string): string {
   return `[${format} · ${sizeLabel(text.length)}]`;
 }
 
+/**
+ * A tool entry's `output` may be cut at {@link MAX_FIELD_CHARS}. Its `truncated` flag covers the input too, and a cut
+ * leaves the field at the cap or one below it, so a shorter output is whole.
+ */
+export function toolOutputCut(entry: { output?: string; truncated?: boolean }): boolean {
+  return entry.truncated === true && (entry.output?.length ?? 0) >= MAX_FIELD_CHARS - 1;
+}
+
 /** Cap a field at {@link MAX_FIELD_CHARS} without splitting a surrogate pair. */
 export function truncateField(text: string, max = MAX_FIELD_CHARS): { text: string; truncated: boolean } {
   if (text.length <= max) return { text, truncated: false };

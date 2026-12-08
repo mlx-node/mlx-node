@@ -12,8 +12,10 @@ import { describe, expect, it } from 'vite-plus/test';
 import { mcpOutputText } from '../src/agent-sessions/mcp-output.js';
 import {
   filterRewindLines,
+  MAX_FIELD_CHARS,
   parseUpdates,
   splitCompleteLines,
+  toolOutputCut,
   TranscriptReducer,
   WAKE_PROMPT_ID,
   wakeCause,
@@ -185,6 +187,38 @@ describe('TranscriptReducer, MCP output rule', () => {
     expect(tool.output?.startsWith('WEB_PAGE provider=exa url=https://a.com\ntitle: t\n\n"x"x')).toBe(true);
     expect(tool.output).toBe(long.slice(0, 16 * 1024));
     expect(tool.truncated).toBe(true);
+  });
+
+  it('R7 H-3: a cut input alone leaves the output whole; an output cut at the cap, or one below it at a pair, reads cut', () => {
+    const stored = (input: unknown, text: string): Extract<TranscriptEntry, { kind: 'tool' }> => {
+      const r = new TranscriptReducer({ now: () => 5 });
+      r.apply({
+        xai: false,
+        update: { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'use_tool', rawInput: input },
+        meta: undefined,
+      });
+      r.apply(
+        update({
+          status: 'completed',
+          rawOutput: {
+            type: 'MCP',
+            tool_name: 'browser_read',
+            server_name: 'mlx_browser',
+            output: { OkayOutput: text },
+          },
+        }),
+      );
+      return r.snapshot().entries[0] as Extract<TranscriptEntry, { kind: 'tool' }>;
+    };
+    const big = { tool_input: { note: 'x'.repeat(MAX_FIELD_CHARS) } };
+    const wholeOut = stored(big, 'BROWSER_READ ok');
+    expect(wholeOut).toMatchObject({ output: 'BROWSER_READ ok', truncated: true });
+    expect(toolOutputCut(wholeOut)).toBe(false);
+    expect(toolOutputCut(stored({}, 'y'.repeat(MAX_FIELD_CHARS)))).toBe(false);
+    expect(toolOutputCut(stored({}, 'y'.repeat(MAX_FIELD_CHARS + 1)))).toBe(true);
+    const pair = stored({}, `${'y'.repeat(MAX_FIELD_CHARS - 1)}\u{1F600}`);
+    expect(pair.output).toHaveLength(MAX_FIELD_CHARS - 1);
+    expect(toolOutputCut(pair)).toBe(true);
   });
 
   it('content text wins over rawOutput; a non-Okay rawOutput stays JSON text', () => {
