@@ -75,6 +75,11 @@ function isRef(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= REF_MAX;
 }
 
+/** A stop generation: 0 before any Stop or close. */
+function isGen(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
 function isKey(value: unknown): boolean {
   return (BROWSER_KEYS as readonly unknown[]).includes(value);
 }
@@ -123,11 +128,11 @@ function readOp(value: unknown): AgentTabOp | null {
 
 /** One op request, every field checked; null for any other shape. */
 export function readAgentTabRequest(value: unknown): AgentTabRequest | null {
-  const r = exact(value, ['conv', 'mode', 'owner', 'op']);
+  const r = exact(value, ['conv', 'mode', 'owner', 'gen', 'op']);
   if (r === null || !isText(r.conv, 1, NAME_MAX_CHARS) || !isText(r.owner, 1, NAME_MAX_CHARS)) return null;
-  if (r.mode !== 'chat' && r.mode !== 'work') return null;
+  if ((r.mode !== 'chat' && r.mode !== 'work') || !isGen(r.gen)) return null;
   const op = readOp(r.op);
-  return op === null ? null : { conv: r.conv, mode: r.mode, owner: r.owner, op };
+  return op === null ? null : { conv: r.conv, mode: r.mode, owner: r.owner, gen: r.gen, op };
 }
 
 /** `{type: 'mlx-browser-call', id, request}`; `invalid` for another shape of that type; null for another type. */
@@ -159,15 +164,15 @@ export function readBrowserReplyMessage(value: unknown): { id: string; reply: un
 function readEvent(value: unknown): AgentTabEvent | null {
   const kind = fieldOf(value, 'kind');
   if (kind === 'closed' || kind === 'stop') {
-    const e = exact(value, ['conv', 'kind']);
-    return e !== null && isText(e.conv, 1, NAME_MAX_CHARS) ? { conv: e.conv, kind } : null;
+    const e = exact(value, ['conv', 'kind', 'gen']);
+    return e !== null && isText(e.conv, 1, NAME_MAX_CHARS) && isGen(e.gen) ? { conv: e.conv, kind, gen: e.gen } : null;
   }
   if (kind !== 'state') return null;
-  const e = exact(value, ['conv', 'kind', 'state']);
-  if (e === null || !isText(e.conv, 1, NAME_MAX_CHARS)) return null;
+  const e = exact(value, ['conv', 'kind', 'state', 'gen']);
+  if (e === null || !isText(e.conv, 1, NAME_MAX_CHARS) || !isGen(e.gen)) return null;
   const state = e.state;
   if (state !== 'driving' && state !== 'user' && state !== 'stopped' && state !== 'idle') return null;
-  return { conv: e.conv, kind, state };
+  return { conv: e.conv, kind, state, gen: e.gen };
 }
 
 /** `{type: 'mlx-browser-event', event}`; `invalid` for another shape of that type; null for another type. */

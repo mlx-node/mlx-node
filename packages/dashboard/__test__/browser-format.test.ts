@@ -507,7 +507,7 @@ class FakeControl implements BrowserControl {
 }
 
 function job(call: BrowserCall, origin: string | null = 'https://example.com'): BrowserJob {
-  return { key: 'k'.repeat(64), mode: 'chat', conv: 'c1', owner: 't1', origin, call };
+  return { key: 'k'.repeat(64), mode: 'chat', conv: 'c1', owner: 't1', origin, gen: 0, call };
 }
 
 describe('browser service: one result', () => {
@@ -653,10 +653,17 @@ describe('browser service: one result', () => {
         conv: 'c1',
         mode: 'chat',
         owner: 't1',
+        gen: 0,
         op: { kind: 'type', ref: 7, text: 'hi', press: 'Tab', origin: 'https://a.example' },
       },
-      { conv: 'c1', mode: 'chat', owner: 't1', op: { kind: 'press', key: 'Shift+Tab', origin: 'https://a.example' } },
-      { conv: 'c1', mode: 'chat', owner: 't1', op: { kind: 'scroll', direction: 'up' } },
+      {
+        conv: 'c1',
+        mode: 'chat',
+        owner: 't1',
+        gen: 0,
+        op: { kind: 'press', key: 'Shift+Tab', origin: 'https://a.example' },
+      },
+      { conv: 'c1', mode: 'chat', owner: 't1', gen: 0, op: { kind: 'scroll', direction: 'up' } },
     ]);
     await service.close();
   });

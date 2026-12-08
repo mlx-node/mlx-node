@@ -30,7 +30,7 @@ import {
   type PanelBrowser,
 } from '../src/control-panel/browser-messages.js';
 import type { Driver, OpControl } from '../src/main/agent-tabs/driver.js';
-import { type AgentTabMessage, createAgentTabs } from '../src/main/agent-tabs/tabs.js';
+import { type AgentTabMessage, type BoundTab, createAgentTabs } from '../src/main/agent-tabs/tabs.js';
 import {
   createControlPanelBroker,
   type BrokerAgentTabs,
@@ -122,6 +122,7 @@ function fakeTabs() {
     childGone: () => {
       gone += 1;
     },
+    snapshot: () => [],
   };
   return { tabs, calls, aborts, gone: () => gone };
 }
@@ -132,6 +133,7 @@ const snapshot = (owner = 't-1', conv = 'c1'): AgentTabRequest => ({
   conv,
   mode: 'chat',
   owner,
+  gen: 0,
   op: { kind: 'snapshot' },
 });
 const callOf = (id: string, request: unknown): unknown => ({ type: BROWSER_CALL_MESSAGE, id, request });
@@ -167,6 +169,7 @@ describe('agent tab calls through the broker', () => {
       call: () => Promise.reject(new Error('boom')),
       abort: () => undefined,
       childGone: () => undefined,
+      snapshot: () => [],
     });
     createControlPanelBroker(throwing.deps).attach('win');
     throwing.spawns[0]!.say(callOf('b-2', snapshot()));
@@ -223,11 +226,14 @@ describe('agent tab calls through the broker', () => {
     expect(t.calls).toHaveLength(2);
   });
 
-  it('restarts the child even when the tabs fail to wind down', () => {
+  it('restarts the child even when the tabs fail to wind down or to give their generations', () => {
     const h = harness({
       call: () => Promise.resolve(fail('failed')),
       abort: () => undefined,
       childGone: () => {
+        throw new Error('boom');
+      },
+      snapshot: () => {
         throw new Error('boom');
       },
     });
@@ -237,14 +243,31 @@ describe('agent tab calls through the broker', () => {
     expect(h.spawns).toHaveLength(2);
   });
 
+  it("stop generation: tells each new child every conversation's generation before anything else", () => {
+    const t = fakeTabs();
+    let gens: AgentTabEvent[] = [{ conv: 'c1', kind: 'state', state: 'stopped', gen: 1 }];
+    t.tabs.snapshot = () => gens;
+    const h = harness(t.tabs);
+    const broker = createControlPanelBroker(h.deps, { restart: { backoffBaseMs: 10 } });
+    broker.attach('win');
+    expect(h.spawns[0]!.events).toEqual(gens);
+    gens = [
+      { conv: 'c1', kind: 'state', state: 'idle', gen: 1 },
+      { conv: 'c2', kind: 'state', state: 'user', gen: 4 },
+    ];
+    h.spawns[0]!.exit(1);
+    h.restart();
+    expect(h.spawns[1]!.events).toEqual(gens);
+  });
+
   it('sends tab events to the live child only, and never throws', () => {
     const h = harness(fakeTabs().tabs);
     const broker = createControlPanelBroker(h.deps, { restart: { backoffBaseMs: 10 } });
-    const idle: AgentTabEvent = { conv: 'c1', kind: 'state', state: 'idle' };
+    const idle: AgentTabEvent = { conv: 'c1', kind: 'state', state: 'idle', gen: 0 };
     broker.sendBrowserEvent(idle);
     broker.attach('win');
-    broker.sendBrowserEvent({ conv: 'c1', kind: 'closed' });
-    expect(h.spawns[0]!.events).toEqual([{ conv: 'c1', kind: 'closed' }]);
+    broker.sendBrowserEvent({ conv: 'c1', kind: 'closed', gen: 1 });
+    expect(h.spawns[0]!.events).toEqual([{ conv: 'c1', kind: 'closed', gen: 1 }]);
     h.spawns[0]!.refuseEvents = true;
     expect(() => broker.sendBrowserEvent(idle)).not.toThrow();
     h.spawns[0]!.exit(1);
@@ -292,6 +315,8 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
   /** MAIN's tab manager with a window that plays the SPA, a broker over it, and a Control Panel per child. */
   function world(run: (op: AgentTabOp, control: OpControl) => Promise<AgentTabReply>) {
     const sent: AgentTabMessage[] = [];
+    /** The guests the window bound, newest last. */
+    const bound: BoundTab[] = [];
     let broker: ControlPanelBroker<string> | null = null;
     let tickets = 0;
     const tabs = createAgentTabs({
@@ -301,11 +326,12 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
         if (message.type !== 'open') return;
         queueMicrotask(() => {
           const partition = tabs.takeTicket(message.ticket);
-          if (partition !== null)
-            tabs.attach(
-              (p) => p === partition,
-              () => driver(run),
-            );
+          if (partition === null) return;
+          const tab = tabs.attach(
+            (p) => p === partition,
+            () => driver(run),
+          );
+          if (tab !== null) bound.push(tab);
         });
       },
       emit: (event) => broker?.sendBrowserEvent(event),
@@ -321,6 +347,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       },
       abort: (id) => tabs.abort(id),
       childGone: () => tabs.childGone(),
+      snapshot: () => tabs.snapshot(),
     });
     broker = createControlPanelBroker(h.deps, { restart: { backoffBaseMs: 10 } });
     broker.attach('win');
@@ -358,7 +385,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       };
       return { browser, heard, transit, hold, deliver, stop: () => clearInterval(pump) };
     };
-    return { h, sent, panel, tabs, reached };
+    return { h, sent, bound, panel, tabs, reached };
   }
 
   /** The host's service over a Control Panel `control`, with one Chat key of conversation c1; `ask` grants, then calls. */
@@ -372,12 +399,15 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
     });
     await service.fresh();
     const key = service.issueKey('chat')!;
-    const ask = async (owner: string, call: BrowserCall): Promise<string | null> => {
+    const answer = async (owner: string, call: BrowserCall) => {
       service.grant(key, { tool: call.tool, sig: callSignature(call), origin: 'https://example.com', owner });
-      const parsed = parseBrowserResultText((await askBroker({ endpoint: service.endpoint, key }, call)).text);
+      return parseBrowserResultText((await askBroker({ endpoint: service.endpoint, key }, call)).text);
+    };
+    const ask = async (owner: string, call: BrowserCall): Promise<string | null> => {
+      const parsed = await answer(owner, call);
       return parsed === null ? null : parsed.kind === 'error' ? parsed.code : parsed.kind;
     };
-    return { service, key, ask };
+    return { service, key, ask, answer };
   }
 
   it('opens a tab and reads it, with state events back at the Control Panel', async () => {
@@ -387,11 +417,12 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       conv: 'c1',
       mode: 'chat',
       owner: 't-1',
+      gen: 0,
       op: { kind: 'open', url: 'https://example.com/' },
     };
     expect(await p.browser.control.call('b-1', open)).toEqual(ok());
     expect(await p.browser.control.call('b-2', snapshot())).toEqual(ok());
-    await vi.waitFor(() => expect(p.heard).toEqual([{ conv: 'c1', kind: 'state', state: 'driving' }]));
+    await vi.waitFor(() => expect(p.heard).toEqual([{ conv: 'c1', kind: 'state', state: 'driving', gen: 0 }]));
     expect(w.sent.filter((m) => m.type === 'open')).toHaveLength(1);
     p.stop();
   });
@@ -412,6 +443,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       conv: 'c1',
       mode: 'chat',
       owner: 't-1',
+      gen: 0,
       op: { kind: 'open', url: 'https://example.com/' },
     };
     expect(await first.browser.control.call('b-1', open)).toEqual(ok());
@@ -458,7 +490,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       const ticket = w.sent.find((m) => m.type === 'open')!.ticket;
       w.tabs.userAction(ticket, 'stop');
       expect(await first).toBe('stopped');
-      await vi.waitFor(() => expect(p.heard).toContainEqual({ conv: 'c1', kind: 'stop' }));
+      await vi.waitFor(() => expect(p.heard).toContainEqual({ conv: 'c1', kind: 'stop', gen: 1 }));
       hold!();
 
       // The host answers t2 itself from now on: its calls no longer reach MAIN.
@@ -495,16 +527,123 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       await vi.waitFor(() => expect(p.transit).toHaveLength(1));
       const ticket = w.sent.find((m) => m.type === 'open')!.ticket;
       w.tabs.userAction(ticket, 'stop');
-      await vi.waitFor(() => expect(p.heard).toContainEqual({ conv: 'c1', kind: 'stop' }));
-      // MAIN gets t2's call after its Stop, so it takes t2 for a new owner and starts the op.
+      await vi.waitFor(() => expect(p.heard).toContainEqual({ conv: 'c1', kind: 'stop', gen: 1 }));
+      // MAIN gets t2's call after its Stop; the call carries the generation from before, so its op never starts.
       await p.deliver();
-      await vi.waitFor(() => expect(release).not.toBeNull());
-      release!();
       expect(await first).toBe('stopped');
+      expect(release).toBeNull();
       expect(acted).toEqual(['open']);
     } finally {
       p.stop();
       await service.close();
+    }
+  });
+
+  /** A tab whose open loads its address right after the gate, with no await between, as the real driver does. */
+  function loadingWorld() {
+    const loads: string[] = [];
+    const w = world(async (op, control) => {
+      if (control.gate() !== null) return fail('stopped');
+      if (op.kind === 'open') loads.push(op.url);
+      return ok();
+    });
+    const lastState = (ticket: string) => w.sent.filter((m) => m.type === 'state' && m.ticket === ticket).at(-1);
+    return { w, loads, lastState };
+  }
+
+  const FIRST: BrowserCall = { tool: 'browser_open', url: 'https://example.com/' };
+  const NEXT: BrowserCall = { tool: 'browser_open', url: 'https://example.com/next' };
+
+  it('stop generation: an open the host took before Stop loads nothing once it reaches MAIN, and the tab stays stopped', async () => {
+    const { w, loads, lastState } = loadingWorld();
+    const p = w.panel();
+    const { service, ask } = await hostOver(p.browser.control);
+    try {
+      expect(await ask('t1', FIRST)).toBe('page');
+      p.hold();
+      const late = ask('t2', NEXT);
+      await vi.waitFor(() => expect(p.transit).toHaveLength(1));
+      const ticket = w.sent.find((m) => m.type === 'open')!.ticket;
+      w.tabs.userAction(ticket, 'stop');
+      await vi.waitFor(() => expect(p.heard.some((e) => e.kind === 'stop')).toBe(true));
+      await p.deliver();
+      expect(await late).toBe('stopped');
+      expect(loads).toEqual([FIRST.url]);
+      expect(lastState(ticket)).toMatchObject({ state: 'stopped' });
+    } finally {
+      p.stop();
+      await service.close();
+    }
+  });
+
+  it('stop generation: a new owner whose call the host took after it heard Stop browses', async () => {
+    const { w, loads, lastState } = loadingWorld();
+    const p = w.panel();
+    const { service, ask } = await hostOver(p.browser.control);
+    try {
+      expect(await ask('t1', FIRST)).toBe('page');
+      const ticket = w.sent.find((m) => m.type === 'open')!.ticket;
+      w.tabs.userAction(ticket, 'stop');
+      await vi.waitFor(() => expect(p.heard.some((e) => e.kind === 'stop')).toBe(true));
+      expect(await ask('t2', NEXT)).toBe('page');
+      expect(loads).toEqual([FIRST.url, NEXT.url]);
+      expect(w.reached.filter((r) => r.owner === 't2').map((r) => r.gen)).toEqual([1]);
+      expect(lastState(ticket)).toMatchObject({ state: 'driving' });
+    } finally {
+      p.stop();
+      await service.close();
+    }
+  });
+
+  it("stop generation: an open the host took before the tab's close opens no new tab and says the tab was closed", async () => {
+    const { w, loads } = loadingWorld();
+    const p = w.panel();
+    const { service, ask, answer } = await hostOver(p.browser.control);
+    try {
+      expect(await ask('t1', FIRST)).toBe('page');
+      p.hold();
+      const late = answer('t2', NEXT);
+      await vi.waitFor(() => expect(p.transit).toHaveLength(1));
+      // The user closes the tab in the strip: the SPA drops the webview, so its guest goes and its data clears.
+      w.tabs.userAction(w.sent.find((m) => m.type === 'open')!.ticket, 'close');
+      w.bound.at(-1)!.gone();
+      await vi.waitFor(() => expect(p.heard.some((e) => e.kind === 'closed')).toBe(true));
+      await p.deliver();
+      const parsed = await late;
+      expect(parsed?.kind === 'error' ? [parsed.code, parsed.reason] : parsed).toEqual([
+        'stopped',
+        'the tab was closed',
+      ]);
+      expect(w.sent.filter((m) => m.type === 'open')).toHaveLength(1);
+      expect(loads).toEqual([FIRST.url]);
+    } finally {
+      p.stop();
+      await service.close();
+    }
+  });
+
+  it("stop generation: a new Control Panel learns each tab's generation, so it browses after a restart", async () => {
+    const { w, loads } = loadingWorld();
+    const first = w.panel();
+    const one = await hostOver(first.browser.control);
+    expect(await one.ask('t1', FIRST)).toBe('page');
+    w.tabs.userAction(w.sent.find((m) => m.type === 'open')!.ticket, 'stop');
+    w.h.spawns[0]!.exit(1);
+    first.browser.close();
+    first.stop();
+    await one.service.close();
+
+    w.h.restart();
+    const second = w.panel();
+    const two = await hostOver(second.browser.control);
+    try {
+      // MAIN posts it at the fork, so the child hears it before a session can start.
+      await vi.waitFor(() => expect(second.heard).toEqual([{ conv: 'c1', kind: 'state', state: 'idle', gen: 1 }]));
+      expect(await two.ask('t2', NEXT)).toBe('page');
+      expect(loads).toEqual([FIRST.url, NEXT.url]);
+    } finally {
+      second.stop();
+      await two.service.close();
     }
   });
 });

@@ -174,8 +174,8 @@ export class BrowserService implements BrowserSource {
   private readonly holds = new Set<Hold>();
   /** By key, then owner: the conversation (and mode) an owner sent ops for, until it ends. */
   private readonly used = new Map<string, Map<string, { conv: string; mode: ChatMode }>>();
-  /** By op id: the key and owner of each call MAIN has not answered yet. */
-  private readonly inFlight = new Map<string, { key: string; owner: string }>();
+  /** By conversation: the stop generation MAIN's events told last. */
+  private readonly gens = new Map<string, number>();
   private readonly unsubscribe: () => void;
   private seq = 0;
   private closed = false;
@@ -187,6 +187,7 @@ export class BrowserService implements BrowserSource {
       platform: options.platform,
       session: (key) => this.hooks.session(key),
       allowsOpen: (key, url) => this.hooks.allowsOpen(key, url),
+      gen: (conv) => this.genOf(conv),
       run: (job, signal) => this.run(job, signal),
     });
     this.unsubscribe = options.control.onEvent((event) => this.onEvent(event));
@@ -237,7 +238,7 @@ export class BrowserService implements BrowserSource {
     this.stopOwnersOf(conv, TAB_CLOSED_REASON);
     const mode = this.tabs.get(conv)?.mode ?? 'chat';
     this.tabs.delete(conv);
-    this.fireAndForget({ conv, mode, owner: 'none', op: { kind: 'close' } });
+    this.fireAndForget({ conv, mode, owner: 'none', gen: this.genOf(conv), op: { kind: 'close' } });
   }
 
   pageOrigin(conv: string): string | null {
@@ -277,10 +278,10 @@ export class BrowserService implements BrowserSource {
       if (signal.aborted) return endedReply(signal.reason);
       this.noteOwner(job);
       const sentAt = tab.stateSeq;
-      const sent = await this.send({ conv: job.conv, mode: job.mode, owner: job.owner, op }, signal, job.key);
+      const sent = await this.send({ conv: job.conv, mode: job.mode, owner: job.owner, gen: job.gen, op }, signal);
       if (sent.kind === 'aborted') return endedReply(signal.reason);
       if (sent.kind === 'lost') return lost();
-      const reply = this.withStopReason(job, sent.reply);
+      const reply = sent.reply;
       if (!reply.ok && reply.code === 'user-control') {
         const end = await this.hold(job, tab, sentAt, signal);
         if (end === 'resend') continue;
@@ -316,15 +317,12 @@ export class BrowserService implements BrowserSource {
     return `b-${this.seq}`;
   }
 
-  /** A call MAIN ended `stopped` with no reason, of an owner the tab's close stopped here: the tab was closed. */
-  private withStopReason(job: BrowserJob, reply: AgentTabReply): AgentTabReply {
-    if (reply.ok || reply.code !== 'stopped' || reply.reason !== null) return reply;
-    const reason = this.broker.stopReason(job.key, job.owner) ?? null;
-    return reason === null ? reply : { ...reply, reason };
+  private genOf(conv: string): number {
+    return this.gens.get(conv) ?? 0;
   }
 
-  /** One op to MAIN (a call of `key`'s, or null), with the broker's timer (budget + 10 s) and the job's abort. */
-  private send(request: AgentTabRequest, signal: AbortSignal, key: string | null): Promise<Sent> {
+  /** One op to MAIN, with the broker's timer (budget + 10 s) and the job's abort. */
+  private send(request: AgentTabRequest, signal: AbortSignal): Promise<Sent> {
     const id = this.nextId();
     return new Promise((resolve) => {
       let done = false;
@@ -333,14 +331,12 @@ export class BrowserService implements BrowserSource {
         done = true;
         clearTimeout(timer);
         signal.removeEventListener('abort', onAbort);
-        this.inFlight.delete(id);
         if (abortMain) this.control.abort(id);
         resolve(sent);
       };
       const onAbort = (): void => finish({ kind: 'aborted' }, true);
       const timer = setTimeout(() => finish({ kind: 'lost' }, true), opBudget(request.op) + BROKER_WAIT_EXTRA_MS);
       signal.addEventListener('abort', onAbort, { once: true });
-      if (key !== null) this.inFlight.set(id, { key, owner: request.owner });
       let pending: Promise<unknown>;
       try {
         pending = this.control.call(id, request);
@@ -361,11 +357,11 @@ export class BrowserService implements BrowserSource {
   /** An op with no caller waiting for it (release, close). */
   private fireAndForget(request: AgentTabRequest): void {
     if (this.closed) return;
-    void this.send(request, new AbortController().signal, null);
+    void this.send(request, new AbortController().signal);
   }
 
   private release(conv: string, mode: ChatMode, owner: string): void {
-    this.fireAndForget({ conv, mode, owner, op: { kind: 'release' } });
+    this.fireAndForget({ conv, mode, owner, gen: this.genOf(conv), op: { kind: 'release' } });
   }
 
   /** A host hook that throws changes nothing here: a ledger entry it failed to add only blocks more. */
@@ -407,21 +403,18 @@ export class BrowserService implements BrowserSource {
 
   /**
    * MAIN stopped the conversation's owners: those that sent it ops and those whose calls wait here answer `stopped`
-   * from now on, whatever grant they hold, until they end. Their calls MAIN has not answered are aborted there: a first
-   * call that was still on its way when MAIN stopped the tab would run as a new owner's.
+   * from now on, whatever grant they hold, until they end. A call already on its way to MAIN carries the generation
+   * from before, so MAIN refuses it.
    */
   private stopOwnersOf(conv: string, reason: string | null): void {
     for (const [key, byOwner] of this.used) {
-      for (const [owner, use] of byOwner) {
-        if (use.conv !== conv) continue;
-        this.broker.stopOwner(key, owner, reason);
-        for (const [id, call] of this.inFlight) if (call.key === key && call.owner === owner) this.control.abort(id);
-      }
+      for (const [owner, use] of byOwner) if (use.conv === conv) this.broker.stopOwner(key, owner, reason);
     }
     this.broker.stopWaiting(conv, reason);
   }
 
   private onEvent(event: AgentTabEvent): void {
+    this.gens.set(event.conv, event.gen);
     const tab = this.tabs.get(event.conv);
     if (event.kind === 'closed') {
       this.endHolds(event.conv, 'closed');

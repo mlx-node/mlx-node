@@ -219,6 +219,8 @@ export interface AgentTabs {
   modeOf(partition: string): 'chat' | 'work' | null;
   userAction(ticket: string, action: UserAction): void;
   focusAnswer(ticket: string, id: string, ok: boolean): void;
+  /** For a new Control Panel: a `state` event for each conversation whose stop generation is past 0. */
+  snapshot(): AgentTabEvent[];
 }
 
 interface Turn {
@@ -303,6 +305,15 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
   /** One real key at a time in the window: the SPA has one key guard, and a key goes to whatever has focus. */
   let keysFree: Promise<void> = Promise.resolve();
   const keyHolds = new Map<string, () => void>();
+  /**
+   * By conversation, for the app's life (a closed tab's record goes, this stays): the stop generation, raised by each
+   * Stop and close, and the reason of the last raise.
+   */
+  const gens = new Map<string, { gen: number; reason: string | null }>();
+
+  function genOf(conv: string): number {
+    return gens.get(conv)?.gen ?? 0;
+  }
 
   function keyTurn(): Promise<() => void> {
     let free!: () => void;
@@ -360,7 +371,9 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
   function setState(tab: Tab, change: (s: OwnerState) => void): void {
     const before = tab.owners.state;
     change(tab.owners);
-    if (tab.owners.state !== before) host.emit({ conv: tab.conv, kind: 'state', state: tab.owners.state });
+    if (tab.owners.state !== before) {
+      host.emit({ conv: tab.conv, kind: 'state', state: tab.owners.state, gen: genOf(tab.conv) });
+    }
     if (tab.owners.state === 'idle' || tab.owners.state === 'stopped') tab.bound?.driver.hideHighlight();
     sendState(tab);
   }
@@ -390,8 +403,12 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     });
   }
 
-  /** Stop or close: the owners of the calls waiting for the tab are stopped too, and those calls answer now. */
+  /**
+   * Stop or close: the generation goes up, so a call the Control Panel took before is refused when it arrives; the
+   * owners of the calls waiting for the tab are stopped too, and those calls answer now.
+   */
   function stopTab(tab: Tab, reason: string | null): void {
+    gens.set(tab.conv, { gen: genOf(tab.conv) + 1, reason });
     const queued = tab.waiting.splice(0);
     const owners = queued.map((waiting) => waiting.owner);
     setState(tab, (s) => stopAll(s, reason, owners));
@@ -414,7 +431,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     tab.guestGone = null;
     if (ticket !== null) {
       if (tellSpa) host.send({ type: 'close', ticket });
-      host.emit({ conv: tab.conv, kind: 'closed' });
+      host.emit({ conv: tab.conv, kind: 'closed', gen: genOf(tab.conv) });
     }
     if (forget) {
       setState(tab, (s) => {
@@ -654,6 +671,8 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       if (existing !== undefined) closeTab(existing, true, true);
       return { ok: true, page: blankFacts('about:blank'), walk: null, read: null, image: null };
     }
+    const raised = gens.get(conv);
+    if (raised !== undefined && request.gen < raised.gen) return fail('stopped', raised.reason);
     const where = host.window();
     if (where === 'none') return fail('no-window');
     if (where === 'external') return fail('no-window', 'the window shows another computer');
@@ -821,7 +840,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       switch (action) {
         case 'stop':
           stopTab(tab, null);
-          host.emit({ conv: tab.conv, kind: 'stop' });
+          host.emit({ conv: tab.conv, kind: 'stop', gen: genOf(tab.conv) });
           return;
         case 'take-over':
           tab.takeOvers += 1;
@@ -838,6 +857,14 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     focusAnswer(ticket, id, ok) {
       const tab = byTicket(ticket);
       tab?.focusWaits.get(id)?.(ok);
+    },
+    snapshot() {
+      return [...gens].map(([conv, { gen }]): AgentTabEvent => ({
+        conv,
+        kind: 'state',
+        state: tabs.get(conv)?.owners.state ?? 'idle',
+        gen,
+      }));
     },
   };
 }

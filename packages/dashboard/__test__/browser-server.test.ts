@@ -407,7 +407,7 @@ describe('mlx_browser cancellation', () => {
       expect(holds).toEqual([true]);
       child.stdin.write(`${cancel(2)}${cancel(1)}${frame({ jsonrpc: '2.0', id: 9, method: 'ping' })}`);
       await settle(() => holds.length === 2, 1_000);
-      for (const listener of listeners) listener({ conv: 'c1', kind: 'state', state: 'driving' });
+      for (const listener of listeners) listener({ conv: 'c1', kind: 'state', state: 'driving', gen: 0 });
       child.stdin.write(callTool(3, 'browser_snapshot', {}));
       await settle(() => replies().some((r) => r.id === 3), 5_000);
       child.stdin.end();

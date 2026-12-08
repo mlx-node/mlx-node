@@ -71,8 +71,8 @@
  * `{type: 'mlx-browser-abort', id}`. A call is read field by field and run by {@link BrokerDeps.agentTabs}; its reply
  * goes back only to the child that asked, and only while that child is the live one. Ids are kept apart per child, so
  * a new child's `b-1` never meets an old child's op that is still winding down. A child that exits leaves its ops
- * aborted and every agent tab idle, but the tabs stay for the next child. Tab state changes go to the live child with
- * {@link ControlPanelBroker.sendBrowserEvent}.
+ * aborted and every agent tab idle, but the tabs stay for the next child, which is first told each conversation's stop
+ * generation. Tab state changes go to the live child with {@link ControlPanelBroker.sendBrowserEvent}.
  *
  * Electron-free by construction: `MessageChannelMain`, `utilityProcess` and
  * `WebContents` all arrive through {@link BrokerDeps}, so every rule below is
@@ -243,6 +243,8 @@ export interface BrokerAgentTabs {
   abort(id: string): void;
   /** The Control Panel exited: its ops end and every tab goes idle. */
   childGone(): void;
+  /** The events a new child is told first: each conversation's stop generation, which its calls must carry. */
+  snapshot(): AgentTabEvent[];
 }
 
 /**
@@ -400,6 +402,15 @@ export function createControlPanelBroker<Target>(
       target.sendRemoteState?.(lastRemoteState);
     } catch {
       // A channel that is gone means an exit is on its way; the next child gets the state after its fork.
+    }
+  }
+
+  /** Without it a new child stamps its calls 0, and MAIN refuses every call of a conversation that was ever stopped. */
+  function pushBrowserGens(target: ControlPanelChild): void {
+    try {
+      for (const event of deps.agentTabs?.snapshot() ?? []) target.sendBrowserEvent?.(event);
+    } catch {
+      // The tabs' own failure, or a channel that is gone (an exit is on its way); the fork goes on.
     }
   }
 
@@ -781,6 +792,7 @@ export function createControlPanelBroker<Target>(
     armTick(w);
     sendAppUpdate(child);
     pushRemoteState(child);
+    pushBrowserGens(child);
     return child;
   }
 

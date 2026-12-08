@@ -1114,8 +1114,10 @@ function harness(
     },
   });
   let ids = 0;
-  const call = (owner: string, op: AgentTabOp, conv = 'c1'): Promise<AgentTabReply> => {
-    const request: AgentTabRequest = { conv, mode: 'chat', owner, op };
+  /** The generation of the conversation's newest event, as the Control Panel stamps a call it takes now. */
+  const heard = (conv: string): number => events.findLast((event) => event.conv === conv)?.gen ?? 0;
+  const call = (owner: string, op: AgentTabOp, conv = 'c1', gen = heard(conv)): Promise<AgentTabReply> => {
+    const request: AgentTabRequest = { conv, mode: 'chat', owner, gen, op };
     ids += 1;
     return tabs.call(`call-${ids}`, request);
   };
@@ -1169,7 +1171,7 @@ describe('agent tabs', () => {
     expect(await h.call('t1', snapshot)).toMatchObject({ ok: true });
     expect(await h.call('t2', snapshot)).toMatchObject({ ok: true });
     expect(h.sent.filter((m) => m.type === 'front')).toHaveLength(2);
-    expect(h.events).toEqual([{ conv: 'c1', kind: 'state', state: 'driving' }]);
+    expect(h.events).toEqual([{ conv: 'c1', kind: 'state', state: 'driving', gen: 0 }]);
   });
 
   it('gives up on a tab that does not attach in 10 s', async () => {
@@ -1248,7 +1250,7 @@ describe('agent tabs', () => {
     expect(bound.driving()).toBe(true);
     await h.call('C', { kind: 'release' });
     expect(bound.driving()).toBe(false);
-    expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'state', state: 'stopped' });
+    expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'state', state: 'stopped', gen: 1 });
   });
 
   it('tells the Control Panel of a Stop, and of no Stop when the last active owner ends before the stopped ones', async () => {
@@ -1257,13 +1259,54 @@ describe('agent tabs', () => {
     const bound = h.bound.at(-1)!;
     h.tabs.userAction(bound.ticket, 'stop');
     expect(h.events.slice(-2)).toEqual([
-      { conv: 'c1', kind: 'state', state: 'stopped' },
-      { conv: 'c1', kind: 'stop' },
+      { conv: 'c1', kind: 'state', state: 'stopped', gen: 1 },
+      { conv: 'c1', kind: 'stop', gen: 1 },
     ]);
     await h.call('C', snapshot);
     const before = h.events.length;
     await h.call('C', { kind: 'release' });
-    expect(h.events.slice(before)).toEqual([{ conv: 'c1', kind: 'state', state: 'stopped' }]);
+    expect(h.events.slice(before)).toEqual([{ conv: 'c1', kind: 'state', state: 'stopped', gen: 1 }]);
+  });
+
+  it('stop generation: refuses a call from before a Stop at once, without waiting for the tab or taking its owner', async () => {
+    let release: (() => void) | null = null;
+    const h = harness(async (op, control) => {
+      if (op.kind === 'read') await new Promise<void>((resolve) => (release = resolve));
+      const gate = control.gate();
+      return gate === null ? okReply() : failed(gate);
+    });
+    await h.call('t1', open);
+    h.tabs.userAction(h.ticketOf()!, 'stop');
+    const reading = h.call('t3', { kind: 'read' });
+    await vi.waitFor(() => expect(release).not.toBeNull());
+    const fronts = h.sent.filter((m) => m.type === 'front').length;
+    expect(await h.call('t2', snapshot, 'c1', 0)).toEqual(failed('stopped'));
+    expect(h.sent.filter((m) => m.type === 'front')).toHaveLength(fronts);
+    release!();
+    expect(await reading).toMatchObject({ ok: true });
+    await h.call('t3', { kind: 'release' });
+    expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'state', state: 'stopped', gen: 1 });
+    // A release runs whatever its generation: its owner ended, so the tab must not stay stopped for it.
+    await h.call('t1', { kind: 'release' }, 'c1', 0);
+    expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'state', state: 'idle', gen: 1 });
+  });
+
+  it("stop generation: outlives the tab's record, so a call from before a close opens nothing and names the close", async () => {
+    const h = harness();
+    await h.call('t1', open);
+    h.tabs.userAction(h.ticketOf()!, 'close');
+    h.bound.at(-1)!.gone();
+    await vi.waitFor(() => expect(h.cleared).toHaveLength(1));
+    await h.call('none', { kind: 'close' });
+    expect(h.tabs.snapshot()).toEqual([{ conv: 'c1', kind: 'state', state: 'idle', gen: 2 }]);
+    const opens = h.sent.filter((m) => m.type === 'open').length;
+    for (const gen of [0, 1]) {
+      expect(await h.call('t2', open, 'c1', gen)).toEqual({ ...failed('stopped'), reason: 'the tab was closed' });
+    }
+    expect(h.sent.filter((m) => m.type === 'open')).toHaveLength(opens);
+    expect(await h.call('t2', open, 'c1', 2)).toMatchObject({ ok: true });
+    expect(await h.call('t3', snapshot, 'c1', 1)).toMatchObject({ code: 'stopped', reason: 'the tab was closed' });
+    expect(h.tabs.snapshot()).toEqual([{ conv: 'c1', kind: 'state', state: 'driving', gen: 2 }]);
   });
 
   it('drops a look that a Take over and Hand back crossed, so the Control Panel sends it again', async () => {
@@ -1361,7 +1404,7 @@ describe('agent tabs', () => {
     h.tabs.userAction(ticket, 'close');
     h.bound.at(-1)!.gone();
     await vi.waitFor(() => expect(h.cleared).toEqual([agentPartition('c1')]));
-    expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'closed' });
+    expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'closed', gen: 1 });
     expect(await h.call('t1', open)).toMatchObject({ ok: false, code: 'stopped' });
     expect(await h.call('t2', snapshot)).toMatchObject({ ok: false, code: 'no-tab' });
     expect(await h.call('t2', open)).toMatchObject({ ok: true });
@@ -1630,7 +1673,7 @@ describe('agent tabs', () => {
     expect(seen).toEqual(['http://10.0.0.1/']);
     expect(h.sent.at(-1)).toEqual({ type: 'notice', ticket: bound.ticket, notice: 'blocked', url: 'http://10.0.0.1/' });
     bound.gone();
-    expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'closed' });
+    expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'closed', gen: 1 });
     await vi.waitFor(() => expect(h.cleared).toEqual([agentPartition('c1')]));
     bound.blocked('http://10.0.0.2/', 'not-https');
     expect(seen).toHaveLength(1);

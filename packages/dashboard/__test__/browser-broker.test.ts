@@ -200,7 +200,7 @@ describe('browser broker: keys and grants', () => {
     expect(s.control.calls).toEqual([]);
     s.allow(SNAP);
     expect(code(await s.ask(SNAP))).toBe('page');
-    expect(s.control.ops()).toEqual([{ conv: 'c1', mode: 'chat', owner: 't1', op: { kind: 'snapshot' } }]);
+    expect(s.control.ops()).toEqual([{ conv: 'c1', mode: 'chat', owner: 't1', gen: 0, op: { kind: 'snapshot' } }]);
     // Single use.
     expect(code(await s.ask(SNAP))).toBe('consent-needed');
     expect(code(await s.ask(SNAP, 'c'.repeat(64)))).toBe('off');
@@ -268,6 +268,7 @@ describe('browser broker: keys and grants', () => {
       conv: 'c1',
       mode: 'work',
       owner: 'run:r1',
+      gen: 0,
       op: { kind: 'click', ref: 5, origin: 'https://a.example' },
     });
     // The oldest matching grant goes first, and it names the owner.
@@ -293,7 +294,13 @@ describe('browser broker: keys and grants', () => {
     s.allow(SNAP);
     s.service.ownerEnded(s.key, 't1');
     await until(() => s.control.calls.some((c) => c.request.op.kind === 'release'));
-    expect(s.control.calls.at(-1)!.request).toEqual({ conv: 'c1', mode: 'chat', owner: 't1', op: { kind: 'release' } });
+    expect(s.control.calls.at(-1)!.request).toEqual({
+      conv: 'c1',
+      mode: 'chat',
+      owner: 't1',
+      gen: 0,
+      op: { kind: 'release' },
+    });
     expect(code(await s.ask(SNAP))).toBe('consent-needed');
     // An owner that never used the tab has nothing to release.
     const before = s.control.calls.length;
@@ -305,8 +312,8 @@ describe('browser broker: keys and grants', () => {
     expect(code(await s.ask(SNAP))).toBe('page');
     s.allow(CLICK, 't2');
     s.allow(SNAP, 't3');
-    s.control.emit({ conv: 'c1', kind: 'state', state: 'stopped' });
-    s.control.emit({ conv: 'c1', kind: 'stop' });
+    s.control.emit({ conv: 'c1', kind: 'state', state: 'stopped', gen: 1 });
+    s.control.emit({ conv: 'c1', kind: 'stop', gen: 1 });
     const ran = s.control.ops().length;
     expect(code(await s.ask(CLICK))).toBe('stopped');
     expect(s.control.ops().length).toBe(ran);
@@ -328,7 +335,7 @@ describe('browser broker: keys and grants', () => {
     s.allow(CLICK, 't3');
     const waiting = s.ask(CLICK);
     await new Promise((resolve) => setTimeout(resolve, 50));
-    s.control.emit({ conv: 'c1', kind: 'stop' });
+    s.control.emit({ conv: 'c1', kind: 'stop', gen: 1 });
     answer(STOPPED);
     s.control.answer = () => PAGE;
     expect(code(await inFlight)).toBe('stopped');
@@ -356,7 +363,7 @@ describe('browser broker: keys and grants', () => {
     const first = s.ask(SNAP);
     await until(() => s.control.ops().length === 1);
     // MAIN: the last active owner ended, only stopped owners are left; t2's call still waits for the tab's turn.
-    s.control.emit({ conv: 'c1', kind: 'state', state: 'stopped' });
+    s.control.emit({ conv: 'c1', kind: 'state', state: 'stopped', gen: 0 });
     answer(PAGE);
     expect(code(await first)).toBe('page');
     s.control.answer = () => PAGE;
@@ -559,10 +566,10 @@ describe('browser broker: queue and take over', () => {
     const asking = s.ask(CLICK);
     await until(() => s.holds.length === 1);
     expect(s.holds).toEqual([{ owner: 't1', on: true }]);
-    s.control.emit({ conv: 'c1', kind: 'state', state: 'user' });
+    s.control.emit({ conv: 'c1', kind: 'state', state: 'user', gen: 0 });
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(s.holds).toHaveLength(1);
-    s.control.emit({ conv: 'c1', kind: 'state', state: 'driving' });
+    s.control.emit({ conv: 'c1', kind: 'state', state: 'driving', gen: 0 });
     expect(code(await asking)).toBe('page');
     expect(s.holds).toEqual([
       { owner: 't1', on: true },
@@ -578,8 +585,8 @@ describe('browser broker: queue and take over', () => {
     s.control.answer = () => USER_CONTROL;
     // A stopped owner stays stopped until it ends, so each end gets an owner of its own.
     const ends: Array<[string, (s: Setup) => void]> = [
-      ['t1', (x) => x.control.emit({ conv: 'c1', kind: 'stop' })],
-      ['t2', (x) => x.control.emit({ conv: 'c1', kind: 'closed' })],
+      ['t1', (x) => x.control.emit({ conv: 'c1', kind: 'stop', gen: 1 })],
+      ['t2', (x) => x.control.emit({ conv: 'c1', kind: 'closed', gen: 2 })],
       ['t3', (x) => x.service.ownerEnded(x.key, 't3')],
       ['t4', (x) => x.service.closeTab('c1')],
     ];
@@ -606,8 +613,8 @@ describe('browser broker: queue and take over', () => {
       return parsed?.kind === 'error' ? [parsed.code, parsed.reason] : [code(reply), null];
     };
     const ends: Array<[string, (x: Setup) => void, string | null]> = [
-      ['t1', (x) => x.control.emit({ conv: 'c1', kind: 'stop' }), null],
-      ['t2', (x) => x.control.emit({ conv: 'c1', kind: 'closed' }), 'the tab was closed'],
+      ['t1', (x) => x.control.emit({ conv: 'c1', kind: 'stop', gen: 1 }), null],
+      ['t2', (x) => x.control.emit({ conv: 'c1', kind: 'closed', gen: 2 }), 'the tab was closed'],
       ['t3', (x) => x.service.closeTab('c1'), 'the tab was closed'],
     ];
     for (const [owner, end, reason] of ends) {
@@ -622,26 +629,29 @@ describe('browser broker: queue and take over', () => {
     }
   });
 
-  it('aborts at MAIN the unanswered calls of the owners a Stop or close stops; one the close ended says so', async () => {
+  it('stop generation: stamps each call with the generation MAIN told last for its conversation', async () => {
     const s = await setup();
-    const STOPPED: AgentTabReply = { ok: false, code: 'stopped', reason: null, page: null, walk: null };
-    const answers: Array<(reply: AgentTabReply) => void> = [];
-    s.control.answer = () => new Promise((resolve) => answers.push(resolve));
-    const ends: Array<[string, AgentTabEvent, string | null]> = [
-      ['t1', { conv: 'c1', kind: 'stop' }, null],
-      ['t2', { conv: 'c1', kind: 'closed' }, 'the tab was closed'],
+    const other = s.issue('chat', 'c2');
+    const sent = (conv: string): number[] =>
+      s.control.calls.filter((c) => c.request.conv === conv).map((c) => c.request.gen);
+    const events: Array<[string, AgentTabEvent]> = [
+      ['t1', { conv: 'c1', kind: 'state', state: 'driving', gen: 0 }],
+      ['t2', { conv: 'c1', kind: 'stop', gen: 1 }],
+      ['t3', { conv: 'c1', kind: 'closed', gen: 2 }],
+      ['t4', { conv: 'c1', kind: 'state', state: 'idle', gen: 5 }],
     ];
-    for (const [owner, event, reason] of ends) {
-      s.allow(SNAP, owner);
-      const asking = s.ask(SNAP);
-      await until(() => s.control.ops().at(-1)?.owner === owner);
+    for (const [owner, event] of events) {
       s.control.emit(event);
-      expect(s.control.aborted.at(-1)).toBe(s.control.calls.at(-1)!.id);
-      // MAIN answers an op it aborted `stopped`, with no reason when the owner was new to it.
-      answers.at(-1)!(STOPPED);
-      const parsed = parseBrowserResultText((await asking).text);
-      expect(parsed?.kind === 'error' ? [parsed.code, parsed.reason] : parsed).toEqual(['stopped', reason]);
+      s.allow(SNAP, owner);
+      expect(code(await s.ask(SNAP))).toBe('page');
     }
+    s.allow(SNAP, 'w1', null, other);
+    expect(code(await s.ask(SNAP, other))).toBe('page');
+    s.service.ownerEnded(s.key, 't4');
+    s.service.closeTab('c1');
+    await until(() => s.control.calls.some((c) => c.request.op.kind === 'close'));
+    expect(sent('c1')).toEqual([0, 1, 2, 5, 5, 5]);
+    expect(sent('c2')).toEqual([0]);
   });
 
   it('ends a held call taken-over after 10 minutes', async () => {

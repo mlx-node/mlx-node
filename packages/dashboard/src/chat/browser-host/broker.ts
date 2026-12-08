@@ -70,6 +70,8 @@ export interface BrowserJob {
   conv: string;
   owner: string;
   origin: string | null;
+  /** The conversation's stop generation when the broker took the call: MAIN refuses the call once it went up. */
+  gen: number;
   call: BrowserCall;
 }
 
@@ -84,6 +86,8 @@ export interface BrowserBrokerOptions {
   session(key: string): { conv: string; images: boolean } | null;
   /** `browser_open` of an address not on this computer: the session's address ledger allows it. */
   allowsOpen(key: string, url: string): boolean;
+  /** The conversation's stop generation as MAIN told it last; 0 before any Stop or close. */
+  gen(conv: string): number;
   /** Runs one job; `signal` aborts with a {@link JobEnd} reason. Never rejects. */
   run(job: BrowserJob, signal: AbortSignal): Promise<BrokerReply>;
 }
@@ -244,11 +248,6 @@ export class BrowserBroker {
     this.keys.get(keyHash(key))?.session.stopped.set(owner, reason);
   }
 
-  /** The reason of `owner`'s Stop or close; undefined while it is not stopped. */
-  stopReason(key: string, owner: string): string | null | undefined {
-    return this.keys.get(keyHash(key))?.session.stopped.get(owner);
-  }
-
   /** Stop or close of `conv`'s tab: the owners of its calls still waiting here are stopped too. */
   stopWaiting(conv: string, reason: string | null): void {
     for (const { session } of this.keys.values()) {
@@ -376,10 +375,23 @@ export class BrowserBroker {
     ) {
       return errorReply('browser-error', 'too many browser calls at once');
     }
-    const job: BrowserJob = { key: ask.key, mode: session.mode, conv: facts.conv, owner, origin: grant.origin, call };
+    const job: BrowserJob = {
+      key: ask.key,
+      mode: session.mode,
+      conv: facts.conv,
+      owner,
+      origin: grant.origin,
+      gen: this.stamp(facts.conv),
+      call,
+    };
     const reply = await this.enqueue(session, job, gone);
     // A key revoked while the call ran (the session ended, quit) gets no page.
     return this.keys.has(keyHash(ask.key)) ? reply : errorReply('off');
+  }
+
+  /** The generation a call of `conv` carries: taken once, when the call is let through. */
+  private stamp(conv: string): number {
+    return this.opts.gen(conv);
   }
 
   private allowsOpen(key: string, url: string): boolean {

@@ -882,6 +882,7 @@ async function bootstrap(): Promise<void> {
           : controlPanel.agentTabs.call(id, request),
       abort: (id) => controlPanel?.agentTabs.abort(id),
       childGone: () => controlPanel?.agentTabs.childGone(),
+      snapshot: () => controlPanel?.agentTabs.snapshot() ?? [],
     },
     record: (row) => ledger.record(row),
   });

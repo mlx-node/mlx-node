@@ -53,6 +53,7 @@ const request = (op: AgentTabOp, extra: Partial<AgentTabRequest> = {}): AgentTab
   conv: '0b7c',
   mode: 'chat',
   owner: 't-9',
+  gen: 0,
   op,
   ...extra,
 });
@@ -160,6 +161,19 @@ describe('the call MAIN reads', () => {
     expect(readAgentTabRequest(request(op, { conv: 'c'.repeat(128), owner: 'o'.repeat(128) }))).not.toBeNull();
   });
 
+  it('stop generation: takes a non-negative safe integer gen and refuses a call without one', () => {
+    for (const op of OPS) {
+      const { gen: _, ...bare } = request(op);
+      expect(readBrowserCallMessage(call(bare)), op.kind).toBe('invalid');
+    }
+    for (const gen of [-1, 1.5, '1', null, Number.MAX_SAFE_INTEGER + 1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(readAgentTabRequest({ ...request({ kind: 'snapshot' }), gen }), String(gen)).toBeNull();
+    }
+    for (const gen of [0, 1, Number.MAX_SAFE_INTEGER]) {
+      expect(readAgentTabRequest(request({ kind: 'snapshot' }, { gen }))?.gen).toBe(gen);
+    }
+  });
+
   it('refuses an op of another shape or out of range', () => {
     const bad: unknown[] = [
       { kind: 'eval', code: '1' },
@@ -245,24 +259,31 @@ describe('the abort, reply and event envelopes', () => {
 
   it('reads a state, stop or closed event with exactly its keys', () => {
     const events: AgentTabEvent[] = [
-      { conv: 'c1', kind: 'state', state: 'driving' },
-      { conv: 'c1', kind: 'state', state: 'user' },
-      { conv: 'c1', kind: 'state', state: 'stopped' },
-      { conv: 'c1', kind: 'state', state: 'idle' },
-      { conv: 'c1', kind: 'stop' },
-      { conv: 'c'.repeat(128), kind: 'closed' },
+      { conv: 'c1', kind: 'state', state: 'driving', gen: 0 },
+      { conv: 'c1', kind: 'state', state: 'user', gen: 3 },
+      { conv: 'c1', kind: 'state', state: 'stopped', gen: 1 },
+      { conv: 'c1', kind: 'state', state: 'idle', gen: Number.MAX_SAFE_INTEGER },
+      { conv: 'c1', kind: 'stop', gen: 1 },
+      { conv: 'c'.repeat(128), kind: 'closed', gen: 2 },
     ];
     for (const event of events) {
       expect(readBrowserEventMessage({ type: BROWSER_EVENT_MESSAGE, event })).toEqual({ event });
     }
     const bad: unknown[] = [
-      { conv: 'c1', kind: 'state', state: 'asking' },
-      { conv: 'c1', kind: 'state' },
-      { conv: 'c1', kind: 'closed', state: 'idle' },
-      { conv: 'c1', kind: 'stop', state: 'stopped' },
-      { conv: '', kind: 'closed' },
-      { conv: 'c'.repeat(129), kind: 'closed' },
-      { conv: 'c1', kind: 'open' },
+      { conv: 'c1', kind: 'state', state: 'asking', gen: 0 },
+      { conv: 'c1', kind: 'state', gen: 0 },
+      { conv: 'c1', kind: 'closed', state: 'idle', gen: 0 },
+      { conv: 'c1', kind: 'stop', state: 'stopped', gen: 0 },
+      { conv: '', kind: 'closed', gen: 0 },
+      { conv: 'c'.repeat(129), kind: 'closed', gen: 0 },
+      { conv: 'c1', kind: 'open', gen: 0 },
+      { conv: 'c1', kind: 'state', state: 'idle' },
+      { conv: 'c1', kind: 'stop' },
+      { conv: 'c1', kind: 'closed' },
+      { conv: 'c1', kind: 'stop', gen: -1 },
+      { conv: 'c1', kind: 'closed', gen: 0.5 },
+      { conv: 'c1', kind: 'state', state: 'idle', gen: '0' },
+      { conv: 'c1', kind: 'state', state: 'idle', gen: Number.MAX_SAFE_INTEGER + 1 },
       null,
     ];
     for (const event of bad) {
@@ -377,9 +398,9 @@ describe("the Control Panel's calls", () => {
       throw new Error('one listener fails');
     });
     const stop = p.browser.control.onEvent((event) => heard.push(event.kind));
-    p.browser.event({ conv: 'c1', kind: 'state', state: 'user' });
+    p.browser.event({ conv: 'c1', kind: 'state', state: 'user', gen: 0 });
     stop();
-    p.browser.event({ conv: 'c1', kind: 'closed' });
+    p.browser.event({ conv: 'c1', kind: 'closed', gen: 1 });
     expect(heard).toEqual(['state']);
   });
 });
