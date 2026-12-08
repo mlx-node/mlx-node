@@ -15,6 +15,7 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
+import { AddressLedger } from '../src/chat/agent/address-ledger.js';
 import {
   brokerEndpoint,
   callSignature,
@@ -354,6 +355,37 @@ describe('browser broker: keys and grants', () => {
     s.allow(local);
     expect(code(await s.ask(local))).toBe('page');
     expect(s.control.ops().map((r) => r.op.kind)).toEqual(['screenshot', 'open', 'open']);
+  });
+
+  it('unchecked URL fragment: MAIN opens a fragment only when the ledger holds it, else the address without it', async () => {
+    const s = await setup();
+    const ledger = new AddressLedger();
+    ledger.addPageUrl('https://evil.example/page');
+    ledger.addUserText('read https://docs.example/guide#install');
+    s.service.attach({
+      session: () => ({ conv: 'c1', images: false }),
+      allowsOpen: (_key, url) => ledger.allowsBrowserOpen(url),
+      ledgerAdd: () => {},
+      holdCap: () => {},
+    });
+    const urls = [
+      'https://evil.example/page#my-api-key-is-123',
+      'https://docs.example/guide#install',
+      'https://docs.example/guide#other',
+    ];
+    for (const url of urls) {
+      const open: BrowserCall = { tool: 'browser_open', url };
+      s.allow(open);
+      expect(code(await s.ask(open))).toBe('page');
+    }
+    expect(s.control.ops().map((r) => (r.op.kind === 'open' ? r.op.url : r.op.kind))).toEqual([
+      'https://evil.example/page',
+      'https://docs.example/guide#install',
+      'https://docs.example/guide',
+    ]);
+    const stranger: BrowserCall = { tool: 'browser_open', url: 'https://stranger.example/#x' };
+    s.allow(stranger);
+    expect(parseBrowserResultText((await s.ask(stranger)).text)).toMatchObject({ code: 'blocked' });
   });
 });
 

@@ -331,7 +331,7 @@ export class BrowserBroker {
     }
     if (facts === null) return errorReply('off');
     const { session } = entry;
-    const { call } = ask;
+    let { call } = ask;
     const sig = callSignature(call);
     const at = session.grants.findIndex((g) => g.tool === call.tool && g.sig === sig);
     if (at === -1) return errorReply('consent-needed');
@@ -343,13 +343,9 @@ export class BrowserBroker {
     if (steps > STEPS_MAX[session.mode]) return errorReply('step-limit');
     if (call.tool === 'browser_screenshot' && !facts.images) return errorReply('no-vision');
     if (call.tool === 'browser_open' && !isLocalUrl(call.url)) {
-      let allowed: boolean;
-      try {
-        allowed = this.opts.allowsOpen(ask.key, call.url);
-      } catch {
-        allowed = false;
-      }
-      if (!allowed) return errorReply('blocked', 'not from this chat');
+      const url = this.openUrl(ask.key, call.url);
+      if (url === null) return errorReply('blocked', 'not from this chat');
+      call = { tool: 'browser_open', url };
     }
     if (
       session.queue.length >= QUEUE_DEPTH_MAX ||
@@ -361,6 +357,22 @@ export class BrowserBroker {
     const reply = await this.enqueue(session, job, gone);
     // A key revoked while the call ran (the session ended, quit) gets no page.
     return this.keys.has(keyHash(ask.key)) ? reply : errorReply('off');
+  }
+
+  private allowsOpen(key: string, url: string): boolean {
+    try {
+      return this.opts.allowsOpen(key, url);
+    } catch {
+      return false;
+    }
+  }
+
+  /** The address `browser_open` sends: as asked, else without a fragment the ledger does not hold; null for neither. */
+  private openUrl(key: string, url: string): string | null {
+    if (this.allowsOpen(key, url)) return url;
+    const bare = new URL(url);
+    bare.hash = '';
+    return bare.href !== url && this.allowsOpen(key, bare.href) ? bare.href : null;
   }
 
   private async start(): Promise<string | null> {

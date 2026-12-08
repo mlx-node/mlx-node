@@ -232,6 +232,23 @@ describe('browser_open and the ledger', () => {
     expect(named.has('https://shop.example/cart?id=1')).toBe(true);
     expect(named.allowsBrowserOpen('https://shop.example/cart?id=1')).toBe(true);
   });
+
+  it('unchecked URL fragment: a fragment opens only when the ledger holds that exact one', () => {
+    const ledger = new AddressLedger();
+    ledger.addPageUrl('https://evil.example/page');
+    ledger.addUserText('see https://docs.example/guide#install and http://old.example/a#b');
+    const members = ledger.members();
+    expect(ledger.allowsBrowserOpen('https://evil.example/page')).toBe(true);
+    expect(ledger.allowsBrowserOpen('https://evil.example/page#my-api-key-is-123')).toBe(false);
+    expect(ledger.allowsBrowserOpen('https://docs.example/guide#install')).toBe(true);
+    expect(ledger.allowsBrowserOpen('https://DOCS.example/guide/#install')).toBe(true);
+    expect(ledger.allowsBrowserOpen('https://docs.example/guide#other')).toBe(false);
+    expect(ledger.allowsBrowserOpen('https://docs.example/guide')).toBe(true);
+    expect(ledger.allowsBrowserOpen('https://old.example/a#b')).toBe(true);
+    expect(ledger.allowsBrowserOpen('https://old.example/a#c')).toBe(false);
+    expect(ledger.members()).toEqual(members);
+    expect(ledger.has('https://docs.example/guide#other')).toBe(true);
+  });
 });
 
 describe('ledger file', () => {

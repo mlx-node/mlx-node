@@ -5,7 +5,8 @@
  * carries only what that page already held. Addresses in snippets, titles or the model's own text never count. The
  * host writes the members to the session's ledger file at every change, and the `mlx_web` server checks each read
  * against that file. `browser_open` reads the same members, plus the bare site names of user messages
- * (`amazon.com`), which may open only as a site's front page: that address carries no conversation text.
+ * (`amazon.com`), which may open only as a site's front page: that address carries no conversation text. The tab
+ * gets the whole address, fragment included, so `browser_open` takes a fragment only when it was added with it.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -148,6 +149,8 @@ export function scanBareHosts(text: string): string[] {
 
 export class AddressLedger {
   private readonly set = new Set<string>();
+  /** The normal form plus fragment of each added address that had one. */
+  private readonly fragments = new Set<string>();
   /** Hosts the user wrote, bare or in an address, each also with `www.`: `browser_open` may open their front page. */
   private readonly userHosts = new Set<string>();
 
@@ -188,18 +191,20 @@ export class AddressLedger {
 
   /**
    * `browser_open` of an address not on this computer: a member; an `https:` address whose `http:` form is a member
-   * (the browser opens `https:`); or a front page (no path, query, fragment, user info or port) of a host the user
-   * wrote.
+   * (the browser opens `https:`); or a front page (no path, query, user info or port) of a host the user wrote. An
+   * address with a fragment only as it was added, fragment and all.
    */
   allowsBrowserOpen(url: string): boolean {
-    if (this.has(url)) return true;
-    if (url.startsWith('https:') && this.has(`http:${url.slice('https:'.length)}`)) return true;
     let parsed: URL;
     try {
       parsed = new URL(url);
     } catch {
       return false;
     }
+    const held =
+      parsed.hash === '' ? (address: string) => this.has(address) : (address: string) => this.hasFragment(address);
+    if (held(url)) return true;
+    if (url.startsWith('https:') && held(`http:${url.slice('https:'.length)}`)) return true;
     const front =
       (parsed.pathname === '/' || parsed.pathname === '') &&
       parsed.search === '' &&
@@ -208,6 +213,11 @@ export class AddressLedger {
       parsed.password === '' &&
       parsed.port === '';
     return front && this.userHosts.has(parsed.hostname.toLowerCase());
+  }
+
+  private hasFragment(address: string): boolean {
+    const normal = normalizeAddress(address);
+    return normal !== null && this.fragments.has(`${normal}${new URL(address).hash}`);
   }
 
   /** Hosts of every member, for link rendering. */
@@ -229,7 +239,10 @@ export class AddressLedger {
 
   private add(address: string): void {
     const normal = normalizeAddress(address);
-    if (normal !== null) this.set.add(normal);
+    if (normal === null) return;
+    this.set.add(normal);
+    const hash = new URL(address).hash;
+    if (hash !== '') this.fragments.add(`${normal}${hash}`);
   }
 
   private addUserHost(host: string): void {
