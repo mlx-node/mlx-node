@@ -179,11 +179,14 @@ function configureAgentSession(partition: string, mode: (partition: string) => '
   );
 }
 
-function clearAgentSession(partition: string): void {
-  session
+function clearAgentSession(partition: string): Promise<void> {
+  return session
     .fromPartition(partition)
     .clearData()
-    .catch((error: unknown) => console.error('[mlx] agent tab data could not be cleared:', error));
+    .catch((error: unknown) => {
+      console.error('[mlx] agent tab data could not be cleared:', error);
+      throw error;
+    });
 }
 
 /** The CDP driver of a newly bound agent guest. */

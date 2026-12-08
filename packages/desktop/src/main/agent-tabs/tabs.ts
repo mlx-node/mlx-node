@@ -193,8 +193,8 @@ export interface AgentTabsHost {
   emit(event: AgentTabEvent): void;
   /** 32 lower-case hex, never used before. */
   ticket(): string;
-  /** Drop the session's cookies, storage and cache. */
-  clear(partition: string): void;
+  /** Drop the session's cookies, storage and cache; rejects when they could not be dropped. */
+  clear(partition: string): Promise<void>;
 }
 
 export interface AgentTabs {
@@ -243,6 +243,8 @@ interface Tab {
   focusWaits: Map<string, (ok: boolean) => void>;
   keyNoticeAt: number;
   attached: ((bound: boolean) => void) | null;
+  /** Settles when the bound guest is destroyed. */
+  guestGone: Promise<void> | null;
 }
 
 function cut(text: string, max: number): string {
@@ -279,6 +281,10 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
   const attachQueue = createAttachQueue();
   const attachWaiters: Array<() => void> = [];
   const calls = new Map<string, Tab>();
+  /** Sessions whose closed guest or data is not gone yet: no new guest joins them before. */
+  const cleaning = new Map<string, Promise<void>>();
+  /** Sessions whose data could not be cleared: no tab opens in them again. */
+  const dirty = new Set<string>();
   let focusSeq = 0;
   /** One real key at a time in the window: the SPA has one key guard, and a key goes to whatever has focus. */
   let keysFree: Promise<void> = Promise.resolve();
@@ -313,6 +319,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         focusWaits: new Map(),
         keyNoticeAt: 0,
         attached: null,
+        guestGone: null,
       };
       tabs.set(conv, tab);
     }
@@ -349,6 +356,25 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     }
   }
 
+  /** Clears the session once its old guest is destroyed: the guest's own requests could set cookies until then. */
+  function clearAfter(partition: string, guestGone: Promise<void> | null): void {
+    const before = cleaning.get(partition);
+    const done = (async () => {
+      await before;
+      await guestGone;
+      if (dirty.has(partition)) return;
+      try {
+        await host.clear(partition);
+      } catch {
+        dirty.add(partition);
+      }
+    })();
+    cleaning.set(partition, done);
+    void done.then(() => {
+      if (cleaning.get(partition) === done) cleaning.delete(partition);
+    });
+  }
+
   /** Stop, drop the binding and the session's data. The record and its stopped owners stay unless `forget`. */
   function closeTab(tab: Tab, tellSpa: boolean, forget: boolean): void {
     setState(tab, stopAll);
@@ -361,7 +387,8 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     tab.action = null;
     for (const resolve of tab.focusWaits.values()) resolve(false);
     tab.focusWaits.clear();
-    host.clear(tab.partition);
+    clearAfter(tab.partition, tab.guestGone);
+    tab.guestGone = null;
     if (ticket !== null) {
       if (tellSpa) host.send({ type: 'close', ticket });
       host.emit({ conv: tab.conv, kind: 'closed' });
@@ -411,8 +438,25 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     return [...tabs.values()].filter((tab) => tab.ticket !== null);
   }
 
+  /** Whether `wait` settled before `deadline`. */
+  function until(wait: Promise<void>, deadline: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(false), Math.max(0, deadline - Date.now()));
+      void wait.then(() => {
+        clearTimeout(timer);
+        resolve(true);
+      });
+    });
+  }
+
   /** Opens a new agent tab for the conversation: an error reply, or null once its guest is bound and ready. */
-  async function openTab(tab: Tab): Promise<AgentTabReply | null> {
+  async function openTab(tab: Tab, deadline: number): Promise<AgentTabReply | null> {
+    for (;;) {
+      if (dirty.has(tab.partition)) return fail('failed', 'the tab did not start');
+      const clearing = cleaning.get(tab.partition);
+      if (clearing === undefined) break;
+      if (!(await until(clearing, deadline))) return fail('timeout');
+    }
     const others = live().filter((other) => other !== tab);
     if (others.length >= AGENT_TABS_MAX) {
       const victim = pickEvictable(others.map((other) => ({ ...other, state: other.owners.state, tab: other })));
@@ -594,7 +638,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       if (admission.kind === 'held') return fail('user-control');
       tab.usedAt = Date.now();
       if (tab.ticket === null) {
-        const failed = await openTab(tab);
+        const failed = await openTab(tab, deadline);
         if (failed !== null) return failed;
         if (tab.ticket !== null) host.send({ type: 'front', ticket: tab.ticket, conv });
       } else if (admission.front) {
@@ -664,6 +708,10 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       const tab = tabs.get(pending.conv);
       if (tab === undefined || tab.ticket !== pending.ticket) return null;
       const driver = bind(pending);
+      let destroyed!: () => void;
+      const guestGone = new Promise<void>((resolve) => {
+        destroyed = resolve;
+      });
       const bound: BoundTab = {
         conv: tab.conv,
         ticket: pending.ticket,
@@ -693,11 +741,13 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
           host.send({ type: 'notice', ticket: bound.ticket, notice: 'crashed', url: null });
         },
         gone() {
+          destroyed();
           if (tab.bound === bound) closeTab(tab, false, false);
         },
         driver,
       };
       tab.bound = bound;
+      tab.guestGone = guestGone;
       tab.attached?.(true);
       return bound;
     },

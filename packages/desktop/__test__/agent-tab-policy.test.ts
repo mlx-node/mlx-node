@@ -791,9 +791,13 @@ function fakeDriver(run: ReplyOf): Driver {
   };
 }
 
-/** The tab manager with a fake window: it plays the SPA by attaching a guest for each `open`. */
+/**
+ * The tab manager with a fake window: it plays the SPA by attaching a guest for each `open` and destroying the guest
+ * of each `close`. `clear` answers the session clear once the call is recorded.
+ */
 function harness(
   run: ReplyOf = async (_op, control) => (control.gate() === null ? okReply() : failed(control.gate()!)),
+  clear: (partition: string) => Promise<void> = async () => undefined,
 ) {
   const sent: AgentTabMessage[] = [];
   const bound: BoundTab[] = [];
@@ -817,10 +821,17 @@ function harness(
           if (tab !== null) bound.push(tab);
         });
       }
+      if (message.type === 'close') {
+        const guest = bound.find((tab) => tab.ticket === message.ticket);
+        if (guest !== undefined) queueMicrotask(() => guest.gone());
+      }
     },
     emit: (event) => events.push(event),
     ticket: () => (tickets++).toString(16).padStart(32, '0'),
-    clear: (partition) => cleared.push(partition),
+    clear: (partition) => {
+      cleared.push(partition);
+      return clear(partition);
+    },
   });
   let ids = 0;
   const call = (owner: string, op: AgentTabOp, conv = 'c1'): Promise<AgentTabReply> => {
@@ -989,12 +1000,66 @@ describe('agent tabs', () => {
     await h.call('t1', open);
     const ticket = h.ticketOf()!;
     h.tabs.userAction(ticket, 'close');
-    expect(h.cleared).toEqual([agentPartition('c1')]);
+    h.bound.at(-1)!.gone();
+    await vi.waitFor(() => expect(h.cleared).toEqual([agentPartition('c1')]));
     expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'closed' });
     expect(await h.call('t1', open)).toMatchObject({ ok: false, code: 'stopped' });
     expect(await h.call('t2', snapshot)).toMatchObject({ ok: false, code: 'no-tab' });
     expect(await h.call('t2', open)).toMatchObject({ ok: true });
     expect(h.ticketOf()).not.toBe(ticket);
+  });
+
+  it('reopens a closed conversation only after its old guest is gone and its session is cleared', async () => {
+    const clears: Array<() => void> = [];
+    const h = harness(undefined, () => new Promise<void>((resolve) => clears.push(resolve)));
+    const opens = (): number => h.sent.filter((m) => m.type === 'open').length;
+    await h.call('t1', open);
+    const old = h.bound.at(-1)!;
+    h.tabs.userAction(old.ticket, 'close');
+    const reopening = h.call('t2', open);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(h.cleared).toEqual([]);
+    expect(opens()).toBe(1);
+    old.gone();
+    await vi.waitFor(() => expect(h.cleared).toEqual([agentPartition('c1')]));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(opens()).toBe(1);
+    clears[0]!();
+    expect(await reopening).toMatchObject({ ok: true });
+    expect(opens()).toBe(2);
+  });
+
+  it('opens no tab again in a session whose clear failed', async () => {
+    const h = harness(undefined, async () => {
+      throw new Error('clear failed');
+    });
+    await h.call('t1', open);
+    expect(await h.call('t1', { kind: 'close' })).toMatchObject({ ok: true });
+    expect(await h.call('t2', open)).toEqual({
+      ok: false,
+      code: 'failed',
+      reason: 'the tab did not start',
+      page: null,
+      walk: null,
+    });
+    expect(h.sent.filter((m) => m.type === 'open')).toHaveLength(1);
+  });
+
+  it('clears an evicted tab only after the SPA removed its guest', async () => {
+    const log: string[] = [];
+    const h = harness(undefined, async (partition) => {
+      log.push(`clear ${partition}`);
+    });
+    for (const conv of ['a', 'b', 'c', 'd']) await h.call(`t-${conv}`, open, conv);
+    await h.call('t-a', { kind: 'release' }, 'a');
+    const evicted = h.bound.find((tab) => tab.conv === 'a')!;
+    const gone = evicted.gone.bind(evicted);
+    evicted.gone = () => {
+      log.push('gone');
+      gone();
+    };
+    expect(await h.call('t-e', open, 'e')).toMatchObject({ ok: true });
+    expect(log).toEqual(['gone', `clear ${agentPartition('a')}`]);
   });
 
   it('closes the least recently used idle tab for a fifth, and refuses when four are busy', async () => {
@@ -1079,7 +1144,7 @@ describe('agent tabs', () => {
     expect(h.sent.at(-1)).toEqual({ type: 'notice', ticket: bound.ticket, notice: 'blocked', url: 'http://10.0.0.1/' });
     bound.gone();
     expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'closed' });
-    expect(h.cleared).toEqual([agentPartition('c1')]);
+    await vi.waitFor(() => expect(h.cleared).toEqual([agentPartition('c1')]));
     bound.blocked('http://10.0.0.2/', 'not-https');
     expect(seen).toHaveLength(1);
   });
