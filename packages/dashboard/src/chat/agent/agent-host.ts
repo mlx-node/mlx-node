@@ -1190,6 +1190,8 @@ export class AgentHost {
     PermissionInteraction,
     { tool: WebGateTool; input: Record<string, unknown> } | null
   >();
+  /** Work: the open helper permission cards of a browser `open` or `type`; after a mail read only the user answers them. */
+  private readonly helperBrowserMailCards = new WeakSet<PermissionInteraction>();
   /** Work: the words a never-allow answer to an open command card would keep, as the command holds them. */
   private readonly neverOffers = new WeakMap<Interaction, NeverOffer>();
   /** Work: never-allow rule hits of each typed turn, wake turn or run so far. */
@@ -2094,14 +2096,16 @@ export class AgentHost {
 
   /**
    * Work, the move to Bypass: whether an open permission card may be answered `allow-once` automatically. False for
-   * non-permission cards, cards without `allow-once`, and helper `mlx_web` cards waiting for post-mail consent.
+   * non-permission cards, cards without `allow-once`, and helper `mlx_web`, browser `open` and browser `type` cards
+   * waiting for post-mail consent.
    */
   canAllowOpen(sessionId: string, interactionId: string): boolean {
     const session = this.sessions.get(sessionId);
     const open = session?.interactions.get(interactionId);
     if (session === undefined || open === undefined || open.interaction.kind !== 'permission') return false;
     if (!open.interaction.options.some((o) => o.optionId === ALLOW_ONCE_OPTION_ID)) return false;
-    if (this.helperWebCalls.has(open.interaction) && this.requiresWebConsent(session)) return false;
+    const mailBound = this.helperWebCalls.has(open.interaction) || this.helperBrowserMailCards.has(open.interaction);
+    if (mailBound && this.requiresWebConsent(session)) return false;
     return true;
   }
 
@@ -5530,7 +5534,9 @@ export class AgentHost {
       return Promise.resolve({ outcome: gmail });
     }
     const browser = session.browser ? browserRequest(req) : null;
-    if (browser !== null) return this.workBrowser(proc, session, owner, req, browser);
+    // A helper's request does not say which server it is for, and a helper's own agent file may bring a server of this
+    // name: only the session's own requests get the browser policy.
+    if (browser !== null && req.requester === null) return this.workBrowser(proc, session, owner, req, browser);
     const mailRead = session.mailRead || (this.opts.gmail?.hasReadMail?.(session.gmailKey) ?? false);
     if (mailRead && !session.mailRead) this.markMailRead(session);
     const webDecision = decideWorkWebPermission(req, {
@@ -5563,7 +5569,13 @@ export class AgentHost {
       callSession: requester?.sessionId ?? session.id,
       elsewhere,
       ...(this.isHelperWebRequest(session, req) ? { helperWeb: true as const } : {}),
+      ...(browser === null ? {} : { helperBrowser: browser === 'unreadable' ? null : browser.call }),
     };
+    const helperBrowser = ask.helperBrowser ?? null;
+    const origin =
+      helperBrowser !== null && isBrowserAct(helperBrowser)
+        ? (this.opts.browser?.pageOrigin(session.id) ?? null)
+        : null;
     const seen: Seen = { work: this.folderCalls(session.cwd).gen, temps: new Map() };
     for (const top of tempRoots(this.gatePlace(place)).map((r) => r.top)) {
       seen.temps.set(top, this.folderCalls(top).gen);
@@ -5595,9 +5607,16 @@ export class AgentHost {
             .ready()
             .then(() => this.ruleFirst(ask, never, shell.text))
             .then((ruled) => (ruled === null ? decide() : ruled));
-    return decided.finally(() => {
-      if (this.deciding.get(key) === call) this.deciding.delete(key);
-    });
+    return decided
+      .then((answer) => {
+        // The grant is in the broker before the agent hears the allow, for when the call reaches the app's server.
+        if (helperBrowser !== null && allowsOnce(answer))
+          this.grantBrowser(session, browserOwnerId(owner), helperBrowser, origin);
+        return answer;
+      })
+      .finally(() => {
+        if (this.deciding.get(key) === call) this.deciding.delete(key);
+      });
   }
 
   /**
@@ -5676,7 +5695,7 @@ export class AgentHost {
         this.recordDenied(session, owner);
         return PERMISSION_CANCELLED;
       }
-      if (ask.helperWeb === true && this.requiresWebConsent(session)) {
+      if (mailBound(ask) && this.requiresWebConsent(session)) {
         if (!showableWhole(req)) return this.tooLong(ask);
         return this.workCard(ask, this.card(ask, landing));
       }
@@ -5717,6 +5736,10 @@ export class AgentHost {
       ...workInteraction(randomUUID(), req, this.cardNeedles(), ask.place, landing, from),
       openedAt: this.now(),
     };
+    if (ask.helperBrowser !== undefined) {
+      card.options = card.options.filter((o) => o.optionId !== ALWAYS_ALLOW_OPTION_ID);
+      if (mailBound(ask)) this.helperBrowserMailCards.add(card);
+    }
     if (ask.helperWeb === true) {
       card.options = card.options.filter((o) => o.optionId !== ALWAYS_ALLOW_OPTION_ID);
       const call = webCall(req);
@@ -5787,11 +5810,7 @@ export class AgentHost {
       if (written) this.withdraw(session, mark);
       return PERMISSION_CANCELLED;
     }
-    if (
-      !written ||
-      this.modeOf(session.id) !== 'bypass' ||
-      (ask.helperWeb === true && this.requiresWebConsent(session))
-    ) {
+    if (!written || this.modeOf(session.id) !== 'bypass' || (mailBound(ask) && this.requiresWebConsent(session))) {
       if (written) this.withdraw(session, mark);
       return MOVED;
     }
@@ -6457,6 +6476,31 @@ interface Ask {
   pdf?: PdfFacts | null;
   /** A helper's `mlx_web` request in a Work session that has `mlx_web`. */
   helperWeb?: true;
+  /**
+   * A helper's `mlx_browser` request in a Work session that has `mlx_browser`: the call an allow mints a grant for
+   * (null when the app cannot read it).
+   */
+  helperBrowser?: BrowserCall | null;
+}
+
+/** After a mail read the user answers it in every mode: a helper's `mlx_web` call, or its browser `open` or `type`. */
+function mailBound(ask: Ask): boolean {
+  const call = ask.helperBrowser ?? null;
+  return ask.helperWeb === true || call?.tool === 'browser_open' || call?.tool === 'browser_type';
+}
+
+/** A click, type or press: its grant names the site it acts on. */
+function isBrowserAct(call: BrowserCall): boolean {
+  return call.tool === 'browser_click' || call.tool === 'browser_type' || call.tool === 'browser_press';
+}
+
+/** Whether a permission answer is `allow-once`. */
+function allowsOnce(answer: unknown): boolean {
+  if (typeof answer !== 'object' || answer === null) return false;
+  const outcome = (answer as { outcome?: unknown }).outcome;
+  if (typeof outcome !== 'object' || outcome === null) return false;
+  const picked = outcome as { outcome?: unknown; optionId?: unknown };
+  return picked.outcome === 'selected' && picked.optionId === ALLOW_ONCE_OPTION_ID;
 }
 
 /** Update kinds that mean the agent is working. */

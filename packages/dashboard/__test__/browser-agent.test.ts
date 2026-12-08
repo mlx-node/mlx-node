@@ -870,7 +870,14 @@ describe('Work browser turns', () => {
     }
   });
 
-  it('a helper asks per call, never reusing the site; a request with no live owner is cancelled', async () => {
+  /** A helper's ordinary Work card. */
+  function workCard(fake: Fake, n: number): Extract<Interaction, { kind: 'permission' }> {
+    const card = fake.interactions[n]?.interaction;
+    if (card?.kind !== 'permission') throw new Error(`no permission card ${String(n)}, got ${String(card?.kind)}`);
+    return card;
+  }
+
+  it('a helper browser-named request gets ordinary Work permissions, not the browser exemption; an allow mints its grant', async () => {
     const { source, log } = fakeBrowser();
     const fake = await browserFake({
       ...work('ask'),
@@ -880,9 +887,8 @@ describe('Work browser turns', () => {
           {
             match: '',
             steps: [
-              helperCall('browser_click', { ref: 'e3' }, project),
-              helperCall('browser_click', { ref: 'e3' }, project),
               helperCall('browser_snapshot', {}, project),
+              helperCall('browser_click', { ref: 'e3' }, project),
               helperCall('browser_snapshot', {}, project, 'wf_gone'),
               ...END,
             ],
@@ -893,17 +899,55 @@ describe('Work browser turns', () => {
       const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
       const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
       await cardCount(fake, 1);
-      expect(browserCard(fake, 0)).toMatchObject({ ask: 'act', from: { label: 'Shopper', child: 'child-1' } });
-      fake.host.answerBrowser(sessionId, browserCard(fake, 0).id, 'allow');
+      expect(workCard(fake, 0)).toMatchObject({ from: { label: 'Shopper', child: 'child-1' } });
+      expect(workCard(fake, 0).options.map((o) => o.optionId)).not.toContain('always-allow');
+      fake.host.answer(sessionId, workCard(fake, 0).id, 'allow-once');
       await cardCount(fake, 2);
-      fake.host.answerBrowser(sessionId, browserCard(fake, 1).id, 'deny');
+      fake.host.answer(sessionId, workCard(fake, 1).id, 'allow-once');
       const result = await turn.done;
-      expect(answers(fake)).toEqual([ALLOW, denied(browserActDeniedNote('shop.example')), ALLOW, CANCELLED]);
-      // A helper's deny note lands in the helper's own session, not on the page.
-      expect(fake.webDenied).toEqual([]);
-      expect(log.grants.map((g) => [g.tool, g.owner])).toEqual([
-        ['browser_click', result.turnId],
-        ['browser_snapshot', result.turnId],
+      expect(answers(fake)).toEqual([ALLOW, ALLOW, CANCELLED]);
+      expect(log.grants.map((g) => [g.tool, g.origin, g.owner])).toEqual([
+        ['browser_snapshot', null, result.turnId],
+        ['browser_click', SITE, result.turnId],
+      ]);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it('bypass: a helper browser call runs after its history line; its open and type still ask after a mail read', async () => {
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({
+      ...work('bypass'),
+      browser: source,
+      gmail: mailRead,
+      scenario: (project) =>
+        scenario('work-always', [
+          {
+            match: '',
+            steps: [
+              helperCall('browser_type', { ref: 'e5', text: 'x' }, project),
+              helperCall('browser_snapshot', {}, project),
+              helperCall('browser_click', { ref: 'e3' }, project),
+              ...END,
+            ],
+          },
+        ]),
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      await cardCount(fake, 1);
+      expect(fake.host.canAllowOpen(sessionId, workCard(fake, 0).id)).toBe(false);
+      fake.host.answer(sessionId, workCard(fake, 0).id, 'allow-once');
+      expect((await turn.done).outcome).toBe('completed');
+      expect(fake.interactions).toHaveLength(1);
+      expect(answers(fake)).toEqual([ALLOW, ALLOW, ALLOW]);
+      expect(fake.marks).toHaveLength(2);
+      expect(log.grants.map((g) => [g.tool, g.origin])).toEqual([
+        ['browser_type', SITE],
+        ['browser_snapshot', null],
+        ['browser_click', SITE],
       ]);
     } finally {
       await fake.close();
