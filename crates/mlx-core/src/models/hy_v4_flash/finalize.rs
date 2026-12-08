@@ -66,8 +66,9 @@ impl Hy4Tags {
         Self::from_vocab(|id| tok.id_to_token(id))
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_test() -> Self {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn for_test() -> Self {
         let pair = |name: &str| Pair {
             open: format!("<{name}:test>"),
             close: format!("</{name}:test>"),
@@ -83,7 +84,18 @@ impl Hy4Tags {
 
     /// Every tag must be `<name:X>` / `</name:X>` at its id, with the suffix
     /// `:X` of `<think:X>` (no `<` or `>` in it).
+    #[cfg(not(feature = "test-hooks"))]
     fn from_vocab(token: impl Fn(u32) -> Option<String>) -> Result<Self> {
+        Self::from_vocab_inner(token)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn from_vocab(token: impl Fn(u32) -> Option<String>) -> Result<Self> {
+        Self::from_vocab_inner(token)
+    }
+
+    fn from_vocab_inner(token: impl Fn(u32) -> Option<String>) -> Result<Self> {
         let think_open = token(THINK_IDS.0)
             .ok_or_else(|| bad(format!("no token {} in the vocabulary", THINK_IDS.0)))?;
         let suffix = think_open
@@ -315,7 +327,18 @@ fn head(s: &str) -> &str {
     &s[..end]
 }
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn finalize(args: FinalizeArgs<'_>, tags: &Hy4Tags) -> Result<ChatResult> {
+    finalize_inner(args, tags)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn finalize(args: FinalizeArgs<'_>, tags: &Hy4Tags) -> Result<ChatResult> {
+    finalize_inner(args, tags)
+}
+
+fn finalize_inner(args: FinalizeArgs<'_>, tags: &Hy4Tags) -> Result<ChatResult> {
     finalize_chat_result_with(
         args,
         |_, a| {
@@ -338,6 +361,3 @@ pub(crate) fn finalize(args: FinalizeArgs<'_>, tags: &Hy4Tags) -> Result<ChatRes
         },
     )
 }
-
-#[cfg(test)]
-mod tests;

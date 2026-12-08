@@ -13,59 +13,67 @@ use super::layer_cache::Gemma4LayerCache;
 use super::mlp::{Gemma4MLPVariant, GemmaMLP};
 use super::moe::{Gemma4MoE, Gemma4Router};
 
-/// Per-layer routing kind for Gemma4's paged dispatch.
-///
-/// Mirrors `Lfm2LayerKind` but reflects Gemma4's hybrid attention layout
-/// (sliding-window + global) plus optional KV-shared layers (last
-/// `num_kv_shared_layers` reuse K/V from an earlier non-shared anchor of
-/// the same attention type).
-///
-/// Indexing rules:
-/// * `group_id` selects the scheduler-owned cache group for this attention
-///   behavior and physical layout.
-/// * `paged_idx` is the physical-layer ordinal within that group's
-///   `LayerKVPool` (not the absolute decoder index). KV-shared layers reuse
-///   their anchor's ordinal and therefore allocate no extra K/V storage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Gemma4LayerKind {
-    /// Sliding (local) attention layer routed through its scheduler-owned
-    /// sparse paged group. Old logical blocks map to the group's null block;
-    /// physical K/V remains bounded by the window admission limit.
-    SlidingPaged { group_id: usize, paged_idx: u32 },
-    /// Global (full) attention layer routed through the paged adapter.
-    /// `paged_idx` is the global-layer ordinal — see the type rustdoc.
-    GlobalPaged { group_id: usize, paged_idx: u32 },
-    /// KV-shared layer whose anchor is a global layer that goes through
-    /// the paged adapter. The shared layer reads K/V via
-    /// `adapter.read_kv_range(anchor_paged_idx, 0, total_ctx)`.
-    SharedOnGlobal {
-        group_id: usize,
-        anchor_paged_idx: u32,
-    },
-    /// KV-shared layer whose anchor belongs to the sliding-window paged group.
-    SharedOnSliding {
-        group_id: usize,
-        anchor_paged_idx: u32,
-    },
-}
+mod layer_kind_vis {
+    /// Per-layer routing kind for Gemma4's paged dispatch.
+    ///
+    /// Mirrors `Lfm2LayerKind` but reflects Gemma4's hybrid attention layout
+    /// (sliding-window + global) plus optional KV-shared layers (last
+    /// `num_kv_shared_layers` reuse K/V from an earlier non-shared anchor of
+    /// the same attention type).
+    ///
+    /// Indexing rules:
+    /// * `group_id` selects the scheduler-owned cache group for this attention
+    ///   behavior and physical layout.
+    /// * `paged_idx` is the physical-layer ordinal within that group's
+    ///   `LayerKVPool` (not the absolute decoder index). KV-shared layers reuse
+    ///   their anchor's ordinal and therefore allocate no extra K/V storage.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Gemma4LayerKind {
+        /// Sliding (local) attention layer routed through its scheduler-owned
+        /// sparse paged group. Old logical blocks map to the group's null block;
+        /// physical K/V remains bounded by the window admission limit.
+        SlidingPaged { group_id: usize, paged_idx: u32 },
+        /// Global (full) attention layer routed through the paged adapter.
+        /// `paged_idx` is the global-layer ordinal — see the type rustdoc.
+        GlobalPaged { group_id: usize, paged_idx: u32 },
+        /// KV-shared layer whose anchor is a global layer that goes through
+        /// the paged adapter. The shared layer reads K/V via
+        /// `adapter.read_kv_range(anchor_paged_idx, 0, total_ctx)`.
+        SharedOnGlobal {
+            group_id: usize,
+            anchor_paged_idx: u32,
+        },
+        /// KV-shared layer whose anchor belongs to the sliding-window paged group.
+        SharedOnSliding {
+            group_id: usize,
+            anchor_paged_idx: u32,
+        },
+    }
 
-impl Gemma4LayerKind {
-    pub(crate) fn group_id(self) -> usize {
-        match self {
-            Self::SlidingPaged { group_id, .. }
-            | Self::GlobalPaged { group_id, .. }
-            | Self::SharedOnGlobal { group_id, .. }
-            | Self::SharedOnSliding { group_id, .. } => group_id,
+    impl Gemma4LayerKind {
+        pub fn group_id(self) -> usize {
+            match self {
+                Self::SlidingPaged { group_id, .. }
+                | Self::GlobalPaged { group_id, .. }
+                | Self::SharedOnGlobal { group_id, .. }
+                | Self::SharedOnSliding { group_id, .. } => group_id,
+            }
+        }
+
+        pub fn is_sliding(self) -> bool {
+            matches!(
+                self,
+                Self::SlidingPaged { .. } | Self::SharedOnSliding { .. }
+            )
         }
     }
-
-    pub(crate) fn is_sliding(self) -> bool {
-        matches!(
-            self,
-            Self::SlidingPaged { .. } | Self::SharedOnSliding { .. }
-        )
-    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use layer_kind_vis::Gemma4LayerKind;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use layer_kind_vis::Gemma4LayerKind;
 
 /// Inputs threaded into `forward_paged_or_flat` for KV-shared layers.
 ///
@@ -520,19 +528,19 @@ impl Gemma4DecoderLayer {
 
     // ========== Test-only norm weight getters ==========
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn input_layernorm_weight(&self) -> MxArray {
         self.input_layernorm.get_weight()
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn post_attention_layernorm_weight(&self) -> MxArray {
         self.post_attention_layernorm.get_weight()
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn pre_feedforward_layernorm_weight(&self) -> MxArray {
         self.pre_feedforward_layernorm.get_weight()
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn post_feedforward_layernorm_weight(&self) -> MxArray {
         self.post_feedforward_layernorm.get_weight()
     }
@@ -635,8 +643,9 @@ impl Gemma4DecoderLayer {
         self.per_layer_input_gate.is_some()
     }
 
-    #[cfg(test)]
-    pub(crate) fn ple_projections_are_quantized(&self) -> (bool, bool) {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn ple_projections_are_quantized(&self) -> (bool, bool) {
         (
             matches!(self.per_layer_input_gate, Some(LinearProj::Quantized(_))),
             matches!(self.per_layer_projection, Some(LinearProj::Quantized(_))),

@@ -17,9 +17,6 @@ pub mod config;
 pub mod forward;
 pub mod weights;
 
-#[cfg(test)]
-mod tests;
-
 pub use config::Dfly2Config;
 pub use forward::{
     Dfly2DraftModel, Dfly2LaneInput, Dfly2LaneProposal, Dfly2LaneSampling, TargetLayerKv,
@@ -29,22 +26,32 @@ pub use weights::{Dfly2Snapshot, Dfly2Weights, estimate_resident_bytes};
 /// Canonical sibling directory name for the released Hy4-flash DFly2-B6 companion.
 pub const DFLY2_SIBLING_SLUG: &str = "hy4-flash-dfly2-b6";
 
-/// Resolved load-time DFly2 request from `HyV4FlashLoadOptions`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DraftRequest {
-    /// DFly2 disabled (`draftModelPath` is `"none"` / `"off"` / `""`, or `autoLoadDraft == false`).
-    /// Does not disable native `MLX_HY4_MTP`.
-    Disabled,
-    /// Explicit DFly2 checkpoint directory: fails hard on any load, validation, or memory-fit error.
-    Explicit(PathBuf),
-    /// Auto-discover colocated/external/sibling DFly2 with soft step-down to NativeMtp or AR.
-    Auto {
-        auto_draft_model_path: Option<String>,
-    },
+mod draft_request_vis {
+    use std::path::PathBuf;
+
+    /// Resolved load-time DFly2 request from `HyV4FlashLoadOptions`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum DraftRequest {
+        /// DFly2 disabled (`draftModelPath` is `"none"` / `"off"` / `""`, or `autoLoadDraft == false`).
+        /// Does not disable native `MLX_HY4_MTP`.
+        Disabled,
+        /// Explicit DFly2 checkpoint directory: fails hard on any load, validation, or memory-fit error.
+        Explicit(PathBuf),
+        /// Auto-discover colocated/external/sibling DFly2 with soft step-down to NativeMtp or AR.
+        Auto {
+            auto_draft_model_path: Option<String>,
+        },
+    }
 }
 
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use draft_request_vis::DraftRequest;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use draft_request_vis::DraftRequest;
+
 impl DraftRequest {
-    pub(crate) fn from_options(
+    pub fn from_options(
         draft_model_path: Option<&str>,
         auto_draft_model_path: Option<String>,
         auto_load_draft: Option<bool>,

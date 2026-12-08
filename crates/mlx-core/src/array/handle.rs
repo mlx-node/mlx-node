@@ -17,7 +17,7 @@ pub(crate) fn check_handle(
 
 /// Internal handle wrapper that owns the MLX C++ array pointer
 /// and ensures proper cleanup via Drop
-pub(crate) struct MxHandle(pub(crate) *mut sys::mlx_array);
+pub struct MxHandle(pub(crate) *mut sys::mlx_array);
 
 unsafe impl Send for MxHandle {}
 unsafe impl Sync for MxHandle {}

@@ -11,38 +11,48 @@ use super::layer_cache::Lfm2LayerCache;
 use super::short_conv::ShortConv;
 use super::sparse_moe::Lfm2SparseMoeBlock;
 
-/// Per-layer routing kind for the paged dispatch.
-///
-/// Mirrors vLLM's hybrid coordinator pattern (single shared block pool +
-/// per-layer-type managers) but keeps the pragmatic "attention-only paged,
-/// flat fallback" stance described in the messages-kv-reuse docs:
-/// only `FullAttention` layers go through the `PagedKVCacheAdapter`; conv
-/// layers continue to use `Lfm2LayerCache::Conv(ArraysCache)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Lfm2LayerKind {
-    /// Full-attention layer routed through the paged adapter.
-    /// `paged_idx` is the ATTENTION-LAYER ORDINAL into the adapter's
-    /// `LayerKVPool` (NOT the absolute decoder index). The pool is sized
-    /// for `config.full_attn_idxs().len()` slots.
-    FullAttention { paged_idx: u32 },
-    /// Conv layer that stays on the existing `Lfm2LayerCache::Conv` path.
-    Conv,
+mod inner_vis {
+    use super::{Lfm2Attention, ShortConv};
+
+    /// Per-layer routing kind for the paged dispatch.
+    ///
+    /// Mirrors vLLM's hybrid coordinator pattern (single shared block pool +
+    /// per-layer-type managers) but keeps the pragmatic "attention-only paged,
+    /// flat fallback" stance described in the messages-kv-reuse docs:
+    /// only `FullAttention` layers go through the `PagedKVCacheAdapter`; conv
+    /// layers continue to use `Lfm2LayerCache::Conv(ArraysCache)`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Lfm2LayerKind {
+        /// Full-attention layer routed through the paged adapter.
+        /// `paged_idx` is the ATTENTION-LAYER ORDINAL into the adapter's
+        /// `LayerKVPool` (NOT the absolute decoder index). The pool is sized
+        /// for `config.full_attn_idxs().len()` slots.
+        FullAttention { paged_idx: u32 },
+        /// Conv layer that stays on the existing `Lfm2LayerCache::Conv` path.
+        Conv,
+    }
+
+    /// Operator type: either a conv layer or an attention layer.
+    ///
+    /// The `Attention` variant is inherently larger than `Conv` (four `LinearProj`
+    /// projections vs a short-conv kernel); this is a per-decoder-layer field on a
+    /// hot dispatch path, so we deliberately keep it inline rather than `Box` it —
+    /// boxing would add a heap indirection to every attention forward for no
+    /// memory win that matters here. (The variant-size gap is right at clippy's
+    /// threshold and tipped over when `QuantizedLinear` — which `LinearProj`
+    /// wraps — gained its per-tensor FP8 `input_amax` field.)
+    #[allow(clippy::large_enum_variant)]
+    pub enum OperatorType {
+        Conv(ShortConv),
+        Attention(Lfm2Attention),
+    }
 }
 
-/// Operator type: either a conv layer or an attention layer.
-///
-/// The `Attention` variant is inherently larger than `Conv` (four `LinearProj`
-/// projections vs a short-conv kernel); this is a per-decoder-layer field on a
-/// hot dispatch path, so we deliberately keep it inline rather than `Box` it —
-/// boxing would add a heap indirection to every attention forward for no
-/// memory win that matters here. (The variant-size gap is right at clippy's
-/// threshold and tipped over when `QuantizedLinear` — which `LinearProj`
-/// wraps — gained its per-tensor FP8 `input_amax` field.)
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum OperatorType {
-    Conv(ShortConv),
-    Attention(Lfm2Attention),
-}
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use inner_vis::{Lfm2LayerKind, OperatorType};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use inner_vis::{Lfm2LayerKind, OperatorType};
 
 /// Per-layer feed-forward block.
 ///
@@ -80,10 +90,22 @@ impl FeedForward {
 ///   h = x + r
 ///   out = h + feed_forward(ffn_norm(h))
 pub struct Lfm2DecoderLayer {
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) operator: OperatorType,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub operator: OperatorType,
     pub(crate) feed_forward: FeedForward,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) operator_norm: RMSNorm,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub operator_norm: RMSNorm,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) ffn_norm: RMSNorm,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub ffn_norm: RMSNorm,
 }
 
 impl Lfm2DecoderLayer {

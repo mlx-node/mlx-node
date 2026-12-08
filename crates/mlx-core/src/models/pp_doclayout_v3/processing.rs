@@ -13,8 +13,16 @@ use napi::bindgen_prelude::*;
 /// Resizes images to 800x800 and rescales pixel values to [0, 1].
 /// Output is in NHWC format [1, 800, 800, 3] as required by the MLX backbone.
 pub struct PPDocLayoutV3ImageProcessor {
+    #[cfg(not(feature = "test-hooks"))]
     target_height: u32,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub target_height: u32,
+    #[cfg(not(feature = "test-hooks"))]
     target_width: u32,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub target_width: u32,
 }
 
 impl Default for PPDocLayoutV3ImageProcessor {
@@ -66,17 +74,5 @@ impl PPDocLayoutV3ImageProcessor {
         let pixel_values = crate::vision::cnn::rgb_to_nhwc_f32(&rgb_img, None, None, false)?;
 
         Ok((pixel_values, original_height, original_width))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_image_processor_creation() {
-        let processor = PPDocLayoutV3ImageProcessor::new();
-        assert_eq!(processor.target_height, 800);
-        assert_eq!(processor.target_width, 800);
     }
 }

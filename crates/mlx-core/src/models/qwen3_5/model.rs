@@ -2,8 +2,6 @@ use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-#[cfg(test)]
-use std::time::Instant;
 
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::ThreadsafeFunctionCallMode;
@@ -37,8 +35,6 @@ use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
 use crate::transformer::paged_policy::record_decode_wave;
 
 use crate::engine;
-#[cfg(test)]
-use crate::engine::extract_chat_params;
 use crate::engine::mtp_decode;
 use crate::engine::{
     apply_all_penalties, compute_performance_metrics, finalize_chat_result,
@@ -47,10 +43,6 @@ use crate::engine::{
 use crate::models::qwen3_5::config::Qwen3_5Config;
 use crate::models::qwen3_5::decoder_layer::DecoderLayer;
 use crate::models::qwen3_5::dflash2_state::trace::{DropKind, PrefixTracker, reset_drop_site};
-#[cfg(test)]
-use crate::models::qwen3_5::gdn_checkpoint_store::{
-    GDN_PREFIX_CHECKPOINTS_PER_OWNER, compute_paged_prefix_block_hash,
-};
 use crate::models::qwen3_5::gdn_checkpoint_store::{
     GdnCheckpointLineage, compute_paged_prefix_block_hashes,
     find_longest_valid_gdn_checkpoint_index, gdn_retention_caps, prune_gdn_checkpoints,
@@ -67,46 +59,132 @@ use crate::vision::qwen::prompt::{
 
 // This stays a FILE, not `model/mod.rs`: promoting it re-roots every
 // `#[path]`-declared child in the family. The seams live in `model/`.
+#[cfg(not(feature = "test-hooks"))]
 mod chat_backend;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod chat_backend;
+#[cfg(not(feature = "test-hooks"))]
 mod commands;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod commands;
+#[cfg(not(feature = "test-hooks"))]
 mod flat_dflash2;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod flat_dflash2;
+#[cfg(not(feature = "test-hooks"))]
 mod forward;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod forward;
+#[cfg(not(feature = "test-hooks"))]
 mod gdn_prefix;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod gdn_prefix;
+#[cfg(not(feature = "test-hooks"))]
 mod lifecycle;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod lifecycle;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) use lifecycle::LentRecurrent;
-#[cfg(test)]
-pub(crate) use lifecycle::cold_tier_config_json;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use lifecycle::{LentRecurrent, cold_tier_config_json};
+#[cfg(not(feature = "test-hooks"))]
 mod mtp;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod mtp;
+#[cfg(not(feature = "test-hooks"))]
 mod paged_backend;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod paged_backend;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use paged_backend::PAGED_STEPS;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod restore;
-#[cfg(test)]
-pub(crate) use paged_backend::PAGED_STEPS;
-#[cfg(test)]
-pub(crate) use restore::{AWAIT_READERS, COLD_LANDINGS, REFUSED_LANDINGS, RETRIES};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod restore;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use restore::{AWAIT_READERS, COLD_LANDINGS, REFUSED_LANDINGS, RETRIES};
+#[cfg(not(feature = "test-hooks"))]
 mod paged_turn;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod paged_turn;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod scheduled_mtp;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod scheduled_mtp;
+#[cfg(not(feature = "test-hooks"))]
 mod state;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod state;
+#[cfg(not(feature = "test-hooks"))]
 mod training;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod training;
 
-// Facade: the names the seams publish back into this hub, so the hub, the
-// cousin seams and the `#[cfg(test)]` children keep resolving them unqualified.
-#[cfg(test)]
-use self::chat_backend::resolve_qwen35_chat_params;
+// Facade: the names the seams publish back into this hub.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use self::chat_backend::resolve_qwen35_chat_params;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) use self::commands::{Qwen35Cmd, Qwen35FamilyCommand};
-#[cfg(test)]
-use self::forward::chunked_prefill_with_size;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use self::commands::{Qwen35Cmd, Qwen35FamilyCommand};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use self::forward::{
+    DFlash2LogitsSpan, PREFILL_STEP_SIZE, async_eval_layer_caches, chunked_prefill,
+    chunked_prefill_with_size, eval_layer_caches, forward_dflash2_eager_with_taps,
+    forward_dflash2_eager_with_taps_deferred, forward_dflash2_eager_with_taps_deferred_tree,
+    forward_inner, forward_pre_norm_inner, partition_prefill_chunks, project_logits_from_hidden,
+};
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) use self::forward::{
     DFlash2LogitsSpan, PREFILL_STEP_SIZE, async_eval_layer_caches, eval_layer_caches,
     forward_dflash2_eager_with_taps, forward_dflash2_eager_with_taps_deferred,
     forward_dflash2_eager_with_taps_deferred_tree, partition_prefill_chunks,
 };
+#[cfg(not(feature = "test-hooks"))]
 use self::forward::{
     chunked_prefill, forward_inner, forward_pre_norm_inner, project_logits_from_hidden,
 };
-#[cfg(test)]
-use self::mtp::DenseMtpStepper;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) use self::mtp::Qwen35Decode;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use self::mtp::{DenseMtpStepper, Qwen35Decode};
+#[cfg(not(feature = "test-hooks"))]
 use self::paged_backend::{Qwen35PrefixState, StreamSender};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use self::paged_backend::{Qwen35PrefixState, StreamSender};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use self::state::{
+    DenseGdnCheckpointStoreTrace, DenseGdnHistoryCheckpoint, DenseGdnPrefixCheckpoint,
+    DenseGdnPrefixPreparation, ParkedBarrierSession, TokenPrefixMismatchTrace,
+    apply_qwen35_dense_planned_decoder, arrays_bits_equal_for_test,
+    clone_dense_linear_layer_caches, constrain_paged_context_params, dense_paged_frontier_skew,
+    dense_paged_linear_caches_ready, fresh_dense_layer_caches, qwen35_dense_media_plan,
+    qwen35_dense_session_media, qwen35_dense_session_media_matches_payloads,
+    qwen35_dense_vision_active, token_prefix_mismatch_trace,
+};
+#[cfg(not(feature = "test-hooks"))]
 use self::state::{
     DenseGdnCheckpointStoreTrace, DenseGdnHistoryCheckpoint, DenseGdnPrefixCheckpoint,
     DenseGdnPrefixPreparation, ParkedBarrierSession, apply_qwen35_dense_planned_decoder,
@@ -114,6 +192,7 @@ use self::state::{
     fresh_dense_layer_caches, qwen35_dense_media_plan, qwen35_dense_session_media,
     qwen35_dense_session_media_matches_payloads,
 };
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) use self::state::{
     TokenPrefixMismatchTrace, arrays_bits_equal_for_test, constrain_paged_context_params,
     qwen35_dense_vision_active, token_prefix_mismatch_trace,
@@ -121,12 +200,27 @@ pub(crate) use self::state::{
 use crate::engine::scheduler::context_output_budget;
 use crate::vision::qwen::cache::{VisionCache, VisionCacheInner};
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) type Qwen35SchedulerState =
     crate::engine::hybrid_scheduler::HybridSchedulerState<Qwen35Inner>;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub type Qwen35SchedulerState = crate::engine::hybrid_scheduler::HybridSchedulerState<Qwen35Inner>;
 
 /// The text admission width a dense or MoE load reports to the server:
 /// the decode lanes its plan granted (`lanes`).
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn qwen35_max_concurrent_sequences(paged_active: bool, lanes: u32) -> u32 {
+    qwen35_max_concurrent_sequences_impl(paged_active, lanes)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn qwen35_max_concurrent_sequences(paged_active: bool, lanes: u32) -> u32 {
+    qwen35_max_concurrent_sequences_impl(paged_active, lanes)
+}
+
+fn qwen35_max_concurrent_sequences_impl(paged_active: bool, lanes: u32) -> u32 {
     if paged_active && !Qwen35SchedulerState::force_serial() {
         crate::engine::hybrid_scheduler::scheduler_max_num_seqs_for(lanes as usize) as u32
     } else {
@@ -141,281 +235,287 @@ pub(crate) fn qwen35_max_concurrent_sequences(paged_active: bool, lanes: u32) ->
 // directly.
 pub(crate) use crate::engine::compiled_lock::QWEN35_MODEL_ID_COUNTER;
 
-#[cfg(test)]
-mod paged_context_capacity_tests;
-
 /// Internal model state owned exclusively by the dedicated model thread.
 ///
 /// No `Arc<RwLock<>>` — the model thread has sole ownership of all inference
 /// and training state. Training commands are routed via `TrainingDispatch`.
-pub(crate) struct Qwen35Inner {
-    pub(crate) config: Qwen3_5Config,
-    /// MoE-specific parameters when this instance backs a `Qwen3_5MoeModel`;
-    /// `None` for dense Qwen3.5 / Qwen3.8 models.
-    pub(crate) moe_config: Option<super::config::Qwen35MoeParams>,
-    /// Preserves row-exact quantized matmul semantics in batched MoE decode
-    /// waves when quantized weights are sensitive to 1-ULP router input deltas.
-    pub(crate) row_exact_decode_projections: bool,
-    /// Adaptive GPU verify-row budget tracker used by MoE DFlash2 decode.
-    pub(crate) dflash2_verify_budget: super::verify_budget::VerifyBudget,
-    /// The in-flight turn's cooperative-cancel flag, installed by the
-    /// sync and streaming session wrappers via
-    /// [`ChatBackend::set_turn_cancel_flag`] and cleared (`None`) in their
-    /// turn epilogue on every exit path.
-    /// Threaded into the engine AR prefill chunk loops (flat
-    /// `chunked_prefill` from `ChatBackend::prefill`, paged
-    /// `run_paged_prefill_chunk_with_size` from
-    /// `PagedBackend::paged_prefill`); a set flag aborts at the next
-    /// chunk boundary with the distinguished `"prefill cancelled"` error,
-    /// riding the engine's fail-closed prefill-`Err` arms. The family's MTP,
-    /// vision, hidden-state replay, and GDN replay cores thread the same flag;
-    /// single-shot prefills remain the documented residual window.
-    pub(crate) turn_cancel: Option<Arc<AtomicBool>>,
-    /// Turn-constant layer classification (`Linear` vs `FullAttentionPaged`),
-    /// computed once in [`Self::new`] instead of re-derived on every paged
-    /// decode step. Pure function of the immutable `config`. Mirrors the
-    /// `Gemma4Inner::layer_kinds` caching pattern.
-    pub(crate) layer_kinds: Vec<crate::models::qwen3_5::decoder_layer::Qwen3_5LayerKind>,
-    pub(crate) embedding: Embedding,
-    pub(crate) layers: Vec<DecoderLayer>,
-    pub(crate) final_norm: RMSNorm,
-    pub(crate) lm_head: Option<LinearProj>,
-    pub(crate) clef_head: Option<crate::models::clef::head::JointHead>,
-    pub(crate) clairic_head: Option<crate::models::clairic::head::ClairicHead>,
-    pub(crate) clairic_grammar: Option<Arc<mlx_clairic::grammar::GrammarEngine>>,
-    pub(crate) clairic_multimodal: crate::models::qwen3_5::config::Qwen3_5MultimodalTokens,
-    pub(crate) clairic_profile: Option<mlx_clairic::profile::ClairicProfile>,
-    pub(crate) clairic_cache: crate::models::clairic::persistent_cache::ClairicPersistentCache,
-    pub(crate) prism_hadamard: Option<crate::quant::prism_hadamard::PrismHadamardRuntime>,
-    /// Optional external DFlash2 companion. When installed it takes
-    /// precedence over the target checkpoint's inline one-layer MTP head.
-    pub(crate) dflash2: Option<crate::models::qwen3_5::dflash2::DFlash2Model>,
-    pub(crate) dflash2_context: Option<crate::models::qwen3_5::dflash2::DFlash2ContextCache>,
-    pub(crate) dflash2_turn_state: Option<crate::models::qwen3_5::dflash2_turn::DFlash2TurnState>,
-    /// The DFlash2 stepper's lane while its verify's claim may suspend it.
-    pub(crate) dflash2_lane: Option<crate::models::qwen3_5::dflash2_decode::DFlash2Lane>,
-    /// The serial text decode running, which a host refusal suspends.
-    pub(crate) serial_decode: Option<crate::models::qwen3_5::dflash2_turn::SerialDecode>,
-    pub(crate) dflash2_prefix: PrefixTracker,
-    pub(crate) dflash2_states: crate::models::qwen3_5::dflash2_state::paged::DFlash2States,
-    /// Scheduled DFlash2 lanes that reach verify in one step run one verify
-    /// wave (`scheduled_dflash2::run_wave`); decided at the draft's load.
-    pub(crate) dflash2_wave_ready: bool,
-    /// Scheduled prefill units between their passes, by sequence.
-    pub(crate) prefill_runs:
-        std::collections::HashMap<u32, crate::models::qwen3_5::dflash2_turn::ScheduledDraftRun>,
-    /// The last launch's measured layer times.
-    pub(crate) prefill_pass_rates: crate::models::qwen3_5::paged_forward::PassRates,
-    /// The one clock the allocator, the DFlash2 store, the GDN ladder and
-    /// history entries and the scheduler's idle owners stamp with.
-    pub(crate) cache_recency: Arc<mlx_paged_attn::CacheRecency>,
-    /// The load's memory plan; `None` when the working set is unreadable
-    /// or the load serves no planned lane.
-    pub(crate) memory_plan: Option<crate::engine::memory_plan::MemoryPlan>,
-    /// This model's registration with the memory governor, from its paged
-    /// pool's load to its drop.
-    pub(crate) memory_registration: Option<crate::engine::governor::governor::ModelGuard<'static>>,
-    /// `--max-memory`: it only lowers the automatic hard budget.
-    pub(crate) max_memory_bytes: Option<u64>,
-    /// The load's SSD tier options; a model built without a load keeps none.
-    pub(crate) disk_options: crate::disk_tier::DiskTierOptions,
-    /// `--max-context`: the context every turn may hold, at most the plan's.
-    pub(crate) max_context: Option<u32>,
-    /// `--decode-share` (Splash `EngineConfig::decodeShare`).
-    pub(crate) decode_share: f64,
-    /// `--activations` (Splash `Int8Activations`): the paged pool's
-    /// attention scores INT8 queries where that is faster.
-    pub(crate) activations: crate::transformer::Activations,
-    /// The GGUF planes attached to this load's projections: the attached
-    /// plan, on the product walk.
-    pub(crate) planes: Option<crate::utils::gguf_planes::PlanesPlan>,
-    /// Same latch for the compiled CLEF decide backbone. Per-model state
-    /// (not thread-local) so it sticks regardless of which thread runs
-    /// `decide_clef`.
-    pub(crate) clef_compiled_decide_disabled: bool,
-    /// Prompt lengths already given a compiled decide tape. `shapeless =
-    /// false` keys the C++ compile cache per T with no eviction; the set
-    /// caps the number of distinct tapes a model accumulates — further
-    /// lengths take the eager backbone.
-    pub(crate) clef_compiled_decide_shapes: std::collections::HashSet<i64>,
-    /// Cached detached `(conv_dtype, conv_zero, state_zero)` pair reused across
-    /// stateless `decide_clef` CUDA calls so linear layers avoid reallocating
-    /// and sync-evaluating fresh zero states on every request. Safe to share
-    /// because `decide_clef` passes clones in fresh 2-slot `ArraysCache::new(2)`
-    /// (no slot-2 `state_dst`) and retaining a reference here prevents donation.
-    pub(crate) clef_cuda_gdn_zeros: Option<(crate::array::DType, MxArray, MxArray)>,
-    pub(crate) caches: Option<Vec<Qwen3_5LayerCache>>,
-    pub(crate) tokenizer: Option<Arc<Qwen3Tokenizer>>,
-    pub(crate) vision_encoder: Option<Arc<QwenVisionEncoder>>,
-    pub(crate) image_processor: Option<Arc<QwenImageProcessor>>,
-    pub(crate) spatial_merge_size: Option<i32>,
-    pub(crate) vision_cache: VisionCache,
-    pub(crate) cached_token_history: Vec<u32>,
-    pub(crate) cached_image_key: Option<u64>,
-    /// Absolute expanded-token positions paired with all four per-image digest
-    /// words for the live paged request. These keys must remain attached to
-    /// the image-conditioned prefix when a later text turn extends it and
-    /// re-finalizes the request in the shared prefix cache.
-    pub(crate) cached_paged_image_token_positions: Vec<(u32, u64)>,
-    pub(crate) cached_rope_deltas: Option<i32>,
-    /// Optional block-boundary tracker installed by `vision_paged_turn_core`
-    /// during DFlash2 decode so turn-end `Ordinary` image-keyed states cover
-    /// all full blocks of `prompt + reply`.
-    pub(crate) dflash2_decode_boundary_tracker:
-        Option<crate::models::qwen3_5::dflash2_decode::DecodeBoundaryTracker>,
-    /// Latest full-block snapshot (`linear` + `DraftContextWindow`) produced
-    /// by `dflash2_decode_boundary_tracker` when DFlash2 decode finishes.
-    pub(crate) dflash2_turn_end_snapshot:
-        Option<crate::models::qwen3_5::dflash2_decode::TurnEndBoundarySnapshot>,
-    pub(crate) model_id: u64,
-    active_cache_owner_id: String,
-    gdn_root_cache_owner_id: Option<String>,
-    gdn_root_cache_owner_is_explicit: bool,
-    gdn_prefix_checkpoints: VecDeque<DenseGdnPrefixCheckpoint>,
-    gdn_last_history_checkpoint: Option<DenseGdnHistoryCheckpoint>,
-    /// The replay point each running turn restored from (Splash
-    /// `StateCache::useState`): no reclaim unit until its use ends.
-    gdn_in_use: HashMap<SeqId, crate::engine::governor::ledger::UnitKey>,
-    /// Set by the GDN lookups on a hit; the prepare moves it into
-    /// `gdn_in_use`.
-    gdn_restored_from: Option<crate::engine::governor::ledger::UnitKey>,
-    /// The finishing paged turn's sequence, read before its request is
-    /// released: the history save ends its replay-point use on every
-    /// terminal path (Splash `Engine::release`).
-    paged_turn_seq: Option<SeqId>,
-    /// Set when the infallible [`PagedBackend::finalize_paged_turn`] hook could
-    /// not register or release the adapter request. The engine calls
-    /// `save_paged_history` immediately afterwards, so that save must consume
-    /// this latch and refuse to republish placeholder-token history as a live
-    /// image-derived session.
-    paged_finalize_failed: bool,
-    /// Block-paged KV adapter (vLLM-style refcounted prefix cache) for
-    /// full-attention layers.
-    ///
-    /// Built at load on Metal; `None` off Metal. When
-    /// `Some(...)`, full-attention layers route through this adapter
-    /// while linear-attention (GDN) layers stay on
-    /// `Qwen3_5LayerCache::Linear` with no cross-request prefix reuse.
-    /// Paged turns run the pure-Rust eager paged forward
-    /// (`paged_forward::run_paged_prefill_chunk` / `run_paged_decode_step`).
-    pub(crate) paged_adapter: Option<PagedKVCacheAdapter>,
-    /// Request-keyed GDN state for the hybrid scheduler lane. Full-attention
-    /// K/V remains in `paged_adapter`; each table value contains only the
-    /// corresponding request's two GDN arrays at every linear layer.
-    ///
-    /// The table caps live units at the plan's decode lanes (at most
-    /// eight). One state may be temporarily
-    /// activated in `caches` for serial prefill/finalization, so activation
-    /// first parks the previous owner and then removes the next owner from the
-    /// table. Batched decode parks the active owner and stacks table rows.
-    pub(crate) scheduled_recurrent: RecurrentStateTable<Vec<Qwen3_5LayerCache>>,
-    scheduled_mtp: crate::models::qwen3_5::scheduled_mtp::ScheduledMtpState,
-    pub(crate) active_scheduled_seq: Option<SeqId>,
-    /// Stashed barrier seq 0 live session state while scheduled text sequences
-    /// (`seq_id != 0`) borrow `caches`, `cached_token_history`, and history
-    /// checkpoints. Restored before barrier admission so scheduled turns never
-    /// clobber or clear barrier seq 0's live session.
-    parked_barrier_session: Option<ParkedBarrierSession>,
-    /// One-shot staged DFlash2 restore verified and claimed BEFORE releasing
-    /// live image seq 0, consumed immediately by `prime_dspark_prefix_state`.
-    pub(crate) pending_image_dflash2_restore:
-        Option<crate::models::qwen3_5::dflash2_turn::StagedParkedRestore>,
-    /// True while a live image-derived text continuation runs on the live AR
-    /// fallback lane of a DFlash2-loaded model so `PagedBackend` keeps seq 0
-    /// live instead of bouncing back into `prime_dspark_prefix_state`.
-    pub(crate) live_image_ar_turn: bool,
-    /// The engine-computed
-    /// accepted-but-unemitted tail of the most recent PAGED MTP turn. The
-    /// paged epilogues record it (instead of discarding the turn outcome) so
-    /// tests can verify the mid-cycle GDN rewind actually had a tail to act on.
-    pub(crate) paged_mtp_last_rollback_unemitted: usize,
-    /// Count of paged MTP mid-cycle stops whose GDN recurrent state was
-    /// tape-replayed back to the drop-last-of-emitted frontier
-    /// (`DenseMtpStepper::rollback_unemitted`, Paged arm). A rewind path that
-    /// silently goes dead shows up as this staying flat while
-    /// `paged_mtp_gdn_invalidations` climbs.
-    paged_mtp_gdn_rewinds: u64,
-    /// Count of paged GDN invalidations: a failed mid-cycle GDN rewind, or an
-    /// epilogue frontier disagreement that armed `paged_gdn_state_dirty`.
-    paged_mtp_gdn_invalidations: u64,
-    /// Refuse-to-persist latch for the paged dense GDN state. Armed when a
-    /// paged epilogue's frontier check finds the adapter's recorded token
-    /// count disagreeing with the drop-last history it is about to persist.
-    /// While armed: `remember_dense_gdn_history_checkpoint` refuses to store
-    /// (and drops the stale checkpoint), and `prepare_dense_gdn_prefix_state`
-    /// skips every live/history reuse arm, falling to a recompute source
-    /// (checkpoint-ladder replay, cold sidecar, or full GDN re-prefill).
-    /// Cleared after a recompute arm runs and on release/reset. The heal is
-    /// GDN-only — the adapter's content-addressed K/V stays live/registered.
-    paged_gdn_state_dirty: bool,
-    /// Test-only one-shot: force the next epilogue frontier check to report a
-    /// mismatch so the `paged_gdn_state_dirty` refuse-and-heal path can be
-    /// exercised deterministically.
-    paged_gdn_force_mismatch_for_test: bool,
-    /// The arm the most recent `prepare_dense_gdn_prefix_state` resolved to
-    /// (`"live"`, `"last_history"`, …). Test observability only — the trace
-    /// line carrying the same value needs a tracing subscriber to see.
-    pub(crate) last_gdn_prefix_prepare_state: &'static str,
-    /// Training state owned by the model thread.
-    /// Created when `InitTraining` command is received, destroyed when training ends.
-    pub(crate) training_state: Option<crate::training_state::ModelThreadTrainingState>,
-    /// The model's wired residency; `None` for test inners, CLEF and once
-    /// training starts.
-    pub(crate) wired: Option<Arc<crate::stream::WiredResidency>>,
-    /// Optional Multi-Token Prediction head.
-    ///
-    /// Constructed when `config.n_mtp_layers > 0`. The speculative decode loop
-    /// is the only intended caller; the single-token decode path ignores this
-    /// field. Weight loading is performed by `persistence::apply_weights_inner`
-    /// after the main per-layer weights are loaded.
-    pub(crate) mtp: Option<Qwen3_5MTPModule>,
-    /// True only after persistence has seen a complete MTP tensor set and
-    /// applied it to `mtp`. The module may exist from config alone; this
-    /// flag prevents random-init MTP modules from advertising capability.
-    pub(crate) mtp_weights_loaded: bool,
-    /// Aggregated first-draft acceptance counts (accepted / attempted at
-    /// draft slot 0) across completed depth-1 MTP turns, recorded by the
-    /// engine's `run_mtp_turn` end-of-turn hook. The MTP acceptance gate
-    /// ([`Self::mtp_gate_allows`]) disables speculation for the NEXT
-    /// depth-1 turn only when a 95% confidence bound on the aggregate
-    /// rate is below the break-even — so a single undersampled turn or a
-    /// short bad streak from a healthy head cannot wrongly gate. `None`-
-    /// equivalent (attempted == 0) = no history yet (the first turn
-    /// probes), the gate re-probed after
-    /// [`mtp_decode::MTP_ACCEPT_GATE_REPROBE_TURNS`] gated turns, or a
-    /// full session reset cleared it.
-    mtp_draft_accepted: u64,
-    mtp_draft_attempted: u64,
-    /// Consecutive turns the MTP acceptance gate has blocked; after
-    /// [`mtp_decode::MTP_ACCEPT_GATE_REPROBE_TURNS`] gated turns the gate
-    /// re-probes (the aggregate resets to zero) so a later easier turn
-    /// can re-enable speculation.
-    mtp_gated_turns: u32,
-    /// One-shot hint set before `engine::paged_turn::run_paged_turn` when the
-    /// turn plans native paged MTP. Consumed by `PagedBackend::paged_prefill`
-    /// so a cold prefill (`effective_cached_prefix_len == 0`) retains the
-    /// post-`final_norm` prompt hidden states for `begin_mtp_decode`'s
-    /// committed-history prompt seed.
-    pub(crate) want_paged_mtp_prompt_hidden: bool,
-    /// Stashed `(prompt_hidden, prompt_hidden_ids)` captured during
-    /// `PagedBackend::paged_prefill` for `run_paged_speculative_decode`.
-    /// Cleared on speculative admission refusal, turn finalization, abort, and
-    /// cache reset so stale hidden tensors never outlive one turn.
-    pub(crate) pending_prompt_hidden: Option<(MxArray, Vec<u32>)>,
-    /// Whether the CURRENT generic-flow turn is streaming. Set by the
-    /// [`ChatBackend::profiler_label`] hook (the session core calls it
-    /// exactly once per generic-flow turn, before `begin_decode`);
-    /// consumed by [`ChatBackend::begin_decode`]'s
-    /// profiler relabel, which must pick the `chat_*` vs `chat_stream_*`
-    /// label family (`TurnSetup` does not carry streaming-ness).
-    /// Whole-turn override paths (vision/paged/MTP) never consult it.
-    turn_is_streaming: Cell<bool>,
-    /// Sampling + stop-token defaults parsed from the checkpoint's
-    /// `generation_config.json` at load time. Empty for checkpoints that
-    /// ship no such file. Consumed by the [`ChatBackend`] sampling/EOS
-    /// hooks and the raw `generate` loop.
-    gen_defaults: crate::engine::ModelGenerationDefaults,
+mod inner_vis {
+    use super::*;
+    pub struct Qwen35Inner {
+        pub config: Qwen3_5Config,
+        /// MoE-specific parameters when this instance backs a `Qwen3_5MoeModel`;
+        /// `None` for dense Qwen3.5 / Qwen3.8 models.
+        pub moe_config: Option<super::super::config::Qwen35MoeParams>,
+        /// Preserves row-exact quantized matmul semantics in batched MoE decode
+        /// waves when quantized weights are sensitive to 1-ULP router input deltas.
+        pub row_exact_decode_projections: bool,
+        /// Adaptive GPU verify-row budget tracker used by MoE DFlash2 decode.
+        pub dflash2_verify_budget: super::super::verify_budget::VerifyBudget,
+        /// The in-flight turn's cooperative-cancel flag, installed by the
+        /// sync and streaming session wrappers via
+        /// [`ChatBackend::set_turn_cancel_flag`] and cleared (`None`) in their
+        /// turn epilogue on every exit path.
+        /// Threaded into the engine AR prefill chunk loops (flat
+        /// `chunked_prefill` from `ChatBackend::prefill`, paged
+        /// `run_paged_prefill_chunk_with_size` from
+        /// `PagedBackend::paged_prefill`); a set flag aborts at the next
+        /// chunk boundary with the distinguished `"prefill cancelled"` error,
+        /// riding the engine's fail-closed prefill-`Err` arms. The family's MTP,
+        /// vision, hidden-state replay, and GDN replay cores thread the same flag;
+        /// single-shot prefills remain the documented residual window.
+        pub turn_cancel: Option<Arc<AtomicBool>>,
+        /// Turn-constant layer classification (`Linear` vs `FullAttentionPaged`),
+        /// computed once in [`Self::new`] instead of re-derived on every paged
+        /// decode step. Pure function of the immutable `config`. Mirrors the
+        /// `Gemma4Inner::layer_kinds` caching pattern.
+        pub layer_kinds: Vec<crate::models::qwen3_5::decoder_layer::Qwen3_5LayerKind>,
+        pub embedding: Embedding,
+        pub layers: Vec<DecoderLayer>,
+        pub final_norm: RMSNorm,
+        pub lm_head: Option<LinearProj>,
+        pub clef_head: Option<crate::models::clef::head::JointHead>,
+        pub clairic_head: Option<crate::models::clairic::head::ClairicHead>,
+        pub clairic_grammar: Option<Arc<mlx_clairic::grammar::GrammarEngine>>,
+        pub clairic_multimodal: crate::models::qwen3_5::config::Qwen3_5MultimodalTokens,
+        pub clairic_profile: Option<mlx_clairic::profile::ClairicProfile>,
+        pub(crate) clairic_cache: crate::models::clairic::persistent_cache::ClairicPersistentCache,
+        pub prism_hadamard: Option<crate::quant::prism_hadamard::PrismHadamardRuntime>,
+        /// Optional external DFlash2 companion. When installed it takes
+        /// precedence over the target checkpoint's inline one-layer MTP head.
+        pub dflash2: Option<crate::models::qwen3_5::dflash2::DFlash2Model>,
+        pub dflash2_context: Option<crate::models::qwen3_5::dflash2::DFlash2ContextCache>,
+        pub dflash2_turn_state: Option<crate::models::qwen3_5::dflash2_turn::DFlash2TurnState>,
+        /// The DFlash2 stepper's lane while its verify's claim may suspend it.
+        pub dflash2_lane: Option<crate::models::qwen3_5::dflash2_decode::DFlash2Lane>,
+        /// The serial text decode running, which a host refusal suspends.
+        pub serial_decode: Option<crate::models::qwen3_5::dflash2_turn::SerialDecode>,
+        pub dflash2_prefix: PrefixTracker,
+        pub dflash2_states: crate::models::qwen3_5::dflash2_state::paged::DFlash2States,
+        /// Scheduled DFlash2 lanes that reach verify in one step run one verify
+        /// wave (`scheduled_dflash2::run_wave`); decided at the draft's load.
+        pub dflash2_wave_ready: bool,
+        /// Scheduled prefill units between their passes, by sequence.
+        pub prefill_runs:
+            std::collections::HashMap<u32, crate::models::qwen3_5::dflash2_turn::ScheduledDraftRun>,
+        /// The last launch's measured layer times.
+        pub prefill_pass_rates: crate::models::qwen3_5::paged_forward::PassRates,
+        /// The one clock the allocator, the DFlash2 store, the GDN ladder and
+        /// history entries and the scheduler's idle owners stamp with.
+        pub cache_recency: Arc<mlx_paged_attn::CacheRecency>,
+        /// The load's memory plan; `None` when the working set is unreadable
+        /// or the load serves no planned lane.
+        pub memory_plan: Option<crate::engine::memory_plan::MemoryPlan>,
+        /// This model's registration with the memory governor, from its paged
+        /// pool's load to its drop.
+        pub memory_registration: Option<crate::engine::governor::governor::ModelGuard<'static>>,
+        /// `--max-memory`: it only lowers the automatic hard budget.
+        pub max_memory_bytes: Option<u64>,
+        /// The load's SSD tier options; a model built without a load keeps none.
+        pub disk_options: crate::disk_tier::DiskTierOptions,
+        /// `--max-context`: the context every turn may hold, at most the plan's.
+        pub max_context: Option<u32>,
+        /// `--decode-share` (Splash `EngineConfig::decodeShare`).
+        pub decode_share: f64,
+        /// `--activations` (Splash `Int8Activations`): the paged pool's
+        /// attention scores INT8 queries where that is faster.
+        pub activations: crate::transformer::Activations,
+        /// The GGUF planes attached to this load's projections: the attached
+        /// plan, on the product walk.
+        pub planes: Option<crate::utils::gguf_planes::PlanesPlan>,
+        /// Same latch for the compiled CLEF decide backbone. Per-model state
+        /// (not thread-local) so it sticks regardless of which thread runs
+        /// `decide_clef`.
+        pub clef_compiled_decide_disabled: bool,
+        /// Prompt lengths already given a compiled decide tape. `shapeless =
+        /// false` keys the C++ compile cache per T with no eviction; the set
+        /// caps the number of distinct tapes a model accumulates — further
+        /// lengths take the eager backbone.
+        pub clef_compiled_decide_shapes: std::collections::HashSet<i64>,
+        /// Cached detached `(conv_dtype, conv_zero, state_zero)` pair reused across
+        /// stateless `decide_clef` CUDA calls so linear layers avoid reallocating
+        /// and sync-evaluating fresh zero states on every request. Safe to share
+        /// because `decide_clef` passes clones in fresh 2-slot `ArraysCache::new(2)`
+        /// (no slot-2 `state_dst`) and retaining a reference here prevents donation.
+        pub clef_cuda_gdn_zeros: Option<(crate::array::DType, MxArray, MxArray)>,
+        pub caches: Option<Vec<Qwen3_5LayerCache>>,
+        pub tokenizer: Option<Arc<Qwen3Tokenizer>>,
+        pub vision_encoder: Option<Arc<QwenVisionEncoder>>,
+        pub image_processor: Option<Arc<QwenImageProcessor>>,
+        pub spatial_merge_size: Option<i32>,
+        pub vision_cache: VisionCache,
+        pub cached_token_history: Vec<u32>,
+        pub cached_image_key: Option<u64>,
+        /// Absolute expanded-token positions paired with all four per-image digest
+        /// words for the live paged request. These keys must remain attached to
+        /// the image-conditioned prefix when a later text turn extends it and
+        /// re-finalizes the request in the shared prefix cache.
+        pub cached_paged_image_token_positions: Vec<(u32, u64)>,
+        pub cached_rope_deltas: Option<i32>,
+        /// Optional block-boundary tracker installed by `vision_paged_turn_core`
+        /// during DFlash2 decode so turn-end `Ordinary` image-keyed states cover
+        /// all full blocks of `prompt + reply`.
+        pub dflash2_decode_boundary_tracker:
+            Option<crate::models::qwen3_5::dflash2_decode::DecodeBoundaryTracker>,
+        /// Latest full-block snapshot (`linear` + `DraftContextWindow`) produced
+        /// by `dflash2_decode_boundary_tracker` when DFlash2 decode finishes.
+        pub dflash2_turn_end_snapshot:
+            Option<crate::models::qwen3_5::dflash2_decode::TurnEndBoundarySnapshot>,
+        pub model_id: u64,
+        pub active_cache_owner_id: String,
+        pub gdn_root_cache_owner_id: Option<String>,
+        pub gdn_root_cache_owner_is_explicit: bool,
+        pub gdn_prefix_checkpoints: VecDeque<DenseGdnPrefixCheckpoint>,
+        pub gdn_last_history_checkpoint: Option<DenseGdnHistoryCheckpoint>,
+        /// The replay point each running turn restored from (Splash
+        /// `StateCache::useState`): no reclaim unit until its use ends.
+        pub gdn_in_use: HashMap<SeqId, crate::engine::governor::ledger::UnitKey>,
+        /// Set by the GDN lookups on a hit; the prepare moves it into
+        /// `gdn_in_use`.
+        pub gdn_restored_from: Option<crate::engine::governor::ledger::UnitKey>,
+        /// The finishing paged turn's sequence, read before its request is
+        /// released: the history save ends its replay-point use on every
+        /// terminal path (Splash `Engine::release`).
+        pub paged_turn_seq: Option<SeqId>,
+        /// Set when the infallible [`PagedBackend::finalize_paged_turn`] hook could
+        /// not register or release the adapter request. The engine calls
+        /// `save_paged_history` immediately afterwards, so that save must consume
+        /// this latch and refuse to republish placeholder-token history as a live
+        /// image-derived session.
+        pub paged_finalize_failed: bool,
+        /// Block-paged KV adapter (vLLM-style refcounted prefix cache) for
+        /// full-attention layers.
+        ///
+        /// Built at load on Metal; `None` off Metal. When
+        /// `Some(...)`, full-attention layers route through this adapter
+        /// while linear-attention (GDN) layers stay on
+        /// `Qwen3_5LayerCache::Linear` with no cross-request prefix reuse.
+        /// Paged turns run the pure-Rust eager paged forward
+        /// (`paged_forward::run_paged_prefill_chunk` / `run_paged_decode_step`).
+        pub paged_adapter: Option<PagedKVCacheAdapter>,
+        /// Request-keyed GDN state for the hybrid scheduler lane. Full-attention
+        /// K/V remains in `paged_adapter`; each table value contains only the
+        /// corresponding request's two GDN arrays at every linear layer.
+        ///
+        /// The table caps live units at the plan's decode lanes (at most
+        /// eight). One state may be temporarily
+        /// activated in `caches` for serial prefill/finalization, so activation
+        /// first parks the previous owner and then removes the next owner from the
+        /// table. Batched decode parks the active owner and stacks table rows.
+        pub scheduled_recurrent: RecurrentStateTable<Vec<Qwen3_5LayerCache>>,
+        pub scheduled_mtp: crate::models::qwen3_5::scheduled_mtp::ScheduledMtpState,
+        pub active_scheduled_seq: Option<SeqId>,
+        /// Stashed barrier seq 0 live session state while scheduled text sequences
+        /// (`seq_id != 0`) borrow `caches`, `cached_token_history`, and history
+        /// checkpoints. Restored before barrier admission so scheduled turns never
+        /// clobber or clear barrier seq 0's live session.
+        pub parked_barrier_session: Option<ParkedBarrierSession>,
+        /// One-shot staged DFlash2 restore verified and claimed BEFORE releasing
+        /// live image seq 0, consumed immediately by `prime_dspark_prefix_state`.
+        pub pending_image_dflash2_restore:
+            Option<crate::models::qwen3_5::dflash2_turn::StagedParkedRestore>,
+        /// True while a live image-derived text continuation runs on the live AR
+        /// fallback lane of a DFlash2-loaded model so `PagedBackend` keeps seq 0
+        /// live instead of bouncing back into `prime_dspark_prefix_state`.
+        pub live_image_ar_turn: bool,
+        /// The engine-computed
+        /// accepted-but-unemitted tail of the most recent PAGED MTP turn. The
+        /// paged epilogues record it (instead of discarding the turn outcome) so
+        /// tests can verify the mid-cycle GDN rewind actually had a tail to act on.
+        pub paged_mtp_last_rollback_unemitted: usize,
+        /// Count of paged MTP mid-cycle stops whose GDN recurrent state was
+        /// tape-replayed back to the drop-last-of-emitted frontier
+        /// (`DenseMtpStepper::rollback_unemitted`, Paged arm). A rewind path that
+        /// silently goes dead shows up as this staying flat while
+        /// `paged_mtp_gdn_invalidations` climbs.
+        pub paged_mtp_gdn_rewinds: u64,
+        /// Count of paged GDN invalidations: a failed mid-cycle GDN rewind, or an
+        /// epilogue frontier disagreement that armed `paged_gdn_state_dirty`.
+        pub paged_mtp_gdn_invalidations: u64,
+        /// Refuse-to-persist latch for the paged dense GDN state. Armed when a
+        /// paged epilogue's frontier check finds the adapter's recorded token
+        /// count disagreeing with the drop-last history it is about to persist.
+        /// While armed: `remember_dense_gdn_history_checkpoint` refuses to store
+        /// (and drops the stale checkpoint), and `prepare_dense_gdn_prefix_state`
+        /// skips every live/history reuse arm, falling to a recompute source
+        /// (checkpoint-ladder replay, cold sidecar, or full GDN re-prefill).
+        /// Cleared after a recompute arm runs and on release/reset. The heal is
+        /// GDN-only — the adapter's content-addressed K/V stays live/registered.
+        pub paged_gdn_state_dirty: bool,
+        /// Test-only one-shot: force the next epilogue frontier check to report a
+        /// mismatch so the `paged_gdn_state_dirty` refuse-and-heal path can be
+        /// exercised deterministically.
+        pub paged_gdn_force_mismatch_for_test: bool,
+        /// The arm the most recent `prepare_dense_gdn_prefix_state` resolved to
+        /// (`"live"`, `"last_history"`, …). Test observability only — the trace
+        /// line carrying the same value needs a tracing subscriber to see.
+        pub last_gdn_prefix_prepare_state: &'static str,
+        /// Training state owned by the model thread.
+        /// Created when `InitTraining` command is received, destroyed when training ends.
+        pub training_state: Option<crate::training_state::ModelThreadTrainingState>,
+        /// The model's wired residency; `None` for test inners, CLEF and once
+        /// training starts.
+        pub wired: Option<Arc<crate::stream::WiredResidency>>,
+        /// Optional Multi-Token Prediction head.
+        ///
+        /// Constructed when `config.n_mtp_layers > 0`. The speculative decode loop
+        /// is the only intended caller; the single-token decode path ignores this
+        /// field. Weight loading is performed by `persistence::apply_weights_inner`
+        /// after the main per-layer weights are loaded.
+        pub mtp: Option<Qwen3_5MTPModule>,
+        /// True only after persistence has seen a complete MTP tensor set and
+        /// applied it to `mtp`. The module may exist from config alone; this
+        /// flag prevents random-init MTP modules from advertising capability.
+        pub mtp_weights_loaded: bool,
+        /// Aggregated first-draft acceptance counts (accepted / attempted at
+        /// draft slot 0) across completed depth-1 MTP turns, recorded by the
+        /// engine's `run_mtp_turn` end-of-turn hook. The MTP acceptance gate
+        /// ([`Self::mtp_gate_allows`]) disables speculation for the NEXT
+        /// depth-1 turn only when a 95% confidence bound on the aggregate
+        /// rate is below the break-even — so a single undersampled turn or a
+        /// short bad streak from a healthy head cannot wrongly gate. `None`-
+        /// equivalent (attempted == 0) = no history yet (the first turn
+        /// probes), the gate re-probed after
+        /// [`mtp_decode::MTP_ACCEPT_GATE_REPROBE_TURNS`] gated turns, or a
+        /// full session reset cleared it.
+        pub mtp_draft_accepted: u64,
+        pub mtp_draft_attempted: u64,
+        /// Consecutive turns the MTP acceptance gate has blocked; after
+        /// [`mtp_decode::MTP_ACCEPT_GATE_REPROBE_TURNS`] gated turns the gate
+        /// re-probes (the aggregate resets to zero) so a later easier turn
+        /// can re-enable speculation.
+        pub mtp_gated_turns: u32,
+        /// One-shot hint set before `engine::paged_turn::run_paged_turn` when the
+        /// turn plans native paged MTP. Consumed by `PagedBackend::paged_prefill`
+        /// so a cold prefill (`effective_cached_prefix_len == 0`) retains the
+        /// post-`final_norm` prompt hidden states for `begin_mtp_decode`'s
+        /// committed-history prompt seed.
+        pub want_paged_mtp_prompt_hidden: bool,
+        /// Stashed `(prompt_hidden, prompt_hidden_ids)` captured during
+        /// `PagedBackend::paged_prefill` for `run_paged_speculative_decode`.
+        /// Cleared on speculative admission refusal, turn finalization, abort, and
+        /// cache reset so stale hidden tensors never outlive one turn.
+        pub pending_prompt_hidden: Option<(MxArray, Vec<u32>)>,
+        /// Whether the CURRENT generic-flow turn is streaming. Set by the
+        /// [`ChatBackend::profiler_label`] hook (the session core calls it
+        /// exactly once per generic-flow turn, before `begin_decode`);
+        /// consumed by [`ChatBackend::begin_decode`]'s
+        /// profiler relabel, which must pick the `chat_*` vs `chat_stream_*`
+        /// label family (`TurnSetup` does not carry streaming-ness).
+        /// Whole-turn override paths (vision/paged/MTP) never consult it.
+        pub turn_is_streaming: Cell<bool>,
+        /// Sampling + stop-token defaults parsed from the checkpoint's
+        /// `generation_config.json` at load time. Empty for checkpoints that
+        /// ship no such file. Consumed by the [`ChatBackend`] sampling/EOS
+        /// hooks and the raw `generate` loop.
+        pub gen_defaults: crate::engine::ModelGenerationDefaults,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use inner_vis::Qwen35Inner;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use inner_vis::Qwen35Inner;
 
 /// Test-only between-turn snapshot of the paged-MTP GDN bookkeeping, read via
 /// [`Qwen35FamilyCommand::MtpPagedGdnStateForTest`]. Serialized behind the model thread,
@@ -441,9 +541,6 @@ pub struct MtpPagedGdnStateForTest {
     /// The arm the most recent `prepare_dense_gdn_prefix_state` resolved to.
     pub last_prefix_prepare_state: &'static str,
 }
-
-#[cfg(test)]
-mod qwen35_param_resolution_tests;
 
 #[napi(object)]
 #[derive(Debug, Clone, Default)]
@@ -505,7 +602,26 @@ impl Qwen35LoadOptions {
         self.disk_tier_with_env(label, env.as_deref())
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn disk_tier_with_env(
+        &self,
+        label: &str,
+        env_value: Option<&str>,
+    ) -> Result<crate::disk_tier::DiskTierOptions> {
+        self.disk_tier_with_env_inner(label, env_value)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn disk_tier_with_env(
+        &self,
+        label: &str,
+        env_value: Option<&str>,
+    ) -> Result<crate::disk_tier::DiskTierOptions> {
+        self.disk_tier_with_env_inner(label, env_value)
+    }
+
+    fn disk_tier_with_env_inner(
         &self,
         label: &str,
         env_value: Option<&str>,
@@ -1029,41 +1145,50 @@ crate::models::chat_napi::chat_napi_surface! {
     ts_stream_continue_tool: "messages: ChatMessage[], config: ChatConfig | null, callback: (err: Error | null, chunk: ChatStreamChunk) => void",
 }
 
-#[cfg(test)]
-mod paged_construction_tests;
+/// Non-test helpers retained for remaining in-crate `engine/` tests and shared
+/// with `mlx-core-tests` under `test-hooks`.
+#[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(not(test), allow(dead_code, clippy::unwrap_used, clippy::expect_used))]
+#[doc(hidden)]
+pub mod dflash2_park_tests {
+    use super::*;
 
-#[cfg(test)]
-mod eval_teacher_forced_tests;
+    pub type Probe = Arc<dyn Fn(u32) -> std::result::Result<u32, String> + Send + Sync>;
 
-#[cfg(test)]
-mod layer_kinds_cache_tests;
+    /// Swaps the model's pool for one of `initial` blocks that grows to `max`,
+    /// its allocator on the model's clock, with `probe` as the grow probe.
+    pub fn install_pool(
+        inner: &mut Qwen35Inner,
+        initial: u32,
+        max: u32,
+        probe: Probe,
+    ) -> Result<()> {
+        inner.paged_adapter = None;
+        inner.initialize_paged_adapter()?;
+        let adapter = inner.paged_adapter.take().expect("paged adapter");
+        let block_size = adapter.block_size();
+        let pool = adapter.layer_kv_pool();
+        let (config, dtype) = (pool.config().clone(), pool.cache_dtype());
+        drop(adapter);
+        let pool = mlx_paged_attn::LayerKVPool::new(config, initial, max, dtype)
+            .map_err(Error::from_reason)?;
+        let allocator = Arc::new(std::sync::Mutex::new(
+            mlx_paged_attn::BlockAllocator::with_recency(
+                initial,
+                max,
+                block_size,
+                Arc::clone(&inner.cache_recency),
+            ),
+        ));
+        let mut adapter = PagedKVCacheAdapter::new(allocator, Arc::new(pool), block_size)
+            .map_err(Error::from_reason)?;
+        adapter.set_grow_headroom_probe_override(Some(probe));
+        inner.paged_adapter = Some(adapter);
+        inner.sync_gdn_state_marks();
+        Ok(())
+    }
 
-#[cfg(test)]
-mod paged_gdn_frontier_tests;
-
-#[cfg(test)]
-mod mtp_gate_state_tests;
-
-#[cfg(test)]
-pub(crate) mod dflash2_park_tests;
-
-#[cfg(test)]
-mod lane_state_tests;
-
-#[cfg(test)]
-mod moe_paged_tests;
-
-#[cfg(test)]
-mod mask_free_full_attention_parity_tests;
-
-#[cfg(test)]
-mod moe_eval_teacher_forced_tests;
-
-#[cfg(test)]
-mod moe_paged_speculative_routing_tests;
-
-#[cfg(test)]
-mod prefix_anchor_tests;
-
-#[cfg(test)]
-mod scheduled_turn_end_tests;
+    pub fn passing_probe() -> Probe {
+        Arc::new(Ok)
+    }
+}

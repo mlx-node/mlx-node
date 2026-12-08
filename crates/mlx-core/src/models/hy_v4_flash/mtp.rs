@@ -68,7 +68,7 @@ pub enum MtpHeadMode {
     Bf16,
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 thread_local! {
     static TEST_MTP_HEAD: std::cell::Cell<Option<MtpHeadMode>> = const { std::cell::Cell::new(None) };
 }
@@ -91,15 +91,16 @@ pub fn parse_mtp_head_mode(raw: Option<&str>) -> Result<MtpHeadMode> {
 }
 
 pub fn mtp_head_mode() -> Result<MtpHeadMode> {
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     if let Some(m) = TEST_MTP_HEAD.with(std::cell::Cell::get) {
         return Ok(m);
     }
     parse_mtp_head_mode(std::env::var(MTP_HEAD_ENV).ok().as_deref())
 }
 
-#[cfg(test)]
-pub(crate) fn with_mtp_head<T>(mode: MtpHeadMode, f: impl FnOnce() -> T) -> T {
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn with_mtp_head<T>(mode: MtpHeadMode, f: impl FnOnce() -> T) -> T {
     let prev = TEST_MTP_HEAD.with(|c| c.replace(Some(mode)));
     struct Reset(Option<MtpHeadMode>);
     impl Drop for Reset {
@@ -658,7 +659,14 @@ impl KvRows {
         self.buf = buf;
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn is_buf_available(&self) -> bool {
+        self.buf.as_ref().is_none_or(MxArray::is_available)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn is_buf_available(&self) -> bool {
         self.buf.as_ref().is_none_or(MxArray::is_available)
     }
 

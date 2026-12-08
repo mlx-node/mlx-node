@@ -237,3 +237,83 @@ pub(crate) fn q8_prefill_cuda(
         ActiveBackend::MetalGpu | ActiveBackend::Cpu => Ok(None),
     }
 }
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod test_hooks {
+    use super::*;
+
+    pub fn bf16_matmul_few(
+        input: &MxArray,
+        weight: &MxArray,
+        out_features: i64,
+    ) -> Result<Option<MxArray>> {
+        super::bf16_matmul_few(input, weight, out_features)
+    }
+
+    pub fn bf16_gemm_few_pair_cuda(
+        x0: &MxArray,
+        w0: &MxArray,
+        x1: &MxArray,
+        w1: &MxArray,
+    ) -> Result<Option<(MxArray, MxArray)>> {
+        super::bf16_gemm_few_pair_cuda(x0, w0, x1, w1)
+    }
+
+    pub fn affine_bf16_matmul_few(
+        x: &MxArray,
+        weight: &MxArray,
+        scales: &MxArray,
+        biases: Option<&MxArray>,
+        group_size: i32,
+        bits: i32,
+    ) -> Result<Option<MxArray>> {
+        super::affine_bf16_matmul_few(x, weight, scales, biases, group_size, bits)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn affine_bf16_matmul_few_pair_cuda(
+        x0: &MxArray,
+        w0: &MxArray,
+        s0: &MxArray,
+        b0: Option<&MxArray>,
+        x1: &MxArray,
+        w1: &MxArray,
+        s1: &MxArray,
+        b1: Option<&MxArray>,
+        group_size: i32,
+        bits: i32,
+    ) -> Result<Option<(MxArray, MxArray)>> {
+        super::affine_bf16_matmul_few_pair_cuda(x0, w0, s0, b0, x1, w1, s1, b1, group_size, bits)
+    }
+
+    pub fn kquant_matmul_few(
+        x: &MxArray,
+        weight: &MxArray,
+        scales: &MxArray,
+        biases: &MxArray,
+        mode: &str,
+    ) -> Result<Option<MxArray>> {
+        super::kquant_matmul_few(x, weight, scales, biases, mode)
+    }
+
+    pub fn q6k_lm_head_greedy_argmax(
+        x: &MxArray,
+        weight: &MxArray,
+        scales: &MxArray,
+        biases: &MxArray,
+    ) -> Result<Option<(MxArray, MxArray)>> {
+        super::q6k_lm_head_greedy_argmax(x, weight, scales, biases)
+    }
+
+    pub fn q8_prefill_cuda(
+        x: &MxArray,
+        w: &MxArray,
+        scales: &MxArray,
+        biases: Option<&MxArray>,
+        gs_shift: i32,
+        general_bias: bool,
+    ) -> Result<Option<MxArray>> {
+        super::q8_prefill_cuda(x, w, scales, biases, gs_shift, general_bias)
+    }
+}

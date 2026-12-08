@@ -22,7 +22,7 @@ const COPY_DEMAND_SECONDS: f64 = 60.0;
 /// Why an allocation is made: decides the host's rule and what `free` may
 /// take. Floor (load) is a host rule only and takes nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClaimClass {
+pub enum ClaimClass {
     Floor,
     InService,
     Start,
@@ -32,14 +32,14 @@ pub(crate) enum ClaimClass {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NeedTiming {
+pub enum NeedTiming {
     CanWait,
     Immediate,
 }
 
 /// `InUse`: may take what unfinished requests use (Splash `ReclaimClass`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReachClass {
+pub enum ReachClass {
     Ordinary,
     InUse,
 }
@@ -54,7 +54,7 @@ pub struct ClaimRank {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ClaimSpec {
+pub struct ClaimSpec {
     pub cls: ClaimClass,
     /// 0: the engine's own, the host.
     pub request_id: u64,
@@ -65,7 +65,7 @@ pub(crate) struct ClaimSpec {
 
 /// From 1, never reused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct ClaimId(u64);
+pub struct ClaimId(u64);
 
 /// What a refused claim lacks. `bytes` and `host_refused` come from the
 /// admission refused inside its scope; `pages` (blocks) is the caller's
@@ -108,7 +108,7 @@ impl Default for FreeResult {
 
 impl FreeResult {
     /// It gave something: met, or memory, or pages.
-    pub(crate) fn gave(&self) -> bool {
+    pub fn gave(&self) -> bool {
         self.outcome == FreeOutcome::Met
             || self.now_bytes > 0
             || self.later_bytes > 0
@@ -119,7 +119,7 @@ impl FreeResult {
 /// What a source's `take` reports (Splash `VictimSource::take`): Met when
 /// it took something, Pending while a transfer in flight holds the unit,
 /// Short when nothing of it is left.
-pub(crate) type Taken = FreeResult;
+pub type Taken = FreeResult;
 
 /// Splash `MemoryLedger::Order::Stage`. `PassOrConversion` and
 /// `StoreAboveFloor` have no mlx-node units, so they are left out.
@@ -209,7 +209,7 @@ pub struct VictimQuery {
 /// frees (Splash `VictimSource::peek` contract). A source leaves out what
 /// the query's rights do not take (kept prompt, queued chains, resume
 /// point); the ledger leaves out stages the rights exclude.
-pub(crate) trait VictimSource {
+pub trait VictimSource {
     fn units(&self, query: &VictimQuery) -> Vec<Victim>;
     fn take(&mut self, query: &VictimQuery, victim: &Victim) -> Taken;
 }
@@ -224,19 +224,19 @@ pub(crate) trait VictimSource {
 /// and after the image features.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct UnitRuns {
-    pub(crate) ahead: Vec<Victim>,
-    pub(crate) merged: Vec<Victim>,
-    pub(crate) after: Vec<Victim>,
+    pub ahead: Vec<Victim>,
+    pub merged: Vec<Victim>,
+    pub after: Vec<Victim>,
 }
 
 impl UnitRuns {
-    pub(crate) fn into_units(self) -> Vec<Victim> {
+    pub fn into_units(self) -> Vec<Victim> {
         self.merge_into_units(Vec::new())
     }
 
     /// The units with `owners` (stamp order) merged into `merged` by
     /// stamp, a state first on a tie.
-    pub(crate) fn merge_into_units(self, owners: Vec<Victim>) -> Vec<Victim> {
+    pub fn merge_into_units(self, owners: Vec<Victim>) -> Vec<Victim> {
         let mut merged: Vec<(Victim, bool)> = self
             .merged
             .into_iter()
@@ -256,17 +256,17 @@ impl UnitRuns {
 /// `Cache::setWantedChains`): a claim without certain reuse keeps the
 /// states they restore through. Matched by tokens: no salt or image keys.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct WantedChains {
+pub struct WantedChains {
     prompts: Vec<Vec<u32>>,
 }
 
 impl WantedChains {
-    pub(crate) fn new(prompts: Vec<Vec<u32>>) -> Self {
+    pub fn new(prompts: Vec<Vec<u32>>) -> Self {
         Self { prompts }
     }
 
     /// Each waiting prompt as its lookup walks it, the last token left out.
-    pub(crate) fn lookups(&self) -> impl Iterator<Item = &[u32]> {
+    pub fn lookups(&self) -> impl Iterator<Item = &[u32]> {
         self.prompts
             .iter()
             .map(|prompt| &prompt[..prompt.len().saturating_sub(1)])
@@ -274,7 +274,7 @@ impl WantedChains {
 
     /// Whether a state on `tokens` is a replay point a waiting prompt's
     /// lookup restores; the lookup leaves the prompt's last token out.
-    pub(crate) fn keeps(&self, tokens: &[u32]) -> bool {
+    pub fn keeps(&self, tokens: &[u32]) -> bool {
         !tokens.is_empty()
             && self
                 .prompts
@@ -285,7 +285,7 @@ impl WantedChains {
 
 /// What transfers free when they land (Splash `Returning`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Returning {
+pub struct Returning {
     pub landing_bytes: u64,
     pub owed_bytes: u64,
     pub landing_pages: u32,
@@ -307,14 +307,14 @@ impl Returning {
 /// registered pools, `untracked` = the plans' reserves, `cache` = the MLX
 /// free pool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Charge {
+pub struct Charge {
     pub allocated: u64,
     pub untracked: u64,
     pub cache: u64,
 }
 
 impl Charge {
-    pub(crate) fn charged(&self) -> u64 {
+    pub fn charged(&self) -> u64 {
         self.allocated
             .saturating_add(self.untracked)
             .max(self.allocated.saturating_add(self.cache))
@@ -323,7 +323,7 @@ impl Charge {
     /// What clearing the free pool lowers `charged` by, without clearing:
     /// 0 while the pool sits within the untracked reserve, which charges
     /// those bytes already.
-    pub(crate) fn unsized_bytes(&self) -> u64 {
+    pub fn unsized_bytes(&self) -> u64 {
         self.charged()
             .saturating_sub(self.allocated.saturating_add(self.untracked))
     }
@@ -331,7 +331,7 @@ impl Charge {
 
 /// The MLX free pool: the one unit that costs nothing, taken before any
 /// count (Splash `MemoryLedger::takeUnsized`).
-pub(crate) trait FreePool {
+pub trait FreePool {
     fn charge(&self) -> Charge;
     fn clear(&mut self);
 }
@@ -345,21 +345,21 @@ fn take_unsized(pool: &mut dyn FreePool) -> u64 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LackKind {
+pub struct LackKind {
     pub bytes: bool,
     pub host_refused: bool,
     pub pages: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Logged {
+pub struct Logged {
     pub lack: LackKind,
     pub decisions: u8,
 }
 
 /// What the ledger knows of an open claim (Splash `ClaimState`).
 #[derive(Clone, Debug)]
-pub(crate) struct ClaimState {
+pub struct ClaimState {
     pub spec: ClaimSpec,
     /// The registered model whose pool its page needs and holds are in;
     /// 0: none.
@@ -380,7 +380,7 @@ pub(crate) struct ClaimState {
 /// Splash `takeRights`. `StoreAboveFloor`, the pass command, lane
 /// conversion and the next lane's buffers have no mlx-node units; with no
 /// request priority no claim is below a lane.
-pub(crate) fn take_rights(spec: &ClaimSpec, need: &Need, critical: bool) -> TakeRights {
+pub fn take_rights(spec: &ClaimSpec, need: &Need, critical: bool) -> TakeRights {
     if spec.cls == ClaimClass::Floor {
         panic!("a Floor claim takes nothing: the load passes only the host's rule");
     }
@@ -426,10 +426,10 @@ pub(crate) fn take_rights(spec: &ClaimSpec, need: &Need, critical: bool) -> Take
 /// MLX free pool, which the refused allocation reuses in place (Splash
 /// state buffers, `Cache::walkFor` `statesOnly`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Lacking {
-    bytes: u64,
-    pages: u32,
-    in_place: bool,
+pub struct Lacking {
+    pub bytes: u64,
+    pub pages: u32,
+    pub in_place: bool,
 }
 
 impl Lacking {
@@ -447,7 +447,7 @@ impl Lacking {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Took {
+pub struct Took {
     pub source: usize,
     pub key: UnitKey,
     pub bytes: u64,
@@ -455,7 +455,7 @@ pub(crate) struct Took {
 
 /// What the units of a run give: counted (`bound`) or taken (`take`).
 #[derive(Clone, Debug)]
-pub(crate) struct Run {
+pub struct Run {
     pub took: Vec<Took>,
     /// Now and later.
     pub bytes: u64,
@@ -606,7 +606,7 @@ fn bound(sources: &[&mut dyn VictimSource], query: &VictimQuery, lack: &Lacking)
 /// they freed covers the lack. A unit whose take gives nothing is passed
 /// over; once a unit is pending for a claim that waits, nothing past the
 /// writes is taken.
-fn take(sources: &mut [&mut dyn VictimSource], query: &VictimQuery, lack: &Lacking) -> Run {
+pub fn take(sources: &mut [&mut dyn VictimSource], query: &VictimQuery, lack: &Lacking) -> Run {
     let mut order = Order::new(sources, query);
     let mut run = Run::default();
     let mut ceiling = Stage::LaneStart;
@@ -654,12 +654,13 @@ fn take(sources: &mut [&mut dyn VictimSource], query: &VictimQuery, lack: &Lacki
     run
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
 /// The room a `free` or `available` asks with: the governor's room under
 /// its limit (Host passes 0), macOS's critical pressure, and whether a
 /// host-refused need that stays short passes the host (InService).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Room {
+pub struct Room {
     pub bytes: u64,
     pub critical: bool,
     pub exempts: bool,
@@ -667,7 +668,7 @@ pub(crate) struct Room {
 
 /// What `free` reads from the books before it counts and takes.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FreeInputs {
+pub struct FreeInputs {
     pub claim: ClaimId,
     pub spec: ClaimSpec,
     pub need: Need,
@@ -700,7 +701,7 @@ fn held_pages(need_pages: u32, held_bytes: u64, room: u64, page_bytes: u64) -> u
 
 /// `free`'s count and take, over the caller's sources.
 #[derive(Clone, Debug)]
-pub(crate) struct Decision {
+pub struct Decision {
     pub result: FreeResult,
     pub run: Option<Run>,
     /// The count or the take reached a unit that lands later (Splash
@@ -712,7 +713,7 @@ pub(crate) struct Decision {
 /// met when the room covers; pending when what lands covers; else nothing
 /// is taken unless the count covers the lack, and a claim short only by
 /// the room claims ranked above it hold waits.
-pub(crate) fn decide(
+pub fn decide(
     inputs: &FreeInputs,
     room_bytes: u64,
     pool: &mut dyn FreePool,
@@ -848,7 +849,7 @@ pub(crate) fn decide(
 
 /// What `count_available` reads from the books.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct AvailableInputs {
+pub struct AvailableInputs {
     query: VictimQuery,
     held: u64,
     landing: u64,
@@ -857,7 +858,7 @@ pub(crate) struct AvailableInputs {
 /// Splash `MemoryLedger::available` without the books: `free` counted,
 /// taking nothing. The free pool counts as the drop clearing it would
 /// give.
-pub(crate) fn count_available(
+pub fn count_available(
     inputs: &AvailableInputs,
     room_bytes: u64,
     charge: Charge,
@@ -892,7 +893,7 @@ struct Account {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AccountRow {
+pub struct AccountRow {
     pub name: String,
     pub bytes: u64,
 }
@@ -901,7 +902,7 @@ pub(crate) struct AccountRow {
 /// (charged less the others, so the accounts sum to charged), what lands,
 /// and the waiting claims.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct LedgerSnapshot {
+pub struct LedgerSnapshot {
     pub accounts: Vec<AccountRow>,
     pub owed_bytes: u64,
     pub owed_to_claims_bytes: u64,
@@ -910,7 +911,7 @@ pub(crate) struct LedgerSnapshot {
     pub oldest_waiting_ms: f64,
 }
 
-pub(crate) struct Ledger {
+pub struct Ledger {
     claims: BTreeMap<u64, ClaimState>,
     next_claim: u64,
     accounts: Vec<Account>,
@@ -935,7 +936,7 @@ impl Default for Ledger {
 }
 
 impl Ledger {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             claims: BTreeMap::new(),
             next_claim: 1,
@@ -951,44 +952,45 @@ impl Ledger {
         }
     }
 
-    pub(crate) fn pool_releases(&self) -> u64 {
+    pub fn pool_releases(&self) -> u64 {
         self.pool_releases
     }
 
     /// Splash `MemoryLedger::copyDemand`: a `free` reached a unit that frees
     /// memory only once its copy lands within the last
     /// [`COPY_DEMAND_SECONDS`].
-    pub(crate) fn copy_demand(&self, now: f64) -> bool {
+    pub fn copy_demand(&self, now: f64) -> bool {
         self.uncopied_reached
             .is_some_and(|reached| now - reached <= COPY_DEMAND_SECONDS)
     }
 
     /// The control clock waits are dated by.
-    pub(crate) fn set_now(&mut self, seconds: f64) {
+    pub fn set_now(&mut self, seconds: f64) {
         self.now = seconds;
     }
 
     /// The bytes of one KV block of `model`'s pool, in which held bytes are
     /// held as pages.
-    pub(crate) fn set_page_bytes(&mut self, model: u64, bytes: u64) {
+    pub fn set_page_bytes(&mut self, model: u64, bytes: u64) {
         self.page_bytes.insert(model, bytes);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
     /// What transfers return when they land: all of them, and one
     /// request's owed copies.
-    pub(crate) fn set_returning(&mut self, all: ReturningFn, of_request: ReturningForFn) {
+    pub fn set_returning(&mut self, all: ReturningFn, of_request: ReturningForFn) {
         self.returning = Some(all);
         self.returning_for = Some(of_request);
     }
 
-    pub(crate) fn set_decision_log(&mut self, log: LogFn) {
+    pub fn set_decision_log(&mut self, log: LogFn) {
         self.log = Some(log);
     }
 
     /// An account pulled from its owner at each `fill`; accounts of one
     /// name are summed across models.
-    pub(crate) fn add_account(&mut self, model: u64, name: &'static str, current: AccountFn) {
+    pub fn add_account(&mut self, model: u64, name: &'static str, current: AccountFn) {
         self.accounts.push(Account {
             model,
             name,
@@ -998,19 +1000,19 @@ impl Ledger {
 
     /// What `model`'s transfers in flight free when they land, pulled at
     /// each decision.
-    pub(crate) fn add_returning(&mut self, model: u64, returning: ReturningFn) {
+    pub fn add_returning(&mut self, model: u64, returning: ReturningFn) {
         self.returning_models.retain(|(owner, _)| *owner != model);
         self.returning_models.push((model, returning));
     }
 
     /// A model's accounts and page size leave the books.
-    pub(crate) fn remove_model(&mut self, model: u64) {
+    pub fn remove_model(&mut self, model: u64) {
         self.accounts.retain(|account| account.model != model);
         self.returning_models.retain(|(owner, _)| *owner != model);
         self.page_bytes.remove(&model);
     }
 
-    pub(crate) fn open(&mut self, spec: ClaimSpec, model: u64) -> ClaimId {
+    pub fn open(&mut self, spec: ClaimSpec, model: u64) -> ClaimId {
         let id = self.next_claim;
         self.next_claim += 1;
         self.claims.insert(
@@ -1031,7 +1033,7 @@ impl Ledger {
         ClaimId(id)
     }
 
-    pub(crate) fn update(&mut self, claim: ClaimId, spec: ClaimSpec) {
+    pub fn update(&mut self, claim: ClaimId, spec: ClaimSpec) {
         if let Some(state) = self.claims.get_mut(&claim.0) {
             state.spec = spec;
         }
@@ -1039,7 +1041,7 @@ impl Ledger {
 
     /// The latest refusal in the claim's scope; its cause is unknown until
     /// `set_failure`.
-    pub(crate) fn refused(&mut self, claim: ClaimId, need: Need) {
+    pub fn refused(&mut self, claim: ClaimId, need: Need) {
         if let Some(state) = self.claims.get_mut(&claim.0) {
             state.refusal = Need {
                 bytes: need.bytes,
@@ -1050,13 +1052,13 @@ impl Ledger {
         }
     }
 
-    pub(crate) fn set_failure(&mut self, claim: ClaimId, failure: super::governor::Failure) {
+    pub fn set_failure(&mut self, claim: ClaimId, failure: super::governor::Failure) {
         if let Some(state) = self.claims.get_mut(&claim.0) {
             state.failure = Some(failure);
         }
     }
 
-    pub(crate) fn set_waiting(&mut self, claim: ClaimId, waiting: bool) {
+    pub fn set_waiting(&mut self, claim: ClaimId, waiting: bool) {
         let now = self.now;
         if let Some(state) = self.claims.get_mut(&claim.0) {
             if waiting && !state.waiting {
@@ -1066,13 +1068,13 @@ impl Ledger {
         }
     }
 
-    pub(crate) fn set_host_refused_waiting(&mut self, claim: ClaimId, waiting: bool) {
+    pub fn set_host_refused_waiting(&mut self, claim: ClaimId, waiting: bool) {
         if let Some(state) = self.claims.get_mut(&claim.0) {
             state.host_refused_waiting = waiting;
         }
     }
 
-    pub(crate) fn set_host_exempt(&mut self, claim: ClaimId, exempt: bool) {
+    pub fn set_host_exempt(&mut self, claim: ClaimId, exempt: bool) {
         if let Some(state) = self.claims.get_mut(&claim.0) {
             state.host_exempt = exempt;
         }
@@ -1080,30 +1082,31 @@ impl Ledger {
 
     /// An allocation of the claim was granted: what it lacks next logs
     /// afresh.
-    pub(crate) fn granted(&mut self, claim: ClaimId) {
+    pub fn granted(&mut self, claim: ClaimId) {
         if let Some(state) = self.claims.get_mut(&claim.0) {
             state.logged.clear();
         }
     }
 
-    pub(crate) fn close(&mut self, claim: ClaimId) {
+    pub fn close(&mut self, claim: ClaimId) {
         self.claims.remove(&claim.0);
     }
 
-    pub(crate) fn claim(&self, claim: ClaimId) -> Option<&ClaimState> {
+    pub fn claim(&self, claim: ClaimId) -> Option<&ClaimState> {
         self.claims.get(&claim.0)
     }
 
     /// Claims open in `model`'s pool.
-    pub(crate) fn open_claims(&self, model: u64) -> usize {
+    pub fn open_claims(&self, model: u64) -> usize {
         self.claims
             .values()
             .filter(|state| state.model == model)
             .count()
     }
 
-    #[cfg(test)]
-    pub(crate) fn claims(&self) -> impl Iterator<Item = (ClaimId, &ClaimState)> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
+    pub fn claims(&self) -> impl Iterator<Item = (ClaimId, &ClaimState)> {
         self.claims.iter().map(|(id, state)| (ClaimId(*id), state))
     }
 
@@ -1127,7 +1130,7 @@ impl Ledger {
 
     /// What admission holds against an allocation in `claim`'s scope:
     /// waiting claims ranked above it, process-wide (one device).
-    pub(crate) fn held_bytes(&self, claim: ClaimId) -> u64 {
+    pub fn held_bytes(&self, claim: ClaimId) -> u64 {
         self.claims
             .get(&claim.0)
             .map_or(0, |state| self.held_for(&state.spec, Some(claim.0)))
@@ -1150,7 +1153,7 @@ impl Ledger {
     /// The free blocks of `claim`'s model held against a block handed out
     /// in its scope: the pages waiting claims of that model ranked above
     /// it lack, plus the bytes they hold beyond `room` in blocks.
-    pub(crate) fn held_pages(&self, claim: ClaimId, room: u64) -> u32 {
+    pub fn held_pages(&self, claim: ClaimId, room: u64) -> u32 {
         let Some(state) = self.claims.get(&claim.0) else {
             return 0;
         };
@@ -1162,13 +1165,13 @@ impl Ledger {
         )
     }
 
-    pub(crate) fn claim_waiting(&self) -> bool {
+    pub fn claim_waiting(&self) -> bool {
         self.claims.values().any(|state| state.waiting)
     }
 
     /// The bytes the host refused the claims that wait, or whose requests
     /// wait to retry.
-    pub(crate) fn host_refused_waiting_bytes(&self) -> u64 {
+    pub fn host_refused_waiting_bytes(&self) -> u64 {
         self.claims
             .values()
             .filter(|state| {
@@ -1179,7 +1182,7 @@ impl Ledger {
             })
     }
 
-    pub(crate) fn returning(&self) -> Returning {
+    pub fn returning(&self) -> Returning {
         self.returning_models.iter().fold(
             self.returning
                 .as_ref()
@@ -1196,7 +1199,7 @@ impl Ledger {
     }
 
     /// The books `decide` reads.
-    pub(crate) fn free_inputs(&self, claim: ClaimId, need: Need, critical: bool) -> FreeInputs {
+    pub fn free_inputs(&self, claim: ClaimId, need: Need, critical: bool) -> FreeInputs {
         let state = self
             .claims
             .get(&claim.0)
@@ -1220,7 +1223,7 @@ impl Ledger {
     /// wait, Met leaves it (a need met for one allocation does not end the
     /// request's wait for another). A host-refused need that stays short
     /// passes the host when `exempts`.
-    pub(crate) fn record_free(
+    pub fn record_free(
         &mut self,
         inputs: &FreeInputs,
         decision: Decision,
@@ -1294,10 +1297,11 @@ impl Ledger {
         result
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
     /// Splash `MemoryLedger::free`, all three steps on the caller's
     /// thread.
-    pub(crate) fn free(
+    pub fn free(
         &mut self,
         claim: ClaimId,
         need: Need,
@@ -1311,7 +1315,7 @@ impl Ledger {
     }
 
     /// What `count_available` reads from the books.
-    pub(crate) fn available_inputs(
+    pub fn available_inputs(
         &self,
         spec: &ClaimSpec,
         need: Need,
@@ -1335,9 +1339,10 @@ impl Ledger {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
     /// Splash `MemoryLedger::available` on one thread.
-    pub(crate) fn available(
+    pub fn available(
         &self,
         spec: &ClaimSpec,
         need: Need,
@@ -1355,7 +1360,7 @@ impl Ledger {
 
     /// `measured`: accounts the caller read before taking the books' lock
     /// (the MLX free pool).
-    pub(crate) fn fill(&self, charged: u64, measured: &[(&'static str, u64)]) -> LedgerSnapshot {
+    pub fn fill(&self, charged: u64, measured: &[(&'static str, u64)]) -> LedgerSnapshot {
         let mut rows: Vec<AccountRow> = Vec::new();
         let pulled = self
             .accounts
@@ -1457,6 +1462,3 @@ fn decision_line(
     );
     line
 }
-
-#[cfg(test)]
-mod tests;

@@ -308,11 +308,25 @@ impl<S: Stored> States<S> {
         }
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn store(&self) -> &HybridStateStore<Held<S>> {
         &self.store
     }
 
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn store(&self) -> &HybridStateStore<Held<S>> {
+        &self.store
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn store_mut(&mut self) -> &mut HybridStateStore<Held<S>> {
+        &mut self.store
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn store_mut(&mut self) -> &mut HybridStateStore<Held<S>> {
         &mut self.store
     }
 
@@ -746,7 +760,18 @@ pub(crate) fn durable<S>(e: &Entry<S>) -> bool {
 /// its tokens, identical per-block image identity on every block below `depth`,
 /// and either write-path keys (the lineage that wrote them) or the prompt's own
 /// keys on every block below.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn resumes<S>(e: &Entry<S>, prompt: Key<'_>) -> bool {
+    resumes_inner(e, prompt)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn resumes<S>(e: &Entry<S>, prompt: Key<'_>) -> bool {
+    resumes_inner(e, prompt)
+}
+
+fn resumes_inner<S>(e: &Entry<S>, prompt: Key<'_>) -> bool {
     let depth = e.depth();
     let blocks = depth / BLOCK_ROWS;
     depth > 0

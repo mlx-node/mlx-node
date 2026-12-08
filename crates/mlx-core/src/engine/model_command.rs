@@ -59,7 +59,18 @@ impl<C> ModelCommand<C> {
         }
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn as_chat(&self) -> Option<&ChatCmd> {
+        self.as_chat_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn as_chat(&self) -> Option<&ChatCmd> {
+        self.as_chat_inner()
+    }
+
+    fn as_chat_inner(&self) -> Option<&ChatCmd> {
         match self {
             Self::Chat(chat) | Self::PrerenderedChat { cmd: chat, .. } => Some(chat),
             _ => None,
@@ -83,7 +94,14 @@ impl<C> ModelCommand<C> {
         }
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn scheduler_stats(reply: ResponseTx<SchedulerStatsJs>) -> Self {
+        Self::SchedulerStats { reply }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn scheduler_stats(reply: ResponseTx<SchedulerStatsJs>) -> Self {
         Self::SchedulerStats { reply }
     }
 

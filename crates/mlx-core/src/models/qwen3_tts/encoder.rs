@@ -66,12 +66,14 @@ impl Causal {
 }
 const COMPILED_ELU_FN_ID: u64 = 0x7752_0000_0000_0001;
 
-fn elu_eager(x: &MxArray) -> Result<MxArray> {
+#[doc(hidden)]
+pub fn elu_eager(x: &MxArray) -> Result<MxArray> {
     let zero = MxArray::zeros(&[], Some(x.dtype()?))?;
     x.less(&zero)?.where_(&x.exp()?.sub_scalar(1.)?, x)
 }
 
-fn elu(x: &MxArray) -> Result<MxArray> {
+#[doc(hidden)]
+pub fn elu(x: &MxArray) -> Result<MxArray> {
     let mut build =
         |inputs: &[MxArray]| -> Result<Vec<MxArray>> { Ok(vec![elu_eager(&inputs[0])?]) };
     if let Some(mut out) = crate::compiled_graph::invoke_compiled_graph(
@@ -170,7 +172,8 @@ pub struct CodecEncoder {
     max_position_embeddings: usize,
 }
 
-fn validate_audio_length(
+#[doc(hidden)]
+pub fn validate_audio_length(
     samples: usize,
     source_rate: u32,
     target_rate: u32,
@@ -201,7 +204,9 @@ fn validate_encoder_frames(
     Ok(())
 }
 impl CodecEncoder {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+    #[doc(hidden)]
     pub fn load(w: &Weights, config: &CodecConfig) -> Result<Self> {
         let encoder = Self::load_deferred(w, config)?;
         let mut derived = Vec::new();
@@ -349,51 +354,5 @@ impl CodecEncoder {
         let mut codes = self.semantic.encode(&x)?;
         codes.extend(self.acoustic.encode(&x)?);
         MxArray::stack(codes.iter().collect(), Some(2))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{DType, MxArray, elu, elu_eager, validate_audio_length};
-
-    #[test]
-    fn qwen3_tts_reference_context_uses_resampled_encoder_rows() {
-        let limit = 960 * 8000;
-        assert!(validate_audio_length(limit, 24000, 24000, 960, 8000).is_ok());
-        assert_eq!(
-            validate_audio_length(limit + 1, 24000, 24000, 960, 8000)
-                .unwrap_err()
-                .status,
-            napi::Status::InvalidArg
-        );
-        assert!(validate_audio_length(limit * 2 + 1, 48000, 24000, 960, 8000).is_ok());
-        assert!(validate_audio_length(limit * 2 + 2, 48000, 24000, 960, 8000).is_err());
-        assert!(validate_audio_length(usize::MAX, 1, u32::MAX, 960, 8000).is_err());
-        assert!(validate_audio_length(1, 0, 24000, 960, 8000).is_err());
-    }
-
-    #[test]
-    fn qwen3_tts_compiled_elu_preserves_dtype_and_matches_eager() {
-        let vals = [-8.0f32, -2.0, -0.5, -1e-4, 0.0, 1e-4, 0.5, 2.0, 10.0, 100.0];
-        for dtype in [DType::Float32, DType::BFloat16] {
-            let x = MxArray::from_float32(&vals, &[1, 2, 5])
-                .unwrap()
-                .astype(dtype)
-                .unwrap();
-            let got = elu(&x).unwrap();
-            let want = elu_eager(&x).unwrap();
-            assert_eq!(got.dtype().unwrap(), dtype, "elu must preserve {dtype:?}");
-            assert_eq!(
-                got.astype(DType::Float32)
-                    .unwrap()
-                    .to_float32_vec()
-                    .unwrap(),
-                want.astype(DType::Float32)
-                    .unwrap()
-                    .to_float32_vec()
-                    .unwrap(),
-                "compiled elu mismatch for {dtype:?}"
-            );
-        }
     }
 }

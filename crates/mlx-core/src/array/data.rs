@@ -100,8 +100,10 @@ pub fn fail_native_call_at(context: &str, text: &str) -> NativeFailureGuard {
 
 /// Test-only: the next native eval, read or synchronize on this thread throws
 /// `text`. Disarmed when the guard drops.
-#[cfg(test)]
-pub(crate) fn fail_next_native_call(text: &str) -> NativeFailureGuard {
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+#[allow(clippy::expect_used)]
+pub fn fail_next_native_call(text: &str) -> NativeFailureGuard {
     let text = std::ffi::CString::new(text).expect("failure text has no NUL");
     unsafe { sys::mlx_test_fail_next_native_call(text.as_ptr()) };
     NativeFailureGuard
@@ -139,19 +141,20 @@ pub(crate) fn arm_native_failure_at(context: &str) {
 /// this thread that had to wait for an array not yet on the host (MLX
 /// `array::is_available` false at the call), with the scope a graph build
 /// marks around itself.
-#[cfg(test)]
-pub(crate) mod host_waits {
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod host_waits {
     use std::cell::{Cell, RefCell};
     use std::panic::Location;
 
     use mlx_sys as sys;
 
     #[derive(Clone, Debug)]
-    pub(crate) struct HostWait {
+    pub struct HostWait {
         /// The graph-build scope open at the call, `""` outside any.
-        pub(crate) scope: &'static str,
-        pub(crate) what: &'static str,
-        pub(crate) at: &'static Location<'static>,
+        pub scope: &'static str,
+        pub what: &'static str,
+        pub at: &'static Location<'static>,
     }
 
     thread_local! {
@@ -160,16 +163,16 @@ pub(crate) mod host_waits {
     }
 
     /// Starts a fresh log on this thread.
-    pub(crate) fn start() {
+    pub fn start() {
         LOG.with(|log| *log.borrow_mut() = Some(Vec::new()));
     }
 
     /// Ends the log and returns it.
-    pub(crate) fn take() -> Vec<HostWait> {
+    pub fn take() -> Vec<HostWait> {
         LOG.with(|log| log.borrow_mut().take()).unwrap_or_default()
     }
 
-    pub(crate) struct Scope(&'static str);
+    pub struct Scope(&'static str);
 
     impl Drop for Scope {
         fn drop(&mut self) {
@@ -178,7 +181,7 @@ pub(crate) mod host_waits {
     }
 
     /// Marks the calls until the guard drops as part of the `name` build.
-    pub(crate) fn scope(name: &'static str) -> Scope {
+    pub fn scope(name: &'static str) -> Scope {
         Scope(SCOPE.with(|scope| scope.replace(name)))
     }
 
@@ -224,6 +227,108 @@ pub(crate) mod host_waits {
     }
 }
 
+impl MxArray {
+    /// Materialize an independent copy whose storage does not alias this
+    /// array. Unlike [`MxArray::copy`], this is suitable for retaining a small
+    /// slice without keeping the source allocation alive.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn deep_copy(&self) -> Result<MxArray> {
+        let handle = unsafe { sys::mlx_array_deep_copy(self.handle.0) };
+        MxArray::from_handle(handle, "array_deep_copy")
+    }
+
+    /// Materialize an independent copy whose storage does not alias this
+    /// array. Unlike [`MxArray::copy`], this is suitable for retaining a small
+    /// slice without keeping the source allocation alive.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn deep_copy(&self) -> Result<MxArray> {
+        let handle = unsafe { sys::mlx_array_deep_copy(self.handle.0) };
+        MxArray::from_handle(handle, "array_deep_copy")
+    }
+
+    /// Asynchronously submit unevaluated arrays onto the active stream,
+    /// propagating any native C++ exception with `context` attached to both the
+    /// structured trace event and the returned [`Error`].
+    ///
+    /// Already-available arrays (`is_available() == true`) are skipped so
+    /// callers do not pay FFI overhead or invoke `async_eval` when nothing is
+    /// pending.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn async_eval_arrays_with_context(arrays: &[&MxArray], context: &str) -> Result<()> {
+        Self::async_eval_arrays_with_context_inner(arrays, context)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn async_eval_arrays_with_context(arrays: &[&MxArray], context: &str) -> Result<()> {
+        Self::async_eval_arrays_with_context_inner(arrays, context)
+    }
+
+    fn async_eval_arrays_with_context_inner(arrays: &[&MxArray], context: &str) -> Result<()> {
+        if arrays.is_empty() {
+            return Ok(());
+        }
+        let mut handles: Vec<*mut sys::mlx_array> = arrays
+            .iter()
+            .map(|arr| arr.handle.0)
+            .filter(|&ptr| !ptr.is_null() && !unsafe { sys::mlx_array_is_available(ptr) })
+            .collect();
+        if handles.is_empty() {
+            return Ok(());
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        arm_native_failure_at(context);
+        match async_eval_native(&mut handles) {
+            Ok(()) => Ok(()),
+            Err(detail) => {
+                tracing::error!(
+                    target: "mlx_core::inference",
+                    event = "mlx_async_eval_failed",
+                    context,
+                    array_count = handles.len(),
+                    error = %detail,
+                    "MLX async array submission failed"
+                );
+                Err(Error::from_reason(format!(
+                    "MLX async_eval failed in {context} while submitting {} arrays: {detail}",
+                    handles.len()
+                )))
+            }
+        }
+    }
+
+    /// Materialization barrier to break lazy graph growth between chunks/steps
+    /// while propagating any native C++ exception with `context` attached.
+    /// Uses non-blocking [`Self::async_eval_arrays_with_context`] on Metal and
+    /// synchronous [`Self::eval_arrays_with_context`] off Metal (where
+    /// cross-stream async eval segfaults in `cu::AtomicEvent::wait`).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn flush_graph_barrier_with_context(
+        arrays: &[&MxArray],
+        context: &str,
+    ) -> Result<()> {
+        Self::flush_graph_barrier_with_context_inner(arrays, context)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn flush_graph_barrier_with_context(arrays: &[&MxArray], context: &str) -> Result<()> {
+        Self::flush_graph_barrier_with_context_inner(arrays, context)
+    }
+
+    fn flush_graph_barrier_with_context_inner(arrays: &[&MxArray], context: &str) -> Result<()> {
+        if arrays.is_empty() {
+            return Ok(());
+        }
+        if crate::accelerator::supports_async_overlap() {
+            Self::async_eval_arrays_with_context(arrays, context)
+        } else {
+            Self::eval_arrays_with_context(arrays, context)
+        }
+    }
+}
+
 #[napi]
 impl MxArray {
     #[napi]
@@ -247,27 +352,30 @@ impl MxArray {
         MxArray::from_handle(handle, "array_copy")
     }
 
-    /// Materialize an independent copy whose storage does not alias this
-    /// array. Unlike [`MxArray::copy`], this is suitable for retaining a small
-    /// slice without keeping the source allocation alive.
-    pub(crate) fn deep_copy(&self) -> Result<MxArray> {
-        let handle = unsafe { sys::mlx_array_deep_copy(self.handle.0) };
-        MxArray::from_handle(handle, "array_deep_copy")
-    }
-
     #[napi]
     pub fn eval(&self) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("eval", &[self.handle.0]);
         unsafe { sys::mlx_array_eval(self.handle.0) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
     }
 
     /// Fire-and-forget overlap hint for pipelining next-step GPU work with CPU
     /// bookkeeping. Runs `mlx_async_eval` on Metal; no-op off Metal so CUDA
     /// never injects a blocking sync at overlap-only boundaries.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn schedule_overlap(arrays: &[&MxArray]) {
+        Self::schedule_overlap_inner(arrays);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn schedule_overlap(arrays: &[&MxArray]) {
+        Self::schedule_overlap_inner(arrays);
+    }
+
+    fn schedule_overlap_inner(arrays: &[&MxArray]) {
         if arrays.is_empty() || !crate::accelerator::supports_async_overlap() {
             return;
         }
@@ -310,75 +418,16 @@ impl MxArray {
         Self::flush_graph_barrier(arrays);
     }
 
-    /// Asynchronously submit unevaluated arrays onto the active stream,
-    /// propagating any native C++ exception with `context` attached to both the
-    /// structured trace event and the returned [`Error`].
-    ///
-    /// Already-available arrays (`is_available() == true`) are skipped so
-    /// callers do not pay FFI overhead or invoke `async_eval` when nothing is
-    /// pending.
-    pub(crate) fn async_eval_arrays_with_context(arrays: &[&MxArray], context: &str) -> Result<()> {
-        if arrays.is_empty() {
-            return Ok(());
-        }
-        let mut handles: Vec<*mut sys::mlx_array> = arrays
-            .iter()
-            .map(|arr| arr.handle.0)
-            .filter(|&ptr| !ptr.is_null() && !unsafe { sys::mlx_array_is_available(ptr) })
-            .collect();
-        if handles.is_empty() {
-            return Ok(());
-        }
-        #[cfg(any(test, feature = "test-hooks"))]
-        arm_native_failure_at(context);
-        match async_eval_native(&mut handles) {
-            Ok(()) => Ok(()),
-            Err(detail) => {
-                tracing::error!(
-                    target: "mlx_core::inference",
-                    event = "mlx_async_eval_failed",
-                    context,
-                    array_count = handles.len(),
-                    error = %detail,
-                    "MLX async array submission failed"
-                );
-                Err(Error::from_reason(format!(
-                    "MLX async_eval failed in {context} while submitting {} arrays: {detail}",
-                    handles.len()
-                )))
-            }
-        }
-    }
-
-    /// Materialization barrier to break lazy graph growth between chunks/steps
-    /// while propagating any native C++ exception with `context` attached.
-    /// Uses non-blocking [`Self::async_eval_arrays_with_context`] on Metal and
-    /// synchronous [`Self::eval_arrays_with_context`] off Metal (where
-    /// cross-stream async eval segfaults in `cu::AtomicEvent::wait`).
-    pub(crate) fn flush_graph_barrier_with_context(
-        arrays: &[&MxArray],
-        context: &str,
-    ) -> Result<()> {
-        if arrays.is_empty() {
-            return Ok(());
-        }
-        if crate::accelerator::supports_async_overlap() {
-            Self::async_eval_arrays_with_context(arrays, context)
-        } else {
-            Self::eval_arrays_with_context(arrays, context)
-        }
-    }
-
     /// Synchronously evaluate multiple arrays (blocking).
     /// Used between prefill chunks to materialize KV caches and break lazy dependency chains.
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub fn eval_arrays(arrays: &[&MxArray]) -> Result<()> {
         Self::eval_arrays_with_context(arrays, "eval_arrays")
     }
 
     /// Synchronously evaluate multiple arrays and attach an operation name to
     /// both the structured trace event and any caller-visible error.
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub fn eval_arrays_with_context(arrays: &[&MxArray], context: &str) -> Result<()> {
         if arrays.is_empty() {
             return Ok(());
@@ -394,10 +443,10 @@ impl MxArray {
                 }
             });
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("eval_arrays", &handles);
         let evaluated = eval_native(&mut handles);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         match evaluated {
             Ok(()) => Ok(()),
@@ -499,13 +548,13 @@ impl MxArray {
     }
 
     /// Extract scalar int32 value without allocating a Vec
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub fn item_at_int32(&self, index: usize) -> Result<i32> {
         let mut value: i32 = 0;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("item_at_int32", &[self.handle.0]);
         let ok = unsafe { sys::mlx_array_item_at_int32(self.handle.0, index, &mut value) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         if ok {
             Ok(value)
@@ -518,13 +567,13 @@ impl MxArray {
     }
 
     /// Extract scalar uint32 value without allocating a Vec
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub fn item_at_uint32(&self, index: usize) -> Result<u32> {
         let mut value: u32 = 0;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("item_at_uint32", &[self.handle.0]);
         let ok = unsafe { sys::mlx_array_item_at_uint32(self.handle.0, index, &mut value) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         if ok {
             Ok(value)
@@ -538,13 +587,13 @@ impl MxArray {
 
     /// Extract float32 value at specific index without copying entire array
     /// More efficient than to_float32_noeval()[index] for large arrays
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub fn item_at_float32(&self, index: usize) -> Result<f32> {
         let mut value: f32 = 0.0;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("item_at_float32", &[self.handle.0]);
         let ok = unsafe { sys::mlx_array_item_at_float32(self.handle.0, index, &mut value) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         if ok {
             Ok(value)
@@ -589,14 +638,14 @@ impl MxArray {
 
     /// Copy entire array from GPU to CPU directly into a `Vec<f32>` in one copy
     /// (avoiding the extra `Float32Array::to_vec()` copy when NAPI is not needed).
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub fn to_float32_vec(&self) -> Result<Vec<f32>> {
         let len = unsafe { sys::mlx_array_size(self.handle.0) };
         let mut buffer = vec![0f32; len];
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("to_float32", &[self.handle.0]);
         let ok = unsafe { sys::mlx_array_to_float32(self.handle.0, buffer.as_mut_ptr(), len) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         if ok {
             Ok(buffer)
@@ -615,10 +664,10 @@ impl MxArray {
     pub fn to_int32(&self) -> Result<Int32Array> {
         let len = unsafe { sys::mlx_array_size(self.handle.0) };
         let mut buffer = vec![0i32; len];
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("to_int32", &[self.handle.0]);
         let ok = unsafe { sys::mlx_array_to_int32(self.handle.0, buffer.as_mut_ptr(), len) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         if ok {
             Ok(buffer.into())
@@ -636,10 +685,10 @@ impl MxArray {
     pub fn to_uint32(&self) -> Result<Uint32Array> {
         let len = unsafe { sys::mlx_array_size(self.handle.0) };
         let mut buffer = vec![0u32; len];
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("to_uint32", &[self.handle.0]);
         let ok = unsafe { sys::mlx_array_to_uint32(self.handle.0, buffer.as_mut_ptr(), len) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         if ok {
             Ok(buffer.into())
@@ -649,14 +698,14 @@ impl MxArray {
     }
     /// Extract raw uint8 values from uint8 arrays.
     /// Used by SafeTensors writer for MXFP8 scales (E8M0 format).
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub fn to_uint8(&self) -> Result<Vec<u8>> {
         let len = unsafe { sys::mlx_array_size(self.handle.0) };
         let mut buffer = vec![0u8; len];
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("to_uint8", &[self.handle.0]);
         let ok = unsafe { sys::mlx_array_to_uint8(self.handle.0, buffer.as_mut_ptr(), len) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         if ok {
             Ok(buffer)
@@ -669,14 +718,14 @@ impl MxArray {
 
     /// Extract raw int8 values from int8 arrays.
     /// Used by SafeTensors writer for sym8 per-channel symmetric weights.
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub fn to_int8(&self) -> Result<Vec<i8>> {
         let len = unsafe { sys::mlx_array_size(self.handle.0) };
         let mut buffer = vec![0i8; len];
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("to_int8", &[self.handle.0]);
         let ok = unsafe { sys::mlx_array_to_int8(self.handle.0, buffer.as_mut_ptr(), len) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         if ok {
             Ok(buffer)
@@ -689,14 +738,14 @@ impl MxArray {
 
     /// Extract raw uint16 values from bf16/f16 arrays without f32 round-trip.
     /// Used by SafeTensors writer to avoid tripling memory for 16-bit tensors.
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub fn to_uint16_native(&self) -> Result<Vec<u16>> {
         let len = unsafe { sys::mlx_array_size(self.handle.0) };
         let mut buffer = vec![0u16; len];
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("to_uint16", &[self.handle.0]);
         let ok = unsafe { sys::mlx_array_to_uint16(self.handle.0, buffer.as_mut_ptr(), len) };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         if ok {
             Ok(buffer)
@@ -757,155 +806,5 @@ impl MxArray {
             UNREADY_ID_READS.with(|reads| reads.set(reads.get() + 1));
         }
         Ok(self.to_uint32()?.to_vec())
-    }
-}
-
-#[cfg(test)]
-mod native_error_tests {
-    use super::*;
-    use crate::engine::governor::is_gpu_out_of_memory;
-
-    const OOM: &str = "[malloc] Unable to allocate 1073741824 bytes.";
-
-    fn lazy_six() -> MxArray {
-        let three = MxArray::from_int32(&[3], &[1]).expect("array");
-        three.add(&three).expect("add")
-    }
-
-    /// Splash `NativeRuntime::executionFailed`: a native failure while a host
-    /// read evaluates its array reaches the Rust error with its text, so the
-    /// GPU OOM classifier matches; the failure is thrown once.
-    /// Mutation F1_ITEM (a failed read drops the native text) → red.
-    #[test]
-    fn a_failed_read_carries_the_native_error() {
-        let lazy = lazy_six();
-        type Read = fn(&MxArray) -> Result<String>;
-        let reads: [(&str, Read); 3] = [
-            ("array_item_at_int32", |a| {
-                a.item_at_int32(0).map(|v| v.to_string())
-            }),
-            ("array_item_at_uint32", |a| {
-                a.item_at_uint32(0).map(|v| v.to_string())
-            }),
-            ("array_item_at_float32", |a| {
-                a.item_at_float32(0).map(|v| v.to_string())
-            }),
-        ];
-        for (context, read) in reads {
-            let _armed = fail_next_native_call(OOM);
-            let error = read(&lazy).expect_err("the read fails");
-            assert_eq!(error.reason, format!("MLX eval failed in {context}: {OOM}"));
-            assert!(is_gpu_out_of_memory(&error.reason), "{}", error.reason);
-        }
-        assert_eq!(
-            lazy.item_at_int32(0).expect("the failure was thrown once"),
-            6
-        );
-    }
-
-    /// A native error no caller took never attaches to a later read's failure.
-    /// Mutation F1_STALE (an item read keeps the previous native error) → red.
-    #[test]
-    fn a_stale_native_error_never_attaches() {
-        let lazy = lazy_six();
-        {
-            let _armed = fail_next_native_call(OOM);
-            crate::array::synchronize();
-        }
-        let error = lazy
-            .item_at_int32(1)
-            .expect_err("index 1 of a 1-element array");
-        assert_eq!(
-            error.reason,
-            "Failed to extract int32 scalar (array must have size=1)"
-        );
-    }
-
-    /// A native failure thrown at synchronize fails the checked synchronize
-    /// with its text, once.
-    /// Mutation F1_SYNC (the checked synchronize ignores the native status)
-    /// → red.
-    #[test]
-    fn a_failed_synchronize_returns_the_native_error() {
-        let _armed = crate::array::fail_native_call_at("probe_sync", OOM);
-        let error = crate::array::memory::synchronize_and_clear_cache_checked("probe_sync")
-            .expect_err("the synchronize fails");
-        assert_eq!(
-            error.reason,
-            format!("MLX synchronize failed in probe_sync: {OOM}")
-        );
-        assert!(is_gpu_out_of_memory(&error.reason), "{}", error.reason);
-        assert!(crate::array::memory::synchronize_and_clear_cache_checked("probe_sync").is_ok());
-    }
-
-    /// A native failure thrown at async_eval fails the checked helper with its
-    /// text, once; an unarmed submission succeeds and materializes the array.
-    #[test]
-    fn a_failed_async_eval_returns_the_native_error() {
-        let lazy = lazy_six();
-        assert!(!lazy.is_available(), "lazy_six must start unevaluated");
-        {
-            let _armed = fail_native_call_at("probe_async_eval", OOM);
-            let error = MxArray::async_eval_arrays_with_context(&[&lazy], "probe_async_eval")
-                .expect_err("the async_eval fails");
-            assert_eq!(
-                error.reason,
-                format!(
-                    "MLX async_eval failed in probe_async_eval while submitting 1 arrays: {OOM}"
-                )
-            );
-            assert!(is_gpu_out_of_memory(&error.reason), "{}", error.reason);
-        }
-        MxArray::async_eval_arrays_with_context(&[&lazy], "probe_async_eval")
-            .expect("unarmed async_eval succeeds");
-        assert_eq!(lazy.item_at_int32(0).expect("async_eval materialized"), 6);
-        MxArray::async_eval_arrays_with_context(&[&lazy], "probe_async_eval")
-            .expect("already available array is a clean no-op");
-    }
-
-    #[test]
-    fn a_failed_synchronize_checked_returns_the_native_error_without_clearing_cache() {
-        let sync_before = crate::array::memory::TEST_SYNCHRONIZE_CALLS.with(std::cell::Cell::get);
-        let clear_before = crate::array::memory::TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get);
-        {
-            let _armed = crate::array::fail_native_call_at("probe_sync_only", OOM);
-            let error = crate::array::memory::synchronize_checked("probe_sync_only")
-                .expect_err("synchronize_checked fails");
-            assert_eq!(
-                error.reason,
-                format!("MLX synchronize failed in probe_sync_only: {OOM}")
-            );
-            assert!(is_gpu_out_of_memory(&error.reason), "{}", error.reason);
-        }
-        assert!(crate::array::memory::synchronize_checked("probe_sync_only").is_ok());
-        let sync_after = crate::array::memory::TEST_SYNCHRONIZE_CALLS.with(std::cell::Cell::get);
-        let clear_after = crate::array::memory::TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get);
-        assert_eq!(sync_after - sync_before, 2);
-        assert_eq!(
-            clear_after, clear_before,
-            "synchronize_checked must not wipe the allocator cache"
-        );
-    }
-
-    #[test]
-    fn a_failed_flush_graph_barrier_returns_the_native_error() {
-        let lazy = lazy_six();
-        assert!(!lazy.is_available(), "lazy_six must start unevaluated");
-        {
-            let _armed = fail_native_call_at("probe_flush_barrier", OOM);
-            let error = MxArray::flush_graph_barrier_with_context(&[&lazy], "probe_flush_barrier")
-                .expect_err("flush_graph_barrier_with_context fails");
-            assert!(is_gpu_out_of_memory(&error.reason), "{}", error.reason);
-            assert!(
-                error.reason.contains("probe_flush_barrier"),
-                "{}",
-                error.reason
-            );
-        }
-        MxArray::flush_graph_barrier_with_context(&[&lazy], "probe_flush_barrier")
-            .expect("unarmed flush_graph_barrier_with_context succeeds");
-        assert_eq!(lazy.item_at_int32(0).expect("barrier materialized"), 6);
-        MxArray::flush_graph_barrier_with_context(&[], "probe_flush_barrier")
-            .expect("empty slice is a clean no-op");
     }
 }

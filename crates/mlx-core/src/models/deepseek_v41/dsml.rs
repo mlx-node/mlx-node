@@ -22,7 +22,15 @@ use crate::engine::types::ChatResult;
 use crate::tokenizer::Qwen3Tokenizer;
 use crate::tools::ToolCallResult;
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) const DSML: &str = "｜DSML｜";
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const DSML: &str = "｜DSML｜";
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const DEEPSEEK_V41_CONTROL_MARKERS: &[&str] = crate::tokenizer::DEEPSEEK_V41_CONTROL_MARKERS;
 
 fn is_ws(c: char) -> bool {
     c.is_ascii_whitespace()
@@ -67,7 +75,46 @@ impl Marked {
 }
 
 /// `(text, tool_calls, thinking)` of one turn.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn parse_turn(
+    tok: &Qwen3Tokenizer,
+    ids: &[u32],
+    thinking_enabled: bool,
+    think_end_id: Option<u32>,
+    dsml_id: Option<u32>,
+    include_reasoning: bool,
+) -> (String, Vec<ToolCallResult>, Option<String>) {
+    parse_turn_inner(
+        tok,
+        ids,
+        thinking_enabled,
+        think_end_id,
+        dsml_id,
+        include_reasoning,
+    )
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn parse_turn(
+    tok: &Qwen3Tokenizer,
+    ids: &[u32],
+    thinking_enabled: bool,
+    think_end_id: Option<u32>,
+    dsml_id: Option<u32>,
+    include_reasoning: bool,
+) -> (String, Vec<ToolCallResult>, Option<String>) {
+    parse_turn_inner(
+        tok,
+        ids,
+        thinking_enabled,
+        think_end_id,
+        dsml_id,
+        include_reasoning,
+    )
+}
+
+fn parse_turn_inner(
     tok: &Qwen3Tokenizer,
     ids: &[u32],
     thinking_enabled: bool,
@@ -229,7 +276,18 @@ fn public_raw(args: &FinalizeArgs<'_>, text: &str) -> String {
     }
 }
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn finalize(args: FinalizeArgs<'_>, dsml_id: Option<u32>) -> Result<ChatResult> {
+    finalize_inner(args, dsml_id)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn finalize(args: FinalizeArgs<'_>, dsml_id: Option<u32>) -> Result<ChatResult> {
+    finalize_inner(args, dsml_id)
+}
+
+fn finalize_inner(args: FinalizeArgs<'_>, dsml_id: Option<u32>) -> Result<ChatResult> {
     finalize_chat_result_with(
         args,
         |_, a| {
@@ -245,6 +303,3 @@ pub(crate) fn finalize(args: FinalizeArgs<'_>, dsml_id: Option<u32>) -> Result<C
         |text, a| public_raw(a, text),
     )
 }
-
-#[cfg(test)]
-mod tests;

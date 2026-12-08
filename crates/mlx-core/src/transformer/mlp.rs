@@ -141,7 +141,8 @@ impl MLP {
     /// - up: up_proj(x)
     /// - gate_act: silu(gate)
     /// - gated: gate_act * up
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn forward_with_cache(&self, x: &MxArray) -> Result<Vec<MxArray>> {
         // Compute gate and up projections
         let gate = self.gate_proj.forward(x)?;

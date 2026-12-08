@@ -23,7 +23,7 @@ use super::layer_cache::Qwen3_5LayerCache;
 
 /// The two cells, the decoder-layer index of each blob row and the pending
 /// tape.
-pub(crate) struct GdnStateBlobs {
+pub struct GdnStateBlobs {
     /// Decoder layer index of blob row `i`.
     pub layers: Vec<usize>,
     /// `[L, K-1, conv_dim]` conv history, bf16: the current cell.
@@ -32,7 +32,7 @@ pub(crate) struct GdnStateBlobs {
     pub recurrent: MxArray,
     /// The other parity: the next verify folds into it. Its contents are
     /// stale and must not be read.
-    spare: (MxArray, MxArray),
+    pub spare: (MxArray, MxArray),
     /// Per-layer views of the spare blobs, in `layers` order.
     destinations: GdnDestinations,
     /// Off-Metal (CUDA) per-layer current-cell `(conv, recurrent)` handles, in
@@ -40,7 +40,7 @@ pub(crate) struct GdnStateBlobs {
     /// the two parity blobs in-place; `Some` on CUDA where the deferred step
     /// emits `S_folded` as a fresh array and `spare` stays 0-element so no
     /// second full recurrent blob is allocated.
-    cuda_cells: Option<Vec<(MxArray, MxArray)>>,
+    pub cuda_cells: Option<Vec<(MxArray, MxArray)>>,
     /// Value head `hv` reads key head `hv % Hk` (GGUF rows), else
     /// `hv / (Hv / Hk)`.
     tiled_heads: bool,
@@ -48,20 +48,20 @@ pub(crate) struct GdnStateBlobs {
     /// lane with nothing pending (Splash `pendingRows = 0` after a prefill).
     empty: [MxArray; 5],
     zero_keep: MxArray,
-    pending: Option<PendingGdn>,
+    pub pending: Option<PendingGdn>,
 }
 
 /// The last commit's retained rows (Splash `GdnTapeLane` + `pendingRows`).
-struct PendingGdn {
+pub struct PendingGdn {
     /// Per blob row: k, v, g, beta and the raw conv inputs.
-    rows: Vec<[MxArray; 5]>,
+    pub rows: Vec<[MxArray; 5]>,
     /// `int32 [1]`: the retained row count, built on the host.
-    keep: MxArray,
-    count: usize,
+    pub keep: MxArray,
+    pub count: usize,
 }
 
 /// Destination rows of the spare blobs.
-pub(crate) struct GdnDestinations {
+pub struct GdnDestinations {
     /// `[1, Hv, Dv, Dk]` f32 rows of the spare recurrent blob.
     pub state: Vec<MxArray>,
     /// `[K-1, W]` bf16 rows of the spare conv blob.
@@ -73,7 +73,7 @@ impl GdnStateBlobs {
     /// (one concat per kind: a per-turn cost, not a per-cycle one).
     /// `None` when a linear slot is empty, the states are not (bf16 conv,
     /// f32 recurrent), or the conv width is not `2·Hk·Dk + Hv·Dv`.
-    pub(crate) fn pack(caches: &[Qwen3_5LayerCache], tiled_heads: bool) -> Result<Option<Self>> {
+    pub fn pack(caches: &[Qwen3_5LayerCache], tiled_heads: bool) -> Result<Option<Self>> {
         let mut layers = Vec::new();
         let mut convs = Vec::new();
         let mut recs = Vec::new();
@@ -181,9 +181,9 @@ impl GdnStateBlobs {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     /// Both cells and the pending rows.
-    pub(crate) fn lane_arrays(&self) -> Vec<&MxArray> {
+    pub fn lane_arrays(&self) -> Vec<&MxArray> {
         let mut arrays: Vec<&MxArray> = if let Some(cells) = &self.cuda_cells {
             cells.iter().flat_map(|(conv, rec)| [conv, rec]).collect()
         } else {
@@ -196,12 +196,12 @@ impl GdnStateBlobs {
     }
 
     /// Bytes of the other parity's cell.
-    pub(crate) fn spare_bytes(&self) -> u64 {
+    pub fn spare_bytes(&self) -> u64 {
         (self.spare.0.nbytes() as u64).saturating_add(self.spare.1.nbytes() as u64)
     }
 
     /// Bytes of the pending tape: the last verify's whole tape.
-    pub(crate) fn pending_bytes(&self) -> u64 {
+    pub fn pending_bytes(&self) -> u64 {
         self.pending.as_ref().map_or(0, |pending| {
             pending
                 .rows
@@ -211,17 +211,17 @@ impl GdnStateBlobs {
         })
     }
 
-    pub(crate) fn destinations(&self) -> &GdnDestinations {
+    pub fn destinations(&self) -> &GdnDestinations {
         &self.destinations
     }
 
-    pub(crate) fn uses_cuda_cells(&self) -> bool {
+    pub fn uses_cuda_cells(&self) -> bool {
         self.cuda_cells.is_some()
     }
 
     /// Number of verify-ready linear layer cells backed by this lane's active
     /// storage (`cuda_cells` on CUDA; Metal `destinations` on Metal).
-    pub(crate) fn verify_cell_count(&self) -> usize {
+    pub fn verify_cell_count(&self) -> usize {
         if let Some(cells) = &self.cuda_cells {
             cells.len()
         } else {
@@ -235,7 +235,7 @@ impl GdnStateBlobs {
     /// Whether this lane has one verify cell per linear layer for the active
     /// backend (`cuda_cells` + `layers` on CUDA; `destinations.{state,conv}` +
     /// `layers` on Metal).
-    pub(crate) fn has_verify_cells(&self, n_linear: usize) -> bool {
+    pub fn has_verify_cells(&self, n_linear: usize) -> bool {
         if self.layers.len() != n_linear {
             return false;
         }
@@ -249,7 +249,7 @@ impl GdnStateBlobs {
     /// The fold inputs of blob row `row` (the gated-delta deferred entry's
     /// `pending` order): the pending tape and keep, or the zero tape and
     /// keep 0 when nothing is pending.
-    pub(crate) fn pending(&self, row: usize) -> Result<[&MxArray; 6]> {
+    pub fn pending(&self, row: usize) -> Result<[&MxArray; 6]> {
         let (tape, keep) = match &self.pending {
             Some(pending) => (
                 pending.rows.get(row).ok_or_else(|| {
@@ -301,7 +301,7 @@ impl GdnStateBlobs {
     /// pending rows into the other cell, which becomes current; the verify's
     /// own tape and `keep` become the pending rows. `keep` is 1..=8 and at
     /// most every layer tape's rows (Splash `GDN::addDecode`).
-    pub(crate) fn retain(&mut self, tape: &[Option<GdnLayerTape>], keep: usize) -> Result<()> {
+    pub fn retain(&mut self, tape: &[Option<GdnLayerTape>], keep: usize) -> Result<()> {
         if self.cuda_cells.is_some() {
             return Err(Error::from_reason(
                 "GDN decode parity: CUDA lane requires retain_from_caches",
@@ -327,7 +327,7 @@ impl GdnStateBlobs {
     /// [`Self::retain`]) and CUDA (capturing each linear layer's post-verify
     /// folded `(conv, recurrent)` from `caches` as the new base cell, then
     /// holding this verify's tape and `keep` as pending).
-    pub(crate) fn retain_from_caches(
+    pub fn retain_from_caches(
         &mut self,
         tape: &[Option<GdnLayerTape>],
         keep: usize,
@@ -367,7 +367,7 @@ impl GdnStateBlobs {
     /// they reach the logical frontier (the turn tail and a resumed turn
     /// read them). Splash never resumes a decode state (`requireCommitted`);
     /// mlx-node resumes the live cells, so the finishing turn settles them.
-    pub(crate) fn settle(&mut self, caches: &mut [Qwen3_5LayerCache]) -> Result<()> {
+    pub fn settle(&mut self, caches: &mut [Qwen3_5LayerCache]) -> Result<()> {
         let Some(pending) = self.pending.take() else {
             return Ok(());
         };
@@ -405,7 +405,7 @@ impl GdnStateBlobs {
     /// 4..9 the pending tape and keep. The layer folds the pending rows into
     /// the other cell and runs its window from there, so the live and other
     /// cells are the lane's two (Splash `QwenStateStorage::swapDecodeParity`).
-    pub(crate) fn verify_cell(&self, live: &ArraysCache, row: usize) -> Result<ArraysCache> {
+    pub fn verify_cell(&self, live: &ArraysCache, row: usize) -> Result<ArraysCache> {
         let mut cell = ArraysCache::new(10);
         if let Some(conv) = live.get(0) {
             cell.set(0, conv.clone())?;
@@ -439,7 +439,7 @@ impl GdnStateBlobs {
     ///
     /// Used when a DFlash2 decode commit crosses a KV block boundary so the
     /// turn-end image-keyed state stored at that block boundary is bit-exact.
-    pub(crate) fn snapshot_after_prefix(
+    pub fn snapshot_after_prefix(
         &self,
         caches: &[Qwen3_5LayerCache],
         tape: &[Option<GdnLayerTape>],
@@ -505,7 +505,7 @@ impl GdnStateBlobs {
 
     /// Point every packed layer's cache slots at its blob rows (Metal) or
     /// stored base-cell arrays (CUDA).
-    pub(crate) fn apply_views(&self, caches: &mut [Qwen3_5LayerCache]) -> Result<()> {
+    pub fn apply_views(&self, caches: &mut [Qwen3_5LayerCache]) -> Result<()> {
         if let Some(cells) = &self.cuda_cells {
             for (row, &layer) in self.layers.iter().enumerate() {
                 let arrays = caches
@@ -539,7 +539,7 @@ impl GdnStateBlobs {
 
 /// The live slots after a verify of `written` (a [`GdnStateBlobs::verify_cell`]):
 /// its conv history and state, in the lane's other cell.
-pub(crate) fn adopt_verify_cell(live: &mut ArraysCache, written: &ArraysCache) -> Result<()> {
+pub fn adopt_verify_cell(live: &mut ArraysCache, written: &ArraysCache) -> Result<()> {
     for index in 0..2 {
         if let Some(array) = written.get(index) {
             live.set(index, array.clone())?;
@@ -551,7 +551,7 @@ pub(crate) fn adopt_verify_cell(live: &mut ArraysCache, written: &ArraysCache) -
 /// One lane of a verify wave: its own cache slots, its own two cells and
 /// pending tape, and its per-layer tape. A lane owns its slots outright;
 /// [`gdn_wave_layer`] refuses two lanes on one cell pair.
-pub(crate) struct GdnWaveCells<'a> {
+pub struct GdnWaveCells<'a> {
     pub caches: &'a mut [Qwen3_5LayerCache],
     pub blobs: &'a GdnStateBlobs,
     pub tape: &'a mut [Option<GdnLayerTape>],
@@ -563,7 +563,7 @@ pub(crate) struct GdnWaveCells<'a> {
 /// own results. On an error no lane's slots or tape change. With
 /// `residual` the output is the whole hidden state
 /// ([`GatedDeltaNet::forward_wave`]).
-pub(crate) fn gdn_wave_layer(
+pub fn gdn_wave_layer(
     gdn: &GatedDeltaNet,
     x: &MxArray,
     layer: usize,
@@ -651,8 +651,9 @@ fn settle_kernel_tape(
 
 /// What a DFlash2 stepper test records of its lane's GDN cells, and the
 /// two oracles its finished cells must equal.
-#[cfg(test)]
-pub(crate) mod trace {
+#[cfg(feature = "test-hooks")]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+pub mod trace {
     use super::*;
     use crate::models::qwen3_5::arrays_cache::ArraysCache;
     use crate::models::qwen3_5::gated_delta::{
@@ -660,9 +661,9 @@ pub(crate) mod trace {
     };
 
     /// `(conv [1, K-1, W], state [1, Hv, Dv, Dk])` of every packed layer.
-    pub(crate) type Cells = Vec<(MxArray, MxArray)>;
+    pub type Cells = Vec<(MxArray, MxArray)>;
 
-    pub(crate) struct GdnTrace {
+    pub struct GdnTrace {
         pub layers: Vec<usize>,
         pub tiled: bool,
         /// The packed cells at `begin_dspark_decode`.
@@ -677,7 +678,7 @@ pub(crate) mod trace {
     }
 
     impl GdnTrace {
-        pub(crate) fn begin(blobs: &GdnStateBlobs, caches: &[Qwen3_5LayerCache]) -> Self {
+        pub fn begin(blobs: &GdnStateBlobs, caches: &[Qwen3_5LayerCache]) -> Self {
             Self {
                 layers: blobs.layers.clone(),
                 tiled: blobs.tiled_heads,
@@ -689,11 +690,7 @@ pub(crate) mod trace {
             }
         }
 
-        pub(crate) fn before_finish(
-            &mut self,
-            blobs: &GdnStateBlobs,
-            caches: &[Qwen3_5LayerCache],
-        ) {
+        pub fn before_finish(&mut self, blobs: &GdnStateBlobs, caches: &[Qwen3_5LayerCache]) {
             self.before = cells(caches, &self.layers);
             self.pending = (0..self.layers.len())
                 .map(|row| blobs.pending(row).unwrap().map(MxArray::clone))
@@ -702,7 +699,7 @@ pub(crate) mod trace {
     }
 
     /// Owned copies (the blob rows are written in place later).
-    pub(crate) fn cells(caches: &[Qwen3_5LayerCache], layers: &[usize]) -> Cells {
+    pub fn cells(caches: &[Qwen3_5LayerCache], layers: &[usize]) -> Cells {
         layers
             .iter()
             .map(|&layer| {
@@ -730,7 +727,7 @@ pub(crate) mod trace {
 
     /// The frontier without any fold: every cycle's kept rows replayed from
     /// the start cells (`GdnLayerTape::replay_into`, the T=1 law).
-    pub(crate) fn replay_chain(trace: &GdnTrace) -> Cells {
+    pub fn replay_chain(trace: &GdnTrace) -> Cells {
         let mut cells = trace.start.clone();
         for (tape, keep) in &trace.cycles {
             for (row, &layer) in trace.layers.iter().enumerate() {
@@ -764,7 +761,7 @@ pub(crate) mod trace {
     /// Splash's fold itself: the deferred kernel over the pending tape from
     /// the cells before `finish` (a zero window, fresh destinations). Its
     /// state and history do not read the window.
-    pub(crate) fn kernel_fold(trace: &GdnTrace) -> Cells {
+    pub fn kernel_fold(trace: &GdnTrace) -> Cells {
         trace
             .before
             .iter()
@@ -825,424 +822,11 @@ pub(crate) mod trace {
             .collect()
     }
 
-    pub(crate) fn assert_cells(got: &Cells, want: &Cells, tag: &str) {
+    pub fn assert_cells(got: &Cells, want: &Cells, tag: &str) {
         assert_eq!(got.len(), want.len(), "{tag}: layers");
         for (row, ((gc, gs), (wc, ws))) in got.iter().zip(want).enumerate() {
             assert!(bits(gc) == bits(wc), "{tag}: conv history of row {row}");
             assert!(bits(gs) == bits(ws), "{tag}: recurrent state of row {row}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::models::qwen3_5::arrays_cache::ArraysCache;
-    use crate::nn::Activations;
-    use mlx_sys as sys;
-
-    fn metal() -> bool {
-        unsafe { sys::mlx_metal_is_available() }
-    }
-
-    fn rand_bf16(shape: &[i64]) -> MxArray {
-        MxArray::random_normal(shape, 0.0, 0.3, Some(DType::Float32))
-            .unwrap()
-            .astype(DType::BFloat16)
-            .unwrap()
-    }
-
-    fn bytes_equal(a: &MxArray, b: &MxArray) -> bool {
-        let af = a.astype(DType::Float32).unwrap().to_float32().unwrap();
-        let bf = b.astype(DType::Float32).unwrap().to_float32().unwrap();
-        a.shape().unwrap().as_ref() == b.shape().unwrap().as_ref()
-            && af
-                .as_ref()
-                .iter()
-                .zip(bf.as_ref().iter())
-                .all(|(x, y)| x.to_bits() == y.to_bits())
-    }
-
-    fn aliases(a: &MxArray, b: &MxArray) -> bool {
-        MxArray::eval_arrays(&[a, b]).unwrap();
-        unsafe { sys::mlx_array_aliases(a.as_raw_ptr(), b.as_raw_ptr()) }
-    }
-
-    /// Production-shaped (Hk 16, Hv 48, Dk = Dv 128, conv 4 x 10240) model
-    /// with `n_linear` GDN layers interleaved with one full-attention slot,
-    /// and a verify tape of `window` rows per layer.
-    struct Fixture {
-        caches: Vec<Qwen3_5LayerCache>,
-        tape: Vec<Option<GdnLayerTape>>,
-    }
-
-    fn fixture(n_linear: usize, window: i64) -> Fixture {
-        let (hk, hv, dk, dv, width) = (16i64, 48i64, 128i64, 128i64, 10240i64);
-        let mut caches = Vec::new();
-        let mut tape = Vec::new();
-        for layer in 0..n_linear + 1 {
-            if layer == n_linear / 2 {
-                // A full-attention slot in the middle: not packed.
-                caches.push(Qwen3_5LayerCache::new_full_attention());
-                tape.push(None);
-            }
-            let mut arrays = ArraysCache::new(2);
-            arrays.set(0, rand_bf16(&[1, 3, width])).unwrap();
-            arrays
-                .set(
-                    1,
-                    MxArray::random_normal(&[1, hv, dv, dk], 0.0, 0.3, Some(DType::Float32))
-                        .unwrap(),
-                )
-                .unwrap();
-            caches.push(Qwen3_5LayerCache::Linear(arrays));
-            let gate = |dtype: DType| {
-                Activations::sigmoid(
-                    &MxArray::random_normal(&[1, window, hv], 0.0, 1.0, Some(DType::Float32))
-                        .unwrap(),
-                )
-                .unwrap()
-                .astype(dtype)
-                .unwrap()
-            };
-            tape.push(Some(GdnLayerTape {
-                kernel: GdnKernelTape {
-                    q: rand_bf16(&[1, window, hk, dk]),
-                    k: rand_bf16(&[1, window, hk, dk]),
-                    v: rand_bf16(&[1, window, hv, dv]),
-                    g: gate(DType::Float32),
-                    beta: gate(DType::BFloat16),
-                    tiled_heads: hk != hv,
-                },
-                qkv: rand_bf16(&[1, window, width]),
-                conv_kernel_dim: 4,
-            }));
-        }
-        // Drop the trailing extra linear layer so the count is exact.
-        caches.pop();
-        tape.pop();
-        Fixture { caches, tape }
-    }
-
-    fn linear_states(caches: &[Qwen3_5LayerCache]) -> Vec<(MxArray, MxArray)> {
-        caches
-            .iter()
-            .filter_map(|cache| match cache {
-                Qwen3_5LayerCache::Linear(arrays) => Some((
-                    arrays.get(0).unwrap().clone(),
-                    arrays.get(1).unwrap().clone(),
-                )),
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn pack_and_views_keep_every_layer_byte_identical() {
-        if !metal() {
-            return;
-        }
-        let mut fx = fixture(5, 8);
-        let before = linear_states(&fx.caches);
-        let blobs = GdnStateBlobs::pack(&fx.caches, true)
-            .unwrap()
-            .expect("packable");
-        assert_eq!(blobs.layers, vec![0, 1, 3, 4, 5]);
-        assert_eq!(blobs.conv.shape().unwrap().as_ref(), [5, 3, 10240]);
-        assert_eq!(blobs.recurrent.shape().unwrap().as_ref(), [5, 48, 128, 128]);
-        blobs.apply_views(&mut fx.caches).unwrap();
-        let after = linear_states(&fx.caches);
-        for ((c0, r0), (c1, r1)) in before.iter().zip(after.iter()) {
-            assert!(bytes_equal(c0, c1), "conv view differs");
-            assert!(bytes_equal(r0, r1), "recurrent view differs");
-        }
-        // Nothing pending after a pack: the zero one-row tape and keep 0.
-        let fold = blobs.pending(0).unwrap();
-        assert_eq!(fold[0].shape().unwrap().as_ref(), [1, 1, 16, 128]);
-        assert_eq!(fold[4].shape().unwrap().as_ref(), [1, 1, 10240]);
-        assert_eq!(fold[5].to_int32().unwrap().as_ref(), [0]);
-        // An empty slot is not packable.
-        fx.caches[0].reset();
-        assert!(GdnStateBlobs::pack(&fx.caches, true).unwrap().is_none());
-    }
-
-    /// Splash `swapDecodeParity` + the finish settle: `retain` takes keep
-    /// 1..=8 within the tape, swaps the two cells (the new current is the
-    /// old spare buffer and the next destinations are the old current
-    /// rows) and holds the verify tape and keep as the pending fold inputs;
-    /// `settle` leaves every layer at `replay_into` of the pending rows from
-    /// the cells the slots hold, grouped heads through the expanded keys.
-    /// Mutations: R1 (keep 0 accepted) and E1 (no grouped expansion) red.
-    #[test]
-    fn retain_swaps_parity_and_settle_matches_replay() {
-        if !metal() {
-            return;
-        }
-        for tiled in [true, false] {
-            for keep in 1..=DFLASH2_VERIFY_ROWS {
-                let tag = format!("tiled={tiled} keep={keep}");
-                let mut fx = fixture(7, 8);
-                let mut blobs = GdnStateBlobs::pack(&fx.caches, tiled)
-                    .unwrap()
-                    .expect("packable");
-                blobs.apply_views(&mut fx.caches).unwrap();
-                let (current, spare) = (blobs.recurrent.clone(), blobs.spare.1.clone());
-                let (current_conv, spare_conv) = (blobs.conv.clone(), blobs.spare.0.clone());
-                for bad in [0, DFLASH2_VERIFY_ROWS + 1] {
-                    assert!(blobs.retain(&fx.tape, bad).is_err(), "{tag}: keep {bad}");
-                }
-                let short = fx
-                    .tape
-                    .iter()
-                    .map(|t| {
-                        t.as_ref().map(|t| GdnLayerTape {
-                            kernel: GdnKernelTape {
-                                q: t.kernel.q.slice_axis(1, 0, 4).unwrap(),
-                                k: t.kernel.k.slice_axis(1, 0, 4).unwrap(),
-                                v: t.kernel.v.slice_axis(1, 0, 4).unwrap(),
-                                g: t.kernel.g.slice_axis(1, 0, 4).unwrap(),
-                                beta: t.kernel.beta.slice_axis(1, 0, 4).unwrap(),
-                                tiled_heads: t.kernel.tiled_heads,
-                            },
-                            qkv: t.qkv.slice_axis(1, 0, 4).unwrap(),
-                            conv_kernel_dim: 4,
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                assert!(
-                    blobs.retain(&short, 5).is_err(),
-                    "{tag}: keep past the tape"
-                );
-                assert!(
-                    blobs.pending.is_none(),
-                    "{tag}: a refused keep retains nothing"
-                );
-                blobs.retain(&fx.tape, keep).unwrap();
-                assert!(aliases(&blobs.recurrent, &spare), "{tag}: current state");
-                assert!(aliases(&blobs.conv, &spare_conv), "{tag}: current conv");
-                assert!(aliases(&blobs.spare.1, &current), "{tag}: spare state");
-                assert!(aliases(&blobs.spare.0, &current_conv), "{tag}: spare conv");
-                assert!(aliases(
-                    &blobs.destinations().state[2],
-                    &current.slice_axis(0, 2, 3).unwrap()
-                ));
-                for (row, &layer) in blobs.layers.iter().enumerate() {
-                    let t = fx.tape[layer].as_ref().unwrap();
-                    let fold = blobs.pending(row).unwrap();
-                    for (got, want) in fold.iter().zip([
-                        &t.kernel.k,
-                        &t.kernel.v,
-                        &t.kernel.g,
-                        &t.kernel.beta,
-                        &t.qkv,
-                    ]) {
-                        assert!(aliases(got, want), "{tag}: pending row {row}");
-                    }
-                    assert_eq!(fold[5].to_int32().unwrap().as_ref(), [keep as i32]);
-                }
-                let before = linear_states(&fx.caches);
-                let mut reference = Vec::new();
-                for (row, &layer) in blobs.layers.iter().enumerate() {
-                    let t = fx.tape[layer].as_ref().unwrap();
-                    let k = if tiled {
-                        t.kernel.k.clone()
-                    } else {
-                        t.kernel.k.repeat(3, 2).unwrap()
-                    };
-                    let expanded = GdnLayerTape {
-                        kernel: GdnKernelTape {
-                            q: k.clone(),
-                            k,
-                            v: t.kernel.v.clone(),
-                            g: t.kernel.g.clone(),
-                            beta: t.kernel.beta.clone(),
-                            tiled_heads: tiled,
-                        },
-                        qkv: t.qkv.clone(),
-                        conv_kernel_dim: 4,
-                    };
-                    let mut arrays = ArraysCache::new(2);
-                    expanded
-                        .replay_into(
-                            &mut arrays,
-                            Some(&before[row].0),
-                            Some(&before[row].1),
-                            keep,
-                        )
-                        .unwrap();
-                    reference.push((
-                        arrays.get(0).unwrap().clone(),
-                        arrays.get(1).unwrap().clone(),
-                    ));
-                }
-                blobs.settle(&mut fx.caches).unwrap();
-                assert!(
-                    blobs.pending.is_none(),
-                    "{tag}: settle clears the pending rows"
-                );
-                for (row, ((rc, rr), (sc, sr))) in reference
-                    .iter()
-                    .zip(linear_states(&fx.caches).iter())
-                    .enumerate()
-                {
-                    assert!(bytes_equal(rc, sc), "{tag}: conv row {row}");
-                    assert!(bytes_equal(rr, sr), "{tag}: state row {row}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn cuda_pack_verify_retract_retain_and_settle_match_replay() {
-        if !crate::accelerator::cuda_ops_available()
-            || crate::engine::persistence::compiled_forward_backend_available()
-        {
-            return;
-        }
-        for tiled in [true, false] {
-            for keep in [1, 5, DFLASH2_VERIFY_ROWS] {
-                let tag = format!("cuda tiled={tiled} keep={keep}");
-                let mut fx = fixture(5, 8);
-                let initial = linear_states(&fx.caches);
-                let mut blobs = GdnStateBlobs::pack(&fx.caches, tiled)
-                    .unwrap()
-                    .expect("packable");
-                assert!(blobs.cuda_cells.is_some(), "{tag}: uses cuda_cells");
-                assert!(blobs.uses_cuda_cells(), "{tag}: uses_cuda_cells()");
-                assert_eq!(blobs.verify_cell_count(), 5, "{tag}: verify_cell_count");
-                assert!(blobs.has_verify_cells(5), "{tag}: has_verify_cells(5)");
-                assert!(!blobs.has_verify_cells(4), "{tag}: rejects wrong n_linear");
-                assert_eq!(blobs.spare_bytes(), 0, "{tag}: zero Metal spare allocation");
-                assert_eq!(blobs.layers, vec![0, 1, 3, 4, 5]);
-                assert!(
-                    blobs.retain(&fx.tape, keep).is_err(),
-                    "{tag}: retain without caches must fail on CUDA"
-                );
-                blobs.apply_views(&mut fx.caches).unwrap();
-                for ((c0, r0), (c1, r1)) in initial.iter().zip(linear_states(&fx.caches).iter()) {
-                    assert!(bytes_equal(c0, c1), "{tag}: initial conv view");
-                    assert!(bytes_equal(r0, r1), "{tag}: initial recurrent view");
-                }
-                // verify_cell populates 0/1 and 4..10 without Metal destination slots 2/3.
-                let first_linear = fx.caches[0].as_arrays_cache_mut().unwrap();
-                let cell = blobs.verify_cell(first_linear, 0).unwrap();
-                assert!(cell.get(0).is_some() && cell.get(1).is_some());
-                assert!(cell.get(2).is_none() && cell.get(3).is_none());
-                assert_eq!(cell.get(9).unwrap().to_int32().unwrap().as_ref(), [0]);
-                // Simulated verify writes folded states into caches; a retract restores initial cells.
-                let mut folded_states = Vec::new();
-                for &layer in &blobs.layers {
-                    let arrays = fx.caches[layer].as_arrays_cache_mut().unwrap();
-                    let next_conv = rand_bf16(&[1, 3, 10240]);
-                    let next_rec =
-                        MxArray::random_normal(&[1, 48, 128, 128], 0.0, 0.3, Some(DType::Float32))
-                            .unwrap();
-                    arrays.set(0, next_conv.clone()).unwrap();
-                    arrays.set(1, next_rec.clone()).unwrap();
-                    folded_states.push((next_conv, next_rec));
-                }
-                blobs.apply_views(&mut fx.caches).unwrap();
-                for ((c0, r0), (c1, r1)) in initial.iter().zip(linear_states(&fx.caches).iter()) {
-                    assert!(bytes_equal(c0, c1), "{tag}: retract restored conv");
-                    assert!(bytes_equal(r0, r1), "{tag}: retract restored recurrent");
-                }
-                // Bad retain_from_caches leaves state untouched.
-                for bad in [0, DFLASH2_VERIFY_ROWS + 1] {
-                    assert!(
-                        blobs.retain_from_caches(&fx.tape, bad, &fx.caches).is_err(),
-                        "{tag}: bad keep {bad}"
-                    );
-                }
-                assert!(blobs.pending.is_none());
-                // Now commit folded_states + tape via retain_from_caches.
-                for (row, &layer) in blobs.layers.iter().enumerate() {
-                    let arrays = fx.caches[layer].as_arrays_cache_mut().unwrap();
-                    arrays.set(0, folded_states[row].0.clone()).unwrap();
-                    arrays.set(1, folded_states[row].1.clone()).unwrap();
-                }
-                blobs
-                    .retain_from_caches(&fx.tape, keep, &fx.caches)
-                    .unwrap();
-                // Subsequent retract restores the committed folded_states, not initial.
-                for &layer in &blobs.layers {
-                    let arrays = fx.caches[layer].as_arrays_cache_mut().unwrap();
-                    arrays.set(0, rand_bf16(&[1, 3, 10240])).unwrap();
-                }
-                blobs.apply_views(&mut fx.caches).unwrap();
-                for ((fc, fr), (cc, cr)) in
-                    folded_states.iter().zip(linear_states(&fx.caches).iter())
-                {
-                    assert!(bytes_equal(fc, cc), "{tag}: post-commit conv view");
-                    assert!(bytes_equal(fr, cr), "{tag}: post-commit recurrent view");
-                }
-                for row in 0..blobs.layers.len() {
-                    assert_eq!(
-                        blobs.pending(row).unwrap()[5].to_int32().unwrap().as_ref(),
-                        [keep as i32]
-                    );
-                }
-                // settle matches exact replay_into from folded_states.
-                let mut reference = Vec::new();
-                for (row, &layer) in blobs.layers.iter().enumerate() {
-                    let t = fx.tape[layer].as_ref().unwrap();
-                    let k = if tiled {
-                        t.kernel.k.clone()
-                    } else {
-                        t.kernel.k.repeat(3, 2).unwrap()
-                    };
-                    let expanded = GdnLayerTape {
-                        kernel: GdnKernelTape {
-                            q: k.clone(),
-                            k,
-                            v: t.kernel.v.clone(),
-                            g: t.kernel.g.clone(),
-                            beta: t.kernel.beta.clone(),
-                            tiled_heads: tiled,
-                        },
-                        qkv: t.qkv.clone(),
-                        conv_kernel_dim: 4,
-                    };
-                    let mut arrays = ArraysCache::new(2);
-                    expanded
-                        .replay_into(
-                            &mut arrays,
-                            Some(&folded_states[row].0),
-                            Some(&folded_states[row].1),
-                            keep,
-                        )
-                        .unwrap();
-                    reference.push((
-                        arrays.get(0).unwrap().clone(),
-                        arrays.get(1).unwrap().clone(),
-                    ));
-                }
-                blobs.settle(&mut fx.caches).unwrap();
-                assert!(blobs.pending.is_none());
-                for (row, ((rc, rr), (sc, sr))) in reference
-                    .iter()
-                    .zip(linear_states(&fx.caches).iter())
-                    .enumerate()
-                {
-                    assert!(bytes_equal(rc, sc), "{tag}: settled conv row {row}");
-                    assert!(bytes_equal(rr, sr), "{tag}: settled state row {row}");
-                }
-                // Even apply_views after settle keeps the settled frontier.
-                blobs.apply_views(&mut fx.caches).unwrap();
-                for (row, ((rc, rr), (sc, sr))) in reference
-                    .iter()
-                    .zip(linear_states(&fx.caches).iter())
-                    .enumerate()
-                {
-                    assert!(
-                        bytes_equal(rc, sc),
-                        "{tag}: post-settle apply_views conv row {row}"
-                    );
-                    assert!(
-                        bytes_equal(rr, sr),
-                        "{tag}: post-settle apply_views state row {row}"
-                    );
-                }
-            }
         }
     }
 }

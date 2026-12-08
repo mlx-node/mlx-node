@@ -97,7 +97,18 @@ pub fn apply_partial_rope(
 /// `2^ceil(log2(r))` for positive f32 `r`, exact (`kernel.py:22-38`
 /// `fast_round_scale`): a log2 guess corrected by exact compares against a
 /// table of powers of two.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn pow2_ceil(r: &MxArray) -> Result<MxArray> {
+    pow2_ceil_inner(r)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn pow2_ceil(r: &MxArray) -> Result<MxArray> {
+    pow2_ceil_inner(r)
+}
+
+fn pow2_ceil_inner(r: &MxArray) -> Result<MxArray> {
     // index k + 149 holds 2^k, k = -149..=128 (2^128 = inf as in the bit form)
     let table: Vec<f32> = (0u32..=277)
         .map(|i| {
@@ -125,7 +136,18 @@ pub(crate) fn pow2_ceil(r: &MxArray) -> Result<MxArray> {
 
 /// Round to the e2m1 grid, ties to even, sign kept (`kernel_stub.e2m1_round`;
 /// `-0.0` gives `+0.0` like `torch.sign`).
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn e2m1_round(v: &MxArray) -> Result<MxArray> {
+    e2m1_round_inner(v)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn e2m1_round(v: &MxArray) -> Result<MxArray> {
+    e2m1_round_inner(v)
+}
+
+fn e2m1_round_inner(v: &MxArray) -> Result<MxArray> {
     let grid = MxArray::from_float32(&[0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], &[8])?;
     let mag = v.abs()?;
     let mut idx = int_scalar(0)?;
@@ -340,6 +362,3 @@ pub fn engram_gate(
     h.add(&gate.reshape(&[d[0], d[1], 1])?.mul(&v)?)?
         .astype(x.dtype()?)
 }
-
-#[cfg(test)]
-mod tests;

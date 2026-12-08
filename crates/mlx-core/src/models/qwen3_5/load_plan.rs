@@ -44,7 +44,7 @@ use super::persistence::{
 /// fails, as Splash's start fails when `compiledAttention` has "no
 /// paged-attention kernel for layout". Every GPU family loads: Splash's
 /// `kMinimumAppleGpuFamily` is an engine-wide floor, not this kernel's.
-pub(crate) fn qwen35_pool_cache_dtype(
+pub fn qwen35_pool_cache_dtype(
     label: &str,
     format: KvFormat,
     heads: PoolHeads,
@@ -79,14 +79,14 @@ pub(crate) fn qwen35_pool_cache_dtype(
 
 /// Query heads, KV heads and head size of a pool's full-attention layers.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PoolHeads {
+pub struct PoolHeads {
     pub query: u32,
     pub kv: u32,
     pub dim: u32,
 }
 
 impl PoolHeads {
-    pub(crate) fn of(config: &Qwen3_5Config) -> Self {
+    pub fn of(config: &Qwen3_5Config) -> Self {
         Self {
             query: config.num_heads.max(0) as u32,
             kv: config.num_kv_heads.max(0) as u32,
@@ -95,15 +95,15 @@ impl PoolHeads {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// Loads on this thread see no Metal device.
-    pub(crate) static NO_METAL_POOL: std::cell::Cell<bool> =
+    pub static NO_METAL_POOL: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
 
 fn metal_device() -> bool {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if NO_METAL_POOL.with(std::cell::Cell::get) {
         return false;
     }
@@ -114,14 +114,14 @@ fn metal_device() -> bool {
 /// backends). A load without a GPU paged backend has no pool: training, eval
 /// and calibration run on it, and its chat turns take the flat lane
 /// ([`qwen35_flat_lane_check`]).
-pub(crate) fn qwen35_pool_backend() -> bool {
+pub fn qwen35_pool_backend() -> bool {
     metal_device()
 }
 
 /// The flat autoregressive lane serves only a load without a GPU paged
 /// backend (Metal or CUDA). When a GPU paged backend is active, every turn
 /// runs on the pool.
-pub(crate) fn qwen35_flat_lane_check(label: &str) -> Result<()> {
+pub fn qwen35_flat_lane_check(label: &str) -> Result<()> {
     if !metal_device() {
         return Ok(());
     }
@@ -133,7 +133,7 @@ pub(crate) fn qwen35_flat_lane_check(label: &str) -> Result<()> {
 
 /// A load without a pool keeps its K/V in bf16: int8 K/V lives only in the
 /// pool (Splash `RuntimeResourcesConfig::kvFormat`).
-pub(crate) fn qwen35_no_pool_format(label: &str, format: KvFormat) -> Result<()> {
+pub fn qwen35_no_pool_format(label: &str, format: KvFormat) -> Result<()> {
     match format {
         KvFormat::Bf16 => Ok(()),
         KvFormat::Int8 => Err(Error::from_reason(format!(
@@ -146,7 +146,7 @@ pub(crate) fn qwen35_no_pool_format(label: &str, format: KvFormat) -> Result<()>
 /// The blocks a pool starts with: `layout`'s runway pages (Splash
 /// `kvRunwayPages(minimumExtentPages)`) and one request's recurrent state,
 /// which the scheduler charges inside the pool.
-pub(crate) fn qwen35_runway_blocks(
+pub fn qwen35_runway_blocks(
     block_size: u32,
     bytes_per_block: u64,
     recurrent_state_bytes: u64,
@@ -162,7 +162,7 @@ pub(crate) fn qwen35_runway_blocks(
 /// The paged pool a load builds: blocks of `format` over the full-attention
 /// layers.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PoolGeometry {
+pub struct PoolGeometry {
     pub format: KvFormat,
     pub bytes_per_block: u64,
     pub block_size: u32,
@@ -173,7 +173,7 @@ pub(crate) struct PoolGeometry {
 
 /// What a DFlash2 draft adds to a plan.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct DraftTerms {
+pub struct DraftTerms {
     pub tap_layers: usize,
     /// The lane's draft ring and context window.
     pub lane_bytes: u64,
@@ -183,7 +183,7 @@ pub(crate) struct DraftTerms {
 }
 
 impl DraftTerms {
-    pub(crate) fn of(config: &DFlash2Config, weight_bytes: u64) -> Self {
+    pub fn of(config: &DFlash2Config, weight_bytes: u64) -> Self {
         Self {
             tap_layers: config.target_layers.len(),
             lane_bytes: config.lane_bytes(),
@@ -194,7 +194,7 @@ impl DraftTerms {
 }
 
 /// The lanes one load prices.
-pub(crate) struct LoadLanes<'a> {
+pub struct LoadLanes<'a> {
     pub config: &'a Qwen3_5Config,
     pub recurrent_state_bytes: u64,
     pub pool: Option<PoolGeometry>,
@@ -218,7 +218,7 @@ pub(crate) struct LoadLanes<'a> {
 
 /// The most decode lanes a Qwen3.5 load runs on a machine of
 /// `physical_bytes`: the hybrid live-state cap from 256 GB, 4 below.
-pub(crate) fn qwen35_lane_ceiling(physical_bytes: Option<u64>) -> usize {
+pub fn qwen35_lane_ceiling(physical_bytes: Option<u64>) -> usize {
     lane_ceiling_for_physical_memory(
         physical_bytes,
         crate::engine::recurrent_state::HYBRID_LIVE_STATE_UNITS,
@@ -228,7 +228,7 @@ pub(crate) fn qwen35_lane_ceiling(physical_bytes: Option<u64>) -> usize {
 /// The decode lanes the scheduler can run on a Qwen3.5 load: this machine's
 /// lane ceiling (`MLX_SCHED_MAX_NUM_SEQS` only lowers it), or one when every
 /// turn runs whole-turn.
-pub(crate) fn qwen35_scheduler_lanes() -> u32 {
+pub fn qwen35_scheduler_lanes() -> u32 {
     if super::model::Qwen35SchedulerState::force_serial() {
         1
     } else {
@@ -242,7 +242,7 @@ pub(crate) fn qwen35_scheduler_lanes() -> u32 {
 /// step: one AR row, or the widest MTP verify the scheduler reserves
 /// (`MAX_DRAFTS` drafts and the anchor). A one-lane plan keeps the
 /// transient [`pool_lane_transient`] prices.
-fn decode_step_rows(lanes: u32, mtp: bool) -> u64 {
+pub fn decode_step_rows(lanes: u32, mtp: bool) -> u64 {
     let per_lane = if mtp {
         super::scheduled_mtp::MAX_DRAFTS as u64 + 1
     } else {
@@ -258,7 +258,7 @@ fn decode_step_rows(lanes: u32, mtp: bool) -> u64 {
 /// step keep the one-lane window. Lanes give way first: the window never
 /// shrinks for a lane, and a load the one-lane plan admits always loads. A
 /// load without a pool prices its footprint only.
-pub(crate) fn evaluate_qwen35_plan(
+pub fn evaluate_qwen35_plan(
     label: &str,
     lanes: &LoadLanes<'_>,
     live: LiveMemory,
@@ -391,7 +391,7 @@ fn lanes_state_bytes(lanes: &LoadLanes<'_>) -> u64 {
 /// aside; the automatic tier turns off (`diskOff`) when the plan cannot hold
 /// the model beside it, or `--max-context` beside it while it can without.
 /// The plan's `state_staging_bytes` says whether the tier may open.
-pub(crate) fn plan_with_disk(
+pub fn plan_with_disk(
     label: &str,
     lanes: &mut LoadLanes<'_>,
     live: LiveMemory,
@@ -442,7 +442,7 @@ fn turn_window(plan: &MemoryPlan) -> Option<ContextBounds> {
 }
 
 /// Splash `ServingRuntime::start`'s `--max-context` refusal over `plan`.
-pub(crate) fn check_qwen35_max_context(
+pub fn check_qwen35_max_context(
     label: &str,
     plan: &MemoryPlan,
     max_context: Option<u32>,
@@ -456,7 +456,7 @@ pub(crate) fn check_qwen35_max_context(
 
 /// A load without a plan (device memory unreadable) serves at most its
 /// native window.
-fn check_unplanned_max_context(
+pub fn check_unplanned_max_context(
     label: &str,
     config: &Qwen3_5Config,
     max_context: Option<u32>,
@@ -474,7 +474,7 @@ fn check_unplanned_max_context(
 /// when `pool` is set, else the footprint; `draft_lanes` when the scheduler
 /// runs the draft's turns as decode lanes. `None` when the working set is
 /// unreadable.
-pub(crate) fn plan_qwen35_load<T: DFlash2Target>(
+pub fn plan_qwen35_load<T: DFlash2Target>(
     label: &str,
     target: &T,
     recurrent_state_bytes: u64,
@@ -509,7 +509,7 @@ pub(crate) fn plan_qwen35_load<T: DFlash2Target>(
 
 /// [`plan_qwen35_load`] as if `freed_bytes` of what the device holds now
 /// were free, with no log line.
-pub(crate) fn plan_qwen35_load_freed<T: DFlash2Target>(
+pub fn plan_qwen35_load_freed<T: DFlash2Target>(
     label: &str,
     target: &T,
     recurrent_state_bytes: u64,
@@ -551,14 +551,14 @@ pub(crate) fn plan_qwen35_load_freed<T: DFlash2Target>(
 }
 
 /// The most of the pool's blocks a load's GGUF planes may take.
-pub(crate) const PLANES_POOL_LOSS_LIMIT: f64 = 0.15;
+pub const PLANES_POOL_LOSS_LIMIT: f64 = 0.15;
 
 /// Whether a load keeps its GGUF planes of `planes_bytes`: `with` is its plan
 /// with the planes resident, `without` the plan with those bytes free. The
 /// planes stay only when both plans grant the same lanes and window and the
 /// pool loses at most [`PLANES_POOL_LOSS_LIMIT`] of its blocks. `Ok` holds
 /// the ledger line, `Err` the reason they leave.
-pub(crate) fn planes_ledger(
+pub fn planes_ledger(
     planes_bytes: u64,
     with: &MemoryPlan,
     without: &MemoryPlan,
@@ -594,7 +594,7 @@ pub(crate) fn planes_ledger(
 
 /// Splash `auditActualMemory` at the end of a load: what is resident now
 /// against `plan`. `pool_bytes` is this load's pool, already registered.
-pub(crate) fn audit_qwen35_load(label: &str, plan: &MemoryPlan, pool_bytes: u64) -> Result<()> {
+pub fn audit_qwen35_load(label: &str, plan: &MemoryPlan, pool_bytes: u64) -> Result<()> {
     let Some(live) = live_memory() else {
         return Ok(());
     };
@@ -609,7 +609,8 @@ pub(crate) fn audit_qwen35_load(label: &str, plan: &MemoryPlan, pool_bytes: u64)
 /// The audit's view of `live` once this load's pool of `pool_bytes` is
 /// registered: the coordinator holds that pool with its staging, which the
 /// audit charges from the plan, so neither is another pool.
-fn measured_after_load(plan: &MemoryPlan, live: LiveMemory, pool_bytes: u64) -> MeasuredMemory {
+#[cfg_attr(feature = "test-hooks", allow(private_interfaces))]
+pub fn measured_after_load(plan: &MemoryPlan, live: LiveMemory, pool_bytes: u64) -> MeasuredMemory {
     let own = match pool_bytes {
         0 => 0,
         bytes => bytes.saturating_add(plan.footprint.staging_bytes),
@@ -626,7 +627,7 @@ fn measured_after_load(plan: &MemoryPlan, live: LiveMemory, pool_bytes: u64) -> 
 /// queries from KV position 7,168 where the device scores them), `Bf16` for
 /// a dense load with no draft (its autoregressive decode reads slower with
 /// int8 queries) and for MoE.
-pub(crate) fn default_activations(moe: bool, draft: bool) -> crate::transformer::Activations {
+pub fn default_activations(moe: bool, draft: bool) -> crate::transformer::Activations {
     if !moe && draft {
         crate::transformer::Activations::Auto
     } else {
@@ -636,7 +637,7 @@ pub(crate) fn default_activations(moe: bool, draft: bool) -> crate::transformer:
 
 /// The page of a dense Qwen3.5 pool: its block and its key order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PoolPage {
+pub struct PoolPage {
     pub block_size: u32,
     /// Keys token-major, values dimension-major
     /// (`mlx_paged_attn::PageLayout::keys_token_major`).
@@ -645,7 +646,7 @@ pub(crate) struct PoolPage {
 
 /// What [`pool_page`] reads of a load.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PageInputs {
+pub struct PageInputs {
     pub heads: PoolHeads,
     pub cache_dtype: mlx_paged_attn::metal::MetalDtype,
     /// The load has a DFlash2 draft. Such a load plans no native MTP turn
@@ -669,7 +670,7 @@ pub(crate) struct PageInputs {
 ///
 /// A store a 16-token load wrote moves into the new page at the first load
 /// (`dflash2_state::migrate`).
-pub(crate) fn pool_page(load: &PageInputs) -> PoolPage {
+pub fn pool_page(load: &PageInputs) -> PoolPage {
     let vllm_page = PoolPage {
         block_size: load.explicit_block.unwrap_or(16),
         keys_token_major: false,
@@ -690,7 +691,7 @@ pub(crate) fn pool_page(load: &PageInputs) -> PoolPage {
 }
 
 /// Whether this GPU builds the in-place prefill attention pipelines.
-pub(crate) fn device_builds_tile() -> bool {
+pub fn device_builds_tile() -> bool {
     crate::transformer::paged_kv_cache_adapter::device_prefill_mpp_builds()
 }
 
@@ -768,7 +769,7 @@ pub async fn estimate_qwen35_context_window(
 /// plan a load makes from the header, the device and the load's draft and
 /// memory cap. A load that cannot read its planes in whole 64-row bands or
 /// whose device refuses a pipeline writes fewer.
-pub(crate) fn planes_estimate_bytes(
+pub fn planes_estimate_bytes(
     source: &CheckpointSource,
     moe: bool,
     draft: bool,
@@ -790,7 +791,7 @@ pub(crate) fn planes_estimate_bytes(
 
 /// Bytes of a checkpoint's weight files: a directory's top-level
 /// safetensors, or the GGUF and its companion.
-pub(crate) fn checkpoint_weight_bytes(source: &CheckpointSource) -> Result<u64> {
+pub fn checkpoint_weight_bytes(source: &CheckpointSource) -> Result<u64> {
     let stat = |path: &Path| {
         std::fs::metadata(path)
             .map(|metadata| metadata.len())
@@ -836,7 +837,7 @@ pub(crate) fn checkpoint_weight_bytes(source: &CheckpointSource) -> Result<u64> 
 
 /// What a load of a checkpoint reads from its weights, taken from the
 /// headers alone.
-pub(crate) struct CheckpointHeader {
+pub struct CheckpointHeader {
     /// The compute dtype the load settles on.
     pub compute: DType,
     /// The sanitized `mtp.*` keys the load's MTP gate sees, with their dtypes.
@@ -878,7 +879,7 @@ fn safetensors_dtypes(paths: &[PathBuf]) -> Result<Vec<(String, DType)>> {
 /// sanitized keys (the GGUF ones are the import's): the compute dtype, and
 /// the `mtp.*` keys from the body, else (no inline MTP) the dense loader's
 /// sidecar, else the split drafter.
-pub(crate) fn checkpoint_header(source: &CheckpointSource, moe: bool) -> Result<CheckpointHeader> {
+pub fn checkpoint_header(source: &CheckpointSource, moe: bool) -> Result<CheckpointHeader> {
     let mut raw_dtypes = match source {
         CheckpointSource::Dir(dir) => safetensors_dtypes(&checkpoint_safetensors_files(dir)?)?,
         CheckpointSource::Gguf(checkpoint) => imported_dtypes(
@@ -967,7 +968,7 @@ fn read_config_json(dir: &Path) -> Result<serde_json::Value> {
         })
 }
 
-pub(crate) struct EstimateInput<'a> {
+pub struct EstimateInput<'a> {
     /// The directory holding the checkpoint's `config.json`.
     pub asset_dir: &'a Path,
     pub moe: bool,
@@ -985,7 +986,7 @@ pub(crate) struct EstimateInput<'a> {
 /// The plan a load of `input` would make on the device now, with the
 /// target's and the draft's weight files counted as active bytes; with its
 /// planes when [`planes_ledger`] keeps them.
-pub(crate) fn estimate_qwen35_load(
+pub fn estimate_qwen35_load(
     label: &str,
     input: &EstimateInput<'_>,
 ) -> Result<Option<Qwen35ContextEstimate>> {
@@ -1011,10 +1012,7 @@ pub(crate) fn estimate_qwen35_load(
 /// of the plans with and without them. A load that would lose a lane, its
 /// window or too much of its pool to them never allocates them. `Ok` holds
 /// the ledger line, `Err` why they leave.
-pub(crate) fn admit_planes(
-    label: &str,
-    input: &EstimateInput<'_>,
-) -> std::result::Result<String, String> {
+pub fn admit_planes(label: &str, input: &EstimateInput<'_>) -> std::result::Result<String, String> {
     let plans = estimate_plans(label, input)
         .map_err(|error| error.reason)?
         .ok_or_else(|| "the working set is unreadable".to_string())?;
@@ -1184,6 +1182,3 @@ fn estimate_plans(label: &str, input: &EstimateInput<'_>) -> Result<Option<Estim
         cap,
     }))
 }
-
-#[cfg(test)]
-mod tests;

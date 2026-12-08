@@ -1,18 +1,13 @@
-use std::sync::OnceLock;
-
 use crate::array::attention::{scaled_dot_product_attention, scaled_dot_product_attention_causal};
 use crate::array::{DType, MxArray};
-use crate::engine::decode_tuning::{gpu_core_count, grouped_partition_stripes};
+use crate::engine::decode_tuning::gpu_core_count;
 use crate::inference_trace::{
     elapsed_ms, enabled as inference_trace_enabled, write as write_inference_trace,
 };
 use crate::nn::{Linear, RMSNorm, RoPE, rms_norm_unscaled};
 use crate::transformer::paged_kv_cache_adapter::{
-    DenseAttentionWindow, PagedAttentionV2Layout, PagedDecodeRouteHint, PagedKVCacheAdapter,
-    PagedRaggedRow, SeqId,
+    PagedDecodeRouteHint, PagedKVCacheAdapter, PagedRaggedRow, SeqId,
 };
-#[cfg(test)]
-use crate::transformer::paged_policy::mlx_sdpa_uses_fused_kernel;
 use crate::transformer::paged_policy::{
     LivePrefillHeadroom, estimate_paged_pool_sdpa_bytes, estimate_varlen_paged_attention_bytes,
     live_headroom, prefill_sdpa_effective_dtype,
@@ -29,723 +24,801 @@ use super::layer_cache::Gemma4LayerCache;
 /// module's header for why: both dense arms used to be one edit away from
 /// handing raw, null-block-backed K/V to a window-blind kernel with the whole
 /// crate still green.
+#[cfg(not(feature = "test-hooks"))]
 mod dense_cache_hit;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod dense_cache_hit;
 
 use dense_cache_hit::{DenseCacheHitKv, GlobalDenseKernel, cache_hit_dense_window_arg};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CacheHitPrefillMode {
-    /// Keep the physical paged pool authoritative and choose the compute
-    /// operator from live memory headroom.
-    Auto,
-    /// Gather paged K/V inside the MLX graph and run matrix SDPA.
-    ForceSdpa,
-    /// Run compact varlen PagedAttention directly over the physical pool.
-    ForceVarlen,
-    /// Preserve the former duplicated-block-row PagedAttention bridge.
-    ForceLegacy,
-    /// Materialize K/V through the synchronous host-read fallback.
-    ForceHostRead,
-}
+mod policy_vis {
+    use std::sync::OnceLock;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CacheHitPrefillPath {
-    PagedPoolSdpa,
-    PagedVarlen,
-    PagedLegacy,
-    HostRead,
-}
+    use crate::array::{DType, MxArray};
+    use crate::engine::decode_tuning::grouped_partition_stripes;
+    use crate::nn::RoPE;
+    use crate::transformer::paged_kv_cache_adapter::{
+        DenseAttentionWindow, PagedAttentionV2Layout, PagedDecodeRouteHint,
+    };
+    use crate::transformer::paged_policy::{
+        estimate_paged_pool_sdpa_bytes, estimate_varlen_paged_attention_bytes,
+        prefill_sdpa_effective_dtype,
+    };
+    use napi::bindgen_prelude::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CacheHitPrefillPlan {
-    path: CacheHitPrefillPath,
-    /// Sliding window of the KV group this chunk belongs to; `0` = global.
-    ///
-    /// The window is a property of the attention being computed, so it
-    /// belongs to the plan alongside the route rather than being re-derived
-    /// per branch. Every arm that computes attention must answer it: the two
-    /// kernel routes read it off the adapter, and the two dense routes get it
-    /// back from the windowed gather that hands them their K/V. There is
-    /// deliberately no `Default` for this struct, so a new field or a new
-    /// `CacheHitPrefillPath` variant cannot pick up a silent `0`, and the type
-    /// is [`DenseAttentionWindow`] rather than `u32` so a literal cannot be
-    /// written here either.
-    sliding_window: DenseAttentionWindow,
-    estimated_sdpa_bytes: u64,
-    estimated_varlen_bytes: u64,
-    live_headroom_bytes: Option<u64>,
-}
+    use super::super::config::Gemma4Config;
 
-const PREFILL_HEADROOM_RESERVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum CacheHitPrefillMode {
+        /// Keep the physical paged pool authoritative and choose the compute
+        /// operator from live memory headroom.
+        Auto,
+        /// Gather paged K/V inside the MLX graph and run matrix SDPA.
+        ForceSdpa,
+        /// Run compact varlen PagedAttention directly over the physical pool.
+        ForceVarlen,
+        /// Preserve the former duplicated-block-row PagedAttention bridge.
+        ForceLegacy,
+        /// Materialize K/V through the synchronous host-read fallback.
+        ForceHostRead,
+    }
 
-const DECODE_CONTEXT_BUCKET_TOKENS: u32 = 4 * 1024;
-const DECODE_SDPA_CROSSOVER_TOKENS: u64 = 64 * 1024;
-const DECODE_FIXED_OVERHEAD_BYTES: u64 = 64 * 1024 * 1024;
-const DECODE_HEADROOM_RESERVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum CacheHitPrefillPath {
+        PagedPoolSdpa,
+        PagedVarlen,
+        PagedLegacy,
+        HostRead,
+    }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PagedDecodeMode {
-    Auto,
-    ForceSdpa,
-    ForcePagedAttention,
-}
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CacheHitPrefillPlan {
+        pub path: CacheHitPrefillPath,
+        /// Sliding window of the KV group this chunk belongs to; `0` = global.
+        ///
+        /// The window is a property of the attention being computed, so it
+        /// belongs to the plan alongside the route rather than being re-derived
+        /// per branch. Every arm that computes attention must answer it: the two
+        /// kernel routes read it off the adapter, and the two dense routes get it
+        /// back from the windowed gather that hands them their K/V. There is
+        /// deliberately no `Default` for this struct, so a new field or a new
+        /// `CacheHitPrefillPath` variant cannot pick up a silent `0`, and the type
+        /// is [`DenseAttentionWindow`] rather than `u32` so a literal cannot be
+        /// written here either.
+        pub sliding_window: DenseAttentionWindow,
+        pub estimated_sdpa_bytes: u64,
+        pub estimated_varlen_bytes: u64,
+        pub live_headroom_bytes: Option<u64>,
+    }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PagedDecodePath {
-    PagedPoolSdpa,
-    PagedAttention,
-}
+    pub const PREFILL_HEADROOM_RESERVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PagedDecodeReason {
-    ExplicitSdpa,
-    ExplicitSdpaUnavailable,
-    ExplicitPaged,
-    DirectGroupedCandidate,
-    SdpaFailedInBucket,
-    GraphBackendUnavailable,
-    UnsupportedDtype,
-    UnsupportedGeometry,
-    BelowMeasuredCrossover,
-    UnknownHeadroom,
-    ScratchEstimateOverflow,
-    InsufficientHeadroom,
-    AutoSdpaFits,
-}
+    pub const DECODE_CONTEXT_BUCKET_TOKENS: u32 = 4 * 1024;
+    pub const DECODE_SDPA_CROSSOVER_TOKENS: u64 = 64 * 1024;
+    pub const DECODE_FIXED_OVERHEAD_BYTES: u64 = 64 * 1024 * 1024;
+    pub const DECODE_HEADROOM_RESERVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-impl PagedDecodeReason {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::ExplicitSdpa => "explicit_sdpa",
-            Self::ExplicitSdpaUnavailable => "explicit_sdpa_unavailable",
-            Self::ExplicitPaged => "explicit_paged",
-            Self::DirectGroupedCandidate => "direct_grouped_candidate",
-            Self::SdpaFailedInBucket => "sdpa_failed_in_bucket",
-            Self::GraphBackendUnavailable => "graph_backend_unavailable",
-            Self::UnsupportedDtype => "unsupported_dtype",
-            Self::UnsupportedGeometry => "unsupported_geometry",
-            Self::BelowMeasuredCrossover => "below_measured_crossover",
-            Self::UnknownHeadroom => "unknown_headroom",
-            Self::ScratchEstimateOverflow => "scratch_estimate_overflow",
-            Self::InsufficientHeadroom => "insufficient_headroom",
-            Self::AutoSdpaFits => "auto_sdpa_fits",
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum PagedDecodeMode {
+        Auto,
+        ForceSdpa,
+        ForcePagedAttention,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum PagedDecodePath {
+        PagedPoolSdpa,
+        PagedAttention,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum PagedDecodeReason {
+        ExplicitSdpa,
+        ExplicitSdpaUnavailable,
+        ExplicitPaged,
+        DirectGroupedCandidate,
+        SdpaFailedInBucket,
+        GraphBackendUnavailable,
+        UnsupportedDtype,
+        UnsupportedGeometry,
+        BelowMeasuredCrossover,
+        UnknownHeadroom,
+        ScratchEstimateOverflow,
+        InsufficientHeadroom,
+        AutoSdpaFits,
+    }
+
+    impl PagedDecodeReason {
+        pub(super) fn as_str(self) -> &'static str {
+            match self {
+                Self::ExplicitSdpa => "explicit_sdpa",
+                Self::ExplicitSdpaUnavailable => "explicit_sdpa_unavailable",
+                Self::ExplicitPaged => "explicit_paged",
+                Self::DirectGroupedCandidate => "direct_grouped_candidate",
+                Self::SdpaFailedInBucket => "sdpa_failed_in_bucket",
+                Self::GraphBackendUnavailable => "graph_backend_unavailable",
+                Self::UnsupportedDtype => "unsupported_dtype",
+                Self::UnsupportedGeometry => "unsupported_geometry",
+                Self::BelowMeasuredCrossover => "below_measured_crossover",
+                Self::UnknownHeadroom => "unknown_headroom",
+                Self::ScratchEstimateOverflow => "scratch_estimate_overflow",
+                Self::InsufficientHeadroom => "insufficient_headroom",
+                Self::AutoSdpaFits => "auto_sdpa_fits",
+            }
+        }
+
+        pub(super) fn signature(self) -> u64 {
+            self as u64
         }
     }
 
-    fn signature(self) -> u64 {
-        self as u64
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PagedDecodePlan {
+        pub path: PagedDecodePath,
+        pub reason: PagedDecodeReason,
+        pub context_bucket_end: u64,
+        pub estimated_per_invocation_bytes: Option<u64>,
+        pub estimated_total_bytes: Option<u64>,
+        pub live_headroom_bytes: Option<u64>,
+        pub scratch_budget_bytes: Option<u64>,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct PagedDecodePolicyInput {
+        pub mode: PagedDecodeMode,
+        pub query_dtype: DType,
+        pub cache_dtype: Option<DType>,
+        pub context_bucket_end: u64,
+        pub num_query_heads: u64,
+        pub num_kv_heads: u64,
+        pub head_dim: u64,
+        pub block_size: u32,
+        pub logical_full_attention_invocations: u64,
+        pub graph_backend_available: bool,
+        pub direct_grouped_candidate: bool,
+        pub live_headroom_bytes: Option<u64>,
+        pub sdpa_failed_in_bucket: bool,
+    }
+
+    pub fn parse_paged_decode_mode(route: Option<&str>) -> PagedDecodeMode {
+        match route.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            None | Some("") | Some("auto") => PagedDecodeMode::Auto,
+            Some("sdpa") | Some("paged_pool_sdpa") => PagedDecodeMode::ForceSdpa,
+            Some("paged") | Some("paged_attention") => PagedDecodeMode::ForcePagedAttention,
+            Some(_) => PagedDecodeMode::Auto,
+        }
+    }
+
+    pub fn resolve_paged_decode_mode(
+        route: Option<&str>,
+        grouped_d512: Option<&str>,
+    ) -> PagedDecodeMode {
+        let explicit = parse_paged_decode_mode(route);
+        let grouped_requested = parse_grouped_d512_selector(grouped_d512) == "force";
+        if grouped_requested && matches!(explicit, PagedDecodeMode::Auto) {
+            PagedDecodeMode::ForcePagedAttention
+        } else {
+            explicit
+        }
+    }
+
+    /// Parse the D512 escape hatch with the dispatchers' exact, case-sensitive
+    /// values. Auto takes the grouped kernel with the device rule's partitions;
+    /// an explicit unsupported value remains the rollback switch.
+    pub fn parse_grouped_d512_selector(value: Option<&str>) -> &'static str {
+        match value {
+            None | Some("1" | "on" | "auto" | "true") => "auto",
+            Some("force") => "force",
+            _ => "off",
+        }
+    }
+
+    pub fn grouped_d512_diagnostic_config() -> (&'static str, Option<u32>) {
+        static CONFIG: OnceLock<(String, Option<u32>)> = OnceLock::new();
+        let config = CONFIG.get_or_init(|| {
+            let selector_env = std::env::var("MLX_PAGED_GROUPED_D512").ok();
+            let selector = parse_grouped_d512_selector(selector_env.as_deref());
+            let stripes = std::env::var("MLX_PAGED_GROUPED_D512_STRIPES")
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok())
+                .filter(|value| matches!(value, 4 | 8 | 16 | 32 | 64 | 128 | 256));
+            (selector.to_string(), stripes)
+        });
+        (config.0.as_str(), config.1)
+    }
+
+    /// The D512 reducer's partition policy (the dispatcher admits 4..=256).
+    const GROUPED_D512_MAX_STRIPES: u32 = 256;
+
+    pub fn grouped_d512_planned_stripes(
+        selector: &str,
+        override_stripes: Option<u32>,
+        actual_context: u32,
+        num_heads: i32,
+        gpu_cores: u32,
+    ) -> Option<u32> {
+        // The kernel partitions contexts beyond one generic 512-token partition.
+        // Explicit diagnostics always win over the device rule.
+        (actual_context > 512 && selector != "off").then(|| {
+            override_stripes.unwrap_or_else(|| {
+                grouped_partition_stripes(
+                    actual_context,
+                    num_heads.max(1) as u32,
+                    gpu_cores,
+                    GROUPED_D512_MAX_STRIPES,
+                )
+            })
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn grouped_d512_geometry_supported(
+        query_dtype: DType,
+        cache_dtype: Option<DType>,
+        block_size: u32,
+        num_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+    ) -> bool {
+        query_dtype == DType::BFloat16
+            && cache_dtype == Some(DType::BFloat16)
+            && block_size == 16
+            && matches!(
+                (num_heads, num_kv_heads),
+                (8, 1) | (16, 1) | (16, 2) | (32, 4)
+            )
+            && head_dim == 512
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn grouped_d512_kernel_candidate(
+        selector: &str,
+        override_stripes: Option<u32>,
+        total_context: u32,
+        query_dtype: DType,
+        cache_dtype: Option<DType>,
+        block_size: u32,
+        num_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        capability_confirmed: bool,
+        gpu_cores: u32,
+    ) -> (&'static str, Option<u32>) {
+        let grouped_stripes = grouped_d512_planned_stripes(
+            selector,
+            override_stripes,
+            total_context,
+            num_heads,
+            gpu_cores,
+        );
+        let exact_shape = grouped_d512_geometry_supported(
+            query_dtype,
+            cache_dtype,
+            block_size,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+        );
+        if exact_shape && capability_confirmed && grouped_stripes.is_some() {
+            ("grouped_d512_direct", grouped_stripes)
+        } else {
+            ("generic_v2", None)
+        }
+    }
+
+    pub fn paged_decode_route_hint(requested_paged_kernel: &str) -> PagedDecodeRouteHint {
+        if requested_paged_kernel == "grouped_d512_direct" {
+            PagedDecodeRouteHint::ForceD512Staged
+        } else {
+            // The model-level decision is authoritative. Passing Auto here would
+            // let the lower-level environment selector independently re-enable
+            // grouped D512 and make diagnostics lie.
+            PagedDecodeRouteHint::ForceGeneric
+        }
+    }
+
+    pub fn paged_decode_mode() -> PagedDecodeMode {
+        static MODE: OnceLock<PagedDecodeMode> = OnceLock::new();
+        *MODE.get_or_init(|| {
+            let route = std::env::var("MLX_GEMMA4_PAGED_DECODE_ROUTE").ok();
+            let grouped = std::env::var("MLX_PAGED_GROUPED_D512").ok();
+            resolve_paged_decode_mode(route.as_deref(), grouped.as_deref())
+        })
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn estimate_decode_sdpa_gather_bytes(
+        total_context: u64,
+        num_kv_heads: u64,
+        head_dim: u64,
+        dtype_bytes: u64,
+    ) -> u64 {
+        total_context
+            .saturating_mul(num_kv_heads)
+            .saturating_mul(head_dim)
+            .saturating_mul(dtype_bytes)
+            // K + V, plus the contiguous copy of each selected block view.
+            .saturating_mul(4)
+    }
+
+    pub fn decode_context_bucket_end(total_context: u32) -> u32 {
+        total_context
+            .max(1)
+            .div_ceil(DECODE_CONTEXT_BUCKET_TOKENS)
+            .saturating_mul(DECODE_CONTEXT_BUCKET_TOKENS)
+    }
+
+    fn checked_decode_sdpa_scratch(
+        context: u64,
+        num_query_heads: u64,
+        num_kv_heads: u64,
+        head_dim: u64,
+        dtype_bytes: u64,
+        logical_invocations: u64,
+    ) -> Option<(u64, u64)> {
+        let gather = context
+            .checked_mul(num_kv_heads)?
+            .checked_mul(head_dim)?
+            .checked_mul(dtype_bytes)?
+            // K + V, plus contiguous copies of both selected block views.
+            .checked_mul(4)?;
+        let scores = context
+            .checked_mul(num_query_heads)?
+            .checked_mul(dtype_bytes)?;
+        let per_invocation = gather.checked_add(scores)?;
+        let aggregate = per_invocation
+            .checked_mul(logical_invocations)?
+            .checked_add(DECODE_FIXED_OVERHEAD_BYTES)?;
+        Some((per_invocation, aggregate))
+    }
+
+    pub fn decode_scratch_budget(live_headroom_bytes: u64) -> u64 {
+        // Subtract the reserve first, then multiply as quotient+remainder so the
+        // 90% safety factor itself cannot overflow.
+        let after_reserve = live_headroom_bytes.saturating_sub(DECODE_HEADROOM_RESERVE_BYTES);
+        (after_reserve / 10)
+            .saturating_mul(9)
+            .saturating_add((after_reserve % 10).saturating_mul(9) / 10)
+    }
+
+    pub fn logical_full_attention_invocation_count(config: &Gemma4Config) -> u64 {
+        (0..config.num_hidden_layers.max(0) as usize)
+            .filter(|&idx| config.is_global_layer(idx))
+            .count() as u64
+    }
+
+    pub fn select_paged_decode_plan(input: PagedDecodePolicyInput) -> PagedDecodePlan {
+        let effective_dtype = prefill_sdpa_effective_dtype(input.query_dtype, input.cache_dtype);
+        let dtype_bytes = match effective_dtype {
+            Some(DType::Float16 | DType::BFloat16) => 2,
+            Some(DType::Float32) => 4,
+            _ => 0,
+        };
+        let scratch = (dtype_bytes > 0).then(|| {
+            checked_decode_sdpa_scratch(
+                input.context_bucket_end,
+                input.num_query_heads,
+                input.num_kv_heads,
+                input.head_dim,
+                dtype_bytes,
+                input.logical_full_attention_invocations,
+            )
+        });
+        let (estimated_per_invocation_bytes, estimated_total_bytes) = match scratch {
+            Some(Some((per_invocation, total))) => (Some(per_invocation), Some(total)),
+            _ => (None, None),
+        };
+        let scratch_budget_bytes = input.live_headroom_bytes.map(decode_scratch_budget);
+        let sdpa_constructible = input.graph_backend_available && dtype_bytes == 2;
+
+        let (path, reason) = match input.mode {
+            PagedDecodeMode::ForcePagedAttention => (
+                PagedDecodePath::PagedAttention,
+                PagedDecodeReason::ExplicitPaged,
+            ),
+            PagedDecodeMode::ForceSdpa if sdpa_constructible => (
+                PagedDecodePath::PagedPoolSdpa,
+                PagedDecodeReason::ExplicitSdpa,
+            ),
+            PagedDecodeMode::ForceSdpa => (
+                PagedDecodePath::PagedAttention,
+                PagedDecodeReason::ExplicitSdpaUnavailable,
+            ),
+            PagedDecodeMode::Auto if input.direct_grouped_candidate => (
+                PagedDecodePath::PagedAttention,
+                PagedDecodeReason::DirectGroupedCandidate,
+            ),
+            PagedDecodeMode::Auto if input.sdpa_failed_in_bucket => (
+                PagedDecodePath::PagedAttention,
+                PagedDecodeReason::SdpaFailedInBucket,
+            ),
+            PagedDecodeMode::Auto if !input.graph_backend_available => (
+                PagedDecodePath::PagedAttention,
+                PagedDecodeReason::GraphBackendUnavailable,
+            ),
+            PagedDecodeMode::Auto
+                if input.query_dtype != DType::BFloat16
+                    || input.cache_dtype != Some(DType::BFloat16) =>
+            {
+                (
+                    PagedDecodePath::PagedAttention,
+                    PagedDecodeReason::UnsupportedDtype,
+                )
+            }
+            PagedDecodeMode::Auto
+                if input.block_size != 16
+                    || input.num_query_heads != 16
+                    || input.num_kv_heads != 2
+                    || input.head_dim != 512
+                    || input.logical_full_attention_invocations == 0 =>
+            {
+                (
+                    PagedDecodePath::PagedAttention,
+                    PagedDecodeReason::UnsupportedGeometry,
+                )
+            }
+            PagedDecodeMode::Auto if input.context_bucket_end < DECODE_SDPA_CROSSOVER_TOKENS => (
+                PagedDecodePath::PagedAttention,
+                PagedDecodeReason::BelowMeasuredCrossover,
+            ),
+            PagedDecodeMode::Auto if input.live_headroom_bytes.is_none() => (
+                PagedDecodePath::PagedAttention,
+                PagedDecodeReason::UnknownHeadroom,
+            ),
+            PagedDecodeMode::Auto if estimated_total_bytes.is_none() => (
+                PagedDecodePath::PagedAttention,
+                PagedDecodeReason::ScratchEstimateOverflow,
+            ),
+            PagedDecodeMode::Auto
+                if estimated_total_bytes
+                    .zip(scratch_budget_bytes)
+                    .is_some_and(|(estimate, budget)| estimate <= budget) =>
+            {
+                (
+                    PagedDecodePath::PagedPoolSdpa,
+                    PagedDecodeReason::AutoSdpaFits,
+                )
+            }
+            PagedDecodeMode::Auto => (
+                PagedDecodePath::PagedAttention,
+                PagedDecodeReason::InsufficientHeadroom,
+            ),
+        };
+
+        PagedDecodePlan {
+            path,
+            reason,
+            context_bucket_end: input.context_bucket_end,
+            estimated_per_invocation_bytes,
+            estimated_total_bytes,
+            live_headroom_bytes: input.live_headroom_bytes,
+            scratch_budget_bytes,
+        }
+    }
+
+    pub fn parse_cache_hit_prefill_mode(route: Option<&str>) -> CacheHitPrefillMode {
+        let Some(route) = route.map(str::trim) else {
+            return CacheHitPrefillMode::Auto;
+        };
+        match route.to_ascii_lowercase().as_str() {
+            "sdpa" | "paged_pool_sdpa" => CacheHitPrefillMode::ForceSdpa,
+            "varlen" | "paged_varlen" => CacheHitPrefillMode::ForceVarlen,
+            "legacy" | "paged_legacy" => CacheHitPrefillMode::ForceLegacy,
+            "host" | "host_read" => CacheHitPrefillMode::ForceHostRead,
+            _ => CacheHitPrefillMode::Auto,
+        }
+    }
+
+    pub fn cache_hit_prefill_mode() -> CacheHitPrefillMode {
+        static MODE: OnceLock<CacheHitPrefillMode> = OnceLock::new();
+        *MODE.get_or_init(|| {
+            let route = std::env::var("MLX_GEMMA4_PAGED_PREFILL_ROUTE").ok();
+            parse_cache_hit_prefill_mode(route.as_deref())
+        })
+    }
+
+    /// Static part of the cache-hit prefill policy used before a chunk graph is
+    /// built. The chunk planner must not sample live allocator state: that would
+    /// make chunk boundaries depend on a transient probe that the per-layer route
+    /// selection may observe differently later.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Gemma4PagedPrefillRoutePolicy {
+        Auto,
+        ForceVarlen,
+        ForceLegacy,
+        NonV2,
+    }
+
+    pub fn gemma4_paged_prefill_route_policy_for_mode(
+        mode: CacheHitPrefillMode,
+    ) -> Gemma4PagedPrefillRoutePolicy {
+        match mode {
+            CacheHitPrefillMode::Auto => Gemma4PagedPrefillRoutePolicy::Auto,
+            CacheHitPrefillMode::ForceVarlen => Gemma4PagedPrefillRoutePolicy::ForceVarlen,
+            CacheHitPrefillMode::ForceLegacy => Gemma4PagedPrefillRoutePolicy::ForceLegacy,
+            CacheHitPrefillMode::ForceSdpa | CacheHitPrefillMode::ForceHostRead => {
+                Gemma4PagedPrefillRoutePolicy::NonV2
+            }
+        }
+    }
+
+    pub fn gemma4_paged_prefill_route_policy() -> Gemma4PagedPrefillRoutePolicy {
+        gemma4_paged_prefill_route_policy_for_mode(cache_hit_prefill_mode())
+    }
+
+    /// Pre-plan the V2 layout, if any, for a candidate compute chunk.
+    ///
+    /// Auto mode deliberately reuses the normal route planner with no live-memory
+    /// sample. This is sufficient for the safety decision: an oversized varlen
+    /// auxiliary layout estimates as `u64::MAX`, so both the pre-plan and the
+    /// later live-memory plan must select SDPA. Gemma4's paged cache is BF16, hence
+    /// the two-byte estimate matches the runtime cache-hit path.
+    pub fn gemma4_paged_prefill_v2_layout_for_chunk(
+        policy: Gemma4PagedPrefillRoutePolicy,
+        query_tokens: u32,
+        total_context: u32,
+        num_query_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+    ) -> Option<PagedAttentionV2Layout> {
+        match policy {
+            Gemma4PagedPrefillRoutePolicy::ForceVarlen => Some(PagedAttentionV2Layout::Varlen),
+            Gemma4PagedPrefillRoutePolicy::ForceLegacy => {
+                Some(PagedAttentionV2Layout::SingleRowBatch)
+            }
+            Gemma4PagedPrefillRoutePolicy::NonV2 => None,
+            Gemma4PagedPrefillRoutePolicy::Auto => {
+                let estimated_sdpa_bytes = estimate_paged_pool_sdpa_bytes(
+                    query_tokens as u64,
+                    total_context as u64,
+                    num_query_heads as u64,
+                    num_kv_heads as u64,
+                    head_dim as u64,
+                    2,
+                    false,
+                );
+                let estimated_varlen_bytes = estimate_varlen_paged_attention_bytes(
+                    query_tokens as u64,
+                    total_context as u64,
+                    num_query_heads as u64,
+                    num_kv_heads as u64,
+                    head_dim as u64,
+                    2,
+                );
+                // Path only: this is an aux-buffer sizing decision shared by every
+                // KV group, so there is no single window to speak of here. Route
+                // choice is window-independent by construction, which is why this
+                // does not need one.
+                let path = select_cache_hit_prefill_path(
+                    CacheHitPrefillMode::Auto,
+                    query_tokens as u64,
+                    estimated_sdpa_bytes,
+                    estimated_varlen_bytes,
+                    None,
+                    true,
+                );
+                match path {
+                    CacheHitPrefillPath::PagedVarlen => Some(PagedAttentionV2Layout::Varlen),
+                    CacheHitPrefillPath::PagedLegacy => {
+                        Some(PagedAttentionV2Layout::SingleRowBatch)
+                    }
+                    CacheHitPrefillPath::PagedPoolSdpa | CacheHitPrefillPath::HostRead => None,
+                }
+            }
+        }
+    }
+
+    /// Route-selection core, deliberately independent of the sliding window.
+    ///
+    /// Route choice is a memory/geometry decision; the window is a correctness
+    /// property that every route can now honour, so it must not steer routing --
+    /// if it did, a windowed group could be pushed off an otherwise better route
+    /// on a byte estimate. Keeping this split means the aux-buffer pre-plan
+    /// (`gemma4_paged_prefill_v2_layout_for_chunk`), which has no KV group in
+    /// scope because one chunk size serves every group, can ask for a path
+    /// without inventing a window value it does not have.
+    pub fn select_cache_hit_prefill_path(
+        mode: CacheHitPrefillMode,
+        query_tokens: u64,
+        estimated_sdpa_bytes: u64,
+        estimated_varlen_bytes: u64,
+        live_headroom_bytes: Option<u64>,
+        graph_backend_available: bool,
+    ) -> CacheHitPrefillPath {
+        match mode {
+            CacheHitPrefillMode::ForceSdpa if graph_backend_available => {
+                CacheHitPrefillPath::PagedPoolSdpa
+            }
+            CacheHitPrefillMode::ForceVarlen if graph_backend_available => {
+                CacheHitPrefillPath::PagedVarlen
+            }
+            CacheHitPrefillMode::ForceLegacy => CacheHitPrefillPath::PagedLegacy,
+            CacheHitPrefillMode::ForceHostRead => CacheHitPrefillPath::HostRead,
+            CacheHitPrefillMode::Auto if graph_backend_available => match live_headroom_bytes {
+                Some(headroom) => {
+                    let budget = headroom
+                        .saturating_sub(PREFILL_HEADROOM_RESERVE_BYTES)
+                        .saturating_mul(9)
+                        / 10;
+                    if query_tokens <= 8 {
+                        CacheHitPrefillPath::PagedVarlen
+                    } else if estimated_sdpa_bytes <= budget {
+                        CacheHitPrefillPath::PagedPoolSdpa
+                    } else if estimated_varlen_bytes <= budget
+                        || estimated_varlen_bytes <= estimated_sdpa_bytes
+                    {
+                        CacheHitPrefillPath::PagedVarlen
+                    } else {
+                        CacheHitPrefillPath::PagedPoolSdpa
+                    }
+                }
+                None => {
+                    if query_tokens > 8 && estimated_sdpa_bytes < estimated_varlen_bytes {
+                        CacheHitPrefillPath::PagedPoolSdpa
+                    } else {
+                        CacheHitPrefillPath::PagedVarlen
+                    }
+                }
+            },
+            CacheHitPrefillMode::Auto
+            | CacheHitPrefillMode::ForceSdpa
+            | CacheHitPrefillMode::ForceVarlen => CacheHitPrefillPath::HostRead,
+        }
+    }
+
+    /// Choose a cache-hit prefill route and bind the sliding window to it.
+    ///
+    /// `sliding_window` is a required input with no default: it is carried on the
+    /// returned plan so that every arm which computes attention has to answer it.
+    /// Every route can express a window -- the two kernel routes hand it to the
+    /// Metal kernel, the two dense routes mask with it -- so no route is refused
+    /// and no legal turn can be rejected.
+    pub fn select_cache_hit_prefill_plan(
+        mode: CacheHitPrefillMode,
+        sliding_window: DenseAttentionWindow,
+        query_tokens: u64,
+        estimated_sdpa_bytes: u64,
+        estimated_varlen_bytes: u64,
+        live_headroom_bytes: Option<u64>,
+        graph_backend_available: bool,
+    ) -> CacheHitPrefillPlan {
+        CacheHitPrefillPlan {
+            path: select_cache_hit_prefill_path(
+                mode,
+                query_tokens,
+                estimated_sdpa_bytes,
+                estimated_varlen_bytes,
+                live_headroom_bytes,
+                graph_backend_available,
+            ),
+            sliding_window,
+            estimated_sdpa_bytes,
+            estimated_varlen_bytes,
+            live_headroom_bytes,
+        }
+    }
+
+    /// Trim mask to match K/V sequence length (e.g. after RotatingKVCache eviction).
+    pub fn trim_mask(mask: Option<&MxArray>, kv_len: i64) -> Result<Option<MxArray>> {
+        match mask {
+            Some(m) => {
+                let mask_len = m.shape_at(3)?;
+                if mask_len == kv_len {
+                    Ok(Some(m.clone()))
+                } else if mask_len > kv_len {
+                    Ok(Some(m.slice_axis(3, mask_len - kv_len, mask_len)?))
+                } else {
+                    Err(Error::from_reason(format!(
+                        "Gemma4 attention mask is shorter than K/V: mask_len={mask_len}, kv_len={kv_len}"
+                    )))
+                }
+            }
+            None => Ok(None),
+        }
+    }
+
+    // ============================================
+    // Gemma4 Proportional RoPE (global layers)
+    // ============================================
+
+    /// Gemma4 proportional RoPE for global attention layers.
+    ///
+    /// 1:1 port of mlx-lm `ProportionalRoPE` (rope_utils.py).
+    /// Builds inf-padded frequencies (`[dims / 2]`) and delegates to [`RoPE::with_freqs`].
+    /// Non-rotated dimensions get `inf` frequency → no rotation (identity).
+    ///
+    /// Key insight: exponent denominator = full `dims` (head_size), not `rotated_dims`.
+    /// Only `partial_rotary_factor` fraction of dims are actually rotated.
+    pub struct Gemma4ProportionalRoPE(RoPE);
+
+    impl Gemma4ProportionalRoPE {
+        /// Create proportional RoPE for global attention.
+        ///
+        /// Matches mlx-lm rope_utils.py:ProportionalRoPE.__init__
+        ///
+        /// # Arguments
+        /// * `dims` - Full head dimension (e.g. 512)
+        /// * `partial_rotary_factor` - Fraction of dims to rotate (e.g. 0.25)
+        /// * `base` - RoPE theta (e.g. 1_000_000.0)
+        pub fn new(dims: i32, partial_rotary_factor: f64, base: f64) -> Result<Self> {
+            // rotated_dims = int(dims * partial_rotary_factor)
+            let rotated_dims = (dims as f64 * partial_rotary_factor) as i32;
+            let half_rotated = (rotated_dims / 2) as usize;
+            let half_dims = (dims / 2) as usize;
+            let nope_dims = half_dims - half_rotated;
+
+            // freqs = concat([base^(arange(0,rotated_dims,2)/dims), full(inf, nope_dims)])
+            let mut freqs_data: Vec<f32> = Vec::with_capacity(half_dims);
+            for i in 0..half_rotated {
+                let exponent = (2 * i) as f64 / dims as f64;
+                freqs_data.push(base.powf(exponent) as f32);
+            }
+            // Pad with inf for non-rotated dimensions (identity rotation)
+            freqs_data.extend(std::iter::repeat_n(f32::INFINITY, nope_dims));
+
+            let freqs = MxArray::from_float32(&freqs_data, &[half_dims as i64])?;
+            Ok(Self(RoPE::with_freqs(dims, false, freqs, None)))
+        }
+
+        pub(super) fn into_rope(self) -> RoPE {
+            self.0
+        }
+
+        /// Apply proportional RoPE to tensor in [B, H, T, D] format.
+        pub fn forward(&self, x: &MxArray, offset: i32) -> Result<MxArray> {
+            self.0.forward(x, Some(offset))
+        }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PagedDecodePlan {
-    path: PagedDecodePath,
-    reason: PagedDecodeReason,
-    context_bucket_end: u64,
-    estimated_per_invocation_bytes: Option<u64>,
-    estimated_total_bytes: Option<u64>,
-    live_headroom_bytes: Option<u64>,
-    scratch_budget_bytes: Option<u64>,
-}
+use policy_vis::grouped_d512_geometry_supported;
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use policy_vis::*;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use policy_vis::*;
 
-#[derive(Clone, Copy, Debug)]
-struct PagedDecodePolicyInput {
-    mode: PagedDecodeMode,
-    query_dtype: DType,
-    cache_dtype: Option<DType>,
-    context_bucket_end: u64,
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn estimate_paged_pool_sdpa_bytes_for_test(
+    query_tokens: u64,
+    total_context: u64,
     num_query_heads: u64,
     num_kv_heads: u64,
     head_dim: u64,
-    block_size: u32,
-    logical_full_attention_invocations: u64,
-    graph_backend_available: bool,
-    direct_grouped_candidate: bool,
-    live_headroom_bytes: Option<u64>,
-    sdpa_failed_in_bucket: bool,
-}
-
-fn parse_paged_decode_mode(route: Option<&str>) -> PagedDecodeMode {
-    match route.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        None | Some("") | Some("auto") => PagedDecodeMode::Auto,
-        Some("sdpa") | Some("paged_pool_sdpa") => PagedDecodeMode::ForceSdpa,
-        Some("paged") | Some("paged_attention") => PagedDecodeMode::ForcePagedAttention,
-        Some(_) => PagedDecodeMode::Auto,
-    }
-}
-
-fn resolve_paged_decode_mode(route: Option<&str>, grouped_d512: Option<&str>) -> PagedDecodeMode {
-    let explicit = parse_paged_decode_mode(route);
-    let grouped_requested = parse_grouped_d512_selector(grouped_d512) == "force";
-    if grouped_requested && matches!(explicit, PagedDecodeMode::Auto) {
-        PagedDecodeMode::ForcePagedAttention
-    } else {
-        explicit
-    }
-}
-
-/// Parse the D512 escape hatch with the dispatchers' exact, case-sensitive
-/// values. Auto takes the grouped kernel with the device rule's partitions;
-/// an explicit unsupported value remains the rollback switch.
-fn parse_grouped_d512_selector(value: Option<&str>) -> &'static str {
-    match value {
-        None | Some("1" | "on" | "auto" | "true") => "auto",
-        Some("force") => "force",
-        _ => "off",
-    }
-}
-
-fn grouped_d512_diagnostic_config() -> (&'static str, Option<u32>) {
-    static CONFIG: OnceLock<(String, Option<u32>)> = OnceLock::new();
-    let config = CONFIG.get_or_init(|| {
-        let selector_env = std::env::var("MLX_PAGED_GROUPED_D512").ok();
-        let selector = parse_grouped_d512_selector(selector_env.as_deref());
-        let stripes = std::env::var("MLX_PAGED_GROUPED_D512_STRIPES")
-            .ok()
-            .and_then(|value| value.parse::<u32>().ok())
-            .filter(|value| matches!(value, 4 | 8 | 16 | 32 | 64 | 128 | 256));
-        (selector.to_string(), stripes)
-    });
-    (config.0.as_str(), config.1)
-}
-
-/// The D512 reducer's partition policy (the dispatcher admits 4..=256).
-const GROUPED_D512_MAX_STRIPES: u32 = 256;
-
-fn grouped_d512_planned_stripes(
-    selector: &str,
-    override_stripes: Option<u32>,
-    actual_context: u32,
-    num_heads: i32,
-    gpu_cores: u32,
-) -> Option<u32> {
-    // The kernel partitions contexts beyond one generic 512-token partition.
-    // Explicit diagnostics always win over the device rule.
-    (actual_context > 512 && selector != "off").then(|| {
-        override_stripes.unwrap_or_else(|| {
-            grouped_partition_stripes(
-                actual_context,
-                num_heads.max(1) as u32,
-                gpu_cores,
-                GROUPED_D512_MAX_STRIPES,
-            )
-        })
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn grouped_d512_geometry_supported(
-    query_dtype: DType,
-    cache_dtype: Option<DType>,
-    block_size: u32,
-    num_heads: i32,
-    num_kv_heads: i32,
-    head_dim: i32,
-) -> bool {
-    query_dtype == DType::BFloat16
-        && cache_dtype == Some(DType::BFloat16)
-        && block_size == 16
-        && matches!(
-            (num_heads, num_kv_heads),
-            (8, 1) | (16, 1) | (16, 2) | (32, 4)
-        )
-        && head_dim == 512
-}
-
-#[allow(clippy::too_many_arguments)]
-fn grouped_d512_kernel_candidate(
-    selector: &str,
-    override_stripes: Option<u32>,
-    total_context: u32,
-    query_dtype: DType,
-    cache_dtype: Option<DType>,
-    block_size: u32,
-    num_heads: i32,
-    num_kv_heads: i32,
-    head_dim: i32,
-    capability_confirmed: bool,
-    gpu_cores: u32,
-) -> (&'static str, Option<u32>) {
-    let grouped_stripes = grouped_d512_planned_stripes(
-        selector,
-        override_stripes,
+    dtype_bytes: u64,
+    has_explicit_mask: bool,
+) -> u64 {
+    estimate_paged_pool_sdpa_bytes(
+        query_tokens,
         total_context,
-        num_heads,
-        gpu_cores,
-    );
-    let exact_shape = grouped_d512_geometry_supported(
-        query_dtype,
-        cache_dtype,
-        block_size,
-        num_heads,
+        num_query_heads,
         num_kv_heads,
         head_dim,
-    );
-    if exact_shape && capability_confirmed && grouped_stripes.is_some() {
-        ("grouped_d512_direct", grouped_stripes)
-    } else {
-        ("generic_v2", None)
-    }
+        dtype_bytes,
+        has_explicit_mask,
+    )
 }
 
-fn paged_decode_route_hint(requested_paged_kernel: &str) -> PagedDecodeRouteHint {
-    if requested_paged_kernel == "grouped_d512_direct" {
-        PagedDecodeRouteHint::ForceD512Staged
-    } else {
-        // The model-level decision is authoritative. Passing Auto here would
-        // let the lower-level environment selector independently re-enable
-        // grouped D512 and make diagnostics lie.
-        PagedDecodeRouteHint::ForceGeneric
-    }
-}
-
-fn paged_decode_mode() -> PagedDecodeMode {
-    static MODE: OnceLock<PagedDecodeMode> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let route = std::env::var("MLX_GEMMA4_PAGED_DECODE_ROUTE").ok();
-        let grouped = std::env::var("MLX_PAGED_GROUPED_D512").ok();
-        resolve_paged_decode_mode(route.as_deref(), grouped.as_deref())
-    })
-}
-
-#[cfg(test)]
-fn estimate_decode_sdpa_gather_bytes(
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn estimate_varlen_paged_attention_bytes_for_test(
+    query_tokens: u64,
     total_context: u64,
+    num_query_heads: u64,
     num_kv_heads: u64,
     head_dim: u64,
     dtype_bytes: u64,
 ) -> u64 {
-    total_context
-        .saturating_mul(num_kv_heads)
-        .saturating_mul(head_dim)
-        .saturating_mul(dtype_bytes)
-        // K + V, plus the contiguous copy of each selected block view.
-        .saturating_mul(4)
-}
-
-fn decode_context_bucket_end(total_context: u32) -> u32 {
-    total_context
-        .max(1)
-        .div_ceil(DECODE_CONTEXT_BUCKET_TOKENS)
-        .saturating_mul(DECODE_CONTEXT_BUCKET_TOKENS)
-}
-
-fn checked_decode_sdpa_scratch(
-    context: u64,
-    num_query_heads: u64,
-    num_kv_heads: u64,
-    head_dim: u64,
-    dtype_bytes: u64,
-    logical_invocations: u64,
-) -> Option<(u64, u64)> {
-    let gather = context
-        .checked_mul(num_kv_heads)?
-        .checked_mul(head_dim)?
-        .checked_mul(dtype_bytes)?
-        // K + V, plus contiguous copies of both selected block views.
-        .checked_mul(4)?;
-    let scores = context
-        .checked_mul(num_query_heads)?
-        .checked_mul(dtype_bytes)?;
-    let per_invocation = gather.checked_add(scores)?;
-    let aggregate = per_invocation
-        .checked_mul(logical_invocations)?
-        .checked_add(DECODE_FIXED_OVERHEAD_BYTES)?;
-    Some((per_invocation, aggregate))
-}
-
-fn decode_scratch_budget(live_headroom_bytes: u64) -> u64 {
-    // Subtract the reserve first, then multiply as quotient+remainder so the
-    // 90% safety factor itself cannot overflow.
-    let after_reserve = live_headroom_bytes.saturating_sub(DECODE_HEADROOM_RESERVE_BYTES);
-    (after_reserve / 10)
-        .saturating_mul(9)
-        .saturating_add((after_reserve % 10).saturating_mul(9) / 10)
-}
-
-fn logical_full_attention_invocation_count(config: &Gemma4Config) -> u64 {
-    (0..config.num_hidden_layers.max(0) as usize)
-        .filter(|&idx| config.is_global_layer(idx))
-        .count() as u64
-}
-
-fn select_paged_decode_plan(input: PagedDecodePolicyInput) -> PagedDecodePlan {
-    let effective_dtype = prefill_sdpa_effective_dtype(input.query_dtype, input.cache_dtype);
-    let dtype_bytes = match effective_dtype {
-        Some(DType::Float16 | DType::BFloat16) => 2,
-        Some(DType::Float32) => 4,
-        _ => 0,
-    };
-    let scratch = (dtype_bytes > 0).then(|| {
-        checked_decode_sdpa_scratch(
-            input.context_bucket_end,
-            input.num_query_heads,
-            input.num_kv_heads,
-            input.head_dim,
-            dtype_bytes,
-            input.logical_full_attention_invocations,
-        )
-    });
-    let (estimated_per_invocation_bytes, estimated_total_bytes) = match scratch {
-        Some(Some((per_invocation, total))) => (Some(per_invocation), Some(total)),
-        _ => (None, None),
-    };
-    let scratch_budget_bytes = input.live_headroom_bytes.map(decode_scratch_budget);
-    let sdpa_constructible = input.graph_backend_available && dtype_bytes == 2;
-
-    let (path, reason) = match input.mode {
-        PagedDecodeMode::ForcePagedAttention => (
-            PagedDecodePath::PagedAttention,
-            PagedDecodeReason::ExplicitPaged,
-        ),
-        PagedDecodeMode::ForceSdpa if sdpa_constructible => (
-            PagedDecodePath::PagedPoolSdpa,
-            PagedDecodeReason::ExplicitSdpa,
-        ),
-        PagedDecodeMode::ForceSdpa => (
-            PagedDecodePath::PagedAttention,
-            PagedDecodeReason::ExplicitSdpaUnavailable,
-        ),
-        PagedDecodeMode::Auto if input.direct_grouped_candidate => (
-            PagedDecodePath::PagedAttention,
-            PagedDecodeReason::DirectGroupedCandidate,
-        ),
-        PagedDecodeMode::Auto if input.sdpa_failed_in_bucket => (
-            PagedDecodePath::PagedAttention,
-            PagedDecodeReason::SdpaFailedInBucket,
-        ),
-        PagedDecodeMode::Auto if !input.graph_backend_available => (
-            PagedDecodePath::PagedAttention,
-            PagedDecodeReason::GraphBackendUnavailable,
-        ),
-        PagedDecodeMode::Auto
-            if input.query_dtype != DType::BFloat16
-                || input.cache_dtype != Some(DType::BFloat16) =>
-        {
-            (
-                PagedDecodePath::PagedAttention,
-                PagedDecodeReason::UnsupportedDtype,
-            )
-        }
-        PagedDecodeMode::Auto
-            if input.block_size != 16
-                || input.num_query_heads != 16
-                || input.num_kv_heads != 2
-                || input.head_dim != 512
-                || input.logical_full_attention_invocations == 0 =>
-        {
-            (
-                PagedDecodePath::PagedAttention,
-                PagedDecodeReason::UnsupportedGeometry,
-            )
-        }
-        PagedDecodeMode::Auto if input.context_bucket_end < DECODE_SDPA_CROSSOVER_TOKENS => (
-            PagedDecodePath::PagedAttention,
-            PagedDecodeReason::BelowMeasuredCrossover,
-        ),
-        PagedDecodeMode::Auto if input.live_headroom_bytes.is_none() => (
-            PagedDecodePath::PagedAttention,
-            PagedDecodeReason::UnknownHeadroom,
-        ),
-        PagedDecodeMode::Auto if estimated_total_bytes.is_none() => (
-            PagedDecodePath::PagedAttention,
-            PagedDecodeReason::ScratchEstimateOverflow,
-        ),
-        PagedDecodeMode::Auto
-            if estimated_total_bytes
-                .zip(scratch_budget_bytes)
-                .is_some_and(|(estimate, budget)| estimate <= budget) =>
-        {
-            (
-                PagedDecodePath::PagedPoolSdpa,
-                PagedDecodeReason::AutoSdpaFits,
-            )
-        }
-        PagedDecodeMode::Auto => (
-            PagedDecodePath::PagedAttention,
-            PagedDecodeReason::InsufficientHeadroom,
-        ),
-    };
-
-    PagedDecodePlan {
-        path,
-        reason,
-        context_bucket_end: input.context_bucket_end,
-        estimated_per_invocation_bytes,
-        estimated_total_bytes,
-        live_headroom_bytes: input.live_headroom_bytes,
-        scratch_budget_bytes,
-    }
-}
-
-fn parse_cache_hit_prefill_mode(route: Option<&str>) -> CacheHitPrefillMode {
-    let Some(route) = route.map(str::trim) else {
-        return CacheHitPrefillMode::Auto;
-    };
-    match route.to_ascii_lowercase().as_str() {
-        "sdpa" | "paged_pool_sdpa" => CacheHitPrefillMode::ForceSdpa,
-        "varlen" | "paged_varlen" => CacheHitPrefillMode::ForceVarlen,
-        "legacy" | "paged_legacy" => CacheHitPrefillMode::ForceLegacy,
-        "host" | "host_read" => CacheHitPrefillMode::ForceHostRead,
-        _ => CacheHitPrefillMode::Auto,
-    }
-}
-
-fn cache_hit_prefill_mode() -> CacheHitPrefillMode {
-    static MODE: OnceLock<CacheHitPrefillMode> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let route = std::env::var("MLX_GEMMA4_PAGED_PREFILL_ROUTE").ok();
-        parse_cache_hit_prefill_mode(route.as_deref())
-    })
-}
-
-/// Static part of the cache-hit prefill policy used before a chunk graph is
-/// built. The chunk planner must not sample live allocator state: that would
-/// make chunk boundaries depend on a transient probe that the per-layer route
-/// selection may observe differently later.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Gemma4PagedPrefillRoutePolicy {
-    Auto,
-    ForceVarlen,
-    ForceLegacy,
-    NonV2,
-}
-
-fn gemma4_paged_prefill_route_policy_for_mode(
-    mode: CacheHitPrefillMode,
-) -> Gemma4PagedPrefillRoutePolicy {
-    match mode {
-        CacheHitPrefillMode::Auto => Gemma4PagedPrefillRoutePolicy::Auto,
-        CacheHitPrefillMode::ForceVarlen => Gemma4PagedPrefillRoutePolicy::ForceVarlen,
-        CacheHitPrefillMode::ForceLegacy => Gemma4PagedPrefillRoutePolicy::ForceLegacy,
-        CacheHitPrefillMode::ForceSdpa | CacheHitPrefillMode::ForceHostRead => {
-            Gemma4PagedPrefillRoutePolicy::NonV2
-        }
-    }
-}
-
-pub(crate) fn gemma4_paged_prefill_route_policy() -> Gemma4PagedPrefillRoutePolicy {
-    gemma4_paged_prefill_route_policy_for_mode(cache_hit_prefill_mode())
-}
-
-/// Pre-plan the V2 layout, if any, for a candidate compute chunk.
-///
-/// Auto mode deliberately reuses the normal route planner with no live-memory
-/// sample. This is sufficient for the safety decision: an oversized varlen
-/// auxiliary layout estimates as `u64::MAX`, so both the pre-plan and the
-/// later live-memory plan must select SDPA. Gemma4's paged cache is BF16, hence
-/// the two-byte estimate matches the runtime cache-hit path.
-pub(crate) fn gemma4_paged_prefill_v2_layout_for_chunk(
-    policy: Gemma4PagedPrefillRoutePolicy,
-    query_tokens: u32,
-    total_context: u32,
-    num_query_heads: u32,
-    num_kv_heads: u32,
-    head_dim: u32,
-) -> Option<PagedAttentionV2Layout> {
-    match policy {
-        Gemma4PagedPrefillRoutePolicy::ForceVarlen => Some(PagedAttentionV2Layout::Varlen),
-        Gemma4PagedPrefillRoutePolicy::ForceLegacy => Some(PagedAttentionV2Layout::SingleRowBatch),
-        Gemma4PagedPrefillRoutePolicy::NonV2 => None,
-        Gemma4PagedPrefillRoutePolicy::Auto => {
-            let estimated_sdpa_bytes = estimate_paged_pool_sdpa_bytes(
-                query_tokens as u64,
-                total_context as u64,
-                num_query_heads as u64,
-                num_kv_heads as u64,
-                head_dim as u64,
-                2,
-                false,
-            );
-            let estimated_varlen_bytes = estimate_varlen_paged_attention_bytes(
-                query_tokens as u64,
-                total_context as u64,
-                num_query_heads as u64,
-                num_kv_heads as u64,
-                head_dim as u64,
-                2,
-            );
-            // Path only: this is an aux-buffer sizing decision shared by every
-            // KV group, so there is no single window to speak of here. Route
-            // choice is window-independent by construction, which is why this
-            // does not need one.
-            let path = select_cache_hit_prefill_path(
-                CacheHitPrefillMode::Auto,
-                query_tokens as u64,
-                estimated_sdpa_bytes,
-                estimated_varlen_bytes,
-                None,
-                true,
-            );
-            match path {
-                CacheHitPrefillPath::PagedVarlen => Some(PagedAttentionV2Layout::Varlen),
-                CacheHitPrefillPath::PagedLegacy => Some(PagedAttentionV2Layout::SingleRowBatch),
-                CacheHitPrefillPath::PagedPoolSdpa | CacheHitPrefillPath::HostRead => None,
-            }
-        }
-    }
-}
-
-/// Route-selection core, deliberately independent of the sliding window.
-///
-/// Route choice is a memory/geometry decision; the window is a correctness
-/// property that every route can now honour, so it must not steer routing --
-/// if it did, a windowed group could be pushed off an otherwise better route
-/// on a byte estimate. Keeping this split means the aux-buffer pre-plan
-/// (`gemma4_paged_prefill_v2_layout_for_chunk`), which has no KV group in
-/// scope because one chunk size serves every group, can ask for a path
-/// without inventing a window value it does not have.
-fn select_cache_hit_prefill_path(
-    mode: CacheHitPrefillMode,
-    query_tokens: u64,
-    estimated_sdpa_bytes: u64,
-    estimated_varlen_bytes: u64,
-    live_headroom_bytes: Option<u64>,
-    graph_backend_available: bool,
-) -> CacheHitPrefillPath {
-    match mode {
-        CacheHitPrefillMode::ForceSdpa if graph_backend_available => {
-            CacheHitPrefillPath::PagedPoolSdpa
-        }
-        CacheHitPrefillMode::ForceVarlen if graph_backend_available => {
-            CacheHitPrefillPath::PagedVarlen
-        }
-        CacheHitPrefillMode::ForceLegacy => CacheHitPrefillPath::PagedLegacy,
-        CacheHitPrefillMode::ForceHostRead => CacheHitPrefillPath::HostRead,
-        CacheHitPrefillMode::Auto if graph_backend_available => match live_headroom_bytes {
-            Some(headroom) => {
-                let budget = headroom
-                    .saturating_sub(PREFILL_HEADROOM_RESERVE_BYTES)
-                    .saturating_mul(9)
-                    / 10;
-                if query_tokens <= 8 {
-                    CacheHitPrefillPath::PagedVarlen
-                } else if estimated_sdpa_bytes <= budget {
-                    CacheHitPrefillPath::PagedPoolSdpa
-                } else if estimated_varlen_bytes <= budget
-                    || estimated_varlen_bytes <= estimated_sdpa_bytes
-                {
-                    CacheHitPrefillPath::PagedVarlen
-                } else {
-                    CacheHitPrefillPath::PagedPoolSdpa
-                }
-            }
-            None => {
-                if query_tokens > 8 && estimated_sdpa_bytes < estimated_varlen_bytes {
-                    CacheHitPrefillPath::PagedPoolSdpa
-                } else {
-                    CacheHitPrefillPath::PagedVarlen
-                }
-            }
-        },
-        CacheHitPrefillMode::Auto
-        | CacheHitPrefillMode::ForceSdpa
-        | CacheHitPrefillMode::ForceVarlen => CacheHitPrefillPath::HostRead,
-    }
-}
-
-/// Choose a cache-hit prefill route and bind the sliding window to it.
-///
-/// `sliding_window` is a required input with no default: it is carried on the
-/// returned plan so that every arm which computes attention has to answer it.
-/// Every route can express a window -- the two kernel routes hand it to the
-/// Metal kernel, the two dense routes mask with it -- so no route is refused
-/// and no legal turn can be rejected.
-fn select_cache_hit_prefill_plan(
-    mode: CacheHitPrefillMode,
-    sliding_window: DenseAttentionWindow,
-    query_tokens: u64,
-    estimated_sdpa_bytes: u64,
-    estimated_varlen_bytes: u64,
-    live_headroom_bytes: Option<u64>,
-    graph_backend_available: bool,
-) -> CacheHitPrefillPlan {
-    CacheHitPrefillPlan {
-        path: select_cache_hit_prefill_path(
-            mode,
-            query_tokens,
-            estimated_sdpa_bytes,
-            estimated_varlen_bytes,
-            live_headroom_bytes,
-            graph_backend_available,
-        ),
-        sliding_window,
-        estimated_sdpa_bytes,
-        estimated_varlen_bytes,
-        live_headroom_bytes,
-    }
-}
-
-/// Trim mask to match K/V sequence length (e.g. after RotatingKVCache eviction).
-fn trim_mask(mask: Option<&MxArray>, kv_len: i64) -> Result<Option<MxArray>> {
-    match mask {
-        Some(m) => {
-            let mask_len = m.shape_at(3)?;
-            if mask_len == kv_len {
-                Ok(Some(m.clone()))
-            } else if mask_len > kv_len {
-                Ok(Some(m.slice_axis(3, mask_len - kv_len, mask_len)?))
-            } else {
-                Err(Error::from_reason(format!(
-                    "Gemma4 attention mask is shorter than K/V: mask_len={mask_len}, kv_len={kv_len}"
-                )))
-            }
-        }
-        None => Ok(None),
-    }
-}
-
-// ============================================
-// Gemma4 Proportional RoPE (global layers)
-// ============================================
-
-/// Gemma4 proportional RoPE for global attention layers.
-///
-/// 1:1 port of mlx-lm `ProportionalRoPE` (rope_utils.py).
-/// Builds inf-padded frequencies (`[dims / 2]`) and delegates to [`RoPE::with_freqs`].
-/// Non-rotated dimensions get `inf` frequency → no rotation (identity).
-///
-/// Key insight: exponent denominator = full `dims` (head_size), not `rotated_dims`.
-/// Only `partial_rotary_factor` fraction of dims are actually rotated.
-pub(crate) struct Gemma4ProportionalRoPE(RoPE);
-
-impl Gemma4ProportionalRoPE {
-    /// Create proportional RoPE for global attention.
-    ///
-    /// Matches mlx-lm rope_utils.py:ProportionalRoPE.__init__
-    ///
-    /// # Arguments
-    /// * `dims` - Full head dimension (e.g. 512)
-    /// * `partial_rotary_factor` - Fraction of dims to rotate (e.g. 0.25)
-    /// * `base` - RoPE theta (e.g. 1_000_000.0)
-    pub(crate) fn new(dims: i32, partial_rotary_factor: f64, base: f64) -> Result<Self> {
-        // rotated_dims = int(dims * partial_rotary_factor)
-        let rotated_dims = (dims as f64 * partial_rotary_factor) as i32;
-        let half_rotated = (rotated_dims / 2) as usize;
-        let half_dims = (dims / 2) as usize;
-        let nope_dims = half_dims - half_rotated;
-
-        // freqs = concat([base^(arange(0,rotated_dims,2)/dims), full(inf, nope_dims)])
-        let mut freqs_data: Vec<f32> = Vec::with_capacity(half_dims);
-        for i in 0..half_rotated {
-            let exponent = (2 * i) as f64 / dims as f64;
-            freqs_data.push(base.powf(exponent) as f32);
-        }
-        // Pad with inf for non-rotated dimensions (identity rotation)
-        freqs_data.extend(std::iter::repeat_n(f32::INFINITY, nope_dims));
-
-        let freqs = MxArray::from_float32(&freqs_data, &[half_dims as i64])?;
-        Ok(Self(RoPE::with_freqs(dims, false, freqs, None)))
-    }
-
-    fn into_rope(self) -> RoPE {
-        self.0
-    }
-
-    /// Apply proportional RoPE to tensor in [B, H, T, D] format.
-    pub(crate) fn forward(&self, x: &MxArray, offset: i32) -> Result<MxArray> {
-        self.0.forward(x, Some(offset))
-    }
+    estimate_varlen_paged_attention_bytes(
+        query_tokens,
+        total_context,
+        num_query_heads,
+        num_kv_heads,
+        head_dim,
+        dtype_bytes,
+    )
 }
 
 // ============================================
@@ -1341,8 +1414,51 @@ impl Gemma4Attention {
     /// Exists so a test can drive every arm of the real dispatcher in one
     /// process. Do NOT call this from production code: production must go
     /// through the wrapper so the mode stays a single process-wide decision.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_paged_cache_hit_prefill_with_mode(
+        &self,
+        x: &MxArray,
+        queries_bhtd: &MxArray,
+        adapter: &mut PagedKVCacheAdapter,
+        paged_idx: u32,
+        cached_prefix_len: u32,
+        mode: CacheHitPrefillMode,
+    ) -> Result<MxArray> {
+        self.forward_paged_cache_hit_prefill_with_mode_impl(
+            x,
+            queries_bhtd,
+            adapter,
+            paged_idx,
+            cached_prefix_len,
+            mode,
+        )
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
     #[allow(clippy::too_many_arguments)]
     fn forward_paged_cache_hit_prefill_with_mode(
+        &self,
+        x: &MxArray,
+        queries_bhtd: &MxArray,
+        adapter: &mut PagedKVCacheAdapter,
+        paged_idx: u32,
+        cached_prefix_len: u32,
+        mode: CacheHitPrefillMode,
+    ) -> Result<MxArray> {
+        self.forward_paged_cache_hit_prefill_with_mode_impl(
+            x,
+            queries_bhtd,
+            adapter,
+            paged_idx,
+            cached_prefix_len,
+            mode,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_paged_cache_hit_prefill_with_mode_impl(
         &self,
         x: &MxArray,
         queries_bhtd: &MxArray,
@@ -2181,36 +2297,37 @@ impl Gemma4Attention {
     }
 
     // ========== Test-only weight getters ==========
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn q_proj_weight(&self) -> MxArray {
         self.q_proj.get_weight()
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn k_proj_weight(&self) -> MxArray {
         self.k_proj.get_weight()
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn v_proj_weight_opt(&self) -> Option<MxArray> {
         self.v_proj.as_ref().map(|p| p.get_weight())
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn o_proj_weight(&self) -> MxArray {
         self.o_proj.get_weight()
     }
     /// The quantization modes of (q, k, o): `None` for a dense projection.
-    #[cfg(test)]
-    pub(crate) fn proj_modes(&self) -> [Option<String>; 3] {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn proj_modes(&self) -> [Option<String>; 3] {
         let mode = |proj: &LinearProj| match proj {
             LinearProj::Quantized(ql) => Some(ql.mode().to_string()),
             LinearProj::Standard(_) => None,
         };
         [mode(&self.q_proj), mode(&self.k_proj), mode(&self.o_proj)]
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn q_norm_weight(&self) -> MxArray {
         self.q_norm.get_weight()
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn k_norm_weight(&self) -> MxArray {
         self.k_norm.get_weight()
     }
@@ -2270,1408 +2387,5 @@ impl Gemma4Attention {
     }
     pub fn set_quantized_o_proj(&mut self, ql: QuantizedLinear) {
         self.o_proj.set_quantized(ql);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    // The dense implementation over RAW arrays. Production cannot reach this
-    // spelling -- it only ever holds a `DenseCacheHitKv`, whose K/V are private
-    // to the `dense_cache_hit` module -- but the numerics tests build their own
-    // K/V and need to drive it directly. Imported here rather than at file
-    // scope so the production module keeps no name for it.
-    use super::dense_cache_hit::dense_cache_hit_attention;
-
-    fn decode_policy_input() -> PagedDecodePolicyInput {
-        PagedDecodePolicyInput {
-            mode: PagedDecodeMode::Auto,
-            query_dtype: DType::BFloat16,
-            cache_dtype: Some(DType::BFloat16),
-            context_bucket_end: 65_536,
-            num_query_heads: 16,
-            num_kv_heads: 2,
-            head_dim: 512,
-            block_size: 16,
-            logical_full_attention_invocations: 8,
-            graph_backend_available: true,
-            direct_grouped_candidate: false,
-            live_headroom_bytes: Some(16 * 1024 * 1024 * 1024),
-            sdpa_failed_in_bucket: false,
-        }
-    }
-
-    #[test]
-    fn gemma4_paged_decode_route_is_geometry_memory_and_failure_gated() {
-        let shared_layout = Gemma4Config {
-            num_hidden_layers: 8,
-            layer_types: (0..8)
-                .map(|idx| {
-                    if idx % 2 == 0 {
-                        "sliding_attention".to_string()
-                    } else {
-                        "full_attention".to_string()
-                    }
-                })
-                .collect(),
-            num_kv_shared_layers: Some(4),
-            ..Gemma4Config::default()
-        };
-        assert_eq!(
-            logical_full_attention_invocation_count(&shared_layout),
-            4,
-            "shared global aliases execute attention and must contribute scratch even though only their anchors own physical pool slots"
-        );
-
-        assert_eq!(parse_paged_decode_mode(None), PagedDecodeMode::Auto);
-        assert_eq!(
-            parse_paged_decode_mode(Some("sdpa")),
-            PagedDecodeMode::ForceSdpa
-        );
-        assert_eq!(
-            parse_paged_decode_mode(Some("paged")),
-            PagedDecodeMode::ForcePagedAttention
-        );
-        assert_eq!(
-            parse_paged_decode_mode(Some("unknown")),
-            PagedDecodeMode::Auto
-        );
-        assert_eq!(
-            resolve_paged_decode_mode(None, Some("1")),
-            PagedDecodeMode::Auto,
-            "automatic grouped dispatch participates in policy rather than masquerading as an explicit route"
-        );
-        assert_eq!(
-            resolve_paged_decode_mode(Some("auto"), Some("force")),
-            PagedDecodeMode::ForcePagedAttention
-        );
-        assert_eq!(
-            resolve_paged_decode_mode(Some("sdpa"), Some("force")),
-            PagedDecodeMode::ForceSdpa,
-            "an explicit decode-route override wins over the grouped selector"
-        );
-        assert_eq!(
-            resolve_paged_decode_mode(None, Some("0")),
-            PagedDecodeMode::Auto
-        );
-        assert_eq!(parse_grouped_d512_selector(Some("force")), "force");
-        assert_eq!(parse_grouped_d512_selector(Some("auto")), "auto");
-        assert_eq!(parse_grouped_d512_selector(None), "auto");
-        // The partition count follows the shared device rule
-        // (`engine::decode_tuning::grouped_partition_stripes`) under the
-        // 256-partition reducer policy.
-        assert_eq!(
-            grouped_d512_planned_stripes("auto", None, 20_000, 8, 4_096),
-            Some(256)
-        );
-        assert_eq!(
-            grouped_d512_planned_stripes("auto", None, 20_000, 16, 40),
-            Some(64)
-        );
-        assert_eq!(
-            grouped_d512_planned_stripes("auto", None, 512, 16, 40),
-            None
-        );
-        assert_eq!(
-            grouped_d512_planned_stripes("off", None, 20_000, 16, 40),
-            None
-        );
-        assert_eq!(
-            grouped_d512_planned_stripes("auto", Some(16), 20_000, 16, 40),
-            Some(16),
-            "an explicit validated override remains authoritative"
-        );
-        assert_eq!(
-            parse_grouped_d512_selector(Some(" FORCE ")),
-            "off",
-            "route diagnostics must use the dispatcher's exact env syntax"
-        );
-
-        assert_eq!(
-            grouped_d512_kernel_candidate(
-                "force",
-                Some(16),
-                3_417,
-                DType::BFloat16,
-                Some(DType::BFloat16),
-                16,
-                16,
-                1,
-                512,
-                true,
-                40,
-            ),
-            ("grouped_d512_direct", Some(16))
-        );
-        assert_eq!(
-            grouped_d512_kernel_candidate(
-                "off",
-                Some(16),
-                3_417,
-                DType::BFloat16,
-                Some(DType::BFloat16),
-                16,
-                16,
-                1,
-                512,
-                true,
-                40,
-            ),
-            ("generic_v2", None),
-            "a stripes override alone must not enable the grouped kernel"
-        );
-        assert_eq!(
-            grouped_d512_kernel_candidate(
-                "force",
-                Some(16),
-                3_417,
-                DType::Float16,
-                Some(DType::Float16),
-                16,
-                16,
-                1,
-                512,
-                true,
-                40,
-            ),
-            ("generic_v2", None),
-            "the diagnostic candidate must enforce the dispatcher's BF16 guard"
-        );
-        for (query_heads, kv_heads, expected_stripes) in
-            [(8, 1, 128), (16, 1, 64), (16, 2, 64), (32, 4, 32)]
-        {
-            assert_eq!(
-                grouped_d512_kernel_candidate(
-                    "auto",
-                    None,
-                    4_015,
-                    DType::BFloat16,
-                    Some(DType::BFloat16),
-                    16,
-                    query_heads,
-                    kv_heads,
-                    512,
-                    true,
-                    40,
-                ),
-                ("grouped_d512_direct", Some(expected_stripes)),
-                "every capability-confirmed D512 geometry is direct-paged beyond 512 tokens"
-            );
-        }
-        assert_eq!(
-            grouped_d512_kernel_candidate(
-                "auto",
-                None,
-                4_015,
-                DType::BFloat16,
-                Some(DType::BFloat16),
-                16,
-                8,
-                1,
-                512,
-                false,
-                40,
-            ),
-            ("generic_v2", None),
-            "an unconfirmed Metal capability keeps generic V2"
-        );
-        assert_eq!(
-            paged_decode_route_hint("generic_v2"),
-            PagedDecodeRouteHint::ForceGeneric,
-            "model-level generic decisions must not be overridden by low-level Auto"
-        );
-        assert_eq!(
-            paged_decode_route_hint("grouped_d512_direct"),
-            PagedDecodeRouteHint::ForceD512Staged
-        );
-
-        assert_eq!(decode_context_bucket_end(1), 4096);
-        assert_eq!(decode_context_bucket_end(4096), 4096);
-        assert_eq!(decode_context_bucket_end(4097), 8192);
-        assert_eq!(decode_context_bucket_end(91_765), 92 * 1024);
-
-        let mut input = decode_policy_input();
-        let exact_estimate = select_paged_decode_plan(input)
-            .estimated_total_bytes
-            .expect("eligible geometry has a finite estimate");
-        assert_eq!(exact_estimate, 4_378_853_376);
-        let exact_after_reserve = exact_estimate / 9 * 10;
-        assert_eq!(
-            decode_scratch_budget(DECODE_HEADROOM_RESERVE_BYTES + exact_after_reserve),
-            exact_estimate
-        );
-        input.live_headroom_bytes = Some(DECODE_HEADROOM_RESERVE_BYTES + exact_after_reserve);
-        let exact_fit = select_paged_decode_plan(input);
-        assert_eq!(exact_fit.path, PagedDecodePath::PagedPoolSdpa);
-        assert_eq!(exact_fit.reason, PagedDecodeReason::AutoSdpaFits);
-
-        input.live_headroom_bytes = Some(DECODE_HEADROOM_RESERVE_BYTES + exact_after_reserve - 1);
-        let one_byte_short = select_paged_decode_plan(input);
-        assert_eq!(one_byte_short.path, PagedDecodePath::PagedAttention);
-        assert_eq!(
-            one_byte_short.reason,
-            PagedDecodeReason::InsufficientHeadroom
-        );
-
-        input = decode_policy_input();
-        input.live_headroom_bytes = None;
-        assert_eq!(
-            select_paged_decode_plan(input).reason,
-            PagedDecodeReason::UnknownHeadroom
-        );
-
-        input = decode_policy_input();
-        input.query_dtype = DType::Float16;
-        assert_eq!(
-            select_paged_decode_plan(input).reason,
-            PagedDecodeReason::UnsupportedDtype
-        );
-        input = decode_policy_input();
-        input.num_kv_heads = 1;
-        assert_eq!(
-            select_paged_decode_plan(input).reason,
-            PagedDecodeReason::UnsupportedGeometry
-        );
-
-        input = decode_policy_input();
-        input.context_bucket_end = u64::MAX;
-        let overflow = select_paged_decode_plan(input);
-        assert_eq!(overflow.path, PagedDecodePath::PagedAttention);
-        assert_eq!(overflow.reason, PagedDecodeReason::ScratchEstimateOverflow);
-
-        input = decode_policy_input();
-        input.direct_grouped_candidate = true;
-        input.live_headroom_bytes = None;
-        let grouped = select_paged_decode_plan(input);
-        assert_eq!(grouped.path, PagedDecodePath::PagedAttention);
-        assert_eq!(grouped.reason, PagedDecodeReason::DirectGroupedCandidate);
-
-        input = decode_policy_input();
-        input.sdpa_failed_in_bucket = true;
-        assert_eq!(
-            select_paged_decode_plan(input).reason,
-            PagedDecodeReason::SdpaFailedInBucket
-        );
-
-        input = decode_policy_input();
-        input.mode = PagedDecodeMode::ForceSdpa;
-        input.direct_grouped_candidate = true;
-        input.live_headroom_bytes = None;
-        assert_eq!(
-            select_paged_decode_plan(input).reason,
-            PagedDecodeReason::ExplicitSdpa,
-            "an explicit diagnostic override bypasses automatic crossover and memory gates"
-        );
-        input.graph_backend_available = false;
-        assert_eq!(
-            select_paged_decode_plan(input).reason,
-            PagedDecodeReason::ExplicitSdpaUnavailable
-        );
-        input.mode = PagedDecodeMode::ForcePagedAttention;
-        assert_eq!(
-            select_paged_decode_plan(input).reason,
-            PagedDecodeReason::ExplicitPaged
-        );
-
-        assert_eq!(
-            estimate_decode_sdpa_gather_bytes(3417, 1, 512, 2),
-            13_996_032
-        );
-    }
-
-    #[test]
-    fn cache_hit_prefill_mode_resolves_explicit_routes() {
-        assert_eq!(
-            parse_cache_hit_prefill_mode(None),
-            CacheHitPrefillMode::Auto
-        );
-        assert_eq!(
-            parse_cache_hit_prefill_mode(Some("nonsense")),
-            CacheHitPrefillMode::Auto,
-            "an unrecognized route must fall back to Auto, never to a silent mode switch"
-        );
-        for (route, expected) in [
-            ("auto", CacheHitPrefillMode::Auto),
-            ("sdpa", CacheHitPrefillMode::ForceSdpa),
-            ("varlen", CacheHitPrefillMode::ForceVarlen),
-            ("legacy", CacheHitPrefillMode::ForceLegacy),
-            ("host", CacheHitPrefillMode::ForceHostRead),
-        ] {
-            assert_eq!(parse_cache_hit_prefill_mode(Some(route)), expected);
-        }
-        assert_eq!(
-            gemma4_paged_prefill_route_policy_for_mode(CacheHitPrefillMode::ForceSdpa),
-            Gemma4PagedPrefillRoutePolicy::NonV2,
-            "forced SDPA must never inherit a V2-only auxiliary cap"
-        );
-        assert_eq!(
-            gemma4_paged_prefill_route_policy_for_mode(CacheHitPrefillMode::ForceHostRead),
-            Gemma4PagedPrefillRoutePolicy::NonV2
-        );
-    }
-
-    #[test]
-    fn gemma4_d512_prefill_plan_is_memory_gated_and_keeps_legacy_explicit() {
-        // Shipped Gemma4 global-attention geometries: 12B, 26B-A4B, 31B.
-        // (8/1/512 belongs to E2B, not the 12B model.)
-        for (query_heads, kv_heads, expected_sdpa, expected_varlen) in [
-            (16, 1, 513_138_688, 405_012_480),
-            (16, 2, 531_480_576, 405_012_480),
-            (32, 4, 995_852_288, 742_916_096),
-        ] {
-            assert!(!mlx_sdpa_uses_fused_kernel(
-                2048,
-                query_heads,
-                kv_heads,
-                512,
-                false
-            ));
-            assert_eq!(
-                estimate_paged_pool_sdpa_bytes(2048, 4478, query_heads, kv_heads, 512, 2, false),
-                expected_sdpa
-            );
-            assert_eq!(
-                estimate_varlen_paged_attention_bytes(2048, 4478, query_heads, kv_heads, 512, 2),
-                expected_varlen
-            );
-        }
-        let sdpa = estimate_paged_pool_sdpa_bytes(2048, 4478, 16, 1, 512, 2, false);
-        let varlen = estimate_varlen_paged_attention_bytes(2048, 4478, 16, 1, 512, 2);
-        assert_eq!(sdpa, 513_138_688);
-        assert_eq!(varlen, 405_012_480);
-
-        assert_eq!(
-            select_cache_hit_prefill_path(
-                CacheHitPrefillMode::Auto,
-                2048,
-                sdpa,
-                varlen,
-                Some(16 * 1024 * 1024 * 1024),
-                true,
-            ),
-            CacheHitPrefillPath::PagedPoolSdpa,
-            "healthy headroom should match mlx-lm's matrix-prefill compute"
-        );
-        assert_eq!(
-            select_cache_hit_prefill_path(
-                CacheHitPrefillMode::Auto,
-                2048,
-                sdpa,
-                varlen,
-                Some(2560 * 1024 * 1024),
-                true,
-            ),
-            CacheHitPrefillPath::PagedVarlen,
-            "compact varlen must win when the unfused score matrix misses the reserve"
-        );
-        assert_eq!(
-            select_cache_hit_prefill_path(
-                CacheHitPrefillMode::ForceLegacy,
-                2048,
-                sdpa,
-                varlen,
-                None,
-                true,
-            ),
-            CacheHitPrefillPath::PagedLegacy
-        );
-        assert_eq!(
-            select_cache_hit_prefill_path(
-                CacheHitPrefillMode::Auto,
-                2048,
-                sdpa,
-                varlen,
-                None,
-                false,
-            ),
-            CacheHitPrefillPath::HostRead,
-            "a non-Metal/batched caller must not enter a rank-3 paged bridge"
-        );
-    }
-
-    /// EVERY cache-hit prefill route must carry the group's window.
-    ///
-    /// This is the enforcement the old code only claimed. There is no route,
-    /// and no combination of mode/headroom/backend availability, that can
-    /// plan a windowed group with a window of 0 -- which is what the Metal
-    /// kernel reads as "no mask, attend the whole causal range".
-    ///
-    /// This test is why the window lives on the plan rather than being
-    /// re-derived inside each arm: a new `CacheHitPrefillPath` variant is a
-    /// compile error at the consuming match, and a route that forgot the
-    /// window fails here.
-    #[test]
-    fn every_cache_hit_prefill_route_carries_the_sliding_window() {
-        const WINDOW: u32 = 1024;
-        let windowed = DenseAttentionWindow::for_test(WINDOW);
-        let global = DenseAttentionWindow::for_test(0);
-        let modes = [
-            CacheHitPrefillMode::Auto,
-            CacheHitPrefillMode::ForceSdpa,
-            CacheHitPrefillMode::ForceVarlen,
-            CacheHitPrefillMode::ForceLegacy,
-            CacheHitPrefillMode::ForceHostRead,
-        ];
-        let headrooms = [None, Some(0), Some(64 * 1024 * 1024 * 1024)];
-        let mut paths_seen: Vec<CacheHitPrefillPath> = Vec::new();
-        for mode in modes {
-            for headroom in headrooms {
-                for backend in [true, false] {
-                    for query_tokens in [1_u64, 512] {
-                        let plan = select_cache_hit_prefill_plan(
-                            mode,
-                            windowed,
-                            query_tokens,
-                            1024,
-                            2048,
-                            headroom,
-                            backend,
-                        );
-                        if !paths_seen.contains(&plan.path) {
-                            paths_seen.push(plan.path);
-                        }
-                        assert_eq!(
-                            plan.sliding_window.tokens(),
-                            WINDOW,
-                            "mode {mode:?} / headroom {headroom:?} / backend {backend} / \
-                             {query_tokens} query tokens planned {:?} without the window",
-                            plan.path
-                        );
-                    }
-                }
-            }
-        }
-        // The sweep must actually reach every route, or "all routes carry the
-        // window" would be vacuously true for the ones it missed.
-        for path in [
-            CacheHitPrefillPath::PagedPoolSdpa,
-            CacheHitPrefillPath::PagedVarlen,
-            CacheHitPrefillPath::PagedLegacy,
-            CacheHitPrefillPath::HostRead,
-        ] {
-            assert!(
-                paths_seen.contains(&path),
-                "the sweep never reached {path:?}, so it proves nothing about it"
-            );
-        }
-        // A global group must be plumbed as 0, which is what every route
-        // treats as full causal.
-        assert_eq!(
-            select_cache_hit_prefill_plan(
-                CacheHitPrefillMode::Auto,
-                global,
-                512,
-                1024,
-                2048,
-                None,
-                true,
-            )
-            .sliding_window
-            .tokens(),
-            0
-        );
-    }
-
-    /// The window must not steer route selection.
-    ///
-    /// Route choice is a memory/geometry decision. If the window could move
-    /// it, a windowed group could be pushed off an otherwise better route on
-    /// a byte estimate -- which is how `prefill_sdpa_cache_dtype`'s sliding
-    /// `None` used to bias the prefill estimate while enforcing nothing.
-    #[test]
-    fn cache_hit_route_choice_is_independent_of_the_sliding_window() {
-        for mode in [
-            CacheHitPrefillMode::Auto,
-            CacheHitPrefillMode::ForceSdpa,
-            CacheHitPrefillMode::ForceVarlen,
-            CacheHitPrefillMode::ForceLegacy,
-            CacheHitPrefillMode::ForceHostRead,
-        ] {
-            for headroom in [None, Some(0), Some(64 * 1024 * 1024 * 1024)] {
-                for backend in [true, false] {
-                    let global = select_cache_hit_prefill_plan(
-                        mode,
-                        DenseAttentionWindow::for_test(0),
-                        512,
-                        1024,
-                        2048,
-                        headroom,
-                        backend,
-                    );
-                    let sliding = select_cache_hit_prefill_plan(
-                        mode,
-                        DenseAttentionWindow::for_test(1024),
-                        512,
-                        1024,
-                        2048,
-                        headroom,
-                        backend,
-                    );
-                    assert_eq!(
-                        global.path, sliding.path,
-                        "mode {mode:?} / headroom {headroom:?} / backend {backend}: the window \
-                         changed the route ({:?} vs {:?})",
-                        global.path, sliding.path
-                    );
-                }
-            }
-        }
-    }
-
-    /// The dense routes' window argument: when a mask is asked for, and when
-    /// the fused causal kernel must be kept instead.
-    ///
-    /// `None` is load-bearing in two distinct cases and for one reason: MLX
-    /// dispatches a different kernel when an explicit mask is present, and that
-    /// kernel has a different BF16 reduction order.
-    ///
-    /// 1. A **global** group. Returning `Some(0)` would move every global
-    ///    group's kernel and drift paged-vs-flat parity, and
-    ///    `create_causal_mask(.., Some(0))` would additionally mask out every
-    ///    position including the diagonal.
-    /// 2. A windowed group whose window **cannot bite** on this chunk. The mask
-    ///    would be pointwise identical to plain causal, so asking for it buys
-    ///    nothing and costs a kernel change on the exact prompt range the flat
-    ///    path leaves on the fused kernel.
-    ///
-    /// Mutation caught: deleting the `total_ctx > window` check (returning
-    /// `Some(window)` for every windowed group). Concretely gemma-4-12b-it,
-    /// window 1024, prefill step 512, a 600-token prompt: chunk 1 is
-    /// `cached_prefix_len = 512`, `seq_len = 87`, `total_ctx = 599`. The flat
-    /// path's `sliding_mask_offset_for_chunk(87, 512, 1024)` is `None`, so
-    /// paged would take the mask-bearing kernel where flat takes the fused one,
-    /// across all 40 sliding layers, for no change in value.
-    #[test]
-    fn dense_cache_hit_window_arg_asks_for_a_mask_only_when_the_window_bites() {
-        let global = DenseAttentionWindow::for_test(0);
-        let w1024 = DenseAttentionWindow::for_test(1024);
-
-        // A global group: never a mask, at any geometry.
-        assert_eq!(
-            cache_hit_dense_window_arg(global, 0, 512),
-            None,
-            "a global group must keep the fused causal kernel, with no explicit mask"
-        );
-        assert_eq!(cache_hit_dense_window_arg(global, 4096, 512), None);
-
-        // Windowed, window cannot bite: `cached_prefix_len + seq_len <= window`.
-        // gemma-4-12b-it's 513..1024-token prompts land here.
-        assert_eq!(
-            cache_hit_dense_window_arg(w1024, 512, 87),
-            None,
-            "599 total context under a 1024 window cannot mask anything; asking for a \
-             mask here moves the kernel away from the flat path's fused causal one"
-        );
-        assert_eq!(
-            cache_hit_dense_window_arg(w1024, 512, 512),
-            None,
-            "exactly 1024 total context is still fully inside a 1024 window"
-        );
-
-        // Windowed, window bites: one token past the window is enough.
-        assert_eq!(cache_hit_dense_window_arg(w1024, 512, 513), Some(1024));
-        assert_eq!(cache_hit_dense_window_arg(w1024, 1024, 512), Some(1024));
-        assert_eq!(
-            cache_hit_dense_window_arg(DenseAttentionWindow::for_test(1), 0, 2),
-            Some(1)
-        );
-        assert_eq!(
-            cache_hit_dense_window_arg(DenseAttentionWindow::for_test(2048), 2048, 512),
-            Some(2048)
-        );
-
-        // The predicate must agree with the flat path's, or paged and flat
-        // disagree on the kernel. `sliding_mask_offset_for_chunk` clamps the
-        // prior length to the window first; both reduce to
-        // `cached_prefix_len + seq_len > window`.
-        for window in [1_u32, 16, 512, 1024, 2048] {
-            for cached_prefix_len in [0_u32, 1, 15, 511, 512, 1024, 4096] {
-                for seq_len in [2_i64, 87, 512, 513] {
-                    let paged = cache_hit_dense_window_arg(
-                        DenseAttentionWindow::for_test(window),
-                        cached_prefix_len,
-                        seq_len,
-                    )
-                    .is_some();
-                    let flat = super::super::model::sliding_mask_offset_for_chunk(
-                        seq_len,
-                        cached_prefix_len as i32,
-                        window as i64,
-                    )
-                    .is_some();
-                    assert_eq!(
-                        paged, flat,
-                        "window {window} / prefix {cached_prefix_len} / seq {seq_len}: paged \
-                         asks for a mask ({paged}) where flat does not ({flat}); the two \
-                         would dispatch different SDPA kernels for the same chunk"
-                    );
-                }
-            }
-        }
-    }
-
-    /// NUMERICS for the shared dense cache-hit implementation, driven against
-    /// a real pruned sliding adapter and a real Metal gather.
-    ///
-    /// `dense_cache_hit_attention` is the only implementation of dense
-    /// cache-hit attention, so this covers both dense routes -- the paged-pool
-    /// SDPA route that production Auto actually selects, and the host-read
-    /// fallback. Dropping the window inside it fails here.
-    ///
-    /// It also covers the **wiring**, not only the implementation: the window
-    /// is taken from `gather_kv_for_dense_cache_hit_prefill`'s third return
-    /// value, which is the same call and the same derivation production uses.
-    /// The earlier version of this test passed the local `WINDOW` constant and
-    /// therefore pinned the implementation while leaving
-    /// `let sliding_window = adapter.sliding_window()` free to be mutated to
-    /// `0` with the whole crate still green.
-    ///
-    /// Mutations caught, in the order they were tried:
-    /// * `DenseAttentionWindow(self.sliding_window)` -> `DenseAttentionWindow(0)`
-    ///   in `gather_kv_for_dense_cache_hit_prefill`
-    ///   (`transformer/paged_kv_cache_adapter.rs`). Compiles; this test goes
-    ///   red on every one of the 16 query rows.
-    /// * The window argument of either dense call site in
-    ///   `forward_paged_cache_hit_prefill` replaced by `0`. Does **not**
-    ///   compile -- [`DenseAttentionWindow`] has no public constructor.
-    /// * `let sliding_window = adapter.dense_attention_window()` replaced by
-    ///   `let sliding_window = 0`. Does **not** compile, same reason.
-    ///
-    /// `V[pos] = pos + 1`, `K = 0`, `Q = 0`: every unmasked score is equal, so
-    /// each output element is the mean of the `V` values summed, and the
-    /// attended position set is readable straight off the output.
-    #[cfg(target_os = "macos")]
-    const DENSE_BLOCK: u32 = 8;
-    #[cfg(target_os = "macos")]
-    const DENSE_HEAD: i64 = 64;
-    #[cfg(target_os = "macos")]
-    const DENSE_PREFIX: u32 = 32;
-    #[cfg(target_os = "macos")]
-    const DENSE_CHUNK: u32 = 16;
-    #[cfg(target_os = "macos")]
-    const DENSE_TOTAL: u32 = DENSE_PREFIX + DENSE_CHUNK;
-
-    /// A sliding adapter in the exact state production reaches at every body
-    /// chunk after the first: prefix written, pruned, then the chunk written on
-    /// top. `V[pos] = pos + 1`, `K = 0`.
-    ///
-    /// `Ok(None)` means Metal is unavailable and the caller should skip.
-    #[cfg(target_os = "macos")]
-    fn build_dense_cache_hit_adapter(window: u32) -> Result<Option<PagedKVCacheAdapter>> {
-        use half::f16;
-        use std::sync::{Arc, Mutex};
-
-        let cfg = mlx_paged_attn::PagedAttentionConfig {
-            block_size: DENSE_BLOCK,
-            num_kv_heads: 1,
-            head_size: DENSE_HEAD as u32,
-            num_layers: 2,
-            gpu_memory_mb: 256,
-            max_seq_len: Some(128),
-            max_batch_size: Some(1),
-        };
-        let pool = match mlx_paged_attn::LayerKVPool::new(
-            cfg,
-            16,
-            16,
-            mlx_paged_attn::metal::MetalDtype::Float16,
-        ) {
-            Ok(p) => Arc::new(p),
-            // Only an absent GPU is a skip, matched on the same specific string
-            // as the `write` arm below. A blanket `Err(_) => Ok(None)` would
-            // turn every gate built on this fixture into a silent no-op the
-            // first time the pool refused for any other reason -- a bad
-            // geometry, or the cold-tier reserve declining on a full disk,
-            // which already fails five tests in this crate on a full volume.
-            // The gate this fixture feeds is the only thing standing between
-            // the dense arms and a silent return of the window-dropping
-            // defect, so it must fail loudly rather than pass vacuously.
-            Err(e) if e.to_string().contains("Metal GPU not available") => {
-                eprintln!("skipping dense cache-hit numerics: {e}");
-                return Ok(None);
-            }
-            Err(e) => return Err(Error::from_reason(e.to_string())),
-        };
-        let allocator = Arc::new(Mutex::new(mlx_paged_attn::BlockAllocator::new(
-            16,
-            16,
-            DENSE_BLOCK,
-        )));
-        let mut adapter =
-            PagedKVCacheAdapter::new_sliding(allocator, pool, DENSE_BLOCK, window, 128)
-                .map_err(Error::from_reason)?;
-        adapter
-            .reset_for_new_request(7)
-            .map_err(Error::from_reason)?;
-
-        let write = |adapter: &mut PagedKVCacheAdapter, first: u32, len: u32| -> Result<()> {
-            let n = len as i64;
-            let k = MxArray::zeros(&[n, 1, DENSE_HEAD], Some(DType::Float16))?;
-            let mut bits = Vec::with_capacity((n * DENSE_HEAD) as usize);
-            for off in 0..len {
-                let b = f16::from_f32((first + off + 1) as f32).to_bits();
-                bits.extend(std::iter::repeat_n(b, DENSE_HEAD as usize));
-            }
-            let v = MxArray::from_float16(&bits, &[n, 1, DENSE_HEAD])?;
-            k.eval();
-            v.eval();
-            adapter
-                .update_keys_values_native(0, &k, &v, first)
-                .and_then(|()| adapter.eval_pending_pool_writes())
-                .map_err(Error::from_reason)
-        };
-
-        adapter
-            .record_tokens(&(0..DENSE_PREFIX).collect::<Vec<_>>())
-            .map_err(Error::from_reason)?;
-        match write(&mut adapter, 0, DENSE_PREFIX) {
-            Ok(()) => {}
-            Err(e) if e.to_string().contains("Metal GPU not available") => {
-                eprintln!("skipping dense cache-hit numerics: {e}");
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
-        }
-        // Production ordering: prune AFTER the written chunk. A window wider
-        // than the recorded context retires nothing, which is the point of the
-        // non-biting control.
-        adapter
-            .prune_sliding_window_for(7)
-            .map_err(Error::from_reason)?;
-        adapter
-            .record_tokens(&(DENSE_PREFIX..DENSE_TOTAL).collect::<Vec<_>>())
-            .map_err(Error::from_reason)?;
-        write(&mut adapter, DENSE_PREFIX, DENSE_CHUNK)?;
-        Ok(Some(adapter))
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn dense_cache_hit_attention_excludes_out_of_window_positions() {
-        const WINDOW: u32 = 16;
-        const BLOCK: u32 = DENSE_BLOCK;
-        const HEAD: i64 = DENSE_HEAD;
-        const PREFIX: u32 = DENSE_PREFIX;
-        const CHUNK: u32 = DENSE_CHUNK;
-        const TOTAL: u32 = DENSE_TOTAL;
-        let _ = BLOCK;
-
-        let Some(mut adapter) =
-            build_dense_cache_hit_adapter(WINDOW).expect("build sliding fixture")
-        else {
-            return;
-        };
-
-        // The gather both dense routes consume -- retired placeholders included,
-        // and the window handed back WITH them. Taking the window from here
-        // rather than from the local `WINDOW` constant is what makes this test
-        // cover the wiring: nothing in the production path types the number.
-        let (keys, values, window) = adapter
-            .gather_kv_for_dense_cache_hit_prefill(0, TOTAL)
-            .expect("dense gather");
-        assert_eq!(
-            window.tokens(),
-            WINDOW,
-            "the windowed gather must report this group's own window"
-        );
-        let q = MxArray::zeros(&[1, 2, CHUNK as i64, HEAD], Some(DType::Float16)).expect("q");
-        q.eval();
-
-        let reference: Vec<f32> = (0..CHUNK)
-            .map(|i| {
-                let ctx = PREFIX + i + 1;
-                let lo = ctx.saturating_sub(WINDOW);
-                let sum: u32 = (lo..ctx).map(|p| p + 1).sum();
-                sum as f32 / (ctx - lo) as f32
-            })
-            .collect();
-        let read0 = |out: &MxArray| -> Vec<f32> {
-            let v = out.to_float32().expect("to_float32");
-            (0..CHUNK as usize).map(|t| v[t * HEAD as usize]).collect()
-        };
-
-        // Both dense routes, same window, same expectation.
-        for kernel in [
-            GlobalDenseKernel::FusedCausal,
-            GlobalDenseKernel::ExplicitCausalMask,
-        ] {
-            let got =
-                dense_cache_hit_attention(&q, &keys, &values, CHUNK as i64, PREFIX, window, kernel)
-                    .map(|o| read0(&o))
-                    .expect("dense cache-hit attention");
-            for i in 0..CHUNK as usize {
-                assert!(
-                    (got[i] - reference[i]).abs() < 0.05,
-                    "{kernel:?} token {i} (abs pos {}): got {}, window-masked reference {}. \
-                     The dense cache-hit path attended positions the window retired, \
-                     including the never-written null block.",
-                    PREFIX as usize + i,
-                    got[i],
-                    reference[i]
-                );
-            }
-        }
-
-        // The window must actually bite, or the assertions above would be
-        // satisfied by a no-op mask.
-        let unwindowed = dense_cache_hit_attention(
-            &q,
-            &keys,
-            &values,
-            CHUNK as i64,
-            PREFIX,
-            DenseAttentionWindow::for_test(0),
-            GlobalDenseKernel::FusedCausal,
-        )
-        .map(|o| read0(&o))
-        .expect("global dense attention");
-        for i in 0..CHUNK as usize {
-            assert!(
-                (unwindowed[i] - reference[i]).abs() > 4.0,
-                "token {i}: windowed and full-causal results are too close ({} vs {}) \
-                 for this test to discriminate -- fix the geometry",
-                unwindowed[i],
-                reference[i]
-            );
-        }
-    }
-
-    /// CONTROL: a windowed group whose window cannot bite is left alone.
-    ///
-    /// The other direction of the same fix. `full_attention_prefill_routes_are_
-    /// unaffected_by_the_window_plumbing` covers window 0 only; this covers a
-    /// real sliding group on a chunk where the whole context still fits inside
-    /// its window, which is every gemma-4-12b-it prompt of 513..1024 tokens
-    /// (window 1024, prefill step 512 -> one body chunk at
-    /// `cached_prefix_len = 512`).
-    ///
-    /// Two things must hold there. The values must be plain causal -- a mask
-    /// that over-masked would be *under*-attention, which is the failure mode
-    /// the "fail closed" shape of an earlier proposal would have introduced.
-    /// And the route must stay on the same SDPA kernel as the flat path, which
-    /// `cache_hit_dense_window_arg` decides; that half is pinned exactly by
-    /// `dense_cache_hit_window_arg_asks_for_a_mask_only_when_the_window_bites`,
-    /// including a sweep asserting it agrees with the flat path's own
-    /// predicate. This test is the numerics half: no value moves.
-    ///
-    /// Mutation caught: deleting the `total_ctx > window` check makes the
-    /// windowed mask run here. Its values are mathematically identical to
-    /// causal, so this test asserts what is actually observable -- that the
-    /// windowed and unmasked results agree -- while the arg-level test is what
-    /// catches the kernel change. Stated plainly rather than claimed as a
-    /// kernel assertion this test cannot make.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_window_that_cannot_bite_leaves_the_dense_chunk_untouched() {
-        // Wider than the 48-token context, so nothing is out of window and
-        // `prune_sliding_window_for` retires nothing.
-        const WINDOW: u32 = 64;
-        const {
-            assert!(
-                WINDOW >= DENSE_TOTAL,
-                "the control needs a non-biting window"
-            )
-        };
-
-        let Some(mut adapter) =
-            build_dense_cache_hit_adapter(WINDOW).expect("build non-biting sliding fixture")
-        else {
-            return;
-        };
-
-        let (keys, values, window) = adapter
-            .gather_kv_for_dense_cache_hit_prefill(0, DENSE_TOTAL)
-            .expect("dense gather");
-        assert_eq!(window.tokens(), WINDOW);
-        assert!(
-            window.is_windowed(),
-            "this must be a real sliding group, or it is the window-0 control again"
-        );
-        assert_eq!(
-            cache_hit_dense_window_arg(window, DENSE_PREFIX, DENSE_CHUNK as i64),
-            None,
-            "a window this chunk cannot reach past must not ask for a mask"
-        );
-
-        let q = MxArray::zeros(
-            &[1, 2, DENSE_CHUNK as i64, DENSE_HEAD],
-            Some(DType::Float16),
-        )
-        .expect("q");
-        q.eval();
-        let read0 = |out: &MxArray| -> Vec<f32> {
-            let v = out.to_float32().expect("to_float32");
-            (0..DENSE_CHUNK as usize)
-                .map(|t| v[t * DENSE_HEAD as usize])
-                .collect()
-        };
-
-        // Plain causal over the whole 48-token context: mean of V[0..=abs_pos].
-        let reference: Vec<f32> = (0..DENSE_CHUNK)
-            .map(|i| {
-                let ctx = DENSE_PREFIX + i + 1;
-                let sum: u32 = (0..ctx).map(|p| p + 1).sum();
-                sum as f32 / ctx as f32
-            })
-            .collect();
-
-        for kernel in [
-            GlobalDenseKernel::FusedCausal,
-            GlobalDenseKernel::ExplicitCausalMask,
-        ] {
-            let got = dense_cache_hit_attention(
-                &q,
-                &keys,
-                &values,
-                DENSE_CHUNK as i64,
-                DENSE_PREFIX,
-                window,
-                kernel,
-            )
-            .map(|o| read0(&o))
-            .expect("dense cache-hit attention");
-            for i in 0..DENSE_CHUNK as usize {
-                assert!(
-                    (got[i] - reference[i]).abs() < 0.05,
-                    "{kernel:?} token {i} (abs pos {}): got {}, plain-causal reference {}. \
-                     A window the chunk cannot reach past must not remove any position -- \
-                     that would be under-attention on a legal turn.",
-                    DENSE_PREFIX as usize + i,
-                    got[i],
-                    reference[i]
-                );
-            }
-        }
-    }
-
-    /// A weightless `Gemma4Attention` shaped to fit
-    /// `build_dense_cache_hit_adapter`: 2 query heads over 1 KV head,
-    /// `head_dim = DENSE_HEAD`.
-    ///
-    /// `Linear::new` self-initializes every projection, so this needs no
-    /// checkpoint and no network. Layer 0 must be `"sliding_attention"` so
-    /// `Gemma4Attention::new` takes the infallible `Gemma4RoPE::Standard` arm;
-    /// the cache-hit dispatcher applies neither RoPE nor any projection --
-    /// `queries_bhtd` arrives already projected -- so none of these weights
-    /// affect the numbers under test.
-    #[cfg(target_os = "macos")]
-    fn dense_route_attention() -> Result<Gemma4Attention> {
-        Gemma4Attention::new(
-            &Gemma4Config {
-                hidden_size: 128,
-                num_attention_heads: 2,
-                num_key_value_heads: 1,
-                head_dim: DENSE_HEAD as i32,
-                num_hidden_layers: 1,
-                layer_types: vec!["sliding_attention".to_string()],
-                rms_norm_eps: 1e-6,
-                rope_local_base_freq: 10_000.0,
-                ..Gemma4Config::default()
-            },
-            0,
-        )
-    }
-
-    /// THE PRODUCTION DISPATCHER, both dense arms, in one process.
-    ///
-    /// `dense_cache_hit_attention_excludes_out_of_window_positions` pins the
-    /// dense *implementation* and catches a window dropped inside it. It calls
-    /// that helper directly, so it cannot see either production arm STOP
-    /// CALLING it. That gap was measured, not assumed: reverting the
-    /// paged-pool SDPA arm to `scaled_dot_product_attention_causal(q, &keys,
-    /// &values, 1.0)`, and separately reverting the host-read arm to its
-    /// historical `create_causal_mask(seq_len, Some(cached_prefix_len), None)`
-    /// -- each of which is exactly the defect this branch fixed -- left
-    /// gemma4 416/0, `transformer::paged_kv_cache_adapter` 147/0 and
-    /// muse_glimmer 169/0 byte-identically green. The only thing that noticed
-    /// was `-D warnings` dead-code on the then-unconstructed
-    /// `GlobalDenseKernel` variant, and that is incidental: adding one further
-    /// live construction site makes `clippy -D warnings` clean again with the
-    /// defect fully restored.
-    ///
-    /// So this test drives the real `forward_paged_cache_hit_prefill*` on the
-    /// real pruned sliding fixture, once per dense route:
-    /// * `ForceSdpa` -> `select_cache_hit_prefill_path` answers
-    ///   `PagedPoolSdpa`, and `try_varlen` is false because the mode is
-    ///   neither `Auto` nor `ForceVarlen`, so the paged-pool SDPA arm is the
-    ///   only arm that can produce the output.
-    /// * `ForceHostRead` -> path `HostRead`, every earlier arm skipped, so the
-    ///   host-read fallback produces it.
-    ///
-    /// The mode is injected rather than set through the environment because
-    /// `cache_hit_prefill_mode()` caches `MLX_GEMMA4_PAGED_PREFILL_ROUTE` in a
-    /// `OnceLock` -- one route per process. A test that set the env var would
-    /// silently exercise whichever route won the race and quietly cover the
-    /// other one not at all.
-    ///
-    /// Mutations caught, each measured red and ~2x off (far outside any ULP
-    /// tolerance, so this is not a bf16 lottery):
-    /// * SDPA arm bypasses `dense_cache_hit_attention` ->
-    ///   `ForceSdpa token 0 (abs pos 32): got 12.875, windowed reference 25.5`.
-    /// * host-read arm bypasses it -> the same for `ForceHostRead`.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn both_dense_cache_hit_arms_apply_the_window_through_the_dispatcher() {
-        const WINDOW: u32 = 16;
-        const {
-            assert!(
-                WINDOW < DENSE_TOTAL,
-                "the window has to bite, or both arms pass while dropping it"
-            )
-        };
-
-        let attn = dense_route_attention().expect("build weightless attention");
-
-        // Mean of V over the in-window positions only. `V[pos] = pos + 1`,
-        // `K = 0`, `Q = 0`, so every unmasked score is equal and the attended
-        // position set is readable straight off the output.
-        let windowed_reference: Vec<f32> = (0..DENSE_CHUNK)
-            .map(|i| {
-                let ctx = DENSE_PREFIX + i + 1;
-                let lo = ctx.saturating_sub(WINDOW);
-                let sum: u32 = (lo..ctx).map(|p| p + 1).sum();
-                sum as f32 / (ctx - lo) as f32
-            })
-            .collect();
-        // What dropping the window produces: plain causal over the whole
-        // gather, retired null-block positions included.
-        let full_causal_reference: Vec<f32> = (0..DENSE_CHUNK)
-            .map(|i| {
-                let ctx = DENSE_PREFIX + i + 1;
-                let sum: u32 = (0..ctx).map(|p| p + 1).sum();
-                sum as f32 / ctx as f32
-            })
-            .collect();
-        for i in 0..DENSE_CHUNK as usize {
-            assert!(
-                (windowed_reference[i] - full_causal_reference[i]).abs() > 4.0,
-                "token {i}: windowed and window-dropped answers are too close \
-                 ({} vs {}) for this test to discriminate -- fix the geometry",
-                windowed_reference[i],
-                full_causal_reference[i]
-            );
-        }
-
-        for mode in [
-            CacheHitPrefillMode::ForceSdpa,
-            CacheHitPrefillMode::ForceHostRead,
-        ] {
-            // Rebuilt per mode: the gather mutates adapter state, and each arm
-            // must be judged against a fixture in the same production shape
-            // (prefix written, pruned, chunk written on top).
-            let Some(mut adapter) =
-                build_dense_cache_hit_adapter(WINDOW).expect("build sliding fixture")
-            else {
-                return;
-            };
-            assert_eq!(
-                cache_hit_dense_window_arg(
-                    adapter.dense_attention_window(),
-                    DENSE_PREFIX,
-                    DENSE_CHUNK as i64,
-                ),
-                Some(WINDOW as i32),
-                "{mode:?}: the fixture must be a group whose window actually bites, \
-                 otherwise both arms are free to drop it"
-            );
-
-            let x = MxArray::zeros(&[1, DENSE_CHUNK as i64, 128], Some(DType::Float16)).expect("x");
-            let q = MxArray::zeros(
-                &[1, 2, DENSE_CHUNK as i64, DENSE_HEAD],
-                Some(DType::Float16),
-            )
-            .expect("q");
-            x.eval();
-            q.eval();
-
-            let out = attn
-                .forward_paged_cache_hit_prefill_with_mode(
-                    &x,
-                    &q,
-                    &mut adapter,
-                    0,
-                    DENSE_PREFIX,
-                    mode,
-                )
-                .expect("cache-hit prefill dispatcher");
-            let got_shape = [
-                out.shape_at(0).expect("dim 0"),
-                out.shape_at(1).expect("dim 1"),
-                out.shape_at(2).expect("dim 2"),
-                out.shape_at(3).expect("dim 3"),
-            ];
-            assert_eq!(
-                got_shape,
-                [1, 2, DENSE_CHUNK as i64, DENSE_HEAD],
-                "{mode:?}: dense arms return [B, H, T, D] unreshaped"
-            );
-            let flat = out.to_float32().expect("to_float32");
-            for i in 0..DENSE_CHUNK as usize {
-                let got = flat[i * DENSE_HEAD as usize];
-                assert!(
-                    (got - windowed_reference[i]).abs() < 0.05,
-                    "{mode:?} token {i} (abs pos {}): got {got}, windowed reference {}. \
-                     The production dense arm dropped the sliding window: it attended \
-                     positions the window retired, including the never-written null \
-                     block, whose contents are undefined.",
-                    DENSE_PREFIX as usize + i,
-                    windowed_reference[i]
-                );
-            }
-        }
-    }
-
-    /// DECODE MUST NOT MOVE. A windowed group stays on the paged kernel.
-    ///
-    /// Decode was already correct and this fix does not touch it. The
-    /// mechanism is `prefill_sdpa_cache_dtype` returning `None` for a sliding
-    /// adapter, which lands in the `cache_dtype != Some(BFloat16)` arm here
-    /// and forces `PagedAttention` -- the only decode route with a
-    /// kernel-side window. This pins that chain, since the fix reworded that
-    /// accessor's contract and a future "cleanup" that drops its sliding arm
-    /// would silently break decode instead of prefill.
-    #[test]
-    fn sliding_decode_still_forces_the_paged_kernel() {
-        let sliding_like = PagedDecodePolicyInput {
-            mode: PagedDecodeMode::Auto,
-            query_dtype: DType::BFloat16,
-            // What `prefill_sdpa_cache_dtype` returns for a sliding adapter.
-            cache_dtype: None,
-            context_bucket_end: 128 * 1024,
-            num_query_heads: 16,
-            num_kv_heads: 2,
-            head_dim: 512,
-            block_size: 16,
-            logical_full_attention_invocations: 8,
-            graph_backend_available: true,
-            direct_grouped_candidate: false,
-            live_headroom_bytes: Some(64 * 1024 * 1024 * 1024),
-            sdpa_failed_in_bucket: false,
-        };
-        let plan = select_paged_decode_plan(sliding_like);
-        assert_eq!(
-            plan.path,
-            PagedDecodePath::PagedAttention,
-            "a sliding group must decode on the paged kernel: it is the only decode \
-             route that applies the window kernel-side"
-        );
-        assert_eq!(plan.reason, PagedDecodeReason::UnsupportedDtype);
-
-        // Control: the same geometry with a BF16 (global) cache is free to
-        // take the dense decode route, so the assertion above is about the
-        // sliding signal and not about the geometry being rejected anyway.
-        let global_like = PagedDecodePolicyInput {
-            cache_dtype: Some(DType::BFloat16),
-            ..sliding_like
-        };
-        assert_eq!(
-            select_paged_decode_plan(global_like).path,
-            PagedDecodePath::PagedPoolSdpa,
-            "the control geometry must be SDPA-eligible, else the sliding assertion \
-             above passes for the wrong reason"
-        );
-    }
-
-    #[test]
-    fn gemma4_prefill_aux_preplan_only_selects_a_v2_layout_when_safe() {
-        assert_eq!(
-            gemma4_paged_prefill_v2_layout_for_chunk(
-                Gemma4PagedPrefillRoutePolicy::NonV2,
-                2048,
-                2064,
-                16,
-                1,
-                512,
-            ),
-            None,
-            "a forced 2K SDPA chunk must remain at the configured compute size"
-        );
-        assert_eq!(
-            gemma4_paged_prefill_v2_layout_for_chunk(
-                Gemma4PagedPrefillRoutePolicy::Auto,
-                8192,
-                27_954,
-                16,
-                1,
-                512,
-            ),
-            None,
-            "auto must pre-plan SDPA when the varlen V2 auxiliary layout is unsafe"
-        );
-        assert_eq!(
-            gemma4_paged_prefill_v2_layout_for_chunk(
-                Gemma4PagedPrefillRoutePolicy::ForceVarlen,
-                8192,
-                27_954,
-                16,
-                1,
-                512,
-            ),
-            Some(PagedAttentionV2Layout::Varlen),
-            "an explicit varlen route remains V2-capped"
-        );
-    }
-
-    #[test]
-    fn gemma4_cache_hit_prefill_operators_preserve_causal_values() -> Result<()> {
-        use std::sync::{Arc, Mutex};
-
-        use half::bf16;
-        use mlx_paged_attn::{BlockAllocator, LayerKVPool, PagedAttentionConfig};
-
-        if !crate::engine::persistence::paged_kv_backend_available() {
-            eprintln!("skipping Gemma4 paged-prefill operator parity without GPU paged backend");
-            return Ok(());
-        }
-
-        let cfg = PagedAttentionConfig {
-            block_size: 8,
-            num_kv_heads: 1,
-            head_size: 512,
-            num_layers: 1,
-            gpu_memory_mb: 256,
-            max_seq_len: Some(64),
-            max_batch_size: Some(2),
-        };
-        let pool = match LayerKVPool::new(cfg, 4, 4, mlx_paged_attn::metal::MetalDtype::BFloat16) {
-            Ok(pool) => Arc::new(pool),
-            Err(err) => {
-                eprintln!("skipping Gemma4 paged-prefill operator parity: {err}");
-                return Ok(());
-            }
-        };
-        let allocator = Arc::new(Mutex::new(BlockAllocator::new(4, 4, 8)));
-        let mut adapter = PagedKVCacheAdapter::new(allocator, pool, 8).expect("adapter");
-        adapter.reset_for_new_request(7).unwrap();
-        adapter.allocate_suffix_blocks(4).unwrap();
-        adapter.record_tokens(&[1, 2, 3, 4]).unwrap();
-
-        let keys = MxArray::zeros(&[4, 1, 512], Some(DType::BFloat16)).unwrap();
-        let mut value_bits = Vec::with_capacity(4 * 512);
-        for token_idx in 0..4 {
-            value_bits.extend(std::iter::repeat_n(
-                bf16::from_f32((token_idx + 1) as f32).to_bits(),
-                512,
-            ));
-        }
-        let values = MxArray::from_bfloat16(&value_bits, &[4, 1, 512]).unwrap();
-        match adapter.update_keys_values_native(0, &keys, &values, 0) {
-            Ok(()) => {}
-            Err(err) if err.contains("Metal GPU not available") => {
-                eprintln!("skipping Gemma4 paged-prefill operator parity: {err}");
-                return Ok(());
-            }
-            Err(err) => panic!("unexpected native paged write failure: {err}"),
-        }
-
-        let queries = MxArray::zeros(&[2, 2, 512], Some(DType::BFloat16)).unwrap();
-        let legacy = adapter
-            .gather_kv_for_prefill_chunk(0, &queries, 2, 1.0)
-            .expect("legacy paged prefill");
-        let varlen = adapter
-            .gather_kv_for_prefill_chunk_varlen(0, &queries, 2, 1.0)
-            .expect("compact varlen prefill");
-        let (gathered_keys, gathered_values) = adapter
-            .gather_kv_for_prefill_sdpa(0, 4)
-            .expect("graph-native paged gather");
-        let queries_bhtd = queries
-            .transpose(Some(&[1, 0, 2]))
-            .unwrap()
-            .reshape(&[1, 2, 2, 512])
-            .unwrap();
-        let sdpa = scaled_dot_product_attention_causal(
-            &queries_bhtd,
-            &gathered_keys,
-            &gathered_values,
-            1.0,
-        )?
-        .transpose(Some(&[0, 2, 1, 3]))?
-        .reshape(&[2, 2, 512])?;
-
-        let outputs = [
-            ("paged_pool_sdpa", sdpa),
-            ("paged_attention_varlen", varlen),
-            ("paged_attention_legacy", legacy),
-        ];
-        for (path, output) in outputs {
-            let values = output.to_float32().unwrap();
-            for (token_idx, expected) in [2.0_f32, 2.5].into_iter().enumerate() {
-                for head_idx in 0..2 {
-                    let actual = values[(token_idx * 2 + head_idx) * 512];
-                    assert!(
-                        (actual - expected).abs() < 0.06,
-                        "{path} token={token_idx} head={head_idx}: got {actual}, expected {expected}"
-                    );
-                }
-            }
-        }
-
-        // Single-token decode route parity over the same physical pool. Both
-        // operators consume every recorded key, so zero queries must yield the
-        // same uniform average of the four value rows (2.5) for every head.
-        let decode_queries = MxArray::zeros(&[1, 2, 512], Some(DType::BFloat16)).unwrap();
-        let paged_decode = adapter
-            .gather_kv_for_decode_graph(0, &decode_queries, 1.0, 1.0)
-            .expect("graph-native paged decode");
-        let (decode_keys, decode_values) = adapter
-            .gather_kv_for_prefill_sdpa(0, 4)
-            .expect("graph-native compact decode gather");
-        let decode_queries_bhtd = decode_queries.reshape(&[1, 2, 1, 512]).unwrap();
-        let sdpa_decode = scaled_dot_product_attention(
-            &decode_queries_bhtd,
-            &decode_keys,
-            &decode_values,
-            1.0,
-            None,
-        )?
-        .reshape(&[1, 2, 512])?;
-        let paged_values = paged_decode.to_float32().unwrap();
-        let sdpa_values = sdpa_decode.to_float32().unwrap();
-        assert_eq!(paged_values.len(), sdpa_values.len());
-        for (idx, (paged, sdpa)) in paged_values.iter().zip(sdpa_values.iter()).enumerate() {
-            assert!(
-                (paged - sdpa).abs() < 0.06,
-                "decode operator mismatch at element {idx}: paged={paged}, sdpa={sdpa}"
-            );
-            assert!(
-                (sdpa - 2.5).abs() < 0.06,
-                "decode SDPA value mismatch at element {idx}: got {sdpa}, expected 2.5"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn proportional_rope_preserves_bfloat16_input_dtype() {
-        let rope = Gemma4ProportionalRoPE::new(256, 0.25, 1_000_000.0).unwrap();
-        let values = vec![half::bf16::from_f32(0.25).to_bits(); 256];
-        let input = MxArray::from_bfloat16(&values, &[1, 1, 1, 256]).unwrap();
-        let output = rope.forward(&input, 0).unwrap();
-
-        assert_eq!(output.dtype().unwrap(), crate::array::DType::BFloat16);
-    }
-
-    #[test]
-    fn trim_mask_rejects_mask_shorter_than_kv() {
-        let mask = MxArray::zeros(&[1, 1, 2, 3], None).unwrap();
-        let err = match trim_mask(Some(&mask), 4) {
-            Ok(_) => panic!("expected trim_mask to reject a short mask"),
-            Err(err) => err,
-        };
-        assert!(
-            err.reason.contains("mask is shorter than K/V"),
-            "unexpected error: {}",
-            err.reason
-        );
-    }
-
-    #[test]
-    fn trim_mask_trims_longer_mask_to_kv_len() {
-        let mask = MxArray::zeros(&[1, 1, 2, 5], None).unwrap();
-        let trimmed = trim_mask(Some(&mask), 3).unwrap().unwrap();
-        assert_eq!(trimmed.shape_at(0).unwrap(), 1);
-        assert_eq!(trimmed.shape_at(1).unwrap(), 1);
-        assert_eq!(trimmed.shape_at(2).unwrap(), 2);
-        assert_eq!(trimmed.shape_at(3).unwrap(), 3);
     }
 }

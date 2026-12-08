@@ -168,105 +168,140 @@ pub const CACHE_LIMIT_ENV: &str = "MLX_CACHE_LIMIT_GB";
 /// driver-overhead term — use `MLX_CACHE_LIMIT_GB` for a hard override.
 pub const GPU_HEADROOM_ENV: &str = "MLX_GPU_HEADROOM_GB";
 
+#[cfg(not(feature = "test-hooks"))]
 const ONE_GIB: f64 = (1u64 << 30) as f64;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const ONE_GIB: f64 = (1u64 << 30) as f64;
+
+#[cfg(not(feature = "test-hooks"))]
 const GIB: u64 = 1u64 << 30;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const GIB: u64 = 1u64 << 30;
 
 /// Absolute floor on the freelist cap, in bytes. In tight-fit territory
 /// (weights + overhead + headroom ≥ wired) we still hand the allocator
 /// 1 GiB so it has something to reuse — MLX will churn but at least the
 /// model runs instead of thrashing the allocator on every step.
+#[cfg(not(feature = "test-hooks"))]
 const MIN_FREELIST_BYTES: u64 = GIB;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const MIN_FREELIST_BYTES: u64 = GIB;
 
-#[derive(Clone, Copy)]
-enum ApplyLogLevel {
-    Info,
-    Debug,
-}
+mod internal {
+    use std::collections::HashMap;
 
-#[derive(Clone, Copy)]
-struct PolicyOverride {
-    wired: u64,
-    headroom: u64,
-}
-
-struct CoordState {
-    next_id: u64,
-    /// `guard_id -> profile`: per-model weight-byte totals and optional ceilings
-    /// captured by the caller as `sum(params.values().nbytes())`
-    /// over every weight array the model owns. Summed (not max'd)
-    /// so the cap tracks the true total working set across loaded
-    /// models: unload subtracts cleanly and load adds cleanly.
-    profiles: HashMap<u64, ModelCacheProfile>,
-    /// Private paged-KV pools allocate outside MLX's freelist counters but
-    /// consume the same unified-memory working-set budget.
-    pools: HashMap<u64, u64>,
-    /// Turn-scoped ceilings owned by active decode loops.
-    decode_limits: HashMap<u64, u64>,
-    limit: AppliedCacheLimit,
-}
-
-struct ModelCacheProfile {
-    weight_bytes: u64,
-    cache_limit: Option<usize>,
-}
-
-impl CoordState {
-    fn cache_ceiling(&self) -> Option<usize> {
-        self.profiles.values().filter_map(|p| p.cache_limit).min()
+    #[derive(Clone, Copy)]
+    pub enum ApplyLogLevel {
+        Info,
+        Debug,
     }
 
-    fn scoped_cache_ceiling(&self, allow_decode_limit: bool) -> Option<usize> {
-        let decode = allow_decode_limit
-            .then(|| self.decode_limits.values().copied().min())
-            .flatten()
-            .map(|cap| usize::try_from(cap).unwrap_or(usize::MAX));
-        self.cache_ceiling().into_iter().chain(decode).min()
+    #[derive(Clone, Copy)]
+    pub struct PolicyOverride {
+        pub wired: u64,
+        pub headroom: u64,
     }
-}
 
-/// Separates an applied cap from an unmanaged policy. Retain the prior cap
-/// while model or decode ceilings are live so removing the last one can restore
-/// it even when there is no automatic/global policy to recompute.
-#[derive(Default)]
-struct AppliedCacheLimit {
-    last_applied: Option<usize>,
-    before_scoped_limits: Option<usize>,
-    /// True after a failed `set_cache_limit` so the next successful apply
-    /// promotes to `INFO` even when triggered by a `Debug`-level path.
-    last_apply_failed: bool,
-}
+    pub struct CoordState {
+        pub(super) next_id: u64,
+        /// `guard_id -> profile`: per-model weight-byte totals and optional ceilings
+        /// captured by the caller as `sum(params.values().nbytes())`
+        /// over every weight array the model owns. Summed (not max'd)
+        /// so the cap tracks the true total working set across loaded
+        /// models: unload subtracts cleanly and load adds cleanly.
+        pub profiles: HashMap<u64, ModelCacheProfile>,
+        /// Private paged-KV pools allocate outside MLX's freelist counters but
+        /// consume the same unified-memory working-set budget.
+        pub(super) pools: HashMap<u64, u64>,
+        /// Turn-scoped ceilings owned by active decode loops.
+        pub decode_limits: HashMap<u64, u64>,
+        pub limit: AppliedCacheLimit,
+    }
 
-impl AppliedCacheLimit {
-    fn update(
-        &mut self,
-        policy: Option<usize>,
-        ceiling: Option<usize>,
-        set: impl FnOnce(usize) -> Option<usize>,
-    ) {
-        let target = match (policy, ceiling) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => self.before_scoped_limits,
-        };
-        let Some(target) = target else { return };
-        let previous = if self.last_applied == Some(target) {
-            target
-        } else {
-            let Some(previous) = set(target) else {
-                self.last_apply_failed = true;
-                return;
-            };
-            self.last_applied = Some(target);
-            self.last_apply_failed = false;
-            previous
-        };
-        if ceiling.is_some() {
-            self.before_scoped_limits.get_or_insert(previous);
-        } else {
-            self.before_scoped_limits = None;
+    pub struct ModelCacheProfile {
+        pub weight_bytes: u64,
+        pub cache_limit: Option<usize>,
+    }
+
+    impl CoordState {
+        pub fn cache_ceiling(&self) -> Option<usize> {
+            self.profiles.values().filter_map(|p| p.cache_limit).min()
+        }
+
+        pub fn scoped_cache_ceiling(&self, allow_decode_limit: bool) -> Option<usize> {
+            let decode = allow_decode_limit
+                .then(|| self.decode_limits.values().copied().min())
+                .flatten()
+                .map(|cap| usize::try_from(cap).unwrap_or(usize::MAX));
+            self.cache_ceiling().into_iter().chain(decode).min()
         }
     }
+
+    /// Separates an applied cap from an unmanaged policy. Retain the prior cap
+    /// while model or decode ceilings are live so removing the last one can restore
+    /// it even when there is no automatic/global policy to recompute.
+    #[derive(Default)]
+    pub struct AppliedCacheLimit {
+        pub last_applied: Option<usize>,
+        pub before_scoped_limits: Option<usize>,
+        /// True after a failed `set_cache_limit` so the next successful apply
+        /// promotes to `INFO` even when triggered by a `Debug`-level path.
+        pub last_apply_failed: bool,
+    }
+
+    impl AppliedCacheLimit {
+        pub fn update(
+            &mut self,
+            policy: Option<usize>,
+            ceiling: Option<usize>,
+            set: impl FnOnce(usize) -> Option<usize>,
+        ) {
+            let target = match (policy, ceiling) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => self.before_scoped_limits,
+            };
+            let Some(target) = target else { return };
+            let previous = if self.last_applied == Some(target) {
+                target
+            } else {
+                let Some(previous) = set(target) else {
+                    self.last_apply_failed = true;
+                    return;
+                };
+                self.last_applied = Some(target);
+                self.last_apply_failed = false;
+                previous
+            };
+            if ceiling.is_some() {
+                self.before_scoped_limits.get_or_insert(previous);
+            } else {
+                self.before_scoped_limits = None;
+            }
+        }
+    }
+
+    pub struct CachePolicy {
+        pub limit: Option<usize>,
+        pub(super) source: String,
+        // Preserve the process override: explicit pins (including disabled auto)
+        // bypass automatic turn limits, but model-specific ceilings still apply.
+        pub allow_decode_limit: bool,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+use internal::{
+    AppliedCacheLimit, ApplyLogLevel, CachePolicy, CoordState, ModelCacheProfile, PolicyOverride,
+};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use internal::{
+    AppliedCacheLimit, ApplyLogLevel, CachePolicy, CoordState, ModelCacheProfile, PolicyOverride,
+};
 
 /// Process-wide coordinator that owns the current MLX cache ceiling.
 ///
@@ -283,16 +318,16 @@ pub struct CacheLimitCoordinator {
     /// Test-only fake `set_cache_limit` sink so unit tests can exercise the
     /// full coordinator -> `recompute` -> `apply_limit_with` path without
     /// touching the process-wide coordinator or Metal FFI.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     test_cap: Option<Mutex<f64>>,
     /// Test-only fixed policy budget so log-level tests never read or mutate
     /// process-wide env vars or clamp on memory-limited container runners.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     test_policy: Option<PolicyOverride>,
 }
 
 impl CacheLimitCoordinator {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     fn new() -> Self {
         Self::with_global(false)
     }
@@ -311,20 +346,22 @@ impl CacheLimitCoordinator {
                 limit: AppliedCacheLimit::default(),
             }),
             global,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             test_cap: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             test_policy: None,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_for_test() -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn new_for_test() -> Self {
         Self::new()
     }
 
-    #[cfg(test)]
-    fn new_for_log_test() -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn new_for_log_test() -> Self {
         let mut coord = Self::new();
         coord.test_cap = Some(Mutex::new(0.0));
         coord.test_policy = Some(PolicyOverride {
@@ -334,11 +371,17 @@ impl CacheLimitCoordinator {
         coord
     }
 
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn state_for_test(&self) -> &Mutex<CoordState> {
+        &self.state
+    }
+
     fn recompute(&self, state: &mut CoordState, log_level: ApplyLogLevel) {
         if self.global {
             recompute_locked(state, log_level);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if !self.global
             && let Some(cap) = &self.test_cap
         {
@@ -379,7 +422,18 @@ impl CacheLimitCoordinator {
         DecodeCacheLimitGuard { id }
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     fn pop_decode_limit(&self, id: u64) {
+        self.pop_decode_limit_inner(id);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn pop_decode_limit(&self, id: u64) {
+        self.pop_decode_limit_inner(id);
+    }
+
+    fn pop_decode_limit_inner(&self, id: u64) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.decode_limits.remove(&id).is_some() {
             self.recompute(&mut state, ApplyLogLevel::Debug);
@@ -387,8 +441,9 @@ impl CacheLimitCoordinator {
     }
 
     /// Smallest live decode cap, if any. Test/diagnostic accessor.
-    #[cfg(test)]
-    fn active_decode_limit(&self) -> Option<u64> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn active_decode_limit(&self) -> Option<u64> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.decode_limits.values().copied().min()
     }
@@ -573,8 +628,9 @@ impl CacheLimitCoordinator {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn register_host_pool_local(
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn register_host_pool_local(
         self: &std::sync::Arc<Self>,
         bytes: u64,
     ) -> HostPoolCacheLimitGuard {
@@ -615,7 +671,18 @@ impl CacheLimitCoordinator {
         self.finish_pool_mutation(state, ApplyLogLevel::Debug);
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     fn unregister(&self, id: u64) {
+        self.unregister_inner(id);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn unregister(&self, id: u64) {
+        self.unregister_inner(id);
+    }
+
+    fn unregister_inner(&self, id: u64) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.profiles.remove(&id).is_some() {
             // Recompute the surviving policy, restoring the pre-ceiling cap
@@ -624,7 +691,18 @@ impl CacheLimitCoordinator {
         }
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     fn unregister_pool(&self, id: u64) {
+        self.unregister_pool_inner(id);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn unregister_pool(&self, id: u64) {
+        self.unregister_pool_inner(id);
+    }
+
+    fn unregister_pool_inner(&self, id: u64) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.pools.remove(&id).is_some() {
             self.finish_pool_mutation(state, ApplyLogLevel::Info);
@@ -651,6 +729,14 @@ pub struct CacheLimitGuard {
     id: u64,
 }
 
+#[cfg(feature = "test-hooks")]
+impl CacheLimitGuard {
+    #[doc(hidden)]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+}
+
 pub struct PoolCacheLimitGuard {
     id: u64,
 }
@@ -659,7 +745,14 @@ impl PoolCacheLimitGuard {
     /// Coordinator id this pool entry is registered under. Captured by the
     /// growth notifier closure (id is `Copy`, no guard sharing needed) so a
     /// grown pool can `update_pool` its own entry while the guard stays put.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn id(&self) -> u64 {
         self.id
     }
 }
@@ -672,7 +765,7 @@ impl Drop for PoolCacheLimitGuard {
 
 enum HostPoolOwner {
     Global,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     Local(std::sync::Arc<CacheLimitCoordinator>),
 }
 
@@ -685,10 +778,27 @@ pub struct HostPoolCacheLimitGuard {
 }
 
 impl HostPoolCacheLimitGuard {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn update(&self, bytes: u64) {
+        self.update_inner(bytes);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn update(&self, bytes: u64) {
+        self.update_inner(bytes);
+    }
+
+    fn update_inner(&self, bytes: u64) {
         match &self.owner {
             HostPoolOwner::Global => coordinator().update_host_pool(self.id, bytes),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             HostPoolOwner::Local(coord) => coord.update_host_pool(self.id, bytes),
         }
     }
@@ -698,7 +808,7 @@ impl Drop for HostPoolCacheLimitGuard {
     fn drop(&mut self) {
         match &self.owner {
             HostPoolOwner::Global => coordinator().unregister_pool(self.id),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             HostPoolOwner::Local(coord) => coord.unregister_pool(self.id),
         }
     }
@@ -716,6 +826,14 @@ impl Drop for CacheLimitGuard {
 #[must_use = "dropping the guard immediately lifts the decode-time ceiling"]
 pub struct DecodeCacheLimitGuard {
     id: u64,
+}
+
+#[cfg(feature = "test-hooks")]
+impl DecodeCacheLimitGuard {
+    #[doc(hidden)]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
 }
 
 impl Drop for DecodeCacheLimitGuard {
@@ -811,19 +929,32 @@ pub(crate) fn pool_growth_lock() -> &'static Mutex<()> {
     &POOL_GROWTH_LOCK
 }
 
-struct CachePolicy {
-    limit: Option<usize>,
-    source: String,
-    // Preserve the process override: explicit pins (including disabled auto)
-    // bypass automatic turn limits, but model-specific ceilings still apply.
-    allow_decode_limit: bool,
-}
-
 fn recompute_locked(state: &mut CoordState, log_level: ApplyLogLevel) {
     recompute_locked_with(state, log_level, None, set_cache_limit);
 }
 
+#[cfg(not(feature = "test-hooks"))]
 fn recompute_locked_with(
+    state: &mut CoordState,
+    log_level: ApplyLogLevel,
+    policy_override: Option<PolicyOverride>,
+    set: impl FnOnce(f64) -> Result<f64, SetCacheLimitError>,
+) {
+    recompute_locked_with_inner(state, log_level, policy_override, set);
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn recompute_locked_with(
+    state: &mut CoordState,
+    log_level: ApplyLogLevel,
+    policy_override: Option<PolicyOverride>,
+    set: impl FnOnce(f64) -> Result<f64, SetCacheLimitError>,
+) {
+    recompute_locked_with_inner(state, log_level, policy_override, set);
+}
+
+fn recompute_locked_with_inner(
     state: &mut CoordState,
     log_level: ApplyLogLevel,
     policy_override: Option<PolicyOverride>,
@@ -849,8 +980,15 @@ fn recompute_locked_with(
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "test-hooks")))]
+#[allow(dead_code)]
 fn cache_policy(state: &CoordState) -> CachePolicy {
+    cache_policy_with(state, None)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn cache_policy(state: &CoordState) -> CachePolicy {
     cache_policy_with(state, None)
 }
 
@@ -954,7 +1092,14 @@ fn cache_policy_with(state: &CoordState, policy_override: Option<PolicyOverride>
 ///
 /// Scales at 5% of wired with a 4 GiB floor for small-RAM hosts where
 /// even a small driver footprint matters.
+#[cfg(not(feature = "test-hooks"))]
 fn estimate_metal_overhead(wired: u64) -> u64 {
+    core::cmp::max(4 * GIB, wired / 20)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn estimate_metal_overhead(wired: u64) -> u64 {
     core::cmp::max(4 * GIB, wired / 20)
 }
 
@@ -964,7 +1109,18 @@ fn estimate_metal_overhead(wired: u64) -> u64 {
 /// Defaults to 10% of wired with a 4 GiB floor. If `MLX_GPU_HEADROOM_GB`
 /// is set and parses as a non-negative finite float, its value wins
 /// (in GiB). Non-parseable or negative values are ignored.
+#[cfg(not(feature = "test-hooks"))]
 fn estimate_user_headroom(wired: u64) -> u64 {
+    estimate_user_headroom_inner(wired)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn estimate_user_headroom(wired: u64) -> u64 {
+    estimate_user_headroom_inner(wired)
+}
+
+fn estimate_user_headroom_inner(wired: u64) -> u64 {
     if let Ok(raw) = std::env::var(GPU_HEADROOM_ENV)
         && let Ok(gib) = raw.trim().parse::<f64>()
         && gib >= 0.0
@@ -975,8 +1131,9 @@ fn estimate_user_headroom(wired: u64) -> u64 {
     core::cmp::max(4 * GIB, wired / 10)
 }
 
-#[cfg(test)]
-fn compute_cache_limit(weights: u64, pool_bytes: u64, wired: u64) -> u64 {
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn compute_cache_limit(weights: u64, pool_bytes: u64, wired: u64) -> u64 {
     let headroom = if wired == 0 {
         0
     } else {
@@ -1037,7 +1194,29 @@ fn compute_cache_limit_with_headroom(
 ///     can grep logs for the explicit failure reason instead of having to
 ///     reason about a silent retry loop.
 #[must_use]
+#[cfg(not(feature = "test-hooks"))]
 fn apply_limit_with(
+    bytes: usize,
+    source: &str,
+    log_level: ApplyLogLevel,
+    set: impl FnOnce(f64) -> Result<f64, SetCacheLimitError>,
+) -> Option<usize> {
+    apply_limit_with_inner(bytes, source, log_level, set)
+}
+
+#[must_use]
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn apply_limit_with(
+    bytes: usize,
+    source: &str,
+    log_level: ApplyLogLevel,
+    set: impl FnOnce(f64) -> Result<f64, SetCacheLimitError>,
+) -> Option<usize> {
+    apply_limit_with_inner(bytes, source, log_level, set)
+}
+
+fn apply_limit_with_inner(
     bytes: usize,
     source: &str,
     log_level: ApplyLogLevel,
@@ -1150,824 +1329,5 @@ pub fn memory_stats() -> MemoryStats {
         peak: get_peak_memory(),
         cache: get_cache_memory(),
         wired_limit: WiredLimitContext::get_max_working_set_size() as f64,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Mutex;
-
-    /// Serializes tests that touch process-global env vars so one test
-    /// never observes another's `MLX_GPU_HEADROOM_GB` setting.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    /// Serializes tests that mutate the process-wide pool registry.
-    static POOL_LOCK: Mutex<()> = Mutex::new(());
-
-    /// RAII guard that unsets the env var on drop. Any test that calls
-    /// `std::env::set_var(GPU_HEADROOM_ENV, ...)` should wrap the call
-    /// in one of these so a panic cannot leak the variable into the
-    /// next test.
-    struct EnvGuard {
-        key: &'static str,
-        prev: Option<String>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &'static str, value: &str) -> Self {
-            let prev = std::env::var(key).ok();
-            // SAFETY: tests that invoke this serialize on `ENV_LOCK`,
-            // so no other test is concurrently reading or writing
-            // this var. Production code does not call `set_var` on
-            // either of the cache-limit env vars.
-            unsafe {
-                std::env::set_var(key, value);
-            }
-            Self { key, prev }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            // SAFETY: see `EnvGuard::set`.
-            unsafe {
-                match self.prev.take() {
-                    Some(v) => std::env::set_var(self.key, v),
-                    None => std::env::remove_var(self.key),
-                }
-            }
-        }
-    }
-
-    const GB: u64 = 1u64 << 30;
-
-    #[test]
-    fn model_and_decode_ceilings_restore_baseline_in_either_drop_order() {
-        for (model, decode) in [(4, 2), (2, 4)] {
-            for model_first in [true, false] {
-                let coord = CacheLimitCoordinator::new();
-                let mut state = coord.state.lock().unwrap();
-                let mut actual = 8;
-                state.profiles.insert(
-                    1,
-                    ModelCacheProfile {
-                        weight_bytes: 0,
-                        cache_limit: Some(model),
-                    },
-                );
-                let ceiling = state.scoped_cache_ceiling(true);
-                state
-                    .limit
-                    .update(None, ceiling, |n| Some(std::mem::replace(&mut actual, n)));
-                state.decode_limits.insert(2, decode as u64);
-                let ceiling = state.scoped_cache_ceiling(true);
-                state
-                    .limit
-                    .update(None, ceiling, |n| Some(std::mem::replace(&mut actual, n)));
-                assert_eq!(actual, model.min(decode));
-                if model_first {
-                    state.profiles.remove(&1);
-                } else {
-                    state.decode_limits.remove(&2);
-                }
-                let ceiling = state.scoped_cache_ceiling(true);
-                state
-                    .limit
-                    .update(None, ceiling, |n| Some(std::mem::replace(&mut actual, n)));
-                assert_eq!(actual, if model_first { decode } else { model });
-                state.profiles.clear();
-                state.decode_limits.clear();
-                state
-                    .limit
-                    .update(None, None, |n| Some(std::mem::replace(&mut actual, n)));
-                assert_eq!(actual, 8);
-            }
-        }
-    }
-
-    #[test]
-    fn global_pin_bypasses_decode_caps_but_keeps_explicit_model_ceilings() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        let coord = CacheLimitCoordinator::new();
-        let mut state = coord.state.lock().unwrap();
-        state.profiles.insert(
-            1,
-            ModelCacheProfile {
-                weight_bytes: 0,
-                cache_limit: Some((GB / 2) as usize),
-            },
-        );
-        state.decode_limits.insert(2, GB / 4);
-        for (value, expected_policy, allow_decode) in [
-            ("2", Some((2 * GB) as usize), false),
-            ("0", None, false),
-            ("invalid", None, true),
-        ] {
-            let _env = EnvGuard::set(CACHE_LIMIT_ENV, value);
-            let policy = cache_policy(&state);
-            assert_eq!(policy.limit, expected_policy);
-            assert_eq!(policy.allow_decode_limit, allow_decode);
-            assert_eq!(
-                state.scoped_cache_ceiling(policy.allow_decode_limit),
-                Some((if allow_decode { GB / 4 } else { GB / 2 }) as usize),
-            );
-        }
-    }
-
-    #[test]
-    fn model_ceilings_compose_independently_of_registration_order() {
-        let coord = CacheLimitCoordinator::new();
-        let mut state = coord.state.lock().unwrap();
-        state.profiles.insert(
-            1,
-            ModelCacheProfile {
-                weight_bytes: GB,
-                cache_limit: Some(2),
-            },
-        );
-        state.profiles.insert(
-            2,
-            ModelCacheProfile {
-                weight_bytes: GB,
-                cache_limit: None,
-            },
-        );
-        state.profiles.insert(
-            3,
-            ModelCacheProfile {
-                weight_bytes: GB,
-                cache_limit: Some(1),
-            },
-        );
-        assert_eq!(state.cache_ceiling(), Some(1));
-        state.profiles.remove(&3);
-        assert_eq!(state.cache_ceiling(), Some(2));
-        state.profiles.remove(&1);
-        assert_eq!(state.cache_ceiling(), None);
-    }
-
-    #[test]
-    fn model_ceiling_restores_unmanaged_baseline_and_retries_failed_restore() {
-        let mut state = AppliedCacheLimit::default();
-        let mut actual = 8;
-        state.update(None, Some(1), |n| Some(std::mem::replace(&mut actual, n)));
-        assert_eq!(actual, 1);
-        state.update(None, Some(2), |n| Some(std::mem::replace(&mut actual, n)));
-        assert_eq!(actual, 2);
-        state.update(None, None, |_| None);
-        assert_eq!(state.last_applied, Some(2));
-        assert_eq!(state.before_scoped_limits, Some(8));
-        state.update(None, None, |n| Some(std::mem::replace(&mut actual, n)));
-        assert_eq!(actual, 8);
-        assert_eq!(state.before_scoped_limits, None);
-    }
-
-    #[test]
-    fn model_ceiling_respects_tighter_policy_and_releases_to_surviving_policy() {
-        let mut state = AppliedCacheLimit::default();
-        let mut actual = 8;
-        state.update(Some(2), Some(1), |n| {
-            Some(std::mem::replace(&mut actual, n))
-        });
-        assert_eq!(actual, 1);
-        state.update(Some(2), Some(4), |n| {
-            Some(std::mem::replace(&mut actual, n))
-        });
-        assert_eq!(actual, 2);
-        state.update(Some(3), None, |n| Some(std::mem::replace(&mut actual, n)));
-        assert_eq!(actual, 3);
-        assert_eq!(state.before_scoped_limits, None);
-        state.update(None, None, |_| panic!("no temporary cap left to restore"));
-    }
-
-    #[test]
-    fn failed_set_is_not_memoized_and_zero_is_a_real_generic_ceiling() {
-        let mut state = AppliedCacheLimit::default();
-        state.update(None, Some(0), |_| None);
-        assert_eq!(state.last_applied, None);
-        assert_eq!(state.before_scoped_limits, None);
-        state.update(None, Some(0), |_| Some(8));
-        assert_eq!(state.last_applied, Some(0));
-        state.update(None, Some(0), |_| {
-            panic!("unchanged cap should not be set again")
-        });
-        state.update(None, None, |n| {
-            assert_eq!(n, 8);
-            Some(0)
-        });
-        assert_eq!(state.last_applied, Some(8));
-    }
-
-    #[test]
-    fn unchanged_target_still_tracks_ceiling_lifetime() {
-        let mut state = AppliedCacheLimit::default();
-        state.update(Some(2), None, |_| Some(8));
-        state.update(Some(2), Some(2), |_| panic!("unchanged target"));
-        assert_eq!(state.before_scoped_limits, Some(2));
-        state.update(Some(2), None, |_| panic!("unchanged target"));
-        assert_eq!(state.before_scoped_limits, None);
-        state.update(None, None, |_| panic!("no temporary cap remains"));
-    }
-
-    /// Clear any stale `MLX_GPU_HEADROOM_GB` before asserting on the
-    /// auto formula. Must be called while holding `ENV_LOCK`.
-    fn clear_headroom_env() {
-        // SAFETY: callers hold `ENV_LOCK` so no concurrent access.
-        unsafe {
-            std::env::remove_var(GPU_HEADROOM_ENV);
-        }
-    }
-
-    /// Tolerance helper for GiB-level assertions: integer rounding in
-    /// the overhead/headroom derivations can shift the cap by a few
-    /// bytes, so we allow 0.1 GiB of slack.
-    fn approx_eq_gb(actual: u64, expected_gb: f64) {
-        let actual_gb = actual as f64 / ONE_GIB;
-        let diff = (actual_gb - expected_gb).abs();
-        assert!(
-            diff <= 0.1,
-            "expected cap ≈ {expected_gb:.2} GB, got {actual_gb:.4} GB (diff {diff:.4})",
-        );
-    }
-
-    // ── compute_cache_limit sanity cases ──────────────────────────
-
-    #[test]
-    fn case1_96gb_wired_36gb_weights() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        clear_headroom_env();
-        // overhead = max(4, 96/20=4.8) = 4.8 GB
-        // headroom = max(4, 96/10=9.6) = 9.6 GB
-        // cap = 96 - 36 - 4.8 - 9.6 = 45.6 GB
-        let cap = compute_cache_limit(36 * GB, 0, 96 * GB);
-        approx_eq_gb(cap, 45.6);
-    }
-
-    #[test]
-    fn case2_48gb_wired_36gb_weights() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        clear_headroom_env();
-        // overhead = max(4, 48/20=2.4) = 4 GB (floor)
-        // headroom = max(4, 48/10=4.8) = 4.8 GB
-        // cap = 48 - 36 - 4 - 4.8 = 3.2 GB
-        let cap = compute_cache_limit(36 * GB, 0, 48 * GB);
-        approx_eq_gb(cap, 3.2);
-    }
-
-    #[test]
-    fn case3_48gb_wired_42gb_weights_hits_floor() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        clear_headroom_env();
-        // overhead = 4 GB, headroom = 4.8 GB
-        // reserved = 42 + 4 + 4.8 = 50.8 GB > 48 GB wired → floor
-        let cap = compute_cache_limit(42 * GB, 0, 48 * GB);
-        assert_eq!(cap, MIN_FREELIST_BYTES);
-        approx_eq_gb(cap, 1.0);
-    }
-
-    #[test]
-    fn case4_192gb_wired_36gb_weights() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        clear_headroom_env();
-        // overhead = max(4, 192/20=9.6) = 9.6 GB
-        // headroom = max(4, 192/10=19.2) = 19.2 GB
-        // cap = 192 - 36 - 9.6 - 19.2 = 127.2 GB
-        let cap = compute_cache_limit(36 * GB, 0, 192 * GB);
-        approx_eq_gb(cap, 127.2);
-    }
-
-    #[test]
-    fn case5_192gb_wired_10gb_weights() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        clear_headroom_env();
-        // overhead = 9.6 GB, headroom = 19.2 GB
-        // cap = 192 - 10 - 9.6 - 19.2 = 153.2 GB
-        let cap = compute_cache_limit(10 * GB, 0, 192 * GB);
-        approx_eq_gb(cap, 153.2);
-    }
-
-    #[test]
-    fn wired_zero_falls_back_to_weights_times_one_and_a_half() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        clear_headroom_env();
-        let cap = compute_cache_limit(10 * GB, 0, 0);
-        // 10 * 3 / 2 = 15 GB
-        approx_eq_gb(cap, 15.0);
-    }
-
-    #[test]
-    fn paged_pool_bytes_debit_the_same_wired_budget() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        clear_headroom_env();
-        let without_pool = compute_cache_limit(36 * GB, 0, 96 * GB);
-        let with_pool = compute_cache_limit(36 * GB, 8 * GB, 96 * GB);
-        assert_eq!(without_pool.saturating_sub(with_pool), 8 * GB);
-        approx_eq_gb(with_pool, 37.6);
-    }
-
-    #[test]
-    fn registered_pool_bytes_tracks_live_guards() {
-        let _lock = POOL_LOCK.lock().unwrap();
-        let before = coordinator().registered_pool_bytes();
-        let _g1 = coordinator().register_pool(3 * GB);
-        let _g2 = coordinator().register_pool(5 * GB);
-        assert_eq!(
-            coordinator().registered_pool_bytes().saturating_sub(before),
-            8 * GB + 2 * mlx_paged_attn::RESTORE_STAGING_BYTES
-        );
-    }
-
-    #[test]
-    fn try_register_pool_if_total_eq_rejects_stale_snapshot() {
-        let _lock = POOL_LOCK.lock().unwrap();
-        let before = coordinator().registered_pool_bytes();
-        let _occupant = coordinator().register_pool(GB);
-        assert!(
-            coordinator()
-                .try_register_pool_if_total_eq(before, GB)
-                .is_none(),
-            "stale sibling snapshot must not insert a second pool"
-        );
-        let current = coordinator().registered_pool_bytes();
-        let accepted = coordinator().try_register_pool_if_total_eq(current, 2 * GB);
-        assert!(accepted.is_some(), "matching snapshot must reserve");
-        assert_eq!(
-            coordinator()
-                .registered_pool_bytes()
-                .saturating_sub(current),
-            2 * GB + mlx_paged_attn::RESTORE_STAGING_BYTES
-        );
-    }
-
-    #[test]
-    fn update_pool_replaces_a_live_entry_and_drops_unknown_ids() {
-        let _lock = POOL_LOCK.lock().unwrap();
-        let before = coordinator().registered_pool_bytes();
-        let guard = coordinator().register_pool(GB);
-        assert_eq!(
-            coordinator().registered_pool_bytes().saturating_sub(before),
-            GB + mlx_paged_attn::RESTORE_STAGING_BYTES,
-            "register_pool must debit the initial pool"
-        );
-        coordinator().update_pool(guard.id(), 3 * GB);
-        assert_eq!(
-            coordinator().registered_pool_bytes().saturating_sub(before),
-            3 * GB + mlx_paged_attn::RESTORE_STAGING_BYTES,
-            "update_pool must replace the entry with the grown total"
-        );
-        // An id nobody owns (e.g. a guard that raced a model teardown) is
-        // silently ignored — the coordinator never resurrects dropped pools.
-        coordinator().update_pool(guard.id() + 1, GB);
-        assert_eq!(
-            coordinator().registered_pool_bytes().saturating_sub(before),
-            3 * GB + mlx_paged_attn::RESTORE_STAGING_BYTES,
-            "an unknown id must not add a new entry"
-        );
-        // Idempotent no-op: a repeated equal byte total must not change the
-        // registry (and skips the recompute entirely).
-        coordinator().update_pool(guard.id(), 3 * GB);
-        assert_eq!(
-            coordinator().registered_pool_bytes().saturating_sub(before),
-            3 * GB + mlx_paged_attn::RESTORE_STAGING_BYTES,
-            "an unchanged byte total must be a no-op"
-        );
-        drop(guard);
-        assert_eq!(
-            coordinator().registered_pool_bytes(),
-            before,
-            "dropping the guard must unregister the updated entry"
-        );
-    }
-
-    #[test]
-    fn host_pool_guard_tracks_exact_bytes_without_restore_staging() {
-        let local = std::sync::Arc::new(CacheLimitCoordinator::new_for_test());
-        assert_eq!(local.registered_pool_bytes(), 0);
-        let guard = local.register_host_pool_local(64 << 20);
-        assert_eq!(
-            local.registered_pool_bytes(),
-            64 << 20,
-            "register_host_pool_local must charge exact bytes without RESTORE_STAGING_BYTES"
-        );
-        guard.update(96 << 20);
-        assert_eq!(local.registered_pool_bytes(), 96 << 20);
-        guard.update(96 << 20);
-        assert_eq!(local.registered_pool_bytes(), 96 << 20);
-        guard.update(16 << 20);
-        assert_eq!(local.registered_pool_bytes(), 16 << 20);
-        drop(guard);
-        assert_eq!(
-            local.registered_pool_bytes(),
-            0,
-            "dropping HostPoolCacheLimitGuard must unregister its host pool bytes"
-        );
-
-        let _lock = POOL_LOCK.lock().unwrap();
-        let before = coordinator().registered_pool_bytes();
-        let global_guard = coordinator().register_host_pool(32 << 20);
-        assert_eq!(
-            coordinator().registered_pool_bytes().saturating_sub(before),
-            32 << 20,
-            "global register_host_pool must also charge exact bytes without RESTORE_STAGING_BYTES"
-        );
-        global_guard.update(48 << 20);
-        assert_eq!(
-            coordinator().registered_pool_bytes().saturating_sub(before),
-            48 << 20
-        );
-        drop(global_guard);
-        assert_eq!(coordinator().registered_pool_bytes(), before);
-    }
-
-    #[test]
-    fn registered_pool_bytes_excluding_omits_matching_id() {
-        let local = std::sync::Arc::new(CacheLimitCoordinator::new_for_test());
-        assert_eq!(local.registered_pool_bytes_excluding(None), 0);
-        assert_eq!(local.registered_pool_bytes_excluding(Some(42)), 0);
-
-        let a = local.register_host_pool_local(64 << 20);
-        let b = local.register_host_pool_local(128 << 20);
-        assert_eq!(local.registered_pool_bytes_excluding(None), 192 << 20);
-        assert_eq!(local.registered_pool_bytes_excluding(Some(a.id)), 128 << 20);
-        assert_eq!(local.registered_pool_bytes_excluding(Some(b.id)), 64 << 20);
-        assert_eq!(
-            local.registered_pool_bytes_excluding(Some(a.id + b.id + 999)),
-            192 << 20
-        );
-
-        drop(a);
-        assert_eq!(local.registered_pool_bytes_excluding(None), 128 << 20);
-        assert_eq!(local.registered_pool_bytes_excluding(Some(b.id)), 0);
-        drop(b);
-        assert_eq!(local.registered_pool_bytes_excluding(None), 0);
-
-        let _lock = POOL_LOCK.lock().unwrap();
-        let before = coordinator().registered_pool_bytes();
-        let own = coordinator().register_pool(256 << 20);
-        let sibling = coordinator().register_pool(512 << 20);
-        let own_total = (256 << 20) + mlx_paged_attn::RESTORE_STAGING_BYTES;
-        let sibling_total = (512 << 20) + mlx_paged_attn::RESTORE_STAGING_BYTES;
-        assert_eq!(
-            coordinator()
-                .registered_pool_bytes_excluding(Some(own.id()))
-                .saturating_sub(before),
-            sibling_total
-        );
-        assert_eq!(
-            coordinator()
-                .registered_pool_bytes_excluding(Some(sibling.id()))
-                .saturating_sub(before),
-            own_total
-        );
-        assert_eq!(
-            coordinator()
-                .registered_pool_bytes_excluding(None)
-                .saturating_sub(before),
-            own_total + sibling_total
-        );
-        drop(sibling);
-        drop(own);
-        assert_eq!(coordinator().registered_pool_bytes(), before);
-    }
-
-    // ── env override: MLX_GPU_HEADROOM_GB ─────────────────────────
-
-    #[test]
-    fn headroom_env_overrides_default() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        let _env = EnvGuard::set(GPU_HEADROOM_ENV, "20");
-        // overhead (96/20=4.8) = 4.8 GB, headroom forced to 20 GB
-        // cap = 96 - 36 - 4.8 - 20 = 35.2 GB
-        let cap = compute_cache_limit(36 * GB, 0, 96 * GB);
-        approx_eq_gb(cap, 35.2);
-    }
-
-    #[test]
-    fn headroom_env_zero_is_honoured() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        let _env = EnvGuard::set(GPU_HEADROOM_ENV, "0");
-        // overhead = 4.8, headroom forced to 0
-        // cap = 96 - 36 - 4.8 - 0 = 55.2 GB
-        let cap = compute_cache_limit(36 * GB, 0, 96 * GB);
-        approx_eq_gb(cap, 55.2);
-    }
-
-    #[test]
-    fn headroom_env_invalid_falls_back_to_default() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        let _env = EnvGuard::set(GPU_HEADROOM_ENV, "not-a-number");
-        // Invalid → default 10% applies → same as case 1.
-        let cap = compute_cache_limit(36 * GB, 0, 96 * GB);
-        approx_eq_gb(cap, 45.6);
-    }
-
-    #[test]
-    fn headroom_env_negative_is_ignored() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        let _env = EnvGuard::set(GPU_HEADROOM_ENV, "-5");
-        // Negative → rejected → default 10% applies.
-        let cap = compute_cache_limit(36 * GB, 0, 96 * GB);
-        approx_eq_gb(cap, 45.6);
-    }
-
-    // ── decode-time ceiling policy ────────────────────────────────
-
-    #[test]
-    fn decode_cache_limit_is_twice_the_transient_above_the_floor() {
-        // 100 MiB transient → 200 MiB (previous cycle's buffers stay
-        // resident while the current cycle allocates).
-        assert_eq!(decode_cache_limit(100u64 << 20), 200u64 << 20);
-        assert_eq!(decode_cache_limit(300u64 << 20), 600u64 << 20);
-    }
-
-    #[test]
-    fn decode_cache_limit_floors_small_transients() {
-        // 46 MiB (Qwen3.8-27B short-prompt estimate) × 2 = 92 MiB < floor.
-        assert_eq!(decode_cache_limit(46u64 << 20), DECODE_CACHE_LIMIT_FLOOR);
-        assert_eq!(decode_cache_limit(0), DECODE_CACHE_LIMIT_FLOOR);
-        // Exactly at the knee: 64 MiB × 2 == floor; one byte more lifts it.
-        assert_eq!(decode_cache_limit(64u64 << 20), DECODE_CACHE_LIMIT_FLOOR);
-        assert_eq!(
-            decode_cache_limit((64u64 << 20) + 1),
-            DECODE_CACHE_LIMIT_FLOOR + 2
-        );
-    }
-
-    #[test]
-    fn decode_cache_limit_never_overflows() {
-        assert_eq!(decode_cache_limit(u64::MAX), u64::MAX);
-        assert_eq!(decode_cache_limit(u64::MAX / 2 + 1), u64::MAX);
-    }
-
-    #[test]
-    fn decode_limit_guards_compose_by_min_and_lift_on_drop() {
-        let _lock = POOL_LOCK.lock().unwrap();
-        let coord = coordinator();
-        assert_eq!(coord.active_decode_limit(), None);
-        let a = coord.push_decode_limit(256 << 20);
-        assert_eq!(coord.active_decode_limit(), Some(256 << 20));
-        let b = coord.push_decode_limit(128 << 20);
-        assert_eq!(coord.active_decode_limit(), Some(128 << 20));
-        drop(b);
-        assert_eq!(coord.active_decode_limit(), Some(256 << 20));
-        drop(a);
-        assert_eq!(coord.active_decode_limit(), None);
-    }
-
-    #[test]
-    fn decode_limit_of_zero_is_ignored() {
-        let _lock = POOL_LOCK.lock().unwrap();
-        let coord = coordinator();
-        let guard = coord.push_decode_limit(0);
-        assert_eq!(coord.active_decode_limit(), None);
-        drop(guard);
-        assert_eq!(coord.active_decode_limit(), None);
-    }
-
-    // ── overhead / headroom helper sanity ─────────────────────────
-
-    #[test]
-    fn overhead_floor_applies_on_small_systems() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        clear_headroom_env();
-        // 16 / 20 = 0.8 GB → clamped up to 4 GB floor.
-        assert_eq!(estimate_metal_overhead(16 * GB), 4 * GB);
-    }
-
-    #[test]
-    fn overhead_scales_on_big_systems() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        clear_headroom_env();
-        // 192 / 20 = 9.6 GB > 4 GB floor.
-        assert_eq!(estimate_metal_overhead(192 * GB), 192 * GB / 20);
-    }
-
-    #[test]
-    fn headroom_floor_applies_on_small_systems() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        clear_headroom_env();
-        // 16 / 10 = 1.6 GB → clamped up to 4 GB floor.
-        assert_eq!(estimate_user_headroom(16 * GB), 4 * GB);
-    }
-
-    #[test]
-    fn headroom_scales_on_big_systems() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        clear_headroom_env();
-        // 192 / 10 = 19.2 GB > 4 GB floor.
-        assert_eq!(estimate_user_headroom(192 * GB), 192 * GB / 10);
-    }
-
-    // ── log level separation ──────────────────────────────────────
-
-    #[derive(Clone, Default)]
-    struct LogRecorder(std::sync::Arc<Mutex<Vec<(tracing::Level, String)>>>);
-
-    struct MessageVisitor(String);
-
-    impl tracing::field::Visit for MessageVisitor {
-        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-            if field.name() == "message" {
-                self.0 = value.to_string();
-            }
-        }
-
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.0 = format!("{value:?}");
-            }
-        }
-    }
-
-    impl<S: tracing::Subscriber> tracing_subscriber::layer::Layer<S> for LogRecorder {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            if event.metadata().target() != "mlx_core::cache_limit" {
-                return;
-            }
-            let mut visitor = MessageVisitor(String::new());
-            event.record(&mut visitor);
-            self.0
-                .lock()
-                .unwrap()
-                .push((*event.metadata().level(), visitor.0));
-        }
-    }
-
-    fn capture_cache_limit_logs<R>(f: impl FnOnce() -> R) -> (R, Vec<(tracing::Level, String)>) {
-        use tracing_subscriber::prelude::*;
-
-        let recorder = LogRecorder::default();
-        let out = tracing::subscriber::with_default(
-            tracing_subscriber::registry().with(recorder.clone()),
-            f,
-        );
-        let events = std::mem::take(&mut *recorder.0.lock().unwrap());
-        (out, events)
-    }
-
-    fn cap_set_levels(events: &[(tracing::Level, String)]) -> Vec<tracing::Level> {
-        events
-            .iter()
-            .filter(|(_, msg)| msg.contains("cache pool cap set to"))
-            .map(|(level, _)| *level)
-            .collect()
-    }
-
-    #[test]
-    fn apply_limit_log_levels_separate_lifecycle_from_high_frequency_updates() {
-        let coord = std::sync::Arc::new(CacheLimitCoordinator::new_for_log_test());
-
-        let (model1, events) = capture_cache_limit_logs(|| coord.register(16 << 20));
-        let model1_id = model1.id;
-        std::mem::forget(model1);
-        assert_eq!(cap_set_levels(&events), vec![tracing::Level::INFO]);
-
-        let (model2, events) = capture_cache_limit_logs(|| coord.register(16 << 20));
-        let model2_id = model2.id;
-        std::mem::forget(model2);
-        assert_eq!(cap_set_levels(&events), vec![tracing::Level::INFO]);
-
-        let (paged_pool, events) = capture_cache_limit_logs(|| coord.register_pool(16 << 20));
-        let paged_pool_id = paged_pool.id();
-        std::mem::forget(paged_pool);
-        assert_eq!(cap_set_levels(&events), vec![tracing::Level::INFO]);
-
-        let ((), events) = capture_cache_limit_logs(|| coord.update_pool(paged_pool_id, 32 << 20));
-        assert_eq!(cap_set_levels(&events), vec![tracing::Level::INFO]);
-
-        let current_total = coord.registered_pool_bytes();
-        let (cas_pool, events) = capture_cache_limit_logs(|| {
-            coord.try_register_pool_if_total_eq(current_total, 16 << 20)
-        });
-        let cas_pool = cas_pool.expect("matching snapshot must reserve");
-        let cas_pool_id = cas_pool.id();
-        std::mem::forget(cas_pool);
-        assert_eq!(cap_set_levels(&events), vec![tracing::Level::INFO]);
-
-        let (host_pool, events) =
-            capture_cache_limit_logs(|| coord.register_host_pool_local(16 << 20));
-        assert_eq!(cap_set_levels(&events), vec![tracing::Level::INFO]);
-
-        // High-frequency per-state / per-turn mutations must emit at DEBUG,
-        // never at INFO.
-        let ((), events) = capture_cache_limit_logs(|| host_pool.update(32 << 20));
-        assert_eq!(cap_set_levels(&events), vec![tracing::Level::DEBUG]);
-        assert!(
-            events
-                .iter()
-                .all(|(level, _)| *level != tracing::Level::INFO),
-            "update_host_pool must not emit INFO logs: {events:?}"
-        );
-
-        let (decode_guard, events) =
-            capture_cache_limit_logs(|| coord.push_decode_limit(DECODE_CACHE_LIMIT_FLOOR));
-        let decode_id = decode_guard.id;
-        std::mem::forget(decode_guard);
-        assert_eq!(cap_set_levels(&events), vec![tracing::Level::DEBUG]);
-        assert!(
-            events
-                .iter()
-                .all(|(level, _)| *level != tracing::Level::INFO),
-            "push_decode_limit must not emit INFO logs: {events:?}"
-        );
-
-        let ((), events) = capture_cache_limit_logs(|| coord.pop_decode_limit(decode_id));
-        assert_eq!(cap_set_levels(&events), vec![tracing::Level::DEBUG]);
-        assert!(
-            events
-                .iter()
-                .all(|(level, _)| *level != tracing::Level::INFO),
-            "pop_decode_limit must not emit INFO logs: {events:?}"
-        );
-
-        // Structural teardown transitions still emit at INFO.
-        let ((), events) = capture_cache_limit_logs(|| drop(host_pool));
-        assert_eq!(cap_set_levels(&events), vec![tracing::Level::INFO]);
-
-        let ((), events) = capture_cache_limit_logs(|| coord.unregister_pool(cas_pool_id));
-        assert_eq!(cap_set_levels(&events), vec![tracing::Level::INFO]);
-
-        let ((), events) = capture_cache_limit_logs(|| coord.unregister_pool(paged_pool_id));
-        assert_eq!(cap_set_levels(&events), vec![tracing::Level::INFO]);
-
-        let ((), events) = capture_cache_limit_logs(|| coord.unregister(model2_id));
-        assert_eq!(cap_set_levels(&events), vec![tracing::Level::INFO]);
-
-        coord.unregister(model1_id);
-
-        // Failures always emit WARN regardless of ApplyLogLevel.
-        for log_level in [ApplyLogLevel::Debug, ApplyLogLevel::Info] {
-            let (applied, events) = capture_cache_limit_logs(|| {
-                apply_limit_with(128 << 20, "test error", log_level, |_| {
-                    Err(SetCacheLimitError)
-                })
-            });
-            assert_eq!(applied, None);
-            assert_eq!(
-                events.iter().map(|(level, _)| *level).collect::<Vec<_>>(),
-                vec![tracing::Level::WARN],
-            );
-            assert!(
-                events[0].1.contains("FAILED"),
-                "expected failure message in warn log: {events:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn failed_apply_promotes_next_debug_recovery_to_info() {
-        const TEST_POLICY: Option<PolicyOverride> = Some(PolicyOverride {
-            wired: 64 * GIB,
-            headroom: 0,
-        });
-
-        let coord = CacheLimitCoordinator::new_for_log_test();
-        let mut state = coord.state.lock().unwrap();
-        state.profiles.insert(
-            1,
-            ModelCacheProfile {
-                weight_bytes: 16 << 20,
-                cache_limit: None,
-            },
-        );
-
-        // 1. Failed apply on a Debug path emits WARN and records recovery pending.
-        let ((), events) = capture_cache_limit_logs(|| {
-            recompute_locked_with(&mut state, ApplyLogLevel::Debug, TEST_POLICY, |_| {
-                Err(SetCacheLimitError)
-            });
-        });
-        assert_eq!(
-            events.iter().map(|(level, _)| *level).collect::<Vec<_>>(),
-            vec![tracing::Level::WARN],
-        );
-        assert!(state.limit.last_apply_failed);
-
-        // 2. Next successful Debug apply promotes to INFO so recovery is visible.
-        let ((), events) = capture_cache_limit_logs(|| {
-            recompute_locked_with(&mut state, ApplyLogLevel::Debug, TEST_POLICY, |_| Ok(0.0));
-        });
-        assert_eq!(cap_set_levels(&events), vec![tracing::Level::INFO]);
-        assert!(!state.limit.last_apply_failed);
-
-        // 3. Subsequent routine Debug apply returns to DEBUG.
-        state.decode_limits.insert(2, DECODE_CACHE_LIMIT_FLOOR);
-        let ((), events) = capture_cache_limit_logs(|| {
-            recompute_locked_with(&mut state, ApplyLogLevel::Debug, TEST_POLICY, |_| {
-                Ok((59 * GIB) as f64)
-            });
-        });
-        assert_eq!(cap_set_levels(&events), vec![tracing::Level::DEBUG]);
-        assert!(
-            events
-                .iter()
-                .all(|(level, _)| *level != tracing::Level::INFO),
-            "routine post-recovery Debug apply must not emit INFO: {events:?}"
-        );
     }
 }

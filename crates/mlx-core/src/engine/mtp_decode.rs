@@ -67,7 +67,7 @@ use crate::sampling::SamplingConfig;
 /// draft at ~73% is profitable (docs' depth-3 workload: per-position
 /// [0.735, 0.471, 0.235]) even though the accepted/attempted average is
 /// only ~0.48.
-pub(crate) const MTP_ACCEPT_GATE_THRESHOLD: f64 = 0.6;
+pub const MTP_ACCEPT_GATE_THRESHOLD: f64 = 0.6;
 
 /// After this many consecutive gated (MTP-disabled) turns, the MTP
 /// acceptance gate re-probes: the model resets its recorded acceptance to
@@ -76,7 +76,7 @@ pub(crate) const MTP_ACCEPT_GATE_THRESHOLD: f64 = 0.6;
 /// genuinely weak head (e.g. qwen3.5-0.8b, acceptance 0.0) re-gates after
 /// one probe, while a prompt-dependent head (qwen3.5-4b: 0.756 on complex
 /// tasks, 1.0 on counting) can recover on an easier later turn.
-pub(crate) const MTP_ACCEPT_GATE_REPROBE_TURNS: u32 = 3;
+pub const MTP_ACCEPT_GATE_REPROBE_TURNS: u32 = 3;
 
 /// Cap on the aggregated acceptance-history sample the MTP gate carries.
 ///
@@ -87,12 +87,12 @@ pub(crate) const MTP_ACCEPT_GATE_REPROBE_TURNS: u32 = 3;
 /// preserved, sample bounded), so the gate's confidence bound reflects
 /// roughly the most recent ~512-1024 depth-1 drafts and reacts to a
 /// sustained degradation within a turn or two.
-pub(crate) const MTP_ACCEPT_GATE_HISTORY_CAP: u64 = 512;
+pub const MTP_ACCEPT_GATE_HISTORY_CAP: u64 = 512;
 
 /// Bound the aggregated gate history: halve both counters until the
 /// sample fits under [`MTP_ACCEPT_GATE_HISTORY_CAP`], preserving the
 /// rate while keeping the window finite. Integer-only (no float drift).
-pub(crate) fn mtp_bound_gate_history(accepted: &mut u64, attempted: &mut u64) {
+pub fn mtp_bound_gate_history(accepted: &mut u64, attempted: &mut u64) {
     while *attempted > MTP_ACCEPT_GATE_HISTORY_CAP {
         *accepted /= 2;
         *attempted /= 2;
@@ -130,7 +130,7 @@ pub(crate) fn mtp_bound_gate_history(accepted: &mut u64, attempted: &mut u64) {
 /// Opt-out: `MLX_MTP_ACCEPT_GATE=0` (or `false` / `off`) disables the
 /// gate so MTP always runs when requested. Read once per process and
 /// cached.
-pub(crate) fn mtp_accept_gate_enabled() -> bool {
+pub fn mtp_accept_gate_enabled() -> bool {
     static CACHE: OnceLock<bool> = OnceLock::new();
     *CACHE.get_or_init(|| match std::env::var("MLX_MTP_ACCEPT_GATE") {
         Ok(v) => {
@@ -154,7 +154,7 @@ pub(crate) fn mtp_accept_gate_enabled() -> bool {
 /// behavior: 0-of-1/2/3 and 1-of-4, 2-of-4, 1-of-5, 2-of-5 never gate
 /// (p-value >= 0.064); 0-of-4 (0.0256) and 0-of-5+ gate — the false
 /// rate for the documented 0.756 head stays ~0.35% and below.
-pub(crate) fn mtp_accept_gate_blocks(accepted: u64, attempted: u64) -> bool {
+pub fn mtp_accept_gate_blocks(accepted: u64, attempted: u64) -> bool {
     if attempted == 0 {
         return false;
     }
@@ -190,7 +190,7 @@ pub(crate) fn mtp_accept_gate_blocks(accepted: u64, attempted: u64) -> bool {
 /// re-probes; the env knob disables the gate entirely. The counters are
 /// `&mut` because a blocked turn advances the gated-turn counter and
 /// may trigger the re-probe reset.
-pub(crate) fn mtp_gate_allows(
+pub fn mtp_gate_allows(
     accepted: &mut u64,
     attempted: &mut u64,
     gated_turns: &mut u32,
@@ -241,7 +241,7 @@ const CHAINED_CYCLES_MIN_GPU_GEN: i32 = 17;
 //
 // The env var (and the backend/GPU-gen fallback) is read once per process and
 // cached.
-pub(crate) fn mtp_chained_cycles_enabled() -> bool {
+pub fn mtp_chained_cycles_enabled() -> bool {
     static CACHE: OnceLock<bool> = OnceLock::new();
     *CACHE.get_or_init(|| match std::env::var("MLX_MTP_CHAINED_CYCLES") {
         Ok(v) => {
@@ -278,13 +278,13 @@ pub(crate) fn mtp_chained_cycles_enabled() -> bool {
 //
 // The gate is unconditional on the deterministic path; tests override it
 // per-thread so they can drive the per-position accept loop instead.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-hooks")))]
 #[inline]
-pub(crate) fn sparse_accept_gate() -> bool {
+pub fn sparse_accept_gate() -> bool {
     true
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// Test-only override for [`sparse_accept_gate`]. `None` keeps the
     /// production answer; `Some(b)` forces the gate so a test
@@ -293,8 +293,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
-pub(crate) fn sparse_accept_gate() -> bool {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn sparse_accept_gate() -> bool {
     TEST_FORCE_SPARSE_ACCEPT
         .with(std::cell::Cell::get)
         .unwrap_or(true)
@@ -303,18 +303,20 @@ pub(crate) fn sparse_accept_gate() -> bool {
 /// RAII guard that forces [`sparse_accept_gate`] for the current thread and
 /// restores the prior value on drop (panic-safe). Used by the T=0 safety
 /// test to guarantee it drives the production sparse-accept commit path.
-#[cfg(test)]
-pub(crate) struct ForceSparseAcceptGuard(Option<bool>);
+#[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
+pub struct ForceSparseAcceptGuard(Option<bool>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
 impl ForceSparseAcceptGuard {
-    pub(crate) fn force(value: bool) -> Self {
+    pub fn force(value: bool) -> Self {
         let prev = TEST_FORCE_SPARSE_ACCEPT.with(|c| c.replace(Some(value)));
         ForceSparseAcceptGuard(prev)
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl Drop for ForceSparseAcceptGuard {
     fn drop(&mut self) {
         TEST_FORCE_SPARSE_ACCEPT.with(|c| c.set(self.0));
@@ -569,7 +571,7 @@ pub(crate) fn trace_acceptance_dense(
 
 /// Commit payload policy for committed-history MTP.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum MtpCommitAnchor {
+pub enum MtpCommitAnchor {
     /// Step-A path: commit `[last_committed] ++ accepted_tokens`.
     IncludeAnchor,
     /// Chained path: `last_committed` is the prior cycle's already
@@ -581,7 +583,7 @@ pub(crate) enum MtpCommitAnchor {
 /// Outcome of `crate::engine::mtp_turn::run_mtp_cycle` — the accepted
 /// tokens for this cycle plus the requested / effective draft depth (used
 /// by the engine loop to log / observe).
-pub(crate) struct MtpCycleOutcome {
+pub struct MtpCycleOutcome {
     /// Accepted token IDs in emission order. Always at least one
     /// element on success (residual sample on full reject, or
     /// bonus token on full accept).
@@ -595,78 +597,13 @@ pub(crate) struct MtpCycleOutcome {
 /// Dense verify logits `[1, depth+1, vocab]` plus per-position hiddens
 /// `[1, depth+1, hidden]`. The accept loop derives its argmax / sparse
 /// target from the logits.
-pub(crate) struct MtpVerifyOutput {
+pub struct MtpVerifyOutput {
     pub logits: MxArray,
     pub hiddens: MxArray,
 }
 
 impl MtpVerifyOutput {
-    pub(crate) fn logits_only(logits: MxArray, hiddens: MxArray) -> Self {
+    pub fn logits_only(logits: MxArray, hiddens: MxArray) -> Self {
         Self { logits, hiddens }
-    }
-}
-
-#[cfg(test)]
-mod mtp_accept_gate_tests {
-    use super::{MTP_ACCEPT_GATE_HISTORY_CAP, mtp_accept_gate_blocks, mtp_bound_gate_history};
-
-    #[test]
-    fn confidence_gate_ignores_undersampled_and_marginal_rates() {
-        // 2-of-4 and 1-of-4 are NOT confidently below break-even — a
-        // healthy 0.756 head hits 2-of-4 in ~25% of 4-cycle turns, so
-        // those must not gate. Small aggregates never gate, even at
-        // rate 0 (0-of-2 has p-value 0.16, 0-of-3 0.064).
-        assert!(!mtp_accept_gate_blocks(2, 4), "2-of-4 must not gate");
-        assert!(!mtp_accept_gate_blocks(1, 4), "1-of-4 must not gate");
-        assert!(!mtp_accept_gate_blocks(0, 1), "0-of-1 must not gate");
-        assert!(!mtp_accept_gate_blocks(0, 2), "0-of-2 must not gate");
-        assert!(!mtp_accept_gate_blocks(0, 3), "0-of-3 must not gate");
-        // 1-of-5 (p-value 0.087) and 2-of-5 must not gate either — the
-        // exact test preserves the false-gate bound at every size, not
-        // just at four samples.
-        assert!(
-            !mtp_accept_gate_blocks(1, 5),
-            "1-of-5 must not gate (~1.43% false rate for a 0.756 head)"
-        );
-        assert!(!mtp_accept_gate_blocks(2, 5), "2-of-5 must not gate");
-    }
-
-    #[test]
-    fn confidence_gate_gates_only_extreme_rates() {
-        // 0-of-4 gates (p-value 0.0256); the false-gate rate for a
-        // 0.756 head is P(0-of-4) ≈ 0.35%.
-        assert!(mtp_accept_gate_blocks(0, 4), "0-of-4 must gate");
-        assert!(mtp_accept_gate_blocks(0, 64), "0-of-64 must gate");
-        // A clearly-below-break-even head gates once the sample is large
-        // enough for the test to have power (19/64 = 0.297).
-        assert!(mtp_accept_gate_blocks(19, 64), "19-of-64 must gate");
-    }
-
-    #[test]
-    fn confidence_gate_never_gates_a_healthy_head() {
-        // The documented 0.756 head: at ~0.75 observed rates the p-value
-        // is large at any sample size.
-        assert!(!mtp_accept_gate_blocks(3, 4));
-        assert!(!mtp_accept_gate_blocks(24, 32));
-        assert!(!mtp_accept_gate_blocks(193, 256));
-    }
-
-    #[test]
-    fn gate_history_is_bounded_and_preserves_rate() {
-        // A long healthy phase must not persist forever: halving preserves
-        // the rate while capping the window.
-        let (mut a, mut t) = (10_000u64, 20_000u64); // rate 0.5
-        mtp_bound_gate_history(&mut a, &mut t);
-        assert!(t <= MTP_ACCEPT_GATE_HISTORY_CAP, "sample bounded");
-        assert!(t > 0, "sample never empties");
-        let rate = a as f64 / t as f64;
-        assert!((rate - 0.5).abs() < 0.01, "rate preserved, got {rate}");
-    }
-
-    #[test]
-    fn gate_history_under_cap_is_untouched() {
-        let (mut a, mut t) = (300u64, 500u64); // under cap
-        mtp_bound_gate_history(&mut a, &mut t);
-        assert_eq!((a, t), (300, 500));
     }
 }

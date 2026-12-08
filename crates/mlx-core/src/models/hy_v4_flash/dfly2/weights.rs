@@ -227,7 +227,18 @@ pub struct Dfly2AttnWeights {
 }
 
 impl Dfly2AttnWeights {
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn fuse(&mut self) -> Result<()> {
+        self.fuse_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn fuse(&mut self) -> Result<()> {
+        self.fuse_inner()
+    }
+
+    fn fuse_inner(&mut self) -> Result<()> {
         if let Some((fused, mut views)) =
             fuse_qmm_rows(&[&self.q_a_proj, &self.kv_a_proj_with_mqa, &self.linear_gate])?
         {
@@ -248,7 +259,7 @@ pub enum Dfly2Experts {
     /// Production mixed-quant storage: Affine-4 g64 `[gate, up, down]`.
     Affine4(AffineExperts),
     /// Test-only exact BF16 reference storage (`mlx_hy4_bf16_routed_decode`).
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     Bf16 {
         /// Fused `[E, 2 * ff, latent]` BF16 (`[:ff]` = gate, `[ff:]` = up).
         gate_up: MxArray,
@@ -261,7 +272,7 @@ impl Dfly2Experts {
     pub fn nbytes(&self) -> usize {
         match self {
             Self::Affine4(a) => a.nbytes(),
-            #[cfg(test)]
+            #[cfg(feature = "test-hooks")]
             Self::Bf16 { gate_up, down } => gate_up.nbytes() + down.nbytes(),
         }
     }
@@ -285,7 +296,18 @@ pub struct Dfly2MoeWeights {
 }
 
 impl Dfly2MoeWeights {
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn fuse(&mut self) -> Result<()> {
+        self.fuse_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn fuse(&mut self) -> Result<()> {
+        self.fuse_inner()
+    }
+
+    fn fuse_inner(&mut self) -> Result<()> {
         if let Some((fused, mut views)) =
             fuse_qmm_rows(&[&self.routed_down, &self.shared_gate, &self.shared_up])?
         {
@@ -345,7 +367,18 @@ pub struct Dfly2HiddenCorrectionWeights {
 }
 
 impl Dfly2HiddenCorrectionWeights {
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn fuse(&mut self) -> Result<()> {
+        self.fuse_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn fuse(&mut self) -> Result<()> {
+        self.fuse_inner()
+    }
+
+    fn fuse_inner(&mut self) -> Result<()> {
         if let Some((fused, mut views)) = fuse_qmm_rows(&[
             &self.attention.q_in,
             &self.attention.kv_in,
@@ -771,7 +804,7 @@ fn bf16_bytes_to_f32(raw: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 fn bf16_bytes_to_u16(raw: &[u8]) -> Vec<u16> {
     raw.as_chunks::<2>()
         .0
@@ -796,7 +829,7 @@ struct StreamLoader<'a> {
     seen: HashSet<String>,
     read_bytes: u64,
     resident_bytes: u64,
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     bf16_exact: bool,
 }
 
@@ -805,7 +838,7 @@ impl<'a> StreamLoader<'a> {
         cfg: &'a Dfly2Config,
         hdr: &'a StHeader,
         file: File,
-        #[cfg(test)] bf16_exact: bool,
+        #[cfg(feature = "test-hooks")] bf16_exact: bool,
     ) -> Self {
         Self {
             cfg,
@@ -815,7 +848,7 @@ impl<'a> StreamLoader<'a> {
             seen: HashSet::with_capacity(hdr.tensors.len()),
             read_bytes: 0,
             resident_bytes: 0,
-            #[cfg(test)]
+            #[cfg(feature = "test-hooks")]
             bf16_exact,
         }
     }
@@ -883,7 +916,7 @@ impl<'a> StreamLoader<'a> {
     }
 
     /// Loads a 2-D BF16 matrix as resident `Dense::Array(BFloat16)` (test-only exact mode).
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     fn bf16_dense(&mut self, name: &str, rows: usize, cols: usize) -> Result<Dense> {
         let raw = self.read_tensor_bytes(name, "BF16", &[rows, cols])?;
         let u16s = bf16_bytes_to_u16(raw);
@@ -895,7 +928,7 @@ impl<'a> StreamLoader<'a> {
 
     /// Loads a 2-D BF16 projection as `Dense::SymQ8` (or BF16 in test exact mode).
     fn sym_q8_dense(&mut self, name: &str, rows: usize, cols: usize) -> Result<Dense> {
-        #[cfg(test)]
+        #[cfg(feature = "test-hooks")]
         if self.bf16_exact {
             return self.bf16_dense(name, rows, cols);
         }
@@ -941,7 +974,7 @@ impl<'a> StreamLoader<'a> {
                 .copy_from_slice(&raw[vb_src_byte..vb_src_byte + v_head_bytes]);
         }
 
-        #[cfg(test)]
+        #[cfg(feature = "test-hooks")]
         if self.bf16_exact {
             let kb_u16 = bf16_bytes_to_u16(&kb_raw);
             let vb_u16 = bf16_bytes_to_u16(&vb_raw);
@@ -970,7 +1003,7 @@ impl<'a> StreamLoader<'a> {
         let gu_name = format!("model.layers.{layer}.mlp.experts.gate_up_proj");
         let dn_name = format!("model.layers.{layer}.mlp.experts.down_proj");
 
-        #[cfg(test)]
+        #[cfg(feature = "test-hooks")]
         if self.bf16_exact {
             let gu_raw = self.read_tensor_bytes(&gu_name, "BF16", &[e, 2 * ff, lat])?;
             let gu_u16 = bf16_bytes_to_u16(gu_raw);
@@ -1385,7 +1418,7 @@ impl Dfly2Weights {
             &cfg,
             &hdr,
             file,
-            #[cfg(test)]
+            #[cfg(feature = "test-hooks")]
             false,
         );
         let out = loader.load_all();
@@ -1416,8 +1449,9 @@ impl Dfly2Weights {
 
     /// Test-only exact BF16 loader (keeps routed experts & all projections in BF16
     /// for comparing Mixed Quant vs exact BF16 via `mlx_hy4_bf16_routed_decode`).
-    #[cfg(test)]
-    pub(crate) fn load_bf16_for_test(dir: &Path) -> Result<Self> {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn load_bf16_for_test(dir: &Path) -> Result<Self> {
         let cfg = Dfly2Config::load(dir)?;
         let (st_path, mut file) = open_safetensors_file(dir)?;
         let hdr = read_header_from_file(st_path, &mut file)?;

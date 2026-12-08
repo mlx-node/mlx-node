@@ -49,8 +49,9 @@ use crate::transformer::paged_kv_cache_adapter::{
     ChainPrefetch, ChainPrefetchPoll, ChainPrefetchStart, RestoreUploadBudget, SeqId,
 };
 
-#[cfg(test)]
-pub(crate) use self::test_gate::TestHoldStateReadGuard;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use self::test_gate::TestHoldStateReadGuard;
 
 fn bad(msg: impl std::fmt::Display) -> Error {
     Error::from_reason(format!("Hy4 restore: {msg}"))
@@ -63,7 +64,7 @@ const RESTORE_DEADLINE: Duration = Duration::from_secs(30);
 /// Maximum number of detached `hy4-ssd-state-read` worker threads allowed in
 /// flight concurrently per [`Disk`], preventing unbounded thread accumulation
 /// if OS filesystem reads stall past [`RESTORE_DEADLINE`].
-pub(crate) const MAX_INFLIGHT_STATE_READS: usize = 4;
+pub const MAX_INFLIGHT_STATE_READS: usize = 4;
 
 /// RAII slot reservation against [`Disk::inflight_state_reads`]. Always moved
 /// into the spawned worker thread (or dropped immediately on spawn failure /
@@ -200,7 +201,7 @@ enum StatePhase {
 }
 
 /// Parked `WaitingForSsd` restore ticket for a Hy4-flash scheduled turn.
-pub(crate) struct Hy4RestoreTicket {
+pub struct Hy4RestoreTicket {
     entry_id: EntryId,
     depth: usize,
     state_key: ColdCacheKey,
@@ -243,7 +244,7 @@ impl Hy4RestoreTicket {
     /// Immediately cancels Track B and releases all KV block reservations,
     /// raw buffered state/segment payloads (and their inflight-byte guard),
     /// cold holds, and write-behind `ReadWait` guards. Idempotent.
-    pub(crate) fn abandon(&mut self) {
+    pub fn abandon(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         if !matches!(self.kv, KvPhase::Lost) {
             self.kv = KvPhase::Abandoned;
@@ -265,45 +266,45 @@ impl Hy4RestoreTicket {
     }
 
     /// Physical blocks currently pinned/reserved by Track A.
-    pub(crate) fn reserved_blocks(&self) -> u32 {
+    pub fn reserved_blocks(&self) -> u32 {
         match &self.kv {
             KvPhase::Reading(prefetch) | KvPhase::Landed(prefetch) => prefetch.held_blocks(),
             KvPhase::Hot | KvPhase::Lost | KvPhase::Abandoned => 0,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn depth(&self) -> usize {
+    #[cfg(feature = "test-hooks")]
+    pub fn depth(&self) -> usize {
         self.depth
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_kv_landed_or_hot(&self) -> bool {
+    #[cfg(feature = "test-hooks")]
+    pub fn is_kv_landed_or_hot(&self) -> bool {
         matches!(self.kv, KvPhase::Landed(_) | KvPhase::Hot)
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_state_io(&self) -> bool {
+    #[cfg(feature = "test-hooks")]
+    pub fn is_state_io(&self) -> bool {
         matches!(self.state, StatePhase::Io)
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_state_failed(&self) -> bool {
+    #[cfg(feature = "test-hooks")]
+    pub fn is_state_failed(&self) -> bool {
         matches!(self.state, StatePhase::Failed)
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_state_corrupt_segment(&self) -> bool {
+    #[cfg(feature = "test-hooks")]
+    pub fn is_state_corrupt_segment(&self) -> bool {
         matches!(self.state, StatePhase::CorruptSegment(_))
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_state_cancelled(&self) -> bool {
+    #[cfg(feature = "test-hooks")]
+    pub fn is_state_cancelled(&self) -> bool {
         matches!(self.state, StatePhase::Cancelled)
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_deadline_for_test(&mut self, deadline: Duration) {
+    #[cfg(feature = "test-hooks")]
+    pub fn set_deadline_for_test(&mut self, deadline: Duration) {
         self.deadline = deadline;
     }
 }
@@ -362,7 +363,7 @@ fn spawn_raw_state_job(job: RawStateJob) -> Result<Receiver<RawStateOutcome>> {
             } = job;
             let _inflight = inflight;
             let outcome = (move || -> RawStateOutcome {
-                #[cfg(test)]
+                #[cfg(feature = "test-hooks")]
                 test_gate::maybe_wait(fingerprint, &cancel);
                 if cancel.load(Ordering::Relaxed) {
                     return RawStateOutcome::Cancelled;
@@ -451,7 +452,7 @@ impl Inner {
     /// - When a durable disk-only state exists deeper than any hot RAM hit, starts
     ///   Track A (`ChainPrefetch`) + Track B (`RawStateJob`) in parallel and parks
     ///   in `ScheduledPrefixAdmission::Waiting` without blocking the model thread.
-    pub(super) fn prepare_hy4_scheduled_prefix(
+    pub fn prepare_hy4_scheduled_prefix(
         &mut self,
         seq_id: SeqId,
         tokens: &[u32],
@@ -776,7 +777,7 @@ impl Inner {
     }
 
     /// Non-blocking poll advancing Track A (bounded by `uploads`) and Track B (`try_recv`).
-    pub(super) fn poll_hy4_scheduled_restore(
+    pub fn poll_hy4_scheduled_restore(
         &mut self,
         restore: &mut Hy4RestoreTicket,
         uploads: &mut RestoreUploadBudget,
@@ -857,7 +858,7 @@ impl Inner {
     /// builds `OwnerCell::from_state`, confirms `aux_prefix_primed`, promotes the
     /// state into `p.states` when RAM budget permits, and installs `TurnPlan`.
     /// Any fallback uses `prime_with_disk(..., false)` — NEVER a synchronous SSD walk!
-    pub(super) fn land_hy4_scheduled_restore(
+    pub fn land_hy4_scheduled_restore(
         &mut self,
         seq_id: SeqId,
         restore: &mut Hy4RestoreTicket,
@@ -1265,7 +1266,7 @@ impl Inner {
     }
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 mod test_gate {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1288,19 +1289,19 @@ mod test_gate {
     /// (`hy4-ssd-state-read`) before completing its background read, enabling
     /// deterministic concurrent-decode and mid-restore cancellation tests without
     /// cross-test interference or timing races.
-    pub(crate) struct TestHoldStateReadGuard {
+    pub struct TestHoldStateReadGuard {
         fingerprint: ColdCacheFingerprint,
         gate: Arc<Gate>,
     }
 
     impl TestHoldStateReadGuard {
-        pub(crate) fn arm(fingerprint: ColdCacheFingerprint) -> Self {
+        pub fn arm(fingerprint: ColdCacheFingerprint) -> Self {
             Self::arm_with_mode(fingerprint, false)
         }
 
         /// Arms a gate that ignores `cancel` until `release()` / `Drop`, simulating
         /// a worker thread blocked inside an uninterruptible OS filesystem read.
-        pub(crate) fn arm_uninterruptible(fingerprint: ColdCacheFingerprint) -> Self {
+        pub fn arm_uninterruptible(fingerprint: ColdCacheFingerprint) -> Self {
             Self::arm_with_mode(fingerprint, true)
         }
 
@@ -1320,11 +1321,11 @@ mod test_gate {
             Self { fingerprint, gate }
         }
 
-        pub(crate) fn wait_entered(&self, timeout: Duration) -> bool {
+        pub fn wait_entered(&self, timeout: Duration) -> bool {
             self.wait_entered_count(1, timeout)
         }
 
-        pub(crate) fn wait_entered_count(&self, target: usize, timeout: Duration) -> bool {
+        pub fn wait_entered_count(&self, target: usize, timeout: Duration) -> bool {
             let deadline = std::time::Instant::now() + timeout;
             let mut entered = self
                 .gate
@@ -1346,7 +1347,7 @@ mod test_gate {
             true
         }
 
-        pub(crate) fn release(&self) {
+        pub fn release(&self) {
             let mut rel = self
                 .gate
                 .released

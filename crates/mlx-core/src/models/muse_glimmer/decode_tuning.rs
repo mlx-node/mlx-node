@@ -32,7 +32,18 @@ pub(super) fn override_plan(mut plan: DecodePlan, max_stripes: u32) -> DecodePla
 /// A requested partition count under the live cap: never above
 /// `max_stripes` (a power of two, so the result stays one), and generic V2
 /// (0) when the cap admits no grouped partition.
+#[cfg(not(feature = "test-hooks"))]
 fn capped_stripes(stripes: u32, max_stripes: u32) -> u32 {
+    capped_stripes_inner(stripes, max_stripes)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn capped_stripes(stripes: u32, max_stripes: u32) -> u32 {
+    capped_stripes_inner(stripes, max_stripes)
+}
+
+fn capped_stripes_inner(stripes: u32, max_stripes: u32) -> u32 {
     if max_stripes < 4 {
         0
     } else {
@@ -42,29 +53,4 @@ fn capped_stripes(stripes: u32, max_stripes: u32) -> u32 {
 
 pub(super) fn current_plan() -> DecodePlan {
     crate::engine::decode_tuning::current_plan().unwrap_or_default()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn forced_stripes_respect_the_live_cap() {
-        // (forced, cap) -> launched
-        for (forced, cap, expected) in [
-            (1_024, 32, 32),
-            (1_024, 1_024, 1_024),
-            (16, 1_024, 16),
-            (4, 4, 4),
-            (64, 0, 0),
-            (64, 2, 0),
-            (0, 1_024, 0),
-        ] {
-            assert_eq!(
-                capped_stripes(forced, cap),
-                expected,
-                "forced={forced} cap={cap}"
-            );
-        }
-    }
 }

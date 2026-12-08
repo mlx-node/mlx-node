@@ -67,8 +67,16 @@ pub struct Trace {
 #[derive(Clone)]
 pub struct Session {
     pub tokens: Vec<u32>,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) wins: Vec<WindowCache>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub wins: Vec<WindowCache>,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) sources: Vec<Option<CompressedCache>>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub sources: Vec<Option<CompressedCache>>,
 }
 
 pub struct Model {
@@ -403,9 +411,10 @@ impl Model {
     /// earlier layers; KV sources outside `layers` must already hold this
     /// call's state in `sess`. Returns the stream and the next pre-mix (no
     /// head). A failed call restores the session.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward_layers(
+    pub fn forward_layers(
         &self,
         sess: &mut Session,
         ids: &[u32],

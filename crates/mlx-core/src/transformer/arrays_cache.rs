@@ -54,7 +54,18 @@ impl ArraysCache {
     /// Decode requires every slot to be materialized; a missing row is an
     /// admission/lifecycle bug and fails closed instead of borrowing a peer's
     /// state through broadcasting.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn stack_rows(rows: &[&Self]) -> Result<Self> {
+        Self::stack_rows_inner(rows)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn stack_rows(rows: &[&Self]) -> Result<Self> {
+        Self::stack_rows_inner(rows)
+    }
+
+    fn stack_rows_inner(rows: &[&Self]) -> Result<Self> {
         if rows.is_empty() {
             return Err(Error::from_reason(
                 "ArraysCache::stack_rows requires at least one row",
@@ -85,7 +96,18 @@ impl ArraysCache {
     }
 
     /// Return one independent batch slice for `row`.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn row(&self, row: usize, batch: usize) -> Result<Self> {
+        self.row_inner(row, batch)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn row(&self, row: usize, batch: usize) -> Result<Self> {
+        self.row_inner(row, batch)
+    }
+
+    fn row_inner(&self, row: usize, batch: usize) -> Result<Self> {
         if row >= batch {
             return Err(Error::from_reason(format!(
                 "ArraysCache::row index {row} out of range for batch {batch}"
@@ -210,39 +232,5 @@ impl Clone for ArraysCache {
         Self {
             cache: self.cache.clone(),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stack_and_scatter_preserve_request_rows() {
-        let mut a = ArraysCache::new(2);
-        a.set(0, MxArray::from_float32(&[1.0, 2.0], &[1, 2]).unwrap())
-            .unwrap();
-        a.set(1, MxArray::from_float32(&[3.0], &[1, 1]).unwrap())
-            .unwrap();
-        let mut b = ArraysCache::new(2);
-        b.set(0, MxArray::from_float32(&[10.0, 20.0], &[1, 2]).unwrap())
-            .unwrap();
-        b.set(1, MxArray::from_float32(&[30.0], &[1, 1]).unwrap())
-            .unwrap();
-
-        let stacked = ArraysCache::stack_rows(&[&a, &b]).unwrap();
-        assert_eq!(stacked.get(0).unwrap().shape().unwrap().as_ref(), [2, 2]);
-        let row0 = stacked.row(0, 2).unwrap();
-        let row1 = stacked.row(1, 2).unwrap();
-        assert_eq!(
-            row0.get(0).unwrap().to_float32().unwrap().as_ref(),
-            [1.0, 2.0]
-        );
-        assert_eq!(
-            row1.get(0).unwrap().to_float32().unwrap().as_ref(),
-            [10.0, 20.0]
-        );
-        assert_eq!(row0.get(1).unwrap().to_float32().unwrap().as_ref(), [3.0]);
-        assert_eq!(row1.get(1).unwrap().to_float32().unwrap().as_ref(), [30.0]);
     }
 }

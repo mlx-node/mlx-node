@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -736,26 +736,41 @@ describe('session contract', () => {
         session_id: 'sess-b',
         tool_name: 'mlx_web__web_search',
       });
-      expect(execFileSync('/bin/sh', [scriptPath], { encoding: 'utf8', env: {}, input: sessA })).toBe('');
+      const inputPath = join(root, 'hook-input.json');
+      // Pass stdin from a regular file rather than `execFileSync(..., { input })`:
+      // when the flag file is absent, `ask-web.sh` exits 0 on `[ -s "$f" ] || exit 0`
+      // without reading stdin, which races with Node's synchronous pipe write (`EPIPE`).
+      const runWebGuard = (input: string): string => {
+        writeFileSync(inputPath, input, 'utf8');
+        const fd = openSync(inputPath, 'r');
+        try {
+          return execFileSync('/bin/sh', [scriptPath], {
+            encoding: 'utf8',
+            env: {},
+            stdio: [fd, 'pipe', 'pipe'],
+          });
+        } finally {
+          closeSync(fd);
+        }
+      };
+      expect(runWebGuard(sessA)).toBe('');
       writeWorkWebGuardFlag(p, ['sess-a']);
       const flagPath = join(p.workGuard, WORK_WEB_GUARD_FLAG);
       expect(existsSync(flagPath)).toBe(true);
       expect(statSync(flagPath).mode & 0o777).toBe(0o600);
       expect(readFileSync(flagPath, 'utf8')).toContain('"sessionId":"sess-a"');
-      expect(JSON.parse(execFileSync('/bin/sh', [scriptPath], { encoding: 'utf8', env: {}, input: sessA }))).toEqual({
+      expect(JSON.parse(runWebGuard(sessA))).toEqual({
         hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask' },
       });
-      expect(
-        JSON.parse(execFileSync('/bin/sh', [scriptPath], { encoding: 'utf8', env: {}, input: sessASnake })),
-      ).toEqual({
+      expect(JSON.parse(runWebGuard(sessASnake))).toEqual({
         hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask' },
       });
-      expect(execFileSync('/bin/sh', [scriptPath], { encoding: 'utf8', env: {}, input: sessB })).toBe('');
-      expect(execFileSync('/bin/sh', [scriptPath], { encoding: 'utf8', env: {}, input: sessBSnake })).toBe('');
-      expect(execFileSync('/bin/sh', [scriptPath], { encoding: 'utf8', env: {}, input: '' })).toBe('');
+      expect(runWebGuard(sessB)).toBe('');
+      expect(runWebGuard(sessBSnake)).toBe('');
+      expect(runWebGuard('')).toBe('');
       writeWorkWebGuardFlag(p, []);
       expect(existsSync(flagPath)).toBe(false);
-      expect(execFileSync('/bin/sh', [scriptPath], { encoding: 'utf8', env: {}, input: sessA })).toBe('');
+      expect(runWebGuard(sessA)).toBe('');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

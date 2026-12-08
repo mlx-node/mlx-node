@@ -16,7 +16,7 @@ use crate::utils::gguf_kquant::{KQuantFormat, QK_K};
 /// Rows `[row0, row0 + rows)` of the K-quant tensor `t` from `blocks`
 /// (exactly those rows' GGUF super-blocks) into `dst`, the
 /// `cpu_kquant_band_into` contract.
-pub(crate) fn rows_into(
+pub fn rows_into(
     t: &GgufTensorInfo,
     blocks: &[u8],
     row0: usize,
@@ -179,6 +179,3 @@ unsafe fn q6k_blocks(src: *const u8, n: usize, w: *mut u8, s: *mut u8, b: *mut u
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

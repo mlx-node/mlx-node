@@ -51,7 +51,17 @@ use crate::transformer::paged_kv_cache_adapter::SeqId;
 pub const LOOKAHEAD_MAX: usize = WINDOW_SLACK + 1;
 
 /// The flat MTP plan: no paged pool, a streaming arm.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) const PLAN: SpeculativePlan = SpeculativePlan {
+    kind: SpeculativeKind::NativeMtp,
+    supported_input_media: MediaCapabilities::NONE,
+    supported_context_media: MediaCapabilities::NONE,
+    supports_paged_attention: false,
+    supports_streaming: true,
+};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const PLAN: SpeculativePlan = SpeculativePlan {
     kind: SpeculativeKind::NativeMtp,
     supported_input_media: MediaCapabilities::NONE,
     supported_context_media: MediaCapabilities::NONE,
@@ -60,7 +70,14 @@ pub(crate) const PLAN: SpeculativePlan = SpeculativePlan {
 };
 
 /// The paged MTP plan: verify on the pool, so the scheduled lane.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) const PAGED_PLAN: SpeculativePlan = SpeculativePlan {
+    supports_paged_attention: true,
+    ..PLAN
+};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const PAGED_PLAN: SpeculativePlan = SpeculativePlan {
     supports_paged_attention: true,
     ..PLAN
 };
@@ -175,7 +192,17 @@ fn bad(msg: impl std::fmt::Display) -> Error {
 /// The draft row a cycle's commit starts at, for a verify that began at
 /// trunk length `snap`: the Step-A anchor's row `snap - 1`, or `snap` on a
 /// chained cycle (its anchor row is already committed).
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn commit_row(anchor: MtpCommitAnchor, snap: usize) -> Option<usize> {
+    match anchor {
+        MtpCommitAnchor::IncludeAnchor => snap.checked_sub(1),
+        MtpCommitAnchor::SkipAlreadyCommittedAnchor => Some(snap),
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn commit_row(anchor: MtpCommitAnchor, snap: usize) -> Option<usize> {
     match anchor {
         MtpCommitAnchor::IncludeAnchor => snap.checked_sub(1),
         MtpCommitAnchor::SkipAlreadyCommittedAnchor => Some(snap),
@@ -251,7 +278,7 @@ pub(crate) struct Flat<'a> {
     snap: Option<usize>,
     draft_scope: Option<super::stats::DeferScope>,
     pending_draft: Option<DraftRollback>,
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     fail_next_commit_flush: bool,
     err: Option<Error>,
 }
@@ -284,7 +311,7 @@ impl<'a> Flat<'a> {
             snap: None,
             draft_scope: None,
             pending_draft: None,
-            #[cfg(test)]
+            #[cfg(feature = "test-hooks")]
             fail_next_commit_flush: false,
             err: None,
         })
@@ -292,14 +319,14 @@ impl<'a> Flat<'a> {
 
     fn flush_pending_commit(&mut self) -> Result<()> {
         if let Some(rb) = self.pending_draft.take() {
-            #[cfg(test)]
+            #[cfg(feature = "test-hooks")]
             let injected_err = if rb.is_commit() && self.fail_next_commit_flush {
                 self.fail_next_commit_flush = false;
                 Some(bad("injected final deferred MTP commit flush failure"))
             } else {
                 None
             };
-            #[cfg(not(test))]
+            #[cfg(not(feature = "test-hooks"))]
             let injected_err: Option<Error> = None;
             let what = if rb.is_commit() {
                 "hy_v4_flash MTP commit"
@@ -869,26 +896,39 @@ fn verify_output(logits: &MxArray, hidden: &MxArray, n: i64) -> Result<MtpVerify
     })
 }
 
-/// The MTP stepper of a turn: flat or paged, by the load's mode.
-pub(crate) enum Stepper<'a> {
+enum StepperInner<'a> {
     Flat(Flat<'a>),
     Paged(Paged<'a>),
 }
 
+mod stepper_vis {
+    use super::StepperInner;
+
+    /// The MTP stepper of a turn: flat or paged, by the load's mode.
+    pub struct Stepper<'a>(pub(super) StepperInner<'a>);
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use stepper_vis::Stepper;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use stepper_vis::Stepper;
+
 impl<'a> Stepper<'a> {
     /// A flat stepper on a settled sequence (`trunk - 1` draft rows).
-    pub(crate) fn begin(model: &'a Model, mtp: &'a MtpLayer, seq: &'a mut Lagged) -> Result<Self> {
-        Flat::begin(model, mtp, seq).map(Self::Flat)
+    pub fn begin(model: &'a Model, mtp: &'a MtpLayer, seq: &'a mut Lagged) -> Result<Self> {
+        Flat::begin(model, mtp, seq).map(|s| Self(StepperInner::Flat(s)))
     }
 
     /// A paged stepper on `inner`'s active owner.
-    pub(crate) fn paged(inner: &'a mut Inner) -> Result<Self> {
-        Paged::begin(inner).map(Self::Paged)
+    pub fn paged(inner: &'a mut Inner) -> Result<Self> {
+        Paged::begin(inner).map(|s| Self(StepperInner::Paged(s)))
     }
 
-    #[cfg(test)]
-    pub(crate) fn arm_next_commit_flush_failure(&mut self) {
-        if let Self::Flat(s) = self {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn arm_next_commit_flush_failure(&mut self) {
+        if let StepperInner::Flat(s) = &mut self.0 {
             s.fail_next_commit_flush = true;
         }
     }
@@ -896,23 +936,23 @@ impl<'a> Stepper<'a> {
 
 impl MtpStepper for Stepper<'_> {
     fn embedding(&self) -> &Embedding {
-        match self {
-            Self::Flat(s) => s.embedding(),
-            Self::Paged(s) => s.embedding(),
+        match &self.0 {
+            StepperInner::Flat(s) => s.embedding(),
+            StepperInner::Paged(s) => s.embedding(),
         }
     }
 
     fn committed_history_active(&self) -> bool {
-        match self {
-            Self::Flat(s) => s.committed_history_active(),
-            Self::Paged(s) => s.committed_history_active(),
+        match &self.0 {
+            StepperInner::Flat(s) => s.committed_history_active(),
+            StepperInner::Paged(s) => s.committed_history_active(),
         }
     }
 
     fn profiler_relabel(&self) -> Option<&'static str> {
-        match self {
-            Self::Flat(s) => s.profiler_relabel(),
-            Self::Paged(s) => s.profiler_relabel(),
+        match &self.0 {
+            StepperInner::Flat(s) => s.profiler_relabel(),
+            StepperInner::Paged(s) => s.profiler_relabel(),
         }
     }
 
@@ -921,16 +961,16 @@ impl MtpStepper for Stepper<'_> {
         ids: &MxArray,
         embedding: &Embedding,
     ) -> Result<(MxArray, MxArray, bool)> {
-        match self {
-            Self::Flat(s) => s.forward_with_hidden(ids, embedding),
-            Self::Paged(s) => s.forward_with_hidden(ids, embedding),
+        match &mut self.0 {
+            StepperInner::Flat(s) => s.forward_with_hidden(ids, embedding),
+            StepperInner::Paged(s) => s.forward_with_hidden(ids, embedding),
         }
     }
 
     fn draft_step(&mut self, prev_h: &MxArray, prev_emb: &MxArray) -> Result<(MxArray, MxArray)> {
-        match self {
-            Self::Flat(s) => s.draft_step(prev_h, prev_emb),
-            Self::Paged(s) => s.draft_step(prev_h, prev_emb),
+        match &mut self.0 {
+            StepperInner::Flat(s) => s.draft_step(prev_h, prev_emb),
+            StepperInner::Paged(s) => s.draft_step(prev_h, prev_emb),
         }
     }
 
@@ -940,9 +980,9 @@ impl MtpStepper for Stepper<'_> {
         prev_emb: &MxArray,
         persist_state: bool,
     ) -> Result<(MxArray, MxArray)> {
-        match self {
-            Self::Flat(s) => s.draft_step_with_persist(prev_h, prev_emb, persist_state),
-            Self::Paged(s) => s.draft_step_with_persist(prev_h, prev_emb, persist_state),
+        match &mut self.0 {
+            StepperInner::Flat(s) => s.draft_step_with_persist(prev_h, prev_emb, persist_state),
+            StepperInner::Paged(s) => s.draft_step_with_persist(prev_h, prev_emb, persist_state),
         }
     }
 
@@ -952,30 +992,30 @@ impl MtpStepper for Stepper<'_> {
         embedding: &Embedding,
         depth: usize,
     ) -> Result<MtpVerifyOutput> {
-        match self {
-            Self::Flat(s) => s.verify_step(ids, embedding, depth),
-            Self::Paged(s) => s.verify_step(ids, embedding, depth),
+        match &mut self.0 {
+            StepperInner::Flat(s) => s.verify_step(ids, embedding, depth),
+            StepperInner::Paged(s) => s.verify_step(ids, embedding, depth),
         }
     }
 
     fn snapshot_main_linear(&mut self) {
-        match self {
-            Self::Flat(s) => s.snapshot_main_linear(),
-            Self::Paged(s) => s.snapshot_main_linear(),
+        match &mut self.0 {
+            StepperInner::Flat(s) => s.snapshot_main_linear(),
+            StepperInner::Paged(s) => s.snapshot_main_linear(),
         }
     }
 
     fn rollback(&mut self, accepted_drafts: usize, depth: usize) {
-        match self {
-            Self::Flat(s) => s.rollback(accepted_drafts, depth),
-            Self::Paged(s) => s.rollback(accepted_drafts, depth),
+        match &mut self.0 {
+            StepperInner::Flat(s) => s.rollback(accepted_drafts, depth),
+            StepperInner::Paged(s) => s.rollback(accepted_drafts, depth),
         }
     }
 
     fn restore_and_replay_main(&mut self, accepted: &[u32], embedding: &Embedding) -> Result<()> {
-        match self {
-            Self::Flat(s) => s.restore_and_replay_main(accepted, embedding),
-            Self::Paged(s) => s.restore_and_replay_main(accepted, embedding),
+        match &mut self.0 {
+            StepperInner::Flat(s) => s.restore_and_replay_main(accepted, embedding),
+            StepperInner::Paged(s) => s.restore_and_replay_main(accepted, embedding),
         }
     }
 
@@ -988,8 +1028,8 @@ impl MtpStepper for Stepper<'_> {
         k_accepted: usize,
         embedding: &Embedding,
     ) -> Result<()> {
-        match self {
-            Self::Flat(s) => s.commit_mtp(
+        match &mut self.0 {
+            StepperInner::Flat(s) => s.commit_mtp(
                 anchor,
                 seed_h,
                 verify_hiddens,
@@ -997,7 +1037,7 @@ impl MtpStepper for Stepper<'_> {
                 k_accepted,
                 embedding,
             ),
-            Self::Paged(s) => s.commit_mtp(
+            StepperInner::Paged(s) => s.commit_mtp(
                 anchor,
                 seed_h,
                 verify_hiddens,
@@ -1009,58 +1049,58 @@ impl MtpStepper for Stepper<'_> {
     }
 
     fn begin_cycle(&mut self, chained_anchor: bool) {
-        match self {
-            Self::Flat(s) => s.begin_cycle(chained_anchor),
-            Self::Paged(s) => s.begin_cycle(chained_anchor),
+        match &mut self.0 {
+            StepperInner::Flat(s) => s.begin_cycle(chained_anchor),
+            StepperInner::Paged(s) => s.begin_cycle(chained_anchor),
         }
     }
 
     fn reserve_cycle_lookahead(&mut self, rows: usize) -> Result<bool> {
-        match self {
-            Self::Flat(s) => s.reserve_cycle_lookahead(rows),
-            Self::Paged(s) => s.reserve_cycle_lookahead(rows),
+        match &mut self.0 {
+            StepperInner::Flat(s) => s.reserve_cycle_lookahead(rows),
+            StepperInner::Paged(s) => s.reserve_cycle_lookahead(rows),
         }
     }
 
     fn eval_step(&self, token: &MxArray, logits: &MxArray, budget_forced: bool) {
-        match self {
-            Self::Flat(s) => s.eval_step(token, logits, budget_forced),
-            Self::Paged(s) => s.eval_step(token, logits, budget_forced),
+        match &self.0 {
+            StepperInner::Flat(s) => s.eval_step(token, logits, budget_forced),
+            StepperInner::Paged(s) => s.eval_step(token, logits, budget_forced),
         }
     }
 
     fn eval_step_with_chained_hidden(&self, token: &MxArray, chained_h: &MxArray) {
-        match self {
-            Self::Flat(s) => s.eval_step_with_chained_hidden(token, chained_h),
-            Self::Paged(s) => s.eval_step_with_chained_hidden(token, chained_h),
+        match &self.0 {
+            StepperInner::Flat(s) => s.eval_step_with_chained_hidden(token, chained_h),
+            StepperInner::Paged(s) => s.eval_step_with_chained_hidden(token, chained_h),
         }
     }
 
     fn rollback_unemitted(&mut self, unemitted: usize) {
-        match self {
-            Self::Flat(s) => s.rollback_unemitted(unemitted),
-            Self::Paged(s) => s.rollback_unemitted(unemitted),
+        match &mut self.0 {
+            StepperInner::Flat(s) => s.rollback_unemitted(unemitted),
+            StepperInner::Paged(s) => s.rollback_unemitted(unemitted),
         }
     }
 
     fn frontier(&self) -> Option<SpecFrontier> {
-        match self {
-            Self::Flat(s) => s.frontier(),
-            Self::Paged(s) => s.frontier(),
+        match &self.0 {
+            StepperInner::Flat(s) => s.frontier(),
+            StepperInner::Paged(s) => s.frontier(),
         }
     }
 
     fn take_replay_error(&mut self) -> Option<Error> {
-        match self {
-            Self::Flat(s) => s.take_replay_error(),
-            Self::Paged(s) => s.take_replay_error(),
+        match &mut self.0 {
+            StepperInner::Flat(s) => s.take_replay_error(),
+            StepperInner::Paged(s) => s.take_replay_error(),
         }
     }
 
     fn into_desynced(self) -> bool {
-        match self {
-            Self::Flat(s) => s.into_desynced(),
-            Self::Paged(s) => s.into_desynced(),
+        match self.0 {
+            StepperInner::Flat(s) => s.into_desynced(),
+            StepperInner::Paged(s) => s.into_desynced(),
         }
     }
 }
@@ -1436,11 +1476,22 @@ impl DsparkStepper for Dfly2Flat<'_> {
     }
 }
 
-/// Unified per-turn DFly2 DSpark stepper: paged or flat.
-pub(crate) enum Dfly2Stepper<'a> {
-    Paged(Dfly2Paged<'a>),
-    Flat(Dfly2Flat<'a>),
+mod dfly2_stepper_vis {
+    use super::*;
+
+    /// Unified per-turn DFly2 DSpark stepper: paged or flat.
+    #[allow(private_interfaces)]
+    pub enum Dfly2Stepper<'a> {
+        Paged(Dfly2Paged<'a>),
+        Flat(Dfly2Flat<'a>),
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use dfly2_stepper_vis::Dfly2Stepper;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use dfly2_stepper_vis::Dfly2Stepper;
 
 impl DsparkStepper for Dfly2Stepper<'_> {
     fn device_sampled_rows(&self) -> bool {

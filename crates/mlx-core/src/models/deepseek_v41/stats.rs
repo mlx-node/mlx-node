@@ -61,7 +61,8 @@ pub fn profiling() -> bool {
 }
 
 /// Turns the phase split on or off for this process.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
 pub fn set_profiling(on: bool) {
     PROFILE.store(on, Ordering::Relaxed);
 }

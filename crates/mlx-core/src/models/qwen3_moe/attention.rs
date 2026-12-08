@@ -171,24 +171,52 @@ fn slice_standard_linear(
 
 /// Qwen3-MoE attention block (dense-or-quantized projections + optional Q/K RMSNorm + RoPE).
 pub struct Qwen3MoeAttention {
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) q_proj: LinearProj,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub q_proj: LinearProj,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) k_proj: LinearProj,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub k_proj: LinearProj,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) v_proj: LinearProj,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub v_proj: LinearProj,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) o_proj: LinearProj,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub o_proj: LinearProj,
     /// Optional 3-way row-merged `Q|K|V` projection (`[q_dim + 2*kv_dim, H]`),
     /// installed by [`Self::finalize_qkv_proj`]. Originals become zero-copy
     /// row-slice views over this buffer (zero extra resident weight RAM).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) qkv_proj: Option<LinearProj>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub qkv_proj: Option<LinearProj>,
     /// Optional 2-way row-merged `Q|K` projection (`[q_dim + kv_dim, H]`),
     /// installed by [`Self::finalize_qkv_proj`] when `v_proj` is
     /// format-incompatible with `q_proj`/`k_proj` (e.g. mixed-quant GGUF where
     /// `v_proj` is upgraded to Q6_K while `q_proj`/`k_proj` share Q4_K).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) qk_proj: Option<LinearProj>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub qk_proj: Option<LinearProj>,
     /// Optional 2-way row-merged `K|V` projection (`[2*kv_dim, H]`), installed
     /// by [`Self::finalize_qkv_proj`] when `q_proj` is format-incompatible with
     /// `k_proj`/`v_proj` (e.g. mixed-quant GGUF where `q_proj` is Q5_K and
     /// `k_proj`/`v_proj` are Q4_K).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) kv_proj: Option<LinearProj>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub kv_proj: Option<LinearProj>,
     pub(crate) q_norm: Option<RMSNorm>,
     pub(crate) k_norm: Option<RMSNorm>,
     rope: RoPE,
@@ -199,7 +227,8 @@ pub struct Qwen3MoeAttention {
 }
 
 impl Qwen3MoeAttention {
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         hidden_size: i32,
@@ -251,8 +280,69 @@ impl Qwen3MoeAttention {
 
     /// Construct directly from loaded projections and optional Q/K norms
     /// without allocating throwaway random weight graphs.
+    #[cfg(not(feature = "test-hooks"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_loaded(
+        q_proj: LinearProj,
+        k_proj: LinearProj,
+        v_proj: LinearProj,
+        o_proj: LinearProj,
+        q_norm: Option<RMSNorm>,
+        k_norm: Option<RMSNorm>,
+        num_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        rope_theta: f64,
+        yarn: Option<Qwen3MoeYarnScaling>,
+    ) -> Result<Self> {
+        Self::from_loaded_inner(
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            q_norm,
+            k_norm,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            rope_theta,
+            yarn,
+        )
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_loaded(
+        q_proj: LinearProj,
+        k_proj: LinearProj,
+        v_proj: LinearProj,
+        o_proj: LinearProj,
+        q_norm: Option<RMSNorm>,
+        k_norm: Option<RMSNorm>,
+        num_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        rope_theta: f64,
+        yarn: Option<Qwen3MoeYarnScaling>,
+    ) -> Result<Self> {
+        Self::from_loaded_inner(
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            q_norm,
+            k_norm,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            rope_theta,
+            yarn,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_loaded_inner(
         q_proj: LinearProj,
         k_proj: LinearProj,
         v_proj: LinearProj,
@@ -291,7 +381,18 @@ impl Qwen3MoeAttention {
     /// `k_proj`/`v_proj` Q4_K). Replaces the merged source projections with
     /// zero-copy row-slice views so zero extra resident weight memory is
     /// retained. Idempotent.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn finalize_qkv_proj(&mut self) -> Result<()> {
+        self.finalize_qkv_proj_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn finalize_qkv_proj(&mut self) -> Result<()> {
+        self.finalize_qkv_proj_inner()
+    }
+
+    fn finalize_qkv_proj_inner(&mut self) -> Result<()> {
         if self.qkv_proj.is_some() || self.qk_proj.is_some() || self.kv_proj.is_some() {
             return Ok(());
         }
@@ -424,10 +525,65 @@ impl Qwen3MoeAttention {
         self.paged_core(None).forward_flat(x, mask, cache)
     }
 
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn q_proj_amax_key(&self) -> Option<&str> {
+        self.q_proj.amax_key()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn k_proj_amax_key(&self) -> Option<&str> {
+        self.k_proj.amax_key()
+    }
+
     /// Flat forward with optional `o_proj` store-residual epilogue, optional
     /// INT8-activation NAX prefill, and optional prebuilt `[1]` RoPE offset.
+    #[cfg(not(feature = "test-hooks"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_with_options(
+        &self,
+        x: &MxArray,
+        mask: Option<&MxArray>,
+        cache: Option<&mut KVCache>,
+        residual: Option<MixerResidual<'_>>,
+        int8_prefill: bool,
+        prebuilt_rope_offset: Option<&MxArray>,
+    ) -> Result<MxArray> {
+        self.forward_with_options_inner(
+            x,
+            mask,
+            cache,
+            residual,
+            int8_prefill,
+            prebuilt_rope_offset,
+        )
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_options(
+        &self,
+        x: &MxArray,
+        mask: Option<&MxArray>,
+        cache: Option<&mut KVCache>,
+        residual: Option<MixerResidual<'_>>,
+        int8_prefill: bool,
+        prebuilt_rope_offset: Option<&MxArray>,
+    ) -> Result<MxArray> {
+        self.forward_with_options_inner(
+            x,
+            mask,
+            cache,
+            residual,
+            int8_prefill,
+            prebuilt_rope_offset,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_options_inner(
         &self,
         x: &MxArray,
         mask: Option<&MxArray>,

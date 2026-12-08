@@ -121,7 +121,7 @@ impl Gemma4Inner {
         )
     }
 
-    pub(super) fn settle_grouped_kv_step(&mut self, seq_id: u32) -> Result<()> {
+    pub fn settle_grouped_kv_step(&mut self, seq_id: u32) -> Result<()> {
         self.settle_grouped_kv_step_at_basis(seq_id, None)
     }
 
@@ -133,11 +133,7 @@ impl Gemma4Inner {
     ///
     /// This is what [`Gemma4SpecPagedCache::settle_committed`] routes to; the
     /// rung walk is the half [`PruneOnlySpecPagedCache`] cannot reach.
-    pub(super) fn settle_grouped_kv_step_at(
-        &mut self,
-        seq_id: u32,
-        committed_tokens: u32,
-    ) -> Result<()> {
+    pub fn settle_grouped_kv_step_at(&mut self, seq_id: u32, committed_tokens: u32) -> Result<()> {
         self.settle_grouped_kv_step_at_basis(seq_id, Some(committed_tokens))
     }
 
@@ -164,7 +160,7 @@ impl Gemma4Inner {
         .map_err(Error::from_reason)
     }
 
-    pub(crate) fn scheduled_cold_anchor_rungs(&self) -> Vec<u32> {
+    pub fn scheduled_cold_anchor_rungs(&self) -> Vec<u32> {
         let Some(coordinator) = self.kv_cache_coordinator.as_ref() else {
             return Vec::new();
         };
@@ -226,7 +222,7 @@ impl Gemma4Inner {
     /// (`ChatBackend::reset_caches`) so that a fresh turn starts from an
     /// empty cache. The prefill/decode primitives never call it directly
     /// — they trust their caller's cache-management.
-    pub(crate) fn reset_caches_sync(&mut self) -> Result<()> {
+    pub fn reset_caches_sync(&mut self) -> Result<()> {
         self.caches = None;
         self.clear_reuse_state();
         Ok(())
@@ -234,7 +230,7 @@ impl Gemma4Inner {
 
     /// Clear cached token history and media identity/context. Called from both
     /// `init_caches_sync` and `reset_caches_sync`.
-    pub(super) fn clear_reuse_state(&mut self) {
+    pub fn clear_reuse_state(&mut self) {
         self.clear_active_reuse_state();
         self.scheduled_dspark_states.clear();
         self.scheduled_verification_budget.clear();
@@ -259,7 +255,7 @@ impl Gemma4Inner {
 
     /// Publish the raw media identity and the persistent causal context for a
     /// successfully finalized multimodal turn.
-    pub(super) fn publish_media_session_context(
+    pub fn publish_media_session_context(
         &mut self,
         new_image_key: Option<u64>,
         new_audio_key: Option<u64>,
@@ -292,8 +288,9 @@ impl Gemma4Inner {
         )
     }
 
-    #[cfg(test)]
-    pub(super) fn find_gemma4_sliding_prefix_checkpoint(
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn find_gemma4_sliding_prefix_checkpoint(
         &self,
         tokens: &[u32],
         prefix_len: u32,

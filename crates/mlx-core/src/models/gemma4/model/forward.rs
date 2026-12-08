@@ -6,7 +6,7 @@ use super::*;
 ///
 /// Provides per-layer token-level information to each decoder layer.
 /// Present in E2B (2.3B) and E4B (4.5B) models.
-pub(crate) struct PleComponents {
+pub struct PleComponents {
     /// Embedding table: [vocab_size_per_layer_input, num_layers * ple_dim]
     pub embed_tokens_per_layer: Embedding,
     /// Projection: [hidden_size, num_layers * ple_dim]
@@ -45,7 +45,7 @@ fn warmup_layer_batch_size() -> usize {
 /// Single-token forward pass to trigger Metal shader compilation at load time.
 /// Layers are eval'd in batches (sized by GPU capability) to keep Metal
 /// command buffers under the timeout limit on cold shader cache.
-pub(crate) fn warmup_forward(inner: &Gemma4Inner) -> Result<()> {
+pub fn warmup_forward(inner: &Gemma4Inner) -> Result<()> {
     let config = &inner.config;
     let batch = warmup_layer_batch_size();
     let mem_before = crate::array::get_active_memory();
@@ -106,7 +106,7 @@ pub(crate) fn warmup_forward(inner: &Gemma4Inner) -> Result<()> {
 /// persistent path initializes its caches via `init_caches_sync` from
 /// the engine's miss-path `reset_caches(ResetScope::PrefixMiss)` (or
 /// defensively inside `ChatBackend::prefill` / the vision cores).
-pub(super) fn init_caches_for_config(config: &Gemma4Config) -> Vec<Gemma4LayerCache> {
+pub fn init_caches_for_config(config: &Gemma4Config) -> Vec<Gemma4LayerCache> {
     let num_layers = config.num_hidden_layers as usize;
     let mut caches = Vec::with_capacity(num_layers);
     for i in 0..num_layers {
@@ -219,7 +219,7 @@ fn is_greedy_sampling(config: Option<SamplingConfig>) -> bool {
 ///
 /// When `inputs_embeds` is provided, uses it directly (skipping embedding lookup).
 /// When `per_layer_inputs` is provided, uses it directly (skipping PLE computation).
-pub(crate) fn forward_body(
+pub fn forward_body(
     input_ids: Option<&MxArray>,
     inputs_embeds: Option<MxArray>,
     embedding: &Embedding,
@@ -389,7 +389,7 @@ pub(crate) fn forward_body(
 /// Full forward pass: transformer body + lm_head + logit softcapping.
 ///
 /// Used for the final prefill chunk and for each decode step.
-pub(crate) fn forward_inner(
+pub fn forward_inner(
     input_ids: &MxArray,
     embedding: &Embedding,
     layers: &[Gemma4DecoderLayer],
@@ -421,7 +421,7 @@ pub(crate) fn forward_inner(
 /// tied embedding table (packed-quantized, pre-transposed, or dense
 /// transpose fallback), then applies `final_logit_softcapping` when the
 /// config sets it.
-pub(crate) fn lm_head_logits(
+pub fn lm_head_logits(
     h: &MxArray,
     embedding: &Embedding,
     lm_head: &Option<LinearProj>,
@@ -464,9 +464,9 @@ pub(crate) fn lm_head_logits(
 /// `layer_ids` are the drafter's target decoder indices (strictly ascending);
 /// `ctx` is the drafter's fused-context cache, which gains one row per
 /// prefilled token at its absolute sequence position.
-pub(crate) struct Gemma4DsparkPrefillTap<'a> {
-    pub(crate) layer_ids: &'a [usize],
-    pub(crate) ctx: &'a mut DsparkContextCache,
+pub struct Gemma4DsparkPrefillTap<'a> {
+    pub layer_ids: &'a [usize],
+    pub ctx: &'a mut DsparkContextCache,
 }
 
 /// Final-norm + LM-head + softcap projection over a paged residual
@@ -478,7 +478,7 @@ pub(crate) struct Gemma4DsparkPrefillTap<'a> {
 /// reproduces the paged prefill tails' last-token projection exactly —
 /// project all rows, then slice row T-1 and squeeze to `[vocab]` — so the
 /// two modes differ only in the final slice.
-pub(crate) fn project_paged_hidden_rows(
+pub fn project_paged_hidden_rows(
     hidden_states: &MxArray,
     final_norm: &RMSNorm,
     embedding: &Embedding,
@@ -528,7 +528,7 @@ pub(super) fn validate_paged_tap_layer_ids(
 /// It does not sample and touches no history bookkeeping; caches advance by
 /// T. Callers pair it with `snapshot_before_verify` / `commit_after_verify`
 /// for rollback.
-pub(crate) fn assistant_verify_forward(
+pub fn assistant_verify_forward(
     block_ids: &MxArray,
     embedding: &Embedding,
     layers: &[Gemma4DecoderLayer],
@@ -564,7 +564,7 @@ pub(crate) fn assistant_verify_forward(
 /// per-layer caches vec: entry i is true iff decoder layer i is KV-shared.
 /// Shared layers read their anchor layer's cache; their own vec entry is
 /// never written by a forward pass.
-pub(crate) fn dspark_shared_slot_mask(config: &Gemma4Config) -> Vec<bool> {
+pub fn dspark_shared_slot_mask(config: &Gemma4Config) -> Vec<bool> {
     (0..config.num_hidden_layers as usize)
         .map(|i| config.is_kv_shared_layer(i))
         .collect()
@@ -573,7 +573,7 @@ pub(crate) fn dspark_shared_slot_mask(config: &Gemma4Config) -> Vec<bool> {
 /// Target-layer indices whose KV caches the assistant draft reads: one
 /// source per attention type, index-aligned with the per-layer caches vec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AssistantKvSources {
+pub struct AssistantKvSources {
     pub sliding: usize,
     pub full: usize,
 }
@@ -587,7 +587,7 @@ pub(crate) struct AssistantKvSources {
 /// layers `should_store_shared_kv` marks; without sharing they are simply
 /// the last layer of each type. Errors when the non-shared prefix lacks
 /// either attention type — the draft needs one K/V source per type.
-pub(crate) fn assistant_kv_source_indices(config: &Gemma4Config) -> Result<AssistantKvSources> {
+pub fn assistant_kv_source_indices(config: &Gemma4Config) -> Result<AssistantKvSources> {
     let first_shared = config.first_kv_shared_layer();
     let last_below_boundary = |layer_type: &str| {
         (0..first_shared).rfind(|&i| config.layer_types.get(i).is_some_and(|t| t == layer_type))
@@ -607,7 +607,7 @@ pub(crate) fn assistant_kv_source_indices(config: &Gemma4Config) -> Result<Assis
 
 /// Compute PLE (per-layer embeddings) from input_ids.
 /// Returns shape [B, T, num_layers, ple_dim].
-pub(crate) fn compute_ple(
+pub fn compute_ple(
     input_ids: &MxArray,
     h: &MxArray,
     ple: &PleComponents,
@@ -653,8 +653,9 @@ fn project_per_layer_inputs(
     Ok(per_layer_data.clone())
 }
 
-#[cfg(test)]
-pub(crate) fn compute_layer_kinds_from_kv_cache_specs(
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn compute_layer_kinds_from_kv_cache_specs(
     config: &Gemma4Config,
 ) -> std::result::Result<Vec<Gemma4LayerKind>, String> {
     let n = config.num_hidden_layers as usize;
@@ -734,7 +735,7 @@ pub(super) fn layer_kinds_from_routes(
 /// Gemma4 runtime still routes through `Gemma4LayerKind`, but both helpers must
 /// agree on physical storage ownership: KV-shared layers are aliases and do not
 /// allocate separate cache slots.
-pub(crate) fn compute_layer_kv_cache_specs(
+pub fn compute_layer_kv_cache_specs(
     config: &Gemma4Config,
     block_size: u32,
     cache_dtype: KVCacheDType,
@@ -798,7 +799,7 @@ pub(crate) fn compute_layer_kv_cache_specs(
     Ok(specs)
 }
 
-pub(crate) fn compute_layer_kv_cache_groups(
+pub fn compute_layer_kv_cache_groups(
     config: &Gemma4Config,
     block_size: u32,
     cache_dtype: KVCacheDType,
@@ -815,7 +816,7 @@ pub(crate) fn compute_layer_kv_cache_groups(
         .map_err(|e| format!("Gemma4 KV cache grouping failed: {e}"))
 }
 
-pub(super) fn gemma4_group_reserved_blocks(
+pub fn gemma4_group_reserved_blocks(
     attention_kind: AttentionKind,
     max_admission_blocks: u32,
     scheduler_width: u32,
@@ -828,8 +829,9 @@ pub(super) fn gemma4_group_reserved_blocks(
     }
 }
 
-#[cfg(test)]
-pub(super) fn physical_full_attention_layer_count(specs: &[LayerKVCacheSpec]) -> usize {
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn physical_full_attention_layer_count(specs: &[LayerKVCacheSpec]) -> usize {
     specs
         .iter()
         .filter(|spec| {
@@ -838,8 +840,9 @@ pub(super) fn physical_full_attention_layer_count(specs: &[LayerKVCacheSpec]) ->
         .count()
 }
 
-#[cfg(test)]
-pub(super) fn gemma4_default_paged_cache_memory_mb(
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn gemma4_default_paged_cache_memory_mb(
     max_seq_len: u32,
     block_size: u32,
     head_size: u32,

@@ -9,8 +9,20 @@
 
 pub mod fp8_activation;
 pub mod fp8_weight;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod gguf_mmap;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod gguf_mmap;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod mx_common;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod mx_common;
 pub mod mxfp4_weight;
 pub mod mxfp8_weight;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod prism_hadamard;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod prism_hadamard;

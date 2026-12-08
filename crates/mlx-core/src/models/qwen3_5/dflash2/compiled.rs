@@ -15,8 +15,8 @@ use crate::array::{DType, MxArray};
 use crate::models::quantized_linear::LinearProj;
 use crate::nn::Embedding;
 
-const COMPILED_DRAFT_TAG: u64 = 0xDFA2_0000_0000_0000;
-const COMPILED_DRAFT_BATCHED_TAG: u64 = 0xDFA3_0000_0000_0000;
+pub const COMPILED_DRAFT_TAG: u64 = 0xDFA2_0000_0000_0000;
+pub const COMPILED_DRAFT_BATCHED_TAG: u64 = 0xDFA3_0000_0000_0000;
 /// Bit 15 in non-embedded `COMPILED_DRAFT_TAG` graph IDs: distinguishes
 /// attention key views that exceed Metal NAX draft attention's 2,112-row
 /// contract (`mlx_dflash2_attention.cpp::supported`) from `<= 2112`-row views
@@ -25,7 +25,7 @@ const COMPILED_OVER_NAX_BIT: u64 = 1u64 << 15;
 /// Erase mask covering `COMPILED_DRAFT_BATCHED_TAG` (bits 48..64) and the
 /// 21-bit model id (bits 27..48), leaving bits 0..27 for `(n_lanes, nax_bitmask,
 /// mask_bitmask, rows)`.
-const COMPILED_DRAFT_BATCHED_ERASE_MASK: u64 = 0xffff_ffff_f800_0000;
+pub const COMPILED_DRAFT_BATCHED_ERASE_MASK: u64 = 0xffff_ffff_f800_0000;
 /// Upper bound on attention key rows admitted by Metal NAX draft attention
 /// (`crates/mlx-sys/src/metal/mlx_dflash2_attention.cpp::supported`).
 /// Covers the production `2048 + 8 + DRAFT_RING_GUARD_SLOTS (16) = 2072` ring
@@ -35,7 +35,7 @@ const METAL_DRAFT_NAX_MAX_KEY_ROWS: i64 = 2112;
 static NEXT_COMPILED_DRAFT: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
-fn compiled_body_fn_id(model_id: u64, has_mask: bool, over_nax_limit: bool, rows: i64) -> u64 {
+pub fn compiled_body_fn_id(model_id: u64, has_mask: bool, over_nax_limit: bool, rows: i64) -> u64 {
     const COMPILED_BODY_BITS: u64 = (1u64 << 10) | (1u64 << 8);
     COMPILED_DRAFT_TAG
         | ((model_id & 0xffff_ffff) << 16)
@@ -50,7 +50,7 @@ fn compiled_body_fn_id(model_id: u64, has_mask: bool, over_nax_limit: bool, rows
 }
 
 #[inline]
-fn compiled_batched_fn_id(
+pub fn compiled_batched_fn_id(
     model_id: u64,
     n_lanes: usize,
     mask_bitmask: u8,
@@ -65,32 +65,32 @@ fn compiled_batched_fn_id(
         | ((rows - 1) as u64 & 0xff)
 }
 
-pub(super) struct CompiledDraft {
+pub struct CompiledDraft {
     id: u64,
-    pub(super) disabled: AtomicBool,
-    pub(super) prepared: AtomicBool,
-    pub(super) spanned_heads: Mutex<Option<Arc<SpannedDraftHeads>>>,
-    pub(super) draft_af4g64: Mutex<Option<DraftAf4G64CacheEntry>>,
+    pub disabled: AtomicBool,
+    pub prepared: AtomicBool,
+    pub spanned_heads: Mutex<Option<Arc<SpannedDraftHeads>>>,
+    pub draft_af4g64: Mutex<Option<DraftAf4G64CacheEntry>>,
     /// Per-instance kill-switch disabling the optional draft-only `af4g64`
     /// `lm_head` after startup KV-budget eviction so runtime proposals keep
     /// using the exact target `lm_head` instead of reallocating ~247 MiB.
-    pub(super) draft_af4g64_disabled: AtomicBool,
+    pub draft_af4g64_disabled: AtomicBool,
     /// Resident bytes of the currently accounted draft-only `af4g64` `lm_head`
     /// already folded into `DFlash2Model::weight_bytes`, preventing double-counting
     /// if `prebuild_draft_af4g64_head` is called repeatedly or after invalidation.
-    pub(super) draft_af4g64_accounted_bytes: AtomicU64,
+    pub draft_af4g64_accounted_bytes: AtomicU64,
     /// Opt-in flag enabling draft-only `af4g64` / `a4g64@t64` `lm_head` and
     /// zero-RAM spanned Q8_0 fallback on Metal (used by `qwen4_exp` Flash Next;
     /// stays `false` for `qwen3_5` / `qwen3_5_moe` so their Metal path is untouched).
-    pub(super) draft_af4g64_opt_in: bool,
+    pub draft_af4g64_opt_in: bool,
     /// Optional spanned vocabulary layout override (e.g. Splash's
     /// `[0..148_288) U [248_000..248_320)` for `qwen4_exp` Flash Next).
-    pub(super) spanned_layout_override: Option<SpannedVocabLayout>,
+    pub spanned_layout_override: Option<SpannedVocabLayout>,
     /// When `true`, check Splash's 64-token sliding window (`SPANNED_VOCAB_WINDOW`)
     /// over `token_history` + `anchor` rather than permanently latching `wide_vocab`.
-    pub(super) spanned_sliding_window: bool,
-    #[cfg(test)]
-    pub(super) traces: AtomicU64,
+    pub spanned_sliding_window: bool,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub traces: AtomicU64,
 }
 
 impl Default for CompiledDraft {
@@ -106,7 +106,7 @@ impl Default for CompiledDraft {
             draft_af4g64_opt_in: false,
             spanned_layout_override: None,
             spanned_sliding_window: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             traces: AtomicU64::new(0),
         }
     }
@@ -133,7 +133,7 @@ impl Drop for CompiledDraft {
 ///
 /// Leaves `slots < 256` unbucketed so small synthetic unit tests
 /// (`sliding_window = 8 / 64`) remain bit-identical to eager.
-fn bucketed_ctx_len_for_cuda(
+pub fn bucketed_ctx_len_for_cuda(
     start: i64,
     end: i64,
     slots: i64,
@@ -173,7 +173,7 @@ fn cuda_bucketed_ctx_len(
 /// - Tail proposal slots `[bucket_ctx, bucket_ctx + rows)`: written in place
 ///   by `store_window_tail`, at logical positions `end + j`, visible iff
 ///   `query - (end + j) < window`.
-fn build_bucketed_linear_mask(
+pub fn build_bucketed_linear_mask(
     query_base: i64,
     rows: i64,
     start: i64,
@@ -213,7 +213,7 @@ fn build_bucketed_linear_mask(
 impl DFlash2Model {
     /// Target weight replacement must also release draft tapes, which capture
     /// that target's embedding and output head as immutable constants.
-    pub(crate) fn invalidate_compiled(&self) {
+    pub fn invalidate_compiled(&self) {
         crate::compiled_graph::erase_compiled_graphs_matching(
             0xffff_ffff_ffff_0000,
             COMPILED_DRAFT_TAG | ((self.compiled.id & 0xffff_ffff) << 16),
@@ -234,7 +234,7 @@ impl DFlash2Model {
     /// True when every transformer body weight captured by
     /// [`Self::forward_embedded_compiled_batched`] is already materialized
     /// (O(1) host metadata checks, zero GPU evals or syncs).
-    pub(super) fn body_weights_materialized(&self) -> bool {
+    pub fn body_weights_materialized(&self) -> bool {
         fn arr_ready(arr: &MxArray) -> bool {
             unsafe { sys::mlx_array_is_available(arr.as_raw_ptr()) }
         }
@@ -394,7 +394,7 @@ impl DFlash2Model {
     /// selector. Position, anchor, mask, window views and their full owners
     /// are inputs. The only host-dependent branches are model constants and
     /// proposal width/mask/confidence modes encoded in the function id.
-    pub(super) fn propose_compiled(
+    pub fn propose_compiled(
         &self,
         target_embedding: &Embedding,
         target_lm_head: Option<&LinearProj>,
@@ -440,7 +440,7 @@ impl DFlash2Model {
         let cache_output_at = 1 + usize::from(with_confidence);
         let mut builder =
             |args: &[MxArray]| -> Result<Vec<MxArray>> {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 self.compiled.traces.fetch_add(1, Ordering::Relaxed);
                 let embedded = self.apply_mask_embedding(target_embedding.forward(&args[0])?)?;
                 let mut pending: Option<DraftLayerOutput> = None;
@@ -561,7 +561,7 @@ impl DFlash2Model {
     /// target `lm_head` (`LinearProj::Quantized` or `LinearProj::Standard`, or
     /// its spanned view) as a graph constant.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn propose_compiled_embedded(
+    pub fn propose_compiled_embedded(
         &self,
         embedded: &MxArray,
         anchor: u32,
@@ -621,7 +621,7 @@ impl DFlash2Model {
         let cache_output_at = 1 + usize::from(with_confidence);
         let mut builder =
             |args: &[MxArray]| -> Result<Vec<MxArray>> {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 self.compiled.traces.fetch_add(1, Ordering::Relaxed);
                 let mut pending: Option<DraftLayerOutput> = None;
                 let mut buffers = Vec::with_capacity(self.layers.len() * 2);
@@ -730,7 +730,7 @@ impl DFlash2Model {
     /// scores [L, K, K] Float32)`. Uses free bit 10 (`1 << 10`) in `fn_id`
     /// under `COMPILED_DRAFT_TAG` so `Drop` and `invalidate_compiled` release
     /// it automatically.
-    pub(super) fn propose_tree_lattice_compiled(
+    pub fn propose_tree_lattice_compiled(
         &self,
         target_embedding: &Embedding,
         target_lm_head: Option<&LinearProj>,
@@ -775,7 +775,7 @@ impl DFlash2Model {
             | (rows - 1) as u64;
         let cache_output_at = 2;
         let mut builder = |args: &[MxArray]| -> Result<Vec<MxArray>> {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             self.compiled.traces.fetch_add(1, Ordering::Relaxed);
             let embedded = self.apply_mask_embedding(target_embedding.forward(&args[0])?)?;
             let mut pending: Option<DraftLayerOutput> = None;
@@ -883,7 +883,7 @@ impl DFlash2Model {
     /// embedded graphs or dense `propose_tree_lattice_compiled`, and is erased
     /// automatically by `invalidate_compiled` and `Drop`.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn propose_tree_lattice_compiled_embedded(
+    pub fn propose_tree_lattice_compiled_embedded(
         &self,
         embedded: &MxArray,
         anchor: u32,
@@ -930,7 +930,7 @@ impl DFlash2Model {
             | (rows - 1) as u64;
         let cache_output_at = 2;
         let mut builder = |args: &[MxArray]| -> Result<Vec<MxArray>> {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             self.compiled.traces.fetch_add(1, Ordering::Relaxed);
             let mut pending: Option<DraftLayerOutput> = None;
             let mut buffers = Vec::with_capacity(self.layers.len() * 2);
@@ -1030,7 +1030,7 @@ impl DFlash2Model {
     /// Sym-Q8_0 / BF16 `lm_head`). Uses `(1 << 10) | (1 << 8)` under
     /// `COMPILED_DRAFT_TAG`, which is disjoint from all existing compiled
     /// draft graph IDs and automatically erased by `invalidate_compiled`/`Drop`.
-    pub(super) fn forward_embedded_compiled(
+    pub fn forward_embedded_compiled(
         &self,
         embedded: &MxArray,
         context: &mut DFlash2ContextCache,
@@ -1059,7 +1059,7 @@ impl DFlash2Model {
         let fn_id = compiled_body_fn_id(self.compiled.id, has_mask, over_nax_limit, rows);
         let cache_output_at = 1;
         let mut builder = |args: &[MxArray]| -> Result<Vec<MxArray>> {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             self.compiled.traces.fetch_add(1, Ordering::Relaxed);
             let mut pending: Option<DraftLayerOutput> = None;
             let mut buffers = Vec::with_capacity(self.layers.len() * 2);
@@ -1138,7 +1138,7 @@ impl DFlash2Model {
     /// `end_i` to reuse the exact same compiled graph with zero recompilation
     /// and zero extra `eval` barriers while separating lanes `<= 2112` key rows
     /// (Metal NAX draft attention) from `> 2112` key rows (generic SDPA).
-    pub(super) fn forward_embedded_compiled_batched(
+    pub fn forward_embedded_compiled_batched(
         &self,
         embedded: &MxArray,
         contexts: &mut [&mut DFlash2ContextCache],
@@ -1295,7 +1295,7 @@ impl DFlash2Model {
         let total_outputs = cache_output_at + num_layers * n * 2;
 
         let mut builder = |args: &[MxArray]| -> Result<Vec<MxArray>> {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             self.compiled.traces.fetch_add(1, Ordering::Relaxed);
             let layer_masks: Vec<(Option<&MxArray>, Option<&MxArray>)> = mask_slots
                 .iter()
@@ -1367,151 +1367,5 @@ impl DFlash2Model {
             }
         }
         Ok(Some(outputs[0].clone()))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cuda_bucketed_ctx_len_covers_pow2_buckets_and_preserves_small_windows() {
-        // Small synthetic windows (< 256) stay unbucketed for exact eager parity tests.
-        assert_eq!(bucketed_ctx_len_for_cuda(0, 3, 8, 3, 16), None);
-        assert_eq!(bucketed_ctx_len_for_cuda(0, 16, 64, 8, 72), None);
-
-        // Production 2048-slot ring (capacity = 2056, rows = 8): 4 fixed buckets.
-        assert_eq!(bucketed_ctx_len_for_cuda(0, 1, 2048, 8, 2056), Some(256));
-        assert_eq!(bucketed_ctx_len_for_cuda(0, 256, 2048, 8, 2056), Some(256));
-        assert_eq!(bucketed_ctx_len_for_cuda(0, 257, 2048, 8, 2056), Some(512));
-        assert_eq!(bucketed_ctx_len_for_cuda(0, 512, 2048, 8, 2056), Some(512));
-        assert_eq!(bucketed_ctx_len_for_cuda(0, 513, 2048, 8, 2056), Some(1024));
-        assert_eq!(
-            bucketed_ctx_len_for_cuda(0, 1024, 2048, 8, 2056),
-            Some(1024)
-        );
-        assert_eq!(
-            bucketed_ctx_len_for_cuda(0, 1025, 2048, 8, 2056),
-            Some(2048)
-        );
-        assert_eq!(
-            bucketed_ctx_len_for_cuda(1, 2048, 2048, 8, 2056),
-            Some(2048)
-        );
-
-        // Wrapped (end > slots), empty, or insufficient capacity returns None.
-        assert_eq!(bucketed_ctx_len_for_cuda(2, 2049, 2048, 8, 2056), None);
-        assert_eq!(bucketed_ctx_len_for_cuda(0, 0, 2048, 8, 2056), None);
-        assert_eq!(bucketed_ctx_len_for_cuda(0, 200, 2048, 8, 260), None);
-    }
-
-    #[test]
-    fn bucketed_linear_mask_matches_exact_visibility_and_masks_gap() {
-        // Unwrapped window near sliding boundary: start=1, end=2048, bucket=2048, rows=8.
-        let mask = build_bucketed_linear_mask(2048, 8, 1, 2048, 2048, 2048, false).unwrap();
-        assert_eq!(mask.shape().unwrap().as_ref(), [1, 1, 8, 2056]);
-        let vals = mask.astype(DType::Int32).unwrap().to_int32().unwrap();
-        for r in 0..8usize {
-            let query = 2048 + r as i64;
-            let row = &vals[r * 2056..(r + 1) * 2056];
-            for (k, &val) in row.iter().enumerate().take(2048usize) {
-                let expected = i32::from(k >= 1 && (query - k as i64) < 2048);
-                assert_eq!(val, expected, "r={r} k={k}");
-            }
-            for j in 0..8usize {
-                assert_eq!(row[2048 + j], 1, "r={r} tail j={j}");
-            }
-        }
-
-        // Causal mode on the same boundary: tail columns are strictly lower-triangular.
-        let causal_mask = build_bucketed_linear_mask(2048, 8, 1, 2048, 2048, 2048, true).unwrap();
-        assert_eq!(causal_mask.shape().unwrap().as_ref(), [1, 1, 8, 2056]);
-        let cvals = causal_mask
-            .astype(DType::Int32)
-            .unwrap()
-            .to_int32()
-            .unwrap();
-        for r in 0..8usize {
-            let query = 2048 + r as i64;
-            let row = &cvals[r * 2056..(r + 1) * 2056];
-            for (k, &val) in row.iter().enumerate().take(2048usize) {
-                let expected = i32::from(k >= 1 && (query - k as i64) < 2048);
-                assert_eq!(val, expected, "causal r={r} k={k}");
-            }
-            for j in 0..8usize {
-                let expected = i32::from(j <= r);
-                assert_eq!(row[2048 + j], expected, "causal r={r} tail j={j}");
-            }
-        }
-
-        // Smaller bucket with gap slots [100..256) masked out, both non-causal and causal.
-        for is_causal in [false, true] {
-            let mask2 = build_bucketed_linear_mask(100, 8, 0, 100, 256, 2048, is_causal).unwrap();
-            assert_eq!(mask2.shape().unwrap().as_ref(), [1, 1, 8, 264]);
-            let vals2 = mask2.astype(DType::Int32).unwrap().to_int32().unwrap();
-            for r in 0..8usize {
-                let row = &vals2[r * 264..(r + 1) * 264];
-                assert!(row[..100].iter().all(|&v| v == 1));
-                assert!(row[100..256].iter().all(|&v| v == 0));
-                for j in 0..8usize {
-                    let expected = i32::from(!is_causal || j <= r);
-                    assert_eq!(
-                        row[256 + j],
-                        expected,
-                        "causal={is_causal} r={r} tail j={j}"
-                    );
-                }
-            }
-        }
-
-        // Negative gap in causal mode (`query_base < end`): future context rows are also masked.
-        let neg_gap = build_bucketed_linear_mask(98, 8, 0, 100, 256, 2048, true).unwrap();
-        let nvals = neg_gap.astype(DType::Int32).unwrap().to_int32().unwrap();
-        for r in 0..8usize {
-            let query = 98 + r as i64;
-            let row = &nvals[r * 264..(r + 1) * 264];
-            for (k, &val) in row[..256].iter().enumerate() {
-                let expected = i32::from(k < 100 && (k as i64) <= query);
-                assert_eq!(val, expected, "neg_gap r={r} k={k}");
-            }
-            for j in 0..8usize {
-                let expected = i32::from(100 + j as i64 <= query);
-                assert_eq!(row[256 + j], expected, "neg_gap r={r} tail j={j}");
-            }
-        }
-    }
-
-    #[test]
-    fn compiled_fn_ids_separate_metal_nax_admission_tier_and_match_erase_masks() {
-        let model_id = 0x1_2345u64;
-        // Solo body IDs separate `<= 2112` vs `> 2112` key rows and remain under
-        // `COMPILED_DRAFT_TAG` erase mask `0xffff_ffff_ffff_0000`.
-        let solo_nax = compiled_body_fn_id(model_id, true, false, 8);
-        let solo_sdpa = compiled_body_fn_id(model_id, true, true, 8);
-        assert_ne!(solo_nax, solo_sdpa);
-        let solo_erase_val = COMPILED_DRAFT_TAG | ((model_id & 0xffff_ffff) << 16);
-        assert_eq!(solo_nax & 0xffff_ffff_ffff_0000, solo_erase_val);
-        assert_eq!(solo_sdpa & 0xffff_ffff_ffff_0000, solo_erase_val);
-        // Must never collide with embedded graphs (bit 12 is always 0 for body).
-        assert_eq!(solo_sdpa & (1u64 << 12), 0);
-
-        // Batched body IDs encode `(n_lanes, mask_bitmask, nax_bitmask, rows)`
-        // disjointly without overlapping the erase mask `COMPILED_DRAFT_BATCHED_ERASE_MASK`.
-        let batch_erase_val = COMPILED_DRAFT_BATCHED_TAG | ((model_id & 0x001f_ffff) << 27);
-        let mut seen = std::collections::HashSet::new();
-        for n in [2usize, 4, 8] {
-            for mask_bits in [0x00u8, 0x03, 0x0f, 0xff] {
-                for nax_bits in [0x00u8, 0x01, 0x0e, 0xff] {
-                    for rows in [2i64, 8, 256] {
-                        let id = compiled_batched_fn_id(model_id, n, mask_bits, nax_bits, rows);
-                        assert_eq!(id & COMPILED_DRAFT_BATCHED_ERASE_MASK, batch_erase_val);
-                        assert!(
-                            seen.insert(id),
-                            "batched fn_id collision for n={n} mask={mask_bits:#x} nax={nax_bits:#x} rows={rows}"
-                        );
-                    }
-                }
-            }
-        }
     }
 }

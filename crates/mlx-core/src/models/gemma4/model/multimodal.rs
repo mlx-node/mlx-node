@@ -1172,7 +1172,7 @@ impl Gemma4Inner {
     // * exact live-prefix hits are capped at `prompt_len - 1` so the final
     //   prompt token is always recomputed to produce logits.
 
-    pub(super) fn invalidate_gemma4_hybrid_session(&mut self, reason: &'static str) {
+    pub fn invalidate_gemma4_hybrid_session(&mut self, reason: &'static str) {
         tracing::warn!(
             target: "mlx_core::gemma4::paged",
             reason,
@@ -1413,7 +1413,7 @@ impl Gemma4Inner {
 /// The placeholder count must exactly match the processed image count. Prompt
 /// structure belongs to the checkpoint template, so this processor never
 /// inserts a fallback span at an invented position.
-pub(super) fn expand_image_tokens(
+pub fn expand_image_tokens(
     tokens: &[u32],
     processed_images: &[crate::models::gemma4::image_processor::ProcessedGemma4Image],
     image_token_id: u32,
@@ -1480,8 +1480,9 @@ fn masked_scatter(input: &MxArray, mask: &MxArray, source: &MxArray) -> Result<M
 /// lookup: otherwise a continue-turn-failure fallback could match the
 /// token-only hash of media blocks registered by another session and reuse
 /// that session's stale media K/V.
-#[cfg(test)]
-pub(super) fn prompt_holds_media_placeholders(
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn prompt_holds_media_placeholders(
     tokens: &[u32],
     image_token_id: u32,
     audio_token_id: u32,

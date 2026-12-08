@@ -13,8 +13,16 @@ use napi_derive::napi;
 use serde_json::Value;
 use uuid::Uuid;
 
+#[cfg(not(feature = "test-hooks"))]
 mod chatml;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod chatml;
+#[cfg(not(feature = "test-hooks"))]
 mod coerce;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod coerce;
 pub mod inkling;
 mod lfm2;
 mod markup;
@@ -22,11 +30,22 @@ mod reasoning;
 
 use chatml::classify_and_parse_tool_call;
 pub(crate) use chatml::parse_json_tool_call;
-pub(crate) use coerce::{ToolArgSchemas, coerce_chunk, coerce_tool_calls};
-#[cfg(test)]
-use lfm2::MAX_PY_LITERAL_DEPTH;
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use coerce::ToolArgSchemas;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use coerce::ToolArgSchemas;
+pub(crate) use coerce::{coerce_chunk, coerce_tool_calls};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use lfm2::MAX_PY_LITERAL_DEPTH;
 use lfm2::parse_lfm2_tool_calls;
-pub(crate) use markup::{CHATML_MARKUP, MarkupSpec, extract_tag_blocks, strip_tag_blocks};
+pub(crate) use markup::{CHATML_MARKUP, MarkupSpec};
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use markup::{extract_tag_blocks, strip_tag_blocks};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use markup::{extract_tag_blocks, strip_tag_blocks};
 pub use reasoning::{
     count_reasoning_tokens, has_think_end_token, parse_generation_output, parse_thinking,
     split_at_think_end, strip_reasoning_preserving_tools,
@@ -123,7 +142,16 @@ impl ToolCallResult {
     }
 
     /// Attach the verbatim per-argument text (see [`Self::raw_argument_text`]).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn with_raw_argument_text(mut self, raw: HashMap<String, String>) -> Self {
+        self.raw_argument_text = Some(raw);
+        self
+    }
+
+    /// Attach the verbatim per-argument text (see [`Self::raw_argument_text`]).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn with_raw_argument_text(mut self, raw: HashMap<String, String>) -> Self {
         self.raw_argument_text = Some(raw);
         self
     }
@@ -272,6 +300,3 @@ pub fn build_reward_outputs(
 
     outputs
 }
-
-#[cfg(test)]
-mod tests;

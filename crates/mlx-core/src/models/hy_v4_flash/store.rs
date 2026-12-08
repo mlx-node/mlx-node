@@ -87,7 +87,11 @@ pub const LANES_MAX: usize = 4;
 pub const SPLITK_ENV: &str = "MLX_QMM_SPLITK_MIN_M";
 const CHUNK_ALIGN: usize = 256;
 
+#[cfg(not(feature = "test-hooks"))]
 const MIB: u64 = 1 << 20;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 /// Minimum host physical memory to auto-select mmap expert residency.
 pub const MMAP_MIN_PHYSICAL: u64 = 100 * GIB;
@@ -623,7 +627,28 @@ pub fn shard_page_cache(scan: &Scan, nocache: bool) -> Vec<bool> {
     )
 }
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn shard_page_cache_for(
+    n_shards: usize,
+    experts: &[Option<super::scan::ExpertLayer>],
+    engram_shard: usize,
+    mmap_experts: bool,
+) -> Vec<bool> {
+    shard_page_cache_for_inner(n_shards, experts, engram_shard, mmap_experts)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn shard_page_cache_for(
+    n_shards: usize,
+    experts: &[Option<super::scan::ExpertLayer>],
+    engram_shard: usize,
+    mmap_experts: bool,
+) -> Vec<bool> {
+    shard_page_cache_for_inner(n_shards, experts, engram_shard, mmap_experts)
+}
+
+fn shard_page_cache_for_inner(
     n_shards: usize,
     experts: &[Option<super::scan::ExpertLayer>],
     engram_shard: usize,
@@ -1395,7 +1420,7 @@ impl CudaMemorySnapshot {
 /// Samples live CUDA memory pressure without invoking NVML on unified-memory
 /// Spark systems (where Windows WDDM NVML reports only an 8 GiB carveout).
 fn query_cuda_memory_snapshot(own_bytes: u64) -> Result<CudaMemorySnapshot> {
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     if let Some((h, ws)) = TEST_HOST.with(std::cell::Cell::get) {
         let host_used = h.non_reclaimable();
         let others = host_used.saturating_sub(own_bytes);
@@ -1706,16 +1731,11 @@ pub fn mmap_prefill_chunk_max(raw: Option<&str>) -> Result<usize> {
 /// How many cache slots the bank gets.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CachePlan {
-    /// Staging only, no admission.
-    #[cfg(test)]
-    Off,
-    /// Exactly these cache slots and staging layers, no admission.
-    #[cfg(test)]
-    Slots { cache: [usize; 2], staging: usize },
     /// Admission at load and at every turn start, limits from the env.
     Admit,
     /// `Admit` with these limits.
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     AdmitWith(Limits),
 }
 
@@ -1872,19 +1892,22 @@ pub fn check_auto_dfly2_fit(
     }
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 thread_local! {
     /// The host reading the admission sees on this thread instead of the
     /// real one.
-    pub(super) static TEST_HOST: std::cell::Cell<Option<(HostMemory, u64)>> =
+    #[doc(hidden)]
+    pub static TEST_HOST: std::cell::Cell<Option<(HostMemory, u64)>> =
         const { std::cell::Cell::new(None) };
     /// The MLX free pool the re-admission sees on this thread instead of the
     /// real one.
-    pub(super) static TEST_POOL: std::cell::Cell<Option<u64>> =
+    #[doc(hidden)]
+    pub static TEST_POOL: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
     /// The host's purgeable count a turn start reads before its flip to
     /// non-volatile on this thread instead of the real one.
-    pub(super) static TEST_BEFORE_FLIP: std::cell::Cell<Option<u64>> =
+    #[doc(hidden)]
+    pub static TEST_BEFORE_FLIP: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -1896,7 +1919,7 @@ pub fn capped_ws(ws: u64, max_memory: Option<u64>) -> u64 {
 /// Host memory and the Metal working set for an admission, capped at
 /// `max_memory`.
 fn host_reading(max_memory: Option<u64>) -> Result<(HostMemory, u64)> {
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     if let Some((h, ws)) = TEST_HOST.with(std::cell::Cell::get) {
         return Ok((h, capped_ws(ws, max_memory)));
     }
@@ -1906,7 +1929,7 @@ fn host_reading(max_memory: Option<u64>) -> Result<(HostMemory, u64)> {
 
 /// The host's purgeable count right before a turn start's flip.
 fn purgeable_before_flip(max_memory: Option<u64>) -> Result<u64> {
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     if let Some(p) = TEST_BEFORE_FLIP.with(std::cell::Cell::get) {
         return Ok(p);
     }
@@ -1915,7 +1938,7 @@ fn purgeable_before_flip(max_memory: Option<u64>) -> Result<u64> {
 
 /// The MLX free-buffer pool (process-wide).
 fn free_pool() -> u64 {
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     if let Some(f) = TEST_POOL.with(std::cell::Cell::get) {
         return f;
     }
@@ -2053,7 +2076,18 @@ pub struct DirectPromotion {
 }
 
 impl DirectPromotion {
+    #[cfg(not(feature = "test-hooks"))]
     fn direct_expert_bytes(&self, classes: &Classes) -> u64 {
+        self.direct_expert_bytes_inner(classes)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn direct_expert_bytes(&self, classes: &Classes) -> u64 {
+        self.direct_expert_bytes_inner(classes)
+    }
+
+    fn direct_expert_bytes_inner(&self, classes: &Classes) -> u64 {
         let n = self.n_experts as u64;
         (classes.layers[0] as u64)
             .saturating_mul(n)
@@ -2666,13 +2700,11 @@ impl Store {
                     parse_reserve_override(std::env::var(one_base.reserve_env).ok().as_deref());
                 (Some(l), ov)
             }
-            #[cfg(test)]
+            #[cfg(feature = "test-hooks")]
             CachePlan::AdmitWith(l) => {
                 let ov = (l.reserve != crate::moe_stream::budget::RESERVE).then_some(l.reserve);
                 (Some(*l), ov)
             }
-            #[cfg(test)]
-            CachePlan::Off | CachePlan::Slots { .. } => (None, None),
         };
         let Some(limits) = limits else {
             return Ok(AutoDfly2Fit::Fits);
@@ -2758,13 +2790,11 @@ impl Store {
                     parse_reserve_override(std::env::var(one_lane.reserve_env).ok().as_deref());
                 (Some(l), ov)
             }
-            #[cfg(test)]
+            #[cfg(feature = "test-hooks")]
             CachePlan::AdmitWith(l) => {
                 let ov = (l.reserve != crate::moe_stream::budget::RESERVE).then_some(l.reserve);
                 (Some(*l), ov)
             }
-            #[cfg(test)]
-            CachePlan::Off | CachePlan::Slots { .. } => (None, None),
         };
         let smallest = CHUNKS[CHUNKS.len() - 1];
         enum BankInit {
@@ -3186,18 +3216,6 @@ impl Store {
                         }
                     }
                 }
-                #[cfg(test)]
-                (None, CachePlan::Slots { cache, staging }) => (
-                    want,
-                    max_ctx,
-                    smallest.min(max_ctx),
-                    None,
-                    None,
-                    BankInit::Streamed {
-                        cache: *cache,
-                        staging: *staging,
-                    },
-                ),
                 _ => (
                     want,
                     max_ctx,
@@ -3455,7 +3473,18 @@ impl Store {
     }
 }
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn unchanged_since_open(shards: &ShardSet) -> Result<()> {
+    unchanged_since_open_inner(shards)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn unchanged_since_open(shards: &ShardSet) -> Result<()> {
+    unchanged_since_open_inner(shards)
+}
+
+fn unchanged_since_open_inner(shards: &ShardSet) -> Result<()> {
     shards.recheck().map_err(|e| {
         Error::from_reason(format!(
             "Hy4 load: {}; the GGUF changed during the load; retry the load",
@@ -3463,6 +3492,3 @@ pub(crate) fn unchanged_since_open(shards: &ShardSet) -> Result<()> {
         ))
     })
 }
-
-#[cfg(test)]
-mod tests;

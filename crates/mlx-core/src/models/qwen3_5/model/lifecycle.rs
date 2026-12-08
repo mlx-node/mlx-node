@@ -6,35 +6,35 @@ use super::*;
 
 // Test seam: the pool's planes guard refuses the planes whatever the ledger
 // says.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
-    pub(crate) static PLANES_GUARD_REFUSES: std::cell::Cell<bool> =
+    pub static PLANES_GUARD_REFUSES: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
 
 /// One sequence's recurrent cells lent out of the model by
 /// [`Qwen35Inner::lend_scheduled_recurrent`]. Dropping it instead of
 /// returning it loses the sequence's cells.
-pub(crate) struct LentRecurrent {
-    pub(crate) seq: SeqId,
-    pub(crate) caches: Vec<Qwen3_5LayerCache>,
+pub struct LentRecurrent {
+    pub seq: SeqId,
+    pub caches: Vec<Qwen3_5LayerCache>,
     active: bool,
 }
 
 impl Qwen35Inner {
     /// Create a new dense Qwen35Inner with the given configuration.
-    pub(crate) fn new(config: Qwen3_5Config) -> Result<Self> {
+    pub fn new(config: Qwen3_5Config) -> Result<Self> {
         Self::new_with_moe(config, None)
     }
 
     /// Create a new MoE Qwen35Inner from a `Qwen3_5MoeConfig`.
-    pub(crate) fn new_moe(config: crate::models::qwen3_5_moe::Qwen3_5MoeConfig) -> Result<Self> {
+    pub fn new_moe(config: crate::models::qwen3_5_moe::Qwen3_5MoeConfig) -> Result<Self> {
         let (base, moe) = config.split();
         Self::new_with_moe(base, Some(moe))
     }
 
     /// Create a new Qwen35Inner with optional MoE parameters.
-    pub(crate) fn new_with_moe(
+    pub fn new_with_moe(
         config: Qwen3_5Config,
         moe: Option<crate::models::qwen3_5::config::Qwen35MoeParams>,
     ) -> Result<Self> {
@@ -181,17 +181,17 @@ impl Qwen35Inner {
         })
     }
 
-    pub(crate) fn is_moe(&self) -> bool {
+    pub fn is_moe(&self) -> bool {
         self.moe_config.is_some()
     }
 
-    pub(crate) fn moe_config(&self) -> Option<crate::models::qwen3_5_moe::Qwen3_5MoeConfig> {
+    pub fn moe_config(&self) -> Option<crate::models::qwen3_5_moe::Qwen3_5MoeConfig> {
         self.moe_config
             .as_ref()
             .map(|moe| moe.to_moe_config(&self.config))
     }
 
-    pub(crate) fn family_name(&self) -> &'static str {
+    pub fn family_name(&self) -> &'static str {
         if self.is_moe() {
             "qwen3_5_moe"
         } else {
@@ -199,7 +199,7 @@ impl Qwen35Inner {
         }
     }
 
-    pub(crate) fn log_label(&self) -> &'static str {
+    pub fn log_label(&self) -> &'static str {
         if self.is_moe() {
             "Qwen3.5 MoE"
         } else {
@@ -212,7 +212,7 @@ impl Qwen35Inner {
     /// the runway and grows by extents toward the plan's ceiling. A load
     /// without a pool (a CLEF decision model, a load off Metal) plans its
     /// footprint only. Runs inside the process-wide pool-growth lock.
-    pub(crate) fn initialize_paged_adapter(&mut self) -> Result<()> {
+    pub fn initialize_paged_adapter(&mut self) -> Result<()> {
         if self.paged_adapter.is_some() {
             return Ok(());
         }
@@ -353,7 +353,7 @@ impl Qwen35Inner {
             let kept = without.map_err(|error| error.reason).and_then(|without| {
                 crate::models::qwen3_5::load_plan::planes_ledger(planes_bytes, with, &without)
             });
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             let kept = if PLANES_GUARD_REFUSES.with(std::cell::Cell::get) {
                 Err("refused by the test seam".to_string())
             } else {
@@ -485,7 +485,7 @@ impl Qwen35Inner {
     /// Attach every tensor of `plan` to its projection from `arrays`, the
     /// import's planes by key. A planned tensor that does not attach, or an
     /// array no tensor plans, fails the load.
-    pub(crate) fn attach_planes(
+    pub fn attach_planes(
         &mut self,
         plan: &crate::utils::gguf_planes::PlanesPlan,
         mut arrays: HashMap<String, MxArray>,
@@ -527,7 +527,7 @@ impl Qwen35Inner {
     }
 
     /// Every attached planes array with its planned tensor, in layer order.
-    pub(crate) fn attached_planes(&self) -> Vec<&crate::models::quantized_linear::AttachedPlanes> {
+    pub fn attached_planes(&self) -> Vec<&crate::models::quantized_linear::AttachedPlanes> {
         use crate::models::qwen3_5::decoder_layer::AttentionType;
         let mut out = Vec::new();
         for layer in &self.layers {
@@ -540,7 +540,7 @@ impl Qwen35Inner {
         out
     }
 
-    pub(crate) fn attached_planes_bytes(&self) -> u64 {
+    pub fn attached_planes_bytes(&self) -> u64 {
         self.attached_planes()
             .iter()
             .map(|p| p.array.nbytes() as u64)
@@ -549,7 +549,7 @@ impl Qwen35Inner {
 
     /// The plan of what is attached now, on the load's walk: the source of
     /// the planes part of the state store identity.
-    pub(crate) fn attached_planes_plan(&self) -> crate::utils::gguf_planes::PlanesPlan {
+    pub fn attached_planes_plan(&self) -> crate::utils::gguf_planes::PlanesPlan {
         crate::utils::gguf_planes::PlanesPlan {
             tensors: self
                 .attached_planes()
@@ -566,7 +566,7 @@ impl Qwen35Inner {
     }
 
     /// Drop every projection's planes; returns their bytes.
-    pub(crate) fn detach_planes(&mut self) -> u64 {
+    pub fn detach_planes(&mut self) -> u64 {
         use crate::models::qwen3_5::decoder_layer::AttentionType;
         let mut bytes = 0;
         for layer in &mut self.layers {
@@ -591,7 +591,7 @@ impl Qwen35Inner {
     /// identity is read only after `materialize_weights` (the `weights`
     /// witness) and only while `guard` and `draft_files` show the files
     /// unchanged.
-    pub(crate) fn build_disk_tier_context(
+    pub fn build_disk_tier_context(
         &mut self,
         files: crate::cold_tier::CheckpointFiles<'_>,
         draft_files: Option<&crate::models::qwen3_5::dflash2_state::disk::DraftLoadGuard<'_>>,
@@ -668,7 +668,7 @@ impl Qwen35Inner {
     /// `fused_step_deferred`), so a pool load refuses an off-contract GDN layer
     /// before its first prefill. Dense loads without a pool use the eager flat
     /// lane; MoE DFlash2 currently requires Metal (`supports_moe_dflash2`).
-    pub(crate) fn require_dflash2_pool(&self) -> Result<()> {
+    pub fn require_dflash2_pool(&self) -> Result<()> {
         if self.is_moe() {
             if self.dflash2.is_some()
                 && !crate::engine::persistence::compiled_forward_backend_available()
@@ -722,18 +722,18 @@ impl Qwen35Inner {
     /// pool installed by a test), the pool's blocks after one recurrent cell;
     /// without a pool (off Metal), the served window. All at most the
     /// context cap.
-    pub(crate) fn pool_context_limit(&self) -> u32 {
+    pub fn pool_context_limit(&self) -> u32 {
         self.pool_lane_limit().min(self.context_cap())
     }
 
     /// What the plan's YaRN or native window prices.
-    pub(crate) fn served_context(&self) -> u32 {
+    pub fn served_context(&self) -> u32 {
         self.config.served_context_tokens()
     }
 
     /// The context every turn may hold: `--max-context`, else the served
     /// window.
-    pub(crate) fn context_cap(&self) -> u32 {
+    pub fn context_cap(&self) -> u32 {
         self.max_context.unwrap_or_else(|| self.served_context())
     }
 
@@ -759,7 +759,7 @@ impl Qwen35Inner {
 
     /// `(trained, pool window, pool blocks, block size)`. Every turn clamps
     /// on the pool window.
-    pub(crate) fn paged_context_limits(&self) -> (u32, u32, u32, u32) {
+    pub fn paged_context_limits(&self) -> (u32, u32, u32, u32) {
         let (blocks, block_size) = self.paged_adapter.as_ref().map_or((0, 0), |adapter| {
             (adapter.block_capacity(), adapter.block_size())
         });
@@ -771,9 +771,7 @@ impl Qwen35Inner {
         )
     }
 
-    pub(crate) fn context_limits_snapshot(
-        &self,
-    ) -> crate::models::qwen3_5::model::Qwen3_5ContextLimits {
+    pub fn context_limits_snapshot(&self) -> crate::models::qwen3_5::model::Qwen3_5ContextLimits {
         let kv_format = match self.paged_adapter.as_ref() {
             Some(adapter) => match adapter.layer_kv_pool().cache_dtype() {
                 mlx_paged_attn::metal::MetalDtype::Int8 => crate::transformer::KvFormat::Int8,
@@ -800,7 +798,7 @@ impl Qwen35Inner {
     /// The context limits a load publishes, once its memory passed the
     /// plan's audit. Runs after the paged pool is registered with the
     /// cache-limit coordinator.
-    pub(crate) fn finish_load_limits(
+    pub fn finish_load_limits(
         &mut self,
     ) -> Result<crate::models::qwen3_5::model::Qwen3_5ContextLimits> {
         if let Some(plan) = self.memory_plan.as_ref() {
@@ -820,7 +818,7 @@ impl Qwen35Inner {
         Ok(self.context_limits_snapshot())
     }
 
-    pub(super) fn preflight_paged_context(
+    pub fn preflight_paged_context(
         &self,
         prompt_tokens: usize,
         params: &mut engine::ChatParams,
@@ -840,13 +838,13 @@ impl Qwen35Inner {
 
     /// Store the checkpoint's parsed `generation_config.json` defaults.
     /// Called once at load time after construction.
-    pub(crate) fn set_gen_defaults(&mut self, defaults: crate::engine::ModelGenerationDefaults) {
+    pub fn set_gen_defaults(&mut self, defaults: crate::engine::ModelGenerationDefaults) {
         self.gen_defaults = defaults;
     }
 
     /// Release the dense K-quant copies a DFlash2 turn used for prefill and
     /// verification, returning every projection to packed-only residency.
-    pub(crate) fn clear_cuda_dense_prefill(&mut self) {
+    pub fn clear_cuda_dense_prefill(&mut self) {
         for layer in &self.layers {
             layer.clear_cuda_dense_prefill();
         }
@@ -856,7 +854,7 @@ impl Qwen35Inner {
     }
 
     /// Initialize KV caches.
-    pub(crate) fn init_caches_sync(&mut self) -> Result<()> {
+    pub fn init_caches_sync(&mut self) -> Result<()> {
         self.caches = Some(fresh_dense_layer_caches(&self.config));
         self.scheduled_recurrent =
             RecurrentStateTable::new(self.scheduled_recurrent.max_live_units());
@@ -872,7 +870,7 @@ impl Qwen35Inner {
     }
 
     /// Reset all caches.
-    pub(crate) fn reset_caches_sync(&mut self) -> Result<()> {
+    pub fn reset_caches_sync(&mut self) -> Result<()> {
         if let Some(ref mut caches) = self.caches {
             for cache in caches.iter_mut() {
                 cache.reset();
@@ -908,7 +906,7 @@ impl Qwen35Inner {
     /// sequence (`seq_id != 0`) installs its owner history or takes over
     /// `self.caches`. Idempotent while already parked or while a scheduled
     /// sequence is active.
-    pub(super) fn park_barrier_session_if_needed(&mut self) {
+    pub fn park_barrier_session_if_needed(&mut self) {
         if self.active_scheduled_seq.is_some() || self.parked_barrier_session.is_some() {
             return;
         }
@@ -947,7 +945,7 @@ impl Qwen35Inner {
     /// admission (`execute_chat_barrier` / whole-turn barrier entry). Also
     /// re-activates seq 0 in `paged_adapter` when seq 0 has a live table parked
     /// there so probes and `SessionContinue` see seq 0's intact session.
-    pub(super) fn restore_barrier_session_if_parked(&mut self) {
+    pub fn restore_barrier_session_if_parked(&mut self) {
         if self.active_scheduled_seq.is_some() {
             let _ = self.park_active_scheduled_recurrent();
         }
@@ -975,7 +973,7 @@ impl Qwen35Inner {
     /// Move the serially active request's GDN state back to the request table.
     /// Full-attention slots are empty placeholders; their K/V remains in the
     /// paged adapter and is never copied here.
-    pub(super) fn park_active_scheduled_recurrent(&mut self) -> Result<()> {
+    pub fn park_active_scheduled_recurrent(&mut self) -> Result<()> {
         let Some(seq_id) = self.active_scheduled_seq else {
             return Ok(());
         };
@@ -1001,11 +999,11 @@ impl Qwen35Inner {
         Ok(())
     }
 
-    pub(super) fn scheduled_recurrent_units(&self) -> usize {
+    pub fn scheduled_recurrent_units(&self) -> usize {
         self.scheduled_recurrent.live_len() + usize::from(self.active_scheduled_seq.is_some())
     }
 
-    pub(super) fn scheduled_recurrent_bytes(&self) -> u64 {
+    pub fn scheduled_recurrent_bytes(&self) -> u64 {
         let active_bytes = if self.active_scheduled_seq.is_some() {
             self.config.recurrent_state_bytes()
         } else {
@@ -1016,27 +1014,27 @@ impl Qwen35Inner {
             .saturating_add(active_bytes)
     }
 
-    pub(super) fn has_scheduled_recurrent(&self, seq_id: SeqId) -> bool {
+    pub fn has_scheduled_recurrent(&self, seq_id: SeqId) -> bool {
         self.active_scheduled_seq == Some(seq_id) || self.scheduled_recurrent.contains_live(seq_id)
     }
 
-    pub(super) fn can_activate_scheduled_recurrent(&self, seq_id: SeqId) -> bool {
+    pub fn can_activate_scheduled_recurrent(&self, seq_id: SeqId) -> bool {
         self.has_scheduled_recurrent(seq_id)
             || self.scheduled_recurrent_units() < self.scheduled_recurrent.max_live_units()
     }
 
     /// The decode lanes this load runs: the plan's grant.
-    pub(crate) fn scheduled_lanes(&self) -> u32 {
+    pub fn scheduled_lanes(&self) -> u32 {
         self.scheduled_recurrent.max_live_units() as u32
     }
 
     /// Stands in for a plan that granted `lanes` decode lanes.
-    #[cfg(test)]
-    pub(crate) fn grant_scheduled_lanes(&mut self, lanes: usize) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn grant_scheduled_lanes(&mut self, lanes: usize) {
         self.scheduled_recurrent.set_max_live_units(lanes);
     }
 
-    pub(super) fn activate_scheduled_recurrent(&mut self, seq_id: SeqId) -> Result<()> {
+    pub fn activate_scheduled_recurrent(&mut self, seq_id: SeqId) -> Result<()> {
         if self.active_scheduled_seq == Some(seq_id) {
             return Ok(());
         }
@@ -1065,7 +1063,7 @@ impl Qwen35Inner {
 
     /// Activate one already-prepared request for the existing scalar
     /// prefill/finalize cores.
-    pub(super) fn activate_paged_seq(&mut self, seq_id: SeqId) -> Result<()> {
+    pub fn activate_paged_seq(&mut self, seq_id: SeqId) -> Result<()> {
         self.paged_adapter
             .as_mut()
             .ok_or_else(|| Error::from_reason("Qwen3.5 paged adapter is unavailable"))?
@@ -1078,7 +1076,7 @@ impl Qwen35Inner {
     /// cells, active or parked; a sequence without cells has nothing to
     /// fold. A failed fold leaves the cells behind their history, so no
     /// live or history-keyed GDN state is reused until a recompute.
-    pub(crate) fn settle_scheduled_lane(&mut self, seq_id: SeqId) {
+    pub fn settle_scheduled_lane(&mut self, seq_id: SeqId) {
         let Some(gdn) = self
             .dflash2_states
             .seq_lanes
@@ -1105,7 +1103,7 @@ impl Qwen35Inner {
 
     /// Whether `seq_id`'s cells can be lent: active with its cells, or
     /// parked.
-    pub(crate) fn can_lend_scheduled_recurrent(&self, seq_id: SeqId) -> bool {
+    pub fn can_lend_scheduled_recurrent(&self, seq_id: SeqId) -> bool {
         if self.active_scheduled_seq == Some(seq_id) {
             return self.caches.is_some();
         }
@@ -1115,7 +1113,7 @@ impl Qwen35Inner {
     /// `seq_id`'s cells out whole, so several sequences' cells are reachable
     /// at once; the active sequence stays active. `None` without cells.
     /// Every lent set goes back through [`Self::return_lent_recurrent`].
-    pub(crate) fn lend_scheduled_recurrent(&mut self, seq_id: SeqId) -> Option<LentRecurrent> {
+    pub fn lend_scheduled_recurrent(&mut self, seq_id: SeqId) -> Option<LentRecurrent> {
         if self.active_scheduled_seq == Some(seq_id) {
             return self.caches.take().map(|caches| LentRecurrent {
                 seq: seq_id,
@@ -1134,7 +1132,7 @@ impl Qwen35Inner {
 
     /// Puts every set of `lent` back where it was lent from; all go back
     /// before the first failure is returned.
-    pub(crate) fn return_lent_recurrent(&mut self, lent: Vec<LentRecurrent>) -> Result<()> {
+    pub fn return_lent_recurrent(&mut self, lent: Vec<LentRecurrent>) -> Result<()> {
         let bytes = self.config.recurrent_state_bytes();
         let mut failure = None;
         for lane in lent {
@@ -1157,7 +1155,7 @@ impl Qwen35Inner {
         failure.map_or(Ok(()), Err)
     }
 
-    pub(super) fn release_scheduled_recurrent_for(&mut self, seq_id: SeqId) {
+    pub fn release_scheduled_recurrent_for(&mut self, seq_id: SeqId) {
         crate::models::qwen3_5::scheduled_dflash2::end_lane(self, seq_id);
         self.scheduled_mtp.release(seq_id);
         if let Some(cp) = self
@@ -1238,7 +1236,7 @@ impl Qwen35Inner {
     /// Full-attention layers issue one paged gather over all rows; GDN layers
     /// stack the two request-local arrays, execute once over `[N,1,H]`, then
     /// scatter the replacement arrays back to their sequence entries.
-    pub(super) fn validate_scheduled_decode_residency(&self, rows: &[(SeqId, u32)]) -> Result<()> {
+    pub fn validate_scheduled_decode_residency(&self, rows: &[(SeqId, u32)]) -> Result<()> {
         if self.config.recurrent_state_bytes() == 0 {
             return Ok(());
         }
@@ -1252,7 +1250,7 @@ impl Qwen35Inner {
         Ok(())
     }
 
-    pub(super) fn scheduled_decode_recurrent_snapshots(
+    pub fn scheduled_decode_recurrent_snapshots(
         &self,
         rows: &[(SeqId, u32)],
     ) -> Result<Vec<(SeqId, Vec<Qwen3_5LayerCache>)>> {
@@ -1279,10 +1277,7 @@ impl Qwen35Inner {
             .collect()
     }
 
-    pub(super) fn run_paged_decode_step_batched(
-        &mut self,
-        rows: &[(SeqId, u32)],
-    ) -> Result<MxArray> {
+    pub fn run_paged_decode_step_batched(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
         if rows.is_empty() {
             return Err(Error::from_reason(
                 "Qwen3.5 batched decode requires at least one row",
@@ -1420,7 +1415,7 @@ impl Qwen35Inner {
     /// one-row [`Self::run_paged_decode_step_batched`]), so its logits and
     /// cells are those. Returns the logits and the cells before the
     /// forward.
-    pub(crate) fn run_recorded_decode_row(
+    pub fn run_recorded_decode_row(
         &mut self,
         seq_id: SeqId,
         token: u32,
@@ -1446,7 +1441,7 @@ impl Qwen35Inner {
     }
 
     /// Puts `cells` back as `seq_id`'s recurrent cells, active or parked.
-    pub(crate) fn reinstate_scheduled_recurrent(
+    pub fn reinstate_scheduled_recurrent(
         &mut self,
         seq_id: SeqId,
         cells: Vec<Qwen3_5LayerCache>,
@@ -1468,7 +1463,7 @@ impl Qwen35Inner {
     /// Drops the live draft window: a site that moves the live request or
     /// caches without taps leaves it behind. Splash releases a lane at its
     /// end; the next turn resumes from the parked replay point.
-    pub(crate) fn drop_live_dflash2_window(&mut self, site: &'static str) {
+    pub fn drop_live_dflash2_window(&mut self, site: &'static str) {
         self.dflash2_context = None;
         self.dflash2_turn_state = None;
         self.dflash2_prefix.note_drop(
@@ -1478,14 +1473,14 @@ impl Qwen35Inner {
     }
 
     /// Fresh per-layer caches for a parked DFlash2 state's install.
-    pub(crate) fn fresh_dflash2_layer_caches(&self) -> Vec<Qwen3_5LayerCache> {
+    pub fn fresh_dflash2_layer_caches(&self) -> Vec<Qwen3_5LayerCache> {
         fresh_dense_layer_caches(&self.config)
     }
 
     /// Puts the lane at a parked DFlash2 state's text lineage (Splash
     /// `QwenStateStorage::restore`): an image delta or image keys of an
     /// earlier turn would rotate or key the resumed text wrongly.
-    pub(crate) fn adopt_parked_dflash2_state(
+    pub fn adopt_parked_dflash2_state(
         &mut self,
         caches: Vec<Qwen3_5LayerCache>,
         window: crate::models::qwen3_5::dflash2::DFlash2ContextCache,
@@ -1507,13 +1502,13 @@ impl Qwen35Inner {
     }
 
     /// The live GDN state agrees with its tokens.
-    pub(crate) fn dflash2_replay_state_exact(&self) -> bool {
+    pub fn dflash2_replay_state_exact(&self) -> bool {
         !self.paged_gdn_state_dirty
     }
 
     /// The lane's draft ring and context window go to the idle lane (Splash
     /// `QwenStateStorage::releaseLane`).
-    pub(crate) fn idle_dflash2_lane(&mut self) {
+    pub fn idle_dflash2_lane(&mut self) {
         let ring = self.dflash2_context.take();
         self.dflash2_states.idle_lane.give_ring(ring);
         let turn = self.dflash2_turn_state.take();
@@ -1574,7 +1569,7 @@ impl Qwen35Inner {
     /// continue a session whose K/V and recurrent state no longer agree. Keep
     /// content-addressed full blocks in the allocator, but invalidate every
     /// model-local live-session signal and recurrent checkpoint.
-    pub(super) fn discard_dense_paged_session(&mut self) {
+    pub fn discard_dense_paged_session(&mut self) {
         if let Some(adapter) = self.paged_adapter.as_mut()
             && let Err(release_error) = adapter.release_request()
         {
@@ -1602,7 +1597,7 @@ impl Qwen35Inner {
         self.clear_reuse_state();
     }
 
-    pub(super) fn invalidate_dense_paged_session(&mut self, context: &str) {
+    pub fn invalidate_dense_paged_session(&mut self, context: &str) {
         if context == "generic paged turn abort" {
             // `PagedBackend::abort_paged_turn` runs on expected load-time
             // warmup and client cancellations as well as error paths (where
@@ -1632,7 +1627,7 @@ impl Qwen35Inner {
     /// stale checkpoint) and [`Self::prepare_dense_gdn_prefix_state`] (next
     /// turn falls to a recompute arm); the adapter K/V itself stays —
     /// content-addressed prefix reuse is unaffected by a GDN-side skew.
-    pub(super) fn check_dense_paged_frontier(&mut self, history_len: usize, context: &str) {
+    pub fn check_dense_paged_frontier(&mut self, history_len: usize, context: &str) {
         let Some(adapter) = self.paged_adapter.as_ref() else {
             return;
         };
@@ -1663,7 +1658,7 @@ impl Qwen35Inner {
     /// `expected_history_len` is the drop-last history length the caller is
     /// about to publish; the frontier check runs here because these cores set
     /// `cached_token_history` only after finalization returns.
-    pub(super) fn finalize_dense_manual_paged_turn(
+    pub fn finalize_dense_manual_paged_turn(
         &mut self,
         image_token_positions: &[(u32, u64)],
         cache_salt: u64,
@@ -1703,7 +1698,7 @@ impl Qwen35Inner {
     /// their image-conditioned K/V was not kept live or registered. Drop every
     /// live-session signal here and leave a latch for `save_paged_history` to
     /// consume without publishing.
-    pub(super) fn downgrade_failed_paged_finalize(&mut self, error: &str) {
+    pub fn downgrade_failed_paged_finalize(&mut self, error: &str) {
         tracing::warn!(
             target: "mlx_core::qwen3_5::paged",
             "paged adapter finalization failed; invalidating the dense session: {error}",
@@ -1720,7 +1715,7 @@ impl Qwen35Inner {
     /// captured weights: tapes must be invalidated when the weights go away
     /// (drop) or change (training updates), or a later call silently replays
     /// the stale constants.
-    pub(super) fn erase_compiled_verifies(&self) {
+    pub fn erase_compiled_verifies(&self) {
         crate::compiled_graph::erase_compiled_graphs_matching(
             forward::COMPILED_DECIDE_ERASE_MASK,
             forward::COMPILED_DECIDE_TAG | ((self.model_id & 0x00FF_FFFF) << 8),
@@ -1737,7 +1732,7 @@ impl Drop for Qwen35Inner {
 
 /// The cold-tier fingerprint's config input: the config, the GDN geometry
 /// and, with YaRN only, Splash `persistentCacheNamespace`'s rope line.
-pub(crate) fn cold_tier_config_json<C: serde::Serialize>(
+pub fn cold_tier_config_json<C: serde::Serialize>(
     config: &C,
     scaling: &crate::nn::rope_scaling::RopeScaling,
     geometry: &[u8],
@@ -1779,7 +1774,7 @@ impl Qwen35Inner {
     }
 
     /// Save model weights and configuration to a directory (synchronous).
-    pub(crate) fn save_model_sync(&self, save_path: &str) -> Result<()> {
+    pub fn save_model_sync(&self, save_path: &str) -> Result<()> {
         use crate::models::qwen3_5::decoder_layer::{AttentionType, MLPType};
 
         if let Some(component) = self.first_quantized_save_component() {
@@ -2045,7 +2040,7 @@ impl Qwen35Inner {
     }
 
     /// Set the tokenizer.
-    pub(crate) fn set_tokenizer(&mut self, tokenizer: Arc<Qwen3Tokenizer>) {
+    pub fn set_tokenizer(&mut self, tokenizer: Arc<Qwen3Tokenizer>) {
         self.tokenizer = Some(tokenizer);
     }
 
@@ -2063,7 +2058,7 @@ impl Qwen35Inner {
     /// also goes through `self.rope` unconditionally. Both paths share
     /// the same RoPE on text-only inputs, so byte-equal parity holds
     /// on VLM checkpoints provided no images are passed.
-    pub(crate) fn set_vision_encoder(&mut self, enc: QwenVisionEncoder) -> Result<()> {
+    pub fn set_vision_encoder(&mut self, enc: QwenVisionEncoder) -> Result<()> {
         self.vision_encoder = Some(Arc::new(enc));
         self.vision_cache = Arc::new(Mutex::new(VisionCacheInner::new()));
         self.clairic_cache.clear();
@@ -2071,21 +2066,21 @@ impl Qwen35Inner {
     }
 
     /// Set the image processor.
-    pub(crate) fn set_image_processor(&mut self, proc: QwenImageProcessor) {
+    pub fn set_image_processor(&mut self, proc: QwenImageProcessor) {
         self.image_processor = Some(Arc::new(proc));
         self.vision_cache = Arc::new(Mutex::new(VisionCacheInner::new()));
         self.clairic_cache.clear();
     }
 
     /// Set spatial merge size.
-    pub(crate) fn set_spatial_merge_size(&mut self, size: i32) {
+    pub fn set_spatial_merge_size(&mut self, size: i32) {
         self.spatial_merge_size = Some(size);
         self.vision_cache = Arc::new(Mutex::new(VisionCacheInner::new()));
         self.clairic_cache.clear();
     }
 
     /// Initialize M-RoPE on all full attention layers (VLM mode).
-    pub(crate) fn init_mrope_layers(
+    pub fn init_mrope_layers(
         &mut self,
         mrope_section: Vec<i32>,
         rope_theta: f64,
@@ -2111,10 +2106,7 @@ impl Qwen35Inner {
     }
 
     /// Set the rotary position embedding mode on all decoder layers.
-    pub(crate) fn set_rope_mode_layers(
-        &mut self,
-        mode: crate::models::qwen3_5::attention::RopeMode,
-    ) {
+    pub fn set_rope_mode_layers(&mut self, mode: crate::models::qwen3_5::attention::RopeMode) {
         for layer in self.layers.iter_mut() {
             layer.set_rope_mode(mode);
         }

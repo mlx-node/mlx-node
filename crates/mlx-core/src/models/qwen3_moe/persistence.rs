@@ -618,7 +618,24 @@ fn build_inner_from_params(
 /// With `preload_input`, `path` is the GGUF's native asset directory (with
 /// reconstructed `config.json`, `tokenizer.json`, `generation_config.json`)
 /// and tensors stream directly out of the `.gguf` file(s).
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn load_inner(
+    path: &Path,
+    preload_input: Option<PreloadInput>,
+) -> Result<(Qwen3MoeInner, Option<Arc<Qwen3Tokenizer>>, u64, u64)> {
+    load_inner_impl(path, preload_input)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn load_inner(
+    path: &Path,
+    preload_input: Option<PreloadInput>,
+) -> Result<(Qwen3MoeInner, Option<Arc<Qwen3Tokenizer>>, u64, u64)> {
+    load_inner_impl(path, preload_input)
+}
+
+fn load_inner_impl(
     path: &Path,
     preload_input: Option<PreloadInput>,
 ) -> Result<(Qwen3MoeInner, Option<Arc<Qwen3Tokenizer>>, u64, u64)> {
@@ -730,7 +747,7 @@ pub(crate) async fn load_with_thread(model_path: &str) -> Result<Qwen3MoeModel> 
 
 /// Load a `Qwen3MoeModel` from an already-resolved [`CheckpointSource`].
 /// The caller releases `source`'s lease if loading fails.
-pub(crate) async fn load_with_source(source: &CheckpointSource) -> Result<Qwen3MoeModel> {
+pub async fn load_with_source(source: &CheckpointSource) -> Result<Qwen3MoeModel> {
     let model_assets_path = source.asset_dir().to_string_lossy().into_owned();
     let model_path = model_assets_path.clone();
     let preload_input = match source {

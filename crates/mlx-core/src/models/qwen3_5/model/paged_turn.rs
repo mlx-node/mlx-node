@@ -19,7 +19,7 @@ impl Qwen35Inner {
     /// `Ordinary` image-keyed states (GDN + `DraftContextWindow`) are
     /// published covering all full blocks of `prompt + reply`.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn vision_paged_turn_core(
+    pub fn vision_paged_turn_core(
         &mut self,
         tokens: Vec<u32>,
         images: &[Vec<u8>],
@@ -765,9 +765,9 @@ impl Qwen35Inner {
     /// The image prefill of `expanded_tokens` from `cached`, whose blocks
     /// carry `extra_keys`: its chunks reach the turn's state points
     /// ([`crate::models::qwen3_5::dflash2_turn::image_lane_prefill_with_options`]).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn vlm_lane_prefill(
+    pub fn vlm_lane_prefill(
         &mut self,
         expanded_tokens: &[u32],
         extra_keys: &[Vec<u64>],

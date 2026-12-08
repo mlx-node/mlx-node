@@ -17,13 +17,13 @@ use napi::bindgen_prelude::*;
 /// computed once when expert weights are loaded or tiled (no env vars, no
 /// activation tensor).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RoutedGroupedStatic {
+pub struct RoutedGroupedStatic {
     /// Expected activation hidden dimension (`>= 256`, multiple of 256).
-    pub(crate) expected_hidden: i64,
+    pub expected_hidden: i64,
     /// Static half of `skip_for_t64_m1`: `H % 512 == 0`, `I % 512 == 0`, and
     /// all three routed projections are in `@t64` layout. When `false` (e.g.
     /// Qwen3-30B-A3B `I = 768`), `MLX_MOE_T64_M1` is never queried at runtime.
-    pub(crate) exact_m1: bool,
+    pub exact_m1: bool,
 }
 
 impl SwitchGLU {
@@ -43,7 +43,18 @@ impl SwitchGLU {
     /// validates `routed_grouped_geometry()` and `@t64` M=1 divisibility with
     /// no env-var reads and no activation tensor. Cache this on the owning MoE
     /// block and refresh it whenever the expert weights are tiled or replaced.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn routed_grouped_static(&self) -> Result<Option<RoutedGroupedStatic>> {
+        self.routed_grouped_static_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn routed_grouped_static(&self) -> Result<Option<RoutedGroupedStatic>> {
+        self.routed_grouped_static_inner()
+    }
+
+    fn routed_grouped_static_inner(&self) -> Result<Option<RoutedGroupedStatic>> {
         let Some((_, hidden, intermediate)) = self.routed_grouped_geometry()? else {
             return Ok(None);
         };
@@ -58,8 +69,15 @@ impl SwitchGLU {
 
     /// Boolean static weight-only compatibility check for
     /// `mlx_splash_moe_routed` (no env vars, no activation tensor).
+    #[cfg(not(feature = "test-hooks"))]
     #[allow(dead_code)]
     pub(crate) fn routed_grouped_static_compatible(&self) -> Result<bool> {
+        Ok(self.routed_grouped_static()?.is_some())
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn routed_grouped_static_compatible(&self) -> Result<bool> {
         Ok(self.routed_grouped_static()?.is_some())
     }
 
@@ -70,7 +88,28 @@ impl SwitchGLU {
     /// `mlx_splash_moe_available()` check so `MLX_SPLASH_MOE=0` remains
     /// toggleable at runtime, and only reads `MLX_MOE_T64_M1` when
     /// `rows == 1 && info.exact_m1`.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn supports_grouped_routed_fast_dims(
+        static_info: Option<RoutedGroupedStatic>,
+        rows: i64,
+        hidden: i64,
+        x_dtype: DType,
+    ) -> bool {
+        Self::supports_grouped_routed_fast_dims_inner(static_info, rows, hidden, x_dtype)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn supports_grouped_routed_fast_dims(
+        static_info: Option<RoutedGroupedStatic>,
+        rows: i64,
+        hidden: i64,
+        x_dtype: DType,
+    ) -> bool {
+        Self::supports_grouped_routed_fast_dims_inner(static_info, rows, hidden, x_dtype)
+    }
+
+    fn supports_grouped_routed_fast_dims_inner(
         static_info: Option<RoutedGroupedStatic>,
         rows: i64,
         hidden: i64,
@@ -94,8 +133,28 @@ impl SwitchGLU {
 
     /// Fast runtime eligibility check for `mlx_splash_moe_routed` using a
     /// cached [`RoutedGroupedStatic`] snapshot and a 2D activation tensor `x`.
+    #[cfg(not(feature = "test-hooks"))]
     #[allow(dead_code)]
     pub(crate) fn supports_grouped_routed_fast(
+        &self,
+        static_info: Option<RoutedGroupedStatic>,
+        x: &MxArray,
+    ) -> Result<bool> {
+        self.supports_grouped_routed_fast_inner(static_info, x)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn supports_grouped_routed_fast(
+        &self,
+        static_info: Option<RoutedGroupedStatic>,
+        x: &MxArray,
+    ) -> Result<bool> {
+        self.supports_grouped_routed_fast_inner(static_info, x)
+    }
+
+    #[allow(dead_code)]
+    fn supports_grouped_routed_fast_inner(
         &self,
         static_info: Option<RoutedGroupedStatic>,
         x: &MxArray,
@@ -118,8 +177,15 @@ impl SwitchGLU {
     /// Routed-only grouped GGUF eligibility (`mlx_splash_moe_routed`): keeps
     /// routing and all three routed projections on the GPU with no shared
     /// expert.
+    #[cfg(not(feature = "test-hooks"))]
     #[allow(dead_code)]
     pub(crate) fn supports_grouped_routed(&self, x: &MxArray) -> Result<bool> {
+        self.supports_grouped_routed_fast(self.routed_grouped_static()?, x)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn supports_grouped_routed(&self, x: &MxArray) -> Result<bool> {
         self.supports_grouped_routed_fast(self.routed_grouped_static()?, x)
     }
 
@@ -137,8 +203,20 @@ impl SwitchGLU {
 
     /// Interleave routed expert projections into Tiled64 layout for the
     /// routed-only grouped GGUF kernel.
+    #[cfg(not(feature = "test-hooks"))]
     #[allow(dead_code)]
     pub(crate) fn tile_grouped_routed_layout(&mut self) -> Result<bool> {
+        self.tile_grouped_routed_layout_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn tile_grouped_routed_layout(&mut self) -> Result<bool> {
+        self.tile_grouped_routed_layout_inner()
+    }
+
+    #[allow(dead_code)]
+    fn tile_grouped_routed_layout_inner(&mut self) -> Result<bool> {
         if !unsafe { mlx_sys::mlx_splash_moe_available() }
             || self.routed_grouped_geometry()?.is_none()
         {
@@ -206,8 +284,34 @@ impl SwitchGLU {
     /// Run fused routed-only grouped K-quant MoE via `mlx_splash_moe_routed`
     /// (11 arrays, or 12 with an optional scalar int32 `row_budget`, and 3
     /// projection format codes).
+    #[cfg(not(feature = "test-hooks"))]
     #[allow(dead_code)]
     pub(crate) fn forward_grouped_routed(
+        &self,
+        x: &MxArray,
+        logits: &MxArray,
+        top_k: i32,
+        normalize: bool,
+        row_budget: Option<&MxArray>,
+    ) -> Result<MxArray> {
+        self.forward_grouped_routed_inner(x, logits, top_k, normalize, row_budget)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn forward_grouped_routed(
+        &self,
+        x: &MxArray,
+        logits: &MxArray,
+        top_k: i32,
+        normalize: bool,
+        row_budget: Option<&MxArray>,
+    ) -> Result<MxArray> {
+        self.forward_grouped_routed_inner(x, logits, top_k, normalize, row_budget)
+    }
+
+    #[allow(dead_code)]
+    fn forward_grouped_routed_inner(
         &self,
         x: &MxArray,
         logits: &MxArray,
@@ -276,7 +380,18 @@ impl SwitchGLU {
 
     /// Validate the three routed projections against the grouped Splash K-quant
     /// contract and return `(experts, hidden, intermediate)` on match.
+    #[cfg(not(feature = "test-hooks"))]
     fn routed_grouped_geometry(&self) -> Result<Option<(i64, i64, i64)>> {
+        self.routed_grouped_geometry_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn routed_grouped_geometry(&self) -> Result<Option<(i64, i64, i64)>> {
+        self.routed_grouped_geometry_inner()
+    }
+
+    fn routed_grouped_geometry_inner(&self) -> Result<Option<(i64, i64, i64)>> {
         let (SwitchProj::Quantized(g), SwitchProj::Quantized(u), SwitchProj::Quantized(d)) =
             (&self.gate_proj, &self.up_proj, &self.down_proj)
         else {
@@ -474,7 +589,7 @@ fn validate_row_budget(budget: &MxArray) -> Result<()> {
     Ok(())
 }
 
-fn grouped_format(mode: &str) -> Option<u32> {
+pub fn grouped_format(mode: &str) -> Option<u32> {
     let (base, tiled) = crate::models::quant_dispatch::split_kquant_layout(mode);
     let bits = match base {
         "q4k" => 4,
@@ -483,234 +598,4 @@ fn grouped_format(mode: &str) -> Option<u32> {
         _ => return None,
     };
     Some(bits | if tiled { 256 } else { 0 })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::moe::{RoutingMode, topk_from_logits};
-
-    fn make_kquant_qsl(
-        experts: i64,
-        n: i64,
-        k: i64,
-        mode: &str,
-        bits: i32,
-        group_size: i32,
-    ) -> QuantizedSwitchLinear {
-        let w_cols = k * i64::from(bits) / 32;
-        let s_cols = k / 256 * 16;
-        let b_cols = k / 256 * if bits == 6 { 1 } else { 2 };
-        let w = MxArray::from_uint32(
-            &vec![0x1111_2222u32; (experts * n * w_cols) as usize],
-            &[experts, n, w_cols],
-        )
-        .unwrap();
-        let s = if bits == 6 {
-            MxArray::zeros(&[experts, n, s_cols], Some(DType::Int8)).unwrap()
-        } else {
-            MxArray::zeros(&[experts, n, s_cols], Some(DType::Uint8)).unwrap()
-        };
-        let b = MxArray::ones(&[experts, n, b_cols], Some(DType::Float16))
-            .unwrap()
-            .mul_scalar(0.01)
-            .unwrap()
-            .astype(DType::Float16)
-            .unwrap();
-        QuantizedSwitchLinear::new(w, s, Some(b), group_size, bits, mode.to_string())
-    }
-
-    fn make_routed_switch_glu(experts: i64, hidden: i64, intermediate: i64) -> SwitchGLU {
-        SwitchGLU::new_quantized(
-            make_kquant_qsl(experts, intermediate, hidden, "q4k", 4, 32),
-            make_kquant_qsl(experts, intermediate, hidden, "q5k", 5, 32),
-            make_kquant_qsl(experts, hidden, intermediate, "q6k", 6, 16),
-        )
-    }
-
-    #[test]
-    fn grouped_format_parses_row_major_and_tiled_kquants() {
-        assert_eq!(grouped_format("q4k"), Some(4));
-        assert_eq!(grouped_format("q5k"), Some(5));
-        assert_eq!(grouped_format("q6k"), Some(6));
-        assert_eq!(grouped_format("q4k@t64"), Some(4 | 256));
-        assert_eq!(grouped_format("q5k@t64"), Some(5 | 256));
-        assert_eq!(grouped_format("q6k@t64"), Some(6 | 256));
-        assert_eq!(grouped_format("q3k"), None);
-        assert_eq!(grouped_format("affine"), None);
-        assert_eq!(grouped_format("mxfp4"), None);
-    }
-
-    #[test]
-    fn routed_geometry_rejects_invalid_shapes_and_outer_scale() {
-        // Dense SwitchGLU is ineligible.
-        let dense = SwitchGLU::new(256, 256, 4).unwrap();
-        assert_eq!(dense.routed_grouped_geometry().unwrap(), None);
-
-        // Valid mixed q4k/q5k/q6k geometry passes.
-        let valid = make_routed_switch_glu(8, 512, 256);
-        assert_eq!(
-            valid.routed_grouped_geometry().unwrap(),
-            Some((8, 512, 256))
-        );
-
-        // Outer scale disqualifies the projection.
-        let scale = MxArray::ones(&[8], Some(DType::Float32)).unwrap();
-        let with_outer = SwitchGLU::new_quantized(
-            make_kquant_qsl(8, 256, 512, "q4k", 4, 32).with_outer_scale(scale),
-            make_kquant_qsl(8, 256, 512, "q5k", 5, 32),
-            make_kquant_qsl(8, 512, 256, "q6k", 6, 16),
-        );
-        assert_eq!(with_outer.routed_grouped_geometry().unwrap(), None);
-
-        // Intermediate not divisible by 256 is rejected.
-        let bad_i = make_routed_switch_glu(8, 256, 128);
-        assert_eq!(bad_i.routed_grouped_geometry().unwrap(), None);
-
-        // Non-BF16 activation or hidden mismatch is rejected.
-        let x_f32 = MxArray::zeros(&[2, 512], Some(DType::Float32)).unwrap();
-        assert!(!valid.supports_grouped_routed(&x_f32).unwrap());
-        let x_wrong_h = MxArray::zeros(&[2, 256], Some(DType::BFloat16)).unwrap();
-        assert!(!valid.supports_grouped_routed(&x_wrong_h).unwrap());
-    }
-
-    #[test]
-    fn routed_splash_tile_and_forward_match_switch_glu_when_available() {
-        if !unsafe { mlx_sys::mlx_splash_moe_available() } {
-            return;
-        }
-        let mut switch = make_routed_switch_glu(8, 256, 256);
-        let x = MxArray::ones(&[4, 256], Some(DType::BFloat16)).unwrap();
-        let logits = MxArray::from_float32(
-            &(0..32).map(|i| (i as f32 * 0.23).sin()).collect::<Vec<_>>(),
-            &[4, 8],
-        )
-        .unwrap();
-        assert!(switch.supports_grouped_routed(&x).unwrap());
-        assert!(switch.tile_grouped_routed_layout().unwrap());
-        assert!(switch.supports_grouped_routed(&x).unwrap());
-
-        let got = switch
-            .forward_grouped_routed(&x, &logits, 2, true, None)
-            .unwrap();
-        assert_eq!(got.dtype().unwrap(), DType::BFloat16);
-        assert_eq!(got.shape().unwrap().as_ref(), &[4, 256]);
-
-        let (weights, ids) = topk_from_logits(
-            &logits,
-            8,
-            2,
-            RoutingMode::Qwen3Moe {
-                renormalize_topk: true,
-            },
-        )
-        .unwrap();
-        let ref_out = switch
-            .forward(&x, &ids)
-            .unwrap()
-            .mul(&weights.reshape(&[4, 2, 1]).unwrap())
-            .unwrap()
-            .sum(Some(&[1]), None)
-            .unwrap()
-            .astype(DType::BFloat16)
-            .unwrap();
-
-        let got_f32 = got.astype(DType::Float32).unwrap().to_float32().unwrap();
-        let ref_f32 = ref_out
-            .astype(DType::Float32)
-            .unwrap()
-            .to_float32()
-            .unwrap();
-        for (&a, &b) in got_f32.iter().zip(ref_f32.iter()) {
-            assert!((a - b).abs() < 1e-2, "routed splash {a} vs switch_glu {b}");
-        }
-
-        // Invalid row budget dtype must return Err before FFI.
-        let bad_budget = MxArray::from_float32(&[2.0], &[]).unwrap();
-        assert!(
-            switch
-                .forward_grouped_routed(&x, &logits, 2, true, Some(&bad_budget))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn routed_grouped_static_cache_and_fast_check_match_full_check() {
-        let dense = SwitchGLU::new(512, 512, 4).unwrap();
-        assert_eq!(dense.routed_grouped_static().unwrap(), None);
-        assert!(!dense.routed_grouped_static_compatible().unwrap());
-
-        let x_bf16_m1 = MxArray::zeros(&[1, 512], Some(DType::BFloat16)).unwrap();
-        let x_bf16_m4 = MxArray::zeros(&[4, 512], Some(DType::BFloat16)).unwrap();
-        let x_wrong_h = MxArray::zeros(&[2, 256], Some(DType::BFloat16)).unwrap();
-        let x_3d = MxArray::zeros(&[1, 2, 512], Some(DType::BFloat16)).unwrap();
-        let x_f32 = MxArray::zeros(&[2, 512], Some(DType::Float32)).unwrap();
-
-        assert!(
-            !dense
-                .supports_grouped_routed_fast(None, &x_bf16_m4)
-                .unwrap()
-        );
-
-        // Untiled H=512, I=512 -> exact_m1 is false before tiling.
-        let mut s512 = make_routed_switch_glu(4, 512, 512);
-        let static_before = s512.routed_grouped_static().unwrap();
-        assert_eq!(
-            static_before,
-            Some(RoutedGroupedStatic {
-                expected_hidden: 512,
-                exact_m1: false,
-            })
-        );
-        assert!(s512.routed_grouped_static_compatible().unwrap());
-
-        // Fast check matches full check across valid and invalid activations.
-        for x in [&x_bf16_m1, &x_bf16_m4, &x_wrong_h, &x_3d, &x_f32] {
-            assert_eq!(
-                s512.supports_grouped_routed_fast(static_before, x).unwrap(),
-                s512.supports_grouped_routed(x).unwrap()
-            );
-        }
-        assert!(!SwitchGLU::supports_grouped_routed_fast_dims(
-            static_before,
-            0,
-            512,
-            DType::BFloat16
-        ));
-        assert!(!SwitchGLU::supports_grouped_routed_fast_dims(
-            static_before,
-            2049,
-            512,
-            DType::BFloat16
-        ));
-
-        // Qwen3-30B-A3B intermediate divisibility (I=768, 768 % 512 != 0):
-        // even after tiling, exact_m1 stays false so MLX_MOE_T64_M1 is never queried.
-        let mut s768 = make_routed_switch_glu(4, 512, 768);
-        if unsafe { mlx_sys::mlx_splash_moe_available() } {
-            assert!(s512.tile_grouped_routed_layout().unwrap());
-            let static_after_512 = s512.routed_grouped_static().unwrap();
-            assert_eq!(
-                static_after_512,
-                Some(RoutedGroupedStatic {
-                    expected_hidden: 512,
-                    exact_m1: true,
-                })
-            );
-            assert!(s768.tile_grouped_routed_layout().unwrap());
-            let static_after_768 = s768.routed_grouped_static().unwrap();
-            assert_eq!(
-                static_after_768,
-                Some(RoutedGroupedStatic {
-                    expected_hidden: 512,
-                    exact_m1: false,
-                })
-            );
-            assert_eq!(
-                s768.supports_grouped_routed_fast(static_after_768, &x_bf16_m1)
-                    .unwrap(),
-                s768.supports_grouped_routed(&x_bf16_m1).unwrap()
-            );
-        }
-    }
 }

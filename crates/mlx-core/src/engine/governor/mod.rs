@@ -3,21 +3,26 @@
 
 use std::sync::{Arc, OnceLock};
 
-pub(crate) mod allocate;
+pub mod allocate;
 #[allow(clippy::module_inception)]
-pub(crate) mod governor;
-pub(crate) mod host;
-pub(crate) mod ledger;
-pub(crate) mod metrics;
-pub(crate) mod monitor;
+pub mod governor;
+pub mod host;
+pub mod ledger;
+pub mod metrics;
+pub mod monitor;
+#[cfg(not(feature = "test-hooks"))]
 mod oom;
-pub(crate) mod status;
-pub(crate) mod wait;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod oom;
+pub mod status;
+pub mod wait;
 
-pub(crate) use oom::{is_gpu_out_of_memory, metal_out_of_memory};
+pub use oom::is_gpu_out_of_memory;
+pub(crate) use oom::metal_out_of_memory;
 
 /// The one governor of the process: one Metal device, one MLX allocator.
-pub(crate) fn governor() -> &'static governor::Governor {
+pub fn governor() -> &'static governor::Governor {
     static GOVERNOR: OnceLock<governor::Governor> = OnceLock::new();
     GOVERNOR.get_or_init(|| governor::Governor::new(Arc::new(governor::SystemIo::new())))
 }

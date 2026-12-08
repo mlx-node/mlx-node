@@ -149,7 +149,18 @@ impl Indexer {
     }
 
     /// Index query heads `[c, h, index_head_dim]`: RoPE, then the fp4 round trip.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn query(&self, qr: &MxArray, cos: &MxArray, sin: &MxArray) -> Result<MxArray> {
+        self.query_inner(qr, cos, sin)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn query(&self, qr: &MxArray, cos: &MxArray, sin: &MxArray) -> Result<MxArray> {
+        self.query_inner(qr, cos, sin)
+    }
+
+    fn query_inner(&self, qr: &MxArray, cos: &MxArray, sin: &MxArray) -> Result<MxArray> {
         let c = qr.shape_at(0)?;
         let q = linear(qr, &self.w.wq_b)?.reshape(&[c, self.n_heads, self.head_dim])?;
         let q = apply_partial_rope(&q, self.rope_dim, cos, sin, false)?;

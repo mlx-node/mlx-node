@@ -14,7 +14,7 @@ use crate::array::MxArray;
 /// The output of the vision encode + image-feature merge + M-RoPE position
 /// computation: everything the language-model paged prefill needs for an
 /// image-bearing turn.
-pub(crate) struct VisionMerge {
+pub struct VisionMerge {
     /// Token embeddings with image features scattered into the image
     /// placeholder slots. Shape `[1, seq_len, hidden]`, text-embedding dtype.
     pub inputs_embeds: MxArray,
@@ -30,9 +30,7 @@ pub(crate) struct VisionMerge {
 }
 
 /// Extract all raw image bytes from chat messages.
-pub(crate) fn extract_images_from_messages(
-    messages: &[crate::tokenizer::ChatMessage],
-) -> Vec<Vec<u8>> {
+pub fn extract_images_from_messages(messages: &[crate::tokenizer::ChatMessage]) -> Vec<Vec<u8>> {
     let mut all_images: Vec<Vec<u8>> = Vec::new();
     for msg in messages {
         if let Some(ref images) = msg.images {

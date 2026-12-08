@@ -57,7 +57,7 @@ impl ScheduledMtpTarget for Qwen35Inner {
     fn project_mtp_logits(&self, hidden: &MxArray) -> Result<MxArray> {
         super::forward::project_logits_from_hidden(hidden, &self.lm_head, &self.embedding)
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     fn run_reference_mtp_target(
         &mut self,
         seq: u32,
@@ -65,7 +65,10 @@ impl ScheduledMtpTarget for Qwen35Inner {
         caches: &mut [Qwen3_5LayerCache],
         tape: &mut Vec<Option<GdnLayerTape>>,
     ) -> Result<MxArray> {
-        let adapter = self.paged_adapter.as_mut().unwrap();
+        let adapter = self
+            .paged_adapter
+            .as_mut()
+            .ok_or_else(|| Error::from_reason("MTP target has no paged adapter"))?;
         adapter.activate_request(seq).map_err(Error::from_reason)?;
         crate::models::qwen3_5::paged_forward::run_paged_verify_step(
             ids,
@@ -145,171 +148,367 @@ impl ScheduledMtpTarget for Qwen35Inner {
     }
 }
 
-/// A full-attention layer made sharp, so the rounding of INT8 query codes
-/// moves the logits: q_norm gain 24 on one dimension and 1 elsewhere,
-/// k_norm gain 4.
-#[cfg(test)]
-pub(crate) fn sharpen_attention(attn: &mut crate::models::qwen3_5::attention::Qwen3_5Attention) {
+#[cfg(any(test, feature = "test-hooks"))]
+#[allow(dead_code)]
+#[cfg_attr(not(test), allow(clippy::unwrap_used, clippy::expect_used))]
+mod test_fixtures {
+    use super::*;
     use crate::array::DType;
-    let head = attn.get_q_norm_weight().shape().unwrap()[0] as usize;
-    let mut q = vec![1.0f32; head];
-    q[head / 3] = 24.0;
-    let q = MxArray::from_float32(&q, &[head as i64])
-        .unwrap()
-        .astype(DType::BFloat16)
-        .unwrap();
-    attn.set_q_norm_weight(&q, DType::BFloat16).unwrap();
-    let k = MxArray::from_float32(&vec![4.0f32; head], &[head as i64])
-        .unwrap()
-        .astype(DType::BFloat16)
-        .unwrap();
-    attn.set_k_norm_weight(&k, DType::BFloat16).unwrap();
-}
+    use crate::models::qwen3_5::decoder_layer::{AttentionType, MLPType};
+    use crate::models::qwen3_5_moe::config::Qwen3_5MoeConfig;
 
-#[cfg(test)]
-pub(crate) fn seeded_inner(seed: u64) -> Qwen35Inner {
-    seeded_inner_with_config(seed, |_| {})
-}
-
-/// The seeded fixture with `adjust` applied to the tiny config before the
-/// model is built (head dim, hidden size, cache format, ...).
-#[cfg(test)]
-pub(crate) fn seeded_inner_with_config(
-    seed: u64,
-    adjust: impl FnOnce(&mut Qwen3_5Config),
-) -> Qwen35Inner {
-    // Tests run serially because MLX owns one shared device and PRNG.
-    unsafe { mlx_sys::mlx_seed(seed) };
-    let mut config = super::paged_construction_tests::tiny_paged_forward_cfg();
-    adjust(&mut config);
-    config.n_mtp_layers = 1;
-    config.vocab_size = 16;
-    let mut inner = Qwen35Inner::new(config).unwrap();
-    super::paged_construction_tests::cast_qwen35_inner_weights_bf16(&mut inner);
-    // Numerical parity is checked separately against the original verifier.
-    // A fixed non-uniform head makes this fixture isolate scheduler/RNG
-    // behavior from GEMV/GEMM rounding when a peer leaves the batch.
-    let mut head = Linear::new(inner.config.hidden_size as u32, 16, Some(true)).unwrap();
-    head.set_weight(
-        &MxArray::zeros(
-            &[16, inner.config.hidden_size as i64],
-            Some(crate::array::DType::BFloat16),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let bias = MxArray::from_float32(&(0..16).map(|i| i as f32 / 16.0).collect::<Vec<_>>(), &[16])
-        .unwrap()
-        .astype(crate::array::DType::BFloat16)
-        .unwrap();
-    head.set_bias(Some(&bias)).unwrap();
-    inner.lm_head = Some(LinearProj::Standard(head));
-    inner.initialize_paged_adapter().unwrap();
-    inner
-}
-
-/// The MTP seed after prefill is its own one-row buffer, so the turn holds
-/// only what held_bytes prices once the prompt's hidden rows are dropped.
-/// Mutation: `.deep_copy()` -> `.copy()` on the prefill seed -> red (the seed
-/// is a view at row 5 of the 6-row prompt buffer).
-#[cfg(all(test, target_os = "macos"))]
-#[test]
-fn prefill_seed_owns_one_row_buffer() {
-    if crate::test_support::paged_prefill_unsupported("prefill_seed_owns_one_row_buffer") {
-        return;
+    fn tiny_paged_forward_cfg() -> Qwen3_5Config {
+        Qwen3_5Config {
+            rope_scaling: None,
+            qwen35_gguf_gdn_layout: None,
+            kv_format: None,
+            vocab_size: 1024,
+            hidden_size: 128,
+            num_layers: 8,
+            num_heads: 8,
+            num_kv_heads: 2,
+            intermediate_size: 256,
+            rms_norm_eps: 1e-6,
+            head_dim: 128,
+            tie_word_embeddings: true,
+            attention_bias: false,
+            max_position_embeddings: 1024,
+            pad_token_id: 0,
+            eos_token_id: 0,
+            bos_token_id: 0,
+            linear_num_value_heads: 4,
+            linear_num_key_heads: 2,
+            linear_key_head_dim: 32,
+            linear_value_head_dim: 32,
+            linear_conv_kernel_dim: 4,
+            full_attention_interval: 4,
+            partial_rotary_factor: 0.25,
+            rope_theta: 100_000.0,
+            paged_cache_memory_mb: Some(256),
+            paged_block_size: Some(16),
+            n_mtp_layers: 0,
+        }
     }
-    use mlx_paged_attn::metal::{MlxMetalBuffer, synchronize_mlx};
-    let mut inner = seeded_inner(8107);
-    let seq = 7;
-    inner.activate_scheduled_recurrent(seq).unwrap();
-    let prompt = [3u32, 1, 4, 1, 5, 9];
-    let prefix = inner
-        .prime_prefix_state(&prompt, true, 16, &[], seq as u64)
-        .unwrap();
-    assert_eq!(prefix.effective_cached_prefix_len, 0);
-    assert!(inner.begin_scheduled_mtp(seq, 0).unwrap());
-    inner
-        .paged_prefill(&prompt, &prefix, Stream::generation())
-        .unwrap()
-        .eval();
-    let seed = inner.mtp_state().owners[&seq].hidden.clone().unwrap();
-    seed.eval();
-    synchronize_mlx();
-    let hidden = inner.config.hidden_size as usize;
-    assert_eq!(seed.shape().unwrap().as_ref(), &[1, 1, hidden as i64]);
-    let info = unsafe { MlxMetalBuffer::from_mlx_array(seed.as_raw_ptr()) }.unwrap();
-    assert_eq!(
-        info.offset, 0,
-        "seed is a view into the prompt's hidden rows"
-    );
-    assert_eq!(info.data_size, hidden);
-}
 
-#[cfg(test)]
-pub(crate) fn seeded_moe_inner(seed: u64) -> Qwen35Inner {
-    seeded_moe_inner_with_config(seed, |_| {})
-}
-
-#[cfg(test)]
-pub(crate) fn seeded_moe_inner_with_config(
-    seed: u64,
-    adjust: impl FnOnce(&mut crate::models::qwen3_5_moe::config::Qwen3_5MoeConfig),
-) -> Qwen35Inner {
-    unsafe { mlx_sys::mlx_seed(seed) };
-    let mut config = super::moe_paged_tests::tiny_paged_forward_moe_cfg();
-    config.n_mtp_layers = 1;
-    config.vocab_size = 16;
-    adjust(&mut config);
-    let mut inner = Qwen35Inner::new_moe(config).unwrap();
-    super::moe_paged_tests::cast_moe_inner_weights_bf16(&mut inner);
-    let mut head = Linear::new(inner.config.hidden_size as u32, 16, Some(true)).unwrap();
-    head.set_weight(
-        &MxArray::zeros(
-            &[16, inner.config.hidden_size as i64],
-            Some(crate::array::DType::BFloat16),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let bias = MxArray::from_float32(&(0..16).map(|i| i as f32 / 16.0).collect::<Vec<_>>(), &[16])
-        .unwrap()
-        .astype(crate::array::DType::BFloat16)
-        .unwrap();
-    head.set_bias(Some(&bias)).unwrap();
-    inner.lm_head = Some(LinearProj::Standard(head));
-    inner.initialize_paged_adapter().unwrap();
-    inner
-}
-
-#[cfg(all(test, target_os = "macos"))]
-#[test]
-fn moe_prefill_seed_owns_one_row_buffer() {
-    if crate::test_support::paged_prefill_unsupported("moe_prefill_seed_owns_one_row_buffer") {
-        return;
+    fn tiny_paged_forward_moe_cfg() -> Qwen3_5MoeConfig {
+        Qwen3_5MoeConfig {
+            rope_scaling: None,
+            vocab_size: 1024,
+            hidden_size: 128,
+            num_layers: 8,
+            num_heads: 8,
+            num_kv_heads: 2,
+            intermediate_size: 256,
+            rms_norm_eps: 1e-6,
+            head_dim: 128,
+            tie_word_embeddings: true,
+            attention_bias: false,
+            max_position_embeddings: 1024,
+            pad_token_id: 0,
+            eos_token_id: 0,
+            bos_token_id: 0,
+            linear_num_value_heads: 4,
+            linear_num_key_heads: 2,
+            linear_key_head_dim: 32,
+            linear_value_head_dim: 32,
+            linear_conv_kernel_dim: 4,
+            full_attention_interval: 4,
+            partial_rotary_factor: 0.25,
+            rope_theta: 100_000.0,
+            num_experts: 4,
+            num_experts_per_tok: 2,
+            decoder_sparse_step: 1,
+            shared_expert_intermediate_size: None,
+            moe_intermediate_size: None,
+            norm_topk_prob: true,
+            mlp_only_layers: None,
+            paged_cache_memory_mb: Some(256),
+            paged_block_size: Some(16),
+            n_mtp_layers: 0,
+            qwen35_gguf_gdn_layout: None,
+            kv_format: None,
+        }
     }
-    use mlx_paged_attn::metal::{MlxMetalBuffer, synchronize_mlx};
-    let mut inner = seeded_moe_inner(8107);
-    let seq = 7;
-    inner.activate_scheduled_recurrent(seq).unwrap();
-    let prompt = [3u32, 1, 4, 1, 5, 9];
-    let prefix = inner
-        .prime_prefix_state(&prompt, true, 16, &[], seq as u64)
+
+    fn cast_qwen35_inner_weights_bf16(inner: &mut Qwen35Inner) {
+        let cast = |a: &MxArray| -> MxArray { a.astype(DType::BFloat16).expect("astype bf16") };
+
+        let w = inner.embedding.get_weight();
+        inner.embedding.set_weight(&cast(&w)).expect("set embed");
+
+        let w = inner.final_norm.get_weight();
+        inner
+            .final_norm
+            .set_weight(&cast(&w))
+            .expect("set final_norm");
+
+        if let Some(head) = inner.lm_head.as_mut() {
+            let w = head.get_weight();
+            head.set_weight(&cast(&w), "lm_head").expect("set lm_head");
+        }
+
+        for layer in inner.layers.iter_mut() {
+            let w = layer.get_input_layernorm_weight();
+            layer
+                .set_input_layernorm_weight(&cast(&w), DType::BFloat16)
+                .expect("set input_layernorm");
+            let w = layer.get_post_attention_layernorm_weight();
+            layer
+                .set_post_attention_layernorm_weight(&cast(&w), DType::BFloat16)
+                .expect("set post_attention_layernorm");
+
+            match &mut layer.attn {
+                AttentionType::Linear(gdn) => {
+                    let w = gdn.get_dt_bias();
+                    gdn.set_dt_bias(&cast(&w));
+                    let w = gdn.get_a_log();
+                    gdn.set_a_log(&cast(&w)).expect("set a_log");
+                    let w = gdn.get_in_proj_qkvz_weight();
+                    gdn.set_in_proj_qkvz_weight(&cast(&w))
+                        .expect("set in_proj_qkvz");
+                    let w = gdn.get_in_proj_ba_weight();
+                    gdn.set_in_proj_ba_weight(&cast(&w))
+                        .expect("set in_proj_ba");
+                    let w = gdn.get_conv1d_weight();
+                    gdn.set_conv1d_weight(&cast(&w), DType::BFloat16)
+                        .expect("set conv1d");
+                    let w = gdn.get_norm_weight();
+                    gdn.set_norm_weight(&cast(&w), DType::BFloat16)
+                        .expect("set gdn norm");
+                    let w = gdn.get_out_proj_weight();
+                    gdn.set_out_proj_weight(&cast(&w)).expect("set out_proj");
+                }
+                AttentionType::Full(attn) => {
+                    let w = attn.get_q_proj_weight();
+                    attn.set_q_proj_weight(&cast(&w)).expect("set q_proj");
+                    let w = attn.get_k_proj_weight();
+                    attn.set_k_proj_weight(&cast(&w)).expect("set k_proj");
+                    let w = attn.get_v_proj_weight();
+                    attn.set_v_proj_weight(&cast(&w)).expect("set v_proj");
+                    let w = attn.get_o_proj_weight();
+                    attn.set_o_proj_weight(&cast(&w)).expect("set o_proj");
+                    let w = attn.get_q_norm_weight();
+                    attn.set_q_norm_weight(&cast(&w), DType::BFloat16)
+                        .expect("set q_norm");
+                    let w = attn.get_k_norm_weight();
+                    attn.set_k_norm_weight(&cast(&w), DType::BFloat16)
+                        .expect("set k_norm");
+                }
+            }
+
+            if let Some(mlp) = layer.mlp.as_dense_mut() {
+                let w = mlp.get_gate_proj_weight();
+                mlp.set_gate_proj_weight(&cast(&w)).expect("set gate_proj");
+                let w = mlp.get_up_proj_weight();
+                mlp.set_up_proj_weight(&cast(&w)).expect("set up_proj");
+                let w = mlp.get_down_proj_weight();
+                mlp.set_down_proj_weight(&cast(&w)).expect("set down_proj");
+            }
+        }
+    }
+
+    fn cast_moe_inner_weights_bf16(inner: &mut Qwen35Inner) {
+        let cast = |a: &MxArray| -> MxArray { a.astype(DType::BFloat16).expect("astype bf16") };
+
+        let w = inner.embedding.get_weight();
+        inner.embedding.set_weight(&cast(&w)).expect("set embed");
+
+        let w = inner.final_norm.get_weight();
+        inner
+            .final_norm
+            .set_weight(&cast(&w))
+            .expect("set final_norm");
+
+        if let Some(head) = inner.lm_head.as_mut() {
+            let w = head.get_weight();
+            head.set_weight(&cast(&w), "lm_head").expect("set lm_head");
+        }
+
+        for layer in inner.layers.iter_mut() {
+            let w = layer.get_input_layernorm_weight();
+            layer
+                .set_input_layernorm_weight_raw(&cast(&w))
+                .expect("set input_layernorm");
+            let w = layer.get_post_attention_layernorm_weight();
+            layer
+                .set_post_attention_layernorm_weight_raw(&cast(&w))
+                .expect("set post_attention_layernorm");
+
+            match &mut layer.attn {
+                AttentionType::Linear(gdn) => {
+                    let w = gdn.get_dt_bias();
+                    gdn.set_dt_bias(&cast(&w));
+                    let w = gdn.get_a_log();
+                    gdn.set_a_log(&cast(&w)).expect("set a_log");
+                    let w = gdn.get_in_proj_qkvz_weight();
+                    gdn.set_in_proj_qkvz_weight(&cast(&w))
+                        .expect("set in_proj_qkvz");
+                    let w = gdn.get_in_proj_ba_weight();
+                    gdn.set_in_proj_ba_weight(&cast(&w))
+                        .expect("set in_proj_ba");
+                    let w = gdn.get_conv1d_weight();
+                    gdn.set_conv1d_weight(&cast(&w), DType::BFloat16)
+                        .expect("set conv1d");
+                    let w = gdn.get_norm_weight();
+                    gdn.set_norm_weight(&cast(&w), DType::BFloat16)
+                        .expect("set gdn norm");
+                    let w = gdn.get_out_proj_weight();
+                    gdn.set_out_proj_weight(&cast(&w)).expect("set out_proj");
+                }
+                AttentionType::Full(attn) => {
+                    let w = attn.get_q_proj_weight();
+                    attn.set_q_proj_weight(&cast(&w)).expect("set q_proj");
+                    let w = attn.get_k_proj_weight();
+                    attn.set_k_proj_weight(&cast(&w)).expect("set k_proj");
+                    let w = attn.get_v_proj_weight();
+                    attn.set_v_proj_weight(&cast(&w)).expect("set v_proj");
+                    let w = attn.get_o_proj_weight();
+                    attn.set_o_proj_weight(&cast(&w)).expect("set o_proj");
+                    let w = attn.get_q_norm_weight();
+                    attn.set_q_norm_weight(&cast(&w), DType::BFloat16)
+                        .expect("set q_norm");
+                    let w = attn.get_k_norm_weight();
+                    attn.set_k_norm_weight(&cast(&w), DType::BFloat16)
+                        .expect("set k_norm");
+                }
+            }
+
+            match &mut layer.mlp {
+                MLPType::Dense(mlp) => {
+                    let w = mlp.get_gate_proj_weight();
+                    mlp.set_gate_proj_weight(&cast(&w)).expect("set gate_proj");
+                    let w = mlp.get_up_proj_weight();
+                    mlp.set_up_proj_weight(&cast(&w)).expect("set up_proj");
+                    let w = mlp.get_down_proj_weight();
+                    mlp.set_down_proj_weight(&cast(&w)).expect("set down_proj");
+                }
+                MLPType::MoE(moe) => {
+                    let w = moe.get_gate_weight();
+                    moe.set_gate_weight(&cast(&w)).expect("set router gate");
+                    let switch = moe.switch_mlp_mut();
+                    let w = switch.get_gate_proj_weight();
+                    switch.set_gate_proj_weight(&cast(&w));
+                    let w = switch.get_up_proj_weight();
+                    switch.set_up_proj_weight(&cast(&w));
+                    let w = switch.get_down_proj_weight();
+                    switch.set_down_proj_weight(&cast(&w));
+                    let w = moe.get_shared_expert_gate_proj_weight();
+                    moe.set_shared_expert_gate_proj_weight(&cast(&w))
+                        .expect("set shared gate projection");
+                    let w = moe.get_shared_expert_up_proj_weight();
+                    moe.set_shared_expert_up_proj_weight(&cast(&w))
+                        .expect("set shared up projection");
+                    let w = moe.get_shared_expert_down_proj_weight();
+                    moe.set_shared_expert_down_proj_weight(&cast(&w))
+                        .expect("set shared down projection");
+                    let w = moe.get_shared_expert_gate_weight();
+                    moe.set_shared_expert_gate_weight(&cast(&w))
+                        .expect("set shared expert gate");
+                }
+            }
+        }
+    }
+
+    /// A full-attention layer made sharp, so the rounding of INT8 query codes
+    /// moves the logits: q_norm gain 24 on one dimension and 1 elsewhere,
+    /// k_norm gain 4.
+    pub fn sharpen_attention(attn: &mut crate::models::qwen3_5::attention::Qwen3_5Attention) {
+        let head = attn.get_q_norm_weight().shape().unwrap()[0] as usize;
+        let mut q = vec![1.0f32; head];
+        q[head / 3] = 24.0;
+        let q = MxArray::from_float32(&q, &[head as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        attn.set_q_norm_weight(&q, DType::BFloat16).unwrap();
+        let k = MxArray::from_float32(&vec![4.0f32; head], &[head as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        attn.set_k_norm_weight(&k, DType::BFloat16).unwrap();
+    }
+
+    pub fn seeded_inner(seed: u64) -> Qwen35Inner {
+        seeded_inner_with_config(seed, |_| {})
+    }
+
+    /// The seeded fixture with `adjust` applied to the tiny config before the
+    /// model is built (head dim, hidden size, cache format, ...).
+    pub fn seeded_inner_with_config(
+        seed: u64,
+        adjust: impl FnOnce(&mut Qwen3_5Config),
+    ) -> Qwen35Inner {
+        // Tests run serially because MLX owns one shared device and PRNG.
+        unsafe { mlx_sys::mlx_seed(seed) };
+        let mut config = tiny_paged_forward_cfg();
+        adjust(&mut config);
+        config.n_mtp_layers = 1;
+        config.vocab_size = 16;
+        let mut inner = Qwen35Inner::new(config).unwrap();
+        cast_qwen35_inner_weights_bf16(&mut inner);
+        // Numerical parity is checked separately against the original verifier.
+        // A fixed non-uniform head makes this fixture isolate scheduler/RNG
+        // behavior from GEMV/GEMM rounding when a peer leaves the batch.
+        let mut head = Linear::new(inner.config.hidden_size as u32, 16, Some(true)).unwrap();
+        head.set_weight(
+            &MxArray::zeros(
+                &[16, inner.config.hidden_size as i64],
+                Some(DType::BFloat16),
+            )
+            .unwrap(),
+        )
         .unwrap();
-    assert_eq!(prefix.effective_cached_prefix_len, 0);
-    assert!(inner.begin_scheduled_mtp(seq, 0).unwrap());
-    inner
-        .paged_prefill(&prompt, &prefix, Stream::generation())
-        .unwrap()
-        .eval();
-    let seed = inner.mtp_state().owners[&seq].hidden.clone().unwrap();
-    seed.eval();
-    synchronize_mlx();
-    let hidden = inner.config.hidden_size as usize;
-    assert_eq!(seed.shape().unwrap().as_ref(), &[1, 1, hidden as i64]);
-    let info = unsafe { MlxMetalBuffer::from_mlx_array(seed.as_raw_ptr()) }.unwrap();
-    assert_eq!(
-        info.offset, 0,
-        "seed is a view into the prompt's hidden rows"
-    );
-    assert_eq!(info.data_size, hidden);
+        let bias =
+            MxArray::from_float32(&(0..16).map(|i| i as f32 / 16.0).collect::<Vec<_>>(), &[16])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+        head.set_bias(Some(&bias)).unwrap();
+        inner.lm_head = Some(LinearProj::Standard(head));
+        inner.initialize_paged_adapter().unwrap();
+        inner
+    }
+
+    pub fn seeded_moe_inner(seed: u64) -> Qwen35Inner {
+        seeded_moe_inner_with_config(seed, |_| {})
+    }
+
+    pub fn seeded_moe_inner_with_config(
+        seed: u64,
+        adjust: impl FnOnce(&mut Qwen3_5MoeConfig),
+    ) -> Qwen35Inner {
+        unsafe { mlx_sys::mlx_seed(seed) };
+        let mut config = tiny_paged_forward_moe_cfg();
+        config.n_mtp_layers = 1;
+        config.vocab_size = 16;
+        adjust(&mut config);
+        let mut inner = Qwen35Inner::new_moe(config).unwrap();
+        cast_moe_inner_weights_bf16(&mut inner);
+        let mut head = Linear::new(inner.config.hidden_size as u32, 16, Some(true)).unwrap();
+        head.set_weight(
+            &MxArray::zeros(
+                &[16, inner.config.hidden_size as i64],
+                Some(DType::BFloat16),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let bias =
+            MxArray::from_float32(&(0..16).map(|i| i as f32 / 16.0).collect::<Vec<_>>(), &[16])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+        head.set_bias(Some(&bias)).unwrap();
+        inner.lm_head = Some(LinearProj::Standard(head));
+        inner.initialize_paged_adapter().unwrap();
+        inner
+    }
 }
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(all(test, not(feature = "test-hooks")), allow(unused_imports))]
+#[doc(hidden)]
+pub use test_fixtures::{
+    seeded_inner, seeded_inner_with_config, seeded_moe_inner, seeded_moe_inner_with_config,
+    sharpen_attention,
+};

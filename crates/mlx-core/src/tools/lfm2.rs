@@ -61,7 +61,7 @@ struct PyLiteralParser<'a> {
 }
 
 /// Hard cap on literal nesting — far beyond any real tool argument.
-pub(super) const MAX_PY_LITERAL_DEPTH: u32 = 64;
+pub const MAX_PY_LITERAL_DEPTH: u32 = 64;
 
 /// Python reserved words that can never be a name — a call segment
 /// (`for(x)`), a comprehension target (`for not in y`), or a lambda

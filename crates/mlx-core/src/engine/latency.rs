@@ -8,7 +8,7 @@ const BUCKETS: usize = 40;
 /// Splash `LatencyHistogram`: latencies in log-2 buckets of microseconds;
 /// a quantile reads as its bucket's upper bound.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct LatencyHistogram {
+pub struct LatencyHistogram {
     buckets: [u64; BUCKETS],
     maximum_seconds: f64,
 }
@@ -23,18 +23,18 @@ impl Default for LatencyHistogram {
 }
 
 impl LatencyHistogram {
-    pub(crate) fn add(&mut self, seconds: f64) {
+    pub fn add(&mut self, seconds: f64) {
         let micros = (seconds.max(0.0) * 1e6) as u64;
         let bucket = ((u64::BITS - micros.leading_zeros()) as usize).min(BUCKETS - 1);
         self.buckets[bucket] += 1;
         self.maximum_seconds = self.maximum_seconds.max(seconds);
     }
 
-    pub(crate) fn maximum_ms(&self) -> f64 {
+    pub fn maximum_ms(&self) -> f64 {
         self.maximum_seconds * 1000.0
     }
 
-    pub(crate) fn quantile_ms(&self, q: f64) -> f64 {
+    pub fn quantile_ms(&self, q: f64) -> f64 {
         let count: u64 = self.buckets.iter().sum();
         if count == 0 {
             return 0.0;
@@ -53,7 +53,7 @@ impl LatencyHistogram {
 
 /// Splash `LatencyStats`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct LatencyStats {
+pub struct LatencyStats {
     pub samples: u64,
     pub total_ms: f64,
     pub max_ms: f64,
@@ -75,8 +75,14 @@ pub struct FineLatencyHistogram {
     max_ns: AtomicU64,
 }
 
+impl Default for FineLatencyHistogram {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FineLatencyHistogram {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             buckets: (0..FINE_BUCKETS).map(|_| AtomicU64::new(0)).collect(),
             total_ns: AtomicU64::new(0),
@@ -84,7 +90,7 @@ impl FineLatencyHistogram {
         }
     }
 
-    pub(crate) fn add(&self, nanos: u64) {
+    pub fn add(&self, nanos: u64) {
         let millis = nanos.div_ceil(NANOS_PER_MS);
         let bucket = millis.min(FINE_BUCKETS as u64 - 1) as usize;
         self.buckets[bucket].fetch_add(1, Ordering::Relaxed);
@@ -92,7 +98,7 @@ impl FineLatencyHistogram {
         self.max_ns.fetch_max(nanos, Ordering::Relaxed);
     }
 
-    pub(crate) fn snapshot(&self) -> LatencyStats {
+    pub fn snapshot(&self) -> LatencyStats {
         let counts: Vec<u64> = self
             .buckets
             .iter()
@@ -122,34 +128,5 @@ impl FineLatencyHistogram {
             p95_ms: quantile(0.95),
             p99_ms: quantile(0.99),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Splash `FineLatencyHistogram`: a latency reads as its millisecond
-    /// rounded up, never above the maximum; past the buckets it reads as
-    /// the maximum.
-    /// Mutation H1: the bucket is the millisecond rounded down → red (p50
-    /// 450.0).
-    #[test]
-    fn fine_latency_quantiles_match_splash() {
-        let histogram = FineLatencyHistogram::new();
-        for nanos in [300_000_000, 450_000_001, 520_400_000] {
-            histogram.add(nanos);
-        }
-        let stats = histogram.snapshot();
-        assert_eq!(stats.samples, 3);
-        assert_eq!(stats.p50_ms, 451.0);
-        assert_eq!(stats.max_ms, 520.4);
-        assert!((stats.total_ms - 1270.400001).abs() < 1e-9);
-        histogram.add(5_000_000_000);
-        histogram.add(5_000_000_000);
-        let stats = histogram.snapshot();
-        assert_eq!(stats.samples, 5);
-        assert_eq!(stats.max_ms, 5000.0);
-        assert_eq!(stats.p99_ms, 5000.0);
     }
 }

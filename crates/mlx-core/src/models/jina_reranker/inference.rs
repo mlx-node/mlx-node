@@ -52,10 +52,10 @@ impl Cache {
     }
 }
 
-pub(super) struct Model {
+pub struct Model {
     config: Config,
     profile: Profile,
-    policy: Policy,
+    pub policy: Policy,
     tokenizer: Tokenizer,
     embedding: Embedding,
     layers: Vec<Layer>,
@@ -70,11 +70,11 @@ pub(super) struct Model {
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ResultItem {
-    index: usize,
-    relevance_score: f32,
+pub struct ResultItem {
+    pub index: usize,
+    pub relevance_score: f32,
 }
-fn rank_order(a: &ResultItem, b: &ResultItem) -> std::cmp::Ordering {
+pub fn rank_order(a: &ResultItem, b: &ResultItem) -> std::cmp::Ordering {
     // Signed zeros are equal scores; total_cmp alone would rank +0 above -0.
     if a.relevance_score == b.relevance_score {
         a.index.cmp(&b.index)
@@ -82,15 +82,15 @@ fn rank_order(a: &ResultItem, b: &ResultItem) -> std::cmp::Ordering {
         b.relevance_score.total_cmp(&a.relevance_score)
     }
 }
-struct Block {
-    tokens: Vec<u32>,
-    positions: Vec<usize>,
-    query_position: usize,
+pub struct Block {
+    pub tokens: Vec<u32>,
+    pub positions: Vec<usize>,
+    pub query_position: usize,
 }
 
-const RANKING_MARKERS: [&str; 3] = ["<|embed_token|>", "<|rerank_token|>", "<|score_token|>"];
+pub const RANKING_MARKERS: [&str; 3] = ["<|embed_token|>", "<|rerank_token|>", "<|score_token|>"];
 
-fn sanitize_text(text: &str) -> String {
+pub fn sanitize_text(text: &str) -> String {
     let mut clean = String::with_capacity(text.len());
     for character in text.chars() {
         clean.push(character);
@@ -223,7 +223,7 @@ impl Model {
             .get_ids()
             .to_vec())
     }
-    fn text(
+    pub fn text(
         &self,
         text: &str,
         limit: usize,
@@ -248,7 +248,7 @@ impl Model {
         // Preserve the same marker-free invariant after truncation as well.
         Ok((sanitize_text(&shortened), ids.len(), true))
     }
-    fn block(&self, query: &str, docs: &[String]) -> Result<Block> {
+    pub fn block(&self, query: &str, docs: &[String]) -> Result<Block> {
         let tokens = self.encode(&format_prompt(self.profile, query, docs))?;
         let positions = tokens
             .iter()
@@ -270,7 +270,7 @@ impl Model {
             query_position: queries[expected - 1],
         })
     }
-    fn forward(
+    pub fn forward(
         &self,
         block: &Block,
         cancel: &AtomicBool,
@@ -384,7 +384,7 @@ impl Model {
             query.ok_or_else(|| invalid("missing query features"))?,
         ))
     }
-    pub fn rerank(
+    pub(crate) fn rerank(
         &self,
         request: Request,
         cancel: &AtomicBool,
@@ -496,7 +496,7 @@ impl Model {
         )
     }
 }
-fn format_prompt(profile: Profile, query: &str, docs: &[String]) -> String {
+pub fn format_prompt(profile: Profile, query: &str, docs: &[String]) -> String {
     let system = "<|im_start|>system\nYou are a search relevance expert who can determine a ranking of the passages based on how relevant they are to the query. If the query is a question, how relevant a passage is depends on how well it answers the question. If not, try to analyze the intent of the query and assess how well each passage satisfies the intent. If an instruction is provided, you should follow the instruction when determining the ranking.<|im_end|>\n<|im_start|>user\n";
     let early = if profile == Profile::V35 {
         "<|rerank_token|>"
@@ -522,7 +522,7 @@ fn format_prompt(profile: Profile, query: &str, docs: &[String]) -> String {
     prompt.push_str("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
     prompt
 }
-fn cosine(q: &[f32], d: &[f32]) -> Result<f32> {
+pub fn cosine(q: &[f32], d: &[f32]) -> Result<f32> {
     if q.len() != d.len() {
         return Err(invalid("embedding dimension mismatch"));
     }
@@ -536,7 +536,7 @@ fn cosine(q: &[f32], d: &[f32]) -> Result<f32> {
     }
     Ok((dot / norm).clamp(-1.0, 1.0))
 }
-fn fuse(queries: &[Vec<f32>], weights: &[f32]) -> Result<Vec<f32>> {
+pub fn fuse(queries: &[Vec<f32>], weights: &[f32]) -> Result<Vec<f32>> {
     let sum = weights.iter().sum::<f32>();
     if sum <= 0.0 || !sum.is_finite() {
         return Err(Error::from_reason(
@@ -553,175 +553,4 @@ fn fuse(queries: &[Vec<f32>], weights: &[f32]) -> Result<Vec<f32>> {
         }
     }
     Ok(result)
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn nested_markers_are_removed_at_every_boundary_without_changing_unicode() {
-        for outer in RANKING_MARKERS {
-            for inner in RANKING_MARKERS {
-                for boundary in 0..=outer.len() {
-                    let text = format!(
-                        "你好🌍{}{}{}café",
-                        &outer[..boundary],
-                        inner,
-                        &outer[boundary..]
-                    );
-                    assert_eq!(sanitize_text(&text), "你好🌍café");
-                }
-            }
-        }
-        let ordinary = "你好🌍 <passage>café</passage> <|embed_token| incomplete";
-        assert_eq!(sanitize_text(ordinary), ordinary);
-        assert_eq!(sanitize_text(""), "");
-    }
-    #[test]
-    fn deeply_nested_markers_do_not_require_repeated_whole_input_scans() {
-        let text = format!(
-            "a{}<|score_token|>{}b",
-            "<|embed".repeat(4096),
-            "_token|>".repeat(4096)
-        );
-        assert_eq!(sanitize_text(&text), "ab");
-    }
-    #[test]
-    fn equal_scores_including_signed_zero_keep_original_order() {
-        let mut results = [
-            ResultItem {
-                index: 1,
-                relevance_score: 0.0,
-            },
-            ResultItem {
-                index: 2,
-                relevance_score: -0.5,
-            },
-            ResultItem {
-                index: 0,
-                relevance_score: -0.0,
-            },
-            ResultItem {
-                index: 3,
-                relevance_score: 0.5,
-            },
-        ];
-        results.sort_by(rank_order);
-        assert_eq!(results.map(|r| r.index), [3, 0, 1, 2]);
-    }
-    #[test]
-    fn fusion_preserves_unnormalized_queries() {
-        let q = fuse(&[vec![2., 0.], vec![0., 1.]], &[1., 1.]).unwrap();
-        assert_eq!(q, vec![1., 0.5]);
-        assert!((cosine(&q, &[1., 0.]).unwrap() - 0.8944272).abs() < 1e-6);
-        assert!(cosine(&[0., 0.], &[1., 0.]).is_err());
-        assert!(fuse(&[vec![1.]], &[0.]).is_err());
-    }
-    #[test]
-    fn profile_marker_counts_and_tail_differ() {
-        let docs = vec!["document".to_string()];
-        let a = format_prompt(Profile::V3, "query", &docs);
-        let b = format_prompt(Profile::V35, "query", &docs);
-        assert_eq!(a.matches("<|rerank_token|>").count(), 1);
-        assert_eq!(b.matches("<|rerank_token|>").count(), 2);
-        assert!(!a.contains("Please provide"));
-        assert!(b.contains("Please provide"));
-    }
-}
-
-#[cfg(test)]
-mod golden_tests {
-    use super::*;
-    /// This opt-in check compares intermediate features, not just final ordering.
-    #[test]
-    #[ignore = "requires MLX_RERANK_GOLDEN_MODEL (checkpoint dir) and MLX_RERANK_GOLDEN_REFERENCE (reference JSON)"]
-    fn golden_checkpoint_features() {
-        let path = std::env::var("MLX_RERANK_GOLDEN_MODEL").expect("model directory");
-        let reference = std::env::var("MLX_RERANK_GOLDEN_REFERENCE").expect("reference JSON");
-        let cases: Value = serde_json::from_str(include_str!("golden_cases.json")).unwrap();
-        let references: Value =
-            serde_json::from_str(&std::fs::read_to_string(reference).unwrap()).unwrap();
-        for (case, reference) in cases
-            .as_array()
-            .unwrap()
-            .iter()
-            .zip(references.as_array().unwrap())
-        {
-            let options: Options =
-                serde_json::from_value(case.get("policy").cloned().unwrap_or(json!({}))).unwrap();
-            let model = Model::load(Path::new(&path), options).unwrap();
-            let (query, _, _) = model
-                .text(
-                    case["query"].as_str().unwrap(),
-                    model.policy.max_query_tokens,
-                    false,
-                    "query",
-                )
-                .unwrap();
-            let docs: Vec<_> = case["documents"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|d| {
-                    model
-                        .text(
-                            d.as_str().unwrap(),
-                            model.policy.max_document_tokens,
-                            false,
-                            "document",
-                        )
-                        .unwrap()
-                        .0
-                })
-                .collect();
-            let mut at = 0;
-            for block in reference["blocks"].as_array().unwrap() {
-                let count = block["documents"].as_array().unwrap().len();
-                let actual = model.block(&query, &docs[at..at + count]).unwrap();
-                at += count;
-                assert_eq!(
-                    json!(actual.tokens),
-                    block["tokens"],
-                    "token IDs: {}",
-                    case["name"]
-                );
-                assert_eq!(json!(actual.positions), block["positions"]);
-                assert_eq!(json!(actual.query_position), block["queryPosition"]);
-                let (d, q) = model
-                    .forward(&actual, &AtomicBool::new(false), &AtomicBool::new(false))
-                    .unwrap();
-                let weight = d
-                    .iter()
-                    .map(|v| (1.0 + cosine(&q, v).unwrap()) * 0.5)
-                    .fold(0.0f32, f32::max);
-                assert!(
-                    (f64::from(weight) - block["weight"].as_f64().unwrap()).abs() <= 0.005,
-                    "block fusion weight: {}",
-                    case["name"]
-                );
-                let expected: Vec<Vec<f32>> =
-                    serde_json::from_value(block["documents"].clone()).unwrap();
-                let eq: Vec<f32> = serde_json::from_value(block["query"].clone()).unwrap();
-                for (actual, expected) in d
-                    .iter()
-                    .chain(std::iter::once(&q))
-                    .zip(expected.iter().chain(std::iter::once(&eq)))
-                {
-                    assert_eq!(actual.len(), expected.len());
-                    let error = actual
-                        .iter()
-                        .zip(expected)
-                        .map(|(a, b)| (a - b).powi(2))
-                        .sum::<f32>()
-                        .sqrt();
-                    let norm = expected.iter().map(|v| v * v).sum::<f32>().sqrt();
-                    assert!(
-                        error / norm < 0.03,
-                        "projected features diverged: {} relative L2 {}",
-                        case["name"],
-                        error / norm
-                    );
-                }
-            }
-        }
-    }
 }

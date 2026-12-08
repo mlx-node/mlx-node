@@ -57,12 +57,36 @@ fn paged_prefill_paged_attention_enabled() -> bool {
 /// - Standard RoPE (neox-style, base=1M)
 /// - No bias on any projection
 pub struct Lfm2Attention {
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) q_proj: LinearProj,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub q_proj: LinearProj,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) k_proj: LinearProj,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub k_proj: LinearProj,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) v_proj: LinearProj,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub v_proj: LinearProj,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) out_proj: LinearProj,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub out_proj: LinearProj,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) q_layernorm: RMSNorm,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub q_layernorm: RMSNorm,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) k_layernorm: RMSNorm,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub k_layernorm: RMSNorm,
     rope: RoPE,
     num_heads: i32,
     num_kv_heads: i32,

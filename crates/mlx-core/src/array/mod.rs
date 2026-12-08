@@ -22,7 +22,12 @@ mod shape;
 // Re-exports from existing submodules
 pub use attention::{scaled_dot_product_attention, scaled_dot_product_attention_causal};
 pub use banded_attention::banded_attention;
-pub(crate) use handle::{MxHandle, check_handle};
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use handle::MxHandle;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use handle::MxHandle;
+pub(crate) use handle::check_handle;
 pub use padding::{PaddedSequences, pad_float_sequences, pad_sequences};
 
 #[cfg(unix)]
@@ -58,8 +63,12 @@ pub use memory::{
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub use data::fail_native_call_at;
-#[cfg(test)]
-pub(crate) use data::host_waits;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use data::fail_next_native_call;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use data::host_waits;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use data::take_waited_evals;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -91,7 +100,20 @@ impl DType {
 
     /// Byte size per element for this dtype.
     /// Used to pre-compute SafeTensors data offsets without materializing tensors.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn byte_size(self) -> usize {
+        self.byte_size_inner()
+    }
+
+    /// Byte size per element for this dtype.
+    /// Used to pre-compute SafeTensors data offsets without materializing tensors.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn byte_size(self) -> usize {
+        self.byte_size_inner()
+    }
+
+    fn byte_size_inner(self) -> usize {
         match self {
             DType::Float32 | DType::Int32 | DType::Uint32 => 4,
             DType::Float16 | DType::BFloat16 => 2,
@@ -166,10 +188,6 @@ impl Clone for MxArray {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "tests.rs"]
-mod array_ops_tests;
 
 /// On Windows CUDA, MLX caches thread-local cuDNN handles and graphs whose C++
 /// TLS destructors run under the Windows Loader Lock (`DllMain` / PE TLS

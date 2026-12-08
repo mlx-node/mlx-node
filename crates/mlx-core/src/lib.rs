@@ -7,10 +7,14 @@
 // boundary aborts the host process. Production code propagates `Result`;
 // `#[cfg(test)]` code keeps unwrap/expect.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
-// Many unit-test helpers are exercised only by `#[cfg(target_os = "macos")]`
-// Metal tests. Keep full dead-code / unused-import lints on macOS and on every
-// non-test build across all platforms while keeping non-macOS test builds clean.
-#![cfg_attr(all(test, not(target_os = "macos")), allow(dead_code, unused_imports))]
+// Many test-hook helpers are exercised only by `#[cfg(target_os = "macos")]`
+// Metal tests in `crates/mlx-core-tests`. Keep full dead-code / unused-import
+// lints on macOS and on every non-test-hooks build across all platforms while
+// keeping non-macOS `--all-features` builds clean.
+#![cfg_attr(
+    all(any(test, feature = "test-hooks"), not(target_os = "macos")),
+    allow(dead_code, unused_imports)
+)]
 
 pub mod accelerator;
 pub use accelerator::{RuntimeCapabilities, get_runtime_capabilities};
@@ -19,12 +23,14 @@ pub mod audio;
 pub mod autograd;
 pub mod base64;
 pub use base64::decode_base64_strict;
-#[cfg(test)]
-mod benchmarks;
 pub mod cache_limit;
 pub mod calibration;
 pub mod cold_tier;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod compiled_graph;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod compiled_graph;
 pub mod convert;
 pub mod convert_gemma_import;
 pub mod dataset;
@@ -32,8 +38,16 @@ pub mod decode_profiler;
 pub mod disk_tier;
 pub mod engine;
 pub mod grpo;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod host_form_factor;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod host_form_factor;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod inference_trace;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod inference_trace;
 pub mod kernels;
 pub mod model_thread;
 pub mod models;

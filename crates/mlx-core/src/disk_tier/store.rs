@@ -36,7 +36,18 @@ pub struct Lineage<'a> {
 }
 
 impl<'a> Lineage<'a> {
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn text(tokens: &'a [u32], salt: u64) -> Self {
+        Self {
+            tokens,
+            extra_keys: &[],
+            salt,
+        }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn text(tokens: &'a [u32], salt: u64) -> Self {
         Self {
             tokens,
             extra_keys: &[],
@@ -50,7 +61,11 @@ pub type EntryId = u64;
 /// The rows a state may hold past its last whole 32-token block: the 16-row
 /// part page a state moved from a 16-token store ends on. Its KV is a
 /// fragment object of that many rows on the tier, not a block.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) const PART_PAGE_ROWS: usize = 16;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const PART_PAGE_ROWS: usize = 16;
 
 /// A publication's class (Splash `StateClass` as `StateCache` keeps it): a
 /// checkpoint is disposable and goes before ordinary states.
@@ -66,8 +81,16 @@ pub enum StateClass {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Inserted {
     pub id: EntryId,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) new: bool,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub new: bool,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) upgraded: bool,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub upgraded: bool,
 }
 
 /// A state's copy on the SSD tier (Splash `StateCache::Entry::disk`).
@@ -75,16 +98,44 @@ pub struct Inserted {
 pub struct DiskCopy {
     pub key: mlx_paged_attn::ColdCacheKey,
     /// The object's file size, what the tier's quota is charged.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) bytes: u64,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub bytes: u64,
     /// The write landed; until then the copy is in flight.
     pub landed: bool,
     /// The first row the copy's context window holds (Splash
     /// `QwenLogicalLengths`, which the entry keeps beside its slot).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) window_begin: u32,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub window_begin: u32,
     /// Some block of the state's chain is not on the tier yet: the chain
     /// stays marked (Splash `StateCache::marks`: a disk state needs its KV
     /// as it is).
     pub chain_owed: bool,
+}
+
+#[cfg(feature = "test-hooks")]
+impl DiskCopy {
+    #[doc(hidden)]
+    pub fn new(
+        key: mlx_paged_attn::ColdCacheKey,
+        bytes: u64,
+        landed: bool,
+        window_begin: u32,
+        chain_owed: bool,
+    ) -> Self {
+        Self {
+            key,
+            bytes,
+            landed,
+            window_begin,
+            chain_owed,
+        }
+    }
 }
 
 /// One state on one block: a RAM copy, a disk copy, or both (Splash
@@ -149,13 +200,33 @@ impl<S> Entry<S> {
         self.salt
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn block_size(&self) -> u32 {
+        self.block_size
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn block_size(&self) -> u32 {
         self.block_size
     }
 
     /// The RAM copy's bytes and its lineage's token and chain vectors: a
     /// state on disk only holds its lineage alone.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn state_bytes(&self) -> u64 {
+        self.state_bytes_inner()
+    }
+
+    /// The RAM copy's bytes and its lineage's token and chain vectors: a
+    /// state on disk only holds its lineage alone.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn state_bytes(&self) -> u64 {
+        self.state_bytes_inner()
+    }
+
+    fn state_bytes_inner(&self) -> u64 {
         let ram = if self.ram.is_some() {
             self.cached_bytes
         } else {
@@ -180,12 +251,33 @@ impl<S> Entry<S> {
 
     /// Set once when the entry is made; an upgrade keeps it (Splash
     /// `StateCache::entryFor`, `makeOrdinary`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn publication(&self) -> u64 {
         self.publication
     }
 
+    /// Set once when the entry is made; an upgrade keeps it (Splash
+    /// `StateCache::entryFor`, `makeOrdinary`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn publication(&self) -> u64 {
+        self.publication
+    }
+
     /// The bytes its RAM copy holds once it has one, its lineage's too.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn resident_bytes(&self) -> u64 {
+        self.resident_bytes_inner()
+    }
+
+    /// The bytes its RAM copy holds once it has one, its lineage's too.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn resident_bytes(&self) -> u64 {
+        self.resident_bytes_inner()
+    }
+
+    fn resident_bytes_inner(&self) -> u64 {
         self.cached_bytes.saturating_add(self.lineage_bytes)
     }
 
@@ -227,7 +319,18 @@ struct PromptKey<'a> {
     salt: u64,
 }
 
+#[cfg(not(feature = "test-hooks"))]
 fn block_chain(lineage: Lineage<'_>, block_size: u32) -> Vec<u64> {
+    block_chain_inner(lineage, block_size)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn block_chain(lineage: Lineage<'_>, block_size: u32) -> Vec<u64> {
+    block_chain_inner(lineage, block_size)
+}
+
+fn block_chain_inner(lineage: Lineage<'_>, block_size: u32) -> Vec<u64> {
     let bs = block_size as usize;
     if bs == 0 {
         return Vec::new();
@@ -280,16 +383,30 @@ fn next_generation() -> u64 {
     GENERATIONS.fetch_add(1, Ordering::Relaxed)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct StoreHit {
-    pub(crate) id: EntryId,
-    pub(crate) depth: usize,
+mod hit_types {
+    use super::EntryId;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct StoreHit {
+        pub id: EntryId,
+        pub depth: usize,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use hit_types::StoreHit;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use hit_types::StoreHit;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StoreBytes {
     pub entries: usize,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) state_bytes: u64,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub state_bytes: u64,
 }
 
 pub struct HybridStateStore<S> {
@@ -307,7 +424,18 @@ pub struct HybridStateStore<S> {
 }
 
 impl<S: StateBytes> HybridStateStore<S> {
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn new(block_size: u32) -> Self {
+        Self::new_inner(block_size)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn new(block_size: u32) -> Self {
+        Self::new_inner(block_size)
+    }
+
+    fn new_inner(block_size: u32) -> Self {
         Self {
             block_size: block_size.max(1),
             entries: Vec::new(),
@@ -343,7 +471,14 @@ impl<S: StateBytes> HybridStateStore<S> {
         self.recency = recency;
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn block_size(&self) -> u32 {
+        self.block_size
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn block_size(&self) -> u32 {
         self.block_size
     }
 
@@ -466,7 +601,33 @@ impl<S: StateBytes> HybridStateStore<S> {
     /// Publishes a state whose only copy is `disk`, `cached_bytes` long,
     /// at the end of `lineage` (Splash `StateCache::publishStateToDisk`: a
     /// block's state is published once, so no state may sit there).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn insert_disk(
+        &mut self,
+        lineage: Lineage<'_>,
+        cached_bytes: u64,
+        class: StateClass,
+        disk: DiskCopy,
+    ) -> Result<EntryId> {
+        self.insert_disk_inner(lineage, cached_bytes, class, disk)
+    }
+
+    /// Publishes a state whose only copy is `disk`, `cached_bytes` long,
+    /// at the end of `lineage` (Splash `StateCache::publishStateToDisk`: a
+    /// block's state is published once, so no state may sit there).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn insert_disk(
+        &mut self,
+        lineage: Lineage<'_>,
+        cached_bytes: u64,
+        class: StateClass,
+        disk: DiskCopy,
+    ) -> Result<EntryId> {
+        self.insert_disk_inner(lineage, cached_bytes, class, disk)
+    }
+
+    fn insert_disk_inner(
         &mut self,
         lineage: Lineage<'_>,
         cached_bytes: u64,
@@ -494,7 +655,35 @@ impl<S: StateBytes> HybridStateStore<S> {
     /// Takes back a persistent tier's state whose only copy is `disk`,
     /// stamped `last_used` as its earlier process left it (Splash
     /// `StateCache::adoptDisk`: one state per block).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn adopt_disk(
+        &mut self,
+        lineage: Lineage<'_>,
+        cached_bytes: u64,
+        class: StateClass,
+        disk: DiskCopy,
+        last_used: u64,
+    ) -> Result<EntryId> {
+        self.adopt_disk_inner(lineage, cached_bytes, class, disk, last_used)
+    }
+
+    /// Takes back a persistent tier's state whose only copy is `disk`,
+    /// stamped `last_used` as its earlier process left it (Splash
+    /// `StateCache::adoptDisk`: one state per block).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn adopt_disk(
+        &mut self,
+        lineage: Lineage<'_>,
+        cached_bytes: u64,
+        class: StateClass,
+        disk: DiskCopy,
+        last_used: u64,
+    ) -> Result<EntryId> {
+        self.adopt_disk_inner(lineage, cached_bytes, class, disk, last_used)
+    }
+
+    fn adopt_disk_inner(
         &mut self,
         lineage: Lineage<'_>,
         cached_bytes: u64,
@@ -513,7 +702,32 @@ impl<S: StateBytes> HybridStateStore<S> {
     /// 32-token blocks and [`PART_PAGE_ROWS`] more rows. Its chain is the
     /// whole blocks'; it keeps the image keys of its part page too, which
     /// its object's key and label carry.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn adopt_disk_on_part_page(
+        &mut self,
+        lineage: Lineage<'_>,
+        cached_bytes: u64,
+        class: StateClass,
+        disk: DiskCopy,
+        last_used: u64,
+    ) -> Result<EntryId> {
+        self.adopt_disk_on_part_page_inner(lineage, cached_bytes, class, disk, last_used)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn adopt_disk_on_part_page(
+        &mut self,
+        lineage: Lineage<'_>,
+        cached_bytes: u64,
+        class: StateClass,
+        disk: DiskCopy,
+        last_used: u64,
+    ) -> Result<EntryId> {
+        self.adopt_disk_on_part_page_inner(lineage, cached_bytes, class, disk, last_used)
+    }
+
+    fn adopt_disk_on_part_page_inner(
         &mut self,
         lineage: Lineage<'_>,
         cached_bytes: u64,
@@ -552,8 +766,9 @@ impl<S: StateBytes> HybridStateStore<S> {
     }
 
     /// The clock's next stamp.
-    #[cfg(test)]
-    pub(crate) fn next_stamp(&self) -> u64 {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn next_stamp(&self) -> u64 {
         self.recency.next()
     }
 
@@ -614,7 +829,21 @@ impl<S: StateBytes> HybridStateStore<S> {
     /// Splash `Cache::superseded`: the ordinary states past `id`'s block
     /// all go on through one next block, so its conversation went on from
     /// it.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn superseded(&self, id: EntryId) -> bool {
+        self.superseded_inner(id)
+    }
+
+    /// Splash `Cache::superseded`: the ordinary states past `id`'s block
+    /// all go on through one next block, so its conversation went on from
+    /// it.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn superseded(&self, id: EntryId) -> bool {
+        self.superseded_inner(id)
+    }
+
+    fn superseded_inner(&self, id: EntryId) -> bool {
         let Some(entry) = self.get(id) else {
             return false;
         };
@@ -655,7 +884,18 @@ impl<S: StateBytes> HybridStateStore<S> {
 
     /// The block `lineage` ends on and the state there, if any (Splash
     /// `Cache::blockAt`, `StateCache::stateResident`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn locate(&self, lineage: Lineage<'_>) -> (u64, Option<EntryId>) {
+        self.locate_inner(lineage)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn locate(&self, lineage: Lineage<'_>) -> (u64, Option<EntryId>) {
+        self.locate_inner(lineage)
+    }
+
+    fn locate_inner(&self, lineage: Lineage<'_>) -> (u64, Option<EntryId>) {
         let chain = block_chain(lineage, self.block_size);
         let key = self.prompt_key_with_chain(lineage, &chain);
         (
@@ -666,7 +906,22 @@ impl<S: StateBytes> HybridStateStore<S> {
 
     /// Like [`Self::locate`], reusing a precomputed block hash `chain` for
     /// whole-block lineages without re-hashing the prefix.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn locate_with_chain(
+        &self,
+        lineage: Lineage<'_>,
+        chain: &[u64],
+    ) -> (u64, Option<EntryId>) {
+        self.locate_with_chain_inner(lineage, chain)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn locate_with_chain(&self, lineage: Lineage<'_>, chain: &[u64]) -> (u64, Option<EntryId>) {
+        self.locate_with_chain_inner(lineage, chain)
+    }
+
+    fn locate_with_chain_inner(
         &self,
         lineage: Lineage<'_>,
         chain: &[u64],
@@ -689,7 +944,21 @@ impl<S: StateBytes> HybridStateStore<S> {
     /// Reuses entry `id` and restamps it; an ordinary reuse upgrades a
     /// checkpoint, a checkpoint never downgrades an ordinary state (Splash
     /// `StateCache::reuseStoredState`). False when it is gone.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn reuse(&mut self, id: EntryId, checkpoint: bool) -> bool {
+        self.reuse_inner(id, checkpoint)
+    }
+
+    /// Reuses entry `id` and restamps it; an ordinary reuse upgrades a
+    /// checkpoint, a checkpoint never downgrades an ordinary state (Splash
+    /// `StateCache::reuseStoredState`). False when it is gone.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn reuse(&mut self, id: EntryId, checkpoint: bool) -> bool {
+        self.reuse_inner(id, checkpoint)
+    }
+
+    fn reuse_inner(&mut self, id: EntryId, checkpoint: bool) -> bool {
         if self.get(id).is_none() {
             return false;
         }
@@ -716,7 +985,20 @@ impl<S: StateBytes> HybridStateStore<S> {
 
     /// The deepest state `b < |P|` whose lineage equals `P[..b]`; on a tie
     /// the most recently used (Splash `StateCache::acquireDeepest`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn lookup(&self, prompt: Lineage<'_>) -> Option<StoreHit> {
+        self.lookup_inner(prompt)
+    }
+
+    /// The deepest state `b < |P|` whose lineage equals `P[..b]`; on a tie
+    /// the most recently used (Splash `StateCache::acquireDeepest`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn lookup(&self, prompt: Lineage<'_>) -> Option<StoreHit> {
+        self.lookup_inner(prompt)
+    }
+
+    fn lookup_inner(&self, prompt: Lineage<'_>) -> Option<StoreHit> {
         let chain = block_chain(prompt, self.block_size);
         let key = self.prompt_key_with_chain(prompt, &chain);
         self.entries
@@ -732,7 +1014,18 @@ impl<S: StateBytes> HybridStateStore<S> {
     /// [`Self::lookup`] among states at most `depth` deep: the GDN half of a
     /// composite state serves a request that needs no draft (Splash
     /// `QwenStateStorage::restore` with `restoreDraftState` false).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn lookup_within(&self, prompt: Lineage<'_>, depth: usize) -> Option<StoreHit> {
+        self.lookup_within_inner(prompt, depth)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn lookup_within(&self, prompt: Lineage<'_>, depth: usize) -> Option<StoreHit> {
+        self.lookup_within_inner(prompt, depth)
+    }
+
+    fn lookup_within_inner(&self, prompt: Lineage<'_>, depth: usize) -> Option<StoreHit> {
         let chain = block_chain(prompt, self.block_size);
         let key = self.prompt_key_with_chain(prompt, &chain);
         self.entries
@@ -747,7 +1040,22 @@ impl<S: StateBytes> HybridStateStore<S> {
 
     /// The deepest state of [`Self::lookup_within`] that `accept` takes,
     /// deeper ones it refuses passed over, the prompt's chain hashed once.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn deepest_accepted_within(
+        &self,
+        prompt: Lineage<'_>,
+        depth: usize,
+        accept: impl FnMut(EntryId) -> bool,
+    ) -> Option<StoreHit> {
+        let chain = self.compute_chain(prompt);
+        self.deepest_accepted_within_with_chain(prompt, &chain, depth, accept)
+    }
+
+    /// The deepest state of [`Self::lookup_within`] that `accept` takes,
+    /// deeper ones it refuses passed over, the prompt's chain hashed once.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn deepest_accepted_within(
         &self,
         prompt: Lineage<'_>,
         depth: usize,
@@ -760,7 +1068,33 @@ impl<S: StateBytes> HybridStateStore<S> {
     /// Like [`Self::deepest_accepted_within`], reusing a precomputed block hash
     /// `chain` (from [`Self::compute_chain`]) so callers do not re-hash the
     /// prompt across repeated probes or lookups.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn deepest_accepted_within_with_chain(
+        &self,
+        prompt: Lineage<'_>,
+        chain: &[u64],
+        depth: usize,
+        accept: impl FnMut(EntryId) -> bool,
+    ) -> Option<StoreHit> {
+        self.deepest_accepted_within_with_chain_inner(prompt, chain, depth, accept)
+    }
+
+    /// Like [`Self::deepest_accepted_within`], reusing a precomputed block hash
+    /// `chain` (from [`Self::compute_chain`]) so callers do not re-hash the
+    /// prompt across repeated probes or lookups.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn deepest_accepted_within_with_chain(
+        &self,
+        prompt: Lineage<'_>,
+        chain: &[u64],
+        depth: usize,
+        accept: impl FnMut(EntryId) -> bool,
+    ) -> Option<StoreHit> {
+        self.deepest_accepted_within_with_chain_inner(prompt, chain, depth, accept)
+    }
+
+    fn deepest_accepted_within_with_chain_inner(
         &self,
         prompt: Lineage<'_>,
         chain: &[u64],
@@ -798,7 +1132,21 @@ impl<S: StateBytes> HybridStateStore<S> {
     /// An unfinished turn resumes from the state at `block`, published or
     /// yet to be; a checkpoint there becomes ordinary (Splash
     /// `StateCache::useState`). Recency is set when the last use ends.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn use_state(&mut self, block: u64) {
+        self.use_state_inner(block);
+    }
+
+    /// An unfinished turn resumes from the state at `block`, published or
+    /// yet to be; a checkpoint there becomes ordinary (Splash
+    /// `StateCache::useState`). Recency is set when the last use ends.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn use_state(&mut self, block: u64) {
+        self.use_state_inner(block);
+    }
+
+    fn use_state_inner(&mut self, block: u64) {
         let uses = self.uses.entry(block).or_insert(0);
         *uses += 1;
         if *uses == 1 {
@@ -814,7 +1162,20 @@ impl<S: StateBytes> HybridStateStore<S> {
 
     /// Ends one use of `block`; at the last, its state becomes the newest of
     /// its class (Splash `StateCache::unuse`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn end_use(&mut self, block: u64) {
+        self.end_use_inner(block);
+    }
+
+    /// Ends one use of `block`; at the last, its state becomes the newest of
+    /// its class (Splash `StateCache::unuse`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn end_use(&mut self, block: u64) {
+        self.end_use_inner(block);
+    }
+
+    fn end_use_inner(&mut self, block: u64) {
         let Some(uses) = self.uses.get_mut(&block) else {
             return;
         };
@@ -839,7 +1200,20 @@ impl<S: StateBytes> HybridStateStore<S> {
 
     /// `id` and its publication while it is a checkpoint (Splash
     /// `StateCache::checkpointState`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn checkpoint_state(&self, id: EntryId) -> Option<(EntryId, u64)> {
+        self.checkpoint_state_inner(id)
+    }
+
+    /// `id` and its publication while it is a checkpoint (Splash
+    /// `StateCache::checkpointState`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn checkpoint_state(&self, id: EntryId) -> Option<(EntryId, u64)> {
+        self.checkpoint_state_inner(id)
+    }
+
+    fn checkpoint_state_inner(&self, id: EntryId) -> Option<(EntryId, u64)> {
         self.get(id)
             .filter(|entry| entry.checkpoint)
             .map(|entry| (entry.id, entry.publication))
@@ -847,20 +1221,50 @@ impl<S: StateBytes> HybridStateStore<S> {
 
     /// Splash `StateCache::checkpointPinned`: no restore holds a lease on a
     /// stored state, so a checkpoint is never pinned.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn checkpoint_pinned(&self, _id: EntryId, _publication: u64) -> bool {
+        false
+    }
+
+    /// Splash `StateCache::checkpointPinned`: no restore holds a lease on a
+    /// stored state, so a checkpoint is never pinned.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn checkpoint_pinned(&self, _id: EntryId, _publication: u64) -> bool {
         false
     }
 
     /// Some entry sits on a strict descendant of `block` (Splash
     /// `KvCache::stateBelow`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn state_below(&self, block: u64) -> bool {
+        self.state_below_inner(block)
+    }
+
+    /// Some entry sits on a strict descendant of `block` (Splash
+    /// `KvCache::stateBelow`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn state_below(&self, block: u64) -> bool {
+        self.state_below_inner(block)
+    }
+
+    fn state_below_inner(&self, block: u64) -> bool {
         self.entries
             .iter()
             .any(|entry| entry.chain[..entry.chain.len().saturating_sub(1)].contains(&block))
     }
 
     /// The block hashes of `lineage`'s whole blocks, as the store keys them.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn chain(&self, lineage: Lineage<'_>) -> Vec<u64> {
+        block_chain(lineage, self.block_size)
+    }
+
+    /// The block hashes of `lineage`'s whole blocks, as the store keys them.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn chain(&self, lineage: Lineage<'_>) -> Vec<u64> {
         block_chain(lineage, self.block_size)
     }
 
@@ -878,7 +1282,19 @@ impl<S: StateBytes> HybridStateStore<S> {
     }
 
     /// The block of every entry whose chain must stay resident.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn marks(&self) -> impl Iterator<Item = u64> + '_ {
+        self.marks_inner()
+    }
+
+    /// The block of every entry whose chain must stay resident.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn marks(&self) -> impl Iterator<Item = u64> + '_ {
+        self.marks_inner()
+    }
+
+    fn marks_inner(&self) -> impl Iterator<Item = u64> + '_ {
         self.entries
             .iter()
             .filter(|entry| entry.marks_chain())
@@ -886,7 +1302,19 @@ impl<S: StateBytes> HybridStateStore<S> {
     }
 
     /// Sets `id`'s disk copy; false when it is gone.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn set_disk(&mut self, id: EntryId, disk: Option<DiskCopy>) -> bool {
+        self.set_disk_inner(id, disk)
+    }
+
+    /// Sets `id`'s disk copy; false when it is gone.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_disk(&mut self, id: EntryId, disk: Option<DiskCopy>) -> bool {
+        self.set_disk_inner(id, disk)
+    }
+
+    fn set_disk_inner(&mut self, id: EntryId, disk: Option<DiskCopy>) -> bool {
         let set = self.get_mut(id).map(|entry| entry.disk = disk).is_some();
         if set {
             self.changed();
@@ -895,14 +1323,39 @@ impl<S: StateBytes> HybridStateStore<S> {
     }
 
     /// A copy taken here may land: the generation moves.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn disk_mut(&mut self, id: EntryId) -> Option<&mut DiskCopy> {
+        self.disk_mut_inner(id)
+    }
+
+    /// A copy taken here may land: the generation moves.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn disk_mut(&mut self, id: EntryId) -> Option<&mut DiskCopy> {
+        self.disk_mut_inner(id)
+    }
+
+    fn disk_mut_inner(&mut self, id: EntryId) -> Option<&mut DiskCopy> {
         self.changed();
         self.get_mut(id).and_then(|entry| entry.disk.as_mut())
     }
 
     /// Gives disk-only `id` its RAM copy back (Splash
     /// `StateCache::promote`); false when it is gone or holds one.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn promote(&mut self, id: EntryId, state: S) -> bool {
+        self.promote_inner(id, state)
+    }
+
+    /// Gives disk-only `id` its RAM copy back (Splash
+    /// `StateCache::promote`); false when it is gone or holds one.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn promote(&mut self, id: EntryId, state: S) -> bool {
+        self.promote_inner(id, state)
+    }
+
+    fn promote_inner(&mut self, id: EntryId, state: S) -> bool {
         match self.get_mut(id) {
             Some(entry) if entry.ram.is_none() => {
                 entry.cached_bytes = state.state_bytes();
@@ -916,7 +1369,20 @@ impl<S: StateBytes> HybridStateStore<S> {
 
     /// Installs or replaces `id`'s RAM copy and updates `cached_bytes`
     /// atomically; false when `id` is gone.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn replace_ram(&mut self, id: EntryId, state: S) -> bool {
+        self.replace_ram_inner(id, state)
+    }
+
+    /// Installs or replaces `id`'s RAM copy and updates `cached_bytes`
+    /// atomically; false when `id` is gone.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn replace_ram(&mut self, id: EntryId, state: S) -> bool {
+        self.replace_ram_inner(id, state)
+    }
+
+    fn replace_ram_inner(&mut self, id: EntryId, state: S) -> bool {
         match self.get_mut(id) {
             Some(entry) => {
                 entry.cached_bytes = state.state_bytes();
@@ -949,712 +1415,12 @@ impl<S: StateBytes> HybridStateStore<S> {
         self.uses.clear();
         self.changed();
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    use super::*;
-
-    type Log = Rc<RefCell<Vec<String>>>;
-
-    struct TestState {
-        name: String,
-        bytes: u64,
-        log: Log,
-    }
-
-    impl StateBytes for TestState {
-        fn state_bytes(&self) -> u64 {
-            self.bytes
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_entry_chain_for_test(&mut self, index: usize, chain: Vec<u64>) {
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.chain = chain;
         }
-    }
-
-    impl Drop for TestState {
-        fn drop(&mut self) {
-            self.log.borrow_mut().push(format!("drop {}", self.name));
-        }
-    }
-
-    type Store = HybridStateStore<TestState>;
-
-    const BS: u32 = 16;
-    const ANCHOR: u64 = 60;
-
-    fn lineage(seed: u32, len: usize) -> Vec<u32> {
-        (0..len as u32).map(|i| seed * 100_000 + i).collect()
-    }
-
-    fn fork(base: &[u32], at: usize, len: usize, seed: u32) -> Vec<u32> {
-        let mut tokens = base[..at].to_vec();
-        tokens.extend((0..(len - at) as u32).map(|i| seed * 100_000 + 50_000 + i));
-        tokens
-    }
-
-    struct Fixture {
-        log: Log,
-    }
-
-    impl Fixture {
-        fn new() -> Self {
-            Self { log: Rc::default() }
-        }
-
-        fn state(&self, name: &str) -> TestState {
-            TestState {
-                name: name.to_owned(),
-                bytes: ANCHOR,
-                log: self.log.clone(),
-            }
-        }
-
-        fn drain(&self) -> Vec<String> {
-            std::mem::take(&mut *self.log.borrow_mut())
-        }
-    }
-
-    fn hit(store: &Store, prompt: &[u32], salt: u64) -> Option<usize> {
-        store
-            .lookup(Lineage::text(prompt, salt))
-            .map(|hit| hit.depth)
-    }
-
-    #[test]
-    fn deepest_exact_resume_across_states() {
-        let fx = Fixture::new();
-        let mut store = Store::new(BS);
-        let a = lineage(1, 100);
-        let b = lineage(2, 300);
-        store
-            .insert(
-                Lineage::text(&a[..64], 0),
-                fx.state("a64"),
-                StateClass::Ordinary,
-            )
-            .unwrap();
-        store
-            .insert(
-                Lineage::text(&b[..160], 0),
-                fx.state("b160"),
-                StateClass::Ordinary,
-            )
-            .unwrap();
-        store
-            .insert(
-                Lineage::text(&b[..240], 0),
-                fx.state("b240"),
-                StateClass::Ordinary,
-            )
-            .unwrap();
-
-        assert_eq!(hit(&store, &fork(&a, 80, 120, 3), 0), Some(64));
-        assert_eq!(hit(&store, &fork(&a, 40, 120, 3), 0), None);
-        assert_eq!(hit(&store, &fork(&b, 250, 400, 4), 0), Some(240));
-        assert_eq!(hit(&store, &fork(&b, 200, 400, 4), 0), Some(160));
-        // `b < |P|`: a prompt equal to the lineage cannot resume at its end.
-        assert_eq!(hit(&store, &b[..240], 0), Some(160));
-    }
-
-    #[test]
-    fn equal_depth_prefers_recent() {
-        let fx = Fixture::new();
-        let mut store = Store::new(BS);
-        let base = lineage(1, 64);
-        let id = store
-            .insert(
-                Lineage::text(&base, 0),
-                fx.state("c64"),
-                StateClass::Ordinary,
-            )
-            .unwrap()
-            .id;
-        let prompt = [base.clone(), vec![1, 2]].concat();
-        let found = store.lookup(Lineage::text(&prompt, 0)).unwrap();
-        assert_eq!((found.id, found.depth), (id, 64));
-
-        let other = store
-            .insert(
-                Lineage::text(&base, 9),
-                fx.state("c64 salt 9"),
-                StateClass::Ordinary,
-            )
-            .unwrap()
-            .id;
-        assert_ne!(other, id);
-        assert_eq!(store.lookup(Lineage::text(&prompt, 9)).unwrap().id, other);
-    }
-
-    #[test]
-    fn salt_isolates_lineages() {
-        let fx = Fixture::new();
-        let mut store = Store::new(BS);
-        let a = lineage(1, 100);
-        store
-            .insert(
-                Lineage::text(&a[..96], 7),
-                fx.state("a"),
-                StateClass::Ordinary,
-            )
-            .unwrap();
-        assert_eq!(hit(&store, &a, 7), Some(96));
-        assert_eq!(hit(&store, &a, 0), None);
-        assert_eq!(hit(&store, &a, 8), None);
-    }
-
-    #[test]
-    fn extra_keys_split_lineages_with_equal_tokens() {
-        let fx = Fixture::new();
-        let mut store = Store::new(BS);
-        let a = lineage(1, 100);
-        let image = vec![vec![], vec![42]];
-        let keyed = Lineage {
-            tokens: &a[..32],
-            extra_keys: &image,
-            salt: 0,
-        };
-        store
-            .insert(keyed, fx.state("a32"), StateClass::Ordinary)
-            .unwrap();
-        store
-            .insert(
-                Lineage::text(&a[..16], 0),
-                fx.state("a16"),
-                StateClass::Ordinary,
-            )
-            .unwrap();
-        let probe = Lineage {
-            tokens: &a,
-            extra_keys: &image,
-            salt: 0,
-        };
-        assert_eq!(store.lookup(probe).map(|hit| hit.depth), Some(32));
-        // Without the image key only the block before it still lines up.
-        assert_eq!(hit(&store, &a, 0), Some(16));
-    }
-
-    #[test]
-    fn block_size_32_keys_match_the_allocator_chain() {
-        let fx = Fixture::new();
-        let mut store = Store::new(32);
-        let a = lineage(1, 100);
-        let id = store
-            .insert(
-                Lineage::text(&a[..64], 5),
-                fx.state("a"),
-                StateClass::Ordinary,
-            )
-            .unwrap()
-            .id;
-        let expected =
-            mlx_paged_attn::chain_hashes_per_block(&a[..64], 32, &vec![Vec::new(); 2], 5);
-        let entry = store.get(id).unwrap();
-        assert_eq!(entry.chain(), &expected[..]);
-        assert_eq!(entry.mark(), expected[1]);
-        assert!(
-            store
-                .insert(
-                    Lineage::text(&a[..48], 5),
-                    fx.state("bad"),
-                    StateClass::Ordinary
-                )
-                .is_err(),
-            "48 is a 16-boundary, not a 32-boundary"
-        );
-        assert_eq!(hit(&store, &fork(&a, 70, 120, 2), 5), Some(64));
-        assert_eq!(hit(&store, &fork(&a, 60, 120, 2), 5), None);
-    }
-
-    #[test]
-    fn hash_collision_with_different_tokens_misses() {
-        let fx = Fixture::new();
-        let mut store = Store::new(BS);
-        let a = lineage(1, 100);
-        let b = lineage(2, 100);
-        store
-            .insert(
-                Lineage::text(&a[..64], 0),
-                fx.state("a"),
-                StateClass::Ordinary,
-            )
-            .unwrap();
-        // Forge a collision: A's entry now carries B's block hashes.
-        store.entries[0].chain = block_chain(Lineage::text(&b[..64], 0), BS);
-        assert_eq!(hit(&store, &b, 0), None);
-    }
-
-    /// The stored-state probe takes the deepest state `accept` takes: a
-    /// deeper state it refuses is passed over for the next one down, not
-    /// for the shallowest; none when it refuses every one; states past the
-    /// depth or off the lineage are never offered.
-    #[test]
-    fn the_probe_takes_the_deepest_state_it_accepts() {
-        let fx = Fixture::new();
-        let mut store = Store::new(BS);
-        let a = lineage(1, 200);
-        let mut ids = Vec::new();
-        for (row, name) in [(32, "a32"), (64, "a64"), (96, "a96"), (160, "a160")] {
-            let inserted = store
-                .insert(
-                    Lineage::text(&a[..row], 0),
-                    fx.state(name),
-                    StateClass::Ordinary,
-                )
-                .unwrap();
-            ids.push((inserted.id, row));
-        }
-        let other = store
-            .insert(
-                Lineage::text(&lineage(2, 128), 0),
-                fx.state("b128"),
-                StateClass::Ordinary,
-            )
-            .unwrap()
-            .id;
-        let id_at = |row: usize| ids.iter().find(|(_, at)| *at == row).unwrap().0;
-        let prompt = Lineage::text(&a[..120], 0);
-        let probe = |refused: &[usize]| {
-            let mut offered = Vec::new();
-            let found = store.deepest_accepted_within(prompt, 119, |id| {
-                offered.push(id);
-                !refused.iter().any(|&row| id_at(row) == id)
-            });
-            (found.map(|hit| (hit.id, hit.depth)), offered)
-        };
-
-        assert_eq!(probe(&[]).0, Some((id_at(96), 96)));
-        let (found, offered) = probe(&[96]);
-        assert_eq!(found, Some((id_at(64), 64)), "the deeper state is refused");
-        assert_eq!(offered, vec![id_at(96), id_at(64)]);
-        assert_eq!(
-            probe(&[96, 64]).0,
-            Some((id_at(32), 32)),
-            "two deeper states are refused"
-        );
-        let (found, offered) = probe(&[96, 64, 32]);
-        assert_eq!(found, None, "every state is refused");
-        assert!(!offered.contains(&id_at(160)), "past the depth");
-        assert!(!offered.contains(&other), "off the lineage");
-    }
-
-    /// A state sits only on a complete KV block (Splash `Cache::blockAt`).
-    /// Mutation PB1: `insert` skips the alignment check → red.
-    #[test]
-    fn a_state_sits_only_on_a_whole_block() {
-        let fx = Fixture::new();
-        let mut store = Store::new(BS);
-        let a = lineage(1, 100);
-        for row in [0, 40, 99] {
-            let error = store
-                .insert(
-                    Lineage::text(&a[..row], 0),
-                    fx.state("x"),
-                    StateClass::Ordinary,
-                )
-                .err()
-                .map(|error| error.reason);
-            assert!(
-                error
-                    .as_deref()
-                    .is_some_and(|reason| reason.contains("is not a complete KV block")),
-                "row {row}: {error:?}"
-            );
-        }
-        assert_eq!(store.bytes().entries, 0);
-        store
-            .insert(
-                Lineage::text(&a[..96], 0),
-                fx.state("a"),
-                StateClass::Ordinary,
-            )
-            .unwrap();
-        assert_eq!(store.bytes().entries, 1);
-    }
-
-    /// One state per block: a second publish on the same block of the same
-    /// lineage reuses the first and restamps it (Splash
-    /// `reuseCompositeState`); another salt is another block.
-    /// Mutation DD1: no dedup in `insert` → red (two entries).
-    #[test]
-    fn a_second_state_on_one_block_reuses_the_first() {
-        let fx = Fixture::new();
-        let mut store = Store::new(BS);
-        let a = lineage(1, 192);
-        let first = store
-            .insert(
-                Lineage::text(&a, 0),
-                fx.state("first"),
-                StateClass::Ordinary,
-            )
-            .unwrap()
-            .id;
-        let stamp = store.get(first).unwrap().last_used();
-        let again = store
-            .insert(
-                Lineage::text(&a, 0),
-                fx.state("again"),
-                StateClass::Ordinary,
-            )
-            .unwrap()
-            .id;
-        assert_eq!(again, first);
-        assert_eq!(store.bytes().entries, 1);
-        assert!(store.get(first).unwrap().last_used() > stamp);
-        assert_eq!(fx.drain(), vec!["drop again".to_owned()]);
-        store
-            .insert(
-                Lineage::text(&a, 3),
-                fx.state("salted"),
-                StateClass::Ordinary,
-            )
-            .unwrap();
-        assert_eq!(store.bytes().entries, 2);
-    }
-
-    /// The last use of a block restamps its state.
-    #[test]
-    fn end_use_restamps_and_units_go_oldest_first() {
-        let fx = Fixture::new();
-        let mut store = Store::new(BS);
-        let a = store
-            .insert(
-                Lineage::text(&lineage(1, 32), 0),
-                fx.state("a"),
-                StateClass::Ordinary,
-            )
-            .unwrap()
-            .id;
-        let b = store
-            .insert(
-                Lineage::text(&lineage(2, 32), 0),
-                fx.state("b"),
-                StateClass::Ordinary,
-            )
-            .unwrap()
-            .id;
-        let a_mark = store.get(a).unwrap().mark();
-        let oldest = |store: &Store| {
-            store
-                .entries()
-                .min_by_key(|entry| entry.last_used())
-                .map(|entry| entry.id())
-        };
-        assert_eq!(oldest(&store), Some(a));
-        store.use_state(a_mark);
-        store.use_state(a_mark);
-        store.end_use(a_mark);
-        assert!(store.in_use(a_mark));
-        assert_eq!(oldest(&store), Some(a));
-        store.end_use(a_mark);
-        assert!(!store.in_use(a_mark));
-        assert_eq!(oldest(&store), Some(b));
-        assert!(store.remove(b));
-        assert!(!store.remove(b));
-        assert_eq!(store.marks().count(), 1);
-    }
-
-    #[test]
-    fn inserting_leaves_cache_limit_totals_unchanged() {
-        let fx = Fixture::new();
-        let before = crate::cache_limit::coordinator().registered_pool_bytes();
-        let mut store = Store::new(BS);
-        let a = lineage(1, 64);
-        store
-            .insert(Lineage::text(&a, 0), fx.state("a"), StateClass::Ordinary)
-            .unwrap();
-        assert_eq!(
-            crate::cache_limit::coordinator().registered_pool_bytes(),
-            before
-        );
-    }
-
-    fn class_of(store: &Store, id: EntryId) -> StateClass {
-        if store.get(id).unwrap().checkpoint() {
-            StateClass::Checkpoint
-        } else {
-            StateClass::Ordinary
-        }
-    }
-
-    /// Splash `StateCache`: an ordinary publication or a use upgrades a
-    /// checkpoint and keeps its publication; a checkpoint never downgrades
-    /// an ordinary state; a checkpoint at a block in use is ordinary.
-    /// Mutation UP1 (a reuse keeps the old class) → red.
-    #[test]
-    fn ordinary_publication_upgrades_a_checkpoint() {
-        use StateClass::{Checkpoint, Ordinary};
-        let fx = Fixture::new();
-        let mut store = Store::new(BS);
-        let a = lineage(1, 64);
-        let first = store
-            .insert(Lineage::text(&a, 0), fx.state("cp"), Checkpoint)
-            .unwrap();
-        assert!(first.new);
-        assert_eq!(class_of(&store, first.id), Checkpoint);
-        let publication = store.get(first.id).unwrap().publication();
-        assert_eq!(
-            store.checkpoint_state(first.id),
-            Some((first.id, publication))
-        );
-        assert!(!store.checkpoint_pinned(first.id, publication));
-        let again = store
-            .insert(Lineage::text(&a, 0), fx.state("ord"), Ordinary)
-            .unwrap();
-        assert_eq!(
-            again,
-            Inserted {
-                id: first.id,
-                new: false,
-                upgraded: true
-            }
-        );
-        assert_eq!(store.bytes().entries, 1);
-        assert_eq!(class_of(&store, first.id), Ordinary);
-        assert_eq!(store.get(first.id).unwrap().publication(), publication);
-        assert_eq!(store.checkpoint_state(first.id), None);
-
-        let down = store
-            .insert(Lineage::text(&a, 0), fx.state("cp again"), Checkpoint)
-            .unwrap();
-        assert!(!down.new && !down.upgraded);
-        assert_eq!(class_of(&store, first.id), Ordinary);
-
-        let b = lineage(2, 64);
-        let used = store
-            .insert(Lineage::text(&b, 0), fx.state("b"), Checkpoint)
-            .unwrap()
-            .id;
-        assert_ne!(store.get(used).unwrap().publication(), publication);
-        store.use_state(store.get(used).unwrap().mark());
-        assert_eq!(class_of(&store, used), Ordinary);
-
-        let c = lineage(3, 64);
-        let c_mark = block_chain(Lineage::text(&c, 0), BS)
-            .last()
-            .copied()
-            .unwrap();
-        store.use_state(c_mark);
-        let in_use = store
-            .insert(Lineage::text(&c, 0), fx.state("c"), Checkpoint)
-            .unwrap()
-            .id;
-        assert_eq!(class_of(&store, in_use), Ordinary);
-        assert!(store.reuse(in_use, true));
-        assert!(!store.reuse(999, false));
-    }
-
-    /// An entry's bytes count its lineage's token and chain vectors
-    /// (03-PLAN "count the token vectors").
-    /// Mutation TB1 (lineage bytes not added) → red.
-    #[test]
-    fn state_bytes_count_the_lineage() {
-        let fx = Fixture::new();
-        let mut store = Store::new(BS);
-        let short: Vec<u32> = (0..1_600).collect();
-        let long: Vec<u32> = (0..78_592).collect();
-        let a = store
-            .insert(
-                Lineage::text(&short, 0),
-                fx.state("short"),
-                StateClass::Ordinary,
-            )
-            .unwrap()
-            .id;
-        let b = store
-            .insert(
-                Lineage::text(&long, 0),
-                fx.state("long"),
-                StateClass::Ordinary,
-            )
-            .unwrap()
-            .id;
-        assert_eq!(store.get(a).unwrap().state_bytes(), ANCHOR + 6_400 + 800);
-        assert_eq!(
-            store.get(b).unwrap().state_bytes(),
-            ANCHOR + 314_368 + 39_296
-        );
-        assert_eq!(
-            store.bytes().state_bytes,
-            2 * ANCHOR + 6_400 + 800 + 314_368 + 39_296
-        );
-    }
-
-    /// Splash `KvCache::stateBelow` looks at strict ancestors only.
-    /// Mutation SB1 (the entry's own block counts) → red.
-    #[test]
-    fn state_below_sees_strict_ancestors_only() {
-        let fx = Fixture::new();
-        let mut store = Store::new(BS);
-        let a = lineage(1, 48);
-        let chain = block_chain(Lineage::text(&a, 0), BS);
-        assert_eq!(chain.len(), 3);
-        store
-            .insert(Lineage::text(&a, 0), fx.state("a"), StateClass::Ordinary)
-            .unwrap();
-        assert!(store.state_below(chain[0]));
-        assert!(store.state_below(chain[1]));
-        assert!(!store.state_below(chain[2]));
-        assert!(!store.state_below(0x5eed));
-    }
-
-    #[test]
-    fn new_store_keeps_the_block_size() {
-        assert_eq!(Store::new(16).block_size(), 16);
-        assert_eq!(Store::new(0).block_size(), 1);
-    }
-
-    #[test]
-    fn promote_and_replace_ram_update_cached_bytes() {
-        let fx = Fixture::new();
-        let mut store = Store::new(BS);
-        let a = lineage(1, 32);
-        let copy = DiskCopy {
-            key: mlx_paged_attn::ColdCacheKey::chain(
-                mlx_paged_attn::ColdGroup::DFlash2State,
-                mlx_paged_attn::ColdCacheFingerprint::from_components([b"store-test".as_slice()]),
-                None,
-                &a[..16],
-                &[],
-                0,
-                0,
-            ),
-            bytes: 1_000,
-            landed: true,
-            window_begin: 0,
-            chain_owed: false,
-        };
-        let id = store
-            .adopt_disk(Lineage::text(&a, 0), 900, StateClass::Ordinary, copy, 1)
-            .unwrap();
-        let lin = lineage_bytes(a.len(), 2);
-        assert_eq!(store.get(id).unwrap().state_bytes(), lin);
-        assert_eq!(store.get(id).unwrap().resident_bytes(), 900 + lin);
-
-        let smaller = TestState {
-            name: "smaller".to_owned(),
-            bytes: 250,
-            log: fx.log.clone(),
-        };
-        assert!(store.promote(id, smaller));
-        assert_eq!(store.get(id).unwrap().state_bytes(), 250 + lin);
-        assert_eq!(store.get(id).unwrap().resident_bytes(), 250 + lin);
-        assert_eq!(store.bytes().state_bytes, 250 + lin);
-
-        // `promote` refuses when RAM is already present, leaving bytes unchanged.
-        let rejected = TestState {
-            name: "rejected".to_owned(),
-            bytes: 500,
-            log: fx.log.clone(),
-        };
-        assert!(!store.promote(id, rejected));
-        assert_eq!(store.get(id).unwrap().state_bytes(), 250 + lin);
-
-        // `replace_ram` atomically swaps RAM and updates `cached_bytes`.
-        let larger = TestState {
-            name: "larger".to_owned(),
-            bytes: 420,
-            log: fx.log.clone(),
-        };
-        assert!(store.replace_ram(id, larger));
-        assert_eq!(store.get(id).unwrap().state_bytes(), 420 + lin);
-        assert_eq!(store.bytes().state_bytes, 420 + lin);
-        assert!(!store.replace_ram(999, fx.state("missing")));
-
-        // `replace_ram` also works on a disk-only entry (`ram.is_none()`).
-        let _ = store.drop_ram(id);
-        assert_eq!(store.get(id).unwrap().state_bytes(), lin);
-        let reinstalled = TestState {
-            name: "reinstalled".to_owned(),
-            bytes: 310,
-            log: fx.log.clone(),
-        };
-        assert!(store.replace_ram(id, reinstalled));
-        assert_eq!(store.get(id).unwrap().state_bytes(), 310 + lin);
-        assert_eq!(store.bytes().state_bytes, 310 + lin);
-    }
-
-    #[test]
-    fn block_chain_zero_clone_matches_padded_reference_and_with_chain_lookup() {
-        let tokens: Vec<u32> = (0..(BS * 4 + 5)).collect();
-        let blocks = 4usize;
-        let reference = |extra_keys: &[Vec<u64>], salt: u64| -> Vec<u64> {
-            let padded: Vec<Vec<u64>> = (0..blocks)
-                .map(|b| extra_keys.get(b).cloned().unwrap_or_default())
-                .collect();
-            mlx_paged_attn::chain_hashes_per_block(
-                &tokens[..blocks * BS as usize],
-                BS,
-                &padded,
-                salt,
-            )
-        };
-
-        let cases: &[Vec<Vec<u64>>] = &[
-            vec![],
-            vec![vec![101]],
-            vec![vec![101, 202], vec![]],
-            vec![vec![], vec![303], vec![404], vec![]],
-            vec![vec![1], vec![2], vec![3], vec![4], vec![5]],
-        ];
-        for keys in cases {
-            for salt in [0u64, 0xDEAD_BEEF_CAFE_BABE] {
-                let lineage = Lineage {
-                    tokens: &tokens,
-                    extra_keys: keys,
-                    salt,
-                };
-                assert_eq!(
-                    block_chain(lineage, BS),
-                    reference(keys, salt),
-                    "mismatch for keys={keys:?} salt={salt}"
-                );
-            }
-        }
-
-        let fx = Fixture::new();
-        let mut store = HybridStateStore::new(BS);
-        let keys = vec![vec![11], vec![22]];
-        let id1 = store
-            .insert(
-                Lineage {
-                    tokens: &tokens[..BS as usize * 2],
-                    extra_keys: &keys,
-                    salt: 9,
-                },
-                fx.state("b2"),
-                StateClass::Ordinary,
-            )
-            .unwrap()
-            .id;
-        let id2 = store
-            .insert(
-                Lineage {
-                    tokens: &tokens[..BS as usize * 3],
-                    extra_keys: &keys,
-                    salt: 9,
-                },
-                fx.state("b3"),
-                StateClass::Ordinary,
-            )
-            .unwrap()
-            .id;
-
-        let prompt = Lineage {
-            tokens: &tokens,
-            extra_keys: &keys,
-            salt: 9,
-        };
-        let chain = store.compute_chain(prompt);
-        assert_eq!(chain, reference(&keys, 9));
-        let hit = store
-            .deepest_accepted_within_with_chain(prompt, &chain, BS as usize * 3, |id| id != id2)
-            .expect("must fall back to id1 when id2 is rejected");
-        assert_eq!(hit.id, id1);
-        assert_eq!(hit.depth, BS as usize * 2);
-        assert_eq!(
-            Some(hit),
-            store.deepest_accepted_within(prompt, BS as usize * 3, |id| id != id2)
-        );
     }
 }

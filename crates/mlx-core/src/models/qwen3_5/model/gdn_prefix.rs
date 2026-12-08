@@ -27,7 +27,7 @@ impl Qwen35Inner {
     /// Writes the turn's history checkpoint, then ends the active
     /// sequence's replay-point use, so the point is stamped after the KV
     /// tail and the history (Splash `Engine::release`).
-    pub(super) fn remember_dense_gdn_history_checkpoint(
+    pub fn remember_dense_gdn_history_checkpoint(
         &mut self,
     ) -> Result<DenseGdnCheckpointStoreTrace> {
         let result = self.store_dense_gdn_history_checkpoint();
@@ -126,7 +126,7 @@ impl Qwen35Inner {
     /// checkpoint. `Ok(true)` iff the persisted state equals what its key
     /// claims. Catches any persistence surface holding state ahead of (or
     /// behind) its token count — including future ones.
-    pub(super) fn gdn_history_checkpoint_recompute_matches_for_test(&mut self) -> Result<bool> {
+    pub fn gdn_history_checkpoint_recompute_matches_for_test(&mut self) -> Result<bool> {
         let Some(checkpoint) = self.gdn_last_history_checkpoint.as_ref() else {
             return Err(Error::from_reason(
                 "GDN state oracle: no history checkpoint is stored",
@@ -174,7 +174,7 @@ impl Qwen35Inner {
         Ok(true)
     }
 
-    pub(crate) fn find_dense_gdn_prefix_checkpoint(
+    pub fn find_dense_gdn_prefix_checkpoint(
         &mut self,
         tokens: &[u32],
         requested_prefix_len: u32,
@@ -282,7 +282,7 @@ impl Qwen35Inner {
         true
     }
 
-    pub(super) fn prune_dense_gdn_prefix_checkpoints(&mut self) {
+    pub fn prune_dense_gdn_prefix_checkpoints(&mut self) {
         let caps = gdn_retention_caps(self.gdn_root_cache_owner_is_explicit);
         let active_owner_id = self.active_cache_owner_id.clone();
         let root_owner_id = self
@@ -293,7 +293,7 @@ impl Qwen35Inner {
         self.sync_gdn_state_marks();
     }
 
-    pub(super) fn publish_dense_gdn_materialized_prefix_checkpoint(
+    pub fn publish_dense_gdn_materialized_prefix_checkpoint(
         &mut self,
         tokens: &[u32],
         cache_salt: u64,
@@ -319,7 +319,7 @@ impl Qwen35Inner {
         );
     }
 
-    pub(crate) fn publish_dense_gdn_materialized_prefix_checkpoint_with_keys(
+    pub fn publish_dense_gdn_materialized_prefix_checkpoint_with_keys(
         &mut self,
         tokens: &[u32],
         extra_keys_per_block: &[Vec<u64>],
@@ -373,11 +373,11 @@ impl Qwen35Inner {
     /// A caller must read this BEFORE it takes the `&mut self` borrows the
     /// prefill needs (`&mut self.layers` + `&mut self.paged_adapter`); an inline
     /// call in the argument list does not borrow-check.
-    pub(super) fn cold_gdn_prefill_chunk_size(&self) -> i32 {
+    pub fn cold_gdn_prefill_chunk_size(&self) -> i32 {
         crate::models::forward::paged_prefill_chunk_rows() as i32
     }
 
-    pub(crate) fn prepare_dense_gdn_prefix_state(
+    pub fn prepare_dense_gdn_prefix_state(
         &mut self,
         tokens: &[u32],
         cached_prefix_len: u32,
@@ -646,7 +646,7 @@ impl Qwen35Inner {
     /// paged prefix. If no exact sidecar exists, install fresh recurrent caches;
     /// the caller must discard the K/V candidate and rerun the full image merge
     /// from position zero.
-    pub(super) fn prepare_dense_gdn_vlm_prefix_state(
+    pub fn prepare_dense_gdn_vlm_prefix_state(
         &mut self,
         tokens: &[u32],
         cached_prefix_len: u32,
@@ -789,7 +789,8 @@ impl Qwen35Inner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn prepare_dense_vlm_paged_prefix(
+    #[cfg_attr(feature = "test-hooks", allow(private_interfaces))]
+    pub fn prepare_dense_vlm_paged_prefix(
         &mut self,
         tokens: &[u32],
         total_budget: u32,
@@ -1030,7 +1031,7 @@ impl Qwen35Inner {
 
     /// Ends `seq_id`'s use: the point, if still held, becomes the newest of
     /// its class (Splash `StateCache::unuse`).
-    pub(crate) fn end_gdn_use(&mut self, seq_id: SeqId) {
+    pub fn end_gdn_use(&mut self, seq_id: SeqId) {
         let Some(key) = self.gdn_in_use.remove(&seq_id) else {
             return;
         };
@@ -1064,8 +1065,8 @@ impl Qwen35Inner {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn gdn_in_use_for_test(&self, seq_id: SeqId) -> Option<&UnitKey> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn gdn_in_use_for_test(&self, seq_id: SeqId) -> Option<&UnitKey> {
         self.gdn_in_use.get(&seq_id)
     }
 
@@ -1088,7 +1089,7 @@ impl Qwen35Inner {
     /// The ladder and history entries, each with its stamp, GDN bytes and
     /// chain, whether a turn uses it, and whether `keep` or a waiting
     /// prompt restores through it.
-    pub(crate) fn gdn_state_units(
+    pub fn gdn_state_units(
         &self,
         keep: Keep<'_>,
         wanted: &crate::engine::governor::ledger::WantedChains,
@@ -1123,7 +1124,7 @@ impl Qwen35Inner {
         ladder.chain(history).collect()
     }
 
-    pub(crate) fn drop_gdn_state(&mut self, key: &UnitKey) -> bool {
+    pub fn drop_gdn_state(&mut self, key: &UnitKey) -> bool {
         let dropped = match key {
             UnitKey::Ladder {
                 owner_id,
@@ -1156,7 +1157,7 @@ impl Qwen35Inner {
     /// Each ladder entry and parked DFlash2 state marks the block it sits
     /// on, so `allocate` never takes the chain a state restores through
     /// (Splash `StateMarks`).
-    pub(crate) fn sync_gdn_state_marks(&self) {
+    pub fn sync_gdn_state_marks(&self) {
         if let Some(adapter) = self.paged_adapter.as_ref() {
             let rungs = self
                 .gdn_prefix_checkpoints
@@ -1167,16 +1168,16 @@ impl Qwen35Inner {
     }
 
     /// Drops every ladder rung and the history entry, then re-syncs marks.
-    #[cfg(test)]
-    pub(crate) fn drop_gdn_states_for_test(&mut self) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn drop_gdn_states_for_test(&mut self) {
         self.gdn_prefix_checkpoints.clear();
         self.gdn_last_history_checkpoint = None;
         self.sync_gdn_state_marks();
     }
 
     /// `(prefix_len, final_block_hash, last_used)` of every ladder entry.
-    #[cfg(test)]
-    pub(crate) fn ladder_entries_for_test(&self) -> Vec<(u32, u64, u64)> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn ladder_entries_for_test(&self) -> Vec<(u32, u64, u64)> {
         self.gdn_prefix_checkpoints
             .iter()
             .map(|entry| (entry.prefix_len, entry.final_block_hash, entry.last_used))
@@ -1184,21 +1185,21 @@ impl Qwen35Inner {
     }
 
     /// The dirty latch and the invalidations it counted.
-    #[cfg(test)]
-    pub(crate) fn gdn_dirty_for_test(&self) -> (bool, u64) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn gdn_dirty_for_test(&self) -> (bool, u64) {
         (self.paged_gdn_state_dirty, self.paged_mtp_gdn_invalidations)
     }
 
     /// The history checkpoint's tokens and cells.
-    #[cfg(test)]
-    pub(crate) fn history_checkpoint_for_test(&self) -> Option<(&[u32], &[Qwen3_5LayerCache])> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn history_checkpoint_for_test(&self) -> Option<(&[u32], &[Qwen3_5LayerCache])> {
         self.gdn_last_history_checkpoint
             .as_ref()
             .map(|entry| (entry.tokens.as_slice(), entry.caches.as_slice()))
     }
 
-    #[cfg(test)]
-    pub(crate) fn history_stamp_for_test(&self) -> Option<u64> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn history_stamp_for_test(&self) -> Option<u64> {
         self.gdn_last_history_checkpoint
             .as_ref()
             .map(|entry| entry.last_used)
@@ -1206,8 +1207,9 @@ impl Qwen35Inner {
 
     /// `seq_id` uses the ladder entry on `final_block_hash`, as a prepare
     /// that restored from it records.
-    #[cfg(test)]
-    pub(crate) fn use_ladder_entry_for_test(&mut self, seq_id: SeqId, final_block_hash: u64) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[allow(clippy::expect_used)]
+    pub fn use_ladder_entry_for_test(&mut self, seq_id: SeqId, final_block_hash: u64) {
         let key = self
             .gdn_prefix_checkpoints
             .iter()
@@ -1217,8 +1219,8 @@ impl Qwen35Inner {
         self.gdn_in_use.insert(seq_id, key);
     }
 
-    #[cfg(test)]
-    pub(crate) fn push_ladder_entry_for_test(
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn push_ladder_entry_for_test(
         &mut self,
         prefix_len: u32,
         block_hashes: Vec<u64>,

@@ -219,7 +219,20 @@ fn default_bos_token_id() -> i32 {
 impl Gemma4Config {
     /// BF16 bytes for one request's full set of physical sliding-window K/V
     /// tails. KV-shared layers are aliases and therefore own no state unit.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn recurrent_state_bytes(&self) -> u64 {
+        self.recurrent_state_bytes_impl()
+    }
+
+    /// BF16 bytes for one request's full set of physical sliding-window K/V
+    /// tails. KV-shared layers are aliases and therefore own no state unit.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn recurrent_state_bytes(&self) -> u64 {
+        self.recurrent_state_bytes_impl()
+    }
+
+    fn recurrent_state_bytes_impl(&self) -> u64 {
         let physical_sliding_layers = (0..self.num_hidden_layers.max(0) as usize)
             .filter(|&layer| self.is_sliding_layer(layer) && !self.is_kv_shared_layer(layer))
             .count() as u64;
@@ -339,31 +352,5 @@ impl Gemma4Config {
         // Check if this is the last non-shared layer of this type
         !(layer_idx + 1..first_shared)
             .any(|i| self.layer_types.get(i).is_some_and(|t| t == my_type))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Gemma4Config;
-
-    #[test]
-    fn sliding_state_bytes_exclude_global_and_shared_alias_layers() {
-        let config = Gemma4Config {
-            num_hidden_layers: 5,
-            num_key_value_heads: 2,
-            head_dim: 8,
-            sliding_window: 16,
-            layer_types: vec![
-                "sliding_attention".into(),
-                "full_attention".into(),
-                "sliding_attention".into(),
-                "sliding_attention".into(),
-                "full_attention".into(),
-            ],
-            num_kv_shared_layers: Some(2),
-            ..Gemma4Config::default()
-        };
-        // Physical sliding layers are 0 and 2. Layers 3/4 are shared aliases.
-        assert_eq!(config.recurrent_state_bytes(), 2 * 16 * 2 * 8 * 2 * 2);
     }
 }

@@ -143,7 +143,7 @@ impl Qwen35Inner {
     /// Off-Metal DFlash2 starts cold on every turn. The full prompt rebuilds
     /// both the flat target state and the draft window, so no parked paged
     /// state or prior draft lineage can be reused accidentally.
-    pub(crate) fn flat_dflash2_turn(&mut self, args: &mut WholeTurnArgs<'_>) -> Result<TurnOutput> {
+    pub fn flat_dflash2_turn(&mut self, args: &mut WholeTurnArgs<'_>) -> Result<TurnOutput> {
         run_flat_dspark_turn(self, args)
     }
 }

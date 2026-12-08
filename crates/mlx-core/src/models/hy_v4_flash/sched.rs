@@ -560,35 +560,45 @@ pub fn rows_fit(rows: usize, len: usize, ctx: usize, row_cap: usize) -> bool {
     rows > 0 && rows <= LOOKAHEAD_MAX.min(row_cap) && len + rows <= ctx
 }
 
-/// Validated per-lane DFly2 conditioning seed captured on the final prefill
-/// chunk or on commit of the previous verify wave.
-#[derive(Clone)]
-pub(crate) struct Dfly2Seed {
-    pub pos: usize,
-    pub block_table_gen: u64,
-    pub table_identity: u64,
-    /// Post-`output_norm` trunk hidden row `[1, D]` f32.
-    pub h_prev: MxArray,
-    /// Physical pool slot indices `[1, kmax]` i32 ordered by `target_kv_layers`.
-    pub topk_slots: Vec<MxArray>,
+mod dfly2_lane_vis {
+    use super::MxArray;
+
+    /// Validated per-lane DFly2 conditioning seed captured on the final prefill
+    /// chunk or on commit of the previous verify wave.
+    #[derive(Clone)]
+    pub struct Dfly2Seed {
+        pub pos: usize,
+        pub block_table_gen: u64,
+        pub table_identity: u64,
+        /// Post-`output_norm` trunk hidden row `[1, D]` f32.
+        pub h_prev: MxArray,
+        /// Physical pool slot indices `[1, kmax]` i32 ordered by `target_kv_layers`.
+        pub topk_slots: Vec<MxArray>,
+    }
+
+    /// Uncommitted per-lane DFly2 capture from an open `run_scheduled_verify` wave.
+    pub struct Dfly2VerifyCapture {
+        pub start: usize,
+        pub rows: usize,
+        /// Post-`output_norm` trunk hidden rows `[rows, D]` f32.
+        pub hidden: MxArray,
+        /// Physical pool slot indices `[rows, kmax]` i32 ordered by `target_kv_layers`.
+        pub topk_slots: Vec<MxArray>,
+    }
+
+    /// Per-sequence DFly2 state in the paged scheduler.
+    #[derive(Default)]
+    pub struct Dfly2LaneState {
+        pub seed: Option<Dfly2Seed>,
+        pub pending_verify: Option<Dfly2VerifyCapture>,
+    }
 }
 
-/// Uncommitted per-lane DFly2 capture from an open `run_scheduled_verify` wave.
-pub(crate) struct Dfly2VerifyCapture {
-    pub start: usize,
-    pub rows: usize,
-    /// Post-`output_norm` trunk hidden rows `[rows, D]` f32.
-    pub hidden: MxArray,
-    /// Physical pool slot indices `[rows, kmax]` i32 ordered by `target_kv_layers`.
-    pub topk_slots: Vec<MxArray>,
-}
-
-/// Per-sequence DFly2 state in the paged scheduler.
-#[derive(Default)]
-pub(crate) struct Dfly2LaneState {
-    pub seed: Option<Dfly2Seed>,
-    pub pending_verify: Option<Dfly2VerifyCapture>,
-}
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use dfly2_lane_vis::{Dfly2LaneState, Dfly2Seed, Dfly2VerifyCapture};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use dfly2_lane_vis::{Dfly2LaneState, Dfly2Seed, Dfly2VerifyCapture};
 
 /// The paged mode's speculation state: the verify being planned, open verifies,
 /// and per-lane DFly2 conditioning seeds.
@@ -597,6 +607,19 @@ pub struct Spec {
     pub budget: WaveBudget,
     pub open: HashMap<SeqId, Open>,
     pub(crate) dfly2_lanes: HashMap<SeqId, Dfly2LaneState>,
+}
+
+#[cfg(feature = "test-hooks")]
+impl Spec {
+    #[doc(hidden)]
+    pub fn dfly2_lanes(&self) -> &HashMap<SeqId, Dfly2LaneState> {
+        &self.dfly2_lanes
+    }
+
+    #[doc(hidden)]
+    pub fn dfly2_lanes_mut(&mut self) -> &mut HashMap<SeqId, Dfly2LaneState> {
+        &mut self.dfly2_lanes
+    }
 }
 
 /// The paged mode of a load.
@@ -624,8 +647,9 @@ pub struct Paged {
     /// True while running inside an exclusive `execute_chat_barrier` turn,
     /// authorizing LRU eviction of idle parked owners on KV/lane pressure.
     pub(crate) in_chat_barrier: bool,
-    #[cfg(test)]
-    pub(crate) test_state_budget: Option<u64>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub test_state_budget: Option<u64>,
 }
 
 impl Drop for Paged {
@@ -645,7 +669,18 @@ impl Drop for Paged {
 }
 
 impl Paged {
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn model_registration(store: &Store, page: u64) -> ModelRegistration {
+        Self::model_registration_inner(store, page)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn model_registration(store: &Store, page: u64) -> ModelRegistration {
+        Self::model_registration_inner(store, page)
+    }
+
+    fn model_registration_inner(store: &Store, page: u64) -> ModelRegistration {
         ModelRegistration {
             model_id: crate::engine::compiled_lock::QWEN35_MODEL_ID_COUNTER
                 .fetch_add(1, Ordering::Relaxed),
@@ -722,7 +757,7 @@ impl Paged {
             _pool: pool,
             governor,
             in_chat_barrier: false,
-            #[cfg(test)]
+            #[cfg(feature = "test-hooks")]
             test_state_budget: None,
         })
     }
@@ -758,9 +793,34 @@ impl Paged {
 
     /// Hands the pool's blocks and the RAM states to `disk` and takes back
     /// what a persistent tier holds.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn attach_disk(&mut self, disk: Disk) -> Result<u64> {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn attach_disk(&mut self, disk: Disk) -> Result<u64> {
         self.attach_disk_with_tokenizer(disk, None)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn disk(&self) -> Option<&Disk> {
+        self.disk.as_ref()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn disk_mut(&mut self) -> Option<&mut Disk> {
+        self.disk.as_mut()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn split_disk_mut(&mut self) -> (&mut Option<Disk>, &mut States, &mut PagedKVCacheAdapter) {
+        (&mut self.disk, &mut self.states, &mut self.adapter)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_in_chat_barrier(&mut self, value: bool) {
+        self.in_chat_barrier = value;
     }
 
     /// Like [`Self::attach_disk`], also seeding `tokenizer`'s `TurnTokenHistory`
@@ -1506,7 +1566,42 @@ pub(super) fn publish_turn(p: &mut Paged, seq: SeqId, plan: &mut TurnPlan, state
 /// Remaining RAM state byte cap during an SSD restore at `row`, after
 /// reserving the extra live owner bytes `OwnerCell::from_state` will allocate
 /// on top of `current_owner_bytes`.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn restore_ram_cap(
+    state_ram_budget: u64,
+    current_owner_bytes: u64,
+    row: usize,
+    owner_base: u64,
+    mtp_row: u64,
+) -> u64 {
+    restore_ram_cap_inner(
+        state_ram_budget,
+        current_owner_bytes,
+        row,
+        owner_base,
+        mtp_row,
+    )
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn restore_ram_cap(
+    state_ram_budget: u64,
+    current_owner_bytes: u64,
+    row: usize,
+    owner_base: u64,
+    mtp_row: u64,
+) -> u64 {
+    restore_ram_cap_inner(
+        state_ram_budget,
+        current_owner_bytes,
+        row,
+        owner_base,
+        mtp_row,
+    )
+}
+
+fn restore_ram_cap_inner(
     state_ram_budget: u64,
     current_owner_bytes: u64,
     row: usize,
@@ -1519,21 +1614,29 @@ pub(crate) fn restore_ram_cap(
     state_ram_budget.saturating_sub(restored_owner_extra)
 }
 
-/// Budget terms for reserving both the restored state and live owner cell
-/// during an SSD resume.
-#[derive(Clone, Copy)]
-pub(crate) struct RestoreBudget {
-    pub(crate) total: u64,
-    pub(crate) owner_base: u64,
-    pub(crate) mtp_row: u64,
-    pub(crate) trunk_owner_base: u64,
+mod restore_budget_vis {
+    /// Budget terms for reserving both the restored state and live owner cell
+    /// during an SSD resume.
+    #[derive(Clone, Copy)]
+    pub struct RestoreBudget {
+        pub total: u64,
+        pub owner_base: u64,
+        pub mtp_row: u64,
+        pub trunk_owner_base: u64,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use restore_budget_vis::RestoreBudget;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use restore_budget_vis::RestoreBudget;
 
 impl RestoreBudget {
     /// Owner allowance `(owner_base, mtp_row)`: trunk-only (`(trunk_owner_base, 0)`)
     /// whenever the restored owner carries no MTP draft (media checkpoint or media
     /// turn), else the full native MTP owner allowance.
-    pub(crate) fn owner_terms(&self, trunk_only: bool) -> (u64, u64) {
+    pub fn owner_terms(&self, trunk_only: bool) -> (u64, u64) {
         if trunk_only {
             (self.trunk_owner_base, 0)
         } else {
@@ -1549,7 +1652,32 @@ impl RestoreBudget {
 /// (metadata-only discards and pre-decode budget skips do not consume read
 /// attempts), and one that does not read back goes with its object. `None`
 /// keeps `hit`.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn resume_from_disk(
+    p: &mut Paged,
+    seq: SeqId,
+    prompt: Key<'_>,
+    hit: Option<(u64, usize)>,
+    budget: RestoreBudget,
+    is_media_turn: bool,
+) -> Option<(u64, usize)> {
+    resume_from_disk_inner(p, seq, prompt, hit, budget, is_media_turn)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn resume_from_disk(
+    p: &mut Paged,
+    seq: SeqId,
+    prompt: Key<'_>,
+    hit: Option<(u64, usize)>,
+    budget: RestoreBudget,
+    is_media_turn: bool,
+) -> Option<(u64, usize)> {
+    resume_from_disk_inner(p, seq, prompt, hit, budget, is_media_turn)
+}
+
+fn resume_from_disk_inner(
     p: &mut Paged,
     seq: SeqId,
     prompt: Key<'_>,
@@ -1963,11 +2091,11 @@ fn cancelled(flag: &Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) -> bo
 }
 
 impl Inner {
-    pub(crate) fn paged(&self) -> Result<&Paged> {
+    pub fn paged(&self) -> Result<&Paged> {
         self.paged.as_ref().ok_or_else(no_pool)
     }
 
-    pub(crate) fn paged_mut(&mut self) -> Result<&mut Paged> {
+    pub fn paged_mut(&mut self) -> Result<&mut Paged> {
         self.paged.as_mut().ok_or_else(no_pool)
     }
 
@@ -2537,7 +2665,7 @@ impl Inner {
         }
     }
 
-    pub(super) fn restore_budget(&self) -> RestoreBudget {
+    pub fn restore_budget(&self) -> RestoreBudget {
         let cfg = self.store.model.cfg();
         let mtp_on = self.drafter.is_mtp();
         let trunk_owner_base = lane_bytes(cfg, false, self.store.ctx);
@@ -2614,7 +2742,7 @@ impl Inner {
 
     /// Like [`Self::prime`], skipping any synchronous SSD walk when `allow_disk`
     /// is `false` (used by async restore fallback paths).
-    pub(super) fn prime_with_disk(
+    pub fn prime_with_disk(
         &mut self,
         tokens: &[u32],
         reuse: bool,
@@ -3084,7 +3212,7 @@ impl Inner {
     /// floor and draft keys, the RAM states, and the MTP rows of the
     /// admitted context.
     fn state_budget(&self) -> u64 {
-        #[cfg(test)]
+        #[cfg(feature = "test-hooks")]
         if let Some(budget) = self.paged.as_ref().and_then(|p| p.test_state_budget) {
             return budget;
         }
@@ -3107,7 +3235,7 @@ impl Inner {
 
 impl Inner {
     /// Positions `seq`'s cell holds (0 without one).
-    pub(super) fn owner_len(&self, seq: SeqId) -> usize {
+    pub fn owner_len(&self, seq: SeqId) -> usize {
         self.paged
             .as_ref()
             .and_then(|p| p.owners.get(seq))
@@ -3632,7 +3760,7 @@ impl Inner {
         if max_drafts == 0 {
             return Ok(empty_proposal());
         }
-        #[cfg(test)]
+        #[cfg(feature = "test-hooks")]
         if let Some(err) = take_test_dfly2_solo_fault(seq) {
             return Err(err);
         }
@@ -3940,13 +4068,13 @@ impl Inner {
             }
 
             let weights = store.model.weights();
-            #[cfg(test)]
+            #[cfg(feature = "test-hooks")]
             let injected_err = if active.len() > 1 {
                 take_test_dfly2_batch_fault()
             } else {
                 None
             };
-            #[cfg(not(test))]
+            #[cfg(not(feature = "test-hooks"))]
             let injected_err: Option<Error> = None;
 
             let batch_res = match injected_err {
@@ -4057,7 +4185,7 @@ impl Inner {
 
     /// Reserves `rows` more pool rows for `seq`; false when they do not
     /// fit (`rows_fit`) or the pool refuses.
-    pub(super) fn reserve_rows(&mut self, seq: SeqId, rows: usize) -> Result<bool> {
+    pub fn reserve_rows(&mut self, seq: SeqId, rows: usize) -> Result<bool> {
         self.activate_paged_seq(seq)?;
         let len = self.owner_len(seq);
         let ctx = self.store.ctx;
@@ -4079,13 +4207,13 @@ impl Inner {
     /// The scheduled verify: every row in one wave, logits
     /// `[rows, 1, vocab]` in row order; each owner's rows stay open until
     /// its commit. Synchronous on return (used by exclusive `Dfly2Paged::verify`).
-    pub(super) fn verify_scheduled(&mut self, rows: &[ScheduledVerifyRow]) -> Result<MxArray> {
+    pub fn verify_scheduled(&mut self, rows: &[ScheduledVerifyRow]) -> Result<MxArray> {
         self.verify_scheduled_inner(rows, false)
     }
 
     /// Scheduled verify with optional deferred head/pool sync (`async_head = true`
     /// for DFly2 scheduled verify waves, collapsing verify + accept into one GPU sync).
-    pub(super) fn verify_scheduled_inner(
+    pub fn verify_scheduled_inner(
         &mut self,
         rows: &[ScheduledVerifyRow],
         async_head: bool,
@@ -4460,7 +4588,7 @@ fn validate_dfly2_lane(
     Ok((pos, Some(seed)))
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 thread_local! {
     static TEST_DFLY2_BATCH_FAULT: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
@@ -4468,12 +4596,12 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 fn take_test_dfly2_batch_fault() -> Option<Error> {
     TEST_DFLY2_BATCH_FAULT.with(|slot| slot.borrow_mut().take().map(Error::from_reason))
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 fn take_test_dfly2_solo_fault(seq: SeqId) -> Option<Error> {
     TEST_DFLY2_SOLO_FAULT.with(|slot| {
         let mut guard = slot.borrow_mut();
@@ -4487,12 +4615,13 @@ fn take_test_dfly2_solo_fault(seq: SeqId) -> Option<Error> {
 
 /// Test-only RAII guard injecting a one-shot DFly2 batch (and optional solo)
 /// failure to verify batch -> solo fault isolation.
-#[cfg(test)]
-pub(crate) struct TestDfly2FaultGuard;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub struct TestDfly2FaultGuard;
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 impl TestDfly2FaultGuard {
-    pub(crate) fn arm(batch_err: Option<&str>, solo_err: Option<(SeqId, &str)>) -> Self {
+    pub fn arm(batch_err: Option<&str>, solo_err: Option<(SeqId, &str)>) -> Self {
         TEST_DFLY2_BATCH_FAULT.with(|slot| *slot.borrow_mut() = batch_err.map(str::to_owned));
         TEST_DFLY2_SOLO_FAULT.with(|slot| {
             *slot.borrow_mut() = solo_err.map(|(seq, msg)| (seq, msg.to_owned()));
@@ -4501,7 +4630,7 @@ impl TestDfly2FaultGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 impl Drop for TestDfly2FaultGuard {
     fn drop(&mut self) {
         TEST_DFLY2_BATCH_FAULT.with(|slot| *slot.borrow_mut() = None);
@@ -4550,7 +4679,17 @@ impl PagedPrefix for Prefix {
 }
 
 /// The exclusive lane's decode step of the active owner.
-pub(crate) struct PagedStep<'a>(&'a mut Inner);
+mod paged_step_vis {
+    use super::Inner;
+
+    pub struct PagedStep<'a>(pub(super) &'a mut Inner);
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use paged_step_vis::PagedStep;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use paged_step_vis::PagedStep;
 
 impl PagedStepModel for PagedStep<'_> {
     const EVAL: EvalPolicy = EvalPolicy::AsyncTokenAndForcedLogits;
@@ -5330,12 +5469,13 @@ impl Drop for ChatBarrierGuard<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 impl Inner {
     /// Run a multimodal whole turn inside the exact same exclusive barrier
     /// lifecycle as [`HybridSchedulerBackend::execute_chat_barrier`] (for unit
     /// tests using raw expanded/unexpanded `IMAGE_TOKEN` ids).
-    pub(crate) fn run_media_barrier_for_test(
+    #[doc(hidden)]
+    pub fn run_media_barrier_for_test(
         &mut self,
         owner: &str,
         args: &mut crate::engine::backend::WholeTurnArgs<'_>,

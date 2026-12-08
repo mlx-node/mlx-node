@@ -1073,7 +1073,18 @@ pub fn hc_bridge_head(
 /// Row-invariant f32/f16 router GEMV for `1..=32` rows when `router` is a 2-D
 /// f32 or f16 weight with `K % 32 == 0`. Returns `Ok(None)` when Metal or shape
 /// is unsupported.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn try_router_mv(xf: &MxArray, router: &Dense) -> Result<Option<MxArray>> {
+    try_router_mv_inner(xf, router)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn try_router_mv(xf: &MxArray, router: &Dense) -> Result<Option<MxArray>> {
+    try_router_mv_inner(xf, router)
+}
+
+fn try_router_mv_inner(xf: &MxArray, router: &Dense) -> Result<Option<MxArray>> {
     let Dense::Array(w) = router else {
         return Ok(None);
     };
@@ -1109,7 +1120,46 @@ pub fn router_logits(x: &MxArray, router: &Dense) -> Result<MxArray> {
 /// SymQ8 decode (`1..=5` scalar, `6..=32` 2-MMA hi+lo NAX when `force_decode`
 /// is true for bitwise row-invariance within each regime) and NAX prefill
 /// (`> 8` rows, `K % 64 == 0`). Returns `Ok(None)` when unsupported.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn try_q8_dual_down_add(
+    routed_latent: &MxArray,
+    shared_gu: &MxArray,
+    routed_up: &Dense,
+    shared_down: &Dense,
+    limit: f32,
+    force_decode: bool,
+) -> Result<Option<MxArray>> {
+    try_q8_dual_down_add_inner(
+        routed_latent,
+        shared_gu,
+        routed_up,
+        shared_down,
+        limit,
+        force_decode,
+    )
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn try_q8_dual_down_add(
+    routed_latent: &MxArray,
+    shared_gu: &MxArray,
+    routed_up: &Dense,
+    shared_down: &Dense,
+    limit: f32,
+    force_decode: bool,
+) -> Result<Option<MxArray>> {
+    try_q8_dual_down_add_inner(
+        routed_latent,
+        shared_gu,
+        routed_up,
+        shared_down,
+        limit,
+        force_decode,
+    )
+}
+
+fn try_q8_dual_down_add_inner(
     routed_latent: &MxArray,
     shared_gu: &MxArray,
     routed_up: &Dense,
@@ -1344,7 +1394,28 @@ pub fn route_pair(
 /// Single-dispatch row-invariant affine-4 g64 (bf16 scales/biases) dense matmul
 /// for `1..=32` rows (`K % 64 == 0`). Returns `Ok(None)` when Metal or shape is
 /// unsupported.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn try_affine4_dense_decode(
+    x: &MxArray,
+    w: &MxArray,
+    scales: &MxArray,
+    biases: &MxArray,
+) -> Result<Option<MxArray>> {
+    try_affine4_dense_decode_inner(x, w, scales, biases)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn try_affine4_dense_decode(
+    x: &MxArray,
+    w: &MxArray,
+    scales: &MxArray,
+    biases: &MxArray,
+) -> Result<Option<MxArray>> {
+    try_affine4_dense_decode_inner(x, w, scales, biases)
+}
+
+fn try_affine4_dense_decode_inner(
     x: &MxArray,
     w: &MxArray,
     scales: &MxArray,
@@ -1384,7 +1455,18 @@ pub(crate) fn try_affine4_dense_decode(
 
 /// Single-dispatch BF16-weight / F32-accumulation LM head for 1..=32 rows,
 /// supporting both resident `Dense::Array(bf16)` and zero-copy `Dense::MmapBf16`.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn try_bf16_lm_head(xf: &MxArray, head: &Dense) -> Result<Option<MxArray>> {
+    try_bf16_lm_head_inner(xf, head)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn try_bf16_lm_head(xf: &MxArray, head: &Dense) -> Result<Option<MxArray>> {
+    try_bf16_lm_head_inner(xf, head)
+}
+
+fn try_bf16_lm_head_inner(xf: &MxArray, head: &Dense) -> Result<Option<MxArray>> {
     if xf.ndim()? != 2 {
         return Ok(None);
     }
@@ -1489,11 +1571,6 @@ pub fn head_chunks(
         _ => MxArray::concatenate_many(parts.iter().collect(), Some(1)),
     }
 }
-
-#[cfg(test)]
-mod gguf_tests;
-#[cfg(test)]
-mod tests;
 
 /// Routed expert decode reading raw GGUF `block_q4_K` (gate/up) and
 /// `block_q4_K` or `block_q6_K` (down) bytes directly from `uint8` buffers.
@@ -1728,7 +1805,32 @@ pub fn gguf_prefill_indirect_down(
 /// `Q6_K`) via Metal 3 `simdgroup_half8x8` MMA reading `tile_m = 32` tiles.
 /// Returns `[R, H]` F32, or `Ok(None)` when Metal/shapes are unsupported or
 /// disabled (`MLX_HY4_PREFILL_NAX=0`).
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn kq_prefill_indirect_down(
+    hidden: &MxArray,
+    tiles: &MxArray,
+    wd: &MxArray,
+    sd: &MxArray,
+    bd: &MxArray,
+    down_bits: i32,
+) -> Result<Option<MxArray>> {
+    kq_prefill_indirect_down_inner(hidden, tiles, wd, sd, bd, down_bits)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn kq_prefill_indirect_down(
+    hidden: &MxArray,
+    tiles: &MxArray,
+    wd: &MxArray,
+    sd: &MxArray,
+    bd: &MxArray,
+    down_bits: i32,
+) -> Result<Option<MxArray>> {
+    kq_prefill_indirect_down_inner(hidden, tiles, wd, sd, bd, down_bits)
+}
+
+fn kq_prefill_indirect_down_inner(
     hidden: &MxArray,
     tiles: &MxArray,
     wd: &MxArray,
@@ -1827,8 +1929,9 @@ pub fn ring_write(buf: &MxArray, src: &MxArray, start_slot: usize, cap: usize) -
 /// Fused indexer group scoring directly from a flat `[cap_g, 128]` f16 or
 /// paged `[n_blocks, index_rows, 128]` f16 pool. Returns `[S, n_groups]` f32,
 /// or `Ok(None)` when Metal or shape is unsupported.
-#[cfg(test)]
-pub(crate) fn try_indexer_score(
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn try_indexer_score(
     q: &MxArray,
     w: &MxArray,
     k_pool: &MxArray,
@@ -1843,7 +1946,34 @@ pub(crate) fn try_indexer_score(
 /// tile's max `visible_groups` entry when `visible_groups` (`[S]` i32) is set.
 /// Columns `g >= visible_groups[r]` may be left uncomputed; callers must mask
 /// them (as `try_indexer_topk_cells` and `pick_groups` do).
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn try_indexer_score_causal(
+    q: &MxArray,
+    w: &MxArray,
+    k_pool: &MxArray,
+    page_ids: Option<&MxArray>,
+    visible_groups: Option<&MxArray>,
+    n_groups: usize,
+    start_g: usize,
+) -> Result<Option<MxArray>> {
+    try_indexer_score_causal_inner(q, w, k_pool, page_ids, visible_groups, n_groups, start_g)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn try_indexer_score_causal(
+    q: &MxArray,
+    w: &MxArray,
+    k_pool: &MxArray,
+    page_ids: Option<&MxArray>,
+    visible_groups: Option<&MxArray>,
+    n_groups: usize,
+    start_g: usize,
+) -> Result<Option<MxArray>> {
+    try_indexer_score_causal_inner(q, w, k_pool, page_ids, visible_groups, n_groups, start_g)
+}
+
+fn try_indexer_score_causal_inner(
     q: &MxArray,
     w: &MxArray,
     k_pool: &MxArray,
@@ -1887,8 +2017,61 @@ pub(crate) fn try_indexer_score_causal(
 /// paged slot mapping (`page_ids[c / block_size] * block_size + c % block_size`)
 /// padded to `kmax` with `-1`. Returns `[S, kmax]` i32, or `Ok(None)` when
 /// Metal or shape is unsupported.
+#[cfg(not(feature = "test-hooks"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_indexer_topk_cells(
+    scores: &MxArray,
+    visible_groups: &MxArray,
+    tail_starts: &MxArray,
+    tail_lens: &MxArray,
+    page_ids: Option<&MxArray>,
+    n_top: usize,
+    kpool: usize,
+    kmax: usize,
+    block_size: usize,
+) -> Result<Option<MxArray>> {
+    try_indexer_topk_cells_inner(
+        scores,
+        visible_groups,
+        tail_starts,
+        tail_lens,
+        page_ids,
+        n_top,
+        kpool,
+        kmax,
+        block_size,
+    )
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn try_indexer_topk_cells(
+    scores: &MxArray,
+    visible_groups: &MxArray,
+    tail_starts: &MxArray,
+    tail_lens: &MxArray,
+    page_ids: Option<&MxArray>,
+    n_top: usize,
+    kpool: usize,
+    kmax: usize,
+    block_size: usize,
+) -> Result<Option<MxArray>> {
+    try_indexer_topk_cells_inner(
+        scores,
+        visible_groups,
+        tail_starts,
+        tail_lens,
+        page_ids,
+        n_top,
+        kpool,
+        kmax,
+        block_size,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_indexer_topk_cells_inner(
     scores: &MxArray,
     visible_groups: &MxArray,
     tail_starts: &MxArray,
@@ -1937,7 +2120,50 @@ pub(crate) fn try_indexer_topk_cells(
 /// `lane_meta` is `[n_lanes, 4]` i32/u32 with columns `[s_start, s_count, N_g, start_g]`
 /// and `page_table` is `[n_lanes, max_pages]` i32 (or `None` for flat).
 /// Returns `[S_tot, n_g_max]` f32, or `Ok(None)` when Metal or shape is unsupported.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn try_indexer_score_decode_batched(
+    q: &MxArray,
+    w: &MxArray,
+    k_pool: &MxArray,
+    page_table: Option<&MxArray>,
+    lane_meta: &MxArray,
+    n_g_max: usize,
+    max_s_per_lane: usize,
+) -> Result<Option<MxArray>> {
+    try_indexer_score_decode_batched_inner(
+        q,
+        w,
+        k_pool,
+        page_table,
+        lane_meta,
+        n_g_max,
+        max_s_per_lane,
+    )
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn try_indexer_score_decode_batched(
+    q: &MxArray,
+    w: &MxArray,
+    k_pool: &MxArray,
+    page_table: Option<&MxArray>,
+    lane_meta: &MxArray,
+    n_g_max: usize,
+    max_s_per_lane: usize,
+) -> Result<Option<MxArray>> {
+    try_indexer_score_decode_batched_inner(
+        q,
+        w,
+        k_pool,
+        page_table,
+        lane_meta,
+        n_g_max,
+        max_s_per_lane,
+    )
+}
+
+fn try_indexer_score_decode_batched_inner(
     q: &MxArray,
     w: &MxArray,
     k_pool: &MxArray,
@@ -1980,8 +2206,65 @@ pub(crate) fn try_indexer_score_decode_batched(
 /// causal tail + optional per-lane paged slot mapping (`page_table[row_lane[r], c / block_size] * block_size + c % block_size`)
 /// padded to `kmax` with `-1`. Returns `[S_tot, kmax]` i32, or `Ok(None)` when
 /// Metal or shape is unsupported.
+#[cfg(not(feature = "test-hooks"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_indexer_topk_cells_batched(
+    scores: &MxArray,
+    visible_groups: &MxArray,
+    tail_starts: &MxArray,
+    tail_lens: &MxArray,
+    page_table: Option<&MxArray>,
+    row_lane: &MxArray,
+    n_top: usize,
+    kpool: usize,
+    kmax: usize,
+    block_size: usize,
+) -> Result<Option<MxArray>> {
+    try_indexer_topk_cells_batched_inner(
+        scores,
+        visible_groups,
+        tail_starts,
+        tail_lens,
+        page_table,
+        row_lane,
+        n_top,
+        kpool,
+        kmax,
+        block_size,
+    )
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn try_indexer_topk_cells_batched(
+    scores: &MxArray,
+    visible_groups: &MxArray,
+    tail_starts: &MxArray,
+    tail_lens: &MxArray,
+    page_table: Option<&MxArray>,
+    row_lane: &MxArray,
+    n_top: usize,
+    kpool: usize,
+    kmax: usize,
+    block_size: usize,
+) -> Result<Option<MxArray>> {
+    try_indexer_topk_cells_batched_inner(
+        scores,
+        visible_groups,
+        tail_starts,
+        tail_lens,
+        page_table,
+        row_lane,
+        n_top,
+        kpool,
+        kmax,
+        block_size,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_indexer_topk_cells_batched_inner(
     scores: &MxArray,
     visible_groups: &MxArray,
     tail_starts: &MxArray,
@@ -2030,8 +2313,51 @@ pub(crate) fn try_indexer_topk_cells_batched(
 /// Fused `rms_norm(q_a)`, `rms_norm(kv_lora)`, interleaved precise `rope(k_pe)`,
 /// and optional f16 cast / split `[M, half]` × 2 output directly from strided
 /// `q_kv_gate` / `q_kv` `[M, total]`. Returns `(qr, kv0, kv1_opt)`.
+#[cfg(not(feature = "test-hooks"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_mla_prep_q_kv(
+    all: &MxArray,
+    q_norm_w: &MxArray,
+    kv_norm_w: &MxArray,
+    pos: &MxArray,
+    inv_freq: &MxArray,
+    q_lora: i64,
+    kv_lora: i64,
+    rope_dim: i64,
+    norm_eps: f32,
+    out_f16: bool,
+    split_out: bool,
+) -> Result<Option<(MxArray, MxArray, Option<MxArray>)>> {
+    try_mla_prep_q_kv_inner(
+        all, q_norm_w, kv_norm_w, pos, inv_freq, q_lora, kv_lora, rope_dim, norm_eps, out_f16,
+        split_out,
+    )
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn try_mla_prep_q_kv(
+    all: &MxArray,
+    q_norm_w: &MxArray,
+    kv_norm_w: &MxArray,
+    pos: &MxArray,
+    inv_freq: &MxArray,
+    q_lora: i64,
+    kv_lora: i64,
+    rope_dim: i64,
+    norm_eps: f32,
+    out_f16: bool,
+    split_out: bool,
+) -> Result<Option<(MxArray, MxArray, Option<MxArray>)>> {
+    try_mla_prep_q_kv_inner(
+        all, q_norm_w, kv_norm_w, pos, inv_freq, q_lora, kv_lora, rope_dim, norm_eps, out_f16,
+        split_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_mla_prep_q_kv_inner(
     all: &MxArray,
     q_norm_w: &MxArray,
     kv_norm_w: &MxArray,
@@ -2104,7 +2430,30 @@ pub(crate) fn try_mla_prep_q_kv(
 
 /// Fused `k_b` grouped Q8 (`K = 192`) + strided `q_pe` precise interleaved RoPE
 /// directly into `[M, H, N + rope_dim]` f32 (`[M, H, 576]`).
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn try_q8_grouped_k192_rope(
+    q_b: &MxArray,
+    k_b: &Dense,
+    heads: i64,
+    pos: &MxArray,
+    inv_freq: &MxArray,
+) -> Result<Option<MxArray>> {
+    try_q8_grouped_k192_rope_inner(q_b, k_b, heads, pos, inv_freq)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn try_q8_grouped_k192_rope(
+    q_b: &MxArray,
+    k_b: &Dense,
+    heads: i64,
+    pos: &MxArray,
+    inv_freq: &MxArray,
+) -> Result<Option<MxArray>> {
+    try_q8_grouped_k192_rope_inner(q_b, k_b, heads, pos, inv_freq)
+}
+
+fn try_q8_grouped_k192_rope_inner(
     q_b: &MxArray,
     k_b: &Dense,
     heads: i64,
@@ -2149,8 +2498,81 @@ pub(crate) fn try_q8_grouped_k192_rope(
 /// circular `tail_buf` + `tok`, applies `w_val`, `w_gate + ape`, per-channel
 /// softmax weighted sum, RMSNorm, and trailing precise interleaved RoPE,
 /// writing `[n_groups, 128]` directly in `out_dtype`.
+#[cfg(not(feature = "test-hooks"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_kpool_compress(
+    tail_buf: Option<&MxArray>,
+    tok: &MxArray,
+    w_val: &MxArray,
+    w_gate: &MxArray,
+    ape: &MxArray,
+    comp_norm: &MxArray,
+    inv_freq: &MxArray,
+    n_groups: usize,
+    first_group: usize,
+    open_len: usize,
+    tail_start_slot: usize,
+    tail_cap: usize,
+    norm_eps: f32,
+    out_dtype: DType,
+) -> Result<Option<MxArray>> {
+    try_kpool_compress_inner(
+        tail_buf,
+        tok,
+        w_val,
+        w_gate,
+        ape,
+        comp_norm,
+        inv_freq,
+        n_groups,
+        first_group,
+        open_len,
+        tail_start_slot,
+        tail_cap,
+        norm_eps,
+        out_dtype,
+    )
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn try_kpool_compress(
+    tail_buf: Option<&MxArray>,
+    tok: &MxArray,
+    w_val: &MxArray,
+    w_gate: &MxArray,
+    ape: &MxArray,
+    comp_norm: &MxArray,
+    inv_freq: &MxArray,
+    n_groups: usize,
+    first_group: usize,
+    open_len: usize,
+    tail_start_slot: usize,
+    tail_cap: usize,
+    norm_eps: f32,
+    out_dtype: DType,
+) -> Result<Option<MxArray>> {
+    try_kpool_compress_inner(
+        tail_buf,
+        tok,
+        w_val,
+        w_gate,
+        ape,
+        comp_norm,
+        inv_freq,
+        n_groups,
+        first_group,
+        open_len,
+        tail_start_slot,
+        tail_cap,
+        norm_eps,
+        out_dtype,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_kpool_compress_inner(
     tail_buf: Option<&MxArray>,
     tok: &MxArray,
     w_val: &MxArray,
@@ -2218,7 +2640,26 @@ pub(crate) fn try_kpool_compress(
 
 /// Single-dispatch partial interleaved precise RoPE on the trailing `2 * inv_freq.len()`
 /// dims of `x` (`[M, D]` or `[M, H, D]`), copying leading dims untouched.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn try_partial_rope_tail(
+    x: &MxArray,
+    pos: &MxArray,
+    inv_freq: &MxArray,
+) -> Result<Option<MxArray>> {
+    try_partial_rope_tail_inner(x, pos, inv_freq)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn try_partial_rope_tail(
+    x: &MxArray,
+    pos: &MxArray,
+    inv_freq: &MxArray,
+) -> Result<Option<MxArray>> {
+    try_partial_rope_tail_inner(x, pos, inv_freq)
+}
+
+fn try_partial_rope_tail_inner(
     x: &MxArray,
     pos: &MxArray,
     inv_freq: &MxArray,
@@ -2228,7 +2669,28 @@ pub(crate) fn try_partial_rope_tail(
 
 /// `try_partial_rope_tail` accepting `Float16` or `Float32` `x` without casting
 /// `Float16` inputs and writing `Float16` when `out_f16` is set.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn try_partial_rope_tail_out(
+    x: &MxArray,
+    pos: &MxArray,
+    inv_freq: &MxArray,
+    out_f16: bool,
+) -> Result<Option<MxArray>> {
+    try_partial_rope_tail_out_inner(x, pos, inv_freq, out_f16)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn try_partial_rope_tail_out(
+    x: &MxArray,
+    pos: &MxArray,
+    inv_freq: &MxArray,
+    out_f16: bool,
+) -> Result<Option<MxArray>> {
+    try_partial_rope_tail_out_inner(x, pos, inv_freq, out_f16)
+}
+
+fn try_partial_rope_tail_out_inner(
     x: &MxArray,
     pos: &MxArray,
     inv_freq: &MxArray,
@@ -2267,7 +2729,26 @@ pub(crate) fn try_partial_rope_tail_out(
 }
 
 /// Fused Engram `rms(rows) * lookup_norm` flattened to `[M, cols * hd]` f32.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn try_engram_norm_rows(
+    rows: &MxArray,
+    lookup_norm: &MxArray,
+    eps: f32,
+) -> Result<Option<MxArray>> {
+    try_engram_norm_rows_inner(rows, lookup_norm, eps)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn try_engram_norm_rows(
+    rows: &MxArray,
+    lookup_norm: &MxArray,
+    eps: f32,
+) -> Result<Option<MxArray>> {
+    try_engram_norm_rows_inner(rows, lookup_norm, eps)
+}
+
+fn try_engram_norm_rows_inner(
     rows: &MxArray,
     lookup_norm: &MxArray,
     eps: f32,
@@ -2287,8 +2768,39 @@ pub(crate) fn try_engram_norm_rows(
 
 /// Fused Engram tail: `kv_b` add + `rms(x)` + `rms(key)` + dot + `stream_gate`
 /// + `hc_scale` + `signal` + optional masked residual add into `[M, HC, D]` f32.
+#[cfg(not(feature = "test-hooks"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_engram_gate_add(
+    x: &MxArray,
+    kv_raw: &MxArray,
+    kv_b: &MxArray,
+    gate_w: &MxArray,
+    pre_gamma: &MxArray,
+    hc_scale: &MxArray,
+    keep_mask: Option<&MxArray>,
+    eps: f32,
+) -> Result<Option<MxArray>> {
+    try_engram_gate_add_inner(x, kv_raw, kv_b, gate_w, pre_gamma, hc_scale, keep_mask, eps)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn try_engram_gate_add(
+    x: &MxArray,
+    kv_raw: &MxArray,
+    kv_b: &MxArray,
+    gate_w: &MxArray,
+    pre_gamma: &MxArray,
+    hc_scale: &MxArray,
+    keep_mask: Option<&MxArray>,
+    eps: f32,
+) -> Result<Option<MxArray>> {
+    try_engram_gate_add_inner(x, kv_raw, kv_b, gate_w, pre_gamma, hc_scale, keep_mask, eps)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_engram_gate_add_inner(
     x: &MxArray,
     kv_raw: &MxArray,
     kv_b: &MxArray,
@@ -2328,7 +2840,18 @@ pub(crate) fn try_engram_gate_add(
 }
 
 /// Single-dispatch row-invariant f32 GEMV with folded `scale` for `1..=32` rows.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn try_f32_head_weights(x: &MxArray, w: &Dense, scale: f32) -> Result<Option<MxArray>> {
+    try_f32_head_weights_inner(x, w, scale)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn try_f32_head_weights(x: &MxArray, w: &Dense, scale: f32) -> Result<Option<MxArray>> {
+    try_f32_head_weights_inner(x, w, scale)
+}
+
+fn try_f32_head_weights_inner(x: &MxArray, w: &Dense, scale: f32) -> Result<Option<MxArray>> {
     let Dense::Array(wf) = w else {
         return Ok(None);
     };
@@ -2353,7 +2876,30 @@ pub(crate) fn try_f32_head_weights(x: &MxArray, w: &Dense, scale: f32) -> Result
 }
 
 /// Single-dispatch `[rms(e) * enorm ; rms(h) * hnorm]` into `[M, 2 * D]` f32.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn try_mtp_eh_norm_concat(
+    e: &MxArray,
+    h: &MxArray,
+    enorm: &MxArray,
+    hnorm: &MxArray,
+    eps: f32,
+) -> Result<Option<MxArray>> {
+    try_mtp_eh_norm_concat_inner(e, h, enorm, hnorm, eps)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn try_mtp_eh_norm_concat(
+    e: &MxArray,
+    h: &MxArray,
+    enorm: &MxArray,
+    hnorm: &MxArray,
+    eps: f32,
+) -> Result<Option<MxArray>> {
+    try_mtp_eh_norm_concat_inner(e, h, enorm, hnorm, eps)
+}
+
+fn try_mtp_eh_norm_concat_inner(
     e: &MxArray,
     h: &MxArray,
     enorm: &MxArray,
@@ -2402,7 +2948,32 @@ pub(crate) fn try_mtp_eh_norm_concat(
 
 /// Single-dispatch `x_out = res + rms(y) * post_w`, `h_out = rms(x_out) * next_w`.
 /// When `need_x_out` is false, `x_out` is omitted and returned as `None`.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn try_post_norm_add_rms_norm(
+    res: &MxArray,
+    y: &MxArray,
+    post_w: &MxArray,
+    next_w: &MxArray,
+    eps: f32,
+    need_x_out: bool,
+) -> Result<Option<(Option<MxArray>, MxArray)>> {
+    try_post_norm_add_rms_norm_inner(res, y, post_w, next_w, eps, need_x_out)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn try_post_norm_add_rms_norm(
+    res: &MxArray,
+    y: &MxArray,
+    post_w: &MxArray,
+    next_w: &MxArray,
+    eps: f32,
+    need_x_out: bool,
+) -> Result<Option<(Option<MxArray>, MxArray)>> {
+    try_post_norm_add_rms_norm_inner(res, y, post_w, next_w, eps, need_x_out)
+}
+
+fn try_post_norm_add_rms_norm_inner(
     res: &MxArray,
     y: &MxArray,
     post_w: &MxArray,

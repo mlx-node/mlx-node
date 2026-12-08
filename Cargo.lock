@@ -1858,21 +1858,32 @@ dependencies = [
 name = "mlx-core-tests"
 version = "0.0.0"
 dependencies = [
+ "base64-simd",
+ "futures",
  "half",
  "image",
  "libc",
+ "minijinja",
+ "mlx-audio",
+ "mlx-clairic",
  "mlx-core",
  "mlx-metal",
  "mlx-paged-attn",
  "mlx-sys",
  "napi",
  "rand 0.10.3",
+ "regex",
+ "rustfft",
  "serde",
  "serde_json",
  "sha2 0.11.1",
  "tokenizers",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
+ "windows-sys 0.101.0",
+ "zip",
 ]
 
 [[package]]

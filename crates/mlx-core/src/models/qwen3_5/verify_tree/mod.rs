@@ -19,39 +19,91 @@
 // Wave B2 wires this module into `dflash2_decode.rs`; allow unused until then.
 #![allow(dead_code)]
 
+#[cfg(not(feature = "test-hooks"))]
 mod budget;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod budget;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod cuda;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod cuda;
+#[cfg(not(feature = "test-hooks"))]
 mod lattice;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod lattice;
+#[cfg(not(feature = "test-hooks"))]
 mod sam;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod sam;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod sampled;
-#[cfg(test)]
-mod tests;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod sampled;
+#[cfg(not(feature = "test-hooks"))]
 mod tree;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod tree;
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) use budget::VerifyBudget;
-#[cfg(test)]
-pub(crate) use budget::{BudgetAcceptance, BudgetLabel};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use budget::VerifyBudget;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use budget::{BudgetAcceptance, BudgetLabel};
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) use lattice::DraftLattice;
-#[cfg(test)]
-pub(crate) use sam::LookupMatchInfo;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use lattice::DraftLattice;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use sam::LookupMatchInfo;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) use sam::{LookupAcceptance, LookupAgreement, LookupIndex};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use sam::{LookupAcceptance, LookupAgreement, LookupIndex};
 pub use tree::VerifyTree;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) use tree::{
     TreeCostModel, TreeDeviceViews, TreeWalkResult, build_verify_tree, build_verify_tree_cost_aware,
 };
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use tree::{
+    TreeCostModel, TreeDeviceViews, TreeWalkResult, build_verify_tree, build_verify_tree_cost_aware,
+};
 
-/// Maximum nodes in one verification tree (root anchor + up to 15 speculative
-/// tokens). Fits in the `u32` ancestor bitmask and CUDA Wave B `T <= 16` limits.
-pub(crate) const MAX_TREE_NODES: usize = 16;
+mod consts {
+    /// Maximum nodes in one verification tree (root anchor + up to 15 speculative
+    /// tokens). Fits in the `u32` ancestor bitmask and CUDA Wave B `T <= 16` limits.
+    pub const MAX_TREE_NODES: usize = 16;
 
-/// Maximum lookup continuation length past the root anchor (depths `1..=15`).
-pub(crate) const MAX_LOOKUP_CHAIN: usize = 15;
+    /// Maximum lookup continuation length past the root anchor (depths `1..=15`).
+    pub const MAX_LOOKUP_CHAIN: usize = 15;
 
-/// Top-K candidates per DFlash2 draft proposal position.
-pub(crate) const DRAFT_CANDIDATES: usize = 16;
+    /// Top-K candidates per DFlash2 draft proposal position.
+    pub const DRAFT_CANDIDATES: usize = 16;
 
-/// Number of DFlash2 draft proposal slots (`L = block_size - 1 = 7`, depths `1..=7`).
-pub(crate) const DRAFT_SLOTS: usize = 7;
+    /// Number of DFlash2 draft proposal slots (`L = block_size - 1 = 7`, depths `1..=7`).
+    pub const DRAFT_SLOTS: usize = 7;
 
-/// Maximum draft children expanded per tree parent (Splash `SPLASH_TREE_CHILDREN`).
-pub(crate) const MAX_BRANCH_CHILDREN: usize = 4;
+    /// Maximum draft children expanded per tree parent (Splash `SPLASH_TREE_CHILDREN`).
+    pub const MAX_BRANCH_CHILDREN: usize = 4;
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use consts::{
+    DRAFT_CANDIDATES, DRAFT_SLOTS, MAX_BRANCH_CHILDREN, MAX_LOOKUP_CHAIN, MAX_TREE_NODES,
+};
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use consts::{DRAFT_SLOTS, MAX_BRANCH_CHILDREN, MAX_LOOKUP_CHAIN, MAX_TREE_NODES};

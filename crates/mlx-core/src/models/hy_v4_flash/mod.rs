@@ -15,7 +15,11 @@ pub mod engram;
 pub mod f8;
 pub mod finalize;
 pub mod indexer;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod kq_slot;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod kq_slot;
 pub mod ladder;
 pub mod media;
 pub mod model;
@@ -25,12 +29,28 @@ pub mod mtp_weights;
 pub mod ops;
 pub mod owner;
 pub mod paged;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod persist;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod persist;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod persist_codec;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod persist_codec;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod persist_writer;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod persist_writer;
 pub mod prefill;
 pub mod prefix_state;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod restore;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod restore;
 pub mod rows;
 pub mod scan;
 pub mod sched;
@@ -41,58 +61,7 @@ pub mod store;
 pub mod vision;
 pub mod weights;
 
-#[cfg(test)]
-mod cuda_tests;
-#[cfg(test)]
-pub(crate) mod test_support;
-#[cfg(test)]
-mod tests_async_restore;
-#[cfg(test)]
-mod tests_batch;
-#[cfg(test)]
-mod tests_chat;
-#[cfg(test)]
-mod tests_config;
-#[cfg(test)]
-mod tests_dfly2_integration;
-#[cfg(test)]
-mod tests_llama;
-#[cfg(test)]
-mod tests_model;
-#[cfg(test)]
-mod tests_mtp;
-#[cfg(test)]
-mod tests_owner;
-#[cfg(test)]
-mod tests_paged;
-#[cfg(test)]
-mod tests_persist;
-#[cfg(all(test, target_os = "macos"))]
-mod tests_pool;
-#[cfg(test)]
-mod tests_prefill;
-#[cfg(test)]
-mod tests_prefix_state;
-#[cfg(test)]
-mod tests_rows;
-#[cfg(test)]
-mod tests_sched;
-#[cfg(test)]
-mod tests_sched_mtp;
-#[cfg(test)]
-mod tests_vision;
-#[cfg(test)]
-mod tests_weights;
-
 pub use config::{
     Attn, DEFAULT_CONTEXT_CAP, HcConfig, HyV4FlashConfig, IndexerConfig, LayerConfig, MlaConfig,
     MoeConfig,
 };
-
-/// True f32 GEMMs on the calling thread, as `Model::new` sets for the model
-/// thread. Component tests that never build a `Model` call it: on NAX GPUs a
-/// thread that keeps MLX's default runs f32 GEMMs with M > 1 in TF32.
-#[cfg(test)]
-pub(crate) fn exact_f32() {
-    crate::array::set_thread_tf32(Some(false));
-}

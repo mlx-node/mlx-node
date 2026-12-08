@@ -14,7 +14,7 @@ fn bad(msg: impl std::fmt::Display) -> Error {
     Error::from_reason(format!("gguf_mmap: {msg}"))
 }
 
-pub(crate) fn mmap_raw_slice(buf: &MxArray, byte_offset: u64, len: usize) -> Result<&[u8]> {
+pub fn mmap_raw_slice(buf: &MxArray, byte_offset: u64, len: usize) -> Result<&[u8]> {
     buf.eval();
     let total = buf.nbytes();
     let off = usize::try_from(byte_offset).map_err(|_| bad("mmap byte_offset exceeds usize"))?;
@@ -35,7 +35,7 @@ pub(crate) fn mmap_raw_slice(buf: &MxArray, byte_offset: u64, len: usize) -> Res
 /// Gathers token rows from a zero-copy GGUF Q8_0 mmap buffer directly into
 /// `[..ids.shape, dim]` f32 on Metal. Returns `Ok(None)` when Metal or the
 /// arguments are unsupported.
-pub(crate) fn gguf_q8_0_embed_rows(
+pub fn gguf_q8_0_embed_rows(
     ids: &MxArray,
     buf: &MxArray,
     byte_offset: u64,
@@ -113,7 +113,7 @@ fn decode_q8_0_uninit(raw: &[u8], out: &mut [MaybeUninit<f32>]) -> Result<()> {
 ///
 /// Prefers the native Metal gather kernel when available and falls back to
 /// direct CPU Q8_0 row decoding otherwise.
-pub(crate) fn mmap_q8_0_gather_rows(
+pub fn mmap_q8_0_gather_rows(
     idx: &MxArray,
     buf: &MxArray,
     byte_offset: u64,

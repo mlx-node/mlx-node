@@ -50,7 +50,7 @@ struct OpenInkling2TreeVerify {
 /// Per-turn state for [`Inkling2DsparkStepper`] (serves both DFlash2 and DSpark drafters,
 /// as well as target-prefix-preserving AR fallback when an image-bearing prefix hit has no
 /// restorable draft context).
-pub(crate) struct Inkling2DsparkStepper<'a> {
+pub struct Inkling2DsparkStepper<'a> {
     inner: &'a mut Inkling2Inner,
     seq_id: SeqId,
     ctx: Option<Inkling2DraftContext>,
@@ -1896,7 +1896,7 @@ impl PagedDsparkBackend for Inkling2Inner {
                     let Some(win) = win_ref else {
                         return Ok(None);
                     };
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-hooks"))]
                     if super::scheduler::FAIL_DRAFT_KV_RESTORE_SEQ.with(std::cell::Cell::get)
                         == Some(seq_id)
                     {

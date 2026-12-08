@@ -47,7 +47,7 @@ use crate::transformer::paged_kv_cache_adapter::{DenseAttentionWindow, PagedKVCa
 /// Nothing is lost by the second case: the null-block placeholders only exist
 /// once `prune_sliding_window_for` has fired, which requires the recorded
 /// context to exceed the window -- precisely when this returns `Some`.
-pub(super) fn cache_hit_dense_window_arg(
+pub fn cache_hit_dense_window_arg(
     window: DenseAttentionWindow,
     cached_prefix_len: u32,
     seq_len: i64,
@@ -68,7 +68,7 @@ pub(super) fn cache_hit_dense_window_arg(
 /// where `cache_hit_dense_window_arg` answers `None` -- a global group, or a
 /// windowed group whose window cannot bite on this chunk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum GlobalDenseKernel {
+pub enum GlobalDenseKernel {
     /// Fused causal SDPA, no explicit mask -- the paged-pool SDPA route.
     FusedCausal,
     /// Explicit full-causal mask -- the host-read fallback.
@@ -82,7 +82,7 @@ pub(super) enum GlobalDenseKernel {
 /// way to turn it into numbers is [`Self::attention`], which cannot forget the
 /// window because it holds it. Constructed only by the two adapter readers that
 /// return a window alongside the data.
-pub(super) struct DenseCacheHitKv {
+pub struct DenseCacheHitKv {
     keys: MxArray,
     values: MxArray,
     /// This group's own window, taken from the same adapter call that produced
@@ -95,7 +95,7 @@ pub(super) struct DenseCacheHitKv {
 impl DenseCacheHitKv {
     /// Gather through graph-native paged-pool views: the route production
     /// `Auto` actually selects at gemma-4 prefill sizes.
-    pub(super) fn gather_through_paged_pool(
+    pub fn gather_through_paged_pool(
         adapter: &mut PagedKVCacheAdapter,
         paged_idx: u32,
         total_ctx: u32,
@@ -114,7 +114,7 @@ impl DenseCacheHitKv {
     /// Materialize through the synchronous host read: the last-resort arm,
     /// reachable from EVERY mode because it runs whenever no earlier arm
     /// produced an output.
-    pub(super) fn read_through_host(
+    pub fn read_through_host(
         adapter: &mut PagedKVCacheAdapter,
         paged_idx: u32,
         total_ctx: u32,
@@ -137,7 +137,7 @@ impl DenseCacheHitKv {
     /// read the window back out here. Add one only when a caller genuinely
     /// does, and never a `keys()`/`values()` pair -- that is the hole this
     /// module exists to close.
-    pub(super) fn attention(
+    pub fn attention(
         &self,
         queries_bhtd: &MxArray,
         seq_len: i64,
@@ -166,7 +166,7 @@ impl DenseCacheHitKv {
 /// keys beyond each query and keys that have aged out of that query's window.
 /// Tests can call this helper directly; production uses `DenseCacheHitKv` so
 /// the data, origin and window come from the same adapter read.
-pub(super) fn dense_cache_hit_attention(
+pub fn dense_cache_hit_attention(
     queries_bhtd: &MxArray,
     keys: &MxArray,
     values: &MxArray,

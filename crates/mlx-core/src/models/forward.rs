@@ -42,19 +42,20 @@ pub(crate) const PREFILL_STEP_SIZE: i64 = 2048;
 /// Rows one Qwen3.5 paged prefill chunk feeds: `MLX_PAGED_PREFILL_CHUNK_SIZE`
 /// capped at the backend's paged prefill row cap (4096 on CUDA, 2048 on
 /// Metal/Splash).
-pub(crate) fn paged_prefill_chunk_rows() -> usize {
+pub fn paged_prefill_chunk_rows() -> usize {
     let step =
         mlx_paged_attn::prefill_plan::max_prefill_rows(crate::accelerator::cuda_ops_available())
             as usize;
     capped_paged_prefill_chunk_rows_with_step(crate::array::paged_prefill_chunk_size(), step)
 }
 
-#[cfg(test)]
-pub(crate) fn capped_paged_prefill_chunk_rows(configured: i32) -> usize {
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn capped_paged_prefill_chunk_rows(configured: i32) -> usize {
     capped_paged_prefill_chunk_rows_with_step(configured, PREFILL_STEP_SIZE as usize)
 }
 
-pub(crate) fn capped_paged_prefill_chunk_rows_with_step(configured: i32, step: usize) -> usize {
+pub fn capped_paged_prefill_chunk_rows_with_step(configured: i32, step: usize) -> usize {
     if configured > 0 {
         (configured as usize).min(step)
     } else {
@@ -387,7 +388,7 @@ pub(crate) fn slice_last_logits_to_vocab(logits: &MxArray) -> Result<MxArray> {
 /// What a chunked prefill's `between_chunks` barrier guarantees about the
 /// chunk before it. Only a `Finished` chunk counts as prefilled progress.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ChunkBarrier {
+pub enum ChunkBarrier {
     /// The chunk's GPU work has completed.
     Finished,
     /// The chunk was only submitted (async eval) and may still be running.
@@ -413,7 +414,7 @@ pub(crate) enum ChunkBarrier {
 /// barrier after each non-final chunk; the turn's prefill progress
 /// advances past a chunk only when it returns [`ChunkBarrier::Finished`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn chunked_prefill_ranges<C>(
+pub fn chunked_prefill_ranges<C>(
     ctx: &mut C,
     total_len: i64,
     chunk_size: i64,
@@ -457,7 +458,7 @@ pub(crate) fn chunked_prefill_ranges<C>(
 /// stays on `generation_stream` instead of crossing
 /// `default_stream -> generation_stream`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn chunked_prefill<C>(
+pub fn chunked_prefill<C>(
     ctx: &mut C,
     prompt: &MxArray,
     generation_stream: Stream,
@@ -490,7 +491,7 @@ pub(crate) fn chunked_prefill<C>(
 ///
 /// Returns the LAST slice's `forward` output.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn chunked_prefill_slices<C>(
+pub fn chunked_prefill_slices<C>(
     ctx: &mut C,
     prompt: &MxArray,
     slices: &[(i64, i64)],
@@ -551,170 +552,8 @@ pub(crate) fn save_flat_token_history(
     reuse_cache
 }
 
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::*;
-    use crate::engine::progress::{TurnProgress, install_turn_progress};
-    use crate::stream::DeviceType;
-
-    fn chunk_output() -> Result<MxArray> {
-        MxArray::from_uint32(&[0], &[1])
-    }
-
-    /// `prefill_done` as seen when each chunk's forward starts, for a
-    /// 10-token prefill in chunks of 4.
-    fn ranges_done_per_chunk(barrier: ChunkBarrier) -> Vec<Option<u32>> {
-        let progress = Arc::new(TurnProgress::new());
-        let _installed = install_turn_progress(Some(Arc::clone(&progress)));
-        progress.begin_prefill(10, 0);
-        let mut seen = Vec::new();
-        chunked_prefill_ranges(
-            &mut (),
-            10,
-            4,
-            true,
-            |_| None,
-            |_, _, _, _| {
-                seen.push(progress.snapshot().prefill_done);
-                chunk_output()
-            },
-            |_| Ok(barrier),
-        )
-        .expect("prefill");
-        seen
-    }
-
-    fn slices_done_per_chunk(barrier: ChunkBarrier) -> Vec<Option<u32>> {
-        let progress = Arc::new(TurnProgress::new());
-        let _installed = install_turn_progress(Some(Arc::clone(&progress)));
-        progress.begin_prefill(10, 0);
-        let prompt = MxArray::from_uint32(&[0; 10], &[1, 10]).expect("prompt");
-        let mut seen = Vec::new();
-        chunked_prefill_slices(
-            &mut (),
-            &prompt,
-            &[(0, 4), (4, 8), (8, 10)],
-            Stream::default(DeviceType::Cpu),
-            |_| None,
-            |_, _| {
-                seen.push(progress.snapshot().prefill_done);
-                chunk_output()
-            },
-            |_| Ok(barrier),
-        )
-        .expect("prefill");
-        seen
-    }
-
-    #[test]
-    fn finished_chunk_barriers_advance_prefill_progress() {
-        let expected = vec![Some(0), Some(4), Some(8)];
-        assert_eq!(ranges_done_per_chunk(ChunkBarrier::Finished), expected);
-        assert_eq!(slices_done_per_chunk(ChunkBarrier::Finished), expected);
-    }
-
-    #[test]
-    fn submitted_chunk_barriers_never_count_as_prefilled() {
-        let expected = vec![Some(0), Some(0), Some(0)];
-        assert_eq!(ranges_done_per_chunk(ChunkBarrier::Submitted), expected);
-        assert_eq!(slices_done_per_chunk(ChunkBarrier::Submitted), expected);
-    }
-
-    /// The paged prefill chunk is the step unless the env asks for less, like
-    /// Splash `ExecutionLimits::prefillTokenBudget`. Mutations: a `0` arm for
-    /// unset → red; the env value without `.min(step)` → red (8,192).
-    #[test]
-    fn paged_prefill_chunk_is_capped_at_the_step() {
-        assert_eq!(capped_paged_prefill_chunk_rows(0), 2048);
-        assert_eq!(capped_paged_prefill_chunk_rows(8192), 2048);
-        assert_eq!(capped_paged_prefill_chunk_rows(2048), 2048);
-        assert_eq!(capped_paged_prefill_chunk_rows(1024), 1024);
-        assert_eq!(capped_paged_prefill_chunk_rows_with_step(0, 4096), 4096);
-        assert_eq!(capped_paged_prefill_chunk_rows_with_step(8192, 4096), 4096);
-        assert_eq!(capped_paged_prefill_chunk_rows_with_step(4096, 4096), 4096);
-        assert_eq!(capped_paged_prefill_chunk_rows_with_step(2048, 4096), 2048);
-    }
-
-    #[test]
-    fn chunked_prefill_and_slices_bind_and_restore_generation_stream() {
-        let stream_id = |s: Stream| (s.inner.index, s.inner.device_type);
-        let generation_stream = Stream::generation();
-        let before = Stream::default(generation_stream.device());
-        if crate::accelerator::supports_secondary_gpu_streams() {
-            assert_ne!(
-                stream_id(before),
-                stream_id(generation_stream),
-                "expected a distinct generation stream on secondary-stream backends"
-            );
-        }
-
-        let prompt = MxArray::from_uint32(&[0; 10], &[1, 10]).expect("prompt");
-
-        let mut seen_prefill = Vec::new();
-        chunked_prefill(
-            &mut (),
-            &prompt,
-            generation_stream,
-            4,
-            true,
-            |_| None,
-            |_, chunk, _| {
-                assert!(chunk.shape_at(1).expect("chunk len") > 0);
-                seen_prefill.push(stream_id(Stream::default(generation_stream.device())));
-                chunk_output()
-            },
-            |_| {
-                assert_eq!(
-                    stream_id(Stream::default(generation_stream.device())),
-                    stream_id(before),
-                    "between_chunks must observe the restored default stream"
-                );
-                Ok(ChunkBarrier::Finished)
-            },
-        )
-        .expect("chunked_prefill");
-        assert_eq!(seen_prefill.len(), 3);
-        for seen in seen_prefill {
-            assert_eq!(seen, stream_id(generation_stream));
-        }
-        assert_eq!(
-            stream_id(Stream::default(generation_stream.device())),
-            stream_id(before),
-            "chunked_prefill must restore the previous default stream"
-        );
-
-        let mut seen_slices = Vec::new();
-        chunked_prefill_slices(
-            &mut (),
-            &prompt,
-            &[(0, 4), (4, 8), (8, 10)],
-            generation_stream,
-            |_| None,
-            |_, chunk| {
-                assert!(chunk.shape_at(1).expect("chunk len") > 0);
-                seen_slices.push(stream_id(Stream::default(generation_stream.device())));
-                chunk_output()
-            },
-            |_| {
-                assert_eq!(
-                    stream_id(Stream::default(generation_stream.device())),
-                    stream_id(before),
-                    "between_chunks must observe the restored default stream"
-                );
-                Ok(ChunkBarrier::Finished)
-            },
-        )
-        .expect("chunked_prefill_slices");
-        assert_eq!(seen_slices.len(), 3);
-        for seen in seen_slices {
-            assert_eq!(seen, stream_id(generation_stream));
-        }
-        assert_eq!(
-            stream_id(Stream::default(generation_stream.device())),
-            stream_id(before),
-            "chunked_prefill_slices must restore the previous default stream"
-        );
-    }
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn supports_secondary_gpu_streams() -> bool {
+    crate::accelerator::supports_secondary_gpu_streams()
 }

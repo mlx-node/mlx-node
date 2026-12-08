@@ -30,7 +30,7 @@ pub(crate) fn sdpa_causal_few(
 /// (`D=256`, `GQA > 1`, `M = gqa * Q <= 96` or two-tile `Q > 8 && gqa * 8 <= 96`, BF16).
 #[inline]
 #[allow(dead_code)]
-pub(crate) fn sdpa_causal_few_q1_to_16(
+pub fn sdpa_causal_few_q1_to_16(
     queries: &MxArray,
     keys: &MxArray,
     values: &MxArray,
@@ -217,7 +217,7 @@ pub(crate) fn sdpa_prefill_d256_causal_valid_gated(
 /// - CUDA: `mlx_sdpa_tc_few_masked_cuda` for `D in {128, 256}`, `Q in 1..=8`, BF16.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn sdpa_draft_masked(
+pub fn sdpa_draft_masked(
     queries: &MxArray,
     keys: &MxArray,
     values: &MxArray,
@@ -255,7 +255,7 @@ pub(crate) fn sdpa_draft_masked(
 /// Returns `Ok(None)` when unsupported or on non-Metal backends so callers
 /// fall back cleanly to the per-lane loop.
 #[inline]
-pub(crate) fn sdpa_draft_masked_batched(
+pub fn sdpa_draft_masked_batched(
     queries: &MxArray,
     keys: &[&MxArray],
     values: &[&MxArray],
@@ -281,7 +281,7 @@ pub(crate) fn sdpa_draft_masked_batched(
 /// post-SDPA `[B, Hq, T, D] -> [B, T, Hq, D]` transpose copy.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn sdpa_draft_masked_bthd(
+pub fn sdpa_draft_masked_bthd(
     queries: &MxArray,
     keys: &MxArray,
     values: &MxArray,
@@ -378,7 +378,7 @@ pub(crate) fn qk_norm_rope_positions(
 /// tree nodes past `cache_len`).
 #[inline]
 #[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn sdpa_tree_few(
+pub fn sdpa_tree_few(
     queries: &MxArray,
     keys: &MxArray,
     values: &MxArray,

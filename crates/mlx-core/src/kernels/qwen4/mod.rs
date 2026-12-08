@@ -7,17 +7,35 @@
 //! - [`metal`]: Metal kernel facades (`metal/mlx_qwen4_*.cpp`,
 //!   `metal/mlx_gated_delta_metal.cpp`).
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod common;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod common;
+
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod cuda;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod cuda;
+
 pub mod metal;
 
-#[cfg(test)]
-mod metal_tests;
-#[cfg(test)]
-mod tests;
-
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) use common::*;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use common::*;
+
+#[cfg(not(feature = "test-hooks"))]
+#[allow(unused_imports)]
+pub(crate) use cuda::*;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
 pub use cuda::*;
+#[cfg(not(feature = "test-hooks"))]
+pub use cuda::{prefill_hc_mix_cuda, stream_mean_cuda};
+
 #[allow(unused_imports)]
 pub(crate) use metal::GdnVerifyBatchOutputs;
 

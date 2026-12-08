@@ -8,6 +8,7 @@
 #![allow(clippy::type_complexity)]
 #![cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
 
+mod copy_history_tests;
 mod decoder {
     mod batch {
         mod stage2b1_prefill_moe_tests;
@@ -47,6 +48,11 @@ mod fix1_mtp_speed_tests;
 mod gguf {
     mod tests;
 }
+mod kernels {
+    mod metal_tests;
+    mod metal_varpage_tests;
+    mod tests;
+}
 mod live {
     mod tests;
 }
@@ -78,6 +84,7 @@ mod paged {
 }
 #[cfg(target_os = "macos")]
 mod paged_int8;
+mod precision_tests;
 mod prefix_disk {
     mod v5_tests;
 }

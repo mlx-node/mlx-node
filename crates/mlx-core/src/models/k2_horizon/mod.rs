@@ -8,8 +8,20 @@
 //! conv/recurrent sidecar, no MTP.
 
 pub(crate) mod attention;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod config;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod config;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod finalize;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod finalize;
 pub(crate) mod layer;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod model;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod model;
 pub(crate) mod persistence;

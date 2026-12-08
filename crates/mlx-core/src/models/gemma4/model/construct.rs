@@ -4,7 +4,7 @@ use super::*;
 
 impl Gemma4Inner {
     /// Create a new Gemma4Inner with empty (uninitialized) weights.
-    pub(crate) fn new(config: Gemma4Config) -> Result<Self> {
+    pub fn new(config: Gemma4Config) -> Result<Self> {
         let num_layers = config.num_hidden_layers as usize;
         let hidden_size = config.hidden_size as u32;
         let vocab_size = config.vocab_size as u32;
@@ -460,7 +460,7 @@ impl Gemma4Inner {
     /// whenever they are `Some`. A checkpoint that declares vision but ships no
     /// vision tensors must therefore shed them explicitly: left in place, image
     /// turns would run on constructor-random weights instead of being rejected.
-    pub(crate) fn drop_vision_stack(&mut self) {
+    pub fn drop_vision_stack(&mut self) {
         self.vision_tower = None;
         self.unified_vision_embedder = None;
         self.embed_vision = None;
@@ -473,7 +473,7 @@ impl Gemma4Inner {
     /// the NAPI `supportsImages()` snapshot. A config declaration or lone image
     /// processor is insufficient: inference also needs one vision stack, its
     /// projection, and the paged adapter used by Gemma's multimodal executor.
-    pub(crate) fn image_path_loaded(&self) -> bool {
+    pub fn image_path_loaded(&self) -> bool {
         gemma4_image_path_loaded(
             self.image_processor.is_some(),
             self.embed_vision.is_some(),
@@ -484,7 +484,7 @@ impl Gemma4Inner {
     }
 
     /// The loaded DSpark draft, when the draft variant is DSpark.
-    pub(crate) fn dspark_draft(&self) -> Option<&crate::models::gemma4::dspark::DsparkDraftModel> {
+    pub fn dspark_draft(&self) -> Option<&crate::models::gemma4::dspark::DsparkDraftModel> {
         match self.draft.as_ref() {
             Some(Gemma4Draft::Dspark(draft)) => Some(draft),
             _ => None,
@@ -492,7 +492,7 @@ impl Gemma4Inner {
     }
 
     /// The loaded assistant draft, when the draft variant is assistant.
-    pub(crate) fn assistant_draft(
+    pub fn assistant_draft(
         &self,
     ) -> Option<&crate::models::gemma4::assistant::AssistantDraftModel> {
         match self.draft.as_ref() {
@@ -501,28 +501,28 @@ impl Gemma4Inner {
         }
     }
 
-    pub(crate) fn set_active_paged_owner(&mut self, seq_id: u32) {
+    pub fn set_active_paged_owner(&mut self, seq_id: u32) {
         self.active_flat_session = false;
         self.active_paged_seq = seq_id;
         self.caches = None;
     }
 
-    pub(crate) fn install_flat_owner_caches(&mut self, caches: Option<Vec<Gemma4LayerCache>>) {
+    pub fn install_flat_owner_caches(&mut self, caches: Option<Vec<Gemma4LayerCache>>) {
         self.active_flat_session = true;
         self.active_paged_seq = 0;
         self.caches = caches;
     }
 
-    pub(crate) fn select_ownerless_lane(&mut self, flat: bool) {
+    pub fn select_ownerless_lane(&mut self, flat: bool) {
         self.active_flat_session = flat;
         self.active_paged_seq = 0;
     }
 
-    pub(crate) fn take_flat_owner_caches(&mut self) -> Option<Vec<Gemma4LayerCache>> {
+    pub fn take_flat_owner_caches(&mut self) -> Option<Vec<Gemma4LayerCache>> {
         self.caches.take()
     }
 
-    pub(crate) fn owner_metadata(&self) -> Gemma4OwnerMetadata {
+    pub fn owner_metadata(&self) -> Gemma4OwnerMetadata {
         Gemma4OwnerMetadata {
             cached_token_history: self.cached_token_history.clone(),
             cached_image_key: self.cached_image_key,
@@ -533,7 +533,7 @@ impl Gemma4Inner {
         }
     }
 
-    pub(crate) fn install_owner_metadata(&mut self, state: Gemma4OwnerMetadata) {
+    pub fn install_owner_metadata(&mut self, state: Gemma4OwnerMetadata) {
         self.cached_token_history = state.cached_token_history;
         self.cached_image_key = state.cached_image_key;
         self.cached_audio_key = state.cached_audio_key;
@@ -555,7 +555,7 @@ impl Gemma4Inner {
     /// Layer-type routing mirrors the free `init_caches_for_config` used
     /// by `warmup_forward`: global layers get `KVCache`, sliding layers get
     /// `RotatingKVCache` with `config.sliding_window`.
-    pub(crate) fn init_caches_sync(&mut self) -> Result<()> {
+    pub fn init_caches_sync(&mut self) -> Result<()> {
         let caches = (0..self.config.num_hidden_layers as usize)
             .map(|i| {
                 if self.config.is_global_layer(i) {
@@ -574,7 +574,7 @@ impl Gemma4Inner {
     ///
     /// Cheap clone of the `layer_kinds` cached in `Gemma4Inner::new`; it does
     /// not recompute.
-    pub(crate) fn compute_layer_kinds(&self) -> Result<Vec<Gemma4LayerKind>> {
+    pub fn compute_layer_kinds(&self) -> Result<Vec<Gemma4LayerKind>> {
         Ok(self.layer_kinds.clone())
     }
 }
@@ -593,8 +593,10 @@ impl Gemma4Inner {
 ///
 /// `paged_idx` counts physical non-shared layers within one group in decoder
 /// order. KV-shared layers do not consume a paged slot.
-#[cfg(test)]
-pub(crate) fn compute_layer_kinds(config: &Gemma4Config) -> Vec<Gemma4LayerKind> {
+#[cfg(feature = "test-hooks")]
+#[cfg_attr(not(test), allow(clippy::unwrap_used, clippy::expect_used))]
+#[doc(hidden)]
+pub fn compute_layer_kinds(config: &Gemma4Config) -> Vec<Gemma4LayerKind> {
     compute_layer_kinds_from_kv_cache_specs(config)
         .expect("Gemma4 layer kinds must derive from valid KV cache specs")
 }

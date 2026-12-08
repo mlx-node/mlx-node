@@ -68,7 +68,7 @@ pub enum DenseMode {
     Q8,
     /// Codes + f16 scales, f32 built at each use: the reference's f32 math,
     /// for the bitwise tests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     Exact,
 }
 
@@ -84,7 +84,7 @@ impl DenseMode {
     pub fn tag(self) -> &'static str {
         match self {
             Self::Q8 => ".q8",
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             Self::Exact => "",
         }
     }
@@ -93,13 +93,24 @@ impl DenseMode {
         match self {
             _ if name == "token_embd.weight" => Form::Codes,
             Self::Q8 => Form::Qmm,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             Self::Exact => Form::Codes,
         }
     }
 
     /// Resident bytes of one dense tensor in this mode.
+    #[cfg(not(feature = "test-hooks"))]
     fn resident(self, t: &GgufTensorInfo) -> Result<u64> {
+        self.resident_inner(t)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn resident(self, t: &GgufTensorInfo) -> Result<u64> {
+        self.resident_inner(t)
+    }
+
+    fn resident_inner(self, t: &GgufTensorInfo) -> Result<u64> {
         if t.tensor_type != GgufTensorType::Q8_0 {
             return t.data_size();
         }
@@ -253,7 +264,11 @@ type Located = (usize, u64, GgufTensorInfo);
 
 /// Expert projections in bank order.
 const PROJS: [&str; 3] = ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"];
+#[cfg(not(feature = "test-hooks"))]
 const ENGRAM_TABLE: &str = "per_layer_token_embd.weight";
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const ENGRAM_TABLE: &str = "per_layer_token_embd.weight";
 /// v1 context limit: the admission's KV / compute terms use it.
 pub const CTX_LIMIT: usize = 16_384;
 
@@ -262,10 +277,10 @@ pub const CTX_LIMIT: usize = 16_384;
 pub enum CachePlan {
     /// Staging only, no admission (tests: the admission is the one memory
     /// gate of a product load).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     Off,
     /// Exactly these cache slots and staging layers, no admission (tests).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     Slots { cache: usize, staging: usize },
     /// Admission at load and at every turn start.
     Admit(Limits),
@@ -294,17 +309,18 @@ pub struct Store {
     turn: Mutex<TurnState>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// The host reading the admission sees on this thread instead of the
     /// real one, so tiny tests do not depend on the test host's free memory.
-    pub(super) static TEST_HOST: std::cell::Cell<Option<(HostMemory, u64)>> =
+    #[doc(hidden)]
+    pub static TEST_HOST: std::cell::Cell<Option<(HostMemory, u64)>> =
         const { std::cell::Cell::new(None) };
 }
 
 /// Host memory and the Metal working set for an admission.
 fn host_reading() -> Result<(HostMemory, u64)> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(r) = TEST_HOST.with(std::cell::Cell::get) {
         return Ok(r);
     }
@@ -319,7 +335,8 @@ fn header(path: &Path) -> Result<GgufFile> {
 
 impl Store {
     /// Staging only (`CachePlan::Off`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn open(paths: &[PathBuf], act: DType, fq: FakeQuant) -> Result<Self> {
         Self::open_with(paths, act, fq, CachePlan::Off)
     }
@@ -361,9 +378,9 @@ impl Store {
                 tracing::info!("deepseek_v41 admission at load: {a}");
                 (a.cache_slots as usize, a.staging_layers as usize, Some(a))
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             CachePlan::Off => (0, 1, None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             CachePlan::Slots { cache, staging } => (*cache, *staging, None),
         };
         let shards = Arc::new(ShardSet::open(paths)?);
@@ -660,6 +677,3 @@ fn is_dense(name: &str) -> bool {
             .iter()
             .any(|p| name.ends_with(&format!(".{p}.weight")))
 }
-
-#[cfg(test)]
-mod tests;

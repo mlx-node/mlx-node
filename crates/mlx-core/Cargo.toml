@@ -5,6 +5,9 @@ edition.workspace = true
 
 [lib]
 crate-type = ["cdylib", "rlib"]
+# All mlx-core unit tests live in `crates/mlx-core-tests` so `mlx-core` itself
+# compiles only production code (doc-tests stay enabled for `rust-int`).
+test = false
 
 [features]
 # Real-checkpoint parity/session gates, hardware-specific golden gates, and
@@ -15,7 +18,7 @@ crate-type = ["cdylib", "rlib"]
 e2e-tests = []
 # Test-only items and hooks the out-of-crate test suites in
 # `crates/mlx-core-tests` reach; never enabled by the addon build.
-test-hooks = []
+test-hooks = ["mlx-paged-attn/test-hooks"]
 
 [dependencies]
 base64-simd = { workspace = true }
@@ -63,7 +66,6 @@ features = ["local_dynamic_tls"]
 
 [dev-dependencies]
 criterion = { workspace = true }
-mlx-paged-attn = { workspace = true, features = ["test-hooks"] }
 
 [build-dependencies]
 cc = { workspace = true }

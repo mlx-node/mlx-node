@@ -15,7 +15,7 @@ fn bad(msg: impl std::fmt::Display) -> Error {
 /// Every shard of the model at `path`: any shard of a `-NNNNN-of-MMMMM.gguf`
 /// set (siblings found by name), a directory holding one such set or one
 /// `.gguf`, or a single-file GGUF.
-pub(crate) fn shard_paths(path: &Path) -> Result<Vec<PathBuf>> {
+pub fn shard_paths(path: &Path) -> Result<Vec<PathBuf>> {
     let path = if path.is_dir() {
         let mut v: Vec<PathBuf> = std::fs::read_dir(path)
             .map_err(|e| bad(format!("'{}': {e}", path.display())))?
@@ -65,7 +65,7 @@ pub(crate) fn shard_paths(path: &Path) -> Result<Vec<PathBuf>> {
 
 /// The GGUF-embedded tokenizer and chat template of shard 1 (header only,
 /// F_NOCACHE), built in memory.
-pub(crate) fn gguf_tokenizer(first: &Path) -> Result<(Qwen3Tokenizer, u32)> {
+pub fn gguf_tokenizer(first: &Path) -> Result<(Qwen3Tokenizer, u32)> {
     let file = crate::moe_stream::io::open_nocache(first)?;
     let g = parse_gguf_reader(std::io::BufReader::new(file))?;
     let json = embedded_gpt2_tokenizer_json(&g.metadata)?

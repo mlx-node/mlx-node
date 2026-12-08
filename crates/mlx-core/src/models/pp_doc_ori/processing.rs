@@ -75,16 +75,3 @@ pub fn rotate(data: &[u8], angle: u32) -> Result<Vec<u8>> {
 pub fn correction_angle(detected_angle: u32) -> u32 {
     (360 - (detected_angle % 360)) % 360
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_correction_angle() {
-        assert_eq!(correction_angle(0), 0);
-        assert_eq!(correction_angle(90), 270);
-        assert_eq!(correction_angle(180), 180);
-        assert_eq!(correction_angle(270), 90);
-    }
-}

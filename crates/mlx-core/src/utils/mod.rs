@@ -10,19 +10,38 @@ pub mod foreign_weights;
 pub mod functional;
 pub mod gemma_quant_repack;
 pub mod gguf;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod gguf_cpu_repack;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod gguf_cpu_repack;
 pub mod gguf_gpu;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod gguf_import;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod gguf_import;
 pub mod gguf_kquant;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod gguf_plan;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod gguf_plan;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod gguf_planes;
-#[cfg(test)]
-mod gguf_planes_real_tests;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod gguf_planes;
 pub mod gguf_read;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod gguf_source;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod gguf_source;
 #[cfg(any(test, feature = "test-hooks"))]
-#[cfg_attr(not(test), allow(dead_code))]
-#[allow(clippy::unwrap_used)]
+#[allow(dead_code)]
+#[cfg_attr(not(test), allow(clippy::unwrap_used, clippy::expect_used))]
+#[doc(hidden)]
 pub mod gguf_test_fixtures;
 pub mod host;
 pub mod imatrix;

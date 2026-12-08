@@ -204,8 +204,16 @@ pub struct Moe {
     k: usize,
     route_scale: f32,
     norm: bool,
+    #[cfg(not(feature = "test-hooks"))]
     limit: f32,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub limit: f32,
+    #[cfg(not(feature = "test-hooks"))]
     shared_limit: f32,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub shared_limit: f32,
 }
 
 impl Moe {
@@ -538,6 +546,3 @@ fn distinct_uses(ids: &[u32]) -> (Vec<u32>, Vec<u32>) {
     }
     (used, uses)
 }
-
-#[cfg(test)]
-mod tests;

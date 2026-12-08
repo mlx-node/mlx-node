@@ -19,7 +19,7 @@ use crate::array::MxArray;
 /// with zero host sync. Pass `shared = None` for routed-only execution.
 #[inline]
 #[allow(dead_code)]
-pub(crate) fn moe_routed_shared_few_cuda(
+pub fn moe_routed_shared_few_cuda(
     x: &MxArray,
     ids: &MxArray,
     scores: &MxArray,
@@ -100,7 +100,7 @@ pub(crate) fn moe_routed_shared_few_cuda(
 /// in a single `eval_gpu` call with zero host sync.
 #[inline]
 #[allow(dead_code)]
-pub(crate) fn moe_prefill_cuda(
+pub fn moe_prefill_cuda(
     x: &MxArray,
     ids: &MxArray,
     scores: &MxArray,
@@ -151,7 +151,7 @@ pub(crate) fn moe_prefill_cuda(
 /// of `x_out` with `(norm_w + weight_offset)`. When `inject` is `None`, returns `(x_alias, normed)`.
 #[inline]
 #[allow(dead_code)]
-pub(crate) fn inject_norm_cuda(
+pub fn inject_norm_cuda(
     x: &MxArray,
     inject: Option<(&MxArray, &MxArray)>,
     norm_w: &MxArray,
@@ -192,11 +192,7 @@ pub(crate) fn inject_norm_cuda(
 /// `x_out[m, s, h] = bf16(x[m, s, h] + bf16(branch[m, h] * gate[m, s]))`.
 #[inline]
 #[allow(dead_code)]
-pub(crate) fn inject_only_cuda(
-    x: &MxArray,
-    branch: &MxArray,
-    gate: &MxArray,
-) -> Result<Option<MxArray>> {
+pub fn inject_only_cuda(x: &MxArray, branch: &MxArray, gate: &MxArray) -> Result<Option<MxArray>> {
     if active_backend() != ActiveBackend::CudaGpu {
         return Ok(None);
     }
@@ -226,7 +222,7 @@ pub(crate) fn inject_only_cuda(
 /// `(down_act, None)` when `inject` is `Qwen4HcInjectWeight::None`.
 #[inline]
 #[allow(dead_code)]
-pub(crate) fn hc_down_act_cuda(
+pub fn hc_down_act_cuda(
     normed: &MxArray,
     w_down: &MxArray,
     s_down: &MxArray,
@@ -311,7 +307,7 @@ pub(crate) fn hc_down_act_cuda(
 /// across all `M >= 1` (`M == 1` streaming u4, `M >= 2` BF16 TC MMA).
 #[inline]
 #[allow(dead_code)]
-pub(crate) fn hc_down_act_bf16_cuda(
+pub fn hc_down_act_bf16_cuda(
     normed: &MxArray,
     w_down: &MxArray,
     inject: Qwen4HcInjectWeight<'_>,
@@ -383,7 +379,7 @@ pub(crate) fn hc_down_act_bf16_cuda(
 /// Supports both `(H=2048, W=8192, rank=256)` and `(H=2560, W=10240, rank=320)`.
 #[inline]
 #[allow(dead_code)]
-pub(crate) fn hc_up_mix_bf16_cuda(
+pub fn hc_up_mix_bf16_cuda(
     down_act: &MxArray,
     normed: &MxArray,
     w_up: &MxArray,
@@ -414,7 +410,7 @@ pub(crate) fn hc_up_mix_bf16_cuda(
 /// -> `[.., H]` BF16 (`M >= 1`). Supports `(H=2048, rank=256)` and `(H=2560, rank=320)`.
 #[inline]
 #[allow(dead_code)]
-pub(crate) fn hc_up_mix_cuda(
+pub fn hc_up_mix_cuda(
     down_act: &MxArray,
     normed: &MxArray,
     w_up: &MxArray,
@@ -482,7 +478,7 @@ pub fn stream_mean_cuda(x: &MxArray) -> Result<Option<MxArray>> {
 /// `[M, 10240]` DRAM materialization).
 #[inline]
 #[allow(dead_code)]
-pub(crate) fn hc_up_mix_prefill_cuda(
+pub fn hc_up_mix_prefill_cuda(
     down_act: &MxArray,
     normed: &MxArray,
     w_up: &MxArray,
@@ -525,7 +521,7 @@ pub(crate) fn hc_up_mix_prefill_cuda(
 /// - `idx_scale`: positive indexer score scale (`1 / sqrt(128)`)
 #[inline]
 #[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn qsa_sparse_sdpa_cuda(
+pub fn qsa_sparse_sdpa_cuda(
     q: &MxArray,
     k: &MxArray,
     v: &MxArray,
@@ -573,7 +569,7 @@ pub(crate) fn qsa_sparse_sdpa_cuda(
 /// Returns `(out_x [same shape as x], next_history [9, 10240])` BF16.
 #[inline]
 #[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn ple_gate_conv_cuda(
+pub fn ple_gate_conv_cuda(
     x: &MxArray,
     key: &MxArray,
     value: &MxArray,
@@ -630,7 +626,7 @@ pub(crate) fn ple_gate_conv_cuda(
 ///   can rebuild exact `[9, 10240]` `ple_conv` history along any accepted branch.
 #[inline]
 #[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn ple_gate_conv_tree_cuda(
+pub fn ple_gate_conv_tree_cuda(
     x: &MxArray,
     key: &MxArray,
     value: &MxArray,
@@ -685,10 +681,7 @@ pub(crate) fn ple_gate_conv_tree_cuda(
 /// Returns `(ids: Uint32[..., top_k], scores: Float32[..., top_k])`.
 #[inline]
 #[allow(dead_code)]
-pub(crate) fn router_topk_cuda(
-    logits: &MxArray,
-    top_k: usize,
-) -> Result<Option<(MxArray, MxArray)>> {
+pub fn router_topk_cuda(logits: &MxArray, top_k: usize) -> Result<Option<(MxArray, MxArray)>> {
     if active_backend() != ActiveBackend::CudaGpu || top_k == 0 || top_k > 16 {
         return Ok(None);
     }
@@ -907,7 +900,7 @@ pub(crate) fn paged_qk_norm_rope_kv_write_cuda(
 /// prefix-cached `base_pos > 0`.
 #[inline]
 #[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn paged_qsa_prefill_cuda(
+pub fn paged_qsa_prefill_cuda(
     q: &MxArray,
     iq: Option<&MxArray>,
     iw: Option<&MxArray>,
@@ -1314,7 +1307,7 @@ pub(crate) fn gdn_verify_batch_deferred_cuda(
 /// `(out [1, T_tot, 6144], next_states [L, 48, 128, 128], next_conv_states [L, hist_len, 10240])`.
 #[inline]
 #[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn gdn_verify_batch_direct_cuda(
+pub fn gdn_verify_batch_direct_cuda(
     qkv: &MxArray,
     z: &MxArray,
     a: &MxArray,
@@ -1553,7 +1546,7 @@ pub(crate) fn gdn_verify_batch_direct_lanes_cuda(
 /// folds `0..prev_keep[l]` rows into `(state_in, conv_in)` lazily on GPU with zero sync.
 #[inline]
 #[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn gdn_replay_settle_cuda(
+pub fn gdn_replay_settle_cuda(
     state_in: &MxArray,
     conv_in: &MxArray,
     prev_qkv: &MxArray,
@@ -1606,7 +1599,7 @@ pub(crate) fn gdn_replay_settle_cuda(
 /// scalar `[1]` / `None` outer scales `g_outer`, `u_outer`, `d_outer`.
 #[inline]
 #[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn moe_nvfp4_cuda(
+pub fn moe_nvfp4_cuda(
     x: &MxArray,
     top_ids: &MxArray,
     top_w: &MxArray,
@@ -1657,7 +1650,7 @@ pub(crate) fn moe_nvfp4_cuda(
 /// softmax-then-topK router + shared-expert sigmoid combine).
 #[inline]
 #[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn qwen35_moe_kquant_cuda(
+pub fn qwen35_moe_kquant_cuda(
     x: &MxArray,
     router_input: &MxArray,
     router_is_weight: bool,

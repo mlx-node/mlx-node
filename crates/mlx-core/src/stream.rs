@@ -224,47 +224,55 @@ impl WiredLimitContext {
     }
 }
 
-/// MLX's wired limit is process-global. Keep the largest admitted request
-/// until the last overlapping lease finishes; lowering it between active
-/// turns would churn residency while their GPU streams are still running.
-/// Failed final restores retain the baseline so a later lease can retry it.
-#[derive(Default)]
-struct WiredLeases {
-    baseline: Option<usize>,
-    current: usize,
-    next_id: u64,
-    active: std::collections::HashSet<u64>,
-}
-
-impl WiredLeases {
-    fn acquire(
-        &mut self,
-        requested: usize,
-        mut set: impl FnMut(usize) -> Option<usize>,
-    ) -> Option<u64> {
-        let id = self.next_id.checked_add(1)?;
-        if self.baseline.is_none() || requested > self.current {
-            let previous = set(requested)?;
-            self.baseline.get_or_insert(previous);
-            self.current = requested;
-        }
-        self.next_id = id;
-        self.active.insert(id);
-        Some(id)
+mod wired_leases_impl {
+    /// MLX's wired limit is process-global. Keep the largest admitted request
+    /// until the last overlapping lease finishes; lowering it between active
+    /// turns would churn residency while their GPU streams are still running.
+    /// Failed final restores retain the baseline so a later lease can retry it.
+    #[derive(Default)]
+    pub struct WiredLeases {
+        pub baseline: Option<usize>,
+        pub current: usize,
+        next_id: u64,
+        pub active: std::collections::HashSet<u64>,
     }
 
-    fn release(&mut self, id: u64, mut set: impl FnMut(usize) -> Option<usize>) {
-        if !self.active.remove(&id) || !self.active.is_empty() {
-            return;
+    impl WiredLeases {
+        pub fn acquire(
+            &mut self,
+            requested: usize,
+            mut set: impl FnMut(usize) -> Option<usize>,
+        ) -> Option<u64> {
+            let id = self.next_id.checked_add(1)?;
+            if self.baseline.is_none() || requested > self.current {
+                let previous = set(requested)?;
+                self.baseline.get_or_insert(previous);
+                self.current = requested;
+            }
+            self.next_id = id;
+            self.active.insert(id);
+            Some(id)
         }
-        if let Some(baseline) = self.baseline
-            && set(baseline).is_some()
-        {
-            self.current = baseline;
-            self.baseline = None;
+
+        pub fn release(&mut self, id: u64, mut set: impl FnMut(usize) -> Option<usize>) {
+            if !self.active.remove(&id) || !self.active.is_empty() {
+                return;
+            }
+            if let Some(baseline) = self.baseline
+                && set(baseline).is_some()
+            {
+                self.current = baseline;
+                self.baseline = None;
+            }
         }
     }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+use wired_leases_impl::WiredLeases;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use wired_leases_impl::WiredLeases;
 
 fn wired_leases() -> &'static std::sync::Arc<std::sync::Mutex<WiredLeases>> {
     static LEASES: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<WiredLeases>>> =
@@ -287,7 +295,18 @@ pub struct WiredResidency {
 impl WiredResidency {
     /// `bytes` is read at every acquisition and capped at the recommended
     /// working set; no Metal working set means no lease.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn new(bytes: impl Fn() -> usize + Send + Sync + 'static) -> std::sync::Arc<Self> {
+        Self::new_inner(bytes)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn new(bytes: impl Fn() -> usize + Send + Sync + 'static) -> std::sync::Arc<Self> {
+        Self::new_inner(bytes)
+    }
+
+    fn new_inner(bytes: impl Fn() -> usize + Send + Sync + 'static) -> std::sync::Arc<Self> {
         let residency = Self::with_parts(
             std::sync::Arc::clone(mlx_paged_attn::residency::clock()),
             std::sync::Arc::clone(wired_leases()),
@@ -301,13 +320,47 @@ impl WiredResidency {
     }
 
     /// `max_rec` minus the paged pools' own residency sets.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn working_set_minus_pools() -> usize {
+        Self::working_set_minus_pools_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn working_set_minus_pools() -> usize {
+        Self::working_set_minus_pools_inner()
+    }
+
+    fn working_set_minus_pools_inner() -> usize {
         let pools =
             usize::try_from(mlx_paged_attn::residency::pool_set_bytes()).unwrap_or(usize::MAX);
         WiredLimitContext::get_max_working_set_size().saturating_sub(pools)
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     fn with_parts(
+        clock: std::sync::Arc<mlx_paged_attn::residency::Clock>,
+        leases: std::sync::Arc<std::sync::Mutex<WiredLeases>>,
+        set: fn(usize) -> Option<usize>,
+        max_rec: usize,
+        bytes: Box<dyn Fn() -> usize + Send + Sync>,
+    ) -> std::sync::Arc<Self> {
+        Self::with_parts_impl(clock, leases, set, max_rec, bytes)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn with_parts(
+        clock: std::sync::Arc<mlx_paged_attn::residency::Clock>,
+        leases: std::sync::Arc<std::sync::Mutex<WiredLeases>>,
+        set: fn(usize) -> Option<usize>,
+        max_rec: usize,
+        bytes: Box<dyn Fn() -> usize + Send + Sync>,
+    ) -> std::sync::Arc<Self> {
+        Self::with_parts_impl(clock, leases, set, max_rec, bytes)
+    }
+
+    fn with_parts_impl(
         clock: std::sync::Arc<mlx_paged_attn::residency::Clock>,
         leases: std::sync::Arc<std::sync::Mutex<WiredLeases>>,
         set: fn(usize) -> Option<usize>,
@@ -354,7 +407,18 @@ impl WiredResidency {
     }
 
     /// One drive iteration: the clock cannot lapse until the guard drops.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn begin(self: &std::sync::Arc<Self>) -> WiredUse {
+        self.begin_impl()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn begin(self: &std::sync::Arc<Self>) -> WiredUse {
+        self.begin_impl()
+    }
+
+    fn begin_impl(self: &std::sync::Arc<Self>) -> WiredUse {
         self.clock.open();
         WiredUse {
             residency: std::sync::Arc::clone(self),
@@ -362,8 +426,9 @@ impl WiredResidency {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_test(
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn for_test(
         clock: std::sync::Arc<mlx_paged_attn::residency::Clock>,
     ) -> std::sync::Arc<Self> {
         Self::with_parts(
@@ -375,8 +440,9 @@ impl WiredResidency {
         )
     }
 
-    #[cfg(test)]
-    fn leased(&self) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn leased(&self) -> bool {
         self.lease
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -400,34 +466,44 @@ impl Drop for WiredResidency {
     }
 }
 
-/// A drive iteration of a model holding a [`WiredResidency`].
-pub(crate) struct WiredUse {
-    residency: std::sync::Arc<WiredResidency>,
-    used: bool,
-}
+mod wired_use_impl {
+    use super::WiredResidency;
 
-impl WiredUse {
-    /// Splash `Residency::use` before GPU work: the lease is taken again if
-    /// it lapsed, and the clock is stamped.
-    pub(crate) fn mark(&mut self) {
-        self.residency.acquire();
-        mlx_paged_attn::residency::mark(&self.residency.clock, std::time::Instant::now());
-        self.used = true;
+    /// A drive iteration of a model holding a [`WiredResidency`].
+    pub struct WiredUse {
+        pub(super) residency: std::sync::Arc<WiredResidency>,
+        pub(super) used: bool,
     }
 
-    /// The iteration submitted GPU work: stamp the clock when it ends.
-    pub(crate) fn used(&mut self) {
-        self.used = true;
+    impl WiredUse {
+        /// Splash `Residency::use` before GPU work: the lease is taken again if
+        /// it lapsed, and the clock is stamped.
+        pub fn mark(&mut self) {
+            self.residency.acquire();
+            mlx_paged_attn::residency::mark(&self.residency.clock, std::time::Instant::now());
+            self.used = true;
+        }
+
+        /// The iteration submitted GPU work: stamp the clock when it ends.
+        pub fn used(&mut self) {
+            self.used = true;
+        }
+    }
+
+    impl Drop for WiredUse {
+        fn drop(&mut self) {
+            self.residency
+                .clock
+                .close(self.used.then(std::time::Instant::now));
+        }
     }
 }
 
-impl Drop for WiredUse {
-    fn drop(&mut self) {
-        self.residency
-            .clock
-            .close(self.used.then(std::time::Instant::now));
-    }
-}
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use wired_use_impl::WiredUse;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use wired_use_impl::WiredUse;
 
 fn set_wired_limit(requested: usize) -> Option<usize> {
     let mut previous = 0u64;
@@ -450,255 +526,5 @@ impl Drop for WiredLimitContext {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .release(lease, set_wired_limit);
-    }
-}
-
-#[cfg(test)]
-mod submission_tests {
-    use super::{DeviceType, Stream, StreamContext};
-    use crate::array::{MxArray, clear_cache};
-
-    /// Also run with MLX_MAX_OPS_PER_BUFFER=1 to exercise finalization
-    /// immediately after threshold commits. Releasing temporary roots and
-    /// clearing the allocator cache must not lose cross-stream event or retention work.
-    #[test]
-    fn asynchronous_cross_stream_views_retain_dependencies() -> napi::Result<()> {
-        let first = Stream::generation();
-        let second = Stream::default(DeviceType::Gpu);
-        let source: Vec<f32> = (0..256).map(|i| i as f32 - 128.0).collect();
-        let mut state = {
-            let _ctx = StreamContext::new(first);
-            MxArray::from_float32(&source, &[16, 16])?
-        };
-        for _ in 0..24 {
-            let next = {
-                let _ctx = StreamContext::new(first);
-                let result = state.add_scalar(1.0)?.reshape(&[256])?;
-                MxArray::async_eval_arrays(&[&result]);
-                result
-            };
-            state = {
-                let _ctx = StreamContext::new(second);
-                let result = next.mul_scalar(2.0)?.reshape(&[16, 16])?;
-                MxArray::async_eval_arrays(&[&result]);
-                result
-            };
-            state = {
-                let _ctx = StreamContext::new(first);
-                let result = state.mul_scalar(0.5)?;
-                MxArray::async_eval_arrays(&[&result]);
-                result
-            };
-            clear_cache();
-        }
-        // Synchronizing a stream remains a queue-completion boundary even
-        // when its current command buffer contains no new dispatches.
-        second.synchronize();
-        first.synchronize();
-        let expected: Vec<f32> = source.into_iter().map(|x| x + 24.0).collect();
-        assert_eq!(state.to_float32()?.as_ref(), expected.as_slice());
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod generation_stream_tests {
-    use super::{DeviceType, Stream, StreamContext};
-    use crate::accelerator::host_has_metal as metal_backend_available;
-    use crate::array::MxArray;
-
-    fn id(stream: Stream) -> (i32, i32) {
-        (stream.inner.index, stream.inner.device_type)
-    }
-
-    /// Every `mlx_new_stream` takes the next global index and adds a command
-    /// queue, so a stable index proves the thread reuses one stream.
-    #[test]
-    fn generation_stream_is_created_once_per_thread() -> napi::Result<()> {
-        let generation = Stream::generation();
-        for _ in 0..64 {
-            assert_eq!(id(Stream::generation()), id(generation));
-        }
-        {
-            let _ctx = StreamContext::new(generation);
-            assert_eq!(id(Stream::generation()), id(generation));
-        }
-        if !metal_backend_available() {
-            assert_eq!(id(generation), id(Stream::default(DeviceType::Gpu)));
-            return Ok(());
-        }
-        assert_ne!(
-            generation.inner.index,
-            Stream::default(DeviceType::Gpu).inner.index
-        );
-
-        let (other, values) = std::thread::spawn(|| -> napi::Result<((i32, i32), Vec<f32>)> {
-            let stream = Stream::generation();
-            assert_eq!(id(Stream::generation()), id(stream));
-            let _ctx = StreamContext::new(stream);
-            let result = MxArray::from_float32(&[1.0, 2.0], &[2])?.add_scalar(1.0)?;
-            result.eval();
-            Ok((id(stream), result.to_float32()?.to_vec()))
-        })
-        .join()
-        .map_err(|_| napi::Error::from_reason("generation stream thread panicked"))??;
-        assert_ne!(other, id(generation));
-        assert_eq!(values, [2.0, 3.0]);
-        assert_eq!(id(Stream::generation()), id(generation));
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod wired_tests {
-    use super::{WiredLeases, WiredResidency};
-    use mlx_paged_attn::residency::{Clock, Resident, beat_with};
-    use std::cell::{Cell, RefCell};
-    use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
-
-    thread_local! {
-        static SET_CALLS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-    }
-
-    fn record(requested: usize) -> Option<usize> {
-        SET_CALLS.with(|calls| calls.borrow_mut().push(requested));
-        Some(0)
-    }
-
-    fn calls() -> Vec<usize> {
-        SET_CALLS.with(|calls| calls.borrow().clone())
-    }
-
-    /// The lease is the model's, not the turn's: two turns ten seconds
-    /// apart keep it, it lapses only after the keep-alive without a command,
-    /// and the next command takes it again (Splash `buffersStayResident`).
-    ///
-    /// Mutation M1: the guard releases the lease when the iteration ends
-    /// (the per-turn lease).
-    #[test]
-    fn wired_residency_holds_across_turns() {
-        SET_CALLS.with(|calls| calls.borrow_mut().clear());
-        let clock = Clock::new(600.0).unwrap();
-        let residency = WiredResidency::with_parts(
-            clock.clone(),
-            Arc::new(Mutex::new(WiredLeases::default())),
-            record,
-            1000,
-            Box::new(|| 700),
-        );
-        assert_eq!(calls(), [700]);
-        for _ in 0..2 {
-            let mut turn = residency.begin();
-            turn.mark();
-            drop(turn);
-            assert!(residency.leased());
-        }
-        let last = Instant::now();
-        let residents: Vec<Arc<dyn Resident>> = vec![residency.clone()];
-        assert!(beat_with(
-            &clock,
-            &residents,
-            last + Duration::from_secs(10),
-            || ()
-        ));
-        assert!(beat_with(
-            &clock,
-            &residents,
-            last + Duration::from_secs(599),
-            || ()
-        ));
-        assert_eq!(calls(), [700]);
-        assert!(!beat_with(
-            &clock,
-            &residents,
-            last + Duration::from_secs(601),
-            || ()
-        ));
-        assert_eq!(calls(), [700, 0]);
-        assert!(!residency.leased());
-        let mut turn = residency.begin();
-        turn.mark();
-        drop(turn);
-        assert!(residency.leased());
-        assert_eq!(calls(), [700, 0, 700]);
-        drop(residents);
-        drop(residency);
-        assert_eq!(calls(), [700, 0, 700, 0]);
-    }
-
-    #[test]
-    fn wired_residency_never_lapses_with_a_turn_open() {
-        SET_CALLS.with(|calls| calls.borrow_mut().clear());
-        let clock = Clock::new(600.0).unwrap();
-        let residency = WiredResidency::with_parts(
-            clock.clone(),
-            Arc::new(Mutex::new(WiredLeases::default())),
-            record,
-            1000,
-            Box::new(|| 2000),
-        );
-        assert_eq!(calls(), [1000]);
-        let mut turn = residency.begin();
-        turn.mark();
-        let residents: Vec<Arc<dyn Resident>> = vec![residency.clone()];
-        let far = Instant::now() + Duration::from_secs(1_000_000);
-        assert!(beat_with(&clock, &residents, far, || ()));
-        assert!(residency.leased());
-        drop(turn);
-    }
-
-    #[test]
-    fn overlapping_leases_restore_zero_or_nonzero_only_after_last_owner() {
-        for baseline in [0, 23] {
-            for reverse in [false, true] {
-                let current = Cell::new(baseline);
-                let mut set = |next| Some(current.replace(next));
-                let mut leases = WiredLeases::default();
-                let a = leases.acquire(50, &mut set).unwrap();
-                let b = leases.acquire(80, &mut set).unwrap();
-                let c = leases.acquire(40, &mut set).unwrap();
-                assert_eq!(current.get(), 80);
-                let order = if reverse { [c, b, a] } else { [a, b, c] };
-                for id in &order[..2] {
-                    leases.release(*id, &mut set);
-                    assert_eq!(current.get(), 80);
-                }
-                leases.release(order[2], &mut set);
-                assert_eq!(current.get(), baseline);
-                assert!(leases.baseline.is_none());
-            }
-        }
-    }
-
-    #[test]
-    fn failed_acquisition_does_not_create_a_lease_or_replace_baseline() {
-        let mut leases = WiredLeases::default();
-        assert!(leases.acquire(50, |_| None).is_none());
-        assert!(leases.baseline.is_none() && leases.active.is_empty());
-        let a = leases.acquire(50, |_| Some(7)).unwrap();
-        assert!(leases.acquire(80, |_| None).is_none());
-        assert_eq!(leases.current, 50);
-        assert_eq!(leases.active.len(), 1);
-        leases.release(a, |next| {
-            assert_eq!(next, 7);
-            Some(50)
-        });
-        assert!(leases.baseline.is_none());
-    }
-
-    #[test]
-    fn failed_restore_retries_original_baseline_after_next_lease() {
-        let mut leases = WiredLeases::default();
-        let a = leases.acquire(50, |_| Some(0)).unwrap();
-        leases.release(a, |_| None);
-        assert_eq!(leases.baseline, Some(0));
-        let b = leases.acquire(80, |_| Some(50)).unwrap();
-        leases.release(a, |_| panic!("released lease must be ignored"));
-        leases.release(b, |next| {
-            assert_eq!(next, 0);
-            Some(80)
-        });
-        assert!(leases.baseline.is_none());
     }
 }

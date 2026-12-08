@@ -27,14 +27,24 @@ macro_rules! config_field {
 
 /// Model type enum carrying the config needed for functional forward passes.
 ///
-/// This is passed to autograd functions so they can dispatch to the correct
-/// functional forward pass implementation.
-#[derive(Clone)]
-pub(crate) enum ModelType {
-    Qwen3(Qwen3Config),
-    Qwen35Dense(Qwen3_5Config),
-    Qwen35Moe(Qwen3_5MoeConfig),
+mod model_type_vis {
+    use super::*;
+
+    /// This is passed to autograd functions so they can dispatch to the correct
+    /// functional forward pass implementation.
+    #[derive(Clone)]
+    pub enum ModelType {
+        Qwen3(Qwen3Config),
+        Qwen35Dense(Qwen3_5Config),
+        Qwen35Moe(Qwen3_5MoeConfig),
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use model_type_vis::ModelType;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use model_type_vis::ModelType;
 
 impl ModelType {
     pub fn pad_token_id(&self) -> i32 {
@@ -71,17 +81,26 @@ pub(crate) struct GenerationPlainData {
 
 /// Plain training metrics that cross the thread boundary.
 /// No MxArrays — only plain numeric types.
-pub(crate) struct TrainStepPlainMetrics {
-    pub loss: f64,
-    pub gradients_applied: bool,
-    pub mean_advantage: f64,
-    pub std_advantage: f64,
-    pub nan_gradient_count: u64,
-    pub peak_memory_mb: f64,
-    pub active_memory_mb: f64,
-    pub total_tokens: i32,
-    pub step: i64,
+mod train_metrics_vis {
+    /// Plain training step metrics that cross the thread boundary.
+    pub struct TrainStepPlainMetrics {
+        pub loss: f64,
+        pub gradients_applied: bool,
+        pub mean_advantage: f64,
+        pub std_advantage: f64,
+        pub nan_gradient_count: u64,
+        pub peak_memory_mb: f64,
+        pub active_memory_mb: f64,
+        pub total_tokens: i32,
+        pub step: i64,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use train_metrics_vis::TrainStepPlainMetrics;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use train_metrics_vis::TrainStepPlainMetrics;
 
 /// Dispatch handle for sending training commands to the appropriate model thread.
 /// Training engines hold this to route commands to the correct model's dedicated thread.

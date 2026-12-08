@@ -30,7 +30,7 @@ pub struct TreeDeviceViews {
 
 /// Result of greedy target verification over a [`VerifyTree`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TreeWalkResult {
+pub struct TreeWalkResult {
     /// Accepted tree node indices along the verified path, always starting with
     /// root `0`. Length `K` (`1 <= K <= tree.len()`): `K` rows of target KV,
     /// GDN state, and draft taps are committed.
@@ -74,7 +74,7 @@ pub struct VerifyTree {
     pub on_chain: Vec<bool>,
 }
 
-pub(super) fn compute_conv_taps(parent: &[i32]) -> Vec<[i32; 4]> {
+pub fn compute_conv_taps(parent: &[i32]) -> Vec<[i32; 4]> {
     let step_back = |idx: i32| -> i32 {
         if idx >= 0 {
             parent[idx as usize]
@@ -137,7 +137,15 @@ impl VerifyTree {
     /// Returns `true` iff this tree is a pure 1D chain (`parent[i] == i - 1`
     /// for all `i > 0`).
     #[inline]
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn is_chain(&self) -> bool {
+        (1..self.parent.len()).all(|i| self.parent[i] == (i as i32) - 1)
+    }
+
+    #[inline]
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn is_chain(&self) -> bool {
         (1..self.parent.len()).all(|i| self.parent[i] == (i as i32) - 1)
     }
 
@@ -175,7 +183,18 @@ impl VerifyTree {
     /// where `step_back(x) = if x >= 0 { parent[x] } else { x - 1 }` applied 3 times.
     /// Negative values `-k` read `history[9 - k]` (`< -9` reads `0.0`).
     /// On a linear chain, `ple_conv_taps[i] == [i - 9, i - 6, i - 3, i]`.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn ple_conv_taps(&self) -> Vec<[i32; 4]> {
+        self.ple_conv_taps_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn ple_conv_taps(&self) -> Vec<[i32; 4]> {
+        self.ple_conv_taps_inner()
+    }
+
+    fn ple_conv_taps_inner(&self) -> Vec<[i32; 4]> {
         let step_back = |idx: i32| -> i32 {
             if idx >= 0 {
                 self.parent[idx as usize]
@@ -209,7 +228,18 @@ impl VerifyTree {
 
     /// Walk the tree greedily given `target_argmax[i]` (the target model's
     /// argmax next-token prediction at tree node `i`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn greedy_walk(&self, target_argmax: &[u32]) -> TreeWalkResult {
+        self.greedy_walk_inner(target_argmax)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn greedy_walk(&self, target_argmax: &[u32]) -> TreeWalkResult {
+        self.greedy_walk_inner(target_argmax)
+    }
+
+    fn greedy_walk_inner(&self, target_argmax: &[u32]) -> TreeWalkResult {
         assert_eq!(
             target_argmax.len(),
             self.tokens.len(),
@@ -255,7 +285,18 @@ impl VerifyTree {
 
     /// Extract [`VerifyBudget`] training labels for every draft node whose
     /// parent lay on the accepted path (Splash `VerifyBudget::treeLabels`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn budget_labels(&self, emitted_tokens: &[u32]) -> Vec<BudgetLabel> {
+        self.budget_labels_inner(emitted_tokens)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn budget_labels(&self, emitted_tokens: &[u32]) -> Vec<BudgetLabel> {
+        self.budget_labels_inner(emitted_tokens)
+    }
+
+    fn budget_labels_inner(&self, emitted_tokens: &[u32]) -> Vec<BudgetLabel> {
         let mut place = vec![None::<usize>; self.len()];
         if self.is_empty() {
             return Vec::new();
@@ -297,7 +338,26 @@ impl VerifyTree {
     /// (`tree_tokens [M]`, `parent [M]`, `node_meta [M * 4]`).
     ///
     /// Returns `(tree, agreements, is_chain)` truncated to `actual_count <= M`.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn from_gpu_readback(
+        raw_tokens: &[u32],
+        raw_parent: &[i32],
+        raw_meta: &[f32],
+    ) -> Result<(Self, Vec<LookupAgreement>, bool)> {
+        Self::from_gpu_readback_inner(raw_tokens, raw_parent, raw_meta)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn from_gpu_readback(
+        raw_tokens: &[u32],
+        raw_parent: &[i32],
+        raw_meta: &[f32],
+    ) -> Result<(Self, Vec<LookupAgreement>, bool)> {
+        Self::from_gpu_readback_inner(raw_tokens, raw_parent, raw_meta)
+    }
+
+    fn from_gpu_readback_inner(
         raw_tokens: &[u32],
         raw_parent: &[i32],
         raw_meta: &[f32],
@@ -386,7 +446,28 @@ impl VerifyTree {
 
     /// Extract [`LookupOutcome`] for the verified prefix of `lookup_proposals`
     /// against the target's `emitted_tokens` (Splash `lookupOutcome`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn lookup_outcome(
+        &self,
+        lookup_proposals: &[u32],
+        emitted_tokens: &[u32],
+        lattice: &DraftLattice,
+    ) -> LookupOutcome {
+        self.lookup_outcome_inner(lookup_proposals, emitted_tokens, lattice)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn lookup_outcome(
+        &self,
+        lookup_proposals: &[u32],
+        emitted_tokens: &[u32],
+        lattice: &DraftLattice,
+    ) -> LookupOutcome {
+        self.lookup_outcome_inner(lookup_proposals, emitted_tokens, lattice)
+    }
+
+    fn lookup_outcome_inner(
         &self,
         lookup_proposals: &[u32],
         emitted_tokens: &[u32],
@@ -419,7 +500,28 @@ impl VerifyTree {
 
     /// Extract [`LookupOutcome`] using per-node [`LookupAgreement`] values
     /// already packed into GPU `node_meta` (avoids reading `candidates` back).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn lookup_outcome_with_agreements(
+        &self,
+        lookup_proposals: &[u32],
+        emitted_tokens: &[u32],
+        agreements: &[LookupAgreement],
+    ) -> LookupOutcome {
+        self.lookup_outcome_with_agreements_inner(lookup_proposals, emitted_tokens, agreements)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn lookup_outcome_with_agreements(
+        &self,
+        lookup_proposals: &[u32],
+        emitted_tokens: &[u32],
+        agreements: &[LookupAgreement],
+    ) -> LookupOutcome {
+        self.lookup_outcome_with_agreements_inner(lookup_proposals, emitted_tokens, agreements)
+    }
+
+    fn lookup_outcome_with_agreements_inner(
         &self,
         lookup_proposals: &[u32],
         emitted_tokens: &[u32],
@@ -580,11 +682,11 @@ pub struct TreeCostModel {
 impl TreeCostModel {
     /// Canonical verify widths aligned with CUDA `sdpa_tc_few` (`NUM_WARPS`)
     /// and `qwen4_moe_few` (`ALLOW_HI`) specializations.
-    pub(crate) const CANONICAL_BUCKETS: [usize; 6] = [2, 4, 6, 8, 12, 16];
+    pub const CANONICAL_BUCKETS: [usize; 6] = [2, 4, 6, 8, 12, 16];
 
     /// Calibrated from live 125B-A6B (`qwen4_exp`) 512-expert top-10 MoE
     /// `M in {4, 6, 8, 12, 16}` sweeps at 9400 MHz (`Cost(T) ≈ 48.0 + 3.5 * T`).
-    pub(crate) const QWEN4_MOE_DEFAULT: Self = Self {
+    pub const QWEN4_MOE_DEFAULT: Self = Self {
         base_ms: 48.0,
         slope_ms: 3.5,
         min_nodes: 4,
@@ -595,7 +697,7 @@ impl TreeCostModel {
     /// `M in {5, 8, 9, 12}` sweeps on Apple Silicon Metal (`T=5: 17.75 ms`,
     /// `T=8: 18.38 ms`, `T=9: 19.35 ms`, `T=12: 20.64 ms` -> `base = 15.7 ms`,
     /// `slope = 0.41 ms/node`, `slope / base ≈ 0.026`, `min_nodes = 6`).
-    pub(crate) const QWEN4_COMPACT_METAL_DEFAULT: Self = Self {
+    pub const QWEN4_COMPACT_METAL_DEFAULT: Self = Self {
         base_ms: 15.7,
         slope_ms: 0.41,
         min_nodes: 6,
@@ -603,7 +705,7 @@ impl TreeCostModel {
     };
 
     #[inline]
-    pub(crate) fn cost_ms(&self, nodes: usize) -> f64 {
+    pub fn cost_ms(&self, nodes: usize) -> f64 {
         (self.base_ms + self.slope_ms * (nodes as f64)).max(1.0e-3)
     }
 
@@ -659,7 +761,7 @@ impl TreeCostModel {
 /// - `budget`: logistic calibration for draft probabilities.
 /// - `lookup_acc`: prior + online acceptance rates for lookup proposals.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_verify_tree(
+pub fn build_verify_tree(
     anchor: u32,
     lattice: &DraftLattice,
     lookup_proposals: &[u32],
@@ -688,7 +790,7 @@ pub(crate) fn build_verify_tree(
 /// the throughput-optimal size `T* = argmax E[T] / Cost(T)` under `cost_model`
 /// BEFORE DFS preorder renumbering.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_verify_tree_cost_aware(
+pub fn build_verify_tree_cost_aware(
     anchor: u32,
     lattice: &DraftLattice,
     lookup_proposals: &[u32],

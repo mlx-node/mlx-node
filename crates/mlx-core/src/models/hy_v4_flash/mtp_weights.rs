@@ -50,7 +50,7 @@ pub enum MtpDenseMode {
     SymQ8,
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 thread_local! {
     static TEST_MTP_DENSE: std::cell::Cell<Option<MtpDenseMode>> = const { std::cell::Cell::new(None) };
 }
@@ -71,15 +71,16 @@ pub fn parse_mtp_dense_mode(raw: Option<&str>) -> Result<MtpDenseMode> {
 }
 
 pub fn mtp_dense_mode() -> Result<MtpDenseMode> {
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     if let Some(m) = TEST_MTP_DENSE.with(std::cell::Cell::get) {
         return Ok(m);
     }
     parse_mtp_dense_mode(std::env::var(MTP_DENSE_ENV).ok().as_deref())
 }
 
-#[cfg(test)]
-pub(crate) fn with_mtp_dense<T>(mode: MtpDenseMode, f: impl FnOnce() -> T) -> T {
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn with_mtp_dense<T>(mode: MtpDenseMode, f: impl FnOnce() -> T) -> T {
     let prev = TEST_MTP_DENSE.with(|c| c.replace(Some(mode)));
     struct Reset(Option<MtpDenseMode>);
     impl Drop for Reset {

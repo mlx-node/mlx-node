@@ -9,6 +9,8 @@ pub mod cache;
 pub mod directory;
 pub mod io;
 pub mod repack;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(not(test), allow(dead_code))]
+#[doc(hidden)]
 pub mod replay;
 pub mod row_io;

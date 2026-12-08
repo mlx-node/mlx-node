@@ -45,7 +45,18 @@ use crate::nn::normalization::rms_norm_unscaled;
 
 static INKLING2_MODEL_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn next_inkling2_model_id() -> u64 {
+    next_inkling2_model_id_inner()
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn next_inkling2_model_id() -> u64 {
+    next_inkling2_model_id_inner()
+}
+
+fn next_inkling2_model_id_inner() -> u64 {
     // High namespace bit avoids collisions with other model families' IDs in the global governor.
     0x494E_0000_0000_0000u64 | INKLING2_MODEL_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
 }
@@ -451,54 +462,154 @@ pub struct Inkling2Inner {
     pub lm_head: LinearProj,
     /// Cached unpadded `[unpadded_vocab_size, hidden_size]` BF16 view of `lm_head`
     /// when `lm_head` is a standard BF16 projection (avoids per-cycle slicing in DFlash2).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) lm_head_bf16_unpadded: Option<MxArray>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub lm_head_bf16_unpadded: Option<MxArray>,
     pub vision_encoder: Option<Inkling2VisionEncoder>,
     pub tokenizer: Option<Arc<Qwen3Tokenizer>>,
     /// Optional external DSpark speculative drafter (`dspark-Inkling-2-Mini-Q8_0.gguf` / `mtp.safetensors`).
     pub dspark: Option<Inkling2DsparkModel>,
     /// Optional external DFlash2 speculative drafter (`incoai/Inkling-2-Mini-DFlash2`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) dflash2: Option<DFlash2Model>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub dflash2: Option<DFlash2Model>,
     /// Content-bound identity digest for the loaded DFlash2 draft directory, folded into
     /// persistent StateDisk fingerprints so SSD caches invalidate if draft weights change.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) dflash2_identity: Option<Vec<u8>>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub dflash2_identity: Option<Vec<u8>>,
     /// Per-sequence whole-turn speculative draft contexts (DSpark or DFlash2, keyed by `SeqId`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) dspark_turn_contexts: HashMap<SeqId, Inkling2DraftContext>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub dspark_turn_contexts: HashMap<SeqId, Inkling2DraftContext>,
     /// Flat CUDA DFlash2 per-turn draft context cache.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) cuda_dflash2_ctx: Option<crate::models::qwen3_5::dflash2::DFlash2ContextCache>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub cuda_dflash2_ctx: Option<crate::models::qwen3_5::dflash2::DFlash2ContextCache>,
     /// Persistent online DFlash2 verify-tree probability calibrator across turns
     /// (reset only on model reload, not per turn).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) cuda_verify_budget: crate::models::qwen3_5::verify_tree::VerifyBudget,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub cuda_verify_budget: crate::models::qwen3_5::verify_tree::VerifyBudget,
     /// Persistent online SAM lookup acceptance estimator across turns
     /// (reset only on model reload, not per turn).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) cuda_lookup_acceptance: crate::models::qwen3_5::verify_tree::LookupAcceptance,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub cuda_lookup_acceptance: crate::models::qwen3_5::verify_tree::LookupAcceptance,
     /// Flat CUDA DSpark per-turn draft context cache.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) cuda_dspark_ctx: Option<super::dspark::Inkling2DsparkContext>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub cuda_dspark_ctx: Option<super::dspark::Inkling2DsparkContext>,
     /// Scheduled continuous-batching speculative lane contexts + verify wave state.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) scheduled_dspark: Inkling2ScheduledDsparkStates,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub scheduled_dspark: Inkling2ScheduledDsparkStates,
     /// Block-paged hybrid KV cache runtime (8 Global + 40 SWA, default INT8 32-token KTM on Metal)
     /// + Qwen 3.8-style StateDisk store.
     pub paged: Option<Inkling2PagedRuntime>,
     /// Flat fallback cache & session history used by [`crate::engine::backend::ChatBackend`].
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) flat_cache: Option<Inkling2FlatCache>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub flat_cache: Option<Inkling2FlatCache>,
     /// Pre-allocated GPU-resident CUDA fast KV + ShortConv cache (40 SWA rings + 8 Global slabs).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) cuda_cache: Option<super::cuda_kv::Inkling2CudaCache>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub cuda_cache: Option<super::cuda_kv::Inkling2CudaCache>,
     /// Active CUDA KV format (`Bf16` default, overridable via `MLX_INKLING2_CUDA_KV_FORMAT` or load options).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) cuda_kv_format: super::cuda_kv::Inkling2CudaKvFormat,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub cuda_kv_format: super::cuda_kv::Inkling2CudaKvFormat,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) cached_token_history: Vec<u32>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub cached_token_history: Vec<u32>,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) cached_image_key: Option<u64>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub cached_image_key: Option<u64>,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) turn_cancel: Option<Arc<AtomicBool>>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub turn_cancel: Option<Arc<AtomicBool>>,
     /// Unified memory plan, governor registration, residency, and scheduler settings.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) model_id: u64,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub model_id: u64,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) memory_plan: Option<MemoryPlan>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub memory_plan: Option<MemoryPlan>,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) memory_registration: Option<ModelGuard<'static>>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub memory_registration: Option<ModelGuard<'static>>,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) wired: Option<Arc<WiredResidency>>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub wired: Option<Arc<WiredResidency>>,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) cache_recency: Arc<CacheRecency>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub cache_recency: Arc<CacheRecency>,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) decode_share: f64,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub decode_share: f64,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) max_context: Option<u32>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub max_context: Option<u32>,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) activations: Activations,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub activations: Activations,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) disk_options: DiskTierOptions,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub disk_options: DiskTierOptions,
     /// Active layer-chunked prefill runs (for 100ms contended prefill interleaving).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) prefill_runs: HashMap<SeqId, Inkling2PrefillRun>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub prefill_runs: HashMap<SeqId, Inkling2PrefillRun>,
 }
 
 impl Drop for Inkling2Inner {
@@ -523,7 +634,14 @@ impl Inkling2Inner {
     }
 
     /// Allocate a fresh pre-allocated CUDA GPU KV + ShortConv cache for one sequence.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn new_cuda_cache(&self) -> Result<super::cuda_kv::Inkling2CudaCache> {
+        super::cuda_kv::Inkling2CudaCache::new(&self.config, self.cuda_kv_format)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn new_cuda_cache(&self) -> Result<super::cuda_kv::Inkling2CudaCache> {
         super::cuda_kv::Inkling2CudaCache::new(&self.config, self.cuda_kv_format)
     }
 
@@ -533,7 +651,18 @@ impl Inkling2Inner {
     ///
     /// Flushes MLX's allocator cache every 256 MiB promoted so peak unified/host RAM stays tight.
     /// No-op on non-CUDA builds or when weights are already device-resident.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn ensure_cuda_device_weights(&mut self) -> Result<()> {
+        self.ensure_cuda_device_weights_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn ensure_cuda_device_weights(&mut self) -> Result<()> {
+        self.ensure_cuda_device_weights_inner()
+    }
+
+    fn ensure_cuda_device_weights_inner(&mut self) -> Result<()> {
         if !crate::accelerator::cuda_ops_available() {
             return Ok(());
         }
@@ -638,7 +767,18 @@ impl Inkling2Inner {
     }
 
     /// Flush waiting ordinary states (if persistent) and close the StateDisk tier.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn close_state_disk(&mut self, deadline: Instant) -> bool {
+        self.close_state_disk_inner(deadline)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn close_state_disk(&mut self, deadline: Instant) -> bool {
+        self.close_state_disk_inner(deadline)
+    }
+
+    fn close_state_disk_inner(&mut self, deadline: Instant) -> bool {
         let Some(rt) = self.paged.as_mut() else {
             return true;
         };
@@ -647,7 +787,26 @@ impl Inkling2Inner {
 
     /// Open and attach Inkling2's StateDisk SSD tier (temporary or persistent) and adopt
     /// complete `(state blob + 8-layer Global KV chain)` entries on restart.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn attach_state_disk(
+        &mut self,
+        options: &DiskTierOptions,
+        identity: impl FnOnce() -> Option<crate::disk_tier::PersistentIdentity>,
+    ) -> Option<TierHandle> {
+        self.attach_state_disk_inner(options, identity)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn attach_state_disk(
+        &mut self,
+        options: &DiskTierOptions,
+        identity: impl FnOnce() -> Option<crate::disk_tier::PersistentIdentity>,
+    ) -> Option<TierHandle> {
+        self.attach_state_disk_inner(options, identity)
+    }
+
+    fn attach_state_disk_inner(
         &mut self,
         options: &DiskTierOptions,
         identity: impl FnOnce() -> Option<crate::disk_tier::PersistentIdentity>,
@@ -913,7 +1072,14 @@ impl Inkling2Inner {
     }
 
     /// True when either an external DFlash2 or DSpark drafter is loaded.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn has_speculative_draft(&self) -> bool {
+        self.dflash2.is_some() || self.dspark.is_some()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn has_speculative_draft(&self) -> bool {
         self.dflash2.is_some() || self.dspark.is_some()
     }
 
@@ -952,7 +1118,18 @@ impl Inkling2Inner {
     }
 
     /// Target shape contract validated against an Inkling-2-Mini DFlash2 checkpoint.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn draft_target_shape(&self) -> DFlash2TargetShape {
+        self.draft_target_shape_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn draft_target_shape(&self) -> DFlash2TargetShape {
+        self.draft_target_shape_inner()
+    }
+
+    fn draft_target_shape_inner(&self) -> DFlash2TargetShape {
         DFlash2TargetShape {
             hidden_size: self.config.hidden_size,
             vocab_size: self.config.effective_padded_vocab_size(),
@@ -1003,12 +1180,42 @@ pub struct Inkling2LoadOptions {
 }
 
 impl Inkling2LoadOptions {
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn disk_tier(&self, label: &str) -> Result<DiskTierOptions> {
+        self.disk_tier_inner(label)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn disk_tier(&self, label: &str) -> Result<DiskTierOptions> {
+        self.disk_tier_inner(label)
+    }
+
+    fn disk_tier_inner(&self, label: &str) -> Result<DiskTierOptions> {
         let env = std::env::var(crate::cold_tier::PERSIST_PAGED_CACHE_ENV).ok();
         self.disk_tier_with_env(label, env.as_deref())
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn disk_tier_with_env(
+        &self,
+        label: &str,
+        env_value: Option<&str>,
+    ) -> Result<DiskTierOptions> {
+        self.disk_tier_with_env_inner(label, env_value)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn disk_tier_with_env(
+        &self,
+        label: &str,
+        env_value: Option<&str>,
+    ) -> Result<DiskTierOptions> {
+        self.disk_tier_with_env_inner(label, env_value)
+    }
+
+    fn disk_tier_with_env_inner(
         &self,
         label: &str,
         env_value: Option<&str>,
@@ -1271,8 +1478,24 @@ crate::models::chat_napi::chat_napi_surface! {
     ts_stream_continue_tool: "messages: ChatMessage[], config: ChatConfig | null | undefined, callback: (err: Error | null, chunk: ChatStreamChunk) => void",
 }
 
+#[cfg(feature = "test-hooks")]
+impl Inkling2Model {
+    #[doc(hidden)]
+    pub fn test_cmd_sender(&self) -> Option<tokio::sync::mpsc::UnboundedSender<Inkling2Cmd>> {
+        self.thread.cmd_sender()
+    }
+}
+
 /// Helper to build default scheduler/memory fields for `Inkling2Inner`.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn default_decode_share() -> f64 {
+    DEFAULT_DECODE_SHARE
+}
+
+/// Helper to build default scheduler/memory fields for `Inkling2Inner`.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn default_decode_share() -> f64 {
     DEFAULT_DECODE_SHARE
 }
 

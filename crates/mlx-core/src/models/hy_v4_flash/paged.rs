@@ -320,8 +320,9 @@ impl SlotMap {
     }
 
     /// Whether the GPU page array has been lazily uploaded yet.
-    #[cfg(test)]
-    pub(crate) fn is_materialized(&self) -> bool {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn is_materialized(&self) -> bool {
         self.pages.get().is_some()
     }
 

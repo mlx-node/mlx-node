@@ -10,7 +10,11 @@ use crate::utils::gguf::GGUF_MAX_BLOCK_COUNT;
 /// Maximum number of decoder layers accepted by the Qwen3 loader (matches
 /// `GGUF_MAX_BLOCK_COUNT` so malformed configs or GGUFs cannot OOM during
 /// per-layer weight validation or model allocation).
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) const MAX_NUM_LAYERS: i32 = GGUF_MAX_BLOCK_COUNT as i32;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const MAX_NUM_LAYERS: i32 = GGUF_MAX_BLOCK_COUNT as i32;
 
 /// Qwen3 model configuration
 #[napi(object)]
@@ -189,5 +193,34 @@ impl Qwen3Config {
                  (supported: 'default', 'yarn')"
             ))),
         }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Qwen3YarnScalingForTest {
+    pub factor: f64,
+    pub original_max_position_embeddings: u32,
+    pub beta_fast: f64,
+    pub beta_slow: f64,
+    pub mscale: f64,
+    pub mscale_all_dim: f64,
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+impl Qwen3Config {
+    pub fn parsed_yarn_scaling_for_test(&self) -> Result<Option<Qwen3YarnScalingForTest>> {
+        Ok(self
+            .parsed_yarn_scaling()?
+            .map(|yarn| Qwen3YarnScalingForTest {
+                factor: yarn.factor,
+                original_max_position_embeddings: yarn.original_max_position_embeddings,
+                beta_fast: yarn.beta_fast,
+                beta_slow: yarn.beta_slow,
+                mscale: yarn.mscale,
+                mscale_all_dim: yarn.mscale_all_dim,
+            }))
     }
 }

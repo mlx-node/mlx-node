@@ -115,27 +115,68 @@ fn default_rope_theta() -> f64 {
 
 impl Qwen3_5Config {
     /// Splash `servedContextTokens`: the native window, or the YaRN window.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn served_context_tokens(&self) -> u32 {
+        self.scaling()
+            .served_context_tokens(self.max_position_embeddings.max(0) as u32)
+    }
+
+    /// Splash `servedContextTokens`: the native window, or the YaRN window.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn served_context_tokens(&self) -> u32 {
         self.scaling()
             .served_context_tokens(self.max_position_embeddings.max(0) as u32)
     }
 
     /// The YaRN this load serves; none without `maxContextTokens` past the
     /// native window.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn scaling(&self) -> crate::nn::rope_scaling::RopeScaling {
+        self.rope_scaling.unwrap_or_default()
+    }
+
+    /// The YaRN this load serves; none without `maxContextTokens` past the
+    /// native window.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn scaling(&self) -> crate::nn::rope_scaling::RopeScaling {
         self.rope_scaling.unwrap_or_default()
     }
 
     /// Tokens per paged KV block; also the granularity of DFlash2 prefix
     /// accounting.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn paged_block_size(&self) -> u32 {
+        self.paged_block_size.unwrap_or(16)
+    }
+
+    /// Tokens per paged KV block; also the granularity of DFlash2 prefix
+    /// accounting.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn paged_block_size(&self) -> u32 {
         self.paged_block_size.unwrap_or(16)
     }
 
     /// Bytes for one request's complete GDN state: bf16 conv history plus the
     /// f32-carried recurrent state. Full-attention K/V is accounted separately
     /// by the paged allocator.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn recurrent_state_bytes(&self) -> u64 {
+        self.recurrent_state_bytes_inner()
+    }
+
+    /// Bytes for one request's complete GDN state: bf16 conv history plus the
+    /// f32-carried recurrent state. Full-attention K/V is accounted separately
+    /// by the paged allocator.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn recurrent_state_bytes(&self) -> u64 {
+        self.recurrent_state_bytes_inner()
+    }
+
+    fn recurrent_state_bytes_inner(&self) -> u64 {
         let linear_layers = (0..self.num_layers.max(0) as usize)
             .filter(|&layer| self.is_linear_layer(layer))
             .count() as u64;
@@ -197,7 +238,26 @@ impl Qwen3_5Config {
     /// Resolves the load's format (`requested` wins over the config) for the
     /// checkpoint's `compute` dtype and pins it into `kv_format`, so every
     /// cache and every window price after the load reads the same format.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn pin_kv_format(
+        &mut self,
+        requested: Option<crate::transformer::KvFormat>,
+        compute: crate::array::DType,
+    ) -> crate::transformer::KvFormat {
+        self.pin_kv_format_inner(requested, compute)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn pin_kv_format(
+        &mut self,
+        requested: Option<crate::transformer::KvFormat>,
+        compute: crate::array::DType,
+    ) -> crate::transformer::KvFormat {
+        self.pin_kv_format_inner(requested, compute)
+    }
+
+    fn pin_kv_format_inner(
         &mut self,
         requested: Option<crate::transformer::KvFormat>,
         compute: crate::array::DType,
@@ -244,22 +304,30 @@ impl Qwen3_5Config {
     }
 }
 
-/// MoE-specific configuration fields split out from `Qwen3_5MoeConfig`.
-///
-/// Paired with `Qwen3_5Config` so shared Qwen3.5 components (`DecoderLayer`,
-/// `SparseMoeBlock`, `Qwen3_5MTPModule`, and the unified model core) handle
-/// both dense (`Option<&Qwen35MoeParams>` == `None`) and MoE (`Some`) without
-/// changing the public NAPI `Qwen3_5Config` or `Qwen3_5MoeConfig` structs.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Qwen35MoeParams {
-    pub num_experts: i32,
-    pub num_experts_per_tok: i32,
-    pub decoder_sparse_step: i32,
-    pub shared_expert_intermediate_size: Option<i32>,
-    pub moe_intermediate_size: Option<i32>,
-    pub norm_topk_prob: bool,
-    pub mlp_only_layers: Option<Vec<i32>>,
+mod moe_params_vis {
+    /// MoE-specific configuration fields split out from `Qwen3_5MoeConfig`.
+    ///
+    /// Paired with `Qwen3_5Config` so shared Qwen3.5 components (`DecoderLayer`,
+    /// `SparseMoeBlock`, `Qwen3_5MTPModule`, and the unified model core) handle
+    /// both dense (`Option<&Qwen35MoeParams>` == `None`) and MoE (`Some`) without
+    /// changing the public NAPI `Qwen3_5Config` or `Qwen3_5MoeConfig` structs.
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct Qwen35MoeParams {
+        pub num_experts: i32,
+        pub num_experts_per_tok: i32,
+        pub decoder_sparse_step: i32,
+        pub shared_expert_intermediate_size: Option<i32>,
+        pub moe_intermediate_size: Option<i32>,
+        pub norm_topk_prob: bool,
+        pub mlp_only_layers: Option<Vec<i32>>,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use moe_params_vis::Qwen35MoeParams;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use moe_params_vis::Qwen35MoeParams;
 
 impl Qwen35MoeParams {
     /// Returns whether a given layer should use MoE MLP.
@@ -353,13 +421,21 @@ impl Qwen35MoeParams {
 
 /// Multimodal token IDs and M-RoPE section geometry parsed from a Qwen3.5 /
 /// Clairic checkpoint's `config.json`.
-#[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Qwen3_5MultimodalTokens {
-    pub image_token_id: i32,
-    pub vision_end_token_id: i32,
-    pub mrope_section: Vec<i32>,
+mod multimodal_tokens_vis {
+    #[allow(dead_code)]
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct Qwen3_5MultimodalTokens {
+        pub image_token_id: i32,
+        pub vision_end_token_id: i32,
+        pub mrope_section: Vec<i32>,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use multimodal_tokens_vis::Qwen3_5MultimodalTokens;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use multimodal_tokens_vis::Qwen3_5MultimodalTokens;
 
 impl Default for Qwen3_5MultimodalTokens {
     fn default() -> Self {
@@ -379,7 +455,18 @@ impl Default for Qwen3_5MultimodalTokens {
 /// `text_config.rope_scaling.mrope_section`, `rope_parameters.mrope_section`,
 /// `rope_scaling.mrope_section`, or top-level `mrope_section`.
 #[allow(dead_code)]
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn parse_multimodal_tokens(raw: &serde_json::Value) -> Qwen3_5MultimodalTokens {
+    parse_multimodal_tokens_impl(raw)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn parse_multimodal_tokens(raw: &serde_json::Value) -> Qwen3_5MultimodalTokens {
+    parse_multimodal_tokens_impl(raw)
+}
+
+fn parse_multimodal_tokens_impl(raw: &serde_json::Value) -> Qwen3_5MultimodalTokens {
     let defaults = Qwen3_5MultimodalTokens::default();
     let read_i32 = |v: &serde_json::Value, key: &str| -> Option<i32> {
         v.get(key)
@@ -440,76 +527,5 @@ pub(crate) fn parse_multimodal_tokens(raw: &serde_json::Value) -> Qwen3_5Multimo
         image_token_id,
         vision_end_token_id,
         mrope_section,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Qwen3_5Config, Qwen3_5MultimodalTokens, parse_multimodal_tokens};
-
-    #[test]
-    fn parse_multimodal_tokens_defaults_and_overrides() {
-        let empty = serde_json::json!({});
-        assert_eq!(
-            parse_multimodal_tokens(&empty),
-            Qwen3_5MultimodalTokens::default()
-        );
-
-        let custom = serde_json::json!({
-            "image_token_id": 151655,
-            "vision_end_token_id": 151653,
-            "text_config": {
-                "rope_parameters": {
-                    "mrope_section": [16, 8, 8]
-                }
-            }
-        });
-        assert_eq!(
-            parse_multimodal_tokens(&custom),
-            Qwen3_5MultimodalTokens {
-                image_token_id: 151655,
-                vision_end_token_id: 151653,
-                mrope_section: vec![16, 8, 8],
-            }
-        );
-    }
-
-    #[test]
-    fn gdn_state_bytes_follow_the_real_conv_and_recurrent_shapes() {
-        let config = Qwen3_5Config {
-            rope_scaling: None,
-            qwen35_gguf_gdn_layout: None,
-            kv_format: None,
-            vocab_size: 32,
-            hidden_size: 16,
-            num_layers: 4,
-            num_heads: 2,
-            num_kv_heads: 1,
-            intermediate_size: 32,
-            rms_norm_eps: 1e-6,
-            head_dim: 8,
-            tie_word_embeddings: true,
-            attention_bias: false,
-            max_position_embeddings: 128,
-            pad_token_id: 0,
-            eos_token_id: 1,
-            bos_token_id: 2,
-            linear_num_value_heads: 2,
-            linear_num_key_heads: 1,
-            linear_key_head_dim: 4,
-            linear_value_head_dim: 3,
-            linear_conv_kernel_dim: 4,
-            full_attention_interval: 2,
-            partial_rotary_factor: 0.25,
-            rope_theta: 10_000.0,
-            paged_cache_memory_mb: None,
-            paged_block_size: None,
-            n_mtp_layers: 0,
-        };
-        // Two linear layers. conv=[3, (1*4)*2 + (2*3)=14] bf16, recurrent=[2,3,4] f32.
-        assert_eq!(
-            config.recurrent_state_bytes(),
-            2 * (3 * 14 * 2 + 2 * 3 * 4 * 4)
-        );
     }
 }

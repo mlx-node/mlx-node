@@ -8,9 +8,9 @@ use super::governor::{Failure, Governor};
 use super::ledger::ClaimId;
 
 /// Splash `resourceWaitTimeoutMilliseconds`: the wait limit and the hold's.
-pub(crate) const RESOURCE_WAIT_SECONDS: f64 = 30.0;
+pub const RESOURCE_WAIT_SECONDS: f64 = 30.0;
 /// Splash `kResourceRetryBackoffMilliseconds`.
-pub(crate) const RETRY_BACKOFF_SECONDS: f64 = 0.1;
+pub const RETRY_BACKOFF_SECONDS: f64 = 0.1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WaitReason {
@@ -45,7 +45,7 @@ pub struct ResourceWait {
 
 /// Splash `ResourceTimeout`, as `backend.py` words it: a 503 the client
 /// retries.
-pub(crate) fn resource_timeout(failure: Option<Failure>) -> String {
+pub fn resource_timeout(failure: Option<Failure>) -> String {
     let host = if failure == Some(Failure::HostPressure) {
         ": macOS is short of memory; close memory-heavy applications"
     } else {
@@ -57,7 +57,7 @@ pub(crate) fn resource_timeout(failure: Option<Failure>) -> String {
 }
 
 /// Splash `Engine::deferResourceRetry`.
-pub(crate) fn defer_resource_retry(
+pub fn defer_resource_retry(
     wait: &mut ResourceWait,
     now: f64,
     denial: &Denial,
@@ -84,7 +84,7 @@ pub(crate) fn defer_resource_retry(
 
 /// Splash `Engine::noteRefusal`: a pending wait that saw progress since
 /// its last refusal starts its limit again.
-pub(crate) fn note_refusal(wait: &mut ResourceWait, now: f64, denial: &Denial, epoch: u64) {
+pub fn note_refusal(wait: &mut ResourceWait, now: f64, denial: &Denial, epoch: u64) {
     if wait.pending && wait.epoch != epoch && wait.deadline > 0.0 {
         wait.deadline = now + RESOURCE_WAIT_SECONDS;
     }
@@ -102,7 +102,7 @@ pub(crate) fn note_refusal(wait: &mut ResourceWait, now: f64, denial: &Denial, e
 /// Splash `Engine::deferWait`: a start the scheduler does not want this
 /// pass waits for scheduling, with no retry or limit; one refused memory
 /// keeps when its wait began and what its claim held.
-pub(crate) fn defer_wait(wait: &mut ResourceWait) {
+pub fn defer_wait(wait: &mut ResourceWait) {
     *wait = if wait.reason == WaitReason::Memory {
         ResourceWait {
             started: wait.started,
@@ -119,7 +119,7 @@ pub(crate) fn defer_wait(wait: &mut ResourceWait) {
 /// Splash `Engine::resourceDeadline`: none while a pending wait's epoch
 /// moved; else the later of its own deadline and a limit after the latest
 /// earlier lane's work.
-pub(crate) fn resource_deadline(wait: &ResourceWait, epoch: u64) -> f64 {
+pub fn resource_deadline(wait: &ResourceWait, epoch: u64) -> f64 {
     if (wait.pending && wait.epoch != epoch) || wait.deadline <= 0.0 {
         return 0.0;
     }
@@ -128,20 +128,20 @@ pub(crate) fn resource_deadline(wait: &ResourceWait, epoch: u64) -> f64 {
 }
 
 /// Splash `Engine::resourceRetryReady`.
-pub(crate) fn retry_ready(wait: &ResourceWait, now: f64, epoch: u64) -> bool {
+pub fn retry_ready(wait: &ResourceWait, now: f64, epoch: u64) -> bool {
     wait.retry_at <= 0.0 || wait.epoch != epoch || now >= wait.retry_at
 }
 
 /// A lane of the step that just ran: its submission order and admission
 /// count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LaneWork {
+pub struct LaneWork {
     pub submitted: u64,
     pub admission: u64,
 }
 
 /// A request with a wait, as `tick` and `sync_claims` read it.
-pub(crate) struct Waiter<'a> {
+pub struct Waiter<'a> {
     pub wait: &'a mut ResourceWait,
     pub claim: Option<ClaimId>,
     pub submitted: u64,
@@ -153,7 +153,7 @@ pub(crate) struct Waiter<'a> {
 
 /// Splash `Engine::tick`'s wait part over the lanes of the step that just
 /// ran. Returns the waiters whose limit has passed.
-pub(crate) fn tick(
+pub fn tick(
     waiters: &mut [Waiter<'_>],
     working: &[LaneWork],
     now: f64,
@@ -197,7 +197,7 @@ pub(crate) fn tick(
 /// its request waits for what lands, is retried, and its hold has not
 /// ended; a request the host refused, retried before its deadline, counts
 /// in the host's deficit.
-pub(crate) fn sync_claims(governor: &Governor, waiters: &mut [Waiter<'_>], now: f64, epoch: u64) {
+pub fn sync_claims(governor: &Governor, waiters: &mut [Waiter<'_>], now: f64, epoch: u64) {
     for waiter in waiters.iter_mut() {
         let Some(claim) = waiter.claim else {
             continue;
@@ -229,6 +229,3 @@ pub(crate) fn sync_claims(governor: &Governor, waiters: &mut [Waiter<'_>], now: 
         });
     }
 }
-
-#[cfg(test)]
-mod tests;

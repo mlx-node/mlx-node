@@ -22,7 +22,7 @@ impl Qwen35Inner {
     /// caller drains+persists afterwards; this method never touches
     /// `config.json`. Returns the number of rows actually prefilled (rows that
     /// tokenized to nothing after truncation are skipped).
-    pub(crate) fn calibrate_prefill_raw_sync(
+    pub fn calibrate_prefill_raw_sync(
         &mut self,
         texts: Vec<String>,
         calib_seq: u32,
@@ -69,7 +69,7 @@ impl Qwen35Inner {
 
     /// Initialize training state with optimizer and configuration.
     /// Inherent body of [`TrainBackend::init_training_sync`].
-    pub(super) fn init_training_sync_impl(
+    pub fn init_training_sync_impl(
         &mut self,
         config: crate::grpo::engine::GRPOEngineConfig,
         _model_type: crate::training_model::ModelType,
@@ -114,7 +114,7 @@ impl Qwen35Inner {
     }
 
     /// Inherent body of [`TrainBackend::save_optimizer_state_sync`].
-    pub(super) fn save_optimizer_state_sync_impl(&self, path: String) -> Result<()> {
+    pub fn save_optimizer_state_sync_impl(&self, path: String) -> Result<()> {
         let ts = self.training_state.as_ref().ok_or_else(|| {
             napi::Error::from_reason("Training state not initialized. Call InitTraining first.")
         })?;
@@ -122,7 +122,7 @@ impl Qwen35Inner {
     }
 
     /// Inherent body of [`TrainBackend::load_optimizer_state_sync`].
-    pub(super) fn load_optimizer_state_sync_impl(&mut self, path: String) -> Result<()> {
+    pub fn load_optimizer_state_sync_impl(&mut self, path: String) -> Result<()> {
         let ts = self.training_state.as_mut().ok_or_else(|| {
             napi::Error::from_reason("Training state not initialized. Call InitTraining first.")
         })?;
@@ -135,7 +135,7 @@ impl Qwen35Inner {
     /// caches MxArray results in training_state for the subsequent training step,
     /// and returns plain data across the thread boundary.
     /// Inherent body of [`TrainBackend::generate_for_training_thread_sync`].
-    pub(super) fn generate_for_training_thread_sync_impl(
+    pub(crate) fn generate_for_training_thread_sync_impl(
         &mut self,
         prompts: Vec<Vec<ChatMessage>>,
         group_size: usize,
@@ -468,7 +468,7 @@ impl Qwen35Inner {
     /// gradients via autograd, validates and clips gradients, accumulates them,
     /// and applies the optimizer step when accumulation is complete.
     /// Inherent body of [`TrainBackend::train_step_grpo_sync`].
-    pub(super) fn train_step_grpo_sync_impl(
+    pub(crate) fn train_step_grpo_sync_impl(
         &mut self,
         rewards: Vec<f64>,
         group_size: i32,
@@ -834,7 +834,7 @@ impl Qwen35Inner {
     /// MxArrays on the model thread, computes SFT loss + gradients, validates,
     /// clips, accumulates, and applies optimizer step when accumulation is complete.
     /// Inherent body of [`TrainBackend::train_step_sft_sync`].
-    pub(super) fn train_step_sft_sync_impl(
+    pub(crate) fn train_step_sft_sync_impl(
         &mut self,
         input_ids: Vec<i32>,
         input_shape: Vec<i64>,
@@ -1202,7 +1202,7 @@ impl Qwen35Inner {
     /// Apply gradients to model weights (SGD or AdamW delta application).
     ///
     /// Direct field access on Qwen35Inner — no locks needed.
-    pub(crate) fn apply_gradients_inner(
+    pub fn apply_gradients_inner(
         &mut self,
         gradients: HashMap<String, &MxArray>,
         learning_rate: f64,
@@ -1479,11 +1479,11 @@ impl Qwen35Inner {
     /// `persistence::apply_weights_inner`). The speculative decode loop gates
     /// on this together with the per-request `enable_mtp` flag — both must be
     /// true for the MTP-accelerated path to take over.
-    pub(crate) fn has_mtp_weights(&self) -> bool {
+    pub fn has_mtp_weights(&self) -> bool {
         self.mtp.is_some() && self.mtp_weights_loaded
     }
 
-    pub(crate) fn has_speculative_weights(&self) -> bool {
+    pub fn has_speculative_weights(&self) -> bool {
         self.dflash2.is_some() || self.has_mtp_weights()
     }
 }
@@ -1493,7 +1493,7 @@ impl Qwen35Inner {
     /// for `mlx eval` and `mlx calibrate`: on the pool where the load has
     /// one, else (off Metal) over the model's own caches,
     /// reset afterwards.
-    pub(crate) fn prefill_hidden_once(&mut self, ids: &[u32]) -> Result<MxArray> {
+    pub fn prefill_hidden_once(&mut self, ids: &[u32]) -> Result<MxArray> {
         if self.paged_adapter.is_some() {
             return self.paged_teacher_forced_hidden(ids);
         }

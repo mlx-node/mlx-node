@@ -29,20 +29,21 @@ concurrency:
 #   lint-ts (ubuntu) ──────────────────────────────────────────────────┐
 #   ts-test-pure (ubuntu) ─────────────────────────────────────────────┤
 #   clippy  (macos) ───────────────────────────────────────────────────┤
-#   rust-lib-build (macos) ─▶ rust-lib-test ×6 (macos) ────────────────┤
+#   rust-tests-build (macos) ─┬─▶ rust-tests-1..6 (macos) ─────────────┤
 #   rust-int (macos; int + other crates + all --doc) ──────────────────┼─▶ publish (ubuntu, main only)
-#   rust-qwen4 (macos; mlx-core-tests qwen4_exp) ──────────────────────┤
+#   e2e-build (macos; main / label) ──┬────────────────────────────────┤
 #   build (macos) ─┬─▶ ts-test (macos; darwin-ts + addon) ─────────────┤
-#                  └─▶ model-test ×N (macos; main / label) ────────────┤
+#                  ├─▶ model-test ×3 (macos; main / label) ◀───────────┤
+#                  └─▶ model-test-gemma4 (macos; PR label only) ◀──────┤
 #   build-linux-arm64 (ubuntu-22.04-arm) ──────────────────────────────┤
 #   release-check (ubuntu; push/dispatch) ─▶ build-windows-arm64 ──────┘
 #     (windows-11-arm; PRs [CGU=16], release commits, or workflow_dispatch)
 #   done (ubuntu, always) ◀── every job above; the one required status
 #
-# The Rust test legs and `ts-test-pure` do NOT wait for `build`: they need no
-# `.node` addon, so they start at t=0 in parallel with the native build. Each
-# macOS cargo job has its own rust-cache `shared-key` so it restores the
-# dependency set it actually compiles.
+# The Rust test legs, `e2e-build`, and `ts-test-pure` do NOT wait for `build`:
+# they need no `.node` addon, so they start at t=0 in parallel with the native
+# build. Each macOS cargo job has its own rust-cache `shared-key` so it restores
+# the dependency set it actually compiles.
 env:
   CARGO_TERM_COLOR: always
   # rust-cache strips incremental artifacts before saving and every job starts
@@ -831,14 +832,14 @@ jobs:
         # them.
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
-  # Compile mlx-core's `--lib` unit test binary ONCE (~858k LOC), then fan out
-  # its ~6.5k serial tests (`RUST_TEST_THREADS=1`) across 6 parallel macOS
-  # runners in `rust-lib-test-1..6`. Compiling once avoids burning ~17 min of
-  # duplicate rustc work per shard while cutting the `rust-lib` critical path
-  # from ~35 min down to ~21-22 min (below `build + ts-test`). Its doc-tests run
-  # in `rust-int`, reusing the non-test `mlx-core` rlib already built there.
-  rust-lib-build:
-    name: cargo build (mlx-core lib tests)
+  # Compile all `mlx-core-tests` domain test suites ONCE (linking the prod-only
+  # `mlx-core` rlib with `test-hooks` instead of a monolithic `--lib` test
+  # target), then fan out every active test (`RUST_TEST_THREADS=1`) across 6
+  # parallel macOS runners in `rust-tests-1..6`. Each suite is its own process,
+  # so peak Metal/RSS memory resets between suites while sharing one copy of the
+  # colocated metallibs.
+  rust-tests-build:
+    name: cargo build (mlx-core-tests)
     if: >-
       github.event.action != 'labeled' ||
       github.event.label.name == 'model-e2e'
@@ -865,7 +866,7 @@ jobs:
           prefix-key: v2-rust
           # Dedicated key with `cache-on-failure: false` so a cancelled mid-build
           # run never saves an immutable partial cache under the primary key.
-          shared-key: rust-lib-build
+          shared-key: rust-tests-build
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
 
@@ -881,33 +882,61 @@ jobs:
           echo "machine objects.githubusercontent.com login x-access-token password ${{ secrets.GITHUB_TOKEN }}" >> ~/.netrc
           chmod 600 ~/.netrc
 
-      # Compile `--no-run` and stage the standalone test executable alongside
+      # Compile `--no-run` and stage every `mlx-core-tests` executable alongside
       # its exact-build metallibs (`mlx.metallib`, `paged_attn.metallib`, and
       # `gguf_planes_test.metallib`). All three resolve colocated beside the
       # running binary via dladdr / current_exe(), so shard runners need no
       # `target/`, `.mlx-prebuilt/`, or Rust toolchain.
-      - name: Build mlx-core --lib test binary and stage metallibs
+      - name: Build mlx-core-tests binaries and stage metallibs
         run: |
           set -euo pipefail
-          cargo test --locked -p mlx-core --lib --no-run \
-            --message-format=json-render-diagnostics > /tmp/cargo-rust-lib.json
+          cargo test --locked -p mlx-core-tests --no-run \
+            --message-format=json-render-diagnostics > /tmp/cargo-rust-tests.json
 
-          bins=()
-          while IFS= read -r path; do
-            [ -n "$path" ] && bins+=("$path")
+          bundle="$RUNNER_TEMP/mlx-core-tests"
+          rm -rf "$bundle"
+          mkdir -p "$bundle"
+
+          suites=()
+          while IFS=$'\t' read -r name path; do
+            [ -n "$name" ] || continue
+            if [ ! -x "$path" ]; then
+              echo "::error::Expected executable test binary for '$name', got '$path'"
+              exit 1
+            fi
+            cp "$path" "$bundle/$name"
+            suites+=("$name")
           done < <(jq -r '
             select(
               .reason == "compiler-artifact"
-              and .target.name == "mlx_core"
+              and (.package_id | test("/mlx-core-tests[#@]"))
               and .profile.test == true
               and .executable != null
-            ) | .executable
-          ' /tmp/cargo-rust-lib.json)
-          if [ "${#bins[@]}" -ne 1 ] || [ ! -x "${bins[0]}" ]; then
-            echo "::error::Expected exactly 1 executable mlx_core --lib test binary, found ${#bins[@]}: ${bins[*]:-<none>}"
+            ) | "\(.target.name)\t\(.executable)"
+          ' /tmp/cargo-rust-tests.json | LC_ALL=C sort -u)
+
+          expected_suites=(
+            core_runtime
+            engine
+            hy_v4_flash
+            inkling2
+            models_other
+            qwen3_5
+            qwen4_exp
+            transformer_utils
+          )
+          actual_sorted=""
+          if [ "${#suites[@]}" -gt 0 ]; then
+            actual_sorted="$(printf '%s\n' "${suites[@]}")"
+          fi
+          expected_sorted="$(printf '%s\n' "${expected_suites[@]}")"
+          if [ "$actual_sorted" != "$expected_sorted" ]; then
+            echo "::error::mlx-core-tests suite mismatch."
+            echo "Expected: ${expected_suites[*]}"
+            echo "Actual:   ${suites[*]:-<none>}"
             exit 1
           fi
-          bin="${bins[0]}"
+          printf '%s\n' "${suites[@]}" > "$bundle/suites.txt"
 
           sys_outs=()
           while IFS= read -r dir; do
@@ -917,17 +946,13 @@ jobs:
               .reason == "build-script-executed"
               and (.package_id | test("/mlx-sys[#@]"))
             ) | .out_dir
-          ' /tmp/cargo-rust-lib.json | sort -u)
+          ' /tmp/cargo-rust-tests.json | sort -u)
           if [ "${#sys_outs[@]}" -ne 1 ] || [ ! -d "${sys_outs[0]}" ]; then
             echo "::error::Expected exactly 1 mlx-sys build-script out_dir, found ${#sys_outs[@]}: ${sys_outs[*]:-<none>}"
             exit 1
           fi
           sys_out="${sys_outs[0]}"
 
-          bundle="$RUNNER_TEMP/mlx-core-lib-test"
-          rm -rf "$bundle"
-          mkdir -p "$bundle"
-          cp "$bin" "$bundle/mlx_core_test"
           cp "$sys_out/paged_attn.metallib" "$bundle/paged_attn.metallib"
           cp "$sys_out/gguf_planes_test.metallib" "$bundle/gguf_planes_test.metallib"
           if [ -f "$sys_out/lib/mlx.metallib" ]; then
@@ -938,34 +963,34 @@ jobs:
             echo "::error::mlx.metallib not found under $sys_out"
             exit 1
           fi
-          # Record the build checkout root so `rust-lib-test` fails loudly if a
-          # shard runner ever receives a different workspace path (unit tests
-          # read checked-in fixtures via compile-time `env!("CARGO_MANIFEST_DIR")`).
+          # Record the build checkout root so shard runners fail loudly if they
+          # ever receive a different workspace path (tests read checked-in
+          # fixtures via compile-time `env!("CARGO_MANIFEST_DIR")`).
           printf '%s\n' "$GITHUB_WORKSPACE" > "$bundle/build-workspace.txt"
 
-          for f in mlx_core_test mlx.metallib paged_attn.metallib gguf_planes_test.metallib build-workspace.txt; do
+          for f in "${suites[@]}" suites.txt mlx.metallib paged_attn.metallib gguf_planes_test.metallib build-workspace.txt; do
             test -s "$bundle/$f"
           done
           ls -lh "$bundle/"
-          rm -f /tmp/cargo-rust-lib.json
+          rm -f /tmp/cargo-rust-tests.json
 
       - uses: actions/upload-artifact@v7
         with:
-          name: mlx-core-lib-test
-          path: ${{ runner.temp }}/mlx-core-lib-test/
+          name: mlx-core-tests
+          path: ${{ runner.temp }}/mlx-core-tests/
           compression-level: 1
           # Match GitHub's 30-day failed-job rerun window so a single failed
-          # shard stays retryable without rebuilding `rust-lib-build`.
+          # shard stays retryable without rebuilding `rust-tests-build`.
           retention-days: 30
           if-no-files-found: error
 
-  # Executes mlx-core's `--lib` unit tests in 6 parallel LPT-balanced shards
-  # using the precompiled binary from `rust-lib-build` via `_rust-lib-shard.yml`.
+  # Executes all `mlx-core-tests` suites in 6 parallel LPT-balanced shards using
+  # the precompiled binaries from `rust-tests-build` via `_rust-lib-shard.yml`.
   # Distinct non-matrix job IDs guarantee that a cancelled or missing shard can
   # never be hidden by GitHub's matrix result aggregator in `done` / `publish`.
-  rust-lib-test-1:
-    name: cargo test (mlx-core lib 1/6)
-    needs: rust-lib-build
+  rust-tests-1:
+    name: cargo test (mlx-core-tests 1/6)
+    needs: rust-tests-build
     if: >-
       github.event.action != 'labeled' ||
       github.event.label.name == 'model-e2e'
@@ -974,9 +999,9 @@ jobs:
       shard: 1
       shard-count: 6
 
-  rust-lib-test-2:
-    name: cargo test (mlx-core lib 2/6)
-    needs: rust-lib-build
+  rust-tests-2:
+    name: cargo test (mlx-core-tests 2/6)
+    needs: rust-tests-build
     if: >-
       github.event.action != 'labeled' ||
       github.event.label.name == 'model-e2e'
@@ -985,9 +1010,9 @@ jobs:
       shard: 2
       shard-count: 6
 
-  rust-lib-test-3:
-    name: cargo test (mlx-core lib 3/6)
-    needs: rust-lib-build
+  rust-tests-3:
+    name: cargo test (mlx-core-tests 3/6)
+    needs: rust-tests-build
     if: >-
       github.event.action != 'labeled' ||
       github.event.label.name == 'model-e2e'
@@ -996,9 +1021,9 @@ jobs:
       shard: 3
       shard-count: 6
 
-  rust-lib-test-4:
-    name: cargo test (mlx-core lib 4/6)
-    needs: rust-lib-build
+  rust-tests-4:
+    name: cargo test (mlx-core-tests 4/6)
+    needs: rust-tests-build
     if: >-
       github.event.action != 'labeled' ||
       github.event.label.name == 'model-e2e'
@@ -1007,9 +1032,9 @@ jobs:
       shard: 4
       shard-count: 6
 
-  rust-lib-test-5:
-    name: cargo test (mlx-core lib 5/6)
-    needs: rust-lib-build
+  rust-tests-5:
+    name: cargo test (mlx-core-tests 5/6)
+    needs: rust-tests-build
     if: >-
       github.event.action != 'labeled' ||
       github.event.label.name == 'model-e2e'
@@ -1018,9 +1043,9 @@ jobs:
       shard: 5
       shard-count: 6
 
-  rust-lib-test-6:
-    name: cargo test (mlx-core lib 6/6)
-    needs: rust-lib-build
+  rust-tests-6:
+    name: cargo test (mlx-core-tests 6/6)
+    needs: rust-tests-build
     if: >-
       github.event.action != 'labeled' ||
       github.event.label.name == 'model-e2e'
@@ -1029,14 +1054,14 @@ jobs:
       shard: 6
       shard-count: 6
 
-  # Everything plain `cargo test` runs EXCEPT mlx-core's `--lib` (covered by
-  # `rust-lib-build` + `rust-lib-test-1..6`), `mlx-core-tests` (covered by
-  # `rust-qwen4`) and the 51 `e2e-tests`-gated real-model/bench integration
-  # binaries (covered by `model-test` and clippy `--all-features`): every
-  # ungated integration target across all crates, the unit tests of all other
-  # crates (excluding `mlx-sys`, which has 0 unit tests), and ALL workspace
-  # doc-tests (including `mlx-core --doc`, which reuses the non-test `mlx-core`
-  # rlib built by Step 1 with zero extra compilation).
+  # Everything plain `cargo test` runs EXCEPT `mlx-core-tests` (covered by
+  # `rust-tests-build` + `rust-tests-1..6`, which enable `test-hooks`) and the
+  # 51 `e2e-tests`-gated real-model/bench integration binaries (covered by
+  # `e2e-build`/`model-test` and clippy `--all-features`): every ungated
+  # integration target across all crates, the unit tests of all other crates
+  # (excluding `mlx-core` and `mlx-sys`, which have `test = false`), and ALL
+  # workspace doc-tests (including `mlx-core --doc`, which reuses the hook-free
+  # `mlx-core` rlib built by Step 1 with zero extra compilation).
   rust-int:
     name: cargo test (integration + other crates)
     if: >-
@@ -1129,73 +1154,6 @@ jobs:
         run: cargo test --locked --workspace --exclude mlx-core-tests --doc
         env:
           RUST_BACKTRACE: 1
-          MLX_TEST_REQUIRE_METAL: '1'
-
-  # The qwen4_exp tests link mlx-core with `test-hooks`, which swaps
-  # production defaults. Cargo merges features across one invocation, so they
-  # run here and every `--workspace` step above excludes `mlx-core-tests`.
-  rust-qwen4:
-    name: cargo test (mlx-core-tests qwen4_exp)
-    if: >-
-      github.event.action != 'labeled' ||
-      github.event.label.name == 'model-e2e'
-    runs-on: macos-26
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: recursive
-
-      - name: Setup Rust
-        uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          toolchain: stable
-          target: aarch64-apple-darwin
-          cache: false
-          rustflags: ''
-
-      - name: Cache Rust
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: false
-          prefix-key: v2-rust
-          shared-key: rust-qwen4
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-
-      - name: Cache prebuilt MLX
-        uses: actions/cache@v6
-        with:
-          path: .mlx-prebuilt
-          key: mlx-prebuilt-${{ runner.os }}-${{ hashFiles('crates/mlx-sys/mlx-prebuilt.json') }}
-
-      - name: Configure GitHub token for CMake downloads
-        run: |
-          echo "machine github.com login x-access-token password ${{ secrets.GITHUB_TOKEN }}" >> ~/.netrc
-          echo "machine objects.githubusercontent.com login x-access-token password ${{ secrets.GITHUB_TOKEN }}" >> ~/.netrc
-          chmod 600 ~/.netrc
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: '26'
-
-      # One process per shard: a process keeps the memory of the tests it ran
-      # until it exits, and all qwen4_exp tests in one process (about 3 GB RSS
-      # and 4.6 GB footprint at the peak) drive a 7 GB runner into Metal GPU
-      # timeouts.
-      - name: cargo test (qwen4_exp)
-        run: |
-          set -euo pipefail
-          bin="$(cargo test --locked -p mlx-core-tests --test qwen4_exp --no-run --message-format=json \
-            | jq -r 'select(.executable != null and .target.name == "qwen4_exp") | .executable')"
-          test -x "$bin"
-          cd crates/mlx-core-tests
-          for shard in 1 2 3 4 5 6; do
-            node ../../.github/scripts/run-rust-lib-shard.ts "$bin" "$shard" 6
-          done
-        env:
-          RUST_BACKTRACE: 1
-          RUST_TEST_THREADS: '1'
           MLX_TEST_REQUIRE_METAL: '1'
 
   # OS-agnostic pure-TS Vitest lane (`--project pure-ts`, ~332 files). Needs
@@ -1321,16 +1279,226 @@ jobs:
   # every later commit while the label is present. The PR opt-in reuses the
   # `build` artifacts (no native rebuild; see the build job's reuse step).
   #
-  # Excluded family: qwen3_5 MoE — smallest published checkpoint is 35B-A3B
-  # (~70GB), no small option, won't fit a standard macOS runner's RAM. The gemma4
-  # QAT (wNa8o8) leg (~2.9GB) runs on PR opt-in but is SKIPPED on the push/release
-  # gate (its run step early-exits) until CI's HUGGINGFACE_TOKEN is confirmed to
-  # reach the gated google/gemma-4-E2B-it-qat-mobile-transformers repo — otherwise
-  # a download failure would block releases. nemotron_h is PR-opt-in for the same
-  # reason, but because of size: its only published checkpoint is the 30B-A3B.
+  # Compile all `e2e-tests` binaries ONCE at t=0 (in parallel with `build` and
+  # `rust-tests-build`) so `model-test` / `model-test-gemma4` legs never rebuild
+  # `mlx-sys` + `libmlx_core.rlib` three separate times. Stages shared metallibs
+  # plus per-leg executable bundles.
+  e2e-build:
+    name: cargo build (e2e tests)
+    if: >-
+      github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch' ||
+      github.event.label.name == 'model-e2e' ||
+      (github.event.action != 'labeled' &&
+       contains(github.event.pull_request.labels.*.name, 'model-e2e'))
+    runs-on: macos-26
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: stable
+          target: aarch64-apple-darwin
+          cache: false
+          rustflags: ''
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          prefix-key: v2-rust
+          shared-key: e2e
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
+
+      - name: Cache prebuilt MLX
+        uses: actions/cache@v6
+        with:
+          path: .mlx-prebuilt
+          key: mlx-prebuilt-${{ runner.os }}-${{ hashFiles('crates/mlx-sys/mlx-prebuilt.json') }}
+
+      - name: Configure GitHub token for CMake downloads
+        run: |
+          echo "machine github.com login x-access-token password ${{ secrets.GITHUB_TOKEN }}" >> ~/.netrc
+          echo "machine objects.githubusercontent.com login x-access-token password ${{ secrets.GITHUB_TOKEN }}" >> ~/.netrc
+          chmod 600 ~/.netrc
+
+      - name: Build e2e test binaries and stage per-leg bundles
+        run: |
+          set -euo pipefail
+          qwen3_tests=(
+            qwen3_paged_vs_flat_parity
+            qwen3_cold_tier_parity
+            qwen3_prefill_cancel
+            kquant_metallib_names
+            bridge_metallib_names
+            concurrent_batched_parity
+          )
+          qwen3_5_tests=(
+            qwen3_5_session
+            qwen3_5_delta_chat
+            p2_paged_thinking_honors_enable
+            qwen3_5_state_tier_restart
+          )
+          lfm2_tests=(
+            lfm2_paged_vs_flat_parity
+            lfm2_session
+            lfm2_concurrent_batched_parity
+            lfm2_cold_tier_parity
+          )
+          args=()
+          for t in "${qwen3_tests[@]}" "${qwen3_5_tests[@]}" "${lfm2_tests[@]}"; do
+            args+=(--test "$t")
+          done
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            gemma4_tests=(gemma4_grouped_cold_tier_parity)
+            for t in "${gemma4_tests[@]}"; do
+              args+=(--test "$t")
+            done
+          fi
+
+          cargo test --locked -p mlx-core --features e2e-tests --no-run \
+            "${args[@]}" \
+            --message-format=json-render-diagnostics > /tmp/cargo-e2e.json
+
+          stage_root="$RUNNER_TEMP/mlx-core-e2e"
+          rm -rf "$stage_root"
+          mkdir -p "$stage_root/metallibs" "$stage_root/qwen3" "$stage_root/qwen3_5-dense" "$stage_root/lfm2"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            mkdir -p "$stage_root/gemma4"
+          fi
+
+          stage_leg() {
+            local leg="$1"
+            shift
+            for name in "$@"; do
+              local bin
+              bin="$(jq -r --arg name "$name" '
+                select(
+                  .reason == "compiler-artifact"
+                  and .target.name == $name
+                  and .profile.test == true
+                  and .executable != null
+                ) | .executable
+              ' /tmp/cargo-e2e.json | tail -n 1)"
+              if [ -z "$bin" ] || [ ! -x "$bin" ]; then
+                echo "::error::Expected executable e2e binary for '$name' (leg $leg), got '${bin:-<none>}'"
+                exit 1
+              fi
+              cp "$bin" "$stage_root/$leg/$name"
+            done
+          }
+
+          stage_leg qwen3 "${qwen3_tests[@]}"
+          stage_leg qwen3_5-dense "${qwen3_5_tests[@]}"
+          stage_leg lfm2 "${lfm2_tests[@]}"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            stage_leg gemma4 "${gemma4_tests[@]}"
+          fi
+
+          sys_outs=()
+          while IFS= read -r dir; do
+            [ -n "$dir" ] && sys_outs+=("$dir")
+          done < <(jq -r '
+            select(
+              .reason == "build-script-executed"
+              and (.package_id | test("/mlx-sys[#@]"))
+            ) | .out_dir
+          ' /tmp/cargo-e2e.json | sort -u)
+          if [ "${#sys_outs[@]}" -ne 1 ] || [ ! -d "${sys_outs[0]}" ]; then
+            echo "::error::Expected exactly 1 mlx-sys build-script out_dir, found ${#sys_outs[@]}: ${sys_outs[*]:-<none>}"
+            exit 1
+          fi
+          sys_out="${sys_outs[0]}"
+
+          cp "$sys_out/paged_attn.metallib" "$stage_root/metallibs/paged_attn.metallib"
+          cp "$sys_out/gguf_planes_test.metallib" "$stage_root/metallibs/gguf_planes_test.metallib"
+          if [ -f "$sys_out/lib/mlx.metallib" ]; then
+            cp "$sys_out/lib/mlx.metallib" "$stage_root/metallibs/mlx.metallib"
+          elif [ -f "$sys_out/mlx-cmake/build/mlx/backend/metal/kernels/mlx.metallib" ]; then
+            cp "$sys_out/mlx-cmake/build/mlx/backend/metal/kernels/mlx.metallib" "$stage_root/metallibs/mlx.metallib"
+          else
+            echo "::error::mlx.metallib not found under $sys_out"
+            exit 1
+          fi
+          printf '%s\n' "$GITHUB_WORKSPACE" > "$stage_root/metallibs/build-workspace.txt"
+
+          for f in mlx.metallib paged_attn.metallib gguf_planes_test.metallib build-workspace.txt; do
+            test -s "$stage_root/metallibs/$f"
+          done
+          ls -lh "$stage_root/metallibs/" "$stage_root/qwen3/" "$stage_root/qwen3_5-dense/" "$stage_root/lfm2/"
+          rm -f /tmp/cargo-e2e.json
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mlx-core-e2e-metallibs
+          path: ${{ runner.temp }}/mlx-core-e2e/metallibs/
+          compression-level: 1
+          retention-days: 30
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mlx-core-e2e-qwen3
+          path: ${{ runner.temp }}/mlx-core-e2e/qwen3/
+          compression-level: 1
+          retention-days: 30
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mlx-core-e2e-qwen3_5-dense
+          path: ${{ runner.temp }}/mlx-core-e2e/qwen3_5-dense/
+          compression-level: 1
+          retention-days: 30
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mlx-core-e2e-lfm2
+          path: ${{ runner.temp }}/mlx-core-e2e/lfm2/
+          compression-level: 1
+          retention-days: 30
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'pull_request'
+        with:
+          name: mlx-core-e2e-gemma4
+          path: ${{ runner.temp }}/mlx-core-e2e/gemma4/
+          compression-level: 1
+          retention-days: 30
+          if-no-files-found: error
+
+  # Real-checkpoint end-to-end parity gates. Downloads the small checkpoints,
+  # converts them with the built `.node` addon from `build`, and executes the
+  # precompiled test binaries from `e2e-build` (and `rust-tests-build` for the
+  # synthetic MoE gate) with zero Rust compilation inside the matrix legs.
+  #
+  # Excluded families / gates on 7 GB hosted runners:
+  # - qwen3_5 Stage 2 concurrent parity (`qwen3_5_concurrent_batched_parity`):
+  #   Qwen3.5-0.8B bf16 (~2.44 GiB spare drop) plus `HostRule`'s 3 GiB reserve
+  #   and margin exceeds a 7 GB `macos-26` VM; run locally on 16 GB+ Apple
+  #   Silicon with `QWEN35_STAGE2_MODEL_PATH=<ckpt> cargo test -p mlx-core
+  #   --features e2e-tests --test qwen3_5_concurrent_batched_parity --
+  #   --ignored --test-threads=1 --nocapture`.
+  # - qwen3_5 MoE (smallest published checkpoint is 35B-A3B, ~70 GB)
+  # - nemotron_h (only published checkpoint is 30B-A3B, needs ~38 GB disk / ~42 GB RAM;
+  #   run locally on 48 GB+ Apple Silicon with:
+  #   MLX_TEST_MODEL_PATH=<ckpt> MLX_TEST_NEMOTRON_H_MODEL_PATH=<ckpt> cargo test -p mlx-core
+  #   --features e2e-tests --test nemotron_h_paged_vs_flat_parity --test nemotron_h_concurrent_batched_parity
+  #   --test nemotron_h_mtp_midcycle_state -- --ignored --test-threads=1 --nocapture
+  #   and `-p mlx-core-tests --test models_other -- --ignored --exact
+  #   models::nemotron_h::mtp::mtp_turn_tests::real_mtp_t0_lossless_gate`).
+  # gemma4 QAT runs in its own `model-test-gemma4` job on `model-e2e` PRs only
+  # so push-to-main / workflow_dispatch never boot a no-op macOS runner.
   model-test:
     name: e2e ${{ matrix.name }}
-    needs: build
+    needs:
+      - build
+      - e2e-build
+      - rust-tests-build
     # push-to-main and manual dispatch always run. For PRs: a `labeled` event
     # runs ONLY when the just-added label is `model-e2e` (github.event.label.name)
     # — so unrelated label churn on an already-labeled PR is a no-op; a later
@@ -1353,7 +1521,6 @@ jobs:
             model: Qwen/Qwen3-0.6B
             slug: qwen3-0.6b
             mtype: ''
-            kind: cargo
             env: MLX_TEST_MODEL_PATH
             stage0_ts: __test__/server/concurrent-stage0-e2e.test.ts
             stage1_rust: concurrent_batched_parity
@@ -1361,173 +1528,64 @@ jobs:
             # TS paged gate keyed on QWEN3_PAGED_PARITY_MODEL_PATH (opt-in by
             # design; zero-delta has no Rust twin).
             paged_ts: __test__/models/qwen3-paged-zero-delta.test.ts
-            stage2_rust: ''
+            suite_bin: ''
+            suite_tests: ''
             # `*_metallib_names` also carry the `#[ignore]`d build-every-
             # pipeline gates (minutes of Metal compiler time; a pin-bump
             # defect class, not a per-PR one). They need Metal and no
             # checkpoint; this is the smallest leg that runs on every main
             # push. Their cheap name-set tests still run in `rust-int`.
             tests: >-
-              --test qwen3_paged_vs_flat_parity
-              --test qwen3_cold_tier_parity
-              --test qwen3_prefill_cancel
-              --test kquant_metallib_names
-              --test bridge_metallib_names
+              qwen3_paged_vs_flat_parity
+              qwen3_cold_tier_parity
+              qwen3_prefill_cancel
+              kquant_metallib_names
+              bridge_metallib_names
           - name: qwen3_5-dense
             model: Qwen/Qwen3.5-0.8B
             slug: qwen3.5-0.8b
             mtype: qwen3_5
-            kind: cargo
             env: MLX_TEST_MODEL_PATH
             stage0_ts: ''
             stage1_rust: ''
             stage1_ts: ''
             paged_ts: ''
-            stage2_rust: qwen3_5_concurrent_batched_parity
             tests: >-
-              --test qwen3_5_session
-              --test qwen3_5_delta_chat
-              --test p2_paged_thinking_honors_enable
-              --test qwen3_5_state_tier_restart
-            # Name filter for a SECOND `cargo test --lib` invocation. `--lib`
-            # cannot be folded into `tests:` above: `-- --ignored` would then run
-            # all ~55 of mlx-core's ignored unit tests, and the privacy-filter
-            # ones `.expect()` a checkpoint at `.cache/models/privacy-filter`
-            # with no skip guard, so they would hard-fail on a runner that has
-            # no such directory. A filter after `--` would instead deselect the
-            # integration tests. Hence a separate run with its own filter.
-            #
-            # FULLY QUALIFIED and run under `--exact`, because libtest exits 0
-            # when a filter matches nothing: a rename would turn this step into
-            # a silent no-op that still reports green. The run step additionally
-            # asserts the run executed exactly as many tests as there are names
-            # here, which is the part a filter can never guarantee on its own.
-            #
-            # Whitespace-separated; libtest ORs multiple `--exact` filters. The
-            # MoE entry is not a qwen3_5-dense test — it builds a tiny synthetic
-            # MoE plus a real paged pool and needs NO checkpoint, so it rides
-            # this leg because there is no MoE `model-test` leg and (see
-            # docs/paged-cache.md) there cannot be one: the smallest published
-            # qwen3_5_moe is 35B-A3B.
-            lib_tests: >-
-              models::qwen3_5::model::moe_paged_tests::moe_hybrid_n2_batched_decode_matches_scalar_replay
+              qwen3_5_session
+              qwen3_5_delta_chat
+              p2_paged_thinking_honors_enable
+              qwen3_5_state_tier_restart
+            # Prebuilt `mlx-core-tests` suite binary + exact ignored test name(s).
+            # The MoE entry builds a tiny synthetic MoE plus a real paged pool
+            # and needs NO checkpoint; running the already-built `qwen3_5`
+            # binary from `rust-tests-build` avoids recompiling anything here.
+            suite_bin: qwen3_5
+            suite_tests: >-
+              model::moe_paged_tests::moe_hybrid_n2_batched_decode_matches_scalar_replay
           - name: lfm2
             model: LiquidAI/LFM2.5-1.2B-Thinking
             slug: lfm2.5-1.2b-thinking
             mtype: lfm2
-            kind: cargo
             env: MLX_TEST_MODEL_PATH MLX_TEST_LFM2_MODEL_PATH
             stage0_ts: ''
             stage1_rust: ''
             stage1_ts: ''
             paged_ts: ''
-            stage2_rust: ''
+            suite_bin: ''
+            suite_tests: ''
             tests: >-
-              --test lfm2_paged_vs_flat_parity
-              --test lfm2_session
-              --test lfm2_concurrent_batched_parity
-              --test lfm2_cold_tier_parity
-          # gemma4 QAT (wNa8o8): convert the prequantized source and run the
-          # single-instance TS e2e coherence test (text + vision on examples/ocr.png)
-          # plus grouped full/sliding SSD restart parity.
-          # PR-opt-in only — the run step skips it on the push/release gate.
-          - name: gemma4
-            model: google/gemma-4-E2B-it-qat-mobile-transformers
-            slug: gemma-4-e2b-qat
-            mtype: gemma4
-            kind: ts
-            env: ''
-            stage0_ts: ''
-            stage1_rust: ''
-            stage1_ts: ''
-            paged_ts: ''
-            stage2_rust: ''
-            tests: __test__/models/gemma4-qat-e2e.test.ts
-          # nemotron_h ingests a modelopt NVFP4 source; it is not a recipe run.
-          # The shared convert line's `-d bf16` is a no-op here because the
-          # recipe owns the dtype cast. `-q`, `--q-recipe`, `--q-mxfp`,
-          # `--imatrix-path` and `--q-mtp` are rejected on this source and must
-          # not be added to this leg.
-          #
-          # The `-mlx-bf16` suffix the shared script appends to `out` is a
-          # misnomer: the output is NVFP4 experts, affine-8 Mamba projections
-          # and a bf16 lm_head. It is only a directory name — do not
-          # special-case the script to "fix" it.
-          #
-          # BOTH env vars are required. The three test files are split across
-          # them; wiring only one makes the others early-return, which libtest
-          # counts as PASSED.
-          #
-          # THIS LEG NEVER RUNS: the run step skips it on every event, because it
-          # needs ~38 GB disk and ~42 GB memory (two full weight sets resident)
-          # and no hosted runner has that. It is wiring kept ready for a
-          # self-hosted runner — not coverage. Local runs are this family's only
-          # evidence today.
-          - name: nemotron_h
-            model: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4
-            slug: nvidia-nemotron-3.5-lightning-30b-a3b-nvfp4
-            mtype: nemotron_h
-            kind: cargo
-            env: MLX_TEST_MODEL_PATH MLX_TEST_NEMOTRON_H_MODEL_PATH
-            stage0_ts: ''
-            stage1_rust: ''
-            stage1_ts: ''
-            paged_ts: ''
-            stage2_rust: ''
-            tests: >-
-              --test nemotron_h_paged_vs_flat_parity
-              --test nemotron_h_concurrent_batched_parity
-              --test nemotron_h_mtp_midcycle_state
-            # A `--lib` unit test cannot ride `tests:` above. Self-skips loudly
-            # when the backend or the MTP head is missing.
-            lib_tests: >-
-              models::nemotron_h::mtp::mtp_turn_tests::real_mtp_t0_lossless_gate
+              lfm2_paged_vs_flat_parity
+              lfm2_session
+              lfm2_concurrent_batched_parity
+              lfm2_cold_tier_parity
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: recursive
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
           node-version: '26'
           cache: 'yarn'
-
-      - name: Setup Rust
-        uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          toolchain: stable
-          target: aarch64-apple-darwin
-          cache: false
-          rustflags: ''
-
-      - name: Cache Rust
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: false
-          prefix-key: v2-rust
-          # One cache shared by every matrix leg: they all compile the same
-          # debug mlx-core test targets.
-          shared-key: e2e
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-
-      - name: Cache prebuilt MLX
-        uses: actions/cache@v6
-        with:
-          path: .mlx-prebuilt
-          key: mlx-prebuilt-${{ runner.os }}-${{ hashFiles('crates/mlx-sys/mlx-prebuilt.json') }}
-
-      # The per-family checkpoints (1.5-3 GB each) are deliberately NOT cached:
-      # together with the five rust-cache keys they would blow through the
-      # 10 GB per-repo cache budget and evict the dependency caches, which are
-      # worth far more per run than a HuggingFace download.
-
-      - name: Configure GitHub token for CMake downloads
-        run: |
-          echo "machine github.com login x-access-token password ${{ secrets.GITHUB_TOKEN }}" >> ~/.netrc
-          echo "machine objects.githubusercontent.com login x-access-token password ${{ secrets.GITHUB_TOKEN }}" >> ~/.netrc
-          chmod 600 ~/.netrc
 
       - name: Install dependencies
         run: yarn install --immutable
@@ -1540,153 +1598,190 @@ jobs:
         with:
           name: mlx-metallib
           path: packages/core/
+      - uses: actions/download-artifact@v8
+        with:
+          name: mlx-core-e2e-metallibs
+          path: ${{ runner.temp }}/mlx-core-e2e
+      - uses: actions/download-artifact@v8
+        with:
+          name: mlx-core-e2e-${{ matrix.name }}
+          path: ${{ runner.temp }}/mlx-core-e2e
 
       - name: Download + convert ${{ matrix.name }} checkpoint and run its tests
         env:
           RUST_BACKTRACE: 1
+          RUST_TEST_THREADS: '1'
           HUGGINGFACE_TOKEN: ${{ secrets.HUGGINGFACE_TOKEN }}
         run: |
           set -euo pipefail
-          # The gemma4 QAT leg pulls a GATED HF repo; until CI's token is confirmed
-          # to reach it, run it on the PR opt-in path ONLY — skip on push AND
-          # workflow_dispatch (both release-gate paths) so a download failure can't
-          # block releases.
-          if [ "${{ matrix.name }}" = "gemma4" ] && [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "::notice::Skipping gemma4 QAT leg on ${{ github.event_name }} (PR opt-in only; gated HF repo)."
-            exit 0
+          e2e_bundle="$RUNNER_TEMP/mlx-core-e2e"
+          built_ws="$(cat "$e2e_bundle/build-workspace.txt")"
+          if [ "$built_ws" != "$GITHUB_WORKSPACE" ]; then
+            echo "::error::Workspace path mismatch: e2e-build ran at '$built_ws' but leg checked out at '$GITHUB_WORKSPACE'."
+            exit 1
           fi
-          # Skipped on EVERY event until a self-hosted runner exists. macos-26 has
-          # neither the ~38 GB disk nor the ~42 GB memory this leg needs, so it would
-          # fail rather than cover anything — and the `model-e2e` label runs the whole
-          # matrix, so that failure would land on every other family's PR too. Flip
-          # this guard when a runner that fits it exists.
-          if [ "${{ matrix.name }}" = "nemotron_h" ]; then
-            echo "::notice::Skipping nemotron_h leg: needs a self-hosted runner (~38 GB disk / ~42 GB memory)."
-            exit 0
-          fi
-          # Same reason as the `ts-test` job: `yarn mlx` needs @mlx-node/server's
-          # `dist/` to exist before it can resolve. The `yarn build:ts` further
-          # down only runs on the `ts` leg, and only after these downloads.
+
+          # `yarn mlx` needs @mlx-node/server's `dist/` to exist before it can resolve.
           yarn build:ts
           src=".cache/models/${{ matrix.slug }}"
           out=".cache/models/${{ matrix.slug }}-mlx-bf16"
-          # No-op when the cache restored a complete download above.
           yarn mlx download model -m "${{ matrix.model }}" --output "$src"
           if [ -n "${{ matrix.mtype }}" ]; then
             yarn mlx convert --input "$src" -d bf16 -m "${{ matrix.mtype }}" --output "$out"
           else
             yarn mlx convert --input "$src" -d bf16 --output "$out"
           fi
+          rm -rf "$src"
           ckpt="$PWD/$out"
-          if [ "${{ matrix.kind }}" = "ts" ]; then
-            # TS e2e leg (gemma4 QAT): point the presence gate at the converted
-            # checkpoint and run the single test file through Vitest.
-            yarn build:ts
-            GEMMA4_QAT_MODEL_PATH="$ckpt" yarn test ${{ matrix.tests }}
-            MLX_PAGED_PREFILL_CHUNK_SIZE=64 MLX_TEST_MODEL_PATH="$ckpt" \
-              cargo test --locked -p mlx-core --features e2e-tests --test gemma4_grouped_cold_tier_parity \
-                -- --ignored --exact --test-threads=1 --nocapture \
-                gemma4_grouped_cold_tier_restart_parity
-          else
-            # cargo leg: point this family's gating env var(s) at the converted
-            # checkpoint so the #[ignore]'d tests un-skip; `-- --ignored` runs only those.
-            # `--test-threads=1` serializes them: each ignored test loads 2-6 full
-            # models, and libtest's default per-test thread pool would otherwise run
-            # several at once, oversubscribing the single shared Metal GPU until a
-            # command buffer trips the GPU watchdog (kIOGPUCommandBufferCallbackErrorTimeout
-            # -> SIGABRT) on the shared CI runner. One shared GPU means parallelism
-            # never sped these up anyway, so serializing costs ~nothing.
-            # The `*_cold_tier_parity` gates additionally require being the ONLY
-            # thing in their process touching the cold tier (its manager is a
-            # process-global OnceLock seeded from MLX_COLD_CACHE_DIR on first
-            # use). Cargo runs each `--test <name>` target as its own binary, so
-            # listing them here already satisfies that; the harness creates its
-            # own per-process temp root when MLX_COLD_CACHE_DIR is unset.
-            for v in ${{ matrix.env }}; do export "$v=$ckpt"; done
-            if [ -n "${{ matrix.stage0_ts }}" ]; then
-              # qwen3_prefill_cancel reads this before its test binary starts.
-              # CI=true makes a missing/wrong value fail instead of self-skip.
-              export MLX_PAGED_PREFILL_CHUNK_SIZE=512
-            fi
-            cargo test --locked -p mlx-core --features e2e-tests ${{ matrix.tests }} -- --ignored --test-threads=1 --nocapture
-            # Ignored UNIT tests, selected by name. Empty for legs that set no
-            # `lib_tests:`, in which case nothing extra runs. See the comment on
-            # that matrix key for why this is not folded into the line above.
-            #
-            # The passed-count check is the point of the tee: `cargo test` exits 0
-            # on "0 passed; 55 filtered out", so a filter that stopped matching
-            # — a rename, a moved module — would delete this coverage while the
-            # leg stayed green. That is the failure mode this repo keeps hitting,
-            # so the run count is asserted rather than assumed. A genuine test
-            # FAILURE is already fatal via `set -o pipefail`.
-            #
-            # The count alone does NOT close the other silent-green door:
-            # `paged_inner_or_skip` returns early on a device-less host, and
-            # libtest counts that as passed, so a Metal init failure here would
-            # report the full count having exercised nothing. These legs run on
-            # a Metal runner where that must never happen.
-            #
-            # MLX_TEST_REQUIRE_METAL=1 is what actually closes it: it makes
-            # `test_support::metal_device_absent` return false for the device-
-            # absence strings, so the caller takes its `panic!` arm and the test
-            # FAILS. The grep below is belt-and-braces only — no Rust test can
-            # catch someone deleting this export from the YAML.
-            #
-            # The grep is deliberately UNANCHORED. libtest writes
-            # `test <name> ... ` and flushes it BEFORE running the body, so under
-            # `--nocapture` a skip line printed by the test lands mid-line, never
-            # at column 0; `grep '^skipping '` matched nothing and the guard was
-            # dead code. Verified against a captured log.
-            #
-            # EXACT count, not `[1-9][0-9]*`: with more than one name in
-            # `lib_tests` a loose check stays green when only some of them still
-            # resolve, which is the same silent-green hole one filter down.
-            if [ -n "${{ matrix.lib_tests }}" ]; then
-              want=$(echo "${{ matrix.lib_tests }}" | wc -w | tr -d ' ')
-              MLX_TEST_REQUIRE_METAL=1 \
-                cargo test --locked -p mlx-core --lib -- --ignored --exact --test-threads=1 --nocapture \
-                ${{ matrix.lib_tests }} 2>&1 | tee /tmp/lib_tests.log
-              if ! grep -qE "test result: ok\. $want passed" /tmp/lib_tests.log; then
-                echo "::error::lib_tests expected $want test(s) to run; the filter matched a"
-                echo "::error::different number. Names: ${{ matrix.lib_tests }}"
-                echo "::error::libtest exits 0 on an empty selection, so this would have been a"
-                echo "::error::silent green. Re-qualify each name against 'cargo test -p mlx-core"
-                echo "::error::--lib -- --ignored --list'."
-                exit 1
-              fi
-              if grep -q 'skipping ' /tmp/lib_tests.log; then
-                echo "::error::a lib_test self-skipped on this Metal runner, so it passed"
-                echo "::error::without exercising anything. Offending line(s):"
-                grep 'skipping ' /tmp/lib_tests.log
-                exit 1
-              fi
-            fi
-            if [ -n "${{ matrix.stage1_rust }}" ]; then
-              QWEN3_STAGE1_MODEL_PATH="$ckpt" MLX_SCHED_MAX_NUM_SEQS=8 \
-                cargo test --locked -p mlx-core --features e2e-tests --test "${{ matrix.stage1_rust }}" \
-                  -- --ignored --test-threads=1 --nocapture
-              QWEN3_STAGE1_MODEL_PATH="$ckpt" MLX_SCHED_MAX_NUM_SEQS=8 \
-                MLX_DISABLE_PERIODIC_CLEAR=1 \
-                cargo test --locked -p mlx-core --features e2e-tests --test "${{ matrix.stage1_rust }}" \
-                  -- --ignored --test-threads=1 --nocapture
-            fi
-            if [ -n "${{ matrix.stage1_ts }}" ]; then
-              QWEN3_STAGE1_MODEL_PATH="$ckpt" MLX_SCHED_MAX_NUM_SEQS=8 \
-                yarn test ${{ matrix.stage1_ts }}
-            fi
-            if [ -n "${{ matrix.stage2_rust }}" ]; then
-              QWEN35_STAGE2_MODEL_PATH="$ckpt" MLX_SCHED_MAX_NUM_SEQS=2 \
-                cargo test --locked -p mlx-core --features e2e-tests --test "${{ matrix.stage2_rust }}" \
-                  -- --ignored --test-threads=1 --nocapture
-            fi
-            if [ -n "${{ matrix.stage0_ts }}" ]; then
-              QWEN3_STAGE0_MODEL_PATH="$ckpt" MLX_PAGED_PREFILL_CHUNK_SIZE=512 \
-                yarn test ${{ matrix.stage0_ts }}
-            fi
-            if [ -n "${{ matrix.paged_ts }}" ]; then
-              QWEN3_PAGED_PARITY_MODEL_PATH="$ckpt" yarn test ${{ matrix.paged_ts }}
-            fi
+
+          # Run each precompiled integration binary from `crates/mlx-core` with
+          # `CARGO_MANIFEST_DIR` set just like `cargo test -p mlx-core` does,
+          # serialized with `--test-threads=1` and `RUST_TEST_THREADS=1` so the
+          # shared Metal GPU never trips its command-buffer watchdog.
+          for v in ${{ matrix.env }}; do export "$v=$ckpt"; done
+          if [ -n "${{ matrix.stage0_ts }}" ]; then
+            # qwen3_prefill_cancel reads this before its test binary starts.
+            # CI=true makes a missing/wrong value fail instead of self-skip.
+            export MLX_PAGED_PREFILL_CHUNK_SIZE=512
           fi
+          for t in ${{ matrix.tests }}; do
+            chmod +x "$e2e_bundle/$t"
+            echo "==> Running e2e binary: $t"
+            (cd crates/mlx-core && CARGO_MANIFEST_DIR="$GITHUB_WORKSPACE/crates/mlx-core" \
+              "$e2e_bundle/$t" --ignored --test-threads=1 --nocapture)
+          done
+          if [ -n "${{ matrix.stage1_rust }}" ]; then
+            t="${{ matrix.stage1_rust }}"
+            chmod +x "$e2e_bundle/$t"
+            (cd crates/mlx-core && CARGO_MANIFEST_DIR="$GITHUB_WORKSPACE/crates/mlx-core" \
+              QWEN3_STAGE1_MODEL_PATH="$ckpt" MLX_SCHED_MAX_NUM_SEQS=8 \
+              "$e2e_bundle/$t" --ignored --test-threads=1 --nocapture)
+            (cd crates/mlx-core && CARGO_MANIFEST_DIR="$GITHUB_WORKSPACE/crates/mlx-core" \
+              QWEN3_STAGE1_MODEL_PATH="$ckpt" MLX_SCHED_MAX_NUM_SEQS=8 \
+              MLX_DISABLE_PERIODIC_CLEAR=1 \
+              "$e2e_bundle/$t" --ignored --test-threads=1 --nocapture)
+          fi
+          if [ -n "${{ matrix.stage1_ts }}" ]; then
+            QWEN3_STAGE1_MODEL_PATH="$ckpt" MLX_SCHED_MAX_NUM_SEQS=8 \
+              yarn test ${{ matrix.stage1_ts }}
+          fi
+          if [ -n "${{ matrix.stage0_ts }}" ]; then
+            QWEN3_STAGE0_MODEL_PATH="$ckpt" MLX_PAGED_PREFILL_CHUNK_SIZE=512 \
+              yarn test ${{ matrix.stage0_ts }}
+          fi
+          if [ -n "${{ matrix.paged_ts }}" ]; then
+            QWEN3_PAGED_PARITY_MODEL_PATH="$ckpt" yarn test ${{ matrix.paged_ts }}
+          fi
+
+      - name: Download mlx-core-tests bundle for suite_tests
+        if: matrix.suite_tests != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: mlx-core-tests
+          path: ${{ runner.temp }}/mlx-core-tests
+
+      - name: Run ${{ matrix.name }} suite_tests
+        if: matrix.suite_tests != ''
+        env:
+          RUST_BACKTRACE: 1
+          RUST_TEST_THREADS: '1'
+        run: |
+          set -euo pipefail
+          suite_bundle="$RUNNER_TEMP/mlx-core-tests"
+          suite_ws="$(cat "$suite_bundle/build-workspace.txt")"
+          if [ "$suite_ws" != "$GITHUB_WORKSPACE" ]; then
+            echo "::error::Workspace path mismatch: rust-tests-build ran at '$suite_ws' but leg checked out at '$GITHUB_WORKSPACE'."
+            exit 1
+          fi
+          suite_bin="$suite_bundle/${{ matrix.suite_bin }}"
+          chmod +x "$suite_bin"
+          want=$(echo "${{ matrix.suite_tests }}" | wc -w | tr -d ' ')
+          (cd crates/mlx-core-tests && CARGO_MANIFEST_DIR="$GITHUB_WORKSPACE/crates/mlx-core-tests" \
+            MLX_TEST_REQUIRE_METAL=1 \
+            "$suite_bin" --ignored --exact --test-threads=1 --nocapture \
+            ${{ matrix.suite_tests }}) 2>&1 | tee /tmp/suite_tests.log
+          if ! grep -qE "test result: ok\. $want passed" /tmp/suite_tests.log; then
+            echo "::error::suite_tests expected $want test(s) to run; the filter matched a"
+            echo "::error::different number. Names: ${{ matrix.suite_tests }}"
+            exit 1
+          fi
+          if grep -q 'skipping ' /tmp/suite_tests.log; then
+            echo "::error::a suite_test self-skipped on this Metal runner:"
+            grep 'skipping ' /tmp/suite_tests.log
+            exit 1
+          fi
+
+  # Gemma4 QAT (wNa8o8) pulls a GATED HF repo; runs on PR opt-in (`model-e2e`
+  # label) ONLY — skipped at the job level on `push` / `workflow_dispatch` so
+  # release runs never boot a no-op macOS runner.
+  model-test-gemma4:
+    name: e2e gemma4
+    needs:
+      - build
+      - e2e-build
+    if: >-
+      github.event_name == 'pull_request' &&
+      (github.event.label.name == 'model-e2e' ||
+       (github.event.action != 'labeled' &&
+        contains(github.event.pull_request.labels.*.name, 'model-e2e')))
+    runs-on: macos-26
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: 'yarn'
+
+      - name: Install dependencies
+        run: yarn install --immutable
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: mlx-node
+          path: packages/core/
+      - uses: actions/download-artifact@v8
+        with:
+          name: mlx-metallib
+          path: packages/core/
+      - uses: actions/download-artifact@v8
+        with:
+          name: mlx-core-e2e-metallibs
+          path: ${{ runner.temp }}/mlx-core-e2e
+      - uses: actions/download-artifact@v8
+        with:
+          name: mlx-core-e2e-gemma4
+          path: ${{ runner.temp }}/mlx-core-e2e
+
+      - name: Download + convert gemma4 checkpoint and run its tests
+        env:
+          RUST_BACKTRACE: 1
+          RUST_TEST_THREADS: '1'
+          HUGGINGFACE_TOKEN: ${{ secrets.HUGGINGFACE_TOKEN }}
+        run: |
+          set -euo pipefail
+          e2e_bundle="$RUNNER_TEMP/mlx-core-e2e"
+          built_ws="$(cat "$e2e_bundle/build-workspace.txt")"
+          if [ "$built_ws" != "$GITHUB_WORKSPACE" ]; then
+            echo "::error::Workspace path mismatch: e2e-build ran at '$built_ws' but leg checked out at '$GITHUB_WORKSPACE'."
+            exit 1
+          fi
+          yarn build:ts
+          src=".cache/models/gemma-4-e2b-qat"
+          out=".cache/models/gemma-4-e2b-qat-mlx-bf16"
+          yarn mlx download model -m "google/gemma-4-E2B-it-qat-mobile-transformers" --output "$src"
+          yarn mlx convert --input "$src" -d bf16 -m gemma4 --output "$out"
+          ckpt="$PWD/$out"
+          GEMMA4_QAT_MODEL_PATH="$ckpt" yarn test __test__/models/gemma4-qat-e2e.test.ts
+          bin="$e2e_bundle/gemma4_grouped_cold_tier_parity"
+          chmod +x "$bin"
+          (cd crates/mlx-core && CARGO_MANIFEST_DIR="$GITHUB_WORKSPACE/crates/mlx-core" \
+            MLX_PAGED_PREFILL_CHUNK_SIZE=64 MLX_TEST_MODEL_PATH="$ckpt" \
+            "$bin" --ignored --exact --test-threads=1 --nocapture \
+            gemma4_grouped_cold_tier_restart_parity)
 
   # Single required status for branch protection: mark only `done` as
   # required and the job list above can change without touching the rule.
@@ -1712,18 +1807,19 @@ jobs:
       - release-check
       - build-windows-arm64
       - clippy
-      - rust-lib-build
-      - rust-lib-test-1
-      - rust-lib-test-2
-      - rust-lib-test-3
-      - rust-lib-test-4
-      - rust-lib-test-5
-      - rust-lib-test-6
+      - rust-tests-build
+      - rust-tests-1
+      - rust-tests-2
+      - rust-tests-3
+      - rust-tests-4
+      - rust-tests-5
+      - rust-tests-6
       - rust-int
-      - rust-qwen4
+      - e2e-build
       - ts-test-pure
       - ts-test
       - model-test
+      - model-test-gemma4
     steps:
       - run: exit 1
         if: >-
@@ -1735,13 +1831,13 @@ jobs:
                   needs.release-check.result == 'success' &&
                   needs.release-check.outputs.release == 'false' &&
                   needs.build-windows-arm64.result == 'skipped')) ||
-              needs.rust-lib-build.result != 'success' ||
-              needs.rust-lib-test-1.result != 'success' ||
-              needs.rust-lib-test-2.result != 'success' ||
-              needs.rust-lib-test-3.result != 'success' ||
-              needs.rust-lib-test-4.result != 'success' ||
-              needs.rust-lib-test-5.result != 'success' ||
-              needs.rust-lib-test-6.result != 'success' ||
+              needs.rust-tests-build.result != 'success' ||
+              needs.rust-tests-1.result != 'success' ||
+              needs.rust-tests-2.result != 'success' ||
+              needs.rust-tests-3.result != 'success' ||
+              needs.rust-tests-4.result != 'success' ||
+              needs.rust-tests-5.result != 'success' ||
+              needs.rust-tests-6.result != 'success' ||
               needs.ts-test-pure.result != 'success' ||
               !contains(needs.*.result, 'success') }}
 
@@ -1759,15 +1855,15 @@ jobs:
       - build-windows-arm64
       - lint-ts
       - clippy
-      - rust-lib-build
-      - rust-lib-test-1
-      - rust-lib-test-2
-      - rust-lib-test-3
-      - rust-lib-test-4
-      - rust-lib-test-5
-      - rust-lib-test-6
+      - rust-tests-build
+      - rust-tests-1
+      - rust-tests-2
+      - rust-tests-3
+      - rust-tests-4
+      - rust-tests-5
+      - rust-tests-6
       - rust-int
-      - rust-qwen4
+      - e2e-build
       - ts-test-pure
       - ts-test
       - model-test
@@ -1786,15 +1882,15 @@ jobs:
           needs.release-check.outputs.release == 'false')) &&
       needs.lint-ts.result == 'success' &&
       needs.clippy.result == 'success' &&
-      needs.rust-lib-build.result == 'success' &&
-      needs.rust-lib-test-1.result == 'success' &&
-      needs.rust-lib-test-2.result == 'success' &&
-      needs.rust-lib-test-3.result == 'success' &&
-      needs.rust-lib-test-4.result == 'success' &&
-      needs.rust-lib-test-5.result == 'success' &&
-      needs.rust-lib-test-6.result == 'success' &&
+      needs.rust-tests-build.result == 'success' &&
+      needs.rust-tests-1.result == 'success' &&
+      needs.rust-tests-2.result == 'success' &&
+      needs.rust-tests-3.result == 'success' &&
+      needs.rust-tests-4.result == 'success' &&
+      needs.rust-tests-5.result == 'success' &&
+      needs.rust-tests-6.result == 'success' &&
       needs.rust-int.result == 'success' &&
-      needs.rust-qwen4.result == 'success' &&
+      needs.e2e-build.result == 'success' &&
       needs.ts-test-pure.result == 'success' &&
       needs.ts-test.result == 'success' &&
       needs.model-test.result == 'success'

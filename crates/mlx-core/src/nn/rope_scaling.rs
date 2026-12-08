@@ -9,7 +9,11 @@ pub(crate) const MAX_YARN_CONTEXT_TOKENS: u32 = 1_010_000;
 
 /// Largest native context window accepted by `maxContextTokens` without YaRN
 /// (e.g. Qwen4-35B-A3B's native 1M = 1,048,576 token window).
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) const MAX_NATIVE_CONTEXT_TOKENS: u32 = 1_048_576;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const MAX_NATIVE_CONTEXT_TOKENS: u32 = 1_048_576;
 
 /// Splash `nativeContextTokens` of every layout with a YaRN window.
 const YARN_NATIVE_CONTEXT_TOKENS: u32 = 262_144;
@@ -71,7 +75,18 @@ impl RopeScaling {
     }
 
     /// Splash `QwenHybridLayout::servedContextTokens`.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn served_context_tokens(&self, native: u32) -> u32 {
+        self.served_context_tokens_inner(native)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn served_context_tokens(&self, native: u32) -> u32 {
+        self.served_context_tokens_inner(native)
+    }
+
+    fn served_context_tokens_inner(&self, native: u32) -> u32 {
         if self.yarn() {
             (f64::from(native) * self.factor).round() as u32
         } else {
@@ -80,7 +95,28 @@ impl RopeScaling {
     }
 
     /// Splash `servedFor` of a target whose native window is `native`.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn served_for(
+        label: &str,
+        native: u32,
+        already: RopeScaling,
+        max_context: Option<u32>,
+    ) -> Result<Self> {
+        Self::served_for_inner(label, native, already, max_context)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn served_for(
+        label: &str,
+        native: u32,
+        already: RopeScaling,
+        max_context: Option<u32>,
+    ) -> Result<Self> {
+        Self::served_for_inner(label, native, already, max_context)
+    }
+
+    fn served_for_inner(
         label: &str,
         native: u32,
         already: RopeScaling,
@@ -108,7 +144,18 @@ impl RopeScaling {
     }
 
     /// Splash `persistentCacheNamespace`'s YaRN line, only with YaRN.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn namespace_line(&self) -> Option<String> {
+        self.namespace_line_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn namespace_line(&self) -> Option<String> {
+        self.namespace_line_inner()
+    }
+
+    fn namespace_line_inner(&self) -> Option<String> {
         self.yarn().then(|| {
             format!(
                 "rope yarn {} {}\n",
@@ -210,7 +257,18 @@ pub fn max_context_option(label: &str, value: Option<i64>) -> Result<Option<u32>
 }
 
 /// C's `%.{precision}g`: `precision` significant digits, no trailing zeros.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn format_general(value: f64, precision: usize) -> String {
+    format_general_inner(value, precision)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn format_general(value: f64, precision: usize) -> String {
+    format_general_inner(value, precision)
+}
+
+fn format_general_inner(value: f64, precision: usize) -> String {
     let precision = precision.max(1);
     if value == 0.0 || !value.is_finite() {
         return format!("{value}");
@@ -242,6 +300,3 @@ fn trim_fraction(text: &str) -> &str {
         text
     }
 }
-
-#[cfg(test)]
-mod tests;

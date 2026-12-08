@@ -205,7 +205,7 @@ pub struct StagingBank {
     stats: Mutex<BankStats>,
     /// Test hook: no reads (a gather then meets stale tags).
     pub skip_fill: AtomicBool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     force_empty: AtomicBool,
 }
 
@@ -339,7 +339,7 @@ impl StagingBank {
             prefetch: AtomicBool::new(false),
             stats: Mutex::new(BankStats::default()),
             skip_fill: AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             force_empty: AtomicBool::new(false),
         })
     }
@@ -468,18 +468,19 @@ impl StagingBank {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     fn empty_between_turns(&self) -> bool {
         self.force_empty.load(Ordering::Relaxed)
     }
 
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-hooks")))]
     fn empty_between_turns(&self) -> bool {
         false
     }
 
     /// Test hook: `end_turn` empties the banks instead of making them volatile.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn test_force_empty(&self, on: bool) {
         self.force_empty.store(on, Ordering::Relaxed);
     }
@@ -859,7 +860,8 @@ impl StagingBank {
     }
 
     /// Test hook: every expert read sleeps `ms` first.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn test_delay_reads(&self, ms: u64) {
         self.pool
             .shards()
@@ -878,14 +880,16 @@ impl StagingBank {
 
     /// Test hook: forgets every staging tag and cache entry (as an `Empty`
     /// bank), so the next steps read every expert again.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn test_forget_all(&self) {
         self.test_forget_where(|_, _| true);
     }
 
     /// Test hook: forgets the staging tags and cache entries of the
     /// `(layer, expert)` pairs `f` picks (their next use is a read).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn test_forget_where(&self, f: impl Fn(usize, u32) -> bool) {
         let mut g = lock(&self.inner);
         crate::array::synchronize();

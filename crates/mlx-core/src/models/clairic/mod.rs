@@ -6,9 +6,11 @@
 
 pub mod ar_engine;
 pub mod head;
-#[cfg(test)]
-mod orchestrator_tests;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod persistent_cache;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod persistent_cache;
 
 pub use mlx_clairic::{
     ar, completion, contracts, crops, decimal_util, embedded, errors, grounding, head_config,

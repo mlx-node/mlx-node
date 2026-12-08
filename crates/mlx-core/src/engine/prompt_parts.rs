@@ -15,7 +15,7 @@ use crate::engine::types::{ChatConfig, PromptMessageTokens, PromptParts};
 use crate::tokenizer::{ChatMessage, Qwen3Tokenizer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PromptRole {
+pub enum PromptRole {
     System,
     User,
     Assistant,
@@ -45,7 +45,7 @@ impl PromptRole {
 
 /// Where one counted token belongs inside its message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MessagePart {
+pub enum MessagePart {
     Body,
     Thinking,
     ToolCall,
@@ -53,7 +53,7 @@ pub(crate) enum MessagePart {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct MessageTally {
+pub struct MessageTally {
     pub tokens: u32,
     pub thinking: u32,
     pub tool_calls: u32,
@@ -88,7 +88,7 @@ pub struct PendingPromptParts {
 }
 
 impl PendingPromptParts {
-    pub(crate) fn new(
+    pub fn new(
         roles: Vec<PromptRole>,
         tallies: Vec<MessageTally>,
         image_messages: Vec<usize>,
@@ -119,14 +119,14 @@ impl PendingPromptParts {
         self
     }
 
-    pub(crate) fn rendered(&self) -> u32 {
+    pub fn rendered(&self) -> u32 {
         self.rendered
     }
 
     /// The parts of the prompt the turn reports as `prompt_tokens`. A larger
     /// count than the render is the pictures' expansion; any other mismatch
     /// gives no parts.
-    pub(crate) fn settle(&self, prompt_tokens: u32) -> Option<PromptParts> {
+    pub fn settle(&self, prompt_tokens: u32) -> Option<PromptParts> {
         let extra = prompt_tokens.checked_sub(self.rendered)?;
         if extra > 0 && self.image_messages.is_empty() {
             return None;
@@ -735,7 +735,3 @@ pub(crate) fn count_jinja(
     let pending = if listed { pending } else { pending.unlisted() };
     (pending.rendered() as usize == ids.len()).then_some(pending)
 }
-
-#[cfg(test)]
-#[path = "prompt_parts_tests.rs"]
-mod tests;

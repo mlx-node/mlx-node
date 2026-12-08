@@ -28,7 +28,7 @@ pub(crate) const CHATML_MARKUP: MarkupSpec = MarkupSpec {
 
 /// Extract all blocks between `<open_tag>` and `</close_tag>`.
 /// Returns Vec of (start_of_open_tag, end_of_close_tag, inner_content).
-pub(crate) fn extract_tag_blocks<'a>(
+pub fn extract_tag_blocks<'a>(
     text: &'a str,
     open_tag: &str,
     close_tag: &str,
@@ -59,7 +59,7 @@ pub(crate) fn extract_tag_blocks<'a>(
 }
 
 /// Remove all occurrences of `<open_tag>...</close_tag>` from text.
-pub(crate) fn strip_tag_blocks(text: &str, open_tag: &str, close_tag: &str) -> String {
+pub fn strip_tag_blocks(text: &str, open_tag: &str, close_tag: &str) -> String {
     let blocks = extract_tag_blocks(text, open_tag, close_tag);
     if blocks.is_empty() {
         return text.to_string();

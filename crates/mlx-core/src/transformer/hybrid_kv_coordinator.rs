@@ -799,7 +799,8 @@ impl HybridKVCacheCoordinator {
     /// Test helper: simulate hot-RAM eviction under memory pressure (releasing live requests and
     /// purging hot prefix blocks WITHOUT arming `suppress_cold_restore_once`, which is reserved
     /// for user-triggered `reset_caches()`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn evict_all_hot_blocks_without_suppress(&mut self) -> std::result::Result<u32, String> {
         let mut released = 0u32;
         for group_id in 0..self.inner.groups().len() {

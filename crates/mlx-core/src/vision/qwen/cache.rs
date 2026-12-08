@@ -17,9 +17,9 @@ use std::sync::{Arc, Mutex};
 /// Hard cap on inactive per-image feature entries retained by the vision LRU.
 /// The active request is protected from eviction even when it is larger than
 /// this cap; this prevents scan thrash while one large prompt is being built.
-pub(crate) const VISION_CACHE_MAX_ENTRIES: usize = 128;
+pub const VISION_CACHE_MAX_ENTRIES: usize = 128;
 
-const VISION_GIB: u64 = 1024 * 1024 * 1024;
+pub const VISION_GIB: u64 = 1024 * 1024 * 1024;
 
 /// Used only when neither MLX nor Metal can report a usable cap. Do not derive
 /// this from physical RAM: unified-memory pressure and the configured MLX limit
@@ -27,12 +27,12 @@ const VISION_GIB: u64 = 1024 * 1024 * 1024;
 const VISION_FALLBACK_EFFECTIVE_CAP_BYTES: u64 = 8 * VISION_GIB;
 const VISION_SAFETY_RESERVE_MIN_BYTES: u64 = 2 * VISION_GIB;
 const VISION_SAFETY_RESERVE_MAX_BYTES: u64 = 16 * VISION_GIB;
-const VISION_CACHE_MAX_BYTES: u64 = VISION_GIB;
+pub const VISION_CACHE_MAX_BYTES: u64 = VISION_GIB;
 const VISION_MISS_BATCH_MIN_PATCHES: u64 = 1;
 const VISION_MISS_BATCH_MAX_PATCHES: u64 = 32 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VisionMemoryCapSource {
+pub enum VisionMemoryCapSource {
     TotalUnifiedMemory,
     MlxMemoryLimit,
     MetalWorkingSet,
@@ -53,41 +53,41 @@ impl VisionMemoryCapSource {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct VisionMemorySnapshot {
-    total_system_memory_bytes: u64,
-    mlx_memory_limit_bytes: u64,
-    metal_working_set_bytes: u64,
-    allocator_active_bytes: u64,
-    allocator_active_probe_ok: bool,
+pub struct VisionMemorySnapshot {
+    pub total_system_memory_bytes: u64,
+    pub mlx_memory_limit_bytes: u64,
+    pub metal_working_set_bytes: u64,
+    pub allocator_active_bytes: u64,
+    pub allocator_active_probe_ok: bool,
     /// Process-wide Metal allocation snapshot. This includes MLX allocations
     /// plus external LayerKVPool buffers that MLX's active counter omits.
-    metal_current_allocated_bytes: u64,
-    metal_current_probe_ok: bool,
+    pub metal_current_allocated_bytes: u64,
+    pub metal_current_probe_ok: bool,
     /// Informational only. The caller drains MLX's reclaimable allocator cache
     /// immediately before probing, and this value is deliberately not charged
     /// against headroom. Any residue is logged for diagnosis.
-    allocator_cache_bytes: u64,
+    pub allocator_cache_bytes: u64,
     /// The memory governor's `(limit, charged)` for a model it registered:
     /// the cap and the bytes in use instead of MLX's limit and counters.
-    ledger: Option<(u64, u64)>,
+    pub ledger: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct VisionMemoryBudget {
-    cap_source: VisionMemoryCapSource,
-    effective_cap_bytes: u64,
-    safety_reserve_bytes: u64,
-    usage_probe_available: bool,
-    metal_nonreclaimable_bytes: u64,
-    used_memory_bytes: u64,
-    output_headroom_bytes: u64,
-    projected_output_fits: bool,
-    headroom_bytes: u64,
-    projected_output_bytes: u64,
-    transient_budget_bytes: u64,
-    cache_budget_bytes: u64,
-    peak_bytes_per_patch: u64,
-    miss_batch_patch_budget: i64,
+pub struct VisionMemoryBudget {
+    pub cap_source: VisionMemoryCapSource,
+    pub effective_cap_bytes: u64,
+    pub safety_reserve_bytes: u64,
+    pub usage_probe_available: bool,
+    pub metal_nonreclaimable_bytes: u64,
+    pub used_memory_bytes: u64,
+    pub output_headroom_bytes: u64,
+    pub projected_output_fits: bool,
+    pub headroom_bytes: u64,
+    pub projected_output_bytes: u64,
+    pub transient_budget_bytes: u64,
+    pub cache_budget_bytes: u64,
+    pub peak_bytes_per_patch: u64,
+    pub miss_batch_patch_budget: i64,
 }
 
 fn percentage_of(value: u64, percent: u64) -> u64 {
@@ -139,7 +139,7 @@ fn probe_u64_with_status(probe: unsafe extern "C-unwind" fn(*mut u64) -> i32) ->
     }
 }
 
-fn resolve_vision_memory_budget(
+pub fn resolve_vision_memory_budget(
     snapshot: VisionMemorySnapshot,
     current_vision_cache_bytes: u64,
     protected_feature_bytes: u64,
@@ -285,21 +285,21 @@ fn probe_vision_memory() -> VisionMemorySnapshot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct VisionFeatureCacheKey {
-    image_hash: engine::ImageCacheDigest,
-    grid_thw: [i32; 3],
+pub struct VisionFeatureCacheKey {
+    pub image_hash: engine::ImageCacheDigest,
+    pub grid_thw: [i32; 3],
 }
 
-struct VisionFeatureCacheEntry {
+pub struct VisionFeatureCacheEntry {
     features: MxArray,
     bytes: usize,
-    lru_generation: u64,
+    pub lru_generation: u64,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct VisionCacheEviction {
-    entries: usize,
-    bytes: usize,
+pub struct VisionCacheEviction {
+    pub entries: usize,
+    pub bytes: usize,
 }
 
 impl VisionCacheEviction {
@@ -313,15 +313,16 @@ impl VisionCacheEviction {
 /// content hash makes features reusable when a later cumulative turn appends
 /// new images; including the processed grid prevents reuse across a different
 /// resize/processor geometry.
-pub(crate) struct VisionCacheInner {
-    entries: HashMap<VisionFeatureCacheKey, VisionFeatureCacheEntry>,
+pub struct VisionCacheInner {
+    pub entries: HashMap<VisionFeatureCacheKey, VisionFeatureCacheEntry>,
     /// Monotonically increasing counter for LRU generation tracking.
     generation: u64,
-    retained_bytes: usize,
+    pub retained_bytes: usize,
 }
 
 impl VisionCacheInner {
-    pub(crate) fn new() -> Self {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
         Self {
             entries: HashMap::new(),
             generation: 0,
@@ -329,7 +330,7 @@ impl VisionCacheInner {
         }
     }
 
-    fn get(&mut self, key: &VisionFeatureCacheKey) -> Option<MxArray> {
+    pub fn get(&mut self, key: &VisionFeatureCacheKey) -> Option<MxArray> {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.entries.get_mut(key).map(|entry| {
@@ -338,7 +339,7 @@ impl VisionCacheInner {
         })
     }
 
-    fn insert(
+    pub fn insert(
         &mut self,
         key: VisionFeatureCacheKey,
         features: MxArray,
@@ -362,7 +363,7 @@ impl VisionCacheInner {
         self.evict_to_limits(protected, VISION_CACHE_MAX_ENTRIES, max_bytes)
     }
 
-    fn evict_to_limits(
+    pub fn evict_to_limits(
         &mut self,
         protected: &HashSet<VisionFeatureCacheKey>,
         max_entries: usize,
@@ -397,7 +398,7 @@ impl VisionCacheInner {
 
     /// `(lru generation, bytes)` of every entry nothing outside the cache
     /// holds.
-    pub(crate) fn unheld_units(&self) -> Vec<(u64, u64)> {
+    pub fn unheld_units(&self) -> Vec<(u64, u64)> {
         self.entries
             .values()
             .filter(|entry| Self::unheld(entry))
@@ -406,7 +407,7 @@ impl VisionCacheInner {
     }
 
     /// Drops the unheld entry of `generation`; its bytes.
-    pub(crate) fn release_unheld(&mut self, generation: u64) -> Option<usize> {
+    pub fn release_unheld(&mut self, generation: u64) -> Option<usize> {
         let key = self
             .entries
             .iter()
@@ -417,8 +418,8 @@ impl VisionCacheInner {
         Some(entry.bytes)
     }
 
-    #[cfg(test)]
-    pub(crate) fn insert_for_test(&mut self, word: u64, features: MxArray, bytes: usize) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn insert_for_test(&mut self, word: u64, features: MxArray, bytes: usize) {
         let key = VisionFeatureCacheKey {
             image_hash: engine::ImageCacheDigest::from_test_word(word),
             grid_thw: [1, 1, 1],
@@ -427,20 +428,20 @@ impl VisionCacheInner {
     }
 }
 
-pub(crate) type VisionCache = Arc<Mutex<VisionCacheInner>>;
+pub type VisionCache = Arc<Mutex<VisionCacheInner>>;
 
 /// [`VisionCacheInner::unheld_units`] of `cache`; none while it is locked.
-pub(crate) fn unheld_vision_units(cache: &VisionCache) -> Vec<(u64, u64)> {
+pub fn unheld_vision_units(cache: &VisionCache) -> Vec<(u64, u64)> {
     lock_now(cache).map_or_else(Vec::new, |cache| cache.unheld_units())
 }
 
 /// The bytes `cache` retains; 0 while another thread holds it.
-pub(crate) fn vision_cache_bytes(cache: &VisionCache) -> u64 {
+pub fn vision_cache_bytes(cache: &VisionCache) -> u64 {
     lock_now(cache).map_or(0, |cache| cache.retained_bytes as u64)
 }
 
 /// [`VisionCacheInner::release_unheld`] of `cache`.
-pub(crate) fn release_unheld_vision(cache: &VisionCache, generation: u64) -> bool {
+pub fn release_unheld_vision(cache: &VisionCache, generation: u64) -> bool {
     lock_now(cache).is_some_and(|mut cache| cache.release_unheld(generation).is_some())
 }
 
@@ -455,20 +456,20 @@ fn lock_now(cache: &VisionCache) -> Option<std::sync::MutexGuard<'_, VisionCache
 /// Image token ID used by Qwen3.5-VL
 
 #[derive(Debug, Clone, Copy)]
-struct VisionImageRequest {
-    key: VisionFeatureCacheKey,
-    patch_start: i64,
-    patch_count: i64,
-    feature_count: i64,
+pub struct VisionImageRequest {
+    pub key: VisionFeatureCacheKey,
+    pub patch_start: i64,
+    pub patch_count: i64,
+    pub feature_count: i64,
 }
 
 #[derive(Debug)]
-struct VisionCacheMiss {
-    request: VisionImageRequest,
-    request_indices: Vec<usize>,
+pub struct VisionCacheMiss {
+    pub request: VisionImageRequest,
+    pub request_indices: Vec<usize>,
 }
 
-fn plan_vision_image_requests(
+pub fn plan_vision_image_requests(
     grid_data: &[i32],
     per_image_hashes: &[engine::ImageCacheDigest],
     total_patches: i64,
@@ -547,7 +548,7 @@ fn plan_vision_image_requests(
     Ok(requests)
 }
 
-fn partition_vision_cache_misses(
+pub fn partition_vision_cache_misses(
     misses: &[VisionCacheMiss],
     max_batch_patches: i64,
 ) -> Vec<std::ops::Range<usize>> {
@@ -570,7 +571,7 @@ fn partition_vision_cache_misses(
     batches
 }
 
-fn lookup_vision_feature_cache(
+pub fn lookup_vision_feature_cache(
     cache: &mut VisionCacheInner,
     requests: &[VisionImageRequest],
 ) -> (Vec<Option<MxArray>>, Vec<VisionCacheMiss>, usize) {
@@ -599,7 +600,7 @@ fn lookup_vision_feature_cache(
 /// (`mlx/backend/metal/allocator.cpp`) rounds allocations above one page up to
 /// whole 16 KiB pages and standalone `MTLBuffer` allocations occupy whole pages
 /// in `device.current_allocated_size()`.
-const METAL_ALLOC_PAGE_BYTES: usize = 16 * 1024;
+pub const METAL_ALLOC_PAGE_BYTES: usize = 16 * 1024;
 
 fn round_up_metal_page_usize(bytes: usize) -> Result<usize> {
     if bytes == 0 {
@@ -620,7 +621,7 @@ fn round_up_metal_page_u64(bytes: u64) -> u64 {
     }
 }
 
-fn vision_array_bytes(array: &MxArray) -> Result<usize> {
+pub fn vision_array_bytes(array: &MxArray) -> Result<usize> {
     let elements = array.shape()?.iter().try_fold(1usize, |product, &dim| {
         let dim = usize::try_from(dim).map_err(|_| {
             Error::from_reason("vision feature shape contains a negative dimension")
@@ -635,7 +636,7 @@ fn vision_array_bytes(array: &MxArray) -> Result<usize> {
     round_up_metal_page_usize(raw_bytes)
 }
 
-fn projected_vision_feature_bytes(
+pub fn projected_vision_feature_bytes(
     requests: &[VisionImageRequest],
     output_size: u64,
     dtype_bytes: u64,
@@ -668,7 +669,7 @@ fn projected_vision_feature_bytes(
 /// caller holds them no reclaim takes their entries. Used by both dense and
 /// MoE VLM prefill.
 #[allow(clippy::too_many_arguments, dead_code)]
-pub(crate) fn vlm_prepare_vision_features(
+pub fn vlm_prepare_vision_features(
     input_ids: &MxArray,
     per_image_hashes: &[engine::ImageCacheDigest],
     pre_processed: &ProcessedImages,
@@ -694,7 +695,7 @@ pub(crate) fn vlm_prepare_vision_features(
 /// Like [`vlm_prepare_vision_features`], using a caller-specified `image_token_id`
 /// when merging vision embeddings and computing M-RoPE positions.
 #[allow(clippy::too_many_arguments, dead_code)]
-pub(crate) fn vlm_prepare_vision_features_with_token_id(
+pub fn vlm_prepare_vision_features_with_token_id(
     input_ids: &MxArray,
     per_image_hashes: &[engine::ImageCacheDigest],
     pre_processed: &ProcessedImages,
@@ -754,8 +755,8 @@ pub(crate) fn vlm_prepare_vision_features_with_token_id(
     ))
 }
 
-#[cfg(test)]
-pub(crate) static SUFFIX_VISION_ENCODE_CALLS: std::sync::atomic::AtomicUsize =
+#[cfg(any(test, feature = "test-hooks"))]
+pub static SUFFIX_VISION_ENCODE_CALLS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 /// Prepare suffix-only vision embeddings and `[3, 1, suffix_len]` M-RoPE
@@ -766,7 +767,7 @@ pub(crate) static SUFFIX_VISION_ENCODE_CALLS: std::sync::atomic::AtomicUsize =
 /// cached prefix tokens incur zero pixel decoding, zero ViT compute, and zero
 /// token embedding / merge work.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn vlm_prepare_suffix_vision_features(
+pub fn vlm_prepare_suffix_vision_features(
     suffix_tokens: &[u32],
     cached_prefix_len: usize,
     images: &[&[u8]],
@@ -779,7 +780,7 @@ pub(crate) fn vlm_prepare_suffix_vision_features(
     generation_stream: Stream,
     vision_cache: &VisionCache,
 ) -> Result<(VisionMerge, Vec<MxArray>)> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     SUFFIX_VISION_ENCODE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     let needed_indices: Vec<usize> = rope_plan
@@ -869,7 +870,7 @@ pub(crate) fn vlm_prepare_suffix_vision_features(
 /// `vision_cache`, returning its feature tensor `[num_tokens, hidden_size]`
 /// in `cache_feature_dtype`.
 #[allow(clippy::too_many_arguments, dead_code)]
-pub(crate) fn encode_single_image_cached(
+pub fn encode_single_image_cached(
     image_hash: engine::ImageCacheDigest,
     pre_processed: &ProcessedImage,
     vision_encoder: &QwenVisionEncoder,
@@ -899,7 +900,7 @@ pub(crate) fn encode_single_image_cached(
 /// Returns `(concatenated_features, held_per_image_features)` cast to
 /// `cache_feature_dtype`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_images_cached(
+pub fn encode_images_cached(
     per_image_hashes: &[engine::ImageCacheDigest],
     pre_processed: &ProcessedImages,
     vision_encoder: &QwenVisionEncoder,
@@ -1319,7 +1320,3 @@ pub(crate) fn encode_images_cached(
 
     Ok((vision_features, held))
 }
-
-#[cfg(test)]
-#[path = "cache_tests.rs"]
-mod tests;

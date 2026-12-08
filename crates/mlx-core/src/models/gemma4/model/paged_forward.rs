@@ -92,7 +92,7 @@ impl Gemma4Inner {
     /// projection tail of the paged forwards. `last_only == true` is the
     /// prefill tails' last-token projection; `last_only == false` is the
     /// all-rows verify shape.
-    pub(crate) fn project_paged_hidden(
+    pub fn project_paged_hidden(
         &self,
         hidden_states: &MxArray,
         last_only: bool,
@@ -153,7 +153,7 @@ impl Gemma4Inner {
     /// tapped hiddens are never held at once. The target-side walk is the
     /// same either way — the tap only clones — which is what makes a
     /// speculative turn's prompt K/V bit-identical to the plain paged turn's.
-    pub(crate) fn run_paged_prefill_chunk(
+    pub fn run_paged_prefill_chunk(
         &mut self,
         full_tokens: &[u32],
         suffix_tokens: &[u32],
@@ -288,7 +288,7 @@ impl Gemma4Inner {
     /// `prefill_slice_ends` grid (chunk steps plus cold-anchor rungs), this is
     /// the same numerical shape as [`Self::run_paged_prefill_chunk`], merely
     /// interruptible between slices.
-    pub(super) fn run_scheduled_paged_prefill_slice(
+    pub fn run_scheduled_paged_prefill_slice(
         &mut self,
         seq_id: u32,
         tokens: &[u32],
@@ -405,7 +405,7 @@ impl Gemma4Inner {
     /// on the paged adapter so `update_keys_values`'s alignment check
     /// (`first_logical_position == current_token_count - chunk.len()`)
     /// passes.
-    pub(crate) fn run_paged_prefill_layer_loop(
+    pub fn run_paged_prefill_layer_loop(
         &mut self,
         chunk_tokens: &[u32],
         first_logical_position: u32,
@@ -611,7 +611,7 @@ impl Gemma4Inner {
     /// PLE image mask and the sliding-mask sequence length).
     /// `chunk_embeds` is `[1, chunk_len, hidden]`.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_paged_vlm_prefill_layer_loop(
+    pub fn run_paged_vlm_prefill_layer_loop(
         &mut self,
         chunk_token_ids: &[u32],
         chunk_embeds: &MxArray,
@@ -1044,11 +1044,7 @@ impl Gemma4Inner {
     }
 
     /// Run one paged decode step for a scheduler-owned sequence.
-    pub(crate) fn run_paged_decode_step_for(
-        &mut self,
-        seq_id: u32,
-        token_id: u32,
-    ) -> Result<MxArray> {
+    pub fn run_paged_decode_step_for(&mut self, seq_id: u32, token_id: u32) -> Result<MxArray> {
         let first_logical_position = {
             let coordinator = self.kv_cache_coordinator.as_mut().ok_or_else(|| {
                 Error::from_reason("run_paged_decode_step: paged_adapter is None")
@@ -1269,7 +1265,7 @@ impl Gemma4Inner {
     /// and a prompt decodes to the same bits whichever lane served it. The
     /// grouped kernels serve one sequence per dispatch, so genuine multi-row
     /// waves stay on the generic batched gather below.
-    pub(super) fn run_paged_decode_step_batched(&mut self, rows: &[(u32, u32)]) -> Result<MxArray> {
+    pub fn run_paged_decode_step_batched(&mut self, rows: &[(u32, u32)]) -> Result<MxArray> {
         if let &[(seq_id, token_id)] = rows {
             self.set_active_paged_owner(seq_id);
             let context = self
@@ -1403,7 +1399,7 @@ impl Gemma4Inner {
 
     /// Legacy single-session wrapper. Scheduled turns call the sequence-aware
     /// form directly.
-    pub(super) fn run_paged_decode_step(&mut self, token_id: u32) -> Result<MxArray> {
+    pub fn run_paged_decode_step(&mut self, token_id: u32) -> Result<MxArray> {
         self.run_paged_decode_step_for(self.active_paged_seq, token_id)
     }
 

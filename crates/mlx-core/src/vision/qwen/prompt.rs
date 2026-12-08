@@ -30,15 +30,47 @@ pub fn compute_image_token_counts_per_image(
 
 /// Return the exact length produced by [`inject_image_placeholders`] without
 /// allocating the expanded token vector.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn expanded_image_prompt_len(
     tokens: &[u32],
     per_image_token_counts: &[usize],
 ) -> Result<usize> {
-    expanded_image_prompt_len_with_token_id(tokens, per_image_token_counts, IMAGE_TOKEN_ID)
+    expanded_image_prompt_len_with_token_id_impl(tokens, per_image_token_counts, IMAGE_TOKEN_ID)
+}
+
+/// Return the exact length produced by [`inject_image_placeholders`] without
+/// allocating the expanded token vector.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn expanded_image_prompt_len(
+    tokens: &[u32],
+    per_image_token_counts: &[usize],
+) -> Result<usize> {
+    expanded_image_prompt_len_with_token_id_impl(tokens, per_image_token_counts, IMAGE_TOKEN_ID)
 }
 
 /// Like [`expanded_image_prompt_len`], using a caller-specified `image_token_id`.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn expanded_image_prompt_len_with_token_id(
+    tokens: &[u32],
+    per_image_token_counts: &[usize],
+    image_token_id: i32,
+) -> Result<usize> {
+    expanded_image_prompt_len_with_token_id_impl(tokens, per_image_token_counts, image_token_id)
+}
+
+/// Like [`expanded_image_prompt_len`], using a caller-specified `image_token_id`.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn expanded_image_prompt_len_with_token_id(
+    tokens: &[u32],
+    per_image_token_counts: &[usize],
+    image_token_id: i32,
+) -> Result<usize> {
+    expanded_image_prompt_len_with_token_id_impl(tokens, per_image_token_counts, image_token_id)
+}
+
+fn expanded_image_prompt_len_with_token_id_impl(
     tokens: &[u32],
     per_image_token_counts: &[usize],
     image_token_id: i32,
@@ -123,7 +155,27 @@ pub fn inject_image_placeholders(
 }
 
 /// Like [`inject_image_placeholders`], using a caller-specified `image_token_id`.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn inject_image_placeholders_with_token_id(
+    tokens: &[u32],
+    per_image_token_counts: &[usize],
+    image_token_id: i32,
+) -> Result<Vec<u32>> {
+    inject_image_placeholders_with_token_id_impl(tokens, per_image_token_counts, image_token_id)
+}
+
+/// Like [`inject_image_placeholders`], using a caller-specified `image_token_id`.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn inject_image_placeholders_with_token_id(
+    tokens: &[u32],
+    per_image_token_counts: &[usize],
+    image_token_id: i32,
+) -> Result<Vec<u32>> {
+    inject_image_placeholders_with_token_id_impl(tokens, per_image_token_counts, image_token_id)
+}
+
+fn inject_image_placeholders_with_token_id_impl(
     tokens: &[u32],
     per_image_token_counts: &[usize],
     image_token_id: i32,
@@ -422,32 +474,40 @@ pub fn get_rope_index(
     Ok((position_ids, rope_deltas))
 }
 
-/// Pure-CPU deterministic M-RoPE plan computed from header-probed image grids
-/// and expanded token IDs, without decoding image pixels or allocating any
-/// full-prompt MLX position tensor.
-#[derive(Debug, Clone)]
-pub(crate) struct ImageRopePlan {
-    /// `[run_start, run_end)` token span in `expanded_tokens` for each image.
-    pub(crate) image_spans: Vec<(usize, usize)>,
-    /// Global M-RoPE delta (`max_position + 1 - seq_len`), bit-identical to
-    /// [`get_rope_index`].
-    pub(crate) rope_deltas: i64,
-    /// Validated `(run_start, (llm_grid_t, llm_grid_h, llm_grid_w, count))`
-    /// per image in token order.
-    per_image_offsets: Vec<(usize, (i64, i64, i64, usize))>,
-    seq_len: usize,
+mod rope_plan_vis {
+    /// Pure-CPU deterministic M-RoPE plan computed from header-probed image grids
+    /// and expanded token IDs, without decoding image pixels or allocating any
+    /// full-prompt MLX position tensor.
+    #[derive(Debug, Clone)]
+    pub struct ImageRopePlan {
+        /// `[run_start, run_end)` token span in `expanded_tokens` for each image.
+        pub image_spans: Vec<(usize, usize)>,
+        /// Global M-RoPE delta (`max_position + 1 - seq_len`), bit-identical to
+        /// [`super::get_rope_index`].
+        pub rope_deltas: i64,
+        /// Validated `(run_start, (llm_grid_t, llm_grid_h, llm_grid_w, count))`
+        /// per image in token order.
+        pub(super) per_image_offsets: Vec<(usize, (i64, i64, i64, usize))>,
+        pub(super) seq_len: usize,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use rope_plan_vis::ImageRopePlan;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use rope_plan_vis::ImageRopePlan;
 
 impl ImageRopePlan {
     /// Whether any image placeholder token lies at or after `suffix_start`.
-    pub(crate) fn suffix_has_image(&self, suffix_start: usize) -> bool {
+    pub fn suffix_has_image(&self, suffix_start: usize) -> bool {
         self.image_spans.iter().any(|&(_, end)| end > suffix_start)
     }
 
     /// Build `[3, 1, suffix_len]` M-RoPE `position_ids` for the uncached suffix
     /// `[suffix_start..seq_len)`, bit-identical to slicing [`get_rope_index`]'s
     /// output along axis 2 at `suffix_start..seq_len`.
-    pub(crate) fn build_suffix_position_ids(&self, suffix_start: usize) -> Result<MxArray> {
+    pub fn build_suffix_position_ids(&self, suffix_start: usize) -> Result<MxArray> {
         if suffix_start >= self.seq_len {
             return Err(Error::new(
                 Status::InvalidArg,
@@ -540,7 +600,28 @@ impl ImageRopePlan {
 /// from `expanded_tokens` and header-probed `grids` (`[t, h, w]` per image) on
 /// CPU, matching [`get_rope_index`] without pixel decode or full-prompt tensor
 /// allocation.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn plan_rope_index_from_grids(
+    expanded_tokens: &[u32],
+    grids: &[[i32; 3]],
+    spatial_merge_size: i32,
+    image_token_id: i32,
+) -> Result<ImageRopePlan> {
+    plan_rope_index_from_grids_impl(expanded_tokens, grids, spatial_merge_size, image_token_id)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn plan_rope_index_from_grids(
+    expanded_tokens: &[u32],
+    grids: &[[i32; 3]],
+    spatial_merge_size: i32,
+    image_token_id: i32,
+) -> Result<ImageRopePlan> {
+    plan_rope_index_from_grids_impl(expanded_tokens, grids, spatial_merge_size, image_token_id)
+}
+
+fn plan_rope_index_from_grids_impl(
     expanded_tokens: &[u32],
     grids: &[[i32; 3]],
     spatial_merge_size: i32,
@@ -691,7 +772,38 @@ pub(crate) fn plan_rope_index_from_grids(
 }
 
 /// Merge image features into input embeddings at image token positions
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn merge_input_ids_with_image_features(
+    image_token_id: i32,
+    image_features: &MxArray,
+    inputs_embeds: &MxArray,
+    input_ids: &MxArray,
+) -> Result<MxArray> {
+    merge_input_ids_with_image_features_impl(
+        image_token_id,
+        image_features,
+        inputs_embeds,
+        input_ids,
+    )
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn merge_input_ids_with_image_features(
+    image_token_id: i32,
+    image_features: &MxArray,
+    inputs_embeds: &MxArray,
+    input_ids: &MxArray,
+) -> Result<MxArray> {
+    merge_input_ids_with_image_features_impl(
+        image_token_id,
+        image_features,
+        inputs_embeds,
+        input_ids,
+    )
+}
+
+fn merge_input_ids_with_image_features_impl(
     image_token_id: i32,
     image_features: &MxArray,
     inputs_embeds: &MxArray,
@@ -969,42 +1081,4 @@ pub async fn expanded_prompt_token_count(
             format!("Expanded prompt planning worker failed: {join_error}"),
         )
     })?
-}
-
-#[cfg(test)]
-mod image_placeholder_tests;
-#[cfg(test)]
-mod rope_index_tests;
-
-#[cfg(test)]
-mod custom_token_id_tests {
-    use super::{expanded_image_prompt_len_with_token_id, inject_image_placeholders_with_token_id};
-
-    #[test]
-    fn custom_image_token_id_expands_placeholders() {
-        let custom_id = 151655;
-        let tokens = vec![1u32, 2, custom_id as u32, 3, custom_id as u32, 4];
-        let counts = vec![3usize, 2usize];
-        assert_eq!(
-            expanded_image_prompt_len_with_token_id(&tokens, &counts, custom_id).unwrap(),
-            9
-        );
-        let expanded =
-            inject_image_placeholders_with_token_id(&tokens, &counts, custom_id).unwrap();
-        assert_eq!(
-            expanded,
-            vec![
-                1,
-                2,
-                custom_id as u32,
-                custom_id as u32,
-                custom_id as u32,
-                3,
-                custom_id as u32,
-                custom_id as u32,
-                4,
-            ]
-        );
-        assert!(expanded_image_prompt_len_with_token_id(&tokens, &counts, -1).is_err());
-    }
 }

@@ -35,16 +35,16 @@ use std::time::Duration;
 
 /// Min and max draft depths supported by the verify FFI contract.
 /// Mirrors the clamp in `extract_chat_params`.
-pub(crate) const MIN_DEPTH: u8 = 1;
-pub(crate) const MAX_DEPTH: u8 = 5;
+pub const MIN_DEPTH: u8 = 1;
+pub const MAX_DEPTH: u8 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AdaptiveDepthMode {
+pub enum AdaptiveDepthMode {
     Throughput,
     ExpectedValue,
 }
 
-pub(crate) fn adaptive_depth_mode_from_env() -> AdaptiveDepthMode {
+pub fn adaptive_depth_mode_from_env() -> AdaptiveDepthMode {
     match std::env::var("MLX_MTP_ADAPTIVE_DEPTH_MODE") {
         Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
             "expected-value" | "expected_value" | "ev" => AdaptiveDepthMode::ExpectedValue,
@@ -106,23 +106,23 @@ const DROP_ACCEPT_THRESHOLD: f64 = 0.75;
 
 /// Rolling window for acceptance + rate stats inside a single state
 /// (matches DFlash's `window_size = 4`).
-const STATE_WINDOW: usize = 4;
+pub const STATE_WINDOW: usize = 4;
 
 /// Cycles to spend at the `Reduced` depth before probing back up to a
 /// deeper depth. DFlash uses 24; we use a much shorter probe interval
 /// because our cycles are O(50 ms) each and 200-token smoke turns only
 /// run ~50-100 cycles total — a 24-cycle lockout would never probe.
-const REDUCED_CYCLES_BEFORE_PROBE: u32 = 8;
+pub const REDUCED_CYCLES_BEFORE_PROBE: u32 = 8;
 
 /// Probe length: how many cycles to spend at the probe (deeper) depth
 /// before deciding whether to commit (return to `Full` at that depth)
 /// or revert (back to `Reduced`).
-const PROBE_CYCLES: u32 = 3;
+pub const PROBE_CYCLES: u32 = 3;
 
 /// Minimum cycles a depth must be tried before EMA-decay kicks in for
 /// that depth's rate. This guards against cold-start jitter where the
 /// first observed sample for a depth is anomalous (e.g. cache warmup).
-const MIN_COLD_SAMPLES: u32 = 2;
+pub const MIN_COLD_SAMPLES: u32 = 2;
 
 /// EMA decay factor: `new_ema = (1 - alpha) * old_ema + alpha * sample`.
 /// Higher = more responsive, noisier. 0.3 picked empirically — gives
@@ -132,13 +132,13 @@ const EMA_ALPHA: f64 = 0.3;
 /// Cycles to spend in `Full` before launching a `NeighborProbe` burst
 /// to refresh adjacent depths' EMAs. Picked so that on a 200-token
 /// turn (~50 cycles total) we get one or two refresh rounds.
-const FULL_REPROBE_INTERVAL: u32 = 20;
+pub const FULL_REPROBE_INTERVAL: u32 = 20;
 
 /// Cycles spent at a neighbor depth during a `NeighborProbe` burst.
 /// Single cycle is enough to update the EMA at a rate-stable depth;
 /// `MIN_COLD_SAMPLES` ensures we still hit the cold-mean path if the
 /// neighbor was never seen before.
-const NEIGHBOR_PROBE_CYCLES: u32 = MIN_COLD_SAMPLES;
+pub const NEIGHBOR_PROBE_CYCLES: u32 = MIN_COLD_SAMPLES;
 
 /// Adaptive state machine.
 ///
@@ -155,7 +155,7 @@ const NEIGHBOR_PROBE_CYCLES: u32 = MIN_COLD_SAMPLES;
 /// acceptance prose) gets re-discovered without dropping all the way to
 /// `Reduced`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AdaptiveState {
+pub enum AdaptiveState {
     /// Bootstrap: cycle through each depth in `{1..=5}` for
     /// `MIN_COLD_SAMPLES` cycles each. After all depths are seeded,
     /// transition to `Full` at the best-EMA depth.
@@ -184,7 +184,7 @@ pub(crate) enum AdaptiveState {
 
 /// Per-cycle observation passed to the policy.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct CycleStats {
+pub struct CycleStats {
     /// Depth used this cycle (the `depth` arg to `run_mtp_cycle`).
     pub depth: u8,
     /// Tokens committed this cycle. On full-accept this is `D + 1`
@@ -198,12 +198,12 @@ pub(crate) struct CycleStats {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct DraftMetrics {
+pub struct DraftMetrics {
     pub top1_prob_topk: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ExpectedValueDecision {
+pub struct ExpectedValueDecision {
     pub continue_drafting: bool,
     pub next_depth: u8,
     pub expected_extra_accept: f64,
@@ -217,18 +217,18 @@ pub(crate) struct ExpectedValueDecision {
 /// base depth when the next draft slot is unlikely to repay its draft+verify
 /// cost. It never changes sampling semantics: it only shortens the proposal
 /// prefix before target verification.
-pub(crate) struct ExpectedValueDepthPolicy {
+pub struct ExpectedValueDepthPolicy {
     max_depth: u8,
-    base_depth: u8,
-    accept_ewma: [f64; MAX_DEPTH as usize],
-    ewma_alpha: f64,
-    draft_cost_s: f64,
-    extra_verify_cost_s: f64,
+    pub base_depth: u8,
+    pub accept_ewma: [f64; MAX_DEPTH as usize],
+    pub ewma_alpha: f64,
+    pub draft_cost_s: f64,
+    pub extra_verify_cost_s: f64,
     baseline_tok_s: f64,
     safety_margin: f64,
     confidence_weight: f64,
-    min_extra_accept_probability: f64,
-    allow_deepen: bool,
+    pub min_extra_accept_probability: f64,
+    pub allow_deepen: bool,
 }
 
 impl ExpectedValueDepthPolicy {
@@ -258,8 +258,9 @@ impl ExpectedValueDepthPolicy {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_test(
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
+    pub fn for_test(
         max_depth: u8,
         base_depth: u8,
         accept_ewma: [f64; MAX_DEPTH as usize],
@@ -281,8 +282,9 @@ impl ExpectedValueDepthPolicy {
     /// `cargo test`, and the value may be cached). This setter drives the
     /// shallow (`false`, stop at `base_depth`) vs deep (`true`, extend to
     /// `max_depth`) policies in-process.
-    #[cfg(test)]
-    pub(crate) fn set_allow_deepen(&mut self, allow_deepen: bool) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
+    pub fn set_allow_deepen(&mut self, allow_deepen: bool) {
         self.allow_deepen = allow_deepen;
     }
 
@@ -432,12 +434,12 @@ impl WindowStats {
 /// Adaptive depth policy state. One per chat session / decode-loop
 /// invocation. Lives on the stack inside the engine's `run_mtp_turn` loop
 /// and is dropped at decode end.
-pub(crate) struct AdaptiveDepthPolicy {
+pub struct AdaptiveDepthPolicy {
     /// Per-depth EMA of tokens/sec rate. Indexed by `depth - 1`.
-    rate_ema: [f64; MAX_DEPTH as usize],
+    pub rate_ema: [f64; MAX_DEPTH as usize],
     /// Per-depth observation count. EMA-decay only kicks in once a
     /// depth has been observed at least `MIN_COLD_SAMPLES` times.
-    sample_count: [u32; MAX_DEPTH as usize],
+    pub sample_count: [u32; MAX_DEPTH as usize],
     /// Per-depth `total_cycles` value at the most recent observation of
     /// that depth. Drives the age-based freshness gate in
     /// `stale_neighbor` — a neighbor whose EMA has not been refreshed
@@ -445,12 +447,12 @@ pub(crate) struct AdaptiveDepthPolicy {
     /// becomes a reprobe candidate. `0` means "never sampled" (which,
     /// once `total_cycles >= FULL_REPROBE_INTERVAL`, also reads as
     /// aged-out, matching the under-seeded path). Indexed by `depth - 1`.
-    last_sampled_cycle: [u64; MAX_DEPTH as usize],
+    pub last_sampled_cycle: [u64; MAX_DEPTH as usize],
     /// The depth currently being used (and the depth the policy would
     /// commit to in `Full` state).
-    current_depth: u8,
+    pub current_depth: u8,
     /// State machine state.
-    state: AdaptiveState,
+    pub state: AdaptiveState,
     /// Rolling-window stats for the current state. Cleared on every
     /// state transition.
     window: WindowStats,
@@ -466,7 +468,7 @@ pub(crate) struct AdaptiveDepthPolicy {
     /// Depth to use during the next `Probe` or `NeighborProbe`. In
     /// `Reduced`→`Probe`, set to the depth we dropped from. In
     /// `Full`→`NeighborProbe`, set to a neighbor of `current_depth`.
-    probe_depth: u8,
+    pub probe_depth: u8,
     /// Average rate measured during the last `Reduced` burst — used as
     /// the comparison baseline when `Probe` exits.
     reduced_baseline_rate: f64,
@@ -475,7 +477,7 @@ pub(crate) struct AdaptiveDepthPolicy {
     probe_rate_ema: f64,
     /// Total cycles seen across the lifetime of this policy. Diagnostic
     /// only; included in `debug!` logs.
-    total_cycles: u64,
+    pub total_cycles: u64,
 }
 
 impl AdaptiveDepthPolicy {
@@ -509,7 +511,8 @@ impl AdaptiveDepthPolicy {
     /// Used in tests to exercise the bounds-clamping path; the engine's
     /// `run_mtp_cycle` skips `record_cycle` when adaptive
     /// is off so the same `pick_depth()` always returns the seed.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
     pub fn fixed(fixed_depth: u8) -> Self {
         Self::new(fixed_depth)
     }
@@ -698,7 +701,7 @@ impl AdaptiveDepthPolicy {
     /// Gating on freshness (under-seeded OR aged out by `FULL_REPROBE_INTERVAL`
     /// cycles) keeps the periodic drift reprobe alive while still letting this
     /// return `None` when a neighbor was recently sampled.
-    fn stale_neighbor(&self) -> Option<u8> {
+    pub fn stale_neighbor(&self) -> Option<u8> {
         let cur = self.current_depth;
         let mut candidates: Vec<u8> = Vec::with_capacity(2);
         if cur > MIN_DEPTH {
@@ -772,7 +775,7 @@ impl AdaptiveDepthPolicy {
         }
     }
 
-    fn enter_full(&mut self) {
+    pub fn enter_full(&mut self) {
         self.state = AdaptiveState::Full;
         self.window.clear();
         self.cycles_in_state = 0;
@@ -795,422 +798,5 @@ impl AdaptiveDepthPolicy {
         self.window.clear();
         self.cycles_in_state = 0;
         self.probe_rate_ema = 0.0;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    //! Pure-Rust unit tests for the adaptive depth policy.
-    //! No Metal, no MLX, no model load — these run in `cargo test
-    //! -p mlx-core --lib adaptive_depth`.
-    //!
-    //! IMPORTANT: the engine's `run_mtp_cycle` only ever
-    //! calls `record_cycle` with the depth `pick_depth()` returned. The
-    //! `drive_cycles` helper below enforces that contract; any test
-    //! that manually injects observations at a depth `pick_depth()`
-    //! did NOT return is testing a non-production code path and will
-    //! say so in its docstring.
-
-    use super::*;
-
-    /// Drive the policy for `n` cycles, always asking `pick_depth()`
-    /// for the depth and computing `(committed, wall_ns)` from the
-    /// caller-supplied closure. Mirrors the production loop in
-    /// the engine's `run_mtp_cycle` byte-for-byte.
-    fn drive_cycles(
-        p: &mut AdaptiveDepthPolicy,
-        n: u32,
-        mut make_stats: impl FnMut(u8) -> (u32, u64),
-    ) {
-        for _ in 0..n {
-            let depth = p.pick_depth();
-            let (committed, wall_ns) = make_stats(depth);
-            p.record_cycle(CycleStats {
-                depth,
-                committed,
-                wall_ns,
-            });
-        }
-    }
-
-    /// Total cycles required to finish exploration: 5 depths *
-    /// MIN_COLD_SAMPLES cycles each.
-    const EXPLORE_TOTAL: u32 = (MAX_DEPTH as u32) * MIN_COLD_SAMPLES;
-
-    #[test]
-    fn expected_value_gate_stops_low_value_next_depth() {
-        let mut p = ExpectedValueDepthPolicy::new(3);
-        p.base_depth = 1;
-        p.accept_ewma = [0.70, 0.30, 0.10, 0.05, 0.05];
-        p.min_extra_accept_probability = 0.30;
-        p.draft_cost_s = 0.0;
-        p.extra_verify_cost_s = 0.0;
-
-        let decision = p.should_continue_after_draft(1, 3, DraftMetrics::default());
-        assert!(
-            !decision.continue_drafting,
-            "low D2 expected value should stop after D1"
-        );
-    }
-
-    #[test]
-    fn expected_value_gate_continues_high_value_next_depth() {
-        let mut p = ExpectedValueDepthPolicy::new(3);
-        p.base_depth = 1;
-        p.accept_ewma = [0.95, 0.80, 0.50, 0.10, 0.05];
-        p.min_extra_accept_probability = 0.30;
-        p.draft_cost_s = 0.0;
-        p.extra_verify_cost_s = 0.0;
-        p.allow_deepen = true;
-
-        let decision = p.should_continue_after_draft(1, 3, DraftMetrics::default());
-        assert!(
-            decision.continue_drafting,
-            "high D2 expected value should continue past D1"
-        );
-    }
-
-    #[test]
-    fn expected_value_observe_updates_attempted_slots_only() {
-        let mut p = ExpectedValueDepthPolicy::new(3);
-        p.ewma_alpha = 0.5;
-        p.accept_ewma = [0.50, 0.50, 0.50, 0.50, 0.50];
-
-        p.observe(2, 1);
-        assert!((p.accept_ewma[0] - 0.75).abs() < 1e-9);
-        assert!((p.accept_ewma[1] - 0.25).abs() < 1e-9);
-        assert!((p.accept_ewma[2] - 0.50).abs() < 1e-9);
-    }
-
-    /// Cold-start: first MIN_COLD_SAMPLES samples per depth use a
-    /// cumulative mean, not EMA. Verify the rate stored is the exact
-    /// mean. Drives the policy directly (bypassing `pick_depth`) since
-    /// we want to exercise the cumulative-mean math at a single depth.
-    #[test]
-    fn cold_start_uses_cumulative_mean() {
-        let mut p = AdaptiveDepthPolicy::new(3);
-        p.record_cycle(CycleStats {
-            depth: 3,
-            committed: 4,
-            wall_ns: 40_000_000, // 100 tps
-        });
-        p.record_cycle(CycleStats {
-            depth: 3,
-            committed: 4,
-            wall_ns: 20_000_000, // 200 tps
-        });
-        let ema_idx = 2; // depth 3
-        assert!(
-            (p.rate_ema[ema_idx] - 150.0).abs() < 1e-6,
-            "expected cumulative mean 150.0, got {}",
-            p.rate_ema[ema_idx]
-        );
-        assert_eq!(p.sample_count[ema_idx], MIN_COLD_SAMPLES);
-    }
-
-    /// Bootstrap: the policy must spend `EXPLORE_TOTAL` cycles in
-    /// `Explore` and visit every depth in `{1..=5}` before entering
-    /// `Full`. The policy is driven entirely via `pick_depth()`, never
-    /// manually fed unpicked depths.
-    #[test]
-    fn explore_visits_every_depth_then_enters_full() {
-        let mut p = AdaptiveDepthPolicy::new(3);
-        assert_eq!(p.state, AdaptiveState::Explore);
-
-        // Drive exactly the explore-burst length with a non-trivial
-        // rate function (rate increases with depth ⇒ depth 5 wins).
-        drive_cycles(&mut p, EXPLORE_TOTAL, |d| (d as u32 + 1, 30_000_000));
-
-        // After exploration: every depth has MIN_COLD_SAMPLES samples
-        // and the policy entered Full at the best-rate depth.
-        for d in MIN_DEPTH..=MAX_DEPTH {
-            assert_eq!(
-                p.sample_count[(d - 1) as usize],
-                MIN_COLD_SAMPLES,
-                "depth {d} should have {MIN_COLD_SAMPLES} samples after exploration",
-            );
-        }
-        assert_eq!(p.state, AdaptiveState::Full);
-        // Higher depth ⇒ higher rate (committed = depth+1, wall same)
-        // ⇒ depth 5 wins.
-        assert_eq!(p.current_depth, MAX_DEPTH);
-    }
-
-    /// State transition: after exploration, `Full` → `Reduced` when
-    /// rolling acceptance over a full window falls below 0.75.
-    /// **Production flow only.**
-    #[test]
-    fn full_to_reduced_on_low_acceptance() {
-        let mut p = AdaptiveDepthPolicy::new(3);
-        // Exploration with low acceptance (committed = 2 = 1 accepted
-        // draft + 1 residual) regardless of depth. Rate ~constant.
-        drive_cycles(&mut p, EXPLORE_TOTAL, |_d| (2, 30_000_000));
-        assert_eq!(p.state, AdaptiveState::Full);
-        // Now Full with low acceptance — window should fill and drop.
-        drive_cycles(&mut p, STATE_WINDOW as u32, |_d| (2, 30_000_000));
-        assert_eq!(p.state, AdaptiveState::Reduced);
-        assert_eq!(p.pick_depth(), MIN_DEPTH);
-        // probe_depth = the depth we dropped from. Since exploration
-        // saw uniform rates, hill-climb keeps current_depth at the
-        // first-tied winner — depth 1 in this case (lowest depth
-        // with rate equal to the others). Either way it's in [1, 5].
-        assert!((MIN_DEPTH..=MAX_DEPTH).contains(&p.probe_depth));
-    }
-
-    /// `Full` stays in `Full` when acceptance is good.
-    #[test]
-    fn full_stays_full_on_good_acceptance() {
-        let mut p = AdaptiveDepthPolicy::new(3);
-        drive_cycles(&mut p, EXPLORE_TOTAL, |d| (d as u32 + 1, 30_000_000));
-        let pre_state = p.state;
-        // A few more cycles at full-accept — should stay in Full
-        // until the FULL_REPROBE_INTERVAL fires (which only switches
-        // to NeighborProbe momentarily).
-        drive_cycles(&mut p, STATE_WINDOW as u32, |d| (d as u32 + 1, 30_000_000));
-        assert_eq!(pre_state, AdaptiveState::Full);
-        assert!(matches!(
-            p.state,
-            AdaptiveState::Full | AdaptiveState::NeighborProbe
-        ));
-    }
-
-    /// State transition: `Reduced` → `Probe` after the burst, then
-    /// `Probe` → `Reduced` if the probe's rate is worse than the
-    /// reduced baseline. **Production flow only.**
-    #[test]
-    fn reduced_to_probe_and_back_when_probe_loses() {
-        let mut p = AdaptiveDepthPolicy::new(3);
-        // Bad-acceptance exploration ⇒ Full at some depth.
-        drive_cycles(&mut p, EXPLORE_TOTAL, |_d| (2, 30_000_000));
-        // Drive Full → Reduced.
-        drive_cycles(&mut p, STATE_WINDOW as u32, |_d| (2, 30_000_000));
-        assert_eq!(p.state, AdaptiveState::Reduced);
-
-        // Reduced burst: pick_depth() returns MIN_DEPTH=1; deliver a
-        // FAST rate (200 tps) to make Reduced look good.
-        drive_cycles(&mut p, REDUCED_CYCLES_BEFORE_PROBE, |_d| {
-            (2, 10_000_000) // 200 tps
-        });
-        assert_eq!(p.state, AdaptiveState::Probe);
-
-        // Probe burst: pick_depth() returns probe_depth. Deliver a
-        // SLOW rate (25 tps) so the probe loses vs. the 200 tps
-        // baseline ⇒ revert to Reduced.
-        drive_cycles(&mut p, PROBE_CYCLES, |_d| (2, 80_000_000));
-        assert_eq!(
-            p.state,
-            AdaptiveState::Reduced,
-            "probe lost → back to reduced"
-        );
-    }
-
-    /// State transition: `Probe` → `Full` when the probe rate exceeds
-    /// the Reduced baseline. **Production flow only.**
-    #[test]
-    fn probe_to_full_when_probe_wins() {
-        let mut p = AdaptiveDepthPolicy::new(3);
-        drive_cycles(&mut p, EXPLORE_TOTAL, |_d| (2, 30_000_000));
-        drive_cycles(&mut p, STATE_WINDOW as u32, |_d| (2, 30_000_000));
-        assert_eq!(p.state, AdaptiveState::Reduced);
-
-        // Reduced is SLOW (50 tps baseline).
-        drive_cycles(&mut p, REDUCED_CYCLES_BEFORE_PROBE, |_d| {
-            (2, 40_000_000) // 50 tps
-        });
-        assert_eq!(p.state, AdaptiveState::Probe);
-
-        // Probe is FAST (200 tps).
-        drive_cycles(&mut p, PROBE_CYCLES, |_d| (4, 20_000_000));
-        assert_eq!(p.state, AdaptiveState::Full);
-    }
-
-    /// The policy must be able to discover a non-seed depth as the
-    /// optimum, driven entirely through the production
-    /// `pick_depth()`→`record_cycle()` loop. Bound the acceptance to
-    /// "good" so we stay out of Reduced and let Explore + NeighborProbe
-    /// do their job.
-    ///
-    /// Setup: rate is monotonically increasing in depth. Seed = 1
-    /// (intentionally the worst). The policy must discover depth 5
-    /// is the optimum.
-    #[test]
-    fn discovers_non_seed_best_depth_via_production_flow() {
-        let mut p = AdaptiveDepthPolicy::new(1);
-        // committed = depth + 1 (full accept), wall_ns constant ⇒
-        // rate proportional to (depth + 1). Higher depth wins.
-        drive_cycles(&mut p, EXPLORE_TOTAL + 4, |d| (d as u32 + 1, 30_000_000));
-        assert_eq!(p.state, AdaptiveState::Full);
-        assert_eq!(
-            p.current_depth, MAX_DEPTH,
-            "production flow with monotone-in-depth rate must discover MAX_DEPTH"
-        );
-    }
-
-    /// Periodic `NeighborProbe` fires after `FULL_REPROBE_INTERVAL`
-    /// cycles in `Full` *when a neighbor is under-seeded*, and pushes
-    /// fresh observations through that neighbor's EMA.
-    ///
-    /// Under the age-based `stale_neighbor` rule, under-seeded is still a
-    /// trigger AND ranks ahead of a merely-aged neighbor. We hand-seed
-    /// the policy into `Full` at depth 3 with the upper neighbor (depth
-    /// 4) left under-seeded. The lower neighbor (depth 2) is seeded; by
-    /// the time the interval fires it has also aged out (it is never
-    /// re-sampled in `Full`), but the under-seeded-first tie-break makes
-    /// depth 4 the unambiguous probe target regardless.
-    #[test]
-    fn full_launches_neighbor_probe_at_interval() {
-        let mut p = AdaptiveDepthPolicy::new(3);
-        // Seed depths 1,2,3 (and 5) to the seeding bar but leave the
-        // upper neighbor (depth 4) under-seeded so a reprobe is owed.
-        for d in [MIN_DEPTH, 2, 3, MAX_DEPTH] {
-            p.sample_count[(d - 1) as usize] = MIN_COLD_SAMPLES;
-            p.rate_ema[(d - 1) as usize] = 100.0;
-        }
-        // Depth 4 stays at 0 samples (the stale neighbor). Make sure
-        // the hill-climb keeps `current_depth` at 3 by giving it the
-        // strictly-best rate among seeded depths.
-        p.rate_ema[(3 - 1) as usize] = 200.0;
-        p.current_depth = 3;
-        p.enter_full();
-        let cur_before = p.current_depth;
-        assert_eq!(cur_before, 3);
-
-        // Drive `FULL_REPROBE_INTERVAL` cycles in Full. We should
-        // enter NeighborProbe at least once.
-        let mut entered_probe = false;
-        let mut probe_target = None;
-        for _ in 0..(FULL_REPROBE_INTERVAL + NEIGHBOR_PROBE_CYCLES + 4) {
-            let d = p.pick_depth();
-            // Full accept (committed = depth + 1) keeps acceptance at
-            // 1.0 so the policy never drops to Reduced before the
-            // reprobe interval fires.
-            p.record_cycle(CycleStats {
-                depth: d,
-                committed: (d as u32) + 1,
-                wall_ns: 30_000_000,
-            });
-            if p.state == AdaptiveState::NeighborProbe {
-                entered_probe = true;
-                probe_target = Some(p.pick_depth());
-            }
-        }
-        assert!(
-            entered_probe,
-            "NeighborProbe must fire within FULL_REPROBE_INTERVAL + buffer cycles when a neighbor is under-seeded"
-        );
-        // The under-seeded neighbor (depth 4) must be the probe target.
-        assert_eq!(
-            probe_target,
-            Some(4),
-            "the stale (under-seeded) neighbor must be the reprobe target"
-        );
-    }
-
-    /// Else-branch reachable: `stale_neighbor` returns `None` (and so
-    /// `maybe_full_transition` takes its "both neighbors fresh enough"
-    /// branch) when both in-range neighbors are well-seeded AND were
-    /// sampled recently (within the last `FULL_REPROBE_INTERVAL`
-    /// cycles). Proves a recently-sampled, well-seeded neighbor is NOT a
-    /// reprobe candidate, so the else-branch is live.
-    ///
-    /// Hand-seeds the per-depth state and calls `stale_neighbor`
-    /// directly (the "both fresh" configuration is unreachable via the
-    /// production Explore sweep, which leaves the current depth's
-    /// neighbors un-sampled in `Full`).
-    #[test]
-    fn stale_neighbor_none_when_neighbors_seeded_and_fresh() {
-        let mut p = AdaptiveDepthPolicy::new(3);
-        p.current_depth = 3;
-        // Both neighbors (depths 2 and 4) seeded to the bar...
-        for d in MIN_DEPTH..=MAX_DEPTH {
-            p.sample_count[(d - 1) as usize] = MIN_COLD_SAMPLES;
-        }
-        // ...and freshly sampled: their last-sampled cycle equals the
-        // current cycle count, so age == 0 < FULL_REPROBE_INTERVAL.
-        p.total_cycles = 100;
-        p.last_sampled_cycle[(2 - 1) as usize] = p.total_cycles;
-        p.last_sampled_cycle[(4 - 1) as usize] = p.total_cycles;
-
-        assert_eq!(
-            p.stale_neighbor(),
-            None,
-            "stale_neighbor must return None when both neighbors are well-seeded AND freshly sampled"
-        );
-    }
-
-    /// Drift reprobe restored. With every depth seeded to
-    /// `MIN_COLD_SAMPLES`, the policy enters `Full` at depth 3 and runs
-    /// constant-rate, full-accept cycles at depth 3 only. The neighbors
-    /// (depths 2 and 4) therefore go un-sampled, and once they age out by
-    /// `>= FULL_REPROBE_INTERVAL` cycles the periodic drift `NeighborProbe`
-    /// MUST fire — this fails under a count-only filter (which never
-    /// re-fires once every depth saturates at `MIN_COLD_SAMPLES`).
-    /// Acceptance is kept maximal (committed = depth + 1) so the policy
-    /// never drops to `Reduced` before the reprobe fires.
-    #[test]
-    fn full_relaunches_neighbor_probe_on_drift() {
-        let mut p = AdaptiveDepthPolicy::new(3);
-        // Seed every depth to the bar; make depth 3 the strict winner so
-        // the hill-climb pins current_depth at 3 (its neighbors are the
-        // ones that drift).
-        for d in MIN_DEPTH..=MAX_DEPTH {
-            p.sample_count[(d - 1) as usize] = MIN_COLD_SAMPLES;
-            p.rate_ema[(d - 1) as usize] = 100.0;
-        }
-        p.rate_ema[(3 - 1) as usize] = 200.0;
-        p.current_depth = 3;
-        p.enter_full();
-
-        // Run depth-3-only cycles past the reprobe interval. Neighbors 2
-        // and 4 are never re-sampled ⇒ they age out ⇒ drift reprobe.
-        let mut entered_probe = false;
-        for _ in 0..(FULL_REPROBE_INTERVAL + NEIGHBOR_PROBE_CYCLES + 4) {
-            let d = p.pick_depth();
-            p.record_cycle(CycleStats {
-                depth: d,
-                committed: (d as u32) + 1,
-                wall_ns: 30_000_000,
-            });
-            if p.state == AdaptiveState::NeighborProbe {
-                entered_probe = true;
-            }
-        }
-        assert!(
-            entered_probe,
-            "drift reprobe must fire: aged-out neighbors trigger a NeighborProbe even when every depth is seeded to MIN_COLD_SAMPLES"
-        );
-    }
-
-    /// Bounds: `pick_depth` always returns a value in
-    /// `[MIN_DEPTH, MAX_DEPTH]` across every state.
-    #[test]
-    fn pick_depth_in_bounds() {
-        let mut p = AdaptiveDepthPolicy::new(99);
-        assert!((MIN_DEPTH..=MAX_DEPTH).contains(&p.pick_depth()));
-        // Drive many cycles through real production flow.
-        drive_cycles(&mut p, EXPLORE_TOTAL + 50, |d| {
-            // Mix of good and bad cycles so we exercise all branches.
-            if (d as u32).is_multiple_of(2) {
-                (d as u32 + 1, 30_000_000) // full accept
-            } else {
-                (2, 30_000_000) // mostly reject
-            }
-        });
-        assert!((MIN_DEPTH..=MAX_DEPTH).contains(&p.pick_depth()));
-    }
-
-    /// Fixed-depth helper bounds-clamps the input; the seed is the
-    /// initial `current_depth`, but exploration will still run on the
-    /// first record (production callers pin `mtp_adaptive_depth=false`
-    /// to skip exploration entirely).
-    #[test]
-    fn fixed_constructor_clamps() {
-        let p = AdaptiveDepthPolicy::fixed(0);
-        // In Explore state, `pick_depth()` returns `explore_depth`
-        // which starts at MIN_DEPTH.
-        assert_eq!(p.pick_depth(), MIN_DEPTH);
-        let p = AdaptiveDepthPolicy::fixed(7);
-        assert_eq!(p.pick_depth(), MIN_DEPTH);
-        assert_eq!(p.current_depth, MAX_DEPTH);
     }
 }

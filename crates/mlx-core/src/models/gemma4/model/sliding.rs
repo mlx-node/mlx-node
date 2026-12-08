@@ -2,34 +2,6 @@
 
 use super::*;
 
-/// Classification of the prefix-cache decision made from a
-/// [`Gemma4Inner::verify_cache_prefix`] return value plus the incoming
-/// token count.
-///
-/// Test-only mirror of the reset-or-reuse branch
-/// `engine::session::chat_turn_core` takes from this backend's
-/// `verify_cache_prefix` return, so the "exact-match routes to miss"
-/// invariant can be pinned without a loaded Gemma4 model. Any change to the
-/// inlined production branch MUST be mirrored here or
-/// `prefix_cache_decision_tests` ceases to guard the real code.
-#[cfg(test)]
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub(crate) enum PrefixCacheDecision {
-    /// Strict-extend hit: the new prompt begins with the cached prefix
-    /// and carries additional delta tokens. Warm-reuse safe: skip the
-    /// cached prefix and prefill only the tail.
-    StrictExtendHit,
-    /// Cache miss — covers three sub-cases that all dispatch through
-    /// the same `reset_caches_sync` + `init_caches_sync` + full-prefill
-    /// branch:
-    /// * `cached_prefix_len == 0` (no prior cache or verifier rejected
-    ///   the prefix overlap for any reason).
-    /// * `cached_prefix_len == tokens_len` (exact-match) — routed to
-    ///   miss because Gemma4 has no snapshot of final-step logits and
-    ///   no cheap rewind primitive for its sliding-window cache.
-    Miss,
-}
-
 /// Which entry an over-limit [`trim_gemma4_sliding_prefix_checkpoints`] evicts.
 ///
 /// Both arms move the same observable — the depth a later turn resumes from —
@@ -38,7 +10,7 @@ pub(crate) enum PrefixCacheDecision {
 /// ([`Gemma4Inner::gemma4_sliding_cold_ladder_wanted`]). Retention and the
 /// published rung set must not disagree about whether this is a persist turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Gemma4SlidingRetentionPolicy {
+pub enum Gemma4SlidingRetentionPolicy {
     /// The victim order this store used before anchor rungs existed: the first
     /// entry that is not an image-protected prompt boundary, i.e. the OLDEST
     /// (shallowest) text checkpoint.
@@ -70,13 +42,13 @@ pub(super) enum Gemma4SlidingRetentionPolicy {
 /// The anchor rung grid, inline so [`Gemma4SlidingRetentionCaps`] stays `Copy`
 /// and every consumer reads the SAME grid without an allocation or a borrow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) struct Gemma4SlidingAnchorRungs {
+pub struct Gemma4SlidingAnchorRungs {
     rungs: [u32; GEMMA4_SLIDING_ANCHOR_MAX_RUNGS],
-    pub(super) len: usize,
+    pub len: usize,
 }
 
 impl Gemma4SlidingAnchorRungs {
-    pub(super) fn from_slice(rungs: &[u32]) -> Self {
+    pub fn from_slice(rungs: &[u32]) -> Self {
         let mut inline = Self::default();
         for &rung in rungs.iter().take(GEMMA4_SLIDING_ANCHOR_MAX_RUNGS) {
             inline.rungs[inline.len] = rung;
@@ -85,11 +57,11 @@ impl Gemma4SlidingAnchorRungs {
         inline
     }
 
-    pub(super) fn as_slice(&self) -> &[u32] {
+    pub fn as_slice(&self) -> &[u32] {
         &self.rungs[..self.len]
     }
 
-    pub(super) fn contains(&self, boundary: u32) -> bool {
+    pub fn contains(&self, boundary: u32) -> bool {
         self.as_slice().contains(&boundary)
     }
 }
@@ -110,13 +82,13 @@ impl Gemma4SlidingAnchorRungs {
 /// checkpoints draw on ONE physical budget, so the overrun comes straight out
 /// of the pool and the weights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) struct Gemma4SlidingCheckpointBytes {
-    pub(super) full_window_bytes: u64,
+pub struct Gemma4SlidingCheckpointBytes {
+    pub full_window_bytes: u64,
     window_tokens: u32,
 }
 
 impl Gemma4SlidingCheckpointBytes {
-    pub(super) fn for_config(config: &Gemma4Config) -> Self {
+    pub fn for_config(config: &Gemma4Config) -> Self {
         Self {
             full_window_bytes: gemma4_sliding_checkpoint_estimated_bytes(config),
             window_tokens: config.sliding_window.max(0) as u32,
@@ -127,7 +99,7 @@ impl Gemma4SlidingCheckpointBytes {
     /// a geometry with no sliding state at all (all-global, or window 0), which
     /// is also what disables the byte cap in
     /// [`trim_gemma4_sliding_prefix_checkpoints`] — there is nothing to bound.
-    pub(super) fn at(&self, boundary_tokens: u32) -> u64 {
+    pub fn at(&self, boundary_tokens: u32) -> u64 {
         if self.window_tokens == 0 {
             return 0;
         }
@@ -138,7 +110,7 @@ impl Gemma4SlidingCheckpointBytes {
 
     /// Total for a retained set. Saturating: a bogus geometry must not wrap
     /// the sum into "fits".
-    pub(super) fn total<'a>(
+    pub fn total<'a>(
         &self,
         checkpoints: impl IntoIterator<Item = &'a Gemma4SlidingPrefixCheckpoint>,
     ) -> u64 {
@@ -165,20 +137,20 @@ impl Gemma4SlidingCheckpointBytes {
 /// produces is MARKED an anchor, and whether retention then defers it must be
 /// three readings of one fact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Gemma4SlidingRetentionCaps {
-    pub(super) limit: usize,
-    pub(super) policy: Gemma4SlidingRetentionPolicy,
-    pub(super) anchors: Gemma4SlidingAnchorRungs,
+pub struct Gemma4SlidingRetentionCaps {
+    pub limit: usize,
+    pub policy: Gemma4SlidingRetentionPolicy,
+    pub anchors: Gemma4SlidingAnchorRungs,
     /// Per-entry byte cost, so retention can bound the set in BYTES and not
     /// only in entries.
     ///
     /// Carried on BOTH arms: `policy`, not a zeroed cost model, is what keeps the
     /// byte cap off a persistence-OFF turn.
-    pub(super) bytes: Gemma4SlidingCheckpointBytes,
+    pub bytes: Gemma4SlidingCheckpointBytes,
 }
 
 impl Gemma4SlidingRetentionCaps {
-    pub(super) fn pre_ladder(limit: usize, bytes: Gemma4SlidingCheckpointBytes) -> Self {
+    pub fn pre_ladder(limit: usize, bytes: Gemma4SlidingCheckpointBytes) -> Self {
         Self {
             limit,
             policy: Gemma4SlidingRetentionPolicy::PreLadder,
@@ -187,7 +159,7 @@ impl Gemma4SlidingRetentionCaps {
         }
     }
 
-    pub(super) fn ladder(
+    pub fn ladder(
         limit: usize,
         anchors: Gemma4SlidingAnchorRungs,
         bytes: Gemma4SlidingCheckpointBytes,
@@ -202,7 +174,7 @@ impl Gemma4SlidingRetentionCaps {
 
     /// Whether this turn publishes and defers anchor rungs — the one predicate,
     /// read by the publish seam and the retention seam alike.
-    pub(super) fn wants_ladder(&self) -> bool {
+    pub fn wants_ladder(&self) -> bool {
         self.policy == Gemma4SlidingRetentionPolicy::Ladder
     }
 }
@@ -211,11 +183,12 @@ impl Gemma4SlidingRetentionCaps {
 /// publishing step needs to know about it. Produced only by
 /// [`gemma4_sliding_decode_boundary_plan`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(test)]
-pub(super) struct Gemma4SlidingDecodeBoundary {
-    pub(super) prefix_len: u32,
-    pub(super) block_size: u32,
-    pub(super) checkpoint_interval: u32,
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub struct Gemma4SlidingDecodeBoundary {
+    pub prefix_len: u32,
+    pub block_size: u32,
+    pub checkpoint_interval: u32,
     /// Trace-only: whether this boundary is one of the turn's anchor rungs.
     ///
     /// Named differently from the stored entry's `cold_anchor_rung` on purpose.
@@ -224,17 +197,17 @@ pub(super) struct Gemma4SlidingDecodeBoundary {
     /// `gemma4_sliding_anchor_flag_has_exactly_one_writer` — and a second field
     /// spelled the same way would both blunt that guard and invite someone to
     /// route this value into the store. This one only ever reaches a trace line.
-    pub(super) on_anchor_rung: bool,
+    pub on_anchor_rung: bool,
 }
 
 /// Scheduler-owned paged sliding-group checkpoint. These K/V arrays come
 /// directly from the grouped sliding adapters and can be reinstalled without
 /// constructing the legacy flat rotating-cache lane.
 #[derive(Clone)]
-pub(super) struct Gemma4GroupedSlidingColdCheckpoint {
-    pub(super) boundary: u32,
-    pub(super) tokens: Vec<u32>,
-    pub(super) layer_kv: Vec<(MxArray, MxArray)>,
+pub struct Gemma4GroupedSlidingColdCheckpoint {
+    pub boundary: u32,
+    pub tokens: Vec<u32>,
+    pub layer_kv: Vec<(MxArray, MxArray)>,
 }
 
 /// Select the deepest scheduler snapshot covered by the persisted full-K/V
@@ -247,8 +220,9 @@ pub(super) struct Gemma4GroupedSlidingColdCheckpoint {
 /// is still present in the live sliding window. Reading it here is exact (the
 /// adapter addresses absolute token ranges), and returning `None` once it has
 /// rotated out preserves the fail-closed full+sliding restore contract.
-#[cfg(test)]
-pub(super) fn resolve_grouped_sliding_cold_checkpoint(
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn resolve_grouped_sliding_cold_checkpoint(
     checkpoints: Option<&VecDeque<Gemma4GroupedSlidingColdCheckpoint>>,
     anchors: &[u32],
     frontier: u32,
@@ -325,72 +299,14 @@ pub(super) struct Gemma4VlmTurnPreparation {
     pub(super) extra_keys_per_block: Vec<Vec<u64>>,
 }
 
-/// Test fixture for the retired private sliding-state capture policy. The active
-/// scheduler captures grouped sliding state directly from the KV coordinator;
-/// this fixture remains only to pin the media safety rule independently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(test)]
-pub(super) struct Gemma4SlidingColdCaptureContext<'a> {
-    prompt_len: u32,
-    image_token_positions: &'a [(u32, u64)],
-    media: Gemma4SlidingColdCaptureMedia,
+pub struct Gemma4VlmPrefixPolicy {
+    pub unified_boundary_safe: bool,
+    pub require_exact_checkpoint: bool,
+    pub may_replay_leading_text: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(test)]
-enum Gemma4SlidingColdCaptureMedia {
-    Text,
-    PureImage,
-}
-
-#[cfg(test)]
-impl<'a> Gemma4SlidingColdCaptureContext<'a> {
-    pub(super) fn text(prompt_len: u32, image_token_positions: &'a [(u32, u64)]) -> Self {
-        Self {
-            prompt_len,
-            image_token_positions,
-            media: Gemma4SlidingColdCaptureMedia::Text,
-        }
-    }
-
-    pub(super) fn pure_image(prompt_len: u32, image_token_positions: &'a [(u32, u64)]) -> Self {
-        Self {
-            prompt_len,
-            image_token_positions,
-            media: Gemma4SlidingColdCaptureMedia::PureImage,
-        }
-    }
-
-    /// First boundary this capture mode may persist.
-    ///
-    /// Text behavior stays byte-for-byte conservative: a generic text turn that
-    /// still carries image lineage remains unsupported, matching the old blanket
-    /// media guard. A native pure-image turn must anchor strictly after every
-    /// expanded image placeholder. `checked_add` makes an unrepresentable
-    /// exclusive endpoint fail closed.
-    pub(super) fn minimum_safe_boundary(self) -> Option<u32> {
-        match self.media {
-            Gemma4SlidingColdCaptureMedia::Text => {
-                self.image_token_positions.is_empty().then_some(0)
-            }
-            Gemma4SlidingColdCaptureMedia::PureImage => self
-                .image_token_positions
-                .iter()
-                .map(|(position, _)| *position)
-                .max()?
-                .checked_add(1),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Gemma4VlmPrefixPolicy {
-    pub(super) unified_boundary_safe: bool,
-    pub(super) require_exact_checkpoint: bool,
-    pub(super) may_replay_leading_text: bool,
-}
-
-pub(super) fn gemma4_vlm_prefix_policy(
+pub fn gemma4_vlm_prefix_policy(
     candidate_cached_prefix_len: u32,
     first_image_position: Option<u32>,
     unified_overlay_last_image_exclusive: Option<u32>,
@@ -413,7 +329,7 @@ pub(super) fn gemma4_vlm_prefix_policy(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn gemma4_vlm_prefill_chunk_end(
+pub fn gemma4_vlm_prefill_chunk_end(
     pass1_position: u32,
     pass1_end: u32,
     configured_chunk_size: i32,
@@ -456,8 +372,9 @@ pub(super) struct Gemma4PagedTurnPreparation {
     pub(super) sliding_primed_prefix_len: u32,
 }
 
-#[cfg(test)]
-pub(super) fn compute_gemma4_paged_prefix_block_hash(
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn compute_gemma4_paged_prefix_block_hash(
     tokens: &[u32],
     prefix_len: u32,
     block_size: u32,
@@ -473,7 +390,7 @@ pub(super) fn compute_gemma4_paged_prefix_block_hash(
     )
 }
 
-pub(super) fn compute_gemma4_paged_prefix_block_hash_with_keys(
+pub fn compute_gemma4_paged_prefix_block_hash_with_keys(
     tokens: &[u32],
     prefix_len: u32,
     block_size: u32,
@@ -610,33 +527,11 @@ pub(super) fn restore_gemma4_sliding_caches(
     Ok(Some(caches))
 }
 
-/// Test-only helper: decide what to do given the verifier's answer and
-/// the incoming prompt length. Exact-match (`cached_prefix_len ==
-/// tokens_len`) and zero-length prefix both route to
-/// [`PrefixCacheDecision::Miss`].
-///
-/// Mirrors the engine session core's reset-or-reuse branch over this
-/// backend's `verify_cache_prefix` return
-/// (`engine::session::chat_turn_core`); lifting it out keeps the
-/// invariant pinnable without loading a real Gemma4 model.
-#[cfg(test)]
-#[inline]
-pub(crate) fn classify_prefix_cache_decision(
-    cached_prefix_len: usize,
-    tokens_len: usize,
-) -> PrefixCacheDecision {
-    if cached_prefix_len > 0 && cached_prefix_len < tokens_len {
-        PrefixCacheDecision::StrictExtendHit
-    } else {
-        PrefixCacheDecision::Miss
-    }
-}
-
 /// Default prefill chunk size (tokens per chunk).
 /// Note: mlx-lm uses 2048 but the first eval triggers Metal shader compilation
 /// which can GPU-timeout with very large graphs. Using 512 keeps individual
 /// command buffers under Metal's timeout limit.
-pub(crate) const GEMMA4_PREFILL_STEP_SIZE: i64 = 512;
+pub const GEMMA4_PREFILL_STEP_SIZE: i64 = 512;
 
 fn parse_gemma4_sliding_checkpoint_limit(value: &str) -> Option<usize> {
     let value = value.trim();
@@ -655,7 +550,7 @@ fn gemma4_sliding_checkpoint_limit_override() -> Option<usize> {
     })
 }
 
-pub(super) fn gemma4_sliding_prefix_checkpoint_limit_for_override(
+pub fn gemma4_sliding_prefix_checkpoint_limit_for_override(
     config: &Gemma4Config,
     block_size: u32,
     override_limit: Option<usize>,
@@ -684,7 +579,7 @@ pub(super) fn gemma4_sliding_prefix_checkpoint_limit_for_override(
     logical_limit.min(usize::try_from(memory_limit).unwrap_or(usize::MAX))
 }
 
-pub(super) fn gemma4_sliding_checkpoint_estimated_bytes(config: &Gemma4Config) -> u64 {
+pub fn gemma4_sliding_checkpoint_estimated_bytes(config: &Gemma4Config) -> u64 {
     let physical_sliding_layers = (0..config.num_hidden_layers.max(0) as usize)
         .filter(|&layer_idx| {
             config.is_sliding_layer(layer_idx) && !config.is_kv_shared_layer(layer_idx)
@@ -711,7 +606,7 @@ pub(super) fn gemma4_sliding_checkpoint_estimated_bytes(config: &Gemma4Config) -
 /// `sliding_sidecar::payload_tokens` writes. Sizing every entry at a FULL
 /// window (what [`gemma4_sliding_checkpoint_estimated_bytes`] does) makes a
 /// sub-window rung look as expensive as a deep one.
-pub(super) fn gemma4_sliding_checkpoint_estimated_bytes_at(
+pub fn gemma4_sliding_checkpoint_estimated_bytes_at(
     config: &Gemma4Config,
     boundary_tokens: u32,
 ) -> u64 {
@@ -730,7 +625,7 @@ pub(super) fn gemma4_sliding_checkpoint_estimated_bytes_at(
 /// Pure function of `(config, block_size, base_limit)`: the same grid every
 /// turn and every process, which is the whole point (see
 /// [`GEMMA4_SLIDING_ANCHOR_RATIO`]).
-pub(super) fn gemma4_sliding_cold_anchor_rungs(
+pub fn gemma4_sliding_cold_anchor_rungs(
     config: &Gemma4Config,
     block_size: u32,
     base_limit: usize,
@@ -758,7 +653,7 @@ pub(super) fn gemma4_sliding_cold_anchor_rungs(
     rungs
 }
 
-pub(super) fn gemma4_sliding_retention_caps_for_override(
+pub fn gemma4_sliding_retention_caps_for_override(
     config: &Gemma4Config,
     block_size: u32,
     want_ladder: bool,
@@ -784,7 +679,7 @@ pub(super) fn gemma4_sliding_retention_caps_for_override(
 /// Retention for this turn. `want_ladder` is
 /// [`gemma4_sliding_cold_ladder_wanted`] — the SAME predicate that decides
 /// whether anchor rungs are published, so the two cannot disagree.
-pub(super) fn gemma4_sliding_retention_caps(
+pub fn gemma4_sliding_retention_caps(
     config: &Gemma4Config,
     block_size: u32,
     want_ladder: bool,
@@ -800,7 +695,7 @@ pub(super) fn gemma4_sliding_retention_caps(
 /// Whether this turn's cold tier consumes grouped sliding checkpoints. The
 /// scheduler publisher and finalizer use the same predicate so a turn without
 /// a SlidingWindow sidecar never retains state that cannot be restored.
-pub(super) fn gemma4_sliding_cold_ladder_wanted(cold: Option<&ColdTierContext>) -> bool {
+pub fn gemma4_sliding_cold_ladder_wanted(cold: Option<&ColdTierContext>) -> bool {
     cold.and_then(|cold| cold.sidecar_policy())
         .is_some_and(|policy| policy.group() == mlx_paged_attn::ColdGroup::SlidingWindow)
 }
@@ -812,7 +707,7 @@ pub(super) fn gemma4_sliding_cold_ladder_wanted(cold: Option<&ColdTierContext>) 
 /// the committed length on the speculative basis; the comparison is the same
 /// either way, which is what keeps the two settle bases bit-equal when
 /// committed == cursor.
-pub(super) fn gemma4_cold_rung_candidates(anchors: &[u32], frontier: u32) -> Vec<u32> {
+pub fn gemma4_cold_rung_candidates(anchors: &[u32], frontier: u32) -> Vec<u32> {
     anchors
         .iter()
         .copied()
@@ -821,7 +716,7 @@ pub(super) fn gemma4_cold_rung_candidates(anchors: &[u32], frontier: u32) -> Vec
 }
 
 /// Retention caps for a turn whose adapter carries `cold`.
-pub(super) fn gemma4_sliding_retention_caps_for_cold_tier(
+pub fn gemma4_sliding_retention_caps_for_cold_tier(
     config: &Gemma4Config,
     cold: Option<&ColdTierContext>,
     block_size: u32,
@@ -829,11 +724,9 @@ pub(super) fn gemma4_sliding_retention_caps_for_cold_tier(
     gemma4_sliding_retention_caps(config, block_size, gemma4_sliding_cold_ladder_wanted(cold))
 }
 
-#[cfg(test)]
-pub(super) fn gemma4_sliding_decode_checkpoint_interval(
-    config: &Gemma4Config,
-    block_size: u32,
-) -> u32 {
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn gemma4_sliding_decode_checkpoint_interval(config: &Gemma4Config, block_size: u32) -> u32 {
     if block_size == 0 {
         return 0;
     }
@@ -864,8 +757,9 @@ pub(super) fn gemma4_sliding_decode_checkpoint_interval(
 /// cadence, because publishing an extra checkpoint changes the retained set and
 /// therefore the depth a later warm turn resumes from, and that is observable
 /// in the emitted tokens.
-#[cfg(test)]
-pub(super) fn gemma4_sliding_decode_publishes_checkpoint(
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn gemma4_sliding_decode_publishes_checkpoint(
     prefix_len: u32,
     checkpoint_interval: u32,
     caps: Gemma4SlidingRetentionCaps,
@@ -883,11 +777,9 @@ pub(super) fn gemma4_sliding_decode_publishes_checkpoint(
 ///
 /// A cheap integer screen so the decode hot path can skip deriving `caps` on
 /// steps that cannot publish.
-#[cfg(test)]
-pub(super) fn gemma4_sliding_prefix_len_is_on_the_anchor_grid(
-    prefix_len: u32,
-    block_size: u32,
-) -> bool {
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn gemma4_sliding_prefix_len_is_on_the_anchor_grid(prefix_len: u32, block_size: u32) -> bool {
     if block_size == 0 || prefix_len == 0 {
         return false;
     }
@@ -915,8 +807,9 @@ pub(super) fn gemma4_sliding_prefix_len_is_on_the_anchor_grid(
 ///
 /// Ordering is deliberate: the cheap cadence/grid screens run BEFORE `caps` is
 /// derived, so a non-publishing step never pays the derivation.
-#[cfg(test)]
-pub(super) fn gemma4_sliding_decode_boundary_plan(
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn gemma4_sliding_decode_boundary_plan(
     config: &Gemma4Config,
     cold: Option<&ColdTierContext>,
     block_size: u32,
@@ -952,8 +845,9 @@ pub(super) fn gemma4_sliding_decode_boundary_plan(
 
 /// What the cold tier already holds at one capture candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(test)]
-pub(super) enum Gemma4ColdCaptureProbe<K> {
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub enum Gemma4ColdCaptureProbe<K> {
     /// The chain derives and nothing is on disk under it: capture here.
     Missing(K),
     /// The chain derives and the object is already on disk.
@@ -970,8 +864,9 @@ pub(super) enum Gemma4ColdCaptureProbe<K> {
 /// that found everything already written is a healthy saturated ladder, while a
 /// descent that could not derive a single chain has nothing on disk at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(test)]
-pub(super) enum Gemma4ColdCaptureSelection<C, K> {
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub enum Gemma4ColdCaptureSelection<C, K> {
     /// Capture here. `skipped_persisted` deeper candidates were stepped past
     /// because the tier already holds them.
     Capture {
@@ -1000,8 +895,9 @@ pub(super) enum Gemma4ColdCaptureSelection<C, K> {
 /// The return is [`Gemma4ColdCaptureSelection`] rather than an
 /// `(Option<_>, usize)` pair so that an all-`Underivable` descent cannot reach
 /// the caller wearing an already-persisted count of zero.
-#[cfg(test)]
-pub(super) fn gemma4_select_cold_capture_candidate<C, K>(
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn gemma4_select_cold_capture_candidate<C, K>(
     candidates: impl IntoIterator<Item = C>,
     mut probe: impl FnMut(&C) -> Gemma4ColdCaptureProbe<K>,
 ) -> Gemma4ColdCaptureSelection<C, K> {
@@ -1032,8 +928,9 @@ pub(super) fn gemma4_select_cold_capture_candidate<C, K>(
 /// same break-at-the-first-underivable-block rule the restore's
 /// `deepest_backed_boundary` applies, so the two sides agree on which
 /// boundaries exist at all.
-#[cfg(test)]
-pub(super) fn gemma4_sliding_cold_sidecar_chain_key(
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn gemma4_sliding_cold_sidecar_chain_key(
     fingerprint: mlx_paged_attn::ColdCacheFingerprint,
     request_tokens: &[u32],
     extra_keys_per_block: &[Vec<u64>],
@@ -1090,8 +987,9 @@ pub(super) fn gemma4_sliding_cold_sidecar_chain_key(
 /// and the capture returns without trying anything shallower.
 ///
 /// Same rule as `qwen3_5::paged_forward::gdn_checkpoint_target`.
-#[cfg(test)]
-pub(super) fn gemma4_cold_restore_reachable_boundary(prompt_len: u32, block_size: u32) -> u32 {
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn gemma4_cold_restore_reachable_boundary(prompt_len: u32, block_size: u32) -> u32 {
     if block_size == 0 {
         return 0;
     }
@@ -1126,8 +1024,9 @@ pub(super) fn gemma4_cold_restore_reachable_boundary(prompt_len: u32, block_size
 /// caller contributes three adapter reads, and as a method on `Gemma4Inner` it
 /// would be reachable only from a loaded checkpoint on a GPU, i.e. from no test
 /// at all.
-#[cfg(test)]
-pub(super) fn gemma4_sliding_cold_capture_ceiling_blocks(
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn gemma4_sliding_cold_capture_ceiling_blocks(
     cold_captured_blocks: u32,
     request_tokens_len: usize,
     prompt_len: u32,
@@ -1180,8 +1079,9 @@ pub(super) fn gemma4_sliding_cold_capture_ceiling_blocks(
 ///    change every downstream GEMM's `M` and with it the tokens the turn emits
 ///    — on the persist side of a parity gate that compares persist against
 ///    no-persist, that is a failure either way.
-#[cfg(test)]
-pub(super) fn gemma4_cold_restore_tail_publish(
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn gemma4_cold_restore_tail_publish(
     prompt_len: u32,
     block_size: u32,
     caps: Gemma4SlidingRetentionCaps,
@@ -1206,8 +1106,9 @@ pub(super) fn gemma4_cold_restore_tail_publish(
 ///
 /// `(start, end]` matches `gemma4_sliding_chunk_checkpoint_boundaries`'s rung
 /// filter: a boundary at or below where this chunk began was already passed.
-#[cfg(test)]
-pub(super) fn gemma4_chunk_cold_restore_tail(
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn gemma4_chunk_cold_restore_tail(
     tail: Option<u32>,
     chunk_start: u32,
     chunk_end: u32,
@@ -1218,8 +1119,9 @@ pub(super) fn gemma4_chunk_cold_restore_tail(
     })
 }
 
-#[cfg(test)]
-pub(super) fn gemma4_sliding_checkpoint_boundaries_crossed(
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn gemma4_sliding_checkpoint_boundaries_crossed(
     start_offset: u32,
     end_offset: u32,
     checkpoint_interval: u32,
@@ -1261,8 +1163,9 @@ pub(super) fn gemma4_sliding_checkpoint_boundaries_crossed(
 /// which checkpoint a later warm turn resumes from, and that is observable in
 /// the emitted tokens. A persistence-OFF request must publish exactly what it
 /// published before anchor rungs existed.
-#[cfg(test)]
-pub(super) fn gemma4_sliding_chunk_checkpoint_boundaries(
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn gemma4_sliding_chunk_checkpoint_boundaries(
     start_offset: u32,
     end_offset: u32,
     checkpoint_interval: u32,
@@ -1372,7 +1275,7 @@ fn gemma4_sliding_ladder_victim(checkpoints: &VecDeque<Gemma4SlidingPrefixCheckp
         .unwrap_or(0)
 }
 
-pub(super) fn trim_gemma4_sliding_prefix_checkpoints(
+pub fn trim_gemma4_sliding_prefix_checkpoints(
     checkpoints: &mut VecDeque<Gemma4SlidingPrefixCheckpoint>,
     caps: Gemma4SlidingRetentionCaps,
     trace_enabled: bool,
@@ -1475,7 +1378,7 @@ pub(super) fn trim_gemma4_sliding_prefix_checkpoints(
 /// checkpoint so the flag cannot be supplied by a caller. All four publish
 /// sites — decode cadence, warm text continuation, prefill capture, prompt
 /// boundary — go through here.
-pub(super) fn upsert_gemma4_sliding_prefix_checkpoint(
+pub fn upsert_gemma4_sliding_prefix_checkpoint(
     checkpoints: &mut VecDeque<Gemma4SlidingPrefixCheckpoint>,
     draft: Gemma4SlidingPrefixCheckpointDraft,
     caps: Gemma4SlidingRetentionCaps,
@@ -1492,11 +1395,11 @@ pub(super) fn upsert_gemma4_sliding_prefix_checkpoint(
     trim_gemma4_sliding_prefix_checkpoints(checkpoints, caps, trace_enabled);
 }
 
-pub(super) fn gemma4_paged_prefill_group_max_chunk() -> u32 {
+pub fn gemma4_paged_prefill_group_max_chunk() -> u32 {
     gemma4_paged_prefill_group_chunk_size(crate::array::paged_prefill_chunk_size())
 }
 
-pub(super) fn gemma4_paged_prefill_group_chunk_size(configured_chunk_size: i32) -> u32 {
+pub fn gemma4_paged_prefill_group_chunk_size(configured_chunk_size: i32) -> u32 {
     if configured_chunk_size > 0 {
         configured_chunk_size as u32
     } else {
@@ -1504,7 +1407,7 @@ pub(super) fn gemma4_paged_prefill_group_chunk_size(configured_chunk_size: i32) 
     }
 }
 
-pub(super) fn gemma4_paged_prefill_body_chunk_size(
+pub fn gemma4_paged_prefill_body_chunk_size(
     configured_chunk_size: i32,
     body_tokens: usize,
 ) -> usize {
@@ -1516,16 +1419,14 @@ pub(super) fn gemma4_paged_prefill_body_chunk_size(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Gemma4PagedPrefillBodyChunk {
-    pub(super) start: usize,
-    pub(super) len: usize,
-    pub(super) first_position: u32,
-    pub(super) capped_by_v2_aux_limit: bool,
+pub struct Gemma4PagedPrefillBodyChunk {
+    pub start: usize,
+    pub len: usize,
+    pub first_position: u32,
+    pub capped_by_v2_aux_limit: bool,
 }
 
-pub(super) fn gemma4_coalesce_single_token_restore_chunks(
-    chunks: &mut Vec<Gemma4PagedPrefillBodyChunk>,
-) {
+pub fn gemma4_coalesce_single_token_restore_chunks(chunks: &mut Vec<Gemma4PagedPrefillBodyChunk>) {
     if chunks.len() < 2 || chunks.iter().all(|chunk| chunk.len > 1) {
         return;
     }
@@ -1555,8 +1456,9 @@ pub(super) fn gemma4_coalesce_single_token_restore_chunks(
     *chunks = merged;
 }
 
-#[cfg(test)]
-pub(super) fn gemma4_split_body_chunk_plan_at_position(
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn gemma4_split_body_chunk_plan_at_position(
     chunks: &mut Vec<Gemma4PagedPrefillBodyChunk>,
     boundary_position: u32,
 ) {
@@ -1585,7 +1487,7 @@ pub(super) fn gemma4_split_body_chunk_plan_at_position(
     chunks.insert(idx + 1, after_chunk);
 }
 
-pub(super) fn gemma4_paged_prefill_chunk_route_is_aux_safe(
+pub fn gemma4_paged_prefill_chunk_route_is_aux_safe(
     num_new_tokens: usize,
     first_position: u32,
     num_query_heads: u32,
@@ -1668,7 +1570,7 @@ fn gemma4_paged_prefill_aux_limited_chunk_size(
     (lo.max(1), true)
 }
 
-pub(super) fn gemma4_paged_prefill_body_chunk_plan(
+pub fn gemma4_paged_prefill_body_chunk_plan(
     configured_chunk_size: i32,
     body_tokens: usize,
     first_position: u32,
@@ -1734,7 +1636,7 @@ fn gemma4_paged_prefill_body_chunk_plan_inner(
 
 /// Evaluate all Gemma4 cache arrays to materialize them on GPU.
 /// Must be called between prefill chunks to break lazy dependency chains.
-pub(crate) fn eval_gemma4_caches(caches: &[Gemma4LayerCache]) -> Result<()> {
+pub fn eval_gemma4_caches(caches: &[Gemma4LayerCache]) -> Result<()> {
     let mut arrays: Vec<&MxArray> = Vec::new();
     for cache in caches {
         cache.collect_cache_arrays(&mut arrays);
@@ -1846,7 +1748,7 @@ pub(super) fn prefill_body_gemma4(
     Ok(())
 }
 
-pub(super) fn create_sliding_mask(seq_len: i64, offset: i32, window_size: i64) -> Result<MxArray> {
+pub fn create_sliding_mask(seq_len: i64, offset: i32, window_size: i64) -> Result<MxArray> {
     let total_len = seq_len + offset as i64;
     let rows = MxArray::arange(offset as f64, (offset as i64 + seq_len) as f64, None, None)?;
     let cols = MxArray::arange(0.0, total_len as f64, None, None)?;
@@ -1867,7 +1769,7 @@ pub(super) fn create_sliding_mask(seq_len: i64, offset: i32, window_size: i64) -
     valid.reshape(&[1, 1, seq_len, total_len])
 }
 
-pub(crate) fn sliding_mask_offset_for_chunk(
+pub fn sliding_mask_offset_for_chunk(
     seq_len: i64,
     cache_offset: i32,
     window_size: i64,

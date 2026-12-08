@@ -99,6 +99,12 @@ impl LfuDecay {
         v.to_bits()
     }
 
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
     fn rescale(&mut self) {
         let shift = (LFU_RESCALE * self.half_life).floor() as u64;
         self.base += shift;
@@ -313,6 +319,12 @@ impl Cache {
         self.completed
     }
 
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn last_use(&self) -> &[u64] {
+        &self.last_use
+    }
+
     fn unmap(&mut self, slot: u32) {
         if let Some((l, e)) = self.occ[slot as usize].take() {
             let k = self.key(l as usize, e);
@@ -486,6 +498,3 @@ impl Cache {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -15,12 +15,12 @@ use crate::array::{DType, MxArray};
 use crate::models::quantized_linear::{MLPVariant, MixerResidual};
 use crate::nn::RMSNorm;
 use crate::transformer::KVCache;
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 use crate::transformer::MLP;
 use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
 
 use super::attention::Qwen3MoeAttention;
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 use super::config::Qwen3MoeConfig;
 use super::sparse_moe::Qwen3MoeSparseMoeBlock;
 
@@ -181,14 +181,23 @@ impl Qwen3MoeMlp {
 
 /// One Qwen3-MoE decoder layer.
 pub struct Qwen3MoeDecoderLayer {
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) attention: Qwen3MoeAttention,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub attention: Qwen3MoeAttention,
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) mlp: Qwen3MoeMlp,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub mlp: Qwen3MoeMlp,
     pub(crate) input_layernorm: RMSNorm,
     pub(crate) post_attention_layernorm: RMSNorm,
 }
 
 impl Qwen3MoeDecoderLayer {
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn new(config: &Qwen3MoeConfig, layer_idx: usize) -> Result<Self> {
         let h = config.hidden_size;
         let yarn = config.parsed_yarn_scaling()?;
@@ -229,7 +238,28 @@ impl Qwen3MoeDecoderLayer {
 
     /// Construct directly from loaded sublayers without allocating throwaway
     /// random weight graphs.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn from_loaded(
+        attention: Qwen3MoeAttention,
+        mlp: Qwen3MoeMlp,
+        input_layernorm: RMSNorm,
+        post_attention_layernorm: RMSNorm,
+    ) -> Self {
+        Self::from_loaded_inner(attention, mlp, input_layernorm, post_attention_layernorm)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn from_loaded(
+        attention: Qwen3MoeAttention,
+        mlp: Qwen3MoeMlp,
+        input_layernorm: RMSNorm,
+        post_attention_layernorm: RMSNorm,
+    ) -> Self {
+        Self::from_loaded_inner(attention, mlp, input_layernorm, post_attention_layernorm)
+    }
+
+    fn from_loaded_inner(
         attention: Qwen3MoeAttention,
         mlp: Qwen3MoeMlp,
         input_layernorm: RMSNorm,
@@ -243,7 +273,8 @@ impl Qwen3MoeDecoderLayer {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn is_moe_layer(&self) -> bool {
         matches!(self.mlp, Qwen3MoeMlp::SparseMoe(_))
     }

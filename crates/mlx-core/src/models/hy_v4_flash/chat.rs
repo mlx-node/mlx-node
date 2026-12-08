@@ -99,7 +99,18 @@ pub fn generation_defaults() -> ModelGenerationDefaults {
 
 /// The request over the model defaults; MTP depth at most `MTP_DEPTH_MAX`,
 /// never adaptive.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn resolve(config: &ChatConfig, defaults: &ModelGenerationDefaults) -> ChatParams {
+    resolve_inner(config, defaults)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn resolve(config: &ChatConfig, defaults: &ModelGenerationDefaults) -> ChatParams {
+    resolve_inner(config, defaults)
+}
+
+fn resolve_inner(config: &ChatConfig, defaults: &ModelGenerationDefaults) -> ChatParams {
     let mut config = config.clone();
     apply_generation_defaults(&mut config, defaults);
     let mut params = extract_chat_params(&config);
@@ -111,7 +122,26 @@ pub(crate) fn resolve(config: &ChatConfig, defaults: &ModelGenerationDefaults) -
 /// Like [`resolve`], defaulting `mtp_depth` to `MTP_DEPTH_MAX` (3) when
 /// experts live in full-residency `Mmap`/`Direct` mode (zero SSD miss
 /// amplification) and the caller did not specify `mtp_depth`.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn resolve_with_residency(
+    config: &ChatConfig,
+    defaults: &ModelGenerationDefaults,
+    is_direct: bool,
+) -> ChatParams {
+    resolve_with_residency_inner(config, defaults, is_direct)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn resolve_with_residency(
+    config: &ChatConfig,
+    defaults: &ModelGenerationDefaults,
+    is_direct: bool,
+) -> ChatParams {
+    resolve_with_residency_inner(config, defaults, is_direct)
+}
+
+fn resolve_with_residency_inner(
     config: &ChatConfig,
     defaults: &ModelGenerationDefaults,
     is_direct: bool,
@@ -399,7 +429,18 @@ impl<S: Seq> Conv<S> {
     /// `PrefixMiss` drops the history only (the prefill settles the
     /// sequence); `Command` drops everything, except the chunks a cancelled
     /// prefill of this turn kept.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn reset(&mut self, scope: ResetScope) -> Result<()> {
+        self.reset_inner(scope)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn reset(&mut self, scope: ResetScope) -> Result<()> {
+        self.reset_inner(scope)
+    }
+
+    fn reset_inner(&mut self, scope: ResetScope) -> Result<()> {
         self.saved.clear();
         match scope {
             ResetScope::PrefixMiss => Ok(()),
@@ -428,36 +469,46 @@ impl<S: Seq> Conv<S> {
 }
 
 /// Active speculative drafter attached to a loaded Hy4-flash model.
-pub(crate) enum SpecDrafter {
-    None,
-    NativeMtp(Box<MtpLayer>),
-    Dfly2(Box<Dfly2DraftModel>),
+mod drafter_vis {
+    use super::{Dfly2DraftModel, MtpLayer};
+
+    pub enum SpecDrafter {
+        None,
+        NativeMtp(Box<MtpLayer>),
+        Dfly2(Box<Dfly2DraftModel>),
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use drafter_vis::SpecDrafter;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use drafter_vis::SpecDrafter;
 
 impl SpecDrafter {
     /// True ONLY for the in-GGUF native MTP head (`blk.42`). Must stay false
     /// for `Dfly2` so `OwnerCell::draft`, `Lagged`, `persist::open`, and KV
     /// per-token accounting treat DFly2 identically to AR.
-    pub(crate) fn is_mtp(&self) -> bool {
+    pub fn is_mtp(&self) -> bool {
         matches!(self, Self::NativeMtp(_))
     }
 
-    pub(crate) fn is_dfly2(&self) -> bool {
+    pub fn is_dfly2(&self) -> bool {
         matches!(self, Self::Dfly2(_))
     }
 
-    pub(crate) fn is_spec(&self) -> bool {
+    pub fn is_spec(&self) -> bool {
         !matches!(self, Self::None)
     }
 
-    pub(crate) fn as_mtp(&self) -> Option<&MtpLayer> {
+    pub fn as_mtp(&self) -> Option<&MtpLayer> {
         match self {
             Self::NativeMtp(m) => Some(m),
             _ => None,
         }
     }
 
-    pub(crate) fn as_dfly2(&self) -> Option<&Dfly2DraftModel> {
+    pub fn as_dfly2(&self) -> Option<&Dfly2DraftModel> {
         match self {
             Self::Dfly2(d) => Some(d),
             _ => None,
@@ -466,7 +517,7 @@ impl SpecDrafter {
 
     /// Maximum verify rows per speculative wave (`block_size` for DFly2,
     /// `MTP_DEPTH_MAX + 1` for NativeMtp, `1` for None).
-    pub(crate) fn max_lookahead(&self) -> usize {
+    pub fn max_lookahead(&self) -> usize {
         match self {
             Self::None => 1,
             Self::NativeMtp(_) => MTP_DEPTH_MAX + 1,
@@ -474,7 +525,7 @@ impl SpecDrafter {
         }
     }
 
-    pub(crate) fn draft_kind(&self) -> Option<String> {
+    pub fn draft_kind(&self) -> Option<String> {
         match self {
             Self::None => None,
             Self::NativeMtp(_) => Some("mtp".to_string()),
@@ -482,7 +533,7 @@ impl SpecDrafter {
         }
     }
 
-    pub(crate) fn draft_bytes(&self) -> Option<u64> {
+    pub fn draft_bytes(&self) -> Option<u64> {
         match self {
             Self::None => None,
             Self::NativeMtp(m) => Some(m.bytes()),
@@ -491,34 +542,44 @@ impl SpecDrafter {
     }
 }
 
-/// Admission and bank state as of the last turn edge (host values only).
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Residency {
-    pub residency: &'static str,
-    pub total_expert_slots: usize,
-    pub admission: Option<Admission>,
-    pub cache_slots: [usize; 2],
-    pub expert_cache_bytes: Option<u64>,
-    pub staging_layers: Option<u32>,
-    pub wired_limit_bytes: Option<u64>,
-    /// Bank pages resident after the last turn made the bank volatile: a
-    /// second live wired lease (another model's turn) keeps them wired.
-    pub bank_resident: u64,
-    pub switches: u32,
-    pub in_turn: bool,
-    /// The bank's and the Engram table's counters since load.
-    pub counters: Counters,
-    pub waves: Waves,
-    /// The stored states: `[with a RAM copy, their bytes, published,
-    /// restored]`.
-    pub prefix: [u64; 4],
-    /// The last saved turn: its rendered prompt ids and generated ids.
-    pub turn_ids: Option<(Vec<u32>, Vec<u32>)>,
-    /// Active drafter kind (`"dfly2-b6"`, `"mtp"`, or `None`).
-    pub draft_kind: Option<String>,
-    /// Resident bytes of active drafter + draft head, or `None` when no drafter is loaded.
-    pub draft_bytes: Option<u64>,
+mod residency_vis {
+    use super::{Admission, Counters, Waves};
+
+    /// Admission and bank state as of the last turn edge (host values only).
+    #[derive(Clone, Debug, Default)]
+    pub struct Residency {
+        pub residency: &'static str,
+        pub total_expert_slots: usize,
+        pub admission: Option<Admission>,
+        pub cache_slots: [usize; 2],
+        pub expert_cache_bytes: Option<u64>,
+        pub staging_layers: Option<u32>,
+        pub wired_limit_bytes: Option<u64>,
+        /// Bank pages resident after the last turn made the bank volatile: a
+        /// second live wired lease (another model's turn) keeps them wired.
+        pub bank_resident: u64,
+        pub switches: u32,
+        pub in_turn: bool,
+        /// The bank's and the Engram table's counters since load.
+        pub counters: Counters,
+        pub waves: Waves,
+        /// The stored states: `[with a RAM copy, their bytes, published,
+        /// restored]`.
+        pub prefix: [u64; 4],
+        /// The last saved turn: its rendered prompt ids and generated ids.
+        pub turn_ids: Option<(Vec<u32>, Vec<u32>)>,
+        /// Active drafter kind (`"dfly2-b6"`, `"mtp"`, or `None`).
+        pub draft_kind: Option<String>,
+        /// Resident bytes of active drafter + draft head, or `None` when no drafter is loaded.
+        pub draft_bytes: Option<u64>,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use residency_vis::Residency;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use residency_vis::Residency;
 
 /// One turn's clocks and counters for the `MLX_HY4_STATS` lines.
 struct TurnStats {
@@ -531,39 +592,57 @@ struct TurnStats {
     decode_s: Vec<f64>,
 }
 
-pub(crate) struct Inner {
-    pub(crate) store: Store,
-    pub(super) drafter: SpecDrafter,
-    pub(super) conv: Conv<Lagged>,
-    pub(super) grid: Grid,
-    tokenizer: Arc<Qwen3Tokenizer>,
-    tags: Hy4Tags,
-    defaults: ModelGenerationDefaults,
-    pub(super) cancel: Option<Arc<AtomicBool>>,
-    pub(super) in_turn: bool,
-    residency: Arc<Mutex<Residency>>,
-    turn_stats: Option<TurnStats>,
-    /// The paged mode's pool and owners; `None` in flat mode.
-    pub(super) paged: Option<Paged>,
-    /// The flat mode's stored states and their disk; `None` in paged mode
-    /// or without a disk.
-    pub(super) flat: Option<FlatTier>,
-    /// Flat-mode per-turn DFly2 conditioning state (`None` in paged mode or
-    /// outside a DFly2 flat turn).
-    pub(super) flat_dfly2: Option<spec::FlatDfly2State>,
-    pub(super) telemetry: Arc<Telemetry>,
-    /// The paged mode's decode waves.
-    pub(super) waves: WaveLog,
-    /// The bank's counters when serving began; `residencyInfo` counts from
-    /// here.
-    pub(super) served_from: Counters,
-    /// The cache salt of the turn about to verify.
-    pub(super) turn_salt: Cell<u64>,
-    /// Lazy companion `mmproj-*.gguf` vision tower + bounded LRU feature cache.
-    pub(super) vision: Vision,
-    /// Prepared multimodal prefill state for the active `run_media` turn.
-    pub(super) media_prefill: Option<super::media::Prepared>,
+mod inner_vis {
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    use super::{
+        Conv, Counters, FlatTier, Grid, Hy4Tags, Lagged, ModelGenerationDefaults, Paged,
+        Qwen3Tokenizer, Residency, SpecDrafter, Store, Telemetry, TurnStats, Vision, WaveLog,
+    };
+    use crate::models::hy_v4_flash::{media, spec};
+
+    pub struct Inner {
+        pub store: Store,
+        pub drafter: SpecDrafter,
+        pub(in crate::models::hy_v4_flash) conv: Conv<Lagged>,
+        pub grid: Grid,
+        pub(super) tokenizer: Arc<Qwen3Tokenizer>,
+        pub(super) tags: Hy4Tags,
+        pub(super) defaults: ModelGenerationDefaults,
+        pub(in crate::models::hy_v4_flash) cancel: Option<Arc<AtomicBool>>,
+        pub(in crate::models::hy_v4_flash) in_turn: bool,
+        pub(super) residency: Arc<Mutex<Residency>>,
+        pub(super) turn_stats: Option<TurnStats>,
+        /// The paged mode's pool and owners; `None` in flat mode.
+        pub paged: Option<Paged>,
+        /// The flat mode's stored states and their disk; `None` in paged mode
+        /// or without a disk.
+        pub flat: Option<FlatTier>,
+        /// Flat-mode per-turn DFly2 conditioning state (`None` in paged mode or
+        /// outside a DFly2 flat turn).
+        pub(in crate::models::hy_v4_flash) flat_dfly2: Option<spec::FlatDfly2State>,
+        pub telemetry: Arc<Telemetry>,
+        /// The paged mode's decode waves.
+        pub(in crate::models::hy_v4_flash) waves: WaveLog,
+        /// The bank's counters when serving began; `residencyInfo` counts from
+        /// here.
+        pub(in crate::models::hy_v4_flash) served_from: Counters,
+        /// The cache salt of the turn about to verify.
+        pub(in crate::models::hy_v4_flash) turn_salt: Cell<u64>,
+        /// Lazy companion `mmproj-*.gguf` vision tower + bounded LRU feature cache.
+        pub vision: Vision,
+        /// Prepared multimodal prefill state for the active `run_media` turn.
+        pub media_prefill: Option<media::Prepared>,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use inner_vis::Inner;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use inner_vis::Inner;
 
 impl Drop for Inner {
     /// A dispose writes the waiting states and drains the copies within one
@@ -649,8 +728,9 @@ impl Runner<Lagged> for Dfly2LagRunner<'_> {
 
 impl Inner {
     /// Every shard of `path`, the admission from the environment, flat mode.
-    #[cfg(test)]
-    pub(crate) fn load(
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn load(
         path: &Path,
         max_context: Option<usize>,
         residency: Arc<Mutex<Residency>>,
@@ -660,8 +740,9 @@ impl Inner {
 
     /// `open_with_draft` without external DFly2 discovery (for tests that
     /// exercise native MTP / AR directly).
-    #[cfg(test)]
-    pub(crate) fn open(
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn open(
         path: &Path,
         max_context: Option<usize>,
         max_memory: Option<u64>,
@@ -902,8 +983,9 @@ impl Inner {
         Ok(inner)
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_paged_test(
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn for_paged_test(
         store: Store,
         mtp: Option<MtpLayer>,
         grid: Grid,
@@ -916,8 +998,9 @@ impl Inner {
         Self::for_paged_test_with_drafter(store, drafter, grid, paged)
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_paged_test_with_drafter(
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn for_paged_test_with_drafter(
         store: Store,
         drafter: SpecDrafter,
         grid: Grid,
@@ -926,8 +1009,9 @@ impl Inner {
         Self::for_test_inner(store, drafter, grid, Some(paged))
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_flat_test_with_drafter(
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn for_flat_test_with_drafter(
         store: Store,
         drafter: SpecDrafter,
         grid: Grid,
@@ -935,7 +1019,7 @@ impl Inner {
         Self::for_test_inner(store, drafter, grid, None)
     }
 
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     fn for_test_inner(
         store: Store,
         drafter: SpecDrafter,
@@ -998,25 +1082,58 @@ impl Inner {
         Ok(inner)
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_vision_for_test(&mut self, vision: Vision) {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_vision_for_test(&mut self, vision: Vision) {
         self.vision = vision;
     }
 
-    #[cfg(test)]
-    pub(crate) fn vision_for_test(&self) -> &Vision {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn vision_for_test(&self) -> &Vision {
         &self.vision
     }
 
-    #[cfg(test)]
-    pub(crate) fn conv(&self) -> &Conv<Lagged> {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn conv(&self) -> &Conv<Lagged> {
         &self.conv
     }
 
     /// The last saved turn's (prompt ids, generated ids).
-    #[cfg(test)]
-    pub(crate) fn turn_ids(&self) -> Option<(Vec<u32>, Vec<u32>)> {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn turn_ids(&self) -> Option<(Vec<u32>, Vec<u32>)> {
         self.residency().turn_ids.clone()
+    }
+
+    /// Flushes the flat SSD tier for tests.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn flush_flat_for_test(&mut self, deadline: std::time::Instant) -> Option<bool> {
+        let Self { flat, conv, .. } = self;
+        flat.as_mut()
+            .map(|f| f.flush_for_test(conv.seq(), deadline))
+    }
+
+    /// Runs flat DSpark prefill + single `DsparkStepper::propose` step for tests.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn flat_dspark_propose_for_test(
+        &mut self,
+        prompt_ids: &[u32],
+        params: &ChatParams,
+        block_size: usize,
+        rng: &mut dyn rand::Rng,
+        anchor_from_logits: impl FnOnce(&MxArray) -> u32,
+    ) -> Result<crate::engine::backend::DsparkProposal> {
+        use crate::engine::backend::{DsparkBackend, DsparkStepper};
+        use crate::engine::dspark_turn::FlatDsparkBackend;
+        let pfx = self.prepare_flat_dspark_turn(prompt_ids, params, false)?;
+        let first_logits = self.flat_prefill_with_draft_state(&pfx, Stream::generation())?;
+        let anchor = anchor_from_logits(&first_logits);
+        let mut stepper = self.begin_dspark_decode(block_size)?;
+        stepper.propose(anchor, block_size, params, rng)
     }
 
     /// The stored states' disk tier of either mode.
@@ -1067,7 +1184,7 @@ impl Inner {
     }
 
     /// Updates the turn salt used by `verify_cache_prefix` and `flat` SSD lookup.
-    pub(super) fn set_turn_salt(&self, salt: u64) {
+    pub fn set_turn_salt(&self, salt: u64) {
         self.turn_salt.set(salt);
         if let Some(f) = &self.flat {
             f.set_salt(salt);
@@ -1512,7 +1629,17 @@ impl Inner {
     }
 }
 
-pub(crate) struct Step<'a>(&'a mut Inner);
+mod step_vis {
+    use super::Inner;
+
+    pub struct Step<'a>(pub(super) &'a mut Inner);
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use step_vis::Step;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use step_vis::Step;
 
 impl DecodeStep for Step<'_> {
     fn forward(&mut self, ids: &MxArray) -> Result<(MxArray, bool)> {

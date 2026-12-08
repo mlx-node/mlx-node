@@ -35,8 +35,6 @@ use std::sync::Arc;
 
 use napi::{Error, Result};
 
-#[cfg(test)]
-use super::bank::sorted_slot_bounds;
 use super::bank::{DirectLayerArrays, KqBank, MmapProj, Prepared, ProjArrays};
 use super::batch::{Group, MIN_Q8_ROWS, Op, group};
 use super::config::{HyV4FlashConfig, MoeConfig};
@@ -58,7 +56,11 @@ pub const PREFILL_FFN_CHUNK_ROWS: usize = 2048;
 /// Prefill slices at or below this row count bypass full-expert indirect GEMM
 /// in mmap mode and route through deduped decode slices.
 const MMAP_PREFILL_TINY_TAIL_MAX: usize = 32;
+#[cfg(not(feature = "test-hooks"))]
 const PREFILL_SUBGROUP_EXPERTS: usize = 128;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const PREFILL_SUBGROUP_EXPERTS: usize = 128;
 
 pub fn prefill_ffn_chunk_rows() -> usize {
     std::env::var("MLX_HY4_PREFILL_FFN_CHUNK")
@@ -68,16 +70,29 @@ pub fn prefill_ffn_chunk_rows() -> usize {
         .unwrap_or(PREFILL_FFN_CHUNK_ROWS)
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 thread_local! {
-    static TEST_SUBGROUP_EXPERTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static TEST_SPLIT_M1: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[doc(hidden)]
+    pub static TEST_SUBGROUP_EXPERTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[doc(hidden)]
+    pub static TEST_SPLIT_M1: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_PREFILL_Q8_NAX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_PREFILL_INDIRECT_GU: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn prefill_indirect_gu_enabled() -> bool {
-    #[cfg(test)]
+    prefill_indirect_gu_enabled_inner()
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn prefill_indirect_gu_enabled() -> bool {
+    prefill_indirect_gu_enabled_inner()
+}
+
+fn prefill_indirect_gu_enabled_inner() -> bool {
+    #[cfg(feature = "test-hooks")]
     if let Some(v) = TEST_PREFILL_INDIRECT_GU.with(std::cell::Cell::get) {
         return v;
     }
@@ -100,8 +115,9 @@ fn use_m3_kq_down() -> bool {
     prefill_on && (!unsafe { mlx_sys::mlx_metal_is_nax_available() } || force_metal3_enabled())
 }
 
-#[cfg(test)]
-pub(crate) fn with_prefill_indirect_gu<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn with_prefill_indirect_gu<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
     let prev = TEST_PREFILL_INDIRECT_GU.with(|c| c.replace(Some(enabled)));
     struct Reset(Option<bool>);
     impl Drop for Reset {
@@ -115,7 +131,18 @@ pub(crate) fn with_prefill_indirect_gu<T>(enabled: bool, f: impl FnOnce() -> T) 
 
 /// Builds exact `bm`-row `(begin, end, bank_slot)` tiles for contiguous runs of
 /// ascending bank slot ids.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn build_prefill_tiles_bm(sorted_slots: &[u32], bm: usize) -> Vec<u32> {
+    build_prefill_tiles_bm_inner(sorted_slots, bm)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn build_prefill_tiles_bm(sorted_slots: &[u32], bm: usize) -> Vec<u32> {
+    build_prefill_tiles_bm_inner(sorted_slots, bm)
+}
+
+fn build_prefill_tiles_bm_inner(sorted_slots: &[u32], bm: usize) -> Vec<u32> {
     let mut tiles = Vec::new();
     let mut i = 0usize;
     while i < sorted_slots.len() {
@@ -139,12 +166,30 @@ pub(crate) fn build_prefill_tiles_bm(sorted_slots: &[u32], bm: usize) -> Vec<u32
 
 /// Builds exact BM=32 `(begin, end, bank_slot)` tiles for contiguous runs of
 /// ascending bank slot ids.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn build_prefill_tiles(sorted_slots: &[u32]) -> Vec<u32> {
     build_prefill_tiles_bm(sorted_slots, 32)
 }
 
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn build_prefill_tiles(sorted_slots: &[u32]) -> Vec<u32> {
+    build_prefill_tiles_bm(sorted_slots, 32)
+}
+
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn prefill_q8_nax_enabled() -> bool {
-    #[cfg(test)]
+    prefill_q8_nax_enabled_inner()
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn prefill_q8_nax_enabled() -> bool {
+    prefill_q8_nax_enabled_inner()
+}
+
+fn prefill_q8_nax_enabled_inner() -> bool {
+    #[cfg(feature = "test-hooks")]
     if let Some(v) = TEST_PREFILL_Q8_NAX.with(std::cell::Cell::get) {
         return v;
     }
@@ -155,8 +200,19 @@ pub(crate) fn prefill_q8_nax_enabled() -> bool {
 /// Grouped MLA Q8 projections (`k_b`, `v_b`) use the 3-MMA TF32 hi+lo split
 /// NAX kernel during prefill by default; set `MLX_HY4_PREFILL_Q8_GROUPED_NAX=0`
 /// to fall back to MLX `quantized_matmul`.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn prefill_q8_grouped_nax_enabled() -> bool {
-    #[cfg(test)]
+    prefill_q8_grouped_nax_enabled_inner()
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn prefill_q8_grouped_nax_enabled() -> bool {
+    prefill_q8_grouped_nax_enabled_inner()
+}
+
+fn prefill_q8_grouped_nax_enabled_inner() -> bool {
+    #[cfg(feature = "test-hooks")]
     if let Some(v) = TEST_PREFILL_Q8_NAX.with(std::cell::Cell::get) {
         return v;
     }
@@ -167,8 +223,9 @@ pub(crate) fn prefill_q8_grouped_nax_enabled() -> bool {
     })
 }
 
-#[cfg(test)]
-pub(crate) fn with_prefill_q8_nax<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn with_prefill_q8_nax<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
     let prev = TEST_PREFILL_Q8_NAX.with(|c| c.replace(Some(enabled)));
     struct Reset(Option<bool>);
     impl Drop for Reset {
@@ -181,7 +238,7 @@ pub(crate) fn with_prefill_q8_nax<T>(enabled: bool, f: impl FnOnce() -> T) -> T 
 }
 
 fn split_m1_enabled() -> bool {
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     if TEST_SPLIT_M1.with(std::cell::Cell::get) {
         return true;
     }
@@ -189,7 +246,7 @@ fn split_m1_enabled() -> bool {
 }
 
 fn prefill_subgroup_experts() -> usize {
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     {
         let n = TEST_SUBGROUP_EXPERTS.with(std::cell::Cell::get);
         if n > 0 {
@@ -201,7 +258,18 @@ fn prefill_subgroup_experts() -> usize {
 
 /// Active experts ordered ascending by their last assignment index so
 /// prompt-end experts finish newest in cache and staging.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn expert_order_last_use(ids: &[u32], n_experts: usize) -> Vec<u32> {
+    expert_order_last_use_inner(ids, n_experts)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn expert_order_last_use(ids: &[u32], n_experts: usize) -> Vec<u32> {
+    expert_order_last_use_inner(ids, n_experts)
+}
+
+fn expert_order_last_use_inner(ids: &[u32], n_experts: usize) -> Vec<u32> {
     let mut last = vec![usize::MAX; n_experts];
     for (pos, &e) in ids.iter().enumerate() {
         if let Some(slot) = last.get_mut(e as usize) {
@@ -273,7 +341,14 @@ fn cast_qlinear_out(y: MxArray, out_f16: bool) -> Result<MxArray> {
 
 /// `qlinear` accepting `Float16` or `Float32` `x` and returning `Float16`
 /// when `out_f16` is set and `Float32` otherwise.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn qlinear_out(x: &MxArray, w: &Dense, out_f16: bool) -> Result<MxArray> {
+    qlinear_out_for(x, w, out_f16, RowKind::Prefill)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn qlinear_out(x: &MxArray, w: &Dense, out_f16: bool) -> Result<MxArray> {
     qlinear_out_for(x, w, out_f16, RowKind::Prefill)
 }
 
@@ -398,8 +473,9 @@ pub(crate) fn qlinear_out_for(
 
 /// `sigmoid(x · wᵀ) * mul_in` fused in the Q8 NAX prefill epilogue.
 /// Returns `Ok(None)` when the kernel is unavailable or `M < 12`.
-#[cfg(test)]
-pub(crate) fn try_qlinear_sigmoid_mul(
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn try_qlinear_sigmoid_mul(
     x: &MxArray,
     w: &Dense,
     mul_in: &MxArray,
@@ -409,7 +485,28 @@ pub(crate) fn try_qlinear_sigmoid_mul(
 
 /// `try_qlinear_sigmoid_mul` accepting `Float16` or `Float32` `x`/`mul_in` and
 /// writing `Float16` when `out_f16` is set.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn try_qlinear_sigmoid_mul_out(
+    x: &MxArray,
+    w: &Dense,
+    mul_in: &MxArray,
+    out_f16: bool,
+) -> Result<Option<MxArray>> {
+    try_qlinear_sigmoid_mul_out_inner(x, w, mul_in, out_f16)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn try_qlinear_sigmoid_mul_out(
+    x: &MxArray,
+    w: &Dense,
+    mul_in: &MxArray,
+    out_f16: bool,
+) -> Result<Option<MxArray>> {
+    try_qlinear_sigmoid_mul_out_inner(x, w, mul_in, out_f16)
+}
+
+fn try_qlinear_sigmoid_mul_out_inner(
     x: &MxArray,
     w: &Dense,
     mul_in: &MxArray,
@@ -655,7 +752,14 @@ impl AffineExperts {
         self.projs.iter().map(AffineProj::nbytes).sum()
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn projs(&self) -> &[AffineProj; 3] {
+        &self.projs
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn projs(&self) -> &[AffineProj; 3] {
         &self.projs
     }
 
@@ -698,7 +802,18 @@ impl AffineExperts {
     /// `x [rows, n, 1, k]` through experts `ids [rows, n]` -> f32
     /// `[rows, n, 1, out]`. `x` is cast to the scales' dtype, so the codes
     /// and scales are never cast per call.
+    #[cfg(not(feature = "test-hooks"))]
     fn gather(&self, p: usize, x: &MxArray, ids: &MxArray) -> Result<MxArray> {
+        self.gather_inner(p, x, ids)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn gather(&self, p: usize, x: &MxArray, ids: &MxArray) -> Result<MxArray> {
+        self.gather_inner(p, x, ids)
+    }
+
+    fn gather_inner(&self, p: usize, x: &MxArray, ids: &MxArray) -> Result<MxArray> {
         let pr = &self.projs[p];
         let x = x.astype(pr.s.dtype()?)?;
         // SAFETY: every handle is a live array owned by the caller for the
@@ -780,16 +895,26 @@ fn mlp(
     qlinear_for(&Activations::swiglu_compiled(&g, &u)?, down, kind)
 }
 
-struct Moe {
-    moe: MoeConfig,
-    limit: f32,
-    bias: Option<Vec<f32>>,
-    bias_gpu: Option<MxArray>,
-    experts: ExpertSource,
+mod moe_vis {
+    use super::{ExpertSource, MoeConfig, MxArray};
+
+    pub struct Moe {
+        pub(super) moe: MoeConfig,
+        pub(super) limit: f32,
+        pub(super) bias: Option<Vec<f32>>,
+        pub(super) bias_gpu: Option<MxArray>,
+        pub experts: ExpertSource,
+    }
 }
 
+#[cfg(not(feature = "test-hooks"))]
+use moe_vis::Moe;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use moe_vis::Moe;
+
 impl Moe {
-    fn new(c: &FfnConfig, layer: usize, w: &MoeWeights, experts: ExpertSource) -> Result<Self> {
+    pub fn new(c: &FfnConfig, layer: usize, w: &MoeWeights, experts: ExpertSource) -> Result<Self> {
         let m = &c.moe;
         let n = m.n_experts;
         want2(&w.router, n, c.dim, "ffn_gate_inp")?;
@@ -851,7 +976,7 @@ impl Moe {
         })
     }
 
-    fn affine4_routed_decode_gpu(
+    pub fn affine4_routed_decode_gpu(
         &self,
         z: &MxArray,
         ids: &MxArray,
@@ -1010,11 +1135,11 @@ impl Moe {
         next: Option<(&LayerFfn, &LayerWeights)>,
     ) -> Result<(MxArray, Option<Routes>)> {
         let use_gpu_route = !need_routes && {
-            #[cfg(test)]
+            #[cfg(feature = "test-hooks")]
             {
                 !forced::is_active(layer)
             }
-            #[cfg(not(test))]
+            #[cfg(not(feature = "test-hooks"))]
             {
                 true
             }
@@ -1181,7 +1306,7 @@ impl Moe {
         if let Some((nb, issued)) = next_issued {
             nb.settle(issued);
         }
-        #[cfg(test)]
+        #[cfg(feature = "test-hooks")]
         let (ids, weights) = forced::apply(layer, &scores, ids, weights, &self.moe)?;
         prof_end(Phase::Router, tp, &[])?;
         let routes = Routes {
@@ -1409,8 +1534,15 @@ impl Moe {
 
     /// `z [rows, latent]` -> `Σ w_e · expert_e(z)` `[rows, latent]` f32;
     /// the bank prepares the union of the rows' experts once.
-    #[cfg(test)]
-    fn routed(&self, layer: usize, z: &MxArray, routes: &Routes, kind: RowKind) -> Result<MxArray> {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn routed(
+        &self,
+        layer: usize,
+        z: &MxArray,
+        routes: &Routes,
+        kind: RowKind,
+    ) -> Result<MxArray> {
         self.routed_with_next(layer, z, routes, kind, None)
     }
 
@@ -1666,7 +1798,7 @@ impl Moe {
         )?))
     }
 
-    pub(crate) fn kq_sorted_combine(
+    pub fn kq_sorted_combine(
         down: &MxArray,
         weights: &[f32],
         inverse: &[u32],
@@ -2236,7 +2368,7 @@ impl Moe {
         )?))
     }
 
-    fn kq_routed_decode(
+    pub fn kq_routed_decode(
         &self,
         z: &MxArray,
         slots: &[u32],
@@ -2253,7 +2385,7 @@ impl Moe {
         self.kq_routed_decode_gpu(z, &sid, &sw, &p.arrays)
     }
 
-    fn combine_gpu(
+    pub fn combine_gpu(
         &self,
         z: &MxArray,
         idx: &MxArray,
@@ -2283,7 +2415,7 @@ impl Moe {
             .sum(Some(&[1]), Some(false))
     }
 
-    fn kq_routed_subset(
+    pub fn kq_routed_subset(
         &self,
         z: &MxArray,
         row_ids: &[u32],
@@ -2366,7 +2498,7 @@ impl Moe {
     /// `gather(projection, x, idx)`. `sorted`: the pairs run ordered by
     /// `idx` (stable), as `x [rows·k, 1, d]` and `idx [rows·k]`, and are put
     /// back in row order before the sum.
-    fn combine(
+    pub fn combine(
         &self,
         z: &MxArray,
         idx: &[u32],
@@ -2448,6 +2580,15 @@ pub struct LayerFfn {
 }
 
 impl LayerFfn {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn moe_for_test(&self) -> Option<&Moe> {
+        match &self.kind {
+            FfnKind::Moe(m) => Some(m),
+            FfnKind::Dense => None,
+        }
+    }
+
     /// Checks `w` against `c`; `experts` is required for a MoE layer and
     /// refused for a dense one.
     pub fn new(
@@ -2882,7 +3023,8 @@ impl LayerFfn {
 
 /// Test hook: per layer, the expert ids every row must take (`[rows, k]`),
 /// their weights from this build's own scores.
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
 pub mod forced {
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -2945,6 +3087,3 @@ pub mod forced {
         ))
     }
 }
-
-#[cfg(test)]
-mod tests;

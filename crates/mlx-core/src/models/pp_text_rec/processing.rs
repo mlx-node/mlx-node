@@ -23,9 +23,19 @@ use napi::bindgen_prelude::*;
 /// Image processor for text recognition.
 pub struct TextRecImageProcessor {
     /// Target image height
+    #[cfg(not(feature = "test-hooks"))]
     target_height: u32,
+    /// Target image height
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub target_height: u32,
     /// Maximum image width (upper bound to prevent OOM)
+    #[cfg(not(feature = "test-hooks"))]
     max_width: u32,
+    /// Maximum image width (upper bound to prevent OOM)
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub max_width: u32,
     /// Image mean for normalization in BGR order (applied after RGB→BGR channel swap)
     mean: [f32; 3],
     /// Image std for normalization in BGR order (applied after RGB→BGR channel swap)
@@ -46,7 +56,18 @@ impl TextRecImageProcessor {
     ///
     /// Following PaddleOCR's `resize_norm_img`:
     ///   resized_w = ceil(imgH * (w / h)), clamped to [1, img_w_limit]
+    #[cfg(not(feature = "test-hooks"))]
     fn compute_resized_width(&self, width: u32, height: u32, img_w_limit: u32) -> u32 {
+        self.compute_resized_width_inner(width, height, img_w_limit)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn compute_resized_width(&self, width: u32, height: u32, img_w_limit: u32) -> u32 {
+        self.compute_resized_width_inner(width, height, img_w_limit)
+    }
+
+    fn compute_resized_width_inner(&self, width: u32, height: u32, img_w_limit: u32) -> u32 {
         if height == 0 {
             return 1;
         }
@@ -90,38 +111,5 @@ impl TextRecImageProcessor {
         // Resize and normalize in BGR order (RGB -> BGR channel swap)
         let resized = image::imageops::resize(img, new_w, new_h, RESIZE_FILTER);
         crate::vision::cnn::rgb_to_nhwc_f32(&resized, Some(self.mean), Some(self.std), true)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_processor_creation() {
-        let proc = TextRecImageProcessor::new(48, 960);
-        assert_eq!(proc.target_height, 48);
-        assert_eq!(proc.max_width, 960);
-    }
-
-    #[test]
-    fn test_compute_resized_width_narrow() {
-        let proc = TextRecImageProcessor::new(48, 960);
-        // Image 100x48 (ratio=2.08), new_w = ceil(48*100/48) = 100
-        assert_eq!(proc.compute_resized_width(100, 48, 960), 100);
-    }
-
-    #[test]
-    fn test_compute_resized_width_wide() {
-        let proc = TextRecImageProcessor::new(48, 960);
-        // Image 2000x48 (ratio=41.67), new_w = ceil(48*2000/48) = 2000 -> clamped to 960
-        assert_eq!(proc.compute_resized_width(2000, 48, 960), 960);
-    }
-
-    #[test]
-    fn test_compute_resized_width_tall() {
-        let proc = TextRecImageProcessor::new(48, 960);
-        // Image 320x96 (ratio=3.33), new_w = ceil(48*3.33) = 160
-        assert_eq!(proc.compute_resized_width(320, 96, 960), 160);
     }
 }

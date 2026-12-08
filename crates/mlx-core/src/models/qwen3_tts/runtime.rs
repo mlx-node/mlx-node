@@ -20,7 +20,8 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 // limit applies to every loaded model in the process, not just TTS.
 const CACHE_LIMIT_ENV: &str = "TTS_MLX_CACHE_LIMIT";
 
-fn parse_cache_limit(raw: &str) -> Result<Option<usize>> {
+#[doc(hidden)]
+pub fn parse_cache_limit(raw: &str) -> Result<Option<usize>> {
     let invalid = || {
         Error::from_reason(format!(
             "{CACHE_LIMIT_ENV} must be a finite non-negative GiB amount (0 = automatic policy); got {raw:?}"
@@ -99,13 +100,21 @@ struct RunGuard {
     busy: Arc<AtomicBool>,
     control: Option<Arc<Control>>,
 }
-type VoiceSnapshot = Arc<Mutex<HashSet<String>>>;
+#[doc(hidden)]
+pub type VoiceSnapshot = Arc<Mutex<HashSet<String>>>;
 
 /// Read view of committed native membership, never a second eviction policy.
 /// Queries cannot queue behind Generate: a consumer awaiting status may itself
 /// be holding back the PCM drain that Generate needs to complete.
-struct VoiceSnapshotOwner(VoiceSnapshot);
+#[doc(hidden)]
+pub struct VoiceSnapshotOwner(VoiceSnapshot);
 impl VoiceSnapshotOwner {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn new_for_test(snapshot: VoiceSnapshot) -> Self {
+        Self(snapshot)
+    }
+
     fn publish(&self, model: Option<&NativeModel>) {
         let ids = model.map(|m| m.voice_ids().collect()).unwrap_or_default();
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = ids;
@@ -510,71 +519,25 @@ impl Drop for TtsNativeStream {
     }
 }
 
-#[cfg(test)]
-mod cache_limit_tests {
-    use super::parse_cache_limit;
-
-    #[test]
-    fn accepts_gib_and_zero_without_silently_clamping() {
-        assert_eq!(parse_cache_limit(" 0.5 ").unwrap(), Some(1 << 29));
-        assert_eq!(parse_cache_limit("1").unwrap(), Some(1 << 30));
-        assert_eq!(parse_cache_limit("0").unwrap(), None);
-        for invalid in ["", "1GB", "-1", "NaN", "inf", "1e100", "1e-30"] {
-            assert!(parse_cache_limit(invalid).is_err(), "{invalid}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod lifecycle_tests {
-    use super::*;
-
-    #[test]
-    fn voice_snapshot_is_revoked_when_its_worker_state_unwinds() {
-        let voices = VoiceSnapshot::default();
-        voices.lock().unwrap().insert("prepared".into());
-        let worker_voices = voices.clone();
-        let result = std::panic::catch_unwind(move || {
-            let _owner = VoiceSnapshotOwner(worker_voices);
-            panic!("simulated worker failure");
-        });
-        assert!(result.is_err());
-        assert!(voices.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn reference_preparation_cancellation_reaches_the_worker_flag() {
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+impl TtsNativeModel {
+    pub fn new_with_active_prepare_for_test(cancelled: Arc<AtomicBool>) -> Result<Self> {
         let (thread, ready) = ModelThread::spawn_with_init(|| Ok(((), ())), |_, _: Command| {});
-        ready.blocking_recv().unwrap().unwrap();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let model = TtsNativeModel {
+        ready
+            .blocking_recv()
+            .map_err(|_| Error::from_reason("TTS test worker exited during initialization"))??;
+        Ok(Self {
             thread,
             metadata: String::new(),
             busy: Arc::new(AtomicBool::new(true)),
             disposed: AtomicBool::new(false),
-            active: Mutex::new(Some(ActiveOperation::Prepare(cancelled.clone()))),
+            active: Mutex::new(Some(ActiveOperation::Prepare(cancelled))),
             voices: VoiceSnapshot::default(),
-        };
-        model.cancel_voice_preparation();
-        assert!(super::super::check_cancelled(&cancelled).is_err());
-        assert!(model.busy.load(Ordering::Acquire));
+        })
     }
 
-    #[test]
-    fn qwen3_tts_model_drop_cancels_reference_preparation() {
-        // No model or MLX arrays are needed to exercise the native owner lifecycle.
-        let (thread, ready) = ModelThread::spawn_with_init(|| Ok(((), ())), |_, _: Command| {});
-        ready.blocking_recv().unwrap().unwrap();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let model = TtsNativeModel {
-            thread,
-            metadata: String::new(),
-            busy: Arc::new(AtomicBool::new(true)),
-            disposed: AtomicBool::new(false),
-            active: Mutex::new(Some(ActiveOperation::Prepare(cancelled.clone()))),
-            voices: VoiceSnapshot::default(),
-        };
-        drop(model);
-        assert!(super::super::check_cancelled(&cancelled).is_err());
+    pub fn is_busy_for_test(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
     }
 }

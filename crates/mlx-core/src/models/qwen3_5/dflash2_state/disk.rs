@@ -8,8 +8,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
-use mlx_paged_attn::Landed;
 use mlx_paged_attn::{
     ColdCacheKey, ColdGroup, ColdStateLabel, ColdStateObject, EnqueueRefused, MakeRoom,
     state_object_bytes,
@@ -19,8 +17,6 @@ use crate::array::DType;
 use crate::array::memory::WeightsResident;
 use crate::cold_tier::{CheckpointFiles, CheckpointLoadGuard, ShardIdentity};
 use crate::disk_tier::source_hold::open_disk_tier_with_source;
-#[cfg(test)]
-use crate::disk_tier::state_disk::{ChainCursor, chain_keys};
 use crate::disk_tier::state_disk::{
     KvPoolHandle, PendingWrite, StateDiskCodec, StateDiskEngine, lineage_of, missing_keys,
 };
@@ -38,19 +34,27 @@ use crate::transformer::paged_kv_cache_adapter::{ColdTierContext, PagedKVCacheAd
 
 use super::migrate::part_page_keys;
 use super::paged::{DFlash2States, PagedAnchor};
-#[cfg(test)]
-use super::store::PART_PAGE_ROWS;
 use super::store::{DiskCopy, Entry, EntryId, HybridStateStore, Lineage, StateClass};
 use super::write_behind::WriteBehind;
 
-#[cfg(test)]
-pub(crate) use crate::disk_tier::state_disk::{ChainStep, Staged, adopt_states_on};
+#[cfg(all(test, not(feature = "test-hooks")))]
+pub(crate) use crate::disk_tier::state_disk::Staged;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use crate::disk_tier::state_disk::{ChainStep, Staged, adopt_states_on};
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) use crate::disk_tier::state_disk::{
     HeldTier, PersistStatus, ReadWait, Reclaimed, Tick, copy_demand_bytes, instant_at, label_of,
     lineage_keys, state_context,
 };
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use crate::disk_tier::state_disk::{
+    HeldTier, PersistStatus, ReadWait, Reclaimed, Tick, copy_demand_bytes, instant_at, label_of,
+    lineage_keys, state_context,
+};
 
-pub(crate) struct Qwen35StateCodec {
+pub struct Qwen35StateCodec {
     gdn: GdnSidecarGeometry,
     window_slots: u32,
 }
@@ -101,12 +105,12 @@ impl StateDiskCodec for Qwen35StateCodec {
 }
 
 /// The model's state tier: one per model, so one state write in flight.
-pub(crate) struct StateDisk {
-    pub(crate) engine: StateDiskEngine<Qwen35StateCodec>,
+pub struct StateDisk {
+    pub engine: StateDiskEngine<Qwen35StateCodec>,
     /// The landing pages the governor last read from this tier.
     published_landing: u32,
-    pub(crate) counters: DiskCounters,
-    pub(crate) write_behind: WriteBehind,
+    pub counters: DiskCounters,
+    pub write_behind: WriteBehind,
 }
 
 impl Deref for StateDisk {
@@ -125,19 +129,19 @@ impl DerefMut for StateDisk {
 
 /// Splash `StateCacheSnapshot` disk counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct DiskCounters {
-    pub(crate) offloads: u64,
-    pub(crate) offload_failures: u64,
-    pub(crate) invalidations: u64,
-    pub(crate) promotions: u64,
-    pub(crate) promotions_skipped: u64,
+pub struct DiskCounters {
+    pub offloads: u64,
+    pub offload_failures: u64,
+    pub invalidations: u64,
+    pub promotions: u64,
+    pub promotions_skipped: u64,
     /// States a persistent tier took back at load (Splash
     /// `CacheAdoption::states`).
-    pub(crate) adopted: u64,
+    pub adopted: u64,
 }
 
 impl StateDisk {
-    pub(crate) fn writing(&self) -> bool {
+    pub fn writing(&self) -> bool {
         self.engine.writing()
     }
 
@@ -146,7 +150,7 @@ impl StateDisk {
     /// checkpoint->ordinary SSD relabel retry deadline (when no state write or
     /// relabel is already in flight to wake the model on landing), and any
     /// backed-off transient SSD verification retry deadline.
-    pub(crate) fn next_wakeup_at(
+    pub fn next_wakeup_at(
         &self,
         store: &HybridStateStore<PagedAnchor>,
         now: f64,
@@ -164,16 +168,12 @@ impl StateDisk {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn next_wakeup(
-        &self,
-        store: &HybridStateStore<PagedAnchor>,
-        now: f64,
-    ) -> Option<f64> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn next_wakeup(&self, store: &HybridStateStore<PagedAnchor>, now: f64) -> Option<f64> {
         self.next_wakeup_at(store, now, Instant::now())
     }
 
-    pub(crate) fn new(
+    pub fn new(
         tier: Arc<DiskTier>,
         gdn: GdnSidecarGeometry,
         window_bytes: Option<u64>,
@@ -203,7 +203,7 @@ impl StateDisk {
 /// Splash `StateCache::reclaimWrites`: a RAM copy without a disk copy, on a
 /// tier that takes writes and holds it with its chain. The walk's listing
 /// and [`reclaim`] both follow it (Splash `Cache::stateReclaim`).
-pub(crate) fn reclaim_writes(states: &DFlash2States, id: EntryId) -> bool {
+pub fn reclaim_writes(states: &DFlash2States, id: EntryId) -> bool {
     states
         .disk
         .as_ref()
@@ -215,7 +215,7 @@ pub(crate) fn reclaim_writes(states: &DFlash2States, id: EntryId) -> bool {
 /// written while the staging buffer is free, its RAM free at once (the
 /// write reads its own copy), and waits while it is not; any other leaves
 /// with no copy, as does one the tier cannot hold with its chain.
-pub(crate) fn reclaim<T: DFlash2Target>(target: &mut T, id: EntryId) -> Reclaimed {
+pub fn reclaim<T: DFlash2Target>(target: &mut T, id: EntryId) -> Reclaimed {
     let config = target.dense_config().into_owned();
     let DFlash2States { store, disk, .. } = target.dflash2_states_mut();
     let Some(disk) = disk.as_mut() else {
@@ -247,8 +247,9 @@ pub(crate) fn reclaim<T: DFlash2Target>(target: &mut T, id: EntryId) -> Reclaime
 /// Splash `StateCache::startWrite`: encodes `id`'s RAM copy into the
 /// staging buffer and hands it to the tier's writer; its disk copy is in
 /// flight from then on. Without `keep_ram` the RAM copy goes at once.
-#[cfg(test)]
-pub(crate) fn stage<T: DFlash2Target>(
+#[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
+pub fn stage<T: DFlash2Target>(
     target: &mut T,
     id: EntryId,
     room: MakeRoom,
@@ -269,7 +270,7 @@ pub(crate) fn stage<T: DFlash2Target>(
 
 /// Splash `StateCache::pollOffload` and `Cache::pollTransfers`. True when
 /// anything landed.
-pub(crate) fn poll_offload<T: DFlash2Target>(target: &mut T) -> bool {
+pub fn poll_offload<T: DFlash2Target>(target: &mut T) -> bool {
     let DFlash2States { store, disk, .. } = target.dflash2_states_mut();
     let Some(disk) = disk.as_mut() else {
         return false;
@@ -284,8 +285,8 @@ pub(crate) fn poll_offload<T: DFlash2Target>(target: &mut T) -> bool {
 
 /// Splash `Cache::persist` for the chain under a disk state, on the model
 /// thread.
-#[cfg(test)]
-pub(crate) fn chain_step<T: DFlash2Target>(target: &mut T, deadline: Instant) -> ChainStep {
+#[cfg(feature = "test-hooks")]
+pub fn chain_step<T: DFlash2Target>(target: &mut T, deadline: Instant) -> ChainStep {
     let Some(kv) = target.paged_adapter_ref().map(KvPoolHandle::from_adapter) else {
         return ChainStep::default();
     };
@@ -306,7 +307,7 @@ pub(crate) fn chain_step<T: DFlash2Target>(target: &mut T, deadline: Instant) ->
 /// `tick` allows, the blocks the writes in flight return published, and
 /// the model's progress signaled when anything landed or a chain settled
 /// (Splash `signalResourceProgress`). True on progress.
-pub(crate) fn tick<T: DFlash2Target>(target: &mut T, tick: Tick) -> bool {
+pub fn tick<T: DFlash2Target>(target: &mut T, tick: Tick) -> bool {
     if target.dflash2_states().disk.is_none() {
         return false;
     }
@@ -377,7 +378,7 @@ pub(crate) fn tick<T: DFlash2Target>(target: &mut T, tick: Tick) -> bool {
 /// The blocks the chain's writes in flight free once they land: the marked
 /// chain of a disk-only state whose blocks are in flight (Splash
 /// `Returning::landingPages`).
-pub(crate) fn landing_pages<T: DFlash2Target>(target: &T) -> u32 {
+pub fn landing_pages<T: DFlash2Target>(target: &T) -> u32 {
     let states = target.dflash2_states();
     let Some(disk) = states.disk.as_ref() else {
         return 0;
@@ -387,7 +388,7 @@ pub(crate) fn landing_pages<T: DFlash2Target>(target: &T) -> u32 {
 }
 
 /// The governor's clock, as the model's registration reads it.
-pub(crate) fn clock<T: DFlash2Target>(target: &T) -> f64 {
+pub fn clock<T: DFlash2Target>(target: &T) -> f64 {
     target
         .memory_registration()
         .map_or_else(crate::engine::governor::governor, |guard| guard.governor())
@@ -396,7 +397,7 @@ pub(crate) fn clock<T: DFlash2Target>(target: &T) -> f64 {
 
 /// What the RAM copies whose copies ahead are in flight free once those
 /// land (Splash `Cache::copyingAheadBytes`).
-pub(crate) fn copying_ahead_bytes(states: &DFlash2States) -> u64 {
+pub fn copying_ahead_bytes(states: &DFlash2States) -> u64 {
     states
         .disk
         .as_ref()
@@ -405,17 +406,13 @@ pub(crate) fn copying_ahead_bytes(states: &DFlash2States) -> u64 {
 
 /// Splash `Cache::persist` with `StateCache::persist`: a copy ahead of
 /// `id`'s RAM copy and its chain.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn persist<T: DFlash2Target>(target: &mut T, id: EntryId) -> PersistStatus {
+#[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+pub fn persist<T: DFlash2Target>(target: &mut T, id: EntryId) -> PersistStatus {
     persist_point(target, id, false)
 }
 
 /// [`persist`] with persistent prompt-head flag `head`.
-pub(crate) fn persist_point<T: DFlash2Target>(
-    target: &mut T,
-    id: EntryId,
-    head: bool,
-) -> PersistStatus {
+pub fn persist_point<T: DFlash2Target>(target: &mut T, id: EntryId, head: bool) -> PersistStatus {
     let config = target.dense_config().into_owned();
     let kv = target.paged_adapter_ref().map(KvPoolHandle::from_adapter);
     let step = {
@@ -440,7 +437,7 @@ pub(crate) fn persist_point<T: DFlash2Target>(
 /// Splash `QwenCompositeState::canSnapshotToDisk`: the tier takes writes
 /// and the staging buffer is free. No write budget holds a state back, in
 /// use or not.
-pub(crate) fn can_snapshot_to_disk(states: &DFlash2States) -> bool {
+pub fn can_snapshot_to_disk(states: &DFlash2States) -> bool {
     states
         .disk
         .as_ref()
@@ -452,7 +449,7 @@ pub(crate) fn can_snapshot_to_disk(states: &DFlash2States) -> bool {
 /// window, both at the end of `lineage`, go through the staging buffer to
 /// the tier as a state with no RAM copy, its write in flight. `None` when
 /// nothing was published.
-pub(crate) fn publish_from_lane<T: DFlash2Target>(
+pub fn publish_from_lane<T: DFlash2Target>(
     target: &mut T,
     sink: &mut (dyn crate::models::qwen3_5::paged_forward::PrefillTapSink + '_),
     lineage: Lineage<'_>,
@@ -556,14 +553,16 @@ pub(crate) fn publish_from_lane<T: DFlash2Target>(
 }
 
 /// Takes the staging buffer as a write in flight would.
-#[cfg(test)]
-pub(crate) fn hold_staging(states: &mut DFlash2States) -> Option<Vec<u8>> {
+#[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
+pub fn hold_staging(states: &mut DFlash2States) -> Option<Vec<u8>> {
     states.disk.as_mut()?.staging.take()
 }
 
 /// Gives back a buffer [`hold_staging`] took.
-#[cfg(test)]
-pub(crate) fn return_staging(states: &mut DFlash2States, staging: Vec<u8>) {
+#[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
+pub fn return_staging(states: &mut DFlash2States, staging: Vec<u8>) {
     if let Some(disk) = states.disk.as_mut() {
         disk.staging = Some(staging);
     }
@@ -571,7 +570,7 @@ pub(crate) fn return_staging(states: &mut DFlash2States, staging: Vec<u8>) {
 
 /// The key of `id`'s state object on the tier: its disk copy's, else the
 /// key a write gives it.
-pub(crate) fn state_object_key(states: &DFlash2States, id: EntryId) -> Option<ColdCacheKey> {
+pub fn state_object_key(states: &DFlash2States, id: EntryId) -> Option<ColdCacheKey> {
     let disk = states.disk.as_ref()?;
     let entry = states.store.get(id)?;
     entry
@@ -582,7 +581,7 @@ pub(crate) fn state_object_key(states: &DFlash2States, id: EntryId) -> Option<Co
 
 /// The staging buffer is free now, the writer's landings taken first; a
 /// state read started now does not wait. True without a tier.
-pub(crate) fn staging_free<T: DFlash2Target>(target: &mut T) -> bool {
+pub fn staging_free<T: DFlash2Target>(target: &mut T) -> bool {
     if target.dflash2_states().disk.is_none() {
         return true;
     }
@@ -594,25 +593,26 @@ pub(crate) fn staging_free<T: DFlash2Target>(target: &mut T) -> bool {
         .is_none_or(|disk| disk.staging_free())
 }
 
-pub(crate) fn read_wait(states: &DFlash2States) -> Option<ReadWait> {
+pub fn read_wait(states: &DFlash2States) -> Option<ReadWait> {
     Some(states.disk.as_ref()?.engine.acquire_read_wait())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static STATE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Test-only: the state reads this thread started.
-#[cfg(test)]
-pub(crate) fn state_reads() -> u64 {
+#[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(all(test, not(feature = "test-hooks")), allow(dead_code))]
+pub fn state_reads() -> u64 {
     STATE_READS.with(std::cell::Cell::get)
 }
 
 /// The object a disk copy of `id` holds, read back through the staging
 /// buffer's shape.
-#[cfg(test)]
-pub(crate) fn read_object(states: &DFlash2States, id: EntryId) -> Option<Vec<u8>> {
+#[cfg(feature = "test-hooks")]
+pub fn read_object(states: &DFlash2States, id: EntryId) -> Option<Vec<u8>> {
     let disk = states.disk.as_ref()?;
     let entry = states.store.get(id)?;
     let copy = entry.disk()?;
@@ -629,8 +629,8 @@ pub(crate) fn read_object(states: &DFlash2States, id: EntryId) -> Option<Vec<u8>
 }
 
 /// `anchor` as the tier writes it: the GDN cell, then the window.
-#[cfg(test)]
-pub(crate) fn encode_anchor(
+#[cfg(feature = "test-hooks")]
+pub fn encode_anchor(
     states: &DFlash2States,
     config: &Qwen3_5Config,
     anchor: &PagedAnchor,
@@ -648,7 +648,7 @@ pub(crate) fn encode_anchor(
 
 /// Splash `StateCache::erase`: `id` leaves with its disk copy. The caller
 /// re-syncs the marks.
-pub(crate) fn erase(states: &mut DFlash2States, id: EntryId) -> bool {
+pub fn erase(states: &mut DFlash2States, id: EntryId) -> bool {
     let DFlash2States { store, disk, .. } = states;
     match disk.as_mut() {
         Some(disk) => disk.engine.erase(store, id),
@@ -658,7 +658,7 @@ pub(crate) fn erase(states: &mut DFlash2States, id: EntryId) -> bool {
 
 /// Splash `StateCache::discardState` after a restore that cannot come
 /// back: a state with a RAM copy loses only its disk copy, any other goes.
-pub(crate) fn discard_state<T: DFlash2Target>(target: &mut T, id: EntryId) {
+pub fn discard_state<T: DFlash2Target>(target: &mut T, id: EntryId) {
     let DFlash2States { store, disk, .. } = target.dflash2_states_mut();
     let Some(disk) = disk.as_mut() else {
         return;
@@ -675,7 +675,7 @@ pub(crate) fn discard_state<T: DFlash2Target>(target: &mut T, id: EntryId) {
 /// leading blocks resident and every block past them on the tier. The rows
 /// of a part page are in no block: with either copy the state's fragment is
 /// on the tier.
-pub(crate) fn restorable<T: DFlash2Target>(target: &T, id: EntryId) -> bool {
+pub fn restorable<T: DFlash2Target>(target: &T, id: EntryId) -> bool {
     let states = target.dflash2_states();
     let Some(entry) = states.store.get(id) else {
         return false;
@@ -744,12 +744,12 @@ fn wait_for_staging<T: DFlash2Target>(target: &mut T, deadline: Instant) -> bool
 /// layout; its cell is decoded into GDN slots and, with `window`, its
 /// context window taken into it. `None` when the object is missing,
 /// damaged or of another layout.
-pub(crate) fn read_state<T: DFlash2Target>(
+pub fn read_state<T: DFlash2Target>(
     target: &mut T,
     id: EntryId,
     window: Option<&mut DraftContextWindow>,
 ) -> Option<Vec<Qwen3_5LayerCache>> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     STATE_READS.with(|reads| reads.set(reads.get() + 1));
     let deadline = Instant::now()
         + Duration::from_secs_f64(crate::engine::governor::wait::RESOURCE_WAIT_SECONDS);
@@ -775,7 +775,7 @@ pub(crate) fn read_state<T: DFlash2Target>(
 
 /// Splash `StateCache::promote`: disk-only `id` takes `anchor` as its RAM
 /// copy, and its chain is marked again.
-pub(crate) fn promote<T: DFlash2Target>(target: &mut T, id: EntryId, anchor: PagedAnchor) -> bool {
+pub fn promote<T: DFlash2Target>(target: &mut T, id: EntryId, anchor: PagedAnchor) -> bool {
     let states = target.dflash2_states_mut();
     if !states.store.promote(id, anchor) {
         return false;
@@ -788,14 +788,14 @@ pub(crate) fn promote<T: DFlash2Target>(target: &mut T, id: EntryId, anchor: Pag
 }
 
 /// A promotion the ledger refused: the state stays on disk alone.
-pub(crate) fn promotion_skipped(states: &mut DFlash2States) {
+pub fn promotion_skipped(states: &mut DFlash2States) {
     if let Some(disk) = states.disk.as_mut() {
         disk.counters.promotions_skipped += 1;
     }
 }
 
 /// Splash `Cache::adopt` at a persistent tier's load.
-pub(crate) fn adopt_all<T: DFlash2Target>(target: &mut T) -> u64 {
+pub fn adopt_all<T: DFlash2Target>(target: &mut T) -> u64 {
     // A fragment is 16 rows of a page with token-major keys: only a pool of
     // that page takes one.
     let part_pages = target
@@ -843,7 +843,7 @@ struct HeldDFlash2Tier {
 /// Sets the tier, its states and the adapter's view of it aside behind an
 /// empty store: what a warm-up's cache reset clears is not theirs, and no
 /// scratch turn can stage, write, adopt or evict one. `None` without a tier.
-pub(crate) fn hold_tier<T: DFlash2Target>(target: &mut T) -> Option<HeldTier> {
+pub fn hold_tier<T: DFlash2Target>(target: &mut T) -> Option<HeldTier> {
     let states = target.dflash2_states_mut();
     let disk = states.disk.take()?;
     let empty = HybridStateStore::new(states.store.block_size());
@@ -862,7 +862,7 @@ pub(crate) fn hold_tier<T: DFlash2Target>(target: &mut T) -> Option<HeldTier> {
 }
 
 /// Puts a [`hold_tier`] back; the store that stood in for it goes.
-pub(crate) fn release_tier<T: DFlash2Target>(target: &mut T, held: HeldTier) {
+pub fn release_tier<T: DFlash2Target>(target: &mut T, held: HeldTier) {
     let Some(HeldDFlash2Tier {
         store,
         prompt_heads,
@@ -884,7 +884,7 @@ pub(crate) fn release_tier<T: DFlash2Target>(target: &mut T, held: HeldTier) {
 
 /// Splash `closePersistentCache` with `FdTransport::runFlush` at a clean
 /// stop.
-pub(crate) fn close_cache<T: DFlash2Target>(target: &mut T, deadline: Instant) -> bool {
+pub fn close_cache<T: DFlash2Target>(target: &mut T, deadline: Instant) -> bool {
     let Some(tier) = target
         .dflash2_states()
         .disk
@@ -953,7 +953,7 @@ pub(crate) fn close_cache<T: DFlash2Target>(target: &mut T, deadline: Instant) -
 }
 
 /// What a target load hands its tier.
-pub(crate) struct TierLoad<'a> {
+pub struct TierLoad<'a> {
     /// The cold fingerprint's family: `qwen3_5` or `qwen3_5_moe`.
     pub family: &'static str,
     /// The config text the KV fingerprint hashes
@@ -971,7 +971,7 @@ pub(crate) struct TierLoad<'a> {
 }
 
 /// A draft load's draft, as its tier names it.
-pub(crate) struct DraftTier<'a> {
+pub struct DraftTier<'a> {
     pub model: &'a DFlash2Model,
     pub files: &'a DraftLoadGuard<'a>,
 }
@@ -979,13 +979,13 @@ pub(crate) struct DraftTier<'a> {
 /// The draft's files as Splash `assembly.verify` holds every source of the
 /// namespace, the draft's with the target's: taken before the draft loads,
 /// compared once its identity is read.
-pub(crate) struct DraftLoadGuard<'a> {
+pub struct DraftLoadGuard<'a> {
     dir: &'a Path,
     before_read: Option<HashMap<String, ShardIdentity>>,
 }
 
 impl<'a> DraftLoadGuard<'a> {
-    pub(crate) fn before_read(dir: &'a Path, enabled: bool) -> Self {
+    pub fn before_read(dir: &'a Path, enabled: bool) -> Self {
         Self {
             dir,
             before_read: enabled.then(|| draft_identities(dir)).flatten(),
@@ -1011,7 +1011,7 @@ fn draft_identities(dir: &Path) -> Option<HashMap<String, ShardIdentity>> {
 /// context and the model's state tier, whose landings wake `model`'s
 /// thread, or `None` when the tier stays off. A state is the GDN cell and
 /// the draft window, the cell alone without a draft.
-pub(crate) fn open_state_disk(
+pub fn open_state_disk(
     load: &TierLoad<'_>,
     options: &DiskTierOptions,
     model: u64,
@@ -1101,7 +1101,7 @@ fn move_held_source(disk: &StateDisk, pool: &mlx_paged_attn::LayerKVPool) {
 /// its pool has `block_size` pages and the cache identity text
 /// `cache_identity`: the same namespace, state and KV fingerprints, from the
 /// same files, config bytes and geometry.
-pub(crate) fn tier_identity(
+pub fn tier_identity(
     load: &TierLoad<'_>,
     block_size: u32,
     cache_identity: &str,
@@ -1173,7 +1173,154 @@ pub(crate) fn tier_identity(
     })
 }
 
-#[cfg(all(test, target_os = "macos"))]
-mod part_page_tests;
-#[cfg(test)]
-pub(crate) mod tests;
+/// Non-test helpers retained for remaining in-crate `engine/` tests and shared
+/// with `mlx-core-tests` under `test-hooks`.
+#[cfg(any(test, feature = "test-hooks"))]
+#[allow(dead_code)]
+#[cfg_attr(not(test), allow(clippy::unwrap_used, clippy::expect_used))]
+#[doc(hidden)]
+pub mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::array::DType;
+    use crate::disk_tier::{CacheDisk, DiskTier, DiskTierOptions, open_disk_tier};
+    use crate::models::qwen3_5::config::Qwen3_5Config;
+    use crate::models::qwen3_5::dflash2_state::paged::PagedAnchor;
+    use crate::models::qwen3_5::draft_context::DraftContextWindow;
+
+    /// A temporary SSD tier under a fresh test root.
+    pub struct TestTier {
+        pub tier: Arc<DiskTier>,
+        pub root: PathBuf,
+    }
+
+    impl Drop for TestTier {
+        fn drop(&mut self) {
+            self.tier.close(std::time::Instant::now());
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    pub fn test_tier(tag: &str, limit: u64) -> TestTier {
+        open_test_tier(tag, limit, false)
+    }
+
+    /// A persistent SSD tier under a fresh test root.
+    pub fn persistent_test_tier(tag: &str, limit: u64) -> TestTier {
+        open_test_tier(tag, limit, true)
+    }
+
+    impl TestTier {
+        /// The same tier as the next process opens it: this one closed, its
+        /// files kept.
+        pub fn reopen(mut self, tag: &str, limit: u64) -> TestTier {
+            let root = std::mem::take(&mut self.root);
+            let persistent = self.tier.persistent;
+            drop(self);
+            let tier = tier_at(&root, tag, limit, persistent);
+            TestTier { tier, root }
+        }
+    }
+
+    /// A temporary SSD tier whose writer queues `depth` block jobs and keeps
+    /// `reserve` bytes of the volume free.
+    pub fn test_tier_with(tag: &str, limit: u64, depth: usize, reserve: u64) -> TestTier {
+        crate::disk_tier::TEST_WRITER.with(|writer| writer.set(Some((depth, reserve))));
+        let tier = open_test_tier(tag, limit, false);
+        crate::disk_tier::TEST_WRITER.with(|writer| writer.set(None));
+        tier
+    }
+
+    fn open_test_tier(tag: &str, limit: u64, persistent: bool) -> TestTier {
+        let root = std::env::temp_dir().join(format!(
+            "mlx-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("temp root");
+        let tier = tier_at(&root, tag, limit, persistent);
+        TestTier { tier, root }
+    }
+
+    pub fn tier_at(
+        root: &std::path::Path,
+        tag: &str,
+        limit: u64,
+        persistent: bool,
+    ) -> Arc<DiskTier> {
+        let options = DiskTierOptions {
+            cache_disk: CacheDisk::Bytes(limit),
+            persistent,
+            cache_dir: persistent.then(|| root.join("cache")),
+            temp_root: Some(root.join("tmp")),
+        };
+        std::fs::create_dir_all(root.join("tmp")).expect("temp root");
+        let identity = || {
+            let fingerprint =
+                mlx_paged_attn::ColdCacheFingerprint::from_components([tag.as_bytes()]);
+            Some(crate::disk_tier::PersistentIdentity {
+                namespace: "0123456789abcdef0123456789abcdef".to_string(),
+                state: fingerprint,
+                kv: fingerprint,
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let tier = open_disk_tier(&options, identity, 1 << 20).expect("a tier");
+            if tier.persistent == persistent || std::time::Instant::now() >= deadline {
+                assert_eq!(tier.persistent, persistent);
+                return tier;
+            }
+            drop(tier);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// The model's states on `tier`, their window `window` bytes (0: a load
+    /// without a draft, whose state is the GDN cell alone).
+    pub fn attach_tier(
+        states: &mut DFlash2States,
+        config: &Qwen3_5Config,
+        adapter: &PagedKVCacheAdapter,
+        tier: &TestTier,
+        window: u64,
+        slots: u32,
+    ) {
+        let gdn = gdn_sidecar::geometry(config, DType::BFloat16).expect("a GDN geometry");
+        let block_bytes = mlx_paged_attn::block_object_bytes(adapter.layer_kv_pool());
+        states.disk = Some(
+            StateDisk::new(
+                Arc::clone(&tier.tier),
+                gdn,
+                (window > 0).then_some(window),
+                slots,
+                "test geometry".to_string(),
+                block_bytes,
+            )
+            .expect("a state disk"),
+        );
+    }
+
+    /// A state of `config`'s GDN geometry the tier can write, with `window`.
+    pub fn writable_anchor(config: &Qwen3_5Config, window: DraftContextWindow) -> PagedAnchor {
+        let gdn = gdn_sidecar::geometry(config, DType::BFloat16).expect("a GDN geometry");
+        let cell = vec![0x3c; gdn.cell_bytes().expect("cell bytes") as usize];
+        let linear = gdn_sidecar::decode_caches(config, &gdn, &cell)
+            .expect("decode")
+            .expect("the geometry's cell");
+        let mut arrays = Vec::new();
+        for cache in &linear {
+            cache.collect_arrays(&mut arrays);
+        }
+        crate::array::MxArray::eval_arrays(&arrays).expect("eval");
+        PagedAnchor {
+            linear,
+            window: Some(window),
+        }
+    }
+}

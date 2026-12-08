@@ -1,0 +1,16 @@
+mod assistant;
+mod assistant_decode;
+mod attention;
+mod audio_processor;
+mod config;
+mod dspark;
+mod dspark_decode;
+mod mlp;
+mod model;
+mod output_parser;
+mod persistence;
+mod scheduled_dspark;
+mod sliding_sidecar;
+mod vision;
+mod vision_embedder;
+mod vision_mask;

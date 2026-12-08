@@ -9,8 +9,8 @@ use napi::Result;
 use crate::array::{DType, MxArray};
 
 pub(crate) const DTYPE_BF16: u8 = 1;
-pub(crate) const DTYPE_F16: u8 = 2;
-pub(crate) const DTYPE_F32: u8 = 3;
+pub const DTYPE_F16: u8 = 2;
+pub const DTYPE_F32: u8 = 3;
 pub(crate) const DTYPE_I8: u8 = 4;
 
 fn dtype_code(dtype: DType, allow_bf16: bool) -> Option<u8> {
@@ -35,7 +35,7 @@ fn element_bytes(code: u8, allow_bf16: bool) -> Option<usize> {
 
 /// Where an encoding goes: a growing buffer, or one fixed span that takes
 /// nothing past its end.
-pub(crate) trait Sink {
+pub trait Sink {
     fn put(&mut self, bytes: &[u8]);
     fn reserve(&mut self, _bytes: usize) {}
 }
@@ -89,7 +89,7 @@ impl Sink for Span<'_> {
     }
 }
 
-pub(crate) struct Writer<S>(pub(crate) S);
+pub struct Writer<S>(pub S);
 
 impl<S: Sink> Writer<S> {
     pub(crate) fn put(&mut self, bytes: &[u8]) {
@@ -125,7 +125,7 @@ impl<S: Sink> Writer<S> {
 
     /// Every array's descriptor (absent ones kept as absent), then their
     /// bytes in order. False when a dtype has no code.
-    pub(crate) fn arrays(&mut self, arrays: &[Option<&MxArray>], allow_bf16: bool) -> Result<bool> {
+    pub fn arrays(&mut self, arrays: &[Option<&MxArray>], allow_bf16: bool) -> Result<bool> {
         self.u32(arrays.len() as u32);
         let mut data = 0usize;
         let mut codes = Vec::with_capacity(arrays.len());
@@ -166,14 +166,14 @@ impl<S: Sink> Writer<S> {
         Ok(true)
     }
 
-    pub(crate) fn into_inner(self) -> S {
+    pub fn into_inner(self) -> S {
         self.0
     }
 }
 
 /// Parsed descriptor + raw little-endian payload slice for one serialized array
 /// before MLX allocation.
-pub(crate) struct RawArray<'a> {
+pub struct RawArray<'a> {
     pub(crate) code: u8,
     pub(crate) shape: Vec<i64>,
     pub(crate) bytes: &'a [u8],
@@ -225,17 +225,17 @@ impl RawArray<'_> {
     }
 }
 
-pub(crate) struct Reader<'a> {
+pub struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
 }
 
 impl<'a> Reader<'a> {
-    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+    pub fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, at: 0 }
     }
 
-    pub(crate) fn at_end(&self) -> bool {
+    pub fn at_end(&self) -> bool {
         self.at == self.bytes.len()
     }
 
@@ -269,7 +269,7 @@ impl<'a> Reader<'a> {
     /// Parses `arrays` array descriptors and slices their raw little-endian bytes
     /// purely on the host (zero MLX calls). Returns `None` on framing, dtype,
     /// overflow, or truncation errors.
-    pub(crate) fn raw_arrays(
+    pub fn raw_arrays(
         &mut self,
         arrays: usize,
         allow_bf16: bool,
@@ -316,11 +316,7 @@ impl<'a> Reader<'a> {
     }
 
     /// `arrays` arrays as [`Writer::arrays`] wrote them.
-    pub(crate) fn arrays(
-        &mut self,
-        arrays: usize,
-        allow_bf16: bool,
-    ) -> Option<Vec<Option<MxArray>>> {
+    pub fn arrays(&mut self, arrays: usize, allow_bf16: bool) -> Option<Vec<Option<MxArray>>> {
         self.raw_arrays(arrays, allow_bf16)?
             .into_iter()
             .map(|raw| raw.map(|a| a.to_mx_array()).transpose().ok())
@@ -360,7 +356,7 @@ pub(crate) fn draft_segment_key(
 
 /// The sidecar layout of a segment object: one U8 tensor of `bytes`, at
 /// `boundary`, with `format`, `count` (segment index plus one) and `stride`.
-pub(crate) fn segment_sidecar_layout(
+pub fn segment_sidecar_layout(
     group: ColdGroup,
     boundary: usize,
     format: u32,
@@ -401,52 +397,4 @@ pub(crate) fn segment_sidecar_fits(
     )
     .as_ref()
         == Some(found)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dtype_i8_roundtrip_and_truncation_rejection() {
-        let codes_in: Vec<i8> = (-127..=127i8).cycle().take(128).collect();
-        let scales_in: Vec<u16> = vec![0x3f80, 0x4000, 0x7fc0, 0x0000];
-        let f32_in: Vec<f32> = vec![1.5, -2.25, 0.0, 3.75];
-
-        let codes = MxArray::from_int8(&codes_in, &[1, 4, 32]).unwrap();
-        let scales = MxArray::from_bfloat16(&scales_in, &[1, 4, 1]).unwrap();
-        let f32_arr = MxArray::from_float32(&f32_in, &[4]).unwrap();
-
-        let mut writer = Writer(Vec::new());
-        assert!(
-            writer
-                .arrays(&[Some(&codes), Some(&scales), None, Some(&f32_arr)], true)
-                .unwrap()
-        );
-        let bytes = writer.into_inner();
-
-        let mut reader = Reader::new(&bytes);
-        let decoded = reader.arrays(4, true).unwrap();
-        assert!(reader.at_end());
-        assert_eq!(decoded.len(), 4);
-
-        let d_codes = decoded[0].as_ref().unwrap();
-        assert_eq!(d_codes.dtype().unwrap(), DType::Int8);
-        assert_eq!(d_codes.shape().unwrap().as_ref(), &[1, 4, 32]);
-        assert_eq!(d_codes.to_int8().unwrap(), codes_in);
-
-        let d_scales = decoded[1].as_ref().unwrap();
-        assert_eq!(d_scales.dtype().unwrap(), DType::BFloat16);
-        assert_eq!(d_scales.to_uint16_native().unwrap(), scales_in);
-
-        assert!(decoded[2].is_none());
-
-        let d_f32 = decoded[3].as_ref().unwrap();
-        assert_eq!(d_f32.dtype().unwrap(), DType::Float32);
-        assert_eq!(d_f32.to_float32_vec().unwrap(), f32_in);
-
-        // Truncated payload must be rejected cleanly.
-        let mut truncated = Reader::new(&bytes[..bytes.len() - 1]);
-        assert!(truncated.raw_arrays(4, true).is_none());
-    }
 }

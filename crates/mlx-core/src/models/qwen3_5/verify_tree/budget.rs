@@ -5,7 +5,7 @@ use super::DRAFT_SLOTS;
 // ---------------------------------------------------------------------------
 
 #[inline]
-pub(super) fn logit_f64(p: f64) -> f64 {
+pub fn logit_f64(p: f64) -> f64 {
     let p = p.clamp(1.0e-6, 1.0 - 1.0e-6);
     (p / (1.0 - p)).ln()
 }
@@ -13,14 +13,14 @@ pub(super) fn logit_f64(p: f64) -> f64 {
 /// Logistic calibration parameters for draft proposal acceptance:
 /// `logit(p) = slope * logit(q) + intercepts[position]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct BudgetAcceptance {
+pub struct BudgetAcceptance {
     pub slope: f32,
     pub intercepts: [f32; DRAFT_SLOTS],
 }
 
 impl BudgetAcceptance {
     /// Splash `VerifyBudget::kPrior` fitted on Qwen3.8 / Qwen3.6-35B-A3B decode cycles.
-    pub(crate) const PRIOR: Self = Self {
+    pub const PRIOR: Self = Self {
         slope: 0.7,
         intercepts: [0.0, -0.35, -0.8, -0.75, -0.75, -0.85, -0.45],
     };
@@ -28,7 +28,7 @@ impl BudgetAcceptance {
     /// Calibrated conditional acceptance probability for a draft candidate of
     /// probability `q` at 0-based proposal `position`.
     #[inline]
-    pub(crate) fn estimate(&self, q: f32, position: usize) -> f32 {
+    pub fn estimate(&self, q: f32, position: usize) -> f32 {
         let q = q.clamp(1.0e-6, 1.0 - 1.0e-6);
         let intercept = self.intercepts.get(position).copied().unwrap_or(0.0);
         let z = self.slope * (q / (1.0 - q)).ln() + intercept;
@@ -45,7 +45,7 @@ impl Default for BudgetAcceptance {
 /// One labeled draft node from a completed verification walk, used to refit
 /// [`VerifyBudget`].
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct BudgetLabel {
+pub struct BudgetLabel {
     pub position: usize,
     pub feature: f32,
     pub accepted: bool,
@@ -69,7 +69,7 @@ impl BudgetLabel {
 
 /// Online logistic calibrator for draft tree probabilities (Splash `VerifyBudget`).
 #[derive(Clone, Debug)]
-pub(crate) struct VerifyBudget {
+pub struct VerifyBudget {
     prior: BudgetAcceptance,
     refit_cycles: u64,
     acceptance: [BudgetAcceptance; 2],
@@ -85,14 +85,14 @@ impl Default for VerifyBudget {
 }
 
 impl VerifyBudget {
-    pub(crate) const REFIT_CYCLES: u64 = 64;
-    pub(crate) const MAX_LABELS: usize = 4096;
-    pub(crate) const SLOPE_PRECISION: f64 = 50.0;
-    pub(crate) const INTERCEPT_PRECISION: f64 = 4.0;
+    pub const REFIT_CYCLES: u64 = 64;
+    pub const MAX_LABELS: usize = 4096;
+    pub const SLOPE_PRECISION: f64 = 50.0;
+    pub const INTERCEPT_PRECISION: f64 = 4.0;
     const PARAMS: usize = 1 + DRAFT_SLOTS;
     const NEWTON_ITERS: usize = 16;
 
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             prior: BudgetAcceptance::PRIOR,
             refit_cycles: Self::REFIT_CYCLES,
@@ -105,11 +105,7 @@ impl VerifyBudget {
 
     /// Construct a [`VerifyBudget`] with a model-specific logistic prior and
     /// MAP refit cadence (preserving [`Self::new`] for Qwen3.5/Qwen3.8 defaults).
-    pub(crate) fn with_prior(
-        slope: f64,
-        intercepts: [f64; DRAFT_SLOTS],
-        refit_cycles: usize,
-    ) -> Self {
+    pub fn with_prior(slope: f64, intercepts: [f64; DRAFT_SLOTS], refit_cycles: usize) -> Self {
         let mut prior_intercepts = [0.0f32; DRAFT_SLOTS];
         for (dst, &src) in prior_intercepts.iter_mut().zip(intercepts.iter()) {
             *dst = src as f32;
@@ -128,12 +124,12 @@ impl VerifyBudget {
         }
     }
 
-    pub(crate) fn acceptance(&self, samples: bool) -> &BudgetAcceptance {
+    pub fn acceptance(&self, samples: bool) -> &BudgetAcceptance {
         &self.acceptance[usize::from(samples)]
     }
 
     /// Record a cycle's draft labels and trigger a MAP refit every `refit_cycles`.
-    pub(crate) fn observe(&mut self, samples: bool, labels: &[BudgetLabel]) {
+    pub fn observe(&mut self, samples: bool, labels: &[BudgetLabel]) {
         let slot = usize::from(samples);
         let kept = &mut self.labels[slot];
         let next = &mut self.next[slot];
@@ -161,7 +157,7 @@ impl VerifyBudget {
     }
 
     /// Kept labels for greedy (`false`) or sampled (`true`) lanes, oldest first.
-    pub(crate) fn ordered_labels(&self, samples: bool) -> Vec<BudgetLabel> {
+    pub fn ordered_labels(&self, samples: bool) -> Vec<BudgetLabel> {
         let slot = usize::from(samples);
         let kept = &self.labels[slot];
         let split = self.next[slot].min(kept.len());
@@ -266,13 +262,13 @@ impl VerifyBudget {
 
     /// Maximum a posteriori logistic calibration via damped Newton iterations
     /// regularized toward [`BudgetAcceptance::PRIOR`].
-    pub(crate) fn fit(labels: &[BudgetLabel], start: &BudgetAcceptance) -> BudgetAcceptance {
+    pub fn fit(labels: &[BudgetLabel], start: &BudgetAcceptance) -> BudgetAcceptance {
         Self::fit_with_prior(labels, start, &BudgetAcceptance::PRIOR)
     }
 
     /// Maximum a posteriori logistic calibration via damped Newton iterations
     /// regularized toward an explicit `prior_acceptance`.
-    pub(crate) fn fit_with_prior(
+    pub fn fit_with_prior(
         labels: &[BudgetLabel],
         start: &BudgetAcceptance,
         prior_acceptance: &BudgetAcceptance,
