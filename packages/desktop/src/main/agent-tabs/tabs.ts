@@ -249,6 +249,8 @@ interface Tab {
   attached: ((bound: boolean) => void) | null;
   /** Settles when the bound guest is destroyed. */
   guestGone: Promise<void> | null;
+  /** Take overs so far: an op that a Take over crossed answers `user-control`, Hand back or not. */
+  takeOvers: number;
 }
 
 function cut(text: string, max: number): string {
@@ -327,6 +329,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         keyNoticeAt: 0,
         attached: null,
         guestGone: null,
+        takeOvers: 0,
       };
       tabs.set(conv, tab);
     }
@@ -519,11 +522,12 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
   }
 
   function control(tab: Tab, turn: Turn, deadline: number): OpControl {
+    const takeOvers = tab.takeOvers;
     return {
       gate() {
         if (turn.aborted || tab.owners.stopped.has(turn.owner) || !tab.owners.owners.has(turn.owner)) return 'stopped';
         if (tab.bound === null) return 'stopped';
-        return tab.owners.state === 'user' ? 'user-control' : null;
+        return tab.owners.state === 'user' || tab.takeOvers !== takeOvers ? 'user-control' : null;
       },
       acted() {
         turn.acted = true;
@@ -792,6 +796,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
           host.emit({ conv: tab.conv, kind: 'stop' });
           return;
         case 'take-over':
+          tab.takeOvers += 1;
           setState(tab, takeOver);
           return;
         case 'hand-back':

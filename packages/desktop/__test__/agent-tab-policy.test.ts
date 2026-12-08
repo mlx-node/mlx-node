@@ -487,6 +487,10 @@ function heldCdp(answers: { hits?: unknown } = {}) {
   const answer = (method: string, params: Record<string, unknown>): unknown => {
     if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
     if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+    if (method === 'Page.getLayoutMetrics') {
+      return { cssVisualViewport: { pageX: 0, pageY: 0, clientWidth: 1000, clientHeight: 800 } };
+    }
+    if (method === 'Page.captureScreenshot') return { data: 'AAAA' };
     if (method !== 'Runtime.evaluate') return {};
     const expression = String(params.expression);
     if (expression.includes('globalThis.__mlx =')) {
@@ -526,6 +530,55 @@ function heldCdp(answers: { hits?: unknown } = {}) {
 
 const isInfo = (method: string, params: Record<string, unknown>): boolean =>
   method === 'Runtime.evaluate' && params.expression === '__mlx.info()';
+
+describe('a look checks control again before it answers', () => {
+  const isLayout = (method: string): boolean => method === 'Page.getLayoutMetrics';
+  const isHtml = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && params.expression === '__mlx.html()';
+  const isWalk = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
+
+  it('takes no screenshot when Take over lands while the layout is read', async () => {
+    const { cdp, sent, hold, was } = heldCdp();
+    const release = hold(isLayout);
+    let gate: 'user-control' | null = null;
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run({ kind: 'screenshot' }, fakeControl({ gate: () => gate }));
+    await vi.waitFor(() => expect(sent.some((s) => isLayout(s.method))).toBe(true));
+    gate = 'user-control';
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'user-control' });
+    expect(was('Page.captureScreenshot')).toBe(false);
+  });
+
+  it('returns no picture whose capture Stop overtook', async () => {
+    const { cdp, shots } = fakeCdp();
+    let gate: 'stopped' | null = null;
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run({ kind: 'screenshot' }, fakeControl({ gate: () => gate }));
+    await vi.waitFor(() => expect(shots).toHaveLength(1));
+    gate = 'stopped';
+    shots[0]!({ data: 'AAAA' });
+    expect(await pending).toMatchObject({ ok: false, code: 'stopped' });
+  });
+
+  it('returns no page text or list read across a Take over', async () => {
+    for (const [op, match] of [
+      [{ kind: 'read' }, isHtml],
+      [{ kind: 'snapshot' }, isWalk],
+    ] as const) {
+      const { cdp, sent, hold } = heldCdp();
+      const release = hold(match);
+      let gate: 'user-control' | null = null;
+      const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+      const pending = driver.run(op, fakeControl({ gate: () => gate }));
+      await vi.waitFor(() => expect(sent.some((s) => match(s.method, s.params))).toBe(true));
+      gate = 'user-control';
+      release();
+      expect(await pending).toMatchObject({ ok: false, code: 'user-control' });
+    }
+  });
+});
 
 describe('a click checks again right before the press', () => {
   const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com' };
@@ -1097,6 +1150,28 @@ describe('agent tabs', () => {
     const before = h.events.length;
     await h.call('C', { kind: 'release' });
     expect(h.events.slice(before)).toEqual([{ conv: 'c1', kind: 'state', state: 'stopped' }]);
+  });
+
+  it('drops a look that a Take over and Hand back crossed, so the Control Panel sends it again', async () => {
+    let release: (() => void) | null = null;
+    const h = harness(async (op, control) => {
+      if (op.kind !== 'open') await new Promise<void>((resolve) => (release = resolve));
+      const gate = control.gate();
+      return gate === null ? okReply() : failed(gate);
+    });
+    await h.call('t1', open);
+    const look = h.call('t1', snapshot);
+    await vi.waitFor(() => expect(release).not.toBeNull());
+    const ticket = h.ticketOf()!;
+    h.tabs.userAction(ticket, 'take-over');
+    h.tabs.userAction(ticket, 'hand-back');
+    release!();
+    expect(await look).toMatchObject({ ok: false, code: 'user-control' });
+    release = null;
+    const again = h.call('t1', snapshot);
+    await vi.waitFor(() => expect(release).not.toBeNull());
+    release!();
+    expect(await again).toMatchObject({ ok: true });
   });
 
   it('holds calls while the user has the tab, a new owner included', async () => {

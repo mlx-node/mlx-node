@@ -102,7 +102,7 @@ export interface GuestPage {
 
 /** What the tab manager lends one op. */
 export interface OpControl {
-  /** Before any input: the code that ends the op now, or null. */
+  /** The code that ends the op now, or null: `user-control` also once a Take over came since the op began. */
   gate(): 'stopped' | 'user-control' | null;
   /** The input reached the page; from now on the op finishes. */
   acted(): void;
@@ -686,6 +686,12 @@ export function createDriver(deps: DriverDeps): Driver {
     return ok(from, await walk(control));
   }
 
+  /** A look that Stop or a Take over came during ends with that code: what it saw may be the user's page. */
+  function overtaken(from: Before, control: OpControl): AgentTabReply | null {
+    const gate = control.gate();
+    return gate === null ? null : fail(gate, null, from);
+  }
+
   async function screenshot(control: OpControl): Promise<AgentTabReply> {
     const from = before();
     control.action('screenshot', null);
@@ -699,13 +705,19 @@ export function createDriver(deps: DriverDeps): Driver {
     const fit = view.clientWidth > 0 ? Math.min(1, SHOT_WIDTH_MAX / view.clientWidth) : 1;
     const dpr = info.dpr > 0 ? info.dpr : 1;
     const clip = { x: view.pageX, y: view.pageY, width: view.clientWidth, height: view.clientHeight, scale: fit / dpr };
+    let refused = overtaken(from, control);
+    if (refused !== null) return refused;
     let shot = await captureWithin(cdp, { format: 'jpeg', quality: SHOT_QUALITY, clip }, CAPTURE_WAIT_MS);
     if (shot === null) return fail('hidden', 'the tab is covered', from);
     if (base64Bytes(shot.data) > SHOT_MAX_BYTES) {
+      refused = overtaken(from, control);
+      if (refused !== null) return refused;
       shot = await captureWithin(cdp, { format: 'jpeg', quality: SHOT_RETRY_QUALITY, clip }, CAPTURE_WAIT_MS);
       if (shot === null) return fail('hidden', 'the tab is covered', from);
       if (base64Bytes(shot.data) > SHOT_MAX_BYTES) return fail('failed', 'image too large', from);
     }
+    refused = overtaken(from, control);
+    if (refused !== null) return refused;
     const data = shot.data;
     return {
       ok: true,
@@ -841,13 +853,14 @@ export function createDriver(deps: DriverDeps): Driver {
       case 'snapshot': {
         const from = before();
         control.action('read', null);
-        return ok(from, await walk(control));
+        const walked = await walk(control);
+        return overtaken(from, control) ?? ok(from, walked);
       }
       case 'read': {
         const from = before();
         control.action('read', null);
         const read = await call<{ html: string; text: string }>('__mlx.html()');
-        return { ok: true, page: facts(from), walk: null, read, image: null };
+        return overtaken(from, control) ?? { ok: true, page: facts(from), walk: null, read, image: null };
       }
       case 'screenshot':
         return screenshot(control);
