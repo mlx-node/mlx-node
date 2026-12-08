@@ -612,6 +612,71 @@ describe('mlx_browser and Stop', () => {
   });
 });
 
+describe('mlx_browser late cancel', () => {
+  it("a late cancel of a helper's queued call, after the helper ended, leaves a typed turn's identical call its grant", async () => {
+    const seen: AgentTabRequest[] = [];
+    let release = (): void => {};
+    const gated: BrowserControl = {
+      call: (_id, request) => {
+        if (request.op.kind === 'release' || request.op.kind === 'close') return Promise.resolve(PAGE);
+        seen.push(request);
+        if (request.op.kind !== 'click') return Promise.resolve(PAGE);
+        return new Promise((resolve) => {
+          release = () => resolve(PAGE);
+        });
+      },
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    let asked = 0;
+    const host = new BrowserService({ dir: join(ROOT, 'late-cancel'), control: gated });
+    host.attach({
+      session: () => {
+        asked += 1;
+        return { conv: 'c1', images: false };
+      },
+      allowsOpen: () => true,
+      ledgerAdd: () => {},
+      holdCap: () => {},
+    });
+    await host.fresh();
+    const lateKey = host.issueKey('work')!;
+    const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
+    const grant = (c: BrowserCall, owner: string): void => {
+      host.grant(lateKey, { tool: c.tool, sig: callSignature(c), origin: 'https://example.com', owner });
+    };
+    grant({ tool: 'browser_click', ref: 'e5' }, 't1');
+    grant(snap, 'run:r1');
+    const server = serve(host, lateKey);
+    try {
+      server.write(callTool(1, 'browser_click', { ref: 'e5' }));
+      await settle(() => seen.length === 1, 5_000);
+      server.write(`${callTool(2, 'browser_snapshot', {})}${frame({ jsonrpc: '2.0', id: 9, method: 'ping' })}`);
+      await settle(() => server.replies().has(9) && asked >= 2, 2_000);
+      server.write(
+        frame({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2, reason: 'stopped' } }),
+      );
+      host.ownerEnded(lateKey, 'run:r1');
+      grant(snap, 't2');
+      server.write(`${callTool(3, 'browser_snapshot', {})}${frame({ jsonrpc: '2.0', id: 10, method: 'ping' })}`);
+      await settle(() => server.replies().has(10) && asked >= 3, 2_000);
+      release();
+      await settle(() => server.replies().has(3), 5_000);
+      await server.end();
+      const replies = server.replies();
+      expect([...replies.keys()].filter((id) => id !== 9 && id !== 10)).toEqual([1, 3]);
+      expect(codeOf(replies.get(3))).toBe('page');
+      expect(seen.map((r) => [r.op.kind, r.owner])).toEqual([
+        ['click', 't1'],
+        ['snapshot', 't2'],
+      ]);
+    } finally {
+      server.kill();
+      await host.close();
+    }
+  });
+});
+
 describe('mlx_browser source', () => {
   const files = readdirSync(BROWSER_DIR, { recursive: true })
     .map(String)
