@@ -5219,6 +5219,82 @@ describe('RemoteManager: through Cloudflare', () => {
     }
   });
 
+  it('gives a host forgotten and paired again on the LAN no relay from a ping answered before, and the relay of a ping sent after', async () => {
+    let secretsHold: { reached: () => void; released: Promise<void> } | null = null;
+    const lan = await pairOnLan({
+      writePrivateFile: async (filePath, content) => {
+        const hold = secretsHold;
+        if (hold !== null && basename(filePath) === 'secrets.json') {
+          secretsHold = null;
+          hold.reached();
+          await hold.released;
+        }
+        await atomicWritePrivateFile(filePath, content);
+      },
+    });
+    const relayAt = (script: string): RelayEndpoint => ({
+      url: `https://${script}.studio.workers.dev`,
+      accessKey: newRelayKey(),
+    });
+    const replyWith = (relay: RelayEndpoint | null): RemotePingResult => ({
+      ok: true,
+      hostId: lan.hostId,
+      name: 'Mac Studio',
+      scope: 'control',
+      pqGroup: PQ_TLS_GROUP,
+      engineRunning: false,
+      relay,
+      path: 'direct',
+    });
+    const answers: Array<Promise<RemotePingResult>> = [];
+    pings.answer = () => answers.shift() ?? Promise.reject(new Error('No answer for this ping.'));
+    cleanups.push(() => {
+      pings.answer = null;
+      pairs.edit = null;
+    });
+    const local = async (): Promise<void> => {
+      expect((await lan.air.manager.handleAction({ action: 'connect', payload: { mode: 'local' } })).ok).toBe(true);
+    };
+    const isSaved = (): boolean => lan.air.manager.getState().savedHosts.some((saved) => saved.hostId === lan.hostId);
+
+    let releaseStale!: () => void;
+    answers.push(new Promise((resolve) => (releaseStale = () => resolve(replyWith(relayAt('portato-relay-old'))))));
+    const newer = relayAt('portato-relay-newer');
+    let releaseNewer!: () => void;
+    answers.push(new Promise((resolve) => (releaseNewer = () => resolve(replyWith(newer)))));
+    const sent = pings.calls.length;
+    await lan.connect('remote-control');
+    await waitFor(() => pings.calls.length === sent + 1, 3_000, 'the ping');
+    await local();
+    await lan.connect('remote-control');
+    await local();
+    expect(pings.calls).toHaveLength(sent + 1);
+
+    let release!: () => void;
+    const keyWrite = new Promise<void>((reached) => {
+      secretsHold = { reached, released: new Promise<void>((resolve) => (release = resolve)) };
+    });
+    releaseStale();
+    await keyWrite;
+    const forgotten = lan.air.manager.handleAction({ action: 'forget-host', hostId: lan.hostId });
+    await waitFor(() => !isSaved(), 3_000, 'the host to be forgotten');
+    pairs.edit = ({ relay: _left, ...result }) => result;
+    const pairingCode = await lan.pairingCode();
+    expect(parsePairingCode(pairingCode)?.relay).toBeUndefined();
+    const repaired = lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode } });
+    await waitFor(isSaved, 3_000, 'the host to be saved again');
+    release();
+    expect((await forgotten).ok).toBe(true);
+    expect((await repaired).ok).toBe(true);
+    await waitFor(() => pings.calls.length === sent + 2, 3_000, 'the reply of the stale ping to be handled');
+    expect(lan.relayOfSaved()).toBeUndefined();
+    expect(await lan.savedRoute()).toBeNull();
+
+    releaseNewer();
+    await waitFor(() => lan.relayOfSaved() === newer.url, 3_000, 'the relay of the ping sent after the pairing');
+    expect(await lan.savedRoute()).toEqual(newer);
+  });
+
   it("saves no relay from a pairing code when the host's pair reply says it has none", async () => {
     const lan = await pairOnLan({});
     const relayUrl = await lan.turnOnCloudflare();
@@ -5268,6 +5344,184 @@ describe('RemoteManager: through Cloudflare', () => {
     expect((await lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode } })).ok).toBe(true);
     expect(lan.relayOfSaved()).toBe(relayUrl);
     expect(await lan.savedRoute()).toEqual(codeRelay);
+  });
+
+  /** A pairing code Mac Studio shows now, with these addresses and, when asked, its relay. */
+  async function codeWith(lan: LanPair, addresses: string[], withRelay: boolean): Promise<string> {
+    const { relay, ...shown } = parsePairingCode(await lan.pairingCode())!;
+    expect(relay).toBeDefined();
+    return encodePairingCode({ ...shown, addresses, ...(withRelay ? { relay } : {}) });
+  }
+
+  it("pairs from a code directly with the first of its addresses that answers, and through the code's relay only when none does", async () => {
+    const dead = ['192.0.2.1', '192.0.2.2'];
+    const live = '127.0.0.1';
+    const directTries: string[] = [];
+    const lan = await pairOnLan({
+      connectDirect: (host, port, timeoutMs, signal) => {
+        directTries.push(host);
+        return dead.includes(host)
+          ? Promise.reject(new Error('No route to host'))
+          : connectDirectTcp(host, port, timeoutMs, signal);
+      },
+    });
+    const relayUrl = await lan.turnOnCloudflare();
+    const paths: string[] = [];
+    pairs.edit = (result) => {
+      paths.push(result.path);
+      return result;
+    };
+    cleanups.push(() => {
+      pairs.edit = null;
+    });
+    const savedOf = (res: ApiResponse): SavedRemoteHost => (res as { ok: true; body: SavedRemoteHost }).body;
+    const take = <T>(list: T[]): T[] => list.splice(0, list.length);
+    take(directTries);
+
+    const direct = await lan.air.manager.handleAction({
+      action: 'pair-host',
+      payload: { pairingCode: await codeWith(lan, [dead[0]!, live], true) },
+    });
+    expect(direct.ok).toBe(true);
+    expect(savedOf(direct)).toMatchObject({ host: live, addresses: [live, dead[0]], relay: { url: relayUrl } });
+    expect(take(paths)).toEqual(['direct']);
+    expect(take(directTries)).toEqual([dead[0], live, live]);
+
+    const relayed = await lan.air.manager.handleAction({
+      action: 'pair-host',
+      payload: { pairingCode: await codeWith(lan, dead, true) },
+    });
+    expect(relayed.ok).toBe(true);
+    expect(savedOf(relayed)).toMatchObject({ host: dead[0], addresses: dead, relay: { url: relayUrl } });
+    expect(savedOf(relayed).port).toBeGreaterThan(0);
+    expect(take(paths)).toEqual(['relay']);
+    expect(take(directTries)).toEqual(dead);
+
+    const none = await lan.air.manager.handleAction({
+      action: 'pair-host',
+      payload: { pairingCode: await codeWith(lan, dead, false) },
+    });
+    expect(none).toEqual({ ok: false, code: 'E_UNAVAILABLE', status: 503, message: 'No route to host' });
+    expect(take(paths)).toEqual([]);
+    expect(take(directTries)).toEqual(dead);
+  });
+
+  it("leaves the code's relay its time after addresses that never answer", async () => {
+    const silent = Array.from({ length: 8 }, (_, i) => `192.0.2.${String(i + 1)}`);
+    const directWaits: number[] = [];
+    const lan = await pairOnLan({
+      connectDirect: (host, port, timeoutMs, signal) => {
+        if (!silent.includes(host)) return connectDirectTcp(host, port, timeoutMs, signal);
+        directWaits.push(timeoutMs);
+        vi.setSystemTime(Date.now() + timeoutMs);
+        return Promise.reject(new Error(`Direct connection timed out after ${String(timeoutMs)} ms`));
+      },
+    });
+    await lan.turnOnCloudflare();
+    const pairingCode = await codeWith(lan, silent, true);
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const startedAt = Date.now();
+    const res = await lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode } });
+    const directMs = Date.now() - startedAt;
+    vi.useRealTimers();
+
+    expect(res.ok).toBe(true);
+    expect((res as { ok: true; body: SavedRemoteHost }).body.host).toBe(silent[0]);
+    expect(directWaits).toHaveLength(silent.length);
+    expect(directMs).toBeLessThanOrEqual(silent.length * 1_500);
+  });
+
+  it("goes on to the code's next address, then its relay, past an address where another TLS server answers", async () => {
+    const other = https.createServer(
+      createPqTlsServerOptions(await loadOrCreateHostIdentity(await makeTempDir('portato-other-server-'), 'Other Mac')),
+    );
+    const otherPort = await new Promise<number>((resolve, reject) => {
+      other.once('error', reject);
+      other.listen(0, '127.0.0.1', () => resolve((other.address() as AddressInfo).port));
+    });
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          other.closeAllConnections();
+          other.close(() => resolve());
+        }),
+    );
+    const notHost = '192.0.2.50';
+    const live = '127.0.0.1';
+    const lan = await pairOnLan({
+      connectDirect: (host, port, timeoutMs, signal) =>
+        host === notHost
+          ? connectDirectTcp(live, otherPort, timeoutMs, signal)
+          : connectDirectTcp(host, port, timeoutMs, signal),
+    });
+    await lan.turnOnCloudflare();
+    const paths: string[] = [];
+    pairs.edit = (result) => {
+      paths.push(result.path);
+      return result;
+    };
+    cleanups.push(() => {
+      pairs.edit = null;
+    });
+
+    const next = await lan.air.manager.handleAction({
+      action: 'pair-host',
+      payload: { pairingCode: await codeWith(lan, [notHost, live], true) },
+    });
+    expect(next).toMatchObject({ ok: true });
+    expect((next as { ok: true; body: SavedRemoteHost }).body.host).toBe(live);
+    expect(paths.splice(0, paths.length)).toEqual(['direct']);
+
+    const relayed = await lan.air.manager.handleAction({
+      action: 'pair-host',
+      payload: { pairingCode: await codeWith(lan, [notHost], true) },
+    });
+    expect(relayed).toMatchObject({ ok: true });
+    expect(paths.splice(0, paths.length)).toEqual(['relay']);
+  });
+
+  it("gives the code's addresses a direct try with the time left when its relay cannot be reached", async () => {
+    const live = '127.0.0.1';
+    const dead = '192.0.2.1';
+    const tries: Array<[string, number]> = [];
+    let slowOnce = false;
+    const lan = await pairOnLan({
+      relayConnectSocket: () => Promise.reject(new Error('getaddrinfo ENOTFOUND relay')),
+      connectDirect: (host, port, timeoutMs, signal) => {
+        if (!slowOnce) return connectDirectTcp(host, port, timeoutMs, signal);
+        tries.push([host, timeoutMs]);
+        if (host === dead) return Promise.reject(new Error('No route to host'));
+        if (tries.length === 1) {
+          return Promise.reject(new Error(`Direct connection timed out after ${String(timeoutMs)} ms`));
+        }
+        return connectDirectTcp(host, port, timeoutMs, signal);
+      },
+    });
+    await lan.turnOnCloudflare();
+    const slowCode = await codeWith(lan, [live], true);
+    const paths: string[] = [];
+    pairs.edit = (result) => {
+      paths.push(result.path);
+      return result;
+    };
+    cleanups.push(() => {
+      pairs.edit = null;
+    });
+
+    slowOnce = true;
+    const slow = await lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode: slowCode } });
+    expect(slow).toMatchObject({ ok: true });
+    expect((slow as { ok: true; body: SavedRemoteHost }).body.host).toBe(live);
+    expect(paths).toEqual(['direct']);
+    const [probe, again] = tries.splice(0, tries.length);
+    expect(probe![1]).toBeLessThanOrEqual(1_500);
+    expect(again![1]).toBeGreaterThan(1_500);
+
+    const deadCode = await codeWith(lan, [dead], true);
+    const none = await lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode: deadCode } });
+    expect(none).toEqual({ ok: false, code: 'E_UNAVAILABLE', status: 503, message: 'getaddrinfo ENOTFOUND relay' });
+    expect(tries.map(([host]) => host)).toEqual([dead, dead]);
   });
 
   it('sets up the relay, pairs with a Cloudflare address, and runs both modes through it', async () => {

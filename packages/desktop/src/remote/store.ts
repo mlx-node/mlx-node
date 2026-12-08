@@ -1789,15 +1789,20 @@ export class RemoteStore {
    * Changes run one at a time, in the order sent. A set writes the key (sealed with its URL) first and a drop the URL
    * first, and each is read back only once its file is written: the same relay sent again after a failed write writes
    * what that write left out.
+   *
+   * `current` is asked as the change starts and again as each of its file writes runs; once it says no, the change
+   * stops there and reports false. A set stopped after its key is written leaves that key without a URL, so the host
+   * reads as having no relay; the host's next set replaces the key and its next drop or removal deletes it.
    */
-  setHostRelay(hostId: string, relay: RelayEndpoint | null): Promise<boolean> {
-    const run = (): Promise<boolean> => this._applyHostRelay(hostId, relay);
+  setHostRelay(hostId: string, relay: RelayEndpoint | null, current?: () => boolean): Promise<boolean> {
+    const run = (): Promise<boolean> => this._applyHostRelay(hostId, relay, current ?? (() => true));
     const next = this._relayChain.then(run, run);
     this._relayChain = next.catch(() => {});
     return next;
   }
 
-  private async _applyHostRelay(hostId: string, relay: RelayEndpoint | null): Promise<boolean> {
+  private async _applyHostRelay(hostId: string, relay: RelayEndpoint | null, current: () => boolean): Promise<boolean> {
+    if (!current()) return false;
     const host = this._config.savedHosts.find((entry) => entry.hostId === hostId);
     if (host === undefined) return false;
     const url = relay === null ? null : parseStoredRelayUrl(relay.url);
@@ -1826,24 +1831,41 @@ export class RemoteStore {
         return url === null ? rest : { ...rest, relay: { url } };
       }),
     });
-    const writeKey = (): Promise<void> =>
-      this._persistSecrets(withKey, () => {
-        this._secrets = withKey(this._secrets);
-      });
-    const writeUrl = (): Promise<void> =>
-      this._persistConfig(withUrl, () => {
-        const live = this._config.savedHosts.find((entry) => entry.hostId === hostId);
-        if (live === undefined) return;
-        if (url === null) delete live.relay;
-        else live.relay = { url };
-      });
-    if (relay === null) {
-      if (urlStale) await writeUrl();
-      if (keyStale) await writeKey();
-    } else {
-      if (keyStale) await writeKey();
-      if (urlStale) await writeUrl();
-    }
+    const writeKey = async (): Promise<boolean> => {
+      let applies = false;
+      await this._persistSecrets(
+        (file) => {
+          applies = current();
+          return applies ? withKey(file) : file;
+        },
+        () => {
+          if (applies) this._secrets = withKey(this._secrets);
+        },
+      );
+      return applies;
+    };
+    const writeUrl = async (): Promise<boolean> => {
+      let applies = false;
+      await this._persistConfig(
+        (file) => {
+          applies = current();
+          return applies ? withUrl(file) : file;
+        },
+        () => {
+          const live = this._config.savedHosts.find((entry) => entry.hostId === hostId);
+          if (!applies || live === undefined) return;
+          if (url === null) delete live.relay;
+          else live.relay = { url };
+        },
+      );
+      return applies;
+    };
+    const [first, second] =
+      relay === null
+        ? [urlStale ? writeUrl : null, keyStale ? writeKey : null]
+        : [keyStale ? writeKey : null, urlStale ? writeUrl : null];
+    if (first !== null && !(await first())) return false;
+    if (second !== null && (!current() || !(await second()))) return false;
     return true;
   }
 

@@ -258,4 +258,100 @@ describe('RemoteStore.setHostRelay', () => {
     expect(await relayKeyIds(disk)).toEqual([]);
     expect((await disk.reopen()).getSavedHost(HOST_ID)).toBeUndefined();
   });
+
+  it('gives a host removed and saved again while its key is written no relay from a change that is no longer current, and a later change for it applies', async () => {
+    for (const later of ['set', 'drop'] as const) {
+      const disk = await openDisk();
+      const saved = disk.store.getSavedHost(HOST_ID)!;
+      let pairing = 1;
+      const sentUnder = pairing;
+      const held = disk.holdNext('secrets.json');
+      const stale = disk.store.setHostRelay(
+        HOST_ID,
+        { url: OLD_URL, accessKey: newRelayKey() },
+        () => pairing === sentUnder,
+      );
+      await held.reached;
+      pairing += 1;
+      const removing = disk.store.removeSavedHost(HOST_ID);
+      pairing += 1;
+      const pairingAgain = disk.store.upsertSavedHost(saved, 'device-token-2');
+      held.release();
+      const [applied] = await Promise.all([stale, removing, pairingAgain]);
+      await disk.store.flush();
+
+      expect([later, disk.store.getSavedHost(HOST_ID)?.relay]).toEqual([later, undefined]);
+      expect([later, disk.store.getHostRelay(HOST_ID)]).toEqual([later, null]);
+      const reopened = await disk.reopen();
+      expect([later, reopened.getSavedHost(HOST_ID)?.relay]).toEqual([later, undefined]);
+      expect([later, reopened.getHostRelay(HOST_ID)]).toEqual([later, null]);
+      expect([later, applied]).toEqual([later, false]);
+      expect([later, await relayKeyIds(disk)]).toEqual([later, [HOST_ID]]);
+
+      const current = pairing;
+      const next = later === 'set' ? { url: NEW_URL, accessKey: newRelayKey() } : null;
+      expect([later, await disk.store.setHostRelay(HOST_ID, next, () => pairing === current)]).toEqual([later, true]);
+      await expectRelay(disk, next);
+      expect([later, await relayKeyIds(disk)]).toEqual([later, next === null ? [] : [HOST_ID]]);
+    }
+  });
+
+  it('writes nothing for a change that is no longer current when it starts', async () => {
+    const disk = await openDisk();
+    let current = true;
+    const held = disk.holdNext('config.json');
+    const first = disk.store.setHostRelay(HOST_ID, { url: OLD_URL, accessKey: newRelayKey() });
+    await held.reached;
+    const second = disk.store.setHostRelay(HOST_ID, { url: NEW_URL, accessKey: newRelayKey() }, () => current);
+    current = false;
+    held.release();
+    expect(await first).toBe(true);
+    expect(await second).toBe(false);
+    expect(disk.take()).toEqual(['secrets.json', 'config.json']);
+    expect(disk.store.getHostRelay(HOST_ID)?.url).toBe(OLD_URL);
+  });
+
+  it('writes no URL for a change that stops being current while its URL write waits behind another write', async () => {
+    const disk = await openDisk();
+    const saved = disk.store.getSavedHost(HOST_ID)!;
+    let pairing = 1;
+    const heldKey = disk.holdNext('secrets.json');
+    const stale = disk.store.setHostRelay(HOST_ID, { url: OLD_URL, accessKey: newRelayKey() }, () => pairing === 1);
+    await heldKey.reached;
+    const heldRename = disk.holdNext('config.json');
+    const renaming = disk.store.renameSavedHost(HOST_ID, 'Studio 2');
+    heldKey.release();
+    await heldRename.reached;
+    pairing += 1;
+    const removing = disk.store.removeSavedHost(HOST_ID);
+    pairing += 1;
+    const pairingAgain = disk.store.upsertSavedHost(saved, 'device-token-2');
+    heldRename.release();
+    const [applied] = await Promise.all([stale, renaming, removing, pairingAgain]);
+    await disk.store.flush();
+
+    expect(applied).toBe(false);
+    expect(disk.store.getSavedHost(HOST_ID)?.relay).toBeUndefined();
+    const reopened = await disk.reopen();
+    expect(reopened.getSavedHost(HOST_ID)?.relay).toBeUndefined();
+    expect(reopened.getHostRelay(HOST_ID)).toBeNull();
+  });
+
+  it('writes no key for a change that stops being current while its key write waits behind another write', async () => {
+    const disk = await openDisk();
+    const kept = { url: NEW_URL, accessKey: newRelayKey() };
+    expect(await disk.store.setHostRelay(HOST_ID, kept)).toBe(true);
+    let pairing = 1;
+    const held = disk.holdNext('config.json');
+    const renaming = disk.store.renameSavedHost(HOST_ID, 'Studio 2');
+    await held.reached;
+    const stale = disk.store.setHostRelay(HOST_ID, { url: OLD_URL, accessKey: newRelayKey() }, () => pairing === 1);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    pairing += 1;
+    held.release();
+    expect(await stale).toBe(false);
+    await renaming;
+
+    await expectRelay(disk, kept);
+  });
 });

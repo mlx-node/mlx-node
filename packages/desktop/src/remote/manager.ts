@@ -49,7 +49,7 @@ import {
   type RemoteControlBridgeStatusUpdate,
 } from './control-bridge.js';
 import { deviceKindFromLabel, deviceKindLabel, deviceKindNoun, detectDeviceKind } from './device-kind.js';
-import type { RemoteRoute } from './dial.js';
+import { PqTlsDialError, type RemoteRoute } from './dial.js';
 import {
   createRemoteEngineProxy,
   type DesktopEndpointPublisher,
@@ -92,7 +92,13 @@ import {
 } from './pq-tls.js';
 import { allowInsecureRelay, parseCloudflareAddress, relayHostName, type RelayEndpoint } from './relay/address.js';
 import type { RelaySocketConnector } from './relay/connect.js';
-import { createRemoteDialer, RelayDialer, type DirectConnector, type RemoteDialer } from './relay/dialer.js';
+import {
+  createRemoteDialer,
+  DIRECT_PROBE_MS,
+  RelayDialer,
+  type DirectConnector,
+  type RemoteDialer,
+} from './relay/dialer.js';
 import {
   DEFAULT_REMOTE_PORT,
   defaultHostName,
@@ -968,6 +974,22 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   /** A dial to a Mac that is not saved yet (pairing). */
   const routeVia = (relay: RelayEndpoint | null): RemoteRoute => ({ dialer: remoteDialer, hostId: null, relay });
 
+  /** A pairing dial to the address alone; its TCP and TLS get the direct probe's time, so dead addresses leave the relay time. */
+  const probeVia: RemoteRoute = {
+    dialer: {
+      ...remoteDialer,
+      connect: (route, timeoutMs, secure, signal) =>
+        remoteDialer.connect(
+          route,
+          timeoutMs > 0 ? Math.min(timeoutMs, DIRECT_PROBE_MS) : DIRECT_PROBE_MS,
+          secure,
+          signal,
+        ),
+    },
+    hostId: null,
+    relay: null,
+  };
+
   let initialized = false;
   let initPromise: Promise<RemoteState> | null = null;
   let disposed = false;
@@ -1674,7 +1696,9 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     let relayChanged = false;
     if (reply.relay !== undefined && pairingOf(hostId) === pairing) {
       hostRelayPings.set(hostId, pairing);
-      relayChanged = await store.setHostRelay(hostId, reply.relay).catch(() => false);
+      relayChanged = await store
+        .setHostRelay(hostId, reply.relay, () => pairingOf(hostId) === pairing)
+        .catch(() => false);
     }
     const kindChanged =
       reply.deviceKind !== undefined &&
@@ -2351,16 +2375,24 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         ...(discoveredMatch?.addresses ?? []),
         ...(typeof payload.host === 'string' ? [payload.host] : []),
       ]).slice(0, MAX_PAIR_CANDIDATES);
-      const candidates = listed.length === 0 && codeRelay !== null ? [''] : listed;
-      if (candidates.length === 0) {
+      if (listed.length === 0 && codeRelay === null) {
         return failResponse('E_BAD_REQUEST', 'Pairing code contains no reachable addresses.');
       }
+
+      // Each address alone first, the relay once after: an address the relay stood in for is not known to work here.
+      // A handshake an address fails says only that it is not the host; a failed relay leaves each address the rest.
+      const tries: Array<{ addr: string; via: RemoteRoute }> = listed.map((addr) => ({
+        addr,
+        via: codeRelay === null ? routeVia(null) : probeVia,
+      }));
+      if (codeRelay !== null) tries.push({ addr: '', via: routeVia(codeRelay) });
 
       let matchedAddress: string | null = null;
       let pairResult: PairCompletionResult | null = null;
       let lastError: unknown = null;
+      let relayError: unknown = null;
 
-      for (const addr of candidates) {
+      for (const { addr, via } of tries) {
         if (disposed) {
           return failResponse('E_UNAVAILABLE', 'Remote manager has been disposed.');
         }
@@ -2381,17 +2413,22 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
             expectedHostId: parsed.hostId,
             expectedFingerprint256: parsed.certFingerprint256,
             timeoutMs: Math.min(pairTimeoutMs, remaining),
-            via: routeVia(codeRelay),
+            via,
           });
-          matchedAddress = addr;
+          matchedAddress = addr.length > 0 ? addr : (listed[0] ?? '');
           break;
         } catch (err) {
-          lastError = err;
+          lastError = relayError ?? err;
+          if (codeRelay !== null && via.relay === null && err instanceof PqTlsDialError) continue;
           if (isSecurityOrProtocolPairingError(err)) {
             return mapPairingError(err);
           }
           if (Date.now() >= deadline) {
             return failResponse('E_TIMEOUT', `Pairing timed out after ${String(totalBudgetMs)} ms.`);
+          }
+          if (via.relay !== null) {
+            relayError = err;
+            tries.push(...listed.map((again) => ({ addr: again, via: routeVia(null) })));
           }
         }
       }
@@ -2407,7 +2444,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         kind: 'portato',
         host: matchedAddress,
         port: matchedAddress.length > 0 ? parsed.port : 0,
-        addresses: dedupeStrings([matchedAddress, ...candidates]),
+        addresses: dedupeStrings([matchedAddress, ...listed]),
         certFingerprint256: pairResult.certFingerprint256,
         identityPubKeyPem: pairResult.identityPubKeyPem,
         shortCode: pairResult.shortCode,
