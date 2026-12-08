@@ -976,6 +976,8 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     const objects = new Map<string, Element>();
     const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
     const holds: Array<{ method: string; until: Promise<void> }> = [];
+    /** An element of the main document that moved over the point: Chromium's hit test finds it from then on. */
+    let over: Element | null = null;
     const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
       sent.push({ method, params });
       const at = holds.findIndex((h) => h.method === method);
@@ -986,10 +988,14 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
         const view = { pageX: scroll.x, pageY: scroll.y, clientWidth: 1000, clientHeight: 800 };
         return { cssLayoutViewport: view, cssVisualViewport: view };
       }
-      if (method === 'DOM.getNodeForLocation') return { backendNodeId: 41, frameId: found === null ? 'other' : 'main' };
+      if (method === 'DOM.getNodeForLocation') {
+        if (over !== null) return { backendNodeId: 77, frameId: 'main' };
+        return { backendNodeId: 41, frameId: found === null ? 'other' : 'main' };
+      }
       if (method === 'DOM.resolveNode') {
-        if (found === null) return { object: { type: 'object', subtype: 'null' } };
-        objects.set('hit-1', found);
+        const node = params.backendNodeId === 77 ? over : found;
+        if (node === null) return { object: { type: 'object', subtype: 'null' } };
+        objects.set('hit-1', node);
         return { object: { type: 'object', objectId: 'hit-1' } };
       }
       if (method === 'Runtime.callFunctionOn') {
@@ -1023,7 +1029,14 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     const pressed = (): boolean => sent.some((s) => s.params.type === 'mousePressed');
     const index = (method: string, type?: string): number =>
       sent.findIndex((s) => s.method === method && (type === undefined || s.params.type === type));
-    return { driver, sent, hold, pressed, index };
+    /** Another site's frame moves over the target: an iframe of the main document, its contents out of reach. */
+    const cover = (): void => {
+      const frame = win.document.createElement('iframe');
+      frame.setAttribute('src', 'https://ads.example/');
+      win.document.body.appendChild(frame);
+      over = frame as unknown as Element;
+    };
+    return { driver, sent, hold, pressed, index, cover };
   }
 
   async function clickPay(page: ReturnType<typeof shadowTarget>, over: Partial<OpControl> = {}) {
@@ -1091,6 +1104,31 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     release();
     expect(await pending).toMatchObject({ ok: false, code: 'stopped' });
     expect(page.pressed()).toBe(false);
+  });
+
+  for (const method of ['DOM.resolveNode', 'Runtime.callFunctionOn']) {
+    it(`P-1: stale hit test: does not press when another site's frame moves over the target while ${method} is pending`, async () => {
+      const page = shadowTarget(null, (_held, host) => host);
+      const release = page.hold(method);
+      const pending = clickPay(page);
+      await vi.waitFor(() => expect(page.index(method)).not.toBe(-1));
+      page.cover();
+      release();
+      expect(await pending).toMatchObject({ ok: false, code: 'not-clickable', reason: CLICK_ELSEWHERE_REASON });
+      expect(page.pressed()).toBe(false);
+    });
+  }
+
+  it('P-1: hit tests the point again as the last command before the press, and presses when it still finds the target', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    expect(await clickPay(page)).toMatchObject({ ok: true });
+    const pressAt = page.index('Input.dispatchMouseEvent', 'mousePressed');
+    const before = page.sent.slice(0, pressAt).filter((s) => s.method !== 'Runtime.releaseObject');
+    expect(before.at(-1)).toEqual({
+      method: 'DOM.getNodeForLocation',
+      params: { x: 60, y: 20, includeUserAgentShadowDOM: false },
+    });
+    expect(page.sent.filter((s) => s.method === 'DOM.getNodeForLocation')).toHaveLength(2);
   });
 });
 

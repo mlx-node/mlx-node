@@ -871,7 +871,8 @@ export function createDriver(deps: DriverDeps): Driver {
    * Where a press at `at` lands, as Chromium's own hit test finds it: past closed shadow roots, whose frames the page
    * agent cannot see. That node goes back to the page agent to be checked as a hit of the target; the press goes to
    * the spot tested, under half a pixel from `at`, since the hit test takes whole document pixels. Null when the node
-   * is in a document this world cannot reach (another site's frame).
+   * is in a document this world cannot reach (another site's frame), or when a second hit test, the last command
+   * before the press, no longer finds the node checked.
    */
   async function landing(ref: number, at: { x: number; y: number }, control: OpControl): Promise<PointResult | null> {
     const current = world;
@@ -880,17 +881,15 @@ export function createDriver(deps: DriverDeps): Driver {
     const scrolled = metrics.cssLayoutViewport;
     const docX = Math.round(at.x + scrolled.pageX);
     const docY = Math.round(at.y + scrolled.pageY);
-    const found = await send<{ backendNodeId: number }>('DOM.getNodeForLocation', {
-      x: docX,
-      y: docY,
-      includeUserAgentShadowDOM: false,
-    });
+    const spot = { x: docX, y: docY, includeUserAgentShadowDOM: false };
+    const found = await send<{ backendNodeId: number; frameId?: string }>('DOM.getNodeForLocation', spot);
     const resolved = await send<{ object?: { objectId?: string } }>('DOM.resolveNode', {
       backendNodeId: found.backendNodeId,
       executionContextId: current.context,
     }).catch(() => null);
     const objectId = resolved?.object?.objectId;
     if (objectId === undefined) return null;
+    let point: PointResult;
     try {
       const x = docX - scrolled.pageX;
       const y = docY - scrolled.pageY;
@@ -900,13 +899,18 @@ export function createDriver(deps: DriverDeps): Driver {
         arguments: [{ value: ref }, { value: x }, { value: y }, { value: control.next }],
         returnByValue: true,
       });
-      const point = result.result?.value as PointResult | undefined;
-      if (result.exceptionDetails !== undefined || point === undefined) throw new Error('the hit check failed');
+      const value = result.result?.value as PointResult | undefined;
+      if (result.exceptionDetails !== undefined || value === undefined) throw new Error('the hit check failed');
+      point = value;
       control.next = Math.max(control.next, point.next);
-      return point;
     } finally {
       void send('Runtime.releaseObject', { objectId }).catch(() => undefined);
     }
+    if (!point.ok) return point;
+    // Chromium routes the press by coordinates: another site's frame that moved over the spot during the check above
+    // would take it.
+    const again = await send<{ backendNodeId: number; frameId?: string }>('DOM.getNodeForLocation', spot);
+    return again.backendNodeId === found.backendNodeId && again.frameId === found.frameId ? point : null;
   }
 
   /** The reply for a point that does not hit its target. */
