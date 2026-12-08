@@ -412,6 +412,9 @@ function fakeCdp() {
           return Promise.resolve({});
       }
     },
+    sendNow(method, params) {
+      return this.send(method, params);
+    },
     ready: async () => undefined,
   };
   return { cdp, calls, shots };
@@ -506,6 +509,9 @@ function heldCdp(answers: { hits?: unknown } = {}) {
       if (at !== -1) await holds.splice(at, 1)[0]!.until;
       return answer(method, params);
     },
+    sendNow(method, params) {
+      return this.send(method, params);
+    },
     ready: async () => undefined,
   };
   const hold = (match: (method: string, params: Record<string, unknown>) => boolean): (() => void) => {
@@ -594,6 +600,7 @@ describe('a click checks again right before the press', () => {
         if (method === 'Input.dispatchMouseEvent') order.push(String(params?.type));
         return cdp.send(method, params);
       },
+      sendNow: (method, params) => cdp.sendNow(method, params),
       ready: async () => undefined,
     };
     const driver = createDriver({ cdp: tracked, page: fakePage(), mode: () => 'chat', dark: () => false });
@@ -773,6 +780,91 @@ describe('a debugger that comes back', () => {
     expect(order.indexOf('attach')).toBe(0);
     expect(order.indexOf('Overlay.enable')).toBeLessThan(order.indexOf('focus'));
     expect(order.indexOf('focus')).toBeLessThan(order.indexOf('Input.dispatchKeyEvent'));
+  });
+
+  /** A driver whose debugger the test detaches; a recovery waits for the test's `started()`. */
+  async function detachable(over: { stayDetached?: boolean } = {}) {
+    const held = heldCdp();
+    let attached = true;
+    let started: (() => void) | null = null;
+    const cdp = debuggerCdp(
+      {
+        attached: () => attached,
+        attach: () => {
+          if (over.stayDetached !== true) attached = true;
+        },
+        command: (method, params) => held.cdp.send(method, params),
+      },
+      () => (over.stayDetached === true ? Promise.resolve() : new Promise<void>((resolve) => (started = resolve))),
+    );
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(snapshot, fakeControl())).toMatchObject({ ok: true });
+    attached = false;
+    const wrote = (name: string): boolean => held.sent.some((s) => String(s.params.expression).startsWith(name));
+    return { driver, wrote, started: () => started };
+  }
+
+  it('drops a scroll that waited for the debugger when Stop lands during the recovery', async () => {
+    const d = await detachable();
+    let gate: 'stopped' | null = null;
+    const acted = vi.fn();
+    const pending = d.driver.run({ kind: 'scroll', direction: 'down' }, fakeControl({ gate: () => gate, acted }));
+    await vi.waitFor(() => expect(d.started()).not.toBeNull());
+    gate = 'stopped';
+    d.started()!();
+    expect(await pending).toMatchObject({ ok: false, code: 'stopped' });
+    expect(d.wrote('__mlx.scroll(')).toBe(false);
+    expect(acted).not.toHaveBeenCalled();
+  });
+
+  it('drops typing that waited for the debugger past the op deadline', async () => {
+    const d = await detachable();
+    const control = fakeControl({ next: 9 });
+    const pending = d.driver.run(
+      { kind: 'type', ref: 3, text: 'cats', press: null, origin: 'https://example.com' },
+      control,
+    );
+    await vi.waitFor(() => expect(d.started()).not.toBeNull());
+    control.deadline = Date.now() - 1;
+    d.started()!();
+    expect(await pending).toMatchObject({ ok: false, code: 'timeout' });
+    expect(d.wrote('__mlx.type(')).toBe(false);
+  });
+
+  it('sends no page write while the debugger is detached, even right after a recovery', async () => {
+    const d = await detachable({ stayDetached: true });
+    expect(await d.driver.run({ kind: 'scroll', direction: 'down' }, fakeControl())).toMatchObject({ ok: false });
+    expect(d.wrote('__mlx.scroll(')).toBe(false);
+  });
+
+  it('types into no other document when the checked one went away', async () => {
+    const held = heldCdp();
+    let gone = true;
+    const types: string[] = [];
+    const cdp: Cdp = {
+      send(method, params = {}) {
+        const expression = String(params.expression);
+        if (expression.startsWith('__mlx.type(')) {
+          types.push(String(params.contextId));
+          if (gone) {
+            gone = false;
+            return Promise.resolve({ exceptionDetails: { text: 'Cannot find context with specified id' } });
+          }
+        }
+        return held.cdp.send(method, params);
+      },
+      sendNow(method, params) {
+        return this.send(method, params);
+      },
+      ready: async () => undefined,
+    };
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const reply = await driver.run(
+      { kind: 'type', ref: 3, text: 'cats', press: null, origin: 'https://example.com' },
+      fakeControl({ next: 9 }),
+    );
+    expect(types).toHaveLength(1);
+    expect(reply).toMatchObject({ ok: false, code: 'page-changed' });
   });
 });
 
