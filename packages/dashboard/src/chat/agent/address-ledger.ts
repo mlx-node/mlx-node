@@ -72,6 +72,18 @@ export function scanAddresses(text: string): string[] {
   return found;
 }
 
+/**
+ * `text` without the word it starts with (`head`) or ends with (`tail`), a word being a run up to an address end: a
+ * cut there may have split an address, and the part would read as one the text never held.
+ */
+export function withoutEdgeWords(text: string, head: boolean, tail: boolean): string {
+  let from = 0;
+  let to = text.length;
+  if (head) while (from < to && !isAddressEnd(text[from]!)) from++;
+  if (tail) while (to > from && !isAddressEnd(text[to - 1]!)) to--;
+  return text.slice(from, to);
+}
+
 function isHostTokenEnd(ch: string): boolean {
   return ch === "'" || isAddressEnd(ch);
 }

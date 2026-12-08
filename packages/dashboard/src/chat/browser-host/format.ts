@@ -7,6 +7,7 @@
  * line.
  */
 
+import { withoutEdgeWords } from '../agent/address-ledger.js';
 import type { BrowserCall } from '../browser/args.js';
 import type { PageEvent, PageFacts, Walk, WalkItem } from '../browser/main-wire.js';
 import {
@@ -396,7 +397,10 @@ export function readPart(
 ): { part: BrowserTextPart; body: string } {
   let markdown = htmlText(read.html, url).text;
   if (markdown.trim().length < READ_FALLBACK_CHARS) markdown = read.text;
-  const whole = capChars(collapseBlankLines(cleanText(markdown)).trim(), PAGE_MAX_CHARS);
+  const clean = collapseBlankLines(cleanText(markdown)).trim();
+  const capped = capChars(clean, PAGE_MAX_CHARS);
+  // No part shows that the page goes on past the cap: it ends before the word the cap split.
+  const whole = capped.length < clean.length ? withoutEdgeWords(capped, false, true) : capped;
   if (find !== null) {
     const words = splitWords(find);
     const kept = paragraphs(whole).filter((p) => hasWords(p, words));
@@ -439,10 +443,22 @@ export function readText(
 export type LedgerAdd = { url: string } | { text: string };
 
 /**
+ * Whether a read part's body was cut out of the page at its start or its end. A page part names its start and says
+ * `end of page` only at the end; a find body is cut only when its one paragraph passed the read cap, so a body at the
+ * cap counts as cut.
+ */
+function readCuts(part: string, body: string): { head: boolean; tail: boolean } {
+  if (!part.startsWith('characters ')) {
+    return { head: false, tail: body.length >= READ_MAX_CHARS - 1 || byteLength(body) >= READ_MAX_BYTES - 3 };
+  }
+  return { head: !part.startsWith('characters 0-'), tail: !part.endsWith('; end of page') };
+}
+
+/**
  * What one result text adds to the session's address ledger: the page address it shows whole (a cut one ends with
- * `…`), and a read part's body; nothing for a step sent before the user took over or stopped. The live call and a
- * reload or rewind both read the text the model got through this, so a ledger rebuilt from the kept results holds
- * exactly what the live one did.
+ * `…`), and a read part's body without a word a cut touches; nothing for a step sent before the user took over or
+ * stopped. The live call and a reload or rewind both read the text the model got through this, so a ledger rebuilt
+ * from the kept results holds exactly what the live one did.
  */
 export function ledgerAdds(text: string): LedgerAdd[] {
   const result = parseBrowserResultText(text);
@@ -450,7 +466,11 @@ export function ledgerAdds(text: string): LedgerAdd[] {
   const url = result.kind === 'error' ? (result.page?.url ?? null) : result.url;
   const adds: LedgerAdd[] = [];
   if (url !== null && !url.endsWith('…')) adds.push({ url });
-  if (result.kind === 'text' && result.body !== '') adds.push({ text: result.body });
+  if (result.kind === 'text') {
+    const cuts = readCuts(result.part, result.body);
+    const body = withoutEdgeWords(result.body, cuts.head, cuts.tail);
+    if (body !== '') adds.push({ text: body });
+  }
   return adds;
 }
 

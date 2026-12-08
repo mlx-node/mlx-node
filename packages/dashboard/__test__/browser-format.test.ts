@@ -7,6 +7,7 @@
 
 import { describe, expect, it } from 'vite-plus/test';
 
+import { scanAddresses } from '../src/chat/agent/address-ledger.js';
 import type { BrowserJob } from '../src/chat/browser-host/broker.js';
 import {
   didFor,
@@ -16,6 +17,7 @@ import {
   pageChanges,
   pageText,
   readPart,
+  readText,
   READ_FALLBACK_CHARS,
 } from '../src/chat/browser-host/format.js';
 import { readAgentTabReply } from '../src/chat/browser-host/reply.js';
@@ -427,6 +429,18 @@ describe('browser format: read', () => {
     const found = readPart({ html, text: '' }, 'https://example.com/', 0, 'PEARS paragraph 13');
     expect(found.part).toEqual({ kind: 'find', words: 'PEARS paragraph 13', paragraphs: 9, shown: 9 });
     expect(found.body.split('\n\n')[0]).toContain('Paragraph 13 about pears');
+  });
+
+  it('H-3: a page past 500,000 characters ends before the word the cap split, so no read part learns a cut address', () => {
+    const head = `${'word '.repeat(99_994)}end\n\nDeal: `;
+    expect(head.length + 'https://example.com'.length).toBe(500_000);
+    const read = { html: '', text: `${head}https://example.com.au/deal and more` };
+    const learned = (offset: number, find: string | null): string[] =>
+      ledgerAdds(readText(facts(), read, offset, find)).flatMap((add) =>
+        'text' in add ? scanAddresses(add.text) : [],
+      );
+    expect(learned(499_975, null)).toEqual([]);
+    expect(learned(0, 'deal')).toEqual([]);
   });
 
   it('uses the page text when the Markdown is short (a canvas app)', () => {

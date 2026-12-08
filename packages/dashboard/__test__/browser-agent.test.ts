@@ -1249,6 +1249,88 @@ describe('browser links in the address ledger', () => {
   });
 });
 
+describe('browser read cuts in the address ledger', () => {
+  it('H-3: a read part learns no address a cut split, in pages and find results, live and on reload', async () => {
+    // The first page ends after `.com` of this address; the read at the nested address starts inside a word.
+    const SPLIT = 'https://example.com.au/deal';
+    const NESTED = 'https://good.example/?to=https://evil.example/x';
+    const WHOLE = 'https://shop.example/a';
+    const NOTE = 'https://shop.example/b';
+    const head = `${'word '.repeat(2396)} `;
+    expect(head.length + 'https://example.com'.length).toBe(12_000);
+    const text = `${head}${SPLIT} and ${NESTED} see ${WHOLE} end.\n\nShort note ${NOTE}`;
+    const facts = {
+      url: 'https://shop.example/account',
+      title: 'Account',
+      loading: false,
+      newDocument: true,
+      urlChanged: true,
+      titleChanged: true,
+      target: null,
+      picked: null,
+      pressed: null,
+      stayed: false,
+      events: [],
+    };
+    const main: BrowserControl = {
+      call: () => Promise.resolve({ ok: true, page: facts, walk: null, read: { html: '', text }, image: null }),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({ browser: source, scenario: () => chatScenario([{ match: '', steps: END }]) });
+    const service = new BrowserService({ dir: '/nowhere', control: main });
+    service.attach({
+      session: () => null,
+      allowsOpen: () => true,
+      ledgerAdd: (key, add) => fake.host.browserLedgerAdd(key, add),
+      holdCap: () => {},
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      const key = log.issued[0]!;
+      const read = (offset: number, find: string | null): Promise<{ text: string }> =>
+        service.run(
+          {
+            key,
+            mode: 'chat',
+            conv: sessionId,
+            owner: 't1',
+            origin: null,
+            gen: 0,
+            call: { tool: 'browser_read', offset, find },
+          },
+          new AbortController().signal,
+        );
+      const first = await read(0, null);
+      expect(first.text.endsWith(`\n${head}https://example.com`)).toBe(true);
+      const nested = await read(text.indexOf('https://evil'), null);
+      const found = await read(0, 'word');
+      expect(found.text.endsWith('https://example.com')).toBe(true);
+      const note = await read(0, 'note');
+      const live = fake.host.ledger(sessionId)!;
+      for (const cut of ['https://example.com', 'https://evil.example/x']) expect(live.has(cut)).toBe(false);
+      for (const whole of [WHOLE, NOTE]) expect(live.has(whole)).toBe(true);
+      const tool = (id: string, output: string): TranscriptEntry => ({
+        kind: 'tool',
+        ts: 2,
+        id,
+        name: 'mlx_browser__browser_read',
+        title: 'browser_read',
+        status: 'completed',
+        output,
+      });
+      const entries = [first, nested, found, note].map((r, i) => tool(`c${String(i)}`, r.text));
+      const reloaded = 'reloaded-cuts';
+      await fake.host.startTurn(reloaded, 'go on', { modelId: MODEL, entries }).done;
+      expect(fake.host.ledger(reloaded)!.members().sort()).toEqual(live.members().sort());
+    } finally {
+      await service.close();
+      await fake.close();
+    }
+  });
+});
+
 describe('grant after Stop', () => {
   for (const mode of ['chat', 'work'] as const) {
     for (const tool of ['browser_snapshot', 'browser_click'] as const) {
