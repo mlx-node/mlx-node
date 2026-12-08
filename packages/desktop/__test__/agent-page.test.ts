@@ -783,6 +783,27 @@ describe('page agent keys', () => {
     expect(gone.submits).toEqual([]);
   });
 
+  it('P-1: a key after a type goes to the field typed into or its editing host, and is refused once the focus left it', () => {
+    const { agent, q, submits } = form(
+      '<form><input id="q" aria-label="Search"><button>Go</button></form><input id="other" aria-label="Other"><div contenteditable="true" id="host"><p contenteditable="true" id="inner">x</p></div>',
+    );
+    const ref = (name: string): number => controls(agent.walk(1).walk).find((c) => c.name === name)!.ref;
+    const search = ref('Search');
+    q('#q').focus();
+    expect(agent.keyTarget(search)).toBe(q('#q'));
+    q('#other').focus();
+    expect(agent.keyTarget(search)).toBeNull();
+    expect(agent.keyTarget()).toBe(q('#other'));
+    expect(agent.pageKey(pageKeyOf('Enter'), search)).toEqual({ done: 'refused' });
+    expect(submits).toEqual([]);
+    q('#q').focus();
+    expect(agent.pageKey(pageKeyOf('Enter'), search)).toEqual({ done: 'submit' });
+    q('#inner').setAttribute('aria-label', 'Inner');
+    q('#inner').setAttribute('role', 'textbox');
+    q('#host').focus();
+    expect(agent.keyTarget(ref('Inner'))).toBe(q('#host'));
+  });
+
   it('sends key events to the focused element, and Enter clicks a focused button', () => {
     const { agent, q } = page('<button>Go</button>');
     const seen: string[] = [];

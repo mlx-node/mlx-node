@@ -427,6 +427,13 @@ function sameView(a: LayoutMetrics, b: LayoutMetrics): boolean {
   );
 }
 
+/** A list with the address and title of its document, read in the same evaluation. */
+interface Seen {
+  walk: Walk;
+  url: string;
+  title: string;
+}
+
 interface Extra {
   target?: { ref: number; role: string; name: string } | null;
   picked?: string | null;
@@ -631,13 +638,26 @@ export function createDriver(deps: DriverDeps): Driver {
     return control.deadline - Date.now();
   }
 
-  /** The page's quiet, waited for like a load: Stop, Take over or an abort cuts the wait; a late answer is ignored. */
+  /**
+   * The page's quiet, waited for like a load: Stop, Take over or an abort cuts the wait; a late answer is ignored. Only
+   * a read of the world the op used, never retried, never terminated and never a new world: a cut wait lets the next
+   * op start while this evaluate is out, and a late `Runtime.terminateExecution` would stop that op's script.
+   */
   async function quiet(cap: number, control: OpControl): Promise<void> {
     const bounded = Math.max(0, Math.min(QUIET_CAP_MS, cap));
-    if (bounded <= 0) return;
-    const quieted = call(`__mlx.quiet(${QUIET_MS}, ${bounded})`, { awaitPromise: true, ms: bounded + 1_000 }).catch(
-      () => undefined,
-    );
+    const current = world;
+    if (bounded <= 0 || current === null) return;
+    const quieted = send(
+      'Runtime.evaluate',
+      {
+        expression: `__mlx.quiet(${QUIET_MS}, ${bounded})`,
+        contextId: current.context,
+        returnByValue: true,
+        awaitPromise: true,
+      },
+      bounded + 1_500,
+      true,
+    ).catch(() => undefined);
     await waitFor(quieted, left(control), control);
   }
 
@@ -655,10 +675,15 @@ export function createDriver(deps: DriverDeps): Driver {
     await quiet(Math.min(QUIET_CAP_MS, end()), control);
   }
 
-  async function walk(control: OpControl): Promise<Walk> {
-    const result = await call<{ walk: Walk; next: number }>(`__mlx.walk(${control.next})`);
+  /**
+   * The page's list; null when its document is gone by the time the answer comes, since a list of the page before
+   * would go out under the next page's address.
+   */
+  async function walk(control: OpControl): Promise<Seen | null> {
+    const result = await call<{ walk: Walk; next: number; url: string; title: string }>(`__mlx.walk(${control.next})`);
     control.next = Math.max(control.next, result.next);
-    return result.walk;
+    if (world === null || world.doc !== result.walk.doc) return null;
+    return { walk: result.walk, url: result.url, title: result.title };
   }
 
   function before(): Before {
@@ -669,6 +694,8 @@ export function createDriver(deps: DriverDeps): Driver {
   function facts(from: Before, extra: Extra = {}, seen: { url: string; title: string } | null = null): PageFacts {
     const url = seen?.url ?? page.url();
     const title = seen?.title ?? page.title();
+    // The tab's title of a page with no title is its address; the document's own is empty. Both must have changed.
+    const titleChanged = title !== from.title && (seen === null || page.title() !== from.title);
     const taken = events;
     events = [];
     return {
@@ -677,7 +704,7 @@ export function createDriver(deps: DriverDeps): Driver {
       loading: page.loading(),
       newDocument: world !== null && world.doc !== from.doc,
       urlChanged: url !== from.url,
-      titleChanged: title !== from.title,
+      titleChanged,
       target: extra.target ?? null,
       picked: extra.picked ?? null,
       pressed: extra.pressed ?? null,
@@ -686,8 +713,8 @@ export function createDriver(deps: DriverDeps): Driver {
     };
   }
 
-  function ok(from: Before, walked: Walk | null, extra: Extra = {}): AgentTabReply {
-    return { ok: true, page: facts(from, extra), walk: walked, read: null, image: null };
+  function ok(from: Before, seen: Seen | null, extra: Extra = {}): AgentTabReply {
+    return { ok: true, page: facts(from, extra, seen), walk: seen?.walk ?? null, read: null, image: null };
   }
 
   /** The page as the op found it, and no events: once Stop or a Take over came, the live page may be the user's. */
@@ -708,23 +735,23 @@ export function createDriver(deps: DriverDeps): Driver {
     };
   }
 
-  function fail(code: AgentTabErrorCode, reason: string | null, from: Before | null, walked: Walk | null = null) {
+  function fail(code: AgentTabErrorCode, reason: string | null, from: Before | null, seen: Seen | null = null) {
     const held = code === 'user-control' || code === 'stopped' || code === 'sent-taken-over' || code === 'sent-stopped';
-    const page = from === null ? null : held ? heldFacts(from) : facts(from);
-    return { ok: false as const, code, reason, page, walk: walked };
+    const page = from === null ? null : held ? heldFacts(from) : facts(from, {}, seen);
+    return { ok: false as const, code, reason, page, walk: seen?.walk ?? null };
   }
 
   /** An error the model fixes from a fresh list; as for a snapshot, none once Stop or a Take over came. */
   async function failWithList(code: AgentTabErrorCode, reason: string | null, from: Before, control: OpControl) {
     const refused = overtaken(from, control);
     if (refused !== null) return refused;
-    let walked: Walk | null = null;
+    let seen: Seen | null = null;
     try {
-      walked = await walk(control);
+      seen = await walk(control);
     } catch {
-      walked = null;
+      seen = null;
     }
-    return overtaken(from, control) ?? fail(code, reason, from, walked);
+    return overtaken(from, control) ?? fail(code, reason, from, seen);
   }
 
   /** Right before an input: why it must not go, or null. Nothing may wait between this check and the input. */
@@ -763,12 +790,12 @@ export function createDriver(deps: DriverDeps): Driver {
   /**
    * Whether a real key, which goes to the focused frame, stays in a document of the page's own origin: the world that
    * named the focused element, or null when the focus is in another site's frame, inside a closed shadow root (where
-   * such a frame could be), or cannot be told.
+   * such a frame could be), cannot be told, or is no longer on `typed`.
    */
-  async function keyStaysHere(): Promise<number | null> {
+  async function keyStaysHere(typed: number | undefined): Promise<number | null> {
     try {
       const current = await ensureWorld();
-      const objectId = await evaluateIn(current.context, '__mlx.keyTarget()', { byValue: false });
+      const objectId = await evaluateIn(current.context, `__mlx.keyTarget(${typed ?? ''})`, { byValue: false });
       if (typeof objectId !== 'string') return null;
       try {
         const described = await send<{ node?: { shadowRoots?: Array<{ shadowRootType?: string }> } }>(
@@ -797,15 +824,22 @@ export function createDriver(deps: DriverDeps): Driver {
 
   /**
    * Sends the key to the document of `hold`: null once it went, else why it did not; `refused` when the page events
-   * could not send it the way the browser's own key would.
+   * could not send it the way the browser's own key would. `typed`: the ref a type wrote into, which the focus must
+   * still be on, since the page's input handlers can move it into another form.
    */
-  async function key(name: BrowserKey, hold: Hold, control: OpControl): Promise<AgentTabErrorCode | 'refused' | null> {
+  async function key(
+    name: BrowserKey,
+    hold: Hold,
+    control: OpControl,
+    typed?: number,
+  ): Promise<AgentTabErrorCode | 'refused' | null> {
+    const ref = typed === undefined ? '' : `, ${typed}`;
     if (realKeyAllowed(name)) {
       await cdp.ready();
       const id = await control.focus();
       if (id !== null) {
         try {
-          const context = await keyStaysHere();
+          const context = await keyStaysHere(typed);
           let sent = false;
           for (const params of keyEvents(name)) {
             // The focus is asked again before each event. CDP cannot check and send at once: the page can still
@@ -834,7 +868,7 @@ export function createDriver(deps: DriverDeps): Driver {
     if (why !== null) return why;
     acted(control);
     // Not `call`: a retry would press on whatever document replaced this one.
-    const sent = (await evaluateIn(current.context, `__mlx.pageKey(${JSON.stringify(pageKeyOf(name))})`, {
+    const sent = (await evaluateIn(current.context, `__mlx.pageKey(${JSON.stringify(pageKeyOf(name))}${ref})`, {
       now: true,
     })) as { done?: unknown } | null;
     return sent?.done === 'refused' ? 'refused' : null;
@@ -872,8 +906,8 @@ export function createDriver(deps: DriverDeps): Driver {
     const from = before();
     control.action('back', null);
     if (!page.canGoBack()) {
-      const walked = await walk(control);
-      return overtaken(from, control) ?? ok(from, walked, { stayed: true });
+      const seen = await walk(control);
+      return overtaken(from, control) ?? ok(from, seen, { stayed: true });
     }
     const to = page.backUrl();
     const verdict = to === null ? 'not-web' : classifyAgentNavigation(to, deps.mode());
@@ -902,12 +936,15 @@ export function createDriver(deps: DriverDeps): Driver {
     return after(from, control);
   }
 
-  /** The op is done; once Stop or a Take over came it reads nothing more, since the page may now be the user's. */
+  /**
+   * The op is done; once Stop or a Take over came it reads nothing more, since the page may now be the user's. A list
+   * whose document went before it came is left out.
+   */
   async function after(from: Before, control: OpControl, extra: Extra = {}): Promise<AgentTabReply> {
     const early = overtaken(from, control);
     if (early !== null) return early;
-    const walked = await walk(control);
-    return overtaken(from, control) ?? ok(from, walked, extra);
+    const seen = await walk(control);
+    return overtaken(from, control) ?? ok(from, seen, extra);
   }
 
   /**
@@ -1144,7 +1181,9 @@ export function createDriver(deps: DriverDeps): Driver {
     // The text is in: a key that may not go is left out of the reply, never answered as an error the host would
     // send again after Hand back.
     let pressed = press;
-    if (press !== null && (doc === null || (await key(press, { origin, doc, at }, control)) !== null)) pressed = null;
+    if (press !== null && (doc === null || (await key(press, { origin, doc, at }, control, ref)) !== null)) {
+      pressed = null;
+    }
     hideLater();
     await settle(at, control);
     return after(from, control, { target: target(ref, typed.target), picked: typed.picked, pressed });
@@ -1174,8 +1213,10 @@ export function createDriver(deps: DriverDeps): Driver {
       case 'snapshot': {
         const from = before();
         control.action('read', null);
-        const walked = await walk(control);
-        return overtaken(from, control) ?? ok(from, walked);
+        const seen = await walk(control);
+        const stop = overtaken(from, control);
+        if (stop !== null) return stop;
+        return seen === null ? failWithList('page-changed', null, from, control) : ok(from, seen);
       }
       case 'read': {
         const from = before();

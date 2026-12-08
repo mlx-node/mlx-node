@@ -822,7 +822,9 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
         const expression = String(params.expression);
         if (expression.includes('globalThis.__mlx =')) return { result: { value: WALK.doc } };
         if (expression === '__mlx.info()') return { result: { value: { visibility: 'visible', dpr: 1 } } };
-        if (expression.startsWith('__mlx.walk(')) return { result: { value: { walk: WALK, next: 9 } } };
+        if (expression.startsWith('__mlx.walk(')) {
+          return { result: { value: { walk: WALK, next: 9, url: at.url, title: at.title } } };
+        }
         if (expression.startsWith('__mlx.point(') || expression.startsWith('__mlx.hits(')) {
           return { result: { value: point } };
         }

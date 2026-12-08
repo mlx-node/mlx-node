@@ -421,6 +421,19 @@ export function classifyAgentNavigation(target: string, mode: 'chat' | 'work'): 
 }
 
 /**
+ * A pop-up of an agent tab (`window.open`, a link or form with a target) loads in the tab itself when the policy allows
+ * its address. A form that posts to a new window is refused (`form`): loading its address here would send a GET
+ * without the form's body.
+ */
+export function agentPopup(
+  details: { url: string; postBody?: unknown },
+  mode: 'chat' | 'work',
+): 'load' | 'refused' | 'form' {
+  if (details.postBody !== undefined && details.postBody !== null) return 'form';
+  return classifyAgentNavigation(details.url, mode) === 'allow' ? 'load' : 'refused';
+}
+
+/**
  * The dev session's certificate check: a server on this machine may use a self-signed certificate (0, accepted);
  * every other host keeps Chromium's own verdict (-3).
  */
@@ -678,6 +691,14 @@ export const AGENT_TAB_FOCUS_CHANNEL = 'mlx:agent-tab-focus';
 /** The page's window messages the preload turns into {@link AGENT_TAB_ACTION_CHANNEL} and {@link AGENT_TAB_FOCUS_CHANNEL}. */
 export const AGENT_TAB_ACTION_MESSAGE = 'mlx:agent-tab-action';
 export const AGENT_TAB_FOCUS_MESSAGE = 'mlx:agent-tab-focus';
+/**
+ * Renderer → MAIN: `(load)` on {@link AGENT_TAB_LOAD_CHANNEL} when the preload of a dashboard document starts, and on
+ * {@link AGENT_TAB_READY_CHANNEL} once Peek of that document listens (the page posts {@link AGENT_TAB_READY_MESSAGE}).
+ * `load` is 32 lower-case hex the preload mints for its document. MAIN holds an agent tab `open` until then.
+ */
+export const AGENT_TAB_LOAD_CHANNEL = 'mlx:agent-tab-load';
+export const AGENT_TAB_READY_CHANNEL = 'mlx:agent-tab-ready';
+export const AGENT_TAB_READY_MESSAGE = 'mlx:agent-tab-ready';
 
 /** A focus request id MAIN minted: 1-64 characters. */
 export function isFocusId(value: unknown): value is string {

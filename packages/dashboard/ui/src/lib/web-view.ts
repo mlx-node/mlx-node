@@ -396,6 +396,8 @@ export type AgentTabAction = 'take-over' | 'hand-back' | 'stop' | 'close';
 export const AGENT_TAB_MESSAGE = 'mlx:agent-tab';
 export const AGENT_TAB_ACTION_MESSAGE = 'mlx:agent-tab-action';
 export const AGENT_TAB_FOCUS_MESSAGE = 'mlx:agent-tab-focus';
+/** Peek listens: MAIN holds an agent tab open until Peek of this document says so. */
+export const AGENT_TAB_READY_MESSAGE = 'mlx:agent-tab-ready';
 
 /** The desktop preload checks the shape again and hands it to MAIN; anywhere else nobody hears it. */
 function postAgentAction(ticket: string, action: AgentTabAction): void {
@@ -693,7 +695,7 @@ export function onWebCommand(listener: (command: WebCommand) => void): () => voi
   return () => window.removeEventListener('message', onMessage);
 }
 
-/** MAIN's messages about agent tabs, as the desktop preload posts them. Returns the unsubscribe. */
+/** MAIN's messages about agent tabs, as the desktop preload posts them; MAIN hears that Peek listens. Returns the unsubscribe. */
 export function onAgentTab(listener: (message: AgentTabMessage) => void): () => void {
   const onMessage = (event: MessageEvent): void => {
     const message = windowMessage(event);
@@ -702,6 +704,7 @@ export function onAgentTab(listener: (message: AgentTabMessage) => void): () => 
     if (read !== null) listener(read);
   };
   window.addEventListener('message', onMessage);
+  window.postMessage({ type: AGENT_TAB_READY_MESSAGE }, '*');
   return () => window.removeEventListener('message', onMessage);
 }
 
