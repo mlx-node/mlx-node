@@ -1,0 +1,492 @@
+/**
+ * The browser as the agent hosts see it: the broker socket `mlx_browser` asks, the calls it lets through run against
+ * MAIN's agent tabs (`BrowserControl`, the desktop app's only), and MAIN's raw replies come back as the result text.
+ * MAIN owns the tab state (driving, user, stopped, idle); this service follows its events: a call MAIN answers
+ * `user-control` (the user took the tab over) waits here until Hand back re-sends it, Stop or close ends it
+ * (`stopped`), its owner ends, or 10 minutes pass (`taken-over`). Per conversation it keeps the last list (for the
+ * next `changed:`), the names of its refs (for `did:` lines and cards) and the page address (for a card's origin).
+ */
+
+import { readRef, URL_MAX_CHARS, type BrowserCall } from '../browser/args.js';
+import type { BrokerReply } from '../browser/broker-wire.js';
+import {
+  BROKER_WAIT_EXTRA_MS,
+  OP_BUDGET_MS,
+  TAKE_OVER_WAIT_MS,
+  type AgentTabEvent,
+  type AgentTabOp,
+  type AgentTabReply,
+  type AgentTabRequest,
+  type AgentTabState,
+  type BrowserControl,
+  type Walk,
+} from '../browser/main-wire.js';
+import { ERROR_PAGE_CODES, formatErrorText, type BrowserErrorCode } from '../browser/result-text.js';
+import type { ChatMode } from '../types.js';
+import { BrowserBroker, endedReply, type BrowserGrant, type BrowserJob } from './broker.js';
+import { didFor, errorText, isWebUrl, listMaxBytes, pageText, readText, shotText, type RefInfo } from './format.js';
+import { readAgentTabReply } from './reply.js';
+
+/** Ref names kept per conversation (the refs of one document); past it only the newest list's stay. */
+export const REFS_KEPT_MAX = 10_000;
+
+/** What the service asks of the agent hosts, each by session key. */
+export interface BrowserHooks {
+  /** The live session of a key: its conversation id, and whether its current model takes images. Null: none. */
+  session(key: string): { conv: string; images: boolean } | null;
+  /** `browser_open` of an address not on this computer: the session's address ledger allows it. */
+  allowsOpen(key: string, url: string): boolean;
+  /** The tab showed this address (at most 2,048 characters), or a read part held this text: both go into the ledger. */
+  ledgerAdd(key: string, add: { url: string } | { text: string }): void;
+  /**
+   * A call of `owner` waits on the user (Take over) from `on: true` until `on: false`; a Chat turn's time cap pauses
+   * meanwhile. The `false` of a wait its owner's end cut short comes right after {@link BrowserService.ownerEnded}.
+   */
+  holdCap(key: string, owner: string, on: boolean): void;
+}
+
+/** What the agent hosts need from the browser. Every member but `fresh` and `close` reads or changes memory only. */
+export interface BrowserSource {
+  /** The socket path or pipe `mlx_browser` asks; '' until it is listening. */
+  readonly endpoint: string;
+  /** Before a session starts or loads: the endpoint is up (bounded, never throws). */
+  fresh(): Promise<void>;
+  /** A new key for one session of `mode` (its `mlx_browser` env), or null while the endpoint is down. */
+  issueKey(mode: ChatMode): string | null;
+  /** The session's `mlx_browser` is gone: its key runs nothing more. */
+  revokeKey(key: string | null): void;
+  /** One allow: the next call of `grant.tool` with signature `grant.sig` (`callSignature`) may run, once. */
+  grant(key: string, grant: BrowserGrant): boolean;
+  /**
+   * The owner (turn, wake or run) ended: its waiting and running calls end `stopped`, its grants and step count go,
+   * and MAIN drops it from the tab (the tab goes idle when no owner is left).
+   */
+  ownerEnded(key: string | null, owner: string): void;
+  /** The conversation was deleted: its tab closes and its data is cleared. */
+  closeTab(conv: string): void;
+  /** The origin of the page the conversation's tab showed last (a card's site), or null. */
+  pageOrigin(conv: string): string | null;
+  /** The role and name of a ref (`e12`) of the conversation's current page, or null. */
+  describeRef(conv: string, ref: string): RefInfo | null;
+  /** Redaction needles: the live keys. */
+  secretNeedles(): string[];
+}
+
+export interface BrowserServiceOptions {
+  /** The 0700 folder of the local socket. */
+  dir: string;
+  control: BrowserControl;
+  platform?: NodeJS.Platform;
+}
+
+interface TabView {
+  mode: ChatMode;
+  walk: Walk | null;
+  refs: Map<number, RefInfo>;
+  url: string | null;
+  state: AgentTabState | null;
+  /** Counts state events, so a wait knows whether the tab moved after its call was sent. */
+  stateSeq: number;
+}
+
+type HoldEnd = 'resend' | 'stopped' | 'taken-over' | 'aborted';
+
+interface Hold {
+  conv: string;
+  end(how: HoldEnd): void;
+}
+
+type Sent = { kind: 'reply'; reply: AgentTabReply } | { kind: 'lost' } | { kind: 'aborted' };
+
+const NO_HOOKS: BrowserHooks = {
+  session: () => null,
+  allowsOpen: () => false,
+  ledgerAdd: () => {},
+  holdCap: () => {},
+};
+
+function lost(): BrokerReply {
+  return { text: formatErrorText('browser-error', 'the browser stopped answering'), image: null };
+}
+
+function textReply(text: string): BrokerReply {
+  return { text, image: null };
+}
+
+function refNumber(ref: string): number {
+  return Number(ref.slice(1));
+}
+
+/** The op of a call; null for an act with no origin (no page was known when it was allowed). */
+export function opOf(call: BrowserCall, origin: string | null): AgentTabOp | null {
+  switch (call.tool) {
+    case 'browser_open':
+      return { kind: 'open', url: call.url };
+    case 'browser_snapshot':
+      return { kind: 'snapshot' };
+    case 'browser_read':
+      return { kind: 'read' };
+    case 'browser_screenshot':
+      return { kind: 'screenshot' };
+    case 'browser_scroll':
+      return { kind: 'scroll', direction: call.direction };
+    case 'browser_back':
+      return { kind: 'back' };
+    case 'browser_click':
+      return origin === null ? null : { kind: 'click', ref: refNumber(call.ref), origin };
+    case 'browser_type':
+      return origin === null
+        ? null
+        : { kind: 'type', ref: refNumber(call.ref), text: call.text, press: call.press, origin };
+    case 'browser_press':
+      return origin === null ? null : { kind: 'press', key: call.key, origin };
+  }
+}
+
+/** MAIN's budget for an op. */
+export function opBudget(op: AgentTabOp): number {
+  switch (op.kind) {
+    case 'open':
+      return OP_BUDGET_MS.open;
+    case 'click':
+    case 'type':
+    case 'press':
+    case 'scroll':
+    case 'back':
+      return OP_BUDGET_MS.act;
+    case 'snapshot':
+    case 'read':
+    case 'screenshot':
+      return OP_BUDGET_MS.look;
+    case 'release':
+    case 'close':
+      return OP_BUDGET_MS.release;
+  }
+}
+
+export class BrowserService implements BrowserSource {
+  private readonly control: BrowserControl;
+  private readonly broker: BrowserBroker;
+  private hooks: BrowserHooks = NO_HOOKS;
+  private readonly tabs = new Map<string, TabView>();
+  private readonly holds = new Set<Hold>();
+  /** By key, then owner: the conversation (and mode) an owner sent ops for, until it ends. */
+  private readonly used = new Map<string, Map<string, { conv: string; mode: ChatMode }>>();
+  private readonly unsubscribe: () => void;
+  private seq = 0;
+  private closed = false;
+
+  constructor(options: BrowserServiceOptions) {
+    this.control = options.control;
+    this.broker = new BrowserBroker({
+      dir: options.dir,
+      platform: options.platform,
+      session: (key) => this.hooks.session(key),
+      allowsOpen: (key, url) => this.hooks.allowsOpen(key, url),
+      run: (job, signal) => this.run(job, signal),
+    });
+    this.unsubscribe = options.control.onEvent((event) => this.onEvent(event));
+  }
+
+  attach(hooks: BrowserHooks): void {
+    this.hooks = hooks;
+  }
+
+  get endpoint(): string {
+    return this.broker.endpoint ?? '';
+  }
+
+  async fresh(): Promise<void> {
+    await this.broker.listen();
+  }
+
+  issueKey(mode: ChatMode): string | null {
+    return this.broker.issue(mode);
+  }
+
+  revokeKey(key: string | null): void {
+    if (key === null) return;
+    this.broker.revoke(key);
+    const byOwner = this.used.get(key);
+    if (byOwner === undefined) return;
+    this.used.delete(key);
+    for (const [owner, use] of byOwner) this.release(use.conv, use.mode, owner);
+  }
+
+  grant(key: string, grant: BrowserGrant): boolean {
+    return this.broker.grant(key, grant);
+  }
+
+  ownerEnded(key: string | null, owner: string): void {
+    if (key === null) return;
+    this.broker.endOwner(key, owner);
+    const byOwner = this.used.get(key);
+    const use = byOwner?.get(owner);
+    if (byOwner === undefined || use === undefined) return;
+    byOwner.delete(owner);
+    if (byOwner.size === 0) this.used.delete(key);
+    this.release(use.conv, use.mode, owner);
+  }
+
+  closeTab(conv: string): void {
+    this.endHolds(conv, 'stopped');
+    this.stopOwnersOf(conv);
+    const mode = this.tabs.get(conv)?.mode ?? 'chat';
+    this.tabs.delete(conv);
+    this.fireAndForget({ conv, mode, owner: 'none', op: { kind: 'close' } });
+  }
+
+  pageOrigin(conv: string): string | null {
+    const url = this.tabs.get(conv)?.url ?? null;
+    if (url === null) return null;
+    try {
+      return new URL(url).origin;
+    } catch {
+      return null;
+    }
+  }
+
+  describeRef(conv: string, ref: string): RefInfo | null {
+    const canonical = readRef(ref);
+    if (canonical === null) return null;
+    return this.tabs.get(conv)?.refs.get(refNumber(canonical)) ?? null;
+  }
+
+  secretNeedles(): string[] {
+    return this.broker.liveKeys();
+  }
+
+  /** Quit: every call ends, the endpoint goes, and MAIN's events are no longer heard. */
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    this.unsubscribe();
+    await this.broker.close();
+  }
+
+  /** One call the broker let through: sent to MAIN, held while the user has the tab, then written as text. */
+  async run(job: BrowserJob, signal: AbortSignal): Promise<BrokerReply> {
+    const op = opOf(job.call, job.origin);
+    if (op === null) return textReply(formatErrorText('no-tab'));
+    const tab = this.tab(job.conv, job.mode);
+    for (;;) {
+      if (signal.aborted) return endedReply(signal.reason);
+      this.noteOwner(job);
+      const sentAt = tab.stateSeq;
+      const sent = await this.send({ conv: job.conv, mode: job.mode, owner: job.owner, op }, signal);
+      if (sent.kind === 'aborted') return endedReply(signal.reason);
+      if (sent.kind === 'lost') return lost();
+      const reply = sent.reply;
+      if (!reply.ok && reply.code === 'user-control') {
+        const end = await this.hold(job, tab, sentAt, signal);
+        if (end === 'resend') continue;
+        if (end === 'aborted') return endedReply(signal.reason);
+        return textReply(formatErrorText(end));
+      }
+      return this.format(job, tab, reply);
+    }
+  }
+
+  private tab(conv: string, mode: ChatMode): TabView {
+    let tab = this.tabs.get(conv);
+    if (tab === undefined) {
+      tab = { mode, walk: null, refs: new Map(), url: null, state: null, stateSeq: 0 };
+      this.tabs.set(conv, tab);
+    }
+    tab.mode = mode;
+    return tab;
+  }
+
+  private noteOwner(job: BrowserJob): void {
+    let byOwner = this.used.get(job.key);
+    if (byOwner === undefined) {
+      byOwner = new Map();
+      this.used.set(job.key, byOwner);
+    }
+    byOwner.set(job.owner, { conv: job.conv, mode: job.mode });
+  }
+
+  private nextId(): string {
+    this.seq += 1;
+    return `b-${this.seq}`;
+  }
+
+  /** One op to MAIN, with the broker's timer (budget + 10 s) and the job's abort. */
+  private send(request: AgentTabRequest, signal: AbortSignal): Promise<Sent> {
+    const id = this.nextId();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (sent: Sent, abortMain: boolean): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        if (abortMain) this.control.abort(id);
+        resolve(sent);
+      };
+      const onAbort = (): void => finish({ kind: 'aborted' }, true);
+      const timer = setTimeout(() => finish({ kind: 'lost' }, true), opBudget(request.op) + BROKER_WAIT_EXTRA_MS);
+      signal.addEventListener('abort', onAbort, { once: true });
+      let pending: Promise<unknown>;
+      try {
+        pending = this.control.call(id, request);
+      } catch {
+        finish({ kind: 'lost' }, false);
+        return;
+      }
+      pending.then(
+        (raw) => {
+          const reply = readAgentTabReply(raw);
+          finish(reply === null ? { kind: 'lost' } : { kind: 'reply', reply }, false);
+        },
+        () => finish({ kind: 'lost' }, false),
+      );
+    });
+  }
+
+  /** An op with no caller waiting for it (release, close). */
+  private fireAndForget(request: AgentTabRequest): void {
+    if (this.closed) return;
+    void this.send(request, new AbortController().signal);
+  }
+
+  private release(conv: string, mode: ChatMode, owner: string): void {
+    this.fireAndForget({ conv, mode, owner, op: { kind: 'release' } });
+  }
+
+  /** A host hook that throws changes nothing here: a ledger entry it failed to add only blocks more. */
+  private tell(hook: () => void): void {
+    try {
+      hook();
+    } catch {
+      // The host's own failure; the call goes on.
+    }
+  }
+
+  /** Waits while the user has the tab; `resend` when the tab is handed back (or was, since the call went out). */
+  private async hold(job: BrowserJob, tab: TabView, sentAt: number, signal: AbortSignal): Promise<HoldEnd> {
+    this.tell(() => this.hooks.holdCap(job.key, job.owner, true));
+    try {
+      return await new Promise<HoldEnd>((resolve) => {
+        const end = (how: HoldEnd): void => {
+          if (!this.holds.delete(hold)) return;
+          clearTimeout(timer);
+          signal.removeEventListener('abort', onAbort);
+          resolve(how);
+        };
+        const hold: Hold = { conv: job.conv, end };
+        const onAbort = (): void => end('aborted');
+        const timer = setTimeout(() => end('taken-over'), TAKE_OVER_WAIT_MS);
+        this.holds.add(hold);
+        signal.addEventListener('abort', onAbort, { once: true });
+        if (signal.aborted) end('aborted');
+        else if (tab.stateSeq !== sentAt && (tab.state === 'driving' || tab.state === 'idle')) end('resend');
+      });
+    } finally {
+      this.tell(() => this.hooks.holdCap(job.key, job.owner, false));
+    }
+  }
+
+  private endHolds(conv: string, how: HoldEnd): void {
+    for (const hold of this.holds) if (hold.conv === conv) hold.end(how);
+  }
+
+  /** MAIN stopped the conversation's owners: their unused grants answer `stopped` from now on. */
+  private stopOwnersOf(conv: string): void {
+    for (const [key, byOwner] of this.used) {
+      for (const [owner, use] of byOwner) if (use.conv === conv) this.broker.stopOwner(key, owner);
+    }
+  }
+
+  private onEvent(event: AgentTabEvent): void {
+    const tab = this.tabs.get(event.conv);
+    if (event.kind === 'closed') {
+      this.endHolds(event.conv, 'stopped');
+      this.stopOwnersOf(event.conv);
+      this.tabs.delete(event.conv);
+      return;
+    }
+    if (tab !== undefined) {
+      tab.state = event.state;
+      tab.stateSeq += 1;
+    }
+    if (event.state === 'driving' || event.state === 'idle') this.endHolds(event.conv, 'resend');
+    else if (event.state === 'stopped') {
+      this.endHolds(event.conv, 'stopped');
+      this.stopOwnersOf(event.conv);
+    }
+  }
+
+  /** Keeps the newest list, its ref names and the address; a new document starts the ref names over. */
+  private remember(tab: TabView, url: string, walk: Walk | null): void {
+    tab.url = url;
+    if (walk === null) return;
+    if (tab.walk === null || tab.walk.doc !== walk.doc || tab.refs.size > REFS_KEPT_MAX) tab.refs.clear();
+    for (const item of walk.items) if (item.t === 'c') tab.refs.set(item.ref, { role: item.role, name: item.name });
+    tab.walk = walk;
+  }
+
+  private forget(tab: TabView): void {
+    tab.walk = null;
+    tab.refs.clear();
+    tab.url = null;
+  }
+
+  private seen(key: string, url: string): void {
+    if (url.length <= URL_MAX_CHARS) this.tell(() => this.hooks.ledgerAdd(key, { url }));
+  }
+
+  private format(job: BrowserJob, tab: TabView, reply: AgentTabReply): BrokerReply {
+    const prev = tab.walk;
+    const refs = (ref: number): RefInfo | null => tab.refs.get(ref) ?? null;
+    if (!reply.ok) {
+      const code: BrowserErrorCode =
+        reply.code === 'failed' || reply.code === 'user-control' ? 'browser-error' : reply.code;
+      if (code === 'no-tab') this.forget(tab);
+      const page = reply.page;
+      if (page === null || !isWebUrl(page.url)) return textReply(formatErrorText(code, reply.reason));
+      this.seen(job.key, page.url);
+      if (!ERROR_PAGE_CODES.includes(code)) {
+        tab.url = page.url;
+        return textReply(formatErrorText(code, reply.reason));
+      }
+      const text = errorText(code, reply.reason, { facts: page, walk: reply.walk, prev, offset: 0, find: null });
+      this.remember(tab, page.url, reply.walk);
+      return textReply(text);
+    }
+    const facts = reply.page;
+    if (!isWebUrl(facts.url)) {
+      this.forget(tab);
+      return textReply(formatErrorText('no-tab'));
+    }
+    this.seen(job.key, facts.url);
+    const { call } = job;
+    if (call.tool === 'browser_screenshot') {
+      tab.url = facts.url;
+      if (reply.image === null) return lost();
+      return {
+        text: shotText(facts, reply.image),
+        image: { mimeType: 'image/jpeg', data: reply.image.data },
+      };
+    }
+    if (call.tool === 'browser_read') {
+      tab.url = facts.url;
+      if (reply.read === null) return lost();
+      const read = readText(facts, reply.read, call.offset, call.find);
+      if (read.body !== '') this.tell(() => this.hooks.ledgerAdd(job.key, { text: read.body }));
+      return textReply(read.text);
+    }
+    const did = didFor(call, facts, refs);
+    const text = pageText({
+      did,
+      facts,
+      walk: reply.walk,
+      prev,
+      offset: call.tool === 'browser_snapshot' ? call.offset : 0,
+      find: call.tool === 'browser_snapshot' ? call.find : null,
+      maxBytes: listMaxBytes(call.tool),
+    });
+    this.remember(tab, facts.url, reply.walk);
+    return textReply(text);
+  }
+}

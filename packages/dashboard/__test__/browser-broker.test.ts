@@ -1,0 +1,564 @@
+/**
+ * The host endpoint `mlx_browser` asks (`browser-host/broker.ts` inside `BrowserService`) over a real Unix socket in a
+ * temp folder, with a fake MAIN: a call runs only for a live key and only with an unused grant for that exact call;
+ * a grant has no timer, names its owner and origin, and goes at owner end or Stop; steps are counted per owner; a
+ * call MAIN answers `user-control` waits for Hand back, Stop, its owner's end or 10 minutes; screenshots need a model
+ * that takes images; an address must be in the ledger; calls of one key run one at a time; quit ends a call at once;
+ * and the endpoint's folder, socket and path.
+ */
+
+import { spawn } from 'node:child_process';
+import { existsSync, lstatSync, mkdtempSync } from 'node:fs';
+import { connect } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
+
+import {
+  brokerEndpoint,
+  callSignature,
+  GRANTS_MAX,
+  KEYS_IN_FLIGHT_MAX,
+  parseAsk,
+  QUEUE_DEPTH_MAX,
+  SOCKET_PATH_MAX,
+  STEPS_MAX,
+} from '../src/chat/browser-host/broker.js';
+import { BrowserService } from '../src/chat/browser-host/service.js';
+import type { BrowserCall } from '../src/chat/browser/args.js';
+import { askBroker } from '../src/chat/browser/broker-client.js';
+import { askLine, REQUEST_MAX_BYTES, type BrokerReply } from '../src/chat/browser/broker-wire.js';
+import {
+  TAKE_OVER_WAIT_MS,
+  type AgentTabEvent,
+  type AgentTabReply,
+  type AgentTabRequest,
+  type BrowserControl,
+  type PageFacts,
+} from '../src/chat/browser/main-wire.js';
+import { formatErrorText, parseBrowserResultText } from '../src/chat/browser/result-text.js';
+import type { ChatMode } from '../src/chat/types.js';
+
+function facts(over: Partial<PageFacts> = {}): PageFacts {
+  return {
+    url: 'https://example.com/',
+    title: 'Example',
+    loading: false,
+    newDocument: false,
+    urlChanged: false,
+    titleChanged: false,
+    target: null,
+    picked: null,
+    pressed: null,
+    stayed: false,
+    events: [],
+    ...over,
+  };
+}
+
+const PAGE: AgentTabReply = {
+  ok: true,
+  page: facts(),
+  walk: { doc: 'aaaaaaaaaaaaaaaa', vw: 1280, vh: 800, modal: null, cut: false, sections: [], items: [] },
+  read: null,
+  image: null,
+};
+
+const USER_CONTROL: AgentTabReply = { ok: false, code: 'user-control', reason: null, page: null, walk: null };
+
+class FakeControl implements BrowserControl {
+  readonly calls: Array<{ id: string; request: AgentTabRequest }> = [];
+  readonly aborted: string[] = [];
+  private readonly listeners = new Set<(event: AgentTabEvent) => void>();
+  answer: (request: AgentTabRequest) => AgentTabReply | Promise<AgentTabReply> = () => PAGE;
+
+  call(id: string, request: AgentTabRequest): Promise<AgentTabReply> {
+    this.calls.push({ id, request });
+    return Promise.resolve(this.answer(request));
+  }
+
+  abort(id: string): void {
+    this.aborted.push(id);
+  }
+
+  onEvent(listener: (event: AgentTabEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  emit(event: AgentTabEvent): void {
+    for (const listener of this.listeners) listener(event);
+  }
+
+  /** Calls that are not release or close. */
+  ops(): AgentTabRequest[] {
+    return this.calls.map((c) => c.request).filter((r) => r.op.kind !== 'release' && r.op.kind !== 'close');
+  }
+}
+
+/** Polls without timers, so it works under fake timers too. */
+async function until(check: () => boolean): Promise<void> {
+  for (let i = 0; i < 20_000; i++) {
+    if (check()) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  throw new Error('until: timed out');
+}
+
+interface Setup {
+  service: BrowserService;
+  control: FakeControl;
+  endpoint: string;
+  key: string;
+  images: Set<string>;
+  holds: Array<{ owner: string; on: boolean }>;
+  ledger: Set<string>;
+  sessions: Map<string, string>;
+  issue(mode: ChatMode, conv?: string): string;
+  allow(call: BrowserCall, owner?: string, origin?: string | null, key?: string): void;
+  ask(call: BrowserCall, key?: string): Promise<BrokerReply>;
+}
+
+const services: BrowserService[] = [];
+
+afterEach(async () => {
+  vi.useRealTimers();
+  for (const service of services.splice(0)) await service.close();
+});
+
+async function setup(mode: ChatMode = 'chat'): Promise<Setup> {
+  const control = new FakeControl();
+  const dir = join(mkdtempSync(join(tmpdir(), 'mlxbb-')), 'browser');
+  const service = new BrowserService({ dir, control });
+  services.push(service);
+  const sessions = new Map<string, string>();
+  const images = new Set<string>();
+  const holds: Array<{ owner: string; on: boolean }> = [];
+  const ledger = new Set<string>();
+  service.attach({
+    session: (key) => {
+      const conv = sessions.get(key);
+      return conv === undefined ? null : { conv, images: images.has(key) };
+    },
+    allowsOpen: (_key, url) => ledger.has(url),
+    ledgerAdd: () => {},
+    holdCap: (_key, owner, on) => holds.push({ owner, on }),
+  });
+  await service.fresh();
+  const endpoint = service.endpoint;
+  const issue = (m: ChatMode, conv = 'c1'): string => {
+    const key = service.issueKey(m)!;
+    sessions.set(key, conv);
+    return key;
+  };
+  const key = issue(mode);
+  return {
+    service,
+    control,
+    endpoint,
+    key,
+    images,
+    holds,
+    ledger,
+    sessions,
+    issue,
+    allow: (call, owner = 't1', origin = 'https://example.com', k = key) => {
+      service.grant(k, { tool: call.tool, sig: callSignature(call), origin, owner });
+    },
+    ask: (call, k = key) => askBroker({ endpoint, key: k }, call),
+  };
+}
+
+function code(reply: BrokerReply): string | null {
+  const parsed = parseBrowserResultText(reply.text);
+  if (parsed === null) throw new Error(`unreadable: ${reply.text}`);
+  return parsed.kind === 'error' ? parsed.code : parsed.kind;
+}
+
+/** Writes raw bytes to the endpoint and resolves to what came back before the connection closed. */
+function raw(endpoint: string, data: string): Promise<string> {
+  return new Promise((resolve) => {
+    let out = '';
+    const socket = connect(endpoint, () => socket.write(data));
+    socket.setEncoding('utf8').on('data', (d: string) => (out += d));
+    socket.on('error', () => {});
+    socket.on('close', () => resolve(out));
+  });
+}
+
+const SNAP: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
+const CLICK: BrowserCall = { tool: 'browser_click', ref: 'e5' };
+
+describe('browser broker: keys and grants', () => {
+  it('runs a call for a live key with a grant; refuses an unknown key, a revoked one and a call nobody allowed', async () => {
+    const s = await setup();
+    expect(code(await s.ask(SNAP))).toBe('consent-needed');
+    expect(s.control.calls).toEqual([]);
+    s.allow(SNAP);
+    expect(code(await s.ask(SNAP))).toBe('page');
+    expect(s.control.ops()).toEqual([{ conv: 'c1', mode: 'chat', owner: 't1', op: { kind: 'snapshot' } }]);
+    // Single use.
+    expect(code(await s.ask(SNAP))).toBe('consent-needed');
+    expect(code(await s.ask(SNAP, 'c'.repeat(64)))).toBe('off');
+    const gone = s.issue('chat');
+    s.allow(SNAP, 't1', null, gone);
+    s.service.revokeKey(gone);
+    expect(code(await s.ask(SNAP, gone))).toBe('off');
+    const unbound = s.service.issueKey('chat')!;
+    s.allow(SNAP, 't1', null, unbound);
+    expect(code(await s.ask(SNAP, unbound))).toBe('off');
+    expect(s.service.grant('d'.repeat(64), { tool: 'browser_back', sig: 'x', origin: null, owner: 't1' })).toBe(false);
+    expect(s.control.ops()).toHaveLength(1);
+    expect(s.service.secretNeedles()).toContain(s.key);
+    expect(s.service.secretNeedles()).not.toContain(gone);
+  });
+
+  it('takes only exact asks of one canonical call, and cuts off a request past its cap', async () => {
+    const s = await setup();
+    s.allow(CLICK);
+    const bad = `${JSON.stringify({ text: formatErrorText('bad-request'), image: null })}\n`;
+    const lines = [
+      `${JSON.stringify({ v: 1, key: s.key, request: { tool: 'browser_click', ref: 'E5' } })}\n`,
+      `${JSON.stringify({ v: 1, key: s.key, request: { tool: 'mlx_browser__browser_click', ref: 'e5' } })}\n`,
+      `${JSON.stringify({ v: 1, key: s.key, request: { tool: 'browser_click', ref: 'e5', origin: 'x' } })}\n`,
+      `${JSON.stringify({ v: 1, key: s.key, request: { tool: 'browser_click' } })}\n`,
+      `${JSON.stringify({ v: 2, key: s.key, request: CLICK })}\n`,
+      `${JSON.stringify({ v: 1, key: s.key, request: CLICK, owner: 't9' })}\n`,
+      `${JSON.stringify({ v: 1, key: s.key.toUpperCase(), request: CLICK })}\n`,
+      `${JSON.stringify({ v: 1, key: s.key, request: { tool: 'browser_open', url: 'example.com' } })}\n`,
+      'not json\n',
+    ];
+    for (const line of lines) expect(await raw(s.endpoint, line)).toBe(bad);
+    expect(parseAsk(askLine(s.key, CLICK))).toEqual({ key: s.key, call: CLICK });
+    const big = `{"v":1,"key":"${s.key}","request":{"tool":"browser_open","url":"https://e.com/${'x'.repeat(REQUEST_MAX_BYTES)}"}}\n`;
+    expect(await raw(s.endpoint, big)).toBe('');
+    // None of those used the grant.
+    expect(code(await s.ask(CLICK))).toBe('page');
+  });
+
+  it('keeps a grant with no timer, drops the oldest past 64, matches the exact call and carries origin and owner', async () => {
+    const s = await setup('work');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+    s.allow(SNAP);
+    vi.advanceTimersByTime(70_000);
+    vi.useRealTimers();
+    expect(code(await s.ask(SNAP))).toBe('page');
+
+    const snaps = Array.from({ length: GRANTS_MAX + 1 }, (_, i): BrowserCall => ({
+      tool: 'browser_snapshot',
+      offset: i,
+      find: null,
+    }));
+    for (const call of snaps) s.allow(call);
+    expect(code(await s.ask(snaps[0]!))).toBe('consent-needed');
+    expect(code(await s.ask(snaps[1]!))).toBe('page');
+    expect(code(await s.ask(snaps[GRANTS_MAX]!))).toBe('page');
+
+    s.allow(CLICK, 'run:r1', 'https://a.example');
+    expect(code(await s.ask({ tool: 'browser_click', ref: 'e6' }))).toBe('consent-needed');
+    expect(code(await s.ask({ tool: 'browser_type', ref: 'e5', text: 'x', press: null }))).toBe('consent-needed');
+    expect(code(await s.ask(CLICK))).toBe('page');
+    expect(s.control.ops().at(-1)).toEqual({
+      conv: 'c1',
+      mode: 'work',
+      owner: 'run:r1',
+      op: { kind: 'click', ref: 5, origin: 'https://a.example' },
+    });
+    // The oldest matching grant goes first, and it names the owner.
+    s.allow(CLICK, 't1', 'https://one.example');
+    s.allow(CLICK, 'w1', 'https://two.example');
+    await s.ask(CLICK);
+    await s.ask(CLICK);
+    expect(
+      s.control
+        .ops()
+        .slice(-2)
+        .map((r) => [r.owner, r.op.kind === 'click' && r.op.origin]),
+    ).toEqual([
+      ['t1', 'https://one.example'],
+      ['w1', 'https://two.example'],
+    ]);
+  });
+
+  it('owner end revokes its grants and releases the tab; Stop makes its grants answer stopped', async () => {
+    const s = await setup();
+    s.allow(SNAP);
+    expect(code(await s.ask(SNAP))).toBe('page');
+    s.allow(SNAP);
+    s.service.ownerEnded(s.key, 't1');
+    await until(() => s.control.calls.some((c) => c.request.op.kind === 'release'));
+    expect(s.control.calls.at(-1)!.request).toEqual({ conv: 'c1', mode: 'chat', owner: 't1', op: { kind: 'release' } });
+    expect(code(await s.ask(SNAP))).toBe('consent-needed');
+    // An owner that never used the tab has nothing to release.
+    const before = s.control.calls.length;
+    s.service.ownerEnded(s.key, 'never');
+    s.service.ownerEnded(null, 't1');
+    expect(s.control.calls.length).toBe(before);
+
+    s.allow(SNAP, 't2');
+    expect(code(await s.ask(SNAP))).toBe('page');
+    s.allow(CLICK, 't2');
+    s.allow(SNAP, 't3');
+    s.control.emit({ conv: 'c1', kind: 'state', state: 'stopped' });
+    const ran = s.control.ops().length;
+    expect(code(await s.ask(CLICK))).toBe('stopped');
+    expect(s.control.ops().length).toBe(ran);
+    // t3 never used the tab, so Stop did not cover it.
+    expect(code(await s.ask(SNAP))).toBe('page');
+  });
+
+  it('counts steps per owner: Chat stops at call 26 and Work at 51; a run and a wake count apart; owner end resets', async () => {
+    for (const mode of ['chat', 'work'] as const) {
+      const s = await setup(mode);
+      const max = STEPS_MAX[mode];
+      expect(max).toBe(mode === 'chat' ? 25 : 50);
+      for (let i = 0; i < max; i++) {
+        s.allow(SNAP, 't1');
+        expect(code(await s.ask(SNAP))).toBe('page');
+      }
+      s.allow(SNAP, 't1');
+      expect(code(await s.ask(SNAP))).toBe('step-limit');
+      s.allow(SNAP, 'run:r1');
+      expect(code(await s.ask(SNAP))).toBe('page');
+      s.allow(SNAP, 'w1');
+      expect(code(await s.ask(SNAP))).toBe('page');
+      s.service.ownerEnded(s.key, 't1');
+      s.allow(SNAP, 't1');
+      expect(code(await s.ask(SNAP))).toBe('page');
+    }
+  });
+
+  it('refuses a screenshot for a model that takes no images, and an address the chat did not give', async () => {
+    const s = await setup();
+    const shot: BrowserCall = { tool: 'browser_screenshot' };
+    s.allow(shot);
+    expect(code(await s.ask(shot))).toBe('no-vision');
+    s.images.add(s.key);
+    s.control.answer = () => ({ ...PAGE, walk: null, image: { data: 'AAAA', width: 2, height: 1 } });
+    s.allow(shot);
+    const reply = await s.ask(shot);
+    expect(code(reply)).toBe('shot');
+    expect(reply.image).toEqual({ mimeType: 'image/jpeg', data: 'AAAA' });
+
+    s.control.answer = () => PAGE;
+    const open: BrowserCall = { tool: 'browser_open', url: 'https://evil.example/?q=secret' };
+    s.allow(open);
+    const blocked = parseBrowserResultText((await s.ask(open)).text);
+    expect(blocked).toMatchObject({ kind: 'error', code: 'blocked', reason: 'not from this chat' });
+    s.ledger.add('https://evil.example/?q=secret');
+    s.allow(open);
+    expect(code(await s.ask(open))).toBe('page');
+    // An address on this computer is MAIN's to judge (Chat refuses it there), not the ledger's.
+    const local: BrowserCall = { tool: 'browser_open', url: 'http://localhost:5173/' };
+    s.allow(local);
+    expect(code(await s.ask(local))).toBe('page');
+    expect(s.control.ops().map((r) => r.op.kind)).toEqual(['screenshot', 'open', 'open']);
+  });
+});
+
+describe('browser broker: queue and take over', () => {
+  it('runs the calls of one key one at a time in arrival order, and refuses past 8 waiting', async () => {
+    const s = await setup();
+    const gates: Array<() => void> = [];
+    s.control.answer = () => new Promise((resolve) => gates.push(() => resolve(PAGE)));
+    const calls = Array.from({ length: QUEUE_DEPTH_MAX + 1 }, (_, i): BrowserCall => ({
+      tool: 'browser_click',
+      ref: `e${i + 1}`,
+    }));
+    for (const call of calls) s.allow(call);
+    const asks: Array<Promise<BrokerReply>> = [];
+    for (const call of calls.slice(0, QUEUE_DEPTH_MAX)) {
+      asks.push(s.ask(call));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(parseBrowserResultText((await s.ask(calls[QUEUE_DEPTH_MAX]!)).text)).toMatchObject({
+      code: 'browser-error',
+      reason: 'too many browser calls at once',
+    });
+    for (let i = 0; i < QUEUE_DEPTH_MAX; i++) {
+      await until(() => gates.length === i + 1);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(s.control.ops()).toHaveLength(i + 1);
+      gates[i]!();
+    }
+    for (const reply of await Promise.all(asks)) expect(code(reply)).toBe('page');
+    expect(s.control.ops().map((r) => (r.op.kind === 'click' ? r.op.ref : null))).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+  });
+
+  it('refuses a call of a 17th key while 16 keys have calls in flight', async () => {
+    const s = await setup();
+    const gates: Array<() => void> = [];
+    s.control.answer = () => new Promise((resolve) => gates.push(() => resolve(PAGE)));
+    const keys = Array.from({ length: KEYS_IN_FLIGHT_MAX }, (_, i) => (i === 0 ? s.key : s.issue('chat', `c${i}`)));
+    const asks = keys.map((key) => {
+      s.allow(SNAP, 't1', null, key);
+      return s.ask(SNAP, key);
+    });
+    await until(() => gates.length === KEYS_IN_FLIGHT_MAX);
+    const extra = s.issue('chat', 'c99');
+    s.allow(SNAP, 't1', null, extra);
+    expect(parseBrowserResultText((await s.ask(SNAP, extra)).text)).toMatchObject({
+      reason: 'too many browser calls at once',
+    });
+    for (const open of gates) open();
+    for (const reply of await Promise.all(asks)) expect(code(reply)).toBe('page');
+  });
+
+  it('holds a call the user took over, re-sends it on Hand back, and pauses the cap meanwhile', async () => {
+    const s = await setup();
+    const replies = [USER_CONTROL, PAGE];
+    s.control.answer = () => replies.shift() ?? PAGE;
+    s.allow(CLICK);
+    const asking = s.ask(CLICK);
+    await until(() => s.holds.length === 1);
+    expect(s.holds).toEqual([{ owner: 't1', on: true }]);
+    s.control.emit({ conv: 'c1', kind: 'state', state: 'user' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(s.holds).toHaveLength(1);
+    s.control.emit({ conv: 'c1', kind: 'state', state: 'driving' });
+    expect(code(await asking)).toBe('page');
+    expect(s.holds).toEqual([
+      { owner: 't1', on: true },
+      { owner: 't1', on: false },
+    ]);
+    const ops = s.control.ops();
+    expect(ops).toHaveLength(2);
+    expect(ops[1]).toEqual(ops[0]);
+  });
+
+  it('ends a held call stopped on Stop, on close and on its owner end', async () => {
+    const s = await setup();
+    s.control.answer = () => USER_CONTROL;
+    const ends: Array<(s: Setup) => void> = [
+      (x) => x.control.emit({ conv: 'c1', kind: 'state', state: 'stopped' }),
+      (x) => x.control.emit({ conv: 'c1', kind: 'closed' }),
+      (x) => x.service.ownerEnded(x.key, 't1'),
+      (x) => x.service.closeTab('c1'),
+    ];
+    for (const end of ends) {
+      s.holds.length = 0;
+      s.allow(CLICK);
+      const asking = s.ask(CLICK);
+      await until(() => s.holds.length === 1);
+      end(s);
+      expect(code(await asking)).toBe('stopped');
+      expect(s.holds).toEqual([
+        { owner: 't1', on: true },
+        { owner: 't1', on: false },
+      ]);
+    }
+    expect(s.control.calls.some((c) => c.request.op.kind === 'close' && c.request.owner === 'none')).toBe(true);
+  });
+
+  it('ends a held call taken-over after 10 minutes', async () => {
+    const s = await setup();
+    s.control.answer = () => USER_CONTROL;
+    s.allow(CLICK);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const asking = s.ask(CLICK);
+    await until(() => s.holds.length === 1);
+    await vi.advanceTimersByTimeAsync(TAKE_OVER_WAIT_MS - 1_000);
+    expect(s.holds).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    vi.useRealTimers();
+    expect(code(await asking)).toBe('taken-over');
+    expect(s.holds.at(-1)).toEqual({ owner: 't1', on: false });
+  });
+
+  it('quit ends a call MAIN has not answered at once, and tells MAIN to drop it', async () => {
+    const s = await setup();
+    s.control.answer = () => new Promise(() => {});
+    s.allow(SNAP);
+    const asking = s.ask(SNAP);
+    await until(() => s.control.calls.length === 1);
+    const started = Date.now();
+    await s.service.close();
+    expect(s.control.aborted).toEqual([s.control.calls[0]!.id]);
+    expect(code(await asking)).toBe('browser-error');
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(s.service.endpoint).toBe('');
+  });
+
+  it('tells MAIN to drop a call whose client left, and runs nothing for a key revoked meanwhile', async () => {
+    const s = await setup();
+    s.control.answer = () => new Promise(() => {});
+    s.allow(SNAP);
+    const socket = connect(s.endpoint, () => socket.write(askLine(s.key, SNAP)));
+    socket.on('error', () => {});
+    await until(() => s.control.calls.length === 1);
+    socket.destroy();
+    await until(() => s.control.aborted.length === 1);
+    expect(s.control.aborted).toEqual([s.control.calls[0]!.id]);
+
+    s.allow(SNAP);
+    const asking = s.ask(SNAP);
+    await until(() => s.control.calls.length === 2);
+    s.service.revokeKey(s.key);
+    expect(code(await asking)).toBe('off');
+  });
+});
+
+describe('the browser endpoint folder and path', () => {
+  it('makes a 0700 folder and a 0600 socket; removes the socket of a run that is gone and keeps a live one', async () => {
+    const s = await setup();
+    const dir = join(s.endpoint, '..');
+    expect(lstatSync(dir).mode & 0o777).toBe(0o700);
+    expect(lstatSync(s.endpoint).mode & 0o777).toBe(0o600);
+    const stale = join(dir, 'b-00000000deadbeef.sock');
+    const child = spawn(process.execPath, [
+      '-e',
+      `require('node:net').createServer().listen(${JSON.stringify(stale)}, () => process.stdout.write('up'))`,
+    ]);
+    await new Promise((resolve) => child.stdout.once('data', resolve));
+    child.kill('SIGKILL');
+    await new Promise((resolve) => child.once('exit', resolve));
+    expect(existsSync(stale)).toBe(true);
+    const second = new BrowserService({ dir, control: new FakeControl() });
+    services.push(second);
+    await second.fresh();
+    expect(existsSync(stale)).toBe(false);
+    expect(existsSync(s.endpoint)).toBe(true);
+    s.allow(SNAP);
+    expect(code(await s.ask(SNAP))).toBe('page');
+  });
+
+  it('is a named pipe on Windows and a short socket path elsewhere, never past the sun_path limit', () => {
+    expect(brokerEndpoint('C:\\Users\\dana\\.mlx-node\\chat\\browser', '0123456789abcdef', 'win32')).toBe(
+      '\\\\.\\pipe\\mlx-browser-0123456789abcdef',
+    );
+    expect(brokerEndpoint('/Users/dana/.mlx-node/chat/browser', '0123456789abcdef', 'darwin')).toBe(
+      '/Users/dana/.mlx-node/chat/browser/b-0123456789abcdef.sock',
+    );
+    expect(brokerEndpoint(`/Users/${'d'.repeat(80)}/.mlx-node/chat/browser`, '0123456789abcdef', 'darwin')).toBeNull();
+    expect(SOCKET_PATH_MAX).toBeLessThan(104);
+  });
+
+  it('falls back to a fresh 0700 folder under the temp folder when the app folder is too deep, and removes it', async () => {
+    const deep = join(mkdtempSync(join(tmpdir(), 'mlxbd-')), 'd'.repeat(100));
+    const control = new FakeControl();
+    const service = new BrowserService({ dir: deep, control });
+    service.attach({
+      session: () => ({ conv: 'c1', images: false }),
+      allowsOpen: () => false,
+      ledgerAdd: () => {},
+      holdCap: () => {},
+    });
+    await service.fresh();
+    const endpoint = service.endpoint;
+    expect(endpoint.startsWith(tmpdir())).toBe(true);
+    expect(Buffer.byteLength(endpoint)).toBeLessThanOrEqual(SOCKET_PATH_MAX);
+    const folder = join(endpoint, '..');
+    expect(lstatSync(folder).mode & 0o777).toBe(0o700);
+    const key = service.issueKey('work')!;
+    service.grant(key, {
+      tool: 'browser_back',
+      sig: callSignature({ tool: 'browser_back' }),
+      origin: null,
+      owner: 't',
+    });
+    expect(code(await askBroker({ endpoint, key }, { tool: 'browser_back' }))).toBe('page');
+    await service.close();
+    expect(() => lstatSync(folder)).toThrow();
+  });
+});

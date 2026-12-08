@@ -1,0 +1,413 @@
+/**
+ * The `mlx_browser` server as the agent runs it (a child process on stdio) asking a real host endpoint
+ * (`BrowserService` on a Unix socket in a temp folder) with a fake MAIN: the MCP methods and the server's one-line
+ * instructions, 8 tools or 9 with images, a bad request, a screenshot as text then image (never `isError`), no
+ * endpoint, a stderr that only ever holds the fixed lines, the env it scrubs, tool calls that reach the host one at a
+ * time in frame order, and the source rule (only `node:` and its own folder).
+ */
+
+import { spawn } from 'node:child_process';
+import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import { createServer, type Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { afterAll, beforeAll, describe, expect, it } from 'vite-plus/test';
+
+import { callSignature } from '../src/chat/browser-host/broker.js';
+import { BrowserService } from '../src/chat/browser-host/service.js';
+import type { BrowserCall } from '../src/chat/browser/args.js';
+import { replyLine } from '../src/chat/browser/broker-wire.js';
+import { STDERR_LINES } from '../src/chat/browser/errors.js';
+import type { AgentTabEvent, AgentTabReply, AgentTabRequest, BrowserControl } from '../src/chat/browser/main-wire.js';
+import { SERVER_INSTRUCTIONS } from '../src/chat/browser/mcp.js';
+import { formatErrorText, parseBrowserResultText } from '../src/chat/browser/result-text.js';
+import {
+  IMAGE_TOOL_DEFINITIONS,
+  readBrowserConfig,
+  scrubEnv,
+  TEXT_TOOL_DEFINITIONS,
+} from '../src/chat/browser/tools.js';
+
+const BROWSER_DIR = fileURLToPath(new URL('../src/chat/browser/', import.meta.url));
+const BOOTSTRAP = join(BROWSER_DIR, 'server-ts-bootstrap.ts');
+const ROOT = mkdtempSync(join(tmpdir(), 'mlxbs-'));
+
+const PAGE: AgentTabReply = {
+  ok: true,
+  page: {
+    url: 'https://example.com/',
+    title: 'Example',
+    loading: false,
+    newDocument: true,
+    urlChanged: true,
+    titleChanged: true,
+    target: null,
+    picked: null,
+    pressed: null,
+    stayed: false,
+    events: [],
+  },
+  walk: {
+    doc: 'aaaaaaaaaaaaaaaa',
+    vw: 1280,
+    vh: 800,
+    modal: null,
+    cut: false,
+    sections: [],
+    items: [
+      {
+        t: 'c',
+        ref: 5,
+        role: 'link',
+        name: 'More information',
+        hint: null,
+        states: [],
+        value: null,
+        options: null,
+        more: 0,
+        pos: 'v',
+        sec: 0,
+      },
+    ],
+  },
+  read: null,
+  image: null,
+};
+
+const ops: AgentTabRequest[] = [];
+const control: BrowserControl = {
+  call: (_id, request) => {
+    ops.push(request);
+    if (request.op.kind === 'screenshot') {
+      return Promise.resolve({ ...PAGE, walk: null, image: { data: 'AAECAw==', width: 1280, height: 720 } });
+    }
+    return Promise.resolve(PAGE);
+  },
+  abort: () => {},
+  onEvent: (_listener: (event: AgentTabEvent) => void) => () => {},
+};
+const service = new BrowserService({ dir: join(ROOT, 'browser'), control });
+let endpoint = '';
+let key = '';
+
+beforeAll(async () => {
+  service.attach({
+    session: () => ({ conv: 'c1', images: true }),
+    allowsOpen: () => true,
+    ledgerAdd: () => {},
+    holdCap: () => {},
+  });
+  await service.fresh();
+  endpoint = service.endpoint;
+  key = service.issueKey('work') ?? '';
+});
+
+afterAll(async () => {
+  await service.close();
+});
+
+function allow(call: BrowserCall): void {
+  service.grant(key, { tool: call.tool, sig: callSignature(call), origin: 'https://example.com', owner: 't1' });
+}
+
+interface Run {
+  replies: Array<Record<string, unknown>>;
+  stderr: string;
+  code: number | null;
+}
+
+function run(chunks: string[], env: Record<string, string>): Promise<Run> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [BOOTSTRAP], {
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', NODE_NO_WARNINGS: '1', ...env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', (d: string) => (stdout += d));
+    child.stderr.setEncoding('utf8').on('data', (d: string) => (stderr += d));
+    child.on('error', reject);
+    child.on('close', (code) => {
+      const replies = stdout
+        .split('\n')
+        .filter((l) => l !== '')
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      resolve({ replies, stderr, code });
+    });
+    for (const chunk of chunks) child.stdin.write(chunk);
+    child.stdin.end();
+  });
+}
+
+const frame = (value: unknown): string => `${JSON.stringify(value)}\n`;
+const callTool = (id: number, name: string, args: unknown): string =>
+  frame({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
+
+interface CallResult {
+  content: Array<{ type: string; text?: string; mimeType?: string; data?: string }>;
+  isError: boolean;
+}
+
+function resultOf(reply: Record<string, unknown> | undefined): CallResult {
+  return reply?.result as CallResult;
+}
+
+function textOf(reply: Record<string, unknown> | undefined): string {
+  const result = resultOf(reply);
+  expect(result.isError).toBe(false);
+  return result.content[0]!.text!;
+}
+
+function byId(out: Run): Map<unknown, Record<string, unknown>> {
+  return new Map(out.replies.map((r) => [r.id, r]));
+}
+
+describe('mlx_browser over stdio', () => {
+  it('answers the MCP methods with its instructions, and lists the screenshot tool only with images', async () => {
+    const methods = [
+      frame({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }),
+      frame({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+      frame({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+      frame({ jsonrpc: '2.0', id: 3, method: 'resources/list' }),
+      frame({ jsonrpc: '2.0', id: 4, method: 'ping' }),
+    ];
+    const text = await run(methods, {});
+    const images = await run(methods, { MLX_BROWSER_IMAGES: '1' });
+    for (const out of [text, images]) {
+      expect(out.code).toBe(0);
+      expect(out.stderr).toBe('');
+      const replies = byId(out);
+      expect(replies.get(1)!.result).toEqual({
+        protocolVersion: '2025-06-18',
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: { name: 'mlx_browser', version: '1' },
+        instructions: SERVER_INSTRUCTIONS,
+      });
+      expect(replies.get(3)!.error).toEqual({ code: -32601, message: 'Method not found' });
+      expect(replies.get(4)!.result).toEqual({});
+    }
+    expect(SERVER_INSTRUCTIONS.length).toBeGreaterThan(400);
+    expect(SERVER_INSTRUCTIONS.length).toBeLessThan(600);
+    const names = (out: Run): string[] =>
+      (byId(out).get(2)!.result as { tools: Array<{ name: string }> }).tools.map((t) => t.name);
+    expect(names(text)).toEqual([
+      'browser_open',
+      'browser_click',
+      'browser_type',
+      'browser_press',
+      'browser_snapshot',
+      'browser_read',
+      'browser_scroll',
+      'browser_back',
+    ]);
+    expect(names(images)).toEqual([...names(text), 'browser_screenshot']);
+    expect(byId(images).get(2)!.result).toEqual({ tools: JSON.parse(JSON.stringify(IMAGE_TOOL_DEFINITIONS)) });
+    expect(byId(text).get(2)!.result).toEqual({ tools: JSON.parse(JSON.stringify(TEXT_TOOL_DEFINITIONS)) });
+  });
+
+  it('opens, clicks and shoots through the host; a screenshot is text then image, never an error', async () => {
+    ops.length = 0;
+    const open: BrowserCall = { tool: 'browser_open', url: 'https://example.com/' };
+    const click: BrowserCall = { tool: 'browser_click', ref: 'e5' };
+    allow(open);
+    allow(click);
+    allow({ tool: 'browser_screenshot' });
+    const out = await run(
+      [
+        callTool(1, 'browser_open', { url: 'example.com' }),
+        callTool(2, 'browser_click', { ref: '@E5' }),
+        callTool(3, 'browser_screenshot', {}),
+      ],
+      { MLX_BROWSER_ENDPOINT: endpoint, MLX_BROWSER_KEY: key, MLX_BROWSER_IMAGES: '1' },
+    );
+    expect(out.stderr).toBe('');
+    const replies = byId(out);
+    expect(parseBrowserResultText(textOf(replies.get(1)))).toMatchObject({
+      kind: 'page',
+      did: 'opened https://example.com/',
+      changed: ['new page'],
+      lines: ['-- visible --', '[e5] link "More information"'],
+    });
+    expect(parseBrowserResultText(textOf(replies.get(2)))).toMatchObject({
+      kind: 'page',
+      did: 'clicked [e5] link "More information"',
+    });
+    const shot = resultOf(replies.get(3));
+    expect(shot.isError).toBe(false);
+    expect(shot.content).toEqual([
+      { type: 'text', text: shot.content[0]!.text },
+      { type: 'image', mimeType: 'image/jpeg', data: 'AAECAw==' },
+    ]);
+    expect(parseBrowserResultText(shot.content[0]!.text!)).toMatchObject({ kind: 'shot', image: '1280x720' });
+    expect(ops.map((r) => r.op)).toEqual([
+      { kind: 'open', url: 'https://example.com/' },
+      { kind: 'click', ref: 5, origin: 'https://example.com' },
+      { kind: 'screenshot' },
+    ]);
+  });
+
+  it('says bad-request for input it cannot read, and off with no endpoint or key; stderr stays empty', async () => {
+    const bad = await run(
+      [
+        callTool(1, 'browser_click', { ref: 'button five' }),
+        callTool(2, 'browser_open', { url: 'javascript:alert(1)' }),
+        callTool(3, 'mlx_browser__browser_back', {}),
+        callTool(4, 'browser_eval', { code: '1' }),
+        callTool(5, 'browser_type', { ref: 'e1' }),
+      ],
+      { MLX_BROWSER_ENDPOINT: endpoint, MLX_BROWSER_KEY: key },
+    );
+    expect(bad.stderr).toBe('');
+    for (const reply of bad.replies) expect(textOf(reply)).toBe(formatErrorText('bad-request'));
+    expect(bad.replies).toHaveLength(5);
+    const envs: Array<Record<string, string>> = [
+      { MLX_BROWSER_KEY: key },
+      { MLX_BROWSER_ENDPOINT: endpoint, MLX_BROWSER_KEY: 'short' },
+    ];
+    for (const env of envs) {
+      const off = await run([callTool(1, 'browser_back', {})], env);
+      expect(textOf(off.replies[0])).toBe(formatErrorText('off'));
+      expect(off.stderr).toBe('');
+    }
+    // Nothing allowed it: the host refuses.
+    const unasked = await run([callTool(1, 'browser_scroll', {})], {
+      MLX_BROWSER_ENDPOINT: endpoint,
+      MLX_BROWSER_KEY: key,
+    });
+    expect(parseBrowserResultText(textOf(unasked.replies[0]))).toMatchObject({ code: 'consent-needed' });
+  });
+
+  it('writes only its fixed lines to stderr for a frame that is not JSON or is too large', async () => {
+    const out = await run(
+      ['{"jsonrpc": "2.0", "id": 1, "method": "ping", oops}\n', `${'x'.repeat(1024 * 1024 + 1)}\n`],
+      {},
+    );
+    expect(out.stderr).toBe(`${STDERR_LINES.badFrame}${STDERR_LINES.frameTooLarge}`);
+    expect(out.replies).toEqual([]);
+    expect(out.code).toBe(0);
+  });
+
+  it('sends tool calls to the host one at a time, in the order of their frames', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mlxbq-'));
+    const path = join(dir, 'q.sock');
+    const seen: string[] = [];
+    let open = 0;
+    let most = 0;
+    const host = createServer((socket: Socket) => {
+      let line = '';
+      socket.setEncoding('utf8').on('data', (d: string) => {
+        line += d;
+        if (!line.endsWith('\n')) return;
+        const ask = JSON.parse(line) as { request: { ref: string } };
+        seen.push(ask.request.ref);
+        open += 1;
+        most = Math.max(most, open);
+        setTimeout(() => {
+          open -= 1;
+          socket.end(replyLine({ text: formatErrorText('no-tab'), image: null }));
+        }, 30);
+      });
+    });
+    await new Promise<void>((resolve) => host.listen(path, resolve));
+    try {
+      const out = await run(
+        [
+          `${callTool(1, 'browser_click', { ref: 'e1' })}${callTool(2, 'browser_click', { ref: 'e2' })}${callTool(3, 'browser_click', { ref: 'e3' })}`,
+        ],
+        { MLX_BROWSER_ENDPOINT: path, MLX_BROWSER_KEY: 'a'.repeat(64) },
+      );
+      expect(seen).toEqual(['e1', 'e2', 'e3']);
+      expect(most).toBe(1);
+      expect(out.replies.map((r) => r.id)).toEqual([1, 2, 3]);
+    } finally {
+      await new Promise<void>((resolve) => host.close(() => resolve()));
+    }
+  });
+
+  it('takes a key only when it reads as one', () => {
+    expect(readBrowserConfig({ MLX_BROWSER_ENDPOINT: '/s', MLX_BROWSER_KEY: 'short' })).toEqual({
+      endpoint: '/s',
+      key: '',
+      images: false,
+    });
+    expect(readBrowserConfig({ MLX_BROWSER_KEY: 'a'.repeat(64), MLX_BROWSER_IMAGES: '1' })).toEqual({
+      endpoint: '',
+      key: 'a'.repeat(64),
+      images: true,
+    });
+  });
+});
+
+describe('mlx_browser source', () => {
+  const files = readdirSync(BROWSER_DIR, { recursive: true })
+    .map(String)
+    .filter((f) => f.endsWith('.ts'));
+
+  it('scrubs its secrets from the env', () => {
+    const env: NodeJS.ProcessEnv = {
+      MLX_BROWSER_ENDPOINT: 'x',
+      MLX_BROWSER_KEY: 'k',
+      MLX_BROWSER_IMAGES: '1',
+      MLX_GMAIL_KEY: 'k',
+      PORTATO_GOOGLE_CLIENT_SECRET: 's',
+      XAI_API_KEY: 'k',
+      OPENAI_API_KEY: 'k',
+      GITHUB_TOKEN: 't',
+      AWS_SECRET: 's',
+      PATH: '/bin',
+      HOME: '/h',
+    };
+    scrubEnv(env);
+    expect(env).toEqual({ PATH: '/bin', HOME: '/h' });
+  });
+
+  it('never names console', () => {
+    for (const file of files) {
+      const text = readFileSync(join(BROWSER_DIR, file), 'utf8');
+      expect([file, text.includes('console')]).toEqual([file, false]);
+    }
+  });
+
+  it('loads only its own small set of files', () => {
+    const loaded = new Set<string>();
+    const visit = (file: string): void => {
+      if (loaded.has(file)) return;
+      loaded.add(file);
+      const text = readFileSync(join(BROWSER_DIR, file), 'utf8');
+      for (const line of text.split('\n')) {
+        const at = line.indexOf("from './");
+        if (at === -1) continue;
+        const spec = line.slice(at + "from './".length, line.indexOf("'", at + 6));
+        visit(spec.endsWith('.js') ? `${spec.slice(0, -3)}.ts` : spec);
+      }
+    };
+    visit('server.ts');
+    expect([...loaded].sort()).toEqual([
+      'args.ts',
+      'broker-client.ts',
+      'broker-wire.ts',
+      'errors.ts',
+      'mcp.ts',
+      'result-text.ts',
+      'server.ts',
+      'tools.ts',
+    ]);
+  });
+
+  it('imports only node: built-ins and its own folder', () => {
+    for (const file of files) {
+      const text = readFileSync(join(BROWSER_DIR, file), 'utf8');
+      for (const line of text.split('\n')) {
+        const at = line.indexOf(" from '");
+        if (!line.startsWith('import ') && !line.startsWith('export ') && !line.startsWith('} from ')) continue;
+        if (at === -1 && !line.startsWith('} from ')) continue;
+        const start = line.indexOf("'") + 1;
+        const spec = line.slice(start, line.indexOf("'", start));
+        const own = spec.startsWith('./') && !spec.includes('/', 2);
+        expect([file, spec, spec.startsWith('node:') || own]).toEqual([file, spec, true]);
+      }
+    }
+  });
+});
