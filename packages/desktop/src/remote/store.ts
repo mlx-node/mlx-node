@@ -1778,9 +1778,8 @@ export class RemoteStore {
   getHostRelay(hostId: string): RelayEndpoint | null {
     const host = this._config.savedHosts.find((entry) => entry.hostId === hostId);
     if (host?.relay === undefined) return null;
-    const saved = this._openRelayKey(hostId);
-    // A key saved for another URL: no relay ever had this pair.
-    return saved !== null && saved.url === host.relay.url ? saved : null;
+    // The sealed record holds the URL with its key: it is the relay to dial, also while config.json still shows the old URL.
+    return this._openRelayKey(hostId);
   }
 
   /**

@@ -142,7 +142,7 @@ describe('RemoteStore.setHostRelay', () => {
     await expectRelay(disk, after);
   });
 
-  it('reads no relay while a new key waits for its URL, writes the URL when the same relay comes again, and nothing once it is on disk', async () => {
+  it('dials the new relay while its URL waits to be written, writes the URL when the same relay comes again, and nothing once it is on disk', async () => {
     const disk = await openDisk();
     const before = { url: OLD_URL, accessKey: newRelayKey() };
     const after = { url: NEW_URL, accessKey: newRelayKey() };
@@ -153,7 +153,7 @@ describe('RemoteStore.setHostRelay', () => {
     await expect(disk.store.setHostRelay(HOST_ID, after)).rejects.toThrow(WRITE_FAILED);
     expect(disk.take()).toEqual(['secrets.json', 'config.json']);
     expect(disk.store.getSavedHost(HOST_ID)?.relay).toEqual({ url: OLD_URL });
-    await expectRelay(disk, null);
+    await expectRelay(disk, after);
 
     expect(await disk.store.setHostRelay(HOST_ID, after)).toBe(true);
     expect(disk.take()).toEqual(['config.json']);
