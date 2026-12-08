@@ -26,6 +26,12 @@ export const PATH_CACHE_MS = 60_000;
 export const RELAY_IDLE_MS = 60_000;
 /** How long a shared relay connection may take to open, whatever deadline its first caller had. */
 export const RELAY_UPGRADE_TIMEOUT_MS = 10_000;
+/**
+ * How long a dial may take to get through the relay (its upgrade, then TLS through it), or the caller's time left
+ * when that is shorter; with no deadline, also the direct try after a slow probe and a failed relay. Once TLS is up
+ * the stream has no timer.
+ */
+export const RELAY_SETUP_TIMEOUT_MS = 15_000;
 
 export const RELAY_HOST_OFFLINE_TEXT = 'The other device is not connected to Cloudflare right now.';
 
@@ -210,9 +216,14 @@ export function createRemoteDialer(opts: RemoteDialerOptions): RemoteDialer {
         }
       }
 
+      const relayStartedAt = now();
+      const relayRemaining = (): number => {
+        const setupLeft = Math.max(1, RELAY_SETUP_TIMEOUT_MS - (now() - relayStartedAt));
+        return timeoutMs > 0 ? Math.min(remaining(), setupLeft) : setupLeft;
+      };
       try {
-        const socket = await opts.relay.openStream(route.relay, remaining(), signal);
-        const secured = await secure(socket, 'relay', remaining());
+        const socket = await opts.relay.openStream(route.relay, relayRemaining(), signal);
+        const secured = await secure(socket, 'relay', relayRemaining());
         remember(route.hostId, 'relay');
         return secured;
       } catch (err) {
@@ -224,8 +235,9 @@ export function createRemoteDialer(opts: RemoteDialerOptions): RemoteDialer {
           (timeoutMs <= 0 || now() - startedAt < timeoutMs)
         ) {
           try {
-            // A try skipped for the cached relay is still a probe: with no deadline, a dropped address would hang.
-            const secured = await tryDirect(cut ? 0 : probeCap());
+            // A try skipped for the cached relay is still a probe, and with no deadline a cut one gets the relay's setup
+            // time: a dropped address, or a Mac that takes TCP but never answers TLS, would hang.
+            const secured = await tryDirect(cut ? (timeoutMs > 0 ? 0 : RELAY_SETUP_TIMEOUT_MS) : probeCap());
             remember(route.hostId, 'direct');
             return secured;
           } catch {

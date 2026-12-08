@@ -5,7 +5,7 @@ import http from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Duplex } from 'node:stream';
+import { Duplex, duplexPair } from 'node:stream';
 import tls from 'node:tls';
 
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
@@ -19,8 +19,14 @@ import {
   pingRemoteHost,
   requestRemotePairing,
   type RemoteGateway,
+  type VerifiedPqTlsConnection,
 } from '../src/remote/gateway.js';
-import { generateSelfSignedEcCert, loadOrCreateHostIdentity, type HostIdentity } from '../src/remote/pq-tls.js';
+import {
+  generateSelfSignedEcCert,
+  loadOrCreateHostIdentity,
+  type GeneratedSelfSignedCert,
+  type HostIdentity,
+} from '../src/remote/pq-tls.js';
 import {
   formatCloudflareAddress,
   newRelayKey,
@@ -39,6 +45,8 @@ import {
   createRemoteDialer,
   DIRECT_PROBE_MS,
   RELAY_HOST_OFFLINE_TEXT,
+  RELAY_IDLE_MS,
+  RELAY_SETUP_TIMEOUT_MS,
   RelayDialer,
   type DirectConnector,
   type RemoteDialer,
@@ -763,6 +771,158 @@ describe('relay dialer', () => {
       expect(dialer.pathOf('h')).toBeNull();
       dialer.close();
     }
+  });
+
+  it('gives the direct retry after a cut probe the relay setup time when the dial has no deadline', async () => {
+    vi.useFakeTimers();
+    const pipe = (): Duplex => new Duplex({ read() {}, write: (_chunk, _encoding, callback) => callback() });
+    const direct: Duplex[] = [];
+    const dialer = createRemoteDialer({
+      isNearby: () => true,
+      relay: {
+        openStream: () => Promise.reject(new RelayConnectError('network', 'Relay connection closed')),
+        close: () => {},
+      },
+      connectDirect: () => {
+        const stream = pipe();
+        direct.push(stream);
+        return Promise.resolve(stream);
+      },
+    });
+    cleanups.push(() => dialer.close());
+    // A Mac whose kernel takes the TCP connection while its server never answers TLS: only a destroy ends the try.
+    const silentTls = (stream: Duplex): Promise<never> =>
+      new Promise((_resolve, reject) => stream.once('close', () => reject(new Error('closed'))));
+    const dial = track(
+      dialer.connect({ hostId: 'h', host: '192.168.1.20', port: 7878, relay: endpoint }, 0, silentTls),
+    );
+    await vi.advanceTimersByTimeAsync(DIRECT_PROBE_MS);
+    expect([direct.length, direct[0]!.destroyed, direct[1]?.destroyed]).toEqual([2, true, false]);
+    await vi.advanceTimersByTimeAsync(RELAY_SETUP_TIMEOUT_MS - 1);
+    expect([dial.result, direct[1]!.destroyed]).toEqual([null, false]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect([(dial.result as Error | null)?.message, direct[1]!.destroyed]).toEqual(['Relay connection closed', true]);
+    expect([dialer.pathOf('h'), vi.getTimerCount()]).toEqual([null, 0]);
+  });
+
+  /** One end (`near`) of an in-memory link whose other end is a PQ TLS server that echoes what it reads. */
+  function tlsPeer(cert: GeneratedSelfSignedCert): { near: Duplex; server: tls.TLSSocket } {
+    const [near, far] = duplexPair();
+    const server = new tls.TLSSocket(far, {
+      isServer: true,
+      secureContext: tls.createSecureContext({
+        key: cert.keyPem,
+        cert: cert.certPem,
+        minVersion: 'TLSv1.3',
+        maxVersion: 'TLSv1.3',
+        ecdhCurve: 'X25519MLKEM768',
+      }),
+    });
+    server.on('error', () => {});
+    server.on('data', (chunk: Buffer) => server.write(chunk));
+    cleanups.push(() => {
+      server.destroy();
+    });
+    return { near, server };
+  }
+
+  it('gives a relay that upgrades but never answers TLS the relay setup time, then tries direct, with no deadline or a long one', async () => {
+    vi.useFakeTimers();
+    const cert = generateSelfSignedEcCert('Mac Studio');
+    for (const timeoutMs of [0, 30_000]) {
+      for (const directBack of [false, true]) {
+        const run = [timeoutMs, directBack];
+        const relay = heldRelay();
+        const relayDialer = new RelayDialer({
+          allowInsecure: () => false,
+          connectSocket: relay.connectSocket,
+          wsOptions: NO_KEEPALIVE,
+        });
+        const streams: Duplex[] = [];
+        const peers: Duplex[] = [];
+        let directTries = 0;
+        const dialer = createRemoteDialer({
+          isNearby: () => false,
+          relay: {
+            openStream: async (relayEndpoint, ms, signal) => {
+              const stream = await relayDialer.openStream(relayEndpoint, ms, signal);
+              streams.push(stream);
+              return stream;
+            },
+            close: () => relayDialer.close(),
+          },
+          connectDirect: (_host, _port, _ms, signal) => {
+            directTries += 1;
+            if (directTries === 1) {
+              return new Promise<Duplex>((_resolve, reject) =>
+                signal?.addEventListener('abort', () => reject(new Error('Connection aborted')), { once: true }),
+              );
+            }
+            if (!directBack) return Promise.reject(new Error('connect ECONNREFUSED'));
+            const peer = tlsPeer(cert);
+            peers.push(peer.near);
+            return Promise.resolve(peer.near);
+          },
+        });
+        const dial = track(
+          openVerifiedPqTlsSocket({
+            host: '192.168.1.20',
+            port: 7878,
+            timeoutMs,
+            via: { dialer, hostId: 'h', relay: endpoint },
+          }),
+        );
+        await vi.advanceTimersByTimeAsync(DIRECT_PROBE_MS + 4_000);
+        expect([run, relay.calls.length]).toEqual([run, 1]);
+        relay.calls[0]!.answer();
+        await vi.advanceTimersByTimeAsync(RELAY_SETUP_TIMEOUT_MS - 4_000 - 1);
+        expect([run, dial.result, streams.length, streams[0]?.destroyed]).toEqual([run, null, 1, false]);
+        await vi.advanceTimersByTimeAsync(1);
+        expect([run, streams[0]!.destroyed, directTries]).toEqual([run, true, 2]);
+        if (directBack) {
+          const dialed = dial.result as VerifiedPqTlsConnection;
+          expect([run, dialed.path, dialer.pathOf('h')]).toEqual([run, 'direct', 'direct']);
+          dialed.socket.destroy();
+          await vi.advanceTimersByTimeAsync(0);
+          expect([run, peers.map((peer) => peer.destroyed)]).toEqual([run, [true]]);
+        } else {
+          expect([run, (dial.result as Error).message, dialer.pathOf('h')]).toEqual([
+            run,
+            'PQ TLS connection timed out after 11000 ms',
+            null,
+          ]);
+        }
+        expect([run, relayDialer.sessionCount]).toEqual([run, 1]);
+        await vi.advanceTimersByTimeAsync(RELAY_IDLE_MS + 5_000);
+        expect([run, relayDialer.sessionCount, vi.getTimerCount()]).toEqual([run, 0, 0]);
+        dialer.close();
+      }
+    }
+  });
+
+  it('leaves a relay stream with no deadline open past the relay setup time once TLS is up', async () => {
+    vi.useFakeTimers();
+    const peer = tlsPeer(generateSelfSignedEcCert('Mac Studio'));
+    const dialer = createRemoteDialer({
+      isNearby: () => false,
+      relay: { openStream: () => Promise.resolve(peer.near), close: () => {} },
+    });
+    cleanups.push(() => dialer.close());
+    const dial = track(
+      openVerifiedPqTlsSocket({ host: '', port: 0, timeoutMs: 0, via: { dialer, hostId: 'h', relay: endpoint } }),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    const dialed = dial.result as VerifiedPqTlsConnection;
+    expect(dialed.path).toBe('relay');
+    await vi.advanceTimersByTimeAsync(RELAY_SETUP_TIMEOUT_MS * 2);
+    expect(dialed.socket.destroyed).toBe(false);
+    const echoed = new Promise<Buffer>((resolve) => dialed.socket.once('data', resolve));
+    dialed.socket.write('still here');
+    await vi.advanceTimersByTimeAsync(0);
+    expect((await echoed).toString()).toBe('still here');
+    dialed.socket.destroy();
+    await vi.advanceTimersByTimeAsync(0);
+    expect([peer.near.destroyed, vi.getTimerCount()]).toEqual([true, 0]);
   });
 
   it('drops the socket of a relay upgrade that is aborted', async () => {
