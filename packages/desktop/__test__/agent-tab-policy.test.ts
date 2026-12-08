@@ -478,11 +478,13 @@ describe('screenshot of a covered tab', () => {
 
 /**
  * A debugger like {@link fakeCdp} whose answers the test can hold: `hold(match)` keeps the next command `match` takes
- * until the returned release runs. Each page agent install is a new document. A real key's focus check finds the
- * element `keyTarget` (an object id, or null for none) with the shadow roots `shadowRoots`; a read gets `read`.
+ * until the returned release runs. Each page agent install is a new document. A target is measured as `point`. A real
+ * key's focus check finds the element `keyTarget` (an object id, or null for none) with the shadow roots `shadowRoots`;
+ * a read gets `read`.
  */
 function heldCdp(
   answers: {
+    point?: unknown;
     hits?: unknown;
     keyTarget?: string | null;
     shadowRoots?: string[];
@@ -512,7 +514,7 @@ function heldCdp(
     }
     if (expression === '__mlx.info()') return { result: { value: { visibility: 'visible', dpr: 1 } } };
     if (expression.startsWith('__mlx.walk(')) return { result: { value: { walk: WALK, next: 9 } } };
-    if (expression.startsWith('__mlx.point(')) return { result: { value: point } };
+    if (expression.startsWith('__mlx.point(')) return { result: { value: answers.point ?? point } };
     if (expression.startsWith('__mlx.hits(')) return { result: { value: answers.hits ?? point } };
     if (expression.startsWith('__mlx.type(')) {
       return { result: { value: { ok: true, picked: null, target: { role: 'textbox', name: 'Search' } } } };
@@ -595,6 +597,57 @@ describe('a look checks control again before it answers', () => {
       release();
       expect(await pending).toMatchObject({ ok: false, code: 'user-control' });
     }
+  });
+});
+
+describe('a refused act shows no page once Stop or a Take over came', () => {
+  const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com' };
+  const covered = {
+    ok: false,
+    error: 'covered',
+    by: { ref: 9, role: 'button', name: 'Accept' },
+    target: { role: 'button', name: 'Go' },
+    next: 10,
+  };
+  const isPoint = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.point(');
+  const isWalk = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
+
+  it('returns no fresh list of a failed click when Take over lands while the list is read', async () => {
+    const { cdp, sent, hold } = heldCdp({ point: covered });
+    const release = hold(isWalk);
+    let gate: 'user-control' | null = null;
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(click, fakeControl({ gate: () => gate, next: 9 }));
+    await vi.waitFor(() => expect(sent.some((s) => isWalk(s.method, s.params))).toBe(true));
+    gate = 'user-control';
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'user-control', walk: null });
+  });
+
+  it('reads no list for a failed click once Stop landed while the target was measured', async () => {
+    const { cdp, sent, hold } = heldCdp({ point: { ok: false, error: 'gone', next: 9 } });
+    const release = hold(isPoint);
+    let gate: 'stopped' | null = null;
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(click, fakeControl({ gate: () => gate, next: 9 }));
+    await vi.waitFor(() => expect(sent.some((s) => isPoint(s.method, s.params))).toBe(true));
+    gate = 'stopped';
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'stopped', walk: null });
+    expect(sent.some((s) => isWalk(s.method, s.params))).toBe(false);
+  });
+
+  it('still answers a failed click with a fresh list when nothing crossed it', async () => {
+    const { cdp } = heldCdp({ point: covered });
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(click, fakeControl({ next: 9 }))).toMatchObject({
+      ok: false,
+      code: 'not-clickable',
+      reason: 'covered by [e9] button "Accept"',
+      walk: WALK,
+    });
   });
 });
 

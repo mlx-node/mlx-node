@@ -588,15 +588,17 @@ export function createDriver(deps: DriverDeps): Driver {
     return { ok: false as const, code, reason, page: from === null ? null : facts(from), walk: walked };
   }
 
-  /** An error the model fixes from a fresh list. */
+  /** An error the model fixes from a fresh list; as for a snapshot, none once Stop or a Take over came. */
   async function failWithList(code: AgentTabErrorCode, reason: string | null, from: Before, control: OpControl) {
+    const refused = overtaken(from, control);
+    if (refused !== null) return refused;
     let walked: Walk | null = null;
     try {
       walked = await walk(control);
     } catch {
       walked = null;
     }
-    return fail(code, reason, from, walked);
+    return overtaken(from, control) ?? fail(code, reason, from, walked);
   }
 
   /** Right before an input: why it must not go, or null. Nothing may wait between this check and the input. */
