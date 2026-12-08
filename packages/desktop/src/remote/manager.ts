@@ -1022,11 +1022,14 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   /** The pairing a ping last set a host's relay under: that reply is newer than the pairing's own relay. */
   const hostRelayPings = new Map<string, number>();
   /**
-   * Moves only when a host is forgotten: a pairing's relay write stops there, not at a newer pairing, which may say
-   * nothing about a relay and so must keep the one this pairing brought.
+   * Moves only when a host is forgotten: a pairing's or a ping's relay write stops there, not at a newer pairing, which
+   * may say nothing about a relay and so must keep the one this pairing or ping brought. A newer pairing's own relay
+   * is queued after it.
    */
   const hostForgets = new Map<string, number>();
   const forgetsOf = (hostId: string): number => hostForgets.get(hostId) ?? 0;
+  /** Pairings of one host save one at a time, so the pairing counted later is also the one saved later. */
+  const hostSaves = new Map<string, Promise<void>>();
 
   let activeMode: ActiveConnectionMode = 'local';
   let activeStatus: RemoteConnectionStatus = 'disconnected';
@@ -1702,8 +1705,9 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     let relayChanged = false;
     if (reply.relay !== undefined && pairingOf(hostId) === pairing) {
       hostRelayPings.set(hostId, pairing);
+      const forgets = forgetsOf(hostId);
       relayChanged = await store
-        .setHostRelay(hostId, reply.relay, () => pairingOf(hostId) === pairing)
+        .setHostRelay(hostId, reply.relay, () => forgetsOf(hostId) === forgets)
         .catch(() => false);
     }
     const kindChanged =
@@ -2349,6 +2353,36 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     return okResponse(getState());
   };
 
+  const savePairedHost = (
+    pairResult: PairCompletionResult,
+    otherRelay: RelayEndpoint | null,
+    build: (existing: SavedRemoteHost | undefined) => SavedRemoteHost,
+  ): Promise<SavedRemoteHost> => {
+    const hostId = pairResult.hostId;
+    const save = async (): Promise<SavedRemoteHost> => {
+      if (store === null) throw new Error('Remote manager is not initialized.');
+      const savedHost = build(store.getSavedHost(hostId));
+      const pairing = nextPairing(hostId);
+      const forgets = forgetsOf(hostId);
+      await store.upsertSavedHost(savedHost, pairResult.deviceToken);
+      const pairedRelay = pairResult.relay === undefined ? otherRelay : pairResult.relay;
+      if ((pairedRelay !== null || pairResult.relay === null) && hostRelayPings.get(hostId) !== pairing) {
+        await store.setHostRelay(hostId, pairedRelay, () => forgetsOf(hostId) === forgets);
+      }
+      return savedHost;
+    };
+    const saving = (hostSaves.get(hostId) ?? Promise.resolve()).then(save);
+    const idle = saving.then(
+      () => {},
+      () => {},
+    );
+    hostSaves.set(hostId, idle);
+    void idle.then(() => {
+      if (hostSaves.get(hostId) === idle) hostSaves.delete(hostId);
+    });
+    return saving;
+  };
+
   const handlePairHost = async (payload: PairHostRequest): Promise<ApiResponse> => {
     if (store === null) {
       return failResponse('E_UNAVAILABLE', 'Remote manager is not initialized.');
@@ -2457,8 +2491,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         return mapPairingError(lastError ?? new Error('Failed to reach remote host.'));
       }
 
-      const existing = store.getSavedHost(pairResult.hostId);
-      const savedHost: SavedRemoteHost = {
+      const savedHost = await savePairedHost(pairResult, codeRelay, (existing) => ({
         hostId: pairResult.hostId,
         name: pairResult.name,
         kind: 'portato',
@@ -2474,15 +2507,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         addedAt: existing?.addedAt ?? Date.now(),
         ...savedDeviceKind(pairResult, existing),
         ...(existing?.relay !== undefined ? { relay: existing.relay } : {}),
-      };
-
-      const pairing = nextPairing(savedHost.hostId);
-      const forgets = forgetsOf(savedHost.hostId);
-      await store.upsertSavedHost(savedHost, pairResult.deviceToken);
-      const pairedRelay = pairResult.relay === undefined ? codeRelay : pairResult.relay;
-      if ((pairedRelay !== null || pairResult.relay === null) && hostRelayPings.get(savedHost.hostId) !== pairing) {
-        await store.setHostRelay(savedHost.hostId, pairedRelay, () => forgetsOf(savedHost.hostId) === forgets);
-      }
+      }));
       emitState();
       return okResponse(store.getSavedHost(savedHost.hostId) ?? savedHost);
     }
@@ -2555,42 +2580,39 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       return mapPairingError(err);
     }
 
-    const discoveredMatch = discoveredPeers.find((peer) => peer.hostId === pairResult.hostId);
-    const existing = store.getSavedHost(pairResult.hostId);
-    const knownAddresses = dedupeStrings([host, ...(discoveredMatch?.addresses ?? []), ...(existing?.addresses ?? [])]);
-    const savedAddress =
-      host.length > 0
-        ? { host, port }
-        : discoveredMatch !== undefined && knownAddresses.length > 0
-          ? { host: knownAddresses[0]!, port: discoveredMatch.port }
-          : existing !== undefined && existing.host.length > 0
-            ? { host: existing.host, port: existing.port }
-            : { host: '', port: 0 };
-    const savedHost: SavedRemoteHost = {
-      hostId: pairResult.hostId,
-      name: pairResult.name,
-      kind: 'portato',
-      host: savedAddress.host,
-      port: savedAddress.port,
-      addresses: knownAddresses,
-      certFingerprint256: pairResult.certFingerprint256,
-      identityPubKeyPem: pairResult.identityPubKeyPem,
-      shortCode: pairResult.shortCode,
-      scope: pairResult.scope,
-      pqVerified: true,
-      lastConnectedAt: existing?.lastConnectedAt ?? null,
-      addedAt: existing?.addedAt ?? Date.now(),
-      ...savedDeviceKind(pairResult, existing),
-      ...(existing?.relay !== undefined ? { relay: existing.relay } : {}),
-    };
-
-    const pairing = nextPairing(savedHost.hostId);
-    const forgets = forgetsOf(savedHost.hostId);
-    await store.upsertSavedHost(savedHost, pairResult.deviceToken);
-    const pairedRelay = pairResult.relay === undefined ? relay : pairResult.relay;
-    if ((pairedRelay !== null || pairResult.relay === null) && hostRelayPings.get(savedHost.hostId) !== pairing) {
-      await store.setHostRelay(savedHost.hostId, pairedRelay, () => forgetsOf(savedHost.hostId) === forgets);
-    }
+    const savedHost = await savePairedHost(pairResult, relay, (existing) => {
+      const discoveredMatch = discoveredPeers.find((peer) => peer.hostId === pairResult.hostId);
+      const knownAddresses = dedupeStrings([
+        host,
+        ...(discoveredMatch?.addresses ?? []),
+        ...(existing?.addresses ?? []),
+      ]);
+      const savedAddress =
+        host.length > 0
+          ? { host, port }
+          : discoveredMatch !== undefined && knownAddresses.length > 0
+            ? { host: knownAddresses[0]!, port: discoveredMatch.port }
+            : existing !== undefined && existing.host.length > 0
+              ? { host: existing.host, port: existing.port }
+              : { host: '', port: 0 };
+      return {
+        hostId: pairResult.hostId,
+        name: pairResult.name,
+        kind: 'portato',
+        host: savedAddress.host,
+        port: savedAddress.port,
+        addresses: knownAddresses,
+        certFingerprint256: pairResult.certFingerprint256,
+        identityPubKeyPem: pairResult.identityPubKeyPem,
+        shortCode: pairResult.shortCode,
+        scope: pairResult.scope,
+        pqVerified: true,
+        lastConnectedAt: existing?.lastConnectedAt ?? null,
+        addedAt: existing?.addedAt ?? Date.now(),
+        ...savedDeviceKind(pairResult, existing),
+        ...(existing?.relay !== undefined ? { relay: existing.relay } : {}),
+      };
+    });
     if (bound !== null && outgoingPair === bound) {
       bound.view.savedHostId = savedHost.hostId;
       setOutgoingPairStatus(bound, 'paired', null);
