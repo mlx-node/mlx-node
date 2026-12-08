@@ -251,6 +251,22 @@ describe('browser broker: keys and grants', () => {
     expect(s.service.secretNeedles()).not.toContain(gone);
   });
 
+  it('answers off to a call under an unknown or a revoked key as soon as the host answers its booking, not after the booking wait', async () => {
+    const s = await setup();
+    const gone = s.issue('chat');
+    s.allow(SNAP, 't1', null, gone);
+    s.service.revokeKey(gone);
+    // No timer fires: a booking that waits for its timer never ends.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    for (const key of ['c'.repeat(64), gone]) {
+      const replies: BrokerReply[] = [];
+      void s.ask(SNAP, key).then((reply) => replies.push(reply));
+      await until(() => replies.length === 1);
+      expect(code(replies[0]!)).toBe('off');
+    }
+    expect(s.control.ops()).toEqual([]);
+  });
+
   it('takes only exact lines of one canonical call, a tool call id and a booking id, and cuts off a request past its cap', async () => {
     const s = await setup();
     const callId = s.allow(CLICK);

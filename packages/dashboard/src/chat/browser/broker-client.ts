@@ -36,7 +36,11 @@ export function newBookingId(): string {
   return randomBytes(16).toString('hex');
 }
 
-/** Writes one line the host answers by closing; resolves then, or after {@link BOOK_WAIT_MS}; never rejects. */
+/**
+ * Writes one line the host answers by closing; resolves then, or after {@link BOOK_WAIT_MS}; never rejects. A line the
+ * host writes first (`off` for a key it does not know) is read and dropped: unread, the close never comes, and the
+ * run that follows gets the same answer.
+ */
 function tell(target: BrokerTarget, line: string): Promise<void> {
   return new Promise((resolve) => {
     const socket = connect(target.endpoint);
@@ -49,6 +53,7 @@ function tell(target: BrokerTarget, line: string): Promise<void> {
     socket.on('connect', () => socket.write(line));
     socket.on('error', done);
     socket.on('close', done);
+    socket.resume();
   });
 }
 

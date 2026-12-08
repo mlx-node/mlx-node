@@ -31,7 +31,7 @@ export const TOOL_CALL_ID_MAX_CHARS = 1024;
 /**
  * Sent when a `tools/call` frame arrives, before the call waits its turn: the host binds to `reserve` the grant its
  * permission request minted (`toolCallId`, the frame's `_meta["x.ai/toolCallId"]`), when that grant is for this exact
- * call. The host answers nothing; it closes the connection.
+ * call. Under a key it knows the host answers nothing; it closes the connection.
  */
 export interface BrokerReserve {
   v: 1;
