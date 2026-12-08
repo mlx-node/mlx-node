@@ -23,7 +23,15 @@ import {
   type BrowserCall,
   type BrowserKey,
 } from '../src/chat/browser/args.js';
-import { askLine, isKeyText, readReplyLine, replyLine } from '../src/chat/browser/broker-wire.js';
+import {
+  askLine,
+  dropLine,
+  isBookingId,
+  isKeyText,
+  readReplyLine,
+  replyLine,
+  reserveLine,
+} from '../src/chat/browser/broker-wire.js';
 import type * as Wire from '../src/chat/browser/broker-wire.js';
 import * as Main from '../src/chat/browser/main-wire.js';
 import { PRESS_KEY_NAMES, type PressKeyName } from '../src/chat/browser/result-text.js';
@@ -362,14 +370,20 @@ describe('browser args: canonical text and signature', () => {
 describe('browser broker wire lines', () => {
   const key = 'a'.repeat(64);
 
-  it('writes one ask line a host reads back as a canonical call', () => {
+  it('writes one booking line a host reads back as a canonical call, then a run or a drop line by its id', () => {
     const call = readBrowserArgs('browser_type', { ref: 'e3', text: 'usb c cable', press: 'Enter' })!;
-    const line = askLine(key, call);
+    const id = 'b'.repeat(32);
+    const line = reserveLine(key, id, call);
     expect(line.endsWith('\n')).toBe(true);
     expect(line.indexOf('\n')).toBe(line.length - 1);
-    const ask = JSON.parse(line) as Wire.BrokerAsk;
-    expect(ask).toEqual({ v: 1, key, request: call });
-    expect(exactBrowserCall(ask.request)).toEqual(call);
+    const reserve = JSON.parse(line) as Wire.BrokerReserve;
+    expect(reserve).toEqual({ v: 1, key, reserve: id, request: call });
+    expect(exactBrowserCall(reserve.request)).toEqual(call);
+    expect(JSON.parse(askLine(key, id)) as Wire.BrokerAsk).toEqual({ v: 1, key, run: id });
+    expect(JSON.parse(dropLine(key, id)) as Wire.BrokerDrop).toEqual({ v: 1, key, drop: id });
+    expect(isBookingId(id)).toBe(true);
+    expect(isBookingId('B'.repeat(32))).toBe(false);
+    expect(isBookingId('b'.repeat(31))).toBe(false);
   });
 
   it('reads a key only as 64 lowercase hex characters', () => {

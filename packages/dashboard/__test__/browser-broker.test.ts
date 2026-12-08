@@ -28,8 +28,14 @@ import {
 } from '../src/chat/browser-host/broker.js';
 import { BrowserService } from '../src/chat/browser-host/service.js';
 import type { BrowserCall } from '../src/chat/browser/args.js';
-import { askBroker } from '../src/chat/browser/broker-client.js';
-import { askLine, REQUEST_MAX_BYTES, retireLine, type BrokerReply } from '../src/chat/browser/broker-wire.js';
+import { askBroker, reserveCall } from '../src/chat/browser/broker-client.js';
+import {
+  askLine,
+  dropLine,
+  REQUEST_MAX_BYTES,
+  reserveLine,
+  type BrokerReply,
+} from '../src/chat/browser/broker-wire.js';
 import {
   TAKE_OVER_WAIT_MS,
   type AgentTabEvent,
@@ -179,6 +185,10 @@ function code(reply: BrokerReply): string | null {
   return parsed.kind === 'error' ? parsed.code : parsed.kind;
 }
 
+function readReply(line: string): BrokerReply {
+  return JSON.parse(line) as BrokerReply;
+}
+
 /** Writes raw bytes to the endpoint and resolves to what came back before the connection closed. */
 function raw(endpoint: string, data: string): Promise<string> {
   return new Promise((resolve) => {
@@ -217,29 +227,58 @@ describe('browser broker: keys and grants', () => {
     expect(s.service.secretNeedles()).not.toContain(gone);
   });
 
-  it('takes only exact asks of one canonical call, and cuts off a request past its cap', async () => {
+  it('takes only exact lines of one canonical call and a booking id, and cuts off a request past its cap', async () => {
     const s = await setup();
     s.allow(CLICK);
+    const id = 'b'.repeat(32);
     const bad = `${JSON.stringify({ text: formatErrorText('bad-request'), image: null })}\n`;
+    const reserve = (request: unknown, over: Record<string, unknown> = {}): string =>
+      `${JSON.stringify({ v: 1, key: s.key, reserve: id, request, ...over })}\n`;
     const lines = [
-      `${JSON.stringify({ v: 1, key: s.key, request: { tool: 'browser_click', ref: 'E5' } })}\n`,
-      `${JSON.stringify({ v: 1, key: s.key, request: { tool: 'mlx_browser__browser_click', ref: 'e5' } })}\n`,
-      `${JSON.stringify({ v: 1, key: s.key, request: { tool: 'browser_click', ref: 'e5', origin: 'x' } })}\n`,
-      `${JSON.stringify({ v: 1, key: s.key, request: { tool: 'browser_click' } })}\n`,
-      `${JSON.stringify({ v: 2, key: s.key, request: CLICK })}\n`,
-      `${JSON.stringify({ v: 1, key: s.key, request: CLICK, owner: 't9' })}\n`,
-      `${JSON.stringify({ v: 1, key: s.key, request: CLICK, retire: CLICK })}\n`,
-      `${JSON.stringify({ v: 1, key: s.key.toUpperCase(), request: CLICK })}\n`,
-      `${JSON.stringify({ v: 1, key: s.key, request: { tool: 'browser_open', url: 'example.com' } })}\n`,
+      reserve({ tool: 'browser_click', ref: 'E5' }),
+      reserve({ tool: 'mlx_browser__browser_click', ref: 'e5' }),
+      reserve({ tool: 'browser_click', ref: 'e5', origin: 'x' }),
+      reserve({ tool: 'browser_click' }),
+      reserve(CLICK, { v: 2 }),
+      reserve(CLICK, { owner: 't9' }),
+      reserve(CLICK, { run: id }),
+      reserve(CLICK, { reserve: 'B'.repeat(32) }),
+      reserve(CLICK, { reserve: 'b'.repeat(31) }),
+      reserve(CLICK, { key: s.key.toUpperCase() }),
+      reserve({ tool: 'browser_open', url: 'example.com' }),
+      `${JSON.stringify({ v: 1, key: s.key, request: CLICK })}\n`,
+      `${JSON.stringify({ v: 1, key: s.key, retire: CLICK })}\n`,
+      `${JSON.stringify({ v: 1, key: s.key, run: id, drop: id })}\n`,
+      `${JSON.stringify({ v: 1, key: s.key, run: 'x' })}\n`,
       'not json\n',
     ];
     for (const line of lines) expect(await raw(s.endpoint, line)).toBe(bad);
-    expect(parseAsk(askLine(s.key, CLICK))).toEqual({ key: s.key, call: CLICK });
-    expect(parseAsk(retireLine(s.key, CLICK))).toEqual({ key: s.key, call: CLICK, retire: true });
-    const big = `{"v":1,"key":"${s.key}","request":{"tool":"browser_open","url":"https://e.com/${'x'.repeat(REQUEST_MAX_BYTES)}"}}\n`;
+    expect(parseAsk(reserveLine(s.key, id, CLICK))).toEqual({ key: s.key, reserve: id, call: CLICK });
+    expect(parseAsk(askLine(s.key, id))).toEqual({ key: s.key, run: id });
+    expect(parseAsk(dropLine(s.key, id))).toEqual({ key: s.key, drop: id });
+    const big = `{"v":1,"key":"${s.key}","reserve":"${id}","request":{"tool":"browser_open","url":"https://e.com/${'x'.repeat(REQUEST_MAX_BYTES)}"}}\n`;
     expect(await raw(s.endpoint, big)).toBe('');
-    // None of those used the grant.
+    // None of those used the grant; a run with no booking has none.
+    expect(code(await raw(s.endpoint, askLine(s.key, id)).then(readReply))).toBe('consent-needed');
     expect(code(await s.ask(CLICK))).toBe('page');
+  });
+
+  it('a booking binds its grant when it arrives; a drop ends it, and a drop of a booking that is gone changes nothing', async () => {
+    const s = await setup();
+    const target = { endpoint: s.endpoint, key: s.key };
+    const [one, two, three] = ['1'.repeat(32), '2'.repeat(32), '3'.repeat(32)];
+    s.allow(SNAP, 't1');
+    s.allow(SNAP, 't2');
+    expect(await raw(s.endpoint, reserveLine(s.key, one, SNAP))).toBe('');
+    await reserveCall(target, two, SNAP);
+    // Both grants are taken: an identical third call has none.
+    await reserveCall(target, three, SNAP);
+    expect(await raw(s.endpoint, dropLine(s.key, one))).toBe('');
+    expect(await raw(s.endpoint, dropLine(s.key, one))).toBe('');
+    expect(code(await raw(s.endpoint, askLine(s.key, one)).then(readReply))).toBe('consent-needed');
+    expect(code(await raw(s.endpoint, askLine(s.key, three)).then(readReply))).toBe('consent-needed');
+    expect(code(await raw(s.endpoint, askLine(s.key, two)).then(readReply))).toBe('page');
+    expect(s.control.ops().map((r) => r.owner)).toEqual(['t2']);
   });
 
   it('keeps a grant with no timer, drops the oldest past 64, matches the exact call and carries origin and owner', async () => {
@@ -687,7 +726,9 @@ describe('browser broker: queue and take over', () => {
     const s = await setup();
     s.control.answer = () => new Promise(() => {});
     s.allow(SNAP);
-    const socket = connect(s.endpoint, () => socket.write(askLine(s.key, SNAP)));
+    const id = 'c'.repeat(32);
+    await reserveCall({ endpoint: s.endpoint, key: s.key }, id, SNAP);
+    const socket = connect(s.endpoint, () => socket.write(askLine(s.key, id)));
     socket.on('error', () => {});
     await until(() => s.control.calls.length === 1);
     socket.destroy();

@@ -1,19 +1,21 @@
 /**
- * `mlx_browser`'s side of the wire: one connection to the host's local socket per tool call, the request line out,
- * the result text (and for a screenshot one JPEG) back. The host drives the tab; this process never touches it. Any
- * failure is a fixed `BROWSER_ERROR` text.
+ * `mlx_browser`'s side of the wire: a call is booked with the host when its frame arrives, then run by its booking in
+ * its turn (the request line out, the result text and for a screenshot one JPEG back). The host drives the tab; this
+ * process never touches it. Any failure is a fixed `BROWSER_ERROR` text.
  */
 
+import { randomBytes } from 'node:crypto';
 import { connect } from 'node:net';
 
 import type { BrowserCall } from './args.js';
 import {
   askLine,
+  BOOK_WAIT_MS,
   CLIENT_WAIT_MS,
+  dropLine,
   readReplyLine,
   REPLY_MAX_BYTES,
-  RETIRE_WAIT_MS,
-  retireLine,
+  reserveLine,
   type BrokerReply,
 } from './broker-wire.js';
 import { formatErrorText } from './result-text.js';
@@ -29,12 +31,13 @@ export function lostReply(): BrokerReply {
   return { text: formatErrorText('browser-error', 'the browser stopped answering'), image: null };
 }
 
-/**
- * Tells the host that `call` will not come, so the grant it would have used covers no later call (a grant names its
- * owner, and the next identical call may be another owner's). Resolves once the host closed the connection, or after
- * {@link RETIRE_WAIT_MS}; never rejects.
- */
-export function retireGrant(target: BrokerTarget, call: BrowserCall): Promise<void> {
+/** A new booking id for one `tools/call` frame. */
+export function newBookingId(): string {
+  return randomBytes(16).toString('hex');
+}
+
+/** Writes one line the host answers by closing; resolves then, or after {@link BOOK_WAIT_MS}; never rejects. */
+function tell(target: BrokerTarget, line: string): Promise<void> {
   return new Promise((resolve) => {
     const socket = connect(target.endpoint);
     const done = (): void => {
@@ -42,24 +45,46 @@ export function retireGrant(target: BrokerTarget, call: BrowserCall): Promise<vo
       socket.destroy();
       resolve();
     };
-    const timer = setTimeout(done, RETIRE_WAIT_MS);
-    socket.on('connect', () => socket.write(retireLine(target.key, call)));
+    const timer = setTimeout(done, BOOK_WAIT_MS);
+    socket.on('connect', () => socket.write(line));
     socket.on('error', done);
     socket.on('close', done);
   });
 }
 
-/**
- * Asks the host for one call and resolves to its reply; never rejects. `signal` closes the connection, which ends the
- * call at the host; when it aborts before the call was written, the call's grant is retired first.
- */
-export function askBroker(
+/** Books `call` as `id`: the host binds its grant, owner and stop generation now. */
+export function reserveCall(target: BrokerTarget, id: string, call: BrowserCall): Promise<void> {
+  return tell(target, reserveLine(target.key, id, call));
+}
+
+/** Drops the booking `id`, so the grant bound to it covers nothing; a booking that is gone stays gone. */
+export function dropCall(target: BrokerTarget, id: string): Promise<void> {
+  return tell(target, dropLine(target.key, id));
+}
+
+/** One call at once: booked, then run. */
+export async function askBroker(
   target: BrokerTarget,
   call: BrowserCall,
   signal?: AbortSignal,
   waitMs = CLIENT_WAIT_MS,
 ): Promise<BrokerReply> {
-  if (signal?.aborted === true) return retireGrant(target, call).then(lostReply);
+  const id = newBookingId();
+  await reserveCall(target, id, call);
+  return runCall(target, id, signal, waitMs);
+}
+
+/**
+ * Asks the host to run the call booked as `id` and resolves to its reply; never rejects. `signal` closes the
+ * connection, which ends the call at the host; when it aborts before the call was written, the booking is dropped.
+ */
+export function runCall(
+  target: BrokerTarget,
+  id: string,
+  signal?: AbortSignal,
+  waitMs = CLIENT_WAIT_MS,
+): Promise<BrokerReply> {
+  if (signal?.aborted === true) return dropCall(target, id).then(lostReply);
   return new Promise((resolve) => {
     let done = false;
     let sent = false;
@@ -82,12 +107,12 @@ export function askBroker(
       done = true;
       clearTimeout(timer);
       socket.destroy();
-      void retireGrant(target, call).then(() => resolve(lostReply()));
+      void dropCall(target, id).then(() => resolve(lostReply()));
     };
     signal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => finish(lostReply()), waitMs);
     socket.on('connect', () => {
-      socket.write(askLine(target.key, call));
+      socket.write(askLine(target.key, id));
       sent = true;
     });
     socket.on('data', (chunk: Buffer) => {

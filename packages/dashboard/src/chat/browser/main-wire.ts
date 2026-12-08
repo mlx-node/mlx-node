@@ -65,9 +65,9 @@ export interface AgentTabRequest {
   /** The turn id of a turn or wake, or `run:<runId>`; at most 128 characters; `none` only for `close`. */
   owner: string;
   /**
-   * The conversation's stop generation as the Control Panel knew it when the host took the call. MAIN raises its own on
-   * the agent bar's Stop and on the tab's close, and answers `stopped` to a call below it before the call touches the
-   * tab; `release` and `close` run whatever theirs.
+   * The conversation's stop generation as the Control Panel knew it when the call was booked (its frame reached
+   * `mlx_browser`). MAIN raises its own on the agent bar's Stop and on the tab's close, and answers `stopped` to a call
+   * below it before the call touches the tab; `release` and `close` run whatever theirs.
    */
   gen: number;
   op: AgentTabOp;

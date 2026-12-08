@@ -1,9 +1,11 @@
 /**
  * The host's side of `mlx_browser`: a local socket that runs a browser call for a live session key only when the
  * host allowed that exact call. Every allow (no card, a card, Bypass) mints a single-use grant `{tool, sig, origin,
- * owner}` here before the agent hears it; a call takes the oldest unused grant with its tool and signature, and that
- * grant names the owner (turn, wake or run) the call belongs to. A call with no grant is refused: a saved allow rule
- * (no ACP request reached the host) or a process that read the key from `ps eww` drives nothing.
+ * owner}` here before the agent hears it. The moment the call's frame reaches `mlx_browser` the call is booked: the
+ * booking takes the oldest unused grant with its tool and signature, so it names the owner (turn, wake or run) the
+ * call belongs to, and it carries the stop generation of that moment. In its turn the call runs by its booking only;
+ * a cancel drops exactly that booking. A call with no grant is refused: a saved allow rule (no ACP request reached the
+ * host) or a process that read the key from `ps eww` drives nothing.
  *
  * One endpoint per Control Panel run: a Unix domain socket `b-<random>.sock` in a 0700 folder of the app data, or, when
  * that path passes the ~104-byte `sun_path` limit, in a fresh 0700 folder under the system temp folder; on Windows a
@@ -19,6 +21,7 @@ import { join } from 'node:path';
 
 import { canonicalText, exactBrowserCall, isLoopbackHostname, type BrowserCall } from '../browser/args.js';
 import {
+  isBookingId,
   isKeyText,
   REQUEST_ARRIVE_MS,
   REQUEST_MAX_BYTES,
@@ -70,7 +73,7 @@ export interface BrowserJob {
   conv: string;
   owner: string;
   origin: string | null;
-  /** The conversation's stop generation when the broker took the call: MAIN refuses the call once it went up. */
+  /** The conversation's stop generation when the call was booked: MAIN refuses the call once it went up. */
   gen: number;
   call: BrowserCall;
 }
@@ -92,6 +95,15 @@ export interface BrowserBrokerOptions {
   run(job: BrowserJob, signal: AbortSignal): Promise<BrokerReply>;
 }
 
+/** A call booked when its frame reached `mlx_browser`: the grant it took, and the stop generation then. */
+interface Booking {
+  call: BrowserCall;
+  conv: string;
+  owner: string;
+  origin: string | null;
+  gen: number;
+}
+
 interface Queued {
   job: BrowserJob;
   abort: AbortController;
@@ -105,6 +117,8 @@ class KeySession {
   readonly steps = new Map<string, number>();
   /** Owners the user stopped (Stop, or the tab's close) until they end: each call of theirs answers `stopped`. */
   readonly stopped = new Map<string, string | null>();
+  /** By booking id: calls whose frames arrived and that have not run yet. */
+  readonly booked = new Map<string, Booking>();
   /** The first entry runs once `started`. */
   queue: Queued[] = [];
 
@@ -124,11 +138,16 @@ function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boo
   return own.length === keys.length && keys.every((k) => Object.hasOwn(value, k));
 }
 
+export type BrokerLine =
+  | { key: string; reserve: string; call: BrowserCall }
+  | { key: string; run: string }
+  | { key: string; drop: string };
+
 /**
- * A request line as the host takes it: its key and one canonical call, exactly, to run (`request`) or to drop the
- * grant of (`retire`); null for anything else.
+ * A request line as the host takes it, exactly: its key and a booking id, with one canonical call to book
+ * (`reserve`), or to run (`run`) or drop (`drop`) that booking; null for anything else.
  */
-export function parseAsk(line: string): { key: string; call: BrowserCall; retire?: true } | null {
+export function parseAsk(line: string): BrokerLine | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
@@ -137,12 +156,12 @@ export function parseAsk(line: string): { key: string; call: BrowserCall; retire
   }
   const ask = plain(parsed);
   if (ask === null || ask.v !== 1 || !isKeyText(ask.key)) return null;
-  const retire = exactKeys(ask, ['v', 'key', 'retire']);
-  if (!retire && !exactKeys(ask, ['v', 'key', 'request'])) return null;
-  const request = plain(retire ? ask.retire : ask.request);
+  if (exactKeys(ask, ['v', 'key', 'run'])) return isBookingId(ask.run) ? { key: ask.key, run: ask.run } : null;
+  if (exactKeys(ask, ['v', 'key', 'drop'])) return isBookingId(ask.drop) ? { key: ask.key, drop: ask.drop } : null;
+  if (!exactKeys(ask, ['v', 'key', 'reserve', 'request']) || !isBookingId(ask.reserve)) return null;
+  const request = plain(ask.request);
   const call = request === null ? null : exactBrowserCall(request);
-  if (call === null) return null;
-  return retire ? { key: ask.key, call, retire } : { key: ask.key, call };
+  return call === null ? null : { key: ask.key, reserve: ask.reserve, call };
 }
 
 function keyHash(key: string): string {
@@ -248,20 +267,27 @@ export class BrowserBroker {
     this.keys.get(keyHash(key))?.session.stopped.set(owner, reason);
   }
 
-  /** Stop or close of `conv`'s tab: the owners of its calls still waiting here are stopped too. */
+  /**
+   * Stop or close of `conv`'s tab: the owners of its calls still waiting are stopped too, those booked but still in
+   * `mlx_browser`'s queue included.
+   */
   stopWaiting(conv: string, reason: string | null): void {
     for (const { session } of this.keys.values()) {
       for (const queued of session.queue) {
         if (!queued.started && queued.job.conv === conv) session.stopped.set(queued.job.owner, reason);
       }
+      for (const booking of session.booked.values()) {
+        if (booking.conv === conv) session.stopped.set(booking.owner, reason);
+      }
     }
   }
 
-  /** `owner` ended: its grants, step count and stop go, and its calls waiting or running end `stopped`. */
+  /** `owner` ended: its grants, bookings, step count and stop go, and its calls waiting or running end `stopped`. */
   endOwner(key: string, owner: string): void {
     const session = this.keys.get(keyHash(key))?.session;
     if (session === undefined) return;
     session.grants = session.grants.filter((g) => g.owner !== owner);
+    for (const [id, booking] of session.booked) if (booking.owner === owner) session.booked.delete(id);
     session.steps.delete(owner);
     session.stopped.delete(owner);
     this.abortJobs(session, (job) => job.owner === owner, 'stopped');
@@ -331,38 +357,34 @@ export class BrowserBroker {
   }
 
   /**
-   * The checks of one call in order: key, session, grant, steps, vision, ledger, queue. A retire of a live key drops
-   * the grant its call would have used and answers nothing (null).
+   * The checks of one call in order: key, session, booking, stop, steps, vision, ledger, queue. A booking or a drop
+   * answers nothing (null).
    */
   private async answer(line: string, gone: AbortSignal): Promise<BrokerReply | null> {
     const ask = parseAsk(line);
     if (ask === null) return errorReply('bad-request');
     const entry = this.keys.get(keyHash(ask.key));
     if (entry === undefined) return errorReply('off');
-    if (ask.retire === true) {
-      const sig = callSignature(ask.call);
-      const at = entry.session.grants.findIndex((g) => g.tool === ask.call.tool && g.sig === sig);
-      if (at !== -1) entry.session.grants.splice(at, 1);
+    const { session } = entry;
+    if ('reserve' in ask) {
+      this.reserve(ask.key, session, ask.reserve, ask.call);
       return null;
     }
-    let facts: { conv: string; images: boolean } | null;
-    try {
-      facts = this.opts.session(ask.key);
-    } catch {
-      facts = null;
+    if ('drop' in ask) {
+      session.booked.delete(ask.drop);
+      return null;
     }
+    const facts = this.facts(ask.key);
     if (facts === null) return errorReply('off');
-    const { session } = entry;
-    let { call } = ask;
-    const sig = callSignature(call);
-    const at = session.grants.findIndex((g) => g.tool === call.tool && g.sig === sig);
-    if (at === -1) return errorReply('consent-needed');
-    const grant = session.grants.splice(at, 1)[0]!;
-    const owner = grant.owner;
+    const booking = session.booked.get(ask.run);
+    if (booking === undefined) return errorReply('consent-needed');
+    session.booked.delete(ask.run);
+    const { owner } = booking;
     if (session.stopped.has(owner)) return errorReply('stopped', session.stopped.get(owner) ?? null);
     const steps = (session.steps.get(owner) ?? 0) + 1;
     session.steps.set(owner, steps);
     if (steps > STEPS_MAX[session.mode]) return errorReply('step-limit');
+    let { call } = booking;
     if (call.tool === 'browser_screenshot' && !facts.images) return errorReply('no-vision');
     if (call.tool === 'browser_open' && !isLocalUrl(call.url)) {
       const url = this.openUrl(ask.key, call.url);
@@ -378,10 +400,10 @@ export class BrowserBroker {
     const job: BrowserJob = {
       key: ask.key,
       mode: session.mode,
-      conv: facts.conv,
+      conv: booking.conv,
       owner,
-      origin: grant.origin,
-      gen: this.stamp(facts.conv),
+      origin: booking.origin,
+      gen: booking.gen,
       call,
     };
     const reply = await this.enqueue(session, job, gone);
@@ -389,9 +411,33 @@ export class BrowserBroker {
     return this.keys.has(keyHash(ask.key)) ? reply : errorReply('off');
   }
 
-  /** The generation a call of `conv` carries: taken once, when the call is let through. */
-  private stamp(conv: string): number {
-    return this.opts.gen(conv);
+  /**
+   * Books `call` as `id`: it takes the oldest unused grant of that exact call, and the stop generation of its
+   * conversation now. No grant (or no live session), no booking: the call then answers `consent-needed` (or `off`).
+   */
+  private reserve(key: string, session: KeySession, id: string, call: BrowserCall): void {
+    if (session.booked.has(id)) return;
+    const facts = this.facts(key);
+    if (facts === null) return;
+    const sig = callSignature(call);
+    const at = session.grants.findIndex((g) => g.tool === call.tool && g.sig === sig);
+    if (at === -1) return;
+    const grant = session.grants.splice(at, 1)[0]!;
+    session.booked.set(id, {
+      call,
+      conv: facts.conv,
+      owner: grant.owner,
+      origin: grant.origin,
+      gen: this.opts.gen(facts.conv),
+    });
+  }
+
+  private facts(key: string): { conv: string; images: boolean } | null {
+    try {
+      return this.opts.session(key);
+    } catch {
+      return null;
+    }
   }
 
   private allowsOpen(key: string, url: string): boolean {

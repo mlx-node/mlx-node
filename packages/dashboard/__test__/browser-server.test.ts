@@ -2,8 +2,9 @@
  * The `mlx_browser` server as the agent runs it (a child process on stdio) asking a real host endpoint
  * (`BrowserService` on a Unix socket in a temp folder) with a fake MAIN: the MCP methods and the server's one-line
  * instructions, 8 tools or 9 with images, a bad request, a screenshot as text then image (never `isError`), no
- * endpoint, a stderr that only ever holds the fixed lines, the env it scrubs, tool calls that reach the host one at a
- * time in frame order, and the source rule (only `node:` and its own folder).
+ * endpoint, a stderr that only ever holds the fixed lines, the env it scrubs, tool calls booked with the host when
+ * their frames arrive and run one at a time in frame order, Stop and late cancels of calls still queued here, and the
+ * source rule (only `node:` and its own folder).
  */
 
 import { spawn } from 'node:child_process';
@@ -289,9 +290,11 @@ describe('mlx_browser over stdio', () => {
     expect(out.code).toBe(0);
   });
 
-  it('sends tool calls to the host one at a time, in the order of their frames', async () => {
+  it('books each tool call when its frame arrives, in frame order; runs them one at a time, in the same order', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mlxbq-'));
     const path = join(dir, 'q.sock');
+    const booked = new Map<string, string>();
+    const lines: string[] = [];
     const seen: string[] = [];
     let open = 0;
     let most = 0;
@@ -300,8 +303,16 @@ describe('mlx_browser over stdio', () => {
       socket.setEncoding('utf8').on('data', (d: string) => {
         line += d;
         if (!line.endsWith('\n')) return;
-        const ask = JSON.parse(line) as { request: { ref: string } };
-        seen.push(ask.request.ref);
+        const ask = JSON.parse(line) as { reserve?: string; request?: { ref: string }; run?: string };
+        if (ask.reserve !== undefined) {
+          booked.set(ask.reserve, ask.request!.ref);
+          lines.push(`book ${ask.request!.ref}`);
+          socket.end();
+          return;
+        }
+        const ref = booked.get(ask.run!) ?? 'none';
+        lines.push(`run ${ref}`);
+        seen.push(ref);
         open += 1;
         most = Math.max(most, open);
         setTimeout(() => {
@@ -319,6 +330,9 @@ describe('mlx_browser over stdio', () => {
         { MLX_BROWSER_ENDPOINT: path, MLX_BROWSER_KEY: 'a'.repeat(64) },
       );
       expect(seen).toEqual(['e1', 'e2', 'e3']);
+      expect(lines.filter((l) => l.startsWith('book '))).toEqual(['book e1', 'book e2', 'book e3']);
+      // The later frames were booked while the first call still ran.
+      expect(lines.indexOf('book e3')).toBeLessThan(lines.indexOf('run e2'));
       expect(most).toBe(1);
       expect(out.replies.map((r) => r.id)).toEqual([1, 2, 3]);
     } finally {
@@ -488,6 +502,111 @@ describe('mlx_browser cancellation', () => {
       ]);
     } finally {
       child.kill();
+      await host.close();
+    }
+  });
+});
+
+/** A reply's error code, or its kind when it is no error. */
+function codeOf(reply: Record<string, unknown> | undefined): string | null {
+  const parsed = parseBrowserResultText(textOf(reply));
+  return parsed === null ? null : parsed.kind === 'error' ? parsed.code : parsed.kind;
+}
+
+/** A running `mlx_browser` for `key` of `host`: frames in, the parsed reply lines out. */
+function serve(host: BrowserService, key: string) {
+  const child = spawn(process.execPath, [BOOTSTRAP], {
+    env: {
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+      NODE_NO_WARNINGS: '1',
+      MLX_BROWSER_ENDPOINT: host.endpoint,
+      MLX_BROWSER_KEY: key,
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  child.stdout.setEncoding('utf8').on('data', (d: string) => (stdout += d));
+  const exited = new Promise<void>((resolve) => child.on('close', () => resolve()));
+  const replies = (): Map<unknown, Record<string, unknown>> =>
+    new Map(
+      stdout
+        .split('\n')
+        .filter((l) => l !== '')
+        .map((l) => JSON.parse(l) as Record<string, unknown>)
+        .map((r) => [r.id, r]),
+    );
+  return {
+    write: (text: string) => child.stdin.write(text),
+    replies,
+    async end(): Promise<void> {
+      child.stdin.end();
+      await exited;
+    },
+    kill: () => child.kill(),
+  };
+}
+
+describe('mlx_browser and Stop', () => {
+  it('calls queued inside mlx_browser: Stop refuses a held call and a helper click queued behind it; a call after Stop runs', async () => {
+    const USER_CONTROL: AgentTabReply = { ok: false, code: 'user-control', reason: null, page: null, walk: null };
+    const STOPPED: AgentTabReply = { ok: false, code: 'stopped', reason: null, page: null, walk: null };
+    const seen: AgentTabRequest[] = [];
+    const listeners = new Set<(event: AgentTabEvent) => void>();
+    let mainGen = 0;
+    const main: BrowserControl = {
+      call: (_id, request) => {
+        if (request.op.kind === 'release' || request.op.kind === 'close') return Promise.resolve(PAGE);
+        seen.push(request);
+        if (request.gen < mainGen) return Promise.resolve(STOPPED);
+        return Promise.resolve(request.owner === 't1' ? USER_CONTROL : PAGE);
+      },
+      abort: () => {},
+      onEvent: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    const holds: boolean[] = [];
+    let asked = 0;
+    const host = new BrowserService({ dir: join(ROOT, 'stop-queued'), control: main });
+    host.attach({
+      session: () => {
+        asked += 1;
+        return { conv: 'c1', images: false };
+      },
+      allowsOpen: () => true,
+      ledgerAdd: () => {},
+      holdCap: (_key, _owner, on) => holds.push(on),
+    });
+    await host.fresh();
+    const stopKey = host.issueKey('work')!;
+    const grant = (c: BrowserCall, owner: string): void => {
+      host.grant(stopKey, { tool: c.tool, sig: callSignature(c), origin: 'https://example.com', owner });
+    };
+    grant({ tool: 'browser_click', ref: 'e5' }, 't1');
+    grant({ tool: 'browser_click', ref: 'e7' }, 'run:r1');
+    const server = serve(host, stopKey);
+    try {
+      server.write(callTool(1, 'browser_click', { ref: 'e5' }));
+      await settle(() => holds.length === 1, 5_000);
+      expect(holds).toEqual([true]);
+      server.write(`${callTool(2, 'browser_click', { ref: 'e7' })}${frame({ jsonrpc: '2.0', id: 9, method: 'ping' })}`);
+      await settle(() => server.replies().has(9) && asked >= 2, 2_000);
+      mainGen = 1;
+      for (const listener of listeners) listener({ conv: 'c1', kind: 'stop', gen: 1 });
+      await settle(() => server.replies().has(2), 5_000);
+      grant({ tool: 'browser_snapshot', offset: 0, find: null }, 't2');
+      server.write(callTool(3, 'browser_snapshot', {}));
+      await settle(() => server.replies().has(3), 5_000);
+      await server.end();
+      const replies = server.replies();
+      expect([1, 2, 3].map((id) => codeOf(replies.get(id)))).toEqual(['stopped', 'stopped', 'page']);
+      expect(seen.map((r) => [r.op.kind, r.owner, r.gen])).toEqual([
+        ['click', 't1', 0],
+        ['snapshot', 't2', 1],
+      ]);
+    } finally {
+      server.kill();
       await host.close();
     }
   });

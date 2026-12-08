@@ -1,8 +1,10 @@
 /**
- * The wire between `mlx_browser` and the Portato host that drives the agent tab for it: one connection per tool call
- * to a local socket (a Unix domain socket in a 0700 folder, a named pipe on Windows), one JSON line each way. The
- * request names the session's key and one canonical call (`args.ts`); the reply is the tool's result text and, for a
- * screenshot, one JPEG. The only import is a type, which the build removes: both sides use this file.
+ * The wire between `mlx_browser` and the Portato host that drives the agent tab for it: a local socket (a Unix domain
+ * socket in a 0700 folder, a named pipe on Windows), one JSON line out per connection. A `tools/call` frame is booked
+ * the moment it arrives (`reserve`: the session's key, a booking id and one canonical call, `args.ts`); in its turn it
+ * runs by that id (`run`), and the reply line is the tool's result text and, for a screenshot, one JPEG; a booked call
+ * the agent cancelled before its turn is dropped by its id (`drop`). The only import is a type, which the build
+ * removes: both sides use this file.
  */
 
 import type { BrowserCall } from './args.js';
@@ -17,22 +19,36 @@ export const REPLY_MAX_BYTES = 2 * 1024 * 1024;
 export const REQUEST_ARRIVE_MS = 5_000;
 /** More than the broker's budget plus the 10 minute take-over wait. */
 export const CLIENT_WAIT_MS = 12 * 60_000;
-/** How long a client waits for the host to take back a grant. */
-export const RETIRE_WAIT_MS = 5_000;
+/** How long a client waits for the host to take a booking or a drop. */
+export const BOOK_WAIT_MS = 5_000;
 /** A session key: 32 random bytes as 64 lowercase hex characters. */
 export const KEY_HEX_CHARS = 64;
+/** A booking id: 16 random bytes as 32 lowercase hex characters, one per `tools/call` frame. */
+export const BOOKING_HEX_CHARS = 32;
 
-export interface BrokerAsk {
+/**
+ * Sent when a `tools/call` frame arrives, before the call waits its turn: the host binds the call's grant, its owner
+ * and the stop generation to `reserve` now. The host answers nothing; it closes the connection.
+ */
+export interface BrokerReserve {
   v: 1;
   key: string;
+  reserve: string;
   request: BrowserCall;
 }
 
-/** A call the agent cancelled before the host read it: the host drops the grant that call would have used. */
-export interface BrokerRetire {
+/** The booked call, in its turn: the reply line answers it. */
+export interface BrokerAsk {
   v: 1;
   key: string;
-  retire: BrowserCall;
+  run: string;
+}
+
+/** A booked call the agent cancelled before its turn: the host drops the booking and answers nothing. */
+export interface BrokerDrop {
+  v: 1;
+  key: string;
+  drop: string;
 }
 
 export interface BrokerImage {
@@ -46,8 +62,8 @@ export interface BrokerReply {
   image: BrokerImage | null;
 }
 
-export function isKeyText(value: unknown): value is string {
-  if (typeof value !== 'string' || value.length !== KEY_HEX_CHARS) return false;
+function isHex(value: unknown, chars: number): value is string {
+  if (typeof value !== 'string' || value.length !== chars) return false;
   for (let i = 0; i < value.length; i++) {
     const c = value.charCodeAt(i);
     if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) return false;
@@ -55,16 +71,30 @@ export function isKeyText(value: unknown): value is string {
   return true;
 }
 
-/** The request line a client writes. */
-export function askLine(key: string, request: BrowserCall): string {
-  const ask: BrokerAsk = { v: 1, key, request };
+export function isKeyText(value: unknown): value is string {
+  return isHex(value, KEY_HEX_CHARS);
+}
+
+export function isBookingId(value: unknown): value is string {
+  return isHex(value, BOOKING_HEX_CHARS);
+}
+
+/** The line a client writes when a call's frame arrives. */
+export function reserveLine(key: string, id: string, request: BrowserCall): string {
+  const reserve: BrokerReserve = { v: 1, key, reserve: id, request };
+  return `${JSON.stringify(reserve)}\n`;
+}
+
+/** The line a client writes to run the call booked as `id`. */
+export function askLine(key: string, id: string): string {
+  const ask: BrokerAsk = { v: 1, key, run: id };
   return `${JSON.stringify(ask)}\n`;
 }
 
-/** The line a client writes for a call it will not send. */
-export function retireLine(key: string, call: BrowserCall): string {
-  const retire: BrokerRetire = { v: 1, key, retire: call };
-  return `${JSON.stringify(retire)}\n`;
+/** The line a client writes for a booked call it will not run. */
+export function dropLine(key: string, id: string): string {
+  const drop: BrokerDrop = { v: 1, key, drop: id };
+  return `${JSON.stringify(drop)}\n`;
 }
 
 /** The reply line the host writes. */

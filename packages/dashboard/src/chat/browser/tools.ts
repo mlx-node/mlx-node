@@ -6,7 +6,7 @@
  */
 
 import { readBrowserArgs, type BrowserCall } from './args.js';
-import { askBroker, lostReply, type BrokerTarget } from './broker-client.js';
+import { lostReply, newBookingId, reserveCall, runCall, type BrokerTarget } from './broker-client.js';
 import { isKeyText, type BrokerReply } from './broker-wire.js';
 import { formatErrorText } from './result-text.js';
 
@@ -193,19 +193,29 @@ export function scrubEnv(env: NodeJS.ProcessEnv): void {
 }
 
 export interface BrowserDeps {
-  /** Asks the host for one call; `signal` closes the connection. Tests pass a fake. */
-  ask: (target: BrokerTarget, call: BrowserCall, signal: AbortSignal) => Promise<BrokerReply>;
+  /** Books one call with the host as `id`. Tests pass a fake. */
+  reserve: (target: BrokerTarget, id: string, call: BrowserCall) => Promise<void>;
+  /** Runs the call booked as `id`; `signal` closes the connection. */
+  run: (target: BrokerTarget, id: string, signal: AbortSignal) => Promise<BrokerReply>;
 }
 
-export const PRODUCTION_DEPS: BrowserDeps = { ask: (target, call, signal) => askBroker(target, call, signal) };
+export const PRODUCTION_DEPS: BrowserDeps = {
+  reserve: (target, id, call) => reserveCall(target, id, call),
+  run: (target, id, signal) => runCall(target, id, signal),
+};
 
 function errorReply(code: 'bad-request' | 'off'): BrokerReply {
   return { text: formatErrorText(code), image: null };
 }
 
+/** A call as its frame arrived: its reply, when it never reaches the host, or its booking. */
+export type BrowserBooking = { reply: BrokerReply } | { id: string; booked: Promise<void> };
+
 export class BrowserTools {
   private readonly config: BrowserConfig;
   private readonly deps: BrowserDeps;
+  /** The last booking sent: each waits for the one before, so the host binds grants in frame order. */
+  private booking: Promise<void> = Promise.resolve();
 
   constructor(config: BrowserConfig, deps: BrowserDeps = PRODUCTION_DEPS) {
     this.config = config;
@@ -216,15 +226,33 @@ export class BrowserTools {
     return this.config.images ? IMAGE_TOOL_DEFINITIONS : TEXT_TOOL_DEFINITIONS;
   }
 
-  /** One call asked of the host. A screenshot is asked even when it is not listed: the host checks the model now. */
-  async call(name: string, args: unknown, signal: AbortSignal): Promise<BrokerReply> {
+  /**
+   * A `tools/call` frame arrived: the call is booked with the host now, before it waits its turn, so a Stop refuses
+   * it however long it waits here. A screenshot is booked even when it is not listed: the host checks the model.
+   */
+  reserve(name: string, args: unknown): BrowserBooking {
     const call = readBrowserArgs(name, args);
-    if (call === null || name !== call.tool) return errorReply('bad-request');
-    if (this.config.endpoint === '' || this.config.key === '') return errorReply('off');
+    if (call === null || name !== call.tool) return { reply: errorReply('bad-request') };
+    if (this.config.endpoint === '' || this.config.key === '') return { reply: errorReply('off') };
+    const id = newBookingId();
+    const target = this.target();
+    const booked = this.booking.then(() => this.deps.reserve(target, id, call)).catch(() => {});
+    this.booking = booked;
+    return { id, booked };
+  }
+
+  /** The booked call in its turn, once its booking reached the host; `signal` aborts when the agent cancels it. */
+  async call(booking: BrowserBooking, signal: AbortSignal): Promise<BrokerReply> {
+    if ('reply' in booking) return booking.reply;
+    await booking.booked;
     try {
-      return await this.deps.ask({ endpoint: this.config.endpoint, key: this.config.key }, call, signal);
+      return await this.deps.run(this.target(), booking.id, signal);
     } catch {
       return lostReply();
     }
+  }
+
+  private target(): BrokerTarget {
+    return { endpoint: this.config.endpoint, key: this.config.key };
   }
 }
