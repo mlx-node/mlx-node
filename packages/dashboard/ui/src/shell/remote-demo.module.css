@@ -1,5 +1,5 @@
-/* The Remote demos (remote-demo.tsx). They fit the What's new stage, 420 x 172 px, with every word whole. The website
-   sets --remote-demo-max to draw them wider. */
+/* The Remote demos (remote-demo.tsx). They fit the feature tour's stage (What's new, Settings › Remote), 420 x 172 px,
+   with every word whole. The website sets --remote-demo-max to draw them wider. */
 
 .fit {
   container-type: inline-size;
@@ -516,6 +516,248 @@
   opacity: 0.45;
 }
 
+/* The host's models: Work's composer at the bottom of the window, the line over it. The menu over the composer covers
+   no words of the title bar: only the pill's lower edge. */
+.work {
+  display: flex;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: var(--space-1);
+  padding: var(--space-1-5) var(--space-2-5);
+  background: var(--background);
+}
+
+.workComposer {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-1-5);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  box-shadow: var(--shadow-resting);
+}
+
+/* The placeholder starts where the chip's mark does. */
+.workComposer > .composerText {
+  padding-left: var(--space-1-5);
+}
+
+.chips {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+
+.chips > .send {
+  width: 20px;
+  height: 20px;
+  margin-left: auto;
+}
+
+/* The menu opens from the chip's corner, so it is placed against the chip. */
+.modelSlot {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+
+/* The chips of the composer (arc-x/model-picker, the folder chip), at the stage's size. */
+.modelChip,
+.folderChip {
+  display: inline-flex;
+  height: 20px;
+  box-sizing: border-box;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  white-space: nowrap;
+}
+
+.modelChip {
+  padding: 0 var(--space-1-5);
+  font-weight: 500;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+
+.modelChip[data-open] {
+  border-color: var(--border-strong);
+  background: var(--surface-muted);
+}
+
+.chipMark {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
+.chipVariant {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.folderChip {
+  padding: 0 var(--space-2) 0 var(--space-1-5);
+  color: var(--text-secondary);
+}
+
+.folderChip > svg,
+.whereItem > svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.where {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-1-5);
+  padding: 0 var(--space-1-5);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.whereItem {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.whereDot {
+  color: var(--text-muted);
+}
+
+/* The picker's menu, its rows on one grid so the names and the facts line up. */
+.menu {
+  position: absolute;
+  bottom: calc(100% + var(--space-1));
+  left: calc(var(--space-1) * -1);
+  z-index: 1;
+  width: max-content;
+  padding: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-floating);
+}
+
+.menuList {
+  --mark: 14px;
+  position: relative;
+  display: grid;
+  grid-template-columns: auto max-content minmax(0, 1fr) auto;
+  column-gap: var(--space-1-5);
+}
+
+/* Behind the rows: every row and build is positioned, so each paints over it. */
+.menuHighlight {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-radius: calc(var(--radius-panel) - var(--space-1));
+  background: var(--accent-subtle);
+}
+
+.menuRow {
+  position: relative;
+  display: grid;
+  height: 20px;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: center;
+  padding: 0 var(--space-2);
+  white-space: nowrap;
+}
+
+.menuMark {
+  width: var(--mark);
+  height: var(--mark);
+}
+
+.menuName,
+.buildName {
+  font-weight: 500;
+}
+
+.menuFacts,
+.buildSize {
+  color: var(--text-secondary);
+}
+
+.buildSize {
+  font-variant-numeric: tabular-nums;
+}
+
+.menuEnd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-1);
+}
+
+.rowChevron,
+.menuCheck {
+  display: inline-flex;
+  flex: none;
+}
+
+.rowChevron {
+  color: var(--text-muted);
+}
+
+.menuCheck {
+  color: var(--accent);
+}
+
+.tick {
+  display: block;
+}
+
+.builds {
+  grid-column: 1 / -1;
+  overflow: hidden;
+}
+
+/* The builds start under the models' names. */
+.buildGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding-left: calc(var(--space-2) + var(--mark));
+}
+
+.build {
+  position: relative;
+  display: flex;
+  height: 18px;
+  align-items: center;
+  gap: var(--space-1-5);
+  padding: 0 var(--space-1-5);
+  white-space: nowrap;
+}
+
+/* The check's place is kept before it draws, so the menu never widens. */
+.build > .menuCheck {
+  width: 12px;
+  margin-left: auto;
+}
+
+.buildText {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-1-5);
+}
+
+.buildMore {
+  color: var(--text-muted);
+}
+
 /* Wider, on the website: the line between the Macs gets longer. */
 @container (min-width: 480px) {
   .wire {
@@ -531,7 +773,8 @@
   .trigger,
   .hostRow,
   .answer > span,
-  .send {
+  .send,
+  .modelChip {
     transition: none;
   }
 }

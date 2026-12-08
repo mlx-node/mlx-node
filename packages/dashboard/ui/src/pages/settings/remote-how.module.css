@@ -1,0 +1,25 @@
+/* How it works on Settings › Remote: the What's new tour in a settings card, under a head with Hide and Show. */
+
+/* The section's gap would appear at once under the head when the card opens, and leave at once after it closed. The
+   card's margin, inside the clipped body, takes its place, so the height moves in one piece. */
+.root > section {
+  gap: 0;
+}
+
+.reveal {
+  overflow: hidden;
+}
+
+.card {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-4);
+  margin-top: var(--space-3);
+  padding: var(--space-4);
+}
+
+.footer {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+}

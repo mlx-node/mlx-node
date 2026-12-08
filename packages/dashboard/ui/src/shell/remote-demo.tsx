@@ -1,11 +1,22 @@
-import { ArrowUp, Check, ChevronDown, Laptop, Monitor, ShieldCheck } from 'lucide-react';
+import {
+  ArrowUp,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Folder,
+  Laptop,
+  Monitor,
+  ShieldCheck,
+} from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import type { ReactElement, ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactElement, type ReactNode } from 'react';
 
 import { CodeField } from '../components/arc-x/code-field/code-field';
 import { DrawnCheck } from '../components/arc-x/drawn-check/drawn-check';
 import { LiveDot, type LiveDotProps } from '../components/arc-x/live-dot/live-dot';
 import { ModelBadge } from '../components/arc-x/model-badge/model-badge';
+import { ModelLogo } from '../components/arc-x/model-badge/model-logos';
 import { motionX } from '../components/arc-x/motion/motion';
 import { useStaticMotion } from '../components/arc-x/motion/use-static-motion';
 import { StageSwap } from '../components/arc-x/stage-swap/stage-swap';
@@ -13,17 +24,20 @@ import { Badge } from '../components/arc/badge/badge';
 import { Button } from '../components/arc/button/button';
 import { motionTokens } from '../components/arc/motion-tokens';
 import { CHAT, fill } from '../lib/chat-strings';
+import { REMOTE_HOW } from '../lib/remote-how-strings';
 import { WHATS_NEW } from '../lib/whats-new-strings';
 import styles from './remote-demo.module.css';
 
 /*
- * The Remote pairing demos: Settings › Remote on two Macs, and the title-bar host switcher, drawn small with example
- * data. Each is a pure function of its time in ms. The What's new window loops them; the website plays each once to
- * its END frame and draws that frame without script. This file is the website's too: it imports only Arc parts,
- * motion, icons and strings, never a page or another shell file.
+ * The Remote demos: Settings › Remote on two Macs, the title-bar host switcher, and the model picker on the host's
+ * engine, drawn small with example data. Each is a pure function of its time in ms. The What's new window and the How it
+ * works card on Settings › Remote loop them; the website plays each once to its END frame and draws that frame without
+ * script. This file is the website's too: it imports only Arc parts, motion, icons and strings, never a page or another
+ * shell file.
  */
 
 const DEMO = WHATS_NEW.demo;
+const HOW = REMOTE_HOW.demo;
 const INSTANT = { duration: 0 } as const;
 const PRESS_MS = 160;
 /** The host's pairing PIN lives this long (`PAIRING_TTL_MS` in packages/desktop/src/remote/store.ts). */
@@ -36,6 +50,8 @@ export const REMOTE_PAIR_POSTER = 4800;
 export const REMOTE_PAIR_END = 4800;
 export const REMOTE_SWITCH_POSTER = 5400;
 export const REMOTE_SWITCH_END = 5400;
+export const REMOTE_MODELS_POSTER = 4800;
+export const REMOTE_MODELS_END = 4800;
 
 /**
  * ms: the laptop asks, the Mac Studio approves and shows a PIN and its verification code, the laptop types both (one
@@ -76,6 +92,23 @@ const SWITCH = {
   reply: 3900,
   wordsFrom: 4000,
   wordsTo: 5200,
+} as const;
+
+/**
+ * ms: on the host's engine, the Work composer's model chip opens the host's models; one opens its builds, one build is
+ * picked and the chip names it; the line over the composer says where the model and the folder are.
+ */
+const MODELS = {
+  press: 600,
+  open: 760,
+  hover: 1280,
+  expand: 1880,
+  build: 2640,
+  pick: 3080,
+  check: 3280,
+  close: 3760,
+  where: 4240,
+  back: 5800,
 } as const;
 
 function pressedAt(time: number, at: number): boolean {
@@ -400,7 +433,8 @@ function ClientBody({ time }: { time: number }): ReactElement {
 /**
  * Pairing: the MacBook Air asks the Mac Studio to pair; the Mac Studio approves and shows a PIN and its verification
  * code; the MacBook Air types both and pairs. The line between them turns solid, and the host lists the laptop as a
- * paired device.
+ * paired device. Settings › Remote shows this and `RemoteSwitch` too, so both and their `WHATS_NEW.demo` strings stay
+ * when a new release replaces What's new's demos.
  */
 export function RemotePair({ time }: { time: number }): ReactElement {
   const paired = time >= PAIR.paired;
@@ -468,26 +502,33 @@ function words(text: string): string[] {
 
 const ANSWER = words(DEMO.remoteAnswer);
 
+/** Words that change in place: the old fade out fast, the new fade in and rise 2 px. */
+function SwapText({ text }: { text: string }): ReactElement {
+  const still = useStaticMotion();
+  return (
+    <span className={styles.triggerLabel}>
+      <AnimatePresence mode="popLayout" initial={false}>
+        <motion.span
+          key={text}
+          initial={{ opacity: 0, y: still ? 0 : motionX.swap.rise }}
+          animate={{ opacity: 1, y: 0, transition: still ? INSTANT : motionX.swap.in }}
+          exit={{ opacity: 0, transition: still ? INSTANT : motionX.swap.out }}
+        >
+          {text}
+        </motion.span>
+      </AnimatePresence>
+    </span>
+  );
+}
+
 /** The title-bar pill: this Mac, or the paired Mac whose engine this Mac uses, tinted. */
 function HostPill({ remote, down }: { remote: boolean; down: boolean }): ReactElement {
-  const still = useStaticMotion();
   const label = remote ? fill(DEMO.onHostEngine, { host: DEMO.hostName }) : DEMO.thisMac;
   return (
     <Press down={down}>
       <span className={styles.trigger} data-remote={remote || undefined}>
         <LiveDot tone={remote ? 'success' : 'neutral'} pulse={remote} size={6} label={label} />
-        <span className={styles.triggerLabel}>
-          <AnimatePresence mode="popLayout" initial={false}>
-            <motion.span
-              key={label}
-              initial={{ opacity: 0, y: still ? 0 : motionX.swap.rise }}
-              animate={{ opacity: 1, y: 0, transition: still ? INSTANT : motionX.swap.in }}
-              exit={{ opacity: 0, transition: still ? INSTANT : motionX.swap.out }}
-            >
-              {label}
-            </motion.span>
-          </AnimatePresence>
-        </span>
+        <SwapText text={label} />
         <ChevronDown size={12} strokeWidth={1.75} className={styles.chevron} aria-hidden="true" />
       </span>
     </Press>
@@ -608,6 +649,232 @@ export function RemoteSwitch({ time }: { time: number }): ReactElement {
         <AnimatePresence initial={false}>
           {time >= SWITCH.open && time < SWITCH.close ? <SwitcherPopover key="popover" time={time} /> : null}
         </AnimatePresence>
+      </div>
+    </div>
+  );
+}
+
+/** Where the model menu's highlight sits: the model in use, the model opened, or the build picked. */
+type MenuSpot = 'current' | 'picked' | 'build';
+
+interface SpotBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+interface DemoModel {
+  base: string;
+  quants: number;
+  ctx: string;
+}
+
+/** The picker's check, its tick drawn in from the left. */
+function DrawnTick(): ReactElement {
+  const still = useStaticMotion();
+  return (
+    <svg className={styles.tick} width={12} height={12} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <motion.path
+        d="M4 12l5 5L20 6"
+        stroke="currentColor"
+        strokeWidth={2.5}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        initial={still ? false : { pathLength: 0 }}
+        animate={{ pathLength: 1 }}
+        transition={still ? INSTANT : { duration: motionTokens.duration.standard, ease: motionTokens.ease.enter }}
+      />
+    </svg>
+  );
+}
+
+/** A model's chevron; it turns down while the model's builds are open under it. */
+function RowChevron({ open = false }: { open?: boolean }): ReactElement {
+  const still = useStaticMotion();
+  return (
+    <motion.span
+      className={styles.rowChevron}
+      initial={false}
+      animate={{ rotate: open ? 90 : 0 }}
+      transition={still ? INSTANT : motionTokens.spring.snappy}
+    >
+      <ChevronRight size={12} strokeWidth={1.75} aria-hidden="true" />
+    </motion.span>
+  );
+}
+
+/** One model of the host, as the model picker lists it: its mark, its name, how many builds and how much context. */
+function MenuRow({ model, spot, end }: { model: DemoModel; spot?: MenuSpot; end: ReactNode }): ReactElement {
+  return (
+    <div className={styles.menuRow} data-spot={spot}>
+      <ModelLogo model={model.base} className={styles.menuMark} />
+      <span className={styles.menuName}>{model.base}</span>
+      <span className={styles.menuFacts}>{fill(HOW.facts, { n: model.quants, ctx: model.ctx })}</span>
+      <span className={styles.menuEnd}>{end}</span>
+    </div>
+  );
+}
+
+/**
+ * The model picker's menu, as Arc's popover opens upward from the chip on the snappy spring. One highlight glides
+ * between the rows; the opened model's builds open under it.
+ */
+function ModelMenu({ time }: { time: number }): ReactElement {
+  const still = useStaticMotion();
+  const listRef = useRef<HTMLDivElement>(null);
+  const [box, setBox] = useState<SpotBox | null>(null);
+  const expanded = time >= MODELS.expand;
+  const spot: MenuSpot = time < MODELS.hover ? 'current' : time < MODELS.build ? 'picked' : 'build';
+  const checked = time >= MODELS.check;
+  // offset* are in the panel's own px, as the highlight's transform is, whatever the panel's zoom.
+  useLayoutEffect(() => {
+    const target = listRef.current?.querySelector<HTMLElement>(`[data-spot="${spot}"]`);
+    if (target === null || target === undefined) return;
+    setBox({ x: target.offsetLeft, y: target.offsetTop, width: target.offsetWidth, height: target.offsetHeight });
+  }, [spot, expanded]);
+  return (
+    <motion.div
+      className={styles.menu}
+      style={{ originX: 0, originY: 1 }}
+      initial={still ? { opacity: 0 } : { opacity: 0, scale: 0.96, y: 4 }}
+      animate={{ opacity: 1, scale: 1, y: 0, transition: still ? INSTANT : motionTokens.spring.snappy }}
+      exit={{
+        opacity: 0,
+        scale: still ? 1 : 0.98,
+        transition: still ? INSTANT : { duration: motionTokens.duration.fast, ease: motionTokens.ease.standard },
+      }}
+    >
+      <div ref={listRef} className={styles.menuList}>
+        {box !== null ? (
+          <motion.span
+            className={styles.menuHighlight}
+            initial={false}
+            animate={{ x: box.x, y: box.y, width: box.width, height: box.height }}
+            transition={still ? INSTANT : motionTokens.spring.morph}
+          />
+        ) : null}
+        <MenuRow model={HOW.picked} spot="picked" end={<RowChevron open={expanded} />} />
+        <motion.div
+          className={styles.builds}
+          initial={false}
+          animate={expanded ? { height: 'auto', opacity: 1 } : { height: 0, opacity: 0 }}
+          transition={
+            still
+              ? INSTANT
+              : {
+                  height: motionX.spring.expand,
+                  opacity: { duration: motionTokens.duration.fast, delay: 0.06, ease: motionTokens.ease.enter },
+                }
+          }
+        >
+          <div className={styles.buildGrid}>
+            {HOW.quants.map((quant) => {
+              const picked = quant.label === HOW.variant;
+              return (
+                <div key={quant.label} className={styles.build} data-spot={picked ? 'build' : undefined}>
+                  <Press down={picked && pressedAt(time, MODELS.pick)}>
+                    <span className={styles.buildText}>
+                      <span className={styles.buildName}>{quant.label}</span>
+                      <span className={styles.buildSize}>{quant.size}</span>
+                    </span>
+                  </Press>
+                  {picked ? <span className={styles.menuCheck}>{checked ? <DrawnTick /> : null}</span> : null}
+                </div>
+              );
+            })}
+            <div className={styles.build}>
+              <span className={styles.buildMore}>{fill(HOW.more, { n: HOW.picked.quants - HOW.quants.length })}</span>
+            </div>
+          </div>
+        </motion.div>
+        <MenuRow
+          model={HOW.current}
+          spot="current"
+          end={
+            <>
+              <motion.span
+                className={styles.menuCheck}
+                initial={false}
+                animate={{ opacity: checked ? 0 : 1 }}
+                transition={
+                  still ? INSTANT : { duration: motionTokens.duration.fast, ease: motionTokens.ease.standard }
+                }
+              >
+                <Check size={12} strokeWidth={2} aria-hidden="true" />
+              </motion.span>
+              <RowChevron />
+            </>
+          }
+        />
+        <MenuRow model={HOW.other} end={<RowChevron />} />
+      </div>
+    </motion.div>
+  );
+}
+
+/** The Work composer's model chip: the model's mark, its name, the build in muted words. */
+function ModelChip({ base, open, down }: { base: string; open: boolean; down: boolean }): ReactElement {
+  return (
+    <Press down={down}>
+      <span className={styles.modelChip} data-open={open || undefined}>
+        <ModelLogo model={base} className={styles.chipMark} />
+        <SwapText text={base} />
+        <span className={styles.chipVariant}>{HOW.variant}</span>
+        <ChevronUp size={12} strokeWidth={1.75} className={styles.chevron} aria-hidden="true" />
+      </span>
+    </Press>
+  );
+}
+
+/**
+ * The host's models on this Mac: on the Mac Studio's engine, Work's model chip lists the Mac Studio's models, one row
+ * each with its builds inside. One build is picked, and the line over the composer says the model is on the Mac
+ * Studio while the folder stays on this Mac.
+ */
+export function RemoteModels({ time }: { time: number }): ReactElement {
+  const open = time >= MODELS.open && time < MODELS.close;
+  const base = time >= MODELS.close && time < MODELS.back ? HOW.picked.base : HOW.current.base;
+  return (
+    <div className={styles.fit}>
+      <div className={styles.panel} data-window="" inert>
+        <div className={styles.titleBar}>
+          <span className={styles.titleText}>{HOW.work}</span>
+          <HostPill remote down={false} />
+        </div>
+        <div className={styles.work}>
+          <Reveal shown={time >= MODELS.where && time < MODELS.back} className={styles.where}>
+            <span className={styles.whereItem}>
+              <Monitor size={12} strokeWidth={1.75} aria-hidden="true" />
+              {fill(HOW.modelOn, { host: DEMO.hostName })}
+            </span>
+            <span className={styles.whereDot} aria-hidden="true">
+              ·
+            </span>
+            <span className={styles.whereItem}>
+              <Laptop size={12} strokeWidth={1.75} aria-hidden="true" />
+              {fill(HOW.folderOn, { mac: DEMO.thisMac })}
+            </span>
+          </Reveal>
+          <div className={styles.workComposer}>
+            <span className={styles.composerText} data-empty="">
+              {CHAT.placeholderWorkNone}
+            </span>
+            <div className={styles.chips}>
+              <span className={styles.modelSlot}>
+                <ModelChip base={base} open={open} down={pressedAt(time, MODELS.press)} />
+                <AnimatePresence initial={false}>{open ? <ModelMenu key="menu" time={time} /> : null}</AnimatePresence>
+              </span>
+              <span className={styles.folderChip}>
+                <Folder size={12} strokeWidth={1.75} aria-hidden="true" />
+                {HOW.folder}
+              </span>
+              <span className={styles.send} data-dim="">
+                <ArrowUp size={12} strokeWidth={2} aria-hidden="true" />
+              </span>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   );
