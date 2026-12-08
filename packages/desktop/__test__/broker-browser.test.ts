@@ -404,9 +404,18 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
     });
     await service.fresh();
     const key = service.issueKey('chat')!;
+    let calls = 0;
     const say = async (owner: string, call: BrowserCall): Promise<string> => {
-      service.grant(key, { tool: call.tool, sig: callSignature(call), origin: 'https://example.com', owner });
-      return (await askBroker({ endpoint: service.endpoint, key }, call)).text;
+      calls += 1;
+      const toolCallId = `toolu_${calls}`;
+      service.grant(key, {
+        toolCallId,
+        tool: call.tool,
+        sig: callSignature(call),
+        origin: 'https://example.com',
+        owner,
+      });
+      return (await askBroker({ endpoint: service.endpoint, key }, call, toolCallId)).text;
     };
     const answer = async (owner: string, call: BrowserCall) => parseBrowserResultText(await say(owner, call));
     const ask = async (owner: string, call: BrowserCall): Promise<string | null> => {
@@ -677,9 +686,11 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
         .find((reply) => reply.id === id);
     let ids = 0;
     return {
-      call(name: string, args: Record<string, unknown>): number {
+      /** `toolCallId` names the grant that allowed this call, as the agent's `_meta` does. */
+      call(name: string, args: Record<string, unknown>, toolCallId: string): number {
         ids += 1;
-        const frame = { jsonrpc: '2.0', id: ids, method: 'tools/call', params: { name, arguments: args } };
+        const params = { name, arguments: args, _meta: { 'x.ai/toolCallId': toolCallId } };
+        const frame = { jsonrpc: '2.0', id: ids, method: 'tools/call', params };
         child.stdin.write(`${JSON.stringify(frame)}\n`);
         return ids;
       },
@@ -723,30 +734,40 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
     // One key runs one call at a time, so the third owner asks with a second key of the same conversation.
     const one = service.issueKey('work')!;
     const two = service.issueKey('work')!;
-    const allow = (key: string, owner: string, call: BrowserCall): void => {
-      service.grant(key, { tool: call.tool, sig: callSignature(call), origin: 'https://example.com', owner });
+    let grants = 0;
+    const allow = (key: string, owner: string, call: BrowserCall): string => {
+      grants += 1;
+      const toolCallId = `toolu_${grants}`;
+      service.grant(key, {
+        toolCallId,
+        tool: call.tool,
+        sig: callSignature(call),
+        origin: 'https://example.com',
+        owner,
+      });
+      return toolCallId;
     };
     const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
     const a = mlxBrowser(service.endpoint, one);
     const b = mlxBrowser(service.endpoint, two);
     try {
-      allow(one, 't1', { tool: 'browser_open', url: 'https://example.com/' });
-      expect(await a.answer(a.call('browser_open', { url: 'https://example.com/' }))).toBe('page');
+      const opened = allow(one, 't1', { tool: 'browser_open', url: 'https://example.com/' });
+      expect(await a.answer(a.call('browser_open', { url: 'https://example.com/' }, opened))).toBe('page');
       const ticket = w.sent.find((m) => m.type === 'open')!.ticket;
       const lastState = () => w.sent.filter((m) => m.type === 'state' && m.ticket === ticket).at(-1);
       w.tabs.userAction(ticket, 'take-over');
       await vi.waitFor(() => expect(p.heard).toContainEqual({ conv: 'c1', kind: 'state', state: 'user', gen: 0 }));
 
-      allow(one, 't1', { tool: 'browser_click', ref: 'e5' });
-      const held = a.call('browser_click', { ref: 'e5' });
+      const clicked = allow(one, 't1', { tool: 'browser_click', ref: 'e5' });
+      const held = a.call('browser_click', { ref: 'e5' }, clicked);
       await vi.waitFor(() => expect(holds).toEqual(['t1 held']), { timeout: 5_000 });
-      allow(one, 'run:r1', snap);
+      const looked = allow(one, 'run:r1', snap);
       const booked = asked.get(one)!;
-      const queued = a.call('browser_snapshot', {});
+      const queued = a.call('browser_snapshot', {}, looked);
       await vi.waitFor(() => expect(asked.get(one)).toBe(booked + 1), { timeout: 5_000 });
-      allow(two, 't3', snap);
+      const third = allow(two, 't3', snap);
       p.hold();
-      const transit = b.call('browser_snapshot', {});
+      const transit = b.call('browser_snapshot', {}, third);
       await vi.waitFor(() => expect(p.transit).toHaveLength(1), { timeout: 5_000 });
 
       w.tabs.userAction(ticket, 'stop');
@@ -760,8 +781,8 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       expect(lastState()).toMatchObject({ state: 'stopped' });
       expect(p.heard.filter((e) => e.kind === 'state').at(-1)).toMatchObject({ state: 'stopped', gen: 1 });
 
-      allow(one, 't4', snap);
-      expect(await a.answer(a.call('browser_snapshot', {}))).toBe('page');
+      const fresh = allow(one, 't4', snap);
+      expect(await a.answer(a.call('browser_snapshot', {}, fresh))).toBe('page');
       expect(ran).toEqual(['open', 'snapshot']);
       expect(lastState()).toMatchObject({ state: 'driving' });
       expect(w.reached.map((r) => [r.owner, r.op.kind, r.gen])).toEqual([
