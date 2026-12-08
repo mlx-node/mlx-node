@@ -1632,6 +1632,7 @@ function fakeDriver(run: ReplyOf): Driver {
     committed: () => undefined,
     loadStopped: () => undefined,
     event: () => undefined,
+    dropEvents: () => undefined,
     blocked: () => undefined,
     crashed: () => undefined,
     hideHighlight: () => undefined,
@@ -2317,6 +2318,72 @@ describe('agent tabs', () => {
     await vi.waitFor(() => expect(h.cleared).toEqual([agentPartition('c1')]));
     bound.blocked('http://10.0.0.2/', 'not-https');
     expect(seen).toHaveLength(1);
+  });
+});
+
+describe('S-2: what happens while the user has the tab never reaches the agent', () => {
+  const isWalk = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
+  const DOWNLOAD = { kind: 'download', file: 'statement.pdf' } as const;
+  const WINDOW = { kind: 'window', url: 'https://example.com/pop', opened: true } as const;
+  const alert = (driver: Driver): void =>
+    driver.message('Page.javascriptDialogOpening', { type: 'alert', message: 'Signed in' });
+
+  /** The tab manager over one real driver, opened by t1. */
+  async function realTab() {
+    const h = harness();
+    h.setAutoAttach(false);
+    const held = heldCdp();
+    const driver = createDriver({ cdp: held.cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const opening = h.call('t1', open);
+    await vi.waitFor(() => expect(h.ticketOf()).not.toBeNull());
+    const ticket = h.ticketOf()!;
+    h.tabs.takeTicket(ticket);
+    const bound = h.tabs.attach(
+      (p) => p === agentPartition('c1'),
+      () => driver,
+    )!;
+    expect(await opening).toMatchObject({ ok: true, page: { events: [] } });
+    return { h, ticket, bound, driver, held };
+  }
+
+  it('S-2: a download, a window and a dialog during Take over are not in the reply after Hand back', async () => {
+    const { h, ticket, bound, driver } = await realTab();
+    h.tabs.userAction(ticket, 'take-over');
+    bound.download('statement.pdf');
+    bound.window('https://example.com/pop', true);
+    alert(driver);
+    h.tabs.userAction(ticket, 'hand-back');
+    expect(await h.call('t1', snapshot)).toMatchObject({ ok: true, page: { events: [] } });
+  });
+
+  it('S-2: an event no op reported before a Take over is not in the reply after Hand back', async () => {
+    const { h, ticket, bound } = await realTab();
+    bound.download('statement.pdf');
+    h.tabs.userAction(ticket, 'take-over');
+    h.tabs.userAction(ticket, 'hand-back');
+    expect(await h.call('t1', snapshot)).toMatchObject({ ok: true, page: { events: [] } });
+  });
+
+  it('S-2: a dialog while the user has the tab does not reach a new owner once the last owner ended without Hand back', async () => {
+    const { h, ticket, driver } = await realTab();
+    h.tabs.userAction(ticket, 'take-over');
+    alert(driver);
+    await h.call('t1', { kind: 'release' });
+    expect(await h.call('t2', snapshot)).toMatchObject({ ok: true, page: { events: [] } });
+  });
+
+  it('S-2: an event during an agent op, or between its ops, still shows', async () => {
+    const { h, bound, held } = await realTab();
+    bound.download('statement.pdf');
+    expect(await h.call('t1', snapshot)).toMatchObject({ ok: true, page: { events: [DOWNLOAD] } });
+    const release = held.hold(isWalk);
+    const walks = held.sent.filter((s) => isWalk(s.method, s.params)).length;
+    const look = h.call('t1', snapshot);
+    await vi.waitFor(() => expect(held.sent.filter((s) => isWalk(s.method, s.params))).toHaveLength(walks + 1));
+    bound.window('https://example.com/pop', true);
+    release();
+    expect(await look).toMatchObject({ ok: true, page: { events: [WINDOW] } });
   });
 });
 

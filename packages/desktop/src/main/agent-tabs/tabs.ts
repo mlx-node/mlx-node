@@ -378,6 +378,8 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     if (tab.owners.state !== before) {
       host.emit({ conv: tab.conv, kind: 'state', state: tab.owners.state, gen: genOf(tab.conv) });
     }
+    // What the page did before the user took the tab and while they had it is never told to the agent.
+    if ((before === 'user') !== (tab.owners.state === 'user')) tab.bound?.driver.dropEvents();
     if (tab.owners.state === 'idle' || tab.owners.state === 'stopped') tab.bound?.driver.hideHighlight();
     sendState(tab);
   }
@@ -812,10 +814,12 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
           host.send({ type: 'notice', ticket: bound.ticket, notice: 'blocked', url: noticeUrl(url) });
         },
         window(url, opened) {
-          if (tab.bound === bound) driver.event({ kind: 'window', url: cut(url, NOTICE_URL_MAX_CHARS), opened });
+          if (tab.bound !== bound || tab.owners.state === 'user') return;
+          driver.event({ kind: 'window', url: cut(url, NOTICE_URL_MAX_CHARS), opened });
         },
         download(file) {
-          if (tab.bound === bound) driver.event({ kind: 'download', file: cut(file, 200) });
+          if (tab.bound !== bound || tab.owners.state === 'user') return;
+          driver.event({ kind: 'download', file: cut(file, 200) });
         },
         keyBlocked() {
           if (tab.bound !== bound) return;

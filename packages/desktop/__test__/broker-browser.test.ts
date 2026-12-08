@@ -310,6 +310,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       committed: () => undefined,
       loadStopped: () => undefined,
       event: () => undefined,
+      dropEvents: () => undefined,
       blocked: () => undefined,
       crashed: () => undefined,
       hideHighlight: () => undefined,

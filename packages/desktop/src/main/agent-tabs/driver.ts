@@ -140,6 +140,8 @@ export interface Driver {
   loadStopped(): void;
   /** A page event the window code saw: a pop-up, a download, a blocked address. */
   event(event: PageEvent): void;
+  /** Drops the page events no op has reported yet. */
+  dropEvents(): void;
   /** A navigation the policy refused. */
   blocked(url: string, why: Exclude<AgentNavigation, 'allow'>): void;
   crashed(): void;
@@ -1153,6 +1155,9 @@ export function createDriver(deps: DriverDeps): Driver {
     },
     event(event) {
       pushEvent(event);
+    },
+    dropEvents() {
+      events = [];
     },
     blocked(url, why) {
       blockedWhy = why;
