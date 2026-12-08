@@ -63,12 +63,16 @@ export const BROWSER_ERROR_SENTENCES: Readonly<Record<BrowserErrorCode, string>>
     'The browser failed. Tell the user that the browser step failed. Do not call the browser tools again in this answer.',
 };
 
+/** The `reason:` of a call that its tab's close stopped; a Stop gives none. */
+export const TAB_CLOSED_REASON = 'the tab was closed';
+
 /** The fixed `reason:` words of each code that has them; `not-clickable` and `load-failed` also take the forms below. */
 export const BROWSER_ERROR_REASONS: Readonly<Partial<Record<BrowserErrorCode, readonly string[]>>> = {
   'not-clickable': ['hidden', 'disabled'],
   blocked: ['not https', 'local address', 'not from this chat', 'not a web address'],
   'load-failed': ['the page crashed'],
   hidden: ['the tab is covered'],
+  stopped: [TAB_CLOSED_REASON],
   'no-window': ['the window shows another computer'],
   'browser-error': [
     'the tab did not start',

@@ -146,6 +146,8 @@ export const BROWSER = {
     'consent-needed': 'Not asked, so not done',
     'step-limit': 'Step limit reached',
   },
+  /** The quiet row of a call the user's close of the agent tab stopped. */
+  closedTab: 'You closed the tab',
   /** The chip on the last browser row of a turn. */
   showInPeek: 'Show {host} in Peek',
 } as const;

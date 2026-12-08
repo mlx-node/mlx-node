@@ -70,7 +70,7 @@ import {
   browserVerb,
   isBrowserDeniedNote,
   lastBrowserCall,
-  quietCode,
+  quietText,
   typedDetail,
 } from '../lib/browser-tools';
 import { entryShape, type ConversationState } from '../lib/chat-store';
@@ -871,7 +871,7 @@ function BrowserRow(props: {
         <CodePanel code={output} label={CHAT.output} maxLines={12} wrap />
       </ToolCallField>
     );
-  const quiet = result?.kind === 'error' ? quietCode(result.code) : null;
+  const quiet = quietText(result);
   const notSent =
     result === null
       ? props.notAllowed
@@ -887,7 +887,7 @@ function BrowserRow(props: {
     name = running;
   } else if (quiet !== null || notSent !== null) {
     status = 'other';
-    statusText = quiet !== null ? BROWSER.quiet[quiet] : (notSent ?? undefined);
+    statusText = quiet ?? notSent ?? undefined;
     name = failed;
     icon = <Ban size={14} strokeWidth={1.75} />;
     detail = undefined;

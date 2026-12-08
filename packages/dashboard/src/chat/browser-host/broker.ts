@@ -89,8 +89,8 @@ export interface BrowserBrokerOptions {
 }
 
 interface Grant extends BrowserGrant {
-  /** The user pressed Stop for its owner: the call it covers answers `stopped`. */
-  stopped: boolean;
+  /** The user pressed Stop for its owner or closed its tab: the call it covers answers `stopped` with `reason`. */
+  stopped: { reason: string | null } | null;
 }
 
 interface Queued {
@@ -231,7 +231,7 @@ export class BrowserBroker {
   grant(key: string, grant: BrowserGrant): boolean {
     const session = this.keys.get(keyHash(key))?.session;
     if (session === undefined) return false;
-    session.grants.push({ tool: grant.tool, sig: grant.sig, origin: grant.origin, owner: grant.owner, stopped: false });
+    session.grants.push({ tool: grant.tool, sig: grant.sig, origin: grant.origin, owner: grant.owner, stopped: null });
     if (session.grants.length > GRANTS_MAX) session.grants.splice(0, session.grants.length - GRANTS_MAX);
     return true;
   }
@@ -242,11 +242,11 @@ export class BrowserBroker {
     if (session !== undefined) session.grants = session.grants.filter((g) => g.owner !== owner);
   }
 
-  /** Stop for `owner`: its unused grants drive nothing more; the calls they cover answer `stopped`. */
-  stopOwner(key: string, owner: string): void {
+  /** Stop or close for `owner`: its unused grants drive nothing more; the calls they cover answer `stopped`. */
+  stopOwner(key: string, owner: string, reason: string | null): void {
     const session = this.keys.get(keyHash(key))?.session;
     if (session === undefined) return;
-    for (const grant of session.grants) if (grant.owner === owner) grant.stopped = true;
+    for (const grant of session.grants) if (grant.owner === owner && grant.stopped === null) grant.stopped = { reason };
   }
 
   /** `owner` ended: its grants go, its step count goes, and its calls waiting or running end `stopped`. */
@@ -336,7 +336,7 @@ export class BrowserBroker {
     const at = session.grants.findIndex((g) => g.tool === call.tool && g.sig === sig);
     if (at === -1) return errorReply('consent-needed');
     const grant = session.grants.splice(at, 1)[0]!;
-    if (grant.stopped) return errorReply('stopped');
+    if (grant.stopped !== null) return errorReply('stopped', grant.stopped.reason);
     const owner = grant.owner;
     const steps = (session.steps.get(owner) ?? 0) + 1;
     session.steps.set(owner, steps);

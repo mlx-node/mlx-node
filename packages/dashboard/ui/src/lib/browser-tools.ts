@@ -17,6 +17,7 @@ import {
   type BrowserResult,
   parseBrowserDid,
   parseBrowserResultText,
+  TAB_CLOSED_REASON,
 } from './browser-result-text';
 import { BROWSER } from './browser-strings';
 import { fill } from './chat-strings';
@@ -183,8 +184,16 @@ export function typedDetail(browser: BrowserEntry): string | undefined {
 /** Codes of calls that did not act because of the user, the app's rules or the window: a quiet row, never red. */
 export type QuietCode = keyof typeof BROWSER.quiet;
 
-export function quietCode(code: BrowserErrorCode): QuietCode | null {
+function quietCode(code: BrowserErrorCode): QuietCode | null {
   return Object.hasOwn(BROWSER.quiet, code) ? (code as QuietCode) : null;
+}
+
+/** A quiet row's words, or null for a call that is not quiet; a call its tab's close stopped says so. */
+export function quietText(result: BrowserResult | null): string | null {
+  if (result?.kind !== 'error') return null;
+  const code = quietCode(result.code);
+  if (code === null) return null;
+  return code === 'stopped' && result.reason === TAB_CLOSED_REASON ? BROWSER.closedTab : BROWSER.quiet[code];
 }
 
 const [ACT_DENIED_START = '', ACT_DENIED_END = ''] = BROWSER.deniedNote.act.split('{host}');

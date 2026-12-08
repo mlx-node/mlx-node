@@ -10,7 +10,7 @@ import type {
   AgentTabRequest,
   Walk,
 } from '../../dashboard/src/chat/browser/main-wire.js';
-import { coveredReason, isBrowserReason } from '../../dashboard/src/chat/browser/result-text.js';
+import { coveredReason, isBrowserReason, TAB_CLOSED_REASON } from '../../dashboard/src/chat/browser/result-text.js';
 import {
   blockReason,
   type Cdp,
@@ -1043,6 +1043,34 @@ describe('agent tabs', () => {
     h.tabs.abort('call-3');
     release!();
     expect(await third).toMatchObject({ ok: false, code: 'stopped' });
+  });
+
+  it('answers the owners of a tab the user closed stopped, with the reason the tab was closed', async () => {
+    let release: (() => void) | null = null;
+    const h = harness(async (op, control) => {
+      if (op.kind === 'snapshot' && release === null) {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+      const gate = control.gate();
+      return gate === null ? okReply() : failed(gate);
+    });
+    await h.call('t1', open);
+    const running = h.call('t1', snapshot);
+    await vi.waitFor(() => expect(release).not.toBeNull());
+    h.tabs.userAction(h.ticketOf()!, 'close');
+    release!();
+    const closed = { ok: false, code: 'stopped', reason: TAB_CLOSED_REASON };
+    expect(await running).toMatchObject(closed);
+    expect(await h.call('t1', snapshot)).toMatchObject(closed);
+    expect(isBrowserReason('stopped', TAB_CLOSED_REASON)).toBe(true);
+    h.bound.at(-1)!.gone();
+    await vi.waitFor(() => expect(h.cleared).toHaveLength(1));
+    expect(await h.call('t2', open)).toMatchObject({ ok: true });
+    h.tabs.userAction(h.ticketOf()!, 'stop');
+    expect(await h.call('t2', snapshot)).toMatchObject({ ok: false, code: 'stopped', reason: null });
+    expect(await h.call('t1', snapshot)).toMatchObject(closed);
   });
 
   it('closes on the strip x: stopped owners stay stopped, a new owner needs open', async () => {

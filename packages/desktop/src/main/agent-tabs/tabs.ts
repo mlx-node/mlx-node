@@ -55,12 +55,12 @@ export interface OwnerState {
   state: AgentTabState;
   /** Owners that used the tab and have not ended. */
   owners: Set<string>;
-  /** Owners the user stopped; their calls answer `stopped` until they end. */
-  stopped: Set<string>;
+  /** Owners the user stopped, each with the `reason:` of its first stop; their calls answer `stopped` until they end. */
+  stopped: Map<string, string | null>;
 }
 
 export function ownerState(): OwnerState {
-  return { state: 'idle', owners: new Set(), stopped: new Set() };
+  return { state: 'idle', owners: new Set(), stopped: new Map() };
 }
 
 /** `go` runs the call (`front`: its owner is new, so the SPA brings the tab forward); `held` waits for Hand back. */
@@ -76,9 +76,9 @@ export function admit(s: OwnerState, owner: string): Admission {
   return { kind: 'go', front: !known };
 }
 
-/** Stop in the agent bar: every owner of the tab is stopped; the turns go on. */
-export function stopAll(s: OwnerState): void {
-  for (const owner of s.owners) s.stopped.add(owner);
+/** Stop in the agent bar (no reason) or the tab closed: every owner of the tab is stopped; the turns go on. */
+export function stopAll(s: OwnerState, reason: string | null = null): void {
+  for (const owner of s.owners) if (!s.stopped.has(owner)) s.stopped.set(owner, reason);
   s.state = 'stopped';
 }
 
@@ -276,6 +276,9 @@ function blankFacts(url: string): PageFacts {
   };
 }
 
+/** The `reason:` of a call whose tab was closed; the host's `BROWSER_ERROR_REASONS.stopped` holds the same words. */
+const TAB_CLOSED = 'the tab was closed';
+
 function fail(code: AgentTabErrorCode, reason: string | null = null): AgentTabReply {
   return { ok: false, code, reason, page: null, walk: null };
 }
@@ -381,7 +384,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
 
   /** Stop, drop the binding and the session's data. The record and its stopped owners stay unless `forget`. */
   function closeTab(tab: Tab, tellSpa: boolean, forget: boolean): void {
-    setState(tab, stopAll);
+    setState(tab, (s) => stopAll(s, TAB_CLOSED));
     const ticket = tab.ticket;
     if (ticket !== null) attachQueue.cancel(ticket);
     tab.attached?.(false);
@@ -602,7 +605,15 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     };
   }
 
+  /** A call its owner's stop ended says why: `the tab was closed`, or nothing for Stop. */
   async function run(id: string, request: AgentTabRequest): Promise<AgentTabReply> {
+    const reply = await runCall(id, request);
+    if (reply.ok || reply.code !== 'stopped' || reply.reason !== null) return reply;
+    const reason = tabs.get(request.conv)?.owners.stopped.get(request.owner) ?? null;
+    return reason === null ? reply : { ...reply, reason };
+  }
+
+  async function runCall(id: string, request: AgentTabRequest): Promise<AgentTabReply> {
     const { conv, owner, op } = request;
     const existing = tabs.get(conv);
     if (op.kind === 'release') {

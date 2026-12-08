@@ -21,7 +21,7 @@ import {
   type BrowserControl,
   type Walk,
 } from '../browser/main-wire.js';
-import { ERROR_PAGE_CODES, formatErrorText, type BrowserErrorCode } from '../browser/result-text.js';
+import { ERROR_PAGE_CODES, formatErrorText, TAB_CLOSED_REASON, type BrowserErrorCode } from '../browser/result-text.js';
 import type { ChatMode } from '../types.js';
 import { BrowserBroker, endedReply, type BrowserGrant, type BrowserJob } from './broker.js';
 import { didFor, errorText, isWebUrl, listMaxBytes, pageText, readText, shotText, type RefInfo } from './format.js';
@@ -91,7 +91,7 @@ interface TabView {
   stateSeq: number;
 }
 
-type HoldEnd = 'resend' | 'stopped' | 'taken-over' | 'aborted';
+type HoldEnd = 'resend' | 'stopped' | 'closed' | 'taken-over' | 'aborted';
 
 interface Hold {
   conv: string;
@@ -231,8 +231,8 @@ export class BrowserService implements BrowserSource {
   }
 
   closeTab(conv: string): void {
-    this.endHolds(conv, 'stopped');
-    this.stopOwnersOf(conv);
+    this.endHolds(conv, 'closed');
+    this.stopOwnersOf(conv, TAB_CLOSED_REASON);
     const mode = this.tabs.get(conv)?.mode ?? 'chat';
     this.tabs.delete(conv);
     this.fireAndForget({ conv, mode, owner: 'none', op: { kind: 'close' } });
@@ -283,6 +283,7 @@ export class BrowserService implements BrowserSource {
         const end = await this.hold(job, tab, sentAt, signal);
         if (end === 'resend') continue;
         if (end === 'aborted') return endedReply(signal.reason);
+        if (end === 'closed') return textReply(formatErrorText('stopped', TAB_CLOSED_REASON));
         return textReply(formatErrorText(end));
       }
       return this.format(job, tab, reply);
@@ -394,23 +395,23 @@ export class BrowserService implements BrowserSource {
   }
 
   /** MAIN stopped the conversation's owners: their unused grants answer `stopped` from now on. */
-  private stopOwnersOf(conv: string): void {
+  private stopOwnersOf(conv: string, reason: string | null): void {
     for (const [key, byOwner] of this.used) {
-      for (const [owner, use] of byOwner) if (use.conv === conv) this.broker.stopOwner(key, owner);
+      for (const [owner, use] of byOwner) if (use.conv === conv) this.broker.stopOwner(key, owner, reason);
     }
   }
 
   private onEvent(event: AgentTabEvent): void {
     const tab = this.tabs.get(event.conv);
     if (event.kind === 'closed') {
-      this.endHolds(event.conv, 'stopped');
-      this.stopOwnersOf(event.conv);
+      this.endHolds(event.conv, 'closed');
+      this.stopOwnersOf(event.conv, TAB_CLOSED_REASON);
       this.tabs.delete(event.conv);
       return;
     }
     if (event.kind === 'stop') {
       this.endHolds(event.conv, 'stopped');
-      this.stopOwnersOf(event.conv);
+      this.stopOwnersOf(event.conv, null);
       return;
     }
     if (tab !== undefined) {

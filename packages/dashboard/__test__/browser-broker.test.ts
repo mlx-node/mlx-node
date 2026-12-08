@@ -565,6 +565,30 @@ describe('browser broker: queue and take over', () => {
     expect(s.control.calls.some((c) => c.request.op.kind === 'close' && c.request.owner === 'none')).toBe(true);
   });
 
+  it('says the tab was closed when a close, not a Stop, ends a held call or stops a grant', async () => {
+    const s = await setup();
+    s.control.answer = () => USER_CONTROL;
+    const why = (reply: BrokerReply): [string | null, string | null] => {
+      const parsed = parseBrowserResultText(reply.text);
+      return parsed?.kind === 'error' ? [parsed.code, parsed.reason] : [code(reply), null];
+    };
+    const ends: Array<[(x: Setup) => void, string | null]> = [
+      [(x) => x.control.emit({ conv: 'c1', kind: 'stop' }), null],
+      [(x) => x.control.emit({ conv: 'c1', kind: 'closed' }), 'the tab was closed'],
+      [(x) => x.service.closeTab('c1'), 'the tab was closed'],
+    ];
+    for (const [end, reason] of ends) {
+      s.holds.length = 0;
+      s.allow(CLICK);
+      const asking = s.ask(CLICK);
+      await until(() => s.holds.length === 1);
+      s.allow(SNAP);
+      end(s);
+      expect(why(await asking)).toEqual(['stopped', reason]);
+      expect(why(await s.ask(SNAP))).toEqual(['stopped', reason]);
+    }
+  });
+
   it('ends a held call taken-over after 10 minutes', async () => {
     const s = await setup();
     s.control.answer = () => USER_CONTROL;
