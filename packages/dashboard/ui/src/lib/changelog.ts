@@ -80,7 +80,12 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
       },
       {
         type: 'new',
-        text: "Settings › Remote has a How it works card with the three steps to use another device's models.",
+        text: 'If your Cloudflare sign-in reaches more than one account, the Cloudflare row asks which account gets the relay.',
+        pr: 529,
+      },
+      {
+        type: 'new',
+        text: 'Settings › Remote has a How it works card: pair your devices, pick one in the title bar, use its models, and see how your data stays private away from home.',
         pr: 528,
       },
       {
