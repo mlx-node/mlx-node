@@ -10,7 +10,9 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
+import type { TranscriptEntry } from '../src/agent-sessions/types.js';
 import { readPermissionRequest, type PermissionRequest } from '../src/chat/acp/messages.js';
+import type { AddressLedger } from '../src/chat/agent/address-ledger.js';
 import { AgentHost, type AgentHostOptions, type HostTimings, type TurnResult } from '../src/chat/agent/agent-host.js';
 import {
   BROWSER_OPEN_DENIED_NOTE,
@@ -35,7 +37,7 @@ import {
   workGuardManifest,
   workGuardName,
 } from '../src/chat/agent/profiles.js';
-import { callSignature, type BrowserGrant } from '../src/chat/browser-host/broker.js';
+import { callSignature, type BrowserGrant, type BrowserJob } from '../src/chat/browser-host/broker.js';
 import { BrowserService, type BrowserSource } from '../src/chat/browser-host/service.js';
 import { readBrowserArgs, type BrowserCall } from '../src/chat/browser/args.js';
 import { askBroker } from '../src/chat/browser/broker-client.js';
@@ -1048,6 +1050,120 @@ describe('helper screenshots', () => {
     } finally {
       await fake.close();
       await service.close();
+    }
+  });
+});
+
+describe('browser links in the address ledger', () => {
+  it('a reload and a rewind rebuild exactly the links the live browser results added; a rewind before a read drops its links', async () => {
+    const ORDER = 'https://shop.example/orders/42';
+    // Shown cut to 500 characters: the model cannot name it, so no ledger holds it.
+    const LONG = `https://shop.example/${'a'.repeat(600)}`;
+    const facts = {
+      url: 'https://shop.example/account',
+      title: 'Account',
+      loading: false,
+      newDocument: true,
+      urlChanged: true,
+      titleChanged: true,
+      target: null,
+      picked: null,
+      pressed: null,
+      stayed: false,
+      events: [],
+    };
+    const main: BrowserControl = {
+      call: (_id, request) =>
+        Promise.resolve(
+          request.op.kind === 'read'
+            ? {
+                ok: true,
+                page: facts,
+                walk: null,
+                read: {
+                  html: `<main><p>${'Your orders this year. '.repeat(20)}</p><p><a href="${ORDER}">Order 42</a></p></main>`,
+                  text: '',
+                },
+                image: null,
+              }
+            : {
+                ok: true,
+                page: request.op.kind === 'snapshot' ? { ...facts, url: LONG } : facts,
+                walk: { doc: 'aaaaaaaaaaaaaaaa', vw: 1280, vh: 800, modal: null, cut: false, sections: [], items: [] },
+                read: null,
+                image: null,
+              },
+        ),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({ browser: source, scenario: () => chatScenario([{ match: '', steps: END }]) });
+    const service = new BrowserService({ dir: '/nowhere', control: main });
+    service.attach({
+      session: () => null,
+      allowsOpen: () => true,
+      ledgerAdd: (key, add) => fake.host.browserLedgerAdd(key, add),
+      holdCap: () => {},
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      const key = log.issued[0]!;
+      const job = (call: BrowserCall): BrowserJob => ({
+        key,
+        mode: 'chat',
+        conv: sessionId,
+        owner: 't1',
+        origin: null,
+        gen: 0,
+        call,
+      });
+      const signal = new AbortController().signal;
+      const opened = await service.run(job({ tool: 'browser_open', url: 'https://shop.example/account' }), signal);
+      const read = await service.run(job({ tool: 'browser_read', offset: 0, find: null }), signal);
+      const listed = await service.run(job({ tool: 'browser_snapshot', offset: 0, find: null }), signal);
+      const live = fake.host.ledger(sessionId)!;
+      expect(live.allowsBrowserOpen(ORDER)).toBe(true);
+      expect(live.has(LONG)).toBe(false);
+      const liveMembers = live.members().sort();
+      const tool = (id: string, name: string, output: string, truncated = false): TranscriptEntry => ({
+        kind: 'tool',
+        ts: 2,
+        id,
+        name,
+        title: name,
+        status: 'completed',
+        output,
+        truncated,
+      });
+      const user: TranscriptEntry = { kind: 'user', ts: 1, text: 'find my last order', promptIndex: 0 };
+      const entries = [
+        user,
+        tool('c1', 'mlx_browser__browser_open', opened.text),
+        tool('c2', 'use_tool', read.text),
+        tool('c3', 'mlx_browser__browser_snapshot', listed.text),
+        // A kept output that was cut may end inside an address the live call never added.
+        tool('c4', 'use_tool', read.text.replace(ORDER, 'https://shop.example/orders/43'), true),
+      ];
+
+      // A new Control Panel holds no session: the conversation loads into a fresh one, its ledger seeded from the kept
+      // entries alone.
+      const reloaded = 'reloaded-conversation';
+      await fake.host.startTurn(reloaded, 'go on', { modelId: MODEL, entries }).done;
+      const ledger = (): AddressLedger => fake.host.ledger(reloaded)!;
+      expect(ledger().members().sort()).toEqual(liveMembers);
+      expect(ledger().allowsBrowserOpen(ORDER)).toBe(true);
+
+      fake.host.rebuildLedger(reloaded, entries);
+      expect(ledger().members().sort()).toEqual(liveMembers);
+      fake.host.rebuildLedger(reloaded, entries.slice(0, 2));
+      expect(ledger().allowsBrowserOpen(ORDER)).toBe(false);
+      expect(ledger().members()).toEqual(['https://shop.example/account']);
+      fake.host.rebuildLedger(reloaded, entries.slice(0, 1));
+      expect(ledger().members()).toEqual([]);
+    } finally {
+      await service.close();
+      await fake.close();
     }
   });
 });

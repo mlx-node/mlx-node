@@ -78,6 +78,7 @@ import {
 import { AgentProcess, spawnAgent, type AgentExit, type SpawnAgent } from '../acp/process.js';
 import type { AttachmentInput } from '../attachment-rule.js';
 import { callSignature } from '../browser-host/broker.js';
+import { ledgerAdds, type LedgerAdd } from '../browser-host/format.js';
 import type { BrowserSource } from '../browser-host/service.js';
 import type { BrowserCall } from '../browser/args.js';
 import {
@@ -236,6 +237,7 @@ import {
   ALLOW_ONCE_OPTION_ID,
   ALWAYS_ALLOW_OPTION_ID,
   BROWSER_SERVER_NAME,
+  BROWSER_TOOL_KEYS,
   type BrowserServerInput,
   CHAT_CONFIG_TOML,
   CHAT_REQUIREMENTS_TOML,
@@ -2793,12 +2795,11 @@ export class AgentHost {
     return this.browserKeySession(key)?.ledger.allowsBrowserOpen(url) === true;
   }
 
-  /** The session's tab showed this address, or a read part held this text: both join its address ledger. */
-  browserLedgerAdd(key: string, add: { url: string } | { text: string }): void {
+  /** A browser result showed this page address, or held this read part: it joins the session's address ledger. */
+  browserLedgerAdd(key: string, add: LedgerAdd): void {
     const session = this.browserKeySession(key);
     if (session === null) return;
-    if ('url' in add) session.ledger.addPageUrl(add.url);
-    else session.ledger.addPageText(add.text);
+    learnBrowser(session.ledger, add);
     this.saveLedger(session);
   }
 
@@ -3455,11 +3456,19 @@ export class AgentHost {
     session.ledgerDirty = !saveLedgerFile(session.ledgerFile, session.ledger.members());
   }
 
-  private seedWebResults(session: HostSession, entries: readonly TranscriptEntry[]): void {
+  /**
+   * The ledger entries of kept `mlx_web` and `mlx_browser` results. A browser result goes through the same reader as
+   * the live call ({@link ledgerAdds}); a cut one is skipped, as a cut address would be one the live call never added.
+   */
+  private seedResults(session: HostSession, entries: readonly TranscriptEntry[]): void {
     for (const entry of entries) {
-      if (entry.kind === 'tool' && entry.output !== undefined && isWebToolName(entry.name)) {
+      if (entry.kind !== 'tool' || entry.output === undefined) continue;
+      if (isWebToolName(entry.name)) {
         const result = parseWebResultText(entry.output);
         if (result !== null) applyWebResult(result, { ledger: session.ledger });
+      }
+      if (isBrowserToolName(entry.name) && entry.truncated !== true) {
+        for (const add of ledgerAdds(entry.output)) learnBrowser(session.ledger, add);
       }
     }
   }
@@ -3470,14 +3479,14 @@ export class AgentHost {
     for (const entry of entries) {
       if (entry.kind === 'user') session.ledger.addUserText(entry.text);
     }
-    this.seedWebResults(session, entries);
+    this.seedResults(session, entries);
     this.saveLedger(session);
   }
 
   /**
-   * Work: restores `mailRead` and `mlx_web` address-ledger entries on reload from retained subagent `updates.jsonl`
-   * files (bounded BFS over child transcripts, max {@link SUBAGENT_MAIL_SCAN_MAX} children and depth
-   * {@link SUBAGENT_MAIL_SCAN_DEPTH}).
+   * Work: restores `mailRead` and the address-ledger entries of `mlx_web` and `mlx_browser` results on reload from
+   * retained subagent `updates.jsonl` files (bounded BFS over child transcripts, max {@link SUBAGENT_MAIL_SCAN_MAX}
+   * children and depth {@link SUBAGENT_MAIL_SCAN_DEPTH}).
    */
   private async seedSubagentHistory(
     session: HostSession,
@@ -3504,7 +3513,7 @@ export class AgentHost {
       if (text === '') continue;
       const childEntries = parseUpdates(text, { helper: true, sessionId: childId }).transcript;
       if (!session.mailRead && entriesReadMail(childEntries)) this.markMailRead(session);
-      this.seedWebResults(session, childEntries);
+      this.seedResults(session, childEntries);
       if (depth < SUBAGENT_MAIL_SCAN_DEPTH) enqueue(childEntries, depth + 1);
     }
     if (session.ledger.size !== before || session.ledgerDirty) this.saveLedger(session);
@@ -3530,7 +3539,7 @@ export class AgentHost {
       if (text === '') continue;
       const childEntries = parseUpdates(text, { helper: true, sessionId: childId }).transcript;
       if (!session.mailRead && entriesReadMail(childEntries)) this.markMailRead(session);
-      this.seedWebResults(session, childEntries);
+      this.seedResults(session, childEntries);
       if (depth < SUBAGENT_MAIL_SCAN_DEPTH) enqueue(childEntries, depth + 1);
     }
     if (session.ledger.size !== before || session.ledgerDirty) this.saveLedger(session);
@@ -6601,6 +6610,16 @@ function browserOwnerId(owner: Owner): string {
 
 function isWebToolName(name: string): boolean {
   return name === 'use_tool' || (WEB_TOOL_KEYS as readonly string[]).includes(name);
+}
+
+function isBrowserToolName(name: string): boolean {
+  return name === 'use_tool' || (BROWSER_TOOL_KEYS as readonly string[]).includes(name);
+}
+
+/** One ledger add of a browser result, live or replayed. */
+function learnBrowser(ledger: AddressLedger, add: LedgerAdd): void {
+  if ('url' in add) ledger.addPageUrl(add.url);
+  else ledger.addPageText(add.text);
 }
 
 /** Child session ids referenced by subagent rows or subagent wakes in `entries`. */

@@ -29,6 +29,7 @@ import {
   type BrowserErrorCode,
   type BrowserPagePart,
   type BrowserTextPart,
+  parseBrowserResultText,
 } from '../browser/result-text.js';
 import { htmlText } from '../web/html-text.js';
 import { capBytes, capChars, cleanText, collapseBlankLines, PAGE_MAX_CHARS } from '../web/normalize.js';
@@ -422,15 +423,33 @@ export function readPart(
   return { part: { kind: 'chars', start, end: start + body.length, total: whole.length }, body };
 }
 
-/** BROWSER_TEXT and the body the model reads (its addresses go into the ledger). */
+/** BROWSER_TEXT: the read part the model reads. */
 export function readText(
   facts: PageFacts,
   read: { html: string; text: string },
   offset: number,
   find: string | null,
-): { text: string; body: string } {
+): string {
   const { part, body } = readPart(read, facts.url, offset, find);
-  return { text: formatReadText({ url: facts.url, title: facts.title, part, body }), body };
+  return formatReadText({ url: facts.url, title: facts.title, part, body });
+}
+
+/** One address-ledger add of a browser result. */
+export type LedgerAdd = { url: string } | { text: string };
+
+/**
+ * What one result text adds to the session's address ledger: the page address it shows whole (a cut one ends with
+ * `…`), and a read part's body. The live call and a reload or rewind both read the text the model got through this,
+ * so a ledger rebuilt from the kept results holds exactly what the live one did.
+ */
+export function ledgerAdds(text: string): LedgerAdd[] {
+  const result = parseBrowserResultText(text);
+  if (result === null) return [];
+  const url = result.kind === 'error' ? (result.page?.url ?? null) : result.url;
+  const adds: LedgerAdd[] = [];
+  if (url !== null && !url.endsWith('…')) adds.push({ url });
+  if (result.kind === 'text' && result.body !== '') adds.push({ text: result.body });
+  return adds;
 }
 
 export function shotText(facts: PageFacts, image: { width: number; height: number }): string {

@@ -7,7 +7,7 @@
  * next `changed:`), the names of its refs (for `did:` lines and cards) and the page address (for a card's origin).
  */
 
-import { readRef, URL_MAX_CHARS, type BrowserCall } from '../browser/args.js';
+import { readRef, type BrowserCall } from '../browser/args.js';
 import type { BrokerReply } from '../browser/broker-wire.js';
 import {
   BROKER_WAIT_EXTRA_MS,
@@ -24,7 +24,18 @@ import {
 import { ERROR_PAGE_CODES, formatErrorText, TAB_CLOSED_REASON, type BrowserErrorCode } from '../browser/result-text.js';
 import type { ChatMode } from '../types.js';
 import { BrowserBroker, endedReply, type BrowserGrant, type BrowserJob } from './broker.js';
-import { didFor, errorText, isWebUrl, listMaxBytes, pageText, readText, shotText, type RefInfo } from './format.js';
+import {
+  didFor,
+  errorText,
+  isWebUrl,
+  ledgerAdds,
+  listMaxBytes,
+  pageText,
+  readText,
+  shotText,
+  type LedgerAdd,
+  type RefInfo,
+} from './format.js';
 import { readAgentTabReply } from './reply.js';
 
 /** Ref names kept per conversation (the refs of one document); past it only the newest list's stay. */
@@ -36,8 +47,8 @@ export interface BrowserHooks {
   session(key: string): { conv: string; images: boolean } | null;
   /** `browser_open` of an address not on this computer: the session's address ledger allows it. */
   allowsOpen(key: string, url: string): boolean;
-  /** The tab showed this address (at most 2,048 characters), or a read part held this text: both go into the ledger. */
-  ledgerAdd(key: string, add: { url: string } | { text: string }): void;
+  /** A result text showed this page address whole, or held this read part ({@link ledgerAdds}): it joins the ledger. */
+  ledgerAdd(key: string, add: LedgerAdd): void;
   /**
    * A call of `owner` waits on the user (Take over) from `on: true` until `on: false`; a Chat turn's time cap pauses
    * meanwhile. The `false` of a wait its owner's end cut short comes right after {@link BrowserService.ownerEnded}.
@@ -289,8 +300,14 @@ export class BrowserService implements BrowserSource {
         if (end === 'closed') return textReply(formatErrorText('stopped', TAB_CLOSED_REASON));
         return textReply(formatErrorText(end));
       }
-      return this.format(job, tab, reply);
+      return this.learn(job.key, this.format(job, tab, reply));
     }
+  }
+
+  /** The addresses a result text shows the model join the session's ledger, the same ones a reload replays. */
+  private learn(key: string, reply: BrokerReply): BrokerReply {
+    for (const add of ledgerAdds(reply.text)) this.tell(() => this.hooks.ledgerAdd(key, add));
+    return reply;
   }
 
   private tab(conv: string, mode: ChatMode): TabView {
@@ -457,10 +474,6 @@ export class BrowserService implements BrowserSource {
     tab.url = null;
   }
 
-  private seen(key: string, url: string): void {
-    if (url.length <= URL_MAX_CHARS) this.tell(() => this.hooks.ledgerAdd(key, { url }));
-  }
-
   private format(job: BrowserJob, tab: TabView, reply: AgentTabReply): BrokerReply {
     const prev = tab.walk;
     const refs = (ref: number): RefInfo | null => tab.refs.get(ref) ?? null;
@@ -470,7 +483,6 @@ export class BrowserService implements BrowserSource {
       if (code === 'no-tab') this.forget(tab);
       const page = reply.page;
       if (page === null || !isWebUrl(page.url)) return textReply(formatErrorText(code, reply.reason));
-      this.seen(job.key, page.url);
       if (!ERROR_PAGE_CODES.includes(code)) {
         tab.url = page.url;
         return textReply(formatErrorText(code, reply.reason));
@@ -490,7 +502,6 @@ export class BrowserService implements BrowserSource {
       this.forget(tab);
       return textReply(formatErrorText('no-tab'));
     }
-    this.seen(job.key, facts.url);
     const { call } = job;
     if (call.tool === 'browser_screenshot') {
       tab.url = facts.url;
@@ -503,9 +514,7 @@ export class BrowserService implements BrowserSource {
     if (call.tool === 'browser_read') {
       tab.url = facts.url;
       if (reply.read === null) return lost();
-      const read = readText(facts, reply.read, call.offset, call.find);
-      if (read.body !== '') this.tell(() => this.hooks.ledgerAdd(job.key, { text: read.body }));
-      return textReply(read.text);
+      return textReply(readText(facts, reply.read, call.offset, call.find));
     }
     const did = didFor(call, facts, refs);
     const offset = call.tool === 'browser_snapshot' ? call.offset : 0;
