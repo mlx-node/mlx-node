@@ -73,6 +73,8 @@ export interface PageAgent {
   walk(next: number): { walk: Walk; next: number };
   el(ref: number): Element | null;
   point(ref: number, next: number): PointResult;
+  /** As {@link point} at a point it gave, with no scroll: the target is still the element there. */
+  hits(ref: number, x: number, y: number, next: number): PointResult;
   type(ref: number, text: string): TypeResult;
   pageKey(key: PageKey): { done: 'focus' | 'submit' | 'keys' };
   quiet(ms: number, cap: number): Promise<boolean>;
@@ -898,14 +900,25 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     const right = Math.min(after.w, b.left + off.x + b.width);
     const bottom = Math.min(after.h, b.top + off.y + b.height);
     if (right <= left || bottom <= top) return { ok: false, error: 'hidden', target, next };
-    const x = (left + right) / 2;
-    const y = (top + bottom) / 2;
+    return pointAt(el, target, (left + right) / 2, (top + bottom) / 2);
+  }
+
+  function pointAt(el: Element, target: Target, x: number, y: number): PointResult {
     const hit = deepHit(x, y);
     if (hit === null) return { ok: false, error: 'hidden', target, next };
     if (within(el, hit) || isLabelOf(hit, el)) return { ok: true, x, y, target, next };
     const cover = coverOf(hit);
     const by = { ref: assign(cover), ...targetOf(cover) };
     return { ok: false, error: 'covered', by, target, next };
+  }
+
+  function hits(ref: number, x: number, y: number, start: number): PointResult {
+    next = Math.max(next, start);
+    const el = find(ref);
+    if (el === null) return { ok: false, error: 'gone', next };
+    const target = targetOf(el);
+    if (isDisabled(el)) return { ok: false, error: 'disabled', target, next };
+    return pointAt(el, target, x, y);
   }
 
   function fire(el: Element, type: 'input' | 'change', textValue: string | null): void {
@@ -1146,6 +1159,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     walk,
     el: find,
     point,
+    hits,
     type,
     pageKey,
     quiet,

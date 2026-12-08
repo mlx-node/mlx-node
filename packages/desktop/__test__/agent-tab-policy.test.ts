@@ -448,6 +448,139 @@ describe('screenshot of a covered tab', () => {
   });
 });
 
+/**
+ * A debugger like {@link fakeCdp} whose answers the test can hold: `hold(match)` keeps the next command `match` takes
+ * until the returned release runs. Each page agent install is a new document.
+ */
+function heldCdp(answers: { hits?: unknown } = {}) {
+  const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const holds: Array<{ match: (method: string, params: Record<string, unknown>) => boolean; until: Promise<void> }> =
+    [];
+  let docs = 0;
+  const point = { ok: true, x: 60, y: 20, target: { role: 'button', name: 'Go' }, next: 9 };
+  const answer = (method: string, params: Record<string, unknown>): unknown => {
+    if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+    if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+    if (method !== 'Runtime.evaluate') return {};
+    const expression = String(params.expression);
+    if (expression.includes('globalThis.__mlx =')) {
+      docs += 1;
+      return { result: { value: `doc-${docs}` } };
+    }
+    if (expression === '__mlx.info()') return { result: { value: { visibility: 'visible', dpr: 1 } } };
+    if (expression.startsWith('__mlx.walk(')) return { result: { value: { walk: WALK, next: 9 } } };
+    if (expression.startsWith('__mlx.point(')) return { result: { value: point } };
+    if (expression.startsWith('__mlx.hits(')) return { result: { value: answers.hits ?? point } };
+    if (expression.startsWith('__mlx.type(')) {
+      return { result: { value: { ok: true, picked: null, target: { role: 'textbox', name: 'Search' } } } };
+    }
+    return { result: { value: null } };
+  };
+  const cdp: Cdp = {
+    async send(method, params = {}) {
+      sent.push({ method, params });
+      const at = holds.findIndex((h) => h.match(method, params));
+      if (at !== -1) await holds.splice(at, 1)[0]!.until;
+      return answer(method, params);
+    },
+  };
+  const hold = (match: (method: string, params: Record<string, unknown>) => boolean): (() => void) => {
+    let release!: () => void;
+    holds.push({ match, until: new Promise((resolve) => (release = resolve)) });
+    return () => release();
+  };
+  const was = (method: string, type?: string): boolean =>
+    sent.some((s) => s.method === method && (type === undefined || s.params.type === type));
+  return { cdp, sent, hold, was };
+}
+
+const isInfo = (method: string, params: Record<string, unknown>): boolean =>
+  method === 'Runtime.evaluate' && params.expression === '__mlx.info()';
+
+describe('a click checks again right before the press', () => {
+  const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com' };
+
+  it('does not press when Stop lands while the page is asked for its visibility', async () => {
+    const { cdp, sent, hold, was } = heldCdp();
+    const release = hold(isInfo);
+    let gate: 'stopped' | null = null;
+    const acted = vi.fn();
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const control = fakeControl({ gate: () => gate, acted, next: 9 });
+    const pending = driver.run(click, control);
+    await vi.waitFor(() => expect(sent.some((s) => isInfo(s.method, s.params))).toBe(true));
+    gate = 'stopped';
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'stopped' });
+    expect(was('Input.dispatchMouseEvent', 'mousePressed')).toBe(false);
+    expect(acted).not.toHaveBeenCalled();
+  });
+
+  it('does not press on a new document that started while the mouse moved', async () => {
+    const { cdp, hold, was } = heldCdp();
+    const release = hold((method, params) => method === 'Input.dispatchMouseEvent' && params.type === 'mouseMoved');
+    let url = 'https://example.com/';
+    const driver = createDriver({ cdp, page: fakePage({ url: () => url }), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(click, fakeControl({ next: 9 }));
+    await vi.waitFor(() => expect(was('Input.dispatchMouseEvent', 'mouseMoved')).toBe(true));
+    driver.navigationStarted();
+    url = 'https://other.example/';
+    driver.message('Page.frameNavigated', { frame: { id: 'main' } });
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'page-changed' });
+    expect(was('Input.dispatchMouseEvent', 'mousePressed')).toBe(false);
+  });
+
+  it('does not press when the point no longer hits the target', async () => {
+    const covered = {
+      ok: false,
+      error: 'covered',
+      by: { ref: 9, role: 'button', name: 'Accept' },
+      target: { role: 'button', name: 'Go' },
+      next: 10,
+    };
+    const { cdp, was } = heldCdp({ hits: covered });
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(click, fakeControl({ next: 9 }))).toMatchObject({
+      ok: false,
+      code: 'not-clickable',
+      reason: 'covered by [e9] button "Accept"',
+    });
+    expect(was('Input.dispatchMouseEvent', 'mousePressed')).toBe(false);
+  });
+
+  it('does not press once the op is past its deadline', async () => {
+    const { cdp, sent, hold, was } = heldCdp();
+    const release = hold(isInfo);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const control = fakeControl({ next: 9 });
+    const pending = driver.run(click, control);
+    await vi.waitFor(() => expect(sent.some((s) => isInfo(s.method, s.params))).toBe(true));
+    control.deadline = Date.now() - 1;
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'timeout' });
+    expect(was('Input.dispatchMouseEvent', 'mousePressed')).toBe(false);
+  });
+
+  it('presses when nothing changed, and marks the act only then', async () => {
+    const { cdp, sent } = heldCdp();
+    const order: string[] = [];
+    const tracked: Cdp = {
+      send(method, params) {
+        if (method === 'Input.dispatchMouseEvent') order.push(String(params?.type));
+        return cdp.send(method, params);
+      },
+    };
+    const driver = createDriver({ cdp: tracked, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const reply = await driver.run(click, fakeControl({ next: 9, acted: () => order.push('acted') }));
+    expect(reply).toMatchObject({ ok: true, page: { target: { ref: 3, role: 'button', name: 'Go' } } });
+    expect(order).toEqual(['mouseMoved', 'acted', 'mousePressed', 'mouseReleased']);
+    expect(sent.findIndex((s) => String(s.params.expression).startsWith('__mlx.hits('))).toBeLessThan(
+      sent.findIndex((s) => s.params.type === 'mousePressed'),
+    );
+  });
+});
+
 type ReplyOf = (op: AgentTabOp, control: OpControl) => Promise<AgentTabReply>;
 
 const okReply = (): AgentTabReply => ({

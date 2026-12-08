@@ -358,6 +358,30 @@ describe('page agent point', () => {
     expect(agent.point(3, 4)).toEqual({ ok: false, error: 'gone', next: 4 });
   });
 
+  it('checks a measured point again with no scroll, and names a cover that came in front', () => {
+    const { agent, q, state } = page(
+      '<button data-box="10,2000,100,20">Go</button><div role="dialog" aria-label="Cookies"><button>Accept</button></div>',
+    );
+    const walked = agent.walk(1);
+    state.hit = q('button');
+    expect(agent.hits(1, 60, 20, walked.next)).toEqual({
+      ok: true,
+      x: 60,
+      y: 20,
+      target: { role: 'button', name: 'Go' },
+      next: walked.next,
+    });
+    expect(state.revealed).toEqual([]);
+    state.hit = q('div[role=dialog] button');
+    expect(agent.hits(1, 60, 20, walked.next)).toMatchObject({
+      ok: false,
+      error: 'covered',
+      by: { role: 'button', name: 'Accept' },
+    });
+    q('button').remove();
+    expect(agent.hits(1, 60, 20, walked.next)).toMatchObject({ ok: false, error: 'gone' });
+  });
+
   it('scrolls a target out of view to the middle first', () => {
     const { agent, q, state } = page('<button data-box="10,2000,100,20">Far</button>');
     agent.walk(1);

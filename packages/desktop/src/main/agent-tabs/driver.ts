@@ -278,6 +278,13 @@ interface Before {
   doc: string | null;
 }
 
+/** The document an op checked: the site of its grant, the page agent's document id, the navigation count. */
+interface Hold {
+  origin: string;
+  doc: string;
+  at: number;
+}
+
 interface Extra {
   target?: { ref: number; role: string; name: string } | null;
   picked?: string | null;
@@ -517,6 +524,15 @@ export function createDriver(deps: DriverDeps): Driver {
     return fail(code, reason, from, walked);
   }
 
+  /** Right before an input: why it must not go, or null. Nothing may wait between this check and the input. */
+  function recheck(hold: Hold, control: OpControl): AgentTabErrorCode | null {
+    const gate = control.gate();
+    if (gate !== null) return gate;
+    if (left(control) <= 0) return 'timeout';
+    const same = navigations === hold.at && world !== null && world.doc === hold.doc;
+    return same && originOf(page.url()) === hold.origin ? null : 'page-changed';
+  }
+
   async function key(name: BrowserKey, control: OpControl): Promise<void> {
     if (realKeyAllowed(name)) {
       const id = await control.focus();
@@ -617,18 +633,8 @@ export function createDriver(deps: DriverDeps): Driver {
     };
   }
 
-  /** The checks before acting on a ref: issued, same site as the grant, still there. */
-  async function aim(
-    ref: number,
-    origin: string,
-    from: Before,
-    control: OpControl,
-  ): Promise<AgentTabReply | { x: number; y: number; target: Target }> {
-    if (ref >= control.next) return failWithList('unknown-ref', null, from, control);
-    if (originOf(page.url()) !== origin) return failWithList('page-changed', null, from, control);
-    const point = await call<PointResult>(`__mlx.point(${ref}, ${control.next})`);
-    control.next = Math.max(control.next, point.next);
-    if (point.ok) return { x: point.x, y: point.y, target: point.target };
+  /** The reply for a point that does not hit its target. */
+  function missed(point: Exclude<PointResult, { ok: true }>, from: Before, control: OpControl) {
     if (point.error === 'gone') return failWithList('stale-ref', null, from, control);
     if (point.error === 'covered') {
       return failWithList('not-clickable', coveredText(point.by.ref, point.by.role, point.by.name), from, control);
@@ -636,30 +642,52 @@ export function createDriver(deps: DriverDeps): Driver {
     return failWithList('not-clickable', point.error, from, control);
   }
 
+  /** The checks before acting on a ref: issued, same site as the grant, still there; `doc` is the measured one. */
+  async function aim(
+    ref: number,
+    origin: string,
+    from: Before,
+    control: OpControl,
+  ): Promise<AgentTabReply | { x: number; y: number; target: Target; doc: string }> {
+    if (ref >= control.next) return failWithList('unknown-ref', null, from, control);
+    if (originOf(page.url()) !== origin) return failWithList('page-changed', null, from, control);
+    const point = await call<PointResult>(`__mlx.point(${ref}, ${control.next})`);
+    control.next = Math.max(control.next, point.next);
+    if (!point.ok) return missed(point, from, control);
+    if (world === null) return failWithList('page-changed', null, from, control);
+    return { x: point.x, y: point.y, target: point.target, doc: world.doc };
+  }
+
   async function click(ref: number, origin: string, control: OpControl): Promise<AgentTabReply> {
     const from = before();
     control.action('click', null);
+    const at = navigations;
     const aimed = await aim(ref, origin, from, control);
     if ('ok' in aimed) return aimed;
+    const hold: Hold = { origin, doc: aimed.doc, at };
+    const refuse = (why: AgentTabErrorCode): Promise<AgentTabReply> | AgentTabReply => {
+      hideHighlight();
+      return why === 'page-changed' ? failWithList(why, null, from, control) : fail(why, null, from);
+    };
     control.action('click', aimed.target.name === '' ? null : aimed.target.name);
     await highlight(ref);
     await sleep(HIGHLIGHT_BEFORE_MS);
-    const gate = control.gate();
-    if (gate !== null) {
-      hideHighlight();
-      return fail(gate, null, from);
-    }
-    if (originOf(page.url()) !== origin) {
-      hideHighlight();
-      return failWithList('page-changed', null, from, control);
-    }
     const info = await call<{ visibility: string }>('__mlx.info()');
-    control.acted();
-    const at = navigations;
+    let why = recheck(hold, control);
+    if (why !== null) return refuse(why);
     const mouse = { x: aimed.x, y: aimed.y, button: 'left', clickCount: 1 };
+    // A hidden guest never answers a mouse move; press and release still land.
+    if (info.visibility !== 'hidden') await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...mouse });
+    const last = await call<PointResult>(`__mlx.hits(${ref}, ${aimed.x}, ${aimed.y}, ${control.next})`);
+    control.next = Math.max(control.next, last.next);
+    why = recheck(hold, control);
+    if (why !== null) return refuse(why);
+    if (!last.ok) {
+      hideHighlight();
+      return missed(last, from, control);
+    }
+    control.acted();
     try {
-      // A hidden guest never answers a mouse move; press and release still land.
-      if (info.visibility !== 'hidden') await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...mouse });
       await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...mouse });
       await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...mouse });
     } catch (error) {
