@@ -18,6 +18,7 @@ import {
   CHAT_BROWSER_CALLS_PER_TURN_MAX,
   CHAT_PERMISSIONS_PER_TURN_MAX,
   browserActDeniedNote,
+  browserInteraction,
   decideBrowserPermission,
   decideChatPermission,
   type BrowserPermissionContext,
@@ -558,6 +559,23 @@ describe('the Chat ladder', () => {
     expect(decideBrowserPermission(open, facts())).toEqual({ kind: 'allow', origin: null });
     // An act with no page gets no card: the server answers no-tab.
     expect(decideBrowserPermission(click, facts({ origin: null }))).toEqual({ kind: 'allow', origin: null });
+  });
+
+  it('typing approval names a trailing key: fill-only, fill-then-Enter and fill-then-Tab cards differ', () => {
+    const textbox = { role: 'textbox', name: 'Message' };
+    const country = { role: 'combobox', name: 'Country', select: true as const };
+    for (const ask of ['act', 'type'] as const) {
+      const card = (press: 'Enter' | 'Tab' | null, ref: typeof textbox | typeof country | null = textbox) =>
+        browserInteraction('i1', 'c1', ask, SITE, { tool: 'browser_type', ref: 'e5', text: 'hi', press }, ref, []);
+      expect(card(null)).toMatchObject({ action: 'Type in "Message"', exact: 'hi' });
+      expect(card('Enter')).toMatchObject({
+        action: 'Type in "Message", then press Enter, which can send the form',
+        exact: 'hi',
+      });
+      expect(card('Tab')).toMatchObject({ action: 'Type in "Message", then press Tab to go to the next field' });
+      expect(card('Enter', null).action).toBe('Type in item e5, then press Enter, which can send the form');
+      expect(card('Enter', country).action).toBe('Pick "hi" in "Country", then press Enter, which can send the form');
+    }
   });
 });
 

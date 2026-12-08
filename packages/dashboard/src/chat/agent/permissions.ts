@@ -371,9 +371,16 @@ export function decideBrowserPermission(call: BrowserCall | null, ctx: BrowserPe
 /** A page name on a card, at most this many characters. */
 const BROWSER_NAME_MAX = 80;
 
+/** The key `browser_type` presses after the text, and what it does, as the card says it: Enter can submit at once. */
+const BROWSER_PRESS_WORDS: Readonly<Record<'Enter' | 'Tab', string>> = {
+  Enter: ', then press Enter, which can send the form',
+  Tab: ', then press Tab to go to the next field',
+};
+
 /**
- * The card of a browser call: its fixed words with the item's name from the newest list (`ref`), the exact address
- * (`open`) or typed text (`type`, and an act that types). Every text is redacted, with hidden characters shown.
+ * The card of a browser call: its fixed words with the item's name from the newest list (`ref`) and the key pressed
+ * after typing, the exact address (`open`) or typed text (`type`, and an act that types). Every text is redacted, with
+ * hidden characters shown.
  */
 export function browserInteraction(
   id: string,
@@ -402,6 +409,7 @@ export function browserInteraction(
         ref?.select === true
           ? `Pick "${shownCut(call.text, BROWSER_NAME_MAX, needles)}" in ${target}`
           : `Type in ${target}`;
+      if (call.press !== null) action += BROWSER_PRESS_WORDS[call.press];
       exact = shown(call.text);
       break;
     }
