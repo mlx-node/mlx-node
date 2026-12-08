@@ -2418,6 +2418,7 @@ export class ChatService {
       host.answerWeb(id, interactionId, input.web === 'deny' ? 'deny' : 'allow');
       return {};
     }
+    if ('browser' in input) throw ApiError.notFound('No such request.');
     if (conversation.info.mode === 'chat') throw ApiError.notFound('No such request.');
     if ('never' in input) return this.answerNever(conversation, interactionId, input.never);
     if ('mcp' in input) {

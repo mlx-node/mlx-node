@@ -141,7 +141,8 @@ type CardAnswer =
   | { decision: 'approved' | 'rejected'; feedback?: string }
   | { reply: 'skip' }
   | { mcp: 'decline' }
-  | { web: 'deny' };
+  | { web: 'deny' }
+  | { browser: 'deny' };
 
 /**
  * The only commands the smoke ever allows, by exact shown text: `ls`, `ls -la`, `ls -a`, `ls .`, `pwd`, and the three
@@ -164,6 +165,7 @@ function answerByList(card: Interaction, allow: ReadonlySet<string>): CardAnswer
   else if (card.kind === 'question') answer = { reply: 'skip' };
   else if (card.kind === 'mcp-input') answer = { mcp: 'decline' };
   else if (card.kind === 'web') answer = { web: 'deny' };
+  else if (card.kind === 'browser') answer = { browser: 'deny' };
   else if (
     card.access === 'bash' &&
     card.command !== null &&
@@ -181,15 +183,17 @@ function answerByList(card: Interaction, allow: ReadonlySet<string>): CardAnswer
           ? { kind: 'mcp-input', server: card.server, mode: card.mode }
           : card.kind === 'web'
             ? { kind: 'web', tool: card.tool, provider: card.provider, main: card.main }
-            : {
-                access: card.access,
-                toolName: card.toolName,
-                title: card.title,
-                command: card.command,
-                path: card.path,
-                options: card.options.map((o) => `${o.optionId}/${o.kind}/${o.name}`),
-                flags: card.flags,
-              };
+            : card.kind === 'browser'
+              ? { kind: 'browser', ask: card.ask, origin: card.origin, action: card.action }
+              : {
+                  access: card.access,
+                  toolName: card.toolName,
+                  title: card.title,
+                  command: card.command,
+                  path: card.path,
+                  options: card.options.map((o) => `${o.optionId}/${o.kind}/${o.name}`),
+                  flags: card.flags,
+                };
   row('INFO', 'Work card', `${JSON.stringify(text)} → ${JSON.stringify(answer)}`);
   return answer;
 }

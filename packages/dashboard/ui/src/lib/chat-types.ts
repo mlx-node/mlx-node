@@ -487,12 +487,29 @@ export interface WebInteraction extends AskBase {
   main: string | null;
   other: Array<{ name: string; value: string }>;
 }
+/**
+ * A browser call waits for the user. `act`: the first click, type or key on a site in this turn; Allow covers the site
+ * until the turn ends. `open` / `type`: an address to open or text to type after the conversation read mail; Allow
+ * covers that call, and on `type` also the site for the turn. Texts are the host's fixed words with page names,
+ * redacted and with hidden characters shown.
+ */
+export interface BrowserInteraction extends AskBase {
+  kind: 'browser';
+  ask: 'act' | 'open' | 'type';
+  /** `https://github.com`, `http://localhost:5173`. */
+  origin: string;
+  /** Fixed words: `Click "Sign in"`, `Type in "Email"`, `Pick "Korea" in "Country"`, `Press Enter`, `Open <url>`. */
+  action: string;
+  /** The exact address (`open`) or typed text (`type`, and `act` when the first act types); else null. */
+  exact: string | null;
+}
 export type Interaction =
   | PermissionInteraction
   | PlanInteraction
   | QuestionInteraction
   | McpInteraction
-  | WebInteraction;
+  | WebInteraction
+  | BrowserInteraction;
 
 /** Why the host refused one value of an MCP form; `n` is the bound a bound code names. */
 export type McpFieldError =

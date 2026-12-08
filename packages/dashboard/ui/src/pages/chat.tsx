@@ -2972,7 +2972,7 @@ export default function Chat(): ReactElement {
             onStatus={announce}
             onAnswer={(answer) => answerCard(card.id, answer)}
           />
-        ) : (
+        ) : card.kind === 'browser' ? null : (
           <PlanCard
             key={card.id}
             interaction={card}

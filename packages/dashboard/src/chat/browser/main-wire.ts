@@ -1,0 +1,189 @@
+/**
+ * The wire between the Control Panel's browser service and MAIN, which owns the agent tabs: one call per op over the
+ * utility process's parentPort, answered by one reply, plus tab state events from MAIN. Ops name refs as numbers and
+ * carry the origin a grant covered; replies carry raw page facts and the walk, which the Control Panel formats. The
+ * desktop's readers pin their constants to these. No imports: MAIN and the Control Panel both use it.
+ */
+
+/** Same as the remote call id cap. */
+export const AGENT_TAB_ID_MAX_CHARS = 128;
+/** MAIN's budget for one op of each class. */
+export const OP_BUDGET_MS = { open: 30_000, act: 20_000, look: 10_000, release: 2_000 } as const;
+/** The Control Panel's pending timer is the op budget plus this. */
+export const PANEL_WAIT_EXTRA_MS = 5_000;
+/** The broker's timer is the op budget plus this. */
+export const BROKER_WAIT_EXTRA_MS = 10_000;
+/** How long a call waits while the user has taken over the tab. */
+export const TAKE_OVER_WAIT_MS = 10 * 60_000;
+export const WALK_ITEMS_MAX = 3_000;
+export const WALK_SECTIONS_MAX = 500;
+export const READ_HTML_MAX_CHARS = 2_000_000;
+export const READ_TEXT_MAX_CHARS = 500_000;
+/** Raw JPEG bytes. */
+export const SHOT_MAX_BYTES = 1024 * 1024;
+/** All strings of one reply together. */
+export const REPLY_MAX_CHARS = 4_000_000;
+
+/** The keys an agent tab presses, as `browser_press` names them. */
+export const BROWSER_KEYS = [
+  'Enter',
+  'Escape',
+  'Tab',
+  'Shift+Tab',
+  'ArrowDown',
+  'ArrowUp',
+  'ArrowLeft',
+  'ArrowRight',
+  'PageDown',
+  'PageUp',
+  'Home',
+  'End',
+  'Backspace',
+  'Space',
+] as const;
+export type BrowserKey = (typeof BROWSER_KEYS)[number];
+
+export type AgentTabOp =
+  | { kind: 'open'; url: string }
+  | { kind: 'snapshot' }
+  | { kind: 'read' }
+  | { kind: 'screenshot' }
+  | { kind: 'scroll'; direction: 'down' | 'up' }
+  | { kind: 'back' }
+  | { kind: 'click'; ref: number; origin: string }
+  | { kind: 'type'; ref: number; text: string; press: 'Enter' | 'Tab' | null; origin: string }
+  | { kind: 'press'; key: BrowserKey; origin: string }
+  /** The request's owner ended: drop it; with no owners left the tab goes idle and the highlight goes off. */
+  | { kind: 'release' }
+  /** The session was deleted: close the tab and clear its data. */
+  | { kind: 'close' };
+
+export interface AgentTabRequest {
+  /** The agent session id (the conversation id), at most {@link AGENT_TAB_ID_MAX_CHARS} characters. */
+  conv: string;
+  mode: 'chat' | 'work';
+  /** The turn id of a turn or wake, or `run:<runId>`; at most 128 characters; `none` only for `close`. */
+  owner: string;
+  op: AgentTabOp;
+}
+
+/** Visible, below or above the visible area. */
+export type Pos = 'v' | 'b' | 'a';
+export type WalkItem =
+  | {
+      t: 'c';
+      ref: number;
+      role: string;
+      name: string;
+      hint: string | null;
+      states: string[];
+      value: string | null;
+      options: string[] | null;
+      more: number;
+      pos: Pos;
+      sec: number;
+    }
+  | { t: 'h'; level: number; text: string; pos: Pos; sec: number }
+  | { t: 'm'; role: 'alert' | 'status'; text: string; pos: Pos; sec: number }
+  /** A frame the walk did not read. */
+  | { t: 'f'; name: string; pos: Pos; sec: number };
+export interface Walk {
+  /** 16 hex characters, new for each document. */
+  doc: string;
+  /** CSS px. */
+  vw: number;
+  vh: number;
+  /** The name of the modal the items are limited to. */
+  modal: string | null;
+  /** The page had more than {@link WALK_ITEMS_MAX} items. */
+  cut: boolean;
+  /** Section 0 means none and is never listed. */
+  sections: { id: number; role: string; name: string | null }[];
+  items: WalkItem[];
+}
+
+export type PageEvent =
+  | { kind: 'alert' | 'confirm' | 'prompt'; text: string }
+  | { kind: 'window'; url: string; opened: boolean }
+  | { kind: 'download'; file: string }
+  | { kind: 'file-picker' }
+  | { kind: 'blocked'; url: string };
+export interface PageFacts {
+  url: string;
+  title: string;
+  loading: boolean;
+  newDocument: boolean;
+  urlChanged: boolean;
+  titleChanged: boolean;
+  target: { ref: number; role: string; name: string } | null;
+  /** The option label a type picked. */
+  picked: string | null;
+  pressed: 'Enter' | 'Tab' | null;
+  /** A back with no earlier page. */
+  stayed: boolean;
+  /** At most 8. */
+  events: PageEvent[];
+}
+
+export type AgentTabErrorCode =
+  | 'no-tab'
+  | 'unknown-ref'
+  | 'stale-ref'
+  | 'not-clickable'
+  | 'not-editable'
+  | 'no-option'
+  | 'blocked'
+  | 'load-failed'
+  | 'timeout'
+  | 'user-control'
+  | 'stopped'
+  | 'hidden'
+  | 'no-window'
+  | 'page-changed'
+  | 'failed';
+
+export type AgentTabReply =
+  | {
+      ok: true;
+      page: PageFacts;
+      walk: Walk | null;
+      read: { html: string; text: string } | null;
+      image: { data: string; width: number; height: number } | null;
+    }
+  | { ok: false; code: AgentTabErrorCode; reason: string | null; page: PageFacts | null; walk: Walk | null };
+
+export type AgentTabState = 'driving' | 'user' | 'stopped' | 'idle';
+
+export type AgentTabEvent = { conv: string; kind: 'state'; state: AgentTabState } | { conv: string; kind: 'closed' };
+
+/** MAIN's agent tabs as the dashboard runtime sees them; only the desktop app has them. */
+export type BrowserControl = {
+  call(id: string, request: AgentTabRequest): Promise<AgentTabReply>;
+  abort(id: string): void;
+  onEvent(listener: (event: AgentTabEvent) => void): () => void;
+};
+
+/** The parentPort envelopes, with exact keys. */
+export const BROWSER_CALL_TYPE = 'mlx-browser-call';
+export const BROWSER_REPLY_TYPE = 'mlx-browser-reply';
+export const BROWSER_EVENT_TYPE = 'mlx-browser-event';
+export const BROWSER_ABORT_TYPE = 'mlx-browser-abort';
+
+export interface BrowserCallEnvelope {
+  type: typeof BROWSER_CALL_TYPE;
+  id: string;
+  request: AgentTabRequest;
+}
+export interface BrowserReplyEnvelope {
+  type: typeof BROWSER_REPLY_TYPE;
+  id: string;
+  reply: AgentTabReply;
+}
+export interface BrowserEventEnvelope {
+  type: typeof BROWSER_EVENT_TYPE;
+  event: AgentTabEvent;
+}
+export interface BrowserAbortEnvelope {
+  type: typeof BROWSER_ABORT_TYPE;
+  id: string;
+}

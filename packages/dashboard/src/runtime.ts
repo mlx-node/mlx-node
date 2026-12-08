@@ -47,6 +47,7 @@ import type { EndpointReader } from './chat/agent/endpoint.js';
 import { needsLoginPath, resolveLoginPath } from './chat/agent/login-path.js';
 import type { AllowedRoot } from './chat/agent/roots.js';
 import { createMessage } from './chat/agent/select-model.js';
+import type { BrowserControl } from './chat/browser/main-wire.js';
 import { readGoogleClient, type GoogleClient } from './chat/gmail-account/oauth.js';
 import { KeyringGmailSecretStore, type GmailSecretStore } from './chat/gmail-account/secrets.js';
 import { GmailService } from './chat/gmail-account/service.js';
@@ -255,6 +256,8 @@ export interface DashboardRuntimeOptions {
   gmailControl?: (message: { action: 'open'; url: string } | { action: 'focus' }) => void;
   /** Remote access control handler in MAIN. Without it mutating `/api/remote/*` routes answer 503. */
   remoteControl?: RemoteControlHandler;
+  /** MAIN's agent tabs in Peek. Without it Chat and Work sessions get no `mlx_browser` server. */
+  browserControl?: BrowserControl;
 }
 
 /** One API call, addressed the way `fetch` would address it. */
