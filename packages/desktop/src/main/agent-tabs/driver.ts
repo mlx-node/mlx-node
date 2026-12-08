@@ -807,12 +807,26 @@ export function createDriver(deps: DriverDeps): Driver {
       return missed(last, from, control);
     }
     control.acted();
-    try {
-      await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...mouse });
-      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...mouse });
-    } catch (error) {
-      // A page handler that runs long holds the answer; the click went in.
-      if (!(error instanceof CdpTimeout)) throw error;
+    const acked = await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...mouse }).then(
+      () => true,
+      (error: unknown) => {
+        if (error instanceof CdpTimeout) return false;
+        throw error;
+      },
+    );
+    // The release pairs a press that went out, acked or not, while its document is the page: else the pointer stays
+    // down. A new document starts with none down, and must not get a lone release.
+    if (world !== null && world.doc === hold.doc) {
+      try {
+        await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...mouse });
+      } catch (error) {
+        // A click handler that runs long holds the release's answer; the click went in.
+        if (!(error instanceof CdpTimeout)) throw error;
+      }
+    }
+    if (!acked) {
+      hideHighlight();
+      return fail('timeout', null, from);
     }
     hideLater();
     await settle(at, control);

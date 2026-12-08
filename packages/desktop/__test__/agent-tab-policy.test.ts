@@ -653,6 +653,36 @@ describe('a click checks again right before the press', () => {
     expect(was('Input.dispatchMouseEvent', 'mousePressed')).toBe(false);
   });
 
+  const isPress = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed';
+
+  it('releases a press that timed out before its ack, and answers timeout, not a click', async () => {
+    vi.useFakeTimers();
+    const { cdp, sent, hold } = heldCdp();
+    hold(isPress);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(click, fakeControl({ next: 9 }));
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toMatchObject({ ok: false, code: 'timeout' });
+    const mouse = sent.filter((s) => s.method === 'Input.dispatchMouseEvent').map((s) => s.params.type);
+    expect(mouse).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+  });
+
+  it('sends no release into a new document that came while the press waited for its ack', async () => {
+    vi.useFakeTimers();
+    const { cdp, sent, hold } = heldCdp();
+    hold(isPress);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(click, fakeControl({ next: 9 }));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(sent.some((s) => isPress(s.method, s.params))).toBe(true);
+    driver.navigationStarted();
+    driver.message('Page.frameNavigated', { frame: { id: 'main' } });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toMatchObject({ ok: false, code: 'timeout' });
+    expect(sent.some((s) => s.params.type === 'mouseReleased')).toBe(false);
+  });
+
   it('presses when nothing changed, and marks the act only then', async () => {
     const { cdp, sent } = heldCdp();
     const order: string[] = [];
