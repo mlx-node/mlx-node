@@ -17,6 +17,7 @@ import {
   blockReason,
   type Cdp,
   captureWithin,
+  CLICK_ELSEWHERE_REASON,
   coveredText,
   createDriver,
   debuggerCdp,
@@ -505,9 +506,13 @@ function heldCdp(
     if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
     if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
     if (method === 'Page.getLayoutMetrics') {
-      return { cssVisualViewport: { pageX: 0, pageY: 0, clientWidth: 1000, clientHeight: 800 } };
+      const view = { pageX: 0, pageY: 0, clientWidth: 1000, clientHeight: 800 };
+      return { cssLayoutViewport: view, cssVisualViewport: view };
     }
     if (method === 'Page.captureScreenshot') return { data: 'AAAA' };
+    if (method === 'DOM.getNodeForLocation') return { backendNodeId: 1, frameId: 'main' };
+    if (method === 'DOM.resolveNode') return { object: { type: 'object', objectId: 'hit-1' } };
+    if (method === 'Runtime.callFunctionOn') return { result: { value: answers.hits ?? point } };
     if (method === 'DOM.describeNode') {
       return { node: { shadowRoots: (answers.shadowRoots ?? []).map((type) => ({ shadowRootType: type })) } };
     }
@@ -929,6 +934,154 @@ describe('a click checks again right before the press', () => {
   });
 });
 
+describe('C-1: a click goes only where Chromium hit tests the target, closed shadow roots included', () => {
+  /**
+   * A happy-dom page whose listed button "Pay" may hold `inner` in a closed shadow root, under the real page agent.
+   * The page agent's `elementFromPoint` stops at the host, as Chromium's does; `DOM.getNodeForLocation` is Chromium's
+   * own hit test and finds `truth(inner, host)`: an element, or null for a node in another site's frame, which this
+   * world cannot resolve. The page is scrolled by `scroll`.
+   */
+  function shadowTarget(
+    inner: string | null,
+    truth: (inner: Element | null, host: Element) => Element | null,
+    scroll = { x: 0, y: 0 },
+  ) {
+    const win = new Window({ url: 'https://example.com/' });
+    win.document.body.innerHTML = '<div role="button" aria-label="Pay" tabindex="0"></div>';
+    const host = win.document.querySelector('div') as unknown as Element;
+    let held: Element | null = null;
+    if (inner !== null) {
+      const root = (
+        host as unknown as { attachShadow(init: { mode: string }): { innerHTML: string; firstElementChild: Element } }
+      ).attachShadow({ mode: 'closed' });
+      root.innerHTML = inner;
+      held = root.firstElementChild;
+    }
+    const found = truth(held, host);
+    const measure: Measure = {
+      box: () => ({ left: 10, top: 10, width: 100, height: 20 }),
+      view: () => ({ w: 1000, h: 800, x: scroll.x, y: scroll.y }),
+      shown: () => true,
+      cursor: () => 'pointer',
+      at: () => host,
+      reveal: () => undefined,
+      scrolls: () => false,
+    };
+    let agent: PageAgent | null = null;
+    const objects = new Map<string, Element>();
+    const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const holds: Array<{ method: string; until: Promise<void> }> = [];
+    const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
+      sent.push({ method, params });
+      const at = holds.findIndex((h) => h.method === method);
+      if (at !== -1) await holds.splice(at, 1)[0]!.until;
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method === 'Page.getLayoutMetrics') {
+        const view = { pageX: scroll.x, pageY: scroll.y, clientWidth: 1000, clientHeight: 800 };
+        return { cssLayoutViewport: view, cssVisualViewport: view };
+      }
+      if (method === 'DOM.getNodeForLocation') return { backendNodeId: 41, frameId: found === null ? 'other' : 'main' };
+      if (method === 'DOM.resolveNode') {
+        if (found === null) return { object: { type: 'object', subtype: 'null' } };
+        objects.set('hit-1', found);
+        return { object: { type: 'object', objectId: 'hit-1' } };
+      }
+      if (method === 'Runtime.callFunctionOn') {
+        const self = objects.get(String(params.objectId));
+        const args = (params.arguments as Array<{ value: unknown }>).map((a) => a.value);
+        // oxlint-disable-next-line no-implied-eval -- runs MAIN's function on the page agent, as the isolated world does.
+        const fn = new Function('__mlx', `return (${String(params.functionDeclaration)});`)(agent) as (
+          ...a: unknown[]
+        ) => unknown;
+        return { result: { value: fn.apply(self, args) } };
+      }
+      if (method !== 'Runtime.evaluate') return {};
+      const expression = String(params.expression);
+      if (expression.includes('globalThis.__mlx =')) {
+        agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, PAGE_CAPS, measure);
+        return { result: { value: agent.doc } };
+      }
+      // oxlint-disable-next-line no-implied-eval -- runs MAIN's expression on the page agent, as the isolated world does.
+      const ran = new Function('__mlx', `return ${expression};`)(agent) as unknown;
+      const value = params.awaitPromise === true ? await ran : ran;
+      if (params.returnByValue === false) return { result: value === null ? { value: null } : { objectId: 'node-1' } };
+      return { result: { value } };
+    };
+    const cdp: Cdp = { send, sendNow: send, ready: async () => undefined };
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const hold = (method: string): (() => void) => {
+      let release!: () => void;
+      holds.push({ method, until: new Promise((resolve) => (release = resolve)) });
+      return () => release();
+    };
+    const pressed = (): boolean => sent.some((s) => s.params.type === 'mousePressed');
+    const index = (method: string, type?: string): number =>
+      sent.findIndex((s) => s.method === method && (type === undefined || s.params.type === type));
+    return { driver, sent, hold, pressed, index };
+  }
+
+  async function clickPay(page: ReturnType<typeof shadowTarget>, over: Partial<OpControl> = {}) {
+    const control = fakeControl();
+    expect(await page.driver.run(snapshot, control)).toMatchObject({ ok: true });
+    return page.driver.run(
+      { kind: 'click', ref: 1, origin: 'https://example.com' },
+      fakeControl({ next: control.next, ...over }),
+    );
+  }
+
+  for (const [kind, inner] of [
+    ['iframe', '<iframe title="Ad"></iframe>'],
+    ['frame', '<frame title="Ad"></frame>'],
+    ['embed', '<embed title="Ad">'],
+    ['object', '<object title="Ad"></object>'],
+  ] as const) {
+    it(`C-1: does not press into another site's ${kind} in a closed shadow root of the target, and names it`, async () => {
+      const page = shadowTarget(inner, (held) => held);
+      const reply = await clickPay(page);
+      expect(reply).toMatchObject({ ok: false, code: 'not-clickable', reason: 'covered by [e2] clickable "Ad"' });
+      expect(page.pressed()).toBe(false);
+      expect(page.sent.some((s) => s.method === 'Runtime.releaseObject' && s.params.objectId === 'hit-1')).toBe(true);
+    });
+  }
+
+  it("C-1: does not press on a node in another site's frame that this world cannot reach, and says why", async () => {
+    const page = shadowTarget('<div></div>', () => null);
+    const reply = await clickPay(page);
+    expect(reply).toMatchObject({ ok: false, code: 'not-clickable', reason: CLICK_ELSEWHERE_REASON });
+    expect(reply.ok ? null : reply.walk).not.toBeNull();
+    expect(page.pressed()).toBe(false);
+  });
+
+  it('C-1: presses a button of the target in its closed shadow root, after the hit test and at its point', async () => {
+    const page = shadowTarget('<button>Pay now</button>', (held) => held);
+    expect(await clickPay(page)).toMatchObject({ ok: true, page: { target: { ref: 1, role: 'button', name: 'Pay' } } });
+    const asked = page.index('DOM.getNodeForLocation');
+    expect(page.sent[asked]!.params).toEqual({ x: 60, y: 20, includeUserAgentShadowDOM: false });
+    expect(asked).toBeLessThan(page.index('Input.dispatchMouseEvent', 'mousePressed'));
+    expect(page.sent[page.index('Input.dispatchMouseEvent', 'mousePressed')]!.params).toMatchObject({ x: 60, y: 20 });
+  });
+
+  it('C-1: hit tests a plain button of a scrolled page at its document point and presses at that very spot', async () => {
+    const page = shadowTarget(null, (_held, host) => host, { x: 0, y: 150.5 });
+    expect(await clickPay(page)).toMatchObject({ ok: true });
+    expect(page.sent[page.index('DOM.getNodeForLocation')]!.params).toMatchObject({ x: 60, y: 171 });
+    expect(page.sent[page.index('Input.dispatchMouseEvent', 'mousePressed')]!.params).toMatchObject({ x: 60, y: 20.5 });
+  });
+
+  it('C-1: does not press when Stop lands while Chromium hit tests the point', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    const release = page.hold('DOM.getNodeForLocation');
+    let gate: 'stopped' | null = null;
+    const pending = clickPay(page, { gate: () => gate });
+    await vi.waitFor(() => expect(page.index('DOM.getNodeForLocation')).not.toBe(-1));
+    gate = 'stopped';
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'stopped' });
+    expect(page.pressed()).toBe(false);
+  });
+});
+
 describe('a key checks again right before it goes', () => {
   const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
   const typeEnter: AgentTabOp = { kind: 'type', ref: 3, text: 'cats', press: 'Enter', origin: 'https://example.com' };
@@ -1123,6 +1276,66 @@ describe('a real key goes only to a document of the page itself', () => {
   });
 });
 
+describe('C-4: the highlight keeps no handle on the page', () => {
+  /** A debugger like {@link heldCdp} whose page agent hands out the element handle `el-1`; `Overlay.highlightNode` fails when `broken`. */
+  function highlighting(broken: boolean) {
+    const held = heldCdp();
+    const cdp: Cdp = {
+      send(method, params = {}) {
+        if (method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.el(')) {
+          held.sent.push({ method, params });
+          return Promise.resolve({ result: { objectId: 'el-1' } });
+        }
+        if (method === 'Overlay.highlightNode' && broken) {
+          held.sent.push({ method, params });
+          return Promise.reject(new Error('Could not compute box model.'));
+        }
+        return held.cdp.send(method, params);
+      },
+      sendNow(method, params) {
+        return this.send(method, params);
+      },
+      ready: async () => undefined,
+    };
+    return { cdp, sent: held.sent };
+  }
+
+  for (const broken of [false, true]) {
+    it(`C-4: releases the element handle after ${broken ? 'a failed' : 'a'} highlight, and the click still goes`, async () => {
+      const { cdp, sent } = highlighting(broken);
+      const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+      const reply = await driver.run(
+        { kind: 'click', ref: 3, origin: 'https://example.com' },
+        fakeControl({ next: 9 }),
+      );
+      expect(reply).toMatchObject({ ok: true });
+      const lit = sent.findIndex((s) => s.method === 'Overlay.highlightNode');
+      const freed = sent.findIndex((s) => s.method === 'Runtime.releaseObject' && s.params.objectId === 'el-1');
+      expect(lit).not.toBe(-1);
+      expect(freed).toBeGreaterThan(lit);
+    });
+  }
+});
+
+describe('C-3: a page the user reloads after a crash', () => {
+  it('C-3: answers the page crashed until a new document commits, then a snapshot works in a new world', async () => {
+    const { cdp, sent } = heldCdp();
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run({ kind: 'snapshot' }, fakeControl())).toMatchObject({ ok: true });
+    driver.crashed();
+    expect(await driver.run({ kind: 'snapshot' }, fakeControl())).toMatchObject({
+      ok: false,
+      code: 'load-failed',
+      reason: 'the page crashed',
+    });
+    driver.navigationStarted();
+    driver.committed();
+    driver.loadStopped();
+    expect(await driver.run({ kind: 'snapshot' }, fakeControl())).toMatchObject({ ok: true, walk: WALK });
+    expect(sent.filter((s) => s.method === 'Page.createIsolatedWorld')).toHaveLength(2);
+  });
+});
+
 describe('a debugger that comes back', () => {
   const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
 
@@ -1272,6 +1485,13 @@ describe('a debugger that comes back', () => {
       sent.push({ method, params });
       if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
       if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method === 'Page.getLayoutMetrics') return { cssLayoutViewport: { pageX: 0, pageY: 0 } };
+      if (method === 'DOM.getNodeForLocation') return { backendNodeId: 1, frameId: 'main' };
+      if (method === 'DOM.resolveNode') return { object: { type: 'object', objectId: 'hit-1' } };
+      if (method === 'Runtime.callFunctionOn') {
+        const args = (params.arguments as Array<{ value: number }>).map((a) => a.value);
+        return { result: { value: agent!.hits(args[0]!, args[1]!, args[2]!, args[3]!, button) } };
+      }
       if (method !== 'Runtime.evaluate') return {};
       const expression = String(params.expression);
       if (expression.includes('globalThis.__mlx =')) {
@@ -1397,6 +1617,7 @@ function fakeDriver(run: ReplyOf): Driver {
     run,
     message: () => undefined,
     navigationStarted: () => undefined,
+    committed: () => undefined,
     loadStopped: () => undefined,
     event: () => undefined,
     blocked: () => undefined,
@@ -1994,6 +2215,39 @@ describe('agent tabs', () => {
     h.tabs.focusAnswer(asks()[2]!.ticket, asks()[2]!.id, true);
     await vi.waitFor(() => expect(holding.size).toBe(2));
     holding.get(asks()[2]!.id)!();
+    await third;
+  });
+
+  it('C-2: asks the SPA for no focus for a key whose tab was stopped while it waited for the window, and frees the wait', async () => {
+    const holding = new Map<string, () => void>();
+    const h = harness(async (op, control) => {
+      if (op.kind !== 'press') return okReply();
+      const id = await control.focus();
+      if (id === null) return control.gate() === null ? okReply() : failed(control.gate()!);
+      await new Promise<void>((resolve) => holding.set(id, resolve));
+      control.keyDone(id);
+      return okReply();
+    });
+    await h.call('t-a', open, 'a');
+    await h.call('t-b', open, 'b');
+    const enter: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+    const asks = (): Array<Extract<AgentTabMessage, { type: 'focus' }>> =>
+      h.sent.filter((m): m is Extract<AgentTabMessage, { type: 'focus' }> => m.type === 'focus');
+    const first = h.call('t-a', enter, 'a');
+    await vi.waitFor(() => expect(asks()).toHaveLength(1));
+    h.tabs.focusAnswer(asks()[0]!.ticket, asks()[0]!.id, true);
+    await vi.waitFor(() => expect(holding.size).toBe(1));
+    const second = h.call('t-b', enter, 'b');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    h.tabs.userAction(h.ticketOf('b')!, 'stop');
+    holding.get(asks()[0]!.id)!();
+    await first;
+    expect(await second).toMatchObject({ ok: false, code: 'stopped' });
+    expect(asks().filter((m) => m.ticket === h.ticketOf('b'))).toEqual([]);
+    const third = h.call('t-a', enter, 'a');
+    await vi.waitFor(() => expect(asks()).toHaveLength(2));
+    expect(asks()[1]!.ticket).toBe(h.ticketOf('a'));
+    h.tabs.focusAnswer(asks()[1]!.ticket, asks()[1]!.id, false);
     await third;
   });
 

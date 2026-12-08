@@ -567,12 +567,13 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
 
   function control(tab: Tab, turn: Turn, deadline: number): OpControl {
     const takeOvers = tab.takeOvers;
+    const gate = (): 'stopped' | 'user-control' | null => {
+      if (turn.aborted || tab.owners.stopped.has(turn.owner) || !tab.owners.owners.has(turn.owner)) return 'stopped';
+      if (tab.bound === null) return 'stopped';
+      return tab.owners.state === 'user' || tab.takeOvers !== takeOvers ? 'user-control' : null;
+    };
     return {
-      gate() {
-        if (turn.aborted || tab.owners.stopped.has(turn.owner) || !tab.owners.owners.has(turn.owner)) return 'stopped';
-        if (tab.bound === null) return 'stopped';
-        return tab.owners.state === 'user' || tab.takeOvers !== takeOvers ? 'user-control' : null;
-      },
+      gate,
       acted() {
         turn.acted = true;
       },
@@ -586,7 +587,8 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       async focus() {
         const free = await keyTurn();
         const ticket = tab.ticket;
-        if (ticket === null) {
+        // The wait for another tab's key may have outlived this op's control or budget: no focus moves for it then.
+        if (ticket === null || gate() !== null || Date.now() >= deadline) {
           free();
           return null;
         }
