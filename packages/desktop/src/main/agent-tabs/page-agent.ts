@@ -194,6 +194,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   const HINT_MAX = 48;
   const OPTIONS_SHOWN = 8;
   const FRAME_DEPTH_MAX = 2;
+  /** Elements that hold a document of their own: one {@link deepHit} stops at holds a document it could not check. */
+  const OPAQUE_TAGS = new Set(['iframe', 'frame', 'object', 'embed', 'fencedframe', 'portal']);
 
   const refOf = new WeakMap<Element, number>();
   const byRef = new Map<number, WeakRef<Element>>();
@@ -939,8 +941,10 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   function pointAt(el: Element, target: Target, x: number, y: number): PointResult {
     const hit = deepHit(x, y);
     if (hit === null) return { ok: false, error: 'hidden', target, next };
-    if (within(el, hit) || isLabelOf(hit, el)) return { ok: true, x, y, target, next };
-    const cover = coverOf(hit);
+    // A click there goes into the frame's own document, maybe another site's, even when the frame is inside the target.
+    const opaque = OPAQUE_TAGS.has(hit.localName);
+    if (!opaque && (within(el, hit) || isLabelOf(hit, el))) return { ok: true, x, y, target, next };
+    const cover = opaque ? hit : coverOf(hit);
     const by = { ref: assign(cover), ...targetOf(cover) };
     return { ok: false, error: 'covered', by, target, next };
   }
