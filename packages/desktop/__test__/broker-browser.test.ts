@@ -1,17 +1,27 @@
 /**
  * Agent tab calls through MAIN's Control Panel broker: a call runs only for the live child and its reply goes only
  * to that child; a child's exit aborts its ops and leaves every tab idle but kept; tab events reach the live child.
- * The last block runs the whole hop: the Control Panel's calls, the broker and MAIN's real tab manager.
+ * The last block runs the whole hop: the Control Panel's calls, the broker and MAIN's real tab manager, and for Stop
+ * also the host's own service and its socket.
  */
+
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
+import { callSignature } from '../../dashboard/src/chat/browser-host/broker.js';
+import { BrowserService } from '../../dashboard/src/chat/browser-host/service.js';
+import type { BrowserCall } from '../../dashboard/src/chat/browser/args.js';
+import { askBroker } from '../../dashboard/src/chat/browser/broker-client.js';
 import type {
   AgentTabEvent,
   AgentTabOp,
   AgentTabReply,
   AgentTabRequest,
 } from '../../dashboard/src/chat/browser/main-wire.js';
+import { parseBrowserResultText } from '../../dashboard/src/chat/browser/result-text.js';
 import {
   BROWSER_ABORT_MESSAGE,
   BROWSER_CALL_MESSAGE,
@@ -301,7 +311,16 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       ticket: () => (tickets++).toString(16).padStart(32, '0'),
       clear: async () => undefined,
     });
-    const h = harness(tabs);
+    /** Every request that reached MAIN's tab manager. */
+    const reached: AgentTabRequest[] = [];
+    const h = harness({
+      call: (id, request) => {
+        reached.push(request);
+        return tabs.call(id, request);
+      },
+      abort: (id) => tabs.abort(id),
+      childGone: () => tabs.childGone(),
+    });
     broker = createControlPanelBroker(h.deps, { restart: { backoffBaseMs: 10 } });
     broker.attach('win');
     /** The Control Panel of the newest child: its posts reach the broker, the broker's replies reach it. */
@@ -320,7 +339,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       }, 1);
       return { browser, heard, stop: () => clearInterval(pump) };
     };
-    return { h, sent, panel };
+    return { h, sent, panel, tabs, reached };
   }
 
   it('opens a tab and reads it, with state events back at the Control Panel', async () => {
@@ -373,5 +392,65 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
     expect(w.sent.filter((m) => m.type === 'state' && m.state === 'idle').length).toBeGreaterThan(0);
     expect(w.h.spawns[0]!.replies.map((r) => r.id)).toEqual(['b-1']);
     second.stop();
+  });
+  it('Stop stops an owner whose first call waited in MAIN; the host keeps it stopped until it ends; a new owner browses', async () => {
+    let hold: (() => void) | null = null;
+    const ran: string[] = [];
+    const w = world(async (op, control) => {
+      ran.push(op.kind);
+      if (op.kind === 'read' && hold === null) await new Promise<void>((resolve) => (hold = resolve));
+      const gate = control.gate();
+      return gate === null ? ok() : fail('stopped');
+    });
+    const p = w.panel();
+    const service = new BrowserService({
+      dir: join(mkdtempSync(join(tmpdir(), 'mlxbw-')), 'browser'),
+      control: p.browser.control,
+    });
+    try {
+      service.attach({
+        session: () => ({ conv: 'c1', images: false }),
+        allowsOpen: () => true,
+        ledgerAdd: () => undefined,
+        holdCap: () => undefined,
+      });
+      await service.fresh();
+      const key = service.issueKey('chat')!;
+      const ask = async (owner: string, call: BrowserCall): Promise<string | null> => {
+        service.grant(key, { tool: call.tool, sig: callSignature(call), origin: 'https://example.com', owner });
+        const parsed = parseBrowserResultText((await askBroker({ endpoint: service.endpoint, key }, call)).text);
+        return parsed === null ? null : parsed.kind === 'error' ? parsed.code : parsed.kind;
+      };
+      const atMain = (owner: string): number =>
+        w.reached.filter((r) => r.owner === owner && r.op.kind !== 'release').length;
+      const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
+
+      expect(await ask('t1', { tool: 'browser_open', url: 'https://example.com/' })).toBe('page');
+      const reading = ask('t1', { tool: 'browser_read', offset: 0, find: null });
+      await vi.waitFor(() => expect(hold).not.toBeNull());
+      // t1 ends while its read still runs in MAIN, so t2's first call waits there for the tab.
+      service.ownerEnded(key, 't1');
+      expect(await reading).toBe('stopped');
+      const first = ask('t2', snap);
+      await vi.waitFor(() => expect(atMain('t2')).toBe(1));
+      const ticket = w.sent.find((m) => m.type === 'open')!.ticket;
+      w.tabs.userAction(ticket, 'stop');
+      expect(await first).toBe('stopped');
+      await vi.waitFor(() => expect(p.heard).toContainEqual({ conv: 'c1', kind: 'stop' }));
+      hold!();
+
+      // The host answers t2 itself from now on: its calls no longer reach MAIN.
+      expect(await ask('t2', snap)).toBe('stopped');
+      expect(await ask('t3', snap)).toBe('page');
+      expect(await ask('t2', snap)).toBe('stopped');
+      expect(atMain('t2')).toBe(1);
+      expect(ran).toEqual(['open', 'read', 'snapshot']);
+
+      service.ownerEnded(key, 't2');
+      expect(await ask('t2', snap)).toBe('page');
+    } finally {
+      p.stop();
+      await service.close();
+    }
   });
 });
