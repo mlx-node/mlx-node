@@ -69,6 +69,9 @@ const JS_URL_PREFIXES = [
   // Gmail: Open in Gmail on a sent draft and Check in Gmail (Sent mail) of a draft whose delivery is unknown, in the
   // draft's account (`/mail/u/<address>/`): links the person opens, not requests.
   'https://mail.google.com/mail/u/',
+  // The browser tools' bad-request sentence (`browser-result-text.ts`), which the transcript parses: an example the
+  // model reads, not a request.
+  'https://example.com',
 ];
 
 function endsWith(name: string, suffix: string): boolean {

@@ -204,7 +204,7 @@ export function AgentBar({ view, live, nudge, rootRef, onTakeOver, onHandBack, o
               />
             </span>
           ) : null}
-          <span role="status" className="sr-only">
+          <span role="status" className={styles.srOnly}>
             {said}
           </span>
         </div>

@@ -5447,7 +5447,7 @@ export class AgentHost {
       if (decision.kind !== 'bypass' || browser.call === null) {
         return this.browserDecided(session, owner, req, decision, browser.call);
       }
-      const answer = await this.browserBypass(proc, session, owner, req, browser.call);
+      const answer = await this.browserAllowAll(proc, session, owner, req, browser.call);
       if (answer !== MOVED) return answer;
     }
     if (!this.asks(proc, session, owner)) return PERMISSION_CANCELLED;
@@ -5460,7 +5460,7 @@ export class AgentHost {
    * again after the write: anything but Bypass then (the mode moved, a mail read) ends the round `moved` and withdraws
    * the line.
    */
-  private async browserBypass(
+  private async browserAllowAll(
     proc: AgentProcess,
     session: HostSession,
     owner: Owner,
