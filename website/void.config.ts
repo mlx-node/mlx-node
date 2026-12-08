@@ -15,6 +15,9 @@ export default defineConfig({
   routing: {
     // Chromium sends the high-entropy hints (CPU) only to an origin that asked for them on an earlier page.
     headers: { '/*': ['Accept-CH: Sec-CH-UA-Platform, Sec-CH-UA-Arch, Sec-CH-UA-Bitness'] },
+    // Keeps each share card (routes/og) at the edge until the next deploy. A path with a dot (index.png) is cached
+    // only by a rule without "*": '/og/*' would render the card again on every request.
+    revalidate: { '/og/:card': 31536000, '/og/docs/:card': 31536000 },
   },
   inference: { build: 'node scripts/syntax-palette.mjs && vp build' },
   head: {
