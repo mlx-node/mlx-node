@@ -2265,9 +2265,10 @@ export class AgentHost {
   }
 
   /**
-   * The user's answer to a browser card (Chat or Work). `allow`: the call's grant, then `allow-once`; an `act` or `type`
-   * card of the conversation's own turn also allows its site until the owner ends. `deny`: `reject-once` with the note,
-   * so the turn goes on; an `act` card's site is refused for the rest of the owner's turn.
+   * The user's answer to a browser card (Chat or Work). `allow`: the call's grant, then `allow-once`; an `act` card of
+   * the conversation's own turn also allows its site until the owner ends (an `open` or `type` card covers only its
+   * own call). `deny`: `reject-once` with the note, so the turn goes on; an `act` card's site is refused for the rest
+   * of the owner's turn.
    */
   answerBrowser(sessionId: string, interactionId: string, choice: 'allow' | 'deny'): void {
     const session = this.sessions.get(sessionId);
@@ -2281,7 +2282,7 @@ export class AgentHost {
       return;
     }
     const kind = open.interaction.ask;
-    if (kind !== 'open' && !ask.helper) this.browserOwner(session, ask.owner).origins.set(ask.origin, 'allow');
+    if (kind === 'act' && !ask.helper) this.browserOwner(session, ask.owner).origins.set(ask.origin, 'allow');
     this.grantBrowser(session, ask.owner, ask.call, kind === 'open' ? null : ask.origin);
     this.settleInteraction(session, interactionId, ALLOW_ONCE_ANSWER, 'answered');
   }

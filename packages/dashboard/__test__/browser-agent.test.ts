@@ -717,6 +717,46 @@ describe('Chat browser turns', () => {
       await fake.close();
     }
   });
+
+  for (const mode of ['chat', 'work'] as const) {
+    it(`${mode}: Allow once on a typing card grants no site-wide consent; only the site card does`, async () => {
+      const { source, log } = fakeBrowser();
+      const steps = [
+        call('browser_type', { ref: 'e5', text: 'x' }),
+        call('browser_click', { ref: 'e3' }),
+        call('browser_press', { key: 'Enter' }),
+        ...END,
+      ];
+      const fake = await browserFake({
+        ...(mode === 'work' ? { mode, permission: { modeOf: () => 'ask' as const, watched: () => true } } : {}),
+        browser: source,
+        gmail: mailRead,
+        scenario: () =>
+          mode === 'work' ? scenario('work-always', [{ match: '', steps }]) : chatScenario([{ match: 'go', steps }]),
+      });
+      try {
+        const cwd = mode === 'work' ? { cwd: fake.project } : {};
+        const { sessionId } = await fake.host.createSession({ modelId: MODEL, ...cwd });
+        const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, ...cwd });
+        await cardCount(fake, 1);
+        expect(browserCard(fake, 0)).toMatchObject({ ask: 'type', exact: 'x' });
+        fake.host.answerBrowser(sessionId, browserCard(fake, 0).id, 'allow');
+        await cardCount(fake, 2);
+        expect(browserCard(fake, 1)).toMatchObject({ ask: 'act', origin: SITE, action: 'Click "Buy now"' });
+        fake.host.answerBrowser(sessionId, browserCard(fake, 1).id, 'allow');
+        expect((await turn.done).outcome).toBe('completed');
+        expect(fake.interactions).toHaveLength(2);
+        expect(answers(fake)).toEqual([ALLOW, ALLOW, ALLOW]);
+        expect(log.grants.map((g) => [g.tool, g.origin])).toEqual([
+          ['browser_type', SITE],
+          ['browser_click', SITE],
+          ['browser_press', SITE],
+        ]);
+      } finally {
+        await fake.close();
+      }
+    });
+  }
 });
 
 describe('Work browser turns', () => {
