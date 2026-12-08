@@ -657,6 +657,44 @@ describe('a refused act shows no page once Stop or a Take over came', () => {
   });
 });
 
+describe('the list after an op shows no page once Stop or a Take over came', () => {
+  const isWalk = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
+
+  it('answers user-control and no list for a back with no history when Take over lands while the list is read', async () => {
+    const { cdp, sent, hold } = heldCdp();
+    const release = hold(isWalk);
+    let gate: 'user-control' | null = null;
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run({ kind: 'back' }, fakeControl({ gate: () => gate, next: 9 }));
+    await vi.waitFor(() => expect(sent.some((s) => isWalk(s.method, s.params))).toBe(true));
+    gate = 'user-control';
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'user-control', walk: null });
+  });
+
+  it('keeps the done scroll but sends no list when Take over lands while the list is read', async () => {
+    const { cdp, sent, hold } = heldCdp();
+    const release = hold(isWalk);
+    let gate: 'user-control' | null = null;
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run({ kind: 'scroll', direction: 'down' }, fakeControl({ gate: () => gate, next: 9 }));
+    await vi.waitFor(() => expect(sent.some((s) => isWalk(s.method, s.params))).toBe(true));
+    gate = 'user-control';
+    release();
+    expect(await pending).toMatchObject({ ok: true, walk: null });
+  });
+
+  it('still sends the list after a scroll when nothing crossed it', async () => {
+    const { cdp } = heldCdp();
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run({ kind: 'scroll', direction: 'down' }, fakeControl({ next: 9 }))).toMatchObject({
+      ok: true,
+      walk: WALK,
+    });
+  });
+});
+
 describe("a read fits the Control Panel's reply limit", () => {
   it('cuts the HTML to the room a 1.6 million character address leaves, and keeps the text whole', async () => {
     const base = 'https://example.com/?';

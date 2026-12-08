@@ -733,13 +733,16 @@ export function createDriver(deps: DriverDeps): Driver {
       const code = netError(outcome);
       if (code !== 'ERR_ABORTED') return fail('load-failed', code, from);
     }
-    return ok(from, await walk(control));
+    return after(from, control);
   }
 
   async function back(control: OpControl): Promise<AgentTabReply> {
     const from = before();
     control.action('back', null);
-    if (!page.canGoBack()) return ok(from, await walk(control), { stayed: true });
+    if (!page.canGoBack()) {
+      const walked = await walk(control);
+      return overtaken(from, control) ?? ok(from, walked, { stayed: true });
+    }
     const to = page.backUrl();
     const verdict = to === null ? 'not-web' : classifyAgentNavigation(to, deps.mode());
     if (verdict !== 'allow') return fail('blocked', blockReason(verdict), from);
@@ -752,7 +755,7 @@ export function createDriver(deps: DriverDeps): Driver {
     page.goBack();
     await settle(at, control);
     if (blockedWhy !== null) return fail('blocked', blockReason(blockedWhy), from);
-    return ok(from, await walk(control));
+    return after(from, control);
   }
 
   async function scroll(direction: 'down' | 'up', control: OpControl): Promise<AgentTabReply> {
@@ -764,7 +767,13 @@ export function createDriver(deps: DriverDeps): Driver {
       return done.why === 'page-changed' ? failWithList(done.why, null, from, control) : fail(done.why, null, from);
     }
     await quiet(Math.min(QUIET_CAP_MS, left(control) - 500));
-    return ok(from, await walk(control));
+    return after(from, control);
+  }
+
+  /** The op is done; its list is left out when Stop or a Take over came, since the page may now be the user's. */
+  async function after(from: Before, control: OpControl, extra: Extra = {}): Promise<AgentTabReply> {
+    const walked = await walk(control);
+    return ok(from, control.gate() === null ? walked : null, extra);
   }
 
   /** A look that Stop or a Take over came during ends with that code: what it saw may be the user's page. */
@@ -899,7 +908,7 @@ export function createDriver(deps: DriverDeps): Driver {
     }
     hideLater();
     await settle(at, control);
-    return ok(from, await walk(control), { target: target(ref, aimed.target) });
+    return after(from, control, { target: target(ref, aimed.target) });
   }
 
   async function type(
@@ -936,7 +945,7 @@ export function createDriver(deps: DriverDeps): Driver {
     if (press !== null && (doc === null || (await key(press, { origin, doc, at }, control)) !== null)) pressed = null;
     hideLater();
     await settle(at, control);
-    return ok(from, await walk(control), { target: target(ref, typed.target), picked: typed.picked, pressed });
+    return after(from, control, { target: target(ref, typed.target), picked: typed.picked, pressed });
   }
 
   async function pressKey(name: BrowserKey, origin: string, control: OpControl): Promise<AgentTabReply> {
@@ -952,7 +961,7 @@ export function createDriver(deps: DriverDeps): Driver {
     if (why === 'page-changed') return failWithList(why, null, from, control);
     if (why !== null) return fail(why, null, from);
     await settle(at, control);
-    return ok(from, await walk(control));
+    return after(from, control);
   }
 
   async function runOp(op: AgentTabOp, control: OpControl): Promise<AgentTabReply> {
