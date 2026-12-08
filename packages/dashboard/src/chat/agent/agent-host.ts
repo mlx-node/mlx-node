@@ -213,7 +213,6 @@ import {
   causeOutcome,
   gmailCall,
   shellCommand,
-  SHOWN_COMMAND_MAX,
   showableWhole,
   shownCut,
   targetsWebTool,
@@ -922,8 +921,6 @@ interface BrowserAsk {
   call: BrowserCall;
   owner: string;
   origin: string;
-  /** A helper asks: its answer is never reused for another call. */
-  helper: boolean;
 }
 
 /** A workflow run the host holds; one object from its first `active` until it leaves the ended list. */
@@ -2269,10 +2266,9 @@ export class AgentHost {
   }
 
   /**
-   * The user's answer to a browser card (Chat or Work). `allow`: the call's grant, then `allow-once`; an `act` card of
-   * the conversation's own turn also allows its site until the owner ends (an `open` or `type` card covers only its
-   * own call). `deny`: `reject-once` with the note, so the turn goes on; an `act` card's site is refused for the rest
-   * of the owner's turn.
+   * The user's answer to a browser card (Chat or Work). `allow`: the call's grant, then `allow-once`; an `act` card
+   * also allows its site until the owner ends (an `open` or `type` card covers only its own call). `deny`:
+   * `reject-once` with the note, so the turn goes on; an `act` card's site is refused for the rest of the owner's turn.
    */
   answerBrowser(sessionId: string, interactionId: string, choice: 'allow' | 'deny'): void {
     const session = this.sessions.get(sessionId);
@@ -2286,7 +2282,7 @@ export class AgentHost {
       return;
     }
     const kind = open.interaction.ask;
-    if (kind === 'act' && !ask.helper) this.browserOwner(session, ask.owner).origins.set(ask.origin, 'allow');
+    if (kind === 'act') this.browserOwner(session, ask.owner).origins.set(ask.origin, 'allow');
     this.grantBrowser(session, ask.owner, ask.call, kind === 'open' ? null : ask.origin);
     this.settleInteraction(session, interactionId, ALLOW_ONCE_ANSWER, 'answered');
   }
@@ -5242,8 +5238,7 @@ export class AgentHost {
       gmailApprovals: session?.turn?.gmailApprovals ?? 0,
       browserApprovals:
         session === undefined || browserOwner === null ? 0 : (session.browserOwners.get(browserOwner)?.approvals ?? 0),
-      browser:
-        session === undefined || browserOwner === null ? null : this.browserFacts(session, browserOwner, 'ask', false),
+      browser: session === undefined || browserOwner === null ? null : this.browserFacts(session, browserOwner, 'ask'),
       mailRead,
       askBeforeWeb: this.opts.gmail?.asksBeforeWeb() ?? true,
       web: this.activeWebProviders(session?.web),
@@ -5315,17 +5310,11 @@ export class AgentHost {
   }
 
   /** The facts a browser call of `owner` is decided on, now. */
-  private browserFacts(
-    session: HostSession,
-    owner: string,
-    permission: PermissionMode,
-    helper: boolean,
-  ): BrowserPermissionContext {
+  private browserFacts(session: HostSession, owner: string, permission: PermissionMode): BrowserPermissionContext {
     const origin = this.opts.browser?.pageOrigin(session.id) ?? null;
     return {
       mode: this.mode,
       permission,
-      helper,
       mailAsk: this.requiresWebConsent(session),
       origin,
       originChoice: origin === null ? null : (session.browserOwners.get(owner)?.origins.get(origin) ?? null),
@@ -5370,7 +5359,7 @@ export class AgentHost {
       case 'deny': {
         const answer = canReject ? noteAnswer(REJECT_ONCE_OPTION_ID, decision.note) : null;
         if (answer === null) return PERMISSION_CANCELLED;
-        if (req.requester === null) this.opts.listener?.onWebDenied?.(session.id, decision.note);
+        this.opts.listener?.onWebDenied?.(session.id, decision.note);
         return answer;
       }
       case 'card':
@@ -5397,32 +5386,15 @@ export class AgentHost {
       call.tool === 'browser_click' || call.tool === 'browser_type'
         ? (this.opts.browser?.describeRef(session.id, call.ref) ?? null)
         : null;
-    const requester = req.requester;
     const interaction: BrowserInteraction = {
       ...browserInteraction(randomUUID(), req.toolCallId, ask, origin, call, ref, needles),
       openedAt: this.now(),
-      ...(requester === null
-        ? {}
-        : {
-            from: {
-              label: shownCut(requester.label, CARD_NAME_MAX, needles),
-              run:
-                requester.runId === null
-                  ? null
-                  : shownCut(session.runs.get(requester.runId)?.name ?? requester.runId, CARD_NAME_MAX, needles),
-              cwd:
-                folderKey(requester.cwd) === folderKey(session.cwd)
-                  ? null
-                  : shownCut(requester.cwd, SHOWN_COMMAND_MAX, needles),
-              child: requester.sessionId,
-            },
-          }),
     };
-    this.browserAsks.set(interaction, { call, owner: browserOwnerId(owner), origin, helper: requester !== null });
+    this.browserAsks.set(interaction, { call, owner: browserOwnerId(owner), origin });
     const turn = owner.kind === 'turn' ? owner.turn : null;
     if (turn !== null) this.holdCap(session, turn, true);
     const answered = this.openInteraction(session, interaction, PERMISSION_CANCELLED, owner, {
-      session: requester?.sessionId ?? session.id,
+      session: session.id,
       id: req.toolCallId,
     });
     return turn === null ? answered : answered.finally(() => this.holdCap(session, turn, false));
@@ -5445,13 +5417,9 @@ export class AgentHost {
       return deny ? { outcome: { outcome: 'selected', optionId: REJECT_ONCE_OPTION_ID } } : PERMISSION_CANCELLED;
     }
     const id = browserOwnerId(owner);
-    const helper = req.requester !== null;
     for (let round = 0; round < MODE_ROUNDS; round++) {
       if (!this.asks(proc, session, owner)) return PERMISSION_CANCELLED;
-      const decision = decideBrowserPermission(
-        browser.call,
-        this.browserFacts(session, id, this.modeOf(session.id), helper),
-      );
+      const decision = decideBrowserPermission(browser.call, this.browserFacts(session, id, this.modeOf(session.id)));
       if (decision.kind !== 'bypass' || browser.call === null) {
         return this.browserDecided(session, owner, req, decision, browser.call);
       }
@@ -5459,7 +5427,7 @@ export class AgentHost {
       if (answer !== MOVED) return answer;
     }
     if (!this.asks(proc, session, owner)) return PERMISSION_CANCELLED;
-    const decision = decideBrowserPermission(browser.call, this.browserFacts(session, id, 'ask', helper));
+    const decision = decideBrowserPermission(browser.call, this.browserFacts(session, id, 'ask'));
     return this.browserDecided(session, owner, req, decision, browser.call);
   }
 
@@ -5475,16 +5443,14 @@ export class AgentHost {
     req: PermissionRequest,
     call: BrowserCall,
   ): Promise<unknown> {
-    const requester = req.requester;
-    const elsewhere = requester !== null && folderKey(requester.cwd) !== folderKey(session.cwd);
     const ask: Ask = {
       proc,
       session,
       owner,
       req,
-      place: { cwd: elsewhere ? requester.cwd : session.cwd, home: this.opts.homeDir ?? homedir() },
-      callSession: requester?.sessionId ?? session.id,
-      elsewhere,
+      place: { cwd: session.cwd, home: this.opts.homeDir ?? homedir() },
+      callSession: session.id,
+      elsewhere: false,
     };
     const shown = showableWhole(req) ? { ...this.card(ask, null), options: [] } : null;
     const mark: AllowedMark = {
@@ -5494,7 +5460,6 @@ export class AgentHost {
       toolCallId: req.toolCallId,
       access: accessOf(req),
       card: shown,
-      ...childOf(session, ask.callSession),
     };
     const written = await this.writeLine(session, mark);
     if (!this.asks(proc, session, owner)) {
@@ -5502,10 +5467,7 @@ export class AgentHost {
       return PERMISSION_CANCELLED;
     }
     const id = browserOwnerId(owner);
-    const now = decideBrowserPermission(
-      call,
-      this.browserFacts(session, id, this.modeOf(session.id), requester !== null),
-    );
+    const now = decideBrowserPermission(call, this.browserFacts(session, id, this.modeOf(session.id)));
     if (!written || now.kind !== 'bypass') {
       if (written) this.withdraw(session, mark);
       return MOVED;

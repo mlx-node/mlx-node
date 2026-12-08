@@ -239,12 +239,6 @@ export class BrowserBroker {
     return true;
   }
 
-  /** Drops the unused grants of `owner`. */
-  revokeOwner(key: string, owner: string): void {
-    const session = this.keys.get(keyHash(key))?.session;
-    if (session !== undefined) session.grants = session.grants.filter((g) => g.owner !== owner);
-  }
-
   /** Stop or close for `owner`: until it ends, every call it makes answers `stopped` with `reason`. */
   stopOwner(key: string, owner: string, reason: string | null): void {
     this.keys.get(keyHash(key))?.session.stopped.set(owner, reason);

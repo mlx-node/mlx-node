@@ -333,7 +333,7 @@ function chatCtx(over: Partial<ChatPermissionContext> = {}): ChatPermissionConte
 }
 
 function facts(over: Partial<BrowserPermissionContext> = {}): BrowserPermissionContext {
-  return { mode: 'chat', permission: 'ask', helper: false, mailAsk: false, origin: SITE, originChoice: null, ...over };
+  return { mode: 'chat', permission: 'ask', mailAsk: false, origin: SITE, originChoice: null, ...over };
 }
 
 const OPTIONS = [

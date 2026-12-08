@@ -297,8 +297,6 @@ export interface BrowserPermissionContext {
   mode: ChatMode;
   /** Work: the conversation's permission mode now; Chat: `ask`. */
   permission: PermissionMode;
-  /** Work: a helper asks (`requester` set). */
-  helper: boolean;
   /** The conversation read mail and the Gmail setting asks before web calls. */
   mailAsk: boolean;
   /** The origin of the page the conversation's tab shows; null with no page. */
@@ -338,7 +336,7 @@ export function originHost(origin: string): string {
  * The policy of one browser call (SPEC 1.4). Reads (snapshot, read, scroll, screenshot) and `back` never ask. `open`
  * asks per call once the conversation read mail with "Ask before web" on; else the broker's address checks decide.
  * Acts (click, type, press): a site the owner refused is refused again with no card; after a mail read every `type`
- * asks; Work Bypass allows after its history line; a helper asks per call; the owner's first act on a site asks once.
+ * asks; Work Bypass allows after its history line; the owner's first act on a site asks once.
  * An act with no page gets no card: its server answers `no-tab`.
  */
 export function decideBrowserPermission(call: BrowserCall | null, ctx: BrowserPermissionContext): BrowserDecision {
@@ -364,7 +362,6 @@ export function decideBrowserPermission(call: BrowserCall | null, ctx: BrowserPe
   if (ctx.originChoice === 'deny') return { kind: 'deny', note: browserActDeniedNote(originHost(origin)) };
   if (ctx.mailAsk && call.tool === 'browser_type') return { kind: 'card', ask: 'type', origin };
   if (ctx.mode === 'work' && ctx.permission === 'bypass') return { kind: 'bypass', origin };
-  if (ctx.helper) return { kind: 'card', ask: 'act', origin };
   return ctx.originChoice === 'allow' ? { kind: 'allow', origin } : { kind: 'card', ask: 'act', origin };
 }
 
