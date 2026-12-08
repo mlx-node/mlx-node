@@ -127,6 +127,11 @@ export interface Driver {
   /** Turn on the CDP domains the ops use. */
   start(): Promise<void>;
   run(op: AgentTabOp, control: OpControl): Promise<AgentTabReply>;
+  /**
+   * The reply of the running op at its deadline, while the op goes on: a Stop or a Take over as {@link run} answers
+   * them, else `timeout`, which says so when the input went.
+   */
+  overdue(control: OpControl): AgentTabReply;
   /** A CDP event of the guest. */
   message(method: string, params: unknown): void;
   /** The main frame started a new document. */
@@ -296,6 +301,9 @@ export const KEY_ELSEWHERE_REASON = "the focus may be in another site's frame";
 /** The `reason:` of a click held back because Chromium's hit test found a node this world cannot reach. */
 export const CLICK_ELSEWHERE_REASON = "the click would land in another site's frame";
 
+/** The `reason:` of a `timeout` whose input went; the host's `BROWSER_ERROR_REASONS.timeout` holds the same words. */
+export const SENT_TIMEOUT_REASON = 'the step was sent, so it may have gone through';
+
 /** The `reason:` of a covered target, written the way the Control Panel reads it back. */
 export function coveredText(ref: number, role: string, name: string): string {
   const clean = cleanName(name);
@@ -387,6 +395,8 @@ export function createDriver(deps: DriverDeps): Driver {
   let highlightTimer: ReturnType<typeof setTimeout> | null = null;
   /** The running op's input went out. One op runs at a time: the tab manager starts the next once this one ends. */
   let inputSent = false;
+  /** The page as the running op found it. */
+  let opFrom: Before | null = null;
 
   function acted(control: OpControl): void {
     inputSent = true;
@@ -1113,9 +1123,11 @@ export function createDriver(deps: DriverDeps): Driver {
     },
     async run(op, control) {
       if (highlightTimer !== null) hideHighlight();
-      if (crashed && op.kind !== 'open') return fail('load-failed', 'the page crashed', null);
       inputSent = false;
+      opFrom = null;
+      if (crashed && op.kind !== 'open') return fail('load-failed', 'the page crashed', null);
       const from = before();
+      opFrom = from;
       let reply: AgentTabReply;
       try {
         reply = await runOp(op, control);
@@ -1125,6 +1137,10 @@ export function createDriver(deps: DriverDeps): Driver {
       }
       // Also the ways out that never ask the gate: blocked, load-failed, timeout, hidden.
       return overtaken(from, control) ?? reply;
+    },
+    overdue(control) {
+      const late = opFrom === null ? null : overtaken(opFrom, control);
+      return late ?? fail('timeout', inputSent ? SENT_TIMEOUT_REASON : null, null);
     },
     message(method, params) {
       const p = (params ?? {}) as Record<string, unknown>;

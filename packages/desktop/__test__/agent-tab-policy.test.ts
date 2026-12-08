@@ -32,6 +32,7 @@ import {
   netError,
   type OpControl,
   PAGE_CAPS,
+  SENT_TIMEOUT_REASON,
 } from '../src/main/agent-tabs/driver.js';
 import { KEY_TABLE, keyEvents, pageKeyOf, realKeyAllowed } from '../src/main/agent-tabs/keys.js';
 import * as limits from '../src/main/agent-tabs/limits.js';
@@ -1671,6 +1672,7 @@ function fakeDriver(run: ReplyOf): Driver {
     loadStopped: () => undefined,
     event: () => undefined,
     dropEvents: () => undefined,
+    overdue: () => ({ ok: false, code: 'timeout', reason: null, page: null, walk: null }),
     blocked: () => undefined,
     crashed: () => undefined,
     hideHighlight: () => undefined,
@@ -2422,6 +2424,124 @@ describe('S-2: what happens while the user has the tab never reaches the agent',
     bound.window('https://example.com/pop', true);
     release();
     expect(await look).toMatchObject({ ok: true, page: { events: [WINDOW] } });
+  });
+});
+
+describe('P-2: the deadline of an op whose input went keeps that it may have gone through', () => {
+  const isWalk = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
+  const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com' };
+  const START = {
+    url: 'https://example.com/',
+    title: 'Example',
+    loading: false,
+    newDocument: false,
+    urlChanged: false,
+    titleChanged: false,
+    target: null,
+    picked: null,
+    pressed: null,
+    stayed: false,
+    events: [],
+  };
+
+  /** `cdp` with every answer a second late, as on a slow page: a click's commands take most of its budget. */
+  function laggy(cdp: Cdp): Cdp {
+    const late = <T>(value: T): Promise<T> => new Promise((resolve) => setTimeout(() => resolve(value), 1_000));
+    return {
+      send: (method, params) => cdp.send(method, params).then(late),
+      sendNow: (method, params) => cdp.sendNow(method, params).then(late),
+      ready: () => cdp.ready(),
+    };
+  }
+
+  /**
+   * The tab manager over a real driver on a slow page. The click's press starts a navigation whose load the click
+   * waits for to the edge of its budget; the list it then reads is held past the deadline.
+   */
+  async function clickHeldPastPress() {
+    vi.useFakeTimers();
+    const h = harness();
+    h.setAutoAttach(false);
+    const held = heldCdp();
+    const at = { url: 'https://example.com/', title: 'Example' };
+    const driver = createDriver({
+      cdp: laggy(held.cdp),
+      page: fakePage({ url: () => at.url, title: () => at.title }),
+      mode: () => 'chat',
+      dark: () => false,
+    });
+    const opening = h.call('t1', open);
+    await vi.advanceTimersByTimeAsync(0);
+    const ticket = h.ticketOf()!;
+    h.tabs.takeTicket(ticket);
+    h.tabs.attach(
+      (p) => p === agentPartition('c1'),
+      () => driver,
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await opening).toMatchObject({ ok: true });
+    const release = held.hold(isWalk);
+    const deadline = Date.now() + limits.OP_BUDGET_MS.act;
+    let reply: AgentTabReply | null = null;
+    void h.call('t1', click).then((value) => {
+      reply = value;
+    });
+    for (let i = 0; i < 200 && !held.was('Input.dispatchMouseEvent', 'mousePressed'); i += 1) {
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    expect(held.was('Input.dispatchMouseEvent', 'mousePressed')).toBe(true);
+    driver.navigationStarted();
+    const walks = (): number => held.sent.filter((s) => isWalk(s.method, s.params)).length;
+    const before = walks();
+    for (let i = 0; i < 200 && walks() === before; i += 1) await vi.advanceTimersByTimeAsync(100);
+    expect(walks()).toBe(before + 1);
+    expect(Date.now()).toBeLessThan(deadline);
+    /** The user moves to their account; the deadline passes while the list is still held. */
+    const toAccount = (): void => {
+      at.url = 'https://example.com/account';
+      at.title = 'Your account';
+    };
+    const pastDeadline = async (): Promise<AgentTabReply | null> => {
+      await vi.advanceTimersByTimeAsync(deadline - Date.now() + 1);
+      return reply;
+    };
+    const unwind = async (): Promise<void> => {
+      release();
+      await vi.advanceTimersByTimeAsync(5_000);
+    };
+    return { h, ticket, toAccount, pastDeadline, unwind };
+  }
+
+  it('P-2: answers sent-stopped with the page it started on when Stop came while the list after the press was read', async () => {
+    const { h, ticket, toAccount, pastDeadline, unwind } = await clickHeldPastPress();
+    h.tabs.userAction(ticket, 'stop');
+    toAccount();
+    const reply = await pastDeadline();
+    expect(reply).toEqual({ ok: false, code: 'sent-stopped', reason: null, page: START, walk: null });
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    await unwind();
+  });
+
+  it('P-2: answers sent-taken-over with the page it started on when Take over came while the list after the press was read', async () => {
+    const { h, ticket, toAccount, pastDeadline, unwind } = await clickHeldPastPress();
+    h.tabs.userAction(ticket, 'take-over');
+    toAccount();
+    const reply = await pastDeadline();
+    expect(reply).toEqual({ ok: false, code: 'sent-taken-over', reason: null, page: START, walk: null });
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    await unwind();
+  });
+
+  it('P-2: answers timeout with the reason that the step was sent when nothing crossed it', async () => {
+    const { h, pastDeadline, unwind } = await clickHeldPastPress();
+    const reply = await pastDeadline();
+    expect(reply).toEqual({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON, page: null, walk: null });
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    await unwind();
+    const next = h.call('t1', snapshot);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await next).toMatchObject({ ok: true });
   });
 });
 
