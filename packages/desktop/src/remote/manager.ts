@@ -201,6 +201,8 @@ export interface RemoteManager {
   getRemoteEngineSnapshot(): RemoteEngineSnapshot | null;
   attachRemoteControlPort(port: RpcPort): boolean;
   refreshNetwork(): void;
+  /** Quit has begun, before {@link dispose}: the Cloudflare relay sends no new delete from now on. */
+  beginQuit(): void;
   dispose(): Promise<void>;
 }
 
@@ -1659,7 +1661,8 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     if (disposed || store === null || reply.hostId !== hostId) return;
     const before = store.getSavedHost(hostId)?.name;
     await store.renameSavedHost(hostId, reply.name).catch(() => false);
-    const relayChanged = await store.setHostRelay(hostId, reply.relay ?? null).catch(() => false);
+    const relayChanged =
+      reply.relay !== undefined && (await store.setHostRelay(hostId, reply.relay).catch(() => false));
     const kindChanged =
       reply.deviceKind !== undefined && (await store.setHostDeviceKind(hostId, reply.deviceKind).catch(() => false));
     const name = store.getSavedHost(hostId)?.name;
@@ -3459,6 +3462,10 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         mdnsBrowser.refresh();
       }
       emitState();
+    },
+
+    beginQuit(): void {
+      cloudflare?.beginQuit();
     },
 
     dispose(): Promise<void> {

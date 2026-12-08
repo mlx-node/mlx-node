@@ -513,6 +513,8 @@ function wire(): void {
       beginShutdown: () => {
         // Set before closing windows so their close handler allows a real exit.
         quitting = true;
+        // Before the settings flush: a Cloudflare turn off that goes on meanwhile must not send its delete.
+        remoteManager?.beginQuit();
         updates?.stop();
         agentUpdates?.stop();
         launchVisibility.beginShutdown();

@@ -4652,13 +4652,14 @@ describe('RemoteManager: through Cloudflare', () => {
     connect: (mode: 'remote-control' | 'remote-engine') => Promise<void>;
     /** Sets up Cloudflare on Mac Studio; resolves to the relay URL. */
     turnOnCloudflare: () => Promise<string>;
+    turnOffCloudflare: () => Promise<void>;
     /** Mac Studio stops sharing until the Air notices, then shares again on the same port. */
     dropOffLanOnce: () => Promise<void>;
     relayOfSaved: () => string | undefined;
   }
 
   /** Mac Studio shares Control on a fixed LAN port, without Cloudflare yet, and the Air pairs with it. */
-  async function pairOnLan(air: Partial<RemoteManagerOptions>): Promise<LanPair> {
+  async function pairOnLan(air: Partial<RemoteManagerOptions>, studioBox?: SecretBox): Promise<LanPair> {
     const api = createFakeCloudflare();
     const relay = await startFakeRelay({ hostKey: newRelayKey(), accessKey: newRelayKey() });
     cleanups.push(() => relay.close());
@@ -4680,6 +4681,7 @@ describe('RemoteManager: through Cloudflare', () => {
       getInferenceTarget: () => ({ url: sidecar.url, authToken: sidecar.authToken }),
       cloudflare: { fetch: api.fetch, apiBaseUrl: FAKE_API_BASE, env: {} },
       relayConnectSocket: viaRelay,
+      ...(studioBox !== undefined ? { secretBox: studioBox } : {}),
     });
     const client = await createPeerHarness('MacBook Air', bus, {
       cloudflare: { env: {} },
@@ -4701,6 +4703,10 @@ describe('RemoteManager: through Cloudflare', () => {
         expect(res.ok).toBe(true);
         await waitFor(() => studio.manager.getState().cloudflare.status === 'ready', 5_000, 'the relay to connect');
         return `https://${studio.manager.getState().cloudflare.hostName!}`;
+      },
+      turnOffCloudflare: async () => {
+        expect((await studio.manager.handleAction({ action: 'cloudflare-turn-off' })).ok).toBe(true);
+        expect(studio.manager.getState().cloudflare).toMatchObject({ status: 'not-set-up', setUp: false });
       },
       dropOffLanOnce: async () => {
         const sent = pings.calls.length;
@@ -4735,6 +4741,40 @@ describe('RemoteManager: through Cloudflare', () => {
     await lan.dropOffLanOnce();
     await waitFor(() => lan.air.manager.getState().active.status === 'connected', 3_000, 'the health poll to recover');
     await waitFor(() => lan.relayOfSaved() === relayUrl, 3_000, 'the saved host to hold the relay');
+  });
+
+  it("keeps the saved relay while the host cannot read the relay's keys, and drops it once the host turned the relay off", async () => {
+    let locked = false;
+    const keychain = createTestSecretBox();
+    const lan = await pairOnLan(
+      {},
+      {
+        ...keychain,
+        decrypt: (ciphertext) => {
+          if (locked) throw new Error('The keychain is locked.');
+          return keychain.decrypt(ciphertext);
+        },
+      },
+    );
+    const pingOnConnect = async (): Promise<void> => {
+      const sent = pings.calls.length;
+      await lan.connect('remote-control');
+      await settlePings();
+      expect(pings.calls.length).toBeGreaterThan(sent);
+      expect((await lan.air.manager.handleAction({ action: 'connect', payload: { mode: 'local' } })).ok).toBe(true);
+    };
+    const relayUrl = await lan.turnOnCloudflare();
+    await pingOnConnect();
+    expect(lan.relayOfSaved()).toBe(relayUrl);
+
+    locked = true;
+    await pingOnConnect();
+    expect(lan.relayOfSaved()).toBe(relayUrl);
+
+    locked = false;
+    await lan.turnOffCloudflare();
+    await pingOnConnect();
+    expect(lan.relayOfSaved()).toBeUndefined();
   });
 
   it('pings once more after a recovery that came while an older ping was in flight and then failed', async () => {
@@ -4849,5 +4889,29 @@ describe('RemoteManager: through Cloudflare', () => {
     expect(off.ok).toBe(true);
     expect(api.scripts.size).toBe(0);
     expect(studio.manager.getState().cloudflare).toMatchObject({ status: 'not-set-up', setUp: false });
+  });
+});
+
+describe('RemoteManager: quit start', () => {
+  it('sends no Cloudflare delete once quit has begun, before dispose, and keeps the relay', async () => {
+    const api = createFakeCloudflare();
+    const relay = await startFakeRelay({ hostKey: newRelayKey(), accessKey: newRelayKey() });
+    cleanups.push(() => relay.close());
+    api.onUpload = (upload) => relay.setKeyHashes(upload);
+    const studio = await createPeerHarness('Mac Studio', createMockMdnsBus(), {
+      cloudflare: { fetch: api.fetch, apiBaseUrl: FAKE_API_BASE, env: {} },
+      relayConnectSocket: (o) =>
+        connectRelaySocket({ ...o, url: relay.url, allowInsecure: true, wsOptions: NO_KEEPALIVE }),
+    });
+    await startHostSharing(studio, 'control', false);
+    expect((await studio.manager.handleAction({ action: 'cloudflare-set-up-token', token: 'cf-api-token' })).ok).toBe(
+      true,
+    );
+
+    studio.manager.beginQuit();
+    expect(await studio.manager.handleAction({ action: 'cloudflare-turn-off' })).toMatchObject({ ok: false });
+    expect(api.calls.filter((call) => call.method === 'DELETE')).toEqual([]);
+    expect(api.scripts.size).toBe(1);
+    expect(studio.manager.getState().cloudflare).toMatchObject({ setUp: true });
   });
 });

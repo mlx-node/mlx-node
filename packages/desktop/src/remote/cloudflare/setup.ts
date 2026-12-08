@@ -150,6 +150,11 @@ export type CloudflareCredentials = { auth: 'oauth'; oauth: CloudflareTokens } |
 export interface CloudflareCredentialSource {
   /** Credentials that work now, refreshing an OAuth sign-in near its end; null when only a new sign-in helps. */
   get(): Promise<CloudflareCredentials | null>;
+  /**
+   * The newest tokens of the saved sign-in, with no call to Cloudflare: rotated ones whose write failed, since the
+   * refresh token on disk is spent, else the ones in these secrets read from the store.
+   */
+  savedOAuth(secrets: CloudflareSecrets | null): CloudflareTokens | null;
 }
 
 /** The saved relay and its secrets, with the store revision they were read at. */
@@ -256,6 +261,12 @@ export function createCloudflareCredentials(opts: {
       }
       return await refreshing;
     },
+
+    savedOAuth(secrets: CloudflareSecrets | null): CloudflareTokens | null {
+      const pending = unwritten;
+      if (pending !== null && pending.into.revision === opts.store.getCloudflareRevision()) return pending.oauth;
+      return secrets?.oauth ?? null;
+    },
   };
 }
 
@@ -297,6 +308,8 @@ export interface CloudflareRelay {
   turnOff(): Promise<void>;
   /** Starts or stops the host connector for the current sharing mode; redeploys a relay of an older version. */
   sync(): void;
+  /** Quit has begun: from now on turn off sends no delete, and a first setup that stops leaves its Worker as at quit. */
+  beginQuit(): void;
   /**
    * Resolves once the revokes and token calls in flight are answered, at most {@link DISPOSE_DRAIN_MS} later, or
    * {@link ROTATION_DRAIN_MS} for a refresh of the saved sign-in and its write, and for a turn off whose delete was sent
@@ -618,18 +631,6 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
       accessKeySha256: sha256Hex(keys.accessKey),
       withMigration: !(sameScript && previous.deployedVersion !== null),
     };
-    try {
-      await uploadRelayScript(api, upload);
-    } catch (err) {
-      // The script is already there (an earlier install, or a deploy that stopped half way): its tag is applied.
-      if (
-        !(err instanceof CloudflareApiError && err.codes.includes(CODE_MIGRATION_TAG_MISMATCH) && upload.withMigration)
-      ) {
-        throw err;
-      }
-      check();
-      await uploadRelayScript(api, { ...upload, withMigration: false });
-    }
     const deleteOnce = (): Promise<'removed' | 'try-again' | 'refused'> =>
       deleteRelayScript(api, account.id, scriptName).then(
         () => 'removed' as const,
@@ -661,6 +662,32 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
       return new Error(lastError);
     };
     try {
+      try {
+        await uploadRelayScript(api, upload);
+      } catch (err) {
+        // The script is already there (an earlier install, or a deploy that stopped half way): its tag is applied.
+        if (
+          !(
+            err instanceof CloudflareApiError &&
+            err.codes.includes(CODE_MIGRATION_TAG_MISMATCH) &&
+            upload.withMigration
+          )
+        ) {
+          throw err;
+        }
+        check();
+        await uploadRelayScript(api, { ...upload, withMigration: false });
+      }
+    } catch (err) {
+      // Without an answer, or with a 5xx or an unreadable success, Cloudflare may have stored the upload.
+      const notStored =
+        err instanceof Cancelled ||
+        (err instanceof CloudflareApiError &&
+          ((err.status >= 400 && err.status < 500) || (err.status === 0 && err.kind !== 'network')));
+      if (!sameScript && !disposed && !notStored && !(await removeWorker())) throw workerLeft();
+      throw err;
+    }
+    try {
       check();
       await enableScriptSubdomain(api, account.id, scriptName);
       check();
@@ -679,7 +706,10 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
       auth: creds.auth,
     };
     try {
-      await keep(config, secretsFor(keys, creds), previousSecrets);
+      // A refresh whose write failed is the live grant, not the spent token still on disk.
+      const replaced =
+        previousSecrets === null ? null : { ...previousSecrets, oauth: credentials.savedOAuth(previousSecrets) };
+      await keep(config, secretsFor(keys, creds), replaced);
     } catch (err) {
       let failure = err;
       if (!sameScript && !disposed) {
@@ -915,12 +945,20 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     changed();
   };
 
-  /** A saved OAuth sign-in with no relay saved beside it, left by a forget whose secrets write failed. */
-  const orphanToken = (): string | null => {
+  /**
+   * Saved secrets with no relay saved beside them, left by a forget whose secrets write failed or by a turn off that
+   * could not read them, and the OAuth sign-in in them to end first; null for an API token.
+   */
+  const leftBehind = (): { token: string | null } | null => {
     if (opts.store.getCloudflareConfig() !== null) return null;
-    const oauth = opts.store.getCloudflareSecrets()?.oauth ?? null;
-    return oauth === null ? null : (oauth.refreshToken ?? oauth.accessToken);
+    const secrets = opts.store.getCloudflareSecrets();
+    if (secrets === null) return null;
+    const oauth = secrets.oauth;
+    return { token: oauth === null ? null : (oauth.refreshToken ?? oauth.accessToken) };
   };
+
+  /** A saved OAuth sign-in with no relay saved beside it. */
+  const orphanToken = (): string | null => leftBehind()?.token ?? null;
 
   /**
    * Ends an orphaned sign-in, then forgets it once Cloudflare has ended it. Never starts beside a save or forget, which
@@ -928,15 +966,17 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
    */
   const endOrphan = (): void => {
     if (disposed || busy || endingOrphan) return;
-    const token = orphanToken();
-    if (token === null) return;
+    const left = leftBehind();
+    if (left === null) return;
+    const { token } = left;
     endingOrphan = true;
     void track(
       (async () => {
         try {
-          if (!(await endSignIn(token))) return;
+          if (token !== null && !(await endSignIn(token))) return;
           await exclusive(async () => {
-            if (orphanToken() === token) await opts.store.setCloudflare(null, null);
+            const still = leftBehind();
+            if (still !== null && still.token === token) await opts.store.setCloudflare(null, null);
           });
         } finally {
           endingOrphan = false;
@@ -1101,7 +1141,10 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
         let closing: Set<Promise<unknown>> | undefined;
         try {
           const config = opts.store.getCloudflareConfig();
+          /** The saved sign-in to end, read before the delete: the keychain can refuse a read after it. */
           let ended: string | null = null;
+          /** The saved secrets could not be read: they stay sealed on disk until the left-behind cleanup can end them. */
+          let keepSecrets = false;
           let forget = true;
           if (config !== null) {
             // Nothing is forgotten here until Cloudflare has deleted the relay, or answers that it is gone.
@@ -1131,6 +1174,9 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
             }
             let deleted = false;
             if (held !== null) {
+              const secrets = opts.store.getCloudflareSecrets();
+              ended = credentials.savedOAuth(secrets)?.refreshToken ?? null;
+              keepSecrets = secrets === null;
               const removing = remove(held);
               try {
                 await removing;
@@ -1140,6 +1186,8 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
               }
             }
             if (!deleted) {
+              // No delete can follow once quit has begun, and a refresh answered at exit would spend the saved sign-in.
+              if (disposed) throw new Cancelled('cancelled');
               let saved: CloudflareCredentials | null;
               try {
                 saved = await savedCredentials();
@@ -1147,6 +1195,8 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
                 throw new Error(DELETE_FAILED_TEXT);
               }
               if (saved === null) throw signInFirst();
+              ended = saved.auth === 'oauth' ? saved.oauth.refreshToken : null;
+              keepSecrets = false;
               const removing = remove(saved);
               try {
                 await removing;
@@ -1155,14 +1205,13 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
                 throw new Error(DELETE_FAILED_TEXT);
               }
             }
-            ended = opts.store.getCloudflareSecrets()?.oauth?.refreshToken ?? null;
           } else {
             const orphan = orphanToken();
-            // Kept until Cloudflare has ended it: once forgotten, nothing could end it.
-            if (orphan !== null) forget = await endSignIn(orphan);
+            // Kept until Cloudflare has ended it: once forgotten, nothing could end it. One the keychain cannot read stays.
+            forget = orphan !== null ? await endSignIn(orphan) : opts.store.getCloudflareSecrets() !== null;
           }
           stopConnector();
-          if (forget) await opts.store.setCloudflare(null, null);
+          if (forget) await (keepSecrets ? opts.store.forgetCloudflareRelay() : opts.store.setCloudflare(null, null));
           lastError = null;
           needsSignIn = false;
           signInText = null;
@@ -1179,6 +1228,10 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     },
 
     sync,
+
+    beginQuit(): void {
+      disposed = true;
+    },
 
     dispose(): Promise<void> {
       if (drained === null) {

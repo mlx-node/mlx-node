@@ -1861,6 +1861,27 @@ export class RemoteStore {
     }
   }
 
+  /**
+   * Forgets this Mac's relay and keeps its sealed secrets, which the keychain cannot read now: once it can, their
+   * sign-in reads as left behind and is ended. A failure rejects with a {@link CloudflareWriteError}.
+   */
+  async forgetCloudflareRelay(): Promise<void> {
+    try {
+      await this._persistConfig(
+        (current) => {
+          const { cloudflare: _dropped, ...rest } = current;
+          return rest;
+        },
+        () => {
+          delete this._config.cloudflare;
+          this._cloudflareRevision += 1;
+        },
+      );
+    } catch (err) {
+      throw new CloudflareWriteError(err, { secrets: false, config: false });
+    }
+  }
+
   async removeSavedHost(hostId: string): Promise<boolean> {
     const idx = this._config.savedHosts.findIndex((host) => host.hostId === hostId);
     const hadHost = idx !== -1;

@@ -1022,6 +1022,60 @@ describe('relay dialer', () => {
     }
   });
 
+  it('shows the relay path of an earlier dial that gets through after a later one gave up during its direct try after a relay failure', async () => {
+    vi.useFakeTimers();
+    const pipe = (): Duplex => new Duplex({ read() {}, write: (_chunk, _encoding, callback) => callback() });
+    for (const giveUp of ['abort', 'deadline'] as const) {
+      const run = [giveUp];
+      let hold = false;
+      const relays: Array<{ resolve: (stream: Duplex) => void; reject: (err: Error) => void }> = [];
+      const directs: AbortSignal[] = [];
+      const dialer = createRemoteDialer({
+        isNearby: () => false,
+        relay: {
+          openStream: () =>
+            hold ? new Promise<Duplex>((resolve, reject) => relays.push({ resolve, reject })) : Promise.resolve(pipe()),
+          close: () => {},
+        },
+        connectDirect: (_host, _port, _timeoutMs, signal) => {
+          if (!hold) return Promise.reject(new Error('connect ECONNREFUSED'));
+          directs.push(signal!);
+          return new Promise<Duplex>((_resolve, reject) =>
+            signal!.addEventListener('abort', () => reject(new Error('Connection aborted')), { once: true }),
+          );
+        },
+      });
+      const route = { hostId: 'h', host: '192.168.1.20', port: 7878, relay: endpoint };
+      const secure = (stream: Duplex, path: string): Promise<string> => {
+        stream.destroy();
+        return Promise.resolve(path);
+      };
+      await expect(dialer.connect(route, 0, secure)).resolves.toBe('relay');
+      hold = true;
+      const earlier = track(dialer.connect(route, 0, secure));
+      const abort = new AbortController();
+      const later = track(
+        giveUp === 'abort' ? dialer.connect(route, 0, secure, abort.signal) : dialer.connect(route, 2_000, secure),
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect([run, relays.length, directs.length]).toEqual([run, 2, 0]);
+      relays[1]!.reject(new RelayConnectError('network', 'Relay connection closed'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect([run, directs.length, later.result]).toEqual([run, 1, null]);
+      if (giveUp === 'abort') abort.abort();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect([run, directs[0]!.aborted, (later.result as Error | null)?.message]).toEqual([
+        run,
+        true,
+        'Relay connection closed',
+      ]);
+      relays[0]!.resolve(pipe());
+      await vi.advanceTimersByTimeAsync(0);
+      expect([run, earlier.result, dialer.pathOf('h'), vi.getTimerCount()]).toEqual([run, 'relay', 'relay', 0]);
+      dialer.close();
+    }
+  });
+
   it('gives the direct retry after a cut probe the relay setup time when the dial has no deadline', async () => {
     vi.useFakeTimers();
     const pipe = (): Duplex => new Duplex({ read() {}, write: (_chunk, _encoding, callback) => callback() });

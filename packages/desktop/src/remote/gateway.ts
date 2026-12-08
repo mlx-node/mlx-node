@@ -147,8 +147,11 @@ export interface RemotePingResponse {
   scope: RemoteScope;
   pqGroup: string;
   engineRunning: boolean;
-  /** Present while the host has a relay; a reply without it means the host has none any more. */
-  relay?: RelayEndpoint;
+  /**
+   * The host's relay; null when it has none. Absent while it has one whose keys it cannot read now, so a client keeps
+   * the relay it saved: a client paired only through the relay would have no way back to learn it again.
+   */
+  relay?: RelayEndpoint | null;
   /** Absent from a host that does not send one (Portato 0.0.31). */
   deviceKind?: DeviceKind;
 }
@@ -628,9 +631,10 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
 
   const activeSockets = new Set<net.Socket>();
   const peerLabels = new WeakMap<object, string>();
-  const relayReplyField = (): { relay?: RelayEndpoint } => {
+  const relayReplyField = (): { relay?: RelayEndpoint | null } => {
     const relay = opts.getRelay?.() ?? null;
-    return relay === null ? {} : { relay: { url: relay.url, accessKey: relay.accessKey } };
+    if (relay !== null) return { relay: { url: relay.url, accessKey: relay.accessKey } };
+    return store.getCloudflareConfig() === null ? { relay: null } : {};
   };
   const deviceKindReplyField = (): { deviceKind?: DeviceKind } => {
     const deviceKind = opts.getDeviceKind?.();
@@ -2408,7 +2412,10 @@ export async function pingRemoteHost(opts: PingRemoteHostOptions): Promise<Remot
   ) {
     throw new Error('Remote host /remote/ping response is missing required fields');
   }
-  const relay = parseRelayField(parsed.relay);
+  const relay = parsed.relay === undefined || parsed.relay === null ? parsed.relay : parseRelayField(parsed.relay);
+  if (relay === null && parsed.relay !== null) {
+    throw new Error('Remote host /remote/ping response has a relay this Mac cannot use');
+  }
   const deviceKind = parseDeviceKindField(parsed.deviceKind);
   return {
     ok: true,
@@ -2417,7 +2424,7 @@ export async function pingRemoteHost(opts: PingRemoteHostOptions): Promise<Remot
     scope: parsed.scope,
     pqGroup: parsed.pqGroup,
     engineRunning: parsed.engineRunning,
-    ...(relay !== null ? { relay } : {}),
+    ...(relay !== undefined ? { relay } : {}),
     ...(deviceKind !== null ? { deviceKind } : {}),
     path: response.path,
   };

@@ -1641,6 +1641,89 @@ describe('Cloudflare account picker', () => {
     expect(rig.store.getCloudflareConfig()).toMatchObject({ scriptName: SCRIPT });
   });
 
+  it('once quit begins, before dispose, turn off sends no delete when the refresh of a held or saved sign-in answers', async () => {
+    for (const via of ['held', 'saved'] as const) {
+      const clock = { t: NOW };
+      const rig =
+        via === 'held'
+          ? (await heldSignIn(clock)).rig
+          : await startRig({
+              seed: seeded(
+                { auth: 'oauth' },
+                {
+                  apiToken: null,
+                  oauth: { accessToken: 'old-access', refreshToken: 'old-refresh', expiresAt: NOW + 30_000 },
+                },
+              ),
+              now: () => clock.t,
+            });
+      clock.t = via === 'held' ? NOW + 2 * 3_600_000 : NOW;
+      rig.api.scripts.set(SCRIPT, true);
+      rig.api.tokens = { access_token: 'oauth-access-2', refresh_token: 'oauth-refresh-2', expires_in: 3600 };
+      const refresh = rig.api.holdNext(`POST ${CLOUDFLARE_TOKEN_ENDPOINT}`);
+      cleanups.push(() => refresh.release());
+      const off = rig.cf.turnOff().then(
+        () => 'off',
+        (err: Error) => err.message,
+      );
+      await refresh.reached;
+      rig.cf.beginQuit();
+      refresh.release();
+      expect([via, await off]).toEqual([via, 'cancelled']);
+      await settle();
+      expect([via, rig.api.calls.filter((call) => call.method === 'DELETE')]).toEqual([via, []]);
+      expect([via, rig.api.scripts.has(SCRIPT)]).toEqual([via, true]);
+      expect([via, rig.store.getCloudflareConfig()]).toMatchObject([via, { scriptName: SCRIPT }]);
+      await rig.cf.dispose();
+      expect([via, revoked(rig)]).toEqual([via, via === 'held' ? ['oauth-refresh-2'] : []]);
+      if (via === 'saved') expect(rig.store.getCloudflareSecrets()?.oauth?.refreshToken).toBe('oauth-refresh-2');
+    }
+  });
+
+  it('once quit begins, turn off whose held refresh fails does not refresh the saved sign-in it can no longer delete with', async () => {
+    const clock = { t: NOW };
+    const rig = await startRig({
+      seed: seeded(
+        { auth: 'oauth' },
+        {
+          apiToken: null,
+          oauth: { accessToken: 'saved-access', refreshToken: 'saved-refresh', expiresAt: NOW + 3_600_000 },
+        },
+      ),
+      loopbackPort: 0,
+      now: () => clock.t,
+    });
+    rig.api.subdomain = 'alice';
+    rig.api.scripts.set(SCRIPT, true);
+    rig.api.failNext(`PUT /accounts/${FAKE_ACCOUNT.id}/workers/scripts/${SCRIPT}`, 500, [10013]);
+    await browserSignIn(rig);
+    await vi.waitFor(() => expect(rig.cf.getState().status).toBe('error'));
+    clock.t = NOW + 2 * 3_600_000;
+    rig.api.tokens = { access_token: 'saved-access-2', refresh_token: 'saved-refresh-2', expires_in: 3600 };
+    const refresh = rig.api.holdNext(`POST ${CLOUDFLARE_TOKEN_ENDPOINT}`);
+    cleanups.push(() => refresh.release());
+    const off = rig.cf.turnOff().then(
+      () => 'off',
+      (err: Error) => err.message,
+    );
+    await refresh.reached;
+    rig.cf.beginQuit();
+    rig.api.failNextToken('server_error');
+    refresh.release();
+    expect(await off).toBe('cancelled');
+    await settle();
+    const tokenCalls = rig.api.calls.filter((call) => call.path === CLOUDFLARE_TOKEN_ENDPOINT);
+    expect(tokenCalls.map((call) => call.form?.get('refresh_token') ?? call.form?.get('grant_type'))).toEqual([
+      'authorization_code',
+      'oauth-refresh-1',
+    ]);
+    expect(rig.api.calls.filter((call) => call.method === 'DELETE')).toEqual([]);
+    expect(rig.store.getCloudflareSecrets()?.oauth?.refreshToken).toBe('saved-refresh');
+    expect(rig.store.getCloudflareConfig()).toMatchObject({ scriptName: SCRIPT });
+    await rig.cf.dispose();
+    expect(revoked(rig)).toEqual(['oauth-refresh-1']);
+  });
+
   it('on quit after turn off sent its delete, waits for the revoke it ends with, saved or held, at most ROTATION_DRAIN_MS', async () => {
     for (const ending of ['saved', 'held'] as const) {
       const rig =
@@ -2453,6 +2536,224 @@ describe('Cloudflare sign-in that is never saved', () => {
     await rig.cf.dispose();
   });
 
+  it('ends the saved sign-in it read before the delete when the keychain locks while the delete runs: saved, refreshed by turn off, or held', async () => {
+    for (const via of ['saved', 'refreshed', 'held'] as const) {
+      const keychain = { reads: true };
+      const box = reversingSecretBox();
+      const rig = await startRig({
+        seed: seeded(
+          { auth: 'oauth' },
+          {
+            apiToken: null,
+            oauth: {
+              accessToken: 'old-access',
+              refreshToken: 'old-refresh',
+              expiresAt: NOW + (via === 'refreshed' ? 30_000 : 3_600_000),
+            },
+          },
+        ),
+        loopbackPort: 0,
+        secretBox: {
+          ...box,
+          decrypt: (ciphertext) => {
+            if (!keychain.reads) throw new Error('keychain locked');
+            return box.decrypt(ciphertext);
+          },
+        },
+      });
+      rig.api.subdomain = 'alice';
+      rig.api.scripts.set(SCRIPT, true);
+      if (via === 'held') {
+        rig.api.failNext(`PUT /accounts/${FAKE_ACCOUNT.id}/workers/scripts/${SCRIPT}`, 500, [10013]);
+        await browserSignIn(rig);
+        await vi.waitFor(() => expect(rig.cf.getState().status).toBe('error'));
+      }
+      const remove = rig.api.holdNext('DELETE ');
+      cleanups.push(() => remove.release());
+      const off = rig.cf.turnOff();
+      await remove.reached;
+      keychain.reads = false;
+      remove.release();
+      await off;
+      const ends = { saved: ['old-refresh'], refreshed: ['oauth-refresh-1'], held: ['old-refresh', 'oauth-refresh-1'] }[
+        via
+      ];
+      await vi.waitFor(() => expect([via, revoked(rig)]).toEqual([via, ends]));
+      expect([via, rig.api.scripts.has(SCRIPT), rig.store.getCloudflareConfig()]).toEqual([via, false, null]);
+      keychain.reads = true;
+      expect([via, rig.store.getCloudflareSecrets()]).toEqual([via, null]);
+      await rig.cf.dispose();
+      expect([via, revoked(rig)]).toEqual([via, ends]);
+    }
+  });
+
+  it('keeps a saved sign-in the keychain cannot read on disk when a new sign-in turns the relay off, then ends and removes it once the keychain reads it: at sync or at launch', async () => {
+    for (const when of ['sync', 'launch'] as const) {
+      const keychain = { reads: false };
+      const box = reversingSecretBox();
+      const rig = await startRig({
+        seed: seeded(
+          { auth: 'oauth' },
+          {
+            apiToken: null,
+            oauth: { accessToken: 'old-access', refreshToken: 'old-refresh', expiresAt: NOW + 3_600_000 },
+          },
+        ),
+        loopbackPort: 0,
+        secretBox: {
+          ...box,
+          decrypt: (ciphertext) => {
+            if (!keychain.reads) throw new Error('keychain locked');
+            return box.decrypt(ciphertext);
+          },
+        },
+      });
+      rig.api.subdomain = 'alice';
+      rig.api.scripts.set(SCRIPT, true);
+      await browserSignIn(rig);
+      await vi.waitFor(() => expect(rig.cf.getState()).toMatchObject({ status: 'error', error: KEYS_UNREADABLE }));
+
+      await rig.cf.turnOff();
+      await vi.waitFor(() => expect([when, revoked(rig)]).toEqual([when, ['oauth-refresh-1']]));
+      expect([when, deletesThenRevokes(rig)]).toEqual([when, ['Bearer oauth-access-1', 'revoke']]);
+      expect([when, rig.api.scripts.has(SCRIPT), rig.store.getCloudflareConfig()]).toEqual([when, false, null]);
+      expect([when, rig.cf.getState()]).toMatchObject([when, { status: 'not-set-up', setUp: false, error: null }]);
+      await rig.cf.turnOff();
+      rig.cf.sync();
+      await settle();
+      await rig.store.flush();
+      const sealed = JSON.parse(await readFile(join(rig.storeDir, 'secrets.json'), 'utf8')) as {
+        cloudflare?: { data: string };
+      };
+      const grant = JSON.parse(box.decrypt(Buffer.from(sealed.cloudflare?.data ?? '', 'base64'))) as CloudflareSecrets;
+      expect([when, grant.oauth?.refreshToken, revoked(rig)]).toEqual([when, 'old-refresh', ['oauth-refresh-1']]);
+
+      keychain.reads = true;
+      let store = rig.store;
+      if (when === 'sync') {
+        rig.cf.sync();
+      } else {
+        await rig.cf.dispose();
+        store = (await startRig({ after: rig, reopen: true })).store;
+      }
+      await vi.waitFor(() => expect([when, store.getCloudflareSecrets()]).toEqual([when, null]));
+      expect([when, revoked(rig)]).toEqual([when, ['oauth-refresh-1', 'old-refresh']]);
+      await store.flush();
+      const reopened = await openRemoteStore({ dir: rig.storeDir, secretBox: reversingSecretBox() });
+      expect([when, reopened.getCloudflareConfig(), reopened.getCloudflareSecrets()]).toEqual([when, null, null]);
+    }
+  });
+
+  it('removes a saved API token the keychain could not read when a new sign-in turned the relay off, once the keychain reads it: at sync or at launch', async () => {
+    for (const when of ['sync', 'launch'] as const) {
+      const keychain = { reads: false };
+      const box = reversingSecretBox();
+      const rig = await startRig({
+        seed: seeded(),
+        loopbackPort: 0,
+        secretBox: {
+          ...box,
+          decrypt: (ciphertext) => {
+            if (!keychain.reads) throw new Error('keychain locked');
+            return box.decrypt(ciphertext);
+          },
+        },
+      });
+      rig.api.subdomain = 'alice';
+      rig.api.scripts.set(SCRIPT, true);
+      await browserSignIn(rig);
+      await vi.waitFor(() => expect(rig.cf.getState()).toMatchObject({ status: 'error', error: KEYS_UNREADABLE }));
+      await rig.cf.turnOff();
+      expect([when, rig.api.scripts.has(SCRIPT), rig.store.getCloudflareConfig()]).toEqual([when, false, null]);
+      await vi.waitFor(() => expect([when, revoked(rig)]).toEqual([when, ['oauth-refresh-1']]));
+
+      keychain.reads = true;
+      expect([when, rig.store.getCloudflareSecrets()?.apiToken]).toEqual([when, 'cf-api-token']);
+      let store = rig.store;
+      if (when === 'sync') {
+        rig.cf.sync();
+      } else {
+        await rig.cf.dispose();
+        store = (await startRig({ after: rig, reopen: true })).store;
+      }
+      await vi.waitFor(() => expect([when, store.getCloudflareSecrets()]).toEqual([when, null]));
+      await store.flush();
+      const reopened = await openRemoteStore({ dir: rig.storeDir, secretBox: reversingSecretBox() });
+      expect([when, reopened.getCloudflareConfig(), reopened.getCloudflareSecrets()]).toEqual([when, null, null]);
+      expect([when, revoked(rig)]).toEqual([when, ['oauth-refresh-1']]);
+    }
+  });
+
+  it('ends the refreshed saved sign-in whose write failed, not the spent one on disk, when a new sign-in replaces it', async () => {
+    const writes = { fail: 0 };
+    const rig = await startRig({
+      seed: seeded(
+        { auth: 'oauth' },
+        { apiToken: null, oauth: { accessToken: 'old-access', refreshToken: 'old-refresh', expiresAt: NOW + 30_000 } },
+      ),
+      loopbackPort: 0,
+      writePrivateFile: async (file, content) => {
+        if (writes.fail > 0 && file.endsWith('secrets.json')) {
+          writes.fail -= 1;
+          throw new Error('disk full');
+        }
+        await atomicWritePrivateFile(file, content);
+      },
+    });
+    rig.api.subdomain = 'alice';
+    rig.api.scripts.set(SCRIPT, true);
+    rig.api.tokens = { access_token: 'rot-access', refresh_token: 'rot-refresh', expires_in: 3600 };
+    writes.fail = 1;
+    await expect(rig.cf.retry()).rejects.toThrow('disk full');
+    expect(rig.store.getCloudflareSecrets()?.oauth?.refreshToken).toBe('old-refresh');
+
+    rig.api.tokens = { access_token: 'oauth-access-1', refresh_token: 'oauth-refresh-1', expires_in: 3600 };
+    await browserSignIn(rig);
+    await vi.waitFor(() => expect(rig.store.getCloudflareSecrets()?.oauth?.refreshToken).toBe('oauth-refresh-1'));
+    await vi.waitFor(() => expect(revoked(rig)).toEqual(['rot-refresh']));
+    await rig.cf.dispose();
+    expect(revoked(rig)).toEqual(['rot-refresh']);
+  });
+
+  it('ends the refreshed saved sign-in whose write failed, not the spent one on disk, when a held sign-in turns the relay off', async () => {
+    const writes = { fail: 0 };
+    const rig = await startRig({
+      seed: seeded(
+        { auth: 'oauth' },
+        { apiToken: null, oauth: { accessToken: 'old-access', refreshToken: 'old-refresh', expiresAt: NOW + 30_000 } },
+      ),
+      loopbackPort: 0,
+      writePrivateFile: async (file, content) => {
+        if (writes.fail > 0 && file.endsWith('secrets.json')) {
+          writes.fail -= 1;
+          throw new Error('disk full');
+        }
+        await atomicWritePrivateFile(file, content);
+      },
+    });
+    rig.api.subdomain = 'alice';
+    rig.api.scripts.set(SCRIPT, true);
+    rig.api.tokens = { access_token: 'rot-access', refresh_token: 'rot-refresh', expires_in: 3600 };
+    writes.fail = 1;
+    await expect(rig.cf.retry()).rejects.toThrow('disk full');
+    expect(rig.store.getCloudflareSecrets()?.oauth?.refreshToken).toBe('old-refresh');
+
+    rig.api.tokens = { access_token: 'oauth-access-1', refresh_token: 'oauth-refresh-1', expires_in: 3600 };
+    rig.api.failNext(`PUT /accounts/${FAKE_ACCOUNT.id}/workers/scripts/${SCRIPT}`, 500, [10013]);
+    await browserSignIn(rig);
+    await vi.waitFor(() => expect(rig.cf.getState().status).toBe('error'));
+    await rig.cf.turnOff();
+    expect(deletesThenRevokes(rig)).toEqual(['Bearer oauth-access-1', 'revoke', 'revoke']);
+    expect([rig.api.scripts.has(SCRIPT), rig.store.getCloudflareConfig(), rig.store.getCloudflareSecrets()]).toEqual([
+      false,
+      null,
+      null,
+    ]);
+    await vi.waitFor(() => expect(revoked(rig)).toEqual(['rot-refresh', 'oauth-refresh-1']));
+    await rig.cf.dispose();
+    expect(revoked(rig)).toEqual(['rot-refresh', 'oauth-refresh-1']);
+  });
+
   it('tries the delete of a first setup Worker again after a 503, and names the Worker it could not delete', async () => {
     for (const fails of [1, 3]) {
       const writes: { hold: Promise<void> | null; reached: () => void } = { hold: null, reached: () => {} };
@@ -2549,6 +2850,39 @@ describe('Cloudflare sign-in that is never saved', () => {
       expect([stop, rig.api.calls.filter((call) => call.method === 'DELETE').length]).toEqual([stop, 3]);
       expect([stop, rig.api.scripts.has(SCRIPT), rig.store.getCloudflareConfig()]).toEqual([stop, true, null]);
       expect([stop, rig.cf.getState()]).toMatchObject([stop, { status: 'error', setUp: false, error: left }]);
+    }
+  });
+
+  it('deletes the Worker of a first setup upload whose answer is lost or a 5xx, names it when the delete fails, and deletes nothing after a clear refusal', async () => {
+    const left = `Portato could not save the relay or remove its Worker, so delete ${SCRIPT} from your Cloudflare account (Alice's account).`;
+    const cases = [
+      { answer: 'lost', error: 'Portato could not reach Cloudflare.', deletes: 1, kept: false },
+      { answer: '502', error: 'Cloudflare refused the request (HTTP 502).', deletes: 1, kept: false },
+      { answer: '400', error: 'Cloudflare refused the request (code 10021).', deletes: 0, kept: false },
+      { answer: 'lost, delete fails', error: left, deletes: 3, kept: true },
+    ] as const;
+    for (const { answer, error, deletes, kept } of cases) {
+      const rig = await startRig();
+      const put = `PUT /accounts/${FAKE_ACCOUNT.id}/workers/scripts/${SCRIPT}`;
+      if (answer === '502') rig.api.failNext(put, 502, []);
+      else if (answer === '400') rig.api.failNext(put, 400, [10021]);
+      else rig.api.loseAnswerNext(put);
+      if (answer === 'lost, delete fails') for (let i = 0; i < 3; i++) rig.api.failNext('DELETE ', 503, []);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const setUp = rig.cf.setUpWithToken('cf-api-token').then(
+        () => 'set up',
+        (err: Error) => err.message,
+      );
+      await settle();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await settle();
+      await vi.advanceTimersByTimeAsync(3_000);
+      await settle();
+      vi.useRealTimers();
+      expect([answer, await setUp]).toEqual([answer, error]);
+      expect([answer, rig.api.calls.filter((call) => call.method === 'DELETE').length]).toEqual([answer, deletes]);
+      expect([answer, rig.api.scripts.has(SCRIPT), rig.store.getCloudflareConfig()]).toEqual([answer, kept, null]);
+      expect([answer, rig.cf.getState()]).toMatchObject([answer, { status: 'error', setUp: false, error }]);
     }
   });
 });

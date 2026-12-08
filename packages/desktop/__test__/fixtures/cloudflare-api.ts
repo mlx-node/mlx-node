@@ -46,6 +46,8 @@ export interface FakeCloudflare {
   failNext(prefix: string, status: number, codes: number[]): void;
   /** The next call whose `METHOD path` starts with `prefix` gets no answer: `fetch` throws, as when offline. */
   dropNext(prefix: string): void;
+  /** The next call whose `METHOD path` starts with `prefix` is carried out, then its answer is lost: `fetch` throws. */
+  loseAnswerNext(prefix: string): void;
   /** The token endpoint answers its next call with HTTP 400 and this OAuth `error`. */
   failNextToken(error: string): void;
   /** Holds the next call whose `METHOD path` starts with `prefix` until `release()`; `reached` settles when it arrives. */
@@ -92,8 +94,107 @@ interface UploadMetadata {
 export function createFakeCloudflare(owned: { id: string; name: string } = FAKE_ACCOUNT): FakeCloudflare {
   const failures: Array<{ prefix: string; status: number; codes: number[] }> = [];
   const drops: string[] = [];
+  const losses: string[] = [];
   const tokenErrors: string[] = [];
   const holds: Array<{ prefix: string; arrive: () => void; released: Promise<void> }> = [];
+
+  const respond = async (
+    url: string,
+    method: string,
+    path: string,
+    key: string,
+    init: RequestInit | undefined,
+  ): Promise<Response> => {
+    const holdAt = holds.findIndex((entry) => key.startsWith(entry.prefix));
+    if (holdAt !== -1) {
+      const [hold] = holds.splice(holdAt, 1);
+      hold!.arrive();
+      await hold!.released;
+    }
+    const dropAt = drops.findIndex((prefix) => key.startsWith(prefix));
+    if (dropAt !== -1) {
+      drops.splice(dropAt, 1);
+      throw new TypeError('fetch failed');
+    }
+    const failAt = failures.findIndex((entry) => key.startsWith(entry.prefix));
+    if (failAt !== -1) {
+      const [entry] = failures.splice(failAt, 1);
+      return failure(entry!.status, entry!.codes);
+    }
+
+    if (url === CLOUDFLARE_TOKEN_ENDPOINT) {
+      const error = tokenErrors.shift();
+      if (error !== undefined) return new NodeResponse(JSON.stringify({ error }), { status: 400 });
+      return new NodeResponse(JSON.stringify({ token_type: 'bearer', ...fake.tokens }), { status: 200 });
+    }
+    if (url === CLOUDFLARE_REVOKE_ENDPOINT) return new NodeResponse('', { status: 200 });
+    if (!url.startsWith(FAKE_API_BASE)) return new NodeResponse('not here', { status: 404 });
+
+    const account = `/accounts/${owned.id}`;
+    if (method === 'GET' && path.startsWith('/accounts?')) {
+      const query = new URLSearchParams(path.slice('/accounts?'.length));
+      const perPage = Number(query.get('per_page') ?? '20');
+      const page = Number(query.get('page') ?? '1');
+      const all = [...fake.moreAccounts, owned];
+      const listed = all.slice((page - 1) * perPage, page * perPage);
+      return envelope(listed, {
+        page,
+        per_page: perPage,
+        count: listed.length,
+        total_count: all.length,
+        total_pages: Math.ceil(all.length / perPage),
+      });
+    }
+    if (path === `${account}/workers/subdomain`) {
+      if (method === 'GET') {
+        return fake.subdomain === null ? failure(404, [10007]) : envelope({ subdomain: fake.subdomain });
+      }
+      if (method === 'PUT') {
+        const name = (JSON.parse(init?.body as string) as { subdomain: string }).subdomain;
+        if (fake.takenSubdomains.has(name)) return failure(400, [10031]);
+        fake.subdomain = name;
+        return envelope({ subdomain: name });
+      }
+    }
+    const scriptsPrefix = `${account}/workers/scripts/`;
+    if (path.startsWith(scriptsPrefix)) {
+      const rest = path.slice(scriptsPrefix.length);
+      const query = rest.indexOf('?');
+      const tail = query === -1 ? rest : rest.slice(0, query);
+      const slash = tail.indexOf('/');
+      const scriptName = slash === -1 ? tail : tail.slice(0, slash);
+      const sub = slash === -1 ? '' : tail.slice(slash + 1);
+      if (method === 'PUT' && sub === '') {
+        const body = init?.body as FormData;
+        const metadata = JSON.parse(body.get('metadata') as string) as UploadMetadata;
+        const secret = (name: string): string => metadata.bindings.find((b) => b.name === name)?.text ?? '';
+        const module = body.get('relay.mjs') as Blob;
+        const upload: FakeUpload = {
+          scriptName,
+          withMigration: metadata.migrations !== undefined,
+          hostKeySha256: secret('HOST_KEY_SHA256'),
+          accessKeySha256: secret('ACCESS_KEY_SHA256'),
+          compatibilityDate: metadata.compatibility_date,
+          source: await module.text(),
+        };
+        if (upload.withMigration && fake.scripts.get(scriptName) === true) return failure(412, [10079]);
+        fake.uploads.push(upload);
+        fake.scripts.set(scriptName, upload.withMigration || fake.scripts.get(scriptName) === true);
+        await fake.onUpload?.(upload);
+        return envelope({ id: scriptName });
+      }
+      if (method === 'POST' && sub === 'subdomain') {
+        fake.enabled.add(scriptName);
+        return envelope({ enabled: true });
+      }
+      if (method === 'DELETE' && sub === '') {
+        if (!fake.scripts.delete(scriptName)) return failure(404, [10007]);
+        fake.enabled.delete(scriptName);
+        return envelope(null);
+      }
+    }
+    return failure(400, [10999]);
+  };
 
   const fake: FakeCloudflare = {
     calls: [],
@@ -110,6 +211,9 @@ export function createFakeCloudflare(owned: { id: string; name: string } = FAKE_
     },
     dropNext(prefix) {
       drops.push(prefix);
+    },
+    loseAnswerNext(prefix) {
+      losses.push(prefix);
     },
     failNextToken(error) {
       tokenErrors.push(error);
@@ -131,95 +235,11 @@ export function createFakeCloudflare(owned: { id: string; name: string } = FAKE_
       fake.calls.push({ method, path, authorization: headerOf(init, 'authorization'), form });
 
       const key = `${method} ${path}`;
-      const holdAt = holds.findIndex((entry) => key.startsWith(entry.prefix));
-      if (holdAt !== -1) {
-        const [hold] = holds.splice(holdAt, 1);
-        hold!.arrive();
-        await hold!.released;
-      }
-      const dropAt = drops.findIndex((prefix) => key.startsWith(prefix));
-      if (dropAt !== -1) {
-        drops.splice(dropAt, 1);
-        throw new TypeError('fetch failed');
-      }
-      const failAt = failures.findIndex((entry) => key.startsWith(entry.prefix));
-      if (failAt !== -1) {
-        const [entry] = failures.splice(failAt, 1);
-        return failure(entry!.status, entry!.codes);
-      }
-
-      if (url === CLOUDFLARE_TOKEN_ENDPOINT) {
-        const error = tokenErrors.shift();
-        if (error !== undefined) return new NodeResponse(JSON.stringify({ error }), { status: 400 });
-        return new NodeResponse(JSON.stringify({ token_type: 'bearer', ...fake.tokens }), { status: 200 });
-      }
-      if (url === CLOUDFLARE_REVOKE_ENDPOINT) return new NodeResponse('', { status: 200 });
-      if (!url.startsWith(FAKE_API_BASE)) return new NodeResponse('not here', { status: 404 });
-
-      const account = `/accounts/${owned.id}`;
-      if (method === 'GET' && path.startsWith('/accounts?')) {
-        const query = new URLSearchParams(path.slice('/accounts?'.length));
-        const perPage = Number(query.get('per_page') ?? '20');
-        const page = Number(query.get('page') ?? '1');
-        const all = [...fake.moreAccounts, owned];
-        const listed = all.slice((page - 1) * perPage, page * perPage);
-        return envelope(listed, {
-          page,
-          per_page: perPage,
-          count: listed.length,
-          total_count: all.length,
-          total_pages: Math.ceil(all.length / perPage),
-        });
-      }
-      if (path === `${account}/workers/subdomain`) {
-        if (method === 'GET') {
-          return fake.subdomain === null ? failure(404, [10007]) : envelope({ subdomain: fake.subdomain });
-        }
-        if (method === 'PUT') {
-          const name = (JSON.parse(init?.body as string) as { subdomain: string }).subdomain;
-          if (fake.takenSubdomains.has(name)) return failure(400, [10031]);
-          fake.subdomain = name;
-          return envelope({ subdomain: name });
-        }
-      }
-      const scriptsPrefix = `${account}/workers/scripts/`;
-      if (path.startsWith(scriptsPrefix)) {
-        const rest = path.slice(scriptsPrefix.length);
-        const query = rest.indexOf('?');
-        const tail = query === -1 ? rest : rest.slice(0, query);
-        const slash = tail.indexOf('/');
-        const scriptName = slash === -1 ? tail : tail.slice(0, slash);
-        const sub = slash === -1 ? '' : tail.slice(slash + 1);
-        if (method === 'PUT' && sub === '') {
-          const body = init?.body as FormData;
-          const metadata = JSON.parse(body.get('metadata') as string) as UploadMetadata;
-          const secret = (name: string): string => metadata.bindings.find((b) => b.name === name)?.text ?? '';
-          const module = body.get('relay.mjs') as Blob;
-          const upload: FakeUpload = {
-            scriptName,
-            withMigration: metadata.migrations !== undefined,
-            hostKeySha256: secret('HOST_KEY_SHA256'),
-            accessKeySha256: secret('ACCESS_KEY_SHA256'),
-            compatibilityDate: metadata.compatibility_date,
-            source: await module.text(),
-          };
-          if (upload.withMigration && fake.scripts.get(scriptName) === true) return failure(412, [10079]);
-          fake.uploads.push(upload);
-          fake.scripts.set(scriptName, upload.withMigration || fake.scripts.get(scriptName) === true);
-          await fake.onUpload?.(upload);
-          return envelope({ id: scriptName });
-        }
-        if (method === 'POST' && sub === 'subdomain') {
-          fake.enabled.add(scriptName);
-          return envelope({ enabled: true });
-        }
-        if (method === 'DELETE' && sub === '') {
-          if (!fake.scripts.delete(scriptName)) return failure(404, [10007]);
-          fake.enabled.delete(scriptName);
-          return envelope(null);
-        }
-      }
-      return failure(400, [10999]);
+      const loseAt = losses.findIndex((prefix) => key.startsWith(prefix));
+      if (loseAt !== -1) losses.splice(loseAt, 1);
+      const response = await respond(url, method, path, key, init);
+      if (loseAt !== -1) throw new TypeError('fetch failed');
+      return response;
     },
   };
   return fake;

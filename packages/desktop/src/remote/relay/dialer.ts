@@ -265,9 +265,9 @@ export function createRemoteDialer(opts: RemoteDialerOptions): RemoteDialer {
         remember(route.hostId, 'relay', dial, hasDirect && !probed);
         return secured;
       } catch (err) {
-        const gaveUp = signal?.aborted === true || (timeoutMs > 0 && now() - startedAt >= timeoutMs);
+        const gaveUp = (): boolean => signal?.aborted === true || (timeoutMs > 0 && now() - startedAt >= timeoutMs);
         // A direct path that was only slow, or skipped for a cached relay, still beats a relay that is down.
-        if (hasDirect && !directFailed && !gaveUp) {
+        if (hasDirect && !directFailed && !gaveUp()) {
           try {
             // A try skipped for the cached relay is still a probe, and with no deadline a cut one gets the relay's setup
             // time: a dropped address, or a Mac that takes TCP but never answers TLS, would hang.
@@ -278,7 +278,7 @@ export function createRemoteDialer(opts: RemoteDialerOptions): RemoteDialer {
             // The relay's error is the one to show.
           }
         }
-        clear(route.hostId, dial, gaveUp);
+        clear(route.hostId, dial, gaveUp());
         throw err;
       }
     },

@@ -51,6 +51,7 @@ import {
   verifyPqSocket,
   type HostIdentity,
 } from '../src/remote/pq-tls.js';
+import { newRelayKey, type RelayEndpoint } from '../src/remote/relay/address.js';
 import {
   atomicWritePrivateFile,
   createPlainSecretBox,
@@ -156,6 +157,7 @@ async function createHostFixture(opts?: {
   getEngineSeries?: (query: { from: number; to: number; bucketMs: number }) => Promise<unknown>;
   onConnectionsChange?: (ids: ReadonlySet<string>, count: number) => void;
   getDeviceKind?: () => DeviceKind;
+  getRelay?: () => RelayEndpoint | null;
 }): Promise<{
   dir: string;
   identity: HostIdentity;
@@ -193,6 +195,7 @@ async function createHostFixture(opts?: {
     onConnectionsChange: opts?.onConnectionsChange,
     wsOptions: NO_KEEPALIVE,
     ...(opts?.getDeviceKind !== undefined ? { getDeviceKind: opts.getDeviceKind } : {}),
+    ...(opts?.getRelay !== undefined ? { getRelay: opts.getRelay } : {}),
   });
 
   const { port } = await gateway.start();
@@ -512,6 +515,7 @@ describe('PQ TLS + ML-DSA-65 pairing flow and PIN security', () => {
       scope: 'control',
       pqGroup: PQ_TLS_GROUP,
       engineRunning: false,
+      relay: null,
     });
 
     await host.store.flush();
@@ -3160,6 +3164,7 @@ describe("a saved host's Name", () => {
       scope: 'inference',
       pqGroup: PQ_TLS_GROUP,
       engineRunning: false,
+      relay: null,
       path: 'direct',
     });
 
@@ -3186,6 +3191,79 @@ describe("a saved host's Name", () => {
       const port = await startPqServer(host.identity, JSON.stringify(body));
       await expect(pingRemoteHost({ ...target, port })).rejects.toThrow(
         '/remote/ping response is missing required fields',
+      );
+    }
+  });
+
+  it('tells a paired device its relay, that it has none, or nothing while it cannot read the relay', async () => {
+    const endpoint: RelayEndpoint = {
+      url: 'https://portato-relay-1a2b3c4d.alice.workers.dev',
+      accessKey: newRelayKey(),
+    };
+    let relay: RelayEndpoint | null = endpoint;
+    const host = await createHostFixture({ initialMode: 'inference', getRelay: () => relay });
+    const session = host.store.startPairing(pairingStartOptions(host, 'inference'));
+    const paired = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: session.pin,
+      deviceName: 'MacBook Air',
+      expectedShortCode: host.identity.shortCode,
+    });
+    expect(paired.relay).toEqual(endpoint);
+    const target = {
+      host: '127.0.0.1',
+      certFingerprint256: host.identity.certFingerprint256,
+      deviceToken: paired.deviceToken,
+      labels: { name: 'MacBook Air', hostId: CLIENT_HOST_ID },
+    };
+    expect((await pingRemoteHost({ ...target, port: host.port })).relay).toEqual(endpoint);
+
+    relay = null;
+    const config = vi.spyOn(host.store, 'getCloudflareConfig').mockReturnValue({
+      accountId: 'acc-1',
+      accountName: 'Alice',
+      scriptName: 'portato-relay-1a2b3c4d',
+      subdomain: 'alice',
+      url: endpoint.url,
+      deployedVersion: '1',
+      auth: 'oauth',
+    });
+    cleanups.push(() => config.mockRestore());
+    expect('relay' in (await pingRemoteHost({ ...target, port: host.port }))).toBe(false);
+
+    config.mockReturnValue(null);
+    expect((await pingRemoteHost({ ...target, port: host.port })).relay).toBeNull();
+
+    const good = {
+      ok: true,
+      hostId: host.identity.hostId,
+      name: 'Mac Studio',
+      scope: 'inference',
+      pqGroup: PQ_TLS_GROUP,
+      engineRunning: false,
+    };
+    for (const [body, read] of [
+      [good, undefined],
+      [{ ...good, relay: null }, null],
+      [{ ...good, relay: endpoint }, endpoint],
+    ] as const) {
+      const port = await startPqServer(host.identity, JSON.stringify(body));
+      const reply = await pingRemoteHost({ ...target, port });
+      expect([body, 'relay' in reply, reply.relay]).toEqual([body, read !== undefined, read]);
+    }
+    const unusable = [
+      { ...good, relay: false },
+      { ...good, relay: endpoint.url },
+      { ...good, relay: {} },
+      { ...good, relay: { url: endpoint.url } },
+      { ...good, relay: { url: endpoint.url, accessKey: 'short' } },
+      { ...good, relay: { url: 'https://evil.example.com', accessKey: endpoint.accessKey } },
+    ];
+    for (const body of unusable) {
+      const port = await startPqServer(host.identity, JSON.stringify(body));
+      await expect(pingRemoteHost({ ...target, port })).rejects.toThrow(
+        '/remote/ping response has a relay this Mac cannot use',
       );
     }
   });
