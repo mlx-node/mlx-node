@@ -2157,6 +2157,39 @@ describe('agent tabs', () => {
     await third;
   });
 
+  it('C-2: asks the SPA for no focus for a key whose tab was stopped while it waited for the window, and frees the wait', async () => {
+    const holding = new Map<string, () => void>();
+    const h = harness(async (op, control) => {
+      if (op.kind !== 'press') return okReply();
+      const id = await control.focus();
+      if (id === null) return control.gate() === null ? okReply() : failed(control.gate()!);
+      await new Promise<void>((resolve) => holding.set(id, resolve));
+      control.keyDone(id);
+      return okReply();
+    });
+    await h.call('t-a', open, 'a');
+    await h.call('t-b', open, 'b');
+    const enter: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+    const asks = (): Array<Extract<AgentTabMessage, { type: 'focus' }>> =>
+      h.sent.filter((m): m is Extract<AgentTabMessage, { type: 'focus' }> => m.type === 'focus');
+    const first = h.call('t-a', enter, 'a');
+    await vi.waitFor(() => expect(asks()).toHaveLength(1));
+    h.tabs.focusAnswer(asks()[0]!.ticket, asks()[0]!.id, true);
+    await vi.waitFor(() => expect(holding.size).toBe(1));
+    const second = h.call('t-b', enter, 'b');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    h.tabs.userAction(h.ticketOf('b')!, 'stop');
+    holding.get(asks()[0]!.id)!();
+    await first;
+    expect(await second).toMatchObject({ ok: false, code: 'stopped' });
+    expect(asks().filter((m) => m.ticket === h.ticketOf('b'))).toEqual([]);
+    const third = h.call('t-a', enter, 'a');
+    await vi.waitFor(() => expect(asks()).toHaveLength(2));
+    expect(asks()[1]!.ticket).toBe(h.ticketOf('a'));
+    h.tabs.focusAnswer(asks()[1]!.ticket, asks()[1]!.id, false);
+    await third;
+  });
+
   it("ends every focus ask with a key-done to the ticket it went to, so the SPA's key guard never outlives the keys", async () => {
     vi.useFakeTimers();
     const holding = new Map<string, () => void>();
