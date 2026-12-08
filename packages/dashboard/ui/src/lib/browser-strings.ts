@@ -137,10 +137,12 @@ export const BROWSER = {
   },
   characters: '{n} characters',
   oneCharacter: '1 character',
-  /** Why a call did not act, on a quiet row: never a failure. */
+  /** Why a call did not act, or may not have, on a quiet row: never a failure. */
   quiet: {
     stopped: 'You stopped it',
     'taken-over': 'You kept the tab',
+    'sent-taken-over': 'Sent, then you took over',
+    'sent-stopped': 'Sent, then you stopped it',
     blocked: 'Blocked address',
     'no-window': 'The Portato window was closed',
     'consent-needed': 'Not asked, so not done',

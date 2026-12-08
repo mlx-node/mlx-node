@@ -375,6 +375,13 @@ export function createDriver(deps: DriverDeps): Driver {
   let navigationWaiters: Array<() => void> = [];
   let loadWaiters: Array<() => void> = [];
   let highlightTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The running op's input went out. One op runs at a time: the tab manager starts the next once this one ends. */
+  let inputSent = false;
+
+  function acted(control: OpControl): void {
+    inputSent = true;
+    control.acted();
+  }
 
   function send<T>(method: string, params: Record<string, unknown> = {}, ms = CDP_COMMAND_MS, now = false): Promise<T> {
     return new Promise<T>((resolve, reject) => {
@@ -584,8 +591,28 @@ export function createDriver(deps: DriverDeps): Driver {
     return { ok: true, page: facts(from, extra), walk: walked, read: null, image: null };
   }
 
+  /** The page as the op found it, and no events: once Stop or a Take over came, the live page may be the user's. */
+  function heldFacts(from: Before): PageFacts {
+    events = [];
+    return {
+      url: from.url,
+      title: from.title,
+      loading: false,
+      newDocument: false,
+      urlChanged: false,
+      titleChanged: false,
+      target: null,
+      picked: null,
+      pressed: null,
+      stayed: false,
+      events: [],
+    };
+  }
+
   function fail(code: AgentTabErrorCode, reason: string | null, from: Before | null, walked: Walk | null = null) {
-    return { ok: false as const, code, reason, page: from === null ? null : facts(from), walk: walked };
+    const held = code === 'user-control' || code === 'stopped' || code === 'sent-taken-over' || code === 'sent-stopped';
+    const page = from === null ? null : held ? heldFacts(from) : facts(from);
+    return { ok: false as const, code, reason, page, walk: walked };
   }
 
   /** An error the model fixes from a fresh list; as for a snapshot, none once Stop or a Take over came. */
@@ -625,7 +652,7 @@ export function createDriver(deps: DriverDeps): Driver {
     const current = await ensureWorld();
     const why = recheck({ ...hold, doc: current.doc }, control);
     if (why !== null) return { why };
-    if (act) control.acted();
+    if (act) acted(control);
     try {
       return { wrote: (await evaluateIn(current.context, expression, { now: true })) as T };
     } catch (error) {
@@ -688,7 +715,7 @@ export function createDriver(deps: DriverDeps): Driver {
             } else {
               if (why !== null) return why;
               if (!still) return 'not-clickable';
-              control.acted();
+              acted(control);
             }
             await send('Input.dispatchKeyEvent', params);
             sent = true;
@@ -703,7 +730,7 @@ export function createDriver(deps: DriverDeps): Driver {
     const current = await ensureWorld();
     const why = recheck(hold, control);
     if (why !== null) return why;
-    control.acted();
+    acted(control);
     // Not `call`: a retry would press on whatever document replaced this one.
     await evaluateIn(current.context, `__mlx.pageKey(${JSON.stringify(pageKeyOf(name))})`, { now: true });
     return null;
@@ -719,7 +746,7 @@ export function createDriver(deps: DriverDeps): Driver {
     const gate = control.gate();
     if (gate !== null) return fail(gate, null, from);
     if (left(control) <= 0) return fail('timeout', null, from);
-    control.acted();
+    acted(control);
     blockedWhy = null;
     crashed = false;
     world = null;
@@ -749,7 +776,7 @@ export function createDriver(deps: DriverDeps): Driver {
     const gate = control.gate();
     if (gate !== null) return fail(gate, null, from);
     if (left(control) <= 0) return fail('timeout', null, from);
-    control.acted();
+    acted(control);
     const at = navigations;
     blockedWhy = null;
     page.goBack();
@@ -770,16 +797,23 @@ export function createDriver(deps: DriverDeps): Driver {
     return after(from, control);
   }
 
-  /** The op is done; its list is left out when Stop or a Take over came, since the page may now be the user's. */
+  /** The op is done; once Stop or a Take over came it reads nothing more, since the page may now be the user's. */
   async function after(from: Before, control: OpControl, extra: Extra = {}): Promise<AgentTabReply> {
+    const early = overtaken(from, control);
+    if (early !== null) return early;
     const walked = await walk(control);
-    return ok(from, control.gate() === null ? walked : null, extra);
+    return overtaken(from, control) ?? ok(from, walked, extra);
   }
 
-  /** A look that Stop or a Take over came during ends with that code: what it saw may be the user's page. */
+  /**
+   * Once Stop or a Take over came, an op whose input has not gone ends with that code (Hand back sends it again); one
+   * whose input went says so, since it may have gone through. Either shows only the page the op started on.
+   */
   function overtaken(from: Before, control: OpControl): AgentTabReply | null {
     const gate = control.gate();
-    return gate === null ? null : fail(gate, null, from);
+    if (gate === null) return null;
+    if (!inputSent) return fail(gate, null, from);
+    return fail(gate === 'stopped' ? 'sent-stopped' : 'sent-taken-over', null, from);
   }
 
   async function screenshot(control: OpControl): Promise<AgentTabReply> {
@@ -884,7 +918,7 @@ export function createDriver(deps: DriverDeps): Driver {
       hideHighlight();
       return missed(last, from, control);
     }
-    control.acted();
+    acted(control);
     const acked = await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...mouse }).then(
       () => true,
       (error: unknown) => {
@@ -1011,12 +1045,17 @@ export function createDriver(deps: DriverDeps): Driver {
     async run(op, control) {
       if (highlightTimer !== null) hideHighlight();
       if (crashed && op.kind !== 'open') return fail('load-failed', 'the page crashed', null);
+      inputSent = false;
+      const from = before();
+      let reply: AgentTabReply;
       try {
-        return await runOp(op, control);
+        reply = await runOp(op, control);
       } catch (error) {
-        if (crashed) return fail('load-failed', 'the page crashed', null);
-        return fail(error instanceof CdpTimeout ? 'timeout' : 'failed', null, null);
+        if (crashed) reply = fail('load-failed', 'the page crashed', null);
+        else reply = fail(error instanceof CdpTimeout ? 'timeout' : 'failed', null, null);
       }
+      // Also the ways out that never ask the gate: blocked, load-failed, timeout, hidden.
+      return overtaken(from, control) ?? reply;
     },
     message(method, params) {
       const p = (params ?? {}) as Record<string, unknown>;

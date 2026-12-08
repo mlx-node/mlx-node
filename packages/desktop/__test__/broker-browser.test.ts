@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { callSignature } from '../../dashboard/src/chat/browser-host/broker.js';
+import type { LedgerAdd } from '../../dashboard/src/chat/browser-host/format.js';
 import { BrowserService } from '../../dashboard/src/chat/browser-host/service.js';
 import type { BrowserCall } from '../../dashboard/src/chat/browser/args.js';
 import { askBroker } from '../../dashboard/src/chat/browser/broker-client.js';
@@ -23,7 +24,7 @@ import type {
   AgentTabReply,
   AgentTabRequest,
 } from '../../dashboard/src/chat/browser/main-wire.js';
-import { parseBrowserResultText } from '../../dashboard/src/chat/browser/result-text.js';
+import { BROWSER_ERROR_SENTENCES, parseBrowserResultText } from '../../dashboard/src/chat/browser/result-text.js';
 import {
   BROWSER_ABORT_MESSAGE,
   BROWSER_CALL_MESSAGE,
@@ -31,7 +32,7 @@ import {
   NO_ANSWER,
   type PanelBrowser,
 } from '../src/control-panel/browser-messages.js';
-import type { Driver, OpControl } from '../src/main/agent-tabs/driver.js';
+import { type Cdp, createDriver, type Driver, type GuestPage, type OpControl } from '../src/main/agent-tabs/driver.js';
 import { type AgentTabMessage, type BoundTab, createAgentTabs } from '../src/main/agent-tabs/tabs.js';
 import {
   createControlPanelBroker,
@@ -393,23 +394,25 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
   /** The host's service over a Control Panel `control`, with one Chat key of conversation c1; `ask` grants, then calls. */
   async function hostOver(control: PanelBrowser['control']) {
     const service = new BrowserService({ dir: join(mkdtempSync(join(tmpdir(), 'mlxbw-')), 'browser'), control });
+    const ledger: LedgerAdd[] = [];
     service.attach({
       session: () => ({ conv: 'c1', images: false }),
       allowsOpen: () => true,
-      ledgerAdd: () => undefined,
+      ledgerAdd: (_key, add) => ledger.push(add),
       holdCap: () => undefined,
     });
     await service.fresh();
     const key = service.issueKey('chat')!;
-    const answer = async (owner: string, call: BrowserCall) => {
+    const say = async (owner: string, call: BrowserCall): Promise<string> => {
       service.grant(key, { tool: call.tool, sig: callSignature(call), origin: 'https://example.com', owner });
-      return parseBrowserResultText((await askBroker({ endpoint: service.endpoint, key }, call)).text);
+      return (await askBroker({ endpoint: service.endpoint, key }, call)).text;
     };
+    const answer = async (owner: string, call: BrowserCall) => parseBrowserResultText(await say(owner, call));
     const ask = async (owner: string, call: BrowserCall): Promise<string | null> => {
       const parsed = await answer(owner, call);
       return parsed === null ? null : parsed.kind === 'error' ? parsed.code : parsed.kind;
     };
-    return { service, key, ask, answer };
+    return { service, key, ask, answer, say, ledger };
   }
 
   it('opens a tab and reads it, with state events back at the Control Panel', async () => {
@@ -771,6 +774,82 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
     } finally {
       a.kill();
       b.kill();
+      p.stop();
+      await service.close();
+    }
+  });
+
+  it('T-1: a click whose press went out before Take over tells the model only that and the page it started on, adds nothing to the ledger, and is not sent again at Hand back', async () => {
+    const WALK = { doc: '0123456789abcdef', vw: 1000, vh: 800, modal: null, cut: false, sections: [], items: [] };
+    const point = { ok: true, x: 60, y: 20, target: { role: 'button', name: 'Pay' }, next: 9 };
+    const pressed: string[] = [];
+    let settled: (() => void) | null = null;
+    const cdp: Cdp = {
+      async send(method, params = {}) {
+        if (method === 'Input.dispatchMouseEvent') pressed.push(String(params.type));
+        if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+        if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+        if (method !== 'Runtime.evaluate') return {};
+        const expression = String(params.expression);
+        if (expression.includes('globalThis.__mlx =')) return { result: { value: WALK.doc } };
+        if (expression === '__mlx.info()') return { result: { value: { visibility: 'visible', dpr: 1 } } };
+        if (expression.startsWith('__mlx.walk(')) return { result: { value: { walk: WALK, next: 9 } } };
+        if (expression.startsWith('__mlx.point(') || expression.startsWith('__mlx.hits(')) {
+          return { result: { value: point } };
+        }
+        if (expression.startsWith('__mlx.quiet(')) await new Promise<void>((resolve) => (settled = resolve));
+        return { result: { value: null } };
+      },
+      sendNow(method, params) {
+        return this.send(method, params);
+      },
+      ready: async () => undefined,
+    };
+    const at = { url: 'https://example.com/', title: 'Example' };
+    const page: GuestPage = {
+      url: () => at.url,
+      title: () => at.title,
+      loading: () => false,
+      load: async () => undefined,
+      canGoBack: () => false,
+      backUrl: () => null,
+      goBack: () => undefined,
+    };
+    const real = createDriver({ cdp, page, mode: () => 'chat', dark: () => false });
+    const w = world((op, control) => real.run(op, control));
+    const p = w.panel();
+    const { service, ask, say, ledger } = await hostOver(p.browser.control);
+    try {
+      expect(await ask('t1', { tool: 'browser_open', url: 'https://example.com/' })).toBe('page');
+      expect(ledger).toEqual([{ url: 'https://example.com/' }]);
+      const ticket = w.sent.find((m) => m.type === 'open')!.ticket;
+      const clicking = say('t1', { tool: 'browser_click', ref: 'e3' });
+      await vi.waitFor(() => expect(settled).not.toBeNull(), { timeout: 5_000 });
+      expect(pressed).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+      w.tabs.userAction(ticket, 'take-over');
+      at.url = 'https://example.com/account';
+      at.title = 'Your account';
+      real.navigationStarted();
+      real.event({ kind: 'download', file: 'statement.pdf' });
+      settled!();
+      const text = await clicking;
+      expect(parseBrowserResultText(text)).toEqual({
+        kind: 'error',
+        code: 'sent-taken-over',
+        sentence: BROWSER_ERROR_SENTENCES['sent-taken-over'],
+        reason: null,
+        page: { url: 'https://example.com/', title: 'Example', part: 'no items', lines: [] },
+      });
+      expect(text).not.toContain('account');
+      expect(text).not.toContain('statement');
+      expect(ledger).toEqual([{ url: 'https://example.com/' }]);
+
+      w.tabs.userAction(ticket, 'hand-back');
+      await vi.waitFor(() => expect(p.heard.at(-1)).toMatchObject({ kind: 'state', state: 'driving' }));
+      await flush();
+      expect(w.reached.filter((r) => r.op.kind === 'click')).toHaveLength(1);
+      expect(pressed).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+    } finally {
       p.stop();
       await service.close();
     }

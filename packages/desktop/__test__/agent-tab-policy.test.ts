@@ -673,7 +673,7 @@ describe('the list after an op shows no page once Stop or a Take over came', () 
     expect(await pending).toMatchObject({ ok: false, code: 'user-control', walk: null });
   });
 
-  it('keeps the done scroll but sends no list when Take over lands while the list is read', async () => {
+  it('answers sent-taken-over and no list for a done scroll when Take over lands while the list is read', async () => {
     const { cdp, sent, hold } = heldCdp();
     const release = hold(isWalk);
     let gate: 'user-control' | null = null;
@@ -682,7 +682,7 @@ describe('the list after an op shows no page once Stop or a Take over came', () 
     await vi.waitFor(() => expect(sent.some((s) => isWalk(s.method, s.params))).toBe(true));
     gate = 'user-control';
     release();
-    expect(await pending).toMatchObject({ ok: true, walk: null });
+    expect(await pending).toMatchObject({ ok: false, code: 'sent-taken-over', walk: null });
   });
 
   it('still sends the list after a scroll when nothing crossed it', async () => {
@@ -692,6 +692,108 @@ describe('the list after an op shows no page once Stop or a Take over came', () 
       ok: true,
       walk: WALK,
     });
+  });
+});
+
+describe('T-1: once Stop or a Take over came, a reply shows only the page as the op found it', () => {
+  const isQuiet = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.quiet(');
+  const isWalk = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
+  const START = {
+    url: 'https://example.com/',
+    title: 'Example',
+    loading: false,
+    newDocument: false,
+    urlChanged: false,
+    titleChanged: false,
+    target: null,
+    picked: null,
+    pressed: null,
+    stayed: false,
+    events: [],
+  };
+
+  /** A page the user moves to their account once they have it. */
+  function userPage() {
+    const at = { url: 'https://example.com/', title: 'Example' };
+    const goToAccount = (driver: Driver): void => {
+      at.url = 'https://example.com/account';
+      at.title = 'Your account';
+      driver.navigationStarted();
+      driver.event({ kind: 'download', file: 'statement.pdf' });
+    };
+    return { page: fakePage({ url: () => at.url, title: () => at.title }), goToAccount };
+  }
+
+  it('T-1: a click whose press went out answers sent-taken-over with the page it started on, not the account page the user opened', async () => {
+    const { cdp, sent, hold, was } = heldCdp();
+    const release = hold(isQuiet);
+    const { page, goToAccount } = userPage();
+    let gate: 'user-control' | null = null;
+    const driver = createDriver({ cdp, page, mode: () => 'chat', dark: () => false });
+    const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com' };
+    const pending = driver.run(click, fakeControl({ gate: () => gate, next: 9 }));
+    await vi.waitFor(() => expect(sent.some((s) => isQuiet(s.method, s.params))).toBe(true), { timeout: 3_000 });
+    expect(was('Input.dispatchMouseEvent', 'mousePressed')).toBe(true);
+    gate = 'user-control';
+    goToAccount(driver);
+    release();
+    const reply = await pending;
+    expect(reply).toEqual({ ok: false, code: 'sent-taken-over', reason: null, page: START, walk: null });
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    expect(sent.some((s) => isWalk(s.method, s.params))).toBe(false);
+  });
+
+  it('T-1: a typed text that Stop came after answers sent-stopped with the page it started on', async () => {
+    const { cdp, sent, hold } = heldCdp();
+    const release = hold(isQuiet);
+    const { page, goToAccount } = userPage();
+    let gate: 'stopped' | null = null;
+    const driver = createDriver({ cdp, page, mode: () => 'chat', dark: () => false });
+    const type: AgentTabOp = { kind: 'type', ref: 3, text: 'hi', press: null, origin: 'https://example.com' };
+    const pending = driver.run(type, fakeControl({ gate: () => gate, next: 9 }));
+    await vi.waitFor(() => expect(sent.some((s) => isQuiet(s.method, s.params))).toBe(true), { timeout: 3_000 });
+    gate = 'stopped';
+    goToAccount(driver);
+    release();
+    expect(await pending).toEqual({ ok: false, code: 'sent-stopped', reason: null, page: START, walk: null });
+  });
+
+  it('T-1: a snapshot Take over came during answers user-control with the page it started on, not the live one', async () => {
+    const { cdp, sent, hold } = heldCdp();
+    const release = hold(isWalk);
+    const { page, goToAccount } = userPage();
+    let gate: 'user-control' | null = null;
+    const driver = createDriver({ cdp, page, mode: () => 'chat', dark: () => false });
+    const pending = driver.run({ kind: 'snapshot' }, fakeControl({ gate: () => gate }));
+    await vi.waitFor(() => expect(sent.some((s) => isWalk(s.method, s.params))).toBe(true));
+    gate = 'user-control';
+    goToAccount(driver);
+    release();
+    expect(await pending).toEqual({ ok: false, code: 'user-control', reason: null, page: START, walk: null });
+  });
+
+  it('T-1: a screenshot that finds the tab hidden after Take over answers user-control with the page it started on', async () => {
+    const held = heldCdp();
+    const { sent, hold } = held;
+    const cdp: Cdp = {
+      ...held.cdp,
+      async send(method, params = {}) {
+        const answer = await held.cdp.send(method, params);
+        return isInfo(method, params) ? { result: { value: { visibility: 'hidden', dpr: 1 } } } : answer;
+      },
+    };
+    const release = hold(isInfo);
+    const { page, goToAccount } = userPage();
+    let gate: 'user-control' | null = null;
+    const driver = createDriver({ cdp, page, mode: () => 'chat', dark: () => false });
+    const pending = driver.run({ kind: 'screenshot' }, fakeControl({ gate: () => gate }));
+    await vi.waitFor(() => expect(sent.some((s) => isInfo(s.method, s.params))).toBe(true));
+    gate = 'user-control';
+    goToAccount(driver);
+    release();
+    expect(await pending).toEqual({ ok: false, code: 'user-control', reason: null, page: START, walk: null });
   });
 });
 
@@ -904,8 +1006,8 @@ describe('a key checks again right before it goes', () => {
     expect(was('Input.dispatchKeyEvent')).toBe(false);
   });
 
-  it('types but does not press Enter when Take over lands while the SPA focuses the tab', async () => {
-    const { cdp, was } = heldCdp();
+  it('types, then answers sent-taken-over and presses no Enter when Take over lands while the SPA focuses the tab', async () => {
+    const { cdp, sent, was } = heldCdp();
     const focus = heldFocus();
     let gate: 'user-control' | null = null;
     const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
@@ -913,7 +1015,8 @@ describe('a key checks again right before it goes', () => {
     await vi.waitFor(() => expect(focus.asked).toHaveBeenCalled());
     gate = 'user-control';
     focus.answer('f-1');
-    expect(await pending).toMatchObject({ ok: true, page: { target: { ref: 3 }, pressed: null } });
+    expect(await pending).toMatchObject({ ok: false, code: 'sent-taken-over', page: { target: null, pressed: null } });
+    expect(sent.some((s) => String(s.params.expression).startsWith('__mlx.type('))).toBe(true);
     expect(was('Input.dispatchKeyEvent')).toBe(false);
   });
 

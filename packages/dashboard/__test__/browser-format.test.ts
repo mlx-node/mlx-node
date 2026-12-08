@@ -11,6 +11,7 @@ import type { BrowserJob } from '../src/chat/browser-host/broker.js';
 import {
   didFor,
   errorText,
+  ledgerAdds,
   listMaxBytes,
   pageChanges,
   pageText,
@@ -31,7 +32,9 @@ import type {
 } from '../src/chat/browser/main-wire.js';
 import {
   ACT_LIST_MAX_BYTES,
+  BROWSER_ERROR_SENTENCES,
   LIST_MAX_BYTES,
+  PAGE_NOTE,
   parseBrowserResultText,
   READ_MAX_BYTES,
   READ_MAX_CHARS,
@@ -665,6 +668,50 @@ describe('browser service: one result', () => {
       },
       { conv: 'c1', mode: 'chat', owner: 't1', gen: 0, op: { kind: 'scroll', direction: 'up' } },
     ]);
+    await service.close();
+  });
+
+  it('T-1: a step sent before Take over or Stop reads as one fixed line and the old address, adds nothing to the ledger, and keeps the refs', async () => {
+    const control = new FakeControl();
+    const service = new BrowserService({ dir: '/nowhere', control });
+    const ledger: Array<{ url: string } | { text: string }> = [];
+    service.attach({
+      session: () => ({ conv: 'c1', images: false }),
+      allowsOpen: () => true,
+      ledgerAdd: (_key, add) => ledger.push(add),
+      holdCap: () => {},
+    });
+    const signal = new AbortController().signal;
+    const cart = facts({ url: 'https://shop.example/cart', title: 'Cart' });
+    control.answer = () => ({ ok: true, page: cart, walk: walk([c(5, 'Pay')]), read: null, image: null });
+    await service.run(job({ tool: 'browser_snapshot', offset: 0, find: null }), signal);
+    ledger.length = 0;
+    for (const code of ['sent-taken-over', 'sent-stopped'] as const) {
+      control.answer = () => ({ ok: false, code, reason: null, page: cart, walk: null });
+      const reply = await service.run(job({ tool: 'browser_click', ref: 'e5' }, 'https://shop.example'), signal);
+      expect(reply.text).toBe(
+        [
+          `BROWSER_ERROR ${code}`,
+          BROWSER_ERROR_SENTENCES[code],
+          '',
+          'url: https://shop.example/cart',
+          'title: Cart',
+          'part: no items',
+          PAGE_NOTE,
+        ].join('\n'),
+      );
+      expect(parseBrowserResultText(reply.text)).toMatchObject({ kind: 'error', code });
+      expect(ledgerAdds(reply.text)).toEqual([]);
+      expect(ledger).toEqual([]);
+      expect(service.describeRef('c1', 'e5')).toEqual({ role: 'button', name: 'Pay' });
+      expect(service.pageOrigin('c1')).toBe('https://shop.example');
+    }
+    expect(BROWSER_ERROR_SENTENCES['sent-taken-over']).toBe(
+      'The user took over the browser tab after this step was sent, so it may have gone through. Do not repeat it blindly: call browser_snapshot first.',
+    );
+    expect(BROWSER_ERROR_SENTENCES['sent-stopped']).toBe(
+      'The user stopped the browser after this step was sent, so it may have gone through. Do not repeat it or call the browser tools again in this answer. Tell the user where you stopped.',
+    );
     await service.close();
   });
 });

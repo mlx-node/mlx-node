@@ -146,7 +146,13 @@ export type AgentTabErrorCode =
   | 'hidden'
   | 'no-window'
   | 'page-changed'
-  | 'failed';
+  | 'failed'
+  /**
+   * The op's input went out, then a Take over or Stop came: it may have gone through and must not be sent again. The
+   * page is the one the op started on, since the page may be the user's now; no reason, no list.
+   */
+  | 'sent-taken-over'
+  | 'sent-stopped';
 
 export type AgentTabReply =
   | {

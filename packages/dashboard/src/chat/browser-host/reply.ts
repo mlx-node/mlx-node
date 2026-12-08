@@ -35,6 +35,8 @@ export const AGENT_TAB_ERROR_CODES: readonly AgentTabErrorCode[] = [
   'no-window',
   'page-changed',
   'failed',
+  'sent-taken-over',
+  'sent-stopped',
 ];
 
 const EVENTS_MAX = 8;
@@ -287,6 +289,9 @@ export function readAgentTabReply(value: unknown): AgentTabReply | null {
   if (ok === false) {
     const r = exact(value, ['ok', 'code', 'reason', 'page', 'walk']);
     if (r === null || !AGENT_TAB_ERROR_CODES.includes(r.code as AgentTabErrorCode)) return null;
+    if ((r.code === 'sent-taken-over' || r.code === 'sent-stopped') && (r.reason !== null || r.walk !== null)) {
+      return null;
+    }
     if (r.reason !== null && (!str(r.reason, budget) || r.reason.length > REASON_MAX_CHARS)) return null;
     const page = r.page === null ? null : readPage(r.page, budget);
     if (r.page !== null && page === null) return null;

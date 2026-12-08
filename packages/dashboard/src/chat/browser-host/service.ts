@@ -21,7 +21,13 @@ import {
   type BrowserControl,
   type Walk,
 } from '../browser/main-wire.js';
-import { ERROR_PAGE_CODES, formatErrorText, TAB_CLOSED_REASON, type BrowserErrorCode } from '../browser/result-text.js';
+import {
+  ERROR_PAGE_CODES,
+  formatErrorText,
+  SENT_CODES,
+  TAB_CLOSED_REASON,
+  type BrowserErrorCode,
+} from '../browser/result-text.js';
 import type { ChatMode } from '../types.js';
 import { BrowserBroker, endedReply, type BrowserGrant, type BrowserJob } from './broker.js';
 import {
@@ -483,6 +489,12 @@ export class BrowserService implements BrowserSource {
       if (code === 'no-tab') this.forget(tab);
       const page = reply.page;
       if (page === null || !isWebUrl(page.url)) return textReply(formatErrorText(code, reply.reason));
+      // The page after a sent step may be the user's: the list, refs and address stay as they were.
+      if (SENT_CODES.includes(code)) {
+        return textReply(
+          formatErrorText(code, null, { url: page.url, title: page.title, part: { kind: 'none' }, lines: [] }),
+        );
+      }
       if (!ERROR_PAGE_CODES.includes(code)) {
         tab.url = page.url;
         return textReply(formatErrorText(code, reply.reason));

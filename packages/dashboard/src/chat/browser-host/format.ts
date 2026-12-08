@@ -24,6 +24,7 @@ import {
   READ_MAX_BYTES,
   READ_MAX_CHARS,
   sectionLine,
+  SENT_CODES,
   type BrowserChange,
   type BrowserDid,
   type BrowserErrorCode,
@@ -439,12 +440,13 @@ export type LedgerAdd = { url: string } | { text: string };
 
 /**
  * What one result text adds to the session's address ledger: the page address it shows whole (a cut one ends with
- * `…`), and a read part's body. The live call and a reload or rewind both read the text the model got through this,
- * so a ledger rebuilt from the kept results holds exactly what the live one did.
+ * `…`), and a read part's body; nothing for a step sent before the user took over or stopped. The live call and a
+ * reload or rewind both read the text the model got through this, so a ledger rebuilt from the kept results holds
+ * exactly what the live one did.
  */
 export function ledgerAdds(text: string): LedgerAdd[] {
   const result = parseBrowserResultText(text);
-  if (result === null) return [];
+  if (result === null || (result.kind === 'error' && SENT_CODES.includes(result.code))) return [];
   const url = result.kind === 'error' ? (result.page?.url ?? null) : result.url;
   const adds: LedgerAdd[] = [];
   if (url !== null && !url.endsWith('…')) adds.push({ url });

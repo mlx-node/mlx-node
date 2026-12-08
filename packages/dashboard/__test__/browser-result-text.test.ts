@@ -1,6 +1,6 @@
 /**
  * The browser tool result text: what the host writes is exactly what the host and the page read back, for all four
- * heads and all 20 error codes; page-chosen names, titles and addresses stay one cleaned line (a name cannot fake a
+ * heads and all 22 error codes; page-chosen names, titles and addresses stay one cleaned line (a name cannot fake a
  * ref line or a head line); any text the writer would not write is refused whole. The page keeps a byte-equal copy.
  */
 
@@ -39,6 +39,7 @@ import {
   parseBrowserDid,
   parseBrowserResultText,
   sectionLine,
+  SENT_CODES,
   SHOT_NOTE,
   type BrowserChange,
   type BrowserDid,
@@ -127,8 +128,8 @@ const DIDS: BrowserDid[] = [
 ];
 
 describe('browser result text: errors', () => {
-  it('round-trips every one of the 20 codes with its fixed sentence', () => {
-    expect(BROWSER_ERROR_CODES).toHaveLength(20);
+  it('round-trips every one of the 22 codes with its fixed sentence', () => {
+    expect(BROWSER_ERROR_CODES).toHaveLength(22);
     for (const code of BROWSER_ERROR_CODES) {
       const text = formatErrorText(code);
       expect(text).toBe(`BROWSER_ERROR ${code}\n${BROWSER_ERROR_SENTENCES[code]}`);
@@ -189,6 +190,36 @@ describe('browser result text: errors', () => {
       });
       const empty = formatErrorText(code, null, { ...block, part: { kind: 'none' }, lines: [] });
       expect(parseBrowserResultText(empty)).toMatchObject({ page: { part: 'no items', lines: [] } });
+    }
+  });
+
+  it('T-1: a step sent before Take over or Stop shows the page it started on and never a list', () => {
+    expect([...SENT_CODES].sort()).toEqual(['sent-stopped', 'sent-taken-over']);
+    for (const code of SENT_CODES) {
+      const block = {
+        url: 'https://shop.example/cart',
+        title: 'Cart',
+        part: { kind: 'items' as const, from: 1, to: 1, total: 1, cut: false },
+        lines: [MARKER_LINES.visible, controlLine(control({ name: 'Pay' }))],
+      };
+      const text = formatErrorText(code, 'disabled', block);
+      expect(text).toBe(
+        `BROWSER_ERROR ${code}\n${BROWSER_ERROR_SENTENCES[code]}\n\nurl: https://shop.example/cart\ntitle: Cart\npart: no items\n${PAGE_NOTE}`,
+      );
+      expect(parseBrowserResultText(text)).toEqual({
+        kind: 'error',
+        code,
+        sentence: BROWSER_ERROR_SENTENCES[code],
+        reason: null,
+        page: { url: block.url, title: block.title, part: 'no items', lines: [] },
+      });
+      const listed = formatErrorText('stale-ref', null, block).replace(
+        'BROWSER_ERROR stale-ref',
+        `BROWSER_ERROR ${code}`,
+      );
+      expect(
+        parseBrowserResultText(listed.replace(BROWSER_ERROR_SENTENCES['stale-ref'], BROWSER_ERROR_SENTENCES[code])),
+      ).toBeNull();
     }
   });
 });
