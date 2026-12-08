@@ -11,6 +11,7 @@ import { toast } from '../../lib/toast';
 import { PageSection } from '../../shell/page';
 import { RemoteHostSection } from './remote-host';
 import { type ConnectTarget, RemoteHostsSection } from './remote-hosts';
+import { RemoteHowSection } from './remote-how';
 import { type PairTarget, RemotePairDialog } from './remote-pair-dialog';
 import styles from './remote.module.css';
 import settingsStyles from './settings.module.css';
@@ -131,6 +132,8 @@ export function RemoteSection(): ReactElement {
           </Button>
         </div>
       ) : null}
+
+      <RemoteHowSection remote={remote} />
 
       <RemoteHostSection remote={remote} refresh={refresh} />
 

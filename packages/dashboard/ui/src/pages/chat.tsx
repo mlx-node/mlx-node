@@ -1512,6 +1512,7 @@ export default function Chat(): ReactElement {
       else if ('queued' in reply) {
         announce(fill(CHAT.queue.status.queued, { n: queued.items.length + 1 }));
         if (reply.steer !== undefined) toastSteerRefusal(reply.steer === 'late' ? 'steer-late' : 'steer-busy');
+        else if (now && files.length > 0) toast.info(CHAT.queue.sendNowOffFiles);
       } else {
         // The answer ended first: the message ran as a new answer.
         announce(CHAT.status.sent);

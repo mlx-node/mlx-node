@@ -62,6 +62,8 @@ const JS_URL_PREFIXES = [
   'https://cli.github.com',
   // What's new: Full changelog.
   'https://portato.si/changelog',
+  // Settings › Remote › How it works: Read the guide.
+  'https://portato.si/docs/portato#remote',
   // Export for debug: Open an issue.
   'https://github.com/mlx-node/mlx-node/issues/new',
   // Gmail: Open in Gmail on a sent draft and Check in Gmail (Sent mail) of a draft whose delivery is unknown, in the
