@@ -250,6 +250,7 @@ export type RemoteActionName =
   | 'cloudflare-set-up-token'
   | 'cloudflare-sign-in'
   | 'cloudflare-retry'
+  | 'cloudflare-pick-account'
   | 'cloudflare-cancel'
   | 'cloudflare-turn-off'
   | 'cloudflare-address';
@@ -380,6 +381,8 @@ function isValidRemoteActionRequest(value: unknown): value is Record<string, unk
         value.token.length > 0 &&
         value.token.length <= CLOUDFLARE_TOKEN_MAX_CHARS
       );
+    case 'cloudflare-pick-account':
+      return keys === 2 && isValidRemoteEntityId(value.accountId);
     case 'cancel-pair-request':
     case 'clear-pair-request':
       return keys === 2 && isValidRemoteEntityId(value.id);

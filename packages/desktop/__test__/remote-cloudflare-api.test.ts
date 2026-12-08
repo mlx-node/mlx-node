@@ -392,7 +392,7 @@ describe('the Cloudflare API', () => {
       { id: 'acc1', name: 'Me' },
       { id: 'acc2', name: '' },
     ]);
-    expect(fake.calls[0]!.url).toBe(`${CLOUDFLARE_API_BASE}/accounts?per_page=50`);
+    expect(fake.calls[0]!.url).toBe(`${CLOUDFLARE_API_BASE}/accounts?page=1&per_page=50`);
     expect(fake.calls[0]!.init.method).toBe('GET');
     expectHeaders(fake.calls[0]!);
     for (const bad of [ok({ id: 'x' }), ok([{ id: 'x' }]), ok([{ id: '', name: 'n' }])]) {
@@ -400,6 +400,35 @@ describe('the Cloudflare API', () => {
       expect(error).toBeInstanceOf(CloudflareApiError);
       expect((error as CloudflareApiError).kind).toBe('other');
     }
+  });
+
+  it('lists the accounts of every page, each once: up to total_pages, else up to a short page, and at most 20 pages', async () => {
+    const page = (ids: string[], totalPages?: number): Response =>
+      json(200, {
+        success: true,
+        errors: [],
+        messages: [],
+        result: ids.map((id) => ({ id, name: `Name ${id}` })),
+        ...(totalPages !== undefined ? { result_info: { total_pages: totalPages } } : {}),
+      });
+    const full = (n: number): string[] => Array.from({ length: 50 }, (_, i) => `p${n}-${i}`);
+    const ids = async (fake: ReturnType<typeof fakeFetch>): Promise<string[]> =>
+      (await listCloudflareAccounts(api(fake))).map((account) => account.id);
+
+    const counted = fakeFetch(page(full(1), 3), page(full(2), 3), page(['last', 'p1-0'], 3));
+    expect(await ids(counted)).toEqual([...full(1), ...full(2), 'last']);
+    expect(counted.calls.map((call) => call.url)).toEqual([
+      `${CLOUDFLARE_API_BASE}/accounts?page=1&per_page=50`,
+      `${CLOUDFLARE_API_BASE}/accounts?page=2&per_page=50`,
+      `${CLOUDFLARE_API_BASE}/accounts?page=3&per_page=50`,
+    ]);
+    expectHeaders(counted.calls[2]!);
+    const short = fakeFetch(page(full(1)), page(['p2-0']));
+    expect(await ids(short)).toEqual([...full(1), 'p2-0']);
+    expect(short.calls).toHaveLength(2);
+    const endless = fakeFetch(...Array.from({ length: 25 }, (_, n) => page(full(n), 99)));
+    expect(await ids(endless)).toHaveLength(20 * 50);
+    expect(endless.calls).toHaveLength(20);
   });
 
   it('finds an account page by page: up to total_pages, else up to a short page, and at most 20 pages', async () => {

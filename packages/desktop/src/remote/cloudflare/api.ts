@@ -223,25 +223,43 @@ function readAccounts(result: unknown): CloudflareAccount[] {
   return accounts;
 }
 
-/** The accounts the token can reach (the first 50). */
-export async function listCloudflareAccounts(api: CloudflareApi): Promise<CloudflareAccount[]> {
-  return readAccounts(await call(api, 'GET', `/accounts?per_page=${ACCOUNTS_PER_PAGE}`));
-}
-
 /**
- * The account with this id among those the token can reach, or null. Reads page after page until `total_pages`, or
- * without it a short page, and at most 20 pages.
+ * Hands `visit` the accounts the token can reach, page after page, until it returns true, `total_pages` is reached
+ * (without it, a short page), or 20 pages are read.
  */
-export async function findCloudflareAccount(api: CloudflareApi, accountId: string): Promise<CloudflareAccount | null> {
+async function eachAccountPage(api: CloudflareApi, visit: (accounts: CloudflareAccount[]) => boolean): Promise<void> {
   for (let page = 1; page <= MAX_ACCOUNT_PAGES; page += 1) {
     const envelope = await send(api, 'GET', `/accounts?page=${page}&per_page=${ACCOUNTS_PER_PAGE}`);
     const accounts = readAccounts(envelope.result);
-    const found = accounts.find((account) => account.id === accountId);
-    if (found !== undefined) return found;
+    if (visit(accounts)) return;
     const last = envelope.totalPages !== null ? page >= envelope.totalPages : accounts.length < ACCOUNTS_PER_PAGE;
-    if (last) return null;
+    if (last) return;
   }
-  return null;
+}
+
+/** Every account the token can reach, each once, from at most 20 pages. */
+export async function listCloudflareAccounts(api: CloudflareApi): Promise<CloudflareAccount[]> {
+  const all: CloudflareAccount[] = [];
+  const seen = new Set<string>();
+  await eachAccountPage(api, (accounts) => {
+    for (const account of accounts) {
+      if (seen.has(account.id)) continue;
+      seen.add(account.id);
+      all.push(account);
+    }
+    return false;
+  });
+  return all;
+}
+
+/** The account with this id among those the token can reach, or null. */
+export async function findCloudflareAccount(api: CloudflareApi, accountId: string): Promise<CloudflareAccount | null> {
+  let found: CloudflareAccount | null = null;
+  await eachAccountPage(api, (accounts) => {
+    found = accounts.find((account) => account.id === accountId) ?? null;
+    return found !== null;
+  });
+  return found;
 }
 
 function readSubdomain(result: unknown): string {

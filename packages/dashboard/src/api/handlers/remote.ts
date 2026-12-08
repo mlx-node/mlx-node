@@ -450,6 +450,21 @@ export async function handleRemoteCloudflareRetry(ctx: RemoteApiContext, req: Ap
   return unwrapRemoteResult(await requireRemoteControl(ctx)({ action: 'cloudflare-retry' }));
 }
 
+function readCloudflareAccountIdBody(body: unknown): string {
+  const record = assertObjectBody(body, ['accountId']);
+  const accountId = record.accountId;
+  if (typeof accountId !== 'string' || accountId.length === 0 || accountId.length > MAX_ID_CHARS) {
+    throw ApiError.badRequest('Field "accountId" must be a non-empty string.');
+  }
+  return accountId;
+}
+
+/** `POST /api/remote/host/cloudflare/pick-account`: the account a first setup deploys into, from `accounts`. */
+export async function handleRemoteCloudflarePickAccount(ctx: RemoteApiContext, req: ApiRequest): Promise<unknown> {
+  const accountId = readCloudflareAccountIdBody(requireBody(req));
+  return unwrapRemoteResult(await requireRemoteControl(ctx)({ action: 'cloudflare-pick-account', accountId }));
+}
+
 /** `POST /api/remote/host/cloudflare/cancel` */
 export async function handleRemoteCloudflareCancel(ctx: RemoteApiContext, req: ApiRequest): Promise<unknown> {
   noBody(requireBody(req));
@@ -513,6 +528,11 @@ const REMOTE_ROUTES: readonly RemoteRouteEntry[] = [
     handler: handleRemoteCloudflareSignIn,
   },
   { method: 'POST', segments: ['api', 'remote', 'host', 'cloudflare', 'retry'], handler: handleRemoteCloudflareRetry },
+  {
+    method: 'POST',
+    segments: ['api', 'remote', 'host', 'cloudflare', 'pick-account'],
+    handler: handleRemoteCloudflarePickAccount,
+  },
   {
     method: 'POST',
     segments: ['api', 'remote', 'host', 'cloudflare', 'cancel'],

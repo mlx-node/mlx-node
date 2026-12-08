@@ -373,7 +373,15 @@ export function retryCloudflare(): Promise<RemoteState> {
   return mutateRemote<RemoteState>('POST', '/remote/host/cloudflare/retry');
 }
 
-/** `POST /api/remote/host/cloudflare/cancel`: stops waiting for the browser. */
+/**
+ * `POST /api/remote/host/cloudflare/pick-account`: deploys into one of `accounts`; answers once the relay is deployed,
+ * and the state leaves `pick-account` as the deploy starts.
+ */
+export function pickCloudflareAccount(accountId: string): Promise<RemoteState> {
+  return mutateRemote<RemoteState>('POST', '/remote/host/cloudflare/pick-account', { accountId });
+}
+
+/** `POST /api/remote/host/cloudflare/cancel`: stops waiting for the browser or for an account pick. */
 export function cancelCloudflare(): Promise<RemoteState> {
   return mutateRemote<RemoteState>('POST', '/remote/host/cloudflare/cancel');
 }
@@ -520,7 +528,7 @@ export function formatLocalClock(ms: number): string {
 /** The line, button, and hairline for the host's Cloudflare row; `self` is this device. */
 export function cloudflareRowView(state: CloudflareState, self: DeviceKind): CloudflareRowView {
   const via: 'browser' | 'token' = state.oauthAvailable && state.auth !== 'token' ? 'browser' : 'token';
-  const busy = state.status === 'browser' || state.status === 'deploying';
+  const busy = state.status === 'browser' || state.status === 'deploying' || state.status === 'pick-account';
   const view = (
     text: string,
     tone: CloudflareLineTone,
@@ -547,6 +555,11 @@ export function cloudflareRowView(state: CloudflareState, self: DeviceKind): Clo
       return view('Finish in your browser', 'live', { kind: 'cancel', label: 'Cancel' });
     case 'deploying':
       return view('Deploying the relay', 'live', null);
+    case 'pick-account':
+      return {
+        ...view('Pick the Cloudflare account for the relay', 'live', { kind: 'cancel', label: 'Cancel' }),
+        progress: null,
+      };
     case 'connecting':
       return view('Connecting', 'live', null);
     case 'warming':

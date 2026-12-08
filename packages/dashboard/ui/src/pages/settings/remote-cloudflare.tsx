@@ -1,5 +1,5 @@
 import { Check, CircleAlert, Copy, ExternalLink } from 'lucide-react';
-import { type FormEvent, type ReactElement, type ReactNode, useId, useRef, useState } from 'react';
+import { type FormEvent, type ReactElement, type ReactNode, useEffect, useId, useRef, useState } from 'react';
 
 import { CloudflareMark } from '../../components/arc-x/brand-mark/brand-mark';
 import { ButtonLink } from '../../components/arc-x/button-link/button-link';
@@ -12,8 +12,10 @@ import {
   ConnectorToggle,
 } from '../../components/arc-x/connector-list/connector-list';
 import { useCopyRun } from '../../components/arc-x/copy-action/copy-action';
+import { OptionList } from '../../components/arc-x/option-list/option-list';
 import { Alert } from '../../components/arc/alert/alert';
 import { Button } from '../../components/arc/button/button';
+import { Combobox } from '../../components/arc/combobox/combobox';
 import { Dialog, DialogContent } from '../../components/arc/dialog/dialog';
 import { Input } from '../../components/arc/input/input';
 import { writeClipboard } from '../../components/arc/lib/use-copy-feedback';
@@ -26,6 +28,7 @@ import {
   type DeviceKind,
   deviceKindNoun,
   getCloudflareAddress,
+  pickCloudflareAccount,
   retryCloudflare,
   setUpCloudflare,
   setUpCloudflareWithToken,
@@ -132,6 +135,119 @@ function TokenDialog({ open, templateUrl, onClose }: TokenDialogProps): ReactEle
   );
 }
 
+type CloudflareAccount = CloudflareState['accounts'][number];
+
+/** Up to this many accounts are one list; more take a search field. */
+const LIST_MAX = 6;
+
+/** The start of the account's ID, only when another account has the same name. */
+function idNotes(accounts: readonly CloudflareAccount[]): (account: CloudflareAccount) => string | undefined {
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  for (const { name } of accounts) {
+    if (seen.has(name)) repeated.add(name);
+    seen.add(name);
+  }
+  return (account) => (repeated.has(account.name) ? `Account ID ${account.id.slice(0, 8)}` : undefined);
+}
+
+/** The first setup's account pick: one list for a few accounts, a search field and a button for more. */
+function AccountPicker({
+  accounts,
+  busy,
+  pickingNow,
+}: {
+  accounts: readonly CloudflareAccount[];
+  /** Another action of the row is in flight. */
+  busy: boolean;
+  /** The row's status is still the pick; a ref, since the row's exit keeps this picker with its last props. */
+  pickingNow: { readonly current: boolean };
+}): ReactElement {
+  const [picked, setPicked] = useState<string | null>(null);
+  const [chosen, setChosen] = useState('');
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const idNote = idNotes(accounts);
+
+  const pick = (accountId: string): void => {
+    if (picked !== null || busy || accountId === '') return;
+    setPicked(accountId);
+    pickCloudflareAccount(accountId).catch((err: unknown) => {
+      // The row left the pick (Cancel, or a deploy that failed): its line already tells.
+      if (!mounted.current || !pickingNow.current) return;
+      setPicked(null);
+      toast.error('Could not pick the Cloudflare account', { description: errMessage(err) });
+    });
+  };
+
+  const note = (
+    <p className={styles.pickNote}>
+      Your sign-in can reach more than one account. Portato deploys the relay into the one you pick.
+    </p>
+  );
+
+  if (accounts.length <= LIST_MAX)
+    return (
+      <>
+        {note}
+        <div className={styles.choices}>
+          <OptionList
+            label="Cloudflare accounts"
+            value={picked ?? ''}
+            onValueChange={pick}
+            disabled={busy}
+            stacked
+            options={accounts.map((account) => ({
+              value: account.id,
+              title: account.name,
+              note: idNote(account),
+              working: picked === account.id,
+              workingLabel: 'Deploying',
+              disabled: picked !== null && picked !== account.id,
+            }))}
+          />
+        </div>
+      </>
+    );
+
+  // The ID leads, since the field and its items cut a long label at the end.
+  const options = accounts.map((account) => {
+    const id = idNote(account);
+    return { value: account.id, label: id === undefined ? account.name : `${id} · ${account.name}` };
+  });
+  return (
+    <>
+      {note}
+      <div className={styles.search}>
+        <Combobox
+          label="Cloudflare account"
+          placeholder="Search accounts"
+          emptyMessage="No account has that name"
+          options={options}
+          title={options.find((option) => option.value === chosen)?.label}
+          value={chosen}
+          onValueChange={setChosen}
+          disabled={picked !== null || busy}
+        />
+        <Button
+          type="button"
+          variant="primary"
+          loading={picked !== null}
+          disabled={chosen === '' || busy}
+          onClick={() => pick(chosen)}
+        >
+          Use this account
+        </Button>
+      </div>
+    </>
+  );
+}
+
 function authText(auth: CloudflareState['auth']): string {
   if (auth === 'token') return 'Set up with an API token';
   if (auth === 'oauth') return 'Signed in to Cloudflare';
@@ -162,8 +278,11 @@ export function CloudflareAccess({
   const [pending, setPending] = useState<CloudflareRowAction['kind'] | null>(null);
   const [tokenDialog, setTokenDialog] = useState<TokenDialogState | null>(null);
   const copy = useCopyRun<'address'>(`cloudflare:${cloudflare.hostName ?? ''}`);
-  const open = toggled && view.canTurnOff;
   const { status } = cloudflare;
+  const picking = status === 'pick-account';
+  const pickingNow = useRef(picking);
+  pickingNow.current = picking;
+  const open = (toggled && view.canTurnOff) || picking;
 
   const openToken = (): void => setTokenDialog((current) => ({ key: (current?.key ?? 0) + 1, open: true }));
 
@@ -284,7 +403,9 @@ export function CloudflareAccess({
     />
   ) : null;
 
-  const details = view.canTurnOff ? (
+  const details = picking ? (
+    <AccountPicker accounts={cloudflare.accounts} busy={pending !== null} pickingNow={pickingNow} />
+  ) : view.canTurnOff ? (
     <>
       <ConnectorChecks label="About the relay" checks={view.details} layout="line" />
       <ConnectorFoot

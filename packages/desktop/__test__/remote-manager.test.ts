@@ -52,7 +52,7 @@ import { newRelayKey } from '../src/remote/relay/address.js';
 import { connectRelaySocket, type RelaySocketConnector } from '../src/remote/relay/connect.js';
 import { atomicWritePrivateFile, encodePairingCode, openRemoteStore, type SecretBox } from '../src/remote/store.js';
 import type { WsOptions } from '../src/remote/ws.js';
-import { createFakeCloudflare, FAKE_API_BASE } from './fixtures/cloudflare-api.js';
+import { createFakeCloudflare, FAKE_ACCOUNT, FAKE_API_BASE } from './fixtures/cloudflare-api.js';
 import { startFakeRelay } from './fixtures/relay-harness.js';
 
 const NO_KEEPALIVE: WsOptions = { pingIntervalMs: 0, pongTimeoutMs: 0 };
@@ -1286,7 +1286,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
     expect(restricted.manager.getState().host.error).toBeTruthy();
   });
 
-  it('dispatches all 22 local /api/remote/* routes accurately via dispatchLocalRemoteCall', async () => {
+  it('dispatches all 23 local /api/remote/* routes accurately via dispatchLocalRemoteCall', async () => {
     const seen: unknown[] = [];
     const fakeHandle = async (req: unknown): Promise<ApiResponse> => {
       seen.push(req);
@@ -1317,6 +1317,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       { method: 'POST', path: '/api/remote/host/cloudflare/token', body: { token: 'cf-token' } },
       { method: 'POST', path: '/api/remote/host/cloudflare/sign-in' },
       { method: 'POST', path: '/api/remote/host/cloudflare/retry' },
+      { method: 'POST', path: '/api/remote/host/cloudflare/pick-account', body: { accountId: 'acc-2' } },
       { method: 'POST', path: '/api/remote/host/cloudflare/cancel' },
       { method: 'DELETE', path: '/api/remote/host/cloudflare' },
       { method: 'GET', path: '/api/remote/host/cloudflare/address' },
@@ -1347,6 +1348,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       { action: 'cloudflare-set-up-token', token: 'cf-token' },
       { action: 'cloudflare-sign-in' },
       { action: 'cloudflare-retry' },
+      { action: 'cloudflare-pick-account', accountId: 'acc-2' },
       { action: 'cloudflare-cancel' },
       { action: 'cloudflare-turn-off' },
       { action: 'cloudflare-address' },
@@ -1388,6 +1390,10 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       { method: 'POST', path: '/api/remote/pair/request', body: { host: '192.168.1.10' } },
       { method: 'POST', path: '/api/remote/pair/request/cancel' },
       { method: 'POST', path: '/api/remote/pair/request/clear', body: { id: '' } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/pick-account' },
+      { method: 'POST', path: '/api/remote/host/cloudflare/pick-account', body: { accountId: '' } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/pick-account', body: { accountId: 7 } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/pick-account', body: { accountId: 'a'.repeat(257) } },
     ];
     for (const call of badPairRequests) {
       const res = await dispatchLocalRemoteCall(call, fakeHandle);
@@ -1398,6 +1404,9 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       fakeHandle,
     );
     expect(getPairRequest).toMatchObject({ ok: false, status: 405 });
+    expect(
+      await dispatchLocalRemoteCall({ method: 'GET', path: '/api/remote/host/cloudflare/pick-account' }, fakeHandle),
+    ).toMatchObject({ ok: false, status: 405 });
 
     // Parse error carried in bodyError -> 400
     const badBody = await dispatchLocalRemoteCall(
@@ -4570,6 +4579,37 @@ describe('RemoteManager: through Cloudflare', () => {
     await waitFor(() => studio.manager.getState().cloudflare.status === 'ready', 3_000, 'the relay to reconnect');
     expect(relay.socketCount('host')).toBe(1);
     expect(api.uploads).toHaveLength(1);
+  });
+
+  it('asks which account when the sign-in reaches two, and deploys into the one picked', async () => {
+    const api = createFakeCloudflare();
+    api.moreAccounts = [{ id: 'acc-other', name: 'Other team' }];
+    const relay = await startFakeRelay({ hostKey: newRelayKey(), accessKey: newRelayKey() });
+    cleanups.push(() => relay.close());
+    api.onUpload = (upload) => relay.setKeyHashes(upload);
+    const studio = await createPeerHarness('Mac Studio', createMockMdnsBus(), {
+      cloudflare: { fetch: api.fetch, apiBaseUrl: FAKE_API_BASE, env: {} },
+      relayConnectSocket: (o) =>
+        connectRelaySocket({ ...o, url: relay.url, allowInsecure: true, wsOptions: NO_KEEPALIVE }),
+    });
+    await startHostSharing(studio, 'control', false);
+    expect((await studio.manager.handleAction({ action: 'cloudflare-set-up-token', token: 'cf-api-token' })).ok).toBe(
+      true,
+    );
+    expect(studio.manager.getState().cloudflare).toMatchObject({
+      status: 'pick-account',
+      accounts: [{ id: 'acc-other', name: 'Other team' }, FAKE_ACCOUNT],
+    });
+
+    const unknown = await studio.manager.handleAction({ action: 'cloudflare-pick-account', accountId: 'acc-unknown' });
+    expect(unknown).toMatchObject({ ok: false, code: 'E_BAD_REQUEST' });
+    expect(studio.manager.getState().cloudflare.status).toBe('pick-account');
+
+    const picked = await studio.manager.handleAction({ action: 'cloudflare-pick-account', accountId: FAKE_ACCOUNT.id });
+    expect(picked.ok).toBe(true);
+    expect(api.uploads).toHaveLength(1);
+    await waitFor(() => studio.manager.getState().cloudflare.status === 'ready', 5_000, 'the relay to connect');
+    expect(studio.manager.getState().cloudflare).toMatchObject({ accountName: FAKE_ACCOUNT.name, accounts: [] });
   });
 
   interface LanPair {

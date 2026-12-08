@@ -162,6 +162,7 @@ export interface SavedRemoteHost {
  * - `not-set-up`: no relay.
  * - `browser`: waiting for the user to finish signing in to Cloudflare in the browser.
  * - `deploying` (progress 0.5): uploading the relay, on setup or when an update ships a new relay.
+ * - `pick-account`: the first setup's sign-in reaches several Cloudflare accounts; it waits for one from `accounts`.
  * - `connecting`: reaching the relay (progress 0.85 right after a deploy, else null).
  * - `warming` (0.9): a relay deployed just now is not reachable yet (a new workers.dev name can take minutes).
  * - `ready`: the relay is connected.
@@ -176,6 +177,7 @@ export type CloudflareStatus =
   | 'not-set-up'
   | 'browser'
   | 'deploying'
+  | 'pick-account'
   | 'connecting'
   | 'warming'
   | 'ready'
@@ -202,6 +204,8 @@ export interface CloudflareState {
   error: string | null;
   /** Opens Cloudflare's token page with the relay's permissions filled in. */
   tokenTemplateUrl: string;
+  /** The accounts to pick from while `status` is `pick-account`, else empty. */
+  accounts: { id: string; name: string }[];
 }
 
 export interface RemoteHostState {
@@ -324,6 +328,7 @@ export type RemoteActionRequest =
   | { action: 'cloudflare-set-up-token'; token: string }
   | { action: 'cloudflare-sign-in' }
   | { action: 'cloudflare-retry' }
+  | { action: 'cloudflare-pick-account'; accountId: string }
   | { action: 'cloudflare-cancel' }
   | { action: 'cloudflare-turn-off' }
   | { action: 'cloudflare-address' };
@@ -339,6 +344,7 @@ export const CLOUDFLARE_STATUSES: readonly CloudflareStatus[] = [
   'not-set-up',
   'browser',
   'deploying',
+  'pick-account',
   'connecting',
   'warming',
   'ready',
@@ -359,6 +365,7 @@ export const DEFAULT_CLOUDFLARE_STATE: CloudflareState = {
   limitResetsAt: null,
   error: null,
   tokenTemplateUrl: '',
+  accounts: [],
 };
 
 const HOST_SHARING_MODES: readonly HostSharingMode[] = ['off', 'inference', 'control'];
@@ -520,6 +527,10 @@ function isRemotePath(value: unknown): value is RemotePath {
   return value === 'direct' || value === 'relay';
 }
 
+function isCloudflareAccount(value: unknown): value is { id: string; name: string } {
+  return isRecord(value) && typeof value.id === 'string' && value.id.length > 0 && typeof value.name === 'string';
+}
+
 function isCloudflareState(value: unknown): value is CloudflareState {
   if (!isRecord(value)) return false;
   return (
@@ -532,7 +543,9 @@ function isCloudflareState(value: unknown): value is CloudflareState {
     typeof value.oauthAvailable === 'boolean' &&
     isFiniteNumberOrNull(value.limitResetsAt) &&
     isStringOrNull(value.error) &&
-    typeof value.tokenTemplateUrl === 'string'
+    typeof value.tokenTemplateUrl === 'string' &&
+    Array.isArray(value.accounts) &&
+    value.accounts.every(isCloudflareAccount)
   );
 }
 

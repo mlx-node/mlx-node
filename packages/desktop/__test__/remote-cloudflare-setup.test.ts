@@ -12,12 +12,14 @@ import {
   DELETE_FAILED_TEXT,
   nextUtcMidnight,
   NO_OAUTH_TEXT,
+  NOT_PICKING_TEXT,
   RELAY_COMPATIBILITY_DATE,
   relayKeyRefusedText,
   RELAY_VERSION,
   relayScriptName,
   SHARING_OFF_TEXT,
   SIGN_IN_TIMED_OUT_TEXT,
+  UNKNOWN_ACCOUNT_TEXT,
   WARMING_LIMIT_MS,
   type CloudflareRelay,
 } from '../src/remote/cloudflare/setup.js';
@@ -157,6 +159,40 @@ function bobTokenTo(bob: FakeCloudflare): (api: FakeCloudflare) => typeof fetch 
     );
 }
 
+async function freePort(): Promise<number> {
+  const net = await import('node:net');
+  return await new Promise((resolve) => {
+    const server = net.createServer();
+    server.listen(0, '127.0.0.1', () => {
+      const port = (server.address() as { port: number }).port;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+/** Signs in in the browser and answers Cloudflare's callback with a code; resolves once the callback page is sent. */
+async function browserSignIn(rig: Rig, port: number): Promise<void> {
+  const opened = rig.opened.length;
+  await rig.cf.signIn();
+  const state = new URL(rig.opened[opened]!).searchParams.get('state')!;
+  const page = await fetch(`http://127.0.0.1:${port}/cloudflare/callback?code=the-code&state=${state}`);
+  await page.text();
+}
+
+/** The refresh tokens (or access tokens) sent to Cloudflare's revoke endpoint, in order. */
+function revoked(rig: Rig): Array<string | null | undefined> {
+  return rig.api.calls
+    .filter((call) => call.path === CLOUDFLARE_REVOKE_ENDPOINT)
+    .map((call) => call.form?.get('token'));
+}
+
+/** Calls made inside one account (its workers.dev name, scripts): none may run before the account is picked. */
+function accountCalls(rig: Rig): string[] {
+  return rig.api.calls
+    .filter((call) => call.path.startsWith('/accounts/'))
+    .map((call) => `${call.method} ${call.path}`);
+}
+
 function seeded(overrides: Partial<CloudflareRelayConfig> = {}, secrets: Partial<CloudflareSecrets> = {}) {
   const config: CloudflareRelayConfig = {
     accountId: FAKE_ACCOUNT.id,
@@ -278,7 +314,7 @@ describe('Cloudflare relay setup', () => {
     await vi.waitFor(() => expect(next.cf.getState().status).toBe('ready'));
   });
 
-  it('keeps a new sign-in that reaches the relay account: a later failure shows its own error, and Try again works', async () => {
+  it('holds a new sign-in that reaches the relay account: a later failure shows its own error, and Try again uses it', async () => {
     // The saved token has expired: Cloudflare refuses every call made with it.
     const rig = await startRig({
       seed: seeded({ deployedVersion: 'older' }),
@@ -297,11 +333,32 @@ describe('Cloudflare relay setup', () => {
     rig.api.failNext(`PUT /accounts/${FAKE_ACCOUNT.id}/workers/scripts/${SCRIPT}`, 500, [10013]);
     await expect(rig.cf.setUpWithToken('new-token')).rejects.toThrow(refused);
     expect(rig.cf.getState()).toMatchObject({ status: 'error', setUp: true, error: refused });
-    expect(rig.store.getCloudflareSecrets()?.apiToken).toBe('new-token');
+    expect(rig.store.getCloudflareSecrets()?.apiToken).toBe('cf-api-token');
 
     await rig.cf.retry();
+    expect(rig.store.getCloudflareSecrets()?.apiToken).toBe('new-token');
     expect(rig.store.getCloudflareConfig()?.deployedVersion).toBe(RELAY_VERSION);
     await vi.waitFor(() => expect(rig.cf.getState().status).toBe('ready'));
+  });
+
+  it('saves a sign-in only once the relay is deployed: one refused on upload keeps and never ends the saved one', async () => {
+    const seed = seeded(
+      { auth: 'oauth' },
+      { apiToken: null, oauth: { accessToken: 'old-access', refreshToken: 'old-refresh', expiresAt: NOW + 3_600_000 } },
+    );
+    const rig = await startRig({ seed });
+    rig.api.subdomain = 'alice';
+    rig.api.scripts.set(SCRIPT, true);
+    const upload = `PUT /accounts/${FAKE_ACCOUNT.id}/workers/scripts/${SCRIPT}`;
+    rig.api.failNext(upload, 403, [10000]);
+    await expect(rig.cf.setUpWithToken('list-only-token')).rejects.toThrow();
+    expect(rig.store.getCloudflareConfig()?.auth).toBe('oauth');
+    expect(rig.store.getCloudflareSecrets()).toMatchObject({ apiToken: null, oauth: { refreshToken: 'old-refresh' } });
+    expect(rig.api.calls.filter((call) => call.path === CLOUDFLARE_REVOKE_ENDPOINT)).toEqual([]);
+
+    await rig.cf.retry();
+    const uploads = rig.api.calls.filter((call) => `${call.method} ${call.path}`.startsWith(upload));
+    expect(uploads.map((call) => call.authorization)).toEqual(['Bearer list-only-token', 'Bearer old-access']);
   });
 
   it('picks another workers.dev name when the first is taken', async () => {
@@ -458,9 +515,9 @@ describe('Cloudflare relay setup', () => {
     await vi.waitFor(() => expect(rig.relay.socketCount('host')).toBe(0));
   });
 
-  it('tries the revoke of a turn off again only after no answer, 429 or 5xx, at most 3 times, and still turns off', async () => {
+  it('turns off before the revoke answers, and tries the revoke again only after no answer, 429 or 5xx, at most 3 times', async () => {
     const revoke = `POST ${CLOUDFLARE_REVOKE_ENDPOINT}`;
-    const turnOff = async (prepare: (api: FakeCloudflare) => void): Promise<Rig> => {
+    const oauthRig = async (): Promise<Rig> => {
       const rig = await startRig({
         seed: seeded(
           { auth: 'oauth' },
@@ -468,27 +525,47 @@ describe('Cloudflare relay setup', () => {
         ),
       });
       rig.api.scripts.set(SCRIPT, true);
-      prepare(rig.api);
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-      let done = false;
-      const off = rig.cf.turnOff().finally(() => (done = true));
-      while (!done) await vi.advanceTimersByTimeAsync(500);
-      await off;
-      vi.useRealTimers();
-      expect(rig.api.scripts.has(SCRIPT)).toBe(false);
-      expect(rig.store.getCloudflareConfig()).toBeNull();
-      expect(rig.store.getCloudflareSecrets()).toBeNull();
       return rig;
     };
     const revokes = (rig: Rig): number =>
       rig.api.calls.filter((call) => call.path === CLOUDFLARE_REVOKE_ENDPOINT).length;
+    const waitOut = async (): Promise<void> => {
+      for (let i = 0; i < 10; i++) await vi.advanceTimersByTimeAsync(500);
+    };
+    const turnOff = async (prepare: (api: FakeCloudflare) => void, after?: (rig: Rig) => void): Promise<Rig> => {
+      const rig = await oauthRig();
+      prepare(rig.api);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      await rig.cf.turnOff();
+      expect(rig.api.scripts.has(SCRIPT)).toBe(false);
+      expect(rig.store.getCloudflareConfig()).toBeNull();
+      after?.(rig);
+      await waitOut();
+      vi.useRealTimers();
+      return rig;
+    };
 
-    expect(revokes(await turnOff((api) => api.failNext(revoke, 503, [])))).toBe(2);
+    const waiting = await oauthRig();
+    const held = waiting.api.holdNext(revoke);
+    waiting.api.failNext(revoke, 503, []);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const off = waiting.cf.turnOff();
+    await held.reached;
+    expect(waiting.store.getCloudflareConfig()).toBeNull();
+    expect(waiting.store.getCloudflareSecrets()).toBeNull();
+    expect(waiting.cf.getState()).toMatchObject({ status: 'not-set-up', setUp: false });
+    await off;
+    held.release();
+    await waitOut();
+    vi.useRealTimers();
+    expect(revokes(waiting)).toBe(2);
+
     expect(revokes(await turnOff((api) => api.failNext(revoke, 400, [])))).toBe(1);
-    const offline = await turnOff((api) => {
+    const offline = (api: FakeCloudflare): void => {
       for (let i = 0; i < 3; i++) api.dropNext(revoke);
-    });
-    expect(revokes(offline)).toBe(3);
+    };
+    expect(revokes(await turnOff(offline))).toBe(3);
+    expect(revokes(await turnOff(offline, (rig) => rig.cf.dispose()))).toBe(1);
   });
 
   it('keeps the relay when Cloudflare cannot delete it', async () => {
@@ -715,17 +792,6 @@ describe('Cloudflare relay setup', () => {
 });
 
 describe('Cloudflare sign-in in the browser', () => {
-  async function freePort(): Promise<number> {
-    const net = await import('node:net');
-    return await new Promise((resolve) => {
-      const server = net.createServer();
-      server.listen(0, '127.0.0.1', () => {
-        const port = (server.address() as { port: number }).port;
-        server.close(() => resolve(port));
-      });
-    });
-  }
-
   it('opens the browser with PKCE and deploys from the callback', async () => {
     const port = await freePort();
     const rig = await startRig({ loopbackPort: port });
@@ -767,6 +833,41 @@ describe('Cloudflare sign-in in the browser', () => {
     expect(revoked.map((call) => call.form?.get('token'))).toEqual(['old-refresh']);
   });
 
+  it('frees the port at once on Cancel during the token exchange, and ignores the late answer', async () => {
+    const port = await freePort();
+    let exchanged!: () => void;
+    const lateAnswer = new Promise<void>((resolve) => (exchanged = resolve));
+    const rig = await startRig({
+      loopbackPort: port,
+      fetch: (api) => async (input, init) => {
+        try {
+          return await api.fetch(input, init);
+        } finally {
+          if (input === CLOUDFLARE_TOKEN_ENDPOINT) exchanged();
+        }
+      },
+    });
+    await rig.cf.setUp();
+    const state = new URL(rig.opened[0]!).searchParams.get('state')!;
+    const exchange = rig.api.holdNext(`POST ${CLOUDFLARE_TOKEN_ENDPOINT}`);
+    rig.api.failNextToken('invalid_grant');
+    const page = fetch(`http://127.0.0.1:${port}/cloudflare/callback?code=the-code&state=${state}`).then(
+      (res) => res.text(),
+      () => 'cut',
+    );
+    await exchange.reached;
+    rig.cf.cancel();
+
+    await rig.cf.setUp();
+    expect(rig.cf.getState()).toMatchObject({ status: 'browser', error: null });
+    expect(await page).toBe('cut');
+    exchange.release();
+    await lateAnswer;
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(rig.cf.getState()).toMatchObject({ status: 'browser', error: null });
+    expect(rig.api.uploads).toHaveLength(0);
+  });
+
   it('cancels the wait, and times out after ten minutes', async () => {
     const port = await freePort();
     const rig = await startRig({ loopbackPort: port });
@@ -786,6 +887,335 @@ describe('Cloudflare sign-in in the browser', () => {
     expect(rig.cf.getState().oauthAvailable).toBe(false);
     await expect(rig.cf.setUp()).rejects.toThrow(NO_OAUTH_TEXT);
     expect(rig.cf.getState().tokenTemplateUrl.startsWith('https://dash.cloudflare.com/')).toBe(true);
+  });
+});
+
+describe('Cloudflare account picker', () => {
+  const OTHER = { id: 'acc-other', name: 'Other team' };
+
+  it('pauses a first setup whose sign-in reaches two accounts before any call into one, and deploys into the pick', async () => {
+    const rig = await startRig();
+    rig.api.moreAccounts = [OTHER];
+    await rig.cf.setUpWithToken('cf-api-token');
+    expect(rig.cf.getState()).toMatchObject({
+      status: 'pick-account',
+      setUp: false,
+      progress: null,
+      error: null,
+      accounts: [OTHER, FAKE_ACCOUNT],
+    });
+    expect(accountCalls(rig)).toEqual([]);
+    expect(rig.store.getCloudflareConfig()).toBeNull();
+    expect(rig.store.getCloudflareSecrets()).toBeNull();
+
+    await rig.cf.pickAccount(FAKE_ACCOUNT.id);
+    expect(rig.api.uploads.map((upload) => upload.scriptName)).toEqual([SCRIPT]);
+    expect(rig.store.getCloudflareConfig()).toMatchObject({
+      accountId: FAKE_ACCOUNT.id,
+      accountName: FAKE_ACCOUNT.name,
+      auth: 'token',
+    });
+    expect(rig.store.getCloudflareSecrets()?.apiToken).toBe('cf-api-token');
+    expect(rig.cf.getState().accounts).toEqual([]);
+    await vi.waitFor(() => expect(rig.cf.getState().status).toBe('ready'));
+  });
+
+  it('turns down a pick of an account it did not list, or with nothing to pick, and changes nothing', async () => {
+    const rig = await startRig();
+    await expect(rig.cf.pickAccount(FAKE_ACCOUNT.id)).rejects.toThrow(NOT_PICKING_TEXT);
+    rig.api.moreAccounts = [OTHER];
+    await rig.cf.setUpWithToken('cf-api-token');
+    const before = rig.cf.getState();
+    const calls = rig.api.calls.length;
+    await expect(rig.cf.pickAccount('acc-unknown')).rejects.toThrow(UNKNOWN_ACCOUNT_TEXT);
+    expect(rig.cf.getState()).toEqual(before);
+    expect(rig.api.calls).toHaveLength(calls);
+    expect(rig.store.getCloudflareConfig()).toBeNull();
+  });
+
+  it('lists the accounts of every page, and deploys into one past the first page', async () => {
+    const rig = await startRig();
+    rig.api.moreAccounts = Array.from({ length: 60 }, (_, i) => ({ id: `other${i}`, name: `Other ${i}` }));
+    await rig.cf.setUpWithToken('cf-api-token');
+    expect(rig.api.calls.map((call) => call.path)).toEqual([
+      '/accounts?page=1&per_page=50',
+      '/accounts?page=2&per_page=50',
+    ]);
+    expect(rig.cf.getState().accounts).toEqual([...rig.api.moreAccounts, FAKE_ACCOUNT]);
+    await rig.cf.pickAccount(FAKE_ACCOUNT.id);
+    expect(rig.store.getCloudflareConfig()?.accountId).toBe(FAKE_ACCOUNT.id);
+  });
+
+  it('never asks for an account when a relay exists: it keeps to the saved one', async () => {
+    const rig = await startRig({ seed: seeded({ deployedVersion: 'older' }) });
+    rig.api.subdomain = 'alice';
+    rig.api.scripts.set(SCRIPT, true);
+    rig.api.moreAccounts = [OTHER];
+    await rig.cf.setUpWithToken('cf-api-token');
+    expect(rig.api.uploads.map((upload) => upload.scriptName)).toEqual([SCRIPT]);
+    expect(rig.store.getCloudflareConfig()).toMatchObject({
+      accountId: FAKE_ACCOUNT.id,
+      deployedVersion: RELAY_VERSION,
+    });
+    await expect(rig.cf.pickAccount(OTHER.id)).rejects.toThrow(NOT_PICKING_TEXT);
+  });
+
+  it('Cancel while picking forgets the browser sign-in and ends it once, with nothing saved', async () => {
+    const port = await freePort();
+    const rig = await startRig({ loopbackPort: port });
+    rig.api.moreAccounts = [OTHER];
+    await browserSignIn(rig, port);
+    await vi.waitFor(() => expect(rig.cf.getState().status).toBe('pick-account'));
+    expect(revoked(rig)).toEqual([]);
+
+    rig.cf.cancel();
+    expect(rig.cf.getState()).toMatchObject({ status: 'not-set-up', error: null, accounts: [] });
+    await vi.waitFor(() => expect(revoked(rig)).toEqual(['oauth-refresh-1']));
+    await expect(rig.cf.pickAccount(FAKE_ACCOUNT.id)).rejects.toThrow(NOT_PICKING_TEXT);
+    expect(accountCalls(rig)).toEqual([]);
+    expect(rig.store.getCloudflareConfig()).toBeNull();
+    expect(rig.store.getCloudflareSecrets()).toBeNull();
+    expect(revoked(rig)).toEqual(['oauth-refresh-1']);
+  });
+
+  it('Cancel after the pick, while it deploys, ends the browser sign-in once with nothing saved', async () => {
+    const port = await freePort();
+    const rig = await startRig({ loopbackPort: port });
+    rig.api.moreAccounts = [OTHER];
+    await browserSignIn(rig, port);
+    await vi.waitFor(() => expect(rig.cf.getState().status).toBe('pick-account'));
+    const subdomain = rig.api.holdNext(`GET /accounts/${FAKE_ACCOUNT.id}/workers/subdomain`);
+    const pick = rig.cf.pickAccount(FAKE_ACCOUNT.id);
+    await subdomain.reached;
+    expect(rig.cf.getState().status).toBe('deploying');
+
+    rig.cf.cancel();
+    expect(rig.cf.getState()).toMatchObject({ status: 'not-set-up', error: null, accounts: [] });
+    subdomain.release();
+    await pick;
+    await vi.waitFor(() => expect(revoked(rig)).toEqual(['oauth-refresh-1']));
+    expect(rig.api.uploads).toEqual([]);
+    expect(rig.store.getCloudflareConfig()).toBeNull();
+    expect(rig.store.getCloudflareSecrets()).toBeNull();
+    expect(rig.cf.getState()).toMatchObject({ status: 'not-set-up', error: null, accounts: [] });
+    expect(revoked(rig)).toEqual(['oauth-refresh-1']);
+  });
+
+  it('drops the pick and ends the browser sign-in once when sharing turns off while it waits', async () => {
+    const port = await freePort();
+    const rig = await startRig({ loopbackPort: port });
+    rig.api.moreAccounts = [OTHER];
+    await browserSignIn(rig, port);
+    await vi.waitFor(() => expect(rig.cf.getState().status).toBe('pick-account'));
+
+    rig.sharing.on = false;
+    rig.cf.sync();
+    expect(rig.cf.getState()).toMatchObject({ status: 'sharing-off', accounts: [] });
+    await expect(rig.cf.pickAccount(FAKE_ACCOUNT.id)).rejects.toThrow(SHARING_OFF_TEXT);
+    await vi.waitFor(() => expect(revoked(rig)).toEqual(['oauth-refresh-1']));
+    expect(accountCalls(rig)).toEqual([]);
+    expect(rig.api.uploads).toEqual([]);
+    expect(rig.store.getCloudflareConfig()).toBeNull();
+
+    rig.sharing.on = true;
+    rig.cf.sync();
+    expect(rig.cf.getState()).toMatchObject({ status: 'not-set-up', accounts: [] });
+    await expect(rig.cf.pickAccount(FAKE_ACCOUNT.id)).rejects.toThrow(NOT_PICKING_TEXT);
+    expect(revoked(rig)).toEqual(['oauth-refresh-1']);
+  });
+
+  it('ends the browser sign-in once when Portato quits while it waits for a pick', async () => {
+    const port = await freePort();
+    const rig = await startRig({ loopbackPort: port });
+    rig.api.moreAccounts = [OTHER];
+    await browserSignIn(rig, port);
+    await vi.waitFor(() => expect(rig.cf.getState().status).toBe('pick-account'));
+    rig.cf.dispose();
+    await vi.waitFor(() => expect(revoked(rig)).toEqual(['oauth-refresh-1']));
+    expect(rig.store.getCloudflareSecrets()).toBeNull();
+  });
+
+  /**
+   * A relay whose saved token Cloudflare refuses, and a browser sign-in held after its upload failed. Cloudflare also
+   * refuses the sign-in's first access token once `clock` passes its end.
+   */
+  async function heldSignIn(clock = { t: NOW }): Promise<{ rig: Rig; port: number }> {
+    const port = await freePort();
+    const rig = await startRig({
+      seed: seeded({ deployedVersion: 'older' }),
+      loopbackPort: port,
+      now: () => clock.t,
+      fetch: (api) => (input, init) => {
+        const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+        const expired = auth === 'Bearer oauth-access-1' && clock.t >= NOW + 3_600_000;
+        if (auth === 'Bearer cf-api-token' || expired) api.failNext('', 401, [10000]);
+        return api.fetch(input, init);
+      },
+    });
+    rig.api.subdomain = 'alice';
+    rig.api.scripts.set(SCRIPT, true);
+    rig.api.failNext(`PUT /accounts/${FAKE_ACCOUNT.id}/workers/scripts/${SCRIPT}`, 500, [10013]);
+    await browserSignIn(rig, port);
+    await vi.waitFor(() => expect(rig.cf.getState().status).toBe('error'));
+    expect(rig.store.getCloudflareSecrets()?.apiToken).toBe('cf-api-token');
+    expect(revoked(rig)).toEqual([]);
+    return { rig, port };
+  }
+
+  it('turns off with the held sign-in, then ends it once', async () => {
+    const { rig } = await heldSignIn();
+    await rig.cf.turnOff();
+    const deletes = rig.api.calls.filter((call) => call.method === 'DELETE');
+    expect(deletes.map((call) => call.authorization)).toEqual(['Bearer oauth-access-1']);
+    expect(rig.api.scripts.has(SCRIPT)).toBe(false);
+    expect(rig.store.getCloudflareConfig()).toBeNull();
+    await vi.waitFor(() => expect(revoked(rig)).toEqual(['oauth-refresh-1']));
+  });
+
+  it('a new sign-in ends the held one once, and never the saved one', async () => {
+    const { rig } = await heldSignIn();
+    await rig.cf.signIn();
+    await vi.waitFor(() => expect(revoked(rig)).toEqual(['oauth-refresh-1']));
+    expect(rig.store.getCloudflareSecrets()?.apiToken).toBe('cf-api-token');
+    rig.cf.cancel();
+    expect(revoked(rig)).toEqual(['oauth-refresh-1']);
+  });
+
+  it('refreshes a held sign-in past its end before Try again or the redeploy, and saves the new tokens', async () => {
+    for (const resume of ['retry', 'redeploy'] as const) {
+      const clock = { t: NOW };
+      const { rig } = await heldSignIn(clock);
+      clock.t = NOW + 2 * 3_600_000;
+      rig.api.tokens = { access_token: 'oauth-access-2', refresh_token: 'oauth-refresh-2', expires_in: 3600 };
+      if (resume === 'retry') await rig.cf.retry();
+      else rig.cf.sync();
+      await vi.waitFor(() => expect(rig.store.getCloudflareConfig()?.deployedVersion).toBe(RELAY_VERSION));
+      const refresh = rig.api.calls.filter((call) => call.form?.get('grant_type') === 'refresh_token');
+      expect(refresh.map((call) => call.form?.get('refresh_token'))).toEqual(['oauth-refresh-1']);
+      expect(rig.store.getCloudflareSecrets()?.oauth).toEqual({
+        accessToken: 'oauth-access-2',
+        refreshToken: 'oauth-refresh-2',
+        expiresAt: clock.t + 3_600_000,
+      });
+      expect(revoked(rig)).toEqual([]);
+    }
+  });
+
+  it('refreshes the held sign-in when the pick comes after its end, and deploys with the new tokens', async () => {
+    const port = await freePort();
+    const clock = { t: NOW };
+    const rig = await startRig({
+      loopbackPort: port,
+      now: () => clock.t,
+      fetch: (api) => (input, init) => {
+        const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+        if (auth === 'Bearer oauth-access-1' && clock.t >= NOW + 3_600_000) api.failNext('', 401, [10000]);
+        return api.fetch(input, init);
+      },
+    });
+    rig.api.moreAccounts = [OTHER];
+    await browserSignIn(rig, port);
+    await vi.waitFor(() => expect(rig.cf.getState().status).toBe('pick-account'));
+    clock.t = NOW + 2 * 3_600_000;
+    rig.api.tokens = { access_token: 'oauth-access-2', refresh_token: 'oauth-refresh-2', expires_in: 3600 };
+
+    await rig.cf.pickAccount(FAKE_ACCOUNT.id);
+    const grants = rig.api.calls.filter((call) => call.path === CLOUDFLARE_TOKEN_ENDPOINT);
+    expect(grants.map((call) => call.form?.get('grant_type'))).toEqual(['authorization_code', 'refresh_token']);
+    expect(grants[1]?.form?.get('refresh_token')).toBe('oauth-refresh-1');
+    expect(rig.store.getCloudflareSecrets()?.oauth).toEqual({
+      accessToken: 'oauth-access-2',
+      refreshToken: 'oauth-refresh-2',
+      expiresAt: clock.t + 3_600_000,
+    });
+    const scoped = rig.api.calls.filter((call) => call.path.startsWith('/accounts/'));
+    expect(scoped.length).toBeGreaterThan(0);
+    expect(scoped.every((call) => call.authorization === 'Bearer oauth-access-2')).toBe(true);
+    expect(revoked(rig)).toEqual([]);
+  });
+});
+
+describe('Cloudflare sign-in that is never saved', () => {
+  const OTHER = { id: 'acc-other', name: 'Other team' };
+
+  it('ends a browser sign-in Cloudflare refuses, or one that cannot see the relay account, and never the saved one', async () => {
+    const firstPort = await freePort();
+    const first = await startRig({ loopbackPort: firstPort });
+    first.api.failNext('GET /accounts?', 403, [10000]);
+    await browserSignIn(first, firstPort);
+    await vi.waitFor(() => expect(first.cf.getState()).toMatchObject({ status: 'error', setUp: false }));
+    await vi.waitFor(() => expect(revoked(first)).toEqual(['oauth-refresh-1']));
+
+    const port = await freePort();
+    const bob = createFakeCloudflare({ id: 'acc4567', name: "Bob's account" });
+    const seed = seeded();
+    const rig = await startRig({ seed, loopbackPort: port, fetch: bobTokenTo(bob) });
+    rig.api.tokens = { access_token: 'bob-token', refresh_token: 'bob-refresh', expires_in: 3600 };
+    await browserSignIn(rig, port);
+    await vi.waitFor(() =>
+      expect(rig.cf.getState()).toMatchObject({ status: 'needs-sign-in', error: SIGN_IN_TO_ALICE }),
+    );
+    await vi.waitFor(() => expect(revoked(rig)).toEqual(['bob-refresh']));
+    expect(rig.store.getCloudflareSecrets()).toEqual(seed.secrets);
+  });
+
+  it('ends a browser sign-in once on Cancel or quit while the accounts are listed', async () => {
+    for (const stop of ['cancel', 'quit'] as const) {
+      const port = await freePort();
+      const rig = await startRig({ loopbackPort: port });
+      rig.api.moreAccounts = [OTHER];
+      const listing = rig.api.holdNext('GET /accounts?');
+      await browserSignIn(rig, port);
+      await listing.reached;
+      expect(rig.cf.getState().status).toBe('deploying');
+      if (stop === 'cancel') {
+        rig.cf.cancel();
+        expect(rig.cf.getState()).toMatchObject({ status: 'not-set-up', error: null });
+      } else {
+        rig.cf.dispose();
+      }
+      listing.release();
+      await vi.waitFor(() => expect(revoked(rig)).toEqual(['oauth-refresh-1']));
+      expect(accountCalls(rig)).toEqual([]);
+      expect(rig.store.getCloudflareSecrets()).toBeNull();
+      expect(revoked(rig)).toEqual(['oauth-refresh-1']);
+    }
+  });
+
+  it('ends a new sign-in the relay account lookup never reached, so turn off deletes with the saved one', async () => {
+    const port = await freePort();
+    const rig = await startRig({ seed: seeded(), loopbackPort: port });
+    rig.api.scripts.set(SCRIPT, true);
+    rig.api.dropNext('GET /accounts?');
+    await browserSignIn(rig, port);
+    await vi.waitFor(() =>
+      expect(rig.cf.getState()).toMatchObject({ status: 'error', error: 'Portato could not reach Cloudflare.' }),
+    );
+    await vi.waitFor(() => expect(revoked(rig)).toEqual(['oauth-refresh-1']));
+
+    await rig.cf.turnOff();
+    const deletes = rig.api.calls.filter((call) => call.method === 'DELETE');
+    expect(deletes.map((call) => call.authorization)).toEqual(['Bearer cf-api-token']);
+    expect(revoked(rig)).toEqual(['oauth-refresh-1']);
+  });
+
+  it('ends the sign-in whose token exchange answers after Cancel', async () => {
+    const port = await freePort();
+    const rig = await startRig({ loopbackPort: port });
+    await rig.cf.setUp();
+    const state = new URL(rig.opened[0]!).searchParams.get('state')!;
+    const exchange = rig.api.holdNext(`POST ${CLOUDFLARE_TOKEN_ENDPOINT}`);
+    const page = fetch(`http://127.0.0.1:${port}/cloudflare/callback?code=the-code&state=${state}`).then(
+      (res) => res.text(),
+      () => 'cut',
+    );
+    await exchange.reached;
+    rig.cf.cancel();
+    expect(await page).toBe('cut');
+    exchange.release();
+    await vi.waitFor(() => expect(revoked(rig)).toEqual(['oauth-refresh-1']));
+    expect(rig.cf.getState()).toMatchObject({ status: 'not-set-up', error: null });
+    expect(rig.api.calls.filter((call) => call.path.startsWith('/accounts'))).toEqual([]);
   });
 });
 

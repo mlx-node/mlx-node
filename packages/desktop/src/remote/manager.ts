@@ -121,6 +121,7 @@ const OUTGOING_PAIR_CLEAR_MS = 60_000;
 /** One system notice covers every request that arrives within this long; the in-app popup lists them all. */
 const PAIR_NOTICE_INTERVAL_MS = 10_000;
 const MAX_OUTGOING_PAIR_ID_LENGTH = 256;
+const MAX_CLOUDFLARE_ACCOUNT_ID_LENGTH = 256;
 
 const STATUS_BY_CODE: Readonly<Record<ApiErrorCode, number>> = {
   E_BAD_REQUEST: 400,
@@ -285,6 +286,7 @@ function noCloudflareState(): CloudflareState {
     limitResetsAt: null,
     error: null,
     tokenTemplateUrl: cloudflareTokenTemplateUrl(),
+    accounts: [],
   };
 }
 
@@ -338,6 +340,10 @@ function isSecurityOrProtocolPairingError(err: unknown): boolean {
 
 function isOutgoingPairId(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= MAX_OUTGOING_PAIR_ID_LENGTH;
+}
+
+function isCloudflareAccountId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_CLOUDFLARE_ACCOUNT_ID_LENGTH;
 }
 
 /** The host is not verified by the typed code yet, so its own error text is never shown or kept. */
@@ -701,7 +707,7 @@ function parseConnectPayload(
  * - `POST   /api/remote/hosts/manual`
  * - `DELETE /api/remote/hosts/:id`
  * - `POST   /api/remote/connect`
- * - `POST   /api/remote/host/cloudflare/{set-up,token,sign-in,retry,cancel}`
+ * - `POST   /api/remote/host/cloudflare/{set-up,token,sign-in,retry,pick-account,cancel}`
  * - `DELETE /api/remote/host/cloudflare`
  * - `GET    /api/remote/host/cloudflare/address`
  */
@@ -869,6 +875,15 @@ export async function dispatchLocalRemoteCall(
         return failResponse('E_BAD_REQUEST', 'Field "token" must be a non-empty string.');
       }
       return await handleAction({ action: 'cloudflare-set-up-token', token });
+    }
+    if (step === 'pick-account') {
+      if (method !== 'POST') return notAllowed();
+      if (call.bodyError !== undefined) return failResponse('E_BAD_REQUEST', call.bodyError);
+      const accountId = isRecord(call.body) ? call.body.accountId : undefined;
+      if (!isCloudflareAccountId(accountId)) {
+        return failResponse('E_BAD_REQUEST', 'Field "accountId" must be a non-empty string.');
+      }
+      return await handleAction({ action: 'cloudflare-pick-account', accountId });
     }
     const simple =
       step === 'set-up'
@@ -3167,6 +3182,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         case 'cloudflare-set-up-token':
         case 'cloudflare-sign-in':
         case 'cloudflare-retry':
+        case 'cloudflare-pick-account':
         case 'cloudflare-cancel':
         case 'cloudflare-turn-off':
         case 'cloudflare-address':
@@ -3204,6 +3220,9 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
           break;
         case 'cloudflare-retry':
           await relay.retry();
+          break;
+        case 'cloudflare-pick-account':
+          await relay.pickAccount(request.accountId);
           break;
         case 'cloudflare-cancel':
           relay.cancel();

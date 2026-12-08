@@ -122,6 +122,11 @@
   white-space: normal;
 }
 
+.root[data-stacked] .text {
+  display: grid;
+  gap: var(--space-0-5);
+}
+
 @container (min-width: 480px) {
   .text {
     display: flex;

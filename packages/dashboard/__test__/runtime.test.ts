@@ -342,6 +342,7 @@ describe('dashboard runtime — route ownership', () => {
       'POST /api/remote/host/cloudflare/token',
       'POST /api/remote/host/cloudflare/sign-in',
       'POST /api/remote/host/cloudflare/retry',
+      'POST /api/remote/host/cloudflare/pick-account',
       'POST /api/remote/host/cloudflare/cancel',
       'DELETE /api/remote/host/cloudflare',
       'GET /api/remote/host/cloudflare/address',

@@ -240,6 +240,7 @@ describe('remote access parent-port messages', () => {
       { action: 'cloudflare-set-up-token', token: 'cf-token' },
       { action: 'cloudflare-sign-in' },
       { action: 'cloudflare-retry' },
+      { action: 'cloudflare-pick-account', accountId: 'acc-2' },
       { action: 'cloudflare-cancel' },
       { action: 'cloudflare-turn-off' },
       { action: 'cloudflare-address' },
@@ -275,6 +276,15 @@ describe('remote access parent-port messages', () => {
       { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'cloudflare-set-up-token', token: '' } },
       { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'cloudflare-set-up-token', token: 'x'.repeat(513) } },
       { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'cloudflare-address', hostId: 'h' } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'cloudflare-pick-account' } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'cloudflare-pick-account', accountId: '' } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'cloudflare-pick-account', accountId: 7 } },
+      {
+        type: REMOTE_CALL_MESSAGE,
+        id: '1',
+        request: { action: 'cloudflare-pick-account', accountId: 'a'.repeat(257) },
+      },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'cloudflare-pick-account', accountId: 'a', id: 'b' } },
     ];
     for (const bad of invalidMessages) {
       expect(readRemoteCallMessage(bad)).toBe('invalid');
