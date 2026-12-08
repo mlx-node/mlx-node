@@ -123,8 +123,11 @@ function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boo
   return own.length === keys.length && keys.every((k) => Object.hasOwn(value, k));
 }
 
-/** A request line as the host takes it: its key and one canonical call, exactly; null for anything else. */
-export function parseAsk(line: string): { key: string; call: BrowserCall } | null {
+/**
+ * A request line as the host takes it: its key and one canonical call, exactly, to run (`request`) or to drop the
+ * grant of (`retire`); null for anything else.
+ */
+export function parseAsk(line: string): { key: string; call: BrowserCall; retire?: true } | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
@@ -132,10 +135,13 @@ export function parseAsk(line: string): { key: string; call: BrowserCall } | nul
     return null;
   }
   const ask = plain(parsed);
-  if (ask === null || !exactKeys(ask, ['v', 'key', 'request']) || ask.v !== 1 || !isKeyText(ask.key)) return null;
-  const request = plain(ask.request);
+  if (ask === null || ask.v !== 1 || !isKeyText(ask.key)) return null;
+  const retire = exactKeys(ask, ['v', 'key', 'retire']);
+  if (!retire && !exactKeys(ask, ['v', 'key', 'request'])) return null;
+  const request = plain(retire ? ask.retire : ask.request);
   const call = request === null ? null : exactBrowserCall(request);
-  return call === null ? null : { key: ask.key, call };
+  if (call === null) return null;
+  return retire ? { key: ask.key, call, retire } : { key: ask.key, call };
 }
 
 function keyHash(key: string): string {
@@ -317,12 +323,21 @@ export class BrowserBroker {
     });
   }
 
-  /** The checks of one call in order: key, session, grant, steps, vision, ledger, queue. */
-  private async answer(line: string, gone: AbortSignal): Promise<BrokerReply> {
+  /**
+   * The checks of one call in order: key, session, grant, steps, vision, ledger, queue. A retire of a live key drops
+   * the grant its call would have used and answers nothing (null).
+   */
+  private async answer(line: string, gone: AbortSignal): Promise<BrokerReply | null> {
     const ask = parseAsk(line);
     if (ask === null) return errorReply('bad-request');
     const entry = this.keys.get(keyHash(ask.key));
     if (entry === undefined) return errorReply('off');
+    if (ask.retire === true) {
+      const sig = callSignature(ask.call);
+      const at = entry.session.grants.findIndex((g) => g.tool === ask.call.tool && g.sig === sig);
+      if (at !== -1) entry.session.grants.splice(at, 1);
+      return null;
+    }
     let facts: { conv: string; images: boolean } | null;
     try {
       facts = this.opts.session(ask.key);
@@ -446,7 +461,9 @@ export class BrowserBroker {
       taken = true;
       clearTimeout(arrive);
       void this.answer(Buffer.concat(parts).toString('utf8'), gone.signal).then((reply) => {
-        if (!socket.destroyed) socket.end(replyLine(reply));
+        if (socket.destroyed) return;
+        if (reply === null) socket.end();
+        else socket.end(replyLine(reply));
       });
     });
   }

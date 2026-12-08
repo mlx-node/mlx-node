@@ -17,6 +17,8 @@ export const REPLY_MAX_BYTES = 2 * 1024 * 1024;
 export const REQUEST_ARRIVE_MS = 5_000;
 /** More than the broker's budget plus the 10 minute take-over wait. */
 export const CLIENT_WAIT_MS = 12 * 60_000;
+/** How long a client waits for the host to take back a grant. */
+export const RETIRE_WAIT_MS = 5_000;
 /** A session key: 32 random bytes as 64 lowercase hex characters. */
 export const KEY_HEX_CHARS = 64;
 
@@ -24,6 +26,13 @@ export interface BrokerAsk {
   v: 1;
   key: string;
   request: BrowserCall;
+}
+
+/** A call the agent cancelled before the host read it: the host drops the grant that call would have used. */
+export interface BrokerRetire {
+  v: 1;
+  key: string;
+  retire: BrowserCall;
 }
 
 export interface BrokerImage {
@@ -50,6 +59,12 @@ export function isKeyText(value: unknown): value is string {
 export function askLine(key: string, request: BrowserCall): string {
   const ask: BrokerAsk = { v: 1, key, request };
   return `${JSON.stringify(ask)}\n`;
+}
+
+/** The line a client writes for a call it will not send. */
+export function retireLine(key: string, call: BrowserCall): string {
+  const retire: BrokerRetire = { v: 1, key, retire: call };
+  return `${JSON.stringify(retire)}\n`;
 }
 
 /** The reply line the host writes. */

@@ -420,6 +420,77 @@ describe('mlx_browser cancellation', () => {
       await host.close();
     }
   });
+
+  it('a queued call cancelled before it reached the host leaves no grant: a later identical call runs as its own owner', async () => {
+    const seen: AgentTabRequest[] = [];
+    let release = (): void => {};
+    const gated: BrowserControl = {
+      call: (_id, request) => {
+        seen.push(request);
+        if (request.op.kind !== 'click') return Promise.resolve(PAGE);
+        return new Promise((resolve) => {
+          release = () => resolve(PAGE);
+        });
+      },
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const host = new BrowserService({ dir: join(ROOT, 'retire'), control: gated });
+    host.attach({
+      session: () => ({ conv: 'c1', images: false }),
+      allowsOpen: () => true,
+      ledgerAdd: () => {},
+      holdCap: () => {},
+    });
+    await host.fresh();
+    const runKey = host.issueKey('work')!;
+    const click: BrowserCall = { tool: 'browser_click', ref: 'e5' };
+    const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
+    const grant = (c: BrowserCall, owner: string): void => {
+      host.grant(runKey, { tool: c.tool, sig: callSignature(c), origin: 'https://example.com', owner });
+    };
+    grant(click, 'run:r1');
+    grant(snap, 'run:r1');
+    const child = spawn(process.execPath, [BOOTSTRAP], {
+      env: {
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        NODE_NO_WARNINGS: '1',
+        MLX_BROWSER_ENDPOINT: host.endpoint,
+        MLX_BROWSER_KEY: runKey,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    child.stdout.setEncoding('utf8').on('data', (d: string) => (stdout += d));
+    const ids = (): unknown[] =>
+      stdout
+        .split('\n')
+        .filter((l) => l !== '')
+        .map((l) => (JSON.parse(l) as Record<string, unknown>).id);
+    const exited = new Promise<void>((resolve) => child.on('close', () => resolve()));
+    try {
+      child.stdin.write(`${callTool(1, 'browser_click', { ref: 'e5' })}${callTool(2, 'browser_snapshot', {})}`);
+      await settle(() => seen.length === 1, 5_000);
+      child.stdin.write(
+        frame({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2, reason: 'stopped' } }),
+      );
+      grant(snap, 't1');
+      release();
+      await settle(() => ids().includes(1), 5_000);
+      child.stdin.write(callTool(3, 'browser_snapshot', {}));
+      await settle(() => ids().includes(3), 5_000);
+      child.stdin.end();
+      await exited;
+      expect(ids()).toEqual([1, 3]);
+      expect(seen.map((r) => [r.op.kind, r.owner])).toEqual([
+        ['click', 'run:r1'],
+        ['snapshot', 't1'],
+      ]);
+    } finally {
+      child.kill();
+      await host.close();
+    }
+  });
 });
 
 describe('mlx_browser source', () => {

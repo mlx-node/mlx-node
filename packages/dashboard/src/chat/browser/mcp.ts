@@ -98,8 +98,9 @@ export async function answerFrame(
 }
 
 /**
- * Runs tasks one at a time, in the order they were pushed; a task that fails does not stop the next. A cancelled task
- * that has not started never runs; one that runs sees its signal abort.
+ * Runs tasks one at a time, in the order they were pushed; a task that fails does not stop the next. A task cancelled
+ * before it started still runs in its turn, with its signal aborted, so it can give back what it holds; one that runs
+ * sees its signal abort.
  */
 export class CallQueue {
   private tail: Promise<void> = Promise.resolve();
@@ -110,7 +111,7 @@ export class CallQueue {
     this.live.set(id, abort);
     const run = async (): Promise<void> => {
       try {
-        if (!abort.signal.aborted) await task(abort.signal);
+        await task(abort.signal);
       } finally {
         if (this.live.get(id) === abort) this.live.delete(id);
       }

@@ -29,7 +29,7 @@ import {
 import { BrowserService } from '../src/chat/browser-host/service.js';
 import type { BrowserCall } from '../src/chat/browser/args.js';
 import { askBroker } from '../src/chat/browser/broker-client.js';
-import { askLine, REQUEST_MAX_BYTES, type BrokerReply } from '../src/chat/browser/broker-wire.js';
+import { askLine, REQUEST_MAX_BYTES, retireLine, type BrokerReply } from '../src/chat/browser/broker-wire.js';
 import {
   TAKE_OVER_WAIT_MS,
   type AgentTabEvent,
@@ -228,12 +228,14 @@ describe('browser broker: keys and grants', () => {
       `${JSON.stringify({ v: 1, key: s.key, request: { tool: 'browser_click' } })}\n`,
       `${JSON.stringify({ v: 2, key: s.key, request: CLICK })}\n`,
       `${JSON.stringify({ v: 1, key: s.key, request: CLICK, owner: 't9' })}\n`,
+      `${JSON.stringify({ v: 1, key: s.key, request: CLICK, retire: CLICK })}\n`,
       `${JSON.stringify({ v: 1, key: s.key.toUpperCase(), request: CLICK })}\n`,
       `${JSON.stringify({ v: 1, key: s.key, request: { tool: 'browser_open', url: 'example.com' } })}\n`,
       'not json\n',
     ];
     for (const line of lines) expect(await raw(s.endpoint, line)).toBe(bad);
     expect(parseAsk(askLine(s.key, CLICK))).toEqual({ key: s.key, call: CLICK });
+    expect(parseAsk(retireLine(s.key, CLICK))).toEqual({ key: s.key, call: CLICK, retire: true });
     const big = `{"v":1,"key":"${s.key}","request":{"tool":"browser_open","url":"https://e.com/${'x'.repeat(REQUEST_MAX_BYTES)}"}}\n`;
     expect(await raw(s.endpoint, big)).toBe('');
     // None of those used the grant.

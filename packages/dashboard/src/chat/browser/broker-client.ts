@@ -7,7 +7,15 @@
 import { connect } from 'node:net';
 
 import type { BrowserCall } from './args.js';
-import { askLine, CLIENT_WAIT_MS, readReplyLine, REPLY_MAX_BYTES, type BrokerReply } from './broker-wire.js';
+import {
+  askLine,
+  CLIENT_WAIT_MS,
+  readReplyLine,
+  REPLY_MAX_BYTES,
+  RETIRE_WAIT_MS,
+  retireLine,
+  type BrokerReply,
+} from './broker-wire.js';
 import { formatErrorText } from './result-text.js';
 
 export interface BrokerTarget {
@@ -22,8 +30,28 @@ export function lostReply(): BrokerReply {
 }
 
 /**
+ * Tells the host that `call` will not come, so the grant it would have used covers no later call (a grant names its
+ * owner, and the next identical call may be another owner's). Resolves once the host closed the connection, or after
+ * {@link RETIRE_WAIT_MS}; never rejects.
+ */
+export function retireGrant(target: BrokerTarget, call: BrowserCall): Promise<void> {
+  return new Promise((resolve) => {
+    const socket = connect(target.endpoint);
+    const done = (): void => {
+      clearTimeout(timer);
+      socket.destroy();
+      resolve();
+    };
+    const timer = setTimeout(done, RETIRE_WAIT_MS);
+    socket.on('connect', () => socket.write(retireLine(target.key, call)));
+    socket.on('error', done);
+    socket.on('close', done);
+  });
+}
+
+/**
  * Asks the host for one call and resolves to its reply; never rejects. `signal` closes the connection, which ends the
- * call at the host.
+ * call at the host; when it aborts before the call was written, the call's grant is retired first.
  */
 export function askBroker(
   target: BrokerTarget,
@@ -31,9 +59,10 @@ export function askBroker(
   signal?: AbortSignal,
   waitMs = CLIENT_WAIT_MS,
 ): Promise<BrokerReply> {
-  if (signal?.aborted === true) return Promise.resolve(lostReply());
+  if (signal?.aborted === true) return retireGrant(target, call).then(lostReply);
   return new Promise((resolve) => {
     let done = false;
+    let sent = false;
     const parts: Buffer[] = [];
     let size = 0;
     const socket = connect(target.endpoint);
@@ -45,10 +74,22 @@ export function askBroker(
       socket.destroy();
       resolve(reply);
     };
-    const onAbort = (): void => finish(lostReply());
+    const onAbort = (): void => {
+      if (sent) {
+        finish(lostReply());
+        return;
+      }
+      done = true;
+      clearTimeout(timer);
+      socket.destroy();
+      void retireGrant(target, call).then(() => resolve(lostReply()));
+    };
     signal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => finish(lostReply()), waitMs);
-    socket.on('connect', () => socket.write(askLine(target.key, call)));
+    socket.on('connect', () => {
+      socket.write(askLine(target.key, call));
+      sent = true;
+    });
     socket.on('data', (chunk: Buffer) => {
       const end = chunk.indexOf(0x0a);
       const take = end === -1 ? chunk : chunk.subarray(0, end);

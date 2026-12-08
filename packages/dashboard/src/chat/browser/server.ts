@@ -3,9 +3,10 @@
  * only Node built-ins and its own folder; it drives no tab itself: each call is asked of the Portato host over its
  * local socket (`MLX_BROWSER_ENDPOINT`) with the session's key (`MLX_BROWSER_KEY`), both read once and scrubbed from
  * the env. Tool calls run one at a time in the order their frames arrive (one tab, and each step reads the page the
- * last one left). `notifications/cancelled` drops a waiting call, and closes a running call's connection: the host
- * then ends it, also while it waits for Hand back. It reads no file, never spawns a process, writes no file and opens
- * no listening socket; it writes only the fixed lines of `errors.ts` to stderr, because the agent saves stderr to disk.
+ * last one left). `notifications/cancelled` drops a waiting call (in its turn it tells the host to drop that call's
+ * grant), and closes a running call's connection: the host then ends it, also while it waits for Hand back. It reads
+ * no file, never spawns a process, writes no file and opens no listening socket; it writes only the fixed lines of
+ * `errors.ts` to stderr, because the agent saves stderr to disk.
  */
 
 import { writeStderrLine } from './errors.js';
