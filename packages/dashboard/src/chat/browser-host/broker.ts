@@ -250,6 +250,11 @@ export class BrowserBroker {
     this.keys.get(keyHash(key))?.session.stopped.set(owner, reason);
   }
 
+  /** The reason of `owner`'s Stop or close; undefined while it is not stopped. */
+  stopReason(key: string, owner: string): string | null | undefined {
+    return this.keys.get(keyHash(key))?.session.stopped.get(owner);
+  }
+
   /** Stop or close of `conv`'s tab: the owners of its calls still waiting here are stopped too. */
   stopWaiting(conv: string, reason: string | null): void {
     for (const { session } of this.keys.values()) {

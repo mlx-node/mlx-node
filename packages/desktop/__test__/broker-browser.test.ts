@@ -27,6 +27,7 @@ import {
   BROWSER_CALL_MESSAGE,
   createPanelBrowser,
   NO_ANSWER,
+  type PanelBrowser,
 } from '../src/control-panel/browser-messages.js';
 import type { Driver, OpControl } from '../src/main/agent-tabs/driver.js';
 import { type AgentTabMessage, createAgentTabs } from '../src/main/agent-tabs/tabs.js';
@@ -323,10 +324,18 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
     });
     broker = createControlPanelBroker(h.deps, { restart: { backoffBaseMs: 10 } });
     broker.attach('win');
-    /** The Control Panel of the newest child: its posts reach the broker, the broker's replies reach it. */
+    /**
+     * The Control Panel of the newest child: its posts reach the broker, the broker's replies reach it. After `hold()`
+     * its posts stay in `transit` until `deliver()` hands them over, one message event each.
+     */
     const panel = () => {
       const spawn = h.spawns.at(-1)!;
-      const browser = createPanelBrowser((message) => spawn.say(message));
+      const transit: unknown[] = [];
+      let holding = false;
+      const browser = createPanelBrowser((message) => {
+        if (holding) transit.push(message);
+        else spawn.say(message);
+      });
       const heard: AgentTabEvent[] = [];
       browser.control.onEvent((event) => heard.push(event));
       let replied = 0;
@@ -337,9 +346,38 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
         for (const event of spawn.events.slice(told)) browser.event(event);
         told = spawn.events.length;
       }, 1);
-      return { browser, heard, stop: () => clearInterval(pump) };
+      const hold = (): void => {
+        holding = true;
+      };
+      const deliver = async (): Promise<void> => {
+        holding = false;
+        for (const message of transit.splice(0)) {
+          spawn.say(message);
+          await flush();
+        }
+      };
+      return { browser, heard, transit, hold, deliver, stop: () => clearInterval(pump) };
     };
     return { h, sent, panel, tabs, reached };
+  }
+
+  /** The host's service over a Control Panel `control`, with one Chat key of conversation c1; `ask` grants, then calls. */
+  async function hostOver(control: PanelBrowser['control']) {
+    const service = new BrowserService({ dir: join(mkdtempSync(join(tmpdir(), 'mlxbw-')), 'browser'), control });
+    service.attach({
+      session: () => ({ conv: 'c1', images: false }),
+      allowsOpen: () => true,
+      ledgerAdd: () => undefined,
+      holdCap: () => undefined,
+    });
+    await service.fresh();
+    const key = service.issueKey('chat')!;
+    const ask = async (owner: string, call: BrowserCall): Promise<string | null> => {
+      service.grant(key, { tool: call.tool, sig: callSignature(call), origin: 'https://example.com', owner });
+      const parsed = parseBrowserResultText((await askBroker({ endpoint: service.endpoint, key }, call)).text);
+      return parsed === null ? null : parsed.kind === 'error' ? parsed.code : parsed.kind;
+    };
+    return { service, key, ask };
   }
 
   it('opens a tab and reads it, with state events back at the Control Panel', async () => {
@@ -403,24 +441,8 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       return gate === null ? ok() : fail('stopped');
     });
     const p = w.panel();
-    const service = new BrowserService({
-      dir: join(mkdtempSync(join(tmpdir(), 'mlxbw-')), 'browser'),
-      control: p.browser.control,
-    });
+    const { service, key, ask } = await hostOver(p.browser.control);
     try {
-      service.attach({
-        session: () => ({ conv: 'c1', images: false }),
-        allowsOpen: () => true,
-        ledgerAdd: () => undefined,
-        holdCap: () => undefined,
-      });
-      await service.fresh();
-      const key = service.issueKey('chat')!;
-      const ask = async (owner: string, call: BrowserCall): Promise<string | null> => {
-        service.grant(key, { tool: call.tool, sig: callSignature(call), origin: 'https://example.com', owner });
-        const parsed = parseBrowserResultText((await askBroker({ endpoint: service.endpoint, key }, call)).text);
-        return parsed === null ? null : parsed.kind === 'error' ? parsed.code : parsed.kind;
-      };
       const atMain = (owner: string): number =>
         w.reached.filter((r) => r.owner === owner && r.op.kind !== 'release').length;
       const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
@@ -448,6 +470,38 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
 
       service.ownerEnded(key, 't2');
       expect(await ask('t2', snap)).toBe('page');
+    } finally {
+      p.stop();
+      await service.close();
+    }
+  });
+
+  it("Stop cancels a new owner's first call that was still on its way to MAIN", async () => {
+    let release: (() => void) | null = null;
+    const acted: string[] = [];
+    const w = world(async (op, control) => {
+      if (op.kind === 'snapshot' && release === null) await new Promise<void>((resolve) => (release = resolve));
+      const gate = control.gate();
+      if (gate !== null) return fail('stopped');
+      acted.push(op.kind);
+      return ok();
+    });
+    const p = w.panel();
+    const { service, ask } = await hostOver(p.browser.control);
+    try {
+      expect(await ask('t1', { tool: 'browser_open', url: 'https://example.com/' })).toBe('page');
+      p.hold();
+      const first = ask('t2', { tool: 'browser_snapshot', offset: 0, find: null });
+      await vi.waitFor(() => expect(p.transit).toHaveLength(1));
+      const ticket = w.sent.find((m) => m.type === 'open')!.ticket;
+      w.tabs.userAction(ticket, 'stop');
+      await vi.waitFor(() => expect(p.heard).toContainEqual({ conv: 'c1', kind: 'stop' }));
+      // MAIN gets t2's call after its Stop, so it takes t2 for a new owner and starts the op.
+      await p.deliver();
+      await vi.waitFor(() => expect(release).not.toBeNull());
+      release!();
+      expect(await first).toBe('stopped');
+      expect(acted).toEqual(['open']);
     } finally {
       p.stop();
       await service.close();

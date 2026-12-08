@@ -622,6 +622,28 @@ describe('browser broker: queue and take over', () => {
     }
   });
 
+  it('aborts at MAIN the unanswered calls of the owners a Stop or close stops; one the close ended says so', async () => {
+    const s = await setup();
+    const STOPPED: AgentTabReply = { ok: false, code: 'stopped', reason: null, page: null, walk: null };
+    const answers: Array<(reply: AgentTabReply) => void> = [];
+    s.control.answer = () => new Promise((resolve) => answers.push(resolve));
+    const ends: Array<[string, AgentTabEvent, string | null]> = [
+      ['t1', { conv: 'c1', kind: 'stop' }, null],
+      ['t2', { conv: 'c1', kind: 'closed' }, 'the tab was closed'],
+    ];
+    for (const [owner, event, reason] of ends) {
+      s.allow(SNAP, owner);
+      const asking = s.ask(SNAP);
+      await until(() => s.control.ops().at(-1)?.owner === owner);
+      s.control.emit(event);
+      expect(s.control.aborted.at(-1)).toBe(s.control.calls.at(-1)!.id);
+      // MAIN answers an op it aborted `stopped`, with no reason when the owner was new to it.
+      answers.at(-1)!(STOPPED);
+      const parsed = parseBrowserResultText((await asking).text);
+      expect(parsed?.kind === 'error' ? [parsed.code, parsed.reason] : parsed).toEqual(['stopped', reason]);
+    }
+  });
+
   it('ends a held call taken-over after 10 minutes', async () => {
     const s = await setup();
     s.control.answer = () => USER_CONTROL;
