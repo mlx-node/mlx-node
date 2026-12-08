@@ -2931,6 +2931,31 @@ describe('S3-2: Take over or Stop cuts a same-page quiet wait already in progres
   });
 });
 
+describe("S3-3: the Control Panel's abort cuts a wait already in progress to a second", () => {
+  it('S3-3: a click in its load wait answers stopped about a second after its abort', async () => {
+    const tab = await clickInLoadWait();
+    // The open that made the tab was call-1.
+    tab.h.tabs.abort('call-2');
+    await vi.advanceTimersByTimeAsync(limits.HURRIED_SETTLE_MS + 100);
+    expect(tab.reply()).toMatchObject({ ok: false, code: 'stopped' });
+  });
+
+  it('S3-3: a click in its quiet wait answers stopped about a second after its abort', async () => {
+    const tab = await slowTab();
+    const isQuiet = (method: string, params: Record<string, unknown>): boolean =>
+      method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.quiet(');
+    tab.held.hold(isQuiet);
+    tab.start(CLICK);
+    for (let i = 0; i < 100 && !tab.held.sent.some((s) => isQuiet(s.method, s.params)); i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(tab.reply()).toBeNull();
+    tab.h.tabs.abort('call-2');
+    await vi.advanceTimersByTimeAsync(limits.HURRIED_SETTLE_MS + 100);
+    expect(tab.reply()).toMatchObject({ ok: false, code: 'stopped' });
+  });
+});
+
 describe("S2-1: the driver's own timeout says the step may have gone through once its input went", () => {
   const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com' };
   const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };

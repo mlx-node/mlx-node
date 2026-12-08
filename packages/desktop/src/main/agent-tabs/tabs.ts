@@ -771,6 +771,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       if (tab === undefined) return;
       if (tab.turn !== null && tab.turn.id === id) {
         tab.turn.aborted = true;
+        tab.bound?.driver.hurry();
         return;
       }
       const at = tab.waiting.findIndex((waiting) => waiting.id === id);

@@ -116,7 +116,7 @@ export interface OpControl {
   gate(): 'stopped' | 'user-control' | null;
   /** The input reached the page; from now on the op finishes. */
   acted(): void;
-  /** Stop or a Take over came since the op began, Hand back or not: its waits after the input last a second at most. */
+  /** Stop, a Take over or an abort came since the op began, Hand back or not: its later waits last a second at most. */
   hurried(): boolean;
   /** What the agent is doing, for the agent bar. */
   action(verb: AgentActionVerb, target: string | null): void;
@@ -140,7 +140,7 @@ export interface Driver {
    * them, else `timeout`, which says so when the input went.
    */
   overdue(control: OpControl): AgentTabReply;
-  /** Stop or a Take over may have crossed the running op: a wait after its input that is under way ends in a second. */
+  /** Stop, a Take over or an abort may have crossed the running op: its wait under way ends in a second. */
   hurry(): void;
   /** A CDP event of the guest. */
   message(method: string, params: unknown): void;
@@ -556,7 +556,7 @@ export function createDriver(deps: DriverDeps): Driver {
     for (const resolve of list) resolve();
   }
 
-  /** True once `wake` comes, false after `ms`, or a second at most once Stop or a Take over crossed the op. */
+  /** True once `wake` comes, false after `ms`, or a second at most once the op is hurried. */
   function waitFor(wake: 'navigation' | 'load' | Promise<unknown>, ms: number, control: OpControl): Promise<boolean> {
     return new Promise((resolve) => {
       const length = control.hurried() ? Math.min(ms, HURRIED_SETTLE_MS) : ms;
@@ -631,7 +631,7 @@ export function createDriver(deps: DriverDeps): Driver {
     return control.deadline - Date.now();
   }
 
-  /** The page's quiet, waited for like a load: Stop or a Take over ends the wait, and the page's late answer is unheard. */
+  /** The page's quiet, waited for like a load: Stop, Take over or an abort cuts the wait; a late answer is ignored. */
   async function quiet(cap: number, control: OpControl): Promise<void> {
     const bounded = Math.max(0, Math.min(QUIET_CAP_MS, cap));
     if (bounded <= 0) return;
