@@ -47,6 +47,7 @@ import {
   decodeFrames,
   encodeFrame,
   encodeResetReason,
+  FRAME_CONN_CLOSE,
   FRAME_DATA,
   FRAME_FIN,
   FRAME_OPEN,
@@ -451,6 +452,33 @@ describe('relay Worker', () => {
       const result = await fromHost(bad);
       expect(result.host.closed?.code).toBe(1002);
       expect(result.client.sent).toEqual([]);
+    }
+  });
+
+  it('sends a conn its frames, then closes it, when one host message holds both, in either order', async () => {
+    const { durable, socket } = await relayObject();
+    for (const closeFirst of [false, true]) {
+      const host = socket('host');
+      const seven = socket('c:7');
+      const eight = socket('c:8');
+      const close = encodeFrame('host', FRAME_CONN_CLOSE, 7, 0);
+      const data = encodeFrame('host', FRAME_DATA, 7, 1, Buffer.from('bye'));
+      const other = encodeFrame('host', FRAME_DATA, 8, 1, Buffer.from('other'));
+      await durable.webSocketMessage(
+        host,
+        toArrayBuffer(Buffer.concat(closeFirst ? [close, data, other] : [data, close, other])),
+      );
+      expect(host.closed).toBeNull();
+      expect(
+        seven.sent.flatMap((m) =>
+          decodeFrames('client', Buffer.from(m)).map((f) => [f.type, f.stream, f.payload.toString()]),
+        ),
+      ).toEqual([[FRAME_DATA, 1, 'bye']]);
+      expect(seven.closed?.code).toBe(1000);
+      expect(
+        eight.sent.flatMap((m) => decodeFrames('client', Buffer.from(m)).map((f) => f.payload.toString())),
+      ).toEqual(['other']);
+      expect(eight.closed).toBeNull();
     }
   });
 

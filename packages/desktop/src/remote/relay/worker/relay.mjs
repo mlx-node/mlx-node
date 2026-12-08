@@ -190,6 +190,7 @@ function hostToClients(data) {
   const byConn = new Map();
   for (const [conn, size] of sizes) byConn.set(conn, { out: new Uint8Array(size), at: 0 });
   for (let offset = 0; offset < data.length; offset += 4 + view.getUint32(offset)) {
+    if (view.getUint8(offset + 4) === FRAME_CONN_CLOSE) continue;
     const len = view.getUint32(offset);
     const entry = byConn.get(view.getUint32(offset + 5));
     if (entry === undefined) continue;
