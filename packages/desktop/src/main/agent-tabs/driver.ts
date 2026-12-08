@@ -35,6 +35,7 @@ import {
   SHOT_RETRY_QUALITY,
   SHOT_WIDTH_MAX,
   WALK_ITEMS_MAX,
+  WALK_MAX_CHARS,
   WALK_SECTIONS_MAX,
   WALK_VISIT_MAX,
 } from './limits.js';
@@ -154,6 +155,7 @@ export const PAGE_CAPS: PageCaps = {
   itemsMax: WALK_ITEMS_MAX,
   sectionsMax: WALK_SECTIONS_MAX,
   visitMax: WALK_VISIT_MAX,
+  walkMaxChars: WALK_MAX_CHARS,
   htmlMaxChars: READ_HTML_MAX_CHARS,
   textMaxChars: READ_TEXT_MAX_CHARS,
 };

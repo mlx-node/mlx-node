@@ -267,6 +267,36 @@ describe('page agent walk', () => {
     expect(readAgentTabReply({ ok: true, page: facts, walk, read: null, image: null })).not.toBeNull();
   });
 
+  it('cuts a walk past its share of the reply, so the Control Panel takes the largest page facts beside it', () => {
+    const options = Array.from(
+      { length: 8 },
+      (_, i) => `<option${i === 0 ? ' selected' : ''}>${i}${'o'.repeat(199)}</option>`,
+    );
+    const select = `<select aria-label="${'s'.repeat(200)}">${options.join('')}</select>`;
+    const { agent } = page(select.repeat(3_000));
+    const walk = agent.walk(1).walk;
+    const base = 'https://example.com/?';
+    const facts = {
+      url: base + 'q'.repeat(2 * 1024 * 1024 - base.length),
+      title: 't'.repeat(4_096),
+      loading: false,
+      newDocument: false,
+      urlChanged: false,
+      titleChanged: false,
+      target: { ref: 1, role: 'combobox', name: 'n'.repeat(200) },
+      picked: 'p'.repeat(200),
+      pressed: null,
+      stayed: false,
+      events: Array.from({ length: 8 }, () => ({ kind: 'blocked', url: 'u'.repeat(2_048) })),
+    };
+    expect(readAgentTabReply({ ok: true, page: facts, walk, read: null, image: null })).not.toBeNull();
+    expect(
+      readAgentTabReply({ ok: false, code: 'not-clickable', reason: 'r'.repeat(400), page: facts, walk }),
+    ).not.toBeNull();
+    expect(walk.cut).toBe(true);
+    expect(controls(walk).length).toBeGreaterThan(500);
+  });
+
   it('finds clickables by pointer, onclick or tabindex, inner first, never a table cell', () => {
     const { agent } = page(`
       <div data-cursor="pointer" id="card">Card <span data-cursor="pointer">inner text</span></div>

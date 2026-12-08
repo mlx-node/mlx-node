@@ -71,6 +71,11 @@ export const HIGHLIGHT_BEFORE_MS = 150;
 export const HIGHLIGHT_AFTER_MS = 600;
 /** Elements one walk visits at most. */
 export const WALK_VISIT_MAX = 60_000;
+/**
+ * The characters of one walk's strings. The rest of {@link REPLY_MAX_CHARS} is for the facts beside it: a URL (Chromium
+ * gives up to 2 MiB), a title (up to 4,096), eight events, a target, a pick and a reason.
+ */
+export const WALK_MAX_CHARS = REPLY_MAX_CHARS - 2_200_000;
 /** How long the SPA has to answer a focus request before the key goes as page events. */
 export const FOCUS_ANSWER_MS = 500;
 /** A `key-blocked` notice at most this often. */
