@@ -705,6 +705,38 @@ describe('page agent keys', () => {
     expect(submits).toEqual([q('#outside')]);
   });
 
+  /** A form page whose field's key events and default button's clicks are recorded in order. */
+  function keyed(html: string) {
+    const p = form(html);
+    const seen: string[] = [];
+    const field = p.q('#q');
+    field.addEventListener('keydown', (event) => seen.push(`down:${(event as KeyboardEvent).code}`));
+    field.addEventListener('keyup', (event) => seen.push(`up:${(event as KeyboardEvent).code}`));
+    p.q('form').addEventListener('click', () => seen.push('click'));
+    field.focus();
+    return { ...p, seen };
+  }
+
+  it('S2-2: Enter in a field submits nothing when the page cancels its key down, as a real Enter', () => {
+    const { agent, q, submits, seen } = keyed('<form><input id="q"><button>Search</button></form>');
+    q('#q').addEventListener('keydown', (event) => {
+      if ((event as KeyboardEvent).key === 'Enter') event.preventDefault();
+    });
+    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'keys' });
+    expect(submits).toEqual([]);
+    expect(seen).toEqual(['down:Enter', 'up:Enter']);
+  });
+
+  it('S2-2: Enter in a field sends its key down first, then submits as before, then its key up', () => {
+    const { agent, q, submits, seen } = keyed('<form><input id="q"><button id="go">Search</button></form>');
+    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'submit' });
+    expect(submits).toEqual([q('#go')]);
+    expect(seen).toEqual(['down:Enter', 'click', 'up:Enter']);
+    const refused = keyed('<form><input id="q"><input id="other"></form>');
+    expect(refused.agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'refused' });
+    expect(refused.seen).toEqual([]);
+  });
+
   it('sends key events to the focused element, and Enter clicks a focused button', () => {
     const { agent, q } = page('<button>Go</button>');
     const seen: string[] = [];

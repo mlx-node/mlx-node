@@ -96,9 +96,10 @@ export interface PageAgent {
   hits(ref: number, x: number, y: number, next: number, node?: Node): PointResult;
   type(ref: number, text: string): TypeResult;
   /**
-   * A key as page events. Enter in a form's text field submits as the browser's own Enter would (`none` when the
-   * form's default button is disabled); `refused` when the form has no submit button and more than one field that
-   * takes Enter, where the browser would submit nothing and the page's own key handlers decide.
+   * A key as page events. Enter in a form's text field submits as the browser's own Enter would, unless the page
+   * cancels its key down (`keys`), and `none` when the form's default button is disabled; `refused`, with no event
+   * sent, when the form has no submit button and more than one field that takes Enter, where the browser would submit
+   * nothing and the page's own key handlers decide.
    */
   pageKey(key: PageKey): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' };
   /**
@@ -1139,34 +1140,63 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return [...positive, ...zero];
   }
 
+  /** One key event at `target`, as the browser's own key sends it: false when the page cancelled it. */
+  function keyEvent(target: Element, type: 'keydown' | 'keyup', key: PageKey): boolean {
+    const view = target.ownerDocument.defaultView ?? win;
+    const init = {
+      key: key.key,
+      code: key.code,
+      keyCode: key.keyCode,
+      which: key.keyCode,
+      shiftKey: key.shift,
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+    };
+    return target.dispatchEvent(new view.KeyboardEvent(type, init));
+  }
+
   /**
-   * HTML implicit submission, as Chromium runs it: a click on the form's default button (the first submit button the
-   * form owns, in tree order), so its `formaction` and the page's click handlers apply; nothing when that button is
-   * disabled; with no submit button, a submit of the form itself only when one field takes Enter.
+   * Enter in `field` with HTML implicit submission, as Chromium runs it: a click on the form's default button (the
+   * first submit button the form owns, in tree order), so its `formaction` and the page's click handlers apply; nothing
+   * when that button is disabled; with no submit button, a submit of the form itself only when one field takes Enter,
+   * else refused with no event sent. The submit comes between the key down and the key up, and not at all when the
+   * page cancels the key down.
    */
-  function submitImplicitly(form: HTMLFormElement): { done: 'submit' | 'none' | 'refused' } {
+  function submitImplicitly(
+    field: Element,
+    form: HTMLFormElement,
+    key: PageKey,
+  ): { done: 'submit' | 'none' | 'keys' | 'refused' } {
     const owned = (form.getRootNode() as Document | ShadowRoot).querySelectorAll('button, input');
+    let button: HTMLButtonElement | HTMLInputElement | null = null;
     let fields = 0;
-    for (let i = 0; i < owned.length; i += 1) {
+    for (let i = 0; i < owned.length && button === null; i += 1) {
       const el = owned[i] as HTMLButtonElement | HTMLInputElement;
       if (el.form !== form) continue;
       const type = el.type.toLowerCase();
-      if (type === 'submit' || type === 'image') {
-        let disabled = el.disabled;
+      if (type === 'submit' || type === 'image') button = el;
+      else if (el.localName === 'input' && IMPLICIT_SUBMIT_TYPES.has(type)) fields += 1;
+    }
+    if (button === null && fields !== 1) return { done: 'refused' };
+    let done: 'submit' | 'none' | 'keys' = 'keys';
+    if (keyEvent(field, 'keydown', key)) {
+      if (button === null) {
+        form.requestSubmit();
+        done = 'submit';
+      } else {
+        let disabled = button.disabled;
         try {
-          disabled = el.matches(':disabled');
+          disabled = button.matches(':disabled');
         } catch {
           // A DOM without the selector.
         }
-        if (disabled) return { done: 'none' };
-        el.click();
-        return { done: 'submit' };
+        if (!disabled) button.click();
+        done = disabled ? 'none' : 'submit';
       }
-      if (el.localName === 'input' && IMPLICIT_SUBMIT_TYPES.has(type)) fields += 1;
     }
-    if (fields !== 1) return { done: 'refused' };
-    form.requestSubmit();
-    return { done: 'submit' };
+    keyEvent(field, 'keyup', key);
+    return { done };
   }
 
   function pageKey(key: PageKey): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' } {
@@ -1181,23 +1211,14 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       }
       return { done: 'focus' };
     }
-    if (key.name === 'Enter' && isTextField(active) && active.form !== null) return submitImplicitly(active.form);
+    if (key.name === 'Enter' && isTextField(active) && active.form !== null) {
+      return submitImplicitly(active, active.form, key);
+    }
     const target = active ?? document.body;
     if (target !== null) {
       const view = target.ownerDocument.defaultView ?? win;
-      const init = {
-        key: key.key,
-        code: key.code,
-        keyCode: key.keyCode,
-        which: key.keyCode,
-        shiftKey: key.shift,
-        bubbles: true,
-        cancelable: true,
-        composed: true,
-      };
-      const down = new view.KeyboardEvent('keydown', init);
-      const go = target.dispatchEvent(down);
-      target.dispatchEvent(new view.KeyboardEvent('keyup', init));
+      const go = keyEvent(target, 'keydown', key);
+      keyEvent(target, 'keyup', key);
       if (go) {
         const tag = target.localName;
         const role = roleOf(target);
