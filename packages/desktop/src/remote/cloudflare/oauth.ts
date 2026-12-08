@@ -10,7 +10,11 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 
 export const CLOUDFLARE_OAUTH_PORT = 47615;
 export const CLOUDFLARE_REDIRECT_PATH = '/cloudflare/callback';
-export const CLOUDFLARE_REDIRECT_URI = 'http://127.0.0.1:47615/cloudflare/callback';
+/** The callback URL on the loopback listener's port; Cloudflare's client registers the one on {@link CLOUDFLARE_OAUTH_PORT}. */
+export function cloudflareRedirectUri(port: number): string {
+  return `http://127.0.0.1:${port}/cloudflare/callback`;
+}
+export const CLOUDFLARE_REDIRECT_URI = cloudflareRedirectUri(CLOUDFLARE_OAUTH_PORT);
 
 export const CLOUDFLARE_AUTH_ENDPOINT = 'https://dash.cloudflare.com/oauth2/auth';
 export const CLOUDFLARE_TOKEN_ENDPOINT = 'https://dash.cloudflare.com/oauth2/token';
@@ -67,11 +71,11 @@ export function newCloudflarePkce(): CloudflarePkce {
   };
 }
 
-export function cloudflareAuthUrl(input: { clientId: string; pkce: CloudflarePkce }): string {
+export function cloudflareAuthUrl(input: { clientId: string; pkce: CloudflarePkce; redirectUri?: string }): string {
   const params = new URLSearchParams([
     ['response_type', 'code'],
     ['client_id', input.clientId],
-    ['redirect_uri', CLOUDFLARE_REDIRECT_URI],
+    ['redirect_uri', input.redirectUri ?? CLOUDFLARE_REDIRECT_URI],
     ['scope', CLOUDFLARE_SCOPES.join(' ')],
     ['state', input.pkce.state],
     ['code_challenge', input.pkce.challenge],
@@ -217,6 +221,7 @@ export function exchangeCloudflareCode(input: {
   clientId: string;
   code: string;
   verifier: string;
+  redirectUri?: string;
   fetch?: typeof fetch;
   now?: () => number;
 }): Promise<CloudflareTokens> {
@@ -224,7 +229,7 @@ export function exchangeCloudflareCode(input: {
     [
       ['grant_type', 'authorization_code'],
       ['code', input.code],
-      ['redirect_uri', CLOUDFLARE_REDIRECT_URI],
+      ['redirect_uri', input.redirectUri ?? CLOUDFLARE_REDIRECT_URI],
       ['client_id', input.clientId],
       ['code_verifier', input.verifier],
     ],

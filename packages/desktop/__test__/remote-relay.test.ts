@@ -862,6 +862,166 @@ describe('relay dialer', () => {
     }
   });
 
+  it('keeps the path of a later-started dial when an earlier dial through the relay ends after it', async () => {
+    vi.useFakeTimers();
+    const pipe = (): Duplex => new Duplex({ read() {}, write: (_chunk, _encoding, callback) => callback() });
+    for (const timeoutMs of [5_000, 0]) {
+      let reachable = false;
+      let hold = false;
+      const held: Array<{ resolve: (stream: Duplex) => void; reject: (err: Error) => void }> = [];
+      const changes: Array<string | null> = [];
+      const dialer = createRemoteDialer({
+        isNearby: () => false,
+        relay: {
+          openStream: () =>
+            hold ? new Promise<Duplex>((resolve, reject) => held.push({ resolve, reject })) : Promise.resolve(pipe()),
+          close: () => {},
+        },
+        connectDirect: () => (reachable ? Promise.resolve(pipe()) : Promise.reject(new Error('connect ECONNREFUSED'))),
+        onPathChange: (_hostId, path) => changes.push(path),
+      });
+      const route = { hostId: 'h', host: '192.168.1.20', port: 7878, relay: endpoint };
+      const secure = (stream: Duplex, path: string): Promise<string> => {
+        stream.destroy();
+        return Promise.resolve(path);
+      };
+      const pinMismatch = (stream: Duplex): Promise<string> => {
+        stream.destroy();
+        return Promise.reject(new Error('Pin mismatch'));
+      };
+      await expect(dialer.connect(route, timeoutMs, secure)).resolves.toBe('relay');
+      await vi.advanceTimersByTimeAsync(30_000);
+      await expect(dialer.connect(route, timeoutMs, secure)).resolves.toBe('relay');
+      await vi.advanceTimersByTimeAsync(PATH_CACHE_MS - 31_000);
+      hold = true;
+      const earlierWin = track(dialer.connect(route, timeoutMs, secure));
+      const earlierLoss = track(dialer.connect(route, timeoutMs, pinMismatch));
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect([timeoutMs, held.length]).toEqual([timeoutMs, 2]);
+      reachable = true;
+      hold = false;
+      await expect(dialer.connect(route, timeoutMs, secure)).resolves.toBe('direct');
+      held[0]!.resolve(pipe());
+      await vi.advanceTimersByTimeAsync(0);
+      expect([timeoutMs, earlierWin.result, dialer.pathOf('h')]).toEqual([timeoutMs, 'relay', 'direct']);
+      await expect(dialer.connect(route, timeoutMs, secure)).resolves.toBe('direct');
+      held[1]!.reject(new RelayConnectError('network', 'Relay connection closed'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect([timeoutMs, (earlierLoss.result as Error | null)?.message, dialer.pathOf('h')]).toEqual([
+        timeoutMs,
+        'Relay connection closed',
+        'direct',
+      ]);
+      await expect(dialer.connect(route, timeoutMs, secure)).resolves.toBe('direct');
+      expect([timeoutMs, changes, vi.getTimerCount()]).toEqual([timeoutMs, ['relay', 'direct'], 0]);
+      dialer.close();
+    }
+  });
+
+  it('keeps the direct path a probe finds, whether it ends before or after a relay dial that skipped direct while it ran', async () => {
+    vi.useFakeTimers();
+    const pipe = (): Duplex => new Duplex({ read() {}, write: (_chunk, _encoding, callback) => callback() });
+    for (const timeoutMs of [5_000, 0]) {
+      for (const first of ['relay', 'direct'] as const) {
+        const run = [timeoutMs, first];
+        let direct: 'refuse' | 'hold' | 'open' = 'refuse';
+        let holdRelay = false;
+        const heldRelays: Array<(stream: Duplex) => void> = [];
+        const heldDirects: Array<(stream: Duplex) => void> = [];
+        const dialer = createRemoteDialer({
+          isNearby: () => false,
+          relay: {
+            openStream: () =>
+              holdRelay ? new Promise<Duplex>((resolve) => heldRelays.push(resolve)) : Promise.resolve(pipe()),
+            close: () => {},
+          },
+          connectDirect: () =>
+            direct === 'refuse'
+              ? Promise.reject(new Error('connect ECONNREFUSED'))
+              : direct === 'hold'
+                ? new Promise<Duplex>((resolve) => heldDirects.push(resolve))
+                : Promise.resolve(pipe()),
+        });
+        const route = { hostId: 'h', host: '192.168.1.20', port: 7878, relay: endpoint };
+        const secure = (stream: Duplex, path: string): Promise<string> => {
+          stream.destroy();
+          return Promise.resolve(path);
+        };
+        await expect(dialer.connect(route, timeoutMs, secure)).resolves.toBe('relay');
+        await vi.advanceTimersByTimeAsync(30_000);
+        await expect(dialer.connect(route, timeoutMs, secure)).resolves.toBe('relay');
+        await vi.advanceTimersByTimeAsync(PATH_CACHE_MS - 30_000);
+        direct = 'hold';
+        holdRelay = first === 'direct';
+        const probe = track(dialer.connect(route, timeoutMs, secure));
+        const skipped = track(dialer.connect(route, timeoutMs, secure));
+        await vi.advanceTimersByTimeAsync(0);
+        expect([run, heldDirects.length, heldRelays.length]).toEqual([run, 1, first === 'direct' ? 1 : 0]);
+        if (first === 'relay') {
+          expect([run, skipped.result, probe.result]).toEqual([run, 'relay', null]);
+          heldDirects[0]!(pipe());
+          await vi.advanceTimersByTimeAsync(0);
+          expect([run, probe.result]).toEqual([run, 'direct']);
+        } else {
+          heldDirects[0]!(pipe());
+          await vi.advanceTimersByTimeAsync(0);
+          expect([run, probe.result, skipped.result, dialer.pathOf('h')]).toEqual([run, 'direct', null, 'direct']);
+          heldRelays[0]!(pipe());
+          await vi.advanceTimersByTimeAsync(0);
+          expect([run, skipped.result]).toEqual([run, 'relay']);
+        }
+        expect([run, dialer.pathOf('h')]).toEqual([run, 'direct']);
+        direct = 'open';
+        await expect(dialer.connect(route, timeoutMs, secure)).resolves.toBe('direct');
+        expect([run, vi.getTimerCount()]).toEqual([run, 0]);
+        dialer.close();
+      }
+    }
+  });
+
+  it('shows the relay path of an earlier dial that gets through after a later one gave up at its own abort or deadline', async () => {
+    vi.useFakeTimers();
+    for (const host of ['', '192.168.1.20']) {
+      for (const giveUp of ['abort', 'deadline'] as const) {
+        const run = [host, giveUp];
+        const relay = heldRelay();
+        const relayDialer = new RelayDialer({
+          allowInsecure: () => false,
+          connectSocket: relay.connectSocket,
+          wsOptions: NO_KEEPALIVE,
+        });
+        const dialer = createRemoteDialer({
+          isNearby: () => false,
+          relay: relayDialer,
+          connectDirect: () => Promise.reject(new Error('connect ECONNREFUSED')),
+        });
+        const route = { hostId: 'h', host, port: 7878, relay: endpoint };
+        const secure = (stream: Duplex, path: string): Promise<string> => {
+          stream.destroy();
+          return Promise.resolve(path);
+        };
+        const earlier = track(dialer.connect(route, 0, secure));
+        const abort = new AbortController();
+        const later = track(
+          giveUp === 'abort' ? dialer.connect(route, 0, secure, abort.signal) : dialer.connect(route, 2_000, secure),
+        );
+        await vi.advanceTimersByTimeAsync(0);
+        expect([run, relay.calls.length]).toEqual([run, 1]);
+        if (giveUp === 'abort') abort.abort();
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect([run, (later.result as Error | null)?.message, dialer.pathOf('h')]).toEqual([
+          run,
+          giveUp === 'abort' ? 'Connection aborted' : 'Relay connection timed out after 2000 ms',
+          null,
+        ]);
+        relay.calls[0]!.answer();
+        await vi.advanceTimersByTimeAsync(0);
+        expect([run, earlier.result, dialer.pathOf('h')]).toEqual([run, 'relay', 'relay']);
+        dialer.close();
+      }
+    }
+  });
+
   it('gives the direct retry after a cut probe the relay setup time when the dial has no deadline', async () => {
     vi.useFakeTimers();
     const pipe = (): Duplex => new Duplex({ read() {}, write: (_chunk, _encoding, callback) => callback() });

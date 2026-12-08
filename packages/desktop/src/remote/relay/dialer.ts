@@ -59,12 +59,17 @@ export interface RemoteDialer {
    * A secured connection to the Mac. Direct goes first while the Mac is near, when no recent dial picked the relay,
    * or when the last direct try is {@link PATH_CACHE_MS} old; a direct try (TCP and TLS together at most
    * {@link DIRECT_PROBE_MS}) that fails at any step (TCP, TLS, PQ, pin) moves on to the relay within the same
-   * deadline. A path is cached only once `secure` has passed on it.
+   * deadline. A path is cached only once `secure` has passed on it. Outcomes count in the order their dials started,
+   * except that a relay reached with no direct try never replaces a direct path or outranks another dial, and a dial
+   * that gave up at its own abort or deadline outranks none.
    */
   connect<T>(route: DialRoute, timeoutMs: number, secure: SecureStream<T>, signal?: AbortSignal): Promise<T>;
-  /** Drops the cached path, so the next dial chooses again. */
+  /** Drops the cached path, so the next dial chooses again; dials already under way do not bring it back. */
   forget(hostId: string | null): void;
-  /** The path of the last good dial to this Mac; null before one, and for a Mac without a relay. */
+  /**
+   * The path of the good dial that counts last for this Mac (see `connect`); null before one, after a failed dial, and
+   * for a Mac without a relay.
+   */
   pathOf(hostId: string): RemotePath | null;
   close(): void;
 }
@@ -132,25 +137,23 @@ export function createRemoteDialer(opts: RemoteDialerOptions): RemoteDialer {
   const cache = new Map<string, { path: RemotePath; until: number }>();
   const lastPath = new Map<string, RemotePath>();
   const directTriedAt = new Map<string, number>();
+  let dials = 0;
+  /** The start order of the latest dial whose outcome outranks the dials that started before it. */
+  const outcomeDial = new Map<string, number>();
 
-  const setLast = (hostId: string | null, path: RemotePath | null): void => {
-    if (hostId === null) return;
+  const outranked = (hostId: string, dial: number): boolean => (outcomeDial.get(hostId) ?? 0) > dial;
+
+  const claim = (hostId: string, dial: number): boolean => {
+    if (outranked(hostId, dial)) return false;
+    outcomeDial.set(hostId, dial);
+    return true;
+  };
+
+  const setLast = (hostId: string, path: RemotePath | null): void => {
     const before = lastPath.get(hostId) ?? null;
     if (path === null) lastPath.delete(hostId);
     else lastPath.set(hostId, path);
     if (before !== path) opts.onPathChange?.(hostId, path);
-  };
-
-  const remember = (hostId: string | null, path: RemotePath): void => {
-    if (hostId !== null) cache.set(hostId, { path, until: now() + pathCacheMs });
-    setLast(hostId, path);
-  };
-
-  const forget = (hostId: string | null): void => {
-    if (hostId === null) return;
-    cache.delete(hostId);
-    directTriedAt.delete(hostId);
-    setLast(hostId, null);
   };
 
   const cachedPath = (hostId: string | null): RemotePath | null => {
@@ -162,6 +165,24 @@ export function createRemoteDialer(opts: RemoteDialerOptions): RemoteDialer {
       return null;
     }
     return entry.path;
+  };
+
+  /** `skippedDirect`: reached through the relay with no direct try, which says nothing about the direct path. */
+  const remember = (hostId: string | null, path: RemotePath, dial: number, skippedDirect = false): void => {
+    if (hostId === null) return;
+    if (skippedDirect) {
+      if (outranked(hostId, dial) || cachedPath(hostId) === 'direct') return;
+    } else if (!claim(hostId, dial)) return;
+    cache.set(hostId, { path, until: now() + pathCacheMs });
+    setLast(hostId, path);
+  };
+
+  /** `gaveUp`: the dial's own abort or deadline ended it, which says nothing about the paths. */
+  const clear = (hostId: string | null, dial: number, gaveUp = false): void => {
+    if (hostId === null || (gaveUp ? outranked(hostId, dial) : !claim(hostId, dial))) return;
+    cache.delete(hostId);
+    directTriedAt.delete(hostId);
+    setLast(hostId, null);
   };
 
   /**
@@ -176,12 +197,14 @@ export function createRemoteDialer(opts: RemoteDialerOptions): RemoteDialer {
 
   return {
     async connect<T>(route: DialRoute, timeoutMs: number, secure: SecureStream<T>, signal?: AbortSignal): Promise<T> {
+      dials += 1;
+      const dial = dials;
       const startedAt = now();
       const remaining = (): number => (timeoutMs > 0 ? Math.max(1, timeoutMs - (now() - startedAt)) : 0);
       const hasDirect = route.host.length > 0 && Number.isInteger(route.port) && route.port >= 1 && route.port <= 65535;
       if (route.relay === null) {
         if (!hasDirect) throw new Error('The other device has no address to connect to.');
-        forget(route.hostId);
+        clear(route.hostId, dial);
         const socket = await connectDirect(route.host, route.port, timeoutMs, signal);
         return await secure(socket, 'direct', remaining());
       }
@@ -217,12 +240,13 @@ export function createRemoteDialer(opts: RemoteDialerOptions): RemoteDialer {
       const probeCap = (): number => (timeoutMs > 0 ? Math.min(directProbeMs, remaining()) : directProbeMs);
       let directFailed = false;
       const nearby = route.hostId !== null && opts.isNearby(route.hostId);
-      if (hasDirect && (nearby || directDue(route.hostId))) {
+      const probed = hasDirect && (nearby || directDue(route.hostId));
+      if (probed) {
         // The direct try is a probe even while Bonjour sees the Mac: a firewall that drops packets to its port must
         // still leave the relay its time.
         try {
           const secured = await tryDirect(probeCap());
-          remember(route.hostId, 'direct');
+          remember(route.hostId, 'direct', dial);
           return secured;
         } catch (err) {
           if (signal?.aborted === true) throw err;
@@ -238,32 +262,31 @@ export function createRemoteDialer(opts: RemoteDialerOptions): RemoteDialer {
       try {
         const socket = await opts.relay.openStream(route.relay, relayRemaining(), signal);
         const secured = await secure(socket, 'relay', relayRemaining());
-        remember(route.hostId, 'relay');
+        remember(route.hostId, 'relay', dial, hasDirect && !probed);
         return secured;
       } catch (err) {
+        const gaveUp = signal?.aborted === true || (timeoutMs > 0 && now() - startedAt >= timeoutMs);
         // A direct path that was only slow, or skipped for a cached relay, still beats a relay that is down.
-        if (
-          hasDirect &&
-          !directFailed &&
-          signal?.aborted !== true &&
-          (timeoutMs <= 0 || now() - startedAt < timeoutMs)
-        ) {
+        if (hasDirect && !directFailed && !gaveUp) {
           try {
             // A try skipped for the cached relay is still a probe, and with no deadline a cut one gets the relay's setup
             // time: a dropped address, or a Mac that takes TCP but never answers TLS, would hang.
             const secured = await tryDirect(cut ? (timeoutMs > 0 ? 0 : RELAY_SETUP_TIMEOUT_MS) : probeCap());
-            remember(route.hostId, 'direct');
+            remember(route.hostId, 'direct', dial);
             return secured;
           } catch {
             // The relay's error is the one to show.
           }
         }
-        forget(route.hostId);
+        clear(route.hostId, dial, gaveUp);
         throw err;
       }
     },
 
-    forget,
+    forget(hostId: string | null): void {
+      dials += 1;
+      clear(hostId, dials);
+    },
 
     pathOf(hostId: string): RemotePath | null {
       return lastPath.get(hostId) ?? null;
@@ -273,6 +296,7 @@ export function createRemoteDialer(opts: RemoteDialerOptions): RemoteDialer {
       cache.clear();
       lastPath.clear();
       directTriedAt.clear();
+      outcomeDial.clear();
       opts.relay.close();
     },
   };

@@ -897,6 +897,7 @@ export class RemoteStore {
   private _notifyingPairRequests = false;
 
   private _persistChain: Promise<void> = Promise.resolve();
+  private _cloudflareRevision = 0;
   private _lastSeenDirty = false;
   private _lastSeenTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1806,6 +1807,11 @@ export class RemoteStore {
     return text === null ? null : parseCloudflareSecrets(text);
   }
 
+  /** Moves on each Cloudflare config or secrets file a save or forget writes. */
+  getCloudflareRevision(): number {
+    return this._cloudflareRevision;
+  }
+
   /** Cloudflare sign-ins and relay keys are kept only where the OS keychain holds the key. */
   hasOsKeychain(): boolean {
     return this._secretBox.isAvailable() && this._secretBox.isOsBacked();
@@ -1833,12 +1839,14 @@ export class RemoteStore {
       const writeSecrets = (): Promise<void> =>
         this._persistSecrets(withSecrets, () => {
           this._secrets = withSecrets(this._secrets);
+          this._cloudflareRevision += 1;
           written.secrets = true;
         });
       const writeConfig = (): Promise<void> =>
         this._persistConfig(withConfig, () => {
           if (config === null) delete this._config.cloudflare;
           else this._config.cloudflare = { ...config };
+          this._cloudflareRevision += 1;
           written.config = true;
         });
       if (config === null) {

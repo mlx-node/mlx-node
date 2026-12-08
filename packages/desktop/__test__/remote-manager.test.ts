@@ -4616,17 +4616,9 @@ describe('RemoteManager: through Cloudflare', () => {
   it('quits only once the revoke of a sign-in it never saved is answered', async () => {
     const api = createFakeCloudflare();
     api.moreAccounts = [{ id: 'acc-other', name: 'Other team' }];
-    const probe = net.createServer();
-    const port = await new Promise<number>((resolve, reject) => {
-      probe.once('error', reject);
-      probe.listen(0, '127.0.0.1', () => {
-        const p = (probe.address() as AddressInfo).port;
-        probe.close(() => resolve(p));
-      });
-    });
     const opened: string[] = [];
     const studio = await createPeerHarness('Mac Studio', createMockMdnsBus(), {
-      cloudflare: { fetch: api.fetch, apiBaseUrl: FAKE_API_BASE, env: {}, loopbackPort: port },
+      cloudflare: { fetch: api.fetch, apiBaseUrl: FAKE_API_BASE, env: {}, loopbackPort: 0 },
       cloudflareClientId: 'portato-client',
       openExternal: async (url) => {
         opened.push(url);
@@ -4634,8 +4626,9 @@ describe('RemoteManager: through Cloudflare', () => {
     });
     await startHostSharing(studio, 'control', false);
     expect((await studio.manager.handleAction({ action: 'cloudflare-set-up' })).ok).toBe(true);
-    const state = new URL(opened[0]!).searchParams.get('state')!;
-    await (await fetch(`http://127.0.0.1:${port}/cloudflare/callback?code=the-code&state=${state}`)).text();
+    const auth = new URL(opened[0]!);
+    const state = auth.searchParams.get('state')!;
+    await (await fetch(`${auth.searchParams.get('redirect_uri')!}?code=the-code&state=${state}`)).text();
     await waitFor(() => studio.manager.getState().cloudflare.status === 'pick-account', 3_000, 'the account picker');
 
     const revoke = api.holdNext(`POST ${CLOUDFLARE_REVOKE_ENDPOINT}`);
