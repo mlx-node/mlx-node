@@ -267,6 +267,36 @@ describe('page agent walk', () => {
     expect(readAgentTabReply({ ok: true, page: facts, walk, read: null, image: null })).not.toBeNull();
   });
 
+  it('cuts a walk past its share of the reply, so the Control Panel takes the largest page facts beside it', () => {
+    const options = Array.from(
+      { length: 8 },
+      (_, i) => `<option${i === 0 ? ' selected' : ''}>${i}${'o'.repeat(199)}</option>`,
+    );
+    const select = `<select aria-label="${'s'.repeat(200)}">${options.join('')}</select>`;
+    const { agent } = page(select.repeat(3_000));
+    const walk = agent.walk(1).walk;
+    const base = 'https://example.com/?';
+    const facts = {
+      url: base + 'q'.repeat(2 * 1024 * 1024 - base.length),
+      title: 't'.repeat(4_096),
+      loading: false,
+      newDocument: false,
+      urlChanged: false,
+      titleChanged: false,
+      target: { ref: 1, role: 'combobox', name: 'n'.repeat(200) },
+      picked: 'p'.repeat(200),
+      pressed: null,
+      stayed: false,
+      events: Array.from({ length: 8 }, () => ({ kind: 'blocked', url: 'u'.repeat(2_048) })),
+    };
+    expect(readAgentTabReply({ ok: true, page: facts, walk, read: null, image: null })).not.toBeNull();
+    expect(
+      readAgentTabReply({ ok: false, code: 'not-clickable', reason: 'r'.repeat(400), page: facts, walk }),
+    ).not.toBeNull();
+    expect(walk.cut).toBe(true);
+    expect(controls(walk).length).toBeGreaterThan(500);
+  });
+
   it('finds clickables by pointer, onclick or tabindex, inner first, never a table cell', () => {
     const { agent } = page(`
       <div data-cursor="pointer" id="card">Card <span data-cursor="pointer">inner text</span></div>
@@ -468,6 +498,47 @@ describe('page agent type', () => {
     agent.walk(1);
     expect(agent.type(1, 'hello')).toMatchObject({ ok: true, target: { role: 'textbox', name: 'Body' } });
     expect(q('div').textContent).toBe('hello');
+  });
+});
+
+describe('page agent key target', () => {
+  /** A focused field in a frame document whose window has `origin`; the top window has https://example.com. */
+  function framed(origin: string) {
+    const p = page('<iframe title="f"></iframe>');
+    Object.defineProperty(p.win, 'origin', { value: 'https://example.com' });
+    const inner = new Window({ url: 'https://example.com/inner' });
+    inner.document.body.innerHTML = '<input id="in">';
+    Object.defineProperty(inner, 'origin', { value: origin });
+    const frame = p.q<HTMLIFrameElement>('iframe');
+    Object.defineProperty(frame, 'contentDocument', { value: inner.document });
+    (inner.document.querySelector('#in') as unknown as HTMLElement).focus();
+    frame.focus();
+    return { ...p, field: inner.document.querySelector('#in') as unknown as Element };
+  }
+
+  it('names the focused field of the page, through an open shadow root', () => {
+    const { agent, q } = page('<input id="a"><div id="h"></div>');
+    q('#a').focus();
+    expect(agent.keyTarget()).toBe(q('#a'));
+    const root = q('#h').attachShadow({ mode: 'open' });
+    root.innerHTML = '<input id="s">';
+    (root.querySelector('#s') as HTMLElement).focus();
+    expect(agent.keyTarget()).toBe(root.querySelector('#s'));
+  });
+
+  it('names none when the focus is in a frame or an embed it cannot read', () => {
+    const { agent, q } = page('<iframe title="x"></iframe><embed tabindex="0" type="application/pdf">');
+    q('iframe').focus();
+    expect(agent.keyTarget()).toBeNull();
+    q('embed').focus();
+    expect(agent.keyTarget()).toBeNull();
+  });
+
+  it('follows a frame of the same origin, and names none in a frame of another origin', () => {
+    const same = framed('https://example.com');
+    expect(same.agent.keyTarget()).toBe(same.field);
+    const other = framed('https://other.example');
+    expect(other.agent.keyTarget()).toBeNull();
   });
 });
 

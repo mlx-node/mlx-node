@@ -38,6 +38,8 @@ export interface PageCaps {
   itemsMax: number;
   sectionsMax: number;
   visitMax: number;
+  /** The characters of all the strings of one walk, as the Control Panel counts them. */
+  walkMaxChars: number;
   htmlMaxChars: number;
   textMaxChars: number;
 }
@@ -77,6 +79,11 @@ export interface PageAgent {
   hits(ref: number, x: number, y: number, next: number): PointResult;
   type(ref: number, text: string): TypeResult;
   pageKey(key: PageKey): { done: 'focus' | 'submit' | 'keys' };
+  /**
+   * The element a real key reaches, in this document or a frame of its own origin; null when the focus is in a frame
+   * or embed this world cannot read, which a real key would reach instead.
+   */
+  keyTarget(): Element | null;
   quiet(ms: number, cap: number): Promise<boolean>;
   html(): { html: string; text: string };
   info(): { visibility: string; hasFocus: boolean; vw: number; vh: number; dpr: number };
@@ -611,6 +618,34 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     const sections: Walk['sections'] = [];
     let visited = 0;
     let cut = false;
+    let chars = 0;
+
+    /** Takes `n` characters from the walk's share of the reply; past it the walk is cut. */
+    function fits(n: number): boolean {
+      if (chars + n > caps.walkMaxChars) {
+        cut = true;
+        return false;
+      }
+      chars += n;
+      return true;
+    }
+
+    function charsOf(item: WalkItem): number {
+      if (item.t === 'h' || item.t === 'm') return item.text.length;
+      if (item.t === 'f') return item.name.length;
+      let n = item.role.length + item.name.length + (item.hint?.length ?? 0) + (item.value?.length ?? 0);
+      for (const state of item.states) n += state.length;
+      for (const option of item.options ?? []) n += option.length;
+      return n;
+    }
+
+    /** A new section's id, or null when the list has no room for it. */
+    function addSection(role: string, name: string | null): number | null {
+      if (sections.length >= caps.sectionsMax || !fits(role.length + (name === null ? 0 : name.length))) return null;
+      const id = sections.length + 1;
+      sections.push({ id, role, name });
+      return id;
+    }
 
     function place(el: Element, ctx: Ctx): Pos | null {
       const b = m.box(el);
@@ -628,7 +663,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
         cut = true;
         return;
       }
-      items.splice(at, 0, item);
+      if (fits(charsOf(item))) items.splice(at, 0, item);
     }
 
     function hintOf(el: Element, ctx: Ctx): string | null {
@@ -678,11 +713,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
         return;
       }
       const name = squash(doc.title, NAME_MAX) || own;
-      let sec = ctx.sec;
-      if (sections.length < caps.sectionsMax) {
-        sec = sections.length + 1;
-        sections.push({ id: sec, role: 'frame', name: name === '' ? null : name });
-      }
+      const sec = addSection('frame', name === '' ? null : name) ?? ctx.sec;
       const b = m.box(el)!;
       const inner = m.view(doc);
       visit(doc.body, {
@@ -717,13 +748,9 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       if (role !== null && SECTION_ROLES.has(role)) {
         const name = labelOf(el);
         if (role !== 'region' || name !== '') {
-          if (sections.length < caps.sectionsMax) {
-            const id = sections.length + 1;
-            sections.push({ id, role, name: name === '' ? null : name });
-            inner = { ...ctx, sec: id, secName: name === '' ? ctx.secName : name };
-          } else if (name !== '') {
-            inner = { ...ctx, secName: name };
-          }
+          const id = addSection(role, name === '' ? null : name);
+          if (id !== null) inner = { ...ctx, sec: id, secName: name === '' ? ctx.secName : name };
+          else if (name !== '') inner = { ...ctx, secName: name };
         }
       }
       let found = false;
@@ -770,6 +797,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     }
 
     const modal = findModal();
+    const modalName = modal === null ? null : labelOf(modal);
+    chars = agent.doc.length + (modalName === null ? 0 : modalName.length);
     const start0 = modal ?? document.body ?? document.documentElement;
     const top: Ctx = { sec: 0, secName: null, dx: 0, dy: 0, sx: view.x, sy: view.y, depth: 0, parentCursor: '' };
     try {
@@ -779,7 +808,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       cut = true;
     }
     return {
-      walk: { doc: agent.doc, vw, vh, modal: modal === null ? null : labelOf(modal), cut, sections, items },
+      walk: { doc: agent.doc, vw, vh, modal: modalName, cut, sections, items },
       next,
     };
   }
@@ -1014,6 +1043,26 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return active;
   }
 
+  function keyTarget(): Element | null {
+    const frames = new Set(['iframe', 'frame', 'object', 'embed', 'fencedframe', 'portal']);
+    let doc: Document = document;
+    for (let depth = 0; depth < 8; depth += 1) {
+      const active = deepActive(doc);
+      if (active === null) return null;
+      if (!frames.has(active.localName)) return active;
+      let inner: Document | null = null;
+      try {
+        inner = (active as HTMLIFrameElement).contentDocument ?? null;
+      } catch {
+        inner = null;
+      }
+      // `origin`, not `location.origin`: an about:blank frame has the page's origin and the location "null".
+      if (inner === null || inner.defaultView === null || inner.defaultView.origin !== win.origin) return null;
+      doc = inner;
+    }
+    return null;
+  }
+
   function isTextField(el: Element | null): el is HTMLInputElement {
     return el !== null && el.localName === 'input' && TEXT_INPUT_TYPES.has(inputType(el));
   }
@@ -1164,6 +1213,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     hits,
     type,
     pageKey,
+    keyTarget,
     quiet,
     html,
     info,

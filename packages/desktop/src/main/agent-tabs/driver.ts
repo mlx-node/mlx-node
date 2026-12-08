@@ -35,6 +35,7 @@ import {
   SHOT_RETRY_QUALITY,
   SHOT_WIDTH_MAX,
   WALK_ITEMS_MAX,
+  WALK_MAX_CHARS,
   WALK_SECTIONS_MAX,
   WALK_VISIT_MAX,
 } from './limits.js';
@@ -43,6 +44,8 @@ import { type PageCaps, pageAgent, type PointResult, type Target, type TypeResul
 /** The debugger as the driver uses it: one command at a time, answered or rejected. */
 export interface Cdp {
   send(method: string, params?: Record<string, unknown>): Promise<unknown>;
+  /** A page write: sent at once, or rejected while the debugger is detached; it never waits for a recovery. */
+  sendNow(method: string, params?: Record<string, unknown>): Promise<unknown>;
   /** Attached with the domains on: a debugger a crashed page took is back. */
   ready(): Promise<void>;
 }
@@ -74,12 +77,14 @@ export function debuggerCdp(target: DebugTarget, start: () => Promise<void>): Cd
     });
     return recovering;
   };
+  const sendNow = (method: string, params?: Record<string, unknown>): Promise<unknown> =>
+    target.attached() ? target.command(method, params) : Promise.reject(new Error('the debugger is not attached'));
   return {
     send: (method, params) => {
-      if (target.attached()) return target.command(method, params);
-      if (method.startsWith('Input.')) return Promise.reject(new Error('the debugger is not attached'));
+      if (target.attached() || method.startsWith('Input.')) return sendNow(method, params);
       return ready().then(() => target.command(method, params));
     },
+    sendNow,
     ready,
   };
 }
@@ -98,7 +103,7 @@ export interface GuestPage {
 
 /** What the tab manager lends one op. */
 export interface OpControl {
-  /** Before any input: the code that ends the op now, or null. */
+  /** The code that ends the op now, or null: `user-control` also once a Take over came since the op began. */
   gate(): 'stopped' | 'user-control' | null;
   /** The input reached the page; from now on the op finishes. */
   acted(): void;
@@ -150,6 +155,7 @@ export const PAGE_CAPS: PageCaps = {
   itemsMax: WALK_ITEMS_MAX,
   sectionsMax: WALK_SECTIONS_MAX,
   visitMax: WALK_VISIT_MAX,
+  walkMaxChars: WALK_MAX_CHARS,
   htmlMaxChars: READ_HTML_MAX_CHARS,
   textMaxChars: READ_TEXT_MAX_CHARS,
 };
@@ -344,7 +350,7 @@ export function createDriver(deps: DriverDeps): Driver {
   let loadWaiters: Array<() => void> = [];
   let highlightTimer: ReturnType<typeof setTimeout> | null = null;
 
-  function send<T>(method: string, params: Record<string, unknown> = {}, ms = CDP_COMMAND_MS): Promise<T> {
+  function send<T>(method: string, params: Record<string, unknown> = {}, ms = CDP_COMMAND_MS, now = false): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       let settled = false;
       const timer = setTimeout(() => {
@@ -352,7 +358,7 @@ export function createDriver(deps: DriverDeps): Driver {
         settled = true;
         reject(new CdpTimeout(method));
       }, ms);
-      cdp.send(method, params).then(
+      (now ? cdp.sendNow(method, params) : cdp.send(method, params)).then(
         (value) => {
           if (settled) return;
           settled = true;
@@ -377,7 +383,7 @@ export function createDriver(deps: DriverDeps): Driver {
   async function evaluateIn(
     context: number,
     expression: string,
-    options: { byValue?: boolean; awaitPromise?: boolean; ms?: number } = {},
+    options: { byValue?: boolean; awaitPromise?: boolean; ms?: number; now?: boolean } = {},
   ): Promise<unknown> {
     const ms = options.ms ?? CDP_COMMAND_MS;
     const awaitPromise = options.awaitPromise === true;
@@ -391,6 +397,7 @@ export function createDriver(deps: DriverDeps): Driver {
         ...(awaitPromise ? {} : { timeout: ms }),
       },
       ms + 500,
+      options.now === true,
     ).catch((error: unknown) => {
       if (error instanceof CdpTimeout) void cdp.send('Runtime.terminateExecution').catch(() => undefined);
       throw error;
@@ -416,6 +423,11 @@ export function createDriver(deps: DriverDeps): Driver {
     return world;
   }
 
+  function worldGone(error: unknown): boolean {
+    const text = error instanceof Error ? error.message : '';
+    return text.includes('Cannot find context') || text.includes('__mlx is not defined');
+  }
+
   /** Runs one expression in the world; a world that died with its document is made again once. */
   async function call<T>(
     expression: string,
@@ -426,9 +438,7 @@ export function createDriver(deps: DriverDeps): Driver {
       try {
         return (await evaluateIn(current.context, expression, options)) as T;
       } catch (error) {
-        const text = error instanceof Error ? error.message : '';
-        const gone = text.includes('Cannot find context') || text.includes('__mlx is not defined');
-        if (!gone || attempt > 0) throw error;
+        if (!worldGone(error) || attempt > 0) throw error;
         world = null;
       }
     }
@@ -572,6 +582,52 @@ export function createDriver(deps: DriverDeps): Driver {
     return same && originOf(page.url()) === hold.origin ? null : 'page-changed';
   }
 
+  /**
+   * A page write. The debugger comes back and the world is found first; then the checks against `hold` (taken when
+   * the op began) and the write go with nothing between. It never waits behind a recovery and never goes again into a
+   * new document.
+   */
+  async function write<T>(
+    expression: string,
+    hold: { origin: string; at: number },
+    control: OpControl,
+  ): Promise<{ wrote: T } | { why: AgentTabErrorCode }> {
+    await cdp.ready();
+    const current = await ensureWorld();
+    const why = recheck({ ...hold, doc: current.doc }, control);
+    if (why !== null) return { why };
+    control.acted();
+    try {
+      return { wrote: (await evaluateIn(current.context, expression, { now: true })) as T };
+    } catch (error) {
+      if (worldGone(error)) return { why: 'page-changed' };
+      throw error;
+    }
+  }
+
+  /**
+   * Whether a real key, which goes to the focused frame, stays in a document of the page's own origin: false when the
+   * focus is in another site's frame, inside a closed shadow root (where such a frame could be), or cannot be told.
+   */
+  async function keyStaysHere(): Promise<boolean> {
+    try {
+      const current = await ensureWorld();
+      const objectId = await evaluateIn(current.context, '__mlx.keyTarget()', { byValue: false });
+      if (typeof objectId !== 'string') return false;
+      try {
+        const described = await send<{ node?: { shadowRoots?: Array<{ shadowRootType?: string }> } }>(
+          'DOM.describeNode',
+          { objectId, depth: 0 },
+        );
+        return !(described.node?.shadowRoots ?? []).some((root) => root.shadowRootType === 'closed');
+      } finally {
+        void send('Runtime.releaseObject', { objectId }).catch(() => undefined);
+      }
+    } catch {
+      return false;
+    }
+  }
+
   /** Sends the key to the document of `hold`: null once it went, else why it did not. */
   async function key(name: BrowserKey, hold: Hold, control: OpControl): Promise<AgentTabErrorCode | null> {
     if (realKeyAllowed(name)) {
@@ -579,8 +635,10 @@ export function createDriver(deps: DriverDeps): Driver {
       const id = await control.focus();
       if (id !== null) {
         try {
+          const here = await keyStaysHere();
           const why = recheck(hold, control);
           if (why !== null) return why;
+          if (!here) return 'not-clickable';
           control.acted();
           for (const params of keyEvents(name)) await send('Input.dispatchKeyEvent', params);
         } finally {
@@ -595,7 +653,7 @@ export function createDriver(deps: DriverDeps): Driver {
     if (why !== null) return why;
     control.acted();
     // Not `call`: a retry would press on whatever document replaced this one.
-    await evaluateIn(current.context, `__mlx.pageKey(${JSON.stringify(pageKeyOf(name))})`);
+    await evaluateIn(current.context, `__mlx.pageKey(${JSON.stringify(pageKeyOf(name))})`, { now: true });
     return null;
   }
 
@@ -608,6 +666,7 @@ export function createDriver(deps: DriverDeps): Driver {
     control.action('open', originOf(url) === 'null' ? null : new URL(url).host);
     const gate = control.gate();
     if (gate !== null) return fail(gate, null, from);
+    if (left(control) <= 0) return fail('timeout', null, from);
     control.acted();
     blockedWhy = null;
     crashed = false;
@@ -634,6 +693,7 @@ export function createDriver(deps: DriverDeps): Driver {
     if (verdict !== 'allow') return fail('blocked', blockReason(verdict), from);
     const gate = control.gate();
     if (gate !== null) return fail(gate, null, from);
+    if (left(control) <= 0) return fail('timeout', null, from);
     control.acted();
     const at = navigations;
     blockedWhy = null;
@@ -646,12 +706,19 @@ export function createDriver(deps: DriverDeps): Driver {
   async function scroll(direction: 'down' | 'up', control: OpControl): Promise<AgentTabReply> {
     const from = before();
     control.action('scroll', direction);
-    const gate = control.gate();
-    if (gate !== null) return fail(gate, null, from);
-    control.acted();
-    await call('__mlx.scroll(' + JSON.stringify(direction) + ')');
+    const hold = { origin: originOf(from.url), at: navigations };
+    const done = await write('__mlx.scroll(' + JSON.stringify(direction) + ')', hold, control);
+    if ('why' in done) {
+      return done.why === 'page-changed' ? failWithList(done.why, null, from, control) : fail(done.why, null, from);
+    }
     await quiet(Math.min(QUIET_CAP_MS, left(control) - 500));
     return ok(from, await walk(control));
+  }
+
+  /** A look that Stop or a Take over came during ends with that code: what it saw may be the user's page. */
+  function overtaken(from: Before, control: OpControl): AgentTabReply | null {
+    const gate = control.gate();
+    return gate === null ? null : fail(gate, null, from);
   }
 
   async function screenshot(control: OpControl): Promise<AgentTabReply> {
@@ -667,13 +734,19 @@ export function createDriver(deps: DriverDeps): Driver {
     const fit = view.clientWidth > 0 ? Math.min(1, SHOT_WIDTH_MAX / view.clientWidth) : 1;
     const dpr = info.dpr > 0 ? info.dpr : 1;
     const clip = { x: view.pageX, y: view.pageY, width: view.clientWidth, height: view.clientHeight, scale: fit / dpr };
+    let refused = overtaken(from, control);
+    if (refused !== null) return refused;
     let shot = await captureWithin(cdp, { format: 'jpeg', quality: SHOT_QUALITY, clip }, CAPTURE_WAIT_MS);
     if (shot === null) return fail('hidden', 'the tab is covered', from);
     if (base64Bytes(shot.data) > SHOT_MAX_BYTES) {
+      refused = overtaken(from, control);
+      if (refused !== null) return refused;
       shot = await captureWithin(cdp, { format: 'jpeg', quality: SHOT_RETRY_QUALITY, clip }, CAPTURE_WAIT_MS);
       if (shot === null) return fail('hidden', 'the tab is covered', from);
       if (base64Bytes(shot.data) > SHOT_MAX_BYTES) return fail('failed', 'image too large', from);
     }
+    refused = overtaken(from, control);
+    if (refused !== null) return refused;
     const data = shot.data;
     return {
       ok: true,
@@ -738,12 +811,26 @@ export function createDriver(deps: DriverDeps): Driver {
       return missed(last, from, control);
     }
     control.acted();
-    try {
-      await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...mouse });
-      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...mouse });
-    } catch (error) {
-      // A page handler that runs long holds the answer; the click went in.
-      if (!(error instanceof CdpTimeout)) throw error;
+    const acked = await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...mouse }).then(
+      () => true,
+      (error: unknown) => {
+        if (error instanceof CdpTimeout) return false;
+        throw error;
+      },
+    );
+    // The release pairs a press that went out, acked or not, while its document is the page: else the pointer stays
+    // down. A new document starts with none down, and must not get a lone release.
+    if (world !== null && world.doc === hold.doc) {
+      try {
+        await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...mouse });
+      } catch (error) {
+        // A click handler that runs long holds the release's answer; the click went in.
+        if (!(error instanceof CdpTimeout)) throw error;
+      }
+    }
+    if (!acked) {
+      hideHighlight();
+      return fail('timeout', null, from);
     }
     hideLater();
     await settle(at, control);
@@ -759,22 +846,17 @@ export function createDriver(deps: DriverDeps): Driver {
   ): Promise<AgentTabReply> {
     const from = before();
     control.action('type', null);
+    const at = navigations;
     if (ref >= control.next) return failWithList('unknown-ref', null, from, control);
     if (originOf(page.url()) !== origin) return failWithList('page-changed', null, from, control);
     await highlight(ref);
     await sleep(HIGHLIGHT_BEFORE_MS);
-    const gate = control.gate();
-    if (gate !== null) {
+    const done = await write<TypeResult>(`__mlx.type(${ref}, ${JSON.stringify(text)})`, { origin, at }, control);
+    if ('why' in done) {
       hideHighlight();
-      return fail(gate, null, from);
+      return done.why === 'page-changed' ? failWithList(done.why, null, from, control) : fail(done.why, null, from);
     }
-    if (originOf(page.url()) !== origin) {
-      hideHighlight();
-      return failWithList('page-changed', null, from, control);
-    }
-    const at = navigations;
-    control.acted();
-    const typed = await call<TypeResult>(`__mlx.type(${ref}, ${JSON.stringify(text)})`);
+    const typed = done.wrote;
     const doc = world?.doc ?? null;
     if (!typed.ok) {
       hideHighlight();
@@ -801,7 +883,7 @@ export function createDriver(deps: DriverDeps): Driver {
     const at = navigations;
     const { doc } = await ensureWorld();
     const why = await key(name, { origin, doc, at }, control);
-    if (why === 'page-changed') return failWithList(why, null, from, control);
+    if (why === 'page-changed' || why === 'not-clickable') return failWithList(why, null, from, control);
     if (why !== null) return fail(why, null, from);
     await settle(at, control);
     return ok(from, await walk(control));
@@ -814,13 +896,14 @@ export function createDriver(deps: DriverDeps): Driver {
       case 'snapshot': {
         const from = before();
         control.action('read', null);
-        return ok(from, await walk(control));
+        const walked = await walk(control);
+        return overtaken(from, control) ?? ok(from, walked);
       }
       case 'read': {
         const from = before();
         control.action('read', null);
         const read = await call<{ html: string; text: string }>('__mlx.html()');
-        return { ok: true, page: facts(from), walk: null, read, image: null };
+        return overtaken(from, control) ?? { ok: true, page: facts(from), walk: null, read, image: null };
       }
       case 'screenshot':
         return screenshot(control);

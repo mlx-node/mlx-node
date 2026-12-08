@@ -76,8 +76,12 @@ export function admit(s: OwnerState, owner: string): Admission {
   return { kind: 'go', front: !known };
 }
 
-/** Stop in the agent bar (no reason) or the tab closed: every owner of the tab is stopped; the turns go on. */
-export function stopAll(s: OwnerState, reason: string | null = null): void {
+/**
+ * Stop in the agent bar (no reason) or the tab closed: every owner of the tab is stopped, and so is each owner whose
+ * call waits for the tab (`queued`); the turns go on.
+ */
+export function stopAll(s: OwnerState, reason: string | null = null, queued: Iterable<string> = []): void {
+  for (const owner of queued) s.owners.add(owner);
   for (const owner of s.owners) if (!s.stopped.has(owner)) s.stopped.set(owner, reason);
   s.state = 'stopped';
 }
@@ -226,8 +230,9 @@ interface Turn {
 
 interface Waiting {
   id: string;
+  owner: string;
   go(): void;
-  drop(): void;
+  drop(reply: AgentTabReply): void;
 }
 
 interface Tab {
@@ -249,6 +254,8 @@ interface Tab {
   attached: ((bound: boolean) => void) | null;
   /** Settles when the bound guest is destroyed. */
   guestGone: Promise<void> | null;
+  /** Take overs so far: an op that a Take over crossed answers `user-control`, Hand back or not. */
+  takeOvers: number;
 }
 
 function cut(text: string, max: number): string {
@@ -327,6 +334,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         keyNoticeAt: 0,
         attached: null,
         guestGone: null,
+        takeOvers: 0,
       };
       tabs.set(conv, tab);
     }
@@ -382,9 +390,17 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     });
   }
 
+  /** Stop or close: the owners of the calls waiting for the tab are stopped too, and those calls answer now. */
+  function stopTab(tab: Tab, reason: string | null): void {
+    const queued = tab.waiting.splice(0);
+    const owners = queued.map((waiting) => waiting.owner);
+    setState(tab, (s) => stopAll(s, reason, owners));
+    for (const waiting of queued) waiting.drop(fail('stopped', tab.owners.stopped.get(waiting.owner) ?? null));
+  }
+
   /** Stop, drop the binding and the session's data. The record and its stopped owners stay unless `forget`. */
   function closeTab(tab: Tab, tellSpa: boolean, forget: boolean): void {
-    setState(tab, (s) => stopAll(s, TAB_CLOSED));
+    stopTab(tab, TAB_CLOSED);
     const ticket = tab.ticket;
     if (ticket !== null) attachQueue.cancel(ticket);
     tab.attached?.(false);
@@ -410,13 +426,14 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     }
   }
 
-  function acquire(tab: Tab, id: string): Promise<boolean> {
+  /** The tab's turn for one call: null once it has it, or the reply of a call dropped while it waited. */
+  function acquire(tab: Tab, id: string, owner: string): Promise<AgentTabReply | null> {
     if (!tab.busy && tab.waiting.length === 0) {
       tab.busy = true;
-      return Promise.resolve(true);
+      return Promise.resolve(null);
     }
     return new Promise((resolve) => {
-      tab.waiting.push({ id, go: () => resolve(true), drop: () => resolve(false) });
+      tab.waiting.push({ id, owner, go: () => resolve(null), drop: resolve });
     });
   }
 
@@ -456,8 +473,8 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     });
   }
 
-  /** Opens a new agent tab for the conversation: an error reply, or null once its guest is bound and ready. */
-  async function openTab(tab: Tab, turn: Turn, deadline: number): Promise<AgentTabReply | null> {
+  /** Opens a new agent tab for the conversation: an error reply, or its guest once bound, within the op's budget. */
+  async function openTab(tab: Tab, turn: Turn, deadline: number): Promise<AgentTabReply | BoundTab> {
     /** An open that gives up hands the attach slot it may have been woken for to the next one. */
     const leave = (reply: AgentTabReply): AgentTabReply => {
       attachDone();
@@ -487,11 +504,15 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     const ticket = host.ticket();
     attachQueue.begin({ ticket, partition: tab.partition, conv: tab.conv });
     tab.ticket = ticket;
+    const budgetFirst = deadline - Date.now() < ATTACH_WAIT_MS;
     const bound = await new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => {
-        tab.attached = null;
-        resolve(false);
-      }, ATTACH_WAIT_MS);
+      const timer = setTimeout(
+        () => {
+          tab.attached = null;
+          resolve(false);
+        },
+        Math.min(ATTACH_WAIT_MS, Math.max(0, deadline - Date.now())),
+      );
       tab.attached = (ok) => {
         clearTimeout(timer);
         resolve(ok);
@@ -506,24 +527,30 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         tab.ticket = null;
         host.send({ type: 'close', ticket });
       }
-      return fail('failed', 'the tab did not start');
+      return budgetFirst && Date.now() >= deadline ? fail('timeout') : fail('failed', 'the tab did not start');
     }
     attachDone();
-    try {
-      await tab.bound.driver.start();
-    } catch {
-      closeTab(tab, true, false);
-      return fail('failed', 'the tab did not start');
-    }
-    return null;
+    return tab.bound;
+  }
+
+  /** Turns on the bound guest's CDP domains: false when that failed, and the tab is closed. */
+  function setUp(tab: Tab, bound: BoundTab): Promise<boolean> {
+    return bound.driver.start().then(
+      () => true,
+      () => {
+        if (tab.bound === bound) closeTab(tab, true, false);
+        return false;
+      },
+    );
   }
 
   function control(tab: Tab, turn: Turn, deadline: number): OpControl {
+    const takeOvers = tab.takeOvers;
     return {
       gate() {
         if (turn.aborted || tab.owners.stopped.has(turn.owner) || !tab.owners.owners.has(turn.owner)) return 'stopped';
         if (tab.bound === null) return 'stopped';
-        return tab.owners.state === 'user' ? 'user-control' : null;
+        return tab.owners.state === 'user' || tab.takeOvers !== takeOvers ? 'user-control' : null;
       },
       acted() {
         turn.acted = true;
@@ -635,11 +662,11 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     tab.mode = request.mode;
     calls.set(id, tab);
     const deadline = Date.now() + opBudgetMs(op);
-    const turnGranted = await acquire(tab, id);
-    if (!turnGranted) {
+    const dropped = await acquire(tab, id, owner);
+    if (dropped !== null) {
       calls.delete(id);
       forgetIfEmpty(tab);
-      return fail('stopped');
+      return dropped;
     }
     const turn: Turn = { id, owner, acted: false, aborted: false };
     tab.turn = turn;
@@ -666,8 +693,13 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       if (admission.kind === 'held') return fail('user-control');
       tab.usedAt = Date.now();
       if (tab.ticket === null) {
-        const failed = await openTab(tab, turn, deadline);
-        if (failed !== null) return failed;
+        const opened = await openTab(tab, turn, deadline);
+        if ('ok' in opened) return opened;
+        const setup = setUp(tab, opened);
+        // Past the budget the reply goes, and the tab's next op waits for the setup to end.
+        done = setup.then(() => undefined);
+        if (!(await until(done, deadline))) return fail('timeout');
+        if (!(await setup)) return fail('failed', 'the tab did not start');
         if (tab.ticket !== null) host.send({ type: 'front', ticket: tab.ticket, conv });
       } else if (admission.front) {
         host.send({ type: 'front', ticket: tab.ticket, conv });
@@ -712,13 +744,13 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       const at = tab.waiting.findIndex((waiting) => waiting.id === id);
       if (at !== -1) {
         const [waiting] = tab.waiting.splice(at, 1);
-        waiting!.drop();
+        waiting!.drop(fail('stopped'));
       }
     },
     childGone() {
       for (const tab of tabs.values()) {
         if (tab.turn !== null) tab.turn.aborted = true;
-        for (const waiting of tab.waiting.splice(0)) waiting.drop();
+        for (const waiting of tab.waiting.splice(0)) waiting.drop(fail('stopped'));
         setState(tab, (s) => {
           s.owners.clear();
           s.stopped.clear();
@@ -788,10 +820,11 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       if (tab === null) return;
       switch (action) {
         case 'stop':
-          setState(tab, stopAll);
+          stopTab(tab, null);
           host.emit({ conv: tab.conv, kind: 'stop' });
           return;
         case 'take-over':
+          tab.takeOvers += 1;
           setState(tab, takeOver);
           return;
         case 'hand-back':
