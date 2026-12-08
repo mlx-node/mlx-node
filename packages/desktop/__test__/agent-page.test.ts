@@ -540,6 +540,38 @@ describe('page agent key target', () => {
     const other = framed('https://other.example');
     expect(other.agent.keyTarget()).toBeNull();
   });
+
+  it('says the focus is still where it named it, and not once it moved to another field or another site', () => {
+    const { agent, q } = page('<input id="a"><input id="b"><iframe title="x"></iframe>');
+    expect(agent.keyStill()).toBe(false);
+    q('#a').focus();
+    expect(agent.keyTarget()).toBe(q('#a'));
+    expect(agent.keyStill()).toBe(true);
+    q('#b').focus();
+    expect(agent.keyStill()).toBe(false);
+    q('#a').focus();
+    expect(agent.keyStill()).toBe(true);
+    q('iframe').focus();
+    expect(agent.keyStill()).toBe(false);
+    expect(agent.keyTarget()).toBeNull();
+    expect(agent.keyStill()).toBe(false);
+  });
+
+  it('says the focus is not still in a frame whose page moved to another site', () => {
+    const { agent, win, q } = page('<iframe title="f"></iframe>');
+    Object.defineProperty(win, 'origin', { value: 'https://example.com' });
+    const inner = new Window({ url: 'https://example.com/inner' });
+    inner.document.body.innerHTML = '<input id="in">';
+    let origin = 'https://example.com';
+    Object.defineProperty(inner, 'origin', { get: () => origin });
+    Object.defineProperty(q('iframe'), 'contentDocument', { value: inner.document });
+    (inner.document.querySelector('#in') as unknown as HTMLElement).focus();
+    q('iframe').focus();
+    expect(agent.keyTarget()).toBe(inner.document.querySelector('#in') as unknown as Element);
+    expect(agent.keyStill()).toBe(true);
+    origin = 'https://other.example';
+    expect(agent.keyStill()).toBe(false);
+  });
 });
 
 describe('page agent keys', () => {

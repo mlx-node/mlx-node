@@ -634,23 +634,35 @@ export function createDriver(deps: DriverDeps): Driver {
   }
 
   /**
-   * Whether a real key, which goes to the focused frame, stays in a document of the page's own origin: false when the
-   * focus is in another site's frame, inside a closed shadow root (where such a frame could be), or cannot be told.
+   * Whether a real key, which goes to the focused frame, stays in a document of the page's own origin: the world that
+   * named the focused element, or null when the focus is in another site's frame, inside a closed shadow root (where
+   * such a frame could be), or cannot be told.
    */
-  async function keyStaysHere(): Promise<boolean> {
+  async function keyStaysHere(): Promise<number | null> {
     try {
       const current = await ensureWorld();
       const objectId = await evaluateIn(current.context, '__mlx.keyTarget()', { byValue: false });
-      if (typeof objectId !== 'string') return false;
+      if (typeof objectId !== 'string') return null;
       try {
         const described = await send<{ node?: { shadowRoots?: Array<{ shadowRootType?: string }> } }>(
           'DOM.describeNode',
           { objectId, depth: 0 },
         );
-        return !(described.node?.shadowRoots ?? []).some((root) => root.shadowRootType === 'closed');
+        return (described.node?.shadowRoots ?? []).some((root) => root.shadowRootType === 'closed')
+          ? null
+          : current.context;
       } finally {
         void send('Runtime.releaseObject', { objectId }).catch(() => undefined);
       }
+    } catch {
+      return null;
+    }
+  }
+
+  /** Whether the focus is still on the element {@link keyStaysHere} checked. */
+  async function keyStill(context: number): Promise<boolean> {
+    try {
+      return (await evaluateIn(context, '__mlx.keyStill()', { now: true })) === true;
     } catch {
       return false;
     }
@@ -663,12 +675,23 @@ export function createDriver(deps: DriverDeps): Driver {
       const id = await control.focus();
       if (id !== null) {
         try {
-          const here = await keyStaysHere();
-          const why = recheck(hold, control);
-          if (why !== null) return why;
-          if (!here) return 'not-clickable';
-          control.acted();
-          for (const params of keyEvents(name)) await send('Input.dispatchKeyEvent', params);
+          const context = await keyStaysHere();
+          let sent = false;
+          for (const params of keyEvents(name)) {
+            // The focus is asked again before each event. CDP cannot check and send at once: the page can still
+            // move the focus in the one round trip between this answer and the event's arrival.
+            const still = context !== null && (await keyStill(context));
+            const why = recheck(hold, control);
+            if (sent) {
+              if (why !== null || !still) break;
+            } else {
+              if (why !== null) return why;
+              if (!still) return 'not-clickable';
+              control.acted();
+            }
+            await send('Input.dispatchKeyEvent', params);
+            sent = true;
+          }
         } finally {
           control.keyDone(id);
         }

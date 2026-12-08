@@ -487,6 +487,8 @@ function heldCdp(
     point?: unknown;
     hits?: unknown;
     keyTarget?: string | null;
+    /** Whether the focus is still on the element `keyTarget` named; the test changes it as the page moves the focus. */
+    keyStill?: boolean;
     shadowRoots?: string[];
     read?: { html: string; text: string };
   } = {},
@@ -524,6 +526,7 @@ function heldCdp(
       const id = answers.keyTarget === undefined ? 'focus-1' : answers.keyTarget;
       return id === null ? { result: { value: null } } : { result: { objectId: id } };
     }
+    if (expression === '__mlx.keyStill()') return { result: { value: answers.keyStill ?? true } };
     return { result: { value: null } };
   };
   const cdp: Cdp = {
@@ -924,6 +927,45 @@ describe('a real key goes only to a document of the page itself', () => {
       page: { target: { ref: 3 }, pressed: null },
     });
     expect(was('Input.dispatchKeyEvent')).toBe(false);
+  });
+
+  const isKey = (s: { method: string }): boolean => s.method === 'Input.dispatchKeyEvent';
+
+  it('presses no Enter when the focus moves into a frame of another site while the focused node is described', async () => {
+    const answers: { keyStill?: boolean } = {};
+    const { cdp, sent, hold, was } = heldCdp(answers);
+    const release = hold((method) => method === 'DOM.describeNode');
+    const keyDone = vi.fn();
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(press, fakeControl({ focus: async () => 'f-1', keyDone }));
+    await vi.waitFor(() => expect(sent.some((s) => s.method === 'DOM.describeNode')).toBe(true));
+    answers.keyStill = false;
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'not-clickable', reason: elsewhere });
+    expect(was('Input.dispatchKeyEvent')).toBe(false);
+    expect(keyDone).toHaveBeenCalledWith('f-1');
+  });
+
+  it('sends no key up once the key down moved the focus, and answers the key as pressed', async () => {
+    const answers: { keyStill?: boolean } = {};
+    const { cdp, sent, hold } = heldCdp(answers);
+    const release = hold((method, params) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown');
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(press, fakeControl({ focus: async () => 'f-1' }));
+    await vi.waitFor(() => expect(sent.some(isKey)).toBe(true));
+    answers.keyStill = false;
+    release();
+    expect(await pending).toMatchObject({ ok: true });
+    expect(sent.filter(isKey).map((s) => s.params.type)).toEqual(['keyDown']);
+  });
+
+  it('asks where the focus is right before each key event it sends', async () => {
+    const { cdp, sent } = heldCdp();
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(press, fakeControl({ focus: async () => 'f-1' }))).toMatchObject({ ok: true });
+    const keys = sent.flatMap((s, at) => (isKey(s) ? [at] : []));
+    expect(keys).toHaveLength(2);
+    for (const at of keys) expect(sent[at - 1]!.params.expression).toBe('__mlx.keyStill()');
   });
 
   it('presses Enter on a field of the page itself, a field with only its own shadow root', async () => {
@@ -1714,6 +1756,46 @@ describe('agent tabs', () => {
     await vi.waitFor(() => expect(holding.size).toBe(2));
     holding.get(asks()[2]!.id)!();
     await third;
+  });
+
+  it("ends every focus ask with a key-done to the ticket it went to, so the SPA's key guard never outlives the keys", async () => {
+    vi.useFakeTimers();
+    const holding = new Map<string, () => void>();
+    const h = harness(async (op, control) => {
+      if (op.kind !== 'press') return okReply();
+      const id = await control.focus();
+      if (id === null) return okReply();
+      await new Promise<void>((resolve) => holding.set(id, resolve));
+      control.keyDone(id);
+      return okReply();
+    });
+    const opening = h.call('t1', open);
+    await vi.advanceTimersByTimeAsync(0);
+    await opening;
+    const ticket = h.ticketOf()!;
+    const enter: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+    const asks = (): Array<Extract<AgentTabMessage, { type: 'focus' }>> =>
+      h.sent.filter((m): m is Extract<AgentTabMessage, { type: 'focus' }> => m.type === 'focus');
+    const doneFor = (id: string): AgentTabMessage[] => h.sent.filter((m) => m.type === 'key-done' && m.id === id);
+
+    const late = h.call('t1', enter);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(asks()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(limits.FOCUS_ANSWER_MS);
+    await late;
+    expect(doneFor(asks()[0]!.id)).toEqual([{ type: 'key-done', ticket, id: asks()[0]!.id }]);
+
+    const closed = h.call('t1', enter);
+    await vi.advanceTimersByTimeAsync(0);
+    const id = asks()[1]!.id;
+    h.tabs.focusAnswer(ticket, id, true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(doneFor(id)).toEqual([]);
+    h.tabs.userAction(ticket, 'close');
+    holding.get(id)!();
+    await vi.advanceTimersByTimeAsync(0);
+    await closed;
+    expect(doneFor(id)).toEqual([{ type: 'key-done', ticket, id }]);
   });
 
   it('tells the SPA and the next reply about a blocked address, and closes when the guest goes', async () => {

@@ -304,7 +304,11 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
   let focusSeq = 0;
   /** One real key at a time in the window: the SPA has one key guard, and a key goes to whatever has focus. */
   let keysFree: Promise<void> = Promise.resolve();
-  const keyHolds = new Map<string, () => void>();
+  /**
+   * The key turn of each focus ask the SPA said yes to, and the ticket it went to. The SPA's key guard holds until the
+   * `key-done` of its id, so every ask ends with one, also when its tab has closed since.
+   */
+  const keyHolds = new Map<string, { free: () => void; ticket: string }>();
   /**
    * By conversation, for the app's life (a closed tab's record goes, this stays): the stop generation, raised by each
    * Stop and close, and the reason of the last raise.
@@ -601,16 +605,20 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
           host.send({ type: 'focus', ticket, id });
         });
         if (!ok) {
+          // An answer past the wait, or one for a tab that closed, may have turned the guard on.
+          host.send({ type: 'key-done', ticket, id });
           free();
           return null;
         }
-        keyHolds.set(id, free);
+        keyHolds.set(id, { free, ticket });
         return id;
       },
       keyDone(id) {
-        if (tab.ticket !== null) host.send({ type: 'key-done', ticket: tab.ticket, id });
-        keyHolds.get(id)?.();
+        const hold = keyHolds.get(id);
+        if (hold === undefined) return;
         keyHolds.delete(id);
+        host.send({ type: 'key-done', ticket: hold.ticket, id });
+        hold.free();
       },
       deadline,
       next: tab.next,

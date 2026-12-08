@@ -81,9 +81,11 @@ export interface PageAgent {
   pageKey(key: PageKey): { done: 'focus' | 'submit' | 'keys' };
   /**
    * The element a real key reaches, in this document or a frame of its own origin; null when the focus is in a frame
-   * or embed this world cannot read, which a real key would reach instead.
+   * or embed this world cannot read, which a real key would reach instead. {@link keyStill} checks against it.
    */
   keyTarget(): Element | null;
+  /** The focus is still on the element the last {@link keyTarget} named, so a real key sent now reaches it. */
+  keyStill(): boolean;
   quiet(ms: number, cap: number): Promise<boolean>;
   html(): { html: string; text: string };
   info(): { visibility: string; hasFocus: boolean; vw: number; vh: number; dpr: number };
@@ -1043,7 +1045,18 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return active;
   }
 
+  let keyNamed: Element | null = null;
+
   function keyTarget(): Element | null {
+    keyNamed = keyFocus();
+    return keyNamed;
+  }
+
+  function keyStill(): boolean {
+    return keyNamed !== null && keyFocus() === keyNamed;
+  }
+
+  function keyFocus(): Element | null {
     const frames = new Set(['iframe', 'frame', 'object', 'embed', 'fencedframe', 'portal']);
     let doc: Document = document;
     for (let depth = 0; depth < 8; depth += 1) {
@@ -1214,6 +1227,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     type,
     pageKey,
     keyTarget,
+    keyStill,
     quiet,
     html,
     info,
