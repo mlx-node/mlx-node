@@ -1283,6 +1283,37 @@ impl Model {
         self.take_engram_chunk(start, ids, history)
     }
 
+    pub(crate) fn take_decode_engram_cuda(
+        &self,
+        starts: &[usize],
+        ids_per_owner: &[&[u32]],
+        histories: &[&[u32]],
+    ) -> Option<(Vec<u32>, Vec<Option<PrefetchHandle>>)> {
+        let armed = self
+            .decode_engram_prefetch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()?;
+        if armed.owners.len() != starts.len()
+            || starts.len() != ids_per_owner.len()
+            || starts.len() != histories.len()
+        {
+            return None;
+        }
+        let back = self.cfg.engram.max_ngram.saturating_sub(1);
+        for (i, key) in armed.owners.iter().enumerate() {
+            let hist = histories[i];
+            let k = back.min(hist.len());
+            if key.start != starts[i]
+                || key.ids != ids_per_owner[i]
+                || key.history_tail != hist[hist.len() - k..]
+            {
+                return None;
+            }
+        }
+        Some((armed.rows, armed.handles))
+    }
+
     pub(crate) fn prefetch_next_engram_layer_cuda(&self, e: usize) {
         self.prefetch_next_engram_layer(e);
     }
@@ -1467,8 +1498,6 @@ impl Model {
             .collect();
         let use_cuda_fast = owners.len() == 1
             && trace.is_none()
-            && capture_topk.is_none()
-            && !owners[0].want.topk
             && embeds.is_none()
             && positions_3d.is_none()
             && !owners[0].sess.is_media()
@@ -1483,8 +1512,16 @@ impl Model {
                 <= 262_144;
         let out = if use_cuda_fast {
             let o = &mut owners[0];
-            super::cuda_forward::forward_trunk_cuda(self, o.sess, o.ids, kind, o.want, cancel)
-                .map(|single| vec![single])
+            super::cuda_forward::forward_trunk_cuda(
+                self,
+                o.sess,
+                o.ids,
+                kind,
+                o.want,
+                cancel,
+                capture_topk,
+            )
+            .map(|single| vec![single])
         } else {
             self.wave_with_topk(
                 &mut FlatOwners {

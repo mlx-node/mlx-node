@@ -990,7 +990,7 @@ describe('catalogUpdateRepos — update discovery covers the sidecar sources', (
       expect(slugs, platform).toContain('qwen4-35b-a3b-nvfp4');
       expect(slugs, platform).toContain('qwen4-35b-a3b-dflash2');
       expect(slugs, platform).not.toContain('hy4-flash-gguf');
-      expect(slugs, platform).not.toContain('hy4-flash-dfly2-b6');
+      expect(slugs, platform).toContain('hy4-flash-dfly2-b6');
       expect(slugs, platform).toContain('hy4-flash-gguf-spark-4bit');
       expect(slugs, platform).toContain('hy4-flash-gguf-spark-4bit-fast');
       expect(catalogTargetForSlug('qwen4-35b-a3b-gguf-ud-q6_k', platform)?.repo).toBe('unsloth/Qwen4-35B-A3B-GGUF');
@@ -998,7 +998,7 @@ describe('catalogUpdateRepos — update discovery covers the sidecar sources', (
       expect(catalogTargetForSlug('qwen4-35b-a3b-nvfp4', platform)?.repo).toBe('RadixArk/Qwen4-35B-A3B-NVFP4');
       expect(catalogTargetForSlug('qwen4-35b-a3b-dflash2', platform)?.repo).toBe('RadixArk/Qwen4-35B-A3B-Dflash2');
       expect(catalogTargetForSlug('hy4-flash-gguf', platform)).toBeUndefined();
-      expect(catalogTargetForSlug('hy4-flash-dfly2-b6', platform)).toBeUndefined();
+      expect(catalogTargetForSlug('hy4-flash-dfly2-b6', platform)?.repo).toBe('AngelSlim/Hy4-flash-DFly2-B6');
       expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit', platform)?.repo).toBe('AngelSlim/Hy4-flash-GGUF');
       expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit-fast', platform)?.repo).toBe('AngelSlim/Hy4-flash-GGUF');
       const updates = catalogUpdateRepos(platform);
@@ -1007,7 +1007,7 @@ describe('catalogUpdateRepos — update discovery covers the sidecar sources', (
       expect(updates).toContain('RadixArk/Qwen4-35B-A3B-NVFP4');
       expect(updates).toContain('RadixArk/Qwen4-35B-A3B-Dflash2');
       expect(updates).toContain('AngelSlim/Hy4-flash-GGUF');
-      expect(updates).not.toContain('AngelSlim/Hy4-flash-DFly2-B6');
+      expect(updates).toContain('AngelSlim/Hy4-flash-DFly2-B6');
       expect(updates).toContain('tencent/Hy4-flash');
       expect(updates).toContain('unsloth/Qwen3.8-27B-GGUF');
       expect(updates).toContain('unsloth/Qwen3.8-Flash-Next-GGUF');
@@ -1016,6 +1016,7 @@ describe('catalogUpdateRepos — update discovery covers the sidecar sources', (
     expect(catalogTargetForSlug('qwen4-35b-a3b-nvfp4', 'freebsd')).toBeUndefined();
     expect(catalogTargetForSlug('qwen4-35b-a3b-dflash2', 'freebsd')?.repo).toBe('RadixArk/Qwen4-35B-A3B-Dflash2');
     expect(catalogTargetForSlug('hy4-flash-gguf', 'freebsd')).toBeUndefined();
+    expect(catalogTargetForSlug('hy4-flash-dfly2-b6', 'freebsd')).toBeUndefined();
     expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit', 'freebsd')).toBeUndefined();
   });
 });
@@ -1074,7 +1075,6 @@ describe('MODEL_CATALOG', () => {
       hfRepo: 'AngelSlim/Hy4-flash-DFly2-B6',
       sizeGb: 6.24,
       autoInstall: true,
-      platforms: ['darwin'],
     });
     for (const entry of MODEL_CATALOG) {
       if (

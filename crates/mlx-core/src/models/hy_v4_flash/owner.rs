@@ -250,6 +250,33 @@ impl OwnerCell {
         !self.media_digests.is_empty()
     }
 
+    /// Whether any indexed trunk layer holds a recorded M-RoPE / shifted 1D `open_pos`.
+    #[allow(dead_code)]
+    pub(crate) fn has_open_index_pos(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|l| matches!(l, CellLayer::Index(ix) if ix.has_open_pos()))
+    }
+
+    /// Whether any indexed trunk layer holds an `open_pos` that does not match
+    /// this cell's 1D shifted coordinate `[open.start + rope_delta; 3]`.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn has_non_1d_open_index_pos(&self) -> bool {
+        self.has_non_1d_open_index_pos_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn has_non_1d_open_index_pos(&self) -> bool {
+        self.has_non_1d_open_index_pos_inner()
+    }
+
+    fn has_non_1d_open_index_pos_inner(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|l| matches!(l, CellLayer::Index(ix) if ix.has_non_1d_open_pos(self.rope_delta)))
+    }
+
     pub fn set_media(
         &mut self,
         rope_delta: i64,
@@ -624,6 +651,86 @@ impl OwnerCell {
         }))
     }
 
+    /// Like [`Self::state`], capturing the cell at an earlier block row `b <= self.len`
+    /// (for example after a speculative verify step jumped past a 32-row boundary).
+    /// Returns `Ok(None)` when `b` is not a live block row or any layer / draft state
+    /// cannot be snapshotted at `b`.
+    pub fn state_at(&mut self, b: usize) -> Result<Option<PrefixState>> {
+        if b == 0 || b > self.len || !b.is_multiple_of(BLOCK_ROWS) {
+            return Ok(None);
+        }
+        if b == self.len {
+            return self.state();
+        }
+        let is_media = !self.media_digests.is_empty();
+        let draft_parts = if self.draft.is_some() && !is_media {
+            match self.draft_state_lazy(b)? {
+                Some(parts) => Some(parts),
+                None => return Ok(None),
+            }
+        } else {
+            None
+        };
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for p in &self.layers {
+            let sl = match p {
+                CellLayer::Window(r) => match r.snapshot_at_lazy(b)? {
+                    Some(s) => StateLayer::Window(s),
+                    None => return Ok(None),
+                },
+                CellLayer::Index(ix) => match ix.tail().snapshot_at_lazy(b)? {
+                    Some(t) => StateLayer::Tail(t),
+                    None => return Ok(None),
+                },
+            };
+            layers.push(sl);
+        }
+        let mut live: Vec<&MxArray> = layers
+            .iter()
+            .filter_map(|sl| match sl {
+                StateLayer::Window(s) => s.rows(),
+                StateLayer::Tail(t) => t.rows(),
+            })
+            .collect();
+        if let Some((_, fresh, open, tail, seed)) = &draft_parts {
+            for s in fresh {
+                live.push(&s.kv);
+                live.push(&s.pooled);
+            }
+            if let Some(o) = open {
+                live.push(&o.kv);
+                live.extend(o.pooled.iter());
+            }
+            if let Some(r) = tail.rows() {
+                live.push(r);
+            }
+            live.push(seed);
+        }
+        if !live.is_empty() {
+            MxArray::eval_arrays_with_context(&live, "hy_v4_flash window state")?;
+        }
+        let draft = draft_parts.map(|(mut segments, fresh, open, tail, seed)| {
+            segments.extend(fresh.into_iter().map(Arc::new));
+            if segments.len() >= self.segments.len() {
+                self.segments = segments.iter().map(Arc::downgrade).collect();
+            }
+            DraftState {
+                segments,
+                open,
+                tail,
+                seed,
+            }
+        });
+        Ok(Some(PrefixState {
+            row: b,
+            layers,
+            draft,
+            rope_delta: self.rope_delta,
+            media_digests: self.media_digests.clone(),
+            media_prompt_len: self.media_prompt_len,
+        }))
+    }
+
     fn draft_state_lazy(
         &self,
         b: usize,
@@ -643,10 +750,12 @@ impl OwnerCell {
         let Some(seed) = d.seed(m).cloned() else {
             return Ok(None);
         };
-        if d.len() != m || d.index().len() != m || d.index().pooled_len() != m / self.kpool {
+        if d.len() < m || d.index().len() < m || d.index().pooled_len() < m / self.kpool {
             return Ok(None);
         }
-        let tail = d.index().tail().snapshot_lazy()?;
+        let Some(tail) = d.index().tail().snapshot_at_lazy(m)? else {
+            return Ok(None);
+        };
         let (segments, fresh, open) =
             build_draft_state_lazy(d, m, self.kpool, &self.segments, &tail)?;
         Ok(Some((segments, fresh, open, tail, seed)))

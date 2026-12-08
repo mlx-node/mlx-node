@@ -977,6 +977,40 @@ impl DraftRollback {
         })
     }
 
+    /// Lazy rollback capture for single-step CUDA draft calls: never calls
+    /// `eval_arrays_with_context`, and skips `index.mark()` when `!mutates_index`.
+    pub(crate) fn capture_for_draft(d: &Draft, mutates_index: bool) -> Self {
+        Self::capture_for_proposal(d, usize::from(mutates_index))
+    }
+
+    /// Lazy rollback capture across a multi-depth CUDA proposal of up to
+    /// `max_steps` draft rows: never calls `eval_arrays_with_context` (0 host
+    /// syncs) and uses O(1) ring rollback whenever `max_steps` fits within
+    /// `rollback_slack()`.
+    pub(crate) fn capture_for_proposal(d: &Draft, max_steps: usize) -> Self {
+        let keep = d.len();
+        let index = d.index();
+        let prev_kv = d.kv().cuda_buf_clone();
+        let prev_pooled = index.cuda_pooled_buf_clone();
+        let prev_tail = index.cuda_tail_rows_clone();
+        let prev_held = index.held();
+        let had_tail_buf = index.tail().rows().is_some();
+        let fast_rb = max_steps == 0
+            || (index.is_empty() && max_steps <= index.tail().target_ring_cap())
+            || (index.tail().ring_cap() > 0 && max_steps <= index.tail().rollback_slack());
+        let mark = (!fast_rb).then(|| index.mark());
+        Self {
+            keep,
+            is_commit: false,
+            prev_kv,
+            prev_pooled,
+            prev_tail,
+            prev_held,
+            had_tail_buf,
+            mark,
+        }
+    }
+
     pub(crate) fn keep(&self) -> usize {
         self.keep
     }
@@ -995,7 +1029,7 @@ impl DraftRollback {
             let _ = index.restore(m_snap);
         } else if !self.had_tail_buf {
             let _ = index.reset_empty();
-        } else {
+        } else if index.len() > self.keep {
             let _ = index.rollback_push(self.keep, self.prev_held);
         }
     }
@@ -1157,7 +1191,14 @@ impl MtpLayer {
         self.cuda_cache.as_ref()
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn cuda_fast_active(&self) -> bool {
+        self.cuda_cache.is_some() && super::cuda_forward::cuda_fast_enabled()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn cuda_fast_active(&self) -> bool {
         self.cuda_cache.is_some() && super::cuda_forward::cuda_fast_enabled()
     }
 
@@ -1454,6 +1495,9 @@ impl MtpLayer {
                 "draft_batch got {} persist flags for {b} lanes",
                 persist.len()
             )));
+        }
+        if self.cuda_cache.is_some() && super::cuda_forward::cuda_fast_enabled() && b <= 65_535 {
+            return super::cuda_forward::mtp_draft_batch_cuda(self, model, drafts, h, emb, persist);
         }
         let bi = b as i64;
         let h2 = h.reshape(&[bi, self.dim])?;
@@ -1997,6 +2041,51 @@ pub fn lag_chunk(
     ids: &[u32],
     h: &MxArray,
 ) -> Result<()> {
+    let seeds = lag_chunk_inner(m, model, d, start, ids, h, false)?;
+    d.seeds.extend(seeds);
+    Ok(())
+}
+
+/// Like [`lag_chunk`], calling [`MtpLayer::commit_lazy`] so deferred CUDA
+/// KV/indexer updates flush once across all owners in the caller's `DeferScope`.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn lag_chunk_lazy(
+    m: &MtpLayer,
+    model: &Model,
+    d: &mut Draft,
+    start: usize,
+    ids: &[u32],
+    h: &MxArray,
+) -> Result<()> {
+    let seeds = lag_chunk_inner(m, model, d, start, ids, h, true)?;
+    d.seeds.extend(seeds);
+    Ok(())
+}
+
+/// Like [`lag_chunk_lazy`], returning the newly copied seed rows without
+/// inserting them into `d.seeds` yet so a failed shared flush cannot evict
+/// older committed seeds before rollback.
+pub(crate) fn lag_chunk_lazy_staged(
+    m: &MtpLayer,
+    model: &Model,
+    d: &mut Draft,
+    start: usize,
+    ids: &[u32],
+    h: &MxArray,
+) -> Result<Vec<(usize, MxArray)>> {
+    lag_chunk_inner(m, model, d, start, ids, h, true)
+}
+
+fn lag_chunk_inner(
+    m: &MtpLayer,
+    model: &Model,
+    d: &mut Draft,
+    start: usize,
+    ids: &[u32],
+    h: &MxArray,
+    lazy: bool,
+) -> Result<Vec<(usize, MxArray)>> {
     let n = ids.len();
     let l = lag(start, n);
     let seeds = Seeds::copies(h, start)?;
@@ -2018,10 +2107,13 @@ pub fn lag_chunk(
             (false, Some(b)) => b,
             (false, None) => return Err(bad("a lag of rows without hidden rows")),
         };
-        m.commit(model, d, &hs, &ids[n - l.rows..])?;
+        if lazy {
+            m.commit_lazy(model, d, &hs, &ids[n - l.rows..])?;
+        } else {
+            m.commit(model, d, &hs, &ids[n - l.rows..])?;
+        }
     }
-    d.seeds.extend(seeds);
-    Ok(())
+    Ok(seeds)
 }
 
 impl Seq for Lagged {

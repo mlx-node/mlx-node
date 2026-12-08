@@ -193,7 +193,6 @@ fn paged_indexer_state_keeps_only_the_tail() {
     assert!(st.is_empty());
 }
 
-#[cfg(target_os = "macos")]
 mod pool {
     use super::*;
     use mlx_core::array::DType;
@@ -209,8 +208,14 @@ mod pool {
         0x3C00 | ((t * 37 + c * 11) % 1024) as u16
     }
 
-    /// A one-layer Hy4 pool, `None` without Metal.
+    /// A one-layer Hy4 pool, `None` without Metal or CUDA.
     fn adapter(pages: u32) -> Option<PagedKVCacheAdapter> {
+        // SAFETY: pure process-wide Metal availability probe.
+        if !mlx_core::accelerator::host_has_cuda() && !unsafe { mlx_sys::mlx_metal_is_available() }
+        {
+            eprintln!("skipping Hy4 paged test: no Metal or CUDA GPU available");
+            return None;
+        }
         let g = PageGeometry {
             layers: 1,
             ..real()

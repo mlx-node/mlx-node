@@ -2125,6 +2125,7 @@ fn dfly2_soft_auto_fit_mmap_stepdown_and_params_and_residency() {
         max_context: Some(4096),
         chunk_cap: None,
         lanes: 1,
+        serial: false,
         plan: CachePlan::Admit,
         max_memory: None,
         mtp: true,

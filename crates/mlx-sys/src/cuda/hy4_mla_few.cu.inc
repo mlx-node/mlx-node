@@ -1,12 +1,13 @@
 R"cuda(
 // ============================================================================
 // Hy4-Flash Absorbed MLA Utility + Decode / Few-Token Split-K SDPA Kernels
-//   1. hy4_ring_write_cuda          (circular / linear in-place buffer write)
-//   2. hy4_mla_prep_kv_store_cuda   (optional q_a norm + kv_a norm + NORM-RoPE -> f16 kv_buf)
-//   3. hy4_rope_norm_q_cuda         (concat q_abs + NORM-RoPE(q_raw[:, :, nope:]))
-//   4. hy4_mla_few_split_512_64     (4-warp, 8-head shared-KV FP32 split-K for D_v=512, rope=64)
-//   5. hy4_mla_few_split_generic    (general FP32 split-K for arbitrary kv_lora, rope)
-//   6. hy4_mla_few_reduce           (FP32 split-K merge + exact overflow-safe sink softmax)
+//   1. hy4_ring_write_cuda               (circular / linear in-place buffer write)
+//   2. hy4_mla_prep_kv_store_cuda        (optional q_a norm + kv_a norm + NORM-RoPE -> f16 kv_buf)
+//   2b. hy4_mla_prep_kv_store_paged_cuda (optional q_a norm + kv_a norm + NORM-RoPE -> split f16 k_pool/v_pool)
+//   3. hy4_rope_norm_q_cuda              (concat q_abs + NORM-RoPE(q_raw[:, :, nope:]))
+//   4. hy4_mla_few_split_512_64          (4-warp, 8-head shared-KV FP32 split-K for D_v=512, rope=64)
+//   5. hy4_mla_few_split_generic         (general FP32 split-K for arbitrary kv_lora, rope)
+//   6. hy4_mla_few_reduce                (FP32 split-K merge + exact overflow-safe sink softmax)
 // ============================================================================
 
 __device__ __forceinline__ long long hy4_few_max_ll(long long a, long long b) {
@@ -170,6 +171,141 @@ __global__ __launch_bounds__(256, 4) void hy4_mla_prep_kv_store_cuda(
     kv_dst[kv_lora + 2 * p + 1] = __float2half(x0 * s_v + x1 * c_v);
   }
 }
+)cuda"
+R"cuda(
+// ----------------------------------------------------------------------------
+// Kernel 2b: hy4_mla_prep_kv_store_paged_cuda
+//   Optional: out_qr[m, :] = bf16(rms_norm(q_a[m], q_a_norm, eps))
+//   If 0 <= slot_mapping[m] < pool_capacity:
+//     Write f16 normalized kv_lora + NORM-RoPE(kv_a[m, kv_lora:], rope_pos[m])
+//     into split token-major f16 planes:
+//       k_pool[slot, 0..half] holds cols 0..half
+//       v_pool[slot, 0..half] holds cols half..kv_row (half = kv_row / 2)
+// Grid: dim3(M, 1, 1), Block: dim3(256, 1, 1)
+// ----------------------------------------------------------------------------
+template <bool HAS_Q>
+__global__ __launch_bounds__(256, 4) void hy4_mla_prep_kv_store_paged_cuda(
+    const nv_bfloat16* __restrict__ q_a,
+    const nv_bfloat16* __restrict__ kv_a,
+    const float* __restrict__ q_a_norm,
+    const float* __restrict__ kv_a_norm,
+    const float* __restrict__ inv_freq,
+    const long long* __restrict__ slot_mapping,
+    const long long* __restrict__ rope_pos,
+    nv_bfloat16* __restrict__ out_qr,
+    __half* __restrict__ k_pool,
+    __half* __restrict__ v_pool,
+    int M,
+    int q_lora,
+    int kv_lora,
+    int half_rope,
+    long long q_a_stride,
+    long long kv_a_stride,
+    long long pool_capacity,
+    float norm_eps) {
+  const int m = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  if (m >= M) {
+    return;
+  }
+
+  const int rope_dim = half_rope * 2;
+  const int kv_row = kv_lora + rope_dim;
+  const int half = kv_row >> 1;
+  const long long slot = slot_mapping[m];
+  const bool write_kv = (slot >= 0LL && slot < pool_capacity);
+
+  __shared__ float s_red[16];
+
+  float sq_q = 0.0f;
+  if constexpr (HAS_Q) {
+    const nv_bfloat16* q_src = q_a + static_cast<size_t>(m) * static_cast<size_t>(q_a_stride);
+    for (int j = tid; j < q_lora; j += 256) {
+      const float v = __bfloat162float(q_src[j]);
+      sq_q = fmaf(v, v, sq_q);
+    }
+    sq_q = hy4_warp_sum(sq_q);
+  }
+
+  const nv_bfloat16* kv_src = kv_a + static_cast<size_t>(m) * static_cast<size_t>(kv_a_stride);
+  float sq_kv = 0.0f;
+  if (write_kv) {
+    for (int j = tid; j < kv_lora; j += 256) {
+      const float v = __bfloat162float(kv_src[j]);
+      sq_kv = fmaf(v, v, sq_kv);
+    }
+    sq_kv = hy4_warp_sum(sq_kv);
+  }
+
+  if (lane == 0) {
+    s_red[warp] = sq_kv;
+    if constexpr (HAS_Q) {
+      s_red[8 + warp] = sq_q;
+    }
+  }
+  __syncthreads();
+
+  float tot_kv = 0.0f;
+  float tot_q = 0.0f;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) {
+    tot_kv += s_red[w];
+    if constexpr (HAS_Q) {
+      tot_q += s_red[8 + w];
+    }
+  }
+
+  if constexpr (HAS_Q) {
+    const float rs_q = rsqrtf(tot_q / static_cast<float>(q_lora) + norm_eps);
+    const nv_bfloat16* q_src = q_a + static_cast<size_t>(m) * static_cast<size_t>(q_a_stride);
+    nv_bfloat16* q_dst = out_qr + static_cast<size_t>(m) * static_cast<size_t>(q_lora);
+    for (int j = tid; j < q_lora; j += 256) {
+      const float v = __bfloat162float(q_src[j]) * rs_q * q_a_norm[j];
+      q_dst[j] = __float2bfloat16(v);
+    }
+  }
+
+  if (!write_kv) {
+    return;
+  }
+
+  __half* k_dst = k_pool + static_cast<size_t>(slot) * static_cast<size_t>(half);
+  __half* v_dst = v_pool + static_cast<size_t>(slot) * static_cast<size_t>(half);
+
+  const float rs_kv = rsqrtf(tot_kv / static_cast<float>(kv_lora) + norm_eps);
+  for (int j = tid; j < kv_lora; j += 256) {
+    const __half h = __float2half(__bfloat162float(kv_src[j]) * rs_kv * kv_a_norm[j]);
+    if (j < half) {
+      k_dst[j] = h;
+    } else {
+      v_dst[j - half] = h;
+    }
+  }
+
+  const float pos_f = static_cast<float>(rope_pos[m]);
+  for (int p = tid; p < half_rope; p += 256) {
+    float s_v, c_v;
+    sincosf(pos_f * inv_freq[p], &s_v, &c_v);
+    const int c0 = kv_lora + 2 * p;
+    const int c1 = c0 + 1;
+    const float x0 = __bfloat162float(kv_src[c0]);
+    const float x1 = __bfloat162float(kv_src[c1]);
+    const __half r0 = __float2half(x0 * c_v - x1 * s_v);
+    const __half r1 = __float2half(x0 * s_v + x1 * c_v);
+    if (c0 < half) {
+      k_dst[c0] = r0;
+    } else {
+      v_dst[c0 - half] = r0;
+    }
+    if (c1 < half) {
+      k_dst[c1] = r1;
+    } else {
+      v_dst[c1 - half] = r1;
+    }
+  }
+}
 
 // ----------------------------------------------------------------------------
 // Kernel 3: hy4_rope_norm_q_cuda
@@ -182,6 +318,7 @@ __global__ __launch_bounds__(128, 4) void hy4_rope_norm_q_cuda(
     const nv_bfloat16* __restrict__ q_abs,
     const nv_bfloat16* __restrict__ q_raw,
     const float* __restrict__ inv_freq,
+    const long long* __restrict__ rope_pos,
     nv_bfloat16* __restrict__ out_q,
     int M,
     int H,
@@ -217,7 +354,9 @@ __global__ __launch_bounds__(128, 4) void hy4_rope_norm_q_cuda(
     }
   }
 
-  const float pos_f = static_cast<float>(rope_start + static_cast<long long>(m));
+  const float pos_f = rope_pos
+      ? static_cast<float>(rope_pos[m])
+      : static_cast<float>(rope_start + static_cast<long long>(m));
   for (int p = tid; p < half_rope; p += 128) {
     float s_v, c_v;
     sincosf(pos_f * inv_freq[p], &s_v, &c_v);
@@ -258,10 +397,11 @@ __device__ __forceinline__ uint4 hy4_few_f16x8_to_bf16x8(const uint4& hv) {
   return out;
 }
 
-template <bool HAS_IDX>
+template <bool HAS_IDX, bool SPLIT_KV>
 __global__ __launch_bounds__(256, 2) void hy4_mla_few_split_512_64(
     const nv_bfloat16* __restrict__ q,
     const __half* __restrict__ kv_buf,
+    const __half* __restrict__ k1_buf,
     const int* __restrict__ idx,
     float* __restrict__ partial_o,
     float* __restrict__ partial_m,
@@ -276,6 +416,7 @@ __global__ __launch_bounds__(256, 2) void hy4_mla_few_split_512_64(
     int window,
     float scale,
     int num_splits) {
+  (void)k1_buf;
   constexpr int D_V = 512;
   constexpr int D_QK = 576;
   constexpr int BK = 16;
@@ -436,8 +577,17 @@ __global__ __launch_bounds__(256, 2) void hy4_mla_few_split_512_64(
       }
       uint4 bfv = make_uint4(0u, 0u, 0u, 0u);
       if (phys >= 0) {
-        const uint4 hv = __ldg(reinterpret_cast<const uint4*>(
-            kv_buf + static_cast<size_t>(phys) * D_QK + c8 * 8));
+        uint4 hv;
+        if constexpr (SPLIT_KV) {
+          constexpr size_t HALF_QK = 288u;
+          const __half* src_ptr = (c8 < 36)
+              ? (kv_buf + static_cast<size_t>(phys) * HALF_QK + c8 * 8)
+              : (k1_buf + static_cast<size_t>(phys) * HALF_QK + (c8 - 36) * 8);
+          hv = __ldg(reinterpret_cast<const uint4*>(src_ptr));
+        } else {
+          hv = __ldg(reinterpret_cast<const uint4*>(
+              kv_buf + static_cast<size_t>(phys) * D_QK + c8 * 8));
+        }
         bfv = hy4_few_f16x8_to_bf16x8(hv);
       }
       *reinterpret_cast<uint4*>(&sK[buf][hy4_few_swiz576(r, c8)]) = bfv;
@@ -637,10 +787,11 @@ R"cuda(
 //   Dynamic SMEM: kv_lora * sizeof(float) for per-warp accumulator sO.
 // Grid: dim3(num_splits, H, M), Block: dim3(32, 1, 1)
 // ----------------------------------------------------------------------------
-template <bool HAS_IDX>
+template <bool HAS_IDX, bool SPLIT_KV>
 __global__ __launch_bounds__(32, 8) void hy4_mla_few_split_generic(
     const nv_bfloat16* __restrict__ q,
     const __half* __restrict__ kv_buf,
+    const __half* __restrict__ k1_buf,
     const int* __restrict__ idx,
     float* __restrict__ partial_o,
     float* __restrict__ partial_m,
@@ -657,6 +808,7 @@ __global__ __launch_bounds__(32, 8) void hy4_mla_few_split_generic(
     int window,
     float scale,
     int num_splits) {
+  (void)k1_buf;
   extern __shared__ float sO[];
   const int split = static_cast<int>(blockIdx.x);
   const int h = static_cast<int>(blockIdx.y);
@@ -707,10 +859,23 @@ __global__ __launch_bounds__(32, 8) void hy4_mla_few_split_generic(
     }
     if (phys < 0) continue;
 
-    const __half* k_ptr = kv_buf + static_cast<size_t>(phys) * static_cast<size_t>(kv_row);
+    const int half = kv_row >> 1;
+    const __half* k0_ptr = SPLIT_KV
+        ? (kv_buf + static_cast<size_t>(phys) * static_cast<size_t>(half))
+        : (kv_buf + static_cast<size_t>(phys) * static_cast<size_t>(kv_row));
+    const __half* k1_ptr = SPLIT_KV
+        ? (k1_buf + static_cast<size_t>(phys) * static_cast<size_t>(half))
+        : nullptr;
+    auto load_kv = [&](int d) -> float {
+      if constexpr (SPLIT_KV) {
+        return __half2float((d < half) ? k0_ptr[d] : k1_ptr[d - half]);
+      } else {
+        return __half2float(k0_ptr[d]);
+      }
+    };
     float dot = 0.0f;
     for (int d = lane; d < kv_row; d += 32) {
-      dot = fmaf(__bfloat162float(q_row[d]), __half2float(k_ptr[d]), dot);
+      dot = fmaf(__bfloat162float(q_row[d]), load_kv(d), dot);
     }
     const float sc = hy4_warp_sum(dot) * scale;
 
@@ -718,20 +883,20 @@ __global__ __launch_bounds__(32, 8) void hy4_mla_few_split_generic(
       m_val = sc;
       l_val = 1.0f;
       for (int d = lane; d < kv_lora; d += 32) {
-        sO[d] = __half2float(k_ptr[d]);
+        sO[d] = load_kv(d);
       }
     } else if (sc > m_val) {
       const float fac = ptx_ex2_approx_ftz((m_val - sc) * 1.4426950408889634f);
       m_val = sc;
       l_val = fmaf(l_val, fac, 1.0f);
       for (int d = lane; d < kv_lora; d += 32) {
-        sO[d] = fmaf(sO[d], fac, __half2float(k_ptr[d]));
+        sO[d] = fmaf(sO[d], fac, load_kv(d));
       }
     } else {
       const float pr = ptx_ex2_approx_ftz((sc - m_val) * 1.4426950408889634f);
       l_val += pr;
       for (int d = lane; d < kv_lora; d += 32) {
-        sO[d] = fmaf(pr, __half2float(k_ptr[d]), sO[d]);
+        sO[d] = fmaf(pr, load_kv(d), sO[d]);
       }
     }
   }

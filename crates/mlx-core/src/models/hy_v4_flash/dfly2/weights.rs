@@ -174,6 +174,7 @@ pub struct Dfly2Snapshot {
     pub cfg: Dfly2Config,
     hdr: StHeader,
     file: File,
+    cuda_expert_format: CudaDfly2ExpertFormat,
     pub estimated_bytes: u64,
 }
 
@@ -186,11 +187,13 @@ impl Dfly2Snapshot {
         cfg.validate_against_target(target)?;
         let (st_path, mut file) = open_safetensors_file(dir)?;
         let hdr = read_header_from_file(st_path, &mut file)?;
-        let estimated_bytes = estimate_resident_bytes_from(&cfg, &hdr)?;
+        let cuda_expert_format = cuda_dfly2_expert_format()?;
+        let estimated_bytes = estimate_resident_bytes_from(&cfg, &hdr, cuda_expert_format)?;
         Ok(Self {
             cfg,
             hdr,
             file,
+            cuda_expert_format,
             estimated_bytes,
         })
     }
@@ -254,10 +257,385 @@ impl Dfly2AttnWeights {
     }
 }
 
+/// Environment variable selecting CUDA routed-expert quantization format for
+/// DFly2 draft models: `"nvfp4"` (default, `9/16 B/param`) or `"symq8"`
+/// (`17/16 B/param`, higher fidelity).
+pub const DFLY2_EXPERTS_ENV: &str = "MLX_HY4_DFLY2_EXPERTS";
+
+mod cuda_expert_format_vis {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum CudaDfly2ExpertFormat {
+        #[default]
+        Nvfp4,
+        SymQ8,
+    }
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use cuda_expert_format_vis::CudaDfly2ExpertFormat;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use cuda_expert_format_vis::CudaDfly2ExpertFormat;
+
+/// Pure parser for [`DFLY2_EXPERTS_ENV`]: `"nvfp4"` or unset/blank -> `Nvfp4`,
+/// `"symq8"` -> `SymQ8`.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn parse_cuda_dfly2_expert_format(raw: Option<&str>) -> Result<CudaDfly2ExpertFormat> {
+    parse_cuda_dfly2_expert_format_inner(raw)
+}
+
+/// Pure parser for [`DFLY2_EXPERTS_ENV`]: `"nvfp4"` or unset/blank -> `Nvfp4`,
+/// `"symq8"` -> `SymQ8`.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn parse_cuda_dfly2_expert_format(raw: Option<&str>) -> Result<CudaDfly2ExpertFormat> {
+    parse_cuda_dfly2_expert_format_inner(raw)
+}
+
+fn parse_cuda_dfly2_expert_format_inner(raw: Option<&str>) -> Result<CudaDfly2ExpertFormat> {
+    let Some(v) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(CudaDfly2ExpertFormat::Nvfp4);
+    };
+    if v.eq_ignore_ascii_case("nvfp4") {
+        Ok(CudaDfly2ExpertFormat::Nvfp4)
+    } else if v.eq_ignore_ascii_case("symq8") {
+        Ok(CudaDfly2ExpertFormat::SymQ8)
+    } else {
+        Err(bad(format!(
+            "{DFLY2_EXPERTS_ENV}={v:?}: expected 'nvfp4' or 'symq8'"
+        )))
+    }
+}
+
+pub(crate) fn cuda_dfly2_expert_format() -> Result<CudaDfly2ExpertFormat> {
+    parse_cuda_dfly2_expert_format(std::env::var(DFLY2_EXPERTS_ENV).ok().as_deref())
+}
+
+/// Maximum power-of-2 prescale applied to DFly2 routed expert weights before MLX
+/// native NVFP4 g16 quantization (`mlx_quantize(..., "nvfp4")`, `global_scale = 1`).
+///
+/// Real DFly2 `[1536, 1536]` routed experts have per-16-group `amax ~ 0.014-0.045`,
+/// where `amax / 6.0` falls into FP8 E4M3 subnormal (`< 0.015625`) or underflows to
+/// `0.0` (`< 0.00586`). Multiplying BF16 weights by an exact power-of-2 prescale
+/// chosen via [`select_nvfp4_prescale`] only shifts the 8-bit exponent with zero
+/// mantissa rounding and keeps small weights inside E4M3 normal range `[2^-6, 448.0]`
+/// without clipping large finite outliers.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) const DFLY2_NVFP4_EXPERT_SCALE: f32 = 64.0;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const DFLY2_NVFP4_EXPERT_SCALE: f32 = 64.0;
+
+/// Maximum finite magnitude representable in NVFP4 g16 (`max E4M3 = 448.0`,
+/// `max E2M1 = 6.0` -> `448.0 * 6.0 = 2688.0`).
+const NVFP4_MAX_REPR: f32 = 448.0 * 6.0;
+
+/// Scans raw little-endian BF16 bytes, rejecting any NaN/Inf and returning the
+/// exact maximum finite magnitude (`0.0` for empty input).
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn bf16_raw_max_abs(raw: &[u8]) -> Result<f32> {
+    bf16_raw_max_abs_inner(raw)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn bf16_raw_max_abs(raw: &[u8]) -> Result<f32> {
+    bf16_raw_max_abs_inner(raw)
+}
+
+fn bf16_raw_max_abs_inner(raw: &[u8]) -> Result<f32> {
+    if !raw.len().is_multiple_of(2) {
+        return Err(bad(format!(
+            "BF16 raw buffer length {} is not a multiple of 2",
+            raw.len()
+        )));
+    }
+    let mut max_mag_bits: u16 = 0;
+    for &[lo, hi] in raw.as_chunks::<2>().0 {
+        let bits = u16::from_le_bytes([lo, hi]);
+        if (bits & 0x7f80) == 0x7f80 {
+            return Err(bad(format!(
+                "non-finite BF16 value (0x{bits:04x}) in routed expert tensor"
+            )));
+        }
+        let mag = bits & 0x7fff;
+        if mag > max_mag_bits {
+            max_mag_bits = mag;
+        }
+    }
+    Ok(f32::from_bits(u32::from(max_mag_bits) << 16))
+}
+
+/// Picks the largest power-of-2 prescale in `[64, 32, 16, 8, 4, 2, 1]` such
+/// that `max_abs * scale <= 2688.0` (`448.0 * 6.0`), rejecting non-finite
+/// values or outliers above `2688.0`.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn select_nvfp4_prescale(max_abs: f32) -> Result<f32> {
+    select_nvfp4_prescale_inner(max_abs)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn select_nvfp4_prescale(max_abs: f32) -> Result<f32> {
+    select_nvfp4_prescale_inner(max_abs)
+}
+
+fn select_nvfp4_prescale_inner(max_abs: f32) -> Result<f32> {
+    if !max_abs.is_finite() || max_abs < 0.0 {
+        return Err(bad(format!(
+            "invalid NVFP4 expert max_abs {max_abs}: expected finite non-negative value"
+        )));
+    }
+    if max_abs > NVFP4_MAX_REPR {
+        return Err(bad(format!(
+            "routed expert max_abs {max_abs} exceeds NVFP4 representable range ({NVFP4_MAX_REPR})"
+        )));
+    }
+    for &scale in &[DFLY2_NVFP4_EXPERT_SCALE, 32.0, 16.0, 8.0, 4.0, 2.0, 1.0] {
+        if max_abs * scale <= NVFP4_MAX_REPR {
+            return Ok(scale);
+        }
+    }
+    Ok(1.0)
+}
+
+fn scan_bf16_tensor_max_abs(file: &mut File, abs_offset: u64, byte_len: u64) -> Result<f32> {
+    const CHUNK_BYTES: usize = 4 * 1024 * 1024;
+    file.seek(SeekFrom::Start(abs_offset)).map_err(|err| {
+        bad(format!(
+            "seek to {abs_offset} for BF16 max_abs scan failed: {err}"
+        ))
+    })?;
+    let mut rem = byte_len;
+    let buf_len = usize::try_from(rem.min(CHUNK_BYTES as u64)).unwrap_or(CHUNK_BYTES);
+    let mut buf = vec![0u8; buf_len];
+    let mut max_abs = 0.0f32;
+    while rem > 0 {
+        let take = usize::try_from(rem.min(buf.len() as u64)).unwrap_or(buf.len());
+        file.read_exact(&mut buf[..take]).map_err(|err| {
+            bad(format!(
+                "read {take} bytes for BF16 max_abs scan failed: {err}"
+            ))
+        })?;
+        let chunk_max = bf16_raw_max_abs(&buf[..take])?;
+        if chunk_max > max_abs {
+            max_abs = chunk_max;
+        }
+        rem -= take as u64;
+    }
+    Ok(max_abs)
+}
+
+/// Routed experts held whole as NVFP4 g16 codes (`uint32`) + E4M3 scales (`uint8`),
+/// matching `validate_routed_banks` (`mode == 0`) in `crates/mlx-sys/src/cuda/hy4/moe.cpp`.
+pub struct Nvfp4Experts {
+    pub gate_w: MxArray, // [E, ff, lat / 8] uint32
+    pub gate_s: MxArray, // [E, ff, lat / 16] uint8 (E4M3)
+    pub up_w: MxArray,   // [E, ff, lat / 8] uint32
+    pub up_s: MxArray,   // [E, ff, lat / 16] uint8 (E4M3)
+    pub down_w: MxArray, // [E, lat, ff / 8] uint32
+    pub down_s: MxArray, // [E, lat, ff / 16] uint8 (E4M3)
+    /// Checked power-of-2 prescale factor baked into the quantized weights
+    /// (chosen per layer via [`select_nvfp4_prescale`]); cancelled on the fly by
+    /// scaling `z` by `1 / scale` and `route_scale` by `1 / scale`.
+    pub scale: f32,
+}
+
+impl Nvfp4Experts {
+    pub fn nbytes(&self) -> usize {
+        self.gate_w.nbytes()
+            + self.gate_s.nbytes()
+            + self.up_w.nbytes()
+            + self.up_s.nbytes()
+            + self.down_w.nbytes()
+            + self.down_s.nbytes()
+    }
+
+    /// Promotes any host-backed CUDA arrays to GPU device memory (`device == 0`).
+    pub fn ensure_cuda_device(&mut self) -> Result<usize> {
+        if !crate::accelerator::cuda_ops_available() {
+            return Ok(0);
+        }
+        Ok(self.gate_w.promote_cuda_device()?
+            + self.gate_s.promote_cuda_device()?
+            + self.up_w.promote_cuda_device()?
+            + self.up_s.promote_cuda_device()?
+            + self.down_w.promote_cuda_device()?
+            + self.down_s.promote_cuda_device()?)
+    }
+}
+
+/// Routed experts held whole as SymQ8 g32 packed codes (`uint32`, 4 offset-binary
+/// `s8 ^ 0x80` bytes per `u32`) + `Float16` scales, matching `validate_routed_banks`
+/// (`mode == 1`) in `crates/mlx-sys/src/cuda/hy4/moe.cpp`.
+pub struct SymQ8Experts {
+    pub gate_w: MxArray, // [E, ff, lat / 4] uint32
+    pub gate_s: MxArray, // [E, ff, lat / 32] float16
+    pub up_w: MxArray,   // [E, ff, lat / 4] uint32
+    pub up_s: MxArray,   // [E, ff, lat / 32] float16
+    pub down_w: MxArray, // [E, lat, ff / 4] uint32
+    pub down_s: MxArray, // [E, lat, ff / 32] float16
+}
+
+impl SymQ8Experts {
+    pub fn nbytes(&self) -> usize {
+        self.gate_w.nbytes()
+            + self.gate_s.nbytes()
+            + self.up_w.nbytes()
+            + self.up_s.nbytes()
+            + self.down_w.nbytes()
+            + self.down_s.nbytes()
+    }
+
+    /// Promotes any host-backed CUDA arrays to GPU device memory (`device == 0`).
+    pub fn ensure_cuda_device(&mut self) -> Result<usize> {
+        if !crate::accelerator::cuda_ops_available() {
+            return Ok(0);
+        }
+        Ok(self.gate_w.promote_cuda_device()?
+            + self.gate_s.promote_cuda_device()?
+            + self.up_w.promote_cuda_device()?
+            + self.up_s.promote_cuda_device()?
+            + self.down_w.promote_cuda_device()?
+            + self.down_s.promote_cuda_device()?)
+    }
+}
+
+/// Whether routed experts should use CUDA-native formats (`Nvfp4` or `SymQ8`) on
+/// this host: requires CUDA without Metal and `lat`, `ff` >= 64 multiples of 64
+/// (the precondition of `hy4::moe_routed_few` / `hy4::moe_routed_prefill`).
+pub(crate) fn should_use_cuda_experts(lat: usize, ff: usize) -> bool {
+    crate::accelerator::cuda_ops_available()
+        && !crate::accelerator::host_has_metal()
+        && lat >= 64
+        && lat.is_multiple_of(64)
+        && ff >= 64
+        && ff.is_multiple_of(64)
+}
+
+/// Quantizes raw little-endian BF16 `[cnt, rows, k]` bytes (`k % 16 == 0`)
+/// into MLX native NVFP4 g16 `(w, scales)` with checked power-of-2 prescale
+/// `scale`, where `w` is `[cnt, rows, k / 8]` `uint32` and `scales` is
+/// `[cnt, rows, k / 16]` `uint8` (E4M3).
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn quantize_nvfp4_from_bf16_raw(
+    raw: &[u8],
+    cnt: usize,
+    rows: usize,
+    k: usize,
+    scale: f32,
+) -> Result<(MxArray, MxArray)> {
+    quantize_nvfp4_from_bf16_raw_inner(raw, cnt, rows, k, scale)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn quantize_nvfp4_from_bf16_raw(
+    raw: &[u8],
+    cnt: usize,
+    rows: usize,
+    k: usize,
+    scale: f32,
+) -> Result<(MxArray, MxArray)> {
+    quantize_nvfp4_from_bf16_raw_inner(raw, cnt, rows, k, scale)
+}
+
+fn quantize_nvfp4_from_bf16_raw_inner(
+    raw: &[u8],
+    cnt: usize,
+    rows: usize,
+    k: usize,
+    scale: f32,
+) -> Result<(MxArray, MxArray)> {
+    if cnt == 0 || rows == 0 || k == 0 || !k.is_multiple_of(16) {
+        return Err(bad(format!(
+            "NVFP4 requant shape [{cnt}, {rows}, {k}] requires non-zero dims and k % 16 == 0"
+        )));
+    }
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(bad(format!(
+            "NVFP4 requant invalid prescale {scale}: expected finite positive value"
+        )));
+    }
+    let expected_bytes = cnt
+        .checked_mul(rows)
+        .and_then(|n| n.checked_mul(k))
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| bad("NVFP4 requant byte count overflow"))?;
+    if raw.len() != expected_bytes {
+        return Err(bad(format!(
+            "NVFP4 requant expected {expected_bytes} BF16 bytes for [{cnt}, {rows}, {k}], got {}",
+            raw.len()
+        )));
+    }
+    let u16s = bf16_bytes_to_u16(raw);
+    let mut arr = MxArray::from_bfloat16(&u16s, &[cnt as i64, rows as i64, k as i64])?;
+    arr.promote_cuda_device()?;
+    // Exact power-of-2 prescale in BF16 shifts only the exponent with zero mantissa
+    // rounding, preventing FP8 E4M3 scale underflow on small routed expert weights.
+    let arr = if scale != 1.0 {
+        arr.mul_scalar(f64::from(scale))?
+    } else {
+        arr
+    };
+    let mut out_q: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+    let mut out_s: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+    let mut out_b: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+    // SAFETY: `arr` is a live array for the call; `out_q`/`out_s`/`out_b` are valid out pointers.
+    let ok = unsafe {
+        mlx_sys::mlx_quantize(
+            arr.as_raw_ptr(),
+            16,
+            4,
+            c"nvfp4".as_ptr(),
+            &mut out_q,
+            &mut out_s,
+            &mut out_b,
+        )
+    };
+    if !ok || out_q.is_null() || out_s.is_null() {
+        return Err(bad(format!(
+            "NVFP4 quantize of [{cnt}, {rows}, {k}] failed"
+        )));
+    }
+    if !out_b.is_null() {
+        let _ = MxArray::from_handle(out_b, "hy_v4_flash dfly2 nvfp4 unexpected bias");
+        return Err(bad("NVFP4 quantize unexpectedly emitted biases"));
+    }
+    let mut w = MxArray::from_handle(out_q, "hy_v4_flash dfly2 nvfp4 codes")?;
+    let mut s = MxArray::from_handle(out_s, "hy_v4_flash dfly2 nvfp4 scales")?;
+    MxArray::eval_arrays_with_context(&[&w, &s], "hy_v4_flash dfly2 nvfp4 quantize")?;
+    w.promote_cuda_device()?;
+    s.promote_cuda_device()?;
+    let want_w = [cnt as i64, rows as i64, (k / 8) as i64];
+    let want_s = [cnt as i64, rows as i64, (k / 16) as i64];
+    if w.dtype()? != DType::Uint32
+        || w.shape()?.as_ref() != want_w
+        || s.dtype()? != DType::Uint8
+        || s.shape()?.as_ref() != want_s
+    {
+        return Err(bad(format!(
+            "NVFP4 quantize output mismatch: w {:?} {:?}, s {:?} {:?}; expected u32 {:?} and u8 {:?}",
+            w.dtype()?,
+            w.shape()?.as_ref(),
+            s.dtype()?,
+            s.shape()?.as_ref(),
+            want_w,
+            want_s,
+        )));
+    }
+    Ok((w, s))
+}
+
 /// Routed experts storage for a DFly2 layer.
 pub enum Dfly2Experts {
-    /// Production mixed-quant storage: Affine-4 g64 `[gate, up, down]`.
+    /// Production mixed-quant storage (Metal / non-CUDA): Affine-4 g64 `[gate, up, down]`.
     Affine4(AffineExperts),
+    /// Production CUDA mixed-quant storage: NVFP4 g16 `[gate, up, down]` (`9/16 B/param`).
+    Nvfp4(Nvfp4Experts),
+    /// Optional high-precision CUDA storage (`MLX_HY4_DFLY2_EXPERTS=symq8`):
+    /// SymQ8 g32 `[gate, up, down]` (`17/16 B/param`).
+    SymQ8(SymQ8Experts),
     /// Test-only exact BF16 reference storage (`mlx_hy4_bf16_routed_decode`).
     #[cfg(feature = "test-hooks")]
     Bf16 {
@@ -272,6 +650,8 @@ impl Dfly2Experts {
     pub fn nbytes(&self) -> usize {
         match self {
             Self::Affine4(a) => a.nbytes(),
+            Self::Nvfp4(nv) => nv.nbytes(),
+            Self::SymQ8(q8) => q8.nbytes(),
             #[cfg(feature = "test-hooks")]
             Self::Bf16 { gate_up, down } => gate_up.nbytes() + down.nbytes(),
         }
@@ -503,10 +883,14 @@ pub fn estimate_resident_bytes(dir: &Path) -> Result<u64> {
     let cfg = Dfly2Config::load(dir)?;
     let (st_path, mut file) = open_safetensors_file(dir)?;
     let hdr = read_header_from_file(st_path, &mut file)?;
-    estimate_resident_bytes_from(&cfg, &hdr)
+    estimate_resident_bytes_from(&cfg, &hdr, cuda_dfly2_expert_format()?)
 }
 
-fn estimate_resident_bytes_from(cfg: &Dfly2Config, hdr: &StHeader) -> Result<u64> {
+fn estimate_resident_bytes_from(
+    cfg: &Dfly2Config,
+    hdr: &StHeader,
+    cuda_expert_format: CudaDfly2ExpertFormat,
+) -> Result<u64> {
     if !cfg.qk_nope_head_dim.is_multiple_of(32) {
         return Err(bad(format!(
             "qk_nope_head_dim {} must be a multiple of 32 for SymQ8 k_b",
@@ -525,6 +909,12 @@ fn estimate_resident_bytes_from(cfg: &Dfly2Config, hdr: &StHeader) -> Result<u64
     let ff = cfg.moe_intermediate_size;
     let lat = cfg.routed_expert_hidden_size;
     let hc_inter = cfg.hidden_correction_intermediate_size;
+    let expert_kind =
+        if should_use_cuda_experts(lat, ff) && cuda_expert_format == CudaDfly2ExpertFormat::SymQ8 {
+            HeldKind::SymQ8
+        } else {
+            HeldKind::Affine4Experts
+        };
 
     let mut total = 0u64;
     let mut seen = HashSet::with_capacity(hdr.tensors.len());
@@ -648,13 +1038,13 @@ fn estimate_resident_bytes_from(cfg: &Dfly2Config, hdr: &StHeader) -> Result<u64
             &format!("{p}.mlp.experts.gate_up_proj"),
             "BF16",
             &[e, 2 * ff, lat],
-            HeldKind::Affine4Experts,
+            expert_kind,
         )?;
         account(
             &format!("{p}.mlp.experts.down_proj"),
             "BF16",
             &[e, lat, ff],
-            HeldKind::Affine4Experts,
+            expert_kind,
         )?;
         account(
             &format!("{p}.mlp.shared_experts.gate_proj.weight"),
@@ -804,7 +1194,6 @@ fn bf16_bytes_to_f32(raw: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-#[cfg(feature = "test-hooks")]
 fn bf16_bytes_to_u16(raw: &[u8]) -> Vec<u16> {
     raw.as_chunks::<2>()
         .0
@@ -825,6 +1214,7 @@ struct StreamLoader<'a> {
     cfg: &'a Dfly2Config,
     hdr: &'a StHeader,
     file: File,
+    cuda_expert_format: CudaDfly2ExpertFormat,
     scratch: Vec<u8>,
     seen: HashSet<String>,
     read_bytes: u64,
@@ -838,12 +1228,14 @@ impl<'a> StreamLoader<'a> {
         cfg: &'a Dfly2Config,
         hdr: &'a StHeader,
         file: File,
+        cuda_expert_format: CudaDfly2ExpertFormat,
         #[cfg(feature = "test-hooks")] bf16_exact: bool,
     ) -> Self {
         Self {
             cfg,
             hdr,
             file,
+            cuda_expert_format,
             scratch: Vec::new(),
             seen: HashSet::with_capacity(hdr.tensors.len()),
             read_bytes: 0,
@@ -885,7 +1277,8 @@ impl<'a> StreamLoader<'a> {
     fn bf16_vec_as_f32(&mut self, name: &str, len: usize) -> Result<MxArray> {
         let raw = self.read_tensor_bytes(name, "BF16", &[len])?;
         let vals = bf16_bytes_to_f32(raw);
-        let arr = MxArray::from_float32(&vals, &[len as i64])?;
+        let mut arr = MxArray::from_float32(&vals, &[len as i64])?;
+        arr.promote_cuda_device()?;
         self.resident_bytes += arr.nbytes() as u64;
         Ok(arr)
     }
@@ -895,7 +1288,8 @@ impl<'a> StreamLoader<'a> {
         let raw = self.read_tensor_bytes(name, "F32", shape)?;
         let vals = f32_bytes_to_f32(raw);
         let shape_i64: Vec<i64> = shape.iter().map(|&x| x as i64).collect();
-        let arr = MxArray::from_float32(&vals, &shape_i64)?;
+        let mut arr = MxArray::from_float32(&vals, &shape_i64)?;
+        arr.promote_cuda_device()?;
         self.resident_bytes += arr.nbytes() as u64;
         Ok((arr, vals))
     }
@@ -910,7 +1304,8 @@ impl<'a> StreamLoader<'a> {
         self.seen.insert(name.to_string());
         let raw = self.read_slice(off, len)?;
         let vals = f32_bytes_to_f32(raw);
-        let arr = MxArray::from_float32(&vals, &[shape[0] as i64, shape[1] as i64])?;
+        let mut arr = MxArray::from_float32(&vals, &[shape[0] as i64, shape[1] as i64])?;
+        arr.promote_cuda_device()?;
         self.resident_bytes += arr.nbytes() as u64;
         Ok(arr)
     }
@@ -921,7 +1316,8 @@ impl<'a> StreamLoader<'a> {
         let raw = self.read_tensor_bytes(name, "BF16", &[rows, cols])?;
         let u16s = bf16_bytes_to_u16(raw);
         let arr = MxArray::from_bfloat16(&u16s, &[rows as i64, cols as i64])?;
-        let d = Dense::Array(arr);
+        let mut d = Dense::Array(arr);
+        d.ensure_cuda_device()?;
         self.resident_bytes += d.nbytes() as u64;
         Ok(d)
     }
@@ -933,7 +1329,8 @@ impl<'a> StreamLoader<'a> {
             return self.bf16_dense(name, rows, cols);
         }
         let raw = self.read_tensor_bytes(name, "BF16", &[rows, cols])?;
-        let d = quantize_sym_q8_from_bf16_raw(raw, rows, cols)?;
+        let mut d = quantize_sym_q8_from_bf16_raw(raw, rows, cols)?;
+        d.ensure_cuda_device()?;
         self.resident_bytes += d.nbytes() as u64;
         Ok(d)
     }
@@ -981,21 +1378,309 @@ impl<'a> StreamLoader<'a> {
             let kb_arr = MxArray::from_bfloat16(&kb_u16, &[(h * kv_lora) as i64, nope as i64])?;
             let vb_arr = MxArray::from_bfloat16(&vb_u16, &[(h * v_head) as i64, kv_lora as i64])?;
             MxArray::eval_arrays_with_context(&[&kb_arr, &vb_arr], "hy_v4_flash dfly2 kv_b bf16")?;
-            let k_b = Dense::Array(kb_arr);
-            let v_b = Dense::Array(vb_arr);
+            let mut k_b = Dense::Array(kb_arr);
+            let mut v_b = Dense::Array(vb_arr);
+            k_b.ensure_cuda_device()?;
+            v_b.ensure_cuda_device()?;
             self.resident_bytes += (k_b.nbytes() + v_b.nbytes()) as u64;
             return Ok((k_b, v_b));
         }
 
-        let k_b = quantize_sym_q8_from_bf16_raw(&kb_raw, h * kv_lora, nope)?;
-        let v_b = quantize_sym_q8_from_bf16_raw(&vb_raw, h * v_head, kv_lora)?;
+        let mut k_b = quantize_sym_q8_from_bf16_raw(&kb_raw, h * kv_lora, nope)?;
+        let mut v_b = quantize_sym_q8_from_bf16_raw(&vb_raw, h * v_head, kv_lora)?;
+        k_b.ensure_cuda_device()?;
+        v_b.ensure_cuda_device()?;
         self.resident_bytes += (k_b.nbytes() + v_b.nbytes()) as u64;
         Ok((k_b, v_b))
     }
 
     /// Streams `gate_up_proj [E, 2*ff, lat]` and `down_proj [E, lat, ff]` BF16
-    /// in `EXPERT_BATCH`-expert chunks into Affine-4 g64 `AffineExperts`
-    /// (never holding full uncompressed BF16 experts in RAM).
+    /// in `EXPERT_BATCH`-expert chunks into NVFP4 g16 `Nvfp4Experts`
+    /// (`9/16 B/param`, matching `estimate_resident_bytes` and `validate_routed_banks`
+    /// with `mode == 0`).
+    fn load_nvfp4_experts(&mut self, layer: usize) -> Result<Nvfp4Experts> {
+        let e = self.cfg.num_experts;
+        let ff = self.cfg.moe_intermediate_size;
+        let lat = self.cfg.routed_expert_hidden_size;
+        if lat < 64 || !lat.is_multiple_of(64) || ff < 64 || !ff.is_multiple_of(64) {
+            return Err(bad(format!(
+                "layer {layer}: NVFP4 expert dims lat={lat} ff={ff} must be >= 64 multiples of 64"
+            )));
+        }
+        let gu_name = format!("model.layers.{layer}.mlp.experts.gate_up_proj");
+        let dn_name = format!("model.layers.{layer}.mlp.experts.down_proj");
+
+        let gu_info = expect_info(self.hdr, &gu_name, "BF16", &[e, 2 * ff, lat])?;
+        let gu_base = self.hdr.data_offset + gu_info.data_offsets[0];
+        let gu_bytes = gu_info.byte_len()?;
+        self.seen.insert(gu_name);
+
+        let dn_info = expect_info(self.hdr, &dn_name, "BF16", &[e, lat, ff])?;
+        let dn_base = self.hdr.data_offset + dn_info.data_offsets[0];
+        let dn_bytes = dn_info.byte_len()?;
+        self.seen.insert(dn_name);
+
+        // Scan exact layer max_abs across gate, up, and down before quantizing so
+        // large finite outliers select a safe power-of-2 prescale without clipping.
+        let gu_max = scan_bf16_tensor_max_abs(&mut self.file, gu_base, gu_bytes)?;
+        let dn_max = scan_bf16_tensor_max_abs(&mut self.file, dn_base, dn_bytes)?;
+        let scale = select_nvfp4_prescale(gu_max.max(dn_max))?;
+
+        let (e_i, ff_i, lat_i) = (e as i64, ff as i64, lat as i64);
+        let (lat_w, lat_s) = ((lat / 8) as i64, (lat / 16) as i64);
+        let (ff_w, ff_s) = ((ff / 8) as i64, (ff / 16) as i64);
+
+        let mut gate_w = MxArray::zeros(&[e_i, ff_i, lat_w], Some(DType::Uint32))?;
+        let mut gate_s = MxArray::zeros(&[e_i, ff_i, lat_s], Some(DType::Uint8))?;
+        let mut up_w = MxArray::zeros(&[e_i, ff_i, lat_w], Some(DType::Uint32))?;
+        let mut up_s = MxArray::zeros(&[e_i, ff_i, lat_s], Some(DType::Uint8))?;
+        MxArray::eval_arrays_with_context(
+            &[&gate_w, &gate_s, &up_w, &up_s],
+            "hy_v4_flash dfly2 nvfp4 gate_up alloc",
+        )?;
+
+        let half_bytes = ff * lat * 2;
+        let max_cnt = EXPERT_BATCH.min(e);
+        let mut gate_buf = vec![0u8; max_cnt * half_bytes];
+        let mut up_buf = vec![0u8; max_cnt * half_bytes];
+
+        let mut lo = 0usize;
+        while lo < e {
+            let hi = (lo + EXPERT_BATCH).min(e);
+            let cnt = hi - lo;
+            let batch_off = gu_base + (lo * 2 * half_bytes) as u64;
+            self.file
+                .seek(SeekFrom::Start(batch_off))
+                .map_err(|err| bad(format!("seek gate_up expert {lo} failed: {err}")))?;
+            for local in 0..cnt {
+                let g_dst = &mut gate_buf[local * half_bytes..(local + 1) * half_bytes];
+                let u_dst = &mut up_buf[local * half_bytes..(local + 1) * half_bytes];
+                self.file
+                    .read_exact(g_dst)
+                    .map_err(|err| bad(format!("read gate expert {} failed: {err}", lo + local)))?;
+                self.file
+                    .read_exact(u_dst)
+                    .map_err(|err| bad(format!("read up expert {} failed: {err}", lo + local)))?;
+            }
+            self.read_bytes += (cnt * 2 * half_bytes) as u64;
+
+            let (qgw, qgs) =
+                quantize_nvfp4_from_bf16_raw(&gate_buf[..cnt * half_bytes], cnt, ff, lat, scale)?;
+            let (quw, qus) =
+                quantize_nvfp4_from_bf16_raw(&up_buf[..cnt * half_bytes], cnt, ff, lat, scale)?;
+            let (a, z) = (lo as i64, hi as i64);
+            gate_w.slice_assign_axis_inplace(0, a, z, &qgw)?;
+            gate_s.slice_assign_axis_inplace(0, a, z, &qgs)?;
+            up_w.slice_assign_axis_inplace(0, a, z, &quw)?;
+            up_s.slice_assign_axis_inplace(0, a, z, &qus)?;
+            MxArray::eval_arrays_with_context(
+                &[&gate_w, &gate_s, &up_w, &up_s],
+                "hy_v4_flash dfly2 nvfp4 gate_up requant",
+            )?;
+            lo = hi;
+        }
+        drop(gate_buf);
+        drop(up_buf);
+
+        let mut down_w = MxArray::zeros(&[e_i, lat_i, ff_w], Some(DType::Uint32))?;
+        let mut down_s = MxArray::zeros(&[e_i, lat_i, ff_s], Some(DType::Uint8))?;
+        MxArray::eval_arrays_with_context(
+            &[&down_w, &down_s],
+            "hy_v4_flash dfly2 nvfp4 down alloc",
+        )?;
+
+        let one_dn_bytes = lat * ff * 2;
+        let mut dn_buf = vec![0u8; max_cnt * one_dn_bytes];
+        lo = 0;
+        while lo < e {
+            let hi = (lo + EXPERT_BATCH).min(e);
+            let cnt = hi - lo;
+            let bytes = cnt * one_dn_bytes;
+            let batch_off = dn_base + (lo * one_dn_bytes) as u64;
+            self.file
+                .seek(SeekFrom::Start(batch_off))
+                .map_err(|err| bad(format!("seek down expert {lo} failed: {err}")))?;
+            self.file
+                .read_exact(&mut dn_buf[..bytes])
+                .map_err(|err| bad(format!("read down experts {lo}..{hi} failed: {err}")))?;
+            self.read_bytes += bytes as u64;
+
+            let (qdw, qds) = quantize_nvfp4_from_bf16_raw(&dn_buf[..bytes], cnt, lat, ff, scale)?;
+            let (a, z) = (lo as i64, hi as i64);
+            down_w.slice_assign_axis_inplace(0, a, z, &qdw)?;
+            down_s.slice_assign_axis_inplace(0, a, z, &qds)?;
+            MxArray::eval_arrays_with_context(
+                &[&down_w, &down_s],
+                "hy_v4_flash dfly2 nvfp4 down requant",
+            )?;
+            lo = hi;
+        }
+        drop(dn_buf);
+
+        let mut experts = Nvfp4Experts {
+            gate_w,
+            gate_s,
+            up_w,
+            up_s,
+            down_w,
+            down_s,
+            scale,
+        };
+        experts.ensure_cuda_device()?;
+        self.resident_bytes += experts.nbytes() as u64;
+        Ok(experts)
+    }
+
+    /// Streams `gate_up_proj [E, 2*ff, lat]` and `down_proj [E, lat, ff]` BF16
+    /// in `EXPERT_BATCH`-expert chunks into SymQ8 g32 `SymQ8Experts`
+    /// (`17/16 B/param`, matching `estimate_resident_bytes` and `validate_routed_banks`
+    /// with `mode == 1`).
+    fn load_symq8_experts(&mut self, layer: usize) -> Result<SymQ8Experts> {
+        let e = self.cfg.num_experts;
+        let ff = self.cfg.moe_intermediate_size;
+        let lat = self.cfg.routed_expert_hidden_size;
+        if lat < 64 || !lat.is_multiple_of(64) || ff < 64 || !ff.is_multiple_of(64) {
+            return Err(bad(format!(
+                "layer {layer}: SymQ8 expert dims lat={lat} ff={ff} must be >= 64 multiples of 64"
+            )));
+        }
+        let gu_name = format!("model.layers.{layer}.mlp.experts.gate_up_proj");
+        let dn_name = format!("model.layers.{layer}.mlp.experts.down_proj");
+
+        let gu_info = expect_info(self.hdr, &gu_name, "BF16", &[e, 2 * ff, lat])?;
+        let gu_base = self.hdr.data_offset + gu_info.data_offsets[0];
+        self.seen.insert(gu_name);
+
+        let dn_info = expect_info(self.hdr, &dn_name, "BF16", &[e, lat, ff])?;
+        let dn_base = self.hdr.data_offset + dn_info.data_offsets[0];
+        self.seen.insert(dn_name);
+
+        let (e_i, ff_i, lat_i) = (e as i64, ff as i64, lat as i64);
+        let (lat_w, lat_s) = ((lat / 4) as i64, (lat / 32) as i64);
+        let (ff_w, ff_s) = ((ff / 4) as i64, (ff / 32) as i64);
+
+        let mut gate_w = MxArray::zeros(&[e_i, ff_i, lat_w], Some(DType::Uint32))?;
+        let mut gate_s = MxArray::zeros(&[e_i, ff_i, lat_s], Some(DType::Float16))?;
+        let mut up_w = MxArray::zeros(&[e_i, ff_i, lat_w], Some(DType::Uint32))?;
+        let mut up_s = MxArray::zeros(&[e_i, ff_i, lat_s], Some(DType::Float16))?;
+        MxArray::eval_arrays_with_context(
+            &[&gate_w, &gate_s, &up_w, &up_s],
+            "hy_v4_flash dfly2 symq8 gate_up alloc",
+        )?;
+
+        let half_bytes = ff * lat * 2;
+        let max_cnt = EXPERT_BATCH.min(e);
+        let mut gate_buf = vec![0u8; max_cnt * half_bytes];
+        let mut up_buf = vec![0u8; max_cnt * half_bytes];
+
+        let mut lo = 0usize;
+        while lo < e {
+            let hi = (lo + EXPERT_BATCH).min(e);
+            let cnt = hi - lo;
+            let batch_off = gu_base + (lo * 2 * half_bytes) as u64;
+            self.file
+                .seek(SeekFrom::Start(batch_off))
+                .map_err(|err| bad(format!("seek gate_up expert {lo} failed: {err}")))?;
+            for local in 0..cnt {
+                let g_dst = &mut gate_buf[local * half_bytes..(local + 1) * half_bytes];
+                let u_dst = &mut up_buf[local * half_bytes..(local + 1) * half_bytes];
+                self.file
+                    .read_exact(g_dst)
+                    .map_err(|err| bad(format!("read gate expert {} failed: {err}", lo + local)))?;
+                self.file
+                    .read_exact(u_dst)
+                    .map_err(|err| bad(format!("read up expert {} failed: {err}", lo + local)))?;
+            }
+            self.read_bytes += (cnt * 2 * half_bytes) as u64;
+
+            let qg = quantize_sym_q8_from_bf16_raw(&gate_buf[..cnt * half_bytes], cnt * ff, lat)?;
+            let qu = quantize_sym_q8_from_bf16_raw(&up_buf[..cnt * half_bytes], cnt * ff, lat)?;
+            let Dense::SymQ8 {
+                w: qgw,
+                scales: qgs,
+            } = qg
+            else {
+                return Err(bad("expected SymQ8 from sym_q8 quantizer"));
+            };
+            let Dense::SymQ8 {
+                w: quw,
+                scales: qus,
+            } = qu
+            else {
+                return Err(bad("expected SymQ8 from sym_q8 quantizer"));
+            };
+            let (a, z, ci) = (lo as i64, hi as i64, cnt as i64);
+            gate_w.slice_assign_axis_inplace(0, a, z, &qgw.reshape(&[ci, ff_i, lat_w])?)?;
+            gate_s.slice_assign_axis_inplace(0, a, z, &qgs.reshape(&[ci, ff_i, lat_s])?)?;
+            up_w.slice_assign_axis_inplace(0, a, z, &quw.reshape(&[ci, ff_i, lat_w])?)?;
+            up_s.slice_assign_axis_inplace(0, a, z, &qus.reshape(&[ci, ff_i, lat_s])?)?;
+            MxArray::eval_arrays_with_context(
+                &[&gate_w, &gate_s, &up_w, &up_s],
+                "hy_v4_flash dfly2 symq8 gate_up requant",
+            )?;
+            lo = hi;
+        }
+        drop(gate_buf);
+        drop(up_buf);
+
+        let mut down_w = MxArray::zeros(&[e_i, lat_i, ff_w], Some(DType::Uint32))?;
+        let mut down_s = MxArray::zeros(&[e_i, lat_i, ff_s], Some(DType::Float16))?;
+        MxArray::eval_arrays_with_context(
+            &[&down_w, &down_s],
+            "hy_v4_flash dfly2 symq8 down alloc",
+        )?;
+
+        let one_dn_bytes = lat * ff * 2;
+        let mut dn_buf = vec![0u8; max_cnt * one_dn_bytes];
+        lo = 0;
+        while lo < e {
+            let hi = (lo + EXPERT_BATCH).min(e);
+            let cnt = hi - lo;
+            let bytes = cnt * one_dn_bytes;
+            let batch_off = dn_base + (lo * one_dn_bytes) as u64;
+            self.file
+                .seek(SeekFrom::Start(batch_off))
+                .map_err(|err| bad(format!("seek down expert {lo} failed: {err}")))?;
+            self.file
+                .read_exact(&mut dn_buf[..bytes])
+                .map_err(|err| bad(format!("read down experts {lo}..{hi} failed: {err}")))?;
+            self.read_bytes += bytes as u64;
+
+            let qd = quantize_sym_q8_from_bf16_raw(&dn_buf[..bytes], cnt * lat, ff)?;
+            let Dense::SymQ8 {
+                w: qdw,
+                scales: qds,
+            } = qd
+            else {
+                return Err(bad("expected SymQ8 from sym_q8 quantizer"));
+            };
+            let (a, z, ci) = (lo as i64, hi as i64, cnt as i64);
+            down_w.slice_assign_axis_inplace(0, a, z, &qdw.reshape(&[ci, lat_i, ff_w])?)?;
+            down_s.slice_assign_axis_inplace(0, a, z, &qds.reshape(&[ci, lat_i, ff_s])?)?;
+            MxArray::eval_arrays_with_context(
+                &[&down_w, &down_s],
+                "hy_v4_flash dfly2 symq8 down requant",
+            )?;
+            lo = hi;
+        }
+        drop(dn_buf);
+
+        let mut experts = SymQ8Experts {
+            gate_w,
+            gate_s,
+            up_w,
+            up_s,
+            down_w,
+            down_s,
+        };
+        experts.ensure_cuda_device()?;
+        self.resident_bytes += experts.nbytes() as u64;
+        Ok(experts)
+    }
+
+    /// Streams `gate_up_proj [E, 2*ff, lat]` and `down_proj [E, lat, ff]` BF16
+    /// in `EXPERT_BATCH`-expert chunks into CUDA (`Nvfp4`/`SymQ8`) or Metal
+    /// (`Affine4`) experts (never holding full uncompressed BF16 experts in RAM).
     fn load_experts(&mut self, layer: usize) -> Result<Dfly2Experts> {
         let e = self.cfg.num_experts;
         let ff = self.cfg.moe_intermediate_size;
@@ -1007,18 +1692,31 @@ impl<'a> StreamLoader<'a> {
         if self.bf16_exact {
             let gu_raw = self.read_tensor_bytes(&gu_name, "BF16", &[e, 2 * ff, lat])?;
             let gu_u16 = bf16_bytes_to_u16(gu_raw);
-            let gate_up =
+            let mut gate_up =
                 MxArray::from_bfloat16(&gu_u16, &[e as i64, (2 * ff) as i64, lat as i64])?;
             let dn_raw = self.read_tensor_bytes(&dn_name, "BF16", &[e, lat, ff])?;
             let dn_u16 = bf16_bytes_to_u16(dn_raw);
-            let down = MxArray::from_bfloat16(&dn_u16, &[e as i64, lat as i64, ff as i64])?;
+            let mut down = MxArray::from_bfloat16(&dn_u16, &[e as i64, lat as i64, ff as i64])?;
             MxArray::eval_arrays_with_context(
                 &[&gate_up, &down],
                 "hy_v4_flash dfly2 bf16 experts",
             )?;
+            gate_up.promote_cuda_device()?;
+            down.promote_cuda_device()?;
             let ex = Dfly2Experts::Bf16 { gate_up, down };
             self.resident_bytes += ex.nbytes() as u64;
             return Ok(ex);
+        }
+
+        if should_use_cuda_experts(lat, ff) {
+            return match self.cuda_expert_format {
+                CudaDfly2ExpertFormat::Nvfp4 => {
+                    Ok(Dfly2Experts::Nvfp4(self.load_nvfp4_experts(layer)?))
+                }
+                CudaDfly2ExpertFormat::SymQ8 => {
+                    Ok(Dfly2Experts::SymQ8(self.load_symq8_experts(layer)?))
+                }
+            };
         }
 
         let g = EXPERT_GROUP as usize;
@@ -1149,6 +1847,16 @@ impl<'a> StreamLoader<'a> {
             lo = hi;
         }
         drop(dn_buf);
+
+        wg.promote_cuda_device()?;
+        sg.promote_cuda_device()?;
+        bg.promote_cuda_device()?;
+        wu.promote_cuda_device()?;
+        su.promote_cuda_device()?;
+        bu.promote_cuda_device()?;
+        wd.promote_cuda_device()?;
+        sd.promote_cuda_device()?;
+        bd.promote_cuda_device()?;
 
         let projs = [
             AffineProj {
@@ -1411,6 +2119,7 @@ impl Dfly2Weights {
             cfg,
             hdr,
             file,
+            cuda_expert_format,
             estimated_bytes,
         } = snapshot;
         let t0 = std::time::Instant::now();
@@ -1418,6 +2127,7 @@ impl Dfly2Weights {
             &cfg,
             &hdr,
             file,
+            cuda_expert_format,
             #[cfg(feature = "test-hooks")]
             false,
         );
@@ -1455,7 +2165,7 @@ impl Dfly2Weights {
         let cfg = Dfly2Config::load(dir)?;
         let (st_path, mut file) = open_safetensors_file(dir)?;
         let hdr = read_header_from_file(st_path, &mut file)?;
-        let loader = StreamLoader::new(&cfg, &hdr, file, true);
+        let loader = StreamLoader::new(&cfg, &hdr, file, CudaDfly2ExpertFormat::Nvfp4, true);
         let out = loader.load_all();
         crate::array::clear_cache();
         out

@@ -6589,7 +6589,18 @@ impl PagedKVCacheAdapter {
         }
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn discard_pending_pool_writes(&mut self) {
+        self.discard_pending_pool_writes_inner();
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn discard_pending_pool_writes(&mut self) {
+        self.discard_pending_pool_writes_inner();
+    }
+
+    fn discard_pending_pool_writes_inner(&mut self) {
         for slot in &mut self.native_pool_arrays {
             if slot.as_ref().is_some_and(|s| s.dirty) {
                 *slot = None;
@@ -7549,6 +7560,42 @@ impl PagedKVCacheAdapter {
                 v_scale,
             },
         )
+    }
+
+    /// Adopt dependency-carrying K/V plane arrays for unscaled (FP16/BF16) pools
+    /// updated in-place by a fused native KV write kernel.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn commit_native_fused_kv_planes(
+        &mut self,
+        layer_idx: u32,
+        k_pool: MxArray,
+        v_pool: MxArray,
+    ) -> Result<(), String> {
+        self.commit_native_fused_kv_planes_inner(layer_idx, k_pool, v_pool)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn commit_native_fused_kv_planes(
+        &mut self,
+        layer_idx: u32,
+        k_pool: MxArray,
+        v_pool: MxArray,
+    ) -> Result<(), String> {
+        self.commit_native_fused_kv_planes_inner(layer_idx, k_pool, v_pool)
+    }
+
+    fn commit_native_fused_kv_planes_inner(
+        &mut self,
+        layer_idx: u32,
+        k_pool: MxArray,
+        v_pool: MxArray,
+    ) -> Result<(), String> {
+        if self.layer_kv_pool.cache_dtype().scale_bytes() != 0 {
+            return Err("commit_native_fused_kv_planes requires an unscaled KV pool".to_string());
+        }
+        let unit = self.unit_kv_scale_array.clone();
+        self.commit_native_fused_write(layer_idx, k_pool, v_pool, unit.clone(), unit)
     }
 
     /// Adopt the dependency-carrying index-plane array produced by a fused native

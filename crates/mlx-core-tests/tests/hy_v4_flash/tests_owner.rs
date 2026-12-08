@@ -317,3 +317,94 @@ fn block_table_gen_monotonic_and_stable_across_truncate() {
     a.bump_block_table_gen();
     assert!(a.block_table_gen() > gen_a1);
 }
+
+#[test]
+fn state_at_snapshots_earlier_block_row_with_and_without_draft() {
+    let cfg = tiny_cfg();
+    let g = geometry(&cfg);
+    let history = ids(40, 23);
+
+    // 1. Trunk-only cell that jumped past row 32 to row 35 (within WINDOW_SLACK = 6).
+    let mut exact = OwnerCell::new(&cfg, None).unwrap();
+    grow(&cfg, &mut exact, &history[..32]);
+    let want = exact.state().unwrap().unwrap();
+
+    let mut ahead = OwnerCell::new(&cfg, None).unwrap();
+    grow(&cfg, &mut ahead, &history[..32]);
+    grow(&cfg, &mut ahead, &history[32..35]);
+    assert!(ahead.state_at(0).unwrap().is_none());
+    assert!(ahead.state_at(31).unwrap().is_none());
+    assert!(ahead.state_at(64).unwrap().is_none());
+    let got = ahead
+        .state_at(32)
+        .unwrap()
+        .expect("state_at(32) must succeed");
+    assert_eq!(got.row, 32);
+    assert!(got.draft.is_none());
+
+    let restored = OwnerCell::from_state(&cfg, &got, &history[..32], None).unwrap();
+    assert_eq!(restored.len(), 32);
+    assert_eq!(restored.recent(), exact.recent());
+    for ((len, kept), (want_len, _)) in lens(&restored).into_iter().zip(lens(&exact)) {
+        assert_eq!(len, want_len);
+        assert!(kept <= want_len);
+    }
+    for (a, b) in got.layers.iter().zip(&want.layers) {
+        match (a, b) {
+            (StateLayer::Window(wa), StateLayer::Window(wb)) => {
+                assert_eq!(wa.len(), 32);
+                assert_eq!(wb.len(), 32);
+                let common = wa.kept().min(wb.kept());
+                assert!(common >= cfg.window);
+                let ra = read(wa.rows().unwrap(), wa.kept());
+                let rb = read(wb.rows().unwrap(), wb.kept());
+                let w = cfg.mla.kv_row();
+                assert_eq!(
+                    &ra[(wa.kept() - common) * w..],
+                    &rb[(wb.kept() - common) * w..]
+                );
+            }
+            (StateLayer::Tail(ta), StateLayer::Tail(tb)) => {
+                assert_eq!(ta.len(), 32);
+                assert_eq!(tb.len(), 32);
+                let common = ta.held().min(tb.held());
+                if common > 0 {
+                    let ra = read(ta.rows().unwrap(), ta.held());
+                    let rb = read(tb.rows().unwrap(), tb.held());
+                    let w = g.head_dim;
+                    assert_eq!(
+                        &ra[(ta.held() - common) * w..],
+                        &rb[(tb.held() - common) * w..]
+                    );
+                }
+            }
+            _ => panic!("layer kind mismatch"),
+        }
+    }
+
+    // 2. Cell with native MTP draft settled at 34 (trunk at 35, seed 31 still held in Seeds).
+    let mut cell_mtp = OwnerCell::new(&cfg, Some(draft(&cfg))).unwrap();
+    grow(&cfg, &mut cell_mtp, &history[..35]);
+    settle(&cfg, cell_mtp.draft_mut().unwrap(), 34);
+    cell_mtp.draft_mut().unwrap().seeds_mut().extend(vec![
+        (31, rows(1, cfg.dim, 931)),
+        (34, rows(1, cfg.dim, 934)),
+    ]);
+    let s_mtp = cell_mtp
+        .state_at(32)
+        .unwrap()
+        .expect("state_at(32) with MTP draft must succeed");
+    assert_eq!(s_mtp.row, 32);
+    let ds = s_mtp.draft.as_ref().expect("draft state must be present");
+    assert_eq!(ds.rows().unwrap(), 31);
+    assert_eq!(ds.tail.len(), 31);
+    let back_mtp = OwnerCell::from_state(&cfg, &s_mtp, &history[..32], Some(draft(&cfg))).unwrap();
+    assert_eq!(back_mtp.len(), 32);
+    assert_eq!(back_mtp.draft().unwrap().len(), 31);
+    assert!(back_mtp.draft().unwrap().seed(31).is_some());
+
+    // 3. Advancing past WINDOW_SLACK beyond 32 (window + slack < 32 + 8 -> 40) makes state_at(32)
+    //    return Ok(None) because the window ring no longer retains a full window ending at 32.
+    grow(&cfg, &mut ahead, &history[35..40]);
+    assert!(ahead.state_at(32).unwrap().is_none());
+}

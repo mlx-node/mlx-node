@@ -751,6 +751,53 @@ impl<S: Stored> States<S> {
     }
 }
 
+impl States<PrefixState> {
+    /// Whether any RAM-resident media state exists for `salt`.
+    pub fn has_ram_media_prefix(&self, salt: u64) -> bool {
+        self.store
+            .entries()
+            .any(|e| e.salt() == salt && e.ram().is_some_and(|h| h.state.is_media()))
+    }
+
+    /// Whether any RAM-resident media state for `salt` carries the exact
+    /// ordered `digests`.
+    pub fn has_matching_media_ram(&self, digests: &[super::media::MediaDigest], salt: u64) -> bool {
+        !digests.is_empty()
+            && self.store.entries().any(|e| {
+                e.salt() == salt
+                    && e.ram()
+                        .is_some_and(|h| h.state.is_media() && h.state.media_digests == digests)
+            })
+    }
+
+    /// Read-only lookup for the deepest RAM-resident media state at
+    /// `depth >= min_depth` matching `digests` and `delta`, whose lineage
+    /// resumes `prompt` and whose entire KV block chain is hot in `cached`.
+    pub fn lookup_covering_media(
+        &self,
+        prompt: Key<'_>,
+        min_depth: usize,
+        digests: &[super::media::MediaDigest],
+        delta: i64,
+        cached: &dyn Fn(u64) -> bool,
+    ) -> Option<(u64, usize)> {
+        self.store
+            .entries()
+            .filter(|e| {
+                e.depth() >= min_depth
+                    && e.ram().is_some_and(|h| {
+                        h.state.is_media()
+                            && h.state.media_digests == digests
+                            && h.state.rope_delta == delta
+                    })
+                    && resumes(e, prompt)
+                    && e.chain().iter().all(|&h| cached(h))
+            })
+            .max_by_key(|e| (e.depth(), e.last_used()))
+            .map(|e| (e.id(), e.depth()))
+    }
+}
+
 /// A landed disk copy whose whole chain landed too.
 pub(crate) fn durable<S>(e: &Entry<S>) -> bool {
     e.disk().is_some_and(|d| d.landed && !d.chain_owed)

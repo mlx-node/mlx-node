@@ -40,7 +40,7 @@ use super::indexer::{PagedBatchLane, PagedIndexing, PrecomputedIndexer};
 use super::ladder::{Kind, RAM_STATES};
 use super::model::{Logits, Model, Output, TopkCapture, Want};
 use super::moe::RowKind;
-use super::mtp::{MtpLayer, lag_chunk};
+use super::mtp::{DraftRollback, MtpLayer, lag, lag_chunk, lag_chunk_lazy_staged};
 use super::owner::{CellLayer, OwnerCell, Owners};
 use super::paged::{self, BLOCK, PageGeometry, SlotMap, create};
 use super::persist::{Disk, FlatTier, PoolBlocks, Read, SEGMENT_BOUND};
@@ -59,10 +59,10 @@ use crate::engine::governor::governor::{
     Governor, MemoryAccounts, ModelGuard, ModelRegistration, start_under_growth_lock,
 };
 use crate::engine::hybrid_scheduler::{
-    HybridSchedulerBackend, HybridSchedulerState, HybridStepExecutor, ScheduledPrefixAdmission,
-    ScheduledProposalRequest, ScheduledRestoreResult, ScheduledStateCapacity,
-    ScheduledVerifyCommit, ScheduledVerifyRow, SchedulerOwnerContext, StepClaims,
-    scheduler_max_num_seqs_for,
+    CachedMediaDigestLimits, CachedMediaPrefixOutcome, HybridSchedulerBackend,
+    HybridSchedulerState, HybridStepExecutor, ScheduledPrefixAdmission, ScheduledProposalRequest,
+    ScheduledRestoreResult, ScheduledStateCapacity, ScheduledVerifyCommit, ScheduledVerifyRow,
+    SchedulerOwnerContext, StepClaims, scheduler_max_num_seqs_for,
 };
 use crate::engine::mtp_turn::{MtpTurnArgs, run_mtp_turn, turn_lookahead_rows};
 use crate::engine::paged_epilogue::FinalTokenPolicy;
@@ -423,6 +423,9 @@ pub struct TurnPlan {
     pub turn: Turn,
     /// The write-path keys' seed of this turn.
     pub nonce: u64,
+    /// Most recently published non-checkpoint replay state id for this turn
+    /// (expedited onto a persistent SSD tier on CUDA at `close_turn`).
+    pub last_published_id: Option<u64>,
 }
 
 /// A refused re-admission inside a busy period `end`s its lease and fails
@@ -622,6 +625,26 @@ impl Spec {
     }
 }
 
+mod scheduled_media_vis {
+    /// Per-sequence media spec stored when a follow-up turn carrying cached images
+    /// is admitted onto the shared multi-lane scheduled path (without raw image
+    /// payloads).
+    #[derive(Debug, Clone)]
+    pub struct ScheduledMediaSpec {
+        pub plans: Vec<crate::models::hy_v4_flash::media::PlannedImage>,
+        pub runs: Vec<(usize, usize)>,
+        pub digest_words: Vec<crate::models::hy_v4_flash::media::MediaDigest>,
+        pub delta: i64,
+        pub last_image_end: usize,
+    }
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use scheduled_media_vis::ScheduledMediaSpec;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use scheduled_media_vis::ScheduledMediaSpec;
+
 /// The paged mode of a load.
 pub struct Paged {
     pub adapter: PagedKVCacheAdapter,
@@ -641,6 +664,8 @@ pub struct Paged {
     pub(crate) disk: Option<Disk>,
     /// Each owner's keys of its cell's whole blocks, as its turns wrote them.
     pub lines: HashMap<SeqId, Vec<Vec<u64>>>,
+    /// Per-sequence media specs for scheduled cached-media turns.
+    pub(crate) media_specs: HashMap<SeqId, ScheduledMediaSpec>,
     _pool: PoolCacheLimitGuard,
     /// The model's registration with the memory governor.
     pub(crate) governor: ModelGuard<'static>,
@@ -724,9 +749,14 @@ impl Paged {
         let registration = Self::model_registration(store, page);
         crate::array::memory::synchronize_and_clear_cache();
         let gov: &'static Governor = crate::engine::governor::governor();
+        let ceiling = if store.is_cuda_direct() {
+            store.hard_budget()
+        } else {
+            u64::MAX
+        };
         let (governor, (adapter, pool)) = start_under_growth_lock(gov, || {
             gov.load_pool(registration, u64::from(initial_blocks) * page, || {
-                let mut adapter = create(&g, store.ctx, initial_blocks, max_blocks, u64::MAX)
+                let mut adapter = create(&g, store.ctx, initial_blocks, max_blocks, ceiling)
                     .map_err(|e| e.reason)?;
                 let pool = coordinator().register_pool(block_bytes(&adapter));
                 if initial_blocks < max_blocks {
@@ -754,6 +784,7 @@ impl Paged {
             spec: Spec::default(),
             disk: None,
             lines: HashMap::new(),
+            media_specs: HashMap::new(),
             _pool: pool,
             governor,
             in_chat_barrier: false,
@@ -851,6 +882,61 @@ impl Paged {
         };
         disk.drops(states.dropped());
         disk.step(states.store_mut(), &mut PoolBlocks(adapter))
+    }
+
+    /// Non-blocking SSD landing poll used on live CUDA fast mode while a turn
+    /// is actively running so `PrefixDisk::pass` never injects mid-decode GPU
+    /// `synchronize()` + D2H KV block copy stalls.
+    pub fn poll_disk_landings(&mut self) -> bool {
+        let Paged {
+            disk,
+            states,
+            adapter,
+            ..
+        } = self;
+        let Some(disk) = disk.as_mut() else {
+            return false;
+        };
+        disk.drops(states.dropped());
+        disk.poll_landings(states.store_mut(), &mut PoolBlocks(adapter))
+    }
+
+    /// Immediate SSD pass once all turns are idle on live CUDA fast mode.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(super) fn flush_disk_when_idle(&mut self) {
+        self.flush_disk_when_idle_inner();
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn flush_disk_when_idle(&mut self) {
+        self.flush_disk_when_idle_inner();
+    }
+
+    fn flush_disk_when_idle_inner(&mut self) {
+        let Paged {
+            disk,
+            states,
+            adapter,
+            ..
+        } = self;
+        let Some(disk) = disk.as_mut() else {
+            return;
+        };
+        disk.drops(states.dropped());
+        disk.step_now(states.store_mut(), &mut PoolBlocks(adapter));
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn media_specs(&self) -> &HashMap<SeqId, ScheduledMediaSpec> {
+        &self.media_specs
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn media_specs_mut(&mut self) -> &mut HashMap<SeqId, ScheduledMediaSpec> {
+        &mut self.media_specs
     }
 
     /// `[states with a RAM copy, their bytes, published, restored]`.
@@ -1358,11 +1444,6 @@ impl Run<'_> {
             adapter.record_tokens(r.ids).map_err(bad)?;
             *recorded += 1;
         }
-        let mut maps = Vec::with_capacity(rows.len());
-        for r in rows {
-            adapter.activate_request(r.seq).map_err(bad)?;
-            maps.push(SlotMap::of(adapter)?);
-        }
         let spans: Vec<(usize, usize)> = rows
             .iter()
             .zip(starts)
@@ -1370,25 +1451,56 @@ impl Run<'_> {
             .collect();
         let cap = (self.kind == RowKind::Decode).then_some(self.row_cap);
         let wave = Wave::new(self.kind, &spans, cap)?;
-        let outs = self.model.wave_with_topk_async_head(
-            &mut PagedOwners {
-                adapter: &mut *adapter,
-                rows,
-                cells: &mut *cells,
-                starts,
-                maps: &maps,
-                run_mtp: self.mtp.is_some(),
-                embeds: self.embeds,
-                positions_3d: self.positions_3d,
-                indexer_meta: None,
-                indexer_meta_built: false,
-            },
+        let outs = if super::cuda_forward::can_run_paged_wave_cuda(
+            self.model,
+            adapter,
+            rows,
+            cells,
+            starts,
             &wave,
-            self.cancel,
-            None,
-            self.capture_topk,
-            self.async_head,
-        )?;
+            self.embeds,
+            self.positions_3d,
+        ) {
+            super::cuda_forward::forward_paged_wave_cuda(
+                self.model,
+                adapter,
+                rows,
+                cells,
+                starts,
+                &wave,
+                self.embeds,
+                self.positions_3d,
+                self.mtp.is_some(),
+                self.cancel,
+                self.capture_topk,
+                self.async_head,
+            )?
+        } else {
+            let mut maps = Vec::with_capacity(rows.len());
+            for r in rows {
+                adapter.activate_request(r.seq).map_err(bad)?;
+                maps.push(SlotMap::of(adapter)?);
+            }
+            self.model.wave_with_topk_async_head(
+                &mut PagedOwners {
+                    adapter: &mut *adapter,
+                    rows,
+                    cells: &mut *cells,
+                    starts,
+                    maps: &maps,
+                    run_mtp: self.mtp.is_some(),
+                    embeds: self.embeds,
+                    positions_3d: self.positions_3d,
+                    indexer_meta: None,
+                    indexer_meta_built: false,
+                },
+                &wave,
+                self.cancel,
+                None,
+                self.capture_topk,
+                self.async_head,
+            )?
+        };
         let defer_sync = self.async_head
             && self.model.bank_is_direct()
             && self.kind.is_decode()
@@ -1404,29 +1516,63 @@ impl Run<'_> {
         if let Some(m) = self.mtp {
             let tp_mtp = stats::prof_start();
             let _scope = stats::DeferScope::enter();
-            for ((cell, r), (out, &start)) in
-                cells.iter_mut().zip(rows).zip(outs.iter().zip(starts))
-            {
-                let Some(d) = cell.draft_mut() else {
-                    continue;
-                };
-                if d.len() + 1 != start.max(1) {
-                    return Err(bad(format!(
-                        "owner {}: {} draft rows for a step at {start}",
-                        r.seq,
-                        d.len()
-                    )));
+            let use_lazy = m.cuda_fast_active();
+            let mut rollbacks: Vec<(usize, DraftRollback)> = Vec::new();
+            let mut staged_seeds: Vec<(usize, Vec<(usize, MxArray)>)> = Vec::new();
+            let mtp_res: Result<()> = (|| {
+                for (i, ((cell, r), (out, &start))) in cells
+                    .iter_mut()
+                    .zip(rows)
+                    .zip(outs.iter().zip(starts))
+                    .enumerate()
+                {
+                    let Some(d) = cell.draft_mut() else {
+                        continue;
+                    };
+                    if d.len() + 1 != start.max(1) {
+                        return Err(bad(format!(
+                            "owner {}: {} draft rows for a step at {start}",
+                            r.seq,
+                            d.len()
+                        )));
+                    }
+                    let h = out
+                        .hidden
+                        .as_ref()
+                        .ok_or_else(|| bad("the wave returned no hidden rows"))?;
+                    if use_lazy {
+                        let lag_rows = lag(start, r.ids.len()).rows;
+                        if lag_rows > 0 {
+                            rollbacks.push((i, DraftRollback::capture(d, lag_rows, true)?));
+                        }
+                        let seeds = lag_chunk_lazy_staged(m, self.model, d, start, r.ids, h)?;
+                        staged_seeds.push((i, seeds));
+                    } else {
+                        lag_chunk(m, self.model, d, start, r.ids, h)?;
+                    }
                 }
-                let h = out
-                    .hidden
-                    .as_ref()
-                    .ok_or_else(|| bad("the wave returned no hidden rows"))?;
-                lag_chunk(m, self.model, d, start, r.ids, h)?;
+                if self.kind.is_decode() && !stats::profiling() {
+                    stats::async_flush("hy_v4_flash MTP lag async")?;
+                } else {
+                    stats::flush("hy_v4_flash MTP lag")?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = mtp_res {
+                if !rollbacks.is_empty() {
+                    crate::array::synchronize();
+                    for (i, rb) in rollbacks {
+                        if let Some(d) = cells[i].draft_mut() {
+                            rb.restore(d);
+                        }
+                    }
+                }
+                return Err(e);
             }
-            if self.kind.is_decode() && !stats::profiling() {
-                stats::async_flush("hy_v4_flash MTP lag async")?;
-            } else {
-                stats::flush("hy_v4_flash MTP lag")?;
+            for (i, seeds) in staged_seeds {
+                if let Some(d) = cells[i].draft_mut() {
+                    d.seeds_mut().extend(seeds);
+                }
             }
             stats::prof_end(stats::Phase::Mtp, tp_mtp, &[])?;
         }
@@ -1434,10 +1580,19 @@ impl Run<'_> {
     }
 }
 
+/// Whether live CUDA fast mode should defer synchronous `top_up_disk` /
+/// `disk.top_up` D2H KV block copies while a turn is actively running.
+fn defer_active_disk_top_up(p: &Paged) -> bool {
+    !cfg!(any(test, feature = "test-hooks"))
+        && super::cuda_forward::cuda_fast_enabled()
+        && (p.busy.is_live() || p.in_chat_barrier)
+}
+
 /// The disk learns of `seq`'s state `id` at `row` (a replay state when
 /// `replay`, a persistent prompt/structural head when `head`) and copies out
-/// what it owes.
+/// what it owes (deferred until turn close / idle on live CUDA fast mode).
 fn disk_published(p: &mut Paged, seq: SeqId, row: usize, id: u64, replay: Option<u64>, head: bool) {
+    let defer = defer_active_disk_top_up(p);
     let Paged {
         disk,
         states,
@@ -1450,7 +1605,9 @@ fn disk_published(p: &mut Paged, seq: SeqId, row: usize, id: u64, replay: Option
     disk.drops(states.dropped());
     let draft = states.get(id).and_then(|s| s.draft.as_ref());
     disk.published_with_head(states.store(), seq, row, draft, replay, head);
-    disk.top_up(seq, &mut PoolBlocks(adapter));
+    if !defer {
+        disk.top_up(seq, &mut PoolBlocks(adapter));
+    }
 }
 
 /// `seq`'s lineage `tokens[..row]` keyed by `keys` owes the disk its
@@ -1521,30 +1678,31 @@ pub(super) fn grow_for_restore(
 /// `seq`'s turn ended: its turn state publishes under write-path keys, its
 /// blocks below registered under them, and the owner keeps the keys of its
 /// cell's whole blocks for its next turn.
-pub(super) fn publish_turn(p: &mut Paged, seq: SeqId, plan: &mut TurnPlan, state_budget: u64) {
-    let Some(kv_end) = p.owners.get(seq).map(OwnerCell::len) else {
-        return;
-    };
+pub(super) fn publish_turn(
+    p: &mut Paged,
+    seq: SeqId,
+    plan: &mut TurnPlan,
+    state_budget: u64,
+) -> Option<u64> {
+    let kv_end = p.owners.get(seq).map(OwnerCell::len)?;
     let tokens = p.live_tokens(seq).to_vec();
     if tokens.len() != kv_end {
-        return;
+        return None;
     }
     let keys = turn_keys(&tokens, &plan.keys, kv_end, plan.nonce);
     p.lines.insert(
         seq,
         super::prefix_state::live_line_keys(&tokens, &plan.keys, kv_end, plan.nonce),
     );
-    let Some((at, state)) = plan.turn.close(kv_end) else {
-        return;
-    };
+    let (at, state) = plan.turn.close(kv_end)?;
     let (row, salt) = (at.row, plan.salt);
     let blocks = row / BLOCK_ROWS;
     if keys.len() < blocks {
-        return;
+        return None;
     }
     if let Err(e) = Requests::register(&mut p.adapter, seq, row, &keys[..blocks], salt) {
         tracing::warn!("hy_v4_flash turn state blocks below {row}: {}", e.reason);
-        return;
+        return None;
     }
     let key = Key {
         tokens: &tokens[..row],
@@ -1555,11 +1713,16 @@ pub(super) fn publish_turn(p: &mut Paged, seq: SeqId, plan: &mut TurnPlan, state
     match p.states.publish_within(key, state, Kind::Turn, Some(cap)) {
         Ok(Some(id)) => {
             p.published += 1;
+            plan.last_published_id = Some(id);
             disk_start(p, seq, &tokens, &keys, salt, row);
             disk_published(p, seq, row, id, Some(id), false);
+            Some(id)
         }
-        Ok(None) => {}
-        Err(e) => tracing::warn!("hy_v4_flash turn state at {row}: {}", e.reason),
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!("hy_v4_flash turn state at {row}: {}", e.reason);
+            None
+        }
     }
 }
 
@@ -1775,25 +1938,31 @@ fn forget_above(p: &mut Paged, seq: SeqId, len: usize) {
     }
 }
 
-/// A publishing turn of `seq` whose cell stands at a block row keeps the
-/// cell's state there as its turn state candidate.
+/// A publishing turn of `seq` whose cell has reached or passed a new block row
+/// keeps the cell's state at that block row as its turn state candidate.
 pub(super) fn hold_turn_state(p: &mut Paged, seq: SeqId, mtp_loaded: bool) {
-    let wants = {
+    let target = {
         let Some(plan) = p.turns.get(&seq).filter(|t| t.publish) else {
             return;
         };
         let Some(cell) = p.owners.get(seq) else {
             return;
         };
-        !cell.is_empty() && cell.len().is_multiple_of(BLOCK_ROWS) && plan.turn.wants(cell.len())
+        let target = super::prefill::turn_row(cell.len());
+        if target == 0 || !plan.turn.wants(target) {
+            return;
+        }
+        target
     };
-    if !wants {
-        return;
-    }
     let Some(cell) = p.owners.get_mut(seq) else {
         return;
     };
-    match cell.state() {
+    let state = if target == cell.len() {
+        cell.state()
+    } else {
+        cell.state_at(target)
+    };
+    match state {
         Ok(Some(s)) if !mtp_loaded || s.draft.is_some() || s.is_media() => {
             if let Some(plan) = p.turns.get_mut(&seq) {
                 plan.turn.hold(s);
@@ -1862,6 +2031,7 @@ fn evict_idle_owner_parts(
         store.model.clear_prefill_engram_for_prompt(&t.prompt);
     }
     p.lines.remove(&victim);
+    p.media_specs.remove(&victim);
     p.spec.open.remove(&victim);
     p.spec.dfly2_lanes.remove(&victim);
     if p.owners.active() == Some(victim) {
@@ -2052,6 +2222,7 @@ fn lose(p: &mut Paged, seq: SeqId, active: bool) {
     p.owners.release(seq);
     p.turns.remove(&seq);
     p.lines.remove(&seq);
+    p.media_specs.remove(&seq);
     if let Some(disk) = p.disk.as_mut() {
         disk.close(seq);
     }
@@ -2316,7 +2487,12 @@ impl Inner {
                     p.safe.joined();
                 }
             }
-            Edge::End => self.end(),
+            Edge::End => {
+                if let Some(p) = self.paged.as_mut() {
+                    p.flush_disk_when_idle();
+                }
+                self.end();
+            }
             Edge::None => {}
         }
     }
@@ -2341,11 +2517,8 @@ impl Inner {
         } = self;
         let p = paged.as_mut().ok_or_else(no_pool)?;
         if p.owners.active() != Some(seq) || !p.owners.contains(seq) {
-            let mtp = if media_prefill.is_some() {
-                None
-            } else {
-                drafter.as_mtp()
-            };
+            let is_media = media_prefill.is_some() || p.media_specs.contains_key(&seq);
+            let mtp = if is_media { None } else { drafter.as_mtp() };
             p.owners.activate(seq, || new_cell(store, mtp))?;
             p.saved = p.live_tokens(seq).to_vec();
         }
@@ -2364,11 +2537,8 @@ impl Inner {
         let p = paged.as_mut().ok_or_else(no_pool)?;
         p.spec.dfly2_lanes.remove(&seq);
         p.owners.release(seq);
-        let mtp = if media_prefill.is_some() {
-            None
-        } else {
-            drafter.as_mtp()
-        };
+        let is_media = media_prefill.is_some() || p.media_specs.contains_key(&seq);
+        let mtp = if is_media { None } else { drafter.as_mtp() };
         p.owners.activate(seq, || new_cell(store, mtp))?;
         Ok(())
     }
@@ -2506,7 +2676,12 @@ impl Inner {
                     hidden: seed_here,
                     topk: seed_here,
                 }];
-                let run_mtp = self.media_prefill.is_none();
+                let is_media_seq = self.media_prefill.is_some()
+                    || self.paged.as_ref().is_some_and(|p| {
+                        p.media_specs.contains_key(&seq)
+                            || p.owners.get(seq).is_some_and(OwnerCell::is_media)
+                    });
+                let run_mtp = !is_media_seq;
                 let outs = match self.wave_rows_media(
                     &rows,
                     RowKind::Prefill,
@@ -2624,6 +2799,11 @@ impl Inner {
             Ok(Some(id)) => {
                 p.published += 1;
                 let replay = (kind != Kind::Checkpoint).then_some(id);
+                if let Some(replay_id) = replay
+                    && let Some(plan) = p.turns.get_mut(&seq)
+                {
+                    plan.last_published_id = Some(replay_id);
+                }
                 disk_published(p, seq, row, id, replay, kind == Kind::Prompt);
             }
             Ok(None) => {}
@@ -2686,20 +2866,138 @@ impl Inner {
     }
 
     /// Per-block pass keys for `tokens`, appending `IMAGE_TAG` image identity
-    /// on every whole block overlapping an image during a multimodal turn.
-    pub(super) fn prompt_pass_keys(&self, tokens: &[u32], ends: &[usize]) -> Result<Vec<Vec<u64>>> {
+    /// on every whole block overlapping an image during a multimodal turn
+    /// (either exclusive `self.media_prefill` or a scheduled `spec`).
+    pub(super) fn prompt_pass_keys_for(
+        &self,
+        tokens: &[u32],
+        ends: &[usize],
+        spec: Option<&ScheduledMediaSpec>,
+    ) -> Result<Vec<Vec<u64>>> {
         let anchors = self.grid.structural_anchors(tokens);
         let pass = pass_keys_with_anchors(tokens, ends, self.grid.chunk(), &anchors);
-        match &self.media_prefill {
-            Some(media) => super::media::build_image_block_keys(
+        if let Some(media) = &self.media_prefill {
+            super::media::build_image_block_keys(
                 tokens,
                 &pass,
                 self.vision.fingerprint_words(),
                 &media.plans,
                 &media.runs,
-            ),
-            None => Ok(pass),
+            )
+        } else if let Some(spec) = spec {
+            super::media::build_image_block_keys(
+                tokens,
+                &pass,
+                self.vision.fingerprint_words(),
+                &spec.plans,
+                &spec.runs,
+            )
+        } else {
+            Ok(pass)
         }
+    }
+
+    /// Per-block pass keys for `tokens`, appending `IMAGE_TAG` image identity
+    /// on every whole block overlapping an image during a multimodal turn.
+    pub(super) fn prompt_pass_keys(&self, tokens: &[u32], ends: &[usize]) -> Result<Vec<Vec<u64>>> {
+        let spec = self
+            .paged
+            .as_ref()
+            .and_then(|p| p.owners.active().and_then(|seq| p.media_specs.get(&seq)));
+        self.prompt_pass_keys_for(tokens, ends, spec)
+    }
+
+    /// Read-only probe for a RAM-resident covering media state matching `spec`
+    /// and `cache_salt` whose entire KV block chain is hot in `p.adapter`
+    /// (zero SSD reads, zero mutations).
+    fn probe_stored_media_ram(
+        &self,
+        tokens: &[u32],
+        cache_salt: u64,
+        spec: &ScheduledMediaSpec,
+    ) -> Option<usize> {
+        if tokens.len() < BLOCK_ROWS || spec.last_image_end == 0 {
+            return None;
+        }
+        let p = self.paged.as_ref()?;
+        let ends = self.grid.ends(0, tokens);
+        let pass = self.prompt_pass_keys_for(tokens, &ends, Some(spec)).ok()?;
+        let prompt = Key {
+            tokens,
+            keys: &pass,
+            salt: cache_salt,
+        };
+        let adapter = &p.adapter;
+        p.states
+            .lookup_covering_media(
+                prompt,
+                spec.last_image_end,
+                &spec.digest_words,
+                spec.delta,
+                &|h| adapter.prefix_cached(h),
+            )
+            .map(|(_, depth)| depth)
+    }
+
+    /// Read-only covering media prefix probe: checks ONLY
+    /// 1. Live warm continuation on `seq` (`cell.len() >= spec.last_image_end`
+    ///    with matching salt, digests, delta, token prefix, and live block table), OR
+    /// 2. RAM-resident covering hit in `p.states` (`depth >= spec.last_image_end`,
+    ///    matching digests and delta, all KV blocks hot in `p.adapter`).
+    ///
+    /// Never reads SSD or mutates `adapter`/`owners`.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn probe_covering_media_prefix(
+        &self,
+        seq: SeqId,
+        expanded_tokens: &[u32],
+        cache_salt: u64,
+        spec: &ScheduledMediaSpec,
+    ) -> Option<usize> {
+        self.probe_covering_media_prefix_inner(seq, expanded_tokens, cache_salt, spec)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn probe_covering_media_prefix(
+        &self,
+        seq: SeqId,
+        expanded_tokens: &[u32],
+        cache_salt: u64,
+        spec: &ScheduledMediaSpec,
+    ) -> Option<usize> {
+        self.probe_covering_media_prefix_inner(seq, expanded_tokens, cache_salt, spec)
+    }
+
+    fn probe_covering_media_prefix_inner(
+        &self,
+        seq: SeqId,
+        expanded_tokens: &[u32],
+        cache_salt: u64,
+        spec: &ScheduledMediaSpec,
+    ) -> Option<usize> {
+        let p = self.paged.as_ref()?;
+        if spec.last_image_end == 0 {
+            return None;
+        }
+        if p.adapter.is_live_for_continue_for(seq)
+            && p.adapter.request_cache_salt_for(seq) == Some(cache_salt)
+            && let Some(cell) = p.owners.get(seq)
+        {
+            let cell_len = cell.len();
+            let live = p.live_tokens(seq);
+            if cell_len > 0
+                && live.len() == cell_len
+                && cell_len >= spec.last_image_end
+                && cell.media_digests() == spec.digest_words.as_slice()
+                && cell.rope_delta() == spec.delta
+                && expanded_tokens.len() > cell_len
+                && expanded_tokens.starts_with(live)
+            {
+                return Some(cell_len);
+            }
+        }
+        self.probe_stored_media_ram(expanded_tokens, cache_salt, spec)
     }
 
     /// Whether `seq`'s live cell agrees with the active turn's media payloads
@@ -2729,7 +3027,13 @@ impl Inner {
                     && cell.rope_delta() == expected_delta
             }
             None => {
-                if !cell.is_media() {
+                if let Some(spec) = p.media_specs.get(&seq) {
+                    p.adapter.is_live_for_continue_for(seq)
+                        && salt_ok
+                        && cell_len >= spec.last_image_end
+                        && cell.media_digests() == spec.digest_words.as_slice()
+                        && cell.rope_delta() == spec.delta
+                } else if !cell.is_media() {
                     true
                 } else {
                     salt_ok
@@ -2749,6 +3053,22 @@ impl Inner {
         salt: u64,
         allow_disk: bool,
     ) -> Result<Prefix> {
+        match self.prime_inner(tokens, reuse, salt, allow_disk, false)? {
+            PrimeOutcome::Ready(prefix) => Ok(prefix),
+            PrimeOutcome::FallbackExclusive => Err(bad(
+                "scheduled cached-media turn lost its covering prefix without exclusive fallback",
+            )),
+        }
+    }
+
+    fn prime_inner(
+        &mut self,
+        tokens: &[u32],
+        reuse: bool,
+        salt: u64,
+        allow_disk: bool,
+        allow_media_fallback: bool,
+    ) -> Result<PrimeOutcome> {
         let seq = self.paged()?.owners.active().unwrap_or(0);
         // Reject prompts exceeding pool/context capacity BEFORE mutating `seq`,
         // reading SSD states, or evicting any healthy idle peer owner.
@@ -2763,6 +3083,9 @@ impl Inner {
             )));
         }
         self.activate_paged_seq(seq)?;
+        let media_spec = self.paged()?.media_specs.get(&seq).cloned();
+        let scheduled_media = self.media_prefill.is_none() && media_spec.is_some();
+        let is_media_turn = self.media_prefill.is_some() || scheduled_media;
         let (warm, cell_len) = {
             let p = self.paged()?;
             let live = p.live_tokens(seq);
@@ -2775,15 +3098,62 @@ impl Inner {
                 && self.warm_media_matches(p, seq, tokens, salt);
             (warm, cell_len)
         };
+        if !warm && !is_media_turn && tokens.contains(&super::engram::IMAGE_TOKEN) {
+            if allow_media_fallback {
+                return Ok(PrimeOutcome::FallbackExclusive);
+            }
+            return Err(bad(
+                "cannot cold-prefill image placeholder tokens without image payloads",
+            ));
+        }
+        let ends = self.grid.ends(0, tokens);
+        let pass = self.prompt_pass_keys_for(tokens, &ends, media_spec.as_ref())?;
+        // For scheduled cached-media turns without a live warm continuation,
+        // verify a RAM-resident covering media hit BEFORE resetting `owners`,
+        // clearing `turns`, or evicting any idle peer.
+        let prechecked_media_hit = if !warm && scheduled_media {
+            let Some(spec) = media_spec.as_ref() else {
+                return if allow_media_fallback {
+                    Ok(PrimeOutcome::FallbackExclusive)
+                } else {
+                    Err(bad("missing scheduled media spec"))
+                };
+            };
+            let found = if reuse {
+                let p = self.paged_mut()?;
+                let adapter = &p.adapter;
+                p.states.prune(&|h| adapter.prefix_cached(h));
+                let prompt = Key {
+                    tokens,
+                    keys: &pass,
+                    salt,
+                };
+                p.states.lookup_covering_media(
+                    prompt,
+                    spec.last_image_end,
+                    &spec.digest_words,
+                    spec.delta,
+                    &|h| adapter.prefix_cached(h),
+                )
+            } else {
+                None
+            };
+            if found.is_none() {
+                if allow_media_fallback {
+                    return Ok(PrimeOutcome::FallbackExclusive);
+                }
+                return Err(bad(
+                    "scheduled cached-media turn lost its covering prefix and cannot cold-prefill image placeholders without image payloads",
+                ));
+            }
+            found
+        } else {
+            None
+        };
         {
             let p = self.paged_mut()?;
             p.turns.remove(&seq);
             p.spec.dfly2_lanes.remove(&seq);
-        }
-        if !warm && self.media_prefill.is_none() && tokens.contains(&super::engram::IMAGE_TOKEN) {
-            return Err(bad(
-                "cannot cold-prefill image placeholder tokens without image payloads",
-            ));
         }
         {
             let Inner {
@@ -2801,11 +3171,8 @@ impl Inner {
             p.saved.clear();
             p.lines.remove(&seq);
         }
-        let ends = self.grid.ends(0, tokens);
-        let pass = self.prompt_pass_keys(tokens, &ends)?;
         let nonce = rand::random::<u64>();
         let restore_budget = self.restore_budget();
-        let is_media_turn = self.media_prefill.is_some();
         let Inner {
             store,
             drafter,
@@ -2825,14 +3192,24 @@ impl Inner {
             keys: &pass,
             salt,
         };
-        let hit = if reuse && !warm {
+        let hit = if !warm && scheduled_media {
+            prechecked_media_hit.filter(|&(id, _)| p.states.get(id).is_some())
+        } else if reuse && !warm {
             let adapter = &p.adapter;
             p.states.prune(&|h| adapter.prefix_cached(h));
             p.states.lookup(prompt, &|h| adapter.prefix_cached(h))
         } else {
             None
         };
-        let skip_disk = if allow_disk {
+        if !warm && scheduled_media && hit.is_none() {
+            if allow_media_fallback {
+                return Ok(PrimeOutcome::FallbackExclusive);
+            }
+            return Err(bad(
+                "scheduled cached-media turn lost its covering prefix and cannot cold-prefill image placeholders without image payloads",
+            ));
+        }
+        let skip_disk = if allow_disk && !scheduled_media {
             p.disk.as_mut().is_some_and(Disk::take_skip)
         } else {
             true
@@ -2935,12 +3312,24 @@ impl Inner {
         };
         let expected = hit.map_or(if warm { cell_len } else { 0 }, |h| h.1);
         let cached = if plan.cached_prefix_len as usize != expected {
-            if !is_media_turn
-                && p.owners.get(seq).is_some_and(OwnerCell::is_media)
-                && tokens.contains(&super::engram::IMAGE_TOKEN)
+            if self.media_prefill.is_none()
+                && (scheduled_media
+                    || (p.owners.get(seq).is_some_and(OwnerCell::is_media)
+                        && tokens.contains(&super::engram::IMAGE_TOKEN)))
             {
+                if let Some(id) = from_disk {
+                    p.states.store_mut().drop_ram(id);
+                }
+                if !warm {
+                    let _ = p.adapter.reset_for_new_request(seq);
+                    p.owners.release(seq);
+                    p.owners.activate(seq, || new_cell(store, None))?;
+                }
+                if allow_media_fallback {
+                    return Ok(PrimeOutcome::FallbackExclusive);
+                }
                 return Err(bad(
-                    "cannot cold-prefill image placeholder tokens after losing live media prefix without image payloads",
+                    "cannot cold-prefill image placeholder tokens after losing live or cached media prefix without image payloads",
                 ));
             }
             if let Some(id) = from_disk {
@@ -3063,12 +3452,13 @@ impl Inner {
                 publish,
                 turn,
                 nonce,
+                last_published_id: None,
             },
         );
-        Ok(Prefix {
+        Ok(PrimeOutcome::Ready(Prefix {
             cached,
             suffix: tokens.len() - cached,
-        })
+        }))
     }
 
     /// The active owner's turn is over: with `reuse` its turn state
@@ -3087,12 +3477,14 @@ impl Inner {
             return;
         };
         p.spec.dfly2_lanes.remove(&seq);
-        if reuse && plan.publish {
-            publish_turn(p, seq, &mut plan, state_budget);
-        }
-        if let Some(disk) = p.disk.as_mut() {
-            disk.close(seq);
-        }
+        let final_id = if reuse && plan.publish {
+            publish_turn(p, seq, &mut plan, state_budget).or(plan.last_published_id)
+        } else {
+            None
+        };
+        let expedite = final_id.filter(|_| {
+            !cfg!(any(test, feature = "test-hooks")) && super::cuda_forward::cuda_fast_enabled()
+        });
         let Paged {
             disk,
             states,
@@ -3100,6 +3492,11 @@ impl Inner {
             ..
         } = p;
         if let Some(disk) = disk.as_mut() {
+            disk.drops(states.dropped());
+            if let Some(id) = expedite {
+                disk.expedite_point(id);
+            }
+            disk.close(seq);
             disk.step_now(states.store_mut(), &mut PoolBlocks(adapter));
         }
     }
@@ -3113,6 +3510,10 @@ impl Inner {
             let _ = p.adapter.release_request_for(seq);
             p.turns.remove(&seq);
             p.lines.remove(&seq);
+            p.media_specs.remove(&seq);
+            if let Some(disk) = p.disk.as_mut() {
+                disk.close(seq);
+            }
             p.spec.open.remove(&seq);
             p.spec.dfly2_lanes.remove(&seq);
             p.saved.clear();
@@ -3133,6 +3534,10 @@ impl Inner {
             if let Some(seq) = p.owners.active() {
                 p.turns.remove(&seq);
                 p.lines.remove(&seq);
+                p.media_specs.remove(&seq);
+                if let Some(disk) = p.disk.as_mut() {
+                    disk.close(seq);
+                }
                 p.spec.open.remove(&seq);
                 self.fresh_row(seq)?;
             }
@@ -3149,6 +3554,7 @@ impl Inner {
         }
         p.turns.clear();
         p.lines.clear();
+        p.media_specs.clear();
         p.saved.clear();
         p.spec.open.clear();
         p.spec.dfly2_lanes.clear();
@@ -3338,47 +3744,72 @@ impl Inner {
         params: &ChatParams,
         rng: &mut dyn Rng,
     ) -> Result<DsparkProposal> {
-        let _scope = stats::DeferScope::enter();
-        let mut out = empty_proposal();
-        let target = params.sampling_config.unwrap_or_default();
-        let greedy = crate::sampling::is_greedy_temperature(target.temperature.unwrap_or(1.0));
-        let cfg = crate::engine::mtp_decode::mtp_draft_sampling_config(target);
-        let mut tok = MxArray::from_uint32(&[anchor], &[1])?;
-        let mut step_ids: Vec<MxArray> = Vec::with_capacity(n);
-        let mut step_dists: Vec<MxArray> = Vec::new();
-        for step in 0..n {
-            let emb = self.store.model.weights().token_embd().rows(&tok)?;
-            let (next, logits) = self.draft_row_lazy_with_persist(seq, &h, &emb, step + 1 < n)?;
-            let logits = logits.reshape(&[-1])?;
-            let (id, dist) = if greedy {
-                (logits.argmax(-1, None)?.astype(DType::Int32)?, None)
-            } else {
-                let dist = crate::sampling::sampling_distribution(&logits, Some(cfg))?
-                    .astype(DType::Float32)?;
-                let id = crate::sampling::sample_dense_distribution_array(&dist, &mut *rng)?;
-                (id, Some(dist))
-            };
-            let id_1d = id.reshape(&[1])?;
-            if let Some(d) = dist {
-                step_dists.push(d);
+        let rb = if self.drafter.as_mtp().is_some_and(|m| m.cuda_fast_active()) {
+            self.paged()
+                .ok()
+                .and_then(|p| p.owners.get(seq))
+                .and_then(OwnerCell::draft)
+                .map(|d| DraftRollback::capture_for_proposal(d, n))
+        } else {
+            None
+        };
+        let res: Result<DsparkProposal> = (|| {
+            let _scope = stats::DeferScope::enter();
+            let mut out = empty_proposal();
+            let target = params.sampling_config.unwrap_or_default();
+            let greedy = crate::sampling::is_greedy_temperature(target.temperature.unwrap_or(1.0));
+            let cfg = crate::engine::mtp_decode::mtp_draft_sampling_config(target);
+            let mut tok = MxArray::from_uint32(&[anchor], &[1])?;
+            let mut step_ids: Vec<MxArray> = Vec::with_capacity(n);
+            let mut step_dists: Vec<MxArray> = Vec::new();
+            for step in 0..n {
+                let emb = self.store.model.weights().token_embd().rows(&tok)?;
+                let (next, logits) =
+                    self.draft_row_lazy_with_persist(seq, &h, &emb, step + 1 < n)?;
+                let logits = logits.reshape(&[-1])?;
+                let (id, dist) = if greedy {
+                    (logits.argmax(-1, None)?.astype(DType::Int32)?, None)
+                } else {
+                    let dist = crate::sampling::sampling_distribution(&logits, Some(cfg))?
+                        .astype(DType::Float32)?;
+                    let id = crate::sampling::sample_dense_distribution_array(&dist, &mut *rng)?;
+                    (id, Some(dist))
+                };
+                let id_1d = id.reshape(&[1])?;
+                if let Some(d) = dist {
+                    step_dists.push(d);
+                }
+                if step + 1 < n {
+                    tok = id_1d.clone();
+                    h = next;
+                }
+                step_ids.push(id_1d);
             }
-            if step + 1 < n {
-                tok = id_1d.clone();
-                h = next;
+            let mut eval_targets: Vec<&MxArray> =
+                Vec::with_capacity(step_ids.len() + step_dists.len());
+            eval_targets.extend(step_ids.iter());
+            eval_targets.extend(step_dists.iter());
+            stats::eval(&eval_targets, "hy_v4_flash MTP proposal")?;
+            for id in &step_ids {
+                let v = id.item_at_int32(0)?;
+                u32::try_from(v).map_err(|_| bad(format!("draft id {v}")))?;
+                out.draft_ids.push(v);
             }
-            step_ids.push(id_1d);
+            out.draft_dists = step_dists;
+            Ok(out)
+        })();
+        if res.is_err() {
+            if let Some(rb) = rb
+                && let Ok(p) = self.paged_mut()
+                && let Some(d) = p.owners.get_mut(seq).and_then(OwnerCell::draft_mut)
+            {
+                crate::array::synchronize();
+                rb.restore(d);
+            }
+        } else {
+            drop(rb);
         }
-        let mut eval_targets: Vec<&MxArray> = Vec::with_capacity(step_ids.len() + step_dists.len());
-        eval_targets.extend(step_ids.iter());
-        eval_targets.extend(step_dists.iter());
-        stats::eval(&eval_targets, "hy_v4_flash MTP proposal")?;
-        for id in &step_ids {
-            let v = id.item_at_int32(0)?;
-            u32::try_from(v).map_err(|_| bad(format!("draft id {v}")))?;
-            out.draft_ids.push(v);
-        }
-        out.draft_dists = step_dists;
-        Ok(out)
+        res
     }
 
     /// Batched MTP proposals across all eligible lanes: shares `embed_tokens`,
@@ -3535,6 +3966,24 @@ impl Inner {
             }
         };
 
+        // Hold pre-proposal materialized GPU handles across the entire
+        // multi-depth loop and final `stats::eval` so any late eval failure
+        // restores every lane's committed draft state instead of leaving
+        // poisoned unevaluated handles behind.
+        let rollbacks: Vec<Option<DraftRollback>> =
+            if self.drafter.as_mtp().is_some_and(|m| m.cuda_fast_active()) {
+                cells
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (_, cell))| {
+                        cell.draft()
+                            .map(|d| DraftRollback::capture_for_proposal(d, active[idx].grant))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
         let run_res: Result<()> = (|| {
             let tp_mtp = stats::prof_start();
             let _scope = stats::DeferScope::enter();
@@ -3677,6 +4126,17 @@ impl Inner {
             stats::prof_end(stats::Phase::Mtp, tp_mtp, &[])?;
             Ok(())
         })();
+
+        if run_res.is_err() && !rollbacks.is_empty() {
+            crate::array::synchronize();
+            for ((_, cell), rb) in cells.iter_mut().zip(rollbacks) {
+                if let (Some(d), Some(rb)) = (cell.draft_mut(), rb) {
+                    rb.restore(d);
+                }
+            }
+        } else {
+            drop(rollbacks);
+        }
 
         if let Ok(p) = self.paged_mut() {
             for (seq, cell) in cells {
@@ -4668,6 +5128,11 @@ pub struct Prefix {
     pub suffix: usize,
 }
 
+enum PrimeOutcome {
+    Ready(Prefix),
+    FallbackExclusive,
+}
+
 impl PagedPrefix for Prefix {
     fn effective_cached_prefix_len(&self) -> usize {
         self.cached
@@ -4873,6 +5338,269 @@ impl HybridSchedulerBackend for Inner {
         self.drafter.is_dfly2()
     }
 
+    fn scheduled_prefix_probe_for(&self, seq: SeqId, tokens: &[u32], cache_salt: u64) -> u32 {
+        if let Some(spec) = self.paged.as_ref().and_then(|p| p.media_specs.get(&seq)) {
+            return self
+                .probe_stored_media_ram(tokens, cache_salt, spec)
+                .map_or(0, |depth| depth as u32);
+        }
+        self.scheduled_prefix_probe(tokens, cache_salt)
+    }
+
+    fn supports_scheduled_cached_media(&self) -> bool {
+        self.vision.available() && self.paged.is_some()
+    }
+
+    fn cached_media_digest_limit(
+        &self,
+        owner_seq: Option<SeqId>,
+        is_continue: bool,
+        last_message_has_images: bool,
+        cache_salt: u64,
+    ) -> Option<CachedMediaDigestLimits> {
+        if !self.vision.available() {
+            return None;
+        }
+        let p = self.paged.as_ref()?;
+        if is_continue && last_message_has_images {
+            return None;
+        }
+        let has_owner_live = owner_seq.is_some_and(|seq| {
+            p.adapter.is_live_for_continue_for(seq)
+                && p.adapter.request_cache_salt_for(seq) == Some(cache_salt)
+                && p.owners.get(seq).is_some_and(OwnerCell::is_media)
+        });
+        let has_ram_media = !is_continue && p.states.has_ram_media_prefix(cache_salt);
+        (has_owner_live || has_ram_media).then_some(CachedMediaDigestLimits {
+            max_images: super::media::MAX_MEDIA_DIGESTS,
+            max_bytes_per_image: crate::vision::validate::MAX_IMAGE_BYTES,
+            max_total_bytes: super::media::MAX_MEDIA_DIGESTS
+                .saturating_mul(crate::vision::validate::MAX_IMAGE_BYTES),
+        })
+    }
+
+    fn live_media_prefix_compatible(&self, seq: SeqId, tokens: &[u32], cache_salt: u64) -> bool {
+        let Some(p) = self.paged.as_ref() else {
+            return false;
+        };
+        if !p.adapter.is_live_for_continue_for(seq)
+            || p.adapter.request_cache_salt_for(seq) != Some(cache_salt)
+        {
+            return false;
+        }
+        let Some(cell) = p.owners.get(seq) else {
+            return false;
+        };
+        let cell_len = cell.len();
+        let live = p.live_tokens(seq);
+        if cell_len == 0
+            || live.len() != cell_len
+            || tokens.len() <= cell_len
+            || !tokens.starts_with(live)
+        {
+            return false;
+        }
+        match p.media_specs.get(&seq) {
+            Some(spec) => {
+                cell.media_digests() == spec.digest_words.as_slice()
+                    && cell.rope_delta() == spec.delta
+                    && cell_len >= spec.last_image_end
+            }
+            None => {
+                cell.is_media()
+                    && cell_len >= cell.media_prompt_len()
+                    && !tokens[cell_len..].contains(&super::engram::IMAGE_TOKEN)
+            }
+        }
+    }
+
+    fn may_admit_cached_media(
+        &self,
+        owner_seq: Option<SeqId>,
+        is_continue: bool,
+        cache_salt: u64,
+        raw_digests: &[crate::engine::cache::ImageCacheDigest],
+    ) -> bool {
+        if !self.vision.available()
+            || raw_digests.is_empty()
+            || raw_digests.len() > super::media::MAX_MEDIA_DIGESTS
+        {
+            return false;
+        }
+        let Some(p) = self.paged.as_ref() else {
+            return false;
+        };
+        let owner_live_digests = owner_seq.and_then(|seq| {
+            if !p.adapter.is_live_for_continue_for(seq)
+                || p.adapter.request_cache_salt_for(seq) != Some(cache_salt)
+            {
+                return None;
+            }
+            let cell = p.owners.get(seq)?;
+            cell.is_media().then(|| cell.media_digests())
+        });
+        let has_ram_media = !is_continue && p.states.has_ram_media_prefix(cache_salt);
+        if owner_live_digests.is_none() && !has_ram_media {
+            return false;
+        }
+        let Some(digests) = super::media::digest_words(raw_digests) else {
+            return false;
+        };
+        if owner_live_digests == Some(digests.as_slice()) {
+            return true;
+        }
+        has_ram_media && p.states.has_matching_media_ram(&digests, cache_salt)
+    }
+
+    fn try_prepare_cached_media_turn(
+        &mut self,
+        seq: SeqId,
+        admitted: &mut crate::engine::session::AdmittedPagedTurn,
+        streaming: bool,
+    ) -> Result<bool> {
+        if admitted.images.is_empty()
+            || !admitted.audio.is_empty()
+            || !admitted.params.reuse_cache
+            || self.paged.is_none()
+        {
+            return Ok(false);
+        }
+        let Some(cfg) = self.vision.config().cloned() else {
+            return Ok(false);
+        };
+        let Ok(plans) = super::media::plan_images_header_only(&admitted.images, &cfg) else {
+            return Ok(false);
+        };
+        let counts: Vec<usize> = plans.iter().map(|p| p.token_count).collect();
+        let Ok(expanded_tokens) = super::media::expand_image_tokens(&admitted.tokens, &counts)
+        else {
+            return Ok(false);
+        };
+        let Ok(runs) = super::media::find_image_runs(&expanded_tokens, &counts) else {
+            return Ok(false);
+        };
+        let last_image_end = runs.last().map_or(0, |&(_, end)| end);
+        if last_image_end == 0 {
+            return Ok(false);
+        }
+        let Ok((_, delta)) = super::media::build_mrope_positions(&expanded_tokens, &plans, &runs)
+        else {
+            return Ok(false);
+        };
+        let raw_digests: Vec<crate::engine::cache::ImageCacheDigest> =
+            plans.iter().map(|p| p.digest).collect();
+        let Some(digest_words) = super::media::digest_words(&raw_digests) else {
+            return Ok(false);
+        };
+        let effective_window = self.store.ctx.min(u32::MAX as usize) as u32;
+        let Ok(max_output) = crate::engine::scheduler::context_output_budget(
+            expanded_tokens.len(),
+            effective_window,
+        ) else {
+            return Ok(false);
+        };
+        let clamped_max_new = admitted
+            .params
+            .max_new_tokens
+            .min(i32::try_from(max_output).unwrap_or(i32::MAX));
+        let spec = ScheduledMediaSpec {
+            plans,
+            runs,
+            digest_words,
+            delta,
+            last_image_end,
+        };
+        let Some(cached_depth) = self.probe_covering_media_prefix(
+            seq,
+            &expanded_tokens,
+            admitted.params.cache_salt,
+            &spec,
+        ) else {
+            return Ok(false);
+        };
+        if cached_depth < spec.last_image_end {
+            return Ok(false);
+        }
+        admitted.tokens = expanded_tokens;
+        admitted.images.clear();
+        admitted.params.max_new_tokens = clamped_max_new;
+        admitted.config.max_new_tokens = Some(clamped_max_new);
+        admitted.plan = crate::engine::plan::TurnPlan::resolve(
+            crate::engine::backend::ChatBackend::execution_plan(self),
+            crate::engine::plan::TurnRequest {
+                is_delta: false,
+                input_media: crate::engine::plan::MediaCapabilities::NONE,
+                context_media: crate::engine::plan::MediaCapabilities::IMAGES,
+                speculative_requested: admitted.params.enable_mtp,
+                streaming,
+            },
+        );
+        if let Some(p) = self.paged.as_mut() {
+            p.media_specs.insert(seq, spec);
+        }
+        Ok(true)
+    }
+
+    fn seq_preemptible(&self, seq: SeqId) -> bool {
+        self.paged.as_ref().is_none_or(|p| {
+            !p.media_specs.contains_key(&seq) && !p.owners.get(seq).is_some_and(OwnerCell::is_media)
+        })
+    }
+
+    fn clear_scheduled_media_spec(&mut self, seq: SeqId) {
+        if let Some(p) = self.paged.as_mut() {
+            p.media_specs.remove(&seq);
+        }
+    }
+
+    fn cached_media_prefix_ready(
+        &self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        reuse_cache: bool,
+        cache_salt: u64,
+        _contended: bool,
+    ) -> bool {
+        if let Some(spec) = self.paged.as_ref().and_then(|p| p.media_specs.get(&seq_id)) {
+            return reuse_cache
+                && self
+                    .probe_covering_media_prefix(seq_id, tokens, cache_salt, spec)
+                    .is_some();
+        }
+        if tokens.contains(&super::engram::IMAGE_TOKEN) {
+            return reuse_cache && self.live_media_prefix_compatible(seq_id, tokens, cache_salt);
+        }
+        true
+    }
+
+    fn prepare_cached_media_prefix(
+        &mut self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        _owner_history: &[u32],
+        reuse_cache: bool,
+        cache_salt: u64,
+        _block_size: u32,
+        _contended: bool,
+    ) -> Result<CachedMediaPrefixOutcome<Self::PrefixState, Self::RestoreTicket>> {
+        let created_table = self
+            .paged
+            .as_ref()
+            .is_some_and(|p| p.adapter.block_table_for(seq_id).is_none());
+        self.activate_paged_seq(seq_id)?;
+        match self.prime_inner(tokens, reuse_cache, cache_salt, false, true)? {
+            PrimeOutcome::Ready(prefix) => Ok(CachedMediaPrefixOutcome::Admission(
+                ScheduledPrefixAdmission::Ready(prefix),
+            )),
+            PrimeOutcome::FallbackExclusive => {
+                if created_table && let Some(p) = self.paged.as_mut() {
+                    let _ = p.adapter.release_request_for(seq_id);
+                }
+                Ok(CachedMediaPrefixOutcome::FallbackExclusive)
+            }
+        }
+    }
+
     /// The owner speculates from its prefill when its draft stands settled
     /// at `position` (for native MTP) or its paged cell matches `position`
     /// (for DFly2, registering the lane so the final prefill slice captures
@@ -5023,7 +5751,10 @@ impl HybridSchedulerBackend for Inner {
     /// state, or its abort or release, which drop it.
     fn scheduled_turn_closed(&mut self, seq: SeqId) {
         let edge = match self.paged.as_mut() {
-            Some(p) => p.busy.closed(seq),
+            Some(p) => {
+                p.media_specs.remove(&seq);
+                p.busy.closed(seq)
+            }
             None => return,
         };
         self.busy_edge(edge);
@@ -5034,6 +5765,7 @@ impl HybridSchedulerBackend for Inner {
             return Ok(());
         };
         p.turns.remove(&seq);
+        p.media_specs.remove(&seq);
         p.spec.open.remove(&seq);
         p.spec.dfly2_lanes.remove(&seq);
         if let Some(disk) = p.disk.as_mut() {
@@ -5050,7 +5782,14 @@ impl HybridSchedulerBackend for Inner {
     }
 
     fn tick_state_disk(&mut self, _: crate::models::qwen3_5::dflash2_state::disk::Tick) -> bool {
-        self.paged.as_mut().is_some_and(Paged::top_up_disk)
+        let Some(p) = self.paged.as_mut() else {
+            return false;
+        };
+        if defer_active_disk_top_up(p) {
+            p.poll_disk_landings()
+        } else {
+            p.top_up_disk()
+        }
     }
 
     fn scheduler_prefill_slice_tokens(&self) -> u32 {
@@ -5257,6 +5996,7 @@ impl HybridSchedulerBackend for Inner {
             store.model.clear_prefill_engram_for_prompt(&t.prompt);
         }
         p.lines.remove(&seq);
+        p.media_specs.remove(&seq);
         p.spec.open.remove(&seq);
         p.spec.dfly2_lanes.remove(&seq);
         if let Some(disk) = p.disk.as_mut() {
@@ -5277,6 +6017,7 @@ impl HybridSchedulerBackend for Inner {
             store.model.clear_prefill_engram_for_prompt(&t.prompt);
         }
         p.lines.remove(&seq);
+        p.media_specs.remove(&seq);
         p.spec.open.remove(&seq);
         p.spec.dfly2_lanes.remove(&seq);
         if let Some(disk) = p.disk.as_mut() {
@@ -5289,11 +6030,15 @@ impl HybridSchedulerBackend for Inner {
     }
 
     /// The wave, then the disk's pass (Flash Next `top_up_disk` after a
-    /// batched step).
+    /// batched step; non-blocking landing poll while active on live CUDA fast mode).
     fn run_paged_decode_step_batched(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
         let out = self.decode_rows(rows);
         if let Some(p) = self.paged.as_mut() {
-            p.top_up_disk();
+            if defer_active_disk_top_up(p) {
+                p.poll_disk_landings();
+            } else {
+                p.top_up_disk();
+            }
         }
         out
     }

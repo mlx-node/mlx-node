@@ -55,7 +55,6 @@ mod tests_mtp;
 mod tests_owner;
 mod tests_paged;
 mod tests_persist;
-#[cfg(target_os = "macos")]
 mod tests_pool;
 mod tests_prefill;
 mod tests_prefix_state;

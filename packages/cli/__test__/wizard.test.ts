@@ -280,6 +280,7 @@ describe('runFirstRunWizard', () => {
           '-o',
           join(MODELS_DIR, 'hy4-flash-gguf-spark-4bit'),
         ],
+        ['-m', 'AngelSlim/Hy4-flash-DFly2-B6', '--complete', '-o', join(MODELS_DIR, 'hy4-flash-dfly2-b6')],
       ]);
 
       const err = await runFirstRunWizard({
@@ -294,7 +295,7 @@ describe('runFirstRunWizard', () => {
       if (!(err instanceof Error)) return;
       expect(err.message).toContain('Hy4-flash-SPARK-4Bit.gguf');
       expect(err.message).not.toContain('*Q4_K_M*');
-      expect(err.message).not.toContain('AngelSlim/Hy4-flash-DFly2-B6');
+      expect(err.message).toContain('AngelSlim/Hy4-flash-DFly2-B6');
       expect(err.message).toContain('RadixArk/Qwen4-35B-A3B-NVFP4');
       expect(err.message).toContain('RadixArk/Qwen4-35B-A3B-Dflash2');
       expect(err.message).toContain('unsloth/Qwen3.8-Flash-Next-GGUF');

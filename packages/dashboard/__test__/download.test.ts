@@ -462,7 +462,7 @@ const SLUG_OTHER = catalogBuildSlug(BUILD_OTHER);
 const DRAFT_SLUG = catalogDraftSlug(QWEN38_DFLASH2);
 /** The folder of the auto-installed Inkling-2-Mini DFlash2 draft. */
 const INKLING_DRAFT_SLUG = catalogDraftSlug(INKLING2_DFLASH2);
-/** The folder of the auto-installed Hy4-flash DFly2-B6 draft (darwin-only). */
+/** The folder of the auto-installed Hy4-flash DFly2-B6 draft. */
 const HY4_DRAFT_SLUG = catalogDraftSlug(HY4_FLASH_DFLY2_B6);
 /**
  * The `Qwen/Qwen3.8-27B` base-model repo {@link BUILD}'s `assetsRepo` names for

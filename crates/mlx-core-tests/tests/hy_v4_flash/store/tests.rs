@@ -1321,6 +1321,7 @@ fn real_store_admits_at_load() {
         extra_fixed_bytes: 0,
         chunk_cap: None,
         lanes: LANES_MAX,
+        serial: false,
         plan: CachePlan::AdmitWith(Limits::default()),
         max_memory: None,
         direct: DirectMode::Off,

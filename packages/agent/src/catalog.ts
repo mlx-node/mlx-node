@@ -432,9 +432,9 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
       },
     ],
     // Shared AngelSlim DFly2-B6 draft pairs with Hy4-flash on macOS Metal and
-    // takes precedence over the inline MTP head; downloaded alongside any darwin
-    // build install (Windows/Linux CUDA SPARK builds use inline MTP-3).
-    draft: { ...HY4_FLASH_DFLY2_B6, autoInstall: true, platforms: ['darwin'] },
+    // Windows/Linux CUDA (SPARK) builds and takes precedence over the inline MTP
+    // head; downloaded alongside any Hy4-flash build install.
+    draft: { ...HY4_FLASH_DFLY2_B6, autoInstall: true },
   },
   {
     label: 'Gemma-4-12B',
