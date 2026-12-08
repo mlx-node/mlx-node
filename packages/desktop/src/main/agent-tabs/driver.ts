@@ -116,7 +116,7 @@ export interface OpControl {
   gate(): 'stopped' | 'user-control' | null;
   /** The input reached the page; from now on the op finishes. */
   acted(): void;
-  /** The user took over after the input: settle for at most a second. */
+  /** Stop or a Take over came since the op began, Hand back or not: its waits after the input last a second at most. */
   hurried(): boolean;
   /** What the agent is doing, for the agent bar. */
   action(verb: AgentActionVerb, target: string | null): void;
@@ -140,6 +140,8 @@ export interface Driver {
    * them, else `timeout`, which says so when the input went.
    */
   overdue(control: OpControl): AgentTabReply;
+  /** Stop or a Take over may have crossed the running op: a wait after its input that is under way ends in a second. */
+  hurry(): void;
   /** A CDP event of the guest. */
   message(method: string, params: unknown): void;
   /** The main frame started a new document. */
@@ -443,6 +445,8 @@ export function createDriver(deps: DriverDeps): Driver {
   let stopsAtNavigation = 0;
   let navigationWaiters: Array<() => void> = [];
   let loadWaiters: Array<() => void> = [];
+  /** Cuts each wait under way to {@link HURRIED_SETTLE_MS} once its op is hurried. */
+  const hurries = new Set<() => void>();
   let highlightTimer: ReturnType<typeof setTimeout> | null = null;
   /** The running op's input went out. One op runs at a time: the tab manager starts the next once this one ends. */
   let inputSent = false;
@@ -552,21 +556,34 @@ export function createDriver(deps: DriverDeps): Driver {
     for (const resolve of list) resolve();
   }
 
-  function waitFor(kind: 'navigation' | 'load', ms: number): Promise<boolean> {
+  /** True once `wake` comes, false after `ms`, or a second after Stop or a Take over crosses the op. */
+  function waitFor(wake: 'navigation' | 'load' | Promise<unknown>, ms: number, control: OpControl): Promise<boolean> {
     return new Promise((resolve) => {
       if (ms <= 0) {
         resolve(false);
         return;
       }
       let done = false;
+      let until = Date.now() + ms;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const finish = (value: boolean): void => {
         if (done) return;
         done = true;
         clearTimeout(timer);
+        hurries.delete(cut);
         resolve(value);
       };
-      const timer = setTimeout(() => finish(false), ms);
-      (kind === 'navigation' ? navigationWaiters : loadWaiters).push(() => finish(true));
+      const cut = (): void => {
+        if (!control.hurried() || until - Date.now() <= HURRIED_SETTLE_MS) return;
+        until = Date.now() + HURRIED_SETTLE_MS;
+        clearTimeout(timer);
+        timer = setTimeout(() => finish(false), HURRIED_SETTLE_MS);
+      };
+      timer = setTimeout(() => finish(false), ms);
+      hurries.add(cut);
+      if (wake === 'navigation') navigationWaiters.push(() => finish(true));
+      else if (wake === 'load') loadWaiters.push(() => finish(true));
+      else void wake.then(() => finish(true));
     });
   }
 
@@ -625,9 +642,11 @@ export function createDriver(deps: DriverDeps): Driver {
   async function settle(from: number, control: OpControl): Promise<void> {
     const end = (): number =>
       control.hurried() ? Math.min(left(control), HURRIED_SETTLE_MS) : Math.max(0, left(control) - 500);
-    if (navigations === from) await waitFor('navigation', Math.min(NAVIGATION_START_MS, end()));
+    if (navigations === from) await waitFor('navigation', Math.min(NAVIGATION_START_MS, end()), control);
     if (navigations !== from) {
-      if (stops === stopsAtNavigation || page.loading()) await waitFor('load', Math.min(LOAD_WAIT_MS, end()));
+      if (stops === stopsAtNavigation || page.loading()) {
+        await waitFor('load', Math.min(LOAD_WAIT_MS, end()), control);
+      }
       return;
     }
     await quiet(Math.min(QUIET_CAP_MS, end()));
@@ -836,7 +855,8 @@ export function createDriver(deps: DriverDeps): Driver {
       () => null,
       (error: unknown) => error,
     );
-    const outcome = await Promise.race([load, sleep(Math.min(LOAD_WAIT_MS, left(control) - 1_000)).then(() => 'slow')]);
+    const loaded = await waitFor(load, Math.min(LOAD_WAIT_MS, left(control) - 1_000), control);
+    const outcome = loaded ? await load : 'slow';
     if (blockedWhy !== null) return fail('blocked', blockReason(blockedWhy), from);
     if (outcome !== null && outcome !== 'slow') {
       const code = netError(outcome);
@@ -1213,6 +1233,9 @@ export function createDriver(deps: DriverDeps): Driver {
     overdue(control) {
       const late = opFrom === null ? null : overtaken(opFrom, control);
       return late ?? fail('timeout', inputSent ? SENT_TIMEOUT_REASON : null, null);
+    },
+    hurry() {
+      for (const cut of hurries) cut();
     },
     message(method, params) {
       const p = (params ?? {}) as Record<string, unknown>;

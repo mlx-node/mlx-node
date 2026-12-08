@@ -381,6 +381,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     // What the page did before the user took the tab and while they had it is never told to the agent.
     if ((before === 'user') !== (tab.owners.state === 'user')) tab.bound?.driver.dropEvents();
     if (tab.owners.state === 'idle' || tab.owners.state === 'stopped') tab.bound?.driver.hideHighlight();
+    tab.bound?.driver.hurry();
     sendState(tab);
   }
 
@@ -580,7 +581,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         turn.acted = true;
       },
       hurried() {
-        return tab.owners.state === 'user';
+        return gate() !== null;
       },
       action(verb, target) {
         tab.action = { verb, target: target === null || target === '' ? null : cut(target, ACTION_TARGET_MAX_CHARS) };
