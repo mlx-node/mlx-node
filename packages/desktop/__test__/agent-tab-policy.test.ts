@@ -476,9 +476,10 @@ describe('screenshot of a covered tab', () => {
 
 /**
  * A debugger like {@link fakeCdp} whose answers the test can hold: `hold(match)` keeps the next command `match` takes
- * until the returned release runs. Each page agent install is a new document.
+ * until the returned release runs. Each page agent install is a new document. A real key's focus check finds the
+ * element `keyTarget` (an object id, or null for none) with the shadow roots `shadowRoots`.
  */
-function heldCdp(answers: { hits?: unknown } = {}) {
+function heldCdp(answers: { hits?: unknown; keyTarget?: string | null; shadowRoots?: string[] } = {}) {
   const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
   const holds: Array<{ match: (method: string, params: Record<string, unknown>) => boolean; until: Promise<void> }> =
     [];
@@ -491,6 +492,9 @@ function heldCdp(answers: { hits?: unknown } = {}) {
       return { cssVisualViewport: { pageX: 0, pageY: 0, clientWidth: 1000, clientHeight: 800 } };
     }
     if (method === 'Page.captureScreenshot') return { data: 'AAAA' };
+    if (method === 'DOM.describeNode') {
+      return { node: { shadowRoots: (answers.shadowRoots ?? []).map((type) => ({ shadowRootType: type })) } };
+    }
     if (method !== 'Runtime.evaluate') return {};
     const expression = String(params.expression);
     if (expression.includes('globalThis.__mlx =')) {
@@ -503,6 +507,10 @@ function heldCdp(answers: { hits?: unknown } = {}) {
     if (expression.startsWith('__mlx.hits(')) return { result: { value: answers.hits ?? point } };
     if (expression.startsWith('__mlx.type(')) {
       return { result: { value: { ok: true, picked: null, target: { role: 'textbox', name: 'Search' } } } };
+    }
+    if (expression === '__mlx.keyTarget()') {
+      const id = answers.keyTarget === undefined ? 'focus-1' : answers.keyTarget;
+      return id === null ? { result: { value: null } } : { result: { objectId: id } };
     }
     return { result: { value: null } };
   };
@@ -767,6 +775,51 @@ describe('a key checks again right before it goes', () => {
       'keyUp',
     ]);
     expect(keyDone).toHaveBeenCalledWith('f-1');
+  });
+});
+
+describe('a real key goes only to a document of the page itself', () => {
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+  const typeEnter: AgentTabOp = { kind: 'type', ref: 3, text: 'cats', press: 'Enter', origin: 'https://example.com' };
+
+  it('presses no Enter when the focus stayed in a frame of another site after Hand back', async () => {
+    const { cdp, was } = heldCdp({ keyTarget: null });
+    const keyDone = vi.fn();
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const reply = await driver.run(press, fakeControl({ focus: async () => 'f-1', keyDone }));
+    expect(reply).toMatchObject({ ok: false, code: 'not-clickable', reason: null, walk: WALK });
+    expect(was('Input.dispatchKeyEvent')).toBe(false);
+    expect(keyDone).toHaveBeenCalledWith('f-1');
+  });
+
+  it('presses no Enter when the focus is inside a closed shadow root it cannot see into', async () => {
+    const { cdp, was } = heldCdp({ shadowRoots: ['closed'] });
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(press, fakeControl({ focus: async () => 'f-1' }))).toMatchObject({
+      ok: false,
+      code: 'not-clickable',
+    });
+    expect(was('Input.dispatchKeyEvent')).toBe(false);
+  });
+
+  it('types but presses no Enter when the focus is in a frame of another site, and says so', async () => {
+    const { cdp, was } = heldCdp({ keyTarget: null });
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(typeEnter, fakeControl({ next: 9, focus: async () => 'f-1' }))).toMatchObject({
+      ok: true,
+      page: { target: { ref: 3 }, pressed: null },
+    });
+    expect(was('Input.dispatchKeyEvent')).toBe(false);
+  });
+
+  it('presses Enter on a field of the page itself, a field with only its own shadow root', async () => {
+    const { cdp, sent } = heldCdp({ shadowRoots: ['user-agent'] });
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(press, fakeControl({ focus: async () => 'f-1' }))).toMatchObject({ ok: true });
+    expect(sent.filter((s) => s.method === 'Input.dispatchKeyEvent')).toHaveLength(2);
+    const check = sent.findIndex((s) => s.params.expression === '__mlx.keyTarget()');
+    expect(check).toBeGreaterThan(-1);
+    expect(check).toBeLessThan(sent.findIndex((s) => s.method === 'Input.dispatchKeyEvent'));
   });
 });
 

@@ -77,6 +77,11 @@ export interface PageAgent {
   hits(ref: number, x: number, y: number, next: number): PointResult;
   type(ref: number, text: string): TypeResult;
   pageKey(key: PageKey): { done: 'focus' | 'submit' | 'keys' };
+  /**
+   * The element a real key reaches, in this document or a frame of its own origin; null when the focus is in a frame
+   * or embed this world cannot read, which a real key would reach instead.
+   */
+  keyTarget(): Element | null;
   quiet(ms: number, cap: number): Promise<boolean>;
   html(): { html: string; text: string };
   info(): { visibility: string; hasFocus: boolean; vw: number; vh: number; dpr: number };
@@ -1014,6 +1019,26 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return active;
   }
 
+  function keyTarget(): Element | null {
+    const frames = new Set(['iframe', 'frame', 'object', 'embed', 'fencedframe', 'portal']);
+    let doc: Document = document;
+    for (let depth = 0; depth < 8; depth += 1) {
+      const active = deepActive(doc);
+      if (active === null) return null;
+      if (!frames.has(active.localName)) return active;
+      let inner: Document | null = null;
+      try {
+        inner = (active as HTMLIFrameElement).contentDocument ?? null;
+      } catch {
+        inner = null;
+      }
+      // `origin`, not `location.origin`: an about:blank frame has the page's origin and the location "null".
+      if (inner === null || inner.defaultView === null || inner.defaultView.origin !== win.origin) return null;
+      doc = inner;
+    }
+    return null;
+  }
+
   function isTextField(el: Element | null): el is HTMLInputElement {
     return el !== null && el.localName === 'input' && TEXT_INPUT_TYPES.has(inputType(el));
   }
@@ -1164,6 +1189,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     hits,
     type,
     pageKey,
+    keyTarget,
     quiet,
     html,
     info,

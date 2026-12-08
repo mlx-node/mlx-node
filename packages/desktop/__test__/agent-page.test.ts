@@ -471,6 +471,47 @@ describe('page agent type', () => {
   });
 });
 
+describe('page agent key target', () => {
+  /** A focused field in a frame document whose window has `origin`; the top window has https://example.com. */
+  function framed(origin: string) {
+    const p = page('<iframe title="f"></iframe>');
+    Object.defineProperty(p.win, 'origin', { value: 'https://example.com' });
+    const inner = new Window({ url: 'https://example.com/inner' });
+    inner.document.body.innerHTML = '<input id="in">';
+    Object.defineProperty(inner, 'origin', { value: origin });
+    const frame = p.q<HTMLIFrameElement>('iframe');
+    Object.defineProperty(frame, 'contentDocument', { value: inner.document });
+    (inner.document.querySelector('#in') as unknown as HTMLElement).focus();
+    frame.focus();
+    return { ...p, field: inner.document.querySelector('#in') as unknown as Element };
+  }
+
+  it('names the focused field of the page, through an open shadow root', () => {
+    const { agent, q } = page('<input id="a"><div id="h"></div>');
+    q('#a').focus();
+    expect(agent.keyTarget()).toBe(q('#a'));
+    const root = q('#h').attachShadow({ mode: 'open' });
+    root.innerHTML = '<input id="s">';
+    (root.querySelector('#s') as HTMLElement).focus();
+    expect(agent.keyTarget()).toBe(root.querySelector('#s'));
+  });
+
+  it('names none when the focus is in a frame or an embed it cannot read', () => {
+    const { agent, q } = page('<iframe title="x"></iframe><embed tabindex="0" type="application/pdf">');
+    q('iframe').focus();
+    expect(agent.keyTarget()).toBeNull();
+    q('embed').focus();
+    expect(agent.keyTarget()).toBeNull();
+  });
+
+  it('follows a frame of the same origin, and names none in a frame of another origin', () => {
+    const same = framed('https://example.com');
+    expect(same.agent.keyTarget()).toBe(same.field);
+    const other = framed('https://other.example');
+    expect(other.agent.keyTarget()).toBeNull();
+  });
+});
+
 describe('page agent keys', () => {
   it('moves focus on Tab and Shift+Tab', () => {
     const { agent, q, doc } = page('<input id="a"><a href="/x" id="b">x</a><button id="c">c</button>');

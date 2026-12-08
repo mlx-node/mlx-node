@@ -603,6 +603,29 @@ export function createDriver(deps: DriverDeps): Driver {
     }
   }
 
+  /**
+   * Whether a real key, which goes to the focused frame, stays in a document of the page's own origin: false when the
+   * focus is in another site's frame, inside a closed shadow root (where such a frame could be), or cannot be told.
+   */
+  async function keyStaysHere(): Promise<boolean> {
+    try {
+      const current = await ensureWorld();
+      const objectId = await evaluateIn(current.context, '__mlx.keyTarget()', { byValue: false });
+      if (typeof objectId !== 'string') return false;
+      try {
+        const described = await send<{ node?: { shadowRoots?: Array<{ shadowRootType?: string }> } }>(
+          'DOM.describeNode',
+          { objectId, depth: 0 },
+        );
+        return !(described.node?.shadowRoots ?? []).some((root) => root.shadowRootType === 'closed');
+      } finally {
+        void send('Runtime.releaseObject', { objectId }).catch(() => undefined);
+      }
+    } catch {
+      return false;
+    }
+  }
+
   /** Sends the key to the document of `hold`: null once it went, else why it did not. */
   async function key(name: BrowserKey, hold: Hold, control: OpControl): Promise<AgentTabErrorCode | null> {
     if (realKeyAllowed(name)) {
@@ -610,8 +633,10 @@ export function createDriver(deps: DriverDeps): Driver {
       const id = await control.focus();
       if (id !== null) {
         try {
+          const here = await keyStaysHere();
           const why = recheck(hold, control);
           if (why !== null) return why;
+          if (!here) return 'not-clickable';
           control.acted();
           for (const params of keyEvents(name)) await send('Input.dispatchKeyEvent', params);
         } finally {
@@ -840,7 +865,7 @@ export function createDriver(deps: DriverDeps): Driver {
     const at = navigations;
     const { doc } = await ensureWorld();
     const why = await key(name, { origin, doc, at }, control);
-    if (why === 'page-changed') return failWithList(why, null, from, control);
+    if (why === 'page-changed' || why === 'not-clickable') return failWithList(why, null, from, control);
     if (why !== null) return fail(why, null, from);
     await settle(at, control);
     return ok(from, await walk(control));
