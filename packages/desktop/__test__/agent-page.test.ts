@@ -462,12 +462,29 @@ describe('page agent point', () => {
     expect(agent.point(1, walked.next)).toMatchObject({ ok: true, target: { role: 'button', name: 'In' } });
   });
 
-  it('scrolls a target out of view to the middle first', () => {
+  it('measures a target out of view without scrolling; reveal scrolls it to the middle, where it is measured again', () => {
     const { agent, q, state } = page('<button data-box="10,2000,100,20">Far</button>');
     agent.walk(1);
     state.hit = q('button');
-    expect(agent.point(1, 2)).toMatchObject({ ok: true, x: 60, y: 310 });
+    expect(agent.point(1, 2)).toEqual({
+      ok: false,
+      error: 'offscreen',
+      target: { role: 'button', name: 'Far' },
+      next: 2,
+    });
+    expect(state.revealed).toEqual([]);
+    agent.reveal(1);
     expect(state.revealed).toEqual([q('button')]);
+    expect(agent.point(1, 2, true)).toMatchObject({ ok: true, x: 60, y: 310 });
+  });
+
+  it('measures the part in view of a target taller than the view, once it was revealed', () => {
+    const { agent, q, state } = page('<div role="button" aria-label="Tall" data-box="10,-100,100,1200"></div>');
+    agent.walk(1);
+    state.hit = q('div');
+    expect(agent.point(1, 2)).toMatchObject({ ok: false, error: 'offscreen' });
+    expect(agent.point(1, 2, true)).toMatchObject({ ok: true, x: 60, y: 400 });
+    expect(state.revealed).toEqual([]);
   });
 });
 

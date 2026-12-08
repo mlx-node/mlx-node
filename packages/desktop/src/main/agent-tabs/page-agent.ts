@@ -61,7 +61,7 @@ export interface Target {
 export type PointResult =
   | { ok: true; x: number; y: number; target: Target; next: number }
   | { ok: false; error: 'gone'; next: number }
-  | { ok: false; error: 'hidden' | 'disabled'; target: Target; next: number }
+  | { ok: false; error: 'hidden' | 'disabled' | 'offscreen'; target: Target; next: number }
   | { ok: false; error: 'covered'; by: { ref: number } & Target; target: Target; next: number };
 
 export type TypeResult =
@@ -74,8 +74,14 @@ export interface PageAgent {
   doc: string;
   walk(next: number): { walk: Walk; next: number };
   el(ref: number): Element | null;
-  point(ref: number, next: number): PointResult;
-  /** As {@link point} at a point it gave, with no scroll: the target is still the element there. */
+  /**
+   * The point to click the target at, measured with no scroll: `offscreen` when it is not wholly in view, unless
+   * `revealed` (after {@link reveal}), which takes the middle of the part in view.
+   */
+  point(ref: number, next: number, revealed?: boolean): PointResult;
+  /** Scrolls the target to the middle of the view: a page write. False when the ref is gone. */
+  reveal(ref: number): boolean;
+  /** As {@link point} at a point it gave: the target is still the element there. */
   hits(ref: number, x: number, y: number, next: number): PointResult;
   type(ref: number, text: string): TypeResult;
   pageKey(key: PageKey): { done: 'focus' | 'submit' | 'keys' };
@@ -901,7 +907,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return hit;
   }
 
-  function point(ref: number, start: number): PointResult {
+  function point(ref: number, start: number, revealed = false): PointResult {
     next = Math.max(next, start);
     const el = find(ref);
     if (el === null) return { ok: false, error: 'gone', next };
@@ -915,25 +921,19 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     }
     if (!m.shown(el)) return { ok: false, error: 'hidden', target, next };
     const view = m.view(document);
-    let b = m.box(el);
-    let off = frameOffset(el);
-    const inView = (box: Box): boolean =>
-      box.left + off.x >= 0 &&
-      box.top + off.y >= 0 &&
-      box.left + off.x + box.width <= view.w &&
-      box.top + off.y + box.height <= view.h;
+    const b = m.box(el);
+    const off = frameOffset(el);
     if (b === null) return { ok: false, error: 'hidden', target, next };
-    if (!inView(b)) {
-      m.reveal(el);
-      b = m.box(el);
-      off = frameOffset(el);
-      if (b === null) return { ok: false, error: 'hidden', target, next };
-    }
-    const after = m.view(document);
+    const inView =
+      b.left + off.x >= 0 &&
+      b.top + off.y >= 0 &&
+      b.left + off.x + b.width <= view.w &&
+      b.top + off.y + b.height <= view.h;
+    if (!inView && !revealed) return { ok: false, error: 'offscreen', target, next };
     const left = Math.max(0, b.left + off.x);
     const top = Math.max(0, b.top + off.y);
-    const right = Math.min(after.w, b.left + off.x + b.width);
-    const bottom = Math.min(after.h, b.top + off.y + b.height);
+    const right = Math.min(view.w, b.left + off.x + b.width);
+    const bottom = Math.min(view.h, b.top + off.y + b.height);
     if (right <= left || bottom <= top) return { ok: false, error: 'hidden', target, next };
     return pointAt(el, target, (left + right) / 2, (top + bottom) / 2);
   }
@@ -947,6 +947,13 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     const cover = opaque ? hit : coverOf(hit);
     const by = { ref: assign(cover), ...targetOf(cover) };
     return { ok: false, error: 'covered', by, target, next };
+  }
+
+  function reveal(ref: number): boolean {
+    const el = find(ref);
+    if (el === null) return false;
+    m.reveal(el);
+    return true;
   }
 
   function hits(ref: number, x: number, y: number, start: number): PointResult {
@@ -1227,6 +1234,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     walk,
     el: find,
     point,
+    reveal,
     hits,
     type,
     pageKey,

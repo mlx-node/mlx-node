@@ -613,18 +613,19 @@ export function createDriver(deps: DriverDeps): Driver {
   /**
    * A page write. The debugger comes back and the world is found first; then the checks against `hold` (taken when
    * the op began) and the write go with nothing between. It never waits behind a recovery and never goes again into a
-   * new document.
+   * new document. `act`: the write is the op's act, not a step before it.
    */
   async function write<T>(
     expression: string,
     hold: { origin: string; at: number },
     control: OpControl,
+    act = true,
   ): Promise<{ wrote: T } | { why: AgentTabErrorCode }> {
     await cdp.ready();
     const current = await ensureWorld();
     const why = recheck({ ...hold, doc: current.doc }, control);
     if (why !== null) return { why };
-    control.acted();
+    if (act) control.acted();
     try {
       return { wrote: (await evaluateIn(current.context, expression, { now: true })) as T };
     } catch (error) {
@@ -817,17 +818,30 @@ export function createDriver(deps: DriverDeps): Driver {
     return failWithList('not-clickable', point.error, from, control);
   }
 
-  /** The checks before acting on a ref: issued, same site as the grant, still there; `doc` is the measured one. */
+  /**
+   * The checks before acting on a ref: issued, same site as the grant, still there; `doc` is the measured one. A
+   * target out of view is scrolled in as a checked page write, since a measure goes again after a recovery.
+   */
   async function aim(
     ref: number,
-    origin: string,
+    hold: { origin: string; at: number },
     from: Before,
     control: OpControl,
   ): Promise<AgentTabReply | { x: number; y: number; target: Target; doc: string }> {
     if (ref >= control.next) return failWithList('unknown-ref', null, from, control);
-    if (originOf(page.url()) !== origin) return failWithList('page-changed', null, from, control);
-    const point = await call<PointResult>(`__mlx.point(${ref}, ${control.next})`);
+    if (originOf(page.url()) !== hold.origin) return failWithList('page-changed', null, from, control);
+    let point = await call<PointResult>(`__mlx.point(${ref}, ${control.next})`);
     control.next = Math.max(control.next, point.next);
+    if (!point.ok && point.error === 'offscreen') {
+      const shown = await write(`__mlx.reveal(${ref})`, hold, control, false);
+      if ('why' in shown) {
+        return shown.why === 'page-changed'
+          ? failWithList(shown.why, null, from, control)
+          : fail(shown.why, null, from);
+      }
+      point = await call<PointResult>(`__mlx.point(${ref}, ${control.next}, true)`);
+      control.next = Math.max(control.next, point.next);
+    }
     if (!point.ok) return missed(point, from, control);
     if (world === null) return failWithList('page-changed', null, from, control);
     return { x: point.x, y: point.y, target: point.target, doc: world.doc };
@@ -837,7 +851,7 @@ export function createDriver(deps: DriverDeps): Driver {
     const from = before();
     control.action('click', null);
     const at = navigations;
-    const aimed = await aim(ref, origin, from, control);
+    const aimed = await aim(ref, { origin, at }, from, control);
     if ('ok' in aimed) return aimed;
     const hold: Hold = { origin, doc: aimed.doc, at };
     const refuse = (why: AgentTabErrorCode): Promise<AgentTabReply> | AgentTabReply => {

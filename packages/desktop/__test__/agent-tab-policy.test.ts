@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 
+import { Window } from 'happy-dom';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { readAgentTabReply } from '../../dashboard/src/chat/browser-host/reply.js';
@@ -24,9 +25,11 @@ import {
   KEY_ELSEWHERE_REASON,
   netError,
   type OpControl,
+  PAGE_CAPS,
 } from '../src/main/agent-tabs/driver.js';
 import { KEY_TABLE, keyEvents, pageKeyOf, realKeyAllowed } from '../src/main/agent-tabs/keys.js';
 import * as limits from '../src/main/agent-tabs/limits.js';
+import { type Measure, type PageAgent, pageAgent } from '../src/main/agent-tabs/page-agent.js';
 import {
   admit,
   type AgentTabMessage,
@@ -1097,6 +1100,101 @@ describe('a debugger that comes back', () => {
     const d = await detachable({ stayDetached: true });
     expect(await d.driver.run({ kind: 'scroll', direction: 'down' }, fakeControl())).toMatchObject({ ok: false });
     expect(d.wrote('__mlx.scroll(')).toBe(false);
+  });
+
+  /**
+   * A debugger over the real page agent on a happy-dom page with one button 2,000 px down, and over it the recovery of
+   * {@link debuggerCdp}: the test detaches it, and a recovery waits for the test's `started()`. A scroll into view
+   * moves the button to 300 px and is recorded in `revealed`.
+   */
+  async function offscreenButton() {
+    const win = new Window({ url: 'https://example.com/' });
+    win.document.body.innerHTML = '<button>Far</button>';
+    const button = win.document.querySelector('button') as unknown as Element;
+    let top = 2_000;
+    const revealed: Element[] = [];
+    const measure: Measure = {
+      box: () => ({ left: 10, top, width: 100, height: 20 }),
+      view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
+      shown: () => true,
+      cursor: () => 'auto',
+      at: () => button,
+      reveal: (el) => {
+        revealed.push(el);
+        top = 300;
+      },
+      scrolls: () => false,
+    };
+    let agent: PageAgent | null = null;
+    const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const command = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
+      sent.push({ method, params });
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method !== 'Runtime.evaluate') return {};
+      const expression = String(params.expression);
+      if (expression.includes('globalThis.__mlx =')) {
+        agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, PAGE_CAPS, measure);
+        return { result: { value: agent.doc } };
+      }
+      // oxlint-disable-next-line no-implied-eval -- runs MAIN's expression on the page agent, as the isolated world does.
+      const ran = new Function('__mlx', `return ${expression};`)(agent) as unknown;
+      const value = params.awaitPromise === true ? await ran : ran;
+      if (params.returnByValue === false) return { result: value === null ? { value: null } : { objectId: 'node-1' } };
+      return { result: { value } };
+    };
+    let attached = true;
+    let started: (() => void) | null = null;
+    const cdp = debuggerCdp(
+      {
+        attached: () => attached,
+        attach: () => {
+          attached = true;
+        },
+        command,
+      },
+      () => new Promise<void>((resolve) => (started = resolve)),
+    );
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const control = fakeControl();
+    expect(await driver.run(snapshot, control)).toMatchObject({ ok: true });
+    return {
+      driver,
+      sent,
+      revealed,
+      next: control.next,
+      detach: () => {
+        attached = false;
+      },
+      started: () => started,
+    };
+  }
+
+  const clickFar: AgentTabOp = { kind: 'click', ref: 1, origin: 'https://example.com' };
+
+  it('does not scroll an offscreen target into view when Take over lands while the debugger comes back', async () => {
+    const d = await offscreenButton();
+    d.detach();
+    let gate: 'user-control' | null = null;
+    const pending = d.driver.run(clickFar, fakeControl({ gate: () => gate, next: d.next }));
+    await vi.waitFor(() => expect(d.started()).not.toBeNull());
+    gate = 'user-control';
+    d.started()!();
+    expect(await pending).toMatchObject({ ok: false, code: 'user-control' });
+    expect(d.revealed).toEqual([]);
+    expect(d.sent.some((s) => s.params.type === 'mousePressed')).toBe(false);
+  });
+
+  it('scrolls an offscreen target into view as a checked page write, then presses where it went', async () => {
+    const d = await offscreenButton();
+    const reply = await d.driver.run(
+      clickFar,
+      fakeControl({ next: d.next, deadline: Date.now() + limits.OP_BUDGET_MS.act }),
+    );
+    expect(reply).toMatchObject({ ok: true, page: { target: { ref: 1, role: 'button', name: 'Far' } } });
+    expect(d.revealed).toHaveLength(1);
+    const press = d.sent.find((s) => s.params.type === 'mousePressed');
+    expect(press?.params).toMatchObject({ x: 60, y: 310 });
   });
 
   it('types into no other document when the checked one went away', async () => {
