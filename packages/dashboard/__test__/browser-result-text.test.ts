@@ -10,6 +10,12 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vite-plus/test';
 
 import {
+  BROWSER_OPEN_DENIED_NOTE,
+  BROWSER_TYPE_DENIED_NOTE,
+  browserActDeniedNote,
+  originHost,
+} from '../src/chat/agent/permissions.js';
+import {
   BROWSER_ERROR_CODES,
   BROWSER_ERROR_REASONS,
   BROWSER_ERROR_SENTENCES,
@@ -39,6 +45,8 @@ import {
   type BrowserPageInput,
   type ControlLineInput,
 } from '../src/chat/browser/result-text.js';
+import { BROWSER } from '../ui/src/lib/browser-strings.js';
+import { isBrowserDeniedNote } from '../ui/src/lib/browser-tools.js';
 
 function control(over: Partial<ControlLineInput> = {}): ControlLineInput {
   return {
@@ -502,5 +510,13 @@ describe('browser result text: page copy', () => {
     const server = readFileSync(fileURLToPath(new URL('../src/chat/browser/result-text.ts', import.meta.url)));
     const copy = readFileSync(fileURLToPath(new URL('../ui/src/lib/browser-result-text.ts', import.meta.url)));
     expect(copy.equals(server)).toBe(true);
+  });
+
+  it("reads the host's deny notes as the page's copies", () => {
+    expect(BROWSER.deniedNote.open).toBe(BROWSER_OPEN_DENIED_NOTE);
+    expect(BROWSER.deniedNote.type).toBe(BROWSER_TYPE_DENIED_NOTE);
+    expect(BROWSER.deniedNote.act.replace('{host}', 'shop.example')).toBe(browserActDeniedNote('shop.example'));
+    for (const origin of ['https://shop.example', 'http://localhost:5173', 'https://[::1]:8443'])
+      expect(isBrowserDeniedNote(browserActDeniedNote(originHost(origin)))).toBe(true);
   });
 });
