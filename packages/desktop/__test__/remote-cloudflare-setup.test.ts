@@ -1,11 +1,17 @@
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
-import { CLOUDFLARE_REVOKE_ENDPOINT, CLOUDFLARE_TOKEN_ENDPOINT } from '../src/remote/cloudflare/oauth.js';
+import {
+  CLOUDFLARE_REVOKE_ENDPOINT,
+  CLOUDFLARE_TOKEN_ENDPOINT,
+  startCloudflareLoopback,
+  type CloudflareLoopback,
+} from '../src/remote/cloudflare/oauth.js';
 import {
   BROWSER_WAIT_MS,
   createCloudflareCredentials,
@@ -119,6 +125,9 @@ async function startRig(
     writePrivateFile?: PrivateFileWriter;
     /** The rig's one account, when not {@link FAKE_ACCOUNT}. */
     account?: { id: string; name: string };
+    startLoopback?: typeof startCloudflareLoopback;
+    /** Opens the sign-in page instead of the rig, which only records it in `opened`. */
+    openExternal?: (url: string, opened: string[]) => Promise<void>;
   } = {},
 ): Promise<Rig> {
   let store: RemoteStore;
@@ -157,9 +166,12 @@ async function startRig(
     hostId: () => HOST_ID,
     sharingOn: () => sharing.on,
     acceptConnection: (stream) => stream.destroy(),
-    openExternal: async (url) => {
-      opened.push(url);
-    },
+    openExternal:
+      opts.openExternal !== undefined
+        ? (url) => opts.openExternal!(url, opened)
+        : async (url) => {
+            opened.push(url);
+          },
     focusApp: () => {
       focused.count += 1;
     },
@@ -175,6 +187,7 @@ async function startRig(
       return connectRelaySocket({ ...o, url: relay.url, allowInsecure: true, wsOptions: NO_KEEPALIVE });
     },
     ...(opts.loopbackPort !== undefined ? { loopbackPort: opts.loopbackPort } : {}),
+    ...(opts.startLoopback !== undefined ? { startLoopback: opts.startLoopback } : {}),
   });
   cleanups.push(() => cf.dispose());
   return { store, storeDir, api, relay, cf, sharing, opened, focused, dials };
@@ -243,6 +256,52 @@ function seeded(overrides: Partial<CloudflareRelayConfig> = {}, secrets: Partial
       oauth: null,
       apiToken: 'cf-api-token',
       ...secrets,
+    },
+  };
+}
+
+/** True while something accepts TCP connections on this 127.0.0.1 port. */
+function listening(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = connect({ host: '127.0.0.1', port });
+    socket.once('connect', () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once('error', () => resolve(false));
+  });
+}
+
+/** The sign-in listeners, each bound where the relay asks (port 0 in tests); `holdNext` holds the next bind's answer. */
+function loopbacks(): {
+  start: typeof startCloudflareLoopback;
+  bound: CloudflareLoopback[];
+  holdNext: () => { reached: Promise<void>; release: () => void };
+} {
+  const bound: CloudflareLoopback[] = [];
+  let hold: { arrive: () => void; released: Promise<void> } | null = null;
+  return {
+    bound,
+    start: async (state, onAnswer, opts) => {
+      const held = hold;
+      hold = null;
+      const server = await startCloudflareLoopback(state, onAnswer, opts);
+      bound.push(server);
+      cleanups.push(() => server.close());
+      if (held !== null) {
+        held.arrive();
+        await held.released;
+      }
+      return server;
+    },
+    holdNext: () => {
+      let arrive!: () => void;
+      let release!: () => void;
+      const reached = new Promise<void>((resolve) => (arrive = resolve));
+      const released = new Promise<void>((resolve) => (release = resolve));
+      hold = { arrive, released };
+      cleanups.push(() => release());
+      return { reached, release };
     },
   };
 }
@@ -914,6 +973,57 @@ describe('Cloudflare relay setup', () => {
     expect(rig.store.getCloudflareConfig()).not.toBeNull();
   });
 
+  it('stops a relay connection a sync starts while turn off forgets the relay: after a delete, a 404, or a sign-in for that turn off', async () => {
+    for (const path of ['deleted', 'gone', 'signed in'] as const) {
+      let hold: { arrive: () => void; released: Promise<void> } | null = null;
+      const rig = await startRig({
+        seed:
+          path === 'signed in'
+            ? seeded(
+                { auth: 'oauth' },
+                { apiToken: null, oauth: { accessToken: 'a', refreshToken: 'old-refresh', expiresAt: NOW + 30_000 } },
+              )
+            : seeded(),
+        writePrivateFile: async (file, content) => {
+          const held = hold;
+          if (held !== null && file.endsWith('config.json')) {
+            hold = null;
+            held.arrive();
+            await held.released;
+          }
+          await atomicWritePrivateFile(file, content);
+        },
+      });
+      if (path !== 'gone') rig.api.scripts.set(SCRIPT, true);
+      rig.cf.sync();
+      await vi.waitFor(() => expect(rig.relay.socketCount('host')).toBe(1));
+      if (path === 'signed in') {
+        rig.api.failNextToken('invalid_grant');
+        await expect(rig.cf.turnOff()).rejects.toThrow(SIGN_IN_TO_TURN_OFF);
+      }
+      let arrive!: () => void;
+      let release!: () => void;
+      const reached = new Promise<void>((resolve) => (arrive = resolve));
+      hold = { arrive, released: new Promise<void>((resolve) => (release = resolve)) };
+      cleanups.push(() => release());
+      const off = path === 'signed in' ? rig.cf.setUpWithToken('cf-new-token') : rig.cf.turnOff();
+      await reached;
+      await vi.waitFor(() => expect(rig.relay.socketCount('host')).toBe(0));
+      const dials = rig.dials.count;
+      rig.cf.sync();
+      expect(rig.dials.count).toBe(dials + 1);
+      await vi.waitFor(() => expect(rig.relay.socketCount('host')).toBe(1));
+
+      release();
+      await off;
+      expect(rig.store.getCloudflareConfig()).toBeNull();
+      expect(rig.cf.getState()).toMatchObject({ status: 'not-set-up', setUp: false, error: null });
+      await vi.waitFor(() => expect([path, rig.relay.socketCount('host')]).toEqual([path, 0]));
+      await settle();
+      expect([path, rig.relay.socketCount('host')]).toEqual([path, 0]);
+    }
+  });
+
   it('ends, then forgets, a saved sign-in a failed forget left without its relay: at launch, at sync, or on turn off again', async () => {
     for (const next of ['launch', 'sync', 'turn off'] as const) {
       const { rig } = await leftBehind();
@@ -1479,6 +1589,119 @@ describe('Cloudflare sign-in in the browser', () => {
     await rig.cf.setUp();
     vi.advanceTimersByTime(BROWSER_WAIT_MS);
     expect(rig.cf.getState()).toMatchObject({ status: 'error', error: SIGN_IN_TIMED_OUT_TEXT });
+  });
+
+  it('a sign-in whose listener binds after Turn off or Cancel ended it opens no browser, closes the listener and keeps the row', async () => {
+    const offLoop = loopbacks();
+    const off = await startRig({ seed: seeded(), loopbackPort: 0, startLoopback: offLoop.start });
+    off.api.scripts.set(SCRIPT, true);
+    off.cf.sync();
+    await vi.waitFor(() => expect(off.cf.getState().status).toBe('ready'));
+    const offBind = offLoop.holdNext();
+    const offSignIn = off.cf.signIn();
+    await offBind.reached;
+    await off.cf.turnOff();
+    expect(off.cf.getState()).toMatchObject({ status: 'not-set-up', setUp: false, error: null });
+    offBind.release();
+    await offSignIn;
+    expect(off.opened).toEqual([]);
+    expect(off.cf.getState()).toMatchObject({ status: 'not-set-up', setUp: false, error: null });
+    expect(await listening(offLoop.bound[0]!.port)).toBe(false);
+
+    const cancelLoop = loopbacks();
+    const cancel = await startRig({ loopbackPort: 0, startLoopback: cancelLoop.start });
+    await cancel.cf.setUp();
+    const cancelBind = cancelLoop.holdNext();
+    const again = cancel.cf.setUp();
+    await cancelBind.reached;
+    expect(cancel.cf.getState().status).toBe('browser');
+    cancel.cf.cancel();
+    expect(cancel.cf.getState()).toMatchObject({ status: 'not-set-up', error: null });
+    cancelBind.release();
+    await again;
+    expect(cancel.opened).toHaveLength(1);
+    expect(cancel.cf.getState()).toMatchObject({ status: 'not-set-up', error: null });
+    expect(await listening(cancelLoop.bound[0]!.port)).toBe(false);
+    expect(await listening(cancelLoop.bound[1]!.port)).toBe(false);
+  });
+
+  it('a sign-in whose listener binds after a newer one opened the browser closes it, and the newer one still times out and closes its own', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const loop = loopbacks();
+    const rig = await startRig({ loopbackPort: 0, startLoopback: loop.start });
+    const bind = loop.holdNext();
+    const stale = rig.cf.setUp();
+    await bind.reached;
+    await rig.cf.setUp();
+    expect(rig.opened).toHaveLength(1);
+    bind.release();
+    await stale;
+    expect(rig.opened).toHaveLength(1);
+    expect(rig.cf.getState()).toMatchObject({ status: 'browser', error: null });
+    const [first, newer] = loop.bound;
+    expect(Number(new URL(callbackOf(rig)).port)).toBe(newer!.port);
+    expect(await listening(first!.port)).toBe(false);
+    expect(await listening(newer!.port)).toBe(true);
+
+    vi.advanceTimersByTime(BROWSER_WAIT_MS);
+    expect(rig.cf.getState()).toMatchObject({ status: 'error', error: SIGN_IN_TIMED_OUT_TEXT });
+    expect(await listening(newer!.port)).toBe(false);
+  });
+
+  it("a sign-in's wait that ends after Try again took over closes its own listener and leaves the row alone", async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const loop = loopbacks();
+    const rig = await startRig({ seed: seeded(), loopbackPort: 0, startLoopback: loop.start });
+    rig.api.scripts.set(SCRIPT, true);
+    await rig.cf.signIn();
+    expect(rig.cf.getState().status).toBe('browser');
+    await rig.cf.retry();
+    await vi.waitFor(() => expect(rig.cf.getState().status).toBe('ready'));
+    expect(await listening(loop.bound[0]!.port)).toBe(true);
+
+    vi.advanceTimersByTime(BROWSER_WAIT_MS);
+    expect(await listening(loop.bound[0]!.port)).toBe(false);
+    expect(rig.cf.getState()).toMatchObject({ status: 'ready', error: null });
+  });
+
+  it("a sign-in whose browser fails to open after a newer one opened leaves the newer one's listener, wait and row alone", async () => {
+    for (const end of ['callback', 'timeout'] as const) {
+      if (end === 'timeout') vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const first: { fail: ((err: Error) => void) | null } = { fail: null };
+      let opens = 0;
+      const loop = loopbacks();
+      const rig = await startRig({
+        loopbackPort: 0,
+        startLoopback: loop.start,
+        openExternal: (url, opened) => {
+          opens += 1;
+          if (opens === 1) return new Promise<void>((_, reject) => (first.fail = reject));
+          opened.push(url);
+          return Promise.resolve();
+        },
+      });
+      const stale = rig.cf.setUp();
+      await vi.waitFor(() => expect(first.fail).not.toBeNull());
+      await rig.cf.setUp();
+      expect([end, rig.opened]).toEqual([end, [expect.any(String)]]);
+      first.fail!(new Error('no browser'));
+      await expect(stale).rejects.toThrow('no browser');
+      expect([end, rig.cf.getState()]).toMatchObject([end, { status: 'browser', error: null }]);
+      const [staleLoop, newer] = loop.bound;
+      expect([end, await listening(staleLoop!.port), await listening(newer!.port)]).toEqual([end, false, true]);
+
+      if (end === 'timeout') {
+        vi.advanceTimersByTime(BROWSER_WAIT_MS);
+        vi.useRealTimers();
+        expect([end, rig.cf.getState()]).toMatchObject([end, { status: 'error', error: SIGN_IN_TIMED_OUT_TEXT }]);
+        expect([end, await listening(newer!.port)]).toEqual([end, false]);
+        continue;
+      }
+      const state = new URL(rig.opened[0]!).searchParams.get('state')!;
+      const page = await fetch(`${callbackOf(rig)}?code=the-code&state=${state}`);
+      expect(await page.text()).toContain('Cloudflare is connected to Portato');
+      await vi.waitFor(() => expect(rig.cf.getState().status).toBe('ready'));
+    }
   });
 
   it('needs an API token in a build without an OAuth client', async () => {

@@ -296,6 +296,7 @@ export interface CloudflareRelayOptions {
   env?: NodeJS.ProcessEnv;
   connectSocket?: RelaySocketConnector;
   loopbackPort?: number;
+  startLoopback?: typeof startCloudflareLoopback;
 }
 
 export interface CloudflareRelay {
@@ -885,7 +886,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     browserForOff = forOff;
     const pkce = newCloudflarePkce();
     let redirectUri = CLOUDFLARE_REDIRECT_URI;
-    const server = await startCloudflareLoopback(
+    const server = await (opts.startLoopback ?? startCloudflareLoopback)(
       pkce.state,
       async (cb) => {
         // Once quit begins, an exchange could answer after the drain with a grant nothing ends.
@@ -941,7 +942,8 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
       },
       opts.loopbackPort !== undefined ? { port: opts.loopbackPort } : undefined,
     );
-    if (disposed) {
+    // A Turn off, Cancel or newer sign-in that ran during the bind owns the row now.
+    if (gen !== generation || disposed) {
       server.close();
       return;
     }
@@ -949,25 +951,35 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     redirectUri = cloudflareRedirectUri(server.port);
     phase = 'browser';
     lastError = null;
-    browserTimer = setTimeout(() => {
+    const timer = setTimeout(() => {
+      release();
       if (gen !== generation || phase !== 'browser') return;
-      clearBrowser();
       generation += 1;
       phase = 'idle';
       lastError = SIGN_IN_TIMED_OUT_TEXT;
       changed();
       resumeRedeploy();
     }, BROWSER_WAIT_MS);
-    browserTimer.unref?.();
+    timer.unref?.();
+    browserTimer = timer;
+    /** Closes this attempt's listener and wait, never a newer attempt's. */
+    const release = (): void => {
+      clearTimeout(timer);
+      if (browserTimer === timer) browserTimer = null;
+      server.close();
+      if (loopback === server) loopback = null;
+    };
     changed();
     try {
       await opts.openExternal(cloudflareAuthUrl({ clientId, pkce, redirectUri }));
     } catch (err) {
-      clearBrowser();
-      generation += 1;
-      phase = 'idle';
-      changed();
-      resumeRedeploy();
+      release();
+      if (gen === generation) {
+        generation += 1;
+        phase = 'idle';
+        changed();
+        resumeRedeploy();
+      }
       throw err;
     }
   };
@@ -1198,7 +1210,14 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
           forget = orphan !== null ? await endSignIn(orphan) : opts.store.getCloudflareSecrets() !== null;
         }
         stopConnector();
-        if (forget) await (keepSecrets ? opts.store.forgetCloudflareRelay() : opts.store.setCloudflare(null, null));
+        if (forget) {
+          try {
+            await (keepSecrets ? opts.store.forgetCloudflareRelay() : opts.store.setCloudflare(null, null));
+          } finally {
+            // A sync during the write still saw the relay saved and dialed the deleted Worker.
+            if (opts.store.getCloudflareConfig() === null) stopConnector();
+          }
+        }
         lastError = null;
         needsSignIn = false;
         signInText = null;
