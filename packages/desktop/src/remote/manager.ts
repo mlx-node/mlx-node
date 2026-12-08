@@ -1701,15 +1701,14 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   const followHostReply = async (hostId: string, pairing: number, reply: RemotePingResponse): Promise<void> => {
     if (disposed || store === null || reply.hostId !== hostId || pairingOf(hostId) !== pairing) return;
     const before = store.getSavedHost(hostId)?.name;
-    await store.renameSavedHost(hostId, reply.name).catch(() => false);
-    let relayChanged = false;
-    if (reply.relay !== undefined && pairingOf(hostId) === pairing) {
+    let relayWrite: Promise<boolean> = Promise.resolve(false);
+    if (reply.relay !== undefined) {
       hostRelayPings.set(hostId, pairing);
       const forgets = forgetsOf(hostId);
-      relayChanged = await store
-        .setHostRelay(hostId, reply.relay, () => forgetsOf(hostId) === forgets)
-        .catch(() => false);
+      relayWrite = store.setHostRelay(hostId, reply.relay, () => forgetsOf(hostId) === forgets).catch(() => false);
     }
+    await store.renameSavedHost(hostId, reply.name).catch(() => false);
+    const relayChanged = await relayWrite;
     const kindChanged =
       reply.deviceKind !== undefined &&
       pairingOf(hostId) === pairing &&

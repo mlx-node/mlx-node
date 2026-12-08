@@ -314,7 +314,10 @@ export interface CloudflareRelay {
   turnOff(): Promise<void>;
   /** Starts or stops the host connector for the current sharing mode; redeploys a relay of an older version. */
   sync(): void;
-  /** Quit has begun: from now on turn off sends no delete, and a first setup that stops leaves its Worker as at quit. */
+  /**
+   * Quit has begun: from now on turn off sends no delete, a first setup that stops leaves its Worker as at quit, and the
+   * browser sign-in takes no answer.
+   */
   beginQuit(): void;
   /**
    * Resolves once the revokes and token calls in flight are answered, at most {@link DISPOSE_DRAIN_MS} later, or
@@ -349,7 +352,10 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
   let browserTimer: ReturnType<typeof setTimeout> | null = null;
   let busy = false;
   let redeployTried = '';
-  /** A redeploy sync turned away while the browser waits for a Turn-off sign-in: nothing else syncs once it is over. */
+  /**
+   * A redeploy sync turned away while the lock is held or the browser waits for a Turn-off sign-in: nothing else syncs
+   * once it is over.
+   */
   let redeployHeld = false;
   let disposed = false;
   /** A new sign-in, held from the start of its deploy; saved, and the one it replaces ended, only by a deploy that ends. */
@@ -814,6 +820,12 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     changed();
   };
 
+  const resumeRedeploy = (): void => {
+    if (!redeployHeld || (phase === 'browser' && browserForOff)) return;
+    redeployHeld = false;
+    if (opts.sharingOn()) sync();
+  };
+
   /** Setup, retry, the redeploy and turn off run one at a time; a second one is turned away. */
   const exclusive = async <T>(task: () => Promise<T>): Promise<T> => {
     if (busy) throw new Error(BUSY_TEXT);
@@ -822,6 +834,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
       return await task();
     } finally {
       busy = false;
+      resumeRedeploy();
     }
   };
 
@@ -858,12 +871,6 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
   /** A Turn off waits for a new sign-in to delete the saved relay with. */
   const offNeedsSignIn = (): boolean => needsSignIn && offWaits && opts.store.getCloudflareConfig() !== null;
 
-  const resumeRedeploy = (): void => {
-    if (!redeployHeld || (phase === 'browser' && browserForOff)) return;
-    redeployHeld = false;
-    if (opts.sharingOn()) sync();
-  };
-
   /** Sign in in the browser; resolves once the browser is open (the rest runs when Cloudflare calls back). */
   const browserSignIn = async (): Promise<void> => {
     if (opts.clientId === null) throw new Error(NO_OAUTH_TEXT);
@@ -881,7 +888,8 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     const server = await startCloudflareLoopback(
       pkce.state,
       async (cb) => {
-        if (gen !== generation) return 'failed';
+        // Once quit begins, an exchange could answer after the drain with a grant nothing ends.
+        if (gen !== generation || disposed) return 'failed';
         // The listener stays open until this answer's page is sent, so Cancel during the exchange can still free the port.
         if (browserTimer !== null) clearTimeout(browserTimer);
         browserTimer = null;
@@ -933,6 +941,10 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
       },
       opts.loopbackPort !== undefined ? { port: opts.loopbackPort } : undefined,
     );
+    if (disposed) {
+      server.close();
+      return;
+    }
     loopback = server;
     redirectUri = cloudflareRedirectUri(server.port);
     phase = 'browser';
@@ -961,9 +973,9 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
   };
 
   const redeployIfOld = (config: CloudflareRelayConfig): void => {
-    if (config.deployedVersion === RELAY_VERSION || busy || redeployTried === RELAY_VERSION) return;
+    if (config.deployedVersion === RELAY_VERSION || redeployTried === RELAY_VERSION) return;
     // Its new generation would void the open browser sign-in that Turn off waits for.
-    if (phase === 'browser' && browserForOff) {
+    if (busy || (phase === 'browser' && browserForOff)) {
       redeployHeld = true;
       return;
     }
@@ -1213,11 +1225,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
       }
     });
     // Quit waits for it: once the relay is deleted, the saved sign-in is still to be forgotten and ended.
-    try {
-      await track(off);
-    } finally {
-      resumeRedeploy();
-    }
+    await track(off);
   };
 
   endOrphan();
@@ -1330,6 +1338,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     beginQuit(): void {
       disposed = true;
       quitBegun();
+      clearBrowser();
     },
 
     dispose(): Promise<void> {

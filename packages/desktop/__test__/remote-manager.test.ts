@@ -5715,6 +5715,73 @@ describe('RemoteManager: through Cloudflare', () => {
     }
   });
 
+  it('keeps the relay of a ping whose Name write a pairing with no word on a relay waits behind, unless that pairing brings one or the host is forgotten', async () => {
+    const holds = createWriteHolds();
+    const lan = await pairOnLan({ writePrivateFile: holds.writePrivateFile });
+    await lan.turnOnCloudflare();
+    const answers: Array<Promise<RemotePingResult>> = [];
+    pings.answer = () => answers.shift() ?? Promise.reject(new Error('No answer for this ping.'));
+    cleanups.push(() => {
+      pings.answer = null;
+      pairs.edit = null;
+    });
+    const savedNameIn = (config: string): string | undefined =>
+      (JSON.parse(config) as { savedHosts: SavedRemoteHost[] }).savedHosts.find((saved) => saved.hostId === lan.hostId)
+        ?.name;
+    const isSaved = (): boolean => lan.air.manager.getState().savedHosts.some((saved) => saved.hostId === lan.hostId);
+    const relayOfEmitted = (): string | undefined =>
+      lan.air.states.at(-1)?.savedHosts.find((saved) => saved.hostId === lan.hostId)?.relay?.url;
+
+    const cases = [
+      ['code', 'no relay'],
+      ['request', 'no relay'],
+      ['code', 'its relay'],
+      ['request', 'its relay'],
+      ['code', 'forget'],
+    ] as const;
+    for (const [index, [flow, then]] of cases.entries()) {
+      const label = [flow, then];
+      await dropSavedRelay(lan, label);
+      const name = `Mac Studio ${String(index)}`;
+      const pinged = relayFor(`portato-relay-ping-${String(index)}`);
+      let releasePing!: () => void;
+      answers.push(new Promise((resolve) => (releasePing = () => resolve(pingReplyOf(lan, pinged, name)))));
+      const sent = pings.calls.length;
+      await lan.connect('remote-control');
+      await waitFor(() => pings.calls.length === sent + 1, 3_000, 'the ping');
+      expect((await lan.air.manager.handleAction({ action: 'connect', payload: { mode: 'local' } })).ok).toBe(true);
+
+      const nameWrite = holds.hold((file, content) => file === 'config.json' && savedNameIn(content) === name);
+      releasePing();
+      expect([...label, await nameWrite.reached]).toEqual([...label, 'config.json']);
+
+      const forgotten =
+        then === 'forget' ? lan.air.manager.handleAction({ action: 'forget-host', hostId: lan.hostId }) : null;
+      if (forgotten !== null) await waitFor(() => !isSaved(), 3_000, 'the host to be forgotten');
+      const paired = then === 'its relay' ? relayFor(`portato-relay-paired-${String(index)}`) : null;
+      const newerToken = editNextPairReply(({ relay: _left, ...result }) =>
+        paired === null ? result : { ...result, relay: paired },
+      );
+      const again =
+        flow === 'code'
+          ? lan.air.manager.handleAction({
+              action: 'pair-host',
+              payload: { pairingCode: await codeWith(lan, ['127.0.0.1'], false) },
+            })
+          : lan.repair('request');
+      const token = await newerToken;
+      await settleTurns();
+      nameWrite.release();
+      expect([...label, (await again).ok, forgotten === null || (await forgotten).ok]).toEqual([...label, true, true]);
+
+      const kept = then === 'no relay' ? pinged : paired;
+      await waitFor(() => lan.relayOfSaved() === kept?.url, 3_000, `the relay after a ${flow} pairing with ${then}`);
+      await settleTurns();
+      expect([...label, lan.relayOfSaved(), relayOfEmitted()]).toEqual([...label, kept?.url, kept?.url]);
+      expect([...label, await savedOnDisk(lan)]).toEqual([...label, { route: kept, relay: kept?.url, token }]);
+    }
+  });
+
   it('saves the relay of the pairing that saves last when two pairings of one host overlap without a ping', async () => {
     const holds = createWriteHolds();
     const lan = await pairOnLan({ writePrivateFile: holds.writePrivateFile });

@@ -1708,6 +1708,50 @@ describe('Cloudflare turn off while sharing is off', () => {
     }
   });
 
+  it('redeploys the older relay once when sharing comes back on while a sign-in for its turn off looks up the account or deletes, and Cloudflare refuses the delete; never when it deletes', async () => {
+    for (const held of ['lookup', 'delete'] as const) {
+      for (const answer of ['refused', 'deleted'] as const) {
+        const label = `${held}, ${answer}`;
+        const rig = await olderOffNeedsSignIn('refused');
+        const hold = rig.api.holdNext(held === 'lookup' ? 'GET /accounts?' : 'DELETE /accounts/');
+        cleanups.push(() => hold.release());
+        if (answer === 'refused') rig.api.failNext('DELETE /accounts/', 500, []);
+        await browserSignIn(rig);
+        await hold.reached;
+        rig.sharing.on = true;
+        rig.cf.sync();
+        await settle();
+        expect([label, rig.api.uploads]).toEqual([label, []]);
+        hold.release();
+
+        const deletes = ['Bearer cf-api-token', 'Bearer oauth-access-1'];
+        if (answer === 'refused') {
+          await vi.waitFor(() =>
+            expect([label, rig.store.getCloudflareConfig()?.deployedVersion]).toEqual([label, RELAY_VERSION]),
+          );
+          expect([label, rig.api.uploads.map((upload) => [upload.scriptName, upload.withMigration])]).toEqual([
+            label,
+            [[SCRIPT, false]],
+          ]);
+          expect([label, rig.api.scripts.has(SCRIPT)]).toEqual([label, true]);
+          expect([label, rig.cf.getState().error]).toEqual([label, null]);
+          expect(['connecting', 'warming', 'ready']).toContain(rig.cf.getState().status);
+        } else {
+          await vi.waitFor(() => expect([label, rig.store.getCloudflareSecrets()]).toEqual([label, null]));
+          await settle();
+          expect([label, rig.store.getCloudflareConfig(), rig.api.uploads]).toEqual([label, null, []]);
+          expect([label, rig.cf.getState()]).toMatchObject([label, { status: 'not-set-up', error: null }]);
+        }
+        expect([
+          label,
+          rig.api.calls.filter((call) => call.method === 'DELETE').map((call) => call.authorization),
+        ]).toEqual([label, deletes]);
+        await vi.waitFor(() => expect([label, revoked(rig)]).toEqual([label, ['oauth-refresh-1']]));
+        await rig.cf.dispose();
+      }
+    }
+  });
+
   it('on quit while a sign-in for that turn off looks for the relay account: sends no delete, keeps the relay, and ends the new sign-in before the drain resolves', async () => {
     for (const quit of ['beginQuit', 'dispose'] as const) {
       const rig = await offNeedsSignIn();
@@ -2688,6 +2732,29 @@ describe('Cloudflare sign-in that is never saved', () => {
     vi.useRealTimers();
     expect(revoked(rig)).toEqual(['oauth-refresh-1']);
     expect(rig.api.calls.filter((call) => call.path.startsWith('/accounts'))).toEqual([]);
+  });
+
+  it('once quit begins, closes the browser sign-in listener so no callback starts a token exchange, and a listener bound after quit began opens no browser', async () => {
+    const open = await startRig({ loopbackPort: 0 });
+    await open.cf.setUp();
+    const state = new URL(open.opened[0]!).searchParams.get('state')!;
+    open.cf.beginQuit();
+    const page = await fetch(`${callbackOf(open)}?code=the-code&state=${state}`).then(
+      (res) => res.text(),
+      () => 'cut',
+    );
+    expect(page).toBe('cut');
+    await settle();
+    await open.cf.dispose();
+    expect(open.api.calls).toEqual([]);
+
+    const late = await startRig({ loopbackPort: 0 });
+    const signIn = late.cf.setUp();
+    late.cf.beginQuit();
+    await signIn;
+    expect(late.opened).toEqual([]);
+    await late.cf.dispose();
+    expect(late.api.calls).toEqual([]);
   });
 
   it('on quit while a new sign-in is saved, keeps it when the keychain cannot read the secrets back', async () => {
