@@ -48,6 +48,7 @@ import {
   encodeFrame,
   encodeResetReason,
   FRAME_CONN_CLOSE,
+  FRAME_CONN_OPEN,
   FRAME_DATA,
   FRAME_FIN,
   FRAME_OPEN,
@@ -344,6 +345,43 @@ describe('relay mux', () => {
     host.handleFrame(FRAME_OPEN, 2, Buffer.alloc(0));
     expect(host.streamCount).toBe(0);
   });
+
+  it('keeps only the charged bytes of a stalled stream, not the whole messages they came in', async () => {
+    const streams = new Map<number, MuxStream>();
+    const host = new MuxSession({ role: 'host', sendFrame: () => {}, onStream: (s) => streams.set(s.id, s) });
+    for (const id of [1, 3, 5]) host.handleFrame(FRAME_OPEN, id, Buffer.alloc(0));
+    const neverRead = streams.get(1)!;
+    const paused = streams.get(3)!;
+    const moving = streams.get(5)!;
+    // A reader that took nothing yet: what arrives goes into the stream's own read buffer.
+    paused.read(0);
+    let movedBytes = 0;
+    moving.on('data', (chunk: Buffer) => (movedBytes += chunk.length));
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const messages: Buffer[] = [];
+    for (let i = 0; i < 100; i += 1) {
+      const message = Buffer.concat([
+        encodeFrame('host', FRAME_DATA, 9, 1, Buffer.from([i])),
+        encodeFrame('host', FRAME_DATA, 9, 3, Buffer.from([i])),
+        ...Array.from({ length: 3 }, () => encodeFrame('host', FRAME_DATA, 9, 5, Buffer.alloc(64 * 1024))),
+      ]);
+      messages.push(message);
+      for (const frame of decodeFrames('host', message)) host.handleFrame(frame.type, frame.stream, frame.payload);
+    }
+    expect(movedBytes).toBe(100 * 3 * 64 * 1024);
+
+    const messageBuffers = new Set(messages.map((m) => m.buffer));
+    for (const stalled of [neverRead, paused]) {
+      const chunks: Buffer[] = [];
+      stalled.on('data', (chunk: Buffer) => chunks.push(chunk));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(Buffer.concat(chunks)).toEqual(Buffer.from(Array.from({ length: 100 }, (_, i) => i)));
+      const held = new Set(chunks.map((c) => c.buffer));
+      expect([...held].filter((b) => messageBuffers.has(b))).toEqual([]);
+      expect([...held].reduce((sum, b) => sum + b.byteLength, 0)).toBe(100);
+    }
+  });
 });
 
 describe('relay addresses', () => {
@@ -512,7 +550,9 @@ describe('relay Worker', () => {
       });
       const sizes: number[] = [];
       ws.on('message', (message) => sizes.push(message.length));
-      const code = await new Promise<number>((resolve) => ws.once('close', (c) => resolve(c)));
+      const closed = new Promise<number>((resolve) => ws.once('close', (c) => resolve(c)));
+      ws.start();
+      const code = await closed;
       expect(code).toBe(1009);
       expect(sizes).toEqual([path === '/v1/host' ? 1024 * 1024 + 1024 : 1024 * 1024]);
     }
@@ -544,6 +584,62 @@ describe('relay Worker', () => {
       }),
     ).rejects.toMatchObject({ kind: 'protocol', statusCode: 400 });
     expect(relay.socketCount()).toBe(0);
+  });
+});
+
+describe('relay host connector', () => {
+  it('opens the session for a CONN_OPEN that arrives in the same read as the 101 answer', async () => {
+    const wsFrame = (payload: Buffer): Buffer => Buffer.concat([Buffer.from([0x82, payload.length]), payload]);
+    const relaySide: net.Socket[] = [];
+    const server = net.createServer((socket) => {
+      relaySide.push(socket);
+      socket.on('error', () => {});
+      let request = Buffer.alloc(0);
+      const onRequest = (chunk: Buffer): void => {
+        request = Buffer.concat([request, chunk]);
+        const end = request.indexOf('\r\n\r\n');
+        if (end === -1) return;
+        socket.off('data', onRequest);
+        socket.resume();
+        const keyLine = request
+          .subarray(0, end)
+          .toString('latin1')
+          .split('\r\n')
+          .find((line) => line.toLowerCase().startsWith('sec-websocket-key:'))!;
+        const key = keyLine.slice(keyLine.indexOf(':') + 1).trim();
+        const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+        const answer = `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`;
+        socket.write(
+          Buffer.concat([
+            Buffer.from(answer, 'latin1'),
+            wsFrame(encodeFrame('host', FRAME_CONN_OPEN, 42, 0, Buffer.from('{"ip":"203.0.113.9"}'))),
+          ]),
+        );
+      };
+      socket.on('data', onRequest);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => {
+      for (const socket of relaySide) socket.destroy();
+      return new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    const accepted: string[] = [];
+    const connector = createRelayHostConnector({
+      url: `http://127.0.0.1:${String((server.address() as net.AddressInfo).port)}`,
+      hostKey: newRelayKey(),
+      allowInsecure: true,
+      acceptConnection: (stream, meta) => {
+        accepted.push(meta.peerLabel);
+        stream.destroy();
+      },
+      wsOptions: NO_KEEPALIVE,
+    });
+    cleanups.push(() => connector.stop());
+    connector.start();
+    await vi.waitFor(() => expect(connector.getStatus()).toBe('connected'));
+    await vi.waitFor(() => expect(connector.connectionCount()).toBe(1));
+    relaySide[0]!.write(wsFrame(encodeFrame('host', FRAME_OPEN, 42, 1)));
+    await vi.waitFor(() => expect(accepted).toEqual(['203.0.113.9 through Cloudflare']));
   });
 });
 
@@ -753,6 +849,37 @@ describe('relay end to end (in-process Worker)', () => {
     expect(second.path).toBe('relay');
     second.socket.destroy();
     expect(directTries).toBe(1);
+  });
+
+  it('leaves the relay its time when Bonjour sees the host but its address never answers', async () => {
+    const held: net.Socket[] = [];
+    const silent = net.createServer((socket) => held.push(socket));
+    await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => {
+      for (const socket of held) socket.destroy();
+      return new Promise<void>((resolve) => silent.close(() => resolve()));
+    });
+    const silentPort = (silent.address() as net.AddressInfo).port;
+    // Packets to the port are dropped: the connect only ends at its own timeout.
+    const dropped: DirectConnector = (_host, _port, timeoutMs) =>
+      new Promise<Duplex>((_resolve, reject) => {
+        setTimeout(() => reject(new Error('Direct connection timed out')), timeoutMs).unref();
+      });
+    for (const connectDirect of [undefined, dropped]) {
+      const chain = await startChain({ nearby: true, ...(connectDirect !== undefined ? { connectDirect } : {}) });
+      const startedAt = Date.now();
+      const dialed = await openVerifiedPqTlsSocket({
+        host: '127.0.0.1',
+        port: silentPort,
+        expectedFingerprint256: chain.identity.certFingerprint256,
+        timeoutMs: 3_000,
+        via: chain.route(chain.identity.hostId),
+      });
+      expect(dialed.path).toBe('relay');
+      expect(Date.now() - startedAt).toBeLessThan(3_000);
+      dialed.socket.destroy();
+    }
+    expect(held.length).toBeGreaterThan(0);
   });
 
   it('reports a host that is not connected to Cloudflare', async () => {

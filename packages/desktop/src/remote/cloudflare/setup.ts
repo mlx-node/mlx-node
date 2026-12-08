@@ -69,6 +69,8 @@ const TOKEN_REFRESH_MARGIN_MS = 60_000;
 export const WARMING_LIMIT_MS = 15 * 60_000;
 const CODE_MIGRATION_TAG_MISMATCH = 10079;
 const SUBDOMAIN_TRIES = 3;
+/** The waits before the second and third try of a turn off's revoke. */
+const REVOKE_WAITS_MS = [1_000, 3_000];
 
 export const SHARING_OFF_TEXT = 'Pick a sharing mode first.';
 export const NO_OAUTH_TEXT = 'This build cannot sign in to Cloudflare in the browser. Use an API token instead.';
@@ -325,6 +327,33 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
   const tokenOf = (creds: CloudflareCredentials): string =>
     creds.auth === 'oauth' ? creds.oauth.accessToken : creds.apiToken;
 
+  const secretsFor = (
+    keys: { hostKey: string; accessKey: string },
+    creds: CloudflareCredentials,
+  ): CloudflareSecrets => ({
+    hostKey: keys.hostKey,
+    accessKey: keys.accessKey,
+    oauth: creds.auth === 'oauth' ? creds.oauth : null,
+    apiToken: creds.auth === 'token' ? creds.apiToken : null,
+  });
+
+  /** Saves the relay with this credential, and ends the OAuth sign-in it replaces. */
+  const keep = async (
+    config: CloudflareRelayConfig,
+    secrets: CloudflareSecrets,
+    replaced: CloudflareSecrets | null,
+  ): Promise<void> => {
+    const old = replaced?.oauth?.refreshToken ?? null;
+    if (old !== null && old !== secrets.oauth?.refreshToken && opts.clientId !== null) {
+      void revokeCloudflareToken({
+        clientId: opts.clientId,
+        token: old,
+        ...(opts.fetch !== undefined ? { fetch: opts.fetch } : {}),
+      });
+    }
+    await opts.store.setCloudflare(config, secrets);
+  };
+
   const deploy = async (creds: CloudflareCredentials, gen: number): Promise<void> => {
     const check = (): void => {
       if (gen !== generation || disposed) throw new Cancelled('cancelled');
@@ -346,9 +375,14 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     if (account === null) {
       throw previous === null ? new Error(NO_ACCOUNT_TEXT) : new OtherAccount(relayAccountText(previous));
     }
-    if (signInText !== null) {
-      needsSignIn = false;
-      signInText = null;
+    needsSignIn = false;
+    signInText = null;
+    // Kept now, so a step below that fails leaves a credential that works for Try again.
+    let held = previousSecrets;
+    if (previous !== null && previousSecrets !== null) {
+      held = secretsFor(previousSecrets, creds);
+      await keep({ ...previous, auth: creds.auth }, held, previousSecrets);
+      check();
     }
 
     let subdomain = await getWorkersSubdomain(api, account.id);
@@ -410,25 +444,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
       deployedVersion: RELAY_VERSION,
       auth: creds.auth,
     };
-    const secrets: CloudflareSecrets = {
-      hostKey: keys.hostKey,
-      accessKey: keys.accessKey,
-      oauth: creds.auth === 'oauth' ? creds.oauth : null,
-      apiToken: creds.auth === 'token' ? creds.apiToken : null,
-    };
-    if (
-      previousSecrets?.oauth?.refreshToken !== undefined &&
-      previousSecrets.oauth.refreshToken !== null &&
-      previousSecrets.oauth.refreshToken !== secrets.oauth?.refreshToken &&
-      opts.clientId !== null
-    ) {
-      void revokeCloudflareToken({
-        clientId: opts.clientId,
-        token: previousSecrets.oauth.refreshToken,
-        ...(opts.fetch !== undefined ? { fetch: opts.fetch } : {}),
-      });
-    }
-    await opts.store.setCloudflare(config, secrets);
+    await keep(config, secretsFor(keys, creds), held);
     check();
     needsSignIn = false;
     signInText = null;
@@ -704,11 +720,20 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
           const refreshToken =
             creds.auth === 'oauth' ? creds.oauth.refreshToken : (secrets?.oauth?.refreshToken ?? null);
           if (refreshToken !== null && opts.clientId !== null) {
-            await revokeCloudflareToken({
+            const revoke = {
               clientId: opts.clientId,
               token: refreshToken,
               ...(opts.fetch !== undefined ? { fetch: opts.fetch } : {}),
-            });
+            };
+            // The refresh token is forgotten below, so a grant left now keeps Workers access with nothing to end it.
+            let outcome = await revokeCloudflareToken(revoke);
+            for (const wait of REVOKE_WAITS_MS) {
+              if (outcome !== 'try-again') break;
+              await new Promise<void>((resolve) => {
+                setTimeout(resolve, wait);
+              });
+              outcome = await revokeCloudflareToken(revoke);
+            }
           }
         }
         stopConnector();

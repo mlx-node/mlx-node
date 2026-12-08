@@ -41,6 +41,10 @@ export interface RelaySocketOptions {
   wsOptions?: WsOptions;
 }
 
+/**
+ * The socket reads nothing until `ws.start()`: the relay can send a CONN_OPEN in the same read as its 101 answer,
+ * and a frame emitted before the caller's handlers are on is lost.
+ */
 export type RelaySocketConnector = (opts: RelaySocketOptions) => Promise<RemoteWebSocket>;
 
 function errorText(err: unknown): string {
@@ -82,6 +86,7 @@ export const connectRelaySocket: RelaySocketConnector = async (opts) => {
         ...opts.headers,
       },
       timeoutMs: opts.timeoutMs,
+      manualStart: true,
       wsOptions: {
         ...opts.wsOptions,
         maxPayloadBytes: opts.path === RELAY_HOST_PATH ? MAX_HOST_LEG_MESSAGE_BYTES : MAX_MESSAGE_BYTES,

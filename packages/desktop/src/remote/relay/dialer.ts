@@ -49,8 +49,8 @@ export interface RelayStreamOpener {
 export interface RemoteDialer {
   /**
    * A secured connection to the Mac. Direct goes first while the Mac is near, or no recent dial picked the relay; a
-   * direct try that fails at any step (TCP, TLS, PQ, pin) moves on to the relay within the same deadline. A path is
-   * cached only once `secure` has passed on it.
+   * direct try (TCP and TLS together at most {@link DIRECT_PROBE_MS}) that fails at any step (TCP, TLS, PQ, pin)
+   * moves on to the relay within the same deadline. A path is cached only once `secure` has passed on it.
    */
   connect<T>(route: DialRoute, timeoutMs: number, secure: SecureStream<T>, signal?: AbortSignal): Promise<T>;
   /** Drops the cached path, so the next dial chooses again. */
@@ -167,8 +167,10 @@ export function createRemoteDialer(opts: RemoteDialerOptions): RemoteDialer {
 
       const nearby = route.hostId !== null && opts.isNearby(route.hostId);
       if (hasDirect && (nearby || cachedPath(route.hostId) !== 'relay')) {
-        // Away from home each direct step is a probe, so a dead or wrong address still leaves time for the relay.
-        const probe = (): number => (nearby || timeoutMs <= 0 ? remaining() : Math.min(directProbeMs, remaining()));
+        // The direct try is a probe even while Bonjour sees the Mac: a firewall that drops packets to its port must
+        // still leave the relay its time.
+        const directEndsAt = now() + (timeoutMs > 0 ? Math.min(directProbeMs, remaining()) : directProbeMs);
+        const probe = (): number => Math.max(1, directEndsAt - now());
         try {
           const socket = await connectDirect(route.host, route.port, probe(), signal);
           const secured = await secure(socket, 'direct', probe());
@@ -332,6 +334,7 @@ export class RelayDialer implements RelayStreamOpener {
         });
         const session = { ws, mux };
         entry.session = session;
+        ws.start();
         return session;
       },
       (err: unknown) => {

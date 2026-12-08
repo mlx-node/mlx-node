@@ -251,17 +251,22 @@ export function refreshCloudflareToken(input: {
   );
 }
 
-/** Asks Cloudflare to end the grant of this refresh token. Best effort: never throws, whatever the answer. */
+/**
+ * Asks Cloudflare to end the grant of this refresh token; never throws. `revoked` on HTTP 200 (RFC 7009 answers 200
+ * for a token it does not know too), `try-again` when no answer came or it was 429 or 5xx, else `refused`.
+ */
 export async function revokeCloudflareToken(input: {
   clientId: string;
   token: string;
   fetch?: typeof fetch;
-}): Promise<void> {
-  await postForm(input.fetch ?? fetch, CLOUDFLARE_REVOKE_ENDPOINT, [
+}): Promise<'revoked' | 'try-again' | 'refused'> {
+  const reply = await postForm(input.fetch ?? fetch, CLOUDFLARE_REVOKE_ENDPOINT, [
     ['client_id', input.clientId],
     ['token_type_hint', 'refresh_token'],
     ['token', input.token],
   ]);
+  if (reply === null || reply.status === 429 || reply.status >= 500) return 'try-again';
+  return reply.status === 200 ? 'revoked' : 'refused';
 }
 
 export interface CloudflareLoopback {
@@ -300,7 +305,8 @@ function answer(res: ServerResponse, body: string): void {
 /**
  * Binds 127.0.0.1:<port> (default {@link CLOUDFLARE_OAUTH_PORT}: the redirect URI registered with Cloudflare names
  * it). `onAnswer` runs once, for the first `GET /cloudflare/callback` that carries this sign-in's `state`; the page
- * it resolves to is the reply, and the listener closes after it. Every other request gets 404 and changes nothing.
+ * it resolves to is the reply, and the listener closes after it, or once the browser drops that request. Every other
+ * request gets 404 and changes nothing.
  * `close` (a cancel, a timeout) drops any open connection too.
  */
 export function startCloudflareLoopback(
@@ -319,7 +325,8 @@ export function startCloudflareLoopback(
       return;
     }
     taken = true;
-    res.on('finish', () => {
+    // Not `finish`: a tab closed before the answer is sent never finishes, and the port would stay taken.
+    res.on('close', () => {
       server.close();
       server.closeIdleConnections();
     });

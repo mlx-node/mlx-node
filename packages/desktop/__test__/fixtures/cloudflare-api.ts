@@ -44,6 +44,8 @@ export interface FakeCloudflare {
   moreAccounts: Array<{ id: string; name: string }>;
   /** Answers the next call whose `METHOD path` starts with `prefix` with this status and error codes. */
   failNext(prefix: string, status: number, codes: number[]): void;
+  /** The next call whose `METHOD path` starts with `prefix` gets no answer: `fetch` throws, as when offline. */
+  dropNext(prefix: string): void;
   /** The token endpoint answers its next call with HTTP 400 and this OAuth `error`. */
   failNextToken(error: string): void;
   /** Holds the next call whose `METHOD path` starts with `prefix` until `release()`; `reached` settles when it arrives. */
@@ -89,6 +91,7 @@ interface UploadMetadata {
 
 export function createFakeCloudflare(owned: { id: string; name: string } = FAKE_ACCOUNT): FakeCloudflare {
   const failures: Array<{ prefix: string; status: number; codes: number[] }> = [];
+  const drops: string[] = [];
   const tokenErrors: string[] = [];
   const holds: Array<{ prefix: string; arrive: () => void; released: Promise<void> }> = [];
 
@@ -104,6 +107,9 @@ export function createFakeCloudflare(owned: { id: string; name: string } = FAKE_
     tokens: { access_token: 'oauth-access-1', refresh_token: 'oauth-refresh-1', expires_in: 3600 },
     failNext(prefix, status, codes) {
       failures.push({ prefix, status, codes });
+    },
+    dropNext(prefix) {
+      drops.push(prefix);
     },
     failNextToken(error) {
       tokenErrors.push(error);
@@ -130,6 +136,11 @@ export function createFakeCloudflare(owned: { id: string; name: string } = FAKE_
         const [hold] = holds.splice(holdAt, 1);
         hold!.arrive();
         await hold!.released;
+      }
+      const dropAt = drops.findIndex((prefix) => key.startsWith(prefix));
+      if (dropAt !== -1) {
+        drops.splice(dropAt, 1);
+        throw new TypeError('fetch failed');
       }
       const failAt = failures.findIndex((entry) => key.startsWith(entry.prefix));
       if (failAt !== -1) {

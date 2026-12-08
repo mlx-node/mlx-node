@@ -5,8 +5,9 @@
  */
 
 import { createHash } from 'node:crypto';
+import { connect } from 'node:net';
 
-import { describe, expect, it } from 'vite-plus/test';
+import { describe, expect, it, vi } from 'vite-plus/test';
 
 import {
   CLOUDFLARE_API_BASE,
@@ -252,13 +253,19 @@ describe('the token calls', () => {
     expect((await run(json(200, { access_token: 'a', token_type: 'mac' }))).kind).toBe('other');
   });
 
-  it('revokes the refresh token as a best effort that never throws', async () => {
-    const fake = fakeFetch(json(200, {}), new TypeError('offline'), json(500, { error: 'server_error' }));
-    for (let i = 0; i < 3; i++) {
-      await expect(revokeCloudflareToken({ clientId: 'client-1', token: 'ref-9', fetch: fake.fetch })).resolves.toBe(
-        undefined,
-      );
+  it('revokes the refresh token, never throws, and tells a dropped or busy answer from a refusal', async () => {
+    const fake = fakeFetch(
+      json(200, {}),
+      new TypeError('offline'),
+      json(500, { error: 'server_error' }),
+      json(429, {}),
+      json(400, { error: 'invalid_request' }),
+    );
+    const outcomes: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      outcomes.push(await revokeCloudflareToken({ clientId: 'client-1', token: 'ref-9', fetch: fake.fetch }));
     }
+    expect(outcomes).toEqual(['revoked', 'try-again', 'try-again', 'try-again', 'refused']);
     const call = fake.calls[0]!;
     expect(call.url).toBe(CLOUDFLARE_REVOKE_ENDPOINT);
     expect(call.init.method).toBe('POST');
@@ -318,6 +325,27 @@ describe('the loopback listener', () => {
     const html = await (await first).text();
     expect(html).toContain('Cloudflare was not connected');
     loop.close();
+  });
+
+  it('closes and frees its port when the browser drops the callback before the answer is sent', async () => {
+    let finish: (answer: 'connected' | 'failed') => void = () => {};
+    let called: () => void = () => {};
+    const reached = new Promise<void>((resolve) => (called = resolve));
+    const loop = await startCloudflareLoopback(
+      's',
+      () => {
+        called();
+        return new Promise((resolve) => (finish = resolve));
+      },
+      { port: 0 },
+    );
+    const tab = connect(loop.port, '127.0.0.1');
+    tab.write('GET /cloudflare/callback?code=a&state=s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n');
+    await reached;
+    tab.destroy();
+    const next = await vi.waitFor(() => startCloudflareLoopback('t', async () => 'connected', { port: loop.port }));
+    finish('connected');
+    next.close();
   });
 
   it('shows the error page for an error callback and when the answer throws', async () => {

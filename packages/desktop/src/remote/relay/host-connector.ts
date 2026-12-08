@@ -218,6 +218,7 @@ export function createRelayHostConnector(opts: RelayHostConnectorOptions): Relay
       setStatus('reconnecting', text);
       schedule(backoffDelay());
     });
+    socket.start();
     setStatus('connected', null);
   };
 

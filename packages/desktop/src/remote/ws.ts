@@ -112,6 +112,11 @@ export interface ConnectWebSocketOptions {
    * caller). `host` and `port` then only name the Host header.
    */
   socket?: Duplex;
+  /**
+   * Nothing is read, and no message is emitted, until `ws.start()`: for a caller that hands the socket on, so frames
+   * that came in with the 101 answer wait for the code that handles them.
+   */
+  manualStart?: boolean;
 }
 
 export interface ConnectWebSocketResult {
@@ -327,7 +332,7 @@ export class RemoteWebSocket extends EventEmitter<RemoteWebSocketEventMap> {
 
     if (!manualStart) {
       void Promise.resolve().then(() => {
-        this._start();
+        this.start();
       });
     }
   }
@@ -336,8 +341,8 @@ export class RemoteWebSocket extends EventEmitter<RemoteWebSocketEventMap> {
     return this._readyState;
   }
 
-  /** @internal Start reading from the socket and drain any buffered upgrade bytes. */
-  _start(): void {
+  /** Starts reading from the socket, upgrade leftovers first. Only a socket made with a manual start needs it. */
+  start(): void {
     if (this._started || this._readyState === 'closed' || this._terminated) return;
     this._started = true;
 
@@ -1255,10 +1260,11 @@ export function connectWebSocket(opts: ConnectWebSocketOptions): Promise<Connect
 
       const ws = new RemoteWebSocket(socket, true, resolvedWsOpts, leftover, true);
       resolve({ ws, socket, headers: parsed.headers });
+      if (opts.manualStart === true) return;
       // Schedule start AFTER resolving so `await connectWebSocket(...)` callers
       // can attach `ws.on('message', ...)` before leftover/incoming frames emit.
       void Promise.resolve().then(() => {
-        ws._start();
+        ws.start();
       });
     };
 

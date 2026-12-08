@@ -38,6 +38,17 @@ export interface MuxSessionOptions {
 const DEFAULT_MAX_STREAMS = 256;
 const MAX_WINDOW_BYTES = 0x7fff_ffff;
 
+/**
+ * A payload is a view into its whole WebSocket message (up to 1 MiB). Until a reader takes it, it sits in this
+ * stream's queue or read buffer, so it gets memory of its own: what a stalled stream holds is then what its window
+ * charged, not one message per byte.
+ */
+function ownCopy(payload: Buffer): Buffer {
+  const own = Buffer.allocUnsafeSlow(payload.length);
+  payload.copy(own);
+  return own;
+}
+
 interface PendingWrite {
   chunk: Buffer;
   offset: number;
@@ -110,7 +121,7 @@ export class MuxStream extends Duplex {
       return;
     }
     this._recvAllowance -= payload.length;
-    if (payload.length > 0) this._recvQueue.push(payload);
+    if (payload.length > 0) this._recvQueue.push(ownCopy(payload));
     this._drainReceived();
   }
 
