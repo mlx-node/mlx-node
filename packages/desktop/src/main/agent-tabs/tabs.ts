@@ -280,6 +280,19 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
   const attachWaiters: Array<() => void> = [];
   const calls = new Map<string, Tab>();
   let focusSeq = 0;
+  /** One real key at a time in the window: the SPA has one key guard, and a key goes to whatever has focus. */
+  let keysFree: Promise<void> = Promise.resolve();
+  const keyHolds = new Map<string, () => void>();
+
+  function keyTurn(): Promise<() => void> {
+    let free!: () => void;
+    const mine = new Promise<void>((resolve) => {
+      free = resolve;
+    });
+    const before = keysFree;
+    keysFree = before.then(() => mine);
+    return before.then(() => free);
+  }
 
   function record(conv: string, mode: 'chat' | 'work'): Tab {
     let tab = tabs.get(conv);
@@ -458,26 +471,38 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         tab.action = { verb, target: target === null || target === '' ? null : cut(target, ACTION_TARGET_MAX_CHARS) };
         sendState(tab);
       },
-      focus() {
+      async focus() {
+        const free = await keyTurn();
         const ticket = tab.ticket;
-        if (ticket === null) return Promise.resolve(null);
+        if (ticket === null) {
+          free();
+          return null;
+        }
         focusSeq += 1;
         const id = `f-${focusSeq}`;
-        return new Promise((resolve) => {
+        const ok = await new Promise<boolean>((resolve) => {
           const timer = setTimeout(() => {
             tab.focusWaits.delete(id);
-            resolve(null);
+            resolve(false);
           }, FOCUS_ANSWER_MS);
-          tab.focusWaits.set(id, (ok) => {
+          tab.focusWaits.set(id, (answer) => {
             clearTimeout(timer);
             tab.focusWaits.delete(id);
-            resolve(ok ? id : null);
+            resolve(answer);
           });
           host.send({ type: 'focus', ticket, id });
         });
+        if (!ok) {
+          free();
+          return null;
+        }
+        keyHolds.set(id, free);
+        return id;
       },
       keyDone(id) {
         if (tab.ticket !== null) host.send({ type: 'key-done', ticket: tab.ticket, id });
+        keyHolds.get(id)?.();
+        keyHolds.delete(id);
       },
       deadline,
       next: tab.next,

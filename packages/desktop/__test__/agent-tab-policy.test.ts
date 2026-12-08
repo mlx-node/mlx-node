@@ -17,6 +17,7 @@ import {
   captureWithin,
   coveredText,
   createDriver,
+  debuggerCdp,
   type Driver,
   type GuestPage,
   netError,
@@ -390,6 +391,7 @@ function fakeCdp() {
           return Promise.resolve({});
       }
     },
+    ready: async () => undefined,
   };
   return { cdp, calls, shots };
 }
@@ -483,6 +485,7 @@ function heldCdp(answers: { hits?: unknown } = {}) {
       if (at !== -1) await holds.splice(at, 1)[0]!.until;
       return answer(method, params);
     },
+    ready: async () => undefined,
   };
   const hold = (match: (method: string, params: Record<string, unknown>) => boolean): (() => void) => {
     let release!: () => void;
@@ -570,6 +573,7 @@ describe('a click checks again right before the press', () => {
         if (method === 'Input.dispatchMouseEvent') order.push(String(params?.type));
         return cdp.send(method, params);
       },
+      ready: async () => undefined,
     };
     const driver = createDriver({ cdp: tracked, page: fakePage(), mode: () => 'chat', dark: () => false });
     const reply = await driver.run(click, fakeControl({ next: 9, acted: () => order.push('acted') }));
@@ -682,6 +686,72 @@ describe('a key checks again right before it goes', () => {
       'keyUp',
     ]);
     expect(keyDone).toHaveBeenCalledWith('f-1');
+  });
+});
+
+describe('a debugger that comes back', () => {
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+
+  it('never sends an input that waited for the debugger to come back', async () => {
+    const held = heldCdp();
+    let attached = false;
+    let started: (() => void) | null = null;
+    const cdp = debuggerCdp(
+      {
+        attached: () => attached,
+        attach: () => {
+          attached = true;
+        },
+        command: (method, params) => held.cdp.send(method, params),
+      },
+      () => new Promise<void>((resolve) => (started = resolve)),
+    );
+    const key = cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter' }).then(
+      () => 'sent',
+      () => 'refused',
+    );
+    await Promise.resolve();
+    (started as (() => void) | null)?.();
+    expect(await key).toBe('refused');
+    expect(held.was('Input.dispatchKeyEvent')).toBe(false);
+    const back = cdp.ready();
+    expect(cdp.ready()).toBe(back);
+    (started as (() => void) | null)?.();
+    await back;
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter' });
+    expect(held.was('Input.dispatchKeyEvent')).toBe(true);
+  });
+
+  it('brings the debugger back before it asks the SPA for focus', async () => {
+    const held = heldCdp();
+    let attached = true;
+    const order: string[] = [];
+    const cdp = debuggerCdp(
+      {
+        attached: () => attached,
+        attach: () => {
+          attached = true;
+          order.push('attach');
+        },
+        command: (method, params) => {
+          order.push(method);
+          return held.cdp.send(method, params);
+        },
+      },
+      () => driver.start(),
+    );
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(snapshot, fakeControl())).toMatchObject({ ok: true });
+    attached = false;
+    order.length = 0;
+    const focus = async (): Promise<string> => {
+      order.push('focus');
+      return 'f-1';
+    };
+    expect(await driver.run(press, fakeControl({ focus }))).toMatchObject({ ok: true });
+    expect(order.indexOf('attach')).toBe(0);
+    expect(order.indexOf('Overlay.enable')).toBeLessThan(order.indexOf('focus'));
+    expect(order.indexOf('focus')).toBeLessThan(order.indexOf('Input.dispatchKeyEvent'));
   });
 });
 
@@ -958,6 +1028,44 @@ describe('agent tabs', () => {
     expect(notices()).toBe(2);
     h.tabs.userAction(bound.ticket, 'take-over');
     expect(bound.driving()).toBe(false);
+  });
+
+  it('lets one tab of the window at a time ask the SPA for key focus', async () => {
+    const holding = new Map<string, () => void>();
+    const h = harness(async (op, control) => {
+      if (op.kind !== 'press') return okReply();
+      const id = await control.focus();
+      if (id === null) return okReply();
+      await new Promise<void>((resolve) => holding.set(id, resolve));
+      control.keyDone(id);
+      return okReply();
+    });
+    await h.call('t-a', open, 'a');
+    await h.call('t-b', open, 'b');
+    const enter: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+    const asks = (): Array<Extract<AgentTabMessage, { type: 'focus' }>> =>
+      h.sent.filter((m): m is Extract<AgentTabMessage, { type: 'focus' }> => m.type === 'focus');
+    const first = h.call('t-a', enter, 'a');
+    await vi.waitFor(() => expect(asks()).toHaveLength(1));
+    h.tabs.focusAnswer(asks()[0]!.ticket, asks()[0]!.id, true);
+    await vi.waitFor(() => expect(holding.size).toBe(1));
+    const second = h.call('t-b', enter, 'b');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(asks()).toHaveLength(1);
+    holding.get(asks()[0]!.id)!();
+    await first;
+    await vi.waitFor(() => expect(asks()).toHaveLength(2));
+    const done = h.sent.findIndex((m) => m.type === 'key-done');
+    expect(done).toBeLessThan(h.sent.indexOf(asks()[1]!));
+    expect(asks()[1]!.ticket).toBe(h.ticketOf('b'));
+    h.tabs.focusAnswer(asks()[1]!.ticket, asks()[1]!.id, false);
+    await second;
+    const third = h.call('t-a', enter, 'a');
+    await vi.waitFor(() => expect(asks()).toHaveLength(3));
+    h.tabs.focusAnswer(asks()[2]!.ticket, asks()[2]!.id, true);
+    await vi.waitFor(() => expect(holding.size).toBe(2));
+    holding.get(asks()[2]!.id)!();
+    await third;
   });
 
   it('tells the SPA and the next reply about a blocked address, and closes when the guest goes', async () => {

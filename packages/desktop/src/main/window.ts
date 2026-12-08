@@ -33,7 +33,7 @@ import {
 } from 'electron';
 
 import { APP_NAME } from '../app-name.js';
-import { type Cdp, createDriver, type Driver } from './agent-tabs/driver.js';
+import { createDriver, debuggerCdp, type Driver } from './agent-tabs/driver.js';
 import { type AgentTabs, type BoundTab, createAgentTabs, isUserAction } from './agent-tabs/tabs.js';
 import {
   createPreviewStore,
@@ -194,18 +194,14 @@ function startDriver(guest: WebContents, mode: () => 'chat' | 'work'): Driver {
   } catch {
     // Every command then fails, and the tab reports that it did not start.
   }
-  // A crashed page can take the debugger with it; the next command attaches again and turns the domains back on.
-  const cdp: Cdp = {
-    send: (method, params) => {
-      if (debuggerOf.isAttached() || guest.isDestroyed()) return debuggerOf.sendCommand(method, params);
-      try {
-        debuggerOf.attach('1.3');
-      } catch (error) {
-        return Promise.reject(error instanceof Error ? error : new Error(String(error)));
-      }
-      return driver.start().then(() => debuggerOf.sendCommand(method, params));
+  const cdp = debuggerCdp(
+    {
+      attached: () => debuggerOf.isAttached() || guest.isDestroyed(),
+      attach: () => debuggerOf.attach('1.3'),
+      command: (method, params) => debuggerOf.sendCommand(method, params),
     },
-  };
+    () => driver.start(),
+  );
   const driver: Driver = createDriver({
     cdp,
     page: {

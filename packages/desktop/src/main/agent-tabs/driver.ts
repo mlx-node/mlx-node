@@ -43,6 +43,45 @@ import { type PageCaps, pageAgent, type PointResult, type Target, type TypeResul
 /** The debugger as the driver uses it: one command at a time, answered or rejected. */
 export interface Cdp {
   send(method: string, params?: Record<string, unknown>): Promise<unknown>;
+  /** Attached with the domains on: a debugger a crashed page took is back. */
+  ready(): Promise<void>;
+}
+
+/** The guest's debugger as Electron gives it. */
+export interface DebugTarget {
+  /** Attached, or the guest is gone and every command fails on its own. */
+  attached(): boolean;
+  attach(): void;
+  command(method: string, params?: Record<string, unknown>): Promise<unknown>;
+}
+
+/**
+ * A crashed page can take the debugger with it; the next command attaches again and turns the domains back on. An
+ * input never waits for that: by the time the setup ends, the focus and the checks it went out under may be gone.
+ */
+export function debuggerCdp(target: DebugTarget, start: () => Promise<void>): Cdp {
+  let recovering: Promise<void> | null = null;
+  const ready = (): Promise<void> => {
+    if (recovering !== null) return recovering;
+    if (target.attached()) return Promise.resolve();
+    try {
+      target.attach();
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+    recovering = start().finally(() => {
+      recovering = null;
+    });
+    return recovering;
+  };
+  return {
+    send: (method, params) => {
+      if (target.attached()) return target.command(method, params);
+      if (method.startsWith('Input.')) return Promise.reject(new Error('the debugger is not attached'));
+      return ready().then(() => target.command(method, params));
+    },
+    ready,
+  };
 }
 
 /** The guest `webContents` as the driver uses it. */
@@ -536,6 +575,7 @@ export function createDriver(deps: DriverDeps): Driver {
   /** Sends the key to the document of `hold`: null once it went, else why it did not. */
   async function key(name: BrowserKey, hold: Hold, control: OpControl): Promise<AgentTabErrorCode | null> {
     if (realKeyAllowed(name)) {
+      await cdp.ready();
       const id = await control.focus();
       if (id !== null) {
         try {
@@ -549,6 +589,7 @@ export function createDriver(deps: DriverDeps): Driver {
         return null;
       }
     }
+    await cdp.ready();
     const current = await ensureWorld();
     const why = recheck(hold, control);
     if (why !== null) return why;
