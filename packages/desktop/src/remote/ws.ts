@@ -117,6 +117,8 @@ export interface ConnectWebSocketOptions {
    * that came in with the 101 answer wait for the code that handles them.
    */
   manualStart?: boolean;
+  /** Aborts the connection and the upgrade while they are under way. */
+  signal?: AbortSignal;
 }
 
 export interface ConnectWebSocketResult {
@@ -1122,6 +1124,11 @@ export function connectWebSocket(opts: ConnectWebSocketOptions): Promise<Connect
       return;
     }
 
+    if (opts.signal?.aborted === true) {
+      reject(new Error('WebSocket connection aborted'));
+      return;
+    }
+
     const key = randomBytes(16).toString('base64');
     const expectedAccept = Buffer.from(computeWebSocketAccept(key), 'utf8');
 
@@ -1159,6 +1166,7 @@ export function connectWebSocket(opts: ConnectWebSocketOptions): Promise<Connect
       socket.off('error', onError);
       socket.off('end', onEnd);
       socket.off('close', onClose);
+      opts.signal?.removeEventListener('abort', onAbort);
       handshakeChunks = [];
       handshakeBytes = 0;
     };
@@ -1186,6 +1194,10 @@ export function connectWebSocket(opts: ConnectWebSocketOptions): Promise<Connect
 
     const onClose = (): void => {
       fail(new Error('Socket closed before WebSocket upgrade completed'));
+    };
+
+    const onAbort = (): void => {
+      fail(new Error('WebSocket connection aborted'));
     };
 
     const onData = (chunk: Buffer): void => {
@@ -1315,6 +1327,7 @@ export function connectWebSocket(opts: ConnectWebSocketOptions): Promise<Connect
     socket.on('error', onError);
     socket.once('end', onEnd);
     socket.once('close', onClose);
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
     if (useTls) {
       socket.once('secureConnect', onConnected);
     } else if (given !== undefined) {

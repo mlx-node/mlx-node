@@ -5,7 +5,7 @@ import http from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Duplex } from 'node:stream';
+import { Duplex } from 'node:stream';
 import tls from 'node:tls';
 
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
@@ -28,7 +28,13 @@ import {
   parseRelayUrl,
   type RelayEndpoint,
 } from '../src/remote/relay/address.js';
-import { classifyRelayError, connectRelaySocket, RelayConnectError } from '../src/remote/relay/connect.js';
+import {
+  classifyRelayError,
+  connectRelaySocket,
+  RelayConnectError,
+  type RelaySocketConnector,
+  type RelaySocketOptions,
+} from '../src/remote/relay/connect.js';
 import {
   createRemoteDialer,
   RELAY_HOST_OFFLINE_TEXT,
@@ -59,7 +65,7 @@ import {
 } from '../src/remote/relay/protocol.js';
 import { RELAY_SOURCE } from '../src/remote/relay/worker/relay-source.js';
 import { openRemoteStore, type RemoteStore, type SecretBox } from '../src/remote/store.js';
-import { acceptWebSocketUpgrade, WebSocketUpgradeError, type WsOptions } from '../src/remote/ws.js';
+import { acceptWebSocketUpgrade, RemoteWebSocket, WebSocketUpgradeError, type WsOptions } from '../src/remote/ws.js';
 import { startFakeRelay, type FakeRelay } from './fixtures/relay-harness.js';
 
 const NO_KEEPALIVE: WsOptions = { pingIntervalMs: 0, pongTimeoutMs: 0 };
@@ -587,6 +593,135 @@ describe('relay Worker', () => {
   });
 });
 
+describe('relay dialer', () => {
+  const endpoint: RelayEndpoint = { url: 'https://portato-relay-1a2b3c4d.alice.workers.dev', accessKey: newRelayKey() };
+
+  /** A relay that answers an upgrade only when the test says so. */
+  function heldRelay(): {
+    calls: Array<{ opts: RelaySocketOptions; answer: () => void }>;
+    connectSocket: RelaySocketConnector;
+  } {
+    const calls: Array<{ opts: RelaySocketOptions; answer: () => void }> = [];
+    const connectSocket: RelaySocketConnector = (opts) =>
+      new Promise<RemoteWebSocket>((resolve) => {
+        const answer = (): void => {
+          const wire = new Duplex({ read() {}, write: (_chunk, _encoding, callback) => callback() });
+          resolve(new RemoteWebSocket(wire, true, NO_KEEPALIVE, undefined, true));
+        };
+        calls.push({ opts, answer });
+      });
+    return { calls, connectSocket };
+  }
+
+  function track<T>(promise: Promise<T>): { result: T | Error | null } {
+    const state: { result: T | Error | null } = { result: null };
+    promise.then(
+      (value) => (state.result = value),
+      (err: unknown) => (state.result = err instanceof Error ? err : new Error(String(err))),
+    );
+    return state;
+  }
+
+  it('lets each caller of a shared relay upgrade give up at its own deadline without ending it for the others', async () => {
+    vi.useFakeTimers();
+    const relay = heldRelay();
+    const dialer = new RelayDialer({ allowInsecure: () => false, connectSocket: relay.connectSocket });
+    cleanups.push(() => dialer.close());
+    const patient = track(dialer.openStream(endpoint, 0));
+    const hurried = track(dialer.openStream(endpoint, 300));
+    expect(relay.calls).toHaveLength(1);
+    expect(relay.calls[0]!.opts.timeoutMs).toBe(10_000);
+    await vi.advanceTimersByTimeAsync(299);
+    expect(hurried.result).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+    expect((hurried.result as Error).message).toBe('Relay connection timed out after 300 ms');
+    expect(relay.calls[0]!.opts.signal?.aborted).toBe(false);
+    relay.calls[0]!.answer();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(patient.result).toBeInstanceOf(Duplex);
+    (patient.result as Duplex).destroy();
+    expect(relay.calls).toHaveLength(1);
+  });
+
+  it('drops a relay upgrade that has not answered in 10 s, so the next call starts a fresh one', async () => {
+    vi.useFakeTimers();
+    const relay = heldRelay();
+    const dialer = new RelayDialer({ allowInsecure: () => false, connectSocket: relay.connectSocket });
+    cleanups.push(() => dialer.close());
+    const first = track(dialer.openStream(endpoint, 0));
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(first.result).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+    expect((first.result as Error).message).toBe('The relay did not answer within 10000 ms');
+    expect(relay.calls[0]!.opts.signal?.aborted).toBe(true);
+    expect(dialer.sessionCount).toBe(0);
+    const second = track(dialer.openStream(endpoint, 0));
+    expect(relay.calls).toHaveLength(2);
+    relay.calls[1]!.answer();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(second.result).toBeInstanceOf(Duplex);
+    (second.result as Duplex).destroy();
+  });
+
+  it('does not try direct again after a refusal when the relay fails', async () => {
+    let tries = 0;
+    const dialer = createRemoteDialer({
+      isNearby: () => true,
+      relay: { openStream: () => Promise.reject(new RelayConnectError('limit', 'Over the limit')), close: () => {} },
+      connectDirect: () => {
+        tries += 1;
+        return Promise.reject(new Error('connect ECONNREFUSED'));
+      },
+    });
+    await expect(
+      dialer.connect({ hostId: 'h', host: '127.0.0.1', port: 9, relay: endpoint }, 5_000, () =>
+        Promise.reject(new Error('unused')),
+      ),
+    ).rejects.toThrow('Over the limit');
+    expect(tries).toBe(1);
+  });
+
+  it('drops the socket of a relay upgrade that is aborted', async () => {
+    const held: net.Socket[] = [];
+    const silent = net.createServer((socket) => {
+      held.push(socket);
+      socket.resume();
+    });
+    await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => {
+      for (const socket of held) socket.destroy();
+      return new Promise<void>((resolve) => silent.close(() => resolve()));
+    });
+    const upgrade = new AbortController();
+    const pending = connectRelaySocket({
+      url: `http://127.0.0.1:${String((silent.address() as net.AddressInfo).port)}`,
+      path: '/v1/connect',
+      headers: {},
+      allowInsecure: true,
+      timeoutMs: 10_000,
+      signal: upgrade.signal,
+    });
+    await vi.waitFor(() => expect(held).toHaveLength(1));
+    const serverSideClosed = new Promise<void>((resolve) => held[0]!.once('close', () => resolve()));
+    upgrade.abort();
+    await expect(pending).rejects.toThrow('WebSocket connection aborted');
+    await serverSideClosed;
+  });
+
+  it('ends a pending relay upgrade and its waiters on close', async () => {
+    vi.useFakeTimers();
+    const relay = heldRelay();
+    const dialer = new RelayDialer({ allowInsecure: () => false, connectSocket: relay.connectSocket });
+    const waiting = track(dialer.openStream(endpoint, 0));
+    await vi.advanceTimersByTimeAsync(10);
+    dialer.close();
+    await vi.advanceTimersByTimeAsync(0);
+    expect((waiting.result as Error).message).toBe('Relay dialer is closed');
+    expect(relay.calls[0]!.opts.signal?.aborted).toBe(true);
+    expect(dialer.sessionCount).toBe(0);
+  });
+});
+
 describe('relay host connector', () => {
   it('opens the session for a CONN_OPEN that arrives in the same read as the 101 answer', async () => {
     const wsFrame = (payload: Buffer): Buffer => Buffer.concat([Buffer.from([0x82, payload.length]), payload]);
@@ -860,10 +995,11 @@ describe('relay end to end (in-process Worker)', () => {
       return new Promise<void>((resolve) => silent.close(() => resolve()));
     });
     const silentPort = (silent.address() as net.AddressInfo).port;
-    // Packets to the port are dropped: the connect only ends at its own timeout.
-    const dropped: DirectConnector = (_host, _port, timeoutMs) =>
+    // Packets to the port are dropped: the connect only ends at its own timeout or when it is aborted.
+    const dropped: DirectConnector = (_host, _port, timeoutMs, signal) =>
       new Promise<Duplex>((_resolve, reject) => {
-        setTimeout(() => reject(new Error('Direct connection timed out')), timeoutMs).unref();
+        if (timeoutMs > 0) setTimeout(() => reject(new Error('Direct connection timed out')), timeoutMs).unref();
+        signal?.addEventListener('abort', () => reject(new Error('Connection aborted')), { once: true });
       });
     for (const connectDirect of [undefined, dropped]) {
       const chain = await startChain({ nearby: true, ...(connectDirect !== undefined ? { connectDirect } : {}) });
@@ -880,6 +1016,46 @@ describe('relay end to end (in-process Worker)', () => {
       dialed.socket.destroy();
     }
     expect(held.length).toBeGreaterThan(0);
+  });
+
+  it('goes direct after all when the direct try was only slow and the relay fails', async () => {
+    const chain = await startChain({ nearby: true });
+    const conns: net.Socket[] = [];
+    // Answers TLS 600 ms late, past the chain's 200 ms direct cap.
+    const slow = net.createServer((client) => {
+      conns.push(client);
+      client.pause();
+      client.on('error', () => {});
+      const timer = setTimeout(() => {
+        const upstream = net.connect(chain.gatewayPort, '127.0.0.1', () => {
+          client.pipe(upstream);
+          upstream.pipe(client);
+          client.resume();
+        });
+        upstream.on('error', () => client.destroy());
+        client.once('close', () => upstream.destroy());
+      }, 600);
+      client.once('close', () => clearTimeout(timer));
+    });
+    await new Promise<void>((resolve) => slow.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => {
+      for (const socket of conns) socket.destroy();
+      return new Promise<void>((resolve) => slow.close(() => resolve()));
+    });
+    chain.relay.failUpgradesWith(429, 'daily-limit');
+    const startedAt = Date.now();
+    const dialed = await openVerifiedPqTlsSocket({
+      host: '127.0.0.1',
+      port: (slow.address() as net.AddressInfo).port,
+      expectedFingerprint256: chain.identity.certFingerprint256,
+      timeoutMs: 5_000,
+      via: chain.route(chain.identity.hostId),
+    });
+    expect(dialed.path).toBe('direct');
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
+    expect(chain.dialer.pathOf(chain.identity.hostId)).toBe('direct');
+    expect(conns).toHaveLength(2);
+    dialed.socket.destroy();
   });
 
   it('reports a host that is not connected to Cloudflare', async () => {

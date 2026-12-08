@@ -24,6 +24,8 @@ export type RemotePath = 'direct' | 'relay';
 export const DIRECT_PROBE_MS = 1_500;
 export const PATH_CACHE_MS = 60_000;
 export const RELAY_IDLE_MS = 60_000;
+/** How long a shared relay connection may take to open, whatever deadline its first caller had. */
+export const RELAY_UPGRADE_TIMEOUT_MS = 10_000;
 
 export const RELAY_HOST_OFFLINE_TEXT = 'The other device is not connected to Cloudflare right now.';
 
@@ -165,15 +167,39 @@ export function createRemoteDialer(opts: RemoteDialerOptions): RemoteDialer {
         return await secure(socket, 'direct', remaining());
       }
 
+      let cut = false;
+      /** Direct TCP then TLS within the deadline; a `capMs` timer ends the try sooner and sets `cut`. */
+      const tryDirect = async (capMs: number): Promise<T> => {
+        const cap = new AbortController();
+        let stream: Duplex | null = null;
+        const timer =
+          capMs > 0
+            ? setTimeout(() => {
+                cut = true;
+                cap.abort();
+                stream?.destroy();
+              }, capMs)
+            : null;
+        timer?.unref();
+        try {
+          const stop = signal === undefined ? cap.signal : AbortSignal.any([signal, cap.signal]);
+          stream = await connectDirect(route.host, route.port, remaining(), stop);
+          if (cap.signal.aborted) {
+            stream.destroy();
+            throw new Error('Direct connection timed out');
+          }
+          return await secure(stream, 'direct', remaining());
+        } finally {
+          if (timer !== null) clearTimeout(timer);
+        }
+      };
+
       const nearby = route.hostId !== null && opts.isNearby(route.hostId);
       if (hasDirect && (nearby || cachedPath(route.hostId) !== 'relay')) {
         // The direct try is a probe even while Bonjour sees the Mac: a firewall that drops packets to its port must
         // still leave the relay its time.
-        const directEndsAt = now() + (timeoutMs > 0 ? Math.min(directProbeMs, remaining()) : directProbeMs);
-        const probe = (): number => Math.max(1, directEndsAt - now());
         try {
-          const socket = await connectDirect(route.host, route.port, probe(), signal);
-          const secured = await secure(socket, 'direct', probe());
+          const secured = await tryDirect(timeoutMs > 0 ? Math.min(directProbeMs, remaining()) : directProbeMs);
           remember(route.hostId, 'direct');
           return secured;
         } catch (err) {
@@ -187,6 +213,16 @@ export function createRemoteDialer(opts: RemoteDialerOptions): RemoteDialer {
         remember(route.hostId, 'relay');
         return secured;
       } catch (err) {
+        // A direct path that was only slow still beats a relay that is down.
+        if (cut && signal?.aborted !== true && (timeoutMs <= 0 || now() - startedAt < timeoutMs)) {
+          try {
+            const secured = await tryDirect(0);
+            remember(route.hostId, 'direct');
+            return secured;
+          } catch {
+            // The relay's error is the one to show.
+          }
+        }
         forget(route.hostId);
         throw err;
       }
@@ -215,6 +251,8 @@ interface SessionEntry {
   ready: Promise<ClientSession> | null;
   session: ClientSession | null;
   idleTimer: ReturnType<typeof setTimeout> | null;
+  /** Ends the upgrade while it is still under way, for every waiter. */
+  cancel: ((err: Error) => void) | null;
 }
 
 export interface RelayDialerOptions {
@@ -250,10 +288,10 @@ export class RelayDialer implements RelayStreamOpener {
     const key = `${endpoint.url}#${endpoint.accessKey}`;
     let entry = this._sessions.get(key);
     if (entry === undefined) {
-      entry = this._start(key, endpoint, timeoutMs);
+      entry = this._start(key, endpoint);
       this._sessions.set(key, entry);
     }
-    const session = await raceAbort(entry.ready!, signal);
+    const session = await raceDeadline(entry.ready!, timeoutMs, signal);
     if (session.mux.destroyed) throw new RelayConnectError('network', 'Relay connection closed');
     return session.mux.openStream();
   }
@@ -262,102 +300,139 @@ export class RelayDialer implements RelayStreamOpener {
     this._closed = true;
     for (const entry of Array.from(this._sessions.values())) {
       if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
+      entry.cancel?.(new RelayConnectError('network', 'Relay dialer is closed'));
       entry.session?.ws.terminate();
     }
     this._sessions.clear();
   }
 
-  private _start(key: string, endpoint: RelayEndpoint, timeoutMs: number): SessionEntry {
-    const entry: SessionEntry = { ready: null, session: null, idleTimer: null };
+  private _start(key: string, endpoint: RelayEndpoint): SessionEntry {
+    const entry: SessionEntry = { ready: null, session: null, idleTimer: null, cancel: null };
     const drop = (): void => {
       if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
       entry.idleTimer = null;
       if (this._sessions.get(key) === entry) this._sessions.delete(key);
     };
-    entry.ready = this._connectSocket({
-      url: endpoint.url,
-      path: RELAY_CONNECT_PATH,
-      headers: { [RELAY_ACCESS_KEY_HEADER]: endpoint.accessKey },
-      allowInsecure: this._allowInsecure(),
-      timeoutMs,
-      ...(this._wsOptions !== undefined ? { wsOptions: this._wsOptions } : {}),
-    }).then(
-      (ws) => {
-        if (this._closed || this._sessions.get(key) !== entry) {
-          ws.terminate();
-          throw new RelayConnectError('network', 'Relay connection closed');
-        }
-        const writer = new FrameWriter({ send: (message) => ws.send(message) });
-        const onStreamCount = (count: number): void => {
-          if (count > 0) {
-            if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
-            entry.idleTimer = null;
-            return;
-          }
-          if (entry.idleTimer !== null) return;
-          entry.idleTimer = setTimeout(() => {
-            entry.idleTimer = null;
-            writer.flush();
-            ws.close(1000, 'idle');
-          }, this._idleMs);
-          entry.idleTimer.unref();
-        };
-        const mux = new MuxSession({
-          role: 'client',
-          sendFrame: (type, stream, payload) => writer.push(encodeFrame('client', type, 0, stream, payload)),
-          onStreamCountChange: onStreamCount,
-        });
-        onStreamCount(0);
-        ws.on('message', (data, isBinary) => {
-          if (!isBinary || typeof data === 'string') {
-            ws.terminate();
-            return;
-          }
-          let frames;
-          try {
-            frames = decodeFrames('client', data);
-          } catch {
-            ws.terminate();
-            return;
-          }
-          for (const frame of frames) mux.handleFrame(frame.type, frame.stream, frame.payload);
-        });
-        ws.on('error', () => {});
-        ws.once('close', (code, reason) => {
-          drop();
-          writer.close();
-          mux.destroy(
-            code === CLOSE_HOST_OFFLINE
-              ? new RelayConnectError('offline', RELAY_HOST_OFFLINE_TEXT)
-              : new RelayConnectError('network', reason.length > 0 ? reason : 'Relay connection closed'),
-          );
-        });
-        const session = { ws, mux };
-        entry.session = session;
-        ws.start();
-        return session;
-      },
-      (err: unknown) => {
+    const upgrade = new AbortController();
+    entry.ready = new Promise<ClientSession>((resolve, reject) => {
+      const deadline = setTimeout(() => {
+        entry.cancel?.(
+          new RelayConnectError('network', `The relay did not answer within ${String(RELAY_UPGRADE_TIMEOUT_MS)} ms`),
+        );
+      }, RELAY_UPGRADE_TIMEOUT_MS);
+      deadline.unref();
+      entry.cancel = (err) => {
+        entry.cancel = null;
+        clearTimeout(deadline);
+        upgrade.abort();
         drop();
-        throw err;
-      },
-    );
+        reject(err);
+      };
+      this._connectSocket({
+        url: endpoint.url,
+        path: RELAY_CONNECT_PATH,
+        headers: { [RELAY_ACCESS_KEY_HEADER]: endpoint.accessKey },
+        allowInsecure: this._allowInsecure(),
+        timeoutMs: RELAY_UPGRADE_TIMEOUT_MS,
+        signal: upgrade.signal,
+        ...(this._wsOptions !== undefined ? { wsOptions: this._wsOptions } : {}),
+      }).then(
+        (ws) => {
+          if (entry.cancel === null) {
+            ws.terminate();
+            return;
+          }
+          entry.cancel = null;
+          clearTimeout(deadline);
+          resolve(this._open(entry, ws, drop));
+        },
+        (err: unknown) => entry.cancel?.(err instanceof Error ? err : new Error(String(err))),
+      );
+    });
     return entry;
+  }
+
+  private _open(entry: SessionEntry, ws: RemoteWebSocket, drop: () => void): ClientSession {
+    const writer = new FrameWriter({ send: (message) => ws.send(message) });
+    const onStreamCount = (count: number): void => {
+      if (count > 0) {
+        if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
+        entry.idleTimer = null;
+        return;
+      }
+      if (entry.idleTimer !== null) return;
+      entry.idleTimer = setTimeout(() => {
+        entry.idleTimer = null;
+        writer.flush();
+        ws.close(1000, 'idle');
+      }, this._idleMs);
+      entry.idleTimer.unref();
+    };
+    const mux = new MuxSession({
+      role: 'client',
+      sendFrame: (type, stream, payload) => writer.push(encodeFrame('client', type, 0, stream, payload)),
+      onStreamCountChange: onStreamCount,
+    });
+    onStreamCount(0);
+    ws.on('message', (data, isBinary) => {
+      if (!isBinary || typeof data === 'string') {
+        ws.terminate();
+        return;
+      }
+      let frames;
+      try {
+        frames = decodeFrames('client', data);
+      } catch {
+        ws.terminate();
+        return;
+      }
+      for (const frame of frames) mux.handleFrame(frame.type, frame.stream, frame.payload);
+    });
+    ws.on('error', () => {});
+    ws.once('close', (code, reason) => {
+      drop();
+      writer.close();
+      mux.destroy(
+        code === CLOSE_HOST_OFFLINE
+          ? new RelayConnectError('offline', RELAY_HOST_OFFLINE_TEXT)
+          : new RelayConnectError('network', reason.length > 0 ? reason : 'Relay connection closed'),
+      );
+    });
+    const session = { ws, mux };
+    entry.session = session;
+    ws.start();
+    return session;
   }
 }
 
-function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-  if (signal === undefined) return promise;
+/** `promise`, unless this caller's own deadline or signal ends its wait first; the promise itself runs on. */
+function raceDeadline<T>(promise: Promise<T>, timeoutMs: number, signal: AbortSignal | undefined): Promise<T> {
+  if (signal === undefined && timeoutMs <= 0) return promise;
   return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => reject(abortError());
-    signal.addEventListener('abort', onAbort, { once: true });
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const done = (): void => {
+      if (timer !== null) clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onAbort = (): void => {
+      done();
+      reject(abortError());
+    };
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        done();
+        reject(new RelayConnectError('network', `Relay connection timed out after ${String(timeoutMs)} ms`));
+      }, timeoutMs);
+      timer.unref();
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
     promise.then(
       (value) => {
-        signal.removeEventListener('abort', onAbort);
+        done();
         resolve(value);
       },
       (err: unknown) => {
-        signal.removeEventListener('abort', onAbort);
+        done();
         reject(err instanceof Error ? err : new Error(String(err)));
       },
     );

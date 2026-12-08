@@ -38,6 +38,7 @@ export interface RelaySocketOptions {
   headers: Record<string, string>;
   allowInsecure: boolean;
   timeoutMs: number;
+  signal?: AbortSignal;
   wsOptions?: WsOptions;
 }
 
@@ -86,6 +87,7 @@ export const connectRelaySocket: RelaySocketConnector = async (opts) => {
         ...opts.headers,
       },
       timeoutMs: opts.timeoutMs,
+      ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
       manualStart: true,
       wsOptions: {
         ...opts.wsOptions,
