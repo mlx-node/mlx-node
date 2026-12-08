@@ -2,12 +2,13 @@
  * The host's side of `mlx_browser`: a local socket that runs a browser call for a live session key only when the
  * host allowed that exact call. Every allow (no card, a card, Bypass) mints a single-use grant `{toolCallId, tool,
  * sig, origin, owner}` here before the agent hears it, under the tool call id of the ACP permission request it
- * answered. The moment the call's frame reaches `mlx_browser` the call is booked: the frame names that tool call id
- * (`_meta["x.ai/toolCallId"]`), and the booking takes the grant minted under it only when the grant's tool and
- * signature are the frame's call, so it names the owner (turn, wake or run) the call belongs to; no other grant is
- * ever matched. It carries the stop generation of that moment. In its turn the call runs by its booking only; a
- * cancel drops exactly that booking. A call with no grant is refused: a saved allow rule (no ACP request reached the
- * host) or a process that read the key from `ps eww` drives nothing.
+ * answered, stamped with the conversation's stop generation of that moment. The moment the call's frame reaches
+ * `mlx_browser` the call is booked: the frame names that tool call id (`_meta["x.ai/toolCallId"]`), and the booking
+ * takes the grant minted under it only when the grant's tool and signature are the frame's call, so it names the
+ * owner (turn, wake or run) the call belongs to and carries the grant's stop generation; no other grant is ever
+ * matched. A Stop after the allow therefore refuses the call at MAIN however late its booking comes. In its turn the
+ * call runs by its booking only; a cancel drops exactly that booking. A call with no grant is refused: a saved allow
+ * rule (no ACP request reached the host) or a process that read the key from `ps eww` drives nothing.
  *
  * One endpoint per Control Panel run: a Unix domain socket `b-<random>.sock` in a 0700 folder of the app data, or, when
  * that path passes the ~104-byte `sun_path` limit, in a fresh 0700 folder under the system temp folder; on Windows a
@@ -83,7 +84,7 @@ export interface BrowserJob {
   conv: string;
   owner: string;
   origin: string | null;
-  /** The conversation's stop generation when the call was booked: MAIN refuses the call once it went up. */
+  /** The conversation's stop generation when the call was allowed (its grant minted): MAIN refuses it past that. */
   gen: number;
   call: BrowserCall;
 }
@@ -105,7 +106,7 @@ export interface BrowserBrokerOptions {
   run(job: BrowserJob, signal: AbortSignal): Promise<BrokerReply>;
 }
 
-/** A call booked when its frame reached `mlx_browser`: the grant it took, and the stop generation then. */
+/** A call booked when its frame reached `mlx_browser`: the grant it took, with that grant's stop generation. */
 interface Booking {
   call: BrowserCall;
   conv: string;
@@ -122,10 +123,15 @@ interface Queued {
   done: (reply: BrokerReply) => void;
 }
 
+/** A grant as the broker keeps it: with the conversation's stop generation when it was minted. */
+interface Granted extends BrowserGrant {
+  gen: number;
+}
+
 class KeySession {
   readonly mode: ChatMode;
   /** By tool call id, oldest first: the grants no frame named yet. */
-  readonly grants = new Map<string, BrowserGrant>();
+  readonly grants = new Map<string, Granted>();
   readonly steps = new Map<string, number>();
   /** Owners the user stopped (Stop, or the tab's close) until they end: each call of theirs answers `stopped`. */
   readonly stopped = new Map<string, string | null>();
@@ -267,13 +273,14 @@ export class BrowserBroker {
   }
 
   /**
-   * Mints one grant under its tool call id; past {@link GRANTS_MAX} unused ones the oldest goes. False for a key that
-   * is not live or an id that is not one. A second allow under an id whose grant no frame named yet mints nothing and
-   * drops that grant too: a frame cannot tell the two apart.
+   * Mints one grant under its tool call id, with the conversation's stop generation now; past {@link GRANTS_MAX}
+   * unused ones the oldest goes. False for a key that is not live or an id that is not one. A second allow under an id
+   * whose grant no frame named yet mints nothing and drops that grant too: a frame cannot tell the two apart.
    */
   grant(key: string, grant: BrowserGrant): boolean {
     const session = this.keys.get(keyHash(key))?.session;
-    if (session === undefined || !isToolCallId(grant.toolCallId)) return false;
+    const facts = this.facts(key);
+    if (session === undefined || facts === null || !isToolCallId(grant.toolCallId)) return false;
     if (session.grants.delete(grant.toolCallId)) return false;
     session.grants.set(grant.toolCallId, {
       toolCallId: grant.toolCallId,
@@ -282,6 +289,7 @@ export class BrowserBroker {
       origin: grant.origin,
       owner: grant.owner,
       ...(grant.helper === true ? { helper: true as const } : {}),
+      gen: this.opts.gen(facts.conv),
     });
     for (const id of session.grants.keys()) {
       if (session.grants.size <= GRANTS_MAX) break;
@@ -440,9 +448,10 @@ export class BrowserBroker {
   }
 
   /**
-   * Books `call` as `id`: it takes the grant minted under `toolCallId` when that grant is for this exact call, and the
-   * stop generation of its conversation now. The grant is spent once a frame named its id, whatever call that frame
-   * holds. No such grant (or no live session), no booking: the call then answers `consent-needed` (or `off`).
+   * Books `call` as `id`: it takes the grant minted under `toolCallId` when that grant is for this exact call, with the
+   * stop generation of its allow, not of the booking's arrival. The grant is spent once a frame named its id, whatever
+   * call that frame holds. No such grant (or no live session), no booking: the call then answers `consent-needed` (or
+   * `off`).
    */
   private reserve(key: string, session: KeySession, id: string, toolCallId: string, call: BrowserCall): void {
     if (session.booked.has(id)) return;
@@ -458,7 +467,7 @@ export class BrowserBroker {
       owner: grant.owner,
       origin: grant.origin,
       helper: grant.helper === true,
-      gen: this.opts.gen(facts.conv),
+      gen: grant.gen,
     });
   }
 

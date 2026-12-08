@@ -404,8 +404,12 @@ describe('browser broker: keys and grants', () => {
     const ran = s.control.ops().length;
     expect(code(await s.ask(CLICK))).toBe('stopped');
     expect(s.control.ops().length).toBe(ran);
-    // t3 never used the tab, so Stop did not cover it.
+    // t3 never used the tab, so Stop did not stop it; its grant came before the Stop, so MAIN gets the old generation.
     expect(code(await s.ask(SNAP))).toBe('page');
+    expect(s.control.ops().at(-1)).toMatchObject({ owner: 't3', gen: 0 });
+    s.allow(SNAP, 't3');
+    expect(code(await s.ask(SNAP))).toBe('page');
+    expect(s.control.ops().at(-1)).toMatchObject({ owner: 't3', gen: 1 });
   });
 
   it('Stop keeps each owner it hit stopped until that owner ends: one in flight at MAIN, one waiting here, later grants too', async () => {
@@ -726,7 +730,7 @@ describe('browser broker: queue and take over', () => {
     }
   });
 
-  it('stop generation: stamps each call with the generation MAIN told last for its conversation', async () => {
+  it('stop generation: stamps each call with the generation MAIN told last for its conversation when it was allowed', async () => {
     const s = await setup();
     const other = s.issue('chat', 'c2');
     const sent = (conv: string): number[] =>
@@ -744,10 +748,14 @@ describe('browser broker: queue and take over', () => {
     }
     s.allow(SNAP, 'w1', null, other);
     expect(code(await s.ask(SNAP, other))).toBe('page');
+    // Allowed before a Stop: the call carries the generation of its allow, however late its frame comes.
+    s.allow(SNAP, 't5');
+    s.control.emit({ conv: 'c1', kind: 'stop', gen: 6 });
+    expect(code(await s.ask(SNAP))).toBe('page');
     s.service.ownerEnded(s.key, 't4');
     s.service.closeTab('c1');
     await until(() => s.control.calls.some((c) => c.request.op.kind === 'close'));
-    expect(sent('c1')).toEqual([0, 1, 2, 5, 5, 5]);
+    expect(sent('c1')).toEqual([0, 1, 2, 5, 5, 6, 6]);
     expect(sent('c2')).toEqual([0]);
   });
 

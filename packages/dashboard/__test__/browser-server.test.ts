@@ -9,7 +9,7 @@
 
 import { spawn } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
-import { createServer, type Socket } from 'node:net';
+import { connect, createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -552,13 +552,13 @@ function codeOf(reply: Record<string, unknown> | undefined): string | null {
   return parsed === null ? null : parsed.kind === 'error' ? parsed.code : parsed.kind;
 }
 
-/** A running `mlx_browser` for `key` of `host`: frames in, the parsed reply lines out. */
-function serve(host: BrowserService, key: string) {
+/** A running `mlx_browser` for `key` of `host` (asking it at `endpoint`): frames in, the parsed reply lines out. */
+function serve(host: BrowserService, key: string, endpoint = host.endpoint) {
   const child = spawn(process.execPath, [BOOTSTRAP], {
     env: {
       PATH: process.env.PATH ?? '/usr/bin:/bin',
       NODE_NO_WARNINGS: '1',
-      MLX_BROWSER_ENDPOINT: host.endpoint,
+      MLX_BROWSER_ENDPOINT: endpoint,
       MLX_BROWSER_KEY: key,
     },
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -648,6 +648,101 @@ describe('mlx_browser and Stop', () => {
       ]);
     } finally {
       server.kill();
+      await host.close();
+    }
+  });
+
+  it('G-2: a call allowed before Stop whose booking reaches the host after it never runs at MAIN and answers stopped', async () => {
+    const STOPPED: AgentTabReply = { ok: false, code: 'stopped', reason: null, page: null, walk: null };
+    const seen: AgentTabRequest[] = [];
+    const ran: AgentTabRequest[] = [];
+    const listeners = new Set<(event: AgentTabEvent) => void>();
+    let mainGen = 0;
+    const main: BrowserControl = {
+      call: (_id, request) => {
+        if (request.op.kind === 'release' || request.op.kind === 'close') return Promise.resolve(PAGE);
+        seen.push(request);
+        // As MAIN: a call stamped below the tab's stop generation is refused before it is admitted.
+        if (request.gen < mainGen) return Promise.resolve(STOPPED);
+        ran.push(request);
+        return Promise.resolve(PAGE);
+      },
+      abort: () => {},
+      onEvent: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    const host = new BrowserService({ dir: join(ROOT, 'stop-late-book'), control: main });
+    host.attach({
+      session: () => ({ conv: 'c1', images: false }),
+      allowsOpen: () => true,
+      ledgerAdd: () => {},
+      holdCap: () => {},
+    });
+    await host.fresh();
+    const lateKey = host.issueKey('work')!;
+    // Between mlx_browser and the host: holds the booking line of the frame until released.
+    const proxyPath = join(mkdtempSync(join(tmpdir(), 'mlxbp-')), 'p.sock');
+    const held: string[] = [];
+    let open = false;
+    let release = (): void => {};
+    const gate = new Promise<void>((resolve) => {
+      release = () => {
+        open = true;
+        resolve();
+      };
+    });
+    const proxy = createServer((socket: Socket) => {
+      let line = '';
+      socket.setEncoding('utf8');
+      const onData = (d: string): void => {
+        line += d;
+        if (!line.includes('\n')) return;
+        socket.off('data', onData);
+        const first = line;
+        const forward = (): void => {
+          const up = connect(host.endpoint, () => up.write(first));
+          up.on('data', (b: Buffer) => socket.write(b));
+          up.on('close', () => socket.end());
+          up.on('error', () => socket.destroy());
+          socket.on('close', () => up.destroy());
+        };
+        if (!open && first.includes('"reserve"')) {
+          held.push(first);
+          void gate.then(forward);
+        } else forward();
+      };
+      socket.on('data', onData);
+      socket.on('error', () => {});
+    });
+    await new Promise<void>((resolve) => proxy.listen(proxyPath, resolve));
+    const click: BrowserCall = { tool: 'browser_click', ref: 'e7' };
+    host.grant(lateKey, {
+      toolCallId: 'call_helper',
+      tool: click.tool,
+      sig: callSignature(click),
+      origin: 'https://example.com',
+      owner: 'run:r1',
+      helper: true,
+    });
+    const server = serve(host, lateKey, proxyPath);
+    try {
+      server.write(callFor(1, 'browser_click', { ref: 'e7' }, 'call_helper'));
+      // mlx_browser took the frame and sent its booking; the host has not seen it yet.
+      await settle(() => held.length === 1, 5_000);
+      expect(held).toHaveLength(1);
+      mainGen = 1;
+      for (const listener of listeners) listener({ conv: 'c1', kind: 'stop', gen: 1 });
+      release();
+      await settle(() => server.replies().has(1), 5_000);
+      await server.end();
+      expect(codeOf(server.replies().get(1))).toBe('stopped');
+      expect(ran).toEqual([]);
+      expect(seen.map((r) => [r.op.kind, r.owner, r.gen])).toEqual([['click', 'run:r1', 0]]);
+    } finally {
+      server.kill();
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
       await host.close();
     }
   });
