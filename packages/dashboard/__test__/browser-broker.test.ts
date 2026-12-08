@@ -488,6 +488,24 @@ describe('browser broker: keys and grants', () => {
     ]);
   });
 
+  it('R7 H-2: Stop and close leave an owner MAIN never admitted: its call got no-tab before another owner opened the tab', async () => {
+    const s = await setup('work');
+    const NO_TAB: AgentTabReply = { ok: false, code: 'no-tab', reason: null, page: null, walk: null };
+    s.control.answer = (request) => (request.owner === 't1' ? NO_TAB : PAGE);
+    s.allow(SNAP, 't1');
+    expect(code(await s.ask(SNAP))).toBe('no-tab');
+    s.allow(SNAP, 'run:r1');
+    expect(code(await s.ask(SNAP))).toBe('page');
+    s.control.emit({ conv: 'c1', kind: 'stop', gen: 1 });
+    expect(s.told).toEqual([{ key: s.key, owner: 'run:r1' }]);
+    s.told.length = 0;
+    s.service.closeTab('c1');
+    expect(s.told).toEqual([{ key: s.key, owner: 'run:r1' }]);
+    s.control.answer = () => PAGE;
+    s.allow(SNAP, 't1');
+    expect(code(await s.ask(SNAP))).toBe('page');
+  });
+
   it('a stopped tab that is no Stop (the last active owner ended) keeps the grants of an owner still waiting', async () => {
     const s = await setup();
     let answer!: (reply: AgentTabReply) => void;

@@ -13,6 +13,7 @@ import {
   BROKER_WAIT_EXTRA_MS,
   OP_BUDGET_MS,
   TAKE_OVER_WAIT_MS,
+  type AgentTabErrorCode,
   type AgentTabEvent,
   type AgentTabOp,
   type AgentTabReply,
@@ -125,6 +126,23 @@ interface Hold {
 
 type Sent = { kind: 'reply'; reply: AgentTabReply } | { kind: 'lost' } | { kind: 'aborted' };
 
+/**
+ * An owner that sent ops for a conversation. `admitted`: a reply showed MAIN took it as an owner of the tab (or no reply
+ * came, so it may have); `sending`: its ops MAIN has not answered yet.
+ */
+interface Use {
+  conv: string;
+  mode: ChatMode;
+  admitted: boolean;
+  sending: number;
+}
+
+/**
+ * MAIN answers these before it takes the call's owner: no tab or window, or a stop (an owner it took and then stopped
+ * was hit by that Stop or close while its call waited here, or was taken by an earlier reply).
+ */
+const NOT_ADMITTED: readonly AgentTabErrorCode[] = ['no-tab', 'no-window', 'stopped'];
+
 const NO_HOOKS: BrowserHooks = {
   session: () => null,
   allowsOpen: () => false,
@@ -198,7 +216,7 @@ export class BrowserService implements BrowserSource {
   private readonly tabs = new Map<string, TabView>();
   private readonly holds = new Set<Hold>();
   /** By key, then owner: the conversation (and mode) an owner sent ops for, until it ends. */
-  private readonly used = new Map<string, Map<string, { conv: string; mode: ChatMode }>>();
+  private readonly used = new Map<string, Map<string, Use>>();
   /** By conversation: the stop generation MAIN's events told last. */
   private readonly gens = new Map<string, number>();
   private readonly unsubscribe: () => void;
@@ -301,9 +319,12 @@ export class BrowserService implements BrowserSource {
     const tab = this.tab(job.conv, job.mode);
     for (;;) {
       if (signal.aborted) return endedReply(signal.reason);
-      this.noteOwner(job);
+      const use = this.noteOwner(job);
       const sentAt = tab.stateSeq;
+      use.sending += 1;
       const sent = await this.send({ conv: job.conv, mode: job.mode, owner: job.owner, gen: job.gen, op }, signal);
+      use.sending -= 1;
+      if (sent.kind !== 'reply' || sent.reply.ok || !NOT_ADMITTED.includes(sent.reply.code)) use.admitted = true;
       if (sent.kind === 'aborted') return endedReply(signal.reason);
       if (sent.kind === 'lost') return lost();
       const reply = sent.reply;
@@ -334,13 +355,18 @@ export class BrowserService implements BrowserSource {
     return tab;
   }
 
-  private noteOwner(job: BrowserJob): void {
+  private noteOwner(job: BrowserJob): Use {
     let byOwner = this.used.get(job.key);
     if (byOwner === undefined) {
       byOwner = new Map();
       this.used.set(job.key, byOwner);
     }
-    byOwner.set(job.owner, { conv: job.conv, mode: job.mode });
+    let use = byOwner.get(job.owner);
+    if (use === undefined) {
+      use = { conv: job.conv, mode: job.mode, admitted: false, sending: 0 };
+      byOwner.set(job.owner, use);
+    }
+    return use;
   }
 
   private nextId(): string {
@@ -433,15 +459,15 @@ export class BrowserService implements BrowserSource {
   }
 
   /**
-   * MAIN stopped the conversation's owners: those that sent it ops and those whose calls wait here answer `stopped`
-   * from now on, whatever grant they hold, until they end. A call already on its way to MAIN carries the generation
-   * from before, so MAIN refuses it. The host hears each owner, for the cards it has open.
+   * MAIN stopped the conversation's owners: those MAIN took, those with an op at MAIN now and those whose calls wait
+   * here answer `stopped` from now on, whatever grant they hold, until they end. A call already on its way to MAIN
+   * carries the generation from before, so MAIN refuses it. The host hears each owner, for the cards it has open.
    */
   private stopOwnersOf(conv: string, reason: string | null): void {
     const hit: Array<[string, string]> = [];
     for (const [key, byOwner] of this.used) {
       for (const [owner, use] of byOwner) {
-        if (use.conv !== conv) continue;
+        if (use.conv !== conv || (!use.admitted && use.sending === 0)) continue;
         this.broker.stopOwner(key, owner, reason);
         hit.push([key, owner]);
       }
