@@ -26,6 +26,10 @@ export const REMOTE_HOW = {
       title: 'Its models, your folders',
       text: "The model picker lists that device's models, each with its quantizations inside. Work still reads and edits the folders on this {self}.",
     },
+    away: {
+      title: 'Private on every path',
+      text: 'On your network, your devices connect directly and skip Cloudflare. Away from home, your own relay carries the connection, encrypted end to end with post-quantum TLS, so Cloudflare cannot read it.',
+    },
   },
   demo: {
     work: 'Work',
@@ -46,5 +50,13 @@ export const REMOTE_HOW = {
       { label: 'UD-Q6_K', size: '29 GB' },
     ],
     more: '{n} more',
+    cloud: 'Cloudflare',
+    cipher: '7f3a 9c1e 04b2',
+    cannotRead: 'Sees only encrypted data',
+    home: 'On your network',
+    direct: 'Direct',
+    away: 'Away from home',
+    relay: 'Through your relay',
+    prompt: 'Summarize this folder',
   },
 } as const;

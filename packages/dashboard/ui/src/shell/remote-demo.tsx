@@ -4,16 +4,21 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Cloud,
   Folder,
+  Globe,
   Laptop,
   Monitor,
   ShieldCheck,
+  Wifi,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import { useLayoutEffect, useRef, useState, type ReactElement, type ReactNode } from 'react';
+import { useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactElement, type ReactNode } from 'react';
 
+import { svgId, type XY } from '../components/arc-x/chart/paths';
 import { CodeField } from '../components/arc-x/code-field/code-field';
 import { DrawnCheck } from '../components/arc-x/drawn-check/drawn-check';
+import { TOUR_TICK } from '../components/arc-x/feature-tour/feature-tour';
 import { LiveDot, type LiveDotProps } from '../components/arc-x/live-dot/live-dot';
 import { ModelBadge } from '../components/arc-x/model-badge/model-badge';
 import { ModelLogo } from '../components/arc-x/model-badge/model-logos';
@@ -52,6 +57,8 @@ export const REMOTE_SWITCH_POSTER = 5400;
 export const REMOTE_SWITCH_END = 5400;
 export const REMOTE_MODELS_POSTER = 4800;
 export const REMOTE_MODELS_END = 4800;
+export const REMOTE_AWAY_POSTER = 4000;
+export const REMOTE_AWAY_END = 6000;
 
 /**
  * ms: the laptop asks, the Mac Studio approves and shows a PIN and its verification code, the laptop types both (one
@@ -109,6 +116,25 @@ const MODELS = {
   close: 3760,
   where: 4240,
   back: 5800,
+} as const;
+
+/**
+ * ms: at home the lock goes straight from the laptop to the Mac Studio. Away, the relay's path is drawn and the lock goes
+ * up into the Cloudflare tile, which shows only the encrypted bytes, then down to the Mac Studio.
+ */
+const AWAY = {
+  homeFrom: 600,
+  homeTo: 1500,
+  relay: 2400,
+  sealed: 2640,
+  clear: 3000,
+  upFrom: 3200,
+  upTo: 3700,
+  cipherFrom: 3740,
+  cipherTo: 4240,
+  downFrom: 4280,
+  downTo: 4660,
+  arrived: 4700,
 } as const;
 
 function pressedAt(time: number, at: number): boolean {
@@ -294,11 +320,11 @@ function RequestDialog({ time }: { time: number }): ReactElement {
           </Badge>
         </div>
         <div className={styles.footer}>
-          <Button tabIndex={-1} size="sm" variant="ghost">
+          <Button className={styles.button} tabIndex={-1} size="sm" variant="ghost">
             {DEMO.deny}
           </Button>
           <Press down={pressedAt(time, PAIR.approve)}>
-            <Button tabIndex={-1} size="sm" variant="primary">
+            <Button className={styles.button} tabIndex={-1} size="sm" variant="primary">
               {DEMO.approve}
             </Button>
           </Press>
@@ -375,7 +401,7 @@ function ClientBody({ time }: { time: number }): ReactElement {
           <Monitor size={14} strokeWidth={1.75} className={styles.peerIcon} aria-hidden="true" />
           <span className={styles.peerName}>{DEMO.hostName}</span>
           <Press down={pressedAt(time, PAIR.press)}>
-            <Button tabIndex={-1} size="sm" variant="primary">
+            <Button className={styles.button} tabIndex={-1} size="sm" variant="primary">
               {DEMO.pair}
             </Button>
           </Press>
@@ -414,7 +440,7 @@ function ClientBody({ time }: { time: number }): ReactElement {
           value={CODE_CELLS.slice(0, Math.max(0, typed - DEMO.pinDigits.length))}
         />
         <div className={styles.footer}>
-          <Button tabIndex={-1} size="sm" variant="primary" loading={time >= PAIR.loading}>
+          <Button className={styles.button} tabIndex={-1} size="sm" variant="primary" loading={time >= PAIR.loading}>
             {DEMO.pair}
           </Button>
         </div>
@@ -576,6 +602,7 @@ function SwitcherPopover({ time }: { time: number }): ReactElement {
         <span className={styles.hostActions}>
           <Press down={pressedAt(time, SWITCH.engine)}>
             <Button
+              className={styles.button}
               tabIndex={-1}
               size="sm"
               variant={engineOn ? 'primary' : 'secondary'}
@@ -584,7 +611,7 @@ function SwitcherPopover({ time }: { time: number }): ReactElement {
               {DEMO.useEngine}
             </Button>
           </Press>
-          <Button tabIndex={-1} size="sm" variant="secondary">
+          <Button className={styles.button} tabIndex={-1} size="sm" variant="secondary">
             {DEMO.useControl}
           </Button>
         </span>
@@ -872,6 +899,275 @@ export function RemoteModels({ time }: { time: number }): ReactElement {
               <span className={styles.send} data-dim="">
                 <ArrowUp size={12} strokeWidth={2} aria-hidden="true" />
               </span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** The box between the two Macs, px. The direct line is at the cards' middle; the tile sits on top. */
+const RELAY = { width: 100, height: 172 } as const;
+const LINE_Y = RELAY.height / 2;
+const TILE_HEIGHT = 20;
+const HOST_END: XY = { x: 0, y: LINE_Y };
+const CLIENT_END: XY = { x: RELAY.width, y: LINE_Y };
+const TILE: XY = { x: RELAY.width / 2, y: TILE_HEIGHT / 2 };
+const APEX: XY = { x: RELAY.width / 2, y: TILE_HEIGHT };
+const CIPHER_TOP = TILE_HEIGHT + 2;
+const CIPHER_HEIGHT = 40;
+const LEG_SEAL_Y = 72;
+const DIRECT_SEALED = 240;
+
+function onLeg(from: XY, to: XY, y: number): XY {
+  return { x: from.x + ((to.x - from.x) * (y - from.y)) / (to.y - from.y), y };
+}
+
+function segment(from: XY, to: XY): string {
+  return `M${from.x} ${from.y}L${to.x} ${to.y}`;
+}
+
+const DIRECT_LINE = segment(CLIENT_END, HOST_END);
+const CLIENT_LEG = segment(CLIENT_END, APEX);
+const HOST_LEG = segment(APEX, HOST_END);
+const DIRECT_SEAL: XY = { x: RELAY.width / 2, y: LINE_Y };
+const HOST_LEG_SEAL = onLeg(APEX, HOST_END, LEG_SEAL_Y);
+const CLIENT_LEG_SEAL = onLeg(APEX, CLIENT_END, LEG_SEAL_Y);
+
+const TRIPS: readonly { key: string; from: number; to: number; points: readonly XY[] }[] = [
+  { key: 'direct', from: AWAY.homeFrom, to: AWAY.homeTo, points: [CLIENT_END, HOST_END] },
+  { key: 'up', from: AWAY.upFrom, to: AWAY.upTo, points: [CLIENT_END, APEX, TILE] },
+  { key: 'down', from: AWAY.downFrom, to: AWAY.downTo, points: [TILE, APEX, HOST_END] },
+];
+
+function distance(from: XY, to: XY): number {
+  return Math.hypot(to.x - from.x, to.y - from.y);
+}
+
+function pointAlong(points: readonly XY[], share: number): XY {
+  let total = 0;
+  for (let i = 1; i < points.length; i += 1) total += distance(points[i - 1], points[i]);
+  let left = total * share;
+  for (let i = 1; i < points.length; i += 1) {
+    const from = points[i - 1];
+    const to = points[i];
+    const length = distance(from, to);
+    if (left <= length || i === points.length - 1) {
+      const t = length === 0 ? 1 : Math.min(1, left / length);
+      return { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t };
+    }
+    left -= length;
+  }
+  return points[0];
+}
+
+function lockAt(time: number): { key: string; at: XY } | null {
+  const trip = TRIPS.find((item) => time >= item.from && time < item.to);
+  if (trip === undefined) return null;
+  const share = (time - trip.from) / (trip.to - trip.from);
+  return { key: trip.key, at: pointAlong(trip.points, share * share * (3 - 2 * share)) };
+}
+
+function place(at: XY): CSSProperties {
+  return { left: at.x, top: at.y };
+}
+
+function LineSeal({ at }: { at: XY }): ReactElement {
+  const still = useStaticMotion();
+  return (
+    <motion.span
+      className={styles.relaySeal}
+      style={place(at)}
+      initial={{ opacity: 0, scale: still ? 1 : 0.6 }}
+      animate={{ opacity: 1, scale: 1 }}
+      exit={{ opacity: 0, transition: still ? INSTANT : motionX.swap.out }}
+      transition={still ? INSTANT : motionTokens.spring.snappy}
+    >
+      <ShieldCheck size={11} strokeWidth={1.75} aria-hidden="true" />
+    </motion.span>
+  );
+}
+
+/** The prompt on its way: it never shows the words. Between two demo ticks it moves in a straight line. */
+function Lock({ at }: { at: XY }): ReactElement {
+  const still = useStaticMotion();
+  const tick = { duration: TOUR_TICK / 1000, ease: 'linear' } as const;
+  return (
+    <motion.span
+      className={styles.lock}
+      initial={{ opacity: 0, scale: still ? 1 : 0.6, x: at.x, y: at.y }}
+      animate={{ opacity: 1, scale: 1, x: at.x, y: at.y }}
+      exit={{ opacity: 0, transition: still ? INSTANT : motionX.swap.out }}
+      transition={still ? INSTANT : { default: motionTokens.spring.snappy, x: tick, y: tick }}
+    >
+      <ShieldCheck size={9} strokeWidth={2} aria-hidden="true" />
+    </motion.span>
+  );
+}
+
+/** The legs run under the encrypted bytes, so the mask hides them there while the bytes show. */
+function Relay({ time }: { time: number }): ReactElement {
+  const still = useStaticMotion();
+  const maskId = svgId(useId());
+  const relay = time >= AWAY.relay;
+  const cipher = time >= AWAY.cipherFrom && time < AWAY.cipherTo;
+  const lock = lockAt(time);
+  const draw = (drawn: boolean) =>
+    still
+      ? INSTANT
+      : drawn
+        ? motionX.spring.glide
+        : { duration: motionTokens.duration.fast, ease: motionTokens.ease.standard };
+  return (
+    <div className={styles.relay} style={{ width: RELAY.width }}>
+      <svg
+        className={styles.relayLines}
+        width={RELAY.width}
+        height={RELAY.height}
+        viewBox={`0 0 ${RELAY.width} ${RELAY.height}`}
+        aria-hidden="true"
+      >
+        <mask id={maskId} maskUnits="userSpaceOnUse" x={0} y={0} width={RELAY.width} height={RELAY.height}>
+          <rect width={RELAY.width} height={RELAY.height} fill="white" />
+          <AnimatePresence initial={false}>
+            {cipher ? (
+              <motion.rect
+                key="cipher"
+                y={APEX.y}
+                width={RELAY.width}
+                height={LEG_SEAL_Y - APEX.y}
+                fill="black"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1, transition: still ? INSTANT : motionX.swap.in }}
+                exit={{ opacity: 0, transition: still ? INSTANT : motionX.swap.out }}
+              />
+            ) : null}
+          </AnimatePresence>
+        </mask>
+        <path className={styles.quietLine} d={DIRECT_LINE} />
+        <motion.path
+          className={styles.liveLine}
+          d={DIRECT_LINE}
+          initial={false}
+          animate={{ pathLength: relay ? 0 : 1 }}
+          transition={draw(!relay)}
+        />
+        <g mask={`url(#${maskId})`}>
+          <path className={styles.quietLine} d={CLIENT_LEG} />
+          <path className={styles.quietLine} d={HOST_LEG} />
+          <motion.path
+            className={styles.liveLine}
+            d={CLIENT_LEG}
+            initial={false}
+            animate={{ pathLength: relay ? 1 : 0 }}
+            transition={draw(relay)}
+          />
+          <motion.path
+            className={styles.liveLine}
+            d={HOST_LEG}
+            initial={false}
+            animate={{ pathLength: relay ? 1 : 0 }}
+            transition={draw(relay)}
+          />
+        </g>
+      </svg>
+      <span className={styles.relayPort} style={place(HOST_END)} />
+      <span className={styles.relayPort} style={place(CLIENT_END)} />
+      <AnimatePresence initial={false}>
+        {time >= DIRECT_SEALED && !relay ? <LineSeal key="direct" at={DIRECT_SEAL} /> : null}
+        {time >= AWAY.sealed ? <LineSeal key="host-leg" at={HOST_LEG_SEAL} /> : null}
+        {time >= AWAY.sealed ? <LineSeal key="client-leg" at={CLIENT_LEG_SEAL} /> : null}
+      </AnimatePresence>
+      <AnimatePresence initial={false}>{lock !== null ? <Lock key={lock.key} at={lock.at} /> : null}</AnimatePresence>
+      <span className={styles.cloud} data-active={relay || undefined} style={{ ...place(TILE), height: TILE_HEIGHT }}>
+        <Cloud size={12} strokeWidth={1.75} aria-hidden="true" />
+        {HOW.cloud}
+      </span>
+      <AnimatePresence initial={false}>
+        {cipher ? (
+          <motion.span
+            key="cipher"
+            className={styles.cipherNote}
+            style={{ left: RELAY.width / 2, top: CIPHER_TOP, height: CIPHER_HEIGHT }}
+            initial={{ opacity: 0, y: still ? 0 : motionX.swap.rise }}
+            animate={{ opacity: 1, y: 0, transition: still ? INSTANT : motionX.swap.in }}
+            exit={{ opacity: 0, transition: still ? INSTANT : motionX.swap.out }}
+          >
+            <span className={styles.cipher}>{HOW.cipher}</span>
+            <span className={styles.cannotRead}>{HOW.cannotRead}</span>
+          </motion.span>
+        ) : null}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+function ArrivedPrompt(): ReactElement {
+  const still = useStaticMotion();
+  return (
+    <motion.p
+      className={styles.prompt}
+      initial={{ opacity: 0, y: still ? 0 : motionX.reveal.rise }}
+      animate={{
+        opacity: 1,
+        y: 0,
+        transition: still ? INSTANT : { duration: motionX.reveal.duration, ease: motionX.reveal.ease },
+      }}
+      exit={{ opacity: 0, transition: still ? INSTANT : motionX.swap.out }}
+    >
+      {HOW.prompt}
+    </motion.p>
+  );
+}
+
+/**
+ * Private on every path: on the same network the MacBook Air reaches the Mac Studio directly; away from home it goes
+ * through the person's own Cloudflare relay. Either way the prompt crosses as a lock, readable only on the two Macs:
+ * the relay sees encrypted bytes.
+ */
+export function RemoteAway({ time }: { time: number }): ReactElement {
+  const relay = time >= AWAY.relay;
+  const arrived = time >= AWAY.arrived ? 'relay' : time >= AWAY.homeTo && time < AWAY.clear ? 'direct' : null;
+  return (
+    <div className={styles.fit}>
+      <div className={styles.panel} data-away="" inert>
+        <div className={styles.awayRow}>
+          <div className={styles.card} data-side="host">
+            <CardHead icon={<Monitor size={14} strokeWidth={1.75} aria-hidden="true" />} name={DEMO.hostName} />
+            <div className={styles.awayBody}>
+              <State tone="success" text={fill(DEMO.sharing, { mode: DEMO.fullControl })} />
+              <div className={styles.promptCell}>
+                <AnimatePresence initial={false}>
+                  {arrived !== null ? <ArrivedPrompt key={arrived} /> : null}
+                </AnimatePresence>
+              </div>
+            </div>
+          </div>
+          <Relay time={time} />
+          <div className={styles.card} data-side="client">
+            <CardHead
+              icon={<Laptop size={14} strokeWidth={1.75} aria-hidden="true" />}
+              name={DEMO.clientName}
+              end={DEMO.thisMac}
+            />
+            <div className={styles.awayBody}>
+              <div className={styles.cell}>
+                <Swap id={relay ? 'relay' : 'direct'} className={styles.layer}>
+                  <span className={styles.network}>
+                    {relay ? (
+                      <Globe size={12} strokeWidth={1.75} aria-hidden="true" />
+                    ) : (
+                      <Wifi size={12} strokeWidth={1.75} aria-hidden="true" />
+                    )}
+                    {relay ? HOW.away : HOW.home}
+                  </span>
+                  <span className={styles.networkPath}>{relay ? HOW.relay : HOW.direct}</span>
+                </Swap>
+              </div>
+              <p className={styles.prompt} data-sent="">
+                {HOW.prompt}
+              </p>
             </div>
           </div>
         </div>

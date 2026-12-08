@@ -13,9 +13,11 @@ import { deviceKindNoun, type RemoteState } from '../../lib/remote';
 import { REMOTE_HOW } from '../../lib/remote-how-strings';
 import { PageSection } from '../../shell/page';
 import {
+  REMOTE_AWAY_POSTER,
   REMOTE_MODELS_POSTER,
   REMOTE_PAIR_POSTER,
   REMOTE_SWITCH_POSTER,
+  RemoteAway,
   RemoteModels,
   RemotePair,
   RemoteSwitch,
@@ -69,6 +71,13 @@ function remoteHowSteps(self: string): readonly FeatureTourStep[] {
       description: fill(REMOTE_HOW.steps.models.text, { self }),
       demo: (time) => <RemoteModels time={time} />,
       posterTime: REMOTE_MODELS_POSTER,
+    },
+    {
+      id: 'away',
+      title: REMOTE_HOW.steps.away.title,
+      description: REMOTE_HOW.steps.away.text,
+      demo: (time) => <RemoteAway time={time} />,
+      posterTime: REMOTE_AWAY_POSTER,
     },
   ];
 }

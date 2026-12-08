@@ -96,12 +96,12 @@ macOS asks once to let Portato find devices on your local network (Local Network
 Portato can reach the device that shares from anywhere through a small relay in your own free Cloudflare account. You need no domain and no other app.
 
 1. On the device that shares, open **Settings › Remote**. Under **Reach this Mac from anywhere** (**this RTX Spark**, **this DGX Spark**), click **Set up** beside **Cloudflare**.
-2. Your browser opens Cloudflare. Sign in, pick the account and allow access, then go back to Portato. The row reads **Ready** when the relay works. A new address can take a few minutes the first time.
+2. Your browser opens Cloudflare. Sign in, pick the account and allow access, then go back to Portato. If your sign-in reaches more than one account, the row asks which one gets the relay. The row reads **Ready** when the relay works. A new address can take a few minutes the first time.
 3. Pair your other devices as usual. Paired devices learn the relay when they next connect, and use it on their own when they are away from your network. Their saved host then reads **Connected through Cloudflare**.
 
 To pair a device that is already away, click **Copy address** on the device that shares, and send the address only in a private way: it holds the relay's access key. On the other device, click **Pair with an address**, paste it in **Address** and click **Send request**. On the device that shares, the pair request shows an address like **203.0.113.7 through Cloudflare**.
 
-Cloudflare carries only the TLS 1.3 connection that Portato already encrypts between the two devices. It sees the IP addresses of both devices, when they connect and how many bytes pass. Portato runs no server. If Cloudflare's free daily limit is used up, the row says when it resets (00:00 UTC). **Details**, then **Turn off**, deletes the relay from your Cloudflare account. Paired devices can still connect on your network.
+On your network, paired devices connect directly and skip Cloudflare. Away from home, Cloudflare carries only the TLS 1.3 connection that Portato already encrypts end to end between the two devices, with a post-quantum key exchange, so Cloudflare cannot read it. It sees the IP addresses of both devices, when they connect and how many bytes pass. Portato runs no server. If Cloudflare's free daily limit is used up, the row says when it resets (00:00 UTC). **Details**, then **Turn off**, deletes the relay from your Cloudflare account. Paired devices can still connect on your network.
 
 ### Two modes
 
