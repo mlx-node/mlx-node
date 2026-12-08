@@ -154,12 +154,20 @@ export type AgentTabErrorCode =
   | 'sent-taken-over'
   | 'sent-stopped';
 
+/** A read's HTML and text; a `…Cut` flag says MAIN cut that string at its cap or to fit the reply. */
+export interface AgentTabRead {
+  html: string;
+  text: string;
+  htmlCut: boolean;
+  textCut: boolean;
+}
+
 export type AgentTabReply =
   | {
       ok: true;
       page: PageFacts;
       walk: Walk | null;
-      read: { html: string; text: string } | null;
+      read: AgentTabRead | null;
       image: { data: string; width: number; height: number } | null;
     }
   | { ok: false; code: AgentTabErrorCode; reason: string | null; page: PageFacts | null; walk: Walk | null };

@@ -257,9 +257,12 @@ export type BrowserPagePart =
   | { kind: 'find'; words: string; matches: number; shown: number }
   | { kind: 'none' };
 
-/** `start` is 0-based, `end` exclusive, both in characters of the cleaned page text. */
+/**
+ * `start` is 0-based, `end` exclusive, both in characters of the cleaned page text. `cut`: the text read ends before the
+ * page does, so its last part says so in place of `end of page`.
+ */
 export type BrowserTextPart =
-  | { kind: 'chars'; start: number; end: number; total: number }
+  | { kind: 'chars'; start: number; end: number; total: number; cut: boolean }
   | { kind: 'find'; words: string; paragraphs: number; shown: number };
 
 export interface BrowserPageInput {
@@ -570,7 +573,8 @@ export function textPartText(part: BrowserTextPart): string {
   }
   const end = count(part.end);
   const total = count(part.total);
-  return `characters ${count(part.start)}-${end} of ${total}; ${end < total ? `next offset ${end}` : 'end of page'}`;
+  const rest = end < total ? `next offset ${end}` : part.cut ? 'rest of page not read' : 'end of page';
+  return `characters ${count(part.start)}-${end} of ${total}; ${rest}`;
 }
 
 /** `covered by [eN] <role> "<name>"`: the `not-clickable` reason naming what covers the item. */
@@ -1002,7 +1006,7 @@ function readTextPart(text: string): string | null {
     const e = readCount(end);
     const n = readCount(total);
     if (s !== null && e !== null && n !== null && s <= e && e <= n)
-      part = { kind: 'chars', start: s, end: e, total: n };
+      part = { kind: 'chars', start: s, end: e, total: n, cut: text.endsWith('; rest of page not read') };
   } else if (text.startsWith('find ')) {
     const words = readQuoted(text, 5);
     const rest = words === null ? '' : text.slice(words.end);

@@ -408,6 +408,11 @@ describe('browser format: changed', () => {
   });
 });
 
+/** A read MAIN cut nowhere. */
+function uncut(html: string, text: string) {
+  return { html, text, htmlCut: false, textCut: false };
+}
+
 describe('browser format: read', () => {
   const html = `<html><head><title>T</title></head><body><main><h1>Guide</h1>${Array.from(
     { length: 400 },
@@ -415,18 +420,18 @@ describe('browser format: read', () => {
   ).join('')}<p><a href="https://example.com/next">Next page</a></p></main></body></html>`;
 
   it('cuts the Markdown at 12,000 characters and 16,000 bytes and pages by offset', () => {
-    const first = readPart({ html, text: '' }, 'https://example.com/', 0, null);
+    const first = readPart(uncut(html, ''), 'https://example.com/', 0, null);
     expect(first.part.kind).toBe('chars');
     expect(first.body.length).toBeLessThanOrEqual(READ_MAX_CHARS);
     expect(bytes(first.body)).toBeLessThanOrEqual(READ_MAX_BYTES);
     expect(first.body.startsWith('# Guide')).toBe(true);
     if (first.part.kind !== 'chars') throw new Error('chars');
-    const second = readPart({ html, text: '' }, 'https://example.com/', first.part.end, null);
+    const second = readPart(uncut(html, ''), 'https://example.com/', first.part.end, null);
     expect(second.part).toMatchObject({ kind: 'chars', start: first.part.end });
   });
 
   it('keeps only the paragraphs with every word when find is given', () => {
-    const found = readPart({ html, text: '' }, 'https://example.com/', 0, 'PEARS paragraph 13');
+    const found = readPart(uncut(html, ''), 'https://example.com/', 0, 'PEARS paragraph 13');
     expect(found.part).toEqual({ kind: 'find', words: 'PEARS paragraph 13', paragraphs: 9, shown: 9 });
     expect(found.body.split('\n\n')[0]).toContain('Paragraph 13 about pears');
   });
@@ -434,7 +439,7 @@ describe('browser format: read', () => {
   it('H-3: a page past 500,000 characters ends before the word the cap split, so no read part learns a cut address', () => {
     const head = `${'word '.repeat(99_994)}end\n\nDeal: `;
     expect(head.length + 'https://example.com'.length).toBe(500_000);
-    const read = { html: '', text: `${head}https://example.com.au/deal and more` };
+    const read = uncut('', `${head}https://example.com.au/deal and more`);
     const learned = (offset: number, find: string | null): string[] =>
       ledgerAdds(readText(facts(), read, offset, find)).flatMap((add) =>
         'text' in add ? scanAddresses(add.text) : [],
@@ -445,9 +450,27 @@ describe('browser format: read', () => {
 
   it('uses the page text when the Markdown is short (a canvas app)', () => {
     const inner = 'x'.repeat(READ_FALLBACK_CHARS + 10);
-    expect(readPart({ html: '<body><canvas></canvas></body>', text: inner }, 'https://e.com/', 0, null).body).toBe(
-      inner,
+    expect(readPart(uncut('<body><canvas></canvas></body>', inner), 'https://e.com/', 0, null).body).toBe(inner);
+  });
+
+  it('C-1: a text MAIN cut ends before the word the cut split and says the rest was not read; an uncut one says end of page', () => {
+    const canvas = '<body><canvas></canvas></body>';
+    const inner = `${'word '.repeat(50)}see https://shop.example/a\n\nBest deal: https://example.com`;
+    const cut = readPart({ html: canvas, text: inner, htmlCut: false, textCut: true }, 'https://e.com/', 0, null);
+    expect(cut.body).toBe(inner.slice(0, -'https://example.com'.length));
+    expect(cut.part).toEqual({ kind: 'chars', start: 0, end: cut.body.length, total: cut.body.length, cut: true });
+    const text = readText(facts(), { html: canvas, text: inner, htmlCut: false, textCut: true }, 0, null);
+    expect(text.split('\n')[3]).toBe(
+      `part: characters 0-${String(cut.body.length)} of ${String(cut.body.length)}; rest of page not read`,
     );
+    const learned = ledgerAdds(text).flatMap((add) => ('text' in add ? scanAddresses(add.text) : []));
+    expect(learned).toEqual(['https://shop.example/a']);
+    // The HTML MAIN cut gave too little Markdown: the whole text is read, and its last word stands.
+    const whole = readPart({ html: canvas, text: inner, htmlCut: true, textCut: false }, 'https://e.com/', 0, null);
+    expect(whole).toEqual({
+      part: { kind: 'chars', start: 0, end: inner.length, total: inner.length, cut: false },
+      body: inner,
+    });
   });
 });
 
@@ -469,6 +492,8 @@ describe('browser reply reader', () => {
     ).not.toBeNull();
     const shot = { ...ok, walk: null, image: { data: 'AAAA', width: 10, height: 5 } };
     expect(readAgentTabReply(shot)).toEqual(shot);
+    const read = { ...ok, walk: null, read: { html: '<p>a</p>', text: 'a', htmlCut: true, textCut: false } };
+    expect(readAgentTabReply(read)).toEqual(read);
     // Exactly 1 MiB of JPEG.
     const full = { ...ok, walk: null, image: { data: `${'A'.repeat(1_398_100)}AA==`, width: 1, height: 1 } };
     expect(readAgentTabReply(full)).toEqual(full);
@@ -482,7 +507,10 @@ describe('browser reply reader', () => {
       { ...ok, walk: { ...ok.walk!, items: [{ ...c(1, 'x'), ref: -1 }] } },
       { ...ok, walk: { ...ok.walk!, items: [{ t: 'h', level: 7, text: 'x', pos: 'v', sec: 0 }] } },
       { ...ok, walk: { ...ok.walk!, items: Array.from({ length: 3001 }, (_, i) => c(i, 'x')) } },
-      { ...ok, read: { html: 'x'.repeat(2_000_001), text: '' } },
+      { ...ok, read: { html: 'x'.repeat(2_000_001), text: '', htmlCut: true, textCut: false } },
+      { ...ok, read: { html: '', text: '' } },
+      { ...ok, read: { html: '', text: '', htmlCut: 1, textCut: false } },
+      { ...ok, read: { html: '', text: '', htmlCut: false, textCut: null } },
       { ...ok, image: { data: 'not base64!', width: 1, height: 1 } },
       { ...ok, image: { data: 'A'.repeat(1_398_104), width: 1, height: 1 } },
       { ...ok, image: { data: `${'A'.repeat(1_398_100)}AAA=`, width: 1, height: 1 } },
@@ -597,10 +625,10 @@ describe('browser service: one result', () => {
       ok: true,
       page: facts({ url: 'https://shop.example/p?q=1' }),
       walk: null,
-      read: {
-        html: `<main><p>${'Long text. '.repeat(30)}</p><p><a href="https://shop.example/terms">Terms</a></p></main>`,
-        text: '',
-      },
+      read: uncut(
+        `<main><p>${'Long text. '.repeat(30)}</p><p><a href="https://shop.example/terms">Terms</a></p></main>`,
+        '',
+      ),
       image: null,
     });
     ledger.length = 0;

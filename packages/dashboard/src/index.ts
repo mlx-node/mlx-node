@@ -136,6 +136,7 @@ export {
   type AgentTabErrorCode,
   type AgentTabEvent,
   type AgentTabOp,
+  type AgentTabRead,
   type AgentTabReply,
   type AgentTabRequest,
   type AgentTabState,

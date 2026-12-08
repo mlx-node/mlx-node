@@ -375,6 +375,19 @@ describe('page agent walk', () => {
   });
 });
 
+describe('page agent read', () => {
+  it('C-1: flags the HTML and the text it cut at their caps, and nothing on a page under them', () => {
+    const body = '<p>Best deal: https://example.com.au/deal</p>';
+    const whole = page(body).agent.html();
+    expect(whole).toMatchObject({ text: 'Best deal: https://example.com.au/deal', htmlCut: false, textCut: false });
+    const at = { htmlMaxChars: whole.html.length, textMaxChars: whole.text.length };
+    expect(page(body, at).agent.html()).toMatchObject({ htmlCut: false, textCut: false });
+    const cut = page(body, { htmlMaxChars: 40, textMaxChars: 30 }).agent.html();
+    expect(cut).toMatchObject({ html: whole.html.slice(0, 40), text: 'Best deal: https://example.com', htmlCut: true });
+    expect(cut.textCut).toBe(true);
+  });
+});
+
 describe('page agent point', () => {
   it('answers the middle of the target when the point hits it, its child or its label', () => {
     const { agent, q, state } = page('<button><span>Go</span></button><label for="f">Name</label><input id="f">');

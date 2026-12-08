@@ -7,6 +7,7 @@
 import type {
   AgentTabErrorCode,
   AgentTabOp,
+  AgentTabRead,
   AgentTabReply,
   BrowserKey,
   PageEvent,
@@ -199,12 +200,19 @@ function factsChars(page: PageFacts): number {
 
 /**
  * A read cut to the reply's room beside its facts: a URL can take up to 2 MiB of it. The text goes whole first, since
- * it is what the Control Panel falls back to when the HTML gives little; the HTML gets the rest.
+ * it is what the Control Panel falls back to when the HTML gives little; the HTML gets the rest. A string cut here or
+ * at the page agent's cap is flagged, so the Control Panel does not read its end as the end of the page.
  */
-function fitRead(read: { html: string; text: string }, page: PageFacts): { html: string; text: string } {
+function fitRead(read: PageRead, page: PageFacts): AgentTabRead {
   const room = Math.max(0, REPLY_MAX_CHARS - factsChars(page));
   const text = read.text.slice(0, room);
-  return { html: read.html.slice(0, room - text.length), text };
+  const html = read.html.slice(0, room - text.length);
+  return {
+    html,
+    text,
+    htmlCut: read.htmlCut || html.length < read.html.length,
+    textCut: read.textCut || text.length < read.text.length,
+  };
 }
 
 const BLOCK_REASON: Readonly<Record<Exclude<AgentNavigation, 'allow'>, string>> = {

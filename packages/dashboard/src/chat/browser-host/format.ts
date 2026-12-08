@@ -9,7 +9,7 @@
 
 import { withoutEdgeWords } from '../agent/address-ledger.js';
 import type { BrowserCall } from '../browser/args.js';
-import type { PageEvent, PageFacts, Walk, WalkItem } from '../browser/main-wire.js';
+import type { AgentTabRead, PageEvent, PageFacts, Walk, WalkItem } from '../browser/main-wire.js';
 import {
   ACT_LIST_MAX_BYTES,
   controlLine,
@@ -388,19 +388,27 @@ function capRead(text: string): string {
   return capBytes(capChars(text, READ_MAX_CHARS), READ_MAX_BYTES);
 }
 
-/** The page as Markdown, cleaned and cut like a `web_fetch` page: its part from `offset`, or the paragraphs with `find`. */
+/**
+ * The page as Markdown, cleaned and cut like a `web_fetch` page: its part from `offset`, or the paragraphs with `find`.
+ * A text cut before the end of the page (MAIN cut the HTML or text it came from, or it passed `PAGE_MAX_CHARS`) ends
+ * before the word the cut may have split, and its last part says the rest was not read.
+ */
 export function readPart(
-  read: { html: string; text: string },
+  read: AgentTabRead,
   url: string,
   offset: number,
   find: string | null,
 ): { part: BrowserTextPart; body: string } {
   let markdown = htmlText(read.html, url).text;
-  if (markdown.trim().length < READ_FALLBACK_CHARS) markdown = read.text;
+  let cut = read.htmlCut;
+  if (markdown.trim().length < READ_FALLBACK_CHARS) {
+    markdown = read.text;
+    cut = read.textCut;
+  }
   const clean = collapseBlankLines(cleanText(markdown)).trim();
   const capped = capChars(clean, PAGE_MAX_CHARS);
-  // No part shows that the page goes on past the cap: it ends before the word the cap split.
-  const whole = capped.length < clean.length ? withoutEdgeWords(capped, false, true) : capped;
+  if (capped.length < clean.length) cut = true;
+  const whole = cut ? withoutEdgeWords(capped, false, true) : capped;
   if (find !== null) {
     const words = splitWords(find);
     const kept = paragraphs(whole).filter((p) => hasWords(p, words));
@@ -425,16 +433,11 @@ export function readPart(
   // An offset the model chose may fall inside a surrogate pair.
   if (start > 0 && at >= 0xdc00 && at <= 0xdfff) start -= 1;
   const body = capRead(whole.slice(start));
-  return { part: { kind: 'chars', start, end: start + body.length, total: whole.length }, body };
+  return { part: { kind: 'chars', start, end: start + body.length, total: whole.length, cut }, body };
 }
 
 /** BROWSER_TEXT: the read part the model reads. */
-export function readText(
-  facts: PageFacts,
-  read: { html: string; text: string },
-  offset: number,
-  find: string | null,
-): string {
+export function readText(facts: PageFacts, read: AgentTabRead, offset: number, find: string | null): string {
   const { part, body } = readPart(read, facts.url, offset, find);
   return formatReadText({ url: facts.url, title: facts.title, part, body });
 }
@@ -443,15 +446,19 @@ export function readText(
 export type LedgerAdd = { url: string } | { text: string };
 
 /**
- * Whether a read part's body was cut out of the page at its start or its end. A page part names its start and says
- * `end of page` only at the end; a find body is cut only when its one paragraph passed the read cap, so a body at the
- * cap counts as cut.
+ * Whether a read part's body was cut out of the page text at its start or its end. A page part names its start, and
+ * says `next offset` only before the end of the text, which itself ends before a word a cut of the page split
+ * ({@link readPart}); a find body is cut only when its one paragraph passed the read cap, so a body at the cap counts as
+ * cut.
  */
 function readCuts(part: string, body: string): { head: boolean; tail: boolean } {
   if (!part.startsWith('characters ')) {
     return { head: false, tail: body.length >= READ_MAX_CHARS - 1 || byteLength(body) >= READ_MAX_BYTES - 3 };
   }
-  return { head: !part.startsWith('characters 0-'), tail: !part.endsWith('; end of page') };
+  return {
+    head: !part.startsWith('characters 0-'),
+    tail: !part.endsWith('; end of page') && !part.endsWith('; rest of page not read'),
+  };
 }
 
 /**

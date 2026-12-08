@@ -1164,6 +1164,8 @@ describe('browser links in the address ledger', () => {
                 read: {
                   html: `<main><p>${'Your orders this year. '.repeat(20)}</p><p><a href="${ORDER}">Order 42</a></p></main>`,
                   text: '',
+                  htmlCut: false,
+                  textCut: false,
                 },
                 image: null,
               }
@@ -1273,7 +1275,14 @@ describe('browser read cuts in the address ledger', () => {
       events: [],
     };
     const main: BrowserControl = {
-      call: () => Promise.resolve({ ok: true, page: facts, walk: null, read: { html: '', text }, image: null }),
+      call: () =>
+        Promise.resolve({
+          ok: true,
+          page: facts,
+          walk: null,
+          read: { html: '', text, htmlCut: false, textCut: false },
+          image: null,
+        }),
       abort: () => {},
       onEvent: () => () => {},
     };
@@ -1322,6 +1331,96 @@ describe('browser read cuts in the address ledger', () => {
       });
       const entries = [first, nested, found, note].map((r, i) => tool(`c${String(i)}`, r.text));
       const reloaded = 'reloaded-cuts';
+      await fake.host.startTurn(reloaded, 'go on', { modelId: MODEL, entries }).done;
+      expect(fake.host.ledger(reloaded)!.members().sort()).toEqual(live.members().sort());
+    } finally {
+      await service.close();
+      await fake.close();
+    }
+  });
+});
+
+describe('a read MAIN cut in the address ledger', () => {
+  it('C-1: a read whose HTML MAIN cut inside an address learns no prefix of it, in pages and find results, live and on reload', async () => {
+    const SPLIT = 'https://example.com.au/deal';
+    const WHOLE = 'https://shop.example/a';
+    // MAIN cut the HTML after `.com` of SPLIT: the page's Markdown runs past one read part and ends there.
+    const html = `<html><head><script>${'x'.repeat(5_000)}</script></head><body><p>See ${WHOLE} now.</p><p>${'word '.repeat(3_000)}</p><p>Best deal: ${SPLIT.slice(0, 'https://example.com'.length)}`;
+    const facts = {
+      url: 'https://shop.example/deals',
+      title: 'Deals',
+      loading: false,
+      newDocument: true,
+      urlChanged: true,
+      titleChanged: true,
+      target: null,
+      picked: null,
+      pressed: null,
+      stayed: false,
+      events: [],
+    };
+    const main: BrowserControl = {
+      call: () =>
+        Promise.resolve({
+          ok: true,
+          page: facts,
+          walk: null,
+          read: { html, text: '', htmlCut: true, textCut: false },
+          image: null,
+        }),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({ browser: source, scenario: () => chatScenario([{ match: '', steps: END }]) });
+    const service = new BrowserService({ dir: '/nowhere', control: main });
+    service.attach({
+      session: () => null,
+      allowsOpen: () => true,
+      ledgerAdd: (key, add) => fake.host.browserLedgerAdd(key, add),
+      holdCap: () => {},
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      const key = log.issued[0]!;
+      const read = (offset: number, find: string | null): Promise<{ text: string }> =>
+        service.run(
+          {
+            key,
+            mode: 'chat',
+            conv: sessionId,
+            owner: 't1',
+            origin: null,
+            gen: 0,
+            call: { tool: 'browser_read', offset, find },
+          },
+          new AbortController().signal,
+        );
+      const first = await read(0, null);
+      const firstPart = parseBrowserResultText(first.text);
+      if (firstPart?.kind !== 'text') throw new Error('not a read');
+      expect(firstPart.part.endsWith('; next offset 12000')).toBe(true);
+      const last = await read(12_000, null);
+      const lastPart = parseBrowserResultText(last.text);
+      if (lastPart?.kind !== 'text') throw new Error('not a read');
+      expect(lastPart.part.endsWith('; rest of page not read')).toBe(true);
+      expect(lastPart.body.endsWith('Best deal: ')).toBe(true);
+      const found = await read(0, 'best deal');
+      expect(found.text.endsWith('\n\nBest deal: ')).toBe(true);
+      const live = fake.host.ledger(sessionId)!;
+      expect(live.has(WHOLE)).toBe(true);
+      expect(live.members().filter((a) => a.startsWith('https://example.com'))).toEqual([]);
+      const tool = (id: string, output: string): TranscriptEntry => ({
+        kind: 'tool',
+        ts: 2,
+        id,
+        name: 'mlx_browser__browser_read',
+        title: 'browser_read',
+        status: 'completed',
+        output,
+      });
+      const entries = [first, last, found].map((r, i) => tool(`c${String(i)}`, r.text));
+      const reloaded = 'reloaded-main-cut';
       await fake.host.startTurn(reloaded, 'go on', { modelId: MODEL, entries }).done;
       expect(fake.host.ledger(reloaded)!.members().sort()).toEqual(live.members().sort());
     } finally {

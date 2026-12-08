@@ -380,8 +380,18 @@ describe('browser result text: text and shot', () => {
     const body = '# Title\n\nSome text.\n\n- a\n- b';
     const read = { url: 'https://en.wikipedia.org/wiki/Apple_silicon', title: 'Apple silicon - Wikipedia', body };
     const cases = [
-      [{ kind: 'chars', start: 0, end: 12000, total: 30411 }, 'characters 0-12000 of 30411; next offset 12000'],
-      [{ kind: 'chars', start: 24000, end: 30411, total: 30411 }, 'characters 24000-30411 of 30411; end of page'],
+      [
+        { kind: 'chars', start: 0, end: 12000, total: 30411, cut: false },
+        'characters 0-12000 of 30411; next offset 12000',
+      ],
+      [
+        { kind: 'chars', start: 24000, end: 30411, total: 30411, cut: false },
+        'characters 24000-30411 of 30411; end of page',
+      ],
+      [
+        { kind: 'chars', start: 24000, end: 30411, total: 30411, cut: true },
+        'characters 24000-30411 of 30411; rest of page not read',
+      ],
       [{ kind: 'find', words: 'M4', paragraphs: 7, shown: 7 }, 'find "M4": 7 paragraphs; 7 shown'],
     ] as const;
     for (const [part, words] of cases) {
@@ -397,7 +407,11 @@ describe('browser result text: text and shot', () => {
         body,
       });
     }
-    const empty = formatReadText({ ...read, body: '', part: { kind: 'chars', start: 0, end: 0, total: 0 } });
+    const empty = formatReadText({
+      ...read,
+      body: '',
+      part: { kind: 'chars', start: 0, end: 0, total: 0, cut: false },
+    });
     expect(parseBrowserResultText(empty)).toMatchObject({
       kind: 'text',
       body: '',
@@ -479,10 +493,11 @@ describe('browser result text: refusals', () => {
     const read = formatReadText({
       url: 'https://a.example/',
       title: 'A',
-      part: { kind: 'chars', start: 0, end: 5, total: 9 },
+      part: { kind: 'chars', start: 0, end: 5, total: 9, cut: false },
       body: 'hello',
     });
     expect(parseBrowserResultText(read.replace('0-5 of 9', '5-0 of 9'))).toBeNull();
+    expect(parseBrowserResultText(read.replace('next offset 5', 'rest of page not read'))).toBeNull();
     expect(parseBrowserResultText(read.replace('\n\nhello', '\n\n'))).toBeNull();
   });
 

@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import { Window } from 'happy-dom';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
+import { scanAddresses } from '../../dashboard/src/chat/agent/address-ledger.js';
+import { ledgerAdds, readText } from '../../dashboard/src/chat/browser-host/format.js';
 import { readAgentTabReply } from '../../dashboard/src/chat/browser-host/reply.js';
 import * as wire from '../../dashboard/src/chat/browser/main-wire.js';
 import type {
@@ -36,7 +38,7 @@ import {
 } from '../src/main/agent-tabs/driver.js';
 import { KEY_TABLE, keyEvents, pageKeyOf, realKeyAllowed } from '../src/main/agent-tabs/keys.js';
 import * as limits from '../src/main/agent-tabs/limits.js';
-import { type Measure, type PageAgent, pageAgent } from '../src/main/agent-tabs/page-agent.js';
+import { type Measure, type PageAgent, type PageRead, pageAgent } from '../src/main/agent-tabs/page-agent.js';
 import {
   admit,
   type AgentTabMessage,
@@ -501,7 +503,7 @@ function heldCdp(
     keyStill?: boolean;
     shadowRoots?: string[];
     /** The page agent's read of the document it runs in; its address and title default to the fake page's. */
-    read?: { html: string; text: string; url?: string; title?: string };
+    read?: { html: string; text: string; url?: string; title?: string; htmlCut?: boolean; textCut?: boolean };
     /** What a key as page events did. */
     pageKey?: { done: string };
   } = {},
@@ -540,9 +542,8 @@ function heldCdp(
     }
     if (expression === '__mlx.html()') {
       if (answers.read === undefined) return { result: { value: null } };
-      return {
-        result: { value: { doc: `doc-${docs}`, url: 'https://example.com/', title: 'Example', ...answers.read } },
-      };
+      const read = { url: 'https://example.com/', title: 'Example', htmlCut: false, textCut: false, ...answers.read };
+      return { result: { value: { ...read, doc: `doc-${docs}` } } };
     }
     if (expression === '__mlx.keyTarget()') {
       const id = answers.keyTarget === undefined ? 'focus-1' : answers.keyTarget;
@@ -830,6 +831,92 @@ describe("a read fits the Control Panel's reply limit", () => {
     expect(reply.page.url).toBe(url);
     expect(reply.read.text.length).toBe(limits.READ_TEXT_MAX_CHARS);
     expect(reply.read.html.length).toBe(limits.REPLY_MAX_CHARS - url.length - 'Example'.length - read.text.length);
+    expect(reply.read).toMatchObject({ htmlCut: true, textCut: false });
+  });
+
+  it('C-1: flags the text it cut to the room, and the HTML that got none', async () => {
+    const base = 'https://example.com/?';
+    const url = base + 'q'.repeat(3_800_000 - base.length);
+    const read = { html: '<p>h</p>', text: 't'.repeat(limits.READ_TEXT_MAX_CHARS) };
+    const { cdp } = heldCdp({ read: { ...read, url } });
+    const driver = createDriver({ cdp, page: fakePage({ url: () => url }), mode: () => 'chat', dark: () => false });
+    const reply = await driver.run({ kind: 'read' }, fakeControl());
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    if (!reply.ok || reply.read === null) throw new Error('no read');
+    expect(reply.read).toEqual({
+      html: '',
+      text: 't'.repeat(limits.REPLY_MAX_CHARS - url.length - 'Example'.length),
+      htmlCut: true,
+      textCut: true,
+    });
+  });
+});
+
+describe('C-1: a read MAIN cut inside an address teaches the ledger no part of it', () => {
+  const SPLIT = 'https://example.com.au/deal';
+  const WHOLE = 'https://shop.example/a';
+  const BODY = `<main><p>${'Deals today. '.repeat(30)}See ${WHOLE} now.</p><p>Best deal: ${SPLIT} and more</p></main>`;
+
+  /** MAIN's read of {@link BODY} by the real page agent, its HTML cut by the agent at `htmlMaxChars`. */
+  function pageRead(htmlMaxChars = PAGE_CAPS.htmlMaxChars) {
+    const win = new Window({ url: 'https://example.com/' });
+    win.document.body.innerHTML = BODY;
+    const agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, { ...PAGE_CAPS, htmlMaxChars });
+    return agent.html();
+  }
+
+  /** Where a cut leaves `https://example.com` of {@link SPLIT}. */
+  const splitAt = (html: string): number => html.indexOf(SPLIT) + 'https://example.com'.length;
+
+  async function run(read: PageRead): Promise<AgentTabReply> {
+    const { cdp } = heldCdp({ read });
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const reply = await driver.run({ kind: 'read' }, fakeControl());
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    return reply;
+  }
+
+  /** The addresses the first read part and a find for `deal` teach the ledger, and their part lines. */
+  function learned(reply: AgentTabReply): { addresses: string[]; parts: string[] } {
+    if (!reply.ok || reply.read === null) throw new Error('no read');
+    const texts = [readText(reply.page, reply.read, 0, null), readText(reply.page, reply.read, 0, 'deal')];
+    return {
+      addresses: texts.flatMap((text) =>
+        ledgerAdds(text).flatMap((add) => ('text' in add ? scanAddresses(add.text) : [])),
+      ),
+      parts: texts.map((text) => text.split('\n')[3]!),
+    };
+  }
+
+  it('C-1: a read the page agent cut at its HTML cap learns no prefix of the address the cap split', async () => {
+    const whole = pageRead();
+    const reply = await run(pageRead(splitAt(whole.html)));
+    const { addresses, parts } = learned(reply);
+    expect(addresses).toContain(WHOLE);
+    expect(addresses.filter((a) => a.startsWith('https://example.com'))).toEqual([]);
+    expect(parts[0]).not.toContain('end of page');
+    expect(reply).toMatchObject({ ok: true, read: { htmlCut: true, textCut: false } });
+  });
+
+  it('C-1: a read MAIN cut to fit the reply learns no prefix of the address the cut split', async () => {
+    const read = pageRead();
+    const room = splitAt(read.html) + read.text.length;
+    const url = `https://example.com/?${'q'.repeat(limits.REPLY_MAX_CHARS - room - read.title.length - 'https://example.com/?'.length)}`;
+    const reply = await run({ ...read, url });
+    const { addresses, parts } = learned(reply);
+    expect(addresses).toContain(WHOLE);
+    expect(addresses.filter((a) => a.startsWith('https://example.com'))).toEqual([]);
+    expect(parts[0]).not.toContain('end of page');
+    expect(reply).toMatchObject({ ok: true, read: { htmlCut: true, textCut: false } });
+  });
+
+  it('C-1: an uncut read still learns every whole address and says end of page', async () => {
+    const reply = await run(pageRead());
+    expect(reply).toMatchObject({ ok: true, read: { htmlCut: false, textCut: false } });
+    const { addresses, parts } = learned(reply);
+    expect(addresses).toContain(WHOLE);
+    expect(addresses).toContain(SPLIT);
+    expect(parts[0]!.endsWith('; end of page')).toBe(true);
   });
 });
 
