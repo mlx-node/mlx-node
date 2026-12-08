@@ -154,10 +154,13 @@ function cutCodePoints(text: string, max: number): string {
   return text.slice(0, end);
 }
 
-/** `"e12"`, `"E12"`, `"@e12"`, `"[e12]"`, `"ref=e12"`, `"12"` or `12` as `"e12"`; else null. */
+/**
+ * `"e12"`, `"E12"`, `"@e12"`, `"[e12]"`, `"ref=e12"`, `"12"` or `12` as `"e12"`; else null. Refs run from e1 to
+ * e999999, as MAIN reads them: MAIN drops a call with any other ref unanswered.
+ */
 export function readRef(value: unknown): string | null {
   if (typeof value === 'number') {
-    if (!Number.isInteger(value) || value < 0 || value >= 10 ** REF_DIGITS_MAX) return null;
+    if (!Number.isInteger(value) || value < 1 || value >= 10 ** REF_DIGITS_MAX) return null;
     return `e${value}`;
   }
   if (typeof value !== 'string') return null;
@@ -166,7 +169,7 @@ export function readRef(value: unknown): string | null {
   if (text.startsWith('[') && text.endsWith(']')) text = text.slice(1, -1).trim();
   if (text.startsWith('@')) text = text.slice(1);
   if (text.startsWith('e') || text.startsWith('E')) text = text.slice(1);
-  if (!allDigits(text) || text.length > REF_DIGITS_MAX || (text.length > 1 && text[0] === '0')) return null;
+  if (!allDigits(text) || text.length > REF_DIGITS_MAX || text[0] === '0') return null;
   return `e${text}`;
 }
 

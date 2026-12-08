@@ -38,9 +38,23 @@ describe('browser args: ref', () => {
     for (const value of ['e12', 'E12', '@e12', '[e12]', 'ref=e12', 'REF=e12', ' e12 ', '12', 12, '[@E12]']) {
       expect(readRef(value), String(value)).toBe('e12');
     }
-    expect(readRef('e0')).toBe('e0');
-    expect(readRef(0)).toBe('e0');
+    expect(readRef('e1')).toBe('e1');
     expect(readRef('e999999')).toBe('e999999');
+  });
+
+  it('zero ref: refused at once (bad-request), since MAIN reads only refs 1 to 999999 and never answers e0', () => {
+    for (const value of ['e0', 'E0', '0', 0, '@e0', '[e0]', 'ref=e0']) {
+      expect(readRef(value), String(value)).toBeNull();
+    }
+    expect(readBrowserArgs('browser_click', { ref: 0 })).toBeNull();
+    expect(readBrowserArgs('browser_type', { ref: 'e0', text: 'x' })).toBeNull();
+    expect(exactBrowserCall({ tool: 'browser_click', ref: 'e0' })).toBeNull();
+    // MAIN's request reader (desktop `control-panel/browser-messages.ts` `isRef`): a safe integer from 1 to 999999.
+    const mainTakes = (n: number): boolean => Number.isSafeInteger(n) && n >= 1 && n <= 999_999;
+    for (const n of [-1, 0, 1, 2, 10, 999_998, 999_999, 1_000_000]) {
+      expect([n, readRef(n) !== null], 'number').toEqual([n, mainTakes(n)]);
+      expect([n, readRef(`e${String(n)}`) !== null], 'text').toEqual([n, mainTakes(n)]);
+    }
   });
 
   it('refuses a leading zero, too many digits, other words and other types', () => {
