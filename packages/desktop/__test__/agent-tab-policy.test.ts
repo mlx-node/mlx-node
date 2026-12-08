@@ -1276,6 +1276,25 @@ describe('a real key goes only to a document of the page itself', () => {
   });
 });
 
+describe('C-3: a page the user reloads after a crash', () => {
+  it('C-3: answers the page crashed until a new document commits, then a snapshot works in a new world', async () => {
+    const { cdp, sent } = heldCdp();
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run({ kind: 'snapshot' }, fakeControl())).toMatchObject({ ok: true });
+    driver.crashed();
+    expect(await driver.run({ kind: 'snapshot' }, fakeControl())).toMatchObject({
+      ok: false,
+      code: 'load-failed',
+      reason: 'the page crashed',
+    });
+    driver.navigationStarted();
+    driver.committed();
+    driver.loadStopped();
+    expect(await driver.run({ kind: 'snapshot' }, fakeControl())).toMatchObject({ ok: true, walk: WALK });
+    expect(sent.filter((s) => s.method === 'Page.createIsolatedWorld')).toHaveLength(2);
+  });
+});
+
 describe('a debugger that comes back', () => {
   const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
 
@@ -1557,6 +1576,7 @@ function fakeDriver(run: ReplyOf): Driver {
     run,
     message: () => undefined,
     navigationStarted: () => undefined,
+    committed: () => undefined,
     loadStopped: () => undefined,
     event: () => undefined,
     blocked: () => undefined,

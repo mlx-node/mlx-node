@@ -131,6 +131,11 @@ export interface Driver {
   message(method: string, params: unknown): void;
   /** The main frame started a new document. */
   navigationStarted(): void;
+  /**
+   * The main frame committed a new document that is not an error page: after a crash, the user's Reload page. The
+   * debugger stays attached with its domains on; only the page agent's world is new.
+   */
+  committed(): void;
   /** The guest stopped loading. */
   loadStopped(): void;
   /** A page event the window code saw: a pop-up, a download, a blocked address. */
@@ -1130,6 +1135,10 @@ export function createDriver(deps: DriverDeps): Driver {
       const waiting = navigationWaiters;
       navigationWaiters = [];
       wake(waiting);
+    },
+    committed() {
+      crashed = false;
+      world = null;
     },
     loadStopped() {
       stops += 1;

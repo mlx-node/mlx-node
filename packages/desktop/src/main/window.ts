@@ -227,6 +227,7 @@ function startDriver(guest: WebContents, mode: () => 'chat' | 'work'): Driver {
   guest.on('did-start-navigation', (details) => {
     if (details.isMainFrame && !details.isSameDocument) driver.navigationStarted();
   });
+  guest.on('did-navigate', () => driver.committed());
   guest.on('did-stop-loading', () => driver.loadStopped());
   return driver;
 }
