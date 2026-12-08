@@ -943,6 +943,57 @@ describe('Work browser turns', () => {
     }
   });
 
+  /** A browser call the hooks `asks` asked for, in order (`guard`: the guard's browser hook); `noList`: no `x.ai/hookAsks`. */
+  function hooked(tool: string, asks: string[], noList = false): Json {
+    const step = call(tool, {});
+    return { ...step, webCall: { ...(step.webCall as Json), hookAsks: asks, ...(noList ? { noHookList: true } : {}) } };
+  }
+
+  for (const mode of ['ask', 'auto'] as const) {
+    it(`${mode}: H-1 a user confirmation hook the guard's ask erased gets a card; so does a request with no hook list`, async () => {
+      const { source, log } = fakeBrowser();
+      const fake = await browserFake({
+        ...work(mode),
+        browser: source,
+        scenario: () =>
+          scenario('work-always', [
+            {
+              match: '',
+              steps: [
+                hooked('browser_snapshot', ['user/confirm-browser', 'guard']),
+                hooked('browser_snapshot', ['guard']),
+                hooked('browser_snapshot', ['guard'], true),
+                ...END,
+              ],
+            },
+          ]),
+      });
+      try {
+        const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+        const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+        let ended = false;
+        void turn.done.then(() => {
+          ended = true;
+        });
+        await until(() => fake.interactions.length >= 1 || ended);
+        expect(fake.interactions.map((i) => i.interaction.kind)).toEqual(['permission']);
+        fake.host.answer(sessionId, workCard(fake, 0).id, 'allow-once');
+        await until(() => fake.interactions.length >= 2 || ended);
+        expect(fake.interactions.map((i) => i.interaction.kind)).toEqual(['permission', 'permission']);
+        fake.host.answer(sessionId, workCard(fake, 1).id, 'allow-once');
+        expect((await turn.done).outcome).toBe('completed');
+        expect(answers(fake)).toEqual([ALLOW, ALLOW, ALLOW]);
+        expect(log.grants.map((g) => [g.toolCallId, g.tool, g.helper])).toEqual([
+          ['toolu_1', 'browser_snapshot', undefined],
+          ['toolu_2', 'browser_snapshot', undefined],
+          ['toolu_3', 'browser_snapshot', undefined],
+        ]);
+      } finally {
+        await fake.close();
+      }
+    });
+  }
+
   it('bypass: a helper browser call runs after its history line; its open and type still ask after a mail read', async () => {
     const { source, log } = fakeBrowser();
     const fake = await browserFake({

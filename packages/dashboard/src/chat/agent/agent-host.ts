@@ -204,6 +204,7 @@ import {
   originHost,
   mailReadCall,
   noteAnswer,
+  onlyGuardAsked,
   pdfLaunchRow,
   planAnswer,
   planInteraction,
@@ -257,6 +258,7 @@ import {
   WEB_TOOL_KEYS,
   webFetchReady,
   webSearchReady,
+  workBrowserGuardHookName,
   workGuardHookName,
   workGuardManifest,
   workGuardName,
@@ -1094,6 +1096,8 @@ interface Running {
   launch: AgentLaunch;
   /** Work: the hook name of this start's guard; a shell request must name exactly this one. */
   guardHook: string | null;
+  /** Work: the hook name of this start's guard for `mlx_browser` calls. */
+  browserGuardHook: string | null;
   /** Work: this process answered `_x.ai/subagent/message` as not found (an agent without the feature on). */
   messagesOff: boolean;
   /** The endpoint file's facts per model id at this start, for the About block: never the token or the url. */
@@ -3083,6 +3087,7 @@ export class AgentHost {
         embeddedContext: check.embeddedContext,
         launch,
         guardHook: guardName === null ? null : workGuardHookName(guardName),
+        browserGuardHook: guardName === null ? null : workBrowserGuardHookName(guardName),
         messagesOff: false,
         catalog: new Map(
           endpoint.models.map((m) => [m.name, { format: m.format, variant: m.variant, path: m.path }] as const),
@@ -5520,8 +5525,15 @@ export class AgentHost {
     }
     const browser = session.browser ? browserRequest(req) : null;
     // A helper's request does not say which server it is for, and a helper's own agent file may bring a server of this
-    // name: only the session's own requests get the browser policy.
-    if (browser !== null && req.requester === null) return this.workBrowser(proc, session, owner, req, browser);
+    // name: only the session's own requests get the browser policy, and only those the guard alone asked for. Any
+    // other hook that asked gets the ordinary card.
+    if (
+      browser !== null &&
+      req.requester === null &&
+      (browser === 'unreadable' || onlyGuardAsked(req, this.running?.browserGuardHook ?? null))
+    ) {
+      return this.workBrowser(proc, session, owner, req, browser);
+    }
     const mailRead = session.mailRead || (this.opts.gmail?.hasReadMail?.(session.gmailKey) ?? false);
     if (mailRead && !session.mailRead) this.markMailRead(session);
     const webDecision = decideWorkWebPermission(req, {
@@ -5596,7 +5608,7 @@ export class AgentHost {
       .then((answer) => {
         // The grant is in the broker before the agent hears the allow, for when the call reaches the app's server.
         if (helperBrowser !== null && allowsOnce(answer))
-          this.grantBrowser(session, browserOwnerId(owner), req.toolCallId, helperBrowser, origin, true);
+          this.grantBrowser(session, browserOwnerId(owner), req.toolCallId, helperBrowser, origin, requester !== null);
         return answer;
       })
       .finally(() => {
@@ -6462,8 +6474,8 @@ interface Ask {
   /** A helper's `mlx_web` request in a Work session that has `mlx_web`. */
   helperWeb?: true;
   /**
-   * A helper's `mlx_browser` request in a Work session that has `mlx_browser`: the call an allow mints a grant for
-   * (null when the app cannot read it).
+   * An `mlx_browser` request with ordinary Work permissions (a helper's, or one a hook other than the guard asked for)
+   * in a Work session that has `mlx_browser`: the call an allow mints a grant for (null when the app cannot read it).
    */
   helperBrowser?: BrowserCall | null;
 }

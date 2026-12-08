@@ -217,6 +217,11 @@ export interface PermissionRequest {
   options: PermissionOption[];
   /** The request's `_meta.hookAsk`: set when a `PreToolUse` hook forced this request. */
   hookAsk?: { hookName: string; reason: string | null };
+  /**
+   * `_meta["x.ai/hookAsks"]`: the name of every `PreToolUse` hook that asked, in order; `hookAsk` keeps only the last.
+   * Absent when the agent sent no list of names.
+   */
+  hookAsks?: string[];
   /** `_meta["x.ai/requester"]`: the child session that asked (`sessionId` stays the parent's); null for the parent's own ask. */
   requester: Requester | null;
 }
@@ -260,6 +265,8 @@ export function readPermissionRequest(params: unknown): PermissionRequest | null
   if (requester === undefined) return null;
   const ask = requestMeta.hookAsk;
   const hookName = isRecord(ask) ? str(ask.hookName) : null;
+  const asks = requestMeta['x.ai/hookAsks'];
+  const hookAsks = Array.isArray(asks) && asks.every((a) => typeof a === 'string') ? (asks as string[]) : null;
   return {
     sessionId,
     toolCallId,
@@ -269,6 +276,7 @@ export function readPermissionRequest(params: unknown): PermissionRequest | null
     rawInput: call.rawInput,
     options,
     ...(isRecord(ask) && hookName !== null ? { hookAsk: { hookName, reason: str(ask.reason) } } : {}),
+    ...(hookAsks === null ? {} : { hookAsks }),
     requester,
   };
 }

@@ -836,6 +836,26 @@ function guardHook(dirs) {
   return null;
 }
 
+// The guard's group whose matcher names the browser tools: it asks for every `mlx_browser` call.
+function browserGuardHook(dirs) {
+  if (!Array.isArray(dirs)) return null;
+  for (const dir of dirs) {
+    let manifest;
+    try {
+      manifest = JSON.parse(readFileSync(join(dir, 'plugin.json'), 'utf8'));
+    } catch {
+      continue;
+    }
+    const groups = manifest?.hooks?.hooks?.PreToolUse;
+    if (!Array.isArray(groups)) continue;
+    const at = groups.findIndex(
+      (g) => typeof g?.matcher === 'string' && g.matcher.split('|').includes('mlx_browser__browser_open'),
+    );
+    if (at >= 0) return `plugin/${manifest.name}/plugin:pre_tool_use[${at}].hooks[0]`;
+  }
+  return null;
+}
+
 /** A loaded session's prompt index, as the agent restores it: one past the last stored prompt, rewinds applied. */
 // As the real agent (`session_setup.rs` load): a load restores the stored summary's model, never `_meta.modelId`.
 function storedModel(id, cwd) {
@@ -959,6 +979,7 @@ function newSession(id, params, loaded) {
   session.mcpReady = false;
   session.noReplay = params?._meta?.noReplay === true;
   session.guard = guardHook(params?._meta?.pluginDirs);
+  session.browserGuard = browserGuardHook(params?._meta?.pluginDirs);
   sessions.set(id, session);
   return session;
 }
@@ -3203,11 +3224,25 @@ async function runPrompt(id, params) {
             { optionId: 'enable-always-approve', name: 'enable always approve', kind: 'allow_once' },
           ]
         : PERMISSION_OPTIONS;
+      // As the agent with the guard: every hook that asked, in order (`'guard'`: the guard's browser hook). The request
+      // keeps only the last ask in `hookAsk` and its title, and lists them all in `x.ai/hookAsks` unless `noHookList`.
+      const asked = (
+        call.hookAsks ?? (session.browserGuard !== null && call.tool_name.startsWith('mlx_browser__') ? ['guard'] : [])
+      ).map((h) => (h === 'guard' ? session.browserGuard : h));
+      const last = asked.length === 0 ? null : asked[asked.length - 1];
       const allowed = await permissionStep(
         session,
         toolCallId,
-        { kind: 'other', title: call.tool_name, rawInput: tagged, _meta: meta },
+        {
+          kind: 'other',
+          title: last === null ? call.tool_name : `${call.tool_name} — hook '${last}' asks for confirmation`,
+          rawInput: tagged,
+          _meta: meta,
+        },
         options,
+        last === null
+          ? undefined
+          : { hookAsk: { hookName: last }, ...(call.noHookList === true ? {} : { 'x.ai/hookAsks': asked }) },
       );
       if (allowed === undefined) return;
       // As the agent: a deny once with a note skips the call, adds the note as the user's message and goes on.

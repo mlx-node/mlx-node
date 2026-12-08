@@ -292,6 +292,15 @@ export function browserRequest(req: PermissionRequest): BrowserRequest | 'unread
   return { tool, call: readBrowserArgs(tool, shape.input.kind === 'object' ? shape.input.value : undefined) };
 }
 
+/**
+ * Work: the guard's browser hook is the only hook that asked for this call. The agent keeps only the last ask in
+ * `hookAsk`, so a user's hook that asked first is seen only in `hookAsks`; no list, or any other name in it, is false.
+ */
+export function onlyGuardAsked(req: PermissionRequest, guardHook: string | null): boolean {
+  const asks = req.hookAsks;
+  return guardHook !== null && asks !== undefined && asks.length > 0 && asks.every((name) => name === guardHook);
+}
+
 /** The facts a browser call is decided on. */
 export interface BrowserPermissionContext {
   mode: ChatMode;
