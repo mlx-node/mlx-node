@@ -56,6 +56,7 @@ import {
 import { PREVIEW_PARTITION } from '../src/main/preview.js';
 import {
   agentPartition,
+  agentPopup,
   applyAttachPlan,
   attachPlan,
   classifyAgentNavigation,
@@ -226,6 +227,38 @@ describe('agent partition and attach', () => {
     };
     const actions = webContextMenu(input).map((item) => (item === 'separator' ? '-' : item.action));
     expect(actions).toEqual(['copy-link', '-', 'back', 'forward', 'reload', '-', 'copy-page']);
+  });
+});
+
+describe('P-3: a pop-up of an agent tab', () => {
+  /** The window-open details Electron 45 gives for a form submit with target=_blank (R7 probe p3). */
+  const postForm = {
+    url: 'https://shop.example/pay',
+    frameName: '',
+    features: '',
+    disposition: 'foreground-tab',
+    postBody: {
+      contentType: 'application/x-www-form-urlencoded',
+      data: [{ type: 'rawData', bytes: Buffer.from('amount=42') }],
+    },
+  };
+  const getForm = {
+    url: 'https://shop.example/search?q=cats',
+    frameName: '',
+    features: '',
+    disposition: 'foreground-tab',
+  };
+
+  it('P-3: a form POST to a new window is refused, never loaded here as a GET without its body', () => {
+    expect(agentPopup(postForm, 'chat')).toBe('form');
+    expect(agentPopup({ ...postForm, url: 'http://127.0.0.1:3000/pay' }, 'work')).toBe('form');
+  });
+
+  it('P-3: a link or GET form to a new window opens here when the policy allows its address', () => {
+    expect(agentPopup(getForm, 'chat')).toBe('load');
+    expect(agentPopup({ ...getForm, postBody: null }, 'chat')).toBe('load');
+    expect(agentPopup({ ...getForm, url: 'http://example.com/' }, 'chat')).toBe('refused');
+    expect(agentPopup({ ...getForm, url: 'http://127.0.0.1:3000/' }, 'work')).toBe('load');
   });
 });
 

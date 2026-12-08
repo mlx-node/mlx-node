@@ -49,6 +49,7 @@ import {
   AGENT_TAB_ACTION_CHANNEL,
   AGENT_TAB_CHANNEL,
   AGENT_TAB_FOCUS_CHANNEL,
+  agentPopup,
   applyAttachPlan,
   attachPlan,
   type BrowserInfo,
@@ -456,10 +457,10 @@ function guardAgentGuest(
     return true;
   };
   guest.on('will-prevent-unload', (event) => event.preventDefault());
-  guest.setWindowOpenHandler(({ url }) => {
-    const opened = classifyAgentNavigation(url, mode()) === 'allow';
-    if (opened) void guest.loadURL(url).catch(() => undefined);
-    bound?.window(url, opened);
+  guest.setWindowOpenHandler((details) => {
+    const opened = agentPopup(details, mode()) === 'load';
+    if (opened) void guest.loadURL(details.url).catch(() => undefined);
+    bound?.window(details.url, opened);
     return { action: 'deny' };
   });
   guest.on('will-frame-navigate', (details) => {
