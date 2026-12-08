@@ -193,11 +193,11 @@ export function scrubEnv(env: NodeJS.ProcessEnv): void {
 }
 
 export interface BrowserDeps {
-  /** Asks the host for one call; tests pass a fake. */
-  ask: (target: BrokerTarget, call: BrowserCall) => Promise<BrokerReply>;
+  /** Asks the host for one call; `signal` closes the connection. Tests pass a fake. */
+  ask: (target: BrokerTarget, call: BrowserCall, signal: AbortSignal) => Promise<BrokerReply>;
 }
 
-export const PRODUCTION_DEPS: BrowserDeps = { ask: (target, call) => askBroker(target, call) };
+export const PRODUCTION_DEPS: BrowserDeps = { ask: (target, call, signal) => askBroker(target, call, signal) };
 
 function errorReply(code: 'bad-request' | 'off'): BrokerReply {
   return { text: formatErrorText(code), image: null };
@@ -217,12 +217,12 @@ export class BrowserTools {
   }
 
   /** One call asked of the host. A screenshot is asked even when it is not listed: the host checks the model now. */
-  async call(name: string, args: unknown): Promise<BrokerReply> {
+  async call(name: string, args: unknown, signal: AbortSignal): Promise<BrokerReply> {
     const call = readBrowserArgs(name, args);
     if (call === null || name !== call.tool) return errorReply('bad-request');
     if (this.config.endpoint === '' || this.config.key === '') return errorReply('off');
     try {
-      return await this.deps.ask({ endpoint: this.config.endpoint, key: this.config.key }, call);
+      return await this.deps.ask({ endpoint: this.config.endpoint, key: this.config.key }, call, signal);
     } catch {
       return lostReply();
     }

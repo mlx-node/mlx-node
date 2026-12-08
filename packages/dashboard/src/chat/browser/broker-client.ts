@@ -21,8 +21,17 @@ export function lostReply(): BrokerReply {
   return { text: formatErrorText('browser-error', 'the browser stopped answering'), image: null };
 }
 
-/** Asks the host for one call and resolves to its reply; never rejects. */
-export function askBroker(target: BrokerTarget, call: BrowserCall, waitMs = CLIENT_WAIT_MS): Promise<BrokerReply> {
+/**
+ * Asks the host for one call and resolves to its reply; never rejects. `signal` closes the connection, which ends the
+ * call at the host.
+ */
+export function askBroker(
+  target: BrokerTarget,
+  call: BrowserCall,
+  signal?: AbortSignal,
+  waitMs = CLIENT_WAIT_MS,
+): Promise<BrokerReply> {
+  if (signal?.aborted === true) return Promise.resolve(lostReply());
   return new Promise((resolve) => {
     let done = false;
     const parts: Buffer[] = [];
@@ -32,9 +41,12 @@ export function askBroker(target: BrokerTarget, call: BrowserCall, waitMs = CLIE
       if (done) return;
       done = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       socket.destroy();
       resolve(reply);
     };
+    const onAbort = (): void => finish(lostReply());
+    signal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => finish(lostReply()), waitMs);
     socket.on('connect', () => socket.write(askLine(target.key, call)));
     socket.on('data', (chunk: Buffer) => {

@@ -340,6 +340,88 @@ describe('mlx_browser over stdio', () => {
   });
 });
 
+/** Polls until `check` holds or `ms` pass; never throws, so a test can show what happened instead. */
+async function settle(check: () => boolean, ms: number): Promise<void> {
+  const end = Date.now() + ms;
+  while (!check() && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 10));
+}
+
+describe('mlx_browser cancellation', () => {
+  it('MCP cancellation of a held call and a queued one: Hand back runs neither, and neither gets a reply', async () => {
+    const USER_CONTROL: AgentTabReply = { ok: false, code: 'user-control', reason: null, page: null, walk: null };
+    const seen: AgentTabRequest[] = [];
+    const listeners = new Set<(event: AgentTabEvent) => void>();
+    let firstClick = true;
+    const held: BrowserControl = {
+      call: (_id, request) => {
+        seen.push(request);
+        if (request.op.kind === 'click' && firstClick) {
+          firstClick = false;
+          return Promise.resolve(USER_CONTROL);
+        }
+        return Promise.resolve(PAGE);
+      },
+      abort: () => {},
+      onEvent: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    const holds: boolean[] = [];
+    const host = new BrowserService({ dir: join(ROOT, 'held'), control: held });
+    host.attach({
+      session: () => ({ conv: 'c1', images: false }),
+      allowsOpen: () => true,
+      ledgerAdd: () => {},
+      holdCap: (_key, _owner, on) => holds.push(on),
+    });
+    await host.fresh();
+    const heldKey = host.issueKey('work')!;
+    const click: BrowserCall = { tool: 'browser_click', ref: 'e5' };
+    const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
+    for (const c of [click, snap, snap]) {
+      host.grant(heldKey, { tool: c.tool, sig: callSignature(c), origin: 'https://example.com', owner: 'run:r1' });
+    }
+    const child = spawn(process.execPath, [BOOTSTRAP], {
+      env: {
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        NODE_NO_WARNINGS: '1',
+        MLX_BROWSER_ENDPOINT: host.endpoint,
+        MLX_BROWSER_KEY: heldKey,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    child.stdout.setEncoding('utf8').on('data', (d: string) => (stdout += d));
+    const replies = (): Array<Record<string, unknown>> =>
+      stdout
+        .split('\n')
+        .filter((l) => l !== '')
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const exited = new Promise<void>((resolve) => child.on('close', () => resolve()));
+    const cancel = (requestId: number): string =>
+      frame({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId, reason: 'stopped' } });
+    try {
+      child.stdin.write(`${callTool(1, 'browser_click', { ref: 'e5' })}${callTool(2, 'browser_snapshot', {})}`);
+      await settle(() => holds.length === 1, 5_000);
+      expect(holds).toEqual([true]);
+      child.stdin.write(`${cancel(2)}${cancel(1)}${frame({ jsonrpc: '2.0', id: 9, method: 'ping' })}`);
+      await settle(() => holds.length === 2, 1_000);
+      for (const listener of listeners) listener({ conv: 'c1', kind: 'state', state: 'driving' });
+      child.stdin.write(callTool(3, 'browser_snapshot', {}));
+      await settle(() => replies().some((r) => r.id === 3), 5_000);
+      child.stdin.end();
+      await exited;
+      expect(seen.map((r) => r.op.kind)).toEqual(['click', 'snapshot']);
+      expect(replies().map((r) => r.id)).toEqual([9, 3]);
+      expect(holds).toEqual([true, false]);
+    } finally {
+      child.kill();
+      await host.close();
+    }
+  });
+});
+
 describe('mlx_browser source', () => {
   const files = readdirSync(BROWSER_DIR, { recursive: true })
     .map(String)

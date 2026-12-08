@@ -3,12 +3,13 @@
  * only Node built-ins and its own folder; it drives no tab itself: each call is asked of the Portato host over its
  * local socket (`MLX_BROWSER_ENDPOINT`) with the session's key (`MLX_BROWSER_KEY`), both read once and scrubbed from
  * the env. Tool calls run one at a time in the order their frames arrive (one tab, and each step reads the page the
- * last one left). It reads no file, never spawns a process, writes no file and opens no listening socket; it writes
- * only the fixed lines of `errors.ts` to stderr, because the agent saves stderr to disk.
+ * last one left). `notifications/cancelled` drops a waiting call, and closes a running call's connection: the host
+ * then ends it, also while it waits for Hand back. It reads no file, never spawns a process, writes no file and opens
+ * no listening socket; it writes only the fixed lines of `errors.ts` to stderr, because the agent saves stderr to disk.
  */
 
 import { writeStderrLine } from './errors.js';
-import { answerFrame, CallQueue, FrameReader, isToolCall } from './mcp.js';
+import { answerFrame, CallQueue, cancelledId, FrameReader, isToolCall } from './mcp.js';
 import { BrowserTools, readBrowserConfig, scrubEnv } from './tools.js';
 
 function fatal(): void {
@@ -29,10 +30,10 @@ function reply(message: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(message)}\n`);
 }
 
-function answer(frame: unknown): Promise<void> {
-  return answerFrame(frame, tools).then(
+function answer(frame: unknown, signal?: AbortSignal): Promise<void> {
+  return answerFrame(frame, tools, signal).then(
     (out) => {
-      if (out !== null) reply(out);
+      if (out !== null && signal?.aborted !== true) reply(out);
     },
     () => writeStderrLine('fatal'),
   );
@@ -47,7 +48,9 @@ const reader = new FrameReader({
       writeStderrLine('badFrame');
       return;
     }
-    if (isToolCall(frame)) calls.push(() => answer(frame));
+    const cancelled = cancelledId(frame);
+    if (cancelled !== null) calls.cancel(cancelled);
+    else if (isToolCall(frame)) calls.push(frame.id, (signal) => answer(frame, signal));
     else void answer(frame);
   },
   tooLarge() {

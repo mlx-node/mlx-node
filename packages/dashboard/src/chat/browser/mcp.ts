@@ -1,8 +1,9 @@
 /**
  * The MCP surface of the `mlx_browser` server, hand-written: `initialize`, `notifications/initialized`, `tools/list`,
- * `tools/call` and `ping`. Anything else with an id is answered `-32601`. Frames are newline-delimited JSON; a frame
- * over 1 MiB or one that is not JSON is dropped and reported with one fixed stderr line. A result is never `isError`:
- * the agent drops the images of an error result, and every failure is a `BROWSER_ERROR` text anyway.
+ * `tools/call`, `ping` and `notifications/cancelled`. Anything else with an id is answered `-32601`. Frames are
+ * newline-delimited JSON; a frame over 1 MiB or one that is not JSON is dropped and reported with one fixed stderr
+ * line. A result is never `isError`: the agent drops the images of an error result, and every failure is a
+ * `BROWSER_ERROR` text anyway. A cancelled call gets no reply.
  */
 
 import type { BrokerReply } from './broker-wire.js';
@@ -17,7 +18,8 @@ export const SERVER_INSTRUCTIONS =
 
 export interface McpToolHost {
   definitions(): readonly unknown[];
-  call(name: string, args: unknown): Promise<BrokerReply>;
+  /** `signal` aborts when the agent cancels the call. */
+  call(name: string, args: unknown, signal: AbortSignal): Promise<BrokerReply>;
 }
 
 type JsonRpcId = string | number;
@@ -42,14 +44,28 @@ export function callContent(reply: BrokerReply): unknown[] {
 }
 
 /** Whether a parsed frame is a `tools/call` request: those run one at a time, in the order they arrive. */
-export function isToolCall(frame: unknown): boolean {
+export function isToolCall(frame: unknown): frame is { id: JsonRpcId } {
   if (typeof frame !== 'object' || frame === null || Array.isArray(frame)) return false;
   const message = frame as { id?: unknown; method?: unknown };
   return message.method === 'tools/call' && isId(message.id);
 }
 
+/** The id of the request a `notifications/cancelled` frame cancels; null for any other frame. */
+export function cancelledId(frame: unknown): JsonRpcId | null {
+  if (typeof frame !== 'object' || frame === null || Array.isArray(frame)) return null;
+  const message = frame as { id?: unknown; method?: unknown; params?: unknown };
+  if (message.method !== 'notifications/cancelled' || message.id !== undefined) return null;
+  const params = message.params as { requestId?: unknown } | null | undefined;
+  const id = typeof params === 'object' && params !== null ? params.requestId : undefined;
+  return isId(id) ? id : null;
+}
+
 /** The reply to one parsed frame, or null when none is due (a notification, a reply to nothing). */
-export async function answerFrame(frame: unknown, tools: McpToolHost): Promise<Record<string, unknown> | null> {
+export async function answerFrame(
+  frame: unknown,
+  tools: McpToolHost,
+  signal: AbortSignal = new AbortController().signal,
+): Promise<Record<string, unknown> | null> {
   if (typeof frame !== 'object' || frame === null || Array.isArray(frame))
     return error(null, -32600, 'Invalid request');
   const message = frame as { id?: unknown; method?: unknown; params?: unknown };
@@ -73,7 +89,7 @@ export async function answerFrame(frame: unknown, tools: McpToolHost): Promise<R
       return result(id, { tools: tools.definitions() });
     case 'tools/call': {
       const name = typeof params.name === 'string' ? params.name : '';
-      const reply = await tools.call(name, params.arguments);
+      const reply = await tools.call(name, params.arguments, signal);
       return result(id, { content: callContent(reply), isError: false });
     }
     default:
@@ -81,12 +97,29 @@ export async function answerFrame(frame: unknown, tools: McpToolHost): Promise<R
   }
 }
 
-/** Runs tasks one at a time, in the order they were pushed; a task that fails does not stop the next. */
+/**
+ * Runs tasks one at a time, in the order they were pushed; a task that fails does not stop the next. A cancelled task
+ * that has not started never runs; one that runs sees its signal abort.
+ */
 export class CallQueue {
   private tail: Promise<void> = Promise.resolve();
+  private readonly live = new Map<JsonRpcId, AbortController>();
 
-  push(task: () => Promise<void>): void {
-    this.tail = this.tail.then(task).catch(() => {});
+  push(id: JsonRpcId, task: (signal: AbortSignal) => Promise<void>): void {
+    const abort = new AbortController();
+    this.live.set(id, abort);
+    const run = async (): Promise<void> => {
+      try {
+        if (!abort.signal.aborted) await task(abort.signal);
+      } finally {
+        if (this.live.get(id) === abort) this.live.delete(id);
+      }
+    };
+    this.tail = this.tail.then(run).catch(() => {});
+  }
+
+  cancel(id: JsonRpcId): void {
+    this.live.get(id)?.abort();
   }
 }
 
