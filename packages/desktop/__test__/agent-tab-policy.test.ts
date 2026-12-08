@@ -32,6 +32,7 @@ import {
   netError,
   type OpControl,
   PAGE_CAPS,
+  SENT_TIMEOUT_REASON,
 } from '../src/main/agent-tabs/driver.js';
 import { KEY_TABLE, keyEvents, pageKeyOf, realKeyAllowed } from '../src/main/agent-tabs/keys.js';
 import * as limits from '../src/main/agent-tabs/limits.js';
@@ -499,7 +500,10 @@ function heldCdp(
     /** Whether the focus is still on the element `keyTarget` named; the test changes it as the page moves the focus. */
     keyStill?: boolean;
     shadowRoots?: string[];
-    read?: { html: string; text: string };
+    /** The page agent's read of the document it runs in; its address and title default to the fake page's. */
+    read?: { html: string; text: string; url?: string; title?: string };
+    /** What a key as page events did. */
+    pageKey?: { done: string };
   } = {},
 ) {
   const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
@@ -534,12 +538,18 @@ function heldCdp(
     if (expression.startsWith('__mlx.type(')) {
       return { result: { value: { ok: true, picked: null, target: { role: 'textbox', name: 'Search' } } } };
     }
-    if (expression === '__mlx.html()') return { result: { value: answers.read ?? null } };
+    if (expression === '__mlx.html()') {
+      if (answers.read === undefined) return { result: { value: null } };
+      return {
+        result: { value: { doc: `doc-${docs}`, url: 'https://example.com/', title: 'Example', ...answers.read } },
+      };
+    }
     if (expression === '__mlx.keyTarget()') {
       const id = answers.keyTarget === undefined ? 'focus-1' : answers.keyTarget;
       return id === null ? { result: { value: null } } : { result: { objectId: id } };
     }
     if (expression === '__mlx.keyStill()') return { result: { value: answers.keyStill ?? true } };
+    if (expression.startsWith('__mlx.pageKey(')) return { result: { value: answers.pageKey ?? { done: 'keys' } } };
     return { result: { value: null } };
   };
   const cdp: Cdp = {
@@ -812,7 +822,7 @@ describe("a read fits the Control Panel's reply limit", () => {
     const base = 'https://example.com/?';
     const url = base + 'q'.repeat(1_600_000 - base.length);
     const read = { html: 'h'.repeat(limits.READ_HTML_MAX_CHARS), text: 't'.repeat(limits.READ_TEXT_MAX_CHARS) };
-    const { cdp } = heldCdp({ read });
+    const { cdp } = heldCdp({ read: { ...read, url } });
     const driver = createDriver({ cdp, page: fakePage({ url: () => url }), mode: () => 'chat', dark: () => false });
     const reply = await driver.run({ kind: 'read' }, fakeControl());
     expect(readAgentTabReply(reply)).not.toBeNull();
@@ -820,6 +830,53 @@ describe("a read fits the Control Panel's reply limit", () => {
     expect(reply.page.url).toBe(url);
     expect(reply.read.text.length).toBe(limits.READ_TEXT_MAX_CHARS);
     expect(reply.read.html.length).toBe(limits.REPLY_MAX_CHARS - url.length - 'Example'.length - read.text.length);
+  });
+});
+
+describe('P-3: a read pairs its HTML with the address of the document it came from', () => {
+  const isHtml = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && params.expression === '__mlx.html()';
+  const A = { html: '<a href="pay">Pay</a>', text: 'Pay', url: 'https://example.com/a/', title: 'Page A' };
+
+  /** A read whose HTML MAIN waits for while page B of the same site starts to load. */
+  async function readAcrossNavigation() {
+    const { cdp, sent, hold } = heldCdp({ read: A });
+    const release = hold(isHtml);
+    const at = { url: A.url, title: A.title };
+    const page = fakePage({ url: () => at.url, title: () => at.title });
+    const driver = createDriver({ cdp, page, mode: () => 'chat', dark: () => false });
+    const pending = driver.run({ kind: 'read' }, fakeControl());
+    await vi.waitFor(() => expect(sent.some((s) => isHtml(s.method, s.params))).toBe(true));
+    at.url = 'https://example.com/b/x/';
+    at.title = 'Page B';
+    driver.navigationStarted();
+    return { driver, release, pending };
+  }
+
+  it('P-3: answers the address and title of the document the HTML came from, not the page that came while it waited', async () => {
+    const { release, pending } = await readAcrossNavigation();
+    release();
+    const reply = await pending;
+    expect(reply).toMatchObject({
+      ok: true,
+      page: { url: A.url, title: A.title },
+      read: { html: A.html, text: A.text },
+    });
+    expect(readAgentTabReply(reply)).toEqual(reply);
+  });
+
+  it('P-3: drops the read as page-changed when its document is gone by the time its HTML arrives', async () => {
+    const { driver, release, pending } = await readAcrossNavigation();
+    driver.message('Page.frameNavigated', { frame: { id: 'main' } });
+    release();
+    const reply = await pending;
+    expect(reply).toMatchObject({
+      ok: false,
+      code: 'page-changed',
+      reason: null,
+      page: { url: 'https://example.com/b/x/' },
+    });
+    expect(JSON.stringify(reply)).not.toContain(A.html);
   });
 });
 
@@ -976,6 +1033,8 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     const objects = new Map<string, Element>();
     const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
     const holds: Array<{ method: string; until: Promise<void> }> = [];
+    /** An element of the main document that moved over the point: Chromium's hit test finds it from then on. */
+    let over: Element | null = null;
     const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
       sent.push({ method, params });
       const at = holds.findIndex((h) => h.method === method);
@@ -986,10 +1045,14 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
         const view = { pageX: scroll.x, pageY: scroll.y, clientWidth: 1000, clientHeight: 800 };
         return { cssLayoutViewport: view, cssVisualViewport: view };
       }
-      if (method === 'DOM.getNodeForLocation') return { backendNodeId: 41, frameId: found === null ? 'other' : 'main' };
+      if (method === 'DOM.getNodeForLocation') {
+        if (over !== null) return { backendNodeId: 77, frameId: 'main' };
+        return { backendNodeId: 41, frameId: found === null ? 'other' : 'main' };
+      }
       if (method === 'DOM.resolveNode') {
-        if (found === null) return { object: { type: 'object', subtype: 'null' } };
-        objects.set('hit-1', found);
+        const node = params.backendNodeId === 77 ? over : found;
+        if (node === null) return { object: { type: 'object', subtype: 'null' } };
+        objects.set('hit-1', node);
         return { object: { type: 'object', objectId: 'hit-1' } };
       }
       if (method === 'Runtime.callFunctionOn') {
@@ -1023,7 +1086,14 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     const pressed = (): boolean => sent.some((s) => s.params.type === 'mousePressed');
     const index = (method: string, type?: string): number =>
       sent.findIndex((s) => s.method === method && (type === undefined || s.params.type === type));
-    return { driver, sent, hold, pressed, index };
+    /** Another site's frame moves over the target: an iframe of the main document, its contents out of reach. */
+    const cover = (): void => {
+      const frame = win.document.createElement('iframe');
+      frame.setAttribute('src', 'https://ads.example/');
+      win.document.body.appendChild(frame);
+      over = frame as unknown as Element;
+    };
+    return { driver, sent, hold, pressed, index, cover };
   }
 
   async function clickPay(page: ReturnType<typeof shadowTarget>, over: Partial<OpControl> = {}) {
@@ -1091,6 +1161,31 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     release();
     expect(await pending).toMatchObject({ ok: false, code: 'stopped' });
     expect(page.pressed()).toBe(false);
+  });
+
+  for (const method of ['DOM.resolveNode', 'Runtime.callFunctionOn']) {
+    it(`P-1: stale hit test: does not press when another site's frame moves over the target while ${method} is pending`, async () => {
+      const page = shadowTarget(null, (_held, host) => host);
+      const release = page.hold(method);
+      const pending = clickPay(page);
+      await vi.waitFor(() => expect(page.index(method)).not.toBe(-1));
+      page.cover();
+      release();
+      expect(await pending).toMatchObject({ ok: false, code: 'not-clickable', reason: CLICK_ELSEWHERE_REASON });
+      expect(page.pressed()).toBe(false);
+    });
+  }
+
+  it('P-1: hit tests the point again as the last command before the press, and presses when it still finds the target', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    expect(await clickPay(page)).toMatchObject({ ok: true });
+    const pressAt = page.index('Input.dispatchMouseEvent', 'mousePressed');
+    const before = page.sent.slice(0, pressAt).filter((s) => s.method !== 'Runtime.releaseObject');
+    expect(before.at(-1)).toEqual({
+      method: 'DOM.getNodeForLocation',
+      params: { x: 60, y: 20, includeUserAgentShadowDOM: false },
+    });
+    expect(page.sent.filter((s) => s.method === 'DOM.getNodeForLocation')).toHaveLength(2);
   });
 });
 
@@ -1196,6 +1291,34 @@ describe('a key checks again right before it goes', () => {
       'keyUp',
     ]);
     expect(keyDone).toHaveBeenCalledWith('f-1');
+  });
+});
+
+describe('P-4: an Enter the page agent cannot send as the browser would is not reported as pressed', () => {
+  const refused = { done: 'refused' };
+
+  it('P-4: answers not-clickable with a fresh list, and no reason, to a press of Enter the page agent refused', async () => {
+    const { cdp } = heldCdp({ pageKey: refused });
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+    const reply = await driver.run(press, fakeControl({ next: 9 }));
+    expect(reply).toMatchObject({ ok: false, code: 'not-clickable', reason: null, walk: WALK });
+  });
+
+  it('P-4: types the text but leaves out an Enter the page agent refused', async () => {
+    const { cdp } = heldCdp({ pageKey: refused });
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const type: AgentTabOp = { kind: 'type', ref: 3, text: 'cats', press: 'Enter', origin: 'https://example.com' };
+    expect(await driver.run(type, fakeControl({ next: 9 }))).toMatchObject({ ok: true, page: { pressed: null } });
+  });
+
+  it('P-4: still answers Enter as pressed when the page agent submitted, or did nothing as the browser would', async () => {
+    for (const done of ['submit', 'none']) {
+      const { cdp } = heldCdp({ pageKey: { done } });
+      const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+      const type: AgentTabOp = { kind: 'type', ref: 3, text: 'cats', press: 'Enter', origin: 'https://example.com' };
+      expect(await driver.run(type, fakeControl({ next: 9 }))).toMatchObject({ ok: true, page: { pressed: 'Enter' } });
+    }
   });
 });
 
@@ -1633,6 +1756,7 @@ function fakeDriver(run: ReplyOf): Driver {
     loadStopped: () => undefined,
     event: () => undefined,
     dropEvents: () => undefined,
+    overdue: () => ({ ok: false, code: 'timeout', reason: null, page: null, walk: null }),
     blocked: () => undefined,
     crashed: () => undefined,
     hideHighlight: () => undefined,
@@ -2384,6 +2508,124 @@ describe('S-2: what happens while the user has the tab never reaches the agent',
     bound.window('https://example.com/pop', true);
     release();
     expect(await look).toMatchObject({ ok: true, page: { events: [WINDOW] } });
+  });
+});
+
+describe('P-2: the deadline of an op whose input went keeps that it may have gone through', () => {
+  const isWalk = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
+  const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com' };
+  const START = {
+    url: 'https://example.com/',
+    title: 'Example',
+    loading: false,
+    newDocument: false,
+    urlChanged: false,
+    titleChanged: false,
+    target: null,
+    picked: null,
+    pressed: null,
+    stayed: false,
+    events: [],
+  };
+
+  /** `cdp` with every answer a second late, as on a slow page: a click's commands take most of its budget. */
+  function laggy(cdp: Cdp): Cdp {
+    const late = <T>(value: T): Promise<T> => new Promise((resolve) => setTimeout(() => resolve(value), 1_000));
+    return {
+      send: (method, params) => cdp.send(method, params).then(late),
+      sendNow: (method, params) => cdp.sendNow(method, params).then(late),
+      ready: () => cdp.ready(),
+    };
+  }
+
+  /**
+   * The tab manager over a real driver on a slow page. The click's press starts a navigation whose load the click
+   * waits for to the edge of its budget; the list it then reads is held past the deadline.
+   */
+  async function clickHeldPastPress() {
+    vi.useFakeTimers();
+    const h = harness();
+    h.setAutoAttach(false);
+    const held = heldCdp();
+    const at = { url: 'https://example.com/', title: 'Example' };
+    const driver = createDriver({
+      cdp: laggy(held.cdp),
+      page: fakePage({ url: () => at.url, title: () => at.title }),
+      mode: () => 'chat',
+      dark: () => false,
+    });
+    const opening = h.call('t1', open);
+    await vi.advanceTimersByTimeAsync(0);
+    const ticket = h.ticketOf()!;
+    h.tabs.takeTicket(ticket);
+    h.tabs.attach(
+      (p) => p === agentPartition('c1'),
+      () => driver,
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await opening).toMatchObject({ ok: true });
+    const release = held.hold(isWalk);
+    const deadline = Date.now() + limits.OP_BUDGET_MS.act;
+    let reply: AgentTabReply | null = null;
+    void h.call('t1', click).then((value) => {
+      reply = value;
+    });
+    for (let i = 0; i < 200 && !held.was('Input.dispatchMouseEvent', 'mousePressed'); i += 1) {
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    expect(held.was('Input.dispatchMouseEvent', 'mousePressed')).toBe(true);
+    driver.navigationStarted();
+    const walks = (): number => held.sent.filter((s) => isWalk(s.method, s.params)).length;
+    const before = walks();
+    for (let i = 0; i < 200 && walks() === before; i += 1) await vi.advanceTimersByTimeAsync(100);
+    expect(walks()).toBe(before + 1);
+    expect(Date.now()).toBeLessThan(deadline);
+    /** The user moves to their account; the deadline passes while the list is still held. */
+    const toAccount = (): void => {
+      at.url = 'https://example.com/account';
+      at.title = 'Your account';
+    };
+    const pastDeadline = async (): Promise<AgentTabReply | null> => {
+      await vi.advanceTimersByTimeAsync(deadline - Date.now() + 1);
+      return reply;
+    };
+    const unwind = async (): Promise<void> => {
+      release();
+      await vi.advanceTimersByTimeAsync(5_000);
+    };
+    return { h, ticket, toAccount, pastDeadline, unwind };
+  }
+
+  it('P-2: answers sent-stopped with the page it started on when Stop came while the list after the press was read', async () => {
+    const { h, ticket, toAccount, pastDeadline, unwind } = await clickHeldPastPress();
+    h.tabs.userAction(ticket, 'stop');
+    toAccount();
+    const reply = await pastDeadline();
+    expect(reply).toEqual({ ok: false, code: 'sent-stopped', reason: null, page: START, walk: null });
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    await unwind();
+  });
+
+  it('P-2: answers sent-taken-over with the page it started on when Take over came while the list after the press was read', async () => {
+    const { h, ticket, toAccount, pastDeadline, unwind } = await clickHeldPastPress();
+    h.tabs.userAction(ticket, 'take-over');
+    toAccount();
+    const reply = await pastDeadline();
+    expect(reply).toEqual({ ok: false, code: 'sent-taken-over', reason: null, page: START, walk: null });
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    await unwind();
+  });
+
+  it('P-2: answers timeout with the reason that the step was sent when nothing crossed it', async () => {
+    const { h, pastDeadline, unwind } = await clickHeldPastPress();
+    const reply = await pastDeadline();
+    expect(reply).toEqual({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON, page: null, walk: null });
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    await unwind();
+    const next = h.call('t1', snapshot);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await next).toMatchObject({ ok: true });
   });
 });
 

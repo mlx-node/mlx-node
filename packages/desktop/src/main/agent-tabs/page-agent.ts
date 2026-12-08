@@ -69,6 +69,14 @@ export type TypeResult =
   | { ok: false; error: 'gone' }
   | { ok: false; error: 'not-editable' | 'disabled' | 'no-option'; target: Target };
 
+export interface PageRead {
+  doc: string;
+  url: string;
+  title: string;
+  html: string;
+  text: string;
+}
+
 export interface PageAgent {
   /** 16 hex, new for each document (each world). */
   doc: string;
@@ -87,7 +95,12 @@ export interface PageAgent {
    */
   hits(ref: number, x: number, y: number, next: number, node?: Node): PointResult;
   type(ref: number, text: string): TypeResult;
-  pageKey(key: PageKey): { done: 'focus' | 'submit' | 'keys' };
+  /**
+   * A key as page events. Enter in a form's text field submits as the browser's own Enter would (`none` when the
+   * form's default button is disabled); `refused` when the form has no submit button and more than one field that
+   * takes Enter, where the browser would submit nothing and the page's own key handlers decide.
+   */
+  pageKey(key: PageKey): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' };
   /**
    * The element a real key reaches, in this document or a frame of its own origin; null when the focus is in a frame
    * or embed this world cannot read, which a real key would reach instead. {@link keyStill} checks against it.
@@ -96,7 +109,8 @@ export interface PageAgent {
   /** The focus is still on the element the last {@link keyTarget} named, so a real key sent now reaches it. */
   keyStill(): boolean;
   quiet(ms: number, cap: number): Promise<boolean>;
-  html(): { html: string; text: string };
+  /** The document's HTML and text, with its id, address and title read in the same run. */
+  html(): PageRead;
   info(): { visibility: string; hasFocus: boolean; vw: number; vh: number; dpr: number };
   scroll(direction: 'down' | 'up'): { moved: boolean };
 }
@@ -199,6 +213,21 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   const SKIP_TAGS = new Set(['script', 'style', 'template', 'noscript', 'head', 'meta', 'link']);
   const NOT_CLICKABLE_TAGS = new Set(['label', 'td', 'th', 'tr', 'table', 'thead', 'tbody', 'body', 'html']);
   const TEXT_INPUT_TYPES = new Set(['', 'text', 'email', 'tel', 'url', 'password', 'search', 'number']);
+  /** The input types of HTML's "field that blocks implicit submission". */
+  const IMPLICIT_SUBMIT_TYPES = new Set([
+    'text',
+    'search',
+    'tel',
+    'url',
+    'email',
+    'password',
+    'date',
+    'month',
+    'week',
+    'time',
+    'datetime-local',
+    'number',
+  ]);
   const NAME_MAX = 200;
   const HINT_MAX = 48;
   const OPTIONS_SHOWN = 8;
@@ -1110,7 +1139,37 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return [...positive, ...zero];
   }
 
-  function pageKey(key: PageKey): { done: 'focus' | 'submit' | 'keys' } {
+  /**
+   * HTML implicit submission, as Chromium runs it: a click on the form's default button (the first submit button the
+   * form owns, in tree order), so its `formaction` and the page's click handlers apply; nothing when that button is
+   * disabled; with no submit button, a submit of the form itself only when one field takes Enter.
+   */
+  function submitImplicitly(form: HTMLFormElement): { done: 'submit' | 'none' | 'refused' } {
+    const owned = (form.getRootNode() as Document | ShadowRoot).querySelectorAll('button, input');
+    let fields = 0;
+    for (let i = 0; i < owned.length; i += 1) {
+      const el = owned[i] as HTMLButtonElement | HTMLInputElement;
+      if (el.form !== form) continue;
+      const type = el.type.toLowerCase();
+      if (type === 'submit' || type === 'image') {
+        let disabled = el.disabled;
+        try {
+          disabled = el.matches(':disabled');
+        } catch {
+          // A DOM without the selector.
+        }
+        if (disabled) return { done: 'none' };
+        el.click();
+        return { done: 'submit' };
+      }
+      if (el.localName === 'input' && IMPLICIT_SUBMIT_TYPES.has(type)) fields += 1;
+    }
+    if (fields !== 1) return { done: 'refused' };
+    form.requestSubmit();
+    return { done: 'submit' };
+  }
+
+  function pageKey(key: PageKey): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' } {
     const active = activeDeep();
     if (key.name === 'Tab' || key.name === 'Shift+Tab') {
       const list = tabbables();
@@ -1122,10 +1181,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       }
       return { done: 'focus' };
     }
-    if (key.name === 'Enter' && isTextField(active) && active.form !== null) {
-      active.form.requestSubmit();
-      return { done: 'submit' };
-    }
+    if (key.name === 'Enter' && isTextField(active) && active.form !== null) return submitImplicitly(active.form);
     const target = active ?? document.body;
     if (target !== null) {
       const view = target.ownerDocument.defaultView ?? win;
@@ -1189,11 +1245,17 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     });
   }
 
-  function html(): { html: string; text: string } {
+  function html(): PageRead {
     const all = document.documentElement?.outerHTML ?? '';
     const body = document.body;
     const inner = body === null ? '' : (body.innerText ?? body.textContent ?? '');
-    return { html: all.slice(0, caps.htmlMaxChars), text: inner.slice(0, caps.textMaxChars) };
+    return {
+      doc: agent.doc,
+      url: win.location.href,
+      title: document.title,
+      html: all.slice(0, caps.htmlMaxChars),
+      text: inner.slice(0, caps.textMaxChars),
+    };
   }
 
   function info(): { visibility: string; hasFocus: boolean; vw: number; vh: number; dpr: number } {

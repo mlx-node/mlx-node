@@ -40,7 +40,14 @@ import {
   WALK_SECTIONS_MAX,
   WALK_VISIT_MAX,
 } from './limits.js';
-import { type PageCaps, pageAgent, type PointResult, type Target, type TypeResult } from './page-agent.js';
+import {
+  type PageCaps,
+  pageAgent,
+  type PageRead,
+  type PointResult,
+  type Target,
+  type TypeResult,
+} from './page-agent.js';
 
 /** The debugger as the driver uses it: one command at a time, answered or rejected. */
 export interface Cdp {
@@ -127,6 +134,11 @@ export interface Driver {
   /** Turn on the CDP domains the ops use. */
   start(): Promise<void>;
   run(op: AgentTabOp, control: OpControl): Promise<AgentTabReply>;
+  /**
+   * The reply of the running op at its deadline, while the op goes on: a Stop or a Take over as {@link run} answers
+   * them, else `timeout`, which says so when the input went.
+   */
+  overdue(control: OpControl): AgentTabReply;
   /** A CDP event of the guest. */
   message(method: string, params: unknown): void;
   /** The main frame started a new document. */
@@ -296,6 +308,9 @@ export const KEY_ELSEWHERE_REASON = "the focus may be in another site's frame";
 /** The `reason:` of a click held back because Chromium's hit test found a node this world cannot reach. */
 export const CLICK_ELSEWHERE_REASON = "the click would land in another site's frame";
 
+/** The `reason:` of a `timeout` whose input went; the host's `BROWSER_ERROR_REASONS.timeout` holds the same words. */
+export const SENT_TIMEOUT_REASON = 'the step was sent, so it may have gone through';
+
 /** The `reason:` of a covered target, written the way the Control Panel reads it back. */
 export function coveredText(ref: number, role: string, name: string): string {
   const clean = cleanName(name);
@@ -387,6 +402,8 @@ export function createDriver(deps: DriverDeps): Driver {
   let highlightTimer: ReturnType<typeof setTimeout> | null = null;
   /** The running op's input went out. One op runs at a time: the tab manager starts the next once this one ends. */
   let inputSent = false;
+  /** The page as the running op found it. */
+  let opFrom: Before | null = null;
 
   function acted(control: OpControl): void {
     inputSent = true;
@@ -582,9 +599,10 @@ export function createDriver(deps: DriverDeps): Driver {
     return { url: page.url(), title: page.title(), doc: world?.doc ?? null };
   }
 
-  function facts(from: Before, extra: Extra = {}): PageFacts {
-    const url = page.url();
-    const title = page.title();
+  /** `seen`: the address and title the op read with what it reports, in place of the live ones. */
+  function facts(from: Before, extra: Extra = {}, seen: { url: string; title: string } | null = null): PageFacts {
+    const url = seen?.url ?? page.url();
+    const title = seen?.title ?? page.title();
     const taken = events;
     events = [];
     return {
@@ -711,8 +729,11 @@ export function createDriver(deps: DriverDeps): Driver {
     }
   }
 
-  /** Sends the key to the document of `hold`: null once it went, else why it did not. */
-  async function key(name: BrowserKey, hold: Hold, control: OpControl): Promise<AgentTabErrorCode | null> {
+  /**
+   * Sends the key to the document of `hold`: null once it went, else why it did not; `refused` when the page events
+   * could not send it the way the browser's own key would.
+   */
+  async function key(name: BrowserKey, hold: Hold, control: OpControl): Promise<AgentTabErrorCode | 'refused' | null> {
     if (realKeyAllowed(name)) {
       await cdp.ready();
       const id = await control.focus();
@@ -747,8 +768,10 @@ export function createDriver(deps: DriverDeps): Driver {
     if (why !== null) return why;
     acted(control);
     // Not `call`: a retry would press on whatever document replaced this one.
-    await evaluateIn(current.context, `__mlx.pageKey(${JSON.stringify(pageKeyOf(name))})`, { now: true });
-    return null;
+    const sent = (await evaluateIn(current.context, `__mlx.pageKey(${JSON.stringify(pageKeyOf(name))})`, {
+      now: true,
+    })) as { done?: unknown } | null;
+    return sent?.done === 'refused' ? 'refused' : null;
   }
 
   function target(ref: number, t: Target): { ref: number; role: string; name: string } {
@@ -871,7 +894,8 @@ export function createDriver(deps: DriverDeps): Driver {
    * Where a press at `at` lands, as Chromium's own hit test finds it: past closed shadow roots, whose frames the page
    * agent cannot see. That node goes back to the page agent to be checked as a hit of the target; the press goes to
    * the spot tested, under half a pixel from `at`, since the hit test takes whole document pixels. Null when the node
-   * is in a document this world cannot reach (another site's frame).
+   * is in a document this world cannot reach (another site's frame), or when a second hit test, the last command
+   * before the press, no longer finds the node checked.
    */
   async function landing(ref: number, at: { x: number; y: number }, control: OpControl): Promise<PointResult | null> {
     const current = world;
@@ -880,17 +904,15 @@ export function createDriver(deps: DriverDeps): Driver {
     const scrolled = metrics.cssLayoutViewport;
     const docX = Math.round(at.x + scrolled.pageX);
     const docY = Math.round(at.y + scrolled.pageY);
-    const found = await send<{ backendNodeId: number }>('DOM.getNodeForLocation', {
-      x: docX,
-      y: docY,
-      includeUserAgentShadowDOM: false,
-    });
+    const spot = { x: docX, y: docY, includeUserAgentShadowDOM: false };
+    const found = await send<{ backendNodeId: number; frameId?: string }>('DOM.getNodeForLocation', spot);
     const resolved = await send<{ object?: { objectId?: string } }>('DOM.resolveNode', {
       backendNodeId: found.backendNodeId,
       executionContextId: current.context,
     }).catch(() => null);
     const objectId = resolved?.object?.objectId;
     if (objectId === undefined) return null;
+    let point: PointResult;
     try {
       const x = docX - scrolled.pageX;
       const y = docY - scrolled.pageY;
@@ -900,13 +922,18 @@ export function createDriver(deps: DriverDeps): Driver {
         arguments: [{ value: ref }, { value: x }, { value: y }, { value: control.next }],
         returnByValue: true,
       });
-      const point = result.result?.value as PointResult | undefined;
-      if (result.exceptionDetails !== undefined || point === undefined) throw new Error('the hit check failed');
+      const value = result.result?.value as PointResult | undefined;
+      if (result.exceptionDetails !== undefined || value === undefined) throw new Error('the hit check failed');
+      point = value;
       control.next = Math.max(control.next, point.next);
-      return point;
     } finally {
       void send('Runtime.releaseObject', { objectId }).catch(() => undefined);
     }
+    if (!point.ok) return point;
+    // Chromium routes the press by coordinates: another site's frame that moved over the spot during the check above
+    // would take it.
+    const again = await send<{ backendNodeId: number; frameId?: string }>('DOM.getNodeForLocation', spot);
+    return again.backendNodeId === found.backendNodeId && again.frameId === found.frameId ? point : null;
   }
 
   /** The reply for a point that does not hit its target. */
@@ -1056,6 +1083,7 @@ export function createDriver(deps: DriverDeps): Driver {
     const at = navigations;
     const { doc } = await ensureWorld();
     const why = await key(name, { origin, doc, at }, control);
+    if (why === 'refused') return failWithList('not-clickable', null, from, control);
     if (why === 'not-clickable') return failWithList(why, KEY_ELSEWHERE_REASON, from, control);
     if (why === 'page-changed') return failWithList(why, null, from, control);
     if (why !== null) return fail(why, null, from);
@@ -1076,10 +1104,13 @@ export function createDriver(deps: DriverDeps): Driver {
       case 'read': {
         const from = before();
         control.action('read', null);
-        const read = await call<{ html: string; text: string }>('__mlx.html()');
+        const read = await call<PageRead>('__mlx.html()');
         const stop = overtaken(from, control);
         if (stop !== null) return stop;
-        const page = facts(from);
+        // The Control Panel resolves the HTML's links against this address: a read of a document that is gone would
+        // pair its links with the next page's.
+        if (world === null || world.doc !== read.doc) return failWithList('page-changed', null, from, control);
+        const page = facts(from, {}, read);
         return { ok: true, page, walk: null, read: fitRead(read, page), image: null };
       }
       case 'screenshot':
@@ -1109,9 +1140,11 @@ export function createDriver(deps: DriverDeps): Driver {
     },
     async run(op, control) {
       if (highlightTimer !== null) hideHighlight();
-      if (crashed && op.kind !== 'open') return fail('load-failed', 'the page crashed', null);
       inputSent = false;
+      opFrom = null;
+      if (crashed && op.kind !== 'open') return fail('load-failed', 'the page crashed', null);
       const from = before();
+      opFrom = from;
       let reply: AgentTabReply;
       try {
         reply = await runOp(op, control);
@@ -1121,6 +1154,10 @@ export function createDriver(deps: DriverDeps): Driver {
       }
       // Also the ways out that never ask the gate: blocked, load-failed, timeout, hidden.
       return overtaken(from, control) ?? reply;
+    },
+    overdue(control) {
+      const late = opFrom === null ? null : overtaken(opFrom, control);
+      return late ?? fail('timeout', inputSent ? SENT_TIMEOUT_REASON : null, null);
     },
     message(method, params) {
       const p = (params ?? {}) as Record<string, unknown>;

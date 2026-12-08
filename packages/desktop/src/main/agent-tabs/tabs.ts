@@ -630,8 +630,8 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
   }
 
   /**
-   * The op under its budget. Past it the reply is `timeout`; `done` settles when the op itself has wound down, and the
-   * next op of the tab waits for that.
+   * The op under its budget. Past it the reply is the driver's `overdue` answer; `done` settles when the op itself has
+   * wound down, and the next op of the tab waits for that.
    */
   function runOp(
     tab: Tab,
@@ -647,7 +647,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     });
     let timer: ReturnType<typeof setTimeout> | null = null;
     const late = new Promise<AgentTabReply>((resolve) => {
-      timer = setTimeout(() => resolve(fail('timeout')), Math.max(0, deadline - Date.now()));
+      timer = setTimeout(() => resolve(bound.driver.overdue(ctl)), Math.max(0, deadline - Date.now()));
     });
     const reply = Promise.race([running, late]).finally(() => {
       if (timer !== null) clearTimeout(timer);
