@@ -167,6 +167,56 @@ fn config_with(owner: &str, max_new_tokens: i32, mtp: bool) -> ChatConfig {
     }
 }
 
+fn print_memory_telemetry(
+    label: &str,
+    status: Option<&mlx_core::engine::MemoryGovernorStatus>,
+    host: Option<&mlx_core::utils::host::HostMemory>,
+    dump_decisions: bool,
+) {
+    const MIB: f64 = (1u64 << 20) as f64;
+    if let Some(status) = status {
+        eprintln!(
+            "{label} governor: pressure={} system={} growth_allowed={} denied={} charged={:.1}MiB limit={:.1}MiB host_avail={:.1}MiB host_spare={:.1}MiB spare_reserve={:.1}MiB host_headroom={:.1}MiB",
+            status.pressure,
+            status.host.system_pressure,
+            status.host.growth_allowed,
+            status.denied_reservations,
+            status.charged / MIB,
+            status.limit / MIB,
+            status.host.available / MIB,
+            status.host.spare / MIB,
+            status.host.spare_reserve / MIB,
+            status.host.headroom / MIB,
+        );
+        if dump_decisions && !status.decisions.is_empty() {
+            eprintln!("{label} governor decisions ({}):", status.decisions.len());
+            for line in &status.decisions {
+                eprintln!("  {line}");
+            }
+        }
+    }
+    if let Some(host) = host {
+        eprintln!(
+            "{label} host_vm: phys={:.1}MiB free={:.1}MiB file={:.1}MiB anon={:.1}MiB purgeable={:.1}MiB wired={:.1}MiB comp={:.1}MiB uncomp={:.1}MiB pressure_normal={}",
+            host.physical as f64 / MIB,
+            host.free as f64 / MIB,
+            host.file as f64 / MIB,
+            host.anonymous as f64 / MIB,
+            host.purgeable as f64 / MIB,
+            host.wired as f64 / MIB,
+            host.compressor as f64 / MIB,
+            host.compressed as f64 / MIB,
+            host.pressure_normal,
+        );
+    }
+}
+
+fn log_memory_telemetry(label: &str, dump_decisions: bool) {
+    let status = mlx_core::engine::memory_governor_status();
+    let host = mlx_core::utils::host::host_memory();
+    print_memory_telemetry(label, status.as_ref(), host.as_ref(), dump_decisions);
+}
+
 fn assert_same(expected: &ChatResult, actual: &ChatResult, label: &str) {
     assert_eq!(actual.text, expected.text, "text mismatch for {label}");
     assert_eq!(
@@ -237,6 +287,7 @@ async fn asymmetric_finish_and_cross_owner_warm_wave_match_serial() {
     unsafe { std::env::remove_var("MLX_SERVE_FORCE_SERIAL") };
     let lanes = model.max_concurrent_sequences();
     eprintln!("asymmetric planned lanes: {lanes}");
+    log_memory_telemetry("asymmetric pre-wave", false);
     assert!(
         lanes >= 2,
         "a paged checkpoint advertises at least 2 scheduled lanes, got {lanes}"
@@ -253,6 +304,18 @@ async fn asymmetric_finish_and_cross_owner_warm_wave_match_serial() {
             }),
     )
     .await;
+    // Snapshot governor/VM state directly without queuing a model-thread
+    // command between the two-row wave and `third`, so warm rows stay untouched.
+    let post_wave_governor = mlx_core::engine::memory_governor_status();
+    let post_wave_host = mlx_core::utils::host::host_memory();
+    if batched.iter().any(Result::is_err) {
+        print_memory_telemetry(
+            "asymmetric post-wave (error)",
+            post_wave_governor.as_ref(),
+            post_wave_host.as_ref(),
+            true,
+        );
+    }
     for ((expected, actual), (prompt, _)) in serial.iter().zip(batched).zip(&cases[..2]) {
         assert_same(expected, &actual.expect("asymmetric batched turn"), prompt);
     }
@@ -265,8 +328,11 @@ async fn asymmetric_finish_and_cross_owner_warm_wave_match_serial() {
             vec![user_message(cases[2].0)],
             Some(config("cross-owner-third", cases[2].1)),
         )
-        .await
-        .expect("cross-owner warm wave");
+        .await;
+    if third.is_err() {
+        log_memory_telemetry("asymmetric post-third (error)", true);
+    }
+    let third = third.expect("cross-owner warm wave");
     assert_same(&serial[2], &third, cases[2].0);
 
     let stats = model.scheduler_stats().await.expect("scheduler stats");
@@ -274,6 +340,14 @@ async fn asymmetric_finish_and_cross_owner_warm_wave_match_serial() {
         "asymmetric max_batch_occupancy: {}",
         stats.max_batch_occupancy
     );
+    if stats.max_batch_occupancy < 2 {
+        print_memory_telemetry(
+            "asymmetric post-wave (low occupancy)",
+            post_wave_governor.as_ref(),
+            post_wave_host.as_ref(),
+            true,
+        );
+    }
     assert!(
         stats.max_batch_occupancy >= 2,
         "expected a genuine N=2 hybrid decode, got {}",

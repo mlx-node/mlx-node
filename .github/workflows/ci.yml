@@ -1604,11 +1604,6 @@ jobs:
         with:
           name: mlx-core-e2e-${{ matrix.name }}
           path: ${{ runner.temp }}/mlx-core-e2e
-      - uses: actions/download-artifact@v8
-        if: matrix.suite_tests != ''
-        with:
-          name: mlx-core-tests
-          path: ${{ runner.temp }}/mlx-core-tests
 
       - name: Download + convert ${{ matrix.name }} checkpoint and run its tests
         env:
@@ -1634,6 +1629,7 @@ jobs:
           else
             yarn mlx convert --input "$src" -d bf16 --output "$out"
           fi
+          rm -rf "$src"
           ckpt="$PWD/$out"
 
           # Run each precompiled integration binary from `crates/mlx-core` with
@@ -1646,38 +1642,27 @@ jobs:
             # CI=true makes a missing/wrong value fail instead of self-skip.
             export MLX_PAGED_PREFILL_CHUNK_SIZE=512
           fi
+          # Run Stage 2 concurrent parity BEFORE heavy SSD/restart suites so
+          # `HostRule::admits(ClaimClass::Start)` runs on a clean 7 GB VM
+          # without residual memory pressure from `qwen3_5_state_tier_restart`
+          # or the `mlx-core-tests` bundle download.
+          if [ -n "${{ matrix.stage2_rust }}" ]; then
+            t="${{ matrix.stage2_rust }}"
+            chmod +x "$e2e_bundle/$t"
+            echo "==> Host VM state before $t"
+            sysctl hw.memsize kern.memorystatus_vm_pressure_level kern.memorystatus_level vm.swapusage 2>/dev/null || true
+            vm_stat || true
+            echo "==> Running e2e binary: $t"
+            (cd crates/mlx-core && CARGO_MANIFEST_DIR="$GITHUB_WORKSPACE/crates/mlx-core" \
+              QWEN35_STAGE2_MODEL_PATH="$ckpt" MLX_SCHED_MAX_NUM_SEQS=2 \
+              "$e2e_bundle/$t" --ignored --test-threads=1 --nocapture)
+          fi
           for t in ${{ matrix.tests }}; do
             chmod +x "$e2e_bundle/$t"
             echo "==> Running e2e binary: $t"
             (cd crates/mlx-core && CARGO_MANIFEST_DIR="$GITHUB_WORKSPACE/crates/mlx-core" \
               "$e2e_bundle/$t" --ignored --test-threads=1 --nocapture)
           done
-
-          if [ -n "${{ matrix.suite_tests }}" ]; then
-            suite_bundle="$RUNNER_TEMP/mlx-core-tests"
-            suite_ws="$(cat "$suite_bundle/build-workspace.txt")"
-            if [ "$suite_ws" != "$GITHUB_WORKSPACE" ]; then
-              echo "::error::Workspace path mismatch: rust-tests-build ran at '$suite_ws' but leg checked out at '$GITHUB_WORKSPACE'."
-              exit 1
-            fi
-            suite_bin="$suite_bundle/${{ matrix.suite_bin }}"
-            chmod +x "$suite_bin"
-            want=$(echo "${{ matrix.suite_tests }}" | wc -w | tr -d ' ')
-            (cd crates/mlx-core-tests && CARGO_MANIFEST_DIR="$GITHUB_WORKSPACE/crates/mlx-core-tests" \
-              MLX_TEST_REQUIRE_METAL=1 \
-              "$suite_bin" --ignored --exact --test-threads=1 --nocapture \
-              ${{ matrix.suite_tests }}) 2>&1 | tee /tmp/suite_tests.log
-            if ! grep -qE "test result: ok\. $want passed" /tmp/suite_tests.log; then
-              echo "::error::suite_tests expected $want test(s) to run; the filter matched a"
-              echo "::error::different number. Names: ${{ matrix.suite_tests }}"
-              exit 1
-            fi
-            if grep -q 'skipping ' /tmp/suite_tests.log; then
-              echo "::error::a suite_test self-skipped on this Metal runner:"
-              grep 'skipping ' /tmp/suite_tests.log
-              exit 1
-            fi
-          fi
           if [ -n "${{ matrix.stage1_rust }}" ]; then
             t="${{ matrix.stage1_rust }}"
             chmod +x "$e2e_bundle/$t"
@@ -1693,19 +1678,50 @@ jobs:
             QWEN3_STAGE1_MODEL_PATH="$ckpt" MLX_SCHED_MAX_NUM_SEQS=8 \
               yarn test ${{ matrix.stage1_ts }}
           fi
-          if [ -n "${{ matrix.stage2_rust }}" ]; then
-            t="${{ matrix.stage2_rust }}"
-            chmod +x "$e2e_bundle/$t"
-            (cd crates/mlx-core && CARGO_MANIFEST_DIR="$GITHUB_WORKSPACE/crates/mlx-core" \
-              QWEN35_STAGE2_MODEL_PATH="$ckpt" MLX_SCHED_MAX_NUM_SEQS=2 \
-              "$e2e_bundle/$t" --ignored --test-threads=1 --nocapture)
-          fi
           if [ -n "${{ matrix.stage0_ts }}" ]; then
             QWEN3_STAGE0_MODEL_PATH="$ckpt" MLX_PAGED_PREFILL_CHUNK_SIZE=512 \
               yarn test ${{ matrix.stage0_ts }}
           fi
           if [ -n "${{ matrix.paged_ts }}" ]; then
             QWEN3_PAGED_PARITY_MODEL_PATH="$ckpt" yarn test ${{ matrix.paged_ts }}
+          fi
+
+      - name: Download mlx-core-tests bundle for suite_tests
+        if: matrix.suite_tests != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: mlx-core-tests
+          path: ${{ runner.temp }}/mlx-core-tests
+
+      - name: Run ${{ matrix.name }} suite_tests
+        if: matrix.suite_tests != ''
+        env:
+          RUST_BACKTRACE: 1
+          RUST_TEST_THREADS: '1'
+        run: |
+          set -euo pipefail
+          suite_bundle="$RUNNER_TEMP/mlx-core-tests"
+          suite_ws="$(cat "$suite_bundle/build-workspace.txt")"
+          if [ "$suite_ws" != "$GITHUB_WORKSPACE" ]; then
+            echo "::error::Workspace path mismatch: rust-tests-build ran at '$suite_ws' but leg checked out at '$GITHUB_WORKSPACE'."
+            exit 1
+          fi
+          suite_bin="$suite_bundle/${{ matrix.suite_bin }}"
+          chmod +x "$suite_bin"
+          want=$(echo "${{ matrix.suite_tests }}" | wc -w | tr -d ' ')
+          (cd crates/mlx-core-tests && CARGO_MANIFEST_DIR="$GITHUB_WORKSPACE/crates/mlx-core-tests" \
+            MLX_TEST_REQUIRE_METAL=1 \
+            "$suite_bin" --ignored --exact --test-threads=1 --nocapture \
+            ${{ matrix.suite_tests }}) 2>&1 | tee /tmp/suite_tests.log
+          if ! grep -qE "test result: ok\. $want passed" /tmp/suite_tests.log; then
+            echo "::error::suite_tests expected $want test(s) to run; the filter matched a"
+            echo "::error::different number. Names: ${{ matrix.suite_tests }}"
+            exit 1
+          fi
+          if grep -q 'skipping ' /tmp/suite_tests.log; then
+            echo "::error::a suite_test self-skipped on this Metal runner:"
+            grep 'skipping ' /tmp/suite_tests.log
+            exit 1
           fi
 
   # Gemma4 QAT (wNa8o8) pulls a GATED HF repo; runs on PR opt-in (`model-e2e`
