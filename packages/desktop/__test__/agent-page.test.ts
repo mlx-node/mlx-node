@@ -176,6 +176,23 @@ describe('page agent walk', () => {
     expect(list[7]!.more).toBe(2);
   });
 
+  it('hides a filled password field whatever role the page gives it', () => {
+    const { agent, doc } = page(`
+      <input type="password" role="textbox" aria-label="as textbox">
+      <input type="PASSWORD" role="searchbox" aria-label="as searchbox">
+      <input type="password" role="combobox" aria-label="as combobox">
+      <input type="password" role="spinbutton" aria-label="as spinbutton">
+    `);
+    for (const input of doc.querySelectorAll('input')) (input as HTMLInputElement).value = 'hunter2';
+    const list = controls(agent.walk(1).walk);
+    expect(list.map((c) => [c.name, c.value])).toEqual([
+      ['as textbox', '(hidden)'],
+      ['as searchbox', '(hidden)'],
+      ['as combobox', '(hidden)'],
+      ['as spinbutton', '(hidden)'],
+    ]);
+  });
+
   it('gives an unnamed control a hint of name, id, type, test id and section, at most 48 characters', () => {
     const { agent } = page(`
       <nav aria-label="Top"><input name="q" id="query" type="text" data-testid="search-box"></nav>

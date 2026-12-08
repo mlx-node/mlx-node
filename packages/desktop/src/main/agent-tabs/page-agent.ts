@@ -539,7 +539,9 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
         return { value: null, options: null, more: 0 };
       const value = (el as HTMLInputElement).value;
       if (value === '') return { value: null, options: null, more: 0 };
-      return { value: role === 'password' ? '(hidden)' : value.slice(0, NAME_MAX), options: null, more: 0 };
+      // The native type, not the role: a page can give a password field any role.
+      const secret = role === 'password' || inputType(el) === 'password';
+      return { value: secret ? '(hidden)' : value.slice(0, NAME_MAX), options: null, more: 0 };
     }
     if (role === 'textbox' && el.hasAttribute('contenteditable')) {
       const value = text(el);
