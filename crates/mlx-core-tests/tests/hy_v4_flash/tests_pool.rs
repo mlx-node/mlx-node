@@ -48,8 +48,13 @@ fn layout() -> PageLayout {
     }
 }
 
-/// A Shared f16 pool with an f16 index plane, `None` without Metal.
+/// A Shared f16 pool with an f16 index plane, `None` without Metal or CUDA.
 fn pool(num_layers: u32) -> Option<Arc<LayerKVPool>> {
+    // SAFETY: pure process-wide Metal availability probe.
+    if !mlx_core::accelerator::host_has_cuda() && !unsafe { mlx_sys::mlx_metal_is_available() } {
+        eprintln!("skipping Hy4 pool test: no Metal or CUDA GPU available");
+        return None;
+    }
     match LayerKVPool::new_with_index_dtype(
         config(num_layers),
         BLOCKS,

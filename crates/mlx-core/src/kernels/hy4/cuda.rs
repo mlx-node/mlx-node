@@ -748,6 +748,61 @@ pub fn mla_prep_kv_store(
     }
 }
 
+/// Fused MLA `q_a_norm` (optional) + `kv_a_norm` + NORM-RoPE (`rope_pos: i64 [M]`) + in-place
+/// paged split-plane `f16` KV store (`k_pool`, `v_pool`).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn mla_prep_kv_store_paged(
+    q_a: Option<&MxArray>,
+    kv_a: &MxArray,
+    q_a_norm: Option<&MxArray>,
+    kv_a_norm: &MxArray,
+    inv_freq: &MxArray,
+    k_pool: &MxArray,
+    v_pool: &MxArray,
+    slot_mapping: &MxArray,
+    rope_pos: &MxArray,
+    norm_eps: f32,
+) -> Result<Option<(Option<MxArray>, MxArray, MxArray)>> {
+    if !available() || q_a.is_some() != q_a_norm.is_some() {
+        return Ok(None);
+    }
+    let qa_ptr = q_a.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let qn_ptr = q_a_norm.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let mut out_qr: *mut sys::mlx_array = std::ptr::null_mut();
+    let mut out_k: *mut sys::mlx_array = std::ptr::null_mut();
+    let mut out_v: *mut sys::mlx_array = std::ptr::null_mut();
+    let ok = unsafe {
+        sys::mlx_hy4_mla_prep_kv_store_paged_cuda(
+            qa_ptr,
+            kv_a.as_raw_ptr(),
+            qn_ptr,
+            kv_a_norm.as_raw_ptr(),
+            inv_freq.as_raw_ptr(),
+            k_pool.as_raw_ptr(),
+            v_pool.as_raw_ptr(),
+            slot_mapping.as_raw_ptr(),
+            rope_pos.as_raw_ptr(),
+            norm_eps,
+            &mut out_qr,
+            &mut out_k,
+            &mut out_v,
+        )
+    };
+    if !ok || out_k.is_null() || out_v.is_null() || (q_a.is_some() && out_qr.is_null()) {
+        Ok(None)
+    } else {
+        let qr = if out_qr.is_null() {
+            None
+        } else {
+            Some(MxArray::from_handle(out_qr, "hy4_mla_prep_paged_qr")?)
+        };
+        let k = MxArray::from_handle(out_k, "hy4_mla_prep_paged_k_pool")?;
+        let v = MxArray::from_handle(out_v, "hy4_mla_prep_paged_v_pool")?;
+        Ok(Some((qr, k, v)))
+    }
+}
+
 /// Fused NORM-RoPE on `q_raw[..., nope_dim:]` + concat `[q_abs | q_pe]` -> `bf16 [M, H, kv_lora + rope]`.
 #[inline]
 pub fn rope_norm_q(
@@ -773,6 +828,35 @@ pub fn rope_norm_q(
         Ok(None)
     } else {
         Ok(Some(MxArray::from_handle(h, "hy4_rope_norm_q_cuda")?))
+    }
+}
+
+/// Fused NORM-RoPE on `q_raw[..., nope_dim:]` at per-row `rope_pos: i64 [M]` + concat
+/// `[q_abs | q_pe]` -> `bf16 [M, H, kv_lora + rope]`.
+#[inline]
+pub fn rope_norm_q_pos(
+    q_abs: &MxArray,
+    q_raw: &MxArray,
+    inv_freq: &MxArray,
+    rope_pos: &MxArray,
+    nope_dim: i32,
+) -> Result<Option<MxArray>> {
+    if !available() {
+        return Ok(None);
+    }
+    let h = unsafe {
+        sys::mlx_hy4_rope_norm_q_pos_cuda(
+            q_abs.as_raw_ptr(),
+            q_raw.as_raw_ptr(),
+            inv_freq.as_raw_ptr(),
+            rope_pos.as_raw_ptr(),
+            nope_dim,
+        )
+    };
+    if h.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(MxArray::from_handle(h, "hy4_rope_norm_q_pos_cuda")?))
     }
 }
 
@@ -816,6 +900,187 @@ pub fn mla_sdpa(
     }
 }
 
+/// Absorbed MLA Sink Softmax SDPA over paged split-plane `f16` KV pools (`k0_pool`, `k1_pool`)
+/// indexed by physical `slots: i32 [M, kmax]`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn mla_sdpa_paged(
+    q: &MxArray,
+    k0_pool: &MxArray,
+    k1_pool: &MxArray,
+    sinks: &MxArray,
+    slots: &MxArray,
+    scale: f32,
+    kv_lora: i32,
+) -> Result<Option<MxArray>> {
+    if !available() {
+        return Ok(None);
+    }
+    let h = unsafe {
+        sys::mlx_hy4_mla_sdpa_paged_cuda(
+            q.as_raw_ptr(),
+            k0_pool.as_raw_ptr(),
+            k1_pool.as_raw_ptr(),
+            sinks.as_raw_ptr(),
+            slots.as_raw_ptr(),
+            scale,
+            kv_lora,
+        )
+    };
+    if h.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(MxArray::from_handle(h, "hy4_mla_sdpa_paged_cuda")?))
+    }
+}
+
+/// DFly2 fused MLA prep: `q_a_norm` (when `q_lora > 0`) + `kv_a_norm` + GPT-J adjacent-pair
+/// RoPE (F32) with per-row `rope_pos: i64 [M]` -> `(qr: bf16 [M, max(q_lora, 1)], blk_kv: f16 [M, kv_lora + rope_dim])`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn dfly2_mla_prep_q_kv(
+    q_a_kv: &MxArray,
+    q_a_norm: Option<&MxArray>,
+    kv_a_norm: &MxArray,
+    inv_freq: &MxArray,
+    rope_pos: &MxArray,
+    q_lora: i32,
+    kv_lora: i32,
+    rope_dim: i32,
+    eps: f32,
+) -> Result<Option<(MxArray, MxArray)>> {
+    if !available() || (q_lora > 0 && q_a_norm.is_none()) {
+        return Ok(None);
+    }
+    let qn_ptr = q_a_norm.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let mut out_qr: *mut sys::mlx_array = std::ptr::null_mut();
+    let mut out_blk_kv: *mut sys::mlx_array = std::ptr::null_mut();
+    let ok = unsafe {
+        sys::mlx_hy4_dfly2_mla_prep_q_kv_cuda(
+            q_a_kv.as_raw_ptr(),
+            qn_ptr,
+            kv_a_norm.as_raw_ptr(),
+            inv_freq.as_raw_ptr(),
+            rope_pos.as_raw_ptr(),
+            q_lora,
+            kv_lora,
+            rope_dim,
+            eps,
+            &mut out_qr,
+            &mut out_blk_kv,
+        )
+    };
+    if !ok || out_qr.is_null() || out_blk_kv.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some((
+            MxArray::from_handle(out_qr, "hy4_dfly2_mla_prep_qr")?,
+            MxArray::from_handle(out_blk_kv, "hy4_dfly2_mla_prep_blk_kv")?,
+        )))
+    }
+}
+
+/// DFly2 batched `N`-lane dual-source Split-K BF16 TC MLA attention (`D_v=512, D_qk=576`):
+/// attends optional target KV (`Whole` `[S, 576]` f16 or `Split` paged `[nb, 1, 32, 288]` f16)
+/// plus local `blk_kv: f16 [N*B, 576]` with per-head `sink: f32 [H]` -> `bf16 [N*B, H, 512]`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn dfly2_mla_attn(
+    q: &MxArray,
+    k_pool: Option<&MxArray>,
+    v_pool: Option<&MxArray>,
+    idx: Option<&MxArray>,
+    blk_kv: &MxArray,
+    sink: &MxArray,
+    n_lanes: i32,
+    block_size: i32,
+    is_split: bool,
+    causal_block: bool,
+    scale: f32,
+) -> Result<Option<MxArray>> {
+    if !available() {
+        return Ok(None);
+    }
+    let kp_ptr = k_pool.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let vp_ptr = v_pool.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let idx_ptr = idx.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let h = unsafe {
+        sys::mlx_hy4_dfly2_mla_attn_cuda(
+            q.as_raw_ptr(),
+            kp_ptr,
+            vp_ptr,
+            idx_ptr,
+            blk_kv.as_raw_ptr(),
+            sink.as_raw_ptr(),
+            n_lanes,
+            block_size,
+            i32::from(is_split),
+            i32::from(causal_block),
+            scale,
+        )
+    };
+    if h.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(MxArray::from_handle(h, "hy4_dfly2_mla_attn_cuda")?))
+    }
+}
+
+/// DFly2 fused AttentiveCorrection context + causal gated block attention (`D_v=512, D_qk=576`):
+/// computes `bf16(o_ctx + tanh(gate_lin + gate_bias) * o_blk)` -> `bf16 [N, H, 512]`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn dfly2_acorr_attend(
+    q: &MxArray,
+    k_pool: Option<&MxArray>,
+    v_pool: Option<&MxArray>,
+    idx: Option<&MxArray>,
+    blk_kv: &MxArray,
+    gate_lin: &MxArray,
+    gate_bias: &MxArray,
+    rel_bias: &MxArray,
+    ctx_sink: Option<&MxArray>,
+    blk_sink: &MxArray,
+    n_lanes: i32,
+    s_len: i32,
+    is_split: bool,
+    scale: f32,
+) -> Result<Option<MxArray>> {
+    if !available() {
+        return Ok(None);
+    }
+    let kp_ptr = k_pool.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let vp_ptr = v_pool.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let idx_ptr = idx.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let cs_ptr = ctx_sink.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let h = unsafe {
+        sys::mlx_hy4_dfly2_acorr_attend_cuda(
+            q.as_raw_ptr(),
+            kp_ptr,
+            vp_ptr,
+            idx_ptr,
+            blk_kv.as_raw_ptr(),
+            gate_lin.as_raw_ptr(),
+            gate_bias.as_raw_ptr(),
+            rel_bias.as_raw_ptr(),
+            cs_ptr,
+            blk_sink.as_raw_ptr(),
+            n_lanes,
+            s_len,
+            i32::from(is_split),
+            scale,
+        )
+    };
+    if h.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(MxArray::from_handle(
+            h,
+            "hy4_dfly2_acorr_attend_cuda",
+        )?))
+    }
+}
+
 /// Fused K-pool compression (`kpool=4` per-channel softmax + `comp_norm` + tail NORM-RoPE -> `f16` slab).
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -855,6 +1120,52 @@ pub fn kpool_compress(
     }
 }
 
+/// Fused paged K-pool compression (`kpool=4` per-channel softmax + `comp_norm` + tail NORM-RoPE -> paged `f16` index pool).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn kpool_compress_paged(
+    tok_k: &MxArray,
+    w_val: &MxArray,
+    w_gate: &MxArray,
+    ape: &MxArray,
+    comp_norm: &MxArray,
+    inv_freq: &MxArray,
+    index_pool: &MxArray,
+    dst_slots: &MxArray,
+    start_group: i64,
+    rope_delta: i64,
+    kpool: i32,
+    norm_eps: f32,
+) -> Result<Option<MxArray>> {
+    if !available() {
+        return Ok(None);
+    }
+    let h = unsafe {
+        sys::mlx_hy4_kpool_compress_paged_cuda(
+            tok_k.as_raw_ptr(),
+            w_val.as_raw_ptr(),
+            w_gate.as_raw_ptr(),
+            ape.as_raw_ptr(),
+            comp_norm.as_raw_ptr(),
+            inv_freq.as_raw_ptr(),
+            index_pool.as_raw_ptr(),
+            dst_slots.as_raw_ptr(),
+            start_group,
+            rope_delta,
+            kpool,
+            norm_eps,
+        )
+    };
+    if h.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(MxArray::from_handle(
+            h,
+            "hy4_kpool_compress_paged_cuda",
+        )?))
+    }
+}
+
 /// Fused `16×128` Lightning Indexer tail NORM-RoPE + scoring + Radix top-K + ascending expand (`i32 [M, kmax]`).
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -891,5 +1202,105 @@ pub fn indexer_select(
         Ok(None)
     } else {
         Ok(Some(MxArray::from_handle(h, "hy4_indexer_select_cuda")?))
+    }
+}
+
+/// Fused single-owner paged `16×128` Lightning Indexer tail NORM-RoPE + scoring + Radix top-K +
+/// physical slot expansion (`i32 [M, kmax]`).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn indexer_select_paged(
+    q_idx_raw: &MxArray,
+    w_proj: &MxArray,
+    index_pool: &MxArray,
+    inv_freq: &MxArray,
+    page_table: &MxArray,
+    slot_start: i64,
+    rope_start: i64,
+    kpool: i32,
+    top_k: i32,
+    block_size: i32,
+    select_tail: bool,
+    weight_scale: f32,
+) -> Result<Option<MxArray>> {
+    if !available() {
+        return Ok(None);
+    }
+    let h = unsafe {
+        sys::mlx_hy4_indexer_select_paged_cuda(
+            q_idx_raw.as_raw_ptr(),
+            w_proj.as_raw_ptr(),
+            index_pool.as_raw_ptr(),
+            inv_freq.as_raw_ptr(),
+            page_table.as_raw_ptr(),
+            slot_start,
+            rope_start,
+            kpool,
+            top_k,
+            block_size,
+            select_tail,
+            weight_scale,
+        )
+    };
+    if h.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(MxArray::from_handle(
+            h,
+            "hy4_indexer_select_paged_cuda",
+        )?))
+    }
+}
+
+/// Fused multi-lane batched paged `16×128` Lightning Indexer tail NORM-RoPE + scoring + Radix top-K +
+/// physical slot expansion (`i32 [M, kmax]`).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn indexer_select_paged_batch(
+    q_idx_raw: &MxArray,
+    w_proj: &MxArray,
+    index_pool: &MxArray,
+    inv_freq: &MxArray,
+    page_tables: &MxArray,
+    lane_meta: &MxArray,
+    row_lane: &MxArray,
+    row_slot: &MxArray,
+    row_rope: &MxArray,
+    max_vis_all: i32,
+    kpool: i32,
+    top_k: i32,
+    block_size: i32,
+    select_tail: bool,
+    weight_scale: f32,
+) -> Result<Option<MxArray>> {
+    if !available() {
+        return Ok(None);
+    }
+    let h = unsafe {
+        sys::mlx_hy4_indexer_select_paged_batch_cuda(
+            q_idx_raw.as_raw_ptr(),
+            w_proj.as_raw_ptr(),
+            index_pool.as_raw_ptr(),
+            inv_freq.as_raw_ptr(),
+            page_tables.as_raw_ptr(),
+            lane_meta.as_raw_ptr(),
+            row_lane.as_raw_ptr(),
+            row_slot.as_raw_ptr(),
+            row_rope.as_raw_ptr(),
+            max_vis_all,
+            kpool,
+            top_k,
+            block_size,
+            select_tail,
+            weight_scale,
+        )
+    };
+    if h.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(MxArray::from_handle(
+            h,
+            "hy4_indexer_select_paged_batch_cuda",
+        )?))
     }
 }

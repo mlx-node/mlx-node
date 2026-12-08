@@ -3,14 +3,55 @@ R"cuda(
 // Hy4-Flash K-Pool Lightning Indexer Kernels (H_idx=16, d_idx=128, kpool=4)
 //   1. hy4_kpool_compress_128_4  (fast d_idx=128, kpool=4 compressor + tail RoPE)
 //   2. hy4_kpool_compress_generic (arbitrary d_idx, kpool compressor + tail RoPE)
-//   3. hy4_indexer_dense_fill    (fast all-dense shortcut)
-//   4. hy4_indexer_q_rope        (tail NORM-RoPE on q_idx_raw -> f32 or bf16)
-//   5. hy4_indexer_score_decode_128 (shared-K FP32 scorer for M <= 16)
-//   6. hy4_indexer_score_tc_128  (BF16 Tensor-Core scorer for M > 16, d_idx=128)
-//   7. hy4_indexer_score_generic (FP32 fallback scorer for arbitrary d_idx)
-//   8. hy4_indexer_radix_select  (exact 11+11+10-bit Radix-Select, lowest-g tie-break,
-//                                 ascending group expansion + own-group tail)
+//   3. hy4_indexer_dense_fill<PAGED> (fast all-dense shortcut, flat or paged)
+//   4. hy4_indexer_dense_fill_paged_batch (multi-owner all-dense paged shortcut)
+//   5. hy4_indexer_q_rope        (tail NORM-RoPE on q_idx_raw -> f32 or bf16)
+//   6. hy4_indexer_score_decode_128<W_F32, PAGED> (shared-K FP32 scorer, M <= 16)
+//   7. hy4_indexer_score_tc_128<W_F32, PAGED> (BF16 Tensor-Core scorer, M > 16)
+//   8. hy4_indexer_score_generic<W_F32, PAGED> (FP32 fallback scorer)
+//   9. hy4_indexer_score_paged_batch_128<W_F32> (multi-owner paged scorer, d=128)
+//  10. hy4_indexer_score_paged_batch_generic<W_F32> (multi-owner generic scorer)
+//  11. hy4_indexer_radix_select<PAGED> (exact 11+11+10-bit Radix-Select)
+//  12. hy4_indexer_radix_select_paged_batch (multi-owner paged Radix-Select)
 // ============================================================================
+
+__device__ __forceinline__ int hy4_map_cell_to_slot(
+    int cell,
+    const int* __restrict__ page_table,
+    int num_pages,
+    int num_pool_blocks,
+    int block_size) {
+  if (cell < 0) {
+    return -1;
+  }
+  const int pg_idx = cell / block_size;
+  if (pg_idx < 0 || pg_idx >= num_pages) {
+    return -1;
+  }
+  const int pg = page_table[pg_idx];
+  return (pg >= 0 && pg < num_pool_blocks)
+      ? (pg * block_size + (cell % block_size))
+      : -1;
+}
+
+__device__ __forceinline__ int hy4_map_group_to_phys_row(
+    int g,
+    const int* __restrict__ page_table,
+    int num_pages,
+    int num_pool_blocks,
+    int index_rows) {
+  if (g < 0) {
+    return -1;
+  }
+  const int pg_idx = g / index_rows;
+  if (pg_idx >= num_pages) {
+    return -1;
+  }
+  const int pg = page_table[pg_idx];
+  return (pg >= 0 && pg < num_pool_blocks)
+      ? (pg * index_rows + (g % index_rows))
+      : -1;
+}
 
 __device__ __forceinline__ int hy4_idx_swiz128(int row, int c8) {
   return row * 128 + ((c8 ^ (row & 7)) << 3);
@@ -55,13 +96,24 @@ __global__ __launch_bounds__(256, 2) void hy4_kpool_compress_128_4(
     long long start_group,
     int half_rope,
     int ring_cap,
-    float norm_eps) {
+    float norm_eps,
+    const int* __restrict__ dst_slots,
+    long long rope_delta,
+    int cap_g) {
   const int g = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int warp = tid >> 5;
   if (g >= n_groups) {
     return;
+  }
+  long long dst_row = start_group + static_cast<long long>(g);
+  if (dst_slots != nullptr) {
+    const int s_row = dst_slots[g];
+    if (s_row < 0 || s_row >= cap_g) {
+      return;
+    }
+    dst_row = static_cast<long long>(s_row);
   }
 
   __shared__ __align__(16) float4 x_sm[4][32];
@@ -141,12 +193,13 @@ __global__ __launch_bounds__(256, 2) void hy4_kpool_compress_128_4(
 
   const int rope_dim = half_rope * 2;
   const int head_w = 128 - rope_dim;
-  const size_t dst_off = static_cast<size_t>(start_group + static_cast<long long>(g)) * 128u;
+  const size_t dst_off = static_cast<size_t>(dst_row) * 128u;
   if (tid < head_w) {
     pooled_buf[dst_off + tid] = __float2half(s_pooled[tid]);
   } else if (tid < head_w + half_rope) {
     const int p = tid - head_w;
-    const float pos_g = static_cast<float>((start_group + static_cast<long long>(g)) * 4LL);
+    const float pos_g = static_cast<float>(
+        (start_group + static_cast<long long>(g)) * 4LL + rope_delta);
     float s_v, c_v;
     sincosf(pos_g * inv_freq[p], &s_v, &c_v);
     const float r0 = s_pooled[head_w + 2 * p];
@@ -178,7 +231,10 @@ __global__ __launch_bounds__(256, 2) void hy4_kpool_compress_generic(
     long long start_group,
     int half_rope,
     int ring_cap,
-    float norm_eps) {
+    float norm_eps,
+    const int* __restrict__ dst_slots,
+    long long rope_delta,
+    int cap_g) {
   extern __shared__ float s_pooled[];
   __shared__ float s_sq[8];
 
@@ -188,6 +244,14 @@ __global__ __launch_bounds__(256, 2) void hy4_kpool_compress_generic(
   const int warp = tid >> 5;
   if (g >= n_groups) {
     return;
+  }
+  long long dst_row = start_group + static_cast<long long>(g);
+  if (dst_slots != nullptr) {
+    const int s_row = dst_slots[g];
+    if (s_row < 0 || s_row >= cap_g) {
+      return;
+    }
+    dst_row = static_cast<long long>(s_row);
   }
 
   for (int c = warp; c < d_idx; c += 8) {
@@ -252,13 +316,14 @@ __global__ __launch_bounds__(256, 2) void hy4_kpool_compress_generic(
 
   const int rope_dim = half_rope * 2;
   const int head_w = d_idx - rope_dim;
-  const size_t dst_off = static_cast<size_t>(start_group + static_cast<long long>(g)) *
+  const size_t dst_off = static_cast<size_t>(dst_row) *
                          static_cast<size_t>(d_idx);
   for (int j = tid; j < head_w; j += 256) {
     pooled_buf[dst_off + j] = __float2half(s_pooled[j]);
   }
   const float pos_g = static_cast<float>(
-      (start_group + static_cast<long long>(g)) * static_cast<long long>(kpool));
+      (start_group + static_cast<long long>(g)) * static_cast<long long>(kpool) +
+      rope_delta);
   for (int p = tid; p < half_rope; p += 256) {
     float s_v, c_v;
     sincosf(pos_g * inv_freq[p], &s_v, &c_v);
@@ -270,15 +335,20 @@ __global__ __launch_bounds__(256, 2) void hy4_kpool_compress_generic(
 }
 
 // ----------------------------------------------------------------------------
-// Kernel 3: hy4_indexer_dense_fill
-//   Fills out_idx[m, j] = (j <= slot_start + m) ? j : -1
+// Kernel 3: hy4_indexer_dense_fill<PAGED>
+//   Fills out_idx[m, j] = (j <= slot_start + m) ? map(j) : -1
 // Grid: dim3(M, 1, 1), Block: dim3(256, 1, 1)
 // ----------------------------------------------------------------------------
+template <bool PAGED>
 __global__ __launch_bounds__(256, 4) void hy4_indexer_dense_fill(
     int* __restrict__ out_idx,
     int M,
     int kmax,
-    long long slot_start) {
+    long long slot_start,
+    const int* __restrict__ page_table,
+    int num_pages,
+    int num_pool_blocks,
+    int block_size) {
   const int m = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   if (m >= M) {
@@ -287,13 +357,66 @@ __global__ __launch_bounds__(256, 4) void hy4_indexer_dense_fill(
   const long long p = slot_start + static_cast<long long>(m);
   int* dst = out_idx + static_cast<size_t>(m) * static_cast<size_t>(kmax);
   for (int j = tid; j < kmax; j += 256) {
-    dst[j] = (static_cast<long long>(j) <= p) ? j : -1;
+    if (static_cast<long long>(j) <= p) {
+      if constexpr (PAGED) {
+        dst[j] = hy4_map_cell_to_slot(
+            j, page_table, num_pages, num_pool_blocks, block_size);
+      } else {
+        dst[j] = j;
+      }
+    } else {
+      dst[j] = -1;
+    }
   }
 }
 
 // ----------------------------------------------------------------------------
-// Kernel 4: hy4_indexer_q_rope
-//   Applies tail NORM-RoPE to q_idx_raw[M, H_idx, d_idx] at rope_start + m.
+// Kernel 4: hy4_indexer_dense_fill_paged_batch
+//   Multi-owner batched dense shortcut emitting physical KV slots per row.
+// Grid: dim3(M, 1, 1), Block: dim3(256, 1, 1)
+// ----------------------------------------------------------------------------
+__global__ __launch_bounds__(256, 4) void hy4_indexer_dense_fill_paged_batch(
+    int* __restrict__ out_idx,
+    const int* __restrict__ page_tables,
+    const int* __restrict__ lane_meta,
+    const int* __restrict__ row_lane,
+    const long long* __restrict__ row_slot,
+    int M,
+    int L,
+    int max_pages,
+    int num_pool_blocks,
+    int block_size,
+    int kmax) {
+  const int m = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  if (m >= M) {
+    return;
+  }
+  const int lane = row_lane[m];
+  const long long p = row_slot[m];
+  int* dst = out_idx + static_cast<size_t>(m) * static_cast<size_t>(kmax);
+  if (lane < 0 || lane >= L || p < 0) {
+    for (int j = tid; j < kmax; j += 256) {
+      dst[j] = -1;
+    }
+    return;
+  }
+  const int raw_page_count = lane_meta[static_cast<size_t>(lane) * 4u + 3u];
+  const int page_count = (raw_page_count < 0)
+      ? 0
+      : ((raw_page_count > max_pages) ? max_pages : raw_page_count);
+  const int* pt = page_tables + static_cast<size_t>(lane) * static_cast<size_t>(max_pages);
+  for (int j = tid; j < kmax; j += 256) {
+    dst[j] = (static_cast<long long>(j) <= p)
+        ? hy4_map_cell_to_slot(j, pt, page_count, num_pool_blocks, block_size)
+        : -1;
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 5: hy4_indexer_q_rope
+//   Applies tail NORM-RoPE to q_idx_raw[M, H_idx, d_idx] at rope_pos[m]
+//   (when non-null) or rope_start + m.
 // Grid: dim3(H_idx, M, 1), Block: dim3(128, 1, 1)
 // ----------------------------------------------------------------------------
 template <bool OUT_F32>
@@ -305,7 +428,8 @@ __global__ __launch_bounds__(128, 4) void hy4_indexer_q_rope(
     int H_idx,
     int d_idx,
     int half_rope,
-    long long rope_start) {
+    long long rope_start,
+    const long long* __restrict__ rope_pos) {
   const int h = static_cast<int>(blockIdx.x);
   const int m = static_cast<int>(blockIdx.y);
   const int tid = static_cast<int>(threadIdx.x);
@@ -317,7 +441,9 @@ __global__ __launch_bounds__(128, 4) void hy4_indexer_q_rope(
   const size_t off = (static_cast<size_t>(m) * static_cast<size_t>(H_idx) +
                       static_cast<size_t>(h)) * static_cast<size_t>(d_idx);
   const nv_bfloat16* src = q_raw + off;
-  const float pos_f = static_cast<float>(rope_start + static_cast<long long>(m));
+  const float pos_f = (rope_pos != nullptr)
+      ? static_cast<float>(rope_pos[m])
+      : static_cast<float>(rope_start + static_cast<long long>(m));
 
   if constexpr (OUT_F32) {
     float* dst = reinterpret_cast<float*>(out_q) + off;
@@ -350,12 +476,12 @@ __global__ __launch_bounds__(128, 4) void hy4_indexer_q_rope(
 )cuda"
 R"cuda(
 // ----------------------------------------------------------------------------
-// Kernel 5: hy4_indexer_score_decode_128 (Shared-K FP32 scorer, M <= 16, d_idx=128)
-//   Reads pooled_buf[g] ONCE across all M queries and all H_idx heads!
+// Kernel 6: hy4_indexer_score_decode_128<W_F32, PAGED> (M <= 16, d_idx=128)
+//   Reads pooled_buf[g] / index_pool[phys_g] ONCE across all M queries and H_idx heads!
 //   16 half-warps = 16 groups per step, 2 steps = 32 groups per CTA.
 // Grid: dim3((max_vis + 31) / 32, 1, 1), Block: dim3(256, 1, 1)
 // ----------------------------------------------------------------------------
-template <bool W_F32>
+template <bool W_F32, bool PAGED>
 __global__ __launch_bounds__(256, 2) void hy4_indexer_score_decode_128(
     const float* __restrict__ q_f32,
     const void* __restrict__ w_proj,
@@ -365,7 +491,11 @@ __global__ __launch_bounds__(256, 2) void hy4_indexer_score_decode_128(
     int H_idx,
     int max_vis,
     int score_stride,
-    float weight_scale) {
+    float weight_scale,
+    const int* __restrict__ page_table,
+    int num_pages,
+    int num_pool_blocks,
+    int index_rows) {
   const int tid = static_cast<int>(threadIdx.x);
   const int hw = tid >> 4;
   const int lane16 = tid & 15;
@@ -378,8 +508,18 @@ __global__ __launch_bounds__(256, 2) void hy4_indexer_score_decode_128(
     if (g >= max_vis) {
       continue;
     }
-    const uint4 kv = __ldg(reinterpret_cast<const uint4*>(
-        pooled_buf + static_cast<size_t>(g) * 128u) + lane16);
+    uint4 kv = make_uint4(0u, 0u, 0u, 0u);
+    if constexpr (PAGED) {
+      const int phys_g = hy4_map_group_to_phys_row(
+          g, page_table, num_pages, num_pool_blocks, index_rows);
+      if (phys_g >= 0) {
+        kv = __ldg(reinterpret_cast<const uint4*>(
+            pooled_buf + static_cast<size_t>(phys_g) * 128u) + lane16);
+      }
+    } else {
+      kv = __ldg(reinterpret_cast<const uint4*>(
+          pooled_buf + static_cast<size_t>(g) * 128u) + lane16);
+    }
     const __half2* kp = reinterpret_cast<const __half2*>(&kv);
     float kf[8];
 #pragma unroll
@@ -416,12 +556,12 @@ __global__ __launch_bounds__(256, 2) void hy4_indexer_score_decode_128(
 }
 
 // ----------------------------------------------------------------------------
-// Kernel 6: hy4_indexer_score_tc_128 (BF16 Tensor-Core Prefill Scorer, d_idx=128)
+// Kernel 7: hy4_indexer_score_tc_128<W_F32, PAGED> (BF16 Tensor-Core, d_idx=128)
 //   Tile: BM=64 queries, BN=64 groups, 8 warps (256 thr), 32 KB SMEM (3 CTAs/SM).
 //   Skips causal upper-triangle tiles where b_base >= tile_max_vis.
 // Grid: dim3((chunk_max_vis + 63) / 64, (q_cnt + 63) / 64, 1), Block: dim3(256, 1, 1)
 // ----------------------------------------------------------------------------
-template <bool W_F32>
+template <bool W_F32, bool PAGED>
 __global__ __launch_bounds__(256, 2) void hy4_indexer_score_tc_128(
     const nv_bfloat16* __restrict__ q_bf16,
     const void* __restrict__ w_proj,
@@ -435,7 +575,11 @@ __global__ __launch_bounds__(256, 2) void hy4_indexer_score_tc_128(
     long long slot_start,
     int kpool,
     int select_tail,
-    float weight_scale) {
+    float weight_scale,
+    const int* __restrict__ page_table,
+    int num_pages,
+    int num_pool_blocks,
+    int index_rows) {
   constexpr int BM = 64;
   constexpr int BN = 64;
   constexpr int ID = 128;
@@ -470,9 +614,19 @@ __global__ __launch_bounds__(256, 2) void hy4_indexer_score_tc_128(
     const int gb = b_base + r;
     uint4 bfv = make_uint4(0u, 0u, 0u, 0u);
     if (gb < tile_max_vis) {
-      const uint4 hv = __ldg(reinterpret_cast<const uint4*>(
-          pooled_buf + static_cast<size_t>(gb) * ID + c8 * 8));
-      bfv = hy4_idx_f16x8_to_bf16x8(hv);
+      if constexpr (PAGED) {
+        const int phys_g = hy4_map_group_to_phys_row(
+            gb, page_table, num_pages, num_pool_blocks, index_rows);
+        if (phys_g >= 0) {
+          const uint4 hv = __ldg(reinterpret_cast<const uint4*>(
+              pooled_buf + static_cast<size_t>(phys_g) * ID + c8 * 8));
+          bfv = hy4_idx_f16x8_to_bf16x8(hv);
+        }
+      } else {
+        const uint4 hv = __ldg(reinterpret_cast<const uint4*>(
+            pooled_buf + static_cast<size_t>(gb) * ID + c8 * 8));
+        bfv = hy4_idx_f16x8_to_bf16x8(hv);
+      }
     }
     *reinterpret_cast<uint4*>(&sK[hy4_idx_swiz128(r, c8)]) = bfv;
   }
@@ -577,10 +731,10 @@ __global__ __launch_bounds__(256, 2) void hy4_indexer_score_tc_128(
 }
 
 // ----------------------------------------------------------------------------
-// Kernel 7: hy4_indexer_score_generic (arbitrary d_idx fallback, exact FP32)
+// Kernel 8: hy4_indexer_score_generic<W_F32, PAGED> (arbitrary d_idx fallback)
 // Grid: dim3((chunk_max_vis + 7) / 8, q_cnt, 1), Block: dim3(32, 8, 1)
 // ----------------------------------------------------------------------------
-template <bool W_F32>
+template <bool W_F32, bool PAGED>
 __global__ __launch_bounds__(256, 2) void hy4_indexer_score_generic(
     const float* __restrict__ q_f32,
     const void* __restrict__ w_proj,
@@ -592,7 +746,11 @@ __global__ __launch_bounds__(256, 2) void hy4_indexer_score_generic(
     int q_cnt,
     int chunk_max_vis,
     int score_stride,
-    float weight_scale) {
+    float weight_scale,
+    const int* __restrict__ page_table,
+    int num_pages,
+    int num_pool_blocks,
+    int index_rows) {
   const int g = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.y);
   const int ql = static_cast<int>(blockIdx.y);
   const int lane = static_cast<int>(threadIdx.x);
@@ -600,7 +758,22 @@ __global__ __launch_bounds__(256, 2) void hy4_indexer_score_generic(
     return;
   }
   const int m = q0 + ql;
-  const __half* kp = pooled_buf + static_cast<size_t>(g) * static_cast<size_t>(d_idx);
+  const __half* kp = nullptr;
+  if constexpr (PAGED) {
+    const int phys_g = hy4_map_group_to_phys_row(
+        g, page_table, num_pages, num_pool_blocks, index_rows);
+    if (phys_g >= 0) {
+      kp = pooled_buf + static_cast<size_t>(phys_g) * static_cast<size_t>(d_idx);
+    }
+  } else {
+    kp = pooled_buf + static_cast<size_t>(g) * static_cast<size_t>(d_idx);
+  }
+  if (kp == nullptr) {
+    if (lane == 0) {
+      scores[static_cast<size_t>(ql) * static_cast<size_t>(score_stride) + g] = 0.0f;
+    }
+    return;
+  }
   const size_t wm_off = static_cast<size_t>(m) * static_cast<size_t>(H_idx);
   float total = 0.0f;
   for (int h = 0; h < H_idx; ++h) {
@@ -617,6 +790,186 @@ __global__ __launch_bounds__(256, 2) void hy4_indexer_score_generic(
   }
   if (lane == 0) {
     scores[static_cast<size_t>(ql) * static_cast<size_t>(score_stride) + g] = total;
+  }
+}
+)cuda"
+R"cuda(
+// ----------------------------------------------------------------------------
+// Kernel 9: hy4_indexer_score_paged_batch_128<W_F32>
+//   Multi-owner wave FP32 scorer (d_idx=128). Each CTA handles 32 groups of
+//   one lane (blockIdx.y), skipping dense lanes where vis_lane <= n_top.
+// Grid: dim3((max_vis_all + 31) / 32, L, 1), Block: dim3(256, 1, 1)
+// ----------------------------------------------------------------------------
+template <bool W_F32>
+__global__ __launch_bounds__(256, 2) void hy4_indexer_score_paged_batch_128(
+    const float* __restrict__ q_f32,
+    const void* __restrict__ w_proj,
+    const __half* __restrict__ index_pool,
+    float* __restrict__ scores,
+    const int* __restrict__ page_tables,
+    const int* __restrict__ lane_meta,
+    int M,
+    int L,
+    int H_idx,
+    int max_pages,
+    int num_pool_blocks,
+    int index_rows,
+    int n_top,
+    int score_stride,
+    float weight_scale) {
+  const int lane_id = static_cast<int>(blockIdx.y);
+  if (lane_id < 0 || lane_id >= L) {
+    return;
+  }
+  const int* meta = lane_meta + static_cast<size_t>(lane_id) * 4u;
+  const int m_start = meta[0];
+  const int m_count = meta[1];
+  const int vis_lane = meta[2];
+  const int raw_page_count = meta[3];
+  if (vis_lane <= n_top || m_count <= 0) {
+    return;
+  }
+  const int g_base = static_cast<int>(blockIdx.x) * 32;
+  if (g_base >= vis_lane || g_base >= score_stride) {
+    return;
+  }
+  const int page_count = (raw_page_count < 0)
+      ? 0
+      : ((raw_page_count > max_pages) ? max_pages : raw_page_count);
+  const int* pt = page_tables + static_cast<size_t>(lane_id) * static_cast<size_t>(max_pages);
+
+  const int m_begin = (m_start > 0) ? m_start : 0;
+  const long long m_end_ll =
+      static_cast<long long>(m_start) + static_cast<long long>(m_count);
+  const int m_end = (m_end_ll < static_cast<long long>(M))
+      ? static_cast<int>(m_end_ll)
+      : M;
+  if (m_begin >= m_end) {
+    return;
+  }
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int hw = tid >> 4;
+  const int lane16 = tid & 15;
+  const unsigned int hw_mask = (hw & 1) ? 0xFFFF0000u : 0x0000FFFFu;
+
+#pragma unroll
+  for (int step = 0; step < 2; ++step) {
+    const int g = g_base + step * 16 + hw;
+    if (g >= vis_lane || g >= score_stride) {
+      continue;
+    }
+    uint4 kv = make_uint4(0u, 0u, 0u, 0u);
+    const int phys_g = hy4_map_group_to_phys_row(
+        g, pt, page_count, num_pool_blocks, index_rows);
+    if (phys_g >= 0) {
+      kv = __ldg(reinterpret_cast<const uint4*>(
+          index_pool + static_cast<size_t>(phys_g) * 128u) + lane16);
+    }
+    const __half2* kp = reinterpret_cast<const __half2*>(&kv);
+    float kf[8];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 f = __half22float2(kp[j]);
+      kf[2 * j] = f.x;
+      kf[2 * j + 1] = f.y;
+    }
+
+    for (int m = m_begin; m < m_end; ++m) {
+      float sum_sc = 0.0f;
+      const size_t wm_off = static_cast<size_t>(m) * static_cast<size_t>(H_idx);
+      for (int h = 0; h < H_idx; ++h) {
+        const float4* qp = reinterpret_cast<const float4*>(
+            q_f32 + (wm_off + static_cast<size_t>(h)) * 128u) + lane16 * 2;
+        const float4 q0 = __ldg(qp);
+        const float4 q1 = __ldg(qp + 1);
+        float dot = fmaf(q0.x, kf[0], fmaf(q0.y, kf[1], fmaf(q0.z, kf[2], q0.w * kf[3])));
+        dot = fmaf(q1.x, kf[4], fmaf(q1.y, kf[5], fmaf(q1.z, kf[6], fmaf(q1.w, kf[7], dot))));
+        dot += __shfl_xor_sync(hw_mask, dot, 8, 16);
+        dot += __shfl_xor_sync(hw_mask, dot, 4, 16);
+        dot += __shfl_xor_sync(hw_mask, dot, 2, 16);
+        dot += __shfl_xor_sync(hw_mask, dot, 1, 16);
+        const float w_raw = W_F32
+            ? reinterpret_cast<const float*>(w_proj)[wm_off + h]
+            : __bfloat162float(reinterpret_cast<const nv_bfloat16*>(w_proj)[wm_off + h]);
+        sum_sc = fmaf(w_raw * weight_scale, fmaxf(dot, 0.0f), sum_sc);
+      }
+      if (lane16 == 0) {
+        scores[static_cast<size_t>(m) * static_cast<size_t>(score_stride) + g] = sum_sc;
+      }
+    }
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 10: hy4_indexer_score_paged_batch_generic<W_F32>
+//   Multi-owner wave FP32 fallback scorer for arbitrary d_idx.
+// Grid: dim3((max_vis_all + 7) / 8, M, 1), Block: dim3(32, 8, 1)
+// ----------------------------------------------------------------------------
+template <bool W_F32>
+__global__ __launch_bounds__(256, 2) void hy4_indexer_score_paged_batch_generic(
+    const float* __restrict__ q_f32,
+    const void* __restrict__ w_proj,
+    const __half* __restrict__ index_pool,
+    float* __restrict__ scores,
+    const int* __restrict__ page_tables,
+    const int* __restrict__ lane_meta,
+    const int* __restrict__ row_lane,
+    int M,
+    int L,
+    int H_idx,
+    int d_idx,
+    int max_pages,
+    int num_pool_blocks,
+    int index_rows,
+    int n_top,
+    int score_stride,
+    float weight_scale) {
+  const int g = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.y);
+  const int m = static_cast<int>(blockIdx.y);
+  const int lane = static_cast<int>(threadIdx.x);
+  if (m >= M || g >= score_stride) {
+    return;
+  }
+  const int lane_id = row_lane[m];
+  if (lane_id < 0 || lane_id >= L) {
+    return;
+  }
+  const int* meta = lane_meta + static_cast<size_t>(lane_id) * 4u;
+  const int vis_lane = meta[2];
+  if (vis_lane <= n_top || g >= vis_lane) {
+    return;
+  }
+  const int raw_page_count = meta[3];
+  const int page_count = (raw_page_count < 0)
+      ? 0
+      : ((raw_page_count > max_pages) ? max_pages : raw_page_count);
+  const int* pt = page_tables + static_cast<size_t>(lane_id) * static_cast<size_t>(max_pages);
+  const int phys_g = hy4_map_group_to_phys_row(
+      g, pt, page_count, num_pool_blocks, index_rows);
+  if (phys_g < 0) {
+    if (lane == 0) {
+      scores[static_cast<size_t>(m) * static_cast<size_t>(score_stride) + g] = 0.0f;
+    }
+    return;
+  }
+  const __half* kp = index_pool + static_cast<size_t>(phys_g) * static_cast<size_t>(d_idx);
+  const size_t wm_off = static_cast<size_t>(m) * static_cast<size_t>(H_idx);
+  float total = 0.0f;
+  for (int h = 0; h < H_idx; ++h) {
+    const float* qp = q_f32 + (wm_off + static_cast<size_t>(h)) * static_cast<size_t>(d_idx);
+    float dot = 0.0f;
+    for (int d = lane; d < d_idx; d += 32) {
+      dot = fmaf(qp[d], __half2float(kp[d]), dot);
+    }
+    dot = hy4_warp_sum(dot);
+    const float w_raw = W_F32
+        ? reinterpret_cast<const float*>(w_proj)[wm_off + h]
+        : __bfloat162float(reinterpret_cast<const nv_bfloat16*>(w_proj)[wm_off + h]);
+    total = fmaf(w_raw * weight_scale, fmaxf(dot, 0.0f), total);
+  }
+  if (lane == 0) {
+    scores[static_cast<size_t>(m) * static_cast<size_t>(score_stride) + g] = total;
   }
 }
 )cuda"
@@ -708,31 +1061,48 @@ __device__ __forceinline__ void hy4_hist_find_thr(
   __syncthreads();
 }
 
-__global__ __launch_bounds__(256, 2) void hy4_indexer_radix_select(
-    const float* __restrict__ scores,
-    int* __restrict__ out_idx,
-    int q0,
-    int score_stride,
-    long long slot_start,
+template <bool PAGED>
+__device__ __forceinline__ void hy4_radix_select_impl(
+    const float* __restrict__ srow,
+    int* __restrict__ dst,
+    long long p,
     int kpool,
     int n_top,
     int kmax,
-    int select_tail) {
-  const int ql = static_cast<int>(blockIdx.x);
-  const int q = q0 + ql;
+    int select_tail,
+    int score_stride,
+    const int* __restrict__ page_table,
+    int num_pages,
+    int num_pool_blocks,
+    int block_size,
+    unsigned int* hist,
+    unsigned int* s_warp,
+    unsigned int* s_res) {
   const int tid = static_cast<int>(threadIdx.x);
-
-  const long long p = slot_start + static_cast<long long>(q);
+  if (p < 0) {
+    for (int j = tid; j < kmax; j += 256) {
+      dst[j] = -1;
+    }
+    return;
+  }
   const long long vis_ll = select_tail
       ? (p / static_cast<long long>(kpool))
       : ((p + 1LL) / static_cast<long long>(kpool));
   const int vis = (vis_ll > 0LL) ? static_cast<int>(vis_ll) : 0;
-  int* dst = out_idx + static_cast<size_t>(q) * static_cast<size_t>(kmax);
 
   // Dense shortcut: all visible groups + tail fit in kmax -> [0..p] padded with -1
   if (vis <= n_top) {
     for (int j = tid; j < kmax; j += 256) {
-      dst[j] = (static_cast<long long>(j) <= p) ? j : -1;
+      if (static_cast<long long>(j) <= p) {
+        if constexpr (PAGED) {
+          dst[j] = hy4_map_cell_to_slot(
+              j, page_table, num_pages, num_pool_blocks, block_size);
+        } else {
+          dst[j] = j;
+        }
+      } else {
+        dst[j] = -1;
+      }
     }
     return;
   }
@@ -742,23 +1112,27 @@ __global__ __launch_bounds__(256, 2) void hy4_indexer_radix_select(
 
   if (n_top == 0) {
     for (int j = tid; j < kmax; j += 256) {
-      dst[j] = (j < tail_len) ? static_cast<int>(tail_start + j) : -1;
+      if (j < tail_len) {
+        const int cell = static_cast<int>(tail_start + j);
+        if constexpr (PAGED) {
+          dst[j] = hy4_map_cell_to_slot(
+              cell, page_table, num_pages, num_pool_blocks, block_size);
+        } else {
+          dst[j] = cell;
+        }
+      } else {
+        dst[j] = -1;
+      }
     }
     return;
   }
-
-  __shared__ unsigned int hist[2048];
-  __shared__ unsigned int s_warp[8];
-  __shared__ unsigned int s_res[4];
-
-  const float* srow = scores + static_cast<size_t>(ql) * static_cast<size_t>(score_stride);
 
   // Pass 0: top 11 bits [31..21]
 #pragma unroll
   for (int i = 0; i < 8; ++i) hist[tid + i * 256] = 0u;
   __syncthreads();
   for (int g = tid; g < vis; g += 256) {
-    const unsigned int key = hy4_f2ui(srow[g]);
+    const unsigned int key = (g < score_stride) ? hy4_f2ui(srow[g]) : 0u;
     atomicAdd(&hist[key >> 21], 1u);
   }
   __syncthreads();
@@ -772,7 +1146,7 @@ __global__ __launch_bounds__(256, 2) void hy4_indexer_radix_select(
   for (int i = 0; i < 8; ++i) hist[tid + i * 256] = 0u;
   __syncthreads();
   for (int g = tid; g < vis; g += 256) {
-    const unsigned int key = hy4_f2ui(srow[g]);
+    const unsigned int key = (g < score_stride) ? hy4_f2ui(srow[g]) : 0u;
     if ((key & 0xFFE00000u) == pref0) {
       atomicAdd(&hist[(key >> 10) & 2047u], 1u);
     }
@@ -788,7 +1162,7 @@ __global__ __launch_bounds__(256, 2) void hy4_indexer_radix_select(
   for (int i = 0; i < 4; ++i) hist[tid + i * 256] = 0u;
   __syncthreads();
   for (int g = tid; g < vis; g += 256) {
-    const unsigned int key = hy4_f2ui(srow[g]);
+    const unsigned int key = (g < score_stride) ? hy4_f2ui(srow[g]) : 0u;
     if ((key & 0xFFFFFC00u) == pref1) {
       atomicAdd(&hist[key & 1023u], 1u);
     }
@@ -809,7 +1183,7 @@ __global__ __launch_bounds__(256, 2) void hy4_indexer_radix_select(
     unsigned int is_gt = 0u;
     unsigned int is_eq = 0u;
     if (g < vis) {
-      const unsigned int key = hy4_f2ui(srow[g]);
+      const unsigned int key = (g < score_stride) ? hy4_f2ui(srow[g]) : 0u;
       is_gt = (key > thr) ? 1u : 0u;
       is_eq = (key == thr) ? 1u : 0u;
     }
@@ -829,7 +1203,13 @@ __global__ __launch_bounds__(256, 2) void hy4_indexer_radix_select(
         const int cell_base = g * kpool;
         const int dst_base = static_cast<int>(pos) * kpool;
         for (int s = 0; s < kpool; ++s) {
-          dst[dst_base + s] = cell_base + s;
+          const int cell = cell_base + s;
+          if constexpr (PAGED) {
+            dst[dst_base + s] = hy4_map_cell_to_slot(
+                cell, page_table, num_pages, num_pool_blocks, block_size);
+          } else {
+            dst[dst_base + s] = cell;
+          }
         }
       }
     }
@@ -843,7 +1223,105 @@ __global__ __launch_bounds__(256, 2) void hy4_indexer_radix_select(
   const int n_sel_cells = n_top * kpool;
   const int total_valid = n_sel_cells + tail_len;
   for (int j = n_sel_cells + tid; j < kmax; j += 256) {
-    dst[j] = (j < total_valid) ? static_cast<int>(tail_start + (j - n_sel_cells)) : -1;
+    if (j < total_valid) {
+      const int cell = static_cast<int>(tail_start + (j - n_sel_cells));
+      if constexpr (PAGED) {
+        dst[j] = hy4_map_cell_to_slot(
+            cell, page_table, num_pages, num_pool_blocks, block_size);
+      } else {
+        dst[j] = cell;
+      }
+    } else {
+      dst[j] = -1;
+    }
   }
+}
+
+template <bool PAGED>
+__global__ __launch_bounds__(256, 2) void hy4_indexer_radix_select(
+    const float* __restrict__ scores,
+    int* __restrict__ out_idx,
+    int q0,
+    int score_stride,
+    long long slot_start,
+    int kpool,
+    int n_top,
+    int kmax,
+    int select_tail,
+    const int* __restrict__ page_table,
+    int num_pages,
+    int num_pool_blocks,
+    int block_size) {
+  __shared__ unsigned int hist[2048];
+  __shared__ unsigned int s_warp[8];
+  __shared__ unsigned int s_res[4];
+
+  const int ql = static_cast<int>(blockIdx.x);
+  const int q = q0 + ql;
+  const long long p = slot_start + static_cast<long long>(q);
+  const float* srow = (scores != nullptr)
+      ? (scores + static_cast<size_t>(ql) * static_cast<size_t>(score_stride))
+      : nullptr;
+  int* dst = out_idx + static_cast<size_t>(q) * static_cast<size_t>(kmax);
+
+  hy4_radix_select_impl<PAGED>(
+      srow, dst, p, kpool, n_top, kmax, select_tail, score_stride,
+      page_table, num_pages, num_pool_blocks, block_size,
+      hist, s_warp, s_res);
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 12: hy4_indexer_radix_select_paged_batch
+//   Multi-owner batched wave radix-select emitting physical KV slots per row.
+// Grid: dim3(M, 1, 1), Block: dim3(256, 1, 1)
+// ----------------------------------------------------------------------------
+__global__ __launch_bounds__(256, 2) void hy4_indexer_radix_select_paged_batch(
+    const float* __restrict__ scores,
+    int* __restrict__ out_idx,
+    const int* __restrict__ page_tables,
+    const int* __restrict__ lane_meta,
+    const int* __restrict__ row_lane,
+    const long long* __restrict__ row_slot,
+    int M,
+    int L,
+    int max_pages,
+    int num_pool_blocks,
+    int block_size,
+    int score_stride,
+    int kpool,
+    int n_top,
+    int kmax,
+    int select_tail) {
+  __shared__ unsigned int hist[2048];
+  __shared__ unsigned int s_warp[8];
+  __shared__ unsigned int s_res[4];
+
+  const int m = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  if (m >= M) {
+    return;
+  }
+  const int lane = row_lane[m];
+  int* dst = out_idx + static_cast<size_t>(m) * static_cast<size_t>(kmax);
+  if (lane < 0 || lane >= L) {
+    for (int j = tid; j < kmax; j += 256) {
+      dst[j] = -1;
+    }
+    return;
+  }
+  const int raw_page_count = lane_meta[static_cast<size_t>(lane) * 4u + 3u];
+  const int page_count = (raw_page_count < 0)
+      ? 0
+      : ((raw_page_count > max_pages) ? max_pages : raw_page_count);
+  const int* pt = page_tables + static_cast<size_t>(lane) * static_cast<size_t>(max_pages);
+  const long long p = row_slot[m];
+  const float* srow = (scores != nullptr)
+      ? (scores + static_cast<size_t>(m) * static_cast<size_t>(score_stride))
+      : nullptr;
+
+  hy4_radix_select_impl<true>(
+      srow, dst, p, kpool, n_top, kmax, select_tail, score_stride,
+      pt, page_count, num_pool_blocks, block_size,
+      hist, s_warp, s_res);
 }
 )cuda"

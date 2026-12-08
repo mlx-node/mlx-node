@@ -79,10 +79,21 @@ pub const CHUNKS: [usize; 3] = [8192, 4096, 2048];
 /// Maximum prefill chunk rows for mmap expert residency so peak Metal scratch
 /// stays below macOS's working set limit.
 pub const MMAP_PREFILL_CHUNK_MAX: usize = 4096;
+/// Maximum prefill chunk rows for CUDA paged mode so peak compute scratch stays
+/// bounded (~1.99 GiB at 2048 vs 4.24 GiB at 8192), keeping `begin_turn`
+/// headroom comfortable and fitting 4 concurrent lanes at 262K without
+/// sacrificing prefill throughput (~826 tok/s at 2048 vs ~840 tok/s at 8192).
+pub const CUDA_PAGED_PREFILL_CHUNK_MAX: usize = 2048;
 /// The context ladder's floor.
 pub const MIN_CONTEXT: usize = 16_384;
 /// Most lanes a load admits.
 pub const LANES_MAX: usize = 4;
+/// Default decode wave row cap for CUDA paged mode (matches the few-row CUDA
+/// fast regime `M <= 16`; `sched::mtp_wave_row_cap` scales it further for DFly2
+/// / multi-lane lookahead as needed).
+pub const CUDA_ROW_CAP: usize = 16;
+/// `0`/`false` disables CUDA paged mode and forces single-lane flat mode.
+pub const CUDA_PAGED_ENV: &str = "MLX_HY4_CUDA_PAGED";
 /// Overrides MLX's qmv batch limit for every shape (`quantized.cpp`).
 pub const SPLITK_ENV: &str = "MLX_QMM_SPLITK_MIN_M";
 const CHUNK_ALIGN: usize = 256;
@@ -615,6 +626,18 @@ pub fn shard1_nocache(raw: Option<&str>) -> bool {
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+/// Whether CUDA paged mode is enabled (`true` unless [`CUDA_PAGED_ENV`] is
+/// `"0"` or `"false"`, case-insensitive trimmed).
+pub fn cuda_paged_enabled() -> bool {
+    cuda_paged_enabled_for(std::env::var(CUDA_PAGED_ENV).ok().as_deref())
+}
+
+/// Pure parser for [`CUDA_PAGED_ENV`].
+pub fn cuda_paged_enabled_for(raw: Option<&str>) -> bool {
+    !raw.map(str::trim)
+        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+}
+
 /// Per-shard OS page-cache flags for [`ShardSet::open_with_cache`]: expert
 /// shards allow clean file-backed caching unless `nocache` is set, and the
 /// Engram table shard always stays `F_NOCACHE`.
@@ -746,7 +769,18 @@ const CUDA_SLAB_MIN_ROWS: usize = 4096;
 /// / `prev_kv` / `prev_pooled`) while the final growth step to `ctx` allocates
 /// and copies into the new slab. Returns `0` when `ctx` fits inside the initial
 /// [`CUDA_SLAB_MIN_ROWS`] slab without ever growing.
-fn cuda_kv_prev_slab_rows(ctx: usize) -> usize {
+#[cfg(not(feature = "test-hooks"))]
+pub(super) fn cuda_kv_prev_slab_rows(ctx: usize) -> usize {
+    cuda_kv_prev_slab_rows_inner(ctx)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn cuda_kv_prev_slab_rows(ctx: usize) -> usize {
+    cuda_kv_prev_slab_rows_inner(ctx)
+}
+
+fn cuda_kv_prev_slab_rows_inner(ctx: usize) -> usize {
     if ctx <= CUDA_SLAB_MIN_ROWS {
         return 0;
     }
@@ -763,6 +797,63 @@ fn cuda_kv_prev_slab_rows(ctx: usize) -> usize {
 pub fn cuda_direct_kv_bytes(p: &Profile, ctx: usize) -> u64 {
     let overlap_rows = cuda_kv_prev_slab_rows(ctx) as u64;
     full_kv_allowance(p, ctx).saturating_add(p.kv_per_ctx.saturating_mul(overlap_rows))
+}
+
+/// Peak CUDA paged-mode KV and per-lane state bytes for `ctx` tokens across
+/// `lanes` lanes: mirrors [`mmap_full_kv_bytes`] (`profile_kv.max(paged_kv)`),
+/// budgeting the paged KV pool plus per-lane sliding/indexer/ladder state and
+/// the optional flat MTP draft layer's growth-boundary overlap without charging
+/// the 12-layer trunk flat `LatentBuf` doubling overlap that paged mode never
+/// allocates.
+pub fn cuda_paged_kv_bytes(
+    p: &Profile,
+    cfg: &HyV4FlashConfig,
+    mtp: bool,
+    ctx: usize,
+    lanes: usize,
+    page_bytes: u64,
+) -> u64 {
+    let floor = lane_bytes(cfg, mtp, ctx);
+    let extra_lane = floor.saturating_add(LADDER_BYTES);
+    let mtp_row = kv_per_token(cfg, mtp).saturating_sub(kv_per_token(cfg, false));
+    let mtp_rows = (ctx as u64).saturating_add(cuda_kv_prev_slab_rows(ctx) as u64);
+    let extra = lanes.saturating_sub(1) as u64 * extra_lane;
+    let state = (lanes as u64)
+        .saturating_mul(floor)
+        .saturating_add(ladder_bytes_for(lanes))
+        .saturating_add(mtp_row.saturating_mul(mtp_rows));
+    let paged_kv = paged_pool_max_bytes(page_bytes, ctx, lanes).saturating_add(state.max(extra));
+    let profile_kv = full_kv_allowance(p, ctx).saturating_add(extra);
+    profile_kv.max(paged_kv)
+}
+
+/// Picks the largest lane count in `1..=want.max(1)` that fits in
+/// `decision.budget` under [`cuda_paged_kv_bytes`], returning `Some((lanes, kv_bytes))`,
+/// or `None` if even a single paged lane exceeds `decision.budget`.
+pub fn pick_cuda_paged_lanes(
+    p: &Profile,
+    cfg: &HyV4FlashConfig,
+    mtp: bool,
+    decision: &CudaDirectDecision,
+    want: usize,
+    page_bytes: u64,
+) -> Option<(usize, u64)> {
+    let base = decision
+        .dense_bytes
+        .saturating_add(decision.expert_bytes)
+        .saturating_add(decision.scratch_bytes);
+    let lanes = (1..=want.max(1)).rev().find(|&n| {
+        base.saturating_add(cuda_paged_kv_bytes(
+            p,
+            cfg,
+            mtp,
+            decision.ctx,
+            n,
+            page_bytes,
+        )) <= decision.budget
+    })?;
+    let kv = cuda_paged_kv_bytes(p, cfg, mtp, decision.ctx, lanes, page_bytes);
+    Some((lanes, kv))
 }
 
 /// Maximum paged KV pool bytes `Paged::open` can grow to for `ctx` tokens
@@ -1543,21 +1634,42 @@ pub fn pick_cuda_direct_with_pressure(
     )
 }
 
-/// Evaluates CUDA direct full-expert residency against both the CUDA device
-/// pool (`snap.ws`) and live available physical memory after co-resident
-/// workloads (`snap.physical - snap.others`), keeping at least
-/// [`Margin::Ledger`] (`max(1 GiB, 2%)`) or `reserve_override` (whichever is
-/// larger, capped at `snap.ws`). Budgets peak growth-boundary flat KV
-/// ([`cuda_direct_kv_bytes`]) for the admitted `ctx`, walks the context ladder
-/// down to [`MIN_CONTEXT`], and picks the largest admitted chunk in [`CHUNKS`].
-pub fn pick_cuda_direct_with_reserve(
+/// Candidate prefill chunk sizes for CUDA paged admission, largest first:
+/// `[2048, 1024]` capped at `min(chunk_cap, CUDA_PAGED_PREFILL_CHUNK_MAX)`
+/// (clamped `>= CHUNK_ALIGN` when non-zero), including the effective cap itself
+/// in descending order if not already in the ladder so explicit
+/// `MLX_HY4_PREFILL_CHUNK` caps (e.g. `1536`, `1024`, `512`, `256`) are honored
+/// directly during admission rather than over-charging for `2048` rows.
+fn cuda_paged_chunk_candidates(chunk_cap: Option<usize>) -> Vec<usize> {
+    const PAGED_CHUNKS: [usize; 2] = [CUDA_PAGED_PREFILL_CHUNK_MAX, 1024];
+    let effective_cap = chunk_cap
+        .filter(|&c| c > 0)
+        .map_or(CUDA_PAGED_PREFILL_CHUNK_MAX, |c| {
+            c.clamp(CHUNK_ALIGN, CUDA_PAGED_PREFILL_CHUNK_MAX)
+        });
+    let mut cands = Vec::with_capacity(PAGED_CHUNKS.len() + 1);
+    if !PAGED_CHUNKS.contains(&effective_cap) {
+        cands.push(effective_cap);
+    }
+    for &chunk in &PAGED_CHUNKS {
+        if chunk <= effective_cap {
+            cands.push(chunk);
+        }
+    }
+    cands
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_cuda_direct_with_kv(
     p: &Profile,
     max_ctx: usize,
+    chunks: &[usize],
     snap: CudaMemorySnapshot,
     dense_bytes: u64,
     expert_bytes: u64,
     reserve_override: Option<u64>,
     max_memory: Option<u64>,
+    mut kv_for_ctx: impl FnMut(usize) -> u64,
 ) -> CudaDirectDecision {
     let margin = working_set_margin_bytes(snap.ws, Margin::Ledger)
         .max(reserve_override.unwrap_or(0))
@@ -1575,8 +1687,8 @@ pub fn pick_cuda_direct_with_reserve(
     let mut ctx = max_ctx;
     let mut last = None;
     loop {
-        let kv_bytes = cuda_direct_kv_bytes(p, ctx);
-        for &chunk in &CHUNKS {
+        let kv_bytes = kv_for_ctx(ctx);
+        for &chunk in chunks {
             let rows = chunk.min(ctx);
             let scratch_bytes = direct_scratch_bytes(p, rows, ctx);
             let need = dense_bytes
@@ -1611,7 +1723,7 @@ pub fn pick_cuda_direct_with_reserve(
             return last.unwrap_or(CudaDirectDecision {
                 admitted: false,
                 ctx,
-                chunk: CHUNKS[CHUNKS.len() - 1].min(ctx),
+                chunk: chunks.last().copied().unwrap_or(CHUNK_ALIGN).min(ctx),
                 ws: snap.ws,
                 physical: snap.physical,
                 host_used: snap.host_used,
@@ -1626,6 +1738,178 @@ pub fn pick_cuda_direct_with_reserve(
                 scratch_bytes: 0,
                 need: dense_bytes.saturating_add(expert_bytes),
             });
+        }
+        ctx = next;
+    }
+}
+
+/// Evaluates CUDA direct full-expert residency against both the CUDA device
+/// pool (`snap.ws`) and live available physical memory after co-resident
+/// workloads (`snap.physical - snap.others`), keeping at least
+/// [`Margin::Ledger`] (`max(1 GiB, 2%)`) or `reserve_override` (whichever is
+/// larger, capped at `snap.ws`). Budgets peak growth-boundary flat KV
+/// ([`cuda_direct_kv_bytes`]) for the admitted `ctx`, walks the context ladder
+/// down to [`MIN_CONTEXT`], and picks the largest admitted chunk in [`CHUNKS`].
+pub fn pick_cuda_direct_with_reserve(
+    p: &Profile,
+    max_ctx: usize,
+    snap: CudaMemorySnapshot,
+    dense_bytes: u64,
+    expert_bytes: u64,
+    reserve_override: Option<u64>,
+    max_memory: Option<u64>,
+) -> CudaDirectDecision {
+    pick_cuda_direct_with_kv(
+        p,
+        max_ctx,
+        &CHUNKS,
+        snap,
+        dense_bytes,
+        expert_bytes,
+        reserve_override,
+        max_memory,
+        |ctx| cuda_direct_kv_bytes(p, ctx),
+    )
+}
+
+/// Evaluates CUDA direct full-expert residency for 1-lane paged mode using
+/// [`cuda_paged_kv_bytes`] instead of flat doubling-overlap KV
+/// ([`cuda_direct_kv_bytes`]), capped at `chunk_cap` (or
+/// [`CUDA_PAGED_PREFILL_CHUNK_MAX`]) with 1024-row fallback so paged mode
+/// preserves full `ctx`, headroom, and multi-lane concurrency.
+#[allow(clippy::too_many_arguments)]
+pub fn pick_cuda_paged_with_reserve(
+    p: &Profile,
+    cfg: &HyV4FlashConfig,
+    mtp: bool,
+    page_bytes: u64,
+    max_ctx: usize,
+    snap: CudaMemorySnapshot,
+    dense_bytes: u64,
+    expert_bytes: u64,
+    reserve_override: Option<u64>,
+    max_memory: Option<u64>,
+    chunk_cap: Option<usize>,
+) -> CudaDirectDecision {
+    let cands = cuda_paged_chunk_candidates(chunk_cap);
+    pick_cuda_direct_with_kv(
+        p,
+        max_ctx,
+        &cands,
+        snap,
+        dense_bytes,
+        expert_bytes,
+        reserve_override,
+        max_memory,
+        |ctx| cuda_paged_kv_bytes(p, cfg, mtp, ctx, 1, page_bytes),
+    )
+}
+
+/// Evaluates CUDA paged full-expert residency maximizing `(ctx, lanes, chunk)`:
+/// at each context rung from `max_ctx` down to [`MIN_CONTEXT`], tries `lanes`
+/// from `want.max(1)` down to `1` and picks the largest chunk in the paged
+/// ladder (`[2048, 1024]` capped at `chunk_cap` / [`CUDA_PAGED_PREFILL_CHUNK_MAX`])
+/// that fits `budget` and passes `geom.config(max_blocks, ctx)`.
+///
+/// Capping paged prefill chunks at [`CUDA_PAGED_PREFILL_CHUNK_MAX`] (with
+/// 1024-row fallback and explicit `chunk_cap` support) keeps peak compute
+/// scratch bounded (~1.99 GiB at 2048, ~1.61 GiB at 1024 vs 4.24 GiB at 8192)
+/// so `begin_turn` retains headroom and multi-lane concurrency stays maximized.
+/// Returns `(decision, admitted_lanes)` where `admitted_lanes` is `0` when no
+/// paged plan fits at any rung.
+#[allow(clippy::too_many_arguments)]
+pub fn pick_cuda_paged_plan(
+    p: &Profile,
+    cfg: &HyV4FlashConfig,
+    mtp: bool,
+    geom: super::paged::PageGeometry,
+    page_bytes: u64,
+    max_ctx: usize,
+    want: usize,
+    snap: CudaMemorySnapshot,
+    dense_bytes: u64,
+    expert_bytes: u64,
+    reserve_override: Option<u64>,
+    max_memory: Option<u64>,
+    chunk_cap: Option<usize>,
+) -> (CudaDirectDecision, usize) {
+    let margin = working_set_margin_bytes(snap.ws, Margin::Ledger)
+        .max(reserve_override.unwrap_or(0))
+        .min(snap.ws);
+    let automatic = snap.ws.saturating_sub(margin);
+    let device_budget = match max_memory {
+        Some(max) if max > 0 && max < automatic => max,
+        _ => automatic,
+    };
+    let live_budget = snap
+        .physical
+        .saturating_sub(snap.others)
+        .saturating_sub(margin);
+    let budget = device_budget.min(live_budget);
+    let max_lanes = want.max(1);
+    let cands = cuda_paged_chunk_candidates(chunk_cap);
+    let mut ctx = max_ctx;
+    let mut last = None;
+    loop {
+        for lanes in (1..=max_lanes).rev() {
+            let geom_ok = u32::try_from(ctx.div_ceil(super::paged::BLOCK as usize) + lanes + 1)
+                .ok()
+                .is_some_and(|mb| geom.config(mb, ctx).is_ok());
+            if !geom_ok {
+                continue;
+            }
+            let kv_bytes = cuda_paged_kv_bytes(p, cfg, mtp, ctx, lanes, page_bytes);
+            for &chunk in &cands {
+                let rows = chunk.min(ctx);
+                let scratch_bytes = direct_scratch_bytes(p, rows, ctx);
+                let need = dense_bytes
+                    .saturating_add(expert_bytes)
+                    .saturating_add(kv_bytes)
+                    .saturating_add(scratch_bytes);
+                let d = CudaDirectDecision {
+                    admitted: expert_bytes > 0 && need <= budget,
+                    ctx,
+                    chunk: rows,
+                    ws: snap.ws,
+                    physical: snap.physical,
+                    host_used: snap.host_used,
+                    own: snap.own,
+                    others: snap.others,
+                    available: snap.available,
+                    budget,
+                    margin,
+                    dense_bytes,
+                    expert_bytes,
+                    kv_bytes,
+                    scratch_bytes,
+                    need,
+                };
+                if d.admitted {
+                    return (d, lanes);
+                }
+                if lanes == 1 {
+                    last = Some(d);
+                }
+            }
+        }
+        let next = ctx / 2;
+        if next < MIN_CONTEXT {
+            let fallback = last.unwrap_or_else(|| {
+                pick_cuda_paged_with_reserve(
+                    p,
+                    cfg,
+                    mtp,
+                    page_bytes,
+                    max_ctx,
+                    snap,
+                    dense_bytes,
+                    expert_bytes,
+                    reserve_override,
+                    max_memory,
+                    chunk_cap,
+                )
+            });
+            return (fallback, 0);
         }
         ctx = next;
     }
@@ -1751,6 +2035,8 @@ pub struct Options {
     pub chunk_cap: Option<usize>,
     /// Lanes wanted; the admission may give fewer.
     pub lanes: usize,
+    /// Force serial single-sequence flat mode (`MLX_SERVE_FORCE_SERIAL`).
+    pub serial: bool,
     pub plan: CachePlan,
     /// The load option `maxMemoryBytes`: the admission's budget stays
     /// within it.
@@ -1777,6 +2063,7 @@ impl Options {
             extra_fixed_bytes: 0,
             chunk_cap: chunk_cap(std::env::var(CHUNK_ENV).ok().as_deref())?,
             lanes,
+            serial,
             plan: CachePlan::Admit,
             max_memory: None,
             direct: direct_mode(std::env::var(DIRECT_ENV).ok().as_deref())?,
@@ -1889,6 +2176,170 @@ pub fn check_auto_dfly2_fit(
             }
         }
         Err(e) => AutoDfly2Fit::AdmissionFailed { reason: e.reason },
+    }
+}
+
+/// Pure, unit-testable CUDA preflight check for auto-discovered DFly2 residency fit.
+///
+/// Evaluates `dfly2_dense = sizes.dense_trunk + opts.extra_fixed_bytes + dfly2_bytes`
+/// with `mtp = false` against `snap`. When `cuda_paged` is active and the base load
+/// fits CUDA paged mode, requires DFly2 to also fit CUDA paged mode rather than
+/// stepping down to flat.
+#[allow(clippy::too_many_arguments)]
+pub fn check_auto_dfly2_fit_cuda(
+    cfg: &HyV4FlashConfig,
+    sizes: &Sizes,
+    base_mtp: bool,
+    dfly2_bytes: u64,
+    max_ctx: usize,
+    opts: &Options,
+    limits: &Limits,
+    reserve_override: Option<u64>,
+    cuda_paged: bool,
+    page_geom: Option<super::paged::PageGeometry>,
+    page_bytes: Option<u64>,
+    snap: CudaMemorySnapshot,
+) -> AutoDfly2Fit {
+    let direct_expert_bytes = sizes.direct_expert_bytes();
+    if opts.mmap == MmapMode::On {
+        return AutoDfly2Fit::AdmissionFailed {
+            reason: format!("{MMAP_ENV}=1 requires Metal GPU support"),
+        };
+    }
+    if opts.direct == DirectMode::Off {
+        return AutoDfly2Fit::AdmissionFailed {
+            reason: format!(
+                "{DIRECT_ENV}=0 is incompatible with CUDA; SPARK NVFP4/Q8_0 experts require direct GPU residency"
+            ),
+        };
+    }
+    if let Some(cap) = limits.cache_cap
+        && cap < direct_expert_bytes
+    {
+        return AutoDfly2Fit::AdmissionFailed {
+            reason: format!(
+                "{CACHE_ENV} cap {:.2} GiB is below the {:.2} GiB required for CUDA direct expert residency",
+                cap as f64 / GIB as f64,
+                direct_expert_bytes as f64 / GIB as f64,
+            ),
+        };
+    }
+
+    let one_base = profile(kv_per_token(cfg, base_mtp));
+    let base_dense = sizes
+        .model(base_mtp, max_ctx)
+        .dense
+        .saturating_add(opts.extra_fixed_bytes);
+
+    let one_dfly2 = profile(kv_per_token(cfg, false));
+    let dfly2_dense = sizes
+        .dense_trunk
+        .saturating_add(opts.extra_fixed_bytes)
+        .saturating_add(dfly2_bytes);
+
+    let want = opts.lanes.clamp(1, LANES_MAX);
+    if cuda_paged && let (Some(geom), Some(pb)) = (page_geom, page_bytes) {
+        let (base_paged_d, base_lanes) = pick_cuda_paged_plan(
+            &one_base,
+            cfg,
+            base_mtp,
+            geom,
+            pb,
+            max_ctx,
+            want,
+            snap,
+            base_dense,
+            direct_expert_bytes,
+            reserve_override,
+            opts.max_memory,
+            opts.chunk_cap,
+        );
+        let base_paged_ok = base_lanes > 0 && base_paged_d.admitted;
+
+        let (dfly2_paged_d, dfly2_lanes) = pick_cuda_paged_plan(
+            &one_dfly2,
+            cfg,
+            false,
+            geom,
+            pb,
+            max_ctx,
+            want,
+            snap,
+            dfly2_dense,
+            direct_expert_bytes,
+            reserve_override,
+            opts.max_memory,
+            opts.chunk_cap,
+        );
+        if dfly2_lanes > 0 && dfly2_paged_d.admitted {
+            if base_paged_ok && (dfly2_paged_d.ctx < base_paged_d.ctx || dfly2_lanes < base_lanes) {
+                return AutoDfly2Fit::AdmissionFailed {
+                    reason: format!(
+                        "adding {:.2} GiB DFly2 draft would reduce admitted CUDA paged plan \
+                         from ctx={} lanes={} to ctx={} lanes={}",
+                        dfly2_bytes as f64 / GIB as f64,
+                        base_paged_d.ctx,
+                        base_lanes,
+                        dfly2_paged_d.ctx,
+                        dfly2_lanes,
+                    ),
+                };
+            }
+            return AutoDfly2Fit::Fits;
+        }
+        if base_paged_ok {
+            return AutoDfly2Fit::AdmissionFailed {
+                reason: format!(
+                    "adding {:.2} GiB DFly2 draft would drop CUDA paged mode to flat \
+                     (need {:.2} GiB vs budget {:.2} GiB)",
+                    dfly2_bytes as f64 / GIB as f64,
+                    dfly2_paged_d.need as f64 / GIB as f64,
+                    dfly2_paged_d.budget as f64 / GIB as f64,
+                ),
+            };
+        }
+    }
+
+    let base_flat_d = pick_cuda_direct_with_reserve(
+        &one_base,
+        max_ctx,
+        snap,
+        base_dense,
+        direct_expert_bytes,
+        reserve_override,
+        opts.max_memory,
+    );
+    let flat_d = pick_cuda_direct_with_reserve(
+        &one_dfly2,
+        max_ctx,
+        snap,
+        dfly2_dense,
+        direct_expert_bytes,
+        reserve_override,
+        opts.max_memory,
+    );
+    if flat_d.admitted {
+        if base_flat_d.admitted && flat_d.ctx < base_flat_d.ctx {
+            AutoDfly2Fit::AdmissionFailed {
+                reason: format!(
+                    "adding {:.2} GiB DFly2 draft would reduce admitted CUDA flat context from {} to {}",
+                    dfly2_bytes as f64 / GIB as f64,
+                    base_flat_d.ctx,
+                    flat_d.ctx,
+                ),
+            }
+        } else {
+            AutoDfly2Fit::Fits
+        }
+    } else {
+        AutoDfly2Fit::AdmissionFailed {
+            reason: format!(
+                "CUDA direct residency refused with DFly2 at context {}: need {:.2} GiB vs budget {:.2} GiB",
+                flat_d.ctx,
+                flat_d.need as f64 / GIB as f64,
+                flat_d.budget as f64 / GIB as f64,
+            ),
+        }
     }
 }
 
@@ -2128,6 +2579,7 @@ pub struct Lease {
     /// `None`: no admission (tests).
     limits: Option<Limits>,
     max_memory: Option<u64>,
+    cuda_paged: bool,
     direct_promotion: Option<DirectPromotion>,
     turn: Mutex<TurnState>,
 }
@@ -2151,6 +2603,7 @@ impl Lease {
             classes,
             limits,
             max_memory: None,
+            cuda_paged: false,
             direct_promotion: None,
             turn: Mutex::new(TurnState {
                 admission,
@@ -2166,6 +2619,14 @@ impl Lease {
     /// Re-admissions stay within `max_memory` too.
     pub fn with_max_memory(mut self, max_memory: Option<u64>) -> Self {
         self.max_memory = max_memory;
+        self
+    }
+
+    /// Marks whether this CUDA direct lease uses paged KV (whose pool grows
+    /// dynamically under `PagedKVCacheAdapter::memory_ceiling` rather than
+    /// flat-slab doubling).
+    pub fn with_cuda_paged(mut self, cuda_paged: bool) -> Self {
+        self.cuda_paged = cuda_paged;
         self
     }
 
@@ -2250,7 +2711,12 @@ impl Lease {
                     && let Some(a) = t.admission
                 {
                     let own_bytes = dense.saturating_add(bank.nbytes()).saturating_add(kv);
-                    let kv_rem = a.terms.kv.saturating_sub(kv);
+                    let turn_kv_cap = if self.cuda_paged {
+                        direct_kv_allowance(&self.profile, self.size.ctx as usize).min(a.terms.kv)
+                    } else {
+                        a.terms.kv
+                    };
+                    let kv_rem = turn_kv_cap.saturating_sub(kv);
                     let need_turn = kv_rem
                         .saturating_add(a.terms.compute)
                         .saturating_add(a.reserve);
@@ -2709,10 +3175,51 @@ impl Store {
         let Some(limits) = limits else {
             return Ok(AutoDfly2Fit::Fits);
         };
-        let (mmap_dense_saved, mmap_dense_file) = mmap_dense_saved_bytes(scan)?;
-        let mapped_bytes = mmap_expert_bytes(scan)?.saturating_add(mmap_dense_file);
         // SAFETY: pure process-wide Metal availability probe.
         let metal_available = unsafe { mlx_sys::mlx_metal_is_available() };
+        if !metal_available && crate::accelerator::host_has_cuda() {
+            let cuda_experts = scan
+                .trunk_experts()
+                .iter()
+                .flatten()
+                .any(|l| matches!(l.class, ExpertClass::Nvfp4 | ExpertClass::Q8_0));
+            if !cuda_experts {
+                return Ok(AutoDfly2Fit::AdmissionFailed {
+                    reason:
+                        "CUDA requires SPARK NVFP4/Q8_0 experts; K-quant (Q4_K_M) is Metal-only"
+                            .to_string(),
+                });
+            }
+            let page_geom = super::paged::PageGeometry::of(&scan.cfg)
+                .ok()
+                .filter(|g| g.layers > 0 && g.config(1, max_ctx).is_ok());
+            let cuda_paged = !opts.serial && cuda_paged_enabled() && page_geom.is_some();
+            let page_bytes = if cuda_paged {
+                page_geom.and_then(|g| g.block_bytes().ok())
+            } else {
+                None
+            };
+            if free_pool() > 0 {
+                crate::array::clear_cache();
+            }
+            let snap = query_cuda_memory_snapshot(0)?;
+            return Ok(check_auto_dfly2_fit_cuda(
+                &scan.cfg,
+                &sizes,
+                base_mtp,
+                dfly2_bytes,
+                max_ctx,
+                opts,
+                &limits,
+                reserve_override,
+                cuda_paged,
+                page_geom,
+                page_bytes,
+                snap,
+            ));
+        }
+        let (mmap_dense_saved, mmap_dense_file) = mmap_dense_saved_bytes(scan)?;
+        let mapped_bytes = mmap_expert_bytes(scan)?.saturating_add(mmap_dense_file);
         let (h, ws) = host_reading(opts.max_memory)?;
         let first = check_auto_dfly2_fit(
             &scan.cfg,
@@ -2766,8 +3273,12 @@ impl Store {
             .iter()
             .flatten()
             .any(|l| matches!(l.class, ExpertClass::Nvfp4 | ExpertClass::Q8_0));
-        let row_cap = if cuda_host {
-            1
+        let page_geom = super::paged::PageGeometry::of(&scan.cfg)
+            .ok()
+            .filter(|g| g.layers > 0 && g.config(1, max_ctx).is_ok());
+        let cuda_paged = cuda_host && !opts.serial && cuda_paged_enabled() && page_geom.is_some();
+        let mut row_cap = if cuda_host {
+            if cuda_paged { CUDA_ROW_CAP } else { 1 }
         } else {
             row_cap(
                 &routing_arch()?,
@@ -2837,53 +3348,122 @@ impl Store {
                     direct_expert_bytes as f64 / GIB as f64,
                 )));
             }
-            // Nothing of this model is loaded yet: every live allocation belongs to others.
-            let mut snap = query_cuda_memory_snapshot(0)?;
-            let mut decision = pick_cuda_direct_with_reserve(
-                &one_lane,
-                max_ctx,
-                snap,
-                base.dense,
-                direct_expert_bytes,
-                reserve_override,
-                opts.max_memory,
-            );
-            if !decision.admitted && free_pool() > 0 {
+            // Nothing of this model is loaded yet: reclaim any cached MLX pool
+            // upfront so admission sees the same post-reclaim snapshot as preflight.
+            if free_pool() > 0 {
                 crate::array::clear_cache();
-                snap = query_cuda_memory_snapshot(0)?;
-                decision = pick_cuda_direct_with_reserve(
+            }
+            let mut snap = query_cuda_memory_snapshot(0)?;
+            let paged_geom_and_bytes = if cuda_paged && let Some(geom) = page_geom {
+                Some((geom, geom.block_bytes()?))
+            } else {
+                None
+            };
+            let refuse = |d: &CudaDirectDecision| {
+                bad(format!(
+                    "CUDA direct residency refused at context {}: need {:.2} GiB \
+                     (dense {:.2} GiB + experts {:.2} GiB + kv {:.2} GiB + scratch {:.2} GiB) \
+                     vs budget {:.2} GiB (device {:.2} GiB, physical {:.2} GiB, others {:.2} GiB, margin {:.2} GiB)",
+                    d.ctx,
+                    d.need as f64 / GIB as f64,
+                    d.dense_bytes as f64 / GIB as f64,
+                    d.expert_bytes as f64 / GIB as f64,
+                    d.kv_bytes as f64 / GIB as f64,
+                    d.scratch_bytes as f64 / GIB as f64,
+                    d.budget as f64 / GIB as f64,
+                    d.ws as f64 / GIB as f64,
+                    d.physical as f64 / GIB as f64,
+                    d.others as f64 / GIB as f64,
+                    d.margin as f64 / GIB as f64,
+                ))
+            };
+            let pick_flat = |snap: &mut CudaMemorySnapshot| -> Result<CudaDirectDecision> {
+                let mut d = pick_cuda_direct_with_reserve(
                     &one_lane,
                     max_ctx,
-                    snap,
+                    *snap,
                     base.dense,
                     direct_expert_bytes,
                     reserve_override,
                     opts.max_memory,
                 );
-            }
-            if !decision.admitted {
-                return Err(bad(format!(
-                    "CUDA direct residency refused at context {}: need {:.2} GiB \
-                     (dense {:.2} GiB + experts {:.2} GiB + kv {:.2} GiB + scratch {:.2} GiB) \
-                     vs budget {:.2} GiB (device {:.2} GiB, physical {:.2} GiB, others {:.2} GiB, margin {:.2} GiB)",
-                    decision.ctx,
-                    decision.need as f64 / GIB as f64,
-                    decision.dense_bytes as f64 / GIB as f64,
-                    decision.expert_bytes as f64 / GIB as f64,
-                    decision.kv_bytes as f64 / GIB as f64,
-                    decision.scratch_bytes as f64 / GIB as f64,
-                    decision.budget as f64 / GIB as f64,
-                    decision.ws as f64 / GIB as f64,
-                    decision.physical as f64 / GIB as f64,
-                    decision.others as f64 / GIB as f64,
-                    decision.margin as f64 / GIB as f64,
-                )));
-            }
+                if !d.admitted && free_pool() > 0 {
+                    crate::array::clear_cache();
+                    *snap = query_cuda_memory_snapshot(0)?;
+                    d = pick_cuda_direct_with_reserve(
+                        &one_lane,
+                        max_ctx,
+                        *snap,
+                        base.dense,
+                        direct_expert_bytes,
+                        reserve_override,
+                        opts.max_memory,
+                    );
+                }
+                Ok(d)
+            };
+            let (decision, admitted_lanes, kv_bytes) = if let Some((geom, page_bytes)) =
+                paged_geom_and_bytes
+            {
+                let (paged_decision, admitted_lanes) = pick_cuda_paged_plan(
+                    &one_lane,
+                    &scan.cfg,
+                    mtp,
+                    geom,
+                    page_bytes,
+                    max_ctx,
+                    want,
+                    snap,
+                    base.dense,
+                    direct_expert_bytes,
+                    reserve_override,
+                    opts.max_memory,
+                    opts.chunk_cap,
+                );
+                if admitted_lanes > 0 && paged_decision.admitted {
+                    let kv_bytes = paged_decision.kv_bytes;
+                    (paged_decision, admitted_lanes, kv_bytes)
+                } else {
+                    tracing::warn!(
+                        "hy_v4_flash CUDA paged plan refused at ctx={} (need {:.2} GiB vs budget {:.2} GiB); falling back to single-lane flat mode",
+                        paged_decision.ctx,
+                        paged_decision.need as f64 / GIB as f64,
+                        paged_decision.budget as f64 / GIB as f64,
+                    );
+                    row_cap = 1;
+                    let flat_decision = pick_flat(&mut snap)?;
+                    if !flat_decision.admitted {
+                        let report = if paged_decision.need <= flat_decision.need {
+                            &paged_decision
+                        } else {
+                            &flat_decision
+                        };
+                        return Err(refuse(report));
+                    }
+                    if !paged_decision.admitted {
+                        tracing::warn!(
+                            "hy_v4_flash CUDA 1-lane paged KV ({:.2} GiB) exceeded budget {:.2} GiB; fell back to single-lane flat mode (ctx={}, flat KV {:.2} GiB)",
+                            paged_decision.kv_bytes as f64 / GIB as f64,
+                            paged_decision.budget as f64 / GIB as f64,
+                            flat_decision.ctx,
+                            flat_decision.kv_bytes as f64 / GIB as f64,
+                        );
+                    }
+                    (flat_decision, 1, flat_decision.kv_bytes)
+                }
+            } else {
+                let flat_decision = pick_flat(&mut snap)?;
+                if !flat_decision.admitted {
+                    return Err(refuse(&flat_decision));
+                }
+                (flat_decision, 1, flat_decision.kv_bytes)
+            };
             let total_slots = sizes.total_experts();
             let fixed = decision
                 .dense_bytes
-                .saturating_add(decision.kv_bytes)
+                .saturating_add(kv_bytes)
                 .saturating_add(decision.scratch_bytes);
+            let need = fixed.saturating_add(decision.expert_bytes);
             let live_budget = decision
                 .physical
                 .saturating_sub(decision.others)
@@ -2899,7 +3479,7 @@ impl Store {
                 terms: Terms {
                     dense: decision.dense_bytes,
                     staging_layer: 0,
-                    kv: decision.kv_bytes,
+                    kv: kv_bytes,
                     compute: decision.scratch_bytes,
                     io: 0,
                     driver: 0,
@@ -2918,17 +3498,20 @@ impl Store {
                 },
             };
             tracing::info!(
-                "hy_v4_flash CUDA direct residency at load: 1 lane, context {}, chunk {}: \
+                "hy_v4_flash CUDA direct residency at load: {} lane{}, context {}, chunk {}, wave rows {}: \
                  dense {:.2} GiB + experts {:.2} GiB ({} slots) + kv {:.2} GiB + scratch {:.2} GiB \
                  = {:.2} GiB vs budget {:.2} GiB (device {:.2} GiB, physical {:.2} GiB, others {:.2} GiB, margin {:.2} GiB)",
+                admitted_lanes,
+                if admitted_lanes == 1 { "" } else { "s" },
                 decision.ctx,
                 decision.chunk,
+                row_cap,
                 decision.dense_bytes as f64 / GIB as f64,
                 decision.expert_bytes as f64 / GIB as f64,
                 total_slots[0] + total_slots[1],
-                decision.kv_bytes as f64 / GIB as f64,
+                kv_bytes as f64 / GIB as f64,
                 decision.scratch_bytes as f64 / GIB as f64,
-                decision.need as f64 / GIB as f64,
+                need as f64 / GIB as f64,
                 decision.budget as f64 / GIB as f64,
                 decision.ws as f64 / GIB as f64,
                 decision.physical as f64 / GIB as f64,
@@ -2936,7 +3519,7 @@ impl Store {
                 decision.margin as f64 / GIB as f64,
             );
             (
-                1,
+                admitted_lanes,
                 decision.ctx,
                 decision.chunk,
                 Some(a),
@@ -3342,7 +3925,8 @@ impl Store {
         };
         let load_physical = admission.map_or(0, |a| a.physical);
         let lease = Lease::new(profile, size, rows, sizes.classes, limits, admission, &bank)
-            .with_max_memory(opts.max_memory);
+            .with_max_memory(opts.max_memory)
+            .with_cuda_paged(bank.is_cuda_direct() && row_cap > 1);
         let lease = if !bank.is_cuda_direct()
             && should_enable_direct_promotion(
                 opts.mmap,
@@ -3395,6 +3979,10 @@ impl Store {
 
     pub fn is_cuda_direct(&self) -> bool {
         self.bank.is_cuda_direct()
+    }
+
+    pub fn is_cuda_paged(&self) -> bool {
+        self.bank.is_cuda_direct() && self.row_cap > 1
     }
 
     pub fn is_mmap(&self) -> bool {

@@ -43,10 +43,11 @@ __device__ __forceinline__ uint4 hy4_f16x8_to_bf16x8(const uint4& hv) {
   return out;
 }
 
-template <bool HAS_IDX>
+template <bool HAS_IDX, bool SPLIT_KV>
 __global__ __launch_bounds__(256, 2) void hy4_mla_prefill_tc_512_64(
     const nv_bfloat16* __restrict__ q,
     const __half* __restrict__ kv_buf,
+    const __half* __restrict__ k1_buf,
     const float* __restrict__ sinks,
     const int* __restrict__ idx,
     nv_bfloat16* __restrict__ out,
@@ -59,6 +60,7 @@ __global__ __launch_bounds__(256, 2) void hy4_mla_prefill_tc_512_64(
     int ring_cap,
     int window,
     float scale) {
+  (void)k1_buf;
   constexpr int D_V = 512;
   constexpr int D_QK = 576;
   constexpr int BK = 16;
@@ -217,8 +219,17 @@ __global__ __launch_bounds__(256, 2) void hy4_mla_prefill_tc_512_64(
       }
       uint4 bfv = make_uint4(0u, 0u, 0u, 0u);
       if (phys >= 0) {
-        const uint4 hv = __ldg(reinterpret_cast<const uint4*>(
-            kv_buf + static_cast<size_t>(phys) * D_QK + c8 * 8));
+        uint4 hv;
+        if constexpr (SPLIT_KV) {
+          constexpr size_t HALF_QK = 288u;
+          const __half* src_ptr = (c8 < 36)
+              ? (kv_buf + static_cast<size_t>(phys) * HALF_QK + c8 * 8)
+              : (k1_buf + static_cast<size_t>(phys) * HALF_QK + (c8 - 36) * 8);
+          hv = __ldg(reinterpret_cast<const uint4*>(src_ptr));
+        } else {
+          hv = __ldg(reinterpret_cast<const uint4*>(
+              kv_buf + static_cast<size_t>(phys) * D_QK + c8 * 8));
+        }
         bfv = hy4_f16x8_to_bf16x8(hv);
       }
       *reinterpret_cast<uint4*>(&sK[buf][hy4_swiz576(r, c8)]) = bfv;
@@ -757,10 +768,11 @@ R"cuda(
 //   Dynamic SMEM: kv_lora * sizeof(float)
 // Grid: dim3(H, M, 1), Block: dim3(32, 1, 1)
 // ----------------------------------------------------------------------------
-template <bool HAS_IDX>
+template <bool HAS_IDX, bool SPLIT_KV>
 __global__ __launch_bounds__(32, 8) void hy4_mla_prefill_generic(
     const nv_bfloat16* __restrict__ q,
     const __half* __restrict__ kv_buf,
+    const __half* __restrict__ k1_buf,
     const float* __restrict__ sinks,
     const int* __restrict__ idx,
     nv_bfloat16* __restrict__ out,
@@ -775,6 +787,7 @@ __global__ __launch_bounds__(32, 8) void hy4_mla_prefill_generic(
     int ring_cap,
     int window,
     float scale) {
+  (void)k1_buf;
   extern __shared__ float sO[];
   const int h = static_cast<int>(blockIdx.x);
   const int m = static_cast<int>(blockIdx.y);
@@ -821,10 +834,23 @@ __global__ __launch_bounds__(32, 8) void hy4_mla_prefill_generic(
     }
     if (phys < 0) continue;
 
-    const __half* k_ptr = kv_buf + static_cast<size_t>(phys) * static_cast<size_t>(kv_row);
+    const int half = kv_row >> 1;
+    const __half* k0_ptr = SPLIT_KV
+        ? (kv_buf + static_cast<size_t>(phys) * static_cast<size_t>(half))
+        : (kv_buf + static_cast<size_t>(phys) * static_cast<size_t>(kv_row));
+    const __half* k1_ptr = SPLIT_KV
+        ? (k1_buf + static_cast<size_t>(phys) * static_cast<size_t>(half))
+        : nullptr;
+    auto load_kv = [&](int d) -> float {
+      if constexpr (SPLIT_KV) {
+        return __half2float((d < half) ? k0_ptr[d] : k1_ptr[d - half]);
+      } else {
+        return __half2float(k0_ptr[d]);
+      }
+    };
     float dot = 0.0f;
     for (int d = lane; d < kv_row; d += 32) {
-      dot = fmaf(__bfloat162float(q_row[d]), __half2float(k_ptr[d]), dot);
+      dot = fmaf(__bfloat162float(q_row[d]), load_kv(d), dot);
     }
     const float sc = hy4_warp_sum(dot) * scale;
 
@@ -832,20 +858,20 @@ __global__ __launch_bounds__(32, 8) void hy4_mla_prefill_generic(
       m_val = sc;
       l_val = 1.0f;
       for (int d = lane; d < kv_lora; d += 32) {
-        sO[d] = __half2float(k_ptr[d]);
+        sO[d] = load_kv(d);
       }
     } else if (sc > m_val) {
       const float fac = ptx_ex2_approx_ftz((m_val - sc) * 1.4426950408889634f);
       m_val = sc;
       l_val = fmaf(l_val, fac, 1.0f);
       for (int d = lane; d < kv_lora; d += 32) {
-        sO[d] = fmaf(sO[d], fac, __half2float(k_ptr[d]));
+        sO[d] = fmaf(sO[d], fac, load_kv(d));
       }
     } else {
       const float pr = ptx_ex2_approx_ftz((sc - m_val) * 1.4426950408889634f);
       l_val += pr;
       for (int d = lane; d < kv_lora; d += 32) {
-        sO[d] = fmaf(pr, __half2float(k_ptr[d]), sO[d]);
+        sO[d] = fmaf(pr, load_kv(d), sO[d]);
       }
     }
   }

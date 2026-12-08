@@ -535,6 +535,70 @@ impl TokTail {
         })
     }
 
+    /// Detached linear oldest-first copy as of an earlier position `target_len <= self.len`
+    /// (unevaluated). Returns `Ok(None)` when `target_len > self.len` or the open group
+    /// rows needed at `target_len` are no longer held.
+    pub(crate) fn snapshot_at_lazy(&self, target_len: usize) -> Result<Option<Self>> {
+        if target_len == self.len {
+            return self.snapshot_lazy().map(Some);
+        }
+        if target_len > self.len {
+            return Ok(None);
+        }
+        let first_valid = self.len - self.held;
+        let closed = target_len / self.kpool;
+        if target_len > closed * self.kpool && closed * self.kpool < first_valid {
+            return Ok(None);
+        }
+        let snap_held = target_len.saturating_sub(first_valid).min(self.keep);
+        let rows = if snap_held == 0 {
+            None
+        } else {
+            let buf = self
+                .rows
+                .as_ref()
+                .ok_or_else(|| bad("tok_k rows missing"))?;
+            let first_pos = target_len - snap_held;
+            let linear = if self.ring_cap == 0 {
+                let lo = (first_pos - first_valid) as i64;
+                let hi = (target_len - first_valid) as i64;
+                buf.slice(&[lo, 0], &[hi, self.width])?.deep_copy()?
+            } else {
+                linear_tail_range(buf, self.ring_cap, self.width, first_pos, snap_held, true)?
+            };
+            Some(linear)
+        };
+        let open_pos = if target_len.is_multiple_of(self.kpool) {
+            None
+        } else if closed < self.len / self.kpool {
+            self.recent_group_pos
+                .iter()
+                .rev()
+                .find(|&&(g, _)| g == closed)
+                .map(|&(_, p)| p)
+        } else {
+            self.open_pos
+        };
+        let min_group = target_len.saturating_sub(self.keep) / self.kpool;
+        let recent_group_pos = self
+            .recent_group_pos
+            .iter()
+            .copied()
+            .filter(|&(g, _)| g >= min_group && g < closed)
+            .collect();
+        Ok(Some(Self {
+            kpool: self.kpool,
+            width: self.width,
+            keep: self.keep,
+            rows,
+            ring_cap: 0,
+            held: snap_held,
+            len: target_len,
+            open_pos,
+            recent_group_pos,
+        }))
+    }
+
     /// Evaluated detached linear oldest-first `[held, d]` snapshot so live ring
     /// buffers drop back to refcount 1.
     #[cfg(feature = "test-hooks")]
@@ -1226,6 +1290,17 @@ impl IndexerState {
     }
 }
 
+/// Transactional rollback snapshot for [`PagedIndexerState`] across deferred CUDA writes.
+pub(crate) struct PagedIndexerCudaRollback {
+    rows: Option<MxArray>,
+    ring_cap: usize,
+    len: usize,
+    held: usize,
+    groups: usize,
+    open_pos: Option<[i64; 3]>,
+    recent_group_pos: Vec<(usize, [i64; 3])>,
+}
+
 /// Per-sequence indexer state of one layer of a paged sequence: the pooled
 /// keys live in the index plane of pool layer `layer` (8 groups per 32-row
 /// block), so only the count and the `tok_k` tail are held here.
@@ -1280,6 +1355,74 @@ impl PagedIndexerState {
 
     pub fn tail(&self) -> &TokTail {
         &self.tail
+    }
+
+    /// Whether the currently open group carries a recorded M-RoPE / shifted 1D coordinate.
+    #[allow(dead_code)]
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn has_open_pos(&self) -> bool {
+        self.tail.open_pos.is_some()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn has_open_pos(&self) -> bool {
+        self.tail.open_pos.is_some()
+    }
+
+    /// Whether the currently open group carries a recorded `open_pos` that does not
+    /// match the 1D shifted coordinate `[open.start + rope_delta; 3]`.
+    pub(crate) fn has_non_1d_open_pos(&self, rope_delta: i64) -> bool {
+        let Some(open_p3) = self.tail.open_pos else {
+            return false;
+        };
+        let open = self.open();
+        if open.is_empty() {
+            return true;
+        }
+        let expected = i64::try_from(open.start)
+            .ok()
+            .and_then(|s| s.checked_add(rope_delta))
+            .filter(|&p| p >= 0)
+            .map(|p| [p, p, p]);
+        expected != Some(open_p3)
+    }
+
+    /// Snapshots every mutable field of this state for transactional rollback across
+    /// deferred CUDA writes.
+    pub(crate) fn cuda_snapshot_state(&self) -> PagedIndexerCudaRollback {
+        PagedIndexerCudaRollback {
+            rows: self.tail.rows.clone(),
+            ring_cap: self.tail.ring_cap,
+            len: self.tail.len,
+            held: self.tail.held,
+            groups: self.groups,
+            open_pos: self.tail.open_pos,
+            recent_group_pos: self.tail.recent_group_pos.clone(),
+        }
+    }
+
+    /// Restores all mutable fields captured by [`Self::cuda_snapshot_state`].
+    ///
+    /// When `rb.ring_cap > 0 && in_place_written > 0`, defensively clamps
+    /// `self.tail.held` to `rb.held.min(rb.ring_cap.saturating_sub(in_place_written))`
+    /// so no overwritten circular-ring slot can remain counted in `held`.
+    pub(crate) fn cuda_restore_state(
+        &mut self,
+        rb: PagedIndexerCudaRollback,
+        in_place_written: usize,
+    ) {
+        self.tail.rows = rb.rows;
+        self.tail.ring_cap = rb.ring_cap;
+        self.tail.len = rb.len;
+        self.tail.held = if rb.ring_cap > 0 && in_place_written > 0 {
+            rb.held.min(rb.ring_cap.saturating_sub(in_place_written))
+        } else {
+            rb.held
+        };
+        self.groups = rb.groups;
+        self.tail.open_pos = rb.open_pos;
+        self.tail.recent_group_pos = rb.recent_group_pos;
     }
 
     pub fn mark(&self) -> IndexerMark {
@@ -3493,5 +3636,195 @@ impl Indexer {
             )));
         }
         self.cuda_select_from_state(q_idx_raw, w_proj, inv_freq, slot_start, rope_start, st)
+    }
+
+    /// CUDA fast path for paged indexer updates: compresses newly closed groups
+    /// directly into `adapter`'s paged `f16` index pool via `hy4::kpool_compress_paged`
+    /// and pushes `tok_k` into `st.tail`'s GPU circular ring.
+    ///
+    /// When `k == 0` (no groups close), only `st.tail` is updated and `index_pool`
+    /// is never touched (zero WAR flush).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cuda_update_paged(
+        &self,
+        w: &IndexerWeights,
+        tok_k: &MxArray,
+        inv_freq: &MxArray,
+        start: usize,
+        rope_delta: i64,
+        st: &mut PagedIndexerState,
+        adapter: &mut PagedKVCacheAdapter,
+        dst_slots: Option<&MxArray>,
+        in_place_written: &mut usize,
+    ) -> Result<()> {
+        let n = tok_k.shape_at(0)? as usize;
+        if n == 0 || start != st.tail.len || st.tail.kpool != self.g.kpool {
+            return Err(bad(format!(
+                "cuda paged update of {n} rows at {start}, {} positions held",
+                st.tail.len
+            )));
+        }
+        let kp = self.g.kpool;
+        let plan = self.g.plan(start, n);
+        let open = st.tail.open(st.groups);
+        if st.groups != plan.groups.start || open != plan.open_in {
+            return Err(bad(format!(
+                "paged state holds {} groups and open {open:?}, the call needs {:?} and {:?}",
+                st.groups, plan.groups, plan.open_in
+            )));
+        }
+        if let Some(open_p3) = st.tail.open_pos {
+            let expected = if plan.open_in.is_empty() {
+                None
+            } else {
+                let p = shifted_u64(plan.open_in.start, rope_delta)? as i64;
+                Some([p, p, p])
+            };
+            if expected != Some(open_p3) {
+                return Err(bad(format!(
+                    "cuda_update_paged cannot close open_pos {open_p3:?} with 1D rope_delta {rope_delta}"
+                )));
+            }
+        }
+        // Pre-validate shifted 1D positions before mutating GPU state.
+        let mut closed_non_plain: Vec<(usize, [i64; 3])> = Vec::new();
+        if rope_delta != 0 {
+            for g in plan.groups.clone() {
+                let p = shifted_u64(g * kp, rope_delta)? as i64;
+                closed_non_plain.push((g, [p, p, p]));
+            }
+        }
+        let next_open_pos = if plan.tail_out.is_empty() {
+            None
+        } else if plan.tail_out.start >= start {
+            if rope_delta != 0 {
+                let p = shifted_u64(plan.tail_out.start, rope_delta)? as i64;
+                Some([p, p, p])
+            } else {
+                None
+            }
+        } else {
+            st.tail.open_pos
+        };
+
+        let tok_f32 = if tok_k.dtype()? == DType::Float32 {
+            tok_k.clone()
+        } else {
+            tok_k.astype(DType::Float32)?
+        };
+        let had_ring = st.tail.ring_cap > 0;
+        // Detach before pushing whenever an in-place circular push would wrap
+        // into pre-step `held` rows (only possible on long prefills where
+        // `n > rollback_slack()`), keeping pre-wave `rows` intact for rollback.
+        let detach_tail =
+            had_ring && st.tail.held + n > st.tail.ring_cap && n > st.tail.rollback_slack();
+        let k = plan.groups.len();
+        if k == 0 {
+            if had_ring && !detach_tail {
+                *in_place_written = n;
+            }
+            st.tail.cuda_push_with_detach(&tok_f32, detach_tail)?;
+            st.tail.prune_recent_group_pos();
+            st.tail.open_pos = next_open_pos;
+            return Ok(());
+        }
+
+        let slots = dst_slots.ok_or_else(|| {
+            bad(format!(
+                "cuda_update_paged requires dst_slots for {k} closed groups"
+            ))
+        })?;
+        if slots.ndim()? != 1 || slots.shape_at(0)? as usize != k {
+            return Err(bad(format!(
+                "cuda_update_paged dst_slots shape {:?}, need [{k}]",
+                slots.shape()?.as_ref()
+            )));
+        }
+        let index_pool = adapter.index_pool_array(st.layer).map_err(bad)?;
+        let ring_span = plan.open_in.len() + n;
+        let cap = if st.tail.ring_cap > 0 {
+            st.tail.ring_cap
+        } else {
+            st.tail.target_ring_cap()
+        };
+
+        if ring_span <= cap && kp <= 16 {
+            if had_ring && !detach_tail {
+                *in_place_written = n;
+            }
+            st.tail.cuda_push_with_detach(&tok_f32, detach_tail)?;
+            let tail_buf = st
+                .tail
+                .rows
+                .as_ref()
+                .ok_or_else(|| bad("tok_k tail ring buffer missing after push"))?;
+            let ring_kpool = -(((k as i32) << 8) | (kp as i32));
+            let updated = crate::kernels::hy4::kpool_compress_paged(
+                tail_buf,
+                &w.compressor_value,
+                &w.compressor_gate,
+                &w.compressor_ape,
+                &w.compressor_norm,
+                inv_freq,
+                &index_pool,
+                slots,
+                plan.groups.start as i64,
+                rope_delta,
+                ring_kpool,
+                self.g.eps,
+            )?
+            .ok_or_else(|| bad("hy4::kpool_compress_paged CUDA kernel declined ring input"))?;
+            super::stats::defer(&updated, "hy_v4_flash paged index store")?;
+            adapter
+                .commit_native_index_write(st.layer, updated)
+                .map_err(bad)?;
+            st.groups = plan.groups.end;
+        } else {
+            let used_prev_tail = !plan.open_in.is_empty();
+            let open_len = plan.open_in.len();
+            let d = self.g.head_dim as i64;
+            let all = match st.tail.last_rows(open_len)? {
+                Some(open_rows) => MxArray::concatenate(&open_rows, &tok_f32, 0)?,
+                None => tok_f32.clone(),
+            };
+            let need_rows = (k * kp) as i64;
+            let grp_tok = if all.shape_at(0)? == need_rows {
+                all
+            } else {
+                all.slice(&[0, 0], &[need_rows, d])?
+            };
+            let updated = crate::kernels::hy4::kpool_compress_paged(
+                &grp_tok,
+                &w.compressor_value,
+                &w.compressor_gate,
+                &w.compressor_ape,
+                &w.compressor_norm,
+                inv_freq,
+                &index_pool,
+                slots,
+                plan.groups.start as i64,
+                rope_delta,
+                kp as i32,
+                self.g.eps,
+            )?
+            .ok_or_else(|| bad("hy4::kpool_compress_paged CUDA kernel declined linear input"))?;
+            super::stats::defer(&updated, "hy_v4_flash paged index store")?;
+            adapter
+                .commit_native_index_write(st.layer, updated)
+                .map_err(bad)?;
+            let detach_linear = used_prev_tail || detach_tail;
+            if had_ring && !detach_linear {
+                *in_place_written = n;
+            }
+            st.tail.cuda_push_with_detach(&tok_f32, detach_linear)?;
+            st.groups = plan.groups.end;
+        }
+
+        for (g, p3) in closed_non_plain {
+            st.tail.record_closed_group_pos(g, p3);
+        }
+        st.tail.prune_recent_group_pos();
+        st.tail.open_pos = next_open_pos;
+        Ok(())
     }
 }

@@ -6583,11 +6583,35 @@ unsafe extern "C" {
         out_kv_buf: *mut *mut mlx_array,
     ) -> bool;
 
+    pub fn mlx_hy4_mla_prep_kv_store_paged_cuda(
+        q_a_opt_h: *mut mlx_array,
+        kv_a_h: *mut mlx_array,
+        q_a_norm_opt_h: *mut mlx_array,
+        kv_a_norm_h: *mut mlx_array,
+        inv_freq_h: *mut mlx_array,
+        k_pool_h: *mut mlx_array,
+        v_pool_h: *mut mlx_array,
+        slot_mapping_h: *mut mlx_array,
+        rope_pos_h: *mut mlx_array,
+        norm_eps: f32,
+        out_qr: *mut *mut mlx_array,
+        out_k_pool: *mut *mut mlx_array,
+        out_v_pool: *mut *mut mlx_array,
+    ) -> bool;
+
     pub fn mlx_hy4_rope_norm_q_cuda(
         q_abs_h: *mut mlx_array,
         q_raw_h: *mut mlx_array,
         inv_freq_h: *mut mlx_array,
         rope_start: i64,
+        nope_dim: i32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_hy4_rope_norm_q_pos_cuda(
+        q_abs_h: *mut mlx_array,
+        q_raw_h: *mut mlx_array,
+        inv_freq_h: *mut mlx_array,
+        rope_pos_h: *mut mlx_array,
         nope_dim: i32,
     ) -> *mut mlx_array;
 
@@ -6604,6 +6628,61 @@ unsafe extern "C" {
         kv_lora: i32,
     ) -> *mut mlx_array;
 
+    pub fn mlx_hy4_mla_sdpa_paged_cuda(
+        q_h: *mut mlx_array,
+        k0_pool_h: *mut mlx_array,
+        k1_pool_h: *mut mlx_array,
+        sinks_h: *mut mlx_array,
+        slots_h: *mut mlx_array,
+        scale: f32,
+        kv_lora: i32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_hy4_dfly2_mla_prep_q_kv_cuda(
+        q_a_kv_h: *mut mlx_array,
+        q_a_norm_h: *mut mlx_array,
+        kv_a_norm_h: *mut mlx_array,
+        inv_freq_h: *mut mlx_array,
+        rope_pos_h: *mut mlx_array,
+        q_lora: i32,
+        kv_lora: i32,
+        rope_dim: i32,
+        eps: f32,
+        out_qr: *mut *mut mlx_array,
+        out_blk_kv: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_hy4_dfly2_mla_attn_cuda(
+        q_h: *mut mlx_array,
+        k_pool_h: *mut mlx_array,
+        v_pool_h: *mut mlx_array,
+        idx_h: *mut mlx_array,
+        blk_kv_h: *mut mlx_array,
+        sink_h: *mut mlx_array,
+        n_lanes: i32,
+        block_size: i32,
+        is_split: i32,
+        causal_block: i32,
+        scale: f32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_hy4_dfly2_acorr_attend_cuda(
+        q_h: *mut mlx_array,
+        k_pool_h: *mut mlx_array,
+        v_pool_h: *mut mlx_array,
+        idx_h: *mut mlx_array,
+        blk_kv_h: *mut mlx_array,
+        gate_lin_h: *mut mlx_array,
+        gate_bias_h: *mut mlx_array,
+        rel_bias_h: *mut mlx_array,
+        ctx_sink_h: *mut mlx_array,
+        blk_sink_h: *mut mlx_array,
+        n_lanes: i32,
+        s_len: i32,
+        is_split: i32,
+        scale: f32,
+    ) -> *mut mlx_array;
+
     pub fn mlx_hy4_kpool_compress_cuda(
         tok_k_h: *mut mlx_array,
         w_val_h: *mut mlx_array,
@@ -6617,6 +6696,21 @@ unsafe extern "C" {
         norm_eps: f32,
     ) -> *mut mlx_array;
 
+    pub fn mlx_hy4_kpool_compress_paged_cuda(
+        tok_k_h: *mut mlx_array,
+        w_val_h: *mut mlx_array,
+        w_gate_h: *mut mlx_array,
+        ape_h: *mut mlx_array,
+        comp_norm_h: *mut mlx_array,
+        inv_freq_h: *mut mlx_array,
+        index_pool_h: *mut mlx_array,
+        dst_slots_h: *mut mlx_array,
+        start_group: i64,
+        rope_delta: i64,
+        kpool: i32,
+        norm_eps: f32,
+    ) -> *mut mlx_array;
+
     pub fn mlx_hy4_indexer_select_cuda(
         q_idx_raw_h: *mut mlx_array,
         w_proj_h: *mut mlx_array,
@@ -6626,6 +6720,39 @@ unsafe extern "C" {
         rope_start: i64,
         kpool: i32,
         top_k: i32,
+        select_tail: bool,
+        weight_scale: f32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_hy4_indexer_select_paged_cuda(
+        q_idx_raw_h: *mut mlx_array,
+        w_proj_h: *mut mlx_array,
+        index_pool_h: *mut mlx_array,
+        inv_freq_h: *mut mlx_array,
+        page_table_h: *mut mlx_array,
+        slot_start: i64,
+        rope_start: i64,
+        kpool: i32,
+        top_k: i32,
+        block_size: i32,
+        select_tail: bool,
+        weight_scale: f32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_hy4_indexer_select_paged_batch_cuda(
+        q_idx_raw_h: *mut mlx_array,
+        w_proj_h: *mut mlx_array,
+        index_pool_h: *mut mlx_array,
+        inv_freq_h: *mut mlx_array,
+        page_tables_h: *mut mlx_array,
+        lane_meta_h: *mut mlx_array,
+        row_lane_h: *mut mlx_array,
+        row_slot_h: *mut mlx_array,
+        row_rope_h: *mut mlx_array,
+        max_vis_all: i32,
+        kpool: i32,
+        top_k: i32,
+        block_size: i32,
         select_tail: bool,
         weight_scale: f32,
     ) -> *mut mlx_array;

@@ -294,6 +294,47 @@ impl WindowRing {
         })
     }
 
+    /// Builds an unevaluated linear oldest-first snapshot detached from `buf`
+    /// as of an earlier position `target_len <= self.len`, returning `Ok(None)`
+    /// when `target_len > self.len` or the live ring no longer holds a full
+    /// window of rows ending at `target_len`.
+    pub fn snapshot_at_lazy(&self, target_len: usize) -> Result<Option<WindowRingSnapshot>> {
+        if target_len == self.len {
+            return self.snapshot_lazy().map(Some);
+        }
+        if target_len > self.len {
+            return Ok(None);
+        }
+        if target_len == 0 {
+            return Ok(Some(WindowRingSnapshot {
+                window: self.window,
+                width: self.width,
+                rows: None,
+                held: 0,
+                len: 0,
+            }));
+        }
+        let first_valid = self.len - self.held;
+        let avail = target_len.saturating_sub(first_valid);
+        if avail < target_len.min(self.window) {
+            return Ok(None);
+        }
+        let buf = self
+            .buf
+            .as_ref()
+            .ok_or_else(|| bad("window buffer missing"))?;
+        let snap_held = avail.min(self.window + WINDOW_SLACK);
+        let first_pos = target_len - snap_held;
+        let rows = linear_range(buf, self.cap, self.width, first_pos, snap_held, true)?;
+        Ok(Some(WindowRingSnapshot {
+            window: self.window,
+            width: self.width,
+            rows: Some(rows),
+            held: snap_held,
+            len: target_len,
+        }))
+    }
+
     /// Evaluates and returns a detached linear oldest-first snapshot of the
     /// held rows, leaving live `buf` with refcount 1 for donation.
     pub fn snapshot(&self) -> Result<WindowRingSnapshot> {
@@ -522,6 +563,33 @@ impl WindowRing {
     /// Restores the saved optional ring buffer handle on step rollback.
     pub(crate) fn cuda_restore_buf_opt(&mut self, buf: Option<MxArray>) {
         self.buf = buf;
+    }
+
+    /// Snapshots `(buf, len, held)` for transactional rollback across deferred CUDA writes.
+    pub(crate) fn cuda_snapshot_state(&self) -> (Option<MxArray>, usize, usize) {
+        (self.buf.clone(), self.len, self.held)
+    }
+
+    /// Restores `(buf, len, held)` captured by [`Self::cuda_snapshot_state`].
+    ///
+    /// When `in_place_written > 0`, slots `(len .. len + in_place_written) % cap`
+    /// in `buf` may have been overwritten in place on the GPU before the step
+    /// failed; clamping `self.held` to `held.min(self.cap.saturating_sub(in_place_written))`
+    /// drops only those overwritten oldest slots, guaranteeing every row still
+    /// counted in `self.held` is untouched pre-wave data.
+    pub(crate) fn cuda_rollback_state(
+        &mut self,
+        state: (Option<MxArray>, usize, usize),
+        in_place_written: usize,
+    ) {
+        let (buf, len, held) = state;
+        self.buf = buf;
+        self.len = len;
+        self.held = if in_place_written > 0 {
+            held.min(self.cap.saturating_sub(in_place_written))
+        } else {
+            held
+        };
     }
 
     #[cfg(feature = "test-hooks")]

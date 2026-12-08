@@ -1619,6 +1619,18 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         }
     }
 
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn has_open_cursor(&self, seq: SeqId) -> bool {
+        self.cursors.get(&seq).is_some_and(|c| !c.closed)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn cursor_count(&self) -> usize {
+        self.cursors.len()
+    }
+
     fn top_up_all(&mut self, source: &mut dyn Blocks, force: bool) {
         if !force && self.has_read_waiters() {
             return;

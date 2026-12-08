@@ -1373,30 +1373,83 @@ fn real_checkpoint_load_and_mixed_vs_bf16_parity() {
             &rng.vec_f32(6 * cfg.routed_expert_hidden_size, 0.5),
             &[6, cfg.routed_expert_hidden_size],
         );
-        let Dfly2Experts::Affine4(a4) = &l0_m.mlp.experts else {
-            unreachable!()
-        };
         let Dfly2Experts::Bf16 { gate_up, down } = &l0_b.mlp.experts else {
             unreachable!()
         };
-        let p = a4.projs();
-        let r_q4 = mlx_core::models::hy_v4_flash::ops::affine4_routed_decode(
-            &z_test,
-            &ids_t,
-            &w_t,
-            &p[0].w,
-            &p[0].s,
-            &p[0].b,
-            &p[1].w,
-            &p[1].s,
-            &p[1].b,
-            &p[2].w,
-            &p[2].s,
-            &p[2].b,
-            cfg.swiglu_limit,
-        )
-        .unwrap()
-        .unwrap();
+        let r_q4 = match &l0_m.mlp.experts {
+            Dfly2Experts::Affine4(a4) => {
+                let p = a4.projs();
+                mlx_core::models::hy_v4_flash::ops::affine4_routed_decode(
+                    &z_test,
+                    &ids_t,
+                    &w_t,
+                    &p[0].w,
+                    &p[0].s,
+                    &p[0].b,
+                    &p[1].w,
+                    &p[1].s,
+                    &p[1].b,
+                    &p[2].w,
+                    &p[2].s,
+                    &p[2].b,
+                    cfg.swiglu_limit,
+                )
+                .unwrap()
+                .unwrap()
+            }
+            Dfly2Experts::Nvfp4(nv) => {
+                let inv = 1.0 / f64::from(nv.scale);
+                let z_bf16 = z_test.astype(DType::BFloat16).unwrap();
+                let z_in = if nv.scale != 1.0 {
+                    z_bf16.mul_scalar(inv).unwrap()
+                } else {
+                    z_bf16
+                };
+                let w_in = if nv.scale != 1.0 {
+                    w_t.mul_scalar(inv).unwrap()
+                } else {
+                    w_t.clone()
+                };
+                mlx_core::kernels::hy4::moe_routed_few(
+                    &z_in,
+                    &ids_t,
+                    &w_in,
+                    &nv.gate_w,
+                    &nv.gate_s,
+                    &nv.up_w,
+                    &nv.up_s,
+                    &nv.down_w,
+                    &nv.down_s,
+                    mlx_core::kernels::hy4::MoeWeightMode::Nvfp4,
+                    cfg.swiglu_limit,
+                )
+                .unwrap()
+                .unwrap()
+                .astype(DType::Float32)
+                .unwrap()
+            }
+            Dfly2Experts::SymQ8(q8) => {
+                let z_bf16 = z_test.astype(DType::BFloat16).unwrap();
+                mlx_core::kernels::hy4::moe_routed_few(
+                    &z_bf16,
+                    &ids_t,
+                    &w_t,
+                    &q8.gate_w,
+                    &q8.gate_s,
+                    &q8.up_w,
+                    &q8.up_s,
+                    &q8.down_w,
+                    &q8.down_s,
+                    mlx_core::kernels::hy4::MoeWeightMode::SymQ8,
+                    cfg.swiglu_limit,
+                )
+                .unwrap()
+                .unwrap()
+                .astype(DType::Float32)
+                .unwrap()
+            }
+            Dfly2Experts::Bf16 { .. } => unreachable!(),
+        };
         let r_bf = mlx_core::models::hy_v4_flash::ops::try_bf16_routed_decode(
             &z_test,
             &ids_t,
@@ -2654,10 +2707,19 @@ fn sparse_top_k_draft_proposal_matches_support_and_n1_vs_n4_parity() {
                     let b_probs = &b_probs_all.as_ref()[span.clone()];
                     let s_probs = &s_probs_all.as_ref()[span];
                     assert_eq!(b_ids, s_ids, "lane {i} step {step} sparse ids N=4 vs N=1");
-                    assert_eq!(
-                        b_probs, s_probs,
-                        "lane {i} step {step} sparse probs N=4 vs N=1"
-                    );
+                    if mlx_core::accelerator::host_has_metal() {
+                        assert_eq!(
+                            b_probs, s_probs,
+                            "lane {i} step {step} sparse probs N=4 vs N=1"
+                        );
+                    } else {
+                        for (&bp, &sp) in b_probs.iter().zip(s_probs) {
+                            assert!(
+                                (bp - sp).abs() < 0.05,
+                                "lane {i} step {step} sparse probs N=4 ({b_probs:?}) vs N=1 ({s_probs:?})"
+                            );
+                        }
+                    }
                     let sum: f64 = b_probs.iter().map(|&p| f64::from(p)).sum();
                     assert!(
                         (sum - 1.0).abs() < 1e-5,

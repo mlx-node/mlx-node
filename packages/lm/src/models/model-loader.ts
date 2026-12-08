@@ -227,14 +227,15 @@ function requireFamilyData(modelType: ModelType) {
  * Whether automatic draft companion discovery is supported for `modelType` on
  * the active native backend (Metal supports dense, MoE, Inkling2,
  * Qwen3.8-Flash-Next, and Hy4-flash DFly2-B6; CUDA supports dense
- * Qwen3.5/Qwen3.8, Inkling2, and Qwen3.8-Flash-Next; CPU disables auto-draft).
+ * Qwen3.5/Qwen3.8, Inkling2, Qwen3.8-Flash-Next, and Hy4-flash DFly2-B6;
+ * CPU disables auto-draft).
  */
 export function supportsAutomaticDFlash2(modelType: ModelType): boolean {
   const caps = getRuntimeCapabilities();
   if (modelType === 'qwen3_5') return caps.supportsDenseDflash2;
   if (modelType === 'qwen3_5_moe') return caps.supportsMoeDflash2;
   if (modelType === 'inkling2') return caps.backend === 'metal' || caps.backend === 'cuda';
-  if (modelType === 'hy_v4_flash') return caps.backend === 'metal';
+  if (modelType === 'hy_v4_flash') return caps.backend === 'metal' || caps.backend === 'cuda';
   if (modelType === 'qwen4_exp') return caps.backend === 'metal' || caps.backend === 'cuda';
   return caps.backend === 'metal';
 }

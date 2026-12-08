@@ -22,12 +22,18 @@ use napi::{Error, Result};
 
 use super::config::Dfly2Config;
 use super::weights::{
-    Dfly2AttnWeights, Dfly2Experts, Dfly2LayerWeights, Dfly2MoeWeights, Dfly2Weights,
+    Dfly2AttnWeights, Dfly2Experts, Dfly2LayerWeights, Dfly2MoeWeights, Dfly2Weights, Nvfp4Experts,
+    SymQ8Experts,
 };
 use crate::array::{DType, MxArray};
 use crate::cache_limit::{CacheLimitGuard, coordinator};
+use crate::kernels::hy4::{self, LmHeadWeightMode, MoeWeightMode, Nvfp4PrefillMode};
+use crate::kernels::linear;
 use crate::models::hy_v4_flash::attention::grouped_mm_t_mgh_out_for;
 use crate::models::hy_v4_flash::config::MoeConfig;
+use crate::models::hy_v4_flash::cuda_forward::{
+    cuda_fast_enabled, cuda_grouped_q8, cuda_linear_bf16,
+};
 use crate::models::hy_v4_flash::model::head_rows_for;
 use crate::models::hy_v4_flash::moe::{RowKind, qlinear_for};
 use crate::models::hy_v4_flash::mtp::build_draft_head;
@@ -41,7 +47,7 @@ use crate::models::hy_v4_flash::sparse::{
 };
 use crate::models::hy_v4_flash::stats;
 use crate::models::hy_v4_flash::weights::Dense;
-use crate::models::moe_common::inv_freqs;
+use crate::models::moe_common::{Weight, inv_freqs};
 use crate::nn::Activations;
 
 fn bad(msg: impl std::fmt::Display) -> Error {
@@ -127,6 +133,84 @@ impl Dfly2LaneProposal {
     }
 }
 
+/// Precomputed GPU-resident CUDA metadata for [`Dfly2DraftModel`].
+struct Dfly2CudaCache {
+    /// Precomputed GPU-resident RoPE inverse frequencies `[rope_dim / 2]` F32.
+    inv_freq: MxArray,
+    /// Per-layer GPU-resident BF16 router weights `[E, D]`.
+    router_w_bf16: Vec<MxArray>,
+    /// Pre-sliced `ac.block_gate_bias[:, s]` (`[H]` F32) for `s in 1..block_size` (index `s - 1`).
+    acorr_gate_bias: Vec<MxArray>,
+    /// Pre-sliced reversed `ac.block_rel_bias[:, s - k]` (`[H, s + 1]` F32)
+    /// for `s in 1..block_size` (index `s - 1`).
+    acorr_rel_bias: Vec<MxArray>,
+}
+
+impl Dfly2CudaCache {
+    fn build(weights: &Dfly2Weights) -> Result<Option<Self>> {
+        if !hy4::available() || crate::accelerator::host_has_metal() {
+            return Ok(None);
+        }
+        let cfg = &weights.cfg;
+        let inv = inv_freqs(cfg.qk_rope_head_dim, cfg.rope_theta, None);
+        let mut inv_freq = MxArray::from_float32(&inv, &[inv.len() as i64])?;
+
+        let mut router_w_bf16 = Vec::with_capacity(weights.layers.len());
+        for layer in &weights.layers {
+            let rw = match &layer.mlp.gate {
+                Dense::Array(a) if a.dtype()? == DType::BFloat16 => a.clone(),
+                Dense::Array(a) => a.astype(DType::BFloat16)?,
+                other => other.f32()?.astype(DType::BFloat16)?,
+            };
+            router_w_bf16.push(rw);
+        }
+
+        let ac = &weights.hidden_correction.attention;
+        let h_i = cfg.num_attention_heads as i64;
+        let mut acorr_gate_bias = Vec::with_capacity(cfg.block_size.saturating_sub(1));
+        let mut acorr_rel_bias = Vec::with_capacity(cfg.block_size.saturating_sub(1));
+        for s in 1..cfg.block_size {
+            let s_i = s as i64;
+            let gb = ac
+                .block_gate_bias
+                .slice(&[0, s_i], &[h_i, s_i + 1])?
+                .reshape(&[h_i])?;
+            let rev_idx_v: Vec<i32> = (0..=s as i32).rev().collect();
+            let rev_idx = MxArray::from_int32(&rev_idx_v, &[s_i + 1])?;
+            let rb = ac.block_rel_bias.take(&rev_idx, 1)?;
+            acorr_gate_bias.push(gb);
+            acorr_rel_bias.push(rb);
+        }
+
+        {
+            let mut pending: Vec<&MxArray> =
+                Vec::with_capacity(1 + router_w_bf16.len() + acorr_gate_bias.len() * 2);
+            pending.push(&inv_freq);
+            pending.extend(router_w_bf16.iter());
+            pending.extend(acorr_gate_bias.iter());
+            pending.extend(acorr_rel_bias.iter());
+            MxArray::eval_arrays_with_context(&pending, "hy_v4_flash dfly2 cuda cache build")?;
+        }
+        inv_freq.promote_cuda_device()?;
+        for rw in &mut router_w_bf16 {
+            rw.promote_cuda_device()?;
+        }
+        for gb in &mut acorr_gate_bias {
+            gb.promote_cuda_device()?;
+        }
+        for rb in &mut acorr_rel_bias {
+            rb.promote_cuda_device()?;
+        }
+
+        Ok(Some(Self {
+            inv_freq,
+            router_w_bf16,
+            acorr_gate_bias,
+            acorr_rel_bias,
+        }))
+    }
+}
+
 /// Loaded DFly2-B6 draft model ready for single- or multi-lane proposals.
 pub struct Dfly2DraftModel {
     weights: Dfly2Weights,
@@ -135,6 +219,7 @@ pub struct Dfly2DraftModel {
     draft_head: Option<Dense>,
     draft_head_bytes: u64,
     _draft_head_guard: Option<CacheLimitGuard>,
+    cuda_cache: Option<Dfly2CudaCache>,
 }
 
 /// Row-invariant F32 linear projection for `1 <= M <= 32`:
@@ -356,6 +441,571 @@ fn affine4_routed_fallback(
         .sum(Some(&[1]), Some(false))
 }
 
+/// Dequantizes NVFP4 g16 `(w, scales)` directly into Float32 for eager reference fallback.
+fn dequantize_nvfp4_f32(w: &MxArray, scales: &MxArray) -> Result<MxArray> {
+    // SAFETY: live array handles owned by this call; biases is null for NVFP4.
+    let h = unsafe {
+        mlx_sys::mlx_dequantize(
+            w.as_raw_ptr(),
+            scales.as_raw_ptr(),
+            std::ptr::null_mut(),
+            16,
+            4,
+            DType::Float32 as i32,
+            c"nvfp4".as_ptr(),
+        )
+    };
+    MxArray::from_handle(h, "hy_v4_flash dfly2 nvfp4 dequant")
+}
+
+/// Eager FP32 fallback for routed `Nvfp4Experts` (used when `MLX_HY4_CUDA_FAST=0`
+/// for A/B parity testing on the exact same loaded `Dfly2Weights`).
+fn nvfp4_routed_fallback(
+    z: &MxArray,
+    ids: &MxArray,
+    weights: &MxArray,
+    nv: &Nvfp4Experts,
+    limit: f32,
+) -> Result<MxArray> {
+    if !nv.scale.is_finite() || nv.scale <= 0.0 {
+        return Err(bad(format!("invalid Nvfp4Experts scale {}", nv.scale)));
+    }
+    let m = z.shape_at(0)?;
+    let lat = z.shape_at(1)?;
+    let top = ids.shape_at(1)?;
+    let ff = nv.gate_w.shape_at(1)?;
+    let inv_scale = 1.0 / f64::from(nv.scale);
+    let zf = if z.dtype()? == DType::Float32 {
+        z.clone()
+    } else {
+        z.astype(DType::Float32)?
+    };
+    let zf = if nv.scale != 1.0 {
+        zf.mul_scalar(inv_scale)?
+    } else {
+        zf
+    };
+    let scaled_weights = if nv.scale != 1.0 {
+        weights.mul_scalar(inv_scale)?
+    } else {
+        weights.clone()
+    };
+    let z_row = zf.reshape(&[m, 1, lat])?;
+    let mut acc: Option<MxArray> = None;
+    for t in 0..top {
+        let ids_t = ids.slice(&[0, t], &[m, t + 1])?.reshape(&[m])?;
+        let w_t = scaled_weights.slice(&[0, t], &[m, t + 1])?; // [M, 1]
+        let gw = dequantize_nvfp4_f32(&nv.gate_w.take(&ids_t, 0)?, &nv.gate_s.take(&ids_t, 0)?)?;
+        let uw = dequantize_nvfp4_f32(&nv.up_w.take(&ids_t, 0)?, &nv.up_s.take(&ids_t, 0)?)?;
+        let dw = dequantize_nvfp4_f32(&nv.down_w.take(&ids_t, 0)?, &nv.down_s.take(&ids_t, 0)?)?;
+        let g = z_row
+            .matmul(&gw.transpose(Some(&[0, 2, 1]))?)?
+            .reshape(&[m, ff])?;
+        let u = z_row
+            .matmul(&uw.transpose(Some(&[0, 2, 1]))?)?
+            .reshape(&[m, ff])?;
+        let act = swiglu_clamped_fallback(&g, &u, limit)?.reshape(&[m, 1, ff])?;
+        let out_t = act
+            .matmul(&dw.transpose(Some(&[0, 2, 1]))?)?
+            .reshape(&[m, lat])?
+            .mul(&w_t)?;
+        acc = Some(match acc {
+            None => out_t,
+            Some(prev) => prev.add(&out_t)?,
+        });
+    }
+    acc.ok_or_else(|| bad("nvfp4_routed_fallback called with top_k == 0"))
+}
+
+/// Dequantizes SymQ8 g32 `(w, scales)` directly into Float32 for eager reference fallback
+/// (derived bias `-128 * scale` matching `Dense::SymQ8`).
+fn dequantize_symq8_f32(w: &MxArray, scales: &MxArray) -> Result<MxArray> {
+    let s = scales.astype(DType::Float32)?;
+    let b = s.mul_scalar(-128.0)?;
+    // SAFETY: live array handles owned by this call.
+    let h = unsafe {
+        mlx_sys::mlx_dequantize(
+            w.as_raw_ptr(),
+            s.as_raw_ptr(),
+            b.as_raw_ptr(),
+            32,
+            8,
+            -1,
+            c"affine".as_ptr(),
+        )
+    };
+    MxArray::from_handle(h, "hy_v4_flash dfly2 symq8 dequant")
+}
+
+/// Eager FP32 fallback for routed `SymQ8Experts` (used when `MLX_HY4_CUDA_FAST=0`
+/// for A/B parity testing on the exact same loaded `Dfly2Weights`).
+fn symq8_routed_fallback(
+    z: &MxArray,
+    ids: &MxArray,
+    weights: &MxArray,
+    q8: &SymQ8Experts,
+    limit: f32,
+) -> Result<MxArray> {
+    let m = z.shape_at(0)?;
+    let lat = z.shape_at(1)?;
+    let top = ids.shape_at(1)?;
+    let ff = q8.gate_w.shape_at(1)?;
+    let zf = if z.dtype()? == DType::Float32 {
+        z.clone()
+    } else {
+        z.astype(DType::Float32)?
+    };
+    let z_row = zf.reshape(&[m, 1, lat])?;
+    let mut acc: Option<MxArray> = None;
+    for t in 0..top {
+        let ids_t = ids.slice(&[0, t], &[m, t + 1])?.reshape(&[m])?;
+        let w_t = weights.slice(&[0, t], &[m, t + 1])?; // [M, 1]
+        let gw = dequantize_symq8_f32(&q8.gate_w.take(&ids_t, 0)?, &q8.gate_s.take(&ids_t, 0)?)?;
+        let uw = dequantize_symq8_f32(&q8.up_w.take(&ids_t, 0)?, &q8.up_s.take(&ids_t, 0)?)?;
+        let dw = dequantize_symq8_f32(&q8.down_w.take(&ids_t, 0)?, &q8.down_s.take(&ids_t, 0)?)?;
+        let g = z_row
+            .matmul(&gw.transpose(Some(&[0, 2, 1]))?)?
+            .reshape(&[m, ff])?;
+        let u = z_row
+            .matmul(&uw.transpose(Some(&[0, 2, 1]))?)?
+            .reshape(&[m, ff])?;
+        let act = swiglu_clamped_fallback(&g, &u, limit)?.reshape(&[m, 1, ff])?;
+        let out_t = act
+            .matmul(&dw.transpose(Some(&[0, 2, 1]))?)?
+            .reshape(&[m, lat])?
+            .mul(&w_t)?;
+        acc = Some(match acc {
+            None => out_t,
+            Some(prev) => prev.add(&out_t)?,
+        });
+    }
+    acc.ok_or_else(|| bad("symq8_routed_fallback called with top_k == 0"))
+}
+
+#[inline]
+fn ensure_bf16(x: &MxArray) -> Result<MxArray> {
+    if x.dtype()? == DType::BFloat16 {
+        Ok(x.clone())
+    } else {
+        x.astype(DType::BFloat16)
+    }
+}
+
+fn cuda_rmsnorm_bf16(x_bf16: &MxArray, weight: &MxArray, eps: f32) -> Result<MxArray> {
+    if weight.dtype()? == DType::Float32 {
+        // SAFETY: live BF16 input and F32 weight handles; null signals contract miss.
+        let h = unsafe {
+            mlx_sys::mlx_rmsnorm_precise_f32_cuda(x_bf16.as_raw_ptr(), weight.as_raw_ptr(), eps)
+        };
+        if !h.is_null() {
+            return MxArray::from_handle(h, "hy_v4_flash dfly2 cuda rmsnorm");
+        }
+    }
+    rms_norm(&x_bf16.astype(DType::Float32)?, weight, eps)?.astype(DType::BFloat16)
+}
+
+fn cuda_fused_add_rmsnorm_bf16(
+    x_bf16: &MxArray,
+    res_bf16: &MxArray,
+    weight: &MxArray,
+    eps: f32,
+) -> Result<(MxArray, MxArray)> {
+    if weight.dtype()? == DType::Float32 {
+        let mut h_ptr = std::ptr::null_mut();
+        let mut n_ptr = std::ptr::null_mut();
+        // SAFETY: live BF16 inputs and F32 weight; returns false on contract miss.
+        let ok = unsafe {
+            mlx_sys::mlx_fused_add_rmsnorm_precise_f32_cuda(
+                x_bf16.as_raw_ptr(),
+                res_bf16.as_raw_ptr(),
+                weight.as_raw_ptr(),
+                eps,
+                &mut h_ptr,
+                &mut n_ptr,
+            )
+        };
+        if ok && !h_ptr.is_null() && !n_ptr.is_null() {
+            return Ok((
+                MxArray::from_handle(h_ptr, "hy_v4_flash dfly2 cuda add_rmsnorm_h")?,
+                MxArray::from_handle(n_ptr, "hy_v4_flash dfly2 cuda add_rmsnorm_norm")?,
+            ));
+        }
+    }
+    let h = x_bf16.add(res_bf16)?;
+    let n = cuda_rmsnorm_bf16(&h, weight, eps)?;
+    Ok((h, n))
+}
+
+/// BF16-in / BF16-out dense linear for DFly2 CUDA (`M in 1..=32` uses `affine_bf16_matmul_few`
+/// for `SymQ8`/`Q8`/`Qmm` directly in BF16×Q8 without INT8 activation quantization).
+fn cuda_dfly2_linear(x: &MxArray, dense: &Dense) -> Result<MxArray> {
+    let x_bf16 = ensure_bf16(x)?;
+    let m = x_bf16.shape_at(0)? as usize;
+    if m <= 32 {
+        match dense {
+            Dense::SymQ8 { w, scales } | Dense::Q8 { w, scales } => {
+                if let Some(out) = linear::affine_bf16_matmul_few(&x_bf16, w, scales, None, 32, 8)?
+                {
+                    return Ok(out);
+                }
+            }
+            Dense::Qmm { w, scales, biases } => {
+                if let Some(out) =
+                    linear::affine_bf16_matmul_few(&x_bf16, w, scales, Some(biases), 32, 8)?
+                {
+                    return Ok(out);
+                }
+            }
+            _ => {}
+        }
+    }
+    cuda_linear_bf16(&x_bf16, dense, None, Nvfp4PrefillMode::Auto)
+}
+
+/// Computes `routed_up(routed_lat) + shared_down(sh_act)` in BF16, using the paired
+/// 1-launch `affine_bf16_matmul_few_pair_cuda` kernel whenever shapes & dtypes qualify.
+fn cuda_dfly2_dual_down_add(
+    routed_lat: &MxArray,
+    routed_up: &Dense,
+    sh_act: &MxArray,
+    shared_down: &Dense,
+) -> Result<MxArray> {
+    let m = routed_lat.shape_at(0)? as usize;
+    if m <= 32 {
+        let paired = match (routed_up, shared_down) {
+            (
+                Dense::SymQ8 { w: w0, scales: s0 } | Dense::Q8 { w: w0, scales: s0 },
+                Dense::SymQ8 { w: w1, scales: s1 } | Dense::Q8 { w: w1, scales: s1 },
+            ) => linear::affine_bf16_matmul_few_pair_cuda(
+                routed_lat, w0, s0, None, sh_act, w1, s1, None, 32, 8,
+            )?,
+            (
+                Dense::Qmm {
+                    w: w0,
+                    scales: s0,
+                    biases: b0,
+                },
+                Dense::Qmm {
+                    w: w1,
+                    scales: s1,
+                    biases: b1,
+                },
+            ) => linear::affine_bf16_matmul_few_pair_cuda(
+                routed_lat,
+                w0,
+                s0,
+                Some(b0),
+                sh_act,
+                w1,
+                s1,
+                Some(b1),
+                32,
+                8,
+            )?,
+            _ => None,
+        };
+        if let Some((y_routed, y_shared)) = paired {
+            return y_routed.add(&y_shared);
+        }
+    }
+    let y_routed = cuda_dfly2_linear(routed_lat, routed_up)?;
+    let y_shared = cuda_dfly2_linear(sh_act, shared_down)?;
+    y_routed.add(&y_shared)
+}
+
+/// Zero-DRAM CUDA greedy argmax LM head returning `i32 [N]` when supported by `lm_head`.
+fn cuda_dfly2_lm_head_greedy_argmax(h_bf16: &MxArray, head: &Dense) -> Result<Option<MxArray>> {
+    match head {
+        Dense::Nvfp4 { w, scales } => {
+            Ok(
+                hy4::lm_head_greedy_argmax(h_bf16, w, Some(scales), LmHeadWeightMode::Nvfp4)?
+                    .map(|(ids, _)| ids),
+            )
+        }
+        Dense::SymQ8 { w, scales } | Dense::Q8 { w, scales } => {
+            Ok(
+                hy4::lm_head_greedy_argmax(h_bf16, w, Some(scales), LmHeadWeightMode::SymQ8)?
+                    .map(|(ids, _)| ids),
+            )
+        }
+        Dense::Array(w) if w.dtype()? == DType::BFloat16 => {
+            Ok(
+                hy4::lm_head_greedy_argmax(h_bf16, w, None, LmHeadWeightMode::Bf16)?
+                    .map(|(ids, _)| ids),
+            )
+        }
+        _ => Ok(None),
+    }
+}
+
+/// CUDA LM head returning `f32 [N, vocab]` logits (uses `affine_q4_g64_matmul_few` for `Qmm4`
+/// and `hy4::lm_head_logits` for `Nvfp4`/`SymQ8`/`Bf16`).
+fn cuda_dfly2_lm_head_f32(h_bf16: &MxArray, head: &Dense) -> Result<MxArray> {
+    let m = h_bf16.shape_at(0)? as usize;
+    match head {
+        Dense::Nvfp4 { w, scales } => {
+            if let Some(out) =
+                hy4::lm_head_logits(h_bf16, w, Some(scales), LmHeadWeightMode::Nvfp4)?
+            {
+                return Ok(out);
+            }
+        }
+        Dense::SymQ8 { w, scales } | Dense::Q8 { w, scales } => {
+            if let Some(out) =
+                hy4::lm_head_logits(h_bf16, w, Some(scales), LmHeadWeightMode::SymQ8)?
+            {
+                return Ok(out);
+            }
+        }
+        Dense::Array(w) if w.dtype()? == DType::BFloat16 => {
+            if let Some(out) = hy4::lm_head_logits(h_bf16, w, None, LmHeadWeightMode::Bf16)? {
+                return Ok(out);
+            }
+        }
+        Dense::Qmm4 { w, scales, biases } if m <= 8 => {
+            if let Some(out) = linear::affine_q4_g64_matmul_few(h_bf16, w, scales, biases)? {
+                return out.astype(DType::Float32);
+            }
+        }
+        _ => {}
+    }
+    head_rows_for(&h_bf16.astype(DType::Float32)?, head, RowKind::Decode)
+}
+
+/// Builds a shared batched `[N, kmax]` i32 index table (padded with `-1` for shorter
+/// or empty lanes) when all active lanes with target KV share the same underlying buffer(s).
+fn build_batched_target_kv<'a>(
+    lanes: &[Dfly2LaneInput<'a>],
+    active: &[usize],
+    layer_idx: usize,
+    require_cache_len_pos: bool,
+) -> Result<SharedAcorrCtx<'a>> {
+    let n_lanes = active.len();
+    let mut lane_entries: Vec<Option<(KeyRows<'a>, &'a MxArray, i64)>> =
+        Vec::with_capacity(n_lanes);
+    let mut first_keys: Option<KeyRows<'a>> = None;
+    let mut all_same_keys = true;
+    let mut max_kmax = 0i64;
+    for &orig_idx in active {
+        let lane = &lanes[orig_idx];
+        match lane.target_kv[layer_idx] {
+            TargetLayerKv::Present { keys, topk }
+                if (!require_cache_len_pos || lane.cache_len > 0) =>
+            {
+                let kmax_j = topk.shape_at(1)?;
+                if kmax_j > 0 {
+                    if let Some(fk) = first_keys {
+                        if !key_rows_same(fk, keys) {
+                            all_same_keys = false;
+                        }
+                    } else {
+                        first_keys = Some(keys);
+                    }
+                    max_kmax = max_kmax.max(kmax_j);
+                    lane_entries.push(Some((keys, topk, kmax_j)));
+                } else {
+                    lane_entries.push(None);
+                }
+            }
+            _ => lane_entries.push(None),
+        }
+    }
+    match first_keys {
+        None => Ok(SharedAcorrCtx::AllEmpty),
+        Some(keys) if all_same_keys => {
+            let mut idx_rows: Vec<MxArray> = Vec::with_capacity(n_lanes);
+            for entry in lane_entries {
+                match entry {
+                    Some((_, topk, kmax_j)) => {
+                        let row = topk_last_row(topk)?;
+                        let row_i32 = if row.dtype()? == DType::Int32 {
+                            row
+                        } else {
+                            row.astype(DType::Int32)?
+                        };
+                        if kmax_j < max_kmax {
+                            let pad_len = (max_kmax - kmax_j) as usize;
+                            let pad =
+                                MxArray::from_int32(&vec![-1i32; pad_len], &[1, pad_len as i64])?;
+                            idx_rows.push(MxArray::concatenate(&row_i32, &pad, 1)?);
+                        } else {
+                            idx_rows.push(row_i32);
+                        }
+                    }
+                    None => {
+                        idx_rows.push(MxArray::from_int32(
+                            &vec![-1i32; max_kmax as usize],
+                            &[1, max_kmax],
+                        )?);
+                    }
+                }
+            }
+            let idx = if n_lanes == 1 {
+                idx_rows.swap_remove(0)
+            } else {
+                MxArray::concatenate_many(idx_rows.iter().collect(), Some(0))?
+            };
+            Ok(SharedAcorrCtx::Shared { keys, idx })
+        }
+        Some(_) => Ok(SharedAcorrCtx::PerLane),
+    }
+}
+
+/// Calls `hy4::dfly2_mla_attn` for optional `Whole` or `Split` target KV,
+/// retrying once with contiguous copies if a synthetic test passes strided `Split` slices.
+#[allow(clippy::too_many_arguments)]
+fn call_dfly2_mla_attn_cuda(
+    q: &MxArray,
+    target: Option<(KeyRows<'_>, &MxArray)>,
+    blk_kv: &MxArray,
+    sink: &MxArray,
+    n_lanes: i32,
+    block_size: i32,
+    causal_block: bool,
+    scale: f32,
+) -> Result<MxArray> {
+    let out = match target {
+        None => hy4::dfly2_mla_attn(
+            q,
+            None,
+            None,
+            None,
+            blk_kv,
+            sink,
+            n_lanes,
+            block_size,
+            false,
+            causal_block,
+            scale,
+        )?,
+        Some((KeyRows::Whole(k0), idx)) => hy4::dfly2_mla_attn(
+            q,
+            Some(k0),
+            None,
+            Some(idx),
+            blk_kv,
+            sink,
+            n_lanes,
+            block_size,
+            false,
+            causal_block,
+            scale,
+        )?,
+        Some((KeyRows::Split(k0, k1), idx)) => match hy4::dfly2_mla_attn(
+            q,
+            Some(k0),
+            Some(k1),
+            Some(idx),
+            blk_kv,
+            sink,
+            n_lanes,
+            block_size,
+            true,
+            causal_block,
+            scale,
+        )? {
+            Some(r) => Some(r),
+            None => {
+                let c0 = k0.deep_copy()?;
+                let c1 = k1.deep_copy()?;
+                hy4::dfly2_mla_attn(
+                    q,
+                    Some(&c0),
+                    Some(&c1),
+                    Some(idx),
+                    blk_kv,
+                    sink,
+                    n_lanes,
+                    block_size,
+                    true,
+                    causal_block,
+                    scale,
+                )?
+            }
+        },
+    };
+    out.ok_or_else(|| bad("hy4::dfly2_mla_attn CUDA kernel declined input"))
+}
+
+/// Calls `hy4::dfly2_acorr_attend` for optional `Whole` or `Split` target KV,
+/// retrying once with contiguous copies if a synthetic test passes strided `Split` slices.
+#[allow(clippy::too_many_arguments)]
+fn call_dfly2_acorr_attend_cuda(
+    q: &MxArray,
+    target: Option<(KeyRows<'_>, &MxArray)>,
+    blk_kv: &MxArray,
+    gate_lin: &MxArray,
+    gate_bias: &MxArray,
+    rel_bias: &MxArray,
+    ctx_sink: &MxArray,
+    blk_sink: &MxArray,
+    n_lanes: i32,
+    s_len: i32,
+    scale: f32,
+) -> Result<MxArray> {
+    let out = match target {
+        None => hy4::dfly2_acorr_attend(
+            q, None, None, None, blk_kv, gate_lin, gate_bias, rel_bias, None, blk_sink, n_lanes,
+            s_len, false, scale,
+        )?,
+        Some((KeyRows::Whole(k0), idx)) => hy4::dfly2_acorr_attend(
+            q,
+            Some(k0),
+            None,
+            Some(idx),
+            blk_kv,
+            gate_lin,
+            gate_bias,
+            rel_bias,
+            Some(ctx_sink),
+            blk_sink,
+            n_lanes,
+            s_len,
+            false,
+            scale,
+        )?,
+        Some((KeyRows::Split(k0, k1), idx)) => match hy4::dfly2_acorr_attend(
+            q,
+            Some(k0),
+            Some(k1),
+            Some(idx),
+            blk_kv,
+            gate_lin,
+            gate_bias,
+            rel_bias,
+            Some(ctx_sink),
+            blk_sink,
+            n_lanes,
+            s_len,
+            true,
+            scale,
+        )? {
+            Some(r) => Some(r),
+            None => {
+                let c0 = k0.deep_copy()?;
+                let c1 = k1.deep_copy()?;
+                hy4::dfly2_acorr_attend(
+                    q,
+                    Some(&c0),
+                    Some(&c1),
+                    Some(idx),
+                    blk_kv,
+                    gate_lin,
+                    gate_bias,
+                    rel_bias,
+                    Some(ctx_sink),
+                    blk_sink,
+                    n_lanes,
+                    s_len,
+                    true,
+                    scale,
+                )?
+            }
+        },
+    };
+    out.ok_or_else(|| bad("hy4::dfly2_acorr_attend CUDA kernel declined input"))
+}
+
 #[cfg(feature = "test-hooks")]
 fn bf16_routed_fallback(
     z: &MxArray,
@@ -428,6 +1078,7 @@ impl Dfly2DraftModel {
         let draft_head_bytes = draft_head.as_ref().map_or(0, |h| h.nbytes() as u64);
         let draft_head_guard =
             (draft_head_bytes > 0).then(|| coordinator().register(draft_head_bytes));
+        let cuda_cache = Dfly2CudaCache::build(&weights)?;
         Ok(Self {
             weights,
             inv_freqs,
@@ -435,7 +1086,74 @@ impl Dfly2DraftModel {
             draft_head,
             draft_head_bytes,
             _draft_head_guard: draft_head_guard,
+            cuda_cache,
         })
+    }
+
+    fn can_run_dfly2_cuda(&self, lanes: &[Dfly2LaneInput<'_>], active: &[usize]) -> bool {
+        if self.cuda_cache.is_none() || !cuda_fast_enabled() || crate::accelerator::host_has_metal()
+        {
+            return false;
+        }
+        let cfg = &self.weights.cfg;
+        let active_count = active.len();
+        if !(1..=8).contains(&active_count)
+            || !(2..=8).contains(&cfg.block_size)
+            || active_count * cfg.block_size > 32
+        {
+            return false;
+        }
+        if cfg.num_attention_heads != 32
+            || cfg.kv_lora_rank != 512
+            || cfg.qk_rope_head_dim != 64
+            || cfg.qk_nope_head_dim != 192
+            || cfg.v_head_dim != 256
+        {
+            return false;
+        }
+        if cfg.hidden_size < 32
+            || !cfg.hidden_size.is_multiple_of(32)
+            || cfg.routed_expert_hidden_size < 64
+            || !cfg.routed_expert_hidden_size.is_multiple_of(64)
+            || cfg.moe_intermediate_size < 64
+            || !cfg.moe_intermediate_size.is_multiple_of(64)
+            || cfg.num_experts == 0
+            || cfg.num_experts > 512
+            || cfg.num_experts_per_tok == 0
+            || cfg.num_experts_per_tok > 16
+            || cfg.num_experts_per_tok > cfg.num_experts
+        {
+            return false;
+        }
+        if !self.weights.layers.iter().all(|l| {
+            matches!(
+                l.mlp.experts,
+                Dfly2Experts::Nvfp4(_) | Dfly2Experts::SymQ8(_)
+            )
+        }) {
+            return false;
+        }
+        for &orig_idx in active {
+            let lane = &lanes[orig_idx];
+            for tkv in lane.target_kv {
+                if let TargetLayerKv::Present { keys, topk } = *tkv {
+                    if topk.shape_at(0).ok() != Some(1) {
+                        return false;
+                    }
+                    let kv_f16 = match keys {
+                        KeyRows::Whole(k) => k.dtype().ok() == Some(DType::Float16),
+                        KeyRows::Split(k0, k1) => {
+                            k0.dtype().ok() == Some(DType::Float16)
+                                && k1.dtype().ok() == Some(DType::Float16)
+                        }
+                    };
+                    if !kv_f16 {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     pub fn cfg(&self) -> &Dfly2Config {
@@ -594,6 +1312,16 @@ impl Dfly2DraftModel {
         max_possible: usize,
         keep_trace: bool,
     ) -> Result<(Vec<Dfly2LaneProposal>, Option<Dfly2ForwardTrace>)> {
+        if self.can_run_dfly2_cuda(lanes, active) {
+            return self.run_active_chunk_cuda(
+                token_embd,
+                target_output,
+                lanes,
+                active,
+                max_possible,
+                keep_trace,
+            );
+        }
         let cfg = &self.weights.cfg;
         let w = &self.weights;
         let n_lanes = active.len();
@@ -1671,6 +2399,12 @@ impl Dfly2DraftModel {
                     affine4_routed_fallback(&z, &topk_idx, &topk_w, a, cfg.swiglu_limit)?
                 }
             }
+            Dfly2Experts::Nvfp4(nv) => {
+                nvfp4_routed_fallback(&z, &topk_idx, &topk_w, nv, cfg.swiglu_limit)?
+            }
+            Dfly2Experts::SymQ8(q8) => {
+                symq8_routed_fallback(&z, &topk_idx, &topk_w, q8, cfg.swiglu_limit)?
+            }
             #[cfg(feature = "test-hooks")]
             Dfly2Experts::Bf16 { gate_up, down } => {
                 if m_i <= 32
@@ -1727,5 +2461,959 @@ impl Dfly2DraftModel {
         };
 
         rms_norm(&combined, &moe.combine_output_norm, eps)
+    }
+
+    /// Fully fused BF16 CUDA fast path for `1 <= N <= 8`, `N * B <= 32` (`D_v=512, D_qk=576`).
+    /// Keeps all intermediate activations in BF16 with FP32 kernel accumulation and a single
+    /// GPU sync across the entire 3-layer backbone + all sequential correction slots.
+    #[allow(clippy::too_many_arguments)]
+    fn run_active_chunk_cuda(
+        &self,
+        token_embd: &Dense,
+        target_output: &Dense,
+        lanes: &mut [Dfly2LaneInput<'_>],
+        active: &[usize],
+        max_possible: usize,
+        keep_trace: bool,
+    ) -> Result<(Vec<Dfly2LaneProposal>, Option<Dfly2ForwardTrace>)> {
+        let cuda_cache = self
+            .cuda_cache
+            .as_ref()
+            .ok_or_else(|| bad("missing Dfly2CudaCache"))?;
+        let cfg = &self.weights.cfg;
+        let w = &self.weights;
+        let n_lanes = active.len();
+        let n_i = n_lanes as i64;
+        let b_sz = cfg.block_size;
+        let b_i = b_sz as i64;
+        let m_i = n_i * b_i;
+        let d_i = cfg.hidden_size as i64;
+        let h_i = cfg.num_attention_heads as i64;
+        let q_lora_i = cfg.q_lora_rank as i64;
+        let kv_row_i = cfg.kv_row() as i64;
+        let qk_nope_i = cfg.qk_nope_head_dim as i64;
+        let qk_i = cfg.head_dim_qk() as i64;
+        let v_head_i = cfg.v_head_dim as i64;
+        let hc_inter_i = cfg.hidden_correction_intermediate_size as i64;
+        let q_lora_i32 = cfg.q_lora_rank as i32;
+        let kv_lora_i32 = cfg.kv_lora_rank as i32;
+        let rd_i32 = cfg.qk_rope_head_dim as i32;
+        let eps = cfg.rms_norm_eps;
+        let scale = cfg.attn_scale();
+
+        let caps: Vec<usize> = active
+            .iter()
+            .map(|&idx| lanes[idx].max_drafts.min(max_possible))
+            .collect();
+        let max_cap = caps.iter().copied().max().unwrap_or(0);
+        let anchors: Vec<u32> = active.iter().map(|&idx| lanes[idx].anchor).collect();
+        let lane_positions: Vec<u64> = active.iter().map(|&idx| lanes[idx].rope_pos).collect();
+
+        // 1. Stacked [N * B] token embeddings -> BF16 [N*B, D] and i64 RoPE positions.
+        let mut stacked_ids = Vec::with_capacity(n_lanes * b_sz);
+        let mut stacked_pos_i64_v = Vec::with_capacity(n_lanes * b_sz);
+        for (&anchor, &pos) in anchors.iter().zip(&lane_positions) {
+            stacked_ids.push(anchor);
+            stacked_pos_i64_v.push(pos as i64);
+            for off in 1..b_sz {
+                stacked_ids.push(cfg.mask_token_id);
+                stacked_pos_i64_v.push((pos + off as u64) as i64);
+            }
+        }
+        let stacked_ids_arr = MxArray::from_uint32(&stacked_ids, &[m_i])?;
+        let stacked_pos_i64 = MxArray::from_int64(&stacked_pos_i64_v, &[m_i])?;
+        let emb_all = ensure_bf16(&token_embd.rows(&stacked_ids_arr)?)?; // [N*B, D] BF16
+        let emb_3d = emb_all.reshape(&[n_i, b_i, d_i])?;
+        let anchor_emb = emb_3d
+            .slice(&[0, 0, 0], &[n_i, 1, d_i])?
+            .reshape(&[n_i, d_i])?; // [N, D] BF16
+
+        // 2. Slot-0 mtp_fusion (only for lanes with cache_len >= 1; EMBED FIRST, HIDDEN SECOND).
+        let fused_lanes: Vec<usize> = (0..n_lanes)
+            .filter(|&j| lanes[active[j]].cache_len >= 1)
+            .collect();
+        let mut h_flat = if fused_lanes.is_empty() {
+            emb_all
+        } else {
+            let fuse_k = fused_lanes.len();
+            let e_sub = if fuse_k == n_lanes {
+                anchor_emb.clone()
+            } else {
+                let parts: Vec<MxArray> = fused_lanes
+                    .iter()
+                    .map(|&j| anchor_emb.slice(&[j as i64, 0], &[j as i64 + 1, d_i]))
+                    .collect::<Result<_>>()?;
+                MxArray::concatenate_many(parts.iter().collect(), Some(0))?
+            };
+            let h_prev_parts: Vec<MxArray> = fused_lanes
+                .iter()
+                .map(|&j| {
+                    let hp = lanes[active[j]]
+                        .h_prev
+                        .ok_or_else(|| bad("missing h_prev"))?;
+                    ensure_bf16(hp)?.reshape(&[1, d_i])
+                })
+                .collect::<Result<_>>()?;
+            let h_prev_sub = if fuse_k == 1 {
+                h_prev_parts[0].clone()
+            } else {
+                MxArray::concatenate_many(h_prev_parts.iter().collect(), Some(0))?
+            };
+            // EMBED FIRST, HIDDEN SECOND!
+            let eh_cat = hy4::mtp_eh_norm_concat(
+                &e_sub,
+                &h_prev_sub,
+                &w.mtp_fusion.enorm,
+                &w.mtp_fusion.hnorm,
+                eps,
+            )?
+            .ok_or_else(|| bad("hy4::mtp_eh_norm_concat CUDA kernel declined mtp_fusion"))?;
+            let f = cuda_dfly2_linear(&eh_cat, &w.mtp_fusion.eh_proj)?; // [fuse_k, D] BF16
+            // Raw elementwise multiply by F32 mtp_fusion.gate (NO sigmoid/tanh!).
+            let delta = f
+                .astype(DType::Float32)?
+                .mul(&w.mtp_fusion.gate.reshape(&[1, d_i])?)?
+                .astype(DType::BFloat16)?;
+
+            let slot0_new = if fuse_k == n_lanes {
+                anchor_emb.add(&delta)?.reshape(&[n_i, 1, d_i])?
+            } else {
+                let mut rows = Vec::with_capacity(n_lanes);
+                let mut f_cursor = 0i64;
+                for j in 0..n_lanes {
+                    let base_row = anchor_emb.slice(&[j as i64, 0], &[j as i64 + 1, d_i])?;
+                    if lanes[active[j]].cache_len >= 1 {
+                        let d_row = delta.slice(&[f_cursor, 0], &[f_cursor + 1, d_i])?;
+                        f_cursor += 1;
+                        rows.push(base_row.add(&d_row)?);
+                    } else {
+                        rows.push(base_row);
+                    }
+                }
+                MxArray::concatenate_many(rows.iter().collect(), Some(0))?
+                    .reshape(&[n_i, 1, d_i])?
+            };
+            let rest = emb_3d.slice(&[0, 1, 0], &[n_i, b_i, d_i])?;
+            MxArray::concatenate(&slot0_new, &rest, 1)?.reshape(&[m_i, d_i])?
+        };
+
+        // 3 & 4. Backbone layers (Gated MLA + NVFP4 LatentMoE) + fused final `model.norm`.
+        let mut x_normed = cuda_rmsnorm_bf16(&h_flat, &w.layers[0].input_layernorm, eps)?;
+        for (layer_idx, layer) in w.layers.iter().enumerate() {
+            let next_norm_w = if layer_idx + 1 < w.layers.len() {
+                &w.layers[layer_idx + 1].input_layernorm
+            } else {
+                &w.model_norm
+            };
+            let (h_next, next_normed) = self.forward_layer_cuda(
+                cuda_cache,
+                layer,
+                layer_idx,
+                &h_flat,
+                &x_normed,
+                next_norm_w,
+                &stacked_pos_i64,
+                lanes,
+                active,
+            )?;
+            h_flat = h_next;
+            x_normed = next_normed;
+        }
+        let h_3d = x_normed.reshape(&[n_i, b_i, d_i])?; // [N, B, D] BF16
+        let trace_h_3d = keep_trace
+            .then(|| h_3d.astype(DType::Float32))
+            .transpose()?;
+
+        // 5. Slot-0 `block_kv[0]` (NOT sampled). HIDDEN FIRST, EMBED SECOND!
+        let hc = &w.hidden_correction;
+        let ac = &hc.attention;
+        let acorr_src = cfg.attentive_correction_source_layer;
+        let lm_head = self.draft_head.as_ref().unwrap_or(target_output);
+
+        let h_0 = h_3d
+            .slice(&[0, 0, 0], &[n_i, 1, d_i])?
+            .reshape(&[n_i, d_i])?;
+        let z_0 = hy4::mtp_eh_norm_concat(&h_0, &anchor_emb, &hc.hidden_norm, &hc.embed_norm, eps)?
+            .ok_or_else(|| bad("hy4::mtp_eh_norm_concat CUDA kernel declined slot-0 z_0"))?;
+        let kv_in_0 = cuda_dfly2_linear(&z_0, &ac.kv_in)?;
+        let pos_0_v: Vec<i64> = lane_positions.iter().map(|&p| p as i64).collect();
+        let pos_0_i64 = MxArray::from_int64(&pos_0_v, &[n_i])?;
+        let (_, blk_kv_0) = hy4::dfly2_mla_prep_q_kv(
+            &kv_in_0,
+            None,
+            &ac.kv_a_layernorm,
+            &cuda_cache.inv_freq,
+            &pos_0_i64,
+            0,
+            kv_lora_i32,
+            rd_i32,
+            eps,
+        )?
+        .ok_or_else(|| bad("hy4::dfly2_mla_prep_q_kv CUDA kernel declined slot-0 kv_in"))?;
+        let mut block_kv_slots: Vec<MxArray> = Vec::with_capacity(max_cap + 1);
+        block_kv_slots.push(blk_kv_0.reshape(&[n_i, 1, kv_row_i])?);
+
+        // Pre-classify L41 target KV across active lanes ONCE before the sequential slot loop.
+        let shared_acorr_ctx = if max_cap > 0 {
+            build_batched_target_kv(lanes, active, acorr_src, true)?
+        } else {
+            SharedAcorrCtx::AllEmpty
+        };
+
+        let mut prev_toks: Option<MxArray> = None;
+        let all_greedy = active
+            .iter()
+            .all(|&idx| matches!(lanes[idx].sampling, Dfly2LaneSampling::Greedy));
+
+        let lm_vocab = lm_head.shape_at(0)?;
+        let mut sparse_u_vals: Vec<f32> = Vec::new();
+        if !all_greedy && max_cap > 0 {
+            for s in 1..=max_cap {
+                for (&orig_idx, &cap) in active.iter().zip(&caps) {
+                    if s <= cap
+                        && let Dfly2LaneSampling::Stochastic {
+                            config,
+                            rng,
+                            sparse_top_k,
+                        } = &mut lanes[orig_idx].sampling
+                        && !crate::sampling::is_greedy_temperature(
+                            config.temperature.unwrap_or(1.0),
+                        )
+                        && let Some(top_k) = *sparse_top_k
+                        && (1..=64).contains(&top_k)
+                        && (top_k as i64) < lm_vocab
+                    {
+                        sparse_u_vals.push(rand::RngExt::random::<f32>(&mut **rng));
+                    }
+                }
+            }
+        }
+        let sparse_consts: Option<(MxArray, MxArray, MxArray)> = if sparse_u_vals.is_empty() {
+            None
+        } else {
+            Some((
+                MxArray::scalar_float(1e-30)?,
+                MxArray::scalar_int(0)?,
+                MxArray::from_float32(&sparse_u_vals, &[sparse_u_vals.len() as i64])?,
+            ))
+        };
+        let mut sparse_u_idx: i64 = 0;
+        let mut pad_tok_zero: Option<MxArray> = None;
+
+        let mut lane_step_ids: Vec<Vec<MxArray>> =
+            caps.iter().map(|&c| Vec::with_capacity(c)).collect();
+        let mut lane_step_dists: Vec<Vec<MxArray>> = (0..n_lanes).map(|_| Vec::new()).collect();
+        let mut lane_step_sparse: Vec<Vec<(MxArray, MxArray)>> =
+            (0..n_lanes).map(|_| Vec::new()).collect();
+        let mut vocab_size: usize = 0;
+        let mut trace_h_corr: Vec<MxArray> = Vec::new();
+        let mut trace_logits: Vec<MxArray> = Vec::new();
+
+        // 6. Sequential `hidden_correction` + `AttentiveCorrection` + draft LM head (`s = 1..=max_cap`).
+        for s in 1..=max_cap {
+            let s_i = s as i64;
+            let h_s = h_3d
+                .slice(&[0, s_i, 0], &[n_i, s_i + 1, d_i])?
+                .reshape(&[n_i, d_i])?;
+            let e_prev = if s == 1 {
+                anchor_emb.clone()
+            } else {
+                let prev = prev_toks
+                    .as_ref()
+                    .ok_or_else(|| bad("missing prev_toks for s > 1"))?;
+                ensure_bf16(&token_embd.rows(prev)?)?
+            };
+            // HIDDEN FIRST, EMBED SECOND!
+            let z_s = hy4::mtp_eh_norm_concat(&h_s, &e_prev, &hc.hidden_norm, &hc.embed_norm, eps)?
+                .ok_or_else(|| bad("hy4::mtp_eh_norm_concat CUDA kernel declined z_s"))?;
+            let pos_s_v: Vec<i64> = lane_positions
+                .iter()
+                .map(|&p| (p + s as u64) as i64)
+                .collect();
+            let pos_s_i64 = MxArray::from_int64(&pos_s_v, &[n_i])?;
+
+            // Fused 5-way projection on z_s: [q_in ; kv_in ; gate_proj ; up_proj ; block_gate].
+            let (qr_ac, blk_kv_s, hc_g, hc_u, gate_lin) = if let Some(z_fused) = &hc.z_proj {
+                let z_all = cuda_dfly2_linear(&z_s, z_fused)?;
+                let g_off = q_lora_i + kv_row_i;
+                let u_off = g_off + hc_inter_i;
+                let bg_off = u_off + hc_inter_i;
+                let hc_g = z_all.slice(&[0, g_off], &[n_i, u_off])?;
+                let hc_u = z_all.slice(&[0, u_off], &[n_i, bg_off])?;
+                let gate_lin = z_all.slice(&[0, bg_off], &[n_i, bg_off + h_i])?;
+                let (qr_ac, blk_kv_s) = hy4::dfly2_mla_prep_q_kv(
+                    &z_all,
+                    Some(&ac.q_a_layernorm),
+                    &ac.kv_a_layernorm,
+                    &cuda_cache.inv_freq,
+                    &pos_s_i64,
+                    q_lora_i32,
+                    kv_lora_i32,
+                    rd_i32,
+                    eps,
+                )?
+                .ok_or_else(|| bad("hy4::dfly2_mla_prep_q_kv CUDA kernel declined z_all"))?;
+                (qr_ac, blk_kv_s, hc_g, hc_u, gate_lin)
+            } else {
+                let q_in_out = cuda_dfly2_linear(&z_s, &ac.q_in)?;
+                let kv_in_out = cuda_dfly2_linear(&z_s, &ac.kv_in)?;
+                let q_kv = MxArray::concatenate(&q_in_out, &kv_in_out, -1)?;
+                let (qr_ac, blk_kv_s) = hy4::dfly2_mla_prep_q_kv(
+                    &q_kv,
+                    Some(&ac.q_a_layernorm),
+                    &ac.kv_a_layernorm,
+                    &cuda_cache.inv_freq,
+                    &pos_s_i64,
+                    q_lora_i32,
+                    kv_lora_i32,
+                    rd_i32,
+                    eps,
+                )?
+                .ok_or_else(|| {
+                    bad("hy4::dfly2_mla_prep_q_kv CUDA kernel declined unfused acorr")
+                })?;
+                let hc_g = cuda_dfly2_linear(&z_s, &hc.gate_proj)?;
+                let hc_u = cuda_dfly2_linear(&z_s, &hc.up_proj)?;
+                let gate_lin = cuda_dfly2_linear(&z_s, &ac.block_gate)?;
+                (qr_ac, blk_kv_s, hc_g, hc_u, gate_lin)
+            };
+
+            block_kv_slots.push(blk_kv_s.reshape(&[n_i, 1, kv_row_i])?);
+            let block_kv_cur = MxArray::concatenate_many(block_kv_slots.iter().collect(), Some(1))?; // [N, s+1, 576] f16
+
+            // SwiGLU branch (unclamped!).
+            let delta_mlp =
+                cuda_dfly2_linear(&Activations::swiglu_compiled(&hc_g, &hc_u)?, &hc.down_proj)?;
+
+            // AttentiveCorrection query [N, 32, 576] BF16.
+            let q_ac_raw = cuda_dfly2_linear(&qr_ac, &ac.q_b_proj)?.reshape(&[n_i, h_i, qk_i])?;
+            let q_ac_nope = q_ac_raw.slice(&[0, 0, 0], &[n_i, h_i, qk_nope_i])?;
+            let q_ac_abs = cuda_grouped_q8(
+                &q_ac_nope,
+                &ac.k_b,
+                None,
+                cfg.num_attention_heads,
+                cfg.qk_nope_head_dim,
+                cfg.kv_lora_rank,
+            )?;
+            let query = hy4::rope_norm_q_pos(
+                &q_ac_abs,
+                &q_ac_raw,
+                &cuda_cache.inv_freq,
+                &pos_s_i64,
+                cfg.qk_nope_head_dim as i32,
+            )?
+            .ok_or_else(|| bad("hy4::rope_norm_q_pos CUDA kernel declined acorr query"))?;
+
+            // Kernel 3: fused L41 context + causal gated block attention -> [N, 32, 512] BF16.
+            let gate_bias_s = &cuda_cache.acorr_gate_bias[s - 1];
+            let rel_bias_s = &cuda_cache.acorr_rel_bias[s - 1];
+            let s_len_i32 = (s + 1) as i32;
+            let read = match &shared_acorr_ctx {
+                SharedAcorrCtx::AllEmpty => call_dfly2_acorr_attend_cuda(
+                    &query,
+                    None,
+                    &block_kv_cur,
+                    &gate_lin,
+                    gate_bias_s,
+                    rel_bias_s,
+                    &ac.learnable_sink_param,
+                    &ac.block_sink,
+                    n_lanes as i32,
+                    s_len_i32,
+                    scale,
+                )?,
+                SharedAcorrCtx::Shared { keys, idx } => call_dfly2_acorr_attend_cuda(
+                    &query,
+                    Some((*keys, idx)),
+                    &block_kv_cur,
+                    &gate_lin,
+                    gate_bias_s,
+                    rel_bias_s,
+                    &ac.learnable_sink_param,
+                    &ac.block_sink,
+                    n_lanes as i32,
+                    s_len_i32,
+                    scale,
+                )?,
+                SharedAcorrCtx::PerLane => {
+                    let mut parts = Vec::with_capacity(n_lanes);
+                    for (j, &orig_idx) in active.iter().enumerate() {
+                        let j_i = j as i64;
+                        let q_j = query.slice(&[j_i, 0, 0], &[j_i + 1, h_i, kv_row_i])?;
+                        let blk_j =
+                            block_kv_cur.slice(&[j_i, 0, 0], &[j_i + 1, s_i + 1, kv_row_i])?;
+                        let gl_j = gate_lin.slice(&[j_i, 0], &[j_i + 1, h_i])?;
+                        let lane = &lanes[orig_idx];
+                        let (target_opt, _idx_hold) = match lane.target_kv[acorr_src] {
+                            TargetLayerKv::Present { keys, topk }
+                                if lane.cache_len > 0 && topk.shape_at(1)? > 0 =>
+                            {
+                                let row = topk_last_row(topk)?;
+                                let row_i32 = if row.dtype()? == DType::Int32 {
+                                    row
+                                } else {
+                                    row.astype(DType::Int32)?
+                                };
+                                (Some(keys), Some(row_i32))
+                            }
+                            _ => (None, None),
+                        };
+                        let pair = target_opt.zip(_idx_hold.as_ref());
+                        parts.push(call_dfly2_acorr_attend_cuda(
+                            &q_j,
+                            pair,
+                            &blk_j,
+                            &gl_j,
+                            gate_bias_s,
+                            rel_bias_s,
+                            &ac.learnable_sink_param,
+                            &ac.block_sink,
+                            1,
+                            s_len_i32,
+                            scale,
+                        )?);
+                    }
+                    MxArray::concatenate_many(parts.iter().collect(), Some(0))?
+                }
+            };
+
+            let attn_v = cuda_grouped_q8(
+                &read,
+                &ac.v_b,
+                None,
+                cfg.num_attention_heads,
+                cfg.kv_lora_rank,
+                cfg.v_head_dim,
+            )?
+            .reshape(&[n_i, h_i * v_head_i])?;
+            let delta_attn = cuda_dfly2_linear(&attn_v, &ac.o_proj)?;
+            let h_corr = h_s.add(&delta_mlp)?.add(&delta_attn)?; // [N, D] BF16
+
+            if all_greedy && !keep_trace {
+                let argmax_all = match cuda_dfly2_lm_head_greedy_argmax(&h_corr, lm_head)? {
+                    Some(ids) => ids,
+                    None => {
+                        let logits = cuda_dfly2_lm_head_f32(&h_corr, lm_head)?;
+                        logits.argmax(-1, None)?.astype(DType::Int32)?
+                    }
+                };
+                for (j, &cap) in caps.iter().enumerate() {
+                    if s <= cap {
+                        let id_1d = if n_lanes == 1 {
+                            argmax_all.reshape(&[1])?
+                        } else {
+                            argmax_all.slice(&[j as i64], &[j as i64 + 1])?
+                        };
+                        lane_step_ids[j].push(id_1d);
+                    }
+                }
+                if s < max_cap {
+                    prev_toks = Some(argmax_all);
+                }
+            } else {
+                let logits = cuda_dfly2_lm_head_f32(&h_corr, lm_head)?; // [N, vocab] F32
+                if keep_trace {
+                    trace_h_corr.push(h_corr.astype(DType::Float32)?);
+                    trace_logits.push(logits.clone());
+                }
+                if all_greedy {
+                    let argmax_all = logits.argmax(-1, None)?.astype(DType::Int32)?;
+                    for (j, &cap) in caps.iter().enumerate() {
+                        if s <= cap {
+                            let id_1d = if n_lanes == 1 {
+                                argmax_all.reshape(&[1])?
+                            } else {
+                                argmax_all.slice(&[j as i64], &[j as i64 + 1])?
+                            };
+                            lane_step_ids[j].push(id_1d);
+                        }
+                    }
+                    if s < max_cap {
+                        prev_toks = Some(argmax_all);
+                    }
+                } else {
+                    let vocab = logits.shape_at(1)?;
+                    vocab_size = vocab as usize;
+                    let mut next_tok_parts: Vec<MxArray> = Vec::with_capacity(n_lanes);
+                    for (j, (&orig_idx, &cap)) in active.iter().zip(&caps).enumerate() {
+                        if s > cap {
+                            if s < max_cap {
+                                let zero = match &pad_tok_zero {
+                                    Some(z) => z.clone(),
+                                    None => pad_tok_zero
+                                        .insert(MxArray::from_int32(&[0], &[1])?)
+                                        .clone(),
+                                };
+                                next_tok_parts.push(zero);
+                            }
+                            continue;
+                        }
+                        let row_logits = if n_lanes == 1 {
+                            logits.reshape(&[-1])?
+                        } else {
+                            logits
+                                .slice(&[j as i64, 0], &[j as i64 + 1, vocab])?
+                                .reshape(&[-1])?
+                        };
+                        let (id_1d, dist, sparse) = match &mut lanes[orig_idx].sampling {
+                            Dfly2LaneSampling::Greedy => (
+                                row_logits
+                                    .argmax(-1, None)?
+                                    .astype(DType::Int32)?
+                                    .reshape(&[1])?,
+                                None,
+                                None,
+                            ),
+                            Dfly2LaneSampling::Stochastic {
+                                config,
+                                rng,
+                                sparse_top_k,
+                            } => {
+                                let greedy = crate::sampling::is_greedy_temperature(
+                                    config.temperature.unwrap_or(1.0),
+                                );
+                                if greedy {
+                                    (
+                                        row_logits
+                                            .argmax(-1, None)?
+                                            .astype(DType::Int32)?
+                                            .reshape(&[1])?,
+                                        None,
+                                        None,
+                                    )
+                                } else if let Some(top_k) = *sparse_top_k
+                                    && (1..=64).contains(&top_k)
+                                    && (top_k as i64) < vocab
+                                {
+                                    let (eps_1e30, zero_i32, u_all) = sparse_consts
+                                        .as_ref()
+                                        .ok_or_else(|| bad("missing pre-drawn sparse uniforms"))?;
+                                    let k_width = top_k as i64;
+                                    let dist = crate::sampling::sampling_distribution(
+                                        &row_logits,
+                                        Some(*config),
+                                    )?
+                                    .astype(DType::Float32)?;
+                                    let neg_dist = dist.negative()?;
+                                    let sorted_idx =
+                                        neg_dist.argpartition((top_k - 1) as i32, Some(-1))?;
+                                    let top_idx =
+                                        sorted_idx.slice(&[0], &[k_width])?.astype(DType::Int32)?;
+                                    let top_p = dist.take(&top_idx, 0)?;
+                                    let p_sum = top_p.sum(None, Some(true))?.maximum(eps_1e30)?;
+                                    let norm_p = top_p.div(&p_sum)?;
+
+                                    let u_arr =
+                                        u_all.slice(&[sparse_u_idx], &[sparse_u_idx + 1])?;
+                                    sparse_u_idx += 1;
+                                    let cdf = norm_p.cumsum(-1)?;
+                                    let gt_i32 = cdf.greater(&u_arr)?.astype(DType::Int32)?;
+                                    let any_gt =
+                                        gt_i32.sum(None, Some(false))?.greater(zero_i32)?;
+                                    let raw_slot = gt_i32.argmax(0, Some(false))?;
+                                    let fallback_slot = norm_p.argmax(0, Some(false))?;
+                                    let slot =
+                                        any_gt.where_(&raw_slot, &fallback_slot)?.reshape(&[1])?;
+                                    let chosen = top_idx.take(&slot, 0)?.astype(DType::Int32)?;
+                                    (
+                                        chosen,
+                                        None,
+                                        Some((
+                                            top_idx.reshape(&[1, k_width])?,
+                                            norm_p.reshape(&[1, k_width])?,
+                                        )),
+                                    )
+                                } else {
+                                    let dist = crate::sampling::sampling_distribution(
+                                        &row_logits,
+                                        Some(*config),
+                                    )?
+                                    .astype(DType::Float32)?;
+                                    let id = crate::sampling::sample_dense_distribution_array(
+                                        &dist, &mut **rng,
+                                    )?
+                                    .reshape(&[1])?;
+                                    (id, Some(dist), None)
+                                }
+                            }
+                        };
+                        if let Some(d) = dist {
+                            lane_step_dists[j].push(d);
+                        }
+                        if let Some(sp) = sparse {
+                            lane_step_sparse[j].push(sp);
+                        }
+                        if s < max_cap {
+                            next_tok_parts.push(id_1d.clone());
+                        }
+                        lane_step_ids[j].push(id_1d);
+                    }
+                    if s < max_cap {
+                        prev_toks = Some(if n_lanes == 1 {
+                            next_tok_parts.swap_remove(0)
+                        } else {
+                            MxArray::concatenate_many(next_tok_parts.iter().collect(), Some(0))?
+                        });
+                    }
+                }
+            }
+        }
+
+        // Collapse per-lane sparse steps into GPU-resident DeviceSparseRows and all draft ids
+        // into one flat `[total_drafts]` i32 array BEFORE the single GPU sync.
+        let mut lane_device_sparse: Vec<Option<crate::engine::backend::DeviceSparseRows>> =
+            Vec::with_capacity(n_lanes);
+        for sparse_steps in lane_step_sparse {
+            if sparse_steps.is_empty() {
+                lane_device_sparse.push(None);
+            } else if sparse_steps.len() == 1 {
+                let (ids, probs) = sparse_steps
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| bad("empty sparse step"))?;
+                lane_device_sparse.push(Some(crate::engine::backend::DeviceSparseRows {
+                    ids,
+                    probs,
+                    vocab_size,
+                }));
+            } else {
+                let id_refs: Vec<&MxArray> = sparse_steps.iter().map(|(i, _)| i).collect();
+                let prob_refs: Vec<&MxArray> = sparse_steps.iter().map(|(_, p)| p).collect();
+                let ids = MxArray::concatenate_many(id_refs, Some(0))?;
+                let probs = MxArray::concatenate_many(prob_refs, Some(0))?;
+                lane_device_sparse.push(Some(crate::engine::backend::DeviceSparseRows {
+                    ids,
+                    probs,
+                    vocab_size,
+                }));
+            }
+        }
+        let lane_id_counts: Vec<usize> = lane_step_ids.iter().map(Vec::len).collect();
+        let flat_id_refs: Vec<&MxArray> = lane_step_ids.iter().flatten().collect();
+        let all_ids_arr: Option<MxArray> = match flat_id_refs.len() {
+            0 => None,
+            1 => Some(flat_id_refs[0].clone()),
+            _ => Some(MxArray::concatenate_many(flat_id_refs, Some(0))?),
+        };
+
+        // 7. Single GPU sync across the entire backbone + all sequential slots.
+        let mut eval_targets: Vec<&MxArray> = Vec::new();
+        if let Some(ref all_ids) = all_ids_arr {
+            eval_targets.push(all_ids);
+        }
+        for dists in &lane_step_dists {
+            eval_targets.extend(dists.iter());
+        }
+        for sparse in lane_device_sparse.iter().flatten() {
+            eval_targets.push(&sparse.ids);
+            eval_targets.push(&sparse.probs);
+        }
+        if let Some(ref th3d) = trace_h_3d {
+            eval_targets.push(th3d);
+            eval_targets.extend(trace_h_corr.iter());
+            eval_targets.extend(trace_logits.iter());
+        }
+        if !eval_targets.is_empty() {
+            stats::eval(&eval_targets, "hy_v4_flash dfly2 cuda proposal")?;
+        }
+
+        let all_ids_host: Vec<i32> = match all_ids_arr {
+            Some(arr) => {
+                let raw = arr.to_int32()?;
+                let slice = raw.as_ref();
+                for &v in slice {
+                    u32::try_from(v).map_err(|_| bad(format!("invalid draft token id {v}")))?;
+                }
+                slice.to_vec()
+            }
+            None => Vec::new(),
+        };
+
+        let mut out = Vec::with_capacity(n_lanes);
+        let mut id_offset = 0usize;
+        for ((count, dists), device_sparse) in lane_id_counts
+            .into_iter()
+            .zip(lane_step_dists)
+            .zip(lane_device_sparse)
+        {
+            let draft_ids = all_ids_host[id_offset..id_offset + count].to_vec();
+            id_offset += count;
+            out.push(Dfly2LaneProposal {
+                draft_ids,
+                draft_dists: dists,
+                draft_sparse_dists: Vec::new(),
+                device_draft_sparse: device_sparse,
+            });
+        }
+
+        let trace = trace_h_3d.map(|backbone_hidden| Dfly2ForwardTrace {
+            backbone_hidden,
+            corrected_hidden: trace_h_corr,
+            slot_logits: trace_logits,
+        });
+
+        Ok((out, trace))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_layer_cuda(
+        &self,
+        cuda_cache: &Dfly2CudaCache,
+        layer: &Dfly2LayerWeights,
+        layer_idx: usize,
+        h_in: &MxArray,
+        x_attn: &MxArray,
+        next_norm_w: &MxArray,
+        stacked_pos_i64: &MxArray,
+        lanes: &[Dfly2LaneInput<'_>],
+        active: &[usize],
+    ) -> Result<(MxArray, MxArray)> {
+        let cfg = &self.weights.cfg;
+        let attn = &layer.self_attn;
+        let moe = &layer.mlp;
+        let m_i = x_attn.shape_at(0)?;
+        let n_lanes = active.len();
+        let b_i = cfg.block_size as i64;
+        let h_i = cfg.num_attention_heads as i64;
+        let q_lora_i = cfg.q_lora_rank as i64;
+        let kv_row_i = cfg.kv_row() as i64;
+        let qk_nope_i = cfg.qk_nope_head_dim as i64;
+        let qk_i = cfg.head_dim_qk() as i64;
+        let v_head_i = cfg.v_head_dim as i64;
+        let eps = cfg.rms_norm_eps;
+        let scale = cfg.attn_scale();
+
+        // Attention Q/KV/gate projection + Kernel 1 (fused q_a_norm + kv_a_norm + RoPE).
+        let (q_resid, blk_kv_all, gate_lin) = if let Some(fused) = &attn.q_kv_gate {
+            let all = cuda_dfly2_linear(x_attn, fused)?;
+            let total = all.shape_at(1)?;
+            let gate = all.slice(&[0, q_lora_i + kv_row_i], &[m_i, total])?;
+            let (qr, blk_kv) = hy4::dfly2_mla_prep_q_kv(
+                &all,
+                Some(&attn.q_a_layernorm),
+                &attn.kv_a_layernorm,
+                &cuda_cache.inv_freq,
+                stacked_pos_i64,
+                cfg.q_lora_rank as i32,
+                cfg.kv_lora_rank as i32,
+                cfg.qk_rope_head_dim as i32,
+                eps,
+            )?
+            .ok_or_else(|| bad("hy4::dfly2_mla_prep_q_kv CUDA kernel declined q_kv_gate"))?;
+            (qr, blk_kv, gate)
+        } else {
+            let q_a_out = cuda_dfly2_linear(x_attn, &attn.q_a_proj)?;
+            let kv_a_out = cuda_dfly2_linear(x_attn, &attn.kv_a_proj_with_mqa)?;
+            let q_kv = MxArray::concatenate(&q_a_out, &kv_a_out, -1)?;
+            let (qr, blk_kv) = hy4::dfly2_mla_prep_q_kv(
+                &q_kv,
+                Some(&attn.q_a_layernorm),
+                &attn.kv_a_layernorm,
+                &cuda_cache.inv_freq,
+                stacked_pos_i64,
+                cfg.q_lora_rank as i32,
+                cfg.kv_lora_rank as i32,
+                cfg.qk_rope_head_dim as i32,
+                eps,
+            )?
+            .ok_or_else(|| bad("hy4::dfly2_mla_prep_q_kv CUDA kernel declined unfused q_kv"))?;
+            let gate = cuda_dfly2_linear(x_attn, &attn.linear_gate)?;
+            (qr, blk_kv, gate)
+        };
+
+        let q_raw = cuda_dfly2_linear(&q_resid, &attn.q_b_proj)?.reshape(&[m_i, h_i, qk_i])?;
+        let q_nope = q_raw.slice(&[0, 0, 0], &[m_i, h_i, qk_nope_i])?;
+        let q_abs = cuda_grouped_q8(
+            &q_nope,
+            &attn.k_b,
+            None,
+            cfg.num_attention_heads,
+            cfg.qk_nope_head_dim,
+            cfg.kv_lora_rank,
+        )?;
+        let q_full = hy4::rope_norm_q_pos(
+            &q_abs,
+            &q_raw,
+            &cuda_cache.inv_freq,
+            stacked_pos_i64,
+            cfg.qk_nope_head_dim as i32,
+        )?
+        .ok_or_else(|| bad("hy4::rope_norm_q_pos CUDA kernel declined backbone query"))?;
+
+        // Kernel 2: Batched N-lane dual-source Split-K BF16 TC MLA attention -> [M, 32, 512] BF16.
+        let batched_kv = build_batched_target_kv(lanes, active, layer_idx, false)?;
+        let o_lat = match &batched_kv {
+            SharedAcorrCtx::AllEmpty => call_dfly2_mla_attn_cuda(
+                &q_full,
+                None,
+                &blk_kv_all,
+                &attn.learnable_sink_param,
+                n_lanes as i32,
+                cfg.block_size as i32,
+                cfg.causal_block,
+                scale,
+            )?,
+            SharedAcorrCtx::Shared { keys, idx } => call_dfly2_mla_attn_cuda(
+                &q_full,
+                Some((*keys, idx)),
+                &blk_kv_all,
+                &attn.learnable_sink_param,
+                n_lanes as i32,
+                cfg.block_size as i32,
+                cfg.causal_block,
+                scale,
+            )?,
+            SharedAcorrCtx::PerLane => {
+                let mut o_parts = Vec::with_capacity(n_lanes);
+                for (j, &orig_idx) in active.iter().enumerate() {
+                    let lo = (j as i64) * b_i;
+                    let hi = lo + b_i;
+                    let q_j = q_full.slice(&[lo, 0, 0], &[hi, h_i, kv_row_i])?;
+                    let blk_j = blk_kv_all.slice(&[lo, 0], &[hi, kv_row_i])?;
+                    let (target_opt, _idx_hold) = match lanes[orig_idx].target_kv[layer_idx] {
+                        TargetLayerKv::Present { keys, topk } if topk.shape_at(1)? > 0 => {
+                            let row = topk_last_row(topk)?;
+                            let row_i32 = if row.dtype()? == DType::Int32 {
+                                row
+                            } else {
+                                row.astype(DType::Int32)?
+                            };
+                            (Some(keys), Some(row_i32))
+                        }
+                        _ => (None, None),
+                    };
+                    let pair = target_opt.zip(_idx_hold.as_ref());
+                    o_parts.push(call_dfly2_mla_attn_cuda(
+                        &q_j,
+                        pair,
+                        &blk_j,
+                        &attn.learnable_sink_param,
+                        1,
+                        cfg.block_size as i32,
+                        cfg.causal_block,
+                        scale,
+                    )?);
+                }
+                MxArray::concatenate_many(o_parts.iter().collect(), Some(0))?
+            }
+        };
+
+        let gated = cuda_grouped_q8(
+            &o_lat,
+            &attn.v_b,
+            Some(&gate_lin),
+            cfg.num_attention_heads,
+            cfg.kv_lora_rank,
+            cfg.v_head_dim,
+        )?
+        .reshape(&[m_i, h_i * v_head_i])?;
+        let o_out = cuda_dfly2_linear(&gated, &attn.o_proj)?;
+        let attn_out = cuda_rmsnorm_bf16(&o_out, &attn.post_proj_norm, eps)?;
+        let (h_mid, x_moe) =
+            cuda_fused_add_rmsnorm_bf16(h_in, &attn_out, &layer.post_attention_layernorm, eps)?;
+
+        // LatentMoE (zero CPU sync): GPU router -> fused down_shared_gu -> NVFP4/SymQ8 experts -> paired up/down.
+        let (expert_scale, weight_mode, gate_w, gate_s, up_w, up_s, down_w, down_s) =
+            match &moe.experts {
+                Dfly2Experts::Nvfp4(nv) => {
+                    if !nv.scale.is_finite() || nv.scale <= 0.0 {
+                        return Err(bad(format!("invalid Nvfp4Experts scale {}", nv.scale)));
+                    }
+                    (
+                        nv.scale,
+                        MoeWeightMode::Nvfp4,
+                        &nv.gate_w,
+                        &nv.gate_s,
+                        &nv.up_w,
+                        &nv.up_s,
+                        &nv.down_w,
+                        &nv.down_s,
+                    )
+                }
+                Dfly2Experts::SymQ8(q8) => (
+                    1.0f32,
+                    MoeWeightMode::SymQ8,
+                    &q8.gate_w,
+                    &q8.gate_s,
+                    &q8.up_w,
+                    &q8.up_s,
+                    &q8.down_w,
+                    &q8.down_s,
+                ),
+                _ => return Err(bad("forward_layer_cuda requires Nvfp4 or SymQ8 experts")),
+            };
+        // Divide `router_scaling_factor` by `expert_scale` to cancel the NVFP4 prescale baked into
+        // `down_proj` weights inside the fused weighted combine with zero extra kernel launch.
+        let (topk_ids, topk_weights) = hy4::moe_router_topk(
+            &x_moe,
+            &cuda_cache.router_w_bf16[layer_idx],
+            Some(&moe.expert_bias),
+            cfg.num_experts_per_tok as i32,
+            cfg.router_scaling_factor / expert_scale,
+            cfg.route_norm,
+        )?
+        .ok_or_else(|| bad("hy4::moe_router_topk CUDA kernel declined DFly2 input"))?;
+
+        let (z, sh_g, sh_u) = if let Some(fused) = &moe.down_shared_gu {
+            let lat_i = moe.routed_down.shape_at(0)?;
+            let sff_i = moe.shared_gate.shape_at(0)?;
+            let all = cuda_dfly2_linear(&x_moe, fused)?;
+            let z = all.slice(&[0, 0], &[m_i, lat_i])?;
+            let sh_g = all.slice(&[0, lat_i], &[m_i, lat_i + sff_i])?;
+            let sh_u = all.slice(&[0, lat_i + sff_i], &[m_i, lat_i + 2 * sff_i])?;
+            (z, sh_g, sh_u)
+        } else {
+            let z = cuda_dfly2_linear(&x_moe, &moe.routed_down)?;
+            let sh_g = cuda_dfly2_linear(&x_moe, &moe.shared_gate)?;
+            let sh_u = cuda_dfly2_linear(&x_moe, &moe.shared_up)?;
+            (z, sh_g, sh_u)
+        };
+
+        // Cancel `expert_scale` on `gate` & `up` BEFORE clamped SwiGLU (`L=10.0`).
+        // Exact power-of-2 BF16 scaling shifts only the exponent with zero mantissa rounding.
+        let z_routed = if expert_scale != 1.0 {
+            z.mul_scalar(1.0 / f64::from(expert_scale))?
+        } else {
+            z
+        };
+        let routed_lat = if m_i <= 16 {
+            hy4::moe_routed_few(
+                &z_routed,
+                &topk_ids,
+                &topk_weights,
+                gate_w,
+                gate_s,
+                up_w,
+                up_s,
+                down_w,
+                down_s,
+                weight_mode,
+                cfg.swiglu_limit,
+            )?
+            .ok_or_else(|| bad("hy4::moe_routed_few CUDA kernel declined DFly2 experts"))?
+        } else {
+            hy4::moe_routed_prefill(
+                &z_routed,
+                &topk_ids,
+                &topk_weights,
+                gate_w,
+                gate_s,
+                up_w,
+                up_s,
+                down_w,
+                down_s,
+                weight_mode,
+                cfg.swiglu_limit,
+            )?
+            .ok_or_else(|| bad("hy4::moe_routed_prefill CUDA kernel declined DFly2 experts"))?
+        };
+
+        // Shared expert (unclamped SwiGLU) + paired routed_up + shared_down.
+        let sh_act = Activations::swiglu_compiled(&sh_g, &sh_u)?;
+        let combined =
+            cuda_dfly2_dual_down_add(&routed_lat, &moe.routed_up, &sh_act, &moe.shared_down)?;
+        let moe_out = cuda_rmsnorm_bf16(&combined, &moe.combine_output_norm, eps)?;
+        cuda_fused_add_rmsnorm_bf16(&h_mid, &moe_out, next_norm_w, eps)
     }
 }

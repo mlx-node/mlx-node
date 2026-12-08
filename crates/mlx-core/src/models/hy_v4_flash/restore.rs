@@ -1208,6 +1208,7 @@ impl Inner {
                 publish: true,
                 turn,
                 nonce,
+                last_published_id: None,
             },
         );
 
