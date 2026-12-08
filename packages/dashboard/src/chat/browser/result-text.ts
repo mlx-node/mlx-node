@@ -68,7 +68,7 @@ export const TAB_CLOSED_REASON = 'the tab was closed';
 
 /** The fixed `reason:` words of each code that has them; `not-clickable` and `load-failed` also take the forms below. */
 export const BROWSER_ERROR_REASONS: Readonly<Partial<Record<BrowserErrorCode, readonly string[]>>> = {
-  'not-clickable': ['hidden', 'disabled'],
+  'not-clickable': ['hidden', 'disabled', "the focus may be in another site's frame"],
   blocked: ['not https', 'local address', 'not from this chat', 'not a web address'],
   'load-failed': ['the page crashed'],
   hidden: ['the tab is covered'],

@@ -260,6 +260,9 @@ const LINE_ROLES = new Set([
   'clickable',
 ]);
 
+/** The `reason:` of a real key held back; the host's `BROWSER_ERROR_REASONS['not-clickable']` holds the same words. */
+export const KEY_ELSEWHERE_REASON = "the focus may be in another site's frame";
+
 /** The `reason:` of a covered target, written the way the Control Panel reads it back. */
 export function coveredText(ref: number, role: string, name: string): string {
   const clean = cleanName(name);
@@ -883,7 +886,8 @@ export function createDriver(deps: DriverDeps): Driver {
     const at = navigations;
     const { doc } = await ensureWorld();
     const why = await key(name, { origin, doc, at }, control);
-    if (why === 'page-changed' || why === 'not-clickable') return failWithList(why, null, from, control);
+    if (why === 'not-clickable') return failWithList(why, KEY_ELSEWHERE_REASON, from, control);
+    if (why === 'page-changed') return failWithList(why, null, from, control);
     if (why !== null) return fail(why, null, from);
     await settle(at, control);
     return ok(from, await walk(control));

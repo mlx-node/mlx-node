@@ -20,6 +20,7 @@ import {
   debuggerCdp,
   type Driver,
   type GuestPage,
+  KEY_ELSEWHERE_REASON,
   netError,
   type OpControl,
 } from '../src/main/agent-tabs/driver.js';
@@ -812,22 +813,27 @@ describe('a real key goes only to a document of the page itself', () => {
   const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
   const typeEnter: AgentTabOp = { kind: 'type', ref: 3, text: 'cats', press: 'Enter', origin: 'https://example.com' };
 
-  it('presses no Enter when the focus stayed in a frame of another site after Hand back', async () => {
+  const elsewhere = "the focus may be in another site's frame";
+
+  it('presses no Enter when the focus stayed in a frame of another site after Hand back, and says why', async () => {
     const { cdp, was } = heldCdp({ keyTarget: null });
     const keyDone = vi.fn();
     const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
     const reply = await driver.run(press, fakeControl({ focus: async () => 'f-1', keyDone }));
-    expect(reply).toMatchObject({ ok: false, code: 'not-clickable', reason: null, walk: WALK });
+    expect(reply).toMatchObject({ ok: false, code: 'not-clickable', reason: elsewhere, walk: WALK });
+    expect(KEY_ELSEWHERE_REASON).toBe(elsewhere);
+    expect(isBrowserReason('not-clickable', elsewhere)).toBe(true);
     expect(was('Input.dispatchKeyEvent')).toBe(false);
     expect(keyDone).toHaveBeenCalledWith('f-1');
   });
 
-  it('presses no Enter when the focus is inside a closed shadow root it cannot see into', async () => {
+  it('presses no Enter when the focus is inside a closed shadow root it cannot see into, and says why', async () => {
     const { cdp, was } = heldCdp({ shadowRoots: ['closed'] });
     const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
     expect(await driver.run(press, fakeControl({ focus: async () => 'f-1' }))).toMatchObject({
       ok: false,
       code: 'not-clickable',
+      reason: elsewhere,
     });
     expect(was('Input.dispatchKeyEvent')).toBe(false);
   });
