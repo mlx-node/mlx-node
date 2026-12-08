@@ -1337,6 +1337,64 @@ describe('agent tabs', () => {
     expect(h.ticketOf()).not.toBe(ticket);
   });
 
+  it('stops a first call that waited in the queue behind a timed-out op, and drives for an owner that calls after Stop', async () => {
+    vi.useFakeTimers();
+    let release: (() => void) | null = null;
+    const ran: string[] = [];
+    const h = harness(async (op, control) => {
+      ran.push(op.kind);
+      if (op.kind === 'snapshot' && release === null) await new Promise<void>((resolve) => (release = resolve));
+      const gate = control.gate();
+      return gate === null ? okReply() : failed(gate);
+    });
+    const opening = h.call('A', open);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await opening).toMatchObject({ ok: true });
+    const slow = h.call('A', snapshot);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await slow).toMatchObject({ ok: false, code: 'timeout' });
+    const queued = h.call('B', { kind: 'click', ref: 3, origin: 'https://example.com' });
+    h.tabs.userAction(h.ticketOf()!, 'stop');
+    release!();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await queued).toMatchObject({ ok: false, code: 'stopped', reason: null });
+    expect(ran).toEqual(['open', 'snapshot']);
+    const later = h.call('B', snapshot);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await later).toMatchObject({ ok: false, code: 'stopped', reason: null });
+    const fresh = h.call('C', snapshot);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await fresh).toMatchObject({ ok: true });
+    expect(ran).toEqual(['open', 'snapshot', 'snapshot']);
+  });
+
+  it('answers a queued open that the tab was closed, by the user or the Control Panel, and opens no tab for it', async () => {
+    for (const how of ['user', 'control-panel'] as const) {
+      let release: (() => void) | null = null;
+      const h = harness(async (op, control) => {
+        if (op.kind === 'snapshot' && release === null) await new Promise<void>((resolve) => (release = resolve));
+        const gate = control.gate();
+        return gate === null ? okReply() : failed(gate);
+      });
+      await h.call('A', open);
+      const holding = h.call('A', snapshot);
+      await vi.waitFor(() => expect(release).not.toBeNull());
+      const queued = h.call('B', open);
+      if (how === 'user') {
+        h.tabs.userAction(h.ticketOf()!, 'close');
+        h.bound.at(-1)!.gone();
+      } else {
+        expect(await h.call('none', { kind: 'close' })).toMatchObject({ ok: true });
+      }
+      release!();
+      expect(await queued).toMatchObject({ ok: false, code: 'stopped', reason: TAB_CLOSED_REASON });
+      expect(await holding).toMatchObject({ ok: false, code: 'stopped' });
+      await vi.waitFor(() => expect(h.cleared).toHaveLength(1));
+      expect(h.sent.filter((m) => m.type === 'open')).toHaveLength(1);
+      expect(await h.call('C', open)).toMatchObject({ ok: true });
+    }
+  });
+
   it('reopens a closed conversation only after its old guest is gone and its session is cleared', async () => {
     const clears: Array<() => void> = [];
     const h = harness(undefined, () => new Promise<void>((resolve) => clears.push(resolve)));
