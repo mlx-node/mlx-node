@@ -13,6 +13,7 @@ const TOKEN_MAX_CHARS = 4096;
 const MAX_CODES = 8;
 /** `GET /accounts` takes at most 50 per page. */
 const ACCOUNTS_PER_PAGE = 50;
+const MAX_ACCOUNT_PAGES = 20;
 
 const RELAY_MODULE = 'relay.mjs';
 const RELAY_CLASS = 'RelayDurableObject';
@@ -119,6 +120,8 @@ interface Envelope {
   success: boolean;
   codes: number[];
   result: unknown;
+  /** `result_info.total_pages` of a list, when Cloudflare sends it. */
+  totalPages: number | null;
 }
 
 function readEnvelope(body: string): Envelope | null {
@@ -138,18 +141,24 @@ function readEnvelope(body: string): Envelope | null {
       if (codes.length < MAX_CODES) codes.push(code);
     }
   }
-  return { success: r.success, codes, result: r.result };
+  const totalPages = record(r.result_info)?.total_pages;
+  return {
+    success: r.success,
+    codes,
+    result: r.result,
+    totalPages: typeof totalPages === 'number' && Number.isSafeInteger(totalPages) ? totalPages : null,
+  };
 }
 
 type Method = 'GET' | 'PUT' | 'POST' | 'DELETE';
 
-/** One call; resolves to the envelope's `result` when Cloudflare reports success, else throws a CloudflareApiError. */
-async function call(
+/** One call; resolves to the envelope when Cloudflare reports success, else throws a CloudflareApiError. */
+async function send(
   api: CloudflareApi,
   method: Method,
   path: string,
   body?: { json: unknown } | { form: FormData },
-): Promise<unknown> {
+): Promise<Envelope> {
   if (!isTokenText(api.token)) throw new CloudflareApiError('auth', 0, [], 'That Cloudflare token is not valid.');
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -179,10 +188,19 @@ async function call(
   }
   const envelope = readEnvelope(text);
   const ok = response.status >= 200 && response.status < 300;
-  if (ok && envelope?.success === true) return envelope.result;
+  if (ok && envelope?.success === true) return envelope;
   if (ok && envelope === null) throw unreadable(response.status);
   const codes = envelope?.codes ?? [];
   throw new CloudflareApiError(kindOf(response.status, codes, text), response.status, codes);
+}
+
+async function call(
+  api: CloudflareApi,
+  method: Method,
+  path: string,
+  body?: { json: unknown } | { form: FormData },
+): Promise<unknown> {
+  return (await send(api, method, path, body)).result;
 }
 
 function segment(value: string): string {
@@ -194,9 +212,7 @@ export interface CloudflareAccount {
   name: string;
 }
 
-/** The accounts the token can reach (the first 50). */
-export async function listCloudflareAccounts(api: CloudflareApi): Promise<CloudflareAccount[]> {
-  const result = await call(api, 'GET', `/accounts?per_page=${ACCOUNTS_PER_PAGE}`);
+function readAccounts(result: unknown): CloudflareAccount[] {
   if (!Array.isArray(result)) throw unreadable(200);
   const accounts: CloudflareAccount[] = [];
   for (const entry of result) {
@@ -205,6 +221,27 @@ export async function listCloudflareAccounts(api: CloudflareApi): Promise<Cloudf
     accounts.push({ id: r.id, name: r.name });
   }
   return accounts;
+}
+
+/** The accounts the token can reach (the first 50). */
+export async function listCloudflareAccounts(api: CloudflareApi): Promise<CloudflareAccount[]> {
+  return readAccounts(await call(api, 'GET', `/accounts?per_page=${ACCOUNTS_PER_PAGE}`));
+}
+
+/**
+ * The account with this id among those the token can reach, or null. Reads page after page until `total_pages`, or
+ * without it a short page, and at most 20 pages.
+ */
+export async function findCloudflareAccount(api: CloudflareApi, accountId: string): Promise<CloudflareAccount | null> {
+  for (let page = 1; page <= MAX_ACCOUNT_PAGES; page += 1) {
+    const envelope = await send(api, 'GET', `/accounts?page=${page}&per_page=${ACCOUNTS_PER_PAGE}`);
+    const accounts = readAccounts(envelope.result);
+    const found = accounts.find((account) => account.id === accountId);
+    if (found !== undefined) return found;
+    const last = envelope.totalPages !== null ? page >= envelope.totalPages : accounts.length < ACCOUNTS_PER_PAGE;
+    if (last) return null;
+  }
+  return null;
 }
 
 function readSubdomain(result: unknown): string {

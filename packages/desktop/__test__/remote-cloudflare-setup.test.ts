@@ -47,6 +47,7 @@ const NOW = Date.UTC(2026, 11, 8, 15, 30);
 const SIGN_IN_TO_TURN_OFF = 'Sign in to Cloudflare again, then turn off.';
 const KEYCHAIN_TEXT = 'Portato needs the system keychain to keep your Cloudflare sign-in safe.';
 const BUSY_TEXT = 'Cloudflare setup is already running.';
+const SIGN_IN_TO_ALICE = "Sign in to the Cloudflare account that holds this relay (Alice's account).";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -135,6 +136,15 @@ async function startRig(
   });
   cleanups.push(() => cf.dispose());
   return { store, storeDir, api, relay, cf, sharing, opened, focused };
+}
+
+/** `bob-token` reaches only Bob's account; every other token reaches the rig's own. */
+function bobTokenTo(bob: FakeCloudflare): (api: FakeCloudflare) => typeof fetch {
+  return (alice) => (input, init) =>
+    ((init?.headers as Record<string, string> | undefined)?.Authorization === 'Bearer bob-token' ? bob : alice).fetch(
+      input,
+      init,
+    );
 }
 
 function seeded(overrides: Partial<CloudflareRelayConfig> = {}, secrets: Partial<CloudflareSecrets> = {}) {
@@ -267,28 +277,20 @@ describe('Cloudflare relay setup', () => {
   it("never moves the relay to another account: a sign-in that cannot see the relay's account changes nothing", async () => {
     const bob = createFakeCloudflare({ id: 'acc4567', name: "Bob's account" });
     const seed = seeded({ deployedVersion: 'older' });
-    const rig = await startRig({
-      seed,
-      fetch: (alice) => (input, init) =>
-        ((init?.headers as Record<string, string> | undefined)?.Authorization === 'Bearer bob-token'
-          ? bob
-          : alice
-        ).fetch(input, init),
-    });
+    const rig = await startRig({ seed, fetch: bobTokenTo(bob) });
     rig.api.subdomain = 'alice';
     rig.api.scripts.set(SCRIPT, true);
     rig.api.failNext('GET /accounts?', 401, [10000]);
     rig.cf.sync();
     await vi.waitFor(() => expect(rig.cf.getState().status).toBe('needs-sign-in'));
 
-    const signInToAlice = "Sign in to the Cloudflare account that holds this relay (Alice's account).";
-    await expect(rig.cf.setUpWithToken('bob-token')).rejects.toThrow(signInToAlice);
-    expect(bob.calls.map((call) => `${call.method} ${call.path}`)).toEqual(['GET /accounts?per_page=50']);
+    await expect(rig.cf.setUpWithToken('bob-token')).rejects.toThrow(SIGN_IN_TO_ALICE);
+    expect(bob.calls.map((call) => `${call.method} ${call.path}`)).toEqual(['GET /accounts?page=1&per_page=50']);
     expect(bob.uploads).toEqual([]);
     expect(rig.api.uploads).toEqual([]);
     expect(rig.store.getCloudflareConfig()).toEqual(seed.config);
     expect(rig.store.getCloudflareSecrets()).toEqual(seed.secrets);
-    expect(rig.cf.getState()).toMatchObject({ status: 'needs-sign-in', setUp: true, error: signInToAlice });
+    expect(rig.cf.getState()).toMatchObject({ status: 'needs-sign-in', setUp: true, error: SIGN_IN_TO_ALICE });
 
     await rig.cf.setUpWithToken('cf-api-token');
     expect(rig.store.getCloudflareConfig()).toMatchObject({
@@ -297,6 +299,37 @@ describe('Cloudflare relay setup', () => {
     });
     expect(rig.api.uploads.map((upload) => upload.withMigration)).toEqual([false]);
     await vi.waitFor(() => expect(rig.cf.getState()).toMatchObject({ status: 'ready', error: null }));
+  });
+
+  it("finds the relay's account past the first page of accounts, and deploys only there", async () => {
+    const rig = await startRig({ seed: seeded({ deployedVersion: 'older' }) });
+    rig.api.subdomain = 'alice';
+    rig.api.scripts.set(SCRIPT, true);
+    rig.api.moreAccounts = Array.from({ length: 50 }, (_, i) => ({ id: `other${i}`, name: `Other ${i}` }));
+    await rig.cf.retry();
+    expect(rig.api.calls.filter((call) => call.path.startsWith('/accounts?')).map((call) => call.path)).toEqual([
+      '/accounts?page=1&per_page=50',
+      '/accounts?page=2&per_page=50',
+    ]);
+    expect(rig.api.uploads.map((upload) => upload.scriptName)).toEqual([SCRIPT]);
+    expect(rig.store.getCloudflareConfig()).toMatchObject({
+      accountId: FAKE_ACCOUNT.id,
+      deployedVersion: RELAY_VERSION,
+    });
+  });
+
+  it("shows a later failure's own error once a sign-in sees the relay's account", async () => {
+    const bob = createFakeCloudflare({ id: 'acc4567', name: "Bob's account" });
+    const rig = await startRig({ seed: seeded(), fetch: bobTokenTo(bob) });
+    rig.api.subdomain = 'alice';
+    rig.api.scripts.set(SCRIPT, true);
+    await expect(rig.cf.setUpWithToken('bob-token')).rejects.toThrow(SIGN_IN_TO_ALICE);
+    expect(rig.cf.getState()).toMatchObject({ status: 'needs-sign-in', error: SIGN_IN_TO_ALICE });
+
+    const refused = 'Cloudflare refused the request (code 10013).';
+    rig.api.failNext(`PUT /accounts/${FAKE_ACCOUNT.id}/workers/scripts/${SCRIPT}`, 500, [10013]);
+    await expect(rig.cf.setUpWithToken('cf-api-token')).rejects.toThrow(refused);
+    expect(rig.cf.getState()).toMatchObject({ status: 'error', setUp: true, error: refused });
   });
 
   it('turns a relay that refuses this Mac into an error, but waits while a fresh deploy spreads', async () => {

@@ -40,6 +40,8 @@ export interface FakeCloudflare {
   /** Scripts in the account, by name; true when their Durable Object migration is applied. */
   scripts: Map<string, boolean>;
   enabled: Set<string>;
+  /** Accounts the token also sees, listed before its own; only its own holds Workers. */
+  moreAccounts: Array<{ id: string; name: string }>;
   /** Answers the next call whose `METHOD path` starts with `prefix` with this status and error codes. */
   failNext(prefix: string, status: number, codes: number[]): void;
   /** The token endpoint answers its next call with HTTP 400 and this OAuth `error`. */
@@ -52,8 +54,10 @@ export interface FakeCloudflare {
   tokens: { access_token: string; refresh_token?: string; expires_in?: number };
 }
 
-function envelope(result: unknown): Response {
-  return new NodeResponse(JSON.stringify({ success: true, errors: [], messages: [], result }), {
+function envelope(result: unknown, resultInfo?: Record<string, number>): Response {
+  const info = resultInfo !== undefined ? { result_info: resultInfo } : {};
+  const body = { success: true, errors: [], messages: [], result, ...info };
+  return new NodeResponse(JSON.stringify(body), {
     status: 200,
     headers: { 'content-type': 'application/json' },
   });
@@ -95,6 +99,7 @@ export function createFakeCloudflare(owned: { id: string; name: string } = FAKE_
     takenSubdomains: new Set(),
     scripts: new Map(),
     enabled: new Set(),
+    moreAccounts: [],
     onUpload: null,
     tokens: { access_token: 'oauth-access-1', refresh_token: 'oauth-refresh-1', expires_in: 3600 },
     failNext(prefix, status, codes) {
@@ -141,7 +146,20 @@ export function createFakeCloudflare(owned: { id: string; name: string } = FAKE_
       if (!url.startsWith(FAKE_API_BASE)) return new NodeResponse('not here', { status: 404 });
 
       const account = `/accounts/${owned.id}`;
-      if (method === 'GET' && path.startsWith('/accounts?')) return envelope([owned]);
+      if (method === 'GET' && path.startsWith('/accounts?')) {
+        const query = new URLSearchParams(path.slice('/accounts?'.length));
+        const perPage = Number(query.get('per_page') ?? '20');
+        const page = Number(query.get('page') ?? '1');
+        const all = [...fake.moreAccounts, owned];
+        const listed = all.slice((page - 1) * perPage, page * perPage);
+        return envelope(listed, {
+          page,
+          per_page: perPage,
+          count: listed.length,
+          total_count: all.length,
+          total_pages: Math.ceil(all.length / perPage),
+        });
+      }
       if (path === `${account}/workers/subdomain`) {
         if (method === 'GET') {
           return fake.subdomain === null ? failure(404, [10007]) : envelope({ subdomain: fake.subdomain });

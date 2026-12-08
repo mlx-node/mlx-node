@@ -14,6 +14,7 @@ import {
   createWorkersSubdomain,
   deleteRelayScript,
   enableScriptSubdomain,
+  findCloudflareAccount,
   getWorkersSubdomain,
   isValidWorkersSubdomain,
   listCloudflareAccounts,
@@ -371,6 +372,35 @@ describe('the Cloudflare API', () => {
       expect(error).toBeInstanceOf(CloudflareApiError);
       expect((error as CloudflareApiError).kind).toBe('other');
     }
+  });
+
+  it('finds an account page by page: up to total_pages, else up to a short page, and at most 20 pages', async () => {
+    const page = (ids: string[], totalPages?: number): Response =>
+      json(200, {
+        success: true,
+        errors: [],
+        messages: [],
+        result: ids.map((id) => ({ id, name: `Name ${id}` })),
+        ...(totalPages !== undefined ? { result_info: { total_pages: totalPages } } : {}),
+      });
+    const full = (n: number): string[] => Array.from({ length: 50 }, (_, i) => `p${n}-${i}`);
+
+    const second = fakeFetch(page(full(1), 2), page(['acc9'], 2));
+    expect(await findCloudflareAccount(api(second), 'acc9')).toEqual({ id: 'acc9', name: 'Name acc9' });
+    expect(second.calls.map((call) => call.url)).toEqual([
+      `${CLOUDFLARE_API_BASE}/accounts?page=1&per_page=50`,
+      `${CLOUDFLARE_API_BASE}/accounts?page=2&per_page=50`,
+    ]);
+    expectHeaders(second.calls[1]!);
+    const counted = fakeFetch(page(full(1), 1));
+    expect(await findCloudflareAccount(api(counted), 'acc9')).toBeNull();
+    expect(counted.calls).toHaveLength(1);
+    const short = fakeFetch(page(full(1)), page(['p2-0']));
+    expect(await findCloudflareAccount(api(short), 'acc9')).toBeNull();
+    expect(short.calls).toHaveLength(2);
+    const endless = fakeFetch(...Array.from({ length: 25 }, (_, n) => page(full(n), 99)));
+    expect(await findCloudflareAccount(api(endless), 'acc9')).toBeNull();
+    expect(endless.calls).toHaveLength(20);
   });
 
   it('reads the workers.dev subdomain, null when the account has none', async () => {

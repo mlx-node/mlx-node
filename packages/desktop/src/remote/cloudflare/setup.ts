@@ -35,6 +35,7 @@ import {
   createWorkersSubdomain,
   deleteRelayScript,
   enableScriptSubdomain,
+  findCloudflareAccount,
   getWorkersSubdomain,
   listCloudflareAccounts,
   uploadRelayScript,
@@ -336,12 +337,18 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     const api = apiFor(tokenOf(creds));
     const previous = opts.store.getCloudflareConfig();
     const previousSecrets = opts.store.getCloudflareSecrets();
-    const accounts = await listCloudflareAccounts(api);
-    check();
     // Deploying anywhere else would leave the relay paired devices know running in an account nothing records.
-    const account = previous === null ? accounts[0] : accounts.find((a) => a.id === previous.accountId);
-    if (account === undefined) {
+    const account =
+      previous === null
+        ? ((await listCloudflareAccounts(api))[0] ?? null)
+        : await findCloudflareAccount(api, previous.accountId);
+    check();
+    if (account === null) {
       throw previous === null ? new Error(NO_ACCOUNT_TEXT) : new OtherAccount(relayAccountText(previous));
+    }
+    if (signInText !== null) {
+      needsSignIn = false;
+      signInText = null;
     }
 
     let subdomain = await getWorkersSubdomain(api, account.id);

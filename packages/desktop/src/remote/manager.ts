@@ -970,6 +970,8 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   let discovering = false;
   let discoveredPeers: DiscoveredMdnsPeer[] = [];
   const hostNamePings = new Set<string>();
+  /** Hosts asked again while their ping was in flight: that ping may have started before the link came back. */
+  const hostNamePingsAgain = new Set<string>();
 
   let activeMode: ActiveConnectionMode = 'local';
   let activeStatus: RemoteConnectionStatus = 'disconnected';
@@ -1668,7 +1670,10 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   };
 
   const refreshSavedHostName = (hostId: string): void => {
-    if (hostNamePings.has(hostId)) return;
+    if (hostNamePings.has(hostId)) {
+      hostNamePingsAgain.add(hostId);
+      return;
+    }
     const ping = pingSavedHost(hostId);
     if (ping === null) return;
     hostNamePings.add(hostId);
@@ -1676,6 +1681,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       .catch(() => {})
       .finally(() => {
         hostNamePings.delete(hostId);
+        if (hostNamePingsAgain.delete(hostId) && !disposed) refreshSavedHostName(hostId);
       });
   };
 

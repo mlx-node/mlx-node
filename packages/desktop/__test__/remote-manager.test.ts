@@ -58,14 +58,25 @@ import { startFakeRelay } from './fixtures/relay-harness.js';
 const NO_KEEPALIVE: WsOptions = { pingIntervalMs: 0, pongTimeoutMs: 0 };
 
 /** Every host ping the manager sends, so a test can wait for its reply to be handled. */
-const pings = vi.hoisted(() => ({ calls: [] as Array<{ port: number; settled: Promise<void> }> }));
+const pings = vi.hoisted(() => ({
+  calls: [] as Array<{ port: number; settled: Promise<void> }>,
+  /** When set, the next ping waits for it and then fails, like a ping the dropped link cut off. */
+  cutNext: null as Promise<void> | null,
+}));
 
 vi.mock('../src/remote/gateway.js', async (importActual) => {
   const actual = await importActual<typeof import('../src/remote/gateway.js')>();
   return {
     ...actual,
     pingRemoteHost: (opts: Parameters<typeof actual.pingRemoteHost>[0]) => {
-      const reply = actual.pingRemoteHost(opts);
+      const cut = pings.cutNext;
+      pings.cutNext = null;
+      const reply: ReturnType<typeof actual.pingRemoteHost> =
+        cut === null
+          ? actual.pingRemoteHost(opts)
+          : cut.then(() => {
+              throw new Error('The ping timed out.');
+            });
       pings.calls.push({
         port: opts.port,
         settled: reply.then(
@@ -4561,11 +4572,19 @@ describe('RemoteManager: through Cloudflare', () => {
     expect(api.uploads).toHaveLength(1);
   });
 
-  /** Pairs on the LAN, connects, then the host turns Cloudflare on and drops off the LAN once. */
-  async function pairThenHostTurnsOnCloudflare(
-    mode: 'remote-control' | 'remote-engine',
-    air: Partial<RemoteManagerOptions>,
-  ): Promise<{ air: TestPeerHarness; hostId: string; relayUrl: string }> {
+  interface LanPair {
+    air: TestPeerHarness;
+    hostId: string;
+    connect: (mode: 'remote-control' | 'remote-engine') => Promise<void>;
+    /** Sets up Cloudflare on Mac Studio; resolves to the relay URL. */
+    turnOnCloudflare: () => Promise<string>;
+    /** Mac Studio stops sharing until the Air notices, then shares again on the same port. */
+    dropOffLanOnce: () => Promise<void>;
+    relayOfSaved: () => string | undefined;
+  }
+
+  /** Mac Studio shares Control on a fixed LAN port, without Cloudflare yet, and the Air pairs with it. */
+  async function pairOnLan(air: Partial<RemoteManagerOptions>): Promise<LanPair> {
     const api = createFakeCloudflare();
     const relay = await startFakeRelay({ hostKey: newRelayKey(), accessKey: newRelayKey() });
     cleanups.push(() => relay.close());
@@ -4597,47 +4616,67 @@ describe('RemoteManager: through Cloudflare', () => {
     expect((await studio.manager.handleAction(on)).ok).toBe(true);
     const hostId = studio.manager.getState().host.hostId;
     await pairWithCode(studio, client, 'control');
-    expect((await client.manager.handleAction({ action: 'connect', payload: { mode, hostId } })).ok).toBe(true);
-    await settlePings();
-    expect(client.manager.getState().savedHosts[0]?.relay).toBeUndefined();
-
-    expect((await studio.manager.handleAction({ action: 'cloudflare-set-up-token', token: 'cf-api-token' })).ok).toBe(
-      true,
-    );
-    await waitFor(() => studio.manager.getState().cloudflare.status === 'ready', 5_000, 'the relay to connect');
-    const hostName = studio.manager.getState().cloudflare.hostName!;
-    const sent = pings.calls.length;
-
-    if (mode === 'remote-control') vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    expect((await studio.manager.handleAction({ action: 'update-host', payload: { mode: 'off' } })).ok).toBe(true);
-    await waitFor(() => client.manager.getState().active.status === 'reconnecting', 3_000, 'the client to lose it');
-    expect((await studio.manager.handleAction(on)).ok).toBe(true);
-    expect(pings.calls).toHaveLength(sent);
-    return { air: client, hostId, relayUrl: `https://${hostName}` };
+    return {
+      air: client,
+      hostId,
+      connect: async (mode) => {
+        expect((await client.manager.handleAction({ action: 'connect', payload: { mode, hostId } })).ok).toBe(true);
+      },
+      turnOnCloudflare: async () => {
+        const res = await studio.manager.handleAction({ action: 'cloudflare-set-up-token', token: 'cf-api-token' });
+        expect(res.ok).toBe(true);
+        await waitFor(() => studio.manager.getState().cloudflare.status === 'ready', 5_000, 'the relay to connect');
+        return `https://${studio.manager.getState().cloudflare.hostName!}`;
+      },
+      dropOffLanOnce: async () => {
+        const sent = pings.calls.length;
+        expect((await studio.manager.handleAction({ action: 'update-host', payload: { mode: 'off' } })).ok).toBe(true);
+        await waitFor(() => client.manager.getState().active.status === 'reconnecting', 3_000, 'the client to lose it');
+        expect((await studio.manager.handleAction(on)).ok).toBe(true);
+        expect(pings.calls).toHaveLength(sent);
+      },
+      relayOfSaved: () => client.manager.getState().savedHosts.find((saved) => saved.hostId === hostId)?.relay?.url,
+    };
   }
 
   it('learns a relay the host set up after pairing from the ping after Remote Control reconnects on its own', async () => {
-    const { air, hostId, relayUrl } = await pairThenHostTurnsOnCloudflare('remote-control', {
-      reconnectBaseMs: 30,
-      reconnectMaxMs: 60,
-    });
+    const lan = await pairOnLan({ reconnectBaseMs: 30, reconnectMaxMs: 60 });
+    await lan.connect('remote-control');
+    await settlePings();
+    expect(lan.relayOfSaved()).toBeUndefined();
+    const relayUrl = await lan.turnOnCloudflare();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await lan.dropOffLanOnce();
     await vi.advanceTimersByTimeAsync(60);
-    await waitFor(() => air.manager.getState().active.status === 'connected', 3_000, 'the automatic reconnect');
-    await waitFor(
-      () => air.manager.getState().savedHosts.find((saved) => saved.hostId === hostId)?.relay?.url === relayUrl,
-      3_000,
-      'the saved host to hold the relay',
-    );
+    await waitFor(() => lan.air.manager.getState().active.status === 'connected', 3_000, 'the automatic reconnect');
+    await waitFor(() => lan.relayOfSaved() === relayUrl, 3_000, 'the saved host to hold the relay');
   });
 
   it('learns a relay the host set up after pairing from the ping after Remote Engine recovers on its own', async () => {
-    const { air, hostId, relayUrl } = await pairThenHostTurnsOnCloudflare('remote-engine', { healthIntervalMs: 40 });
-    await waitFor(() => air.manager.getState().active.status === 'connected', 3_000, 'the health poll to recover');
-    await waitFor(
-      () => air.manager.getState().savedHosts.find((saved) => saved.hostId === hostId)?.relay?.url === relayUrl,
-      3_000,
-      'the saved host to hold the relay',
-    );
+    const lan = await pairOnLan({ healthIntervalMs: 40 });
+    await lan.connect('remote-engine');
+    await settlePings();
+    expect(lan.relayOfSaved()).toBeUndefined();
+    const relayUrl = await lan.turnOnCloudflare();
+    await lan.dropOffLanOnce();
+    await waitFor(() => lan.air.manager.getState().active.status === 'connected', 3_000, 'the health poll to recover');
+    await waitFor(() => lan.relayOfSaved() === relayUrl, 3_000, 'the saved host to hold the relay');
+  });
+
+  it('pings once more after a recovery that came while an older ping was in flight and then failed', async () => {
+    const lan = await pairOnLan({ healthIntervalMs: 40 });
+    const relayUrl = await lan.turnOnCloudflare();
+    let cut!: () => void;
+    pings.cutNext = new Promise<void>((resolve) => (cut = resolve));
+    await lan.connect('remote-engine');
+    const sent = pings.calls.length;
+    await lan.dropOffLanOnce();
+    await waitFor(() => lan.air.manager.getState().active.status === 'connected', 3_000, 'the health poll to recover');
+    expect(pings.calls).toHaveLength(sent);
+
+    cut();
+    await waitFor(() => lan.relayOfSaved() === relayUrl, 3_000, 'the saved host to hold the relay');
+    expect(pings.calls).toHaveLength(sent + 1);
   });
 
   it('sets up the relay, pairs with a Cloudflare address, and runs both modes through it', async () => {
