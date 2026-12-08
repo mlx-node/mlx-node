@@ -1382,7 +1382,7 @@ mod aligned_digest_buf {
 
     impl AlignedDigestBuf {
         pub fn new(min_bytes: usize) -> Option<Self> {
-            let len = min_bytes.max(1).next_multiple_of(DIGEST_IO_ALIGN);
+            let len = min_bytes.max(1).checked_next_multiple_of(DIGEST_IO_ALIGN)?;
             let layout = std::alloc::Layout::from_size_align(len, DIGEST_IO_ALIGN).ok()?;
             let raw = unsafe { std::alloc::alloc_zeroed(layout) };
             let ptr = std::ptr::NonNull::new(raw)?;
