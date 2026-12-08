@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
+import { readAgentTabReply } from '../../dashboard/src/chat/browser-host/reply.js';
 import * as wire from '../../dashboard/src/chat/browser/main-wire.js';
 import type {
   AgentTabEvent,
@@ -478,9 +479,16 @@ describe('screenshot of a covered tab', () => {
 /**
  * A debugger like {@link fakeCdp} whose answers the test can hold: `hold(match)` keeps the next command `match` takes
  * until the returned release runs. Each page agent install is a new document. A real key's focus check finds the
- * element `keyTarget` (an object id, or null for none) with the shadow roots `shadowRoots`.
+ * element `keyTarget` (an object id, or null for none) with the shadow roots `shadowRoots`; a read gets `read`.
  */
-function heldCdp(answers: { hits?: unknown; keyTarget?: string | null; shadowRoots?: string[] } = {}) {
+function heldCdp(
+  answers: {
+    hits?: unknown;
+    keyTarget?: string | null;
+    shadowRoots?: string[];
+    read?: { html: string; text: string };
+  } = {},
+) {
   const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
   const holds: Array<{ match: (method: string, params: Record<string, unknown>) => boolean; until: Promise<void> }> =
     [];
@@ -509,6 +517,7 @@ function heldCdp(answers: { hits?: unknown; keyTarget?: string | null; shadowRoo
     if (expression.startsWith('__mlx.type(')) {
       return { result: { value: { ok: true, picked: null, target: { role: 'textbox', name: 'Search' } } } };
     }
+    if (expression === '__mlx.html()') return { result: { value: answers.read ?? null } };
     if (expression === '__mlx.keyTarget()') {
       const id = answers.keyTarget === undefined ? 'focus-1' : answers.keyTarget;
       return id === null ? { result: { value: null } } : { result: { objectId: id } };
@@ -586,6 +595,22 @@ describe('a look checks control again before it answers', () => {
       release();
       expect(await pending).toMatchObject({ ok: false, code: 'user-control' });
     }
+  });
+});
+
+describe("a read fits the Control Panel's reply limit", () => {
+  it('cuts the HTML to the room a 1.6 million character address leaves, and keeps the text whole', async () => {
+    const base = 'https://example.com/?';
+    const url = base + 'q'.repeat(1_600_000 - base.length);
+    const read = { html: 'h'.repeat(limits.READ_HTML_MAX_CHARS), text: 't'.repeat(limits.READ_TEXT_MAX_CHARS) };
+    const { cdp } = heldCdp({ read });
+    const driver = createDriver({ cdp, page: fakePage({ url: () => url }), mode: () => 'chat', dark: () => false });
+    const reply = await driver.run({ kind: 'read' }, fakeControl());
+    expect(readAgentTabReply(reply)).not.toBeNull();
+    if (!reply.ok || reply.read === null) throw new Error('no read');
+    expect(reply.page.url).toBe(url);
+    expect(reply.read.text.length).toBe(limits.READ_TEXT_MAX_CHARS);
+    expect(reply.read.html.length).toBe(limits.REPLY_MAX_CHARS - url.length - 'Example'.length - read.text.length);
   });
 });
 

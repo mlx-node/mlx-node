@@ -30,6 +30,7 @@ import {
   QUIET_MS,
   READ_HTML_MAX_CHARS,
   READ_TEXT_MAX_CHARS,
+  REPLY_MAX_CHARS,
   SHOT_MAX_BYTES,
   SHOT_QUALITY,
   SHOT_RETRY_QUALITY,
@@ -163,6 +164,28 @@ export const PAGE_CAPS: PageCaps = {
 /** Installs `globalThis.__mlx` in the isolated world and yields its document id. */
 export function installExpression(): string {
   return `(() => { globalThis.__mlx = (${pageAgent.toString()})(window, ${JSON.stringify(PAGE_CAPS)}); return globalThis.__mlx.doc; })()`;
+}
+
+/** The characters of the facts' strings, as the Control Panel's reply reader counts them. */
+function factsChars(page: PageFacts): number {
+  let n = page.url.length + page.title.length + (page.picked?.length ?? 0);
+  if (page.target !== null) n += page.target.role.length + page.target.name.length;
+  for (const event of page.events) {
+    if (event.kind === 'window' || event.kind === 'blocked') n += event.url.length;
+    else if (event.kind === 'download') n += event.file.length;
+    else if (event.kind !== 'file-picker') n += event.text.length;
+  }
+  return n;
+}
+
+/**
+ * A read cut to the reply's room beside its facts: a URL can take up to 2 MiB of it. The text goes whole first, since
+ * it is what the Control Panel falls back to when the HTML gives little; the HTML gets the rest.
+ */
+function fitRead(read: { html: string; text: string }, page: PageFacts): { html: string; text: string } {
+  const room = Math.max(0, REPLY_MAX_CHARS - factsChars(page));
+  const text = read.text.slice(0, room);
+  return { html: read.html.slice(0, room - text.length), text };
 }
 
 const BLOCK_REASON: Readonly<Record<Exclude<AgentNavigation, 'allow'>, string>> = {
@@ -907,7 +930,10 @@ export function createDriver(deps: DriverDeps): Driver {
         const from = before();
         control.action('read', null);
         const read = await call<{ html: string; text: string }>('__mlx.html()');
-        return overtaken(from, control) ?? { ok: true, page: facts(from), walk: null, read, image: null };
+        const stop = overtaken(from, control);
+        if (stop !== null) return stop;
+        const page = facts(from);
+        return { ok: true, page, walk: null, read: fitRead(read, page), image: null };
       }
       case 'screenshot':
         return screenshot(control);
