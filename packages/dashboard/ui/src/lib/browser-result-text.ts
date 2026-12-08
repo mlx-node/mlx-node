@@ -77,7 +77,12 @@ export const AGENT_UPDATE_REASON = 'the agent needs an update';
 /** The fixed `reason:` words of each code that has them; `not-clickable` and `load-failed` also take the forms below. */
 export const BROWSER_ERROR_REASONS: Readonly<Partial<Record<BrowserErrorCode, readonly string[]>>> = {
   off: [AGENT_UPDATE_REASON],
-  'not-clickable': ['hidden', 'disabled', "the focus may be in another site's frame"],
+  'not-clickable': [
+    'hidden',
+    'disabled',
+    "the focus may be in another site's frame",
+    "the click would land in another site's frame",
+  ],
   blocked: ['not https', 'local address', 'not from this chat', 'not a web address'],
   'load-failed': ['the page crashed'],
   hidden: ['the tab is covered'],

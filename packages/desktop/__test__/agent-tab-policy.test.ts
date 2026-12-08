@@ -12,7 +12,12 @@ import type {
   AgentTabRequest,
   Walk,
 } from '../../dashboard/src/chat/browser/main-wire.js';
-import { coveredReason, isBrowserReason, TAB_CLOSED_REASON } from '../../dashboard/src/chat/browser/result-text.js';
+import {
+  coveredReason,
+  formatErrorText,
+  isBrowserReason,
+  TAB_CLOSED_REASON,
+} from '../../dashboard/src/chat/browser/result-text.js';
 import {
   blockReason,
   type Cdp,
@@ -1051,6 +1056,13 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     expect(reply).toMatchObject({ ok: false, code: 'not-clickable', reason: CLICK_ELSEWHERE_REASON });
     expect(reply.ok ? null : reply.walk).not.toBeNull();
     expect(page.pressed()).toBe(false);
+  });
+
+  it("C-1: the host keeps the reason line of a click held back from another site's frame, so the model reads why", () => {
+    expect(isBrowserReason('not-clickable', CLICK_ELSEWHERE_REASON)).toBe(true);
+    expect(formatErrorText('not-clickable', CLICK_ELSEWHERE_REASON).split('\n')[2]).toBe(
+      `reason: ${CLICK_ELSEWHERE_REASON}`,
+    );
   });
 
   it('C-1: presses a button of the target in its closed shadow root, after the hit test and at its point', async () => {
