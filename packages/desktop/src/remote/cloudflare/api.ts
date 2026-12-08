@@ -342,6 +342,17 @@ export async function uploadRelayScript(api: CloudflareApi, upload: RelayUpload)
   });
 }
 
+/** Whether the account holds a Worker of this name; only a not-found answer says it does not, any other failure throws. */
+export async function relayScriptExists(api: CloudflareApi, accountId: string, scriptName: string): Promise<boolean> {
+  try {
+    await call(api, 'GET', `/accounts/${segment(accountId)}/workers/scripts/${segment(scriptName)}/settings`);
+    return true;
+  } catch (error) {
+    if (error instanceof CloudflareApiError && error.kind === 'not-found') return false;
+    throw error;
+  }
+}
+
 /** Serves the script on `<script>.<subdomain>.workers.dev`, without preview URLs. */
 export async function enableScriptSubdomain(api: CloudflareApi, accountId: string, scriptName: string): Promise<void> {
   await call(api, 'POST', `/accounts/${segment(accountId)}/workers/scripts/${segment(scriptName)}/subdomain`, {

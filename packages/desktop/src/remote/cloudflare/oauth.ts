@@ -256,19 +256,30 @@ export function refreshCloudflareToken(input: {
   );
 }
 
+/** The token a revoke of this grant sends: its refresh token, or the access token of a grant sent without one. */
+export function cloudflareRevokeTarget(grant: CloudflareTokens): {
+  token: string;
+  hint: 'refresh_token' | 'access_token';
+} {
+  return grant.refreshToken !== null
+    ? { token: grant.refreshToken, hint: 'refresh_token' }
+    : { token: grant.accessToken, hint: 'access_token' };
+}
+
 /**
- * Asks Cloudflare to end the grant of this refresh token; never throws. `revoked` on HTTP 200 (RFC 7009 answers 200
- * for a token it does not know too), `try-again` when no answer came or it was 429 or 5xx, else `refused`.
+ * Asks Cloudflare to end this grant; never throws. `revoked` on HTTP 200 (RFC 7009 answers 200 for a token it does not
+ * know too), `try-again` when no answer came or it was 429 or 5xx, else `refused`.
  */
 export async function revokeCloudflareToken(input: {
   clientId: string;
-  token: string;
+  grant: CloudflareTokens;
   fetch?: typeof fetch;
 }): Promise<'revoked' | 'try-again' | 'refused'> {
+  const target = cloudflareRevokeTarget(input.grant);
   const reply = await postForm(input.fetch ?? fetch, CLOUDFLARE_REVOKE_ENDPOINT, [
     ['client_id', input.clientId],
-    ['token_type_hint', 'refresh_token'],
-    ['token', input.token],
+    ['token_type_hint', target.hint],
+    ['token', target.token],
   ]);
   if (reply === null || reply.status === 429 || reply.status >= 500) return 'try-again';
   return reply.status === 200 ? 'revoked' : 'refused';

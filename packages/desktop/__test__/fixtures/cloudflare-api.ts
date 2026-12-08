@@ -183,6 +183,9 @@ export function createFakeCloudflare(owned: { id: string; name: string } = FAKE_
         await fake.onUpload?.(upload);
         return envelope({ id: scriptName });
       }
+      if (method === 'GET' && sub === 'settings') {
+        return fake.scripts.has(scriptName) ? envelope({ bindings: [] }) : failure(404, [10007]);
+      }
       if (method === 'POST' && sub === 'subdomain') {
         fake.enabled.add(scriptName);
         return envelope({ enabled: true });

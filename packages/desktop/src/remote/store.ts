@@ -897,6 +897,8 @@ export class RemoteStore {
   private _notifyingPairRequests = false;
 
   private _persistChain: Promise<void> = Promise.resolve();
+  /** Host relay changes, each read against what the one before it wrote. */
+  private _relayChain: Promise<unknown> = Promise.resolve();
   private _cloudflareRevision = 0;
   private _lastSeenDirty = false;
   private _lastSeenTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1758,42 +1760,91 @@ export class RemoteStore {
     return { encrypted: false, data: plaintext };
   }
 
+  /** A host's sealed relay key with the URL it was saved for, or null when there is none or it cannot be read. */
+  private _openRelayKey(hostId: string): RelayEndpoint | null {
+    const text = this._openSecret(this._secrets.relayKeys?.[hostId]);
+    if (text === null) return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return null;
+    }
+    if (!isRecord(parsed) || typeof parsed.url !== 'string' || !isRelayKey(parsed.accessKey)) return null;
+    return { url: parsed.url, accessKey: parsed.accessKey };
+  }
+
   /** A saved host's relay with its access key, or null when it has none (or the key is gone). */
   getHostRelay(hostId: string): RelayEndpoint | null {
     const host = this._config.savedHosts.find((entry) => entry.hostId === hostId);
     if (host?.relay === undefined) return null;
-    const accessKey = this._openSecret(this._secrets.relayKeys?.[hostId]);
-    return accessKey !== null && isRelayKey(accessKey) ? { url: host.relay.url, accessKey } : null;
+    const saved = this._openRelayKey(hostId);
+    // A key saved for another URL: no relay ever had this pair.
+    return saved !== null && saved.url === host.relay.url ? saved : null;
   }
 
   /**
    * Sets or drops a saved host's relay. A host known only by its relay is kept as it is when the relay goes, so it
    * still shows; it cannot be reached until it has a relay or an address again. True when anything changed.
+   *
+   * Changes run one at a time, in the order sent. A set writes the key (sealed with its URL) first and a drop the URL
+   * first, and each is read back only once its file is written: the same relay sent again after a failed write writes
+   * what that write left out.
    */
-  async setHostRelay(hostId: string, relay: RelayEndpoint | null): Promise<boolean> {
+  setHostRelay(hostId: string, relay: RelayEndpoint | null): Promise<boolean> {
+    const run = (): Promise<boolean> => this._applyHostRelay(hostId, relay);
+    const next = this._relayChain.then(run, run);
+    this._relayChain = next.catch(() => {});
+    return next;
+  }
+
+  private async _applyHostRelay(hostId: string, relay: RelayEndpoint | null): Promise<boolean> {
     const host = this._config.savedHosts.find((entry) => entry.hostId === hostId);
     if (host === undefined) return false;
-    const current = this.getHostRelay(hostId);
-    if (
-      relay === null
-        ? current === null && host.relay === undefined
-        : current !== null && current.url === relay.url && current.accessKey === relay.accessKey
-    ) {
-      return false;
-    }
     const url = relay === null ? null : parseStoredRelayUrl(relay.url);
     if (relay !== null && (url === null || !isRelayKey(relay.accessKey))) return false;
-    const relayKeys = { ...this._secrets.relayKeys };
-    if (relay === null || url === null) {
-      delete host.relay;
-      delete relayKeys[hostId];
+    const saved = this._openRelayKey(hostId);
+    const keyStale =
+      relay === null
+        ? this._secrets.relayKeys?.[hostId] !== undefined
+        : saved === null || saved.url !== url || saved.accessKey !== relay.accessKey;
+    const urlStale = (host.relay?.url ?? null) !== url;
+    if (!keyStale && !urlStale) return false;
+
+    const sealed = relay === null ? null : this._sealSecret(JSON.stringify({ url, accessKey: relay.accessKey }));
+    const withKey = (current: PersistedRemoteSecrets): PersistedRemoteSecrets => {
+      if (sealed !== null && !this._config.savedHosts.some((entry) => entry.hostId === hostId)) return current;
+      const relayKeys = { ...current.relayKeys };
+      if (sealed === null) delete relayKeys[hostId];
+      else relayKeys[hostId] = sealed;
+      return { ...current, relayKeys };
+    };
+    const withUrl = (current: PersistedRemoteConfig): PersistedRemoteConfig => ({
+      ...current,
+      savedHosts: current.savedHosts.map((entry) => {
+        if (entry.hostId !== hostId) return entry;
+        const { relay: _dropped, ...rest } = entry;
+        return url === null ? rest : { ...rest, relay: { url } };
+      }),
+    });
+    const writeKey = (): Promise<void> =>
+      this._persistSecrets(withKey, () => {
+        this._secrets = withKey(this._secrets);
+      });
+    const writeUrl = (): Promise<void> =>
+      this._persistConfig(withUrl, () => {
+        const live = this._config.savedHosts.find((entry) => entry.hostId === hostId);
+        if (live === undefined) return;
+        if (url === null) delete live.relay;
+        else live.relay = { url };
+      });
+    if (relay === null) {
+      if (urlStale) await writeUrl();
+      if (keyStale) await writeKey();
     } else {
-      host.relay = { url };
-      relayKeys[hostId] = this._sealSecret(relay.accessKey);
+      if (keyStale) await writeKey();
+      if (urlStale) await writeUrl();
     }
-    this._secrets = { ...this._secrets, relayKeys };
-    await this._persistConfig();
-    await this._persistSecrets();
     return true;
   }
 

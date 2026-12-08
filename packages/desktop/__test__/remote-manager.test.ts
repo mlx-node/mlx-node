@@ -4765,7 +4765,7 @@ describe('RemoteManager: through Cloudflare', () => {
     };
     const relayUrl = await lan.turnOnCloudflare();
     await pingOnConnect();
-    expect(lan.relayOfSaved()).toBe(relayUrl);
+    await waitFor(() => lan.relayOfSaved() === relayUrl, 3_000, 'the saved host to hold the relay');
 
     locked = true;
     await pingOnConnect();

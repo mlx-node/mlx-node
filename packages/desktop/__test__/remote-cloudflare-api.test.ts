@@ -19,6 +19,7 @@ import {
   getWorkersSubdomain,
   isValidWorkersSubdomain,
   listCloudflareAccounts,
+  relayScriptExists,
   uploadRelayScript,
   type CloudflareApi,
   type RelayUpload,
@@ -261,9 +262,10 @@ describe('the token calls', () => {
       json(429, {}),
       json(400, { error: 'invalid_request' }),
     );
+    const grant = { accessToken: 'acc-9', refreshToken: 'ref-9', expiresAt: 0 };
     const outcomes: string[] = [];
     for (let i = 0; i < 5; i++) {
-      outcomes.push(await revokeCloudflareToken({ clientId: 'client-1', token: 'ref-9', fetch: fake.fetch }));
+      outcomes.push(await revokeCloudflareToken({ clientId: 'client-1', grant, fetch: fake.fetch }));
     }
     expect(outcomes).toEqual(['revoked', 'try-again', 'try-again', 'try-again', 'refused']);
     const call = fake.calls[0]!;
@@ -275,6 +277,17 @@ describe('the token calls', () => {
       ['client_id', 'client-1'],
       ['token_type_hint', 'refresh_token'],
       ['token', 'ref-9'],
+    ]);
+  });
+
+  it('revokes the access token of a grant that came without a refresh token', async () => {
+    const fake = fakeFetch(json(200, {}));
+    const grant = { accessToken: 'acc-9', refreshToken: null, expiresAt: 0 };
+    expect(await revokeCloudflareToken({ clientId: 'client-1', grant, fetch: fake.fetch })).toBe('revoked');
+    expect(formOf(fake.calls[0]!)).toEqual([
+      ['client_id', 'client-1'],
+      ['token_type_hint', 'access_token'],
+      ['token', 'acc-9'],
     ]);
   });
 });
@@ -561,6 +574,17 @@ describe('the Cloudflare API', () => {
     expect(header(call, 'content-type')).toBe('application/json');
     expect(JSON.parse(call.init.body as string)).toEqual({ enabled: true, previews_enabled: false });
     expectHeaders(call);
+  });
+
+  it('tells whether the account has a script of this name: only a not-found answer means no', async () => {
+    const fake = fakeFetch(ok({ bindings: [] }), fail(404, 10007), fail(400, 10007), fail(500, 10013));
+    expect(await relayScriptExists(api(fake), 'acc1', 'portato-relay')).toBe(true);
+    expect(fake.calls[0]!.url).toBe(`${CLOUDFLARE_API_BASE}/accounts/acc1/workers/scripts/portato-relay/settings`);
+    expect(fake.calls[0]!.init.method).toBe('GET');
+    expectHeaders(fake.calls[0]!);
+    expect(await relayScriptExists(api(fake), 'acc1', 'portato-relay')).toBe(false);
+    expect(await relayScriptExists(api(fake), 'acc1', 'portato-relay')).toBe(false);
+    await expect(relayScriptExists(api(fake), 'acc1', 'portato-relay')).rejects.toMatchObject({ kind: 'other' });
   });
 
   it('deletes with force, and a script already gone is fine', async () => {
