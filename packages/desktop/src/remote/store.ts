@@ -223,6 +223,19 @@ export interface CloudflareSecrets {
   apiToken: string | null;
 }
 
+/** A Cloudflare save or forget that failed, with the files it wrote before it failed. */
+export class CloudflareWriteError extends Error {
+  readonly secretsWritten: boolean;
+  readonly configWritten: boolean;
+
+  constructor(cause: unknown, written: { secrets: boolean; config: boolean }) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = 'CloudflareWriteError';
+    this.secretsWritten = written.secrets;
+    this.configWritten = written.config;
+  }
+}
+
 export interface StartPairingOptions {
   scope: RemoteScope;
   hostId: string;
@@ -1801,35 +1814,42 @@ export class RemoteStore {
   /**
    * Saves this Mac's relay and its secrets; null for both forgets them. A save writes the secrets first and a forget the
    * config first, and each is read back only once its file is written: a failed write never leaves a relay config
-   * beside secrets it was not saved with.
+   * beside secrets it was not saved with. A failure rejects with a {@link CloudflareWriteError}.
    */
   async setCloudflare(config: CloudflareRelayConfig | null, secrets: CloudflareSecrets | null): Promise<void> {
-    if (secrets !== null && !this.hasOsKeychain()) throw new Error(CLOUDFLARE_KEYCHAIN_TEXT);
-    const sealed = secrets === null ? null : this._sealSecret(JSON.stringify(secrets));
-    const withSecrets = (current: PersistedRemoteSecrets): PersistedRemoteSecrets => {
-      if (sealed !== null) return { ...current, cloudflare: sealed };
-      const { cloudflare: _dropped, ...rest } = current;
-      return rest;
-    };
-    const withConfig = (current: PersistedRemoteConfig): PersistedRemoteConfig => {
-      const { cloudflare: _dropped, ...rest } = current;
-      return config === null ? rest : { ...rest, cloudflare: { ...config } };
-    };
-    const writeSecrets = (): Promise<void> =>
-      this._persistSecrets(withSecrets, () => {
-        this._secrets = withSecrets(this._secrets);
-      });
-    const writeConfig = (): Promise<void> =>
-      this._persistConfig(withConfig, () => {
-        if (config === null) delete this._config.cloudflare;
-        else this._config.cloudflare = { ...config };
-      });
-    if (config === null) {
-      await writeConfig();
-      await writeSecrets();
-    } else {
-      await writeSecrets();
-      await writeConfig();
+    const written = { secrets: false, config: false };
+    try {
+      if (secrets !== null && !this.hasOsKeychain()) throw new Error(CLOUDFLARE_KEYCHAIN_TEXT);
+      const sealed = secrets === null ? null : this._sealSecret(JSON.stringify(secrets));
+      const withSecrets = (current: PersistedRemoteSecrets): PersistedRemoteSecrets => {
+        if (sealed !== null) return { ...current, cloudflare: sealed };
+        const { cloudflare: _dropped, ...rest } = current;
+        return rest;
+      };
+      const withConfig = (current: PersistedRemoteConfig): PersistedRemoteConfig => {
+        const { cloudflare: _dropped, ...rest } = current;
+        return config === null ? rest : { ...rest, cloudflare: { ...config } };
+      };
+      const writeSecrets = (): Promise<void> =>
+        this._persistSecrets(withSecrets, () => {
+          this._secrets = withSecrets(this._secrets);
+          written.secrets = true;
+        });
+      const writeConfig = (): Promise<void> =>
+        this._persistConfig(withConfig, () => {
+          if (config === null) delete this._config.cloudflare;
+          else this._config.cloudflare = { ...config };
+          written.config = true;
+        });
+      if (config === null) {
+        await writeConfig();
+        await writeSecrets();
+      } else {
+        await writeSecrets();
+        await writeConfig();
+      }
+    } catch (err) {
+      throw new CloudflareWriteError(err, { ...written });
     }
   }
 

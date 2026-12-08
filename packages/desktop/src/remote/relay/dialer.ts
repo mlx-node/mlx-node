@@ -56,9 +56,10 @@ export interface RelayStreamOpener {
 
 export interface RemoteDialer {
   /**
-   * A secured connection to the Mac. Direct goes first while the Mac is near, or no recent dial picked the relay; a
-   * direct try (TCP and TLS together at most {@link DIRECT_PROBE_MS}) that fails at any step (TCP, TLS, PQ, pin)
-   * moves on to the relay within the same deadline. A path is cached only once `secure` has passed on it.
+   * A secured connection to the Mac. Direct goes first while the Mac is near, when no recent dial picked the relay,
+   * or when the last direct try is {@link PATH_CACHE_MS} old; a direct try (TCP and TLS together at most
+   * {@link DIRECT_PROBE_MS}) that fails at any step (TCP, TLS, PQ, pin) moves on to the relay within the same
+   * deadline. A path is cached only once `secure` has passed on it.
    */
   connect<T>(route: DialRoute, timeoutMs: number, secure: SecureStream<T>, signal?: AbortSignal): Promise<T>;
   /** Drops the cached path, so the next dial chooses again. */
@@ -130,6 +131,7 @@ export function createRemoteDialer(opts: RemoteDialerOptions): RemoteDialer {
   const now = opts.now ?? Date.now;
   const cache = new Map<string, { path: RemotePath; until: number }>();
   const lastPath = new Map<string, RemotePath>();
+  const directTriedAt = new Map<string, number>();
 
   const setLast = (hostId: string | null, path: RemotePath | null): void => {
     if (hostId === null) return;
@@ -147,6 +149,7 @@ export function createRemoteDialer(opts: RemoteDialerOptions): RemoteDialer {
   const forget = (hostId: string | null): void => {
     if (hostId === null) return;
     cache.delete(hostId);
+    directTriedAt.delete(hostId);
     setLast(hostId, null);
   };
 
@@ -159,6 +162,16 @@ export function createRemoteDialer(opts: RemoteDialerOptions): RemoteDialer {
       return null;
     }
     return entry.path;
+  };
+
+  /**
+   * A cached relay skips direct only until the last direct try is a cache length old, or after now when the clock
+   * stepped back; relay successes do not count.
+   */
+  const directDue = (hostId: string | null): boolean => {
+    if (cachedPath(hostId) !== 'relay') return true;
+    const triedAt = hostId === null ? undefined : directTriedAt.get(hostId);
+    return triedAt === undefined || now() < triedAt || now() - triedAt >= pathCacheMs;
   };
 
   return {
@@ -176,6 +189,7 @@ export function createRemoteDialer(opts: RemoteDialerOptions): RemoteDialer {
       let cut = false;
       /** Direct TCP then TLS within the deadline; a `capMs` timer ends the try sooner and sets `cut`. */
       const tryDirect = async (capMs: number): Promise<T> => {
+        if (route.hostId !== null) directTriedAt.set(route.hostId, now());
         const cap = new AbortController();
         let stream: Duplex | null = null;
         const timer =
@@ -203,7 +217,7 @@ export function createRemoteDialer(opts: RemoteDialerOptions): RemoteDialer {
       const probeCap = (): number => (timeoutMs > 0 ? Math.min(directProbeMs, remaining()) : directProbeMs);
       let directFailed = false;
       const nearby = route.hostId !== null && opts.isNearby(route.hostId);
-      if (hasDirect && (nearby || cachedPath(route.hostId) !== 'relay')) {
+      if (hasDirect && (nearby || directDue(route.hostId))) {
         // The direct try is a probe even while Bonjour sees the Mac: a firewall that drops packets to its port must
         // still leave the relay its time.
         try {
@@ -258,6 +272,7 @@ export function createRemoteDialer(opts: RemoteDialerOptions): RemoteDialer {
     close(): void {
       cache.clear();
       lastPath.clear();
+      directTriedAt.clear();
       opts.relay.close();
     },
   };

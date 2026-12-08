@@ -18,6 +18,7 @@ import {
   relayKeyRefusedText,
   RELAY_VERSION,
   relayScriptName,
+  ROTATION_DRAIN_MS,
   SHARING_OFF_TEXT,
   SIGN_IN_TIMED_OUT_TEXT,
   UNKNOWN_ACCOUNT_TEXT,
@@ -1955,6 +1956,246 @@ describe('Cloudflare sign-in that is never saved', () => {
     vi.useRealTimers();
     expect(revoked(rig)).toEqual(['oauth-refresh-1']);
     expect(rig.api.calls.filter((call) => call.path.startsWith('/accounts'))).toEqual([]);
+  });
+
+  it('on quit while a new sign-in is saved, keeps it when the keychain cannot read the secrets back', async () => {
+    for (const before of ['nothing', 'a saved sign-in'] as const) {
+      const port = await freePort();
+      const keychain = { reads: true };
+      const box = reversingSecretBox();
+      const writes: { hold: Promise<void> | null; reached: () => void } = { hold: null, reached: () => {} };
+      const rig = await startRig({
+        ...(before === 'a saved sign-in'
+          ? {
+              seed: seeded(
+                { auth: 'oauth' },
+                {
+                  apiToken: null,
+                  oauth: { accessToken: 'old-access', refreshToken: 'old-refresh', expiresAt: NOW + 3_600_000 },
+                },
+              ),
+            }
+          : {}),
+        loopbackPort: port,
+        secretBox: {
+          ...box,
+          decrypt: (ciphertext) => {
+            if (!keychain.reads) throw new Error('keychain locked');
+            return box.decrypt(ciphertext);
+          },
+        },
+        writePrivateFile: async (file, content) => {
+          const hold = writes.hold;
+          if (hold !== null && file.endsWith('secrets.json')) {
+            writes.hold = null;
+            writes.reached();
+            await hold;
+          }
+          await atomicWritePrivateFile(file, content);
+        },
+      });
+      rig.api.subdomain = 'alice';
+      if (before === 'a saved sign-in') rig.api.scripts.set(SCRIPT, true);
+      let release!: () => void;
+      writes.hold = new Promise<void>((resolve) => (release = resolve));
+      cleanups.push(() => release());
+      const reached = new Promise<void>((resolve) => (writes.reached = resolve));
+      await browserSignIn(rig, port);
+      await reached;
+      keychain.reads = false;
+      const drained = rig.cf.dispose();
+      release();
+      await drained;
+      expect(rig.store.getCloudflareSecrets()).toBeNull();
+      expect([before, revoked(rig)]).toEqual([before, before === 'nothing' ? [] : ['old-refresh']]);
+      await rig.store.flush();
+      const reopened = await openRemoteStore({ dir: rig.storeDir, secretBox: reversingSecretBox() });
+      expect([before, reopened.getCloudflareConfig()?.auth, reopened.getCloudflareSecrets()?.oauth]).toEqual([
+        before,
+        'oauth',
+        { accessToken: 'oauth-access-1', refreshToken: 'oauth-refresh-1', expiresAt: NOW + 3_600_000 },
+      ]);
+    }
+  });
+
+  it('on quit while the saved sign-in is refreshed, waits for its new tokens on disk, at most ROTATION_DRAIN_MS', async () => {
+    for (const answerAt of [8_000, 12_000]) {
+      const rig = await startRig({
+        seed: seeded(
+          { auth: 'oauth', deployedVersion: 'older' },
+          {
+            apiToken: null,
+            oauth: { accessToken: 'old-access', refreshToken: 'old-refresh', expiresAt: NOW + 30_000 },
+          },
+        ),
+      });
+      rig.api.subdomain = 'alice';
+      rig.api.scripts.set(SCRIPT, true);
+      const refresh = rig.api.holdNext(`POST ${CLOUDFLARE_TOKEN_ENDPOINT}`);
+      cleanups.push(() => refresh.release());
+      rig.cf.sync();
+      await refresh.reached;
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      let onDisk: string | null | undefined;
+      const drained = rig.cf.dispose().then(() => {
+        onDisk = rig.store.getCloudflareSecrets()?.oauth?.refreshToken;
+      });
+      if (answerAt < ROTATION_DRAIN_MS) {
+        await vi.advanceTimersByTimeAsync(answerAt);
+        expect([answerAt, onDisk]).toEqual([answerAt, undefined]);
+        refresh.release();
+        await drained;
+        expect([answerAt, onDisk]).toEqual([answerAt, 'oauth-refresh-1']);
+      } else {
+        await vi.advanceTimersByTimeAsync(ROTATION_DRAIN_MS - 1);
+        expect([answerAt, onDisk]).toEqual([answerAt, undefined]);
+        await vi.advanceTimersByTimeAsync(1);
+        expect([answerAt, onDisk]).toEqual([answerAt, 'old-refresh']);
+        await vi.advanceTimersByTimeAsync(answerAt - ROTATION_DRAIN_MS);
+        refresh.release();
+      }
+      vi.useRealTimers();
+      await vi.waitFor(() => expect(rig.store.getCloudflareSecrets()?.oauth?.refreshToken).toBe('oauth-refresh-1'));
+      expect(rig.api.uploads).toEqual([]);
+    }
+  });
+
+  it('rolls back a first setup whose save fails: deletes the Worker, ends the sign-in, then shows the error', async () => {
+    for (const failing of ['config.json', 'secrets.json'] as const) {
+      const port = await freePort();
+      const writes = { fail: null as string | null };
+      const rig = await startRig({
+        loopbackPort: port,
+        writePrivateFile: async (file, content) => {
+          if (writes.fail !== null && file.endsWith(writes.fail)) {
+            writes.fail = null;
+            throw new Error('disk full');
+          }
+          await atomicWritePrivateFile(file, content);
+        },
+      });
+      const revoke = rig.api.holdNext(`POST ${CLOUDFLARE_REVOKE_ENDPOINT}`);
+      cleanups.push(() => revoke.release());
+      writes.fail = failing;
+      await browserSignIn(rig, port);
+      await vi.waitFor(() =>
+        expect([failing, deletesThenRevokes(rig)]).toEqual([failing, ['Bearer oauth-access-1', 'revoke']]),
+      );
+      expect([failing, rig.cf.getState().status]).toEqual([failing, 'deploying']);
+      expect(rig.api.scripts.has(SCRIPT)).toBe(false);
+      revoke.release();
+      await vi.waitFor(() =>
+        expect([failing, rig.cf.getState()]).toMatchObject([failing, { status: 'error', error: 'disk full' }]),
+      );
+      rig.cf.sync();
+      await rig.cf.dispose();
+      expect([failing, revoked(rig)]).toEqual([failing, ['oauth-refresh-1']]);
+      await rig.store.flush();
+      const reopened = await openRemoteStore({ dir: rig.storeDir, secretBox: reversingSecretBox() });
+      expect([failing, reopened.getCloudflareConfig(), reopened.getCloudflareSecrets()]).toEqual([failing, null, null]);
+    }
+  });
+
+  it('keeps the Worker when quit comes while a first setup is saved; the next launch ends what it left', async () => {
+    for (const failing of ['config.json', 'secrets.json'] as const) {
+      const port = await freePort();
+      const writes: { fail: string | null; reached: () => void; hold: Promise<void> | null } = {
+        fail: null,
+        reached: () => {},
+        hold: null,
+      };
+      const rig = await startRig({
+        loopbackPort: port,
+        writePrivateFile: async (file, content) => {
+          const hold = writes.hold;
+          if (hold !== null && writes.fail !== null && file.endsWith(writes.fail)) {
+            writes.fail = null;
+            writes.hold = null;
+            writes.reached();
+            await hold;
+            throw new Error('disk full');
+          }
+          await atomicWritePrivateFile(file, content);
+        },
+      });
+      let release!: () => void;
+      writes.hold = new Promise<void>((resolve) => (release = resolve));
+      cleanups.push(() => release());
+      writes.fail = failing;
+      const reached = new Promise<void>((resolve) => (writes.reached = resolve));
+      await browserSignIn(rig, port);
+      await reached;
+      const drained = rig.cf.dispose();
+      release();
+      await drained;
+      expect([failing, deletesThenRevokes(rig)]).toEqual([failing, failing === 'config.json' ? [] : ['revoke']]);
+      expect(rig.api.scripts.get(SCRIPT)).toBe(true);
+
+      const next = await startRig({ after: rig, reopen: true });
+      await vi.waitFor(() => expect([failing, next.store.getCloudflareSecrets()]).toEqual([failing, null]));
+      expect([failing, revoked(rig)]).toEqual([failing, ['oauth-refresh-1']]);
+      await next.cf.setUpWithToken('cf-api-token');
+      expect([failing, rig.api.calls.some((call) => call.method === 'DELETE')]).toEqual([failing, false]);
+      expect(next.store.getCloudflareConfig()).toMatchObject({ accountId: FAKE_ACCOUNT.id, scriptName: SCRIPT });
+    }
+  });
+
+  it('treats a new sign-in whose secrets were saved before a failed config write as the saved one: quit keeps it, Try again saves its refresh', async () => {
+    for (const next of ['quit', 'retry'] as const) {
+      const port = await freePort();
+      const clock = { t: NOW };
+      const keychain = { reads: true };
+      const box = reversingSecretBox();
+      const writes = { fail: null as string | null };
+      const rig = await startRig({
+        seed: seeded(
+          { auth: 'oauth' },
+          {
+            apiToken: null,
+            oauth: { accessToken: 'old-access', refreshToken: 'old-refresh', expiresAt: NOW + 3_600_000 },
+          },
+        ),
+        loopbackPort: port,
+        now: () => clock.t,
+        secretBox: {
+          ...box,
+          decrypt: (ciphertext) => {
+            if (!keychain.reads) throw new Error('keychain locked');
+            return box.decrypt(ciphertext);
+          },
+        },
+        writePrivateFile: async (file, content) => {
+          if (writes.fail !== null && file.endsWith(writes.fail)) {
+            writes.fail = null;
+            throw new Error('disk full');
+          }
+          await atomicWritePrivateFile(file, content);
+        },
+      });
+      rig.api.subdomain = 'alice';
+      rig.api.scripts.set(SCRIPT, true);
+      writes.fail = 'config.json';
+      await browserSignIn(rig, port);
+      await vi.waitFor(() =>
+        expect([next, rig.cf.getState()]).toMatchObject([next, { status: 'error', error: 'disk full' }]),
+      );
+      expect([next, rig.store.getCloudflareSecrets()?.oauth?.refreshToken]).toEqual([next, 'oauth-refresh-1']);
+      await vi.waitFor(() => expect([next, revoked(rig)]).toEqual([next, ['old-refresh']]));
+
+      if (next === 'quit') {
+        keychain.reads = false;
+        await rig.cf.dispose();
+        expect([next, revoked(rig)]).toEqual([next, ['old-refresh']]);
+        continue;
+      }
+      clock.t = NOW + 2 * 3_600_000;
+      rig.api.tokens = { access_token: 'oauth-access-2', refresh_token: 'oauth-refresh-2', expires_in: 3600 };
+      rig.api.failNext(`GET /accounts/${FAKE_ACCOUNT.id}/workers/subdomain`, 500, [10013]);
+      await expect(rig.cf.retry()).rejects.toThrow();
+      expect([next, rig.store.getCloudflareSecrets()?.oauth?.refreshToken]).toEqual([next, 'oauth-refresh-2']);
+      await rig.cf.dispose();
+      expect([next, revoked(rig)]).toEqual([next, ['old-refresh']]);
+    }
   });
 });
 

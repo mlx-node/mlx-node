@@ -26,6 +26,7 @@ import {
 import { RELAY_SOURCE } from '../relay/worker/relay-source.js';
 import {
   CLOUDFLARE_KEYCHAIN_TEXT,
+  CloudflareWriteError,
   type CloudflareRelayConfig,
   type CloudflareSecrets,
   type RemoteStore,
@@ -74,6 +75,11 @@ const SUBDOMAIN_TRIES = 3;
 const REVOKE_WAITS_MS = [1_000, 3_000];
 /** On quit, the longest wait for the revokes, code exchanges and held refreshes still in flight. */
 export const DISPOSE_DRAIN_MS = 3_000;
+/**
+ * On quit, the longest wait for a refresh of the saved sign-in and its write: once Cloudflare answers, the saved refresh
+ * token is spent, and a launch with only that one must sign in again.
+ */
+export const ROTATION_DRAIN_MS = 10_000;
 
 export const SHARING_OFF_TEXT = 'Pick a sharing mode first.';
 export const NO_OAUTH_TEXT = 'This build cannot sign in to Cloudflare in the browser. Use an API token instead.';
@@ -238,7 +244,10 @@ export interface CloudflareRelay {
   turnOff(): Promise<void>;
   /** Starts or stops the host connector for the current sharing mode; redeploys a relay of an older version. */
   sync(): void;
-  /** Resolves once the revokes and token calls in flight are answered, at most {@link DISPOSE_DRAIN_MS} later. */
+  /**
+   * Resolves once the revokes and token calls in flight are answered, at most {@link DISPOSE_DRAIN_MS} later, or
+   * {@link ROTATION_DRAIN_MS} for a refresh of the saved sign-in and its write.
+   */
   dispose(): Promise<void>;
 }
 
@@ -273,29 +282,38 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
   let endingOrphan = false;
   /** Revokes, code exchanges, held refreshes and saves in flight: quit waits for them. */
   const inFlight = new Set<Promise<unknown>>();
+  /** Refreshes of the saved sign-in with their writes: quit waits longer for them. */
+  const rotations = new Set<Promise<unknown>>();
   let drained: Promise<void> | null = null;
 
-  const track = <T>(work: Promise<T>): Promise<T> => {
-    inFlight.add(work);
+  const track = <T>(work: Promise<T>, into: Set<Promise<unknown>> = inFlight): Promise<T> => {
+    into.add(work);
     const settled = (): void => {
-      inFlight.delete(work);
+      into.delete(work);
     };
     void work.then(settled, settled);
     return work;
   };
 
+  /** Waits for the work in flight {@link DISPOSE_DRAIN_MS} from now, and for rotations {@link ROTATION_DRAIN_MS}. */
   const drain = async (): Promise<void> => {
-    if (inFlight.size === 0) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const limit = new Promise<'limit'>((resolve) => {
-      timer = setTimeout(() => resolve('limit'), DISPOSE_DRAIN_MS);
-    });
-    try {
-      while (inFlight.size > 0) {
-        if ((await Promise.race([Promise.allSettled(inFlight), limit])) === 'limit') return;
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    const limit = (ms: number): Promise<'limit'> =>
+      new Promise((resolve) => {
+        timers.push(setTimeout(() => resolve('limit'), ms));
+      });
+    const waitFor = async (pending: () => Array<Promise<unknown>>, until: Promise<'limit'>): Promise<void> => {
+      for (let work = pending(); work.length > 0; work = pending()) {
+        if ((await Promise.race([Promise.allSettled(work), until])) === 'limit') return;
       }
+    };
+    const short = limit(DISPOSE_DRAIN_MS);
+    const long = limit(ROTATION_DRAIN_MS);
+    try {
+      await waitFor(() => [...inFlight, ...rotations], short);
+      await waitFor(() => [...rotations], long);
     } finally {
-      clearTimeout(timer);
+      for (const timer of timers) clearTimeout(timer);
     }
   };
 
@@ -426,6 +444,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
   /**
    * Saves the relay with this credential, which the save owns until its write settles. Then the sign-in the store no
    * longer holds is ended: the replaced one, or after a failed write the new one, unless it is still held for Try again.
+   * Which one is decided by what the store wrote, never by reading the secrets back: the keychain can refuse that read.
    */
   const keep = (
     config: CloudflareRelayConfig,
@@ -435,17 +454,22 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     track(
       (async () => {
         saving = secrets;
+        let written = false;
         try {
           await opts.store.setCloudflare(config, secrets);
+          written = true;
+        } catch (err) {
+          written = err instanceof CloudflareWriteError && err.secretsWritten;
+          throw err;
         } finally {
           saving = null;
-          const stored = opts.store.getCloudflareSecrets()?.oauth ?? null;
           const old = replaced?.oauth?.refreshToken ?? null;
-          if (old !== null && stored?.refreshToken !== old) void endSignIn(old).catch(() => {});
           const added = secrets.oauth;
-          const held = staged?.auth === 'oauth' ? staged.oauth.accessToken : null;
-          if (added !== null && stored?.accessToken !== added.accessToken && held !== added.accessToken) {
-            void endSignIn(added.refreshToken ?? added.accessToken).catch(() => {});
+          if (written) {
+            if (old !== null && added?.refreshToken !== old) void endSignIn(old).catch(() => {});
+          } else if (added !== null && replaced?.oauth?.accessToken !== added.accessToken) {
+            const held = staged?.auth === 'oauth' ? staged.oauth.accessToken : null;
+            if (held !== added.accessToken) void endSignIn(added.refreshToken ?? added.accessToken).catch(() => {});
           }
         }
       })(),
@@ -490,7 +514,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
   };
 
   /** The saved sign-in; quit waits for a refresh of it until its new tokens are on disk. */
-  const savedCredentials = (): Promise<CloudflareCredentials | null> => track(credentials.get());
+  const savedCredentials = (): Promise<CloudflareCredentials | null> => track(credentials.get(), rotations);
 
   const deployInto = async (creds: CloudflareCredentials, gen: number, account: CloudflareAccount): Promise<void> => {
     const check = (): void => {
@@ -543,13 +567,14 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
       check();
       await uploadRelayScript(api, { ...upload, withMigration: false });
     }
+    // A first deploy that stops after the upload would leave a Worker in the account that nothing records.
+    const removeWorker = (): Promise<void> => deleteRelayScript(api, account.id, scriptName).catch(() => {});
     try {
       check();
       await enableScriptSubdomain(api, account.id, scriptName);
       check();
     } catch (err) {
-      // A first deploy that stops here would leave a Worker in the account that nothing records.
-      if (!sameScript && !disposed) await deleteRelayScript(api, account.id, scriptName).catch(() => {});
+      if (!sameScript && !disposed) await removeWorker();
       throw err;
     }
 
@@ -562,7 +587,25 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
       deployedVersion: RELAY_VERSION,
       auth: creds.auth,
     };
-    await keep(config, secretsFor(keys, creds), previousSecrets);
+    try {
+      await keep(config, secretsFor(keys, creds), previousSecrets);
+    } catch (err) {
+      if (!sameScript && !disposed) {
+        await removeWorker();
+        // Forgotten only once Cloudflare has ended it: a sign-in left on disk is ended at the next sync or launch.
+        if (staged === creds && opts.store.getCloudflareConfig() === null) {
+          staged = null;
+          const ended =
+            creds.auth === 'oauth' ? await endSignIn(creds.oauth.refreshToken ?? creds.oauth.accessToken) : true;
+          if (ended && err instanceof CloudflareWriteError && err.secretsWritten) {
+            await opts.store.setCloudflare(null, null).catch(() => {});
+          }
+        }
+      }
+      // Its secrets are on disk beside the saved relay: quit must not end it, and a refresh must be saved.
+      if (staged === creds && err instanceof CloudflareWriteError && err.secretsWritten) staged = null;
+      throw err;
+    }
     staged = null;
     if (gen !== generation || disposed) throw new Cancelled('cancelled');
     needsSignIn = false;

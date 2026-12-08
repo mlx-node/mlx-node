@@ -44,6 +44,7 @@ import {
 import {
   createRemoteDialer,
   DIRECT_PROBE_MS,
+  PATH_CACHE_MS,
   RELAY_HOST_OFFLINE_TEXT,
   RELAY_IDLE_MS,
   RELAY_SETUP_TIMEOUT_MS,
@@ -769,6 +770,94 @@ describe('relay dialer', () => {
       await vi.advanceTimersByTimeAsync(1);
       expect([timeoutMs, (dial.result as Error | null)?.message]).toEqual([timeoutMs, 'Relay connection closed']);
       expect(dialer.pathOf('h')).toBeNull();
+      dialer.close();
+    }
+  });
+
+  it('probes direct once a minute after the last direct try while the cached relay keeps working and Bonjour does not see the host', async () => {
+    vi.useFakeTimers();
+    const pipe = (): Duplex => new Duplex({ read() {}, write: (_chunk, _encoding, callback) => callback() });
+    const pollMs = 10_000;
+    for (const timeoutMs of [5_000, 0]) {
+      const startedAt = Date.now();
+      let reachable = false;
+      const directTries: number[] = [];
+      const relayOpens: number[] = [];
+      const dialer = createRemoteDialer({
+        isNearby: () => false,
+        relay: {
+          openStream: () => {
+            relayOpens.push(Date.now() - startedAt);
+            return Promise.resolve(pipe());
+          },
+          close: () => {},
+        },
+        connectDirect: (_host, _port, _ms, signal) => {
+          directTries.push(Date.now() - startedAt);
+          if (reachable) return Promise.resolve(pipe());
+          // The Mac is away and its saved address drops packets: only the probe cap ends the try.
+          return new Promise<Duplex>((_resolve, reject) =>
+            signal?.addEventListener('abort', () => reject(new Error('Connection aborted')), { once: true }),
+          );
+        },
+      });
+      const route = { hostId: 'h', host: '192.168.1.20', port: 7878, relay: endpoint };
+      const secure = (stream: Duplex, path: string): Promise<string> => {
+        stream.destroy();
+        return Promise.resolve(path);
+      };
+      const paths: Array<string | Error | null> = [];
+      for (let poll = 0; poll < 20; poll += 1) {
+        if (poll === 13) reachable = true;
+        const dial = track(dialer.connect(route, timeoutMs, secure));
+        await vi.advanceTimersByTimeAsync(pollMs);
+        paths.push(dial.result);
+      }
+      expect([timeoutMs, directTries]).toEqual([
+        timeoutMs,
+        [0, PATH_CACHE_MS, 2 * PATH_CACHE_MS, 3 * PATH_CACHE_MS, 3 * PATH_CACHE_MS + pollMs],
+      ]);
+      expect([timeoutMs, relayOpens.filter((at) => at % pollMs !== 0)]).toEqual([
+        timeoutMs,
+        [DIRECT_PROBE_MS, PATH_CACHE_MS + DIRECT_PROBE_MS, 2 * PATH_CACHE_MS + DIRECT_PROBE_MS],
+      ]);
+      expect([timeoutMs, paths]).toEqual([timeoutMs, [...Array<string>(18).fill('relay'), 'direct', 'direct']]);
+      expect([timeoutMs, dialer.pathOf('h'), vi.getTimerCount()]).toEqual([timeoutMs, 'direct', 0]);
+      dialer.close();
+    }
+  });
+
+  it('probes direct at the next dial after the wall clock steps back, then once a minute again', async () => {
+    vi.useFakeTimers();
+    const pipe = (): Duplex => new Duplex({ read() {}, write: (_chunk, _encoding, callback) => callback() });
+    for (const timeoutMs of [5_000, 0]) {
+      let poll = 0;
+      const directTries: number[] = [];
+      const dialer = createRemoteDialer({
+        isNearby: () => false,
+        relay: { openStream: () => Promise.resolve(pipe()), close: () => {} },
+        connectDirect: (_host, _port, _ms, signal) => {
+          directTries.push(poll);
+          return new Promise<Duplex>((_resolve, reject) =>
+            signal?.addEventListener('abort', () => reject(new Error('Connection aborted')), { once: true }),
+          );
+        },
+      });
+      const route = { hostId: 'h', host: '192.168.1.20', port: 7878, relay: endpoint };
+      const secure = (stream: Duplex, path: string): Promise<string> => {
+        stream.destroy();
+        return Promise.resolve(path);
+      };
+      const paths: Array<string | Error | null> = [];
+      for (poll = 0; poll < 14; poll += 1) {
+        if (poll === 1) vi.setSystemTime(Date.now() - 3_600_000);
+        const dial = track(dialer.connect(route, timeoutMs, secure));
+        await vi.advanceTimersByTimeAsync(10_000);
+        paths.push(dial.result);
+      }
+      expect([timeoutMs, directTries]).toEqual([timeoutMs, [0, 1, 7, 13]]);
+      expect([timeoutMs, paths]).toEqual([timeoutMs, Array<string>(14).fill('relay')]);
+      expect([timeoutMs, vi.getTimerCount()]).toEqual([timeoutMs, 0]);
       dialer.close();
     }
   });
