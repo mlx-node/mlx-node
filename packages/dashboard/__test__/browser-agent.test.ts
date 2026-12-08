@@ -853,6 +853,51 @@ describe('Work browser turns', () => {
   });
 });
 
+describe('grant after Stop', () => {
+  for (const mode of ['chat', 'work'] as const) {
+    for (const tool of ['browser_snapshot', 'browser_click'] as const) {
+      it(`${mode}: a ${tool} request that arrives between Stop and the cancel reply is cancelled, with no grant or card`, async () => {
+        const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-stop-'));
+        roots.push(gates);
+        const gate = join(gates, 'go');
+        const { source, log } = fakeBrowser();
+        const steps = [{ holdOn: gate }, call(tool, tool === 'browser_click' ? { ref: 'e3' } : {}), ...END];
+        const fake = await browserFake({
+          ...(mode === 'work'
+            ? { mode: 'work' as const, permission: { modeOf: () => 'ask' as const, watched: () => true } }
+            : {}),
+          browser: source,
+          timings: { cancelReplyMs: 20_000 },
+          scenario: () => ({
+            ...(mode === 'work'
+              ? scenario('work-always', [{ match: '', steps }])
+              : chatScenario([{ match: 'go', steps }])),
+            faults: { ignoreCancel: true },
+          }),
+        });
+        try {
+          const cwd = mode === 'work' ? { cwd: fake.project } : {};
+          const { sessionId } = await fake.host.createSession({ modelId: MODEL, ...cwd });
+          const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, ...cwd });
+          await until(() => fake.host.turnState(sessionId)?.phase === 'running');
+          const turnId = fake.host.turnState(sessionId)!.turnId;
+          const key = log.issued[0]!;
+          expect(fake.host.cancel(sessionId)).toBe(true);
+          expect(log.ended).toEqual([{ key, owner: turnId }]);
+          writeFileSync(gate, '');
+          await until(() => answers(fake).length === 1 || fake.interactions.length === 1);
+          expect(fake.interactions).toEqual([]);
+          expect(answers(fake)).toEqual([CANCELLED]);
+          expect(log.grants).toEqual([]);
+          await turn.done;
+        } finally {
+          await fake.close();
+        }
+      });
+    }
+  }
+});
+
 describe('keys and owners', () => {
   it('each session gets its own key; the agent exiting, a load and a delete revoke and replace it', async () => {
     const { source, log } = fakeBrowser();

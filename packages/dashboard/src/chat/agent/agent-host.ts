@@ -5245,7 +5245,10 @@ export class AgentHost {
     });
     if (decision.kind === 'browser') {
       const turn = session?.turn ?? null;
-      if (session === undefined || turn === null) return PERMISSION_CANCELLED;
+      // Stop already ended the owner in the broker: a grant or card now would outlive it.
+      if (session === undefined || turn === null || turn.cancelled === true || turn.phase === 'cancelling') {
+        return PERMISSION_CANCELLED;
+      }
       this.browserOwner(session, turn.turnId).approvals += 1;
       return this.browserDecided(session, { kind: 'turn', turn }, req, decision.decision, decision.call);
     }
