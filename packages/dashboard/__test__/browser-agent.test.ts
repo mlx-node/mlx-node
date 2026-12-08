@@ -36,8 +36,11 @@ import {
   workGuardName,
 } from '../src/chat/agent/profiles.js';
 import { callSignature, type BrowserGrant } from '../src/chat/browser-host/broker.js';
-import type { BrowserSource } from '../src/chat/browser-host/service.js';
+import { BrowserService, type BrowserSource } from '../src/chat/browser-host/service.js';
 import { readBrowserArgs, type BrowserCall } from '../src/chat/browser/args.js';
+import { askBroker } from '../src/chat/browser/broker-client.js';
+import type { AgentTabReply, BrowserControl } from '../src/chat/browser/main-wire.js';
+import { parseBrowserResultText } from '../src/chat/browser/result-text.js';
 import type { GmailSource } from '../src/chat/gmail-account/source.js';
 import { chatPaths, type ChatPaths } from '../src/chat/paths.js';
 import { BROWSER_SKILL_FILE, HELP_SKILL_BUNDLE } from '../src/chat/skills/manifest.js';
@@ -951,6 +954,100 @@ describe('Work browser turns', () => {
       ]);
     } finally {
       await fake.close();
+    }
+  });
+});
+
+describe('helper screenshots', () => {
+  /** MAIN with one page that a screenshot shows. */
+  const SHOT: AgentTabReply = {
+    ok: true,
+    page: {
+      url: `${SITE}/`,
+      title: 'Shop',
+      loading: false,
+      newDocument: false,
+      urlChanged: false,
+      titleChanged: false,
+      target: null,
+      picked: null,
+      pressed: null,
+      stayed: false,
+      events: [],
+    },
+    walk: null,
+    read: null,
+    image: { data: 'AAECAw==', width: 1280, height: 720 },
+  };
+
+  class LoggedService extends BrowserService {
+    readonly grants: BrowserGrant[] = [];
+    override grant(key: string, grant: BrowserGrant): boolean {
+      this.grants.push(grant);
+      return super.grant(key, grant);
+    }
+  }
+
+  it("a helper's carded screenshot answers no-vision on a vision session: the app cannot know the helper's model", async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-shot-'));
+    roots.push(gates);
+    const main: BrowserControl = {
+      call: () => Promise.resolve(SHOT),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const service = new LoggedService({ dir: join(gates, 'browser'), control: main });
+    const fake = await browserFake({
+      mode: 'work',
+      permission: { modeOf: () => 'ask', watched: () => true },
+      browser: service,
+      images: true,
+      scenario: (project) =>
+        scenario('work-always', [
+          {
+            match: '',
+            steps: [
+              call('browser_screenshot', {}),
+              helperCall('browser_screenshot', {}, project),
+              { holdOn: join(gates, 'go') },
+              ...END,
+            ],
+          },
+        ]),
+    });
+    service.attach({
+      session: (key) => {
+        const found = fake.host.browserSession(key);
+        return found === null ? null : { conv: found.conv, images: true };
+      },
+      allowsOpen: () => false,
+      ledgerAdd: () => {},
+      holdCap: () => {},
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      await cardCount(fake, 1);
+      expect(fake.interactions[0]!.interaction).toMatchObject({ kind: 'permission', from: { label: 'Shopper' } });
+      fake.host.answer(sessionId, fake.interactions[0]!.interaction.id, 'allow-once');
+      await until(() => service.grants.length === 2);
+      const created = fake.sent().find((m) => m.method === 'session/new')!;
+      const key = envOf(mcpServers(created).find((s) => s.name === BROWSER_SERVER_NAME)!).MLX_BROWSER_KEY!;
+      expect(envOf(mcpServers(created).find((s) => s.name === BROWSER_SERVER_NAME)!).MLX_BROWSER_IMAGES).toBe('1');
+      const shot = async (): Promise<string | null> => {
+        const parsed = parseBrowserResultText(
+          (await askBroker({ endpoint: service.endpoint, key }, { tool: 'browser_screenshot' })).text,
+        );
+        return parsed === null ? null : parsed.kind === 'error' ? parsed.code : parsed.kind;
+      };
+      // The oldest grant first: the session's own screenshot, then the helper's.
+      expect(await shot()).toBe('shot');
+      expect(await shot()).toBe('no-vision');
+      writeFileSync(join(gates, 'go'), '');
+      expect((await turn.done).outcome).toBe('completed');
+    } finally {
+      await fake.close();
+      await service.close();
     }
   });
 });

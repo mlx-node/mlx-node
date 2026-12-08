@@ -64,6 +64,11 @@ export interface BrowserGrant {
   origin: string | null;
   /** The turn id of a turn or wake, or `run:<runId>`. */
   owner: string;
+  /**
+   * Minted for a helper's request (`x.ai/requester`): the app does not know the helper's model, so a screenshot run
+   * with it answers `no-vision`.
+   */
+  helper?: true;
 }
 
 /** One call the broker let through, as the service runs it. */
@@ -101,6 +106,7 @@ interface Booking {
   conv: string;
   owner: string;
   origin: string | null;
+  helper: boolean;
   gen: number;
 }
 
@@ -257,7 +263,13 @@ export class BrowserBroker {
   grant(key: string, grant: BrowserGrant): boolean {
     const session = this.keys.get(keyHash(key))?.session;
     if (session === undefined) return false;
-    session.grants.push({ tool: grant.tool, sig: grant.sig, origin: grant.origin, owner: grant.owner });
+    session.grants.push({
+      tool: grant.tool,
+      sig: grant.sig,
+      origin: grant.origin,
+      owner: grant.owner,
+      ...(grant.helper === true ? { helper: true as const } : {}),
+    });
     if (session.grants.length > GRANTS_MAX) session.grants.splice(0, session.grants.length - GRANTS_MAX);
     return true;
   }
@@ -385,7 +397,7 @@ export class BrowserBroker {
     session.steps.set(owner, steps);
     if (steps > STEPS_MAX[session.mode]) return errorReply('step-limit');
     let { call } = booking;
-    if (call.tool === 'browser_screenshot' && !facts.images) return errorReply('no-vision');
+    if (call.tool === 'browser_screenshot' && (booking.helper || !facts.images)) return errorReply('no-vision');
     if (call.tool === 'browser_open' && !isLocalUrl(call.url)) {
       const url = this.openUrl(ask.key, call.url);
       if (url === null) return errorReply('blocked', 'not from this chat');
@@ -428,6 +440,7 @@ export class BrowserBroker {
       conv: facts.conv,
       owner: grant.owner,
       origin: grant.origin,
+      helper: grant.helper === true,
       gen: this.opts.gen(facts.conv),
     });
   }

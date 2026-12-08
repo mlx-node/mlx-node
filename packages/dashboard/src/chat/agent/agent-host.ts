@@ -5330,10 +5330,20 @@ export class AgentHost {
     return state;
   }
 
-  /** One allowed browser call may run, once, for `owner`: its grant is in the broker before the agent hears the allow. */
-  private grantBrowser(session: HostSession, owner: string, call: BrowserCall | null, origin: string | null): void {
+  /**
+   * One allowed browser call may run, once, for `owner`: its grant is in the broker before the agent hears the allow.
+   * A `helper`'s grant gets no screenshot: the app does not know the helper's model.
+   */
+  private grantBrowser(
+    session: HostSession,
+    owner: string,
+    call: BrowserCall | null,
+    origin: string | null,
+    helper = false,
+  ): void {
     if (call === null || session.browserKey === null) return;
-    this.opts.browser?.grant(session.browserKey, { tool: call.tool, sig: callSignature(call), origin, owner });
+    const grant = { tool: call.tool, sig: callSignature(call), origin, owner };
+    this.opts.browser?.grant(session.browserKey, helper ? { ...grant, helper: true } : grant);
   }
 
   /**
@@ -5573,7 +5583,7 @@ export class AgentHost {
       .then((answer) => {
         // The grant is in the broker before the agent hears the allow, for when the call reaches the app's server.
         if (helperBrowser !== null && allowsOnce(answer))
-          this.grantBrowser(session, browserOwnerId(owner), helperBrowser, origin);
+          this.grantBrowser(session, browserOwnerId(owner), helperBrowser, origin, true);
         return answer;
       })
       .finally(() => {
