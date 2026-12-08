@@ -645,7 +645,7 @@ describe('remote dashboard types and guards', () => {
       ...validState.savedHosts[0]!,
       host: '',
       port: 0,
-      relay: { url: 'https://portato-relay-bbbbbbbb.alice.workers.dev' },
+      relay: { url: 'https://portato-relay-bbbbbbbbbbbbbbbb.alice.workers.dev' },
       path: 'relay' as const,
     };
     expect(isRemoteState({ ...validState, savedHosts: [relayHost] })).toBe(true);

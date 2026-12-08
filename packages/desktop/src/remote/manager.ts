@@ -1021,6 +1021,12 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   };
   /** The pairing a ping last set a host's relay under: that reply is newer than the pairing's own relay. */
   const hostRelayPings = new Map<string, number>();
+  /**
+   * Moves only when a host is forgotten: a pairing's relay write stops there, not at a newer pairing, which may say
+   * nothing about a relay and so must keep the one this pairing brought.
+   */
+  const hostForgets = new Map<string, number>();
+  const forgetsOf = (hostId: string): number => hostForgets.get(hostId) ?? 0;
 
   let activeMode: ActiveConnectionMode = 'local';
   let activeStatus: RemoteConnectionStatus = 'disconnected';
@@ -2471,10 +2477,11 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       };
 
       const pairing = nextPairing(savedHost.hostId);
+      const forgets = forgetsOf(savedHost.hostId);
       await store.upsertSavedHost(savedHost, pairResult.deviceToken);
       const pairedRelay = pairResult.relay === undefined ? codeRelay : pairResult.relay;
       if ((pairedRelay !== null || pairResult.relay === null) && hostRelayPings.get(savedHost.hostId) !== pairing) {
-        await store.setHostRelay(savedHost.hostId, pairedRelay);
+        await store.setHostRelay(savedHost.hostId, pairedRelay, () => forgetsOf(savedHost.hostId) === forgets);
       }
       emitState();
       return okResponse(store.getSavedHost(savedHost.hostId) ?? savedHost);
@@ -2578,10 +2585,11 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     };
 
     const pairing = nextPairing(savedHost.hostId);
+    const forgets = forgetsOf(savedHost.hostId);
     await store.upsertSavedHost(savedHost, pairResult.deviceToken);
     const pairedRelay = pairResult.relay === undefined ? relay : pairResult.relay;
     if ((pairedRelay !== null || pairResult.relay === null) && hostRelayPings.get(savedHost.hostId) !== pairing) {
-      await store.setHostRelay(savedHost.hostId, pairedRelay);
+      await store.setHostRelay(savedHost.hostId, pairedRelay, () => forgetsOf(savedHost.hostId) === forgets);
     }
     if (bound !== null && outgoingPair === bound) {
       bound.view.savedHostId = savedHost.hostId;
@@ -2951,6 +2959,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     }
 
     nextPairing(trimmed);
+    hostForgets.set(trimmed, forgetsOf(trimmed) + 1);
     try {
       await store.removeSavedHost(trimmed);
     } catch (err) {

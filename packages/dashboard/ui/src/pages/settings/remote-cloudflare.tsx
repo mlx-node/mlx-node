@@ -45,11 +45,13 @@ const MARK = <CloudflareMark />;
 interface TokenDialogProps {
   open: boolean;
   templateUrl: string;
+  /** A relay is saved: the token updates it or finishes its Turn off, so the dialog does not promise a deploy. */
+  relaySaved: boolean;
   onClose: () => void;
 }
 
 /** Set up with an API token: make one on Cloudflare's page, paste it, and Portato deploys the relay with it. */
-function TokenDialog({ open, templateUrl, onClose }: TokenDialogProps): ReactElement {
+function TokenDialog({ open, templateUrl, relaySaved, onClose }: TokenDialogProps): ReactElement {
   const [token, setToken] = useState('');
   const [fieldError, setFieldError] = useState<string | undefined>();
   const [error, setError] = useState<string | null>(null);
@@ -90,8 +92,12 @@ function TokenDialog({ open, templateUrl, onClose }: TokenDialogProps): ReactEle
       }}
     >
       <DialogContent
-        title="Set up with an API token"
-        description="Portato uses the token to deploy the relay to your Cloudflare account."
+        title={relaySaved ? 'Sign in with an API token' : 'Set up with an API token'}
+        description={
+          relaySaved
+            ? 'Portato uses the token to reach the relay in your Cloudflare account.'
+            : 'Portato uses the token to deploy the relay to your Cloudflare account.'
+        }
       >
         <form className={styles.form} noValidate onSubmit={(event) => void submit(event)}>
           {templateUrl.length > 0 ? (
@@ -473,6 +479,7 @@ export function CloudflareAccess({
             key={tokenDialog.key}
             open={tokenDialog.open}
             templateUrl={cloudflare.tokenTemplateUrl}
+            relaySaved={cloudflare.setUp}
             onClose={() => setTokenDialog((current) => (current === null ? null : { ...current, open: false }))}
           />
         ) : null}

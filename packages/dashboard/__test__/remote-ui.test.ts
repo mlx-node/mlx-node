@@ -1735,10 +1735,15 @@ describe('Cloudflare row and address helpers', () => {
       'Cloudflare is setting up your address. This can take a few minutes.',
     );
     const ready = row(
-      cf({ status: 'ready', setUp: true, hostName: 'portato-relay-1a2b3c4d.alice.workers.dev', accountName: 'Alice' }),
+      cf({
+        status: 'ready',
+        setUp: true,
+        hostName: 'portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev',
+        accountName: 'Alice',
+      }),
     );
     expect(ready).toMatchObject({
-      line: { text: 'Ready · portato-relay-1a2b3c4d.alice.workers.dev', tone: 'quiet' },
+      line: { text: 'Ready · portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev', tone: 'quiet' },
       action: { kind: 'copy-address' },
       canTurnOff: true,
     });
@@ -1795,18 +1800,20 @@ describe('Cloudflare row and address helpers', () => {
 
   it('tells a Cloudflare address from a host name', () => {
     const key = 'A'.repeat(43);
-    expect(isCloudflareAddress(`https://portato-relay-1a2b3c4d.alice.workers.dev/#k=${key}`)).toBe(true);
-    expect(isCloudflareAddress(`  https://portato-relay-1a2b3c4d.alice.workers.dev/#k=${key} `)).toBe(true);
-    expect(isCloudflareAddress(`https://portato-relay-1a2b3c4d.alice.workers.dev/#k=${key.slice(1)}`)).toBe(false);
+    expect(isCloudflareAddress(`https://portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev/#k=${key}`)).toBe(true);
+    expect(isCloudflareAddress(`  https://portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev/#k=${key} `)).toBe(true);
+    expect(isCloudflareAddress(`https://portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev/#k=${key.slice(1)}`)).toBe(
+      false,
+    );
     expect(isCloudflareAddress(`https://example.com/#k=${key}`)).toBe(false);
     expect(isCloudflareAddress(`https://a.alice.workers.dev/x#k=${key}`)).toBe(false);
     expect(isCloudflareAddress('192.168.1.20')).toBe(false);
     expect(isCloudflareAddress('studio.local')).toBe(false);
-    expect(relayHostName(` https://portato-relay-1a2b3c4d.alice.workers.dev/#k=${key}`)).toBe(
-      'portato-relay-1a2b3c4d.alice.workers.dev',
+    expect(relayHostName(` https://portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev/#k=${key}`)).toBe(
+      'portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev',
     );
-    expect(relayHostName('https://portato-relay-1a2b3c4d.alice.workers.dev')).toBe(
-      'portato-relay-1a2b3c4d.alice.workers.dev',
+    expect(relayHostName('https://portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev')).toBe(
+      'portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev',
     );
     expect(relayHostName(`not a url #k=${key}`)).toBe('');
   });

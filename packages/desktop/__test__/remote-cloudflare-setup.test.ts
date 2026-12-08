@@ -51,7 +51,7 @@ const NO_KEEPALIVE: WsOptions = { pingIntervalMs: 0, pongTimeoutMs: 0 };
 const HOST_ID = 'a1b2c3d4'.padEnd(32, '0');
 const SCRIPT = relayScriptName(HOST_ID);
 const NOW = Date.UTC(2026, 11, 8, 15, 30);
-const SIGN_IN_TO_TURN_OFF = 'Sign in to Cloudflare again, then turn off.';
+const SIGN_IN_TO_TURN_OFF = 'Sign in to Cloudflare again to turn off the relay.';
 const KEYCHAIN_TEXT = 'Portato needs the system keychain to keep your Cloudflare sign-in safe.';
 const BUSY_TEXT = 'Cloudflare setup is already running.';
 const SIGN_IN_TO_ALICE = "Sign in to the Cloudflare account that holds this relay (Alice's account).";
@@ -99,6 +99,8 @@ interface Rig {
   sharing: { on: boolean };
   opened: string[];
   focused: { count: number };
+  /** Relay connections the host connector opened. */
+  dials: { count: number };
 }
 
 async function startRig(
@@ -149,6 +151,7 @@ async function startRig(
   const sharing = { on: true };
   const opened: string[] = [];
   const focused = { count: 0 };
+  const dials = { count: 0 };
   const cf = createCloudflareRelay({
     store,
     hostId: () => HOST_ID,
@@ -167,11 +170,14 @@ async function startRig(
     apiBaseUrl: FAKE_API_BASE,
     now: opts.now ?? (() => NOW),
     env: {},
-    connectSocket: (o) => connectRelaySocket({ ...o, url: relay.url, allowInsecure: true, wsOptions: NO_KEEPALIVE }),
+    connectSocket: (o) => {
+      dials.count += 1;
+      return connectRelaySocket({ ...o, url: relay.url, allowInsecure: true, wsOptions: NO_KEEPALIVE });
+    },
     ...(opts.loopbackPort !== undefined ? { loopbackPort: opts.loopbackPort } : {}),
   });
   cleanups.push(() => cf.dispose());
-  return { store, storeDir, api, relay, cf, sharing, opened, focused };
+  return { store, storeDir, api, relay, cf, sharing, opened, focused, dials };
 }
 
 /** `bob-token` reaches only Bob's account; every other token reaches the rig's own. */
@@ -800,6 +806,21 @@ describe('Cloudflare relay setup', () => {
     await vi.waitFor(() => expect(rig.relay.socketCount('host')).toBe(0));
     await expect(rig.cf.setUpWithToken('cf-api-token')).rejects.toThrow(SHARING_OFF_TEXT);
     await expect(rig.cf.setUp()).rejects.toThrow(SHARING_OFF_TEXT);
+  });
+
+  it('names the relay Worker with 16 hex characters of the host id: a device whose id shares the first 8 keeps its own Worker', async () => {
+    const twin = relayScriptName('A1B2C3D4'.padEnd(32, 'F'));
+    expect(SCRIPT).toBe(`portato-relay-${HOST_ID.slice(0, 16)}`);
+    expect(twin).toBe('portato-relay-a1b2c3d4ffffffff');
+
+    const rig = await startRig();
+    rig.api.scripts.set(twin, true);
+    await rig.cf.setUpWithToken('cf-api-token');
+    expect(rig.api.uploads.map((upload) => [upload.scriptName, upload.withMigration])).toEqual([[SCRIPT, true]]);
+    expect(rig.store.getCloudflareConfig()?.url).toBe(`https://${SCRIPT}.${rig.api.subdomain}.workers.dev`);
+    await vi.waitFor(() => expect(rig.cf.getState().status).toBe('ready'));
+    await rig.cf.turnOff();
+    expect([...rig.api.scripts.keys()]).toEqual([twin]);
   });
 
   it('turns off: deletes the script with its Durable Objects, revokes the sign-in, and forgets the relay', async () => {
@@ -1465,6 +1486,203 @@ describe('Cloudflare sign-in in the browser', () => {
     expect(rig.cf.getState().oauthAvailable).toBe(false);
     await expect(rig.cf.setUp()).rejects.toThrow(NO_OAUTH_TEXT);
     expect(rig.cf.getState().tokenTemplateUrl.startsWith('https://dash.cloudflare.com/')).toBe(true);
+  });
+});
+
+describe('Cloudflare turn off while sharing is off', () => {
+  /** A saved OAuth relay whose sign-in Cloudflare no longer refreshes: Turn off with sharing off asks for a sign-in. */
+  async function offNeedsSignIn(opts: { fetch?: (api: FakeCloudflare) => typeof fetch } = {}): Promise<Rig> {
+    const rig = await startRig({
+      seed: seeded(
+        { auth: 'oauth' },
+        { apiToken: null, oauth: { accessToken: 'old-access', refreshToken: 'old-refresh', expiresAt: NOW + 30_000 } },
+      ),
+      loopbackPort: 0,
+      ...opts,
+    });
+    rig.api.scripts.set(SCRIPT, true);
+    rig.sharing.on = false;
+    rig.cf.sync();
+    expect(rig.cf.getState()).toMatchObject({ status: 'sharing-off', setUp: true });
+    rig.api.failNextToken('invalid_grant');
+    await expect(rig.cf.turnOff()).rejects.toThrow(SIGN_IN_TO_TURN_OFF);
+    expect(rig.cf.getState()).toMatchObject({ status: 'needs-sign-in', setUp: true, error: SIGN_IN_TO_TURN_OFF });
+    expect(rig.api.scripts.has(SCRIPT)).toBe(true);
+    return rig;
+  }
+
+  /** The relay is deleted and forgotten, and nothing was deployed or connected on the way. */
+  function expectTurnedOff(rig: Rig, deletedWith: string): void {
+    expect(rig.api.calls.filter((call) => call.method === 'DELETE').map((call) => call.authorization)).toEqual([
+      deletedWith,
+    ]);
+    expect(rig.api.scripts.has(SCRIPT)).toBe(false);
+    expect(rig.store.getCloudflareConfig()).toBeNull();
+    expect(rig.store.getCloudflareSecrets()).toBeNull();
+    expect(rig.api.uploads).toEqual([]);
+    expect(accountCalls(rig).filter((call) => !call.startsWith('GET ') && !call.startsWith('DELETE '))).toEqual([]);
+    expect(rig.dials.count).toBe(0);
+    expect(rig.cf.getState()).toMatchObject({ status: 'sharing-off', setUp: false, error: null });
+  }
+
+  it('finishes the turn off with a browser sign-in: deletes the Worker, forgets the relay, ends both sign-ins, never deploys or connects', async () => {
+    const rig = await offNeedsSignIn();
+    await rig.cf.signIn();
+    rig.cf.sync();
+    expect(rig.cf.getState().status).toBe('browser');
+    const state = new URL(rig.opened[0]!).searchParams.get('state')!;
+    const page = await fetch(`${callbackOf(rig)}?code=the-code&state=${state}`);
+    expect(await page.text()).toContain('Cloudflare is connected to Portato');
+    // The relay is forgotten in two writes, config.json then secrets.json: wait for both.
+    await vi.waitFor(() => expectTurnedOff(rig, 'Bearer oauth-access-1'));
+    await vi.waitFor(() => expect(revoked(rig)).toEqual(['old-refresh', 'oauth-refresh-1']));
+    rig.cf.sync();
+    await settle();
+    expect(rig.dials.count).toBe(0);
+  });
+
+  it('finishes the turn off with an API token, and never saves the token', async () => {
+    const rig = await offNeedsSignIn();
+    await rig.cf.setUpWithToken('  cf-new-token  ');
+    expectTurnedOff(rig, 'Bearer cf-new-token');
+    await vi.waitFor(() => expect(revoked(rig)).toEqual(['old-refresh']));
+  });
+
+  it('with sharing on, a sign-in for that turn off also only turns the relay off', async () => {
+    const rig = await startRig({
+      seed: seeded(
+        { auth: 'oauth' },
+        { apiToken: null, oauth: { accessToken: 'old-access', refreshToken: 'old-refresh', expiresAt: NOW + 30_000 } },
+      ),
+    });
+    rig.api.scripts.set(SCRIPT, true);
+    rig.cf.sync();
+    await vi.waitFor(() => expect(rig.cf.getState().status).toBe('ready'));
+    rig.api.failNextToken('invalid_grant');
+    await expect(rig.cf.turnOff()).rejects.toThrow(SIGN_IN_TO_TURN_OFF);
+    expect(rig.cf.getState()).toMatchObject({ status: 'needs-sign-in', error: SIGN_IN_TO_TURN_OFF });
+
+    await rig.cf.setUpWithToken('cf-new-token');
+    expect(rig.api.calls.filter((call) => call.method === 'DELETE').map((call) => call.authorization)).toEqual([
+      'Bearer cf-new-token',
+    ]);
+    expect(rig.api.uploads).toEqual([]);
+    expect(rig.store.getCloudflareConfig()).toBeNull();
+    expect(rig.store.getCloudflareSecrets()).toBeNull();
+    expect(rig.cf.getState()).toMatchObject({ status: 'not-set-up', setUp: false, error: null });
+    await vi.waitFor(() => expect(rig.relay.socketCount('host')).toBe(0));
+  });
+
+  it('keeps the relay and asks again when the sign-in cannot see its account, and Cancel keeps the ask', async () => {
+    const bob = createFakeCloudflare({ id: 'bob0123', name: "Bob's account" });
+    const rig = await offNeedsSignIn({
+      fetch: (alice) => (input, init) =>
+        ((init?.headers as Record<string, string> | undefined)?.Authorization === 'Bearer oauth-access-1'
+          ? bob
+          : alice
+        ).fetch(input, init),
+    });
+    await browserSignIn(rig);
+    await vi.waitFor(() =>
+      expect(rig.cf.getState()).toMatchObject({ status: 'needs-sign-in', error: SIGN_IN_TO_ALICE }),
+    );
+    expect(rig.api.calls.concat(bob.calls).some((call) => call.method === 'DELETE')).toBe(false);
+    expect(rig.api.scripts.has(SCRIPT)).toBe(true);
+    expect(rig.store.getCloudflareConfig()).not.toBeNull();
+    await vi.waitFor(() => expect(revoked(rig)).toEqual(['oauth-refresh-1']));
+
+    await rig.cf.signIn();
+    expect(rig.cf.getState().status).toBe('browser');
+    rig.cf.cancel();
+    expect(rig.cf.getState()).toMatchObject({ status: 'needs-sign-in', error: SIGN_IN_TO_ALICE });
+    expect(rig.dials.count).toBe(0);
+    expect(rig.api.uploads).toEqual([]);
+  });
+
+  it('still refuses a setup sign-in while sharing is off: no relay, or a relay whose turn off waits for nothing', async () => {
+    const none = await startRig({ loopbackPort: 0 });
+    none.sharing.on = false;
+    await expect(none.cf.signIn()).rejects.toThrow(SHARING_OFF_TEXT);
+    await expect(none.cf.setUpWithToken('cf-api-token')).rejects.toThrow(SHARING_OFF_TEXT);
+
+    const redeploy = await startRig({
+      seed: seeded(
+        { auth: 'oauth', deployedVersion: 'older' },
+        { apiToken: null, oauth: { accessToken: 'old-access', refreshToken: null, expiresAt: NOW + 30_000 } },
+      ),
+      loopbackPort: 0,
+    });
+    redeploy.cf.sync();
+    await vi.waitFor(() => expect(redeploy.cf.getState().status).toBe('needs-sign-in'));
+    redeploy.sharing.on = false;
+    redeploy.cf.sync();
+    expect(redeploy.cf.getState()).toMatchObject({ status: 'sharing-off', setUp: true });
+    await expect(redeploy.cf.signIn()).rejects.toThrow(SHARING_OFF_TEXT);
+    await expect(redeploy.cf.setUpWithToken('cf-api-token')).rejects.toThrow(SHARING_OFF_TEXT);
+
+    expect(none.opened.concat(redeploy.opened)).toEqual([]);
+    expect(none.api.calls.concat(redeploy.api.calls)).toEqual([]);
+  });
+
+  /**
+   * A Turn off whose delete Cloudflare refused asks for a sign-in; the user keeps the relay and shares again, and the
+   * redeploy Cloudflare refuses then asks for a sign-in to update the relay.
+   */
+  async function offGivenUpThenRedeployRefused(auth: 'token' | 'oauth'): Promise<Rig> {
+    const rig = await startRig({
+      seed: seeded(
+        { auth, deployedVersion: 'older' },
+        auth === 'oauth'
+          ? {
+              apiToken: null,
+              oauth: { accessToken: 'old-access', refreshToken: 'old-refresh', expiresAt: NOW + 3_600_000 },
+            }
+          : {},
+      ),
+      loopbackPort: 0,
+    });
+    rig.api.scripts.set(SCRIPT, true);
+    rig.sharing.on = false;
+    rig.cf.sync();
+    rig.api.failNext('DELETE /accounts/', 401, [10000]);
+    await expect(rig.cf.turnOff()).rejects.toThrow(SIGN_IN_TO_TURN_OFF);
+    expect(rig.cf.getState()).toMatchObject({ status: 'needs-sign-in', error: SIGN_IN_TO_TURN_OFF });
+
+    rig.sharing.on = true;
+    rig.api.failNext('GET /accounts?', 401, [10000]);
+    rig.cf.sync();
+    await vi.waitFor(() => expect(rig.cf.getState()).toMatchObject({ status: 'needs-sign-in', error: null }));
+    return rig;
+  }
+
+  /** The new sign-in redeployed into the kept Worker, and the one delete is the refused one. */
+  async function expectUpdated(rig: Rig, refusedDelete: string): Promise<void> {
+    await vi.waitFor(() => expect(rig.store.getCloudflareConfig()?.deployedVersion).toBe(RELAY_VERSION));
+    expect(rig.api.calls.filter((call) => call.method === 'DELETE').map((call) => call.authorization)).toEqual([
+      refusedDelete,
+    ]);
+    expect(rig.api.scripts.has(SCRIPT)).toBe(true);
+    expect(rig.api.uploads.map((upload) => [upload.scriptName, upload.withMigration])).toEqual([[SCRIPT, false]]);
+  }
+
+  it('a sign-in that a refused redeploy asked for after a given-up Turn off updates the relay and never deletes it', async () => {
+    const token = await offGivenUpThenRedeployRefused('token');
+    await token.cf.setUpWithToken('cf-new-token');
+    await expectUpdated(token, 'Bearer cf-api-token');
+    expect(token.store.getCloudflareSecrets()?.apiToken).toBe('cf-new-token');
+
+    const browser = await offGivenUpThenRedeployRefused('oauth');
+    await browserSignIn(browser);
+    await expectUpdated(browser, 'Bearer old-access');
+    expect(browser.store.getCloudflareSecrets()?.oauth?.refreshToken).toBe('oauth-refresh-1');
+
+    const off = await offGivenUpThenRedeployRefused('token');
+    off.sharing.on = false;
+    off.cf.sync();
+    expect(off.cf.getState()).toMatchObject({ status: 'sharing-off', setUp: true });
+    await expect(off.cf.setUpWithToken('cf-new-token')).rejects.toThrow(SHARING_OFF_TEXT);
+    expect(off.api.calls.filter((call) => call.method === 'DELETE')).toHaveLength(1);
+    expect(off.api.scripts.has(SCRIPT)).toBe(true);
   });
 });
 
@@ -3140,7 +3358,7 @@ describe('Cloudflare sign-in that is never saved', () => {
 });
 
 describe('Cloudflare relay in the store and the pairing code', () => {
-  const RELAY_URL = 'https://portato-relay-a1b2c3d4.alice.workers.dev';
+  const RELAY_URL = 'https://portato-relay-a1b2c3d4e5f6a7b8.alice.workers.dev';
 
   it('loads config.json and secrets.json written before Cloudflare existed', async () => {
     const dir = join(await tempDir(), 'remote');

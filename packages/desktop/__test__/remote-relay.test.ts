@@ -403,15 +403,15 @@ describe('relay mux', () => {
 describe('relay addresses', () => {
   it('accepts workers.dev origins and the Cloudflare address with its key', () => {
     const key = newRelayKey();
-    expect(parseRelayUrl('https://portato-relay-1a2b3c4d.alice.workers.dev/', false)).toMatchObject({
-      url: 'https://portato-relay-1a2b3c4d.alice.workers.dev',
+    expect(parseRelayUrl('https://portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev/', false)).toMatchObject({
+      url: 'https://portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev',
       port: 443,
       secure: true,
     });
-    const endpoint = { url: 'https://portato-relay-1a2b3c4d.alice.workers.dev', accessKey: key };
+    const endpoint = { url: 'https://portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev', accessKey: key };
     expect(parseCloudflareAddress(`  ${formatCloudflareAddress(endpoint)} `, false)).toEqual(endpoint);
     for (const bad of [
-      'http://portato-relay-1a2b3c4d.alice.workers.dev',
+      'http://portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev',
       'https://evil.example.com',
       'https://a.b.c.workers.dev',
       'https://-a.alice.workers.dev',
@@ -604,7 +604,10 @@ describe('relay Worker', () => {
 });
 
 describe('relay dialer', () => {
-  const endpoint: RelayEndpoint = { url: 'https://portato-relay-1a2b3c4d.alice.workers.dev', accessKey: newRelayKey() };
+  const endpoint: RelayEndpoint = {
+    url: 'https://portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev',
+    accessKey: newRelayKey(),
+  };
 
   /** A relay that answers an upgrade only when the test says so. */
   function heldRelay(): {

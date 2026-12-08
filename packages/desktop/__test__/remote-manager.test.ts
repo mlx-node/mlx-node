@@ -5295,6 +5295,142 @@ describe('RemoteManager: through Cloudflare', () => {
     expect(await lan.savedRoute()).toEqual(newer);
   });
 
+  it('gives a host forgotten and paired again on the LAN no relay from an older pairing whose relay write was still on the way to disk', async () => {
+    let hold: { at: number; reached: (files: string[]) => void; released: Promise<void> } | null = null;
+    const written: string[] = [];
+    const lan = await pairOnLan({
+      writePrivateFile: async (filePath, content) => {
+        const held = hold;
+        written.push(basename(filePath));
+        if (held !== null && written.length === held.at) {
+          hold = null;
+          held.reached([...written]);
+          await held.released;
+        }
+        await atomicWritePrivateFile(filePath, content);
+      },
+    });
+    const relayUrl = await lan.turnOnCloudflare();
+    cleanups.push(() => {
+      pairs.edit = null;
+    });
+    const isSaved = (): boolean => lan.air.manager.getState().savedHosts.some((saved) => saved.hostId === lan.hostId);
+    const onDisk = async (): Promise<{ relay: string | undefined; route: RelayEndpoint | null }> => {
+      const reopened = await openRemoteStore({ dir: lan.air.remoteDir, secretBox: lan.air.secretBox });
+      return { relay: reopened.getSavedHost(lan.hostId)?.relay?.url, route: reopened.getHostRelay(lan.hostId) };
+    };
+
+    const pairingWrites = ['config.json', 'secrets.json', 'secrets.json', 'config.json'];
+    const cases = [
+      ['code', 'key'],
+      ['request', 'key'],
+      ['code', 'url'],
+      ['request', 'url'],
+    ] as const;
+    for (const [flow, step] of cases) {
+      let release!: () => void;
+      written.length = 0;
+      const at = step === 'key' ? 3 : 4;
+      const reached = new Promise<string[]>((resolve) => {
+        hold = { at, reached: resolve, released: new Promise<void>((done) => (release = done)) };
+      });
+      const first = lan.repair(flow);
+      expect([flow, step, await reached]).toEqual([flow, step, pairingWrites.slice(0, at)]);
+      const forgotten = lan.air.manager.handleAction({ action: 'forget-host', hostId: lan.hostId });
+      await waitFor(() => !isSaved(), 3_000, 'the host to be forgotten');
+      pairs.edit = ({ relay: _left, ...result }) => result;
+      const again = lan.air.manager.handleAction({
+        action: 'pair-host',
+        payload: { pairingCode: await codeWith(lan, ['127.0.0.1'], false) },
+      });
+      await waitFor(isSaved, 3_000, 'the host to be saved again');
+      release();
+      expect([flow, step, (await first).ok, (await forgotten).ok, (await again).ok]).toEqual([
+        flow,
+        step,
+        true,
+        true,
+        true,
+      ]);
+      pairs.edit = null;
+      expect([flow, step, lan.relayOfSaved()]).toEqual([flow, step, undefined]);
+      expect([flow, step, await onDisk()]).toEqual([flow, step, { relay: undefined, route: null }]);
+    }
+
+    for (const flow of PAIR_FLOWS) {
+      expect((await lan.air.manager.handleAction({ action: 'forget-host', hostId: lan.hostId })).ok).toBe(true);
+      expect([flow, (await lan.repair(flow)).ok]).toEqual([flow, true]);
+      expect([flow, lan.relayOfSaved()]).toEqual([flow, relayUrl]);
+      const saved = await onDisk();
+      expect([flow, saved.relay, saved.route?.url]).toEqual([flow, relayUrl, relayUrl]);
+    }
+  });
+
+  it('keeps the relay an older pairing brought while its write was on the way to disk when the host is paired again with no word on a relay', async () => {
+    let hold: { at: number; reached: (files: string[]) => void; released: Promise<void> } | null = null;
+    const written: string[] = [];
+    const lan = await pairOnLan({
+      writePrivateFile: async (filePath, content) => {
+        const held = hold;
+        written.push(basename(filePath));
+        if (held !== null && written.length === held.at) {
+          hold = null;
+          held.reached([...written]);
+          await held.released;
+        }
+        await atomicWritePrivateFile(filePath, content);
+      },
+    });
+    const relayUrl = await lan.turnOnCloudflare();
+    cleanups.push(() => {
+      pairs.edit = null;
+    });
+    const nameOfSaved = (): string | undefined =>
+      lan.air.manager.getState().savedHosts.find((saved) => saved.hostId === lan.hostId)?.name;
+    const onDisk = async (): Promise<{ relay: string | undefined; route: string | undefined }> => {
+      const reopened = await openRemoteStore({ dir: lan.air.remoteDir, secretBox: lan.air.secretBox });
+      return { relay: reopened.getSavedHost(lan.hostId)?.relay?.url, route: reopened.getHostRelay(lan.hostId)?.url };
+    };
+
+    const pairingWrites = ['config.json', 'secrets.json', 'secrets.json', 'config.json'];
+    const cases = [
+      ['code', 'code', 'key'],
+      ['code', 'code', 'url'],
+      ['request', 'code', 'key'],
+      ['code', 'request', 'url'],
+    ] as const;
+    for (const [index, [older, newer, step]] of cases.entries()) {
+      const label = [older, newer, step];
+      pairs.edit = (result) => ({ ...result, relay: null });
+      expect([...label, (await lan.repair('code')).ok, lan.relayOfSaved()]).toEqual([...label, true, undefined]);
+      pairs.edit = null;
+
+      let release!: () => void;
+      written.length = 0;
+      const at = step === 'key' ? 3 : 4;
+      const reached = new Promise<string[]>((resolve) => {
+        hold = { at, reached: resolve, released: new Promise<void>((done) => (release = done)) };
+      });
+      const first = lan.repair(older);
+      expect([...label, await reached]).toEqual([...label, pairingWrites.slice(0, at)]);
+      const name = `Mac Studio ${String(index)}`;
+      pairs.edit = ({ relay: _left, ...result }) => ({ ...result, name });
+      const again =
+        newer === 'code'
+          ? lan.air.manager.handleAction({
+              action: 'pair-host',
+              payload: { pairingCode: await codeWith(lan, ['127.0.0.1'], false) },
+            })
+          : lan.repair('request');
+      await waitFor(() => nameOfSaved() === name, 3_000, 'the newer pairing to save the host');
+      release();
+      expect([...label, (await first).ok, (await again).ok]).toEqual([...label, true, true]);
+      pairs.edit = null;
+      expect([...label, lan.relayOfSaved()]).toEqual([...label, relayUrl]);
+      expect([...label, await onDisk()]).toEqual([...label, { relay: relayUrl, route: relayUrl }]);
+    }
+  });
+
   it("saves no relay from a pairing code when the host's pair reply says it has none", async () => {
     const lan = await pairOnLan({});
     const relayUrl = await lan.turnOnCloudflare();

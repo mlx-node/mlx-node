@@ -17,7 +17,7 @@ const MAX_ADDRESS_CHARS = 512;
 const LOCAL_HOSTS: readonly string[] = ['localhost', '127.0.0.1', '[::1]'];
 
 export interface RelayEndpoint {
-  /** The relay origin, e.g. `https://portato-relay-1a2b3c4d.alice.workers.dev`. */
+  /** The relay origin, e.g. `https://portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev`. */
   url: string;
   accessKey: string;
 }
@@ -116,7 +116,7 @@ export function formatCloudflareAddress(endpoint: RelayEndpoint): string {
   return `${endpoint.url}/#${KEY_FRAGMENT_PREFIX}${endpoint.accessKey}`;
 }
 
-/** The relay's host name for the UI, e.g. `portato-relay-1a2b3c4d.alice.workers.dev`. */
+/** The relay's host name for the UI, e.g. `portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev`. */
 export function relayHostName(url: string): string {
   try {
     return new URL(url).host;

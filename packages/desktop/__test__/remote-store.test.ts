@@ -8,8 +8,8 @@ import { newRelayKey, type RelayEndpoint } from '../src/remote/relay/address.js'
 import { atomicWritePrivateFile, openRemoteStore, type RemoteStore, type SecretBox } from '../src/remote/store.js';
 
 const HOST_ID = 'd'.repeat(32);
-const OLD_URL = 'https://portato-relay-a1b2c3d4.alice.workers.dev';
-const NEW_URL = 'https://portato-relay-a1b2c3d4.bob.workers.dev';
+const OLD_URL = 'https://portato-relay-a1b2c3d4e5f6a7b8.alice.workers.dev';
+const NEW_URL = 'https://portato-relay-a1b2c3d4e5f6a7b8.bob.workers.dev';
 const WRITE_FAILED = 'disk full';
 
 type StoreFile = 'config.json' | 'secrets.json';

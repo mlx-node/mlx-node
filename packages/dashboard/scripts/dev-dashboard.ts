@@ -453,7 +453,7 @@ function fakeCloudflareRemote(count: number): {
             ...base,
             status: 'ready',
             setUp: true,
-            hostName: 'portato-relay-1a2b3c4d.alice.workers.dev',
+            hostName: 'portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev',
             accountName: account.name,
             auth: 'oauth',
           });

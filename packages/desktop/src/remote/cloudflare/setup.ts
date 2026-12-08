@@ -95,7 +95,7 @@ export function relayKeyRefusedText(kind: DeviceKind): string {
   return `The relay turned down this ${deviceKindNoun(kind)}. Try again to update it.`;
 }
 export const DELETE_FAILED_TEXT = 'Portato could not delete the relay from Cloudflare. Try again.';
-export const SIGN_IN_TO_TURN_OFF_TEXT = 'Sign in to Cloudflare again, then turn off.';
+export const SIGN_IN_TO_TURN_OFF_TEXT = 'Sign in to Cloudflare again to turn off the relay.';
 export const NOT_PICKING_TEXT = 'There is no Cloudflare account to pick right now.';
 export const UNKNOWN_ACCOUNT_TEXT = 'Pick one of the Cloudflare accounts this sign-in can reach.';
 function relayAccountText(config: CloudflareRelayConfig): string {
@@ -108,8 +108,12 @@ function workerLeftText(account: CloudflareAccount, scriptName: string): string 
   return `Portato could not save the relay or remove its Worker, so delete ${scriptName} from your Cloudflare account (${storedAccountName(account)}).`;
 }
 
+/**
+ * A first setup takes over a Worker of this name, so two devices of one account must not share it: 16 hex characters
+ * of the host id. The name stays a DNS label of at most 63 characters, as workers.dev needs.
+ */
 export function relayScriptName(hostId: string): string {
-  return `portato-relay-${hostId.slice(0, 8).toLowerCase()}`;
+  return `portato-relay-${hostId.slice(0, 16).toLowerCase()}`;
 }
 
 export function nextUtcMidnight(now: number): number {
@@ -329,6 +333,10 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
   let needsSignIn = false;
   /** Why a sign-in is needed, when it is not just an expired one. */
   let signInText: string | null = null;
+  /** The sign-in is needed by a Turn off: the next one only finishes it, also while sharing is off. */
+  let offWaits = false;
+  /** The browser sign-in in flight is for that Turn off: sharing off does not stop it. */
+  let browserForOff = false;
   let connector: RelayHostConnector | null = null;
   let connectorKey = '';
   let connectorStatus: RelayHostStatus = 'stopped';
@@ -605,6 +613,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     const previousSecrets = opts.store.getCloudflareSecrets();
     needsSignIn = false;
     signInText = null;
+    offWaits = false;
     // New keys would lock out every paired device away from home, and the sign-in on disk could not be ended.
     if (previous !== null && previousSecrets === null) throw new Error(KEYS_UNREADABLE_TEXT);
 
@@ -828,6 +837,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
             ) {
               needsSignIn = opts.store.getCloudflareConfig() !== null;
               signInText = err instanceof OtherAccount ? err.message : null;
+              offWaits = false;
               dropHeld();
             }
           }
@@ -837,16 +847,21 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
       }
     });
 
+  /** A Turn off waits for a new sign-in to delete the saved relay with. */
+  const offNeedsSignIn = (): boolean => needsSignIn && offWaits && opts.store.getCloudflareConfig() !== null;
+
   /** Sign in in the browser; resolves once the browser is open (the rest runs when Cloudflare calls back). */
   const browserSignIn = async (): Promise<void> => {
     if (opts.clientId === null) throw new Error(NO_OAUTH_TEXT);
-    if (!opts.sharingOn()) throw new Error(SHARING_OFF_TEXT);
+    const forOff = offNeedsSignIn();
+    if (!forOff && !opts.sharingOn()) throw new Error(SHARING_OFF_TEXT);
     if (!opts.store.hasOsKeychain()) throw new Error(KEYCHAIN_TEXT);
     if (busy) throw new Error(BUSY_TEXT);
     const clientId = opts.clientId;
     clearBrowser();
     dropHeld();
     const gen = ++generation;
+    browserForOff = forOff;
     const pkce = newCloudflarePkce();
     let redirectUri = CLOUDFLARE_REDIRECT_URI;
     const server = await startCloudflareLoopback(
@@ -894,7 +909,9 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
           changed();
           return 'failed';
         }
-        void run((deployGen) => deploy({ auth: 'oauth', oauth: tokens }, deployGen, true)).catch(() => {});
+        const signedIn: CloudflareCredentials = { auth: 'oauth', oauth: tokens };
+        if (forOff) void turnOffWith(signedIn).catch(() => {});
+        else void run((deployGen) => deploy(signedIn, deployGen, true)).catch(() => {});
         return 'connected';
       },
       opts.loopbackPort !== undefined ? { port: opts.loopbackPort } : undefined,
@@ -1003,7 +1020,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
   function sync(): void {
     if (disposed) return;
     endOrphan();
-    if (!opts.sharingOn() && phase !== 'connecting') stopSetup();
+    if (!opts.sharingOn() && phase !== 'connecting' && !(phase === 'browser' && browserForOff)) stopSetup();
     const config = opts.store.getCloudflareConfig();
     const secrets = opts.store.getCloudflareSecrets();
     if (config === null || secrets === null || !opts.sharingOn()) {
@@ -1028,7 +1045,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     if (phase === 'browser') return 'browser';
     if (phase === 'deploying') return 'deploying';
     if (phase === 'picking') return 'pick-account';
-    if (!opts.sharingOn()) return 'sharing-off';
+    if (!opts.sharingOn()) return offNeedsSignIn() ? 'needs-sign-in' : 'sharing-off';
     if (opts.store.getCloudflareConfig() === null) return lastError !== null ? 'error' : 'not-set-up';
     if (needsSignIn) return 'needs-sign-in';
     if (lastError !== null || refused() || keysUnreadable()) return 'error';
@@ -1044,6 +1061,132 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
       default:
         return 'connecting';
     }
+  };
+
+  /**
+   * Turn off: deletes the relay, then forgets it and ends its sign-ins. `signedIn` is a new sign-in for a Turn off that
+   * waits for one: it deletes only once it reaches the relay's account, and a Turn off it cannot finish still waits.
+   */
+  const turnOffWith = async (signedIn: CloudflareCredentials | null): Promise<void> => {
+    const off: Promise<void> = exclusive(async () => {
+      // The browser that sent this sign-in still waits for its answer page.
+      if (signedIn === null) clearBrowser();
+      picking = null;
+      generation += 1;
+      phase = 'idle';
+      // Quit must not end the held sign-in while the refresh and the delete still use it: turn off ends it itself.
+      let owned = signedIn ?? staged;
+      if (signedIn !== null) endUnsaved(staged);
+      staged = null;
+      /** Once a delete is sent, quit waits as long for the revokes that close turn off as for the delete. */
+      let closing: Set<Promise<unknown>> | undefined;
+      try {
+        const config = opts.store.getCloudflareConfig();
+        /** The saved sign-in to end, read before the delete: the keychain can refuse a read after it. */
+        let ended: CloudflareTokens | null = null;
+        /** The saved secrets could not be read: they stay sealed on disk until the left-behind cleanup can end them. */
+        let keepSecrets = false;
+        let forget = true;
+        if (config !== null) {
+          // Nothing is forgotten here until Cloudflare has deleted the relay, or answers that it is gone.
+          const signInFirst = (): Error => {
+            needsSignIn = true;
+            offWaits = true;
+            signInText = SIGN_IN_TO_TURN_OFF_TEXT;
+            changed();
+            return new Error(SIGN_IN_TO_TURN_OFF_TEXT);
+          };
+          /**
+           * Once quit has begun no delete goes out: the relay stays recorded while it still exists. A delete sent before
+           * has quit wait for its answer and the forget as long as for a rotation.
+           */
+          const remove = (creds: CloudflareCredentials): Promise<void> => {
+            if (disposed) throw new Cancelled('cancelled');
+            closing = rotations;
+            void track(off, rotations);
+            return deleteRelayScript(apiFor(tokenOf(creds)), config.accountId, config.scriptName);
+          };
+          let held: CloudflareCredentials | null = null;
+          if (owned !== null) {
+            try {
+              owned = await refreshedIfOld(owned);
+              held = owned;
+            } catch {
+              held = null;
+            }
+          }
+          // A new sign-in deletes only in the relay's account: elsewhere a missing script would forget a live Worker.
+          if (held !== null && signedIn !== null) {
+            const account = await findCloudflareAccount(apiFor(tokenOf(held)), config.accountId);
+            if (account === null) throw new OtherAccount(relayAccountText(config));
+          }
+          let deleted = false;
+          if (held !== null) {
+            const secrets = opts.store.getCloudflareSecrets();
+            ended = credentials.savedOAuth(secrets);
+            keepSecrets = secrets === null;
+            const removing = remove(held);
+            try {
+              await removing;
+              deleted = true;
+            } catch (err) {
+              if (!(err instanceof CloudflareApiError && err.kind === 'auth')) throw new Error(DELETE_FAILED_TEXT);
+            }
+          }
+          if (!deleted) {
+            // No delete can follow once quit has begun, and a refresh answered at exit would spend the saved sign-in.
+            if (disposed) throw new Cancelled('cancelled');
+            let saved: CloudflareCredentials | null;
+            try {
+              saved = await savedCredentials();
+            } catch {
+              throw new Error(DELETE_FAILED_TEXT);
+            }
+            if (saved === null) throw signInFirst();
+            ended = saved.auth === 'oauth' ? saved.oauth : null;
+            keepSecrets = false;
+            const removing = remove(saved);
+            try {
+              await removing;
+            } catch (err) {
+              if (err instanceof CloudflareApiError && err.kind === 'auth') throw signInFirst();
+              throw new Error(DELETE_FAILED_TEXT);
+            }
+          }
+        } else {
+          const orphan = orphanGrant();
+          // Kept until Cloudflare has ended it: once forgotten, nothing could end it. One the keychain cannot read stays.
+          forget = orphan !== null ? await endSignIn(orphan) : opts.store.getCloudflareSecrets() !== null;
+        }
+        stopConnector();
+        if (forget) await (keepSecrets ? opts.store.forgetCloudflareRelay() : opts.store.setCloudflare(null, null));
+        lastError = null;
+        needsSignIn = false;
+        signInText = null;
+        offWaits = false;
+        limitResetsAt = null;
+        redeployTried = '';
+        changed();
+        if (ended !== null) endLater(ended, closing);
+      } catch (err) {
+        if (
+          signedIn !== null &&
+          !disposed &&
+          !(err instanceof Cancelled) &&
+          opts.store.getCloudflareConfig() !== null
+        ) {
+          needsSignIn = true;
+          offWaits = true;
+          signInText = errorText(err);
+          changed();
+        }
+        throw err;
+      } finally {
+        endUnsaved(owned, closing);
+      }
+    });
+    // Quit waits for it: once the relay is deleted, the saved sign-in is still to be forgotten and ended.
+    await track(off);
   };
 
   endOrphan();
@@ -1095,11 +1238,17 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     signIn: browserSignIn,
 
     async setUpWithToken(token: string): Promise<void> {
-      if (!opts.sharingOn()) throw new Error(SHARING_OFF_TEXT);
+      const forOff = offNeedsSignIn();
+      if (!forOff && !opts.sharingOn()) throw new Error(SHARING_OFF_TEXT);
       clearBrowser();
+      const signedIn: CloudflareCredentials = { auth: 'token', apiToken: token.trim() };
+      if (forOff) {
+        await turnOffWith(signedIn);
+        return;
+      }
       await run((gen) => {
         dropHeld();
-        return deploy({ auth: 'token', apiToken: token.trim() }, gen, true);
+        return deploy(signedIn, gen, true);
       });
     },
 
@@ -1143,104 +1292,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
 
     cancel: stopSetup,
 
-    async turnOff(): Promise<void> {
-      const off: Promise<void> = exclusive(async () => {
-        clearBrowser();
-        picking = null;
-        generation += 1;
-        phase = 'idle';
-        // Quit must not end the held sign-in while the refresh and the delete still use it: turn off ends it itself.
-        let owned = staged;
-        staged = null;
-        /** Once a delete is sent, quit waits as long for the revokes that close turn off as for the delete. */
-        let closing: Set<Promise<unknown>> | undefined;
-        try {
-          const config = opts.store.getCloudflareConfig();
-          /** The saved sign-in to end, read before the delete: the keychain can refuse a read after it. */
-          let ended: CloudflareTokens | null = null;
-          /** The saved secrets could not be read: they stay sealed on disk until the left-behind cleanup can end them. */
-          let keepSecrets = false;
-          let forget = true;
-          if (config !== null) {
-            // Nothing is forgotten here until Cloudflare has deleted the relay, or answers that it is gone.
-            const signInFirst = (): Error => {
-              needsSignIn = true;
-              changed();
-              return new Error(SIGN_IN_TO_TURN_OFF_TEXT);
-            };
-            /**
-             * Once quit has begun no delete goes out: the relay stays recorded while it still exists. A delete sent before
-             * has quit wait for its answer and the forget as long as for a rotation.
-             */
-            const remove = (creds: CloudflareCredentials): Promise<void> => {
-              if (disposed) throw new Cancelled('cancelled');
-              closing = rotations;
-              void track(off, rotations);
-              return deleteRelayScript(apiFor(tokenOf(creds)), config.accountId, config.scriptName);
-            };
-            let held: CloudflareCredentials | null = null;
-            if (owned !== null) {
-              try {
-                owned = await refreshedIfOld(owned);
-                held = owned;
-              } catch {
-                held = null;
-              }
-            }
-            let deleted = false;
-            if (held !== null) {
-              const secrets = opts.store.getCloudflareSecrets();
-              ended = credentials.savedOAuth(secrets);
-              keepSecrets = secrets === null;
-              const removing = remove(held);
-              try {
-                await removing;
-                deleted = true;
-              } catch (err) {
-                if (!(err instanceof CloudflareApiError && err.kind === 'auth')) throw new Error(DELETE_FAILED_TEXT);
-              }
-            }
-            if (!deleted) {
-              // No delete can follow once quit has begun, and a refresh answered at exit would spend the saved sign-in.
-              if (disposed) throw new Cancelled('cancelled');
-              let saved: CloudflareCredentials | null;
-              try {
-                saved = await savedCredentials();
-              } catch {
-                throw new Error(DELETE_FAILED_TEXT);
-              }
-              if (saved === null) throw signInFirst();
-              ended = saved.auth === 'oauth' ? saved.oauth : null;
-              keepSecrets = false;
-              const removing = remove(saved);
-              try {
-                await removing;
-              } catch (err) {
-                if (err instanceof CloudflareApiError && err.kind === 'auth') throw signInFirst();
-                throw new Error(DELETE_FAILED_TEXT);
-              }
-            }
-          } else {
-            const orphan = orphanGrant();
-            // Kept until Cloudflare has ended it: once forgotten, nothing could end it. One the keychain cannot read stays.
-            forget = orphan !== null ? await endSignIn(orphan) : opts.store.getCloudflareSecrets() !== null;
-          }
-          stopConnector();
-          if (forget) await (keepSecrets ? opts.store.forgetCloudflareRelay() : opts.store.setCloudflare(null, null));
-          lastError = null;
-          needsSignIn = false;
-          signInText = null;
-          limitResetsAt = null;
-          redeployTried = '';
-          changed();
-          if (ended !== null) endLater(ended, closing);
-        } finally {
-          endUnsaved(owned, closing);
-        }
-      });
-      // Quit waits for it: once the relay is deleted, the saved sign-in is still to be forgotten and ended.
-      await track(off);
-    },
+    turnOff: () => turnOffWith(null),
 
     sync,
 

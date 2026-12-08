@@ -3197,7 +3197,7 @@ describe("a saved host's Name", () => {
 
   it('tells a paired device its relay, that it has none, or nothing while it cannot read the relay', async () => {
     const endpoint: RelayEndpoint = {
-      url: 'https://portato-relay-1a2b3c4d.alice.workers.dev',
+      url: 'https://portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev',
       accessKey: newRelayKey(),
     };
     let relay: RelayEndpoint | null = endpoint;
@@ -3224,7 +3224,7 @@ describe("a saved host's Name", () => {
     const config = vi.spyOn(host.store, 'getCloudflareConfig').mockReturnValue({
       accountId: 'acc-1',
       accountName: 'Alice',
-      scriptName: 'portato-relay-1a2b3c4d',
+      scriptName: 'portato-relay-1a2b3c4d5e6f7a8b',
       subdomain: 'alice',
       url: endpoint.url,
       deployedVersion: '1',
