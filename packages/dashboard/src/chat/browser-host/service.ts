@@ -394,11 +394,15 @@ export class BrowserService implements BrowserSource {
     for (const hold of this.holds) if (hold.conv === conv) hold.end(how);
   }
 
-  /** MAIN stopped the conversation's owners: their unused grants answer `stopped` from now on. */
+  /**
+   * MAIN stopped the conversation's owners: those that sent it ops and those whose calls wait here answer `stopped`
+   * from now on, whatever grant they hold, until they end.
+   */
   private stopOwnersOf(conv: string, reason: string | null): void {
     for (const [key, byOwner] of this.used) {
       for (const [owner, use] of byOwner) if (use.conv === conv) this.broker.stopOwner(key, owner, reason);
     }
+    this.broker.stopWaiting(conv, reason);
   }
 
   private onEvent(event: AgentTabEvent): void {

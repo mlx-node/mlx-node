@@ -88,11 +88,6 @@ export interface BrowserBrokerOptions {
   run(job: BrowserJob, signal: AbortSignal): Promise<BrokerReply>;
 }
 
-interface Grant extends BrowserGrant {
-  /** The user pressed Stop for its owner or closed its tab: the call it covers answers `stopped` with `reason`. */
-  stopped: { reason: string | null } | null;
-}
-
 interface Queued {
   job: BrowserJob;
   abort: AbortController;
@@ -102,8 +97,10 @@ interface Queued {
 
 class KeySession {
   readonly mode: ChatMode;
-  grants: Grant[] = [];
+  grants: BrowserGrant[] = [];
   readonly steps = new Map<string, number>();
+  /** Owners the user stopped (Stop, or the tab's close) until they end: each call of theirs answers `stopped`. */
+  readonly stopped = new Map<string, string | null>();
   /** The first entry runs once `started`. */
   queue: Queued[] = [];
 
@@ -237,7 +234,7 @@ export class BrowserBroker {
   grant(key: string, grant: BrowserGrant): boolean {
     const session = this.keys.get(keyHash(key))?.session;
     if (session === undefined) return false;
-    session.grants.push({ tool: grant.tool, sig: grant.sig, origin: grant.origin, owner: grant.owner, stopped: null });
+    session.grants.push({ tool: grant.tool, sig: grant.sig, origin: grant.origin, owner: grant.owner });
     if (session.grants.length > GRANTS_MAX) session.grants.splice(0, session.grants.length - GRANTS_MAX);
     return true;
   }
@@ -248,19 +245,27 @@ export class BrowserBroker {
     if (session !== undefined) session.grants = session.grants.filter((g) => g.owner !== owner);
   }
 
-  /** Stop or close for `owner`: its unused grants drive nothing more; the calls they cover answer `stopped`. */
+  /** Stop or close for `owner`: until it ends, every call it makes answers `stopped` with `reason`. */
   stopOwner(key: string, owner: string, reason: string | null): void {
-    const session = this.keys.get(keyHash(key))?.session;
-    if (session === undefined) return;
-    for (const grant of session.grants) if (grant.owner === owner && grant.stopped === null) grant.stopped = { reason };
+    this.keys.get(keyHash(key))?.session.stopped.set(owner, reason);
   }
 
-  /** `owner` ended: its grants go, its step count goes, and its calls waiting or running end `stopped`. */
+  /** Stop or close of `conv`'s tab: the owners of its calls still waiting here are stopped too. */
+  stopWaiting(conv: string, reason: string | null): void {
+    for (const { session } of this.keys.values()) {
+      for (const queued of session.queue) {
+        if (!queued.started && queued.job.conv === conv) session.stopped.set(queued.job.owner, reason);
+      }
+    }
+  }
+
+  /** `owner` ended: its grants, step count and stop go, and its calls waiting or running end `stopped`. */
   endOwner(key: string, owner: string): void {
     const session = this.keys.get(keyHash(key))?.session;
     if (session === undefined) return;
     session.grants = session.grants.filter((g) => g.owner !== owner);
     session.steps.delete(owner);
+    session.stopped.delete(owner);
     this.abortJobs(session, (job) => job.owner === owner, 'stopped');
   }
 
@@ -303,8 +308,12 @@ export class BrowserBroker {
     if (head === undefined || head.started) return;
     head.started = true;
     const signal = head.abort.signal;
-    void this.opts
-      .run(head.job, signal)
+    const { stopped } = session;
+    const owner = head.job.owner;
+    const ran = stopped.has(owner)
+      ? Promise.resolve(errorReply('stopped', stopped.get(owner) ?? null))
+      : this.opts.run(head.job, signal);
+    void ran
       .catch(() => endedReply(signal.reason))
       .then((reply) => {
         const at = session.queue.indexOf(head);
@@ -351,8 +360,8 @@ export class BrowserBroker {
     const at = session.grants.findIndex((g) => g.tool === call.tool && g.sig === sig);
     if (at === -1) return errorReply('consent-needed');
     const grant = session.grants.splice(at, 1)[0]!;
-    if (grant.stopped !== null) return errorReply('stopped', grant.stopped.reason);
     const owner = grant.owner;
+    if (session.stopped.has(owner)) return errorReply('stopped', session.stopped.get(owner) ?? null);
     const steps = (session.steps.get(owner) ?? 0) + 1;
     session.steps.set(owner, steps);
     if (steps > STEPS_MAX[session.mode]) return errorReply('step-limit');

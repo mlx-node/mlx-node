@@ -314,6 +314,36 @@ describe('browser broker: keys and grants', () => {
     expect(code(await s.ask(SNAP))).toBe('page');
   });
 
+  it('Stop keeps each owner it hit stopped until that owner ends: one in flight at MAIN, one waiting here, later grants too', async () => {
+    const s = await setup();
+    const STOPPED: AgentTabReply = { ok: false, code: 'stopped', reason: null, page: null, walk: null };
+    let answer!: (reply: AgentTabReply) => void;
+    s.control.answer = () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      });
+    s.allow(SNAP, 't2');
+    const inFlight = s.ask(SNAP);
+    await until(() => s.control.ops().length === 1);
+    s.allow(CLICK, 't3');
+    const waiting = s.ask(CLICK);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    s.control.emit({ conv: 'c1', kind: 'stop' });
+    answer(STOPPED);
+    s.control.answer = () => PAGE;
+    expect(code(await inFlight)).toBe('stopped');
+    expect(code(await waiting)).toBe('stopped');
+    s.allow(SNAP, 't2');
+    expect(code(await s.ask(SNAP))).toBe('stopped');
+    s.allow(CLICK, 't3');
+    expect(code(await s.ask(CLICK))).toBe('stopped');
+    expect(s.control.ops()).toHaveLength(1);
+    // The owner's end drops its stop.
+    s.service.ownerEnded(s.key, 't2');
+    s.allow(SNAP, 't2');
+    expect(code(await s.ask(SNAP))).toBe('page');
+  });
+
   it('a stopped tab that is no Stop (the last active owner ended) keeps the grants of an owner still waiting', async () => {
     const s = await setup();
     let answer!: (reply: AgentTabReply) => void;
@@ -546,22 +576,23 @@ describe('browser broker: queue and take over', () => {
   it('ends a held call stopped on Stop, on close and on its owner end', async () => {
     const s = await setup();
     s.control.answer = () => USER_CONTROL;
-    const ends: Array<(s: Setup) => void> = [
-      (x) => x.control.emit({ conv: 'c1', kind: 'stop' }),
-      (x) => x.control.emit({ conv: 'c1', kind: 'closed' }),
-      (x) => x.service.ownerEnded(x.key, 't1'),
-      (x) => x.service.closeTab('c1'),
+    // A stopped owner stays stopped until it ends, so each end gets an owner of its own.
+    const ends: Array<[string, (s: Setup) => void]> = [
+      ['t1', (x) => x.control.emit({ conv: 'c1', kind: 'stop' })],
+      ['t2', (x) => x.control.emit({ conv: 'c1', kind: 'closed' })],
+      ['t3', (x) => x.service.ownerEnded(x.key, 't3')],
+      ['t4', (x) => x.service.closeTab('c1')],
     ];
-    for (const end of ends) {
+    for (const [owner, end] of ends) {
       s.holds.length = 0;
-      s.allow(CLICK);
+      s.allow(CLICK, owner);
       const asking = s.ask(CLICK);
       await until(() => s.holds.length === 1);
       end(s);
       expect(code(await asking)).toBe('stopped');
       expect(s.holds).toEqual([
-        { owner: 't1', on: true },
-        { owner: 't1', on: false },
+        { owner, on: true },
+        { owner, on: false },
       ]);
     }
     expect(s.control.calls.some((c) => c.request.op.kind === 'close' && c.request.owner === 'none')).toBe(true);
@@ -574,17 +605,17 @@ describe('browser broker: queue and take over', () => {
       const parsed = parseBrowserResultText(reply.text);
       return parsed?.kind === 'error' ? [parsed.code, parsed.reason] : [code(reply), null];
     };
-    const ends: Array<[(x: Setup) => void, string | null]> = [
-      [(x) => x.control.emit({ conv: 'c1', kind: 'stop' }), null],
-      [(x) => x.control.emit({ conv: 'c1', kind: 'closed' }), 'the tab was closed'],
-      [(x) => x.service.closeTab('c1'), 'the tab was closed'],
+    const ends: Array<[string, (x: Setup) => void, string | null]> = [
+      ['t1', (x) => x.control.emit({ conv: 'c1', kind: 'stop' }), null],
+      ['t2', (x) => x.control.emit({ conv: 'c1', kind: 'closed' }), 'the tab was closed'],
+      ['t3', (x) => x.service.closeTab('c1'), 'the tab was closed'],
     ];
-    for (const [end, reason] of ends) {
+    for (const [owner, end, reason] of ends) {
       s.holds.length = 0;
-      s.allow(CLICK);
+      s.allow(CLICK, owner);
       const asking = s.ask(CLICK);
       await until(() => s.holds.length === 1);
-      s.allow(SNAP);
+      s.allow(SNAP, owner);
       end(s);
       expect(why(await asking)).toEqual(['stopped', reason]);
       expect(why(await s.ask(SNAP))).toEqual(['stopped', reason]);
