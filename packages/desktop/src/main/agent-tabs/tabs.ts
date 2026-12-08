@@ -473,8 +473,8 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     });
   }
 
-  /** Opens a new agent tab for the conversation: an error reply, or null once its guest is bound and ready. */
-  async function openTab(tab: Tab, turn: Turn, deadline: number): Promise<AgentTabReply | null> {
+  /** Opens a new agent tab for the conversation: an error reply, or its guest once bound, within the op's budget. */
+  async function openTab(tab: Tab, turn: Turn, deadline: number): Promise<AgentTabReply | BoundTab> {
     /** An open that gives up hands the attach slot it may have been woken for to the next one. */
     const leave = (reply: AgentTabReply): AgentTabReply => {
       attachDone();
@@ -504,11 +504,15 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     const ticket = host.ticket();
     attachQueue.begin({ ticket, partition: tab.partition, conv: tab.conv });
     tab.ticket = ticket;
+    const budgetFirst = deadline - Date.now() < ATTACH_WAIT_MS;
     const bound = await new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => {
-        tab.attached = null;
-        resolve(false);
-      }, ATTACH_WAIT_MS);
+      const timer = setTimeout(
+        () => {
+          tab.attached = null;
+          resolve(false);
+        },
+        Math.min(ATTACH_WAIT_MS, Math.max(0, deadline - Date.now())),
+      );
       tab.attached = (ok) => {
         clearTimeout(timer);
         resolve(ok);
@@ -523,16 +527,21 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         tab.ticket = null;
         host.send({ type: 'close', ticket });
       }
-      return fail('failed', 'the tab did not start');
+      return budgetFirst && Date.now() >= deadline ? fail('timeout') : fail('failed', 'the tab did not start');
     }
     attachDone();
-    try {
-      await tab.bound.driver.start();
-    } catch {
-      closeTab(tab, true, false);
-      return fail('failed', 'the tab did not start');
-    }
-    return null;
+    return tab.bound;
+  }
+
+  /** Turns on the bound guest's CDP domains: false when that failed, and the tab is closed. */
+  function setUp(tab: Tab, bound: BoundTab): Promise<boolean> {
+    return bound.driver.start().then(
+      () => true,
+      () => {
+        if (tab.bound === bound) closeTab(tab, true, false);
+        return false;
+      },
+    );
   }
 
   function control(tab: Tab, turn: Turn, deadline: number): OpControl {
@@ -684,8 +693,13 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       if (admission.kind === 'held') return fail('user-control');
       tab.usedAt = Date.now();
       if (tab.ticket === null) {
-        const failed = await openTab(tab, turn, deadline);
-        if (failed !== null) return failed;
+        const opened = await openTab(tab, turn, deadline);
+        if ('ok' in opened) return opened;
+        const setup = setUp(tab, opened);
+        // Past the budget the reply goes, and the tab's next op waits for the setup to end.
+        done = setup.then(() => undefined);
+        if (!(await until(done, deadline))) return fail('timeout');
+        if (!(await setup)) return fail('failed', 'the tab did not start');
         if (tab.ticket !== null) host.send({ type: 'front', ticket: tab.ticket, conv });
       } else if (admission.front) {
         host.send({ type: 'front', ticket: tab.ticket, conv });

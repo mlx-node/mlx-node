@@ -664,6 +664,7 @@ export function createDriver(deps: DriverDeps): Driver {
     control.action('open', originOf(url) === 'null' ? null : new URL(url).host);
     const gate = control.gate();
     if (gate !== null) return fail(gate, null, from);
+    if (left(control) <= 0) return fail('timeout', null, from);
     control.acted();
     blockedWhy = null;
     crashed = false;
@@ -690,6 +691,7 @@ export function createDriver(deps: DriverDeps): Driver {
     if (verdict !== 'allow') return fail('blocked', blockReason(verdict), from);
     const gate = control.gate();
     if (gate !== null) return fail(gate, null, from);
+    if (left(control) <= 0) return fail('timeout', null, from);
     control.acted();
     const at = navigations;
     blockedWhy = null;

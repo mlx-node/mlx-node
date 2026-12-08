@@ -1605,3 +1605,110 @@ describe('agent tabs', () => {
     expect(seen).toHaveLength(1);
   });
 });
+
+describe('an open past its budget starts no page', () => {
+  /** A real driver over a fake debugger; it records each address it loads, and its setup waits for `setup`. */
+  function loadingDriver(loads: string[], setup: Promise<void> | null = null): Driver {
+    const driver = createDriver({
+      cdp: fakeCdp().cdp,
+      page: fakePage({
+        load: async (url) => {
+          loads.push(url);
+        },
+      }),
+      mode: () => 'chat',
+      dark: () => false,
+    });
+    return setup === null ? driver : { ...driver, start: () => setup };
+  }
+
+  /** An open of B that waits for the session clear of A's closed tab until `at`, then asks the SPA for its guest. */
+  async function openAfterClear(at: number) {
+    vi.useFakeTimers();
+    const h = harness();
+    const first = h.call('A', open);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await first).toMatchObject({ ok: true });
+    const old = h.bound.at(-1)!;
+    h.tabs.userAction(old.ticket, 'close');
+    h.setAutoAttach(false);
+    const start = Date.now();
+    let reply: AgentTabReply | null = null;
+    void h.call('B', open).then((value) => {
+      reply = value;
+    });
+    await vi.advanceTimersByTimeAsync(at);
+    old.gone();
+    await vi.advanceTimersByTimeAsync(0);
+    const ticket = h.ticketOf()!;
+    expect(ticket).not.toBe(old.ticket);
+    return { h, ticket, start, reply: () => reply };
+  }
+
+  it('answers timeout at the deadline and binds no guest that attaches after it', async () => {
+    const { h, ticket, start, reply } = await openAfterClear(25_000);
+    await vi.advanceTimersByTimeAsync(start + 30_000 - Date.now());
+    expect(reply()).toMatchObject({ ok: false, code: 'timeout' });
+    await vi.advanceTimersByTimeAsync(1_000);
+    const loads: string[] = [];
+    const partition = h.tabs.takeTicket(ticket);
+    if (partition !== null) {
+      h.tabs.attach(
+        (p) => p === partition,
+        () => loadingDriver(loads),
+      );
+    }
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(loads).toEqual([]);
+    expect(partition).toBeNull();
+  });
+
+  it('answers timeout at the deadline and loads nothing when the setup of a guest that attached in time ends after it', async () => {
+    const { h, ticket, start, reply } = await openAfterClear(29_000);
+    let setupDone!: () => void;
+    const setup = new Promise<void>((resolve) => (setupDone = resolve));
+    const loads: string[] = [];
+    await vi.advanceTimersByTimeAsync(500);
+    const partition = h.tabs.takeTicket(ticket)!;
+    expect(
+      h.tabs.attach(
+        (p) => p === partition,
+        () => loadingDriver(loads, setup),
+      ),
+    ).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(start + 30_000 - Date.now());
+    expect(reply()).toMatchObject({ ok: false, code: 'timeout' });
+    await vi.advanceTimersByTimeAsync(200);
+    setupDone();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(loads).toEqual([]);
+    const next = h.call('B', open);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await next).toMatchObject({ ok: true });
+    expect(loads).toEqual(['https://example.com/']);
+  });
+
+  it('loads no address and goes no step back once the op is past its deadline', async () => {
+    const loads: string[] = [];
+    const acted = vi.fn();
+    const late = loadingDriver(loads);
+    expect(await late.run(open, fakeControl({ deadline: Date.now() - 1, acted }))).toMatchObject({
+      ok: false,
+      code: 'timeout',
+    });
+    expect(loads).toEqual([]);
+    const goBack = vi.fn();
+    const back = createDriver({
+      cdp: fakeCdp().cdp,
+      page: fakePage({ canGoBack: () => true, backUrl: () => 'https://example.com/a', goBack }),
+      mode: () => 'chat',
+      dark: () => false,
+    });
+    expect(await back.run({ kind: 'back' }, fakeControl({ deadline: Date.now() - 1, acted }))).toMatchObject({
+      ok: false,
+      code: 'timeout',
+    });
+    expect(goBack).not.toHaveBeenCalled();
+    expect(acted).not.toHaveBeenCalled();
+  });
+});
