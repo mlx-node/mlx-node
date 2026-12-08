@@ -75,6 +75,13 @@ fn metal_ready() -> bool {
         && mlx_core::engine::persistence::compiled_forward_backend_available()
 }
 
+/// Paravirtualized macOS CI GPUs lack `Apple7` family support required by
+/// `dflash2_rows_tree_select`, so `supports_sampled_tree_verify()` mirrors
+/// `mlx_dflash2_sampled_tree_supported()` rather than always returning `true`.
+fn sampled_tree_hw_supported() -> bool {
+    unsafe { mlx_sys::mlx_dflash2_sampled_tree_supported() }
+}
+
 struct SplitMix(u64);
 
 impl SplitMix {
@@ -2180,9 +2187,10 @@ fn draft_stepper_metal_tree_fresh_image_greedy_and_sampled_parity() {
                 stepper.supports_tree_verify(),
                 "fresh-image post-prefill stepper (rope_delta=-48, positions empty) must activate Metal Solo Verify Tree"
             );
-            assert!(
+            assert_eq!(
                 stepper.supports_sampled_tree_verify(),
-                "fresh-image post-prefill stepper must also support sampled Metal Solo Verify Tree"
+                sampled_tree_hw_supported(),
+                "fresh-image post-prefill stepper sampled tree support must match GPU kernel capability"
             );
             stepper.observe_emitted_tokens(&prompt);
             stepper.observe_emitted_tokens(&[first_tok]);
@@ -2313,6 +2321,8 @@ fn draft_stepper_metal_tree_fresh_image_greedy_and_sampled_parity() {
             "fresh-image greedy Metal Solo Verify Tree history must match AR exactly"
         );
         assert_eq!(greedy_res.raw_text, ar_res.raw_text);
+        drop(greedy_tree);
+        drop(greedy_ar);
 
         // 2b. Fresh-image SAMPLED (`temperature = 0.8, top_k = 4`) Metal Solo Verify Tree.
         let mut sampled_tree = open_mm(true);
@@ -2356,16 +2366,18 @@ fn draft_stepper_metal_tree_fresh_image_greedy_and_sampled_parity() {
                 > 0,
             "sampled fresh-image turn must run speculative cycles"
         );
-        assert!(
-            sampled_tree
-                .draft
-                .as_ref()
-                .unwrap()
-                .propose_cost_for_test(1)
-                .to_bits()
-                != init_propose_cost_s.to_bits(),
-            "fresh-image sampled session_start must execute Metal Solo Verify Tree (updating propose_cost)"
-        );
+        if sampled_tree_hw_supported() {
+            assert!(
+                sampled_tree
+                    .draft
+                    .as_ref()
+                    .unwrap()
+                    .propose_cost_for_test(1)
+                    .to_bits()
+                    != init_propose_cost_s.to_bits(),
+                "fresh-image sampled session_start must execute Metal Solo Verify Tree (updating propose_cost)"
+            );
+        }
 
         // Verify post-sampled-tree KV/GDN state matches cold AR replaying the
         // exact same generated tokens on a fresh multimodal Inner!
@@ -2501,7 +2513,10 @@ fn draft_stepper_post_image_sub4_transition_activates_metal_tree_with_sam_sync()
         );
         assert!(stepper.decoder().history.len() >= 72);
         assert!(stepper.supports_tree_verify());
-        assert!(stepper.supports_sampled_tree_verify());
+        assert_eq!(
+            stepper.supports_sampled_tree_verify(),
+            sampled_tree_hw_supported()
+        );
 
         // Now run 2 Metal Solo Verify Tree cycles: `verify_tree_metal_impl`
         // lazily syncs SAM `lookup_index` from `decoder.history + anchor`!
@@ -3200,15 +3215,17 @@ fn draft_stepper_metal_tree_shrinks_without_evicting_or_migrating_and_falls_back
             panic!("expected TurnOutput::Complete");
         };
         assert_eq!(res.num_tokens, 16);
-        assert_ne!(
-            cand.draft
-                .as_ref()
-                .unwrap()
-                .propose_cost_for_test(1)
-                .to_bits(),
-            init_propose_cost.to_bits(),
-            "sampled turn must actually execute Metal Solo Verify Tree before crossing 192 into SSD fallback"
-        );
+        if sampled_tree_hw_supported() {
+            assert_ne!(
+                cand.draft
+                    .as_ref()
+                    .unwrap()
+                    .propose_cost_for_test(1)
+                    .to_bits(),
+                init_propose_cost.to_bits(),
+                "sampled turn must actually execute Metal Solo Verify Tree before crossing 192 into SSD fallback"
+            );
+        }
         assert!(
             cand.decoder.paged.is_none() && cand.decoder.ssd_kv.is_some(),
             "sampled turn crossing capped pool must finish migrated on SsdKvPool"
@@ -3398,6 +3415,9 @@ fn solo_tree_propose_fused_checks_post_eval_stream_sync_and_quarantines_owner() 
 
 #[test]
 fn metal_vision_bf16_identity_invalidates_prior_v1_persisted_prefixes_preserving_text() {
+    if !metal_ready() {
+        return;
+    }
     let _host = memory::scoped_fixture_host();
     let (_mm_dir, mm_gguf) = build_metal_single_pass_mm_fixture();
     let (_txt_dir, txt_gguf) = build_metal_single_pass_fixture();
