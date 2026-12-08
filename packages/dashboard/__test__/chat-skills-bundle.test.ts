@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vite-plus/test';
 
 import { chatPrompt, skillBody } from '../src/chat/agent/profiles.js';
+import { SENT_CODES } from '../src/chat/browser/result-text.js';
 import {
   bundlePathSegments,
   defaultSkillsDir,
@@ -109,6 +110,16 @@ describe('skills bundle', () => {
       });
     });
   }
+
+  it('browser-tools: the Errors table has a row for each code of a step that may have gone through', () => {
+    const text = readFileSync(join(SKILLS, 'own/portato/skills/browser-tools/SKILL.md'), 'utf8');
+    const lines = text.split('\n');
+    const codes = lines
+      .slice(lines.indexOf('## Errors'))
+      .filter((line) => line.startsWith('| ') && !line.startsWith('| Code ') && !line.startsWith('| ---'))
+      .flatMap((line) => line.split(' | ')[0]!.slice(2).split(', '));
+    for (const code of SENT_CODES) expect([code, codes.includes(code)]).toEqual([code, true]);
+  });
 
   it('the Chat prompt ends with the web-tools skill body, byte for byte', () => {
     const help = readChatHelp(SKILLS);
