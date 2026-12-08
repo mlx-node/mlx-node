@@ -652,6 +652,100 @@ describe('mlx_browser and Stop', () => {
     }
   });
 
+  it('H-2: a call cancelled while it waits behind a held one is dropped at once, so Stop leaves its owner eligible', async () => {
+    const USER_CONTROL: AgentTabReply = { ok: false, code: 'user-control', reason: null, page: null, walk: null };
+    const STOPPED: AgentTabReply = { ok: false, code: 'stopped', reason: null, page: null, walk: null };
+    const seen: AgentTabRequest[] = [];
+    const listeners = new Set<(event: AgentTabEvent) => void>();
+    let mainGen = 0;
+    const main: BrowserControl = {
+      call: (_id, request) => {
+        if (request.op.kind === 'release' || request.op.kind === 'close') return Promise.resolve(PAGE);
+        seen.push(request);
+        if (request.gen < mainGen) return Promise.resolve(STOPPED);
+        return Promise.resolve(request.owner === 't1' ? USER_CONTROL : PAGE);
+      },
+      abort: () => {},
+      onEvent: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    const holds: boolean[] = [];
+    const host = new BrowserService({ dir: join(ROOT, 'stop-cancelled'), control: main });
+    host.attach({
+      session: () => ({ conv: 'c1', images: false }),
+      allowsOpen: () => true,
+      ledgerAdd: () => {},
+      holdCap: (_key, _owner, on) => holds.push(on),
+    });
+    await host.fresh();
+    const cancelKey = host.issueKey('work')!;
+    // Between mlx_browser and the host: each line it passes, once the host closed that connection.
+    const proxyPath = join(mkdtempSync(join(tmpdir(), 'mlxbp-')), 'p.sock');
+    const passed: string[] = [];
+    const proxy = createServer((socket: Socket) => {
+      let line = '';
+      socket.setEncoding('utf8');
+      const onData = (d: string): void => {
+        line += d;
+        if (!line.includes('\n')) return;
+        socket.off('data', onData);
+        const first = line;
+        const up = connect(host.endpoint, () => up.write(first));
+        up.on('data', (b: Buffer) => socket.write(b));
+        up.on('close', () => {
+          passed.push(first);
+          socket.end();
+        });
+        up.on('error', () => socket.destroy());
+        socket.on('close', () => up.destroy());
+      };
+      socket.on('data', onData);
+      socket.on('error', () => {});
+    });
+    await new Promise<void>((resolve) => proxy.listen(proxyPath, resolve));
+    const grant = (c: BrowserCall, owner: string, toolCallId: string): void => {
+      host.grant(cancelKey, { toolCallId, tool: c.tool, sig: callSignature(c), origin: 'https://example.com', owner });
+    };
+    const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
+    grant({ tool: 'browser_click', ref: 'e5' }, 't1', 'call_1');
+    grant(snap, 'run:r1', 'call_2');
+    const lines = (word: string): number => passed.filter((l) => l.includes(`"${word}"`)).length;
+    const server = serve(host, cancelKey, proxyPath);
+    try {
+      server.write(callFor(1, 'browser_click', { ref: 'e5' }, 'call_1'));
+      await settle(() => holds.length === 1, 5_000);
+      expect(holds).toEqual([true]);
+      server.write(callFor(2, 'browser_snapshot', {}, 'call_2'));
+      await settle(() => lines('reserve') === 2, 2_000);
+      expect(lines('reserve')).toBe(2);
+      server.write(
+        frame({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2, reason: 'timeout' } }),
+      );
+      await settle(() => lines('drop') === 1, 2_000);
+      mainGen = 1;
+      for (const listener of listeners) listener({ conv: 'c1', kind: 'stop', gen: 1 });
+      await settle(() => server.replies().has(1), 5_000);
+      grant(snap, 'run:r1', 'call_3');
+      server.write(callFor(3, 'browser_snapshot', {}, 'call_3'));
+      await settle(() => server.replies().has(3), 5_000);
+      await server.end();
+      const replies = server.replies();
+      expect([...replies.keys()]).toEqual([1, 3]);
+      expect([1, 3].map((id) => codeOf(replies.get(id)))).toEqual(['stopped', 'page']);
+      expect(seen.map((r) => [r.op.kind, r.owner, r.gen])).toEqual([
+        ['click', 't1', 0],
+        ['snapshot', 'run:r1', 1],
+      ]);
+      expect(lines('drop')).toBe(1);
+    } finally {
+      server.kill();
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+      await host.close();
+    }
+  });
+
   it('G-2: a call allowed before Stop whose booking reaches the host after it never runs at MAIN and answers stopped', async () => {
     const STOPPED: AgentTabReply = { ok: false, code: 'stopped', reason: null, page: null, walk: null };
     const seen: AgentTabRequest[] = [];

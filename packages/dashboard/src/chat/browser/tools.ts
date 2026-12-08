@@ -6,7 +6,7 @@
  */
 
 import { readBrowserArgs, type BrowserCall } from './args.js';
-import { lostReply, newBookingId, reserveCall, runCall, type BrokerTarget } from './broker-client.js';
+import { dropCall, lostReply, newBookingId, reserveCall, runCall, type BrokerTarget } from './broker-client.js';
 import { isKeyText, isToolCallId, type BrokerReply } from './broker-wire.js';
 import { AGENT_UPDATE_REASON, formatErrorText } from './result-text.js';
 
@@ -197,19 +197,22 @@ export interface BrowserDeps {
   reserve: (target: BrokerTarget, id: string, toolCallId: string, call: BrowserCall) => Promise<void>;
   /** Runs the call booked as `id`; `signal` closes the connection. */
   run: (target: BrokerTarget, id: string, signal: AbortSignal) => Promise<BrokerReply>;
+  /** Drops the booking `id` at the host. */
+  drop: (target: BrokerTarget, id: string) => Promise<void>;
 }
 
 export const PRODUCTION_DEPS: BrowserDeps = {
   reserve: (target, id, toolCallId, call) => reserveCall(target, id, toolCallId, call),
   run: (target, id, signal) => runCall(target, id, signal),
+  drop: (target, id) => dropCall(target, id),
 };
 
 function errorReply(code: 'bad-request' | 'off', reason: string | null = null): BrokerReply {
   return { text: formatErrorText(code, reason), image: null };
 }
 
-/** A call as its frame arrived: its reply, when it never reaches the host, or its booking. */
-export type BrowserBooking = { reply: BrokerReply } | { id: string; booked: Promise<void> };
+/** A call as its frame arrived: its reply, when it never reaches the host, or its booking (`dropped` once cancelled). */
+export type BrowserBooking = { reply: BrokerReply } | { id: string; booked: Promise<void>; dropped?: true };
 
 export class BrowserTools {
   private readonly config: BrowserConfig;
@@ -244,10 +247,22 @@ export class BrowserTools {
     return { id, booked };
   }
 
+  /**
+   * The agent cancelled a call that waits its turn: its booking is dropped as soon as it reached the host, not when
+   * the call's turn comes, so a Stop meanwhile does not count it as its owner's. In its turn it then asks nothing.
+   */
+  drop(booking: BrowserBooking): void {
+    if ('reply' in booking || booking.dropped === true) return;
+    booking.dropped = true;
+    const target = this.target();
+    void booking.booked.then(() => this.deps.drop(target, booking.id)).catch(() => {});
+  }
+
   /** The booked call in its turn, once its booking reached the host; `signal` aborts when the agent cancels it. */
   async call(booking: BrowserBooking, signal: AbortSignal): Promise<BrokerReply> {
     if ('reply' in booking) return booking.reply;
     await booking.booked;
+    if (booking.dropped === true) return lostReply();
     try {
       return await this.deps.run(this.target(), booking.id, signal);
     } catch {

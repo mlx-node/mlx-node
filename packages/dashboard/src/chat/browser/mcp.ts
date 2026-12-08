@@ -127,30 +127,40 @@ export async function answerFrame<Booking>(
   }
 }
 
+interface QueuedTask {
+  abort: AbortController;
+  started: boolean;
+  waitingCancelled: (() => void) | undefined;
+}
+
 /**
  * Runs tasks one at a time, in the order they were pushed; a task that fails does not stop the next. A task cancelled
- * before it started still runs in its turn, with its signal aborted, so it can give back what it holds; one that runs
- * sees its signal abort.
+ * before it started calls its `waitingCancelled` at once, and still runs in its turn with its signal aborted; one that
+ * runs sees its signal abort.
  */
 export class CallQueue {
   private tail: Promise<void> = Promise.resolve();
-  private readonly live = new Map<JsonRpcId, AbortController>();
+  private readonly live = new Map<JsonRpcId, QueuedTask>();
 
-  push(id: JsonRpcId, task: (signal: AbortSignal) => Promise<void>): void {
-    const abort = new AbortController();
-    this.live.set(id, abort);
+  push(id: JsonRpcId, task: (signal: AbortSignal) => Promise<void>, waitingCancelled?: () => void): void {
+    const entry: QueuedTask = { abort: new AbortController(), started: false, waitingCancelled };
+    this.live.set(id, entry);
     const run = async (): Promise<void> => {
+      entry.started = true;
       try {
-        await task(abort.signal);
+        await task(entry.abort.signal);
       } finally {
-        if (this.live.get(id) === abort) this.live.delete(id);
+        if (this.live.get(id) === entry) this.live.delete(id);
       }
     };
     this.tail = this.tail.then(run).catch(() => {});
   }
 
   cancel(id: JsonRpcId): void {
-    this.live.get(id)?.abort();
+    const entry = this.live.get(id);
+    if (entry === undefined || entry.abort.signal.aborted) return;
+    entry.abort.abort();
+    if (!entry.started) entry.waitingCancelled?.();
   }
 }
 

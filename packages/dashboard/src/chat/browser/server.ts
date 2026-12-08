@@ -5,10 +5,10 @@
  * the env. A tool call is booked with the host the moment its frame arrives, under the tool call id its
  * `_meta["x.ai/toolCallId"]` names (the grant of that permission request is bound then; a frame that names none is
  * refused); calls run one at a time in the order their frames arrive (one tab, and each step reads the page the last
- * one left). `notifications/cancelled` drops a waiting call (in its turn it tells the host to drop that call's
- * booking), and closes a running call's connection: the host then ends it, also while it waits for Hand back. It reads
- * no file, never spawns a process, writes no file and opens no listening socket; it writes only the fixed lines of
- * `errors.ts` to stderr, because the agent saves stderr to disk.
+ * one left). `notifications/cancelled` drops a waiting call (the host drops its booking as soon as the booking got
+ * there, not in the call's turn), and closes a running call's connection: the host then ends it, also while it waits
+ * for Hand back. It reads no file, never spawns a process, writes no file and opens no listening socket; it writes
+ * only the fixed lines of `errors.ts` to stderr, because the agent saves stderr to disk.
  */
 
 import { writeStderrLine } from './errors.js';
@@ -56,7 +56,11 @@ const reader = new FrameReader({
     if (cancelled !== null) calls.cancel(cancelled);
     else if (call !== null) {
       const booking = tools.reserve(call.name, call.args, call.toolCallId);
-      calls.push(call.id, (signal) => answer(frame, signal, booking));
+      calls.push(
+        call.id,
+        (signal) => answer(frame, signal, booking),
+        () => tools.drop(booking),
+      );
     } else void answer(frame);
   },
   tooLarge() {
