@@ -750,6 +750,39 @@ describe('page agent keys', () => {
     expect(refused.seen).toEqual([]);
   });
 
+  /** Two forms whose submits are recorded by form id with their submitter id, and go nowhere; `#q` has the focus. */
+  function twoForms(onKeyDown: (q: (selector: string) => HTMLElement) => void) {
+    const p = page(
+      '<form id="a"><input id="q"><button id="go">Search</button></form><form id="b"><input id="other"><button id="b-go">Delete</button></form>',
+    );
+    const submits: string[] = [];
+    for (const id of ['#a', '#b']) {
+      p.q(id).addEventListener('submit', (event) => {
+        event.preventDefault();
+        const submitter = (event as SubmitEvent).submitter as HTMLElement | null;
+        submits.push(`${id}:${submitter === null || submitter.localName === 'form' ? 'none' : `#${submitter.id}`}`);
+      });
+    }
+    p.q('#q').addEventListener('keydown', () => onKeyDown(p.q));
+    p.q('#q').focus();
+    return { ...p, submits };
+  }
+
+  it("P-2: Enter does not submit another form when the page's key down moves the default button to it", () => {
+    const { agent, submits } = twoForms((q) => q('#b').prepend(q('#go')));
+    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'submit' });
+    expect(submits).toEqual(['#a:none']);
+  });
+
+  it("P-2: Enter is refused when the page's key down moves the field to another form or out of the page", () => {
+    const moved = twoForms((q) => q('#b').append(q('#q')));
+    expect(moved.agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'refused' });
+    expect(moved.submits).toEqual([]);
+    const gone = twoForms((q) => q('#q').remove());
+    expect(gone.agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'refused' });
+    expect(gone.submits).toEqual([]);
+  });
+
   it('sends key events to the focused element, and Enter clicks a focused button', () => {
     const { agent, q } = page('<button>Go</button>');
     const seen: string[] = [];

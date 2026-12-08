@@ -1159,32 +1159,45 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return target.dispatchEvent(new view.KeyboardEvent(type, init));
   }
 
-  /**
-   * Enter in `field` with HTML implicit submission, as Chromium runs it: a click on the form's default button (the
-   * first submit button the form owns, in tree order), so its `formaction` and the page's click handlers apply; nothing
-   * when that button is disabled; with no submit button, a submit of the form itself only when one field takes Enter,
-   * else refused with no event sent. The submit comes between the key down and the key up, and not at all when the
-   * page cancels the key down.
-   */
-  function submitImplicitly(
-    field: Element,
-    form: HTMLFormElement,
-    key: PageKey,
-  ): { done: 'submit' | 'none' | 'keys' | 'refused' } {
+  /** The form's default button (its first submit button in tree order), and the count of fields that take Enter. */
+  function defaultButton(form: HTMLFormElement): {
+    button: HTMLButtonElement | HTMLInputElement | null;
+    fields: number;
+  } {
     const owned = (form.getRootNode() as Document | ShadowRoot).querySelectorAll('button, input');
-    let button: HTMLButtonElement | HTMLInputElement | null = null;
     let fields = 0;
-    for (let i = 0; i < owned.length && button === null; i += 1) {
+    for (let i = 0; i < owned.length; i += 1) {
       const el = owned[i] as HTMLButtonElement | HTMLInputElement;
       if (el.form !== form) continue;
       const type = el.type.toLowerCase();
-      if (type === 'submit' || type === 'image') button = el;
-      else if (el.localName === 'input' && IMPLICIT_SUBMIT_TYPES.has(type)) fields += 1;
+      if (type === 'submit' || type === 'image') return { button: el, fields };
+      if (el.localName === 'input' && IMPLICIT_SUBMIT_TYPES.has(type)) fields += 1;
     }
-    if (button === null && fields !== 1) return { done: 'refused' };
-    let done: 'submit' | 'none' | 'keys' = 'keys';
+    return { button: null, fields };
+  }
+
+  /**
+   * Enter in `field` with HTML implicit submission, as Chromium runs it: a click on the form's default button, so its
+   * `formaction` and the page's click handlers apply; nothing when that button is disabled; with no submit button, a
+   * submit of the form itself only when one field takes Enter, else refused with no event sent. The submit comes
+   * between the key down and the key up, and not at all when the page cancels the key down. The key down's handlers
+   * can move the field or the button: the form and its default button are found again after it, and a field that left
+   * the form or the page is refused.
+   */
+  function submitImplicitly(
+    field: HTMLInputElement,
+    form: HTMLFormElement,
+    key: PageKey,
+  ): { done: 'submit' | 'none' | 'keys' | 'refused' } {
+    const first = defaultButton(form);
+    if (first.button === null && first.fields !== 1) return { done: 'refused' };
+    let done: 'submit' | 'none' | 'keys' | 'refused' = 'keys';
     if (keyEvent(field, 'keydown', key)) {
-      if (button === null) {
+      const { button, fields } =
+        field.isConnected && field.form === form ? defaultButton(form) : { button: null, fields: 0 };
+      if (button === null && fields !== 1) {
+        done = 'refused';
+      } else if (button === null) {
         form.requestSubmit();
         done = 'submit';
       } else {
