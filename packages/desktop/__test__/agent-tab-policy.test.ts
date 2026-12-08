@@ -1076,6 +1076,76 @@ describe('agent tabs', () => {
     expect(h.sent.some((m) => m.type === 'close')).toBe(true);
   });
 
+  it('opens no fifth tab when two opens wait for the attach slot together', async () => {
+    const h = harness();
+    await h.call('t-a', open, 'a');
+    await h.call('t-b', open, 'b');
+    h.setAutoAttach(false);
+    const bind = (conv: string): void => {
+      const partition = h.tabs.takeTicket(h.ticketOf(conv)!)!;
+      h.tabs.attach(
+        (p) => p === partition,
+        () => fakeDriver(async () => okReply()),
+      );
+    };
+    const c = h.call('t-c', open, 'c');
+    await vi.waitFor(() => expect(h.ticketOf('c')).not.toBeNull());
+    const d = h.call('t-d', open, 'd');
+    const e = h.call('t-e', open, 'e');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    bind('c');
+    expect(await c).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(h.ticketOf('d')).not.toBeNull());
+    bind('d');
+    expect(await d).toMatchObject({ ok: true });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(h.ticketOf('e')).toBeNull();
+    expect(await e).toMatchObject({ ok: false, code: 'failed', reason: 'four agent tabs are busy' });
+  });
+
+  it('closes no tab and opens none for an open aborted while it waited for the attach slot', async () => {
+    const h = harness();
+    for (const conv of ['a', 'b', 'c']) {
+      await h.call(`t-${conv}`, open, conv);
+      await h.call(`t-${conv}`, { kind: 'release' }, conv);
+    }
+    h.setAutoAttach(false);
+    const bind = (conv: string): void => {
+      const partition = h.tabs.takeTicket(h.ticketOf(conv)!)!;
+      h.tabs.attach(
+        (p) => p === partition,
+        () => fakeDriver(async () => okReply()),
+      );
+    };
+    const d = h.call('t-d', open, 'd');
+    await vi.waitFor(() => expect(h.ticketOf('d')).not.toBeNull());
+    const e = h.call('t-e', open, 'e');
+    const f = h.call('t-f', open, 'f');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    h.tabs.abort('call-8');
+    bind('d');
+    expect(await d).toMatchObject({ ok: true });
+    expect(await e).toMatchObject({ ok: false, code: 'stopped' });
+    expect(h.ticketOf('e')).toBeNull();
+    await vi.waitFor(() => expect(h.ticketOf('f')).not.toBeNull());
+    expect(h.sent.filter((m) => m.type === 'close')).toEqual([{ type: 'close', ticket: h.ticketOf('a') }]);
+    bind('f');
+    expect(await f).toMatchObject({ ok: true });
+  });
+
+  it('opens no tab for an open whose budget ran out while it waited for the attach slot', async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.setAutoAttach(false);
+    const waits = ['c', 'd', 'e', 'f'].map((conv) => h.call(`t-${conv}`, open, conv));
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(h.ticketOf('f')).toBeNull();
+    for (const wait of waits.slice(0, 3)) {
+      expect(await wait).toMatchObject({ ok: false, code: 'failed', reason: 'the tab did not start' });
+    }
+    expect(await waits[3]).toMatchObject({ ok: false, code: 'timeout' });
+  });
+
   it('sends at most one key notice per second, and holds keys only while driving', async () => {
     vi.useFakeTimers();
     const h = harness();

@@ -450,20 +450,33 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
   }
 
   /** Opens a new agent tab for the conversation: an error reply, or null once its guest is bound and ready. */
-  async function openTab(tab: Tab, deadline: number): Promise<AgentTabReply | null> {
+  async function openTab(tab: Tab, turn: Turn, deadline: number): Promise<AgentTabReply | null> {
+    /** An open that gives up hands the attach slot it may have been woken for to the next one. */
+    const leave = (reply: AgentTabReply): AgentTabReply => {
+      attachDone();
+      return reply;
+    };
     for (;;) {
-      if (dirty.has(tab.partition)) return fail('failed', 'the tab did not start');
+      if (dirty.has(tab.partition)) return leave(fail('failed', 'the tab did not start'));
       const clearing = cleaning.get(tab.partition);
-      if (clearing === undefined) break;
-      if (!(await until(clearing, deadline))) return fail('timeout');
+      if (clearing !== undefined) {
+        if (!(await until(clearing, deadline))) return leave(fail('timeout'));
+        continue;
+      }
+      if (attachQueue.pending() === null) break;
+      await attachSlot();
     }
+    // No await from the count to the reservation: two opens that waited together must not both see room.
+    if (turn.aborted || tab.owners.stopped.has(turn.owner) || !tab.owners.owners.has(turn.owner)) {
+      return leave(fail('stopped'));
+    }
+    if (Date.now() >= deadline) return leave(fail('timeout'));
     const others = live().filter((other) => other !== tab);
     if (others.length >= AGENT_TABS_MAX) {
       const victim = pickEvictable(others.map((other) => ({ ...other, state: other.owners.state, tab: other })));
-      if (victim === null) return fail('failed', 'four agent tabs are busy');
+      if (victim === null) return leave(fail('failed', 'four agent tabs are busy'));
       closeTab(victim.tab, true, false);
     }
-    while (attachQueue.pending() !== null) await attachSlot();
     const ticket = host.ticket();
     attachQueue.begin({ ticket, partition: tab.partition, conv: tab.conv });
     tab.ticket = ticket;
@@ -638,7 +651,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       if (admission.kind === 'held') return fail('user-control');
       tab.usedAt = Date.now();
       if (tab.ticket === null) {
-        const failed = await openTab(tab, deadline);
+        const failed = await openTab(tab, turn, deadline);
         if (failed !== null) return failed;
         if (tab.ticket !== null) host.send({ type: 'front', ticket: tab.ticket, conv });
       } else if (admission.front) {
