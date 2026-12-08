@@ -133,8 +133,8 @@ export interface PairCompletionResult {
   certBindingSignature: string;
   shortCode: string;
   pqGroup: string;
-  /** The host's relay, when it has one. */
-  relay: RelayEndpoint | null;
+  /** The host's relay; null when it has none, absent when it cannot read it. */
+  relay?: RelayEndpoint | null;
   /** Null from a host that does not send one (Portato 0.0.31). */
   deviceKind: DeviceKind | null;
   path: RemotePath;
@@ -2230,7 +2230,7 @@ export async function pairWithRemoteHost(opts: PairWithRemoteHostOptions): Promi
     certBindingSignature: parsed.certBindingSignature,
     shortCode: info.shortCode,
     pqGroup: info.verifiedPqGroup,
-    relay: parseRelayField(parsed.relay),
+    ...(parsed.relay !== undefined ? { relay: parseRelayField(parsed.relay) } : {}),
     deviceKind: parseDeviceKindField(parsed.deviceKind),
     path: response.path,
   };

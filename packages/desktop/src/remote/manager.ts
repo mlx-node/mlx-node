@@ -1999,7 +1999,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
 
   const announceNameToActiveHost = (): void => {
     if (activeMode === 'local' || activeStatus !== 'connected' || activeHostId === null) return;
-    void pingSavedHost(activeHostId)?.catch(() => {});
+    refreshSavedHostName(activeHostId);
   };
 
   const handleUpdateHost = async (payload: UpdateHostConfigRequest): Promise<ApiResponse> => {
@@ -2400,10 +2400,12 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         lastConnectedAt: existing?.lastConnectedAt ?? null,
         addedAt: existing?.addedAt ?? Date.now(),
         ...savedDeviceKind(pairResult, existing),
+        ...(existing?.relay !== undefined ? { relay: existing.relay } : {}),
       };
 
       await store.upsertSavedHost(savedHost, pairResult.deviceToken);
-      await store.setHostRelay(savedHost.hostId, pairResult.relay ?? codeRelay);
+      const pairedRelay = pairResult.relay ?? codeRelay;
+      if (pairedRelay !== null || pairResult.relay === null) await store.setHostRelay(savedHost.hostId, pairedRelay);
       emitState();
       return okResponse(store.getSavedHost(savedHost.hostId) ?? savedHost);
     }
@@ -2502,10 +2504,12 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       lastConnectedAt: existing?.lastConnectedAt ?? null,
       addedAt: existing?.addedAt ?? Date.now(),
       ...savedDeviceKind(pairResult, existing),
+      ...(existing?.relay !== undefined ? { relay: existing.relay } : {}),
     };
 
     await store.upsertSavedHost(savedHost, pairResult.deviceToken);
-    await store.setHostRelay(savedHost.hostId, pairResult.relay ?? relay);
+    const pairedRelay = pairResult.relay ?? relay;
+    if (pairedRelay !== null || pairResult.relay === null) await store.setHostRelay(savedHost.hostId, pairedRelay);
     if (bound !== null && outgoingPair === bound) {
       bound.view.savedHostId = savedHost.hostId;
       setOutgoingPairStatus(bound, 'paired', null);

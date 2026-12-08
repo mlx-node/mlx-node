@@ -3202,14 +3202,15 @@ describe("a saved host's Name", () => {
     };
     let relay: RelayEndpoint | null = endpoint;
     const host = await createHostFixture({ initialMode: 'inference', getRelay: () => relay });
-    const session = host.store.startPairing(pairingStartOptions(host, 'inference'));
-    const paired = await pairWithRemoteHost({
-      host: '127.0.0.1',
-      port: host.port,
-      pin: session.pin,
-      deviceName: 'MacBook Air',
-      expectedShortCode: host.identity.shortCode,
-    });
+    const pair = () =>
+      pairWithRemoteHost({
+        host: '127.0.0.1',
+        port: host.port,
+        pin: host.store.startPairing(pairingStartOptions(host, 'inference')).pin,
+        deviceName: 'MacBook Air',
+        expectedShortCode: host.identity.shortCode,
+      });
+    const paired = await pair();
     expect(paired.relay).toEqual(endpoint);
     const target = {
       host: '127.0.0.1',
@@ -3231,9 +3232,11 @@ describe("a saved host's Name", () => {
     });
     cleanups.push(() => config.mockRestore());
     expect('relay' in (await pingRemoteHost({ ...target, port: host.port }))).toBe(false);
+    expect('relay' in (await pair())).toBe(false);
 
     config.mockReturnValue(null);
     expect((await pingRemoteHost({ ...target, port: host.port })).relay).toBeNull();
+    expect((await pair()).relay).toBeNull();
 
     const good = {
       ok: true,

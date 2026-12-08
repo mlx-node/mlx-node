@@ -19,6 +19,7 @@ import { Combobox } from '../../components/arc/combobox/combobox';
 import { Dialog, DialogContent } from '../../components/arc/dialog/dialog';
 import { Input } from '../../components/arc/input/input';
 import { writeClipboard } from '../../components/arc/lib/use-copy-feedback';
+import { DashboardApiError } from '../../lib/api';
 import { errMessage } from '../../lib/errors';
 import {
   cancelCloudflare,
@@ -422,6 +423,14 @@ export function CloudflareAccess({
               await turnOffCloudflare();
               setToggled(false);
             } catch (err) {
+              // The app keeps turning off after the panel stops waiting: the row changes once Cloudflare answers.
+              if (err instanceof DashboardApiError && err.code === 'E_TIMEOUT') {
+                toast.info('Cloudflare is slow to answer', {
+                  description:
+                    'Portato keeps turning off the relay. If it is still here in a minute, turn it off again.',
+                });
+                return;
+              }
               toast.error('Could not turn off Cloudflare access', { description: errMessage(err) });
               throw err;
             }
