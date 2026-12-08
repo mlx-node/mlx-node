@@ -33,7 +33,7 @@ import {
   type BrowserTextPart,
   parseBrowserResultText,
 } from '../browser/result-text.js';
-import { htmlText } from '../web/html-text.js';
+import { htmlTextWithCut } from '../web/html-text.js';
 import { capBytes, capChars, cleanText, collapseBlankLines, PAGE_MAX_CHARS } from '../web/normalize.js';
 
 /** Below this many characters the page's Markdown missed the text (a canvas app, an odd layout): `innerText` is used. */
@@ -390,8 +390,9 @@ function capRead(text: string): string {
 
 /**
  * The page as Markdown, cleaned and cut like a `web_fetch` page: its part from `offset`, or the paragraphs with `find`.
- * A text cut before the end of the page (MAIN cut the HTML or text it came from, or it passed `PAGE_MAX_CHARS`) ends
- * before the word the cut may have split, and its last part says the rest was not read.
+ * A text cut before the end of the page (MAIN cut the HTML or text it came from, the converter stopped at its work cap,
+ * or it passed `PAGE_MAX_CHARS`) ends before the word the cut may have split, and its last part says the rest was not
+ * read.
  */
 export function readPart(
   read: AgentTabRead,
@@ -399,8 +400,9 @@ export function readPart(
   offset: number,
   find: string | null,
 ): { part: BrowserTextPart; body: string } {
-  let markdown = htmlText(read.html, url).text;
-  let cut = read.htmlCut;
+  const converted = htmlTextWithCut(read.html, url);
+  let markdown = converted.text;
+  let cut = read.htmlCut || converted.cut;
   if (markdown.trim().length < READ_FALLBACK_CHARS) {
     markdown = read.text;
     cut = read.textCut;

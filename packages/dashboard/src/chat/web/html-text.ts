@@ -549,14 +549,20 @@ function documentTitle(html: string): string {
     .trim();
 }
 
-export function htmlText(html: string, base?: string): { title: string; text: string } {
+/** {@link htmlText}, and whether the scan stopped at its work cap before the end: the text may then end inside a word. */
+export function htmlTextWithCut(html: string, base?: string): { title: string; text: string; cut: boolean } {
   const work = { used: 0 };
   const regions = containers(html, work);
   const chosen =
     regions.find((region) => region.name === 'main' || region.role) ??
     regions.find((region) => region.name === 'article');
   const content = scan(html, work, chosen, base);
-  return { title: documentTitle(html) || content.title, text: content.text };
+  return { title: documentTitle(html) || content.title, text: content.text, cut: work.used > MAX_HTML_WORK };
+}
+
+export function htmlText(html: string, base?: string): { title: string; text: string } {
+  const { title, text } = htmlTextWithCut(html, base);
+  return { title, text };
 }
 
 export function readableText(body: string, contentType: string, base?: string): { title: string; text: string } | null {

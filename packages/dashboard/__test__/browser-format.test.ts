@@ -448,6 +448,23 @@ describe('browser format: read', () => {
     expect(learned(0, 'deal')).toEqual([]);
   });
 
+  it('S3-1: Markdown the converter stopped at its work cap ends before the word the stop split and says the rest was not read', () => {
+    const read = uncut(
+      `<body><p>${'<b>x</b>'.repeat(29_998)} https://example.com<wbr>.au/deal and more</p></body>`,
+      '',
+    );
+    const whole = `${'x'.repeat(29_998)} `;
+    expect(readPart(read, 'https://shop.example/', 24_000, null)).toEqual({
+      part: { kind: 'chars', start: 24_000, end: whole.length, total: whole.length, cut: true },
+      body: whole.slice(24_000),
+    });
+    const text = readText(facts(), read, 24_000, null);
+    expect(text.split('\n')[3]).toBe(
+      `part: characters 24000-${String(whole.length)} of ${String(whole.length)}; rest of page not read`,
+    );
+    expect(ledgerAdds(text).flatMap((add) => ('text' in add ? scanAddresses(add.text) : []))).toEqual([]);
+  });
+
   it('uses the page text when the Markdown is short (a canvas app)', () => {
     const inner = 'x'.repeat(READ_FALLBACK_CHARS + 10);
     expect(readPart(uncut('<body><canvas></canvas></body>', inner), 'https://e.com/', 0, null).body).toBe(inner);

@@ -1429,6 +1429,85 @@ describe('a read MAIN cut in the address ledger', () => {
       await fake.close();
     }
   });
+
+  it('S3-1: a read whose Markdown the converter stopped inside an address learns no prefix of it, live and on reload', async () => {
+    const WHOLE = 'https://shop.example/a';
+    // MAIN cut nothing; the converter's work cap stops its scan after `.com` of `https://example.com.au/deal`.
+    const html = `<body><p>See ${WHOLE} now. ${'<b>x</b>'.repeat(29_998)} https://example.com<wbr>.au/deal and more</p></body>`;
+    const facts = {
+      url: 'https://shop.example/deals',
+      title: 'Deals',
+      loading: false,
+      newDocument: true,
+      urlChanged: true,
+      titleChanged: true,
+      target: null,
+      picked: null,
+      pressed: null,
+      stayed: false,
+      events: [],
+    };
+    const main: BrowserControl = {
+      call: () =>
+        Promise.resolve({
+          ok: true,
+          page: facts,
+          walk: null,
+          read: { html, text: '', htmlCut: false, textCut: false },
+          image: null,
+        }),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({ browser: source, scenario: () => chatScenario([{ match: '', steps: END }]) });
+    const service = new BrowserService({ dir: '/nowhere', control: main });
+    service.attach({
+      session: () => null,
+      allowsOpen: () => true,
+      ledgerAdd: (key, add) => fake.host.browserLedgerAdd(key, add),
+      holdCap: () => {},
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      const key = log.issued[0]!;
+      const read = (offset: number): Promise<{ text: string }> =>
+        service.run(
+          {
+            key,
+            mode: 'chat',
+            conv: sessionId,
+            owner: 't1',
+            origin: null,
+            gen: 0,
+            call: { tool: 'browser_read', offset, find: null },
+          },
+          new AbortController().signal,
+        );
+      const results = [await read(0), await read(12_000), await read(24_000)];
+      const live = fake.host.ledger(sessionId)!;
+      expect(live.has(WHOLE)).toBe(true);
+      expect(live.members().filter((a) => a.startsWith('https://example.com'))).toEqual([]);
+      const last = parseBrowserResultText(results[2]!.text);
+      if (last?.kind !== 'text') throw new Error('not a read');
+      expect(last.part).toBe('characters 24000-30031 of 30031; rest of page not read');
+      const entries = results.map((r, i): TranscriptEntry => ({
+        kind: 'tool',
+        ts: 2,
+        id: `c${String(i)}`,
+        name: 'mlx_browser__browser_read',
+        title: 'browser_read',
+        status: 'completed',
+        output: r.text,
+      }));
+      const reloaded = 'reloaded-converter-cut';
+      await fake.host.startTurn(reloaded, 'go on', { modelId: MODEL, entries }).done;
+      expect(fake.host.ledger(reloaded)!.members().sort()).toEqual(live.members().sort());
+    } finally {
+      await service.close();
+      await fake.close();
+    }
+  });
 });
 
 describe('grant after Stop', () => {
