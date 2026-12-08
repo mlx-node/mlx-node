@@ -1,0 +1,93 @@
+/* The agent bar: the fold line under an agent tab's toolbar, like the one-time Peek notice. */
+.bar {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2) var(--space-1) var(--space-4);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-muted);
+  container-type: inline-size;
+}
+
+.caption {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  white-space: nowrap;
+}
+
+.plain {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  text-overflow: ellipsis;
+}
+
+.dot {
+  max-width: 100%;
+}
+
+.wide {
+  display: inline-flex;
+  flex: none;
+}
+
+.narrow {
+  display: none;
+  flex: none;
+}
+
+/* A narrow pane keeps both controls as icons; their names and tooltips stay. */
+@container (max-width: 30rem) {
+  .wide {
+    display: none;
+  }
+
+  .narrow {
+    display: inline-flex;
+  }
+}
+
+.blocked {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2) var(--space-1) var(--space-4);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-muted);
+}
+
+.warn {
+  flex: none;
+  margin-right: var(--space-1);
+  color: var(--warning);
+}
+
+.blockedText {
+  min-width: 0;
+  flex: 1 1 auto;
+  margin: 0;
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+/* The title bar's Peek toggle and its dot on the icon's top right corner. */
+.peekToggle {
+  position: relative;
+  display: inline-flex;
+}
+
+.peekDot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  display: inline-flex;
+  pointer-events: none;
+}
