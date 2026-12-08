@@ -91,8 +91,13 @@ export default defineConfig({
       `Third-party software in this website. The mlx-node code is under the MIT license: ${LICENSE}\n\n` +
         'A few interface files are Arc Pro source under the Arc Pro license (https://uiarc.dev/license), not covered ' +
         `by the MIT license. THIRD_PARTY_NOTICES lists them: ${NOTICES}`,
-      // The package ships no license file; the app's build keeps its text in the same folder.
-      { 'react-remove-scroll-bar': at('../packages/dashboard/ui/license-overrides/react-remove-scroll-bar.txt') },
+      // These packages ship no license file; the app's build keeps their texts in the same folder.
+      {
+        'react-remove-scroll-bar': at('../packages/dashboard/ui/license-overrides/react-remove-scroll-bar.txt'),
+        'markstream-react': at('../packages/dashboard/ui/license-overrides/markstream-react.txt'),
+        'markstream-core': at('../packages/dashboard/ui/license-overrides/markstream-core.txt'),
+        'stream-markdown-parser': at('../packages/dashboard/ui/license-overrides/stream-markdown-parser.txt'),
+      },
     ),
   ],
   css: {

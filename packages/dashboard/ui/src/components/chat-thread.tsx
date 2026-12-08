@@ -694,8 +694,8 @@ function WebBody({ result, raw }: { result: WebResult | null; raw: string | unde
   );
 }
 
-/** A web call as "Searched" / "Read", for both call shapes. */
-function WebRow(props: {
+/** A web call as "Searched" / "Read", for both call shapes. The What's new demo draws it with example calls. */
+export function WebRow(props: {
   entry: Entry<'tool'>;
   call: WebCall;
   result: WebResult | null;

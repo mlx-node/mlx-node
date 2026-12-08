@@ -32,4 +32,9 @@ export const PAST_DEMO = {
   hotUpdated: 'Hot updated',
   gameAnswer: 'Here is a small game to try.',
   gameTitle: 'Flappy Square',
+  docsAsk: 'How do I start a Vite project?',
+  docsAnswer: 'The guide walks through it step by step.',
+  docsLink: 'Getting started guide',
+  docsTab: 'Getting started | Vite',
+  docsHost: 'vite.dev',
 } as const;
