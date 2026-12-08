@@ -1,6 +1,7 @@
 import { Window } from 'happy-dom';
 import { describe, expect, it } from 'vite-plus/test';
 
+import { readAgentTabReply } from '../../dashboard/src/chat/browser-host/reply.js';
 import type { Walk, WalkItem } from '../../dashboard/src/chat/browser/main-wire.js';
 import { PAGE_CAPS } from '../src/main/agent-tabs/driver.js';
 import { pageKeyOf } from '../src/main/agent-tabs/keys.js';
@@ -218,6 +219,35 @@ describe('page agent walk', () => {
             : 'f',
     );
     expect(shown).toEqual(['c:Home@1', 'h2:Title', 'h3:Sub', 'c:In plain section@2', 'c:In named@3', 'm:Saved']);
+  });
+
+  it('gives every heading a whole level 1-6, so the Control Panel takes the walk', () => {
+    const { agent } = page(`
+      <hr role="heading" aria-label="Rule">
+      <div role="heading" aria-level="2.5">Half</div>
+      <div role="heading" aria-level="0">Zero</div>
+      <div role="heading" aria-level="9">Deep</div>
+      <select aria-label="Pick"><option>a</option><option selected>b</option></select>
+      <input aria-label="Name" required value="x">
+      <div role="alert">Saved</div>
+    `);
+    const walk = agent.walk(1).walk;
+    const levels = walk.items.flatMap((item) => (item.t === 'h' ? [`${item.text}:${item.level}`] : []));
+    expect(levels).toEqual(['Rule:2', 'Half:2', 'Zero:2', 'Deep:6']);
+    const facts = {
+      url: 'https://example.com/',
+      title: '',
+      loading: false,
+      newDocument: true,
+      urlChanged: false,
+      titleChanged: false,
+      target: null,
+      picked: null,
+      pressed: null,
+      stayed: false,
+      events: [],
+    };
+    expect(readAgentTabReply({ ok: true, page: facts, walk, read: null, image: null })).not.toBeNull();
   });
 
   it('finds clickables by pointer, onclick or tabindex, inner first, never a table cell', () => {

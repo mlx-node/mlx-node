@@ -734,8 +734,10 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
         const pos = place(el, ctx);
         const name = pos === null ? '' : nameOf(el, role);
         if (pos !== null && name !== '') {
-          const level = tag.length === 2 && tag[0] === 'h' ? Number(tag[1]) : Number(attr(el, 'aria-level')) || 2;
-          push({ t: 'h', level: Math.min(6, Math.max(1, level)), text: name, pos, sec: ctx.sec });
+          const raw = tag.length === 2 && tag[0] === 'h' ? Number(tag[1]) : Number(attr(el, 'aria-level')) || 2;
+          // The Control Panel refuses a whole reply whose level is not a whole number 1-6 (`<hr role=heading>`, `2.5`).
+          const level = Number.isFinite(raw) ? Math.min(6, Math.max(1, Math.trunc(raw))) : 2;
+          push({ t: 'h', level, text: name, pos, sec: ctx.sec });
         }
       } else if (role === 'alert' || role === 'status') {
         const pos = place(el, ctx);

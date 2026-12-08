@@ -23,8 +23,8 @@ export const PANEL_WAIT_EXTRA_MS = 5_000;
 const NAME_MAX_CHARS = 128;
 /** The longest address `browser_open` reads, and the longest origin a grant names. */
 const URL_MAX_CHARS = 2_048;
-/** The longest text `browser_type` reads. */
-const TEXT_MAX_CHARS = 2_000;
+/** The longest text `browser_type` reads, in code points (`args.ts` counts them so). */
+const TEXT_MAX_CODE_POINTS = 2_000;
 /** Refs are `e1` to `e999999`. */
 const REF_MAX = 999_999;
 
@@ -64,6 +64,13 @@ function isText(value: unknown, min: number, max: number): value is string {
   return typeof value === 'string' && value.length >= min && value.length <= max;
 }
 
+function isTypedText(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length > TEXT_MAX_CODE_POINTS * 2) return false;
+  let n = 0;
+  for (const _ of value) n += 1;
+  return n <= TEXT_MAX_CODE_POINTS;
+}
+
 function isRef(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= REF_MAX;
 }
@@ -99,7 +106,7 @@ function readOp(value: unknown): AgentTabOp | null {
     }
     case 'type': {
       const op = exact(value, ['kind', 'ref', 'text', 'press', 'origin']);
-      if (op === null || !isRef(op.ref) || !isText(op.text, 0, TEXT_MAX_CHARS)) return null;
+      if (op === null || !isRef(op.ref) || !isTypedText(op.text)) return null;
       if (op.press !== null && op.press !== 'Enter' && op.press !== 'Tab') return null;
       if (!isText(op.origin, 1, URL_MAX_CHARS)) return null;
       return { kind, ref: op.ref, text: op.text, press: op.press, origin: op.origin };

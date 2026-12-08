@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
+import { readText, TEXT_MAX_CHARS } from '../../dashboard/src/chat/browser/args.js';
 import * as wire from '../../dashboard/src/chat/browser/main-wire.js';
 import type { AgentTabEvent, AgentTabOp, AgentTabRequest } from '../../dashboard/src/chat/browser/main-wire.js';
 import {
@@ -196,6 +197,17 @@ describe('the call MAIN reads', () => {
     ).not.toBeNull();
     for (const key of wire.BROWSER_KEYS)
       expect(readAgentTabRequest(request({ kind: 'press', key, origin: ORIGIN }))).not.toBeNull();
+  });
+
+  it('takes every text browser_type reads: code points, as args.ts counts them', () => {
+    const typed = (text: string) =>
+      readAgentTabRequest(request({ kind: 'type', ref: 3, text, press: null, origin: ORIGIN }));
+    const longest = '\u{1F600}'.repeat(TEXT_MAX_CHARS);
+    expect(readText(longest)).toBe(longest);
+    expect(typed(longest)).not.toBeNull();
+    const over = '\u{1F600}'.repeat(TEXT_MAX_CHARS + 1);
+    expect(readText(over)).toBeNull();
+    expect(typed(over)).toBeNull();
   });
 });
 

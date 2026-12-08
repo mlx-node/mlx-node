@@ -10,8 +10,9 @@ import type {
   AgentTabRequest,
   Walk,
 } from '../../dashboard/src/chat/browser/main-wire.js';
-import { coveredReason } from '../../dashboard/src/chat/browser/result-text.js';
+import { coveredReason, isBrowserReason } from '../../dashboard/src/chat/browser/result-text.js';
 import {
+  blockReason,
   type Cdp,
   captureWithin,
   coveredText,
@@ -326,6 +327,11 @@ describe('limits and words shared with the Control Panel', () => {
       [3, 'password', 'Pass​word'],
     ];
     for (const [ref, role, name] of cases) expect(coveredText(ref, role, name)).toBe(coveredReason(ref, role, name));
+  });
+
+  it('words every blocked reason as the Control Panel reads it', () => {
+    for (const why of ['not-https', 'local', 'not-web'] as const)
+      expect(isBrowserReason('blocked', blockReason(why))).toBe(true);
   });
 
   it('reads a net error name, else ERR_FAILED', () => {

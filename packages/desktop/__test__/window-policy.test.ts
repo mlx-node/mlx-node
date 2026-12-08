@@ -24,6 +24,11 @@ import {
   WEB_COMMANDS as UI_WEB_COMMANDS,
   WEB_PEEK_MESSAGE as UI_WEB_PEEK_MESSAGE,
 } from '../../dashboard/ui/src/lib/web-commands.js';
+import {
+  AGENT_TAB_ACTION_MESSAGE as UI_AGENT_TAB_ACTION_MESSAGE,
+  AGENT_TAB_FOCUS_MESSAGE as UI_AGENT_TAB_FOCUS_MESSAGE,
+  AGENT_TAB_MESSAGE as UI_AGENT_TAB_MESSAGE,
+} from '../../dashboard/ui/src/lib/web-view.js';
 import { createPreviewStore, PREVIEW_PARTITION, type Preview } from '../src/main/preview.js';
 import {
   AGENT_TAB_ACTION_CHANNEL,
@@ -830,6 +835,9 @@ describe('the preload contract', () => {
     expect(source).toContain(`window.postMessage({ type: AGENT_TAB_MESSAGE, event }, '*')`);
     expect(source).toContain(`ipcRenderer.send(AGENT_TAB_ACTION_CHANNEL, message.ticket, message.action)`);
     expect(source).toContain(`ipcRenderer.send(AGENT_TAB_FOCUS_CHANNEL, message.ticket, message.id, message.ok)`);
+    expect(UI_AGENT_TAB_MESSAGE).toBe(AGENT_TAB_MESSAGE);
+    expect(UI_AGENT_TAB_ACTION_MESSAGE).toBe(AGENT_TAB_ACTION_MESSAGE);
+    expect(UI_AGENT_TAB_FOCUS_MESSAGE).toBe(AGENT_TAB_FOCUS_MESSAGE);
   });
 
   it('passes only the request id and a fixed purpose word of a folder request to MAIN', () => {
