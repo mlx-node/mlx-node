@@ -763,12 +763,12 @@ export function createDriver(deps: DriverDeps): Driver {
   /**
    * Whether a real key, which goes to the focused frame, stays in a document of the page's own origin: the world that
    * named the focused element, or null when the focus is in another site's frame, inside a closed shadow root (where
-   * such a frame could be), or cannot be told.
+   * such a frame could be), cannot be told, or is no longer on `typed`.
    */
-  async function keyStaysHere(): Promise<number | null> {
+  async function keyStaysHere(typed: number | undefined): Promise<number | null> {
     try {
       const current = await ensureWorld();
-      const objectId = await evaluateIn(current.context, '__mlx.keyTarget()', { byValue: false });
+      const objectId = await evaluateIn(current.context, `__mlx.keyTarget(${typed ?? ''})`, { byValue: false });
       if (typeof objectId !== 'string') return null;
       try {
         const described = await send<{ node?: { shadowRoots?: Array<{ shadowRootType?: string }> } }>(
@@ -797,15 +797,22 @@ export function createDriver(deps: DriverDeps): Driver {
 
   /**
    * Sends the key to the document of `hold`: null once it went, else why it did not; `refused` when the page events
-   * could not send it the way the browser's own key would.
+   * could not send it the way the browser's own key would. `typed`: the ref a type wrote into, which the focus must
+   * still be on, since the page's input handlers can move it into another form.
    */
-  async function key(name: BrowserKey, hold: Hold, control: OpControl): Promise<AgentTabErrorCode | 'refused' | null> {
+  async function key(
+    name: BrowserKey,
+    hold: Hold,
+    control: OpControl,
+    typed?: number,
+  ): Promise<AgentTabErrorCode | 'refused' | null> {
+    const ref = typed === undefined ? '' : `, ${typed}`;
     if (realKeyAllowed(name)) {
       await cdp.ready();
       const id = await control.focus();
       if (id !== null) {
         try {
-          const context = await keyStaysHere();
+          const context = await keyStaysHere(typed);
           let sent = false;
           for (const params of keyEvents(name)) {
             // The focus is asked again before each event. CDP cannot check and send at once: the page can still
@@ -834,7 +841,7 @@ export function createDriver(deps: DriverDeps): Driver {
     if (why !== null) return why;
     acted(control);
     // Not `call`: a retry would press on whatever document replaced this one.
-    const sent = (await evaluateIn(current.context, `__mlx.pageKey(${JSON.stringify(pageKeyOf(name))})`, {
+    const sent = (await evaluateIn(current.context, `__mlx.pageKey(${JSON.stringify(pageKeyOf(name))}${ref})`, {
       now: true,
     })) as { done?: unknown } | null;
     return sent?.done === 'refused' ? 'refused' : null;
@@ -1144,7 +1151,9 @@ export function createDriver(deps: DriverDeps): Driver {
     // The text is in: a key that may not go is left out of the reply, never answered as an error the host would
     // send again after Hand back.
     let pressed = press;
-    if (press !== null && (doc === null || (await key(press, { origin, doc, at }, control)) !== null)) pressed = null;
+    if (press !== null && (doc === null || (await key(press, { origin, doc, at }, control, ref)) !== null)) {
+      pressed = null;
+    }
     hideLater();
     await settle(at, control);
     return after(from, control, { target: target(ref, typed.target), picked: typed.picked, pressed });

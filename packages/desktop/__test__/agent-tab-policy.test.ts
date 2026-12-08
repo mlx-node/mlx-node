@@ -546,7 +546,7 @@ function heldCdp(
       const read = { url: 'https://example.com/', title: 'Example', htmlCut: false, textCut: false, ...answers.read };
       return { result: { value: { ...read, doc: `doc-${docs}` } } };
     }
-    if (expression === '__mlx.keyTarget()') {
+    if (expression.startsWith('__mlx.keyTarget(')) {
       const id = answers.keyTarget === undefined ? 'focus-1' : answers.keyTarget;
       return id === null ? { result: { value: null } } : { result: { objectId: id } };
     }
@@ -1530,6 +1530,91 @@ describe('a real key goes only to a document of the page itself', () => {
     const check = sent.findIndex((s) => s.params.expression === '__mlx.keyTarget()');
     expect(check).toBeGreaterThan(-1);
     expect(check).toBeLessThan(sent.findIndex((s) => s.method === 'Input.dispatchKeyEvent'));
+  });
+});
+
+describe('P-1: the Enter of a type goes only to the field the text went into', () => {
+  /**
+   * Two forms under the real page agent on a happy-dom page: a search field in form `a` and a note field in form `b`.
+   * With `moveFocus`, the search field's input handler focuses the note field. Submits are recorded by form id.
+   */
+  async function twoForms(moveFocus: boolean, focus: OpControl['focus']) {
+    const win = new Window({ url: 'https://example.com/' });
+    win.document.body.innerHTML =
+      '<form id="a"><input id="q" aria-label="Search"><button>Search</button></form>' +
+      '<form id="b"><input id="note" aria-label="Note"><button>Delete</button></form>';
+    const q = (selector: string): HTMLElement => win.document.querySelector(selector) as unknown as HTMLElement;
+    const submits: string[] = [];
+    for (const id of ['a', 'b']) {
+      q(`#${id}`).addEventListener('submit', (event) => {
+        event.preventDefault();
+        submits.push(id);
+      });
+    }
+    if (moveFocus) q('#q').addEventListener('input', () => q('#note').focus());
+    const measure: Measure = {
+      box: () => ({ left: 10, top: 10, width: 100, height: 20 }),
+      view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
+      shown: () => true,
+      cursor: () => 'auto',
+      at: () => null,
+      reveal: () => undefined,
+      scrolls: () => false,
+    };
+    let agent: PageAgent | null = null;
+    const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
+      sent.push({ method, params });
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method !== 'Runtime.evaluate') return {};
+      const expression = String(params.expression);
+      if (expression.includes('globalThis.__mlx =')) {
+        agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, PAGE_CAPS, measure);
+        return { result: { value: agent.doc } };
+      }
+      if (expression.startsWith('__mlx.quiet(')) return { result: { value: true } };
+      // oxlint-disable-next-line no-implied-eval -- runs MAIN's expression on the page agent, as the isolated world does.
+      const ran = new Function('__mlx', `return ${expression};`)(agent) as unknown;
+      if (params.returnByValue === false) return { result: ran === null ? { value: null } : { objectId: 'node-1' } };
+      return { result: { value: ran } };
+    };
+    const driver = createDriver({
+      cdp: { send, sendNow: send, ready: async () => undefined },
+      page: fakePage(),
+      mode: () => 'chat',
+      dark: () => false,
+    });
+    const control = fakeControl();
+    const listed = await driver.run(snapshot, control);
+    const search = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Search');
+    if (search === undefined || search.t !== 'c') throw new Error('no search field');
+    const reply = await driver.run(
+      { kind: 'type', ref: search.ref, text: 'cats', press: 'Enter', origin: 'https://example.com' },
+      fakeControl({ next: control.next, focus }),
+    );
+    return { reply, submits, keys: sent.filter((s) => s.method === 'Input.dispatchKeyEvent').length };
+  }
+
+  it('P-1: a real Enter is not sent to the field of another form that the typing moved the focus to', async () => {
+    const { reply, keys } = await twoForms(true, async () => 'f-1');
+    expect(reply).toMatchObject({ ok: true, page: { target: { role: 'textbox', name: 'Search' }, pressed: null } });
+    expect(keys).toBe(0);
+  });
+
+  it('P-1: an Enter as page events does not submit another form that the typing moved the focus to', async () => {
+    const { reply, submits } = await twoForms(true, async () => null);
+    expect(reply).toMatchObject({ ok: true, page: { target: { role: 'textbox', name: 'Search' }, pressed: null } });
+    expect(submits).toEqual([]);
+  });
+
+  it('P-1: still presses Enter in the field the text went into, as a real key or as page events', async () => {
+    const real = await twoForms(false, async () => 'f-1');
+    expect(real.reply).toMatchObject({ ok: true, page: { pressed: 'Enter' } });
+    expect(real.keys).toBe(2);
+    const events = await twoForms(false, async () => null);
+    expect(events.reply).toMatchObject({ ok: true, page: { pressed: 'Enter' } });
+    expect(events.submits).toEqual(['a']);
   });
 });
 

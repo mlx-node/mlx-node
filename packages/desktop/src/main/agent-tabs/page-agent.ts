@@ -102,14 +102,15 @@ export interface PageAgent {
    * A key as page events. Enter in a form's text field submits as the browser's own Enter would, unless the page
    * cancels its key down (`keys`), and `none` when the form's default button is disabled; `refused`, with no event
    * sent, when the form has no submit button and more than one field that takes Enter, where the browser would submit
-   * nothing and the page's own key handlers decide.
+   * nothing and the page's own key handlers decide; also when `typed` is given and the focus is no longer on it.
    */
-  pageKey(key: PageKey): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' };
+  pageKey(key: PageKey, typed?: number): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' };
   /**
    * The element a real key reaches, in this document or a frame of its own origin; null when the focus is in a frame
    * or embed this world cannot read, which a real key would reach instead. {@link keyStill} checks against it.
+   * `typed`: the ref a type just wrote into; null, and `pageKey` refuses, once the page moved the focus off it.
    */
-  keyTarget(): Element | null;
+  keyTarget(typed?: number): Element | null;
   /** The focus is still on the element the last {@link keyTarget} named, so a real key sent now reaches it. */
   keyStill(): boolean;
   quiet(ms: number, cap: number): Promise<boolean>;
@@ -1094,8 +1095,17 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
 
   let keyNamed: Element | null = null;
 
-  function keyTarget(): Element | null {
+  /** The focus is on the element of `ref`, or on the editing host it sits in. */
+  function focusOn(active: Element | null, ref: number): boolean {
+    const el = find(ref);
+    if (el === null || active === null) return false;
+    if (active === el) return true;
+    return active.hasAttribute('contenteditable') && el.hasAttribute('contenteditable') && active.contains(el);
+  }
+
+  function keyTarget(typed?: number): Element | null {
     keyNamed = keyFocus();
+    if (typed !== undefined && !focusOn(keyNamed, typed)) keyNamed = null;
     return keyNamed;
   }
 
@@ -1215,8 +1225,9 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return { done };
   }
 
-  function pageKey(key: PageKey): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' } {
+  function pageKey(key: PageKey, typed?: number): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' } {
     const active = activeDeep();
+    if (typed !== undefined && !focusOn(active, typed)) return { done: 'refused' };
     if (key.name === 'Tab' || key.name === 'Shift+Tab') {
       const list = tabbables();
       if (list.length > 0) {
