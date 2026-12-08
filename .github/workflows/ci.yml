@@ -1643,12 +1643,13 @@ jobs:
             export MLX_PAGED_PREFILL_CHUNK_SIZE=512
           fi
           # Run Stage 2 concurrent parity BEFORE heavy SSD/restart suites so
-          # `HostRule::admits(ClaimClass::Start)` runs on a clean 7 GB VM
-          # without residual memory pressure from `qwen3_5_state_tier_restart`
-          # or the `mlx-core-tests` bundle download.
+          # `HostRule::admits(ClaimClass::Start)` runs on a clean 7 GB VM.
+          # Reclaim cold OS compressor pages first (mirroring the memory wash
+          # that in-job `rustc` used to trigger before `e2e-build` existed).
           if [ -n "${{ matrix.stage2_rust }}" ]; then
             t="${{ matrix.stage2_rust }}"
             chmod +x "$e2e_bundle/$t"
+            node "$GITHUB_WORKSPACE/.github/scripts/reclaim-macos-host-memory.ts"
             echo "==> Host VM state before $t"
             sysctl hw.memsize kern.memorystatus_vm_pressure_level kern.memorystatus_level vm.swapusage 2>/dev/null || true
             vm_stat || true
