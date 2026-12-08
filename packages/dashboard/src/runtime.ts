@@ -47,6 +47,7 @@ import type { EndpointReader } from './chat/agent/endpoint.js';
 import { needsLoginPath, resolveLoginPath } from './chat/agent/login-path.js';
 import type { AllowedRoot } from './chat/agent/roots.js';
 import { createMessage } from './chat/agent/select-model.js';
+import { BrowserService } from './chat/browser-host/service.js';
 import type { BrowserControl } from './chat/browser/main-wire.js';
 import { readGoogleClient, type GoogleClient } from './chat/gmail-account/oauth.js';
 import { KeyringGmailSecretStore, type GmailSecretStore } from './chat/gmail-account/secrets.js';
@@ -632,6 +633,10 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
         }),
   });
   void gmail.start().catch(() => {});
+  const browser =
+    opts.browserControl === undefined
+      ? undefined
+      : new BrowserService({ dir: paths.browserBroker, control: opts.browserControl });
   const github = new GithubService({ base: workBase, home: workHome, loginPath: workLoginPath, ...opts.github });
   const readEndpoint = chatOpts.readEndpoint ?? (() => readDesktopEndpoint());
   const chat = new ChatService({
@@ -653,6 +658,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     contextSizes: chatOpts.contextSizes ?? metricsContextDir(),
     providers,
     gmail,
+    browser,
     live: localReadLive,
     clientVersion: dashboardVersion(),
     webServer: { command: chatOpts.node?.command ?? webServerCommand(), script: webServerScript() },
@@ -767,8 +773,9 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       // orphan a partial, potentially multi-GB `.staging` tree, nor let a
       // background job publish a model after the runtime is considered closed.
       await Promise.all([downloads.shutdown(), codingAgents.close(), chat.close(), systemone.close()]);
-      // After the agents: the token file goes with the app, and no provider step (the skill sync) is left writing.
-      await Promise.all([gmail.close(), providers.close()]);
+      // After the agents: the token file and the browser socket go with the app, and no provider step (the skill sync)
+      // is left writing.
+      await Promise.all([gmail.close(), providers.close(), browser?.close()]);
       // `clearInterval` only stops FUTURE ticks: a rescan already in flight kept
       // running while the database closed underneath it, which only ever looked
       // harmless because the ingest catch swallowed the resulting "database is

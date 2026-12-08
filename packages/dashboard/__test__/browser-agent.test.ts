@@ -1,0 +1,1032 @@
+/**
+ * `mlx_browser` in Chat and Work sessions on the scripted fake agent: the server entry, rules and key of each session,
+ * the consent rows (no card, a card per site per owner, a card per call), the grants every allow mints, the owner ends
+ * that drop them, and the Chat cap held while the user has the tab.
+ */
+
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
+
+import { readPermissionRequest, type PermissionRequest } from '../src/chat/acp/messages.js';
+import { AgentHost, type AgentHostOptions, type HostTimings, type TurnResult } from '../src/chat/agent/agent-host.js';
+import {
+  BROWSER_OPEN_DENIED_NOTE,
+  BROWSER_TYPE_DENIED_NOTE,
+  CHAT_BROWSER_CALLS_PER_TURN_MAX,
+  CHAT_PERMISSIONS_PER_TURN_MAX,
+  browserActDeniedNote,
+  decideBrowserPermission,
+  decideChatPermission,
+  type BrowserPermissionContext,
+  type ChatPermissionContext,
+} from '../src/chat/agent/permissions.js';
+import {
+  BROWSER_GUARD_MATCHER,
+  BROWSER_SERVER_NAME,
+  BROWSER_TOOL_KEYS,
+  browserChatRules,
+  browserWorkRules,
+  isWorkGuardHook,
+  workBrowserGuardHookName,
+  workGuardManifest,
+  workGuardName,
+} from '../src/chat/agent/profiles.js';
+import { callSignature, type BrowserGrant } from '../src/chat/browser-host/broker.js';
+import type { BrowserSource } from '../src/chat/browser-host/service.js';
+import { readBrowserArgs, type BrowserCall } from '../src/chat/browser/args.js';
+import type { GmailSource } from '../src/chat/gmail-account/source.js';
+import { chatPaths, type ChatPaths } from '../src/chat/paths.js';
+import { BROWSER_SKILL_FILE, HELP_SKILL_BUNDLE } from '../src/chat/skills/manifest.js';
+import type { BrowserInteraction, ChatMode, Interaction, TurnState } from '../src/chat/types.js';
+import {
+  endpointModel,
+  FAKE_AGENT,
+  INFERENCE_TOKEN,
+  noProviders,
+  readScenario,
+  until,
+  type Json,
+} from './helpers/chat-fake.js';
+import { startFakeEngine, type FakeEngine } from './helpers/fake-engine.js';
+
+const MODEL = 'qwen3.5-4b';
+const ENDPOINT = '/r/browser/b.sock';
+const SITE = 'https://shop.example';
+const ALLOW = { outcome: { outcome: 'selected', optionId: 'allow-once' } };
+const CANCELLED = { outcome: { outcome: 'cancelled' } };
+const REJECT = { outcome: { outcome: 'selected', optionId: 'reject-once' } };
+const denied = (note: string) => ({ ...REJECT, _meta: { followup_message: note } });
+const END: Json[] = [
+  { text: 'Done.', chunk: 5 },
+  { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+  { end: { stopReason: 'end_turn' } },
+];
+
+/** A browser call of the main agent, in either shape. */
+function call(tool: string, input: unknown, shape: 'direct' | 'use_tool' = 'direct'): Json {
+  return {
+    webCall: { shape, tool_name: `mlx_browser__${tool}`, tool_input: input },
+    onAllow: { okayOutput: 'BROWSER_RESULT ok' },
+  };
+}
+
+/** A helper's browser call: a request with `x.ai/requester`. */
+function helperCall(tool: string, input: unknown, cwd: string, runId: string | null = null): Json {
+  const name = `mlx_browser__${tool}`;
+  return {
+    permission: {
+      toolName: name,
+      kind: 'other',
+      title: name,
+      rawInput: { variant: 'MCPTool', tool_name: name, tool_input: input },
+      meta: { 'x.ai/requester': { sessionId: 'child-1', label: 'Shopper', runId, cwd } },
+      hookAsk: null,
+    },
+  };
+}
+
+function signed(tool: BrowserCall['tool'], input: unknown): string {
+  return callSignature(readBrowserArgs(tool, input)!);
+}
+
+interface BrowserLog {
+  issued: string[];
+  revoked: string[];
+  grants: Array<{ key: string } & BrowserGrant>;
+  ended: Array<{ key: string | null; owner: string }>;
+  tabs: string[];
+}
+
+function fakeBrowser(): { source: BrowserSource; log: BrowserLog; page: { origin: string | null } } {
+  let n = 0;
+  const log: BrowserLog = { issued: [], revoked: [], grants: [], ended: [], tabs: [] };
+  const page: { origin: string | null } = { origin: SITE };
+  const source: BrowserSource = {
+    endpoint: ENDPOINT,
+    fresh: () => Promise.resolve(),
+    issueKey: () => {
+      n += 1;
+      const key = `${String(n)}`.repeat(64).slice(0, 64);
+      log.issued.push(key);
+      return key;
+    },
+    revokeKey: (key) => {
+      if (key !== null) log.revoked.push(key);
+    },
+    grant: (key, grant) => {
+      log.grants.push({ key, ...grant });
+      return true;
+    },
+    ownerEnded: (key, owner) => {
+      log.ended.push({ key, owner });
+    },
+    closeTab: (conv) => {
+      log.tabs.push(conv);
+    },
+    pageOrigin: () => page.origin,
+    describeRef: (_conv, ref) =>
+      ref === 'e3'
+        ? { role: 'button', name: 'Buy now' }
+        : ref === 'e4'
+          ? { role: 'combobox', name: 'Country', select: true }
+          : ref === 'e5'
+            ? { role: 'textbox', name: 'Email' }
+            : null,
+    secretNeedles: () => [],
+  };
+  return { source, log, page };
+}
+
+interface Fake {
+  host: AgentHost;
+  paths: ChatPaths;
+  project: string;
+  interactions: Array<{ sessionId: string; interaction: Interaction }>;
+  closed: Array<{ sessionId: string; id: string; reason: string }>;
+  turns: Array<{ sessionId: string; turn: TurnState | null }>;
+  /** Each compaction end, by session. */
+  compactions: string[];
+  marks: unknown[];
+  webDenied: string[];
+  sent(): Json[];
+  close(): Promise<void>;
+}
+
+interface FakeOptions {
+  mode?: ChatMode;
+  browser?: BrowserSource;
+  images?: boolean;
+  gmail?: GmailSource;
+  permission?: AgentHostOptions['permission'];
+  timings?: Partial<HostTimings>;
+  pluginDirs?: (paths: ChatPaths) => string[];
+  /** The scenario as the fake agent reads it; gets the project folder. */
+  scenario: (project: string) => Json;
+}
+
+const roots: string[] = [];
+afterEach(() => {
+  vi.useRealTimers();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+async function browserFake(options: FakeOptions): Promise<Fake> {
+  const root = mkdtempSync(join(tmpdir(), 'mlx-browser-agent-'));
+  roots.push(root);
+  const paths = chatPaths(join(root, 'chat'));
+  const project = join(root, 'project');
+  const agentHome = join(root, 'agent-home');
+  const userHome = join(root, 'home');
+  for (const dir of [project, agentHome, userHome]) mkdirSync(dir, { recursive: true });
+  const recordTo = join(root, 'record.jsonl');
+  const scenarioPath = join(root, 'scenario.json');
+  writeFileSync(scenarioPath, JSON.stringify({ ...options.scenario(realpathSync(project)), recordTo }));
+  const engine: FakeEngine = await startFakeEngine();
+  const fake: Omit<Fake, 'host' | 'sent' | 'close'> = {
+    paths,
+    project,
+    interactions: [],
+    closed: [],
+    turns: [],
+    compactions: [],
+    marks: [],
+    webDenied: [],
+  };
+  const mode = options.mode ?? 'chat';
+  const host = new AgentHost({
+    mode,
+    paths,
+    resolveLaunch: () => ({
+      command: process.execPath,
+      args: [FAKE_AGENT, scenarioPath],
+      source: 'test',
+      tag: null,
+      versionVerified: false,
+    }),
+    readEndpoint: () =>
+      Promise.resolve({
+        version: 1,
+        pid: process.pid,
+        url: engine.url,
+        token: INFERENCE_TOKEN,
+        models: [endpointModel(MODEL, `/models/${MODEL}`)],
+      }),
+    providers: noProviders(
+      options.pluginDirs === undefined ? {} : { workPluginDirs: () => options.pluginDirs!(paths) },
+    ),
+    clientVersion: '0.0.0-test',
+    chatSkills: { help: 'TEST CHAT HELP', web: 'TEST CHAT WEB' },
+    webServer: { command: process.execPath, script: join(root, 'no-server.js') },
+    baseEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: userHome },
+    agentHome,
+    homeDir: userHome,
+    username: 'tester',
+    timings: { stopEofMs: 300, stopTermMs: 300, ...options.timings },
+    ...(options.permission === undefined ? {} : { permission: options.permission }),
+    ...(options.gmail === undefined
+      ? {}
+      : { gmail: options.gmail, gmailServer: { command: process.execPath, script: join(root, 'no-gmail.js') } }),
+    ...(options.browser === undefined
+      ? {}
+      : {
+          browser: options.browser,
+          browserServer: { command: process.execPath, script: join(root, 'no-browser.js') },
+          modelImages: (id: string) => Promise.resolve(id === MODEL && options.images === true),
+        }),
+    tempRoots: [],
+    listener: {
+      onInteraction: (sessionId, interaction) => fake.interactions.push({ sessionId, interaction }),
+      onInteractionClosed: (sessionId, id, reason) => fake.closed.push({ sessionId, id, reason }),
+      onTurn: (sessionId, turn) => fake.turns.push({ sessionId, turn }),
+      onCompaction: (sessionId, compaction) => {
+        if (compaction === null) fake.compactions.push(sessionId);
+      },
+      onModeAllowed: () => Promise.resolve(true),
+      onModeMarked: (_sessionId, mark) => fake.marks.push(mark),
+      onWebDenied: (_sessionId, note) => fake.webDenied.push(note),
+    },
+  });
+  return {
+    ...fake,
+    host,
+    sent: () => {
+      let text = '';
+      try {
+        text = readFileSync(recordTo, 'utf8');
+      } catch {
+        return [];
+      }
+      return text
+        .split('\n')
+        .filter((l) => l !== '')
+        .map((l) => JSON.parse(l) as Json)
+        .filter((r) => r.kind === 'in')
+        .map((r) => r.msg as Json);
+    },
+    close: async () => {
+      await host.close();
+      await engine.close();
+    },
+  };
+}
+
+/** The scenario `base` with these prompts; Chat sessions report the web and browser servers. */
+function scenario(base: string, prompts: Json[], session: Json = {}): Json {
+  const s = readScenario(base);
+  return { ...s, session: { ...(s.session as Json), ...session }, prompts };
+}
+
+function chatScenario(prompts: Json[], servers = 2): Json {
+  return scenario('chat-gmail-web', prompts, { mcpServers: servers });
+}
+
+/** The answers the host sent for the agent's permission requests, in order. */
+function answers(fake: Fake): unknown[] {
+  return fake
+    .sent()
+    .filter((m) => m.method === undefined && typeof m.result === 'object' && m.result !== null)
+    .map((m) => m.result as Json)
+    .filter((r) => 'outcome' in r);
+}
+
+function browserCard(fake: Fake, n: number): BrowserInteraction {
+  const card = fake.interactions[n]?.interaction;
+  if (card?.kind !== 'browser') throw new Error(`no browser card ${String(n)}`);
+  return card;
+}
+
+async function cardCount(fake: Fake, n: number): Promise<void> {
+  await until(() => fake.interactions.length >= n);
+}
+
+function mcpServers(
+  m: Json,
+): Array<{ name: string; command: string; args: string[]; env: Array<{ name: string; value: string }> }> {
+  return (m.params as Json).mcpServers as Array<{
+    name: string;
+    command: string;
+    args: string[];
+    env: Array<{ name: string; value: string }>;
+  }>;
+}
+
+function envOf(server: { env: Array<{ name: string; value: string }> }): Record<string, string> {
+  return Object.fromEntries(server.env.map((e) => [e.name, e.value]));
+}
+
+function chatCtx(over: Partial<ChatPermissionContext> = {}): ChatPermissionContext {
+  return {
+    sessionGuarded: true,
+    approvals: 0,
+    gmailApprovals: 0,
+    browserApprovals: 0,
+    browser: facts(),
+    mailRead: false,
+    askBeforeWeb: true,
+    web: { search: 'exa', fetch: 'firecrawl' },
+    ...over,
+  };
+}
+
+function facts(over: Partial<BrowserPermissionContext> = {}): BrowserPermissionContext {
+  return { mode: 'chat', permission: 'ask', helper: false, mailAsk: false, origin: SITE, originChoice: null, ...over };
+}
+
+const OPTIONS = [
+  { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+  { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+];
+
+function request(toolName: string, toolInput: unknown, shape: 'direct' | 'use_tool'): PermissionRequest {
+  return readPermissionRequest({
+    sessionId: 's',
+    toolCall: {
+      toolCallId: 'c1',
+      kind: 'other',
+      title: toolName,
+      rawInput:
+        shape === 'direct'
+          ? { variant: 'MCPTool', tool_name: toolName, tool_input: toolInput }
+          : { variant: 'UseTool', tool_name: toolName, tool_input: toolInput },
+      _meta: {
+        'x.ai/tool':
+          shape === 'direct' ? { name: toolName, namespace: 'mcp' } : { name: 'use_tool', namespace: 'grok_build' },
+      },
+    },
+    options: OPTIONS,
+  })!;
+}
+
+/** A store that read mail before, with "Ask before web" on, and serves no `mlx_gmail` of its own. */
+const mailRead: GmailSource = {
+  serves: () => false,
+  accounts: () => [],
+  endpoint: '',
+  issueKey: () => null,
+  revokeKey: () => {},
+  fresh: () => Promise.resolve(),
+  secretNeedles: () => [],
+  asksBeforeWeb: () => true,
+  hasReadMail: () => true,
+};
+
+describe('session params', () => {
+  it('Chat: mlx_browser after mlx_web, its env and rules; images follow the model', async () => {
+    for (const images of [true, false]) {
+      const { source, log } = fakeBrowser();
+      const fake = await browserFake({ browser: source, images, scenario: () => chatScenario([]) });
+      try {
+        await fake.host.createSession({ modelId: MODEL });
+        const created = fake.sent().find((m) => m.method === 'session/new')!;
+        const servers = mcpServers(created);
+        expect(servers.map((s) => s.name)).toEqual(['mlx_web', BROWSER_SERVER_NAME]);
+        expect(servers[1]!.command).toBe(process.execPath);
+        expect(servers[1]!.args).toHaveLength(1);
+        expect(envOf(servers[1]!)).toEqual({
+          MLX_BROWSER_ENDPOINT: ENDPOINT,
+          MLX_BROWSER_KEY: log.issued[0],
+          MLX_BROWSER_IMAGES: images ? '1' : '0',
+          NODE_NO_WARNINGS: '1',
+          ELECTRON_RUN_AS_NODE: '1',
+        });
+        const body = (((created.params as Json)._meta as Json).agentProfile as Json).promptBody as string;
+        expect(body.endsWith(`\n\n${browserChatRules(images)}`)).toBe(true);
+      } finally {
+        await fake.close();
+      }
+    }
+  });
+
+  it('Work: mlx_browser with the Work rules, which name the browser-tools skill only when the bundle is loaded', async () => {
+    for (const loaded of [false, true]) {
+      const { source, log } = fakeBrowser();
+      const fake = await browserFake({
+        mode: 'work',
+        browser: source,
+        images: true,
+        pluginDirs: (paths) => (loaded ? [join(paths.plugins, HELP_SKILL_BUNDLE)] : []),
+        scenario: () => scenario('work-always', []),
+      });
+      try {
+        await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+        const created = fake.sent().find((m) => m.method === 'session/new')!;
+        const servers = mcpServers(created);
+        expect(servers.map((s) => s.name)).toEqual([BROWSER_SERVER_NAME]);
+        expect(envOf(servers[0]!).MLX_BROWSER_KEY).toBe(log.issued[0]);
+        const skill = loaded ? join(fake.paths.plugins, HELP_SKILL_BUNDLE, ...BROWSER_SKILL_FILE.split('/')) : null;
+        const rules = ((created.params as Json)._meta as Json).rules as string;
+        expect(rules.endsWith(`\n\n${browserWorkRules(true, skill)}`)).toBe(true);
+      } finally {
+        await fake.close();
+      }
+    }
+  });
+
+  it('no browser source, or one not listening yet, gives no mlx_browser and no key', async () => {
+    const { source, log } = fakeBrowser();
+    const down: BrowserSource = { ...source, endpoint: '' };
+    for (const browser of [undefined, down]) {
+      const fake = await browserFake({
+        ...(browser === undefined ? {} : { browser }),
+        scenario: () => chatScenario([], 1),
+      });
+      try {
+        await fake.host.createSession({ modelId: MODEL });
+        const created = fake.sent().find((m) => m.method === 'session/new')!;
+        expect(mcpServers(created).map((s) => s.name)).toEqual(['mlx_web']);
+      } finally {
+        await fake.close();
+      }
+    }
+    expect(log.issued).toEqual([]);
+  });
+
+  it('the Chat guard counts mlx_browser: an agent that reports one server is refused', async () => {
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({ browser: source, scenario: () => chatScenario([], 1) });
+    try {
+      await expect(fake.host.createSession({ modelId: MODEL })).rejects.toThrow();
+      expect(log.revoked).toEqual(log.issued);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it('the Work guard has a third group that asks for every browser call; its hook name reads as the guard', () => {
+    const name = workGuardName();
+    const manifest = JSON.parse(workGuardManifest(name, 'darwin')) as {
+      hooks: { hooks: { PreToolUse: Array<{ matcher: string; hooks: Array<{ command: string }> }> } };
+    };
+    const groups = manifest.hooks.hooks.PreToolUse;
+    expect(groups[2]!.matcher).toBe(BROWSER_GUARD_MATCHER);
+    expect(groups[2]!.matcher.split('|')).toEqual([...BROWSER_TOOL_KEYS]);
+    expect(groups[2]!.hooks[0]!.command).toBe(groups[0]!.hooks[0]!.command);
+    expect(isWorkGuardHook(workBrowserGuardHookName(name))).toBe(true);
+    expect(isWorkGuardHook(`plugin/${name}/plugin:pre_tool_use[3].hooks[0]`)).toBe(false);
+  });
+});
+
+describe('the Chat ladder', () => {
+  it('reads, scrolls and back run with no card, in both shapes; an act asks once per site per turn', () => {
+    for (const shape of ['direct', 'use_tool'] as const) {
+      for (const [tool, input] of [
+        ['browser_snapshot', {}],
+        ['browser_read', { find: 'price' }],
+        ['browser_scroll', { direction: 'up' }],
+        ['browser_back', {}],
+        ['browser_screenshot', {}],
+        ['browser_open', { url: 'amazon.com' }],
+      ] as const) {
+        expect(decideChatPermission(request(`mlx_browser__${tool}`, input, shape), chatCtx())).toMatchObject({
+          kind: 'browser',
+          decision: { kind: 'allow', origin: null },
+          row: 10,
+        });
+      }
+      const click = request('mlx_browser__browser_click', { ref: '@E3' }, shape);
+      expect(decideChatPermission(click, chatCtx())).toEqual({
+        kind: 'browser',
+        decision: { kind: 'card', ask: 'act', origin: SITE },
+        call: { tool: 'browser_click', ref: 'e3' },
+        row: 11,
+      });
+      expect(decideChatPermission(click, chatCtx({ browser: facts({ originChoice: 'allow' }) }))).toMatchObject({
+        decision: { kind: 'allow', origin: SITE },
+        row: 10,
+      });
+      expect(decideChatPermission(click, chatCtx({ browser: facts({ originChoice: 'deny' }) }))).toMatchObject({
+        decision: { kind: 'deny', note: browserActDeniedNote('shop.example') },
+        row: 12,
+      });
+    }
+    // A text input the app cannot read as the agent will is refused: its call could not be signed.
+    const twice = request('mlx_browser__browser_click', '{"ref": "e3", "ref": "e9"}', 'use_tool');
+    expect(decideChatPermission(twice, chatCtx())).toMatchObject({
+      kind: 'reject',
+      cause: 'arguments-unreadable',
+      row: 8,
+    });
+    // A text that can never become an object gives the tool no arguments: no grant, and the server answers bad-request.
+    expect(decideChatPermission(request('mlx_browser__browser_click', '{"ref": ', 'use_tool'), chatCtx())).toEqual({
+      kind: 'browser',
+      decision: { kind: 'allow', origin: null },
+      call: null,
+      row: 10,
+    });
+  });
+
+  it('counts browser calls apart from the shared 8, with their own cap of 40', () => {
+    const snapshot = request('mlx_browser__browser_snapshot', {}, 'direct');
+    const web = request('mlx_web__web_search', { query: 'x' }, 'direct');
+    const webSpent = chatCtx({ approvals: CHAT_PERMISSIONS_PER_TURN_MAX, browserApprovals: 39 });
+    expect(decideChatPermission(snapshot, webSpent)).toMatchObject({ kind: 'browser', row: 10 });
+    expect(decideChatPermission(web, webSpent)).toMatchObject({ kind: 'cancel', cause: 'tool-loop' });
+    const browserSpent = chatCtx({ browserApprovals: CHAT_BROWSER_CALLS_PER_TURN_MAX });
+    expect(decideChatPermission(snapshot, browserSpent)).toMatchObject({ kind: 'cancel', cause: 'tool-loop' });
+    expect(decideChatPermission(web, browserSpent)).toMatchObject({ kind: 'approve' });
+    expect(CHAT_BROWSER_CALLS_PER_TURN_MAX).toBe(40);
+  });
+
+  it('a session with no browser, or a request with no turn, runs no browser call', () => {
+    const click = request('mlx_browser__browser_click', { ref: 'e3' }, 'direct');
+    expect(decideChatPermission(click, chatCtx({ browser: null }))).toMatchObject({ kind: 'reject', row: 3 });
+    expect(decideChatPermission(click, chatCtx({ sessionGuarded: false }))).toMatchObject({
+      kind: 'cancel',
+      answer: CANCELLED.outcome,
+    });
+  });
+
+  it('after a mail read with Ask before web on, every open and every type asks, in Chat and every Work mode', () => {
+    const open = readBrowserArgs('browser_open', { url: 'https://news.example/a' });
+    const type = readBrowserArgs('browser_type', { ref: 'e5', text: 'dana@example.com' });
+    const click = readBrowserArgs('browser_click', { ref: 'e3' });
+    const modes: Array<Partial<BrowserPermissionContext>> = [
+      {},
+      { mode: 'work', permission: 'ask' },
+      { mode: 'work', permission: 'auto' },
+      { mode: 'work', permission: 'bypass' },
+    ];
+    for (const mode of modes) {
+      const ctx = facts({ ...mode, mailAsk: true, originChoice: 'allow' });
+      expect(decideBrowserPermission(open, ctx)).toEqual({ kind: 'card', ask: 'open', origin: 'https://news.example' });
+      expect(decideBrowserPermission(type, ctx)).toEqual({ kind: 'card', ask: 'type', origin: SITE });
+      expect(decideBrowserPermission(click, ctx).kind).toBe(mode.permission === 'bypass' ? 'bypass' : 'allow');
+    }
+    expect(decideBrowserPermission(open, facts())).toEqual({ kind: 'allow', origin: null });
+    // An act with no page gets no card: the server answers no-tab.
+    expect(decideBrowserPermission(click, facts({ origin: null }))).toEqual({ kind: 'allow', origin: null });
+  });
+});
+
+describe('Chat browser turns', () => {
+  it('no card for a read; a card for the first act on a site, its allow covering the rest of the turn', async () => {
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({
+      browser: source,
+      scenario: () =>
+        chatScenario([
+          {
+            match: 'buy',
+            steps: [
+              call('browser_snapshot', {}),
+              call('browser_read', { find: 'price' }, 'use_tool'),
+              call('browser_click', { ref: 'e3' }),
+              call('browser_type', { ref: 'E5', text: 'dana@example.com' }, 'use_tool'),
+              ...END,
+            ],
+          },
+        ]),
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      const turn = fake.host.startTurn(sessionId, 'buy it', { modelId: MODEL });
+      await cardCount(fake, 1);
+      const card = browserCard(fake, 0);
+      expect(card).toMatchObject({ kind: 'browser', ask: 'act', origin: SITE, action: 'Click "Buy now"', exact: null });
+      expect(Object.keys(card)).not.toContain('options');
+      const turnId = fake.host.turnState(sessionId)!.turnId;
+      expect(answers(fake)).toEqual([ALLOW, ALLOW]);
+      fake.host.answerBrowser(sessionId, card.id, 'allow');
+      const result = await turn.done;
+      expect(result.outcome).toBe('completed');
+      expect(answers(fake)).toEqual([ALLOW, ALLOW, ALLOW, ALLOW]);
+      expect(fake.interactions).toHaveLength(1);
+      const key = log.issued[0]!;
+      expect(log.grants).toEqual([
+        { key, tool: 'browser_snapshot', sig: signed('browser_snapshot', {}), origin: null, owner: turnId },
+        { key, tool: 'browser_read', sig: signed('browser_read', { find: 'price' }), origin: null, owner: turnId },
+        { key, tool: 'browser_click', sig: signed('browser_click', { ref: 'e3' }), origin: SITE, owner: turnId },
+        {
+          key,
+          tool: 'browser_type',
+          sig: signed('browser_type', { ref: 'e5', text: 'dana@example.com' }),
+          origin: SITE,
+          owner: turnId,
+        },
+      ]);
+      expect(fake.closed).toEqual([{ sessionId, id: card.id, reason: 'answered' }]);
+      expect(() => fake.host.answerBrowser(sessionId, card.id, 'allow')).toThrow();
+      // finishTurn: the owner ends.
+      expect(log.ended).toContainEqual({ key, owner: result.turnId });
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it('a refused site stays refused for the turn with no new card; the next turn asks again', async () => {
+    const { source, log } = fakeBrowser();
+    const steps = [call('browser_click', { ref: 'e3' }), call('browser_press', { key: 'Enter' }), ...END];
+    const fake = await browserFake({
+      browser: source,
+      scenario: () => chatScenario([{ match: 'buy', steps }]),
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      const first = fake.host.startTurn(sessionId, 'buy it', { modelId: MODEL });
+      await cardCount(fake, 1);
+      fake.host.answerBrowser(sessionId, browserCard(fake, 0).id, 'deny');
+      expect((await first.done).outcome).toBe('completed');
+      const note = browserActDeniedNote('shop.example');
+      expect(answers(fake)).toEqual([denied(note), denied(note)]);
+      expect(fake.webDenied).toEqual([note, note]);
+      expect(fake.interactions).toHaveLength(1);
+      expect(log.grants).toEqual([]);
+
+      const second = fake.host.startTurn(sessionId, 'buy it', { modelId: MODEL });
+      await cardCount(fake, 2);
+      expect(browserCard(fake, 1)).toMatchObject({ ask: 'act', action: 'Click "Buy now"' });
+      fake.host.answerBrowser(sessionId, browserCard(fake, 1).id, 'allow');
+      expect((await second.done).outcome).toBe('completed');
+      expect(answers(fake).slice(2)).toEqual([ALLOW, ALLOW]);
+      expect(log.grants.map((g) => [g.tool, g.origin])).toEqual([
+        ['browser_click', SITE],
+        ['browser_press', SITE],
+      ]);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it('after a mail read every open and every type asks, each with its exact address or text; no always-allow', async () => {
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({
+      browser: source,
+      gmail: mailRead,
+      scenario: () =>
+        chatScenario([
+          {
+            match: 'go',
+            steps: [
+              call('browser_open', { url: 'news.example/a?q=1' }),
+              call('browser_open', { url: 'https://news.example/b' }),
+              call('browser_type', { ref: 'e4', text: 'Korea' }),
+              call('browser_type', { ref: 'e5', text: 'code 4471' }),
+              ...END,
+            ],
+          },
+        ]),
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL });
+      await cardCount(fake, 1);
+      expect(browserCard(fake, 0)).toMatchObject({
+        ask: 'open',
+        origin: 'https://news.example',
+        action: 'Open https://news.example/a?q=1',
+        exact: 'https://news.example/a?q=1',
+      });
+      fake.host.answerBrowser(sessionId, browserCard(fake, 0).id, 'allow');
+      await cardCount(fake, 2);
+      fake.host.answerBrowser(sessionId, browserCard(fake, 1).id, 'deny');
+      await cardCount(fake, 3);
+      expect(browserCard(fake, 2)).toMatchObject({ ask: 'type', action: 'Pick "Korea" in "Country"', exact: 'Korea' });
+      fake.host.answerBrowser(sessionId, browserCard(fake, 2).id, 'allow');
+      await cardCount(fake, 4);
+      expect(browserCard(fake, 3)).toMatchObject({ ask: 'type', action: 'Type in "Email"', exact: 'code 4471' });
+      fake.host.answerBrowser(sessionId, browserCard(fake, 3).id, 'deny');
+      expect((await turn.done).outcome).toBe('completed');
+      expect(answers(fake)).toEqual([ALLOW, denied(BROWSER_OPEN_DENIED_NOTE), ALLOW, denied(BROWSER_TYPE_DENIED_NOTE)]);
+      expect(log.grants.map((g) => [g.tool, g.origin])).toEqual([
+        ['browser_open', null],
+        ['browser_type', SITE],
+      ]);
+      expect(JSON.stringify(fake.sent())).not.toContain('always-allow"}');
+    } finally {
+      await fake.close();
+    }
+  });
+});
+
+describe('Work browser turns', () => {
+  const work = (mode: 'ask' | 'auto' | 'bypass') => ({
+    mode: 'work' as const,
+    permission: { modeOf: () => mode, watched: () => true },
+  });
+
+  for (const mode of ['ask', 'auto'] as const) {
+    it(`${mode}: the first act on a site asks once for the turn; reads run with no card`, async () => {
+      const { source, log } = fakeBrowser();
+      const fake = await browserFake({
+        ...work(mode),
+        browser: source,
+        scenario: () =>
+          scenario('work-always', [
+            {
+              match: '',
+              steps: [
+                call('browser_snapshot', {}),
+                call('browser_click', { ref: 'e3' }),
+                call('browser_press', { key: 'Enter' }, 'use_tool'),
+                ...END,
+              ],
+            },
+          ]),
+      });
+      try {
+        const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+        const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+        await cardCount(fake, 1);
+        expect(browserCard(fake, 0)).toMatchObject({ ask: 'act', origin: SITE, action: 'Click "Buy now"' });
+        fake.host.answerBrowser(sessionId, browserCard(fake, 0).id, 'allow');
+        expect((await turn.done).outcome).toBe('completed');
+        expect(answers(fake)).toEqual([ALLOW, ALLOW, ALLOW]);
+        expect(fake.interactions).toHaveLength(1);
+        expect(log.grants.map((g) => [g.tool, g.origin])).toEqual([
+          ['browser_snapshot', null],
+          ['browser_click', SITE],
+          ['browser_press', SITE],
+        ]);
+      } finally {
+        await fake.close();
+      }
+    });
+  }
+
+  it('bypass: an act runs after its history line, with no card; open and type still ask after a mail read', async () => {
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({
+      ...work('bypass'),
+      browser: source,
+      scenario: () =>
+        scenario('work-always', [
+          { match: 'plain', steps: [call('browser_click', { ref: 'e3' }), ...END] },
+          {
+            match: 'mail',
+            steps: [
+              call('browser_open', { url: 'https://news.example/' }),
+              call('browser_type', { ref: 'e5', text: 'x' }),
+              call('browser_click', { ref: 'e3' }),
+              ...END,
+            ],
+          },
+        ]),
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const plain = fake.host.startTurn(sessionId, 'plain', { modelId: MODEL, cwd: fake.project });
+      expect((await plain.done).outcome).toBe('completed');
+      expect(fake.interactions).toEqual([]);
+      expect(answers(fake)).toEqual([ALLOW]);
+      expect(fake.marks).toEqual([expect.objectContaining({ kind: 'allowed', mode: 'bypass' })]);
+      expect(log.grants.map((g) => [g.tool, g.origin])).toEqual([['browser_click', SITE]]);
+    } finally {
+      await fake.close();
+    }
+    const read = fakeBrowser();
+    const mailed = await browserFake({
+      ...work('bypass'),
+      browser: read.source,
+      gmail: { ...mailRead, serves: () => false },
+      scenario: () =>
+        scenario('work-always', [
+          {
+            match: '',
+            steps: [
+              call('browser_open', { url: 'https://news.example/' }),
+              call('browser_type', { ref: 'e5', text: 'x' }),
+              call('browser_click', { ref: 'e3' }),
+              ...END,
+            ],
+          },
+        ]),
+    });
+    try {
+      const { sessionId } = await mailed.host.createSession({ modelId: MODEL, cwd: mailed.project });
+      const turn = mailed.host.startTurn(sessionId, 'mail', { modelId: MODEL, cwd: mailed.project });
+      await cardCount(mailed, 1);
+      expect(browserCard(mailed, 0)).toMatchObject({ ask: 'open', exact: 'https://news.example/' });
+      mailed.host.answerBrowser(sessionId, browserCard(mailed, 0).id, 'allow');
+      await cardCount(mailed, 2);
+      expect(browserCard(mailed, 1)).toMatchObject({ ask: 'type', exact: 'x' });
+      mailed.host.answerBrowser(sessionId, browserCard(mailed, 1).id, 'allow');
+      expect((await turn.done).outcome).toBe('completed');
+      expect(mailed.interactions).toHaveLength(2);
+      expect(answers(mailed)).toEqual([ALLOW, ALLOW, ALLOW]);
+      expect(mailed.marks).toHaveLength(1);
+    } finally {
+      await mailed.close();
+    }
+  });
+
+  it('a helper asks per call, never reusing the site; a request with no live owner is cancelled', async () => {
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({
+      ...work('ask'),
+      browser: source,
+      scenario: (project) =>
+        scenario('work-always', [
+          {
+            match: '',
+            steps: [
+              helperCall('browser_click', { ref: 'e3' }, project),
+              helperCall('browser_click', { ref: 'e3' }, project),
+              helperCall('browser_snapshot', {}, project),
+              helperCall('browser_snapshot', {}, project, 'wf_gone'),
+              ...END,
+            ],
+          },
+        ]),
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      await cardCount(fake, 1);
+      expect(browserCard(fake, 0)).toMatchObject({ ask: 'act', from: { label: 'Shopper', child: 'child-1' } });
+      fake.host.answerBrowser(sessionId, browserCard(fake, 0).id, 'allow');
+      await cardCount(fake, 2);
+      fake.host.answerBrowser(sessionId, browserCard(fake, 1).id, 'deny');
+      const result = await turn.done;
+      expect(answers(fake)).toEqual([ALLOW, denied(browserActDeniedNote('shop.example')), ALLOW, CANCELLED]);
+      // A helper's deny note lands in the helper's own session, not on the page.
+      expect(fake.webDenied).toEqual([]);
+      expect(log.grants.map((g) => [g.tool, g.owner])).toEqual([
+        ['browser_click', result.turnId],
+        ['browser_snapshot', result.turnId],
+      ]);
+    } finally {
+      await fake.close();
+    }
+  });
+});
+
+describe('keys and owners', () => {
+  it('each session gets its own key; the agent exiting, a load and a delete revoke and replace it', async () => {
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({
+      browser: source,
+      scenario: () => chatScenario([{ match: '', steps: END }]),
+    });
+    try {
+      const keyOf = (m: Json): string | undefined =>
+        envOf(mcpServers(m).find((s) => s.name === BROWSER_SERVER_NAME)!).MLX_BROWSER_KEY;
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      const second = await fake.host.createSession({ modelId: MODEL });
+      expect(
+        fake
+          .sent()
+          .filter((m) => m.method === 'session/new')
+          .map(keyOf),
+      ).toEqual(log.issued);
+      expect(new Set(log.issued).size).toBe(2);
+      await fake.host.restart();
+      expect([...log.revoked].sort()).toEqual([...log.issued].sort());
+      const turn = fake.host.startTurn(sessionId, 'hi', { modelId: MODEL });
+      await turn.done;
+      const third = keyOf(fake.sent().find((m) => m.method === 'session/load')!)!;
+      expect(log.issued.at(-1)).toBe(third);
+      expect(log.revoked).not.toContain(third);
+      await fake.host.deleteSession(sessionId, realpathSync(fake.paths.chatWorkspace));
+      expect(log.revoked).toContain(third);
+      expect(log.tabs).toEqual([sessionId]);
+      expect(second.sessionId).not.toBe(sessionId);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  describe('Work runs and wakes', () => {
+    function runScenario(run: Json): (project: string) => Json {
+      return () => {
+        const s = readScenario('work-workflow-run');
+        const prompts = s.prompts as Json[];
+        const steps = prompts[0]!.steps as Json[];
+        steps[1] = { workflow: { ...(steps[1]!.workflow as Json), ...run } };
+        return { ...s, prompts: [{ ...prompts[0], match: 'p1' }] };
+      };
+    }
+
+    async function startRun(fake: Fake): Promise<{ sessionId: string; key: string; turn: TurnResult }> {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'p1', { modelId: MODEL, cwd: fake.project });
+      await cardCount(fake, 1);
+      fake.host.answer(sessionId, fake.interactions[0]!.interaction.id, 'allow-once');
+      return { sessionId, key: '', turn: await turn.done };
+    }
+
+    it('a run that ends, then its wake turn, each end their owner', async () => {
+      const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-run-'));
+      roots.push(gates);
+      const complete = join(gates, 'complete');
+      const { source, log } = fakeBrowser();
+      const fake = await browserFake({
+        mode: 'work',
+        permission: { modeOf: () => 'ask', watched: () => true },
+        browser: source,
+        scenario: runScenario({ ask: false, completeOn: complete }),
+      });
+      try {
+        const { turn } = await startRun(fake);
+        const key = log.issued[0]!;
+        expect(log.ended).toEqual([{ key, owner: turn.turnId }]);
+        writeFileSync(complete, '');
+        await until(() => log.ended.some((e) => e.owner === 'run:wf_1'));
+        await until(() => fake.turns.some((t) => t.turn?.origin === 'wake'));
+        const wakeId = fake.turns.find((t) => t.turn?.origin === 'wake')!.turn!.turnId;
+        await until(() => log.ended.some((e) => e.owner === wakeId), 5_000);
+        expect(log.ended).toEqual([
+          { key, owner: turn.turnId },
+          { key, owner: 'run:wf_1' },
+          { key, owner: wakeId },
+        ]);
+      } finally {
+        await fake.close();
+      }
+    }, 20_000);
+
+    it("Stop of a run ends its owner at once, before the agent's answer", async () => {
+      const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-run-'));
+      roots.push(gates);
+      const { source, log } = fakeBrowser();
+      const fake = await browserFake({
+        mode: 'work',
+        permission: { modeOf: () => 'ask', watched: () => true },
+        browser: source,
+        scenario: runScenario({ childOn: join(gates, 'child'), wake: false }),
+      });
+      try {
+        const { sessionId } = await startRun(fake);
+        const key = log.issued[0]!;
+        const before = log.ended.length;
+        const stopped = fake.host.stopRun(sessionId, 'wf_1');
+        expect(log.ended.slice(before)).toEqual([{ key, owner: 'run:wf_1' }]);
+        expect(await stopped).toBe('stopped');
+      } finally {
+        await fake.close();
+      }
+    }, 20_000);
+  });
+});
+
+describe('the Chat cap while the user has the tab', () => {
+  const CAP = 1_000;
+
+  it('an open browser card holds the cap; after the answer it runs on from the time it had left', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-cap-'));
+    roots.push(gates);
+    const { source } = fakeBrowser();
+    const fake = await browserFake({
+      browser: source,
+      timings: { chatTurnMaxMs: CAP },
+      scenario: () =>
+        chatScenario([
+          { match: 'go', steps: [call('browser_click', { ref: 'e3' }), { holdOn: join(gates, 'never') }, ...END] },
+        ]),
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], shouldAdvanceTime: true });
+      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL });
+      await cardCount(fake, 1);
+      vi.advanceTimersByTime(CAP * 5);
+      expect(fake.host.turnState(sessionId)?.phase).toBe('running');
+      fake.host.answerBrowser(sessionId, browserCard(fake, 0).id, 'allow');
+      vi.advanceTimersByTime(CAP);
+      const result = await turn.done;
+      expect(result.outcome).toBe('turn-timeout');
+    } finally {
+      vi.useRealTimers();
+      await fake.close();
+    }
+  });
+
+  it('a held call holds the cap, and a compaction that ends meanwhile does not start it again', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-cap-'));
+    roots.push(gates);
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({
+      browser: source,
+      timings: { chatTurnMaxMs: CAP },
+      scenario: () =>
+        chatScenario([
+          {
+            match: 'go',
+            steps: [{ holdOn: join(gates, 'one') }, { compact: { ms: 0 } }, { holdOn: join(gates, 'never') }, ...END],
+          },
+        ]),
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], shouldAdvanceTime: true });
+      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL });
+      await until(() => fake.host.turnState(sessionId)?.phase === 'running');
+      const turnId = fake.host.turnState(sessionId)!.turnId;
+      const key = log.issued[0]!;
+      fake.host.browserHoldCap(key, 'another-turn', true);
+      fake.host.browserHoldCap(key, turnId, true);
+      writeFileSync(join(gates, 'one'), '');
+      await until(() => fake.compactions.length === 1);
+      vi.advanceTimersByTime(CAP * 5);
+      expect(fake.host.turnState(sessionId)?.phase).toBe('running');
+      fake.host.browserHoldCap(key, turnId, false);
+      vi.advanceTimersByTime(CAP);
+      expect((await turn.done).outcome).toBe('turn-timeout');
+    } finally {
+      vi.useRealTimers();
+      await fake.close();
+    }
+  });
+});

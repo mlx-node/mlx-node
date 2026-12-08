@@ -75,6 +75,8 @@ export interface ChatPaths {
   gmailBroker: string;
   /** Gmail: one file per conversation with what became of its drafts (`gmail-account/drafts.ts`), mode 0600. */
   gmailDrafts: string;
+  /** The 0700 folder of the local socket `mlx_browser` asks for its calls (`browser-host/broker.ts`). */
+  browserBroker: string;
 }
 
 export function chatPaths(root: string = defaultChatRoot()): ChatPaths {
@@ -106,6 +108,7 @@ export function chatPaths(root: string = defaultChatRoot()): ChatPaths {
     gmail: join(root, 'gmail.json'),
     gmailBroker: join(root, 'gmail'),
     gmailDrafts: join(root, 'gmail-drafts'),
+    browserBroker: join(root, 'browser'),
   };
 }
 

@@ -19,9 +19,15 @@
       "root": "own/portato",
       "upstream": null,
       "skills": [
+        "browser-tools",
         "portato-help"
       ],
       "files": [
+        {
+          "path": "skills/browser-tools/SKILL.md",
+          "sha256": "f8fc0bbcddf376be699012e4bd96d841fed6ced10323ca8ae5ebc063753ec880",
+          "bytes": 6630
+        },
         {
           "path": "skills/portato-help/SKILL.md",
           "sha256": "31f340a0259d634e5c698ca5f31020aeddd463eb55a3faf8ece8c6de90df551b",

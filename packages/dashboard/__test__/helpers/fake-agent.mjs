@@ -788,12 +788,14 @@ function setConfigOption(id, params) {
   return reply(id, { configOptions: configOptions(session) });
 }
 
+const APP_SERVERS = ['mlx_web', 'mlx_browser', 'mlx_gmail'];
+
 function scheduleReady(session, mcpServers) {
-  const hasWeb = Array.isArray(mcpServers) && mcpServers.some((s) => s && s.name === 'mlx_web');
   const after = sess.mcpReadyAfterMs === undefined ? 70 : sess.mcpReadyAfterMs;
-  if (!hasWeb || after === null) return;
-  // Every app server it was given (`mlx_web`, and `mlx_gmail` when the session has Gmail) reports ready.
-  const names = mcpServers.filter((s) => s && (s.name === 'mlx_web' || s.name === 'mlx_gmail')).map((s) => s.name);
+  if (!Array.isArray(mcpServers) || after === null) return;
+  // Every app server it was given (`mlx_web`, `mlx_browser`, `mlx_gmail`) reports ready.
+  const names = mcpServers.filter((s) => s && APP_SERVERS.includes(s.name)).map((s) => s.name);
+  if (names.length === 0) return;
   setTimeout(() => {
     session.mcpReady = true;
     for (const name of names) {
@@ -3214,12 +3216,17 @@ async function runPrompt(id, params) {
         continue;
       }
       if (allowed === null) return rejected(id, session, toolCallId, call.tool_name);
-      const server = call.tool_name.startsWith('mlx_gmail__') ? 'mlx_gmail' : 'mlx_web';
+      const server = call.tool_name.startsWith('mlx_gmail__')
+        ? 'mlx_gmail'
+        : call.tool_name.startsWith('mlx_browser__')
+          ? 'mlx_browser'
+          : 'mlx_web';
       const webTool =
         call.tool_name === 'mlx_web__web_search' ||
         call.tool_name === 'mlx_web__web_fetch' ||
         call.tool_name === 'mlx_gmail__gmail_search' ||
-        call.tool_name === 'mlx_gmail__gmail_read';
+        call.tool_name === 'mlx_gmail__gmail_read' ||
+        call.tool_name.startsWith('mlx_browser__browser_');
       const failed = (text, message) =>
         update(session, 'tool_call_update', {
           toolCallId,

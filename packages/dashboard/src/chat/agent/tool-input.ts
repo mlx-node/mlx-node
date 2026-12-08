@@ -8,16 +8,40 @@
  * that keeps the grammar could become an object the app does not read the same way.
  */
 
-/** The keys each web and Gmail tool reads; a text with any other key is not read. */
+/**
+ * The keys each web, Gmail and browser tool reads; a text with any other key is not read. A browser tool's list holds
+ * every alias its lenient reader takes (`chat/browser/args.ts`).
+ */
 export const WEB_INPUT_KEYS = {
   mlx_web__web_search: ['query', 'count', 'recency'],
   mlx_web__web_fetch: ['url', 'offset'],
   mlx_gmail__gmail_search: ['query', 'max'],
   mlx_gmail__gmail_read: ['threadId'],
   mlx_gmail__gmail_draft: ['to', 'cc', 'subject', 'body', 'threadId'],
+  mlx_browser__browser_open: ['url', 'address', 'href', 'link'],
+  mlx_browser__browser_click: ['ref', 'element', 'target', 'id'],
+  mlx_browser__browser_type: [
+    'ref',
+    'element',
+    'target',
+    'id',
+    'text',
+    'value',
+    'query',
+    'input',
+    'press',
+    'submit',
+    'then',
+  ],
+  mlx_browser__browser_press: ['key', 'keys', 'press'],
+  mlx_browser__browser_snapshot: ['offset', 'start', 'find', 'search', 'words'],
+  mlx_browser__browser_read: ['offset', 'start', 'find', 'search', 'words'],
+  mlx_browser__browser_scroll: ['direction', 'dir'],
+  mlx_browser__browser_back: [],
+  mlx_browser__browser_screenshot: [],
 } as const;
 
-/** The keys a tool name may have in a text: none for a name that is not a web or Gmail tool. */
+/** The keys a tool name may have in a text: none for a name that is not a web, Gmail or browser tool. */
 export function webInputKeys(toolName: string): readonly string[] {
   return Object.hasOwn(WEB_INPUT_KEYS, toolName) ? WEB_INPUT_KEYS[toolName as keyof typeof WEB_INPUT_KEYS] : [];
 }

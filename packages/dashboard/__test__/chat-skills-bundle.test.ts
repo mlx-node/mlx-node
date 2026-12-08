@@ -61,7 +61,7 @@ describe('skills bundle', () => {
     expect(Object.keys(manifest.bundles).sort()).toEqual(['chat-web', 'portato']);
     expect(manifest.bundles['chat-web']!.skills).toEqual(['web-tools']);
     expect(manifest.bundles['chat-web']!.upstream).toBeNull();
-    expect(manifest.bundles.portato!.skills).toEqual(['portato-help']);
+    expect(manifest.bundles.portato!.skills).toEqual(['browser-tools', 'portato-help']);
     expect(manifest.bundles.portato!.upstream).toBeNull();
   });
 

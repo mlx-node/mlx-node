@@ -76,6 +76,7 @@ import {
   sentViews,
   storedPictureChars,
 } from './attachment-rule.js';
+import type { BrowserService } from './browser-host/service.js';
 import { checkCommand } from './commands.js';
 import { ComposerStore } from './composer-store.js';
 import {
@@ -416,6 +417,10 @@ export interface ChatServiceOptions {
   gmail?: GmailService;
   /** How the agent starts `mlx_gmail`. Default: the web server's command and the Gmail server entry next to this file. */
   gmailServer?: { command: string; script: string };
+  /** The desktop app's agent tabs; without it no session gets `mlx_browser`. */
+  browser?: BrowserService;
+  /** How the agent starts `mlx_browser`. Default: the web server's command and the browser server entry next to this file. */
+  browserServer?: { command: string; script: string };
   skillsDir?: string;
   /** Runs `mlx agent update`; without it the install action reports `failed`. */
   installAgent?: () => Promise<void>;
@@ -469,6 +474,13 @@ export function gmailServerScript(): string {
   const built = new URL('./gmail/server.js', import.meta.url);
   if (existsSync(fileURLToPath(built))) return fileURLToPath(built);
   return fileURLToPath(new URL('./gmail/server-ts-bootstrap.ts', import.meta.url));
+}
+
+/** The browser server entry: the built `server.js` when it exists, else the source bootstrap. */
+export function browserServerScript(): string {
+  const built = new URL('./browser/server.js', import.meta.url);
+  if (existsSync(fileURLToPath(built))) return fileURLToPath(built);
+  return fileURLToPath(new URL('./browser/server-ts-bootstrap.ts', import.meta.url));
 }
 
 const GMAIL_UNAVAILABLE: GmailState = {
@@ -534,6 +546,8 @@ export class ChatService {
   private windowsWrite: Promise<void> = Promise.resolve();
   /** The thinking levels per model from the last list an agent process gave; memory only. */
   private readonly levels = new Map<string, ModelThinking | null>();
+  /** Whether each served model takes images, as the last state read said: a browser call's screenshot check. */
+  private modelImages = new Map<string, boolean>();
   /** The last unload: a heartbeat of that engine written before `at` still names the models it dropped. */
   private unloaded: { pid: number; names: ReadonlySet<string>; at: number } | null = null;
   private closed = false;
@@ -719,6 +733,12 @@ export class ChatService {
         command: (options.webServer ?? { command: process.execPath }).command,
         script: gmailServerScript(),
       },
+      browser: options.browser,
+      browserServer: options.browserServer ?? {
+        command: (options.webServer ?? { command: process.execPath }).command,
+        script: browserServerScript(),
+      },
+      modelImages: async (modelId: string) => (await this.state()).models.some((m) => m.id === modelId && m.images),
     };
     this.hosts = {
       chat: new AgentHost({
@@ -749,6 +769,19 @@ export class ChatService {
         listener: this.listenerFor('work'),
       }),
     };
+    options.browser?.attach({
+      session: (key) => {
+        const found = this.hosts.chat.browserSession(key) ?? this.hosts.work.browserSession(key);
+        return found === null ? null : { conv: found.conv, images: this.modelImages.get(found.modelId) === true };
+      },
+      allowsOpen: (key, url) =>
+        this.hosts.chat.browserAllowsOpen(key, url) || this.hosts.work.browserAllowsOpen(key, url),
+      ledgerAdd: (key, add) => {
+        this.hosts.chat.browserLedgerAdd(key, add);
+        this.hosts.work.browserLedgerAdd(key, add);
+      },
+      holdCap: (key, owner, on) => this.hosts.chat.browserHoldCap(key, owner, on),
+    });
   }
 
   /** Work: `childId` is an agent the conversation started: in the running process, or by its stored link. */
@@ -2400,7 +2433,7 @@ export class ChatService {
   /**
    * An MCP form the host refused comes back as `fields`; its card stays open. Always allow on a web card (Chat or
    * Work) saves the Gmail setting first (a failed save leaves the card open), then allows the call. Chat has only web
-   * cards.
+   * and browser cards.
    */
   async answer(id: string, interactionId: string, input: InteractionAnswerInput): Promise<InteractionAnswerResult> {
     const conversation = await this.known(id);
@@ -2418,7 +2451,14 @@ export class ChatService {
       host.answerWeb(id, interactionId, input.web === 'deny' ? 'deny' : 'allow');
       return {};
     }
-    if ('browser' in input) throw ApiError.notFound('No such request.');
+    if ('browser' in input) {
+      const host = this.hosts[conversation.info.mode];
+      if (!host.openInteractions(id).some((i) => i.id === interactionId && i.kind === 'browser')) {
+        throw ApiError.notFound('No such request.');
+      }
+      host.answerBrowser(id, interactionId, input.browser);
+      return {};
+    }
     if (conversation.info.mode === 'chat') throw ApiError.notFound('No such request.');
     if ('never' in input) return this.answerNever(conversation, interactionId, input.never);
     if ('mcp' in input) {
@@ -3391,7 +3431,11 @@ export class ChatService {
   }
 
   private needles(): string[] {
-    const needles = [...this.providers.secretNeedles(), ...(this.opts.gmail?.secretNeedles() ?? [])];
+    const needles = [
+      ...this.providers.secretNeedles(),
+      ...(this.opts.gmail?.secretNeedles() ?? []),
+      ...(this.opts.browser?.secretNeedles() ?? []),
+    ];
     if (this.inferenceToken !== null) needles.push(this.inferenceToken);
     return needles;
   }
@@ -4173,6 +4217,7 @@ export class ChatService {
         ...(catalog === undefined ? {} : catalog),
       };
     });
+    this.modelImages = new Map(models.map((m) => [m.id, m.images]));
     const resident: ChatHostState['resident'] = [];
     const answers: ChatHostState['answers'] = [];
     for (const [index, m] of served.entries()) {

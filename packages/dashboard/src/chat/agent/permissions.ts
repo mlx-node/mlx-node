@@ -4,6 +4,7 @@
  * has read mail, each of its `mlx_web` calls waits for the user ({@link WebAsk}) while the Gmail setting asks before
  * web search: an email is untrusted text, and a call could carry mail text to a provider. Work allows `mlx_gmail`
  * reads and drafts ({@link gmailCall}) and valid `mlx_web` calls ({@link decideWorkWebPermission}) with no card.
+ * `mlx_browser` calls are decided by {@link decideBrowserPermission} in both modes.
  * Options are always chosen by exact `optionId`, never by kind: the agent offers `enable-always-approve` with kind
  * `allow_once`.
  */
@@ -14,11 +15,14 @@ import { mcpOutputText } from '../../agent-sessions/mcp-output.js';
 import type { TranscriptEntry } from '../../agent-sessions/types.js';
 import type { PermissionRequest, PromptResultFacts } from '../acp/messages.js';
 import { parsePages, PDF_READER_PAGES } from '../attachment-rule.js';
+import { BROWSER_TOOL_PREFIX, readBrowserArgs, type BrowserCall, type BrowserToolName } from '../browser/args.js';
 import { redactText } from '../redact.js';
 import type {
+  BrowserInteraction,
   ChatMode,
   CommandFlag,
   PermissionInteraction,
+  PermissionMode,
   PlanInteraction,
   TurnOutcome,
   WebInteraction,
@@ -29,6 +33,7 @@ import {
   ALLOW_EDITS_SESSION_OPTION_ID,
   ALLOW_ONCE_OPTION_ID,
   ALWAYS_ALLOW_OPTION_ID,
+  BROWSER_TOOL_KEYS,
   ENABLE_ALWAYS_APPROVE_OPTION_ID,
   GMAIL_TOOL_KEYS,
   REJECT_ONCE_OPTION_ID,
@@ -44,6 +49,9 @@ export const CHAT_PERMISSIONS_PER_TURN_MAX = 8;
 
 /** `mlx_gmail` calls per Chat turn, counted apart: one search and a read per thread passes 8 on an ordinary inbox. */
 export const CHAT_GMAIL_CALLS_PER_TURN_MAX = 32;
+
+/** `mlx_browser` calls per Chat turn, counted apart: a sign-in alone is 6-12 acting calls. */
+export const CHAT_BROWSER_CALLS_PER_TURN_MAX = 40;
 
 /**
  * What the model is told, as the user's message, when the user did not allow a web call of a conversation that read
@@ -83,6 +91,12 @@ type RefusalCause = 'tool-refused' | 'arguments-unreadable';
 
 export type ChatPermissionDecision =
   | { kind: 'approve'; answer: PermissionAnswer; row: 6 | 7 }
+  /**
+   * An `mlx_browser` call of a session that has the server: row 10 allows (the host mints its grant first), row 11
+   * opens a card, row 12 refuses a site the user did not allow in this turn with its note. `call` null: the server
+   * answers `bad-request` itself.
+   */
+  | { kind: 'browser'; decision: BrowserDecision; call: BrowserCall | null; row: 10 | 11 | 12 }
   /** Answered `reject-once` (or `cancelled` when not offered); the agent ends the turn itself. */
   | {
       kind: 'reject';
@@ -110,6 +124,10 @@ export interface ChatPermissionContext {
   approvals: number;
   /** `mlx_gmail` calls already approved in this turn. */
   gmailApprovals: number;
+  /** `mlx_browser` calls already decided in this turn. */
+  browserApprovals?: number;
+  /** The session has `mlx_browser`: the facts of a browser call's decision. Null: it has not. */
+  browser?: BrowserPermissionContext | null;
   /** The conversation has Gmail search or read results in its context (this run or its history). */
   mailRead: boolean;
   /** The Gmail setting: a web call after a mail read waits for the user. */
@@ -157,11 +175,11 @@ function toolInputOf(shape: WebCallShape['shape'], toolName: string, raw: unknow
   return read.kind === 'not-object' ? { kind: 'none' } : { kind: 'unreadable' };
 }
 
-/** The tools a direct call may name: the two web tools and the three Gmail tools. */
-const DIRECT_TOOL_KEYS: readonly string[] = [...WEB_TOOL_KEYS, ...GMAIL_TOOL_KEYS];
+/** The tools a direct call may name: the two web tools, the three Gmail tools and the nine browser tools. */
+const DIRECT_TOOL_KEYS: readonly string[] = [...WEB_TOOL_KEYS, ...GMAIL_TOOL_KEYS, ...BROWSER_TOOL_KEYS];
 
 /**
- * Call shape A (through `use_tool`) or B (a direct `mlx_web__…` or `mlx_gmail__…` call) with what its tool receives,
+ * Call shape A (through `use_tool`) or B (a direct `mlx_web__…`, `mlx_gmail__…` or `mlx_browser__…` call) with what its tool receives,
  * or null for anything else: a shell or edit request, any non-MCP tool, the `tool_input_file` / `file` forms, any
  * extra key.
  */
@@ -254,6 +272,146 @@ export function webCall(req: PermissionRequest): WebCallShape | null {
 export function gmailCall(req: PermissionRequest): WebCallShape | null {
   const call = webCallShape(req);
   return call !== null && (GMAIL_TOOL_KEYS as readonly string[]).includes(call.toolName) ? call : null;
+}
+
+/** An `mlx_browser` call as the host reads it: the tool, and the call its server will run (null: `bad-request`). */
+export interface BrowserRequest {
+  tool: BrowserToolName;
+  call: BrowserCall | null;
+}
+
+/**
+ * A call, in either shape, of one of the nine `mlx_browser` tools, read as its server reads it; `unreadable` for a text
+ * input the app cannot read the way the agent will (its call could not be signed); null for any other request.
+ */
+export function browserRequest(req: PermissionRequest): BrowserRequest | 'unreadable' | null {
+  const shape = webCallShape(req);
+  if (shape === null || !(BROWSER_TOOL_KEYS as readonly string[]).includes(shape.toolName)) return null;
+  if (shape.input.kind === 'unreadable') return 'unreadable';
+  const tool = shape.toolName.slice(BROWSER_TOOL_PREFIX.length) as BrowserToolName;
+  return { tool, call: readBrowserArgs(tool, shape.input.kind === 'object' ? shape.input.value : undefined) };
+}
+
+/** The facts a browser call is decided on. */
+export interface BrowserPermissionContext {
+  mode: ChatMode;
+  /** Work: the conversation's permission mode now; Chat: `ask`. */
+  permission: PermissionMode;
+  /** Work: a helper asks (`requester` set). */
+  helper: boolean;
+  /** The conversation read mail and the Gmail setting asks before web calls. */
+  mailAsk: boolean;
+  /** The origin of the page the conversation's tab shows; null with no page. */
+  origin: string | null;
+  /** The owner's answer for that origin in this turn. */
+  originChoice: 'allow' | 'deny' | null;
+}
+
+export type BrowserDecision =
+  /** Allowed with no card. `origin`: the site the grant covers (an act), else null. */
+  | { kind: 'allow'; origin: string | null }
+  /** A card waits for the user. */
+  | { kind: 'card'; ask: BrowserInteraction['ask']; origin: string }
+  /** Work Bypass: allowed after its history line. */
+  | { kind: 'bypass'; origin: string }
+  /** Refused with no card: the user did not allow this site in this turn. */
+  | { kind: 'deny'; note: string };
+
+/** What the model is told when the user did not allow a browser call; the page keeps copies. */
+export const BROWSER_OPEN_DENIED_NOTE = WEB_FETCH_DENIED_NOTE;
+export const BROWSER_TYPE_DENIED_NOTE = 'The user did not allow typing this text. Do not try it again.';
+
+export function browserActDeniedNote(host: string): string {
+  return `The user did not allow the agent to act on ${host}. Do not try again on this site in this turn.`;
+}
+
+/** The host (with its port) of an origin, as the cards and notes name it. */
+export function originHost(origin: string): string {
+  try {
+    return new URL(origin).host;
+  } catch {
+    return origin;
+  }
+}
+
+/**
+ * The policy of one browser call (SPEC 1.4). Reads (snapshot, read, scroll, screenshot) and `back` never ask. `open`
+ * asks per call once the conversation read mail with "Ask before web" on; else the broker's address checks decide.
+ * Acts (click, type, press): a site the owner refused is refused again with no card; after a mail read every `type`
+ * asks; Work Bypass allows after its history line; a helper asks per call; the owner's first act on a site asks once.
+ * An act with no page gets no card: its server answers `no-tab`.
+ */
+export function decideBrowserPermission(call: BrowserCall | null, ctx: BrowserPermissionContext): BrowserDecision {
+  if (call === null) return { kind: 'allow', origin: null };
+  switch (call.tool) {
+    case 'browser_snapshot':
+    case 'browser_read':
+    case 'browser_scroll':
+    case 'browser_screenshot':
+    case 'browser_back':
+      return { kind: 'allow', origin: null };
+    case 'browser_open':
+      return ctx.mailAsk
+        ? { kind: 'card', ask: 'open', origin: new URL(call.url).origin }
+        : { kind: 'allow', origin: null };
+    case 'browser_click':
+    case 'browser_type':
+    case 'browser_press':
+      break;
+  }
+  const origin = ctx.origin;
+  if (origin === null) return { kind: 'allow', origin: null };
+  if (ctx.originChoice === 'deny') return { kind: 'deny', note: browserActDeniedNote(originHost(origin)) };
+  if (ctx.mailAsk && call.tool === 'browser_type') return { kind: 'card', ask: 'type', origin };
+  if (ctx.mode === 'work' && ctx.permission === 'bypass') return { kind: 'bypass', origin };
+  if (ctx.helper) return { kind: 'card', ask: 'act', origin };
+  return ctx.originChoice === 'allow' ? { kind: 'allow', origin } : { kind: 'card', ask: 'act', origin };
+}
+
+/** A page name on a card, at most this many characters. */
+const BROWSER_NAME_MAX = 80;
+
+/**
+ * The card of a browser call: its fixed words with the item's name from the newest list (`ref`), the exact address
+ * (`open`) or typed text (`type`, and an act that types). Every text is redacted, with hidden characters shown.
+ */
+export function browserInteraction(
+  id: string,
+  toolCallId: string,
+  ask: BrowserInteraction['ask'],
+  origin: string,
+  call: BrowserCall,
+  ref: { role: string; name: string; select?: true } | null,
+  needles: readonly string[],
+): Omit<BrowserInteraction, 'openedAt'> {
+  const shown = (text: string): string => visibleText(redactText(text, needles));
+  const name = ref === null ? null : `"${shownCut(ref.name, BROWSER_NAME_MAX, needles)}"`;
+  let action: string;
+  let exact: string | null = null;
+  switch (call.tool) {
+    case 'browser_open':
+      action = `Open ${shown(call.url)}`;
+      exact = shown(call.url);
+      break;
+    case 'browser_click':
+      action = name === null ? `Click item ${call.ref}` : `Click ${name}`;
+      break;
+    case 'browser_type': {
+      const target = name ?? `item ${call.ref}`;
+      action =
+        ref?.select === true
+          ? `Pick "${shownCut(call.text, BROWSER_NAME_MAX, needles)}" in ${target}`
+          : `Type in ${target}`;
+      exact = shown(call.text);
+      break;
+    }
+    case 'browser_press':
+      action = `Press ${call.key}`;
+      break;
+    default:
+      action = call.tool;
+  }
+  return { id, kind: 'browser', toolCallId, ask, origin: shown(origin), action, exact };
 }
 
 /**
@@ -357,14 +515,31 @@ export function decideChatPermission(req: PermissionRequest, ctx: ChatPermission
   }
   const call = webCallShape(req);
   if (call === null) return refuse('tool-refused', 3);
+  const browserFacts = ctx.browser ?? null;
+  const browser = browserFacts === null ? null : browserRequest(req);
   const spent = (GMAIL_TOOL_KEYS as readonly string[]).includes(call.toolName)
     ? ctx.gmailApprovals >= CHAT_GMAIL_CALLS_PER_TURN_MAX
-    : ctx.approvals >= CHAT_PERMISSIONS_PER_TURN_MAX;
+    : browser !== null
+      ? (ctx.browserApprovals ?? 0) >= CHAT_BROWSER_CALLS_PER_TURN_MAX
+      : ctx.approvals >= CHAT_PERMISSIONS_PER_TURN_MAX;
   if (spent) {
     return { kind: 'cancel', answer: CANCELLED, cause: 'tool-loop', cancelTurn: true, row: 4 };
   }
   if (call.toolName === 'mlx_web__web_fetch' && call.input.kind === 'unreadable') {
     return refuse('arguments-unreadable', 8);
+  }
+  if (browser === 'unreadable') return refuse('arguments-unreadable', 8);
+  // A session with no browser, or a request with no turn to own it, gets no browser call.
+  if (browser === null && (BROWSER_TOOL_KEYS as readonly string[]).includes(call.toolName)) {
+    return refuse('tool-refused', 3);
+  }
+  if (browser !== null && browserFacts !== null) {
+    const decision = decideBrowserPermission(browser.call, browserFacts);
+    if (decision.kind === 'allow' || decision.kind === 'bypass') {
+      return { kind: 'browser', decision: { kind: 'allow', origin: decision.origin }, call: browser.call, row: 10 };
+    }
+    if (!canReject) return { kind: 'cancel', answer: CANCELLED, cause: 'tool-refused', cancelTurn: true, row: 2 };
+    return { kind: 'browser', decision, call: browser.call, row: decision.kind === 'card' ? 11 : 12 };
   }
   const web = (WEB_TOOL_KEYS as readonly string[]).includes(call.toolName);
   if (web && ctx.mailRead && ctx.askBeforeWeb) {

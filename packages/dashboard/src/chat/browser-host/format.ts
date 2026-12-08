@@ -52,6 +52,8 @@ interface Entry {
 export interface RefInfo {
   role: string;
   name: string;
+  /** A list of options (a native select): `browser_type` picks one. */
+  select?: true;
 }
 
 /** The list cap of a tool's page result: open, snapshot and back list more than an act does. */

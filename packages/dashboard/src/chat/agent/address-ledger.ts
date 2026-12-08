@@ -4,7 +4,8 @@
  * would carry conversation text to a stranger's server; an address taken whole from a page the provider returned
  * carries only what that page already held. Addresses in snippets, titles or the model's own text never count. The
  * host writes the members to the session's ledger file at every change, and the `mlx_web` server checks each read
- * against that file.
+ * against that file. `browser_open` reads the same members, plus the bare site names of user messages
+ * (`amazon.com`), which may open only as a site's front page: that address carries no conversation text.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -70,12 +71,99 @@ export function scanAddresses(text: string): string[] {
   return found;
 }
 
+function isHostTokenEnd(ch: string): boolean {
+  return ch === "'" || isAddressEnd(ch);
+}
+
+function isLabelChar(c: number): boolean {
+  return (c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39) || c === 0x2d;
+}
+
+function isLetters(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0x61 || c > 0x7a) return false;
+  }
+  return true;
+}
+
+function allDigits(text: string): boolean {
+  if (text === '') return false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0x30 || c > 0x39) return false;
+  }
+  return true;
+}
+
+/** Two or more labels of `a-z 0-9 -` (1-63 characters, no `-` at either end), the last one of 2 letters or more. */
+function isSiteName(host: string): boolean {
+  const labels = host.split('.');
+  if (labels.length < 2) return false;
+  for (const label of labels) {
+    if (label.length === 0 || label.length > 63 || label.startsWith('-') || label.endsWith('-')) return false;
+    for (let i = 0; i < label.length; i++) if (!isLabelChar(label.charCodeAt(i))) return false;
+  }
+  const last = labels[labels.length - 1]!;
+  return last.length >= 2 && isLetters(last);
+}
+
+/** One word of a text as a site name (`amazon.com`, `(docs.github.com/x).`), lower case; null when it is none. */
+function bareHost(token: string): string | null {
+  let from = 0;
+  let to = token.length;
+  while (from < to && '([{'.includes(token[from]!)) from++;
+  while (to > from && '.,;:!?)]}'.includes(token[to - 1]!)) to--;
+  const word = token.slice(from, to);
+  if (word === '' || word.includes('://') || word.includes('@')) return null;
+  const slash = word.indexOf('/');
+  let head = slash === -1 ? word : word.slice(0, slash);
+  const colon = head.indexOf(':');
+  if (colon !== -1) {
+    if (!allDigits(head.slice(colon + 1))) return null;
+    head = head.slice(0, colon);
+  }
+  const host = head.toLowerCase();
+  return isSiteName(host) ? host : null;
+}
+
+/**
+ * The site names written in a text with no scheme: each word (split at white space, `<`, `>`, `"`, `'` and back-tick)
+ * without leading `([{` and trailing `.,;:!?)]}`, up to its first `/` and without a `:` port. A word with `://` or `@`
+ * is none (an address, an email).
+ */
+export function scanBareHosts(text: string): string[] {
+  const found: string[] = [];
+  let start = 0;
+  for (let i = 0; i <= text.length; i++) {
+    if (i < text.length && !isHostTokenEnd(text[i]!)) continue;
+    if (i > start) {
+      const host = bareHost(text.slice(start, i));
+      if (host !== null) found.push(host);
+    }
+    start = i + 1;
+  }
+  return found;
+}
+
 export class AddressLedger {
   private readonly set = new Set<string>();
+  /** Hosts the user wrote, bare or in an address, each also with `www.`: `browser_open` may open their front page. */
+  private readonly userHosts = new Set<string>();
 
-  /** The addresses of one user message. */
+  /** The addresses of one user message, and the sites it names. */
   addUserText(text: string): void {
-    for (const address of scanAddresses(text)) this.add(address);
+    for (const address of scanAddresses(text)) {
+      this.add(address);
+      const normal = normalizeAddress(address);
+      if (normal !== null) this.addUserHost(new URL(normal).hostname);
+    }
+    for (const host of scanBareHosts(text)) this.addUserHost(host);
+  }
+
+  /** The address a browser tab showed. */
+  addPageUrl(url: string): void {
+    this.add(url);
   }
 
   /** The `url` of every result of one parsed search result. */
@@ -98,6 +186,30 @@ export class AddressLedger {
     return normal !== null && this.set.has(normal);
   }
 
+  /**
+   * `browser_open` of an address not on this computer: a member; an `https:` address whose `http:` form is a member
+   * (the browser opens `https:`); or a front page (no path, query, fragment, user info or port) of a host the user
+   * wrote.
+   */
+  allowsBrowserOpen(url: string): boolean {
+    if (this.has(url)) return true;
+    if (url.startsWith('https:') && this.has(`http:${url.slice('https:'.length)}`)) return true;
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return false;
+    }
+    const front =
+      (parsed.pathname === '/' || parsed.pathname === '') &&
+      parsed.search === '' &&
+      parsed.hash === '' &&
+      parsed.username === '' &&
+      parsed.password === '' &&
+      parsed.port === '';
+    return front && this.userHosts.has(parsed.hostname.toLowerCase());
+  }
+
   /** Hosts of every member, for link rendering. */
   hosts(): Set<string> {
     const out = new Set<string>();
@@ -118,6 +230,13 @@ export class AddressLedger {
   private add(address: string): void {
     const normal = normalizeAddress(address);
     if (normal !== null) this.set.add(normal);
+  }
+
+  private addUserHost(host: string): void {
+    const name = host.endsWith('.') ? host.slice(0, -1) : host;
+    if (name === '') return;
+    this.userHosts.add(name);
+    if (!name.startsWith('www.')) this.userHosts.add(`www.${name}`);
   }
 }
 

@@ -422,7 +422,10 @@ export class BrowserService implements BrowserSource {
     tab.url = url;
     if (walk === null) return;
     if (tab.walk === null || tab.walk.doc !== walk.doc || tab.refs.size > REFS_KEPT_MAX) tab.refs.clear();
-    for (const item of walk.items) if (item.t === 'c') tab.refs.set(item.ref, { role: item.role, name: item.name });
+    for (const item of walk.items) {
+      if (item.t !== 'c') continue;
+      tab.refs.set(item.ref, { role: item.role, name: item.name, ...(item.options === null ? {} : { select: true }) });
+    }
     tab.walk = walk;
   }
 

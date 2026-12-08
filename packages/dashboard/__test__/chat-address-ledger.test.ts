@@ -8,6 +8,7 @@ import {
   AddressLedger,
   renameSyncWithWinRetry,
   scanAddresses,
+  scanBareHosts,
   writeLedgerFile,
 } from '../src/chat/agent/address-ledger.js';
 import { readWebToolResult, applyWebResult } from '../src/chat/agent/web-results.js';
@@ -172,6 +173,64 @@ describe('AddressLedger', () => {
     };
     applyWebResult(readWebToolResult(update)!, { ledger, onKeyCheck: (p, c) => marks.push(`${p}:${c}`) });
     expect(marks).toEqual(['brave:rejected']);
+  });
+});
+
+describe('browser_open and the ledger', () => {
+  it('a site the user named opens only as its front page, with or without www', () => {
+    const ledger = new AddressLedger();
+    ledger.addUserText('open amazon.com');
+    expect(ledger.allowsBrowserOpen('https://amazon.com/')).toBe(true);
+    expect(ledger.allowsBrowserOpen('https://amazon.com')).toBe(true);
+    expect(ledger.allowsBrowserOpen('https://www.amazon.com')).toBe(true);
+    expect(ledger.allowsBrowserOpen('https://AMAZON.com/')).toBe(true);
+    expect(ledger.allowsBrowserOpen('https://amazon.com/s?k=x')).toBe(false);
+    expect(ledger.allowsBrowserOpen('https://amazon.com/s')).toBe(false);
+    expect(ledger.allowsBrowserOpen('https://amazon.com/#x')).toBe(false);
+    expect(ledger.allowsBrowserOpen('https://amazon.com:8443/')).toBe(false);
+    expect(ledger.allowsBrowserOpen('https://user@amazon.com/')).toBe(false);
+    expect(ledger.allowsBrowserOpen('https://evil.example/')).toBe(false);
+    expect(ledger.allowsBrowserOpen('not a url')).toBe(false);
+  });
+
+  it('a pasted http address opens as https; a pasted address names its site too', () => {
+    const ledger = new AddressLedger();
+    ledger.addUserText('look at http://site.example/a and https://docs.example/guide/x');
+    expect(ledger.allowsBrowserOpen('https://site.example/a')).toBe(true);
+    expect(ledger.allowsBrowserOpen('http://site.example/a')).toBe(true);
+    expect(ledger.allowsBrowserOpen('https://site.example/b')).toBe(false);
+    expect(ledger.allowsBrowserOpen('https://docs.example/guide/x')).toBe(true);
+    expect(ledger.allowsBrowserOpen('https://docs.example/')).toBe(true);
+    expect(ledger.allowsBrowserOpen('https://www.docs.example/')).toBe(true);
+  });
+
+  it('reads site names out of punctuation and paths, never out of an email or a plain word', () => {
+    expect(scanBareHosts('see (Docs.GitHub.com/x). and example.org, or a@b.com, x.y, 1.2.3.4, v1.2')).toEqual([
+      'docs.github.com',
+      'example.org',
+    ]);
+    expect(scanBareHosts("try 'news.example:8080/a' or -bad-.com")).toEqual(['news.example']);
+    const ledger = new AddressLedger();
+    ledger.addUserText('mail a@b.com about it');
+    expect(ledger.allowsBrowserOpen('https://b.com/')).toBe(false);
+  });
+
+  it('a page address joins the members; bare names leave the members and the ledger file as they were', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mlx-ledger-'));
+    const path = join(dir, 'l.json');
+    const plain = new AddressLedger();
+    plain.addUserText('Read https://example.com/docs/ please.');
+    const named = new AddressLedger();
+    named.addUserText('Read https://example.com/docs/ please, then open amazon.com and news.example.');
+    expect(named.members()).toEqual(plain.members());
+    writeLedgerFile(path, named.members());
+    const text = readFileSync(path, 'utf8');
+    writeLedgerFile(path, plain.members());
+    expect(readFileSync(path, 'utf8')).toBe(text);
+    expect(named.has('https://amazon.com')).toBe(false);
+    named.addPageUrl('https://shop.example/cart?id=1#top');
+    expect(named.has('https://shop.example/cart?id=1')).toBe(true);
+    expect(named.allowsBrowserOpen('https://shop.example/cart?id=1')).toBe(true);
   });
 });
 
