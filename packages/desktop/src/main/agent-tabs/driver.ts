@@ -524,10 +524,15 @@ export function createDriver(deps: DriverDeps): Driver {
       const objectId = await call<string | null>(`__mlx.el(${ref})`, { byValue: false });
       if (objectId === null) return;
       const c = deps.dark() ? { r: 190, g: 190, b: 190 } : { r: 53, g: 53, b: 53 };
-      await send('Overlay.highlightNode', {
-        objectId,
-        highlightConfig: { contentColor: { ...c, a: 0.18 }, paddingColor: { ...c, a: 0.1 }, showInfo: false },
-      });
+      try {
+        await send('Overlay.highlightNode', {
+          objectId,
+          highlightConfig: { contentColor: { ...c, a: 0.18 }, paddingColor: { ...c, a: 0.1 }, showInfo: false },
+        });
+      } finally {
+        // The overlay holds the node itself; the handle would keep a node the page dropped alive.
+        void send('Runtime.releaseObject', { objectId }).catch(() => undefined);
+      }
     } catch {
       // The highlight is for the user's eyes; an act goes on without it.
     }

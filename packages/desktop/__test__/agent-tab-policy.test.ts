@@ -1276,6 +1276,47 @@ describe('a real key goes only to a document of the page itself', () => {
   });
 });
 
+describe('C-4: the highlight keeps no handle on the page', () => {
+  /** A debugger like {@link heldCdp} whose page agent hands out the element handle `el-1`; `Overlay.highlightNode` fails when `broken`. */
+  function highlighting(broken: boolean) {
+    const held = heldCdp();
+    const cdp: Cdp = {
+      send(method, params = {}) {
+        if (method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.el(')) {
+          held.sent.push({ method, params });
+          return Promise.resolve({ result: { objectId: 'el-1' } });
+        }
+        if (method === 'Overlay.highlightNode' && broken) {
+          held.sent.push({ method, params });
+          return Promise.reject(new Error('Could not compute box model.'));
+        }
+        return held.cdp.send(method, params);
+      },
+      sendNow(method, params) {
+        return this.send(method, params);
+      },
+      ready: async () => undefined,
+    };
+    return { cdp, sent: held.sent };
+  }
+
+  for (const broken of [false, true]) {
+    it(`C-4: releases the element handle after ${broken ? 'a failed' : 'a'} highlight, and the click still goes`, async () => {
+      const { cdp, sent } = highlighting(broken);
+      const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+      const reply = await driver.run(
+        { kind: 'click', ref: 3, origin: 'https://example.com' },
+        fakeControl({ next: 9 }),
+      );
+      expect(reply).toMatchObject({ ok: true });
+      const lit = sent.findIndex((s) => s.method === 'Overlay.highlightNode');
+      const freed = sent.findIndex((s) => s.method === 'Runtime.releaseObject' && s.params.objectId === 'el-1');
+      expect(lit).not.toBe(-1);
+      expect(freed).toBeGreaterThan(lit);
+    });
+  }
+});
+
 describe('C-3: a page the user reloads after a crash', () => {
   it('C-3: answers the page crashed until a new document commits, then a snapshot works in a new world', async () => {
     const { cdp, sent } = heldCdp();
