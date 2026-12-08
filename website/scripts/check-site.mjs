@@ -54,6 +54,7 @@ if (!existsSync(join(DIST, 'index.html'))) {
 }
 
 const { routes } = await import('../src/data/routes.ts');
+const { ogImagePath, routeForOgImage } = await import('../src/og/paths.ts');
 const { navHrefs } = await import('../src/data/nav.ts');
 const { packages } = await import('../src/data/packages.ts');
 const { DOWNLOAD, RELEASE, RELEASES } = await import('../src/data/links.ts');
@@ -381,11 +382,11 @@ for (const route of routes) {
   if (meta('name', 'viewport').length !== 1) fail(where, 'J8', 'viewport is not there once');
   if (meta('property', 'og:title').length !== 1) fail(where, 'J8', 'og:title is not there once');
   const images = meta('property', 'og:image');
-  if (images.length !== 1 || !images[0].attrs.content.startsWith(`${SITE_URL}/`)) {
+  if (images.length !== 1 || images[0].attrs.content !== SITE_URL + ogImagePath(route)) {
     fail(
       where,
       'J8',
-      `og:image ${JSON.stringify(images.map((element) => element.attrs.content))} is not on ${SITE_URL}`,
+      `og:image ${JSON.stringify(images.map((element) => element.attrs.content))}, expected ${SITE_URL + ogImagePath(route)}`,
     );
   }
   if (html.attrs.lang !== 'en') fail(where, 'J8', `lang="${html.attrs.lang}"`);
@@ -915,6 +916,8 @@ function checkAsset(where, url, what) {
     fail(where, 'assets', `${what} is on another host: ${resolved.external}`);
     return;
   }
+  // A share card is drawn by routes/og/[...path].ts, not shipped as a file.
+  if (what === 'og:image' && resolved.path.startsWith('/og/') && routeForOgImage(resolved.path.slice(4))) return;
   const file = join(DIST, resolved.path);
   if (!(existsSync(file) && statSync(file).isFile()))
     fail(where, 'assets', `${what} ${url} is not a file in dist/client`);

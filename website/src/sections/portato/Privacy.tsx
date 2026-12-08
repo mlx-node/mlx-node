@@ -61,7 +61,7 @@ export default function Privacy() {
       <div id="local" className={l.inner}>
         <SectionHeader
           id="privacy-title"
-          title="What stays on your Mac, and what leaves it"
+          title="What stays on your device, and what leaves it"
           lead="Inference runs on your machine. These are the main things that reach the network, and when."
         >
           <a className={l.link} href="/privacy#leaves">

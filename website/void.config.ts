@@ -1,8 +1,5 @@
 import { defineConfig } from 'void/config';
 
-const raw = process.env.SITE_URL ?? 'https://portato.si';
-const SITE_URL = raw.endsWith('/') ? raw.slice(0, -1) : raw;
-
 // Runs before first paint, so a stored or OS dark theme never flashes light.
 // Keep it in this file: void.config.ts cannot use the "@" alias.
 const THEME_SCRIPT = `(function(){try{var t=localStorage.getItem('theme');if(t!=='light'&&t!=='dark'){t=matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'}document.documentElement.dataset.theme=t}catch(e){}})()`;
@@ -13,6 +10,8 @@ const DOWNLOAD_LABEL_SCRIPT = `(function(){var d=navigator.userAgentData,p=d&&d.
 
 export default defineConfig({
   output: 'static',
+  // The share cards (routes/og) render with Browser Run Quick Actions, which need this date or later.
+  worker: { compatibility_date: '2026-03-24' },
   routing: {
     // Chromium sends the high-entropy hints (CPU) only to an origin that asked for them on an earlier page.
     headers: { '/*': ['Accept-CH: Sec-CH-UA-Platform, Sec-CH-UA-Arch, Sec-CH-UA-Bitness'] },
@@ -26,16 +25,8 @@ export default defineConfig({
       { name: 'viewport', content: 'width=device-width, initial-scale=1' },
       { property: 'og:site_name', content: 'Portato' },
       { property: 'og:type', content: 'website' },
-      { property: 'og:image', content: `${SITE_URL}/og.png` },
-      { property: 'og:image:width', content: '1200' },
-      { property: 'og:image:height', content: '630' },
-      {
-        property: 'og:image:alt',
-        content:
-          'Portato: run local models on your Mac. A menu bar app for chat and coding work with models that run on your own Mac.',
-      },
+      // og:image comes from each page's head (src/head.ts): its own card from routes/og.
       { name: 'twitter:card', content: 'summary_large_image' },
-      { name: 'twitter:image', content: `${SITE_URL}/og.png` },
     ],
     link: [
       { rel: 'icon', type: 'image/png', sizes: '32x32', href: '/favicon-32.png' },

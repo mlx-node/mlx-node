@@ -1,6 +1,7 @@
 import { useId } from 'react';
 
-import { WORDMARK, XGradient } from './MlxWordmark';
+import { XGradient } from './MlxWordmark';
+import { WORDMARK } from './wordmark';
 
 /** The X and the hexagon of the wordmark. A lone hexagon reads as the Node.js mark, so it is never used alone. */
 const VIEW = { x: 452, width: 378 } as const;

@@ -35,8 +35,8 @@ export default function Hero({ modes }: { modes: ReactNode }) {
       animateIn={false}
       className="site-hero"
       announcement={null}
-      title="Run local models on your Mac"
-      description="Portato is a menu bar app for chat and coding work with models that run on your own machine. The engine, the mlx command and a coding agent come in one download, so you need no Node.js and no terminal."
+      title="Run local models on your own device"
+      description="Portato is a menu bar app for chat and coding work. Models run in the unified memory of an Apple Silicon Mac, an NVIDIA DGX Spark or an NVIDIA RTX Spark. The engine, the mlx command and a coding agent come in one download, so you need no Node.js and no terminal."
       // Same tab and the same arrow as the closing card's Download for Mac (Arc cta-section opens no new tab).
       primaryAction={{ label: 'Download for Mac', href: DOWNLOAD }}
       secondaryAction={{ label: 'See all builds', href: '#download' }}

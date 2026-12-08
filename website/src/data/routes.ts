@@ -17,9 +17,9 @@ export const routes: RouteMeta[] = [
   {
     path: '/',
     home: true,
-    title: 'Portato: run local models on your Mac',
+    title: 'Portato: run local models on your own device',
     description:
-      'Portato is a menu bar app for chat and coding work with models that run on your own machine. The engine, the mlx command and a coding agent come in one download, so you need no Node.js and no terminal.',
+      'Portato is a menu bar app for chat and coding work. Models run in the unified memory of an Apple Silicon Mac, an NVIDIA DGX Spark or an NVIDIA RTX Spark. The engine, the mlx command and a coding agent come in one download, so you need no Node.js and no terminal.',
   },
   {
     path: '/changelog',
