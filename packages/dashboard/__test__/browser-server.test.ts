@@ -109,8 +109,14 @@ afterAll(async () => {
   await service.close();
 });
 
-function allow(call: BrowserCall): void {
-  service.grant(key, { tool: call.tool, sig: callSignature(call), origin: 'https://example.com', owner: 't1' });
+function allow(call: BrowserCall, toolCallId: string): void {
+  service.grant(key, {
+    toolCallId,
+    tool: call.tool,
+    sig: callSignature(call),
+    origin: 'https://example.com',
+    owner: 't1',
+  });
 }
 
 interface Run {
@@ -143,8 +149,17 @@ function run(chunks: string[], env: Record<string, string>): Promise<Run> {
 }
 
 const frame = (value: unknown): string => `${JSON.stringify(value)}\n`;
+/** A `tools/call` frame of an agent that names no permission request. */
 const callTool = (id: number, name: string, args: unknown): string =>
   frame({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
+/** A `tools/call` frame as the agent sends it: `_meta["x.ai/toolCallId"]` names the ACP request that allowed it. */
+const callFor = (id: number, name: string, args: unknown, toolCallId: string): string =>
+  frame({
+    jsonrpc: '2.0',
+    id,
+    method: 'tools/call',
+    params: { name, arguments: args, _meta: { 'x.ai/toolCallId': toolCallId } },
+  });
 
 interface CallResult {
   content: Array<{ type: string; text?: string; mimeType?: string; data?: string }>;
@@ -212,14 +227,14 @@ describe('mlx_browser over stdio', () => {
     ops.length = 0;
     const open: BrowserCall = { tool: 'browser_open', url: 'https://example.com/' };
     const click: BrowserCall = { tool: 'browser_click', ref: 'e5' };
-    allow(open);
-    allow(click);
-    allow({ tool: 'browser_screenshot' });
+    allow(open, 'call_open');
+    allow(click, 'call_click');
+    allow({ tool: 'browser_screenshot' }, 'call_shot');
     const out = await run(
       [
-        callTool(1, 'browser_open', { url: 'example.com' }),
-        callTool(2, 'browser_click', { ref: '@E5' }),
-        callTool(3, 'browser_screenshot', {}),
+        callFor(1, 'browser_open', { url: 'example.com' }, 'call_open'),
+        callFor(2, 'browser_click', { ref: '@E5' }, 'call_click'),
+        callFor(3, 'browser_screenshot', {}, 'call_shot'),
       ],
       { MLX_BROWSER_ENDPOINT: endpoint, MLX_BROWSER_KEY: key, MLX_BROWSER_IMAGES: '1' },
     );
@@ -273,7 +288,7 @@ describe('mlx_browser over stdio', () => {
       expect(off.stderr).toBe('');
     }
     // Nothing allowed it: the host refuses.
-    const unasked = await run([callTool(1, 'browser_scroll', {})], {
+    const unasked = await run([callFor(1, 'browser_scroll', {}, 'call_unasked')], {
       MLX_BROWSER_ENDPOINT: endpoint,
       MLX_BROWSER_KEY: key,
     });
@@ -303,10 +318,15 @@ describe('mlx_browser over stdio', () => {
       socket.setEncoding('utf8').on('data', (d: string) => {
         line += d;
         if (!line.endsWith('\n')) return;
-        const ask = JSON.parse(line) as { reserve?: string; request?: { ref: string }; run?: string };
+        const ask = JSON.parse(line) as {
+          reserve?: string;
+          toolCallId?: string;
+          request?: { ref: string };
+          run?: string;
+        };
         if (ask.reserve !== undefined) {
           booked.set(ask.reserve, ask.request!.ref);
-          lines.push(`book ${ask.request!.ref}`);
+          lines.push(`book ${ask.request!.ref} as ${ask.toolCallId!}`);
           socket.end();
           return;
         }
@@ -325,14 +345,18 @@ describe('mlx_browser over stdio', () => {
     try {
       const out = await run(
         [
-          `${callTool(1, 'browser_click', { ref: 'e1' })}${callTool(2, 'browser_click', { ref: 'e2' })}${callTool(3, 'browser_click', { ref: 'e3' })}`,
+          `${callFor(1, 'browser_click', { ref: 'e1' }, 'call_1')}${callFor(2, 'browser_click', { ref: 'e2' }, 'call_2')}${callFor(3, 'browser_click', { ref: 'e3' }, 'call_3')}`,
         ],
         { MLX_BROWSER_ENDPOINT: path, MLX_BROWSER_KEY: 'a'.repeat(64) },
       );
       expect(seen).toEqual(['e1', 'e2', 'e3']);
-      expect(lines.filter((l) => l.startsWith('book '))).toEqual(['book e1', 'book e2', 'book e3']);
+      expect(lines.filter((l) => l.startsWith('book '))).toEqual([
+        'book e1 as call_1',
+        'book e2 as call_2',
+        'book e3 as call_3',
+      ]);
       // The later frames were booked while the first call still ran.
-      expect(lines.indexOf('book e3')).toBeLessThan(lines.indexOf('run e2'));
+      expect(lines.indexOf('book e3 as call_3')).toBeLessThan(lines.indexOf('run e2'));
       expect(most).toBe(1);
       expect(out.replies.map((r) => r.id)).toEqual([1, 2, 3]);
     } finally {
@@ -393,8 +417,19 @@ describe('mlx_browser cancellation', () => {
     const heldKey = host.issueKey('work')!;
     const click: BrowserCall = { tool: 'browser_click', ref: 'e5' };
     const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
-    for (const c of [click, snap, snap]) {
-      host.grant(heldKey, { tool: c.tool, sig: callSignature(c), origin: 'https://example.com', owner: 'run:r1' });
+    const grants: Array<[BrowserCall, string]> = [
+      [click, 'call_1'],
+      [snap, 'call_2'],
+      [snap, 'call_3'],
+    ];
+    for (const [c, toolCallId] of grants) {
+      host.grant(heldKey, {
+        toolCallId,
+        tool: c.tool,
+        sig: callSignature(c),
+        origin: 'https://example.com',
+        owner: 'run:r1',
+      });
     }
     const child = spawn(process.execPath, [BOOTSTRAP], {
       env: {
@@ -416,13 +451,15 @@ describe('mlx_browser cancellation', () => {
     const cancel = (requestId: number): string =>
       frame({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId, reason: 'stopped' } });
     try {
-      child.stdin.write(`${callTool(1, 'browser_click', { ref: 'e5' })}${callTool(2, 'browser_snapshot', {})}`);
+      child.stdin.write(
+        `${callFor(1, 'browser_click', { ref: 'e5' }, 'call_1')}${callFor(2, 'browser_snapshot', {}, 'call_2')}`,
+      );
       await settle(() => holds.length === 1, 5_000);
       expect(holds).toEqual([true]);
       child.stdin.write(`${cancel(2)}${cancel(1)}${frame({ jsonrpc: '2.0', id: 9, method: 'ping' })}`);
       await settle(() => holds.length === 2, 1_000);
       for (const listener of listeners) listener({ conv: 'c1', kind: 'state', state: 'driving', gen: 0 });
-      child.stdin.write(callTool(3, 'browser_snapshot', {}));
+      child.stdin.write(callFor(3, 'browser_snapshot', {}, 'call_3'));
       await settle(() => replies().some((r) => r.id === 3), 5_000);
       child.stdin.end();
       await exited;
@@ -460,11 +497,11 @@ describe('mlx_browser cancellation', () => {
     const runKey = host.issueKey('work')!;
     const click: BrowserCall = { tool: 'browser_click', ref: 'e5' };
     const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
-    const grant = (c: BrowserCall, owner: string): void => {
-      host.grant(runKey, { tool: c.tool, sig: callSignature(c), origin: 'https://example.com', owner });
+    const grant = (c: BrowserCall, owner: string, toolCallId: string): void => {
+      host.grant(runKey, { toolCallId, tool: c.tool, sig: callSignature(c), origin: 'https://example.com', owner });
     };
-    grant(click, 'run:r1');
-    grant(snap, 'run:r1');
+    grant(click, 'run:r1', 'call_1');
+    grant(snap, 'run:r1', 'call_2');
     const child = spawn(process.execPath, [BOOTSTRAP], {
       env: {
         PATH: process.env.PATH ?? '/usr/bin:/bin',
@@ -483,15 +520,17 @@ describe('mlx_browser cancellation', () => {
         .map((l) => (JSON.parse(l) as Record<string, unknown>).id);
     const exited = new Promise<void>((resolve) => child.on('close', () => resolve()));
     try {
-      child.stdin.write(`${callTool(1, 'browser_click', { ref: 'e5' })}${callTool(2, 'browser_snapshot', {})}`);
+      child.stdin.write(
+        `${callFor(1, 'browser_click', { ref: 'e5' }, 'call_1')}${callFor(2, 'browser_snapshot', {}, 'call_2')}`,
+      );
       await settle(() => seen.length === 1, 5_000);
       child.stdin.write(
         frame({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2, reason: 'stopped' } }),
       );
-      grant(snap, 't1');
+      grant(snap, 't1', 'call_3');
       release();
       await settle(() => ids().includes(1), 5_000);
-      child.stdin.write(callTool(3, 'browser_snapshot', {}));
+      child.stdin.write(callFor(3, 'browser_snapshot', {}, 'call_3'));
       await settle(() => ids().includes(3), 5_000);
       child.stdin.end();
       await exited;
@@ -580,23 +619,25 @@ describe('mlx_browser and Stop', () => {
     });
     await host.fresh();
     const stopKey = host.issueKey('work')!;
-    const grant = (c: BrowserCall, owner: string): void => {
-      host.grant(stopKey, { tool: c.tool, sig: callSignature(c), origin: 'https://example.com', owner });
+    const grant = (c: BrowserCall, owner: string, toolCallId: string): void => {
+      host.grant(stopKey, { toolCallId, tool: c.tool, sig: callSignature(c), origin: 'https://example.com', owner });
     };
-    grant({ tool: 'browser_click', ref: 'e5' }, 't1');
-    grant({ tool: 'browser_click', ref: 'e7' }, 'run:r1');
+    grant({ tool: 'browser_click', ref: 'e5' }, 't1', 'call_1');
+    grant({ tool: 'browser_click', ref: 'e7' }, 'run:r1', 'call_2');
     const server = serve(host, stopKey);
     try {
-      server.write(callTool(1, 'browser_click', { ref: 'e5' }));
+      server.write(callFor(1, 'browser_click', { ref: 'e5' }, 'call_1'));
       await settle(() => holds.length === 1, 5_000);
       expect(holds).toEqual([true]);
-      server.write(`${callTool(2, 'browser_click', { ref: 'e7' })}${frame({ jsonrpc: '2.0', id: 9, method: 'ping' })}`);
+      server.write(
+        `${callFor(2, 'browser_click', { ref: 'e7' }, 'call_2')}${frame({ jsonrpc: '2.0', id: 9, method: 'ping' })}`,
+      );
       await settle(() => server.replies().has(9) && asked >= 2, 2_000);
       mainGen = 1;
       for (const listener of listeners) listener({ conv: 'c1', kind: 'stop', gen: 1 });
       await settle(() => server.replies().has(2), 5_000);
-      grant({ tool: 'browser_snapshot', offset: 0, find: null }, 't2');
-      server.write(callTool(3, 'browser_snapshot', {}));
+      grant({ tool: 'browser_snapshot', offset: 0, find: null }, 't2', 'call_3');
+      server.write(callFor(3, 'browser_snapshot', {}, 'call_3'));
       await settle(() => server.replies().has(3), 5_000);
       await server.end();
       const replies = server.replies();
@@ -605,6 +646,120 @@ describe('mlx_browser and Stop', () => {
         ['click', 't1', 0],
         ['snapshot', 't2', 1],
       ]);
+    } finally {
+      server.kill();
+      await host.close();
+    }
+  });
+});
+
+describe('mlx_browser grant binding', () => {
+  it('G-1: identical parent and helper calls sent in reverse order each take the grant of their own request', async () => {
+    const seen: AgentTabRequest[] = [];
+    const shooting: BrowserControl = {
+      call: (_id, request) => {
+        if (request.op.kind === 'release' || request.op.kind === 'close') return Promise.resolve(PAGE);
+        seen.push(request);
+        if (request.op.kind === 'screenshot') {
+          return Promise.resolve({ ...PAGE, walk: null, image: { data: 'AAECAw==', width: 1280, height: 720 } });
+        }
+        return Promise.resolve(PAGE);
+      },
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const host = new BrowserService({ dir: join(ROOT, 'bind-order'), control: shooting });
+    host.attach({
+      session: () => ({ conv: 'c1', images: true }),
+      allowsOpen: () => true,
+      ledgerAdd: () => {},
+      holdCap: () => {},
+    });
+    await host.fresh();
+    const bindKey = host.issueKey('work')!;
+    const shot: BrowserCall = { tool: 'browser_screenshot' };
+    const click: BrowserCall = { tool: 'browser_click', ref: 'e5' };
+    const grant = (c: BrowserCall, toolCallId: string, owner: string, helper: boolean): void => {
+      host.grant(bindKey, {
+        toolCallId,
+        tool: c.tool,
+        sig: callSignature(c),
+        origin: 'https://example.com',
+        owner,
+        ...(helper ? { helper: true as const } : {}),
+      });
+    };
+    // The vision parent is allowed first, then a helper of a run asks for the same two calls.
+    grant(shot, 'call-parent-shot', 't1', false);
+    grant(click, 'call-parent-click', 't1', false);
+    grant(shot, 'call-helper-shot', 'run:r1', true);
+    grant(click, 'call-helper-click', 'run:r1', true);
+    const server = serve(host, bindKey);
+    try {
+      server.write(
+        [
+          callFor(1, 'browser_screenshot', {}, 'call-helper-shot'),
+          callFor(2, 'browser_click', { ref: 'e5' }, 'call-helper-click'),
+          callFor(3, 'browser_screenshot', {}, 'call-parent-shot'),
+          callFor(4, 'browser_click', { ref: 'e5' }, 'call-parent-click'),
+        ].join(''),
+      );
+      await settle(() => [1, 2, 3, 4].every((id) => server.replies().has(id)), 5_000);
+      await server.end();
+      const replies = server.replies();
+      expect([1, 2, 3, 4].map((id) => codeOf(replies.get(id)))).toEqual(['no-vision', 'page', 'shot', 'page']);
+      expect(resultOf(replies.get(1)).content).toHaveLength(1);
+      expect(resultOf(replies.get(3)).content[1]).toEqual({ type: 'image', mimeType: 'image/jpeg', data: 'AAECAw==' });
+      expect(seen.map((r) => [r.op.kind, r.owner])).toEqual([
+        ['click', 'run:r1'],
+        ['screenshot', 't1'],
+        ['click', 't1'],
+      ]);
+    } finally {
+      server.kill();
+      await host.close();
+    }
+  });
+
+  it('G-1: a frame with no tool call id gets the update line, and one whose id has no grant is refused', async () => {
+    const seen: AgentTabRequest[] = [];
+    const main: BrowserControl = {
+      call: (_id, request) => {
+        if (request.op.kind !== 'release' && request.op.kind !== 'close') seen.push(request);
+        return Promise.resolve(PAGE);
+      },
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const host = new BrowserService({ dir: join(ROOT, 'bind-id'), control: main });
+    host.attach({
+      session: () => ({ conv: 'c1', images: false }),
+      allowsOpen: () => true,
+      ledgerAdd: () => {},
+      holdCap: () => {},
+    });
+    await host.fresh();
+    const idKey = host.issueKey('chat')!;
+    const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
+    host.grant(idKey, { toolCallId: 'call-a', tool: snap.tool, sig: callSignature(snap), origin: null, owner: 't1' });
+    const server = serve(host, idKey);
+    try {
+      server.write(
+        [
+          callTool(1, 'browser_snapshot', {}),
+          callFor(2, 'browser_snapshot', {}, 'call-b'),
+          callFor(3, 'browser_snapshot', {}, ''),
+          callFor(4, 'browser_snapshot', {}, 'call-a'),
+        ].join(''),
+      );
+      await settle(() => [1, 2, 3, 4].every((id) => server.replies().has(id)), 5_000);
+      await server.end();
+      const replies = server.replies();
+      expect(textOf(replies.get(1))).toBe(formatErrorText('off', 'the agent needs an update'));
+      expect(textOf(replies.get(3))).toBe(formatErrorText('off', 'the agent needs an update'));
+      expect(codeOf(replies.get(2))).toBe('consent-needed');
+      expect(codeOf(replies.get(4))).toBe('page');
+      expect(seen.map((r) => [r.op.kind, r.owner])).toEqual([['snapshot', 't1']]);
     } finally {
       server.kill();
       await host.close();
@@ -642,23 +797,27 @@ describe('mlx_browser late cancel', () => {
     await host.fresh();
     const lateKey = host.issueKey('work')!;
     const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
-    const grant = (c: BrowserCall, owner: string): void => {
-      host.grant(lateKey, { tool: c.tool, sig: callSignature(c), origin: 'https://example.com', owner });
+    const grant = (c: BrowserCall, owner: string, toolCallId: string): void => {
+      host.grant(lateKey, { toolCallId, tool: c.tool, sig: callSignature(c), origin: 'https://example.com', owner });
     };
-    grant({ tool: 'browser_click', ref: 'e5' }, 't1');
-    grant(snap, 'run:r1');
+    grant({ tool: 'browser_click', ref: 'e5' }, 't1', 'call_1');
+    grant(snap, 'run:r1', 'call_2');
     const server = serve(host, lateKey);
     try {
-      server.write(callTool(1, 'browser_click', { ref: 'e5' }));
+      server.write(callFor(1, 'browser_click', { ref: 'e5' }, 'call_1'));
       await settle(() => seen.length === 1, 5_000);
-      server.write(`${callTool(2, 'browser_snapshot', {})}${frame({ jsonrpc: '2.0', id: 9, method: 'ping' })}`);
+      server.write(
+        `${callFor(2, 'browser_snapshot', {}, 'call_2')}${frame({ jsonrpc: '2.0', id: 9, method: 'ping' })}`,
+      );
       await settle(() => server.replies().has(9) && asked >= 2, 2_000);
       server.write(
         frame({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2, reason: 'stopped' } }),
       );
       host.ownerEnded(lateKey, 'run:r1');
-      grant(snap, 't2');
-      server.write(`${callTool(3, 'browser_snapshot', {})}${frame({ jsonrpc: '2.0', id: 10, method: 'ping' })}`);
+      grant(snap, 't2', 'call_3');
+      server.write(
+        `${callFor(3, 'browser_snapshot', {}, 'call_3')}${frame({ jsonrpc: '2.0', id: 10, method: 'ping' })}`,
+      );
       await settle(() => server.replies().has(10) && asked >= 3, 2_000);
       release();
       await settle(() => server.replies().has(3), 5_000);

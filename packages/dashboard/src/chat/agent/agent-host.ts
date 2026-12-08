@@ -923,6 +923,8 @@ interface BrowserAsk {
   call: BrowserCall;
   owner: string;
   origin: string;
+  /** The request's tool call id: the grant an allow mints is bound to it. */
+  toolCallId: string;
 }
 
 /** A workflow run the host holds; one object from its first `active` until it leaves the ended list. */
@@ -2285,7 +2287,7 @@ export class AgentHost {
     }
     const kind = open.interaction.ask;
     if (kind === 'act') this.browserOwner(session, ask.owner).origins.set(ask.origin, 'allow');
-    this.grantBrowser(session, ask.owner, ask.call, kind === 'open' ? null : ask.origin);
+    this.grantBrowser(session, ask.owner, ask.toolCallId, ask.call, kind === 'open' ? null : ask.origin);
     this.settleInteraction(session, interactionId, ALLOW_ONCE_ANSWER, 'answered');
   }
 
@@ -5340,18 +5342,20 @@ export class AgentHost {
   }
 
   /**
-   * One allowed browser call may run, once, for `owner`: its grant is in the broker before the agent hears the allow.
-   * A `helper`'s grant gets no screenshot: the app does not know the helper's model.
+   * One allowed browser call may run, once, for `owner`: its grant is in the broker before the agent hears the allow,
+   * bound to `toolCallId`, the id of the request the allow answers. A `helper`'s grant gets no screenshot: the app
+   * does not know the helper's model.
    */
   private grantBrowser(
     session: HostSession,
     owner: string,
+    toolCallId: string,
     call: BrowserCall | null,
     origin: string | null,
     helper = false,
   ): void {
     if (call === null || session.browserKey === null) return;
-    const grant = { tool: call.tool, sig: callSignature(call), origin, owner };
+    const grant = { toolCallId, tool: call.tool, sig: callSignature(call), origin, owner };
     this.opts.browser?.grant(session.browserKey, helper ? { ...grant, helper: true } : grant);
   }
 
@@ -5373,7 +5377,7 @@ export class AgentHost {
     switch (decision.kind) {
       case 'allow':
       case 'bypass':
-        this.grantBrowser(session, browserOwnerId(owner), call, decision.origin);
+        this.grantBrowser(session, browserOwnerId(owner), req.toolCallId, call, decision.origin);
         return ALLOW_ONCE_ANSWER;
       case 'deny': {
         const answer = canReject ? noteAnswer(REJECT_ONCE_OPTION_ID, decision.note) : null;
@@ -5409,7 +5413,7 @@ export class AgentHost {
       ...browserInteraction(randomUUID(), req.toolCallId, ask, origin, call, ref, needles),
       openedAt: this.now(),
     };
-    this.browserAsks.set(interaction, { call, owner: browserOwnerId(owner), origin });
+    this.browserAsks.set(interaction, { call, owner: browserOwnerId(owner), origin, toolCallId: req.toolCallId });
     const turn = owner.kind === 'turn' ? owner.turn : null;
     if (turn !== null) this.holdCap(session, turn, true);
     const answered = this.openInteraction(session, interaction, PERMISSION_CANCELLED, owner, {
@@ -5491,7 +5495,7 @@ export class AgentHost {
       if (written) this.withdraw(session, mark);
       return MOVED;
     }
-    this.grantBrowser(session, id, call, now.origin);
+    this.grantBrowser(session, id, req.toolCallId, call, now.origin);
     this.opts.listener?.onModeMarked?.(session.id, mark);
     return ALLOW_ONCE_ANSWER;
   }
@@ -5592,7 +5596,7 @@ export class AgentHost {
       .then((answer) => {
         // The grant is in the broker before the agent hears the allow, for when the call reaches the app's server.
         if (helperBrowser !== null && allowsOnce(answer))
-          this.grantBrowser(session, browserOwnerId(owner), helperBrowser, origin, true);
+          this.grantBrowser(session, browserOwnerId(owner), req.toolCallId, helperBrowser, origin, true);
         return answer;
       })
       .finally(() => {

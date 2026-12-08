@@ -1,10 +1,10 @@
 /**
  * The wire between `mlx_browser` and the Portato host that drives the agent tab for it: a local socket (a Unix domain
  * socket in a 0700 folder, a named pipe on Windows), one JSON line out per connection. A `tools/call` frame is booked
- * the moment it arrives (`reserve`: the session's key, a booking id and one canonical call, `args.ts`); in its turn it
- * runs by that id (`run`), and the reply line is the tool's result text and, for a screenshot, one JPEG; a booked call
- * the agent cancelled before its turn is dropped by its id (`drop`). The only import is a type, which the build
- * removes: both sides use this file.
+ * the moment it arrives (`reserve`: the session's key, a booking id, the tool call id the agent's permission request
+ * named, and one canonical call, `args.ts`); in its turn it runs by that booking id (`run`), and the reply line is the
+ * tool's result text and, for a screenshot, one JPEG; a booked call the agent cancelled before its turn is dropped by
+ * its booking id (`drop`). The only import is a type, which the build removes: both sides use this file.
  */
 
 import type { BrowserCall } from './args.js';
@@ -25,15 +25,19 @@ export const BOOK_WAIT_MS = 5_000;
 export const KEY_HEX_CHARS = 64;
 /** A booking id: 16 random bytes as 32 lowercase hex characters, one per `tools/call` frame. */
 export const BOOKING_HEX_CHARS = 32;
+/** The longest tool call id a grant or a booking takes. */
+export const TOOL_CALL_ID_MAX_CHARS = 1024;
 
 /**
- * Sent when a `tools/call` frame arrives, before the call waits its turn: the host binds the call's grant, its owner
- * and the stop generation to `reserve` now. The host answers nothing; it closes the connection.
+ * Sent when a `tools/call` frame arrives, before the call waits its turn: the host binds to `reserve` the grant its
+ * permission request minted (`toolCallId`, the frame's `_meta["x.ai/toolCallId"]`), when that grant is for this exact
+ * call. The host answers nothing; it closes the connection.
  */
 export interface BrokerReserve {
   v: 1;
   key: string;
   reserve: string;
+  toolCallId: string;
   request: BrowserCall;
 }
 
@@ -79,9 +83,14 @@ export function isBookingId(value: unknown): value is string {
   return isHex(value, BOOKING_HEX_CHARS);
 }
 
+/** A tool call id as the agent names one: text of 1 to {@link TOOL_CALL_ID_MAX_CHARS} characters. */
+export function isToolCallId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= TOOL_CALL_ID_MAX_CHARS;
+}
+
 /** The line a client writes when a call's frame arrives. */
-export function reserveLine(key: string, id: string, request: BrowserCall): string {
-  const reserve: BrokerReserve = { v: 1, key, reserve: id, request };
+export function reserveLine(key: string, id: string, toolCallId: string, request: BrowserCall): string {
+  const reserve: BrokerReserve = { v: 1, key, reserve: id, toolCallId, request };
   return `${JSON.stringify(reserve)}\n`;
 }
 

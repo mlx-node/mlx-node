@@ -72,7 +72,10 @@ export interface BrowserSource {
   issueKey(mode: ChatMode): string | null;
   /** The session's `mlx_browser` is gone: its key runs nothing more. */
   revokeKey(key: string | null): void;
-  /** One allow: the next call of `grant.tool` with signature `grant.sig` (`callSignature`) may run, once. */
+  /**
+   * One allow: the call whose frame names `grant.toolCallId` may run once, when it is `grant.tool` with signature
+   * `grant.sig` (`callSignature`).
+   */
   grant(key: string, grant: BrowserGrant): boolean;
   /**
    * The owner (turn, wake or run) ended: its waiting and running calls end `stopped`, its grants and step count go,

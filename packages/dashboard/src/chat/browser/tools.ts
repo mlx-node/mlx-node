@@ -7,8 +7,8 @@
 
 import { readBrowserArgs, type BrowserCall } from './args.js';
 import { lostReply, newBookingId, reserveCall, runCall, type BrokerTarget } from './broker-client.js';
-import { isKeyText, type BrokerReply } from './broker-wire.js';
-import { formatErrorText } from './result-text.js';
+import { isKeyText, isToolCallId, type BrokerReply } from './broker-wire.js';
+import { AGENT_UPDATE_REASON, formatErrorText } from './result-text.js';
 
 const SCREENSHOT_TOOL = {
   name: 'browser_screenshot',
@@ -193,19 +193,19 @@ export function scrubEnv(env: NodeJS.ProcessEnv): void {
 }
 
 export interface BrowserDeps {
-  /** Books one call with the host as `id`. Tests pass a fake. */
-  reserve: (target: BrokerTarget, id: string, call: BrowserCall) => Promise<void>;
+  /** Books one call with the host as `id`, under the request `toolCallId`. Tests pass a fake. */
+  reserve: (target: BrokerTarget, id: string, toolCallId: string, call: BrowserCall) => Promise<void>;
   /** Runs the call booked as `id`; `signal` closes the connection. */
   run: (target: BrokerTarget, id: string, signal: AbortSignal) => Promise<BrokerReply>;
 }
 
 export const PRODUCTION_DEPS: BrowserDeps = {
-  reserve: (target, id, call) => reserveCall(target, id, call),
+  reserve: (target, id, toolCallId, call) => reserveCall(target, id, toolCallId, call),
   run: (target, id, signal) => runCall(target, id, signal),
 };
 
-function errorReply(code: 'bad-request' | 'off'): BrokerReply {
-  return { text: formatErrorText(code), image: null };
+function errorReply(code: 'bad-request' | 'off', reason: string | null = null): BrokerReply {
+  return { text: formatErrorText(code, reason), image: null };
 }
 
 /** A call as its frame arrived: its reply, when it never reaches the host, or its booking. */
@@ -214,7 +214,7 @@ export type BrowserBooking = { reply: BrokerReply } | { id: string; booked: Prom
 export class BrowserTools {
   private readonly config: BrowserConfig;
   private readonly deps: BrowserDeps;
-  /** The last booking sent: each waits for the one before, so the host binds grants in frame order. */
+  /** The last booking sent: each waits for the one before, so bookings reach the host in frame order. */
   private booking: Promise<void> = Promise.resolve();
 
   constructor(config: BrowserConfig, deps: BrowserDeps = PRODUCTION_DEPS) {
@@ -227,16 +227,19 @@ export class BrowserTools {
   }
 
   /**
-   * A `tools/call` frame arrived: the call is booked with the host now, before it waits its turn, so a Stop refuses
-   * it however long it waits here. A screenshot is booked even when it is not listed: the host checks the model.
+   * A `tools/call` frame arrived: the call is booked with the host now, before it waits its turn, under the tool call
+   * id of the permission request that allowed it. A frame that names none comes from an agent older than the app: it
+   * is refused, there is no other way to bind it. A screenshot is booked even when it is not listed: the host checks
+   * the model.
    */
-  reserve(name: string, args: unknown): BrowserBooking {
+  reserve(name: string, args: unknown, toolCallId: string | null): BrowserBooking {
     const call = readBrowserArgs(name, args);
     if (call === null || name !== call.tool) return { reply: errorReply('bad-request') };
     if (this.config.endpoint === '' || this.config.key === '') return { reply: errorReply('off') };
+    if (!isToolCallId(toolCallId)) return { reply: errorReply('off', AGENT_UPDATE_REASON) };
     const id = newBookingId();
     const target = this.target();
-    const booked = this.booking.then(() => this.deps.reserve(target, id, call)).catch(() => {});
+    const booked = this.booking.then(() => this.deps.reserve(target, id, toolCallId, call)).catch(() => {});
     this.booking = booked;
     return { id, booked };
   }

@@ -618,12 +618,35 @@ describe('Chat browser turns', () => {
       expect(answers(fake)).toEqual([ALLOW, ALLOW, ALLOW, ALLOW]);
       expect(fake.interactions).toHaveLength(1);
       const key = log.issued[0]!;
+      // Each grant is bound to the tool call id of the request it answered (the card's too).
       expect(log.grants).toEqual([
-        { key, tool: 'browser_snapshot', sig: signed('browser_snapshot', {}), origin: null, owner: turnId },
-        { key, tool: 'browser_read', sig: signed('browser_read', { find: 'price' }), origin: null, owner: turnId },
-        { key, tool: 'browser_click', sig: signed('browser_click', { ref: 'e3' }), origin: SITE, owner: turnId },
         {
           key,
+          toolCallId: 'toolu_1',
+          tool: 'browser_snapshot',
+          sig: signed('browser_snapshot', {}),
+          origin: null,
+          owner: turnId,
+        },
+        {
+          key,
+          toolCallId: 'toolu_2',
+          tool: 'browser_read',
+          sig: signed('browser_read', { find: 'price' }),
+          origin: null,
+          owner: turnId,
+        },
+        {
+          key,
+          toolCallId: 'toolu_3',
+          tool: 'browser_click',
+          sig: signed('browser_click', { ref: 'e3' }),
+          origin: SITE,
+          owner: turnId,
+        },
+        {
+          key,
+          toolCallId: 'toolu_4',
           tool: 'browser_type',
           sig: signed('browser_type', { ref: 'e5', text: 'dana@example.com' }),
           origin: SITE,
@@ -835,7 +858,7 @@ describe('Work browser turns', () => {
       expect(fake.interactions).toEqual([]);
       expect(answers(fake)).toEqual([ALLOW]);
       expect(fake.marks).toEqual([expect.objectContaining({ kind: 'allowed', mode: 'bypass' })]);
-      expect(log.grants.map((g) => [g.tool, g.origin])).toEqual([['browser_click', SITE]]);
+      expect(log.grants.map((g) => [g.toolCallId, g.tool, g.origin])).toEqual([['toolu_1', 'browser_click', SITE]]);
     } finally {
       await fake.close();
     }
@@ -911,9 +934,9 @@ describe('Work browser turns', () => {
       fake.host.answer(sessionId, workCard(fake, 1).id, 'allow-once');
       const result = await turn.done;
       expect(answers(fake)).toEqual([ALLOW, ALLOW, CANCELLED]);
-      expect(log.grants.map((g) => [g.tool, g.origin, g.owner])).toEqual([
-        ['browser_snapshot', null, result.turnId],
-        ['browser_click', SITE, result.turnId],
+      expect(log.grants.map((g) => [g.toolCallId, g.tool, g.origin, g.owner, g.helper])).toEqual([
+        ['toolu_1', 'browser_snapshot', null, result.turnId, true],
+        ['toolu_2', 'browser_click', SITE, result.turnId, true],
       ]);
     } finally {
       await fake.close();
@@ -990,11 +1013,15 @@ describe('helper screenshots', () => {
     }
   }
 
-  it("a helper's carded screenshot answers no-vision on a vision session: the app cannot know the helper's model", async () => {
+  it("a helper's carded screenshot answers no-vision on a vision session, though its frame comes before the session's own", async () => {
     const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-shot-'));
     roots.push(gates);
+    const owners: string[] = [];
     const main: BrowserControl = {
-      call: () => Promise.resolve(SHOT),
+      call: (_id, request) => {
+        owners.push(request.owner);
+        return Promise.resolve(SHOT);
+      },
       abort: () => {},
       onEvent: () => () => {},
     };
@@ -1036,15 +1063,18 @@ describe('helper screenshots', () => {
       const created = fake.sent().find((m) => m.method === 'session/new')!;
       const key = envOf(mcpServers(created).find((s) => s.name === BROWSER_SERVER_NAME)!).MLX_BROWSER_KEY!;
       expect(envOf(mcpServers(created).find((s) => s.name === BROWSER_SERVER_NAME)!).MLX_BROWSER_IMAGES).toBe('1');
-      const shot = async (): Promise<string | null> => {
+      const shot = async (toolCallId: string): Promise<string | null> => {
         const parsed = parseBrowserResultText(
-          (await askBroker({ endpoint: service.endpoint, key }, { tool: 'browser_screenshot' })).text,
+          (await askBroker({ endpoint: service.endpoint, key }, { tool: 'browser_screenshot' }, toolCallId)).text,
         );
         return parsed === null ? null : parsed.kind === 'error' ? parsed.code : parsed.kind;
       };
-      // The oldest grant first: the session's own screenshot, then the helper's.
-      expect(await shot()).toBe('shot');
-      expect(await shot()).toBe('no-vision');
+      const [own, helper] = service.grants;
+      expect([own!.helper, helper!.helper]).toEqual([undefined, true]);
+      // Each frame takes the grant of the request it names, whatever order the frames come in.
+      expect(await shot(helper!.toolCallId)).toBe('no-vision');
+      expect(await shot(own!.toolCallId)).toBe('shot');
+      expect(owners).toEqual([fake.host.turnState(sessionId)!.turnId]);
       writeFileSync(join(gates, 'go'), '');
       expect((await turn.done).outcome).toBe('completed');
     } finally {

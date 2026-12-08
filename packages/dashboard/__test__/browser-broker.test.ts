@@ -34,6 +34,7 @@ import {
   dropLine,
   REQUEST_MAX_BYTES,
   reserveLine,
+  TOOL_CALL_ID_MAX_CHARS,
   type BrokerReply,
 } from '../src/chat/browser/broker-wire.js';
 import {
@@ -125,8 +126,13 @@ interface Setup {
   ledger: Set<string>;
   sessions: Map<string, string>;
   issue(mode: ChatMode, conv?: string): string;
-  allow(call: BrowserCall, owner?: string, origin?: string | null, key?: string): void;
-  ask(call: BrowserCall, key?: string): Promise<BrokerReply>;
+  /** Mints a grant for `call` under `id` (else a new tool call id) and returns that id. */
+  allow(call: BrowserCall, owner?: string, origin?: string | null, key?: string, id?: string): string;
+  /**
+   * Asks `call` under `id`, as the agent's frame names it; with no `id`, under the oldest id {@link allow} gave this
+   * call of this key that no ask used yet, else under a new id.
+   */
+  ask(call: BrowserCall, key?: string, id?: string): Promise<BrokerReply>;
 }
 
 const services: BrowserService[] = [];
@@ -162,6 +168,12 @@ async function setup(mode: ChatMode = 'chat'): Promise<Setup> {
     return key;
   };
   const key = issue(mode);
+  let calls = 0;
+  const newId = (): string => {
+    calls += 1;
+    return `call_${String(calls)}`;
+  };
+  const allowed = new Map<string, Array<{ sig: string; id: string }>>();
   return {
     service,
     control,
@@ -172,10 +184,20 @@ async function setup(mode: ChatMode = 'chat'): Promise<Setup> {
     ledger,
     sessions,
     issue,
-    allow: (call, owner = 't1', origin = 'https://example.com', k = key) => {
-      service.grant(k, { tool: call.tool, sig: callSignature(call), origin, owner });
+    allow: (call, owner = 't1', origin = 'https://example.com', k = key, id = newId()) => {
+      const sig = callSignature(call);
+      service.grant(k, { toolCallId: id, tool: call.tool, sig, origin, owner });
+      allowed.set(k, [...(allowed.get(k) ?? []), { sig, id }]);
+      return id;
     },
-    ask: (call, k = key) => askBroker({ endpoint, key: k }, call),
+    ask: (call, k = key, id) => {
+      const list = allowed.get(k) ?? [];
+      const sig = callSignature(call);
+      const at = list.findIndex((e) => (id === undefined ? e.sig === sig : e.id === id));
+      const use = id ?? (at === -1 ? newId() : list[at]!.id);
+      if (at !== -1) list.splice(at, 1);
+      return askBroker({ endpoint, key: k }, call, use);
+    },
   };
 }
 
@@ -208,11 +230,11 @@ describe('browser broker: keys and grants', () => {
     const s = await setup();
     expect(code(await s.ask(SNAP))).toBe('consent-needed');
     expect(s.control.calls).toEqual([]);
-    s.allow(SNAP);
-    expect(code(await s.ask(SNAP))).toBe('page');
+    const snapId = s.allow(SNAP);
+    expect(code(await s.ask(SNAP, s.key, snapId))).toBe('page');
     expect(s.control.ops()).toEqual([{ conv: 'c1', mode: 'chat', owner: 't1', gen: 0, op: { kind: 'snapshot' } }]);
     // Single use.
-    expect(code(await s.ask(SNAP))).toBe('consent-needed');
+    expect(code(await s.ask(SNAP, s.key, snapId))).toBe('consent-needed');
     expect(code(await s.ask(SNAP, 'c'.repeat(64)))).toBe('off');
     const gone = s.issue('chat');
     s.allow(SNAP, 't1', null, gone);
@@ -221,19 +243,21 @@ describe('browser broker: keys and grants', () => {
     const unbound = s.service.issueKey('chat')!;
     s.allow(SNAP, 't1', null, unbound);
     expect(code(await s.ask(SNAP, unbound))).toBe('off');
-    expect(s.service.grant('d'.repeat(64), { tool: 'browser_back', sig: 'x', origin: null, owner: 't1' })).toBe(false);
+    const back = { tool: 'browser_back' as const, sig: 'x', origin: null, owner: 't1' };
+    expect(s.service.grant('d'.repeat(64), { toolCallId: 'call_x', ...back })).toBe(false);
+    expect(s.service.grant(s.key, { toolCallId: '', ...back })).toBe(false);
     expect(s.control.ops()).toHaveLength(1);
     expect(s.service.secretNeedles()).toContain(s.key);
     expect(s.service.secretNeedles()).not.toContain(gone);
   });
 
-  it('takes only exact lines of one canonical call and a booking id, and cuts off a request past its cap', async () => {
+  it('takes only exact lines of one canonical call, a tool call id and a booking id, and cuts off a request past its cap', async () => {
     const s = await setup();
-    s.allow(CLICK);
+    const callId = s.allow(CLICK);
     const id = 'b'.repeat(32);
     const bad = `${JSON.stringify({ text: formatErrorText('bad-request'), image: null })}\n`;
     const reserve = (request: unknown, over: Record<string, unknown> = {}): string =>
-      `${JSON.stringify({ v: 1, key: s.key, reserve: id, request, ...over })}\n`;
+      `${JSON.stringify({ v: 1, key: s.key, reserve: id, toolCallId: callId, request, ...over })}\n`;
     const lines = [
       reserve({ tool: 'browser_click', ref: 'E5' }),
       reserve({ tool: 'mlx_browser__browser_click', ref: 'e5' }),
@@ -245,7 +269,11 @@ describe('browser broker: keys and grants', () => {
       reserve(CLICK, { reserve: 'B'.repeat(32) }),
       reserve(CLICK, { reserve: 'b'.repeat(31) }),
       reserve(CLICK, { key: s.key.toUpperCase() }),
+      reserve(CLICK, { toolCallId: '' }),
+      reserve(CLICK, { toolCallId: 7 }),
+      reserve(CLICK, { toolCallId: 'x'.repeat(TOOL_CALL_ID_MAX_CHARS + 1) }),
       reserve({ tool: 'browser_open', url: 'example.com' }),
+      `${JSON.stringify({ v: 1, key: s.key, reserve: id, request: CLICK })}\n`,
       `${JSON.stringify({ v: 1, key: s.key, request: CLICK })}\n`,
       `${JSON.stringify({ v: 1, key: s.key, retire: CLICK })}\n`,
       `${JSON.stringify({ v: 1, key: s.key, run: id, drop: id })}\n`,
@@ -253,10 +281,15 @@ describe('browser broker: keys and grants', () => {
       'not json\n',
     ];
     for (const line of lines) expect(await raw(s.endpoint, line)).toBe(bad);
-    expect(parseAsk(reserveLine(s.key, id, CLICK))).toEqual({ key: s.key, reserve: id, call: CLICK });
+    expect(parseAsk(reserveLine(s.key, id, callId, CLICK))).toEqual({
+      key: s.key,
+      reserve: id,
+      toolCallId: callId,
+      call: CLICK,
+    });
     expect(parseAsk(askLine(s.key, id))).toEqual({ key: s.key, run: id });
     expect(parseAsk(dropLine(s.key, id))).toEqual({ key: s.key, drop: id });
-    const big = `{"v":1,"key":"${s.key}","reserve":"${id}","request":{"tool":"browser_open","url":"https://e.com/${'x'.repeat(REQUEST_MAX_BYTES)}"}}\n`;
+    const big = `{"v":1,"key":"${s.key}","reserve":"${id}","toolCallId":"${callId}","request":{"tool":"browser_open","url":"https://e.com/${'x'.repeat(REQUEST_MAX_BYTES)}"}}\n`;
     expect(await raw(s.endpoint, big)).toBe('');
     // None of those used the grant; a run with no booking has none.
     expect(code(await raw(s.endpoint, askLine(s.key, id)).then(readReply))).toBe('consent-needed');
@@ -267,12 +300,12 @@ describe('browser broker: keys and grants', () => {
     const s = await setup();
     const target = { endpoint: s.endpoint, key: s.key };
     const [one, two, three] = ['1'.repeat(32), '2'.repeat(32), '3'.repeat(32)];
-    s.allow(SNAP, 't1');
-    s.allow(SNAP, 't2');
-    expect(await raw(s.endpoint, reserveLine(s.key, one, SNAP))).toBe('');
-    await reserveCall(target, two, SNAP);
-    // Both grants are taken: an identical third call has none.
-    await reserveCall(target, three, SNAP);
+    const first = s.allow(SNAP, 't1');
+    const second = s.allow(SNAP, 't2');
+    expect(await raw(s.endpoint, reserveLine(s.key, one, first, SNAP))).toBe('');
+    await reserveCall(target, two, second, SNAP);
+    // A grant goes to the first frame that names its id: a third frame naming it again has none.
+    await reserveCall(target, three, first, SNAP);
     expect(await raw(s.endpoint, dropLine(s.key, one))).toBe('');
     expect(await raw(s.endpoint, dropLine(s.key, one))).toBe('');
     expect(code(await raw(s.endpoint, askLine(s.key, one)).then(readReply))).toBe('consent-needed');
@@ -281,7 +314,7 @@ describe('browser broker: keys and grants', () => {
     expect(s.control.ops().map((r) => r.owner)).toEqual(['t2']);
   });
 
-  it('keeps a grant with no timer, drops the oldest past 64, matches the exact call and carries origin and owner', async () => {
+  it('keeps a grant with no timer, drops the oldest past 64, binds by tool call id and the exact call, carries origin and owner', async () => {
     const s = await setup('work');
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
     s.allow(SNAP);
@@ -299,10 +332,10 @@ describe('browser broker: keys and grants', () => {
     expect(code(await s.ask(snaps[1]!))).toBe('page');
     expect(code(await s.ask(snaps[GRANTS_MAX]!))).toBe('page');
 
-    s.allow(CLICK, 'run:r1', 'https://a.example');
-    expect(code(await s.ask({ tool: 'browser_click', ref: 'e6' }))).toBe('consent-needed');
-    expect(code(await s.ask({ tool: 'browser_type', ref: 'e5', text: 'x', press: null }))).toBe('consent-needed');
-    expect(code(await s.ask(CLICK))).toBe('page');
+    const clickId = s.allow(CLICK, 'run:r1', 'https://a.example');
+    // A frame naming no grant's id takes none, though a grant for its exact call waits.
+    expect(code(await s.ask(CLICK, s.key, 'call_other'))).toBe('consent-needed');
+    expect(code(await s.ask(CLICK, s.key, clickId))).toBe('page');
     expect(s.control.ops().at(-1)).toEqual({
       conv: 'c1',
       mode: 'work',
@@ -310,20 +343,35 @@ describe('browser broker: keys and grants', () => {
       gen: 0,
       op: { kind: 'click', ref: 5, origin: 'https://a.example' },
     });
-    // The oldest matching grant goes first, and it names the owner.
-    s.allow(CLICK, 't1', 'https://one.example');
-    s.allow(CLICK, 'w1', 'https://two.example');
-    await s.ask(CLICK);
-    await s.ask(CLICK);
+    // A frame naming a grant's id with another call runs nothing, and the grant is spent.
+    const typed = s.allow(CLICK);
+    expect(code(await s.ask({ tool: 'browser_click', ref: 'e6' }, s.key, typed))).toBe('consent-needed');
+    expect(code(await s.ask(CLICK, s.key, typed))).toBe('consent-needed');
+    const typing = s.allow(CLICK);
+    expect(code(await s.ask({ tool: 'browser_type', ref: 'e5', text: 'x', press: null }, s.key, typing))).toBe(
+      'consent-needed',
+    );
+    // Each frame takes the grant of its own request, in any order, and that grant names the owner.
+    const one = s.allow(CLICK, 't1', 'https://one.example');
+    const two = s.allow(CLICK, 'w1', 'https://two.example');
+    await s.ask(CLICK, s.key, two);
+    await s.ask(CLICK, s.key, one);
     expect(
       s.control
         .ops()
         .slice(-2)
         .map((r) => [r.owner, r.op.kind === 'click' && r.op.origin]),
     ).toEqual([
-      ['t1', 'https://one.example'],
       ['w1', 'https://two.example'],
+      ['t1', 'https://one.example'],
     ]);
+    // A second allow under one id while the first is unused: a frame could not tell them apart, so neither runs.
+    s.allow(SNAP, 't1', null, s.key, 'call_twice');
+    const twice = { toolCallId: 'call_twice', tool: SNAP.tool, sig: callSignature(SNAP), origin: null };
+    expect(s.service.grant(s.key, { ...twice, owner: 'run:r1', helper: true })).toBe(false);
+    const ran = s.control.ops().length;
+    expect(code(await s.ask(SNAP, s.key, 'call_twice'))).toBe('consent-needed');
+    expect(s.control.ops()).toHaveLength(ran);
   });
 
   it('owner end revokes its grants and releases the tab; Stop makes its grants answer stopped', async () => {
@@ -442,8 +490,15 @@ describe('browser broker: keys and grants', () => {
     expect(code(reply)).toBe('shot');
     expect(reply.image).toEqual({ mimeType: 'image/jpeg', data: 'AAAA' });
     // A helper's grant: the app does not know the helper's model.
-    s.service.grant(s.key, { tool: shot.tool, sig: callSignature(shot), origin: null, owner: 'run:r1', helper: true });
-    expect(code(await s.ask(shot))).toBe('no-vision');
+    s.service.grant(s.key, {
+      toolCallId: 'call_helper',
+      tool: shot.tool,
+      sig: callSignature(shot),
+      origin: null,
+      owner: 'run:r1',
+      helper: true,
+    });
+    expect(code(await s.ask(shot, s.key, 'call_helper'))).toBe('no-vision');
 
     s.control.answer = () => PAGE;
     const open: BrowserCall = { tool: 'browser_open', url: 'https://evil.example/?q=secret' };
@@ -728,9 +783,9 @@ describe('browser broker: queue and take over', () => {
   it('tells MAIN to drop a call whose client left, and runs nothing for a key revoked meanwhile', async () => {
     const s = await setup();
     s.control.answer = () => new Promise(() => {});
-    s.allow(SNAP);
+    const callId = s.allow(SNAP);
     const id = 'c'.repeat(32);
-    await reserveCall({ endpoint: s.endpoint, key: s.key }, id, SNAP);
+    await reserveCall({ endpoint: s.endpoint, key: s.key }, id, callId, SNAP);
     const socket = connect(s.endpoint, () => socket.write(askLine(s.key, id)));
     socket.on('error', () => {});
     await until(() => s.control.calls.length === 1);
@@ -738,8 +793,8 @@ describe('browser broker: queue and take over', () => {
     await until(() => s.control.aborted.length === 1);
     expect(s.control.aborted).toEqual([s.control.calls[0]!.id]);
 
-    s.allow(SNAP);
-    const asking = s.ask(SNAP);
+    const next = s.allow(SNAP);
+    const asking = s.ask(SNAP, s.key, next);
     await until(() => s.control.calls.length === 2);
     s.service.revokeKey(s.key);
     expect(code(await asking)).toBe('off');
@@ -799,12 +854,13 @@ describe('the browser endpoint folder and path', () => {
     expect(lstatSync(folder).mode & 0o777).toBe(0o700);
     const key = service.issueKey('work')!;
     service.grant(key, {
+      toolCallId: 'call_back',
       tool: 'browser_back',
       sig: callSignature({ tool: 'browser_back' }),
       origin: null,
       owner: 't',
     });
-    expect(code(await askBroker({ endpoint, key }, { tool: 'browser_back' }))).toBe('page');
+    expect(code(await askBroker({ endpoint, key }, { tool: 'browser_back' }, 'call_back'))).toBe('page');
     await service.close();
     expect(() => lstatSync(folder)).toThrow();
   });

@@ -1,10 +1,12 @@
 /**
  * The host's side of `mlx_browser`: a local socket that runs a browser call for a live session key only when the
- * host allowed that exact call. Every allow (no card, a card, Bypass) mints a single-use grant `{tool, sig, origin,
- * owner}` here before the agent hears it. The moment the call's frame reaches `mlx_browser` the call is booked: the
- * booking takes the oldest unused grant with its tool and signature, so it names the owner (turn, wake or run) the
- * call belongs to, and it carries the stop generation of that moment. In its turn the call runs by its booking only;
- * a cancel drops exactly that booking. A call with no grant is refused: a saved allow rule (no ACP request reached the
+ * host allowed that exact call. Every allow (no card, a card, Bypass) mints a single-use grant `{toolCallId, tool,
+ * sig, origin, owner}` here before the agent hears it, under the tool call id of the ACP permission request it
+ * answered. The moment the call's frame reaches `mlx_browser` the call is booked: the frame names that tool call id
+ * (`_meta["x.ai/toolCallId"]`), and the booking takes the grant minted under it only when the grant's tool and
+ * signature are the frame's call, so it names the owner (turn, wake or run) the call belongs to; no other grant is
+ * ever matched. It carries the stop generation of that moment. In its turn the call runs by its booking only; a
+ * cancel drops exactly that booking. A call with no grant is refused: a saved allow rule (no ACP request reached the
  * host) or a process that read the key from `ps eww` drives nothing.
  *
  * One endpoint per Control Panel run: a Unix domain socket `b-<random>.sock` in a 0700 folder of the app data, or, when
@@ -23,6 +25,7 @@ import { canonicalText, exactBrowserCall, isLoopbackHostname, type BrowserCall }
 import {
   isBookingId,
   isKeyText,
+  isToolCallId,
   REQUEST_ARRIVE_MS,
   REQUEST_MAX_BYTES,
   replyLine,
@@ -56,8 +59,10 @@ export function callSignature(call: BrowserCall): string {
   return createHash('sha256').update(canonicalText(call), 'utf8').digest('hex');
 }
 
-/** What one allow covers: one call of `tool` with these exact values, for `owner`. */
+/** What one allow covers: the one call made under `toolCallId`, of `tool` with these exact values, for `owner`. */
 export interface BrowserGrant {
+  /** The `toolCallId` of the ACP permission request the allow answered; the call's frame names it in `_meta`. */
+  toolCallId: string;
   tool: BrowserCall['tool'];
   sig: string;
   /** For a click, type or press: the origin the user's OK (or the turn's) covered; MAIN checks the page against it. */
@@ -119,7 +124,8 @@ interface Queued {
 
 class KeySession {
   readonly mode: ChatMode;
-  grants: BrowserGrant[] = [];
+  /** By tool call id, oldest first: the grants no frame named yet. */
+  readonly grants = new Map<string, BrowserGrant>();
   readonly steps = new Map<string, number>();
   /** Owners the user stopped (Stop, or the tab's close) until they end: each call of theirs answers `stopped`. */
   readonly stopped = new Map<string, string | null>();
@@ -145,13 +151,13 @@ function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boo
 }
 
 export type BrokerLine =
-  | { key: string; reserve: string; call: BrowserCall }
+  | { key: string; reserve: string; toolCallId: string; call: BrowserCall }
   | { key: string; run: string }
   | { key: string; drop: string };
 
 /**
- * A request line as the host takes it, exactly: its key and a booking id, with one canonical call to book
- * (`reserve`), or to run (`run`) or drop (`drop`) that booking; null for anything else.
+ * A request line as the host takes it, exactly: its key and a booking id, with a tool call id and one canonical call
+ * to book (`reserve`), or to run (`run`) or drop (`drop`) that booking; null for anything else.
  */
 export function parseAsk(line: string): BrokerLine | null {
   let parsed: unknown;
@@ -164,10 +170,11 @@ export function parseAsk(line: string): BrokerLine | null {
   if (ask === null || ask.v !== 1 || !isKeyText(ask.key)) return null;
   if (exactKeys(ask, ['v', 'key', 'run'])) return isBookingId(ask.run) ? { key: ask.key, run: ask.run } : null;
   if (exactKeys(ask, ['v', 'key', 'drop'])) return isBookingId(ask.drop) ? { key: ask.key, drop: ask.drop } : null;
-  if (!exactKeys(ask, ['v', 'key', 'reserve', 'request']) || !isBookingId(ask.reserve)) return null;
+  if (!exactKeys(ask, ['v', 'key', 'reserve', 'toolCallId', 'request']) || !isBookingId(ask.reserve)) return null;
+  if (!isToolCallId(ask.toolCallId)) return null;
   const request = plain(ask.request);
   const call = request === null ? null : exactBrowserCall(request);
-  return call === null ? null : { key: ask.key, reserve: ask.reserve, call };
+  return call === null ? null : { key: ask.key, reserve: ask.reserve, toolCallId: ask.toolCallId, call };
 }
 
 function keyHash(key: string): string {
@@ -259,18 +266,27 @@ export class BrowserBroker {
     return [...this.keys.values()].map((entry) => entry.key);
   }
 
-  /** Mints one grant; past {@link GRANTS_MAX} unused ones the oldest goes. False for a key that is not live. */
+  /**
+   * Mints one grant under its tool call id; past {@link GRANTS_MAX} unused ones the oldest goes. False for a key that
+   * is not live or an id that is not one. A second allow under an id whose grant no frame named yet mints nothing and
+   * drops that grant too: a frame cannot tell the two apart.
+   */
   grant(key: string, grant: BrowserGrant): boolean {
     const session = this.keys.get(keyHash(key))?.session;
-    if (session === undefined) return false;
-    session.grants.push({
+    if (session === undefined || !isToolCallId(grant.toolCallId)) return false;
+    if (session.grants.delete(grant.toolCallId)) return false;
+    session.grants.set(grant.toolCallId, {
+      toolCallId: grant.toolCallId,
       tool: grant.tool,
       sig: grant.sig,
       origin: grant.origin,
       owner: grant.owner,
       ...(grant.helper === true ? { helper: true as const } : {}),
     });
-    if (session.grants.length > GRANTS_MAX) session.grants.splice(0, session.grants.length - GRANTS_MAX);
+    for (const id of session.grants.keys()) {
+      if (session.grants.size <= GRANTS_MAX) break;
+      session.grants.delete(id);
+    }
     return true;
   }
 
@@ -298,7 +314,7 @@ export class BrowserBroker {
   endOwner(key: string, owner: string): void {
     const session = this.keys.get(keyHash(key))?.session;
     if (session === undefined) return;
-    session.grants = session.grants.filter((g) => g.owner !== owner);
+    for (const [id, grant] of session.grants) if (grant.owner === owner) session.grants.delete(id);
     for (const [id, booking] of session.booked) if (booking.owner === owner) session.booked.delete(id);
     session.steps.delete(owner);
     session.stopped.delete(owner);
@@ -379,7 +395,7 @@ export class BrowserBroker {
     if (entry === undefined) return errorReply('off');
     const { session } = entry;
     if ('reserve' in ask) {
-      this.reserve(ask.key, session, ask.reserve, ask.call);
+      this.reserve(ask.key, session, ask.reserve, ask.toolCallId, ask.call);
       return null;
     }
     if ('drop' in ask) {
@@ -424,17 +440,18 @@ export class BrowserBroker {
   }
 
   /**
-   * Books `call` as `id`: it takes the oldest unused grant of that exact call, and the stop generation of its
-   * conversation now. No grant (or no live session), no booking: the call then answers `consent-needed` (or `off`).
+   * Books `call` as `id`: it takes the grant minted under `toolCallId` when that grant is for this exact call, and the
+   * stop generation of its conversation now. The grant is spent once a frame named its id, whatever call that frame
+   * holds. No such grant (or no live session), no booking: the call then answers `consent-needed` (or `off`).
    */
-  private reserve(key: string, session: KeySession, id: string, call: BrowserCall): void {
+  private reserve(key: string, session: KeySession, id: string, toolCallId: string, call: BrowserCall): void {
     if (session.booked.has(id)) return;
     const facts = this.facts(key);
     if (facts === null) return;
-    const sig = callSignature(call);
-    const at = session.grants.findIndex((g) => g.tool === call.tool && g.sig === sig);
-    if (at === -1) return;
-    const grant = session.grants.splice(at, 1)[0]!;
+    const grant = session.grants.get(toolCallId);
+    if (grant === undefined) return;
+    session.grants.delete(toolCallId);
+    if (grant.tool !== call.tool || grant.sig !== callSignature(call)) return;
     session.booked.set(id, {
       call,
       conv: facts.conv,

@@ -28,9 +28,11 @@ import {
   dropLine,
   isBookingId,
   isKeyText,
+  isToolCallId,
   readReplyLine,
   replyLine,
   reserveLine,
+  TOOL_CALL_ID_MAX_CHARS,
 } from '../src/chat/browser/broker-wire.js';
 import type * as Wire from '../src/chat/browser/broker-wire.js';
 import * as Main from '../src/chat/browser/main-wire.js';
@@ -373,17 +375,22 @@ describe('browser broker wire lines', () => {
   it('writes one booking line a host reads back as a canonical call, then a run or a drop line by its id', () => {
     const call = readBrowserArgs('browser_type', { ref: 'e3', text: 'usb c cable', press: 'Enter' })!;
     const id = 'b'.repeat(32);
-    const line = reserveLine(key, id, call);
+    const line = reserveLine(key, id, 'call_7', call);
     expect(line.endsWith('\n')).toBe(true);
     expect(line.indexOf('\n')).toBe(line.length - 1);
     const reserve = JSON.parse(line) as Wire.BrokerReserve;
-    expect(reserve).toEqual({ v: 1, key, reserve: id, request: call });
+    expect(reserve).toEqual({ v: 1, key, reserve: id, toolCallId: 'call_7', request: call });
     expect(exactBrowserCall(reserve.request)).toEqual(call);
     expect(JSON.parse(askLine(key, id)) as Wire.BrokerAsk).toEqual({ v: 1, key, run: id });
     expect(JSON.parse(dropLine(key, id)) as Wire.BrokerDrop).toEqual({ v: 1, key, drop: id });
     expect(isBookingId(id)).toBe(true);
     expect(isBookingId('B'.repeat(32))).toBe(false);
     expect(isBookingId('b'.repeat(31))).toBe(false);
+    expect(isToolCallId('call_7')).toBe(true);
+    expect(isToolCallId('x'.repeat(TOOL_CALL_ID_MAX_CHARS))).toBe(true);
+    expect(isToolCallId('x'.repeat(TOOL_CALL_ID_MAX_CHARS + 1))).toBe(false);
+    expect(isToolCallId('')).toBe(false);
+    expect(isToolCallId(7)).toBe(false);
   });
 
   it('reads a key only as 64 lowercase hex characters', () => {

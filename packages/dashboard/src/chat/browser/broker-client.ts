@@ -52,9 +52,9 @@ function tell(target: BrokerTarget, line: string): Promise<void> {
   });
 }
 
-/** Books `call` as `id`: the host binds its grant, owner and stop generation now. */
-export function reserveCall(target: BrokerTarget, id: string, call: BrowserCall): Promise<void> {
-  return tell(target, reserveLine(target.key, id, call));
+/** Books `call` as `id`: the host binds the grant the request `toolCallId` minted, when it is for this call. */
+export function reserveCall(target: BrokerTarget, id: string, toolCallId: string, call: BrowserCall): Promise<void> {
+  return tell(target, reserveLine(target.key, id, toolCallId, call));
 }
 
 /** Drops the booking `id`, so the grant bound to it covers nothing; a booking that is gone stays gone. */
@@ -62,15 +62,16 @@ export function dropCall(target: BrokerTarget, id: string): Promise<void> {
   return tell(target, dropLine(target.key, id));
 }
 
-/** One call at once: booked, then run. */
+/** One call at once: booked under the request `toolCallId`, then run. */
 export async function askBroker(
   target: BrokerTarget,
   call: BrowserCall,
+  toolCallId: string,
   signal?: AbortSignal,
   waitMs = CLIENT_WAIT_MS,
 ): Promise<BrokerReply> {
   const id = newBookingId();
-  await reserveCall(target, id, call);
+  await reserveCall(target, id, toolCallId, call);
   return runCall(target, id, signal, waitMs);
 }
 

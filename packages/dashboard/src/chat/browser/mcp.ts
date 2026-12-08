@@ -10,6 +10,8 @@ import type { BrokerReply } from './broker-wire.js';
 
 export const MAX_FRAME_BYTES = 1024 * 1024;
 export const SERVER_NAME = 'mlx_browser';
+/** The `_meta` key of a `tools/call` that names the tool call id of the permission request the agent sent for it. */
+export const TOOL_CALL_ID_META = 'x.ai/toolCallId';
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
 
 /** Subagents get no `_meta.rules`, so this line is all they know of the tools. */
@@ -18,8 +20,8 @@ export const SERVER_INSTRUCTIONS =
 
 export interface McpToolHost<Booking> {
   definitions(): readonly unknown[];
-  /** A `tools/call` frame arrived: called at once, before the call waits its turn. */
-  reserve(name: string, args: unknown): Booking;
+  /** A `tools/call` frame arrived: called at once, before the call waits its turn. `toolCallId`: null when unnamed. */
+  reserve(name: string, args: unknown, toolCallId: string | null): Booking;
   /** The call in its turn; `signal` aborts when the agent cancels it. */
   call(booking: Booking, signal: AbortSignal): Promise<BrokerReply>;
 }
@@ -51,13 +53,28 @@ function paramsOf(message: { params?: unknown }): Record<string, unknown> {
     : {};
 }
 
+/** `params._meta["x.ai/toolCallId"]` when it is text; null otherwise. */
+function toolCallIdOf(params: Record<string, unknown>): string | null {
+  const meta = params._meta;
+  if (typeof meta !== 'object' || meta === null || Array.isArray(meta)) return null;
+  const id = Object.hasOwn(meta, TOOL_CALL_ID_META) ? (meta as Record<string, unknown>)[TOOL_CALL_ID_META] : null;
+  return typeof id === 'string' ? id : null;
+}
+
 /** A parsed `tools/call` request, or null for any other frame: those run one at a time, in the order they arrive. */
-export function readToolCall(frame: unknown): { id: JsonRpcId; name: string; args: unknown } | null {
+export function readToolCall(
+  frame: unknown,
+): { id: JsonRpcId; name: string; args: unknown; toolCallId: string | null } | null {
   if (typeof frame !== 'object' || frame === null || Array.isArray(frame)) return null;
   const message = frame as { id?: unknown; method?: unknown; params?: unknown };
   if (message.method !== 'tools/call' || !isId(message.id)) return null;
   const params = paramsOf(message);
-  return { id: message.id, name: typeof params.name === 'string' ? params.name : '', args: params.arguments };
+  return {
+    id: message.id,
+    name: typeof params.name === 'string' ? params.name : '',
+    args: params.arguments,
+    toolCallId: toolCallIdOf(params),
+  };
 }
 
 /** The id of the request a `notifications/cancelled` frame cancels; null for any other frame. */
@@ -102,7 +119,7 @@ export async function answerFrame<Booking>(
       return result(id, { tools: tools.definitions() });
     case 'tools/call': {
       const name = typeof params.name === 'string' ? params.name : '';
-      const reply = await tools.call(booking ?? tools.reserve(name, params.arguments), signal);
+      const reply = await tools.call(booking ?? tools.reserve(name, params.arguments, toolCallIdOf(params)), signal);
       return result(id, { content: callContent(reply), isError: false });
     }
     default:
