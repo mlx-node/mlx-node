@@ -502,6 +502,8 @@ function heldCdp(
     shadowRoots?: string[];
     /** The page agent's read of the document it runs in; its address and title default to the fake page's. */
     read?: { html: string; text: string; url?: string; title?: string };
+    /** What a key as page events did. */
+    pageKey?: { done: string };
   } = {},
 ) {
   const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
@@ -547,6 +549,7 @@ function heldCdp(
       return id === null ? { result: { value: null } } : { result: { objectId: id } };
     }
     if (expression === '__mlx.keyStill()') return { result: { value: answers.keyStill ?? true } };
+    if (expression.startsWith('__mlx.pageKey(')) return { result: { value: answers.pageKey ?? { done: 'keys' } } };
     return { result: { value: null } };
   };
   const cdp: Cdp = {
@@ -1288,6 +1291,34 @@ describe('a key checks again right before it goes', () => {
       'keyUp',
     ]);
     expect(keyDone).toHaveBeenCalledWith('f-1');
+  });
+});
+
+describe('P-4: an Enter the page agent cannot send as the browser would is not reported as pressed', () => {
+  const refused = { done: 'refused' };
+
+  it('P-4: answers not-clickable with a fresh list, and no reason, to a press of Enter the page agent refused', async () => {
+    const { cdp } = heldCdp({ pageKey: refused });
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+    const reply = await driver.run(press, fakeControl({ next: 9 }));
+    expect(reply).toMatchObject({ ok: false, code: 'not-clickable', reason: null, walk: WALK });
+  });
+
+  it('P-4: types the text but leaves out an Enter the page agent refused', async () => {
+    const { cdp } = heldCdp({ pageKey: refused });
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const type: AgentTabOp = { kind: 'type', ref: 3, text: 'cats', press: 'Enter', origin: 'https://example.com' };
+    expect(await driver.run(type, fakeControl({ next: 9 }))).toMatchObject({ ok: true, page: { pressed: null } });
+  });
+
+  it('P-4: still answers Enter as pressed when the page agent submitted, or did nothing as the browser would', async () => {
+    for (const done of ['submit', 'none']) {
+      const { cdp } = heldCdp({ pageKey: { done } });
+      const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+      const type: AgentTabOp = { kind: 'type', ref: 3, text: 'cats', press: 'Enter', origin: 'https://example.com' };
+      expect(await driver.run(type, fakeControl({ next: 9 }))).toMatchObject({ ok: true, page: { pressed: 'Enter' } });
+    }
   });
 });
 

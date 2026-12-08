@@ -647,6 +647,64 @@ describe('page agent keys', () => {
     expect(submitted).toBe(1);
   });
 
+  /** A page whose form's submits are recorded with their submitter, and go nowhere. */
+  function form(html: string) {
+    const p = page(html);
+    const submits: Array<Element | null> = [];
+    p.q('form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      const submitter = (event as SubmitEvent).submitter;
+      submits.push(submitter === (p.q('form') as unknown as HTMLElement) ? null : submitter);
+    });
+    return { ...p, submits };
+  }
+
+  it("P-4: Enter in a field submits through the form's default button, so its formaction is the endpoint", () => {
+    const { agent, q, submits } = form(
+      '<form action="/publish" method="post"><input id="q"><button id="preview" formaction="/preview">Preview</button><button id="publish">Publish</button></form>',
+    );
+    const clicked: string[] = [];
+    q('#preview').addEventListener('click', () => clicked.push('preview'));
+    q('#q').focus();
+    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'submit' });
+    expect(submits).toEqual([q('#preview')]);
+    expect(clicked).toEqual(['preview']);
+    expect((submits[0] as HTMLButtonElement).formAction).toBe('https://example.com/preview');
+  });
+
+  it("P-4: Enter in a field submits nothing when the form's default button is disabled", () => {
+    const { agent, q, submits } = form(
+      '<form><input id="q"><button disabled>Send</button><button>Other</button></form>',
+    );
+    q('#q').focus();
+    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'none' });
+    expect(submits).toEqual([]);
+  });
+
+  it('P-4: Enter is refused in a form with two text fields and no submit button, and submits a form with one', () => {
+    const two = form(
+      '<form><input id="user"><input id="pass" type="password"><button type="button">Go</button></form>',
+    );
+    two.q('#user').focus();
+    expect(two.agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'refused' });
+    expect(two.submits).toEqual([]);
+    const one = form(
+      '<form><input id="q" type="search"><input type="checkbox"><button type="reset">Clear</button></form>',
+    );
+    one.q('#q').focus();
+    expect(one.agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'submit' });
+    expect(one.submits).toEqual([null]);
+  });
+
+  it('P-4: the default button is the first submit button the form owns, one outside it by its form attribute included', () => {
+    const { agent, q, submits } = form(
+      '<button form="f" id="outside">Outside</button><form id="f"><input id="q"><button id="inside">Inside</button></form>',
+    );
+    q('#q').focus();
+    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'submit' });
+    expect(submits).toEqual([q('#outside')]);
+  });
+
   it('sends key events to the focused element, and Enter clicks a focused button', () => {
     const { agent, q } = page('<button>Go</button>');
     const seen: string[] = [];

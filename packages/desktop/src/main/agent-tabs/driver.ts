@@ -729,8 +729,11 @@ export function createDriver(deps: DriverDeps): Driver {
     }
   }
 
-  /** Sends the key to the document of `hold`: null once it went, else why it did not. */
-  async function key(name: BrowserKey, hold: Hold, control: OpControl): Promise<AgentTabErrorCode | null> {
+  /**
+   * Sends the key to the document of `hold`: null once it went, else why it did not; `refused` when the page events
+   * could not send it the way the browser's own key would.
+   */
+  async function key(name: BrowserKey, hold: Hold, control: OpControl): Promise<AgentTabErrorCode | 'refused' | null> {
     if (realKeyAllowed(name)) {
       await cdp.ready();
       const id = await control.focus();
@@ -765,8 +768,10 @@ export function createDriver(deps: DriverDeps): Driver {
     if (why !== null) return why;
     acted(control);
     // Not `call`: a retry would press on whatever document replaced this one.
-    await evaluateIn(current.context, `__mlx.pageKey(${JSON.stringify(pageKeyOf(name))})`, { now: true });
-    return null;
+    const sent = (await evaluateIn(current.context, `__mlx.pageKey(${JSON.stringify(pageKeyOf(name))})`, {
+      now: true,
+    })) as { done?: unknown } | null;
+    return sent?.done === 'refused' ? 'refused' : null;
   }
 
   function target(ref: number, t: Target): { ref: number; role: string; name: string } {
@@ -1078,6 +1083,7 @@ export function createDriver(deps: DriverDeps): Driver {
     const at = navigations;
     const { doc } = await ensureWorld();
     const why = await key(name, { origin, doc, at }, control);
+    if (why === 'refused') return failWithList('not-clickable', null, from, control);
     if (why === 'not-clickable') return failWithList(why, KEY_ELSEWHERE_REASON, from, control);
     if (why === 'page-changed') return failWithList(why, null, from, control);
     if (why !== null) return fail(why, null, from);
