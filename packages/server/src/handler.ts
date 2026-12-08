@@ -72,6 +72,11 @@ export interface PublicModelEntry {
    * Omitted for models that do not support reasoning effort.
    */
   reasoning_efforts?: readonly ReasoningEffortOption[];
+  /** The model without its packaging; a paired Mac's model picker groups its rows by it. */
+  base?: string;
+  /** The build of that model, unique inside one base. */
+  variant?: string;
+  format?: 'gguf' | 'mlx';
   modality?: 'audio' | 'text';
   task?: 'asr' | 'tts' | 'rerank';
   capabilities?: Record<string, unknown>;

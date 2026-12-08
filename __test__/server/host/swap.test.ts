@@ -15,6 +15,7 @@ import { describe, expect, it, vi } from 'vite-plus/test';
 
 vi.mock('@mlx-node/core', () => ({ __internal__: { clearCache: () => {} } }));
 
+import { convertRemoteModelsPayload } from '../../../packages/desktop/src/remote/engine-proxy.js';
 import {
   chatCapability,
   withCapabilityModels,
@@ -462,6 +463,23 @@ describe('makeSwapController', () => {
     expect(windows()).toEqual([73696, 73696, 73696]);
     registry.unregister('a');
     expect(windows()).toEqual([262144, 262144, 262144]);
+  });
+
+  it('gives a paired Mac the base and build of each row, so its picker groups quants under one model', () => {
+    const reg = fakeRegistry();
+    const entries: DiscoveredModel[] = [
+      { ...discovered(['Qwen4-35B-A3B-UD-Q4_K_M'])[0]!, base: 'Qwen4-35B-A3B', variant: 'UD-Q4_K_M', format: 'gguf' },
+      { ...discovered(['Qwen4-35B-A3B-UD-Q6_K'])[0]!, base: 'Qwen4-35B-A3B', variant: 'UD-Q6_K', format: 'gguf' },
+      { ...discovered(['inkling-2-mini'])[0]!, base: 'Inkling-2-Mini', variant: 'NVFP4', format: 'mlx' },
+    ];
+    const ctrl = makeSwapController(entries, reg as unknown as ModelRegistry, vi.fn());
+
+    const remote = convertRemoteModelsPayload({ object: 'list', data: ctrl.listModels() }, 'studio');
+    expect(remote.map(({ name, base, variant, format }) => ({ name, base, variant, format }))).toEqual([
+      { name: 'Qwen4-35B-A3B-UD-Q4_K_M', base: 'Qwen4-35B-A3B', variant: 'UD-Q4_K_M', format: 'gguf' },
+      { name: 'Qwen4-35B-A3B-UD-Q6_K', base: 'Qwen4-35B-A3B', variant: 'UD-Q6_K', format: 'gguf' },
+      { name: 'inkling-2-mini', base: 'Inkling-2-Mini', variant: 'NVFP4', format: 'mlx' },
+    ]);
   });
 
   it('lists discovered entries in name order', () => {

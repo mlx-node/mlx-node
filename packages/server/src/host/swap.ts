@@ -363,6 +363,9 @@ export function makeSwapController(
         model_family: String(entry.modelType),
         supports_images: entry.supportsImages,
         max_request_bytes: ANTHROPIC_MAX_BODY_BYTES,
+        base: entry.base,
+        variant: entry.variant,
+        format: entry.format,
         ...(reasoningEfforts !== undefined ? { reasoning_efforts: reasoningEfforts } : {}),
       };
     });
