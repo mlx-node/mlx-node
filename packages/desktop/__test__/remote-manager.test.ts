@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import type {
   ApiCall,
   ApiResponse,
+  CloudflareAddressResponse,
   IncomingPairRequest,
   LiveEvent,
   OutgoingPairRequest,
@@ -47,8 +48,12 @@ import {
   type MdnsSocket,
 } from '../src/remote/mdns.js';
 import { createPqTlsServerOptions, loadOrCreateHostIdentity, PQ_TLS_GROUP } from '../src/remote/pq-tls.js';
+import { newRelayKey } from '../src/remote/relay/address.js';
+import { connectRelaySocket, type RelaySocketConnector } from '../src/remote/relay/connect.js';
 import { atomicWritePrivateFile, encodePairingCode, openRemoteStore, type SecretBox } from '../src/remote/store.js';
 import type { WsOptions } from '../src/remote/ws.js';
+import { createFakeCloudflare, FAKE_API_BASE } from './fixtures/cloudflare-api.js';
+import { startFakeRelay } from './fixtures/relay-harness.js';
 
 const NO_KEEPALIVE: WsOptions = { pingIntervalMs: 0, pongTimeoutMs: 0 };
 
@@ -101,6 +106,9 @@ async function makeTempDir(prefix = 'portato-remote-mgr-'): Promise<string> {
 function createTestSecretBox(keyByte = 0x5a): SecretBox {
   return {
     isAvailable(): boolean {
+      return true;
+    },
+    isOsBacked(): boolean {
       return true;
     },
     encrypt(plaintext: string): Buffer {
@@ -439,7 +447,7 @@ async function createPeerHarness(
     bindHost: '127.0.0.1',
     gatewayPortOverride: 0,
     deviceName: name,
-    hardwareLabel: `${name} Hardware`,
+    deviceKind: 'mac',
     mdnsSocketFactory: bus.createSocketFactory(),
     getLanAddresses: () => lanAddresses,
     mdnsGoodbyeDelayMs: 0,
@@ -569,7 +577,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
     expect(discovered.port).toBe(studioState.host.boundPort);
     expect(discovered.addresses).toEqual(['127.0.0.1']);
     expect(discovered.capabilities).toEqual(['inference', 'control']);
-    expect(discovered.hardware).toBe('Mac Studio Hardware');
+    expect(discovered.deviceKind).toBe('mac');
     expect(discovered.pairingOpen).toBe(false);
 
     // 3. Mac Studio starts pairing ('control') -> mDNS updates pairingOpen: true
@@ -663,6 +671,47 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
     });
     expect(studio.manager.getState().host.running).toBe(false);
     expect(studio.sharingEvents).toEqual([true, false]);
+  });
+
+  it("names the host's device kind: over mDNS, in the pair reply, and from a ping when the saved host has none", async () => {
+    const bus = createMockMdnsBus();
+    const spark = await createPeerHarness('Spark', bus, { deviceKind: 'rtx-spark' });
+    const air = await createPeerHarness('MacBook Air', bus);
+    expect(spark.manager.getState().deviceKind).toBe('rtx-spark');
+    expect(air.manager.getState().deviceKind).toBe('mac');
+
+    await spark.manager.handleAction({ action: 'update-host', payload: { mode: 'control', advertiseMdns: true } });
+    const sparkHostId = spark.manager.getState().host.hostId;
+    await waitFor(
+      () => air.manager.getState().discovered.some((p) => p.hostId === sparkHostId),
+      3_000,
+      'mDNS discovery of the RTX Spark',
+    );
+    expect(air.manager.getState().discovered.find((p) => p.hostId === sparkHostId)?.deviceKind).toBe('rtx-spark');
+
+    const started = await spark.manager.handleAction({ action: 'start-pairing', payload: { scope: 'control' } });
+    const { pairingCode } = (started as { ok: true; body: PairingSessionInfo }).body;
+    const paired = await air.manager.handleAction({ action: 'pair-host', payload: { pairingCode } });
+    expect(paired.ok).toBe(true);
+    expect((paired as { ok: true; body: SavedRemoteHost }).body.deviceKind).toBe('rtx-spark');
+    expect(air.manager.getState().savedHosts.find((h) => h.hostId === sparkHostId)?.deviceKind).toBe('rtx-spark');
+
+    // A host saved before it sent its kind: the next time it is nearby, the pinned ping fills the kind in.
+    await air.manager.dispose();
+    const configPath = join(air.remoteDir, 'config.json');
+    const config = JSON.parse(await readFile(configPath, 'utf8')) as { savedHosts: Array<Record<string, unknown>> };
+    for (const host of config.savedHosts) delete host.deviceKind;
+    await writeFile(configPath, JSON.stringify(config));
+    const airRestarted = await createPeerHarness('MacBook Air', bus, {
+      remoteDir: air.remoteDir,
+      secretBox: air.secretBox,
+    });
+    await waitFor(
+      () =>
+        airRestarted.manager.getState().savedHosts.find((h) => h.hostId === sparkHostId)?.deviceKind === 'rtx-spark',
+      3_000,
+      'saved host kind from the ping reply',
+    );
   });
 
   // =========================================================================
@@ -1226,7 +1275,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
     expect(restricted.manager.getState().host.error).toBeTruthy();
   });
 
-  it('dispatches all 15 local /api/remote/* routes accurately via dispatchLocalRemoteCall', async () => {
+  it('dispatches all 22 local /api/remote/* routes accurately via dispatchLocalRemoteCall', async () => {
     const seen: unknown[] = [];
     const fakeHandle = async (req: unknown): Promise<ApiResponse> => {
       seen.push(req);
@@ -1253,6 +1302,13 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       { method: 'POST', path: '/api/remote/hosts/manual', body: { name: 'Lab', url: 'http://127.0.0.1:8080' } },
       { method: 'DELETE', path: '/api/remote/hosts/host%2F1' },
       { method: 'POST', path: '/api/remote/connect', body: { mode: 'local' } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/set-up' },
+      { method: 'POST', path: '/api/remote/host/cloudflare/token', body: { token: 'cf-token' } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/sign-in' },
+      { method: 'POST', path: '/api/remote/host/cloudflare/retry' },
+      { method: 'POST', path: '/api/remote/host/cloudflare/cancel' },
+      { method: 'DELETE', path: '/api/remote/host/cloudflare' },
+      { method: 'GET', path: '/api/remote/host/cloudflare/address' },
     ];
 
     for (const call of calls) {
@@ -1276,6 +1332,13 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       { action: 'add-manual-host', payload: { name: 'Lab', url: 'http://127.0.0.1:8080' } },
       { action: 'forget-host', hostId: 'host/1' },
       { action: 'connect', payload: { mode: 'local' } },
+      { action: 'cloudflare-set-up' },
+      { action: 'cloudflare-set-up-token', token: 'cf-token' },
+      { action: 'cloudflare-sign-in' },
+      { action: 'cloudflare-retry' },
+      { action: 'cloudflare-cancel' },
+      { action: 'cloudflare-turn-off' },
+      { action: 'cloudflare-address' },
     ]);
 
     // Wrong method -> 405
@@ -4468,5 +4531,131 @@ describe("RemoteManager: a saved host follows its host's Name", () => {
     expect(connected.ok).toBe(true);
     expect(pings.calls).toEqual([]);
     expect(savedNameOf(air, manual.hostId)).toBe('Lab MLX Serve');
+  });
+});
+
+describe('RemoteManager: through Cloudflare', () => {
+  it('reconnects the relay when sharing is turned off and on again', async () => {
+    const api = createFakeCloudflare();
+    const relay = await startFakeRelay({ hostKey: newRelayKey(), accessKey: newRelayKey() });
+    cleanups.push(() => relay.close());
+    api.onUpload = (upload) => relay.setKeyHashes(upload);
+    const studio = await createPeerHarness('Mac Studio', createMockMdnsBus(), {
+      cloudflare: { fetch: api.fetch, apiBaseUrl: FAKE_API_BASE, env: {} },
+      relayConnectSocket: (o) =>
+        connectRelaySocket({ ...o, url: relay.url, allowInsecure: true, wsOptions: NO_KEEPALIVE }),
+    });
+    await startHostSharing(studio, 'control', false);
+    expect((await studio.manager.handleAction({ action: 'cloudflare-set-up-token', token: 'cf-api-token' })).ok).toBe(
+      true,
+    );
+    await waitFor(() => studio.manager.getState().cloudflare.status === 'ready', 5_000, 'the relay to connect');
+
+    expect((await studio.manager.handleAction({ action: 'update-host', payload: { mode: 'off' } })).ok).toBe(true);
+    expect(studio.manager.getState().cloudflare.status).toBe('sharing-off');
+    await waitFor(() => relay.socketCount('host') === 0, 3_000, 'the relay connection to close');
+
+    await startHostSharing(studio, 'inference', false);
+    await waitFor(() => studio.manager.getState().cloudflare.status === 'ready', 3_000, 'the relay to reconnect');
+    expect(relay.socketCount('host')).toBe(1);
+    expect(api.uploads).toHaveLength(1);
+  });
+
+  it('sets up the relay, pairs with a Cloudflare address, and runs both modes through it', async () => {
+    const api = createFakeCloudflare();
+    const relay = await startFakeRelay({ hostKey: newRelayKey(), accessKey: newRelayKey() });
+    cleanups.push(() => relay.close());
+    api.onUpload = (upload) => relay.setKeyHashes(upload);
+    const viaRelay: RelaySocketConnector = (o) =>
+      connectRelaySocket({ ...o, url: relay.url, allowInsecure: true, wsOptions: NO_KEEPALIVE });
+    const sidecar = await createMockSidecar({ authToken: 'studio-secret-xyz' });
+    const incoming: IncomingPairRequest[] = [];
+    // Two networks: the Air never sees the Studio over Bonjour.
+    const studio = await createPeerHarness('Mac Studio', createMockMdnsBus(), {
+      getInferenceTarget: () => ({ url: sidecar.url, authToken: sidecar.authToken }),
+      onPairRequest: (request) => incoming.push(request),
+      cloudflare: { fetch: api.fetch, apiBaseUrl: FAKE_API_BASE, env: {} },
+      relayConnectSocket: viaRelay,
+    });
+    const air = await createPeerHarness('MacBook Air', createMockMdnsBus(), {
+      cloudflare: { env: {} },
+      relayConnectSocket: viaRelay,
+    });
+    expect(studio.manager.getState().cloudflare.status).toBe('sharing-off');
+    const host = await startHostSharing(studio, 'control', false);
+    expect(studio.manager.getState().cloudflare.status).toBe('not-set-up');
+
+    expect((await studio.manager.handleAction({ action: 'cloudflare-address' })).ok).toBe(false);
+    const setUp = await studio.manager.handleAction({ action: 'cloudflare-set-up-token', token: 'cf-api-token' });
+    expect(setUp.ok).toBe(true);
+    await waitFor(() => studio.manager.getState().cloudflare.status === 'ready', 5_000, 'the relay to connect');
+    const addressRes = await studio.manager.handleAction({ action: 'cloudflare-address' });
+    const { address } = (addressRes as { ok: true; body: CloudflareAddressResponse }).body;
+    const relayUrl = address.slice(0, address.indexOf('/#'));
+    const relayHost = relayUrl.slice('https://'.length);
+    expect(studio.manager.getState().cloudflare.hostName).toBe(relayHost);
+
+    const requested = await air.manager.handleAction({
+      action: 'request-pair',
+      payload: { id: 'out-1', host: address },
+    });
+    expect(requested.ok).toBe(true);
+    expect(air.manager.getState().outgoingPair).toMatchObject({
+      hostId: host.hostId,
+      hostName: 'Mac Studio',
+      address: relayHost,
+      status: 'waiting',
+    });
+    expect(incoming[0]?.address).toBe('203.0.113.7 through Cloudflare');
+
+    const approved = await studio.manager.handleAction({
+      action: 'approve-pair-request',
+      id: incoming[0]!.id,
+      scope: 'control',
+    });
+    const session = (approved as { ok: true; body: PairingSessionInfo }).body;
+    await waitFor(() => air.manager.getState().outgoingPair?.status === 'approved', 5_000, 'the approval');
+    const paired = await air.manager.handleAction({
+      action: 'pair-host',
+      payload: { pin: session.pin, expectedShortCode: host.shortCode },
+    });
+    expect(paired.ok).toBe(true);
+    expect((paired as { ok: true; body: SavedRemoteHost }).body).toMatchObject({
+      hostId: host.hostId,
+      host: '',
+      port: 0,
+      relay: { url: relayUrl },
+    });
+
+    const control = await air.manager.handleAction({
+      action: 'connect',
+      payload: { mode: 'remote-control', hostId: host.hostId },
+    });
+    expect(control.ok).toBe(true);
+    expect(air.manager.getState().active).toMatchObject({ status: 'connected', hostAddress: relayHost });
+    expect(air.manager.getState().savedHosts[0]!.path).toBe('relay');
+    const rpc = createRpcClient(air.attachedRendererPorts.at(-1)!, { timeoutMs: 5_000 });
+    cleanups.push(() => rpc.close());
+    const hostRes = await rpc.call({ method: 'GET', path: '/api/host' });
+    expect(hostRes).toMatchObject({ ok: true, body: { host: 'Mac Studio', path: '/api/host' } });
+    await waitFor(() => studio.manager.getState().host.activeConnections === 1, 3_000, 'the control connection');
+
+    const engine = await air.manager.handleAction({
+      action: 'connect',
+      payload: { mode: 'remote-engine', hostId: host.hostId },
+    });
+    expect(engine.ok).toBe(true);
+    const snap = air.manager.getRemoteEngineSnapshot()!;
+    const models = await httpRequest(`${snap.localUrl!}/v1/models`, {
+      headers: { Authorization: `Bearer ${snap.localToken!}` },
+    });
+    expect(models.status).toBe(200);
+    expect((JSON.parse(models.body) as { data: unknown[] }).data).toHaveLength(2);
+
+    await air.manager.handleAction({ action: 'connect', payload: { mode: 'local' } });
+    const off = await studio.manager.handleAction({ action: 'cloudflare-turn-off' });
+    expect(off.ok).toBe(true);
+    expect(api.scripts.size).toBe(0);
+    expect(studio.manager.getState().cloudflare).toMatchObject({ status: 'not-set-up', setUp: false });
   });
 });

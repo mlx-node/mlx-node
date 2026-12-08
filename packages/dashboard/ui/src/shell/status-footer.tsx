@@ -5,6 +5,7 @@ import { LiveDot, type LiveDotProps } from '../components/arc-x/live-dot/live-do
 import { LiveLabel } from '../components/arc-x/live-label/live-label';
 import { SwapText } from '../components/arc-x/swap-text/swap-text';
 import { Tooltip } from '../components/arc/tooltip/tooltip';
+import { activeHostName } from '../lib/remote';
 import styles from './sidebar.module.css';
 import type { ShellStatus } from './use-shell-status';
 
@@ -20,9 +21,10 @@ export interface FooterLine {
 /** What the footer says for a shell status. */
 export function footerLine(status: ShellStatus): FooterLine {
   if (!status.connected) return { tone: 'warning', pulse: false, working: false, line1: 'Reconnecting…', line2: null };
-  const activeRemote = status.remote?.available === true ? status.remote.active : null;
-  if (activeRemote?.mode === 'remote-engine') {
-    const hostName = activeRemote.hostName ?? activeRemote.hostAddress ?? 'Remote Mac';
+  const remote = status.remote?.available === true ? status.remote : null;
+  const activeRemote = remote?.active ?? null;
+  if (remote !== null && activeRemote?.mode === 'remote-engine') {
+    const hostName = activeHostName(remote);
     switch (activeRemote.status) {
       case 'connected':
         return { tone: 'success', pulse: true, working: false, line1: 'Remote engine', line2: hostName };

@@ -5,6 +5,7 @@
  */
 
 import { noBody } from '../../chat/route-input.js';
+import { deviceKindNoun } from '../../remote/types.js';
 import { requireBody, type ApiRequest, type EngineAction, type MainApiContext } from '../context.js';
 import { ApiError } from '../errors.js';
 
@@ -20,10 +21,11 @@ function request(
   if (ctx.engineControl === undefined) {
     throw new ApiError('E_UNAVAILABLE', 'Only the Portato app can start or stop its engine.', NO_ENGINE_CONTROL);
   }
-  if (action === 'start' && ctx.remoteFeed?.current()?.active.mode === 'remote-engine') {
+  const remote = ctx.remoteFeed?.current() ?? null;
+  if (action === 'start' && remote?.active.mode === 'remote-engine') {
     throw new ApiError(
       'E_CONFLICT',
-      'Local engine cannot be started while using a remote engine. Switch to This Mac first.',
+      `Local engine cannot be started while using a remote engine. Switch to This ${deviceKindNoun(remote.deviceKind)} first.`,
       REMOTE_ENGINE_ACTIVE,
     );
   }

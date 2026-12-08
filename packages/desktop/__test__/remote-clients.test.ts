@@ -15,7 +15,11 @@ import {
 } from '@mlx-node/server/host/desktop-endpoint';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
-import type { RemoteConnectionStatus, RemoteState } from '../../dashboard/src/remote/types.js';
+import {
+  DEFAULT_CLOUDFLARE_STATE,
+  type RemoteConnectionStatus,
+  type RemoteState,
+} from '../../dashboard/src/remote/types.js';
 import { createRpcClient } from '../../dashboard/src/rpc/client.js';
 import { serveRuntimeOverPort, type RpcRuntime } from '../../dashboard/src/rpc/host.js';
 import { bindEventTargetPort } from '../../dashboard/src/rpc/port.js';
@@ -138,6 +142,7 @@ function makeSampleRemoteState(overrides: Partial<RemoteState> = {}): RemoteStat
   const base: RemoteState = {
     available: true,
     isRemoteSession: true,
+    deviceKind: 'mac',
     host: {
       mode: 'off',
       running: false,
@@ -171,6 +176,7 @@ function makeSampleRemoteState(overrides: Partial<RemoteState> = {}): RemoteStat
     savedHosts: [],
     discovering: false,
     outgoingPair: null,
+    cloudflare: { ...DEFAULT_CLOUDFLARE_STATE },
   };
   return { ...base, ...overrides };
 }

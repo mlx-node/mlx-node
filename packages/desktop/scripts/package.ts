@@ -23,6 +23,7 @@ import { packager } from '@electron/packager';
 
 import { APP_NAME } from '../src/app-name.js';
 import { APP_ID } from '../src/app-name.js';
+import { bundleCloudflareClient, bundledCloudflareClientLine } from '../src/cloudflare-client.js';
 import { bundleGoogleClient, bundledGoogleClientLine } from '../src/google-client.js';
 import { maxOsVersion, parseMinOs } from './min-os.js';
 import {
@@ -222,6 +223,8 @@ rmSync(join(resources, 'web'), { recursive: true, force: true });
 // Gmail's Google client, from this build's env. Never printed. Without it the app still ships, and Gmail reads as
 // unavailable in this build. Written before signing, so the signature covers it.
 console.log(bundledGoogleClientLine(bundleGoogleClient(resources, process.env)));
+// Portato's Cloudflare OAuth client id, the same way. Without it Remote over Cloudflare asks for an API token.
+console.log(bundledCloudflareClientLine(bundleCloudflareClient(resources, process.env)));
 
 console.log(`addon will load from: ${bundledAddonPath(resources)}`);
 

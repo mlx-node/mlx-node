@@ -9,12 +9,18 @@ import { useCallback, useEffect, useSyncExternalStore } from 'react';
 
 import {
   DEFAULT_REMOTE_PORT,
+  deviceKindLabel,
+  deviceKindNoun,
   isRemoteState,
   PQ_TLS_GROUP,
   type ActiveConnectionMode,
   type ActiveRemoteConnection,
   type AddManualServerRequest,
+  type CloudflareAddressResponse,
+  type CloudflareState,
+  type CloudflareStatus,
   type ConnectRemoteRequest,
+  type DeviceKind,
   type DiscoveredPeer,
   type HostSharingMode,
   type IncomingPairRequest,
@@ -43,12 +49,18 @@ import { useJson } from './use-api';
 
 export {
   DEFAULT_REMOTE_PORT,
+  deviceKindLabel,
+  deviceKindNoun,
   isRemoteState,
   PQ_TLS_GROUP,
   type ActiveConnectionMode,
   type ActiveRemoteConnection,
   type AddManualServerRequest,
+  type CloudflareAddressResponse,
+  type CloudflareState,
+  type CloudflareStatus,
   type ConnectRemoteRequest,
+  type DeviceKind,
   type DiscoveredPeer,
   type HostSharingMode,
   type IncomingPairRequest,
@@ -173,9 +185,21 @@ setRemoteLiveListener((state) => {
   setAuthoritative(state, getConnectionGeneration());
 });
 
-/** Synchronous check for whether the current session is controlling a remote Mac. */
+/** Synchronous check for whether the current session is controlling a remote host. */
 export function isRemoteControlSession(): boolean {
   return currentRemoteState()?.isRemoteSession ?? false;
+}
+
+/** The kind of the saved host in use, once it has told this device. */
+export function activeHostKind(remote: RemoteState): DeviceKind | undefined {
+  const { hostId } = remote.active;
+  return hostId === null ? undefined : remote.savedHosts.find((host) => host.hostId === hostId)?.deviceKind;
+}
+
+/** The host in use by name, by address, or as `Remote Mac`, `Remote RTX Spark`, `Remote device`. */
+export function activeHostName(remote: RemoteState): string {
+  const { active } = remote;
+  return active.hostName ?? active.hostAddress ?? `Remote ${deviceKindNoun(activeHostKind(remote))}`;
 }
 
 export interface UseRemoteStateResult {
@@ -329,6 +353,41 @@ export function connectRemoteHost(payload: ConnectRemoteRequest): Promise<Remote
   return mutateRemote<RemoteState>('POST', '/remote/connect', payload);
 }
 
+/** `POST /api/remote/host/cloudflare/set-up`: answers once the browser is open; the rest arrives as state. */
+export function setUpCloudflare(): Promise<RemoteState> {
+  return mutateRemote<RemoteState>('POST', '/remote/host/cloudflare/set-up');
+}
+
+/** `POST /api/remote/host/cloudflare/token`: answers once the relay is deployed, or fails with the reason. */
+export function setUpCloudflareWithToken(token: string): Promise<RemoteState> {
+  return mutateRemote<RemoteState>('POST', '/remote/host/cloudflare/token', { token });
+}
+
+/** `POST /api/remote/host/cloudflare/sign-in`: like set-up, for a relay whose sign-in expired. */
+export function signInToCloudflare(): Promise<RemoteState> {
+  return mutateRemote<RemoteState>('POST', '/remote/host/cloudflare/sign-in');
+}
+
+/** `POST /api/remote/host/cloudflare/retry`: deploys the relay again with the saved sign-in. */
+export function retryCloudflare(): Promise<RemoteState> {
+  return mutateRemote<RemoteState>('POST', '/remote/host/cloudflare/retry');
+}
+
+/** `POST /api/remote/host/cloudflare/cancel`: stops waiting for the browser. */
+export function cancelCloudflare(): Promise<RemoteState> {
+  return mutateRemote<RemoteState>('POST', '/remote/host/cloudflare/cancel');
+}
+
+/** `DELETE /api/remote/host/cloudflare`: deletes the relay from the Cloudflare account and forgets the sign-in. */
+export function turnOffCloudflare(): Promise<RemoteState> {
+  return mutateRemote<RemoteState>('DELETE', '/remote/host/cloudflare');
+}
+
+/** `GET /api/remote/host/cloudflare/address`: the address to share; it holds the relay's access key. */
+export function getCloudflareAddress(): Promise<CloudflareAddressResponse> {
+  return getJson<CloudflareAddressResponse>('/remote/host/cloudflare/address');
+}
+
 /** `GET /api/remote/fs` */
 export function listRemoteDirectoryApi(dirPath?: string, showHidden = false): Promise<RemoteFsListResponse> {
   const params = new URLSearchParams();
@@ -423,4 +482,166 @@ export function safeRemoteLeavePath(pathname: string, search: string): string | 
   if (pathname.startsWith('/sessions/')) return '/sessions';
   if (pathname === '/chat' && search.length > 0) return '/chat';
   return null;
+}
+
+export type CloudflareLineTone = 'quiet' | 'live' | 'warning' | 'error';
+
+/**
+ * What the Cloudflare row's button does. `via` says how to sign in: `browser`, or `token` (the API token dialog)
+ * when this build has no OAuth client or the relay was set up with a token.
+ */
+export type CloudflareRowAction =
+  | { kind: 'set-up'; label: 'Set up' | 'Try again'; via: 'browser' | 'token'; disabled: boolean }
+  | { kind: 'cancel'; label: 'Cancel' }
+  | { kind: 'copy-address'; label: 'Copy address' }
+  | { kind: 'sign-in'; label: 'Sign in'; via: 'browser' | 'token' }
+  | { kind: 'retry'; label: 'Try again' };
+
+export interface CloudflareRowView {
+  line: { text: string; tone: CloudflareLineTone };
+  action: CloudflareRowAction | null;
+  /** For ConnectorRow `progress`: null hides the hairline. */
+  progress: number | null;
+  /** "Turn off" (ConnectorRemove) applies. */
+  canTurnOff: boolean;
+  /** Ready details (ConnectorChecks); empty unless ready. */
+  details: string[];
+}
+
+export const CLOUDFLARE_PATH_TEXT = 'Connected through Cloudflare';
+
+/** `HH:MM` in local time, e.g. 08:00 for 00:00 UTC in UTC+8. */
+export function formatLocalClock(ms: number): string {
+  const date = new Date(ms);
+  const pad = (n: number): string => (n < 10 ? `0${n}` : String(n));
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/** The line, button, and hairline for the host's Cloudflare row; `self` is this device. */
+export function cloudflareRowView(state: CloudflareState, self: DeviceKind): CloudflareRowView {
+  const via: 'browser' | 'token' = state.oauthAvailable && state.auth !== 'token' ? 'browser' : 'token';
+  const busy = state.status === 'browser' || state.status === 'deploying';
+  const view = (
+    text: string,
+    tone: CloudflareLineTone,
+    action: CloudflareRowAction | null,
+    details: string[] = [],
+  ): CloudflareRowView => ({
+    line: { text, tone },
+    action,
+    progress: state.progress,
+    canTurnOff: state.setUp && !busy,
+    details,
+  });
+  switch (state.status) {
+    case 'sharing-off':
+      return view('Pick a sharing mode first.', 'quiet', { kind: 'set-up', label: 'Set up', via, disabled: true });
+    case 'not-set-up':
+      return view(`Use your free Cloudflare account to reach this ${deviceKindNoun(self)} away from home.`, 'quiet', {
+        kind: 'set-up',
+        label: 'Set up',
+        via,
+        disabled: false,
+      });
+    case 'browser':
+      return view('Finish in your browser', 'live', { kind: 'cancel', label: 'Cancel' });
+    case 'deploying':
+      return view('Deploying the relay', 'live', null);
+    case 'connecting':
+      return view('Connecting', 'live', null);
+    case 'warming':
+      return view('Cloudflare is setting up your address. This can take a few minutes.', 'live', null);
+    case 'ready':
+      return view(
+        state.hostName === null ? 'Ready' : `Ready · ${state.hostName}`,
+        'quiet',
+        { kind: 'copy-address', label: 'Copy address' },
+        [
+          state.accountName === null
+            ? 'Runs in your Cloudflare account'
+            : `Runs in your Cloudflare account (${state.accountName})`,
+          'Cloudflare carries only encrypted data',
+          'Paired devices use it on their own when they are away from your network',
+        ],
+      );
+    case 'reconnecting':
+      return view('Reconnecting to Cloudflare', 'live', null);
+    case 'limit':
+      return view(
+        state.limitResetsAt === null
+          ? "Cloudflare's free daily limit is used up."
+          : `Cloudflare's free daily limit is used up. It resets at ${formatLocalClock(state.limitResetsAt)}.`,
+        'warning',
+        null,
+      );
+    case 'needs-sign-in':
+      return view('Sign in to Cloudflare again to update the relay.', 'warning', {
+        kind: 'sign-in',
+        label: 'Sign in',
+        via,
+      });
+    case 'error':
+      return view(
+        state.error ?? 'Cloudflare setup did not finish.',
+        'error',
+        state.setUp
+          ? { kind: 'retry', label: 'Try again' }
+          : { kind: 'set-up', label: 'Try again', via, disabled: false },
+      );
+  }
+}
+
+/** The quiet line for a saved host while this Mac reaches it through its Cloudflare relay; null otherwise. */
+export function savedHostPathLine(host: SavedRemoteHost): string | null {
+  return host.path === 'relay' ? CLOUDFLARE_PATH_TEXT : null;
+}
+
+const CLOUDFLARE_KEY_CHARS = 43;
+const WORKERS_DEV_SUFFIX = '.workers.dev';
+
+function isBase64UrlKey(text: string): boolean {
+  if (text.length !== CLOUDFLARE_KEY_CHARS) return false;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    const ok =
+      (code >= 0x30 && code <= 0x39) ||
+      (code >= 0x41 && code <= 0x5a) ||
+      (code >= 0x61 && code <= 0x7a) ||
+      code === 0x2d ||
+      code === 0x5f;
+    if (!ok) return false;
+  }
+  return true;
+}
+
+/**
+ * True when the pair dialog's Address holds a Cloudflare address (`https://<name>.workers.dev/#k=<key>`), so the Port
+ * field has no use. The other Mac checks it fully; a local `http://localhost` relay only works in a dev build.
+ */
+export function isCloudflareAddress(text: string): boolean {
+  const trimmed = text.trim();
+  const hashAt = trimmed.indexOf('#');
+  if (hashAt === -1 || !trimmed.startsWith('k=', hashAt + 1)) return false;
+  if (!isBase64UrlKey(trimmed.slice(hashAt + 3))) return false;
+  let url: URL;
+  try {
+    url = new URL(trimmed.slice(0, hashAt));
+  } catch {
+    return false;
+  }
+  if (url.pathname !== '/' || url.search !== '' || url.username !== '' || url.password !== '') return false;
+  if (url.protocol === 'https:') return url.hostname.endsWith(WORKERS_DEV_SUFFIX);
+  return url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1');
+}
+
+/**
+ * The relay's name to show (`<script>.<subdomain>.workers.dev`) for a relay URL or a Cloudflare address. The access
+ * key in the address never shows; text that is not a URL gives ''.
+ */
+export function relayHostName(urlOrAddress: string): string {
+  try {
+    return new URL(urlOrAddress.trim()).host;
+  } catch {
+    return '';
+  }
 }

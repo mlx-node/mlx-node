@@ -1,0 +1,197 @@
+/**
+ * A stand-in for the parts of Cloudflare's REST API and OAuth endpoints the relay setup calls. It keeps one account
+ * with an optional workers.dev name and the scripts uploaded to it, and records every call.
+ */
+
+import {
+  CLOUDFLARE_REVOKE_ENDPOINT,
+  CLOUDFLARE_TOKEN_ENDPOINT,
+} from '../../src/remote/cloudflare/oauth.js';
+
+// The relay harness swaps the global Response for one that allows status 101 while it runs.
+const NodeResponse = globalThis.Response;
+
+export const FAKE_API_BASE = 'https://api.test/client/v4';
+export const FAKE_ACCOUNT = { id: 'acc0123', name: "Alice's account" };
+
+export interface FakeUpload {
+  scriptName: string;
+  withMigration: boolean;
+  hostKeySha256: string;
+  accessKeySha256: string;
+  compatibilityDate: string;
+  source: string;
+}
+
+export interface FakeCall {
+  method: string;
+  /** Path after the API base, or the OAuth endpoint URL. */
+  path: string;
+  authorization: string | null;
+  form: URLSearchParams | null;
+}
+
+export interface FakeCloudflare {
+  fetch: typeof fetch;
+  calls: FakeCall[];
+  uploads: FakeUpload[];
+  subdomain: string | null;
+  takenSubdomains: Set<string>;
+  /** Scripts in the account, by name; true when their Durable Object migration is applied. */
+  scripts: Map<string, boolean>;
+  enabled: Set<string>;
+  /** Answers the next call whose `METHOD path` starts with `prefix` with this status and error codes. */
+  failNext(prefix: string, status: number, codes: number[]): void;
+  /** The token endpoint answers its next call with HTTP 400 and this OAuth `error`. */
+  failNextToken(error: string): void;
+  /** Holds the next call whose `METHOD path` starts with `prefix` until `release()`; `reached` settles when it arrives. */
+  holdNext(prefix: string): { reached: Promise<void>; release: () => void };
+  /** Runs before an upload is answered; a test points its relay at the new key hashes here. */
+  onUpload: ((upload: FakeUpload) => void | Promise<void>) | null;
+  /** What the token endpoint answers next (a code exchange or a refresh). */
+  tokens: { access_token: string; refresh_token?: string; expires_in?: number };
+}
+
+function envelope(result: unknown): Response {
+  return new NodeResponse(JSON.stringify({ success: true, errors: [], messages: [], result }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+function failure(status: number, codes: number[]): Response {
+  return new NodeResponse(
+    JSON.stringify({ success: false, errors: codes.map((code) => ({ code, message: `error ${code}` })), result: null }),
+    { status, headers: { 'content-type': 'application/json' } },
+  );
+}
+
+function headerOf(init: RequestInit | undefined, name: string): string | null {
+  const headers = init?.headers;
+  if (headers === undefined) return null;
+  if (headers instanceof Headers) return headers.get(name);
+  if (Array.isArray(headers)) return headers.find(([key]) => key.toLowerCase() === name.toLowerCase())?.[1] ?? null;
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === name.toLowerCase()) return value;
+  }
+  return null;
+}
+
+interface UploadMetadata {
+  compatibility_date: string;
+  bindings: Array<{ type: string; name: string; text?: string }>;
+  migrations?: unknown;
+}
+
+export function createFakeCloudflare(): FakeCloudflare {
+  const failures: Array<{ prefix: string; status: number; codes: number[] }> = [];
+  const tokenErrors: string[] = [];
+  const holds: Array<{ prefix: string; arrive: () => void; released: Promise<void> }> = [];
+
+  const fake: FakeCloudflare = {
+    calls: [],
+    uploads: [],
+    subdomain: null,
+    takenSubdomains: new Set(),
+    scripts: new Map(),
+    enabled: new Set(),
+    onUpload: null,
+    tokens: { access_token: 'oauth-access-1', refresh_token: 'oauth-refresh-1', expires_in: 3600 },
+    failNext(prefix, status, codes) {
+      failures.push({ prefix, status, codes });
+    },
+    failNextToken(error) {
+      tokenErrors.push(error);
+    },
+    holdNext(prefix) {
+      let arrive!: () => void;
+      let release!: () => void;
+      const reached = new Promise<void>((resolve) => (arrive = resolve));
+      const released = new Promise<void>((resolve) => (release = resolve));
+      holds.push({ prefix, arrive, released });
+      return { reached, release };
+    },
+    fetch: async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const method = init?.method ?? 'GET';
+      const isOAuth = url === CLOUDFLARE_TOKEN_ENDPOINT || url === CLOUDFLARE_REVOKE_ENDPOINT;
+      const path = isOAuth ? url : url.slice(FAKE_API_BASE.length);
+      const form = isOAuth && typeof init?.body === 'string' ? new URLSearchParams(init.body) : null;
+      fake.calls.push({ method, path, authorization: headerOf(init, 'authorization'), form });
+
+      const key = `${method} ${path}`;
+      const holdAt = holds.findIndex((entry) => key.startsWith(entry.prefix));
+      if (holdAt !== -1) {
+        const [hold] = holds.splice(holdAt, 1);
+        hold!.arrive();
+        await hold!.released;
+      }
+      const failAt = failures.findIndex((entry) => key.startsWith(entry.prefix));
+      if (failAt !== -1) {
+        const [entry] = failures.splice(failAt, 1);
+        return failure(entry!.status, entry!.codes);
+      }
+
+      if (url === CLOUDFLARE_TOKEN_ENDPOINT) {
+        const error = tokenErrors.shift();
+        if (error !== undefined) return new NodeResponse(JSON.stringify({ error }), { status: 400 });
+        return new NodeResponse(JSON.stringify({ token_type: 'bearer', ...fake.tokens }), { status: 200 });
+      }
+      if (url === CLOUDFLARE_REVOKE_ENDPOINT) return new NodeResponse('', { status: 200 });
+      if (!url.startsWith(FAKE_API_BASE)) return new NodeResponse('not here', { status: 404 });
+
+      const account = `/accounts/${FAKE_ACCOUNT.id}`;
+      if (method === 'GET' && path.startsWith('/accounts?')) return envelope([FAKE_ACCOUNT]);
+      if (path === `${account}/workers/subdomain`) {
+        if (method === 'GET') {
+          return fake.subdomain === null ? failure(404, [10007]) : envelope({ subdomain: fake.subdomain });
+        }
+        if (method === 'PUT') {
+          const name = (JSON.parse(init?.body as string) as { subdomain: string }).subdomain;
+          if (fake.takenSubdomains.has(name)) return failure(400, [10031]);
+          fake.subdomain = name;
+          return envelope({ subdomain: name });
+        }
+      }
+      const scriptsPrefix = `${account}/workers/scripts/`;
+      if (path.startsWith(scriptsPrefix)) {
+        const rest = path.slice(scriptsPrefix.length);
+        const query = rest.indexOf('?');
+        const tail = query === -1 ? rest : rest.slice(0, query);
+        const slash = tail.indexOf('/');
+        const scriptName = slash === -1 ? tail : tail.slice(0, slash);
+        const sub = slash === -1 ? '' : tail.slice(slash + 1);
+        if (method === 'PUT' && sub === '') {
+          const body = init?.body as FormData;
+          const metadata = JSON.parse(body.get('metadata') as string) as UploadMetadata;
+          const secret = (name: string): string => metadata.bindings.find((b) => b.name === name)?.text ?? '';
+          const module = body.get('relay.mjs') as Blob;
+          const upload: FakeUpload = {
+            scriptName,
+            withMigration: metadata.migrations !== undefined,
+            hostKeySha256: secret('HOST_KEY_SHA256'),
+            accessKeySha256: secret('ACCESS_KEY_SHA256'),
+            compatibilityDate: metadata.compatibility_date,
+            source: await module.text(),
+          };
+          if (upload.withMigration && fake.scripts.get(scriptName) === true) return failure(412, [10079]);
+          fake.uploads.push(upload);
+          fake.scripts.set(scriptName, upload.withMigration || fake.scripts.get(scriptName) === true);
+          await fake.onUpload?.(upload);
+          return envelope({ id: scriptName });
+        }
+        if (method === 'POST' && sub === 'subdomain') {
+          fake.enabled.add(scriptName);
+          return envelope({ enabled: true });
+        }
+        if (method === 'DELETE' && sub === '') {
+          if (!fake.scripts.delete(scriptName)) return failure(404, [10007]);
+          fake.enabled.delete(scriptName);
+          return envelope(null);
+        }
+      }
+      return failure(400, [10999]);
+    },
+  };
+  return fake;
+}

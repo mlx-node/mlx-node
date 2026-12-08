@@ -245,9 +245,17 @@ export type RemoteActionName =
   | 'forget-host'
   | 'connect'
   | 'remote-engine-live'
-  | 'remote-engine-series';
+  | 'remote-engine-series'
+  | 'cloudflare-set-up'
+  | 'cloudflare-set-up-token'
+  | 'cloudflare-sign-in'
+  | 'cloudflare-retry'
+  | 'cloudflare-cancel'
+  | 'cloudflare-turn-off'
+  | 'cloudflare-address';
 
 const REMOTE_CALL_ID_MAX_CHARS = 128;
+const CLOUDFLARE_TOKEN_MAX_CHARS = 512;
 const REMOTE_ENTITY_ID_MAX_CHARS = 256;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -358,7 +366,20 @@ function isValidRemoteActionRequest(value: unknown): value is Record<string, unk
     case 'get-state':
     case 'cancel-pairing':
     case 'discover':
+    case 'cloudflare-set-up':
+    case 'cloudflare-sign-in':
+    case 'cloudflare-retry':
+    case 'cloudflare-cancel':
+    case 'cloudflare-turn-off':
+    case 'cloudflare-address':
       return keys === 1;
+    case 'cloudflare-set-up-token':
+      return (
+        keys === 2 &&
+        typeof value.token === 'string' &&
+        value.token.length > 0 &&
+        value.token.length <= CLOUDFLARE_TOKEN_MAX_CHARS
+      );
     case 'cancel-pair-request':
     case 'clear-pair-request':
       return keys === 2 && isValidRemoteEntityId(value.id);

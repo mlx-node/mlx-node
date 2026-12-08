@@ -39,7 +39,7 @@ const MAX_ID_CHARS = 256;
 const PIN_PATTERN = /^\d{6}$/;
 const SHORT_CODE_PATTERN = /^[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}$/;
 const MISSING_VERIFICATION_CODE_MESSAGE =
-  'Verification code (XXXX-XXXX) shown on the host Mac is required to pair safely.';
+  'Verification code (XXXX-XXXX) shown on the other device is required to pair safely.';
 
 function normalizeShortCode(raw: string): string | null {
   const trimmed = raw.trim().toUpperCase();
@@ -411,6 +411,63 @@ export async function handleRemoteConnect(ctx: RemoteApiContext, req: ApiRequest
   return unwrapRemoteResult(await requireRemoteControl(ctx)({ action: 'connect', payload }));
 }
 
+const MAX_CLOUDFLARE_TOKEN_CHARS = 512;
+
+function readCloudflareTokenBody(body: unknown): string {
+  const record = assertObjectBody(body, ['token']);
+  if (typeof record.token !== 'string') throw ApiError.badRequest('Field "token" must be a string.');
+  const token = record.token.trim();
+  let printable = token.length > 0 && token.length <= MAX_CLOUDFLARE_TOKEN_CHARS;
+  for (let i = 0; printable && i < token.length; i++) {
+    const code = token.charCodeAt(i);
+    printable = code > 0x20 && code < 0x7f;
+  }
+  if (!printable) throw ApiError.badRequest('Paste the whole Cloudflare API token.');
+  return token;
+}
+
+/** `POST /api/remote/host/cloudflare/set-up`: sign in to Cloudflare in the browser, then deploy the relay. */
+export async function handleRemoteCloudflareSetUp(ctx: RemoteApiContext, req: ApiRequest): Promise<unknown> {
+  noBody(requireBody(req));
+  return unwrapRemoteResult(await requireRemoteControl(ctx)({ action: 'cloudflare-set-up' }));
+}
+
+/** `POST /api/remote/host/cloudflare/token` */
+export async function handleRemoteCloudflareToken(ctx: RemoteApiContext, req: ApiRequest): Promise<unknown> {
+  const token = readCloudflareTokenBody(requireBody(req));
+  return unwrapRemoteResult(await requireRemoteControl(ctx)({ action: 'cloudflare-set-up-token', token }));
+}
+
+/** `POST /api/remote/host/cloudflare/sign-in` */
+export async function handleRemoteCloudflareSignIn(ctx: RemoteApiContext, req: ApiRequest): Promise<unknown> {
+  noBody(requireBody(req));
+  return unwrapRemoteResult(await requireRemoteControl(ctx)({ action: 'cloudflare-sign-in' }));
+}
+
+/** `POST /api/remote/host/cloudflare/retry` */
+export async function handleRemoteCloudflareRetry(ctx: RemoteApiContext, req: ApiRequest): Promise<unknown> {
+  noBody(requireBody(req));
+  return unwrapRemoteResult(await requireRemoteControl(ctx)({ action: 'cloudflare-retry' }));
+}
+
+/** `POST /api/remote/host/cloudflare/cancel` */
+export async function handleRemoteCloudflareCancel(ctx: RemoteApiContext, req: ApiRequest): Promise<unknown> {
+  noBody(requireBody(req));
+  return unwrapRemoteResult(await requireRemoteControl(ctx)({ action: 'cloudflare-cancel' }));
+}
+
+/** `DELETE /api/remote/host/cloudflare` */
+export async function handleRemoteCloudflareTurnOff(ctx: RemoteApiContext, req: ApiRequest): Promise<unknown> {
+  noBody(requireBody(req));
+  return unwrapRemoteResult(await requireRemoteControl(ctx)({ action: 'cloudflare-turn-off' }));
+}
+
+/** `GET /api/remote/host/cloudflare/address` */
+export async function handleRemoteCloudflareAddress(ctx: RemoteApiContext, req: ApiRequest): Promise<unknown> {
+  noBody(requireBody(req));
+  return unwrapRemoteResult(await requireRemoteControl(ctx)({ action: 'cloudflare-address' }));
+}
+
 /** `GET /api/remote/fs` */
 export async function handleRemoteFs(_ctx: RemoteApiContext, req: ApiRequest): Promise<RemoteFsListResponse> {
   noBody(requireBody(req));
@@ -448,6 +505,25 @@ const REMOTE_ROUTES: readonly RemoteRouteEntry[] = [
   { method: 'DELETE', segments: ['api', 'remote', 'hosts', ':id'], handler: handleRemoteForgetHost },
   { method: 'POST', segments: ['api', 'remote', 'connect'], handler: handleRemoteConnect },
   { method: 'GET', segments: ['api', 'remote', 'fs'], handler: handleRemoteFs },
+  { method: 'POST', segments: ['api', 'remote', 'host', 'cloudflare', 'set-up'], handler: handleRemoteCloudflareSetUp },
+  { method: 'POST', segments: ['api', 'remote', 'host', 'cloudflare', 'token'], handler: handleRemoteCloudflareToken },
+  {
+    method: 'POST',
+    segments: ['api', 'remote', 'host', 'cloudflare', 'sign-in'],
+    handler: handleRemoteCloudflareSignIn,
+  },
+  { method: 'POST', segments: ['api', 'remote', 'host', 'cloudflare', 'retry'], handler: handleRemoteCloudflareRetry },
+  {
+    method: 'POST',
+    segments: ['api', 'remote', 'host', 'cloudflare', 'cancel'],
+    handler: handleRemoteCloudflareCancel,
+  },
+  { method: 'DELETE', segments: ['api', 'remote', 'host', 'cloudflare'], handler: handleRemoteCloudflareTurnOff },
+  {
+    method: 'GET',
+    segments: ['api', 'remote', 'host', 'cloudflare', 'address'],
+    handler: handleRemoteCloudflareAddress,
+  },
 ];
 
 function matchRemoteSegments(pattern: readonly string[], segments: readonly string[]): Record<string, string> | null {

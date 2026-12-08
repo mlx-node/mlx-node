@@ -45,9 +45,11 @@ import electronUpdater from 'electron-updater';
 
 import { APP_ID, APP_NAME, DATA_DIR_NAME } from '../app-name.js';
 import { createCliLauncher, type DesktopCliConfig } from '../cli-launcher.js';
+import { CLOUDFLARE_CLIENT_FILE, cloudflareClientFromEnv, parseCloudflareClientFile } from '../cloudflare-client.js';
 import { DESKTOP_QUIT_DEADLINE_MS } from '../control-panel/shutdown-timings.js';
 import { GOOGLE_CLIENT_FILE, googleClientEnv, parseGoogleClientFile } from '../google-client.js';
 import { createPanelLedger, ledgerFileName, sweepLedger, type PanelLedger } from '../panel-ledger.js';
+import { deviceKindNoun } from '../remote/device-kind.js';
 import { createRemoteManager, type RemoteManager } from '../remote/manager.js';
 import { createSafeStorageSecretBox } from '../remote/store.js';
 import {
@@ -549,6 +551,16 @@ function bundledGoogleClient(): Record<string, string> | null {
   }
 }
 
+/** Portato's public Cloudflare OAuth client: the bundled file in the packaged app, the shell's variable in dev. */
+function cloudflareClientId(): string | null {
+  if (!app.isPackaged) return cloudflareClientFromEnv(process.env);
+  try {
+    return parseCloudflareClientFile(readFileSync(join(process.resourcesPath, CLOUDFLARE_CLIENT_FILE), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
 async function bootstrap(): Promise<void> {
   const isDarwin = process.platform === 'darwin';
   const isLinux = process.platform === 'linux';
@@ -880,6 +892,11 @@ async function bootstrap(): Promise<void> {
   remoteManager = createRemoteManager({
     remoteDir: join(userData, 'remote'),
     secretBox: createSafeStorageSecretBox(safeStorage),
+    openExternal: (url) => shell.openExternal(url),
+    focusApp: () => {
+      if (!quitting) controlPanel?.show();
+    },
+    cloudflareClientId: cloudflareClientId(),
     getInferenceTarget: () => {
       const snap = supervisor?.snapshot();
       const authToken = supervisor?.connectionToken();
@@ -928,8 +945,9 @@ async function bootstrap(): Promise<void> {
       if (quitting) return;
       if (controlPanel?.current()?.isFocused() === true && broker?.running() === true) return;
       if (Notification.isSupported()) {
+        const self = remoteManager === null ? 'device' : deviceKindNoun(remoteManager.getState().deviceKind);
         const notification = new Notification({
-          title: `${request.deviceName} wants to pair with this Mac`,
+          title: `${request.deviceName} wants to pair with this ${self}`,
           body: `From ${request.address}. Approve or deny it in ${APP_NAME}.`,
         });
         notification.on('click', () => controlPanel?.show());

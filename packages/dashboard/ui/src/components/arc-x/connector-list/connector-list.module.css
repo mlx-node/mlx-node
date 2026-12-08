@@ -160,6 +160,12 @@
   color: var(--accent);
 }
 
+/* An accent action that is off reads off, as the shared Button's disabled secondary does. */
+.accent.accent:disabled {
+  background: var(--surface-muted);
+  color: var(--text-muted);
+}
+
 .accent.accent:active:not(:disabled) {
   background: color-mix(in oklab, var(--accent) 22%, transparent);
   color: var(--accent);

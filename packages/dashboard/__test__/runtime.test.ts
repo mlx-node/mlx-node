@@ -338,6 +338,13 @@ describe('dashboard runtime — route ownership', () => {
       'DELETE /api/remote/hosts/:id',
       'POST /api/remote/connect',
       'GET /api/remote/fs',
+      'POST /api/remote/host/cloudflare/set-up',
+      'POST /api/remote/host/cloudflare/token',
+      'POST /api/remote/host/cloudflare/sign-in',
+      'POST /api/remote/host/cloudflare/retry',
+      'POST /api/remote/host/cloudflare/cancel',
+      'DELETE /api/remote/host/cloudflare',
+      'GET /api/remote/host/cloudflare/address',
     ]);
   });
 

@@ -17,6 +17,7 @@ import { errMessage } from '../../lib/errors';
 import { formatCountNoun, formatRelativeTime } from '../../lib/format';
 import {
   cancelRemotePairing,
+  deviceKindNoun,
   formatHostPort,
   type HostSharingMode,
   type PairedClientDevice,
@@ -31,6 +32,7 @@ import {
 } from '../../lib/remote';
 import { toast } from '../../lib/toast';
 import { PageSection } from '../../shell/page';
+import { CloudflareAccess } from './remote-cloudflare';
 import styles from './remote-host.module.css';
 import { DotLine, PinCodes, PinCountdown, ScopeBadge, scopeLabel } from './remote-pairing';
 import shared from './remote.module.css';
@@ -42,11 +44,16 @@ const HOST_MODE_OPTIONS: Segment[] = [
   { value: 'control', label: 'Full control' },
 ];
 
-const HOST_MODE_NOTE: Record<HostSharingMode, string> = {
-  off: 'This Mac is not shared on the network.',
-  inference: "Paired Macs can send model requests to this Mac's inference engine.",
-  control: "Paired Macs can use this Mac's engine and control the full Portato workspace.",
-};
+function hostModeNote(mode: HostSharingMode, self: string): string {
+  switch (mode) {
+    case 'off':
+      return `This ${self} is not shared on the network.`;
+    case 'inference':
+      return `Paired devices can send model requests to this ${self}'s inference engine.`;
+    case 'control':
+      return `Paired devices can use this ${self}'s engine and control the full Portato workspace.`;
+  }
+}
 
 const SCOPE_OPTIONS: Segment[] = [
   { value: 'inference', label: 'Inference only' },
@@ -68,7 +75,7 @@ function deviceLine(device: PairedClientDevice, nearby: boolean): string {
   return nearby ? `${line} · Nearby` : line;
 }
 
-/** A PIN this Mac made on its own, for the pairing code path (another network, Tailscale). */
+/** A PIN this device made on its own, for the pairing code path (another network, Tailscale). */
 function HostPinCard({
   session,
   cancelling,
@@ -90,18 +97,18 @@ function HostPinCard({
           </Button>
         </div>
       </div>
-      <p className={styles.pinHelp}>On the other Mac, choose Pair with an address, then Paste a pairing code.</p>
+      <p className={styles.pinHelp}>On the other device, choose Pair with an address, then Paste a pairing code.</p>
       <PinCountdown expiresAt={session.expiresAt} />
     </div>
   );
 }
 
-function pairIdleLine(host: RemoteHostState, boundPort: number): string {
-  if (host.advertiseMdns) return 'Other Macs can ask to pair. They see this Mac under Nearby Macs.';
+function pairIdleLine(host: RemoteHostState, boundPort: number, self: string): string {
+  if (host.advertiseMdns) return `Other devices can ask to pair. They see this ${self} under Nearby devices.`;
   const first = host.addresses[0];
   return first !== undefined
-    ? `Other Macs can ask to pair at ${formatHostPort(first, boundPort)}.`
-    : `Other Macs can ask to pair at this Mac's address, port ${String(boundPort)}.`;
+    ? `Other devices can ask to pair at ${formatHostPort(first, boundPort)}.`
+    : `Other devices can ask to pair at this ${self}'s address, port ${String(boundPort)}.`;
 }
 
 /** Ids of devices that joined the list after it first showed; each keeps its mark for FRESH_DEVICE_MS. */
@@ -151,11 +158,12 @@ interface RemoteHostSectionProps {
   refresh: () => Promise<void>;
 }
 
-/** Settings, Remote: sharing this Mac, its name, pairing, the paired devices and the connection details. */
+/** Settings, Remote: sharing this device, its name, pairing, the paired devices and the connection details. */
 export function RemoteHostSection({ remote, refresh }: RemoteHostSectionProps): ReactElement {
   const bonjourTitleId = useId();
   const bonjourNoteId = useId();
   const { host } = remote;
+  const self = deviceKindNoun(remote.deviceKind);
 
   const [nameDraft, setNameDraft] = useState(host.hostName);
   const [nameDirty, setNameDirty] = useState(false);
@@ -277,8 +285,8 @@ export function RemoteHostSection({ remote, refresh }: RemoteHostSectionProps): 
 
   return (
     <PageSection
-      title="Share this Mac"
-      description="Let your other Macs use this Mac's engine or control Portato over encrypted post-quantum TLS."
+      title={`Share this ${self}`}
+      description={`Let your other devices use this ${self}'s engine or control Portato over encrypted post-quantum TLS.`}
     >
       <div className={shared.stack}>
         <div className={settingsStyles.group}>
@@ -286,7 +294,7 @@ export function RemoteHostSection({ remote, refresh }: RemoteHostSectionProps): 
             <div className={styles.modeHeader}>
               <div className={styles.modeHeading}>
                 <span className={settingsStyles.toggleTitle}>Sharing mode</span>
-                <p className={styles.modeExplain}>{HOST_MODE_NOTE[host.mode]}</p>
+                <p className={styles.modeExplain}>{hostModeNote(host.mode, self)}</p>
                 {host.running ? (
                   <p className={styles.statusLine}>
                     <LiveDot
@@ -320,7 +328,7 @@ export function RemoteHostSection({ remote, refresh }: RemoteHostSectionProps): 
             <div className={styles.nameField}>
               <Input
                 label="Name"
-                description="Other Macs see this name."
+                description="Other devices see this name."
                 value={nameDraft}
                 disabled={hostBusy}
                 onChange={(event) => {
@@ -350,8 +358,8 @@ export function RemoteHostSection({ remote, refresh }: RemoteHostSectionProps): 
                 {pairing === null ? (
                   <div className={styles.pairingHeader}>
                     <div className={styles.modeHeading}>
-                      <span className={settingsStyles.toggleTitle}>Pair a Mac</span>
-                      <p className={settingsStyles.groupDescription}>{pairIdleLine(host, boundPort)}</p>
+                      <span className={settingsStyles.toggleTitle}>Pair a device</span>
+                      <p className={settingsStyles.groupDescription}>{pairIdleLine(host, boundPort, self)}</p>
                     </div>
                     <div className={styles.pairingControls}>
                       {host.mode === 'control' ? (
@@ -378,12 +386,14 @@ export function RemoteHostSection({ remote, refresh }: RemoteHostSectionProps): 
                 ) : pairing.requestId === null ? (
                   <HostPinCard session={pairing} cancelling={pairingBusy} onCancel={() => void handleCancelPairing()} />
                 ) : (
-                  <DotLine tone="accent" pulse text={`Showing a PIN for ${pairing.deviceName ?? 'another Mac'}`} />
+                  <DotLine tone="accent" pulse text={`Showing a PIN for ${pairing.deviceName ?? 'another device'}`} />
                 )}
               </StageSwap>
             </div>
           ) : null}
         </div>
+
+        <CloudflareAccess cloudflare={remote.cloudflare} self={remote.deviceKind} />
 
         <div className={shared.subSection}>
           <div className={shared.subHead}>
@@ -392,7 +402,7 @@ export function RemoteHostSection({ remote, refresh }: RemoteHostSectionProps): 
             </h3>
           </div>
           {host.devices.length === 0 ? (
-            <p className={shared.emptyCard}>No devices paired with this Mac yet.</p>
+            <p className={shared.emptyCard}>No devices paired with this {self} yet.</p>
           ) : (
             <div className={styles.devices}>
               <ConnectorList label="Paired devices">
@@ -473,7 +483,7 @@ export function RemoteHostSection({ remote, refresh }: RemoteHostSectionProps): 
                     Advertise on LAN (Bonjour)
                   </span>
                   <p id={bonjourNoteId} className={styles.detailNote}>
-                    Make this Mac discoverable automatically on your local network.
+                    Make this {self} discoverable automatically on your local network.
                   </p>
                 </div>
                 <Switch

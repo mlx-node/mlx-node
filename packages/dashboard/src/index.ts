@@ -127,8 +127,13 @@ export { createRemoteFeed, defaultUnavailableRemoteState, type RemoteFeed } from
 export { listRemoteDirectory } from './remote/fs.js';
 export { createRemoteScopedRuntime } from './remote/scope.js';
 export {
+  CLOUDFLARE_STATUSES,
+  DEFAULT_CLOUDFLARE_STATE,
   DEFAULT_REMOTE_PORT,
+  deviceKindLabel,
+  deviceKindNoun,
   isActiveConnectionMode,
+  isCloudflareStatus,
   isHostSharingMode,
   isOutgoingPairStatus,
   isPairRequestStatus,
@@ -140,7 +145,11 @@ export {
   type ActiveConnectionMode,
   type ActiveRemoteConnection,
   type AddManualServerRequest,
+  type CloudflareAddressResponse,
+  type CloudflareState,
+  type CloudflareStatus,
   type ConnectRemoteRequest,
+  type DeviceKind,
   type DiscoveredPeer,
   type HostSharingMode,
   type IncomingPairRequest,
@@ -155,10 +164,12 @@ export {
   type RemoteFsEntry,
   type RemoteFsListResponse,
   type RemoteHostState,
+  type RemotePath,
   type RemoteScope,
   type RemoteState,
   type RequestPairRequest,
   type SavedRemoteHost,
+  type SavedRemoteRelay,
   type StartPairingRequest,
   type UpdateHostConfigRequest,
 } from './remote/types.js';

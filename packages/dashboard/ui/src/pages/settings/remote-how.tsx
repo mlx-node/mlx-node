@@ -1,6 +1,6 @@
 import { ArrowUpRight } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import { type ReactElement, useId, useState } from 'react';
+import { type ReactElement, useId, useMemo, useState } from 'react';
 
 import { ButtonLink } from '../../components/arc-x/button-link/button-link';
 import { FeatureTour, type FeatureTourStep } from '../../components/arc-x/feature-tour/feature-tour';
@@ -9,7 +9,7 @@ import { Button } from '../../components/arc/button/button';
 import { motionTokens } from '../../components/arc/motion-tokens';
 import { fill } from '../../lib/chat-strings';
 import { cn } from '../../lib/cn';
-import type { RemoteState } from '../../lib/remote';
+import { deviceKindNoun, type RemoteState } from '../../lib/remote';
 import { REMOTE_HOW } from '../../lib/remote-how-strings';
 import { PageSection } from '../../shell/page';
 import {
@@ -23,7 +23,7 @@ import {
 import styles from './remote-how.module.css';
 import settingsStyles from './settings.module.css';
 
-/** `shown` or `hidden`, once the person picked one; with none, the card follows whether this Mac has paired. */
+/** `shown` or `hidden`, once the person picked one; with none, the card follows whether this device has paired. */
 const REMOTE_HOW_STORAGE_KEY = 'mlx-node:remote-how:v1';
 
 type Choice = 'shown' | 'hidden';
@@ -47,38 +47,42 @@ function storeChoice(choice: Choice): void {
   }
 }
 
-const STEPS: readonly FeatureTourStep[] = [
-  {
-    id: 'pair',
-    title: REMOTE_HOW.steps.pair.title,
-    description: REMOTE_HOW.steps.pair.text,
-    demo: (time) => <RemotePair time={time} />,
-    posterTime: REMOTE_PAIR_POSTER,
-  },
-  {
-    id: 'switch',
-    title: REMOTE_HOW.steps.switch.title,
-    description: REMOTE_HOW.steps.switch.text,
-    demo: (time) => <RemoteSwitch time={time} />,
-    posterTime: REMOTE_SWITCH_POSTER,
-  },
-  {
-    id: 'models',
-    title: REMOTE_HOW.steps.models.title,
-    description: REMOTE_HOW.steps.models.text,
-    demo: (time) => <RemoteModels time={time} />,
-    posterTime: REMOTE_MODELS_POSTER,
-  },
-];
+function remoteHowSteps(self: string): readonly FeatureTourStep[] {
+  return [
+    {
+      id: 'pair',
+      title: REMOTE_HOW.steps.pair.title,
+      description: REMOTE_HOW.steps.pair.text,
+      demo: (time) => <RemotePair time={time} />,
+      posterTime: REMOTE_PAIR_POSTER,
+    },
+    {
+      id: 'switch',
+      title: REMOTE_HOW.steps.switch.title,
+      description: fill(REMOTE_HOW.steps.switch.text, { self }),
+      demo: (time) => <RemoteSwitch time={time} />,
+      posterTime: REMOTE_SWITCH_POSTER,
+    },
+    {
+      id: 'models',
+      title: REMOTE_HOW.steps.models.title,
+      description: fill(REMOTE_HOW.steps.models.text, { self }),
+      demo: (time) => <RemoteModels time={time} />,
+      posterTime: REMOTE_MODELS_POSTER,
+    },
+  ];
+}
 
 /**
- * Settings › Remote: how one Mac uses another Mac's models, as the What's new tour. Hide and Show are kept; until the
- * person picks one, it is open on a Mac that has never paired either way, read once when the page opens so a pairing
+ * Settings › Remote: how one device uses another device's models, as the What's new tour. Hide and Show are kept; until the
+ * person picks one, it is open on a device that has never paired either way, read once when the page opens so a pairing
  * made here does not fold it away. Folded, the tour is unmounted, so its clock stops.
  */
 export function RemoteHowSection({ remote }: { remote: RemoteState }): ReactElement {
   const still = useStaticMotion();
   const bodyId = useId();
+  const self = deviceKindNoun(remote.deviceKind);
+  const steps = useMemo(() => remoteHowSteps(self), [self]);
   const [shown, setShown] = useState<boolean>(() => {
     const stored = readChoice();
     if (stored !== null) return stored === 'shown';
@@ -95,7 +99,7 @@ export function RemoteHowSection({ remote }: { remote: RemoteState }): ReactElem
     <div className={styles.root}>
       <PageSection
         title={REMOTE_HOW.title}
-        description={REMOTE_HOW.description}
+        description={fill(REMOTE_HOW.description, { self })}
         actions={
           <Button type="button" variant="ghost" size="sm" aria-expanded={shown} aria-controls={bodyId} onClick={toggle}>
             {shown ? REMOTE_HOW.hide : REMOTE_HOW.show}
@@ -132,7 +136,7 @@ export function RemoteHowSection({ remote }: { remote: RemoteState }): ReactElem
             >
               <div className={cn(settingsStyles.group, styles.card)}>
                 <FeatureTour
-                  steps={STEPS}
+                  steps={steps}
                   dotsLabel={REMOTE_HOW.dotsLabel}
                   dotLabel={(index, count, title) => fill(REMOTE_HOW.dotLabel, { n: index + 1, count, title })}
                 />

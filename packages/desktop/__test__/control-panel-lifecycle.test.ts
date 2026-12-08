@@ -219,7 +219,7 @@ describe('remote access parent-port messages', () => {
     expect(readRemoteReplyPost({ type: REMOTE_STATE_MESSAGE, state: null })).toBe(undefined);
   });
 
-  it('validates all 15 mlx-remote-call request shapes and rejects invalid ones', () => {
+  it('validates all 22 mlx-remote-call request shapes and rejects invalid ones', () => {
     const validRequests = [
       { action: 'get-state' },
       { action: 'cancel-pairing' },
@@ -236,6 +236,13 @@ describe('remote access parent-port messages', () => {
       { action: 'pair-host', payload: { pairingCode: 'portato-pair-v1:abc' } },
       { action: 'add-manual-host', payload: { name: 'box', url: 'http://127.0.0.1:8080' } },
       { action: 'connect', payload: { mode: 'local' } },
+      { action: 'cloudflare-set-up' },
+      { action: 'cloudflare-set-up-token', token: 'cf-token' },
+      { action: 'cloudflare-sign-in' },
+      { action: 'cloudflare-retry' },
+      { action: 'cloudflare-cancel' },
+      { action: 'cloudflare-turn-off' },
+      { action: 'cloudflare-address' },
     ];
     for (const request of validRequests) {
       expect(readRemoteCallMessage({ type: REMOTE_CALL_MESSAGE, id: 'call-1', request })).toEqual({
@@ -263,6 +270,11 @@ describe('remote access parent-port messages', () => {
       { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'cancel-pair-request', requestSecret: 'x' } },
       { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'clear-pair-request', id: '' } },
       { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'clear-pair-request', id: 'out-1', extra: true } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'cloudflare-set-up', token: 'x' } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'cloudflare-set-up-token' } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'cloudflare-set-up-token', token: '' } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'cloudflare-set-up-token', token: 'x'.repeat(513) } },
+      { type: REMOTE_CALL_MESSAGE, id: '1', request: { action: 'cloudflare-address', hostId: 'h' } },
     ];
     for (const bad of invalidMessages) {
       expect(readRemoteCallMessage(bad)).toBe('invalid');

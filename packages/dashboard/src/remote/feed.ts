@@ -4,7 +4,13 @@
  * snapshot onto the live channel.
  */
 
-import { DEFAULT_REMOTE_PORT, isRemoteState, PQ_TLS_GROUP, type RemoteState } from './types.js';
+import {
+  DEFAULT_CLOUDFLARE_STATE,
+  DEFAULT_REMOTE_PORT,
+  isRemoteState,
+  PQ_TLS_GROUP,
+  type RemoteState,
+} from './types.js';
 
 export interface RemoteFeed {
   current(): RemoteState | null;
@@ -17,6 +23,7 @@ export function defaultUnavailableRemoteState(): RemoteState {
   return {
     available: false,
     isRemoteSession: false,
+    deviceKind: process.platform === 'darwin' ? 'mac' : 'device',
     host: {
       mode: 'off',
       running: false,
@@ -50,6 +57,7 @@ export function defaultUnavailableRemoteState(): RemoteState {
     savedHosts: [],
     discovering: false,
     outgoingPair: null,
+    cloudflare: { ...DEFAULT_CLOUDFLARE_STATE },
   };
 }
 

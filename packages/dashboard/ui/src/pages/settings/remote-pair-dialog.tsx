@@ -1,4 +1,5 @@
 import { CircleX, Cpu, Monitor, TriangleAlert } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import { type FormEvent, type ReactElement, useEffect, useId, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 
@@ -6,12 +7,14 @@ import { ChoiceCard } from '../../components/arc-x/choice-card/choice-card';
 import { CodeField, type CodeFieldHandle } from '../../components/arc-x/code-field/code-field';
 import { DrawnCheck } from '../../components/arc-x/drawn-check/drawn-check';
 import { LiveLabel } from '../../components/arc-x/live-label/live-label';
+import { useStaticMotion } from '../../components/arc-x/motion/use-static-motion';
 import { StageSwap } from '../../components/arc-x/stage-swap/stage-swap';
 import { SwapText } from '../../components/arc-x/swap-text/swap-text';
 import { Alert } from '../../components/arc/alert/alert';
 import { Button } from '../../components/arc/button/button';
 import { Dialog, DialogContent } from '../../components/arc/dialog/dialog';
 import { Input } from '../../components/arc/input/input';
+import { motionTokens } from '../../components/arc/motion-tokens';
 import { NumberField } from '../../components/arc/number-field/number-field';
 import { useNow } from '../../components/wait-clock';
 import { errMessage } from '../../lib/errors';
@@ -21,12 +24,16 @@ import {
   clearPairRequest,
   connectRemoteHost,
   DEFAULT_REMOTE_PORT,
+  deviceKindLabel,
+  deviceKindNoun,
   type DiscoveredPeer,
   formatHostPort,
   formatMinSec,
+  isCloudflareAddress,
   type OutgoingPairStatus,
   pairRemoteHost,
   type RemoteState,
+  relayHostName,
   type RequestPairRequest,
   requestRemotePair,
   safeRemoteLeavePath,
@@ -37,7 +44,6 @@ import { toast } from '../../lib/toast';
 import { peerAddress } from './remote-hosts';
 import styles from './remote-pair-dialog.module.css';
 import { DotLine, ScopeBadge } from './remote-pairing';
-import shared from './remote.module.css';
 
 export type PairTarget = { kind: 'peer'; peer: DiscoveredPeer } | { kind: 'address' };
 
@@ -72,9 +78,12 @@ function isOpenStatus(status: OutgoingPairStatus | undefined): boolean {
   return status === 'requesting' || status === 'waiting' || status === 'approved';
 }
 
-function unreachableText(name: string, address: string | null): string {
+/** `other` names the host mid-sentence: `the other RTX Spark`, or `the other device` when its kind is unknown. */
+function unreachableText(name: string, address: string | null, relay: boolean, other: string): string {
   const where = address === null ? name : `${name} at ${address}`;
-  return `Could not reach ${where}. Check that both Macs are on the same network.`;
+  return relay
+    ? `Could not reach ${where}. Check that ${other} is awake and its Cloudflare row reads Ready.`
+    : `Could not reach ${where}. Check that both devices are on the same network.`;
 }
 
 /** "The PIN expires in 1:52.", warning near the end. */
@@ -97,13 +106,14 @@ interface RemotePairDialogProps {
 }
 
 /**
- * Pair with another Mac: ask it (a nearby Mac at once, or an address), wait for its Approve, type the PIN and
- * verification code it shows, then choose how to use it. Follows this Mac's one outgoing request in the live state;
+ * Pair with another device: ask it (a nearby one at once, or an address), wait for its Approve, type the PIN and
+ * verification code it shows, then choose how to use it. Follows this device's one outgoing request in the live state;
  * closing in any stage drops the request.
  */
 export function RemotePairDialog({ target, open, remote, refresh, onClose }: RemotePairDialogProps): ReactElement {
   const navigate = useNavigate();
   const location = useLocation();
+  const still = useStaticMotion();
   const engineId = useId();
   const controlId = useId();
   const out = remote.outgoingPair;
@@ -180,14 +190,21 @@ export function RemotePairDialog({ target, open, remote, refresh, onClose }: Rem
   const peer = target.kind === 'peer' ? target.peer : null;
   const saved =
     paired === null ? undefined : (remote.savedHosts.find((item) => item.hostId === paired.hostId) ?? paired);
-  const name = saved?.name ?? out?.hostName ?? peer?.name ?? asked?.host ?? 'the other Mac';
+  // A Cloudflare address holds the relay's access key: only the relay's name ever shows.
+  const askedRelay = asked?.host !== undefined && isCloudflareAddress(asked.host) ? relayHostName(asked.host) : null;
+  const typedRelay = isCloudflareAddress(host);
+  const peerKind = saved?.deviceKind ?? peer?.deviceKind;
+  const other = `the other ${deviceKindNoun(peerKind)}`;
+  const name = saved?.name ?? out?.hostName ?? peer?.name ?? askedRelay ?? asked?.host ?? other;
   const address =
     out?.address ??
     (peer !== null
       ? peerAddress(peer)
-      : asked?.host !== undefined
-        ? formatHostPort(asked.host, asked.port ?? DEFAULT_REMOTE_PORT)
-        : null);
+      : askedRelay !== null
+        ? askedRelay
+        : asked?.host !== undefined
+          ? formatHostPort(asked.host, asked.port ?? DEFAULT_REMOTE_PORT)
+          : null);
 
   const resetCode = (): void => {
     setPin('');
@@ -306,7 +323,7 @@ export function RemotePairDialog({ target, open, remote, refresh, onClose }: Rem
           setAlert({
             tone: 'danger',
             title: 'Could not pair',
-            detail: unreachableText(name, address),
+            detail: unreachableText(name, address, askedRelay !== null, other),
             raw: message,
           });
           break;
@@ -337,11 +354,11 @@ export function RemotePairDialog({ target, open, remote, refresh, onClose }: Rem
     event.preventDefault();
     const value = host.trim();
     if (value.length === 0) {
-      setAddressError('Type the address of the other Mac.');
+      setAddressError('Type the address of the other device.');
       return;
     }
     setAddressError(undefined);
-    void send({ host: value, port });
+    void send(isCloudflareAddress(value) ? { host: value } : { host: value, port });
   };
 
   const submitPairingCode = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
@@ -349,7 +366,7 @@ export function RemotePairDialog({ target, open, remote, refresh, onClose }: Rem
     if (pairingNow.current) return;
     const value = pairingCode.trim();
     if (value.length === 0) {
-      setPairingCodeError('Paste the pairing code from the other Mac.');
+      setPairingCodeError('Paste the pairing code from the other device.');
       return;
     }
     pairingNow.current = true;
@@ -364,31 +381,31 @@ export function RemotePairDialog({ target, open, remote, refresh, onClose }: Rem
       const message = errMessage(err);
       switch (classifyPairError(message)) {
         case 'code-mismatch':
-          setPairingCodeError('The Mac that answered does not match this pairing code. Do not pair.');
+          setPairingCodeError('The device that answered does not match this pairing code. Do not pair.');
           break;
         case 'pairing-code':
           setPairingCodeError(
             message.toLowerCase().includes('expired')
-              ? 'This pairing code expired. Copy a new one on the other Mac.'
-              : 'This is not a pairing code. Copy it again on the other Mac with Copy pairing code.',
+              ? 'This pairing code expired. Copy a new one on the other device.'
+              : 'This is not a pairing code. Copy it again on the other device with Copy pairing code.',
           );
           break;
         case 'wrong-pin':
         case 'no-pin':
-          setPairingCodeError('This pairing code is no longer open. Copy a new one on the other Mac.');
+          setPairingCodeError('This pairing code is no longer open. Copy a new one on the other device.');
           break;
         case 'locked':
           setAlert({
             tone: 'danger',
-            title: 'The other Mac closed pairing after 5 wrong PINs',
-            detail: 'Show a new PIN on the other Mac and copy its pairing code.',
+            title: 'The other device closed pairing after 5 wrong PINs',
+            detail: 'Show a new PIN on the other device and copy its pairing code.',
           });
           break;
         case 'unreachable':
           setAlert({
             tone: 'danger',
             title: 'Could not pair',
-            detail: unreachableText('the other Mac', null),
+            detail: unreachableText('the other device', null, false, 'the other device'),
             raw: message,
           });
           break;
@@ -442,18 +459,18 @@ export function RemotePairDialog({ target, open, remote, refresh, onClose }: Rem
   };
 
   let title = `Pair with ${name}`;
-  const hardware = peer?.hardware ?? '';
   let description: string | undefined =
-    address === null ? undefined : hardware.length > 0 ? `${address} · ${hardware}` : address;
+    address === null ? undefined : peer !== null ? `${address} · ${deviceKindLabel(peer.deviceKind)}` : address;
   let body: ReactElement;
 
   switch (stage) {
     case 'address':
-      title = 'Pair with a Mac';
-      description = 'Send a pair request to a Mac by its address, for example over Tailscale.';
+      title = 'Pair with a device';
+      description =
+        'Send a pair request to a device by its address, for example over Tailscale, or a Cloudflare address.';
       body = (
         <form className={styles.stage} noValidate onSubmit={sendAddress}>
-          <div className={shared.fieldGrid}>
+          <div className={styles.addressFields}>
             <Input
               label="Address"
               placeholder="192.168.1.42"
@@ -467,16 +484,31 @@ export function RemotePairDialog({ target, open, remote, refresh, onClose }: Rem
                 setAddressError(undefined);
               }}
             />
-            <NumberField
-              label="Port"
-              value={port}
-              onValueChange={setPort}
-              min={1}
-              max={65535}
-              step={1}
-              size="sm"
-              formatOptions={{ useGrouping: false }}
-            />
+            {/* A Cloudflare address names its relay whole, so the port folds away. */}
+            <AnimatePresence initial={false}>
+              {typedRelay ? null : (
+                <motion.div
+                  key="port"
+                  className={styles.portClip}
+                  initial={{ height: 0, opacity: 0 }}
+                  animate={{ height: 'auto', opacity: 1 }}
+                  exit={{ height: 0, opacity: 0 }}
+                  transition={still ? { duration: 0 } : motionTokens.spring.smooth}
+                >
+                  <div className={styles.portField}>
+                    <NumberField
+                      label="Port"
+                      value={port}
+                      onValueChange={setPort}
+                      min={1}
+                      max={65535}
+                      step={1}
+                      formatOptions={{ useGrouping: false }}
+                    />
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
           </div>
           <div className={styles.footer}>
             <button type="button" className={styles.link} onClick={() => switchEntry('paste')}>
@@ -495,8 +527,8 @@ export function RemotePairDialog({ target, open, remote, refresh, onClose }: Rem
       );
       break;
     case 'paste':
-      title = 'Pair with a Mac';
-      description = 'Paste the pairing code the other Mac copied with Copy pairing code.';
+      title = 'Pair with a device';
+      description = 'Paste the pairing code the other device copied with Copy pairing code.';
       body = (
         <form className={styles.stage} noValidate onSubmit={(event) => void submitPairingCode(event)}>
           <Input
@@ -628,7 +660,7 @@ export function RemotePairDialog({ target, open, remote, refresh, onClose }: Rem
         const message =
           (out?.status === 'error' ? out.error : null) ?? sendError ?? `The request did not reach ${name}.`;
         if (classifyPairError(message) === 'unreachable') {
-          text = unreachableText(name, address);
+          text = unreachableText(name, address, askedRelay !== null, other);
           raw = message;
         } else {
           text = message;
@@ -688,7 +720,7 @@ export function RemotePairDialog({ target, open, remote, refresh, onClose }: Rem
                 descriptionId={engineId}
                 media={<Cpu size={20} strokeWidth={1.75} aria-hidden="true" />}
                 title="Use its engine"
-                description={`Models run on ${shownName}. Your chats, files and agents stay on this Mac.`}
+                description={`Models run on ${shownName}. Your chats, files and agents stay on this ${deviceKindNoun(remote.deviceKind)}.`}
               />
               {canControl ? (
                 <ChoiceCard

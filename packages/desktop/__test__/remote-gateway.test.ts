@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { tmpdir } from 'node:os';
@@ -11,7 +11,9 @@ import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import type { LiveEvent } from '../../dashboard/src/live.js';
 import {
+  DEFAULT_CLOUDFLARE_STATE,
   isRemoteState,
+  type DeviceKind,
   type HostSharingMode,
   type RemoteScope,
   type RemoteState,
@@ -111,6 +113,7 @@ function createXorSecretBox(keyByte = 0x5a, available = true): SecretBox {
   };
   return {
     isAvailable: () => available,
+    isOsBacked: () => available,
     encrypt: (plaintext: string) => xor(Buffer.from(plaintext, 'utf8')),
     decrypt: (ciphertext: Buffer) => xor(ciphertext).toString('utf8'),
   };
@@ -152,6 +155,7 @@ async function createHostFixture(opts?: {
   getEngineLive?: () => Promise<unknown>;
   getEngineSeries?: (query: { from: number; to: number; bucketMs: number }) => Promise<unknown>;
   onConnectionsChange?: (ids: ReadonlySet<string>, count: number) => void;
+  getDeviceKind?: () => DeviceKind;
 }): Promise<{
   dir: string;
   identity: HostIdentity;
@@ -188,6 +192,7 @@ async function createHostFixture(opts?: {
     getEngineSeries: opts?.getEngineSeries,
     onConnectionsChange: opts?.onConnectionsChange,
     wsOptions: NO_KEEPALIVE,
+    ...(opts?.getDeviceKind !== undefined ? { getDeviceKind: opts.getDeviceKind } : {}),
   });
 
   const { port } = await gateway.start();
@@ -337,6 +342,7 @@ describe('RemoteStore, pairing code codec, and SecretBox persistence', () => {
     const sampleState: RemoteState = {
       available: true,
       isRemoteSession: false,
+      deviceKind: 'mac',
       host: {
         mode: 'off',
         running: false,
@@ -369,6 +375,7 @@ describe('RemoteStore, pairing code codec, and SecretBox persistence', () => {
       savedHosts: [savedHost],
       discovering: false,
       outgoingPair: null,
+      cloudflare: { ...DEFAULT_CLOUDFLARE_STATE },
     };
     expect(isRemoteState(sampleState)).toBe(true);
   });
@@ -2648,7 +2655,7 @@ describe('request to pair', () => {
         deviceName: 'Again',
         requestSecret: newRequestSecret(),
       }),
-    ).rejects.toMatchObject({ statusCode: 429, message: 'This Mac declined a moment ago. Try again later.' });
+    ).rejects.toMatchObject({ statusCode: 429, message: 'This host declined a moment ago. Try again later.' });
     clock += PAIR_REQUEST_DENY_COOLDOWN_MS - 1;
     await expect(
       requestRemotePairing({
@@ -3153,6 +3160,7 @@ describe("a saved host's Name", () => {
       scope: 'inference',
       pqGroup: PQ_TLS_GROUP,
       engineRunning: false,
+      path: 'direct',
     });
 
     const good = {
@@ -3164,7 +3172,7 @@ describe("a saved host's Name", () => {
       engineRunning: false,
     };
     const readable = await startPqServer(host.identity, JSON.stringify(good));
-    await expect(pingRemoteHost({ ...target, port: readable })).resolves.toEqual(good);
+    await expect(pingRemoteHost({ ...target, port: readable })).resolves.toEqual({ ...good, path: 'direct' });
     const notJson = await startPqServer(host.identity, '{"ok":true');
     await expect(pingRemoteHost({ ...target, port: notJson })).rejects.toThrow('invalid JSON for /remote/ping');
     const unreadable = [
@@ -3214,5 +3222,81 @@ describe("a saved host's Name", () => {
     const reopened = await openRemoteStore({ dir, secretBox });
     expect(reopened.getSavedHost(saved.hostId)).toEqual({ ...saved, name: 'x'.repeat(128) });
     expect(reopened.getHostToken(saved.hostId)).toBe('device-token');
+  });
+});
+
+describe("a host's device kind", () => {
+  it('rides in the pair and ping replies; a host without one sends none, and an unknown one reads as a device', async () => {
+    const spark = await createHostFixture({ initialMode: 'inference', getDeviceKind: () => 'rtx-spark' });
+    const session = spark.store.startPairing(pairingStartOptions(spark, 'inference'));
+    const paired = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: spark.port,
+      pin: session.pin,
+      deviceName: 'MacBook Air',
+      expectedShortCode: spark.identity.shortCode,
+    });
+    expect(paired.deviceKind).toBe('rtx-spark');
+    const target = {
+      host: '127.0.0.1',
+      certFingerprint256: spark.identity.certFingerprint256,
+      deviceToken: paired.deviceToken,
+      labels: { name: 'MacBook Air', hostId: CLIENT_HOST_ID },
+    };
+    expect((await pingRemoteHost({ ...target, port: spark.port })).deviceKind).toBe('rtx-spark');
+
+    const good = {
+      ok: true,
+      hostId: spark.identity.hostId,
+      name: 'Spark',
+      scope: 'inference',
+      pqGroup: PQ_TLS_GROUP,
+      engineRunning: false,
+    };
+    const newer = await startPqServer(spark.identity, JSON.stringify({ ...good, deviceKind: 'jetson' }));
+    expect((await pingRemoteHost({ ...target, port: newer })).deviceKind).toBe('device');
+    const older = await startPqServer(spark.identity, JSON.stringify(good));
+    expect('deviceKind' in (await pingRemoteHost({ ...target, port: older }))).toBe(false);
+
+    const plain = await createHostFixture({ initialMode: 'inference' });
+    const plainSession = plain.store.startPairing(pairingStartOptions(plain, 'inference'));
+    const plainPaired = await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: plain.port,
+      pin: plainSession.pin,
+      deviceName: 'MacBook Air',
+      expectedShortCode: plain.identity.shortCode,
+    });
+    expect(plainPaired.deviceKind).toBeNull();
+  });
+
+  it("keeps a saved host's kind on disk, and reads a kind this build does not know as a device", async () => {
+    const dir = join(await makeTempDir('portato-store-'), 'remote');
+    const secretBox = createXorSecretBox();
+    const store = await openRemoteStore({ dir, secretBox });
+    const saved: SavedRemoteHost = {
+      hostId: 'c'.repeat(32),
+      name: 'Spark',
+      kind: 'portato',
+      host: '127.0.0.1',
+      port: 7443,
+      addresses: ['127.0.0.1'],
+      scope: 'control',
+      pqVerified: true,
+      lastConnectedAt: null,
+      addedAt: 1700000000000,
+    };
+    await store.upsertSavedHost(saved, 'device-token');
+    expect(await store.setHostDeviceKind(saved.hostId, 'dgx-spark')).toBe(true);
+    expect(await store.setHostDeviceKind(saved.hostId, 'dgx-spark')).toBe(false);
+    expect(await store.setHostDeviceKind('d'.repeat(32), 'mac')).toBe(false);
+    await store.flush();
+    expect((await openRemoteStore({ dir, secretBox })).getSavedHost(saved.hostId)?.deviceKind).toBe('dgx-spark');
+
+    const configPath = join(dir, 'config.json');
+    const config = JSON.parse(await readFile(configPath, 'utf8')) as { savedHosts: Array<Record<string, unknown>> };
+    config.savedHosts[0]!.deviceKind = 'jetson';
+    await writeFile(configPath, JSON.stringify(config));
+    expect((await openRemoteStore({ dir, secretBox })).getSavedHost(saved.hostId)?.deviceKind).toBe('device');
   });
 });

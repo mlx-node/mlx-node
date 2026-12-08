@@ -1,0 +1,38 @@
+/* The card and the token dialog share one box. */
+.block {
+  display: grid;
+  min-width: 0;
+}
+
+.copied {
+  color: var(--success);
+}
+
+.form {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-5);
+}
+
+.create {
+  display: grid;
+  min-width: 0;
+  justify-items: start;
+  gap: var(--space-2);
+}
+
+.note {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  text-wrap: pretty;
+}
+
+.footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}

@@ -1,0 +1,759 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import http from 'node:http';
+import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { Duplex } from 'node:stream';
+import tls from 'node:tls';
+
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
+
+import { relaySourceModule } from '../scripts/generate-relay-source.js';
+import type { RemoteRoute } from '../src/remote/dial.js';
+import {
+  createRemoteGateway,
+  openVerifiedPqTlsSocket,
+  pairWithRemoteHost,
+  pingRemoteHost,
+  requestRemotePairing,
+  type RemoteGateway,
+} from '../src/remote/gateway.js';
+import { generateSelfSignedEcCert, loadOrCreateHostIdentity, type HostIdentity } from '../src/remote/pq-tls.js';
+import {
+  formatCloudflareAddress,
+  newRelayKey,
+  parseCloudflareAddress,
+  parseRelayUrl,
+  type RelayEndpoint,
+} from '../src/remote/relay/address.js';
+import { classifyRelayError, connectRelaySocket, RelayConnectError } from '../src/remote/relay/connect.js';
+import {
+  createRemoteDialer,
+  RELAY_HOST_OFFLINE_TEXT,
+  RelayDialer,
+  type DirectConnector,
+  type RemoteDialer,
+} from '../src/remote/relay/dialer.js';
+import {
+  createRelayHostConnector,
+  type RelayHostConnector,
+  type RelayHostStatus,
+} from '../src/remote/relay/host-connector.js';
+import { MuxSession, type MuxStream } from '../src/remote/relay/mux.js';
+import {
+  decodeConnOpen,
+  decodeFrames,
+  encodeFrame,
+  encodeResetReason,
+  FRAME_DATA,
+  FRAME_FIN,
+  FRAME_OPEN,
+  FRAME_RESET,
+  FRAME_WINDOW,
+  FrameWriter,
+  RelayProtocolError,
+} from '../src/remote/relay/protocol.js';
+import { RELAY_SOURCE } from '../src/remote/relay/worker/relay-source.js';
+import { openRemoteStore, type RemoteStore, type SecretBox } from '../src/remote/store.js';
+import { acceptWebSocketUpgrade, WebSocketUpgradeError, type WsOptions } from '../src/remote/ws.js';
+import { startFakeRelay, type FakeRelay } from './fixtures/relay-harness.js';
+
+const NO_KEEPALIVE: WsOptions = { pingIntervalMs: 0, pongTimeoutMs: 0 };
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+  while (cleanups.length > 0) {
+    try {
+      await cleanups.pop()?.();
+    } catch {
+      // Already closed.
+    }
+  }
+});
+
+function plainSecretBox(): SecretBox {
+  return {
+    isAvailable: () => true,
+    isOsBacked: () => true,
+    encrypt: (plaintext: string) => Buffer.from(plaintext, 'utf8'),
+    decrypt: (ciphertext: Buffer) => ciphertext.toString('utf8'),
+  };
+}
+
+function readAll(stream: Duplex): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    stream.on('data', (chunk: Buffer) => chunks.push(chunk));
+    stream.once('end', () => resolve(Buffer.concat(chunks)));
+    stream.once('error', reject);
+  });
+}
+
+interface DoSocket {
+  sent: Uint8Array[];
+  closed: { code: number; reason: string } | null;
+  readyState: number;
+  send(data: Uint8Array): void;
+  close(code: number, reason: string): void;
+}
+
+interface RelayObject {
+  webSocketMessage(ws: DoSocket, message: ArrayBuffer): Promise<void>;
+}
+
+/** The relay's Durable Object with a stand-in state that holds sockets by tag. */
+async function relayObject(): Promise<{ durable: RelayObject; socket: (tag: string) => DoSocket }> {
+  const href = new URL('../src/remote/relay/worker/relay.mjs', import.meta.url).href;
+  const mod = (await import(/* @vite-ignore */ href)) as { RelayDurableObject: new (ctx: unknown) => RelayObject };
+  const tags = new Map<DoSocket, string[]>();
+  const ctx = {
+    getWebSockets: (tag?: string): DoSocket[] =>
+      Array.from(tags)
+        .filter(([ws, list]) => ws.readyState === 1 && (tag === undefined || list.includes(tag)))
+        .map(([ws]) => ws),
+    getTags: (ws: DoSocket): string[] => tags.get(ws) ?? [],
+    acceptWebSocket: (): void => {},
+  };
+  return {
+    durable: new mod.RelayDurableObject(ctx),
+    /** A new host socket starts a new round: the sockets of the round before are forgotten. */
+    socket: (tag: string): DoSocket => {
+      if (tag === 'host') tags.clear();
+      const ws: DoSocket = {
+        sent: [],
+        closed: null,
+        readyState: 1,
+        send(data: Uint8Array): void {
+          this.sent.push(new Uint8Array(data));
+        },
+        close(code: number, reason: string): void {
+          this.closed = { code, reason };
+          this.readyState = 3;
+        },
+      };
+      tags.set(ws, [tag]);
+      return ws;
+    },
+  };
+}
+
+function toArrayBuffer(buf: Buffer): ArrayBuffer {
+  return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
+}
+
+/** Two mux sessions joined back to back, frames passing through the client- and host-leg codecs. */
+function linkedSessions(opts: { onStream: (stream: MuxStream) => void; windowBytes?: number }): {
+  client: MuxSession;
+  host: MuxSession;
+  framesSent: { count: number };
+} {
+  const framesSent = { count: 0 };
+  let host!: MuxSession;
+  const client = new MuxSession({
+    role: 'client',
+    initialWindowBytes: opts.windowBytes,
+    sendFrame: (type, stream, payload) => {
+      framesSent.count += 1;
+      const wire = encodeFrame('client', type, 0, stream, payload);
+      queueMicrotask(() => {
+        for (const frame of decodeFrames('client', wire)) host.handleFrame(frame.type, frame.stream, frame.payload);
+      });
+    },
+  });
+  host = new MuxSession({
+    role: 'host',
+    initialWindowBytes: opts.windowBytes,
+    onStream: opts.onStream,
+    sendFrame: (type, stream, payload) => {
+      framesSent.count += 1;
+      const wire = encodeFrame('host', type, 9, stream, payload);
+      queueMicrotask(() => {
+        for (const frame of decodeFrames('host', wire)) client.handleFrame(frame.type, frame.stream, frame.payload);
+      });
+    },
+  });
+  return { client, host, framesSent };
+}
+
+describe('relay protocol codec', () => {
+  it('round-trips frames on both legs and splits a coalesced message', () => {
+    const a = encodeFrame('client', FRAME_OPEN, 0, 1);
+    const b = encodeFrame('client', FRAME_DATA, 0, 1, Buffer.from('hello'));
+    const frames = decodeFrames('client', Buffer.concat([a, b]));
+    expect(frames.map((f) => [f.type, f.stream, f.payload.toString()])).toEqual([
+      [FRAME_OPEN, 1, ''],
+      [FRAME_DATA, 1, 'hello'],
+    ]);
+    const host = decodeFrames('host', encodeFrame('host', FRAME_WINDOW, 0xffffffff, 3, Buffer.from([0, 0, 1, 0])));
+    expect(host[0]).toMatchObject({ type: FRAME_WINDOW, conn: 0xffffffff, stream: 3 });
+  });
+
+  it('rejects truncated, oversized and unknown frames', () => {
+    const good = encodeFrame('client', FRAME_DATA, 0, 1, Buffer.from('abc'));
+    expect(() => decodeFrames('client', good.subarray(0, good.length - 1))).toThrow(RelayProtocolError);
+    expect(() => decodeFrames('client', good.subarray(0, 6))).toThrow(RelayProtocolError);
+    const unknown = Buffer.from(good);
+    unknown.writeUInt8(99, 4);
+    expect(() => decodeFrames('client', unknown)).toThrow('Unknown relay frame type 99');
+    expect(() => encodeFrame('client', 0, 0, 1)).toThrow(RangeError);
+  });
+
+  it('reads the CONN_OPEN address and cuts reset reasons on a character edge', () => {
+    expect(decodeConnOpen(Buffer.from('{"ip":"203.0.113.7"}'))).toEqual({ ip: '203.0.113.7' });
+    expect(decodeConnOpen(Buffer.from('{"ip":"a b"}'))).toBeNull();
+    expect(decodeConnOpen(Buffer.from('[1]'))).toBeNull();
+    expect(decodeConnOpen(Buffer.from('nope'))).toBeNull();
+    const reason = encodeResetReason('é'.repeat(200));
+    expect(reason.length).toBeLessThanOrEqual(256);
+    expect(reason.toString('utf8')).toBe('é'.repeat(128));
+  });
+
+  it('takes at most 256 frames a message, each the size its type allows, and only the types of its leg', () => {
+    const windows = (count: number): Buffer =>
+      Buffer.concat(Array.from({ length: count }, () => encodeFrame('client', FRAME_WINDOW, 0, 1, Buffer.alloc(4))));
+    expect(decodeFrames('client', windows(256))).toHaveLength(256);
+    expect(() => decodeFrames('client', windows(257))).toThrow(RelayProtocolError);
+    expect(decodeFrames('client', encodeFrame('client', FRAME_DATA, 0, 1, Buffer.alloc(64 * 1024)))).toHaveLength(1);
+    for (const bad of [
+      encodeFrame('client', FRAME_DATA, 0, 1, Buffer.alloc(64 * 1024 + 1)),
+      encodeFrame('client', FRAME_RESET, 0, 1, Buffer.alloc(257)),
+      encodeFrame('client', FRAME_WINDOW, 0, 1, Buffer.alloc(3)),
+      encodeFrame('client', FRAME_WINDOW, 0, 1, Buffer.alloc(5)),
+      encodeFrame('client', FRAME_OPEN, 0, 1, Buffer.alloc(1)),
+      encodeFrame('client', FRAME_FIN, 0, 1, Buffer.alloc(1)),
+      encodeFrame('client', 6, 0, 0, Buffer.from('{"ip":"203.0.113.7"}')),
+      encodeFrame('client', 7, 0, 0),
+    ]) {
+      expect(() => decodeFrames('client', bad)).toThrow(RelayProtocolError);
+    }
+    expect(decodeFrames('host', encodeFrame('host', 6, 3, 0, Buffer.from('{"ip":"203.0.113.7"}')))).toHaveLength(1);
+    expect(() => decodeFrames('host', encodeFrame('host', 6, 3, 0, Buffer.alloc(1025)))).toThrow(RelayProtocolError);
+    expect(() => decodeFrames('host', encodeFrame('host', 7, 3, 0, Buffer.alloc(1)))).toThrow(RelayProtocolError);
+  });
+
+  it('sends a message as soon as it holds 256 frames', () => {
+    vi.useFakeTimers();
+    const sent: Buffer[] = [];
+    const writer = new FrameWriter({ send: (m) => sent.push(m) });
+    for (let i = 0; i < 300; i += 1) writer.push(encodeFrame('client', FRAME_WINDOW, 0, 1, Buffer.alloc(4)));
+    expect(sent).toHaveLength(1);
+    vi.advanceTimersByTime(5);
+    expect(sent.map((m) => decodeFrames('client', m).length)).toEqual([256, 44]);
+  });
+
+  it('coalesces frames for 5 ms or until 64 KiB, never past the message cap', () => {
+    vi.useFakeTimers();
+    const sent: Buffer[] = [];
+    const writer = new FrameWriter({ send: (m) => sent.push(m), maxMessageBytes: 200 * 1024 });
+    writer.push(encodeFrame('client', FRAME_OPEN, 0, 1));
+    writer.push(encodeFrame('client', FRAME_DATA, 0, 1, Buffer.alloc(10)));
+    expect(sent).toHaveLength(0);
+    vi.advanceTimersByTime(5);
+    expect(sent).toHaveLength(1);
+    expect(decodeFrames('client', sent[0]!)).toHaveLength(2);
+    writer.push(encodeFrame('client', FRAME_DATA, 0, 1, Buffer.alloc(64 * 1024)));
+    expect(sent).toHaveLength(2);
+    writer.push(encodeFrame('client', FRAME_DATA, 0, 1, Buffer.alloc(60 * 1024)));
+    expect(sent).toHaveLength(2);
+    writer.push(encodeFrame('client', FRAME_DATA, 0, 1, Buffer.alloc(150 * 1024)));
+    expect(sent).toHaveLength(4);
+    expect(sent.every((m) => m.length <= 200 * 1024)).toBe(true);
+    writer.push(encodeFrame('client', FRAME_DATA, 0, 1, Buffer.alloc(10)));
+    writer.close();
+    vi.advanceTimersByTime(10);
+    expect(sent).toHaveLength(4);
+  });
+});
+
+describe('relay mux', () => {
+  it('moves 20 MB each way under a 256 KiB window and half-closes cleanly', async () => {
+    const payload = randomBytes(20 * 1024 * 1024);
+    let maxInFlight = 0;
+    const { client } = linkedSessions({
+      onStream: (stream) => {
+        void readAll(stream).then((data) => {
+          expect(createHash('sha256').update(data).digest('hex')).toBe(
+            createHash('sha256').update(payload).digest('hex'),
+          );
+          stream.end(payload);
+        });
+      },
+    });
+    const stream = client.openStream();
+    const reply = readAll(stream);
+    stream.end(payload);
+    const got = await reply;
+    expect(got.equals(payload)).toBe(true);
+    maxInFlight = Math.max(maxInFlight, client.streamCount);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(client.streamCount).toBe(0);
+  });
+
+  it('holds a writer at the window until the reader takes data', async () => {
+    let hostStream: MuxStream | null = null;
+    const { client } = linkedSessions({ windowBytes: 1024, onStream: (s) => (hostStream = s) });
+    const stream = client.openStream();
+    let done = false;
+    stream.write(Buffer.alloc(4096), () => (done = true));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(done).toBe(false);
+    expect(hostStream).not.toBeNull();
+    const reader = hostStream!;
+    reader.resume();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(done).toBe(true);
+  });
+
+  it('resets the peer stream on destroy and ends every stream when the session goes', async () => {
+    const hostStreams: MuxStream[] = [];
+    const { client, host } = linkedSessions({ onStream: (s) => hostStreams.push(s) });
+    const a = client.openStream();
+    const b = client.openStream();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(hostStreams.map((s) => s.id)).toEqual([1, 3]);
+    const hostError = new Promise<Error>((resolve) => hostStreams[0]!.once('error', resolve));
+    hostStreams[1]!.on('error', () => {});
+    a.on('error', () => {});
+    a.destroy(new Error('client gave up'));
+    expect((await hostError).message).toBe('client gave up');
+    const bError = new Promise<Error>((resolve) => b.once('error', resolve));
+    client.destroy(new Error('relay gone'));
+    expect((await bError).message).toBe('relay gone');
+    host.destroy();
+    expect(host.streamCount).toBe(0);
+  });
+
+  it('refuses a stream that writes past the granted window', async () => {
+    const hostStreams: MuxStream[] = [];
+    const host = new MuxSession({
+      role: 'host',
+      initialWindowBytes: 16,
+      sendFrame: () => {},
+      onStream: (s) => hostStreams.push(s),
+    });
+    host.handleFrame(FRAME_OPEN, 1, Buffer.alloc(0));
+    const error = new Promise<Error>((resolve) => hostStreams[0]!.once('error', resolve));
+    host.handleFrame(FRAME_DATA, 1, Buffer.alloc(17));
+    expect((await error).message).toContain('flow control window');
+    host.handleFrame(FRAME_OPEN, 2, Buffer.alloc(0));
+    expect(host.streamCount).toBe(0);
+  });
+});
+
+describe('relay addresses', () => {
+  it('accepts workers.dev origins and the Cloudflare address with its key', () => {
+    const key = newRelayKey();
+    expect(parseRelayUrl('https://portato-relay-1a2b3c4d.alice.workers.dev/', false)).toMatchObject({
+      url: 'https://portato-relay-1a2b3c4d.alice.workers.dev',
+      port: 443,
+      secure: true,
+    });
+    const endpoint = { url: 'https://portato-relay-1a2b3c4d.alice.workers.dev', accessKey: key };
+    expect(parseCloudflareAddress(`  ${formatCloudflareAddress(endpoint)} `, false)).toEqual(endpoint);
+    for (const bad of [
+      'http://portato-relay-1a2b3c4d.alice.workers.dev',
+      'https://evil.example.com',
+      'https://a.b.c.workers.dev',
+      'https://-a.alice.workers.dev',
+      'https://x.alice.workers.dev/path',
+      'https://u:p@x.alice.workers.dev',
+      'http://localhost:8787',
+    ]) {
+      expect(parseRelayUrl(bad, false)).toBeNull();
+    }
+    expect(parseRelayUrl('http://localhost:8787', true)).toMatchObject({
+      host: 'localhost',
+      port: 8787,
+      secure: false,
+    });
+    expect(parseCloudflareAddress('https://x.alice.workers.dev/#k=short', false)).toBeNull();
+    expect(parseCloudflareAddress('https://x.alice.workers.dev/', false)).toBeNull();
+  });
+
+  it('maps relay upgrade answers to what they mean', () => {
+    expect(classifyRelayError(new WebSocketUpgradeError(401, 'x', '')).kind).toBe('unauthorized');
+    expect(classifyRelayError(new WebSocketUpgradeError(429, 'x', '')).kind).toBe('limit');
+    expect(classifyRelayError(new WebSocketUpgradeError(503, 'x', 'error code: 1027')).kind).toBe('limit');
+    expect(classifyRelayError(new WebSocketUpgradeError(404, 'x', '')).kind).toBe('offline');
+    expect(classifyRelayError(new Error('ECONNRESET')).kind).toBe('network');
+  });
+});
+
+describe('relay Worker', () => {
+  it('ships the source of relay.mjs (run scripts/generate-relay-source.ts after changing it)', () => {
+    const file = readFileSync(new URL('../src/remote/relay/worker/relay.mjs', import.meta.url), 'utf8');
+    expect(RELAY_SOURCE).toBe(file);
+    const generated = readFileSync(new URL('../src/remote/relay/worker/relay-source.ts', import.meta.url), 'utf8');
+    expect(generated).toBe(relaySourceModule(file));
+  });
+
+  it('closes a leg that sends a message over 1 MiB, over 256 frames, an oversized frame, or a type it never sends', async () => {
+    const { durable, socket } = await relayObject();
+    const data = (count: number, bytes: number): Buffer =>
+      Buffer.concat(Array.from({ length: count }, () => encodeFrame('client', FRAME_DATA, 0, 1, Buffer.alloc(bytes))));
+    const fromClient = async (message: Buffer): Promise<{ host: DoSocket; client: DoSocket }> => {
+      const host = socket('host');
+      const client = socket('c:7');
+      await durable.webSocketMessage(client, toArrayBuffer(message));
+      return { host, client };
+    };
+
+    // 256 frames in exactly 1 MiB pass, and the host gets them with the conn put in: 1 MiB + 256 * 4 bytes.
+    const full = await fromClient(data(256, 4087));
+    expect(full.client.closed).toBeNull();
+    expect(full.host.sent.map((m) => m.length)).toEqual([1024 * 1024 + 1024]);
+    const forwarded = decodeFrames('host', Buffer.from(full.host.sent[0]!));
+    expect(forwarded).toHaveLength(256);
+    expect(forwarded.every((f) => f.conn === 7 && f.payload.length === 4087)).toBe(true);
+
+    expect(
+      (await fromClient(Buffer.concat([data(1, 4087), Buffer.alloc(1024 * 1024 - 4096 + 1)]))).client.closed?.code,
+    ).toBe(1009);
+    const tooBig = await fromClient(Buffer.alloc(1024 * 1024 + 1));
+    expect(tooBig.client.closed?.code).toBe(1009);
+    expect(tooBig.host.sent).toEqual([]);
+    for (const bad of [
+      Buffer.concat(Array.from({ length: 257 }, () => encodeFrame('client', FRAME_WINDOW, 0, 1, Buffer.alloc(4)))),
+      encodeFrame('client', FRAME_DATA, 0, 1, Buffer.alloc(64 * 1024 + 1)),
+      encodeFrame('client', FRAME_RESET, 0, 1, Buffer.alloc(257)),
+      encodeFrame('client', FRAME_WINDOW, 0, 1, Buffer.alloc(3)),
+      encodeFrame('client', FRAME_OPEN, 0, 1, Buffer.alloc(1)),
+      encodeFrame('client', 6, 0, 0, Buffer.from('{"ip":"x"}')),
+      encodeFrame('client', 7, 0, 0),
+    ]) {
+      const result = await fromClient(bad);
+      expect(result.client.closed?.code).toBe(1002);
+      expect(result.host.sent).toEqual([]);
+    }
+
+    const fromHost = async (message: Buffer): Promise<{ host: DoSocket; client: DoSocket }> => {
+      const host = socket('host');
+      const client = socket('c:7');
+      await durable.webSocketMessage(host, toArrayBuffer(message));
+      return { host, client };
+    };
+    const good = await fromHost(encodeFrame('host', FRAME_DATA, 7, 1, Buffer.from('hi')));
+    expect(good.host.closed).toBeNull();
+    expect(decodeFrames('client', Buffer.from(good.client.sent[0]!))[0]!.payload.toString()).toBe('hi');
+    expect((await fromHost(Buffer.alloc(1024 * 1024 + 1))).host.closed?.code).toBe(1009);
+    for (const bad of [
+      encodeFrame('host', FRAME_OPEN, 7, 1),
+      encodeFrame('host', 6, 7, 0, Buffer.from('{"ip":"x"}')),
+      encodeFrame('host', 7, 7, 0, Buffer.alloc(1)),
+      encodeFrame('host', FRAME_DATA, 7, 1, Buffer.alloc(64 * 1024 + 1)),
+      Buffer.concat(Array.from({ length: 257 }, () => encodeFrame('host', FRAME_WINDOW, 7, 1, Buffer.alloc(4)))),
+    ]) {
+      const result = await fromHost(bad);
+      expect(result.host.closed?.code).toBe(1002);
+      expect(result.client.sent).toEqual([]);
+    }
+  });
+
+  it('reads relay sockets with the relay message cap: 1 MiB to a client, 1 MiB + 1 KiB to the host', async () => {
+    const server = http.createServer();
+    const upgraded = new Set<Duplex>();
+    server.on('upgrade', (req: http.IncomingMessage, sock: Duplex, head: Buffer) => {
+      upgraded.add(sock);
+      const ws = acceptWebSocketUpgrade(req, sock, head, NO_KEEPALIVE);
+      if (ws === null) return;
+      const limit = req.url === '/v1/host' ? 1024 * 1024 + 1024 : 1024 * 1024;
+      ws.send(Buffer.alloc(limit));
+      ws.send(Buffer.alloc(limit + 1));
+      // A reader without the cap takes both and sees this close instead of 1009.
+      ws.close(1000, 'done');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => {
+      for (const sock of upgraded) sock.destroy();
+      return new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    const url = `http://127.0.0.1:${String((server.address() as net.AddressInfo).port)}`;
+    for (const path of ['/v1/host', '/v1/connect']) {
+      const ws = await connectRelaySocket({
+        url,
+        path,
+        headers: {},
+        allowInsecure: true,
+        timeoutMs: 2_000,
+        wsOptions: NO_KEEPALIVE,
+      });
+      const sizes: number[] = [];
+      ws.on('message', (message) => sizes.push(message.length));
+      const code = await new Promise<number>((resolve) => ws.once('close', (c) => resolve(c)));
+      expect(code).toBe(1009);
+      expect(sizes).toEqual([path === '/v1/host' ? 1024 * 1024 + 1024 : 1024 * 1024]);
+    }
+  });
+
+  it('serves the info page, and turns away bad paths, plain requests, other protocols and wrong keys', async () => {
+    const keys = { hostKey: newRelayKey(), accessKey: newRelayKey() };
+    const relay = await startFakeRelay(keys);
+    cleanups.push(() => relay.close());
+    const info = await fetch(`${relay.url}/`);
+    expect(info.status).toBe(200);
+    expect(await info.text()).toContain('This is a Portato relay.');
+    expect((await fetch(`${relay.url}/nope`)).status).toBe(404);
+    expect((await fetch(`${relay.url}/v1/connect`)).status).toBe(426);
+
+    const { connectRelaySocket } = await import('../src/remote/relay/connect.js');
+    const base = { url: relay.url, allowInsecure: true, timeoutMs: 2_000, wsOptions: NO_KEEPALIVE };
+    await expect(
+      connectRelaySocket({ ...base, path: '/v1/host', headers: { Authorization: `Bearer ${keys.accessKey}` } }),
+    ).rejects.toMatchObject({ kind: 'unauthorized', statusCode: 401 });
+    await expect(
+      connectRelaySocket({ ...base, path: '/v1/connect', headers: { 'x-portato-relay-key': keys.hostKey } }),
+    ).rejects.toMatchObject({ kind: 'unauthorized' });
+    await expect(
+      connectRelaySocket({
+        ...base,
+        path: '/v1/connect',
+        headers: { 'x-portato-relay-key': keys.accessKey, 'x-portato-relay-protocol': '2' },
+      }),
+    ).rejects.toMatchObject({ kind: 'protocol', statusCode: 400 });
+    expect(relay.socketCount()).toBe(0);
+  });
+});
+
+interface Chain {
+  relay: FakeRelay;
+  endpoint: RelayEndpoint;
+  identity: HostIdentity;
+  store: RemoteStore;
+  gateway: RemoteGateway;
+  gatewayPort: number;
+  connector: RelayHostConnector;
+  statuses: RelayHostStatus[];
+  dialer: RemoteDialer;
+  relayDialer: RelayDialer;
+  route: (hostId: string | null) => RemoteRoute;
+}
+
+async function startChain(opts: { connectDirect?: DirectConnector; nearby?: boolean } = {}): Promise<Chain> {
+  vi.stubEnv('MLX_REMOTE_RELAY_ALLOW_INSECURE', '1');
+  const dir = await mkdtemp(join(tmpdir(), 'portato-relay-'));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  const keys = { hostKey: newRelayKey(), accessKey: newRelayKey() };
+  const relay = await startFakeRelay(keys);
+  cleanups.push(() => relay.close());
+  const endpoint: RelayEndpoint = { url: relay.url, accessKey: keys.accessKey };
+  const identity = await loadOrCreateHostIdentity(join(dir, 'identity'), 'Mac Studio');
+  const store = await openRemoteStore({ dir: join(dir, 'store'), secretBox: plainSecretBox() });
+  const gateway = createRemoteGateway({
+    identity,
+    store,
+    getMode: () => 'control',
+    getHostName: () => 'Mac Studio',
+    port: 0,
+    host: '127.0.0.1',
+    getInferenceTarget: () => null,
+    wsOptions: NO_KEEPALIVE,
+    getRelay: () => endpoint,
+  });
+  const { port: gatewayPort } = await gateway.start();
+  cleanups.push(async () => {
+    await gateway.stop();
+    await store.flush();
+  });
+  const statuses: RelayHostStatus[] = [];
+  const connector = createRelayHostConnector({
+    url: relay.url,
+    hostKey: keys.hostKey,
+    allowInsecure: true,
+    acceptConnection: (stream, meta) => gateway.acceptConnection(stream, meta),
+    onStatus: (status) => statuses.push(status),
+    wsOptions: NO_KEEPALIVE,
+    backoffBaseMs: 5,
+    backoffMaxMs: 20,
+  });
+  cleanups.push(() => connector.stop());
+  connector.start();
+  await vi.waitFor(() => expect(connector.getStatus()).toBe('connected'));
+  const relayDialer = new RelayDialer({ allowInsecure: () => true, wsOptions: NO_KEEPALIVE, idleMs: 50 });
+  const dialer = createRemoteDialer({
+    isNearby: () => opts.nearby ?? false,
+    relay: relayDialer,
+    ...(opts.connectDirect !== undefined ? { connectDirect: opts.connectDirect } : {}),
+    directProbeMs: 200,
+  });
+  cleanups.push(() => dialer.close());
+  return {
+    relay,
+    endpoint,
+    identity,
+    store,
+    gateway,
+    gatewayPort,
+    connector,
+    statuses,
+    dialer,
+    relayDialer,
+    route: (hostId) => ({ dialer, hostId, relay: endpoint }),
+  };
+}
+
+const refuseDirect: DirectConnector = () => Promise.reject(new Error('connect ECONNREFUSED'));
+
+describe('relay end to end (in-process Worker)', () => {
+  it('asks to pair through the relay and labels the request with the relay-seen address', async () => {
+    const chain = await startChain();
+    const accepted = await requestRemotePairing({
+      host: '',
+      port: 0,
+      deviceName: 'MacBook Air',
+      requestSecret: randomBytes(16).toString('hex'),
+      timeoutMs: 5_000,
+      via: chain.route(null),
+    });
+    expect(accepted.hostId).toBe(chain.identity.hostId);
+    const requests = chain.store.listPairRequests();
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.address).toBe('203.0.113.7 through Cloudflare');
+  });
+
+  it('pairs and pings through the relay, and the replies carry the relay', async () => {
+    const chain = await startChain();
+    const pairing = chain.store.startPairing({
+      scope: 'control',
+      hostId: chain.identity.hostId,
+      hostName: 'Mac Studio',
+      addresses: [],
+      port: chain.gatewayPort,
+      certFingerprint256: chain.identity.certFingerprint256,
+      shortCode: chain.identity.shortCode,
+    });
+    const paired = await pairWithRemoteHost({
+      host: '',
+      port: 0,
+      pin: pairing.pin,
+      deviceName: 'MacBook Air',
+      expectedShortCode: chain.identity.shortCode,
+      timeoutMs: 5_000,
+      via: chain.route(null),
+    });
+    expect(paired.path).toBe('relay');
+    expect(paired.relay).toEqual(chain.endpoint);
+    const ping = await pingRemoteHost({
+      host: '',
+      port: 0,
+      certFingerprint256: paired.certFingerprint256,
+      deviceToken: paired.deviceToken,
+      labels: { name: 'MacBook Air', hostId: null },
+      timeoutMs: 5_000,
+      via: chain.route(paired.hostId),
+    });
+    expect(ping).toMatchObject({ ok: true, hostId: chain.identity.hostId, path: 'relay', relay: chain.endpoint });
+    expect(chain.dialer.pathOf(paired.hostId)).toBe('relay');
+  });
+
+  it('goes direct when the host answers on its address, else through the relay, and caches the choice', async () => {
+    let directTries = 0;
+    const countingDirect: DirectConnector = (host, port, timeoutMs, signal) => {
+      directTries += 1;
+      return new Promise<Duplex>((resolve, reject) => {
+        const socket = net.connect({ host, port });
+        socket.once('connect', () => resolve(socket));
+        socket.once('error', reject);
+        signal?.addEventListener('abort', () => socket.destroy());
+        void timeoutMs;
+      });
+    };
+    const chain = await startChain({ connectDirect: countingDirect });
+    const hostId = chain.identity.hostId;
+    const direct = await openVerifiedPqTlsSocket({
+      host: '127.0.0.1',
+      port: chain.gatewayPort,
+      timeoutMs: 5_000,
+      via: chain.route(hostId),
+    });
+    expect(direct.path).toBe('direct');
+    direct.socket.destroy();
+
+    const chainOffline = await startChain({ connectDirect: refuseDirect });
+    const viaRelay = await openVerifiedPqTlsSocket({
+      host: '127.0.0.1',
+      port: 1,
+      timeoutMs: 5_000,
+      via: chainOffline.route(hostId),
+    });
+    expect(viaRelay.path).toBe('relay');
+    viaRelay.socket.destroy();
+    expect(chainOffline.dialer.pathOf(hostId)).toBe('relay');
+    expect(directTries).toBe(1);
+  });
+
+  it('falls back to the relay when the saved address is another TLS service, and caches only the verified path', async () => {
+    const other = generateSelfSignedEcCert('Another service');
+    const stranger = tls.createServer(
+      { key: other.keyPem, cert: other.certPem, minVersion: 'TLSv1.3', ecdhCurve: 'X25519MLKEM768' },
+      (socket) => socket.end(),
+    );
+    await new Promise<void>((resolve) => stranger.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise<void>((resolve) => stranger.close(() => resolve())));
+    const strangerPort = (stranger.address() as net.AddressInfo).port;
+    let directTries = 0;
+    const tcp: DirectConnector = (host, port) => {
+      directTries += 1;
+      return new Promise<Duplex>((resolve, reject) => {
+        const socket = net.connect({ host, port });
+        socket.once('connect', () => resolve(socket));
+        socket.once('error', reject);
+      });
+    };
+    const chain = await startChain({ connectDirect: tcp });
+    const hostId = chain.identity.hostId;
+    const dial = () =>
+      openVerifiedPqTlsSocket({
+        host: '127.0.0.1',
+        port: strangerPort,
+        expectedFingerprint256: chain.identity.certFingerprint256,
+        timeoutMs: 5_000,
+        via: chain.route(hostId),
+      });
+    const first = await dial();
+    expect(first.path).toBe('relay');
+    expect(first.fingerprint256).toBe(chain.identity.certFingerprint256);
+    first.socket.destroy();
+    expect(chain.dialer.pathOf(hostId)).toBe('relay');
+    expect(directTries).toBe(1);
+
+    const second = await dial();
+    expect(second.path).toBe('relay');
+    second.socket.destroy();
+    expect(directTries).toBe(1);
+  });
+
+  it('reports a host that is not connected to Cloudflare', async () => {
+    const chain = await startChain({ connectDirect: refuseDirect });
+    chain.connector.stop();
+    await vi.waitFor(() => expect(chain.relay.socketCount('host')).toBe(0));
+    await expect(
+      openVerifiedPqTlsSocket({ host: '', port: 0, timeoutMs: 5_000, via: chain.route(null) }),
+    ).rejects.toThrow(RELAY_HOST_OFFLINE_TEXT);
+  });
+
+  it('reconnects the host leg after Cloudflare drops it, and reports the daily limit', async () => {
+    const chain = await startChain();
+    chain.relay.failUpgradesWith(429, 'daily-limit');
+    chain.relay.dropAll();
+    await vi.waitFor(() => expect(chain.connector.getStatus()).toBe('limit'));
+    chain.relay.failUpgradesWith(null);
+    chain.connector.stop();
+    chain.connector.start();
+    await vi.waitFor(() => expect(chain.connector.getStatus()).toBe('connected'));
+    expect(chain.statuses).toContain('reconnecting');
+  });
+
+  it('closes an idle client relay connection', async () => {
+    const chain = await startChain();
+    const verified = await openVerifiedPqTlsSocket({ host: '', port: 0, timeoutMs: 5_000, via: chain.route(null) });
+    expect(chain.relayDialer.sessionCount).toBe(1);
+    verified.socket.destroy();
+    await vi.waitFor(() => expect(chain.relayDialer.sessionCount).toBe(0));
+    expect(new RelayConnectError('offline', 'x').kind).toBe('offline');
+  });
+});
