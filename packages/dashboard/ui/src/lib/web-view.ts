@@ -1,14 +1,15 @@
 /**
  * Peek: the shell's docked pane of in-app pages, in tabs beside the main column. A link opens a web tab there instead
  * of the user's browser, a server on this machine a local tab, and a finished `html` or `svg` code block a preview tab.
- * Only the desktop app has `<webview>`; anywhere else a link opens as before and nothing opens here. Tabs live for the
- * window's life and are not kept.
+ * The agent's browser tools drive agent tabs, which MAIN opens, drives and closes. Only the desktop app has
+ * `<webview>`; anywhere else a link opens as before and nothing opens here. Tabs live for the window's life and are
+ * not kept.
  */
 
 import { useSyncExternalStore } from 'react';
 
 import { readLinkTarget } from './link-target';
-import { originOf, tabKindOf } from './web-address';
+import { hostLabel, originOf, tabKindOf } from './web-address';
 import { isWebCommand, WEB_COMMAND_MESSAGE, WEB_PEEK_MESSAGE, type WebCommand } from './web-commands';
 
 /** How a web page came to open: only a plain click with the Peek setting shows the one-time notice. */
@@ -21,7 +22,22 @@ export type PeekVia = 'click' | 'shift-click' | 'menu' | 'actions';
 export type WebTab =
   | { id: number; kind: 'web' | 'local'; src: string; mount: number; via: PeekVia }
   | { id: number; kind: 'preview'; src: string; mount: number; previewId: string; code: string }
+  | AgentTab
   | { id: number; kind: 'empty' };
+
+/**
+ * A tab the agent's browser tools drive. MAIN minted `ticket` for its `<webview>` and loads every page in it; the tab
+ * never starts again at a new `src`. `conv`: the conversation whose agent drives it.
+ */
+export interface AgentTab {
+  id: number;
+  kind: 'agent';
+  src: 'about:blank';
+  mount: 0;
+  ticket: string;
+  conv: string;
+  mode: 'chat' | 'work';
+}
 
 export type PageTab = Exclude<WebTab, { kind: 'empty' }>;
 
@@ -35,6 +51,32 @@ export interface TabMeta {
   status: TabStatus;
 }
 
+/** Who has an agent tab, as MAIN says: the agent, the user (Take over), nobody for this turn (Stop), or no turn. */
+export type AgentTabState = 'driving' | 'user' | 'stopped' | 'idle';
+
+export const AGENT_VERBS = ['open', 'read', 'click', 'type', 'pick', 'press', 'scroll', 'screenshot', 'back'] as const;
+export type AgentVerb = (typeof AGENT_VERBS)[number];
+
+/** The agent's step on its tab: `target` is the item's name, the host, the key or the option. */
+export interface AgentAction {
+  verb: AgentVerb;
+  target: string | null;
+}
+
+export interface AgentLive {
+  state: AgentTabState;
+  /** The last step; null before the first. */
+  action: AgentAction | null;
+  /** The step runs now. */
+  busy: boolean;
+  /** An address MAIN did not open, until the user dismisses it. */
+  blocked: { url: string | null; serial: number } | null;
+  /** Changes on each key the page did not take because the agent drives. */
+  nudge: number;
+  /** Changes each time MAIN says the page crashed. */
+  crash: number;
+}
+
 export interface WebPaneState {
   tabs: readonly WebTab[];
   active: number | null;
@@ -43,12 +85,14 @@ export interface WebPaneState {
   meta: Readonly<Record<number, TabMeta>>;
   /** The tab whose page (or address field) takes the focus, with a serial that changes on every request. */
   focus: { tab: number; serial: number } | null;
+  /** Each agent tab's state, by tab id. */
+  agents: Readonly<Record<number, AgentLive>>;
 }
 
-/** A tab past this many closes the oldest one that is not in front. */
+/** A user's tab past this many closes the oldest user's tab that is not in front. Agent tabs are not counted. */
 export const TAB_CAP = 6;
 
-const EMPTY: WebPaneState = { tabs: [], active: null, shown: false, meta: {}, focus: null };
+const EMPTY: WebPaneState = { tabs: [], active: null, shown: false, meta: {}, focus: null, agents: {} };
 
 let state: WebPaneState = EMPTY;
 let nextId = 0;
@@ -118,19 +162,28 @@ function normalized(url: string): string {
   }
 }
 
-/** Adds `tab` in front and shows the pane. Past {@link TAB_CAP}, the oldest tab that was not in front goes. */
+function userTabs(tabs: readonly WebTab[]): number {
+  let n = 0;
+  for (const tab of tabs) if (tab.kind !== 'agent') n += 1;
+  return n;
+}
+
+/**
+ * Adds `tab` in front and shows the pane. Past {@link TAB_CAP}, the oldest user's tab that was not in front goes; MAIN
+ * alone closes agent tabs.
+ */
 function add(tab: WebTab, meta: TabMeta): void {
   let tabs = [...state.tabs];
   const nextMeta = { ...state.meta, [tab.id]: meta };
-  while (tabs.length >= TAB_CAP) {
-    const behind = tabs.filter((each) => each.id !== state.active);
+  while (userTabs(tabs) >= TAB_CAP) {
+    const behind = tabs.filter((each) => each.id !== state.active && each.kind !== 'agent');
     const oldest = behind.reduce<WebTab | null>((min, each) => (min === null || each.id < min.id ? each : min), null);
     if (oldest === null) break;
     tabs = tabs.filter((each) => each.id !== oldest.id);
     delete nextMeta[oldest.id];
   }
   tabs.push(tab);
-  set({ tabs, active: tab.id, shown: true, meta: nextMeta, focus: focusOn(tab.id) });
+  set({ ...state, tabs, active: tab.id, shown: true, meta: nextMeta, focus: focusOn(tab.id) });
 }
 
 /** Brings a tab in front, shows the pane, and gives its page the focus. */
@@ -212,7 +265,7 @@ export function openEmptyTab(): void {
 export function navigateTab(id: number, url: string): void {
   const kind = tabKindOf(url);
   const tab = state.tabs.find((each) => each.id === id);
-  if (kind === null || tab === undefined || tab.kind === 'preview') return;
+  if (kind === null || tab === undefined || tab.kind === 'preview' || tab.kind === 'agent') return;
   const href = normalized(url);
   if (tab.kind !== 'empty' && tab.kind !== kind) {
     openWebView(href, { via: 'actions' });
@@ -230,11 +283,7 @@ export function activateTab(id: number): void {
   set({ ...state, active: id, shown: true });
 }
 
-/**
- * Closes a tab. The tab in front goes to its right-hand neighbour (else its left), whose page takes the focus.
- * Closing the last tab hides the pane and clears it.
- */
-export function closeTab(id: number): void {
+function removeTab(id: number): void {
   const at = state.tabs.findIndex((tab) => tab.id === id);
   if (at === -1) return;
   const tabs = state.tabs.filter((tab) => tab.id !== id);
@@ -244,12 +293,25 @@ export function closeTab(id: number): void {
   }
   const meta = { ...state.meta };
   delete meta[id];
+  const agents = { ...state.agents };
+  delete agents[id];
   if (state.active !== id) {
-    set({ ...state, tabs, meta });
+    set({ ...state, tabs, meta, agents });
     return;
   }
   const next = tabs[Math.min(at, tabs.length - 1)]!;
-  set({ ...state, tabs, meta, active: next.id, focus: focusOn(next.id) });
+  set({ ...state, tabs, meta, agents, active: next.id, focus: focusOn(next.id) });
+}
+
+/**
+ * Closes a tab. The tab in front goes to its right-hand neighbour (else its left), whose page takes the focus.
+ * Closing the last tab hides the pane and clears it. An agent tab tells MAIN first, which stops the agent's browsing.
+ */
+export function closeTab(id: number): void {
+  const tab = state.tabs.find((each) => each.id === id);
+  if (tab === undefined) return;
+  if (tab.kind === 'agent') postAgentAction(tab.ticket, 'close');
+  removeTab(id);
 }
 
 /** A tab's page reports where it is, its title or how its load went. */
@@ -273,6 +335,278 @@ export function togglePane(): void {
     return;
   }
   setPaneShown(!state.shown);
+}
+
+/** The agent tab of a conversation, or null. */
+export function agentTabOf(conv: string, from: WebPaneState = state): AgentTab | null {
+  for (const tab of from.tabs) if (tab.kind === 'agent' && tab.conv === conv) return tab;
+  return null;
+}
+
+function agentTabByTicket(ticket: string): AgentTab | null {
+  for (const tab of state.tabs) if (tab.kind === 'agent' && tab.ticket === ticket) return tab;
+  return null;
+}
+
+/** The agent drives the tab: it is `driving` (the conversation may wait on a card meanwhile). */
+export function agentDrives(live: AgentLive | undefined): boolean {
+  return live?.state === 'driving';
+}
+
+function getAnyDriving(): boolean {
+  for (const tab of state.tabs) if (tab.kind === 'agent' && agentDrives(state.agents[tab.id])) return true;
+  return false;
+}
+
+/** Some agent tab is driven now, shown or not. */
+export function useAgentDriving(): boolean {
+  return useSyncExternalStore(subscribe, getAnyDriving, () => false);
+}
+
+/**
+ * The host of the page a conversation's agent tab shows (`host:port`), `''` while it shows no web page, or null when
+ * the conversation has no agent tab.
+ */
+export function useAgentTabHost(conv: string | null): string | null {
+  const read = (): string | null => {
+    const tab = conv === null ? null : agentTabOf(conv);
+    if (tab === null) return null;
+    const url = tabUrl(tab);
+    return tabKindOf(url) === null ? '' : hostLabel(url);
+  };
+  return useSyncExternalStore(subscribe, read, () => null);
+}
+
+/** Brings a conversation's agent tab up and shows the pane; the focus stays where it is. */
+export function showAgentTab(conv: string): void {
+  const tab = agentTabOf(conv);
+  if (tab !== null) set({ ...state, active: tab.id, shown: true });
+}
+
+/** The user dismissed the line of an address MAIN did not open. */
+export function dismissAgentBlocked(id: number): void {
+  const live = state.agents[id];
+  if (live === undefined || live.blocked === null) return;
+  set({ ...state, agents: { ...state.agents, [id]: { ...live, blocked: null } } });
+}
+
+/** The user's choices on an agent tab, as MAIN reads them. */
+export type AgentTabAction = 'take-over' | 'hand-back' | 'stop' | 'close';
+
+export const AGENT_TAB_MESSAGE = 'mlx:agent-tab';
+export const AGENT_TAB_ACTION_MESSAGE = 'mlx:agent-tab-action';
+export const AGENT_TAB_FOCUS_MESSAGE = 'mlx:agent-tab-focus';
+
+/** The desktop preload checks the shape again and hands it to MAIN; anywhere else nobody hears it. */
+function postAgentAction(ticket: string, action: AgentTabAction): void {
+  window.postMessage({ type: AGENT_TAB_ACTION_MESSAGE, ticket, action }, '*');
+}
+
+export function agentTabAction(id: number, action: Exclude<AgentTabAction, 'close'>): void {
+  const tab = state.tabs.find((each) => each.id === id);
+  if (tab !== undefined && tab.kind === 'agent') postAgentAction(tab.ticket, action);
+}
+
+/** What MAIN says about an agent tab, as the desktop preload posts it. */
+export type AgentTabMessage =
+  | { type: 'open'; ticket: string; conv: string; mode: 'chat' | 'work' }
+  | { type: 'front'; ticket: string; conv: string }
+  | { type: 'state'; ticket: string; state: AgentTabState; action: AgentAction | null; busy: boolean }
+  | { type: 'close'; ticket: string }
+  | { type: 'notice'; ticket: string; notice: 'blocked' | 'key-blocked' | 'crashed'; url: string | null }
+  | { type: 'focus'; ticket: string; id: string }
+  | { type: 'key-done'; ticket: string; id: string };
+
+const TICKET_CHARS = 32;
+const CONV_MAX_CHARS = 128;
+const TARGET_MAX_CHARS = 200;
+/** MAIN cuts a longer address to 2,048 characters and adds `…`. */
+const NOTICE_URL_MAX_CHARS = 2_049;
+const FOCUS_ID_MAX_CHARS = 64;
+
+function isTicket(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length !== TICKET_CHARS) return false;
+  for (const ch of value) if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return false;
+  return true;
+}
+
+function isText(value: unknown, max: number): value is string {
+  return typeof value === 'string' && value.length >= 1 && value.length <= max;
+}
+
+function hasOnly(record: Record<string, unknown>, keys: readonly string[]): boolean {
+  const own = Object.keys(record);
+  return own.length === keys.length && keys.every((key) => Object.hasOwn(record, key));
+}
+
+function readAction(value: unknown): AgentAction | null | undefined {
+  if (value === null) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  if (!hasOnly(record, ['verb', 'target'])) return undefined;
+  if (!(AGENT_VERBS as readonly unknown[]).includes(record.verb)) return undefined;
+  if (record.target !== null && !isText(record.target, TARGET_MAX_CHARS)) return undefined;
+  return { verb: record.verb as AgentVerb, target: record.target as string | null };
+}
+
+function readNoticeUrl(value: unknown): string | null | undefined {
+  if (value === null) return null;
+  if (!isText(value, NOTICE_URL_MAX_CHARS)) return undefined;
+  return value.startsWith('https://') || value.startsWith('http://') ? value : undefined;
+}
+
+/** One message of MAIN's, with exactly its keys and values in range; else null. */
+export function readAgentTabMessage(value: unknown): AgentTabMessage | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const r = value as Record<string, unknown>;
+  if (!isTicket(r.ticket)) return null;
+  const ticket = r.ticket;
+  switch (r.type) {
+    case 'open':
+      if (!hasOnly(r, ['type', 'ticket', 'conv', 'mode']) || !isText(r.conv, CONV_MAX_CHARS)) return null;
+      return r.mode === 'chat' || r.mode === 'work' ? { type: 'open', ticket, conv: r.conv, mode: r.mode } : null;
+    case 'front':
+      if (!hasOnly(r, ['type', 'ticket', 'conv']) || !isText(r.conv, CONV_MAX_CHARS)) return null;
+      return { type: 'front', ticket, conv: r.conv };
+    case 'state': {
+      if (!hasOnly(r, ['type', 'ticket', 'state', 'action', 'busy']) || typeof r.busy !== 'boolean') return null;
+      const tabState = r.state;
+      if (tabState !== 'driving' && tabState !== 'user' && tabState !== 'stopped' && tabState !== 'idle') return null;
+      const action = readAction(r.action);
+      return action === undefined ? null : { type: 'state', ticket, state: tabState, action, busy: r.busy };
+    }
+    case 'close':
+      return hasOnly(r, ['type', 'ticket']) ? { type: 'close', ticket } : null;
+    case 'notice': {
+      if (!hasOnly(r, ['type', 'ticket', 'notice', 'url'])) return null;
+      const notice = r.notice;
+      if (notice !== 'blocked' && notice !== 'key-blocked' && notice !== 'crashed') return null;
+      const url = readNoticeUrl(r.url);
+      return url === undefined ? null : { type: 'notice', ticket, notice, url };
+    }
+    case 'focus':
+    case 'key-done':
+      if (!hasOnly(r, ['type', 'ticket', 'id']) || !isText(r.id, FOCUS_ID_MAX_CHARS)) return null;
+      return { type: r.type, ticket, id: r.id };
+    default:
+      return null;
+  }
+}
+
+/** What an agent tab's page does with MAIN's focus ask: whether its `<webview>` took the focus, and keys done. */
+export interface AgentFocusHandler {
+  focus(id: string): boolean;
+  keyDone(id: string): void;
+}
+
+const focusHandlers = new Map<string, AgentFocusHandler>();
+
+/** An agent tab's page answers MAIN's focus asks for its ticket. Returns the unregister. */
+export function registerAgentFocus(ticket: string, handler: AgentFocusHandler): () => void {
+  focusHandlers.set(ticket, handler);
+  return () => {
+    if (focusHandlers.get(ticket) === handler) focusHandlers.delete(ticket);
+  };
+}
+
+/** The conversation the window shows now, or null: `front` brings its agent tab up only then. */
+let screenConversation: string | null = null;
+
+export function setScreenConversation(conv: string | null): void {
+  screenConversation = conv;
+}
+
+/** Messages MAIN sent for a ticket the page has no tab for yet: the tab starts from them when `open` comes. */
+const early = new Map<string, { live: AgentLive | null; front: boolean }>();
+const EARLY_MAX = 8;
+
+function freshLive(): AgentLive {
+  return { state: 'driving', action: null, busy: true, blocked: null, nudge: 0, crash: 0 };
+}
+
+function keepEarly(ticket: string, change: { live?: AgentLive; front?: boolean }): void {
+  const was = early.get(ticket) ?? { live: null, front: false };
+  early.delete(ticket);
+  early.set(ticket, { live: change.live ?? was.live, front: change.front ?? was.front });
+  while (early.size > EARLY_MAX) early.delete(early.keys().next().value!);
+}
+
+function setLive(id: number, live: AgentLive): void {
+  set({ ...state, agents: { ...state.agents, [id]: live } });
+}
+
+/** Brings the tab up and shows the pane when its conversation is the one on screen; never moves the focus. */
+function front(tab: AgentTab): void {
+  if (tab.conv !== screenConversation) return;
+  if (state.active === tab.id && state.shown) return;
+  set({ ...state, active: tab.id, shown: true, focus: null });
+}
+
+/** Applies one message of MAIN's to the tabs. The focus ask and its end go to the tab's page. */
+export function applyAgentTabMessage(message: AgentTabMessage): void {
+  if (message.type === 'open') {
+    if (agentTabByTicket(message.ticket) !== null) return;
+    const kept = early.get(message.ticket);
+    early.delete(message.ticket);
+    nextId += 1;
+    const tab: AgentTab = {
+      id: nextId,
+      kind: 'agent',
+      src: 'about:blank',
+      mount: 0,
+      ticket: message.ticket,
+      conv: message.conv,
+      mode: message.mode,
+    };
+    set({
+      ...state,
+      tabs: [...state.tabs, tab],
+      active: state.active ?? tab.id,
+      meta: { ...state.meta, [tab.id]: freshMeta(tab.src) },
+      agents: { ...state.agents, [tab.id]: kept?.live ?? freshLive() },
+    });
+    if (kept?.front === true) front(tab);
+    return;
+  }
+  const tab = agentTabByTicket(message.ticket);
+  switch (message.type) {
+    case 'front':
+      if (tab === null) keepEarly(message.ticket, { front: true });
+      else if (tab.conv === message.conv) front(tab);
+      return;
+    case 'state': {
+      const was =
+        tab === null ? (early.get(message.ticket)?.live ?? freshLive()) : (state.agents[tab.id] ?? freshLive());
+      const live = { ...was, state: message.state, action: message.action, busy: message.busy };
+      if (tab === null) keepEarly(message.ticket, { live });
+      else setLive(tab.id, live);
+      return;
+    }
+    case 'close':
+      early.delete(message.ticket);
+      if (tab !== null) removeTab(tab.id);
+      return;
+    case 'notice': {
+      if (tab === null) return;
+      const was = state.agents[tab.id] ?? freshLive();
+      if (message.notice === 'blocked') {
+        setLive(tab.id, { ...was, blocked: { url: message.url, serial: (was.blocked?.serial ?? 0) + 1 } });
+      } else if (message.notice === 'key-blocked') {
+        setLive(tab.id, { ...was, nudge: was.nudge + 1 });
+      } else {
+        setLive(tab.id, { ...was, crash: was.crash + 1 });
+      }
+      return;
+    }
+    case 'focus': {
+      const ok = tab !== null && focusHandlers.get(message.ticket)?.focus(message.id) === true;
+      window.postMessage({ type: AGENT_TAB_FOCUS_MESSAGE, ticket: message.ticket, id: message.id, ok }, '*');
+      return;
+    }
+    case 'key-done':
+      focusHandlers.get(message.ticket)?.keyDone(message.id);
+      return;
+  }
 }
 
 /** The user's browser: the window-open handler in MAIN hands every pop-up to it. */
@@ -325,6 +659,18 @@ export function onWebCommand(listener: (command: WebCommand) => void): () => voi
   const onMessage = (event: MessageEvent): void => {
     const message = windowMessage(event);
     if (message?.type === WEB_COMMAND_MESSAGE && isWebCommand(message.command)) listener(message.command);
+  };
+  window.addEventListener('message', onMessage);
+  return () => window.removeEventListener('message', onMessage);
+}
+
+/** MAIN's messages about agent tabs, as the desktop preload posts them. Returns the unsubscribe. */
+export function onAgentTab(listener: (message: AgentTabMessage) => void): () => void {
+  const onMessage = (event: MessageEvent): void => {
+    const message = windowMessage(event);
+    if (message?.type !== AGENT_TAB_MESSAGE) return;
+    const read = readAgentTabMessage(message.event);
+    if (read !== null) listener(read);
   };
   window.addEventListener('message', onMessage);
   return () => window.removeEventListener('message', onMessage);

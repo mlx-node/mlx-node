@@ -10,7 +10,8 @@ import { titleWhileCut } from '../lib/hover-title';
 import { truncateMiddle } from '../lib/labels';
 import { hasInsetTrafficLights, isMacPlatform } from '../lib/platform';
 import { paneToggleTooltip, WEB } from '../lib/web-strings';
-import { togglePane, useWebPaneHasTabs, useWebPaneShown } from '../lib/web-view';
+import { togglePane, useAgentDriving, useWebPaneHasTabs, useWebPaneShown } from '../lib/web-view';
+import { PEEK_TOGGLE_CLASS, PeekLiveDot } from './agent-bar';
 import styles from './app-shell.module.css';
 import type { Crumb } from './crumbs';
 import { HostSwitcher } from './host-switcher';
@@ -37,10 +38,14 @@ export function breadcrumbItems(crumbs: readonly Crumb[]): BreadcrumbItem[] {
   });
 }
 
-/** Peek's show and hide, at the bar's far right while the pane has tabs. */
+/**
+ * Peek's show and hide, at the bar's far right while the pane has tabs. While the pane is hidden and the agent drives
+ * one of its tabs, a pulsing dot sits on it.
+ */
 function PaneToggle(): ReactElement {
   const hasTabs = useWebPaneHasTabs();
   const shown = useWebPaneShown();
+  const driving = useAgentDriving();
   const still = useStaticMotion();
   const fade = { duration: motionTokens.duration.fast, ease: motionTokens.ease.standard };
   return (
@@ -53,14 +58,17 @@ function PaneToggle(): ReactElement {
           animate={{ opacity: 1, scale: 1, transition: still ? fade : motionTokens.spring.snappy }}
           exit={still ? { opacity: 0, transition: fade } : { opacity: 0, scale: 0.9, transition: fade }}
         >
-          <IconButton
-            className={styles.noDrag}
-            label={WEB.pane.region}
-            tooltip={paneToggleTooltip(isMacPlatform())}
-            aria-pressed={shown}
-            icon={<PanelRight size={16} strokeWidth={1.75} aria-hidden />}
-            onClick={togglePane}
-          />
+          <span className={PEEK_TOGGLE_CLASS}>
+            <IconButton
+              className={styles.noDrag}
+              label={WEB.pane.region}
+              tooltip={paneToggleTooltip(isMacPlatform())}
+              aria-pressed={shown}
+              icon={<PanelRight size={16} strokeWidth={1.75} aria-hidden />}
+              onClick={togglePane}
+            />
+            {driving && !shown ? <PeekLiveDot /> : null}
+          </span>
         </motion.span>
       ) : null}
     </AnimatePresence>

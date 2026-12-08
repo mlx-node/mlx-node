@@ -1,15 +1,24 @@
 import {
+  ArrowLeft,
   Ban,
   BellRing,
+  Camera,
   CircleHelp,
   Cpu,
   FilePen,
   FileText,
   Folder,
+  Globe,
+  Keyboard,
+  ListChecks,
   MailOpen,
+  MousePointerClick,
+  MoveVertical,
+  PanelRight,
   PenLine,
   RotateCw,
   Search,
+  TextCursorInput,
   Workflow,
   Wrench,
 } from 'lucide-react';
@@ -50,6 +59,20 @@ import {
   subagentRows,
 } from '../lib/agents';
 import type { AppEndContext } from '../lib/app-ends';
+import { BROWSER } from '../lib/browser-strings';
+import {
+  type BrowserEntry,
+  browserCallOf,
+  browserNotAllowedCalls,
+  browserPageHost,
+  browserTitle,
+  type BrowserVerb,
+  browserVerb,
+  isBrowserDeniedNote,
+  lastBrowserCall,
+  quietCode,
+  typedDetail,
+} from '../lib/browser-tools';
 import { entryShape, type ConversationState } from '../lib/chat-store';
 import { CHAT, fill } from '../lib/chat-strings';
 import {
@@ -146,7 +169,7 @@ import {
   type Refusal,
   type WebCall,
 } from '../lib/web-tools';
-import { LINK_ACTIONS, webViewAvailable } from '../lib/web-view';
+import { LINK_ACTIONS, showAgentTab, useAgentTabHost, webViewAvailable } from '../lib/web-view';
 import { visibleText, type WorkCall, workCallOf, type WorkflowForm, workflowFormOf } from '../lib/work-tools';
 import { useScrollRoot } from '../shell/scroll-root';
 import { TaskEvents } from './arc-x/activity-rail/task-events';
@@ -173,7 +196,7 @@ import { Placeholder } from './arc-x/placeholder/placeholder';
 import { PlanList } from './arc-x/plan-list/plan-list';
 import { ReasoningBlock } from './arc-x/reasoning-block/reasoning-block';
 import { RowLookContext } from './arc-x/row-look';
-import { ServerChips } from './arc-x/server-chip/server-chip';
+import { PeekChip, ServerChips } from './arc-x/server-chip/server-chip';
 import { SourceList, type SourceItem } from './arc-x/source-list/source-list';
 import { Meter } from './arc-x/split-bar/split-bar';
 import { ToolCall, ToolCallField, ToolCallGroup, type ToolStatus } from './arc-x/tool-call/tool-call';
@@ -595,8 +618,9 @@ const OFFSCREEN = { contentVisibility: 'auto', containIntrinsicSize: 'auto 160px
 function isDrawn(entry: TranscriptEntry, at: number, mode: ChatMode, places: RunsAt): boolean {
   if (entry.kind === 'subagent') return entry.run === undefined || places.blocks.get(at) === entry.run;
   if (entry.kind === 'workflow') return !places.dataOnly.has(at);
-  // The note of a web call the user did not allow: its web row says so.
-  if (entry.kind === 'user' && entry.note === true && isWebDeniedNote(entry.text)) return false;
+  // The note of a web or browser call the user did not allow: its row says so.
+  if (entry.kind === 'user' && entry.note === true && (isWebDeniedNote(entry.text) || isBrowserDeniedNote(entry.text)))
+    return false;
   return !(mode === 'chat' && entry.kind === 'tool' && entry.name === 'search_tool');
 }
 
@@ -775,6 +799,125 @@ function WebRow(props: {
       durationMs={status === 'running' || status === 'pending' ? null : durationOf(entry)}
       ts={entry.ts}
       body={body}
+      defaultOpen={false}
+      live={props.live && status === 'running'}
+    />
+  );
+}
+
+const BROWSER_ICONS: Readonly<Record<BrowserVerb, ReactElement>> = {
+  open: <Globe size={14} strokeWidth={1.75} />,
+  read: <FileText size={14} strokeWidth={1.75} />,
+  click: <MousePointerClick size={14} strokeWidth={1.75} />,
+  type: <TextCursorInput size={14} strokeWidth={1.75} />,
+  pick: <ListChecks size={14} strokeWidth={1.75} />,
+  press: <Keyboard size={14} strokeWidth={1.75} />,
+  scroll: <MoveVertical size={14} strokeWidth={1.75} />,
+  screenshot: <Camera size={14} strokeWidth={1.75} />,
+  back: <ArrowLeft size={14} strokeWidth={1.75} />,
+};
+
+/** The conversation the thread shows: a browser row's chip brings up its agent tab. */
+const ThreadConversationContext = createContext<string | null>(null);
+
+/** "Show github.com in Peek": on the last browser row of a turn while the conversation's agent tab lives. */
+function AgentTabChip({ fallbackHost }: { fallbackHost: string | undefined }): ReactElement | null {
+  const conv = useContext(ThreadConversationContext);
+  const tabHost = useAgentTabHost(conv);
+  if (conv === null || tabHost === null) return null;
+  const host = tabHost !== '' ? tabHost : (fallbackHost ?? '');
+  if (host === '') return null;
+  return (
+    <PeekChip
+      icon={<PanelRight size={12} strokeWidth={1.75} aria-hidden="true" />}
+      label={host}
+      name={fill(BROWSER.showInPeek, { host })}
+      onClick={() => showAgentTab(conv)}
+    />
+  );
+}
+
+/** A browser call: what the agent did on its tab, by verb. A call that did not act because of a decision is quiet. */
+function BrowserRow(props: {
+  entry: Entry<'tool'>;
+  browser: BrowserEntry;
+  live: boolean;
+  refusal: Refusal | null;
+  /** The user did not allow the call on its card. */
+  notAllowed: boolean;
+  /** Its card is open: nothing was done yet. */
+  asking: boolean;
+  allowed: AllowedMark | undefined;
+  denied: DeniedMark | undefined;
+  temp: string | null;
+  /** The last browser row of its turn: it carries the chip that shows the tab. */
+  last: boolean;
+}): ReactElement {
+  const { entry, browser } = props;
+  const verb = browserVerb(browser);
+  const [running, done, failed] = BROWSER.row[verb];
+  const mapped = toolStatus(entry.status);
+  const result = browser.result;
+  const title = browserTitle(browser);
+  let icon: ReactElement = BROWSER_ICONS[verb];
+  let status: ToolStatus = mapped.status;
+  let statusText: string | undefined;
+  let name: string = done;
+  let detail: string | undefined = verb === 'type' ? typedDetail(browser) : undefined;
+  const output = entry.output !== undefined && entry.output !== '' ? entry.output : null;
+  let body: ReactNode =
+    output === null ? undefined : (
+      <ToolCallField label={CHAT.output}>
+        <CodePanel code={output} label={CHAT.output} maxLines={12} wrap />
+      </ToolCallField>
+    );
+  const quiet = result?.kind === 'error' ? quietCode(result.code) : null;
+  const notSent =
+    result === null
+      ? props.notAllowed
+        ? CHAT.notAllowed
+        : props.refusal !== null
+          ? CHAT.refusedCall[props.refusal]
+          : null
+      : null;
+  if (props.asking && (mapped.status === 'running' || mapped.status === 'pending')) {
+    status = 'pending';
+    name = CHAT.webWaiting;
+  } else if (mapped.status === 'running' || mapped.status === 'pending') {
+    name = running;
+  } else if (quiet !== null || notSent !== null) {
+    status = 'other';
+    statusText = quiet !== null ? BROWSER.quiet[quiet] : (notSent ?? undefined);
+    name = failed;
+    icon = <Ban size={14} strokeWidth={1.75} />;
+    detail = undefined;
+  } else if (entry.blocked !== undefined) {
+    status = 'failed';
+    name = CHAT.hook.blockedWord;
+    detail = CHAT.hook.blockedBy;
+    body = <BlockedText text={entry.blocked} />;
+  } else if (result?.kind === 'error' || mapped.status === 'failed' || mapped.status === 'other') {
+    status = 'failed';
+    name = failed;
+    detail = result?.kind === 'error' ? (result.reason ?? undefined) : undefined;
+  } else if (result?.kind === 'shot' && entry.pictures !== undefined && entry.pictures.length > 0) {
+    body = <PictureStrip call={entry.id} pictures={entry.pictures} path={title ?? result.url} />;
+  }
+  const settled = status !== 'running' && status !== 'pending';
+  return (
+    <ToolCall
+      name={name}
+      nameStyle="word"
+      icon={icon}
+      title={title}
+      status={status}
+      statusText={statusText}
+      detail={allowedDetail(detail, props.allowed ?? props.denied, props.temp)}
+      durationMs={settled ? durationOf(entry) : null}
+      ts={entry.ts}
+      body={body}
+      aside={props.last ? <AgentTabChip fallbackHost={browserPageHost(browser)} /> : undefined}
+      truncated={entry.truncated}
       defaultOpen={false}
       live={props.live && status === 'running'}
     />
@@ -1402,8 +1545,10 @@ interface ToolRowProps {
   tempRoot: string | null;
   /** Why the app refused this call; null for any call but the turn's refused one. */
   refusal: Refusal | null;
-  /** The user did not allow this web call on its card. */
+  /** The user did not allow this web or browser call on its card. */
   notAllowed: boolean;
+  /** The last browser call of its turn. */
+  lastBrowser: boolean;
   allowed: AllowedMark | undefined;
   denied: DeniedMark | undefined;
   /** The call's request is open now. */
@@ -1422,6 +1567,7 @@ function sameToolRow(a: ToolRowProps, b: ToolRowProps): boolean {
     a.tempRoot === b.tempRoot &&
     a.refusal === b.refusal &&
     a.notAllowed === b.notAllowed &&
+    a.lastBrowser === b.lastBrowser &&
     a.asking === b.asking &&
     a.names === b.names &&
     sameMark(a.allowed, b.allowed) &&
@@ -1432,6 +1578,7 @@ function sameToolRow(a: ToolRowProps, b: ToolRowProps): boolean {
 const ToolRow = memo(function ToolRow(props: ToolRowProps): ReactElement {
   const { entry, at, mode, refusal, folder, names } = props;
   const gmail = useMemo(() => gmailCallOf(entry), [entry]);
+  const browser = useMemo(() => browserCallOf(entry), [entry]);
   const web = useMemo(() => webCallOf(entry), [entry]);
   const work = useMemo(() => (mode === 'work' ? workCallOf(entry, folder) : null), [mode, entry, folder]);
   const form = useMemo(
@@ -1448,6 +1595,23 @@ const ToolRow = memo(function ToolRow(props: ToolRowProps): ReactElement {
     return (
       <EntryAnchor at={at}>
         <GmailActivityRow entry={entry} call={gmail.call} result={gmail.result} live={props.live} />
+      </EntryAnchor>
+    );
+  if (browser !== null)
+    return (
+      <EntryAnchor at={at}>
+        <BrowserRow
+          entry={entry}
+          browser={browser}
+          live={props.live}
+          refusal={refusal}
+          notAllowed={props.notAllowed}
+          asking={props.asking}
+          allowed={props.allowed}
+          denied={props.denied}
+          temp={props.tempRoot}
+          last={props.lastBrowser}
+        />
       </EntryAnchor>
     );
   if (work !== null)
@@ -1510,6 +1674,11 @@ function toolMark(row: ToolRowProps): { key: string; icon: ReactNode } {
   if (gmail !== null) {
     const kind = gmail.call.kind === 'search' ? 'search' : gmail.call.kind === 'read' ? 'read' : 'draft';
     return { key: `gmail:${kind}`, icon: MAIL_MARKS[kind] };
+  }
+  const browser = browserCallOf(entry);
+  if (browser !== null) {
+    const verb = browserVerb(browser);
+    return { key: `browser:${verb}`, icon: BROWSER_ICONS[verb] };
   }
   const work = mode === 'work' ? workCallOf(entry, row.folder) : null;
   if (work !== null) {
@@ -1873,6 +2042,8 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
 
   const refused = useMemo(() => refusedCall(turn.entries, props.endOutcome), [props.endOutcome, turn.entries]);
   const notAllowed = useMemo(() => notAllowedCalls(turn.entries), [turn.entries]);
+  const browserDenied = useMemo(() => browserNotAllowedCalls(turn.entries), [turn.entries]);
+  const lastBrowser = useMemo(() => lastBrowserCall(turn.entries), [turn.entries]);
   const places = useContext(RunsAtContext);
   const pdfThread = useContext(PdfContext);
   const folds = useMemo(() => pictureFolds(turn.entries, turn.start), [turn.entries, turn.start]);
@@ -1934,7 +2105,8 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
     folder: props.folder,
     tempRoot: props.tempRoot,
     refusal: tool === refused?.entry ? refused.refusal : null,
-    notAllowed: notAllowed.has(tool),
+    notAllowed: notAllowed.has(tool) || browserDenied.has(tool),
+    lastBrowser: tool === lastBrowser,
     allowed: props.turnMarks?.allowed.get(tool.id),
     denied: props.turnMarks?.denied.get(tool.id),
     asking: props.askCalls?.has(tool.id) === true,
@@ -3194,17 +3366,19 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
   );
   return (
     <PictureScope session={conversationId}>
-      <RunsAtContext.Provider value={places}>
-        <JumpContext.Provider value={threadJump}>
-          <SubagentRowsContext.Provider value={subagentsById}>
-            <RunHelpersContext.Provider value={helpersByRun}>
-              <PdfContext.Provider value={threadPdf}>
-                <GmailDraftsContext.Provider value={threadDrafts}>{thread}</GmailDraftsContext.Provider>
-              </PdfContext.Provider>
-            </RunHelpersContext.Provider>
-          </SubagentRowsContext.Provider>
-        </JumpContext.Provider>
-      </RunsAtContext.Provider>
+      <ThreadConversationContext.Provider value={conversationId}>
+        <RunsAtContext.Provider value={places}>
+          <JumpContext.Provider value={threadJump}>
+            <SubagentRowsContext.Provider value={subagentsById}>
+              <RunHelpersContext.Provider value={helpersByRun}>
+                <PdfContext.Provider value={threadPdf}>
+                  <GmailDraftsContext.Provider value={threadDrafts}>{thread}</GmailDraftsContext.Provider>
+                </PdfContext.Provider>
+              </RunHelpersContext.Provider>
+            </SubagentRowsContext.Provider>
+          </JumpContext.Provider>
+        </RunsAtContext.Provider>
+      </ThreadConversationContext.Provider>
     </PictureScope>
   );
 });

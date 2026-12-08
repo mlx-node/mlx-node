@@ -166,6 +166,7 @@ import {
   sendFailure,
   type StripNotice,
 } from './chat/blockers';
+import { BrowserAskCard } from './chat/browser-ask';
 import { ComposerMenu, modelBases, PlanChip, planChip, startModel } from './chat/composer-tools';
 import { conversationPath, deleteContent, RenameDialog, type RenameTarget } from './chat/conversation-actions';
 import {
@@ -2437,8 +2438,8 @@ export default function Chat(): ReactElement {
   ]);
   useCommands(commands);
 
-  // Requests of the agent, oldest first: every kind in Work, a web call after a mail read in Chat. One card shows:
-  // the one the person brought to the front (a rail row, "Go to request", the palette), else the oldest.
+  // Requests of the agent, oldest first: every kind in Work; in Chat a web call after a mail read, and a browser call.
+  // One card shows: the one the person brought to the front (a rail row, "Go to request", the palette), else the oldest.
   const [closedCards, setClosedCards] = useState<ReadonlySet<string>>(() => new Set());
   /** Conversation notices closed with ✕ in this window, by conversation. */
   const [closedNotices, setClosedNotices] = useState<{ id: string | null; keys: ReadonlySet<string> }>(() => ({
@@ -2450,7 +2451,9 @@ export default function Chat(): ReactElement {
     () =>
       interactions === undefined
         ? []
-        : interactions.filter((item) => !closedCards.has(item.id) && (mode === 'work' || item.kind === 'web')),
+        : interactions.filter(
+            (item) => !closedCards.has(item.id) && (mode === 'work' || item.kind === 'web' || item.kind === 'browser'),
+          ),
     [interactions, closedCards, mode],
   );
   const [front, setFront] = useState<{ conversation: string; id: string } | null>(null);
@@ -2972,7 +2975,15 @@ export default function Chat(): ReactElement {
             onStatus={announce}
             onAnswer={(answer) => answerCard(card.id, answer)}
           />
-        ) : card.kind === 'browser' ? null : (
+        ) : card.kind === 'browser' ? (
+          <BrowserAskCard
+            key={card.id}
+            interaction={card}
+            position={position}
+            composerRef={composerRef}
+            onAnswer={(answer) => answerCard(card.id, answer)}
+          />
+        ) : (
           <PlanCard
             key={card.id}
             interaction={card}

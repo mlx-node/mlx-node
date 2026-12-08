@@ -6,6 +6,7 @@
 
 import type { PlanItem } from '../components/arc-x/plan-list/plan-list';
 import { agentLiveOf, agentsNow, runAgents } from './agents';
+import { BROWSER } from './browser-strings';
 import { CHAT, fill } from './chat-strings';
 import type { AgentLive, HelperProgress, Interaction, LiveActivity, RunView, TaskLive } from './chat-types';
 import { formatCount } from './format';
@@ -13,6 +14,7 @@ import { GMAIL } from './gmail-strings';
 import { goalOf, type GoalView } from './goal';
 import { runCounts, stepOf } from './run-view';
 import type { TranscriptEntry } from './types';
+import { hostLabel } from './web-address';
 import { oneLine } from './web-tools';
 
 /** Index of the entry in the conversation's `entries`: the thread draws it under `data-entry-at`. */
@@ -344,7 +346,12 @@ function askTitle(item: Interaction): { title: string; path: boolean } {
     const main = item.main === null ? '' : oneLine(item.main).trim();
     return { title: main === '' ? GMAIL.webAsk.needs : cutTitle(main), path: false };
   }
-  if (item.kind === 'browser') return { title: cutTitle(oneLine(item.action)), path: false };
+  if (item.kind === 'browser') {
+    return {
+      title: cutTitle(fill(BROWSER.ask.rail[item.ask], { host: oneLine(hostLabel(item.origin)) })),
+      path: false,
+    };
+  }
   if (item.access === 'bash' && item.command !== null && item.command.trim() !== '') {
     return { title: firstLine(item.command), path: false };
   }

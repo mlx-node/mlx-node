@@ -36,13 +36,26 @@ import { EmptyState } from '../components/arc/empty-state/empty-state';
 import { SearchField } from '../components/arc/search-field/search-field';
 import { Tooltip } from '../components/arc/tooltip/tooltip';
 import { useBrowserInfo } from '../lib/browser-info';
+import { BROWSER } from '../lib/browser-strings';
 import { fill } from '../lib/chat-strings';
 import { isMacPlatform } from '../lib/platform';
 import { openPreviewInBrowser } from '../lib/preview';
-import { hostLabel, parseAddress } from '../lib/web-address';
+import { hostLabel, parseAddress, tabKindOf } from '../lib/web-address';
 import type { WebCommand } from '../lib/web-commands';
 import { WEB, withKeys } from '../lib/web-strings';
-import { closeTab, navigateTab, openInBrowser, type PageTab, reportTab, type WebTab } from '../lib/web-view';
+import {
+  type AgentLive,
+  agentTabAction,
+  closeTab,
+  dismissAgentBlocked,
+  navigateTab,
+  openInBrowser,
+  type PageTab,
+  registerAgentFocus,
+  reportTab,
+  type WebTab,
+} from '../lib/web-view';
+import { AgentBar, AgentBlocked, agentView, focusTakeOver } from './agent-bar';
 import styles from './web-pane.module.css';
 
 /** What a tab uses of Electron's `<webview>`. Every method throws until `dom-ready`. */
@@ -68,8 +81,53 @@ interface WebviewElement extends HTMLElement {
  */
 const POPUPS = { allowpopups: 'true' } as unknown as { allowpopups: boolean };
 
-/** The session MAIN gives each kind; it decides from the address whatever this says, and the two agree. */
-const PARTITIONS = { web: 'persist:web', local: 'persist:dev', preview: 'preview' } as const;
+/**
+ * The session MAIN gives each kind; it decides from the address whatever this says, and the two agree. An agent tab
+ * names only its ticket: MAIN gives it its conversation's own session.
+ */
+const PARTITIONS = { web: 'persist:web', local: 'persist:dev', preview: 'preview', agent: 'agent:' } as const;
+
+function partitionOf(tab: PageTab): string {
+  return tab.kind === 'agent' ? PARTITIONS.agent + tab.ticket : PARTITIONS[tab.kind];
+}
+
+/** A field the user may be typing in: the agent's keys must never land there. */
+function isEditable(node: Element | null): node is HTMLElement {
+  if (!(node instanceof HTMLElement)) return false;
+  return (
+    node.isContentEditable ||
+    node instanceof HTMLInputElement ||
+    node instanceof HTMLTextAreaElement ||
+    node instanceof HTMLSelectElement
+  );
+}
+
+/**
+ * The key guard: while MAIN sends the agent's keys to a focused agent tab, the app's own key handlers hear none of
+ * them. MAIN's keys go to whatever the window has focused, and the focus can move between the SPA's answer and the
+ * keys; a key that lands outside the page is lost, never delivered to the app. Off at `key-done`, or after 2 s.
+ */
+const KEY_GUARD_MS = 2_000;
+const GUARDED_EVENTS = ['keydown', 'keypress', 'keyup', 'beforeinput'] as const;
+let keyGuard: { id: string; timer: ReturnType<typeof setTimeout> } | null = null;
+
+function swallowKey(event: Event): void {
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}
+
+function keyGuardOn(id: string): void {
+  if (keyGuard === null) for (const name of GUARDED_EVENTS) window.addEventListener(name, swallowKey, true);
+  else clearTimeout(keyGuard.timer);
+  keyGuard = { id, timer: setTimeout(() => keyGuardOff(id), KEY_GUARD_MS) };
+}
+
+function keyGuardOff(id: string): void {
+  if (keyGuard === null || keyGuard.id !== id) return;
+  clearTimeout(keyGuard.timer);
+  keyGuard = null;
+  for (const name of GUARDED_EVENTS) window.removeEventListener(name, swallowKey, true);
+}
 
 /** Chromium net error codes a web tab words itself; the rest read as "did not answer". */
 const ERR_TIMED_OUT = -7;
@@ -98,6 +156,8 @@ interface PageState {
   canForward: boolean;
   /** The net error code of the main frame's last load, or null. */
   failure: number | null;
+  /** The page's renderer went away; a new load starts it again. */
+  crashed: boolean;
 }
 
 interface FindState {
@@ -138,6 +198,10 @@ export interface TabPageProps {
   focusSerial: number | null;
   /** The pane registers the tab in front as the one its keys go to. */
   register: (id: number, run: TabRunner | null) => void;
+  /** An agent tab's state. */
+  agent?: AgentLive;
+  /** An agent tab's conversation waits on the user. */
+  waiting?: boolean;
 }
 
 /** The text field of an address, with its error line below the toolbar. */
@@ -271,11 +335,26 @@ function EmptyTabPage({ tab, active, focusSerial, register }: TabPageProps): Rea
 }
 
 /** One page tab: a web page, a server on this machine, or a code block's preview. */
-function PageTabPage({ tab, active, focusSerial, register }: TabPageProps & { tab: PageTab }): ReactElement {
+function PageTabPage({
+  tab,
+  active,
+  focusSerial,
+  register,
+  agent,
+  waiting = false,
+}: TabPageProps & { tab: PageTab }): ReactElement {
   const kind = tab.kind;
   const isPreview = kind === 'preview';
-  const via = kind === 'preview' ? null : tab.via;
+  const isAgent = kind === 'agent';
+  const via = kind === 'web' || kind === 'local' ? tab.via : null;
   const src = tab.src;
+  const control = isAgent ? agentView(agent, waiting) : null;
+  // The agent drives the tab: the user's back, forward, reload and pointer are held off the page.
+  const locked = control === 'driving' || control === 'asking';
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
+  const barRef = useRef<HTMLDivElement | null>(null);
+  const [pressNudge, setPressNudge] = useState(0);
   const mac = isMacPlatform();
   const navigate = useNavigate();
   const browser = useBrowserInfo();
@@ -303,6 +382,7 @@ function PageTabPage({ tab, active, focusSerial, register }: TabPageProps & { ta
     canBack: false,
     canForward: false,
     failure: null,
+    crashed: false,
   });
   const [find, setFind] = useState<FindState>(FIND_CLOSED);
   const [editing, setEditing] = useState(false);
@@ -351,7 +431,7 @@ function PageTabPage({ tab, active, focusSerial, register }: TabPageProps & { ta
       const active = document.activeElement;
       if (holder !== null && (active === holder || active === element)) element.focus();
     };
-    const onStart = (): void => read({ loading: true, failure: null });
+    const onStart = (): void => read({ loading: true, failure: null, crashed: false });
     const onStop = (): void => read({ loading: false });
     const onNavigate = (): void => {
       read();
@@ -366,6 +446,12 @@ function PageTabPage({ tab, active, focusSerial, register }: TabPageProps & { ta
       const fail = event as Event & { errorCode: number; isMainFrame: boolean };
       if (fail.isMainFrame && fail.errorCode !== ERR_ABORTED) read({ loading: false, failure: fail.errorCode });
     };
+    const onGone = (): void => read({ loading: false, crashed: true });
+    // A field the user typed in keeps its focus: while the agent drives, the page takes it only by the agent's click.
+    const onFocus = (event: Event): void => {
+      const before = (event as FocusEvent).relatedTarget;
+      if (lockedRef.current && before instanceof Element && isEditable(before)) before.focus({ preventScroll: true });
+    };
     const onFound = (event: Event): void => {
       const { result } = event as Event & { result: { activeMatchOrdinal?: number; matches?: number } };
       if (result.matches === undefined) return;
@@ -379,6 +465,8 @@ function PageTabPage({ tab, active, focusSerial, register }: TabPageProps & { ta
       ['did-navigate-in-page', onNavigate],
       ['page-title-updated', onTitle],
       ['did-fail-load', onFail],
+      ['render-process-gone', onGone],
+      ['focus', onFocus],
       ['found-in-page', onFound],
     ];
     for (const [name, listener] of events) element.addEventListener(name, listener);
@@ -387,7 +475,29 @@ function PageTabPage({ tab, active, focusSerial, register }: TabPageProps & { ta
     };
   }, [element, isPreview]);
 
-  const status = page.failure !== null ? 'failed' : page.loading ? 'loading' : 'loaded';
+  const crash = agent?.crash ?? 0;
+  useEffect(() => {
+    if (crash > 0) setPage((was) => ({ ...was, loading: false, crashed: true }));
+  }, [crash]);
+
+  const ticket = tab.kind === 'agent' ? tab.ticket : null;
+  useEffect(() => {
+    if (ticket === null) return;
+    return registerAgentFocus(ticket, {
+      // The agent's next key goes to this page only when the user is not typing in a field of the app.
+      focus: (id) => {
+        const element = ref.current;
+        if (element === null || isEditable(document.activeElement)) return false;
+        element.focus({ preventScroll: true });
+        if (document.activeElement !== element) return false;
+        keyGuardOn(id);
+        return true;
+      },
+      keyDone: keyGuardOff,
+    });
+  }, [ticket]);
+
+  const status = page.failure !== null || page.crashed ? 'failed' : page.loading ? 'loading' : 'loaded';
   useEffect(() => {
     reportTab(tab.id, { url: page.url, title: page.title, status });
   }, [tab.id, page.url, page.title, status]);
@@ -425,11 +535,11 @@ function PageTabPage({ tab, active, focusSerial, register }: TabPageProps & { ta
   }, [view]);
 
   const startEdit = useCallback((): void => {
-    if (isPreview) return;
+    if (isPreview || isAgent) return;
     setEditing(true);
     setAddressError(false);
     setEditAsk((n) => n + 1);
-  }, [isPreview]);
+  }, [isPreview, isAgent]);
 
   useEffect(() => {
     if (editAsk === 0) return;
@@ -447,6 +557,7 @@ function PageTabPage({ tab, active, focusSerial, register }: TabPageProps & { ta
   const run = useCallback(
     (command: WebCommand): void => {
       const element = view();
+      if (locked && (command === 'back' || command === 'forward' || command === 'reload')) return;
       switch (command) {
         case 'back':
           if (!isPreview && element?.canGoBack()) element.goBack();
@@ -471,7 +582,7 @@ function PageTabPage({ tab, active, focusSerial, register }: TabPageProps & { ta
           startEdit();
           return;
         case 'devtools':
-          if (element === null || kind === 'web') return;
+          if (element === null || kind === 'web' || kind === 'agent') return;
           if (element.isDevToolsOpened()) element.closeDevTools();
           else element.openDevTools();
           return;
@@ -482,7 +593,7 @@ function PageTabPage({ tab, active, focusSerial, register }: TabPageProps & { ta
           return;
       }
     },
-    [find.open, find.query, isPreview, kind, openFind, search, startEdit, tab.id, view],
+    [find.open, find.query, isPreview, kind, locked, openFind, search, startEdit, tab.id, view],
   );
 
   useEffect(() => {
@@ -508,7 +619,7 @@ function PageTabPage({ tab, active, focusSerial, register }: TabPageProps & { ta
   const onGoogle = kind === 'web' && hostLabel(page.url) === 'accounts.google.com';
   const openOutside = (): void => {
     if (tab.kind === 'preview') openPreviewInBrowser(tab.previewId);
-    else openInBrowser(page.url);
+    else if (tab.kind !== 'agent' || tabKindOf(page.url) !== null) openInBrowser(page.url);
   };
   const count =
     find.query === ''
@@ -524,6 +635,24 @@ function PageTabPage({ tab, active, focusSerial, register }: TabPageProps & { ta
         <span className={styles.addressText}>{WEB.preview.title}</span>
       </div>
     );
+  } else if (tab.kind === 'agent') {
+    const pill = (
+      <div
+        className={styles.address}
+        role="group"
+        aria-label={WEB.address}
+        aria-disabled={locked || undefined}
+        data-locked={locked ? '' : undefined}
+      >
+        {tabKindOf(page.url) === 'local' ? (
+          <Server className={styles.addressIcon} size={14} strokeWidth={1.75} aria-hidden="true" />
+        ) : (
+          <Lock className={styles.addressIcon} size={14} strokeWidth={1.75} aria-hidden="true" />
+        )}
+        <MiddleText className={styles.addressText} text={page.url} title={locked ? undefined : page.url} />
+      </div>
+    );
+    address = locked ? <Tooltip content={BROWSER.busyTab}>{pill}</Tooltip> : pill;
   } else if (editing) {
     address = (
       <AddressInput
@@ -557,6 +686,18 @@ function PageTabPage({ tab, active, focusSerial, register }: TabPageProps & { ta
   }
 
   const local = kind === 'local';
+  const busyTip = (tip: string): string => (locked ? BROWSER.busyTab : tip);
+  const live = agent;
+  const [blocked, setBlocked] = useState<{ url: string | null; serial: number } | null>(null);
+  if (live !== undefined && live.blocked !== null && live.blocked !== blocked) setBlocked(live.blocked);
+  const pageText = (text: string): string => (isAgent ? `${text} ${BROWSER.agentTold}` : text);
+  const pageIcon = local ? (
+    <Server size={22} strokeWidth={1.5} aria-hidden="true" />
+  ) : isPreview ? (
+    <AppWindow size={22} strokeWidth={1.5} aria-hidden="true" />
+  ) : (
+    <Globe size={22} strokeWidth={1.5} aria-hidden="true" />
+  );
   return (
     <div className={styles.pageRoot} onKeyDown={onKeyDown}>
       <div className={styles.toolbar}>
@@ -564,27 +705,34 @@ function PageTabPage({ tab, active, focusSerial, register }: TabPageProps & { ta
           <>
             <IconButton
               label={WEB.back}
-              tooltip={withKeys(WEB.back, WEB.keys.back, mac)}
+              tooltip={busyTip(withKeys(WEB.back, WEB.keys.back, mac))}
               icon={<ArrowLeft size={16} strokeWidth={1.75} />}
-              disabled={!page.canBack}
+              disabled={locked || !page.canBack}
               onClick={() => run('back')}
             />
             <IconButton
               label={WEB.forward}
-              tooltip={withKeys(WEB.forward, WEB.keys.forward, mac)}
+              tooltip={busyTip(withKeys(WEB.forward, WEB.keys.forward, mac))}
               icon={<ArrowRight size={16} strokeWidth={1.75} />}
-              disabled={!page.canForward}
+              disabled={locked || !page.canForward}
               onClick={() => run('forward')}
             />
           </>
         )}
         {page.loading ? (
-          <IconButton label={WEB.stop} icon={<X size={16} strokeWidth={1.75} />} onClick={() => view()?.stop()} />
+          <IconButton
+            label={WEB.stop}
+            tooltip={busyTip(WEB.stop)}
+            icon={<X size={16} strokeWidth={1.75} />}
+            disabled={locked}
+            onClick={() => view()?.stop()}
+          />
         ) : (
           <IconButton
             label={WEB.reload}
-            tooltip={withKeys(WEB.reload, WEB.keys.reload, mac)}
+            tooltip={busyTip(withKeys(WEB.reload, WEB.keys.reload, mac))}
             icon={<RotateCw size={16} strokeWidth={1.75} />}
+            disabled={locked}
             onClick={() => run('reload')}
           />
         )}
@@ -596,7 +744,7 @@ function PageTabPage({ tab, active, focusSerial, register }: TabPageProps & { ta
           aria-pressed={find.open}
           onClick={() => (find.open ? closeFind() : openFind())}
         />
-        {kind === 'web' ? null : (
+        {kind === 'web' || kind === 'agent' ? null : (
           <IconButton
             label={WEB.devtools}
             tooltip={withKeys(WEB.devtools, WEB.keys.devtools, mac)}
@@ -628,7 +776,34 @@ function PageTabPage({ tab, active, focusSerial, register }: TabPageProps & { ta
           </Button>
         </Tooltip>
       </div>
-      {isPreview ? null : <AddressError id={errorId} shown={editing && addressError} mac={mac} />}
+      {isPreview || isAgent ? null : <AddressError id={errorId} shown={editing && addressError} mac={mac} />}
+      {live !== undefined && control !== null ? (
+        <AgentBar
+          view={control}
+          live={live}
+          nudge={live.nudge + pressNudge}
+          rootRef={barRef}
+          onTakeOver={() => {
+            agentTabAction(tab.id, 'take-over');
+            ref.current?.focus();
+          }}
+          onHandBack={() => agentTabAction(tab.id, 'hand-back')}
+          onStop={() => agentTabAction(tab.id, 'stop')}
+        />
+      ) : null}
+      {tab.kind === 'agent' && blocked !== null ? (
+        <AgentBlocked
+          url={blocked.url}
+          mode={tab.mode}
+          mac={mac}
+          open={live !== undefined && live.blocked !== null}
+          browser={openIn}
+          onOpen={() => {
+            if (blocked.url !== null) openInBrowser(blocked.url);
+          }}
+          onDismiss={() => dismissAgentBlocked(tab.id)}
+        />
+      ) : null}
       {hadNotice ? (
         <div className={styles.foldWrap} data-open={notice ? '' : undefined}>
           <div className={styles.foldInner} inert={!notice}>
@@ -702,19 +877,48 @@ function PageTabPage({ tab, active, focusSerial, register }: TabPageProps & { ta
       ) : null}
       <div className={styles.stage}>
         <div className={styles.bar} data-loading={page.loading ? '' : undefined} aria-hidden="true" />
-        <webview ref={attach} className={styles.page} src={src} partition={PARTITIONS[kind]} {...POPUPS} />
-        {page.failure !== null ? (
+        <webview
+          ref={attach}
+          className={styles.page}
+          src={src}
+          partition={partitionOf(tab)}
+          data-agent-ticket={ticket ?? undefined}
+          {...POPUPS}
+        />
+        {locked ? (
+          <div
+            className={styles.agentShield}
+            aria-hidden="true"
+            onPointerDown={(event) => {
+              event.preventDefault();
+              if (control !== 'driving') return;
+              focusTakeOver(barRef.current);
+              setPressNudge((n) => n + 1);
+            }}
+          />
+        ) : null}
+        {page.crashed ? (
           <div className={styles.failed}>
             <EmptyState
-              icon={
-                local ? (
-                  <Server size={22} strokeWidth={1.5} aria-hidden="true" />
-                ) : isPreview ? (
-                  <AppWindow size={22} strokeWidth={1.5} aria-hidden="true" />
-                ) : (
-                  <Globe size={22} strokeWidth={1.5} aria-hidden="true" />
-                )
+              icon={pageIcon}
+              title={WEB.crashedTitle}
+              description={pageText(WEB.crashed)}
+              action={
+                <div className={styles.actions}>
+                  <Button variant="secondary" size="sm" onClick={() => ref.current?.reload()}>
+                    {WEB.reloadPage}
+                  </Button>
+                  <Button variant="ghost" size="sm" onClick={() => closeTab(tab.id)}>
+                    {WEB.pane.closeTab}
+                  </Button>
+                </div>
               }
+            />
+          </div>
+        ) : page.failure !== null ? (
+          <div className={styles.failed}>
+            <EmptyState
+              icon={pageIcon}
               title={
                 local
                   ? fill(WEB.local.failedTitle, { host: hostLabel(page.url) })
@@ -722,12 +926,16 @@ function PageTabPage({ tab, active, focusSerial, register }: TabPageProps & { ta
                     ? WEB.preview.failedTitle
                     : WEB.failedTitle
               }
-              description={local ? WEB.local.failed : isPreview ? WEB.preview.failed : failureText(page.failure)}
+              description={pageText(
+                local ? WEB.local.failed : isPreview ? WEB.preview.failed : failureText(page.failure),
+              )}
               action={
                 <div className={styles.actions}>
-                  <Button variant="secondary" size="sm" onClick={() => run('reload')}>
-                    {WEB.retry}
-                  </Button>
+                  {locked ? null : (
+                    <Button variant="secondary" size="sm" onClick={() => run('reload')}>
+                      {WEB.retry}
+                    </Button>
+                  )}
                   <Button variant="ghost" size="sm" onClick={openOutside}>
                     {local ? openIn : WEB.openInBrowser}
                   </Button>

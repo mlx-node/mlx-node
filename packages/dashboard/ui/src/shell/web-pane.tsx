@@ -1,4 +1,4 @@
-import { AppWindow, Globe, PanelRightClose, Plus, Server, X } from 'lucide-react';
+import { AppWindow, Bot, Globe, PanelRightClose, Plus, Server, X } from 'lucide-react';
 import {
   animate,
   AnimatePresence,
@@ -16,17 +16,21 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
 } from 'react';
+import { useLocation } from 'react-router-dom';
 
 import { IconButton } from '../components/arc-x/icon-button/icon-button';
+import { LiveDot } from '../components/arc-x/live-dot/live-dot';
 import { motionX } from '../components/arc-x/motion/motion';
 import { useStaticMotion } from '../components/arc-x/motion/use-static-motion';
 import { PaneDivider } from '../components/arc-x/pane-divider/pane-divider';
 import { motionTokens } from '../components/arc/motion-tokens';
 import { Tooltip } from '../components/arc/tooltip/tooltip';
+import { BROWSER } from '../lib/browser-strings';
 import { fill } from '../lib/chat-strings';
 import { isMacPlatform } from '../lib/platform';
 import { hostLabel } from '../lib/web-address';
@@ -42,18 +46,23 @@ import {
 import { WEB, withKeys } from '../lib/web-strings';
 import {
   activateTab,
+  applyAgentTabMessage,
   closeTab,
+  onAgentTab,
   onWebCommand,
   onWebPeek,
   openEmptyTab,
   openWebView,
   setPaneShown,
+  setScreenConversation,
   type TabMeta,
   togglePane,
   useWebPane,
   type WebPaneState,
   type WebTab,
 } from '../lib/web-view';
+import { useChatHost } from '../pages/chat/use-chat-host';
+import { agentDot, agentView, type AgentView } from './agent-bar';
 import { tabButtonId, tabPanelId, TabPage, type TabRunner } from './web-page';
 import styles from './web-pane.module.css';
 
@@ -74,14 +83,42 @@ function windowWidth(): number {
 function tabTitle(tab: WebTab, meta: TabMeta | undefined): string {
   if (tab.kind === 'empty') return WEB.empty.tab;
   if (meta !== undefined && meta.title !== '') return meta.title;
-  return tab.kind === 'preview' ? WEB.preview.title : hostLabel(meta?.url ?? tab.src);
+  if (tab.kind === 'preview') return WEB.preview.title;
+  // An agent tab before its first page: `about:blank` has no host.
+  const host = hostLabel(meta?.url ?? tab.src);
+  return host === '' ? WEB.pane.newTab : host;
 }
 
 function TabIcon({ tab }: { tab: WebTab }): ReactElement {
   const props = { size: 14, strokeWidth: 1.75, 'aria-hidden': true } as const;
   if (tab.kind === 'local') return <Server {...props} />;
   if (tab.kind === 'preview') return <AppWindow {...props} />;
+  if (tab.kind === 'agent') return <Bot {...props} />;
   return <Globe {...props} />;
+}
+
+const AGENT_SUFFIX: Readonly<Partial<Record<AgentView, string>>> = {
+  driving: BROWSER.tabSuffix.driving,
+  asking: BROWSER.tabSuffix.asking,
+  user: BROWSER.tabSuffix.user,
+};
+
+/** The conversations that wait on the user now: an agent tab of one that the agent drives is `asking`. */
+function useWaitingConversations(): ReadonlySet<string> {
+  const active = useChatHost().state?.active;
+  return useMemo(() => {
+    const out = new Set<string>();
+    for (const item of active ?? []) if (item.waiting) out.add(item.conversationId);
+    return out;
+  }, [active]);
+}
+
+/** The conversation the window shows: the Chat page's `c`. */
+function useScreenConversation(): string | null {
+  const location = useLocation();
+  if (location.pathname !== '/chat') return null;
+  const id = new URLSearchParams(location.search).get('c');
+  return id === null || id === '' ? null : id;
 }
 
 /** The row of tabs: each a tab with its icon, its title and a close button; then New tab and Hide. */
@@ -154,7 +191,15 @@ function useIndicator(
   return { x, width };
 }
 
-function TabStrip({ pane, mac }: { pane: WebPaneState; mac: boolean }): ReactElement {
+function TabStrip({
+  pane,
+  mac,
+  waiting,
+}: {
+  pane: WebPaneState;
+  mac: boolean;
+  waiting: ReadonlySet<string>;
+}): ReactElement {
   const still = useStaticMotion();
   const list = useRef<HTMLDivElement | null>(null);
   const indicator = useIndicator(list, pane.active, pane.tabs.length, still);
@@ -191,6 +236,13 @@ function TabStrip({ pane, mac }: { pane: WebPaneState; mac: boolean }): ReactEle
             const meta = pane.meta[tab.id];
             const title = tabTitle(tab, meta);
             const dot = tab.kind === 'local' && meta !== undefined && meta.status !== 'loading' ? meta.status : null;
+            const view = tab.kind === 'agent' ? agentView(pane.agents[tab.id], waiting.has(tab.conv)) : null;
+            const live = view === null ? null : agentDot(view);
+            const suffix = view === null ? undefined : AGENT_SUFFIX[view];
+            const closeTip =
+              view === 'driving' || view === 'asking' || view === 'user'
+                ? BROWSER.closeLive
+                : withKeys(WEB.pane.closeTab, WEB.keys.closeTab, mac);
             return (
               <motion.div
                 key={tab.id}
@@ -214,10 +266,13 @@ function TabStrip({ pane, mac }: { pane: WebPaneState; mac: boolean }): ReactEle
                   title={title}
                   onClick={() => activateTab(tab.id)}
                 >
-                  <span className={styles.tabIcon}>
+                  <span className={styles.tabIcon} data-idle={view === 'idle' ? '' : undefined}>
                     <TabIcon tab={tab} />
                   </span>
                   <span className={styles.tabTitle}>{title}</span>
+                  {live !== null && suffix !== undefined ? (
+                    <LiveDot tone={live.tone} pulse={live.pulse} size={6} label={suffix} className={styles.agentDot} />
+                  ) : null}
                   {dot !== null ? (
                     <span
                       className={styles.dot}
@@ -227,7 +282,7 @@ function TabStrip({ pane, mac }: { pane: WebPaneState; mac: boolean }): ReactEle
                     />
                   ) : null}
                 </button>
-                <Tooltip content={withKeys(WEB.pane.closeTab, WEB.keys.closeTab, mac)}>
+                <Tooltip content={closeTip}>
                   <button
                     type="button"
                     className={styles.tabClose}
@@ -345,6 +400,10 @@ export function WebPane({ sidebar }: { sidebar: number }): ReactElement | null {
 
   useEffect(() => onWebCommand(run), [run]);
   useEffect(() => onWebPeek((url) => openWebView(url, { via: 'menu' })), []);
+  const screen = useScreenConversation();
+  useEffect(() => setScreenConversation(screen), [screen]);
+  useEffect(() => onAgentTab(applyAgentTabMessage), []);
+  const waiting = useWaitingConversations();
   useEffect(() => {
     const onKey = (event: globalThis.KeyboardEvent): void => {
       if (event.defaultPrevented || keyCommand(event, mac) !== 'toggle-pane') return;
@@ -417,7 +476,7 @@ export function WebPane({ sidebar }: { sidebar: number }): ReactElement | null {
           animate={surface}
           inert={hidden}
         >
-          <TabStrip pane={view} mac={mac} />
+          <TabStrip pane={view} mac={mac} waiting={waiting} />
           <div className={styles.body}>
             {view.tabs.map((tab) => (
               <TabPage
@@ -426,6 +485,8 @@ export function WebPane({ sidebar }: { sidebar: number }): ReactElement | null {
                 active={tab.id === view.active}
                 focusSerial={view.focus?.tab === tab.id ? view.focus.serial : null}
                 register={register}
+                agent={tab.kind === 'agent' ? view.agents[tab.id] : undefined}
+                waiting={tab.kind === 'agent' && waiting.has(tab.conv)}
               />
             ))}
             {shield ? <div className={styles.shield} aria-hidden="true" /> : null}
