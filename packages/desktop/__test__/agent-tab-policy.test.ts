@@ -452,8 +452,11 @@ function fakeCdp() {
               result: { value: { visibility: 'visible', hasFocus: false, vw: 1000, vh: 800, dpr: 2 } },
             });
           }
-          if (expression.startsWith('__mlx.walk('))
-            return Promise.resolve({ result: { value: { walk: WALK, next: 9 } } });
+          if (expression.startsWith('__mlx.walk(')) {
+            return Promise.resolve({
+              result: { value: { walk: WALK, next: 9, url: 'https://example.com/', title: 'Example' } },
+            });
+          }
           return Promise.resolve({ result: { value: null } });
         }
         default:
@@ -542,6 +545,8 @@ function heldCdp(
     pageKey?: { done: string };
     /** The page error a quiet answers with, read when its answer goes. */
     quietError?: string;
+    /** The document's address and title, as a walk reads them when it runs. */
+    page?: { url: string; title: string };
   } = {},
 ) {
   const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
@@ -570,7 +575,6 @@ function heldCdp(
       return { result: { value: `doc-${docs}` } };
     }
     if (expression === '__mlx.info()') return { result: { value: { visibility: 'visible', dpr: 1 } } };
-    if (expression.startsWith('__mlx.walk(')) return { result: { value: { walk: WALK, next: 9 } } };
     if (expression.startsWith('__mlx.point(')) return { result: { value: answers.point ?? point } };
     if (expression.startsWith('__mlx.hits(')) return { result: { value: answers.hits ?? point } };
     if (expression.startsWith('__mlx.type(')) {
@@ -592,12 +596,19 @@ function heldCdp(
     }
     return { result: { value: null } };
   };
+  /** A walk runs in the page when it is sent; its answer may come later, about a document that is gone. */
+  const walkOf = (): unknown => {
+    const page = answers.page ?? { url: 'https://example.com/', title: 'Example' };
+    return { result: { value: { walk: { ...WALK, doc: `doc-${docs}` }, next: 9, ...page } } };
+  };
   const cdp: Cdp = {
     async send(method, params = {}) {
       sent.push({ method, params });
+      const walked = method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
+      const ran = walked ? walkOf() : null;
       const at = holds.findIndex((h) => h.match(method, params));
       if (at !== -1) await holds.splice(at, 1)[0]!.until;
-      return answer(method, params);
+      return walked ? ran : answer(method, params);
     },
     sendNow(method, params) {
       return this.send(method, params);
@@ -712,7 +723,7 @@ describe('a refused act shows no page once Stop or a Take over came', () => {
       ok: false,
       code: 'not-clickable',
       reason: 'covered by [e9] button "Accept"',
-      walk: WALK,
+      walk: { ...WALK, doc: 'doc-1' },
     });
   });
 });
@@ -750,7 +761,7 @@ describe('the list after an op shows no page once Stop or a Take over came', () 
     const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
     expect(await driver.run({ kind: 'scroll', direction: 'down' }, fakeControl({ next: 9 }))).toMatchObject({
       ok: true,
-      walk: WALK,
+      walk: { ...WALK, doc: 'doc-1' },
     });
   });
 });
@@ -966,7 +977,8 @@ describe('P-3: a read pairs its HTML with the address of the document it came fr
 
   /** A read whose HTML MAIN waits for while page B of the same site starts to load. */
   async function readAcrossNavigation() {
-    const { cdp, sent, hold } = heldCdp({ read: A });
+    const answers = { read: A, page: { url: A.url, title: A.title } };
+    const { cdp, sent, hold } = heldCdp(answers);
     const release = hold(isHtml);
     const at = { url: A.url, title: A.title };
     const page = fakePage({ url: () => at.url, title: () => at.title });
@@ -975,6 +987,7 @@ describe('P-3: a read pairs its HTML with the address of the document it came fr
     await vi.waitFor(() => expect(sent.some((s) => isHtml(s.method, s.params))).toBe(true));
     at.url = 'https://example.com/b/x/';
     at.title = 'Page B';
+    answers.page = { ...at };
     driver.navigationStarted();
     return { driver, release, pending };
   }
@@ -1003,6 +1016,89 @@ describe('P-3: a read pairs its HTML with the address of the document it came fr
       page: { url: 'https://example.com/b/x/' },
     });
     expect(JSON.stringify(reply)).not.toContain(A.html);
+  });
+});
+
+describe('P-4: a list pairs with the address of the document it came from', () => {
+  const isWalk = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
+  const A = { url: 'https://example.com/a/', title: 'Page A' };
+  const B = { url: 'https://example.com/b/', title: 'Page B' };
+
+  /**
+   * An op whose list of page A MAIN waits for while page B of the same site commits. `heard`: MAIN gets the commit
+   * before the list, else after it (Electron already shows B's address).
+   */
+  async function listAcrossCommit(op: AgentTabOp, heard: boolean): Promise<AgentTabReply> {
+    const answers = { page: { ...A } };
+    const { cdp, sent, hold } = heldCdp(answers);
+    const release = hold(isWalk);
+    const at = { ...A };
+    const driver = createDriver({
+      cdp,
+      page: fakePage({ url: () => at.url, title: () => at.title }),
+      mode: () => 'chat',
+      dark: () => false,
+    });
+    const pending = driver.run(op, fakeControl({ next: 9 }));
+    await vi.waitFor(() => expect(sent.some((s) => isWalk(s.method, s.params))).toBe(true), { timeout: 3_000 });
+    Object.assign(at, B);
+    answers.page = { ...B };
+    driver.navigationStarted();
+    if (heard) driver.message('Page.frameNavigated', { frame: { id: 'main' } });
+    release();
+    return pending;
+  }
+
+  const scroll: AgentTabOp = { kind: 'scroll', direction: 'down' };
+
+  it("P-4: a snapshot whose document B replaced before its list came answers page-changed with B's list, not A's", async () => {
+    expect(await listAcrossCommit(snapshot, true)).toMatchObject({
+      ok: false,
+      code: 'page-changed',
+      page: B,
+      walk: { doc: 'doc-2' },
+    });
+  });
+
+  it('P-4: a snapshot whose list came before MAIN heard of the commit answers the address and title of A, the page it lists', async () => {
+    const reply = await listAcrossCommit(snapshot, false);
+    expect(reply).toMatchObject({ ok: true, page: A, walk: { doc: 'doc-1' } });
+    expect(readAgentTabReply(reply)).toEqual(reply);
+  });
+
+  it('P-4: the list after a scroll is left out when its document B replaced it before it came', async () => {
+    expect(await listAcrossCommit(scroll, true)).toMatchObject({ ok: true, walk: null });
+  });
+
+  it('P-4: the list after a scroll that came before MAIN heard of the commit goes with the address and title of A', async () => {
+    expect(await listAcrossCommit(scroll, false)).toMatchObject({ ok: true, page: A, walk: { doc: 'doc-1' } });
+  });
+
+  it('P-4: a page with no title says no title change, and a page whose title changed says so', async () => {
+    const titles = async (tab: string, doc: string, after: { tab: string; doc: string }): Promise<boolean> => {
+      const answers = { page: { url: A.url, title: doc } };
+      const { cdp } = heldCdp(answers);
+      const at = { title: tab };
+      const driver = createDriver({
+        cdp,
+        page: fakePage({ url: () => A.url, title: () => at.title }),
+        mode: () => 'chat',
+        dark: () => false,
+      });
+      const control = fakeControl({
+        action: () => {
+          at.title = after.tab;
+          answers.page = { url: A.url, title: after.doc };
+        },
+      });
+      const reply = await driver.run(scroll, control);
+      if (!reply.ok) throw new Error('scroll failed');
+      return reply.page.titleChanged;
+    };
+    expect(await titles(A.url, '', { tab: A.url, doc: '' })).toBe(false);
+    expect(await titles('Page A', 'Page A', { tab: 'Page A, 2 new', doc: 'Page A, 2 new' })).toBe(true);
+    expect(await titles(A.url, '', { tab: 'Named', doc: 'Named' })).toBe(true);
   });
 });
 
@@ -1462,7 +1558,7 @@ describe('P-4: an Enter the page agent cannot send as the browser would is not r
     const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
     const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
     const reply = await driver.run(press, fakeControl({ next: 9 }));
-    expect(reply).toMatchObject({ ok: false, code: 'not-clickable', reason: null, walk: WALK });
+    expect(reply).toMatchObject({ ok: false, code: 'not-clickable', reason: null, walk: { ...WALK, doc: 'doc-1' } });
   });
 
   it('P-4: types the text but leaves out an Enter the page agent refused', async () => {
@@ -1493,7 +1589,12 @@ describe('a real key goes only to a document of the page itself', () => {
     const keyDone = vi.fn();
     const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
     const reply = await driver.run(press, fakeControl({ focus: async () => 'f-1', keyDone }));
-    expect(reply).toMatchObject({ ok: false, code: 'not-clickable', reason: elsewhere, walk: WALK });
+    expect(reply).toMatchObject({
+      ok: false,
+      code: 'not-clickable',
+      reason: elsewhere,
+      walk: { ...WALK, doc: 'doc-1' },
+    });
     expect(KEY_ELSEWHERE_REASON).toBe(elsewhere);
     expect(isBrowserReason('not-clickable', elsewhere)).toBe(true);
     expect(was('Input.dispatchKeyEvent')).toBe(false);
@@ -1711,7 +1812,10 @@ describe('C-3: a page the user reloads after a crash', () => {
     driver.navigationStarted();
     driver.committed();
     driver.loadStopped();
-    expect(await driver.run({ kind: 'snapshot' }, fakeControl())).toMatchObject({ ok: true, walk: WALK });
+    expect(await driver.run({ kind: 'snapshot' }, fakeControl())).toMatchObject({
+      ok: true,
+      walk: { ...WALK, doc: 'doc-2' },
+    });
     expect(sent.filter((s) => s.method === 'Page.createIsolatedWorld')).toHaveLength(2);
   });
 });

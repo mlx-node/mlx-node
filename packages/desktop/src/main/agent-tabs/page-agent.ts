@@ -83,7 +83,8 @@ export interface PageRead {
 export interface PageAgent {
   /** 16 hex, new for each document (each world). */
   doc: string;
-  walk(next: number): { walk: Walk; next: number };
+  /** The list, with the address and title of its document read in the same run. */
+  walk(next: number): { walk: Walk; next: number; url: string; title: string };
   el(ref: number): Element | null;
   /**
    * The point to click the target at, measured with no scroll: `offscreen` when it is not wholly in view, unless
@@ -656,7 +657,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return null;
   }
 
-  function walk(start: number): { walk: Walk; next: number } {
+  function walk(start: number): { walk: Walk; next: number; url: string; title: string } {
     next = Math.max(next, start);
     const view = m.view(document);
     const vw = view.w;
@@ -857,6 +858,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return {
       walk: { doc: agent.doc, vw, vh, modal: modalName, cut, sections, items },
       next,
+      url: win.location.href,
+      title: document.title,
     };
   }
 

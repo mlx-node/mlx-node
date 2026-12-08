@@ -427,6 +427,13 @@ function sameView(a: LayoutMetrics, b: LayoutMetrics): boolean {
   );
 }
 
+/** A list with the address and title of its document, read in the same evaluation. */
+interface Seen {
+  walk: Walk;
+  url: string;
+  title: string;
+}
+
 interface Extra {
   target?: { ref: number; role: string; name: string } | null;
   picked?: string | null;
@@ -668,10 +675,15 @@ export function createDriver(deps: DriverDeps): Driver {
     await quiet(Math.min(QUIET_CAP_MS, end()), control);
   }
 
-  async function walk(control: OpControl): Promise<Walk> {
-    const result = await call<{ walk: Walk; next: number }>(`__mlx.walk(${control.next})`);
+  /**
+   * The page's list; null when its document is gone by the time the answer comes, since a list of the page before
+   * would go out under the next page's address.
+   */
+  async function walk(control: OpControl): Promise<Seen | null> {
+    const result = await call<{ walk: Walk; next: number; url: string; title: string }>(`__mlx.walk(${control.next})`);
     control.next = Math.max(control.next, result.next);
-    return result.walk;
+    if (world === null || world.doc !== result.walk.doc) return null;
+    return { walk: result.walk, url: result.url, title: result.title };
   }
 
   function before(): Before {
@@ -682,6 +694,8 @@ export function createDriver(deps: DriverDeps): Driver {
   function facts(from: Before, extra: Extra = {}, seen: { url: string; title: string } | null = null): PageFacts {
     const url = seen?.url ?? page.url();
     const title = seen?.title ?? page.title();
+    // The tab's title of a page with no title is its address; the document's own is empty. Both must have changed.
+    const titleChanged = title !== from.title && (seen === null || page.title() !== from.title);
     const taken = events;
     events = [];
     return {
@@ -690,7 +704,7 @@ export function createDriver(deps: DriverDeps): Driver {
       loading: page.loading(),
       newDocument: world !== null && world.doc !== from.doc,
       urlChanged: url !== from.url,
-      titleChanged: title !== from.title,
+      titleChanged,
       target: extra.target ?? null,
       picked: extra.picked ?? null,
       pressed: extra.pressed ?? null,
@@ -699,8 +713,8 @@ export function createDriver(deps: DriverDeps): Driver {
     };
   }
 
-  function ok(from: Before, walked: Walk | null, extra: Extra = {}): AgentTabReply {
-    return { ok: true, page: facts(from, extra), walk: walked, read: null, image: null };
+  function ok(from: Before, seen: Seen | null, extra: Extra = {}): AgentTabReply {
+    return { ok: true, page: facts(from, extra, seen), walk: seen?.walk ?? null, read: null, image: null };
   }
 
   /** The page as the op found it, and no events: once Stop or a Take over came, the live page may be the user's. */
@@ -721,23 +735,23 @@ export function createDriver(deps: DriverDeps): Driver {
     };
   }
 
-  function fail(code: AgentTabErrorCode, reason: string | null, from: Before | null, walked: Walk | null = null) {
+  function fail(code: AgentTabErrorCode, reason: string | null, from: Before | null, seen: Seen | null = null) {
     const held = code === 'user-control' || code === 'stopped' || code === 'sent-taken-over' || code === 'sent-stopped';
-    const page = from === null ? null : held ? heldFacts(from) : facts(from);
-    return { ok: false as const, code, reason, page, walk: walked };
+    const page = from === null ? null : held ? heldFacts(from) : facts(from, {}, seen);
+    return { ok: false as const, code, reason, page, walk: seen?.walk ?? null };
   }
 
   /** An error the model fixes from a fresh list; as for a snapshot, none once Stop or a Take over came. */
   async function failWithList(code: AgentTabErrorCode, reason: string | null, from: Before, control: OpControl) {
     const refused = overtaken(from, control);
     if (refused !== null) return refused;
-    let walked: Walk | null = null;
+    let seen: Seen | null = null;
     try {
-      walked = await walk(control);
+      seen = await walk(control);
     } catch {
-      walked = null;
+      seen = null;
     }
-    return overtaken(from, control) ?? fail(code, reason, from, walked);
+    return overtaken(from, control) ?? fail(code, reason, from, seen);
   }
 
   /** Right before an input: why it must not go, or null. Nothing may wait between this check and the input. */
@@ -892,8 +906,8 @@ export function createDriver(deps: DriverDeps): Driver {
     const from = before();
     control.action('back', null);
     if (!page.canGoBack()) {
-      const walked = await walk(control);
-      return overtaken(from, control) ?? ok(from, walked, { stayed: true });
+      const seen = await walk(control);
+      return overtaken(from, control) ?? ok(from, seen, { stayed: true });
     }
     const to = page.backUrl();
     const verdict = to === null ? 'not-web' : classifyAgentNavigation(to, deps.mode());
@@ -922,12 +936,15 @@ export function createDriver(deps: DriverDeps): Driver {
     return after(from, control);
   }
 
-  /** The op is done; once Stop or a Take over came it reads nothing more, since the page may now be the user's. */
+  /**
+   * The op is done; once Stop or a Take over came it reads nothing more, since the page may now be the user's. A list
+   * whose document went before it came is left out.
+   */
   async function after(from: Before, control: OpControl, extra: Extra = {}): Promise<AgentTabReply> {
     const early = overtaken(from, control);
     if (early !== null) return early;
-    const walked = await walk(control);
-    return overtaken(from, control) ?? ok(from, walked, extra);
+    const seen = await walk(control);
+    return overtaken(from, control) ?? ok(from, seen, extra);
   }
 
   /**
@@ -1196,8 +1213,10 @@ export function createDriver(deps: DriverDeps): Driver {
       case 'snapshot': {
         const from = before();
         control.action('read', null);
-        const walked = await walk(control);
-        return overtaken(from, control) ?? ok(from, walked);
+        const seen = await walk(control);
+        const stop = overtaken(from, control);
+        if (stop !== null) return stop;
+        return seen === null ? failWithList('page-changed', null, from, control) : ok(from, seen);
       }
       case 'read': {
         const from = before();
