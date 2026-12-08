@@ -39,8 +39,10 @@
   background: color-mix(in oklab, var(--info) 10%, var(--surface));
 }
 
+/* The clip of the ellipsis is the line box: at the trigger's line-height 1 it cuts descenders (the g of Engine). */
 .triggerLabel {
   min-width: 0;
+  line-height: var(--leading-body);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
