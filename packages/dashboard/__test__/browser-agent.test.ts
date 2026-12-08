@@ -157,6 +157,8 @@ interface Fake {
   /** Each compaction end, by session. */
   compactions: string[];
   marks: unknown[];
+  /** History lines written, then taken back. */
+  withdrawn: unknown[];
   webDenied: string[];
   sent(): Json[];
   close(): Promise<void>;
@@ -170,6 +172,8 @@ interface FakeOptions {
   permission?: AgentHostOptions['permission'];
   timings?: Partial<HostTimings>;
   pluginDirs?: (paths: ChatPaths) => string[];
+  /** Writes a Work history line; written at once by default. */
+  modeAllowed?: () => Promise<boolean>;
   /** The scenario as the fake agent reads it; gets the project folder. */
   scenario: (project: string) => Json;
 }
@@ -200,6 +204,7 @@ async function browserFake(options: FakeOptions): Promise<Fake> {
     turns: [],
     compactions: [],
     marks: [],
+    withdrawn: [],
     webDenied: [],
   };
   const mode = options.mode ?? 'chat';
@@ -251,8 +256,9 @@ async function browserFake(options: FakeOptions): Promise<Fake> {
       onCompaction: (sessionId, compaction) => {
         if (compaction === null) fake.compactions.push(sessionId);
       },
-      onModeAllowed: () => Promise.resolve(true),
+      onModeAllowed: options.modeAllowed ?? (() => Promise.resolve(true)),
       onModeMarked: (_sessionId, mark) => fake.marks.push(mark),
+      onModeWithdrawn: (_sessionId, mark) => fake.withdrawn.push(mark),
       onWebDenied: (_sessionId, note) => fake.webDenied.push(note),
     },
   });
@@ -1737,6 +1743,98 @@ describe('H-1: agent-bar Stop and the tab close with a browser card open', () =>
       }
     });
   }
+
+  /** A browser call of the parent a user hook asked for too: it takes the ordinary Work card path. */
+  function userHooked(tool: string, input: Json): Json {
+    const step = call(tool, input);
+    return { ...step, webCall: { ...(step.webCall as Json), hookAsks: ['user/confirm-browser', 'guard'] } };
+  }
+
+  for (const mode of ['ask', 'auto'] as const) {
+    it(`Work ${mode}: R7 H-1 Stop closes the parent's ordinary card a user hook asked for; its next request gets no card`, async () => {
+      const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-stop-card-'));
+      roots.push(gates);
+      const { source, log } = fakeBrowser();
+      const main = stopMain();
+      const service = new BrowserService({ dir: join(gates, 'browser'), control: main.control });
+      const fake = await browserFake({
+        mode: 'work',
+        permission: { modeOf: () => mode, watched: () => true },
+        browser: source,
+        scenario: () =>
+          scenario('work-always', [
+            {
+              match: '',
+              steps: [userHooked('browser_click', { ref: 'e3' }), userHooked('browser_snapshot', {}), ...END],
+            },
+          ]),
+      });
+      try {
+        const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+        const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+        await cardCount(fake, 1);
+        const card = fake.interactions[0]!.interaction;
+        expect(card.kind).toBe('permission');
+        await drove(service, fake, log.issued[0]!, sessionId, fake.host.turnState(sessionId)!.turnId, 'work');
+        main.emit({ conv: sessionId, kind: 'stop', gen: 1 });
+        expect(fake.closed).toEqual([{ sessionId, id: card.id, reason: 'cancelled' }]);
+        expect((await turn.done).outcome).toBe('completed');
+        expect(answers(fake)).toEqual([denied(BROWSER_STOPPED_NOTE), denied(BROWSER_STOPPED_NOTE)]);
+        expect(fake.interactions).toHaveLength(1);
+        expect(log.grants).toEqual([]);
+      } finally {
+        await service.close();
+        await fake.close();
+      }
+    });
+  }
+
+  it("Work bypass: R7 H-1 a Stop during the history write of the parent's ordinary request withdraws the line, no grant", async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-stop-card-'));
+    roots.push(gates);
+    const { source, log } = fakeBrowser();
+    const main = stopMain();
+    const service = new BrowserService({ dir: join(gates, 'browser'), control: main.control });
+    let writes = 0;
+    let write!: (ok: boolean) => void;
+    const fake = await browserFake({
+      mode: 'work',
+      permission: { modeOf: () => 'bypass', watched: () => true },
+      browser: source,
+      modeAllowed: () => {
+        writes += 1;
+        if (writes > 1) return Promise.resolve(true);
+        return new Promise((resolve) => {
+          write = resolve;
+        });
+      },
+      scenario: () =>
+        scenario('work-always', [
+          {
+            match: '',
+            steps: [userHooked('browser_click', { ref: 'e3' }), userHooked('browser_snapshot', {}), ...END],
+          },
+        ]),
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      await until(() => writes === 1);
+      await drove(service, fake, log.issued[0]!, sessionId, fake.host.turnState(sessionId)!.turnId, 'work');
+      main.emit({ conv: sessionId, kind: 'stop', gen: 1 });
+      write(true);
+      expect((await turn.done).outcome).toBe('completed');
+      expect(answers(fake)).toEqual([denied(BROWSER_STOPPED_NOTE), denied(BROWSER_STOPPED_NOTE)]);
+      expect(writes).toBe(1);
+      expect(fake.withdrawn).toHaveLength(1);
+      expect(fake.marks).toEqual([]);
+      expect(fake.interactions).toEqual([]);
+      expect(log.grants).toEqual([]);
+    } finally {
+      await service.close();
+      await fake.close();
+    }
+  });
 });
 
 describe('keys and owners', () => {

@@ -1193,6 +1193,8 @@ export class AgentHost {
   private readonly webAsks = new WeakMap<Interaction, WebAsk>();
   /** The call each open browser card is about. */
   private readonly browserAsks = new WeakMap<Interaction, BrowserAsk>();
+  /** Work: the owner id of each open ordinary card of the session's own browser request (a user hook asked too). */
+  private readonly ownBrowserCards = new WeakMap<Interaction, string>();
   /** Work: the `mlx_web` call behind an open helper permission card (null when its input is not a valid object). */
   private readonly helperWebCalls = new WeakMap<
     PermissionInteraction,
@@ -2821,23 +2823,24 @@ export class AgentHost {
   }
 
   /**
-   * The agent-bar Stop or the tab's close stopped `owner`: each of its open browser cards closes, its request refused
-   * with the stop note and no grant (the turn goes on and its cap hold ends), and until the owner ends its browser
-   * requests are refused the same way, with no card.
+   * The agent-bar Stop or the tab's close stopped `owner`: each of its open browser cards closes (in Work also the
+   * ordinary cards of the session's own browser requests), its request refused with the stop note and no grant (the
+   * turn goes on and its cap hold ends), and until the owner ends its browser requests are refused the same way, with
+   * no card. A helper's ordinary card stays: its call answers `stopped` at the broker.
    */
   browserStopped(key: string, owner: string): void {
     const session = this.browserKeySession(key);
     if (session === null) return;
     this.browserOwner(session, owner).stopped = true;
     for (const [id, open] of session.interactions) {
-      if (this.browserAsks.get(open.interaction)?.owner !== owner) continue;
-      this.settleInteraction(
-        session,
-        id,
-        noteAnswer(REJECT_ONCE_OPTION_ID, BROWSER_STOPPED_NOTE) ?? open.withdrawn,
-        'cancelled',
-      );
-      this.opts.listener?.onWebDenied?.(session.id, BROWSER_STOPPED_NOTE);
+      const card = open.interaction;
+      if ((this.browserAsks.get(card)?.owner ?? this.ownBrowserCards.get(card)) !== owner) continue;
+      const canReject =
+        card.kind !== 'permission' ||
+        card.options.some((o) => o.optionId === REJECT_ONCE_OPTION_ID && o.kind === 'reject_once');
+      const answer = canReject ? noteAnswer(REJECT_ONCE_OPTION_ID, BROWSER_STOPPED_NOTE) : null;
+      this.settleInteraction(session, id, answer ?? open.withdrawn, 'cancelled');
+      if (answer !== null) this.opts.listener?.onWebDenied?.(session.id, BROWSER_STOPPED_NOTE);
     }
   }
 
@@ -5565,12 +5568,12 @@ export class AgentHost {
     // A helper's request does not say which server it is for, and a helper's own agent file may bring a server of this
     // name: only the session's own requests get the browser policy, and only those the guard alone asked for. Any
     // other hook that asked gets the ordinary card.
-    if (
-      browser !== null &&
-      req.requester === null &&
-      (browser === 'unreadable' || onlyGuardAsked(req, this.running?.browserGuardHook ?? null))
-    ) {
-      return this.workBrowser(proc, session, owner, req, browser);
+    if (browser !== null && req.requester === null) {
+      if (browser === 'unreadable' || onlyGuardAsked(req, this.running?.browserGuardHook ?? null)) {
+        return this.workBrowser(proc, session, owner, req, browser);
+      }
+      const stopped = this.stoppedBrowser(session, browserOwnerId(owner), req);
+      if (stopped !== null) return Promise.resolve(stopped);
     }
     const mailRead = session.mailRead || (this.opts.gmail?.hasReadMail?.(session.gmailKey) ?? false);
     if (mailRead && !session.mailRead) this.markMailRead(session);
@@ -5809,6 +5812,12 @@ export class AgentHost {
     if (this.deciding.get(callKey(ask.callSession, ask.req.toolCallId))?.gone === true) {
       return Promise.resolve(PERMISSION_CANCELLED);
     }
+    const own = ownBrowserOwner(ask);
+    if (own !== null) {
+      const stopped = this.stoppedBrowser(ask.session, own, ask.req);
+      if (stopped !== null) return Promise.resolve(stopped);
+      this.ownBrowserCards.set(interaction, own);
+    }
     return this.openInteraction(
       ask.session,
       interaction,
@@ -5844,6 +5853,12 @@ export class AgentHost {
     if (!this.asks(proc, session, owner)) {
       if (written) this.withdraw(session, mark);
       return PERMISSION_CANCELLED;
+    }
+    const own = ownBrowserOwner(ask);
+    const stopped = own === null ? null : this.stoppedBrowser(session, own, req);
+    if (stopped !== null) {
+      if (written) this.withdraw(session, mark);
+      return stopped;
     }
     if (!written || this.modeOf(session.id) !== 'bypass' || (mailBound(ask) && this.requiresWebConsent(session))) {
       if (written) this.withdraw(session, mark);
@@ -6660,6 +6675,11 @@ function browserOwnerId(owner: Owner): string {
   if (owner.kind === 'turn') return owner.turn.turnId;
   if (owner.kind === 'wake') return owner.wake.turnId;
   return runOwnerId(owner.runId);
+}
+
+/** Work: the owner id of the session's own browser request on the ordinary card path; null for any other request. */
+function ownBrowserOwner(ask: Ask): string | null {
+  return ask.helperBrowser === undefined || ask.req.requester !== null ? null : browserOwnerId(ask.owner);
 }
 
 function isWebToolName(name: string): boolean {
