@@ -82,16 +82,20 @@ export function stopAll(s: OwnerState): void {
   s.state = 'stopped';
 }
 
-function anyActive(s: OwnerState): boolean {
-  for (const owner of s.owners) if (!s.stopped.has(owner)) return true;
-  return false;
+/** The state the owners give the tab when the user does not hold it. */
+function ownersState(s: OwnerState): AgentTabState {
+  for (const owner of s.owners) if (!s.stopped.has(owner)) return 'driving';
+  return s.owners.size === 0 ? 'idle' : 'stopped';
 }
 
-/** The owner ended (turn, wake, run), or the composer Stop: it leaves both sets; no owner left is `idle`. */
+/**
+ * The owner ended (turn, wake, run), or the composer Stop: it leaves both sets; no owner left is `idle`, only stopped
+ * ones left is `stopped`; Take over stays while any owner is left.
+ */
 export function releaseOwner(s: OwnerState, owner: string): void {
   s.owners.delete(owner);
   s.stopped.delete(owner);
-  if (s.owners.size === 0) s.state = 'idle';
+  if (s.owners.size === 0 || s.state !== 'user') s.state = ownersState(s);
 }
 
 export function takeOver(s: OwnerState): void {
@@ -100,7 +104,7 @@ export function takeOver(s: OwnerState): void {
 
 export function handBack(s: OwnerState): void {
   if (s.state !== 'user') return;
-  s.state = anyActive(s) ? 'driving' : s.owners.size === 0 ? 'idle' : 'stopped';
+  s.state = ownersState(s);
 }
 
 /** The one agent tab waiting for its `<webview>` to attach. */

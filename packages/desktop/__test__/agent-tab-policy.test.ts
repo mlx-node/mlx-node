@@ -235,6 +235,27 @@ describe('owner sets', () => {
     expect(admit(s, 't1')).toEqual({ kind: 'go', front: true });
   });
 
+  it('goes back to stopped when the last active owner ends before the stopped ones, and keeps Take over', () => {
+    const s = ownerState();
+    admit(s, 'A');
+    admit(s, 'B');
+    stopAll(s);
+    admit(s, 'C');
+    expect(s.state).toBe('driving');
+    releaseOwner(s, 'C');
+    expect(s.state).toBe('stopped');
+    releaseOwner(s, 'A');
+    expect(s.state).toBe('stopped');
+    releaseOwner(s, 'B');
+    expect(s.state).toBe('idle');
+    admit(s, 'A');
+    stopAll(s);
+    admit(s, 'C');
+    takeOver(s);
+    releaseOwner(s, 'C');
+    expect(s.state).toBe('user');
+  });
+
   it('holds a new owner while the user has the tab, and hands back', () => {
     const s = ownerState();
     admit(s, 't1');
@@ -955,6 +976,19 @@ describe('agent tabs', () => {
       'idle',
     ]);
     expect(h.sent.at(-1)).toMatchObject({ type: 'state', state: 'idle', busy: false });
+  });
+
+  it('frees a stopped tab for the user when its last active owner ends before the stopped ones', async () => {
+    const h = harness();
+    await h.call('A', open);
+    await h.call('B', snapshot);
+    const bound = h.bound.at(-1)!;
+    h.tabs.userAction(bound.ticket, 'stop');
+    await h.call('C', snapshot);
+    expect(bound.driving()).toBe(true);
+    await h.call('C', { kind: 'release' });
+    expect(bound.driving()).toBe(false);
+    expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'state', state: 'stopped' });
   });
 
   it('holds calls while the user has the tab, a new owner included', async () => {
