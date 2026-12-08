@@ -40,7 +40,14 @@ import {
   WALK_SECTIONS_MAX,
   WALK_VISIT_MAX,
 } from './limits.js';
-import { type PageCaps, pageAgent, type PointResult, type Target, type TypeResult } from './page-agent.js';
+import {
+  type PageCaps,
+  pageAgent,
+  type PageRead,
+  type PointResult,
+  type Target,
+  type TypeResult,
+} from './page-agent.js';
 
 /** The debugger as the driver uses it: one command at a time, answered or rejected. */
 export interface Cdp {
@@ -592,9 +599,10 @@ export function createDriver(deps: DriverDeps): Driver {
     return { url: page.url(), title: page.title(), doc: world?.doc ?? null };
   }
 
-  function facts(from: Before, extra: Extra = {}): PageFacts {
-    const url = page.url();
-    const title = page.title();
+  /** `seen`: the address and title the op read with what it reports, in place of the live ones. */
+  function facts(from: Before, extra: Extra = {}, seen: { url: string; title: string } | null = null): PageFacts {
+    const url = seen?.url ?? page.url();
+    const title = seen?.title ?? page.title();
     const taken = events;
     events = [];
     return {
@@ -1090,10 +1098,13 @@ export function createDriver(deps: DriverDeps): Driver {
       case 'read': {
         const from = before();
         control.action('read', null);
-        const read = await call<{ html: string; text: string }>('__mlx.html()');
+        const read = await call<PageRead>('__mlx.html()');
         const stop = overtaken(from, control);
         if (stop !== null) return stop;
-        const page = facts(from);
+        // The Control Panel resolves the HTML's links against this address: a read of a document that is gone would
+        // pair its links with the next page's.
+        if (world === null || world.doc !== read.doc) return failWithList('page-changed', null, from, control);
+        const page = facts(from, {}, read);
         return { ok: true, page, walk: null, read: fitRead(read, page), image: null };
       }
       case 'screenshot':

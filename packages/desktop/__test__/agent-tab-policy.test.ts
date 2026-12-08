@@ -500,7 +500,8 @@ function heldCdp(
     /** Whether the focus is still on the element `keyTarget` named; the test changes it as the page moves the focus. */
     keyStill?: boolean;
     shadowRoots?: string[];
-    read?: { html: string; text: string };
+    /** The page agent's read of the document it runs in; its address and title default to the fake page's. */
+    read?: { html: string; text: string; url?: string; title?: string };
   } = {},
 ) {
   const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
@@ -535,7 +536,12 @@ function heldCdp(
     if (expression.startsWith('__mlx.type(')) {
       return { result: { value: { ok: true, picked: null, target: { role: 'textbox', name: 'Search' } } } };
     }
-    if (expression === '__mlx.html()') return { result: { value: answers.read ?? null } };
+    if (expression === '__mlx.html()') {
+      if (answers.read === undefined) return { result: { value: null } };
+      return {
+        result: { value: { doc: `doc-${docs}`, url: 'https://example.com/', title: 'Example', ...answers.read } },
+      };
+    }
     if (expression === '__mlx.keyTarget()') {
       const id = answers.keyTarget === undefined ? 'focus-1' : answers.keyTarget;
       return id === null ? { result: { value: null } } : { result: { objectId: id } };
@@ -813,7 +819,7 @@ describe("a read fits the Control Panel's reply limit", () => {
     const base = 'https://example.com/?';
     const url = base + 'q'.repeat(1_600_000 - base.length);
     const read = { html: 'h'.repeat(limits.READ_HTML_MAX_CHARS), text: 't'.repeat(limits.READ_TEXT_MAX_CHARS) };
-    const { cdp } = heldCdp({ read });
+    const { cdp } = heldCdp({ read: { ...read, url } });
     const driver = createDriver({ cdp, page: fakePage({ url: () => url }), mode: () => 'chat', dark: () => false });
     const reply = await driver.run({ kind: 'read' }, fakeControl());
     expect(readAgentTabReply(reply)).not.toBeNull();
@@ -821,6 +827,53 @@ describe("a read fits the Control Panel's reply limit", () => {
     expect(reply.page.url).toBe(url);
     expect(reply.read.text.length).toBe(limits.READ_TEXT_MAX_CHARS);
     expect(reply.read.html.length).toBe(limits.REPLY_MAX_CHARS - url.length - 'Example'.length - read.text.length);
+  });
+});
+
+describe('P-3: a read pairs its HTML with the address of the document it came from', () => {
+  const isHtml = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && params.expression === '__mlx.html()';
+  const A = { html: '<a href="pay">Pay</a>', text: 'Pay', url: 'https://example.com/a/', title: 'Page A' };
+
+  /** A read whose HTML MAIN waits for while page B of the same site starts to load. */
+  async function readAcrossNavigation() {
+    const { cdp, sent, hold } = heldCdp({ read: A });
+    const release = hold(isHtml);
+    const at = { url: A.url, title: A.title };
+    const page = fakePage({ url: () => at.url, title: () => at.title });
+    const driver = createDriver({ cdp, page, mode: () => 'chat', dark: () => false });
+    const pending = driver.run({ kind: 'read' }, fakeControl());
+    await vi.waitFor(() => expect(sent.some((s) => isHtml(s.method, s.params))).toBe(true));
+    at.url = 'https://example.com/b/x/';
+    at.title = 'Page B';
+    driver.navigationStarted();
+    return { driver, release, pending };
+  }
+
+  it('P-3: answers the address and title of the document the HTML came from, not the page that came while it waited', async () => {
+    const { release, pending } = await readAcrossNavigation();
+    release();
+    const reply = await pending;
+    expect(reply).toMatchObject({
+      ok: true,
+      page: { url: A.url, title: A.title },
+      read: { html: A.html, text: A.text },
+    });
+    expect(readAgentTabReply(reply)).toEqual(reply);
+  });
+
+  it('P-3: drops the read as page-changed when its document is gone by the time its HTML arrives', async () => {
+    const { driver, release, pending } = await readAcrossNavigation();
+    driver.message('Page.frameNavigated', { frame: { id: 'main' } });
+    release();
+    const reply = await pending;
+    expect(reply).toMatchObject({
+      ok: false,
+      code: 'page-changed',
+      reason: null,
+      page: { url: 'https://example.com/b/x/' },
+    });
+    expect(JSON.stringify(reply)).not.toContain(A.html);
   });
 });
 

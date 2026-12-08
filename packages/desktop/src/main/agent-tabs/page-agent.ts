@@ -69,6 +69,14 @@ export type TypeResult =
   | { ok: false; error: 'gone' }
   | { ok: false; error: 'not-editable' | 'disabled' | 'no-option'; target: Target };
 
+export interface PageRead {
+  doc: string;
+  url: string;
+  title: string;
+  html: string;
+  text: string;
+}
+
 export interface PageAgent {
   /** 16 hex, new for each document (each world). */
   doc: string;
@@ -96,7 +104,8 @@ export interface PageAgent {
   /** The focus is still on the element the last {@link keyTarget} named, so a real key sent now reaches it. */
   keyStill(): boolean;
   quiet(ms: number, cap: number): Promise<boolean>;
-  html(): { html: string; text: string };
+  /** The document's HTML and text, with its id, address and title read in the same run. */
+  html(): PageRead;
   info(): { visibility: string; hasFocus: boolean; vw: number; vh: number; dpr: number };
   scroll(direction: 'down' | 'up'): { moved: boolean };
 }
@@ -1189,11 +1198,17 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     });
   }
 
-  function html(): { html: string; text: string } {
+  function html(): PageRead {
     const all = document.documentElement?.outerHTML ?? '';
     const body = document.body;
     const inner = body === null ? '' : (body.innerText ?? body.textContent ?? '');
-    return { html: all.slice(0, caps.htmlMaxChars), text: inner.slice(0, caps.textMaxChars) };
+    return {
+      doc: agent.doc,
+      url: win.location.href,
+      title: document.title,
+      html: all.slice(0, caps.htmlMaxChars),
+      text: inner.slice(0, caps.textMaxChars),
+    };
   }
 
   function info(): { visibility: string; hasFocus: boolean; vw: number; vh: number; dpr: number } {
