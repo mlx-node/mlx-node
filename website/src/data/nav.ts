@@ -64,7 +64,7 @@ export const navItems: (NavMenu | NavPage)[] = [
           },
           {
             label: 'Privacy',
-            description: 'What stays on your Mac, and what leaves it',
+            description: 'What stays on your device, and what leaves it',
             href: '/#privacy',
             icon: 'local',
           },

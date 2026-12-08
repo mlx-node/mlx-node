@@ -3,7 +3,7 @@
 <p align="center"><a href="https://www.npmjs.com/package/@mlx-node/cli"><img src="https://img.shields.io/npm/v/@mlx-node/cli?label=%40mlx-node%2Fcli" alt="npm version"></a> <a href="https://github.com/mlx-node/mlx-node/actions/workflows/ci.yml"><img src="https://github.com/mlx-node/mlx-node/actions/workflows/ci.yml/badge.svg" alt="CI status"></a> <a href="#license"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT license"></a></p>
 
 <p align="center">
-  Run local models on your Mac. Portato is a menu bar app for chat and coding work,<br>
+  Run local models on your own device. Portato is a menu bar app for chat and coding work,<br>
   built on mlx-node, the open source engine and libraries in this repository.<br><br>
   <a href="https://github.com/mlx-node/mlx-node/releases/latest"><b>Download for Mac</b></a> · macOS 26.2 or newer on Apple Silicon · preview builds for Windows ARM64 and Linux arm64 on the same page
 </p>

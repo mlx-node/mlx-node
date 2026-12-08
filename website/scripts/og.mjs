@@ -1,4 +1,5 @@
-// Draws public/og.png, the one share image of the site (spec E6): satori lays it out as SVG, resvg renders the PNG.
+// Draws public/og.png (spec E6), the share image of the noindex pages and the one sent when a page's own card
+// (routes/og) fails to render: satori lays it out as SVG, resvg renders the PNG.
 // Run from website/ after changing the text or the app icon: `node scripts/og.mjs`. Commit the PNG.
 // No screenshot is used, so new captures do not need a new image.
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -38,35 +39,35 @@ const tree = h(
       img(icon, 88, 88, { borderRadius: 20 }),
       h('div', { fontFamily: 'Geist', fontSize: 52, fontWeight: 500, color: '#f2f2f2', letterSpacing: -1 }, 'Portato'),
     ]),
+    // The title takes two lines, so the subtitle follows it in a column and does not sit at a fixed top.
     h(
       'div',
-      {
-        position: 'absolute',
-        left: 72,
-        top: 236,
-        fontFamily: 'Geist',
-        fontSize: 76,
-        fontWeight: 500,
-        lineHeight: 1.1,
-        letterSpacing: -2,
-        color: '#f2f2f2',
-      },
-      'Run local models on your Mac',
-    ),
-    h(
-      'div',
-      {
-        position: 'absolute',
-        left: 72,
-        top: 340,
-        maxWidth: 900,
-        fontFamily: 'Inter',
-        fontSize: 32,
-        fontWeight: 400,
-        lineHeight: 1.4,
-        color: '#b4b4b4',
-      },
-      'A menu bar app for chat and coding work with models that run on your own Mac.',
+      { position: 'absolute', left: 72, right: 72, top: 216, display: 'flex', flexDirection: 'column', gap: 28 },
+      [
+        h(
+          'div',
+          {
+            fontFamily: 'Geist',
+            fontSize: 76,
+            fontWeight: 500,
+            lineHeight: 1.1,
+            letterSpacing: -2,
+            color: '#f2f2f2',
+          },
+          'Run local models on your own device',
+        ),
+        h(
+          'div',
+          {
+            fontFamily: 'Inter',
+            fontSize: 32,
+            fontWeight: 400,
+            lineHeight: 1.4,
+            color: '#b4b4b4',
+          },
+          'A menu bar app for chat and coding work, on an Apple Silicon Mac, an NVIDIA DGX Spark or an NVIDIA RTX Spark.',
+        ),
+      ],
     ),
   ],
 );
