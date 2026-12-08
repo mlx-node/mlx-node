@@ -2060,6 +2060,7 @@ __metadata:
     app-builder-lib: "npm:26.18.0"
     electron: "npm:45.5.0"
     electron-updater: "npm:6.8.11"
+    happy-dom: "npm:21.0.4"
     vite-plus: "catalog:"
   languageName: unknown
   linkType: soft

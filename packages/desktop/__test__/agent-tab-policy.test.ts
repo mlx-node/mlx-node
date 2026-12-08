@@ -1,0 +1,735 @@
+import { createHash } from 'node:crypto';
+
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
+
+import * as wire from '../../dashboard/src/chat/browser/main-wire.js';
+import type {
+  AgentTabEvent,
+  AgentTabOp,
+  AgentTabReply,
+  AgentTabRequest,
+  Walk,
+} from '../../dashboard/src/chat/browser/main-wire.js';
+import { coveredReason } from '../../dashboard/src/chat/browser/result-text.js';
+import {
+  type Cdp,
+  captureWithin,
+  coveredText,
+  createDriver,
+  type Driver,
+  type GuestPage,
+  netError,
+  type OpControl,
+} from '../src/main/agent-tabs/driver.js';
+import { KEY_TABLE, keyEvents, pageKeyOf, realKeyAllowed } from '../src/main/agent-tabs/keys.js';
+import * as limits from '../src/main/agent-tabs/limits.js';
+import {
+  admit,
+  type AgentTabMessage,
+  type BoundTab,
+  createAgentTabs,
+  createAttachQueue,
+  handBack,
+  ownerState,
+  pickEvictable,
+  releaseOwner,
+  stopAll,
+  takeOver,
+} from '../src/main/agent-tabs/tabs.js';
+import { PREVIEW_PARTITION } from '../src/main/preview.js';
+import {
+  agentPartition,
+  applyAttachPlan,
+  attachPlan,
+  classifyAgentNavigation,
+  DEV_PARTITION,
+  isAgentPartition,
+  WEB_PARTITION,
+  webContextMenu,
+  type WebMenuInput,
+  webviewDevTools,
+} from '../src/main/window-policy.js';
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe('agent URL policy', () => {
+  const table: [string, 'chat' | 'work', string][] = [
+    ['https://github.com/login', 'chat', 'allow'],
+    ['https://github.com/login', 'work', 'allow'],
+    ['http://example.com/', 'chat', 'not-https'],
+    ['http://example.com/', 'work', 'not-https'],
+    ['http://localhost:5173/', 'chat', 'local'],
+    ['http://localhost:5173/', 'work', 'allow'],
+    ['https://127.0.0.1:8443/', 'work', 'allow'],
+    ['http://[::1]:3000/', 'work', 'allow'],
+    ['http://[::1]:3000/', 'chat', 'local'],
+    ['https://10.0.0.1/', 'work', 'local'],
+    ['https://172.16.4.2/', 'chat', 'local'],
+    ['https://172.32.0.1/', 'chat', 'allow'],
+    ['https://192.168.1.1/', 'chat', 'local'],
+    ['https://169.254.169.254/', 'work', 'local'],
+    ['https://100.64.0.1/', 'chat', 'local'],
+    ['https://0.0.0.0/', 'chat', 'local'],
+    ['https://224.0.0.1/', 'chat', 'local'],
+    ['https://8.8.8.8/', 'chat', 'allow'],
+    ['https://[fd00::1]/', 'chat', 'local'],
+    ['https://[fe80::1]/', 'work', 'local'],
+    ['https://[::]/', 'chat', 'local'],
+    ['https://[::ffff:192.168.0.1]/', 'chat', 'local'],
+    ['https://[64:ff9b::a00:1]/', 'chat', 'local'],
+    ['https://[2002:c0a8:101::1]/', 'chat', 'local'],
+    ['https://[2606:4700::1111]/', 'chat', 'allow'],
+    ['https://intranet/', 'chat', 'local'],
+    ['https://printer.local/', 'work', 'local'],
+    ['https://nas.lan/', 'chat', 'local'],
+    ['https://router.home.arpa/', 'chat', 'local'],
+    ['https://svc.internal/', 'chat', 'local'],
+    ['https://0x7f.1/', 'chat', 'local'],
+    ['https://2130706433/', 'chat', 'local'],
+    ['javascript:alert(1)', 'work', 'not-web'],
+    ['data:text/html,hi', 'chat', 'not-web'],
+    ['file:///etc/hosts', 'work', 'not-web'],
+    ['app://mlx/index.html', 'chat', 'not-web'],
+    ['preview://abc/', 'chat', 'not-web'],
+    ['blob:https://github.com/x', 'chat', 'not-web'],
+    ['about:blank', 'chat', 'not-web'],
+    ['not a url', 'chat', 'not-web'],
+  ];
+  for (const [url, mode, verdict] of table) {
+    it(`${mode} ${url} → ${verdict}`, () => {
+      expect(classifyAgentNavigation(url, mode)).toBe(verdict);
+    });
+  }
+});
+
+describe('agent partition and attach', () => {
+  it('names one in-memory session per conversation', () => {
+    const hash = createHash('sha256').update('conv-1').digest('hex').slice(0, 16);
+    expect(agentPartition('conv-1')).toBe(`agent-${hash}`);
+    expect(agentPartition('conv-1')).toBe(agentPartition('conv-1'));
+    expect(agentPartition('conv-2')).not.toBe(agentPartition('conv-1'));
+    expect(agentPartition('conv-1').startsWith('persist:')).toBe(false);
+    expect(isAgentPartition(agentPartition('x'))).toBe(true);
+    expect(isAgentPartition(WEB_PARTITION)).toBe(false);
+  });
+
+  it('keeps DevTools closed to agent tabs unless MLX_DEVTOOLS', () => {
+    expect(webviewDevTools(agentPartition('a'), false)).toBe(false);
+    expect(webviewDevTools(agentPartition('a'), true)).toBe(true);
+    expect(webviewDevTools(DEV_PARTITION, false)).toBe(true);
+  });
+
+  const ticket = 'ab'.repeat(16);
+  const known = (t: string): string | null => (t === ticket ? agentPartition('c') : null);
+
+  it('gives a pending ticket its conversation session, and refuses any other ticket', () => {
+    expect(attachPlan({ src: 'about:blank', partition: `agent:${ticket}` }, known, () => false)).toEqual({
+      kind: 'agent',
+      ticket,
+      partition: agentPartition('c'),
+    });
+    expect(attachPlan({ src: 'about:blank', partition: `agent:${'cd'.repeat(16)}` }, known, () => false)).toEqual({
+      kind: 'refuse',
+    });
+    expect(attachPlan({ src: 'about:blank', partition: 'agent:BOGUS' }, known, () => false)).toEqual({
+      kind: 'refuse',
+    });
+    expect(attachPlan({ src: 'https://github.com/', partition: `agent:${ticket}` }, known, () => false)).toEqual({
+      kind: 'refuse',
+    });
+  });
+
+  it('ignores what other tabs ask for and gives each the session its address earns', () => {
+    expect(attachPlan({ src: 'https://github.com/', partition: 'persist:anything' }, known, () => false)).toEqual({
+      kind: 'page',
+      partition: WEB_PARTITION,
+    });
+    expect(attachPlan({ src: 'http://localhost:3000/', partition: agentPartition('c') }, known, () => false)).toEqual({
+      kind: 'page',
+      partition: DEV_PARTITION,
+    });
+    expect(attachPlan({ src: 'file:///etc/hosts' }, known, () => false)).toEqual({ kind: 'refuse' });
+  });
+
+  it('sets the session in prefs and params for every kind, and dialogs off for agent tabs', () => {
+    const plans = [
+      attachPlan({ src: 'https://github.com/' }, known, () => false),
+      attachPlan({ src: 'http://localhost:3000/' }, known, () => false),
+      attachPlan({ src: 'preview://0f8fad5b-d9cb-469f-a165-70867728950e/' }, known, () => true),
+      attachPlan({ src: 'about:blank', partition: `agent:${ticket}` }, known, () => false),
+    ];
+    const partitions = [WEB_PARTITION, DEV_PARTITION, PREVIEW_PARTITION, agentPartition('c')];
+    plans.forEach((plan, i) => {
+      if (plan.kind === 'refuse') throw new Error(`refused ${i}`);
+      const prefs: { partition?: string; devTools?: boolean; disableDialogs?: boolean } = {};
+      const params: { partition?: string } = { partition: 'persist:asked' };
+      applyAttachPlan(plan, prefs, params, false);
+      expect(prefs.partition).toBe(partitions[i]);
+      expect(params.partition).toBe(partitions[i]);
+      expect(prefs.disableDialogs).toBe(plan.kind === 'agent' ? true : undefined);
+    });
+  });
+
+  it('pairs a guest with the pending ticket only when it is in the ticket session', () => {
+    const queue = createAttachQueue();
+    expect(queue.begin({ ticket, partition: 'agent-1111111111111111', conv: 'c' })).toBe(true);
+    expect(queue.begin({ ticket: 'cd'.repeat(16), partition: 'agent-2222222222222222', conv: 'd' })).toBe(false);
+    expect(queue.pair(() => true)).toBeNull();
+    expect(queue.take('cd'.repeat(16))).toBeNull();
+    expect(queue.take(ticket)).toBe('agent-1111111111111111');
+    expect(queue.take(ticket)).toBeNull();
+    expect(queue.pair((partition) => partition === WEB_PARTITION)).toBeNull();
+    expect(queue.pending()?.ticket).toBe(ticket);
+    expect(queue.pair((partition) => partition === 'agent-1111111111111111')?.conv).toBe('c');
+    expect(queue.pending()).toBeNull();
+  });
+
+  it('offers an agent tab no way out to the browser and no Inspect', () => {
+    const none = {
+      canUndo: false,
+      canRedo: false,
+      canCut: false,
+      canCopy: false,
+      canPaste: false,
+      canSelectAll: false,
+    };
+    const input: WebMenuInput = {
+      linkURL: 'https://github.com/x',
+      srcURL: '',
+      mediaType: 'none',
+      isEditable: false,
+      selectionText: '',
+      editFlags: none,
+      canGoBack: true,
+      canGoForward: false,
+      devtools: false,
+      kind: 'agent',
+    };
+    const actions = webContextMenu(input).map((item) => (item === 'separator' ? '-' : item.action));
+    expect(actions).toEqual(['copy-link', '-', 'back', 'forward', 'reload', '-', 'copy-page']);
+  });
+});
+
+describe('owner sets', () => {
+  it('drives for two owners, stops both, and drives again for a third', () => {
+    const s = ownerState();
+    expect(admit(s, 't1')).toEqual({ kind: 'go', front: true });
+    expect(admit(s, 't1')).toEqual({ kind: 'go', front: false });
+    expect(admit(s, 't2')).toEqual({ kind: 'go', front: true });
+    expect(s.state).toBe('driving');
+    stopAll(s);
+    expect(s.state).toBe('stopped');
+    expect(admit(s, 't1')).toEqual({ kind: 'stopped' });
+    expect(admit(s, 't2')).toEqual({ kind: 'stopped' });
+    expect(admit(s, 't3')).toEqual({ kind: 'go', front: true });
+    expect(s.state).toBe('driving');
+    releaseOwner(s, 't1');
+    releaseOwner(s, 't2');
+    expect(s.state).toBe('driving');
+    releaseOwner(s, 't3');
+    expect(s.state).toBe('idle');
+    expect(admit(s, 't1')).toEqual({ kind: 'go', front: true });
+  });
+
+  it('holds a new owner while the user has the tab, and hands back', () => {
+    const s = ownerState();
+    admit(s, 't1');
+    takeOver(s);
+    expect(admit(s, 't2')).toEqual({ kind: 'held' });
+    expect(s.state).toBe('user');
+    expect([...s.owners]).toEqual(['t1', 't2']);
+    handBack(s);
+    expect(s.state).toBe('driving');
+    expect(admit(s, 't2')).toEqual({ kind: 'go', front: false });
+  });
+
+  it('hands back to stopped when every owner was stopped, to idle when none is left', () => {
+    const s = ownerState();
+    admit(s, 't1');
+    stopAll(s);
+    takeOver(s);
+    handBack(s);
+    expect(s.state).toBe('stopped');
+    releaseOwner(s, 't1');
+    takeOver(s);
+    handBack(s);
+    expect(s.state).toBe('idle');
+  });
+
+  it('closes the least recently used idle or stopped tab that is not busy', () => {
+    const tabs = [
+      { id: 'a', state: 'driving' as const, usedAt: 1, busy: false },
+      { id: 'b', state: 'idle' as const, usedAt: 5, busy: false },
+      { id: 'c', state: 'stopped' as const, usedAt: 3, busy: false },
+      { id: 'd', state: 'idle' as const, usedAt: 2, busy: true },
+    ];
+    expect(pickEvictable(tabs)?.id).toBe('c');
+    expect(pickEvictable(tabs.filter((tab) => tab.id !== 'b' && tab.id !== 'c'))).toBeNull();
+  });
+});
+
+describe('keys', () => {
+  it('sends the CDP key codes of the table', () => {
+    const codes = Object.fromEntries(Object.entries(KEY_TABLE).map(([name, k]) => [name, k.windowsVirtualKeyCode]));
+    expect(codes).toEqual({
+      Enter: 13,
+      Escape: 27,
+      Tab: 9,
+      'Shift+Tab': 9,
+      ArrowLeft: 37,
+      ArrowUp: 38,
+      ArrowRight: 39,
+      ArrowDown: 40,
+      PageUp: 33,
+      PageDown: 34,
+      End: 35,
+      Home: 36,
+      Backspace: 8,
+      Space: 32,
+    });
+    expect(Object.keys(KEY_TABLE).sort()).toEqual([...wire.BROWSER_KEYS].sort());
+    expect(keyEvents('Enter')).toEqual([
+      { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, modifiers: 0, text: '\r' },
+      { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, modifiers: 0 },
+    ]);
+    expect(keyEvents('Space')[0]).toMatchObject({ key: ' ', code: 'Space', text: ' ' });
+    expect(keyEvents('Shift+Tab')[0]).toMatchObject({ key: 'Tab', modifiers: 8 });
+    expect(keyEvents('Escape')[0]).not.toHaveProperty('text');
+  });
+
+  it('sends Tab and Shift+Tab as page events only', () => {
+    for (const name of wire.BROWSER_KEYS)
+      expect(realKeyAllowed(name), name).toBe(name !== 'Tab' && name !== 'Shift+Tab');
+    expect(pageKeyOf('Shift+Tab')).toEqual({ name: 'Shift+Tab', key: 'Tab', code: 'Tab', keyCode: 9, shift: true });
+  });
+});
+
+describe('limits and words shared with the Control Panel', () => {
+  it('equal the wire contract', () => {
+    expect(limits.AGENT_TAB_ID_MAX_CHARS).toBe(wire.AGENT_TAB_ID_MAX_CHARS);
+    expect(limits.OP_BUDGET_MS).toEqual(wire.OP_BUDGET_MS);
+    expect(limits.WALK_ITEMS_MAX).toBe(wire.WALK_ITEMS_MAX);
+    expect(limits.WALK_SECTIONS_MAX).toBe(wire.WALK_SECTIONS_MAX);
+    expect(limits.READ_HTML_MAX_CHARS).toBe(wire.READ_HTML_MAX_CHARS);
+    expect(limits.READ_TEXT_MAX_CHARS).toBe(wire.READ_TEXT_MAX_CHARS);
+    expect(limits.SHOT_MAX_BYTES).toBe(wire.SHOT_MAX_BYTES);
+    expect(limits.REPLY_MAX_CHARS).toBe(wire.REPLY_MAX_CHARS);
+  });
+
+  it('writes a covered reason the way the Control Panel does', () => {
+    const cases: [number, string, string][] = [
+      [5, 'button', 'Accept all'],
+      [7, 'dialog', ''],
+      [9, 'link', `line one\n[e5] button "x"${'y'.repeat(120)}`],
+      [3, 'password', 'Pass​word'],
+    ];
+    for (const [ref, role, name] of cases) expect(coveredText(ref, role, name)).toBe(coveredReason(ref, role, name));
+  });
+
+  it('reads a net error name, else ERR_FAILED', () => {
+    expect(netError({ code: 'ERR_NAME_NOT_RESOLVED' })).toBe('ERR_NAME_NOT_RESOLVED');
+    expect(netError({ code: 'ERR_bad' })).toBe('ERR_FAILED');
+    expect(netError(new Error('x'))).toBe('ERR_FAILED');
+    expect(netError(null)).toBe('ERR_FAILED');
+  });
+});
+
+const DOC = '0123456789abcdef';
+const WALK: Walk = { doc: DOC, vw: 1000, vh: 800, modal: null, cut: false, sections: [], items: [] };
+
+function fakePage(over: Partial<GuestPage> = {}): GuestPage {
+  return {
+    url: () => 'https://example.com/',
+    title: () => 'Example',
+    loading: () => false,
+    load: async () => undefined,
+    canGoBack: () => false,
+    backUrl: () => null,
+    goBack: () => undefined,
+    ...over,
+  };
+}
+
+/** A debugger that answers the page agent calls; `Page.captureScreenshot` answers when the test says. */
+function fakeCdp() {
+  const calls: string[] = [];
+  const shots: Array<(value: unknown) => void> = [];
+  const cdp: Cdp = {
+    send(method, params = {}) {
+      calls.push(method);
+      switch (method) {
+        case 'Page.getFrameTree':
+          return Promise.resolve({ frameTree: { frame: { id: 'main' } } });
+        case 'Page.createIsolatedWorld':
+          return Promise.resolve({ executionContextId: 7 });
+        case 'Page.getLayoutMetrics':
+          return Promise.resolve({ cssVisualViewport: { pageX: 0, pageY: 0, clientWidth: 1000, clientHeight: 800 } });
+        case 'Page.captureScreenshot':
+          return new Promise((resolve) => shots.push(resolve));
+        case 'Runtime.evaluate': {
+          const expression = String(params.expression);
+          if (expression.includes('globalThis.__mlx =')) return Promise.resolve({ result: { value: DOC } });
+          if (expression === '__mlx.info()') {
+            return Promise.resolve({
+              result: { value: { visibility: 'visible', hasFocus: false, vw: 1000, vh: 800, dpr: 2 } },
+            });
+          }
+          if (expression.startsWith('__mlx.walk('))
+            return Promise.resolve({ result: { value: { walk: WALK, next: 9 } } });
+          return Promise.resolve({ result: { value: null } });
+        }
+        default:
+          return Promise.resolve({});
+      }
+    },
+  };
+  return { cdp, calls, shots };
+}
+
+function fakeControl(over: Partial<OpControl> = {}): OpControl {
+  return {
+    gate: () => null,
+    acted: () => undefined,
+    hurried: () => false,
+    action: () => undefined,
+    focus: async () => null,
+    keyDone: () => undefined,
+    deadline: Date.now() + 10_000,
+    next: 1,
+    ...over,
+  };
+}
+
+describe('screenshot of a covered tab', () => {
+  it('answers covered when the capture does not come back, and drops the late result', async () => {
+    vi.useFakeTimers();
+    const { cdp, shots } = fakeCdp();
+    let answer: { data: string } | null | undefined;
+    void captureWithin(cdp, {}, 2_000).then((value) => {
+      answer = value;
+    });
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(answer).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(answer).toBeNull();
+    shots[0]!({ data: 'late' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(answer).toBeNull();
+  });
+
+  it('replies hidden with the covered reason, and the next ops still work', async () => {
+    vi.useFakeTimers();
+    const { cdp, shots, calls } = fakeCdp();
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run({ kind: 'screenshot' }, fakeControl());
+    await vi.advanceTimersByTimeAsync(2_000);
+    const reply = await pending;
+    expect(reply).toMatchObject({ ok: false, code: 'hidden', reason: 'the tab is covered', walk: null });
+    expect(calls).toContain('Overlay.hideHighlight');
+    expect(calls.indexOf('Overlay.hideHighlight')).toBeLessThan(calls.indexOf('Page.captureScreenshot'));
+    shots[0]!({ data: 'late' });
+    const control = fakeControl();
+    const next = driver.run({ kind: 'snapshot' }, control);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await next).toMatchObject({ ok: true, walk: WALK });
+    expect(control.next).toBe(9);
+    const shot = driver.run({ kind: 'screenshot' }, fakeControl());
+    await vi.advanceTimersByTimeAsync(0);
+    shots[1]!({ data: 'AAAA' });
+    expect(await shot).toMatchObject({ ok: true, image: { data: 'AAAA', width: 1000, height: 800 } });
+  });
+});
+
+type ReplyOf = (op: AgentTabOp, control: OpControl) => Promise<AgentTabReply>;
+
+const okReply = (): AgentTabReply => ({
+  ok: true,
+  page: {
+    url: 'https://example.com/',
+    title: '',
+    loading: false,
+    newDocument: false,
+    urlChanged: false,
+    titleChanged: false,
+    target: null,
+    picked: null,
+    pressed: null,
+    stayed: false,
+    events: [],
+  },
+  walk: WALK,
+  read: null,
+  image: null,
+});
+
+function fakeDriver(run: ReplyOf): Driver {
+  return {
+    start: async () => undefined,
+    run,
+    message: () => undefined,
+    navigationStarted: () => undefined,
+    loadStopped: () => undefined,
+    event: () => undefined,
+    blocked: () => undefined,
+    crashed: () => undefined,
+    hideHighlight: () => undefined,
+  };
+}
+
+/** The tab manager with a fake window: it plays the SPA by attaching a guest for each `open`. */
+function harness(
+  run: ReplyOf = async (_op, control) => (control.gate() === null ? okReply() : failed(control.gate()!)),
+) {
+  const sent: AgentTabMessage[] = [];
+  const bound: BoundTab[] = [];
+  const events: AgentTabEvent[] = [];
+  const cleared: string[] = [];
+  let tickets = 0;
+  let where: 'ok' | 'none' | 'external' = 'ok';
+  let autoAttach = true;
+  const tabs = createAgentTabs({
+    window: () => where,
+    send: (message) => {
+      sent.push(message);
+      if (message.type === 'open' && autoAttach) {
+        queueMicrotask(() => {
+          const partition = tabs.takeTicket(message.ticket);
+          if (partition === null) return;
+          const tab = tabs.attach(
+            (p) => p === partition,
+            () => fakeDriver(run),
+          );
+          if (tab !== null) bound.push(tab);
+        });
+      }
+    },
+    emit: (event) => events.push(event),
+    ticket: () => (tickets++).toString(16).padStart(32, '0'),
+    clear: (partition) => cleared.push(partition),
+  });
+  let ids = 0;
+  const call = (owner: string, op: AgentTabOp, conv = 'c1'): Promise<AgentTabReply> => {
+    const request: AgentTabRequest = { conv, mode: 'chat', owner, op };
+    ids += 1;
+    return tabs.call(`call-${ids}`, request);
+  };
+  return {
+    tabs,
+    sent,
+    bound,
+    events,
+    cleared,
+    call,
+    setWindow: (value: typeof where) => {
+      where = value;
+    },
+    setAutoAttach: (value: boolean) => {
+      autoAttach = value;
+    },
+    ticketOf: (conv = 'c1') => {
+      const open = [...sent].reverse().find((m) => m.type === 'open' && m.conv === conv);
+      return open === undefined || open.type !== 'open' ? null : open.ticket;
+    },
+  };
+}
+
+function failed(code: 'stopped' | 'user-control'): AgentTabReply {
+  return { ok: false, code, reason: null, page: null, walk: null };
+}
+
+const open: AgentTabOp = { kind: 'open', url: 'https://example.com/' };
+const snapshot: AgentTabOp = { kind: 'snapshot' };
+
+describe('agent tabs', () => {
+  it('opens a tab, binds only the guest in its session, and fronts it once per owner', async () => {
+    const h = harness();
+    h.setAutoAttach(false);
+    const opening = h.call('t1', open);
+    await vi.waitFor(() => expect(h.ticketOf()).not.toBeNull());
+    const ticket = h.ticketOf()!;
+    expect(h.tabs.takeTicket(ticket)).toBe(agentPartition('c1'));
+    expect(
+      h.tabs.attach(
+        (p) => p === WEB_PARTITION,
+        () => fakeDriver(async () => okReply()),
+      ),
+    ).toBeNull();
+    const bound = h.tabs.attach(
+      (p) => p === agentPartition('c1'),
+      () => fakeDriver(async () => okReply()),
+    );
+    expect(bound?.conv).toBe('c1');
+    expect(await opening).toMatchObject({ ok: true });
+    expect(await h.call('t1', snapshot)).toMatchObject({ ok: true });
+    expect(await h.call('t2', snapshot)).toMatchObject({ ok: true });
+    expect(h.sent.filter((m) => m.type === 'front')).toHaveLength(2);
+    expect(h.events).toEqual([{ conv: 'c1', kind: 'state', state: 'driving' }]);
+  });
+
+  it('gives up on a tab that does not attach in 10 s', async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.setAutoAttach(false);
+    const opening = h.call('t1', open);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await opening).toEqual({
+      ok: false,
+      code: 'failed',
+      reason: 'the tab did not start',
+      page: null,
+      walk: null,
+    });
+    expect(h.sent.at(-1)).toEqual({ type: 'close', ticket: h.ticketOf() });
+    expect(h.tabs.takeTicket(h.ticketOf()!)).toBeNull();
+  });
+
+  it('answers no-window with no window or a paired computer, and no-tab before open', async () => {
+    const h = harness();
+    h.setWindow('none');
+    expect(await h.call('t1', open)).toMatchObject({ ok: false, code: 'no-window', reason: null });
+    h.setWindow('external');
+    expect(await h.call('t1', open)).toMatchObject({
+      ok: false,
+      code: 'no-window',
+      reason: 'the window shows another computer',
+    });
+    h.setWindow('ok');
+    expect(await h.call('t1', snapshot)).toMatchObject({ ok: false, code: 'no-tab' });
+  });
+
+  it('blocks an address the policy refuses before any tab opens', async () => {
+    const h = harness();
+    expect(await h.call('t1', { kind: 'open', url: 'http://192.168.1.1/' })).toMatchObject({
+      ok: false,
+      code: 'blocked',
+      reason: 'not https',
+    });
+    expect(await h.call('t1', { kind: 'open', url: 'https://192.168.1.1/' })).toMatchObject({
+      code: 'blocked',
+      reason: 'local address',
+    });
+    expect(h.sent).toEqual([]);
+  });
+
+  it('stops every owner on Stop, drives for a third, and goes idle when the last owner ends', async () => {
+    const h = harness();
+    await h.call('t1', open);
+    await h.call('t2', snapshot);
+    const ticket = h.ticketOf()!;
+    h.tabs.userAction(ticket, 'stop');
+    expect(await h.call('t1', snapshot)).toMatchObject({ ok: false, code: 'stopped' });
+    expect(await h.call('t2', snapshot)).toMatchObject({ ok: false, code: 'stopped' });
+    expect(await h.call('t3', snapshot)).toMatchObject({ ok: true });
+    for (const owner of ['t1', 't2', 't3'])
+      expect(await h.call(owner, { kind: 'release' })).toMatchObject({ ok: true });
+    expect(h.events.map((e) => (e.kind === 'state' ? e.state : e.kind))).toEqual([
+      'driving',
+      'stopped',
+      'driving',
+      'idle',
+    ]);
+    expect(h.sent.at(-1)).toMatchObject({ type: 'state', state: 'idle', busy: false });
+  });
+
+  it('holds calls while the user has the tab, a new owner included', async () => {
+    const h = harness();
+    await h.call('t1', open);
+    const ticket = h.ticketOf()!;
+    h.tabs.userAction(ticket, 'take-over');
+    expect(await h.call('t1', snapshot)).toMatchObject({ ok: false, code: 'user-control' });
+    expect(await h.call('t2', snapshot)).toMatchObject({ ok: false, code: 'user-control' });
+    h.tabs.userAction(ticket, 'hand-back');
+    expect(await h.call('t2', snapshot)).toMatchObject({ ok: true });
+  });
+
+  it('ends an op that has not acted when it is stopped or aborted', async () => {
+    let release: (() => void) | null = null;
+    const h = harness(async (_op, control) => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const gate = control.gate();
+      return gate === null ? okReply() : failed(gate);
+    });
+    const first = h.call('t1', open);
+    await vi.waitFor(() => expect(release).not.toBeNull());
+    release!();
+    await first;
+    release = null;
+    const second = h.call('t1', snapshot);
+    await vi.waitFor(() => expect(release).not.toBeNull());
+    h.tabs.userAction(h.ticketOf()!, 'stop');
+    release!();
+    expect(await second).toMatchObject({ ok: false, code: 'stopped' });
+    release = null;
+    const third = h.call('t3', snapshot);
+    await vi.waitFor(() => expect(release).not.toBeNull());
+    h.tabs.abort('call-3');
+    release!();
+    expect(await third).toMatchObject({ ok: false, code: 'stopped' });
+  });
+
+  it('closes on the strip x: stopped owners stay stopped, a new owner needs open', async () => {
+    const h = harness();
+    await h.call('t1', open);
+    const ticket = h.ticketOf()!;
+    h.tabs.userAction(ticket, 'close');
+    expect(h.cleared).toEqual([agentPartition('c1')]);
+    expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'closed' });
+    expect(await h.call('t1', open)).toMatchObject({ ok: false, code: 'stopped' });
+    expect(await h.call('t2', snapshot)).toMatchObject({ ok: false, code: 'no-tab' });
+    expect(await h.call('t2', open)).toMatchObject({ ok: true });
+    expect(h.ticketOf()).not.toBe(ticket);
+  });
+
+  it('closes the least recently used idle tab for a fifth, and refuses when four are busy', async () => {
+    const h = harness();
+    for (const conv of ['a', 'b', 'c', 'd']) expect(await h.call(`t-${conv}`, open, conv)).toMatchObject({ ok: true });
+    expect(await h.call('t-e', open, 'e')).toMatchObject({
+      ok: false,
+      code: 'failed',
+      reason: 'four agent tabs are busy',
+    });
+    await h.call('t-b', { kind: 'release' }, 'b');
+    expect(await h.call('t-e', open, 'e')).toMatchObject({ ok: true });
+    expect(h.cleared).toEqual([agentPartition('b')]);
+    expect(h.sent.some((m) => m.type === 'close')).toBe(true);
+  });
+
+  it('sends at most one key notice per second, and holds keys only while driving', async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    const opening = h.call('t1', open);
+    await vi.advanceTimersByTimeAsync(0);
+    await opening;
+    const bound = h.bound.at(-1)!;
+    const notices = (): number => h.sent.filter((m) => m.type === 'notice' && m.notice === 'key-blocked').length;
+    expect(bound.driving()).toBe(true);
+    bound.keyBlocked();
+    bound.keyBlocked();
+    expect(notices()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    bound.keyBlocked();
+    expect(notices()).toBe(2);
+    h.tabs.userAction(bound.ticket, 'take-over');
+    expect(bound.driving()).toBe(false);
+  });
+
+  it('tells the SPA and the next reply about a blocked address, and closes when the guest goes', async () => {
+    const seen: string[] = [];
+    const h = harness();
+    await h.call('t1', open);
+    const bound = h.bound.at(-1)!;
+    bound.driver.blocked = (url) => seen.push(url);
+    bound.blocked('http://10.0.0.1/', 'not-https');
+    expect(seen).toEqual(['http://10.0.0.1/']);
+    expect(h.sent.at(-1)).toEqual({ type: 'notice', ticket: bound.ticket, notice: 'blocked', url: 'http://10.0.0.1/' });
+    bound.gone();
+    expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'closed' });
+    expect(h.cleared).toEqual([agentPartition('c1')]);
+    bound.blocked('http://10.0.0.2/', 'not-https');
+    expect(seen).toHaveLength(1);
+  });
+});

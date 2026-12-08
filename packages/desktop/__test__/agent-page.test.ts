@@ -1,0 +1,437 @@
+import { Window } from 'happy-dom';
+import { describe, expect, it } from 'vite-plus/test';
+
+import type { Walk, WalkItem } from '../../dashboard/src/chat/browser/main-wire.js';
+import { PAGE_CAPS } from '../src/main/agent-tabs/driver.js';
+import { pageKeyOf } from '../src/main/agent-tabs/keys.js';
+import { type Box, type Measure, type PageAgent, type PageCaps, pageAgent } from '../src/main/agent-tabs/page-agent.js';
+
+type PageWindow = globalThis.Window & typeof globalThis;
+
+function parseBox(text: string): Box | null {
+  if (text === 'none') return null;
+  const [left, top, width, height] = text.split(',').map(Number) as [number, number, number, number];
+  return { left, top, width, height };
+}
+
+/** Layout from attributes: `data-box="left,top,width,height"` (default 10,10,100,20), `data-gone`, `data-cursor`. */
+function fakeMeasure() {
+  const state = { hit: null as Element | null, revealed: [] as Element[], scrollY: 0 };
+  const measure: Measure = {
+    box: (el) => {
+      const box = el.getAttribute('data-box');
+      return box === null ? { left: 10, top: 10, width: 100, height: 20 } : parseBox(box);
+    },
+    view: () => ({ w: 1000, h: 800, x: 0, y: state.scrollY }),
+    shown: (el) => !el.hasAttribute('data-gone'),
+    cursor: (el) => el.getAttribute('data-cursor') ?? 'auto',
+    at: () => state.hit,
+    reveal: (el) => {
+      state.revealed.push(el);
+      el.setAttribute('data-box', '10,300,100,20');
+    },
+    scrolls: () => false,
+  };
+  return { state, measure };
+}
+
+function page(html: string, caps: Partial<PageCaps> = {}) {
+  const win = new Window({ url: 'https://example.com/' });
+  win.document.body.innerHTML = html;
+  const { state, measure } = fakeMeasure();
+  const agent = pageAgent(win as unknown as PageWindow, { ...PAGE_CAPS, ...caps }, measure);
+  const doc = win.document as unknown as Document;
+  const q = <T extends Element = HTMLElement>(selector: string): T => doc.querySelector(selector) as unknown as T;
+  return { win, doc, agent, state, q };
+}
+
+type Control = Extract<WalkItem, { t: 'c' }>;
+
+function controls(walk: Walk): Control[] {
+  return walk.items.filter((item): item is Control => item.t === 'c');
+}
+
+function roles(agent: PageAgent): string[] {
+  return controls(agent.walk(1).walk).map((c) => `${c.role}:${c.name}`);
+}
+
+describe('page agent source', () => {
+  it('runs from its own source text, as MAIN sends it', () => {
+    const win = new Window({ url: 'https://example.com/' });
+    win.document.body.innerHTML = '<button>Go</button>';
+    const { measure } = fakeMeasure();
+    // oxlint-disable-next-line no-implied-eval -- MAIN sends the source text; this runs it the same way.
+    const make = new Function('win', 'caps', 'measure', `return (${pageAgent.toString()})(win, caps, measure);`) as (
+      ...args: unknown[]
+    ) => PageAgent;
+    const agent = make(win, PAGE_CAPS, measure);
+    expect(agent.doc).toHaveLength(16);
+    for (const ch of agent.doc) expect('0123456789abcdef').toContain(ch);
+    expect(roles(agent)).toEqual(['button:Go']);
+  });
+});
+
+describe('page agent walk', () => {
+  it('reads roles from tags and from role attributes', () => {
+    const { agent } = page(`
+      <button>B</button>
+      <a href="/x">L</a>
+      <a>plain</a>
+      <input type="text" aria-label="t">
+      <input type="email" aria-label="e">
+      <input type="password" aria-label="p">
+      <input type="search" aria-label="s">
+      <input type="number" aria-label="n">
+      <input type="range" aria-label="r">
+      <input type="checkbox" aria-label="c">
+      <input type="radio" aria-label="o">
+      <input type="submit" value="Send">
+      <input type="hidden" name="h">
+      <textarea aria-label="ta"></textarea>
+      <select aria-label="one"><option>A</option></select>
+      <select aria-label="many" multiple><option>A</option></select>
+      <div contenteditable="true" aria-label="ed"></div>
+      <div role="switch" aria-label="sw"></div>
+      <div role="tab other">T</div>
+      <details><summary>More</summary></details>
+    `);
+    expect(roles(agent)).toEqual([
+      'button:B',
+      'link:L',
+      'textbox:t',
+      'textbox:e',
+      'password:p',
+      'searchbox:s',
+      'spinbutton:n',
+      'slider:r',
+      'checkbox:c',
+      'radio:o',
+      'button:Send',
+      'textbox:ta',
+      'combobox:one',
+      'listbox:many',
+      'textbox:ed',
+      'switch:sw',
+      'tab:T',
+      'button:More',
+    ]);
+  });
+
+  it('takes the name from labelledby, aria-label, label, alt, content, title, placeholder, then a button value', () => {
+    const { agent } = page(`
+      <span id="l1">From id</span>
+      <button aria-labelledby="l1" aria-label="aria">content</button>
+      <button aria-label="aria">content</button>
+      <label for="f1">Label text</label><input id="f1" title="title" placeholder="ph">
+      <a href="/i"><img alt="Logo"></a>
+      <button title="Only title"></button>
+      <input placeholder="Search here">
+      <input type="submit">
+      <input type="button" value="Press">
+      <label>Wrapped <input type="checkbox"></label>
+    `);
+    expect(roles(agent)).toEqual([
+      'button:From id',
+      'button:aria',
+      'textbox:Label text',
+      'link:Logo',
+      'button:Only title',
+      'textbox:Search here',
+      'button:Submit',
+      'button:Press',
+      'checkbox:Wrapped',
+    ]);
+  });
+
+  it('lists states in a fixed order, and values', () => {
+    const { agent, q } = page(`
+      <input type="checkbox" aria-label="a" checked required>
+      <input type="checkbox" aria-label="b" id="mixed">
+      <button aria-expanded="true" aria-pressed="true">Menu</button>
+      <button aria-expanded="false" disabled>Off</button>
+      <div role="tab" aria-selected="true">Tab</div>
+      <input aria-label="bad" aria-invalid="true" value="x" id="focus">
+      <input type="password" aria-label="pw" value="secret">
+      <select aria-label="pick">${Array.from({ length: 10 }, (_, i) => `<option>O${i}</option>`).join('')}</select>
+    `);
+    q<HTMLSelectElement>('select').selectedIndex = 2;
+    q<HTMLInputElement>('#mixed').indeterminate = true;
+    q<HTMLInputElement>('#focus').focus();
+    const list = controls(agent.walk(1).walk);
+    expect(list.map((c) => [c.name, c.states])).toEqual([
+      ['a', ['checked', 'required']],
+      ['b', ['mixed']],
+      ['Menu', ['expanded', 'pressed']],
+      ['Off', ['collapsed', 'disabled']],
+      ['Tab', ['selected']],
+      ['bad', ['invalid', 'focused']],
+      ['pw', []],
+      ['pick', []],
+    ]);
+    expect(list[5]!.value).toBe('x');
+    expect(list[6]!.value).toBe('(hidden)');
+    expect(list[7]!.value).toBe('O2');
+    expect(list[7]!.options).toEqual(['O0', 'O1', 'O2', 'O3', 'O4', 'O5', 'O6', 'O7']);
+    expect(list[7]!.more).toBe(2);
+  });
+
+  it('gives an unnamed control a hint of name, id, type, test id and section, at most 48 characters', () => {
+    const { agent } = page(`
+      <nav aria-label="Top"><input name="q" id="query" type="text" data-testid="search-box"></nav>
+      <button aria-label="Named" name="n"></button>
+    `);
+    const walk = agent.walk(1).walk;
+    const [field, named] = controls(walk);
+    expect(field!.hint).toBe('name:q; id:query; type:text; testid:search-box;');
+    expect(field!.hint!.length).toBeLessThanOrEqual(48);
+    expect(named!.hint).toBeNull();
+    expect(walk.sections).toEqual([{ id: 1, role: 'navigation', name: 'Top' }]);
+    expect(field!.sec).toBe(1);
+  });
+
+  it('lists sections, headings and messages; a region only with a name', () => {
+    const { agent } = page(`
+      <header><a href="/">Home</a></header>
+      <main>
+        <h2>Title</h2>
+        <div role="heading" aria-level="3">Sub</div>
+        <section><button>In plain section</button></section>
+        <section aria-label="Named"><button>In named</button></section>
+        <article><header>not a banner</header></article>
+        <div role="alert">Saved</div>
+        <div role="status"></div>
+      </main>
+    `);
+    const walk = agent.walk(1).walk;
+    expect(walk.sections).toEqual([
+      { id: 1, role: 'banner', name: null },
+      { id: 2, role: 'main', name: null },
+      { id: 3, role: 'region', name: 'Named' },
+    ]);
+    const shown = walk.items.map((item) =>
+      item.t === 'c'
+        ? `c:${item.name}@${item.sec}`
+        : item.t === 'h'
+          ? `h${item.level}:${item.text}`
+          : item.t === 'm'
+            ? `m:${item.text}`
+            : 'f',
+    );
+    expect(shown).toEqual(['c:Home@1', 'h2:Title', 'h3:Sub', 'c:In plain section@2', 'c:In named@3', 'm:Saved']);
+  });
+
+  it('finds clickables by pointer, onclick or tabindex, inner first, never a table cell', () => {
+    const { agent } = page(`
+      <div data-cursor="pointer" id="card">Card <span data-cursor="pointer">inner text</span></div>
+      <div onclick="void 0">Clicky</div>
+      <div tabindex="0">Focusable</div>
+      <div tabindex="-1">Not focusable</div>
+      <table><tr><td data-cursor="pointer">Cell</td></tr></table>
+      <div data-cursor="pointer"><button>Real</button></div>
+    `);
+    expect(roles(agent)).toEqual([
+      'clickable:Card inner text',
+      'clickable:Clicky',
+      'clickable:Focusable',
+      'button:Real',
+    ]);
+  });
+
+  it('places items in view, below or above, and skips hidden ones and ones off the page', () => {
+    const { agent, state } = page(`
+      <button>Seen</button>
+      <button data-box="10,900,100,20">Below</button>
+      <button data-box="10,-200,100,20">Above</button>
+      <a href="#main" data-box="-9999,-9999,100,20">Skip link</a>
+      <button data-box="none">No box</button>
+      <button data-box="10,10,1,1">Tiny</button>
+      <button data-gone>Invisible</button>
+      <button hidden>Hidden</button>
+      <div aria-hidden="true"><button>Aria hidden</button></div>
+      <div inert><button>Inert</button></div>
+    `);
+    state.scrollY = 500;
+    expect(controls(agent.walk(1).walk).map((c) => `${c.name}:${c.pos}`)).toEqual(['Seen:v', 'Below:b', 'Above:a']);
+  });
+
+  it('limits the list to an open modal', () => {
+    const { agent } = page(`
+      <button>Behind</button>
+      <div role="dialog" aria-modal="true" aria-label="Sign in"><button>Close</button><input aria-label="Email"></div>
+    `);
+    const walk = agent.walk(1).walk;
+    expect(walk.modal).toBe('Sign in');
+    expect(controls(walk).map((c) => c.name)).toEqual(['Close', 'Email']);
+  });
+
+  it('keeps refs across walks, never reuses one, and starts at the tab next ref', () => {
+    const { agent, doc } = page('<button id="a">A</button><button id="b">B</button>');
+    const first = agent.walk(40);
+    expect(controls(first.walk).map((c) => c.ref)).toEqual([40, 41]);
+    expect(first.next).toBe(42);
+    doc.getElementById('b')!.remove();
+    const c = doc.createElement('button');
+    c.textContent = 'C';
+    doc.body.append(c);
+    const second = agent.walk(first.next);
+    expect(controls(second.walk).map((item) => [item.name, item.ref])).toEqual([
+      ['A', 40],
+      ['C', 42],
+    ]);
+    expect(second.next).toBe(43);
+    expect(agent.el(41)).toBeNull();
+  });
+
+  it('cuts the list at the items cap', () => {
+    const { agent } = page('<button>1</button><button>2</button><button>3</button><button>4</button>', { itemsMax: 3 });
+    const walk = agent.walk(1).walk;
+    expect(walk.cut).toBe(true);
+    expect(walk.items).toHaveLength(3);
+  });
+});
+
+describe('page agent point', () => {
+  it('answers the middle of the target when the point hits it, its child or its label', () => {
+    const { agent, q, state } = page('<button><span>Go</span></button><label for="f">Name</label><input id="f">');
+    agent.walk(1);
+    state.hit = q('span');
+    expect(agent.point(1, 3)).toEqual({ ok: true, x: 60, y: 20, target: { role: 'button', name: 'Go' }, next: 3 });
+    state.hit = q('label');
+    expect(agent.point(2, 3)).toMatchObject({ ok: true, target: { role: 'textbox', name: 'Name' } });
+  });
+
+  it('names the cover with a new ref', () => {
+    const { agent, q, state } = page(
+      '<button>Buy</button><div role="dialog" aria-label="Cookies"><button>Accept</button></div>',
+    );
+    const walked = agent.walk(1);
+    state.hit = q('div[role=dialog] button');
+    const result = agent.point(1, walked.next);
+    expect(result).toMatchObject({ ok: false, error: 'covered', by: { role: 'button', name: 'Accept' } });
+    if (!result.ok && result.error === 'covered') {
+      expect(result.by.ref).toBe(2);
+      expect(result.next).toBe(3);
+    }
+    state.hit = q('div[role=dialog]');
+    const plain = agent.point(1, 3);
+    expect(plain).toMatchObject({ ok: false, error: 'covered', by: { role: 'clickable', ref: 3 }, next: 4 });
+  });
+
+  it('reports hidden, disabled and gone targets', () => {
+    const { agent, q, state, doc } = page('<button>Hide</button><button disabled>Off</button><button>Gone</button>');
+    agent.walk(1);
+    state.hit = q('button');
+    q('button').setAttribute('data-gone', '');
+    expect(agent.point(1, 4)).toMatchObject({ ok: false, error: 'hidden', target: { name: 'Hide' } });
+    expect(agent.point(2, 4)).toMatchObject({ ok: false, error: 'disabled', target: { name: 'Off' } });
+    doc.querySelectorAll('button')[2]!.remove();
+    expect(agent.point(3, 4)).toEqual({ ok: false, error: 'gone', next: 4 });
+  });
+
+  it('scrolls a target out of view to the middle first', () => {
+    const { agent, q, state } = page('<button data-box="10,2000,100,20">Far</button>');
+    agent.walk(1);
+    state.hit = q('button');
+    expect(agent.point(1, 2)).toMatchObject({ ok: true, x: 60, y: 310 });
+    expect(state.revealed).toEqual([q('button')]);
+  });
+});
+
+describe('page agent type', () => {
+  it('sets the value with the native setter and fires input and change', () => {
+    const { agent, q, win } = page('<input aria-label="Email">');
+    agent.walk(1);
+    const input = q<HTMLInputElement>('input');
+    let tracked: string | null = null;
+    // A framework's own value setter on the element; the native one goes around it, as React expects.
+    Object.defineProperty(input, 'value', {
+      configurable: true,
+      get: () => Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value')!.get!.call(input),
+      set: (v: string) => {
+        tracked = v;
+      },
+    });
+    const seen: string[] = [];
+    input.addEventListener('input', (event) => seen.push(`input:${(event as InputEvent).inputType}`));
+    input.addEventListener('change', () => seen.push('change'));
+    expect(agent.type(1, 'me@example.com')).toEqual({
+      ok: true,
+      picked: null,
+      target: { role: 'textbox', name: 'Email' },
+    });
+    expect(input.value).toBe('me@example.com');
+    expect(tracked).toBeNull();
+    expect(seen).toEqual(['input:insertReplacementText', 'change']);
+  });
+
+  it('picks a select option by its label, exact first, then by start', () => {
+    const { agent, q } = page(
+      '<select aria-label="Country"><option>Korea, North</option><option>Korea</option><option>Japan</option></select>',
+    );
+    agent.walk(1);
+    const select = q<HTMLSelectElement>('select');
+    const changes: string[] = [];
+    select.addEventListener('change', () => changes.push(select.value));
+    expect(agent.type(1, 'korea')).toMatchObject({ ok: true, picked: 'Korea' });
+    expect(agent.type(1, 'Jap')).toMatchObject({ ok: true, picked: 'Japan' });
+    expect(changes).toEqual(['Korea', 'Japan']);
+    expect(agent.type(1, 'France')).toEqual({
+      ok: false,
+      error: 'no-option',
+      target: { role: 'combobox', name: 'Country' },
+    });
+  });
+
+  it('refuses what is not editable, a disabled field, and a gone ref', () => {
+    const { agent, q } = page('<button>Go</button><input aria-label="Off" disabled><input aria-label="Read" readonly>');
+    agent.walk(1);
+    expect(agent.type(1, 'x')).toEqual({ ok: false, error: 'not-editable', target: { role: 'button', name: 'Go' } });
+    expect(agent.type(2, 'x')).toMatchObject({ ok: false, error: 'disabled' });
+    expect(agent.type(3, 'x')).toMatchObject({ ok: false, error: 'disabled' });
+    q('button').remove();
+    expect(agent.type(1, 'x')).toEqual({ ok: false, error: 'gone' });
+  });
+
+  it('types into a contenteditable', () => {
+    const { agent, q } = page('<div contenteditable="true" aria-label="Body"></div>');
+    agent.walk(1);
+    expect(agent.type(1, 'hello')).toMatchObject({ ok: true, target: { role: 'textbox', name: 'Body' } });
+    expect(q('div').textContent).toBe('hello');
+  });
+});
+
+describe('page agent keys', () => {
+  it('moves focus on Tab and Shift+Tab', () => {
+    const { agent, q, doc } = page('<input id="a"><a href="/x" id="b">x</a><button id="c">c</button>');
+    q('#a').focus();
+    expect(agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'focus' });
+    expect(doc.activeElement?.id).toBe('b');
+    agent.pageKey(pageKeyOf('Shift+Tab'));
+    agent.pageKey(pageKeyOf('Shift+Tab'));
+    expect(doc.activeElement?.id).toBe('c');
+  });
+
+  it('submits the form on Enter in a text field', () => {
+    const { agent, q } = page('<form><input id="q"><button>Search</button></form>');
+    let submitted = 0;
+    q('form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      submitted += 1;
+    });
+    q('#q').focus();
+    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'submit' });
+    expect(submitted).toBe(1);
+  });
+
+  it('sends key events to the focused element, and Enter clicks a focused button', () => {
+    const { agent, q } = page('<button>Go</button>');
+    const seen: string[] = [];
+    const button = q('button');
+    button.addEventListener('keydown', (event) => seen.push(`down:${(event as KeyboardEvent).key}`));
+    button.addEventListener('keyup', (event) => seen.push(`up:${(event as KeyboardEvent).key}`));
+    button.addEventListener('click', () => seen.push('click'));
+    button.focus();
+    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'keys' });
+    expect(seen).toEqual(['down:Enter', 'up:Enter', 'click']);
+  });
+});
