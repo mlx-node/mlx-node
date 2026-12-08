@@ -581,6 +581,110 @@ describe('a click checks again right before the press', () => {
   });
 });
 
+describe('a key checks again right before it goes', () => {
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+  const typeEnter: AgentTabOp = { kind: 'type', ref: 3, text: 'cats', press: 'Enter', origin: 'https://example.com' };
+  const isPageKey = (s: { method: string; params: Record<string, unknown> }): boolean =>
+    String(s.params.expression).startsWith('__mlx.pageKey(');
+
+  /** A focus request the test answers. */
+  function heldFocus() {
+    let answer!: (id: string | null) => void;
+    const asked = vi.fn(() => new Promise<string | null>((resolve) => (answer = resolve)));
+    return { asked, answer: (id: string | null) => answer(id) };
+  }
+
+  it('does not press Enter when Take over lands while the SPA focuses the tab', async () => {
+    const { cdp, was } = heldCdp();
+    const focus = heldFocus();
+    const keyDone = vi.fn();
+    let gate: 'user-control' | null = null;
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(press, fakeControl({ gate: () => gate, focus: focus.asked, keyDone }));
+    await vi.waitFor(() => expect(focus.asked).toHaveBeenCalled());
+    gate = 'user-control';
+    focus.answer('f-1');
+    expect(await pending).toMatchObject({ ok: false, code: 'user-control' });
+    expect(was('Input.dispatchKeyEvent')).toBe(false);
+    expect(keyDone).toHaveBeenCalledWith('f-1');
+  });
+
+  it('does not send a page key when Stop lands while the SPA is asked for focus', async () => {
+    const { cdp, sent } = heldCdp();
+    const focus = heldFocus();
+    let gate: 'stopped' | null = null;
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(press, fakeControl({ gate: () => gate, focus: focus.asked }));
+    await vi.waitFor(() => expect(focus.asked).toHaveBeenCalled());
+    gate = 'stopped';
+    focus.answer(null);
+    expect(await pending).toMatchObject({ ok: false, code: 'stopped' });
+    expect(sent.some(isPageKey)).toBe(false);
+  });
+
+  it('types but does not press Enter on a new page the typing started, and says so', async () => {
+    const { cdp, sent, hold, was } = heldCdp();
+    const isType = (method: string, params: Record<string, unknown>): boolean =>
+      method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.type(');
+    const release = hold(isType);
+    let url = 'https://example.com/';
+    const driver = createDriver({ cdp, page: fakePage({ url: () => url }), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(typeEnter, fakeControl({ next: 9, focus: async () => 'f-1' }));
+    await vi.waitFor(() => expect(sent.some((s) => isType(s.method, s.params))).toBe(true));
+    driver.navigationStarted();
+    url = 'https://other.example/';
+    driver.message('Page.frameNavigated', { frame: { id: 'main' } });
+    driver.loadStopped();
+    release();
+    expect(await pending).toMatchObject({
+      ok: true,
+      page: { target: { ref: 3, role: 'textbox', name: 'Search' }, pressed: null },
+    });
+    expect(was('Input.dispatchKeyEvent')).toBe(false);
+  });
+
+  it('types but does not press Enter when the typing started a navigation on the same site', async () => {
+    const { cdp, sent, hold, was } = heldCdp();
+    const isType = (method: string, params: Record<string, unknown>): boolean =>
+      method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.type(');
+    const release = hold(isType);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(typeEnter, fakeControl({ next: 9, focus: async () => 'f-1' }));
+    await vi.waitFor(() => expect(sent.some((s) => isType(s.method, s.params))).toBe(true));
+    driver.navigationStarted();
+    driver.loadStopped();
+    release();
+    expect(await pending).toMatchObject({ ok: true, page: { pressed: null } });
+    expect(was('Input.dispatchKeyEvent')).toBe(false);
+  });
+
+  it('types but does not press Enter when Take over lands while the SPA focuses the tab', async () => {
+    const { cdp, was } = heldCdp();
+    const focus = heldFocus();
+    let gate: 'user-control' | null = null;
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(typeEnter, fakeControl({ next: 9, gate: () => gate, focus: focus.asked }));
+    await vi.waitFor(() => expect(focus.asked).toHaveBeenCalled());
+    gate = 'user-control';
+    focus.answer('f-1');
+    expect(await pending).toMatchObject({ ok: true, page: { target: { ref: 3 }, pressed: null } });
+    expect(was('Input.dispatchKeyEvent')).toBe(false);
+  });
+
+  it('presses Enter as a real key when nothing changed', async () => {
+    const { cdp, sent } = heldCdp();
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const keyDone = vi.fn();
+    const reply = await driver.run(press, fakeControl({ focus: async () => 'f-1', keyDone }));
+    expect(reply).toMatchObject({ ok: true });
+    expect(sent.filter((s) => s.method === 'Input.dispatchKeyEvent').map((s) => s.params.type)).toEqual([
+      'keyDown',
+      'keyUp',
+    ]);
+    expect(keyDone).toHaveBeenCalledWith('f-1');
+  });
+});
+
 type ReplyOf = (op: AgentTabOp, control: OpControl) => Promise<AgentTabReply>;
 
 const okReply = (): AgentTabReply => ({

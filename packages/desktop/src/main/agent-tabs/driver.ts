@@ -533,19 +533,29 @@ export function createDriver(deps: DriverDeps): Driver {
     return same && originOf(page.url()) === hold.origin ? null : 'page-changed';
   }
 
-  async function key(name: BrowserKey, control: OpControl): Promise<void> {
+  /** Sends the key to the document of `hold`: null once it went, else why it did not. */
+  async function key(name: BrowserKey, hold: Hold, control: OpControl): Promise<AgentTabErrorCode | null> {
     if (realKeyAllowed(name)) {
       const id = await control.focus();
       if (id !== null) {
         try {
+          const why = recheck(hold, control);
+          if (why !== null) return why;
+          control.acted();
           for (const params of keyEvents(name)) await send('Input.dispatchKeyEvent', params);
         } finally {
           control.keyDone(id);
         }
-        return;
+        return null;
       }
     }
-    await call(`__mlx.pageKey(${JSON.stringify(pageKeyOf(name))})`);
+    const current = await ensureWorld();
+    const why = recheck(hold, control);
+    if (why !== null) return why;
+    control.acted();
+    // Not `call`: a retry would press on whatever document replaced this one.
+    await evaluateIn(current.context, `__mlx.pageKey(${JSON.stringify(pageKeyOf(name))})`);
+    return null;
   }
 
   function target(ref: number, t: Target): { ref: number; role: string; name: string } {
@@ -724,6 +734,7 @@ export function createDriver(deps: DriverDeps): Driver {
     const at = navigations;
     control.acted();
     const typed = await call<TypeResult>(`__mlx.type(${ref}, ${JSON.stringify(text)})`);
+    const doc = world?.doc ?? null;
     if (!typed.ok) {
       hideHighlight();
       if (typed.error === 'gone') return failWithList('stale-ref', null, from, control);
@@ -731,10 +742,13 @@ export function createDriver(deps: DriverDeps): Driver {
       return fail(typed.error, null, from);
     }
     control.action(typed.picked === null ? 'type' : 'pick', typed.picked ?? (typed.target.name || null));
-    if (press !== null) await key(press, control);
+    // The text is in: a key that may not go is left out of the reply, never answered as an error the host would
+    // send again after Hand back.
+    let pressed = press;
+    if (press !== null && (doc === null || (await key(press, { origin, doc, at }, control)) !== null)) pressed = null;
     hideLater();
     await settle(at, control);
-    return ok(from, await walk(control), { target: target(ref, typed.target), picked: typed.picked, pressed: press });
+    return ok(from, await walk(control), { target: target(ref, typed.target), picked: typed.picked, pressed });
   }
 
   async function pressKey(name: BrowserKey, origin: string, control: OpControl): Promise<AgentTabReply> {
@@ -743,9 +757,11 @@ export function createDriver(deps: DriverDeps): Driver {
     if (originOf(page.url()) !== origin) return failWithList('page-changed', null, from, control);
     const gate = control.gate();
     if (gate !== null) return fail(gate, null, from);
-    control.acted();
     const at = navigations;
-    await key(name, control);
+    const { doc } = await ensureWorld();
+    const why = await key(name, { origin, doc, at }, control);
+    if (why === 'page-changed') return failWithList(why, null, from, control);
+    if (why !== null) return fail(why, null, from);
     await settle(at, control);
     return ok(from, await walk(control));
   }
