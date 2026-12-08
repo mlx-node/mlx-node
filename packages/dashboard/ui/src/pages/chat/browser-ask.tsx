@@ -63,9 +63,11 @@ export function BrowserAskCard(props: {
   };
 
   const rows = [];
-  if (ask !== 'open')
+  if (ask !== 'open') {
     rows.push({ key: 'site', label: BROWSER.ask.site, value: oneLine(interaction.origin), mono: true });
-  if (ask === 'act') rows.push({ key: 'action', label: BROWSER.ask.firstAction, value: oneLine(interaction.action) });
+    const label = ask === 'act' ? BROWSER.ask.firstAction : BROWSER.ask.action;
+    rows.push({ key: 'action', label, value: oneLine(interaction.action) });
+  }
   const exact = interaction.exact;
   const exactLabel = ask === 'open' ? BROWSER.ask.address : BROWSER.ask.text;
 

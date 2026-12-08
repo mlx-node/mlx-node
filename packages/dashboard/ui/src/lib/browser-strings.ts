@@ -91,6 +91,7 @@ export const BROWSER = {
     },
     site: 'Site',
     firstAction: 'First action',
+    action: 'Action',
     text: 'Text',
     address: 'Address',
     details: 'What the agent asks for',
