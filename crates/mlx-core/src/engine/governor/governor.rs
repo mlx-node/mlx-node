@@ -906,8 +906,9 @@ impl Governor {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_phys_footprint_gate(&self, enabled: bool) {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_phys_footprint_gate(&self, enabled: bool) {
         self.lock().phys_gate_enabled = enabled;
     }
 

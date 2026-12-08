@@ -211,79 +211,34 @@ impl ResponseStore {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn open_hardens_sqlite_permissions_and_pragmas() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("build runtime");
-        rt.block_on(async {
-            let unique = format!(
-                "mlx-response-store-hardening-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            );
-            let dir = std::env::temp_dir().join(unique);
-            let db_path = dir.join("responses.db");
-            let store = ResponseStore::open(db_path.to_string_lossy().into_owned())
-                .await
-                .expect("open response store");
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = std::fs::metadata(&db_path)
-                    .expect("db metadata")
-                    .permissions()
-                    .mode()
-                    & 0o777;
-                assert_eq!(mode, 0o600, "SQLite DB file must be mode 0o600");
-            }
-
-            let journal_mode: (String,) = sqlx::query_as("PRAGMA journal_mode;")
-                .fetch_one(&store.pool)
-                .await
-                .expect("query journal_mode");
-            assert_eq!(journal_mode.0.to_lowercase(), "wal");
-
-            // PRAGMA synchronous=NORMAL reports 1 in SQLite.
-            let synchronous: (i64,) = sqlx::query_as("PRAGMA synchronous;")
-                .fetch_one(&store.pool)
-                .await
-                .expect("query synchronous");
-            assert_eq!(synchronous.0, 1);
-
-            let busy_timeout: (i64,) = sqlx::query_as("PRAGMA busy_timeout;")
-                .fetch_one(&store.pool)
-                .await
-                .expect("query busy_timeout");
-            assert_eq!(busy_timeout.0, 5_000);
-
-            let foreign_keys: (i64,) = sqlx::query_as("PRAGMA foreign_keys;")
-                .fetch_one(&store.pool)
-                .await
-                .expect("query foreign_keys");
-            assert_eq!(foreign_keys.0, 1);
-
-            drop(store);
-            let _ = std::fs::remove_dir_all(&dir);
-
-            // In-memory store also initializes cleanly without touching disk.
-            let mem = ResponseStore::open(":memory:".to_string())
-                .await
-                .expect("open :memory: response store");
-            let fk: (i64,) = sqlx::query_as("PRAGMA foreign_keys;")
-                .fetch_one(&mem.pool)
-                .await
-                .expect("query :memory: foreign_keys");
-            assert_eq!(fk.0, 1);
-        });
+#[cfg(feature = "test-hooks")]
+impl ResponseStore {
+    /// Query SQLite hardening pragmas `(journal_mode, synchronous, busy_timeout, foreign_keys)`
+    /// directly against this store's pool for integration tests.
+    #[doc(hidden)]
+    pub async fn inspect_pragmas_for_test(&self) -> Result<(String, i64, i64, i64)> {
+        let map_err = |e: sqlx::Error| Error::new(Status::GenericFailure, e.to_string());
+        let journal_mode: (String,) = sqlx::query_as("PRAGMA journal_mode;")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_err)?;
+        let synchronous: (i64,) = sqlx::query_as("PRAGMA synchronous;")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_err)?;
+        let busy_timeout: (i64,) = sqlx::query_as("PRAGMA busy_timeout;")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_err)?;
+        let foreign_keys: (i64,) = sqlx::query_as("PRAGMA foreign_keys;")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok((
+            journal_mode.0,
+            synchronous.0,
+            busy_timeout.0,
+            foreign_keys.0,
+        ))
     }
 }

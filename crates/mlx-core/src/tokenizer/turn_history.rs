@@ -1730,7 +1730,20 @@ pub fn score_seed_prefix_bytes(
 impl Qwen3Tokenizer {
     /// Snapshot the monotonic generation bumped whenever recorded or seeded
     /// turn token histories change (record, seed, or clear).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn turn_history_generation(&self) -> u64 {
+        self.turn_history_generation_inner()
+    }
+
+    /// Snapshot the monotonic generation bumped whenever recorded or seeded
+    /// turn token histories change (record, seed, or clear).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn turn_history_generation(&self) -> u64 {
+        self.turn_history_generation_inner()
+    }
+
+    fn turn_history_generation_inner(&self) -> u64 {
         self.turn_history
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1743,11 +1756,20 @@ impl Qwen3Tokenizer {
         LAST_STASHED_PROMPT_HASH.with(|slot| slot.set(None));
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_stashed_prompt_hash_for_test() -> bool {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn has_stashed_prompt_hash_for_test() -> bool {
         LAST_STASHED_PROMPT_HASH
             .with(std::cell::Cell::get)
             .is_some()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn stashed_prompt_hash_for_test() -> Option<(usize, usize, u64, u64)> {
+        LAST_STASHED_PROMPT_HASH
+            .with(std::cell::Cell::get)
+            .map(|s| (s.tokens_ptr, s.tokens_len, s.cache_salt, s.prompt_hash))
     }
 
     fn stash_last_prompt_hash(

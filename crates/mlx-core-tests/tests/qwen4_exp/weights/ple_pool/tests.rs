@@ -530,3 +530,82 @@ fn ple_row_cache_concurrent_multithread_safety() {
         h.join().unwrap();
     }
 }
+
+#[test]
+fn ple_row_cache_evict_to_zero_frees_slabs_and_refills() {
+    let cache = PleRowCache::with_sets_per_shard(4);
+    assert!(cache.resident_bytes() > 0);
+    let t = dummy_table(
+        "/tmp/evict.gguf",
+        0,
+        InlinePleFormat::Q8_0,
+        PLE_ROW_CACHE_WIDTH,
+    );
+    let tid = cache.register_table(&t);
+    let r0 = make_row(7);
+    cache.insert(tid, 12, &r0);
+    let mut dst = [0u16; PLE_ROW_CACHE_WIDTH];
+    assert!(cache.get(tid, 12, &mut dst));
+    assert_eq!(dst, r0);
+
+    let freed = cache.evict_to(0);
+    assert!(freed > 0);
+    assert_eq!(cache.resident_bytes(), 0);
+    assert!(!cache.contains(tid, 12));
+    assert!(!cache.get(tid, 12, &mut dst));
+
+    // Subsequent insert lazily re-allocates only the touched shard.
+    cache.insert(tid, 12, &r0);
+    assert!(cache.resident_bytes() > 0 && cache.resident_bytes() < freed);
+    assert!(cache.get(tid, 12, &mut dst));
+    assert_eq!(dst, r0);
+}
+
+#[test]
+fn ple_pool_coalesces_32k_gap_spans_with_exact_decode_parity() {
+    let width = PLE_ROW_CACHE_WIDTH;
+    let row_bytes = (width / 32) * InlinePleFormat::Q8_0.block_bytes(); // 136 B
+    let n_rows = 2048usize;
+    let mut raw = vec![0u8; 64 + n_rows * row_bytes];
+    for r in 0..n_rows {
+        for b in 0..(width / 32) {
+            let off = 64 + r * row_bytes + b * 34;
+            let s = half::f16::from_f32(((r % 31 + b) as f32) * 0.01 - 0.15);
+            raw[off..off + 2].copy_from_slice(&s.to_le_bytes());
+            for j in 2..34 {
+                raw[off + j] = ((r * 11 + b * 3 + j) & 0xFF) as u8;
+            }
+        }
+    }
+    let tmp = TempBin::new(&raw);
+    let file = Arc::new(File::open(&tmp.path).unwrap());
+    let table = TableIdentity {
+        path: tmp.path.clone(),
+        table_offset: 64,
+        format: InlinePleFormat::Q8_0,
+        width,
+        row_bytes,
+    };
+    let pool = PlePool::new_with_cache_mb(2, 1).unwrap();
+    // Mix rows within 32 KiB gap (rows 0, 50, 200 -> span ~27 KiB) and beyond 32 KiB (row 1200).
+    let ids = vec![1200usize, 50, 0, 200, 50, 1201];
+    let got = pool
+        .submit_decode(Arc::clone(&file), table.clone(), &ids)
+        .unwrap()
+        .join()
+        .unwrap();
+    for (slot, &rid) in ids.iter().enumerate() {
+        let off = 64 + rid * row_bytes;
+        let mut want = vec![0u16; width];
+        InlinePleFormat::Q8_0.decode_row(&raw[off..off + row_bytes], &mut want);
+        assert_eq!(&got[slot * width..(slot + 1) * width], &want[..]);
+    }
+    // Pool evict_to(0) releases cache and clears anchor cache cleanly.
+    assert!(pool.evict_to(0) > 0);
+    let got2 = pool
+        .submit_decode(Arc::clone(&file), table, &ids)
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(got, got2);
+}

@@ -4,7 +4,7 @@ use mlx_core::utils::host::test_hooks::{
     parse_linux_meminfo, read_cgroup_v2_hierarchy, read_cgroup_v2_mounts, resolve_cgroup_v2_mounts,
     unescape_mountinfo_field,
 };
-use mlx_core::utils::host::{HostMemory, host_memory, physical_memory};
+use mlx_core::utils::host::{HostMemory, host_memory, physical_memory, process_memory_stats};
 
 #[test]
 fn physical_memory_is_known_on_supported_hosts() {
@@ -666,4 +666,33 @@ fn compressible_spare_credit_matches_splash_and_gates_on_normal_pressure() {
         .compressible_spare_credit(),
         0
     );
+}
+
+#[test]
+fn process_memory_stats_reports_darwin_footprint_and_swap() {
+    let stats = process_memory_stats();
+    if cfg!(target_os = "macos") {
+        assert!(
+            stats.phys_footprint > 0.0,
+            "expected positive phys_footprint on macOS, got {stats:?}"
+        );
+        assert!(
+            stats.peak_phys_footprint >= stats.phys_footprint,
+            "expected peak >= current phys_footprint, got {stats:?}"
+        );
+        assert!(
+            stats.swap_used.is_some() && stats.swap_total.is_some(),
+            "expected vm.swapusage on macOS, got {stats:?}"
+        );
+        if let (Some(used), Some(total)) = (stats.swap_used, stats.swap_total) {
+            assert!(used >= 0.0 && total >= used, "{stats:?}");
+        }
+        if let Some(limit) = stats.iogpu_wired_limit {
+            assert!(limit >= (1u64 << 20) as f64, "{stats:?}");
+        }
+    } else {
+        assert_eq!(stats.phys_footprint, 0.0);
+        assert_eq!(stats.swap_used, None);
+        assert_eq!(stats.iogpu_wired_limit, None);
+    }
 }

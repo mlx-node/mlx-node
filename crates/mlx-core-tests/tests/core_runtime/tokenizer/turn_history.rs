@@ -2812,3 +2812,65 @@ fn seed_scoring_credits_valid_leading_bytes_before_buffered_utf8_tail() {
     );
     assert_eq!(tok.decode_sync(&warm, false).unwrap(), query);
 }
+
+#[test]
+fn contiguous_sha256_hash_tokens_and_stashed_prompt_hash_roundtrip() {
+    use sha2::{Digest, Sha256};
+
+    let reference_hash = |tokens: &[u32]| -> u64 {
+        let mut hasher = Sha256::new();
+        hasher.update((tokens.len() as u64).to_le_bytes());
+        for &t in tokens {
+            hasher.update(t.to_le_bytes());
+        }
+        let digest = hasher.finalize();
+        let mut out = [0u8; 8];
+        out.copy_from_slice(&digest[..8]);
+        u64::from_le_bytes(out)
+    };
+
+    for len in [0usize, 1, 2, 7, 64, 1025] {
+        let tokens: Vec<u32> = (0..len as u32)
+            .map(|i| i.wrapping_mul(2654435761) ^ 0xA5A5_5A5A)
+            .collect();
+        assert_eq!(
+            hash_tokens(&tokens),
+            reference_hash(&tokens),
+            "contiguous hash_tokens must match per-element reference for len={len}"
+        );
+    }
+
+    let tok = build_drift_bpe_tokenizer(SIMPLE_CHATML_TEMPLATE, &[("不", "可")]);
+    let salt = mlx_core::engine::params::cache_salt(Some("stash-hash-test"));
+    let (tokens, _) = tok
+        .encode_prompt_with_history("<|im_start|>user\nhello<|im_end|>", Some(salt))
+        .unwrap();
+    assert!(
+        Qwen3Tokenizer::stashed_prompt_hash_for_test().is_some_and(
+            |(tokens_ptr, tokens_len, cache_salt, prompt_hash)| {
+                tokens_ptr == tokens.as_ptr() as usize
+                    && tokens_len == tokens.len()
+                    && cache_salt == salt
+                    && prompt_hash == hash_tokens(&tokens)
+            }
+        ),
+        "encode_prompt_with_history must stash prompt hash for the returned Vec"
+    );
+
+    let pin = tok
+        .pin_pending_prompt(salt, &tokens)
+        .expect("pin must succeed using stashed hash");
+    assert!(
+        !Qwen3Tokenizer::has_stashed_prompt_hash_for_test(),
+        "pin_pending_prompt must consume LAST_STASHED_PROMPT_HASH via .take()"
+    );
+    drop(pin);
+
+    // Encoding again then clearing history drops the stashed slot.
+    let (_tokens2, _) = tok
+        .encode_prompt_with_history("<|im_start|>user\nworld<|im_end|>", Some(salt))
+        .unwrap();
+    assert!(Qwen3Tokenizer::has_stashed_prompt_hash_for_test());
+    tok.clear_turn_token_history();
+    assert!(!Qwen3Tokenizer::has_stashed_prompt_hash_for_test());
+}

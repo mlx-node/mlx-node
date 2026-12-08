@@ -399,7 +399,21 @@ fn collect_safetensors_inner(dirs: &[PathBuf], extra_files: &[PathBuf]) -> Vec<P
 /// Partition `files` into those to prewarm into the OS page cache versus those
 /// skipped because `F_NOCACHE` SafeTensors loading will bypass the page cache
 /// for them (`len >= threshold`).
+#[cfg(not(feature = "test-hooks"))]
 fn partition_prewarm_files(files: &[PathBuf], nocache_threshold: u64) -> (Vec<PathBuf>, usize) {
+    partition_prewarm_files_inner(files, nocache_threshold)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn partition_prewarm_files(files: &[PathBuf], nocache_threshold: u64) -> (Vec<PathBuf>, usize) {
+    partition_prewarm_files_inner(files, nocache_threshold)
+}
+
+fn partition_prewarm_files_inner(
+    files: &[PathBuf],
+    nocache_threshold: u64,
+) -> (Vec<PathBuf>, usize) {
     if nocache_threshold == u64::MAX {
         return (files.to_vec(), 0);
     }

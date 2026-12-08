@@ -20,7 +20,6 @@ use mlx_core::models::qwen3_5::model::Qwen35Inner;
 use mlx_core::models::qwen3_5_moe::model::Qwen35MoeInner;
 use mlx_core::tokenizer::ChatMessage;
 use mlx_core::tokenizer::Qwen3Tokenizer;
-use napi::bindgen_prelude::Result;
 
 type Receiver<C> = tokio::sync::mpsc::UnboundedReceiver<ModelCommand<C>>;
 type Sender<C> = tokio::sync::mpsc::UnboundedSender<ModelCommand<C>>;
@@ -114,7 +113,7 @@ fn config(owner: &str, max_new_tokens: i32) -> ChatConfig {
 struct Stream {
     command: Option<ChatCmd>,
     progress: Arc<TurnProgress>,
-    rx: crate::model_thread::StreamRx<ChatStreamChunk>,
+    rx: mlx_core::model_thread::StreamRx<ChatStreamChunk>,
     done: Option<ChatStreamChunk>,
     created: Instant,
 }

@@ -3469,3 +3469,74 @@ pub fn test_swap_file_create(
 ) -> Result<()> {
     SwapFile::create(num_layers, max_logical_blocks, num_idx_pages).map(|_| ())
 }
+
+#[cfg(all(feature = "test-hooks", target_os = "macos"))]
+#[doc(hidden)]
+pub const TEST_SWAP_IO_ALIGN: usize = SWAP_IO_ALIGN;
+
+#[cfg(all(feature = "test-hooks", target_os = "macos"))]
+#[doc(hidden)]
+pub struct TestAlignedSwapBuf(AlignedSwapBuf);
+
+#[cfg(all(feature = "test-hooks", target_os = "macos"))]
+#[doc(hidden)]
+impl TestAlignedSwapBuf {
+    pub fn new() -> Self {
+        Self(AlignedSwapBuf::new())
+    }
+}
+
+#[cfg(all(feature = "test-hooks", target_os = "macos"))]
+#[doc(hidden)]
+impl Default for TestAlignedSwapBuf {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(all(feature = "test-hooks", target_os = "macos"))]
+#[doc(hidden)]
+pub struct TestSwapFile(SwapFile);
+
+#[cfg(all(feature = "test-hooks", target_os = "macos"))]
+#[doc(hidden)]
+impl TestSwapFile {
+    pub fn create(num_layers: usize, max_logical_blocks: u32, num_idx_pages: u32) -> Result<Self> {
+        SwapFile::create(num_layers, max_logical_blocks, num_idx_pages).map(Self)
+    }
+
+    pub fn index_area_base(&self) -> u64 {
+        self.0.index_area_base
+    }
+
+    pub fn kv_offset(&self, layer: usize, block: u32) -> u64 {
+        self.0.kv_offset(layer, block)
+    }
+
+    pub fn write_all_at_with_buf(
+        &self,
+        offset: u64,
+        buf: &[u8],
+        scratch: &mut TestAlignedSwapBuf,
+    ) -> io::Result<()> {
+        self.0.write_all_at_with_buf(offset, buf, &mut scratch.0)
+    }
+
+    pub fn read_exact_at_aligned<'a>(
+        &self,
+        offset: u64,
+        len: usize,
+        scratch: &'a mut TestAlignedSwapBuf,
+    ) -> io::Result<&'a [u8]> {
+        self.0.read_exact_at_aligned(offset, len, &mut scratch.0)
+    }
+
+    pub fn file_len(&self) -> io::Result<u64> {
+        Ok(self.0.file.metadata()?.len())
+    }
+
+    pub fn as_raw_fd(&self) -> std::os::unix::io::RawFd {
+        use std::os::unix::io::AsRawFd;
+        self.0.file.as_raw_fd()
+    }
+}

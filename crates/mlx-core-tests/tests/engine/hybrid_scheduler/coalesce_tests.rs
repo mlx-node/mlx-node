@@ -960,10 +960,10 @@ fn make_prepared_with_breakpoints<B: HybridSchedulerBackend>(
     };
     let params = state.inner.resolve_params(&config);
     let thinking = state.inner.thinking_setup(&config);
-    let admitted = engine::session::AdmittedPagedTurn {
-        tokenizer: tiny_qwen_tokenizer(),
-        eos_id: 999,
-        close: engine::backend::ThinkEndResolution {
+    let admitted = admitted_paged_turn_for_test(
+        tiny_qwen_tokenizer(),
+        999,
+        engine::backend::ThinkEndResolution {
             think_end_id: None,
             think_end_str: None,
             thinking_end: Arc::from(Vec::new()),
@@ -973,21 +973,21 @@ fn make_prepared_with_breakpoints<B: HybridSchedulerBackend>(
         config,
         params,
         thinking,
-        template_thinking_enabled: false,
-        tokens: prompt,
+        false,
+        prompt,
         prefix_breakpoints,
-        images: Vec::new(),
-        audio: Vec::new(),
-        plan: engine::plan::TurnPlan {
+        Vec::new(),
+        Vec::new(),
+        engine::plan::TurnPlan {
             is_delta: false,
             input_media: engine::plan::MediaCapabilities::NONE,
             context_media: engine::plan::MediaCapabilities::NONE,
             use_paged_attention: true,
             decoder: engine::plan::DecoderPlan::Autoregressive,
         },
-        prompt_parts: None,
-        turn_history_pin: None,
-    };
+        None,
+        None,
+    );
     let (reply, rx) = tokio::sync::oneshot::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let prepared = state

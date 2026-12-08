@@ -6645,3 +6645,104 @@ fn tojson_float_spelling_is_the_only_known_divergence_from_cpython() {
         );
     }
 }
+
+#[test]
+fn compiled_chat_template_cache_returns_bit_identical_renders_across_calls() {
+    use std::sync::Arc;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<CompiledChatTemplate>();
+
+    let template = "{%- for m in messages -%}\
+        <|im_start|>{{ m.role }}\n{% generation %}{{ m.content }}{% endgeneration %}<|im_end|>\n\
+        {%- endfor -%}\
+        {%- if add_generation_prompt -%}<|im_start|>assistant\n\
+        {%- if enable_thinking is defined and enable_thinking == false -%}<think>\n\n</think>\n\n{%- endif -%}\
+        {%- if reasoning_effort is defined -%}E={{ reasoning_effort }}|{%- endif -%}\
+        {%- endif -%}";
+
+    let first_compiled = Qwen3Tokenizer::compiled_chat_template(template).unwrap();
+    let second_compiled = Qwen3Tokenizer::compiled_chat_template(template).unwrap();
+    assert!(
+        Arc::ptr_eq(&first_compiled, &second_compiled),
+        "repeat lookup for identical template_str must hit the compiled cache"
+    );
+
+    let msgs = [user_msg("hello world", 0)];
+    for (enable_thinking, effort) in [
+        (Some(true), None),
+        (Some(false), None),
+        (Some(true), Some("low")),
+    ] {
+        let render_once = || {
+            Qwen3Tokenizer::render_chat_template_jinja2_with_content_order(
+                template,
+                &msgs,
+                None,
+                true,
+                enable_thinking,
+                "<bos>",
+                "<eos>",
+                MultimodalContentOrder::TextThenMedia,
+                None,
+                RenderContextOptions {
+                    reasoning_effort: effort.map(str::to_string),
+                    ..RenderContextOptions::default()
+                },
+            )
+            .unwrap()
+        };
+        let first = render_once();
+        let second = render_once();
+        let third = render_once();
+        assert_eq!(first, second);
+        assert_eq!(second, third);
+    }
+
+    // Exercise bounded eviction (>16 distinct templates) and confirm re-rendering
+    // the original template remains bit-identical.
+    let baseline = Qwen3Tokenizer::render_chat_template_jinja2_with_content_order(
+        template,
+        &msgs,
+        None,
+        true,
+        Some(false),
+        "<bos>",
+        "<eos>",
+        MultimodalContentOrder::TextThenMedia,
+        None,
+        RenderContextOptions::default(),
+    )
+    .unwrap();
+    for i in 0..20usize {
+        let unique_tmpl = format!("T{i}:{{{{ messages[0].content }}}}");
+        let out = Qwen3Tokenizer::render_chat_template_jinja2_with_content_order(
+            &unique_tmpl,
+            &msgs,
+            None,
+            false,
+            None,
+            "",
+            "",
+            MultimodalContentOrder::TextThenMedia,
+            None,
+            RenderContextOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(out, format!("T{i}:hello world"));
+    }
+    let after_eviction = Qwen3Tokenizer::render_chat_template_jinja2_with_content_order(
+        template,
+        &msgs,
+        None,
+        true,
+        Some(false),
+        "<bos>",
+        "<eos>",
+        MultimodalContentOrder::TextThenMedia,
+        None,
+        RenderContextOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(baseline, after_eviction);
+}

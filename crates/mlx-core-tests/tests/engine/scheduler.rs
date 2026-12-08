@@ -2476,4 +2476,57 @@ mod tests {
         assert_eq!(after.token_history.len(), 16);
         assert_eq!(after.token_history.last(), Some(&110));
     }
+
+    #[test]
+    fn stream_paused_lane_is_skipped_and_does_not_contend_sibling_prefill() {
+        let mut scheduler = Scheduler::<(), (), ()>::new(4, 256).expect("scheduler");
+        // Lane 1: decoding (num_computed == prompt_tokens == 4, num_tokens == 5).
+        let cancel1 = Arc::new(AtomicBool::new(false));
+        let mut turn1 = TurnState::new(
+            1,
+            vec![1, 2, 3, 4],
+            4,
+            Vec::new(),
+            Some(cancel1.clone()),
+            (),
+        )
+        .expect("turn 1");
+        turn1.num_tokens = 5;
+        turn1.token_history.push(5);
+        // Lane 2: prefilling (0 / 8 tokens computed).
+        let turn2 = TurnState::new(2, vec![10; 8], 0, Vec::new(), None, ()).expect("turn 2");
+
+        scheduler.enqueue_turn(turn1).unwrap();
+        scheduler.enqueue_turn(turn2).unwrap();
+        scheduler.admit_waiting_for_test().unwrap();
+
+        // While lane 1 is active, scheduler is contended and plans lane 1 decode.
+        assert!(scheduler.contended_for_test());
+        let plan_active = scheduler.build_plan_for_test(None);
+        assert!(plan_active.rows.iter().any(|r| r.seq_id == 1));
+        assert!(plan_active.contended);
+
+        // Pausing lane 1 removes it from planning AND contention; lane 2 still plans!
+        scheduler.running_turn_mut(1).unwrap().stream_paused = true;
+        assert!(!scheduler.contended_for_test());
+        let plan_paused = scheduler.build_plan_for_test(None);
+        assert!(!plan_paused.contended);
+        assert!(plan_paused.rows.iter().all(|r| r.seq_id != 1));
+        assert!(plan_paused.rows.iter().any(|r| r.seq_id == 2));
+
+        // Pausing both lanes yields empty plan -> SchedulerAction::Idle (no busy work).
+        scheduler.running_turn_mut(2).unwrap().stream_paused = true;
+        assert!(scheduler.build_plan_for_test(None).rows.is_empty());
+
+        // Cancelling paused lane 1 overrides stream_paused so finalization runs immediately.
+        cancel1.store(true, Ordering::Release);
+        let plan_cancel = scheduler.build_plan_for_test(None);
+        assert!(
+            plan_cancel
+                .rows
+                .iter()
+                .any(|r| r.seq_id == 1 && r.cancel_snapshot),
+            "cancelled paused lane must be planned immediately for finalization"
+        );
+    }
 }

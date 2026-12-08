@@ -74,6 +74,7 @@ mod moe_stream {
     mod replay {
         mod tests;
     }
+    mod row_io;
 }
 mod nn {
     mod activations;
@@ -99,6 +100,7 @@ mod quality {
     mod runner;
     mod scoring;
 }
+mod response_store;
 mod sampling {
     mod dense_draw;
     mod tests;

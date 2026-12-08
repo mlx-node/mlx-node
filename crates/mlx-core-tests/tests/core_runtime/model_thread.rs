@@ -275,3 +275,176 @@ fn queued_reset_parks_a_future_not_the_calling_thread() {
             .expect("reset should resolve once the turn drains");
     });
 }
+
+#[test]
+fn nonblocking_push_sets_backpressure_with_hysteresis_and_byte_watermarks() {
+    use mlx_core::engine::progress::TurnProgress;
+    use mlx_core::model_thread::{StreamItemBytes, stream_channel_with_limits};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Payload(String);
+    impl StreamItemBytes for Payload {
+        fn stream_item_bytes(&self) -> usize {
+            self.0.len()
+        }
+    }
+
+    let progress = Arc::new(TurnProgress::new());
+    // Item watermark: soft=4, low=2; byte watermark: soft=100, low=50.
+    let (tx, mut rx) = stream_channel_with_limits::<Payload>(4, 2, 100, 50, progress);
+    tx.mark_scheduled_lane();
+    assert!(tx.is_scheduled_lane());
+    assert!(!tx.is_backpressured());
+
+    // Pushing 3 small items stays below soft=4.
+    for i in 0..3 {
+        tx.push_nonblocking(Ok(Payload(format!("x{i}"))), false)
+            .expect("push within watermark");
+        assert!(!tx.is_backpressured());
+    }
+    // 4th item trips soft item watermark; 5th & 6th still never block (burst headroom).
+    for i in 3..6 {
+        tx.push_nonblocking(Ok(Payload(format!("x{i}"))), false)
+            .expect("nonblocking push must never block");
+        assert!(tx.is_backpressured());
+    }
+    assert_eq!(tx.queued_len(), 6);
+
+    // Drain to 3 (> low_water=2): hysteresis keeps backpressure asserted.
+    for _ in 0..3 {
+        let _ = rx.try_recv().expect("queued item");
+    }
+    assert_eq!(tx.queued_len(), 3);
+    assert!(tx.is_backpressured());
+
+    // Drain 1 more -> len=2 (<= low_water=2): backpressure clears.
+    let _ = rx.try_recv().expect("queued item");
+    assert_eq!(tx.queued_len(), 2);
+    assert!(!tx.is_backpressured());
+
+    // Drain remaining items, then test byte watermark independently.
+    while rx.try_recv().is_ok() {}
+    assert_eq!(tx.queued_bytes(), 0);
+    tx.push_nonblocking(Ok(Payload("a".repeat(60))), false)
+        .expect("60 bytes");
+    assert!(!tx.is_backpressured());
+    tx.push_nonblocking(Ok(Payload("b".repeat(50))), false)
+        .expect("110 bytes");
+    assert!(tx.is_backpressured());
+    assert_eq!(tx.queued_bytes(), 110);
+
+    // Popping first item leaves 50 bytes (<= low_byte_water=50) -> clears.
+    let _ = rx.try_recv().expect("60-byte item");
+    assert_eq!(tx.queued_bytes(), 50);
+    assert!(!tx.is_backpressured());
+}
+
+#[test]
+fn catch_unwind_marks_scheduler_thread_poisoned_and_fails_pending_and_future_sends() {
+    enum Cmd {
+        Boom(ResponseTx<i32>),
+        Ping(ResponseTx<i32>),
+    }
+    let (thread, init_rx) = ModelThread::<Cmd>::spawn_with_scheduler(
+        || Ok(((), ())),
+        |_, rx| match rx.blocking_recv() {
+            Some(Cmd::Boom(_reply)) => panic!("simulated GPU panic"),
+            Some(Cmd::Ping(reply)) => {
+                let _ = reply.send(Ok(1));
+                LoopControl::Continue
+            }
+            None => LoopControl::Break,
+        },
+    );
+    init_rx.blocking_recv().unwrap().unwrap();
+    assert!(thread.is_healthy());
+    assert!(!thread.is_panicked());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let err = rt
+        .block_on(send_and_await(&thread, Cmd::Boom))
+        .expect_err("panicking command must fail caller");
+    assert!(
+        err.reason.contains("simulated GPU panic"),
+        "unexpected panic error: {}",
+        err.reason
+    );
+
+    // Thread health immediately reports unhealthy and poisoned.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while thread.is_healthy() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!thread.is_healthy());
+    assert!(thread.is_panicked());
+    assert!(
+        thread
+            .panic_reason()
+            .as_deref()
+            .is_some_and(|r| r.contains("simulated GPU panic"))
+    );
+
+    // Subsequent sends fail fast with the recorded panic reason.
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    let send_err = thread
+        .send(Cmd::Ping(tx))
+        .expect_err("send after panic must fail fast");
+    assert!(send_err.reason.contains("simulated GPU panic"));
+
+    // Explicit shutdown surfaces the caught panic cleanly without double-panicking.
+    let join_err = thread
+        .shutdown_and_join()
+        .expect_err("shutdown of panicked thread reports panic");
+    assert!(join_err.contains("simulated GPU panic"));
+}
+
+#[test]
+fn catch_unwind_covers_init_panic_and_handler_panic_and_unexpected_exit() {
+    // 1. Panic inside init_fn unblocks init_rx with an error and marks thread unhealthy.
+    let (init_panic_thread, init_rx) =
+        ModelThread::<()>::spawn_with_init::<(), _, (), _>(|| panic!("boom in init"), |_, _| {});
+    let init_err = init_rx
+        .blocking_recv()
+        .expect("init channel stays open until panic error is delivered")
+        .expect_err("init panic must return Err");
+    assert!(init_err.reason.contains("boom in init"));
+    assert!(!init_panic_thread.is_healthy());
+    assert!(init_panic_thread.is_panicked());
+
+    // 2. Panic inside spawn_with_init handler marks unhealthy and closes channel.
+    let (handler_thread, init_rx) = ModelThread::<ResponseTx<()>>::spawn_with_init(
+        || Ok(((), ())),
+        |_, _reply| panic!("boom in handler"),
+    );
+    init_rx.blocking_recv().unwrap().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let err = rt
+        .block_on(send_and_await(&handler_thread, |reply| reply))
+        .expect_err("handler panic must reject send_and_await");
+    assert!(err.reason.contains("boom in handler"));
+    assert!(!handler_thread.is_healthy());
+    assert!(handler_thread.is_panicked());
+
+    // 3. Unexpected LoopControl::Break marks healthy=false without setting panicked=true.
+    let (break_thread, init_rx) = ModelThread::<()>::spawn_with_scheduler(
+        || Ok(((), ())),
+        |_, rx| match rx.blocking_recv() {
+            Some(()) => LoopControl::Break,
+            None => LoopControl::Break,
+        },
+    );
+    init_rx.blocking_recv().unwrap().unwrap();
+    assert!(break_thread.is_healthy());
+    break_thread.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while break_thread.is_healthy() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!break_thread.is_healthy());
+    assert!(!break_thread.is_panicked());
+    assert!(break_thread.panic_reason().is_some());
+}

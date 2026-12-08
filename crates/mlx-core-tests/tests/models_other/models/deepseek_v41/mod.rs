@@ -12,6 +12,7 @@ mod moe {
 mod ops {
     mod tests;
 }
+mod rows;
 mod store {
     mod tests;
 }

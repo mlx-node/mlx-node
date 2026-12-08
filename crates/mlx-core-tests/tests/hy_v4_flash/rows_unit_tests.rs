@@ -18,7 +18,7 @@ fn test_fixture(
     threads: usize,
     cache_rows: usize,
 ) -> (Temp, Vec<u8>, EngramConfig, F8Table, Arc<ShardSet>) {
-    let stride = 2 * (PAGE / HD as u64);
+    let stride = 4 * (PAGE / HD as u64);
     let sizes = [stride; 16];
     let mut acc = 0u64;
     let offsets: Vec<u64> = sizes

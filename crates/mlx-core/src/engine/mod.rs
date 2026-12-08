@@ -100,6 +100,10 @@ pub mod penalties;
 pub mod persistence;
 pub mod pipeline_counter;
 pub mod plan;
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) mod prerender;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
 pub mod prerender;
 pub mod progress;
 #[cfg(not(feature = "test-hooks"))]

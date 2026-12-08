@@ -63,9 +63,10 @@ use crate::stream::{DeviceType, Stream, StreamContext, WiredResidency};
 const DEFAULT_STREAM_STALL_TIMEOUT_MS: u64 = 35_000;
 const SSE_DRAIN_GRACE_MS: u64 = 5_000;
 
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 thread_local! {
-    pub(crate) static TEST_STREAM_STALL_TIMEOUT: std::cell::Cell<Option<Duration>> =
+    #[doc(hidden)]
+    pub static TEST_STREAM_STALL_TIMEOUT: std::cell::Cell<Option<Duration>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -73,7 +74,7 @@ thread_local! {
 /// backpressure-paused before the scheduler aborts ONLY that lane and reclaims
 /// its KV/recurrent/governor resources.
 pub(crate) fn stream_stall_timeout() -> Duration {
-    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
     if let Some(override_timeout) = TEST_STREAM_STALL_TIMEOUT.with(|cell| cell.get()) {
         return override_timeout;
     }
@@ -2595,6 +2596,7 @@ impl<P> ScheduledTurn<P> {
             turn_history_pin: None,
             clock: TurnClock::default(),
             prompt_parts: None,
+            stream_stalled_since: None,
         }
     }
 }
@@ -7439,7 +7441,18 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
     /// - lanes stalled beyond [`stream_stall_timeout`] are cancelled and their
     ///   KV/recurrent/governor resources are reclaimed without disturbing any
     ///   sibling lane.
+    #[cfg(not(feature = "test-hooks"))]
     fn sync_stream_backpressure(&mut self) {
+        self.sync_stream_backpressure_impl();
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn sync_stream_backpressure(&mut self) {
+        self.sync_stream_backpressure_impl();
+    }
+
+    fn sync_stream_backpressure_impl(&mut self) {
         let now = Instant::now();
         let timeout = stream_stall_timeout();
         let mut timed_out: Vec<SeqId> = Vec::new();
@@ -11576,6 +11589,15 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         self.start_prepared_impl(prepared)
     }
 
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn start_prepared_started_for_test(&mut self, prepared: Box<PreparedTurn>) -> bool {
+        matches!(
+            self.start_prepared_outcome(prepared),
+            StartPreparedOutcome::Started
+        )
+    }
+
     fn start_prepared_impl(&mut self, prepared: Box<PreparedTurn>) -> bool {
         match self.start_prepared_outcome(prepared) {
             StartPreparedOutcome::Started => false,
@@ -12450,7 +12472,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             at: Instant::now(),
             mark: self.timeline,
         };
-        match self.prepare_chat(command, arrival, false) {
+        match self.prepare_chat_with_prerendered(command, None, arrival, false) {
             PrepareOutcome::Prepared(mut prepared) => {
                 prepared.held = true;
                 self.held.push_back(prepared);
@@ -12756,4 +12778,77 @@ pub fn save_flat_token_history_for_test(
         policy,
         cached_token_history,
     )
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn admitted_paged_turn_for_test(
+    tokenizer: Arc<Qwen3Tokenizer>,
+    eos_id: u32,
+    close: engine::backend::ThinkEndResolution,
+    config: ChatConfig,
+    params: engine::params::ChatParams,
+    thinking: engine::backend::ThinkingSetup,
+    template_thinking_enabled: bool,
+    tokens: Vec<u32>,
+    prefix_breakpoints: Vec<u32>,
+    images: Vec<Vec<u8>>,
+    audio: Vec<Vec<u8>>,
+    plan: engine::plan::TurnPlan,
+    prompt_parts: Option<engine::prompt_parts::PendingPromptParts>,
+    turn_history_pin: Option<crate::tokenizer::turn_history::PendingPromptPin>,
+) -> engine::session::AdmittedPagedTurn {
+    engine::session::AdmittedPagedTurn {
+        tokenizer,
+        eos_id,
+        close,
+        config,
+        params,
+        thinking,
+        template_thinking_enabled,
+        tokens,
+        tokens_identity: None,
+        prefix_breakpoints,
+        images,
+        audio,
+        plan,
+        prompt_parts,
+        turn_history_pin,
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn stream_channel_with_limits_for_test(
+    soft_capacity: usize,
+    low_water: usize,
+    soft_byte_capacity: usize,
+    low_byte_water: usize,
+    progress: Arc<engine::progress::TurnProgress>,
+) -> (
+    StreamTx<ChatStreamChunk>,
+    crate::model_thread::StreamRx<ChatStreamChunk>,
+) {
+    crate::model_thread::stream_channel_with_limits(
+        soft_capacity,
+        low_water,
+        soft_byte_capacity,
+        low_byte_water,
+        progress,
+    )
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn stream_tx_is_backpressured_for_test(tx: &StreamTx<ChatStreamChunk>) -> bool {
+    tx.is_backpressured()
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn stream_rx_is_stalled_aborted_for_test(
+    rx: &crate::model_thread::StreamRx<ChatStreamChunk>,
+) -> bool {
+    rx.is_stalled_aborted()
 }

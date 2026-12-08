@@ -259,17 +259,42 @@ impl<T> StreamTx<T> {
 
     /// Mark this stream as driven by `HybridSchedulerState` so chunk emission
     /// never blocks the `"mlx-model"` thread.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn mark_scheduled_lane(&self) {
         self.mailbox.scheduled_lane.store(true, Ordering::Release);
     }
 
+    /// Mark this stream as driven by `HybridSchedulerState` so chunk emission
+    /// never blocks the `"mlx-model"` thread.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn mark_scheduled_lane(&self) {
+        self.mailbox.scheduled_lane.store(true, Ordering::Release);
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn is_scheduled_lane(&self) -> bool {
+        self.mailbox.scheduled_lane.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn is_scheduled_lane(&self) -> bool {
         self.mailbox.scheduled_lane.load(Ordering::Acquire)
     }
 
     /// True while queued items or bytes exceed the mailbox soft watermark
     /// (with low-water hysteresis to prevent pause/resume thrash).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn is_backpressured(&self) -> bool {
+        self.mailbox.backpressured.load(Ordering::Acquire)
+    }
+
+    /// True while queued items or bytes exceed the mailbox soft watermark
+    /// (with low-water hysteresis to prevent pause/resume thrash).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn is_backpressured(&self) -> bool {
         self.mailbox.backpressured.load(Ordering::Acquire)
     }
 
@@ -289,19 +314,42 @@ impl<T> StreamTx<T> {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn queued_len(&self) -> usize {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn queued_len(&self) -> usize {
         self.mailbox.len.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
-    pub(crate) fn queued_bytes(&self) -> usize {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn queued_bytes(&self) -> usize {
         self.mailbox.queued_bytes.load(Ordering::Acquire)
     }
 
     /// Non-blocking enqueue used by scheduled multi-lane turns and terminal
     /// chunk/error delivery. Never blocks `"mlx-model"`.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn push_nonblocking(
+        &self,
+        item: napi::Result<T>,
+        terminal: bool,
+    ) -> Result<(), napi::Result<T>> {
+        self.push_nonblocking_inner(item, terminal)
+    }
+
+    /// Non-blocking enqueue used by scheduled multi-lane turns and terminal
+    /// chunk/error delivery. Never blocks `"mlx-model"`.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn push_nonblocking(
+        &self,
+        item: napi::Result<T>,
+        terminal: bool,
+    ) -> Result<(), napi::Result<T>> {
+        self.push_nonblocking_inner(item, terminal)
+    }
+
+    fn push_nonblocking_inner(
         &self,
         item: napi::Result<T>,
         _terminal: bool,
@@ -498,7 +546,44 @@ pub fn stream_channel_with_progress<T>(
 
 /// Create a bounded streaming mailbox with explicit item and byte watermarks
 /// (with hysteresis) and a progress handle.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn stream_channel_with_limits<T: StreamItemBytes>(
+    soft_capacity: usize,
+    low_water: usize,
+    soft_byte_capacity: usize,
+    low_byte_water: usize,
+    progress: Arc<crate::engine::progress::TurnProgress>,
+) -> (StreamTx<T>, StreamRx<T>) {
+    stream_channel_with_limits_inner(
+        soft_capacity,
+        low_water,
+        soft_byte_capacity,
+        low_byte_water,
+        progress,
+    )
+}
+
+/// Create a bounded streaming mailbox with explicit item and byte watermarks
+/// (with hysteresis) and a progress handle.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn stream_channel_with_limits<T: StreamItemBytes>(
+    soft_capacity: usize,
+    low_water: usize,
+    soft_byte_capacity: usize,
+    low_byte_water: usize,
+    progress: Arc<crate::engine::progress::TurnProgress>,
+) -> (StreamTx<T>, StreamRx<T>) {
+    stream_channel_with_limits_inner(
+        soft_capacity,
+        low_water,
+        soft_byte_capacity,
+        low_byte_water,
+        progress,
+    )
+}
+
+fn stream_channel_with_limits_inner<T: StreamItemBytes>(
     soft_capacity: usize,
     low_water: usize,
     soft_byte_capacity: usize,

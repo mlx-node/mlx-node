@@ -663,7 +663,7 @@ fn metal_hc_down_inject_scale_and_null_inject_norm_parity() {
         let k = h * HC;
         let (wd_aff, sd_aff, bd_aff, _) = build_affine_bank(&mut rng, 8, 1, n_down, k, false);
         let (wd_sym, sd_sym, _) = build_q8_sym_matrix(&mut rng, n_down, k);
-        let (p0_down, meta_down) = metal::repack_q8_to_tiled64(&wd_sym, &sd_sym)
+        let (p0_down, meta_down) = metal_hooks::repack_q8_to_tiled64(&wd_sym, &sd_sym)
             .unwrap()
             .expect("repack hc_down admitted");
         let winj_vals: Vec<f32> = (0..HC * k)
@@ -688,7 +688,7 @@ fn metal_hc_down_inject_scale_and_null_inject_norm_parity() {
 
         for has_branch in [true, false] {
             let bg = has_branch.then_some((&br_arr, &g_arr));
-            let (ref_stream, ref_norm) = metal::inject_norm_opt(&x_arr, bg, &nw_arr, EPS)
+            let (ref_stream, ref_norm) = metal_hooks::inject_norm_opt(&x_arr, bg, &nw_arr, EPS)
                 .unwrap()
                 .expect("reference inject_norm_opt admitted");
 

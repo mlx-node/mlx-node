@@ -29,23 +29,31 @@ use crate::engine::types::ChatConfig;
 use crate::tokenizer::turn_history::PendingPromptPin;
 use crate::tokenizer::{ChatMessage, Qwen3Tokenizer};
 
-/// Per-family prompt rendering dialect used off the GPU model thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PromptDialect {
-    /// Default Jinja render (`apply_chat_template_with_config`, no breakpoints, no parts).
-    JinjaBasic,
-    /// Jinja counted render (`render_jinja_counted`, no breakpoints).
-    JinjaCounted,
-    /// Jinja counted render with prefix breakpoints (`apply_chat_template_with_breakpoints_counted`).
-    JinjaBreakpointsCounted,
-    /// Gemma4 (`apply_chat_template_sync_with_salt`; model thread still runs
-    /// `accept_prerendered_prompt` to record `output_starts_in_reasoning_channel`).
-    Gemma4,
-    /// K2 Horizon (`normalize_k2_effort` + `apply_chat_template_with_config`).
-    K2Horizon,
-    /// Inkling2 native Rust prompt renderer (`uses_jinja_continuation() == false`).
-    Inkling2,
+mod dialect_vis {
+    /// Per-family prompt rendering dialect used off the GPU model thread.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PromptDialect {
+        /// Default Jinja render (`apply_chat_template_with_config`, no breakpoints, no parts).
+        JinjaBasic,
+        /// Jinja counted render (`render_jinja_counted`, no breakpoints).
+        JinjaCounted,
+        /// Jinja counted render with prefix breakpoints (`apply_chat_template_with_breakpoints_counted`).
+        JinjaBreakpointsCounted,
+        /// Gemma4 (`apply_chat_template_sync_with_salt`; model thread still runs
+        /// `accept_prerendered_prompt` to record `output_starts_in_reasoning_channel`).
+        Gemma4,
+        /// K2 Horizon (`normalize_k2_effort` + `apply_chat_template_with_config`).
+        K2Horizon,
+        /// Inkling2 native Rust prompt renderer (`uses_jinja_continuation() == false`).
+        Inkling2,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use dialect_vis::PromptDialect;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use dialect_vis::PromptDialect;
 
 /// Immutable, `Send + Sync` handle attached to a `ModelThread` once its model
 /// finishes loading. Enables async NAPI entry points to render prompts on
@@ -69,7 +77,38 @@ impl std::fmt::Debug for PromptPrerenderer {
 }
 
 impl PromptPrerenderer {
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn new(
+        tokenizer: Arc<Qwen3Tokenizer>,
+        dialect: PromptDialect,
+        uses_jinja_continuation: bool,
+        reasoning_close_tag: &'static str,
+    ) -> Self {
+        Self::new_inner(
+            tokenizer,
+            dialect,
+            uses_jinja_continuation,
+            reasoning_close_tag,
+        )
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn new(
+        tokenizer: Arc<Qwen3Tokenizer>,
+        dialect: PromptDialect,
+        uses_jinja_continuation: bool,
+        reasoning_close_tag: &'static str,
+    ) -> Self {
+        Self::new_inner(
+            tokenizer,
+            dialect,
+            uses_jinja_continuation,
+            reasoning_close_tag,
+        )
+    }
+
+    fn new_inner(
         tokenizer: Arc<Qwen3Tokenizer>,
         dialect: PromptDialect,
         uses_jinja_continuation: bool,
@@ -109,6 +148,37 @@ pub struct PrerenderedPrompt {
     pub(crate) pending_pin: Option<PendingPromptPin>,
 }
 
+#[cfg(feature = "test-hooks")]
+impl PrerenderedPrompt {
+    #[doc(hidden)]
+    pub fn full_tokens_for_test(&self) -> &[u32] {
+        &self.full_tokens
+    }
+
+    #[doc(hidden)]
+    pub fn turn_history_gen_for_test(&self) -> u64 {
+        self.turn_history_gen
+    }
+
+    /// `(full_text, completed_comparison_text, full_comparison_text)` when continuation prework ran.
+    #[doc(hidden)]
+    pub fn continuation_texts_for_test(&self) -> Option<(&str, &str, &str)> {
+        self.continuation.as_ref().map(|c| {
+            (
+                c.full_text.as_str(),
+                c.completed_comparison_text.as_str(),
+                c.full_comparison_text.as_str(),
+            )
+        })
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn turn_history_generation_for_test(tok: &Qwen3Tokenizer) -> u64 {
+    tok.turn_history_generation()
+}
+
 fn messages_have_any_media(messages: &[ChatMessage]) -> bool {
     messages.iter().any(|message| {
         message
@@ -132,7 +202,30 @@ impl Drop for ClearStashedPromptHashGuard {
 
 /// Synchronously render a prompt for `prerenderer` (called on Tokio's blocking
 /// pool or in unit tests).
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn prerender_sync(
+    prerenderer: &PromptPrerenderer,
+    messages: &[ChatMessage],
+    config: &ChatConfig,
+    turn_kind: TurnKind,
+) -> Result<PrerenderedPrompt> {
+    prerender_sync_inner(prerenderer, messages, config, turn_kind)
+}
+
+/// Synchronously render a prompt for `prerenderer` (called on Tokio's blocking
+/// pool or in unit tests).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn prerender_sync(
+    prerenderer: &PromptPrerenderer,
+    messages: &[ChatMessage],
+    config: &ChatConfig,
+    turn_kind: TurnKind,
+) -> Result<PrerenderedPrompt> {
+    prerender_sync_inner(prerenderer, messages, config, turn_kind)
+}
+
+fn prerender_sync_inner(
     prerenderer: &PromptPrerenderer,
     messages: &[ChatMessage],
     config: &ChatConfig,
@@ -327,164 +420,5 @@ pub(crate) async fn prerender_chat_prompt(
             tracing::warn!("prerender_chat_prompt blocking task failed: {err}");
             (Vec::new(), ChatConfig::default(), None)
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::engine::backend::REASONING_CLOSE_TAG_DEFAULT;
-    use crate::tokenizer::ChatMessage;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    fn test_tokenizer_with_template(template: &str) -> (Arc<Qwen3Tokenizer>, std::path::PathBuf) {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "mlx_prerender_tok_{}_{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp tokenizer dir");
-        let vocab_tokens = [
-            "<unk>",
-            "<|im_start|>",
-            "<|im_end|>",
-            "<think>",
-            "</think>",
-            "user",
-            "assistant",
-            "system",
-            "hello",
-            "world",
-            "reply",
-            "next",
-            "thought",
-            "\n",
-        ];
-        let vocab = vocab_tokens
-            .iter()
-            .enumerate()
-            .map(|(i, tok)| format!("{}: {i}", serde_json::to_string(tok).unwrap()))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let tok_json = format!(
-            r#"{{
-                "version": "1.0",
-                "truncation": null,
-                "padding": null,
-                "added_tokens": [],
-                "normalizer": null,
-                "pre_tokenizer": {{ "type": "Whitespace" }},
-                "post_processor": null,
-                "decoder": null,
-                "model": {{
-                    "type": "WordLevel",
-                    "vocab": {{ {vocab} }},
-                    "unk_token": "<unk>"
-                }}
-            }}"#
-        );
-        let tok_path = dir.join("tokenizer.json");
-        std::fs::write(&tok_path, tok_json).expect("write tokenizer.json");
-        let cfg_json = serde_json::json!({
-            "chat_template": template,
-        });
-        std::fs::write(
-            dir.join("tokenizer_config.json"),
-            serde_json::to_string(&cfg_json).unwrap(),
-        )
-        .expect("write tokenizer_config.json");
-        let tok = Arc::new(Qwen3Tokenizer::from_file(&tok_path).expect("load test tokenizer"));
-        (tok, dir)
-    }
-
-    const SIMPLE_TEMPLATE: &str = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
-
-    fn msg(role: &str, content: &str) -> ChatMessage {
-        ChatMessage {
-            role: role.to_string(),
-            content: content.to_string(),
-            tool_calls: None,
-            tool_call_id: None,
-            is_error: None,
-            reasoning_content: None,
-            thinking_enabled: None,
-            images: None,
-            audio: None,
-        }
-    }
-
-    #[test]
-    fn prerender_matches_inline_across_jinja_dialects_and_bumps_history_gen() {
-        let (tok, dir) = test_tokenizer_with_template(SIMPLE_TEMPLATE);
-        let messages = vec![msg("user", "hello world")];
-        let config = ChatConfig::default();
-
-        for dialect in [
-            PromptDialect::JinjaBasic,
-            PromptDialect::JinjaCounted,
-            PromptDialect::JinjaBreakpointsCounted,
-            PromptDialect::Gemma4,
-            PromptDialect::K2Horizon,
-        ] {
-            let prerenderer = PromptPrerenderer::new(
-                Arc::clone(&tok),
-                dialect,
-                true,
-                REASONING_CLOSE_TAG_DEFAULT,
-            );
-            let pre = prerender_sync(&prerenderer, &messages, &config, TurnKind::Start)
-                .expect("prerender dialect");
-            assert!(
-                !Qwen3Tokenizer::has_stashed_prompt_hash_for_test(),
-                "prerender_sync must clear thread-local stashed prompt hash before returning"
-            );
-            let inline = tok
-                .apply_chat_template_with_config(
-                    &messages,
-                    true,
-                    &config,
-                    SESSION_PRESERVE_THINKING,
-                )
-                .expect("inline render");
-            assert_eq!(pre.full_tokens, inline, "dialect {dialect:?} mismatch");
-            assert_eq!(pre.turn_history_gen, tok.turn_history_generation());
-        }
-
-        // Clearing or mutating TurnTokenHistory bumps generation so stale
-        // prerenders automatically fall back to inline rendering on admission.
-        let gen_before = tok.turn_history_generation();
-        tok.clear_turn_token_history();
-        assert_ne!(tok.turn_history_generation(), gen_before);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn prerender_continuation_precomputes_comparison_strings_and_boundaries() {
-        let (tok, dir) = test_tokenizer_with_template(SIMPLE_TEMPLATE);
-        let messages = vec![
-            msg("user", "hello"),
-            msg("assistant", "reply"),
-            msg("user", "next"),
-        ];
-        let config = ChatConfig::default();
-        let prerenderer = PromptPrerenderer::new(
-            Arc::clone(&tok),
-            PromptDialect::JinjaBasic,
-            true,
-            REASONING_CLOSE_TAG_DEFAULT,
-        );
-        let pre = prerender_sync(&prerenderer, &messages, &config, TurnKind::Continue)
-            .expect("prerender continue");
-        let cont = pre
-            .continuation
-            .as_ref()
-            .expect("continuation prework should be populated");
-        assert!(
-            cont.full_comparison_text
-                .starts_with(&cont.completed_comparison_text)
-        );
-        assert!(cont.full_text.contains("next"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -46,16 +46,27 @@ pub(crate) const CHAT_STREAM_NATIVE_BYTE_LIMIT: usize = 2 * 1024 * 1024;
 /// Hysteresis low-water byte mark (1 MiB).
 pub(crate) const CHAT_STREAM_NATIVE_BYTE_LOW_WATER: usize = 1024 * 1024;
 
-/// Pull-based credit coordinator between JS `_runChatStream` and the Tokio
-/// stream pump. Starts with `window = usize::MAX` so legacy direct NAPI
-/// callers that never invoke `enable_flow_control` / `ack_events` stay
-/// 100% compatible.
-#[derive(Debug)]
-pub(crate) struct StreamFlowControl {
-    in_flight: AtomicUsize,
-    window: AtomicUsize,
-    credit_notify: Arc<tokio::sync::Notify>,
+mod flow_control_vis {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Pull-based credit coordinator between JS `_runChatStream` and the Tokio
+    /// stream pump. Starts with `window = usize::MAX` so legacy direct NAPI
+    /// callers that never invoke `enable_flow_control` / `ack_events` stay
+    /// 100% compatible.
+    #[derive(Debug)]
+    pub struct StreamFlowControl {
+        pub(super) in_flight: AtomicUsize,
+        pub(super) window: AtomicUsize,
+        pub(super) credit_notify: Arc<tokio::sync::Notify>,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use flow_control_vis::StreamFlowControl;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use flow_control_vis::StreamFlowControl;
 
 impl StreamFlowControl {
     pub(crate) fn new() -> Self {
@@ -132,6 +143,19 @@ impl StreamFlowControl {
             }
             notified.await;
         }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl StreamFlowControl {
+    #[doc(hidden)]
+    pub fn ack_for_test(&self, count: usize) {
+        self.ack(count);
+    }
+
+    #[doc(hidden)]
+    pub fn in_flight_for_test(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
     }
 }
 
@@ -286,6 +310,59 @@ where
     false
 }
 
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub async fn run_stream_pump_for_test<F>(
+    stream_rx: StreamRx<ChatStreamChunk>,
+    dispatch: F,
+    cancelled: Arc<AtomicBool>,
+    stop_requested: Arc<AtomicBool>,
+    flow_control: Arc<StreamFlowControl>,
+    tool_schemas: Option<Arc<ToolArgSchemas>>,
+) -> bool
+where
+    F: FnMut(napi::Result<ChatStreamChunk>) -> Status,
+{
+    run_stream_pump(
+        stream_rx,
+        dispatch,
+        cancelled,
+        stop_requested,
+        flow_control,
+        tool_schemas,
+    )
+    .await
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn handle_flow_control_for_test(handle: &ChatStreamHandle) -> Arc<StreamFlowControl> {
+    Arc::clone(&handle.flow_control)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn handle_stop_for_test(handle: &ChatStreamHandle) -> Arc<AtomicBool> {
+    Arc::clone(&handle.stop)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn stream_tx_mark_scheduled_lane_for_test(tx: &StreamTx<ChatStreamChunk>) {
+    tx.mark_scheduled_lane();
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[allow(clippy::result_large_err)]
+pub fn stream_tx_push_nonblocking_for_test(
+    tx: &StreamTx<ChatStreamChunk>,
+    item: napi::Result<ChatStreamChunk>,
+    terminal: bool,
+) -> Result<(), napi::Result<ChatStreamChunk>> {
+    tx.push_nonblocking(item, terminal)
+}
+
 /// The forwarding pump: drain the model thread's stream mailbox into
 /// the JS callback until the producer drops (turn finished or the
 /// model thread exited). When JS flow control is active, non-terminal chunks
@@ -342,14 +419,14 @@ async fn recv_coerced(
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub async fn recv_coerced(
-    stream_rx: &mut tokio::sync::mpsc::Receiver<napi::Result<ChatStreamChunk>>,
+    stream_rx: &mut StreamRx<ChatStreamChunk>,
     tool_schemas: Option<&ToolArgSchemas>,
 ) -> Option<napi::Result<ChatStreamChunk>> {
     recv_coerced_inner(stream_rx, tool_schemas).await
 }
 
 async fn recv_coerced_inner(
-    stream_rx: &mut tokio::sync::mpsc::Receiver<napi::Result<ChatStreamChunk>>,
+    stream_rx: &mut StreamRx<ChatStreamChunk>,
     tool_schemas: Option<&ToolArgSchemas>,
 ) -> Option<napi::Result<ChatStreamChunk>> {
     let mut result = stream_rx.recv().await?;

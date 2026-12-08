@@ -411,7 +411,9 @@ mod prewarm_tests {
     use std::fs;
     use std::path::Path;
 
-    use mlx_core::engine::persistence::{collect_safetensors, standard_checkpoint_dirs};
+    use mlx_core::engine::persistence::{
+        collect_safetensors, partition_prewarm_files, standard_checkpoint_dirs,
+    };
 
     fn touch(p: &Path) {
         if let Some(parent) = p.parent() {
@@ -469,6 +471,37 @@ mod prewarm_tests {
             1,
             "top-level shard duplicated"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn partition_prewarm_files_skips_nocache_shards_above_threshold() {
+        let root =
+            std::env::temp_dir().join(format!("prewarm_nocache_part_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let tiny = root.join("tiny.safetensors");
+        let big = root.join("big.safetensors");
+        fs::write(&tiny, vec![0u8; 512]).unwrap();
+        fs::write(&big, vec![0u8; 4096]).unwrap();
+        let all = vec![tiny.clone(), big.clone()];
+
+        // Disabled (u64::MAX): all files warmed.
+        let (warm, skipped) = partition_prewarm_files(&all, u64::MAX);
+        assert_eq!(warm, all);
+        assert_eq!(skipped, 0);
+
+        // Threshold 1024: big skipped, tiny warmed.
+        let (warm, skipped) = partition_prewarm_files(&all, 1024);
+        assert_eq!(warm, vec![tiny.clone()]);
+        assert_eq!(skipped, 1);
+
+        // Forced (0): all files skipped.
+        let (warm, skipped) = partition_prewarm_files(&all, 0);
+        assert!(warm.is_empty());
+        assert_eq!(skipped, 2);
 
         let _ = fs::remove_dir_all(&root);
     }

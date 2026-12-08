@@ -2,8 +2,8 @@ use std::io::Cursor;
 
 use image::{ImageFormat, Rgb, RgbImage};
 use mlx_core::vision::validate::{
-    IMAGE_PROCESSING_ERROR_MESSAGE, MAX_IMAGE_BYTES, ValidateImageBytesTask, validate_image_bytes,
-    validate_image_bytes_slice,
+    IMAGE_PROCESSING_ERROR_MESSAGE, MAX_IMAGE_BYTES, ValidateImageBytesTask,
+    validate_and_decode_image_bytes_slice, validate_image_bytes, validate_image_bytes_slice,
 };
 use napi::bindgen_prelude::{Task, Uint8Array};
 
@@ -30,6 +30,15 @@ fn accepts_valid_png_jpeg_gif_webp() {
     validate_image_bytes_slice(&jpeg).expect("valid JPEG");
     validate_image_bytes_slice(ONE_PIXEL_GIF).expect("valid GIF");
     validate_image_bytes_slice(&webp).expect("valid WebP");
+    assert_eq!(
+        (
+            validate_and_decode_image_bytes_slice(&png).unwrap().width(),
+            validate_and_decode_image_bytes_slice(&png)
+                .unwrap()
+                .height(),
+        ),
+        (4, 4)
+    );
     validate_image_bytes(Uint8Array::from(png)).expect("NAPI wrapper accepts valid PNG");
 }
 

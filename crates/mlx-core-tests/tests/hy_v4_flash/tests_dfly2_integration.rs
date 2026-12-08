@@ -671,7 +671,7 @@ fn greedy_ids(logits: &MxArray) -> Vec<u32> {
 pub(super) struct TestStream {
     pub(super) cmd: Option<ChatCmd>,
     pub(super) cancelled: Arc<AtomicBool>,
-    rx: crate::model_thread::StreamRx<ChatStreamChunk>,
+    rx: mlx_core::model_thread::StreamRx<ChatStreamChunk>,
     pub(super) chunks: Vec<ChatStreamChunk>,
     pub(super) done: Option<ChatStreamChunk>,
     pub(super) cancelled_err: bool,

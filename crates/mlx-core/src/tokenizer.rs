@@ -2587,7 +2587,22 @@ impl Qwen3Tokenizer {
         minijinja::Value::from(JinjaSerde(&map))
     }
 
+    #[cfg(not(feature = "test-hooks"))]
     fn compiled_chat_template(
+        template_str: &str,
+    ) -> std::result::Result<Arc<CompiledChatTemplate>, String> {
+        Self::compiled_chat_template_inner(template_str)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn compiled_chat_template(
+        template_str: &str,
+    ) -> std::result::Result<Arc<CompiledChatTemplate>, String> {
+        Self::compiled_chat_template_inner(template_str)
+    }
+
+    fn compiled_chat_template_inner(
         template_str: &str,
     ) -> std::result::Result<Arc<CompiledChatTemplate>, String> {
         const COMPILED_TEMPLATE_CACHE_CAP: usize = 16;
@@ -4471,16 +4486,26 @@ mod render_context_options {
     }
 }
 
-/// Precompiled Jinja2 chat template environment + dialect flags derived
-/// strictly from the raw `template_str`, cached globally so repeated renders
-/// skip string rewrites, environment setup, and bytecode compilation.
-struct CompiledChatTemplate {
-    env: Environment<'static>,
-    ds41: bool,
-    hy4: bool,
-    qwen4: bool,
-    qwen38: bool,
+mod compiled_chat_template_vis {
+    use minijinja::Environment;
+
+    /// Precompiled Jinja2 chat template environment + dialect flags derived
+    /// strictly from the raw `template_str`, cached globally so repeated renders
+    /// skip string rewrites, environment setup, and bytecode compilation.
+    pub struct CompiledChatTemplate {
+        pub(super) env: Environment<'static>,
+        pub(super) ds41: bool,
+        pub(super) hy4: bool,
+        pub(super) qwen4: bool,
+        pub(super) qwen38: bool,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+use compiled_chat_template_vis::CompiledChatTemplate;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use compiled_chat_template_vis::CompiledChatTemplate;
 
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) use render_context_options::RenderContextOptions;

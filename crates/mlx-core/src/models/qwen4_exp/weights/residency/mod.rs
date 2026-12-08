@@ -112,7 +112,7 @@ pub fn tiled64_enabled() -> bool {
 
 /// Pure-CPU predicate backing [`metal_nax_active`]: combines hardware NAX
 /// availability with [`precision::Plan::current`] (`NAX_ACCUM`).
-#[cfg(test)]
+#[cfg(feature = "test-hooks")]
 #[inline]
 pub(in super::super) fn metal_nax_active_for(hw_nax_available: bool) -> bool {
     hw_nax_available && super::super::precision::Plan::current().allow_nax_accum()

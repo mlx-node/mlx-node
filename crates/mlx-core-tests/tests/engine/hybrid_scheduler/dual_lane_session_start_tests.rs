@@ -2,23 +2,26 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use mlx_core::array::MxArray;
 use mlx_core::engine::backend::{
-    ChatBackend, DecodeStep, PagedBackend, PagedPrefix, ResetScope, SaveStateArgs, TurnOutput,
-    TurnSetup, WholeTurnArgs,
+    ChatBackend, ChunkSink, DecodeStep, PagedBackend, PagedPrefix, ResetScope, SaveStateArgs,
+    TurnOutput, TurnSetup, WholeTurnArgs,
 };
 use mlx_core::engine::cmd::ChatCmd;
 use mlx_core::engine::hybrid_scheduler::*;
 use mlx_core::engine::napi_glue::chat_stream_plumbing;
 use mlx_core::engine::paged_epilogue::FinalTokenPolicy;
 use mlx_core::engine::plan::{ExecutionPlan, PagedAttentionPlan};
-use mlx_core::engine::types::{ChatConfig, ChatResult};
+use mlx_core::engine::progress::TurnProgress;
+use mlx_core::engine::scheduler::BlockTelemetry;
+use mlx_core::engine::types::{ChatConfig, ChatResult, ChatStreamChunk};
 use mlx_core::models::gemma4::dspark_decode::tests::tiny_qwen_tokenizer;
 use mlx_core::stream::Stream;
 use mlx_core::tokenizer::{ChatMessage, Qwen3Tokenizer};
 use mlx_core::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
-use napi::bindgen_prelude::Result;
+use napi::bindgen_prelude::{Error, Result};
 
 const MOCK_EOS_ID: u32 = 15;
 
@@ -65,6 +68,7 @@ struct DualLaneMockBackend {
     reset_calls: usize,
     ssd_kv_threshold: Option<i32>,
     ssd_kv_explicit_max_new_seen: std::cell::RefCell<Vec<Option<i32>>>,
+    mock_paged_cache: bool,
 }
 
 impl DualLaneMockBackend {
@@ -84,6 +88,7 @@ impl DualLaneMockBackend {
             reset_calls: 0,
             ssd_kv_threshold: None,
             ssd_kv_explicit_max_new_seen: std::cell::RefCell::new(Vec::new()),
+            mock_paged_cache: false,
         }
     }
 }
@@ -258,6 +263,34 @@ impl HybridSchedulerBackend for DualLaneMockBackend {
     }
     fn paged_adapter_mut(&mut self) -> Option<&mut PagedKVCacheAdapter> {
         None
+    }
+    fn scheduler_cache_available(&self) -> bool {
+        self.mock_paged_cache
+    }
+    fn scheduler_block_size(&self) -> Result<u32> {
+        if self.mock_paged_cache {
+            Ok(16)
+        } else {
+            Err(Error::from_reason(
+                "DualLaneMock cache manager is unavailable",
+            ))
+        }
+    }
+    fn scheduler_cache_snapshot(&self) -> Result<Option<SchedulerCacheSnapshot>> {
+        if self.mock_paged_cache {
+            Ok(Some(SchedulerCacheSnapshot {
+                blocks: BlockTelemetry {
+                    total_blocks: 64,
+                    free_blocks: 64,
+                    reclaimable_blocks: 0,
+                    allocated_blocks: 0,
+                },
+                max_total_blocks: 64,
+                bytes_per_block: 1024,
+            }))
+        } else {
+            Ok(None)
+        }
     }
     fn max_position_embeddings(&self) -> i32 {
         1024
@@ -794,5 +827,159 @@ fn prepare_chat_forwards_explicit_max_new_tokens_to_ssd_kv_route() {
     assert_eq!(
         *state.inner.ssd_kv_explicit_max_new_seen.borrow(),
         vec![None, Some(120_000), Some(120_000)]
+    );
+}
+
+#[test]
+fn sync_stream_backpressure_pauses_and_times_out_only_stalled_lane() {
+    let mut backend = DualLaneMockBackend::new();
+    backend.in_flat_lane = false;
+    backend.mock_paged_cache = true;
+    let mut state = HybridSchedulerState::new(backend).expect("construct mock scheduler");
+
+    // Build two streaming lanes: lane A (tiny soft_capacity=2) and lane B (healthy).
+    let (tx_a, mut rx_a) = stream_channel_with_limits_for_test(
+        2,
+        1,
+        usize::MAX,
+        usize::MAX,
+        Arc::new(TurnProgress::new()),
+    );
+    let (tx_b, _rx_b) = stream_channel_with_limits_for_test(
+        64,
+        32,
+        usize::MAX,
+        usize::MAX,
+        Arc::new(TurnProgress::new()),
+    );
+    let arrival = state.arrival_now();
+    let prep_a = state.prepare_chat(
+        ChatCmd::StreamSessionStart {
+            messages: mock_msg("1,2,3"),
+            config: ChatConfig {
+                cache_owner_id: Some("owner-a".to_string()),
+                reuse_cache: Some(true),
+                max_new_tokens: Some(8),
+                ..ChatConfig::default()
+            },
+            stream_tx: tx_a.clone(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        },
+        arrival,
+        false,
+    );
+    let prep_b = state.prepare_chat(
+        ChatCmd::StreamSessionStart {
+            messages: mock_msg("4,5,6"),
+            config: ChatConfig {
+                cache_owner_id: Some("owner-b".to_string()),
+                reuse_cache: Some(true),
+                max_new_tokens: Some(8),
+                ..ChatConfig::default()
+            },
+            stream_tx: tx_b,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        },
+        arrival,
+        false,
+    );
+    let PrepareOutcome::Prepared(prep_a) = prep_a else {
+        panic!("expected lane A prepared");
+    };
+    let PrepareOutcome::Prepared(prep_b) = prep_b else {
+        panic!("expected lane B prepared");
+    };
+    let seq_a = prep_a.seq_id;
+    let seq_b = prep_b.seq_id;
+    assert!(state.start_prepared_started_for_test(prep_a));
+    assert!(state.start_prepared_started_for_test(prep_b));
+
+    let delta = || ChatStreamChunk {
+        text: "tok".to_string(),
+        done: false,
+        finish_reason: None,
+        tool_calls: None,
+        thinking: None,
+        thinking_enabled: None,
+        num_tokens: None,
+        prompt_tokens: None,
+        reasoning_tokens: None,
+        reasoning_close: None,
+        reasoning_cut_at: None,
+        reasoning_cycle_period: None,
+        reasoning_stray_closes: None,
+        raw_text: None,
+        public_raw_text: None,
+        text_authoritative: None,
+        cached_tokens: None,
+        performance: None,
+        is_reasoning: None,
+        prompt_parts: None,
+    };
+
+    // 1. Fill lane A's mailbox past soft_capacity=2 -> pauses ONLY lane A.
+    ChunkSink::send(&tx_a, Ok(delta()));
+    ChunkSink::send(&tx_a, Ok(delta()));
+    assert!(stream_tx_is_backpressured_for_test(&tx_a));
+
+    TEST_STREAM_STALL_TIMEOUT.with(|c| c.set(Some(Duration::from_secs(60))));
+    state.sync_stream_backpressure();
+    let a_paused = state
+        .scheduler
+        .turns()
+        .find(|t| t.seq_id == seq_a)
+        .expect("lane A present")
+        .stream_paused;
+    let b_paused = state
+        .scheduler
+        .turns()
+        .find(|t| t.seq_id == seq_b)
+        .expect("lane B present")
+        .stream_paused;
+    assert!(a_paused, "backpressured lane A must pause");
+    assert!(!b_paused, "sibling lane B must stay runnable");
+
+    // 2. Drain lane A down to low_water -> lane A resumes cleanly.
+    let _ = rx_a.try_recv().expect("delta 1");
+    assert!(!stream_tx_is_backpressured_for_test(&tx_a));
+    state.sync_stream_backpressure();
+    assert!(
+        !state
+            .scheduler
+            .turns()
+            .find(|t| t.seq_id == seq_a)
+            .unwrap()
+            .stream_paused,
+        "lane A must resume once mailbox drains below low-water"
+    );
+
+    // 3. Re-fill lane A and expire stall timeout -> cancels ONLY lane A; lane B survives.
+    ChunkSink::send(&tx_a, Ok(delta()));
+    assert!(stream_tx_is_backpressured_for_test(&tx_a));
+    TEST_STREAM_STALL_TIMEOUT.with(|c| c.set(Some(Duration::from_millis(15))));
+    state.sync_stream_backpressure();
+    std::thread::sleep(Duration::from_millis(25));
+    state.sync_stream_backpressure();
+    TEST_STREAM_STALL_TIMEOUT.with(|c| c.set(None));
+
+    assert!(
+        state.scheduler.turns().all(|t| t.seq_id != seq_a),
+        "stalled lane A must be removed after backpressure timeout"
+    );
+    assert!(
+        state.scheduler.turns().any(|t| t.seq_id == seq_b),
+        "sibling lane B must remain alive untouched"
+    );
+    assert!(stream_rx_is_stalled_aborted_for_test(&rx_a));
+    let mut saw_timeout_err = false;
+    while let Ok(item) = rx_a.try_recv() {
+        if let Err(err) = item {
+            assert!(err.reason.contains("stream_backpressure_timeout"));
+            saw_timeout_err = true;
+        }
+    }
+    assert!(
+        saw_timeout_err,
+        "lane A must receive stream_backpressure_timeout error"
     );
 }

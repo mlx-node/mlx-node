@@ -2,7 +2,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use mlx_core::disk_tier::store::{
-    DiskCopy, EntryId, HybridStateStore, Inserted, Lineage, StateBytes, StateClass, lineage_bytes,
+    DiskCopy, EntryId, HybridStateStore, Inserted, Lineage, StateBytes, StateClass, block_chain,
+    lineage_bytes,
 };
 
 type Log = Rc<RefCell<Vec<String>>>;
@@ -616,4 +617,83 @@ fn promote_and_replace_ram_update_cached_bytes() {
     assert!(store.replace_ram(id, reinstalled));
     assert_eq!(store.get(id).unwrap().state_bytes(), 310 + lin);
     assert_eq!(store.bytes().state_bytes, 310 + lin);
+}
+
+#[test]
+fn block_chain_zero_clone_matches_padded_reference_and_with_chain_lookup() {
+    let tokens: Vec<u32> = (0..(BS * 4 + 5)).collect();
+    let blocks = 4usize;
+    let reference = |extra_keys: &[Vec<u64>], salt: u64| -> Vec<u64> {
+        let padded: Vec<Vec<u64>> = (0..blocks)
+            .map(|b| extra_keys.get(b).cloned().unwrap_or_default())
+            .collect();
+        mlx_paged_attn::chain_hashes_per_block(&tokens[..blocks * BS as usize], BS, &padded, salt)
+    };
+
+    let cases: &[Vec<Vec<u64>>] = &[
+        vec![],
+        vec![vec![101]],
+        vec![vec![101, 202], vec![]],
+        vec![vec![], vec![303], vec![404], vec![]],
+        vec![vec![1], vec![2], vec![3], vec![4], vec![5]],
+    ];
+    for keys in cases {
+        for salt in [0u64, 0xDEAD_BEEF_CAFE_BABE] {
+            let lineage = Lineage {
+                tokens: &tokens,
+                extra_keys: keys,
+                salt,
+            };
+            assert_eq!(
+                block_chain(lineage, BS),
+                reference(keys, salt),
+                "mismatch for keys={keys:?} salt={salt}"
+            );
+        }
+    }
+
+    let fx = Fixture::new();
+    let mut store = HybridStateStore::new(BS);
+    let keys = vec![vec![11], vec![22]];
+    let id1 = store
+        .insert(
+            Lineage {
+                tokens: &tokens[..BS as usize * 2],
+                extra_keys: &keys,
+                salt: 9,
+            },
+            fx.state("b2"),
+            StateClass::Ordinary,
+        )
+        .unwrap()
+        .id;
+    let id2 = store
+        .insert(
+            Lineage {
+                tokens: &tokens[..BS as usize * 3],
+                extra_keys: &keys,
+                salt: 9,
+            },
+            fx.state("b3"),
+            StateClass::Ordinary,
+        )
+        .unwrap()
+        .id;
+
+    let prompt = Lineage {
+        tokens: &tokens,
+        extra_keys: &keys,
+        salt: 9,
+    };
+    let chain = store.compute_chain(prompt);
+    assert_eq!(chain, reference(&keys, 9));
+    let hit = store
+        .deepest_accepted_within_with_chain(prompt, &chain, BS as usize * 3, |id| id != id2)
+        .expect("must fall back to id1 when id2 is rejected");
+    assert_eq!(hit.id, id1);
+    assert_eq!(hit.depth, BS as usize * 2);
+    assert_eq!(
+        Some(hit),
+        store.deepest_accepted_within(prompt, BS as usize * 3, |id| id != id2)
+    );
 }

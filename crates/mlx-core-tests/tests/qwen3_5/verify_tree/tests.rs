@@ -223,6 +223,93 @@ fn lookup_index_sync_history_across_compaction_and_divergence() {
     assert_eq!(idx.proposals(1), vec![4]);
 }
 
+#[test]
+fn sync_history_with_anchor_steady_state_past_compaction_does_not_rebuild() {
+    // 1. Small-window compaction stress (threshold = 96 -> 64).
+    let mut small = LookupIndex::with_max_window(64);
+    let mut hist: Vec<u32> = (100u32..300u32).collect(); // 200 tokens (> 1.5 * 64)
+    let mut anchor = 300u32;
+    small.sync_history_with_anchor(&hist, anchor);
+    assert_eq!(small.total_len(), 201);
+    assert_eq!(small.len(), 65); // 64 from compacted history + 1 anchor
+
+    // Repeated steady-state call must be a no-op (no reset/reallocation).
+    let ptr_before = small.tokens().as_ptr();
+    let len_before = small.len();
+    small.sync_history_with_anchor(&hist, anchor);
+    assert_eq!(small.total_len(), 201);
+    assert_eq!(small.len(), len_before);
+    assert_eq!(small.tokens().as_ptr(), ptr_before);
+
+    // Steady-state decode steps where `append` already ingested emitted
+    // tokens (including the new anchor) must also be O(1) no-ops.
+    for step in 0..10u32 {
+        hist.push(anchor);
+        let next_anchor = 301 + step;
+        small.append(&[next_anchor]);
+        anchor = next_anchor;
+        let len_before_sync = small.len();
+        let ptr_before_sync = small.tokens().as_ptr();
+        small.sync_history_with_anchor(&hist, anchor);
+        assert_eq!(small.total_len(), hist.len() + 1);
+        assert_eq!(small.len(), len_before_sync);
+        assert_eq!(small.tokens().as_ptr(), ptr_before_sync);
+    }
+
+    // Incremental catch-up when `observe_emitted_tokens` was skipped must
+    // append only the delta (not reset back to max_window).
+    hist.push(anchor);
+    hist.push(400);
+    hist.push(401);
+    anchor = 402;
+    let len_before_catchup = small.len();
+    small.sync_history_with_anchor(&hist, anchor);
+    assert_eq!(small.total_len(), hist.len() + 1);
+    assert_eq!(small.len(), len_before_catchup + 3);
+
+    // Divergence (different sequence / truncation) resets cleanly.
+    let fresh_hist = vec![10, 11, 12, 77, 10, 11];
+    small.sync_history_with_anchor(&fresh_hist, 12);
+    assert_eq!(small.total_len(), 7);
+    assert_eq!(small.len(), 7);
+    assert_eq!(small.proposals(1), vec![77]);
+
+    // 2. Full production `MAX_WINDOW_TOKENS` (131_072) past compaction
+    //    (> 196_608 tokens): steady-state and 1-step updates must not reset.
+    let mut full = LookupIndex::new();
+    let long_len = LookupIndex::MAX_WINDOW_TOKENS + (LookupIndex::MAX_WINDOW_TOKENS / 2) + 4096;
+    assert!(long_len > 196_608);
+    let mut long_hist: Vec<u32> = (0..long_len as u32)
+        .map(|i| i.wrapping_mul(2654435761) & 0xFFFF)
+        .collect();
+    // Embed a distinct repeating motif inside the trailing window.
+    let motif = [900_001u32, 900_002, 900_003, 900_004, 900_005];
+    long_hist[long_len - 1024..long_len - 1019].copy_from_slice(&motif);
+    long_hist[long_len - 2..long_len].copy_from_slice(&motif[..2]);
+    let long_anchor = motif[2];
+
+    full.sync_history_with_anchor(&long_hist, long_anchor);
+    assert_eq!(full.total_len(), long_len + 1);
+    assert_eq!(full.len(), LookupIndex::MAX_WINDOW_TOKENS + 1);
+    assert_eq!(full.proposals(2), vec![900_004, 900_005]);
+
+    // Steady-state re-entry past 196K must not reset or rebuild.
+    let full_ptr = full.tokens().as_ptr();
+    let full_len = full.len();
+    full.sync_history_with_anchor(&long_hist, long_anchor);
+    assert_eq!(full.total_len(), long_len + 1);
+    assert_eq!(full.len(), full_len);
+    assert_eq!(full.tokens().as_ptr(), full_ptr);
+
+    // Next decode step past 196K appends only 1 token (no rebuild to 131_072).
+    long_hist.push(long_anchor);
+    let next_anchor = motif[3];
+    full.sync_history_with_anchor(&long_hist, next_anchor);
+    assert_eq!(full.total_len(), long_len + 2);
+    assert_eq!(full.len(), full_len + 1);
+    assert_eq!(full.proposals(1), vec![900_005]);
+}
+
 // --- LookupAcceptance & VerifyBudget tests ---
 
 #[test]

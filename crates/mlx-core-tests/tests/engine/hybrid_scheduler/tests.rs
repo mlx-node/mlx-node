@@ -500,7 +500,7 @@ fn streaming_start(
     config: ChatConfig,
 ) -> (
     ChatCmd,
-    tokio::sync::mpsc::Receiver<Result<mlx_core::engine::types::ChatStreamChunk>>,
+    mlx_core::model_thread::StreamRx<mlx_core::engine::types::ChatStreamChunk>,
 ) {
     let (stream_tx, rx) = mlx_core::model_thread::stream_channel(4);
     (
@@ -1068,10 +1068,10 @@ fn inkling2_dflash2_verify_tree_exclusive_lane_and_prepare_admitted() {
             },
         );
         let thinking = state.inner.thinking_setup(&config);
-        let admitted = engine::session::AdmittedPagedTurn {
-            tokenizer: tiny_qwen_tokenizer(),
-            eos_id: 2,
-            close: engine::backend::ThinkEndResolution {
+        let admitted = admitted_paged_turn_for_test(
+            tiny_qwen_tokenizer(),
+            2,
+            engine::backend::ThinkEndResolution {
                 think_end_id: None,
                 think_end_str: None,
                 thinking_end: Arc::from(Vec::new()),
@@ -1081,15 +1081,15 @@ fn inkling2_dflash2_verify_tree_exclusive_lane_and_prepare_admitted() {
             config,
             params,
             thinking,
-            template_thinking_enabled: false,
-            tokens: vec![1, 2, 3, 4],
-            prefix_breakpoints: Vec::new(),
-            images: Vec::new(),
-            audio: Vec::new(),
+            false,
+            vec![1, 2, 3, 4],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
             plan,
-            prompt_parts: None,
-            turn_history_pin: None,
-        };
+            None,
+            None,
+        );
         let owner_id = format!("owner-{label}-{streaming}");
         let seq_id = state.next_seq_id;
         state.next_seq_id = state.next_seq_id.saturating_add(1);
@@ -2200,10 +2200,10 @@ fn inkling2_sampled_adaptive_scheduled_vs_qwen35_exclusive() {
          config: ChatConfig,
          params: mlx_core::engine::params::ChatParams,
          thinking: mlx_core::engine::backend::ThinkingSetup| {
-            engine::session::AdmittedPagedTurn {
-                tokenizer: tiny_qwen_tokenizer(),
-                eos_id: 2,
-                close: engine::backend::ThinkEndResolution {
+            admitted_paged_turn_for_test(
+                tiny_qwen_tokenizer(),
+                2,
+                engine::backend::ThinkEndResolution {
                     think_end_id: None,
                     think_end_str: None,
                     thinking_end: Arc::from(Vec::new()),
@@ -2213,15 +2213,15 @@ fn inkling2_sampled_adaptive_scheduled_vs_qwen35_exclusive() {
                 config,
                 params,
                 thinking,
-                template_thinking_enabled: false,
-                tokens: vec![1, 2, 3, 4],
-                prefix_breakpoints: Vec::new(),
-                images: Vec::new(),
-                audio: Vec::new(),
+                false,
+                vec![1, 2, 3, 4],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
                 plan,
-                prompt_parts: None,
-                turn_history_pin: None,
-            }
+                None,
+                None,
+            )
         };
 
     for temperature in [Some(0.8), Some(1.0), None] {
@@ -3638,10 +3638,10 @@ fn prepared_nemotron_turn(
     state.owner_sequences.insert(owner_id.clone(), seq_id);
     let (reply, result) = tokio::sync::oneshot::channel();
     let prepared = PreparedTurn::new_for_test(
-        engine::session::AdmittedPagedTurn {
-            tokenizer: tiny_qwen_tokenizer(),
-            eos_id: 999,
-            close: engine::backend::ThinkEndResolution {
+        admitted_paged_turn_for_test(
+            tiny_qwen_tokenizer(),
+            999,
+            engine::backend::ThinkEndResolution {
                 think_end_id: None,
                 think_end_str: None,
                 thinking_end: Arc::from(Vec::new()),
@@ -3651,21 +3651,21 @@ fn prepared_nemotron_turn(
             config,
             params,
             thinking,
-            template_thinking_enabled: false,
-            tokens: prompt,
-            prefix_breakpoints: Vec::new(),
-            images: Vec::new(),
-            audio: Vec::new(),
-            plan: engine::plan::TurnPlan {
+            false,
+            prompt,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            engine::plan::TurnPlan {
                 is_delta: false,
                 input_media: engine::plan::MediaCapabilities::NONE,
                 context_media: engine::plan::MediaCapabilities::NONE,
                 use_paged_attention: true,
                 decoder: engine::plan::DecoderPlan::Autoregressive,
             },
-            prompt_parts: None,
-            turn_history_pin: None,
-        },
+            None,
+            None,
+        ),
         ScheduledReply::Sync(reply),
         Arc::new(AtomicBool::new(false)),
         owner_id,
@@ -5202,10 +5202,10 @@ fn prepared_turn(
     state.owner_sequences.insert(owner_id.clone(), seq_id);
     let (reply, result) = tokio::sync::oneshot::channel();
     let prepared = PreparedTurn::new_for_test(
-        engine::session::AdmittedPagedTurn {
-            tokenizer: tiny_qwen_tokenizer(),
-            eos_id: 999,
-            close: engine::backend::ThinkEndResolution {
+        admitted_paged_turn_for_test(
+            tiny_qwen_tokenizer(),
+            999,
+            engine::backend::ThinkEndResolution {
                 think_end_id: None,
                 think_end_str: None,
                 thinking_end: Arc::from(Vec::new()),
@@ -5215,21 +5215,21 @@ fn prepared_turn(
             config,
             params,
             thinking,
-            template_thinking_enabled: false,
-            tokens: prompt,
-            prefix_breakpoints: Vec::new(),
-            images: Vec::new(),
-            audio: Vec::new(),
-            plan: engine::plan::TurnPlan {
+            false,
+            prompt,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            engine::plan::TurnPlan {
                 is_delta: false,
                 input_media: engine::plan::MediaCapabilities::NONE,
                 context_media: engine::plan::MediaCapabilities::NONE,
                 use_paged_attention: true,
                 decoder: engine::plan::DecoderPlan::Autoregressive,
             },
-            prompt_parts: None,
-            turn_history_pin: None,
-        },
+            None,
+            None,
+        ),
         ScheduledReply::Sync(reply),
         Arc::new(AtomicBool::new(false)),
         owner_id,

@@ -1363,6 +1363,18 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
 
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
+    pub fn admit_waiting_for_test(&mut self) -> Result<(), String> {
+        self.admit_waiting()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn contended_for_test(&self) -> bool {
+        self.contended()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn apply_result_for_test(
         &mut self,
         plan: &StepPlan,

@@ -1356,50 +1356,75 @@ fn shard_file_names(dir: &Path) -> Option<Vec<String>> {
 /// Content digest for one `.safetensors` shard on the non-manifest fallback path.
 ///
 /// Streams SHA-256 over the ENTIRE file with the stable legacy prefix
-/// `b"mlx-node:cold-shard-full:v1 " || size.to_le_bytes() || file_bytes` for
+/// `b"mlx-node:cold-shard-full:v1\0" || size.to_le_bytes() || file_bytes` for
 /// every shard size, preserving bit-for-bit cache identity compatibility across
 /// upgrades. Shards larger than [`DOUBLE_BUFFER_THRESHOLD_BYTES`] (`16 MiB`)
 /// Alignment for `F_NOCACHE` shard digest reads on Apple Silicon (16 KiB).
+#[cfg(not(feature = "test-hooks"))]
 const DIGEST_IO_ALIGN: usize = 16 * 1024;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const DIGEST_IO_ALIGN: usize = 16 * 1024;
 
-/// 16 KiB-aligned reusable read buffer for `F_NOCACHE` shard SHA-256 digesting.
-struct AlignedDigestBuf {
-    ptr: std::ptr::NonNull<u8>,
-    len: usize,
-    layout: std::alloc::Layout,
-}
+mod aligned_digest_buf {
+    use super::DIGEST_IO_ALIGN;
 
-// SAFETY: `AlignedDigestBuf` owns a uniquely allocated heap region with no
-// interior mutability or thread-local affinity.
-unsafe impl Send for AlignedDigestBuf {}
-
-impl AlignedDigestBuf {
-    fn new(min_bytes: usize) -> Option<Self> {
-        let len = min_bytes.max(1).next_multiple_of(DIGEST_IO_ALIGN);
-        let layout = std::alloc::Layout::from_size_align(len, DIGEST_IO_ALIGN).ok()?;
-        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
-        let ptr = std::ptr::NonNull::new(raw)?;
-        Some(Self { ptr, len, layout })
+    /// 16 KiB-aligned reusable read buffer for `F_NOCACHE` shard SHA-256 digesting.
+    pub struct AlignedDigestBuf {
+        ptr: std::ptr::NonNull<u8>,
+        len: usize,
+        layout: std::alloc::Layout,
     }
 
-    #[inline]
-    fn as_slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    // SAFETY: `AlignedDigestBuf` owns a uniquely allocated heap region with no
+    // interior mutability or thread-local affinity.
+    unsafe impl Send for AlignedDigestBuf {}
+
+    impl AlignedDigestBuf {
+        pub fn new(min_bytes: usize) -> Option<Self> {
+            let len = min_bytes.max(1).next_multiple_of(DIGEST_IO_ALIGN);
+            let layout = std::alloc::Layout::from_size_align(len, DIGEST_IO_ALIGN).ok()?;
+            let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+            let ptr = std::ptr::NonNull::new(raw)?;
+            Some(Self { ptr, len, layout })
+        }
+
+        #[inline]
+        pub fn len(&self) -> usize {
+            self.len
+        }
+
+        #[cfg(feature = "test-hooks")]
+        #[inline]
+        pub fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        #[inline]
+        pub fn as_slice(&self) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        }
+
+        #[inline]
+        pub fn as_mut_slice(&mut self) -> &mut [u8] {
+            unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+        }
     }
 
-    #[inline]
-    fn as_mut_slice(&mut self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
-    }
-}
-
-impl Drop for AlignedDigestBuf {
-    fn drop(&mut self) {
-        unsafe {
-            std::alloc::dealloc(self.ptr.as_ptr(), self.layout);
+    impl Drop for AlignedDigestBuf {
+        fn drop(&mut self) {
+            unsafe {
+                std::alloc::dealloc(self.ptr.as_ptr(), self.layout);
+            }
         }
     }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+use aligned_digest_buf::AlignedDigestBuf;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use aligned_digest_buf::AlignedDigestBuf;
 
 #[cfg(target_os = "macos")]
 fn configure_digest_nocache(file: &File) {
@@ -1530,7 +1555,7 @@ fn full_shard_digest_with_params_inner(
             // A short read (`n < buf.len()`) on a local regular file means EOF
             // was reached within this aligned read; stop here when we have read
             // all `size` bytes so we never issue an unaligned probe at EOF.
-            if n < buf.len && total_read == size {
+            if n < buf.len() && total_read == size {
                 break;
             }
         }
@@ -1572,7 +1597,7 @@ fn full_shard_digest_with_params_inner(
                 if total_read > size {
                     return false;
                 }
-                let hit_eof = n < buf.len && total_read == size;
+                let hit_eof = n < buf.len() && total_read == size;
                 if full_tx.send((buf, n)).is_err() {
                     return false;
                 }

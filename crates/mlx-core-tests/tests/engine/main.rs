@@ -38,6 +38,7 @@ mod penalties;
 mod persistence;
 mod pipeline_counter;
 mod plan;
+mod prerender;
 mod progress;
 mod prompt_parts;
 mod recurrent_state;

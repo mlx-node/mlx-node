@@ -798,33 +798,4 @@ pub mod test_hooks {
     pub fn read_cgroup_v2_mounts(mounts: &[(PathBuf, PathBuf)]) -> Option<LinuxCgroupMemory> {
         super::read_cgroup_v2_mounts(mounts)
     }
-
-    #[test]
-    fn process_memory_stats_reports_darwin_footprint_and_swap() {
-        let stats = process_memory_stats();
-        if cfg!(target_os = "macos") {
-            assert!(
-                stats.phys_footprint > 0.0,
-                "expected positive phys_footprint on macOS, got {stats:?}"
-            );
-            assert!(
-                stats.peak_phys_footprint >= stats.phys_footprint,
-                "expected peak >= current phys_footprint, got {stats:?}"
-            );
-            assert!(
-                stats.swap_used.is_some() && stats.swap_total.is_some(),
-                "expected vm.swapusage on macOS, got {stats:?}"
-            );
-            if let (Some(used), Some(total)) = (stats.swap_used, stats.swap_total) {
-                assert!(used >= 0.0 && total >= used, "{stats:?}");
-            }
-            if let Some(limit) = stats.iogpu_wired_limit {
-                assert!(limit >= (1u64 << 20) as f64, "{stats:?}");
-            }
-        } else {
-            assert_eq!(stats.phys_footprint, 0.0);
-            assert_eq!(stats.swap_used, None);
-            assert_eq!(stats.iogpu_wired_limit, None);
-        }
-    }
 }

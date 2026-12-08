@@ -319,7 +319,18 @@ struct PromptKey<'a> {
     salt: u64,
 }
 
+#[cfg(not(feature = "test-hooks"))]
 fn block_chain(lineage: Lineage<'_>, block_size: u32) -> Vec<u64> {
+    block_chain_inner(lineage, block_size)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn block_chain(lineage: Lineage<'_>, block_size: u32) -> Vec<u64> {
+    block_chain_inner(lineage, block_size)
+}
+
+fn block_chain_inner(lineage: Lineage<'_>, block_size: u32) -> Vec<u64> {
     let bs = block_size as usize;
     if bs == 0 {
         return Vec::new();
@@ -895,7 +906,22 @@ impl<S: StateBytes> HybridStateStore<S> {
 
     /// Like [`Self::locate`], reusing a precomputed block hash `chain` for
     /// whole-block lineages without re-hashing the prefix.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn locate_with_chain(
+        &self,
+        lineage: Lineage<'_>,
+        chain: &[u64],
+    ) -> (u64, Option<EntryId>) {
+        self.locate_with_chain_inner(lineage, chain)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn locate_with_chain(&self, lineage: Lineage<'_>, chain: &[u64]) -> (u64, Option<EntryId>) {
+        self.locate_with_chain_inner(lineage, chain)
+    }
+
+    fn locate_with_chain_inner(
         &self,
         lineage: Lineage<'_>,
         chain: &[u64],
@@ -1042,7 +1068,33 @@ impl<S: StateBytes> HybridStateStore<S> {
     /// Like [`Self::deepest_accepted_within`], reusing a precomputed block hash
     /// `chain` (from [`Self::compute_chain`]) so callers do not re-hash the
     /// prompt across repeated probes or lookups.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn deepest_accepted_within_with_chain(
+        &self,
+        prompt: Lineage<'_>,
+        chain: &[u64],
+        depth: usize,
+        accept: impl FnMut(EntryId) -> bool,
+    ) -> Option<StoreHit> {
+        self.deepest_accepted_within_with_chain_inner(prompt, chain, depth, accept)
+    }
+
+    /// Like [`Self::deepest_accepted_within`], reusing a precomputed block hash
+    /// `chain` (from [`Self::compute_chain`]) so callers do not re-hash the
+    /// prompt across repeated probes or lookups.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn deepest_accepted_within_with_chain(
+        &self,
+        prompt: Lineage<'_>,
+        chain: &[u64],
+        depth: usize,
+        accept: impl FnMut(EntryId) -> bool,
+    ) -> Option<StoreHit> {
+        self.deepest_accepted_within_with_chain_inner(prompt, chain, depth, accept)
+    }
+
+    fn deepest_accepted_within_with_chain_inner(
         &self,
         prompt: Lineage<'_>,
         chain: &[u64],
@@ -1371,3 +1423,4 @@ impl<S: StateBytes> HybridStateStore<S> {
             entry.chain = chain;
         }
     }
+}

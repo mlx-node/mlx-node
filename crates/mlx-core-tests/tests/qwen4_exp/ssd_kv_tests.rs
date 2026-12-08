@@ -6177,3 +6177,153 @@ fn ssd_kv_detach_io_releases_planes_without_joining_workers_until_dropped() {
         obs.join().expect("observer thread must not panic");
     });
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ssd_kv_swap_file_zero_ubc_mincore_and_concurrent_rmw_hygiene() {
+    use mlx_core::models::qwen4_exp::ssd_kv::{
+        TEST_SWAP_IO_ALIGN, TestAlignedSwapBuf, TestSwapFile,
+    };
+    use std::fs::OpenOptions;
+    use std::os::unix::io::AsRawFd;
+    use uuid::Uuid;
+
+    fn count_resident_pages_fd(fd: std::os::unix::io::RawFd, len: usize) -> (usize, usize) {
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let n_pages = len.div_ceil(page_size);
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED, "mmap failed");
+        let mut vec = vec![0u8; n_pages];
+        let rc = unsafe { libc::mincore(ptr, len, vec.as_mut_ptr() as *mut libc::c_char) };
+        assert_eq!(rc, 0, "mincore failed");
+        unsafe {
+            libc::munmap(ptr, len);
+        }
+        (vec.iter().filter(|&&b| (b & 1) != 0).count(), n_pages)
+    }
+
+    // 1. Write 64 packed 4,160-byte records individually (exercising partial
+    //    16 KiB head/tail RMW on shared pages) + read all 64 back -> 0 UBC pages!
+    let swap = Arc::new(TestSwapFile::create(1, 64, 4).expect("SwapFile::create"));
+    assert_eq!(
+        swap.index_area_base() % (TEST_SWAP_IO_ALIGN as u64),
+        0,
+        "index_area_base must be 16 KiB-aligned"
+    );
+    let mut scratch = TestAlignedSwapBuf::new();
+    for b in 0..64u32 {
+        let rec = make_tagged_record(0, b, 11);
+        let off = swap.kv_offset(0, b);
+        swap.write_all_at_with_buf(off, &rec, &mut scratch)
+            .expect("aligned swap write");
+    }
+    // Verify bit-exact read back via aligned scratch.
+    for b in 0..64u32 {
+        let expected = make_tagged_record(0, b, 11);
+        let off = swap.kv_offset(0, b);
+        let got = swap
+            .read_exact_at_aligned(off, SSD_KV_RECORD_BYTES, &mut scratch)
+            .expect("aligned swap read");
+        assert_eq!(got, &expected[..], "block {b} mismatch after RMW");
+    }
+    let swap_len = swap.file_len().expect("swap metadata") as usize;
+    assert_eq!(swap_len % TEST_SWAP_IO_ALIGN, 0);
+    let (swap_resident, swap_pages) = count_resident_pages_fd(swap.as_raw_fd(), swap_len);
+    assert_eq!(
+        swap_resident, 0,
+        "SwapFile F_NOCACHE aligned RMW + read must leave 0/{swap_pages} pages in UBC (got {swap_resident})"
+    );
+
+    // 2. Positive control: normal cached temp file write+read MUST populate UBC.
+    let ctrl_path = std::env::temp_dir().join(format!(
+        "ssd_kv_mincore_ctrl_{}_{}.tmp",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let mut ctrl = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&ctrl_path)
+            .unwrap();
+        let blob = vec![0x5Au8; swap_len];
+        ctrl.write_all(&blob).unwrap();
+        ctrl.seek(SeekFrom::Start(0)).unwrap();
+        let mut back = vec![0u8; swap_len];
+        ctrl.read_exact(&mut back).unwrap();
+        let (ctrl_res, ctrl_pages) = count_resident_pages_fd(ctrl.as_raw_fd(), swap_len);
+        assert!(
+            ctrl_res > 0,
+            "positive control cached file must populate UBC (got 0/{ctrl_pages})"
+        );
+    }
+    let _ = std::fs::remove_file(&ctrl_path);
+
+    // 3. Concurrent stress: writer thread updates odd blocks via WriteBehind
+    //    RMW while reader threads continuously read even sibling blocks
+    //    sharing the exact same 16 KiB pages!
+    let done = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        for r_id in 0..3usize {
+            let swap_r = Arc::clone(&swap);
+            let done_r = Arc::clone(&done);
+            scope.spawn(move || {
+                let mut r_scratch = TestAlignedSwapBuf::new();
+                let mut iter = 0usize;
+                while !done_r.load(Ordering::Acquire) || iter < 10 {
+                    for b in (0..64u32).step_by(2) {
+                        let expected = make_tagged_record(0, b, 11);
+                        let off = swap_r.kv_offset(0, b);
+                        let got = swap_r
+                            .read_exact_at_aligned(off, SSD_KV_RECORD_BYTES, &mut r_scratch)
+                            .expect("concurrent reader pread");
+                        assert_eq!(
+                            got,
+                            &expected[..],
+                            "reader {r_id} observed corruption on even block {b}"
+                        );
+                    }
+                    iter += 1;
+                }
+            });
+        }
+
+        let mut w_scratch = TestAlignedSwapBuf::new();
+        for round in 0..8u8 {
+            for b in (1..64u32).step_by(2) {
+                let rec = make_tagged_record(0, b, 100 + round);
+                let off = swap.kv_offset(0, b);
+                swap.write_all_at_with_buf(off, &rec, &mut w_scratch)
+                    .expect("concurrent writer RMW");
+            }
+        }
+        done.store(true, Ordering::Release);
+    });
+
+    // Verify final state of both even (untouched) and odd (round 7) blocks.
+    for b in 0..64u32 {
+        let tag = if b.is_multiple_of(2) { 11 } else { 107 };
+        let expected = make_tagged_record(0, b, tag);
+        let got = swap
+            .read_exact_at_aligned(swap.kv_offset(0, b), SSD_KV_RECORD_BYTES, &mut scratch)
+            .unwrap();
+        assert_eq!(got, &expected[..], "final mismatch on block {b}");
+    }
+    let (final_resident, _) = count_resident_pages_fd(swap.as_raw_fd(), swap_len);
+    assert_eq!(
+        final_resident, 0,
+        "SwapFile must remain 0-UBC after concurrent RMW stress (got {final_resident})"
+    );
+}

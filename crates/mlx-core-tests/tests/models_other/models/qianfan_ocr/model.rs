@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use napi::bindgen_prelude::{Error, Result, Uint8Array};
+use napi::bindgen_prelude::{Error, Uint8Array};
 use napi::threadsafe_function::ThreadsafeFunctionCallMode;
 use serde_json::Value;
 
@@ -70,7 +70,7 @@ mod stream_progress_tests {
     fn sender() -> (
         Arc<TurnProgress>,
         StreamSender,
-        tokio::sync::mpsc::Receiver<Result<ChatStreamChunk>>,
+        mlx_core::model_thread::StreamRx<ChatStreamChunk>,
     ) {
         let progress = Arc::new(TurnProgress::new());
         let (tx, rx) = stream_channel_with_progress(8, Arc::clone(&progress));
