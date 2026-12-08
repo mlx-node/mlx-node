@@ -379,6 +379,77 @@ describe('Cloudflare relay setup', () => {
     expect(rig.api.uploads).toHaveLength(1);
   });
 
+  it('redeploys over a Worker deleted in Cloudflare with the migration and the same keys, and over one still there without it', async () => {
+    const scripts = `/accounts/${FAKE_ACCOUNT.id}/workers/scripts/${SCRIPT}`;
+    const cases = [
+      { via: 'redeploy', worker: 'deleted' },
+      { via: 'retry', worker: 'deleted' },
+      { via: 'redeploy', worker: 'present' },
+    ] as const;
+    for (const { via, worker } of cases) {
+      const label = `${via}, ${worker}`;
+      const seed = seeded({ deployedVersion: via === 'redeploy' ? 'older' : RELAY_VERSION });
+      const rig = await startRig({ seed });
+      rig.api.subdomain = 'alice';
+      if (worker === 'present') rig.api.scripts.set(SCRIPT, true);
+      if (via === 'redeploy') {
+        rig.cf.sync();
+        await vi.waitFor(() => expect(rig.store.getCloudflareConfig()?.deployedVersion).toBe(RELAY_VERSION));
+      } else {
+        await rig.cf.retry();
+      }
+      const uploads = rig.api.uploads.map(({ withMigration, hostKeySha256, accessKeySha256 }) => ({
+        withMigration,
+        hostKeySha256,
+        accessKeySha256,
+      }));
+      const migration = worker === 'deleted';
+      const keys = { hostKeySha256: sha256(seed.secrets.hostKey), accessKeySha256: sha256(seed.secrets.accessKey) };
+      expect([label, uploads]).toEqual([label, [{ withMigration: migration, ...keys }]]);
+      const calls = rig.api.calls.map((call) => `${call.method} ${call.path}`).filter((call) => call.includes(scripts));
+      expect([label, calls]).toEqual([
+        label,
+        [`GET ${scripts}/settings`, `PUT ${scripts}`, `POST ${scripts}/subdomain`],
+      ]);
+      expect([label, rig.api.scripts.get(SCRIPT)]).toEqual([label, true]);
+      expect([label, rig.store.getCloudflareSecrets()]).toEqual([label, seed.secrets]);
+      await vi.waitFor(() =>
+        expect([label, rig.cf.getState()]).toMatchObject([label, { status: 'ready', error: null }]),
+      );
+      await rig.cf.dispose();
+    }
+  });
+
+  it('ends a redeploy whose check for the Worker gets no answer or a 5xx with that error, and uploads nothing', async () => {
+    const lookup = `GET /accounts/${FAKE_ACCOUNT.id}/workers/scripts/${SCRIPT}/settings`;
+    const cases = [
+      { via: 'redeploy', answer: 'none', error: 'Portato could not reach Cloudflare.' },
+      { via: 'retry', answer: '503', error: 'Cloudflare refused the request (HTTP 503).' },
+    ] as const;
+    for (const { via, answer, error } of cases) {
+      const label = `${via}, ${answer}`;
+      const seed = seeded({ deployedVersion: 'older' });
+      const rig = await startRig({ seed });
+      rig.api.subdomain = 'alice';
+      if (answer === 'none') rig.api.dropNext(lookup);
+      else rig.api.failNext(lookup, 503, []);
+      if (via === 'redeploy') {
+        rig.cf.sync();
+        await vi.waitFor(() => expect([label, rig.cf.getState().status]).toEqual([label, 'error']));
+      } else {
+        await expect(rig.cf.retry()).rejects.toThrow(error);
+      }
+      expect([label, rig.cf.getState()]).toMatchObject([label, { status: 'error', setUp: true, error }]);
+      expect([label, rig.api.calls.filter((call) => call.method === 'PUT' || call.method === 'DELETE')]).toEqual([
+        label,
+        [],
+      ]);
+      expect([label, rig.store.getCloudflareConfig()]).toEqual([label, seed.config]);
+      expect([label, rig.store.getCloudflareSecrets()]).toEqual([label, seed.secrets]);
+      await rig.cf.dispose();
+    }
+  });
+
   it('stops the redeploy when sharing turns off before it writes, and runs it again once sharing is back', async () => {
     for (const released of ['after sharing is back', 'while sharing is off'] as const) {
       const rig = await startRig({ seed: seeded({ deployedVersion: 'older' }) });
@@ -404,6 +475,35 @@ describe('Cloudflare relay setup', () => {
       await vi.waitFor(() => expect(rig.store.getCloudflareConfig()?.deployedVersion).toBe(RELAY_VERSION));
       expect(sharingAtUpload).toEqual([true]);
       expect(rig.api.calls.filter((call) => call.path.startsWith('/accounts?'))).toHaveLength(2);
+    }
+  });
+
+  it('uploads nothing when sharing turns off or quit begins while the redeploy checks the Worker is still there', async () => {
+    const scripts = `/accounts/${FAKE_ACCOUNT.id}/workers/scripts/${SCRIPT}`;
+    for (const stop of ['sharing off', 'quit'] as const) {
+      const rig = await startRig({ seed: seeded({ deployedVersion: 'older' }) });
+      rig.api.subdomain = 'alice';
+      rig.api.scripts.set(SCRIPT, true);
+      const sharingAtUpload: boolean[] = [];
+      rig.api.onUpload = () => {
+        sharingAtUpload.push(rig.sharing.on);
+      };
+      const lookup = rig.api.holdNext(`GET ${scripts}/settings`);
+      rig.cf.sync();
+      await lookup.reached;
+      if (stop === 'sharing off') {
+        rig.sharing.on = false;
+        rig.cf.sync();
+      } else {
+        rig.cf.beginQuit();
+      }
+      lookup.release();
+      await settle();
+
+      expect([stop, sharingAtUpload]).toEqual([stop, []]);
+      expect([stop, rig.api.calls.filter((call) => call.method === 'PUT')]).toEqual([stop, []]);
+      expect([stop, rig.store.getCloudflareConfig()?.deployedVersion]).toEqual([stop, 'older']);
+      await rig.cf.dispose();
     }
   });
 

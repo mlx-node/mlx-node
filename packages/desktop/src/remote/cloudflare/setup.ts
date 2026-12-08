@@ -628,15 +628,6 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     const scriptName = relayScriptName(hostId);
     const keys = previousSecrets ?? { hostKey: newRelayKey(), accessKey: newRelayKey() };
     const sameScript = previous !== null && previous.accountId === account.id && previous.scriptName === scriptName;
-    const upload = {
-      accountId: account.id,
-      scriptName,
-      source: RELAY_SOURCE,
-      compatibilityDate: RELAY_COMPATIBILITY_DATE,
-      hostKeySha256: sha256Hex(keys.hostKey),
-      accessKeySha256: sha256Hex(keys.accessKey),
-      withMigration: !(sameScript && previous.deployedVersion !== null),
-    };
     const deleteOnce = (): Promise<'removed' | 'try-again' | 'refused'> =>
       deleteRelayScript(api, account.id, scriptName).then(
         () => 'removed' as const,
@@ -669,10 +660,24 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     };
     // A stopped first setup deletes only a Worker it saw created, and names any other its upload may have reached.
     let createdHere = false;
+    let withMigration = true;
     if (!sameScript) {
       createdHere = !(await relayScriptExists(api, account.id, scriptName).catch(() => true));
       check();
+    } else if (previous.deployedVersion !== null) {
+      // A Worker deleted outside Portato comes back only with the migration that creates its Durable Object class.
+      withMigration = !(await relayScriptExists(api, account.id, scriptName));
+      check();
     }
+    const upload = {
+      accountId: account.id,
+      scriptName,
+      source: RELAY_SOURCE,
+      compatibilityDate: RELAY_COMPATIBILITY_DATE,
+      hostKeySha256: sha256Hex(keys.hostKey),
+      accessKeySha256: sha256Hex(keys.accessKey),
+      withMigration,
+    };
     try {
       try {
         await uploadRelayScript(api, upload);

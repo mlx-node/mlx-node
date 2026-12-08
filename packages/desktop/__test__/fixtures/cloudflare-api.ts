@@ -178,6 +178,8 @@ export function createFakeCloudflare(owned: { id: string; name: string } = FAKE_
           source: await module.text(),
         };
         if (upload.withMigration && fake.scripts.get(scriptName) === true) return failure(412, [10079]);
+        // Cloudflare refuses a binding to a Durable Object class no migration created.
+        if (!upload.withMigration && fake.scripts.get(scriptName) !== true) return failure(400, [10061]);
         fake.uploads.push(upload);
         fake.scripts.set(scriptName, upload.withMigration || fake.scripts.get(scriptName) === true);
         await fake.onUpload?.(upload);

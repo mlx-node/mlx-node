@@ -1790,9 +1790,12 @@ export class RemoteStore {
    * first, and each is read back only once its file is written: the same relay sent again after a failed write writes
    * what that write left out.
    *
-   * `current` is asked as the change starts and again as each of its file writes runs; once it says no, the change
-   * stops there and reports false. A set stopped after its key is written leaves that key without a URL, so the host
-   * reads as having no relay; the host's next set replaces the key and its next drop or removal deletes it.
+   * `current` is asked as the change starts, and again before and after each of its file writes; once it says no, the
+   * change stops there, leaves memory as it is and reports false. Bytes it wrote that memory never took stay on disk
+   * until that file is next written from memory, so whatever makes `current` say no must write both files after it
+   * (a pairing and a removal do). A set stopped after its key is taken leaves that key beside the URL the host had;
+   * with none, the host reads as having no relay. The host's next set replaces the key and its next drop or removal
+   * deletes it.
    */
   setHostRelay(hostId: string, relay: RelayEndpoint | null, current?: () => boolean): Promise<boolean> {
     const run = (): Promise<boolean> => this._applyHostRelay(hostId, relay, current ?? (() => true));
@@ -1839,6 +1842,7 @@ export class RemoteStore {
           return applies ? withKey(file) : file;
         },
         () => {
+          applies = applies && current();
           if (applies) this._secrets = withKey(this._secrets);
         },
       );
@@ -1852,6 +1856,7 @@ export class RemoteStore {
           return applies ? withUrl(file) : file;
         },
         () => {
+          applies = applies && current();
           const live = this._config.savedHosts.find((entry) => entry.hostId === hostId);
           if (!applies || live === undefined) return;
           if (url === null) delete live.relay;

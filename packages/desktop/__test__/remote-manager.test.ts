@@ -56,7 +56,7 @@ import {
 } from '../src/remote/mdns.js';
 import { createPqTlsServerOptions, loadOrCreateHostIdentity, PQ_TLS_GROUP } from '../src/remote/pq-tls.js';
 import { newRelayKey, type RelayEndpoint } from '../src/remote/relay/address.js';
-import { connectRelaySocket, type RelaySocketConnector } from '../src/remote/relay/connect.js';
+import { connectRelaySocket, RelayConnectError, type RelaySocketConnector } from '../src/remote/relay/connect.js';
 import { connectDirectTcp } from '../src/remote/relay/dialer.js';
 import {
   atomicWritePrivateFile,
@@ -5522,6 +5522,136 @@ describe('RemoteManager: through Cloudflare', () => {
     const none = await lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode: deadCode } });
     expect(none).toEqual({ ok: false, code: 'E_UNAVAILABLE', status: 503, message: 'getaddrinfo ENOTFOUND relay' });
     expect(tries.map(([host]) => host)).toEqual([dead, dead]);
+  });
+
+  it("gives each address an equal share of the time its relay left, and shows the relay's error once that time is gone", async () => {
+    const silent = ['192.0.2.1', '192.0.2.2', '192.0.2.3', '192.0.2.4'];
+    const live = '127.0.0.1';
+    const liveConnectMs = 2_000;
+    const relayError = 'Relay connection timed out after 5000 ms';
+    let timed = false;
+    let answered = false;
+    const tries: Array<[string, number]> = [];
+    const lan = await pairOnLan({
+      pairTimeoutMs: 5_000,
+      maxPairBudgetMs: 25_000,
+      relayConnectSocket: () => {
+        if (timed) vi.setSystemTime(Date.now() + 5_000);
+        return Promise.reject(new RelayConnectError('network', relayError));
+      },
+      connectDirect: (host, port, timeoutMs, signal) => {
+        if (!timed) return connectDirectTcp(host, port, timeoutMs, signal);
+        tries.push([host, timeoutMs]);
+        if (host === live && (answered || timeoutMs > liveConnectMs)) {
+          if (!answered) vi.setSystemTime(Date.now() + liveConnectMs);
+          answered = true;
+          return connectDirectTcp(host, port, timeoutMs, signal);
+        }
+        vi.setSystemTime(Date.now() + timeoutMs);
+        return Promise.reject(new Error(`Direct connection timed out after ${String(timeoutMs)} ms`));
+      },
+    });
+    await lan.turnOnCloudflare();
+    const allSilentCode = await codeWith(lan, silent, true);
+    const lastLiveCode = await codeWith(lan, [...silent.slice(0, 3), live], true);
+    const paths: string[] = [];
+    pairs.edit = (result) => {
+      paths.push(result.path);
+      return result;
+    };
+    cleanups.push(() => {
+      pairs.edit = null;
+    });
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    timed = true;
+    const paired = await lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode: lastLiveCode } });
+    const pairedTries = tries.splice(0, tries.length);
+    const none = await lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode: allSilentCode } });
+    timed = false;
+    vi.useRealTimers();
+
+    expect(paired).toMatchObject({ ok: true });
+    expect((paired as { ok: true; body: SavedRemoteHost }).body.host).toBe(live);
+    expect(paths).toEqual(['direct']);
+    const [s1, s2, s3, s4] = silent as [string, string, string, string];
+    // 25 s - 4 probes of 1.5 s - 5 s of relay = 14 s, a quarter each; the pair request takes what the connect left.
+    expect(pairedTries).toEqual([
+      [s1, 1_500],
+      [s2, 1_500],
+      [s3, 1_500],
+      [live, 1_500],
+      [s1, 3_500],
+      [s2, 3_500],
+      [s3, 3_500],
+      [live, 3_500],
+      [live, 1_500],
+    ]);
+    expect(none).toEqual({ ok: false, code: 'E_TIMEOUT', status: 504, message: relayError });
+    expect(tries).toEqual([
+      [s1, 1_500],
+      [s2, 1_500],
+      [s3, 1_500],
+      [s4, 1_500],
+      [s1, 3_500],
+      [s2, 3_500],
+      [s3, 3_500],
+      [s4, 3_500],
+    ]);
+  });
+
+  it('gives the time addresses that fail at once leave to a slow address when its relay cannot be reached', async () => {
+    const live = '127.0.0.1';
+    const unreachable = Array.from({ length: 7 }, (_, i) => `192.0.2.${String(i + 1)}`);
+    const liveConnectMs = 3_500;
+    let timed = false;
+    let answered = false;
+    const tries: Array<[string, number]> = [];
+    const lan = await pairOnLan({
+      pairTimeoutMs: 5_000,
+      maxPairBudgetMs: 25_000,
+      relayConnectSocket: () => Promise.reject(new Error('getaddrinfo ENOTFOUND relay')),
+      connectDirect: (host, port, timeoutMs, signal) => {
+        if (!timed) return connectDirectTcp(host, port, timeoutMs, signal);
+        tries.push([host, timeoutMs]);
+        if (host !== live) return Promise.reject(new Error('No route to host'));
+        if (answered || timeoutMs >= liveConnectMs) {
+          if (!answered) vi.setSystemTime(Date.now() + liveConnectMs);
+          answered = true;
+          return connectDirectTcp(host, port, timeoutMs, signal);
+        }
+        vi.setSystemTime(Date.now() + timeoutMs);
+        return Promise.reject(new Error(`Direct connection timed out after ${String(timeoutMs)} ms`));
+      },
+    });
+    await lan.turnOnCloudflare();
+    const pairingCode = await codeWith(lan, [live, ...unreachable], true);
+    const paths: string[] = [];
+    pairs.edit = (result) => {
+      paths.push(result.path);
+      return result;
+    };
+    cleanups.push(() => {
+      pairs.edit = null;
+    });
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    timed = true;
+    const res = await lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode } });
+    timed = false;
+    vi.useRealTimers();
+
+    expect(res).toMatchObject({ ok: true });
+    expect((res as { ok: true; body: SavedRemoteHost }).body.host).toBe(live);
+    expect(paths).toEqual(['direct']);
+    // 25 s - the 1.5 s probe of the slow address = 23.5 s, split over the addresses still to try, quickest first.
+    expect(tries).toEqual([
+      [live, 1_500],
+      ...unreachable.map((addr): [string, number] => [addr, 1_500]),
+      ...unreachable.map((addr, i): [string, number] => [addr, Math.min(5_000, Math.ceil(23_500 / (8 - i)))]),
+      [live, 5_000],
+      [live, 1_500],
+    ]);
   });
 
   it('sets up the relay, pairs with a Cloudflare address, and runs both modes through it', async () => {

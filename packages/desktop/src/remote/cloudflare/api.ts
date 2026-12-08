@@ -314,7 +314,7 @@ export interface RelayUpload {
   compatibilityDate: string;
   hostKeySha256: string;
   accessKeySha256: string;
-  /** Only on the first deploy: resending a migration Cloudflare already applied fails (HTTP 412, code 10079). */
+  /** Only when the account has no such script: resending an applied migration fails (HTTP 412, code 10079). */
   withMigration: boolean;
 }
 

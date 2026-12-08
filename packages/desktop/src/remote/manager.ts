@@ -2380,7 +2380,9 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       }
 
       // Each address alone first, the relay once after: an address the relay stood in for is not known to work here.
-      // A handshake an address fails says only that it is not the host; a failed relay leaves each address the rest.
+      // A handshake an address fails says only that it is not the host; a failed relay leaves each address an equal
+      // share of the time left, quickest to fail alone first so the time those do not use goes to slow ones, and its
+      // error is the one shown.
       const tries: Array<{ addr: string; via: RemoteRoute }> = listed.map((addr) => ({
         addr,
         via: codeRelay === null ? routeVia(null) : probeVia,
@@ -2391,6 +2393,12 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       let pairResult: PairCompletionResult | null = null;
       let lastError: unknown = null;
       let relayError: unknown = null;
+      let retriesLeft = 0;
+      const failedIn = new Map<string, number>();
+      const timedOut = (): ApiResponse =>
+        relayError !== null
+          ? mapPairingError(relayError)
+          : failResponse('E_TIMEOUT', `Pairing timed out after ${String(totalBudgetMs)} ms.`);
 
       for (const { addr, via } of tries) {
         if (disposed) {
@@ -2398,8 +2406,11 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         }
         const remaining = deadline - Date.now();
         if (remaining <= 0) {
-          return failResponse('E_TIMEOUT', `Pairing timed out after ${String(totalBudgetMs)} ms.`);
+          return timedOut();
         }
+        const share = retriesLeft > 0 ? Math.ceil(remaining / retriesLeft) : remaining;
+        if (retriesLeft > 0) retriesLeft -= 1;
+        const startedAt = Date.now();
         try {
           const labels = getDeviceLabels();
           pairResult = await pairWithRemoteHost({
@@ -2412,23 +2423,26 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
             expectedShortCode: parsed.shortCode,
             expectedHostId: parsed.hostId,
             expectedFingerprint256: parsed.certFingerprint256,
-            timeoutMs: Math.min(pairTimeoutMs, remaining),
+            timeoutMs: Math.min(pairTimeoutMs, share),
             via,
           });
           matchedAddress = addr.length > 0 ? addr : (listed[0] ?? '');
           break;
         } catch (err) {
           lastError = relayError ?? err;
+          failedIn.set(addr, Date.now() - startedAt);
           if (codeRelay !== null && via.relay === null && err instanceof PqTlsDialError) continue;
           if (isSecurityOrProtocolPairingError(err)) {
             return mapPairingError(err);
           }
           if (Date.now() >= deadline) {
-            return failResponse('E_TIMEOUT', `Pairing timed out after ${String(totalBudgetMs)} ms.`);
+            return timedOut();
           }
           if (via.relay !== null) {
             relayError = err;
-            tries.push(...listed.map((again) => ({ addr: again, via: routeVia(null) })));
+            retriesLeft = listed.length;
+            const quickestFirst = [...listed].sort((a, b) => (failedIn.get(a) ?? 0) - (failedIn.get(b) ?? 0));
+            tries.push(...quickestFirst.map((again) => ({ addr: again, via: routeVia(null) })));
           }
         }
       }

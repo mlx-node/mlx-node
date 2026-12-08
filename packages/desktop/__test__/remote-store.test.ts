@@ -286,11 +286,14 @@ describe('RemoteStore.setHostRelay', () => {
       expect([later, reopened.getSavedHost(HOST_ID)?.relay]).toEqual([later, undefined]);
       expect([later, reopened.getHostRelay(HOST_ID)]).toEqual([later, null]);
       expect([later, applied]).toEqual([later, false]);
-      expect([later, await relayKeyIds(disk)]).toEqual([later, [HOST_ID]]);
+      expect([later, await relayKeyIds(disk)]).toEqual([later, []]);
 
       const current = pairing;
       const next = later === 'set' ? { url: NEW_URL, accessKey: newRelayKey() } : null;
-      expect([later, await disk.store.setHostRelay(HOST_ID, next, () => pairing === current)]).toEqual([later, true]);
+      expect([later, await disk.store.setHostRelay(HOST_ID, next, () => pairing === current)]).toEqual([
+        later,
+        next !== null,
+      ]);
       await expectRelay(disk, next);
       expect([later, await relayKeyIds(disk)]).toEqual([later, next === null ? [] : [HOST_ID]]);
     }
@@ -335,6 +338,56 @@ describe('RemoteStore.setHostRelay', () => {
     const reopened = await disk.reopen();
     expect(reopened.getSavedHost(HOST_ID)?.relay).toBeUndefined();
     expect(reopened.getHostRelay(HOST_ID)).toBeNull();
+  });
+
+  it('leaves a host paired again as the pairing saved it, in memory and on disk, when a relay change stops being current while its own write is on the way to disk', async () => {
+    const cases = [
+      { change: 'drop', held: 'config.json', again: 'pair' },
+      { change: 'drop', held: 'config.json', again: 'forget, then pair' },
+      { change: 'set', held: 'secrets.json', again: 'pair' },
+      { change: 'set', held: 'secrets.json', again: 'forget, then pair' },
+      { change: 'set', held: 'config.json', again: 'pair' },
+      { change: 'set', held: 'config.json', again: 'forget, then pair' },
+    ] as const;
+    for (const { change, held: file, again } of cases) {
+      const label = `${change} with its ${file} write held, ${again}`;
+      const disk = await openDisk();
+      const before = { url: OLD_URL, accessKey: newRelayKey() };
+      expect(await disk.store.setHostRelay(HOST_ID, before)).toBe(true);
+      const sent = change === 'set' ? { url: NEW_URL, accessKey: newRelayKey() } : null;
+      let pairing = 1;
+      const held = disk.holdNext(file);
+      const stale = disk.store.setHostRelay(HOST_ID, sent, () => pairing === 1);
+      await held.reached;
+
+      const steps: Array<Promise<unknown>> = [];
+      const { relay: _left, ...bare } = disk.store.getSavedHost(HOST_ID)!;
+      if (again === 'pair') {
+        pairing += 1;
+        steps.push(disk.store.upsertSavedHost(disk.store.getSavedHost(HOST_ID)!, 'device-token-2'));
+      } else {
+        pairing += 1;
+        steps.push(disk.store.removeSavedHost(HOST_ID));
+        pairing += 1;
+        steps.push(disk.store.upsertSavedHost(bare, 'device-token-2'));
+      }
+      held.release();
+      const [applied] = await Promise.all([stale, ...steps]);
+      await disk.store.flush();
+
+      // A key written before the pairing is the host's key when the pairing keeps its relay.
+      const keyBeforePairing = file === 'config.json' && sent !== null ? sent : before;
+      const want =
+        again === 'pair'
+          ? { marker: { url: OLD_URL }, relay: keyBeforePairing, keys: [HOST_ID] }
+          : { marker: undefined, relay: null, keys: [] };
+      expect([label, applied]).toEqual([label, false]);
+      for (const store of [disk.store, await disk.reopen()]) {
+        expect([label, store.getSavedHost(HOST_ID)?.relay]).toEqual([label, want.marker]);
+        expect([label, store.getHostRelay(HOST_ID)]).toEqual([label, want.relay]);
+      }
+      expect([label, await relayKeyIds(disk)]).toEqual([label, want.keys]);
+    }
   });
 
   it('writes no key for a change that stops being current while its key write waits behind another write', async () => {
