@@ -286,6 +286,9 @@ const LINE_ROLES = new Set([
 /** The `reason:` of a real key held back; the host's `BROWSER_ERROR_REASONS['not-clickable']` holds the same words. */
 export const KEY_ELSEWHERE_REASON = "the focus may be in another site's frame";
 
+/** The `reason:` of a click held back because Chromium's hit test found a node this world cannot reach. */
+export const CLICK_ELSEWHERE_REASON = "the click would land in another site's frame";
+
 /** The `reason:` of a covered target, written the way the Control Panel reads it back. */
 export function coveredText(ref: number, role: string, name: string): string {
   const clean = cleanName(name);
@@ -852,6 +855,48 @@ export function createDriver(deps: DriverDeps): Driver {
     };
   }
 
+  /**
+   * Where a press at `at` lands, as Chromium's own hit test finds it: past closed shadow roots, whose frames the page
+   * agent cannot see. That node goes back to the page agent to be checked as a hit of the target; the press goes to
+   * the spot tested, under half a pixel from `at`, since the hit test takes whole document pixels. Null when the node
+   * is in a document this world cannot reach (another site's frame).
+   */
+  async function landing(ref: number, at: { x: number; y: number }, control: OpControl): Promise<PointResult | null> {
+    const current = world;
+    if (current === null) return null;
+    const metrics = await send<{ cssLayoutViewport: { pageX: number; pageY: number } }>('Page.getLayoutMetrics');
+    const scrolled = metrics.cssLayoutViewport;
+    const docX = Math.round(at.x + scrolled.pageX);
+    const docY = Math.round(at.y + scrolled.pageY);
+    const found = await send<{ backendNodeId: number }>('DOM.getNodeForLocation', {
+      x: docX,
+      y: docY,
+      includeUserAgentShadowDOM: false,
+    });
+    const resolved = await send<{ object?: { objectId?: string } }>('DOM.resolveNode', {
+      backendNodeId: found.backendNodeId,
+      executionContextId: current.context,
+    }).catch(() => null);
+    const objectId = resolved?.object?.objectId;
+    if (objectId === undefined) return null;
+    try {
+      const x = docX - scrolled.pageX;
+      const y = docY - scrolled.pageY;
+      const result = await send<EvalResult>('Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration: 'function (ref, x, y, next) { return __mlx.hits(ref, x, y, next, this); }',
+        arguments: [{ value: ref }, { value: x }, { value: y }, { value: control.next }],
+        returnByValue: true,
+      });
+      const point = result.result?.value as PointResult | undefined;
+      if (result.exceptionDetails !== undefined || point === undefined) throw new Error('the hit check failed');
+      control.next = Math.max(control.next, point.next);
+      return point;
+    } finally {
+      void send('Runtime.releaseObject', { objectId }).catch(() => undefined);
+    }
+  }
+
   /** The reply for a point that does not hit its target. */
   function missed(point: Exclude<PointResult, { ok: true }>, from: Before, control: OpControl) {
     if (point.error === 'gone') return failWithList('stale-ref', null, from, control);
@@ -907,17 +952,25 @@ export function createDriver(deps: DriverDeps): Driver {
     const info = await call<{ visibility: string }>('__mlx.info()');
     let why = recheck(hold, control);
     if (why !== null) return refuse(why);
-    const mouse = { x: aimed.x, y: aimed.y, button: 'left', clickCount: 1 };
+    const spot = { x: Math.round(aimed.x), y: Math.round(aimed.y) };
     // A hidden guest never answers a mouse move; press and release still land.
-    if (info.visibility !== 'hidden') await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...mouse });
-    const last = await call<PointResult>(`__mlx.hits(${ref}, ${aimed.x}, ${aimed.y}, ${control.next})`);
-    control.next = Math.max(control.next, last.next);
+    if (info.visibility !== 'hidden') {
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...spot, button: 'left', clickCount: 1 });
+    }
+    const seen = await call<PointResult>(`__mlx.hits(${ref}, ${spot.x}, ${spot.y}, ${control.next})`);
+    control.next = Math.max(control.next, seen.next);
+    const last = seen.ok ? await landing(ref, spot, control) : seen;
     why = recheck(hold, control);
     if (why !== null) return refuse(why);
+    if (last === null) {
+      hideHighlight();
+      return failWithList('not-clickable', CLICK_ELSEWHERE_REASON, from, control);
+    }
     if (!last.ok) {
       hideHighlight();
       return missed(last, from, control);
     }
+    const mouse = { x: last.x, y: last.y, button: 'left', clickCount: 1 };
     acted(control);
     const acked = await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...mouse }).then(
       () => true,

@@ -81,8 +81,11 @@ export interface PageAgent {
   point(ref: number, next: number, revealed?: boolean): PointResult;
   /** Scrolls the target to the middle of the view: a page write. False when the ref is gone. */
   reveal(ref: number): boolean;
-  /** As {@link point} at a point it gave: the target is still the element there. */
-  hits(ref: number, x: number, y: number, next: number): PointResult;
+  /**
+   * As {@link point} at a point it gave: the target is still the element there. `node`: the element Chromium's own hit
+   * test found there, past closed shadow roots this world cannot enter.
+   */
+  hits(ref: number, x: number, y: number, next: number, node?: Node): PointResult;
   type(ref: number, text: string): TypeResult;
   pageKey(key: PageKey): { done: 'focus' | 'submit' | 'keys' };
   /**
@@ -938,8 +941,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return pointAt(el, target, (left + right) / 2, (top + bottom) / 2);
   }
 
-  function pointAt(el: Element, target: Target, x: number, y: number): PointResult {
-    const hit = deepHit(x, y);
+  function pointAt(el: Element, target: Target, x: number, y: number, hit = deepHit(x, y)): PointResult {
     if (hit === null) return { ok: false, error: 'hidden', target, next };
     // A click there goes into the frame's own document, maybe another site's, even when the frame is inside the target.
     const opaque = OPAQUE_TAGS.has(hit.localName);
@@ -956,13 +958,14 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return true;
   }
 
-  function hits(ref: number, x: number, y: number, start: number): PointResult {
+  function hits(ref: number, x: number, y: number, start: number, node?: Node): PointResult {
     next = Math.max(next, start);
     const el = find(ref);
     if (el === null) return { ok: false, error: 'gone', next };
     const target = targetOf(el);
     if (isDisabled(el)) return { ok: false, error: 'disabled', target, next };
-    return pointAt(el, target, x, y);
+    if (node === undefined) return pointAt(el, target, x, y);
+    return pointAt(el, target, x, y, node.nodeType === 1 ? (node as Element) : up(node));
   }
 
   function fire(el: Element, type: 'input' | 'change', textValue: string | null): void {
