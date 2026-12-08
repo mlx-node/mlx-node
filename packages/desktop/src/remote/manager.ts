@@ -989,6 +989,16 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   const hostNamePings = new Set<string>();
   /** Hosts asked again while their ping was in flight: that ping may have started before the link came back. */
   const hostNamePingsAgain = new Set<string>();
+  /** Moves when a pairing writes a saved host or it is forgotten: a reply to a ping sent before must not change it. */
+  const hostPairings = new Map<string, number>();
+  const pairingOf = (hostId: string): number => hostPairings.get(hostId) ?? 0;
+  const nextPairing = (hostId: string): number => {
+    const next = pairingOf(hostId) + 1;
+    hostPairings.set(hostId, next);
+    return next;
+  };
+  /** The pairing a ping last set a host's relay under: that reply is newer than the pairing's own relay. */
+  const hostRelayPings = new Map<string, number>();
 
   let activeMode: ActiveConnectionMode = 'local';
   let activeStatus: RemoteConnectionStatus = 'disconnected';
@@ -1657,14 +1667,19 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     activeLocalProxyUrl = null;
   };
 
-  const followHostReply = async (hostId: string, reply: RemotePingResponse): Promise<void> => {
-    if (disposed || store === null || reply.hostId !== hostId) return;
+  const followHostReply = async (hostId: string, pairing: number, reply: RemotePingResponse): Promise<void> => {
+    if (disposed || store === null || reply.hostId !== hostId || pairingOf(hostId) !== pairing) return;
     const before = store.getSavedHost(hostId)?.name;
     await store.renameSavedHost(hostId, reply.name).catch(() => false);
-    const relayChanged =
-      reply.relay !== undefined && (await store.setHostRelay(hostId, reply.relay).catch(() => false));
+    let relayChanged = false;
+    if (reply.relay !== undefined && pairingOf(hostId) === pairing) {
+      hostRelayPings.set(hostId, pairing);
+      relayChanged = await store.setHostRelay(hostId, reply.relay).catch(() => false);
+    }
     const kindChanged =
-      reply.deviceKind !== undefined && (await store.setHostDeviceKind(hostId, reply.deviceKind).catch(() => false));
+      reply.deviceKind !== undefined &&
+      pairingOf(hostId) === pairing &&
+      (await store.setHostDeviceKind(hostId, reply.deviceKind).catch(() => false));
     const name = store.getSavedHost(hostId)?.name;
     if (disposed || name === undefined || (name === before && !relayChanged && !kindChanged)) return;
     if (activeHostId === hostId) activeHostName = name;
@@ -1676,6 +1691,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     const saved = store.getSavedHost(hostId);
     const token = store.getHostToken(hostId);
     if (saved?.kind !== 'portato' || saved.certFingerprint256 === undefined || token === null) return null;
+    const pairing = pairingOf(hostId);
     return pingRemoteHost({
       host: saved.host,
       port: saved.port,
@@ -1684,7 +1700,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       labels: getDeviceLabels(),
       timeoutMs: pairTimeoutMs,
       via: routeFor(hostId),
-    }).then((reply) => followHostReply(hostId, reply));
+    }).then((reply) => followHostReply(hostId, pairing, reply));
   };
 
   const refreshSavedHostName = (hostId: string): void => {
@@ -2403,9 +2419,12 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         ...(existing?.relay !== undefined ? { relay: existing.relay } : {}),
       };
 
+      const pairing = nextPairing(savedHost.hostId);
       await store.upsertSavedHost(savedHost, pairResult.deviceToken);
-      const pairedRelay = pairResult.relay ?? codeRelay;
-      if (pairedRelay !== null || pairResult.relay === null) await store.setHostRelay(savedHost.hostId, pairedRelay);
+      const pairedRelay = pairResult.relay === undefined ? codeRelay : pairResult.relay;
+      if ((pairedRelay !== null || pairResult.relay === null) && hostRelayPings.get(savedHost.hostId) !== pairing) {
+        await store.setHostRelay(savedHost.hostId, pairedRelay);
+      }
       emitState();
       return okResponse(store.getSavedHost(savedHost.hostId) ?? savedHost);
     }
@@ -2507,9 +2526,12 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       ...(existing?.relay !== undefined ? { relay: existing.relay } : {}),
     };
 
+    const pairing = nextPairing(savedHost.hostId);
     await store.upsertSavedHost(savedHost, pairResult.deviceToken);
-    const pairedRelay = pairResult.relay ?? relay;
-    if (pairedRelay !== null || pairResult.relay === null) await store.setHostRelay(savedHost.hostId, pairedRelay);
+    const pairedRelay = pairResult.relay === undefined ? relay : pairResult.relay;
+    if ((pairedRelay !== null || pairResult.relay === null) && hostRelayPings.get(savedHost.hostId) !== pairing) {
+      await store.setHostRelay(savedHost.hostId, pairedRelay);
+    }
     if (bound !== null && outgoingPair === bound) {
       bound.view.savedHostId = savedHost.hostId;
       setOutgoingPairStatus(bound, 'paired', null);
@@ -2877,6 +2899,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       disconnectPersistError = await disconnectToLocalInternal();
     }
 
+    nextPairing(trimmed);
     try {
       await store.removeSavedHost(trimmed);
     } catch (err) {
