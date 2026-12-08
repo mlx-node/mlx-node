@@ -89,6 +89,7 @@ function list(
     facts: over.facts ?? facts(),
     walk: w,
     prev: over.prev ?? null,
+    newSince: over.prev ?? null,
     offset: over.offset ?? 0,
     find: over.find ?? null,
     maxBytes: over.maxBytes ?? LIST_MAX_BYTES,
@@ -249,6 +250,7 @@ describe('browser format: the list', () => {
       }),
       walk: walk([c(1, 'Go')]),
       prev: walk([c(1, 'Go')]),
+      newSince: walk([c(1, 'Go')]),
       offset: 0,
       find: null,
       maxBytes: ACT_LIST_MAX_BYTES,
@@ -258,7 +260,7 @@ describe('browser format: the list', () => {
     expect(alerts.length).toBeGreaterThan(0);
     expect(alerts.length).toBeLessThan(8);
     expect(alerts[0]!.startsWith('alert "0')).toBe(true);
-    const error = errorText('stale-ref', null, { facts: facts(), walk: now, prev: null, offset: 0, find: null });
+    const error = errorText('stale-ref', null, { facts: facts(), walk: now, newSince: null, offset: 0, find: null });
     expect(bytes(error)).toBeLessThanOrEqual(ACT_LIST_MAX_BYTES);
     expect(parseBrowserResultText(error)).toMatchObject({ kind: 'error', code: 'stale-ref' });
   });
@@ -331,6 +333,7 @@ describe('browser format: changed', () => {
       }),
       walk: now,
       prev,
+      newSince: prev,
       offset: 0,
       find: null,
       maxBytes: ACT_LIST_MAX_BYTES,
@@ -390,6 +393,7 @@ describe('browser format: changed', () => {
       facts: facts(),
       walk: walk([]),
       prev: null,
+      newSince: null,
       offset: 0,
       find: null,
       maxBytes: ACT_LIST_MAX_BYTES,

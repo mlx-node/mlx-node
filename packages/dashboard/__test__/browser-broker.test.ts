@@ -37,6 +37,8 @@ import {
   type AgentTabRequest,
   type BrowserControl,
   type PageFacts,
+  type Walk,
+  type WalkItem,
 } from '../src/chat/browser/main-wire.js';
 import { formatErrorText, parseBrowserResultText } from '../src/chat/browser/result-text.js';
 import type { ChatMode } from '../src/chat/types.js';
@@ -386,6 +388,66 @@ describe('browser broker: keys and grants', () => {
     const stranger: BrowserCall = { tool: 'browser_open', url: 'https://stranger.example/#x' };
     s.allow(stranger);
     expect(parseBrowserResultText((await s.ask(stranger)).text)).toMatchObject({ code: 'blocked' });
+  });
+});
+
+describe('browser list paging', () => {
+  function control(ref: number, pos: 'v' | 'b'): WalkItem {
+    const name = `Item ${String(ref)} with a long enough name to fill the list quickly`;
+    return {
+      t: 'c',
+      ref,
+      role: 'button',
+      name,
+      hint: null,
+      states: [],
+      value: null,
+      options: null,
+      more: 0,
+      pos,
+      sec: 0,
+    };
+  }
+
+  function walk(refs: Array<[number, 'v' | 'b']>): Walk {
+    const items = refs.map(([ref, pos]) => control(ref, pos));
+    return { doc: 'dddddddddddddddd', vw: 1280, vh: 800, modal: null, cut: false, sections: [], items };
+  }
+
+  function refsOf(reply: BrokerReply): { refs: string[]; next: number | null } {
+    const parsed = parseBrowserResultText(reply.text);
+    if (parsed?.kind !== 'page') throw new Error(`not a page: ${reply.text}`);
+    const refs = parsed.lines.filter((l) => l.startsWith('[e')).map((l) => l.slice(1, l.indexOf(']')));
+    const at = parsed.part.indexOf('next offset ');
+    return { refs, next: at === -1 ? null : Number(parsed.part.slice(at + 'next offset '.length)) };
+  }
+
+  it('snapshot paging skip: an act that lists new controls first, then snapshots at its offsets, show every ref once', async () => {
+    const s = await setup();
+    const before: Array<[number, 'v' | 'b']> = [];
+    for (let ref = 1; ref <= 40; ref++) before.push([ref, 'v']);
+    for (let ref = 41; ref <= 80; ref++) before.push([ref, 'b']);
+    // Two controls appear late in document order, past the act list's cut.
+    const after = [...before.slice(0, 70), [81, 'b'], [82, 'b'], ...before.slice(70)] as Array<[number, 'v' | 'b']>;
+    let page = walk(before);
+    s.control.answer = (request) => ({ ...PAGE, walk: request.op.kind === 'click' ? walk(after) : page });
+    s.allow(SNAP);
+    refsOf(await s.ask(SNAP));
+    s.allow(CLICK);
+    const acted = refsOf(await s.ask(CLICK));
+    expect(acted.refs.slice(0, 2)).toEqual(['e81', 'e82']);
+    expect(acted.next).not.toBeNull();
+    page = walk(after);
+    const seen = [...acted.refs];
+    let next = acted.next;
+    while (next !== null) {
+      const more: BrowserCall = { tool: 'browser_snapshot', offset: next, find: null };
+      s.allow(more);
+      const part = refsOf(await s.ask(more));
+      seen.push(...part.refs);
+      next = part.next;
+    }
+    expect(seen.toSorted()).toEqual(after.map(([ref]) => `e${String(ref)}`).toSorted());
   });
 });
 

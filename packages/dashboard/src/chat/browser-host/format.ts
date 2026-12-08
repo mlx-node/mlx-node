@@ -1,8 +1,10 @@
 /**
  * MAIN's raw page facts and walk as the text the model reads. The list is ordered in groups (items new since the last
  * list of the same document, then visible, below and above the visible area), each in document order with a section
- * line where the section changes; paging and `find` run on that one ordered list. Each text is cut to whole lines under
- * its byte cap. Every line is written by the `result-text` writers, so a page name can never fake a ref or a head line.
+ * line where the section changes; paging and `find` run on that one ordered list. A later page of a list counts new
+ * items from the walk its first page did, so its offset points into the same order. Each text is cut to whole lines
+ * under its byte cap. Every line is written by the `result-text` writers, so a page name can never fake a ref or a head
+ * line.
  */
 
 import type { BrowserCall } from '../browser/args.js';
@@ -105,9 +107,9 @@ function itemLine(item: WalkItem, fresh: boolean): string {
   }
 }
 
-/** The items of the walk in list order; a control new since `prev` (same document) is listed once, under `new`. */
-function orderedEntries(walk: Walk, prev: Walk | null): Entry[] {
-  const seen = sameDocument(walk, prev) ? controlRefs(prev) : null;
+/** The items of the walk in list order; a control new since `since` (same document) is listed once, under `new`. */
+function orderedEntries(walk: Walk, since: Walk | null): Entry[] {
+  const seen = sameDocument(walk, since) ? controlRefs(since) : null;
   const isNew = (item: WalkItem): boolean => seen !== null && item.t === 'c' && !seen.has(item.ref);
   const entries: Entry[] = [];
   for (const item of walk.items) {
@@ -190,7 +192,8 @@ function fitCount(available: number, render: (count: number) => string, maxBytes
 
 export interface ListView {
   walk: Walk | null;
-  prev: Walk | null;
+  /** The walk new items count from: the last list, or for a later page the walk its first page counted from. */
+  newSince: Walk | null;
   offset: number;
   find: string | null;
 }
@@ -202,7 +205,7 @@ export interface ListView {
 function fitList(view: ListView, maxBytes: number, write: (part: BrowserPagePart, lines: string[]) => string): string {
   if (view.walk === null) return write({ kind: 'none' }, []);
   const walk = view.walk;
-  let entries = orderedEntries(walk, view.prev);
+  let entries = orderedEntries(walk, view.newSince);
   if (view.find !== null) {
     const words = splitWords(view.find);
     entries = entries.filter((e) => hasWords(e.line, words));
@@ -328,8 +331,10 @@ function dropEvents(changes: BrowserChange[]): BrowserChange[] | null {
   return isEvent ? changes.slice(0, last) : null;
 }
 
-/** BROWSER_PAGE of one result under `maxBytes`. */
-export function pageText(input: ListView & { did: BrowserDid; facts: PageFacts; maxBytes: number }): string {
+/** BROWSER_PAGE of one result under `maxBytes`; `prev`: the last list, for `changed:`. */
+export function pageText(
+  input: ListView & { did: BrowserDid; facts: PageFacts; prev: Walk | null; maxBytes: number },
+): string {
   let changed = pageChanges(input.facts, input.walk, input.prev);
   for (;;) {
     const changes = changed;

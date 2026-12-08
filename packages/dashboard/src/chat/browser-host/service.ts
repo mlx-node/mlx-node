@@ -82,6 +82,8 @@ export interface BrowserServiceOptions {
 interface TabView {
   mode: ChatMode;
   walk: Walk | null;
+  /** The walk the last list with no `find` counted its new items from; a snapshot past offset 0 counts from it too. */
+  newSince: Walk | null;
   refs: Map<number, RefInfo>;
   url: string | null;
   state: AgentTabState | null;
@@ -290,7 +292,7 @@ export class BrowserService implements BrowserSource {
   private tab(conv: string, mode: ChatMode): TabView {
     let tab = this.tabs.get(conv);
     if (tab === undefined) {
-      tab = { mode, walk: null, refs: new Map(), url: null, state: null, stateSeq: 0 };
+      tab = { mode, walk: null, newSince: null, refs: new Map(), url: null, state: null, stateSeq: 0 };
       this.tabs.set(conv, tab);
     }
     tab.mode = mode;
@@ -417,8 +419,11 @@ export class BrowserService implements BrowserSource {
     }
   }
 
-  /** Keeps the newest list, its ref names and the address; a new document starts the ref names over. */
-  private remember(tab: TabView, url: string, walk: Walk | null): void {
+  /**
+   * Keeps the newest list, what its new items counted from (a `find` list keeps the one before), its ref names and the
+   * address; a new document starts the ref names over.
+   */
+  private remember(tab: TabView, url: string, walk: Walk | null, list: { newSince: Walk | null; find: boolean }): void {
     tab.url = url;
     if (walk === null) return;
     if (tab.walk === null || tab.walk.doc !== walk.doc || tab.refs.size > REFS_KEPT_MAX) tab.refs.clear();
@@ -427,10 +432,12 @@ export class BrowserService implements BrowserSource {
       tab.refs.set(item.ref, { role: item.role, name: item.name, ...(item.options === null ? {} : { select: true }) });
     }
     tab.walk = walk;
+    if (!list.find) tab.newSince = list.newSince;
   }
 
   private forget(tab: TabView): void {
     tab.walk = null;
+    tab.newSince = null;
     tab.refs.clear();
     tab.url = null;
   }
@@ -453,8 +460,14 @@ export class BrowserService implements BrowserSource {
         tab.url = page.url;
         return textReply(formatErrorText(code, reply.reason));
       }
-      const text = errorText(code, reply.reason, { facts: page, walk: reply.walk, prev, offset: 0, find: null });
-      this.remember(tab, page.url, reply.walk);
+      const text = errorText(code, reply.reason, {
+        facts: page,
+        walk: reply.walk,
+        newSince: prev,
+        offset: 0,
+        find: null,
+      });
+      this.remember(tab, page.url, reply.walk, { newSince: prev, find: false });
       return textReply(text);
     }
     const facts = reply.page;
@@ -480,16 +493,20 @@ export class BrowserService implements BrowserSource {
       return textReply(read.text);
     }
     const did = didFor(call, facts, refs);
+    const offset = call.tool === 'browser_snapshot' ? call.offset : 0;
+    const find = call.tool === 'browser_snapshot' ? call.find : null;
+    const newSince = offset > 0 && find === null ? tab.newSince : prev;
     const text = pageText({
       did,
       facts,
       walk: reply.walk,
       prev,
-      offset: call.tool === 'browser_snapshot' ? call.offset : 0,
-      find: call.tool === 'browser_snapshot' ? call.find : null,
+      newSince,
+      offset,
+      find,
       maxBytes: listMaxBytes(call.tool),
     });
-    this.remember(tab, facts.url, reply.walk);
+    this.remember(tab, facts.url, reply.walk, { newSince, find: find !== null });
     return textReply(text);
   }
 }
