@@ -2634,6 +2634,49 @@ describe('P-2: the deadline of an op whose input went keeps that it may have gon
   });
 });
 
+describe("S2-1: the driver's own timeout says the step may have gone through once its input went", () => {
+  const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com' };
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+
+  it('S2-1: answers a click whose press lost its ack timeout, with the reason that the step was sent', async () => {
+    vi.useFakeTimers();
+    const { cdp, hold } = heldCdp();
+    hold((method, params) => method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed');
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(click, fakeControl({ next: 9 }));
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+  });
+
+  it('S2-1: answers a key whose key down lost its ack timeout, with the reason that the step was sent', async () => {
+    vi.useFakeTimers();
+    const { cdp, hold } = heldCdp();
+    hold((method, params) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown');
+    const keyDone = vi.fn();
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(press, fakeControl({ focus: async () => 'f-1', keyDone }));
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toEqual({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON, page: null, walk: null });
+    expect(keyDone).toHaveBeenCalledWith('f-1');
+  });
+
+  it('S2-1: answers timeout with no reason when the op timed out before its input went', async () => {
+    vi.useFakeTimers();
+    const { cdp, hold, was } = heldCdp();
+    hold(isInfo);
+    const acted = vi.fn();
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(click, fakeControl({ next: 9, acted }));
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toEqual({ ok: false, code: 'timeout', reason: null, page: null, walk: null });
+    expect(was('Input.dispatchMouseEvent', 'mousePressed')).toBe(false);
+    expect(acted).not.toHaveBeenCalled();
+    const late = await driver.run(open, fakeControl({ deadline: Date.now() - 1, acted }));
+    expect(late).toMatchObject({ ok: false, code: 'timeout', reason: null });
+    expect(acted).not.toHaveBeenCalled();
+  });
+});
+
 describe('an open past its budget starts no page', () => {
   /** A real driver over a fake debugger; it records each address it loads, and its setup waits for `setup`. */
   function loadingDriver(loads: string[], setup: Promise<void> | null = null): Driver {

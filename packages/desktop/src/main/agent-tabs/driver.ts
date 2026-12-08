@@ -308,7 +308,10 @@ export const KEY_ELSEWHERE_REASON = "the focus may be in another site's frame";
 /** The `reason:` of a click held back because Chromium's hit test found a node this world cannot reach. */
 export const CLICK_ELSEWHERE_REASON = "the click would land in another site's frame";
 
-/** The `reason:` of a `timeout` whose input went; the host's `BROWSER_ERROR_REASONS.timeout` holds the same words. */
+/**
+ * The `reason:` of every `timeout` whose input went, the driver's own or the op's deadline; the host's
+ * `BROWSER_ERROR_REASONS.timeout` holds the same words.
+ */
 export const SENT_TIMEOUT_REASON = 'the step was sent, so it may have gone through';
 
 /** The `reason:` of a covered target, written the way the Control Panel reads it back. */
@@ -1153,7 +1156,9 @@ export function createDriver(deps: DriverDeps): Driver {
         else reply = fail(error instanceof CdpTimeout ? 'timeout' : 'failed', null, null);
       }
       // Also the ways out that never ask the gate: blocked, load-failed, timeout, hidden.
-      return overtaken(from, control) ?? reply;
+      const end = overtaken(from, control) ?? reply;
+      if (end.ok || end.code !== 'timeout') return end;
+      return { ...end, reason: inputSent ? SENT_TIMEOUT_REASON : null };
     },
     overdue(control) {
       const late = opFrom === null ? null : overtaken(opFrom, control);
