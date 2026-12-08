@@ -34,6 +34,7 @@ import {
   netError,
   type OpControl,
   PAGE_CAPS,
+  PAGE_MOVED_REASON,
   SENT_TIMEOUT_REASON,
 } from '../src/main/agent-tabs/driver.js';
 import { KEY_TABLE, keyEvents, pageKeyOf, realKeyAllowed } from '../src/main/agent-tabs/keys.js';
@@ -1180,7 +1181,12 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
       win.document.body.appendChild(frame);
       over = frame as unknown as Element;
     };
-    return { driver, sent, hold, pressed, index, cover };
+    /** The page scrolls: every element moves in the viewport and stays at its document point. */
+    const scrollTo = (x: number, y: number): void => {
+      scroll.x = x;
+      scroll.y = y;
+    };
+    return { driver, sent, hold, pressed, index, cover, scrollTo };
   }
 
   async function clickPay(page: ReturnType<typeof shadowTarget>, over: Partial<OpControl> = {}) {
@@ -1263,16 +1269,40 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     });
   }
 
-  it('P-1: hit tests the point again as the last command before the press, and presses when it still finds the target', async () => {
+  it('P-1: page moved: does not press when the page scrolls while DOM.resolveNode is pending', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    const release = page.hold('DOM.resolveNode');
+    const pending = clickPay(page);
+    await vi.waitFor(() => expect(page.index('DOM.resolveNode')).not.toBe(-1));
+    page.scrollTo(0, 40);
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'not-clickable', reason: PAGE_MOVED_REASON });
+    expect(page.pressed()).toBe(false);
+  });
+
+  it('P-1: hit tests the point and reads the layout again as the last commands before the press, and presses when both still match', async () => {
     const page = shadowTarget(null, (_held, host) => host);
     expect(await clickPay(page)).toMatchObject({ ok: true });
     const pressAt = page.index('Input.dispatchMouseEvent', 'mousePressed');
     const before = page.sent.slice(0, pressAt).filter((s) => s.method !== 'Runtime.releaseObject');
-    expect(before.at(-1)).toEqual({
-      method: 'DOM.getNodeForLocation',
-      params: { x: 60, y: 20, includeUserAgentShadowDOM: false },
-    });
+    expect(before.slice(-2)).toEqual([
+      { method: 'DOM.getNodeForLocation', params: { x: 60, y: 20, includeUserAgentShadowDOM: false } },
+      { method: 'Page.getLayoutMetrics', params: {} },
+    ]);
     expect(page.sent.filter((s) => s.method === 'DOM.getNodeForLocation')).toHaveLength(2);
+  });
+
+  it('P-1: page moved: sends the last hit test and layout read together, with no answer between them', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    page.hold('DOM.getNodeForLocation')();
+    const release = page.hold('DOM.getNodeForLocation');
+    const pending = clickPay(page);
+    await vi.waitFor(() => expect(page.sent.filter((s) => s.method === 'DOM.getNodeForLocation')).toHaveLength(2));
+    const second = page.sent.findLastIndex((s) => s.method === 'DOM.getNodeForLocation');
+    await vi.waitFor(() => expect(page.sent[second + 1]?.method).toBe('Page.getLayoutMetrics'));
+    expect(page.pressed()).toBe(false);
+    release();
+    expect(await pending).toMatchObject({ ok: true });
   });
 });
 

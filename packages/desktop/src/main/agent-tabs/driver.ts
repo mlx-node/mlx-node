@@ -316,6 +316,9 @@ export const KEY_ELSEWHERE_REASON = "the focus may be in another site's frame";
 /** The `reason:` of a click held back because Chromium's hit test found a node this world cannot reach. */
 export const CLICK_ELSEWHERE_REASON = "the click would land in another site's frame";
 
+/** The `reason:` of a click held back because the page scrolled or resized while its point was checked. */
+export const PAGE_MOVED_REASON = 'the page moved';
+
 /**
  * The `reason:` of every `timeout` whose input went, the driver's own or the op's deadline; the host's
  * `BROWSER_ERROR_REASONS.timeout` holds the same words.
@@ -390,6 +393,36 @@ interface Hold {
   origin: string;
   doc: string;
   at: number;
+}
+
+interface Viewport {
+  pageX?: number;
+  pageY?: number;
+  clientWidth?: number;
+  clientHeight?: number;
+  scale?: number;
+}
+
+interface LayoutMetrics {
+  cssLayoutViewport: { pageX: number; pageY: number; clientWidth?: number; clientHeight?: number };
+  cssVisualViewport?: Viewport;
+}
+
+function sameViewport(a: Viewport | undefined, b: Viewport | undefined): boolean {
+  return (
+    a?.pageX === b?.pageX &&
+    a?.pageY === b?.pageY &&
+    a?.clientWidth === b?.clientWidth &&
+    a?.clientHeight === b?.clientHeight &&
+    a?.scale === b?.scale
+  );
+}
+
+/** The same document-to-viewport mapping: no scroll, resize or zoom between the two reads. */
+function sameView(a: LayoutMetrics, b: LayoutMetrics): boolean {
+  return (
+    sameViewport(a.cssLayoutViewport, b.cssLayoutViewport) && sameViewport(a.cssVisualViewport, b.cssVisualViewport)
+  );
 }
 
 interface Extra {
@@ -904,14 +937,19 @@ export function createDriver(deps: DriverDeps): Driver {
   /**
    * Where a press at `at` lands, as Chromium's own hit test finds it: past closed shadow roots, whose frames the page
    * agent cannot see. That node goes back to the page agent to be checked as a hit of the target; the press goes to
-   * the spot tested, under half a pixel from `at`, since the hit test takes whole document pixels. Null when the node
-   * is in a document this world cannot reach (another site's frame), or when a second hit test, the last command
-   * before the press, no longer finds the node checked.
+   * the spot tested, under half a pixel from `at`, since the hit test takes whole document pixels. A reason when the
+   * node is in a document this world cannot reach (another site's frame), or when the last commands before the press,
+   * a second hit test and a second layout read sent together, no longer find the node checked or find the page
+   * scrolled or resized: the hit test takes document pixels, the press viewport pixels.
    */
-  async function landing(ref: number, at: { x: number; y: number }, control: OpControl): Promise<PointResult | null> {
+  async function landing(
+    ref: number,
+    at: { x: number; y: number },
+    control: OpControl,
+  ): Promise<PointResult | typeof CLICK_ELSEWHERE_REASON | typeof PAGE_MOVED_REASON> {
     const current = world;
-    if (current === null) return null;
-    const metrics = await send<{ cssLayoutViewport: { pageX: number; pageY: number } }>('Page.getLayoutMetrics');
+    if (current === null) return CLICK_ELSEWHERE_REASON;
+    const metrics = await send<LayoutMetrics>('Page.getLayoutMetrics');
     const scrolled = metrics.cssLayoutViewport;
     const docX = Math.round(at.x + scrolled.pageX);
     const docY = Math.round(at.y + scrolled.pageY);
@@ -922,7 +960,7 @@ export function createDriver(deps: DriverDeps): Driver {
       executionContextId: current.context,
     }).catch(() => null);
     const objectId = resolved?.object?.objectId;
-    if (objectId === undefined) return null;
+    if (objectId === undefined) return CLICK_ELSEWHERE_REASON;
     let point: PointResult;
     try {
       const x = docX - scrolled.pageX;
@@ -942,9 +980,13 @@ export function createDriver(deps: DriverDeps): Driver {
     }
     if (!point.ok) return point;
     // Chromium routes the press by coordinates: another site's frame that moved over the spot during the check above
-    // would take it.
-    const again = await send<{ backendNodeId: number; frameId?: string }>('DOM.getNodeForLocation', spot);
-    return again.backendNodeId === found.backendNodeId && again.frameId === found.frameId ? point : null;
+    // would take it. Sent together, so no answer's round trip lies between the two reads.
+    const [again, still] = await Promise.all([
+      send<{ backendNodeId: number; frameId?: string }>('DOM.getNodeForLocation', spot),
+      send<LayoutMetrics>('Page.getLayoutMetrics'),
+    ]);
+    if (again.backendNodeId !== found.backendNodeId || again.frameId !== found.frameId) return CLICK_ELSEWHERE_REASON;
+    return sameView(metrics, still) ? point : PAGE_MOVED_REASON;
   }
 
   /** The reply for a point that does not hit its target. */
@@ -1012,9 +1054,9 @@ export function createDriver(deps: DriverDeps): Driver {
     const last = seen.ok ? await landing(ref, spot, control) : seen;
     why = recheck(hold, control);
     if (why !== null) return refuse(why);
-    if (last === null) {
+    if (typeof last === 'string') {
       hideHighlight();
-      return failWithList('not-clickable', CLICK_ELSEWHERE_REASON, from, control);
+      return failWithList('not-clickable', last, from, control);
     }
     if (!last.ok) {
       hideHighlight();
