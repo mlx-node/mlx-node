@@ -675,6 +675,9 @@ export const AGENT_TAB_CHANNEL = 'mlx:agent-tab';
 export const AGENT_TAB_MESSAGE = 'mlx:agent-tab';
 export const AGENT_TAB_ACTION_CHANNEL = 'mlx:agent-tab-action';
 export const AGENT_TAB_FOCUS_CHANNEL = 'mlx:agent-tab-focus';
+/** The page's window messages the preload turns into {@link AGENT_TAB_ACTION_CHANNEL} and {@link AGENT_TAB_FOCUS_CHANNEL}. */
+export const AGENT_TAB_ACTION_MESSAGE = 'mlx:agent-tab-action';
+export const AGENT_TAB_FOCUS_MESSAGE = 'mlx:agent-tab-focus';
 
 /** A focus request id MAIN minted: 1-64 characters. */
 export function isFocusId(value: unknown): value is string {

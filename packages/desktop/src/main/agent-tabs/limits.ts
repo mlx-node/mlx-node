@@ -3,6 +3,8 @@
  * `dashboard/src/chat/browser/main-wire.ts` (a test pins them); MAIN does not import that file at run time.
  */
 
+import type { AgentTabOp } from '@mlx-node/dashboard';
+
 export const AGENT_TAB_ID_MAX_CHARS = 128;
 export const OP_BUDGET_MS = { open: 30_000, act: 20_000, look: 10_000, release: 2_000 } as const;
 export const WALK_ITEMS_MAX = 3_000;
@@ -13,6 +15,39 @@ export const READ_TEXT_MAX_CHARS = 500_000;
 export const SHOT_MAX_BYTES = 1024 * 1024;
 /** All strings of one reply together. */
 export const REPLY_MAX_CHARS = 4_000_000;
+export const BROWSER_KEYS = [
+  'Enter',
+  'Escape',
+  'Tab',
+  'Shift+Tab',
+  'ArrowDown',
+  'ArrowUp',
+  'ArrowLeft',
+  'ArrowRight',
+  'PageDown',
+  'PageUp',
+  'Home',
+  'End',
+  'Backspace',
+  'Space',
+] as const;
+
+/** MAIN's budget for one op; the Control Panel waits this plus its own margin. */
+export function opBudgetMs(op: AgentTabOp): number {
+  switch (op.kind) {
+    case 'open':
+      return OP_BUDGET_MS.open;
+    case 'snapshot':
+    case 'read':
+    case 'screenshot':
+      return OP_BUDGET_MS.look;
+    case 'release':
+    case 'close':
+      return OP_BUDGET_MS.release;
+    default:
+      return OP_BUDGET_MS.act;
+  }
+}
 
 /** Agent tabs at once; past it the least recently used idle or stopped one closes. */
 export const AGENT_TABS_MAX = 4;

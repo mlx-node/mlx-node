@@ -270,6 +270,7 @@ describe('CONTROL PANEL never links the native addon', () => {
     const specifiers = specifiersOf(src('control-panel/index.ts')).sort();
     expect(specifiers).toEqual([
       '../cli-launcher.js',
+      './browser-messages.js',
       './lifecycle.js',
       './session.js',
       './shutdown-timings.js',

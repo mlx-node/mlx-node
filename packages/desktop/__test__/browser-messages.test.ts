@@ -1,0 +1,469 @@
+/**
+ * The agent-tab envelopes between the Control Panel and MAIN, and the preload's hop between MAIN and the page: each
+ * reader takes exactly its shape and nothing more, and the words and limits equal the wire contract.
+ */
+
+import { readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
+
+import * as wire from '../../dashboard/src/chat/browser/main-wire.js';
+import type { AgentTabEvent, AgentTabOp, AgentTabRequest } from '../../dashboard/src/chat/browser/main-wire.js';
+import {
+  BROWSER_ABORT_MESSAGE,
+  BROWSER_CALL_MESSAGE,
+  BROWSER_EVENT_MESSAGE,
+  BROWSER_REPLY_MESSAGE,
+  createPanelBrowser,
+  isBrowserCallId,
+  NO_ANSWER,
+  PANEL_WAIT_EXTRA_MS,
+  readAgentTabRequest,
+  readBrowserAbortMessage,
+  readBrowserCallMessage,
+  readBrowserEventMessage,
+  readBrowserReplyMessage,
+} from '../src/control-panel/browser-messages.js';
+import * as limits from '../src/main/agent-tabs/limits.js';
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+const ORIGIN = 'https://github.com';
+const OPS: AgentTabOp[] = [
+  { kind: 'open', url: 'https://example.com/a' },
+  { kind: 'snapshot' },
+  { kind: 'read' },
+  { kind: 'screenshot' },
+  { kind: 'scroll', direction: 'up' },
+  { kind: 'back' },
+  { kind: 'click', ref: 12, origin: ORIGIN },
+  { kind: 'type', ref: 3, text: 'usb c cable', press: 'Enter', origin: ORIGIN },
+  { kind: 'type', ref: 3, text: '', press: null, origin: ORIGIN },
+  { kind: 'press', key: 'Shift+Tab', origin: ORIGIN },
+  { kind: 'release' },
+  { kind: 'close' },
+];
+
+const request = (op: AgentTabOp, extra: Partial<AgentTabRequest> = {}): AgentTabRequest => ({
+  conv: '0b7c',
+  mode: 'chat',
+  owner: 't-9',
+  op,
+  ...extra,
+});
+
+const call = (req: unknown, id: unknown = 'b-17'): Record<string, unknown> => ({
+  type: BROWSER_CALL_MESSAGE,
+  id,
+  request: req,
+});
+
+describe('words and limits shared with the Control Panel', () => {
+  it('equal the wire contract', () => {
+    expect(BROWSER_CALL_MESSAGE).toBe(wire.BROWSER_CALL_TYPE);
+    expect(BROWSER_REPLY_MESSAGE).toBe(wire.BROWSER_REPLY_TYPE);
+    expect(BROWSER_EVENT_MESSAGE).toBe(wire.BROWSER_EVENT_TYPE);
+    expect(BROWSER_ABORT_MESSAGE).toBe(wire.BROWSER_ABORT_TYPE);
+    expect(PANEL_WAIT_EXTRA_MS).toBe(wire.PANEL_WAIT_EXTRA_MS);
+    expect([...limits.BROWSER_KEYS]).toEqual([...wire.BROWSER_KEYS]);
+    expect(limits.AGENT_TAB_ID_MAX_CHARS).toBe(wire.AGENT_TAB_ID_MAX_CHARS);
+    expect(limits.OP_BUDGET_MS).toEqual(wire.OP_BUDGET_MS);
+  });
+
+  it('gives each op its class budget', () => {
+    const budgets = OPS.map((op) => [op.kind, limits.opBudgetMs(op)]);
+    expect(Object.fromEntries(budgets)).toEqual({
+      open: wire.OP_BUDGET_MS.open,
+      snapshot: wire.OP_BUDGET_MS.look,
+      read: wire.OP_BUDGET_MS.look,
+      screenshot: wire.OP_BUDGET_MS.look,
+      scroll: wire.OP_BUDGET_MS.act,
+      back: wire.OP_BUDGET_MS.act,
+      click: wire.OP_BUDGET_MS.act,
+      type: wire.OP_BUDGET_MS.act,
+      press: wire.OP_BUDGET_MS.act,
+      release: wire.OP_BUDGET_MS.release,
+      close: wire.OP_BUDGET_MS.release,
+    });
+  });
+});
+
+describe('call ids', () => {
+  it('takes 1-128 characters of letters, digits and . _ : -', () => {
+    for (const id of ['b-17', 'a', 'x'.repeat(128), 'A.b_c:d-9']) expect(isBrowserCallId(id), id).toBe(true);
+    for (const id of ['', 'x'.repeat(129), 'b 1', 'b/1', 'b\n1', 'bé', 'b​1', 17, null, undefined]) {
+      expect(isBrowserCallId(id), String(id)).toBe(false);
+    }
+  });
+});
+
+describe('the call MAIN reads', () => {
+  it('takes every op shape and gives back an equal request', () => {
+    for (const op of OPS) {
+      const req = request(op);
+      expect(readBrowserCallMessage(call(req)), op.kind).toEqual({ id: 'b-17', request: req });
+    }
+    expect(readAgentTabRequest(request({ kind: 'snapshot' }, { mode: 'work', owner: 'run:r1' }))).toEqual(
+      request({ kind: 'snapshot' }, { mode: 'work', owner: 'run:r1' }),
+    );
+  });
+
+  it('hands on a fresh copy of what it read, not the posted object', () => {
+    const req = request({ kind: 'click', ref: 12, origin: ORIGIN });
+    const read = readBrowserCallMessage(call(req));
+    if (read === null || read === 'invalid') throw new Error('not read');
+    expect(read.request).not.toBe(req);
+    expect(read.request.op).not.toBe(req.op);
+  });
+
+  it('answers null for another type and for a value that is not a message', () => {
+    for (const value of [
+      null,
+      undefined,
+      'mlx-browser-call',
+      7,
+      [],
+      { type: 'mlx-remote-call', id: 'b', request: {} },
+    ]) {
+      expect(readBrowserCallMessage(value)).toBeNull();
+    }
+  });
+
+  it('refuses an envelope with a key more or less, or a bad id', () => {
+    const req = request({ kind: 'snapshot' });
+    expect(readBrowserCallMessage({ ...call(req), extra: 1 })).toBe('invalid');
+    expect(readBrowserCallMessage({ type: BROWSER_CALL_MESSAGE, id: 'b-1' })).toBe('invalid');
+    expect(readBrowserCallMessage(call(req, 'x'.repeat(129)))).toBe('invalid');
+    expect(readBrowserCallMessage(call(req, 'b 1'))).toBe('invalid');
+    expect(readBrowserCallMessage(call(req, 17))).toBe('invalid');
+  });
+
+  it('refuses a request of another shape', () => {
+    const op: AgentTabOp = { kind: 'snapshot' };
+    const bad: unknown[] = [
+      { ...request(op), extra: true },
+      { conv: '0b7c', mode: 'chat', op },
+      request(op, { conv: '' }),
+      request(op, { conv: 'c'.repeat(129) }),
+      request(op, { owner: '' }),
+      request(op, { owner: 'o'.repeat(129) }),
+      { ...request(op), mode: 'agent' },
+      { ...request(op), conv: 7 },
+      [request(op)],
+    ];
+    for (const value of bad) expect(readBrowserCallMessage(call(value)), JSON.stringify(value)).toBe('invalid');
+    expect(readAgentTabRequest(request(op, { conv: 'c'.repeat(128), owner: 'o'.repeat(128) }))).not.toBeNull();
+  });
+
+  it('refuses an op of another shape or out of range', () => {
+    const bad: unknown[] = [
+      { kind: 'eval', code: '1' },
+      { kind: 'snapshot', offset: 0 },
+      { kind: 'release', owner: 't' },
+      { kind: 'open' },
+      { kind: 'open', url: '' },
+      { kind: 'open', url: `https://a.example/${'x'.repeat(2048)}` },
+      { kind: 'open', url: 7 },
+      { kind: 'scroll' },
+      { kind: 'scroll', direction: 'left' },
+      { kind: 'click', ref: 12 },
+      { kind: 'click', ref: 0, origin: ORIGIN },
+      { kind: 'click', ref: 1.5, origin: ORIGIN },
+      { kind: 'click', ref: 1_000_000, origin: ORIGIN },
+      { kind: 'click', ref: '12', origin: ORIGIN },
+      { kind: 'click', ref: 12, origin: '' },
+      { kind: 'click', ref: 12, origin: ORIGIN, x: 1 },
+      { kind: 'type', ref: 3, text: 'a', origin: ORIGIN },
+      { kind: 'type', ref: 3, text: 'a'.repeat(2001), press: null, origin: ORIGIN },
+      { kind: 'type', ref: 3, text: 'a', press: 'enter', origin: ORIGIN },
+      { kind: 'type', ref: 3, text: 5, press: null, origin: ORIGIN },
+      { kind: 'press', key: 'enter', origin: ORIGIN },
+      { kind: 'press', key: 'F5', origin: ORIGIN },
+      { kind: 'press', key: 'Enter' },
+      'snapshot',
+      null,
+    ];
+    for (const op of bad)
+      expect(readBrowserCallMessage(call(request(op as AgentTabOp))), JSON.stringify(op)).toBe('invalid');
+    expect(
+      readAgentTabRequest(
+        request({ kind: 'type', ref: 999_999, text: 'a'.repeat(2000), press: 'Tab', origin: ORIGIN }),
+      ),
+    ).not.toBeNull();
+    for (const key of wire.BROWSER_KEYS)
+      expect(readAgentTabRequest(request({ kind: 'press', key, origin: ORIGIN }))).not.toBeNull();
+  });
+});
+
+describe('the abort, reply and event envelopes', () => {
+  it('reads an abort with exactly its keys', () => {
+    expect(readBrowserAbortMessage({ type: BROWSER_ABORT_MESSAGE, id: 'b-3' })).toEqual({ id: 'b-3' });
+    expect(readBrowserAbortMessage({ type: BROWSER_ABORT_MESSAGE, id: 'b-3', why: 'x' })).toBe('invalid');
+    expect(readBrowserAbortMessage({ type: BROWSER_ABORT_MESSAGE, id: '' })).toBe('invalid');
+    expect(readBrowserAbortMessage({ type: BROWSER_REPLY_MESSAGE, id: 'b-3' })).toBeNull();
+  });
+
+  it('passes a reply through unread, with exactly its keys', () => {
+    const reply = { anything: ['the service reads it'] };
+    expect(readBrowserReplyMessage({ type: BROWSER_REPLY_MESSAGE, id: 'b-1', reply })).toEqual({ id: 'b-1', reply });
+    expect(readBrowserReplyMessage({ type: BROWSER_REPLY_MESSAGE, id: 'b-1', reply: null })).toEqual({
+      id: 'b-1',
+      reply: null,
+    });
+    expect(readBrowserReplyMessage({ type: BROWSER_REPLY_MESSAGE, id: 'b-1' })).toBe('invalid');
+    expect(readBrowserReplyMessage({ type: BROWSER_REPLY_MESSAGE, id: 'b-1', reply, more: 1 })).toBe('invalid');
+    expect(readBrowserReplyMessage({ type: BROWSER_REPLY_MESSAGE, id: 'b 1', reply })).toBe('invalid');
+    expect(readBrowserReplyMessage({ type: BROWSER_CALL_MESSAGE, id: 'b-1', reply })).toBeNull();
+  });
+
+  it('reads a state or closed event with exactly its keys', () => {
+    const events: AgentTabEvent[] = [
+      { conv: 'c1', kind: 'state', state: 'driving' },
+      { conv: 'c1', kind: 'state', state: 'user' },
+      { conv: 'c1', kind: 'state', state: 'stopped' },
+      { conv: 'c1', kind: 'state', state: 'idle' },
+      { conv: 'c'.repeat(128), kind: 'closed' },
+    ];
+    for (const event of events) {
+      expect(readBrowserEventMessage({ type: BROWSER_EVENT_MESSAGE, event })).toEqual({ event });
+    }
+    const bad: unknown[] = [
+      { conv: 'c1', kind: 'state', state: 'asking' },
+      { conv: 'c1', kind: 'state' },
+      { conv: 'c1', kind: 'closed', state: 'idle' },
+      { conv: '', kind: 'closed' },
+      { conv: 'c'.repeat(129), kind: 'closed' },
+      { conv: 'c1', kind: 'open' },
+      null,
+    ];
+    for (const event of bad) {
+      expect(readBrowserEventMessage({ type: BROWSER_EVENT_MESSAGE, event }), JSON.stringify(event)).toBe('invalid');
+    }
+    expect(readBrowserEventMessage({ type: BROWSER_EVENT_MESSAGE, event: events[0], x: 1 })).toBe('invalid');
+    expect(readBrowserEventMessage({ type: 'mlx-pong', event: events[0] })).toBeNull();
+  });
+});
+
+describe("the Control Panel's calls", () => {
+  const snapshot = request({ kind: 'snapshot' });
+  const ok = { ok: true, page: null, walk: null, read: null, image: null };
+
+  function panel() {
+    const posted: unknown[] = [];
+    let refuse = false;
+    const browser = createPanelBrowser((message) => {
+      if (refuse) throw new Error('channel closed');
+      posted.push(message);
+    });
+    return {
+      browser,
+      posted,
+      refuse: () => {
+        refuse = true;
+      },
+    };
+  }
+
+  it('posts a call MAIN reads back as the same request, and ends it with the reply of its id', async () => {
+    const p = panel();
+    const pending = p.browser.control.call('b-1', snapshot);
+    expect(p.posted).toEqual([{ type: BROWSER_CALL_MESSAGE, id: 'b-1', request: snapshot }]);
+    expect(readBrowserCallMessage(p.posted[0])).toEqual({ id: 'b-1', request: snapshot });
+    p.browser.reply('b-2', { ok: false });
+    p.browser.reply('b-1', ok);
+    p.browser.reply('b-1', { ok: false });
+    expect(await pending).toEqual(ok);
+  });
+
+  it('waits the op budget plus five seconds, then tells MAIN to abort and answers no answer', async () => {
+    vi.useFakeTimers();
+    const p = panel();
+    let open: unknown;
+    void p.browser.control.call('b-1', request({ kind: 'open', url: 'https://example.com/' })).then((reply) => {
+      open = reply;
+    });
+    let look: unknown;
+    void p.browser.control.call('b-2', snapshot).then((reply) => {
+      look = reply;
+    });
+    await vi.advanceTimersByTimeAsync(wire.OP_BUDGET_MS.look + wire.PANEL_WAIT_EXTRA_MS - 1);
+    expect(look).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(look).toEqual(NO_ANSWER);
+    expect(p.posted.at(-1)).toEqual({ type: BROWSER_ABORT_MESSAGE, id: 'b-2' });
+    p.browser.reply('b-2', ok);
+    expect(look).toEqual(NO_ANSWER);
+    await vi.advanceTimersByTimeAsync(wire.OP_BUDGET_MS.open - wire.OP_BUDGET_MS.look - 1);
+    expect(open).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(open).toEqual(NO_ANSWER);
+    expect(NO_ANSWER).toEqual({
+      ok: false,
+      code: 'failed',
+      reason: 'the browser stopped answering',
+      page: null,
+      walk: null,
+    });
+  });
+
+  it('tells MAIN to abort only an open call, and keeps waiting for its answer', async () => {
+    const p = panel();
+    p.browser.control.abort('b-1');
+    expect(p.posted).toEqual([]);
+    const pending = p.browser.control.call('b-1', snapshot);
+    p.browser.control.abort('b-1');
+    expect(p.posted.at(-1)).toEqual({ type: BROWSER_ABORT_MESSAGE, id: 'b-1' });
+    const stopped = { ok: false, code: 'stopped', reason: null, page: null, walk: null };
+    p.browser.reply('b-1', stopped);
+    expect(await pending).toEqual(stopped);
+  });
+
+  it('answers no answer at once for a closed channel, a bad id or an id already open', async () => {
+    const p = panel();
+    const first = p.browser.control.call('b-1', snapshot);
+    expect(await p.browser.control.call('b-1', snapshot)).toEqual(NO_ANSWER);
+    expect(await p.browser.control.call('b 2', snapshot)).toEqual(NO_ANSWER);
+    expect(p.posted).toHaveLength(1);
+    p.refuse();
+    expect(await p.browser.control.call('b-3', snapshot)).toEqual(NO_ANSWER);
+    p.browser.reply('b-1', ok);
+    expect(await first).toEqual(ok);
+  });
+
+  it('answers every open call and every later one with no answer once it closes', async () => {
+    const p = panel();
+    const a = p.browser.control.call('b-1', snapshot);
+    const b = p.browser.control.call('b-2', request({ kind: 'release' }));
+    p.browser.close();
+    expect(await a).toEqual(NO_ANSWER);
+    expect(await b).toEqual(NO_ANSWER);
+    expect(await p.browser.control.call('b-3', snapshot)).toEqual(NO_ANSWER);
+    expect(p.posted).toHaveLength(2);
+  });
+
+  it('hands each event to every listener until it unsubscribes, past one that throws', () => {
+    const p = panel();
+    const heard: string[] = [];
+    p.browser.control.onEvent(() => {
+      throw new Error('one listener fails');
+    });
+    const stop = p.browser.control.onEvent((event) => heard.push(event.kind));
+    p.browser.event({ conv: 'c1', kind: 'state', state: 'user' });
+    stop();
+    p.browser.event({ conv: 'c1', kind: 'closed' });
+    expect(heard).toEqual(['state']);
+  });
+});
+
+/**
+ * The preload as a sandboxed renderer runs it: its types stripped, its one `electron` import replaced by a fake
+ * `ipcRenderer`, and a fake `window` and `document`.
+ */
+function runPreload(ipcRenderer: unknown, win: unknown, doc: unknown): void {
+  const source = readFileSync(fileURLToPath(new URL('../src/preload/index.cts', import.meta.url)), 'utf8');
+  const code = stripTypeScriptTypes(source);
+  const from = code.indexOf('import {');
+  const tail = "from 'electron';";
+  const to = code.indexOf(tail, from);
+  if (from === -1 || to === -1) throw new Error('the preload no longer imports electron in one statement');
+  const body = code.slice(0, from) + code.slice(to + tail.length);
+  // oxlint-disable-next-line no-implied-eval -- runs our own preload source, as Electron does.
+  new Function('ipcRenderer', 'window', 'document', body)(ipcRenderer, win, doc);
+}
+
+describe("the preload's agent tab hop", () => {
+  const TICKET = 'a'.repeat(32);
+  let posted: unknown[];
+  let sent: unknown[][];
+  let handlers: Map<string, (event: unknown, ...args: unknown[]) => void>;
+  let pageMessage: (data: unknown) => void;
+
+  beforeEach(() => {
+    posted = [];
+    sent = [];
+    handlers = new Map();
+    const listeners: Array<(event: { source: unknown; data: unknown }) => void> = [];
+    const win = {
+      addEventListener: (_type: string, listener: (event: { source: unknown; data: unknown }) => void) =>
+        listeners.push(listener),
+      postMessage: (data: unknown) => posted.push(data),
+    };
+    const ipcRenderer = {
+      on: (channel: string, handler: (event: unknown, ...args: unknown[]) => void) => handlers.set(channel, handler),
+      send: (...args: unknown[]) => sent.push(args),
+    };
+    runPreload(ipcRenderer, win, { readyState: 'complete', addEventListener: () => undefined });
+    sent.length = 0;
+    pageMessage = (data) => {
+      for (const listener of listeners) listener({ source: win, data });
+    };
+  });
+
+  const fromMain = (message: unknown): void => handlers.get('mlx:agent-tab')!({}, message);
+
+  it('posts each of MAIN messages to the page as a copy with exactly its keys', () => {
+    const messages = [
+      { type: 'open', ticket: TICKET, conv: 'c1', mode: 'work' },
+      { type: 'front', ticket: TICKET, conv: 'c1' },
+      { type: 'state', ticket: TICKET, state: 'driving', action: { verb: 'click', target: 'Sign in' }, busy: true },
+      { type: 'state', ticket: TICKET, state: 'idle', action: null, busy: false },
+      { type: 'close', ticket: TICKET },
+      { type: 'notice', ticket: TICKET, notice: 'blocked', url: `https://a.example/${'x'.repeat(2028)}` },
+      { type: 'notice', ticket: TICKET, notice: 'crashed', url: null },
+      { type: 'focus', ticket: TICKET, id: 'f-3' },
+      { type: 'key-done', ticket: TICKET, id: 'f-3' },
+    ];
+    for (const message of messages) fromMain(message);
+    expect(posted).toEqual(messages.map((event) => ({ type: 'mlx:agent-tab', event })));
+  });
+
+  it('drops a message of another shape or out of range', () => {
+    const bad: unknown[] = [
+      { type: 'open', ticket: TICKET.toUpperCase(), conv: 'c1', mode: 'chat' },
+      { type: 'open', ticket: TICKET.slice(1), conv: 'c1', mode: 'chat' },
+      { type: 'open', ticket: TICKET, conv: 'c'.repeat(129), mode: 'chat' },
+      { type: 'open', ticket: TICKET, conv: '', mode: 'chat' },
+      { type: 'open', ticket: TICKET, conv: 'c1', mode: 'agent' },
+      { type: 'front', ticket: TICKET, conv: 'c1', mode: 'chat' },
+      { type: 'state', ticket: TICKET, state: 'asking', action: null, busy: false },
+      { type: 'state', ticket: TICKET, state: 'idle', action: null },
+      { type: 'state', ticket: TICKET, state: 'idle', action: { verb: 'eval', target: null }, busy: false },
+      { type: 'state', ticket: TICKET, state: 'idle', action: { verb: 'click', target: '' }, busy: false },
+      { type: 'state', ticket: TICKET, state: 'idle', action: { verb: 'click', target: 'x'.repeat(201) }, busy: false },
+      { type: 'state', ticket: TICKET, state: 'idle', action: { verb: 'click' }, busy: false },
+      { type: 'notice', ticket: TICKET, notice: 'blocked', url: 'file:///etc/hosts' },
+      { type: 'notice', ticket: TICKET, notice: 'blocked', url: `https://a.example/${'x'.repeat(2031)}` },
+      { type: 'notice', ticket: TICKET, notice: 'opened', url: null },
+      { type: 'focus', ticket: TICKET, id: '' },
+      { type: 'focus', ticket: TICKET, id: 'f'.repeat(65) },
+      { type: 'key-done', ticket: TICKET },
+      { type: 'close', ticket: TICKET, conv: 'c1' },
+      { type: 'eval', ticket: TICKET },
+      'close',
+      null,
+    ];
+    for (const message of bad) fromMain(message);
+    expect(posted).toEqual([]);
+  });
+
+  it("sends the page's action and focus answers to MAIN, only with a ticket and fixed words", () => {
+    pageMessage({ type: 'mlx:agent-tab-action', ticket: TICKET, action: 'take-over' });
+    pageMessage({ type: 'mlx:agent-tab-action', ticket: TICKET, action: 'close' });
+    pageMessage({ type: 'mlx:agent-tab-focus', ticket: TICKET, id: 'f-3', ok: true });
+    pageMessage({ type: 'mlx:agent-tab-focus', ticket: TICKET, id: 'f-4', ok: false });
+    pageMessage({ type: 'mlx:agent-tab-action', ticket: TICKET, action: 'open-outside' });
+    pageMessage({ type: 'mlx:agent-tab-action', ticket: 'BOGUS', action: 'stop' });
+    pageMessage({ type: 'mlx:agent-tab-focus', ticket: TICKET, id: 'f-5', ok: 'yes' });
+    pageMessage({ type: 'mlx:agent-tab-focus', ticket: TICKET, id: '', ok: true });
+    expect(sent).toEqual([
+      ['mlx:agent-tab-action', TICKET, 'take-over'],
+      ['mlx:agent-tab-action', TICKET, 'close'],
+      ['mlx:agent-tab-focus', TICKET, 'f-3', true],
+      ['mlx:agent-tab-focus', TICKET, 'f-4', false],
+    ]);
+  });
+});

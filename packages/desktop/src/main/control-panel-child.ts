@@ -7,8 +7,10 @@
  * Same split as `child-utility.ts` vs `supervisor/state.ts`.
  */
 
+import type { AgentTabEvent, AgentTabReply } from '@mlx-node/dashboard';
 import { MessageChannelMain, utilityProcess, type WebContents } from 'electron';
 
+import { BROWSER_EVENT_MESSAGE, BROWSER_REPLY_MESSAGE } from '../control-panel/browser-messages.js';
 import { REMOTE_PORT_MESSAGE, REMOTE_REPLY_MESSAGE, REMOTE_STATE_MESSAGE } from '../control-panel/liveness.js';
 import type { ControlPanelChild, BrokerDeps, BrokerPort } from './broker.js';
 import { CONTROL_PANEL_PORT_CHANNEL } from './window-policy.js';
@@ -77,6 +79,12 @@ export function electronBrokerDeps(options: ControlPanelChildOptions): BrokerDep
         },
         sendRemotePort(port: BrokerPort, portId: string): void {
           child.postMessage({ type: REMOTE_PORT_MESSAGE, portId }, [port as unknown as Electron.MessagePortMain]);
+        },
+        sendBrowserReply(id: string, reply: AgentTabReply): void {
+          child.postMessage({ type: BROWSER_REPLY_MESSAGE, id, reply });
+        },
+        sendBrowserEvent(event: AgentTabEvent): void {
+          child.postMessage({ type: BROWSER_EVENT_MESSAGE, event });
         },
         pid(): number | null {
           return pid ?? child.pid ?? null;

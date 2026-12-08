@@ -24,7 +24,7 @@ import {
   FOCUS_ANSWER_MS,
   KEY_NOTICE_GAP_MS,
   NOTICE_URL_MAX_CHARS,
-  OP_BUDGET_MS,
+  opBudgetMs,
 } from './limits.js';
 
 export interface AgentAction {
@@ -249,6 +249,11 @@ function cut(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
+/** The SPA shows only a web address; a `file:` or `javascript:` one goes as null. */
+function noticeUrl(url: string): string | null {
+  return url.startsWith('https://') || url.startsWith('http://') ? cut(url, NOTICE_URL_MAX_CHARS) : null;
+}
+
 function blankFacts(url: string): PageFacts {
   return {
     url,
@@ -267,22 +272,6 @@ function blankFacts(url: string): PageFacts {
 
 function fail(code: AgentTabErrorCode, reason: string | null = null): AgentTabReply {
   return { ok: false, code, reason, page: null, walk: null };
-}
-
-function budgetOf(op: AgentTabOp): number {
-  switch (op.kind) {
-    case 'open':
-      return OP_BUDGET_MS.open;
-    case 'snapshot':
-    case 'read':
-    case 'screenshot':
-      return OP_BUDGET_MS.look;
-    case 'release':
-    case 'close':
-      return OP_BUDGET_MS.release;
-    default:
-      return OP_BUDGET_MS.act;
-  }
 }
 
 export function createAgentTabs(host: AgentTabsHost): AgentTabs {
@@ -466,7 +455,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         return tab.owners.state === 'user';
       },
       action(verb, target) {
-        tab.action = { verb, target: target === null ? null : cut(target, ACTION_TARGET_MAX_CHARS) };
+        tab.action = { verb, target: target === null || target === '' ? null : cut(target, ACTION_TARGET_MAX_CHARS) };
         sendState(tab);
       },
       focus() {
@@ -548,7 +537,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     const tab = record(conv, request.mode);
     tab.mode = request.mode;
     calls.set(id, tab);
-    const deadline = Date.now() + budgetOf(op);
+    const deadline = Date.now() + opBudgetMs(op);
     const turnGranted = await acquire(tab, id);
     if (!turnGranted) {
       calls.delete(id);
@@ -569,7 +558,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
               type: 'notice',
               ticket: tab.ticket,
               notice: 'blocked',
-              url: cut(op.url, NOTICE_URL_MAX_CHARS),
+              url: noticeUrl(op.url),
             });
           }
           return fail('blocked', blockReason(verdict));
@@ -658,7 +647,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         blocked(url, why) {
           if (tab.bound !== bound) return;
           driver.blocked(url, why);
-          host.send({ type: 'notice', ticket: bound.ticket, notice: 'blocked', url: cut(url, NOTICE_URL_MAX_CHARS) });
+          host.send({ type: 'notice', ticket: bound.ticket, notice: 'blocked', url: noticeUrl(url) });
         },
         window(url, opened) {
           if (tab.bound === bound) driver.event({ kind: 'window', url: cut(url, NOTICE_URL_MAX_CHARS), opened });

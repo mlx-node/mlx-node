@@ -151,6 +151,121 @@ function isPreviewUrl(value: unknown): value is string {
   return typeof value === 'string' && value.startsWith('preview://');
 }
 
+/**
+ * MAIN's agent tab messages and the page's answers. Keep in sync with the agent tab constants in
+ * `src/main/window-policy.ts`, `AgentTabMessage` in `src/main/agent-tabs/tabs.ts` and `ui/src/lib/web-view.ts`.
+ */
+const AGENT_TAB_CHANNEL = 'mlx:agent-tab';
+const AGENT_TAB_MESSAGE = 'mlx:agent-tab';
+const AGENT_TAB_ACTION_CHANNEL = 'mlx:agent-tab-action';
+const AGENT_TAB_FOCUS_CHANNEL = 'mlx:agent-tab-focus';
+const AGENT_TAB_ACTION_MESSAGE = 'mlx:agent-tab-action';
+const AGENT_TAB_FOCUS_MESSAGE = 'mlx:agent-tab-focus';
+const AGENT_CONV_MAX_LENGTH = 128;
+const AGENT_TARGET_MAX_LENGTH = 200;
+const AGENT_NOTICE_URL_MAX_LENGTH = 2048;
+
+/** 32 lower-case hex, as MAIN mints it. Keep in sync with `isAgentTicket` in `src/main/window-policy.ts`. */
+function isAgentTicket(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length !== 32) return false;
+  for (let at = 0; at < 32; at += 1) {
+    const code = value.charCodeAt(at);
+    if (!((code >= 0x30 && code <= 0x39) || (code >= 0x61 && code <= 0x66))) return false;
+  }
+  return true;
+}
+
+/** Keep in sync with `isFocusId` in `src/main/window-policy.ts`. */
+function isFocusId(value: unknown): value is string {
+  return typeof value === 'string' && value.length >= 1 && value.length <= 64;
+}
+
+/** Keep in sync with `isUserAction` in `src/main/agent-tabs/tabs.ts`. */
+function isAgentUserAction(value: unknown): value is string {
+  return value === 'take-over' || value === 'hand-back' || value === 'stop' || value === 'close';
+}
+
+function isAgentText(value: unknown, max: number): value is string {
+  return typeof value === 'string' && value.length >= 1 && value.length <= max;
+}
+
+function hasOnlyKeys(record: Record<string, unknown>, keys: readonly string[]): boolean {
+  const own = Object.keys(record);
+  return own.length === keys.length && keys.every((key) => Object.hasOwn(record, key));
+}
+
+function isAgentTabState(value: unknown): value is string {
+  return value === 'driving' || value === 'user' || value === 'stopped' || value === 'idle';
+}
+
+function isAgentVerb(value: unknown): value is string {
+  return (
+    value === 'open' ||
+    value === 'read' ||
+    value === 'click' ||
+    value === 'type' ||
+    value === 'pick' ||
+    value === 'press' ||
+    value === 'scroll' ||
+    value === 'screenshot' ||
+    value === 'back'
+  );
+}
+
+/** What the agent does, for the agent bar: a fixed verb and a short target, or null. */
+function readAgentAction(value: unknown): { verb: string; target: string | null } | null | undefined {
+  if (value === null) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const action = value as Record<string, unknown>;
+  if (!hasOnlyKeys(action, ['verb', 'target']) || !isAgentVerb(action.verb)) return undefined;
+  if (action.target !== null && !isAgentText(action.target, AGENT_TARGET_MAX_LENGTH)) return undefined;
+  return { verb: action.verb, target: action.target as string | null };
+}
+
+/** A notice's address: an `http:` or `https:` one MAIN cut to 2,048 characters, or null. */
+function readNoticeUrl(value: unknown): string | null | undefined {
+  if (value === null) return null;
+  if (!isAgentText(value, AGENT_NOTICE_URL_MAX_LENGTH)) return undefined;
+  return value.startsWith('https://') || value.startsWith('http://') ? value : undefined;
+}
+
+/** One agent tab message of MAIN's with exactly its keys and values in range, copied; null for anything else. */
+function readAgentTabMessage(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const m = value as Record<string, unknown>;
+  if (!isAgentTicket(m.ticket)) return null;
+  const ticket = m.ticket;
+  switch (m.type) {
+    case 'open':
+      if (!hasOnlyKeys(m, ['type', 'ticket', 'conv', 'mode']) || !isAgentText(m.conv, AGENT_CONV_MAX_LENGTH))
+        return null;
+      return m.mode === 'chat' || m.mode === 'work' ? { type: 'open', ticket, conv: m.conv, mode: m.mode } : null;
+    case 'front':
+      if (!hasOnlyKeys(m, ['type', 'ticket', 'conv']) || !isAgentText(m.conv, AGENT_CONV_MAX_LENGTH)) return null;
+      return { type: 'front', ticket, conv: m.conv };
+    case 'state': {
+      if (!hasOnlyKeys(m, ['type', 'ticket', 'state', 'action', 'busy'])) return null;
+      if (!isAgentTabState(m.state) || typeof m.busy !== 'boolean') return null;
+      const action = readAgentAction(m.action);
+      return action === undefined ? null : { type: 'state', ticket, state: m.state, action, busy: m.busy };
+    }
+    case 'close':
+      return hasOnlyKeys(m, ['type', 'ticket']) ? { type: 'close', ticket } : null;
+    case 'notice': {
+      if (!hasOnlyKeys(m, ['type', 'ticket', 'notice', 'url'])) return null;
+      if (m.notice !== 'blocked' && m.notice !== 'key-blocked' && m.notice !== 'crashed') return null;
+      const url = readNoticeUrl(m.url);
+      return url === undefined ? null : { type: 'notice', ticket, notice: m.notice, url };
+    }
+    case 'focus':
+    case 'key-done':
+      if (!hasOnlyKeys(m, ['type', 'ticket', 'id']) || !isFocusId(m.id)) return null;
+      return { type: m.type, ticket, id: m.id };
+    default:
+      return null;
+  }
+}
+
 /** Ask MAIN for a port. Safe to call again: each request mints a fresh channel. */
 function requestPort(): void {
   ipcRenderer.send(CONTROL_PANEL_READY_CHANNEL);
@@ -199,6 +314,10 @@ window.addEventListener('message', (event: MessageEvent) => {
     kind?: unknown;
     code?: unknown;
     previewId?: unknown;
+    ticket?: unknown;
+    action?: unknown;
+    id?: unknown;
+    ok?: unknown;
   };
   const type = message.type;
   if (type === CONTROL_PANEL_READY_CHANNEL) requestPort();
@@ -222,6 +341,19 @@ window.addEventListener('message', (event: MessageEvent) => {
   // Only the preview id crosses; MAIN writes the file and opens it.
   if (type === PREVIEW_OPEN_MESSAGE && isPreviewId(message.previewId)) {
     ipcRenderer.send(CONTROL_PANEL_PREVIEW_OPEN_CHANNEL, message.previewId);
+  }
+  // A ticket and one fixed word: MAIN looks up the tab and decides.
+  if (type === AGENT_TAB_ACTION_MESSAGE && isAgentTicket(message.ticket) && isAgentUserAction(message.action)) {
+    ipcRenderer.send(AGENT_TAB_ACTION_CHANNEL, message.ticket, message.action);
+  }
+  // The answer to MAIN's focus request: its ticket, its id and whether the page holds its key guard.
+  if (
+    type === AGENT_TAB_FOCUS_MESSAGE &&
+    isAgentTicket(message.ticket) &&
+    isFocusId(message.id) &&
+    typeof message.ok === 'boolean'
+  ) {
+    ipcRenderer.send(AGENT_TAB_FOCUS_CHANNEL, message.ticket, message.id, message.ok);
   }
 });
 
@@ -271,4 +403,10 @@ ipcRenderer.on(CONTROL_PANEL_PREVIEW_CHANNEL, (_event: IpcRendererEvent, request
   if (!isRequestId(requestId)) return;
   const address = isPreviewUrl(url) ? url : null;
   window.postMessage({ type: PREVIEW_MESSAGE, requestId, url: address }, '*');
+});
+
+ipcRenderer.on(AGENT_TAB_CHANNEL, (_event: IpcRendererEvent, message: unknown) => {
+  const event = readAgentTabMessage(message);
+  if (event === null) return;
+  window.postMessage({ type: AGENT_TAB_MESSAGE, event }, '*');
 });
